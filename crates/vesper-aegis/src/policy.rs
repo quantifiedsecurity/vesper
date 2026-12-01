@@ -4,7 +4,7 @@
 use crate::cca::verify_cca_token;
 use crate::chain::TrustRoot;
 use crate::claims::{
-    AttestationClaims, GuestRuntimeClaims, SnpTcbVersion, SupplyChainEvidence, TeeArch,
+    AttestationClaims, GuestRuntimeClaims, SHA384_LEN, SnpTcbVersion, SupplyChainEvidence, TeeArch,
 };
 use crate::error::{AegisVerifyError, AttestError};
 use crate::snp::verify_snp_report;
@@ -48,13 +48,6 @@ pub struct RelyingPartyPolicy {
     pub require_register_replay: bool,
 }
 
-/// Check normalized claims against `policy`. `expected_channel_binding` is
-/// the SHA-384 binding of the TLS key or transcript the relying party
-/// observed; it is compared in full and in constant time.
-///
-/// Check order follows the design: architecture, debug, TCB floor, boot
-/// measurement, Loom.lock, `.olean`, channel binding; then the SNP-only
-/// checks and register-replay requirement. `lean/AegisToctou.lean` models
 /// The policy words before the allowed architectures, the policy bytes
 /// before the allowed measurements, and a measurement's size
 /// (vesper/src/claims.ves `PW_ARCHS`, `PB_MEASUREMENTS`).
@@ -62,6 +55,25 @@ const PW_HEADER_WORDS: usize = 8;
 const PB_HEADER_BYTES: usize = 64;
 const MEASUREMENT_LEN: usize = 48;
 
+/// Offsets of the claims bytes `cb` and their total length
+/// (vesper/src/claims.ves `CB_*`).
+const CB_MEASUREMENT: usize = 0;
+const CB_LOOM_LOCK: usize = 48;
+const CB_OLEAN_MIF: usize = 80;
+const CB_PREFIX: usize = 112;
+const CB_CHANNEL_BINDING: usize = 120;
+const CB_LEN: usize = 168;
+
+/// Domain separator for [`tls_key_channel_binding`].
+const RA_TLS_KEY_DOMAIN: &[u8] = b"vesper-aegis/ra-tls-key/v1\0";
+
+/// Check normalized claims against `policy`. `expected_channel_binding` is
+/// the SHA-384 binding of the TLS key or transcript the relying party
+/// observed; it is compared in full and in constant time.
+///
+/// Check order follows the design: architecture, debug, TCB floor, boot
+/// measurement, Loom.lock, `.olean`, channel binding; then the SNP-only
+/// checks and register-replay requirement. `lean/AegisToctou.lean` models
 /// this function (`checkPolicy`).
 pub fn verify_attestation_claims(
     claims: &AttestationClaims,
@@ -80,12 +92,12 @@ pub fn verify_attestation_claims(
         u64::from(claims.snp_reported_tcb.is_some()),
         claims.snp_reported_tcb.unwrap_or_default().to_u64(),
     ];
-    let mut cb = [0u8; 168];
-    cb[..48].copy_from_slice(&claims.mr_enclave_sha384);
-    cb[48..80].copy_from_slice(&claims.loom_lock_blake3);
-    cb[80..112].copy_from_slice(&claims.olean_spec_mif);
-    cb[112..120].copy_from_slice(&claims.chan_binding_prefix);
-    cb[120..].copy_from_slice(&claims.channel_binding);
+    let mut cb = [0u8; CB_LEN];
+    cb[CB_MEASUREMENT..CB_LOOM_LOCK].copy_from_slice(&claims.mr_enclave_sha384);
+    cb[CB_LOOM_LOCK..CB_OLEAN_MIF].copy_from_slice(&claims.loom_lock_blake3);
+    cb[CB_OLEAN_MIF..CB_PREFIX].copy_from_slice(&claims.olean_spec_mif);
+    cb[CB_PREFIX..CB_CHANNEL_BINDING].copy_from_slice(&claims.chan_binding_prefix);
+    cb[CB_CHANNEL_BINDING..].copy_from_slice(&claims.channel_binding);
     let floors = &policy.tcb_floors;
     let mut pw = Vec::with_capacity(
         PW_HEADER_WORDS + policy.allowed_archs.len() + policy.allowed_measurements.len(),
@@ -115,11 +127,11 @@ pub fn verify_attestation_claims(
 
 /// Channel binding for an RA-TLS server key:
 /// `SHA-384("vesper-aegis/ra-tls-key/v1\0" || SubjectPublicKeyInfo DER)`.
-pub fn tls_key_channel_binding(spki_der: &[u8]) -> [u8; 48] {
+pub fn tls_key_channel_binding(spki_der: &[u8]) -> [u8; SHA384_LEN] {
     let mut ctx = digest::Context::new(&digest::SHA384);
-    ctx.update(b"vesper-aegis/ra-tls-key/v1\0");
+    ctx.update(RA_TLS_KEY_DOMAIN);
     ctx.update(spki_der);
-    let mut out = [0u8; 48];
+    let mut out = [0u8; SHA384_LEN];
     out.copy_from_slice(ctx.finish().as_ref());
     out
 }

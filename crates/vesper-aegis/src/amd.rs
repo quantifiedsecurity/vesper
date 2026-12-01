@@ -24,10 +24,15 @@ use crate::chain::{
     Curve, RevocationScope, TrustRoot, crl_this_update, pem_certificates, verify_chain,
     verify_chain_with_crls,
 };
+use crate::claims::{
+    TCB_BOOTLOADER_BYTE, TCB_MICROCODE_BYTE, TCB_RESERVED_BYTES, TCB_SNP_BYTE, TCB_TEE_BYTE,
+};
 use crate::error::AttestError;
 use crate::intel::TcbStatus;
 use crate::roots::{AmdProduct, AmdSigningKey, amd_intermediate};
-use crate::snp::SnpReport;
+use crate::snp::{
+    CPUID_FAMILY, CPUID_MODEL, SNP_SIGNING_KEY_VCEK, SNP_SIGNING_KEY_VLEK, SnpReport,
+};
 
 /// AMD's arc for VCEK/VLEK extensions.
 pub const AMD_EXT_ARC: &str = "1.3.6.1.4.1.3704.1";
@@ -48,6 +53,15 @@ pub struct AmdTcb {
     pub microcode: u8,
 }
 
+/// Byte positions of the Turin `TCB_VERSION` components; Milan and Genoa
+/// use the `claims::SnpTcbVersion` positions.
+const TURIN_TCB_FMC_BYTE: usize = 0;
+const TURIN_TCB_BOOTLOADER_BYTE: usize = 1;
+const TURIN_TCB_TEE_BYTE: usize = 2;
+const TURIN_TCB_SNP_BYTE: usize = 3;
+const TURIN_TCB_RESERVED_BYTES: std::ops::Range<usize> = 4..7;
+const TURIN_TCB_MICROCODE_BYTE: usize = 7;
+
 impl AmdTcb {
     /// Decode a raw `TCB_VERSION`; reserved bytes must be zero.
     pub fn from_raw(product: AmdProduct, raw: u64) -> Result<Self, AttestError> {
@@ -56,22 +70,22 @@ impl AmdTcb {
             AmdProduct::Milan | AmdProduct::Genoa => (
                 AmdTcb {
                     fmc: None,
-                    bootloader: b[0],
-                    tee: b[1],
-                    snp: b[6],
-                    microcode: b[7],
+                    bootloader: b[TCB_BOOTLOADER_BYTE],
+                    tee: b[TCB_TEE_BYTE],
+                    snp: b[TCB_SNP_BYTE],
+                    microcode: b[TCB_MICROCODE_BYTE],
                 },
-                &b[2..6],
+                &b[TCB_RESERVED_BYTES],
             ),
             AmdProduct::Turin => (
                 AmdTcb {
-                    fmc: Some(b[0]),
-                    bootloader: b[1],
-                    tee: b[2],
-                    snp: b[3],
-                    microcode: b[7],
+                    fmc: Some(b[TURIN_TCB_FMC_BYTE]),
+                    bootloader: b[TURIN_TCB_BOOTLOADER_BYTE],
+                    tee: b[TURIN_TCB_TEE_BYTE],
+                    snp: b[TURIN_TCB_SNP_BYTE],
+                    microcode: b[TURIN_TCB_MICROCODE_BYTE],
                 },
-                &b[4..7],
+                &b[TURIN_TCB_RESERVED_BYTES],
             ),
         };
         if reserved.iter().any(|&x| x != 0) {
@@ -84,28 +98,22 @@ impl AmdTcb {
     }
 
     pub fn to_raw(self, product: AmdProduct) -> u64 {
-        let b = match product {
-            AmdProduct::Milan | AmdProduct::Genoa => [
-                self.bootloader,
-                self.tee,
-                0,
-                0,
-                0,
-                0,
-                self.snp,
-                self.microcode,
-            ],
-            AmdProduct::Turin => [
-                self.fmc.unwrap_or(0),
-                self.bootloader,
-                self.tee,
-                self.snp,
-                0,
-                0,
-                0,
-                self.microcode,
-            ],
-        };
+        let mut b = [0u8; size_of::<u64>()];
+        match product {
+            AmdProduct::Milan | AmdProduct::Genoa => {
+                b[TCB_BOOTLOADER_BYTE] = self.bootloader;
+                b[TCB_TEE_BYTE] = self.tee;
+                b[TCB_SNP_BYTE] = self.snp;
+                b[TCB_MICROCODE_BYTE] = self.microcode;
+            }
+            AmdProduct::Turin => {
+                b[TURIN_TCB_FMC_BYTE] = self.fmc.unwrap_or(0);
+                b[TURIN_TCB_BOOTLOADER_BYTE] = self.bootloader;
+                b[TURIN_TCB_TEE_BYTE] = self.tee;
+                b[TURIN_TCB_SNP_BYTE] = self.snp;
+                b[TURIN_TCB_MICROCODE_BYTE] = self.microcode;
+            }
+        }
         u64::from_le_bytes(b)
     }
 
@@ -409,15 +417,15 @@ pub fn verify_snp_collateral(
                     what: "SNP report CPUID",
                     reason: format!(
                         "unknown processor family {:#04x} model {:#04x}",
-                        report.cpuid[0], report.cpuid[1]
+                        report.cpuid[CPUID_FAMILY], report.cpuid[CPUID_MODEL]
                     ),
                 });
             }
         }
     }
     let key = match report.signing_key() {
-        0 => AmdSigningKey::Vcek,
-        1 => AmdSigningKey::Vlek,
+        SNP_SIGNING_KEY_VCEK => AmdSigningKey::Vcek,
+        SNP_SIGNING_KEY_VLEK => AmdSigningKey::Vlek,
         other => {
             return Err(AttestError::UnsupportedAlgorithm {
                 what: "SNP signing key",

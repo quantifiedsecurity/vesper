@@ -53,6 +53,40 @@ pub const SNP_ETCB_LEN: usize = 32;
 pub const SNP_POLICY_SMT: u64 = 1 << 16;
 /// Guest policy bit 19: debugging allowed.
 pub const SNP_POLICY_DEBUG: u64 = 1 << 19;
+/// The SVNs of one `ETCB_VERSION` (bits 111:0); the rest is reserved.
+const SNP_ETCB_SVNS: usize = 14;
+/// `SIGNING_KEY` values: the VCEK and the VLEK.
+pub(crate) const SNP_SIGNING_KEY_VCEK: u32 = 0;
+pub(crate) const SNP_SIGNING_KEY_VLEK: u32 = 1;
+/// Reserved fields of the signed bytes (named as in the parser's field
+/// table): `0x04C..0x050`, `0x18B..0x1A0`, `0x1EB`, `0x1EF`,
+/// `0x208..0x220` and `0x280..0x2A0`.
+const RESERVED0_LEN: usize = 4;
+const RESERVED1_LEN: usize = 21;
+const RESERVED2_LEN: usize = 1;
+const RESERVED3_LEN: usize = 1;
+const RESERVED5_LEN: usize = 24;
+const RESERVED7_LEN: usize = 32;
+/// The signature's reserved tail, `0x330..0x4A0`.
+const SIG_RESERVED_LEN: usize = 368;
+/// Indexes of the CPUID family and model in [`SnpReport::cpuid`].
+pub(crate) const CPUID_FAMILY: usize = 0;
+pub(crate) const CPUID_MODEL: usize = 1;
+/// CPUID families 19h (Milan, Genoa) and 1Ah (Turin, Venice), and the
+/// models that name Milan and Genoa.
+const FAMILY_19H: u8 = 0x19;
+const FAMILY_1AH: u8 = 0x1A;
+const MILAN_MODEL: u8 = 0x01;
+const GENOA_MODEL: u8 = 0x11;
+/// The high nibble of the model is the extended model; Turin's is 0 or 1.
+const EXTENDED_MODEL_SHIFT: u32 = 4;
+const TURIN_MAX_EXTENDED_MODEL: u8 = 1;
+/// "Venice": family 1Ah, models 50h..5Fh and C0h..CFh.
+const VENICE_FAMILY: u8 = FAMILY_1AH;
+const VENICE_MODELS_A_FIRST: u8 = 0x50;
+const VENICE_MODELS_A_LAST: u8 = 0x5F;
+const VENICE_MODELS_B_FIRST: u8 = 0xC0;
+const VENICE_MODELS_B_LAST: u8 = 0xCF;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnpReport {
@@ -183,7 +217,7 @@ impl SnpReport {
         o.extend_from_slice(&self.current_tcb.to_le_bytes());
         o.extend_from_slice(&self.platform_info.to_le_bytes());
         o.extend_from_slice(&self.flags.to_le_bytes());
-        o.extend_from_slice(&[0; 4]);
+        o.extend_from_slice(&[0; RESERVED0_LEN]);
         o.extend_from_slice(&self.report_data);
         o.extend_from_slice(&self.measurement);
         o.extend_from_slice(&self.host_data);
@@ -193,21 +227,21 @@ impl SnpReport {
         o.extend_from_slice(&self.report_id_ma);
         o.extend_from_slice(&self.reported_tcb.to_le_bytes());
         o.extend_from_slice(&self.cpuid);
-        o.extend_from_slice(&[0; 21]);
+        o.extend_from_slice(&[0; RESERVED1_LEN]);
         o.extend_from_slice(&self.chip_id);
         o.extend_from_slice(&self.committed_tcb.to_le_bytes());
         o.extend_from_slice(&self.current_version);
-        o.push(0);
+        o.extend_from_slice(&[0; RESERVED2_LEN]);
         o.extend_from_slice(&self.committed_version);
-        o.push(0);
+        o.extend_from_slice(&[0; RESERVED3_LEN]);
         o.extend_from_slice(&self.launch_tcb.to_le_bytes());
         o.extend_from_slice(&self.launch_mit_vector.to_le_bytes());
         o.extend_from_slice(&self.current_mit_vector.to_le_bytes());
-        o.extend_from_slice(&[0; 24]);
+        o.extend_from_slice(&[0; RESERVED5_LEN]);
         for etcb in [&self.current_etcb, &self.launch_etcb, &self.committed_etcb] {
             o.extend_from_slice(&etcb.map(SnpEtcb::to_bytes).unwrap_or([0; SNP_ETCB_LEN]));
         }
-        o.extend_from_slice(&[0; 32]);
+        o.extend_from_slice(&[0; RESERVED7_LEN]);
         o
     }
 
@@ -220,7 +254,7 @@ impl SnpReport {
             o.extend(half.iter().rev());
             o.extend_from_slice(&[0; SIG_COMPONENT_LE_LEN - P384_SCALAR_LEN]);
         }
-        o.extend_from_slice(&[0; 368]);
+        o.extend_from_slice(&[0; SIG_RESERVED_LEN]);
         o
     }
 
@@ -248,9 +282,11 @@ impl SnpReport {
         }
         let [family, model, _stepping] = self.cpuid;
         match (family, model) {
-            (0x19, 0x01) => Some(AmdProduct::Milan),
-            (0x19, 0x11) => Some(AmdProduct::Genoa),
-            (0x1A, m) if m >> 4 <= 1 => Some(AmdProduct::Turin),
+            (FAMILY_19H, MILAN_MODEL) => Some(AmdProduct::Milan),
+            (FAMILY_19H, GENOA_MODEL) => Some(AmdProduct::Genoa),
+            (FAMILY_1AH, m) if m >> EXTENDED_MODEL_SHIFT <= TURIN_MAX_EXTENDED_MODEL => {
+                Some(AmdProduct::Turin)
+            }
             _ => None,
         }
     }
@@ -272,7 +308,7 @@ pub fn verify_snp_report(
     runtime: &GuestRuntimeClaims,
 ) -> Result<AttestationClaims, AttestError> {
     let report = SnpReport::parse(bytes)?;
-    if report.signing_key() != 0 {
+    if report.signing_key() != SNP_SIGNING_KEY_VCEK {
         return Err(AttestError::UnsupportedAlgorithm {
             what: "SNP signing key (only VCEK supported)",
             value: report.signing_key().into(),
@@ -312,7 +348,7 @@ pub fn snp_vesper_claims(
     let tcb = SnpTcbVersion::from_u64(report.reported_tcb);
     let mut claims = AttestationClaims::from_runtime(
         TeeArch::AmdSevSnp,
-        u16::from(tcb.snp) << 8 | u16::from(tcb.tee),
+        u16::from_le_bytes([tcb.tee, tcb.snp]),
         flags,
         report.measurement,
         runtime,
@@ -340,7 +376,12 @@ pub fn verify_snp_report_with_collateral(
 }
 
 fn is_venice_cpuid(cpuid: [u8; 3]) -> bool {
-    cpuid[0] == 0x1A && matches!(cpuid[1], 0x50..=0x5F | 0xC0..=0xCF)
+    cpuid[CPUID_FAMILY] == VENICE_FAMILY
+        && matches!(
+            cpuid[CPUID_MODEL],
+            VENICE_MODELS_A_FIRST..=VENICE_MODELS_A_LAST
+                | VENICE_MODELS_B_FIRST..=VENICE_MODELS_B_LAST
+        )
 }
 
 /// An `ETCB_VERSION` (version-6 reports on Venice): fourteen one-byte SVNs,
@@ -385,7 +426,7 @@ impl SnpEtcb {
     }
 
     /// The SVNs in wire order (the inverse of [`SnpEtcb::svns`]).
-    fn from_svns(b: [u8; 14]) -> Self {
+    fn from_svns(b: [u8; SNP_ETCB_SVNS]) -> Self {
         SnpEtcb {
             ip_key_manager: b[0],
             mp1: b[1],
@@ -406,12 +447,12 @@ impl SnpEtcb {
 
     pub fn to_bytes(self) -> [u8; SNP_ETCB_LEN] {
         let mut b = [0u8; SNP_ETCB_LEN];
-        b[..14].copy_from_slice(&self.svns());
+        b[..SNP_ETCB_SVNS].copy_from_slice(&self.svns());
         b
     }
 
     /// The fourteen SVNs in wire order (byte 0 first).
-    pub fn svns(&self) -> [u8; 14] {
+    pub fn svns(&self) -> [u8; SNP_ETCB_SVNS] {
         [
             self.ip_key_manager,
             self.mp1,

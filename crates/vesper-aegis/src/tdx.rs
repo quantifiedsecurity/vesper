@@ -17,8 +17,8 @@
 
 use crate::chain::{Curve, EcPublicKey, TrustRoot, pem_certificates, verify_chain};
 use crate::claims::{
-    AttestationClaims, ENCLAVE_FLAG_DEBUG_DISABLED, GuestRuntimeClaims, RegisterHash,
-    SupplyChainEvidence, TeeArch, ct_eq, single_extend,
+    AttestationClaims, ENCLAVE_FLAG_DEBUG_DISABLED, GuestRuntimeClaims, REPORT_DATA_LEN,
+    RegisterHash, SHA256_LEN, SupplyChainEvidence, TeeArch, ct_eq, single_extend,
 };
 use crate::error::{AttestError, ParseError};
 use crate::intel::{TdxCollateral, VerifiedTdxQuote, verify_tdx_collateral};
@@ -46,6 +46,20 @@ pub const MAX_SIG_DATA_LEN: usize = 64 * 1024;
 const TDX_BODY_DESCRIPTOR_LEN: usize = 6;
 /// `TDATTRIBUTES.DEBUG` (bit 0).
 pub const TD_ATTRIBUTE_DEBUG: u64 = 1;
+/// `TEE_TCB_SVN` bytes 0 and 1: the TDX module's minor and major SVN.
+pub(crate) const TEE_TCB_SVN_MINOR: usize = 0;
+pub(crate) const TEE_TCB_SVN_MAJOR: usize = 1;
+/// The RTMRs that replay the Loom.lock and `.olean` digests, and the
+/// length extend data is padded to for an RTMR.
+const RTMR_LOOM_LOCK: usize = 2;
+const RTMR_OLEAN: usize = 3;
+const RTMR_EXTEND_DATA_LEN: usize = 48;
+/// Reserved fields of the QE's SGX report body (`qe_report.reserved1` to
+/// `reserved4`), which the PCK signs as zeros.
+const QE_RESERVED1_LEN: usize = 28;
+const QE_RESERVED2_LEN: usize = 32;
+const QE_RESERVED3_LEN: usize = 96;
+const QE_RESERVED4_LEN: usize = 60;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TdxQuoteHeader {
@@ -204,15 +218,15 @@ impl QeReportBody {
         let mut out = Vec::with_capacity(SGX_REPORT_BODY_LEN);
         out.extend_from_slice(&self.cpu_svn);
         out.extend_from_slice(&self.misc_select.to_le_bytes());
-        out.extend_from_slice(&[0; 28]);
+        out.extend_from_slice(&[0; QE_RESERVED1_LEN]);
         out.extend_from_slice(&self.attributes);
         out.extend_from_slice(&self.mr_enclave);
-        out.extend_from_slice(&[0; 32]);
+        out.extend_from_slice(&[0; QE_RESERVED2_LEN]);
         out.extend_from_slice(&self.mr_signer);
-        out.extend_from_slice(&[0; 96]);
+        out.extend_from_slice(&[0; QE_RESERVED3_LEN]);
         out.extend_from_slice(&self.isv_prod_id.to_le_bytes());
         out.extend_from_slice(&self.isv_svn.to_le_bytes());
-        out.extend_from_slice(&[0; 60]);
+        out.extend_from_slice(&[0; QE_RESERVED4_LEN]);
         out.extend_from_slice(&self.report_data);
         out
     }
@@ -376,12 +390,15 @@ impl TdxQuote {
     }
 
     /// The value the QE must place in `qe_report.report_data[0..32]`.
-    pub fn expected_qe_report_data(attestation_key: &[u8; 64], qe_auth_data: &[u8]) -> [u8; 64] {
+    pub fn expected_qe_report_data(
+        attestation_key: &[u8; 64],
+        qe_auth_data: &[u8],
+    ) -> [u8; REPORT_DATA_LEN] {
         let mut ctx = digest::Context::new(&digest::SHA256);
         ctx.update(attestation_key);
         ctx.update(qe_auth_data);
-        let mut out = [0u8; 64];
-        out[..32].copy_from_slice(ctx.finish().as_ref());
+        let mut out = [0u8; REPORT_DATA_LEN];
+        out[..SHA256_LEN].copy_from_slice(ctx.finish().as_ref());
         out
     }
 }
@@ -426,16 +443,24 @@ pub fn tdx_vesper_claims(
         });
     }
     if !ct_eq(
-        &quote.body.rtmr[2],
-        &single_extend(RegisterHash::Sha384, 48, &runtime.loom_lock_blake3),
+        &quote.body.rtmr[RTMR_LOOM_LOCK],
+        &single_extend(
+            RegisterHash::Sha384,
+            RTMR_EXTEND_DATA_LEN,
+            &runtime.loom_lock_blake3,
+        ),
     ) {
         return Err(AttestError::RegisterReplayMismatch {
             register: "RTMR[2]",
         });
     }
     if !ct_eq(
-        &quote.body.rtmr[3],
-        &single_extend(RegisterHash::Sha384, 48, &runtime.olean_spec_mif),
+        &quote.body.rtmr[RTMR_OLEAN],
+        &single_extend(
+            RegisterHash::Sha384,
+            RTMR_EXTEND_DATA_LEN,
+            &runtime.olean_spec_mif,
+        ),
     ) {
         return Err(AttestError::RegisterReplayMismatch {
             register: "RTMR[3]",
@@ -445,7 +470,8 @@ pub fn tdx_vesper_claims(
     if quote.body.td_attributes & TD_ATTRIBUTE_DEBUG == 0 {
         flags |= ENCLAVE_FLAG_DEBUG_DISABLED;
     }
-    let tcb = u16::from(quote.body.tee_tcb_svn[1]) << 8 | u16::from(quote.body.tee_tcb_svn[0]);
+    let svn = &quote.body.tee_tcb_svn;
+    let tcb = u16::from_le_bytes([svn[TEE_TCB_SVN_MINOR], svn[TEE_TCB_SVN_MAJOR]]);
     Ok(AttestationClaims::from_runtime(
         TeeArch::IntelTdx15,
         tcb,

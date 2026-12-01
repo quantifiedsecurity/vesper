@@ -104,6 +104,9 @@ const P256_SCALAR_LEN: usize = 32;
 const P384_SCALAR_LEN: usize = 48;
 /// SEC 1 §2.3.3: an uncompressed point starts with `0x04`.
 pub(crate) const SEC1_UNCOMPRESSED: u8 = 0x04;
+/// The prefix byte, then the X and Y coordinates.
+pub(crate) const SEC1_PREFIX_LEN: usize = 1;
+pub(crate) const EC_POINT_COORDINATES: usize = 2;
 
 /// The DER (ITU-T X.690) bytes `sequence_contents` reads: identifier octets
 /// and short/long length forms.
@@ -113,6 +116,8 @@ mod der {
     pub(super) const LENGTH_OCTETS_MASK: u8 = 0x7f;
     /// A tag octet and a short-form length octet.
     pub(super) const SHORT_HEADER: usize = 2;
+    /// Index of the first length octet, after the tag octet.
+    pub(super) const LENGTH_OCTET: usize = 1;
 }
 
 impl Curve {
@@ -142,12 +147,12 @@ pub struct EcPublicKey {
 impl EcPublicKey {
     /// Build from raw `X || Y` (as embedded in TDX quotes).
     pub fn from_raw_xy(curve: Curve, xy: &[u8]) -> Result<Self, AttestError> {
-        if xy.len() != 2 * curve.scalar_len() {
+        if xy.len() != EC_POINT_COORDINATES * curve.scalar_len() {
             return Err(AttestError::UnexpectedKeyType {
                 what: "raw EC point length",
             });
         }
-        let mut sec1 = Vec::with_capacity(xy.len() + 1);
+        let mut sec1 = Vec::with_capacity(xy.len() + SEC1_PREFIX_LEN);
         sec1.push(SEC1_UNCOMPRESSED);
         sec1.extend_from_slice(xy);
         Ok(EcPublicKey { curve, sec1 })
@@ -155,7 +160,9 @@ impl EcPublicKey {
 
     /// Build from an uncompressed SEC1 point (as in CCA realm tokens).
     pub fn from_sec1(curve: Curve, sec1: &[u8]) -> Result<Self, AttestError> {
-        if sec1.len() != 1 + 2 * curve.scalar_len() || sec1[0] != SEC1_UNCOMPRESSED {
+        if sec1.len() != SEC1_PREFIX_LEN + EC_POINT_COORDINATES * curve.scalar_len()
+            || sec1[0] != SEC1_UNCOMPRESSED
+        {
             return Err(AttestError::UnexpectedKeyType {
                 what: "uncompressed SEC1 point",
             });
@@ -416,6 +423,7 @@ const RAW_CERT_SPKI_END: usize = 11;
 const RAW_CERT_SPKI_ALG_START: usize = 12;
 const RAW_CERT_SPKI_ALG_END: usize = 13;
 const RAW_CERT_OUT_LEN: usize = 14;
+const RAW_CERT_OK: u64 = 0;
 const RAW_CERT_ERR_OUTER: u64 = 1;
 const RAW_CERT_ERR_TRAILING: u64 = 2;
 const RAW_CERT_ERR_TBS: u64 = 3;
@@ -430,7 +438,7 @@ impl<'a> RawCert<'a> {
         let bad = |what: &str| AttestError::CertificateChain(format!("certificate DER: {what}"));
         let mut out = [0u64; RAW_CERT_OUT_LEN];
         match crate::port::vesper::parse_raw_cert(der, &mut out) {
-            0 => Ok(RawCert {
+            RAW_CERT_OK => Ok(RawCert {
                 tbs: &der[out[RAW_CERT_TBS_START] as usize..out[RAW_CERT_TBS_END] as usize],
                 signature_alg: &der
                     [out[RAW_CERT_SIG_ALG_START] as usize..out[RAW_CERT_SIG_ALG_END] as usize],
@@ -464,10 +472,10 @@ pub fn parse_raw_cert_for_bench(der: &[u8]) -> Result<(usize, usize), AttestErro
 }
 
 fn contents(t: &[u8]) -> Option<&[u8]> {
-    let header = if t[1] < der::LONG_FORM {
+    let header = if t[der::LENGTH_OCTET] < der::LONG_FORM {
         der::SHORT_HEADER
     } else {
-        der::SHORT_HEADER + usize::from(t[1] & der::LENGTH_OCTETS_MASK)
+        der::SHORT_HEADER + usize::from(t[der::LENGTH_OCTET] & der::LENGTH_OCTETS_MASK)
     };
     t.get(header..)
 }

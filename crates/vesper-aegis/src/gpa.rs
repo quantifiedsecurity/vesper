@@ -17,6 +17,9 @@ pub const PAGE_4K: u64 = 4096;
 /// Highest page frame number + 1 (52-bit guest physical addresses).
 pub const MAX_PFN: u64 = 1 << 40;
 
+/// Words per interval: its start and end page frames.
+pub(crate) const INTERVAL_WORDS: usize = 2;
+
 /// Disjoint, non-adjacent half-open page-frame intervals, backed by
 /// `@vesper/aegis::gpa` (`[s0, e0, s1, e1, ...]`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -27,7 +30,7 @@ pub(crate) struct IntervalSet {
 impl IntervalSet {
     #[inline]
     fn count(&self) -> u64 {
-        (self.words.len() / 2) as u64
+        (self.words.len() / INTERVAL_WORDS) as u64
     }
 
     /// First page in `[s, e)` that lies in the set.
@@ -42,9 +45,9 @@ impl IntervalSet {
 
     pub(crate) fn insert(&mut self, s: u64, e: u64) {
         let count = self.count();
-        self.words.resize(self.words.len() + 2, 0);
+        self.words.resize(self.words.len() + INTERVAL_WORDS, 0);
         let new_count = crate::port::vesper::gpa_insert(&mut self.words, count, s, e);
-        self.words.truncate((new_count as usize) * 2);
+        self.words.truncate((new_count as usize) * INTERVAL_WORDS);
     }
 
     pub(crate) fn remove(&mut self, s: u64, e: u64) {
@@ -52,9 +55,9 @@ impl IntervalSet {
         if count == 0 {
             return;
         }
-        self.words.resize(self.words.len() + 2, 0);
+        self.words.resize(self.words.len() + INTERVAL_WORDS, 0);
         let new_count = crate::port::vesper::gpa_remove(&mut self.words, count, s, e);
-        self.words.truncate((new_count as usize) * 2);
+        self.words.truncate((new_count as usize) * INTERVAL_WORDS);
     }
 
     pub(crate) fn pages(&self) -> u64 {
@@ -62,7 +65,7 @@ impl IntervalSet {
     }
 
     pub(crate) fn intervals(&self) -> usize {
-        self.words.len() / 2
+        self.words.len() / INTERVAL_WORDS
     }
 
     pub(crate) fn check_access(&self, gpa: u64, len: u64) -> Option<u64> {

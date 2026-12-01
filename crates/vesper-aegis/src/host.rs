@@ -45,7 +45,7 @@
 //! software model of the protocol, not an encrypted-memory implementation.
 
 use crate::error::TeeError;
-use crate::gpa::IntervalSet;
+use crate::gpa::{INTERVAL_WORDS, IntervalSet};
 use crate::linear::{Ledger, Obligation};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -94,6 +94,16 @@ impl UntrustedHostVal<u64> {
     }
 }
 
+/// Results of `@vesper/aegis::host::validate_clock`; any other value is a
+/// jump past the maximum step.
+const CLOCK_OK: u64 = 0;
+const CLOCK_NON_MONOTONIC: u64 = 1;
+
+/// Results of `accept_mmap` and `unmap` in `@vesper/aegis::host` other than
+/// the new interval count (vesper/src/host.ves `MMAP_ERR_*`).
+const MMAP_ERR_INVALID: u64 = u64::MAX;
+const MMAP_ERR_CONFLICT: u64 = u64::MAX - 1;
+
 /// Rejects host clocks that go backwards or jump too far (time is `u64`
 /// nanoseconds on the host-provided clock being validated).
 #[derive(Clone, Debug)]
@@ -117,11 +127,11 @@ impl HostClockValidator {
             None => (0, 0),
         };
         match crate::port::vesper::host_validate_clock(has_prev, prev, self.max_step, t) {
-            0 => {
+            CLOCK_OK => {
                 self.last = Some(t);
                 Ok(t)
             }
-            1 => Err(TeeError::HostTimeNonMonotonic {
+            CLOCK_NON_MONOTONIC => Err(TeeError::HostTimeNonMonotonic {
                 previous: prev,
                 reported: t,
             }),
@@ -166,8 +176,10 @@ impl HostMappingTable {
         requested_len: u64,
     ) -> Result<HostMmapReply, TeeError> {
         let HostMmapReply { addr, len } = reply.raw_bits;
-        let count = (self.mapped.words.len() / 2) as u64;
-        self.mapped.words.resize(self.mapped.words.len() + 2, 0);
+        let count = (self.mapped.words.len() / INTERVAL_WORDS) as u64;
+        self.mapped
+            .words
+            .resize(self.mapped.words.len() + INTERVAL_WORDS, 0);
         let res = crate::port::vesper::host_accept_mmap(
             &mut self.mapped.words,
             count,
@@ -177,14 +189,18 @@ impl HostMappingTable {
             len,
             requested_len,
         );
-        if res == u64::MAX {
-            self.mapped.words.truncate((count as usize) * 2);
+        if res == MMAP_ERR_INVALID {
+            self.mapped
+                .words
+                .truncate((count as usize) * INTERVAL_WORDS);
             Err(TeeError::HostMmapInvalid { addr, len })
-        } else if res == u64::MAX - 1 {
-            self.mapped.words.truncate((count as usize) * 2);
+        } else if res == MMAP_ERR_CONFLICT {
+            self.mapped
+                .words
+                .truncate((count as usize) * INTERVAL_WORDS);
             Err(TeeError::HostMmapOverlap { addr, len })
         } else {
-            self.mapped.words.truncate((res as usize) * 2);
+            self.mapped.words.truncate((res as usize) * INTERVAL_WORDS);
             Ok(HostMmapReply { addr, len })
         }
     }
@@ -195,8 +211,10 @@ impl HostMappingTable {
     /// currently tracked; invalid requests leave all tracked ranges intact.
     pub fn unmap(&mut self, m: HostMmapReply) -> Result<(), TeeError> {
         let HostMmapReply { addr, len } = m;
-        let count = (self.mapped.words.len() / 2) as u64;
-        self.mapped.words.resize(self.mapped.words.len() + 2, 0);
+        let count = (self.mapped.words.len() / INTERVAL_WORDS) as u64;
+        self.mapped
+            .words
+            .resize(self.mapped.words.len() + INTERVAL_WORDS, 0);
         let res = crate::port::vesper::host_unmap(
             &mut self.mapped.words,
             count,
@@ -205,14 +223,18 @@ impl HostMappingTable {
             addr,
             len,
         );
-        if res == u64::MAX {
-            self.mapped.words.truncate((count as usize) * 2);
+        if res == MMAP_ERR_INVALID {
+            self.mapped
+                .words
+                .truncate((count as usize) * INTERVAL_WORDS);
             Err(TeeError::HostMmapInvalid { addr, len })
-        } else if res == u64::MAX - 1 {
-            self.mapped.words.truncate((count as usize) * 2);
+        } else if res == MMAP_ERR_CONFLICT {
+            self.mapped
+                .words
+                .truncate((count as usize) * INTERVAL_WORDS);
             Err(TeeError::HostMmapUntracked { addr, len })
         } else {
-            self.mapped.words.truncate((res as usize) * 2);
+            self.mapped.words.truncate((res as usize) * INTERVAL_WORDS);
             Ok(())
         }
     }

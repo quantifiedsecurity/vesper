@@ -5,8 +5,8 @@
 //! byte arrays, both in reading order; [`Fields`] reads them back in the
 //! same order. The Rust bodies these replace are the seed copy's.
 use crate::cca::{
-    CcaCollection, CcaEndorsement, CcaPlatformClaims, CcaPlatformProfile, CcaRealmClaims,
-    CcaRealmProfile, CcaSwComponent, CcaTbbRotpk, CcaToken, CoseAlg, CoseSign1,
+    CCA_REMS, CcaCollection, CcaEndorsement, CcaPlatformClaims, CcaPlatformProfile, CcaRealmClaims,
+    CcaRealmProfile, CcaSwComponent, CcaTbbRotpk, CcaToken, CoseAlg, CoseSign1, P384_SEC1_LEN,
 };
 use crate::chain::ec_public_key_from_pem;
 use crate::corim::{
@@ -197,7 +197,7 @@ pub(crate) fn parse_error(e: vesper::AErr) -> ParseError {
             limit: e.a as usize,
             value: e.b,
         },
-        5 => ParseError::Cbor {
+        K_CBOR_ERROR => ParseError::Cbor {
             field: CBOR_FIELDS[e.field as usize],
             reason: CBOR_REASONS[e.a as usize],
         },
@@ -365,7 +365,7 @@ const CBOR_REASONS: [&str; 60] = [
 
 /// A failure of a port call that decodes the CBOR item `what`.
 pub(crate) fn cbor_parse_error(mut e: vesper::AErr, what: usize) -> ParseError {
-    if e.kind == 5 && e.field == CBOR_WHAT {
+    if e.kind == K_CBOR_ERROR && e.field == CBOR_WHAT {
         e.field = what as u64;
     }
     parse_error(e)
@@ -374,6 +374,28 @@ pub(crate) fn cbor_parse_error(mut e: vesper::AErr, what: usize) -> ParseError {
 /// The CBOR field index of `realm claims` and `platform claims`.
 pub(crate) const CBOR_REALM_CLAIMS: usize = 0;
 pub(crate) const CBOR_PLATFORM_CLAIMS: usize = 1;
+
+/// A port error of kind `ParseError::Cbor` (vesper/src/cbor.ves
+/// `K_CBOR_ERROR`).
+const K_CBOR_ERROR: u64 = 5;
+
+/// `CBOR_FIELDS` entries of a token collection, a CoRIM and a corim-meta.
+const CBOR_TOKEN_COLLECTION: usize = 30;
+const CBOR_CORIM: usize = 34;
+const CBOR_CORIM_META: usize = 79;
+
+/// Buffer sizes of a CBOR port call: every node takes at least one input
+/// byte and at most four words, the output words stay within twice the
+/// node words, and each buffer keeps some slack for count and presence
+/// words. Scratch grows to at least the node words of the input plus slack.
+const NODE_WORDS_PER_BYTE: usize = 4;
+const NODE_SLACK: usize = 8;
+const SCRATCH_CALL_NODE_SLACK: usize = 16;
+const OUTPUT_WORDS_PER_NODE_WORD: usize = 2;
+const OUTPUT_SLACK: usize = 512;
+const SCRATCH_SLACK: usize = 64;
+/// Room for the `Sig_structure` heads around its byte strings.
+const SIG_STRUCTURE_SLACK: usize = 48;
 
 /// High bit set on a chunk offset when bytes live in scratch `s` rather than `input`.
 const SCRATCH_BIT: u64 = 1 << 62;
@@ -387,11 +409,11 @@ pub(crate) fn cbor_call<T>(
     what: usize,
     run: impl FnOnce(&mut [u64], &mut [u64], &mut [u64]) -> Result<T, vesper::AErr>,
 ) -> Result<(T, Vec<u64>), ParseError> {
-    let mut n = vec![0u64; 4 * input.len() + 8];
+    let mut n = vec![0u64; NODE_WORDS_PER_BYTE * input.len() + NODE_SLACK];
     let mut st = [0u64; CBOR_STACK_WORDS];
     // Output words copy node words or add a presence or count word per
     // claim, well within twice the node buffer.
-    let mut w = vec![0u64; 2 * n.len() + 512];
+    let mut w = vec![0u64; OUTPUT_WORDS_PER_NODE_WORD * n.len() + OUTPUT_SLACK];
     let out = run(&mut n, &mut st, &mut w).map_err(|e| cbor_parse_error(e, what))?;
     let count = w[0] as usize;
     assert!(
@@ -410,9 +432,9 @@ pub(crate) fn cbor_call_scratch<T>(
     mut run: impl FnMut(&mut [u8], &mut [u64], &mut [u64], &mut [u64]) -> Result<T, vesper::AErr>,
 ) -> Result<(T, Vec<u64>, Vec<u8>), ParseError> {
     let mut s = Vec::new();
-    let mut n = vec![0u64; 4 * input.len() + 16];
+    let mut n = vec![0u64; NODE_WORDS_PER_BYTE * input.len() + SCRATCH_CALL_NODE_SLACK];
     let mut st = [0u64; CBOR_STACK_WORDS];
-    let mut w = vec![0u64; 2 * n.len() + 512];
+    let mut w = vec![0u64; OUTPUT_WORDS_PER_NODE_WORD * n.len() + OUTPUT_SLACK];
     loop {
         n[0] = 0;
         w[0] = 0;
@@ -428,8 +450,8 @@ pub(crate) fn cbor_call_scratch<T>(
                 return Ok((out, w, s));
             }
             Err(e) if e.kind == K_NEED_SCRATCH => {
-                let need = (e.a as usize).max(4 * input.len() + 64);
-                let new_len = need.max(s.len().saturating_mul(2) + 64);
+                let need = (e.a as usize).max(NODE_WORDS_PER_BYTE * input.len() + SCRATCH_SLACK);
+                let new_len = need.max(s.len().saturating_mul(2) + SCRATCH_SLACK);
                 s.resize(new_len, 0);
             }
             Err(e) => return Err(cbor_parse_error(e, what)),
@@ -643,7 +665,7 @@ pub enum PortCborValue {
 /// bytes it used, or `None` when the input is not CBOR ciborium accepts.
 pub(crate) fn cbor_value(input: &[u8]) -> Option<(PortCborValue, usize)> {
     // Every node takes at least one input byte and at most four words.
-    let mut w = vec![0u64; 4 * input.len() + 8];
+    let mut w = vec![0u64; NODE_WORDS_PER_BYTE * input.len() + NODE_SLACK];
     let mut st = [0u64; CBOR_STACK_WORDS];
     let used = vesper::cbor_decode(input, &mut w, &mut st).ok()?;
     assert!(
@@ -804,6 +826,10 @@ fn read_sign1(f: &mut CborFields<'_>) -> CoseSign1 {
 
 pub(crate) const CBOR_SIGNED_CORIM: usize = 84;
 pub(crate) const CBOR_REASON_MALFORMED_SIGNED_COSE: u64 = 31;
+/// `CBOR_FIELDS` and `CBOR_REASONS` entries of a `COSE_Sign1` envelope
+/// (vesper/src/cose.ves `F_COSE_SIGN1`, `R_MALFORMED_COSE_SIGN1`).
+pub(crate) const CBOR_COSE_SIGN1: usize = 33;
+pub(crate) const CBOR_REASON_MALFORMED_COSE_SIGN1: u64 = 25;
 
 pub(crate) fn cose_sign1_parse(
     bytes: &[u8],
@@ -818,23 +844,23 @@ pub(crate) fn cose_sign1_parse(
 }
 
 pub(crate) fn cose_sig_structure(protected: &[u8], aad: &[u8], payload: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; protected.len() + aad.len() + payload.len() + 48];
+    let mut out = vec![0u8; protected.len() + aad.len() + payload.len() + SIG_STRUCTURE_SLACK];
     let n = vesper::cose_sig_structure(protected, aad, payload, &mut out) as usize;
     out.truncate(n);
     out
 }
 
-pub(crate) fn cose_key_p384(encoded: &[u8]) -> Result<[u8; 97], AttestError> {
-    let mut n = vec![0u64; 4 * encoded.len() + 8];
+pub(crate) fn cose_key_p384(encoded: &[u8]) -> Result<[u8; P384_SEC1_LEN], AttestError> {
+    let mut n = vec![0u64; NODE_WORDS_PER_BYTE * encoded.len() + NODE_SLACK];
     let mut st = [0u64; CBOR_STACK_WORDS];
-    let mut sec1 = [0u8; 97];
+    let mut sec1 = [0u8; P384_SEC1_LEN];
     vesper::cose_key_p384(encoded, &mut n, &mut st, &mut sec1)
         .map_err(|e| attest_error(e, encoded))?;
     Ok(sec1)
 }
 
 pub(crate) fn cca_token_parse(bytes: &[u8]) -> Result<CcaToken, ParseError> {
-    let ((), w, s) = cbor_call_scratch(bytes, 30, |s, n, st, w| {
+    let ((), w, s) = cbor_call_scratch(bytes, CBOR_TOKEN_COLLECTION, |s, n, st, w| {
         vesper::cca_token_parse(bytes, s, n, st, w)
     })?;
     let mut f = CborFields::with_scratch(&w, bytes, &s);
@@ -1022,7 +1048,7 @@ fn read_comid(f: &mut CborFields<'_>) -> Comid {
 }
 
 pub(crate) fn corim_parse(bytes: &[u8]) -> Result<Corim, ParseError> {
-    let ((), w, s) = cbor_call_scratch(bytes, 34, |s, n, st, w| {
+    let ((), w, s) = cbor_call_scratch(bytes, CBOR_CORIM, |s, n, st, w| {
         vesper::corim_parse(bytes, s, n, st, w)
     })?;
     let mut f = CborFields::with_scratch(&w, bytes, &s);
@@ -1059,7 +1085,7 @@ pub(crate) fn corim_parse(bytes: &[u8]) -> Result<Corim, ParseError> {
 }
 
 pub(crate) fn corim_meta_parse(bytes: &[u8]) -> Result<CorimSigner, ParseError> {
-    let ((), w) = cbor_call(bytes, 79, |n, st, w| {
+    let ((), w) = cbor_call(bytes, CBOR_CORIM_META, |n, st, w| {
         vesper::corim_meta_parse(bytes, n, st, w)
     })?;
     let mut f = CborFields::new(&w, bytes);
@@ -1076,6 +1102,27 @@ fn push_bytes(b: &mut Vec<u8>, s: &[u8]) -> (u64, u64) {
     (off, s.len() as u64)
 }
 
+/// Words that `pack_*` hands to `corim_validate_cca`
+/// (vesper/src/corim_cca.ves): the operation, then for each class ID, mkey,
+/// crypto key and instance its kind.
+const VALIDATE_OP_CORIM: u64 = 0;
+const VALIDATE_OP_PLATFORM_REFS: u64 = 1;
+const VALIDATE_OP_PLATFORM_AK: u64 = 2;
+const CLASS_ID_ABSENT: u64 = 0;
+const CLASS_ID_BYTES: u64 = 1;
+const CLASS_ID_OTHER: u64 = 2;
+const MKEY_ABSENT: u64 = 0;
+const MKEY_TEXT: u64 = 1;
+const MKEY_OTHER: u64 = 2;
+const CRYPTO_KEY_BYTES: u64 = 0;
+const CRYPTO_KEY_PKIX: u64 = 1;
+const CRYPTO_KEY_OTHER: u64 = 2;
+const INSTANCE_ABSENT: u64 = 0;
+const INSTANCE_UEID: u64 = 1;
+const INSTANCE_OTHER: u64 = 2;
+/// `corim_validate_cca` result for a platform (not realm) CoRIM.
+const VALIDATE_MODE_PLATFORM: u64 = 0;
+
 fn pack_plat_refs(c: &Comid, w: &mut Vec<u64>, b: &mut Vec<u8>) {
     w.push(c.reference_values.len() as u64);
     for t in &c.reference_values {
@@ -1084,15 +1131,15 @@ fn pack_plat_refs(c: &Comid, w: &mut Vec<u64>, b: &mut Vec<u8>) {
         w.push(u64::from(t.environment.has_class));
         match &t.environment.class_id {
             None => {
-                w.push(0);
+                w.push(CLASS_ID_ABSENT);
                 w.push(0);
             }
             Some(ClassId::Bytes(bytes)) => {
-                w.push(1);
+                w.push(CLASS_ID_BYTES);
                 w.push(bytes.len() as u64);
             }
             Some(_) => {
-                w.push(2);
+                w.push(CLASS_ID_OTHER);
                 w.push(0);
             }
         }
@@ -1109,18 +1156,18 @@ fn pack_realm_comid(c: &Comid, w: &mut Vec<u64>, b: &mut Vec<u8>) {
         w.push(u64::from(t.environment.has_class));
         match &t.environment.class_id {
             None => {
-                w.push(0);
+                w.push(CLASS_ID_ABSENT);
                 w.push(0);
                 w.push(0);
             }
             Some(ClassId::Bytes(bytes)) => {
                 let (off, len) = push_bytes(b, bytes);
-                w.push(1);
+                w.push(CLASS_ID_BYTES);
                 w.push(off);
                 w.push(len);
             }
             Some(_) => {
-                w.push(2);
+                w.push(CLASS_ID_OTHER);
                 w.push(0);
                 w.push(0);
             }
@@ -1135,18 +1182,18 @@ fn pack_measurements(ms: &[Measurement], copy_digests: bool, w: &mut Vec<u64>, b
         w.push(u64::from(m.has_authorized_by));
         match &m.mkey {
             None => {
-                w.push(0);
+                w.push(MKEY_ABSENT);
                 w.push(0);
                 w.push(0);
             }
             Some(Mkey::Text(t)) => {
                 let (off, len) = push_bytes(b, t.as_bytes());
-                w.push(1);
+                w.push(MKEY_TEXT);
                 w.push(off);
                 w.push(len);
             }
             Some(_) => {
-                w.push(2);
+                w.push(MKEY_OTHER);
                 w.push(0);
                 w.push(0);
             }
@@ -1191,15 +1238,15 @@ fn pack_measurements(ms: &[Measurement], copy_digests: bool, w: &mut Vec<u64>, b
         for ck in &v.cryptokeys {
             match ck {
                 CryptoKey::Bytes(bytes) => {
-                    w.push(0);
+                    w.push(CRYPTO_KEY_BYTES);
                     w.push(bytes.len() as u64);
                 }
                 CryptoKey::PkixBase64Key(_) => {
-                    w.push(1);
+                    w.push(CRYPTO_KEY_PKIX);
                     w.push(0);
                 }
                 CryptoKey::Other(_) => {
-                    w.push(2);
+                    w.push(CRYPTO_KEY_OTHER);
                     w.push(0);
                 }
             }
@@ -1208,33 +1255,33 @@ fn pack_measurements(ms: &[Measurement], copy_digests: bool, w: &mut Vec<u64>, b
 }
 
 fn pack_plat_ak(i: usize, t: &AttestKeyTriple, w: &mut Vec<u64>) {
-    w.push(2);
+    w.push(VALIDATE_OP_PLATFORM_AK);
     w.push(i as u64);
     w.push(u64::from(t.has_conditions));
     w.push(u64::from(t.environment.has_group));
     w.push(u64::from(t.environment.has_class));
     match &t.environment.class_id {
         None => {
-            w.push(0);
+            w.push(CLASS_ID_ABSENT);
             w.push(0);
         }
         Some(ClassId::Bytes(bytes)) => {
-            w.push(1);
+            w.push(CLASS_ID_BYTES);
             w.push(bytes.len() as u64);
         }
         Some(_) => {
-            w.push(2);
+            w.push(CLASS_ID_OTHER);
             w.push(0);
         }
     }
     match &t.environment.instance {
-        None => w.extend_from_slice(&[0, 0, 0]),
+        None => w.extend_from_slice(&[INSTANCE_ABSENT, 0, 0]),
         Some(Instance::Ueid(u)) => {
-            w.push(1);
+            w.push(INSTANCE_UEID);
             w.push(u.len() as u64);
             w.push(u.first().copied().map(u64::from).unwrap_or(0));
         }
-        Some(_) => w.extend_from_slice(&[2, 0, 0]),
+        Some(_) => w.extend_from_slice(&[INSTANCE_OTHER, 0, 0]),
     }
     w.push(t.keys.len() as u64);
     let first_pkix = matches!(t.keys.first(), Some(CryptoKey::PkixBase64Key(_)));
@@ -1250,7 +1297,7 @@ pub(crate) fn corim_validate_cca_and_add(
     let total_aks: usize = corim.comids.iter().map(|c| c.attest_keys.len()).sum();
     let mut w = Vec::new();
     let mut b = Vec::new();
-    w.push(0);
+    w.push(VALIDATE_OP_CORIM);
     match corim.validity {
         None => w.push(0),
         Some(v) => {
@@ -1287,12 +1334,12 @@ pub(crate) fn corim_validate_cca_and_add(
     }
     let mode = vesper::corim_validate_cca(now_sec, &w, &b).map_err(|e| attest_error(e, &b))?;
     let mut next = store.clone();
-    if mode == 0 {
+    if mode == VALIDATE_MODE_PLATFORM {
         for c in &corim.comids {
             if !run_comids {
                 w.clear();
                 b.clear();
-                w.push(1);
+                w.push(VALIDATE_OP_PLATFORM_REFS);
                 pack_plat_refs(c, &mut w, &mut b);
                 vesper::corim_validate_cca(now_sec, &w, &b).map_err(|e| attest_error(e, &b))?;
             }
@@ -1420,6 +1467,25 @@ fn build_realm_ref(t: &ReferenceTriple) -> CcaRealmReference {
     r
 }
 
+/// Initial capacities of the words and bytes handed to `cca_appraise`.
+const APPRAISE_WORDS_CAPACITY: usize = 256;
+const APPRAISE_BYTES_CAPACITY: usize = 2048;
+
+/// The output words of `cca_appraise` (vesper/src/corim_cca.ves): a count,
+/// then the results in this order, one word for each of the `CCA_REMS`
+/// registers.
+const APPRAISAL_OUT_LEN: usize = 16;
+const APPRAISAL_COUNT: usize = 0;
+const APPRAISAL_PLATFORM_REFERENCE: usize = 1;
+const APPRAISAL_SW_COMPONENTS: usize = 2;
+const APPRAISAL_CONFIG: usize = 3;
+const APPRAISAL_MANUFACTURING_CONFIG: usize = 4;
+const APPRAISAL_ROTPKS: usize = 5;
+const APPRAISAL_REALM_REFERENCE: usize = 6;
+const APPRAISAL_REMS_CONSTRAINED: usize = 7;
+const APPRAISAL_PERSONALIZATION: usize = APPRAISAL_REMS_CONSTRAINED + CCA_REMS;
+const APPRAISAL_WORDS: u64 = APPRAISAL_PERSONALIZATION as u64;
+
 pub(crate) fn cca_appraise_with_options(
     verified: &crate::cca::VerifiedCcaToken,
     store: &CcaCorimStore,
@@ -1428,8 +1494,8 @@ pub(crate) fn cca_appraise_with_options(
     let tok = &verified.token;
     let pc = &tok.platform_claims;
     let rc = &tok.realm_claims;
-    let mut w = Vec::with_capacity(256);
-    let mut b = Vec::with_capacity(2048);
+    let mut w = Vec::with_capacity(APPRAISE_WORDS_CAPACITY);
+    let mut b = Vec::with_capacity(APPRAISE_BYTES_CAPACITY);
 
     let push_opt = |w: &mut Vec<u64>, b: &mut Vec<u8>, s: Option<&[u8]>| match s {
         Some(bytes) => {
@@ -1532,18 +1598,19 @@ pub(crate) fn cca_appraise_with_options(
         push_opt(&mut w, &mut b, r.personalization.as_deref());
     }
 
-    let mut w_out = [0u64; 16];
+    let mut w_out = [0u64; APPRAISAL_OUT_LEN];
     vesper::cca_appraise(&w, &b, &mut w_out).map_err(|e| attest_error(e, &b))?;
-    assert_eq!(w_out[0], 11);
+    assert_eq!(w_out[APPRAISAL_COUNT], APPRAISAL_WORDS);
+    let rem = |i: usize| w_out[APPRAISAL_REMS_CONSTRAINED + i] != 0;
     Ok(CcaAppraisal {
-        platform_reference: w_out[1] as usize,
-        sw_components_matched: w_out[2] as usize,
-        config_matched: w_out[3] != 0,
-        manufacturing_config_matched: w_out[4] != 0,
-        rotpks_matched: w_out[5] as usize,
-        realm_reference: w_out[6] as usize,
-        rems_constrained: [w_out[7] != 0, w_out[8] != 0, w_out[9] != 0, w_out[10] != 0],
-        personalization_matched: w_out[11] != 0,
+        platform_reference: w_out[APPRAISAL_PLATFORM_REFERENCE] as usize,
+        sw_components_matched: w_out[APPRAISAL_SW_COMPONENTS] as usize,
+        config_matched: w_out[APPRAISAL_CONFIG] != 0,
+        manufacturing_config_matched: w_out[APPRAISAL_MANUFACTURING_CONFIG] != 0,
+        rotpks_matched: w_out[APPRAISAL_ROTPKS] as usize,
+        realm_reference: w_out[APPRAISAL_REALM_REFERENCE] as usize,
+        rems_constrained: std::array::from_fn(rem),
+        personalization_matched: w_out[APPRAISAL_PERSONALIZATION] != 0,
     })
 }
 

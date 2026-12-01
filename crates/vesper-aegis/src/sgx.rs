@@ -31,9 +31,10 @@ use crate::chain::{
 use crate::claims::ct_eq;
 use crate::error::{AttestError, ParseError};
 use crate::intel::{
-    PckExtensions, QeIdentity, TCB_INFO_VERSION, TCB_TYPE, TcbStatus, TdxCollateral,
-    TdxTcbEvaluation, all_ge, check_embedded_root, check_window, collateral, date, evaluate_qe,
-    parse_pck_extensions, push_unique, verify_signed,
+    ADV_SPAN_WORDS, PckExtensions, QeIdentity, SGX_QE_IDENTITY_ID, SGX_TCB_INFO_ID,
+    TCB_INFO_VERSION, TCB_TYPE, TcbStatus, TdxCollateral, TdxTcbEvaluation, all_ge,
+    check_embedded_root, check_window, collateral, date, evaluate_qe, parse_pck_extensions,
+    push_unique, verify_signed,
 };
 use crate::tdx::{QeReportBody, TdxQuote};
 
@@ -269,7 +270,7 @@ impl SgxTcbInfo {
         let mut bytes = [0u8; SGX_BYTES_TOTAL];
         let mut stack_levels = [0u64; SGX_STACK_MAX_LEVELS * SGX_LVL_STRIDE];
         let mut stack_comps = [0u8; SGX_STACK_MAX_LEVELS * SGX_COMPS_LEN];
-        let mut stack_advs = [0u64; SGX_STACK_MAX_ADVS * 2];
+        let mut stack_advs = [0u64; SGX_STACK_MAX_ADVS * ADV_SPAN_WORDS];
         let mut heap_levels = Vec::new();
         let mut heap_comps = Vec::new();
         let mut heap_advs = Vec::new();
@@ -288,7 +289,7 @@ impl SgxTcbInfo {
             loop {
                 heap_levels.resize(lvl_cap * SGX_LVL_STRIDE, 0);
                 heap_comps.resize(lvl_cap * SGX_COMPS_LEN, 0);
-                heap_advs.resize(adv_cap * 2, 0);
+                heap_advs.resize(adv_cap * ADV_SPAN_WORDS, 0);
                 let retry_rc = crate::port::vesper::parse_sgx_tcb_info(
                     json,
                     &mut out,
@@ -332,7 +333,7 @@ impl SgxTcbInfo {
         };
 
         let id = span_str(out[SGX_OUT_ID_START], out[SGX_OUT_ID_END], "tcbInfo.id")?;
-        if id != "SGX" {
+        if id != SGX_TCB_INFO_ID {
             return Err(collateral("tcbInfo.id", format!("{id:?}, expected SGX")));
         }
         let version = out[SGX_OUT_VERSION] as u32;
@@ -374,7 +375,7 @@ impl SgxTcbInfo {
             let adv_count = levels_buf[base + SGX_LVL_ADV_COUNT] as usize;
             let mut advisory_ids = Vec::with_capacity(adv_count);
             for a in 0..adv_count {
-                let aoff = (adv_start + a) * 2;
+                let aoff = (adv_start + a) * ADV_SPAN_WORDS;
                 advisory_ids
                     .push(span_str(advs_buf[aoff], advs_buf[aoff + 1], "tcbLevels")?.to_owned());
             }
@@ -574,7 +575,7 @@ pub fn verify_sgx_collateral(
         now_ns,
         "QE identity (TCB signing key)",
     )?;
-    let qe_identity = QeIdentity::parse_with_id(&collateral.qe_identity.body, "QE")?;
+    let qe_identity = QeIdentity::parse_with_id(&collateral.qe_identity.body, SGX_QE_IDENTITY_ID)?;
     check_window(
         qe_identity.issue_date,
         qe_identity.next_update,

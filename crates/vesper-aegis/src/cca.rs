@@ -22,12 +22,17 @@
 //! ([`verify_cca_token`]) or endorsed directly by instance ID, as
 //! Veraison's trust anchors do ([`verify_cca_endorsed`]).
 
-use crate::chain::{Curve, EcPublicKey, SEC1_UNCOMPRESSED, TrustRoot, verify_chain};
+use crate::chain::{
+    Curve, EC_POINT_COORDINATES, EcPublicKey, SEC1_PREFIX_LEN, SEC1_UNCOMPRESSED, TrustRoot,
+    verify_chain,
+};
 use crate::claims::{
-    AttestationClaims, ENCLAVE_FLAG_DEBUG_DISABLED, GuestRuntimeClaims, RegisterHash,
+    AttestationClaims, ENCLAVE_FLAG_DEBUG_DISABLED, GuestRuntimeClaims, RegisterHash, SHA384_LEN,
     SupplyChainEvidence, TeeArch, ct_eq, single_extend,
 };
+use crate::corim::COSE_SIGN1_TAG;
 use crate::error::{AttestError, ParseError};
+use crate::port::{CBOR_COSE_SIGN1, CBOR_REASON_MALFORMED_COSE_SIGN1};
 use ring::digest;
 
 pub const CCA_COLLECTION_TAG: u64 = 399;
@@ -78,11 +83,88 @@ pub const MAX_CCA_SW_COMPONENTS: usize = 64;
 pub const CCA_REMS: usize = 4;
 /// An uncompressed P-384 SEC1 point: `0x04 || X || Y`, 48 bytes each.
 const P384_COORD_LEN: usize = 48;
-const P384_SEC1_LEN: usize = 1 + 2 * P384_COORD_LEN;
+pub(crate) const P384_SEC1_LEN: usize = SEC1_PREFIX_LEN + EC_POINT_COORDINATES * P384_COORD_LEN;
 
 /// Security lifecycle states `0x3000..=0x30FF` are "secured"; every other
 /// state (including `0x5000` non-recoverable debug) counts as debug.
 pub const CCA_LIFECYCLE_SECURED: std::ops::RangeInclusive<u64> = 0x3000..=0x30FF;
+
+/// CBOR (RFC 8949) encoding values (vesper/src/cbor.ves `K_*`,
+/// `CBOR_MAJOR_SHIFT`).
+mod cbor {
+    pub(super) const MAJOR_UINT: u8 = 0;
+    pub(super) const MAJOR_NINT: u8 = 1;
+    pub(super) const MAJOR_BYTES: u8 = 2;
+    pub(super) const MAJOR_TEXT: u8 = 3;
+    pub(super) const MAJOR_ARRAY: u8 = 4;
+    pub(super) const MAJOR_MAP: u8 = 5;
+    pub(super) const MAJOR_TAG: u8 = 6;
+    /// The major type sits in the top three bits of the initial byte.
+    pub(super) const MAJOR_SHIFT: u8 = 5;
+    /// Largest argument carried in the initial byte itself.
+    pub(super) const MAX_INLINE_ARG: u64 = 23;
+    /// Additional information for an argument in the next 1, 2, 4 or 8 bytes.
+    pub(super) const ARG_1_BYTE: u8 = 24;
+    pub(super) const ARG_2_BYTES: u8 = 25;
+    pub(super) const ARG_4_BYTES: u8 = 26;
+    pub(super) const ARG_8_BYTES: u8 = 27;
+}
+
+/// COSE (RFC 9053) algorithm and `COSE_Key` values; vesper/src/cose.ves
+/// names `KTY_EC2` and `CRV_P384`.
+mod cose {
+    pub(super) const ALG_ES256: i64 = -7;
+    pub(super) const ALG_ES384: i64 = -35;
+    pub(super) const KEY_KTY: i64 = 1;
+    pub(super) const KTY_EC2: i64 = 2;
+    pub(super) const KEY_CRV: i64 = -1;
+    pub(super) const CRV_P384: i64 = 2;
+    pub(super) const KEY_X: i64 = -2;
+    pub(super) const KEY_Y: i64 = -3;
+    /// Entries of an EC2 `COSE_Key`: kty, crv, x and y.
+    pub(super) const EC2_KEY_ENTRIES: u64 = 4;
+    /// Items of a `COSE_Sign1` array: protected, unprotected, payload and
+    /// signature.
+    pub(super) const SIGN1_ITEMS: u64 = 4;
+    /// Protected headers `{1: -7}` (ES256) and `{1: -35}` (ES384).
+    pub(super) const PROTECTED_ES256: &[u8] = &[0xa1, 0x01, 0x26];
+    pub(super) const PROTECTED_ES384: &[u8] = &[0xa1, 0x01, 0x38, 0x22];
+}
+
+/// Profiles written by [`CcaRealmClaims::to_cbor`] and
+/// [`CcaPlatformClaims::to_cbor`].
+const REALM_PROFILE_2023: &str = "tag:arm.com,2023:realm#1.0.0";
+const PLATFORM_PROFILE_2023: &str = "tag:arm.com,2023:cca_platform#1.0.0";
+
+/// Map entries of an encoded TBB RoTPK (name, index, hash), the entries a
+/// software component always has (measurement value, signer ID), a realm
+/// token (all eight claims), the claims a platform token always has
+/// (profile, challenge, implementation ID, instance ID, lifecycle, hash
+/// algorithm) and a token collection (platform and realm token).
+const ROTPK_ENTRIES: u64 = 3;
+const SW_COMPONENT_REQUIRED_ENTRIES: usize = 2;
+const REALM_CLAIMS_ENTRIES: u64 = 8;
+const PLATFORM_REQUIRED_ENTRIES: usize = 6;
+const COLLECTION_ENTRIES: u64 = 2;
+
+/// Initial capacities of encoders: a claims map, an EC2 `COSE_Key`, and the
+/// head bytes around a collection's or a `COSE_Sign1`'s byte strings.
+const CLAIMS_CAPACITY: usize = 512;
+const COSE_KEY_CAPACITY: usize = 112;
+const COLLECTION_HEAD_SLACK: usize = 32;
+const SIGN1_HEAD_SLACK: usize = 24;
+
+/// Domain separator of [`cca_rim_measurement`], and the byte that ends the
+/// algorithm name.
+const CCA_RIM_DOMAIN: &[u8] = b"vesper-aegis/cca-rim/v1\0";
+const RIM_ALGO_TERMINATOR: &[u8] = &[0];
+
+/// The REMs that carry Loom.lock and the `.olean` digest.
+const REM_LOOM_LOCK: usize = 2;
+const REM_OLEAN: usize = 3;
+
+/// The realm token carries no security version to normalize.
+const CCA_TCB_SVN: u16 = 0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CcaRealmClaims {
@@ -129,11 +211,11 @@ pub struct CcaTbbRotpk {
 impl CcaTbbRotpk {
     fn encode_cbor(&self, out: &mut Vec<u8>) {
         use keys::*;
-        cbor_head(out, 5, 3);
+        cbor_head(out, cbor::MAJOR_MAP, ROTPK_ENTRIES);
         cbor_int(out, ROTPK_NAME);
         cbor_text(out, &self.name);
         cbor_int(out, ROTPK_INDEX);
-        cbor_head(out, 0, self.index);
+        cbor_head(out, cbor::MAJOR_UINT, self.index);
         cbor_int(out, ROTPK_HASH);
         cbor_bytes(out, &self.hash);
     }
@@ -158,10 +240,10 @@ impl CcaSwComponent {
     fn encode_cbor(&self, out: &mut Vec<u8>) {
         use keys::*;
         let n = usize::from(self.measurement_type.is_some())
-            + 2
+            + SW_COMPONENT_REQUIRED_ENTRIES
             + usize::from(self.version.is_some())
             + usize::from(self.measurement_description.is_some());
-        cbor_head(out, 5, n as u64);
+        cbor_head(out, cbor::MAJOR_MAP, n as u64);
         if let Some(t) = &self.measurement_type {
             cbor_int(out, SW_MEASUREMENT_TYPE);
             cbor_text(out, t);
@@ -190,39 +272,39 @@ fn algo_name(h: RegisterHash) -> &'static str {
 }
 
 fn cbor_head(out: &mut Vec<u8>, major: u8, n: u64) {
-    let base = major << 5;
-    if n <= 23 {
+    let base = major << cbor::MAJOR_SHIFT;
+    if n <= cbor::MAX_INLINE_ARG {
         out.push(base | n as u8);
     } else if n <= u8::MAX as u64 {
-        out.push(base | 24);
+        out.push(base | cbor::ARG_1_BYTE);
         out.push(n as u8);
     } else if n <= u16::MAX as u64 {
-        out.push(base | 25);
+        out.push(base | cbor::ARG_2_BYTES);
         out.extend_from_slice(&(n as u16).to_be_bytes());
     } else if n <= u32::MAX as u64 {
-        out.push(base | 26);
+        out.push(base | cbor::ARG_4_BYTES);
         out.extend_from_slice(&(n as u32).to_be_bytes());
     } else {
-        out.push(base | 27);
+        out.push(base | cbor::ARG_8_BYTES);
         out.extend_from_slice(&n.to_be_bytes());
     }
 }
 
 fn cbor_int(out: &mut Vec<u8>, v: i64) {
     if v >= 0 {
-        cbor_head(out, 0, v as u64);
+        cbor_head(out, cbor::MAJOR_UINT, v as u64);
     } else {
-        cbor_head(out, 1, (-1i128 - i128::from(v)) as u64);
+        cbor_head(out, cbor::MAJOR_NINT, (-1i128 - i128::from(v)) as u64);
     }
 }
 
 fn cbor_bytes(out: &mut Vec<u8>, b: &[u8]) {
-    cbor_head(out, 2, b.len() as u64);
+    cbor_head(out, cbor::MAJOR_BYTES, b.len() as u64);
     out.extend_from_slice(b);
 }
 
 fn cbor_text(out: &mut Vec<u8>, s: &str) {
-    cbor_head(out, 3, s.len() as u64);
+    cbor_head(out, cbor::MAJOR_TEXT, s.len() as u64);
     out.extend_from_slice(s.as_bytes());
 }
 
@@ -306,7 +388,7 @@ pub struct CoseSign1 {
 impl CoseSign1 {
     /// Decode a tagged `COSE_Sign1` (RFC 8152 tag 18) via the Vesper port.
     pub fn from_tagged_slice(bytes: &[u8]) -> Result<Self, ParseError> {
-        crate::port::cose_sign1_parse(bytes, 33, 25)
+        crate::port::cose_sign1_parse(bytes, CBOR_COSE_SIGN1, CBOR_REASON_MALFORMED_COSE_SIGN1)
     }
 
     /// Encode RFC 8152 §4.4 `Sig_structure` TBS bytes via the Vesper port.
@@ -328,10 +410,10 @@ impl CcaRealmClaims {
 
     pub fn to_cbor(&self) -> Vec<u8> {
         use keys::*;
-        let mut out = Vec::with_capacity(512);
-        cbor_head(&mut out, 5, 8);
+        let mut out = Vec::with_capacity(CLAIMS_CAPACITY);
+        cbor_head(&mut out, cbor::MAJOR_MAP, REALM_CLAIMS_ENTRIES);
         cbor_int(&mut out, PROFILE);
-        cbor_text(&mut out, "tag:arm.com,2023:realm#1.0.0");
+        cbor_text(&mut out, REALM_PROFILE_2023);
         cbor_int(&mut out, CHALLENGE);
         cbor_bytes(&mut out, &self.challenge);
         cbor_int(&mut out, REALM_PERSONALIZATION);
@@ -345,7 +427,11 @@ impl CcaRealmClaims {
         cbor_int(&mut out, REALM_INITIAL_MEASUREMENT);
         cbor_bytes(&mut out, &self.initial_measurement);
         cbor_int(&mut out, REALM_EXTENSIBLE_MEASUREMENTS);
-        cbor_head(&mut out, 4, self.extensible_measurements.len() as u64);
+        cbor_head(
+            &mut out,
+            cbor::MAJOR_ARRAY,
+            self.extensible_measurements.len() as u64,
+        );
         for rem in &self.extensible_measurements {
             cbor_bytes(&mut out, rem);
         }
@@ -367,15 +453,15 @@ impl CcaPlatformClaims {
 
     pub fn to_cbor(&self) -> Vec<u8> {
         use keys::*;
-        let mut out = Vec::with_capacity(512);
-        let n = 6
+        let mut out = Vec::with_capacity(CLAIMS_CAPACITY);
+        let n = PLATFORM_REQUIRED_ENTRIES
             + usize::from(!self.sw_components.is_empty())
             + usize::from(self.config.is_some())
             + usize::from(self.manufacturing_config.is_some())
             + usize::from(!self.tbb_rotpks.is_empty());
-        cbor_head(&mut out, 5, n as u64);
+        cbor_head(&mut out, cbor::MAJOR_MAP, n as u64);
         cbor_int(&mut out, PROFILE);
-        cbor_text(&mut out, "tag:arm.com,2023:cca_platform#1.0.0");
+        cbor_text(&mut out, PLATFORM_PROFILE_2023);
         cbor_int(&mut out, CHALLENGE);
         cbor_bytes(&mut out, &self.challenge);
         cbor_int(&mut out, PLATFORM_IMPLEMENTATION_ID);
@@ -383,12 +469,12 @@ impl CcaPlatformClaims {
         cbor_int(&mut out, PLATFORM_INSTANCE_ID);
         cbor_bytes(&mut out, &self.instance_id);
         cbor_int(&mut out, PLATFORM_LIFECYCLE);
-        cbor_head(&mut out, 0, self.lifecycle);
+        cbor_head(&mut out, cbor::MAJOR_UINT, self.lifecycle);
         cbor_int(&mut out, PLATFORM_HASH_ALGO);
         cbor_text(&mut out, algo_name(self.hash_algo));
         if !self.sw_components.is_empty() {
             cbor_int(&mut out, PLATFORM_SW_COMPONENTS);
-            cbor_head(&mut out, 4, self.sw_components.len() as u64);
+            cbor_head(&mut out, cbor::MAJOR_ARRAY, self.sw_components.len() as u64);
             for c in &self.sw_components {
                 c.encode_cbor(&mut out);
             }
@@ -403,7 +489,7 @@ impl CcaPlatformClaims {
         }
         if !self.tbb_rotpks.is_empty() {
             cbor_int(&mut out, PLATFORM_TBB_ROTPK);
-            cbor_head(&mut out, 4, self.tbb_rotpks.len() as u64);
+            cbor_head(&mut out, cbor::MAJOR_ARRAY, self.tbb_rotpks.len() as u64);
             for r in &self.tbb_rotpks {
                 r.encode_cbor(&mut out);
             }
@@ -414,9 +500,10 @@ impl CcaPlatformClaims {
 
 /// Encode a CCA token collection from two tagged COSE_Sign1 encodings.
 pub fn encode_collection(platform_sign1: &[u8], realm_sign1: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(platform_sign1.len() + realm_sign1.len() + 32);
-    cbor_head(&mut out, 6, CCA_COLLECTION_TAG);
-    cbor_head(&mut out, 5, 2);
+    let mut out =
+        Vec::with_capacity(platform_sign1.len() + realm_sign1.len() + COLLECTION_HEAD_SLACK);
+    cbor_head(&mut out, cbor::MAJOR_TAG, CCA_COLLECTION_TAG);
+    cbor_head(&mut out, cbor::MAJOR_MAP, COLLECTION_ENTRIES);
     cbor_int(&mut out, CCA_PLATFORM_TOKEN_KEY);
     cbor_bytes(&mut out, platform_sign1);
     cbor_int(&mut out, CCA_REALM_TOKEN_KEY);
@@ -438,8 +525,8 @@ pub struct CcaToken {
 
 pub(crate) fn sign1_curve(sign1: &CoseSign1, what: &'static str) -> Result<Curve, AttestError> {
     match sign1.alg {
-        CoseAlg::Assigned(-7) => Ok(Curve::P256),
-        CoseAlg::Assigned(-35) => Ok(Curve::P384),
+        CoseAlg::Assigned(cose::ALG_ES256) => Ok(Curve::P256),
+        CoseAlg::Assigned(cose::ALG_ES384) => Ok(Curve::P384),
         CoseAlg::Assigned(a) => Err(AttestError::UnsupportedAlgorithm { what, value: a }),
         _ => Err(AttestError::UnsupportedAlgorithm { what, value: 0 }),
     }
@@ -477,28 +564,31 @@ pub fn encode_realm_cose_key(sec1: &[u8]) -> Vec<u8> {
         sec1.len() == P384_SEC1_LEN && sec1[0] == SEC1_UNCOMPRESSED,
         "uncompressed P-384 point"
     );
-    let mut out = Vec::with_capacity(112);
-    cbor_head(&mut out, 5, 4);
-    cbor_int(&mut out, 1);
-    cbor_int(&mut out, 2);
-    cbor_int(&mut out, -1);
-    cbor_int(&mut out, 2);
-    cbor_int(&mut out, -2);
-    cbor_bytes(&mut out, &sec1[1..=P384_COORD_LEN]);
-    cbor_int(&mut out, -3);
-    cbor_bytes(&mut out, &sec1[1 + P384_COORD_LEN..]);
+    let mut out = Vec::with_capacity(COSE_KEY_CAPACITY);
+    cbor_head(&mut out, cbor::MAJOR_MAP, cose::EC2_KEY_ENTRIES);
+    cbor_int(&mut out, cose::KEY_KTY);
+    cbor_int(&mut out, cose::KTY_EC2);
+    cbor_int(&mut out, cose::KEY_CRV);
+    cbor_int(&mut out, cose::CRV_P384);
+    cbor_int(&mut out, cose::KEY_X);
+    cbor_bytes(
+        &mut out,
+        &sec1[SEC1_PREFIX_LEN..SEC1_PREFIX_LEN + P384_COORD_LEN],
+    );
+    cbor_int(&mut out, cose::KEY_Y);
+    cbor_bytes(&mut out, &sec1[SEC1_PREFIX_LEN + P384_COORD_LEN..]);
     out
 }
 
 /// Normalized 48-byte measurement for a CCA RIM:
 /// `SHA-384("vesper-aegis/cca-rim/v1\0" || algo || 0 || rim)`.
-pub fn cca_rim_measurement(hash_algo: RegisterHash, rim: &[u8]) -> [u8; 48] {
+pub fn cca_rim_measurement(hash_algo: RegisterHash, rim: &[u8]) -> [u8; SHA384_LEN] {
     let mut ctx = digest::Context::new(&digest::SHA384);
-    ctx.update(b"vesper-aegis/cca-rim/v1\0");
+    ctx.update(CCA_RIM_DOMAIN);
     ctx.update(algo_name(hash_algo).as_bytes());
-    ctx.update(&[0]);
+    ctx.update(RIM_ALGO_TERMINATOR);
     ctx.update(rim);
-    let mut out = [0u8; 48];
+    let mut out = [0u8; SHA384_LEN];
     out.copy_from_slice(ctx.finish().as_ref());
     out
 }
@@ -623,14 +713,22 @@ pub fn cca_vesper_claims(
         });
     }
     if !measurement_eq(
-        &rc.extensible_measurements[2],
-        &single_extend(rc.hash_algo, 64, &runtime.loom_lock_blake3),
+        &rc.extensible_measurements[REM_LOOM_LOCK],
+        &single_extend(
+            rc.hash_algo,
+            CCA_MAX_MEASUREMENT_LEN,
+            &runtime.loom_lock_blake3,
+        ),
     ) {
         return Err(AttestError::RegisterReplayMismatch { register: "REM[2]" });
     }
     if !measurement_eq(
-        &rc.extensible_measurements[3],
-        &single_extend(rc.hash_algo, 64, &runtime.olean_spec_mif),
+        &rc.extensible_measurements[REM_OLEAN],
+        &single_extend(
+            rc.hash_algo,
+            CCA_MAX_MEASUREMENT_LEN,
+            &runtime.olean_spec_mif,
+        ),
     ) {
         return Err(AttestError::RegisterReplayMismatch { register: "REM[3]" });
     }
@@ -641,7 +739,7 @@ pub fn cca_vesper_claims(
     };
     Ok(AttestationClaims::from_runtime(
         TeeArch::ArmCcaRealm,
-        0,
+        CCA_TCB_SVN,
         flags,
         cca_rim_measurement(
             rc.hash_algo,
@@ -677,16 +775,16 @@ pub fn verify_cca_token(
 /// tests to produce tokens; verification never calls it.
 pub fn build_sign1(curve: Curve, payload: Vec<u8>, sign: impl FnOnce(&[u8]) -> Vec<u8>) -> Vec<u8> {
     let prot: &[u8] = match curve {
-        Curve::P256 => &[0xa1, 0x01, 0x26],
-        Curve::P384 => &[0xa1, 0x01, 0x38, 0x22],
+        Curve::P256 => cose::PROTECTED_ES256,
+        Curve::P384 => cose::PROTECTED_ES384,
     };
     let tbs = crate::port::cose_sig_structure(prot, b"", &payload);
     let sig = sign(&tbs);
-    let mut out = Vec::with_capacity(prot.len() + payload.len() + sig.len() + 24);
-    cbor_head(&mut out, 6, 18);
-    cbor_head(&mut out, 4, 4);
+    let mut out = Vec::with_capacity(prot.len() + payload.len() + sig.len() + SIGN1_HEAD_SLACK);
+    cbor_head(&mut out, cbor::MAJOR_TAG, COSE_SIGN1_TAG);
+    cbor_head(&mut out, cbor::MAJOR_ARRAY, cose::SIGN1_ITEMS);
     cbor_bytes(&mut out, prot);
-    cbor_head(&mut out, 5, 0);
+    cbor_head(&mut out, cbor::MAJOR_MAP, 0);
     cbor_bytes(&mut out, &payload);
     cbor_bytes(&mut out, &sig);
     out

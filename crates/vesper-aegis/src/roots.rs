@@ -21,7 +21,9 @@
 //! own endorsement service), so none is pinned.
 
 use crate::chain::TrustRoot;
+use crate::claims::SHA256_LEN;
 use crate::error::AttestError;
+use crate::intel::{HEX_DIGITS_PER_BYTE, NIBBLE_BITS};
 use ring::digest;
 
 /// One pinned certificate.
@@ -51,13 +53,17 @@ impl PinnedCert {
     }
 }
 
-const fn hex32(s: &str) -> [u8; 32] {
+const fn hex32(s: &str) -> [u8; SHA256_LEN] {
     let b = s.as_bytes();
-    assert!(b.len() == 64, "SHA-256 hex must be 64 characters");
-    let mut out = [0u8; 32];
+    assert!(
+        b.len() == HEX_DIGITS_PER_BYTE * SHA256_LEN,
+        "SHA-256 hex must be 64 characters"
+    );
+    let mut out = [0u8; SHA256_LEN];
     let mut i = 0;
-    while i < 32 {
-        out[i] = (nibble(b[2 * i]) << 4) | nibble(b[2 * i + 1]);
+    while i < SHA256_LEN {
+        out[i] = (nibble(b[HEX_DIGITS_PER_BYTE * i]) << NIBBLE_BITS)
+            | nibble(b[HEX_DIGITS_PER_BYTE * i + 1]);
         i += 1;
     }
     out

@@ -16,6 +16,36 @@ pub const CLAIMS_WIRE_LEN: usize = 128;
 /// Domain separator for the report-data binding (`report_data[0..48]`).
 pub const REPORT_DATA_DOMAIN: &[u8] = b"vesper-aegis/report-data/v1\0";
 
+/// Digest lengths of SHA-256, SHA-384 and SHA-512.
+pub(crate) const SHA256_LEN: usize = 32;
+pub(crate) const SHA384_LEN: usize = 48;
+const SHA512_LEN: usize = 64;
+
+/// The report data a guest requests from hardware: a SHA-384 binding,
+/// zero-padded.
+pub(crate) const REPORT_DATA_LEN: usize = 64;
+
+/// Bytes of the channel binding the wire struct carries.
+const CHAN_BINDING_PREFIX_LEN: usize = 8;
+
+/// Field offsets of [`AegisAttestationClaimsWire`]; each field ends where
+/// the next begins, and the last ends at [`CLAIMS_WIRE_LEN`].
+const WIRE_ARCH_TAG: usize = 0;
+const WIRE_TCB_SVN: usize = 2;
+const WIRE_ENCLAVE_FLAGS: usize = 4;
+const WIRE_MR_ENCLAVE: usize = 8;
+const WIRE_LOOM_LOCK: usize = 56;
+const WIRE_OLEAN_MIF: usize = 88;
+const WIRE_CHAN_BINDING_PREFIX: usize = 120;
+
+/// Byte positions of the SEV-SNP `TCB_VERSION` components in the
+/// Milan/Genoa layout (bytes 2..6 are reserved).
+pub(crate) const TCB_BOOTLOADER_BYTE: usize = 0;
+pub(crate) const TCB_TEE_BYTE: usize = 1;
+pub(crate) const TCB_RESERVED_BYTES: std::ops::Range<usize> = 2..6;
+pub(crate) const TCB_SNP_BYTE: usize = 6;
+pub(crate) const TCB_MICROCODE_BYTE: usize = 7;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum TeeArch {
@@ -25,11 +55,15 @@ pub enum TeeArch {
 }
 
 impl TeeArch {
+    const TAG_TDX: u16 = TeeArch::IntelTdx15 as u16;
+    const TAG_SNP: u16 = TeeArch::AmdSevSnp as u16;
+    const TAG_CCA: u16 = TeeArch::ArmCcaRealm as u16;
+
     pub fn from_tag(tag: u16) -> Option<Self> {
         match tag {
-            1 => Some(TeeArch::IntelTdx15),
-            2 => Some(TeeArch::AmdSevSnp),
-            3 => Some(TeeArch::ArmCcaRealm),
+            Self::TAG_TDX => Some(TeeArch::IntelTdx15),
+            Self::TAG_SNP => Some(TeeArch::AmdSevSnp),
+            Self::TAG_CCA => Some(TeeArch::ArmCcaRealm),
             _ => None,
         }
     }
@@ -63,14 +97,14 @@ pub struct GuestRuntimeClaims {
 impl GuestRuntimeClaims {
     /// The 64-byte report data a Vesper guest requests from hardware:
     /// `SHA-384(REPORT_DATA_DOMAIN || channel_binding || loom || olean) || 0^16`.
-    pub fn report_data(&self) -> [u8; 64] {
+    pub fn report_data(&self) -> [u8; REPORT_DATA_LEN] {
         let mut ctx = digest::Context::new(&digest::SHA384);
         ctx.update(REPORT_DATA_DOMAIN);
         ctx.update(&self.channel_binding);
         ctx.update(&self.loom_lock_blake3);
         ctx.update(&self.olean_spec_mif);
-        let mut out = [0u8; 64];
-        out[..48].copy_from_slice(ctx.finish().as_ref());
+        let mut out = [0u8; REPORT_DATA_LEN];
+        out[..SHA384_LEN].copy_from_slice(ctx.finish().as_ref());
         out
     }
 }
@@ -93,11 +127,6 @@ pub enum RegisterHash {
     Sha384,
     Sha512,
 }
-
-/// Digest lengths of SHA-256, SHA-384 and SHA-512.
-const SHA256_LEN: usize = 32;
-const SHA384_LEN: usize = 48;
-const SHA512_LEN: usize = 64;
 
 impl RegisterHash {
     pub fn len(self) -> usize {
@@ -129,7 +158,7 @@ pub fn single_extend(hash: RegisterHash, pad_to: usize, data: &[u8; 32]) -> Vec<
     let mut ctx = digest::Context::new(hash.algorithm());
     ctx.update(&vec![0u8; hash.len()]);
     ctx.update(data);
-    ctx.update(&vec![0u8; pad_to.saturating_sub(32)]);
+    ctx.update(&vec![0u8; pad_to.saturating_sub(data.len())]);
     ctx.finish().as_ref().to_vec()
 }
 
@@ -152,24 +181,20 @@ impl SnpTcbVersion {
     pub fn from_u64(raw: u64) -> Self {
         let b = raw.to_le_bytes();
         SnpTcbVersion {
-            bootloader: b[0],
-            tee: b[1],
-            snp: b[6],
-            microcode: b[7],
+            bootloader: b[TCB_BOOTLOADER_BYTE],
+            tee: b[TCB_TEE_BYTE],
+            snp: b[TCB_SNP_BYTE],
+            microcode: b[TCB_MICROCODE_BYTE],
         }
     }
 
     pub fn to_u64(self) -> u64 {
-        u64::from_le_bytes([
-            self.bootloader,
-            self.tee,
-            0,
-            0,
-            0,
-            0,
-            self.snp,
-            self.microcode,
-        ])
+        let mut b = [0u8; size_of::<u64>()];
+        b[TCB_BOOTLOADER_BYTE] = self.bootloader;
+        b[TCB_TEE_BYTE] = self.tee;
+        b[TCB_SNP_BYTE] = self.snp;
+        b[TCB_MICROCODE_BYTE] = self.microcode;
+        u64::from_le_bytes(b)
     }
 }
 
@@ -209,8 +234,8 @@ impl AttestationClaims {
         if runtime.olean_spec_mif != [0u8; 32] {
             enclave_flags |= ENCLAVE_FLAG_LEAN_VERIFIED;
         }
-        let mut chan_binding_prefix = [0u8; 8];
-        chan_binding_prefix.copy_from_slice(&runtime.channel_binding[..8]);
+        let mut chan_binding_prefix = [0u8; CHAN_BINDING_PREFIX_LEN];
+        chan_binding_prefix.copy_from_slice(&runtime.channel_binding[..CHAN_BINDING_PREFIX_LEN]);
         AttestationClaims {
             arch,
             tcb_svn,
@@ -254,13 +279,13 @@ pub struct AegisAttestationClaimsWire {
 impl AegisAttestationClaimsWire {
     pub fn encode(&self) -> [u8; CLAIMS_WIRE_LEN] {
         let mut out = [0u8; CLAIMS_WIRE_LEN];
-        out[0..2].copy_from_slice(&self.tee_arch_tag.to_le_bytes());
-        out[2..4].copy_from_slice(&self.tcb_svn.to_le_bytes());
-        out[4..8].copy_from_slice(&self.enclave_flags.to_le_bytes());
-        out[8..56].copy_from_slice(&self.mr_enclave_sha384);
-        out[56..88].copy_from_slice(&self.loom_lock_blake3);
-        out[88..120].copy_from_slice(&self.olean_spec_mif);
-        out[120..128].copy_from_slice(&self.chan_binding_prefix);
+        out[WIRE_ARCH_TAG..WIRE_TCB_SVN].copy_from_slice(&self.tee_arch_tag.to_le_bytes());
+        out[WIRE_TCB_SVN..WIRE_ENCLAVE_FLAGS].copy_from_slice(&self.tcb_svn.to_le_bytes());
+        out[WIRE_ENCLAVE_FLAGS..WIRE_MR_ENCLAVE].copy_from_slice(&self.enclave_flags.to_le_bytes());
+        out[WIRE_MR_ENCLAVE..WIRE_LOOM_LOCK].copy_from_slice(&self.mr_enclave_sha384);
+        out[WIRE_LOOM_LOCK..WIRE_OLEAN_MIF].copy_from_slice(&self.loom_lock_blake3);
+        out[WIRE_OLEAN_MIF..WIRE_CHAN_BINDING_PREFIX].copy_from_slice(&self.olean_spec_mif);
+        out[WIRE_CHAN_BINDING_PREFIX..CLAIMS_WIRE_LEN].copy_from_slice(&self.chan_binding_prefix);
         out
     }
 

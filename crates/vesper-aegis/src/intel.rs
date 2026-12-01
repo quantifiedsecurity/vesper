@@ -32,7 +32,7 @@ use crate::chain::{
     verify_chain_with_crls,
 };
 use crate::error::AttestError;
-use crate::tdx::{QeReportBody, TdxQuote};
+use crate::tdx::{QeReportBody, TEE_TCB_SVN_MAJOR, TEE_TCB_SVN_MINOR, TdxQuote};
 use crate::time::{iso8601_utc_to_unix, unix_seconds};
 
 /// Intel SGX extension in PCK certificates.
@@ -164,8 +164,8 @@ impl SignedCollateral {
     /// field's JSON value exactly as it appears in the response.
     pub fn from_pcs_response(response: &[u8], field: &'static str) -> Result<Self, AttestError> {
         let field_kind = match field {
-            "tcbInfo" => PCS_FIELD_TCB_INFO,
-            "enclaveIdentity" => PCS_FIELD_ENCLAVE_IDENTITY,
+            PCS_TCB_INFO => PCS_FIELD_TCB_INFO,
+            PCS_ENCLAVE_IDENTITY => PCS_FIELD_ENCLAVE_IDENTITY,
             _ => return Err(collateral("PCS response", format!("missing {field}"))),
         };
         let mut out = [0u64; PCS_OUT_LEN];
@@ -433,6 +433,38 @@ const QE_ERR_CAPACITY: u64 = 3;
 const QE_STACK_MAX_LEVELS: usize = 32;
 const QE_STACK_MAX_ADVS: usize = 64;
 
+/// Sizes of the QE identity's MISCSELECT (and mask), ATTRIBUTES (and mask)
+/// and MRSIGNER in the parser's byte output.
+const QE_MISC_LEN: usize = 4;
+const QE_ATTR_LEN: usize = 16;
+const QE_MRSIGNER_LEN: usize = 32;
+
+/// Words per advisory ID in the parsers' advisory output: its start and
+/// end offset.
+pub(crate) const ADV_SPAN_WORDS: usize = 2;
+
+/// The `id` of each collateral document this crate reads: TDX TCB info,
+/// the TD QE identity, SGX TCB info and the SGX QE identity.
+const TDX_TCB_INFO_ID: &str = "TDX";
+const TD_QE_IDENTITY_ID: &str = "TD_QE";
+pub(crate) const SGX_TCB_INFO_ID: &str = "SGX";
+pub(crate) const SGX_QE_IDENTITY_ID: &str = "QE";
+
+/// The `id` prefix of a `tdxModuleIdentities` entry (`TDX_<major>`).
+const TDX_MODULE_ID_PREFIX: &str = "TDX_";
+
+/// TDX components 0 and 1 are covered by the module identity's own levels
+/// when `tdxModuleIdentities` is used.
+const TDX_MODULE_COMPONENTS: usize = 2;
+
+/// The fields of a PCS/PCCS response that carry a signed body.
+const PCS_TCB_INFO: &str = "tcbInfo";
+const PCS_ENCLAVE_IDENTITY: &str = "enclaveIdentity";
+
+/// Two hexadecimal digits per byte, four bits each.
+pub(crate) const HEX_DIGITS_PER_BYTE: usize = 2;
+pub(crate) const NIBBLE_BITS: u32 = 4;
+
 pub(crate) fn collateral(what: &'static str, reason: String) -> AttestError {
     AttestError::Collateral { what, reason }
 }
@@ -442,18 +474,22 @@ pub(crate) fn hex_array<const N: usize>(
     what: &'static str,
 ) -> Result<[u8; N], AttestError> {
     let b = s.as_bytes();
-    if b.len() != 2 * N {
+    if b.len() != HEX_DIGITS_PER_BYTE * N {
         return Err(collateral(
             what,
-            format!("expected {} hex digits, got {}", 2 * N, b.len()),
+            format!(
+                "expected {} hex digits, got {}",
+                HEX_DIGITS_PER_BYTE * N,
+                b.len()
+            ),
         ));
     }
     let mut out = [0u8; N];
     for (i, o) in out.iter_mut().enumerate() {
-        let hi = hex_digit(b[2 * i]);
-        let lo = hex_digit(b[2 * i + 1]);
+        let hi = hex_digit(b[HEX_DIGITS_PER_BYTE * i]);
+        let lo = hex_digit(b[HEX_DIGITS_PER_BYTE * i + 1]);
         match (hi, lo) {
-            (Some(h), Some(l)) => *o = (h << 4) | l,
+            (Some(h), Some(l)) => *o = (h << NIBBLE_BITS) | l,
             _ => return Err(collateral(what, "non-hex digit".into())),
         }
     }
@@ -484,7 +520,7 @@ impl TdxTcbInfo {
         let mut stack_mods = [0u64; TDX_STACK_MAX_MODS * TDX_MOD_STRIDE];
         let mut stack_mod_bytes = [0u8; TDX_STACK_MAX_MODS * TDX_MOD_BYTES_STRIDE];
         let mut stack_mod_lvls = [0u64; TDX_STACK_MAX_MOD_LVLS * QE_LVL_STRIDE];
-        let mut stack_advs = [0u64; TDX_STACK_MAX_ADVS * 2];
+        let mut stack_advs = [0u64; TDX_STACK_MAX_ADVS * ADV_SPAN_WORDS];
 
         let mut heap_levels = Vec::new();
         let mut heap_comps = Vec::new();
@@ -516,7 +552,7 @@ impl TdxTcbInfo {
                     heap_mods.resize(mod_cap * TDX_MOD_STRIDE, 0);
                     heap_mod_bytes.resize(mod_cap * TDX_MOD_BYTES_STRIDE, 0);
                     heap_mod_lvls.resize(mlvl_cap * QE_LVL_STRIDE, 0);
-                    heap_advs.resize(adv_cap * 2, 0);
+                    heap_advs.resize(adv_cap * ADV_SPAN_WORDS, 0);
                     let retry_rc = crate::port::vesper::parse_tdx_tcb_info(
                         json,
                         &mut out,
@@ -579,7 +615,7 @@ impl TdxTcbInfo {
         };
 
         let id = span_str(out[TDX_OUT_ID_START], out[TDX_OUT_ID_END], "tcbInfo.id")?;
-        if id != "TDX" {
+        if id != TDX_TCB_INFO_ID {
             return Err(collateral("tcbInfo.id", format!("{id:?}, expected TDX")));
         }
         let version = out[TDX_OUT_VERSION] as u32;
@@ -675,7 +711,7 @@ impl TdxTcbInfo {
                 let adv_count = mod_lvls_buf[lbase + QE_LVL_ADV_COUNT] as usize;
                 let mut advisory_ids = Vec::with_capacity(adv_count);
                 for a in 0..adv_count {
-                    let aoff = (adv_start + a) * 2;
+                    let aoff = (adv_start + a) * ADV_SPAN_WORDS;
                     advisory_ids.push(
                         span_str(
                             advs_buf[aoff],
@@ -741,7 +777,7 @@ impl TdxTcbInfo {
             let adv_count = levels_buf[base + QE_LVL_ADV_COUNT] as usize;
             let mut advisory_ids = Vec::with_capacity(adv_count);
             for a in 0..adv_count {
-                let aoff = (adv_start + a) * 2;
+                let aoff = (adv_start + a) * ADV_SPAN_WORDS;
                 advisory_ids
                     .push(span_str(advs_buf[aoff], advs_buf[aoff + 1], "tcbLevels")?.to_owned());
             }
@@ -794,7 +830,7 @@ impl TdxTcbInfo {
 impl QeIdentity {
     /// Parse a QE identity JSON body. Only `TD_QE` version 2 is accepted.
     pub fn parse(json: &[u8]) -> Result<Self, AttestError> {
-        Self::parse_with_id(json, "TD_QE")
+        Self::parse_with_id(json, TD_QE_IDENTITY_ID)
     }
 
     /// Parse an enclave identity JSON body (version 2) whose `id` must be
@@ -803,7 +839,7 @@ impl QeIdentity {
         let mut out = [0u64; QE_OUT_LEN];
         let mut bytes = [0u8; QE_BYTES_TOTAL];
         let mut stack_levels = [0u64; QE_STACK_MAX_LEVELS * QE_LVL_STRIDE];
-        let mut stack_advs = [0u64; QE_STACK_MAX_ADVS * 2];
+        let mut stack_advs = [0u64; QE_STACK_MAX_ADVS * ADV_SPAN_WORDS];
         let mut heap_levels = Vec::new();
         let mut heap_advs = Vec::new();
 
@@ -819,7 +855,7 @@ impl QeIdentity {
             let mut adv_cap = QE_STACK_MAX_ADVS * 2;
             loop {
                 heap_levels.resize(lvl_cap * QE_LVL_STRIDE, 0);
-                heap_advs.resize(adv_cap * 2, 0);
+                heap_advs.resize(adv_cap * ADV_SPAN_WORDS, 0);
                 let retry_rc = crate::port::vesper::parse_qe_identity(
                     json,
                     &mut out,
@@ -918,7 +954,7 @@ impl QeIdentity {
             let adv_count = levels_buf[base + QE_LVL_ADV_COUNT] as usize;
             let mut advisory_ids = Vec::with_capacity(adv_count);
             for a in 0..adv_count {
-                let aoff = (adv_start + a) * 2;
+                let aoff = (adv_start + a) * ADV_SPAN_WORDS;
                 advisory_ids.push(
                     span_str(
                         advs_buf[aoff],
@@ -936,17 +972,20 @@ impl QeIdentity {
             });
         }
 
-        let mut misc = [0u8; 4];
-        misc.copy_from_slice(&bytes[QE_BYTES_MISC_OFF..QE_BYTES_MISC_OFF + 4]);
-        let mut misc_mask = [0u8; 4];
-        misc_mask.copy_from_slice(&bytes[QE_BYTES_MISC_MASK_OFF..QE_BYTES_MISC_MASK_OFF + 4]);
-        let mut attributes = [0u8; 16];
-        attributes.copy_from_slice(&bytes[QE_BYTES_ATTR_OFF..QE_BYTES_ATTR_OFF + 16]);
-        let mut attributes_mask = [0u8; 16];
+        let mut misc = [0u8; QE_MISC_LEN];
+        misc.copy_from_slice(&bytes[QE_BYTES_MISC_OFF..QE_BYTES_MISC_OFF + QE_MISC_LEN]);
+        let mut misc_mask = [0u8; QE_MISC_LEN];
+        misc_mask
+            .copy_from_slice(&bytes[QE_BYTES_MISC_MASK_OFF..QE_BYTES_MISC_MASK_OFF + QE_MISC_LEN]);
+        let mut attributes = [0u8; QE_ATTR_LEN];
+        attributes.copy_from_slice(&bytes[QE_BYTES_ATTR_OFF..QE_BYTES_ATTR_OFF + QE_ATTR_LEN]);
+        let mut attributes_mask = [0u8; QE_ATTR_LEN];
         attributes_mask
-            .copy_from_slice(&bytes[QE_BYTES_ATTR_MASK_OFF..QE_BYTES_ATTR_MASK_OFF + 16]);
-        let mut mr_signer = [0u8; 32];
-        mr_signer.copy_from_slice(&bytes[QE_BYTES_MRSIGNER_OFF..QE_BYTES_MRSIGNER_OFF + 32]);
+            .copy_from_slice(&bytes[QE_BYTES_ATTR_MASK_OFF..QE_BYTES_ATTR_MASK_OFF + QE_ATTR_LEN]);
+        let mut mr_signer = [0u8; QE_MRSIGNER_LEN];
+        mr_signer.copy_from_slice(
+            &bytes[QE_BYTES_MRSIGNER_OFF..QE_BYTES_MRSIGNER_OFF + QE_MRSIGNER_LEN],
+        );
 
         Ok(QeIdentity {
             issue_date,
@@ -1062,7 +1101,7 @@ pub fn parse_pck_extensions(cert_der: &[u8]) -> Result<PckExtensions, AttestErro
         return Err(ext_err("missing SGX type"));
     }
     let instance_id = if (flags & PCK_FLAG_INSTANCE_ID) != 0 {
-        Some(copy_span::<16>(
+        Some(copy_span(
             cert_der,
             out[PCK_OUT_INST_START],
             out[PCK_OUT_INST_END],
@@ -1104,12 +1143,12 @@ pub fn parse_pck_extensions(cert_der: &[u8]) -> Result<PckExtensions, AttestErro
     Ok(PckExtensions {
         issuer,
         platform_instance,
-        ppid: copy_span::<16>(cert_der, out[PCK_OUT_PPID_START], out[PCK_OUT_PPID_END]),
+        ppid: copy_span(cert_der, out[PCK_OUT_PPID_START], out[PCK_OUT_PPID_END]),
         sgx_components,
         pce_svn: out[PCK_OUT_PCE_SVN] as u16,
-        cpu_svn: copy_span::<16>(cert_der, out[PCK_OUT_CPUSVN_START], out[PCK_OUT_CPUSVN_END]),
-        pce_id: copy_span::<2>(cert_der, out[PCK_OUT_PCEID_START], out[PCK_OUT_PCEID_END]),
-        fmspc: copy_span::<6>(cert_der, out[PCK_OUT_FMSPC_START], out[PCK_OUT_FMSPC_END]),
+        cpu_svn: copy_span(cert_der, out[PCK_OUT_CPUSVN_START], out[PCK_OUT_CPUSVN_END]),
+        pce_id: copy_span(cert_der, out[PCK_OUT_PCEID_START], out[PCK_OUT_PCEID_END]),
+        fmspc: copy_span(cert_der, out[PCK_OUT_FMSPC_START], out[PCK_OUT_FMSPC_END]),
         sgx_type: out[PCK_OUT_SGX_TYPE] as u32,
     })
 }
@@ -1217,7 +1256,7 @@ fn evaluate_tdx_tcb_svn(
             what: "PCE-ID (PCK certificate vs TCB info)",
         });
     }
-    let major = tee[1];
+    let major = tee[TEE_TCB_SVN_MAJOR];
     let use_identities = major > 0 && !tcb_info.tdx_module_identities.is_empty();
 
     // TDX module identity.
@@ -1225,7 +1264,7 @@ fn evaluate_tdx_tcb_svn(
     let module_status;
     let mut module_advisories: &[String] = &[];
     if use_identities {
-        let want = format!("TDX_{major:02X}");
+        let want = format!("{TDX_MODULE_ID_PREFIX}{major:02X}");
         let m = tcb_info
             .tdx_module_identities
             .iter()
@@ -1243,10 +1282,11 @@ fn evaluate_tdx_tcb_svn(
                 what: "TDX module attributes",
             });
         }
-        let level =
-            isv_status(&m.levels, u16::from(tee[0])).ok_or(AttestError::TcbLevelNotFound {
+        let level = isv_status(&m.levels, u16::from(tee[TEE_TCB_SVN_MINOR])).ok_or(
+            AttestError::TcbLevelNotFound {
                 what: "TDX module level for TEE_TCB_SVN[0]",
-            })?;
+            },
+        )?;
         module_status = Some(level.status);
         module_advisories = &level.advisory_ids;
     } else {
@@ -1268,7 +1308,11 @@ fn evaluate_tdx_tcb_svn(
     }
 
     // Platform level.
-    let start = if use_identities { 2 } else { 0 };
+    let start = if use_identities {
+        TDX_MODULE_COMPONENTS
+    } else {
+        0
+    };
     let level = tcb_info
         .levels
         .iter()
@@ -1280,7 +1324,7 @@ fn evaluate_tdx_tcb_svn(
         .ok_or(AttestError::TcbLevelNotFound {
             what: "TDX platform TCB level",
         })?;
-    if !use_identities && level.tdx_components[1] != tee[1] {
+    if !use_identities && level.tdx_components[TEE_TCB_SVN_MAJOR] != tee[TEE_TCB_SVN_MAJOR] {
         return Err(AttestError::CollateralMismatch {
             what: "TDX module major version (tdxtcbcomponents[1] vs TEE_TCB_SVN[1])",
         });
@@ -1397,13 +1441,20 @@ pub(crate) fn check_window(
     Ok(())
 }
 
+/// A chain that embeds the root holds at least the leaf and that copy.
+const MIN_EMBEDDED_ROOT_CHAIN_LEN: usize = 2;
+
 /// Intel's chains (PCK certification data, collateral issuer chains) end
 /// with a copy of the root. webpki ignores that copy (the pinned anchor is
 /// used), so a corrupted copy would otherwise pass unnoticed; require it to
 /// be byte-identical to the anchor.
 pub(crate) fn check_embedded_root(certs: &[Vec<u8>], root: &TrustRoot) -> Result<(), AttestError> {
     match certs.last() {
-        Some(last) if certs.len() >= 2 && last.as_slice() == root.der() => Ok(()),
+        Some(last)
+            if certs.len() >= MIN_EMBEDDED_ROOT_CHAIN_LEN && last.as_slice() == root.der() =>
+        {
+            Ok(())
+        }
         _ => Err(AttestError::CertificateChain(
             "chain does not end with the configured root".into(),
         )),
