@@ -200,6 +200,17 @@ const ARG_COPY: u64 = 3;
 const FAIL_CALL: u64 = 4294967296;
 // The planner's `NEVER_CALL`: a flag above an instruction's kind word.
 const NEVER_CALL: u64 = 1099511627776;
+// The planner's `NO_READ`: an instruction that reads no register. A sequence
+// read repeated at a vtable call takes its base from the repeated place read
+// and its index from the walk's temporary; the call's operands were read
+// before them.
+const NO_READ: u64 = 2199023255552;
+// The planner's `REFRESH_ONLY`: a record that reads its operands and does
+// nothing else (the walk's operand refresh ahead of a repeated read).
+const REFRESH_ONLY: u64 = 8796093022208;
+// The planner's `REPLAYED`: an instruction planned again at a vtable call
+// builds its value for the call only; its register keeps the first value.
+const REPLAYED: u64 = 4398046511104;
 const STATUS_CALL: u64 = 8589934592;
 // `codegen_swap::body::WORDS_CALL` (#2581): the callee returns its small
 // enum result as words in registers.
@@ -1406,6 +1417,10 @@ pub struct Body {
     // The struct drop slots (#2909): (local, size, tree start, tree
     // length, storage) each, the trees' words in `field_trees`.
     field_slots: ChunkSeq[u64],
+    // The argument temporaries a `REFRESH_ONLY` record made ahead of a
+    // repeated read, for the call that follows (its arguments after the
+    // receiver).
+    early_temps: ChunkSeq[u32],
     field_trees: ChunkSeq[u64],
     // The sequence runtime's argument words, empty when the request gave
     // none (`emit_body_words`).
@@ -4934,6 +4949,8 @@ impl Body {
     ) -> bool eff [Ffi[Cranelift]] {
         let kind_word = w.next();
         let never_call = (kind_word & NEVER_CALL) != 0;
+        let replayed = (kind_word & REPLAYED) != 0;
+        let refresh_only = (kind_word & REFRESH_ONLY) != 0;
         let kind = kind_word & wrapping_sub(NEVER_CALL, 1);
         let dest = w.next();
         let post = w.next();
@@ -4950,7 +4967,9 @@ impl Body {
             seq_free(inout b, inout m, value);
             return true;
         }
-        self.read_operands(inout b, in ops);
+        if (kind_word & NO_READ) == 0 {
+            self.read_operands(inout b, in ops);
+        }
         // A read of a slice parameter read at entry is its receiver.
         for k in 0..ops.len() {
             let i = at64(in ops, k);
@@ -4958,6 +4977,15 @@ impl Body {
             if !is_invalid(receiver) {
                 let ok = self.values.try_set(i, receiver.id);
             }
+        }
+        if refresh_only {
+            // The walk names each argument (`ir_temp`) before the repeated
+            // read; the receiver's is made by the call, after it.
+            self.early_temps = ChunkSeq::new[u32]();
+            for k in 1..n {
+                self.early_temps.push(temp(inout b, self.value(at64(in ops, k))).id);
+            }
+            return true;
         }
         // `set_location`, after the operands' reads; the arm's own
         // `expr_located` sets and restores the same location.
@@ -5264,8 +5292,13 @@ impl Body {
             }
             let mut temps: ChunkSeq[u32] = ChunkSeq::new[u32]();
             for k in 0..n {
-                temps.push(temp(inout b, self.value(at64(in ops, k))).id);
+                if k != 0 && wrapping_add(self.early_temps.len(), 1) == n {
+                    temps.push(at32(in self.early_temps, wrapping_sub(k, 1)));
+                } else {
+                    temps.push(temp(inout b, self.value(at64(in ops, k))).id);
+                }
             }
+            self.early_temps = ChunkSeq::new[u32]();
             // `call_function_into`'s storage, resolved before its arguments.
             let home = if fails || dynamic {
                 Value { id: invalid() }
@@ -6584,7 +6617,9 @@ impl Body {
         }
         let v = body_coerce(inout b, v, post, self.optimize);
         let ok = self.values.try_set(dest, v.id);
-        def_var(inout b, var_at(in self.registers, dest), v);
+        if !replayed {
+            def_var(inout b, var_at(in self.registers, dest), v);
+        }
         if never_call && self.optimize {
             // The call returns `Never`: what follows is unreachable (the
             // raise's trap above, for a call).
@@ -7794,6 +7829,7 @@ pub fn emit_body_words_why(
         invariant: ChunkSeq::new[u32](),
         drops: ChunkSeq::new[u64](),
         field_slots: ChunkSeq::new[u64](),
+        early_temps: ChunkSeq::new[u32](),
         field_trees: ChunkSeq::new[u64](),
         runtime: ChunkSeq::new[u64](),
         fused: ChunkSeq::new[u64](),

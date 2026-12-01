@@ -139,6 +139,17 @@ pub const INST_FAIL_CALL: u64 = 41;
 // `UNREACHABLE_TRAP_CODE`) and goes on in a block nothing reaches. The
 // emitter's `NEVER_CALL`.
 const NEVER_CALL: u64 = 1099511627776;
+// The emitter's `NO_READ` (see there): set on the repeated `Get` of a
+// vtable call's element receiver and on the call.
+const NO_READ: u64 = 2199023255552;
+// The emitter's `REFRESH_ONLY`: a record that only reads operands.
+const REFRESH_ONLY: u64 = 8796093022208;
+// A plan record's words: kind, destination, kind of value, location, then
+// the operand count and the operands.
+const RECORD_OPERANDS: u64 = 4;
+const RECORD_OPERANDS_AT: u64 = 5;
+// The emitter's `REPLAYED`: set on every instruction planned again.
+const REPLAYED: u64 = 4398046511104;
 // An explicit `Fail::raise` of a value (#2657): through the failure record,
 // or to the handler in scope.
 pub const INST_RAISE: u64 = 44;
@@ -5389,7 +5400,12 @@ impl Gen {
         }
         let get = (slice && label == ops_s.seq_slice_get) || (chunk && label == ops_s.seq_get);
         if n == 2 && get {
-            let (stride, lane) = self.body_elem(receiver);
+            let (word_stride, word_lane) = self.body_elem(receiver);
+            // A `Box` element read for a vtable call's receiver (#3987):
+            // its block pointer, one word.
+            let boxed = word_stride == 0 && self.body_box_elem(receiver);
+            let stride = if boxed { STRIDE_WORD } else { word_stride };
+            let lane = if boxed { LANE_I64 } else { word_lane };
             if stride == 0 {
                 return false;
             }
@@ -5737,6 +5753,12 @@ impl Gen {
             return 0;
         }
         self.body_product_size(elem)
+    }
+
+    // Whether the element type of sequence type `receiver` is a `Box`.
+    fn body_box_elem(inout self, receiver: u32) -> bool {
+        let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+        self.is_box(elem)
     }
 
     fn body_elem(inout self, receiver: u32) -> (u64, u64) {
@@ -7607,38 +7629,68 @@ impl Gen {
         for k in 0..l.order.len() {
             let bi = u64_at(in l.order, k);
             let row = self.program.block(add(f.b0, bi));
+            let count_at = block_words.len();
             block_words.push(add(row.ic, self.body_temps_in(bi, NONE64)));
+            let mut replayed: u64 = 0;
             for ii in 0..row.ic {
                 let x = add(row.i0, ii);
-                let off = wrapping_sub(x, first);
-                let rec = at(in record, off);
-                let planned = if rec == 0 {
-                    NONE64
-                } else {
-                    wrapping_sub(rec, 1)
-                };
-                let call = at(in slots.calls, off);
-                self.handle_row = at(in slots.rows, off);
-                self.handle_base = at(in slots.bases, off);
-                let inst = self.program.inst(x);
-                if !self.body_inst(
-                    in h,
-                    f.name,
-                    inst,
-                    planned,
-                    call,
-                    inout builtin_calls,
-                    inout block_words
-                ) {
-                    if self.why == WHY_NONE {
-                        let detail = if inst.op == Op::Seq {
-                            self.body_seq_why(in h, inst)
-                        } else {
-                            widen_u64(inst.op)
-                        };
-                        self.why = why_of(WHY_INST_ARM, detail);
-                    }
+                // A vtable call on a sequence element reads the element
+                // again where it is called (`element_view_arg`).
+                let replay = self.body_receiver_replay(f, x);
+                if replay.len() == 1 {
+                    self.why = why_of(WHY_INST_ARM, widen_u64(Op::Call));
                     return false;
+                }
+                let mut call_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                if !self.body_emit(
+                    in h,
+                    f,
+                    in slots,
+                    in record,
+                    first,
+                    x,
+                    inout builtin_calls,
+                    inout call_words
+                ) {
+                    return false;
+                }
+                if replay.len() != 0 {
+                    // The walk reads the call's operands before the arm
+                    // builds anything, so the reads come first and the
+                    // call reads none of its own.
+                    let operands = at(in call_words, RECORD_OPERANDS);
+                    block_words.push(REFRESH_ONLY);
+                    block_words.push(0);
+                    block_words.push(0);
+                    block_words.push(NONE64);
+                    block_words.push(operands);
+                    for k in 0..operands {
+                        block_words.push(at(in call_words, add(RECORD_OPERANDS_AT, k)));
+                    }
+                    replayed = inc(replayed);
+                    set(inout call_words, 0, at(in call_words, 0) | NO_READ);
+                }
+                for r in 0..replay.len() {
+                    let record_at = block_words.len();
+                    if !self.body_emit(
+                        in h,
+                        f,
+                        in slots,
+                        in record,
+                        first,
+                        u64_at(in replay, r),
+                        inout builtin_calls,
+                        inout block_words
+                    ) {
+                        return false;
+                    }
+                    let word = at(in block_words, record_at);
+                    let marked = if r == 1 { word | NO_READ } else { word };
+                    set(inout block_words, record_at, marked | REPLAYED);
+                    replayed = inc(replayed);
+                }
+                for k in 0..call_words.len() {
+                    block_words.push(at(in call_words, k));
                 }
                 // The temporaries the walk drops after it.
                 for k in 0..self.temps.len() / TEMP_WORDS {
@@ -7652,12 +7704,148 @@ impl Gen {
                     }
                 }
             }
+            if replayed != 0 {
+                let counted = at(in block_words, count_at);
+                set(inout block_words, count_at, add(counted, replayed));
+            }
             if !self.body_terminator(in h, f, bi, inout block_words) {
                 self.why = why_of(WHY_TERMINATOR, widen_u64(row.term));
                 return false;
             }
         }
         true
+    }
+
+    // One instruction's plan words appended to `block_words` (`body_inst`
+    // with its plan record, call slot and handle row), or false with the
+    // reason set.
+    fn body_emit(
+        inout self,
+        in h: Header,
+        f: FnRow,
+        in slots: CallSlots,
+        in record: ChunkSeq[u64],
+        first: u64,
+        x: u64,
+        inout builtin_calls: ChunkSeq[u64],
+        inout block_words: ChunkSeq[u64]
+    ) -> bool {
+        let off = wrapping_sub(x, first);
+        let rec = at(in record, off);
+        let planned = if rec == 0 {
+            NONE64
+        } else {
+            wrapping_sub(rec, 1)
+        };
+        let call = at(in slots.calls, off);
+        self.handle_row = at(in slots.rows, off);
+        self.handle_base = at(in slots.bases, off);
+        let inst = self.program.inst(x);
+        if !self.body_inst(in h, f.name, inst, planned, call, inout builtin_calls, inout block_words) {
+            if self.why == WHY_NONE {
+                let detail = if inst.op == Op::Seq {
+                    self.body_seq_why(in h, inst)
+                } else {
+                    widen_u64(inst.op)
+                };
+                self.why = why_of(WHY_INST_ARM, detail);
+            }
+            return false;
+        }
+        true
+    }
+
+    // The index in `f` of the instruction defining IR value `v`, or `NONE64`.
+    fn body_def_index(in self, f: FnRow, v: u64) -> u64 {
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let x = add(row.i0, ii);
+                if widen_u64(self.program.inst(x).dest) == v {
+                    return x;
+                }
+            }
+        }
+        NONE64
+    }
+
+    // How many instructions of `f` use IR value `v`.
+    fn body_use_count(in self, f: FnRow, v: u64) -> u64 {
+        let mut n: u64 = 0;
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                if self.array_uses(add(row.i0, ii), v) {
+                    n = inc(n);
+                }
+            }
+        }
+        n
+    }
+
+    // The instructions to plan again before instruction `x`: for a vtable
+    // call whose `inout` receiver is `place[index]` read by a checked `Get`
+    // (no place of its own), the call lends the element in place, so the
+    // walk reads the place and the element again at the call
+    // (`element_view_arg`): the base's read, then the `Get`. Empty when
+    // `x` is no such call; one word (`NONE64`) when it is but its shape is
+    // not one the plan repeats.
+    fn body_receiver_replay(inout self, f: FnRow, x: u64) -> ChunkSeq[u64] {
+        let mut declined: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let call = self.program.inst(x);
+        if call.op != Op::Call
+            || !self.ctx.names.has_prefix(
+                n32(self.program.op(call.a)),
+                in VTABLE_STUB.as_bytes()
+            )
+        {
+            return declined;
+        }
+        let first = add(call.a, CALL_ARGS);
+        if self.program.op(first) != PASS_INOUT
+            || self.program.op(add(first, CALL_ARG_ROOT_OFFSET)) != 0
+        {
+            return declined;
+        }
+        let value = self.program.op(inc(first));
+        let get_x = self.body_def_index(f, value);
+        if get_x == NONE64 {
+            return declined;
+        }
+        let get = self.program.inst(get_x);
+        if get.op != Op::Seq {
+            return declined;
+        }
+        let row = self.program.pool_row(self.program.op(get.a));
+        let label = seq_pool_label(inout self.ctx.names, row.kind, row.label);
+        let ops_s = self.ops;
+        let element = label == ops_s.seq_get
+            || label == ops_s.seq_slice_get
+            || label == ops_s.seq_hoisted_get;
+        if !element {
+            return declined;
+        }
+        declined.push(NONE64);
+        let base = add(get.a, CALL_ARGS);
+        if label != ops_s.seq_get
+            || self.program.op(inc(get.a)) != 2
+            || self.program.op(add(base, CALL_ARG_ROOT_OFFSET)) == 0
+            || self.body_use_count(f, value) != 1
+        {
+            return declined;
+        }
+        let base_value = self.program.op(inc(base));
+        let read_x = self.body_def_index(f, base_value);
+        if read_x == NONE64
+            || self.program.inst(read_x).op != Op::Read
+            || self.body_use_count(f, base_value) != 1
+        {
+            return declined;
+        }
+        let mut replay: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        replay.push(read_x);
+        replay.push(get_x);
+        replay
     }
 
     // The body plan of function `fi`, whose instruction plan records start

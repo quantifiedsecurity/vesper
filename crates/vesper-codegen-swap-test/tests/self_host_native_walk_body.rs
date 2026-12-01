@@ -11174,10 +11174,10 @@ fn vesper_handled_head_wrapper_matches() {
 
 /// A call through the vtable of a `Box[dyn Trait]` receiver (#3987): the
 /// slot is loaded from the table at the block's start and called with the
-/// value's address. A receiver read from a sequence element (`step_at`,
-/// `run_from`: still declined by the sequence arm) and a handler-effectful
+/// value's address, also for a receiver read from a sequence element
+/// (`step_at`, `run_from`). A handler-effectful
 /// slot stay with the walk.
-const DYN_CALL_FUNCTIONS: [&str; 3] = ["apply", "twice", "look"];
+const DYN_CALL_FUNCTIONS: [&str; 5] = ["apply", "twice", "look", "step_at", "run_from"];
 
 const DYN_CALL: &str = "
 trait Proc {
