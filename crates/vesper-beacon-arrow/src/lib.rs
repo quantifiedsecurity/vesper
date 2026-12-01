@@ -40,24 +40,10 @@ pub const SCHEMA_VERSION: &str = "vesper.beacon.spans/1";
 /// nested arrays, variable-width data, or user-controlled metadata are emitted.
 pub const METADATA_ALLOWANCE: usize = 65_536;
 pub const MAX_ROWS: usize = 65_536;
-const BYTES_PER_ROW: usize = 61; // Seven u64 + five u8 columns.
-const BUFFER_PADDING: usize = 24 * 63; // Values and validity buffers aligned to 64-byte offsets.
 const WIDE_COLUMNS: usize = 7; // The u64 columns, in the order spans.ves expects.
 const NARROW_COLUMNS: usize = 5; // The u8 columns.
-/// All columns of the span schema.
-const COLUMNS: usize = WIDE_COLUMNS + NARROW_COLUMNS;
 /// Bytes of an `ItemCount` or `ByteCount` primary attribute payload (a u64).
 const COUNT_PAYLOAD_BYTES: usize = core::mem::size_of::<u64>();
-/// Rows one validity bitmap byte covers.
-const BITS_PER_BYTE: usize = u8::BITS as usize;
-/// Fixed metadata allowances held while encoding: schema representation,
-/// flatbuffer builders, batch metadata, and control descriptors.
-const INTERMEDIATE_METADATA_ALLOWANCES: usize = 4;
-/// Fixed metadata allowances in the output: schema message and batch message.
-const OUTPUT_METADATA_ALLOWANCES: usize = 2;
-/// Continuation and length prefixes of the schema and batch messages plus the
-/// end-of-stream marker (three 8-byte words).
-const OUTPUT_FRAMING_BYTES: usize = 24;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ExportLimits {
@@ -106,6 +92,11 @@ impl std::fmt::Display for ExportError {
     }
 }
 impl std::error::Error for ExportError {}
+const PLAN_OK: u64 = 0;
+const PLAN_INTERMEDIATE_LIMIT: u64 = 1;
+const PLAN_OUTPUT_LIMIT: u64 = 2;
+const PLAN_OVERFLOW: u64 = 3;
+
 fn add(a: usize, b: usize) -> Result<usize, ExportError> {
     a.checked_add(b).ok_or(ExportError::Overflow)
 }
@@ -134,35 +125,31 @@ fn plan(
             return Err(ExportError::AttributeLimit);
         }
     }
-    let values_bytes = mul(rows, BYTES_PER_ROW)?;
-    // Pinned Apache writer emits an all-valid bitmap for each primitive column.
-    let bitmap_bytes = add(rows, BITS_PER_BYTE - 1)? / BITS_PER_BYTE;
-    let body = add(
-        add(values_bytes, mul(COLUMNS, bitmap_bytes)?)?,
-        BUFFER_PADDING,
-    )?;
-    // Reserve the fixed metadata allowances. Values and body coexist.
-    let intermediate_reservation = add(
-        add(add(values_bytes, body)?, bitmap_bytes)?,
-        mul(INTERMEDIATE_METADATA_ALLOWANCES, METADATA_ALLOWANCE)?,
-    )?;
-    // Schema message + batch message + continuation/EOS framing and values.
-    let output_reservation = add(
-        add(body, mul(OUTPUT_METADATA_ALLOWANCES, METADATA_ALLOWANCE)?)?,
-        OUTPUT_FRAMING_BYTES,
-    )?;
-    if intermediate_reservation > limits.max_intermediate_bytes {
-        return Err(ExportError::IntermediateLimit);
-    }
-    if output_reservation > limits.max_output_bytes {
-        return Err(ExportError::OutputLimit);
+    let mut values_bytes = 0u64;
+    let mut intermediate_reservation = 0u64;
+    let mut output_reservation = 0u64;
+    match binding::span_plan_reservations(
+        rows as u64,
+        limits.max_intermediate_bytes as u64,
+        limits.max_output_bytes as u64,
+        &mut values_bytes,
+        &mut intermediate_reservation,
+        &mut output_reservation,
+    ) {
+        PLAN_OK => {}
+        PLAN_INTERMEDIATE_LIMIT => return Err(ExportError::IntermediateLimit),
+        PLAN_OUTPUT_LIMIT => return Err(ExportError::OutputLimit),
+        PLAN_OVERFLOW => return Err(ExportError::Overflow),
+        _ => unreachable!("unexpected span plan code"),
     }
     Ok(ExportPlan {
         rows,
         attribute_bytes,
-        values_bytes,
-        intermediate_reservation,
-        output_reservation,
+        values_bytes: usize::try_from(values_bytes).map_err(|_| ExportError::Overflow)?,
+        intermediate_reservation: usize::try_from(intermediate_reservation)
+            .map_err(|_| ExportError::Overflow)?,
+        output_reservation: usize::try_from(output_reservation)
+            .map_err(|_| ExportError::Overflow)?,
     })
 }
 pub fn plan_batch<const N: usize>(

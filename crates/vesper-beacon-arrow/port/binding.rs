@@ -27,6 +27,7 @@ unsafe extern "C" {
     fn vesper_beacon_arrow_otap_quasi_decode(values: *mut u64, same: *mut u64, max_id: i64, out: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_quasi_encode(parents: *mut u64, same: *mut u64, out: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_row_delta_decode(values: *mut u64, max_id: i64, out: *mut u64) -> i64;
+    fn vesper_beacon_arrow_span_plan_reservations(rows: i64, max_intermediate: i64, max_output: i64, values_bytes: *mut u64, intermediate_reservation: *mut u64, output_reservation: *mut u64) -> i64;
     fn vesper_beacon_arrow_span_stream_into(wide: *mut u64, narrow: *mut u64, rows: i64, out: *mut u64) -> i64;
     fn vesper_beacon_arrow_span_stream_len(rows: i64) -> i64;
 }
@@ -196,6 +197,24 @@ pub fn otap_row_delta_decode(values: &[u8], max_id: u64, out: &mut [u8]) -> u64 
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(values, |view_values| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_beacon_arrow_otap_row_delta_decode(view_values, max_id as i64, view_out) }));
+    raw as u64
+}
+
+/// Calls `span_plan_reservations` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_span_plan_reservations`).
+pub fn span_plan_reservations(rows: u64, max_intermediate: u64, max_output: u64, values_bytes: &mut u64, intermediate_reservation: &mut u64, output_reservation: &mut u64) -> u64 {
+    let mut arg_values_bytes = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*values_bytes, &mut arg_values_bytes);
+    let mut arg_intermediate_reservation = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*intermediate_reservation, &mut arg_intermediate_reservation);
+    let mut arg_output_reservation = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*output_reservation, &mut arg_output_reservation);
+    // SAFETY: `vesper_beacon_arrow_span_plan_reservations` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_arrow_span_plan_reservations(rows as i64, max_intermediate as i64, max_output as i64, arg_values_bytes.as_mut_ptr(), arg_intermediate_reservation.as_mut_ptr(), arg_output_reservation.as_mut_ptr()) };
+    *values_bytes = <u64 as Abi>::get(&arg_values_bytes);
+    *intermediate_reservation = <u64 as Abi>::get(&arg_intermediate_reservation);
+    *output_reservation = <u64 as Abi>::get(&arg_output_reservation);
     raw as u64
 }
 

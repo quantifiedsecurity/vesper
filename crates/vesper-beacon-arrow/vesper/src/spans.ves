@@ -188,3 +188,77 @@ pub fn stream_into(
     }
     write_eos(inout r#out, at)
 }
+
+const BYTES_PER_ROW: u64 = 61;
+const BUFFER_PADDING: u64 = 1512;
+const METADATA_ALLOWANCE: u64 = 65536;
+const INTERMEDIATE_METADATA_ALLOWANCES: u64 = 4;
+const OUTPUT_METADATA_ALLOWANCES: u64 = 2;
+const OUTPUT_FRAMING_BYTES: u64 = 24;
+const BITS_PER_BYTE_MASK: u64 = 7;
+const BITS_PER_BYTE_SHIFT: u64 = 3;
+const MAX_U64: u64 = 18446744073709551615;
+const MAX_SAFE_ROWS_MUL_61: u64 = 302405640552615600;
+
+const PLAN_OK: u64 = 0;
+const PLAN_INTERMEDIATE_LIMIT: u64 = 1;
+const PLAN_OUTPUT_LIMIT: u64 = 2;
+const PLAN_OVERFLOW: u64 = 3;
+
+// Computes conservative span IPC preflight reservations and checks them against
+// `max_intermediate` and `max_output`.
+pub fn plan_reservations(
+    rows: u64,
+    max_intermediate: u64,
+    max_output: u64,
+    inout values_bytes: u64,
+    inout intermediate_reservation: u64,
+    inout output_reservation: u64
+) -> u64 {
+    if rows > MAX_SAFE_ROWS_MUL_61 || rows > wrapping_sub(MAX_U64, BITS_PER_BYTE_MASK) {
+        return PLAN_OVERFLOW;
+    }
+    let val_bytes: u64 = wrapping_mul(rows, BYTES_PER_ROW);
+    let bmp_bytes: u64 = wrapping_add(rows, BITS_PER_BYTE_MASK) >> BITS_PER_BYTE_SHIFT;
+    let col_bmp: u64 = wrapping_mul(COLUMNS, bmp_bytes);
+    if val_bytes > wrapping_sub(MAX_U64, col_bmp) {
+        return PLAN_OVERFLOW;
+    }
+    let val_and_bmp: u64 = wrapping_add(val_bytes, col_bmp);
+    if val_and_bmp > wrapping_sub(MAX_U64, BUFFER_PADDING) {
+        return PLAN_OVERFLOW;
+    }
+    let body: u64 = wrapping_add(val_and_bmp, BUFFER_PADDING);
+    if val_bytes > wrapping_sub(MAX_U64, body) {
+        return PLAN_OVERFLOW;
+    }
+    let val_plus_body: u64 = wrapping_add(val_bytes, body);
+    if val_plus_body > wrapping_sub(MAX_U64, bmp_bytes) {
+        return PLAN_OVERFLOW;
+    }
+    let inter_meta: u64 = wrapping_mul(INTERMEDIATE_METADATA_ALLOWANCES, METADATA_ALLOWANCE);
+    let val_body_bmp: u64 = wrapping_add(val_plus_body, bmp_bytes);
+    if val_body_bmp > wrapping_sub(MAX_U64, inter_meta) {
+        return PLAN_OVERFLOW;
+    }
+    let inter_res: u64 = wrapping_add(val_body_bmp, inter_meta);
+    let out_meta: u64 = wrapping_mul(OUTPUT_METADATA_ALLOWANCES, METADATA_ALLOWANCE);
+    if body > wrapping_sub(MAX_U64, out_meta) {
+        return PLAN_OVERFLOW;
+    }
+    let body_plus_meta: u64 = wrapping_add(body, out_meta);
+    if body_plus_meta > wrapping_sub(MAX_U64, OUTPUT_FRAMING_BYTES) {
+        return PLAN_OVERFLOW;
+    }
+    let out_res: u64 = wrapping_add(body_plus_meta, OUTPUT_FRAMING_BYTES);
+    values_bytes = val_bytes;
+    intermediate_reservation = inter_res;
+    output_reservation = out_res;
+    if inter_res > max_intermediate {
+        return PLAN_INTERMEDIATE_LIMIT;
+    }
+    if out_res > max_output {
+        return PLAN_OUTPUT_LIMIT;
+    }
+    PLAN_OK
+}
