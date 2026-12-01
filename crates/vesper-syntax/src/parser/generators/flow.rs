@@ -1,0 +1,802 @@
+//! Build a control-flow graph for generators with nested suspensions.
+use super::*;
+use std::collections::VecDeque;
+
+type BlockId = usize;
+
+enum Exit {
+    Done,
+    Jump(BlockId),
+    Yield(Expr, BlockId),
+    Branch(Expr, BlockId, BlockId),
+    Match(Expr, Vec<(Pattern, BlockId)>),
+}
+
+impl Exit {
+    fn successors(&self, mut visit: impl FnMut(BlockId, Option<&Pattern>)) {
+        match self {
+            Self::Done => {}
+            Self::Jump(target) | Self::Yield(_, target) => visit(*target, None),
+            Self::Branch(_, yes, no) => {
+                visit(*yes, None);
+                visit(*no, None);
+            }
+            Self::Match(_, arms) => {
+                for (pattern, target) in arms {
+                    visit(*target, Some(pattern));
+                }
+            }
+        }
+    }
+
+    fn operand(&self) -> Option<&Expr> {
+        match self {
+            Self::Yield(value, _) | Self::Branch(value, _, _) | Self::Match(value, _) => {
+                Some(value)
+            }
+            _ => None,
+        }
+    }
+}
+
+struct Block {
+    statements: Vec<Statement>,
+    exit: Exit,
+}
+
+#[derive(Clone, Copy)]
+struct LoopTargets {
+    repeat: BlockId,
+    finish: BlockId,
+}
+
+#[derive(Default)]
+struct Graph {
+    blocks: Vec<Block>,
+}
+
+pub(super) fn lower(
+    state_type: Type,
+    params: &[Param],
+    item_type: Type,
+    effects: Effects,
+    mut body: Expr,
+    mode: Mode,
+    span: &Span,
+) -> Result<(i128, Vec<Slot>, Function), Diagnostic> {
+    let mut bindings = Bindings {
+        locals: params
+            .iter()
+            .filter(|param| !is_copy_scalar_or_tuple(&param.ty))
+            .map(|param| {
+                (
+                    param.name.clone(),
+                    Local {
+                        span: param.span.clone(),
+                        ty: param.ty.clone(),
+                        mutable: false,
+                        simple: true,
+                        slot: None,
+                    },
+                )
+            })
+            .collect(),
+        params: params
+            .iter()
+            .map(|p| (p.name.clone(), p.ty.clone()))
+            .collect(),
+    };
+    bindings.rename(&mut body, &BTreeMap::new());
+    let mut graph = Graph::default();
+    let done = graph.push(vec![], Exit::Done);
+    let entry = graph.expression(body, done, None)?;
+    graph.merge_jumps(entry);
+    let live = graph.live_in(&bindings.locals);
+    let mut slots = Vec::new();
+    for names in &live {
+        for name in names {
+            let local = bindings
+                .locals
+                .get_mut(name)
+                .expect("live names are local bindings");
+            if local.slot.is_some() {
+                continue;
+            }
+            if local.ty == Type::Infer
+                || is_view(&local.ty)
+                || (mode == Mode::Linear && !is_copy_scalar_or_tuple(&local.ty))
+            {
+                return Err(Diagnostic::new(
+                    if is_view(&local.ty) { "E0320" } else { "E0002" },
+                    "a local crossing a generator control-flow edge needs a known, owned type with a supported usage mode",
+                    local.span.clone(),
+                ));
+            }
+            let index = slots.len();
+            local.slot = Some(index);
+            slots.push(Slot {
+                name: name.clone(),
+                field: format!("$generator_slot_{index}"),
+                ty: local.ty.clone(),
+                mutable: local.mutable,
+            });
+        }
+    }
+    let live = live
+        .into_iter()
+        .map(|names| {
+            names
+                .into_iter()
+                .map(|name| bindings.locals[&name].slot.unwrap())
+                .collect()
+        })
+        .collect::<Vec<Vec<_>>>();
+    let next = graph.next_method(state_type, params, item_type, effects, &slots, &live, span);
+    Ok((entry as i128, slots, next))
+}
+
+impl Graph {
+    fn push(&mut self, statements: Vec<Statement>, exit: Exit) -> BlockId {
+        let id = self.blocks.len();
+        self.blocks.push(Block { statements, exit });
+        id
+    }
+
+    fn expression(
+        &mut self,
+        value: Expr,
+        next: BlockId,
+        targets: Option<LoopTargets>,
+    ) -> Result<BlockId, Diagnostic> {
+        let span = value.span.clone();
+        Ok(match value.kind {
+            ExprKind::Block {
+                mut statements,
+                tail,
+            } => {
+                if let Some(tail) = tail {
+                    if needs_edges(&tail, targets) {
+                        statements.push(Statement::Expr(*tail));
+                    } else {
+                        let span = tail.span.clone();
+                        statements.push(bind(BODY_RESULT, Type::unit(), *tail, &span));
+                    }
+                }
+                let mut target = next;
+                let mut pending = Vec::new();
+                for statement in statements.into_iter().rev() {
+                    match statement {
+                        Statement::Expr(value) if needs_edges(&value, targets) => {
+                            target = self.flush(&mut pending, target);
+                            target = self.expression(value, target, targets)?;
+                        }
+                        statement => {
+                            validate_statement(&statement, targets)?;
+                            pending.push(statement);
+                        }
+                    }
+                }
+                self.flush(&mut pending, target)
+            }
+            ExprKind::Unary(op, item) if op == YIELD_MARKER => {
+                validate_ordinary(&item, targets)?;
+                self.push(vec![], Exit::Yield(*item, next))
+            }
+            ExprKind::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                validate_ordinary(&condition, targets)?;
+                let yes = self.expression(*then, next, targets)?;
+                let no = match otherwise {
+                    Some(otherwise) => self.expression(*otherwise, next, targets)?,
+                    None => next,
+                };
+                self.push(vec![], Exit::Branch(*condition, yes, no))
+            }
+            ExprKind::Match { value, arms } => {
+                validate_ordinary(&value, targets)?;
+                let arms = arms
+                    .into_iter()
+                    .map(|(pattern, arm)| Ok((pattern, self.expression(arm, next, targets)?)))
+                    .collect::<Result<_, Diagnostic>>()?;
+                self.push(vec![], Exit::Match(*value, arms))
+            }
+            ExprKind::Loop(body) if contains_yield(&body) => {
+                let repeat = self.push(vec![], Exit::Done);
+                let start = self.expression(
+                    *body,
+                    repeat,
+                    Some(LoopTargets {
+                        repeat,
+                        finish: next,
+                    }),
+                )?;
+                self.blocks[repeat].exit = Exit::Jump(start);
+                repeat
+            }
+            ExprKind::Break(None) if targets.is_some() => targets.unwrap().finish,
+            ExprKind::Continue if targets.is_some() => targets.unwrap().repeat,
+            kind => {
+                let value = Expr { kind, span };
+                validate_ordinary(&value, targets)?;
+                self.push(vec![Statement::Expr(value)], Exit::Jump(next))
+            }
+        })
+    }
+
+    fn flush(&mut self, pending: &mut Vec<Statement>, next: BlockId) -> BlockId {
+        if pending.is_empty() {
+            return next;
+        }
+        pending.reverse();
+        let statements = std::mem::take(pending);
+        self.push(statements, Exit::Jump(next))
+    }
+
+    /// Keep straight-line work in the same block when no other edge enters
+    /// its continuation. Only bindings that cross the remaining edges spill.
+    fn merge_jumps(&mut self, entry: BlockId) {
+        let mut incoming = vec![0; self.blocks.len()];
+        incoming[entry] = 1;
+        for block in &self.blocks {
+            block.exit.successors(|target, _| incoming[target] += 1);
+        }
+        for id in 0..self.blocks.len() {
+            while let Exit::Jump(target) = self.blocks[id].exit {
+                if target == id || incoming[target] != 1 {
+                    break;
+                }
+                let exit = std::mem::replace(&mut self.blocks[target].exit, Exit::Done);
+                let mut statements = std::mem::take(&mut self.blocks[target].statements);
+                self.blocks[id].statements.append(&mut statements);
+                self.blocks[id].exit = exit;
+            }
+        }
+    }
+
+    fn live_in(&self, locals: &BTreeMap<String, Local>) -> Vec<BTreeSet<String>> {
+        let mut uses = Vec::new();
+        let mut defs = Vec::new();
+        let mut predecessors = vec![Vec::new(); self.blocks.len()];
+        for (id, block) in self.blocks.iter().enumerate() {
+            let mut used = BTreeSet::new();
+            let mut defined = BTreeSet::new();
+            for statement in &block.statements {
+                match statement {
+                    Statement::Let { pat, value, .. } => {
+                        used.extend(free_names(value).difference(&defined).cloned());
+                        defined.extend(pattern_names(pat));
+                    }
+                    Statement::Expr(value) => {
+                        used.extend(free_names(value).difference(&defined).cloned())
+                    }
+                }
+            }
+            if let Some(operand) = block.exit.operand() {
+                used.extend(free_names(operand).difference(&defined).cloned());
+            }
+            used.retain(|name| locals.contains_key(name));
+            uses.push(used);
+            defs.push(defined);
+            block.exit.successors(|successor, _| {
+                predecessors[successor].push(id);
+            });
+        }
+        let mut live = uses;
+        let mut queue: VecDeque<_> = (0..self.blocks.len()).collect();
+        let mut queued = vec![true; self.blocks.len()];
+        while let Some(id) = queue.pop_front() {
+            queued[id] = false;
+            let old_size = live[id].len();
+            self.blocks[id].exit.successors(|successor, pattern| {
+                if successor == id {
+                    return;
+                }
+                let bound = pattern.map(pattern_names).unwrap_or_default();
+                let across_edge = live[successor]
+                    .difference(&defs[id])
+                    .filter(|name| !bound.contains(*name))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                live[id].extend(across_edge);
+            });
+            if old_size != live[id].len() {
+                for &predecessor in &predecessors[id] {
+                    if !queued[predecessor] {
+                        queued[predecessor] = true;
+                        queue.push_back(predecessor);
+                    }
+                }
+            }
+        }
+        live
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn next_method(
+        self,
+        state_type: Type,
+        params: &[Param],
+        item_type: Type,
+        effects: Effects,
+        slots: &[Slot],
+        live: &[Vec<usize>],
+        span: &Span,
+    ) -> Function {
+        let dispatch = Dispatch {
+            slots,
+            live,
+            item_type: &item_type,
+            span,
+        };
+        let mut arms = Vec::with_capacity(self.blocks.len() + 1);
+        for (pc, block) in self.blocks.into_iter().enumerate() {
+            let mut statements = params
+                .iter()
+                .filter(|p| is_copy_scalar_or_tuple(&p.ty))
+                .map(|param| {
+                    bind(
+                        &param.name,
+                        param.ty.clone(),
+                        field(&param.name, span),
+                        span,
+                    )
+                })
+                .collect();
+            let saved = restore_slots(&live[pc], slots, &mut statements, span);
+            statements.extend(block.statements);
+            let body = dispatch.block(statements, dispatch.exit(block.exit));
+            let body = if let Some((value, saved)) = saved {
+                expr(
+                    ExprKind::Match {
+                        value: Box::new(value),
+                        arms: vec![
+                            (saved, body),
+                            (
+                                dispatch.pattern(PatternKind::Wild),
+                                dispatch.finish(none(span.clone())),
+                            ),
+                        ],
+                    },
+                    span,
+                )
+            } else {
+                body
+            };
+            arms.push((
+                dispatch.pattern(PatternKind::Literal(Literal::Int(pc as i128))),
+                body,
+            ));
+        }
+        arms.push((
+            dispatch.pattern(PatternKind::Wild),
+            dispatch.finish(none(span.clone())),
+        ));
+        let branch = expr(
+            ExprKind::Match {
+                value: Box::new(name(PC, span)),
+                arms,
+            },
+            span,
+        );
+        let mut pc = bind(PC, Type::named("i64"), field(STATE, span), span);
+        if let Statement::Let { mutable, .. } = &mut pc {
+            *mutable = true;
+        }
+        let body = dispatch.block(
+            vec![pc, set_state(DONE, span)],
+            expr(ExprKind::Loop(Box::new(branch)), span),
+        );
+        stepping_method(state_type, item_type, effects, body, span)
+    }
+}
+
+struct Dispatch<'a> {
+    slots: &'a [Slot],
+    live: &'a [Vec<usize>],
+    item_type: &'a Type,
+    span: &'a Span,
+}
+
+impl Dispatch<'_> {
+    fn exit(&self, exit: Exit) -> Expr {
+        match exit {
+            Exit::Done => self.finish(none(self.span.clone())),
+            Exit::Jump(target) => self.jump(target),
+            Exit::Yield(item, target) => {
+                let item_span = item.span.clone();
+                let mut statements = vec![bind(ITEM, self.item_type.clone(), item, &item_span)];
+                statements.extend(self.save(target));
+                statements.push(set_state(target as i128, self.span));
+                self.block(
+                    statements,
+                    self.finish(some(
+                        name(ITEM, self.span),
+                        self.item_type.clone(),
+                        self.span,
+                    )),
+                )
+            }
+            Exit::Branch(condition, yes, no) => expr(
+                ExprKind::If {
+                    condition: Box::new(condition),
+                    then: Box::new(self.jump(yes)),
+                    otherwise: Some(Box::new(self.jump(no))),
+                },
+                self.span,
+            ),
+            Exit::Match(value, arms) => expr(
+                ExprKind::Match {
+                    value: Box::new(value),
+                    arms: arms
+                        .into_iter()
+                        .map(|(pattern, target)| (pattern, self.jump(target)))
+                        .collect(),
+                },
+                self.span,
+            ),
+        }
+    }
+
+    fn save(&self, target: BlockId) -> impl Iterator<Item = Statement> {
+        self.live[target]
+            .iter()
+            .map(|&index| save_slot(&self.slots[index], self.span))
+    }
+
+    fn jump(&self, target: BlockId) -> Expr {
+        let mut statements = self.save(target).collect::<Vec<_>>();
+        statements.push(Statement::Expr(expr(
+            ExprKind::Assign(
+                "=".into(),
+                Box::new(name(PC, self.span)),
+                Box::new(integer(target as i128, self.span)),
+            ),
+            self.span,
+        )));
+        self.block(statements, expr(ExprKind::Continue, self.span))
+    }
+
+    fn finish(&self, value: Expr) -> Expr {
+        expr(ExprKind::Break(Some(Box::new(value))), self.span)
+    }
+
+    fn pattern(&self, kind: PatternKind) -> Pattern {
+        Pattern {
+            kind,
+            span: self.span.clone(),
+            integer_kind: None,
+            float_kind: None,
+        }
+    }
+
+    fn block(&self, statements: Vec<Statement>, tail: Expr) -> Expr {
+        expr(
+            ExprKind::Block {
+                statements,
+                tail: Some(Box::new(tail)),
+            },
+            self.span,
+        )
+    }
+}
+
+fn contains_yield(value: &Expr) -> bool {
+    // The parser already prohibits suspension inside closures and handlers.
+    let mut copy = value.clone();
+    let mut found = false;
+    super::super::walk_exprs(&mut copy, &mut |value| {
+        found |= matches!(&value.kind, ExprKind::Unary(op, _) if op == YIELD_MARKER);
+    });
+    found
+}
+
+fn contains_local_jump(value: &Expr) -> bool {
+    // Walk only jumps that target the enclosing loop being lowered.
+    let mut copy = value.clone();
+    let mut found = false;
+    walk_names(
+        &mut copy,
+        &mut |_, _| {},
+        &mut |value| {
+            if matches!(value.kind, ExprKind::Break(_) | ExprKind::Continue) {
+                found = true;
+            }
+            !matches!(
+                value.kind,
+                ExprKind::Loop(_)
+                    | ExprKind::For { .. }
+                    | ExprKind::Closure { .. }
+                    | ExprKind::Handle { .. }
+            )
+        },
+        &BTreeMap::new(),
+    );
+    found
+}
+
+fn needs_edges(value: &Expr, targets: Option<LoopTargets>) -> bool {
+    contains_yield(value) || (targets.is_some() && contains_local_jump(value))
+}
+
+fn validate_ordinary(value: &Expr, targets: Option<LoopTargets>) -> Result<(), Diagnostic> {
+    if needs_edges(value, targets) {
+        return Err(Diagnostic::new(
+            "E0002",
+            "this generator needs a statement-position block, conditional, or loop for suspension and loop transfers",
+            value.span.clone(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_statement(
+    statement: &Statement,
+    targets: Option<LoopTargets>,
+) -> Result<(), Diagnostic> {
+    match statement {
+        Statement::Let { value, .. } | Statement::Expr(value) => validate_ordinary(value, targets),
+    }
+}
+
+type Names = BTreeMap<String, String>;
+
+fn hide(pattern: &Pattern, names: &mut Names) {
+    for binding in pattern_names(pattern) {
+        names.remove(&binding);
+    }
+}
+
+struct Bindings {
+    locals: BTreeMap<String, Local>,
+    params: BTreeMap<String, Type>,
+}
+
+impl Bindings {
+    fn rename(&mut self, value: &mut Expr, names: &Names) {
+        let mut visit = |value: &mut Expr, names: &Names| {
+            if let ExprKind::Name(name) = &mut value.kind
+                && let Some(fresh) = names.get(name)
+            {
+                name.clone_from(fresh);
+            }
+        };
+        match &mut value.kind {
+            ExprKind::Block { statements, tail } => {
+                let mut names = names.clone();
+                for statement in statements {
+                    match statement {
+                        Statement::Expr(value) => self.rename(value, &names),
+                        Statement::Let {
+                            pat,
+                            ty,
+                            value,
+                            mutable,
+                        } => {
+                            walk_names(value, &mut visit, &mut |_| true, &names);
+                            let inferred = if *ty == Type::Infer {
+                                self.simple_type(value)
+                            } else {
+                                ty.clone()
+                            };
+                            self.rename_pattern(pat, &mut names, &inferred, *mutable);
+                        }
+                    }
+                }
+                if let Some(tail) = tail {
+                    self.rename(tail, &names);
+                }
+            }
+            ExprKind::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                walk_names(condition, &mut visit, &mut |_| true, names);
+                self.rename(then, names);
+                if let Some(otherwise) = otherwise {
+                    self.rename(otherwise, names);
+                }
+            }
+            ExprKind::Match { value, arms } => {
+                walk_names(value, &mut visit, &mut |_| true, names);
+                let ty = self.simple_type(value);
+                for (pattern, arm) in arms {
+                    let mut names = names.clone();
+                    self.rename_pattern(pattern, &mut names, &ty, false);
+                    self.rename(arm, &names);
+                }
+            }
+            ExprKind::Loop(body) => self.rename(body, names),
+            _ => walk_names(value, &mut visit, &mut |_| true, names),
+        }
+    }
+
+    fn rename_pattern(
+        &mut self,
+        pattern: &mut Pattern,
+        names: &mut Names,
+        ty: &Type,
+        mutable: bool,
+    ) {
+        self.rename_pattern_bindings(pattern, names, &mut BTreeMap::new(), ty, mutable);
+    }
+
+    fn rename_pattern_bindings(
+        &mut self,
+        pattern: &mut Pattern,
+        names: &mut Names,
+        bound: &mut Names,
+        ty: &Type,
+        mutable: bool,
+    ) {
+        match &mut pattern.kind {
+            PatternKind::Bind(name) => {
+                let fresh = bound.entry(name.clone()).or_insert_with(|| {
+                    let fresh = format!("$generator_local_{}", self.locals.len());
+                    self.locals.insert(
+                        fresh.clone(),
+                        Local {
+                            span: pattern.span.clone(),
+                            ty: ty.clone(),
+                            mutable,
+                            simple: true,
+                            slot: None,
+                        },
+                    );
+                    fresh
+                });
+                names.insert(name.clone(), fresh.clone());
+                name.clone_from(fresh);
+            }
+            PatternKind::Tuple(children) => {
+                for (index, child) in children.iter_mut().enumerate() {
+                    let child_ty = match ty {
+                        Type::Tuple(types) => types.get(index).unwrap_or(&Type::Infer),
+                        _ => &Type::Infer,
+                    };
+                    self.rename_pattern_bindings(child, names, bound, child_ty, mutable);
+                }
+            }
+            PatternKind::Constructor { name, fields, .. } => {
+                let child_ty = if name == OR_PATTERN { ty } else { &Type::Infer };
+                for (_, child) in fields {
+                    self.rename_pattern_bindings(child, names, bound, child_ty, mutable);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn simple_type(&self, value: &Expr) -> Type {
+        match &value.kind {
+            ExprKind::Name(name) => self
+                .locals
+                .get(name)
+                .map(|local| &local.ty)
+                .or_else(|| self.params.get(name))
+                .cloned()
+                .unwrap_or(Type::Infer),
+            ExprKind::Literal(Literal::Int(_)) => Type::named("i64"),
+            ExprKind::Literal(Literal::Bool(_)) => Type::named("bool"),
+            ExprKind::Tuple(values) => {
+                Type::Tuple(values.iter().map(|value| self.simple_type(value)).collect())
+            }
+            _ => Type::Infer,
+        }
+    }
+}
+
+/// Visit references in an expression that stays in a single block, with
+/// the split-block bindings masked by the expression's own binders.
+fn walk_names(
+    expression: &mut Expr,
+    visit: &mut impl FnMut(&mut Expr, &Names),
+    descend: &mut impl FnMut(&Expr) -> bool,
+    names: &Names,
+) {
+    visit(expression, names);
+    if !descend(expression) {
+        return;
+    }
+    let mut walk = |value: &mut Expr, names: &Names| walk_names(value, visit, descend, names);
+    match &mut expression.kind {
+        ExprKind::Literal(_) | ExprKind::Name(_) => {}
+        ExprKind::Tuple(values) => values.iter_mut().for_each(|value| walk(value, names)),
+        ExprKind::Struct { fields, .. } => {
+            fields.iter_mut().for_each(|(_, value)| walk(value, names))
+        }
+        ExprKind::Block { statements, tail } => {
+            let mut names = names.clone();
+            for statement in statements {
+                match statement {
+                    Statement::Expr(value) => walk(value, &names),
+                    Statement::Let { pat, value, .. } => {
+                        walk(value, &names);
+                        hide(pat, &mut names);
+                    }
+                }
+            }
+            if let Some(tail) = tail {
+                walk(tail, &names);
+            }
+        }
+        ExprKind::Call { callee, args, .. } => {
+            walk(callee, names);
+            args.iter_mut().for_each(|arg| walk(&mut arg.expr, names));
+        }
+        ExprKind::Field(value, _) | ExprKind::Try(value) | ExprKind::Unary(_, value) => {
+            walk(value, names)
+        }
+        ExprKind::Index(left, right)
+        | ExprKind::Binary(_, left, right)
+        | ExprKind::Assign(_, left, right) => {
+            walk(left, names);
+            walk(right, names);
+        }
+        ExprKind::If {
+            condition,
+            then,
+            otherwise,
+        } => {
+            walk(condition, names);
+            walk(then, names);
+            if let Some(otherwise) = otherwise {
+                walk(otherwise, names);
+            }
+        }
+        ExprKind::Match { value, arms } => {
+            walk(value, names);
+            for (pattern, arm) in arms {
+                let mut names = names.clone();
+                hide(pattern, &mut names);
+                walk(arm, &names);
+            }
+        }
+        ExprKind::Closure { params, body, .. } => {
+            let mut names = names.clone();
+            for param in params {
+                names.remove(&param.name);
+            }
+            walk(body, &names);
+        }
+        ExprKind::Handle {
+            state,
+            body,
+            ret,
+            ops,
+            ..
+        } => {
+            let mut names = names.clone();
+            if let Some((pattern, initial)) = state {
+                walk(initial, &names);
+                hide(pattern, &mut names);
+            }
+            walk(body, &names);
+            for clause in std::iter::once(ret.as_mut()).chain(ops) {
+                let mut names = names.clone();
+                for pattern in &clause.pats {
+                    hide(pattern, &mut names);
+                }
+                walk(&mut clause.body, &names);
+            }
+        }
+        ExprKind::For { pat, iter, body } => {
+            walk(iter, names);
+            let mut names = names.clone();
+            hide(pat, &mut names);
+            walk(body, &names);
+        }
+        control @ (ExprKind::Loop(_)
+        | ExprKind::Range { .. }
+        | ExprKind::Break(_)
+        | ExprKind::Continue
+        | ExprKind::Return(_)) => {
+            for value in control.control_children_mut().into_iter().flatten() {
+                walk(value, names);
+            }
+        }
+    }
+}

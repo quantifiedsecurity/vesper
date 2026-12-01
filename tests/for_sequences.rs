@@ -102,6 +102,106 @@ fn main() -> u64 {
 }
 
 #[test]
+fn generator_resumes_through_branches_and_loops() {
+    let source = r#"
+gen fn items(limit: i64) -> i64 {
+    let mut i = 0;
+    while i < limit {
+        i = wrapping_add(i, 1);
+        if i == 2 { continue; }
+        if i == 4 { break; }
+        if i == 3 {
+            let i: i64 = 10;
+            yield i;
+        } else {
+            match (i, true) {
+                (value, true) => { yield value; },
+                (_, false) => { return; },
+            }
+        }
+        yield wrapping_mul(i, 10);
+    }
+    yield i;
+}
+fn main() -> u64 {
+    let mut values = items(8);
+    let mut total: i64 = 0;
+    for value in inout values {
+        total = wrapping_add(total, value);
+        break;
+    }
+    for value in inout values {
+        total = wrapping_add(total, value);
+    }
+    for _ in inout values { total = 0; }
+    wrapping_u64(total)
+}
+"#;
+    assert_eq!(differential("generator_control_flow", source), 55);
+}
+
+#[test]
+fn generator_moves_affine_captures_and_locals_through_slots() {
+    let source = r#"
+gen fn lengths(sink input: ChunkSeq[u64]) -> u64 {
+    yield input.len();
+    let mut values: ChunkSeq[u64] = input;
+    values.push(25);
+    yield values.len();
+    values.push(50);
+    yield values.len();
+}
+fn main() -> u64 {
+    let mut input = ChunkSeq::new[u64]();
+    input.push(10);
+    let mut source = lengths(sink input);
+    let mut total: u64 = 0;
+    for value in inout source {
+        total = wrapping_add(total, value);
+        break;
+    }
+    for value in inout source {
+        total = wrapping_add(total, value);
+    }
+    total
+}
+"#;
+    assert_eq!(differential("generator_affine_capture", source), 6);
+}
+
+#[test]
+fn affine_generator_rejects_a_suspended_linear_local() {
+    let checked = checked(
+        r#"
+linear struct Token {}
+fn finish(sink token: Token) {
+    let Token {} = token;
+}
+gen fn items() -> u64 {
+    let token: Token = Token {};
+    yield 1;
+    finish(sink token);
+}
+"#,
+    );
+    assert!(
+        checked.diagnostics.iter().any(|d| d.code == "E0321"),
+        "{:#?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
+fn generator_rejects_a_borrowed_affine_capture() {
+    let checked = checked("gen fn lengths(in items: ChunkSeq[u64]) -> u64 { yield items.len(); }");
+    assert!(
+        checked.diagnostics.iter().any(|d| d.code == "E0320"),
+        "{:#?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
 fn linear_generator_is_consumed_by_owned_iteration_and_drain() {
     let source = r#"
 linear gen fn items(start: u64) -> u64 {

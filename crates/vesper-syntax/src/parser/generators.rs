@@ -1,4 +1,5 @@
-//! Lower straight-line generator bodies to ordinary constructors and methods.
+//! Lower generator bodies to ordinary constructors and methods.
+mod flow;
 use super::{GENERATOR_KEYWORD, K, Parser};
 use crate::ast::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,9 +9,10 @@ const YIELD: &str = "yield";
 const FROM: &str = "from";
 const YIELD_MARKER: &str = "$generator_yield";
 const RECEIVER: &str = "$generator_self";
-const STATE: &str = "$generator_state";
+const STATE: &str = GENERATOR_STATE_FIELD;
 const PC: &str = "$generator_pc";
 const BODY_RESULT: &str = "$generator_body_result";
+const ITEM: &str = "$generator_item";
 const DONE: i128 = -1;
 const OPTION_NONE: &str = "Option::None";
 const OPTION_SOME: &str = "Option::Some";
@@ -153,7 +155,7 @@ impl Parser<'_> {
             return constructor;
         }
         for param in &constructor.params {
-            if param.pass == Pass::Inout || (param.pass == Pass::In && is_view(&param.ty)) {
+            if param.pass == Pass::Inout || is_view(&param.ty) || !param.projections.is_empty() {
                 self.diagnostic(Diagnostic::new(
                     "E0320",
                     "generator parameters are captured before stepping and cannot retain mutable borrows or views",
@@ -161,44 +163,62 @@ impl Parser<'_> {
                 ));
                 return constructor;
             }
-            if !is_copy_scalar_or_tuple(&param.ty) || !param.projections.is_empty() {
+            if param.ty == Type::Infer
+                || (mode == Mode::Linear && !is_copy_scalar_or_tuple(&param.ty))
+            {
                 self.diagnostic(Diagnostic::new(
                     "E0002",
-                    "this generator parameter requires owned capture lowering",
+                    "this generator parameter requires a known type and supported capture mode",
                     param.span.clone(),
                 ));
                 return constructor;
             }
         }
 
-        let Some(mut steps) = split_steps(body, suspensions) else {
-            self.diagnostic(Diagnostic::new(
-                "E0002",
-                "this generator requires control-flow lowering",
-                span,
-            ));
-            return constructor;
+        let item_type = constructor.result.clone();
+        let state_name = format!("Gen${}", constructor.name);
+        let state_type = Type::named(&state_name);
+        let straight = if constructor
+            .params
+            .iter()
+            .all(|p| is_copy_scalar_or_tuple(&p.ty))
+        {
+            split_steps(body.clone(), suspensions)
+                .and_then(|mut steps| plan_slots(&mut steps).ok().map(|slots| (steps, slots)))
+        } else {
+            None
         };
-        let slots = match plan_slots(&mut steps) {
-            Ok(slots) => slots,
+        let lowered = if let Some((steps, slots)) = straight {
+            let next = next_method(
+                state_type.clone(),
+                &constructor.params,
+                item_type,
+                header.effects,
+                steps,
+                &slots,
+                &span,
+            );
+            Ok((0, slots, next))
+        } else {
+            flow::lower(
+                state_type.clone(),
+                &constructor.params,
+                item_type,
+                header.effects,
+                body,
+                mode,
+                &span,
+            )
+        };
+        let (entry, slots, next) = match lowered {
+            Ok(lowered) => lowered,
             Err(diagnostic) => {
                 self.diagnostic(diagnostic);
                 return constructor;
             }
         };
-        let item_type = constructor.result.clone();
-        let state_name = format!("Gen${}", constructor.name);
-        let state_type = Type::named(&state_name);
-        let (adt, mut initial) = state(&state_name, mode, &constructor.params, &slots, &span);
-        let next = next_method(
-            state_type.clone(),
-            &constructor.params,
-            item_type,
-            header.effects,
-            steps,
-            &slots,
-            &span,
-        );
+        let (adt, mut initial) =
+            state(&state_name, mode, &constructor.params, &slots, entry, &span);
         let mut methods = vec![next];
         if mode == Mode::Linear {
             methods.push(drain_method(
@@ -468,6 +488,7 @@ fn state(
     mode: Mode,
     params: &[Param],
     slots: &[Slot],
+    entry: i128,
     span: &Span,
 ) -> (Adt, Expr) {
     let mut fields = vec![Field {
@@ -476,8 +497,8 @@ fn state(
         modality: None,
         temperature: None,
     }];
-    let mut initial = vec![(STATE.into(), integer(0, span))];
-    for param in params {
+    let mut initial = vec![(STATE.into(), integer(entry, span))];
+    for param in params.iter().filter(|p| is_copy_scalar_or_tuple(&p.ty)) {
         fields.push(Field {
             name: param.name.clone(),
             ty: param.ty.clone(),
@@ -493,7 +514,12 @@ fn state(
             modality: None,
             temperature: None,
         });
-        initial.push((slot.field.clone(), none(span.clone())));
+        let value = if params.iter().any(|p| p.name == slot.name) {
+            some(name(&slot.name, span), slot.ty.clone(), span)
+        } else {
+            none(span.clone())
+        };
+        initial.push((slot.field.clone(), value));
     }
     (
         Adt {
@@ -558,16 +584,12 @@ fn next_method(
             let item_span = item.span.clone();
             // Evaluate the yield operand while the generator is fused, then publish
             // the resumption state only after the operand has completed.
-            const ITEM: &str = "$generator_item";
             statements.push(bind(ITEM, item_type.clone(), item, &item_span));
-            statements.extend(step.after.iter().map(|&index| {
-                let slot = &slots[index];
-                assign_field(
-                    &slot.field,
-                    some(name(&slot.name, span), slot.ty.clone(), span),
-                    span,
-                )
-            }));
+            statements.extend(
+                step.after
+                    .iter()
+                    .map(|&index| save_slot(&slots[index], span)),
+            );
             statements.push(set_state(pc + 1, span));
             some(name(ITEM, span), item_type.clone(), span)
         } else {
@@ -604,6 +626,28 @@ fn next_method(
         },
         span,
     );
+    stepping_method(
+        state_type,
+        item_type,
+        effects,
+        expr(
+            ExprKind::Block {
+                statements: body,
+                tail: Some(Box::new(dispatch)),
+            },
+            span,
+        ),
+        span,
+    )
+}
+
+fn stepping_method(
+    state_type: Type,
+    item_type: Type,
+    effects: Effects,
+    body: Expr,
+    span: &Span,
+) -> Function {
     Function {
         name: "next".into(),
         fip: false,
@@ -618,15 +662,17 @@ fn next_method(
         }],
         result: option(item_type),
         effects,
-        body: Some(expr(
-            ExprKind::Block {
-                statements: body,
-                tail: Some(Box::new(dispatch)),
-            },
-            span,
-        )),
+        body: Some(body),
         span: span.clone(),
     }
+}
+
+fn save_slot(slot: &Slot, span: &Span) -> Statement {
+    assign_field(
+        &slot.field,
+        some(name(&slot.name, span), slot.ty.clone(), span),
+        span,
+    )
 }
 
 /// Match saved copy slots together. A missing slot finishes the step
@@ -651,7 +697,32 @@ fn restore_slots(
     for &index in saved {
         let slot = &slots[index];
         let temp = format!("$generator_saved_{index}");
-        values.push(field(&slot.field, span));
+        let place = field(&slot.field, span);
+        values.push(if is_copy_scalar_or_tuple(&slot.ty) {
+            place
+        } else {
+            expr(
+                ExprKind::Call {
+                    callee: Box::new(name("replace", span)),
+                    types: vec![],
+                    args: vec![
+                        Arg {
+                            pass: Pass::Inout,
+                            explicit: true,
+                            expr: place,
+                            projections: vec![],
+                        },
+                        Arg {
+                            pass: Pass::Sink,
+                            explicit: true,
+                            expr: none(span.clone()),
+                            projections: vec![],
+                        },
+                    ],
+                },
+                span,
+            )
+        });
         patterns.push(pattern(PatternKind::Constructor {
             name: OPTION_SOME.into(),
             fields: vec![("0".into(), pattern(PatternKind::Bind(temp.clone())))],

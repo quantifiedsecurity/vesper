@@ -1522,6 +1522,8 @@ impl Checker<'_> {
                 .collect();
             let mut names = BTreeSet::new();
             for v in &a.variants {
+                let affine_generator = a.mode == Mode::Affine
+                    && v.fields.iter().any(|f| f.name == GENERATOR_STATE_FIELD);
                 if !names.insert(v.name.clone()) {
                     self.error("E0100", "duplicate variant", a.span.clone());
                 }
@@ -1531,6 +1533,13 @@ impl Checker<'_> {
                         self.error("E0100", "duplicate field", a.span.clone());
                     }
                     self.valid_type(&f.ty, &a.generics, a.span.clone());
+                    if affine_generator && self.mode(&f.ty) == Mode::Linear {
+                        self.error(
+                            "E0321",
+                            "an affine generator cannot suspend with a linear obligation",
+                            a.span.clone(),
+                        );
+                    }
                     if let Some(modality) = f.modality
                         && self.mode(&f.ty) > modality
                     {
@@ -1774,6 +1783,14 @@ impl Checker<'_> {
         self.loans.clear();
         self.reserved_loans.clear();
         self.valid_type(&f.result, &f.generics, f.span.clone());
+        let captures = f
+            .body
+            .as_ref()
+            .filter(|body| {
+                matches!(&body.kind, ExprKind::Struct { fields, .. }
+                if fields.iter().any(|(name, _)| name == GENERATOR_STATE_FIELD))
+            })
+            .map(free_names);
         let mut env = Env::default();
         for p in &f.params {
             if p.ty == Type::Infer {
@@ -1784,6 +1801,18 @@ impl Checker<'_> {
                 );
             }
             self.valid_type(&p.ty, &f.generics, p.span.clone());
+            if p.pass == Pass::In
+                && captures
+                    .as_ref()
+                    .is_some_and(|names| names.contains(&p.name))
+                && self.mode(&p.ty) != Mode::Copy
+            {
+                self.error(
+                    "E0320",
+                    "a generator cannot capture a shared borrow of a non-copy parameter",
+                    p.span.clone(),
+                );
+            }
             for path in &p.projections {
                 if self.world.field(&p.ty, path).is_none() {
                     self.error(

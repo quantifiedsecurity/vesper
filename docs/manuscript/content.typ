@@ -2976,7 +2976,7 @@ next(inout frame):
     return Some(i)
 ```
 
-The intended evaluator and native backends use regular calls and branches, including for virtual `next` dispatch. Standalone Stage 2 Wasm lowering, Lean extraction of the synthesized machines, and a state-machine safety proof remain open.
+The Rust front end lowers suspension in statement-position blocks, conditionals, matches, and `while` and `loop` bodies. It uses distinct local names for shadowed bindings and computes liveness before generating the dispatch loop. Known affine slot types move through `replace`. The straight-line copy subset also supports Lean extraction. Standalone Stage 2 Wasm lowering, typed linear slots, extraction of cyclic state machines, and a proof connecting the lowering to compiled execution remain open.
 
 == 9. Prophecy-Free Lean 4 Verification Extractor
 <ch-8>
