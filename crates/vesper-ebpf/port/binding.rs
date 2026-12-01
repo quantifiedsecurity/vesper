@@ -1166,6 +1166,7 @@ unsafe extern "C" {
     fn vesper_ebpf_core_values(kind: i64, lt: *mut u64, ltext: *mut u64, access: *mut u64, tab: *mut u64, idx: *mut u64, strs: *mut u64, cands: *mut u64) -> i64;
     fn vesper_ebpf_elf_maps_btf(maps: *mut u64, names: *mut u64) -> i64;
     fn vesper_ebpf_elf_parse_maps_btf(btf: *mut u64, out_maps: *mut u64) -> i64;
+    fn vesper_ebpf_elf_parse_section(name: *mut u64, out: *mut u64) -> i64;
     fn vesper_ebpf_helpers_allowed(prog_type: *mut u64, id: i64) -> i64;
     fn vesper_ebpf_helpers_gpl_compatible(license: *mut u64) -> i64;
     fn vesper_ebpf_insn_decode(result: *mut u64, pc: i64, len: i64, lo: *mut u64, hi: *mut u64, fail: *mut u64) -> i64;
@@ -1404,6 +1405,15 @@ pub fn elf_parse_maps_btf(btf: &[u8], out_maps: &mut Vec<u64>) -> u64 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(btf, |view_btf| vesper_port_abi::with_seq_mut(RUNTIME, out_maps, |seq_out_maps| unsafe { vesper_ebpf_elf_parse_maps_btf(view_btf, seq_out_maps) }));
+    raw as u64
+}
+
+/// Calls `elf_parse_section` of the Vesper library `ebpf` (`vesper_ebpf_elf_parse_section`).
+pub fn elf_parse_section(name: &[u8], out: &mut [u64]) -> u64 {
+    // SAFETY: `vesper_ebpf_elf_parse_section` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(name, |view_name| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_ebpf_elf_parse_section(view_name, view_out) }));
     raw as u64
 }
 

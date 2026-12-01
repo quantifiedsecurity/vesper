@@ -470,3 +470,75 @@ fn btf_func_helpers_abba() {
         ratios[EPOCHS - 1]
     );
 }
+
+#[test]
+fn elf_parse_section_matches_rust() {
+    use vesper_ebpf::elf::{parse_section, parse_section_reference};
+
+    let cases = [
+        "",
+        "xdp",
+        "xdp/",
+        "xdp/extra",
+        "tc",
+        "tc/ingress",
+        "classifier",
+        "classifier/egress",
+        "tracepoint",
+        "tracepoint/syscalls/sys_enter_openat",
+        "tp/sched/sched_switch",
+        "kprobe",
+        "kprobe/do_unlinkat",
+        "unknown/foo",
+        "xdp2",
+        "/",
+    ];
+    for s in cases {
+        assert_eq!(parse_section(s), parse_section_reference(s), "input={s:?}");
+    }
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn elf_parse_section_abba() {
+    use vesper_ebpf::elf::{parse_section, parse_section_reference};
+
+    const ITERS: usize = 1000;
+    const EPOCHS: usize = 15;
+    let cases = [
+        "xdp",
+        "classifier/egress",
+        "tracepoint/syscalls/sys_enter_openat",
+        "kprobe/do_unlinkat",
+        "unknown/foo",
+    ];
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        for s in &cases {
+            std::hint::black_box(parse_section(std::hint::black_box(s)));
+        }
+    };
+    let rust = || {
+        for s in &cases {
+            std::hint::black_box(parse_section_reference(std::hint::black_box(s)));
+        }
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "elf::parse_section port/rust median {:.2}x [{:.2}, {:.2}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}

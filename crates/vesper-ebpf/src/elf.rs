@@ -74,9 +74,46 @@ pub fn program_section(prog: &Program) -> String {
     }
 }
 
+#[cfg(vesper_port)]
+const SEC_XDP: u64 = 0;
+#[cfg(vesper_port)]
+const SEC_SCHED_CLS: u64 = 1;
+#[cfg(vesper_port)]
+const SEC_TRACEPOINT: u64 = 2;
+#[cfg(vesper_port)]
+const SEC_KPROBE: u64 = 3;
+#[cfg(vesper_port)]
+const SEC_META_WORDS: usize = 2;
+
 /// Program type and attach target of a program section name (libbpf
 /// names, including the `classifier` and `tp` aliases).
 pub fn parse_section(name: &str) -> Option<(ProgramType, String)> {
+    #[cfg(vesper_port)]
+    {
+        let mut meta = [0u64; SEC_META_WORDS];
+        if crate::port_binding::elf_parse_section(name.as_bytes(), &mut meta) == 0 {
+            return None;
+        }
+        let t = match meta[0] {
+            SEC_XDP => ProgramType::Xdp,
+            SEC_SCHED_CLS => ProgramType::SchedCls,
+            SEC_TRACEPOINT => ProgramType::Tracepoint,
+            SEC_KPROBE => ProgramType::Kprobe,
+            _ => return None,
+        };
+        let attach_start = meta[1] as usize;
+        let attach = name.get(attach_start..).unwrap_or("").to_owned();
+        Some((t, attach))
+    }
+    #[cfg(not(vesper_port))]
+    {
+        parse_section_reference(name)
+    }
+}
+
+/// Rust reference `parse_section`, kept for differential tests and
+/// `#[cfg(not(vesper_port))]` builds.
+pub fn parse_section_reference(name: &str) -> Option<(ProgramType, String)> {
     let (head, attach) = match name.split_once('/') {
         Some((h, a)) => (h, a.to_owned()),
         None => (name, String::new()),
