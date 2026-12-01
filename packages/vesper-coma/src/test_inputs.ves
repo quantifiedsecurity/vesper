@@ -2,14 +2,12 @@
 // the formula DAG evaluates all 64 tapes, including every combination of
 // its first six atoms. Larger inputs use Crucible's reproducible draws.
 use self::{Cnf, ATOM, NOT, AND, OR, IMPLIES};
-use @vesper/crucible::{Rng, rng_next};
+use @vesper/crucible::{
+    ALL_BOOLEAN_TAPES as ALL_LANES, BOOLEAN_TAPES_EXHAUSTIVE_INPUTS, boolean_tapes,
+    next_boolean_tape_column
+};
 use @vesper/cert::check_model;
 const MAX_SAMPLE_NODES: u64 = 2048;
-const ALL_LANES: u64 = 18446744073709551615;
-const ALL_TRUE_INPUT: u64 = 0x8000000000000000;
-const ALL_FALSE_INPUT: u64 = 1;
-const HIGH_HALF: u64 = 0xffffffff00000000;
-const QUARTER_WORD: u32 = 16;
 // Zero and one are concrete Boolean values. UNASSIGNED is local to the
 // proposed path and is never submitted as a certificate assignment.
 const UNASSIGNED: u64 = 2;
@@ -120,25 +118,13 @@ pub fn candidate(
         return Option::None;
     }
     let mut columns = ChunkSeq::with_capacity[u64](tags.len());
-    let mut rng = Rng { word: seed };
-    let mut pattern = HIGH_HALF;
-    let mut step = QUARTER_WORD;
-    let mut systematic = true;
+    let mut tapes = boolean_tapes(seed);
+    let mut inputs = 0u64;
     for i in 0..tags.len() {
         let tag = tags.try_get(i).unwrap_or(ATOM);
         let value = if tag == ATOM {
-            if systematic {
-                let mask = pattern;
-                if step == 0 {
-                    systematic = false;
-                } else {
-                    pattern = pattern ^ wrapping_shr_u64(pattern, step);
-                    step = step / 2;
-                }
-                mask
-            } else {
-                (rng_next(inout rng) | ALL_TRUE_INPUT) & (ALL_LANES ^ ALL_FALSE_INPUT)
-            }
+            inputs = wrapping_add(inputs, 1);
+            next_boolean_tape_column(inout tapes)
         } else {
             let x = match columns.try_get(a.try_get(i).unwrap_or(i)) {
                 Option::Some(v) => v,
@@ -161,7 +147,9 @@ pub fn candidate(
     }
     let failures = ALL_LANES ^ columns.try_get(root).unwrap_or(ALL_LANES);
     let model = if failures == 0 {
-        if systematic || budget < wrapping_mul(GUIDED_PASSES, tags.len()) {
+        if inputs < BOOLEAN_TAPES_EXHAUSTIVE_INPUTS
+            || budget < wrapping_mul(GUIDED_PASSES, tags.len())
+        {
             return Option::None;
         }
         match guided(in tags, in a, in b, root, in columns) {

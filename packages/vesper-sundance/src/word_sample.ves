@@ -1,0 +1,239 @@
+// Run Crucible's deterministic input tapes through a checked word query.
+// Each bit is a separate trial. A missed sample is inconclusive.
+use @vesper/cert::check_model;
+use @vesper/crucible::{ALL_BOOLEAN_TAPES as ALL_LANES, boolean_tapes, next_boolean_tape_column};
+use self::aig::{Cone, Cnf};
+use self::dpll::LITERAL_RADIX;
+
+const MAX_SAMPLE_NODES: u64 = 1024;
+const UNASSIGNED: u64 = 2;
+const GUIDED_PASSES: u64 = 3;
+
+fn variable(literal: u64) -> u64 {
+    wrapping_sub(literal / LITERAL_RADIX, 1)
+}
+
+fn inverted(literal: u64) -> bool {
+    literal % LITERAL_RADIX != 0
+}
+
+fn column(in columns: ChunkSeq[u64], literal: u64) -> Option[u64] {
+    let raw = columns.try_get(variable(literal))?;
+    Option::Some(
+        if inverted(literal) {
+            ALL_LANES ^ raw
+        } else {
+            raw
+        }
+    )
+}
+
+fn extend(inout columns: ChunkSeq[u64], in cone: Cone) -> bool {
+    for i in 0..cone.left.len() {
+        let a = cone.left.try_get(i).unwrap_or(0);
+        let b = cone.right.try_get(i).unwrap_or(0);
+        let value = match (column(in columns, a), column(in columns, b)) {
+            (Option::Some(x), Option::Some(y)) => x & y,
+            _ => return false,
+        };
+        columns.push(value);
+    }
+    true
+}
+
+fn required(in goals: ChunkSeq[u64], literal: u64) -> u64 {
+    let raw = goals.try_get(variable(literal)).unwrap_or(UNASSIGNED);
+    if raw != UNASSIGNED && inverted(literal) {
+        raw ^ 1
+    } else {
+        raw
+    }
+}
+
+fn require(inout goals: ChunkSeq[u64], literal: u64, value: u64) -> bool {
+    let present = required(in goals, literal);
+    if present == UNASSIGNED {
+        goals.try_set(variable(literal), if inverted(literal) { value ^ 1 } else { value })
+    } else {
+        present == value
+    }
+}
+
+// Follow one desired execution backwards. True AND gates need both operands.
+// When a false AND needs a choice, prefer the operand false in the sampled lane.
+fn guide(inout columns: ChunkSeq[u64], inputs: u64, in cone: Cone) -> bool {
+    let mut goals = ChunkSeq::new[u64]();
+    goals.resize(columns.len(), UNASSIGNED);
+    if !require(inout goals, cone.root, 1) {
+        return false;
+    }
+    let mut i = cone.left.len();
+    while i != 0 {
+        i = wrapping_sub(i, 1);
+        let wanted = goals.try_get(wrapping_add(inputs, i)).unwrap_or(UNASSIGNED);
+        if wanted == UNASSIGNED {
+            continue;
+        }
+        let a = cone.left.try_get(i).unwrap_or(0);
+        let b = cone.right.try_get(i).unwrap_or(0);
+        if wanted == 1 {
+            if !require(inout goals, a, 1) || !require(inout goals, b, 1) {
+                return false;
+            }
+            continue;
+        }
+        let x = required(in goals, a);
+        let y = required(in goals, b);
+        if x == 0 || y == 0 {
+            continue;
+        }
+        let choose_left = x == UNASSIGNED
+            && (y != UNASSIGNED || column(in columns, a).unwrap_or(1) & 1 == 0);
+        if !require(inout goals, if choose_left { a } else { b }, 0) {
+            return false;
+        }
+    }
+    columns.truncate(inputs);
+    for i in 0..inputs {
+        let value = goals.try_get(i).unwrap_or(UNASSIGNED);
+        let previous = columns.try_get(i).unwrap_or(0);
+        let chosen = if value == UNASSIGNED {
+            previous & 1
+        } else {
+            value
+        };
+        if !columns.try_set(i, if chosen == 1 { ALL_LANES } else { 0 }) {
+            return false;
+        }
+    }
+    extend(inout columns, in cone)
+}
+
+pub fn candidate(
+    inputs: u64,
+    in cone: Cone,
+    in cnf: Cnf,
+    budget: u64,
+    seed: u64
+) -> Option[ChunkSeq[u64]] {
+    if inputs == 0
+        || cnf.variables > MAX_SAMPLE_NODES
+        || cnf.variables > budget
+        || inputs > cnf.variables
+        || cone.left.len() != cone.right.len()
+        || cone.left.len() != wrapping_sub(cnf.variables, inputs)
+    {
+        return Option::None;
+    }
+    let mut columns = ChunkSeq::with_capacity[u64](cnf.variables);
+    let mut tapes = boolean_tapes(seed);
+    for i in 0..inputs {
+        columns.push(next_boolean_tape_column(inout tapes));
+    }
+    if !extend(inout columns, in cone) {
+        return Option::None;
+    }
+    let mut passed = column(in columns, cone.root)?;
+    if passed == 0 && budget >= wrapping_mul(GUIDED_PASSES, cnf.variables) {
+        if !guide(inout columns, inputs, in cone) {
+            return Option::None;
+        }
+        passed = column(in columns, cone.root)?;
+    }
+    if passed == 0 {
+        return Option::None;
+    }
+    let lane = passed & wrapping_sub(0, passed);
+    let mut model = ChunkSeq::with_capacity[u64](columns.len());
+    for c in columns {
+        model.push(if (c & lane) == 0 { 0 } else { 1 });
+    }
+    if check_model(in cnf.literals, in cnf.offsets, in model) {
+        Option::Some(model)
+    } else {
+        Option::None
+    }
+}
+
+test {
+    use self::aig::encode;
+    use self::bitvec::new;
+    use self::word_proof::{conjunction, input_bit, opposite};
+
+    fn exact_query(width: u64, target: u64) -> Option[Cone] {
+        let mut g = new(width)?;
+        let mut root = input_bit(0);
+        if target & 1 == 0 {
+            root = opposite(root);
+        }
+        for i in 1..width {
+            let word = input_bit(i);
+            let required = if wrapping_shr_u64(target, wrapping_u32(i)) & 1 == 1 {
+                word
+            } else {
+                opposite(word)
+            };
+            root = conjunction(inout g, root, required)?;
+        }
+        Option::Some(Cone { left: g.left, right: g.right, root: root })
+    }
+
+    fn test_word_sample_covers_each_of_the_first_six_inputs() -> bool {
+        for row in 0..64 {
+            let cone = match exact_query(6, row) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            let cnf = match encode(6, in cone.left, in cone.right, opposite(cone.root)) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            if let Option::Some(model) = candidate(6, in cone, in cnf, cnf.variables, 0) {
+                for i in 0..6 {
+                    if model.try_get(i)
+                        != Option::Some(wrapping_shr_u64(row, wrapping_u32(i)) & 1)
+                    {
+                        return false;
+                    }
+                }
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_guided_word_sample_respects_budget() -> bool {
+        let width = 64;
+        let cone = match exact_query(width, 0xaaaaaaaaaaaaaaaa) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let cnf = match encode(width, in cone.left, in cone.right, opposite(cone.root)) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if let Option::Some(_) = candidate(width, in cone, in cnf, cnf.variables, 0) {
+            return false;
+        }
+        match candidate(width, in cone, in cnf, wrapping_mul(GUIDED_PASSES, cnf.variables), 0) {
+            Option::Some(model) => check_model(in cnf.literals, in cnf.offsets, in model),
+            Option::None => false,
+        }
+    }
+
+    fn test_checked_cnf_rejects_an_unrelated_aig_sample() -> bool {
+        let cone = match exact_query(2, 3) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let inverted = match encode(2, in cone.left, in cone.right, cone.root) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        match candidate(2, in cone, in inverted, 64, 0) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+}
