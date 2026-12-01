@@ -1,30 +1,26 @@
-// Find exact difference rows for shared integer terms. Exchanging all three
-// clauses of an equality arrangement allows either arithmetic or congruence
-// to constrain the other theory through the incremental Boolean search.
+// Exchange equalities between congruence and integer difference constraints.
+// The certificate checker reconstructs every admitted arrangement.
 use @vesper/cert::combined_theory::{EUF_ATOM, INTEGER_ATOM};
 use @vesper/cert::arrangement::{Link, shared_columns, difference_row, extend, check_shared};
 use @vesper/cert::theory::Terms;
 use @vesper/cert::arith_theory::Atoms;
-use self::combined_search::{Witness as Mixed, refute as refute_mixed};
+use self::combined_search::{Witness as Mixed, SearchResult, refute as refute_mixed, search};
 use self::lia::{MAX_ROWS, MAX_COLUMNS};
+
+const MODEL_TRUE: u64 = 1;
 
 pub struct Witness {
     pub links: ChunkSeq[Link],
     pub mixed: Mixed
 }
 
-pub fn refute(
-    in input: ChunkSeq[u64],
-    in offsets: ChunkSeq[u64],
+fn discover_links(
     in kinds: ChunkSeq[u64],
     in terms: Terms,
     in atoms: Atoms,
     in term_columns: ChunkSeq[Option[u64]],
-    link_budget: u64,
-    lemma_limit: u64,
-    theory_budget: u64,
-    search_budget: u64
-) -> Option[Witness] {
+    link_budget: u64
+) -> Option[ChunkSeq[Link]] {
     if kinds.len() > MAX_ROWS
         || atoms.columns > MAX_COLUMNS
         || atoms.bounds.len() != kinds.len()
@@ -64,6 +60,54 @@ pub fn refute(
             }
         }
     }
+    Option::Some(links)
+}
+
+fn checked_witness(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in kinds: ChunkSeq[u64],
+    in terms: Terms,
+    in atoms: Atoms,
+    in term_columns: ChunkSeq[Option[u64]],
+    sink links: ChunkSeq[Link],
+    sink mixed: Mixed
+) -> Option[Witness] {
+    if !check_shared(
+        in input,
+        in offsets,
+        in kinds,
+        in terms,
+        in atoms,
+        in term_columns,
+        in links,
+        in mixed.euf,
+        in mixed.integer,
+        in mixed.order_kinds,
+        in mixed.order_indices,
+        in mixed.refutation
+    ) {
+        return Option::None;
+    }
+    Option::Some(Witness { links: links, mixed: mixed })
+}
+
+pub fn refute(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in kinds: ChunkSeq[u64],
+    in terms: Terms,
+    in atoms: Atoms,
+    in term_columns: ChunkSeq[Option[u64]],
+    link_budget: u64,
+    lemma_limit: u64,
+    theory_budget: u64,
+    search_budget: u64
+) -> Option[Witness] {
+    let links = match discover_links(in kinds, in terms, in atoms, in term_columns, link_budget) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
     let extended = match extend(
         in input,
         in offsets,
@@ -89,23 +133,112 @@ pub fn refute(
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
-    if !check_shared(
+    checked_witness(
         in input,
         in offsets,
         in kinds,
         in terms,
         in atoms,
         in term_columns,
-        in links,
-        in mixed.euf,
-        in mixed.integer,
-        in mixed.order_kinds,
-        in mixed.order_indices,
-        in mixed.refutation
+        sink links,
+        sink mixed
+    )
+}
+
+fn arrangement_violated(link: Link, in model: ChunkSeq[u64]) -> bool {
+    let equality = model.try_get(link.equality) == Option::Some(MODEL_TRUE);
+    let forward = model.try_get(link.forward) == Option::Some(MODEL_TRUE);
+    let reverse = model.try_get(link.reverse) == Option::Some(MODEL_TRUE);
+    equality != (forward && reverse)
+}
+
+// Rebuild the mixed search after adding one arrangement contradicted by its
+// candidate assignment. This keeps the arrangement clauses at the beginning
+// of the proof for replay with the existing kernel. The round budget counts
+// mixed searches, including the one performed before any arrangements.
+pub fn refute_lazy(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in kinds: ChunkSeq[u64],
+    in terms: Terms,
+    in atoms: Atoms,
+    in term_columns: ChunkSeq[Option[u64]],
+    link_budget: u64,
+    round_budget: u64,
+    lemma_limit: u64,
+    theory_budget: u64,
+    search_budget: u64
+) -> Option[Witness] {
+    let available = match discover_links(
+        in kinds,
+        in terms,
+        in atoms,
+        in term_columns,
+        link_budget
     ) {
-        return Option::None;
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let mut links = ChunkSeq::new[Link]();
+    let mut used = ChunkSeq::new[bool]();
+    used.resize(available.len(), false);
+    for round in 0..round_budget {
+        let extended = match extend(
+            in input,
+            in offsets,
+            in kinds,
+            in terms,
+            in atoms,
+            in term_columns,
+            in links
+        ) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        let candidate = match search(
+            in extended.literals,
+            in extended.offsets,
+            in kinds,
+            in terms,
+            in atoms,
+            kinds.len(),
+            lemma_limit,
+            theory_budget,
+            search_budget
+        ) {
+            SearchResult::MixedRefutation(mixed) =>
+                return checked_witness(
+                    in input,
+                    in offsets,
+                    in kinds,
+                    in terms,
+                    in atoms,
+                    in term_columns,
+                    sink links,
+                    sink mixed
+                ),
+            SearchResult::MixedAssignment(model) => model,
+            SearchResult::MixedUnknown => return Option::None,
+        };
+        let mut refined = false;
+        for i in 0..available.len() {
+            if used.try_get(i) == Option::Some(true) {
+                continue;
+            }
+            if let Option::Some(link) = available.try_get(i) {
+                if arrangement_violated(link, in candidate) {
+                    links.push(link);
+                    let marked = used.try_set(i, true);
+                    refined = true;
+                    break;
+                }
+            }
+        }
+        if !refined {
+            return Option::None;
+        }
     }
-    Option::Some(Witness { links: links, mixed: mixed })
+    Option::None
 }
 
 test {
@@ -263,5 +396,145 @@ test {
         )
             && refute(in input, in offsets, in kinds, in t, in atoms, in columns, 8, 8, 256, 1024)
                 == Option::None
+    }
+
+    fn with_unrelated_link() -> (Terms, ChunkSeq[Option[u64]], ChunkSeq[u64], Atoms) {
+        let (original, mapping, tags, initial) = problem();
+        let mut terms = original;
+        let mut columns = mapping;
+        let mut kinds = tags;
+        terms.symbols.push(13);
+        terms.symbols.push(14);
+        terms.offsets.push(2);
+        terms.offsets.push(2);
+        columns.push(Option::Some(2));
+        columns.push(Option::Some(3));
+        kinds.push(EUF_ATOM);
+        kinds.push(INTEGER_ATOM);
+        kinds.push(INTEGER_ATOM);
+        terms.atom_left.push(4);
+        terms.atom_right.push(5);
+        terms.atom_left.push(0);
+        terms.atom_right.push(0);
+        terms.atom_left.push(0);
+        terms.atom_right.push(0);
+        let mut atoms = Atoms {
+            columns: 4,
+            coefficients: ChunkSeq::new[i64](),
+            bounds: ChunkSeq::new[i64]()
+        };
+        atoms.bounds.resize(7, 0);
+        atoms.coefficients.resize(28, 0);
+        for row in 0..initial.bounds.len() {
+            for col in 0..initial.columns {
+                let old = wrapping_add(wrapping_mul(row, initial.columns), col);
+                let field = wrapping_add(wrapping_mul(row, atoms.columns), col);
+                let updated = atoms
+                    .coefficients
+                    .try_set(field, initial.coefficients.try_get(old).unwrap_or(0));
+            }
+        }
+        let f_left = atoms.coefficients.try_set(22, 1);
+        let f_right = atoms.coefficients.try_set(23, -1);
+        let r_left = atoms.coefficients.try_set(26, -1);
+        let r_right = atoms.coefficients.try_set(27, 1);
+        (terms, columns, kinds, atoms)
+    }
+
+    fn test_lazy_search_exchanges_only_the_required_equality() -> bool {
+        let (terms, columns, kinds, original) = with_unrelated_link();
+        let mut atoms = original;
+        let mut input = ChunkSeq::new[u64]();
+        input.push(4);
+        input.push(6);
+        input.push(9);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(1);
+        offsets.push(2);
+        offsets.push(3);
+        let eager = match refute(
+            in input,
+            in offsets,
+            in kinds,
+            in terms,
+            in atoms,
+            in columns,
+            32,
+            16,
+            1024,
+            4096
+        ) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if eager.links.len() != 2 {
+            return false;
+        }
+        match refute_lazy(
+            in input,
+            in offsets,
+            in kinds,
+            in terms,
+            in atoms,
+            in columns,
+            32,
+            1,
+            16,
+            1024,
+            4096
+        ) {
+            Option::Some(_) => return false,
+            Option::None => {},
+        }
+        let lazy = match refute_lazy(
+            in input,
+            in offsets,
+            in kinds,
+            in terms,
+            in atoms,
+            in columns,
+            32,
+            2,
+            16,
+            1024,
+            4096
+        ) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if lazy.links.len() != 1
+            || !check_shared(
+                in input,
+                in offsets,
+                in kinds,
+                in terms,
+                in atoms,
+                in columns,
+                in lazy.links,
+                in lazy.mixed.euf,
+                in lazy.mixed.integer,
+                in lazy.mixed.order_kinds,
+                in lazy.mixed.order_indices,
+                in lazy.mixed.refutation
+            )
+        {
+            return false;
+        }
+        let changed = atoms.bounds.try_set(1, 1);
+        !check_shared(
+            in input,
+            in offsets,
+            in kinds,
+            in terms,
+            in atoms,
+            in columns,
+            in lazy.links,
+            in lazy.mixed.euf,
+            in lazy.mixed.integer,
+            in lazy.mixed.order_kinds,
+            in lazy.mixed.order_indices,
+            in lazy.mixed.refutation
+        )
     }
 }

@@ -1,6 +1,6 @@
 // Incremental Boolean search with model refinement over explicitly tagged EUF and integer
 // atoms. The certificate kernel rechecks every lemma and the final proof.
-// Theory checks run on complete models. Shared-term equality exchange is pending.
+// Theory checks run on complete propositional assignments.
 use @vesper/cert::combined_theory::{check, BOOLEAN_ATOM, EUF_ATOM, INTEGER_ATOM, MAX_LEMMAS};
 use @vesper/cert::theory::{Terms, Lemma as EufLemma, Refutation};
 use @vesper/cert::arith_theory::{Atoms, IntegerLemma};
@@ -16,6 +16,12 @@ pub struct Witness {
     pub order_kinds: ChunkSeq[u64],
     pub order_indices: ChunkSeq[u64],
     pub refutation: Refutation,
+}
+
+pub enum SearchResult {
+    MixedRefutation(Witness),
+    MixedAssignment(ChunkSeq[u64]),
+    MixedUnknown
 }
 
 fn at(in xs: ChunkSeq[u64], i: u64) -> u64 {
@@ -183,7 +189,37 @@ pub fn refute(
     theory_budget: u64,
     search_budget: u64
 ) -> Option[Witness] {
+    match search(
+        in input,
+        in input_offsets,
+        in kinds,
+        in terms,
+        in atoms,
+        0,
+        lemma_limit,
+        theory_budget,
+        search_budget
+    ) {
+        SearchResult::MixedRefutation(witness) => Option::Some(witness),
+        _ => Option::None,
+    }
+}
+
+// A candidate did not yield a theory conflict within the configured search.
+// It can guide another refinement, but cannot establish satisfiability.
+pub fn search(
+    in input: ChunkSeq[u64],
+    in input_offsets: ChunkSeq[u64],
+    in kinds: ChunkSeq[u64],
+    in terms: Terms,
+    in atoms: Atoms,
+    minimum_variables: u64,
+    lemma_limit: u64,
+    theory_budget: u64,
+    search_budget: u64
+) -> SearchResult {
     if lemma_limit > MAX_LEMMAS
+        || minimum_variables > kinds.len()
         || terms.atom_left.len() != kinds.len()
         || terms.atom_right.len() != kinds.len()
         || atoms.bounds.len() != kinds.len()
@@ -191,19 +227,19 @@ pub fn refute(
         || kinds.len() > MAX_ROWS
         || atoms.coefficients.len() != wrapping_mul(atoms.columns, kinds.len())
     {
-        return Option::None;
+        return SearchResult::MixedUnknown;
     }
     for i in 0..kinds.len() {
         let kind = at(in kinds, i);
         if kind != BOOLEAN_ATOM && kind != EUF_ATOM && kind != INTEGER_ATOM {
-            return Option::None;
+            return SearchResult::MixedUnknown;
         }
     }
-    let mut variables: u64 = 0;
+    let mut variables = minimum_variables;
     for i in 0..input.len() {
         let variable = at(in input, i) / LITERAL_RADIX;
         if variable > kinds.len() {
-            return Option::None;
+            return SearchResult::MixedUnknown;
         }
         if variable > variables {
             variables = variable;
@@ -211,7 +247,7 @@ pub fn refute(
     }
     let mut session = match self::cdcl::begin(in input, in input_offsets, variables) {
         Option::Some(value) => value,
-        Option::None => return Option::None,
+        Option::None => return SearchResult::MixedUnknown,
     };
     let mut euf = ChunkSeq::new[EufLemma]();
     let mut integer = ChunkSeq::new[IntegerLemma]();
@@ -222,7 +258,7 @@ pub fn refute(
         if searched.status == self::cdcl::UNSAT {
             let proof = match searched.proof {
                 Option::Some(p) => p,
-                Option::None => return Option::None
+                Option::None => return SearchResult::MixedUnknown
             };
             let refutation = Refutation {
                 literals: proof.literals,
@@ -242,9 +278,9 @@ pub fn refute(
                 in order_indices,
                 in refutation
             ) {
-                return Option::None;
+                return SearchResult::MixedUnknown;
             }
-            return Option::Some(Witness {
+            return SearchResult::MixedRefutation(Witness {
                 euf: euf,
                 integer: integer,
                 order_kinds: order_kinds,
@@ -253,12 +289,12 @@ pub fn refute(
             });
         }
         if searched.status != self::cdcl::SAT || order_kinds.len() >= lemma_limit {
-            return Option::None;
+            return SearchResult::MixedUnknown;
         }
         match euf_lemma(in terms, in kinds, in searched.model, theory_budget) {
             Option::Some(lemma) => {
                 if !self::cdcl::assume_clause(inout session, in lemma.clause) {
-                    return Option::None;
+                    return SearchResult::MixedUnknown;
                 }
                 order_kinds.push(EUF_ATOM);
                 order_indices.push(euf.len());
@@ -270,13 +306,13 @@ pub fn refute(
         match integer_lemma(in atoms, in kinds, in searched.model, theory_budget) {
             Option::Some(lemma) => {
                 if !self::cdcl::assume_clause(inout session, in lemma.clause) {
-                    return Option::None;
+                    return SearchResult::MixedUnknown;
                 }
                 order_kinds.push(INTEGER_ATOM);
                 order_indices.push(integer.len());
                 integer.push(sink lemma);
             },
-            Option::None => return Option::None,
+            Option::None => return SearchResult::MixedAssignment(searched.model),
         }
     }
 }
