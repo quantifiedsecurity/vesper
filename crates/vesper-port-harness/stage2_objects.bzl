@@ -23,6 +23,7 @@ STAGE2_OBJECTS = [
     "hybrid_layout",
     "loom_audit",
     "lean_syntax",
+    "lint",
     "loom_solver",
     "pilot",
     "port_build",
