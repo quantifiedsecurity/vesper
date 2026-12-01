@@ -4,7 +4,7 @@ use self::bitvec::{Builder, add_wrapping, bitwise, equal, unsigned_less};
 use @vesper/cert::bitvec::{
     check_add, check_bitwise, check_equal, check_unsigned_less, BIT_AND, BIT_OR, BIT_XOR
 };
-use self::cdcl::{SAT, UNSAT, UNKNOWN, search_seeded};
+use self::cdcl::{SAT, UNSAT, UNKNOWN, Result as SearchResult, search_seeded};
 use @vesper/cert::{check_model, check_refutation, check_rup};
 use self::dpll::LITERAL_RADIX;
 
@@ -366,38 +366,53 @@ fn model_bit(in model: ChunkSeq[u64], wire: u64) -> Option[u64] {
 }
 // Equal input words often witness the boundary between strict and weak
 // comparisons. Extend the candidate through every gate and replay the CNF.
-fn zero_inputs(in cone: self::aig::Cone, inputs: u64, in cnf: self::aig::Cnf) -> bool {
+fn zero_inputs(
+    in cone: self::aig::Cone,
+    inputs: u64,
+    in cnf: self::aig::Cnf
+) -> Option[ChunkSeq[u64]] {
     let mut model = ChunkSeq::new[u64]();
     model.resize(inputs, 0);
     for i in 0..cone.left.len() {
         let a = match model_bit(in model, cone.left.try_get(i).unwrap_or(0)) {
             Option::Some(v) => v,
-            Option::None => return false,
+            Option::None => return Option::None,
         };
         let b = match model_bit(in model, cone.right.try_get(i).unwrap_or(0)) {
             Option::Some(v) => v,
-            Option::None => return false,
+            Option::None => return Option::None,
         };
         model.push(a & b);
     }
-    model_bit(in model, cone.root) == Option::Some(1)
+    if model_bit(in model, cone.root) == Option::Some(1)
         && check_model(in cnf.literals, in cnf.offsets, in model)
-}
-// Encode the complement as the goal so that the asserted Tseitin unit is lit.
-pub fn satisfiable(in g: Builder, lit: u64, budget: u64) -> u64 {
-    satisfiable_seeded(in g, lit, budget, 0)
-}
-pub fn satisfiable_seeded(in g: Builder, lit: u64, budget: u64, seed: u64) -> u64 {
-    match @vesper/cert::bitvec::ground_constant(g.inputs, in g.left, in g.right, lit, budget) {
-        Option::Some(true) => return SAT,
-        Option::Some(false) => return UNSAT,
-        Option::None => {},
+    {
+        Option::Some(model)
+    } else {
+        Option::None
     }
+}
+pub fn constant_status(in g: Builder, lit: u64, budget: u64) -> u64 {
+    match @vesper/cert::bitvec::ground_constant(g.inputs, in g.left, in g.right, lit, budget) {
+        Option::Some(true) => SAT,
+        Option::Some(false) => UNSAT,
+        Option::None => UNKNOWN,
+    }
+}
+
+pub struct WordQuery {
+    inputs: u64,
+    cone: self::aig::Cone,
+    pub cnf: self::aig::Cnf,
+}
+
+// Encode the complement so that the asserted Tseitin unit is lit.
+pub fn checked_query(in g: Builder, lit: u64, budget: u64) -> Option[WordQuery] {
     let root = @vesper/cert::bitvec::small_constant(g.inputs, in g.left, in g.right, lit, budget)
         .unwrap_or(lit);
     let cone = match self::aig::cone(g.inputs, in g.left, in g.right, root) {
         Option::Some(v) => v,
-        Option::None => return UNKNOWN,
+        Option::None => return Option::None,
     };
     let mut cnf = match self::aig::encode(
         g.inputs,
@@ -406,7 +421,7 @@ pub fn satisfiable_seeded(in g: Builder, lit: u64, budget: u64, seed: u64) -> u6
         opposite(cone.root)
     ) {
         Option::Some(c) => c,
-        Option::None => return UNKNOWN,
+        Option::None => return Option::None,
     };
     // Source literals share a false wire x & !x, built before other gates.
     // Its two forward Tseitin clauses refute the positive gate literal.
@@ -420,36 +435,68 @@ pub fn satisfiable_seeded(in g: Builder, lit: u64, budget: u64, seed: u64) -> u6
         hints.push(0);
         hints.push(1);
         if !check_rup(in cnf.literals, in cnf.offsets, in unit, in hints) {
-            return UNKNOWN;
+            return Option::None;
         }
         cnf.literals.extend(in unit.as_slice());
         cnf.offsets.push(cnf.literals.len());
     }
-    if cnf.variables <= budget && zero_inputs(in cone, g.inputs, in cnf) {
-        return SAT;
+    Option::Some(WordQuery { inputs: g.inputs, cone: cone, cnf: cnf })
+}
+
+pub fn solve_query(in query: WordQuery, budget: u64, seed: u64) -> SearchResult {
+    if query.cnf.variables <= budget {
+        if let Option::Some(model) = zero_inputs(in query.cone, query.inputs, in query.cnf) {
+            return SearchResult { status: SAT, model: model, proof: Option::None };
+        }
     }
-    let result = search_seeded(in cnf.literals, in cnf.offsets, cnf.variables, budget, seed);
-    if result.status == SAT && check_model(in cnf.literals, in cnf.offsets, in result.model) {
-        return SAT;
+    let result = search_seeded(
+        in query.cnf.literals,
+        in query.cnf.offsets,
+        query.cnf.variables,
+        budget,
+        seed
+    );
+    if result.status == SAT
+        && check_model(in query.cnf.literals, in query.cnf.offsets, in result.model)
+    {
+        return result;
     }
     if result.status == UNSAT {
         match result.proof {
             Option::Some(p) =>
                 if check_refutation(
-                    in cnf.literals,
-                    in cnf.offsets,
+                    in query.cnf.literals,
+                    in query.cnf.offsets,
                     in p.literals,
                     in p.offsets,
                     in p.hints,
                     in p.hint_offsets
                 )
             {
-                return UNSAT;
+                return SearchResult {
+                    status: UNSAT,
+                    model: ChunkSeq::new[u64](),
+                    proof: Option::Some(p)
+                };
             },
             Option::None => {},
         }
     }
-    UNKNOWN
+    SearchResult { status: UNKNOWN, model: ChunkSeq::new[u64](), proof: Option::None }
+}
+
+pub fn satisfiable(in g: Builder, lit: u64, budget: u64) -> u64 {
+    satisfiable_seeded(in g, lit, budget, 0)
+}
+pub fn satisfiable_seeded(in g: Builder, lit: u64, budget: u64, seed: u64) -> u64 {
+    let constant = constant_status(in g, lit, budget);
+    if constant != UNKNOWN {
+        return constant;
+    }
+    match checked_query(in g, lit, budget) {
+        Option::Some(query) => solve_query(in query, budget, seed).status,
+        Option::None => UNKNOWN,
+    }
 }
 
 test {

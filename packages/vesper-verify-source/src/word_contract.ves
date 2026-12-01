@@ -5,6 +5,8 @@ use self::boolean_contract::{
 use @vesper/front::lex::{token_sym, token_end, trivia_kind};
 use @vesper/check-data::names::Names;
 use @vesper/check-lower-input::lowered_for_verification;
+use @vesper/place-ir::dump_program;
+use @vesper/coma::receipt_stream::{Receipts, bind_program, seeded_trial, resolve_word};
 use @vesper/front::util::{w32, integer_suffix_start};
 use @vesper/front::kinds::{
     k_eof, k_colon, k_lower, k_l_brace, k_r_brace, k_l_paren, k_r_paren, k_eq_eq, k_ne, k_lt, k_le,
@@ -790,19 +792,30 @@ pub fn check(
 ) -> (String, Report) {
     let mut unused = ChunkSeq::new[u8]();
     let declarations = ChunkSeq::new[u8]();
-    verify(inout p, in src, width, budget, seed, true, in declarations.as_slice(), inout unused)
+    let mut receipts = seeded_trial(seed);
+    verify(
+        inout p,
+        in src,
+        width,
+        budget,
+        true,
+        in declarations.as_slice(),
+        inout unused,
+        inout receipts
+    )
 }
 pub fn verify(
     inout p: Parser,
     in src: Slice[u8],
     width: u64,
     budget: u64,
-    seed: u64,
     proof: bool,
     in declarations: Slice[u8],
-    inout erased: ChunkSeq[u8]
+    inout erased: ChunkSeq[u8],
+    inout receipts: Receipts
 ) -> (String, Report) {
     let invalid = unlocated(INVALID);
+    let seed = receipts.seed;
     let function_start = w32(in p.tokens.start, p.pos);
     let signed = signature_word(in p, in src).signed;
     let name = match typed_signature(inout p, in src, proof, false, width, signed) {
@@ -1013,6 +1026,11 @@ pub fn verify(
             Option::Some(v) => v,
             Option::None => return (name, invalid),
         };
+        if receipts.enabled {
+            let mut ir = ChunkSeq::new[u8]();
+            dump_program(in lowered.program, in lowered.ctx.types, in lowered.ctx.names, inout ir);
+            bind_program(inout receipts, in ir.as_slice());
+        }
         outcomes = match self::place_word::return_paths(
             in lowered,
             in name.as_str(),
@@ -1202,7 +1220,7 @@ pub fn verify(
             Option::None => return (name, invalid),
         };
     }
-    let inhabited = satisfiable_seeded(in w.g, source_pre, budget, seed);
+    let inhabited = resolve_word(in w.g, source_pre, budget, inout receipts);
     if inhabited != SAT {
         return (name, unlocated(if inhabited == UNSAT { VACUOUS } else { UNKNOWN }));
     }
@@ -1257,7 +1275,7 @@ pub fn verify(
                 Option::Some(v) => v,
                 Option::None => return (name, invalid),
             };
-            if satisfiable_seeded(in w.g, unrestricted, budget, seed) == UNSAT {
+            if resolve_word(in w.g, unrestricted, budget, inout receipts) == UNSAT {
                 continue;
             }
         }
@@ -1279,7 +1297,7 @@ pub fn verify(
         if @vesper/sundance::word_cases::refuted(in w.g, with_facts, budget) {
             continue;
         }
-        let result = satisfiable_seeded(in w.g, bad, budget, seed);
+        let result = resolve_word(in w.g, bad, budget, inout receipts);
         if result != UNSAT {
             return (
                 name,

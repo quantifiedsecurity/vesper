@@ -4,12 +4,18 @@ use @vesper-std/hash::blake3::{Digest, blake3, digest_bytes};
 use @vesper/cert::{check_model};
 use @vesper/cert::lrat_binary::check_rup;
 use @vesper/sundance::lrat::encode;
-use self::{Cnf, negate_to_cnf};
-use self::discharge::{COUNTEREXAMPLE, PROVED, UNKNOWN, INVALID, discharge, discharge_encoded};
+use @vesper/sundance::bitvec::Builder;
+use @vesper/sundance::word_proof::{checked_query, constant_status, satisfiable_seeded, solve_query};
+use @vesper/sundance::cdcl::{SAT, UNSAT};
+use self::negate_to_cnf;
+use self::discharge::{
+    COUNTEREXAMPLE, PROVED, UNKNOWN, INVALID, Outcome, discharge, discharge_encoded
+};
 use self::receipt_key::{hash_formula, key};
 
 pub const MAX_RECEIPT_BYTES: u64 = 16777216;
 pub const KERNEL_VERSION: Str = "vesper-cert/boolean-rup-model/1";
+const WORD_KERNEL_VERSION: Str = "vesper-cert/aig-rup-model/1";
 const SOURCE_FORMAT: Str = "vesper-source/boolean-contract/1";
 const COMPONENT_FORMAT: Str = "vesper-source/component/1";
 const WORD_BYTES: u64 = 8;
@@ -129,7 +135,13 @@ pub fn bind_trusted_declaration(inout tape: Receipts, digest: Digest) {
     }
 }
 
-fn replay(inout tape: Receipts, in digest: Slice[u8], in cnf: Cnf) -> u64 {
+fn replay(
+    inout tape: Receipts,
+    in digest: Slice[u8],
+    variables: u64,
+    in literals: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64]
+) -> u64 {
     let start = tape.pos;
     let tag_at = wrapping_add(start, DIGEST_BYTES);
     let size_at = wrapping_add(tag_at, 1);
@@ -150,19 +162,17 @@ fn replay(inout tape: Receipts, in digest: Slice[u8], in cnf: Cnf) -> u64 {
     }
     let tag = tape.input.try_get(tag_at).unwrap_or(0);
     let data = tape.input.as_slice();
-    let status = if tag == MODEL && size == cnf.variables {
+    let status = if tag == MODEL && size == variables {
         let mut model = ChunkSeq::new[u64]();
         for i in payload..end {
             model.push(widen_u64(data.try_get(i).unwrap_or(0)));
         }
-        if check_model(in cnf.literals, in cnf.offsets, in model) {
+        if check_model(in literals, in offsets, in model) {
             COUNTEREXAMPLE
         } else {
             UNKNOWN
         }
-    } else if tag == REFUTATION
-        && check_rup(in cnf.literals, in cnf.offsets, in data[payload..end])
-    {
+    } else if tag == REFUTATION && check_rup(in literals, in offsets, in data[payload..end]) {
         PROVED
     } else {
         UNKNOWN
@@ -218,18 +228,34 @@ pub fn resolve(
     );
     let mut token = ChunkSeq::new[u8]();
     digest_bytes(digest, inout token);
-    let hit = replay(inout tape, in token.as_slice(), in cnf);
+    let hit = replay(
+        inout tape,
+        in token.as_slice(),
+        cnf.variables,
+        in cnf.literals,
+        in cnf.offsets
+    );
     if hit != UNKNOWN {
         return hit;
     }
     let result = discharge_encoded(in tags, in a, in b, root, in cnf, budget, 0, true);
+    store(inout tape, in token.as_slice(), in cnf.literals, in cnf.offsets, sink result)
+}
+
+fn store(
+    inout tape: Receipts,
+    in token: Slice[u8],
+    in literals: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    sink result: Outcome
+) -> u64 {
     let mut data = ChunkSeq::new[u8]();
     let tag = if result.status == PROVED {
         let proof = match result.proof {
             Option::Some(v) => v,
             Option::None => return INVALID,
         };
-        data = match encode(in cnf.literals, in cnf.offsets, in proof) {
+        data = match encode(in literals, in offsets, in proof) {
             Option::Some(v) => v,
             Option::None => {
                 tape.complete = false;
@@ -248,7 +274,7 @@ pub fn resolve(
     };
     let size = wrapping_add(wrapping_add(wrapping_add(DIGEST_BYTES, 1), WORD_BYTES), data.len());
     if tape.complete && size <= wrapping_sub(tape.output_limit, tape.output.len()) {
-        tape.output.extend(in token.as_slice());
+        tape.output.extend(in token);
         tape.output.push(tag);
         word(inout tape.output, data.len());
         tape.output.extend(in data.as_slice());
@@ -258,8 +284,115 @@ pub fn resolve(
     result.status
 }
 
+// The key includes the original AIG. Cached clauses are replayed only on the
+// validated, regenerated cone encoding, including its checked constant unit.
+pub fn resolve_word(in g: Builder, root: u64, budget: u64, inout tape: Receipts) -> u64 {
+    if !tape.enabled || tape.trial {
+        return satisfiable_seeded(in g, root, budget, tape.seed);
+    }
+    let constant = constant_status(in g, root, budget);
+    if constant != UNKNOWN {
+        return constant;
+    }
+    let query = match checked_query(in g, root, budget) {
+        Option::Some(v) => v,
+        Option::None => return UNKNOWN,
+    };
+    let mut formula = ChunkSeq::new[u8]();
+    word(inout formula, g.inputs);
+    word(inout formula, root);
+    word(inout formula, g.left.len());
+    for i in 0..g.left.len() {
+        word(inout formula, g.left.try_get(i).unwrap_or(0));
+        word(inout formula, g.right.try_get(i).unwrap_or(0));
+    }
+    let mut config = ChunkSeq::new[u8]();
+    word(inout config, budget);
+    config.extend(in tape.source.as_slice());
+    let digest = key(
+        in formula.as_slice(),
+        in tape.program.as_slice(),
+        in tape.logic.as_slice(),
+        in tape.trust.as_slice(),
+        in config.as_slice(),
+        in WORD_KERNEL_VERSION.as_bytes()
+    );
+    let mut token = ChunkSeq::new[u8]();
+    digest_bytes(digest, inout token);
+    let hit = replay(
+        inout tape,
+        in token.as_slice(),
+        query.cnf.variables,
+        in query.cnf.literals,
+        in query.cnf.offsets
+    );
+    if hit == PROVED {
+        return UNSAT;
+    }
+    if hit == COUNTEREXAMPLE {
+        return SAT;
+    }
+    let result = solve_query(in query, budget, tape.seed);
+    let status = result.status;
+    let packed = Outcome {
+        status: if status == UNSAT {
+            PROVED
+        } else if status == SAT {
+            COUNTEREXAMPLE
+        } else {
+            UNKNOWN
+        },
+        model: result.model,
+        proof: result.proof
+    };
+    let saved = store(
+        inout tape,
+        in token.as_slice(),
+        in query.cnf.literals,
+        in query.cnf.offsets,
+        sink packed
+    );
+    status
+}
+
 test {
     use self::{ATOM, IMPLIES};
+    use @vesper/sundance::word_proof::{conjunction, input_bit, opposite};
+
+    fn test_word_receipt_replays_and_refutes() -> bool {
+        let mut g = match @vesper/sundance::bitvec::new(16) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let x = input_bit(0);
+        let y = input_bit(1);
+        let both = match conjunction(inout g, x, y) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let bad = match conjunction(inout g, both, opposite(x)) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let src = "word receipt".as_bytes();
+        let mut cold = begin(in src, ChunkSeq::new[u8]());
+        if resolve_word(in g, bad, 1024, inout cold) != UNSAT || cold.output.len() == 0 {
+            return false;
+        }
+        let mut warm = begin(in src, sink cold.output);
+        if resolve_word(in g, bad, 1024, inout warm) != UNSAT || warm.hits != 1 {
+            return false;
+        }
+        let mut changed = begin(in src, sink warm.output);
+        if resolve_word(in g, both, 1024, inout changed) != SAT || changed.hits != 0 {
+            return false;
+        }
+        let mut damaged = changed.output;
+        let last = wrapping_sub(damaged.len(), 1);
+        let overwritten = damaged.try_set(last, 2);
+        let mut rejected = begin(in src, sink damaged);
+        overwritten && resolve_word(in g, both, 1024, inout rejected) == SAT && rejected.hits == 0
+    }
 
     fn test_mutated_formula_cannot_reuse_checked_bytes() -> bool {
         let mut tags = ChunkSeq::new[u64]();
