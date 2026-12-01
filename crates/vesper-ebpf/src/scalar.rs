@@ -32,6 +32,11 @@ impl Tnum {
     }
 
     pub fn is_const(self) -> bool {
+        crate::port_binding::tnum_is_const_of(self)
+    }
+
+    #[cfg(test)]
+    pub fn is_const_reference(self) -> bool {
         self.mask == 0
     }
 
@@ -45,10 +50,20 @@ impl Tnum {
     }
 
     pub fn umin(self) -> u64 {
+        crate::port_binding::tnum_umin_of(self)
+    }
+
+    #[cfg(test)]
+    pub fn umin_reference(self) -> u64 {
         self.value
     }
 
     pub fn umax(self) -> u64 {
+        crate::port_binding::tnum_umax_of(self)
+    }
+
+    #[cfg(test)]
+    pub fn umax_reference(self) -> u64 {
         self.value | self.mask
     }
 
@@ -116,6 +131,11 @@ impl Scalar {
     };
 
     pub fn konst(v: u64) -> Scalar {
+        crate::port_binding::scalar_konst_of(v)
+    }
+
+    #[cfg(test)]
+    pub fn konst_reference(v: u64) -> Scalar {
         Scalar {
             umin: v,
             umax: v,
@@ -139,6 +159,11 @@ impl Scalar {
     }
 
     pub fn as_const(&self) -> Option<u64> {
+        crate::port_binding::scalar_as_const_of(*self)
+    }
+
+    #[cfg(test)]
+    pub fn as_const_reference(&self) -> Option<u64> {
         (self.umin == self.umax).then_some(self.umin)
     }
 
@@ -221,4 +246,82 @@ impl Scalar {
 
 pub fn sext_const(c: u64, bits: u32) -> u64 {
     crate::port::ffi::scalar_sext_const(c, bits)
+}
+
+#[cfg(test)]
+mod scalar_const_differential {
+    use super::*;
+
+    #[test]
+    fn vesper_tnum_and_scalar_const_match_reference() {
+        for t in [
+            Tnum::konst(0),
+            Tnum::konst(42),
+            Tnum {
+                value: 4,
+                mask: 0x0b,
+            },
+            Tnum::UNKNOWN,
+        ] {
+            assert_eq!(t.is_const(), t.is_const_reference());
+            assert_eq!(t.umin(), t.umin_reference());
+            assert_eq!(t.umax(), t.umax_reference());
+        }
+        for v in [0u64, 1, 42, u64::MAX, i64::MIN as u64] {
+            let s = Scalar::konst(v);
+            assert_eq!(s, Scalar::konst_reference(v));
+            assert_eq!(s.as_const(), s.as_const_reference());
+        }
+        let r = Scalar::urange(10, 20);
+        assert_eq!(r.as_const(), r.as_const_reference());
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_scalar_const_ops() {
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 11;
+        let t = Tnum {
+            value: 4,
+            mask: 0x0b,
+        };
+        let s = Scalar::konst(42);
+        let time = |f: &dyn Fn()| {
+            let t0 = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t0.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box((
+                std::hint::black_box(t).is_const(),
+                std::hint::black_box(t).umin(),
+                std::hint::black_box(t).umax(),
+                Scalar::konst(std::hint::black_box(42)),
+                std::hint::black_box(&s).as_const(),
+            ));
+        };
+        let rust = || {
+            let _ = std::hint::black_box((
+                std::hint::black_box(t).is_const_reference(),
+                std::hint::black_box(t).umin_reference(),
+                std::hint::black_box(t).umax_reference(),
+                Scalar::konst_reference(std::hint::black_box(42)),
+                std::hint::black_box(&s).as_const_reference(),
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "scalar::const_ops port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
 }

@@ -1117,6 +1117,7 @@ const _: () = assert!(<Option<crate::port::vesper__ebpf__program__MapKind> as Ab
 const _: () = assert!(<Option<crate::port::vesper__ebpf__program__ProgramType> as Abi>::WORDS == 2);
 const _: () = assert!(<Option<crate::port::vesper__ebpf__scalar__Scalar> as Abi>::WORDS == 7);
 const _: () = assert!(<Option<crate::port::vesper__ebpf__scalar__Tnum> as Abi>::WORDS == 3);
+const _: () = assert!(<Option<u64> as Abi>::WORDS == 2);
 const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<crate::port::vesper__ebpf__insn__AluOp as Abi>::WORDS == 2);
 const _: () = assert!(<crate::port::vesper__ebpf__insn__AtomicOp as Abi>::WORDS == 2);
@@ -1230,9 +1231,11 @@ unsafe extern "C" {
     fn vesper_ebpf_scalar_add_of(result: *mut u64, a: *mut u64, b: *mut u64) -> i64;
     fn vesper_ebpf_scalar_and_of(result: *mut u64, a: *mut u64, b: *mut u64) -> i64;
     fn vesper_ebpf_scalar_arsh_of(result: *mut u64, a: *mut u64, s: i64) -> i64;
+    fn vesper_ebpf_scalar_as_const_of(result: *mut u64, s: *mut u64) -> i64;
     fn vesper_ebpf_scalar_contains_value(s: *mut u64, v: i64) -> i64;
     fn vesper_ebpf_scalar_hull_of(result: *mut u64, a: *mut u64, b: *mut u64) -> i64;
     fn vesper_ebpf_scalar_includes_scalar(s: *mut u64, other: *mut u64) -> i64;
+    fn vesper_ebpf_scalar_konst_of(result: *mut u64, v: i64) -> i64;
     fn vesper_ebpf_scalar_lsh_of(result: *mut u64, a: *mut u64, s: i64) -> i64;
     fn vesper_ebpf_scalar_meet_of(result: *mut u64, a: *mut u64, b: *mut u64) -> i64;
     fn vesper_ebpf_scalar_mul_of(result: *mut u64, a: *mut u64, b: *mut u64) -> i64;
@@ -1254,12 +1257,15 @@ unsafe extern "C" {
     fn vesper_ebpf_tnum_contains_value(t: *mut u64, v: i64) -> i64;
     fn vesper_ebpf_tnum_includes_tnum(t: *mut u64, other: *mut u64) -> i64;
     fn vesper_ebpf_tnum_intersect_of(result: *mut u64, a: *mut u64, b: *mut u64) -> i64;
+    fn vesper_ebpf_tnum_is_const_of(t: *mut u64) -> i64;
     fn vesper_ebpf_tnum_lsh_of(result: *mut u64, a: *mut u64, s: i64) -> i64;
     fn vesper_ebpf_tnum_or_of(result: *mut u64, a: *mut u64, b: *mut u64) -> i64;
     fn vesper_ebpf_tnum_range_of(result: *mut u64, min: i64, max: i64) -> i64;
     fn vesper_ebpf_tnum_rsh_of(result: *mut u64, a: *mut u64, s: i64) -> i64;
     fn vesper_ebpf_tnum_sub_of(result: *mut u64, a: *mut u64, b: *mut u64) -> i64;
     fn vesper_ebpf_tnum_truncate_of(result: *mut u64, a: *mut u64, width: i64) -> i64;
+    fn vesper_ebpf_tnum_umax_of(t: *mut u64) -> i64;
+    fn vesper_ebpf_tnum_umin_of(t: *mut u64) -> i64;
     fn vesper_ebpf_tnum_xor_of(result: *mut u64, a: *mut u64, b: *mut u64) -> i64;
     fn vesper_ebpf_verifier_new_pools(result: *mut u64) -> i64;
     fn vesper_ebpf_verifier_refine_jmp(result: *mut u64, op: *mut u64, wide: i64, a: *mut u64, b: *mut u64, holds: i64) -> i64;
@@ -2077,6 +2083,18 @@ pub fn scalar_arsh_of(a: crate::port::vesper__ebpf__scalar__Scalar, s: u32) -> c
     <crate::port::vesper__ebpf__scalar__Scalar as Abi>::get(&result[0..])
 }
 
+/// Calls `scalar_as_const_of` of the Vesper library `ebpf` (`vesper_ebpf_scalar_as_const_of`).
+pub fn scalar_as_const_of(s: crate::port::vesper__ebpf__scalar__Scalar) -> Option<u64> {
+    let mut result = [0u64; 2];
+    let mut arg_s = [0u64; <crate::port::vesper__ebpf__scalar__Scalar as Abi>::WORDS];
+    Abi::put(&s, &mut arg_s);
+    // SAFETY: `vesper_ebpf_scalar_as_const_of` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ebpf_scalar_as_const_of(result.as_mut_ptr(), arg_s.as_mut_ptr()) };
+    <Option<u64> as Abi>::get(&result[0..])
+}
+
 /// Calls `scalar_contains_value` of the Vesper library `ebpf` (`vesper_ebpf_scalar_contains_value`).
 pub fn scalar_contains_value(s: crate::port::vesper__ebpf__scalar__Scalar, v: u64) -> bool {
     let mut arg_s = [0u64; <crate::port::vesper__ebpf__scalar__Scalar as Abi>::WORDS];
@@ -2113,6 +2131,16 @@ pub fn scalar_includes_scalar(s: crate::port::vesper__ebpf__scalar__Scalar, othe
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_ebpf_scalar_includes_scalar(arg_s.as_mut_ptr(), arg_other.as_mut_ptr()) };
     raw != 0
+}
+
+/// Calls `scalar_konst_of` of the Vesper library `ebpf` (`vesper_ebpf_scalar_konst_of`).
+pub fn scalar_konst_of(v: u64) -> crate::port::vesper__ebpf__scalar__Scalar {
+    let mut result = [0u64; 6];
+    // SAFETY: `vesper_ebpf_scalar_konst_of` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ebpf_scalar_konst_of(result.as_mut_ptr(), v as i64) };
+    <crate::port::vesper__ebpf__scalar__Scalar as Abi>::get(&result[0..])
 }
 
 /// Calls `scalar_lsh_of` of the Vesper library `ebpf` (`vesper_ebpf_scalar_lsh_of`).
@@ -2374,6 +2402,17 @@ pub fn tnum_intersect_of(a: crate::port::vesper__ebpf__scalar__Tnum, b: crate::p
     <Option<crate::port::vesper__ebpf__scalar__Tnum> as Abi>::get(&result[0..])
 }
 
+/// Calls `tnum_is_const_of` of the Vesper library `ebpf` (`vesper_ebpf_tnum_is_const_of`).
+pub fn tnum_is_const_of(t: crate::port::vesper__ebpf__scalar__Tnum) -> bool {
+    let mut arg_t = [0u64; <crate::port::vesper__ebpf__scalar__Tnum as Abi>::WORDS];
+    Abi::put(&t, &mut arg_t);
+    // SAFETY: `vesper_ebpf_tnum_is_const_of` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ebpf_tnum_is_const_of(arg_t.as_mut_ptr()) };
+    raw != 0
+}
+
 /// Calls `tnum_lsh_of` of the Vesper library `ebpf` (`vesper_ebpf_tnum_lsh_of`).
 pub fn tnum_lsh_of(a: crate::port::vesper__ebpf__scalar__Tnum, s: u32) -> crate::port::vesper__ebpf__scalar__Tnum {
     let mut result = [0u64; 2];
@@ -2446,6 +2485,28 @@ pub fn tnum_truncate_of(a: crate::port::vesper__ebpf__scalar__Tnum, width: u32) 
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_ebpf_tnum_truncate_of(result.as_mut_ptr(), arg_a.as_mut_ptr(), width as i64) };
     <crate::port::vesper__ebpf__scalar__Tnum as Abi>::get(&result[0..])
+}
+
+/// Calls `tnum_umax_of` of the Vesper library `ebpf` (`vesper_ebpf_tnum_umax_of`).
+pub fn tnum_umax_of(t: crate::port::vesper__ebpf__scalar__Tnum) -> u64 {
+    let mut arg_t = [0u64; <crate::port::vesper__ebpf__scalar__Tnum as Abi>::WORDS];
+    Abi::put(&t, &mut arg_t);
+    // SAFETY: `vesper_ebpf_tnum_umax_of` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ebpf_tnum_umax_of(arg_t.as_mut_ptr()) };
+    raw as u64
+}
+
+/// Calls `tnum_umin_of` of the Vesper library `ebpf` (`vesper_ebpf_tnum_umin_of`).
+pub fn tnum_umin_of(t: crate::port::vesper__ebpf__scalar__Tnum) -> u64 {
+    let mut arg_t = [0u64; <crate::port::vesper__ebpf__scalar__Tnum as Abi>::WORDS];
+    Abi::put(&t, &mut arg_t);
+    // SAFETY: `vesper_ebpf_tnum_umin_of` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ebpf_tnum_umin_of(arg_t.as_mut_ptr()) };
+    raw as u64
 }
 
 /// Calls `tnum_xor_of` of the Vesper library `ebpf` (`vesper_ebpf_tnum_xor_of`).
