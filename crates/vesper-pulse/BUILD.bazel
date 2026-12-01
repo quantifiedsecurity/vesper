@@ -1,10 +1,12 @@
 load("//tools/bazel:defs.bzl", "vesper_crate")
 load("//tools/bazel:vesper_port.bzl", "VESPER_TARGET", "vesper_port_object")
 
-# The port-backed package (#4218): build.rs links the objects built here from
-# vesper/src/frames.ves, scheduler.ves and pool_rng.ves and checks the
-# bindings in port/ against the generated ones. The compiler links the Rust seed copy,
-# //crates/vesper-pulse/seed, since these objects need //:bin/vesper.
+# The port-backed package (#4218): build.rs links the objects built here and
+# checks the bindings in port/ against the generated ones: the frame stack
+# (vesper/src/frames.ves), the scheduler queues (scheduler.ves), the pool Rng
+# (pool_rng.ves) and, on Linux, the epoll driver (the Loom package
+# vesper/epoll, which calls libc directly, #4497). The compiler links the Rust
+# seed copy, //crates/vesper-pulse/seed, since these objects need //:bin/vesper.
 vesper_port_object(
     name = "pulse_vesper",
     src = "//crates/vesper-pulse/vesper:src/frames.ves",
@@ -44,6 +46,40 @@ filegroup(
     output_group = "rust_binding",
 )
 
+vesper_port_object(
+    name = "pulse_epoll_vesper",
+    library = "pulse_epoll",
+    package = "//crates/vesper-pulse/vesper:epoll_package",
+    target = VESPER_TARGET,
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+filegroup(
+    name = "pulse_epoll_vesper_binding",
+    srcs = [":pulse_epoll_vesper"],
+    output_group = "rust_binding",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+# build.rs asks for the epoll library only on Linux (CARGO_CFG_TARGET_OS), but
+# vesper_crate takes one environment for every platform: elsewhere these name
+# the frame stack's files, which the script never reads.
+alias(
+    name = "pulse_epoll_object",
+    actual = select({
+        "@platforms//os:linux": ":pulse_epoll_vesper",
+        "//conditions:default": ":pulse_vesper",
+    }),
+)
+
+alias(
+    name = "pulse_epoll_object_binding",
+    actual = select({
+        "@platforms//os:linux": ":pulse_epoll_vesper_binding",
+        "//conditions:default": ":pulse_vesper_binding",
+    }),
+)
+
 vesper_crate(
     build_script_data = [
         ":pulse_vesper",
@@ -52,20 +88,26 @@ vesper_crate(
         ":pulse_scheduler_vesper_binding",
         ":pulse_pool_rng_vesper",
         ":pulse_pool_rng_vesper_binding",
-        # The build script reads the source file (vesper/ is its own Bazel
-        # package, so the crate glob does not reach it).
+        ":pulse_epoll_object",
+        ":pulse_epoll_object_binding",
+        # The build script reads the source files (vesper/ is its own Bazel
+        # package, so the crate glob does not reach them), and the epoll
+        # package, which path-depends on the pulse package there.
         "//crates/vesper-pulse/vesper:src/frames.ves",
         "//crates/vesper-pulse/vesper:src/scheduler.ves",
         "//crates/vesper-pulse/vesper:src/pool_rng.ves",
+        "//crates/vesper-pulse/vesper:vesper_pkg",
     ],
     build_script_env = {
         # rules_rust already makes these execpaths absolute.
-        "VESPER_PORT_OBJECT": "$(execpath :pulse_vesper)",
-        "VESPER_PORT_GENERATED_BINDING": "$(execpath :pulse_vesper_binding)",
+        "VESPER_PORT_OBJECT_PULSE": "$(execpath :pulse_vesper)",
+        "VESPER_PORT_GENERATED_BINDING_PULSE": "$(execpath :pulse_vesper_binding)",
         "VESPER_PORT_OBJECT_PULSE_SCHEDULER": "$(execpath :pulse_scheduler_vesper)",
         "VESPER_PORT_GENERATED_BINDING_PULSE_SCHEDULER": "$(execpath :pulse_scheduler_vesper_binding)",
         "VESPER_PORT_OBJECT_PULSE_POOL_RNG": "$(execpath :pulse_pool_rng_vesper)",
         "VESPER_PORT_GENERATED_BINDING_PULSE_POOL_RNG": "$(execpath :pulse_pool_rng_vesper_binding)",
+        "VESPER_PORT_OBJECT_PULSE_EPOLL": "$(execpath :pulse_epoll_object)",
+        "VESPER_PORT_GENERATED_BINDING_PULSE_EPOLL": "$(execpath :pulse_epoll_object_binding)",
     },
 )
 

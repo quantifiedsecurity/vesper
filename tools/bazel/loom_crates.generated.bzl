@@ -683,6 +683,11 @@ LOOM_CRATES = {
     ],
     "crates/vesper-pulse/vesper": [
         struct(
+            name = "epoll_package",
+            directory = "epoll",
+            deps = ["//crates/vesper-pulse/vesper:package"],
+        ),
+        struct(
             name = "package",
             directory = "",
             vsys = [

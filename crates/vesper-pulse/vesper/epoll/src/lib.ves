@@ -1,0 +1,139 @@
+//! The export surface of the Linux epoll completion driver (#4497).
+//!
+//! The driver itself is `@vesper/pulse`'s `epoll_driver_*` (it calls libc
+//! through `PulseSys`, with no Rust shim). This package gives it a C-ABI shape
+//! `vesper build --lib` can export: the driver is a handle, the request
+//! direction and ids are plain words, and a failed call raises `IoFail`
+//! (an errno, or one of the `io_error_*` codes below 1000000-plus) instead of
+//! returning a `Result` that owns memory. Rust keeps each request's `File`,
+//! buffer and continuation in a slab and gives Vesper only the descriptor,
+//! the bytes and a token.
+use @vesper/pulse::{
+    EpollDriver,
+    EpollPoll,
+    Operation,
+    RequestId,
+    epoll_driver_cancel,
+    epoll_driver_cancel_all,
+    epoll_driver_close,
+    epoll_driver_fd,
+    epoll_driver_has_ready,
+    epoll_driver_in_flight,
+    epoll_driver_new,
+    epoll_driver_pending,
+    epoll_driver_poll,
+    epoll_driver_submit,
+    io_error_ids_exhausted,
+    io_error_invalid_entries,
+    io_error_invalid_length,
+    io_error_queue_full,
+    io_error_unknown_event,
+};
+
+// A failed call: an errno, or one of the `io_error_*` codes below, which stand
+// for the failures Rust reports without one.
+pub copy struct IoFail {
+    pub errno: u32,
+}
+
+fn fail(errno: u32) -> IoFail {
+    IoFail { errno: errno }
+}
+
+// A driver of `entries` requests at most.
+pub fn epoll_open(entries: u32) -> EpollDriver eff [Fail[IoFail], Ffi[PulseSys]] {
+    match epoll_driver_new(entries) {
+        Result::Ok(d) => d,
+        Result::Err(e) => Fail::raise(fail(e)),
+    }
+}
+
+// The epoll instance's descriptor.
+pub fn epoll_instance_fd(in d: EpollDriver) -> i32 {
+    epoll_driver_fd(in d)
+}
+
+// Requests the driver owns: waiting and finished but not yet polled.
+pub fn epoll_pending(in d: EpollDriver) -> u64 {
+    epoll_driver_pending(in d)
+}
+
+// Requests registered with epoll.
+pub fn epoll_in_flight(in d: EpollDriver) -> u64 {
+    epoll_driver_in_flight(in d)
+}
+
+// Whether the next poll returns completions without waiting.
+pub fn epoll_has_ready(in d: EpollDriver) -> bool {
+    epoll_driver_has_ready(in d)
+}
+
+fn operation(write: bool) -> Operation {
+    if write {
+        Operation::Write
+    } else {
+        Operation::Read
+    }
+}
+
+// Submit a read into a buffer of `buffer.len()` bytes or a write of
+// `buffer`; the request's id (never 0).
+pub fn epoll_submit(
+    inout d: EpollDriver,
+    fd: i32,
+    write: bool,
+    in buffer: Slice[u8],
+    offset: u64,
+    token: u64,
+) -> u64 eff [Fail[IoFail], Ffi[PulseSys]] {
+    match epoll_driver_submit(inout d, fd, operation(write), in buffer, offset, token) {
+        Result::Ok(id) => id.bits,
+        Result::Err(e) => Fail::raise(fail(e)),
+    }
+}
+
+// Cancel request `id`: whether it was waiting.
+pub fn epoll_cancel(inout d: EpollDriver, id: u64) -> bool eff [Fail[IoFail], Ffi[PulseSys]] {
+    let rid = RequestId { bits: id };
+    match epoll_driver_cancel(inout d, rid) {
+        Result::Ok(was_waiting) => was_waiting,
+        Result::Err(e) => Fail::raise(fail(e)),
+    }
+}
+
+// Cancel every waiting request: 0 or the first errno.
+pub fn epoll_cancel_all(inout d: EpollDriver) -> u32 eff [Ffi[PulseSys]] {
+    epoll_driver_cancel_all(inout d)
+}
+
+// Collect what finished; see `epoll_driver_poll`.
+pub fn epoll_poll(inout d: EpollDriver, wait: bool) -> EpollPoll eff [Ffi[PulseSys]] {
+    epoll_driver_poll(inout d, wait)
+}
+
+// Forget every registration and close the epoll instance: the requests
+// abandoned.
+pub fn epoll_shut(in d: EpollDriver) -> u64 eff [Ffi[PulseSys]] {
+    epoll_driver_close(in d)
+}
+
+// The codes `IoFail` and a polled completion use for failures with no errno.
+pub fn epoll_code_queue_full() -> u32 {
+    io_error_queue_full()
+}
+
+pub fn epoll_code_ids_exhausted() -> u32 {
+    io_error_ids_exhausted()
+}
+
+pub fn epoll_code_invalid_length() -> u32 {
+    io_error_invalid_length()
+}
+
+pub fn epoll_code_unknown_event() -> u32 {
+    io_error_unknown_event()
+}
+
+pub fn epoll_code_invalid_entries() -> u32 {
+    io_error_invalid_entries()
+}

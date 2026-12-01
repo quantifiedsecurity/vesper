@@ -2,6 +2,7 @@
 //! sequences must agree on every result, error and observable counter.
 use super::reference::FrameStack as Reference;
 use super::{Address, FrameError, FrameId, port::FrameStack as Port};
+use crate::test_rng::Rng;
 use std::hint::black_box;
 use vesper_bench::{BenchCase, Invocation, RunConfig, analyze_pairs, run_abba};
 
@@ -9,30 +10,9 @@ const SEQUENCES: u64 = 4000;
 const STEPS: u64 = 60;
 const SEGMENT_SIZES: [usize; 5] = [1, 8, 16, 64, 256];
 const MAX_FRAME_BYTES: u64 = 100;
-const SPLITMIX_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
-const SPLITMIX_MIX1: u64 = 0xbf58_476d_1ce4_e5b9;
-const SPLITMIX_MIX2: u64 = 0x94d0_49bb_1331_11eb;
-const FIRST_MIX_SHIFT: u32 = 30;
-const SECOND_MIX_SHIFT: u32 = 27;
-const FINAL_MIX_SHIFT: u32 = 31;
 const OPERATIONS: u64 = 10;
 const ADDRESS_SPREAD: u64 = 120;
 const STALE_ID_PROBES: u64 = 4;
-
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(SPLITMIX_GAMMA);
-        let mut z = self.0;
-        z = (z ^ (z >> FIRST_MIX_SHIFT)).wrapping_mul(SPLITMIX_MIX1);
-        z = (z ^ (z >> SECOND_MIX_SHIFT)).wrapping_mul(SPLITMIX_MIX2);
-        z ^ (z >> FINAL_MIX_SHIFT)
-    }
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-}
-
 fn pick(rng: &mut Rng, ids: &[FrameId], offset_limit: u64) -> Address {
     let frame = if ids.is_empty() || rng.below(STALE_ID_PROBES) == 0 {
         FrameId(rng.below(ADDRESS_SPREAD))
