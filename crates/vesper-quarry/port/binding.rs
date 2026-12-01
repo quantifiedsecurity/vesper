@@ -814,6 +814,7 @@ unsafe extern "C" {
     fn vesper_quarry_store_log_record_encode(meta: *mut u64, ranges_meta: *mut u64, data: *mut u64, out: *mut u64) -> i64;
     fn vesper_quarry_vaggregate_rows(result: *mut u64, prog: *mut u64, text: *mut u64) -> i64;
     fn vesper_quarry_vexecute(result: *mut u64, prog: *mut u64, text: *mut u64, extra: *mut u64) -> i64;
+    fn vesper_quarry_wal_check_reserve(used: i64, reserved: i64, need: i64, reserve: i64, max_bytes: i64) -> i64;
     fn vesper_quarry_wal_decode(payload: *mut u64, meta: *mut u64) -> i64;
     fn vesper_quarry_wal_decode_header(h: *mut u64, table: *mut u64, out: *mut u64) -> i64;
     fn vesper_quarry_wal_encode(tag: i64, txn: i64, prev: i64, page: i64, undo_next: i64, slot: i64, b1: *mut u64, b2: *mut u64, out: *mut u64) -> i64;
@@ -1326,6 +1327,15 @@ pub fn vexecute(prog: &[u64], text: &[u8], extra: &[u64]) -> Q {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(prog, |view_prog| vesper_port_abi::with_slice(text, |view_text| vesper_port_abi::with_slice(extra, |view_extra| unsafe { vesper_quarry_vexecute(result.as_mut_ptr(), view_prog, view_text, view_extra) })));
     unsafe { Q::from_words(&result[0..]) }
+}
+
+/// Calls `wal_check_reserve` of the Vesper library `quarry` (`vesper_quarry_wal_check_reserve`).
+pub fn wal_check_reserve(used: u64, reserved: u64, need: u64, reserve: u64, max_bytes: u64) -> u64 {
+    // SAFETY: `vesper_quarry_wal_check_reserve` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_quarry_wal_check_reserve(used as i64, reserved as i64, need as i64, reserve as i64, max_bytes as i64) };
+    raw as u64
 }
 
 /// Calls `wal_decode` of the Vesper library `quarry` (`vesper_quarry_wal_decode`).
