@@ -317,9 +317,10 @@ enum LoopStep {
 
 fn loop_spec(in state: State, header: u64) -> Option[u64] {
     for index in 0.. state.loops.len() {
-        let candidate = state.loops.try_get(index)?;
-        if candidate.header == header {
-            return Option::Some(index);
+        if let Option::Some(candidate) = state.loops.try_get(index) {
+            if candidate.header == header {
+                return Option::Some(index);
+            }
         }
     }
     Option::None
@@ -417,181 +418,190 @@ fn loop_step(
 ) -> Option[LoopStep] {
     let mut enabled = entry;
     let spec_index = loop_spec(in state, source_header)?;
-    let spec = state.loops.try_get(spec_index)?;
-    if state.loop_roots.len() != state.mutable_bindings.len() {
-        return Option::None;
-    }
-    let mut current = ChunkSeq::new[u64]();
-    for root in state.loop_roots {
-        match ssa(in state.roots, in state.slots, root) {
-            Option::Some(v) => {
-                if v.len() != state.width {
-                    return Option::None;
-                }
-                current.extend(in v.as_slice());
-            },
-            Option::None => return Option::None,
-        }
-    }
-    for c in spec.invariants {
-        let wire = match self::word_loop::invariant(
-            inout g,
-            c,
-            inout memory,
-            state.bound_index,
-            in current,
-            state.width,
-            state.falsity
-        ) {
-            Option::Some(v) => v,
-            Option::None => return Option::None,
-        };
-        if !obligation(inout g, inout safety, enabled, wire, c.start, c.end, INVARIANT_REFUTED) {
-            return Option::None;
-        }
-    }
-    if let Option::Some(active_frame) = active {
-        let frame = state.loop_frames.try_get(active_frame)?;
-        if frame.header == block_id {
-            if frame.spec != spec_index {
+    match state.loops.try_get(spec_index) {
+        Option::Some(spec) => {
+            if state.loop_roots.len() != state.mutable_bindings.len() {
                 return Option::None;
             }
-            let descends = match self::word_loop::same_endpoint_descent(
+            let mut current = ChunkSeq::new[u64]();
+            for root in state.loop_roots {
+                match ssa(in state.roots, in state.slots, root) {
+                    Option::Some(v) => {
+                        if v.len() != state.width {
+                            return Option::None;
+                        }
+                        current.extend(in v.as_slice());
+                    },
+                    Option::None => return Option::None,
+                }
+            }
+            for c in spec.invariants {
+                let wire = match self::word_loop::invariant(
+                    inout g,
+                    c,
+                    inout memory,
+                    state.bound_index,
+                    in current,
+                    state.width,
+                    state.falsity
+                ) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+                if !obligation(inout g, inout safety, enabled, wire, c.start, c.end, INVARIANT_REFUTED) {
+                    return Option::None;
+                }
+            }
+            if let Option::Some(active_frame) = active {
+                if let Option::Some(frame) = state.loop_frames.try_get(active_frame) {
+                    if frame.header == block_id {
+                        if frame.spec != spec_index {
+                            return Option::None;
+                        }
+                        let descends = match self::word_loop::same_endpoint_descent(
+                            inout g,
+                            in spec,
+                            in frame.head_words,
+                            in current,
+                            state.width,
+                            state.falsity
+                        ) {
+                            Option::Some(wire) => wire,
+                            Option::None => {
+                                let next = match self::word_loop::measure(
+                                    inout g,
+                                    in spec,
+                                    in current,
+                                    state.width,
+                                    state.falsity
+                                ) {
+                                    Option::Some(v) => v,
+                                    Option::None => return Option::None,
+                                };
+                                let falls = match predicate(
+                                    inout g,
+                                    in next.bits,
+                                    in frame.initial_rank,
+                                    true
+                                ) {
+                                    Option::Some(v) => v,
+                                    Option::None => return Option::None,
+                                };
+                                // A negative mathematical difference is below every nonnegative head rank.
+                                match conjunction(inout g, opposite(next.negative), opposite(falls)) {
+                                    Option::Some(v) => opposite(v),
+                                    Option::None => return Option::None,
+                                }
+                            },
+                        };
+                        if !obligation(
+                            inout g,
+                            inout safety,
+                            enabled,
+                            descends,
+                            spec.rank_start,
+                            spec.rank_end,
+                            DECREASES_REFUTED
+                        ) {
+                            return Option::None;
+                        }
+                        // Backedges have no normal return.
+                        return Option::Some(LoopStep::Backedge);
+                    }
+                }
+            }
+            let mut ancestor = active;
+            while let Option::Some(at) = ancestor {
+                if let Option::Some(frame) = state.loop_frames.try_get(at) {
+                    if frame.spec == spec_index {
+                        return Option::None;
+                    }
+                    ancestor = frame.parent;
+                } else {
+                    return Option::None;
+                }
+            }
+            let (body, false_arm) = branch_targets(in l, block)?;
+            let exit_block = loop_exit(in l, false_arm)?;
+            let writes = loop_writes(in l, block_id, body, exit_block)?;
+            // A loop-local handler creates fresh state on each iteration. A source
+            // invariant cannot describe writes to hidden state already live here.
+            for root in writes {
+                if contains_root(in state.roots, state.roots.len(), root)
+                    && !contains_root(in state.loop_roots, state.loop_roots.len(), root)
+                {
+                    return Option::None;
+                }
+            }
+            if !state.reached_loops.try_set(spec_index, true) {
+                return Option::None;
+            }
+            let mut fresh = ChunkSeq::new[u64]();
+            let stride = wrapping_mul(state.width, state.loop_roots.len());
+            let first = wrapping_add(state.first_head, wrapping_mul(spec_index, stride));
+            for root in state.loop_roots {
+                if contains_root(in writes, writes.len(), root) {
+                    let mut bits = ChunkSeq::new[u64]();
+                    for _bit in 0.. state.width {
+                        let input = wrapping_add(first, fresh.len());
+                        if input >= state.bound_index {
+                            return Option::None;
+                        }
+                        let wire = input_bit(input);
+                        bits.push(wire);
+                        fresh.push(wire);
+                    }
+                    state.roots.push(root);
+                    state.writable.push(true);
+                    state.slots.push(sink bits);
+                } else {
+                    let offset = fresh.len();
+                    let window = current.as_slice();
+                    fresh.extend(in window[offset..wrapping_add(offset, state.width)]);
+                }
+            }
+            for c in spec.invariants {
+                let wire = match self::word_loop::invariant(
+                    inout g,
+                    c,
+                    inout memory,
+                    state.bound_index,
+                    in fresh,
+                    state.width,
+                    state.falsity
+                ) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+                enabled = match conjunction(inout g, enabled, wire) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+            }
+            let rank = match self::word_loop::measure(
                 inout g,
                 in spec,
-                in frame.head_words,
-                in current,
+                in fresh,
                 state.width,
                 state.falsity
             ) {
-                Option::Some(wire) => wire,
-                Option::None => {
-                    let next = match self::word_loop::measure(
-                        inout g,
-                        in spec,
-                        in current,
-                        state.width,
-                        state.falsity
-                    ) {
-                        Option::Some(v) => v,
-                        Option::None => return Option::None,
-                    };
-                    let falls = match predicate(
-                        inout g,
-                        in next.bits,
-                        in frame.initial_rank,
-                        true
-                    ) {
-                        Option::Some(v) => v,
-                        Option::None => return Option::None,
-                    };
-                    // A negative mathematical difference is below every nonnegative head rank.
-                    match conjunction(inout g, opposite(next.negative), opposite(falls)) {
-                        Option::Some(v) => opposite(v),
-                        Option::None => return Option::None,
-                    }
-                },
+                Option::Some(v) => v,
+                Option::None => return Option::None,
             };
-            if !obligation(
-                inout g,
-                inout safety,
-                enabled,
-                descends,
-                spec.rank_start,
-                spec.rank_end,
-                DECREASES_REFUTED
-            ) {
-                return Option::None;
-            }
-            // Backedges have no normal return.
-            return Option::Some(LoopStep::Backedge);
-        }
+            let next = state.loop_frames.len();
+            state.loop_frames.push(LoopFrame {
+                parent: active,
+                spec: spec_index,
+                header: block_id,
+                exit_block: exit_block,
+                head_words: fresh,
+                rank_negative: rank.negative,
+                initial_rank: rank.bits
+            });
+            Option::Some(LoopStep::ArbitraryHead(enabled, next))
+        },
+        Option::None => Option::None,
     }
-    let mut ancestor = active;
-    while let Option::Some(at) = ancestor {
-        let frame = state.loop_frames.try_get(at)?;
-        if frame.spec == spec_index {
-            return Option::None;
-        }
-        ancestor = frame.parent;
-    }
-    let (body, false_arm) = branch_targets(in l, block)?;
-    let exit_block = loop_exit(in l, false_arm)?;
-    let writes = loop_writes(in l, block_id, body, exit_block)?;
-    // A loop-local handler creates fresh state on each iteration. A source
-    // invariant cannot describe writes to hidden state already live here.
-    for root in writes {
-        if contains_root(in state.roots, state.roots.len(), root)
-            && !contains_root(in state.loop_roots, state.loop_roots.len(), root)
-        {
-            return Option::None;
-        }
-    }
-    if !state.reached_loops.try_set(spec_index, true) {
-        return Option::None;
-    }
-    let mut fresh = ChunkSeq::new[u64]();
-    let stride = wrapping_mul(state.width, state.loop_roots.len());
-    let first = wrapping_add(state.first_head, wrapping_mul(spec_index, stride));
-    for root in state.loop_roots {
-        if contains_root(in writes, writes.len(), root) {
-            let mut bits = ChunkSeq::new[u64]();
-            for _bit in 0.. state.width {
-                let input = wrapping_add(first, fresh.len());
-                if input >= state.bound_index {
-                    return Option::None;
-                }
-                let wire = input_bit(input);
-                bits.push(wire);
-                fresh.push(wire);
-            }
-            state.roots.push(root);
-            state.writable.push(true);
-            state.slots.push(sink bits);
-        } else {
-            let offset = fresh.len();
-            fresh.extend(in current.as_slice()[offset..wrapping_add(offset, state.width)]);
-        }
-    }
-    for c in spec.invariants {
-        let wire = match self::word_loop::invariant(
-            inout g,
-            c,
-            inout memory,
-            state.bound_index,
-            in fresh,
-            state.width,
-            state.falsity
-        ) {
-            Option::Some(v) => v,
-            Option::None => return Option::None,
-        };
-        enabled = match conjunction(inout g, enabled, wire) {
-            Option::Some(v) => v,
-            Option::None => return Option::None,
-        };
-    }
-    let rank = match self::word_loop::measure(
-        inout g,
-        in spec,
-        in fresh,
-        state.width,
-        state.falsity
-    ) {
-        Option::Some(v) => v,
-        Option::None => return Option::None,
-    };
-    let next = state.loop_frames.len();
-    state.loop_frames.push(LoopFrame {
-        parent: active,
-        spec: spec_index,
-        header: block_id,
-        exit_block: exit_block,
-        head_words: fresh,
-        rank_negative: rank.negative,
-        initial_rank: rank.bits
-    });
-    Option::Some(LoopStep::ArbitraryHead(enabled, next))
 }
 
 fn return_value(inout state: State, enabled: u64, key: u64) -> Option[bool] {
@@ -1068,11 +1078,14 @@ fn path(
     let mut enabled = input_path;
     let mut loop_scope = enclosing_loop;
     while let Option::Some(at) = loop_scope {
-        let frame = state.loop_frames.try_get(at)?;
-        if frame.exit_block != id {
-            break;
+        if let Option::Some(frame) = state.loop_frames.try_get(at) {
+            if frame.exit_block != id {
+                break;
+            }
+            loop_scope = frame.parent;
+        } else {
+            return Option::None;
         }
-        loop_scope = frame.parent;
     }
     let f = l.program.function(0);
     if id >= f.bc || state.visits >= MAX_BLOCK_VISITS {
@@ -1681,19 +1694,29 @@ fn path(
         Option::None => return Option::None,
     };
     if at_header {
-        let frame = state.loop_frames.try_get(loop_scope?)?;
-        let spec = state.loops.try_get(frame.spec)?;
-        if frame.rank_negative != state.falsity
-            && !obligation(
-                inout g,
-                inout safety,
-                yes_path,
-                opposite(frame.rank_negative),
-                spec.rank_start,
-                spec.rank_end,
-                DECREASES_REFUTED
-            )
-        {
+        if let Option::Some(scope_at) = loop_scope {
+            if let Option::Some(frame) = state.loop_frames.try_get(scope_at) {
+                if let Option::Some(spec) = state.loops.try_get(frame.spec) {
+                    if frame.rank_negative != state.falsity
+                        && !obligation(
+                            inout g,
+                            inout safety,
+                            yes_path,
+                            opposite(frame.rank_negative),
+                            spec.rank_start,
+                            spec.rank_end,
+                            DECREASES_REFUTED
+                        )
+                    {
+                        return Option::None;
+                    }
+                } else {
+                    return Option::None;
+                }
+            } else {
+                return Option::None;
+            }
+        } else {
             return Option::None;
         }
     }

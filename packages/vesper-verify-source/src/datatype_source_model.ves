@@ -96,27 +96,31 @@ fn sample(
         if seed == 0 { FALSE_HEAD } else { TRUE_HEAD }
     } else if sort == WORD_SORT {
         numbers.try_get(seed)?.head
-    } else {
-        let layout = layouts.try_get(wrapping_sub(sort, FIRST_NOMINAL_SORT))?;
+    } else if let Option::Some(layout) = layouts.try_get(wrapping_sub(sort, FIRST_NOMINAL_SORT)) {
         let alternatives = layout.variants.len();
         if alternatives == 0 {
             return Option::None;
         }
-        let variant = layout.variants.try_get(seed % alternatives)?;
-        let mut payload = seed / alternatives;
-        for field_sort in variant.fields {
-            // The source lane admits only payload types declared earlier.
-            if field_sort >= sort {
-                return Option::None;
+        if let Option::Some(variant) = layout.variants.try_get(seed % alternatives) {
+            let mut payload = seed / alternatives;
+            for field_sort in variant.fields {
+                // The source lane admits only payload types declared earlier.
+                if field_sort >= sort {
+                    return Option::None;
+                }
+                let radix = sample_count(in layouts, in numbers, field_sort);
+                if radix == 0 {
+                    return Option::None;
+                }
+                fields.push(sample(inout g, in layouts, in numbers, field_sort, payload % radix)?);
+                payload = payload / radix;
             }
-            let radix = sample_count(in layouts, in numbers, field_sort);
-            if radix == 0 {
-                return Option::None;
-            }
-            fields.push(sample(inout g, in layouts, in numbers, field_sort, payload % radix)?);
-            payload = payload / radix;
+            variant.head
+        } else {
+            return Option::None;
         }
-        variant.head
+    } else {
+        return Option::None;
     };
     intern(inout g, head, in fields)
 }
@@ -169,12 +173,13 @@ pub fn witnessed(
     extra: Option[Condition],
     budget: u64
 ) -> bool {
-    let affordable = budget / wrapping_add(a.sorts.len(), 1);
-    let rounds = if affordable < MAX_WITNESS_ROWS {
-        affordable
-    } else {
-        MAX_WITNESS_ROWS
-    };
+    // rounds = min(budget / (sorts + 1), MAX_WITNESS_ROWS), computed without a
+    // division so the function carries no Fail effect.
+    let row_cost = wrapping_add(a.sorts.len(), 1);
+    let mut rounds: u64 = 0;
+    while rounds < MAX_WITNESS_ROWS && wrapping_mul(wrapping_add(rounds, 1), row_cost) <= budget {
+        rounds = wrapping_add(rounds, 1);
+    }
     for row in 0..rounds {
         match evaluate(in layouts, in numbers, in a, row) {
             Option::Some(values) => {
