@@ -53,9 +53,9 @@ use windows_sys::Wdk::Storage::FileSystem::{
     NtQueryInformationFile, NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_NOT_FOUND,
-    GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, STATUS_INVALID_DEVICE_REQUEST,
-    STATUS_INVALID_INFO_CLASS, STATUS_NOT_IMPLEMENTED, WAIT_TIMEOUT,
+    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND, GENERIC_WRITE, GetLastError,
+    HANDLE, INVALID_HANDLE_VALUE, STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_INFO_CLASS,
+    STATUS_NOT_IMPLEMENTED, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Networking::WinSock::SOCKET;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -573,7 +573,7 @@ impl<T> IocpDriver<T> {
             }
         } != 0;
         let code = if ok { 0 } else { unsafe { GetLastError() } };
-        if !ok && code == ERROR_IO_PENDING {
+        if crate::iocp_policy::iocp_start_is_pending(ok, u64::from(code)) {
             return None;
         }
         let mut bytes = 0u32;
@@ -684,17 +684,26 @@ impl<T> IocpDriver<T> {
         mut request: Request<T>,
         result: io::Result<usize>,
     ) -> Completion<T> {
-        let result = match result {
-            Ok(n) if n > request.buffer.len() => {
+        let (ok, bytes) = match &result {
+            Ok(n) => (true, *n as u64),
+            Err(_) => (false, 0),
+        };
+        let action = crate::iocp_policy::iocp_finish_action(
+            ok,
+            request.operation == Operation::Read,
+            bytes,
+            request.buffer.len() as u64,
+        );
+        let result = match action {
+            crate::iocp_policy::FINISH_ERR_INVALID_LEN => {
                 Err(io::Error::other("kernel returned an invalid I/O length"))
             }
-            other => other,
+            crate::iocp_policy::FINISH_TRUNCATE => {
+                request.buffer.truncate(bytes as usize);
+                result
+            }
+            _ => result,
         };
-        if request.operation == Operation::Read
-            && let Ok(n) = result
-        {
-            request.buffer.truncate(n);
-        }
         Completion {
             id,
             request,

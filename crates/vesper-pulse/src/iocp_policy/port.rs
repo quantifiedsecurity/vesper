@@ -70,3 +70,11 @@ pub(crate) fn iocp_submit_handle_route(sync: bool, is_disk: bool, can_offload: b
 pub(crate) fn iocp_cancel_io_ex_result(ok: bool, err_not_found: bool) -> u64 {
     ffi::iocp_cancel_io_ex_result(ok, err_not_found)
 }
+
+pub(crate) fn iocp_start_is_pending(ok: bool, code: u64) -> bool {
+    ffi::iocp_start_is_pending(ok, code)
+}
+
+pub(crate) fn iocp_finish_action(ok: bool, is_read: bool, bytes: u64, buffer_len: u64) -> u64 {
+    ffi::iocp_finish_action(ok, is_read, bytes, buffer_len)
+}

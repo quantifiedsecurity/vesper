@@ -167,6 +167,24 @@ fn port_matches_the_rust_iocp_policy() {
                 "iocp_cancel_io_ex_result({ok}, {err_not_found})"
             );
         }
+        for &code in &[0u64, 5, 997] {
+            assert_eq!(
+                port::iocp_start_is_pending(ok, code),
+                reference::iocp_start_is_pending(ok, code),
+                "iocp_start_is_pending({ok}, {code})"
+            );
+        }
+        for is_read in [false, true] {
+            for &bytes in &BYTE_COUNTS {
+                for &buf_len in &BYTE_COUNTS {
+                    assert_eq!(
+                        port::iocp_finish_action(ok, is_read, bytes, buf_len),
+                        reference::iocp_finish_action(ok, is_read, bytes, buf_len),
+                        "iocp_finish_action({ok}, {is_read}, {bytes}, {buf_len})"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -215,6 +233,9 @@ fn rust_cycle() -> u64 {
         );
         acc ^= reference::iocp_submit_handle_route(i & 1 != 0, i & 2 != 0, i & 4 != 0);
         acc ^= reference::iocp_cancel_io_ex_result(i & 1 != 0, i & 2 != 0);
+        acc ^=
+            reference::iocp_start_is_pending(i & 1 != 0, if i & 2 != 0 { 997 } else { 5 }) as u64;
+        acc ^= reference::iocp_finish_action(i & 1 != 0, i & 2 != 0, i % 8, 4);
     }
     acc
 }
@@ -250,6 +271,8 @@ fn port_cycle() -> u64 {
         );
         acc ^= port::iocp_submit_handle_route(i & 1 != 0, i & 2 != 0, i & 4 != 0);
         acc ^= port::iocp_cancel_io_ex_result(i & 1 != 0, i & 2 != 0);
+        acc ^= port::iocp_start_is_pending(i & 1 != 0, if i & 2 != 0 { 997 } else { 5 }) as u64;
+        acc ^= port::iocp_finish_action(i & 1 != 0, i & 2 != 0, i % 8, 4);
     }
     acc
 }

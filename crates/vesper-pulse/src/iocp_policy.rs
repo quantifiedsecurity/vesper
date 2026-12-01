@@ -34,6 +34,10 @@ pub(crate) const CANCEL_IO_OK: u64 = 0;
 pub(crate) const CANCEL_IO_NOT_FOUND: u64 = 1;
 pub(crate) const CANCEL_IO_ERR: u64 = 2;
 
+pub(crate) const FINISH_ERR_INVALID_LEN: u64 = 0;
+pub(crate) const FINISH_TRUNCATE: u64 = 1;
+pub(crate) const FINISH_PASS: u64 = 2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct IocpResult {
     pub is_ok: bool,
@@ -45,8 +49,9 @@ mod reference;
 #[cfg(not(vesper_port))]
 pub(crate) use reference::{
     iocp_afd_interest, iocp_binding_step, iocp_can_offload, iocp_cancel_io_ex_result,
-    iocp_poll_timeout_ms, iocp_result, iocp_socket_poll_action, iocp_socket_would_block_action,
-    iocp_submit_handle_route, iocp_submit_precheck,
+    iocp_finish_action, iocp_poll_timeout_ms, iocp_result, iocp_socket_poll_action,
+    iocp_socket_would_block_action, iocp_start_is_pending, iocp_submit_handle_route,
+    iocp_submit_precheck,
 };
 
 #[cfg(vesper_port)]
@@ -54,8 +59,9 @@ mod port;
 #[cfg(vesper_port)]
 pub(crate) use port::{
     iocp_afd_interest, iocp_binding_step, iocp_can_offload, iocp_cancel_io_ex_result,
-    iocp_poll_timeout_ms, iocp_result, iocp_socket_poll_action, iocp_socket_would_block_action,
-    iocp_submit_handle_route, iocp_submit_precheck,
+    iocp_finish_action, iocp_poll_timeout_ms, iocp_result, iocp_socket_poll_action,
+    iocp_socket_would_block_action, iocp_start_is_pending, iocp_submit_handle_route,
+    iocp_submit_precheck,
 };
 
 #[cfg(all(test, vesper_port))]
