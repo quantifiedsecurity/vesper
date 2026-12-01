@@ -11,6 +11,7 @@ mod codegen_scalar_binding;
 
 use super::{
     Registry, Swap, aggregate_facts, env_off, foreign_facts, handler_facts, ir_words, on, open,
+    pass,
 };
 
 /// `scalar` requests (scalars, locals, control flow) the Vesper module
@@ -320,7 +321,7 @@ fn vesper_body(lent: &mut vesper::codegen_swap::Lent<'_, '_>) -> Result<bool, St
 
 /// The flip-gate rows of this file's swaps (`swaps::on`).
 pub(super) const SWAPS: &[Swap] = &[
-    open("scalar", "0 diffs; no flip-gate configuration"),
+    pass("scalar", "codegen-scalar", "#5280"),
     open("body", "0 diffs; no flip-gate configuration"),
 ];
 
