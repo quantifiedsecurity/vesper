@@ -1273,6 +1273,64 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_resumes_generators_inside_branches_and_loops() {
+    const SOURCE: &str = r#"
+gen fn items(start: u64) {
+    let mut count: u64 = 0;
+    let mut total: u64 = start;
+    while count < 6 {
+        count = wrapping_add(count, 1);
+        if count == 2 { continue; }
+        if count == 5 { break; }
+        if count == 3 {
+            let total: u64 = {
+                total = wrapping_add(total, 2);
+                7
+            };
+            yield total;
+        } else {
+            yield count;
+        }
+    }
+    yield total;
+    return;
+}
+
+gen fn early_exit(stop: bool) -> u64 {
+    if stop { return; }
+    yield 100;
+}
+
+pub fn main() -> u64 {
+    let mut cursor = items(28);
+    let mut total: u64 = 0;
+    for item in inout cursor { total = wrapping_add(total, item); }
+    if let Option::Some(_) = cursor.next() { return 0; }
+    if let Option::Some(_) = cursor.next() { return 0; }
+    for item in early_exit(true) { total = wrapping_add(total, item); }
+    total
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("structured-generator-resumption", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the structured Stage 2 generator"),
+            PROBE_OK
+        );
+        let unsupported = "fn use_unit(value: ()) -> () { value }
+            gen fn nested() -> u64 { use_unit(yield 1); }
+            pub fn main() -> u64 { 0 }";
+        let stem = "unplanned-generator-suspension";
+        let error = build(stem, &manifest(stem, &[], &[]), unsupported)
+            .expect_err("reject unplanned suspension inside a call argument");
+        assert!(
+            error.contains("requires supported affine suspension points"),
+            "{error}"
+        );
+    });
+}
+
+#[test]
 fn stage2_drives_owned_streams_with_inherent_next() {
     const SOURCE: &str = r#"
 gen fn items(first: u64) -> u64 {
