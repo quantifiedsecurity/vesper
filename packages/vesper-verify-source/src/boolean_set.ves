@@ -14,9 +14,9 @@ use @vesper/coma::receipt_stream::{Receipts};
 use @vesper/front::lex::{token_end, token_sym, trivia_kind};
 use @vesper/front::util::{shl, w32};
 use @vesper/front::kinds::{
-    k_and, k_bang, k_colon, k_colon_colon, k_comma, k_dot, k_eof, k_eq, k_eq_eq, k_fat_arrow, k_fn,
-    k_gt, k_l_brace, k_l_bracket, k_l_paren, k_lower, k_match, k_ne, k_or, k_r_brace, k_r_bracket,
-    k_r_paren, k_tilde
+    k_and, k_arrow, k_bang, k_colon, k_colon_colon, k_comma, k_dot, k_eof, k_eq, k_eq_eq,
+    k_fat_arrow, k_fn, k_gt, k_l_brace, k_l_bracket, k_l_paren, k_lower, k_match, k_ne, k_or,
+    k_r_brace, k_r_bracket, k_r_paren, k_tilde
 };
 
 pub const EMPTY: Str = "set_new";
@@ -39,6 +39,7 @@ const MAP_BITS: u64 = 4;
 const FALSE_VALUE_OFFSET: u64 = 2;
 const TRUE_VALUE_OFFSET: u64 = 3;
 const MAX_FINITE_BITS: u64 = 8;
+const MAX_COLLECTION_PREDICATES: u64 = 64;
 const MAX_DEPTH: u64 = 48;
 const IMPLICATION: u64 = 1;
 const DISJUNCTION: u64 = 2;
@@ -53,7 +54,7 @@ copy struct Binding {
     sort: Sort
 }
 
-copy enum Sort {
+pub copy enum Sort {
     FiniteBooleanKey,
     FiniteBooleanSet,
     FiniteBooleanMap,
@@ -79,6 +80,39 @@ struct Environment {
     fixed: u64
 }
 
+pub struct Predicate {
+    symbol: u32,
+    interpretation: Interpretation
+}
+
+pub struct Interpretation {
+    pub parameters: ChunkSeq[Sort],
+    pub tabulated: u64,
+    pub arity: u64,
+    pub tables: ChunkSeq[u64]
+}
+
+pub fn empty_interpretation() -> Interpretation {
+    Interpretation {
+        parameters: ChunkSeq::new[Sort](),
+        tabulated: 0,
+        arity: 0,
+        tables: ChunkSeq::new[u64]()
+    }
+}
+
+fn predicate_at(in p: Parser, symbol: u32) -> Option[u64] {
+    for i in 0..p.collection_logic.len() {
+        match p.collection_logic.try_get(i) {
+            Option::Some(v) => if v.symbol == symbol {
+                return Option::Some(i);
+            },
+            Option::None => return Option::None,
+        }
+    }
+    Option::None
+}
+
 pub fn detected(in p: Parser, in src: Slice[u8]) -> bool {
     for i in p.pos..p.tokens.kind.len() {
         let k = p.tokens.kind.try_get(i).unwrap_or(k_eof());
@@ -90,11 +124,78 @@ pub fn detected(in p: Parser, in src: Slice[u8]) -> bool {
             || token_spells(in p.tokens, i, in src, in SORT_MAP)
             || token_spells(in p.tokens, i, in src, in EMPTY_MAP)
             || at_boolean_option(in p, in src, i)
+            || (k == k_lower()
+                && p.tokens.kind.try_get(next_token(in p, i)) == Option::Some(k_l_paren())
+                && predicate_at(in p, token_sym(in p.tokens, i)) != Option::None)
         {
             return true;
         }
     }
     false
+}
+
+fn slices(in sig: Signature) -> u64 {
+    shl(1, wrapping_u32(wrapping_sub(sig.arity, sig.environment.tabulated)))
+}
+
+pub fn define(inout p: Parser, in src: Slice[u8]) -> Option[String] {
+    if p.collection_logic.len() >= MAX_COLLECTION_PREDICATES {
+        return Option::None;
+    }
+    let mut sig = signature(inout p, in src)?;
+    if !take(inout p, k_arrow())
+        || !take_word(inout p, in src, in BOOLEAN)
+        || !take(inout p, k_l_brace())
+    {
+        return Option::None;
+    }
+    let body = p.pos;
+    let previous = p.last_end;
+    let mut tables = ChunkSeq::new[u64]();
+    for slice in 0..slices(in sig) {
+        p.pos = body;
+        p.last_end = previous;
+        sig.environment.fixed = slice;
+        match formula(inout p, in src, in sig.environment, IMPLICATION, 0) {
+            Option::Some(v) => tables.push(v),
+            Option::None => return Option::None,
+        }
+        if !take(inout p, k_r_brace()) {
+            return Option::None;
+        }
+    }
+    let mut parameters = ChunkSeq::new[Sort]();
+    for item in sig.environment.bindings {
+        parameters.push(item.sort);
+    }
+    p.collection_logic.push(Predicate {
+        symbol: sig.symbol,
+        interpretation: Interpretation {
+            parameters: parameters,
+            tabulated: sig.environment.tabulated,
+            arity: sig.arity,
+            tables: tables
+        }
+    });
+    p.declared.push(sig.symbol);
+    p.ghost_names.push(sig.symbol);
+    Option::Some(sig.name)
+}
+
+pub fn export_latest(in p: Parser) -> Option[Interpretation] {
+    let result = p.collection_logic.last()?;
+    let mut parameters = ChunkSeq::new[Sort]();
+    let sorts = result.interpretation.parameters.as_slice();
+    parameters.extend(in sorts);
+    let mut tables = ChunkSeq::new[u64]();
+    let interpretations = result.interpretation.tables.as_slice();
+    tables.extend(in interpretations);
+    Option::Some(Interpretation {
+        parameters: parameters,
+        tabulated: result.interpretation.tabulated,
+        arity: result.interpretation.arity,
+        tables: tables
+    })
 }
 
 fn next_token(in p: Parser, index: u64) -> u64 {
@@ -233,8 +334,7 @@ pub fn check(
     let previous = p.last_end;
     let mut admitted = false;
     let mut vacuous = invalid;
-    let slices = shl(1, wrapping_u32(wrapping_sub(sig.arity, sig.environment.tabulated)));
-    for slice in 0..slices {
+    for slice in 0..slices(in sig) {
         p.pos = start;
         p.last_end = previous;
         sig.environment.fixed = slice;
@@ -647,6 +747,114 @@ fn option_match(
     )
 }
 
+fn append_argument(
+    inout p: Parser,
+    in src: Slice[u8],
+    in env: Environment,
+    sort: Sort,
+    depth: u64,
+    inout bits: ChunkSeq[u64]
+) -> bool {
+    let borrowed = take_word(inout p, in src, in "in");
+    if sort == Sort::FiniteBooleanKey {
+        if let Option::Some(value) = formula(inout p, in src, in env, IMPLICATION, depth) {
+            bits.push(value);
+            return true;
+        }
+        return false;
+    }
+    if sort == Sort::FiniteBooleanOption {
+        if let Option::Some(value) = optional(inout p, in src, in env, depth) {
+            bits.push(value.present);
+            bits.push(value.value);
+            return true;
+        }
+        return false;
+    }
+    let supplied = match term(inout p, in src, in env, depth) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    if supplied.sort != sort {
+        return false;
+    }
+    bits.push(supplied.on_false.present);
+    bits.push(supplied.on_true.present);
+    if sort == Sort::FiniteBooleanMap {
+        bits.push(supplied.on_false.value);
+        bits.push(supplied.on_true.value);
+    }
+    true
+}
+
+fn argument_sort(in p: Parser, id: u64, argument: u64) -> Option[Sort] {
+    match p.collection_logic.try_get(id) {
+        Option::Some(pred) => pred.interpretation.parameters.try_get(argument),
+        Option::None => Option::None,
+    }
+}
+
+pub fn true_row(in pred: Interpretation, input: u64) -> Option[bool] {
+    let bits = wrapping_u32(pred.tabulated);
+    let low = wrapping_sub(shl(1, bits), 1);
+    let slice = wrapping_shr_u64(input, bits);
+    let chosen = pred.tables.try_get(slice)?;
+    Option::Some(chosen & shl(1, wrapping_u32(input & low)) != 0)
+}
+
+fn invoke(in pred: Interpretation, in arguments: ChunkSeq[u64], rows: u64) -> Option[u64] {
+    let mut result = 0u64;
+    for row in 0..rows {
+        let output_lane = shl(1, wrapping_u32(row));
+        let mut input_row = 0u64;
+        for i in 0..arguments.len() {
+            let table = arguments.try_get(i)?;
+            if table & output_lane != 0 {
+                input_row = input_row | shl(1, wrapping_u32(i));
+            }
+        }
+        if true_row(in pred, input_row)? {
+            result = result | output_lane;
+        }
+    }
+    Option::Some(result)
+}
+
+fn call_predicate(
+    inout p: Parser,
+    in src: Slice[u8],
+    in env: Environment,
+    id: u64,
+    depth: u64
+) -> Option[u64] {
+    advance(inout p);
+    if !take(inout p, k_l_paren()) {
+        return Option::None;
+    }
+    let mut bits = ChunkSeq::new[u64]();
+    let mut index = 0u64;
+    loop {
+        let sort = match argument_sort(in p, id, index) {
+            Option::Some(v) => v,
+            Option::None => break,
+        };
+        if index != 0 && !take(inout p, k_comma()) {
+            return Option::None;
+        }
+        if !append_argument(inout p, in src, in env, sort, depth, inout bits) {
+            return Option::None;
+        }
+        index = wrapping_add(index, 1);
+    }
+    if !take(inout p, k_r_paren()) {
+        return Option::None;
+    }
+    match p.collection_logic.try_get(id) {
+        Option::Some(pred) => invoke(in pred.interpretation, in bits, env.assignments),
+        Option::None => Option::None,
+    }
+}
+
 fn atom(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> Option[u64] {
     if depth >= MAX_DEPTH {
         return Option::None;
@@ -672,6 +880,20 @@ fn atom(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> 
             Option::Some(v) => Option::Some(env.domain ^ v),
             Option::None => Option::None,
         };
+    }
+    if kind(in p) == k_lower()
+        && p.tokens.kind.try_get(next_token(in p, p.pos)) == Option::Some(k_l_paren())
+    {
+        let symbol = token_sym(in p.tokens, p.pos);
+        if let Option::Some(id) = predicate_at(in p, symbol) {
+            if binding(in env, symbol) != Option::None
+                || lookup_local(in p, symbol) != Option::None
+                || bound_boolean(in p, symbol) != Option::None
+            {
+                return Option::None;
+            }
+            return call_predicate(inout p, in src, in env, id, nested);
+        }
     }
     if let Option::Some(v) = element(inout p, in src, in env) {
         return Option::Some(v);

@@ -6,6 +6,7 @@ const PRODUCER: Str = "@logic(closed) fn hidden(x:bool)->bool {!x} @logic(open) 
 const ORDER_PRODUCER: Str = "@logic(open) pub fn sorted(in s:Seq[u64])->bool {forall(|i:Int,j:Int| #[trigger(s[i],s[j])] (0<=i && i<j && j<s.len()) ==> s[i]<=s[j])}";
 const INTEGER_ORDER_PRODUCER: Str = "@logic(open) pub fn sorted(in s:Seq[Int])->bool {forall(|i:Int,j:Int| #[trigger(s[i],s[j])] (0<=i && i<j && j<s.len()) ==> s[i]<=s[j])}";
 const DIFFERENCE_PRODUCER: Str = "@logic(closed) fn apart(lo:Int,hi:Int)->bool {lo+18446744073709551616<=hi} @logic(open) pub fn separated(lo:Int,hi:Int)->bool {apart(lo,hi)}";
+const COLLECTION_PRODUCER: Str = "@logic(closed) fn helper(m:Map[bool,bool])->bool {m.get(true)==Option::Some(true)} @logic(open) pub fn enabled(m:Map[bool,bool])->bool {helper(m)}";
 fn link_one(in producer: Str, in source: Str) -> Option[Linked] {
     let exports = match checked_exports(in producer, BUDGET) {
         Option::Some(v) => v,
@@ -44,6 +45,39 @@ fn consume(in source: Str, status: u64) -> bool {
     true
 }
 test {
+    fn test_imported_collection_predicate_exports_its_checked_meaning() -> bool {
+        let source = "use @acme/laws::enabled as permits; @proof fn f(m:Map[bool,bool]) ensures permits(m.inserted(true,true)) {}";
+        match link_one(in COLLECTION_PRODUCER, in source) {
+            Option::Some(v) => file_report(in v.source.as_str(), BUDGET).status == VERIFIED,
+            Option::None => false,
+        }
+    }
+
+    fn test_collection_reexport_preserves_negative_controls() -> bool {
+        let bridge = match link_one(
+            in COLLECTION_PRODUCER,
+            in "pub use @acme/laws::enabled as permits;"
+        ) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let source = "use @acme/bridge::permits; @proof fn f(m:Map[bool,bool]) ensures permits(m.inserted(true,false)) {}";
+        match link_one(in bridge.source.as_str(), in source) {
+            Option::Some(v) => file_report(in v.source.as_str(), BUDGET).status == REFUTED,
+            Option::None => false,
+        }
+    }
+
+    fn test_closed_collection_functions_are_absent_from_exports() -> bool {
+        match checked_exports(
+            in "@logic(closed) pub fn f(o:Option[bool])->bool {o==Option::None}",
+            BUDGET
+        ) {
+            Option::Some(v) => v.len() == 0,
+            Option::None => false,
+        }
+    }
+
     fn test_imported_difference_law_preserves_large_bounds() -> bool {
         let source = "use @acme/laws::separated as gap; @proof fn widened(a:Int,b:Int) requires gap(a,b) ensures a+18446744073709551616<=b {}";
         match link_one(in DIFFERENCE_PRODUCER, in source) {
