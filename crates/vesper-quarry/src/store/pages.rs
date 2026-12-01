@@ -308,48 +308,93 @@ impl Meta {
             self.tables.len() as u64,
             self.indexes.len() as u64,
         ];
-        let mut tables = Vec::with_capacity(self.tables.len() * META_ENC_TBL_STRIDE);
-        let mut cols = Vec::new();
-        let mut names = Vec::new();
-        for (name, t) in &self.tables {
-            let noff = names.len() as u64;
-            names.extend_from_slice(name.as_bytes());
-            tables.extend([
-                noff,
-                name.len() as u64,
-                u64::from(t.id),
-                t.root,
-                t.next_rowid,
-                t.columns.len() as u64,
-            ]);
+        const META_STACK_NAMES: usize = 512;
+        const META_ENC_COL_STRIDE: usize = 4;
+        let total_cols: usize = self.tables.values().map(|t| t.columns.len()).sum();
+        let total_names: usize = self
+            .tables
+            .iter()
+            .map(|(n, t)| n.len() + t.columns.iter().map(|c| c.name.len()).sum::<usize>())
+            .sum::<usize>()
+            + self
+                .indexes
+                .iter()
+                .map(|(n, ix)| n.len() + ix.table.len())
+                .sum::<usize>();
+        let mut s_tables = [0u64; META_STACK_TABLES * META_ENC_TBL_STRIDE];
+        let mut h_tables = Vec::new();
+        let tables: &mut [u64] = if self.tables.len() <= META_STACK_TABLES {
+            &mut s_tables[..self.tables.len() * META_ENC_TBL_STRIDE]
+        } else {
+            h_tables.resize(self.tables.len() * META_ENC_TBL_STRIDE, 0);
+            &mut h_tables
+        };
+        let mut s_cols = [0u64; META_STACK_COLS * META_ENC_COL_STRIDE];
+        let mut h_cols = Vec::new();
+        let cols: &mut [u64] = if total_cols <= META_STACK_COLS {
+            &mut s_cols[..total_cols * META_ENC_COL_STRIDE]
+        } else {
+            h_cols.resize(total_cols * META_ENC_COL_STRIDE, 0);
+            &mut h_cols
+        };
+        let mut s_indexes = [0u64; META_STACK_INDEXES * META_ENC_IX_STRIDE];
+        let mut h_indexes = Vec::new();
+        let indexes: &mut [u64] = if self.indexes.len() <= META_STACK_INDEXES {
+            &mut s_indexes[..self.indexes.len() * META_ENC_IX_STRIDE]
+        } else {
+            h_indexes.resize(self.indexes.len() * META_ENC_IX_STRIDE, 0);
+            &mut h_indexes
+        };
+        let mut s_names = [0u8; META_STACK_NAMES];
+        let mut h_names = Vec::new();
+        let names: &mut [u8] = if total_names <= META_STACK_NAMES {
+            &mut s_names[..total_names]
+        } else {
+            h_names.resize(total_names, 0);
+            &mut h_names
+        };
+        let mut noff_cur = 0usize;
+        let mut ci = 0usize;
+        for (ti, (name, t)) in self.tables.iter().enumerate() {
+            let noff = noff_cur as u64;
+            names[noff_cur..noff_cur + name.len()].copy_from_slice(name.as_bytes());
+            noff_cur += name.len();
+            let tb = ti * META_ENC_TBL_STRIDE;
+            tables[tb] = noff;
+            tables[tb + 1] = name.len() as u64;
+            tables[tb + 2] = u64::from(t.id);
+            tables[tb + 3] = t.root;
+            tables[tb + 4] = t.next_rowid;
+            tables[tb + 5] = t.columns.len() as u64;
             for c in &t.columns {
-                let coff = names.len() as u64;
-                names.extend_from_slice(c.name.as_bytes());
-                cols.extend([
-                    coff,
-                    c.name.len() as u64,
-                    u64::from(type_tag(c.ty)),
-                    u64::from(c.nullable),
-                ]);
+                let coff = noff_cur as u64;
+                names[noff_cur..noff_cur + c.name.len()].copy_from_slice(c.name.as_bytes());
+                noff_cur += c.name.len();
+                let cb = ci * META_ENC_COL_STRIDE;
+                cols[cb] = coff;
+                cols[cb + 1] = c.name.len() as u64;
+                cols[cb + 2] = u64::from(type_tag(c.ty));
+                cols[cb + 3] = u64::from(c.nullable);
+                ci += 1;
             }
         }
-        let mut indexes = Vec::with_capacity(self.indexes.len() * META_ENC_IX_STRIDE);
-        for (name, ix) in &self.indexes {
-            let noff = names.len() as u64;
-            names.extend_from_slice(name.as_bytes());
-            let toff = names.len() as u64;
-            names.extend_from_slice(ix.table.as_bytes());
-            indexes.extend([
-                noff,
-                name.len() as u64,
-                u64::from(ix.id),
-                toff,
-                ix.table.len() as u64,
-                ix.column as u64,
-                ix.root,
-            ]);
+        for (ii, (name, ix)) in self.indexes.iter().enumerate() {
+            let noff = noff_cur as u64;
+            names[noff_cur..noff_cur + name.len()].copy_from_slice(name.as_bytes());
+            noff_cur += name.len();
+            let toff = noff_cur as u64;
+            names[noff_cur..noff_cur + ix.table.len()].copy_from_slice(ix.table.as_bytes());
+            noff_cur += ix.table.len();
+            let ib = ii * META_ENC_IX_STRIDE;
+            indexes[ib] = noff;
+            indexes[ib + 1] = name.len() as u64;
+            indexes[ib + 2] = u64::from(ix.id);
+            indexes[ib + 3] = toff;
+            indexes[ib + 4] = ix.table.len() as u64;
+            indexes[ib + 5] = ix.column as u64;
+            indexes[ib + 6] = ix.root;
         }
-        if crate::port::binding::meta_encode(b, &hdr, &tables, &cols, &indexes, &names) != 0 {
+        if crate::port::binding::meta_encode(b, &hdr, tables, cols, indexes, names) != 0 {
             return Err(limit("catalog does not fit the meta page"));
         }
         Ok(())
