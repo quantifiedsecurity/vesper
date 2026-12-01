@@ -701,3 +701,60 @@ fn btf_finish_abba() {
         ratios[EPOCHS - 1]
     );
 }
+
+#[test]
+fn btf_header_matches_reference() {
+    use vesper_ebpf::btf::BtfBuilder;
+    let mut a = BtfBuilder::new();
+    let mut b = BtfBuilder::new();
+    for (i, (kind, vlen, kflag, st)) in [
+        (1u32, 0u32, false, 4u32),
+        (4, 3, true, 24),
+        (13, 2, false, 1),
+        (15, 5, false, 64),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            a.header(i as u32 * 4, kind, vlen, kflag, st),
+            b.header_reference(i as u32 * 4, kind, vlen, kflag, st)
+        );
+    }
+    assert_eq!(a.finish(), b.finish());
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn btf_header_abba() {
+    use vesper_ebpf::btf::BtfBuilder;
+    const ITERS: usize = 2000;
+    const EPOCHS: usize = 15;
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        let mut b = BtfBuilder::new();
+        std::hint::black_box(b.header(4, 4, 2, true, 16));
+    };
+    let rust = || {
+        let mut b = BtfBuilder::new();
+        std::hint::black_box(b.header_reference(4, 4, 2, true, 16));
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "btf::header port/rust median {:.3}x [{:.3}, {:.3}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}

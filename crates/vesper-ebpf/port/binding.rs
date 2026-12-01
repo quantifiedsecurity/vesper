@@ -1158,6 +1158,7 @@ unsafe extern "C" {
     fn vesper_ebpf_btf_func_info_bytes(words: *mut u64) -> i64;
     fn vesper_ebpf_btf_parse(btf: *mut u64, split: i64, base_types: i64, base_strings: *mut u64) -> i64;
     fn vesper_ebpf_btf_subprog_starts(slots: *mut u64) -> i64;
+    fn vesper_ebpf_btf_type_header(name: i64, kind: i64, vlen: i64, kflag: i64, size_or_type: i64, dst: *mut u64) -> i64;
     fn vesper_ebpf_callgraph_check_stack(ids: *mut u64, frames: *mut u64, calls: *mut u64, indirect: *mut u64, root: i64, limit: i64, max_frames: i64) -> i64;
     fn vesper_ebpf_core_candidates(lt: *mut u64, tab: *mut u64, idx: *mut u64, ids: *mut u64, from: i64) -> i64;
     fn vesper_ebpf_core_combine(kind: i64, values: *mut u64) -> i64;
@@ -1335,6 +1336,15 @@ pub fn btf_subprog_starts(slots: &[crate::port::vesper__ebpf__insn__RawInsn]) ->
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(slots, |view_slots| unsafe { vesper_ebpf_btf_subprog_starts(view_slots) });
     unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
+}
+
+/// Calls `btf_type_header` of the Vesper library `ebpf` (`vesper_ebpf_btf_type_header`).
+pub fn btf_type_header(name: u64, kind: u64, vlen: u64, kflag: bool, size_or_type: u64, dst: &mut [u8]) -> () {
+    // SAFETY: `vesper_ebpf_btf_type_header` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_ebpf_btf_type_header(name as i64, kind as i64, vlen as i64, kflag as i64, size_or_type as i64, view_dst) });
+    { let _ = raw; }
 }
 
 /// Calls `callgraph_check_stack` of the Vesper library `ebpf` (`vesper_ebpf_callgraph_check_stack`).

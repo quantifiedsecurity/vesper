@@ -584,6 +584,37 @@ impl BtfBuilder {
         kflag: bool,
         size_or_type: u32,
     ) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            const TYPE_HEADER_BYTES: usize = 12;
+            let mut hdr = [0u8; TYPE_HEADER_BYTES];
+            crate::port_binding::btf_type_header(
+                u64::from(name),
+                u64::from(kind),
+                u64::from(vlen),
+                kflag,
+                u64::from(size_or_type),
+                &mut hdr,
+            );
+            self.types.extend_from_slice(&hdr);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.header_reference(name, kind, vlen, kflag, size_or_type)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn header_reference(
+        &mut self,
+        name: u32,
+        kind: u32,
+        vlen: u32,
+        kflag: bool,
+        size_or_type: u32,
+    ) -> u32 {
         self.word(name);
         self.word(
             (kind << INFO_KIND_SHIFT)
