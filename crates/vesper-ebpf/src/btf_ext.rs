@@ -69,16 +69,7 @@ pub struct ObjectBtf {
 
 /// The `__uint()` members of a BTF-defined map.
 pub(crate) fn map_fields(m: &MapDef) -> Vec<(&'static str, u32)> {
-    let mut f = vec![("type", m.kind.kernel_type())];
-    if m.kind != MapKind::RingBuf {
-        f.push(("key_size", m.key_size));
-        f.push(("value_size", m.value_size));
-    }
-    f.push(("max_entries", m.max_entries));
-    if m.flags != 0 {
-        f.push(("map_flags", m.flags));
-    }
-    f
+    crate::elf::map_fields(m)
 }
 
 struct Types<'a> {
