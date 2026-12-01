@@ -37,7 +37,7 @@ use crate::raft::{
 };
 use crate::session::{
     Act, ActionName, AuditCounts, Branch, Case, ChorusError, End, LeakAuditor, Message, OfferN,
-    Recv, SelectN, Send, Session,
+    Recv, RoleName, SelectN, Send, Session,
 };
 use crate::warpnet::{WarpNet, WarpNetConfig, WarpNetError, WarpNetStats, WarpTls};
 use crate::{branches, role, u64_message};
@@ -217,6 +217,19 @@ pub enum ReplogError {
     NoConvergence,
 }
 
+/// `replog_validate_cfg` results (`ReplogCfgErr`, `vesper/src/replog.ves`);
+/// the fallback is `BadMaxBatch`.
+mod replog_cfg_err {
+    pub(super) const OK: u64 = 0;
+    pub(super) const BAD_NODES: u64 = 1;
+}
+
+/// Healing-phase elections allowed per node before the run gives up.
+const HEAL_ATTEMPTS_PER_NODE: u32 = 4;
+/// Network steps the final settle may take: streams cut by a long
+/// partition finish only after QUIC's backed-off probe timeouts fire.
+const SETTLE_STEPS: u32 = 200_000;
+
 struct Run {
     n: u32,
     net: WarpNet,
@@ -253,7 +266,7 @@ impl Run {
         let placement = [c, v];
         let cs = Session::<CandidateProto>::bind(
             &self.vote,
-            "Candidate",
+            RCandidate::NAME,
             ch,
             self.net
                 .transport(c, &placement)
@@ -263,7 +276,7 @@ impl Run {
         .map_err(ReplogError::Session)?;
         let vs = Session::<VoterProto>::bind(
             &self.vote,
-            "Voter",
+            RVoter::NAME,
             ch,
             self.net
                 .transport(v, &placement)
@@ -384,7 +397,7 @@ impl Run {
         let placement = [l, f];
         let ls = Session::<LeaderProto>::bind(
             &self.append,
-            "Leader",
+            RLeader::NAME,
             ch,
             self.net
                 .transport(l, &placement)
@@ -394,7 +407,7 @@ impl Run {
         .map_err(ReplogError::Session)?;
         let fs = Session::<FollowerProto>::bind(
             &self.append,
-            "Follower",
+            RFollower::NAME,
             ch,
             self.net
                 .transport(f, &placement)
@@ -566,8 +579,8 @@ impl Run {
 pub fn run_replicated_log(cfg: &ReplogConfig, tls: &WarpTls) -> Result<ReplogReport, ReplogError> {
     let n = cfg.net.nodes;
     match binding::p2_replog_validate_cfg(u64::from(n), cfg.max_batch as u64) {
-        0 => {}
-        1 => return Err(ReplogError::Config("nodes must be in 3..=7")),
+        replog_cfg_err::OK => {}
+        replog_cfg_err::BAD_NODES => return Err(ReplogError::Config("nodes must be in 3..=7")),
         _ => return Err(ReplogError::Config("max_batch must be in 1..=MAX_BATCH")),
     }
     let net = WarpNet::new(cfg.net, tls).map_err(ReplogError::Net)?;
@@ -602,7 +615,7 @@ pub fn run_replicated_log(cfg: &ReplogConfig, tls: &WarpTls) -> Result<ReplogRep
     run.partition(false);
     let mut converged = run.core.as_ref().checker().has_violation();
     let mut attempts = 0;
-    while !converged && attempts < 4 * n {
+    while !converged && attempts < HEAL_ATTEMPTS_PER_NODE * n {
         attempts += 1;
         term += 1;
         let c = ((term - 1) % u64::from(n)) as u32;
@@ -615,7 +628,7 @@ pub fn run_replicated_log(cfg: &ReplogConfig, tls: &WarpTls) -> Result<ReplogRep
     }
     // Streams cut by a long partition finish only after QUIC's backed-off
     // probe timeouts fire, which can take thousands of steps.
-    let settled = run.net.settle(200_000);
+    let settled = run.net.settle(SETTLE_STEPS);
     let net_stats = run.net.stats();
     let digest = binding::p2_replog_digest(&run.core, net_stats.datagrams, net_stats.dropped);
     let vs = binding::p2_replog_stats(&run.core);

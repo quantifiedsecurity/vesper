@@ -15,6 +15,15 @@ use crate::session::{Frame, NetFail, Transport};
 use std::sync::{Arc, Mutex};
 use vesper_simpulse::{CompletionId, IoResult, Journal, Simulator};
 
+/// `simnet_core_send` result (`vesper/src/simnet.ves`): the receiver
+/// abandoned the channel.
+const SEND_PEER_GONE: u64 = 1;
+/// `simnet_core_try_recv` results (`vesper/src/simnet.ves`): a frame is
+/// staged in `rx_*`, or the sender abandoned the channel (otherwise
+/// empty).
+const RECV_FRAME: u64 = 1;
+const RECV_PEER_GONE: u64 = 2;
+
 /// SplitMix64, used for network randomness (not cryptographic).
 #[derive(Clone, Debug)]
 pub struct SplitMix(pub u64);
@@ -108,7 +117,7 @@ impl Transport for SimNet {
             &frame.payload_ty,
             &frame.body,
         );
-        if rc == 1 {
+        if rc == SEND_PEER_GONE {
             Err(NetFail::PeerGone)
         } else {
             Ok(())
@@ -122,7 +131,7 @@ impl Transport for SimNet {
     ) -> Result<Option<Frame>, NetFail> {
         let mut g = self.lock();
         match binding::p2_simnet_try_recv(&mut g, channel, u64::from(from.0), u64::from(to.0)) {
-            1 => {
+            RECV_FRAME => {
                 let r = g.as_ref();
                 Ok(Some(Frame {
                     channel,
@@ -134,7 +143,7 @@ impl Transport for SimNet {
                     body: r.rx_body().as_slice().to_vec(),
                 }))
             }
-            2 => Err(NetFail::PeerGone),
+            RECV_PEER_GONE => Err(NetFail::PeerGone),
             _ => Ok(None),
         }
     }

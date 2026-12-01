@@ -76,18 +76,60 @@ use vesper_warp_crypto::Cipher;
 use vesper_warp_shard::SlotHandle;
 use vesper_warp_umem::{SoftNic, SoftNicMode, UmemConfig};
 
+const STREAM_MAGIC_LEN: usize = 4;
 /// Stream header magic: "Vesper Chorus Session", version 1.
-pub const STREAM_MAGIC: [u8; 4] = *b"VCS1";
+pub const STREAM_MAGIC: [u8; STREAM_MAGIC_LEN] = *b"VCS1";
 /// Header length: magic, channel (u64), from role (u16), to role (u16).
 pub const STREAM_HEADER_LEN: usize = 16;
+/// Offsets of the channel and the two roles in the stream header.
+const HEADER_CHANNEL_AT: usize = STREAM_MAGIC_LEN;
+const HEADER_FROM_AT: usize = HEADER_CHANNEL_AT + size_of::<u64>();
+const HEADER_TO_AT: usize = HEADER_FROM_AT + size_of::<u16>();
 const TAG_FRAME: u8 = 1;
 const TAG_ABANDON: u8 = 2;
+/// A record starts with its one-byte tag.
+const TAG_LEN: usize = 1;
+/// A frame record: tag, sequence number (u64), label and payload-type
+/// name (each a one-byte length, then the bytes), body length (u32), body.
+const SEQ_LEN: usize = size_of::<u64>();
+const NAME_LEN_PREFIX: usize = size_of::<u8>();
+const BODY_LEN_PREFIX: usize = size_of::<u32>();
 /// Longest label and payload-type name on the wire.
 pub const MAX_NAME_LEN: usize = 64;
 /// STOP_SENDING / RESET_STREAM application error code for malformed input.
 pub const ERR_MALFORMED: u64 = 0x5643_0001;
 /// ALPN protocol identifier of Chorus session links.
 pub const ALPN: &[u8] = b"vesper-chorus/1";
+
+/// The link probabilities of [`WarpNetConfig`] are parts per million.
+const PPM: u32 = 1_000_000;
+/// Valid [`WarpNetConfig`] ranges: hosts, unidirectional streams per side
+/// (from 1) and frame body bytes (from 1, 16 MiB at most).
+const MIN_HOSTS: u32 = 2;
+const MAX_HOSTS: u32 = 16;
+const MAX_STREAMS_UNI_LIMIT: u64 = 1024;
+const MAX_BODY_LIMIT: u32 = 1 << 24;
+/// Seeds the link loss, reordering and duplication draws (ASCII
+/// "warpnet!").
+const SEED_WARPNET_XOR: u64 = 0x7761_7270_6e65_7421;
+/// Stream event queue: per allowed stream, plus slack.
+const STREAM_EVENTS_PER_STREAM: usize = 4;
+const STREAM_EVENT_SLACK: usize = 64;
+/// The initial RTT estimate, in steps (one step is the one-way delay).
+const INITIAL_RTT_STEPS: u64 = 4;
+/// UMEM frames of each endpoint's software NIC.
+const UMEM_FRAMES: u32 = 256;
+/// Receive passes per drive before the NICs and timers run.
+const MAX_RX_POLLS_PER_DRIVE: u32 = 4096;
+/// Stream read buffer.
+const SCRATCH_LEN: usize = 64 * 1024;
+/// Filler of the server connection IDs after the link and sequence bytes.
+const CID_FILL: u8 = 0x53;
+/// RFC 9000 §2.1 stream IDs: the first client- and server-initiated
+/// unidirectional stream, and the step between streams of one type.
+const CLIENT_UNI_BASE: u64 = 2;
+const SERVER_UNI_BASE: u64 = 3;
+const STREAM_ID_STRIDE: u64 = 4;
 
 /// One host's identity: the DNS name its certificate is valid for, the
 /// certificate chain (end entity first) and the private key.
@@ -359,7 +401,7 @@ struct LinkCids {
 impl CidSource for LinkCids {
     fn next_cid(&mut self, out: &mut [u8]) {
         self.next = self.next.wrapping_add(1);
-        out.fill(0x53);
+        out.fill(CID_FILL);
         if let [a, b, ..] = out {
             *a = self.link;
             *b = self.next;
@@ -484,7 +526,7 @@ fn carry(
     let [e0, e1] = eps;
     let mut eps = [e0, e1];
     let chance =
-        |rng: &mut SplitMix, ppm: u32| ppm > 0 && rng.next_u64() % 1_000_000 < u64::from(ppm);
+        |rng: &mut SplitMix, ppm: u32| ppm > 0 && rng.next_u64() % u64::from(PPM) < u64::from(ppm);
     for dir in 0..2 {
         let fresh: Vec<Vec<u8>> = eps[dir].tap_mut().out.drain(..).collect();
         let old = std::mem::take(&mut held[dir]);
@@ -520,7 +562,7 @@ fn carry(
 /// Run both endpoints' receive paths, NICs and timers.
 fn drive(eps: [&mut Ep; 2], now: u64) -> Result<(), WarpError> {
     let [a, b] = eps;
-    for _ in 0..4096 {
+    for _ in 0..MAX_RX_POLLS_PER_DRIVE {
         let x = a.poll_and_step_quic_rx_one(now)?;
         let y = b.poll_and_step_quic_rx_one(now)?;
         if x == RxOutcome::Idle && y == RxOutcome::Idle {
@@ -535,10 +577,10 @@ fn drive(eps: [&mut Ep; 2], now: u64) -> Result<(), WarpError> {
 }
 
 fn validate(cfg: &WarpNetConfig) -> Result<(), WarpNetError> {
-    if !(2..=16).contains(&cfg.nodes) {
+    if !(MIN_HOSTS..=MAX_HOSTS).contains(&cfg.nodes) {
         return Err(WarpNetError::Config("nodes must be in 2..=16"));
     }
-    if cfg.loss_ppm >= 1_000_000 || cfg.reorder_ppm > 1_000_000 || cfg.duplicate_ppm > 1_000_000 {
+    if cfg.loss_ppm >= PPM || cfg.reorder_ppm > PPM || cfg.duplicate_ppm > PPM {
         return Err(WarpNetError::Config(
             "probabilities must be below one million",
         ));
@@ -548,10 +590,10 @@ fn validate(cfg: &WarpNetConfig) -> Result<(), WarpNetError> {
             "step_ns and max_wait_steps must be positive",
         ));
     }
-    if !(1..=1024).contains(&cfg.max_streams_uni) {
+    if !(1..=MAX_STREAMS_UNI_LIMIT).contains(&cfg.max_streams_uni) {
         return Err(WarpNetError::Config("max_streams_uni must be in 1..=1024"));
     }
-    if cfg.max_body == 0 || cfg.max_body > 1 << 24 {
+    if cfg.max_body == 0 || cfg.max_body > MAX_BODY_LIMIT {
         return Err(WarpNetError::Config("max_body must be in 1..=16 MiB"));
     }
     Ok(())
@@ -569,12 +611,13 @@ fn build_core(cfg: WarpNetConfig, tls: WarpTls) -> Result<Core, WarpNetError> {
     let streams = StreamConfig {
         max_streams_bidi: 0,
         max_streams_uni: cfg.max_streams_uni,
-        event_capacity: 4 * cfg.max_streams_uni as usize + 64,
+        event_capacity: STREAM_EVENTS_PER_STREAM * cfg.max_streams_uni as usize
+            + STREAM_EVENT_SLACK,
         ..StreamConfig::default()
     };
     let base = EndpointConfig {
         streams,
-        initial_rtt_ns: 4 * cfg.step_ns,
+        initial_rtt_ns: INITIAL_RTT_STEPS * cfg.step_ns,
         max_connections: 4,
         // Virtual time races ahead while a blocked receiver steps the
         // network; idleness is not a failure in this simulation.
@@ -582,7 +625,7 @@ fn build_core(cfg: WarpNetConfig, tls: WarpTls) -> Result<Core, WarpNetError> {
         ..EndpointConfig::default()
     };
     let warp = |e: WarpError| WarpNetError::Warp(e.to_string());
-    let mut rng = SplitMix(cfg.seed ^ 0x7761_7270_6e65_7421);
+    let mut rng = SplitMix(cfg.seed ^ SEED_WARPNET_XOR);
     let mut stats = WarpNetStats::default();
     let mut links = Vec::new();
     let mut index = BTreeMap::new();
@@ -591,7 +634,7 @@ fn build_core(cfg: WarpNetConfig, tls: WarpTls) -> Result<Core, WarpNetError> {
         for b in a + 1..cfg.nodes {
             let li = links.len();
             let mk = |role: Role| -> Result<Ep, WarpNetError> {
-                let xsk = SoftNic::xsk(UmemConfig::with_frames(256), SoftNicMode::Scripted)
+                let xsk = SoftNic::xsk(UmemConfig::with_frames(UMEM_FRAMES), SoftNicMode::Scripted)
                     .map_err(|e| WarpNetError::Warp(format!("{e:?}")))?;
                 WarpEndpoint::new(
                     EndpointConfig { role, ..base },
@@ -692,7 +735,10 @@ fn build_core(cfg: WarpNetConfig, tls: WarpTls) -> Result<Core, WarpNetError> {
             };
             // Uni stream IDs: client-initiated 2 + 4i, server 3 + 4i.
             links.push(Link {
-                sides: [side(a, b, client, c_conn, 3), side(b, a, server, s_conn, 2)],
+                sides: [
+                    side(a, b, client, c_conn, SERVER_UNI_BASE),
+                    side(b, a, server, s_conn, CLIENT_UNI_BASE),
+                ],
                 handshake_steps: steps,
                 held,
                 blocked: [false; 2],
@@ -709,7 +755,7 @@ fn build_core(cfg: WarpNetConfig, tls: WarpTls) -> Result<Core, WarpNetError> {
         index,
         mail: Mail::default(),
         stats,
-        scratch: vec![0; 64 * 1024],
+        scratch: vec![0; SCRATCH_LEN],
     })
 }
 
@@ -1034,22 +1080,22 @@ fn parse_record(b: &[u8], key: DirKey, max_body: u32) -> Result<Option<(Record, 
         return Ok(None);
     };
     match tag {
-        TAG_ABANDON => Ok(Some((Record::Abandon, 1))),
+        TAG_ABANDON => Ok(Some((Record::Abandon, TAG_LEN))),
         TAG_FRAME => {
-            let mut at = 1;
+            let mut at = TAG_LEN;
             let need = |at: usize, n: usize| b.len() >= at + n;
-            if !need(at, 8) {
+            if !need(at, SEQ_LEN) {
                 return Ok(None);
             }
-            let seq = u64::from_be_bytes(b[at..at + 8].try_into().map_err(|_| ())?);
-            at += 8;
+            let seq = u64::from_be_bytes(b[at..at + SEQ_LEN].try_into().map_err(|_| ())?);
+            at += SEQ_LEN;
             let mut names = [String::new(), String::new()];
             for name in names.iter_mut() {
-                if !need(at, 1) {
+                if !need(at, NAME_LEN_PREFIX) {
                     return Ok(None);
                 }
                 let n = usize::from(b[at]);
-                at += 1;
+                at += NAME_LEN_PREFIX;
                 if n > MAX_NAME_LEN {
                     return Err(());
                 }
@@ -1061,11 +1107,11 @@ fn parse_record(b: &[u8], key: DirKey, max_body: u32) -> Result<Option<(Record, 
                     .to_owned();
                 at += n;
             }
-            if !need(at, 4) {
+            if !need(at, BODY_LEN_PREFIX) {
                 return Ok(None);
             }
-            let len = u32::from_be_bytes(b[at..at + 4].try_into().map_err(|_| ())?);
-            at += 4;
+            let len = u32::from_be_bytes(b[at..at + BODY_LEN_PREFIX].try_into().map_err(|_| ())?);
+            at += BODY_LEN_PREFIX;
             if len > max_body {
                 return Err(());
             }
@@ -1096,18 +1142,22 @@ fn parse_record(b: &[u8], key: DirKey, max_body: u32) -> Result<Option<(Record, 
 fn parse_header(b: &[u8]) -> Result<Option<DirKey>, ()> {
     if b.len() < STREAM_HEADER_LEN {
         // A prefix that already disagrees with the magic is malformed.
-        let n = b.len().min(4);
+        let n = b.len().min(STREAM_MAGIC_LEN);
         if b[..n] != STREAM_MAGIC[..n] {
             return Err(());
         }
         return Ok(None);
     }
-    if b[..4] != STREAM_MAGIC {
+    if b[..STREAM_MAGIC_LEN] != STREAM_MAGIC {
         return Err(());
     }
-    let ch = u64::from_be_bytes(b[4..12].try_into().map_err(|_| ())?);
-    let from = u16::from_be_bytes([b[12], b[13]]);
-    let to = u16::from_be_bytes([b[14], b[15]]);
+    let ch = u64::from_be_bytes(
+        b[HEADER_CHANNEL_AT..HEADER_FROM_AT]
+            .try_into()
+            .map_err(|_| ())?,
+    );
+    let from = u16::from_be_bytes([b[HEADER_FROM_AT], b[HEADER_FROM_AT + 1]]);
+    let to = u16::from_be_bytes([b[HEADER_TO_AT], b[HEADER_TO_AT + 1]]);
     if from == to {
         return Err(());
     }
@@ -1282,7 +1332,7 @@ impl Core {
             for side in link.sides.iter_mut() {
                 // Discover peer-opened streams in ID order.
                 loop {
-                    let id = side.peer_uni_base + 4 * side.next_remote_uni;
+                    let id = side.peer_uni_base + STREAM_ID_STRIDE * side.next_remote_uni;
                     let known = side
                         .ep
                         .connection(side.conn)

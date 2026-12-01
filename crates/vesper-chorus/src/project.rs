@@ -27,6 +27,10 @@
 use crate::chor::{Choreography, RoleId};
 use std::fmt;
 
+/// Defensive cap on the `rec` binders [`LocalType::unfold`] unfolds
+/// (`MAX_UNFOLD`, `vesper/src/local.ves`).
+const MAX_UNFOLD: usize = 64;
+
 /// One labelled branch of a local `Select`/`Offer`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LBranch {
@@ -277,7 +281,7 @@ impl LocalType {
     /// cap returns the type unchanged if it is exceeded.
     pub fn unfold(&self) -> LocalType {
         let mut t = self.clone();
-        for _ in 0..64 {
+        for _ in 0..MAX_UNFOLD {
             match t {
                 LocalType::Rec { ref var, ref body } => {
                     let next = body.subst(var, &t);

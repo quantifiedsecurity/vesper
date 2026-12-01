@@ -147,8 +147,13 @@ static NEXT_FABRIC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 pub const MAX_REGIONS: u32 = 1 << 15;
 
+/// An rkey holds the region slot above `RKEY_SLOT_SHIFT` and the low bits
+/// of the region generation below it.
+const RKEY_SLOT_SHIFT: u32 = 16;
+const RKEY_GENERATION_MASK: u32 = (1 << RKEY_SLOT_SHIFT) - 1;
+
 fn rkey(slot: u32, generation: u32) -> u32 {
-    (slot << 16) | (generation & 0xffff)
+    (slot << RKEY_SLOT_SHIFT) | (generation & RKEY_GENERATION_MASK)
 }
 
 /// Shared handle to the simulated fabric.
@@ -473,13 +478,13 @@ impl RdmaFabric {
     }
 
     fn place(g: &mut Fabric, wr: &PendingWr, data: &[u8]) -> WcStatus {
-        let slot = wr.remote.rkey >> 16;
-        let generation = wr.remote.rkey & 0xffff;
+        let slot = wr.remote.rkey >> RKEY_SLOT_SHIFT;
+        let generation = wr.remote.rkey & RKEY_GENERATION_MASK;
         let nic = &mut g.nics[wr.remote.node as usize];
         let Some(r) = nic.regions.get_mut(&slot) else {
             return WcStatus::RemoteInvalidKey;
         };
-        if r.generation & 0xffff != generation {
+        if r.generation & RKEY_GENERATION_MASK != generation {
             return WcStatus::RemoteInvalidKey;
         }
         if !r.access.remote_write {
@@ -568,7 +573,8 @@ impl RdmaFabric {
             .nics
             .get(grant.node as usize)?
             .regions
-            .get(&(grant.rkey >> 16))?;
-        (r.generation & 0xffff == grant.rkey & 0xffff).then(|| r.buf.clone())
+            .get(&(grant.rkey >> RKEY_SLOT_SHIFT))?;
+        (r.generation & RKEY_GENERATION_MASK == grant.rkey & RKEY_GENERATION_MASK)
+            .then(|| r.buf.clone())
     }
 }

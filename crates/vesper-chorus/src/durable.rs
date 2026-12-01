@@ -43,30 +43,73 @@ use std::path::{Path, PathBuf};
 const META: &str = "meta";
 const SNAPSHOT: &str = "snapshot";
 const LOG: &str = "log";
-const MAGIC_META: [u8; 4] = *b"VRM1";
-const MAGIC_SNAP: [u8; 4] = *b"VRS1";
-const MAGIC_LOG: [u8; 4] = *b"VRL1";
+/// Suffix of the file an atomic replacement writes before its rename.
+const TMP_SUFFIX: &str = ".tmp";
+/// Every file starts with a four-byte magic.
+const MAGIC_LEN: usize = 4;
+const MAGIC_META: [u8; MAGIC_LEN] = *b"VRM1";
+const MAGIC_SNAP: [u8; MAGIC_LEN] = *b"VRS1";
+const MAGIC_LOG: [u8; MAGIC_LEN] = *b"VRL1";
+/// A big-endian `u64` field.
+const U64_LEN: usize = size_of::<u64>();
+/// A big-endian CRC-32C field.
+const CRC_LEN: usize = size_of::<u32>();
+/// Meta: magic, term (u64), vote (u64, [`NO_VOTE`] for none), CRC-32C of
+/// the rest.
+const META_TERM_AT: usize = MAGIC_LEN;
+const META_VOTE_AT: usize = META_TERM_AT + U64_LEN;
+const META_CRC_AT: usize = META_VOTE_AT + U64_LEN;
+const META_LEN: usize = META_CRC_AT + CRC_LEN;
+/// The meta vote of a server that has not voted this term.
+const NO_VOTE: u64 = u64::MAX;
+/// Snapshot: magic, index (u64), term (u64), the image's `(term, cmd)`
+/// entries (u64 each), CRC-32C of the rest.
+const SNAP_INDEX_AT: usize = MAGIC_LEN;
+const SNAP_TERM_AT: usize = SNAP_INDEX_AT + U64_LEN;
+const SNAP_IMAGE_AT: usize = SNAP_TERM_AT + U64_LEN;
+const SNAP_ENTRY_LEN: usize = 2 * U64_LEN;
+/// Offset of `cmd` in a snapshot image entry.
+const SNAP_ENTRY_CMD_AT: usize = U64_LEN;
+/// A snapshot with an empty image.
+const SNAP_MIN_LEN: usize = SNAP_IMAGE_AT + CRC_LEN;
 /// Log header: magic, base index (u64), CRC-32C of both.
 const LOG_HEADER_LEN: usize = 16;
+const LOG_BASE_AT: usize = MAGIC_LEN;
+const LOG_CRC_AT: usize = LOG_BASE_AT + U64_LEN;
 /// Record: payload length (u32), CRC-32C of the payload (u32), payload.
 const RECORD_HEAD: usize = 8;
+/// Offset of the CRC-32C in a record head.
+const RECORD_CRC_AT: usize = size_of::<u32>();
 /// Payload: index, term, command (u64 each).
 const ENTRY_PAYLOAD: usize = 24;
+/// Offsets of the term and the command in a record payload (the index
+/// comes first).
+const PAYLOAD_TERM_AT: usize = U64_LEN;
+const PAYLOAD_CMD_AT: usize = PAYLOAD_TERM_AT + U64_LEN;
+/// A whole record (records have a fixed size).
+const RECORD_LEN: usize = RECORD_HEAD + ENTRY_PAYLOAD;
+/// The [`StorageError::Corrupt`] reason of a log header torn while the
+/// file was being created; recovery treats it as an empty log.
+const SHORT_HEADER: &str = "short header";
 /// Largest snapshot image accepted on recovery, in entries.
 pub const MAX_SNAPSHOT_ENTRIES: u64 = 1 << 24;
 
 // ---------------------------------------------------------------- CRC-32C
 
-const fn crc_table() -> [u32; 256] {
-    // Castagnoli polynomial, reflected.
-    let mut t = [0u32; 256];
+/// The Castagnoli polynomial, reflected.
+const CRC32C_POLY: u32 = 0x82f6_3b78;
+/// One table entry per byte value.
+const CRC_TABLE_LEN: usize = 1 << u8::BITS;
+
+const fn crc_table() -> [u32; CRC_TABLE_LEN] {
+    let mut t = [0u32; CRC_TABLE_LEN];
     let mut i = 0;
-    while i < 256 {
+    while i < CRC_TABLE_LEN {
         let mut c = i as u32;
         let mut k = 0;
-        while k < 8 {
+        while k < u8::BITS {
             c = if c & 1 != 0 {
-                0x82f6_3b78 ^ (c >> 1)
+                CRC32C_POLY ^ (c >> 1)
             } else {
                 c >> 1
             };
@@ -78,14 +121,14 @@ const fn crc_table() -> [u32; 256] {
     t
 }
 
-static CRC_TABLE: [u32; 256] = crc_table();
+static CRC_TABLE: [u32; CRC_TABLE_LEN] = crc_table();
 
 /// CRC-32C (Castagnoli) of `b`. An integrity check against torn writes,
 /// not an authenticator.
 pub fn crc32c(b: &[u8]) -> u32 {
     let mut c = !0u32;
     for &x in b {
-        c = CRC_TABLE[((c ^ u32::from(x)) & 0xff) as usize] ^ (c >> 8);
+        c = CRC_TABLE[((c ^ u32::from(x)) & u32::from(u8::MAX)) as usize] ^ (c >> u8::BITS);
     }
     !c
 }
@@ -219,6 +262,14 @@ pub struct SimDiskStats {
     pub lost_dir_ops: u64,
 }
 
+/// Seeds a [`SimDisk`]'s crash draws (ASCII "diskcras").
+const SEED_SIM_DISK_XOR: u64 = 0x6469_736b_6372_6173;
+/// Even odds, per mille: whether an unsynced truncation survives a crash,
+/// and whether a lost append leaves garbage behind.
+const COIN_FLIP_PER_MILLE: u32 = 500;
+/// Most garbage bytes a torn write leaves after a crash.
+const MAX_TORN_GARBAGE: u64 = 15;
+
 /// An in-memory file system that loses unsynced data on [`SimDisk::crash`].
 #[derive(Clone, Debug)]
 pub struct SimDisk {
@@ -243,7 +294,7 @@ impl SimDisk {
             dir_cur: BTreeMap::new(),
             pending: Vec::new(),
             next_id: 0,
-            rng: SplitMix(seed ^ 0x6469_736b_6372_6173),
+            rng: SplitMix(seed ^ SEED_SIM_DISK_XOR),
             budget: None,
             stats: SimDiskStats::default(),
         }
@@ -310,7 +361,7 @@ impl SimDisk {
             let mut base = f.synced.clone();
             let mut from = base.len();
             if let Some(cut) = f.cut
-                && rng.chance(500)
+                && rng.chance(COIN_FLIP_PER_MILLE)
             {
                 base.truncate(cut);
                 from = cut;
@@ -322,8 +373,8 @@ impl SimDisk {
                 let k = rng.range(0, extra.len() as u64) as usize;
                 out.extend_from_slice(&extra[..k]);
                 stats.lost_bytes += (extra.len() - k) as u64;
-                if k < extra.len() && rng.chance(500) {
-                    let g = rng.range(1, 15) as usize;
+                if k < extra.len() && rng.chance(COIN_FLIP_PER_MILLE) {
+                    let g = rng.range(1, MAX_TORN_GARBAGE) as usize;
                     for _ in 0..g {
                         out.push(rng.next_u64() as u8);
                     }
@@ -538,7 +589,7 @@ pub struct DurableLog<D: Disk> {
 }
 
 fn be(b: &[u8], at: usize) -> u64 {
-    u64::from_be_bytes(b[at..at + 8].try_into().expect("8 bytes"))
+    u64::from_be_bytes(b[at..at + U64_LEN].try_into().expect("8 bytes"))
 }
 
 fn corrupt(file: &'static str, reason: impl Into<String>) -> StorageError {
@@ -548,27 +599,34 @@ fn corrupt(file: &'static str, reason: impl Into<String>) -> StorageError {
     }
 }
 
+/// The file an atomic replacement of `name` writes before its rename.
+fn tmp_name(name: &str) -> String {
+    format!("{name}{TMP_SUFFIX}")
+}
+
 fn encode_meta(term: u64, vote: Option<u32>) -> Vec<u8> {
     let mut b = MAGIC_META.to_vec();
     b.extend(term.to_be_bytes());
-    b.extend(vote.map_or(u64::MAX, u64::from).to_be_bytes());
+    b.extend(vote.map_or(NO_VOTE, u64::from).to_be_bytes());
     let c = crc32c(&b);
     b.extend(c.to_be_bytes());
     b
 }
 
 fn decode_meta(b: &[u8]) -> Result<(u64, Option<u32>), StorageError> {
-    if b.len() != 24 || b[..4] != MAGIC_META {
+    if b.len() != META_LEN || b[..MAGIC_LEN] != MAGIC_META {
         return Err(corrupt(META, "bad length or magic"));
     }
-    if crc32c(&b[..20]) != u32::from_be_bytes(b[20..24].try_into().expect("4")) {
+    if crc32c(&b[..META_CRC_AT])
+        != u32::from_be_bytes(b[META_CRC_AT..META_LEN].try_into().expect("4"))
+    {
         return Err(corrupt(META, "checksum mismatch"));
     }
-    let vote = match be(b, 12) {
-        u64::MAX => None,
+    let vote = match be(b, META_VOTE_AT) {
+        NO_VOTE => None,
         v => Some(u32::try_from(v).map_err(|_| corrupt(META, "vote out of range"))?),
     };
-    Ok((be(b, 4), vote))
+    Ok((be(b, META_TERM_AT), vote))
 }
 
 fn encode_snapshot(index: u64, term: u64, image: &[Entry]) -> Vec<u8> {
@@ -585,22 +643,25 @@ fn encode_snapshot(index: u64, term: u64, image: &[Entry]) -> Vec<u8> {
 }
 
 fn decode_snapshot(b: &[u8]) -> Result<(u64, u64, Vec<Entry>), StorageError> {
-    if b.len() < 24 || b[..4] != MAGIC_SNAP || !(b.len() - 24).is_multiple_of(16) {
+    if b.len() < SNAP_MIN_LEN
+        || b[..MAGIC_LEN] != MAGIC_SNAP
+        || !(b.len() - SNAP_MIN_LEN).is_multiple_of(SNAP_ENTRY_LEN)
+    {
         return Err(corrupt(SNAPSHOT, "bad length or magic"));
     }
-    let body = b.len() - 4;
+    let body = b.len() - CRC_LEN;
     if crc32c(&b[..body]) != u32::from_be_bytes(b[body..].try_into().expect("4")) {
         return Err(corrupt(SNAPSHOT, "checksum mismatch"));
     }
-    let (index, term) = (be(b, 4), be(b, 12));
-    let n = ((body - 20) / 16) as u64;
+    let (index, term) = (be(b, SNAP_INDEX_AT), be(b, SNAP_TERM_AT));
+    let n = ((body - SNAP_IMAGE_AT) / SNAP_ENTRY_LEN) as u64;
     if n != index || n > MAX_SNAPSHOT_ENTRIES {
         return Err(corrupt(SNAPSHOT, "image length differs from its index"));
     }
     let image: Vec<Entry> = (0..n as usize)
         .map(|i| Entry {
-            term: be(b, 20 + 16 * i),
-            cmd: be(b, 28 + 16 * i),
+            term: be(b, SNAP_IMAGE_AT + SNAP_ENTRY_LEN * i),
+            cmd: be(b, SNAP_IMAGE_AT + SNAP_ENTRY_LEN * i + SNAP_ENTRY_CMD_AT),
         })
         .collect();
     if image.last().map_or(0, |e| e.term) != term {
@@ -622,9 +683,9 @@ fn log_header(base: u64) -> Vec<u8> {
 
 fn encode_record(index: u64, e: &Entry, out: &mut Vec<u8>) {
     let mut p = [0u8; ENTRY_PAYLOAD];
-    p[..8].copy_from_slice(&index.to_be_bytes());
-    p[8..16].copy_from_slice(&e.term.to_be_bytes());
-    p[16..].copy_from_slice(&e.cmd.to_be_bytes());
+    p[..PAYLOAD_TERM_AT].copy_from_slice(&index.to_be_bytes());
+    p[PAYLOAD_TERM_AT..PAYLOAD_CMD_AT].copy_from_slice(&e.term.to_be_bytes());
+    p[PAYLOAD_CMD_AT..].copy_from_slice(&e.cmd.to_be_bytes());
     out.extend((ENTRY_PAYLOAD as u32).to_be_bytes());
     out.extend(crc32c(&p).to_be_bytes());
     out.extend(p);
@@ -633,8 +694,8 @@ fn encode_record(index: u64, e: &Entry, out: &mut Vec<u8>) {
 /// The payload of a well-formed record at `at`, if there is one.
 fn record_at(b: &[u8], at: usize) -> Option<&[u8]> {
     let head = b.get(at..at + RECORD_HEAD)?;
-    let len = u32::from_be_bytes(head[..4].try_into().ok()?) as usize;
-    let crc = u32::from_be_bytes(head[4..].try_into().ok()?);
+    let len = u32::from_be_bytes(head[..RECORD_CRC_AT].try_into().ok()?) as usize;
+    let crc = u32::from_be_bytes(head[RECORD_CRC_AT..].try_into().ok()?);
     if len != ENTRY_PAYLOAD {
         return None;
     }
@@ -649,14 +710,15 @@ type ParsedLog = (u64, Vec<(u64, Entry, u64)>, usize);
 fn parse_log(b: &[u8]) -> Result<ParsedLog, StorageError> {
     if b.len() < LOG_HEADER_LEN {
         // A header torn while the file was being created: an empty log.
-        return Err(corrupt(LOG, "short header"));
+        return Err(corrupt(LOG, SHORT_HEADER));
     }
-    if b[..4] != MAGIC_LOG
-        || crc32c(&b[..12]) != u32::from_be_bytes(b[12..16].try_into().expect("4"))
+    if b[..MAGIC_LEN] != MAGIC_LOG
+        || crc32c(&b[..LOG_CRC_AT])
+            != u32::from_be_bytes(b[LOG_CRC_AT..LOG_HEADER_LEN].try_into().expect("4"))
     {
         return Err(corrupt(LOG, "bad header"));
     }
-    let base = be(b, 4);
+    let base = be(b, LOG_BASE_AT);
     let mut at = LOG_HEADER_LEN;
     let mut out = Vec::new();
     loop {
@@ -668,13 +730,12 @@ fn parse_log(b: &[u8]) -> Result<ParsedLog, StorageError> {
             // boundary) means synced data would be lost, so it is an error.
             // A torn write leaves at most a partial record and under 16
             // garbage bytes, which never form a whole valid record.
-            const REC: usize = RECORD_HEAD + ENTRY_PAYLOAD;
-            let mut next = at + REC;
-            while next + REC <= b.len() {
+            let mut next = at + RECORD_LEN;
+            while next + RECORD_LEN <= b.len() {
                 if record_at(b, next).is_some_and(|q| be(q, 0) > expect) {
                     return Err(corrupt(LOG, format!("damaged record for index {expect}")));
                 }
-                next += REC;
+                next += RECORD_LEN;
             }
             break;
         };
@@ -690,8 +751,8 @@ fn parse_log(b: &[u8]) -> Result<ParsedLog, StorageError> {
         out.push((
             index,
             Entry {
-                term: be(p, 8),
-                cmd: be(p, 16),
+                term: be(p, PAYLOAD_TERM_AT),
+                cmd: be(p, PAYLOAD_CMD_AT),
             },
             at as u64,
         ));
@@ -705,9 +766,9 @@ impl<D: Disk> DurableLog<D> {
     pub fn open(mut disk: D) -> Result<(Self, Recovery), StorageError> {
         let mut rec = Recovery::default();
         // Leftovers of an interrupted atomic replacement.
-        disk.remove("meta.tmp")?;
-        disk.remove("snapshot.tmp")?;
-        disk.remove("log.tmp")?;
+        disk.remove(&tmp_name(META))?;
+        disk.remove(&tmp_name(SNAPSHOT))?;
+        disk.remove(&tmp_name(LOG))?;
         let meta = disk.read(META)?;
         let snap = disk.read(SNAPSHOT)?;
         let log = disk.read(LOG)?;
@@ -735,7 +796,7 @@ impl<D: Disk> DurableLog<D> {
             None => {}
             // A log whose header never reached the disk (a crash while the
             // first log was being created) holds nothing.
-            Some(Err(StorageError::Corrupt { reason, .. })) if reason == "short header" => {
+            Some(Err(StorageError::Corrupt { reason, .. })) if reason == SHORT_HEADER => {
                 rewrite = true;
             }
             Some(Err(e)) => return Err(e),
@@ -809,7 +870,7 @@ impl<D: Disk> DurableLog<D> {
     }
 
     fn replace(&mut self, name: &str, bytes: &[u8]) -> Result<(), StorageError> {
-        let tmp = format!("{name}.tmp");
+        let tmp = tmp_name(name);
         self.disk.remove(&tmp)?;
         self.disk.append(&tmp, bytes)?;
         self.disk.sync(&tmp)?;
@@ -860,7 +921,7 @@ impl<D: Disk> DurableLog<D> {
         if entries.is_empty() {
             return Ok(());
         }
-        let mut b = Vec::with_capacity(entries.len() * (RECORD_HEAD + ENTRY_PAYLOAD));
+        let mut b = Vec::with_capacity(entries.len() * RECORD_LEN);
         let mut index = self.state.last_index();
         for e in entries {
             index += 1;

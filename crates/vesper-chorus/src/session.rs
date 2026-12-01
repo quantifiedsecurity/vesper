@@ -193,6 +193,11 @@ macro_rules! u64_message {
     };
 }
 
+/// Longest string body, in bytes, that [`crate::string_message!`]
+/// decodes. Public only so that the exported macro can name it.
+#[doc(hidden)]
+pub const MAX_STRING_MESSAGE_LEN: usize = 4096;
+
 /// Declare a message carrying a UTF-8 string of at most 4096 bytes.
 #[macro_export]
 macro_rules! string_message {
@@ -206,7 +211,7 @@ macro_rules! string_message {
                 out.extend_from_slice(self.0.as_bytes());
             }
             fn decode(bytes: &[u8]) -> Result<Self, String> {
-                if bytes.len() > 4096 {
+                if bytes.len() > $crate::session::MAX_STRING_MESSAGE_LEN {
                     return Err(format!("{} bytes exceeds 4096", bytes.len()));
                 }
                 String::from_utf8(bytes.to_vec())
@@ -653,6 +658,46 @@ impl LeakAuditor {
 
 // ---------------------------------------------------------------- monitor
 
+// The status words of the Vesper monitor and endpoint, mirroring the enums
+// of `vesper/src/session.ves`. Only the codes compared here are listed;
+// each `match` ends in the remaining code as its fallback arm.
+
+/// `Mon.status` and bind results (`MonStatus`); the fallback is
+/// `TypestateMismatch`.
+mod mon_status {
+    pub(super) const OK: u64 = 0;
+    pub(super) const UNKNOWN_ROLE: u64 = 1;
+    pub(super) const PROJECTION_ERROR: u64 = 2;
+}
+
+/// A monitor step that matched the local type (`StepErr::Ok`).
+const STEP_OK: u64 = 0;
+
+/// Endpoint send check results (`EpSendStatus`); the fallback is
+/// `NetClosed`.
+mod ep_send_status {
+    pub(super) const OK: u64 = 0;
+    pub(super) const UNKNOWN_ROLE: u64 = 1;
+    pub(super) const PROTOCOL_VIOLATION: u64 = 2;
+}
+
+/// Endpoint pre-receive check results (`EpPreRecvStatus`); the fallback is
+/// `NeedTransport`.
+mod ep_pre_recv_status {
+    pub(super) const HIT: u64 = 1;
+    pub(super) const UNKNOWN_ROLE: u64 = 2;
+    pub(super) const PROTOCOL_VIOLATION: u64 = 3;
+}
+
+/// Endpoint on-frame results (`EpFrameStatus`); the fallback is
+/// `ProtocolViolation`.
+mod ep_frame_status {
+    pub(super) const ACCEPTED_NOW: u64 = 0;
+    pub(super) const BUFFERED: u64 = 1;
+    pub(super) const DUPLICATE: u64 = 2;
+    pub(super) const MISROUTED: u64 = 3;
+}
+
 /// Dynamic checker for one role's projected local type.
 pub struct Monitor {
     role: String,
@@ -684,8 +729,8 @@ impl Monitor {
         let (w, t) = port::encode_chor(chor);
         let mon = binding::p2_mon_new(&w, &t, role);
         match mon.as_ref().status() {
-            0 => Ok(Self::from_mon(role.to_owned(), mon)),
-            1 => Err(ChorusError::UnknownRole(role.to_owned())),
+            mon_status::OK => Ok(Self::from_mon(role.to_owned(), mon)),
+            mon_status::UNKNOWN_ROLE => Err(ChorusError::UnknownRole(role.to_owned())),
             _ => Err(ChorusError::Projection(port::mon_projection_error(
                 &mon.as_ref(),
             ))),
@@ -714,7 +759,7 @@ impl Monitor {
 
     pub fn role_id(&self, name: &str) -> Option<RoleId> {
         let r = binding::p2_mon_role_id(&self.mon, name);
-        (r != u64::MAX).then_some(RoleId(r as u16))
+        (r != port::NONE).then_some(RoleId(r as u16))
     }
 
     fn expected(&self) -> String {
@@ -741,7 +786,7 @@ impl Monitor {
     }
 
     pub fn on_send(&mut self, peer: RoleId, label: &str, payload: &str) -> Result<(), ChorusError> {
-        if binding::p2_mon_on_send(&mut self.mon, u64::from(peer.0), label, payload) == 0 {
+        if binding::p2_mon_on_send(&mut self.mon, u64::from(peer.0), label, payload) == STEP_OK {
             self.cached_current.take();
             Ok(())
         } else {
@@ -750,7 +795,7 @@ impl Monitor {
     }
 
     pub fn on_recv(&mut self, peer: RoleId, label: &str, payload: &str) -> Result<(), ChorusError> {
-        if binding::p2_mon_on_recv(&mut self.mon, u64::from(peer.0), label, payload) == 0 {
+        if binding::p2_mon_on_recv(&mut self.mon, u64::from(peer.0), label, payload) == STEP_OK {
             self.cached_current.take();
             Ok(())
         } else {
@@ -759,7 +804,7 @@ impl Monitor {
     }
 
     pub fn on_action(&mut self, name: &str) -> Result<(), ChorusError> {
-        if binding::p2_mon_on_action(&mut self.mon, name) == 0 {
+        if binding::p2_mon_on_action(&mut self.mon, name) == STEP_OK {
             self.cached_current.take();
             Ok(())
         } else {
@@ -770,7 +815,7 @@ impl Monitor {
     /// The role this monitor is waiting to receive from, if any.
     pub fn awaiting(&self) -> Option<RoleId> {
         let r = binding::p2_mon_awaiting(&self.mon);
-        (r != u64::MAX).then_some(RoleId(r as u16))
+        (r != port::NONE).then_some(RoleId(r as u16))
     }
 }
 
@@ -1038,7 +1083,7 @@ impl Endpoint {
     fn send<M: Message>(&mut self, to: &str, msg: &M) -> Result<(), ChorusError> {
         let out = binding::p2_mon_ep_send(&mut self.monitor.mon, to, M::LABEL, M::PAYLOAD);
         match out.status {
-            0 => {
+            ep_send_status::OK => {
                 self.monitor.cached_current.take();
                 let mut body = Vec::new();
                 msg.encode(&mut body);
@@ -1053,8 +1098,8 @@ impl Endpoint {
                 };
                 self.transport.send(frame).map_err(ChorusError::Net)
             }
-            1 => Err(ChorusError::UnknownRole(to.to_owned())),
-            2 => Err(self.monitor.last_violation()),
+            ep_send_status::UNKNOWN_ROLE => Err(ChorusError::UnknownRole(to.to_owned())),
+            ep_send_status::PROTOCOL_VIOLATION => Err(self.monitor.last_violation()),
             _ => Err(ChorusError::Net(NetFail::Closed)),
         }
     }
@@ -1063,13 +1108,15 @@ impl Endpoint {
     fn recv_checked(&mut self, from: &str, blocking: bool) -> Result<Option<Frame>, ChorusError> {
         let pre = binding::p2_mon_ep_pre_recv(&mut self.monitor.mon, from);
         match pre.status {
-            1 => {
+            ep_pre_recv_status::HIT => {
                 self.monitor.cached_current.take();
                 let slot = pre.slot as usize;
                 return Ok(Some(self.frames[slot].take().expect("buffered frame")));
             }
-            2 => return Err(ChorusError::UnknownRole(from.to_owned())),
-            3 => return Err(self.monitor.last_violation()),
+            ep_pre_recv_status::UNKNOWN_ROLE => {
+                return Err(ChorusError::UnknownRole(from.to_owned()));
+            }
+            ep_pre_recv_status::PROTOCOL_VIOLATION => return Err(self.monitor.last_violation()),
             _ => {}
         }
         let exp_from = RoleId(pre.peer as u16);
@@ -1107,19 +1154,19 @@ impl Endpoint {
                 slot as u64,
             );
             match res {
-                0 => {
+                ep_frame_status::ACCEPTED_NOW => {
                     self.monitor.cached_current.take();
                     return Ok(Some(frame));
                 }
-                1 => {
+                ep_frame_status::BUFFERED => {
                     if slot == self.frames.len() {
                         self.frames.push(Some(frame));
                     } else {
                         self.frames[slot] = Some(frame);
                     }
                 }
-                2 => self.auditor.dup(),
-                3 => {
+                ep_frame_status::DUPLICATE => self.auditor.dup(),
+                ep_frame_status::MISROUTED => {
                     return Err(ChorusError::Misrouted {
                         channel: frame.channel,
                     });
@@ -1257,7 +1304,7 @@ impl<P: Protocol> Session<P, ()> {
         let (w, t) = port::encode_chor_with_local(chor, &rust);
         let mon = binding::p2_mon_bind(&w, &t, role);
         match mon.as_ref().status() {
-            0 => {
+            mon_status::OK => {
                 auditor.opened();
                 Ok(Session::wrap(Endpoint {
                     channel,
@@ -1268,10 +1315,10 @@ impl<P: Protocol> Session<P, ()> {
                     auditor: auditor.clone(),
                 }))
             }
-            1 => Err(ChorusError::UnknownRole(role.to_owned())),
-            2 => Err(ChorusError::Projection(port::mon_projection_error(
-                &mon.as_ref(),
-            ))),
+            mon_status::UNKNOWN_ROLE => Err(ChorusError::UnknownRole(role.to_owned())),
+            mon_status::PROJECTION_ERROR => Err(ChorusError::Projection(
+                port::mon_projection_error(&mon.as_ref()),
+            )),
             _ => {
                 let projected = port::mon_decode_local(&mon.as_ref());
                 Err(ChorusError::TypestateMismatch {

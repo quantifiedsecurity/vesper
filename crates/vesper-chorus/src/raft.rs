@@ -160,9 +160,14 @@ pub struct Entry {
 /// Upper bound on entries per AppendEntries batch accepted from the wire.
 pub const MAX_BATCH: u32 = 256;
 
+/// The `u32be` entry count that follows the header of an `AppendBatch`.
+const BATCH_COUNT_LEN: usize = size_of::<u32>();
+/// One `(term, cmd)` entry of an `AppendBatch`, two `u64be`.
+const ENTRY_WIRE_LEN: usize = 2 * size_of::<u64>();
+
 /// `AppendBatch`: header, `u32be` count, then `count` × (term, cmd) `u64be`.
 pub fn encode_batch(h: &RaftAppendWireHeader, entries: &[Entry]) -> Vec<u8> {
-    let mut o = vec![0u8; APPEND_HEADER_LEN + 4 + 16 * entries.len()];
+    let mut o = vec![0u8; APPEND_HEADER_LEN + BATCH_COUNT_LEN + ENTRY_WIRE_LEN * entries.len()];
     let raw: Vec<binding::repr::vesper__chorus__wire__RaftEntry> = entries
         .iter()
         .map(|e| binding::repr::vesper__chorus__wire__RaftEntry {
@@ -267,11 +272,18 @@ pub enum QuorumRule {
     HalfFloor,
 }
 
+/// The quorum rule words of the Vesper library (`QuorumKind`,
+/// `vesper/src/wire.ves`).
+mod quorum_kind {
+    pub(super) const MAJORITY: u64 = 0;
+    pub(super) const HALF_FLOOR: u64 = 1;
+}
+
 impl QuorumRule {
     pub fn size(self, n: u32) -> u32 {
         let rule = match self {
-            QuorumRule::Majority => 0,
-            QuorumRule::HalfFloor => 1,
+            QuorumRule::Majority => quorum_kind::MAJORITY,
+            QuorumRule::HalfFloor => quorum_kind::HALF_FLOOR,
         };
         binding::p2_quorum_size(rule, u64::from(n)) as u32
     }
@@ -478,7 +490,7 @@ pub fn log_matching_violation(x: &[Entry], y: &[Entry]) -> Option<usize> {
         })
         .collect();
     let idx = binding::p2_log_matching(&rx, &ry);
-    (idx != u64::MAX).then_some(idx as usize)
+    (idx != port::NONE).then_some(idx as usize)
 }
 
 // ---------------------------------------------------------------- nodes
@@ -562,6 +574,39 @@ enum Task {
     Chaos,
 }
 
+/// `raft_validate_cfg` results (`RaftInitErr`, `vesper/src/raft.ves`); the
+/// fallback is `TornNeedsDurable`.
+mod raft_init_err {
+    pub(super) const OK: u64 = 0;
+    pub(super) const BAD_NODES: u64 = 1;
+    pub(super) const INVERTED_RANGE: u64 = 2;
+    pub(super) const MAX_BATCH: u64 = 3;
+    pub(super) const SNAP_MAX_LOG: u64 = 4;
+    pub(super) const INITIAL_MEMBERS: u64 = 5;
+    pub(super) const MEMBERSHIP_MAX_NODES: u64 = 6;
+}
+
+/// The `code` of a cluster step (`RaftStepCode`, `vesper/src/raft.ves`);
+/// otherwise the task continues.
+mod raft_step_code {
+    pub(super) const FINISHED: u64 = 1;
+    pub(super) const NEED_PERSIST: u64 = 2;
+    pub(super) const NEED_CHAOS_RECOVER: u64 = 3;
+}
+
+/// The `err_kind` of `raft_finish_node_persist` (`vesper/src/raft.ves`):
+/// the persist succeeded, or the violation it is recorded as.
+mod persist_err {
+    pub(super) const NONE: u64 = 0;
+    pub(super) const RECOVERY_LOST_STATE: u64 = 1;
+    pub(super) const RECOVERY_INCONSISTENT: u64 = 2;
+}
+
+/// Seeds the torn-persist draws (ASCII "durable!").
+const SEED_DISK_XOR: u64 = 0x6475_7261_626c_6521;
+/// Server `i`'s simulated disk is seeded with `seed ^ (i << shift)`.
+const DISK_SEED_NODE_SHIFT: u32 = 40;
+
 /// Crash a server's disk (power loss) and recover its state.
 fn recover(dl: &mut Option<DurableLog<SimDisk>>, stats: &mut RaftStats) -> Option<PersistentState> {
     let mut disk = dl.take()?.into_disk();
@@ -581,14 +626,14 @@ fn persist(
     torn: bool,
     stats: &mut RaftStats,
 ) -> Result<Option<PersistentState>, u64> {
-    let log = dl.as_mut().ok_or(1u64)?;
+    let log = dl.as_mut().ok_or(persist_err::RECOVERY_LOST_STATE)?;
     let before = log.stats;
     let r = if torn {
         log.persist_unsynced(&target)
     } else {
         log.persist(&target)
     };
-    r.map_err(|_| 1u64)?;
+    r.map_err(|_| persist_err::RECOVERY_LOST_STATE)?;
     stats.persists += 1;
     stats.disk_syncs += log.stats.syncs - before.syncs;
     stats.disk_truncations += log.stats.truncations - before.truncations;
@@ -598,7 +643,7 @@ fn persist(
         return Ok(None);
     }
     stats.torn_crashes += 1;
-    let state = recover(dl, stats).ok_or(1u64)?;
+    let state = recover(dl, stats).ok_or(persist_err::RECOVERY_LOST_STATE)?;
     // Meta and snapshot replacements are synced as they are written; only
     // the log's unsynced appends and truncation can be lost. The log must
     // be the old one or a prefix of the new one that keeps every entry
@@ -612,7 +657,7 @@ fn persist(
         && state.snapshot_index == target.snapshot_index
         && state.snapshot_term == target.snapshot_term;
     if !(log_ok && meta_ok) {
-        return Err(2u64);
+        return Err(persist_err::RECOVERY_INCONSISTENT);
     }
     stats.torn_entries_lost += new.len().saturating_sub(got.len()) as u64;
     *synced = state.clone();
@@ -646,7 +691,7 @@ fn read_persistent(rc: &binding::vesper__chorus__raft__RaftCluster, i: u32) -> P
         .collect();
     PersistentState {
         term: p.term,
-        voted_for: (p.voted_for != u64::MAX).then_some(p.voted_for as u32),
+        voted_for: (p.voted_for != port::NONE).then_some(p.voted_for as u32),
         snapshot_index: p.snap_index,
         snapshot_term: p.snap_term,
         snapshot_image: full[..snap].to_vec(),
@@ -664,8 +709,8 @@ pub fn run_cluster(
     let vcfg = binding::repr::vesper__chorus__raft__RaftCfg {
         nodes: u64::from(cfg.nodes),
         quorum: match cfg.quorum {
-            QuorumRule::Majority => 0,
-            QuorumRule::HalfFloor => 1,
+            QuorumRule::Majority => quorum_kind::MAJORITY,
+            QuorumRule::HalfFloor => quorum_kind::HALF_FLOOR,
         },
         duration_ns: cfg.duration_ns,
         heartbeat_ns: cfg.heartbeat_ns,
@@ -692,17 +737,21 @@ pub fn run_cluster(
         reply_before_sync: vesper_port_abi::Word::new(cfg.reply_before_sync),
     };
     match binding::p2_raft_validate_cfg(&vcfg) {
-        0 => {}
-        1 => return Err(RaftRunError::Config("nodes must be in 1..=64")),
-        2 => return Err(RaftRunError::Config("inverted range")),
-        3 => return Err(RaftRunError::Config("max_batch exceeds the wire limit")),
-        4 => {
+        raft_init_err::OK => {}
+        raft_init_err::BAD_NODES => return Err(RaftRunError::Config("nodes must be in 1..=64")),
+        raft_init_err::INVERTED_RANGE => return Err(RaftRunError::Config("inverted range")),
+        raft_init_err::MAX_BATCH => {
+            return Err(RaftRunError::Config("max_batch exceeds the wire limit"));
+        }
+        raft_init_err::SNAP_MAX_LOG => {
             return Err(RaftRunError::Config(
                 "snapshots need max_log within the wire limit (the image is one batch)",
             ));
         }
-        5 => return Err(RaftRunError::Config("initial_members must be in 1..=nodes")),
-        6 => {
+        raft_init_err::INITIAL_MEMBERS => {
+            return Err(RaftRunError::Config("initial_members must be in 1..=nodes"));
+        }
+        raft_init_err::MEMBERSHIP_MAX_NODES => {
             return Err(RaftRunError::Config(
                 "membership change supports at most 63 nodes",
             ));
@@ -710,12 +759,12 @@ pub fn run_cluster(
         _ => return Err(RaftRunError::Config("torn crashes need durable storage")),
     }
     let n = cfg.nodes;
-    let mut disk_rng = SplitMix(seed ^ 0x6475_7261_626c_6521);
+    let mut disk_rng = SplitMix(seed ^ SEED_DISK_XOR);
     let mut disks: Vec<Option<DurableLog<SimDisk>>> = Vec::new();
     let mut synced: Vec<PersistentState> = Vec::new();
     if cfg.durable {
         for i in 0..n {
-            let disk = SimDisk::new(seed ^ (u64::from(i) << 40));
+            let disk = SimDisk::new(seed ^ (u64::from(i) << DISK_SEED_NODE_SHIFT));
             let (dl, _) = DurableLog::open(disk)
                 .map_err(|_| RaftRunError::Config("cannot format the simulated disk"))?;
             disks.push(Some(dl));
@@ -754,7 +803,7 @@ pub fn run_cluster(
                             .map_err(RaftRunError::Sim)?;
                     }
                 }
-                if out.code == 1 {
+                if out.code == raft_step_code::FINISHED {
                     sim.finish(token).map_err(tr)?;
                 } else if out.has_wake.get() {
                     let c = sim
@@ -769,7 +818,7 @@ pub fn run_cluster(
             }
             Task::Chaos => {
                 let mut out = binding::p2_raft_step_chaos(&mut rc, now);
-                while out.code == 3 {
+                while out.code == raft_step_code::NEED_CHAOS_RECOVER {
                     let iu = out.arg as usize;
                     let rec = recover(&mut disks[iu], &mut disk_stats);
                     let (ok, s) = match rec {
@@ -787,7 +836,7 @@ pub fn run_cluster(
                         now,
                         ok,
                         s.term,
-                        s.voted_for.map_or(u64::MAX, u64::from),
+                        s.voted_for.map_or(port::NONE, u64::from),
                         s.snapshot_index,
                         s.snapshot_term,
                         &log,
@@ -799,7 +848,7 @@ pub fn run_cluster(
                             .map_err(RaftRunError::Sim)?;
                     }
                 }
-                if out.code == 1 {
+                if out.code == raft_step_code::FINISHED {
                     sim.finish(token).map_err(tr)?;
                 } else {
                     sim.sleep(token, out.wake_delay).map_err(tr)?;
@@ -809,7 +858,7 @@ pub fn run_cluster(
             Task::Node(i) => {
                 let iu = i as usize;
                 let mut out = binding::p2_raft_step_node(&mut rc, u64::from(i), now);
-                if out.code == 2 {
+                if out.code == raft_step_code::NEED_PERSIST {
                     let target = read_persistent(&rc, i);
                     let torn = disk_rng.chance(cfg.torn_crash_per_mille);
                     out = match persist(
@@ -823,10 +872,10 @@ pub fn run_cluster(
                             &mut rc,
                             u64::from(i),
                             now,
-                            0,
+                            persist_err::NONE,
                             false,
                             0,
-                            u64::MAX,
+                            port::NONE,
                             0,
                             0,
                             &[],
@@ -837,10 +886,10 @@ pub fn run_cluster(
                                 &mut rc,
                                 u64::from(i),
                                 now,
-                                0,
+                                persist_err::NONE,
                                 true,
                                 state.term,
-                                state.voted_for.map_or(u64::MAX, u64::from),
+                                state.voted_for.map_or(port::NONE, u64::from),
                                 state.snapshot_index,
                                 state.snapshot_term,
                                 &rec_log,
@@ -853,14 +902,14 @@ pub fn run_cluster(
                             err_kind,
                             false,
                             0,
-                            u64::MAX,
+                            port::NONE,
                             0,
                             0,
                             &[],
                         ),
                     };
                 }
-                if out.code == 1 {
+                if out.code == raft_step_code::FINISHED {
                     node_done[iu] = true;
                     sim.finish(token).map_err(tr)?;
                 } else {

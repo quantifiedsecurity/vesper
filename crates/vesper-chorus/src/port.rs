@@ -32,6 +32,98 @@ pub fn live_allocations() -> i64 {
     binding::live_allocations()
 }
 
+// ---------------------------------------------------------------- word codes
+//
+// The word codes of the library's inputs and results, mirroring the enums
+// of `vesper/src/*.ves` (each module is named after its enum). Only the
+// codes the adapters compare or write are listed; the last code of each
+// decoded set is the fallback arm of its `match`.
+
+/// The library's `none()` (`vesper/src/util.ves`): no role, no index, no
+/// vote.
+pub(crate) const NONE: u64 = u64::MAX;
+
+/// The first word of a result (`Out`, `vesper/src/util.ves`).
+const OUT_OK: u64 = 0;
+
+/// Tags of global tree nodes (`GTag`, `vesper/src/util.ves`).
+mod gtag {
+    pub(super) const COMM: u64 = 1;
+    pub(super) const LOCAL: u64 = 2;
+    pub(super) const REC: u64 = 3;
+    pub(super) const VAR: u64 = 4;
+    pub(super) const END: u64 = 5;
+}
+
+/// Tags of local-type nodes (`LTag`, `vesper/src/util.ves`).
+mod ltag {
+    pub(super) const SEND: u64 = 1;
+    pub(super) const RECV: u64 = 2;
+    pub(super) const SELECT: u64 = 3;
+    pub(super) const OFFER: u64 = 4;
+    pub(super) const ACTION: u64 = 5;
+    pub(super) const REC: u64 = 6;
+    pub(super) const VAR: u64 = 7;
+    pub(super) const END: u64 = 8;
+}
+
+/// Well-formedness error codes (`Wf`, `vesper/src/util.ves`); the
+/// fallback is `TooDeep`.
+mod wf {
+    pub(super) const NO_ROLES: u64 = 0;
+    pub(super) const TOO_MANY_ROLES: u64 = 1;
+    pub(super) const DUPLICATE_ROLE: u64 = 2;
+    pub(super) const BAD_IDENTIFIER: u64 = 3;
+    pub(super) const UNKNOWN_ROLE: u64 = 4;
+    pub(super) const SELF_COMMUNICATION: u64 = 5;
+    pub(super) const EMPTY_CHOICE: u64 = 6;
+    pub(super) const DUPLICATE_LABEL: u64 = 7;
+    pub(super) const SHADOWED_RECURSION_VARIABLE: u64 = 8;
+    pub(super) const UNBOUND_RECURSION_VARIABLE: u64 = 9;
+    pub(super) const UNGUARDED_RECURSION: u64 = 10;
+    pub(super) const UNUSED_ROLE: u64 = 11;
+    pub(super) const TOO_LARGE: u64 = 12;
+}
+
+/// Merge failures (`Mf`, `vesper/src/project.ves`); the fallback is
+/// `PayloadMismatch`.
+mod mf {
+    pub(super) const UNMERGEABLE: u64 = 1;
+}
+
+/// Parse error kinds (`PErr`, `vesper/src/parse.ves`); the fallback is
+/// `Invalid`.
+mod perr {
+    pub(super) const TOO_LONG: u64 = 0;
+    pub(super) const UNEXPECTED_CHAR: u64 = 1;
+    pub(super) const UNEXPECTED_TOKEN: u64 = 2;
+    pub(super) const UNEXPECTED_EOF: u64 = 3;
+    pub(super) const UNKNOWN_ROLE: u64 = 4;
+    pub(super) const IDENTIFIER_TOO_LONG: u64 = 5;
+    pub(super) const UNREACHABLE: u64 = 6;
+    pub(super) const TOO_DEEP: u64 = 7;
+    pub(super) const TOO_LARGE: u64 = 8;
+}
+
+/// Explorer error kinds (`XErr`, `vesper/src/explore.ves`); the fallback
+/// is `StateBudgetExceeded`.
+mod xerr {
+    pub(super) const PROJECTION: u64 = 1;
+    pub(super) const DEADLOCK: u64 = 2;
+    pub(super) const UNEXPECTED_MESSAGE: u64 = 3;
+    pub(super) const ORPHANS: u64 = 4;
+}
+
+/// Invariant violation kinds (`ViolKind`, `vesper/src/wire.ves`); the
+/// fallback is `RecoveryInconsistent`.
+mod viol_kind {
+    pub(super) const ELECTION_SAFETY: u64 = 0;
+    pub(super) const LOG_MATCHING: u64 = 1;
+    pub(super) const COMMITTED_DIVERGENCE: u64 = 2;
+    pub(super) const COMPACTED_ENTRY_CHANGED: u64 = 3;
+    pub(super) const RECOVERY_LOST_STATE: u64 = 4;
+}
+
 // ---------------------------------------------------------------- encoding
 
 #[derive(Default)]
@@ -89,22 +181,22 @@ impl Enc {
                     }
                 }
                 GItem::Exit(g) => match g {
-                    GlobalChor::End => self.w.push(5),
+                    GlobalChor::End => self.w.push(gtag::END),
                     GlobalChor::Var(v) => {
-                        self.w.push(4);
+                        self.w.push(gtag::VAR);
                         self.s(v);
                     }
                     GlobalChor::Rec { var, .. } => {
-                        self.w.push(3);
+                        self.w.push(gtag::REC);
                         self.s(var);
                     }
                     GlobalChor::Local { role, action, .. } => {
-                        self.w.push(2);
+                        self.w.push(gtag::LOCAL);
                         self.w.push(u64::from(role.0));
                         self.s(action);
                     }
                     GlobalChor::Comm { from, to, branches } => {
-                        self.w.push(1);
+                        self.w.push(gtag::COMM);
                         self.w.push(u64::from(from.0));
                         self.w.push(u64::from(to.0));
                         self.w.push(branches.len() as u64);
@@ -140,17 +232,17 @@ impl Enc {
                     }
                 }
                 LItem::Exit(l) => match l {
-                    LocalType::End => self.w.push(8),
+                    LocalType::End => self.w.push(ltag::END),
                     LocalType::Var(v) => {
-                        self.w.push(7);
+                        self.w.push(ltag::VAR);
                         self.s(v);
                     }
                     LocalType::Rec { var, .. } => {
-                        self.w.push(6);
+                        self.w.push(ltag::REC);
                         self.s(var);
                     }
                     LocalType::Action { name, .. } => {
-                        self.w.push(5);
+                        self.w.push(ltag::ACTION);
                         self.s(name);
                     }
                     LocalType::Send {
@@ -166,14 +258,14 @@ impl Enc {
                         ..
                     } => {
                         let send = matches!(l, LocalType::Send { .. });
-                        self.w.push(if send { 1 } else { 2 });
+                        self.w.push(if send { ltag::SEND } else { ltag::RECV });
                         self.w.push(u64::from(peer.0));
                         self.s(label);
                         self.s(payload);
                     }
                     LocalType::Select { peer, branches } | LocalType::Offer { peer, branches } => {
                         let select = matches!(l, LocalType::Select { .. });
-                        self.w.push(if select { 3 } else { 4 });
+                        self.w.push(if select { ltag::SELECT } else { ltag::OFFER });
                         self.w.push(u64::from(peer.0));
                         self.w.push(branches.len() as u64);
                         for b in branches {
@@ -256,19 +348,20 @@ impl<'a> Out<'a> {
         let mut vs: Vec<GlobalChor> = Vec::new();
         while self.pos < self.w.len() {
             let g = match self.word() {
-                5 => GlobalChor::End,
-                4 => GlobalChor::Var(self.string()),
-                3 => {
+                gtag::END => GlobalChor::End,
+                gtag::VAR => GlobalChor::Var(self.string()),
+                gtag::REC => {
                     let var = self.string();
                     let body = Box::new(vs.pop().unwrap_or(GlobalChor::End));
                     GlobalChor::Rec { var, body }
                 }
-                2 => {
+                gtag::LOCAL => {
                     let role = self.role();
                     let action = self.string();
                     let next = Box::new(vs.pop().unwrap_or(GlobalChor::End));
                     GlobalChor::Local { role, action, next }
                 }
+                // `gtag::COMM`
                 _ => {
                     let from = self.role();
                     let to = self.role();
@@ -297,22 +390,22 @@ impl<'a> Out<'a> {
         while self.pos < end {
             let tag = self.word();
             let l = match tag {
-                8 => LocalType::End,
-                7 => LocalType::Var(self.string()),
-                6 => LocalType::Rec {
+                ltag::END => LocalType::End,
+                ltag::VAR => LocalType::Var(self.string()),
+                ltag::REC => LocalType::Rec {
                     var: self.string(),
                     body: Box::new(vs.pop().unwrap_or(LocalType::End)),
                 },
-                5 => LocalType::Action {
+                ltag::ACTION => LocalType::Action {
                     name: self.string(),
                     next: Box::new(vs.pop().unwrap_or(LocalType::End)),
                 },
-                1 | 2 => {
+                ltag::SEND | ltag::RECV => {
                     let peer = self.role();
                     let label = self.string();
                     let payload = self.string();
                     let next = Box::new(vs.pop().unwrap_or(LocalType::End));
-                    if tag == 1 {
+                    if tag == ltag::SEND {
                         LocalType::Send {
                             peer,
                             label,
@@ -328,6 +421,7 @@ impl<'a> Out<'a> {
                         }
                     }
                 }
+                // `ltag::SELECT` or `ltag::OFFER`
                 _ => {
                     let peer = self.role();
                     let n = self.usize();
@@ -340,7 +434,7 @@ impl<'a> Out<'a> {
                             next,
                         })
                         .collect();
-                    if tag == 3 {
+                    if tag == ltag::SELECT {
                         LocalType::Select { peer, branches }
                     } else {
                         LocalType::Offer { peer, branches }
@@ -354,36 +448,40 @@ impl<'a> Out<'a> {
 
     fn well_formed(&mut self) -> WellFormedError {
         match self.word() {
-            0 => WellFormedError::NoRoles,
-            1 => WellFormedError::TooManyRoles {
+            wf::NO_ROLES => WellFormedError::NoRoles,
+            wf::TOO_MANY_ROLES => WellFormedError::TooManyRoles {
                 count: self.usize(),
             },
-            2 => WellFormedError::DuplicateRole {
+            wf::DUPLICATE_ROLE => WellFormedError::DuplicateRole {
                 name: self.string(),
             },
-            3 => WellFormedError::BadIdentifier {
+            wf::BAD_IDENTIFIER => WellFormedError::BadIdentifier {
                 ident: self.string(),
             },
-            4 => WellFormedError::UnknownRole { role: self.role() },
-            5 => WellFormedError::SelfCommunication {
+            wf::UNKNOWN_ROLE => WellFormedError::UnknownRole { role: self.role() },
+            wf::SELF_COMMUNICATION => WellFormedError::SelfCommunication {
                 role: self.string(),
             },
-            6 => WellFormedError::EmptyChoice {
+            wf::EMPTY_CHOICE => WellFormedError::EmptyChoice {
                 from: self.string(),
                 to: self.string(),
             },
-            7 => WellFormedError::DuplicateLabel {
+            wf::DUPLICATE_LABEL => WellFormedError::DuplicateLabel {
                 from: self.string(),
                 to: self.string(),
                 label: self.string(),
             },
-            8 => WellFormedError::ShadowedRecursionVariable { var: self.string() },
-            9 => WellFormedError::UnboundRecursionVariable { var: self.string() },
-            10 => WellFormedError::UnguardedRecursion { var: self.string() },
-            11 => WellFormedError::UnusedRole {
+            wf::SHADOWED_RECURSION_VARIABLE => {
+                WellFormedError::ShadowedRecursionVariable { var: self.string() }
+            }
+            wf::UNBOUND_RECURSION_VARIABLE => {
+                WellFormedError::UnboundRecursionVariable { var: self.string() }
+            }
+            wf::UNGUARDED_RECURSION => WellFormedError::UnguardedRecursion { var: self.string() },
+            wf::UNUSED_ROLE => WellFormedError::UnusedRole {
                 name: self.string(),
             },
-            12 => WellFormedError::TooLarge {
+            wf::TOO_LARGE => WellFormedError::TooLarge {
                 nodes: self.usize(),
             },
             _ => WellFormedError::TooDeep {
@@ -393,7 +491,7 @@ impl<'a> Out<'a> {
     }
 
     fn projection(&mut self) -> ProjectionError {
-        if self.word() == 1 {
+        if self.word() == mf::UNMERGEABLE {
             let role = self.string();
             let decider = self.string();
             let notified = self.string();
@@ -452,7 +550,7 @@ pub(crate) fn parse_choreography(src: &str) -> Result<Choreography, ParseError> 
     let c = binding::parse(src);
     let r = c.as_ref();
     let mut o = Out::new(&r);
-    if o.word() == 0 {
+    if o.word() == OUT_OK {
         let n = o.usize();
         let roles = o.strings(n);
         let body = o.global();
@@ -461,23 +559,25 @@ pub(crate) fn parse_choreography(src: &str) -> Result<Choreography, ParseError> 
     let line = o.word() as u32;
     let col = o.word() as u32;
     let kind = match o.word() {
-        0 => ParseErrorKind::TooLong { bytes: o.usize() },
-        1 => ParseErrorKind::UnexpectedChar(char::from_u32(o.word() as u32).unwrap_or('\u{fffd}')),
-        2 => {
+        perr::TOO_LONG => ParseErrorKind::TooLong { bytes: o.usize() },
+        perr::UNEXPECTED_CHAR => ParseErrorKind::UnexpectedChar(
+            char::from_u32(o.word() as u32).unwrap_or(char::REPLACEMENT_CHARACTER),
+        ),
+        perr::UNEXPECTED_TOKEN => {
             let e = expected(o.word());
             ParseErrorKind::UnexpectedToken {
                 expected: e,
                 found: o.string(),
             }
         }
-        3 => ParseErrorKind::UnexpectedEof {
+        perr::UNEXPECTED_EOF => ParseErrorKind::UnexpectedEof {
             expected: expected(o.word()),
         },
-        4 => ParseErrorKind::UnknownRole(o.string()),
-        5 => ParseErrorKind::IdentifierTooLong,
-        6 => ParseErrorKind::Unreachable,
-        7 => ParseErrorKind::TooDeep,
-        8 => ParseErrorKind::TooLarge,
+        perr::UNKNOWN_ROLE => ParseErrorKind::UnknownRole(o.string()),
+        perr::IDENTIFIER_TOO_LONG => ParseErrorKind::IdentifierTooLong,
+        perr::UNREACHABLE => ParseErrorKind::Unreachable,
+        perr::TOO_DEEP => ParseErrorKind::TooDeep,
+        perr::TOO_LARGE => ParseErrorKind::TooLarge,
         _ => ParseErrorKind::Invalid(o.well_formed()),
     };
     Err(ParseError { line, col, kind })
@@ -489,7 +589,7 @@ pub(crate) fn validate(chor: &Choreography) -> Result<(), WellFormedError> {
     let c = binding::check_chor(&e.w, &e.t);
     let r = c.as_ref();
     let mut o = Out::new(&r);
-    if o.word() == 0 {
+    if o.word() == OUT_OK {
         Ok(())
     } else {
         Err(o.well_formed())
@@ -503,10 +603,10 @@ pub(crate) fn project(
 ) -> Result<Vec<LocalType>, ProjectionError> {
     let mut e = Enc::default();
     e.chor(chor);
-    let c = binding::project(&e.w, &e.t, role.map_or(u64::MAX, |r| u64::from(r.0)));
+    let c = binding::project(&e.w, &e.t, role.map_or(NONE, |r| u64::from(r.0)));
     let r = c.as_ref();
     let mut o = Out::new(&r);
-    if o.word() != 0 {
+    if o.word() != OUT_OK {
         return Err(o.projection());
     }
     let n = o.usize();
@@ -535,7 +635,7 @@ pub(crate) fn explore(
     let n = match locals {
         None => {
             e.chor(chor);
-            u64::MAX
+            NONE
         }
         Some(ls) => {
             e.roles(chor.roles());
@@ -554,7 +654,7 @@ pub(crate) fn explore(
     );
     let r = c.as_ref();
     let mut o = Out::new(&r);
-    if o.word() == 0 {
+    if o.word() == OUT_OK {
         return Ok(ExploreReport {
             states: o.usize(),
             completed: o.usize(),
@@ -562,14 +662,14 @@ pub(crate) fn explore(
         });
     }
     Err(match o.word() {
-        1 => ExploreError::Projection(o.projection()),
-        2 => {
+        xerr::PROJECTION => ExploreError::Projection(o.projection()),
+        xerr::DEADLOCK => {
             let n = o.usize();
             ExploreError::Deadlock {
                 waiting: (0..n).map(|_| (o.string(), o.string())).collect(),
             }
         }
-        3 => {
+        xerr::UNEXPECTED_MESSAGE => {
             let role = o.string();
             let peer = o.string();
             let n = o.usize();
@@ -581,7 +681,7 @@ pub(crate) fn explore(
                 found: o.string(),
             }
         }
-        4 => {
+        xerr::ORPHANS => {
             let n = o.usize();
             ExploreError::Orphans {
                 messages: (0..n)
@@ -661,25 +761,25 @@ pub(crate) fn checker_violation(
         return None;
     }
     let v = match r.v_kind() {
-        0 => Violation::ElectionSafety {
+        viol_kind::ELECTION_SAFETY => Violation::ElectionSafety {
             term: r.v_a(),
             first: r.v_b() as u32,
             second: r.v_c() as u32,
         },
-        1 => Violation::LogMatching {
+        viol_kind::LOG_MATCHING => Violation::LogMatching {
             a: r.v_a() as u32,
             b: r.v_b() as u32,
             index: r.v_c() as usize,
         },
-        2 => Violation::CommittedDivergence {
+        viol_kind::COMMITTED_DIVERGENCE => Violation::CommittedDivergence {
             node: r.v_a() as u32,
             index: r.v_b() as usize,
         },
-        3 => Violation::CompactedEntryChanged {
+        viol_kind::COMPACTED_ENTRY_CHANGED => Violation::CompactedEntryChanged {
             node: r.v_a() as u32,
             index: r.v_b() as usize,
         },
-        4 => Violation::RecoveryLostState {
+        viol_kind::RECOVERY_LOST_STATE => Violation::RecoveryLostState {
             node: r.v_a() as u32,
         },
         _ => Violation::RecoveryInconsistent {
