@@ -1018,7 +1018,11 @@ impl Ctx {
                     DeclaratorKind::Identifier(i) => Some(i.node.name.clone()),
                     _ => None,
                 };
-                let why = if is_fn {
+                #[cfg(feature = "vesper-port")]
+                let status = crate::binding::migrate_c_declarator_check(0, is_fn, 0, false);
+                #[cfg(not(feature = "vesper-port"))]
+                let status = if is_fn { 1u8 } else { 2u8 };
+                let why = if status == 1 {
                     (
                         RefusalReason::FunctionPointer,
                         "function pointers and callbacks are unsupported",
@@ -1046,24 +1050,46 @@ impl Ctx {
                     t
                 }
                 DerivedDeclarator::Array(a) => {
-                    let len = match &a.node.size {
-                        ArraySize::Unknown => None,
+                    let (array_size_kind, len) = match &a.node.size {
+                        ArraySize::Unknown => (0u8, None),
                         ArraySize::VariableExpression(e) | ArraySize::StaticExpression(e) => {
                             match eval(&e.node, &self.constants).and_then(|v| u64::try_from(v).ok())
                             {
-                                Some(n) => Some(n),
-                                None => {
-                                    return (
-                                        name,
-                                        CType::Refused(
-                                            RefusalReason::UnsupportedType,
-                                            "array length is not a constant".into(),
-                                        ),
-                                    );
-                                }
+                                Some(n) => (1u8, Some(n)),
+                                None => (2u8, None),
                             }
                         }
-                        ArraySize::VariableUnknown => {
+                        ArraySize::VariableUnknown => (3u8, None),
+                    };
+                    let elem_is_array = matches!(ty, CType::Array { .. });
+                    #[cfg(feature = "vesper-port")]
+                    let status = crate::binding::migrate_c_declarator_check(
+                        1,
+                        false,
+                        array_size_kind,
+                        elem_is_array,
+                    );
+                    #[cfg(not(feature = "vesper-port"))]
+                    let status = if array_size_kind == 2 {
+                        3u8
+                    } else if array_size_kind == 3 {
+                        4u8
+                    } else if elem_is_array {
+                        5u8
+                    } else {
+                        0u8
+                    };
+                    match status {
+                        3 => {
+                            return (
+                                name,
+                                CType::Refused(
+                                    RefusalReason::UnsupportedType,
+                                    "array length is not a constant".into(),
+                                ),
+                            );
+                        }
+                        4 => {
                             return (
                                 name,
                                 CType::Refused(
@@ -1072,15 +1098,16 @@ impl Ctx {
                                 ),
                             );
                         }
-                    };
-                    if matches!(ty, CType::Array { .. }) {
-                        return (
-                            name,
-                            CType::Refused(
-                                RefusalReason::UnsupportedType,
-                                "multidimensional arrays are unsupported".into(),
-                            ),
-                        );
+                        5 => {
+                            return (
+                                name,
+                                CType::Refused(
+                                    RefusalReason::UnsupportedType,
+                                    "multidimensional arrays are unsupported".into(),
+                                ),
+                            );
+                        }
+                        _ => {}
                     }
                     CType::Array {
                         elem: Box::new(ty),
@@ -1091,13 +1118,20 @@ impl Ctx {
                 DerivedDeclarator::Function(_)
                 | DerivedDeclarator::KRFunction(_)
                 | DerivedDeclarator::Block(_) => {
-                    return (
-                        name,
-                        CType::Refused(
-                            RefusalReason::FunctionPointer,
-                            "function types in this position are unsupported".into(),
-                        ),
-                    );
+                    #[cfg(feature = "vesper-port")]
+                    let status = crate::binding::migrate_c_declarator_check(2, false, 0, false);
+                    #[cfg(not(feature = "vesper-port"))]
+                    let status = 6u8;
+                    if status == 6 {
+                        return (
+                            name,
+                            CType::Refused(
+                                RefusalReason::FunctionPointer,
+                                "function types in this position are unsupported".into(),
+                            ),
+                        );
+                    }
+                    unreachable!();
                 }
             };
         }
