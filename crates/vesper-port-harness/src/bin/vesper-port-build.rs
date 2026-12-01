@@ -26,6 +26,8 @@ const SCRATCH_SUFFIX: &str = "stage2";
 const PRECOMPILED_BUILDER: &str = "--precompiled-builder";
 const STAGE2_BUILD: &str = "--stage2-build";
 const STAGE2_BUILD_PRECOMPILED: &str = "--stage2-build-precompiled";
+const STAGE2_ERROR_SUFFIX: &str = ".err.txt";
+const STAGE2_SIDECARS: &[&str] = &[STAGE2_ERROR_SUFFIX, ".stage", ".syms"];
 // Stage 2's heap size for the program it builds (packages/vesper-stage2).
 const HEAP_PAGES_ENV: &str = "VESPER_STAGE2_HEAP_PAGES";
 const STAGE2_PRECOMPILE: &str = "--stage2-precompile";
@@ -152,6 +154,13 @@ fn materialize(sources: &Path, stage: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn persist_output(staged: PathBuf, output: &Path) -> Result<(), String> {
+    tempfile::TempPath::try_from_path(staged)
+        .map_err(|e| format!("{}: {e}", output.display()))?
+        .persist(output)
+        .map_err(|e| format!("{}: {e}", output.display()))
+}
+
 // Bazel's per-file symlinks cannot be followed from a WASI preopen.
 // Materialize precisely the action inputs as regular files in its sandbox.
 fn stage2_build(args: &[std::ffi::OsString], precompiled: bool) -> Result<(), String> {
@@ -172,7 +181,6 @@ fn stage2_build(args: &[std::ffi::OsString], precompiled: bool) -> Result<(), St
         }
     };
     let output = Path::new(output);
-    let parent = output.parent().ok_or("Stage 2 output needs a directory")?;
     let file = output
         .file_name()
         .and_then(std::ffi::OsStr::to_str)
@@ -181,6 +189,8 @@ fn stage2_build(args: &[std::ffi::OsString], precompiled: bool) -> Result<(), St
     std::fs::create_dir(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
     let result = (|| {
         materialize(Path::new(sources), &stage)?;
+        let staged_dir = stage.join("output");
+        std::fs::create_dir(&staged_dir).map_err(|e| format!("{}: {e}", staged_dir.display()))?;
         let mut command = Command::new(wasmtime);
         // Bazel's sandbox cannot write to Wasmtime's per-user cache.
         command.args(["run", "-C", "cache=n"]);
@@ -200,7 +210,7 @@ fn stage2_build(args: &[std::ffi::OsString], precompiled: bool) -> Result<(), St
             .arg("--dir")
             .arg(format!("{}::.", stage.display()))
             .arg("--dir")
-            .arg(format!("{}::/out", parent.display()))
+            .arg(format!("{}::/out", staged_dir.display()))
             .args(["--argv0", "stage2"])
             .arg(compiler)
             .arg(package)
@@ -208,13 +218,28 @@ fn stage2_build(args: &[std::ffi::OsString], precompiled: bool) -> Result<(), St
             .arg("main")
             .status()
             .map_err(|e| format!("{}: {e}", Path::new(wasmtime).display()))?;
-        if !status.success() || !output.is_file() {
-            return Err(format!(
-                "Stage 2 did not produce {} ({status})",
-                output.display()
-            ));
+        let produced = staged_dir.join(file);
+        let succeeded = status.success() && produced.is_file();
+        let diagnostic = (!succeeded).then(|| {
+            std::fs::read_to_string(staged_dir.join(format!("{file}{STAGE2_ERROR_SUFFIX}")))
+                .unwrap_or_default()
+        });
+        for suffix in STAGE2_SIDECARS {
+            let name = format!("{file}{suffix}");
+            let staged = staged_dir.join(&name);
+            if staged.is_file() {
+                let _ = persist_output(staged, &output.with_file_name(name));
+            }
         }
-        Ok(())
+        if let Some(diagnostic) = diagnostic {
+            let mut message = format!("Stage 2 did not produce {} ({status})", output.display());
+            if !diagnostic.is_empty() {
+                message.push('\n');
+                message.push_str(&diagnostic);
+            }
+            return Err(message);
+        }
+        persist_output(produced, output)
     })();
     let _ = std::fs::remove_dir_all(stage);
     result
