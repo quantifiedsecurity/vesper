@@ -1179,23 +1179,25 @@ pub fn executable_inline_apply(in walk: Slice[u8], in words: Slice[u8]) -> Chunk
 // An answer's words before its bytes: the status and their length.
 const ANSWER_HEADER_WORDS: u64 = 2;
 
-pub fn executable_walk_hoist(in walk: Slice[u8]) -> ChunkSeq[u8] {
-    executable_walk_more(in walk, Walk::Hoist)
-}
-
-fn executable_walk_more(in walk: Slice[u8], segment: u64) -> ChunkSeq[u8] {
+// Return the checkpoint header and payload separately so the writer can
+// publish them without allocating a second buffer for the program.
+pub fn executable_walk_hoist(in walk: Slice[u8]) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) {
     if walk.len() < wrapping_mul(WALK_FILE_WORDS, WORD_BYTES) {
-        return failed(in MALFORMED_WALK.as_bytes());
+        let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        error.extend(in MALFORMED_WALK.as_bytes());
+        return (false, ChunkSeq::new[u8](), error);
     }
     let rest = walk.try_read_u64_le(0).unwrap_or(0);
     let optimize = walk.try_read_u64_le(WORD_BYTES).unwrap_or(0) != 0;
     let from = wrapping_mul(WALK_FILE_WORDS, WORD_BYTES);
     let to = walk.len();
-    let (status, r#out, _rest) = library_walk_segment(in walk[from..to], optimize, segment);
+    let (status, r#out, _rest) = library_walk_segment(in walk[from..to], optimize, Walk::Hoist);
     if status != IrStatus::Ok {
-        return walk_failure(status);
+        return (false, ChunkSeq::new[u8](), walk_error(status));
     }
-    walk_answer(rest, optimize, in r#out.as_slice())
+    let mut header: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_walk_header(inout header, rest, optimize);
+    (true, header, r#out)
 }
 
 pub fn executable_object_walked(
@@ -1283,10 +1285,14 @@ fn walk_answer(rest: u64, optimize: bool, in walk: Slice[u8]) -> ChunkSeq[u8] {
     ));
     push64(inout r#out, OK);
     push64(inout r#out, wrapping_add(walk.len(), wrapping_mul(WORD_BYTES, WALK_FILE_WORDS)));
-    push64(inout r#out, rest);
-    push64(inout r#out, if optimize { 1 } else { 0 });
+    put_walk_header(inout r#out, rest, optimize);
     r#out.extend(in walk);
     r#out
+}
+
+fn put_walk_header(inout r#out: ChunkSeq[u8], rest: u64, optimize: bool) {
+    push64(inout r#out, rest);
+    push64(inout r#out, if optimize { 1 } else { 0 });
 }
 
 // The library IR pipeline's refusal.

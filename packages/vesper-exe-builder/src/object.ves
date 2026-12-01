@@ -23,7 +23,7 @@ use @vesper/native-lib::{
     executable_walk_hoist
 };
 use @vesper/stage2::{Lowered, profile_heap};
-use @vesper-std/fs::{IoError, read_path, write_path};
+use @vesper-std/fs::{IoError, append_path, read_path, remove_staged, rename_path, write_path};
 
 // The object was written.
 pub const OBJECT_BUILT: u64 = 0;
@@ -348,6 +348,7 @@ pub const PHASE_OBJECT: u64 = 6;
 pub const PHASE_FACTS: u64 = 10;
 pub const PHASE_MAIN: u64 = 11;
 const WALK_SUFFIX: Str = ".walk";
+const WALK_PENDING_SUFFIX: Str = ".pending";
 // The link plan of a program with foreign operations: `lib <name> <s|d>`
 // and `obj <path>` lines (@vesper/export-build `link_plan`), in a file
 // beside the object.
@@ -378,12 +379,37 @@ fn answer_span(in answer: ChunkSeq[u8]) -> (bool, u64, u64) {
     (status == ANSWER_OK, start, end)
 }
 
+fn hoist_phase(in walk_path: Slice[u8]) -> Built eff [Ffi[StdFs]] {
+    let pending = beside(in walk_path, in WALK_PENDING_SUFFIX);
+    handle Fail[IoError] in {
+        let walk = read_path(in walk_path);
+        let (built, header, payload) = executable_walk_hoist(in walk.as_slice());
+        if built {
+            write_path(in pending.as_slice(), in header.as_slice());
+            append_path(in pending.as_slice(), in payload.as_slice());
+            rename_path(in pending.as_slice(), in walk_path);
+            Built { reason: OBJECT_PARKED, error: ChunkSeq::new[u8]() }
+        } else {
+            Built { reason: OBJECT_FAILED, error: payload }
+        }
+    } with {
+        return v => v,
+        raise(_e, _k) => {
+            remove_staged(in pending.as_slice());
+            Built { reason: STEP_IO, error: ChunkSeq::new[u8]() }
+        },
+    }
+}
+
 // One phase after `park_request`: `OBJECT_PARKED` when it parked its file,
 // `OBJECT_BUILT` when the `object` phase wrote the object, `OBJECT_FAILED`
 // with native-lib's error (only the `object` phase then empties the
 // object; the others leave the parked request), or `STEP_IO`.
 pub fn object_phase(in object: Slice[u8], phase: u64) -> Built eff [Ffi[StdFs], Ffi[Cranelift]] {
     let walk_path = beside(in object, in WALK_SUFFIX);
+    if phase == PHASE_HOIST {
+        return hoist_phase(in walk_path.as_slice());
+    }
     let inline_path = beside(in object, in INLINE_SUFFIX);
     let words_path = beside(in object, in WORDS_SUFFIX);
     let facts_path = beside(in object, in FACTS_SUFFIX);
@@ -403,9 +429,6 @@ pub fn object_phase(in object: Slice[u8], phase: u64) -> Built eff [Ffi[StdFs], 
             let walk = read_path(in walk_path.as_slice());
             let words = read_path(in words_path.as_slice());
             executable_inline_apply(in walk.as_slice(), in words.as_slice())
-        } else if phase == PHASE_HOIST {
-            let walk = read_path(in walk_path.as_slice());
-            executable_walk_hoist(in walk.as_slice())
         } else if phase == PHASE_FACTS {
             let req = read_path(in object);
             let walk = read_path(in walk_path.as_slice());
