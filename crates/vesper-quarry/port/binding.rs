@@ -786,6 +786,7 @@ unsafe extern "C" {
     fn vesper_quarry_leaf_layout(type_tags: *mut u64, c: i64, dst: *mut u64) -> i64;
     fn vesper_quarry_leaf_max_capacity(type_tags: *mut u64) -> i64;
     fn vesper_quarry_leaf_read_entries(b: *mut u64, dir: i64, keys: i64, tomb: i64, cols: *mut u64, n: i64, out: *mut u64) -> i64;
+    fn vesper_quarry_leaf_read_types(b: *mut u64, tags: *mut u64) -> i64;
     fn vesper_quarry_leaf_remove(b: *mut u64, dir: i64, used: i64, keys: i64, tomb: i64, end_off: i64, cols: *mut u64, pos: i64) -> i64;
     fn vesper_quarry_leaf_search(b: *mut u64, dir: i64, keys: i64, rowid: i64, inv_ts: i64) -> i64;
     fn vesper_quarry_leaf_split_candidates(sizes: *mut u64, leaf_max: i64) -> i64;
@@ -1074,6 +1075,15 @@ pub fn leaf_read_entries(b: &[u8], dir: u64, keys: u64, tomb: u64, cols: &[u64],
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(b, |view_b| vesper_port_abi::with_slice(cols, |view_cols| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_quarry_leaf_read_entries(view_b, dir as i64, keys as i64, tomb as i64, view_cols, n as i64, view_out) })));
     { let _ = raw; }
+}
+
+/// Calls `leaf_read_types` of the Vesper library `quarry` (`vesper_quarry_leaf_read_types`).
+pub fn leaf_read_types(b: &[u8], tags: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_quarry_leaf_read_types` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(b, |view_b| vesper_port_abi::with_slice_mut(tags, |view_tags| unsafe { vesper_quarry_leaf_read_types(view_b, view_tags) }));
+    raw as u64
 }
 
 /// Calls `leaf_remove` of the Vesper library `quarry` (`vesper_quarry_leaf_remove`).

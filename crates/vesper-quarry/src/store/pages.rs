@@ -758,7 +758,9 @@ pub(crate) struct LeafLayout {
 // PAX leaf layout (see [`LeafLayout`]): the column count, then its type
 // tags, sit right after the page header; the physical capacity lives in
 // the header's flags field.
+#[cfg(test)]
 const LEAF_NCOLS_AT: usize = HEADER_SIZE;
+#[cfg(test)]
 const LEAF_TYPES_AT: usize = LEAF_NCOLS_AT + size_of::<u16>();
 const LEAF_CAPACITY_AT: usize = HDR_FLAGS;
 /// Leaves are the tree's level 0.
@@ -867,6 +869,22 @@ pub(crate) fn entry_bytes(types: &[ScalarType], e: &Entry) -> usize {
 }
 
 pub(crate) fn leaf_types(b: &[u8]) -> StoreResult<Vec<ScalarType>> {
+    const LEAF_BAD_NCOLS: u64 = u64::MAX;
+    const LEAF_BAD_TYPE: u64 = u64::MAX - 1;
+    let mut tags = [0u8; LEAF_MAX_COLS];
+    let n = match crate::port::binding::leaf_read_types(b, &mut tags) {
+        LEAF_BAD_NCOLS => return Err(corrupt("leaf column count")),
+        LEAF_BAD_TYPE => return Err(corrupt("leaf column type")),
+        n => n as usize,
+    };
+    Ok(tags[..n]
+        .iter()
+        .map(|&t| tag_type(t).expect("validated tag"))
+        .collect())
+}
+
+#[cfg(test)]
+fn leaf_types_reference(b: &[u8]) -> StoreResult<Vec<ScalarType>> {
     let n = rd16(b, LEAF_NCOLS_AT) as usize;
     if n == 0 || n > LEAF_MAX_COLS {
         return Err(corrupt("leaf column count"));
@@ -3747,6 +3765,64 @@ mod internal_differential {
             ratios[ratios.len() / 2],
             ratios[0],
             ratios[ratios.len() - 1]
+        );
+    }
+
+    #[test]
+    fn vesper_leaf_types_matches_reference() {
+        let mut p = new_page();
+        assert_eq!(leaf_types(&*p).is_err(), leaf_types_reference(&*p).is_err());
+        wr16(&mut *p, LEAF_NCOLS_AT, (LEAF_MAX_COLS + 1) as u16);
+        assert_eq!(leaf_types(&*p).is_err(), leaf_types_reference(&*p).is_err());
+        wr16(&mut *p, LEAF_NCOLS_AT, 4);
+        p[LEAF_TYPES_AT] = TAG_U64;
+        p[LEAF_TYPES_AT + 1] = TAG_I64;
+        p[LEAF_TYPES_AT + 2] = TAG_TEXT;
+        p[LEAF_TYPES_AT + 3] = TAG_BYTES;
+        assert_eq!(leaf_types(&*p).unwrap(), leaf_types_reference(&*p).unwrap());
+        p[LEAF_TYPES_AT + 2] = 99;
+        assert_eq!(leaf_types(&*p).is_err(), leaf_types_reference(&*p).is_err());
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_leaf_types() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        let mut p = new_page();
+        wr16(&mut *p, LEAF_NCOLS_AT, 6);
+        for (i, t) in [TAG_U64, TAG_I64, TAG_F64, TAG_BOOL, TAG_TEXT, TAG_BYTES]
+            .into_iter()
+            .enumerate()
+        {
+            p[LEAF_TYPES_AT + i] = t;
+        }
+        let time = |f: &dyn Fn()| {
+            let t = Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = black_box(leaf_types(black_box(&*p)));
+        };
+        let rust = || {
+            let _ = black_box(leaf_types_reference(black_box(&*p)));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "store_pages::leaf_types port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
         );
     }
 }
