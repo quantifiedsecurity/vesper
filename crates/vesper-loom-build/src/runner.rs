@@ -442,12 +442,16 @@ impl Runner {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
+            let min_age_ns = u64::try_from(min_age.as_nanos()).unwrap_or(u64::MAX);
             let old = entry
                 .metadata()
                 .and_then(|m| m.modified())
                 .ok()
                 .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age >= min_age);
+                .is_some_and(|age| {
+                    let age_ns = u64::try_from(age.as_nanos()).unwrap_or(u64::MAX);
+                    crate::binding::build_runner_sweep_age_ok(age_ns, min_age_ns)
+                });
             if crate::binding::build_runner_sweep_entry_ok(&name_str, old) {
                 remove_tree(&entry.path()).map_err(io("remove stale run", entry.path()))?;
                 removed += 1;
@@ -641,7 +645,7 @@ impl Runner {
                     guest_path: (*guest).clone(),
                 }
             })?;
-            if after.id != **tree {
+            if !crate::binding::build_runner_ids_equal(&after.id.to_string(), &tree.to_string()) {
                 return Err(BuildError::InputMutatedDuringRun {
                     guest_path: (*guest).clone(),
                 });
@@ -758,7 +762,7 @@ fn snapshot_stable(
     let first = snap()?;
     between();
     let second = snap()?;
-    if first != second {
+    if !crate::binding::build_runner_ids_equal(&first.to_string(), &second.to_string()) {
         return Err(BuildError::InputChangedDuringSnapshot {
             guest_path: guest_path.to_owned(),
             first,
