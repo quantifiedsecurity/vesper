@@ -1,27 +1,31 @@
-// Check a conjunction of difference inequalities over mathematical Int.
+// Check conjunctions of exact inequalities over mathematical Int.
 // A distinguished variable represents zero. All constraints depend only
 // on differences, so any model can be translated to put this variable at zero.
 use self::scalar_view::{ScalarDomain, domain, bounds, take_view};
 use self::boolean_contract::{
-    Parser, Report, signature, unlocated, advance, kind, spells, take, take_word
+    Parser, Report, signature, unlocated, advance, kind, spells, take, take_word, token_spells
 };
 use @vesper/front::lex::{token_sym, token_end, trivia_kind};
 use @vesper/front::util::{w32};
 use @vesper/front::kinds::{
     k_eof, k_l_brace, k_r_brace, k_r_paren, k_l_paren, k_lower, k_int, k_plus, k_minus, k_lt, k_le,
-    k_star, k_gt, k_ge, k_eq_eq, k_and, k_colon, k_comma, k_dot, k_l_bracket, k_r_bracket
+    k_star, k_gt, k_ge, k_eq_eq, k_and, k_colon, k_comma, k_dot, k_l_bracket, k_r_bracket,
+    k_colon_colon, k_ne, k_match
 };
 use @vesper/coma::contract::{VERIFIED, REFUTED, VACUOUS, UNKNOWN, INVALID, DECREASES_REFUTED};
-use @vesper/sundance::big_lia::MAX_COLUMNS;
+use @vesper/sundance::big_lia::{MAX_COLUMNS, MAX_INPUT_LIMBS};
 use @vesper/sundance::difference::{Edge, copy_edge};
 use @vesper/sundance::product_difference::{Product, Status, intern};
 use self::sequence_reads::{Endpoint, observe, at_most, less, element_bounds, decide};
+use self::linear_integer::{Row, Constraint, Conjunction, copy_row, contradiction};
+use self::word_option::{OPTION, SOME, NONE};
 use @vesper-std/verify::{
-    Int, zero, from_decimal, from_i64, to_i64, subtract, copy_int, multiply, div_rem, add as add_int
+    Int, zero, from_decimal, from_i64, subtract, copy_int, multiply, div_rem, compare, absolute,
+    limb_count, add as add_int
 };
 
 const MAX_NESTING: u64 = 32;
-const MAX_CONSTRAINTS: u64 = 256;
+pub const MAX_CONSTRAINTS: u64 = 256;
 // Bound decimal conversion before allocating a mathematical integer.
 const MAX_LITERAL_DIGITS: u64 = 1234;
 pub const INT_TYPE: Str = "Int";
@@ -33,15 +37,18 @@ const DECREASES: Str = "decreases";
 const IF: Str = "if";
 const MAX_RECURSIVE_CALLS: u64 = 32;
 const EXTENSIONAL_EQUALITY: Str = "=~=";
+const MAX_OPTION_PARAMETERS: u64 = 4;
+const OPTION_PRESENT: Str = "is_some";
+const OPTION_ABSENT: Str = "is_none";
 
 pub struct IntPredicate {
     symbol: u32,
     arity: u64,
-    rows: ChunkSeq[Edge],
+    rows: Conjunction,
 }
 
 pub fn define_predicate(inout p: Parser, in src: Slice[u8]) -> bool {
-    if p.mutable_params != 0 || !take(inout p, k_l_brace()) {
+    if p.mutable_params != 0 || p.integer_option_count != 0 || !take(inout p, k_l_brace()) {
         return false;
     }
     for i in 0..p.integer_domains.len() {
@@ -55,14 +62,21 @@ pub fn define_predicate(inout p: Parser, in src: Slice[u8]) -> bool {
     }
     let arity = p.params.len();
     p.integer_origin = arity;
-    let mut rows = ChunkSeq::new[Edge]();
+    let mut rows = self::linear_integer::empty();
     let mut guards = ChunkSeq::new[Edge]();
     let mut products = ChunkSeq::new[Product]();
     loop {
-        if !comparison(inout p, in src, inout guards, inout rows, inout products)
+        if !comparison_rows(
+            inout p,
+            in src,
+            inout guards,
+            inout rows.differences,
+            inout products,
+            inout rows.affine
+        )
             || guards.len() != 0
             || products.len() != 0
-            || rows.len() > MAX_CONSTRAINTS
+            || wrapping_add(rows.differences.len(), rows.affine.len()) > MAX_CONSTRAINTS
         {
             return false;
         }
@@ -79,20 +93,31 @@ pub fn define_predicate(inout p: Parser, in src: Slice[u8]) -> bool {
     true
 }
 
-pub fn latest_predicate(in p: Parser) -> Option[ChunkSeq[Edge]] {
+pub fn latest_predicate(in p: Parser) -> Option[Conjunction] {
     match p.int_predicates.try_get(wrapping_sub(p.int_predicates.len(), 1)) {
-        Option::Some(predicate) => {
-            let mut rows = ChunkSeq::new[Edge]();
-            for row in predicate.rows {
-                rows.push(copy_edge(in row));
-            }
-            Option::Some(rows)
-        },
+        Option::Some(predicate) =>
+            Option::Some(self::linear_integer::copy_conjunction(in predicate.rows)),
         Option::None => Option::None,
     }
 }
 
 pub fn parameter_type(inout p: Parser, in src: Slice[u8]) -> bool {
+    if take_word(inout p, in src, in OPTION) {
+        if p.integer_option_count >= MAX_OPTION_PARAMETERS
+            || !take(inout p, k_l_bracket())
+            || !take_word(inout p, in src, in INT_TYPE)
+            || !take(inout p, k_r_bracket())
+        {
+            return false;
+        }
+        p.integer_option_count = wrapping_add(p.integer_option_count, 1);
+        p.integer_options.resize(wrapping_sub(p.params.len(), 1), 0);
+        p.integer_options.push(p.integer_option_count);
+        p.sequence_params.push(false);
+        p.word_elements.push(false);
+        p.integer_domains.push(sink ScalarDomain::MathematicalInteger);
+        return true;
+    }
     let sequence = take_word(inout p, in src, in SEQ_TYPE);
     if sequence {
         if !take(inout p, k_l_bracket()) {
@@ -137,7 +162,9 @@ pub fn has_integer(in p: Parser, in src: Slice[u8]) -> bool {
         if !trivia_kind(k) {
             if colon {
                 let word = src[w32(in p.tokens.start, i)..token_end(in p.tokens, i)];
-                if word.eq(in SEQ_TYPE.as_bytes()) {
+                if word.eq(in SEQ_TYPE.as_bytes())
+                    || (word.eq(in OPTION.as_bytes()) && is_int_option(in p, in src, i))
+                {
                     return true;
                 }
                 match domain(in word) {
@@ -151,17 +178,174 @@ pub fn has_integer(in p: Parser, in src: Slice[u8]) -> bool {
     }
     false
 }
+
+fn next_token(in p: Parser, at: u64) -> u64 {
+    let mut i = wrapping_add(at, 1);
+    while trivia_kind(p.tokens.kind.try_get(i).unwrap_or(k_eof())) {
+        i = wrapping_add(i, 1);
+    }
+    i
+}
+
+fn is_int_option(in p: Parser, in src: Slice[u8], at: u64) -> bool {
+    let bracket = next_token(in p, at);
+    let element = next_token(in p, bracket);
+    let close = next_token(in p, element);
+    p.tokens.kind.try_get(bracket) == Option::Some(k_l_bracket())
+        && token_spells(in p.tokens, element, in src, in INT_TYPE)
+        && p.tokens.kind.try_get(close) == Option::Some(k_r_bracket())
+}
+
 struct Affine {
-    coeff: ChunkSeq[i64],
+    coeff: ChunkSeq[Int],
     value: Int
 }
+
+enum IntegerOption {
+    IntegerOptionAbsent,
+    IntegerOptionPresent(Affine)
+}
+
+pub fn option_column(in p: Parser) -> Option[u64] {
+    if p.integer_option_count == 0 || kind(in p) != k_lower() {
+        return Option::None;
+    }
+    let symbol = token_sym(in p.tokens, p.pos);
+    if self::integer_match::payload_column(in p, symbol) != Option::None {
+        return Option::None;
+    }
+    for i in 0..p.params.len() {
+        if p.params.try_get(i) == Option::Some(symbol)
+            && p.integer_options.try_get(i).unwrap_or(0) != 0
+        {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+pub fn option_present(in p: Parser, column: u64) -> bool {
+    let index = p.integer_options.try_get(column).unwrap_or(0);
+    if index == 0 {
+        return false;
+    }
+    let bit = wrapping_shl_u64(1, wrapping_u32(wrapping_sub(index, 1)));
+    (p.integer_option_case & bit) != 0
+}
+
+fn option_term(inout p: Parser, in src: Slice[u8]) -> Option[IntegerOption] {
+    if let Option::Some(column) = option_column(in p) {
+        advance(inout p);
+        if !option_present(in p, column) {
+            return Option::Some(IntegerOption::IntegerOptionAbsent);
+        }
+        let mut value = Affine { coeff: ChunkSeq::new[Int](), value: zero() };
+        if !coefficient(inout value, column, in from_i64(1)) {
+            return Option::None;
+        }
+        return Option::Some(IntegerOption::IntegerOptionPresent(value));
+    }
+    if !take_word(inout p, in src, in OPTION) || !take(inout p, k_colon_colon()) {
+        return Option::None;
+    }
+    if take_word(inout p, in src, in NONE) {
+        return Option::Some(IntegerOption::IntegerOptionAbsent);
+    }
+    if !take_word(inout p, in src, in SOME) || !take(inout p, k_l_paren()) {
+        return Option::None;
+    }
+    let value = argument_form(inout p, in src)?;
+    if !take(inout p, k_r_paren()) {
+        return Option::None;
+    }
+    Option::Some(IntegerOption::IntegerOptionPresent(value))
+}
+
+pub fn constant_claim(origin: u64, valid: bool, inout rows: ChunkSeq[Edge]) {
+    let bound = from_i64(if valid { 0 } else { -1 });
+    rows.push(Edge { lhs: origin, rhs: origin, bound: bound });
+}
+
+fn option_comparison(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout rows: ChunkSeq[Edge],
+    inout linear: ChunkSeq[Row]
+) -> bool {
+    let left = match option_term(inout p, in src) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let origin = p.integer_origin;
+    if take(inout p, k_dot()) {
+        let expected = take_word(inout p, in src, in OPTION_PRESENT);
+        if (!expected && !take_word(inout p, in src, in OPTION_ABSENT))
+            || !take(inout p, k_l_paren())
+            || !take(inout p, k_r_paren())
+        {
+            return false;
+        }
+        let present = match left {
+            IntegerOption::IntegerOptionAbsent => false,
+            IntegerOption::IntegerOptionPresent(_) => true,
+        };
+        constant_claim(origin, present == expected, inout rows);
+        return true;
+    }
+    let equal = take(inout p, k_eq_eq());
+    if !equal && !take(inout p, k_ne()) {
+        return false;
+    }
+    let right = match option_term(inout p, in src) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    match left {
+        IntegerOption::IntegerOptionAbsent => {
+            let same = match right {
+                IntegerOption::IntegerOptionAbsent => true,
+                IntegerOption::IntegerOptionPresent(_) => false,
+            };
+            constant_claim(origin, same == equal, inout rows);
+            true
+        },
+        IntegerOption::IntegerOptionPresent(lhs) => match right {
+            IntegerOption::IntegerOptionAbsent => {
+                constant_claim(origin, !equal, inout rows);
+                true
+            },
+            IntegerOption::IntegerOptionPresent(rhs) => {
+                // Two Some constructors are equal exactly when their payloads
+                // are equal. Disequality needs a disjunction of linear rows.
+                if !equal {
+                    return false;
+                }
+                let mut difference = lhs;
+                if !accumulate_affine(inout difference, in rhs, in from_i64(-1)) {
+                    return false;
+                }
+                let scaled = difference_scale(in difference.coeff, origin);
+                emit_row(in difference, in scaled, false, false, inout rows, inout linear)
+                    && emit_row(in difference, in scaled, true, false, inout rows, inout linear)
+            },
+        },
+    }
+}
+
 fn parameter(inout p: Parser, in src: Slice[u8]) -> Option[u64] {
     if kind(in p) != k_lower() {
         return Option::None;
     }
     let sym = token_sym(in p.tokens, p.pos);
+    if let Option::Some(column) = self::integer_match::payload_column(in p, sym) {
+        advance(inout p);
+        return Option::Some(column);
+    }
     for i in 0..p.params.len() {
         if p.params.try_get(i) == Option::Some(sym) {
+            if p.integer_options.try_get(i).unwrap_or(0) != 0 {
+                return Option::None;
+            }
             advance(inout p);
             let projected = match p.integer_domains.try_get(i) {
                 Option::Some(value) => match value {
@@ -284,14 +468,15 @@ fn term(inout p: Parser, in src: Slice[u8], inout guards: ChunkSeq[Edge]) -> Opt
     guards.push(at_most(in end, in length));
     Option::Some(Term::SpanLength(start, end))
 }
-fn coefficient(inout expr: Affine, column: u64, factor: i64) -> bool {
-    if column >= expr.coeff.len() {
-        expr.coeff.resize(wrapping_add(column, 1), 0);
+fn coefficient(inout expr: Affine, column: u64, in factor: Int) -> bool {
+    for _ in expr.coeff.len()..wrapping_add(column, 1) {
+        expr.coeff.push(zero());
     }
-    match checked_add_i64(expr.coeff.try_get(column).unwrap_or(0), factor) {
-        Option::Some(v) => expr.coeff.try_set(column, v),
-        Option::None => false,
-    }
+    let value = match expr.coeff.try_get(column) {
+        Option::Some(prior) => add_int(in prior, in factor),
+        Option::None => return false,
+    };
+    limb_count(in value) <= MAX_INPUT_LIMBS && expr.coeff.try_set(column, sink value)
 }
 
 fn decimal(inout p: Parser, in src: Slice[u8]) -> Option[Int] {
@@ -308,70 +493,121 @@ fn decimal(inout p: Parser, in src: Slice[u8]) -> Option[Int] {
     value
 }
 
-fn accumulate(in total: Int, in delta: Int, factor: i64) -> Int {
-    if factor == 1 {
-        return add_int(in total, in delta);
+fn scaled_factor(in factor: Int, in literal: Int) -> Option[Int] {
+    let scaled = multiply(in factor, in literal);
+    if limb_count(in scaled) <= MAX_INPUT_LIMBS {
+        Option::Some(scaled)
+    } else {
+        Option::None
     }
-    if factor == -1 {
-        return subtract(in total, in delta);
-    }
-    let scale = from_i64(factor);
-    let scaled = multiply(in delta, in scale);
-    add_int(in total, in scaled)
 }
 
-fn scaled_factor(factor: i64, in literal: Int) -> Option[i64] {
-    match to_i64(in literal) {
-        Option::Some(v) => checked_mul_i64(factor, v),
+fn accumulate(inout expr: Affine, in delta: Int, in factor: Int) -> bool {
+    let total = if compare(in factor, in from_i64(1)) == 0 {
+        add_int(in expr.value, in delta)
+    } else if compare(in factor, in from_i64(-1)) == 0 {
+        subtract(in expr.value, in delta)
+    } else {
+        add_int(in expr.value, in multiply(in delta, in factor))
+    };
+    if limb_count(in total) > MAX_INPUT_LIMBS {
+        return false;
+    }
+    expr.value = total;
+    true
+}
+
+fn signed_decimal(inout p: Parser, in src: Slice[u8]) -> Option[Int] {
+    let negative = take(inout p, k_minus());
+    match decimal(inout p, in src) {
+        Option::Some(v) =>
+            Option::Some(
+                if negative {
+                    subtract(in zero(), in v)
+                } else {
+                    v
+                }
+            ),
         Option::None => Option::None,
     }
 }
+
+fn accumulate_affine(inout expr: Affine, in term: Affine, in factor: Int) -> bool {
+    let z = zero();
+    for column in 0..term.coeff.len() {
+        match term.coeff.try_get(column) {
+            Option::Some(v) => if compare(in v, in z) != 0 {
+                let scaled = match scaled_factor(in factor, in v) {
+                    Option::Some(value) => value,
+                    Option::None => return false,
+                };
+                if !coefficient(inout expr, column, in scaled) {
+                    return false;
+                }
+            },
+            Option::None => return false,
+        }
+    }
+    accumulate(inout expr, in term.value, in factor)
+}
+
 fn add(
     inout p: Parser,
     in src: Slice[u8],
     inout expr: Affine,
     inout products: ChunkSeq[Product],
     inout guards: ChunkSeq[Edge],
-    sign: i64,
+    in sign: Int,
     depth: u64
 ) -> bool {
     if depth >= MAX_NESTING {
         return false;
     }
-    let mut factor = sign;
+    let mut factor = copy_int(in sign);
     loop {
         if take(inout p, k_minus()) {
-            factor = match checked_sub_i64(0, factor) {
-                Option::Some(v) => v,
-                Option::None => return false,
-            };
+            factor = subtract(in zero(), in factor);
         }
         if take(inout p, k_l_paren()) {
+            let mut grouped = Affine { coeff: ChunkSeq::new[Int](), value: zero() };
             if !add(
                 inout p,
                 in src,
-                inout expr,
+                inout grouped,
                 inout products,
                 inout guards,
-                factor,
+                in from_i64(1),
                 wrapping_add(depth, 1)
             )
                 || !take(inout p, k_r_paren())
             {
                 return false;
             }
+            if take(inout p, k_star()) {
+                let literal = match signed_decimal(inout p, in src) {
+                    Option::Some(v) => v,
+                    Option::None => return false,
+                };
+                factor = match scaled_factor(in factor, in literal) {
+                    Option::Some(v) => v,
+                    Option::None => return false,
+                };
+            }
+            if !accumulate_affine(inout expr, in grouped, in factor) {
+                return false;
+            }
         } else if kind(in p) == k_lower() {
             match term(inout p, in src, inout guards) {
                 Option::Some(Term::Column(x)) => {
-                    let mut weight = factor;
+                    let mut weight = copy_int(in factor);
                     let column = if !take(inout p, k_star()) {
                         x
-                    } else if kind(in p) == k_int() {
-                        let literal = match decimal(inout p, in src) {
+                    } else if kind(in p) == k_int() || kind(in p) == k_minus() {
+                        let literal = match signed_decimal(inout p, in src) {
                             Option::Some(v) => v,
                             Option::None => return false,
                         };
-                        weight = match scaled_factor(factor, in literal) {
+                        weight = match scaled_factor(in factor, in literal) {
                             Option::Some(v) => v,
                             Option::None => return false,
                         };
@@ -386,27 +622,26 @@ fn add(
                             Option::None => return false
                         }
                     };
-                    if !coefficient(inout expr, column, weight) {
+                    if !coefficient(inout expr, column, in weight) {
                         return false;
                     }
                 },
                 Option::Some(Term::SpanLength(lo, hi)) => {
-                    let low_factor = match checked_sub_i64(0, factor) {
-                        Option::Some(v) => v,
-                        Option::None => return false,
-                    };
+                    let low_factor = subtract(in zero(), in factor);
                     if lo.column != p.integer_origin
-                        && !coefficient(inout expr, lo.column, low_factor)
+                        && !coefficient(inout expr, lo.column, in low_factor)
                     {
                         return false;
                     }
                     if hi.column != p.integer_origin
-                        && !coefficient(inout expr, hi.column, factor)
+                        && !coefficient(inout expr, hi.column, in factor)
                     {
                         return false;
                     }
                     let delta = subtract(in hi.offset, in lo.offset);
-                    expr.value = accumulate(in expr.value, in delta, factor);
+                    if !accumulate(inout expr, in delta, in factor) {
+                        return false;
+                    }
                 },
                 Option::None => return false,
             }
@@ -416,7 +651,7 @@ fn add(
                 Option::None => return false,
             };
             if take(inout p, k_star()) {
-                let weight = match scaled_factor(factor, in v) {
+                let weight = match scaled_factor(in factor, in v) {
                     Option::Some(s) => s,
                     Option::None => return false,
                 };
@@ -427,7 +662,7 @@ fn add(
                         inout expr,
                         inout products,
                         inout guards,
-                        weight,
+                        in weight,
                         wrapping_add(depth, 1)
                     )
                         || !take(inout p, k_r_paren())
@@ -437,78 +672,72 @@ fn add(
                 } else {
                     match term(inout p, in src, inout guards) {
                         Option::Some(Term::Column(column)) =>
-                            if !coefficient(inout expr, column, weight)
+                            if !coefficient(inout expr, column, in weight)
                         {
                             return false;
                         },
                         _ => return false,
                     }
                 }
-            } else {
-                expr.value = accumulate(in expr.value, in v, factor);
+            } else if !accumulate(inout expr, in v, in factor) {
+                return false;
             }
         } else {
             return false;
         }
         if take(inout p, k_plus()) {
-            factor = sign;
+            factor = copy_int(in sign);
         } else if take(inout p, k_minus()) {
-            factor = match checked_sub_i64(0, sign) {
-                Option::Some(v) => v,
-                Option::None => return false,
-            };
+            factor = subtract(in zero(), in sign);
         } else {
             return true;
         }
     }
 }
-copy struct ScaledDifference {
+struct ScaledDifference {
     plus: u64,
     minus: u64,
-    scale: i64
+    scale: Int
 }
 
-fn difference_scale(in coeff: ChunkSeq[i64], origin: u64) -> Option[ScaledDifference] {
-    let mut d = ScaledDifference { plus: origin, minus: origin, scale: 0 };
+fn difference_scale(in coeff: ChunkSeq[Int], origin: u64) -> Option[ScaledDifference] {
+    let mut d = ScaledDifference { plus: origin, minus: origin, scale: zero() };
+    let z = zero();
     for i in 0..coeff.len() {
-        let value = coeff.try_get(i).unwrap_or(0);
-        if value == 0 {
+        let value = match coeff.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        let sign = compare(in value, in z);
+        if sign == 0 {
             continue;
         }
-        if value > 0 && d.plus == origin {
+        if sign > 0 && d.plus == origin {
             d.plus = i;
-        } else if value < 0 && d.minus == origin {
+        } else if sign < 0 && d.minus == origin {
             d.minus = i;
         } else {
             return Option::None;
         }
-        let magnitude = if value > 0 {
-            value
-        } else {
-            match checked_sub_i64(0, value) {
-                Option::Some(v) => v,
-                Option::None => return Option::None,
-            }
-        };
-        if d.scale != 0 && d.scale != magnitude {
+        let magnitude = absolute(in value);
+        if compare(in d.scale, in z) != 0 && compare(in d.scale, in magnitude) != 0 {
             return Option::None;
         }
         d.scale = magnitude;
     }
-    if d.scale == 0 {
-        d.scale = 1;
+    if compare(in d.scale, in z) == 0 {
+        d.scale = from_i64(1);
     }
     Option::Some(d)
 }
 
-fn rounded_bound(sink bound: Int, positive_scale: i64) -> Option[Int] {
-    if positive_scale == 1 {
+fn rounded_bound(sink bound: Int, in positive_scale: Int) -> Option[Int] {
+    if compare(in positive_scale, in from_i64(1)) == 0 {
         return Option::Some(bound);
     }
-    let divisor = from_i64(positive_scale);
     // For integer v and positive c, c*v <= b iff v <= floor(b/c).
     // Euclidean division supplies this floor for negative bounds as well.
-    match div_rem(in bound, in divisor) {
+    match div_rem(in bound, in positive_scale) {
         Option::Some((quotient, _)) => Option::Some(quotient),
         Option::None => Option::None,
     }
@@ -521,12 +750,37 @@ fn comparison(
     inout rows: ChunkSeq[Edge],
     inout products: ChunkSeq[Product]
 ) -> bool {
-    if let Option::Some(id) = integer_predicate(in p) {
-        return expand_predicate(inout p, in src, id, inout rows);
+    let mut linear = ChunkSeq::new[Row]();
+    comparison_rows(inout p, in src, inout guards, inout rows, inout products, inout linear)
+        && linear.len() == 0
+}
+
+pub fn comparison_rows(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout guards: ChunkSeq[Edge],
+    inout rows: ChunkSeq[Edge],
+    inout products: ChunkSeq[Product],
+    inout linear: ChunkSeq[Row]
+) -> bool {
+    if kind(in p) == k_match() {
+        return self::integer_match::comparison(
+            inout p,
+            in src,
+            inout guards,
+            inout rows,
+            inout products,
+            inout linear
+        );
     }
-    let mut expr = Affine { coeff: ChunkSeq::new[i64](), value: zero() };
-    expr.coeff.resize(p.integer_origin, 0);
-    if !add(inout p, in src, inout expr, inout products, inout guards, 1, 0) {
+    if option_column(in p) != Option::None || spells(in p, in src, in OPTION) {
+        return option_comparison(inout p, in src, inout rows, inout linear);
+    }
+    if let Option::Some(id) = integer_predicate(in p) {
+        return expand_predicate(inout p, in src, id, inout rows, inout linear);
+    }
+    let mut expr = Affine { coeff: ChunkSeq::new[Int](), value: zero() };
+    if !add(inout p, in src, inout expr, inout products, inout guards, in from_i64(1), 0) {
         return false;
     }
     let op = kind(in p);
@@ -534,45 +788,91 @@ fn comparison(
         return false;
     }
     advance(inout p);
-    if !add(inout p, in src, inout expr, inout products, inout guards, -1, 0) {
+    if !add(inout p, in src, inout expr, inout products, inout guards, in from_i64(-1), 0) {
         return false;
     }
-    let scaled = match difference_scale(in expr.coeff, p.integer_origin) {
-        Option::Some(v) => v,
-        Option::None => return false,
-    };
+    let scaled = difference_scale(in expr.coeff, p.integer_origin);
+    if let Option::None = scaled {
+        if expr.coeff.len() > p.integer_origin || products.len() != 0 {
+            return false;
+        }
+    }
     if op == k_le() || op == k_lt() || op == k_eq_eq() {
-        let strict = from_i64(if op == k_lt() { -1 } else { 0 });
-        let bound = match rounded_bound(subtract(in strict, in expr.value), scaled.scale) {
-            Option::Some(v) => v,
-            Option::None => return false,
-        };
-        rows.push(Edge { lhs: scaled.plus, rhs: scaled.minus, bound: bound });
+        if !emit_row(in expr, in scaled, false, op == k_lt(), inout rows, inout linear) {
+            return false;
+        }
     }
     if op == k_ge() || op == k_gt() || op == k_eq_eq() {
-        let bound = if op == k_gt() {
-            let one = from_i64(1);
-            subtract(in expr.value, in one)
-        } else {
-            expr.value
-        };
-        let bound = match rounded_bound(sink bound, scaled.scale) {
-            Option::Some(v) => v,
-            Option::None => return false,
-        };
-        rows.push(Edge { lhs: scaled.minus, rhs: scaled.plus, bound: bound });
+        return emit_row(in expr, in scaled, true, op == k_gt(), inout rows, inout linear);
     }
     true
 }
+
+fn emit_row(
+    in expr: Affine,
+    in scaled: Option[ScaledDifference],
+    reverse: bool,
+    strict: bool,
+    inout rows: ChunkSeq[Edge],
+    inout linear: ChunkSeq[Row]
+) -> bool {
+    let shift = from_i64(if strict { -1 } else { 0 });
+    let bound = if reverse {
+        add_int(in expr.value, in shift)
+    } else {
+        subtract(in shift, in expr.value)
+    };
+    match scaled {
+        Option::Some(d) => {
+            let rounded = match rounded_bound(sink bound, in d.scale) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            let (lhs, rhs) = if reverse {
+                (d.minus, d.plus)
+            } else {
+                (d.plus, d.minus)
+            };
+            rows.push(Edge { lhs: lhs, rhs: rhs, bound: rounded });
+        },
+        Option::None => linear.push(linear_row(in expr, reverse, sink bound)),
+    }
+    true
+}
+
+fn linear_row(in expr: Affine, negate: bool, sink bound: Int) -> Row {
+    let mut coefficients = ChunkSeq::new[Int]();
+    for coefficient in expr.coeff {
+        coefficients.push(
+            if negate {
+                subtract(in zero(), in coefficient)
+            } else {
+                copy_int(in coefficient)
+            }
+        );
+    }
+    Row { coefficients: coefficients, bound: bound }
+}
+
 struct Clause {
     start: u64,
     end: u64,
     condition_start: u64,
     condition_end: u64,
-    edge: Edge
+    linear_condition_start: u64,
+    linear_condition_end: u64,
+    claim: Constraint
 }
 fn unconditional(start: u64, end: u64, sink edge: Edge) -> Clause {
-    Clause { start: start, end: end, condition_start: 0, condition_end: 0, edge: edge }
+    Clause {
+        start: start,
+        end: end,
+        condition_start: 0,
+        condition_end: 0,
+        linear_condition_start: 0,
+        linear_condition_end: 0,
+        claim: Constraint::IntegerDifference(edge)
+    }
 }
 fn starts_extensional(in p: Parser) -> bool {
     if kind(in p) != k_lower() {
@@ -656,7 +956,9 @@ fn extensional(
             end: p.last_end,
             condition_start: position,
             condition_end: conditions.len(),
-            edge: copy_edge(in edge)
+            linear_condition_start: 0,
+            linear_condition_end: 0,
+            claim: Constraint::IntegerDifference(copy_edge(in edge))
         });
     }
     true
@@ -748,7 +1050,9 @@ fn order_call(
         end: p.last_end,
         condition_start: position,
         condition_end: conditions.len(),
-        edge: Edge { lhs: x, rhs: y, bound: zero() }
+        linear_condition_start: 0,
+        linear_condition_end: 0,
+        claim: Constraint::IntegerDifference(Edge { lhs: x, rhs: y, bound: zero() })
     });
     true
 }
@@ -817,6 +1121,7 @@ fn scoped_assertions(
         }
         let mut products = ChunkSeq::new[Product]();
         let mut goals = ChunkSeq::new[Edge]();
+        let mut affine_goals = ChunkSeq::new[Row]();
         let mut guards = ChunkSeq::new[Edge]();
         let mut ring_status = VERIFIED;
         loop {
@@ -825,9 +1130,17 @@ fn scoped_assertions(
                     ring_status = v;
                 },
                 Option::None => {
-                    if !comparison(inout p, in src, inout guards, inout goals, inout products)
+                    if !comparison_rows(
+                        inout p,
+                        in src,
+                        inout guards,
+                        inout goals,
+                        inout products,
+                        inout affine_goals
+                    )
                         || guards.len() != 0
-                        || goals.len() > MAX_CONSTRAINTS
+                        || wrapping_add(goals.len(), affine_goals.len()) > MAX_CONSTRAINTS
+                        || (products.len() != 0 && affine_goals.len() != 0)
                     {
                         return unlocated(INVALID);
                     }
@@ -859,6 +1172,20 @@ fn scoped_assertions(
                 return Report { status: status, start: start, end: p.last_end };
             }
         }
+        let no_assumptions = ChunkSeq::new[Row]();
+        for row in affine_goals {
+            let goal = Option::Some(Constraint::IntegerLinear(copy_row(in row)));
+            let status = contradiction(
+                p.integer_origin,
+                in local,
+                in no_assumptions,
+                in goal,
+                budget
+            );
+            if status != VERIFIED {
+                return Report { status: status, start: start, end: p.last_end };
+            }
+        }
         checked = wrapping_add(checked, 1);
     }
     unlocated(VERIFIED)
@@ -874,25 +1201,36 @@ struct Measure {
 // The difference fragment represents an actual argument as a parameter plus
 // an integer constant. A constant argument uses the zero column.
 fn affine_argument(inout p: Parser, in src: Slice[u8]) -> Option[Endpoint] {
-    let mut expr = Affine { coeff: ChunkSeq::new[i64](), value: zero() };
+    let expr = argument_form(inout p, in src)?;
+    let mut column = p.integer_origin;
+    for i in 0..expr.coeff.len() {
+        let factor = match expr.coeff.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if compare(in factor, in from_i64(1)) == 0
+            && column == p.integer_origin
+            && i < p.params.len()
+        {
+            column = i;
+        } else if compare(in factor, in zero()) != 0 {
+            return Option::None;
+        }
+    }
+    Option::Some(Endpoint { column: column, offset: expr.value })
+}
+
+fn argument_form(inout p: Parser, in src: Slice[u8]) -> Option[Affine] {
+    let mut expr = Affine { coeff: ChunkSeq::new[Int](), value: zero() };
     let mut products = ChunkSeq::new[Product]();
     let mut guards = ChunkSeq::new[Edge]();
-    if !add(inout p, in src, inout expr, inout products, inout guards, 1, 0)
+    if !add(inout p, in src, inout expr, inout products, inout guards, in from_i64(1), 0)
         || products.len() != 0
         || guards.len() != 0
     {
         return Option::None;
     }
-    let mut column = p.integer_origin;
-    for i in 0..expr.coeff.len() {
-        let factor = expr.coeff.try_get(i).unwrap_or(0);
-        if factor == 1 && column == p.integer_origin && i < p.params.len() {
-            column = i;
-        } else if factor != 0 {
-            return Option::None;
-        }
-    }
-    Option::Some(Endpoint { column: column, offset: expr.value })
+    Option::Some(expr)
 }
 
 fn call_arguments(inout p: Parser, in src: Slice[u8], arity: u64) -> Option[ChunkSeq[Endpoint]] {
@@ -965,6 +1303,9 @@ fn integer_predicate(in p: Parser) -> Option[u64] {
         return Option::None;
     }
     let symbol = token_sym(in p.tokens, p.pos);
+    if self::integer_match::payload_column(in p, symbol) != Option::None {
+        return Option::None;
+    }
     for name in p.params {
         if name == symbol {
             return Option::None;
@@ -985,32 +1326,99 @@ fn expand_predicate(
     inout p: Parser,
     in src: Slice[u8],
     id: u64,
-    inout rows: ChunkSeq[Edge]
+    inout rows: ChunkSeq[Edge],
+    inout linear: ChunkSeq[Row]
 ) -> bool {
     let arity = match p.int_predicates.try_get(id) {
         Option::Some(v) => v.arity,
         Option::None => return false,
     };
     advance(inout p);
-    let arguments = match call_arguments(inout p, in src, arity) {
+    if !take(inout p, k_l_paren()) {
+        return false;
+    }
+    let mut arguments = ChunkSeq::new[Affine]();
+    for i in 0..arity {
+        if i != 0 && !take(inout p, k_comma()) {
+            return false;
+        }
+        match argument_form(inout p, in src) {
+            Option::Some(v) => arguments.push(sink v),
+            Option::None => return false,
+        }
+    }
+    if !take(inout p, k_r_paren()) {
+        return false;
+    }
+    let predicate = match p.int_predicates.try_get(id) {
         Option::Some(v) => v,
         Option::None => return false,
     };
-    match p.int_predicates.try_get(id) {
-        Option::Some(predicate) => {
-            if wrapping_add(rows.len(), predicate.rows.len()) > MAX_CONSTRAINTS {
-                return false;
+    if wrapping_add(
+        wrapping_add(rows.len(), linear.len()),
+        wrapping_add(predicate.rows.differences.len(), predicate.rows.affine.len())
+    )
+        > MAX_CONSTRAINTS
+    {
+        return false;
+    }
+    for edge in predicate.rows.differences {
+        let mut expr = Affine {
+            coeff: ChunkSeq::new[Int](),
+            value: subtract(in zero(), in edge.bound)
+        };
+        if !substitute_argument(inout expr, in arguments, edge.lhs, in from_i64(1))
+            || !substitute_argument(inout expr, in arguments, edge.rhs, in from_i64(-1))
+            || !emit_substitution(in expr, p.integer_origin, inout rows, inout linear)
+        {
+            return false;
+        }
+    }
+    for row in predicate.rows.affine {
+        let mut expr = Affine {
+            coeff: ChunkSeq::new[Int](),
+            value: subtract(in zero(), in row.bound)
+        };
+        for column in 0..row.coefficients.len() {
+            match row.coefficients.try_get(column) {
+                Option::Some(factor) =>
+                    if !substitute_argument(inout expr, in arguments, column, in factor)
+                {
+                    return false;
+                },
+                Option::None => return false,
             }
-            for row in predicate.rows {
-                match substitute_edge(in arguments, arity, p.integer_origin, in row) {
-                    Option::Some(v) => rows.push(sink v),
-                    Option::None => return false,
-                }
-            }
-        },
-        Option::None => return false,
+        }
+        if !emit_substitution(in expr, p.integer_origin, inout rows, inout linear) {
+            return false;
+        }
     }
     true
+}
+
+fn substitute_argument(
+    inout expr: Affine,
+    in args: ChunkSeq[Affine],
+    column: u64,
+    in factor: Int
+) -> bool {
+    if column == args.len() || compare(in factor, in zero()) == 0 {
+        return true;
+    }
+    match args.try_get(column) {
+        Option::Some(arg) => accumulate_affine(inout expr, in arg, in factor),
+        Option::None => false,
+    }
+}
+
+fn emit_substitution(
+    in expr: Affine,
+    origin: u64,
+    inout rows: ChunkSeq[Edge],
+    inout linear: ChunkSeq[Row]
+) -> bool {
+    let scaled = difference_scale(in expr.coeff, origin);
+    emit_row(in expr, in scaled, false, false, inout rows, inout linear)
 }
 
 fn measure_status(status: u64) -> u64 {
@@ -1105,7 +1513,7 @@ fn guarded_call(
 pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report) {
     let invalid = unlocated(INVALID);
     let signature_start = w32(in p.tokens.start, p.pos);
-    let name = match signature(inout p, in src, true, true) {
+    let mut name = match signature(inout p, in src, true, true) {
         Option::Some(v) => v,
         Option::None => return (String::new(), invalid),
     };
@@ -1114,12 +1522,59 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
     if p.integer_origin >= MAX_COLUMNS {
         return (name, invalid);
     }
+    if p.integer_option_count == 0 {
+        return check_body(inout p, in src, signature_start, signature_end, sink name, budget);
+    }
+    for sequence in p.sequence_params {
+        if sequence {
+            return (name, invalid);
+        }
+    }
+    let start = p.pos;
+    let cases = wrapping_shl_u64(1, wrapping_u32(p.integer_option_count));
+    let mut outcome = unlocated(VACUOUS);
+    // A None carries no facts about the payload column. A Some carries an
+    // arbitrary mathematical Int there; the two tags exhaust the input type.
+    for tag in 0..cases {
+        p.pos = start;
+        p.last_end = signature_end;
+        p.integer_option_case = tag;
+        p.ordered.truncate(0);
+        p.sequence_aliases.truncate(0);
+        let (next, result) = check_body(
+            inout p,
+            in src,
+            signature_start,
+            signature_end,
+            sink name,
+            budget
+        );
+        name = next;
+        if result.status == VERIFIED {
+            outcome = result;
+        } else if result.status != VACUOUS {
+            return (name, result);
+        }
+    }
+    (name, outcome)
+}
+
+fn check_body(
+    inout p: Parser,
+    in src: Slice[u8],
+    signature_start: u64,
+    signature_end: u64,
+    sink name: String,
+    budget: u64
+) -> (String, Report) {
+    let invalid = unlocated(INVALID);
     let base = p.params.len();
     p.ordered.resize(base, false);
     for i in 0..base {
         p.sequence_aliases.push(i);
     }
     let mut required = ChunkSeq::new[Edge]();
+    let mut linear_required = ChunkSeq::new[Row]();
     // The length image of finite integer sequences is exactly the nonnegative
     // integers, since each such length is realized by an all-zero sequence.
     for i in 0..p.sequence_params.len() {
@@ -1131,6 +1586,8 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
     let mut goals = ChunkSeq::new[Clause]();
     let mut products = ChunkSeq::new[Product]();
     let mut conditions = ChunkSeq::new[Edge]();
+    let mut linear_conditions = ChunkSeq::new[Row]();
+    let mut linear_active = false;
     let mut decreases = Measure {
         present: false,
         term: Endpoint { column: p.integer_origin, offset: zero() },
@@ -1154,18 +1611,27 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
             break;
         }
         let mut edges = ChunkSeq::new[Edge]();
+        let mut rows = ChunkSeq::new[Row]();
         let condition_start = conditions.len();
+        let linear_condition_start = linear_conditions.len();
         let quantified = post && take_word(inout p, in src, in self::integer_binders::UNIVERSAL);
         if quantified {
-            if !self::integer_binders::bind(inout p, in src) {
+            if p.integer_option_count != 0 || !self::integer_binders::bind(inout p, in src) {
                 return (name, invalid);
             }
             if take(inout p, k_l_paren()) {
                 loop {
                     let mut defined = ChunkSeq::new[Edge]();
-                    if !comparison(inout p, in src, inout defined, inout conditions, inout products)
+                    if !comparison_rows(
+                        inout p,
+                        in src,
+                        inout defined,
+                        inout conditions,
+                        inout products,
+                        inout linear_conditions
+                    )
                         || defined.len() != 0
-                        || conditions.len() > MAX_CONSTRAINTS
+                        || wrapping_add(conditions.len(), linear_conditions.len()) > MAX_CONSTRAINTS
                     {
                         return (name, invalid);
                     }
@@ -1229,10 +1695,17 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
                 },
                 Option::None => {},
             }
-            if !comparison(inout p, in src, inout guards, inout edges, inout products)
+            if !comparison_rows(
+                inout p,
+                in src,
+                inout guards,
+                inout edges,
+                inout products,
+                inout rows
+            )
                 || wrapping_add(
-                    wrapping_add(required.len(), goals.len()),
-                    wrapping_add(edges.len(), guards.len())
+                    wrapping_add(wrapping_add(required.len(), linear_required.len()), goals.len()),
+                    wrapping_add(wrapping_add(edges.len(), rows.len()), guards.len())
                 )
                     > MAX_CONSTRAINTS
             {
@@ -1266,12 +1739,20 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
                 for e in edges {
                     required.push(copy_edge(in e));
                 }
+                for row in rows {
+                    linear_required.push(copy_row(in row));
+                }
                 edges.truncate(0);
+                rows.truncate(0);
             }
             if !take(inout p, k_and()) {
                 break;
             }
         }
+        linear_active = linear_active
+            || linear_required.len() != 0
+            || rows.len() != 0
+            || linear_conditions.len() != 0;
         if post {
             if quantified {
                 if !take(inout p, k_r_paren()) {
@@ -1282,18 +1763,42 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
                 p.word_elements.truncate(base);
                 p.integer_domains.truncate(base);
             }
-            for e in edges {
+            let condition_end = conditions.len();
+            let linear_condition_end = linear_conditions.len();
+            let end = p.last_end;
+            for edge in edges {
                 goals.push(Clause {
                     start: start,
-                    end: p.last_end,
+                    end: end,
                     condition_start: condition_start,
-                    condition_end: if quantified {
-                        conditions.len()
-                    } else {
-                        condition_start
-                    },
-                    edge: copy_edge(in e)
+                    condition_end: condition_end,
+                    linear_condition_start: linear_condition_start,
+                    linear_condition_end: linear_condition_end,
+                    claim: Constraint::IntegerDifference(copy_edge(in edge))
                 });
+            }
+            for row in rows {
+                goals.push(Clause {
+                    start: start,
+                    end: end,
+                    condition_start: condition_start,
+                    condition_end: condition_end,
+                    linear_condition_start: linear_condition_start,
+                    linear_condition_end: linear_condition_end,
+                    claim: Constraint::IntegerLinear(copy_row(in row))
+                });
+            }
+        }
+    }
+    if linear_active {
+        // Integer assignments to abstract products or sequence observations
+        // do not by themselves witness feasible source inputs.
+        if products.len() != 0 {
+            return (name, invalid);
+        }
+        for sequence in p.sequence_params {
+            if sequence {
+                return (name, invalid);
             }
         }
     }
@@ -1313,7 +1818,11 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
     }
     let symbol = p.declared.try_get(wrapping_sub(p.declared.len(), 1)).unwrap_or(0);
     if spells(in p, in src, in IF) {
-        if !decreases.present || products.len() != 0 {
+        if !decreases.present
+            || products.len() != 0
+            || linear_required.len() != 0
+            || p.integer_option_count != 0
+        {
             return (name, invalid);
         }
         for i in 0..p.params.len() {
@@ -1346,18 +1855,34 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
         return (name, invalid);
     }
     element_bounds(in p.observed_reads, p.integer_origin, inout required);
-    match decide(
-        p.integer_origin,
-        in products,
-        in p.observed_reads,
-        in p.ordered,
-        in p.sequence_aliases,
-        inout required,
-        budget
-    ) {
-        Status::ProductModel => {},
-        Status::ProductConflict => return (name, unlocated(VACUOUS)),
-        Status::ProductUnknown => return (name, unlocated(UNKNOWN)),
+    if linear_required.len() != 0 {
+        let status = contradiction(
+            p.integer_origin,
+            in required,
+            in linear_required,
+            in Option::None,
+            budget
+        );
+        if status == VERIFIED {
+            return (name, unlocated(VACUOUS));
+        }
+        if status != REFUTED {
+            return (name, unlocated(UNKNOWN));
+        }
+    } else {
+        match decide(
+            p.integer_origin,
+            in products,
+            in p.observed_reads,
+            in p.ordered,
+            in p.sequence_aliases,
+            inout required,
+            budget
+        ) {
+            Status::ProductModel => {},
+            Status::ProductConflict => return (name, unlocated(VACUOUS)),
+            Status::ProductUnknown => return (name, unlocated(UNKNOWN)),
+        }
     }
     for g in goals {
         let original = required.len();
@@ -1367,8 +1892,27 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
                 Option::None => return (name, invalid),
             }
         }
-        let status = obligation(in p, in products, inout required, in g.edge, budget);
+        let linear_original = linear_required.len();
+        for i in g.linear_condition_start..g.linear_condition_end {
+            match linear_conditions.try_get(i) {
+                Option::Some(row) => linear_required.push(copy_row(in row)),
+                Option::None => return (name, invalid),
+            }
+        }
+        let status = match g.claim {
+            Constraint::IntegerDifference(edge) => if linear_required.len() == 0 {
+                obligation(in p, in products, inout required, in edge, budget)
+            } else {
+                let claim = Option::Some(Constraint::IntegerDifference(copy_edge(in edge)));
+                contradiction(p.integer_origin, in required, in linear_required, in claim, budget)
+            },
+            Constraint::IntegerLinear(row) => {
+                let claim = Option::Some(Constraint::IntegerLinear(copy_row(in row)));
+                contradiction(p.integer_origin, in required, in linear_required, in claim, budget)
+            },
+        };
         required.truncate(original);
+        linear_required.truncate(linear_original);
         if status != VERIFIED {
             return (name, Report { status: status, start: g.start, end: g.end });
         }
@@ -1376,7 +1920,12 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
     if decreases.present {
         let origin = Endpoint { column: p.integer_origin, offset: zero() };
         let nonnegative = at_most(in origin, in decreases.term);
-        let status = obligation(in p, in products, inout required, in nonnegative, budget);
+        let status = if linear_required.len() == 0 {
+            obligation(in p, in products, inout required, in nonnegative, budget)
+        } else {
+            let claim = Option::Some(Constraint::IntegerDifference(nonnegative));
+            contradiction(p.integer_origin, in required, in linear_required, in claim, budget)
+        };
         if status != VERIFIED {
             return (
                 name,

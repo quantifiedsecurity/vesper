@@ -1,0 +1,160 @@
+// Exact inequalities for mathematical integers and scalar views. IntegerDifference
+// rows refer to a distinguished zero column; affine rows omit it.
+use @vesper-std/verify::{Int, zero, from_i64, copy_int, subtract};
+use @vesper/sundance::big_lia::{MAX_ROWS, find_integer_conflict, find_linear_conflict};
+use @vesper/sundance::simplex::find_integer_model;
+use @vesper/sundance::difference::{Edge, copy_edge};
+use @vesper/coma::contract::{REFUTED, VERIFIED, UNKNOWN};
+
+pub struct Row {
+    pub coefficients: ChunkSeq[Int],
+    pub bound: Int
+}
+
+pub enum Constraint {
+    IntegerDifference(Edge),
+    IntegerLinear(Row)
+}
+
+pub struct Conjunction {
+    pub differences: ChunkSeq[Edge],
+    pub affine: ChunkSeq[Row]
+}
+
+pub fn empty() -> Conjunction {
+    Conjunction { differences: ChunkSeq::new[Edge](), affine: ChunkSeq::new[Row]() }
+}
+
+pub fn copy_conjunction(in original: Conjunction) -> Conjunction {
+    let mut copy = empty();
+    for edge in original.differences {
+        copy.differences.push(copy_edge(in edge));
+    }
+    for row in original.affine {
+        copy.affine.push(copy_row(in row));
+    }
+    copy
+}
+
+pub fn copy_row(in row: Row) -> Row {
+    let mut coefficients = ChunkSeq::new[Int]();
+    for v in row.coefficients {
+        coefficients.push(copy_int(in v));
+    }
+    Row { coefficients: coefficients, bound: copy_int(in row.bound) }
+}
+
+struct System {
+    coefficients: ChunkSeq[Int],
+    bounds: ChunkSeq[Int]
+}
+
+fn opposite(in weight: Int, negate: bool) -> Int {
+    if negate {
+        subtract(in zero(), in weight)
+    } else {
+        copy_int(in weight)
+    }
+}
+
+fn bound(in weight: Int, negate: bool) -> Int {
+    if negate {
+        // An integer cannot lie between the input bound and its successor.
+        subtract(in from_i64(-1), in weight)
+    } else {
+        copy_int(in weight)
+    }
+}
+
+fn push_difference(inout s: System, in edge: Edge, columns: u64, negate: bool) {
+    for column in 0..columns {
+        let coefficient = if edge.lhs == edge.rhs {
+            0
+        } else if column == edge.lhs {
+            1
+        } else if column == edge.rhs {
+            -1
+        } else {
+            0
+        };
+        s.coefficients.push(from_i64(
+            if negate {
+                wrapping_sub(0, coefficient)
+            } else {
+                coefficient
+            }
+        ));
+    }
+    s.bounds.push(bound(in edge.bound, negate));
+}
+
+fn push_linear(inout s: System, in row: Row, columns: u64, negate: bool) {
+    for column in 0..columns {
+        match row.coefficients.try_get(column) {
+            Option::Some(v) => s.coefficients.push(opposite(in v, negate)),
+            Option::None => s.coefficients.push(zero()),
+        }
+    }
+    s.bounds.push(bound(in row.bound, negate));
+}
+
+// VERIFIED means an independently checked contradiction. REFUTED means the
+// rows, including the negated goal if present, have a checked integer model.
+pub fn contradiction(
+    columns: u64,
+    in differences: ChunkSeq[Edge],
+    in rows: ChunkSeq[Row],
+    in goal: Option[Constraint],
+    budget: u64
+) -> u64 {
+    let extra = match goal {
+        Option::Some(_) => 1,
+        Option::None => 0,
+    };
+    if budget == 0 || wrapping_add(wrapping_add(differences.len(), rows.len()), extra) > MAX_ROWS {
+        return UNKNOWN;
+    }
+    let mut system = System { coefficients: ChunkSeq::new[Int](), bounds: ChunkSeq::new[Int]() };
+    for edge in differences {
+        push_difference(inout system, in edge, columns, false);
+    }
+    for row in rows {
+        push_linear(inout system, in row, columns, false);
+    }
+    match goal {
+        Option::Some(claim) => match claim {
+            Constraint::IntegerDifference(edge) =>
+                push_difference(inout system, in edge, columns, true),
+            Constraint::IntegerLinear(row) => push_linear(inout system, in row, columns, true),
+        },
+        Option::None => {},
+    }
+    if let Option::Some(model) = find_integer_model(
+        columns,
+        inout system.coefficients,
+        inout system.bounds,
+        budget
+    ) {
+        return REFUTED;
+    }
+    if let Option::Some(proof) = find_linear_conflict(
+        columns,
+        in system.coefficients,
+        in system.bounds,
+        budget,
+        budget
+    ) {
+        return VERIFIED;
+    }
+    match find_integer_conflict(
+        columns,
+        in system.coefficients,
+        in system.bounds,
+        budget,
+        budget,
+        budget
+    ) {
+        Option::Some(proof) => VERIFIED,
+        Option::None => UNKNOWN,
+    }
+}

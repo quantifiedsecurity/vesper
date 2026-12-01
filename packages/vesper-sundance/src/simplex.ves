@@ -1,13 +1,16 @@
 // Exact dual-simplex feasibility search for unrestricted rational variables.
 // Each dictionary row has a positive coefficient on its basic variable.
 // Splitting x into x+ - x- makes all dictionary variables nonnegative.
-use @vesper-std/verify::{Int, zero, from_i64, copy_int, compare, multiply, subtract, limb_count};
+use @vesper-std/verify::{
+    Int, zero, from_i64, copy_int, compare, multiply, subtract, add, div_rem, limb_count
+};
 use @vesper/cert::big_farkas::check_conflict;
 
 const MAX_ROWS: u64 = 48;
 const MAX_COLUMNS: u64 = 32;
 const MAX_LIMBS: u64 = 32;
 const SIGNED_PARTS: u64 = 2;
+const MAX_INTEGER_BRANCH_DEPTH: u64 = 16;
 
 struct Tableau {
     cells: ChunkSeq[Int],
@@ -130,17 +133,21 @@ fn pivot(inout t: Tableau, leaving: u64, entering: u64, inout remaining: u64) ->
     t.basis.try_set(leaving, entering)
 }
 
-pub fn find_conflict(
+enum Search {
+    SimplexFeasible(Tableau),
+    SimplexConflict(Tableau, u64),
+    SimplexUnresolved
+}
+
+fn search(
     columns: u64,
     in coefficients: ChunkSeq[Int],
     in bounds: ChunkSeq[Int],
-    work_budget: u64,
-    kernel_budget: u64
-) -> Option[ChunkSeq[Int]] {
-    let mut remaining = work_budget;
+    inout remaining: u64
+) -> Search {
     let mut t = match tableau(columns, in coefficients, in bounds, inout remaining) {
         Option::Some(v) => v,
-        Option::None => return Option::None,
+        Option::None => return Search::SimplexUnresolved,
     };
     let z = zero();
     loop {
@@ -149,7 +156,7 @@ pub fn find_conflict(
         let mut first = t.rhs;
         for r in 0..t.basis.len() {
             if !spend(inout remaining, 1) {
-                return Option::None;
+                return Search::SimplexUnresolved;
             }
             let basic = t.basis.try_get(r).unwrap_or(t.rhs);
             let bound = cell(in t, r, t.rhs);
@@ -159,12 +166,12 @@ pub fn find_conflict(
             }
         }
         if leaving == t.basis.len() {
-            return Option::None;
+            return Search::SimplexFeasible(t);
         }
         let mut entering = t.rhs;
         for j in 0..t.rhs {
             if !spend(inout remaining, 1) {
-                return Option::None;
+                return Search::SimplexUnresolved;
             }
             let v = cell(in t, leaving, j);
             if compare(in v, in z) < 0 {
@@ -173,19 +180,171 @@ pub fn find_conflict(
             }
         }
         if entering == t.rhs {
-            let mut weights = ChunkSeq::new[Int]();
-            for j in t.slacks..t.rhs {
-                weights.push(cell(in t, leaving, j));
-            }
-            if check_conflict(columns, in coefficients, in bounds, in weights, kernel_budget) {
-                return Option::Some(weights);
-            }
-            return Option::None;
+            return Search::SimplexConflict(t, leaving);
         }
         if !pivot(inout t, leaving, entering, inout remaining) {
-            return Option::None;
+            return Search::SimplexUnresolved;
         }
     }
+}
+
+pub fn find_conflict(
+    columns: u64,
+    in coefficients: ChunkSeq[Int],
+    in bounds: ChunkSeq[Int],
+    work_budget: u64,
+    kernel_budget: u64
+) -> Option[ChunkSeq[Int]] {
+    let mut remaining = work_budget;
+    let (t, leaving) = match search(columns, in coefficients, in bounds, inout remaining) {
+        Search::SimplexConflict(t, row) => (t, row),
+        _ => return Option::None,
+    };
+    let mut weights = ChunkSeq::new[Int]();
+    for j in t.slacks..t.rhs {
+        weights.push(cell(in t, leaving, j));
+    }
+    if check_conflict(columns, in coefficients, in bounds, in weights, kernel_budget) {
+        Option::Some(weights)
+    } else {
+        Option::None
+    }
+}
+
+fn fraction(in t: Tableau, variable: u64) -> (Int, Int) {
+    for row in 0..t.basis.len() {
+        if t.basis.try_get(row) == Option::Some(variable) {
+            return (cell(in t, row, t.rhs), cell(in t, row, variable));
+        }
+    }
+    (zero(), from_i64(1))
+}
+
+fn rounded_model(
+    in t: Tableau,
+    columns: u64,
+    inout fractional: u64,
+    inout remaining: u64
+) -> Option[ChunkSeq[Int]] {
+    let mut values = ChunkSeq::new[Int]();
+    let z = zero();
+    for column in 0..columns {
+        if !spend(inout remaining, wrapping_add(t.basis.len(), t.basis.len())) {
+            return Option::None;
+        }
+        let variable = wrapping_mul(column, SIGNED_PARTS);
+        let (positive, pd) = fraction(in t, variable);
+        let (negative, nd) = fraction(in t, wrapping_add(variable, 1));
+        let numerator = subtract(in multiply(in positive, in nd), in multiply(in negative, in pd));
+        let denominator = multiply(in pd, in nd);
+        if compare(in denominator, in z) <= 0 {
+            return Option::None;
+        }
+        match div_rem(in numerator, in denominator) {
+            Option::Some((floor, remainder)) => {
+                if fractional == columns && compare(in remainder, in z) != 0 {
+                    fractional = column;
+                }
+                values.push(sink floor);
+            },
+            Option::None => return Option::None,
+        }
+    }
+    Option::Some(values)
+}
+
+fn validates(
+    in coefficients: ChunkSeq[Int],
+    in bounds: ChunkSeq[Int],
+    in values: ChunkSeq[Int],
+    inout remaining: u64
+) -> bool {
+    let columns = values.len();
+    for row in 0..bounds.len() {
+        if !spend(inout remaining, wrapping_add(columns, 1)) {
+            return false;
+        }
+        let mut total = zero();
+        for column in 0..columns {
+            let index = wrapping_add(wrapping_mul(row, columns), column);
+            match coefficients.try_get(index) {
+                Option::Some(a) => match values.try_get(column) {
+                    Option::Some(x) => total = add(in total, in multiply(in a, in x)),
+                    Option::None => return false,
+                },
+                Option::None => return false,
+            }
+        }
+        match bounds.try_get(row) {
+            Option::Some(bound) => if compare(in total, in bound) > 0 {
+                return false;
+            },
+            Option::None => return false,
+        }
+    }
+    true
+}
+
+fn integer_search(
+    columns: u64,
+    inout coefficients: ChunkSeq[Int],
+    inout bounds: ChunkSeq[Int],
+    depth: u64,
+    inout remaining: u64
+) -> Option[ChunkSeq[Int]] {
+    let t = match search(columns, in coefficients, in bounds, inout remaining) {
+        Search::SimplexFeasible(t) => t,
+        _ => return Option::None,
+    };
+    let mut fractional = columns;
+    let values = match rounded_model(in t, columns, inout fractional, inout remaining) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if validates(in coefficients, in bounds, in values, inout remaining) {
+        return Option::Some(values);
+    }
+    if depth >= MAX_INTEGER_BRANCH_DEPTH || bounds.len() >= MAX_ROWS || fractional == columns {
+        return Option::None;
+    }
+    let floor = match values.try_get(fractional) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    // These two branches partition the integers at the fractional value.
+    let coefficient_count = coefficients.len();
+    let bound_count = bounds.len();
+    for column in 0..columns {
+        coefficients.push(from_i64(if column == fractional { 1 } else { 0 }));
+    }
+    bounds.push(copy_int(in floor));
+    let next = wrapping_add(depth, 1);
+    let left = integer_search(columns, inout coefficients, inout bounds, next, inout remaining);
+    coefficients.truncate(coefficient_count);
+    bounds.truncate(bound_count);
+    if let Option::Some(v) = left {
+        return Option::Some(v);
+    }
+    for column in 0..columns {
+        coefficients.push(from_i64(if column == fractional { -1 } else { 0 }));
+    }
+    bounds.push(subtract(in from_i64(-1), in floor));
+    let right = integer_search(columns, inout coefficients, inout bounds, next, inout remaining);
+    coefficients.truncate(coefficient_count);
+    bounds.truncate(bound_count);
+    right
+}
+
+// A result is an integer assignment checked against every original inequality.
+// Failure to construct a model says nothing about feasibility.
+pub fn find_integer_model(
+    columns: u64,
+    inout coefficients: ChunkSeq[Int],
+    inout bounds: ChunkSeq[Int],
+    work_budget: u64
+) -> Option[ChunkSeq[Int]] {
+    let mut remaining = work_budget;
+    integer_search(columns, inout coefficients, inout bounds, 0, inout remaining)
 }
 
 test {

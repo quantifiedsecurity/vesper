@@ -1,0 +1,159 @@
+// Scalar proof matches are checked in an exhaustive Option tag case. Both
+// arms are parsed, and only the selected arm contributes assumptions or goals.
+use self::boolean_contract::{Parser, advance, kind, take, take_word};
+use self::integer_contract::{
+    option_column, option_present, constant_claim, comparison_rows, MAX_CONSTRAINTS
+};
+use self::linear_integer::Row;
+use self::word_option::{OPTION, SOME, NONE};
+use @vesper/front::kinds::{
+    k_match, k_l_brace, k_r_brace, k_l_paren, k_r_paren, k_lower, k_colon_colon, k_fat_arrow,
+    k_comma, k_and
+};
+use @vesper/front::lex::token_sym;
+use @vesper/sundance::difference::Edge;
+use @vesper/sundance::product_difference::Product;
+
+const MAX_MATCH_DEPTH: u64 = 16;
+const ARM_COUNT: u64 = 2;
+const TRUE_LITERAL: Str = "true";
+const FALSE_LITERAL: Str = "false";
+const WILDCARD: Str = "_";
+
+pub copy struct PayloadAlias {
+    symbol: u32,
+    column: u64
+}
+
+pub fn payload_column(in p: Parser, symbol: u32) -> Option[u64] {
+    let mut i = p.integer_payloads.len();
+    while i != 0 {
+        i = wrapping_sub(i, 1);
+        match p.integer_payloads.try_get(i) {
+            Option::Some(alias) => if alias.symbol == symbol {
+                return Option::Some(alias.column);
+            },
+            Option::None => return Option::None,
+        }
+    }
+    Option::None
+}
+
+fn bind_payload(inout p: Parser, in src: Slice[u8], column: u64) -> bool {
+    if !take(inout p, k_l_paren()) {
+        return false;
+    }
+    if !take_word(inout p, in src, in WILDCARD) {
+        if kind(in p) != k_lower() {
+            return false;
+        }
+        p.integer_payloads
+            .push(PayloadAlias { symbol: token_sym(in p.tokens, p.pos), column: column });
+        advance(inout p);
+    }
+    take(inout p, k_r_paren())
+}
+
+fn conditions(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout guards: ChunkSeq[Edge],
+    inout rows: ChunkSeq[Edge],
+    inout products: ChunkSeq[Product],
+    inout linear: ChunkSeq[Row]
+) -> bool {
+    loop {
+        if take_word(inout p, in src, in TRUE_LITERAL) {
+            constant_claim(p.integer_origin, true, inout rows);
+        } else if take_word(inout p, in src, in FALSE_LITERAL) {
+            constant_claim(p.integer_origin, false, inout rows);
+        } else if !comparison_rows(
+            inout p,
+            in src,
+            inout guards,
+            inout rows,
+            inout products,
+            inout linear
+        ) {
+            return false;
+        }
+        if wrapping_add(wrapping_add(rows.len(), linear.len()), guards.len()) > MAX_CONSTRAINTS {
+            return false;
+        }
+        if !take(inout p, k_and()) {
+            return true;
+        }
+    }
+}
+
+fn arms(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout guards: ChunkSeq[Edge],
+    inout rows: ChunkSeq[Edge],
+    inout products: ChunkSeq[Product],
+    inout linear: ChunkSeq[Row]
+) -> bool {
+    let column = match option_column(in p) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let selected = option_present(in p, column);
+    advance(inout p);
+    if !take(inout p, k_l_brace()) {
+        return false;
+    }
+    let mut first_tag = false;
+    for i in 0..ARM_COUNT {
+        if !take_word(inout p, in src, in OPTION) || !take(inout p, k_colon_colon()) {
+            return false;
+        }
+        let present = take_word(inout p, in src, in SOME);
+        if (!present && !take_word(inout p, in src, in NONE)) || (i != 0 && present == first_tag) {
+            return false;
+        }
+        first_tag = present;
+        let aliases = p.integer_payloads.len();
+        if present && !bind_payload(inout p, in src, column) {
+            return false;
+        }
+        let guard_count = guards.len();
+        let row_count = rows.len();
+        let product_count = products.len();
+        let linear_count = linear.len();
+        let valid = take(inout p, k_fat_arrow())
+            && conditions(inout p, in src, inout guards, inout rows, inout products, inout linear);
+        p.integer_payloads.truncate(aliases);
+        if !valid {
+            return false;
+        }
+        if present != selected {
+            guards.truncate(guard_count);
+            rows.truncate(row_count);
+            products.truncate(product_count);
+            linear.truncate(linear_count);
+        }
+        let comma = take(inout p, k_comma());
+        if i == 0 && !comma {
+            return false;
+        }
+    }
+    take(inout p, k_r_brace())
+}
+
+pub fn comparison(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout guards: ChunkSeq[Edge],
+    inout rows: ChunkSeq[Edge],
+    inout products: ChunkSeq[Product],
+    inout linear: ChunkSeq[Row]
+) -> bool {
+    if p.integer_match_depth >= MAX_MATCH_DEPTH || !take(inout p, k_match()) {
+        return false;
+    }
+    p.integer_match_depth = wrapping_add(p.integer_match_depth, 1);
+    let valid = arms(inout p, in src, inout guards, inout rows, inout products, inout linear);
+    p.integer_match_depth = wrapping_sub(p.integer_match_depth, 1);
+    valid
+}
