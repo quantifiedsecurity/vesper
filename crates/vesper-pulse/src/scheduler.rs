@@ -9,6 +9,20 @@ use crate::driver::{Completion, CompletionDriver};
 pub use crate::driver::{Operation, Request};
 use std::{collections::VecDeque, fs::File, io};
 
+// The queues themselves: the Rust implementation (also the in-crate
+// differential reference and what the compiler's seed copy runs), or the
+// Vesper port (vesper/src/scheduler.ves) when build.rs sets cfg(vesper_port).
+#[cfg_attr(vesper_port, allow(dead_code))]
+mod reference;
+#[cfg(not(vesper_port))]
+use reference::Queues;
+#[cfg(vesper_port)]
+mod port;
+#[cfg(vesper_port)]
+use port::Queues;
+#[cfg(all(test, vesper_port))]
+mod port_differential;
+
 pub struct IoEvent {
     pub file: File,
     pub buffer: Vec<u8>,
@@ -92,9 +106,7 @@ completion_driver!(
 /// perform its explicit cancellation/shutdown protocol without losing fibers.
 pub struct Scheduler<C, D> {
     driver: D,
-    ready: VecDeque<(C, Event)>,
-    completed: VecDeque<Vec<u8>>,
-    failures: VecDeque<String>,
+    queues: Queues<C>,
 }
 pub struct SchedulerParts<C, D> {
     pub driver: D,
@@ -106,60 +118,54 @@ impl<C: Resume, D: Driver<C>> Scheduler<C, D> {
     pub fn new(driver: D) -> Self {
         Self {
             driver,
-            ready: VecDeque::new(),
-            completed: VecDeque::new(),
-            failures: VecDeque::new(),
+            queues: Queues::new(),
         }
     }
     pub fn spawn(&mut self, continuation: C) {
-        self.ready.push_back((continuation, Event::Start));
+        self.queues.spawn(continuation);
     }
     pub fn driver(&mut self) -> &mut D {
         &mut self.driver
     }
     pub fn is_idle(&self) -> bool {
-        self.ready.is_empty() && self.driver.pending() == 0
+        self.queues.ready_is_empty() && self.driver.pending() == 0
     }
     pub fn take_completed(&mut self) -> Option<Vec<u8>> {
-        self.completed.pop_front()
+        self.queues.take_completed()
     }
     pub fn take_failure(&mut self) -> Option<String> {
-        self.failures.pop_front()
+        self.queues.take_failure()
     }
     pub fn into_parts(self) -> SchedulerParts<C, D> {
+        let (ready, completed, failures) = self.queues.into_parts();
         SchedulerParts {
             driver: self.driver,
-            ready: self.ready,
-            completed: self.completed,
-            failures: self.failures,
+            ready,
+            completed,
+            failures,
         }
     }
     pub fn cancel_all(&mut self) -> io::Result<()> {
-        for (_, event) in &mut self.ready {
-            if !matches!(event, Event::Cancelled(_)) {
-                let owned = std::mem::replace(event, Event::Yield);
-                *event = Event::Cancelled(Box::new(owned));
-            }
-        }
+        self.queues.cancel_ready();
         self.driver.cancel_all()
     }
     fn enqueue(&mut self, completed: Vec<Finished<C>>) {
         for event in completed {
             let request = event.request;
-            self.ready.push_back((
+            self.queues.io(
                 request.continuation,
-                Event::Io(IoEvent {
+                IoEvent {
                     file: request.file,
                     buffer: request.buffer,
                     result: event.result,
-                }),
-            ));
+                },
+            );
         }
     }
     /// Resume at most one computation. A runnable queue never blocks waiting
     /// for I/O. A yielded task goes to the back, allowing sibling progress.
     pub fn tick(&mut self, wait: bool) -> io::Result<bool> {
-        let poll = self.driver.poll(wait && self.ready.is_empty());
+        let poll = self.driver.poll(wait && self.queues.ready_is_empty());
         match poll {
             Ok(events) => self.enqueue(events),
             Err(e) => {
@@ -167,13 +173,13 @@ impl<C: Resume, D: Driver<C>> Scheduler<C, D> {
                 return Err(e.error);
             }
         }
-        let Some((continuation, event)) = self.ready.pop_front() else {
+        let Some((continuation, event)) = self.queues.pop_ready() else {
             return Ok(false);
         };
         match continuation.resume(event) {
-            Step::Complete(value) => self.completed.push_back(value),
-            Step::Failed(error) => self.failures.push_back(error),
-            Step::Yield(next) => self.ready.push_back((next, Event::Yield)),
+            Step::Complete(value) => self.queues.push_completed(value),
+            Step::Failed(error) => self.queues.push_failure(error),
+            Step::Yield(next) => self.queues.yielded(next),
             Step::Io(request) => {
                 if let Err((error, request)) = self.driver.submit(request) {
                     self.enqueue(vec![Finished {
@@ -240,7 +246,7 @@ impl<C: Resume, D: Driver<C>> Nursery<C, D> {
                 });
             }
         }
-        Ok(self.scheduler.completed.into_iter().collect())
+        Ok(self.scheduler.into_parts().completed.into_iter().collect())
     }
 }
 

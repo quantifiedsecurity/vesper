@@ -6,4 +6,7 @@ fn main() {
     vesper_port_harness::Port::new("pulse", "vesper/src/frames.ves")
         .binding("port/binding.rs")
         .build();
+    vesper_port_harness::Port::new("pulse_scheduler", "vesper/src/scheduler.ves")
+        .binding("port/scheduler_binding.rs")
+        .build();
 }

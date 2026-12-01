@@ -6,3 +6,10 @@
 #[rustfmt::skip]
 #[path = "../port/binding.rs"]
 pub(crate) mod vesper;
+
+// The scheduler queues' binding (`vesper/src/scheduler.ves`), generated and
+// committed like the frame stack's.
+#[allow(unsafe_code, missing_docs, dead_code, clippy::all)]
+#[rustfmt::skip]
+#[path = "../port/scheduler_binding.rs"]
+pub(crate) mod scheduler;
