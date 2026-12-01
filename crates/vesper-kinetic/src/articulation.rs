@@ -516,37 +516,68 @@ const PORT_LF: usize = 56;
 const PORT_SC: usize = 116;
 #[cfg(vesper_port)]
 const PORT_DRIVE: usize = 50;
+/// Lanes of a link in `lf` (`L_*` in the port): axis, offset, the 6x6
+/// spatial inertia by rows, damping, friction and the motion subspace `s`.
+#[cfg(vesper_port)]
+const PORT_AXIS: usize = 0;
+#[cfg(vesper_port)]
+const PORT_OFFSET: usize = 3;
+#[cfg(vesper_port)]
+const PORT_INERTIA: usize = 6;
+#[cfg(vesper_port)]
+const PORT_DAMPING: usize = 42;
+#[cfg(vesper_port)]
+const PORT_FRICTION: usize = 43;
+#[cfg(vesper_port)]
+const PORT_S: usize = 44;
+/// Words of a spatial vector (and of an inertia row).
+#[cfg(vesper_port)]
+const PORT_SPATIAL: usize = 6;
+/// Words of a link in `lu`: parent (0 for the root, else index + 1) and
+/// the revolute flag.
+#[cfg(vesper_port)]
+const PORT_LU: usize = 2;
+/// The drive lanes' leading flag: a drive is set, or not.
+#[cfg(vesper_port)]
+const PORT_DRIVE_SET: f64 = 1.0;
+/// `articulation_step` result: the status in the high word (`SINGULAR`
+/// and `NON_FINITE` in the port), the failing link in the low word.
+#[cfg(vesper_port)]
+const PORT_STEP_OK: u64 = 0;
+#[cfg(vesper_port)]
+const PORT_STEP_SINGULAR: u64 = 1;
 
 #[cfg(vesper_port)]
 fn port_drive(lanes: &mut [f64], drive: Option<ArticulationDrive>) {
     lanes.copy_from_slice(&match drive {
         Some(d) => [
-            1.0,
+            PORT_DRIVE_SET,
             d.target_position,
             d.target_velocity,
             d.stiffness,
             d.damping,
             d.max_effort,
         ],
-        None => [0.0; 6],
+        None => [0.0; PORT_LF - PORT_DRIVE],
     });
 }
 
 #[cfg(vesper_port)]
 impl PortState {
     fn new(links: &[Link]) -> Self {
-        let mut lu = Vec::with_capacity(2 * links.len());
+        let mut lu = Vec::with_capacity(PORT_LU * links.len());
         let mut lf = vec![0.0; PORT_LF * links.len()];
         for (l, f) in links.iter().zip(lf.as_chunks_mut::<PORT_LF>().0.iter_mut()) {
             lu.extend([l.parent.map_or(0, |p| p as u64 + 1), u64::from(l.revolute)]);
-            f[0..3].copy_from_slice(&l.axis);
-            f[3..6].copy_from_slice(&l.offset);
+            f[PORT_AXIS..PORT_OFFSET].copy_from_slice(&l.axis);
+            f[PORT_OFFSET..PORT_INERTIA].copy_from_slice(&l.offset);
             for (r, row) in l.inertia.iter().enumerate() {
-                f[6 + 6 * r..12 + 6 * r].copy_from_slice(row);
+                let at = PORT_INERTIA + PORT_SPATIAL * r;
+                f[at..at + PORT_SPATIAL].copy_from_slice(row);
             }
-            f[42] = l.damping;
-            f[43] = l.friction;
-            f[44..50].copy_from_slice(&l.s);
+            f[PORT_DAMPING] = l.damping;
+            f[PORT_FRICTION] = l.friction;
+            f[PORT_S..PORT_DRIVE].copy_from_slice(&l.s);
             port_drive(&mut f[PORT_DRIVE..PORT_LF], l.drive);
         }
         Self {
@@ -1027,9 +1058,9 @@ impl Articulation {
             &self.config.gravity,
         );
         let link = (r & u64::from(u32::MAX)) as usize;
-        match r >> 32 {
-            0 => Ok(()),
-            1 => Err(ArticulationError::Singular { link }),
+        match r >> u32::BITS {
+            PORT_STEP_OK => Ok(()),
+            PORT_STEP_SINGULAR => Err(ArticulationError::Singular { link }),
             _ => Err(ArticulationError::NonFinite { link }),
         }
     }

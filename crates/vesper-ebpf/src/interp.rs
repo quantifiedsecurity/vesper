@@ -21,14 +21,16 @@
 
 use crate::helpers as h;
 use crate::insn::{
-    AluOp, AtomicOp, CallTarget, Endian, Imm64, Insn, JmpOp, Operand, Reg, Size, decode_all,
+    AluOp, AtomicOp, CallTarget, Endian, Imm64, Insn, JmpOp, MAX_BPF_REG, Operand, Reg, Size,
+    decode_all,
 };
 use crate::program::{MapDef, MapKind, Program, ProgramType};
 use crate::scalar::sext_const;
 use crate::verifier::{
-    MAX_CALL_FRAMES, PERF_MAX_TRACE_SIZE, PT_REGS_SIZE, SK_BUFF_SIZE, SKB_DATA, SKB_DATA_END,
-    SKB_WRITE, XDP_MD_SIZE, skb, xdp_md,
+    BPF_REG_SIZE, MAX_CALL_FRAMES, PERF_MAX_TRACE_SIZE, PT_REGS_SIZE, SK_BUFF_SIZE, SKB_DATA,
+    SKB_DATA_END, SKB_WRITE, TRACE_COMMON_SIZE, XDP_MD_SIZE, skb, xdp_md,
 };
+use crate::wire::ETH_ALEN;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -165,6 +167,11 @@ pub struct RingBuf {
 pub const RINGBUF_BUSY_BIT: u32 = 1 << 31;
 pub const RINGBUF_DISCARD_BIT: u32 = 1 << 30;
 pub const RINGBUF_HDR_SZ: usize = 8;
+/// The record header's first word: the length with the busy and discard
+/// bits (the page offset follows it).
+const RINGBUF_LEN_SZ: usize = size_of::<u32>();
+/// Records (header and payload) are padded to this alignment.
+const RINGBUF_RECORD_ALIGN: usize = 8;
 
 impl RingBuf {
     pub fn new(size: usize) -> Self {
@@ -181,7 +188,7 @@ impl RingBuf {
 
     /// Reserve `len` payload bytes; `None` when full.
     fn reserve(&mut self, len: usize) -> Option<(usize, usize)> {
-        let total = (len + RINGBUF_HDR_SZ).div_ceil(8) * 8;
+        let total = (len + RINGBUF_HDR_SZ).div_ceil(RINGBUF_RECORD_ALIGN) * RINGBUF_RECORD_ALIGN;
         if len > self.data.len() - RINGBUF_HDR_SZ {
             return None;
         }
@@ -195,8 +202,8 @@ impl RingBuf {
         // never wraps; the payload may, as in the kernel's double mapping
         let hdr = (self.producer & self.mask()) as usize;
         let hlen = (len as u32) | RINGBUF_BUSY_BIT;
-        self.data[hdr..hdr + 4].copy_from_slice(&hlen.to_le_bytes());
-        self.data[hdr + 4..hdr + 8].copy_from_slice(&0u32.to_le_bytes());
+        self.data[hdr..hdr + RINGBUF_LEN_SZ].copy_from_slice(&hlen.to_le_bytes());
+        self.data[hdr + RINGBUF_LEN_SZ..hdr + RINGBUF_HDR_SZ].copy_from_slice(&0u32.to_le_bytes());
         self.producer = new_prod;
         Some((hdr, (hdr + RINGBUF_HDR_SZ) & self.mask() as usize))
     }
@@ -211,12 +218,13 @@ impl RingBuf {
     }
 
     fn commit(&mut self, hdr: usize, discard: bool) {
-        let mut l = u32::from_le_bytes(self.data[hdr..hdr + 4].try_into().expect("4 bytes"));
+        let len = hdr..hdr + RINGBUF_LEN_SZ;
+        let mut l = u32::from_le_bytes(self.data[len.clone()].try_into().expect("4 bytes"));
         l &= !RINGBUF_BUSY_BIT;
         if discard {
             l |= RINGBUF_DISCARD_BIT;
         }
-        self.data[hdr..hdr + 4].copy_from_slice(&l.to_le_bytes());
+        self.data[len].copy_from_slice(&l.to_le_bytes());
     }
 }
 
@@ -263,7 +271,7 @@ impl<'a> RingBufReader<'a> {
         let mask = self.data.len() as u64 - 1;
         while self.consumer < self.producer {
             let at = (self.consumer & mask) as usize;
-            let mut h = [0u8; 4];
+            let mut h = [0u8; RINGBUF_LEN_SZ];
             for (i, b) in h.iter_mut().enumerate() {
                 *b = self.data[(at + i) & mask as usize];
             }
@@ -272,7 +280,8 @@ impl<'a> RingBufReader<'a> {
                 return Ok(None);
             }
             let len = (hl & !(RINGBUF_BUSY_BIT | RINGBUF_DISCARD_BIT)) as usize;
-            let total = (len + RINGBUF_HDR_SZ).div_ceil(8) * 8;
+            let total =
+                (len + RINGBUF_HDR_SZ).div_ceil(RINGBUF_RECORD_ALIGN) * RINGBUF_RECORD_ALIGN;
             if total as u64 > self.producer - self.consumer {
                 return Err(RingReadError::Corrupt);
             }
@@ -320,9 +329,13 @@ impl Task {
     }
 }
 
+/// The name and the pid and tgid of the default task.
+const DEFAULT_TASK_COMM: &str = "vesper";
+const DEFAULT_TASK_PID: u32 = 1000;
+
 impl Default for Task {
     fn default() -> Self {
-        Task::named("vesper", 1000, 1000)
+        Task::named(DEFAULT_TASK_COMM, DEFAULT_TASK_PID, DEFAULT_TASK_PID)
     }
 }
 
@@ -359,12 +372,15 @@ pub const LOOPBACK_IFINDEX: u32 = 1;
 /// Ethernet framing (`include/uapi/linux/if_ether.h`): address and header
 /// lengths, the EtherType offset, the smallest EtherType (below it the field
 /// is an 802.3 length) and the protocols such frames get.
-const ETH_ALEN: usize = 6;
 const ETH_HLEN: usize = 14;
 const ETH_TYPE_OFF: usize = 2 * ETH_ALEN;
 const ETH_P_802_3_MIN: u16 = 0x0600;
 const ETH_P_802_3: u16 = 0x0001;
 const ETH_P_802_2: u16 = 0x0004;
+/// The group bit of a MAC address (in its first byte): multicast.
+const ETH_MULTICAST_BIT: u8 = 1;
+/// How a raw 802.3 frame (Novell's IPX) starts after its header.
+const RAW_802_3_MARK: [u8; 2] = [0xff, 0xff];
 
 impl SkbMeta {
     /// What `BPF_PROG_TEST_RUN` derives for `packet` on the loopback
@@ -386,7 +402,7 @@ impl SkbMeta {
         // lo has no broadcast address (`dev->broadcast` is all zero, which
         // is not a multicast address), so ff:ff:ff:ff:ff:ff is multicast
         // there: checked against Linux 6.18
-        m.pkt_type = if dst[0] & 1 != 0 {
+        m.pkt_type = if dst[0] & ETH_MULTICAST_BIT != 0 {
             PACKET_MULTICAST
         } else if dst.iter().any(|&b| b != 0) {
             PACKET_OTHERHOST
@@ -396,10 +412,7 @@ impl SkbMeta {
         let ty = u16::from_be_bytes([packet[ETH_TYPE_OFF], packet[ETH_TYPE_OFF + 1]]);
         m.protocol = if ty >= ETH_P_802_3_MIN {
             ty
-        } else if packet.len() >= ETH_HLEN + 2
-            && packet[ETH_HLEN] == 0xff
-            && packet[ETH_HLEN + 1] == 0xff
-        {
+        } else if packet[ETH_HLEN..].starts_with(&RAW_802_3_MARK) {
             // A raw 802.3 frame (Novell's IPX) starts with 0xffff.
             ETH_P_802_3
         } else {
@@ -414,7 +427,7 @@ impl SkbMeta {
         let mut c = vec![0u8; SK_BUFF_SIZE as usize];
         let mut put = |at: i32, v: u32| {
             let at = at as usize;
-            c[at..at + 4].copy_from_slice(&v.to_le_bytes())
+            c[at..at + size_of::<u32>()].copy_from_slice(&v.to_le_bytes())
         };
         put(skb::LEN, len);
         put(skb::PKT_TYPE, self.pkt_type);
@@ -431,7 +444,7 @@ impl SkbMeta {
         put(skb::IFINDEX, self.ifindex);
         put(skb::TC_INDEX, self.tc_index);
         for (i, v) in self.cb.iter().enumerate() {
-            put(skb::CB + 4 * i as i32, *v);
+            put(skb::CB + skb::CB_STRIDE * i as i32, *v);
         }
         put(skb::HASH, self.hash);
         put(skb::TC_CLASSID, self.tc_classid);
@@ -575,8 +588,11 @@ pub type XdpEnv = Env;
 
 /// The `bpf_get_prandom_u32` state a fresh environment starts from.
 const PRANDOM_SEED: u64 = 0x5eed;
-/// The xorshift64* output multiplier (Vigna 2016).
+/// The xorshift64* output multiplier and shifts (Vigna 2016).
 const XORSHIFT64_STAR_MUL: u64 = 0x2545_f491_4f6c_dd1d;
+const XORSHIFT64_A: u32 = 12;
+const XORSHIFT64_B: u32 = 25;
+const XORSHIFT64_C: u32 = 27;
 /// Instructions a run may execute before it stops.
 const DEFAULT_INSN_BUDGET: u64 = 1_000_000;
 /// The address of the first region; regions are page aligned and a guard
@@ -822,8 +838,6 @@ const E2BIG: u64 = 7;
 const EAGAIN: u64 = 11;
 const EEXIST: u64 = 17;
 
-/// `MAX_BPF_REG`: R0..=R10.
-const MAX_BPF_REG: usize = 11;
 /// The callee-saved registers R6..=R9.
 const CALLEE_SAVED: std::ops::RangeInclusive<usize> = 6..=9;
 /// `MAX_BPF_STACK`: bytes of each frame's stack.
@@ -862,6 +876,10 @@ pub fn run(prog: &Program, env: &mut Env, input: Input<'_>) -> Result<RunResult,
 /// `EFLAGS` with `IF` set); the program cannot read it.
 const IRQ_FLAGS: u64 = 0x246;
 const EINVAL: u64 = 22;
+/// The stack slot a kfunc keeps its object in: the irq flag word, or
+/// `struct bpf_iter_num_kern { int cur; int end; }`.
+const KFUNC_SLOT_SIZE: usize = size_of::<u64>();
+const ITER_NUM_END_AT: usize = size_of::<i32>();
 
 /// The modelled kfuncs. Preemption, RCU read-side and irq-disabled
 /// regions have no observable effect on one simulated CPU; `bpf_iter_num`
@@ -874,19 +892,20 @@ fn call_kfunc(
     a: &[Value; 3],
     init: &[bool; MAX_BPF_REG],
 ) -> Result<Option<Value>, InterpError> {
+    // argument `i` is in R1 + i
     let arg = |i: usize| -> Result<Value, InterpError> {
-        if init[i + 1] {
+        if init[Reg::R1.index() + i] {
             Ok(a[i])
         } else {
             Err(InterpError::UninitRegister {
                 pc,
-                reg: i as u8 + 1,
+                reg: Reg::R1.num() + i as u8,
             })
         }
     };
     let slot = |env: &Env| -> Result<(RegionId, usize), InterpError> {
         let p = arg(0)?;
-        let (rid, at) = resolve(env, pc, p, 0, 8)?;
+        let (rid, at) = resolve(env, pc, p, 0, KFUNC_SLOT_SIZE)?;
         if !matches!(env.regions[rid as usize].kind, Kind::Stack) {
             return Err(InterpError::BadHelperArg {
                 pc,
@@ -897,18 +916,18 @@ fn call_kfunc(
     };
     let write = |env: &mut Env, rid: RegionId, at: usize, v: u64| {
         let r = &mut env.regions[rid as usize];
-        r.bytes[at..at + 8].copy_from_slice(&v.to_le_bytes());
-        r.init[at..at + 8].fill(true);
+        r.bytes[at..at + KFUNC_SLOT_SIZE].copy_from_slice(&v.to_le_bytes());
+        r.init[at..at + KFUNC_SLOT_SIZE].fill(true);
         r.spills.remove(&at);
     };
     let iter = |env: &Env, rid: RegionId, at: usize| {
-        let b = &env.regions[rid as usize].bytes[at..at + 8];
+        let b = &env.regions[rid as usize].bytes[at..at + KFUNC_SLOT_SIZE];
         (
-            i32::from_le_bytes(b[..4].try_into().expect("4 bytes")),
-            i32::from_le_bytes(b[4..].try_into().expect("4 bytes")),
+            i32::from_le_bytes(b[..ITER_NUM_END_AT].try_into().expect("4 bytes")),
+            i32::from_le_bytes(b[ITER_NUM_END_AT..].try_into().expect("4 bytes")),
         )
     };
-    let pack = |cur: i32, end: i32| (cur as u32 as u64) | ((end as u32 as u64) << 32);
+    let pack = |cur: i32, end: i32| (cur as u32 as u64) | ((end as u32 as u64) << u32::BITS);
     Ok(match name {
         "bpf_local_irq_save" => {
             let (rid, at) = slot(env)?;
@@ -996,22 +1015,31 @@ fn ctx_read(
             _ => Err(bad()),
         },
         ProgramType::SchedCls => match at as i32 {
-            SKB_DATA if n == 4 => Ok(Some(packet_ptr(false))),
-            SKB_DATA_END if n == 4 => Ok(Some(packet_ptr(true))),
+            SKB_DATA if n == size_of::<u32>() => Ok(Some(packet_ptr(false))),
+            SKB_DATA_END if n == size_of::<u32>() => Ok(Some(packet_ptr(true))),
             o if o < SKB_DATA => Ok(None),
             _ => Err(bad()),
         },
-        // the first 8 bytes are the common fields, not readable
-        ProgramType::Tracepoint if at < 8 => Err(bad()),
+        // the first bytes are the common fields, not readable
+        ProgramType::Tracepoint if at < TRACE_COMMON_SIZE as usize => Err(bad()),
         ProgramType::Tracepoint | ProgramType::Kprobe => Ok(None),
     }
 }
 
-const BPF_NOEXIST: u64 = 1;
-const BPF_EXIST: u64 = 2;
+use crate::helpers::{BPF_EXIST, BPF_NOEXIST};
+
+/// Byte offsets of `daddr` and `dport` in `struct bpf_sock_tuple.ipv4`.
+const SOCK_TUPLE_IPV4_DADDR: usize = 4;
+const SOCK_TUPLE_IPV4_DPORT: usize = 10;
+/// The bytes of the region standing for a socket (its fields are not
+/// readable).
+const SOCKET_SIZE: usize = 8;
 
 const MAP_TAG: u64 = 0xbbf0_0000_0000_0000;
 const FUNC_TAG: u64 = 0xbbf1_0000_0000_0000;
+/// A tagged value: the tag in the high 32 bits, the index in the low.
+const TAG_MASK: u64 = 0xffff_ffff_0000_0000;
+const TAG_INDEX_MASK: u64 = u32::MAX as u64;
 
 fn resolve(
     env: &Env,
@@ -1075,7 +1103,7 @@ fn store(
     if matches!(r.kind, Kind::Ctx) {
         // tc programs may write a few u32 `__sk_buff` fields (scalars)
         let writable = t == ProgramType::SchedCls
-            && n == 4
+            && n == size_of::<u32>()
             && SKB_WRITE.contains(&(at as i32))
             && v.prov.is_none();
         if !writable {
@@ -1089,8 +1117,8 @@ fn store(
     for b in &mut r.init[at..at + n] {
         *b = true;
     }
-    r.spills.remove(&(at & !7));
-    if n == 8 && at % 8 == 0 {
+    r.spills.remove(&(at & !(BPF_REG_SIZE - 1)));
+    if n == BPF_REG_SIZE && at.is_multiple_of(BPF_REG_SIZE) {
         if let Some(pr) = v.prov {
             r.spills.insert(at, pr);
         }
@@ -1113,8 +1141,8 @@ fn read_mem(env: &Env, pc: usize, p: Value, n: usize) -> Result<Vec<u8>, InterpE
 }
 
 fn map_of(env: &Env, pc: usize, v: Value) -> Result<usize, InterpError> {
-    if v.prov.is_none() && v.v & 0xffff_ffff_0000_0000 == MAP_TAG {
-        let i = (v.v & 0xffff_ffff) as usize;
+    if v.prov.is_none() && v.v & TAG_MASK == MAP_TAG {
+        let i = (v.v & TAG_INDEX_MASK) as usize;
         if i < env.maps.len() {
             return Ok(i);
         }
@@ -1213,12 +1241,12 @@ fn call_helper(
         h::GET_PRANDOM_U32 => {
             // xorshift64*, deterministic per environment
             let mut x = env.prandom_state;
-            x ^= x >> 12;
-            x ^= x << 25;
-            x ^= x >> 27;
+            x ^= x >> XORSHIFT64_A;
+            x ^= x << XORSHIFT64_B;
+            x ^= x >> XORSHIFT64_C;
             env.prandom_state = x;
             Ok(Value::scalar(
-                (x.wrapping_mul(XORSHIFT64_STAR_MUL) >> 32) as u32 as u64,
+                (x.wrapping_mul(XORSHIFT64_STAR_MUL) >> u32::BITS) as u32 as u64,
             ))
         }
         h::GET_SMP_PROCESSOR_ID => Ok(Value::scalar(env.cpu as u64)),
@@ -1307,14 +1335,16 @@ fn call_helper(
             if size != h::SOCK_TUPLE_IPV4 as usize {
                 return Ok(Value::scalar(0));
             }
+            let daddr = &tuple[SOCK_TUPLE_IPV4_DADDR..SOCK_TUPLE_IPV4_DADDR + size_of::<u32>()];
+            let dport = &tuple[SOCK_TUPLE_IPV4_DPORT..SOCK_TUPLE_IPV4_DPORT + size_of::<u16>()];
             let hit = env
                 .sockets
                 .iter()
-                .any(|s| tuple[4..8] == s.daddr && tuple[10..12] == s.dport);
+                .any(|s| daddr == s.daddr && dport == s.dport);
             if !hit {
                 return Ok(Value::scalar(0));
             }
-            let r = env.alloc(Kind::Socket, vec![0; 8], true);
+            let r = env.alloc(Kind::Socket, vec![0; SOCKET_SIZE], true);
             held.push(r);
             Ok(Value {
                 v: env.regions[r as usize].base,
@@ -1333,10 +1363,10 @@ fn call_helper(
             Ok(Value::scalar(0))
         }
         h::GET_CURRENT_PID_TGID => Ok(Value::scalar(
-            (env.task.tgid as u64) << 32 | env.task.pid as u64,
+            (env.task.tgid as u64) << u32::BITS | env.task.pid as u64,
         )),
         h::GET_CURRENT_UID_GID => Ok(Value::scalar(
-            (env.task.gid as u64) << 32 | env.task.uid as u64,
+            (env.task.gid as u64) << u32::BITS | env.task.uid as u64,
         )),
         h::GET_CURRENT_COMM => {
             // `strscpy_pad(buf, task->comm, size)`: at most size - 1 bytes
@@ -1363,7 +1393,8 @@ fn call_helper(
             }
             r.bytes[at..at + size].copy_from_slice(&out);
             r.init[at..at + size].fill(true);
-            r.spills.retain(|&s, _| s + 8 <= at || s >= at + size);
+            r.spills
+                .retain(|&s, _| s + BPF_REG_SIZE <= at || s >= at + size);
             Ok(Value::scalar(0))
         }
         _ => Err(bad("unsupported helper")),
@@ -1375,7 +1406,47 @@ fn call_helper(
 /// faults and ring writes back.
 mod port {
     use super::*;
+    use crate::port::{RESULT_DECODE_ERR, RESULT_ERR};
     use crate::program::KfuncRef;
+
+    /// The kfunc code of a name not in `helpers::KFUNCS`.
+    const UNKNOWN_KFUNC: u64 = 9;
+    /// Words per (slot, code) kfunc pair.
+    const KFUNC_WORDS: usize = 2;
+    /// Words per map (see [`map_words`]).
+    const MAP_WORDS: usize = 7;
+    /// `run`'s status word for an input that does not fit the program
+    /// type (after it, the reason and the offending size).
+    const RUN_BAD_INPUT: u64 = 3;
+
+    /// The words of a `run` result: the status, a fault's kind, pc, detail
+    /// code and its three operands, the return value, instructions run,
+    /// tail calls taken, packet and context lengths, the prandom state and
+    /// the map count, then each map's ring producer, then the count of
+    /// ring writes and one `RING_WRITE_WORDS`-word write (map, position,
+    /// length, offset in the result bytes) each.
+    mod run_word {
+        pub(super) const FAULT: usize = 1;
+        pub(super) const FAULT_PC: usize = 2;
+        pub(super) const FAULT_DETAIL: usize = 3;
+        pub(super) const FAULT_A: usize = 4;
+        pub(super) const FAULT_B: usize = 5;
+        pub(super) const FAULT_C: usize = 6;
+        pub(super) const BAD_INPUT: usize = 1;
+        pub(super) const BAD_INPUT_SIZE: usize = 2;
+        pub(super) const DECODE_VARIANT: usize = 1;
+        pub(super) const DECODE_AT: usize = 2;
+        pub(super) const DECODE_DETAIL: usize = 3;
+        pub(super) const RET: usize = 7;
+        pub(super) const INSNS: usize = 8;
+        pub(super) const TAIL_CALLS: usize = 9;
+        pub(super) const PACKET_LEN: usize = 10;
+        pub(super) const CTX_LEN: usize = 11;
+        pub(super) const PRANDOM: usize = 12;
+        pub(super) const MAPS: usize = 13;
+        pub(super) const PRODUCERS_AT: usize = 14;
+        pub(super) const RING_WRITE_WORDS: usize = 4;
+    }
 
     fn ptype_word(t: ProgramType) -> u64 {
         match t {
@@ -1396,23 +1467,23 @@ mod port {
     }
 
     /// (slot, code) pairs: the code is the name's index in
-    /// `helpers::KFUNCS`, 9 for another name.
+    /// `helpers::KFUNCS`, `UNKNOWN_KFUNC` for another name.
     pub(super) fn kfunc_words(kfuncs: &[KfuncRef]) -> Vec<u64> {
-        let mut w = Vec::with_capacity(kfuncs.len() * 2);
+        let mut w = Vec::with_capacity(kfuncs.len() * KFUNC_WORDS);
         for k in kfuncs {
             let code = h::KFUNCS
                 .iter()
                 .position(|n| *n == k.name)
-                .map_or(9, |i| i as u64);
+                .map_or(UNKNOWN_KFUNC, |i| i as u64);
             w.extend([k.slot as u64, code]);
         }
         w
     }
 
-    /// 7 words per map: kernel type, key size, value size, max entries,
-    /// and for a ring buffer its size, producer and consumer.
+    /// `MAP_WORDS` words per map: kernel type, key size, value size, max
+    /// entries, and for a ring buffer its size, producer and consumer.
     pub(super) fn map_words(env: &Env) -> Vec<u64> {
-        let mut w = Vec::with_capacity(env.defs.len() * 7);
+        let mut w = Vec::with_capacity(env.defs.len() * MAP_WORDS);
         for (d, st) in env.defs.iter().zip(&env.maps) {
             w.extend([
                 u64::from(d.kind.kernel_type()),
@@ -1439,8 +1510,9 @@ mod port {
             u64::from(env.task.tgid),
             u64::from(env.task.uid),
             u64::from(env.task.gid),
-            u64::from_le_bytes(c[..8].try_into().expect("8 bytes")),
-            u64::from_le_bytes(c[8..].try_into().expect("8 bytes")),
+            // `comm` as two little-endian words
+            u64::from_le_bytes(c[..size_of::<u64>()].try_into().expect("8 bytes")),
+            u64::from_le_bytes(c[size_of::<u64>()..].try_into().expect("8 bytes")),
             PT_REGS_SIZE as u64,
             env.sockets.len() as u64,
         ];
@@ -1467,7 +1539,7 @@ mod port {
             ]);
             slots.extend_from_slice(&t.slots);
             aux.extend(t.maps.iter().map(|&m| m as u64));
-            w.extend([aux.len() as u64, t.kfuncs.len() as u64 / 2]);
+            w.extend([aux.len() as u64, (t.kfuncs.len() / KFUNC_WORDS) as u64]);
             aux.extend_from_slice(&t.kfuncs);
         }
         (w, slots, aux)
@@ -1513,8 +1585,14 @@ mod port {
     }
 
     fn fault(w: &[u64], t: ProgramType) -> InterpError {
-        let (pc, d, a, b, c) = (w[2] as usize, w[3], w[4], w[5], w[6]);
-        match w[1] {
+        let (pc, d, a, b, c) = (
+            w[run_word::FAULT_PC] as usize,
+            w[run_word::FAULT_DETAIL],
+            w[run_word::FAULT_A],
+            w[run_word::FAULT_B],
+            w[run_word::FAULT_C],
+        );
+        match w[run_word::FAULT] {
             1 => InterpError::UninitRegister { pc, reg: a as u8 },
             2 => InterpError::InvalidAccess {
                 pc,
@@ -1542,14 +1620,16 @@ mod port {
         input: Input<'_>,
     ) -> Result<RunResult, InterpError> {
         let skb_ctx;
-        let (kind, pkt, ctx): (u64, &[u8], &[u8]) = match input {
-            Input::Xdp(p) => (0, p, &[]),
+        // the input's kind is its program type's word
+        let kind = ptype_word(input.prog_type());
+        let (pkt, ctx): (&[u8], &[u8]) = match input {
+            Input::Xdp(p) => (p, &[]),
             Input::Skb { packet, meta } => {
                 skb_ctx = meta.to_ctx(packet.len() as u32);
-                (1, packet, &skb_ctx)
+                (packet, &skb_ctx)
             }
-            Input::Tracepoint(rec) => (2, &[], rec),
-            Input::Kprobe(regs) => (3, &[], regs),
+            Input::Tracepoint(rec) => (&[], rec),
+            Input::Kprobe(regs) => (&[], regs),
         };
         let tails = tail_words(env);
         let (cfg, maps) = (cfg_words(env), map_words(env));
@@ -1567,53 +1647,63 @@ mod port {
             &mut env.port,
         );
         match w[0] {
-            2 => {
+            RESULT_DECODE_ERR => {
                 return Err(InterpError::Decode(
-                    crate::port::decode_error(w[1], w[2], w[3]).to_string(),
+                    crate::port::decode_error(
+                        w[run_word::DECODE_VARIANT],
+                        w[run_word::DECODE_AT],
+                        w[run_word::DECODE_DETAIL],
+                    )
+                    .to_string(),
                 ));
             }
-            3 => {
-                return Err(InterpError::BadInput(match w[1] {
+            RUN_BAD_INPUT => {
+                return Err(InterpError::BadInput(match w[run_word::BAD_INPUT] {
                     1 => format!(
                         "tracepoint record of {} bytes exceeds {PERF_MAX_TRACE_SIZE}",
-                        w[2]
+                        w[run_word::BAD_INPUT_SIZE]
                     ),
                     2 => format!(
                         "pt_regs must be {PT_REGS_SIZE} bytes on this architecture, got {}",
-                        w[2]
+                        w[run_word::BAD_INPUT_SIZE]
                     ),
                     _ => "packet too long".into(),
                 }));
             }
             _ => {}
         }
-        env.prandom_state = w[12];
-        let nmaps = w[13] as usize;
-        for (m, &prod) in w[14..14 + nmaps].iter().enumerate() {
+        env.prandom_state = w[run_word::PRANDOM];
+        let nmaps = w[run_word::MAPS] as usize;
+        let producers = run_word::PRODUCERS_AT..run_word::PRODUCERS_AT + nmaps;
+        for (m, &prod) in w[producers.clone()].iter().enumerate() {
             if let MapState::Ring(r) = &mut env.maps[m] {
                 r.producer = prod;
             }
         }
-        let lb = 14 + nmaps;
-        for e in w[lb + 1..lb + 1 + 4 * w[lb] as usize].as_chunks::<4>().0 {
-            let (at, len, off) = (e[1] as usize, e[2] as usize, e[3] as usize);
-            if let MapState::Ring(r) = &mut env.maps[e[0] as usize] {
+        let lb = producers.end;
+        let writes = lb + 1..lb + 1 + run_word::RING_WRITE_WORDS * w[lb] as usize;
+        for &[map, at, len, off] in w[writes].as_chunks::<{ run_word::RING_WRITE_WORDS }>().0 {
+            let (at, len, off) = (at as usize, len as usize, off as usize);
+            if let MapState::Ring(r) = &mut env.maps[map as usize] {
                 let n = r.data.len();
                 for (k, &b) in bytes[off..off + len].iter().enumerate() {
                     r.data[(at + k) % n] = b;
                 }
             }
         }
-        if w[0] == 1 {
+        if w[0] == RESULT_ERR {
             return Err(fault(&w, prog.prog_type));
         }
-        let (plen, clen) = (w[10] as usize, w[11] as usize);
+        let (plen, clen) = (
+            w[run_word::PACKET_LEN] as usize,
+            w[run_word::CTX_LEN] as usize,
+        );
         Ok(RunResult {
-            ret: w[7],
-            insns: w[8],
+            ret: w[run_word::RET],
+            insns: w[run_word::INSNS],
             packet: bytes[..plen].to_vec(),
             ctx: bytes[plen..plen + clen].to_vec(),
-            tail_calls: w[9] as u32,
+            tail_calls: w[run_word::TAIL_CALLS] as u32,
         })
     }
 }

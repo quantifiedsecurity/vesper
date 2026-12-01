@@ -40,6 +40,46 @@ use super::{
     normalize_q, qmul, scale, sub, world_core,
 };
 use crate::gjk;
+#[cfg(vesper_port)]
+use crate::gjk::{PORT_POINT_WORDS, PORT_SEPARATION_WORDS, PortShapeKind};
+
+/// Word offsets of a body in the port's CCD pose record: position, linear
+/// velocity, orientation, angular velocity, inverse mass.
+#[cfg(vesper_port)]
+const PORT_POSE_X: usize = 0;
+#[cfg(vesper_port)]
+const PORT_POSE_V: usize = 3;
+#[cfg(vesper_port)]
+const PORT_POSE_Q: usize = 6;
+#[cfg(vesper_port)]
+const PORT_POSE_W: usize = 10;
+#[cfg(vesper_port)]
+const PORT_POSE_INV_MASS: usize = 13;
+/// Words of a CCD pose record.
+#[cfg(vesper_port)]
+const PORT_POSE_WORDS: usize = 14;
+/// Word offsets of a time-of-impact pose the port writes back: position,
+/// then orientation.
+#[cfg(vesper_port)]
+const PORT_HIT_X: usize = 0;
+#[cfg(vesper_port)]
+const PORT_HIT_Q: usize = 3;
+/// Words of a time-of-impact pose.
+#[cfg(vesper_port)]
+const PORT_HIT_WORDS: usize = 7;
+/// `ccd_pair_toi` results: no hit, a hit, and the narrowphase failures this
+/// build reads (any other is [`gjk::GjkError::Degenerate`]). The port
+/// returns 2 plus the GJK status (1 invalid shape, 2 no convergence, 3
+/// degenerate), which gives 3, 4 and 5, so the failure codes look one off;
+/// kept as they are.
+#[cfg(vesper_port)]
+const PORT_TOI_MISS: u64 = 0;
+#[cfg(vesper_port)]
+const PORT_TOI_HIT: u64 = 1;
+#[cfg(vesper_port)]
+const PORT_TOI_INVALID_SHAPE: u64 = 4;
+#[cfg(vesper_port)]
+const PORT_TOI_NO_CONVERGENCE: u64 = 5;
 
 /// When CCD runs.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -253,31 +293,33 @@ impl RigidWorld {
         va: &mut Vec<[f64; 3]>,
         vb: &mut Vec<[f64; 3]>,
     ) -> Result<Option<(f64, State, State)>, RigidError> {
-        let mut poses = [0.0f32; 28];
-        pack_ccd_pose(sa0, &mut poses[0..14]);
-        pack_ccd_pose(sb0, &mut poses[14..28]);
+        let mut poses = [0.0f32; 2 * PORT_POSE_WORDS];
+        pack_ccd_pose(sa0, &mut poses[..PORT_POSE_WORDS]);
+        pack_ccd_pose(sb0, &mut poses[PORT_POSE_WORDS..2 * PORT_POSE_WORDS]);
 
-        let mut local_pts = [0.0f64; 3 * 2 * super::MAX_HULL_VERTICES];
+        let mut local_pts = [0.0f64; PORT_POINT_WORDS * 2 * super::MAX_HULL_VERTICES];
         let (ka, na, ra) =
             pack_local_shape(&self.colliders[sa0.collider as usize].shape, &mut local_pts);
-        let off_b = na * 3;
+        let off_b = na * PORT_POINT_WORDS;
         let (kb, nb, rb) = pack_local_shape(
             &self.colliders[sb0.collider as usize].shape,
             &mut local_pts[off_b..],
         );
 
-        let len_a = na * 3 + usize::from(ka != 2);
-        let len_b = nb * 3 + usize::from(kb != 2);
-        let need_a = len_a.div_ceil(3);
-        let need_b = len_b.div_ceil(3);
+        // A sphere or capsule carries its radius after its core points.
+        let polytope = PortShapeKind::Polytope as u32;
+        let len_a = na * PORT_POINT_WORDS + usize::from(ka != polytope);
+        let len_b = nb * PORT_POINT_WORDS + usize::from(kb != polytope);
+        let need_a = len_a.div_ceil(PORT_POINT_WORDS);
+        let need_b = len_b.div_ceil(PORT_POINT_WORDS);
         if va.len() < need_a {
             va.resize(need_a, [0.0; 3]);
         }
         if vb.len() < need_b {
             vb.resize(need_b, [0.0; 3]);
         }
-        let mut gjk_out = [0.0f64; 10];
-        let mut out_poses = [0.0f32; 14];
+        let mut gjk_out = [0.0f64; PORT_SEPARATION_WORDS];
+        let mut out_poses = [0.0f32; 2 * PORT_HIT_WORDS];
         let mut out_s = [0.0f64; 1];
 
         let status = crate::port::ccd_pair_toi(
@@ -288,7 +330,7 @@ impl RigidWorld {
             kb,
             nb as u64,
             rb,
-            &local_pts[..(na + nb) * 3],
+            &local_pts[..(na + nb) * PORT_POINT_WORDS],
             self.config.dt,
             self.config.gravity[0],
             self.config.gravity[1],
@@ -304,20 +346,28 @@ impl RigidWorld {
             &mut out_s,
         );
         match status {
-            0 => Ok(None),
-            1 => {
-                let mut pa = *sa0;
-                pa.x = [out_poses[0], out_poses[1], out_poses[2]];
-                pa.q = [out_poses[3], out_poses[4], out_poses[5], out_poses[6]];
-                let mut pb = *sb0;
-                pb.x = [out_poses[7], out_poses[8], out_poses[9]];
-                pb.q = [out_poses[10], out_poses[11], out_poses[12], out_poses[13]];
+            PORT_TOI_MISS => Ok(None),
+            PORT_TOI_HIT => {
+                let hit = |base: usize, st: &State| {
+                    let (x, q) = (base + PORT_HIT_X, base + PORT_HIT_Q);
+                    let mut p = *st;
+                    p.x = [out_poses[x], out_poses[x + 1], out_poses[x + 2]];
+                    p.q = [
+                        out_poses[q],
+                        out_poses[q + 1],
+                        out_poses[q + 2],
+                        out_poses[q + 3],
+                    ];
+                    p
+                };
+                let pa = hit(0, sa0);
+                let pb = hit(PORT_HIT_WORDS, sb0);
                 Ok(Some((out_s[0], pa, pb)))
             }
             code => {
                 let error = match code {
-                    4 => crate::gjk::GjkError::InvalidShape,
-                    5 => crate::gjk::GjkError::NoConvergence,
+                    PORT_TOI_INVALID_SHAPE => crate::gjk::GjkError::InvalidShape,
+                    PORT_TOI_NO_CONVERGENCE => crate::gjk::GjkError::NoConvergence,
                     _ => crate::gjk::GjkError::Degenerate,
                 };
                 Err(RigidError::Narrowphase { a, b, error })
@@ -566,52 +616,61 @@ impl RigidWorld {
 
 #[cfg(vesper_port)]
 fn pack_ccd_pose(st: &State, out: &mut [f32]) {
-    out[0..3].copy_from_slice(&st.x);
-    out[3..6].copy_from_slice(&st.v);
-    out[6..10].copy_from_slice(&st.q);
-    out[10..13].copy_from_slice(&st.w);
-    out[13] = st.inv_mass;
+    out[PORT_POSE_X..PORT_POSE_V].copy_from_slice(&st.x);
+    out[PORT_POSE_V..PORT_POSE_Q].copy_from_slice(&st.v);
+    out[PORT_POSE_Q..PORT_POSE_W].copy_from_slice(&st.q);
+    out[PORT_POSE_W..PORT_POSE_INV_MASS].copy_from_slice(&st.w);
+    out[PORT_POSE_INV_MASS] = st.inv_mass;
 }
 
 #[cfg(vesper_port)]
 fn pack_local_shape(shape: &super::ColliderShape, out: &mut [f64]) -> (u32, usize, f64) {
-    use super::ColliderShape;
+    use super::{
+        ColliderShape, PORT_BOX_CORNERS, PORT_BOX_X_BIT, PORT_BOX_Y_BIT, PORT_BOX_Z_BIT,
+        PORT_CAPSULE_POINTS, PORT_SINGLE_POINT,
+    };
+    const SPHERE: u32 = PortShapeKind::Sphere as u32;
+    const CAPSULE: u32 = PortShapeKind::Capsule as u32;
+    const POLYTOPE: u32 = PortShapeKind::Polytope as u32;
+    // Point `i`'s words in `out`.
+    let at = |i: usize| i * PORT_POINT_WORDS..(i + 1) * PORT_POINT_WORDS;
     match shape {
-        ColliderShape::Sphere { radius } => (0, 1, f64::from(*radius)),
+        ColliderShape::Sphere { radius } => (SPHERE, PORT_SINGLE_POINT, f64::from(*radius)),
         ColliderShape::Capsule {
             half_height,
             radius,
         } => {
             let h = f64::from(*half_height);
-            out[0..6].copy_from_slice(&[0.0, -h, 0.0, 0.0, h, 0.0]);
-            (1, 2, f64::from(*radius))
+            out[..PORT_CAPSULE_POINTS * PORT_POINT_WORDS]
+                .copy_from_slice(&[0.0, -h, 0.0, 0.0, h, 0.0]);
+            (CAPSULE, PORT_CAPSULE_POINTS, f64::from(*radius))
         }
         ColliderShape::Box { half_extents } => {
             let [hx, hy, hz] = super::to64(*half_extents);
-            for i in 0..8 {
-                let sx = if i & 1 == 0 { -hx } else { hx };
-                let sy = if i & 2 == 0 { -hy } else { hy };
-                let sz = if i & 4 == 0 { -hz } else { hz };
-                out[i * 3..i * 3 + 3].copy_from_slice(&[sx, sy, sz]);
+            for i in 0..PORT_BOX_CORNERS {
+                let sx = if i & PORT_BOX_X_BIT == 0 { -hx } else { hx };
+                let sy = if i & PORT_BOX_Y_BIT == 0 { -hy } else { hy };
+                let sz = if i & PORT_BOX_Z_BIT == 0 { -hz } else { hz };
+                out[at(i)].copy_from_slice(&[sx, sy, sz]);
             }
-            (2, 8, 0.0)
+            (POLYTOPE, PORT_BOX_CORNERS, 0.0)
         }
         ColliderShape::ConvexHull { vertices } => {
             for (i, v) in vertices.iter().enumerate() {
-                out[i * 3..i * 3 + 3].copy_from_slice(&super::to64(*v));
+                out[at(i)].copy_from_slice(&super::to64(*v));
             }
-            (2, vertices.len(), 0.0)
+            (POLYTOPE, vertices.len(), 0.0)
         }
         ColliderShape::Segment { a, b, radius } => {
-            out[0..3].copy_from_slice(&super::to64(*a));
+            out[at(0)].copy_from_slice(&super::to64(*a));
             let rad = f64::from(*radius);
             if a != b {
-                out[3..6].copy_from_slice(&super::to64(*b));
-                (1, 2, rad)
+                out[at(1)].copy_from_slice(&super::to64(*b));
+                (CAPSULE, PORT_CAPSULE_POINTS, rad)
             } else if rad > 0.0 {
-                (0, 1, rad)
+                (SPHERE, PORT_SINGLE_POINT, rad)
             } else {
-                (2, 1, 0.0)
+                (POLYTOPE, PORT_SINGLE_POINT, 0.0)
             }
         }
     }

@@ -103,6 +103,21 @@ pub mod atomic {
 /// Width of a register field (`dst` is the low nibble of byte 1, `src` the
 /// high one).
 const REG_NIBBLE: u8 = 0x0f;
+/// Shift of the `src` register nibble within byte 1.
+const SRC_REG_SHIFT: u32 = 4;
+
+/// Byte offsets of the fields of a wire slot (`struct bpf_insn`).
+const CODE_AT: usize = 0;
+const REGS_AT: usize = 1;
+const OFF_AT: usize = 2;
+const IMM_AT: usize = OFF_AT + size_of::<i16>();
+
+/// `BPF_LD | BPF_IMM | BPF_DW`, the first slot of a 64-bit immediate load.
+pub(crate) const LD_IMM64: u8 = class::LD | mode::IMM | size::DW;
+/// `BPF_JMP | BPF_CALL`: helper, BPF-to-BPF and kfunc calls.
+pub(crate) const CALL: u8 = class::JMP | jmp::CALL;
+/// Slots an `LD_IMM64` occupies (every other instruction takes one).
+pub(crate) const LD_IMM64_SLOTS: usize = 2;
 
 /// `LD_IMM64` source-register pseudo values.
 pub mod pseudo {
@@ -144,22 +159,22 @@ impl RawInsn {
     }
 
     /// Little-endian wire bytes (the only byte order this crate targets).
-    pub fn to_bytes(self) -> [u8; 8] {
-        let mut b = [0u8; 8];
-        b[0] = self.code;
-        b[1] = (self.dst & REG_NIBBLE) | ((self.src & REG_NIBBLE) << 4);
-        b[2..4].copy_from_slice(&self.off.to_le_bytes());
-        b[4..8].copy_from_slice(&self.imm.to_le_bytes());
+    pub fn to_bytes(self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[CODE_AT] = self.code;
+        b[REGS_AT] = (self.dst & REG_NIBBLE) | ((self.src & REG_NIBBLE) << SRC_REG_SHIFT);
+        b[OFF_AT..IMM_AT].copy_from_slice(&self.off.to_le_bytes());
+        b[IMM_AT..Self::SIZE].copy_from_slice(&self.imm.to_le_bytes());
         b
     }
 
-    pub fn from_bytes(b: [u8; 8]) -> Self {
+    pub fn from_bytes(b: [u8; Self::SIZE]) -> Self {
         Self {
-            code: b[0],
-            dst: b[1] & REG_NIBBLE,
-            src: b[1] >> 4,
-            off: i16::from_le_bytes([b[2], b[3]]),
-            imm: i32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            code: b[CODE_AT],
+            dst: b[REGS_AT] & REG_NIBBLE,
+            src: b[REGS_AT] >> SRC_REG_SHIFT,
+            off: i16::from_le_bytes([b[OFF_AT], b[OFF_AT + 1]]),
+            imm: i32::from_le_bytes([b[IMM_AT], b[IMM_AT + 1], b[IMM_AT + 2], b[IMM_AT + 3]]),
         }
     }
 
@@ -197,10 +212,10 @@ impl Reg {
     pub const R10: Reg = Reg(10);
 
     pub fn new(n: u8) -> Option<Reg> {
-        (n <= 10).then_some(Reg(n))
+        (n <= Reg::R10.0).then_some(Reg(n))
     }
 
-    pub fn index(self) -> usize {
+    pub const fn index(self) -> usize {
         self.0 as usize
     }
 
@@ -208,6 +223,9 @@ impl Reg {
         self.0
     }
 }
+
+/// `MAX_BPF_REG`: the number of registers, R0..=R10.
+pub(crate) const MAX_BPF_REG: usize = Reg::R10.0 as usize + 1;
 
 impl fmt::Display for Reg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -469,7 +487,7 @@ impl Insn {
     /// Number of slots this instruction occupies.
     pub fn slots(&self) -> usize {
         match self {
-            Insn::LdImm64 { .. } => 2,
+            Insn::LdImm64 { .. } => LD_IMM64_SLOTS,
             _ => 1,
         }
     }

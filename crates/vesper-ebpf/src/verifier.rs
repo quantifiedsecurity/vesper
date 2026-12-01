@@ -48,13 +48,14 @@
 use crate::callgraph::{CallGraph, FnId, FnNode, StackError, check_stack};
 use crate::helpers as h;
 use crate::insn::{
-    AluOp, AtomicOp, CallTarget, DecodeError, Endian, Imm64, Insn, JmpOp, Operand, Reg, Size,
-    decode_all,
+    AluOp, AtomicOp, CallTarget, DecodeError, Endian, Imm64, Insn, JmpOp, MAX_BPF_REG, Operand,
+    Reg, Size, decode_all,
 };
 use crate::program::{MapKind, Program, ProgramType};
 use crate::scalar::Scalar;
 use std::collections::HashMap;
 use std::fmt;
+use std::ops::RangeInclusive;
 
 pub const BPF_MAX_STACK_BYTES: u32 = 512;
 /// `MAX_CALL_FRAMES`.
@@ -62,10 +63,36 @@ pub const MAX_CALL_FRAMES: usize = 8;
 /// `MAX_PACKET_OFF`.
 pub const MAX_PACKET_OFF: u64 = 0xffff;
 const MAX_VAR_OFF: u64 = 1 << 29;
-const STACK_SLOTS: usize = (BPF_MAX_STACK_BYTES / 8) as usize;
+/// `BPF_REG_SIZE`: the bytes in a register and in one stack slot.
+pub(crate) const BPF_REG_SIZE: usize = size_of::<u64>();
+/// [`BPF_REG_SIZE`] as a stack offset.
+const BPF_REG_SIZE_OFF: i32 = BPF_REG_SIZE as i32;
+const STACK_SLOTS: usize = BPF_MAX_STACK_BYTES as usize / BPF_REG_SIZE;
+/// A [`Slot::Bytes`] mask with every byte of the slot initialized.
+const SLOT_INIT_ALL: u8 = u8::MAX;
+/// The granule a subprogram's stack depth is rounded up to.
+const STACK_DEPTH_ALIGN: u32 = 32;
+/// `BPF_COMPLEXITY_LIMIT_INSNS`.
+const BPF_COMPLEXITY_LIMIT_INSNS: u64 = 1_000_000;
+/// r1-r5: the argument registers, clobbered by a call.
+const ARG_REGS: RangeInclusive<usize> = Reg::R1.index()..=Reg::R5.index();
+/// r0-r5: the caller-saved registers.
+const CALLER_SAVED: RangeInclusive<usize> = Reg::R0.index()..=Reg::R5.index();
+/// The bit of r0 in a register mask.
+const R0_MASK: u16 = 1 << Reg::R0.index();
+/// The bits of [`ARG_REGS`] in a register mask.
+const ARG_REGS_MASK: u16 = 0b11_1110;
+/// The bits of [`CALLER_SAVED`] in a register mask.
+const CALLER_SAVED_MASK: u16 = 0b11_1111;
+/// The bytes of the common fields that start a tracepoint record.
+pub(crate) const TRACE_COMMON_SIZE: i32 = 8;
+/// A ringbuf record may take at most this fraction (1/n) of the ring.
+const RINGBUF_MAX_RECORD_SHARE: u64 = 2;
 
 /// `sizeof(struct xdp_md)`.
 pub const XDP_MD_SIZE: i32 = 24;
+/// Every `struct xdp_md` field is a `u32`.
+const XDP_MD_FIELD_SIZE: i32 = size_of::<u32>() as i32;
 // The `xdp_md` offsets as context offsets, for patterns.
 const XDP_DATA: i32 = xdp_md::DATA as i32;
 const XDP_DATA_END: i32 = xdp_md::DATA_END as i32;
@@ -111,6 +138,8 @@ pub mod skb {
     /// `cb[0..5]`, five `u32`s.
     pub const CB: i32 = 48;
     pub const CB_LEN: usize = 5;
+    /// The bytes of one `cb` word.
+    pub(crate) const CB_STRIDE: i32 = size_of::<u32>() as i32;
     pub const HASH: i32 = 68;
     pub const TC_CLASSID: i32 = 72;
     pub const DATA: i32 = 76;
@@ -134,10 +163,10 @@ pub(crate) const SKB_READ: &[i32] = &[
     skb::IFINDEX,
     skb::TC_INDEX,
     skb::CB,
-    skb::CB + 4,
-    skb::CB + 8,
-    skb::CB + 12,
-    skb::CB + 16,
+    skb::CB + skb::CB_STRIDE,
+    skb::CB + 2 * skb::CB_STRIDE,
+    skb::CB + 3 * skb::CB_STRIDE,
+    skb::CB + 4 * skb::CB_STRIDE,
     skb::HASH,
     skb::TC_CLASSID,
 ];
@@ -148,10 +177,10 @@ pub(crate) const SKB_WRITE: &[i32] = &[
     skb::PRIORITY,
     skb::TC_INDEX,
     skb::CB,
-    skb::CB + 4,
-    skb::CB + 8,
-    skb::CB + 12,
-    skb::CB + 16,
+    skb::CB + skb::CB_STRIDE,
+    skb::CB + 2 * skb::CB_STRIDE,
+    skb::CB + 3 * skb::CB_STRIDE,
+    skb::CB + 4 * skb::CB_STRIDE,
     skb::TC_CLASSID,
 ];
 /// `bpf_loop`'s callback must return 0 (continue) or 1 (stop).
@@ -172,7 +201,7 @@ pub struct VerifierPolicy {
 impl Default for VerifierPolicy {
     fn default() -> Self {
         Self {
-            max_insns_processed: 1_000_000,
+            max_insns_processed: BPF_COMPLEXITY_LIMIT_INSNS,
             max_states_per_insn: 64,
             widen_loops: true,
         }
@@ -365,7 +394,7 @@ impl Slot {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Frame {
-    regs: [RegType; 11],
+    regs: [RegType; MAX_BPF_REG],
     stack: Vec<Slot>,
     subprog: usize,
     return_pc: Option<usize>,
@@ -374,7 +403,7 @@ struct Frame {
     /// Scalar ids (index = register): registers with the same non-zero id
     /// hold the same value (copied by `mov`), so a bound learnt for one
     /// holds for all. Any write gives the register id 0.
-    links: [u32; 11],
+    links: [u32; MAX_BPF_REG],
     /// Widening taint (bit = register, or 8-byte stack slot): the value
     /// derives from a scalar widened at a loop head. The kernel widens
     /// only scalars it never needed precisely; a tainted value reaching a
@@ -479,7 +508,7 @@ impl State {
         let id = f.links[r.index()];
         f.regs[r.index()] = RegType::Scalar(v);
         if id != 0 {
-            for i in 0..11 {
+            for i in 0..MAX_BPF_REG {
                 if f.links[i] == id
                     && let RegType::Scalar(old) = f.regs[i]
                 {
@@ -524,7 +553,7 @@ impl State {
                     f(r);
                     if matches!(r, RegType::NotInit) {
                         // an invalidated spill reads back as unknown bytes
-                        *s = Slot::Bytes(0xff);
+                        *s = Slot::Bytes(SLOT_INIT_ALL);
                     }
                 }
             }
@@ -533,8 +562,8 @@ impl State {
 }
 
 fn new_frame(subprog: usize, return_pc: Option<usize>, frame_no: u8) -> Frame {
-    let mut regs = [RegType::NotInit; 11];
-    regs[10] = RegType::Stack {
+    let mut regs = [RegType::NotInit; MAX_BPF_REG];
+    regs[Reg::R10.index()] = RegType::Stack {
         frame: frame_no,
         off: 0,
     };
@@ -544,7 +573,7 @@ fn new_frame(subprog: usize, return_pc: Option<usize>, frame_no: u8) -> Frame {
         subprog,
         return_pc,
         callback: None,
-        links: [0; 11],
+        links: [0; MAX_BPF_REG],
         wide_regs: 0,
         wide_slots: 0,
     }
@@ -690,8 +719,8 @@ fn state_includes(old: &State, cur: &State) -> bool {
         // registers linked in `old` were narrowed together on its
         // continuation; that is only valid for `cur` if they are linked
         // in `cur` as well (`check_ids`)
-        for i in 0..11 {
-            for j in i + 1..11 {
+        for i in 0..MAX_BPF_REG {
+            for j in i + 1..MAX_BPF_REG {
                 let lo = fo.links[i] != 0 && fo.links[i] == fo.links[j];
                 let lc = fc.links[i] != 0 && fc.links[i] == fc.links[j];
                 if lo && !lc {
@@ -773,7 +802,7 @@ fn widen_scalars(prev: &State, cur: &mut State) -> bool {
         if fp.subprog != fc.subprog {
             return changed;
         }
-        for i in 0..11 {
+        for i in 0..MAX_BPF_REG {
             if let (RegType::Scalar(a), RegType::Scalar(b)) = (fp.regs[i], fc.regs[i])
                 && a != b
                 && b != Scalar::UNKNOWN
@@ -913,7 +942,7 @@ impl<'a> Verifier<'a> {
                 message: "empty program".into(),
             });
         }
-        if insns.len() as u64 > 1_000_000 {
+        if insns.len() as u64 > BPF_COMPLEXITY_LIMIT_INSNS {
             return Err(VerifyError {
                 insn: None,
                 rule: "cfg.too_large",
@@ -1106,7 +1135,7 @@ impl<'a> Verifier<'a> {
 
     fn initial_state(&self) -> State {
         let mut f = new_frame(0, None, 0);
-        f.regs[1] = RegType::Ctx;
+        f.regs[Reg::R1.index()] = RegType::Ctx;
         State {
             frames: vec![f],
             refs: Vec::new(),
@@ -1152,13 +1181,13 @@ impl<'a> Verifier<'a> {
         }
         // only an active iterator: next() of a drained one is NULL every
         // time, so looping on it is a real infinite loop
-        match st.cur().regs[1] {
+        match st.cur().regs[Reg::R1.index()] {
             RegType::Stack { frame, off }
                 if frame as usize + 1 == st.frames.len()
-                    && off % 8 == 0
+                    && off % BPF_REG_SIZE_OFF == 0
                     && (-(BPF_MAX_STACK_BYTES as i32)..0).contains(&off) =>
             {
-                let at = ((off + BPF_MAX_STACK_BYTES as i32) / 8) as usize;
+                let at = ((off + BPF_MAX_STACK_BYTES as i32) / BPF_REG_SIZE_OFF) as usize;
                 // and the same iterator instance that the earlier visit
                 // used: one destroyed and created again restarts its count,
                 // so the revisit is not progress
@@ -1462,8 +1491,8 @@ impl<'a> Verifier<'a> {
                 }
                 let frame_no = st.frames.len() as u8;
                 let mut f = new_frame(sp, Some(next), frame_no);
-                f.regs[1..=5].copy_from_slice(&st.cur().regs[1..=5]);
-                f.wide_regs = st.cur().wide_regs & 0b11_1110;
+                f.regs[ARG_REGS].copy_from_slice(&st.cur().regs[ARG_REGS]);
+                f.wide_regs = st.cur().wide_regs & ARG_REGS_MASK;
                 st.frames.push(f);
                 Ok(Step::Jump(t))
             }
@@ -1520,7 +1549,7 @@ impl<'a> Verifier<'a> {
                 if sign_extend {
                     match v {
                         RegType::Scalar(s) => {
-                            v = RegType::Scalar(Scalar::sext(s, size.bytes() * 8));
+                            v = RegType::Scalar(Scalar::sext(s, size.bytes() * u8::BITS));
                         }
                         _ => {
                             return Err(err(
@@ -1533,7 +1562,8 @@ impl<'a> Verifier<'a> {
                 }
                 st.set(dst, v);
                 if let RegType::Stack { frame, off: so } = p {
-                    let at = (so as i64 + off as i64 + BPF_MAX_STACK_BYTES as i64) as usize / 8;
+                    let at = (so as i64 + off as i64 + BPF_MAX_STACK_BYTES as i64) as usize
+                        / BPF_REG_SIZE;
                     let t = st.frames[frame as usize].wide_slots & (1 << at) != 0;
                     st.set_taint(dst, t);
                 }
@@ -1593,7 +1623,7 @@ impl<'a> Verifier<'a> {
     /// store replaces it, a partial one adds to it.
     fn taint_slot(&self, st: &mut State, p: RegType, off: i16, size: Size, t: bool) {
         if let RegType::Stack { frame, off: so } = p {
-            let at = (so as i64 + off as i64 + BPF_MAX_STACK_BYTES as i64) as usize / 8;
+            let at = (so as i64 + off as i64 + BPF_MAX_STACK_BYTES as i64) as usize / BPF_REG_SIZE;
             let f = &mut st.frames[frame as usize];
             if t {
                 f.wide_slots |= 1 << at;
@@ -1664,7 +1694,7 @@ impl<'a> Verifier<'a> {
         src: Operand,
     ) -> Result<(), VerifyError> {
         self.write_check(pc, dst)?;
-        let bits = if wide { 64 } else { 32 };
+        let bits = (if wide { u64::BITS } else { u32::BITS }) as i32;
         let finish = |s: Scalar| {
             if wide { s } else { Scalar::zext32(s) }
         };
@@ -1672,9 +1702,11 @@ impl<'a> Verifier<'a> {
             AluOp::Mov => {
                 let v = self.operand(pc, st, wide, src)?;
                 let v = match v {
-                    RegType::Scalar(s) => {
-                        RegType::Scalar(finish(if wide { s } else { Scalar::truncate(s, 32) }))
-                    }
+                    RegType::Scalar(s) => RegType::Scalar(finish(if wide {
+                        s
+                    } else {
+                        Scalar::truncate(s, u32::BITS)
+                    })),
                     p if wide => p,
                     p => {
                         return Err(err(
@@ -1703,7 +1735,7 @@ impl<'a> Verifier<'a> {
                 let s = if wide {
                     Scalar::sext(s, from as u32)
                 } else {
-                    Scalar::zext32(Scalar::sext(Scalar::truncate(s, 32), from as u32))
+                    Scalar::zext32(Scalar::sext(Scalar::truncate(s, u32::BITS), from as u32))
                 };
                 st.set(dst, RegType::Scalar(finish(s)));
                 return Ok(());
@@ -1736,7 +1768,10 @@ impl<'a> Verifier<'a> {
                 let (a, b) = if wide {
                     (a, b)
                 } else {
-                    (Scalar::truncate(a, 32), Scalar::truncate(b, 32))
+                    (
+                        Scalar::truncate(a, u32::BITS),
+                        Scalar::truncate(b, u32::BITS),
+                    )
                 };
                 // `is_safe_to_compute_dst_reg_range`: for these the kernel
                 // marks the whole 64-bit register unknown, even for 32-bit
@@ -1931,7 +1966,7 @@ impl<'a> Verifier<'a> {
                         format!("invalid xdp_md access off={o} size={n}"),
                     ));
                 }
-                let field = o & !3;
+                let field = o & !(XDP_MD_FIELD_SIZE - 1);
                 match field {
                     XDP_DATA if size == Size::W => Ok(Target::CtxData),
                     XDP_DATA_END if size == Size::W => Ok(Target::CtxDataEnd),
@@ -2067,15 +2102,15 @@ impl<'a> Verifier<'a> {
                 var: Scalar::konst(0),
             }),
             Target::CtxDataEnd => Ok(RegType::PacketEnd),
-            Target::Scalar(sz) => Ok(RegType::Scalar(Scalar::unknown_bits(sz.bytes() * 8))),
+            Target::Scalar(sz) => Ok(RegType::Scalar(Scalar::unknown_bits(sz.bytes() * u8::BITS))),
             Target::Stack { frame, at } => {
-                let slot = st.frames[frame as usize].stack[at / 8];
+                let slot = st.frames[frame as usize].stack[at / BPF_REG_SIZE];
                 let n = size.bytes() as usize;
-                let first = at % 8;
+                let first = at % BPF_REG_SIZE;
                 match slot {
-                    Slot::Spill(r) if n == 8 => Ok(r),
+                    Slot::Spill(r) if n == BPF_REG_SIZE => Ok(r),
                     Slot::Spill(RegType::Scalar(_)) => {
-                        Ok(RegType::Scalar(Scalar::unknown_bits(n as u32 * 8)))
+                        Ok(RegType::Scalar(Scalar::unknown_bits(n as u32 * u8::BITS)))
                     }
                     Slot::Spill(_) => Err(err(
                         pc,
@@ -2099,7 +2134,7 @@ impl<'a> Verifier<'a> {
                                 ),
                             ));
                         }
-                        Ok(RegType::Scalar(Scalar::unknown_bits(n as u32 * 8)))
+                        Ok(RegType::Scalar(Scalar::unknown_bits(n as u32 * u8::BITS)))
                     }
                 }
             }
@@ -2118,7 +2153,7 @@ impl<'a> Verifier<'a> {
         match self.access(pc, st, p, off, size, true)? {
             Target::Stack { frame, at } => {
                 let n = size.bytes() as usize;
-                let slot = &mut st.frames[frame as usize].stack[at / 8];
+                let slot = &mut st.frames[frame as usize].stack[at / BPF_REG_SIZE];
                 if slot.is_kfunc_object() {
                     return Err(err(
                         pc,
@@ -2126,7 +2161,7 @@ impl<'a> Verifier<'a> {
                         "overwriting an iterator or irq flag on the stack",
                     ));
                 }
-                if n == 8 {
+                if n == BPF_REG_SIZE {
                     *slot = Slot::Spill(v);
                 } else {
                     if v.is_pointer() {
@@ -2138,9 +2173,9 @@ impl<'a> Verifier<'a> {
                     }
                     let mask = match *slot {
                         Slot::Bytes(m) => m,
-                        _ => 0xff,
+                        _ => SLOT_INIT_ALL,
                     };
-                    *slot = Slot::Bytes(mask | byte_mask(at % 8, n));
+                    *slot = Slot::Bytes(mask | byte_mask(at % BPF_REG_SIZE, n));
                 }
                 Ok(())
             }
@@ -2231,13 +2266,13 @@ impl<'a> Verifier<'a> {
         self.store(pc, st, p, off, size, RegType::Scalar(Scalar::UNKNOWN))?;
         if let Target::Stack { frame, at } = self.access(pc, st, p, off, size, true)? {
             // the spill (if any) is now an unknown value
-            let slot = &mut st.frames[frame as usize].stack[at / 8];
+            let slot = &mut st.frames[frame as usize].stack[at / BPF_REG_SIZE];
             if let Slot::Spill(_) = slot {
                 *slot = Slot::Bytes(0);
             }
         }
         let fetched = RegType::Scalar(if size == Size::W {
-            Scalar::unknown_bits(32)
+            Scalar::unknown_bits(u32::BITS)
         } else {
             Scalar::UNKNOWN
         });
@@ -2282,10 +2317,10 @@ impl<'a> Verifier<'a> {
                 let fr = &st.frames[frame as usize];
                 for b in lo..hi {
                     let at = (b + BPF_MAX_STACK_BYTES as i64) as usize;
-                    let ok = match fr.stack[at / 8] {
+                    let ok = match fr.stack[at / BPF_REG_SIZE] {
                         Slot::Spill(RegType::Scalar(_)) => true,
                         Slot::Spill(_) | Slot::Iter { .. } | Slot::Irq { .. } => false,
-                        Slot::Bytes(m) => m & (1 << (at % 8)) != 0,
+                        Slot::Bytes(m) => m & (1 << (at % BPF_REG_SIZE)) != 0,
                     };
                     if !ok {
                         return Err(err(
@@ -2437,8 +2472,8 @@ impl<'a> Verifier<'a> {
                 }
                 // `tp_prog_is_valid_access` / `kprobe_prog_is_valid_access`
                 let (lo, hi) = if t == ProgramType::Tracepoint {
-                    // the first 8 bytes are the common fields
-                    (8, PERF_MAX_TRACE_SIZE)
+                    // the first bytes are the common fields
+                    (TRACE_COMMON_SIZE, PERF_MAX_TRACE_SIZE)
                 } else {
                     (0, PT_REGS_SIZE)
                 };
@@ -2483,11 +2518,11 @@ impl<'a> Verifier<'a> {
                 let fr = &mut st.frames[frame as usize];
                 for b in lo..hi {
                     let at = (b + BPF_MAX_STACK_BYTES as i64) as usize;
-                    let slot = &mut fr.stack[at / 8];
+                    let slot = &mut fr.stack[at / BPF_REG_SIZE];
                     let mask = match *slot {
                         // an overwritten spill becomes unknown bytes
-                        Slot::Spill(_) => 0xff,
-                        Slot::Bytes(m) => m | (1 << (at % 8)),
+                        Slot::Spill(_) => SLOT_INIT_ALL,
+                        Slot::Bytes(m) => m | (1 << (at % BPF_REG_SIZE)),
                         Slot::Iter { .. } | Slot::Irq { .. } => {
                             return Err(err(
                                 pc,
@@ -2566,8 +2601,8 @@ impl<'a> Verifier<'a> {
             ));
         }
         let mut skip = st.clone();
-        skip.cur_mut().regs[1..=5].fill(RegType::NotInit);
-        skip.cur_mut().links[1..=5].fill(0);
+        skip.cur_mut().regs[ARG_REGS].fill(RegType::NotInit);
+        skip.cur_mut().links[ARG_REGS].fill(0);
         skip.set(Reg::R0, RegType::Scalar(Scalar::UNKNOWN));
         self.enter_callback(pc, st, entry, next, Callback { call_pc: pc, arg })?;
         Ok(Step::Fork {
@@ -2598,8 +2633,8 @@ impl<'a> Verifier<'a> {
         let frame_no = st.frames.len() as u8;
         let mut f = new_frame(sp, Some(ret_pc), frame_no);
         // r1: the iteration index, r2: the context argument
-        f.regs[1] = RegType::Scalar(Scalar::UNKNOWN);
-        f.regs[2] = cb.arg;
+        f.regs[Reg::R1.index()] = RegType::Scalar(Scalar::UNKNOWN);
+        f.regs[Reg::R2.index()] = cb.arg;
         f.callback = Some(cb);
         st.frames.push(f);
         st.cb_entry = true;
@@ -2731,7 +2766,7 @@ impl<'a> Verifier<'a> {
                 self.clobber_call(
                     st,
                     RegType::RdonlyMem {
-                        size: 4,
+                        size: size_of::<i32>() as u32,
                         off: 0,
                         iter: id,
                     },
@@ -2782,8 +2817,8 @@ impl<'a> Verifier<'a> {
 
     /// r1-r5 are clobbered by a call, r0 is its result.
     fn clobber_call(&self, st: &mut State, r0: RegType) {
-        st.cur_mut().regs[1..=5].fill(RegType::NotInit);
-        st.cur_mut().links[1..=5].fill(0);
+        st.cur_mut().regs[ARG_REGS].fill(RegType::NotInit);
+        st.cur_mut().links[ARG_REGS].fill(0);
         st.set(Reg::R0, r0);
     }
 
@@ -2804,9 +2839,9 @@ impl<'a> Verifier<'a> {
             ));
         };
         if frame as usize + 1 != st.frames.len()
-            || off % 8 != 0
+            || off % BPF_REG_SIZE_OFF != 0
             || off < -(BPF_MAX_STACK_BYTES as i32)
-            || off > -8
+            || off > -BPF_REG_SIZE_OFF
         {
             return Err(err(
                 pc,
@@ -2818,7 +2853,7 @@ impl<'a> Verifier<'a> {
         }
         let sp = st.frames[frame as usize].subprog;
         self.stack_depth[sp] = self.stack_depth[sp].max((-off) as u32);
-        let at = ((off + BPF_MAX_STACK_BYTES as i32) / 8) as usize;
+        let at = ((off + BPF_MAX_STACK_BYTES as i32) / BPF_REG_SIZE_OFF) as usize;
         let creates = matches!(what, "bpf_local_irq_save" | "bpf_iter_num_new");
         if creates && st.frames[frame as usize].stack[at].is_kfunc_object() {
             return Err(err(
@@ -2958,7 +2993,7 @@ impl<'a> Verifier<'a> {
                 RegType::NotInit
             }
             h::GET_PRANDOM_U32 | h::GET_SMP_PROCESSOR_ID => {
-                RegType::Scalar(Scalar::unknown_bits(32))
+                RegType::Scalar(Scalar::unknown_bits(u32::BITS))
             }
             h::XDP_ADJUST_HEAD => {
                 if !matches!(self.arg(pc, st, 1)?, RegType::Ctx) {
@@ -2985,7 +3020,7 @@ impl<'a> Verifier<'a> {
                     ));
                 }
                 let size = self.const_arg(pc, st, 2)?;
-                if size == 0 || size > def.max_entries as u64 / 2 {
+                if size == 0 || size > def.max_entries as u64 / RINGBUF_MAX_RECORD_SHARE {
                     return Err(err(
                         pc,
                         "call.arg_type",
@@ -3105,8 +3140,8 @@ impl<'a> Verifier<'a> {
                 ));
             }
         };
-        st.cur_mut().regs[1..=5].fill(RegType::NotInit);
-        st.cur_mut().links[1..=5].fill(0);
+        st.cur_mut().regs[ARG_REGS].fill(RegType::NotInit);
+        st.cur_mut().links[ARG_REGS].fill(0);
         // void helpers (ringbuf submit/discard) leave r0 unreadable, as the
         // kernel's RET_VOID does
         st.set(Reg::R0, ret);
@@ -3201,7 +3236,7 @@ impl<'a> Verifier<'a> {
         let callee = st.frames.pop().expect("callee frame");
         let ret_pc = callee.return_pc.expect("callee has a return pc");
         if let Some(cb) = callee.callback {
-            if callee.wide_regs & 1 != 0 {
+            if callee.wide_regs & R0_MASK != 0 {
                 return Err(err(
                     pc,
                     "loop.widened_precise",
@@ -3230,19 +3265,19 @@ impl<'a> Verifier<'a> {
             let entry = self.subprogs[callee.subprog].start;
             self.enter_callback(pc, &mut again, entry, ret_pc, cb)?;
             let caller = st.cur_mut();
-            caller.regs[0] = RegType::Scalar(Scalar::UNKNOWN);
-            caller.regs[1..=5].fill(RegType::NotInit);
-            caller.links[0..=5].fill(0);
+            caller.regs[Reg::R0.index()] = RegType::Scalar(Scalar::UNKNOWN);
+            caller.regs[ARG_REGS].fill(RegType::NotInit);
+            caller.links[CALLER_SAVED].fill(0);
             return Ok(Step::Fork {
                 taken: (entry, again),
                 fall: ret_pc,
             });
         }
         let caller = st.cur_mut();
-        caller.regs[0] = r0;
-        caller.regs[1..=5].fill(RegType::NotInit);
-        caller.links[0..=5].fill(0);
-        caller.wide_regs = (caller.wide_regs & !0b11_1111) | (callee.wide_regs & 1);
+        caller.regs[Reg::R0.index()] = r0;
+        caller.regs[ARG_REGS].fill(RegType::NotInit);
+        caller.links[CALLER_SAVED].fill(0);
+        caller.wide_regs = (caller.wide_regs & !CALLER_SAVED_MASK) | (callee.wide_regs & R0_MASK);
         Ok(Step::Jump(ret_pc))
     }
 
@@ -3419,8 +3454,10 @@ fn byte_mask(first: usize, n: usize) -> u8 {
     m as u8
 }
 
-fn round_stack(d: u32) -> u32 {
-    d.max(1).div_ceil(32) * 32
+/// The kernel's rounding of a subprogram's stack depth (at least one
+/// granule of `STACK_DEPTH_ALIGN` bytes).
+pub(crate) fn round_stack(d: u32) -> u32 {
+    d.max(1).div_ceil(STACK_DEPTH_ALIGN) * STACK_DEPTH_ALIGN
 }
 
 fn is_or_null(p: &RegType) -> bool {

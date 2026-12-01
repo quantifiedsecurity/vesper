@@ -224,10 +224,34 @@ struct PortState {
     prev: Vec<u64>,
 }
 
+/// Words of a particle in the port's tick state (`PARTICLE` in
+/// vesper/src/soft.ves): position x|y, z|inverse mass, velocity u|v, w|0.
+#[cfg(vesper_port)]
+const PORT_PARTICLE_WORDS: usize = 4;
+/// Offsets of the particle words read back after the substeps.
+#[cfg(vesper_port)]
+const PORT_PARTICLE_XY: usize = 0;
+#[cfg(vesper_port)]
+const PORT_PARTICLE_Z: usize = 1;
+#[cfg(vesper_port)]
+const PORT_PARTICLE_UV: usize = 2;
+#[cfg(vesper_port)]
+const PORT_PARTICLE_W: usize = 3;
+/// Words of a particle's substep start state (`PREV` in vesper/src/soft.ves).
+#[cfg(vesper_port)]
+const PORT_PREV_WORDS: usize = 2;
+/// Words of a packed constraint (`CONSTRAINT` in vesper/src/soft.ves).
+#[cfg(vesper_port)]
+const PORT_CONSTRAINT_WORDS: usize = 3;
+/// Third-particle lane that marks a distance constraint (`DISTANCE` in
+/// vesper/src/soft.ves).
+#[cfg(vesper_port)]
+const PORT_DISTANCE_TAG: u32 = u32::MAX;
+
 /// Two 32-bit lanes in one word (low, high), as the port reads them.
 #[cfg(vesper_port)]
 fn lanes(lo: u32, hi: u32) -> u64 {
-    u64::from(lo) | (u64::from(hi) << 32)
+    u64::from(lo) | (u64::from(hi) << u32::BITS)
 }
 
 #[cfg(vesper_port)]
@@ -237,13 +261,16 @@ fn flanes(lo: f32, hi: f32) -> u64 {
 
 #[cfg(vesper_port)]
 fn unlanes(w: u64) -> [f32; 2] {
-    [f32::from_bits(w as u32), f32::from_bits((w >> 32) as u32)]
+    [
+        f32::from_bits(w as u32),
+        f32::from_bits((w >> u32::BITS) as u32),
+    ]
 }
 
 #[cfg(vesper_port)]
 impl PortState {
     fn new(particles: usize, constraints: &[SoftConstraint]) -> Self {
-        let mut packed = Vec::with_capacity(3 * constraints.len());
+        let mut packed = Vec::with_capacity(PORT_CONSTRAINT_WORDS * constraints.len());
         for c in constraints {
             match *c {
                 SoftConstraint::Distance {
@@ -251,7 +278,11 @@ impl PortState {
                     b,
                     rest,
                     compliance,
-                } => packed.extend([flanes(rest, compliance), lanes(a, b), lanes(u32::MAX, 0)]),
+                } => packed.extend([
+                    flanes(rest, compliance),
+                    lanes(a, b),
+                    lanes(PORT_DISTANCE_TAG, 0),
+                ]),
                 SoftConstraint::Volume {
                     tet,
                     rest_volume,
@@ -265,8 +296,8 @@ impl PortState {
         }
         Self {
             constraints: packed,
-            particles: Vec::with_capacity(4 * particles),
-            prev: vec![0; 2 * particles],
+            particles: Vec::with_capacity(PORT_PARTICLE_WORDS * particles),
+            prev: vec![0; PORT_PREV_WORDS * particles],
         }
     }
 }
@@ -716,17 +747,23 @@ impl SoftWorld {
             &self.colorer.sorted,
             &params,
         );
-        let words = p.particles.as_chunks::<4>().0;
+        let words = p.particles.as_chunks::<PORT_PARTICLE_WORDS>().0;
+        let unpack = |f: &[u64; PORT_PARTICLE_WORDS]| {
+            (
+                unlanes(f[PORT_PARTICLE_XY]),
+                unlanes(f[PORT_PARTICLE_Z]),
+                unlanes(f[PORT_PARTICLE_UV]),
+                unlanes(f[PORT_PARTICLE_W]),
+            )
+        };
         if let Some(particle) = words.iter().position(|f| {
-            let ([x, y], [z, _], [u, v], [w, _]) =
-                (unlanes(f[0]), unlanes(f[1]), unlanes(f[2]), unlanes(f[3]));
+            let ([x, y], [z, _], [u, v], [w, _]) = unpack(f);
             ![x, y, z, u, v, w].iter().all(|v| v.is_finite())
         }) {
             return Err(SoftError::NonFinite { particle });
         }
         for (i, f) in words.iter().enumerate() {
-            let ([x, y], [z, _], [u, v], [w, _]) =
-                (unlanes(f[0]), unlanes(f[1]), unlanes(f[2]), unlanes(f[3]));
+            let ([x, y], [z, _], [u, v], [w, _]) = unpack(f);
             self.pos[i] = [x, y, z];
             self.vel[i] = [u, v, w];
         }

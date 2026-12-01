@@ -476,6 +476,27 @@ pub struct World {
     port: PortScratch,
 }
 
+/// Words of a body in the port's tick state (`BODY` in
+/// vesper/src/world.ves): position x|y, z|inverse mass, radius|compliance,
+/// velocity u|v, w|0.
+#[cfg(vesper_port)]
+const PORT_BODY_WORDS: usize = 5;
+/// Offsets of the body words read back after the substeps.
+#[cfg(vesper_port)]
+const PORT_BODY_XY: usize = 0;
+#[cfg(vesper_port)]
+const PORT_BODY_Z: usize = 1;
+#[cfg(vesper_port)]
+const PORT_BODY_UV: usize = 3;
+#[cfg(vesper_port)]
+const PORT_BODY_W: usize = 4;
+/// Words of a body's substep start state (`PREV` in vesper/src/world.ves).
+#[cfg(vesper_port)]
+const PORT_PREV_WORDS: usize = 4;
+/// Words of a contact's solver state.
+#[cfg(vesper_port)]
+const PORT_CONTACT_STATE_WORDS: usize = 2;
+
 /// The port substeps' packed tick state (`World::substeps_port`), reserved
 /// at construction so a step stays allocation-free.
 #[cfg(vesper_port)]
@@ -493,12 +514,12 @@ struct PortScratch {
 impl PortScratch {
     fn new(bodies: usize, joints: usize, contacts: usize) -> Self {
         Self {
-            bodies: Vec::with_capacity(5 * bodies),
-            prev: Vec::with_capacity(4 * bodies),
+            bodies: Vec::with_capacity(PORT_BODY_WORDS * bodies),
+            prev: Vec::with_capacity(PORT_PREV_WORDS * bodies),
             jf: Vec::with_capacity(joints),
             ju: Vec::with_capacity(joints),
             contacts: Vec::with_capacity(contacts),
-            state: Vec::with_capacity(2 * contacts),
+            state: Vec::with_capacity(PORT_CONTACT_STATE_WORDS * contacts),
         }
     }
 }
@@ -506,7 +527,7 @@ impl PortScratch {
 /// Two 32-bit lanes in one word (low, high), as the port reads them.
 #[cfg(vesper_port)]
 fn lanes(lo: u32, hi: u32) -> u64 {
-    u64::from(lo) | (u64::from(hi) << 32)
+    u64::from(lo) | (u64::from(hi) << u32::BITS)
 }
 
 /// Two f32 lanes as bit patterns in one word.
@@ -518,7 +539,10 @@ fn flanes(lo: f32, hi: f32) -> u64 {
 /// The low and high f32 lanes of a port word.
 #[cfg(vesper_port)]
 fn unlanes(w: u64) -> [f32; 2] {
-    [f32::from_bits(w as u32), f32::from_bits((w >> 32) as u32)]
+    [
+        f32::from_bits(w as u32),
+        f32::from_bits((w >> u32::BITS) as u32),
+    ]
 }
 
 #[derive(Debug)]
@@ -1402,7 +1426,7 @@ impl World {
             ]);
         }
         p.prev.clear();
-        p.prev.resize(4 * n, 0);
+        p.prev.resize(PORT_PREV_WORDS * n, 0);
         p.jf.clear();
         p.ju.clear();
         for j in &self.joints {
@@ -1413,7 +1437,7 @@ impl World {
         p.contacts
             .extend(contacts.iter().map(|&[a, b]| lanes(a, b)));
         p.state.clear();
-        p.state.resize(2 * contacts.len(), 0);
+        p.state.resize(PORT_CONTACT_STATE_WORDS * contacts.len(), 0);
         let g = self.config.gravity;
         let m = self.material;
         let params = [
@@ -1440,9 +1464,9 @@ impl World {
             &mut p.state,
             &mut p.prev,
         );
-        for (i, f) in p.bodies.as_chunks::<5>().0.iter().enumerate() {
-            let ([x, y], [z, _]) = (unlanes(f[0]), unlanes(f[1]));
-            let ([u, v], [w, _]) = (unlanes(f[3]), unlanes(f[4]));
+        for (i, f) in p.bodies.as_chunks::<PORT_BODY_WORDS>().0.iter().enumerate() {
+            let ([x, y], [z, _]) = (unlanes(f[PORT_BODY_XY]), unlanes(f[PORT_BODY_Z]));
+            let ([u, v], [w, _]) = (unlanes(f[PORT_BODY_UV]), unlanes(f[PORT_BODY_W]));
             self.bodies.set_pos(i, [x, y, z]);
             self.bodies.set_vel(i, [u, v, w]);
         }

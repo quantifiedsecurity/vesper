@@ -36,18 +36,22 @@ pub enum XdpAction {
 }
 
 impl XdpAction {
+    /// Every action, in code order.
+    const ALL: [XdpAction; 5] = [
+        XdpAction::Aborted,
+        XdpAction::Drop,
+        XdpAction::Pass,
+        XdpAction::Tx,
+        XdpAction::Redirect,
+    ];
+
     pub fn from_u64(v: u64) -> Option<XdpAction> {
-        Some(match v {
-            0 => XdpAction::Aborted,
-            1 => XdpAction::Drop,
-            2 => XdpAction::Pass,
-            3 => XdpAction::Tx,
-            4 => XdpAction::Redirect,
-            _ => return None,
-        })
+        Self::ALL.into_iter().find(|&a| a as u64 == v)
     }
 }
 
+/// `ETH_ALEN`: bytes in a MAC address.
+pub(crate) const ETH_ALEN: usize = 6;
 pub const ETH_P_IPV4: u16 = 0x0800;
 pub const IPPROTO_TCP: u8 = 6;
 pub const TCP_FLAG_SYN: u16 = 0x0002;
@@ -58,8 +62,8 @@ pub const TCP_FLAG_ACK: u16 = 0x0010;
 /// wire; this struct holds them as host integers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct EthIpv4TcpWire {
-    pub dst_mac: [u8; 6],
-    pub src_mac: [u8; 6],
+    pub dst_mac: [u8; ETH_ALEN],
+    pub src_mac: [u8; ETH_ALEN],
     pub ether_type: u16,
     pub ver_ihl: u8,
     pub tos: u8,
@@ -107,7 +111,7 @@ pub mod eth_ipv4_tcp {
 }
 
 impl WireFrame for EthIpv4TcpWire {
-    const SIZE: usize = 54;
+    const SIZE: usize = eth_ipv4_tcp::URGENT_PTR + size_of::<u16>();
 
     fn encode(&self) -> Vec<u8> {
         crate::port::eth_encode(self)
@@ -137,7 +141,7 @@ pub mod syn_drop_alert {
 }
 
 impl WireFrame for SynDropAlertWire {
-    const SIZE: usize = 16;
+    const SIZE: usize = syn_drop_alert::OBSERVED_PPS + size_of::<u64>();
 
     fn encode(&self) -> Vec<u8> {
         let mut out = [0; Self::SIZE];

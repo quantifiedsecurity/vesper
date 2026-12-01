@@ -175,26 +175,63 @@ impl JointState {
 #[cfg(vesper_port)]
 pub(super) const JOINT_F32: usize = 37;
 
+/// Lanes of a packed joint the port solver writes back (`J_*` in
+/// vesper/src/solve.ves).
+#[cfg(vesper_port)]
+const J_LAMBDA_POS: usize = 26;
+#[cfg(vesper_port)]
+const J_LAMBDA_ANG: usize = 27;
+#[cfg(vesper_port)]
+const J_LAMBDA_LIM: usize = 28;
+#[cfg(vesper_port)]
+const J_LAST_LAMBDA: usize = 29;
+#[cfg(vesper_port)]
+const J_LAMBDA_DRIVE: usize = 31;
+#[cfg(vesper_port)]
+const J_COORD_START: usize = 32;
+
+/// The port solver's joint kind tag.
+#[cfg(vesper_port)]
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum PortJointKind {
+    Ball = 0,
+    Hinge = 1,
+    Prismatic = 2,
+}
+
+/// The port solver's joint drive tag.
+#[cfg(vesper_port)]
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum PortDrive {
+    None = 0,
+    Velocity = 1,
+    Position = 2,
+}
+
 #[cfg(vesper_port)]
 impl JointState {
     /// Appends the joint's lanes for the port solver.
     pub(super) fn pack(&self, f: &mut Vec<f32>, u: &mut Vec<u32>) {
         let j = &self.joint;
         let (kind, limits) = match j.kind {
-            JointKind::Ball => (0, None),
-            JointKind::Hinge { limits, .. } => (1, limits),
-            JointKind::Prismatic { limits, .. } => (2, limits),
+            JointKind::Ball => (PortJointKind::Ball, None),
+            JointKind::Hinge { limits, .. } => (PortJointKind::Hinge, limits),
+            JointKind::Prismatic { limits, .. } => (PortJointKind::Prismatic, limits),
         };
         let [lo, hi] = limits.unwrap_or([0.0; 2]);
         let (drive, target, compliance, damping, max_force) = match self.drive {
-            None => (0, 0.0, 0.0, 0.0, 0.0),
-            Some(JointDrive::Velocity { target, max_force }) => (1, target, 0.0, 0.0, max_force),
+            None => (PortDrive::None, 0.0, 0.0, 0.0, 0.0),
+            Some(JointDrive::Velocity { target, max_force }) => {
+                (PortDrive::Velocity, target, 0.0, 0.0, max_force)
+            }
             Some(JointDrive::Position {
                 target,
                 compliance,
                 damping,
                 max_force,
-            }) => (2, target, compliance, damping, max_force),
+            }) => (PortDrive::Position, target, compliance, damping, max_force),
         };
         f.extend_from_slice(&j.anchor_a);
         f.extend_from_slice(&j.anchor_b);
@@ -222,21 +259,21 @@ impl JointState {
         ]);
         u.extend_from_slice(&[
             j.a,
-            j.b.unwrap_or(u32::MAX),
-            kind,
+            j.b.unwrap_or(super::PORT_NO_BODY),
+            kind as u32,
             u32::from(limits.is_some()),
-            drive,
+            drive as u32,
         ]);
     }
 
     /// Takes back the solver state the port wrote into the joint's lanes.
     pub(super) fn unpack(&mut self, f: &[f32]) {
-        self.lambda_pos = f[26];
-        self.lambda_ang = f[27];
-        self.lambda_lim = f[28];
-        self.last_lambda = f[29];
-        self.lambda_drive = f[31];
-        self.coord_start = f[32];
+        self.lambda_pos = f[J_LAMBDA_POS];
+        self.lambda_ang = f[J_LAMBDA_ANG];
+        self.lambda_lim = f[J_LAMBDA_LIM];
+        self.last_lambda = f[J_LAST_LAMBDA];
+        self.lambda_drive = f[J_LAMBDA_DRIVE];
+        self.coord_start = f[J_COORD_START];
     }
 }
 

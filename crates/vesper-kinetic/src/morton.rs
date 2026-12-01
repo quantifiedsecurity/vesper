@@ -40,6 +40,17 @@ impl std::error::Error for MortonError {}
 // lookup tables); the seed build calls the frozen magic-bits engine in
 // seed/src/engine/morton.rs.
 
+/// Bit of a packed port result that marks a failure.
+#[cfg(vesper_port)]
+const PORT_FAILURE_BIT: u32 = u64::BITS - 1;
+/// Bits per axis in a packed port word (`x | y << 10 | z << 20`).
+#[cfg(vesper_port)]
+const PORT_AXIS_BITS: u64 = 10;
+/// Shift of the failing axis index in a packed encode failure (its value is
+/// in the low 16 bits).
+#[cfg(vesper_port)]
+const PORT_FAILED_AXIS_SHIFT: u32 = u16::BITS;
+
 /// Spread the low 10 bits of `v` so bit `i` lands at bit `3i`.
 #[cfg(vesper_port)]
 #[inline]
@@ -89,11 +100,11 @@ pub fn encode(x: u16, y: u16, z: u16) -> Result<u32, MortonError> {
     {
         // The packed export: the code, or bit 63 with the axis and value.
         let word = crate::port::morton_encode_packed(x, y, z);
-        if word >> 63 == 0 {
+        if word >> PORT_FAILURE_BIT == 0 {
             Ok(word as u32)
         } else {
             Err(MortonError::AxisOutOfRange {
-                axis: (word >> 16) as u8,
+                axis: (word >> PORT_FAILED_AXIS_SHIFT) as u8,
                 value: word as u16,
             })
         }
@@ -109,7 +120,7 @@ pub fn encode(x: u16, y: u16, z: u16) -> Result<u32, MortonError> {
 #[inline]
 fn unpack(word: u64) -> (u16, u16, u16) {
     let axis = |shift: u64| ((word >> shift) & u64::from(AXIS_MAX)) as u16;
-    (axis(0), axis(10), axis(20))
+    (axis(0), axis(PORT_AXIS_BITS), axis(2 * PORT_AXIS_BITS))
 }
 
 /// Branchless decode of the low 30 bits.
@@ -132,7 +143,7 @@ pub fn decode(code: u32) -> Result<(u16, u16, u16), MortonError> {
     {
         // The packed export: x | y << 10 | z << 20, or bit 63.
         let word = crate::port::morton_decode_packed(code);
-        if word >> 63 == 0 {
+        if word >> PORT_FAILURE_BIT == 0 {
             Ok(unpack(word))
         } else {
             Err(MortonError::CodeOutOfRange(code))

@@ -14,6 +14,11 @@ pub const BTF_MAGIC: u16 = 0xeb9f;
 pub const BTF_VERSION: u8 = 1;
 /// `sizeof(struct btf_header)`.
 pub const BTF_HDR_LEN: u32 = 24;
+/// Byte offsets of `struct btf_header` fields: `hdr_len`, `str_off` and
+/// `str_len`.
+const HDR_LEN_AT: usize = 4;
+const HDR_STR_OFF_AT: usize = 16;
+const HDR_STR_LEN_AT: usize = 20;
 
 /// `btf_type.info`: vlen in bits 0-15, kind in bits 24-28, kind_flag in
 /// bit 31 (`BTF_INFO_KIND`, `BTF_INFO_VLEN`, `BTF_INFO_KFLAG`).
@@ -38,6 +43,28 @@ const INT_BYTE_MASK: u32 = 0xff;
 /// Upper bound on a vector preallocated from an untrusted vlen.
 #[cfg_attr(vesper_port, allow(dead_code))]
 const MAX_PREALLOC: usize = 4096;
+/// How many typedefs and modifiers [`Btf::skip_mods`] follows, and how
+/// deep [`Btf::size_of`] nests through arrays.
+const MAX_RESOLVE_DEPTH: u32 = 64;
+/// Size of a pointer on the BPF target.
+pub(crate) const PTR_SIZE: u32 = 8;
+/// Type id 0, `void`.
+pub(crate) const VOID_TYPE: u32 = 0;
+
+/// The port's `btf_parse` result words: the status, then the type count
+/// (or the error code and its detail), then one record per type: kind,
+/// name, four kind-specific words and the number `n` of trailing items,
+/// followed by `n` member (4 words), enumerator or parameter (2 words) or
+/// datasec variable (3 words) entries.
+const PARSE_ERROR_CODE_AT: usize = 1;
+const PARSE_ERROR_DETAIL_AT: usize = 2;
+const PARSE_COUNT_AT: usize = 1;
+const PARSE_RECORDS_AT: usize = 2;
+const TYPE_RECORD_WORDS: usize = 7;
+const MEMBER_WORDS: usize = 4;
+const ENUMERATOR_WORDS: usize = 2;
+const PARAM_WORDS: usize = 2;
+const DATASEC_VAR_WORDS: usize = 3;
 
 pub const KIND_INT: u32 = 1;
 pub const KIND_PTR: u32 = 2;
@@ -216,7 +243,7 @@ pub struct Btf {
 }
 
 fn rd32(b: &[u8], at: usize) -> Result<u32, BtfError> {
-    at.checked_add(4)
+    at.checked_add(size_of::<u32>())
         .and_then(|e| b.get(at..e))
         .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
         .ok_or_else(|| bad("truncated"))
@@ -252,40 +279,41 @@ impl Btf {
         let (base_types, base_strings) =
             base.map_or((1, &[][..]), |b| (b.types.len() as u64, &b.strings[..]));
         let w = crate::port::ffi::btf_parse(btf, base.is_some(), base_types, base_strings);
-        if w[0] == 1 {
-            return Err(match w[1] {
+        if w[0] == crate::port::RESULT_ERR {
+            let detail = || w[PARSE_ERROR_DETAIL_AT];
+            return Err(match w[PARSE_ERROR_CODE_AT] {
                 0 => bad("bad header"),
-                1 => bad(format!("unsupported version {}", w[2])),
+                1 => bad(format!("unsupported version {}", detail())),
                 2 => bad("header too short"),
                 3 => bad("section out of range"),
                 4 => bad("string section must start and end with NUL"),
                 5 => bad("truncated"),
-                6 => bad(format!("unknown kind {}", w[2])),
-                7 => bad(format!("type {} refers past the type table", w[2])),
+                6 => bad(format!("unknown kind {}", detail())),
+                7 => bad(format!("type {} refers past the type table", detail())),
                 8 => bad("name offset out of range"),
                 9 => bad("unterminated name"),
                 _ => bad("non-UTF-8 name"),
             });
         }
         // the string section is the one span the port accepted
-        let hdr_len = rd32(btf, 4)? as usize;
-        let str_off = hdr_len + rd32(btf, 16)? as usize;
-        let own = &btf[str_off..str_off + rd32(btf, 20)? as usize];
+        let hdr_len = rd32(btf, HDR_LEN_AT)? as usize;
+        let str_off = hdr_len + rd32(btf, HDR_STR_OFF_AT)? as usize;
+        let own = &btf[str_off..str_off + rd32(btf, HDR_STR_LEN_AT)? as usize];
         let mut strings = base.map_or_else(Vec::new, |b| b.strings.clone());
         strings.extend_from_slice(own);
         let mut types = base.map_or_else(|| vec![BtfType::Void], |b| b.types.clone());
         let first_own = if base.is_some() { types.len() } else { 0 };
-        let count = w[1] as usize;
+        let count = w[PARSE_COUNT_AT] as usize;
         types.reserve(count);
         let (mut table, mut index) = base.map_or_else(
-            || (vec![0; 7], vec![0]),
+            || (vec![0; TYPE_RECORD_WORDS], vec![0]),
             |b| (b.table.clone(), b.index.clone()),
         );
         let table_base = table.len() as u64;
-        table.extend_from_slice(&w[2..]);
-        let mut r = 2;
+        table.extend_from_slice(&w[PARSE_RECORDS_AT..]);
+        let mut r = PARSE_RECORDS_AT;
         for _ in 0..count {
-            index.push(table_base + r as u64 - 2);
+            index.push(table_base + (r - PARSE_RECORDS_AT) as u64);
             let (kind, name, a, b, c, d, n) = (
                 w[r] as u32,
                 w[r + 1] as u32,
@@ -295,7 +323,7 @@ impl Btf {
                 w[r + 5] as u32,
                 w[r + 6] as usize,
             );
-            r += 7;
+            r += TYPE_RECORD_WORDS;
             let mut take = |k: usize| {
                 let e = &w[r..r + k * n];
                 r += k * n;
@@ -319,8 +347,8 @@ impl Btf {
                     name,
                     size: a,
                     union: kind == KIND_UNION,
-                    members: take(4)
-                        .as_chunks::<4>()
+                    members: take(MEMBER_WORDS)
+                        .as_chunks::<MEMBER_WORDS>()
                         .0
                         .iter()
                         .map(|m| Member {
@@ -335,8 +363,8 @@ impl Btf {
                     name,
                     size: a,
                     signed: b != 0,
-                    values: take(2)
-                        .as_chunks::<2>()
+                    values: take(ENUMERATOR_WORDS)
+                        .as_chunks::<ENUMERATOR_WORDS>()
                         .0
                         .iter()
                         .map(|v| (v[0] as u32, v[1] as i64))
@@ -357,8 +385,8 @@ impl Btf {
                 },
                 KIND_FUNC_PROTO => BtfType::FuncProto {
                     ret: a,
-                    params: take(2)
-                        .as_chunks::<2>()
+                    params: take(PARAM_WORDS)
+                        .as_chunks::<PARAM_WORDS>()
                         .0
                         .iter()
                         .map(|p| (p[0] as u32, p[1] as u32))
@@ -372,8 +400,8 @@ impl Btf {
                 KIND_DATASEC => BtfType::Datasec {
                     name,
                     size: a,
-                    vars: take(3)
-                        .as_chunks::<3>()
+                    vars: take(DATASEC_VAR_WORDS)
+                        .as_chunks::<DATASEC_VAR_WORDS>()
                         .0
                         .iter()
                         .map(|v| (v[0] as u32, v[1] as u32, v[2] as u32))
@@ -451,7 +479,7 @@ impl Btf {
 
     /// Follow typedefs and cv/type-tag modifiers.
     pub fn skip_mods(&self, mut id: u32) -> u32 {
-        for _ in 0..64 {
+        for _ in 0..MAX_RESOLVE_DEPTH {
             match self.types.get(id as usize) {
                 Some(
                     BtfType::Typedef { ty, .. }
@@ -473,7 +501,7 @@ impl Btf {
     }
 
     fn size_of_depth(&self, id: u32, depth: u32) -> Option<u64> {
-        if depth > 64 {
+        if depth > MAX_RESOLVE_DEPTH {
             return None;
         }
         match self.types.get(self.skip_mods(id) as usize)? {
@@ -482,7 +510,7 @@ impl Btf {
             | BtfType::Enum { size, .. }
             | BtfType::Float { size, .. }
             | BtfType::Datasec { size, .. } => Some(*size as u64),
-            BtfType::Ptr { .. } => Some(8),
+            BtfType::Ptr { .. } => Some(PTR_SIZE.into()),
             BtfType::Array { elem, len, .. } => self
                 .size_of_depth(*elem, depth + 1)?
                 .checked_mul(*len as u64),
@@ -570,7 +598,7 @@ impl BtfBuilder {
     pub fn int(&mut self, name: &str, size: u32, signed: bool) -> u32 {
         let n = self.str(name);
         let t = self.header(n, KIND_INT, 0, false, size);
-        self.word((if signed { INT_SIGNED } else { 0 } << INT_ENCODING_SHIFT) | (size * 8));
+        self.word((if signed { INT_SIGNED } else { 0 } << INT_ENCODING_SHIFT) | (size * u8::BITS));
         t
     }
 
@@ -649,7 +677,7 @@ impl BtfBuilder {
             for (v, nm) in values.iter().zip(names) {
                 self.word(nm);
                 self.word(v.1 as u64 as u32);
-                self.word((v.1 as u64 >> 32) as u32);
+                self.word((v.1 as u64 >> u32::BITS) as u32);
             }
             t
         } else {
@@ -712,8 +740,26 @@ impl BtfBuilder {
     }
 }
 
+// The kernel's BTF directory and the name of vmlinux's BTF in it, as
+// macros so that `VMLINUX_PATH` is built from them.
+macro_rules! sys_btf_dir {
+    () => {
+        "/sys/kernel/btf"
+    };
+}
+macro_rules! vmlinux_name {
+    () => {
+        "vmlinux"
+    };
+}
+/// Where the running kernel exposes its BTF: vmlinux and one split BTF per
+/// module.
+const SYS_BTF_DIR: &str = sys_btf_dir!();
+/// The file name of vmlinux's BTF in [`SYS_BTF_DIR`].
+const VMLINUX_NAME: &str = vmlinux_name!();
+
 /// Path of the running kernel's BTF.
-pub const VMLINUX_PATH: &str = "/sys/kernel/btf/vmlinux";
+pub const VMLINUX_PATH: &str = concat!(sys_btf_dir!(), "/", vmlinux_name!());
 
 /// Parse the running kernel's BTF ([`VMLINUX_PATH`]).
 pub fn host_vmlinux() -> Result<Btf, BtfError> {
@@ -724,14 +770,14 @@ pub fn host_vmlinux() -> Result<Btf, BtfError> {
 /// The running kernel's module BTF (`/sys/kernel/btf/<module>`, split on
 /// top of `vmlinux`), by module name. Empty when the kernel exposes none.
 pub fn host_modules(vmlinux: &Btf) -> Result<Vec<(String, Btf)>, BtfError> {
-    let dir = match std::fs::read_dir("/sys/kernel/btf") {
+    let dir = match std::fs::read_dir(SYS_BTF_DIR) {
         Ok(d) => d,
-        Err(e) => return Err(bad(format!("/sys/kernel/btf: {e}"))),
+        Err(e) => return Err(bad(format!("{SYS_BTF_DIR}: {e}"))),
     };
     let mut out = Vec::new();
     for e in dir.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if name == "vmlinux" {
+        if name == VMLINUX_NAME {
             continue;
         }
         let bytes = std::fs::read(e.path()).map_err(|err| bad(format!("{name}: {err}")))?;
@@ -758,7 +804,7 @@ pub fn resolve_kfuncs(prog: &crate::Program, target: &Btf) -> Result<crate::Prog
             .insns
             .get_mut(k.slot)
             .ok_or_else(|| bad(format!("kfunc {} at missing slot {}", k.name, k.slot)))?;
-        if slot.code != 0x85 || slot.src != crate::insn::pseudo::KFUNC_CALL {
+        if slot.code != crate::insn::CALL || slot.src != crate::insn::pseudo::KFUNC_CALL {
             return Err(bad(format!("slot {} is not a kfunc call", k.slot)));
         }
         slot.imm = i32::try_from(id).map_err(|_| bad("BTF id out of range"))?;
@@ -780,7 +826,7 @@ impl FuncInfo {
     pub const REC_SIZE: u32 = 8;
 
     pub fn bytes(infos: &[FuncInfo]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(infos.len() * 8);
+        let mut out = Vec::with_capacity(infos.len() * Self::REC_SIZE as usize);
         for f in infos {
             out.extend_from_slice(&f.insn_off.to_le_bytes());
             out.extend_from_slice(&f.type_id.to_le_bytes());
@@ -792,12 +838,12 @@ impl FuncInfo {
 /// Entry slots of every subprogram: 0, the targets of BPF-to-BPF calls and
 /// of `BPF_PSEUDO_FUNC` loads, sorted.
 pub fn subprog_starts(prog: &crate::Program) -> Vec<usize> {
-    use crate::insn::{class, pseudo};
+    use crate::insn::{CALL, LD_IMM64, pseudo};
     let mut starts = vec![0usize];
     let n = prog.insns.len() as i64;
     for (pc, i) in prog.insns.iter().enumerate() {
-        let local_call = i.code == (class::JMP | 0x80) && i.src == pseudo::CALL;
-        let func_load = i.code == 0x18 && i.src == pseudo::FUNC;
+        let local_call = i.code == CALL && i.src == pseudo::CALL;
+        let func_load = i.code == LD_IMM64 && i.src == pseudo::FUNC;
         if local_call || func_load {
             let t = pc as i64 + 1 + i.imm as i64;
             if (0..n).contains(&t) {
@@ -834,9 +880,9 @@ fn c_identifier(s: &str) -> String {
 /// the builder (to add more types, e.g. for maps) and one func_info record
 /// per subprogram.
 pub fn add_func_types(b: &mut BtfBuilder, prog: &crate::Program) -> Vec<FuncInfo> {
-    let int = b.int("int", 4, true);
-    let u64t = b.int("unsigned long long", 8, false);
-    let void_ptr = b.ptr(0);
+    let int = b.int("int", size_of::<i32>() as u32, true);
+    let u64t = b.int("unsigned long long", size_of::<u64>() as u32, false);
+    let void_ptr = b.ptr(VOID_TYPE);
     let main_proto = b.func_proto(int, &[("ctx", void_ptr)]);
     let sub_proto = b.func_proto(int, &[("a1", u64t), ("a2", void_ptr)]);
     let mut infos = Vec::new();

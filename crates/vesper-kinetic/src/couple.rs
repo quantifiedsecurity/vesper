@@ -42,9 +42,9 @@
 //! `O(particles × bodies × substeps)` with a bounding-sphere reject).
 
 #[cfg(vesper_port)]
-use crate::gjk::GjkError;
+use crate::gjk::{GjkError, PORT_SEPARATION_WORDS, PORT_SPHERE_WORDS};
 #[cfg(vesper_port)]
-use crate::rigid::MAX_HULL_VERTICES;
+use crate::rigid::PORT_SHAPE_MAX_WORDS;
 use crate::rigid::{RigidError, RigidWorld};
 use crate::soft::{SoftError, SoftWorld};
 #[cfg(not(vesper_port))]
@@ -65,12 +65,13 @@ const ACC_STRIDE: usize = 6;
 const ACC_P_OFF: usize = 0;
 #[cfg(vesper_port)]
 const ACC_L_OFF: usize = 3;
+/// The particle probe is a sphere shape.
 #[cfg(vesper_port)]
-const PROBE_BUF_LEN: usize = 4;
+const PROBE_BUF_LEN: usize = PORT_SPHERE_WORDS;
 #[cfg(vesper_port)]
-const BODY_VERTS_BUF_LEN: usize = VEC3_LANES * MAX_HULL_VERTICES + 1;
+const BODY_VERTS_BUF_LEN: usize = PORT_SHAPE_MAX_WORDS;
 #[cfg(vesper_port)]
-const GJK_OUT_LEN: usize = 10;
+const GJK_OUT_LEN: usize = PORT_SEPARATION_WORDS;
 #[cfg(vesper_port)]
 const OUT_META_LEN: usize = 3;
 #[cfg(vesper_port)]

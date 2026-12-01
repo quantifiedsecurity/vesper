@@ -17,10 +17,11 @@
 //! ([`build`]) stays here with the BTF builder.
 
 use crate::btf::{
-    BTF_MAGIC, Btf, BtfBuilder, BtfError, FUNC_EXTERN, FuncInfo, VAR_GLOBAL_ALLOCATED,
-    add_func_types,
+    BTF_MAGIC, BTF_VERSION, Btf, BtfBuilder, BtfError, FUNC_EXTERN, FuncInfo, VAR_GLOBAL_ALLOCATED,
+    VOID_TYPE, add_func_types,
 };
 use crate::core::{CoreKind, CoreRelo, CoreSpec, LocalType};
+use crate::insn::RawInsn;
 use crate::program::{LineInfo, MapDef, MapKind, Program};
 use std::collections::HashMap;
 
@@ -30,6 +31,21 @@ const LINE_COL_SHIFT: u32 = 10;
 const LINE_COL_MASK: u32 = 0x3ff;
 const LINE_REC_SIZE: u32 = 16;
 const CORE_REC_SIZE: u32 = 16;
+/// A record word: every `.BTF.ext` record is a run of `u32`s.
+const REC_WORD: u32 = size_of::<u32>() as u32;
+/// Index of the local type id in a CO-RE record (see
+/// [`ObjectBtf::core_records`]).
+const CORE_REC_TYPE_ID: usize = 1;
+/// Size of one `__uint()` member of a BTF-defined map: a pointer.
+pub(crate) const MAP_FIELD_BYTES: u32 = crate::btf::PTR_SIZE;
+
+/// The port's `btf_ext_maps_from_btf` result: the status, the error code
+/// and its detail, or from `MAPS_AT` one record per map (offset in
+/// `.maps`, name, kernel type, key size, value size, max entries, flags).
+const MAPS_ERROR_CODE_AT: usize = 1;
+const MAPS_ERROR_DETAIL_AT: usize = 2;
+const MAPS_AT: usize = 2;
+const MAP_RECORD_WORDS: usize = 7;
 
 fn bad(m: impl Into<String>) -> BtfError {
     BtfError(m.into())
@@ -76,7 +92,9 @@ impl Types<'_> {
         if let Some(t) = self.u32_index {
             return t;
         }
-        let t = self.b.int("__ARRAY_SIZE_TYPE__", 4, false);
+        let t = self
+            .b
+            .int("__ARRAY_SIZE_TYPE__", size_of::<u32>() as u32, false);
         self.u32_index = Some(t);
         t
     }
@@ -110,7 +128,7 @@ impl Types<'_> {
                         .zip(&tys)
                         .map(|(m, &t)| match m.bitfield {
                             Some(bf) => (m.name.as_str(), t, bf.bit_offset, bf.bits),
-                            None => (m.name.as_str(), t, m.offset * 8, 0),
+                            None => (m.name.as_str(), t, m.offset * u8::BITS, 0),
                         })
                         .collect();
                     self.b.aggregate_bits(name, *union, *size, &ms)
@@ -118,7 +136,7 @@ impl Types<'_> {
                     let ms: Vec<(&str, u32, u32)> = members
                         .iter()
                         .zip(&tys)
-                        .map(|(m, &t)| (m.name.as_str(), t, m.offset * 8))
+                        .map(|(m, &t)| (m.name.as_str(), t, m.offset * u8::BITS))
                         .collect();
                     self.b.structure(name, *union, *size, &ms)
                 }
@@ -133,7 +151,10 @@ impl Types<'_> {
     }
 }
 
-fn subsection(rec_size: u32, sec_name: u32, records: &[[u32; 4]], words: usize) -> Vec<u8> {
+/// A subsection of records of `rec_size` bytes, each the first words of
+/// an entry of `records`.
+fn subsection(rec_size: u32, sec_name: u32, records: &[[u32; 4]]) -> Vec<u8> {
+    let words = (rec_size / REC_WORD) as usize;
     let mut out = Vec::new();
     out.extend_from_slice(&rec_size.to_le_bytes());
     if !records.is_empty() {
@@ -152,7 +173,7 @@ fn subsection(rec_size: u32, sec_name: u32, records: &[[u32; 4]], words: usize) 
 pub fn build(prog: &Program, section: &str) -> Result<ObjectBtf, BtfError> {
     let mut b = BtfBuilder::new();
     // maps, encoded as clang encodes `__uint(name, value)` members
-    let int = b.int("int", 4, true);
+    let int = b.int("int", size_of::<i32>() as u32, true);
     let mut ptr_for: HashMap<u32, u32> = HashMap::new();
     let mut map_offsets = Vec::new();
     let mut vars = Vec::new();
@@ -170,9 +191,9 @@ pub fn build(prog: &Program, section: &str) -> Result<ObjectBtf, BtfError> {
                     p
                 }
             };
-            members.push((n, t, i as u32 * 64));
+            members.push((n, t, i as u32 * MAP_FIELD_BYTES * u8::BITS));
         }
-        let size = 8 * fields.len() as u32;
+        let size = MAP_FIELD_BYTES * fields.len() as u32;
         let st = b.structure("", false, size, &members);
         let var = b.var(&m.name, st, VAR_GLOBAL_ALLOCATED);
         vars.push((var, at as u32, size));
@@ -188,7 +209,7 @@ pub fn build(prog: &Program, section: &str) -> Result<ObjectBtf, BtfError> {
     kfunc_names.sort_unstable();
     kfunc_names.dedup();
     if !kfunc_names.is_empty() {
-        let proto = b.func_proto(0, &[]);
+        let proto = b.func_proto(VOID_TYPE, &[]);
         let ks: Vec<(u32, u32, u32)> = kfunc_names
             .iter()
             .map(|n| (b.func(n, proto, FUNC_EXTERN), 0, 0))
@@ -206,16 +227,21 @@ pub fn build(prog: &Program, section: &str) -> Result<ObjectBtf, BtfError> {
         for r in &prog.core_relos {
             let root = t.local(&r.spec.root);
             let access = t.b.str(&r.spec.access_string());
-            core.push([(r.slot * 8) as u32, root, access, r.spec.kind.code()]);
+            core.push([
+                (r.slot * RawInsn::SIZE) as u32,
+                root,
+                access,
+                r.spec.kind.code(),
+            ]);
         }
     }
     let mut lines = Vec::new();
     for l in &prog.lines {
-        if l.col > LINE_COL_MASK || l.line >= 1 << (32 - LINE_COL_SHIFT) {
+        if l.col > LINE_COL_MASK || l.line >= 1 << (u32::BITS - LINE_COL_SHIFT) {
             return Err(bad(format!("line info {}:{} out of range", l.line, l.col)));
         }
         lines.push([
-            (l.slot * 8) as u32,
+            (l.slot * RawInsn::SIZE) as u32,
             b.str(&l.file),
             b.str(&l.text),
             (l.line << LINE_COL_SHIFT) | l.col,
@@ -224,15 +250,15 @@ pub fn build(prog: &Program, section: &str) -> Result<ObjectBtf, BtfError> {
     let sec = b.str(section);
     let fi: Vec<[u32; 4]> = func_info
         .iter()
-        .map(|f| [f.insn_off * 8, f.type_id, 0, 0])
+        .map(|f| [f.insn_off * RawInsn::SIZE as u32, f.type_id, 0, 0])
         .collect();
-    let f = subsection(FuncInfo::REC_SIZE, sec, &fi, 2);
-    let l = subsection(LINE_REC_SIZE, sec, &lines, 4);
-    let c = subsection(CORE_REC_SIZE, sec, &core, 4);
+    let f = subsection(FuncInfo::REC_SIZE, sec, &fi);
+    let l = subsection(LINE_REC_SIZE, sec, &lines);
+    let c = subsection(CORE_REC_SIZE, sec, &core);
     let mut ext = Vec::new();
     ext.extend_from_slice(&BTF_MAGIC.to_le_bytes());
-    ext.push(1);
-    ext.push(0);
+    ext.push(BTF_VERSION);
+    ext.push(0); // flags
     let mut off = 0u32;
     ext.extend_from_slice(&EXT_HDR_LEN.to_le_bytes());
     for part in [&f, &l, &c] {
@@ -258,10 +284,12 @@ pub fn build(prog: &Program, section: &str) -> Result<ObjectBtf, BtfError> {
 /// [`Program::core_relos`] order: what `TYPE_ID_LOCAL` evaluates to and
 /// what a `TYPE_ID_*` instruction holds before relocation.
 pub fn local_root_ids(prog: &Program) -> Result<Vec<u32>, BtfError> {
-    Ok(build(prog, "xdp")?
+    // the ids do not depend on the section name
+    let section = crate::elf::section_name(crate::program::ProgramType::Xdp);
+    Ok(build(prog, section)?
         .core_records
         .iter()
-        .map(|r| r[1])
+        .map(|r| r[CORE_REC_TYPE_ID])
         .collect())
 }
 
@@ -304,11 +332,11 @@ pub fn parse_ext(btf: &Btf, ext: &[u8], section: &str) -> Result<ObjectExt, BtfE
         ext,
         section.as_bytes(),
     );
-    if w[0] == 1 {
+    if w[0] == crate::port::RESULT_ERR {
         return Err(port::error(btf, &w));
     }
     let mut out = ObjectExt::default();
-    let mut r = 1;
+    let mut r = crate::port::RESULT_PAYLOAD_AT;
     let mut next = || {
         r += 1;
         w[r - 1]
@@ -351,40 +379,50 @@ pub fn parse_ext(btf: &Btf, ext: &[u8], section: &str) -> Result<ObjectExt, BtfE
 /// Convert an object BTF type back into a [`LocalType`].
 pub fn local_type(btf: &Btf, id: u32) -> Result<LocalType, BtfError> {
     let w = crate::port::ffi::btf_ext_local_type(&btf.table, &btf.index, id.into());
-    if w[0] == 1 {
+    if w[0] == crate::port::RESULT_ERR {
         return Err(port::error(btf, &w));
     }
-    Ok(port::local(btf, &w[1..], &mut 0))
+    Ok(port::local(
+        btf,
+        &w[crate::port::RESULT_PAYLOAD_AT..],
+        &mut 0,
+    ))
 }
 
 /// Map definitions (offset in `.maps`, definition) from an object's BTF.
 pub fn maps_from_btf(btf: &Btf) -> Result<Vec<(u64, MapDef)>, BtfError> {
     let w = crate::port::ffi::btf_ext_maps_from_btf(&btf.table, &btf.index, btf.strings());
-    if w[0] == 1 {
-        return Err(match w[1] {
+    if w[0] == crate::port::RESULT_ERR {
+        let detail = || w[MAPS_ERROR_DETAIL_AT];
+        return Err(match w[MAPS_ERROR_CODE_AT] {
             1 => bad(".maps entry is not a VAR"),
             2 => bad("map is not a struct"),
             3 => bad("map member is not __uint()"),
-            4 => bad(format!("unsupported map type {}", w[2])),
-            5 => bad(format!("unsupported map member {}", btf.name(w[2] as u32))),
+            4 => bad(format!("unsupported map type {}", detail())),
+            5 => bad(format!(
+                "unsupported map member {}",
+                btf.name(detail() as u32)
+            )),
             _ => bad("map without type"),
         });
     }
-    Ok(w[2..]
-        .as_chunks::<7>()
+    Ok(w[MAPS_AT..]
+        .as_chunks::<MAP_RECORD_WORDS>()
         .0
         .iter()
-        .map(|m| {
-            let mut def = MapDef::new(
-                btf.name(m[1] as u32),
-                MapKind::from_kernel_type(m[2] as u32).expect("the port checked the type"),
-                m[3] as u32,
-                m[4] as u32,
-                m[5] as u32,
-            );
-            def.flags = m[6] as u32;
-            (m[0], def)
-        })
+        .map(
+            |&[offset, name, kind, key_size, value_size, max_entries, flags]| {
+                let mut def = MapDef::new(
+                    btf.name(name as u32),
+                    MapKind::from_kernel_type(kind as u32).expect("the port checked the type"),
+                    key_size as u32,
+                    value_size as u32,
+                    max_entries as u32,
+                );
+                def.flags = flags as u32;
+                (offset, def)
+            },
+        )
         .collect())
 }
 
@@ -393,58 +431,67 @@ pub fn maps_from_btf(btf: &Btf) -> Result<Vec<(u64, MapDef)>, BtfError> {
 mod port {
     use super::bad;
     use crate::btf::{Btf, BtfError};
+    use crate::core::tree;
     use crate::core::{Bitfield, LocalMember, LocalType};
 
-    /// The local type tree at `w[*at..]` (names are offsets into `btf`).
+    /// The local type tree at `w[*at..]` in the layout of [`tree`], with
+    /// each name one offset into `btf` (its second word unused).
     pub(super) fn local(btf: &Btf, w: &[u64], at: &mut usize) -> LocalType {
-        let n = &w[*at..*at + 6];
-        *at += 6;
-        let name = btf.name(n[1] as u32).to_owned();
-        match n[0] {
-            0 => LocalType::Void,
-            1 => LocalType::Int {
+        let [tag, name, _, size, flag, count]: [u64; tree::NODE_WORDS] = w
+            [*at..*at + tree::NODE_WORDS]
+            .try_into()
+            .expect("a whole node");
+        *at += tree::NODE_WORDS;
+        let name = btf.name(name as u32).to_owned();
+        match tag {
+            tree::VOID => LocalType::Void,
+            tree::INT => LocalType::Int {
                 name,
-                size: n[3] as u32,
-                signed: n[4] != 0,
+                size: size as u32,
+                signed: flag != 0,
             },
-            2 => LocalType::Ptr(Box::new(local(btf, w, at))),
-            3 => LocalType::Array {
-                len: n[5] as u32,
+            tree::PTR => LocalType::Ptr(Box::new(local(btf, w, at))),
+            tree::ARRAY => LocalType::Array {
+                len: count as u32,
                 elem: Box::new(local(btf, w, at)),
             },
-            4 => {
-                let mut members = Vec::with_capacity(n[5] as usize);
-                for _ in 0..n[5] {
-                    let m = &w[*at..*at + 6];
-                    *at += 6;
+            tree::STRUCT => {
+                let mut members = Vec::with_capacity(count as usize);
+                for _ in 0..count {
+                    let [name, _, offset, is_bitfield, bit_offset, bits]: [u64;
+                        tree::MEMBER_WORDS] = w[*at..*at + tree::MEMBER_WORDS]
+                        .try_into()
+                        .expect("a whole member");
+                    *at += tree::MEMBER_WORDS;
                     members.push(LocalMember {
-                        name: btf.name(m[0] as u32).to_owned(),
-                        offset: m[2] as u32,
-                        bitfield: (m[3] != 0).then_some(Bitfield {
-                            bit_offset: m[4] as u32,
-                            bits: m[5] as u32,
+                        name: btf.name(name as u32).to_owned(),
+                        offset: offset as u32,
+                        bitfield: (is_bitfield != 0).then_some(Bitfield {
+                            bit_offset: bit_offset as u32,
+                            bits: bits as u32,
                         }),
                         ty: local(btf, w, at),
                     });
                 }
                 LocalType::Struct {
                     name,
-                    union: n[4] != 0,
-                    size: n[3] as u32,
+                    union: flag != 0,
+                    size: size as u32,
                     members,
                 }
             }
             _ => {
-                let values = w[*at..*at + 3 * n[5] as usize]
-                    .as_chunks::<3>()
+                let words = tree::ENUMERATOR_WORDS * count as usize;
+                let values = w[*at..*at + words]
+                    .as_chunks::<{ tree::ENUMERATOR_WORDS }>()
                     .0
                     .iter()
-                    .map(|v| (btf.name(v[0] as u32).to_owned(), v[2] as i64))
+                    .map(|&[name, _, value]| (btf.name(name as u32).to_owned(), value as i64))
                     .collect();
-                *at += 3 * n[5] as usize;
+                *at += words;
                 LocalType::Enum {
                     name,
-                    size: n[3] as u32,
+                    size: size as u32,
                     values,
                 }
             }

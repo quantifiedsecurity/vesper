@@ -37,6 +37,7 @@
 use crate::helpers as h;
 use crate::insn::{AluOp, Endian, Insn, JmpOp, Reg, Size};
 use crate::program::{Asm, MapDef, MapKind, Program, ProgramType};
+use crate::verifier::xdp_md;
 use crate::wire::{
     ETH_P_IPV4, EthIpv4TcpWire, IPPROTO_TCP, SynDropAlertWire, TCP_FLAG_ACK, TCP_FLAG_SYN,
     WireFrame, XdpAction, eth_ipv4_tcp as o, syn_drop_alert as a,
@@ -49,6 +50,21 @@ const TCP_DST_PORT_OFF: usize = o::DST_PORT - o::SRC_PORT;
 const TCP_FLAGS_OFF: usize = o::DATA_OFFSET_FLAGS - o::SRC_PORT;
 /// A TCP header without options.
 const TCP_HDR_MIN: usize = 20;
+/// The IPv4 IHL field (low nibble of `ver_ihl`), its smallest valid value
+/// and the shift that turns its 32-bit words into bytes.
+const IPV4_IHL_MASK: i32 = 0x0f;
+const IPV4_IHL_MIN: i32 = 5;
+const IPV4_IHL_WORD_SHIFT: i32 = 2;
+/// The TCP flags: the low 6 bits of `data_offset_flags`.
+const TCP_FLAGS_MASK: i32 = 0x3f;
+/// Width of the 16-bit wire fields byte-swapped to host order.
+const BE16_BITS: u8 = u16::BITS as u8;
+/// Counter map key (the source address) and value (the SYN count) sizes.
+const COUNT_KEY_SIZE: u32 = size_of::<u32>() as u32;
+const COUNT_VALUE_SIZE: u32 = size_of::<u64>() as u32;
+/// Stack slots of the map key and of the value of a new source.
+const KEY_SLOT: i16 = -(COUNT_KEY_SIZE as i16);
+const VALUE_SLOT: i16 = -16;
 
 /// Index of the per-source counter map in [`Program::maps`].
 pub const COUNTS_MAP: usize = 0;
@@ -82,8 +98,8 @@ pub fn build(cfg: &MitigatorConfig) -> Result<Program, BuildError> {
     let counts = asm.map(MapDef::new(
         "syn_counts",
         MapKind::PerCpuHash,
-        4,
-        8,
+        COUNT_KEY_SIZE,
+        COUNT_VALUE_SIZE,
         cfg.max_sources,
     ))?;
     let alerts = asm.map(MapDef::ringbuf("syn_alerts", cfg.ring_bytes))?;
@@ -93,23 +109,23 @@ pub fn build(cfg: &MitigatorConfig) -> Result<Program, BuildError> {
     let have_count = asm.label();
 
     // r2 = data, r3 = data_end
-    asm.ldx(Size::W, Reg::R2, Reg::R1, 0);
-    asm.ldx(Size::W, Reg::R3, Reg::R1, 4);
+    asm.ldx(Size::W, Reg::R2, Reg::R1, xdp_md::DATA as i16);
+    asm.ldx(Size::W, Reg::R3, Reg::R1, xdp_md::DATA_END as i16);
     // if data + 54 > data_end: pass
     asm.mov64(Reg::R4, Reg::R2);
     asm.add64(Reg::R4, EthIpv4TcpWire::SIZE as i32);
     asm.jmp(JmpOp::Gt, Reg::R4, Reg::R3, pass);
     // ether_type (big-endian on the wire)
     asm.ldx(Size::H, Reg::R5, Reg::R2, o::ETHER_TYPE as i16);
-    asm.endian(Endian::ToBe, 16, Reg::R5);
+    asm.endian(Endian::ToBe, BE16_BITS, Reg::R5);
     asm.jmp(JmpOp::Ne, Reg::R5, ETH_P_IPV4 as i32, pass);
     asm.ldx(Size::B, Reg::R5, Reg::R2, o::PROTO as i16);
     asm.jmp(JmpOp::Ne, Reg::R5, IPPROTO_TCP as i32, pass);
     // r5 = IPv4 header length in bytes (IHL * 4); IHL below 5 is malformed
     asm.ldx(Size::B, Reg::R5, Reg::R2, o::VER_IHL as i16);
-    asm.alu64(AluOp::And, Reg::R5, 0x0f);
-    asm.jmp(JmpOp::Lt, Reg::R5, 5, pass);
-    asm.alu64(AluOp::Lsh, Reg::R5, 2);
+    asm.alu64(AluOp::And, Reg::R5, IPV4_IHL_MASK);
+    asm.jmp(JmpOp::Lt, Reg::R5, IPV4_IHL_MIN, pass);
+    asm.alu64(AluOp::Lsh, Reg::R5, IPV4_IHL_WORD_SHIFT);
     // r4 = start of the TCP header; pass unless all 20 bytes are present
     asm.mov64(Reg::R4, Reg::R2);
     asm.add64(Reg::R4, Reg::R5);
@@ -119,8 +135,8 @@ pub fn build(cfg: &MitigatorConfig) -> Result<Program, BuildError> {
     asm.jmp(JmpOp::Gt, Reg::R5, Reg::R3, pass);
     // r7 = flags = data_offset_flags & 0x3f (host order)
     asm.ldx(Size::H, Reg::R7, Reg::R4, TCP_FLAGS_OFF as i16);
-    asm.endian(Endian::ToBe, 16, Reg::R7);
-    asm.alu64(AluOp::And, Reg::R7, 0x3f);
+    asm.endian(Endian::ToBe, BE16_BITS, Reg::R7);
+    asm.alu64(AluOp::And, Reg::R7, TCP_FLAGS_MASK);
     // SYN set and ACK clear, else pass
     asm.mov64(Reg::R5, Reg::R7);
     asm.alu64(AluOp::And, Reg::R5, (TCP_FLAG_SYN | TCP_FLAG_ACK) as i32);
@@ -129,11 +145,11 @@ pub fn build(cfg: &MitigatorConfig) -> Result<Program, BuildError> {
     asm.ldx(Size::W, Reg::R6, Reg::R2, o::SRC_IPV4 as i16);
     asm.ldx(Size::H, Reg::R8, Reg::R4, TCP_DST_PORT_OFF as i16);
     // key at fp-4
-    asm.stx(Size::W, Reg::R10, -4, Reg::R6);
+    asm.stx(Size::W, Reg::R10, KEY_SLOT, Reg::R6);
     // r0 = lookup(&syn_counts, fp-4)
     asm.ld_map(Reg::R1, counts);
     asm.mov64(Reg::R2, Reg::R10);
-    asm.add64(Reg::R2, -4);
+    asm.add64(Reg::R2, i32::from(KEY_SLOT));
     asm.call(h::MAP_LOOKUP_ELEM);
     let missing = asm.label();
     asm.jmp(JmpOp::Eq, Reg::R0, 0, missing);
@@ -145,13 +161,13 @@ pub fn build(cfg: &MitigatorConfig) -> Result<Program, BuildError> {
     // missing: value 1 at fp-16, update(&syn_counts, fp-4, fp-16, BPF_ANY)
     asm.bind(missing)?;
     asm.mov64(Reg::R9, 1);
-    asm.stx(Size::DW, Reg::R10, -16, Reg::R9);
+    asm.stx(Size::DW, Reg::R10, VALUE_SLOT, Reg::R9);
     asm.ld_map(Reg::R1, counts);
     asm.mov64(Reg::R2, Reg::R10);
-    asm.add64(Reg::R2, -4);
+    asm.add64(Reg::R2, i32::from(KEY_SLOT));
     asm.mov64(Reg::R3, Reg::R10);
-    asm.add64(Reg::R3, -16);
-    asm.mov64(Reg::R4, 0);
+    asm.add64(Reg::R3, i32::from(VALUE_SLOT));
+    asm.mov64(Reg::R4, h::BPF_ANY as i32);
     asm.call(h::MAP_UPDATE_ELEM);
     asm.bind(have_count)?;
     // if count <= threshold: pass
@@ -163,7 +179,7 @@ pub fn build(cfg: &MitigatorConfig) -> Result<Program, BuildError> {
     slot.store(Size::H, a::DST_PORT as i16, Reg::R8)?;
     slot.emit(Insn::Endian {
         kind: Endian::ToBe,
-        bits: 16,
+        bits: BE16_BITS,
         dst: Reg::R7,
     });
     slot.store(Size::H, a::TCP_FLAGS as i16, Reg::R7)?;

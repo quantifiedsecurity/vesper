@@ -304,6 +304,14 @@ fn validate_contacts(scene: &DiffScene, c: &DiffContacts) -> Result<(), DiffErro
 /// within `r_i + r_j + margin + sweep_i + sweep_j`, ground contacts within
 /// `margin + sweep_i`, with `sweep = |v|₁·dt + |g|₁·dt²` for dynamic
 /// particles.
+/// Fewest contact slots the port's search starts with.
+#[cfg(vesper_port)]
+const PORT_MIN_CONTACT_SLOTS: usize = 16;
+/// `diff_detect_contacts` result when the slots ran out (they are doubled
+/// and the search runs again).
+#[cfg(vesper_port)]
+const PORT_CONTACTS_OVERFLOW: u64 = u64::MAX;
+
 #[cfg(vesper_port)]
 fn detect(
     scene: &DiffScene,
@@ -324,7 +332,7 @@ fn detect(
         inv_mass.push(scene.particles[i].inv_mass);
     }
     let mut sweep = vec![0.0f64; n];
-    let mut cap = (n * (n + 1) / 2).max(16);
+    let mut cap = (n * (n + 1) / 2).max(PORT_MIN_CONTACT_SLOTS);
     let mut out_a = vec![0u32; cap];
     let mut out_b = vec![0u32; cap];
     let count = loop {
@@ -342,7 +350,7 @@ fn detect(
             &mut out_a,
             &mut out_b,
         );
-        if cnt != u64::MAX {
+        if cnt != PORT_CONTACTS_OVERFLOW {
             break cnt as usize;
         }
         cap *= 2;

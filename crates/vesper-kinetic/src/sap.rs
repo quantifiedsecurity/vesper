@@ -42,9 +42,14 @@ use crate::lbvh::Aabb;
 /// Items per workgroup.
 pub const WORKGROUP: usize = 256;
 
-/// Radix digit width in bits (used by `SapPort` histogram allocation).
+/// Buckets of the port's radix-sort histogram (`RADIX_BUCKETS` in
+/// vesper/src/sap.ves: one per 8-bit digit value).
 #[cfg(vesper_port)]
-const RADIX: usize = 256;
+pub(crate) const RADIX: usize = 256;
+
+/// Lanes of a box's sorted min (or max) bound in the port: one per axis.
+#[cfg(vesper_port)]
+const PORT_BOUND_LANES: usize = 3;
 
 /// Typed sort-and-sweep failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,9 +140,9 @@ struct SapPort {
 impl SapPort {
     fn with_capacity(n: usize) -> Self {
         Self {
-            boxes: Vec::with_capacity(6 * n),
-            smin: Vec::with_capacity(3 * n),
-            smax: Vec::with_capacity(3 * n),
+            boxes: Vec::with_capacity(crate::lbvh::PORT_BOX_WORDS * n),
+            smin: Vec::with_capacity(PORT_BOUND_LANES * n),
+            smax: Vec::with_capacity(PORT_BOUND_LANES * n),
             tk: Vec::with_capacity(n),
             tv: Vec::with_capacity(n),
             hist: vec![0; RADIX],
@@ -219,8 +224,8 @@ impl SweepAndPrune {
             crate::lbvh::box_bits(boxes, &mut p.boxes);
             self.keys.resize(n, 0);
             self.order.resize(n, 0);
-            p.smin.resize(3 * n, 0);
-            p.smax.resize(3 * n, 0);
+            p.smin.resize(PORT_BOUND_LANES * n, 0);
+            p.smax.resize(PORT_BOUND_LANES * n, 0);
             p.tk.resize(n, 0);
             p.tv.resize(n, 0);
             self.axis = 0;
@@ -283,7 +288,7 @@ impl SweepAndPrune {
                 &mut [],
                 &mut p.hist,
             );
-            out.extend(p.out.iter().map(|&k| ((k >> 32) as u32, k as u32)));
+            out.extend(p.out.iter().map(|&k| ((k >> u32::BITS) as u32, k as u32)));
             Ok(())
         }
         #[cfg(not(vesper_port))]

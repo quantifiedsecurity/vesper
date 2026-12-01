@@ -26,6 +26,11 @@ const MAX_BPF_STACK: u32 = 512;
 /// The largest map value this crate accepts (1 MiB).
 #[cfg_attr(vesper_port, allow(dead_code))]
 const MAX_VALUE_SIZE: u32 = 1 << 20;
+/// A program array's key (an index) and value (a program fd) sizes.
+const PROG_ARRAY_KEY_SIZE: u32 = size_of::<u32>() as u32;
+const PROG_ARRAY_VALUE_SIZE: u32 = size_of::<u32>() as u32;
+/// The license [`Asm::finish`] gives a program.
+const DEFAULT_LICENSE: &str = "Dual MIT/GPL";
 
 /// Kernel map types this crate supports (`enum bpf_map_type`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -91,7 +96,13 @@ impl MapDef {
     /// A program array of `slots` tail-call targets (4-byte keys and
     /// values, the values being program fds written by the loader).
     pub fn prog_array(name: &str, slots: u32) -> Self {
-        Self::new(name, MapKind::ProgArray, 4, 4, slots)
+        Self::new(
+            name,
+            MapKind::ProgArray,
+            PROG_ARRAY_KEY_SIZE,
+            PROG_ARRAY_VALUE_SIZE,
+            slots,
+        )
     }
 
     /// Kernel `map_alloc_check` rules for the supported kinds.
@@ -589,7 +600,7 @@ impl Asm {
             maps: self.maps,
             map_relocs: self.map_relocs,
             functions,
-            license: "Dual MIT/GPL".to_owned(),
+            license: DEFAULT_LICENSE.to_owned(),
             attach: String::new(),
             kfuncs: self.kfuncs,
             core_relos: self.core_relos,

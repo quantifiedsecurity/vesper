@@ -79,3 +79,8 @@ pub const SOCK_TUPLE_IPV4: u32 = 12;
 pub const SOCK_TUPLE_IPV6: u32 = 36;
 /// `BPF_F_CURRENT_NETNS`.
 pub const CURRENT_NETNS: u64 = u64::MAX;
+
+/// `bpf_map_update_elem` flags: create or update, create only, update only.
+pub(crate) const BPF_ANY: u64 = 0;
+pub(crate) const BPF_NOEXIST: u64 = 1;
+pub(crate) const BPF_EXIST: u64 = 2;

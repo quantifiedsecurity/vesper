@@ -213,7 +213,7 @@ pub fn maps_btf_vesper(maps: &[MapDef]) -> (Vec<u8>, Vec<u64>, u64) {
         ]);
         names.extend_from_slice(m.name.as_bytes());
         offsets.push(at);
-        at += 8 * map_fields(m).len() as u64;
+        at += u64::from(crate::btf_ext::MAP_FIELD_BYTES) * map_fields(m).len() as u64;
     }
     let blob = crate::port::ffi::elf_maps_btf(&words, &names);
     (blob, offsets, at)

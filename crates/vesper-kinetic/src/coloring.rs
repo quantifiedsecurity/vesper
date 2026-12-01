@@ -106,6 +106,15 @@ pub struct Colorer {
     port: PortScratch,
 }
 
+/// Sort-key words per constraint in the port: its radix sort ping-pongs
+/// between two halves.
+#[cfg(vesper_port)]
+const PORT_SORT_KEY_WORDS: usize = 2;
+/// The `b` column's "no second body" value (any value above `u32::MAX`
+/// reads as `None`).
+#[cfg(vesper_port)]
+const PORT_NO_BODY: u64 = u64::MAX;
+
 /// The port-backed build's argument buffers: the constraints as flat `a`
 /// and `b` columns (`b` above `u32::MAX` is `None`) and the packed sort
 /// keys (two words per constraint: the port's radix sort ping-pongs between
@@ -124,7 +133,7 @@ impl PortScratch {
         Self {
             a: Vec::with_capacity(n),
             b: Vec::with_capacity(n),
-            keys: vec![0; 2 * n],
+            keys: vec![0; PORT_SORT_KEY_WORDS * n],
         }
     }
 }
@@ -177,7 +186,7 @@ impl Colorer {
         p.b.clear();
         for c in constraints {
             p.a.push(c.a);
-            p.b.push(c.b.map_or(u64::MAX, u64::from));
+            p.b.push(c.b.map_or(PORT_NO_BODY, u64::from));
         }
         self.order.clear();
         self.order.resize(n, 0);
@@ -190,7 +199,7 @@ impl Colorer {
             &p.b,
             capacity as u64,
             &mut self.body_masks,
-            &mut p.keys[..2 * n],
+            &mut p.keys[..PORT_SORT_KEY_WORDS * n],
             &mut self.order,
             &mut self.colors,
             &mut self.layer_offsets,
@@ -295,7 +304,7 @@ impl MultiColorer {
             #[cfg(not(vesper_port))]
             keys: vec![Default::default(); max_constraints],
             #[cfg(vesper_port)]
-            keys: vec![0; 2 * max_constraints],
+            keys: vec![0; PORT_SORT_KEY_WORDS * max_constraints],
             colors: vec![0; max_constraints],
             layer_offsets: Vec::with_capacity(MAX_COLORS + 1),
             sorted: Vec::with_capacity(max_constraints),
@@ -338,7 +347,7 @@ impl MultiColorer {
             offsets,
             capacity as u64,
             &mut self.body_masks,
-            &mut self.keys[..2 * count],
+            &mut self.keys[..PORT_SORT_KEY_WORDS * count],
             &mut self.order,
             &mut self.colors,
             &mut self.layer_offsets,

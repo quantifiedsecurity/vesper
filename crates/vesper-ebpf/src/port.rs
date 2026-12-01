@@ -14,6 +14,15 @@
 
 pub(crate) use crate::port_binding as ffi;
 
+/// The first word of most port results: success, an error (the words
+/// after it say which), or a decode error of the program (variant,
+/// position, field).
+pub(crate) const RESULT_OK: u64 = 0;
+pub(crate) const RESULT_ERR: u64 = 1;
+pub(crate) const RESULT_DECODE_ERR: u64 = 2;
+/// Where a result's payload starts, after its status word.
+pub(crate) const RESULT_PAYLOAD_AT: usize = 1;
+
 use crate::insn::{self, AluOp, AtomicOp, CallTarget, Endian, Imm64, JmpOp, RawInsn, Reg, Size};
 use crate::program::MapKind;
 use crate::wire::{EthIpv4TcpWire, WireError};
@@ -448,6 +457,9 @@ impl PortDecodeError {
     }
 }
 
+/// The reserved fields of a slot, by the port's field number.
+const RESERVED_FIELDS: [&str; 4] = ["dst", "src", "off", "imm"];
+
 impl From<PortDecodeError> for insn::DecodeError {
     fn from(e: PortDecodeError) -> Self {
         use insn::DecodeError as D;
@@ -457,7 +469,7 @@ impl From<PortDecodeError> for insn::DecodeError {
             PortDecodeError::InvalidOpcode { pc, code } => D::InvalidOpcode { pc, code },
             PortDecodeError::ReservedFieldSet { pc, field } => D::ReservedFieldSet {
                 pc,
-                field: ["dst", "src", "off", "imm"][usize::from(field & 3)],
+                field: RESERVED_FIELDS[usize::from(field) % RESERVED_FIELDS.len()],
             },
             PortDecodeError::BrokenLdImm64 { pc } => D::BrokenLdImm64 { pc },
         }
@@ -489,7 +501,7 @@ pub(crate) fn decode_all(slots: &[RawInsn]) -> Result<Vec<Option<insn::Insn>>, i
 
 pub(crate) fn encode(i: &insn::Insn) -> Vec<RawInsn> {
     let e = ffi::insn_encode(PortInsn::from(i));
-    if e.n == 2 {
+    if e.n == insn::LD_IMM64_SLOTS as u64 {
         vec![e.lo, e.hi]
     } else {
         vec![e.lo]
@@ -502,13 +514,17 @@ pub(crate) fn slots_from_bytes(bytes: &[u8]) -> Result<Vec<RawInsn>, insn::Decod
 
 // wire.rs
 
-fn mac_word(m: [u8; 6]) -> u64 {
-    m.iter().fold(0, |w, &b| (w << 8) | u64::from(b))
+use crate::wire::ETH_ALEN;
+
+fn mac_word(m: [u8; ETH_ALEN]) -> u64 {
+    m.iter().fold(0, |w, &b| (w << u8::BITS) | u64::from(b))
 }
 
-fn mac_bytes(w: u64) -> [u8; 6] {
+fn mac_bytes(w: u64) -> [u8; ETH_ALEN] {
     let b = w.to_be_bytes();
-    [b[2], b[3], b[4], b[5], b[6], b[7]]
+    b[b.len() - ETH_ALEN..]
+        .try_into()
+        .expect("a MAC address is the low bytes of a word")
 }
 
 pub(crate) fn eth_encode(w: &EthIpv4TcpWire) -> Vec<u8> {
@@ -580,7 +596,7 @@ pub(crate) fn map_validate(def: &crate::program::MapDef) -> Result<(), String> {
         def.max_entries,
     );
     Err(match rule {
-        0 => return Ok(()),
+        RESULT_OK => return Ok(()),
         1 => format!("map name {:?} must be 1..=15 ASCII bytes", def.name),
         2 => "ringbuf key and value size must be 0".into(),
         3 => "ringbuf size must be a power of two >= 4096".into(),
@@ -618,19 +634,22 @@ pub(crate) fn check_stack(
         limit,
         max_frames as u64,
     );
+    // The outcome, then the byte count or function id, then the path.
+    const VALUE_AT: usize = 1;
+    const PATH_AT: usize = 2;
     // Every id and byte count the port returns came from a u32.
     let id = |w: u64| FnId(w as u32);
-    let path = || out[2..].iter().map(|&w| id(w)).collect::<Vec<_>>();
+    let path = || out[PATH_AT..].iter().map(|&w| id(w)).collect::<Vec<_>>();
     match out[0] {
-        0 => Ok(out[1] as u32),
+        RESULT_OK => Ok(out[VALUE_AT] as u32),
         1 => Err(StackError::Exceeded {
-            bytes: out[1] as u32,
+            bytes: out[VALUE_AT] as u32,
             path: path(),
         }),
         2 => Err(StackError::Recursion { path: path() }),
         3 => Err(StackError::TooDeep { path: path() }),
-        4 => Err(StackError::UnknownFunction(id(out[1]))),
-        _ => Err(StackError::IndirectCall(id(out[1]))),
+        4 => Err(StackError::UnknownFunction(id(out[VALUE_AT]))),
+        _ => Err(StackError::IndirectCall(id(out[VALUE_AT]))),
     }
 }
 
@@ -738,6 +757,35 @@ fn rule(text: &[u8]) -> &'static str {
         })
 }
 
+/// Words per map (kernel type, key size, value size, max entries, name
+/// offset and length) and per kfunc reference (slot, code, name offset
+/// and length) in the port verifier's input.
+const VERIFY_MAP_WORDS: usize = 6;
+const VERIFY_KFUNC_WORDS: usize = 4;
+
+/// The port verifier's result words after the status: for an error the
+/// instruction (or [`verify::NO_INSN`]); for a decode error its variant,
+/// position and detail; for an accepted program its counters, the
+/// subprogram count, then (entry slot, stack depth) per subprogram and
+/// the call-graph edges as (caller, callee) index pairs.
+mod verify {
+    pub(super) const INSN: usize = 1;
+    pub(super) const NO_INSN: u64 = u64::MAX;
+    pub(super) const DECODE_VARIANT: usize = 1;
+    pub(super) const DECODE_AT: usize = 2;
+    pub(super) const DECODE_DETAIL: usize = 3;
+    pub(super) const INSNS_PROCESSED: usize = 1;
+    pub(super) const STATES_STORED: usize = 2;
+    pub(super) const PATHS_COMPLETED: usize = 3;
+    pub(super) const PRUNED: usize = 4;
+    pub(super) const WIDENINGS: usize = 5;
+    pub(super) const WORST_STACK: usize = 6;
+    pub(super) const SUBPROGS: usize = 7;
+    pub(super) const SUBPROG_STACK_AT: usize = 8;
+    /// Words per (entry slot, stack depth) and per call-graph edge.
+    pub(super) const PAIR_WORDS: usize = 2;
+}
+
 /// `verifier::verify`: the program-type and map checks of `Verifier::new`
 /// here, the rest in the port. The program crosses as its slots plus words
 /// for the maps (kernel type, key, value, max entries, name range) and
@@ -764,7 +812,7 @@ pub(crate) fn verify(
         })?;
     }
     let mut text = Vec::new();
-    let mut maps = Vec::with_capacity(prog.maps.len() * 6);
+    let mut maps = Vec::with_capacity(prog.maps.len() * VERIFY_MAP_WORDS);
     for m in &prog.maps {
         maps.extend([
             u64::from(m.kind.kernel_type()),
@@ -776,7 +824,7 @@ pub(crate) fn verify(
         ]);
         text.extend_from_slice(m.name.as_bytes());
     }
-    let mut kfuncs = Vec::with_capacity(prog.kfuncs.len() * 4);
+    let mut kfuncs = Vec::with_capacity(prog.kfuncs.len() * VERIFY_KFUNC_WORDS);
     for k in &prog.kfuncs {
         let code = VERIFIER_KFUNCS
             .iter()
@@ -815,13 +863,17 @@ pub(crate) fn verify(
     let out = out.as_ref();
     let w = out.words().to_vec();
     match w[0] {
-        1 => Err(VerifyError {
-            insn: (w[1] != u64::MAX).then_some(w[1] as usize),
+        RESULT_ERR => Err(VerifyError {
+            insn: (w[verify::INSN] != verify::NO_INSN).then_some(w[verify::INSN] as usize),
             rule: rule(&out.rule().to_vec()),
             message: String::from_utf8(out.msg().to_vec()).expect("ASCII message"),
         }),
-        2 => {
-            let e = PortDecodeError::from_words(w[1], w[2] as usize, w[3] as u8);
+        RESULT_DECODE_ERR => {
+            let e = PortDecodeError::from_words(
+                w[verify::DECODE_VARIANT],
+                w[verify::DECODE_AT] as usize,
+                w[verify::DECODE_DETAIL] as u8,
+            );
             let pc = match e {
                 PortDecodeError::TruncatedProgram { .. } => None,
                 PortDecodeError::BadRegister { pc, .. }
@@ -836,9 +888,13 @@ pub(crate) fn verify(
             })
         }
         _ => {
-            let nsub = w[7] as usize;
-            let subprog_stack: Vec<(usize, u32)> = (0..nsub)
-                .map(|i| (w[8 + 2 * i] as usize, w[9 + 2 * i] as u32))
+            let nsub = w[verify::SUBPROGS] as usize;
+            let stack_end = verify::SUBPROG_STACK_AT + verify::PAIR_WORDS * nsub;
+            let subprog_stack: Vec<(usize, u32)> = w[verify::SUBPROG_STACK_AT..stack_end]
+                .as_chunks::<{ verify::PAIR_WORDS }>()
+                .0
+                .iter()
+                .map(|&[start, depth]| (start as usize, depth as u32))
                 .collect();
             let mut graph = CallGraph::default();
             for (i, &(start, depth)) in subprog_stack.iter().enumerate() {
@@ -857,21 +913,21 @@ pub(crate) fn verify(
                 graph.functions.push(FnNode {
                     id: FnId(i as u32),
                     name,
-                    frame_bytes: depth.max(1).div_ceil(32) * 32,
+                    frame_bytes: crate::verifier::round_stack(depth),
                 });
             }
-            for &[from, to] in w[8 + 2 * nsub..].as_chunks::<2>().0 {
+            for &[from, to] in w[stack_end..].as_chunks::<{ verify::PAIR_WORDS }>().0 {
                 graph.calls.push((FnId(from as u32), FnId(to as u32)));
             }
             Ok(VerifyReport {
-                insns_processed: w[1],
-                states_stored: w[2] as usize,
-                paths_completed: w[3],
-                pruned: w[4],
+                insns_processed: w[verify::INSNS_PROCESSED],
+                states_stored: w[verify::STATES_STORED] as usize,
+                paths_completed: w[verify::PATHS_COMPLETED],
+                pruned: w[verify::PRUNED],
                 subprog_stack,
-                worst_stack: w[6] as u32,
+                worst_stack: w[verify::WORST_STACK] as u32,
                 call_graph: graph,
-                widenings: w[5],
+                widenings: w[verify::WIDENINGS],
             })
         }
     }
@@ -903,7 +959,7 @@ impl InterpState {
             .as_chunks::<2>()
             .0
             .iter()
-            .map(|s| keys[s[0] as usize..(s[0] + s[1]) as usize].to_vec())
+            .map(|&[at, len]| keys[at as usize..(at + len) as usize].to_vec())
             .collect();
         out.sort();
         out
@@ -928,9 +984,12 @@ impl Default for InterpState {
 impl std::fmt::Debug for InterpState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let m = self.mach.as_ref();
+        // words per region and per map entry in the port's tables
+        const REGION_WORDS: usize = 8;
+        const ENTRY_WORDS: usize = 4;
         f.debug_struct("InterpState")
-            .field("regions", &(m.i().rt().as_slice().len() / 8))
-            .field("entries", &(m.i().ent().as_slice().len() / 4))
+            .field("regions", &(m.i().rt().as_slice().len() / REGION_WORDS))
+            .field("entries", &(m.i().ent().as_slice().len() / ENTRY_WORDS))
             .field("bytes", &m.i().mem().as_slice().len())
             .finish()
     }

@@ -68,11 +68,27 @@ pub fn precision_cap_hits() -> u64 {
 
 // The port keeps pi and ln 2 in a per-thread cache this module lends it
 // (the layout is crmath.ves `constant`'s).
+/// Header words of the port's constant cache: the precision held and the
+/// limb counts of pi and ln 2.
+#[cfg(vesper_port)]
+const PORT_CACHE_HEADER_WORDS: usize = 3;
+/// Constants the cache holds: pi and ln 2.
+#[cfg(vesper_port)]
+const PORT_CACHE_CONSTANTS: usize = 2;
+/// Limbs per cached constant: enough for the widest reduction at the
+/// precision cap (a 32,768-bit constant).
+#[cfg(vesper_port)]
+const PORT_CACHE_CONSTANT_LIMBS: usize = 1100;
+
 #[cfg(vesper_port)]
 thread_local! {
-    // 3 header words, then pi and ln 2 at up to 1,100 limbs each: enough for
-    // the widest reduction at the precision cap (a 32,768-bit constant).
-    static PORT_CACHE: RefCell<Vec<u32>> = RefCell::new(vec![0; 3 + 2 * 1100]);
+    // The header, then pi and ln 2 at up to PORT_CACHE_CONSTANT_LIMBS limbs
+    // each.
+    static PORT_CACHE: RefCell<Vec<u32>> = RefCell::new(vec![
+        0;
+        PORT_CACHE_HEADER_WORDS
+            + PORT_CACHE_CONSTANTS * PORT_CACHE_CONSTANT_LIMBS
+    ]);
 }
 
 #[cfg(vesper_port)]

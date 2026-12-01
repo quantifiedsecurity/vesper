@@ -44,6 +44,11 @@ use crate::coloring::{Colorer, ColoringError, ConstraintBodies};
 #[cfg(not(vesper_port))]
 use crate::gjk;
 use crate::gjk::{GjkError, Shape};
+#[cfg(vesper_port)]
+use crate::gjk::{
+    PORT_CAPSULE_RADIUS, PORT_CAPSULE_WORDS, PORT_POINT_WORDS, PORT_SEPARATION_WORDS,
+    PORT_SPHERE_RADIUS, PORT_SPHERE_WORDS, PortShapeKind,
+};
 use crate::lbvh::{Aabb, Lbvh, LbvhError};
 use crate::sap::{SapError, SweepAndPrune};
 use crate::snapshot::{KineticSnapshotWireHdr, WorldHashes};
@@ -512,6 +517,55 @@ impl State {
     }
 }
 
+// ----- the port's packed layouts (vesper/src/solve.ves, manifold.ves,
+// couple.ves and ccd.ves) ------------------------------------------------------
+
+/// Word offsets of a body's fields in the port's packed f32 body record:
+/// position, orientation, linear and angular velocity, then the inverse
+/// mass, inverse inertia, inertia frame and frame flag.
+#[cfg(vesper_port)]
+const PORT_BODY_X: usize = 0;
+#[cfg(vesper_port)]
+const PORT_BODY_Q: usize = 3;
+#[cfg(vesper_port)]
+const PORT_BODY_V: usize = 7;
+#[cfg(vesper_port)]
+const PORT_BODY_W: usize = 10;
+/// Words of a body record in the port solver (`BODY` in solve.ves).
+#[cfg(vesper_port)]
+const PORT_BODY_WORDS: usize = 22;
+/// Words of a quaternion.
+#[cfg(vesper_port)]
+const PORT_QUAT_WORDS: usize = 4;
+/// Frame flag of a body record: the body has an inertia frame.
+#[cfg(vesper_port)]
+const PORT_FRAME_SET: f32 = 1.0;
+/// Frame flag of a body record: the body has no inertia frame.
+#[cfg(vesper_port)]
+const PORT_FRAME_UNSET: f32 = 0.0;
+/// The port's "no body" index (a manifold or joint against the world).
+#[cfg(vesper_port)]
+const PORT_NO_BODY: u32 = u32::MAX;
+/// Core points of a lone point (sphere) and of a segment (capsule).
+#[cfg(vesper_port)]
+const PORT_SINGLE_POINT: usize = 1;
+#[cfg(vesper_port)]
+const PORT_CAPSULE_POINTS: usize = 2;
+/// Words of the largest shape the port takes: a full hull's points, or a
+/// core and its radius.
+#[cfg(vesper_port)]
+pub(crate) const PORT_SHAPE_MAX_WORDS: usize = PORT_POINT_WORDS * MAX_HULL_VERTICES + 1;
+/// A box's corners, and the bits of a corner index that pick `+x`, `+y`
+/// and `+z`.
+#[cfg(vesper_port)]
+const PORT_BOX_CORNERS: usize = 8;
+#[cfg(vesper_port)]
+const PORT_BOX_X_BIT: usize = 1;
+#[cfg(vesper_port)]
+const PORT_BOX_Y_BIT: usize = 2;
+#[cfg(vesper_port)]
+const PORT_BOX_Z_BIT: usize = 4;
+
 /// The port solver's packed tick state (`RigidWorld::solve`), kept to
 /// reuse its buffers.
 #[cfg(vesper_port)]
@@ -887,22 +941,59 @@ fn gjk_shape(core: &[[f64; 3]], radius: f64) -> Shape<'_> {
 fn pack_world_shape<'a>(
     core: &[[f64; 3]],
     radius: f64,
-    buf: &'a mut [f64; 3 * MAX_HULL_VERTICES + 1],
+    buf: &'a mut [f64; PORT_SHAPE_MAX_WORDS],
 ) -> (u32, usize, &'a [f64]) {
     let n = core.len();
-    buf[..n * 3].copy_from_slice(core.as_flattened());
+    buf[..n * PORT_POINT_WORDS].copy_from_slice(core.as_flattened());
     match n {
-        1 if radius > 0.0 => {
-            buf[3] = radius;
-            (0, 1, &buf[..4])
+        PORT_SINGLE_POINT if radius > 0.0 => {
+            buf[PORT_SPHERE_RADIUS] = radius;
+            (
+                PortShapeKind::Sphere as u32,
+                PORT_SINGLE_POINT,
+                &buf[..PORT_SPHERE_WORDS],
+            )
         }
-        2 => {
-            buf[6] = radius;
-            (1, 2, &buf[..7])
+        PORT_CAPSULE_POINTS => {
+            buf[PORT_CAPSULE_RADIUS] = radius;
+            (
+                PortShapeKind::Capsule as u32,
+                PORT_CAPSULE_POINTS,
+                &buf[..PORT_CAPSULE_WORDS],
+            )
         }
-        _ => (2, n, &buf[..n * 3]),
+        _ => (
+            PortShapeKind::Polytope as u32,
+            n,
+            &buf[..n * PORT_POINT_WORDS],
+        ),
     }
 }
+
+/// Word offsets of a contact candidate in the port's manifold buffers:
+/// the point on `a` (3), the point on `b` (3), the depth.
+#[cfg(vesper_port)]
+const PORT_CAND_POINT_A: usize = 0;
+#[cfg(vesper_port)]
+const PORT_CAND_POINT_B: usize = 3;
+#[cfg(vesper_port)]
+const PORT_CAND_DEPTH: usize = 6;
+/// Words of a contact candidate.
+#[cfg(vesper_port)]
+const PORT_CANDIDATE_WORDS: usize = 7;
+/// Most candidates one pair yields in the port: the separation's witness
+/// pair and one per core vertex of either shape.
+#[cfg(vesper_port)]
+const PORT_MAX_CANDIDATES: usize = 1 + 2 * MAX_HULL_VERTICES;
+/// `rigid_pair_manifold` results above [`MAX_MANIFOLD_POINTS`] that this
+/// build reads as a narrowphase failure (any other is
+/// [`GjkError::Degenerate`]). The port returns 5 plus the GJK status
+/// (1 invalid shape, 2 no convergence, 3 degenerate), which gives 6, 7
+/// and 8, so these look one off; kept as they are.
+#[cfg(vesper_port)]
+const PORT_MANIFOLD_INVALID_SHAPE: u64 = 7;
+#[cfg(vesper_port)]
+const PORT_MANIFOLD_NO_CONVERGENCE: u64 = 8;
 
 /// A candidate contact in world coordinates: points on `a` and `b` and the
 /// penetration along the normal.
@@ -1968,15 +2059,16 @@ impl RigidWorld {
         tol: f64,
         merge: f64,
     ) -> Result<Option<ContactManifold>, RigidError> {
-        let mut da_buf = [0.0f64; 3 * MAX_HULL_VERTICES + 1];
-        let mut db_buf = [0.0f64; 3 * MAX_HULL_VERTICES + 1];
+        let mut da_buf = [0.0f64; PORT_SHAPE_MAX_WORDS];
+        let mut db_buf = [0.0f64; PORT_SHAPE_MAX_WORDS];
         let (ka, na, da) = pack_world_shape(verts_a, ra, &mut da_buf);
         let (kb, nb, db) = pack_world_shape(verts_b, rb, &mut db_buf);
-        let mut gjk_out = [0.0f64; 10];
-        let mut probe = [0.0f64; 4];
-        let mut cands = [0.0f64; (1 + 2 * MAX_HULL_VERTICES) * 7];
-        let mut kept = [0.0f64; (1 + 2 * MAX_HULL_VERTICES) * 7];
-        let mut out_cands = [0.0f64; MAX_MANIFOLD_POINTS * 7];
+        let mut gjk_out = [0.0f64; PORT_SEPARATION_WORDS];
+        // A sphere the port probes witness points with.
+        let mut probe = [0.0f64; PORT_SPHERE_WORDS];
+        let mut cands = [0.0f64; PORT_MAX_CANDIDATES * PORT_CANDIDATE_WORDS];
+        let mut kept = [0.0f64; PORT_MAX_CANDIDATES * PORT_CANDIDATE_WORDS];
+        let mut out_cands = [0.0f64; MAX_MANIFOLD_POINTS * PORT_CANDIDATE_WORDS];
         let mut out_normal = [0.0f64; 3];
         let res = crate::port::rigid_pair_manifold(
             ka,
@@ -2002,8 +2094,8 @@ impl RigidWorld {
         }
         if res > MAX_MANIFOLD_POINTS as u64 {
             let error = match res {
-                7 => GjkError::InvalidShape,
-                8 => GjkError::NoConvergence,
+                PORT_MANIFOLD_INVALID_SHAPE => GjkError::InvalidShape,
+                PORT_MANIFOLD_NO_CONVERGENCE => GjkError::NoConvergence,
                 _ => GjkError::Degenerate,
             };
             return Err(RigidError::Narrowphase { a, b, error });
@@ -2021,14 +2113,15 @@ impl RigidWorld {
             material: combine(mat_a, mat_b),
         };
         for (i, p) in m.points[..count].iter_mut().enumerate() {
-            let b = i * 7;
-            let pa = [out_cands[b], out_cands[b + 1], out_cands[b + 2]];
-            let pb = [out_cands[b + 3], out_cands[b + 4], out_cands[b + 5]];
+            let b = i * PORT_CANDIDATE_WORDS;
+            let point = |at: usize| [out_cands[at], out_cands[at + 1], out_cands[at + 2]];
+            let pa = point(b + PORT_CAND_POINT_A);
+            let pb = point(b + PORT_CAND_POINT_B);
             let core_a = axpy64(pa, ra, n);
             let core_b = axpy64(pb, -rb, n);
             p.local_a = rotate64(conj(sa.q), sub64(core_a, to64(sa.x))).map(|v| v as f32);
             p.local_b = rotate64(conj(sb.q), sub64(core_b, to64(sb.x))).map(|v| v as f32);
-            p.depth = out_cands[b + 6] as f32;
+            p.depth = out_cands[b + PORT_CAND_DEPTH] as f32;
         }
         Ok(Some(m))
     }
@@ -2151,8 +2244,16 @@ impl RigidWorld {
     /// manifolds, joints and colour layers are packed once per tick.
     #[cfg(vesper_port)]
     fn solve(&mut self) {
-        const BODY: usize = 22;
-        const MAN: usize = 9 + 8 * MAX_MANIFOLD_POINTS;
+        /// Words of a manifold's header: the normal, the two radii and the
+        /// four material coefficients.
+        const MAN_HEADER: usize = 9;
+        /// Words of a manifold point: the two local points, `vn_prev` and
+        /// `lambda_n`.
+        const POINT: usize = 8;
+        /// Offsets of `vn_prev` and `lambda_n` in a manifold point.
+        const POINT_VN_PREV: usize = 6;
+        const POINT_LAMBDA_N: usize = 7;
+        const MAN: usize = MAN_HEADER + POINT * MAX_MANIFOLD_POINTS;
         const SCRATCH: usize = 20;
         let p = &mut self.solve_scratch;
         p.bodies.clear();
@@ -2165,7 +2266,11 @@ impl RigidWorld {
             p.bodies.push(s.inv_mass);
             p.bodies.extend_from_slice(&s.inv_inertia);
             p.bodies.extend_from_slice(&s.frame.unwrap_or(IDENTITY));
-            p.bodies.push(if s.frame.is_some() { 1.0 } else { 0.0 });
+            p.bodies.push(if s.frame.is_some() {
+                PORT_FRAME_SET
+            } else {
+                PORT_FRAME_UNSET
+            });
             p.asleep.push(u8::from(self.asleep[i]));
         }
         p.mf.clear();
@@ -2186,7 +2291,7 @@ impl RigidWorld {
                 p.mf.extend_from_slice(&pt.local_b);
                 p.mf.extend_from_slice(&[pt.vn_prev, pt.lambda_n]);
             }
-            p.mu.extend_from_slice(&[m.a, m.b.unwrap_or(u32::MAX), m.count as u32]);
+            p.mu.extend_from_slice(&[m.a, m.b.unwrap_or(PORT_NO_BODY), m.count as u32]);
         }
         p.jf.clear();
         p.ju.clear();
@@ -2214,16 +2319,27 @@ impl RigidWorld {
             &self.colorer.sorted,
             &mut p.scratch,
         );
-        for (s, f) in self.bodies.iter_mut().zip(p.bodies.as_chunks::<BODY>().0) {
-            s.x = [f[0], f[1], f[2]];
-            s.q = [f[3], f[4], f[5], f[6]];
-            s.v = [f[7], f[8], f[9]];
-            s.w = [f[10], f[11], f[12]];
+        for (s, f) in self
+            .bodies
+            .iter_mut()
+            .zip(p.bodies.as_chunks::<PORT_BODY_WORDS>().0)
+        {
+            let v3 = |at: usize| [f[at], f[at + 1], f[at + 2]];
+            s.x = v3(PORT_BODY_X);
+            s.q = [
+                f[PORT_BODY_Q],
+                f[PORT_BODY_Q + 1],
+                f[PORT_BODY_Q + 2],
+                f[PORT_BODY_Q + 3],
+            ];
+            s.v = v3(PORT_BODY_V);
+            s.w = v3(PORT_BODY_W);
         }
         for (m, f) in self.manifolds.iter_mut().zip(p.mf.as_chunks::<MAN>().0) {
             for (k, pt) in m.points.iter_mut().enumerate() {
-                pt.vn_prev = f[9 + 8 * k + 6];
-                pt.lambda_n = f[9 + 8 * k + 7];
+                let point = MAN_HEADER + POINT * k;
+                pt.vn_prev = f[point + POINT_VN_PREV];
+                pt.lambda_n = f[point + POINT_LAMBDA_N];
             }
         }
         for (j, f) in self
@@ -2538,42 +2654,18 @@ impl RigidWorld {
 
 // ----- hooks for soft-rigid coupling (crate::couple) -------------------------
 
+/// Words of a body record in `@vesper/kinetic::couple`: the solver's
+/// record and the bounding radius.
 #[cfg(vesper_port)]
-const COUPLE_BODY_STRIDE: usize = 23;
-#[cfg(vesper_port)]
-const COUPLE_BODY_X: usize = 0;
-#[cfg(vesper_port)]
-const COUPLE_BODY_Q: usize = 3;
-#[cfg(vesper_port)]
-const COUPLE_VEC3_LEN: usize = 3;
-#[cfg(vesper_port)]
-const COUPLE_QUAT_LEN: usize = 4;
+const COUPLE_BODY_STRIDE: usize = PORT_BODY_WORDS + 1;
 #[cfg(vesper_port)]
 const COUPLE_SHAPE_META_STRIDE: usize = 3;
 #[cfg(vesper_port)]
-const COUPLE_SHAPE_KIND_SPHERE: u64 = 0;
-#[cfg(vesper_port)]
-const COUPLE_SHAPE_KIND_CAPSULE: u64 = 1;
-#[cfg(vesper_port)]
-const COUPLE_SHAPE_KIND_POLYTOPE: u64 = 2;
-#[cfg(vesper_port)]
 const COUPLE_NO_PTS: u64 = 0;
 #[cfg(vesper_port)]
-const COUPLE_SINGLE_PT: u64 = 1;
+const COUPLE_SINGLE_PT: u64 = PORT_SINGLE_POINT as u64;
 #[cfg(vesper_port)]
-const COUPLE_CAPSULE_NPTS: u64 = 2;
-#[cfg(vesper_port)]
-const COUPLE_BOX_NPTS: usize = 8;
-#[cfg(vesper_port)]
-const COUPLE_BOX_X_BIT: usize = 1;
-#[cfg(vesper_port)]
-const COUPLE_BOX_Y_BIT: usize = 2;
-#[cfg(vesper_port)]
-const COUPLE_BOX_Z_BIT: usize = 4;
-#[cfg(vesper_port)]
-const COUPLE_HAS_FRAME_TRUE: f32 = 1.0;
-#[cfg(vesper_port)]
-const COUPLE_HAS_FRAME_FALSE: f32 = 0.0;
+const COUPLE_CAPSULE_NPTS: u64 = PORT_CAPSULE_POINTS as u64;
 
 impl RigidWorld {
     /// Pack rigid-body poses, inertia parameters, bounding radii and local
@@ -2604,16 +2696,16 @@ impl RigidWorld {
             bodies.extend_from_slice(&s.inv_inertia);
             bodies.extend_from_slice(&s.frame.unwrap_or(IDENTITY));
             bodies.push(if s.frame.is_some() {
-                COUPLE_HAS_FRAME_TRUE
+                PORT_FRAME_SET
             } else {
-                COUPLE_HAS_FRAME_FALSE
+                PORT_FRAME_UNSET
             });
             bodies.push(self.bound_radius(s.collider));
 
             let pts_off = local_pts.len() as u64;
             let (kind, n_pts, rad) = match &self.colliders[s.collider as usize].shape {
                 ColliderShape::Sphere { radius } => {
-                    (COUPLE_SHAPE_KIND_SPHERE, COUPLE_NO_PTS, f64::from(*radius))
+                    (PortShapeKind::Sphere, COUPLE_NO_PTS, f64::from(*radius))
                 }
                 ColliderShape::Capsule {
                     half_height,
@@ -2622,41 +2714,41 @@ impl RigidWorld {
                     let h = f64::from(*half_height);
                     local_pts.extend_from_slice(&[0.0, -h, 0.0, 0.0, h, 0.0]);
                     (
-                        COUPLE_SHAPE_KIND_CAPSULE,
+                        PortShapeKind::Capsule,
                         COUPLE_CAPSULE_NPTS,
                         f64::from(*radius),
                     )
                 }
                 ColliderShape::Box { half_extents } => {
                     let [hx, hy, hz] = to64(*half_extents);
-                    for i in 0..COUPLE_BOX_NPTS {
-                        let sx = if i & COUPLE_BOX_X_BIT == 0 { -hx } else { hx };
-                        let sy = if i & COUPLE_BOX_Y_BIT == 0 { -hy } else { hy };
-                        let sz = if i & COUPLE_BOX_Z_BIT == 0 { -hz } else { hz };
+                    for i in 0..PORT_BOX_CORNERS {
+                        let sx = if i & PORT_BOX_X_BIT == 0 { -hx } else { hx };
+                        let sy = if i & PORT_BOX_Y_BIT == 0 { -hy } else { hy };
+                        let sz = if i & PORT_BOX_Z_BIT == 0 { -hz } else { hz };
                         local_pts.extend_from_slice(&[sx, sy, sz]);
                     }
-                    (COUPLE_SHAPE_KIND_POLYTOPE, COUPLE_BOX_NPTS as u64, 0.0)
+                    (PortShapeKind::Polytope, PORT_BOX_CORNERS as u64, 0.0)
                 }
                 ColliderShape::ConvexHull { vertices } => {
                     for v in vertices {
                         local_pts.extend_from_slice(&to64(*v));
                     }
-                    (COUPLE_SHAPE_KIND_POLYTOPE, vertices.len() as u64, 0.0)
+                    (PortShapeKind::Polytope, vertices.len() as u64, 0.0)
                 }
                 ColliderShape::Segment { a, b, radius } => {
                     local_pts.extend_from_slice(&to64(*a));
                     let rad = f64::from(*radius);
                     if a != b {
                         local_pts.extend_from_slice(&to64(*b));
-                        (COUPLE_SHAPE_KIND_CAPSULE, COUPLE_CAPSULE_NPTS, rad)
+                        (PortShapeKind::Capsule, COUPLE_CAPSULE_NPTS, rad)
                     } else if rad > 0.0 {
-                        (COUPLE_SHAPE_KIND_SPHERE, COUPLE_SINGLE_PT, rad)
+                        (PortShapeKind::Sphere, COUPLE_SINGLE_PT, rad)
                     } else {
-                        (COUPLE_SHAPE_KIND_POLYTOPE, COUPLE_SINGLE_PT, 0.0)
+                        (PortShapeKind::Polytope, COUPLE_SINGLE_PT, 0.0)
                     }
                 }
             };
-            shape_meta.extend_from_slice(&[kind, n_pts, pts_off]);
+            shape_meta.extend_from_slice(&[kind as u64, n_pts, pts_off]);
             shape_rad.push(rad);
         }
     }
@@ -2669,10 +2761,10 @@ impl RigidWorld {
             if s.inv_mass != 0.0 {
                 let base = b * COUPLE_BODY_STRIDE;
                 s.x.copy_from_slice(
-                    &bodies[base + COUPLE_BODY_X..base + COUPLE_BODY_X + COUPLE_VEC3_LEN],
+                    &bodies[base + PORT_BODY_X..base + PORT_BODY_X + PORT_POINT_WORDS],
                 );
                 s.q.copy_from_slice(
-                    &bodies[base + COUPLE_BODY_Q..base + COUPLE_BODY_Q + COUPLE_QUAT_LEN],
+                    &bodies[base + PORT_BODY_Q..base + PORT_BODY_Q + PORT_QUAT_WORDS],
                 );
             }
         }

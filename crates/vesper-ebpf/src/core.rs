@@ -39,14 +39,40 @@
 // the Rust bodies it replaces stay for the default build.
 #![cfg_attr(vesper_port, allow(dead_code, unused_imports))]
 
-use crate::btf::{Btf, BtfType};
-use crate::insn::{RawInsn, class, mode, size, source};
+use crate::btf::{Btf, BtfType, PTR_SIZE};
+use crate::insn::{RawInsn, class};
 use std::fmt;
 
 /// How deep `types_match` and `find_member` follow nested types.
 const MAX_MATCH_DEPTH: u32 = 32;
-/// `BPF_LD | BPF_IMM | BPF_DW`, the first slot of a 64-bit immediate load.
-const LD_IMM64: u8 = class::LD | mode::IMM | size::DW;
+/// Bits per byte, as the `u64` the bit offsets are.
+const BYTE_BITS: u64 = u8::BITS as u64;
+/// The widest load a field relocation describes (a `u64`), and its width
+/// in bits.
+const MAX_LOAD_BYTES: u64 = size_of::<u64>() as u64;
+const MAX_LOAD_BITS: u64 = u64::BITS as u64;
+/// The local type id passed to the port when there is none.
+const NO_LOCAL_ID: u64 = u64::MAX;
+
+/// The port's preorder encoding of a [`LocalType`] (`vesper/src/core.ves`,
+/// and the local types `btf_ext.ves` returns): each node is `NODE_WORDS`
+/// words (tag, name as two words, size, flag: signed or union, count:
+/// array length, members or enumerators), followed by its pointee or
+/// element node, or by its `MEMBER_WORDS`-word members (name as two
+/// words, byte offset, bitfield flag, bit offset, bits) each followed by
+/// its type node, or by its `ENUMERATOR_WORDS`-word enumerators (name as
+/// two words, value).
+pub(crate) mod tree {
+    pub(crate) const VOID: u64 = 0;
+    pub(crate) const INT: u64 = 1;
+    pub(crate) const PTR: u64 = 2;
+    pub(crate) const ARRAY: u64 = 3;
+    pub(crate) const STRUCT: u64 = 4;
+    pub(crate) const ENUM: u64 = 5;
+    pub(crate) const NODE_WORDS: usize = 6;
+    pub(crate) const MEMBER_WORDS: usize = 6;
+    pub(crate) const ENUMERATOR_WORDS: usize = 3;
+}
 
 /// A program-side description of a kernel type.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -138,7 +164,7 @@ impl LocalType {
                 .map(|(n, ty, bit_offset, bits)| LocalMember {
                     name: n.to_owned(),
                     ty,
-                    offset: bit_offset / 8,
+                    offset: bit_offset / u8::BITS,
                     bitfield: (bits != 0).then_some(Bitfield { bit_offset, bits }),
                 })
                 .collect(),
@@ -168,7 +194,7 @@ impl LocalType {
             LocalType::Int { size, .. }
             | LocalType::Struct { size, .. }
             | LocalType::Enum { size, .. } => *size as u64,
-            LocalType::Ptr(_) => 8,
+            LocalType::Ptr(_) => PTR_SIZE.into(),
             LocalType::Array { elem, len } => elem.size() * *len as u64,
         }
     }
@@ -214,23 +240,25 @@ impl CoreKind {
         }
     }
 
+    /// Every supported kind, in code order.
+    const ALL: [CoreKind; 13] = [
+        CoreKind::FieldByteOffset,
+        CoreKind::FieldByteSize,
+        CoreKind::FieldExists,
+        CoreKind::FieldSigned,
+        CoreKind::FieldLshiftU64,
+        CoreKind::FieldRshiftU64,
+        CoreKind::TypeIdLocal,
+        CoreKind::TypeIdTarget,
+        CoreKind::TypeExists,
+        CoreKind::TypeSize,
+        CoreKind::EnumvalExists,
+        CoreKind::EnumvalValue,
+        CoreKind::TypeMatches,
+    ];
+
     pub fn from_code(c: u32) -> Option<CoreKind> {
-        Some(match c {
-            0 => CoreKind::FieldByteOffset,
-            1 => CoreKind::FieldByteSize,
-            2 => CoreKind::FieldExists,
-            3 => CoreKind::FieldSigned,
-            4 => CoreKind::FieldLshiftU64,
-            5 => CoreKind::FieldRshiftU64,
-            6 => CoreKind::TypeIdLocal,
-            7 => CoreKind::TypeIdTarget,
-            8 => CoreKind::TypeExists,
-            9 => CoreKind::TypeSize,
-            10 => CoreKind::EnumvalExists,
-            11 => CoreKind::EnumvalValue,
-            12 => CoreKind::TypeMatches,
-            _ => return None,
-        })
+        Self::ALL.into_iter().find(|k| k.code() == c)
     }
 
     fn is_field(self) -> bool {
@@ -442,7 +470,7 @@ impl CoreSpec {
             .access
             .split_first()
             .ok_or_else(|| CoreError::BadAccess("empty access".into()))?;
-        let mut bits = first as u64 * self.root.size() * 8;
+        let mut bits = first as u64 * self.root.size() * BYTE_BITS;
         let mut width = 0;
         let mut cur = &self.root;
         for &i in rest {
@@ -456,12 +484,12 @@ impl CoreSpec {
                             bits += b.bit_offset as u64;
                             width = b.bits;
                         }
-                        None => bits += m.offset as u64 * 8,
+                        None => bits += m.offset as u64 * BYTE_BITS,
                     }
                     cur = &m.ty;
                 }
                 LocalType::Array { elem, len } if i < *len => {
-                    bits += i as u64 * elem.size() * 8;
+                    bits += i as u64 * elem.size() * BYTE_BITS;
                     cur = elem;
                 }
                 _ => return Err(CoreError::BadAccess(self.access_string())),
@@ -485,7 +513,7 @@ impl CoreSpec {
             self.kind.code().into(),
             &lt,
             &access,
-            local_id.map_or(u64::MAX, u64::from),
+            local_id.map_or(NO_LOCAL_ID, u64::from),
         );
         port::result(self, w[0], w[1], w[2])
     }
@@ -537,10 +565,10 @@ impl CoreSpec {
             target.strings(),
             &cands,
         );
-        if w[0] == 1 {
+        if w[0] == crate::port::RESULT_ERR {
             return port::result(self, w[1], 0, w[2]).map(|_| Vec::new());
         }
-        Ok(w[1..].to_vec())
+        Ok(w[crate::port::RESULT_PAYLOAD_AT..].to_vec())
     }
 
     fn combine(&self, results: Vec<u64>) -> Result<u64, CoreError> {
@@ -593,7 +621,7 @@ impl CoreSpec {
         let Some(root_size) = target.size_of(cand) else {
             return Ok(None);
         };
-        let mut bits: u64 = first as u64 * root_size * 8;
+        let mut bits: u64 = first as u64 * root_size * BYTE_BITS;
         let mut width = 0u32;
         let mut local = &self.root;
         let mut cur = cand;
@@ -626,7 +654,7 @@ impl CoreSpec {
                     let Some(es) = target.size_of(*te) else {
                         return Ok(None);
                     };
-                    bits += i as u64 * es * 8;
+                    bits += i as u64 * es * BYTE_BITS;
                     width = 0;
                     local = elem;
                     cur = *te;
@@ -659,19 +687,19 @@ fn field_value(
     what: &str,
 ) -> Result<u64, CoreError> {
     let (byte_off, byte_sz, bit_sz) = if width == 0 {
-        if !bits.is_multiple_of(8) {
+        if !bits.is_multiple_of(BYTE_BITS) {
             return Err(CoreError::Bitfield(what.to_owned()));
         }
-        (bits / 8, size, size * 8)
+        (bits / BYTE_BITS, size, size * BYTE_BITS)
     } else {
         let mut sz = size.max(1);
-        let mut off = bits / 8 / sz * sz;
-        while bits + width as u64 - off * 8 > sz * 8 {
-            if sz >= 8 {
+        let mut off = bits / BYTE_BITS / sz * sz;
+        while bits + width as u64 - off * BYTE_BITS > sz * BYTE_BITS {
+            if sz >= MAX_LOAD_BYTES {
                 return Err(CoreError::Bitfield(what.to_owned()));
             }
             sz *= 2;
-            off = bits / 8 / sz * sz;
+            off = bits / BYTE_BITS / sz * sz;
         }
         (off, sz, width as u64)
     };
@@ -681,13 +709,13 @@ fn field_value(
         CoreKind::FieldExists => 1,
         CoreKind::FieldSigned => signed as u64,
         CoreKind::FieldLshiftU64 | CoreKind::FieldRshiftU64 => {
-            if byte_sz > 8 {
+            if byte_sz > MAX_LOAD_BYTES {
                 return Err(CoreError::Bitfield(what.to_owned()));
             }
             if kind == CoreKind::FieldLshiftU64 {
-                64 - (bits + bit_sz - byte_off * 8)
+                MAX_LOAD_BITS - (bits + bit_sz - byte_off * BYTE_BITS)
             } else {
-                64 - bit_sz
+                MAX_LOAD_BITS - bit_sz
             }
         }
         _ => unreachable!("field kinds only"),
@@ -852,7 +880,7 @@ pub fn patch(
         value,
     );
     match w[0] {
-        0 => {
+        crate::port::RESULT_OK => {
             if i.code & class::MASK == class::LD {
                 insns[slot].imm = w[1] as u32 as i32;
                 insns[slot + 1].imm = w[2] as u32 as i32;
@@ -863,7 +891,7 @@ pub fn patch(
             }
             Ok(())
         }
-        1 => Err(bad(match w[1] {
+        crate::port::RESULT_ERR => Err(bad(match w[1] {
             1 => "past the end",
             2 => "value does not fit a 32-bit immediate",
             3 => "offset does not fit 16 bits",
@@ -910,7 +938,7 @@ pub fn apply_with_modules(
 /// The port build's encoding of local types and its error codes (see
 /// `vesper/src/core.ves`).
 mod port {
-    use super::{CoreError, CoreSpec, LocalType, essential_name};
+    use super::{CoreError, CoreSpec, LocalType, essential_name, tree};
     use crate::btf::Btf;
 
     /// `t` as the port's preorder word tree, with its names in a text pool.
@@ -944,9 +972,12 @@ mod port {
         result(spec, code, value, bad)
     }
 
+    /// Words and text bytes reserved up front for an encoded type.
+    const ENCODE_CAPACITY: usize = 64;
+
     pub(super) fn encode(t: &LocalType) -> (Vec<u64>, Vec<u8>) {
-        let mut w = Vec::with_capacity(64);
-        let mut text = Vec::with_capacity(64);
+        let mut w = Vec::with_capacity(ENCODE_CAPACITY);
+        let mut text = Vec::with_capacity(ENCODE_CAPACITY);
         node(t, &mut w, &mut text);
         (w, text)
     }
@@ -959,22 +990,22 @@ mod port {
 
     fn node(t: &LocalType, w: &mut Vec<u64>, text: &mut Vec<u8>) {
         match t {
-            LocalType::Void => w.extend([0, 0, 0, 0, 0, 0]),
+            LocalType::Void => w.extend([tree::VOID, 0, 0, 0, 0, 0]),
             LocalType::Int {
                 name: n,
                 size,
                 signed,
             } => {
-                w.push(1);
+                w.push(tree::INT);
                 name(n, w, text);
                 w.extend([(*size).into(), (*signed).into(), 0]);
             }
             LocalType::Ptr(to) => {
-                w.extend([2, 0, 0, 0, 0, 0]);
+                w.extend([tree::PTR, 0, 0, 0, 0, 0]);
                 node(to, w, text);
             }
             LocalType::Array { elem, len } => {
-                w.extend([3, 0, 0, 0, 0, (*len).into()]);
+                w.extend([tree::ARRAY, 0, 0, 0, 0, (*len).into()]);
                 node(elem, w, text);
             }
             LocalType::Struct {
@@ -983,7 +1014,7 @@ mod port {
                 size,
                 members,
             } => {
-                w.push(4);
+                w.push(tree::STRUCT);
                 name(n, w, text);
                 w.extend([(*size).into(), (*union).into(), members.len() as u64]);
                 for m in members {
@@ -1001,7 +1032,7 @@ mod port {
                 size,
                 values,
             } => {
-                w.push(5);
+                w.push(tree::ENUM);
                 name(n, w, text);
                 w.extend([(*size).into(), 0, values.len() as u64]);
                 for (vn, v) in values {
@@ -1020,7 +1051,7 @@ mod port {
         bad: u64,
     ) -> Result<u64, CoreError> {
         Err(match code {
-            0 => return Ok(value),
+            crate::port::RESULT_OK => return Ok(value),
             1 => CoreError::BadAccess("empty access".into()),
             2 => CoreError::BadAccess(format!("member {bad}")),
             3 => CoreError::BadAccess(spec.access_string()),

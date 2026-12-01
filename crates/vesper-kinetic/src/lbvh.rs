@@ -159,6 +159,18 @@ pub struct Lbvh {
     port: LbvhPort,
 }
 
+/// Words of a box in the port's flat buffers: six f32 bit patterns (min x,
+/// y, z, max x, y, z).
+#[cfg(vesper_port)]
+pub(crate) const PORT_BOX_WORDS: usize = 6;
+/// Pair slots reserved per primitive at construction (more by
+/// [`Lbvh::reserve_pairs`]).
+#[cfg(vesper_port)]
+const PORT_PAIRS_PER_PRIMITIVE: usize = 4;
+/// High word of a port child word that marks a leaf (`2^32 + i`).
+#[cfg(vesper_port)]
+const PORT_LEAF_TAG: u64 = 1;
+
 /// The port-backed build's buffers, lent to the Vesper port: boxes as six
 /// f32 bit patterns (min x, y, z, max x, y, z), the sorted codes and
 /// primitives, child words (`2^32 + i` for leaf `i`, `k` for node `k`) and
@@ -186,19 +198,19 @@ impl LbvhPort {
     fn with_capacity(n: usize) -> Self {
         let inner = n.saturating_sub(1);
         Self {
-            boxes: Vec::with_capacity(6 * n),
+            boxes: Vec::with_capacity(PORT_BOX_WORDS * n),
             codes: Vec::with_capacity(n),
             prims: Vec::with_capacity(n),
-            leaf: Vec::with_capacity(6 * n),
+            leaf: Vec::with_capacity(PORT_BOX_WORDS * n),
             left: Vec::with_capacity(inner),
             right: Vec::with_capacity(inner),
-            node_box: Vec::with_capacity(6 * inner),
+            node_box: Vec::with_capacity(PORT_BOX_WORDS * inner),
             order: Vec::with_capacity(n),
             stack: Vec::with_capacity(n + 1),
-            pairs: Vec::with_capacity(4 * n),
-            tk: Vec::with_capacity(4 * n),
+            pairs: Vec::with_capacity(PORT_PAIRS_PER_PRIMITIVE * n),
+            tk: Vec::with_capacity(PORT_PAIRS_PER_PRIMITIVE * n),
             tv: Vec::with_capacity(n),
-            hist: vec![0; 256],
+            hist: vec![0; crate::sap::RADIX],
         }
     }
 }
@@ -214,7 +226,7 @@ pub(crate) fn box_bits(boxes: &[Aabb], out: &mut Vec<u32>) {
 
 #[cfg(vesper_port)]
 fn child_of(word: u64) -> Child {
-    if word >> 32 == 1 {
+    if word >> u32::BITS == PORT_LEAF_TAG {
         Child::Leaf(word as u32)
     } else {
         Child::Internal(word as u32)
@@ -311,10 +323,10 @@ impl Lbvh {
         box_bits(boxes, &mut p.boxes);
         p.codes.resize(n, 0);
         p.prims.resize(n, 0);
-        p.leaf.resize(6 * n, 0);
+        p.leaf.resize(PORT_BOX_WORDS * n, 0);
         p.left.resize(inner, 0);
         p.right.resize(inner, 0);
-        p.node_box.resize(6 * inner, 0);
+        p.node_box.resize(PORT_BOX_WORDS * inner, 0);
         p.order.resize(n, 0);
         p.stack.resize(n + 1, 0);
         p.tk.resize(n, 0);
@@ -400,7 +412,7 @@ impl Lbvh {
                 out.extend(
                     p.pairs[..got as usize]
                         .iter()
-                        .map(|&k| ((k >> 32) as u32, k as u32)),
+                        .map(|&k| ((k >> u32::BITS) as u32, k as u32)),
                 );
                 return Ok(());
             }
