@@ -1138,19 +1138,70 @@ fn wire_type(t: &CType) -> Result<WireType, (RefusalReason, String)> {
     })
 }
 
-/// Map a C parameter list onto `.vsys` parameters and Vesper parameters.
-fn lift_function(
-    name: &str,
-    params: Vec<(String, CType)>,
-    decayed: &[bool],
-    ret: CType,
-    (nonnull_attr, returns_nonnull): &(NonnullAttr, bool),
-) -> Result<LiftedFunction, Refusal> {
-    let item = format!("fn {name}");
-    let refuse = |reason, detail: String| Refusal::new(&item, reason, detail);
-    // Resolve each pointer parameter's nullability from its qualifier and the
-    // function's `nonnull` attribute. GCC rejects attribute indices that are
-    // out of range or name a non-pointer; so does this lifter.
+#[cfg(feature = "vesper-port")]
+fn resolve_nonnull(
+    item: &str,
+    params: &[(String, CType)],
+    nonnull_attr: &NonnullAttr,
+) -> Result<Vec<bool>, Refusal> {
+    let refuse = |reason, detail: String| Refusal::new(item, reason, detail);
+    let is_pointer: Vec<u8> = params
+        .iter()
+        .map(|(_, ty)| u8::from(matches!(ty, CType::Pointer { .. })))
+        .collect();
+    let qual_nullability: Vec<u8> = params
+        .iter()
+        .map(|(_, ty)| match ty {
+            CType::Pointer {
+                nullability: Nullability::Nonnull,
+                ..
+            } => 1,
+            CType::Pointer {
+                nullability: Nullability::Nullable,
+                ..
+            } => 2,
+            _ => 0,
+        })
+        .collect();
+    let (nonnull_all, nonnull_indices): (bool, Vec<u64>) = match nonnull_attr {
+        NonnullAttr::None => (false, vec![]),
+        NonnullAttr::All => (true, vec![]),
+        NonnullAttr::Indices(set) => (false, set.iter().map(|&i| i as u64).collect()),
+    };
+    let mut out = vec![0u8; params.len()];
+    let packed = crate::binding::migrate_c_resolve_nonnull(
+        &is_pointer,
+        &qual_nullability,
+        nonnull_all,
+        &nonnull_indices,
+        &mut out,
+    );
+    let status = packed >> 32;
+    let payload = (packed & 0xFFFF_FFFF) as usize;
+    match status {
+        0 => Ok(out.into_iter().map(|b| b != 0).collect()),
+        1 => Err(refuse(
+            RefusalReason::BadAnnotation,
+            format!("`nonnull({payload})` does not name a pointer parameter"),
+        )),
+        2 => {
+            let pname = &params[payload].0;
+            Err(refuse(
+                RefusalReason::BadAnnotation,
+                format!("parameter `{pname}` is `_Nullable` but listed by `nonnull`"),
+            ))
+        }
+        _ => unreachable!("unexpected migrate_c_resolve_nonnull status: {status}"),
+    }
+}
+
+#[cfg(not(feature = "vesper-port"))]
+fn resolve_nonnull(
+    item: &str,
+    params: &[(String, CType)],
+    nonnull_attr: &NonnullAttr,
+) -> Result<Vec<bool>, Refusal> {
+    let refuse = |reason, detail: String| Refusal::new(item, reason, detail);
     if let NonnullAttr::Indices(set) = nonnull_attr {
         for i in set {
             if !matches!(params.get(i - 1), Some((_, CType::Pointer { .. }))) {
@@ -1179,6 +1230,20 @@ fn lift_function(
         }
         nonnull[i] = by_attr || *nullability == Nullability::Nonnull;
     }
+    Ok(nonnull)
+}
+
+/// Map a C parameter list onto `.vsys` parameters and Vesper parameters.
+fn lift_function(
+    name: &str,
+    params: Vec<(String, CType)>,
+    decayed: &[bool],
+    ret: CType,
+    (nonnull_attr, returns_nonnull): &(NonnullAttr, bool),
+) -> Result<LiftedFunction, Refusal> {
+    let item = format!("fn {name}");
+    let refuse = |reason, detail: String| Refusal::new(&item, reason, detail);
+    let nonnull = resolve_nonnull(&item, &params, nonnull_attr)?;
     let mut sys = vec![];
     let mut lifted = vec![];
     let mut assumptions = vec![];

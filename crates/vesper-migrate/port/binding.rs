@@ -20,6 +20,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_c_eval_unary(is_minus: i64, v: i64, out_val: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_int_specifiers(tags: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_nullability(tags: *mut u64) -> i64;
+    fn vesper_migrate_migrate_c_resolve_nonnull(is_pointer: *mut u64, qual_nullability: *mut u64, nonnull_all: i64, nonnull_indices: *mut u64, out_nonnull: *mut u64) -> i64;
     fn vesper_migrate_migrate_filter_directives(src: *mut u64, out: *mut u64) -> i64;
     fn vesper_migrate_migrate_hex_encode(src: *mut u64, out: *mut u64) -> i64;
     fn vesper_migrate_migrate_lift_mode(is_owned_move: i64, is_unique_borrow: i64, whole_value_access: i64, has_reads: i64, has_muts: i64) -> i64;
@@ -126,6 +127,15 @@ pub fn migrate_c_nullability(tags: &[u8]) -> u8 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(tags, |view_tags| unsafe { vesper_migrate_migrate_c_nullability(view_tags) });
     raw as u8
+}
+
+/// Calls `migrate_c_resolve_nonnull` of the Vesper library `migrate` (`vesper_migrate_migrate_c_resolve_nonnull`).
+pub fn migrate_c_resolve_nonnull(is_pointer: &[u8], qual_nullability: &[u8], nonnull_all: bool, nonnull_indices: &[u64], out_nonnull: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_migrate_migrate_c_resolve_nonnull` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(is_pointer, |view_is_pointer| vesper_port_abi::with_slice(qual_nullability, |view_qual_nullability| vesper_port_abi::with_slice(nonnull_indices, |view_nonnull_indices| vesper_port_abi::with_slice_mut(out_nonnull, |view_out_nonnull| unsafe { vesper_migrate_migrate_c_resolve_nonnull(view_is_pointer, view_qual_nullability, nonnull_all as i64, view_nonnull_indices, view_out_nonnull) }))));
+    raw as u64
 }
 
 /// Calls `migrate_filter_directives` of the Vesper library `migrate` (`vesper_migrate_migrate_filter_directives`).
