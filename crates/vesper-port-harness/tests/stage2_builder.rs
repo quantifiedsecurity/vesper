@@ -44,7 +44,7 @@ use vesper_port_harness::stage2;
 /// Libraries whose interface and binding must be identical.
 const MIN_EXPORTS: usize = 86;
 /// Libraries whose object must be identical.
-const MIN_OBJECTS: usize = 10;
+const MIN_OBJECTS: usize = 11;
 /// Limits the run to a comma-separated list of library names.
 const ONLY_ENV: &str = "VESPER_PORT_ONLY";
 /// The older name of [`ONLY_ENV`].

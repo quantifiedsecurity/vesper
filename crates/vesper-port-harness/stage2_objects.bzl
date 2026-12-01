@@ -21,6 +21,7 @@ STAGE2_OBJECTS = [
     "hybrid_codegen_calls",
     "hybrid_codegen_control",
     "hybrid_layout",
+    "loom_audit",
     "loom_solver",
     "pilot",
     "port_build",
