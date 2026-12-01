@@ -26,6 +26,7 @@ pub(crate) const HDR_RIGHT_SIBLING: usize = 28;
 #[cfg(test)]
 const SLOT_LEN_AT: usize = 2;
 /// The page kind this codec supports: opaque slotted records.
+#[cfg(test)]
 const PAGE_KIND_SLOTTED: u8 = 1;
 
 // `PageError` codes of the Vesper page codec (0 is success; any other
@@ -120,6 +121,7 @@ fn read_u32(bytes: &[u8], offset: usize) -> u32 {
         bytes[offset + 3],
     ])
 }
+#[cfg(test)]
 fn write_u16(bytes: &mut [u8], offset: usize, value: u16) {
     bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
 }
@@ -221,6 +223,20 @@ impl SlottedPage {
     /// Supported kind 1: opaque slotted records at level 0, flags 0.
     /// The sibling ID is preserved metadata, not a tree traversal contract.
     pub fn new(page_id: u64, right_sibling_page: u32) -> Self {
+        let mut page = Self {
+            bytes: Box::new([0; PAGE_SIZE]),
+        };
+        binding::page_new_slotted(
+            page.bytes.as_mut(),
+            page_id,
+            u64::from(right_sibling_page),
+            &CRC_TABLES,
+        );
+        page
+    }
+
+    #[cfg(test)]
+    fn new_reference(page_id: u64, right_sibling_page: u32) -> Self {
         let mut page = Self {
             bytes: Box::new([0; PAGE_SIZE]),
         };
@@ -584,6 +600,47 @@ mod tests {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "page::free_bytes port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    fn vesper_slotted_new_matches_reference() {
+        for &(id, sib) in &[(0u64, 0u32), (1, 7), (42, 99), (u64::MAX, u32::MAX)] {
+            let a = SlottedPage::new(id, sib);
+            let b = SlottedPage::new_reference(id, sib);
+            assert_eq!(a.as_bytes(), b.as_bytes());
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_slotted_new() {
+        const ITERS: usize = 2000;
+        const EPOCHS: usize = 11;
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box(SlottedPage::new(42, 99));
+        };
+        let rust = || {
+            let _ = std::hint::black_box(SlottedPage::new_reference(42, 99));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "page::SlottedPage::new port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
