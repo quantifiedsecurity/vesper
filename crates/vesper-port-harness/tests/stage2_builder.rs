@@ -79,6 +79,9 @@ const EXPORT_DECLINES: &[&str] = &[
 const OBJECT_NO_CALLS: u64 = 1;
 /// `OBJECT_DECLINES`' native-lib error, whose text the object path holds.
 const OBJECT_NATIVE_LIB_ERROR: u64 = 2;
+/// `OBJECT_DECLINES`' trapped object step, whose reason the scratch directory
+/// holds ([`stage2::trap_message`]).
+const OBJECT_TRAPPED: u64 = stage2::OBJECT_TRAPPED;
 /// The hybrid crate, its module directory, and its committed bindings, as
 /// crates/vesper-hybrid/build.rs's `modules()` and tools/bazel/vesper_hybrid.bzl
 /// name them (library `hybrid_<dir>`).
@@ -93,7 +96,7 @@ const OBJECT_DECLINES: &[&str] = &[
     "Stage 2's front end made no calls input",
     "native-lib answered with an error",
     "the interface was declined",
-    "the object step ran out of Stage 2's memory",
+    "the object step trapped",
 ];
 
 fn repo() -> PathBuf {
@@ -452,7 +455,16 @@ fn stage2_port_builder_matches_rust() {
                     Vec::new()
                 };
             let error = String::from_utf8_lossy(&error);
-            let first = error.lines().next().unwrap_or("").trim();
+            // A trapped object step leaves why in the scratch directory: a
+            // Rust panic in native-lib is not Stage 2 running out of memory,
+            // and a bare wasm trap (`unreachable`) is its heap running out.
+            let trapped = (outcome.object == OBJECT_TRAPPED)
+                .then(|| stage2::trap_message(&dir.join("scratch"), library))
+                .flatten();
+            let first = trapped
+                .as_deref()
+                .unwrap_or_else(|| error.lines().next().unwrap_or(""))
+                .trim();
             if !first.is_empty() {
                 refusals.push((library, first.to_string()));
             }
