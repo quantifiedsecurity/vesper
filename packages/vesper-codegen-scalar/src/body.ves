@@ -542,6 +542,10 @@ pub const INST_READ_FIELD_COPY: u64 = 36;
 // A struct field of a parameter or local assigned (#2811, #2895): the
 // value stored at the field's address, a struct's words copied.
 pub const INST_WRITE_FIELD: u64 = 37;
+// `INST_WRITE_FIELD`'s word saying whether the write first frees the
+// sequence handle the field held (`drop_replaced`).
+pub const WRITE_KEEP_OLD: u64 = 0;
+pub const WRITE_FREE_OLD: u64 = 1;
 // Numeric cast: source kind (0 for float), target kind, checked flag and
 // operand kind, followed by the raise descriptor when checked.
 pub const INST_RANGE_CAST: u64 = 132;
@@ -3191,8 +3195,16 @@ impl Gen {
         // slot is freed by the write itself (`seq_drop_overwrite`).
         let whole_slot = fields.len() == 0 && self.body_drop_bit(u64_at(in parts, 0)) != 0;
         let owned_ty = default_type(inout self.ctx.types, field_ty);
+        let mut drop_old = WRITE_KEEP_OLD;
         if !whole_slot && type_needs_drop(inout self.ctx, owned_ty) {
-            return false;
+            // A sequence field of an `inout` parameter always holds
+            // something to free (`replace_drops` counts a borrowed root as
+            // replaced), so the write frees its handle first. Other
+            // owners stay with the walk.
+            if !self.body_free_replaced(in h, u64_at(in parts, 0), fields.len(), owned_ty) {
+                return false;
+            }
+            drop_old = WRITE_FREE_OLD;
         }
         let val_ty = default_type(inout self.ctx.types, n32(u64_at(in h.vty, u64_at(in ops, 0))));
         let lane = self.body_lane(field_ty);
@@ -3222,9 +3234,31 @@ impl Gen {
         extra.push(store);
         extra.push(temp);
         extra.push(stated);
+        extra.push(drop_old);
         extra.push(offs.len());
         extra.extend(in offs.as_slice());
         true
+    }
+
+    // Whether a write to a field (`depth` fields below `root`) of type
+    // `owned_ty` that owns memory frees the old value with one handle free:
+    // the root is an `inout` parameter and the field a `ChunkSeq` whose
+    // elements own nothing.
+    fn body_free_replaced(inout self, in h: Header, root: u64, depth: u64, owned_ty: u32) -> bool {
+        if depth == 0 || !self.body_seq_type(owned_ty) {
+            return false;
+        }
+        let mut inout_param = false;
+        for j in 0..h.params.len() {
+            if u64_at(in h.params, j) == root && u64_at(in h.ppass, j) == PASS_INOUT {
+                inout_param = true;
+            }
+        }
+        if !inout_param {
+            return false;
+        }
+        let elem = default_type(inout self.ctx.types, self.ctx.types.arg(owned_ty, 0));
+        !type_needs_drop(inout self.ctx, elem)
     }
 
     fn body_write(
