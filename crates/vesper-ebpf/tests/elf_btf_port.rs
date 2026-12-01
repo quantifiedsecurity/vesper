@@ -1150,3 +1150,65 @@ fn btf_proto_and_datasec_abba() {
         ratios[EPOCHS - 1]
     );
 }
+
+#[test]
+fn btf_int_array_var_match_reference() {
+    use vesper_ebpf::btf::BtfBuilder;
+    let mut a = BtfBuilder::new();
+    let mut b = BtfBuilder::new();
+    for &(name, size, signed) in &[("u32", 4, false), ("i64", 8, true), ("u8", 1, false)] {
+        assert_eq!(
+            a.int(name, size, signed),
+            b.int_reference(name, size, signed)
+        );
+    }
+    for &(elem, index, len) in &[(1, 1, 0), (2, 1, 16), (3, 1, 1024)] {
+        assert_eq!(
+            a.array(elem, index, len),
+            b.array_reference(elem, index, len)
+        );
+    }
+    for &(name, ty, linkage) in &[("g_a", 1, 0), ("g_b", 2, 1), ("g_c", 4, 2)] {
+        assert_eq!(a.var(name, ty, linkage), b.var_reference(name, ty, linkage));
+    }
+    assert_eq!(a.finish(), b.finish());
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn btf_int_array_var_abba() {
+    use vesper_ebpf::btf::BtfBuilder;
+    const ITERS: usize = 2000;
+    const EPOCHS: usize = 15;
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        let mut b = BtfBuilder::new();
+        let u = b.int("u32", 4, false);
+        let arr = b.array(u, u, 16);
+        std::hint::black_box(b.var("g", arr, 1));
+    };
+    let rust = || {
+        let mut b = BtfBuilder::new();
+        let u = b.int_reference("u32", 4, false);
+        let arr = b.array_reference(u, u, 16);
+        std::hint::black_box(b.var_reference("g", arr, 1));
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "btf::int+array+var port/rust median {:.3}x [{:.3}, {:.3}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}

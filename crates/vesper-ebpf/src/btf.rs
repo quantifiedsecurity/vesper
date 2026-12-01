@@ -627,6 +627,22 @@ impl BtfBuilder {
     }
 
     pub fn int(&mut self, name: &str, size: u32, signed: bool) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let n = u64::from(self.str(name));
+            let encoded = crate::port_binding::btf_encode_int(n, u64::from(size), signed);
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.int_reference(name, size, signed)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn int_reference(&mut self, name: &str, size: u32, signed: bool) -> u32 {
         let n = self.str(name);
         let t = self.header(n, KIND_INT, 0, false, size);
         self.word((if signed { INT_SIGNED } else { 0 } << INT_ENCODING_SHIFT) | (size * u8::BITS));
@@ -638,6 +654,25 @@ impl BtfBuilder {
     }
 
     pub fn array(&mut self, elem: u32, index: u32, len: u32) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let encoded = crate::port_binding::btf_encode_array(
+                u64::from(elem),
+                u64::from(index),
+                u64::from(len),
+            );
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.array_reference(elem, index, len)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn array_reference(&mut self, elem: u32, index: u32, len: u32) -> u32 {
         let t = self.header(0, KIND_ARRAY, 0, false, 0);
         self.word(elem);
         self.word(index);
@@ -842,6 +877,22 @@ impl BtfBuilder {
     }
 
     pub fn var(&mut self, name: &str, ty: u32, linkage: u32) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let n = u64::from(self.str(name));
+            let encoded = crate::port_binding::btf_encode_var(n, u64::from(ty), u64::from(linkage));
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.var_reference(name, ty, linkage)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn var_reference(&mut self, name: &str, ty: u32, linkage: u32) -> u32 {
         let n = self.str(name);
         let t = self.header(n, KIND_VAR, 0, false, ty);
         self.word(linkage);
