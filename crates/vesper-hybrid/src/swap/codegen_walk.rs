@@ -94,8 +94,10 @@ const EXE_ENTRY: &str = "main";
 // The OS part of a Windows triple: Rust links COFF objects its own way
 // (`native::windows::object`).
 const WINDOWS_OS: &str = "windows";
-// The object's CLIF text is not kept.
-const EXE_KEEP_CLIF: u64 = 0;
+// Whether the request asks for the CLIF text of the object's functions
+// (`emit --emit clif`) or not (`build`, `emit --emit object`).
+const EXE_KEEP_CLIF: u64 = 1;
+const EXE_DROP_CLIF: u64 = 0;
 // Instructions carry their source locations (`CodegenOptions::default()`).
 const EXE_SOURCE_LOCATIONS: u64 = 1;
 // The request names one export: the entry.
@@ -105,6 +107,9 @@ const TASK_OPTIMIZE: u64 = 1;
 // The opt-out switch of the executable path, `=0` for Rust's object (the
 // baseline of scripts/ci/flip-gate/driver-native.json).
 const DRIVER_NATIVE_SWITCH: &str = "VESPER_HYBRID_DRIVER_NATIVE";
+// `emit --emit clif` answers from @vesper/native-lib only when this is
+// `1`, until its differential over the corpus has run green (#4557).
+const DRIVER_CLIF_SWITCH: &str = "VESPER_HYBRID_DRIVER_CLIF";
 
 /// The @vesper/native-lib executable request the Vesper driver builds the
 /// object of `vesper build` and `vesper emit --format object` from
@@ -124,8 +129,12 @@ pub(crate) fn driver_exe_request(
     target: Option<&str>,
     optimize: bool,
     target_features: bool,
+    keep_clif: bool,
 ) -> Option<Vec<u8>> {
     if env_off(DRIVER_NATIVE_SWITCH) || target_features || entry != EXE_ENTRY {
+        return None;
+    }
+    if keep_clif && std::env::var(DRIVER_CLIF_SWITCH).as_deref() != Ok("1") {
         return None;
     }
     let f = world.functions.get(entry)?;
@@ -160,7 +169,14 @@ pub(crate) fn driver_exe_request(
     bytes(&mut q, target.unwrap_or("").as_bytes());
     bytes(&mut q, flags.as_bytes());
     bytes(&mut q, EXE_MODULE_NAME.as_bytes());
-    word(&mut q, EXE_KEEP_CLIF);
+    word(
+        &mut q,
+        if keep_clif {
+            EXE_KEEP_CLIF
+        } else {
+            EXE_DROP_CLIF
+        },
+    );
     word(&mut q, EXE_SOURCE_LOCATIONS);
     word(&mut q, EXE_EXPORTS);
     bytes(&mut q, entry.as_bytes());

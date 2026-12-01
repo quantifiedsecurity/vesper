@@ -49,10 +49,10 @@ use @vesper/cranelift::{
     Builder, FuncId, Module, SigId, append_block_params_for_function_params, apply_edits,
     arch_aarch64, arch_x86_64, block_param, builder_finalize, builder_free, builder_new,
     create_block, declare_var, def_var, define_with_cold_helpers, function_words, invalid,
-    isa_triple_arch, module_clif, module_error_text, module_finish, module_free, module_keep_clif,
-    module_new, new_error_text, object_bytes, object_publish, outline_cold, seal_all_blocks,
-    switch_to_block, ty_i64, value_type, words_shapes, words_simd, create_stack_slot,
-    ins_stack_addr, module_pointer_type, ins_load
+    isa_triple_arch, module_error_text, module_finish, module_free, module_keep_clif, module_new,
+    new_error_text, object_bytes, object_publish, outline_cold, seal_all_blocks, switch_to_block,
+    ty_i64, value_type, words_shapes, words_simd, create_stack_slot, ins_stack_addr,
+    module_pointer_type, ins_load
 };
 use @vesper/codegen-scalar-emit::{HANDLED};
 use @vesper/codegen-seq-emit::{runtime_args};
@@ -83,6 +83,7 @@ use self::generic::{
     NO_INSTANCE_PLAN, home_entry, instance_plans, main_file
 };
 use self::views::{graph_views};
+use self::clif_log::{ClifLog, clif_log_definition, clif_log_new, clif_log_text, clif_mark};
 use @vesper/bounds-hoist::hoists::{HOIST_NONE};
 use @vesper/bounds-hoist::hoists::{view_tail_words};
 
@@ -252,7 +253,8 @@ fn define_one(
     in calls: CallWords,
     in runtime: Slice[u64],
     inout pending: ChunkSeq[Builder],
-    inout pending_at: ChunkSeq[u64]
+    inout pending_at: ChunkSeq[u64],
+    inout log: ClifLog
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let optimize = if d.optimize { SET } else { 0 };
@@ -472,12 +474,15 @@ fn define_one(
         return err;
     }
     let func = FuncId { id: wrapping_u32(id) };
+    let from = clif_mark(in m, in log);
     if !define_with_cold_helpers(inout m, func, sink b) {
         let message = module_error_text(in m);
         err.extend(in message.as_slice());
         if err.len() == 0 {
             err.extend(in DEFINE_FAILED.as_bytes());
         }
+    } else {
+        clif_log_definition(inout log, in m, from, in d, index);
     }
     err
 }
@@ -490,7 +495,8 @@ fn define_deferred(
     inout m: Module,
     index: u64,
     sink b: Builder,
-    in d: Declared
+    in d: Declared,
+    inout log: ClifLog
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut b = b;
@@ -506,12 +512,15 @@ fn define_deferred(
         }
     }
     let func = FuncId { id: wrapping_u32(at64(in d.ids, index)) };
+    let from = clif_mark(in m, in log);
     if !define_with_cold_helpers(inout m, func, sink b) {
         let message = module_error_text(in m);
         err.extend(in message.as_slice());
         if err.len() == 0 {
             err.extend(in DEFINE_FAILED.as_bytes());
         }
+    } else {
+        clif_log_definition(inout log, in m, from, in d, index);
     }
     err
 }
@@ -523,7 +532,8 @@ fn define_pending(
     inout m: Module,
     sink pending: ChunkSeq[Builder],
     in pending_at: ChunkSeq[u64],
-    in d: Declared
+    in d: Declared,
+    inout log: ClifLog
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     // Popped once into `order`, the builders come off it first to last.
     let mut rest = pending;
@@ -543,7 +553,7 @@ fn define_pending(
                 if err.len() != 0 {
                     builder_free(sink b);
                 } else {
-                    err = define_deferred(inout m, at64(in pending_at, k), sink b, in d);
+                    err = define_deferred(inout m, at64(in pending_at, k), sink b, in d, inout log);
                 }
                 k = wrapping_add(k, 1);
             }
@@ -977,6 +987,26 @@ pub fn executable_object_bytes(
     } else {
         Option::None
     }
+}
+
+// The CLIF text of an executable request that keeps it (`vesper emit --emit
+// clif`, #4557): `; <instance key>` and the function for each definition
+// (clif_log.ves), or None when the request is refused.
+pub fn executable_clif_text(
+    in req: Slice[u8],
+    split_sections: bool
+) -> Option[ChunkSeq[u8]] eff [Ffi[Cranelift]] {
+    let (ok, _object, clif) = object_of(
+        in req,
+        true,
+        true,
+        split_sections,
+        PHASE_ALL,
+        in NO_WALK.as_bytes(),
+        in NO_WALK.as_bytes(),
+        false
+    );
+    if ok { Option::Some(clif) } else { Option::None }
 }
 
 // The native host collects the finished object by ID instead of reading
@@ -1460,6 +1490,7 @@ fn object_of(
     }
     let declare_from = stage2_heap_mark();
     let mut d = declared_new();
+    d.keep_keys = keep;
     let declare_err = if executable {
         declare_executable(inout m, in req[calls_start..calls_end], in exports, inout d)
     } else {
@@ -1614,6 +1645,7 @@ fn define_walked(
     }
     let mut pending: ChunkSeq[Builder] = ChunkSeq::new[Builder]();
     let mut pending_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut log = clif_log_new(keep);
     // A library stops at its first refused definition. An executable
     // goes on through the rest, so its error also says how many the body
     // hook still refuses (the Rust-free vesper's meter, #2831).
@@ -1629,7 +1661,8 @@ fn define_walked(
             in callees,
             in runtime.as_slice(),
             inout pending,
-            inout pending_at
+            inout pending_at,
+            inout log
         );
         if err.len() != 0 {
             if !executable {
@@ -1653,7 +1686,7 @@ fn define_walked(
         first_err.extend(in REFUSED_TAIL.as_bytes());
         return failure(sink first_err);
     }
-    let err = define_pending(inout m, sink pending, in pending_at, in d);
+    let err = define_pending(inout m, sink pending, in pending_at, in d, inout log);
     if err.len() != 0 {
         module_free(sink m);
         return failure(sink err);
@@ -1672,11 +1705,7 @@ fn define_walked(
             return failure(sink err);
         }
     }
-    let clif = if keep {
-        module_clif(in m)
-    } else {
-        ChunkSeq::new[u8]()
-    };
+    let clif = clif_log_text(sink log);
     match module_finish(sink m) {
         Option::Some(product) => {
             if publish {

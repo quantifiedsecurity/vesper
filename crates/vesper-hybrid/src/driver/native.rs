@@ -176,9 +176,6 @@ impl Session {
                 !o.verifiers.is_empty()
                     || !vesper::native_verifiers::capability_verifiers(world).is_empty(),
             )),
-            // The CLIF text stays Rust's: @vesper/native-lib's has no
-            // `; <function>` headers.
-            NATIVE_EXE_REQUEST if clif => Ok(NATIVE_EXE_DECLINED),
             NATIVE_EXE_REQUEST => {
                 match crate::vesper_hybrid::driver_exe_request(
                     world,
@@ -186,6 +183,7 @@ impl Session {
                     o.target(),
                     o.optimize,
                     o.slot(TARGET_FEATURES).is_some_and(|f| !f.is_empty()),
+                    clif,
                 ) {
                     Some(request) => {
                         self.text = request;
@@ -219,7 +217,7 @@ impl Session {
                     None,
                     options,
                 );
-                if !clif && std::mem::take(&mut self.native_exe_pending) {
+                if std::mem::take(&mut self.native_exe_pending) {
                     crate::vesper_hybrid::DRIVER_NATIVE_FALLBACKS.fetch_add(1, Relaxed);
                 }
                 let (bytes, text) = result?;

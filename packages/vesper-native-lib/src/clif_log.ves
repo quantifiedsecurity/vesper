@@ -1,0 +1,119 @@
+// The CLIF text of an executable's definitions, as `vesper emit --emit clif`
+// prints it (`emit_clif_text` in src/native.rs, #4557): per function a
+// `; <instance key>` line, the function, and a blank line; each cold helper
+// the outliner split off follows with `; <instance key>::cold#<index>`.
+//
+// @vesper/cranelift keeps the text of what each definition defines
+// (`module_keep_clif`): the function, a blank line, and per helper its
+// `; outlined::cold#<index>` line (the shim does not know the parent's
+// key), the helper and a blank line. The log takes that text per
+// instance and puts the instance's key in front.
+use @vesper/cranelift::{Module, module_clif_from, module_clif_len};
+use super::declare::{Declared, NEWLINE};
+use super::at64;
+
+// The log: whether the request keeps the CLIF text, and the text so far.
+pub struct ClifLog {
+    keep: bool,
+    text: ChunkSeq[u8],
+}
+
+pub fn clif_log_new(keep: bool) -> ClifLog {
+    ClifLog { keep: keep, text: ChunkSeq::new[u8]() }
+}
+
+// The text, empty unless kept.
+pub fn clif_log_text(sink log: ClifLog) -> ChunkSeq[u8] {
+    let ClifLog { keep: _keep, text } = log;
+    text
+}
+
+// The header line of a function: `; ` and its key.
+const HEADER: Str = "; ";
+// What the shim writes in front of a cold helper's key, and what
+// `native.rs` writes: the key of the instance, then `::cold#`.
+const SHIM_COLD_HEADER: Str = "; outlined::cold#";
+// The length of `SHIM_COLD_HEADER`.
+const SHIM_COLD_HEADER_BYTES: u64 = 17;
+const COLD_HEADER_TAIL: Str = "::cold#";
+
+// Where the log's next definition starts in the module's text, or 0 when
+// the log keeps nothing.
+pub fn clif_mark(in m: Module, in log: ClifLog) -> u64 eff [Ffi[Cranelift]] {
+    if log.keep { module_clif_len(in m) } else { 0 }
+}
+
+// Whether `text` has `tag` at byte `at`.
+fn tag_at(in text: Slice[u8], at: u64, in tag: Str) -> bool {
+    let bytes = tag.as_bytes();
+    let end = wrapping_add(at, bytes.len());
+    if end > text.len() {
+        return false;
+    }
+    let mut k: u64 = 0;
+    loop {
+        if k >= bytes.len() {
+            break;
+        }
+        if text.try_get(wrapping_add(at, k)).unwrap_or(0) != bytes.try_get(k).unwrap_or(1) {
+            return false;
+        }
+        k = wrapping_add(k, 1);
+    }
+    true
+}
+
+// Where instance `index`'s key is in `d.keys`: its start and end (equal
+// for an instance the table does not cover).
+fn key_range(in d: Declared, index: u64) -> (u64, u64) {
+    let start = at64(in d.key_at, index);
+    let next = wrapping_add(index, 1);
+    let end = if next < d.key_at.len() {
+        at64(in d.key_at, next)
+    } else {
+        d.keys.len()
+    };
+    if start > end || end > d.keys.len() {
+        return (0, 0);
+    }
+    (start, end)
+}
+
+// The definition of instance `index` since `from` (`clif_mark`), added to
+// the log with its key.
+pub fn clif_log_definition(
+    inout log: ClifLog,
+    in m: Module,
+    from: u64,
+    in d: Declared,
+    index: u64
+) eff [Ffi[Cranelift]] {
+    if !log.keep {
+        return;
+    }
+    let added = module_clif_from(in m, from);
+    let text = added.as_slice();
+    let (key_start, key_end) = key_range(in d, index);
+    log.text.extend(in HEADER.as_bytes());
+    log.text.extend(in d.keys[key_start..key_end]);
+    log.text.push(NEWLINE);
+    let mut at: u64 = 0;
+    let mut line_start = true;
+    loop {
+        if at >= text.len() {
+            break;
+        }
+        if line_start && tag_at(in text, at, in SHIM_COLD_HEADER) {
+            log.text.extend(in HEADER.as_bytes());
+            log.text.extend(in d.keys[key_start..key_end]);
+            log.text.extend(in COLD_HEADER_TAIL.as_bytes());
+            at = wrapping_add(at, SHIM_COLD_HEADER_BYTES);
+            line_start = false;
+            continue;
+        }
+        let byte = text.try_get(at).unwrap_or(NEWLINE);
+        log.text.push(byte);
+        line_start = byte == NEWLINE;
+        at = wrapping_add(at, 1);
+    }
+}

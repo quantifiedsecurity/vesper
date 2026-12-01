@@ -173,8 +173,8 @@ pub unsafe extern "C" fn vcl_outline_cold(
     let n = with_function(b, crate::INVALID, |func, words| {
         words.key = None;
         let made = crate::clif_outline::apply_outline(m.get_mut(), OUTLINE_KEY, func, edits)?;
-        for (id, _, helper) in made {
-            helpers.push((crate::func_index(m, id), helper));
+        for (id, key, helper) in made {
+            helpers.push((crate::func_index(m, id), key, helper));
         }
         Ok(helpers.len() as u32)
     });
@@ -195,7 +195,7 @@ pub unsafe extern "C" fn vcl_take_cold_helper(b: *mut Builder) -> *mut Builder {
         return std::ptr::null_mut();
     };
     match b.cold.pop_front() {
-        Some((func, helper)) => Box::into_raw(Builder::finalized(helper, func)),
+        Some((func, _, helper)) => Box::into_raw(Builder::finalized(helper, func)),
         None => std::ptr::null_mut(),
     }
 }
@@ -229,11 +229,34 @@ pub unsafe extern "C" fn vcl_define_with_cold_helpers(
     if unsafe { crate::vcl_define_function(m, func, b) } != 0 {
         return 1;
     }
-    for (helper_func, helper) in cold {
+    // The kept CLIF text of `src/native.rs`'s `emit_clif_text`: a blank line
+    // ends each function, and each helper has a `; <key>` line of its own
+    // (the parent's header is the caller's, who knows its key).
+    // SAFETY: as above; a live module handle or null.
+    let keep = unsafe { m.as_ref() }.is_some_and(|m| m.keep_clif);
+    if keep {
+        // SAFETY: as above.
+        if let Some(m) = unsafe { m.as_mut() } {
+            m.clif.push('\n');
+        }
+    }
+    for (helper_func, key, helper) in cold {
         let helper = Box::into_raw(Builder::finalized(helper, helper_func));
+        if keep {
+            // SAFETY: as above.
+            if let Some(m) = unsafe { m.as_mut() } {
+                m.clif.push_str(&format!("; {key}\n"));
+            }
+        }
         // SAFETY: `helper` is a fresh owned handle.
         if unsafe { crate::vcl_define_function(m, helper_func, helper) } != 0 {
             return 1;
+        }
+        if keep {
+            // SAFETY: as above.
+            if let Some(m) = unsafe { m.as_mut() } {
+                m.clif.push('\n');
+            }
         }
     }
     0

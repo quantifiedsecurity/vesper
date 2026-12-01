@@ -728,6 +728,120 @@ fn native_driver_writes_the_published_object_and_reports_write_errors() {
     std::fs::remove_dir_all(scratch).unwrap();
 }
 
+/// The most corpus programs the CLIF differential may leave to Rust:
+/// `emit --emit clif` answers from @vesper/native-lib for the rest (#4557).
+const CLIF_MAX_RUST_FALLBACKS: u64 = 0;
+/// The fewest corpus programs whose CLIF the driver must answer.
+const CLIF_MIN_ANSWERED: u64 = 1;
+/// The stats line of the native driver after the three planner lines.
+const CLIF_STATS_PREFIX: &str = "vesper-hybrid: driver built ";
+const CLIF_STATS_OBJECTS: &str = " native objects with @vesper/native-lib";
+
+/// `vesper emit --emit clif` (#4557): the driver asks @vesper/native-lib
+/// for the text, which has Rust's `; <instance key>` header per function
+/// (and `; <key>::cold#<index>` per outlined helper). Over every corpus
+/// program with a `main` (every `VESPER_CLIF_STRIDE`th), with and without
+/// `--no-opt`, the text must equal the default compiler's byte for byte.
+/// Programs native-lib declines go back to Rust and are counted: the test
+/// asserts at least [`CLIF_MIN_ANSWERED`] answers.
+#[cfg(target_os = "linux")]
+#[test]
+fn native_driver_prints_the_clif_the_default_compiler_prints() {
+    let root = repository();
+    let default = default_compiler();
+    let hybrid = hybrid();
+    let stride: usize = std::env::var("VESPER_CLIF_STRIDE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1)
+        .max(1);
+    let mut files = vec![];
+    for dir in ["examples", "tests/fixtures"] {
+        ves_files(&root.join(dir), &mut files);
+    }
+    let files: Vec<PathBuf> = files
+        .into_iter()
+        .filter(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains("fn main")))
+        .step_by(stride)
+        .collect();
+    let mut answered = 0;
+    let mut fell_back = 0;
+    let mut failures = vec![];
+    for path in &files {
+        let relative = path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        for no_opt in [false, true] {
+            let mut args = vec!["emit", "--emit", "clif"];
+            if no_opt {
+                args.push("--no-opt");
+            }
+            args.push(&relative);
+            let reference = Command::new(&default)
+                .current_dir(&root)
+                .args(&args)
+                .output()
+                .unwrap();
+            let got = Command::new(&hybrid)
+                .current_dir(&root)
+                .env("VESPER_HYBRID_SWAPS", "all")
+                .env("VESPER_HYBRID_DRIVER_NATIVE", "1")
+                .env("VESPER_HYBRID_DRIVER_CLIF", "1")
+                .env("VESPER_HYBRID_STATS", "1")
+                .args(&args)
+                .output()
+                .unwrap();
+            let (built, stderr) = stat(&got.stderr, CLIF_STATS_PREFIX, CLIF_STATS_OBJECTS);
+            let fallbacks: u64 = String::from_utf8_lossy(&got.stderr)
+                .lines()
+                .filter(|l| l.starts_with(CLIF_STATS_PREFIX) && l.contains(CLIF_STATS_OBJECTS))
+                .filter_map(|l| l.split('(').nth(1)?.split(' ').next()?.parse().ok())
+                .next()
+                .unwrap_or(0);
+            answered += built;
+            fell_back += fallbacks;
+            let label = format!("{relative}{}", if no_opt { " --no-opt" } else { "" });
+            if got.status.code() != reference.status.code() || got.stdout != reference.stdout {
+                failures.push(format!(
+                    "{label}: {}",
+                    check_first_difference(&reference.stdout, &got.stdout)
+                ));
+            } else if stderr != reference.stderr {
+                failures.push(format!("{label}: stderr differs"));
+            }
+        }
+    }
+    eprintln!("clif: {answered} answered by native-lib, {fell_back} fell back to Rust");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(
+        answered >= CLIF_MIN_ANSWERED,
+        "native-lib answered {answered}"
+    );
+    assert!(
+        fell_back <= CLIF_MAX_RUST_FALLBACKS,
+        "{fell_back} fell back"
+    );
+}
+
+/// The first line where two texts differ, for a failure message.
+fn check_first_difference(want: &[u8], got: &[u8]) -> String {
+    let want = String::from_utf8_lossy(want);
+    let got = String::from_utf8_lossy(got);
+    for (n, (w, g)) in want.lines().zip(got.lines()).enumerate() {
+        if w != g {
+            return format!("line {}: want {w:?}, got {g:?}", n + 1);
+        }
+    }
+    format!(
+        "{} lines, want {}",
+        got.lines().count(),
+        want.lines().count()
+    )
+}
+
 /// Help, the version banner, no arguments and an unknown command: the
 /// driver's help path and the commands it hands back to the Rust CLI.
 #[test]

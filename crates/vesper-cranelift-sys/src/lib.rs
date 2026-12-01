@@ -358,8 +358,9 @@ pub struct Builder {
     /// The last `vcl_function_words` encoding, read in pieces by offset.
     words: seam::Words,
     /// Cold helpers `vcl_outline_cold` split off this function, with their
-    /// module function indices, in declaration order.
-    cold: std::collections::VecDeque<(u32, Function)>,
+    /// module function indices and the outliner's keys for them
+    /// (`outlined::cold#<index>`), in declaration order.
+    cold: std::collections::VecDeque<(u32, String, Function)>,
     /// For a helper from `vcl_take_cold_helper`: its module function index.
     cold_func: Option<u32>,
     /// The calls so far, while [`trace::start`] is in effect.
