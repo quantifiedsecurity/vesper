@@ -1,0 +1,521 @@
+// Exact verification of proof-only modules with nominal nullary copy enums.
+// Constructor tags outside each declared type's domain are never admitted.
+use self::boolean_contract::{
+    Parser, Report, Postcondition, advance, erase_span, kind, spells, take, take_word, token_spells,
+    unlocated
+};
+use self::{MAX_BOOLEAN_PARAMETERS, check_boolean_lemma_with_receipts};
+use @vesper/check-lower-input::ir_check_from_source;
+use @vesper/coma::contract::{INVALID, VERIFIED};
+use @vesper/coma::receipt_stream::Receipts;
+use @vesper/front::kinds::{
+    k_and, k_bang, k_colon, k_colon_colon, k_comma, k_eof, k_eq_eq, k_fat_arrow, k_fn, k_l_brace,
+    k_l_paren, k_lower, k_match, k_ne, k_or, k_r_brace, k_r_paren, k_upper
+};
+use @vesper/front::lex::{token_sym, trivia_kind};
+use @vesper/front::util::{shl, w32};
+
+const ENUM_MARKER: Str = "enum";
+const COPY_MODE: Str = "copy";
+const PUBLIC: Str = "pub";
+const PROOF: Str = "proof";
+const MAX_DECLARATIONS: u64 = 16;
+const MAX_VARIANTS: u64 = 8;
+const MAX_PARAMETERS: u64 = 16;
+const MAX_DEPTH: u64 = 32;
+const DISJUNCTION: u64 = 1;
+const CONJUNCTION: u64 = 2;
+const IR_RESPONSE_WORDS: u64 = 2;
+const IR_PRODUCED: u64 = 1;
+const IR_DIAGNOSTIC_COUNT: u64 = 1;
+
+struct Declaration {
+    name: u32,
+    tags: ChunkSeq[u32],
+    width: u64
+}
+
+copy struct Binding {
+    name: u32,
+    nominal_type: u64,
+    offset: u64
+}
+
+copy struct Term {
+    nominal_type: u64,
+    index: u64,
+    variable: bool
+}
+
+struct Environment {
+    bindings: ChunkSeq[Binding],
+    bits: u64,
+    rows: u64,
+    domain: u64
+}
+
+fn next(in p: Parser, pos: u64) -> u64 {
+    let mut i = wrapping_add(pos, 1);
+    while trivia_kind(p.tokens.kind.try_get(i).unwrap_or(k_eof())) {
+        i = wrapping_add(i, 1);
+    }
+    i
+}
+
+fn starts_decl(in p: Parser, in src: Slice[u8]) -> bool {
+    let mode = if spells(in p, in src, in PUBLIC) {
+        next(in p, p.pos)
+    } else {
+        p.pos
+    };
+    token_spells(in p.tokens, mode, in src, in COPY_MODE)
+        && token_spells(in p.tokens, next(in p, mode), in src, in ENUM_MARKER)
+}
+
+pub fn detected(in p: Parser, in src: Slice[u8]) -> bool {
+    if !starts_decl(in p, in src) {
+        return false;
+    }
+    for i in p.pos..p.tokens.kind.len() {
+        if token_spells(in p.tokens, i, in src, in "@")
+            && token_spells(in p.tokens, next(in p, i), in src, in PROOF)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn symbol(inout p: Parser, expected: u8) -> Option[u32] {
+    if kind(in p) != expected {
+        return Option::None;
+    }
+    let value = token_sym(in p.tokens, p.pos);
+    advance(inout p);
+    Option::Some(value)
+}
+
+fn nominal(in declarations: ChunkSeq[Declaration], name: u32) -> Option[u64] {
+    for i in 0..declarations.len() {
+        match declarations.try_get(i) {
+            Option::Some(decl) => if decl.name == name {
+                return Option::Some(i);
+            },
+            Option::None => return Option::None,
+        }
+    }
+    Option::None
+}
+
+fn tag(in declaration: Declaration, name: u32) -> Option[u64] {
+    for i in 0..declaration.tags.len() {
+        if declaration.tags.try_get(i) == Option::Some(name) {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+fn mask(width: u64) -> u64 {
+    wrapping_sub(shl(1, wrapping_u32(width)), 1)
+}
+
+fn read_decl(
+    inout p: Parser,
+    in src: Slice[u8],
+    in declarations: ChunkSeq[Declaration]
+) -> Option[Declaration] {
+    let public = take_word(inout p, in src, in PUBLIC);
+    if !take_word(inout p, in src, in COPY_MODE) || !take_word(inout p, in src, in ENUM_MARKER) {
+        return Option::None;
+    }
+    let name = symbol(inout p, k_upper())?;
+    if nominal(in declarations, name) != Option::None || !take(inout p, k_l_brace()) {
+        return Option::None;
+    }
+    let mut value = Declaration { name: name, tags: ChunkSeq::new[u32](), width: 0 };
+    while kind(in p) != k_r_brace() {
+        let constructor = symbol(inout p, k_upper())?;
+        if value.tags.len() >= MAX_VARIANTS || tag(in value, constructor) != Option::None {
+            return Option::None;
+        }
+        value.tags.push(constructor);
+        if !take(inout p, k_comma()) {
+            break;
+        }
+    }
+    if value.tags.len() == 0 || !take(inout p, k_r_brace()) {
+        return Option::None;
+    }
+    while shl(1, wrapping_u32(value.width)) < value.tags.len() {
+        value.width = wrapping_add(value.width, 1);
+    }
+    Option::Some(value)
+}
+
+fn binding(in env: Environment, name: u32) -> Option[Binding] {
+    for b in env.bindings {
+        if b.name == name {
+            return Option::Some(b);
+        }
+    }
+    Option::None
+}
+
+fn row_value(assignment: u64, offset: u64, width: u64) -> u64 {
+    wrapping_shr_u64(assignment, wrapping_u32(offset)) & mask(width)
+}
+
+fn admissible(
+    in env: Environment,
+    in declarations: ChunkSeq[Declaration],
+    assignment: u64
+) -> bool {
+    for b in env.bindings {
+        match declarations.try_get(b.nominal_type) {
+            Option::Some(layout) =>
+                if row_value(assignment, b.offset, layout.width) >= layout.tags.len()
+            {
+                return false;
+            },
+            Option::None => return false,
+        }
+    }
+    true
+}
+
+fn formals(
+    inout p: Parser,
+    in src: Slice[u8],
+    in declarations: ChunkSeq[Declaration]
+) -> Option[Environment] {
+    if !take(inout p, k_l_paren()) {
+        return Option::None;
+    }
+    let mut env = Environment { bindings: ChunkSeq::new[Binding](), bits: 0, rows: 0, domain: 0 };
+    while kind(in p) != k_r_paren() {
+        if env.bindings.len() >= MAX_PARAMETERS {
+            return Option::None;
+        }
+        let borrowed = take_word(inout p, in src, in "in");
+        let name = symbol(inout p, k_lower())?;
+        if binding(in env, name) != Option::None || !take(inout p, k_colon()) {
+            return Option::None;
+        }
+        let type_name = symbol(inout p, k_upper())?;
+        let nominal_type = nominal(in declarations, type_name)?;
+        let layout = declarations.try_get(nominal_type)?;
+        env.bindings.push(Binding { name: name, nominal_type: nominal_type, offset: env.bits });
+        env.bits = wrapping_add(env.bits, layout.width);
+        if env.bits > MAX_BOOLEAN_PARAMETERS {
+            return Option::None;
+        }
+        if !take(inout p, k_comma()) {
+            break;
+        }
+    }
+    if !take(inout p, k_r_paren()) {
+        return Option::None;
+    }
+    env.rows = shl(1, wrapping_u32(env.bits));
+    for row in 0..env.rows {
+        if admissible(in env, in declarations, row) {
+            env.domain = env.domain | shl(1, wrapping_u32(row));
+        }
+    }
+    Option::Some(env)
+}
+
+fn constructor(inout p: Parser, in declarations: ChunkSeq[Declaration]) -> Option[Term] {
+    let name = symbol(inout p, k_upper())?;
+    let nominal_type = nominal(in declarations, name)?;
+    if !take(inout p, k_colon_colon()) {
+        return Option::None;
+    }
+    let constructor = symbol(inout p, k_upper())?;
+    let layout = declarations.try_get(nominal_type)?;
+    let index = tag(in layout, constructor)?;
+    Option::Some(Term { nominal_type: nominal_type, index: index, variable: false })
+}
+
+fn term(
+    inout p: Parser,
+    in env: Environment,
+    in declarations: ChunkSeq[Declaration]
+) -> Option[Term] {
+    if kind(in p) == k_upper() {
+        return constructor(inout p, in declarations);
+    }
+    let name = symbol(inout p, k_lower())?;
+    let b = binding(in env, name)?;
+    Option::Some(Term { nominal_type: b.nominal_type, index: b.offset, variable: true })
+}
+
+fn term_value(t: Term, row: u64, width: u64) -> u64 {
+    if t.variable {
+        row_value(row, t.index, width)
+    } else {
+        t.index
+    }
+}
+
+fn equality(
+    in env: Environment,
+    in declarations: ChunkSeq[Declaration],
+    left: Term,
+    right: Term
+) -> Option[u64] {
+    if left.nominal_type != right.nominal_type {
+        return Option::None;
+    }
+    let layout = declarations.try_get(left.nominal_type)?;
+    let mut result = 0u64;
+    for row in 0..env.rows {
+        if term_value(left, row, layout.width) == term_value(right, row, layout.width) {
+            result = result | shl(1, wrapping_u32(row));
+        }
+    }
+    Option::Some(result & env.domain)
+}
+
+fn matched(
+    inout p: Parser,
+    in src: Slice[u8],
+    in env: Environment,
+    in declarations: ChunkSeq[Declaration],
+    depth: u64
+) -> Option[u64] {
+    let subject = term(inout p, in env, in declarations)?;
+    let layout = declarations.try_get(subject.nominal_type)?;
+    if !take(inout p, k_l_brace()) {
+        return Option::None;
+    }
+    let mut seen = 0u64;
+    let mut result = 0u64;
+    for i in 0..layout.tags.len() {
+        let arm = constructor(inout p, in declarations)?;
+        let bit = shl(1, wrapping_u32(arm.index));
+        if bit & seen != 0 || !take(inout p, k_fat_arrow()) {
+            return Option::None;
+        }
+        let guard = equality(in env, in declarations, subject, arm)?;
+        let fact = formula(inout p, in src, in env, in declarations, DISJUNCTION, depth)?;
+        result = result | (guard & fact);
+        seen = seen | bit;
+        let comma = take(inout p, k_comma());
+        if !comma && wrapping_add(i, 1) != layout.tags.len() {
+            return Option::None;
+        }
+    }
+    if !take(inout p, k_r_brace()) {
+        return Option::None;
+    }
+    Option::Some(result)
+}
+
+fn atom(
+    inout p: Parser,
+    in src: Slice[u8],
+    in env: Environment,
+    in declarations: ChunkSeq[Declaration],
+    depth: u64
+) -> Option[u64] {
+    if depth >= MAX_DEPTH {
+        return Option::None;
+    }
+    let nested = wrapping_add(depth, 1);
+    let negated = take(inout p, k_bang());
+    if take(inout p, k_l_paren()) {
+        let value = formula(inout p, in src, in env, in declarations, DISJUNCTION, nested)?;
+        if !take(inout p, k_r_paren()) {
+            return Option::None;
+        }
+        return Option::Some(if negated { env.domain ^ value } else { value });
+    }
+    if negated {
+        return Option::None;
+    }
+    if take(inout p, k_match()) {
+        return matched(inout p, in src, in env, in declarations, nested);
+    }
+    if take_word(inout p, in src, in "true") {
+        return Option::Some(env.domain);
+    }
+    if take_word(inout p, in src, in "false") {
+        return Option::Some(0);
+    }
+    let left = term(inout p, in env, in declarations)?;
+    let equal = take(inout p, k_eq_eq());
+    if !equal && !take(inout p, k_ne()) {
+        return Option::None;
+    }
+    let right = term(inout p, in env, in declarations)?;
+    let value = equality(in env, in declarations, left, right)?;
+    Option::Some(if equal { value } else { env.domain ^ value })
+}
+
+fn formula(
+    inout p: Parser,
+    in src: Slice[u8],
+    in env: Environment,
+    in declarations: ChunkSeq[Declaration],
+    minimum: u64,
+    depth: u64
+) -> Option[u64] {
+    let mut value = atom(inout p, in src, in env, in declarations, depth)?;
+    loop {
+        let k = kind(in p);
+        let rank = if k == k_and() {
+            CONJUNCTION
+        } else if k == k_or() {
+            DISJUNCTION
+        } else {
+            0
+        };
+        if rank < minimum {
+            return Option::Some(value);
+        }
+        advance(inout p);
+        let right = formula(
+            inout p,
+            in src,
+            in env,
+            in declarations,
+            wrapping_add(rank, 1),
+            wrapping_add(depth, 1)
+        )?;
+        value = if rank == CONJUNCTION {
+            value & right
+        } else {
+            value | right
+        };
+    }
+}
+
+fn proof(
+    inout p: Parser,
+    in src: Slice[u8],
+    in declarations: ChunkSeq[Declaration],
+    budget: u64,
+    inout receipts: Receipts
+) -> Report {
+    let invalid = unlocated(INVALID);
+    let name = match symbol(inout p, k_lower()) {
+        Option::Some(v) => v,
+        Option::None => return invalid,
+    };
+    for previous in p.declared {
+        if previous == name {
+            return invalid;
+        }
+    }
+    p.declared.push(name);
+    let env = match formals(inout p, in src, in declarations) {
+        Option::Some(v) => v,
+        Option::None => return invalid,
+    };
+    if take_word(inout p, in src, in "->") && !take_word(inout p, in src, in "Unit") {
+        return invalid;
+    }
+    let mut required = env.domain;
+    let mut goals = ChunkSeq::new[Postcondition]();
+    loop {
+        let start = w32(in p.tokens.start, p.pos);
+        let post = take_word(inout p, in src, in "ensures");
+        if !post && !take_word(inout p, in src, in "requires") {
+            break;
+        }
+        let table = match formula(inout p, in src, in env, in declarations, DISJUNCTION, 0) {
+            Option::Some(v) => v,
+            Option::None => return invalid,
+        };
+        if post {
+            goals.push(Postcondition { table: table, start: start, end: p.last_end });
+        } else {
+            required = required & table;
+        }
+    }
+    if goals.len() == 0 || !take(inout p, k_l_brace()) || !take(inout p, k_r_brace()) {
+        return invalid;
+    }
+    for goal in goals {
+        let status = check_boolean_lemma_with_receipts(
+            env.bits,
+            required,
+            goal.table,
+            budget,
+            inout receipts
+        );
+        if status != VERIFIED {
+            return Report { status: status, start: goal.start, end: goal.end };
+        }
+    }
+    unlocated(VERIFIED)
+}
+
+fn declarations_typed(in source: Slice[u8]) -> bool {
+    let text = match String::from_utf8(in source) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let words = ir_check_from_source(in text.as_str());
+    words.len() == IR_RESPONSE_WORDS
+        && words.try_get(0) == Option::Some(IR_PRODUCED)
+        && words.try_get(IR_DIAGNOSTIC_COUNT) == Option::Some(0)
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in selected: Str,
+    all: bool,
+    budget: u64,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    inout receipts: Receipts
+) -> Report {
+    let invalid = unlocated(INVALID);
+    let mut declarations = ChunkSeq::new[Declaration]();
+    while starts_decl(in p, in src) {
+        if declarations.len() >= MAX_DECLARATIONS {
+            return invalid;
+        }
+        match read_decl(inout p, in src, in declarations) {
+            Option::Some(v) => declarations.push(sink v),
+            Option::None => return invalid,
+        }
+    }
+    if declarations.len() == 0 || !declarations_typed(in src[..p.last_end]) {
+        return invalid;
+    }
+    let mut erased = ChunkSeq::new[u8]();
+    if emit {
+        erased.extend(in src);
+    }
+    let mut found = false;
+    while kind(in p) != k_eof() {
+        let start = w32(in p.tokens.start, p.pos);
+        if !take_word(inout p, in src, in "@") || !take_word(inout p, in src, in PROOF) {
+            return invalid;
+        }
+        let public = take_word(inout p, in src, in PUBLIC);
+        if !take(inout p, k_fn()) {
+            return invalid;
+        }
+        found = found || all || spells(in p, in src, in selected);
+        let result = proof(inout p, in src, in declarations, budget, inout receipts);
+        if result.status != VERIFIED {
+            return result;
+        }
+        if emit {
+            erase_span(inout erased, start, p.last_end);
+        }
+    }
+    if !found {
+        return invalid;
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    unlocated(VERIFIED)
+}
