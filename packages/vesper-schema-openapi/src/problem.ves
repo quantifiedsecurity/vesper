@@ -1,0 +1,187 @@
+use @vesper/serde::{Doc, Kind, doc_new, string_equals};
+use @vesper/serde::index::{tok};
+use @vesper-codegen/schema-json::{JsonBudget, parsed, parser_limits};
+
+const ROOT: u64 = 0;
+const FIRST_MEMBER: u64 = ROOT + 1;
+const TYPE: Str = "type";
+const OBJECT: Str = "object";
+const PROPERTIES: Str = "properties";
+const REQUIRED: Str = "required";
+const STATUS: Str = "status";
+const TITLE: Str = "title";
+const DETAIL: Str = "detail";
+const INSTANCE: Str = "instance";
+const INTEGER: Str = "integer";
+const NUMBER: Str = "number";
+const STRING: Str = "string";
+
+fn text_is(in doc: Doc, in source: Slice[u8], index: u64, in expected: Str) -> bool {
+    let text = tok(in doc.tokens, index);
+    text.kind == Kind::String
+        && text.decoded_len == expected.len()
+        && string_equals(
+            in source[wrapping_add(text.start, 1)..wrapping_sub(text.end, 1)],
+            in expected.as_bytes()
+        )
+}
+
+fn member(in doc: Doc, in source: Slice[u8], key: u64, object: u64) -> bool {
+    let value = tok(in doc.tokens, object);
+    let type_key = wrapping_add(object, 1);
+    let type_value = wrapping_add(type_key, 1);
+    if value.kind != Kind::Object
+        || type_value >= value.next
+        || tok(in doc.tokens, type_value).next != value.next
+        || !text_is(in doc, in source, type_key, in TYPE)
+    {
+        return false;
+    }
+    if text_is(in doc, in source, key, in STATUS) {
+        return text_is(in doc, in source, type_value, in INTEGER)
+            || text_is(in doc, in source, type_value, in NUMBER);
+    }
+    (text_is(in doc, in source, key, in TYPE)
+        || text_is(in doc, in source, key, in TITLE)
+        || text_is(in doc, in source, key, in DETAIL)
+        || text_is(in doc, in source, key, in INSTANCE))
+        && text_is(in doc, in source, type_value, in STRING)
+}
+
+fn properties(in doc: Doc, in source: Slice[u8], index: u64) -> bool {
+    let object = tok(in doc.tokens, index);
+    if object.kind != Kind::Object {
+        return false;
+    }
+    let mut key = wrapping_add(index, 1);
+    while key < object.next {
+        let value = wrapping_add(key, 1);
+        if !member(in doc, in source, key, value) {
+            return false;
+        }
+        key = tok(in doc.tokens, value).next;
+    }
+    true
+}
+
+test {
+    use @vesper/serde::Error;
+    use @vesper/serde::json::{JsonWrite, Value, json};
+
+    fn admits(in schema: Value) -> bool eff [Fail[Error]] {
+        let mut bytes = ChunkSeq::new[u8]();
+        schema.write_json(inout bytes);
+        let budget = JsonBudget {
+            max_input_bytes: 4096,
+            max_depth: 32,
+            max_tokens: 256,
+            max_string_bytes: 256,
+            max_total_string_bytes: 1024,
+            max_work: 16384,
+            max_index_bytes: 16384
+        };
+        admits_standard_problem(in bytes.as_slice(), budget)
+    }
+
+    fn test_admits_only_unrestricted_standard_members() -> bool {
+        handle Fail[Error] in {
+            let standard = json {
+                "type": "object",
+                "properties": {
+                    "status": {
+                        "type": "integer"
+                    },
+                    "type": {
+                        "type": "string"
+                    },
+                    "title": {
+                        "type": "string"
+                    },
+                    "detail": {
+                        "type": "string"
+                    },
+                    "instance": {
+                        "type": "string"
+                    }
+                },
+                "required": ["status"]
+            };
+            let required_title = json {
+                "required": ["title"]
+            };
+            let constrained = json {
+                "properties": {
+                    "detail": {
+                        "type": "string",
+                        "maxLength": 2
+                    }
+                }
+            };
+            let custom = json {
+                "properties": {
+                    "retryable": {
+                        "type": "boolean"
+                    }
+                }
+            };
+            let incompatible = json {
+                "properties": {
+                    "status": {
+                        "type": "string"
+                    }
+                }
+            };
+            let unrestricted = json {};
+            admits(in standard)
+                && admits(in unrestricted)
+                && !admits(in required_title)
+                && !admits(in constrained)
+                && !admits(in custom)
+                && !admits(in incompatible)
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+}
+
+fn required(in doc: Doc, in source: Slice[u8], index: u64) -> bool {
+    let list = tok(in doc.tokens, index);
+    if list.kind != Kind::Array {
+        return false;
+    }
+    let first = wrapping_add(index, 1);
+    first == list.next
+        || (wrapping_add(first, 1) == list.next && text_is(in doc, in source, first, in STATUS))
+}
+
+// Prove that every standard problem the encoder can produce satisfies the
+// declared schema. Additional schema keywords need their own validation.
+pub fn admits_standard_problem(in source: Slice[u8], budget: JsonBudget) -> bool {
+    let mut doc = doc_new();
+    if !parsed(inout doc, in source, parser_limits(budget)) {
+        return false;
+    }
+    let root = tok(in doc.tokens, ROOT);
+    if root.kind != Kind::Object {
+        return false;
+    }
+    let mut key = FIRST_MEMBER;
+    while key < root.next {
+        let value = wrapping_add(key, 1);
+        let permitted = if text_is(in doc, in source, key, in TYPE) {
+            text_is(in doc, in source, value, in OBJECT)
+        } else if text_is(in doc, in source, key, in PROPERTIES) {
+            properties(in doc, in source, value)
+        } else if text_is(in doc, in source, key, in REQUIRED) {
+            required(in doc, in source, value)
+        } else {
+            false
+        };
+        if !permitted {
+            return false;
+        }
+        key = tok(in doc.tokens, value).next;
+    }
+    true
+}

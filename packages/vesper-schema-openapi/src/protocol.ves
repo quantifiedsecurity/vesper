@@ -16,6 +16,8 @@ const LF: u8 = 10;
 const IMPORT_LINE: Str = "use ";
 const RANGE_IMPORT: Str = "use @vesper-codegen/schema-json::{SourceRange};";
 const RECORD_IMPORT: Str = "use @vesper-codegen/schema-json::{JsonBudget, SourceRange};";
+const BAD_REQUEST: u64 = 400;
+const DISPATCH_ARGS: Str = "Route](in handler: T, in data: Slice[u8], in values: Slice[ParameterValue], in content_type: Str, in body: Slice[u8], supplied: bool, budget: JsonBudget, max_parameter_bytes: u64, max_parameter_values: u64";
 
 fn push(inout output: ChunkSeq[u8], in literal: Str) {
     output.extend(in literal.as_bytes());
@@ -160,9 +162,13 @@ fn responder_declaration(
     for reply in selected.responses.as_slice() {
         push(inout output, in "    ");
         variant(inout output, in name, reply.status);
-        if reply.payload != Option::None {
-            let type_name = response_name(in name, reply.status);
-            named(inout output, in "(Schema", in type_name.as_slice(), in ")");
+        if let Option::Some(body) = reply.payload {
+            if body.standard_problem {
+                push(inout output, in "(ProblemDetails)");
+            } else {
+                let type_name = response_name(in name, reply.status);
+                named(inout output, in "(Schema", in type_name.as_slice(), in ")");
+            }
         }
         push(inout output, in ",\n");
     }
@@ -180,9 +186,13 @@ fn responder_declaration(
         push(inout output, in "    pub fn status_");
         write_u64(inout output, reply.status);
         push(inout output, in "(sink self");
-        if reply.payload != Option::None {
-            let type_name = response_name(in name, reply.status);
-            named(inout output, in ", sink body: Schema", in type_name.as_slice(), in "");
+        if let Option::Some(body) = reply.payload {
+            if body.standard_problem {
+                push(inout output, in ", sink body: ProblemDetails");
+            } else {
+                let type_name = response_name(in name, reply.status);
+                named(inout output, in ", sink body: Schema", in type_name.as_slice(), in "");
+            }
         }
         named(inout output, in ") -> OpenApi", in name, in "Reply {\n");
         named(
@@ -251,13 +261,8 @@ fn route_dispatch(
 ) -> Option[()] {
     let operation_id = decoded_name(in input, selected.operation.operation_id)?;
     named(inout output, in "\npub fn openapi_", in name, in "_dispatch[T: OpenApi");
-    named(
-        inout output,
-        in "",
-        in name,
-        in "Route](in handler: T, in data: Slice[u8], in values: Slice[ParameterValue], in content_type: Str, in body: Slice[u8], supplied: bool, budget: JsonBudget, max_parameter_bytes: u64, max_parameter_values: u64) -> Option[OpenApi"
-    );
-    named(inout output, in "", in name, in "Reply] {\n");
+    named(inout output, in "", in name, in DISPATCH_ARGS);
+    named(inout output, in ") -> Option[OpenApi", in name, in "Reply] {\n");
     named(
         inout output,
         in "    let params = parameters_",
@@ -308,17 +313,19 @@ fn write_http_reply(
     variant(inout output, in name, reply.status);
     match reply.payload {
         Option::Some(payload) => {
-            let type_name = response_name(in name, reply.status);
-            named(
-                inout output,
-                in "(body) => {\n            let encoded = encode_",
-                in type_name.as_slice(),
-                in "(in body, budget, "
-            );
-            write_u64(inout output, limits.fields);
-            push(inout output, in ", ");
-            write_u64(inout output, limits.output_bytes);
-            push(inout output, in ", max_body_bytes)?;\n            ");
+            push(inout output, in "(body) => {\n            let encoded = ");
+            if payload.standard_problem {
+                push(inout output, in "encode_problem(");
+                write_u64(inout output, reply.status);
+                push(inout output, in ", in body, max_body_bytes)?;\n            ");
+            } else {
+                let type_name = response_name(in name, reply.status);
+                named(inout output, in "encode_", in type_name.as_slice(), in "(in body, budget, ");
+                write_u64(inout output, limits.fields);
+                push(inout output, in ", ");
+                write_u64(inout output, limits.output_bytes);
+                push(inout output, in ", max_body_bytes)?;\n            ");
+            }
             prepared_reply(
                 inout output,
                 in name,
@@ -377,6 +384,52 @@ fn http_adapter(
     push(inout output, in "    }\n}\n");
 }
 
+fn http_dispatch(inout output: ChunkSeq[u8], in name: Slice[u8], in replies: Slice[OpenApiReply]) {
+    for reply in replies {
+        if reply.status == BAD_REQUEST {
+            if let Option::Some(payload) = reply.payload {
+                if payload.standard_problem {
+                    write_bad_request_dispatch(inout output, in name);
+                }
+            }
+            return;
+        }
+    }
+}
+
+fn write_bad_request_dispatch(inout output: ChunkSeq[u8], in name: Slice[u8]) {
+    push(
+        inout output,
+        in "\n/// Dispatch a validated request or prepare the declared Bad Request problem.\n"
+    );
+    named(inout output, in "pub fn openapi_", in name, in "_dispatch_http[T: OpenApi");
+    named(inout output, in "", in name, in DISPATCH_ARGS);
+    named(
+        inout output,
+        in ", max_body_bytes: u64) -> Option[OpenApi",
+        in name,
+        in "PreparedReply] {\n"
+    );
+    named(inout output, in "    let reply = match openapi_", in name, in "_dispatch(\n");
+    push(
+        inout output,
+        in "        in handler, in data, in values, in content_type, in body, supplied, budget,\n        max_parameter_bytes, max_parameter_values\n    ) {\n        Option::Some(reply) => reply,\n        Option::None => {\n"
+    );
+    named(inout output, in "            let pending = openapi_", in name, in "_pending();\n");
+    push(inout output, in "            (sink pending).status_");
+    write_u64(inout output, BAD_REQUEST);
+    push(
+        inout output,
+        in "(sink ProblemDetails {\n                type_uri: Option::None,\n                title: Option::Some(\"Bad Request\"),\n                detail: Option::None,\n                instance: Option::None\n            })\n        },\n    };\n"
+    );
+    named(
+        inout output,
+        in "    openapi_",
+        in name,
+        in "_http(in reply, budget, max_body_bytes)\n}\n"
+    );
+}
+
 // Emit a route and responder for one selected operation. Its dispatcher
 // checks decoded transport parameters and any JSON body before issuing the
 // responder. The transport uses the prepared status, media type, and encoded
@@ -406,6 +459,17 @@ pub fn emit_operation(
     let mut imports = ChunkSeq::new[ChunkSeq[u8]]();
     push(inout output, in RECORD_IMPORT);
     push(inout output, in "\nuse @vesper-codegen/schema-json::openapi::{HttpMethod};\n");
+    for reply in selected.responses.as_slice() {
+        if let Option::Some(payload) = reply.payload {
+            if payload.standard_problem {
+                push(
+                    inout output,
+                    in "use @vesper-codegen/schema-json::openapi_problem::{ProblemDetails, encode_problem};\n"
+                );
+                break;
+            }
+        }
+    }
     if !append_section(inout output, inout imports, in params.as_slice(), limits.output_bytes) {
         return Option::None;
     }
@@ -429,6 +493,9 @@ pub fn emit_operation(
     }
     for reply in selected.responses.as_slice() {
         if let Option::Some(response) = reply.payload {
+            if response.standard_problem {
+                continue;
+            }
             let type_name = response_name(in name, reply.status);
             let codec = record_codec(
                 in input,
@@ -451,9 +518,41 @@ pub fn emit_operation(
     responder_declaration(inout output, in name, in selected);
     route_dispatch(inout output, in input, in name, in selected, limits)?;
     http_adapter(inout output, in name, in selected, limits);
+    http_dispatch(inout output, in name, in selected.responses.as_slice());
     if output.len() > limits.output_bytes {
         Option::None
     } else {
         Option::Some(output)
+    }
+}
+
+test {
+    use self::operation::{OpenApiMedia, OpenApiPayload};
+
+    fn test_automatic_bad_request_requires_declared_standard_problem() -> bool {
+        let mut responses = ChunkSeq::new[OpenApiReply]();
+        let standard = OpenApiPayload {
+            media: OpenApiMedia::OpenApiProblemJson,
+            schema: SourceRange { start: 0, end: 0 },
+            required: false,
+            standard_problem: true
+        };
+        let mut custom = standard;
+        custom.standard_problem = false;
+        responses.push(OpenApiReply { status: 409, payload: Option::Some(standard) });
+        let mut output = ChunkSeq::new[u8]();
+        http_dispatch(inout output, in "Store".as_bytes(), in responses.as_slice());
+        if output.len() != 0 {
+            return false;
+        }
+        responses.push(OpenApiReply { status: BAD_REQUEST, payload: Option::Some(custom) });
+        http_dispatch(inout output, in "Store".as_bytes(), in responses.as_slice());
+        if output.len() != 0 {
+            return false;
+        }
+        responses.truncate(1);
+        responses.push(OpenApiReply { status: BAD_REQUEST, payload: Option::Some(standard) });
+        http_dispatch(inout output, in "Store".as_bytes(), in responses.as_slice());
+        output.len() != 0
     }
 }
