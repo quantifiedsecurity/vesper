@@ -618,3 +618,215 @@ pub fn fsm_decode(
     }
     FSM_STATUS_OK
 }
+
+const META_MAGIC_LE: u64 = 0x45524f5453595251;
+const META_ENC_HDR_LAST_TS: u64 = 0;
+const META_ENC_HDR_PAGE_COUNT: u64 = 1;
+const META_ENC_HDR_CATALOG_REV: u64 = 2;
+const META_ENC_HDR_NEXT_TABLE_ID: u64 = 3;
+const META_ENC_HDR_NTABLES: u64 = 4;
+const META_ENC_HDR_NINDEXES: u64 = 5;
+
+const META_ENC_TABLE_STRIDE: u64 = 6;
+const META_ENC_TBL_NAME_OFF: u64 = 0;
+const META_ENC_TBL_NAME_LEN: u64 = 1;
+const META_ENC_TBL_ID: u64 = 2;
+const META_ENC_TBL_ROOT: u64 = 3;
+const META_ENC_TBL_NEXT_ROWID: u64 = 4;
+const META_ENC_TBL_NCOLS: u64 = 5;
+
+const META_ENC_COL_STRIDE: u64 = 4;
+const META_ENC_COL_NAME_OFF: u64 = 0;
+const META_ENC_COL_NAME_LEN: u64 = 1;
+const META_ENC_COL_TAG: u64 = 2;
+const META_ENC_COL_NULLABLE: u64 = 3;
+
+const META_ENC_INDEX_STRIDE: u64 = 7;
+const META_ENC_IX_NAME_OFF: u64 = 0;
+const META_ENC_IX_NAME_LEN: u64 = 1;
+const META_ENC_IX_ID: u64 = 2;
+const META_ENC_IX_TNAME_OFF: u64 = 3;
+const META_ENC_IX_TNAME_LEN: u64 = 4;
+const META_ENC_IX_COLUMN: u64 = 5;
+const META_ENC_IX_ROOT: u64 = 6;
+
+const META_ENC_FIXED_HDR_BYTES: u64 = 44;
+const META_ENC_TBL_FIXED_BYTES: u64 = 23;
+const META_ENC_COL_FIXED_BYTES: u64 = 3;
+const META_ENC_IX_FIXED_BYTES: u64 = 16;
+const META_ENC_OK: u64 = 0;
+const META_ENC_LIMIT: u64 = 1;
+const META_BYTE_MASK: u64 = 255;
+
+fn wr16(inout b: Slice[u8], at: u64, v: u64) {
+    let _ = b.try_write_u16_le(at, wrapping_u16(v));
+}
+
+fn wr32(inout b: Slice[u8], at: u64, v: u64) {
+    let _ = b.try_write_u32_le(at, wrapping_u32(v));
+}
+
+fn wr64(inout b: Slice[u8], at: u64, v: u64) {
+    let _ = b.try_write_u64_le(at, v);
+}
+
+fn copy_name(inout b: Slice[u8], at: u64, in names: Slice[u8], off: u64, len: u64) -> u64 {
+    b.try_set(at, wrapping_u8(len & META_BYTE_MASK));
+    let dst = wrapping_add(at, 1);
+    let _ = b.try_copy_from(dst, in names[off..wrapping_add(off, len)]);
+    wrapping_add(dst, len)
+}
+
+pub fn meta_encode(
+    inout b: Slice[u8],
+    in hdr: Slice[u64],
+    in tables: Slice[u64],
+    in cols: Slice[u64],
+    in indexes: Slice[u64],
+    in names: Slice[u8]
+) -> u64 {
+    let ntables = gu(in hdr, META_ENC_HDR_NTABLES);
+    let nindexes = gu(in hdr, META_ENC_HDR_NINDEXES);
+    let mut body_len = META_ENC_FIXED_HDR_BYTES;
+    let mut ti: u64 = 0;
+    let mut ci: u64 = 0;
+    loop {
+        if ti >= ntables {
+            break;
+        }
+        let tb = wrapping_mul(ti, META_ENC_TABLE_STRIDE);
+        let tname_len = gu(in tables, wrapping_add(tb, META_ENC_TBL_NAME_LEN));
+        let ncols = gu(in tables, wrapping_add(tb, META_ENC_TBL_NCOLS));
+        body_len = wrapping_add(body_len, wrapping_add(META_ENC_TBL_FIXED_BYTES, tname_len));
+        let mut cj: u64 = 0;
+        loop {
+            if cj >= ncols {
+                break;
+            }
+            let cb = wrapping_mul(ci, META_ENC_COL_STRIDE);
+            let cname_len = gu(in cols, wrapping_add(cb, META_ENC_COL_NAME_LEN));
+            body_len = wrapping_add(body_len, wrapping_add(META_ENC_COL_FIXED_BYTES, cname_len));
+            ci = wrapping_add(ci, 1);
+            cj = wrapping_add(cj, 1);
+        }
+        ti = wrapping_add(ti, 1);
+    }
+    let mut ii: u64 = 0;
+    loop {
+        if ii >= nindexes {
+            break;
+        }
+        let ib = wrapping_mul(ii, META_ENC_INDEX_STRIDE);
+        let iname_len = gu(in indexes, wrapping_add(ib, META_ENC_IX_NAME_LEN));
+        let itname_len = gu(in indexes, wrapping_add(ib, META_ENC_IX_TNAME_LEN));
+        body_len = wrapping_add(
+            body_len,
+            wrapping_add(META_ENC_IX_FIXED_BYTES, wrapping_add(iname_len, itname_len))
+        );
+        ii = wrapping_add(ii, 1);
+    }
+    if wrapping_add(OFF_BODY_START, body_len) > PAGE_SIZE {
+        return META_ENC_LIMIT;
+    }
+    let mut z: u64 = OFF_BODY_LEN;
+    loop {
+        if z >= PAGE_SIZE {
+            break;
+        }
+        wr64(inout b, z, 0);
+        z = wrapping_add(z, SIZE_U64);
+    }
+    wr32(inout b, OFF_BODY_LEN, body_len);
+    let mut at = OFF_BODY_START;
+    wr64(inout b, at, META_MAGIC_LE);
+    at = wrapping_add(at, META_MAGIC_LEN);
+    wr32(inout b, at, META_FORMAT);
+    at = wrapping_add(at, SIZE_U32);
+    wr64(inout b, at, gu(in hdr, META_ENC_HDR_LAST_TS));
+    at = wrapping_add(at, SIZE_U64);
+    wr64(inout b, at, gu(in hdr, META_ENC_HDR_PAGE_COUNT));
+    at = wrapping_add(at, SIZE_U64);
+    wr64(inout b, at, gu(in hdr, META_ENC_HDR_CATALOG_REV));
+    at = wrapping_add(at, SIZE_U64);
+    wr32(inout b, at, gu(in hdr, META_ENC_HDR_NEXT_TABLE_ID));
+    at = wrapping_add(at, SIZE_U32);
+    wr16(inout b, at, ntables);
+    at = wrapping_add(at, SIZE_U16);
+    ti = 0;
+    ci = 0;
+    loop {
+        if ti >= ntables {
+            break;
+        }
+        let tb = wrapping_mul(ti, META_ENC_TABLE_STRIDE);
+        at = copy_name(
+            inout b,
+            at,
+            in names,
+            gu(in tables, wrapping_add(tb, META_ENC_TBL_NAME_OFF)),
+            gu(in tables, wrapping_add(tb, META_ENC_TBL_NAME_LEN))
+        );
+        wr32(inout b, at, gu(in tables, wrapping_add(tb, META_ENC_TBL_ID)));
+        at = wrapping_add(at, SIZE_U32);
+        wr64(inout b, at, gu(in tables, wrapping_add(tb, META_ENC_TBL_ROOT)));
+        at = wrapping_add(at, SIZE_U64);
+        wr64(inout b, at, gu(in tables, wrapping_add(tb, META_ENC_TBL_NEXT_ROWID)));
+        at = wrapping_add(at, SIZE_U64);
+        let ncols = gu(in tables, wrapping_add(tb, META_ENC_TBL_NCOLS));
+        wr16(inout b, at, ncols);
+        at = wrapping_add(at, SIZE_U16);
+        let mut cj: u64 = 0;
+        loop {
+            if cj >= ncols {
+                break;
+            }
+            let cb = wrapping_mul(ci, META_ENC_COL_STRIDE);
+            at = copy_name(
+                inout b,
+                at,
+                in names,
+                gu(in cols, wrapping_add(cb, META_ENC_COL_NAME_OFF)),
+                gu(in cols, wrapping_add(cb, META_ENC_COL_NAME_LEN))
+            );
+            b.try_set(at, wrapping_u8(gu(in cols, wrapping_add(cb, META_ENC_COL_TAG))));
+            at = wrapping_add(at, 1);
+            b.try_set(at, wrapping_u8(gu(in cols, wrapping_add(cb, META_ENC_COL_NULLABLE))));
+            at = wrapping_add(at, 1);
+            ci = wrapping_add(ci, 1);
+            cj = wrapping_add(cj, 1);
+        }
+        ti = wrapping_add(ti, 1);
+    }
+    wr16(inout b, at, nindexes);
+    at = wrapping_add(at, SIZE_U16);
+    ii = 0;
+    loop {
+        if ii >= nindexes {
+            break;
+        }
+        let ib = wrapping_mul(ii, META_ENC_INDEX_STRIDE);
+        at = copy_name(
+            inout b,
+            at,
+            in names,
+            gu(in indexes, wrapping_add(ib, META_ENC_IX_NAME_OFF)),
+            gu(in indexes, wrapping_add(ib, META_ENC_IX_NAME_LEN))
+        );
+        wr32(inout b, at, gu(in indexes, wrapping_add(ib, META_ENC_IX_ID)));
+        at = wrapping_add(at, SIZE_U32);
+        at = copy_name(
+            inout b,
+            at,
+            in names,
+            gu(in indexes, wrapping_add(ib, META_ENC_IX_TNAME_OFF)),
+            gu(in indexes, wrapping_add(ib, META_ENC_IX_TNAME_LEN))
+        );
+        wr16(inout b, at, gu(in indexes, wrapping_add(ib, META_ENC_IX_COLUMN)));
+        at = wrapping_add(at, SIZE_U16);
+        wr64(inout b, at, gu(in indexes, wrapping_add(ib, META_ENC_IX_ROOT)));
+        at = wrapping_add(at, SIZE_U64);
+        ii = wrapping_add(ii, 1);
+    }
+    wr16(inout b, OFF_COUNT, ntables);
+    META_ENC_OK
+}
