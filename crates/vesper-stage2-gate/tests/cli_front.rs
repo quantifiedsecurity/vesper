@@ -386,7 +386,8 @@ fn cli_front_answers_as_the_shipped_compiler() {
         }
         sources.extend(malformed);
 
-        let (mut answered, mut declined, mut differ) = (0usize, 0usize, Vec::new());
+        let (mut answered, mut declined, mut mismatches) = (0usize, 0usize, 0usize);
+        let mut shown = Vec::new();
         let mut by_command: BTreeMap<String, (usize, usize)> = BTreeMap::new();
         let mut cases: Vec<Vec<String>> = sources.iter().flat_map(|s| commands(s)).collect();
         let packages = package_dirs(&repo);
@@ -426,12 +427,15 @@ fn cli_front_answers_as_the_shipped_compiler() {
             // A tie may differ in the HIR on stdout only.
             let same_status = ours.code == theirs.code && ours.stderr == theirs.stderr;
             if ours != theirs && !(tie && same_status) {
-                differ.push(format!(
-                    "vesper {}\n=== ours\n{}=== shipped\n{}",
-                    args.join(" "),
-                    show(&ours),
-                    show(&theirs)
-                ));
+                mismatches += 1;
+                if shown.len() < MAX_SHOWN {
+                    shown.push(format!(
+                        "vesper {}\n=== ours\n{}=== shipped\n{}",
+                        args.join(" "),
+                        show(&ours),
+                        show(&theirs)
+                    ));
+                }
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -439,19 +443,16 @@ fn cli_front_answers_as_the_shipped_compiler() {
             eprintln!("{command}: {yes} answered, {no} declined");
         }
         eprintln!(
-            "{answered} answered ({} differ), {declined} declined, over {} sources",
-            differ.len(),
+            "{answered} answered ({mismatches} differ), {declined} declined, over {} sources",
             sources.len()
         );
-        let shown: Vec<_> = differ.iter().take(MAX_SHOWN).cloned().collect();
         assert!(
-            differ.is_empty(),
-            "{} answers differ from the shipped compiler:\n{}",
-            differ.len(),
+            mismatches == 0,
+            "{mismatches} answers differ from the shipped compiler:\n{}",
             shown.join("\n")
         );
         assert!(
-            answered - differ.len() >= MIN_ANSWERED,
+            answered >= MIN_ANSWERED,
             "{answered} cases answered, fewer than {MIN_ANSWERED}"
         );
     });
