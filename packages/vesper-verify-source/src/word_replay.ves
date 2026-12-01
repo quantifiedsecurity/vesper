@@ -1,6 +1,7 @@
 // Compare a checked AIG counterexample's return value with the ordinary
 // evaluator's execution for the same concrete unsigned arguments.
-use @vesper/run-input::{run_unsigned_source};
+use @vesper/run-input::{run_unsigned_source, source_division_fault};
+pub use @vesper/run-input::DIVISION_FAULT_NAME;
 use @vesper/sundance::bitvec::{Builder};
 use @vesper/sundance::word_proof::{concrete_word_model, concrete_wire};
 use self::place_word::{ReturnPath};
@@ -13,8 +14,53 @@ pub copy struct WordWitness {
     pub width: u64,
     pub inputs: u64,
     pub result: u64,
+    pub division_by_zero: bool,
     pub name_start: u64,
     pub name_end: u64
+}
+
+fn decode_inputs(in model: ChunkSeq[u64], draft: WordWitness) -> WordWitness {
+    let mut witness = draft;
+    witness.inputs = 0;
+    for i in 0..wrapping_mul(witness.width, witness.arity) {
+        let bit = model.try_get(i).unwrap_or(0);
+        witness.inputs = witness.inputs | wrapping_shl_u64(bit, wrapping_u32(i));
+    }
+    witness
+}
+
+fn call_arguments(w: WordWitness) -> ChunkSeq[u64] {
+    let mut values = ChunkSeq::new[u64]();
+    for i in 0..w.arity {
+        values.push(argument(w, i));
+    }
+    values
+}
+
+pub fn confirm_division_fault(
+    in src: Str,
+    in name: Str,
+    in g: Builder,
+    bad: u64,
+    budget: u64,
+    seed: u64,
+    draft: WordWitness,
+    expected_start: u64,
+    expected_end: u64
+) -> Option[WordWitness] {
+    if wrapping_mul(draft.width, draft.arity) > MAX_REPLAY_INPUT_BITS {
+        return Option::None;
+    }
+    let model = concrete_word_model(in g, bad, budget, seed)?;
+    let mut w = decode_inputs(in model, draft);
+    let arguments = call_arguments(w);
+    let inputs = arguments.as_slice();
+    let (start, end) = source_division_fault(in src, in name, in inputs, EVALUATOR_FUEL)?;
+    if widen_u64(start) != expected_start || widen_u64(end) != expected_end {
+        return Option::None;
+    }
+    w.division_by_zero = true;
+    Option::Some(w)
 }
 
 pub fn argument(w: WordWitness, index: u64) -> u64 {
@@ -45,13 +91,8 @@ pub fn confirm(
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
-    let mut w = draft;
-    w.inputs = 0;
+    let mut w = decode_inputs(in model, draft);
     w.result = 0;
-    for i in 0..n {
-        let bit = model.try_get(i).unwrap_or(0);
-        w.inputs = w.inputs | wrapping_shl_u64(bit, wrapping_u32(i));
-    }
     for path in paths {
         if concrete_wire(in model, path.guard) != Option::Some(1) || path.value.len() != w.width {
             continue;
@@ -63,11 +104,9 @@ pub fn confirm(
             };
             w.result = w.result | wrapping_shl_u64(bit, wrapping_u32(i));
         }
-        let mut inputs = ChunkSeq::new[u64]();
-        for i in 0..w.arity {
-            inputs.push(argument(w, i));
-        }
-        if run_unsigned_source(in src, in name, in inputs.as_slice(), EVALUATOR_FUEL)
+        let arguments = call_arguments(w);
+        let inputs = arguments.as_slice();
+        if run_unsigned_source(in src, in name, in inputs, EVALUATOR_FUEL)
             == Option::Some(w.result)
         {
             return Option::Some(w);

@@ -10,6 +10,8 @@ use @vesper/front::util::push_decimal;
 
 const SCHEMA: Str = "vesper.verify-replay/1";
 const WORD_SCHEMA: Str = "vesper.verify-word-replay/1";
+const DIVISION_SCHEMA: Str = "vesper.verify-division-replay/1";
+const DIVISION_FAULT_OUTCOME: u64 = 1;
 const MIN_WORD_BITS: u64 = 8;
 const EFFECT_VERIFY: u16 = 1793;
 const OP_CHOICES: u16 = 1;
@@ -213,14 +215,23 @@ pub fn encode_word(in source: Str, in report: Report, w: WordWitness) -> Option[
         push_decimal(inout pin, value);
         push_u64_le(inout tape, value);
     }
-    let metadata = replay_metadata(in WORD_SCHEMA, in source, in report, w.name_start, w.name_end);
+    let schema = if w.division_by_zero {
+        DIVISION_SCHEMA
+    } else {
+        WORD_SCHEMA
+    };
+    let metadata = replay_metadata(in schema, in source, in report, w.name_start, w.name_end);
     let mut key = String::new();
     digest_hex(blake3(in metadata.as_slice()), inout key);
     pin.extend(in ")\n    fn test_verify_".as_bytes());
     pin.extend(in key.as_bytes());
     pin.extend(in "(".as_bytes());
     word_args(inout pin, w, true);
-    pin.extend(in ")->bool {\n".as_bytes());
+    pin.extend(in ")->bool".as_bytes());
+    if w.division_by_zero {
+        pin.extend(in " eff [Fail[RuntimeError]]".as_bytes());
+    }
+    pin.extend(in " {\n".as_bytes());
     for i in 0..w.arity {
         pin.extend(in "        if arg".as_bytes());
         push_decimal(inout pin, i);
@@ -228,23 +239,61 @@ pub fn encode_word(in source: Str, in report: Report, w: WordWitness) -> Option[
         push_decimal(inout pin, argument(w, i));
         pin.extend(in " { return true; }\n".as_bytes());
     }
-    pin.extend(in "        let observed = ".as_bytes());
+    let binding = if w.division_by_zero {
+        "        let _observed = "
+    } else {
+        "        let observed = "
+    };
+    pin.extend(in binding.as_bytes());
     append_span(inout pin, in source.as_bytes(), w.name_start, w.name_end);
     pin.extend(in "(".as_bytes());
     word_args(inout pin, w, false);
-    // Pin the concrete failing return for these arguments.
-    pin.extend(in ");\n        observed != ".as_bytes());
-    push_decimal(inout pin, w.result);
+    pin.extend(in ");\n        ".as_bytes());
+    if w.division_by_zero {
+        pin.extend(in "true".as_bytes());
+    } else {
+        // Pin the concrete failing return for these arguments.
+        pin.extend(in "observed != ".as_bytes());
+        push_decimal(inout pin, w.result);
+    }
     pin.extend(in "\n    }\n}\n".as_bytes());
     let mut returned = ChunkSeq::new[u8]();
     push_u64_le(inout returned, w.width);
-    push_u64_le(inout returned, w.result);
+    push_u64_le(
+        inout returned,
+        if w.division_by_zero {
+            DIVISION_FAULT_OUTCOME
+        } else {
+            w.result
+        }
+    );
     seal(in metadata, in tape, in returned, sink key, sink pin)
 }
 test {
     use @vesper/chrono-bundle::bundle::{open_bundle, default_limits};
     use @vesper-std/bytes::views::find;
     use @vesper/coma::contract::REFUTED;
+    fn test_sealed_division_fault_uses_a_faulting_test_pin() -> bool {
+        let src = "fn bad(x:u8,d:u8)->u8 eff [Fail[RuntimeError]] {x/d}";
+        let report = Report { status: REFUTED, start: 48, end: 51 };
+        let witness = WordWitness {
+            arity: 2,
+            width: 8,
+            inputs: 19,
+            result: 0,
+            division_by_zero: true,
+            name_start: 3,
+            name_end: 6
+        };
+        let artifact = match encode_word(in src, in report, witness) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let pin = artifact.pin.as_slice();
+        find(in pin, in "@test_case(19, 0)".as_bytes()) != Option::None
+            && find(in pin, in "eff [Fail[RuntimeError]]".as_bytes()) != Option::None
+            && find(in pin, in "let _observed = bad(arg0, arg1);".as_bytes()) != Option::None
+    }
     fn test_sealed_word_replay_carries_typed_arguments() -> bool {
         let src = "fn bad(x:u8,y:u8)->u8 ensures result==0 {wrapping_add(x,y)}";
         let report = Report { status: REFUTED, start: 22, end: 39 };
@@ -253,6 +302,7 @@ test {
             width: 8,
             inputs: 787,
             result: 22,
+            division_by_zero: false,
             name_start: 3,
             name_end: 6
         };

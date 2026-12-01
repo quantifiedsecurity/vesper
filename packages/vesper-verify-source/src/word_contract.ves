@@ -365,6 +365,7 @@ fn expression(
                     };
                     w.bounds.push(Goal {
                         failure: REFUTED,
+                        division_fault: false,
                         wire: bound,
                         unconditional_wire: bound,
                         activation: w.bound_guard,
@@ -733,6 +734,7 @@ fn condition(
 }
 pub copy struct Goal {
     failure: u64,
+    division_fault: bool,
     wire: u64,
     // Sufficient on every path, even if this goal is path guarded.
     unconditional_wire: u64,
@@ -894,6 +896,8 @@ pub fn verify(
     let mut region_grade = self::word_effects::no_grade();
     let mut outcomes = ChunkSeq::new[self::place_word::ReturnPath]();
     let mut runtime_source = String::new();
+    let mut runtime_body = 0u64;
+    let mut original_runtime_body = 0u64;
     if proof {
         outcomes.push(
             self::place_word::ReturnPath {
@@ -1104,6 +1108,8 @@ pub fn verify(
             && bits <= MAX_REPLAY_INPUT_BITS
         {
             runtime_source = source;
+            runtime_body = projected_body;
+            original_runtime_body = body_byte;
         }
         p.pos = clauses_at;
         p.last_end = signature_end;
@@ -1170,6 +1176,7 @@ pub fn verify(
                     };
                     goals.push(Goal {
                         failure: REFUTED,
+                        division_fault: false,
                         wire: opposite(bad),
                         unconditional_wire: wire,
                         activation: outcome.guard,
@@ -1249,6 +1256,7 @@ pub fn verify(
         };
         goals.push(Goal {
             failure: REFUTED,
+            division_fault: false,
             wire: opposite(bad),
             unconditional_wire: bound.wire,
             activation: active,
@@ -1360,25 +1368,44 @@ pub fn verify(
         }
         let result = resolve_word(in w.g, bad, budget, inout receipts);
         if result != UNSAT {
-            if result == SAT && i >= safety_count && i < post_end && runtime_source.len() != 0 {
+            if result == SAT
+                && (goal.division_fault || (i >= safety_count && i < post_end))
+                && runtime_source.len() != 0
+            {
                 let draft = WordWitness {
                     arity: p.params.len(),
                     width: width,
                     inputs: 0,
                     result: 0,
+                    division_by_zero: false,
                     name_start: name_start,
                     name_end: wrapping_add(name_start, name.len())
                 };
-                if let Option::Some(witness) = self::word_replay::confirm(
-                    in runtime_source.as_str(),
-                    in name.as_str(),
-                    in w.g,
-                    bad,
-                    in outcomes,
-                    budget,
-                    seed,
-                    draft
-                ) {
+                let replay = if goal.division_fault {
+                    self::word_replay::confirm_division_fault(
+                        in runtime_source.as_str(),
+                        in name.as_str(),
+                        in w.g,
+                        bad,
+                        budget,
+                        seed,
+                        draft,
+                        wrapping_add(runtime_body, wrapping_sub(goal.start, original_runtime_body)),
+                        wrapping_add(runtime_body, wrapping_sub(goal.end, original_runtime_body))
+                    )
+                } else {
+                    self::word_replay::confirm(
+                        in runtime_source.as_str(),
+                        in name.as_str(),
+                        in w.g,
+                        bad,
+                        in outcomes,
+                        budget,
+                        seed,
+                        draft
+                    )
+                };
+                if let Option::Some(witness) = replay {
                     capture = Capture::RecordedWord(witness);
                 }
             }
