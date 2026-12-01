@@ -64,7 +64,6 @@ const EBPF: Str = "ebpf";
 const MIGRATE: Str = "migrate";
 const CALL_MODES: Str = "--call-modes";
 const USAGE_MODES: Str = "--usage-modes";
-const WASI_OS: Str = "wasi";
 const CALL_MODES_HELP: Str = "Usage: vesper migrate --call-modes FILE [--write]\n\nInsert explicit inout and non-copy sink argument markers using the checked signatures. Print the checked result, or update FILE with --write.\n";
 const USAGE_MODES_HELP: Str = "Usage: vesper migrate --usage-modes FILE [--write]\n\nConvert legacy usage-mode bounds, function types and field annotations to leading qualifiers. Print the parsed result, or update FILE with --write.\n";
 const ARG_MIGRATE_MODE: u64 = 2;
@@ -91,8 +90,22 @@ fn migration_error(in message: Slice[u8]) -> Option[u64] eff [Ffi[StdFs], Fail[I
     Option::Some(EXIT_FAILED)
 }
 
-// The compiler's source migrations share an option shape. Only native hosts
-// can open a source without following a final symlink atomically.
+fn run_usage_migration(
+    in path: Slice[u8],
+    write: bool
+) -> Option[u64] eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
+    match migrate_usage_file(in path, write) {
+        Result::Ok(output) => {
+            if !write {
+                write_stdout(in output.as_slice());
+            }
+            Option::Some(EXIT_OK)
+        },
+        Result::Err(message) => migration_error(in message.as_slice()),
+    }
+}
+
+// The compiler's source migrations share an option shape.
 fn migration_options() -> Option[u64] eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
     let mode = arg(ARG_MIGRATE_MODE);
     let usage_modes = eq(in mode.as_slice(), in USAGE_MODES);
@@ -110,20 +123,18 @@ fn migration_options() -> Option[u64] eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError
             write_stdout(in help.as_bytes());
             return Option::Some(EXIT_OK);
         }
-        if usage_modes && os_name() != WASI_OS {
-            return match migrate_usage_file(in file.as_slice()) {
-                Result::Ok(output) => {
-                    write_stdout(in output.as_slice());
-                    Option::Some(EXIT_OK)
-                },
-                Result::Err(message) => migration_error(in message.as_slice()),
-            };
+        if usage_modes {
+            return run_usage_migration(in file.as_slice(), false);
         }
         return Option::None;
     }
     if count == ARG_MIGRATE_WRITE + 1 {
         let option = arg(ARG_MIGRATE_WRITE);
         if eq(in option.as_slice(), in "--write") {
+            if usage_modes {
+                let file = arg(ARG_MIGRATE_FILE);
+                return run_usage_migration(in file.as_slice(), true);
+            }
             return Option::None;
         }
     }

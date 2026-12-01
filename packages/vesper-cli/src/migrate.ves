@@ -1,8 +1,9 @@
-// The read-only usage-mode migration. File reads, bounds and input errors
-// follow src/lint_commands.rs::read_source, which Rust's migration shares.
+// The usage-mode migration shares Rust's source read and replacement rules.
 use @vesper/front::usage_modes::migrate_usage_modes;
+use @vesper/cli-commands::{same, staged_sibling};
 use @vesper-std/fs::{
-    IoError, Opened, error_text, kind_file, read_nofollow_limit, symlink_metadata_path
+    IoError, Opened, create_staged, error_text, file_readonly, kind_file, read_nofollow_limit,
+    remove_staged, rename_path, same_file, symlink_metadata_path
 };
 
 const MAX_SOURCE_BYTES: u64 = 262144;
@@ -17,10 +18,15 @@ enum MigrationOpen {
     MigrationOpenError(IoError)
 }
 
-fn rejected(in text: Str) -> Result[ChunkSeq[u8], ChunkSeq[u8]] {
+struct Source {
+    opened: Opened,
+    text: String,
+}
+
+fn rejection(in text: Str) -> ChunkSeq[u8] {
     let mut message = ChunkSeq::new[u8]();
     message.extend(in text.as_bytes());
-    Result::Err(message)
+    message
 }
 
 fn path_error(in path: Slice[u8], error: IoError) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
@@ -32,9 +38,7 @@ fn path_error(in path: Slice[u8], error: IoError) -> ChunkSeq[u8] eff [Ffi[StdFs
     message
 }
 
-pub fn migrate_usage_file(
-    in path: Slice[u8]
-) -> Result[ChunkSeq[u8], ChunkSeq[u8]] eff [Ffi[StdFs]] {
+fn read_source(in path: Slice[u8]) -> Result[Source, ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let kind = handle Fail[IoError] in {
         MigrationStat::MigrationKind(symlink_metadata_path(in path).kind)
     } with {
@@ -44,7 +48,9 @@ pub fn migrate_usage_file(
     match kind {
         MigrationStat::MigrationKind(file_kind) => {
             if file_kind != kind_file() {
-                return rejected(in "lint input must be a regular file without final symlinks");
+                return Result::Err(rejection(
+                    in "lint input must be a regular file without final symlinks"
+                ));
             }
         },
         MigrationStat::MigrationStatError(error) => return Result::Err(path_error(in path, error)),
@@ -63,14 +69,78 @@ pub fn migrate_usage_file(
         MigrationOpen::MigrationOpenError(error) => return Result::Err(error_text(error)),
     };
     if !input.id.regular || input.id.size > MAX_SOURCE_BYTES {
-        return rejected(in "lint input is not a bounded regular file (256 KiB)");
+        return Result::Err(rejection(in "lint input is not a bounded regular file (256 KiB)"));
     }
     if input.bytes.len() > MAX_SOURCE_BYTES {
-        return rejected(in "lint source exceeds 256 KiB");
+        return Result::Err(rejection(in "lint source exceeds 256 KiB"));
     }
     let text = match String::from_utf8(in input.bytes.as_slice()) {
         Option::Some(text) => text,
-        Option::None => return rejected(in "lint input must be UTF-8"),
+        Option::None => return Result::Err(rejection(in "lint input must be UTF-8")),
     };
-    migrate_usage_modes(in text)
+    Result::Ok(Source { opened: input, text: text })
+}
+
+fn publish_stage(
+    in path: Slice[u8],
+    in staged: Slice[u8],
+    in original: Opened
+) -> Result[Unit, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let current = read_source(in path)?;
+    if !same_file(current.opened.id, original.id)
+        || current.opened.id.perm != original.id.perm
+        || !same(in current.opened.bytes.as_slice(), in original.bytes.as_slice())
+    {
+        return Result::Err(rejection(
+            in "source changed while lint was validating; original path left untouched"
+        ));
+    }
+    handle Fail[IoError] in {
+        rename_path(in staged, in path);
+        Result::Ok(())
+    } with {
+        raise(error, _) => Result::Err(error_text(error)),
+    }
+}
+
+fn replace_source(
+    in path: Slice[u8],
+    in original: Opened,
+    in candidate: Slice[u8]
+) -> Result[Unit, ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv]] {
+    match file_readonly(original.id) {
+        Option::Some(false) => {},
+        Option::Some(true) =>
+            return Result::Err(rejection(in "lint refuses to replace a readonly source")),
+        Option::None =>
+            return Result::Err(rejection(in "cannot preserve source permissions on this host")),
+    }
+    // This command edits one file, so its process needs only one stage.
+    let staged = staged_sibling(in path, in ".vesper-lint-", 0);
+    let created: Result[Unit, ChunkSeq[u8]] = handle Fail[IoError] in {
+        create_staged(in staged.as_slice(), in candidate, original.id.perm);
+        Result::Ok(())
+    } with {
+        raise(error, _) => Result::Err(error_text(error)),
+    };
+    let _ = created?;
+    match publish_stage(in path, in staged.as_slice(), in original) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(message) => {
+            remove_staged(in staged.as_slice());
+            Result::Err(message)
+        },
+    }
+}
+
+pub fn migrate_usage_file(
+    in path: Slice[u8],
+    write: bool
+) -> Result[ChunkSeq[u8], ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let source = read_source(in path)?;
+    let candidate = migrate_usage_modes(in source.text.as_str())?;
+    if write && !same(in source.opened.bytes.as_slice(), in candidate.as_slice()) {
+        let _ = replace_source(in path, in source.opened, in candidate.as_slice())?;
+    }
+    Result::Ok(candidate)
 }

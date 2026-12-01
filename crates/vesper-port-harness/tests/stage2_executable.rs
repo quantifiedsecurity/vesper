@@ -344,20 +344,52 @@ fn stage2_builds_the_rust_free_vesper() {
     let input = scratch.join("usage-mode.ves");
     let source = "fn id[T: mod copy](value: T) -> T { value }\n";
     std::fs::write(&input, source).unwrap();
-    let migrate = |binary: &Path| {
-        run(Command::new(binary)
-            .args(["migrate", "--usage-modes"])
-            .arg(&input))
-        .unwrap()
+    let migrate = |binary: &Path, path: &Path, write: bool| {
+        let mut command = Command::new(binary);
+        command.args(["migrate", "--usage-modes"]).arg(path);
+        if write {
+            command.arg("--write");
+        }
+        run(&mut command).unwrap()
     };
-    let ours = migrate(&exe);
-    let theirs = migrate(&compiler);
+    let ours = migrate(&exe, &input, false);
+    let theirs = migrate(&compiler, &input, false);
     assert!(theirs.status.success());
     assert_eq!(
         (ours.status.code(), &ours.stdout, &ours.stderr),
         (theirs.status.code(), &theirs.stdout, &theirs.stderr)
     );
     assert_eq!(std::fs::read_to_string(&input).unwrap(), source);
+    let candidate = theirs.stdout;
+    let oracle_input = scratch.join("usage-mode-oracle.ves");
+    std::fs::write(&oracle_input, source).unwrap();
+    #[cfg(unix)]
+    const SOURCE_MODE: u32 = 0o640;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&input, std::fs::Permissions::from_mode(SOURCE_MODE)).unwrap();
+    }
+    let ours = migrate(&exe, &input, true);
+    let theirs = migrate(&compiler, &oracle_input, true);
+    assert!(theirs.status.success());
+    assert_eq!(
+        (ours.status.code(), &ours.stdout, &ours.stderr),
+        (theirs.status.code(), &theirs.stdout, &theirs.stderr)
+    );
+    assert_eq!(std::fs::read(&input).unwrap(), candidate);
+    assert_eq!(
+        std::fs::read(&input).unwrap(),
+        std::fs::read(oracle_input).unwrap()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&input).unwrap().permissions().mode() & 0o777,
+            SOURCE_MODE
+        );
+    }
     let later = run(Command::new(&exe).arg(NOT_YET_COMMAND)).unwrap();
     assert_eq!(later.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&later.stderr).contains(NOT_YET));
@@ -416,6 +448,55 @@ fn stage2_cli(
         .args(["--argv0", "vesper"])
         .arg(cli)
         .args(args))
+}
+
+#[test]
+fn usage_mode_preview_matches_rust_under_wasi() {
+    let cli = env_path(STAGE2_CLI_ENV);
+    let compiler = env_path(vesper_port_harness::COMPILER_ENV);
+    let (Some(cli), Some(compiler)) = (cli, compiler) else {
+        assert!(
+            !bazel(),
+            "{STAGE2_CLI_ENV} and {} must be set under Bazel",
+            vesper_port_harness::COMPILER_ENV
+        );
+        eprintln!("skipped: set {STAGE2_CLI_ENV} and the Rust compiler");
+        return;
+    };
+    let wasmtime = stage2::wasmtime();
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = scratch.path().canonicalize().unwrap();
+    let input = scratch.join("usage-mode.ves");
+    let guest_input = format!("{GUEST_ROOT}/usage-mode.ves");
+    let source = b"fn id[T: mod copy + Ord](value: T) -> T { value }\n";
+    std::fs::write(&input, source).unwrap();
+    let flags = ["migrate", "--usage-modes"];
+    let expected = run(Command::new(&compiler).args(flags).arg(&input)).unwrap();
+    assert!(expected.status.success());
+    let preview = stage2_cli(
+        &wasmtime,
+        &cli,
+        &scratch,
+        &[flags[0], flags[1], &guest_input],
+    )
+    .unwrap();
+    assert_eq!(
+        (preview.stdout, preview.stderr),
+        (expected.stdout, expected.stderr)
+    );
+    let write = stage2_cli(
+        &wasmtime,
+        &cli,
+        &scratch,
+        &[flags[0], flags[1], &guest_input, "--write"],
+    )
+    .unwrap();
+    assert!(write.stdout.is_empty());
+    assert_eq!(
+        write.stderr,
+        b"vesper: cannot preserve source permissions on this host\n"
+    );
+    assert_eq!(std::fs::read(&input).unwrap(), source);
 }
 
 /// Runs the Rust-free `vesper build` on a fixture it declines.

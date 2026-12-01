@@ -679,6 +679,8 @@ The host command `vesper migrate --call-modes FILE` uses checked argument types 
 
 The host command `vesper migrate --usage-modes FILE` converts legacy `T: mod copy`, `type Out: mod copy;`, `fn @linear()` and `field: T @@affine` spellings to leading usage qualifiers. It preserves comments and opaque sugar text and reparses the result before printing it or updating the file with `--write`.
 
+The packaged WASI compiler supports previews. When a migration would change the file, `--write` requires a host that exposes file permissions so the replacement can preserve them.
+
 The proposal for the remaining axes extends leading qualifiers and joined bounds to portability, contention and release order. A mechanical migration would preserve each axis and diagnose duplicate or inconsistent bounds.
 
 ==== Control flow, patterns and updates
