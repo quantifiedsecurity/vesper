@@ -216,7 +216,7 @@ fn unrelated_checked_width_span_cannot_be_installed_on_a_candidate_child() {
         fixture("fn f(x:i64,y:i64)->i64{let unrelated:u8=1;wrapping_add(wrapping_mul(x,1),y)}");
     let foreign_span = types
         .iter()
-        .find_map(|(&(start, end), ty)| (ty == &Type::named("u8")).then_some(start..end))
+        .find_map(|((start, end), ty)| (ty == &Type::named("u8")).then_some(start..end))
         .expect("real checked unrelated u8 value span");
     assert_ne!(foreign_span, source.span);
     let before = source.clone();

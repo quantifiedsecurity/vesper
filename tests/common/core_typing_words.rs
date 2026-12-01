@@ -889,12 +889,12 @@ pub fn rust_calls(w: &World, checked: &[(usize, usize)]) -> Vec<CallRow> {
     let mut out: BTreeMap<(usize, usize), Vec<(String, String)>> = BTreeMap::new();
     for &(a, b) in checked {
         for ((s, t), vars) in w.calls.range((a, 0)..) {
-            if *s > b {
+            if s > b {
                 break;
             }
-            if *t <= b {
+            if t <= b {
                 out.insert(
-                    (*s, *t),
+                    (s, t),
                     vars.iter()
                         .map(|(n, ty)| (n.clone(), format!("{ty:?}")))
                         .collect(),

@@ -1619,8 +1619,8 @@ fn buffer_input(case: &Case, probe: &plan_probe::BufferProbe) -> Vec<u8> {
     }
     word(&mut w, probe.types.len() as u64);
     for ((start, end), t) in &probe.types {
-        word(&mut w, *start as u64);
-        word(&mut w, *end as u64);
+        word(&mut w, start as u64);
+        word(&mut w, end as u64);
         put_buffer_type(&mut w, t);
     }
     w
