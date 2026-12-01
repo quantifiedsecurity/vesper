@@ -25,10 +25,14 @@ use @vesper/codegen-calls::instances::{
 use @vesper/codegen-scalar::{
     NESTED_CALLS_ENTRY, codegen_scalar_body_plan_bytes_why, codegen_scalar_body_plan_prefix_why
 };
-use @vesper/codegen-scalar::refusals::{WHY_ENUM_FACTS, WHY_INSTANCE, WHY_NO_GRAPH, why_of};
+use @vesper/codegen-scalar::refusals::{
+    WHY_ENUM_FACTS, WHY_HEADER_HOIST, WHY_INSTANCE, WHY_NO_GRAPH, why_of
+};
+use @vesper/bounds-hoist::hoists::{HOIST_NONE};
 use @vesper/codegen-aggregates::homes::{HOMES_UNPLANNED, result_home_words_of};
 use @vesper/check-layout::{layouts_new};
 use super::facts::{Abis, instance_abis, plannable, put_facts, subst};
+use super::views::{graph_views};
 use super::{OK};
 
 // The instance inputs carry no foreign-call facts (codegen-scalar's
@@ -39,6 +43,11 @@ const NO_FOREIGN_FACTS: Str = "";
 // planning allocated (Stage 2's heap frees nothing by itself, and
 // hybrid_parse's instances outgrew the 4 GiB memory).
 const INSTANCE_WORDS_RESERVE: u64 = 1048576;
+// The entry view words `instance_plans` reserves the same way.
+const INSTANCE_VIEWS_RESERVE: u64 = 262144;
+// The reason words of an instance whose header hoist the walk keeps: this
+// plus the hoist reason (`HOIST_*`).
+const VIEWS_WHY_BASE: u64 = 7770;
 // `stage2_heap_mark` outside Stage 2's self-built heap.
 const NO_HEAP_MARK: u64 = 0;
 // The bytes of one input word.
@@ -89,6 +98,11 @@ pub struct InstancePlans {
     // On the optimize path, a planned instance's plan words in `words`
     // are followed by its result homes entry (`status, n, n indexes`).
     pub why: ChunkSeq[u64],
+    // On the optimize path, a planned instance's entry views: `view_at[i]`
+    // is where its row starts in `views` (`NO_INSTANCE_PLAN` for none),
+    // as the row's word count and then its words (`graph_views`).
+    pub views: ChunkSeq[u64],
+    pub view_at: ChunkSeq[u64],
     // `INSTANCE_FACTS`: native-lib's answer with the facts file
     // (`facts_answer`); empty otherwise.
     pub facts: ChunkSeq[u8],
@@ -174,7 +188,10 @@ pub fn main_file(in facts: Slice[u8]) -> ChunkSeq[u8] {
         in facts[can_start..can_end],
         in facts[foreign_start..foreign_end]
     );
-    r#out.reserve(wrapping_mul(add(add(main.len(), why.len()), MAIN_FILE_HEADER_WORDS), WORD_BYTES));
+    r#out.reserve(wrapping_mul(
+        add(add(main.len(), why.len()), MAIN_FILE_HEADER_WORDS),
+        WORD_BYTES
+    ));
     put_word(inout r#out, MAIN_PLANNED);
     put_words(inout r#out, in main);
     put_words(inout r#out, in why);
@@ -248,9 +265,12 @@ pub fn instance_plans(
         at: ChunkSeq::new[u64](),
         generic: ChunkSeq::new[u64](),
         why: ChunkSeq::new[u64](),
+        views: ChunkSeq::new[u64](),
+        view_at: ChunkSeq::new[u64](),
         facts: ChunkSeq::new[u8](),
     };
     r#out.at.resize(count, NO_INSTANCE_PLAN);
+    r#out.view_at.resize(count, NO_INSTANCE_PLAN);
     r#out.generic.resize(count, 0);
     r#out.why.resize(count, why_of(WHY_INSTANCE, 0));
     let mut r = Reader { pos: 0 };
@@ -336,6 +356,7 @@ pub fn instance_plans(
         r#out.main_why = main_why;
     }
     r#out.words.reserve(INSTANCE_WORDS_RESERVE);
+    r#out.views.reserve(INSTANCE_VIEWS_RESERVE);
     for i in 0..count {
         let inst = found.inst(i);
         let vars = found.vars_of(inst);
@@ -429,6 +450,29 @@ pub fn instance_plans(
             }
             j = add(start, n);
         }
+        // The slice parameters and sequence fields the walk reads once at
+        // entry (`entry_views`): the instance's own graph, read back from
+        // its input. Any other header hoist leaves it to the walk.
+        if optimize && at64_of(in r#out.at, i) != NO_INSTANCE_PLAN {
+            let mut ir = Reader { pos: 0 };
+            let mut ic = read_ctx(inout ir, in input.as_slice());
+            let ip = read_program_sized(inout ir, in input.as_slice(), in ic);
+            let row_at = r#out.views.len();
+            r#out.views.push(0);
+            let hoist = graph_views(inout ic, in ip, row, inout r#out.views);
+            if hoist == HOIST_NONE {
+                let n = wrapping_sub(wrapping_sub(r#out.views.len(), row_at), 1);
+                let ok = r#out.views.try_set(row_at, n);
+                let ok = r#out.view_at.try_set(i, row_at);
+            } else {
+                r#out.views.truncate(row_at);
+                let ok = r#out.at.try_set(i, NO_INSTANCE_PLAN);
+                let ok = r#out.why.try_set(i, wrapping_add(VIEWS_WHY_BASE, hoist));
+            }
+            if r#out.views.len() > INSTANCE_VIEWS_RESERVE {
+                fits = false;
+            }
+        }
         if fits && c.names.len() == names_before && c.types.size() == types_before {
             stage2_heap_reset(mark);
         }
@@ -450,6 +494,10 @@ pub fn home_entry(in words: ChunkSeq[u64], row: u64) -> u64 {
         return words.len();
     }
     at
+}
+
+fn at64_of(in s: ChunkSeq[u64], i: u64) -> u64 {
+    u64_of(in s, i)
 }
 
 fn u64_of(in s: ChunkSeq[u64], i: u64) -> u64 {

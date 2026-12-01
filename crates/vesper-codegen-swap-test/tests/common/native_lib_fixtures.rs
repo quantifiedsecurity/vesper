@@ -354,6 +354,32 @@ pub fn bag_sum(in b: Bag) -> u64 {
     s
 }",
     ),
+    // A generic instance whose receiver is a struct holding a sequence of
+    // the type parameter (`Arena::get_or`, #4336): a fused `try_get` of a
+    // `mod copy` element is no element view, and the instance loads the
+    // sequence's data pointer lazily, as the walk does.
+    (
+        "generic_get_or",
+        "pub struct Store[T] { items: ChunkSeq[T] }
+impl [T: mod copy] Store[T] {
+    pub fn get_or(in self, i: u64, fallback: T) -> T {
+        match self.items.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => fallback,
+        }
+    }
+}
+pub fn probe(x: u64, i: u64) -> u64 {
+    let mut s: Store[u64] = Store { items: ChunkSeq::new[u64]() };
+    s.items.push(x);
+    s.get_or(i, 77)
+}
+pub fn probe_u8(x: u8, i: u64) -> u8 {
+    let mut s: Store[u8] = Store { items: ChunkSeq::new[u8]() };
+    s.items.push(x);
+    s.get_or(i, 7)
+}",
+    ),
     // 128-bit division by the word algorithm (#2873), as the prelude's
     // `checked_mul_u128` (highlight, hybrid_parse).
     (

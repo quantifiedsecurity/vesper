@@ -17,9 +17,9 @@
 // (`DECLINE_FEATURES`).
 use @vesper/check-data::input::{put_world};
 use @vesper/check-data::types::{TyMode};
-use @vesper/check-data::util::{n32, u32_at, u64_at};
+use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at};
 use @vesper/check-data::world::{Bounds, SpanRow, mode_of, set_by_symbol};
-use @vesper/place-ir::{put_names, put_program_section_by_name, put_types};
+use @vesper/place-ir::{Program, put_names, put_program_section_by_name, put_types};
 use @vesper/place-ir::codes::{Op, PoolKind};
 use @vesper/place-ir-lower::ast::{Ast, Ex};
 use @vesper/stage2::{
@@ -726,6 +726,14 @@ fn effect_types(inout lw: Lowered) -> ChunkSeq[u32] {
 // A header parameter's name and pass words, and its type and span words.
 const PARAM_NAME_PASS: u64 = 2;
 const PARAM_TYPE_SPAN: u64 = 3;
+// A graph header's fixed words per parameter (name, pass, projection count,
+// type, span), the offset of the projection count, the words from the end
+// of the parameters to the bounds (result, effects), and a bound's words
+// (type parameter name, mode).
+const PARAM_FIXED_WORDS: u64 = 6;
+const PARAM_PATHS_AT: u64 = 2;
+const BOUNDS_AFTER_PARAMS: u64 = 2;
+const BOUND_WORDS: u64 = 2;
 
 // The Rust checker records no type for the name a direct call names
 // (`world.types` holds value expressions), and @vesper/codegen-calls
@@ -737,7 +745,8 @@ const PARAM_TYPE_SPAN: u64 = 3;
 // copy, where `s` is a sequence (the call lowered to a `TryGet` sequence
 // operation at the scrutinee's span). Their (start, end) spans, sorted
 // and each once; none when there are none. An element type whose mode is
-// unknown here counts as a view.
+// unknown here counts as a view; a type parameter takes the bound of the
+// graph it is read in (`T: mod copy` is a copy element, not a view).
 fn element_view_spans(inout lw: Lowered) -> ChunkSeq[u64] {
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     // the scrutinee spans, and whether each is `try_get_mut`
@@ -768,47 +777,67 @@ fn element_view_spans(inout lw: Lowered) -> ChunkSeq[u64] {
     if starts.len() == 0 {
         return r#out;
     }
-    let bounds = Bounds { keys: ChunkSeq::new[u32](), modes: ChunkSeq::new[u8]() };
-    for ii in 0..lw.low.program.insts.len() {
-        let inst = match lw.low.program.insts.try_get(ii) {
-            Option::Some(v) => v,
-            Option::None => continue,
-        };
-        if inst.op != Op::Seq || inst.n == 0 {
-            continue;
-        }
-        let pr = lw.low.program.pool_row(u64_at(in lw.low.program.ops, inst.a));
-        if pr.kind != PoolKind::MakeSeq
-            || !lw.low.ctx.names.spells(pr.label, in "TryGet".as_bytes())
-        {
-            continue;
-        }
-        for vi in 0..starts.len() {
-            if u64_at(in starts, vi) != inst.s0 || u64_at(in ends, vi) != inst.s1 {
-                continue;
-            }
-            let mut view = muts.try_get(vi).unwrap_or(true);
-            if !view {
-                let result = lw.low.ctx.types.node(inst.ty);
-                let option = lw.low.ctx.names.spells(result.name, in "Option".as_bytes());
-                if !option || lw.low.ctx.types.arity(inst.ty) != 1 {
-                    view = true;
-                } else {
-                    let elem = lw.low.ctx.types.arg(inst.ty, 0);
-                    let mode = mode_of(
-                        inout lw.low.ctx.types,
-                        in lw.low.ctx.names,
-                        in lw.low.ctx.world,
-                        elem,
-                        in bounds
-                    );
-                    view = mode != TyMode::Copy;
+    for fi in 0..lw.low.program.fn_count() {
+        let f = lw.low.program.function(fi);
+        let bounds = function_bounds(in lw.low.program, f.ha);
+        for bi in f.b0..add(f.b0, f.bc) {
+            let block = lw.low.program.block(bi);
+            for ii in block.i0..add(block.i0, block.ic) {
+                let inst = lw.low.program.inst(ii);
+                if inst.op != Op::Seq || inst.n == 0 {
+                    continue;
+                }
+                let pr = lw.low.program.pool_row(u64_at(in lw.low.program.ops, inst.a));
+                if pr.kind != PoolKind::MakeSeq
+                    || !lw.low.ctx.names.spells(pr.label, in "TryGet".as_bytes())
+                {
+                    continue;
+                }
+                for vi in 0..starts.len() {
+                    if u64_at(in starts, vi) != inst.s0 || u64_at(in ends, vi) != inst.s1 {
+                        continue;
+                    }
+                    let mut view = muts.try_get(vi).unwrap_or(true);
+                    if !view {
+                        let result = lw.low.ctx.types.node(inst.ty);
+                        let option = lw.low.ctx.names.spells(result.name, in "Option".as_bytes());
+                        if !option || lw.low.ctx.types.arity(inst.ty) != 1 {
+                            view = true;
+                        } else {
+                            let elem = lw.low.ctx.types.arg(inst.ty, 0);
+                            let mode = mode_of(
+                                inout lw.low.ctx.types,
+                                in lw.low.ctx.names,
+                                in lw.low.ctx.world,
+                                elem,
+                                in bounds
+                            );
+                            view = mode != TyMode::Copy;
+                        }
+                    }
+                    if view {
+                        insert_span(inout r#out, inst.s0, inst.s1);
+                    }
                 }
             }
-            if view {
-                insert_span(inout r#out, inst.s0, inst.s1);
-            }
         }
+    }
+    r#out
+}
+
+// The generic bounds of the graph whose header starts at `ha` (the
+// checker's `bounds` for that function: a type parameter bound `mod copy`
+// is a copy element, as `Checker::mode` reads it in `element_view_scrutinee`).
+fn function_bounds(in program: Program, ha: u64) -> Bounds {
+    let mut r#out = Bounds { keys: ChunkSeq::new[u32](), modes: ChunkSeq::new[u8]() };
+    let mut at = inc(ha);
+    for _ in 0..program.op(ha) {
+        at = add(add(at, PARAM_FIXED_WORDS), program.op(add(at, PARAM_PATHS_AT)));
+    }
+    let bounds = add(at, BOUNDS_AFTER_PARAMS);
+    for k in 0..program.op(bounds) {
+        let pair = add(inc(bounds), wrapping_mul(k, BOUND_WORDS));
+        r#out.set(n32(program.op(pair)), wrapping_u8(program.op(inc(pair))));
     }
     r#out
 }
