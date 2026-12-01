@@ -1,11 +1,14 @@
 // Finite observations of an immutable slice. An arbitrary assignment to the
 // observed words extends to an array exactly when equal indices agree.
 use @vesper/sundance::bitvec::Builder;
-use @vesper/sundance::word_proof::{input_bit, predicate, opposite, conjunction};
+use @vesper/sundance::word_proof::{input_bit, predicate, opposite, conjunction, constant_status};
+use @vesper/sundance::cdcl::UNSAT;
+use @vesper/sundance::instantiate::MULTIPLICATIVE_INSTANCES;
 use self::boolean_contract::Parser;
 use @vesper/front::kinds::{k_at, k_dot, k_l_bracket, k_r_paren, k_eof};
 use @vesper/front::lex::{token_sym, trivia_kind};
 pub const MAX_READS: u64 = 8;
+const TRIGGER_GUARD_BUDGET: u64 = 256;
 pub struct Memory {
     first: u64,
     roots: ChunkSeq[u64],
@@ -133,6 +136,12 @@ pub fn same_word(in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> bool {
     }
     true
 }
+fn count_admission(inout matches: ChunkSeq[u64], term: u64) -> bool {
+    let count = wrapping_add(matches.try_get(term).unwrap_or(0), 1);
+    let replaced = matches.try_set(term, count);
+    count > MULTIPLICATIVE_INSTANCES
+}
+
 // Two in-range observations suffice to instantiate the validated pointwise
 // order law. With unsigned indices, i < j and j < len also establish i < len.
 pub fn sorted(
@@ -141,9 +150,15 @@ pub fn sorted(
     root: u64,
     width: u64,
     inout premises: ChunkSeq[u64],
-    gate_limit: u64
+    gate_limit: u64,
+    track_growth: bool,
+    inout multiplicative: bool
 ) -> bool {
     let length = bits(0, root, width);
+    let mut matches = ChunkSeq::new[u64]();
+    if track_growth {
+        matches.resize(m.roots.len(), 0);
+    }
     for i in 0..m.roots.len() {
         if m.roots.try_get(i) != Option::Some(root) {
             continue;
@@ -197,6 +212,16 @@ pub fn sorted(
                 Option::Some(v) => v,
                 Option::None => return false,
             };
+            // Count the joint trigger terms of each actually emitted
+            // instance, excluding guards known to be unsatisfiable.
+            if track_growth
+                && !multiplicative
+                && constant_status(in g, domain, TRIGGER_GUARD_BUDGET) != UNSAT
+            {
+                let left_growth = count_admission(inout matches, i);
+                let right_growth = count_admission(inout matches, j);
+                multiplicative = left_growth || right_growth;
+            }
             let mut prior = false;
             let mut fits = false;
             for known in premises {

@@ -8,6 +8,7 @@ use @vesper/check-lower-input::lowered_with_region_accounting;
 use @vesper/place-ir::dump_program;
 use @vesper/coma::receipt_stream::{Receipts, bind_program, seeded_trial, resolve_word};
 use self::replay::{Capture};
+use self::premise_core::{GuardSpan, Premises, premises, observed_trigger_growth};
 use self::word_replay::{WordWitness, MAX_REPLAY_INPUT_BITS};
 use @vesper/front::util::{w32, integer_suffix_start};
 use @vesper/front::kinds::{
@@ -881,11 +882,22 @@ pub fn check(
     budget: u64,
     seed: u64
 ) -> (String, Report) {
+    let mut evidence = premises(false);
+    check_with_evidence(inout p, in src, width, budget, seed, inout evidence)
+}
+pub fn check_with_evidence(
+    inout p: Parser,
+    in src: Slice[u8],
+    width: u64,
+    budget: u64,
+    seed: u64,
+    inout evidence: Premises
+) -> (String, Report) {
     let mut unused = ChunkSeq::new[u8]();
     let declarations = ChunkSeq::new[u8]();
     let mut receipts = seeded_trial(seed);
     let mut capture = Capture::Disabled;
-    verify(
+    verify_with_evidence(
         inout p,
         in src,
         width,
@@ -894,7 +906,8 @@ pub fn check(
         in declarations.as_slice(),
         inout unused,
         inout receipts,
-        inout capture
+        inout capture,
+        inout evidence
     )
 }
 pub fn verify(
@@ -907,6 +920,38 @@ pub fn verify(
     inout erased: ChunkSeq[u8],
     inout receipts: Receipts,
     inout capture: Capture
+) -> (String, Report) {
+    let mut evidence = premises(false);
+    verify_with_evidence(
+        inout p,
+        in src,
+        width,
+        budget,
+        proof,
+        in declarations,
+        inout erased,
+        inout receipts,
+        inout capture,
+        inout evidence
+    )
+}
+
+copy struct SortedUse {
+    root: u64,
+    span: GuardSpan
+}
+
+pub fn verify_with_evidence(
+    inout p: Parser,
+    in src: Slice[u8],
+    width: u64,
+    budget: u64,
+    proof: bool,
+    in declarations: Slice[u8],
+    inout erased: ChunkSeq[u8],
+    inout receipts: Receipts,
+    inout capture: Capture,
+    inout evidence: Premises
 ) -> (String, Report) {
     let invalid = unlocated(INVALID);
     let seed = receipts.seed;
@@ -1168,7 +1213,7 @@ pub fn verify(
     }
     let mut pre = opposite(falsity);
     let mut requirements = ChunkSeq::new[u64]();
-    let mut sorted_roots = ChunkSeq::new[u64]();
+    let mut sorted_roots = ChunkSeq::new[SortedUse]();
     let safety_count = goals.len();
     let mut post_sites = ChunkSeq::new[PostReplay]();
     let mut count: u64 = 0;
@@ -1191,8 +1236,13 @@ pub fn verify(
                     if post {
                         return (name, invalid);
                     }
+                    let law_start = w32(in p.tokens.start, p.pos);
                     match self::slice_word::ordered_receiver(inout p, in src, law) {
-                        Option::Some(root) => sorted_roots.push(root),
+                        Option::Some(root) =>
+                            sorted_roots.push(SortedUse {
+                                root: root,
+                                span: GuardSpan { start: law_start, end: p.last_end }
+                            }),
                         Option::None => return (name, invalid),
                     }
                     if take(inout p, k_and()) {
@@ -1322,16 +1372,22 @@ pub fn verify(
     // Every admissible length has a constant sorted slice, so read consistency
     // adds no restrictions on the scalar and length inputs in the requirements.
     let source_pre = pre;
-    for root in sorted_roots {
+    for law in sorted_roots {
+        let mut multiplicative = false;
         if !self::word_memory::sorted(
             inout w.memory,
             inout w.g,
-            root,
+            law.root,
             width,
             inout requirements,
-            MAX_SOURCE_GATES
+            MAX_SOURCE_GATES,
+            evidence.enabled,
+            inout multiplicative
         ) {
             return (name, unlocated(UNKNOWN));
+        }
+        if multiplicative {
+            observed_trigger_growth(inout evidence, law.span);
         }
     }
     if w.memory.consistent != opposite(falsity) {
