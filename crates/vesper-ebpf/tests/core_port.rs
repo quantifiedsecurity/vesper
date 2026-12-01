@@ -589,3 +589,120 @@ fn core_names_abba() {
         ratios[EPOCHS - 1]
     );
 }
+
+#[test]
+fn core_kind_compatible_matches_rust() {
+    use vesper_ebpf::core::{kind_compatible, kind_compatible_reference};
+
+    let mut b = BtfBuilder::new();
+    let int_id = b.int("int", 4, false);
+    let ptr_id = b.ptr(int_id);
+    let arr_id = b.array(int_id, int_id, 4);
+    let struct_id = b.aggregate_bits("s", false, 4, &[]);
+    let union_id = b.aggregate_bits("u", true, 4, &[]);
+    let enum_id = b.enumeration("e", 4, &[]);
+    let btf = Btf::parse(&b.finish()).unwrap();
+
+    let locals = [
+        LocalType::Void,
+        LocalType::Int {
+            name: "int".into(),
+            size: 4,
+            signed: false,
+        },
+        LocalType::Ptr(Box::new(LocalType::Void)),
+        LocalType::Array {
+            elem: Box::new(LocalType::Void),
+            len: 4,
+        },
+        LocalType::Struct {
+            name: "s".into(),
+            union: false,
+            size: 4,
+            members: vec![],
+        },
+        LocalType::Struct {
+            name: "u".into(),
+            union: true,
+            size: 4,
+            members: vec![],
+        },
+        LocalType::Enum {
+            name: "e".into(),
+            size: 4,
+            values: vec![],
+        },
+    ];
+    let targets = [0, int_id, ptr_id, arr_id, struct_id, union_id, enum_id, 999];
+    for local in &locals {
+        for &tid in &targets {
+            assert_eq!(
+                kind_compatible(local, &btf, tid),
+                kind_compatible_reference(local, &btf, tid),
+                "local={local:?} tid={tid}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn core_kind_compatible_abba() {
+    use vesper_ebpf::core::{kind_compatible, kind_compatible_reference};
+
+    const ITERS: usize = 1000;
+    const EPOCHS: usize = 15;
+    let mut b = BtfBuilder::new();
+    let int_id = b.int("int", 4, false);
+    let struct_id = b.aggregate_bits("s", false, 4, &[]);
+    let btf = Btf::parse(&b.finish()).unwrap();
+    let local = LocalType::Struct {
+        name: "s".into(),
+        union: false,
+        size: 4,
+        members: vec![],
+    };
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        std::hint::black_box(kind_compatible(
+            std::hint::black_box(&local),
+            std::hint::black_box(&btf),
+            struct_id,
+        ));
+        std::hint::black_box(kind_compatible(
+            std::hint::black_box(&local),
+            std::hint::black_box(&btf),
+            int_id,
+        ));
+    };
+    let rust = || {
+        std::hint::black_box(kind_compatible_reference(
+            std::hint::black_box(&local),
+            std::hint::black_box(&btf),
+            struct_id,
+        ));
+        std::hint::black_box(kind_compatible_reference(
+            std::hint::black_box(&local),
+            std::hint::black_box(&btf),
+            int_id,
+        ));
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "core::kind_compatible port/rust median {:.2}x [{:.2}, {:.2}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}
