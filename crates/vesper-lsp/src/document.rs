@@ -1,6 +1,14 @@
 use std::sync::Arc;
 use vesper_span::{LineIndex, Range};
 
+// The work a mutation charges per byte: `open` per text byte, `change` per byte
+// of the old text it copies, of the text a range is resolved in and of each
+// candidate text.
+const OPEN_WORK_PER_BYTE: usize = 3;
+const COPY_WORK_PER_BYTE: usize = 2;
+const RANGE_WORK_PER_BYTE: usize = 2;
+const CANDIDATE_WORK_PER_BYTE: usize = 4;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StoreLimits {
     pub max_document_bytes: usize,
@@ -210,7 +218,11 @@ impl DocumentStore {
         }
         let total = self.text_size(text.len(), 0)?;
         let revision = self.next_revision()?;
-        work.spend(text.len().checked_mul(3).ok_or(StoreError::WorkLimit)?)?;
+        work.spend(
+            text.len()
+                .checked_mul(OPEN_WORK_PER_BYTE)
+                .ok_or(StoreError::WorkLimit)?,
+        )?;
         let mut owned_uri = String::new();
         owned_uri
             .try_reserve_exact(uri.len())
@@ -253,7 +265,12 @@ impl DocumentStore {
         let mut work = Work(self.limits.max_work);
         work.spend(uri.len())?;
         work.spend(self.lookup_work()?)?;
-        work.spend(old.text.len().checked_mul(2).ok_or(StoreError::WorkLimit)?)?;
+        work.spend(
+            old.text
+                .len()
+                .checked_mul(COPY_WORK_PER_BYTE)
+                .ok_or(StoreError::WorkLimit)?,
+        )?;
         // Rebuilding the initial index avoids a mutable/shared index or a Clone
         // requirement. Both old and candidate retain immutable source ownership.
         let mut text = Arc::clone(&old.text);
@@ -263,7 +280,11 @@ impl DocumentStore {
         for change in changes {
             work.spend(1)?;
             let (start, end) = if let Some(range) = change.range {
-                work.spend(text.len().checked_mul(2).ok_or(StoreError::WorkLimit)?)?;
+                work.spend(
+                    text.len()
+                        .checked_mul(RANGE_WORK_PER_BYTE)
+                        .ok_or(StoreError::WorkLimit)?,
+                )?;
                 let span = index.span(range).map_err(StoreError::Index)?;
                 if let Some(expected) = change.range_length {
                     work.spend(span.end - span.start)?;
@@ -284,7 +305,10 @@ impl DocumentStore {
                 .and_then(|v| v.checked_add(change.text.len()))
                 .ok_or(StoreError::DocumentLimit)?;
             total = self.text_size(n, old.text.len())?;
-            work.spend(n.checked_mul(4).ok_or(StoreError::WorkLimit)?)?;
+            work.spend(
+                n.checked_mul(CANDIDATE_WORK_PER_BYTE)
+                    .ok_or(StoreError::WorkLimit)?,
+            )?;
             let mut candidate = String::new();
             candidate
                 .try_reserve_exact(n)

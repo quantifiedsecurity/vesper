@@ -28,6 +28,10 @@ pub use runtime::{
     leaked_submissions,
 };
 
+/// Makes [`test_context`] panic when set to [`REQUIRE_ON`].
+const REQUIRE_VAR: &str = "VESPER_GPU_REQUIRE";
+const REQUIRE_ON: &str = "1";
+
 /// Opens the default device, or `None` with the reason printed to stderr
 /// when no Vulkan device is present. With `VESPER_GPU_REQUIRE=1` (set by the
 /// GPU compute CI workflow) an unavailable device panics instead, so the
@@ -36,8 +40,8 @@ pub fn test_context() -> Option<Context> {
     match Context::new() {
         Ok(ctx) => Some(ctx),
         Err(GpuError::Unavailable(reason)) => {
-            if std::env::var("VESPER_GPU_REQUIRE").is_ok_and(|v| v == "1") {
-                panic!("VESPER_GPU_REQUIRE=1 but the GPU is unavailable: {reason}");
+            if std::env::var(REQUIRE_VAR).is_ok_and(|v| v == REQUIRE_ON) {
+                panic!("{REQUIRE_VAR}={REQUIRE_ON} but the GPU is unavailable: {reason}");
             }
             eprintln!("GPU unavailable, test not run: {reason}");
             None

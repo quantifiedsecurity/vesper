@@ -30,6 +30,26 @@ impl std::fmt::Display for ShaderError {
 
 impl std::error::Error for ShaderError {}
 
+/// One of the crate's own kernels: its committed SPIR-V module, entry point
+/// and binding interface, as [`Context::kernel`](crate::runtime::Context)
+/// creates it.
+pub(crate) struct KernelSpec {
+    pub(crate) entry: &'static str,
+    pub(crate) spirv: &'static [u8],
+    /// Storage buffers bound at set 0, bindings `0..bindings`.
+    pub(crate) bindings: u32,
+    /// Size of the immediate block.
+    pub(crate) immediate_bytes: u32,
+}
+
+/// `Kind::Shader` details (`BadSpirv` in vesper/src/lib.ves).
+mod bad_spirv {
+    pub(super) const MALFORMED: u32 = 1;
+    pub(super) const NO_ENTRY: u32 = 2;
+    pub(super) const BINDINGS: u32 = 3;
+    pub(super) const IMMEDIATES: u32 = 4;
+}
+
 /// A module's binding interface for one compute entry point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Interface {
@@ -57,12 +77,14 @@ pub fn interface(spirv: &[u8], entry: &str) -> Result<Interface, ShaderError> {
 /// The crate's error for a Vesper `Kind::Shader` failure with `detail`.
 pub(crate) fn shader_error(detail: u32, code: i64, entry: &str) -> ShaderError {
     match detail {
-        1 => ShaderError::Malformed("not a SPIR-V module".into()),
-        2 => ShaderError::EntryPoint(format!("no compute entry point named {entry:?}")),
-        3 => ShaderError::Interface(format!(
+        bad_spirv::MALFORMED => ShaderError::Malformed("not a SPIR-V module".into()),
+        bad_spirv::NO_ENTRY => {
+            ShaderError::EntryPoint(format!("no compute entry point named {entry:?}"))
+        }
+        bad_spirv::BINDINGS => ShaderError::Interface(format!(
             "kernel {entry} binds {code} storage buffers, a different number than requested"
         )),
-        4 => ShaderError::Interface(format!(
+        bad_spirv::IMMEDIATES => ShaderError::Interface(format!(
             "kernel {entry} declares {code} immediate bytes, more than requested"
         )),
         _ => ShaderError::Interface(

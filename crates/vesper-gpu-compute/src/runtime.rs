@@ -45,6 +45,63 @@ pub const MAX_BINDINGS: u32 = 8;
 /// guaranteed minimum.
 pub const MAX_IMMEDIATE_BYTES: u32 = 128;
 
+/// Bytes of one buffer word (a `u32` or `f32`): buffers are sized in whole
+/// words.
+pub(crate) const WORD_BYTES: usize = size_of::<u32>();
+
+/// The timeline value of no submission: the semaphore's initial value, which
+/// is signalled from the start and needs no wait.
+pub(crate) const NO_SUBMISSION: u64 = 0;
+
+/// Names only the devices whose name contains its value.
+const DEVICE_VAR: &str = "VESPER_GPU_DEVICE";
+
+/// Separates the name, driver name and driver info in `device_strings`.
+const STRING_SEPARATOR: u8 = b'\0';
+
+/// The error table entry for a detail the table does not name.
+const UNKNOWN: &str = "?";
+
+/// Why a Vesper call failed (`GpuErr.kind`, `Kind` in vesper/src/lib.ves).
+pub(crate) mod kind {
+    /// No failure (`no_error`).
+    pub(crate) const NONE: u32 = 0;
+    pub(crate) const UNAVAILABLE: u32 = 1;
+    pub(crate) const VULKAN: u32 = 2;
+    pub(crate) const SHAPE: u32 = 3;
+    pub(crate) const LIMIT: u32 = 4;
+    pub(crate) const SHADER: u32 = 6;
+}
+
+/// `Kind::Unavailable` details (`Unavailable` in vesper/src/lib.ves).
+mod unavailable {
+    pub(super) const NO_LOADER: u32 = 1;
+    pub(super) const OLD_INSTANCE: u32 = 2;
+    pub(super) const CREATE_INSTANCE: u32 = 3;
+    pub(super) const MISSING_ENTRY_POINT: u32 = 5;
+}
+
+/// `VkPhysicalDeviceType` values other than `OTHER`.
+mod physical_device_type {
+    pub(super) const INTEGRATED_GPU: u64 = 1;
+    pub(super) const DISCRETE_GPU: u64 = 2;
+    pub(super) const VIRTUAL_GPU: u64 = 3;
+    pub(super) const CPU: u64 = 4;
+}
+
+/// The fields of a packed Vulkan API version (`VK_API_VERSION_MAJOR`,
+/// `_MINOR` and `_PATCH`).
+const API_MAJOR_SHIFT: u32 = 22;
+const API_MAJOR_MASK: u32 = 0x7f;
+const API_MINOR_SHIFT: u32 = 12;
+const API_MINOR_MASK: u32 = 0x3ff;
+const API_PATCH_MASK: u32 = 0xfff;
+
+/// Errors and panics shared by several calls.
+const QUEUE_POISONED: &str = "queue mutex poisoned";
+const ALREADY_SUBMITTED: &str = "recording already submitted";
+const INTERNAL_FAILURE: &str = "the Vesper GPU runtime failed internally";
+
 /// What the runtime found when it opened the device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceInfo {
@@ -81,7 +138,7 @@ pub enum DeviceType {
 /// The Vulkan calls the Vesper library reports by index (`c_*` in
 /// vesper/src/lib.ves).
 const CALLS: [&str; 23] = [
-    "?",
+    UNKNOWN,
     "vkEnumerateInstanceVersion",
     "vkEnumeratePhysicalDevices",
     "vkCreateDevice",
@@ -107,7 +164,7 @@ const CALLS: [&str; 23] = [
 ];
 /// `s_*` details.
 const SHAPES: [&str; 31] = [
-    "?",
+    UNKNOWN,
     "zero-sized buffer",
     "buffer range",
     "dispatch buffer count differs from the kernel",
@@ -142,7 +199,7 @@ const SHAPES: [&str; 31] = [
 ];
 /// `l_*` details.
 const LIMITS: [&str; 25] = [
-    "?",
+    UNKNOWN,
     "buffer size",
     "kernel storage bindings",
     "kernel immediate bytes",
@@ -172,7 +229,11 @@ const LIMITS: [&str; 25] = [
 
 fn api_parts(v: u64) -> (u32, u32, u32) {
     let v = v as u32;
-    ((v >> 22) & 0x7f, (v >> 12) & 0x3ff, v & 0xfff)
+    (
+        (v >> API_MAJOR_SHIFT) & API_MAJOR_MASK,
+        (v >> API_MINOR_SHIFT) & API_MINOR_MASK,
+        v & API_PATCH_MASK,
+    )
 }
 
 /// The entry points `@vesper/gpu-compute` looks up, in `Fns` order
@@ -228,16 +289,16 @@ const ENTRY_POINTS: [&str; 47] = [
 ];
 
 fn gpu_error(e: GpuErr, wanted: Option<&str>) -> GpuError {
-    let pick = |table: &[&'static str], i: u32| table.get(i as usize).copied().unwrap_or("?");
+    let pick = |table: &[&'static str], i: u32| table.get(i as usize).copied().unwrap_or(UNKNOWN);
     match e.kind {
-        1 => GpuError::Unavailable(match e.detail {
-            1 => "no Vulkan loader: none of libvulkan.so.1, libvulkan.so, libvulkan.1.dylib, libvulkan.dylib or libMoltenVK.dylib could be opened".into(),
-            2 => {
+        kind::UNAVAILABLE => GpuError::Unavailable(match e.detail {
+            unavailable::NO_LOADER => "no Vulkan loader: none of libvulkan.so.1, libvulkan.so, libvulkan.1.dylib, libvulkan.dylib or libMoltenVK.dylib could be opened".into(),
+            unavailable::OLD_INSTANCE => {
                 let (major, minor, _) = api_parts(e.code as u64);
                 format!("Vulkan instance version {major}.{minor} is below 1.2")
             }
-            3 => format!("vkCreateInstance failed: VkResult {}", e.code),
-            5 => format!(
+            unavailable::CREATE_INSTANCE => format!("vkCreateInstance failed: VkResult {}", e.code),
+            unavailable::MISSING_ENTRY_POINT => format!(
                 "the Vulkan loader lacks {}",
                 pick(&ENTRY_POINTS, u32::try_from(e.code).unwrap_or(u32::MAX))
             ),
@@ -246,12 +307,12 @@ fn gpu_error(e: GpuErr, wanted: Option<&str>) -> GpuError {
                 None => "no Vulkan 1.2 compute device with timeline semaphores".into(),
             },
         }),
-        2 => GpuError::Vulkan {
+        kind::VULKAN => GpuError::Vulkan {
             call: pick(&CALLS, e.detail),
             code: e.code as i32,
         },
-        3 => GpuError::Shape(pick(&SHAPES, e.detail)),
-        4 => GpuError::Limit(pick(&LIMITS, e.detail)),
+        kind::SHAPE => GpuError::Shape(pick(&SHAPES, e.detail)),
+        kind::LIMIT => GpuError::Limit(pick(&LIMITS, e.detail)),
         _ => GpuError::Unsupported("no host-visible coherent memory type for storage buffers"),
     }
 }
@@ -270,7 +331,7 @@ macro_rules! vesper {
     ($call:expr, $err:ident, $wanted:expr) => {
         $call.map_err(|e| match e {
             binding::$err::GpuErr(g) => gpu_error(g, $wanted),
-            other => panic!("the Vesper GPU runtime failed internally: {other:?}"),
+            other => panic!("{INTERNAL_FAILURE}: {other:?}"),
         })
     };
 }
@@ -308,7 +369,7 @@ impl std::fmt::Debug for Context {
 fn wait_error(e: binding::WaitValueError) -> GpuError {
     match e {
         binding::WaitValueError::GpuErr(g) => gpu_error(g, None),
-        other => panic!("the Vesper GPU runtime failed internally: {other:?}"),
+        other => panic!("{INTERNAL_FAILURE}: {other:?}"),
     }
 }
 
@@ -323,7 +384,7 @@ impl Context {
     /// The loader is opened at run time, so a host without one gets
     /// [`GpuError::Unavailable`] too.
     pub fn new() -> Result<Self, GpuError> {
-        let wanted = std::env::var("VESPER_GPU_DEVICE").ok();
+        let wanted = std::env::var(DEVICE_VAR).ok();
         let dev = vesper!(
             binding::open(wanted.as_deref().unwrap_or("")),
             OpenError,
@@ -333,20 +394,20 @@ impl Context {
             Ok(s) => s,
             Err(e) => {
                 binding::close(dev);
-                panic!("the Vesper GPU runtime failed internally: {e:?}");
+                panic!("{INTERNAL_FAILURE}: {e:?}");
             }
         };
         let mut parts = strings
-            .split(|b| *b == 0)
+            .split(|b| *b == STRING_SEPARATOR)
             .map(|s| String::from_utf8_lossy(s).into_owned());
         let name = parts.next().unwrap_or_default();
         let driver_name = parts.next().unwrap_or_default();
         let driver_info = parts.next().unwrap_or_default();
         let device_type = match dev.device_type {
-            1 => DeviceType::IntegratedGpu,
-            2 => DeviceType::DiscreteGpu,
-            3 => DeviceType::VirtualGpu,
-            4 => DeviceType::Cpu,
+            physical_device_type::INTEGRATED_GPU => DeviceType::IntegratedGpu,
+            physical_device_type::DISCRETE_GPU => DeviceType::DiscreteGpu,
+            physical_device_type::VIRTUAL_GPU => DeviceType::VirtualGpu,
+            physical_device_type::CPU => DeviceType::Cpu,
             _ => DeviceType::Other,
         };
         let info = DeviceInfo {
@@ -362,7 +423,7 @@ impl Context {
             inner: Arc::new(DeviceInner {
                 dev,
                 queue: Mutex::new(()),
-                issued: AtomicU64::new(0),
+                issued: AtomicU64::new(NO_SUBMISSION),
                 info,
             }),
         })
@@ -391,7 +452,7 @@ impl Context {
     /// A storage buffer holding `data`.
     pub fn buffer_from<T: bytemuck::Pod>(&self, data: &[T]) -> Result<Buffer, GpuError> {
         let bytes = std::mem::size_of_val(data) as u64;
-        let mut buffer = Buffer::new(self, bytes.max(4))?;
+        let mut buffer = Buffer::new(self, bytes.max(WORD_BYTES as u64))?;
         buffer.write(0, data)?;
         Ok(buffer)
     }
@@ -399,14 +460,8 @@ impl Context {
     /// Creates a compute pipeline for one of the crate's own kernels: the
     /// committed SPIR-V that `tests/spirv.rs` checks is naga's validated
     /// output for the WGSL beside it.
-    pub(crate) fn kernel(
-        &self,
-        spirv: &[u8],
-        entry: &str,
-        bindings: u32,
-        immediate_bytes: u32,
-    ) -> Result<Kernel, GpuError> {
-        self.create_kernel(spirv, entry, bindings, immediate_bytes)
+    pub(crate) fn kernel(&self, spec: &shader::KernelSpec) -> Result<Kernel, GpuError> {
+        self.create_kernel(spec.spirv, spec.entry, spec.bindings, spec.immediate_bytes)
     }
 
     /// Creates a compute pipeline for entry point `entry` of the SPIR-V 1.3
@@ -453,11 +508,11 @@ impl Context {
             u64::from(immediate_bytes),
         )
         .map_err(|e| match e {
-            binding::KernelNewError::GpuErr(g) if g.kind == 6 => {
+            binding::KernelNewError::GpuErr(g) if g.kind == kind::SHADER => {
                 GpuError::Shader(shader::shader_error(g.detail, g.code, entry))
             }
             binding::KernelNewError::GpuErr(g) => gpu_error(g, None),
-            other => panic!("the Vesper GPU runtime failed internally: {other:?}"),
+            other => panic!("{INTERNAL_FAILURE}: {other:?}"),
         })?;
         Ok(Kernel {
             inner: Arc::new(KernelInner {
@@ -492,16 +547,16 @@ impl Context {
         let _queue = inner
             .queue
             .lock()
-            .map_err(|_| GpuError::Shape("queue mutex poisoned"))?;
+            .map_err(|_| GpuError::Shape(QUEUE_POISONED))?;
         for b in buffers {
             let value = b.inner.busy_until.load(Ordering::Acquire);
-            if value != 0 {
+            if value != NO_SUBMISSION {
                 binding::wait_value(inner.dev, value).map_err(wait_error)?;
             }
         }
         let previous = inner.issued.load(Ordering::Acquire);
         let (value, result) = run(inner.dev, previous);
-        if value != 0 {
+        if value != NO_SUBMISSION {
             for b in buffers {
                 b.inner.busy_until.fetch_max(value, Ordering::AcqRel);
             }
@@ -562,7 +617,7 @@ impl Buffer {
             inner: Arc::new(BufferInner {
                 ctx: ctx.inner.clone(),
                 buf,
-                busy_until: AtomicU64::new(0),
+                busy_until: AtomicU64::new(NO_SUBMISSION),
             }),
         })
     }
@@ -585,9 +640,9 @@ impl Buffer {
         let _queue = ctx
             .queue
             .lock()
-            .map_err(|_| GpuError::Shape("queue mutex poisoned"))?;
+            .map_err(|_| GpuError::Shape(QUEUE_POISONED))?;
         let value = self.inner.busy_until.load(Ordering::Acquire);
-        if value != 0 {
+        if value != NO_SUBMISSION {
             binding::wait_value(ctx.dev, value).map_err(wait_error)?;
         }
         copy(self.inner.buf).map_err(|g| gpu_error(g, None))
@@ -609,7 +664,7 @@ impl Buffer {
 
     /// The whole buffer as `u32` words.
     pub fn to_u32(&self) -> Result<Vec<u32>, GpuError> {
-        let mut out = vec![0u32; (self.inner.buf.len / 4) as usize];
+        let mut out = vec![0u32; (self.inner.buf.len / WORD_BYTES as u64) as usize];
         self.read(0, &mut out)?;
         Ok(out)
     }
@@ -694,7 +749,7 @@ impl Drop for Commands {
         if let Some(rec) = self.rec.take()
             && let Err(e) = binding::rec_free(self.ctx.dev, &rec)
         {
-            panic!("the Vesper GPU runtime failed internally: {e:?}");
+            panic!("{INTERNAL_FAILURE}: {e:?}");
         }
     }
 }
@@ -737,7 +792,7 @@ impl<'a> Recording<'a> {
             .commands
             .rec
             .as_mut()
-            .ok_or(GpuError::Shape("recording already submitted"))?;
+            .ok_or(GpuError::Shape(ALREADY_SUBMITTED))?;
         vesper!(
             binding::rec_dispatch(
                 self.ctx.inner.dev,
@@ -789,7 +844,7 @@ impl<'a> Recording<'a> {
             .commands
             .rec
             .as_mut()
-            .ok_or(GpuError::Shape("recording already submitted"))?;
+            .ok_or(GpuError::Shape(ALREADY_SUBMITTED))?;
         let recorded = record(dev, rec, false);
         // Kept even when `record` failed part way: the command buffer may
         // already name them.
@@ -812,13 +867,13 @@ impl<'a> Recording<'a> {
         let queue = inner
             .queue
             .lock()
-            .map_err(|_| GpuError::Shape("queue mutex poisoned"))?;
+            .map_err(|_| GpuError::Shape(QUEUE_POISONED))?;
         let previous = inner.issued.load(Ordering::Acquire);
         let rec = self
             .commands
             .rec
             .as_ref()
-            .ok_or(GpuError::Shape("recording already submitted"))?;
+            .ok_or(GpuError::Shape(ALREADY_SUBMITTED))?;
         // On failure nothing was handed to the device; the recording's
         // resources are freed when `self` drops.
         let value = vesper!(

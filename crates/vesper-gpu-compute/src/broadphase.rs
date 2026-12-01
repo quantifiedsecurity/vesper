@@ -19,13 +19,25 @@ use vesper_kinetic::lbvh::{Aabb, LbvhError};
 
 use crate::error::GpuError;
 use crate::runtime::binding::{self, BpBuffers, BpKernels};
-use crate::runtime::{Buffer, Context, Kernel, port_error};
+use crate::runtime::{Buffer, Context, Kernel, NO_SUBMISSION, WORD_BYTES, kind, port_error};
+use crate::shader::KernelSpec;
 
 /// Largest number of boxes one broadphase accepts. With 65,536 boxes the
 /// pair count stays below 2^31, so `u32` counts and offsets cannot overflow.
 pub const MAX_PRIMITIVES: usize = 1 << 16;
 /// Largest pair capacity (2^24 pairs, 128 MiB of output).
 pub const MAX_PAIRS: usize = 1 << 24;
+
+/// `f32` bounds per box: min xyz, then max xyz.
+const BOX_WORDS: usize = 6;
+/// Boxes in a pair; the pair output holds one `u32` index word per box.
+const PAIR_BOXES: usize = 2;
+/// What `bp_check` returns when every box is valid (otherwise 1 + the index
+/// of the first invalid box).
+const ALL_VALID: u64 = 0;
+/// The immediate block of every broadphase kernel: four `u32`s (`Params` in
+/// `shaders/broadphase.wgsl`).
+const IMMEDIATE_BYTES: u32 = 16;
 
 const KEYS: &str = concat!(
     include_str!("shaders/broadphase.wgsl"),
@@ -47,10 +59,10 @@ const SCAN: &str = concat!(
 /// Every WGSL source of this module with its entry point: the sources the
 /// committed SPIR-V is compiled from (`tests/spirv.rs`).
 pub const SOURCES: [(&str, &str); 4] = [
-    ("keys_main", KEYS),
-    ("sort_main", SORT),
-    ("sweep_main", SWEEP),
-    ("scan_main", SCAN),
+    (KEYS_KERNEL.entry, KEYS),
+    (SORT_KERNEL.entry, SORT),
+    (SWEEP_KERNEL.entry, SWEEP),
+    (SCAN_KERNEL.entry, SCAN),
 ];
 
 const KEYS_SPV: &[u8] = include_bytes!("shaders/spirv/keys_main.spv");
@@ -58,13 +70,38 @@ const SORT_SPV: &[u8] = include_bytes!("shaders/spirv/sort_main.spv");
 const SWEEP_SPV: &[u8] = include_bytes!("shaders/spirv/sweep_main.spv");
 const SCAN_SPV: &[u8] = include_bytes!("shaders/spirv/scan_main.spv");
 
+const KEYS_KERNEL: KernelSpec = KernelSpec {
+    entry: "keys_main",
+    spirv: KEYS_SPV,
+    bindings: 3,
+    immediate_bytes: IMMEDIATE_BYTES,
+};
+const SORT_KERNEL: KernelSpec = KernelSpec {
+    entry: "sort_main",
+    spirv: SORT_SPV,
+    bindings: 2,
+    immediate_bytes: IMMEDIATE_BYTES,
+};
+const SWEEP_KERNEL: KernelSpec = KernelSpec {
+    entry: "sweep_main",
+    spirv: SWEEP_SPV,
+    bindings: 6,
+    immediate_bytes: IMMEDIATE_BYTES,
+};
+const SCAN_KERNEL: KernelSpec = KernelSpec {
+    entry: "scan_main",
+    spirv: SCAN_SPV,
+    bindings: 2,
+    immediate_bytes: IMMEDIATE_BYTES,
+};
+
 /// The committed SPIR-V of every kernel of this module with its entry point,
 /// in the order of [`SOURCES`].
 pub const SPIRV: [(&str, &[u8]); 4] = [
-    ("keys_main", KEYS_SPV),
-    ("sort_main", SORT_SPV),
-    ("sweep_main", SWEEP_SPV),
-    ("scan_main", SCAN_SPV),
+    (KEYS_KERNEL.entry, KEYS_KERNEL.spirv),
+    (SORT_KERNEL.entry, SORT_KERNEL.spirv),
+    (SWEEP_KERNEL.entry, SWEEP_KERNEL.spirv),
+    (SCAN_KERNEL.entry, SCAN_KERNEL.spirv),
 ];
 
 /// Broadphase failures: the CPU broadphase's own typed errors where the
@@ -127,21 +164,21 @@ impl GpuBroadphase {
             return Err(GpuError::Limit("broadphase pair capacity").into());
         }
         let padded = capacity.next_power_of_two();
-        let words = |n: usize| ctx.buffer((n * 4) as u64);
+        let words = |n: usize| ctx.buffer((n * WORD_BYTES) as u64);
         Ok(Self {
             ctx: ctx.clone(),
-            keys_kernel: ctx.kernel(KEYS_SPV, "keys_main", 3, 16)?,
-            sort_kernel: ctx.kernel(SORT_SPV, "sort_main", 2, 16)?,
-            sweep_kernel: ctx.kernel(SWEEP_SPV, "sweep_main", 6, 16)?,
-            scan_kernel: ctx.kernel(SCAN_SPV, "scan_main", 2, 16)?,
+            keys_kernel: ctx.kernel(&KEYS_KERNEL)?,
+            sort_kernel: ctx.kernel(&SORT_KERNEL)?,
+            sweep_kernel: ctx.kernel(&SWEEP_KERNEL)?,
+            scan_kernel: ctx.kernel(&SCAN_KERNEL)?,
             capacity,
             max_pairs,
-            boxes: words(capacity * 6)?,
+            boxes: words(capacity * BOX_WORDS)?,
             keys: words(padded)?,
             ids: words(padded)?,
             counts: words(capacity)?,
             offsets: words(capacity + 1)?,
-            pairs: words(max_pairs * 2)?,
+            pairs: words(max_pairs * PAIR_BOXES)?,
             last: Vec::new(),
         })
     }
@@ -170,19 +207,19 @@ impl GpuBroadphase {
             }));
         }
         let n = boxes.len();
-        let mut words = Vec::with_capacity(n * 24);
+        let mut words = Vec::with_capacity(n * BOX_WORDS * WORD_BYTES);
         for b in boxes {
             for v in b.min.iter().chain(&b.max) {
                 words.extend_from_slice(&v.to_bits().to_le_bytes());
             }
         }
         let bad = binding::bp_check(&words, n as u64).unwrap_or_else(|e| internal(e));
-        if bad != 0 {
+        if bad != ALL_VALID {
             return Err(BroadphaseError::Kinetic(LbvhError::InvalidBox {
                 index: (bad - 1) as usize,
             }));
         }
-        if n < 2 {
+        if n < PAIR_BOXES {
             return Ok(());
         }
         let kernels = BpKernels {
@@ -211,10 +248,10 @@ impl GpuBroadphase {
         let total = self.ctx.submit_with(&buffers, |dev, previous| {
             match binding::bp_run(dev, kernels, raw, &words, n as u64, max_pairs, previous) {
                 // A failed wait still reports the value it submitted.
-                Ok(run) if run.err.kind != 0 => (run.value, Err(port_error(run.err))),
+                Ok(run) if run.err.kind != kind::NONE => (run.value, Err(port_error(run.err))),
                 Ok(run) => (run.value, Ok(run.total)),
                 // Raised only before anything was submitted.
-                Err(binding::BpRunError::GpuErr(g)) => (0, Err(port_error(g))),
+                Err(binding::BpRunError::GpuErr(g)) => (NO_SUBMISSION, Err(port_error(g))),
                 Err(e) => internal(e),
             }
         })?;
@@ -224,10 +261,10 @@ impl GpuBroadphase {
                 capacity: self.max_pairs,
             }));
         }
-        let mut raw = vec![0u32; total * 2];
+        let mut raw = vec![0u32; total * PAIR_BOXES];
         self.pairs.read(0, &mut raw)?;
         self.last
-            .extend(raw.as_chunks::<2>().0.iter().map(|p| (p[0], p[1])));
+            .extend(raw.as_chunks::<PAIR_BOXES>().0.iter().map(|p| (p[0], p[1])));
         out.extend_from_slice(&self.last);
         out.sort_unstable();
         Ok(())

@@ -24,13 +24,29 @@ use vesper_tensor::quant::Matrix;
 
 use crate::error::GpuError;
 use crate::runtime::binding::{self, StepModel, StepSession, StepShape, TensorKs};
-use crate::runtime::{Buffer, Context, Kernel, Recording, port_error};
+use crate::runtime::{Buffer, Context, Kernel, Recording, WORD_BYTES, port_error};
+use crate::shader::KernelSpec;
 
 /// Longest sequence the attention kernel accepts (its workgroup score
 /// buffer holds 2048 floats, 8 KiB of the 16 KiB Vulkan guarantees).
 pub const MAX_ATTENTION_TOKENS: usize = 2048;
 /// Largest head width the attention kernel accepts.
 pub const MAX_HEAD_DIM: usize = 1024;
+
+/// Lanes RoPE rotates together: a head's width is a whole number of pairs,
+/// each with one frequency.
+const ROPE_PAIR: usize = 2;
+/// Words per layer in `tk_step`'s `layers` (`LAYER_WORDS` in
+/// vesper/src/lib.ves): (buffer, length) of the layer's nine weights and the
+/// cache's keys and values.
+const LAYER_WORDS: usize = 22;
+/// Dispatches of one decode step: per layer, then the final RMSNorm and
+/// classifier (`tk_step`).
+const DISPATCHES_PER_LAYER: usize = 14;
+const FINAL_DISPATCHES: usize = 2;
+/// Limits named by more than one check.
+const KV_PAGES: &str = "K/V pages";
+const KV_CACHE_SIZE: &str = "K/V cache size";
 
 const MATMUL: &str = include_str!("shaders/matmul.wgsl");
 const RMS_NORM: &str = include_str!("shaders/rms_norm.wgsl");
@@ -42,12 +58,12 @@ const ATTENTION: &str = include_str!("shaders/attention.wgsl");
 /// Every WGSL source of this module with its entry point: the sources the
 /// committed SPIR-V is compiled from (`tests/spirv.rs`).
 pub const SOURCES: [(&str, &str); 6] = [
-    ("matmul", MATMUL),
-    ("rms_norm", RMS_NORM),
-    ("rope", ROPE),
-    ("swiglu", SWIGLU),
-    ("kv_write", KV_WRITE),
-    ("attention", ATTENTION),
+    (MATMUL_KERNEL.entry, MATMUL),
+    (RMS_NORM_KERNEL.entry, RMS_NORM),
+    (ROPE_KERNEL.entry, ROPE),
+    (SWIGLU_KERNEL.entry, SWIGLU),
+    (KV_WRITE_KERNEL.entry, KV_WRITE),
+    (ATTENTION_KERNEL.entry, ATTENTION),
 ];
 
 const MATMUL_SPV: &[u8] = include_bytes!("shaders/spirv/matmul.spv");
@@ -57,15 +73,52 @@ const SWIGLU_SPV: &[u8] = include_bytes!("shaders/spirv/swiglu.spv");
 const KV_WRITE_SPV: &[u8] = include_bytes!("shaders/spirv/kv_write.spv");
 const ATTENTION_SPV: &[u8] = include_bytes!("shaders/spirv/attention.spv");
 
+const MATMUL_KERNEL: KernelSpec = KernelSpec {
+    entry: "matmul",
+    spirv: MATMUL_SPV,
+    bindings: 3,
+    immediate_bytes: 16,
+};
+const RMS_NORM_KERNEL: KernelSpec = KernelSpec {
+    entry: "rms_norm",
+    spirv: RMS_NORM_SPV,
+    bindings: 3,
+    immediate_bytes: 8,
+};
+const ROPE_KERNEL: KernelSpec = KernelSpec {
+    entry: "rope",
+    spirv: ROPE_SPV,
+    bindings: 2,
+    immediate_bytes: 12,
+};
+const SWIGLU_KERNEL: KernelSpec = KernelSpec {
+    entry: "swiglu",
+    spirv: SWIGLU_SPV,
+    bindings: 2,
+    immediate_bytes: 4,
+};
+const KV_WRITE_KERNEL: KernelSpec = KernelSpec {
+    entry: "kv_write",
+    spirv: KV_WRITE_SPV,
+    bindings: 5,
+    immediate_bytes: 8,
+};
+const ATTENTION_KERNEL: KernelSpec = KernelSpec {
+    entry: "attention",
+    spirv: ATTENTION_SPV,
+    bindings: 5,
+    immediate_bytes: 16,
+};
+
 /// The committed SPIR-V of every kernel of this module with its entry point,
 /// in the order of [`SOURCES`].
 pub const SPIRV: [(&str, &[u8]); 6] = [
-    ("matmul", MATMUL_SPV),
-    ("rms_norm", RMS_NORM_SPV),
-    ("rope", ROPE_SPV),
-    ("swiglu", SWIGLU_SPV),
-    ("kv_write", KV_WRITE_SPV),
-    ("attention", ATTENTION_SPV),
+    (MATMUL_KERNEL.entry, MATMUL_KERNEL.spirv),
+    (RMS_NORM_KERNEL.entry, RMS_NORM_KERNEL.spirv),
+    (ROPE_KERNEL.entry, ROPE_KERNEL.spirv),
+    (SWIGLU_KERNEL.entry, SWIGLU_KERNEL.spirv),
+    (KV_WRITE_KERNEL.entry, KV_WRITE_KERNEL.spirv),
+    (ATTENTION_KERNEL.entry, ATTENTION_KERNEL.spirv),
 ];
 
 fn u32_of(v: usize, what: &'static str) -> Result<u32, GpuError> {
@@ -97,12 +150,12 @@ pub struct TensorKernels {
 impl TensorKernels {
     pub fn new(ctx: &Context) -> Result<Self, GpuError> {
         Ok(Self {
-            matmul: ctx.kernel(MATMUL_SPV, "matmul", 3, 16)?,
-            rms_norm: ctx.kernel(RMS_NORM_SPV, "rms_norm", 3, 8)?,
-            rope: ctx.kernel(ROPE_SPV, "rope", 2, 12)?,
-            swiglu: ctx.kernel(SWIGLU_SPV, "swiglu", 2, 4)?,
-            kv_write: ctx.kernel(KV_WRITE_SPV, "kv_write", 5, 8)?,
-            attention: ctx.kernel(ATTENTION_SPV, "attention", 5, 16)?,
+            matmul: ctx.kernel(&MATMUL_KERNEL)?,
+            rms_norm: ctx.kernel(&RMS_NORM_KERNEL)?,
+            rope: ctx.kernel(&ROPE_KERNEL)?,
+            swiglu: ctx.kernel(&SWIGLU_KERNEL)?,
+            kv_write: ctx.kernel(&KV_WRITE_KERNEL)?,
+            attention: ctx.kernel(&ATTENTION_KERNEL)?,
         })
     }
 
@@ -323,14 +376,14 @@ impl TensorKernels {
 /// RoPE frequencies `base^(-i / head_dim)` for even `i < head_dim`, by
 /// exactly the CPU formula of `vesper_tensor::ops::rope`.
 pub fn rope_frequencies(head_dim: usize, base: f32) -> Result<Vec<f32>, GpuError> {
-    if head_dim == 0 || !head_dim.is_multiple_of(2) {
+    if head_dim == 0 || !head_dim.is_multiple_of(ROPE_PAIR) {
         return Err(GpuError::Shape("rope head_dim must be positive and even"));
     }
     if !(base.is_finite() && base > 1.0) {
         return Err(GpuError::Shape("rope base"));
     }
     Ok((0..head_dim)
-        .step_by(2)
+        .step_by(ROPE_PAIR)
         .map(|i| 1.0 / base.powf(i as f32 / head_dim as f32))
         .collect())
 }
@@ -454,9 +507,9 @@ impl GpuModel {
             return Err(GpuError::Limit("sequence length"));
         }
         if position.is_multiple_of(TOKENS_PER_PAGE) {
-            let page = cache.free.pop().ok_or(GpuError::Limit("K/V pages"))?;
+            let page = cache.free.pop().ok_or(GpuError::Limit(KV_PAGES))?;
             let slot = position / TOKENS_PER_PAGE;
-            session.table.write((slot * 4) as u64, &[page])?;
+            session.table.write((slot * WORD_BYTES) as u64, &[page])?;
             session.pages.push(page);
         }
         session
@@ -513,7 +566,7 @@ impl GpuModel {
             &self.classifier,
             &self.freqs,
         ];
-        let mut layers = Vec::with_capacity(self.layers.len() * 22);
+        let mut layers = Vec::with_capacity(self.layers.len() * LAYER_WORDS);
         for (l, layer) in self.layers.iter().enumerate() {
             let own = [
                 &layer.rms_attention,
@@ -540,7 +593,7 @@ impl GpuModel {
         rec.record_with(
             &k.all(),
             &buffers,
-            14 * self.layers.len() + 2,
+            DISPATCHES_PER_LAYER * self.layers.len() + FINAL_DISPATCHES,
             |dev, r, dry| {
                 vesper!(
                     binding::tk_step(dev, r, kernels, step, raw_session, model, &layers, dry),
@@ -615,14 +668,14 @@ impl GpuKvCache {
         if pages == 0 {
             return Err(GpuError::Shape("K/V cache with zero pages"));
         }
-        u32_of(pages, "K/V pages")?;
+        u32_of(pages, KV_PAGES)?;
         let c = model.config;
         let floats = pages
             .checked_mul(TOKENS_PER_PAGE * c.kv_dim())
-            .ok_or(GpuError::Limit("K/V cache size"))?;
+            .ok_or(GpuError::Limit(KV_CACHE_SIZE))?;
         let bytes = (floats as u64)
-            .checked_mul(4)
-            .ok_or(GpuError::Limit("K/V cache size"))?;
+            .checked_mul(WORD_BYTES as u64)
+            .ok_or(GpuError::Limit(KV_CACHE_SIZE))?;
         let mut keys = Vec::with_capacity(c.layers);
         let mut values = Vec::with_capacity(c.layers);
         for _ in 0..c.layers {
@@ -656,7 +709,7 @@ impl GpuKvCache {
         }
         let c = self.config;
         let ctx = &model.ctx;
-        let f = |n: usize| ctx.buffer((n * 4) as u64);
+        let f = |n: usize| ctx.buffer((n * WORD_BYTES) as u64);
         Ok(GpuSession {
             cache: self.id,
             position: 0,

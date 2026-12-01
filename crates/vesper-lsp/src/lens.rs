@@ -16,6 +16,21 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Bytes in the source hash that keys a [`ProofLedger`] entry.
+const SOURCE_HASH_BYTES: usize = 32;
+/// The most entries a [`ProofLedger`] may be built to hold.
+const MAX_LEDGER_ENTRIES: usize = 4096;
+/// The most requests [`PendingRequests`] may be built to track.
+const MAX_PENDING: usize = 1024;
+/// The longest delay a [`Debouncer`] may be built with.
+const MAX_DEBOUNCE_DELAY: Duration = Duration::from_secs(60);
+/// The most documents a [`Debouncer`] may be built to track.
+const MAX_DEBOUNCE_ENTRIES: usize = 4096;
+/// The longest string request ID [`cancel_params`] accepts, in bytes.
+const MAX_CANCEL_ID_BYTES: usize = 1024;
+/// The `$/cancelRequest` parameter naming the request to cancel.
+const CANCEL_ID_FIELD: &str = "id";
+
 /// Completion order. Lower tiers sort first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CompletionTier {
@@ -204,14 +219,14 @@ impl ProofStatus {
 /// function name. A new source hash never inherits an older outcome.
 #[derive(Debug)]
 pub struct ProofLedger {
-    entries: BTreeMap<([u8; 32], String), (u64, ProofStatus)>,
+    entries: BTreeMap<([u8; SOURCE_HASH_BYTES], String), (u64, ProofStatus)>,
     max_entries: usize,
     clock: u64,
 }
 impl ProofLedger {
     /// `max_entries` must be between 1 and 4096.
     pub fn new(max_entries: usize) -> Result<Self, LensError> {
-        if max_entries == 0 || max_entries > 4096 {
+        if max_entries == 0 || max_entries > MAX_LEDGER_ENTRIES {
             return Err(LensError::InvalidLimits);
         }
         Ok(Self {
@@ -220,14 +235,14 @@ impl ProofLedger {
             clock: 0,
         })
     }
-    pub fn status(&self, source: [u8; 32], function: &str) -> ProofStatus {
+    pub fn status(&self, source: [u8; SOURCE_HASH_BYTES], function: &str) -> ProofStatus {
         self.entries
             .get(&(source, function.to_owned()))
             .map(|(_, status)| status.clone())
             .unwrap_or(ProofStatus::NotAttempted)
     }
     /// Record an outcome, evicting the oldest entry when full.
-    pub fn record(&mut self, source: [u8; 32], function: &str, status: ProofStatus) {
+    pub fn record(&mut self, source: [u8; SOURCE_HASH_BYTES], function: &str, status: ProofStatus) {
         self.clock += 1;
         let key = (source, function.to_owned());
         if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entries {
@@ -283,7 +298,7 @@ pub struct PendingRequests {
 impl PendingRequests {
     /// `max_pending` must be between 1 and 1024.
     pub fn new(max_pending: usize) -> Result<Self, LensError> {
-        if max_pending == 0 || max_pending > 1024 {
+        if max_pending == 0 || max_pending > MAX_PENDING {
             return Err(LensError::InvalidLimits);
         }
         Ok(Self {
@@ -388,7 +403,7 @@ pub struct Debouncer {
 impl Debouncer {
     /// `delay` must be at most one minute and `max_entries` between 1 and 4096.
     pub fn new(delay: Duration, max_entries: usize) -> Result<Self, LensError> {
-        if delay > Duration::from_secs(60) || max_entries == 0 || max_entries > 4096 {
+        if delay > MAX_DEBOUNCE_DELAY || max_entries == 0 || max_entries > MAX_DEBOUNCE_ENTRIES {
             return Err(LensError::InvalidLimits);
         }
         Ok(Self {
@@ -498,8 +513,10 @@ impl Debouncer {
 
 /// Parse `$/cancelRequest` parameters.
 pub fn cancel_params(params: Option<&serde_json::Value>) -> Result<Id, LensError> {
-    match params.and_then(|params| params.get("id")) {
-        Some(serde_json::Value::String(id)) if id.len() <= 1024 => Ok(Id::String(id.clone())),
+    match params.and_then(|params| params.get(CANCEL_ID_FIELD)) {
+        Some(serde_json::Value::String(id)) if id.len() <= MAX_CANCEL_ID_BYTES => {
+            Ok(Id::String(id.clone()))
+        }
         Some(serde_json::Value::Number(id)) => id
             .as_i64()
             .and_then(|id| i32::try_from(id).ok())

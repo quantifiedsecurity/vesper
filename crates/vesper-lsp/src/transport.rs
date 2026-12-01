@@ -68,6 +68,65 @@ fn add(a: usize, b: usize) -> Result<usize> {
     a.checked_add(b).ok_or(error(ProtocolErrorKind::JsonLimit))
 }
 
+/// The JSON-RPC version every envelope carries in its `jsonrpc` member.
+const JSONRPC_VERSION: &str = "2.0";
+// Envelope member names.
+const FIELD_JSONRPC: &str = "jsonrpc";
+const FIELD_ID: &str = "id";
+const FIELD_METHOD: &str = "method";
+const FIELD_PARAMS: &str = "params";
+const FIELD_RESULT: &str = "result";
+const FIELD_ERROR: &str = "error";
+/// Every member an envelope may carry; any other member is refused.
+const ENVELOPE_FIELDS: [&str; 6] = [
+    FIELD_JSONRPC,
+    FIELD_ID,
+    FIELD_METHOD,
+    FIELD_PARAMS,
+    FIELD_RESULT,
+    FIELD_ERROR,
+];
+// Members of a response's error object.
+const FIELD_CODE: &str = "code";
+const FIELD_MESSAGE: &str = "message";
+const FIELD_DATA: &str = "data";
+/// Every member an error object may carry; any other member is refused.
+const ERROR_FIELDS: [&str; 3] = [FIELD_CODE, FIELD_MESSAGE, FIELD_DATA];
+
+// Frame headers. Names are matched without regard to ASCII case.
+const HEADER_CONTENT_LENGTH: &str = "Content-Length";
+const HEADER_CONTENT_TYPE: &str = "Content-Type";
+const HEADER_CONTENT_ENCODING: &str = "Content-Encoding";
+/// What `encode_frame` writes between a header's name and its value.
+const HEADER_NAME_SEPARATOR: &str = ": ";
+/// Ends every header line; a line holding only this ends the header block.
+const CRLF: &str = "\r\n";
+/// Ends the last header line and the header block.
+const HEADER_TERMINATOR: &str = "\r\n\r\n";
+/// The headers `encode_frame` writes: `Content-Length` only.
+const ENCODED_HEADERS: usize = 1;
+/// The printable ASCII bytes a header line may hold, besides tab.
+const FIRST_PRINTABLE_ASCII: u8 = b' ';
+const LAST_PRINTABLE_ASCII: u8 = b'~';
+/// `Content-Length` is a decimal byte count.
+const DECIMAL_RADIX: usize = 10;
+/// The media types `Content-Type` may name.
+const ACCEPTED_MIME_TYPES: [&str; 2] = ["application/vscode-jsonrpc", "application/json"];
+/// The one `Content-Type` parameter accepted.
+const CHARSET_PARAMETER: &str = "charset";
+/// The spellings of UTF-8 a `charset` parameter may use.
+const UTF8_CHARSETS: [&str; 2] = ["utf-8", "utf8"];
+/// The only `Content-Encoding` accepted: no encoding at all.
+const IDENTITY_ENCODING: &str = "identity";
+
+// Nesting depths the output budget charges: the envelope object, its
+// members, and the members of a response's error object.
+const ENVELOPE_DEPTH: usize = 1;
+const MEMBER_DEPTH: usize = 2;
+const ERROR_MEMBER_DEPTH: usize = 3;
+/// Budget nodes per object member: its key and its value.
+const NODES_PER_MEMBER: usize = 2;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProtocolLimits {
     pub max_body_bytes: usize,
@@ -207,31 +266,31 @@ impl Serialize for Envelope {
             data: Option<&'a Value>,
         }
         let mut map = serializer.serialize_map(None)?;
-        map.serialize_entry("jsonrpc", "2.0")?;
+        map.serialize_entry(FIELD_JSONRPC, JSONRPC_VERSION)?;
         match self {
             Self::Request { id, method, params } => {
-                map.serialize_entry("id", id)?;
-                map.serialize_entry("method", method)?;
+                map.serialize_entry(FIELD_ID, id)?;
+                map.serialize_entry(FIELD_METHOD, method)?;
                 if let Some(params) = params {
-                    map.serialize_entry("params", params)?;
+                    map.serialize_entry(FIELD_PARAMS, params)?;
                 }
             }
             Self::Notification { method, params } => {
-                map.serialize_entry("method", method)?;
+                map.serialize_entry(FIELD_METHOD, method)?;
                 if let Some(params) = params {
-                    map.serialize_entry("params", params)?;
+                    map.serialize_entry(FIELD_PARAMS, params)?;
                 }
             }
             Self::Response { id, payload } => {
-                map.serialize_entry("id", id)?;
+                map.serialize_entry(FIELD_ID, id)?;
                 match payload {
-                    ResponsePayload::Result(value) => map.serialize_entry("result", value)?,
+                    ResponsePayload::Result(value) => map.serialize_entry(FIELD_RESULT, value)?,
                     ResponsePayload::Error {
                         code,
                         message,
                         data,
                     } => map.serialize_entry(
-                        "error",
+                        FIELD_ERROR,
                         &RpcError {
                             code: *code,
                             message,
@@ -285,7 +344,7 @@ fn header_line<R: BufRead>(
         reader.consume(count);
         *total = all;
         if line.last() == Some(&b'\n') {
-            if !line.ends_with(b"\r\n") {
+            if !line.ends_with(CRLF.as_bytes()) {
                 return Err(error(ProtocolErrorKind::InvalidHeader));
             }
             return Ok(Some(line));
@@ -295,8 +354,9 @@ fn header_line<R: BufRead>(
 fn content_type(value: &str) -> Result<()> {
     let mut parts = value.split(';');
     let mime = parts.next().unwrap_or("").trim();
-    if !mime.eq_ignore_ascii_case("application/vscode-jsonrpc")
-        && !mime.eq_ignore_ascii_case("application/json")
+    if !ACCEPTED_MIME_TYPES
+        .iter()
+        .any(|accepted| mime.eq_ignore_ascii_case(accepted))
     {
         return Err(error(ProtocolErrorKind::UnsupportedEncoding));
     }
@@ -306,7 +366,7 @@ fn content_type(value: &str) -> Result<()> {
             .trim()
             .split_once('=')
             .ok_or(error(ProtocolErrorKind::InvalidHeader))?;
-        if !k.trim().eq_ignore_ascii_case("charset") || charset {
+        if !k.trim().eq_ignore_ascii_case(CHARSET_PARAMETER) || charset {
             return Err(error(ProtocolErrorKind::InvalidHeader));
         }
         charset = true;
@@ -318,7 +378,10 @@ fn content_type(value: &str) -> Result<()> {
         } else {
             raw
         };
-        if !value.eq_ignore_ascii_case("utf-8") && !value.eq_ignore_ascii_case("utf8") {
+        if !UTF8_CHARSETS
+            .iter()
+            .any(|utf8| value.eq_ignore_ascii_case(utf8))
+        {
             return Err(error(ProtocolErrorKind::UnsupportedEncoding));
         }
     }
@@ -334,13 +397,16 @@ pub fn read_frame<R: BufRead>(reader: &mut R, limits: ProtocolLimits) -> Result<
         let Some(line) = header_line(reader, &mut total, limits)? else {
             return Ok(None);
         };
-        if line == b"\r\n" {
+        if line == CRLF.as_bytes() {
             break;
         }
         count += 1;
         bound(count, limits.max_headers, ProtocolErrorKind::HeaderLimit)?;
-        let line = &line[..line.len() - 2];
-        if !line.iter().all(|b| matches!(b, 0x20..=0x7e | b'\t')) {
+        let line = &line[..line.len() - CRLF.len()];
+        if !line
+            .iter()
+            .all(|b| matches!(b, FIRST_PRINTABLE_ASCII..=LAST_PRINTABLE_ASCII | b'\t'))
+        {
             return Err(error(ProtocolErrorKind::InvalidHeader));
         }
         let line =
@@ -352,7 +418,7 @@ pub fn read_frame<R: BufRead>(reader: &mut R, limits: ProtocolLimits) -> Result<
             return Err(error(ProtocolErrorKind::InvalidHeader));
         }
         let value = value.trim_matches([' ', '\t']);
-        if name.eq_ignore_ascii_case("content-length") {
+        if name.eq_ignore_ascii_case(HEADER_CONTENT_LENGTH) {
             if length.is_some() {
                 return Err(error(ProtocolErrorKind::DuplicateLength));
             }
@@ -362,20 +428,20 @@ pub fn read_frame<R: BufRead>(reader: &mut R, limits: ProtocolLimits) -> Result<
             let mut n = 0usize;
             for byte in value.bytes() {
                 n = n
-                    .checked_mul(10)
+                    .checked_mul(DECIMAL_RADIX)
                     .and_then(|n| n.checked_add(usize::from(byte - b'0')))
                     .ok_or(error(ProtocolErrorKind::InvalidLength))?;
                 bound(n, limits.max_body_bytes, ProtocolErrorKind::BodyLimit)?;
             }
             length = Some(n);
-        } else if name.eq_ignore_ascii_case("content-type") {
+        } else if name.eq_ignore_ascii_case(HEADER_CONTENT_TYPE) {
             if typed {
                 return Err(error(ProtocolErrorKind::InvalidHeader));
             }
             content_type(value)?;
             typed = true;
-        } else if name.eq_ignore_ascii_case("content-encoding")
-            && !value.eq_ignore_ascii_case("identity")
+        } else if name.eq_ignore_ascii_case(HEADER_CONTENT_ENCODING)
+            && !value.eq_ignore_ascii_case(IDENTITY_ENCODING)
         {
             return Err(error(ProtocolErrorKind::UnsupportedEncoding));
         }
@@ -438,23 +504,26 @@ fn preflight_envelope(index: &IndexedJson<'_>, limits: ProtocolLimits) -> Result
     if root.kind() != Kind::Object {
         return Err(error(ProtocolErrorKind::InvalidEnvelope));
     }
-    let version = get(root, "jsonrpc", limits)?.ok_or(error(ProtocolErrorKind::InvalidEnvelope))?;
-    if version.kind() != Kind::String || !version.string().map_err(indexed_error)?.equals("2.0") {
+    let version =
+        get(root, FIELD_JSONRPC, limits)?.ok_or(error(ProtocolErrorKind::InvalidEnvelope))?;
+    if version.kind() != Kind::String
+        || !version
+            .string()
+            .map_err(indexed_error)?
+            .equals(JSONRPC_VERSION)
+    {
         return Err(error(ProtocolErrorKind::InvalidEnvelope));
     }
     for (name, _) in root.fields().map_err(indexed_error)? {
-        if !["jsonrpc", "id", "method", "params", "result", "error"]
-            .iter()
-            .any(|s| name.equals(s))
-        {
+        if !ENVELOPE_FIELDS.iter().any(|s| name.equals(s)) {
             return Err(error(ProtocolErrorKind::InvalidEnvelope));
         }
     }
-    let id = get(root, "id", limits)?;
-    let method = get(root, "method", limits)?;
-    let params = get(root, "params", limits)?;
-    let result = get(root, "result", limits)?;
-    let rpc_error = get(root, "error", limits)?;
+    let id = get(root, FIELD_ID, limits)?;
+    let method = get(root, FIELD_METHOD, limits)?;
+    let params = get(root, FIELD_PARAMS, limits)?;
+    let result = get(root, FIELD_RESULT, limits)?;
+    let rpc_error = get(root, FIELD_ERROR, limits)?;
     if let Some(method) = method {
         if method.kind() != Kind::String {
             return Err(error(ProtocolErrorKind::InvalidEnvelope));
@@ -482,16 +551,16 @@ fn preflight_envelope(index: &IndexedJson<'_>, limits: ProtocolLimits) -> Result
                 return Err(error(ProtocolErrorKind::InvalidEnvelope));
             }
             for (name, _) in rpc_error.fields().map_err(indexed_error)? {
-                if !["code", "message", "data"].iter().any(|s| name.equals(s)) {
+                if !ERROR_FIELDS.iter().any(|s| name.equals(s)) {
                     return Err(error(ProtocolErrorKind::InvalidEnvelope));
                 }
             }
-            let code =
-                get(rpc_error, "code", limits)?.ok_or(error(ProtocolErrorKind::InvalidEnvelope))?;
+            let code = get(rpc_error, FIELD_CODE, limits)?
+                .ok_or(error(ProtocolErrorKind::InvalidEnvelope))?;
             if code.kind() != Kind::Number || code.raw().parse::<i32>().is_err() {
                 return Err(error(ProtocolErrorKind::InvalidEnvelope));
             }
-            if get(rpc_error, "message", limits)?.is_none_or(|n| n.kind() != Kind::String) {
+            if get(rpc_error, FIELD_MESSAGE, limits)?.is_none_or(|n| n.kind() != Kind::String) {
                 return Err(error(ProtocolErrorKind::InvalidEnvelope));
             }
         }
@@ -538,9 +607,9 @@ pub fn parse_envelope(bytes: &[u8], limits: ProtocolLimits) -> Result<Envelope> 
     let Value::Object(mut map) = value else {
         return Err(error(ProtocolErrorKind::InvalidEnvelope));
     };
-    if let Some(Value::String(method)) = map.remove("method") {
-        let params = map.remove("params");
-        return Ok(if let Some(id) = map.remove("id") {
+    if let Some(Value::String(method)) = map.remove(FIELD_METHOD) {
+        let params = map.remove(FIELD_PARAMS);
+        return Ok(if let Some(id) = map.remove(FIELD_ID) {
             Envelope::Request {
                 id: take_id(id)?,
                 method,
@@ -550,29 +619,29 @@ pub fn parse_envelope(bytes: &[u8], limits: ProtocolLimits) -> Result<Envelope> 
             Envelope::Notification { method, params }
         });
     }
-    let id = match map.remove("id") {
+    let id = match map.remove(FIELD_ID) {
         Some(Value::Null) => None,
         Some(value) => Some(take_id(value)?),
         None => return Err(error(ProtocolErrorKind::InvalidId)),
     };
-    let payload = if let Some(result) = map.remove("result") {
+    let payload = if let Some(result) = map.remove(FIELD_RESULT) {
         ResponsePayload::Result(result)
     } else {
-        let Some(Value::Object(mut err)) = map.remove("error") else {
+        let Some(Value::Object(mut err)) = map.remove(FIELD_ERROR) else {
             return Err(error(ProtocolErrorKind::InvalidEnvelope));
         };
         let code = err
-            .remove("code")
+            .remove(FIELD_CODE)
             .and_then(|v| v.as_i64())
             .and_then(|n| i32::try_from(n).ok())
             .ok_or(error(ProtocolErrorKind::InvalidEnvelope))?;
-        let Some(Value::String(message)) = err.remove("message") else {
+        let Some(Value::String(message)) = err.remove(FIELD_MESSAGE) else {
             return Err(error(ProtocolErrorKind::InvalidEnvelope));
         };
         ResponsePayload::Error {
             code,
             message,
-            data: err.remove("data"),
+            data: err.remove(FIELD_DATA),
         }
     };
     Ok(Envelope::Response { id, payload })
@@ -670,7 +739,7 @@ impl JsonBudget {
                                 stack.len(),
                                 values
                                     .len()
-                                    .checked_mul(2)
+                                    .checked_mul(NODES_PER_MEMBER)
                                     .ok_or(error(ProtocolErrorKind::JsonLimit))?,
                             )?,
                         )?,
@@ -692,7 +761,7 @@ impl JsonBudget {
         Ok(())
     }
     fn id(&mut self, id: &Option<&Id>) -> Result<()> {
-        self.node(2)?;
+        self.node(MEMBER_DEPTH)?;
         if let Some(Id::String(s)) = id {
             bound(
                 s.len(),
@@ -706,66 +775,74 @@ impl JsonBudget {
 }
 fn validate_output(envelope: &Envelope, limits: ProtocolLimits) -> Result<JsonBudget> {
     limits.validate()?;
-    bound(1, limits.max_json_depth, ProtocolErrorKind::JsonLimit)?;
+    bound(
+        ENVELOPE_DEPTH,
+        limits.max_json_depth,
+        ProtocolErrorKind::JsonLimit,
+    )?;
     let mut b = JsonBudget {
         limits,
         nodes: 0,
         strings: 0,
         remaining: limits.max_json_work,
     };
-    b.node(1)?;
-    b.key("jsonrpc", 2)?;
-    b.node(2)?;
-    b.text("2.0")?;
+    b.node(ENVELOPE_DEPTH)?;
+    b.key(FIELD_JSONRPC, MEMBER_DEPTH)?;
+    b.node(MEMBER_DEPTH)?;
+    b.text(JSONRPC_VERSION)?;
     match envelope {
         Envelope::Request { id, method, params } => {
-            b.key("id", 2)?;
+            b.key(FIELD_ID, MEMBER_DEPTH)?;
             b.id(&Some(id))?;
             check_method(method, limits)?;
-            b.key("method", 2)?;
-            b.node(2)?;
+            b.key(FIELD_METHOD, MEMBER_DEPTH)?;
+            b.node(MEMBER_DEPTH)?;
             b.text(method)?;
             if let Some(params) = params {
                 if !matches!(params, Value::Object(_) | Value::Array(_)) {
                     return Err(error(ProtocolErrorKind::InvalidEnvelope));
                 }
-                b.key("params", 2)?;
-                b.value(params, 2)?;
+                b.key(FIELD_PARAMS, MEMBER_DEPTH)?;
+                b.value(params, MEMBER_DEPTH)?;
             }
         }
         Envelope::Notification { method, params } => {
             check_method(method, limits)?;
-            b.key("method", 2)?;
-            b.node(2)?;
+            b.key(FIELD_METHOD, MEMBER_DEPTH)?;
+            b.node(MEMBER_DEPTH)?;
             b.text(method)?;
             if let Some(params) = params {
                 if !matches!(params, Value::Object(_) | Value::Array(_)) {
                     return Err(error(ProtocolErrorKind::InvalidEnvelope));
                 }
-                b.key("params", 2)?;
-                b.value(params, 2)?;
+                b.key(FIELD_PARAMS, MEMBER_DEPTH)?;
+                b.value(params, MEMBER_DEPTH)?;
             }
         }
         Envelope::Response { id, payload } => {
-            b.key("id", 2)?;
+            b.key(FIELD_ID, MEMBER_DEPTH)?;
             b.id(&id.as_ref())?;
             match payload {
                 ResponsePayload::Result(result) => {
-                    b.key("result", 2)?;
-                    b.value(result, 2)?;
+                    b.key(FIELD_RESULT, MEMBER_DEPTH)?;
+                    b.value(result, MEMBER_DEPTH)?;
                 }
                 ResponsePayload::Error { message, data, .. } => {
-                    b.key("error", 2)?;
-                    bound(2, limits.max_json_depth, ProtocolErrorKind::JsonLimit)?;
-                    b.node(2)?;
-                    b.key("code", 3)?;
-                    b.node(3)?;
-                    b.key("message", 3)?;
-                    b.node(3)?;
+                    b.key(FIELD_ERROR, MEMBER_DEPTH)?;
+                    bound(
+                        MEMBER_DEPTH,
+                        limits.max_json_depth,
+                        ProtocolErrorKind::JsonLimit,
+                    )?;
+                    b.node(MEMBER_DEPTH)?;
+                    b.key(FIELD_CODE, ERROR_MEMBER_DEPTH)?;
+                    b.node(ERROR_MEMBER_DEPTH)?;
+                    b.key(FIELD_MESSAGE, ERROR_MEMBER_DEPTH)?;
+                    b.node(ERROR_MEMBER_DEPTH)?;
                     b.text(message)?;
                     if let Some(data) = data {
-                        b.key("data", 3)?;
-                        b.value(data, 3)?;
+                        b.key(FIELD_DATA, ERROR_MEMBER_DEPTH)?;
+                        b.value(data, ERROR_MEMBER_DEPTH)?;
                     }
                 }
             }
@@ -825,19 +902,30 @@ pub fn encode_frame(envelope: &Envelope, limits: ProtocolLimits) -> Result<Vec<u
         .len()
         .checked_ilog10()
         .map_or(1, |n| n as usize + 1);
-    let header_bytes = 20 + digits; // literal prefix16 + CRLFCRLF4
+    let header_bytes = HEADER_CONTENT_LENGTH.len()
+        + HEADER_NAME_SEPARATOR.len()
+        + digits
+        + HEADER_TERMINATOR.len();
     bound(
         header_bytes,
         limits.max_header_bytes,
         ProtocolErrorKind::HeaderLimit,
     )?;
+    // The header line holds its own CRLF but not the blank line that follows it.
     bound(
-        header_bytes - 2,
+        header_bytes - CRLF.len(),
         limits.max_header_line_bytes,
         ProtocolErrorKind::HeaderLimit,
     )?;
-    bound(1, limits.max_headers, ProtocolErrorKind::HeaderLimit)?;
-    let header = format!("Content-Length: {}\r\n\r\n", output.bytes.len());
+    bound(
+        ENCODED_HEADERS,
+        limits.max_headers,
+        ProtocolErrorKind::HeaderLimit,
+    )?;
+    let header = format!(
+        "{HEADER_CONTENT_LENGTH}{HEADER_NAME_SEPARATOR}{}{HEADER_TERMINATOR}",
+        output.bytes.len()
+    );
     let total = add(header_bytes, output.bytes.len())?;
     let mut frame = Vec::new();
     frame
