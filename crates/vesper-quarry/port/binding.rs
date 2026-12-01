@@ -774,6 +774,7 @@ unsafe extern "C" {
     fn vesper_quarry_internal_build(b: *mut u64, id: i64, lvl: i64, children: *mut u64, keys: *mut u64) -> i64;
     fn vesper_quarry_internal_check(b: *mut u64) -> i64;
     fn vesper_quarry_internal_insert(b: *mut u64, pos: i64, rowid: i64, inv_ts: i64, right: i64) -> i64;
+    fn vesper_quarry_internal_parts(b: *mut u64) -> i64;
     fn vesper_quarry_internal_remove(b: *mut u64, i: i64) -> i64;
     fn vesper_quarry_internal_route(b: *mut u64, rowid: i64, inv_ts: i64) -> i64;
     fn vesper_quarry_internal_set_key(b: *mut u64, i: i64, rowid: i64, inv_ts: i64) -> i64;
@@ -967,6 +968,15 @@ pub fn internal_insert(b: &mut [u8], pos: u64, rowid: u64, inv_ts: u64, right: u
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(b, |view_b| unsafe { vesper_quarry_internal_insert(view_b, pos as i64, rowid as i64, inv_ts as i64, right as i64) });
     { let _ = raw; }
+}
+
+/// Calls `internal_parts` of the Vesper library `quarry` (`vesper_quarry_internal_parts`).
+pub fn internal_parts(b: &[u8]) -> Vec<u64> {
+    // SAFETY: `vesper_quarry_internal_parts` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(b, |view_b| unsafe { vesper_quarry_internal_parts(view_b) });
+    unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
 }
 
 /// Calls `internal_remove` of the Vesper library `quarry` (`vesper_quarry_internal_remove`).

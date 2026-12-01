@@ -686,6 +686,24 @@ pub(crate) fn internal_set_key(b: &mut [u8], i: usize, key: Key) {
     crate::port::binding::internal_set_key(b, i as u64, key.rowid, key.inv_ts);
 }
 pub(crate) fn internal_parts(b: &[u8]) -> (Vec<u64>, Vec<Key>) {
+    let words = crate::port::binding::internal_parts(b);
+    let n = words[0] as usize;
+    let nc = n + 1;
+    let children = words[1..1 + nc].to_vec();
+    let keys = words[1 + nc..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| Key {
+            rowid: pair[0],
+            inv_ts: pair[1],
+        })
+        .collect();
+    (children, keys)
+}
+
+#[cfg(test)]
+fn internal_parts_reference(b: &[u8]) -> (Vec<u64>, Vec<Key>) {
     let n = count(b);
     (
         (0..=n).map(|i| child(b, i)).collect(),
@@ -3820,6 +3838,58 @@ mod internal_differential {
         ratios.sort_by(f64::total_cmp);
         println!(
             "store_pages::leaf_types port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    fn vesper_internal_parts_matches_reference() {
+        let mut p = new_page();
+        let children = [10u64, 20, 30, 40, 50];
+        let keys = [
+            Key::version(1, 100),
+            Key::version(2, 200),
+            Key::version(3, 300),
+            Key::version(4, 400),
+        ];
+        internal_build(&mut *p, 7, 1, &children, &keys);
+        assert_eq!(internal_parts(&*p), internal_parts_reference(&*p));
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_internal_parts() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERS: usize = 2000;
+        const EPOCHS: usize = 15;
+        let mut p = new_page();
+        let children: Vec<u64> = (10..35).collect();
+        let keys: Vec<Key> = (0..24).map(|i| Key::version(i + 1, 1000 - i)).collect();
+        internal_build(&mut *p, 7, 1, &children, &keys);
+        let time = |f: &dyn Fn()| {
+            let t = Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = black_box(internal_parts(black_box(&*p)));
+        };
+        let rust = || {
+            let _ = black_box(internal_parts_reference(black_box(&*p)));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "store_pages::internal_parts port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
