@@ -21,11 +21,14 @@ fn main() {
     vesper_port_harness::Port::new("pulse_pool_queue", "vesper/src/pool_queue.ves")
         .binding("port/pool_queue_binding.rs")
         .build();
-    // The Linux epoll driver: a second library that imports libc directly.
+    // The Linux epoll and io_uring drivers: libraries that import libc directly.
     // The build script runs on the host, so the target is asked for.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         vesper_port_harness::Port::new("pulse_epoll", "vesper/epoll")
             .binding("port/epoll_binding.rs")
+            .build();
+        vesper_port_harness::Port::new("pulse_uring", "vesper/uring")
+            .binding("port/uring_binding.rs")
             .build();
     }
 }

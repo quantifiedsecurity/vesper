@@ -48,3 +48,9 @@ pub(crate) mod pool_queue;
 #[rustfmt::skip]
 #[path = "../port/pool_lifecycle_binding.rs"]
 pub(crate) mod pool_lifecycle;
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code, missing_docs, dead_code, clippy::all, non_camel_case_types)]
+#[rustfmt::skip]
+#[path = "../port/uring_binding.rs"]
+pub(crate) mod uring;

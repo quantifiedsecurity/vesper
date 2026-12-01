@@ -28,6 +28,8 @@ const BOGUS_ID_SPREAD: u64 = 12;
 const MIN_COVERAGE: u64 = 500;
 const NULL_DEVICE: &str = "/dev/null";
 const POLL_NOW: i32 = 0;
+/// How long the readiness test waits for the epoll descriptor, in milliseconds.
+const READINESS_TIMEOUT_MS: i32 = 5000;
 
 fn pipe() -> (File, File) {
     let (r, w) = io::pipe().expect("pipe");
@@ -440,7 +442,7 @@ fn the_pollable_descriptor_wakes_on_readiness() {
         revents: 0,
     };
     // SAFETY: one valid pollfd for the duration of the call.
-    assert_eq!(unsafe { libc::poll(&mut p, 1, 5000) }, 1);
+    assert_eq!(unsafe { libc::poll(&mut p, 1, READINESS_TIMEOUT_MS) }, 1);
     let done = d.poll(false).unwrap();
     assert_eq!(done.len(), 1);
     assert_eq!(done[0].id, id);

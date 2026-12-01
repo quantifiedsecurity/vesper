@@ -11,8 +11,8 @@ use crate::driver::{
     queue_full,
 };
 use crate::port::epoll as port;
+use crate::request_slab::{Finished, RequestSlab};
 use std::{
-    fs::File,
     io,
     os::fd::{AsRawFd, BorrowedFd, RawFd},
 };
@@ -35,21 +35,11 @@ fn io_error(code: u32) -> io::Error {
     }
 }
 
-/// What Rust keeps for a request the driver owns.
-struct Slot<T> {
-    file: File,
-    buffer: Vec<u8>,
-    continuation: T,
-    operation: Operation,
-    offset: u64,
-}
-
 /// The epoll completion driver.
 pub struct EpollDriver<T> {
     inner: port::vesper__pulse__EpollDriver,
     fd: RawFd,
-    slots: Vec<Option<Slot<T>>>,
-    free: Vec<usize>,
+    slab: RequestSlab<T>,
 }
 
 impl<T> EpollDriver<T> {
@@ -61,19 +51,12 @@ impl<T> EpollDriver<T> {
         Ok(Self {
             inner,
             fd,
-            slots: Vec::new(),
-            free: Vec::new(),
+            slab: RequestSlab::new(),
         })
     }
     /// Requests registered with epoll and not yet fired.
     pub fn in_flight(&self) -> usize {
         port::epoll_in_flight(&self.inner) as usize
-    }
-    fn take(&mut self, token: u64) -> Slot<T> {
-        let index = token as usize;
-        let slot = self.slots[index].take().expect("a token names a live slot");
-        self.free.push(index);
-        slot
     }
 }
 
@@ -85,7 +68,7 @@ impl<T> CompletionDriver<T> for EpollDriver<T> {
         port::epoll_pending(&self.inner) as usize
     }
     fn submit(&mut self, request: Request<T>) -> Result<RequestId, Rejected<T>> {
-        let token = self.free.last().copied().unwrap_or(self.slots.len());
+        let token = self.slab.next_token();
         let write = request.operation == Operation::Write;
         let id = port::epoll_submit(
             &mut self.inner,
@@ -93,25 +76,13 @@ impl<T> CompletionDriver<T> for EpollDriver<T> {
             write,
             &request.buffer,
             request.offset,
-            token as u64,
+            token,
         );
         let id = match id {
             Ok(id) => id,
             Err(e) => return Err((io_error(e.errno), request)),
         };
-        let slot = Slot {
-            file: request.file,
-            buffer: request.buffer,
-            continuation: request.continuation,
-            operation: request.operation,
-            offset: request.offset,
-        };
-        if token == self.slots.len() {
-            self.slots.push(Some(slot));
-        } else {
-            self.free.pop();
-            self.slots[token] = Some(slot);
-        }
+        self.slab.insert(request);
         Ok(RequestId(id))
     }
     fn cancel(&mut self, id: RequestId) -> io::Result<bool> {
@@ -132,35 +103,15 @@ impl<T> CompletionDriver<T> for EpollDriver<T> {
         let mut completed = Vec::with_capacity(completions.len());
         for i in 0..completions.len() {
             let c = completions.get(i).expect("index below the length");
-            let Slot {
-                file,
-                mut buffer,
-                continuation,
-                operation,
-                offset,
-            } = self.take(c.token);
-            let result = if c.ok {
-                let n = c.bytes as usize;
-                if operation == Operation::Read {
-                    let start = c.start as usize;
-                    buffer[..n].copy_from_slice(&data[start..start + n]);
-                    buffer.truncate(n);
-                }
-                Ok(n)
-            } else {
-                Err(io_error(c.errno))
-            };
-            completed.push(Completion {
-                id: RequestId(c.id.bits),
-                request: Request {
-                    file,
-                    buffer,
-                    continuation,
-                    operation,
-                    offset,
-                },
-                result,
-            });
+            completed.push(self.slab.finish(Finished {
+                id: c.id.bits,
+                token: c.token,
+                ok: c.ok,
+                bytes: c.bytes,
+                start: c.start,
+                error: (!c.ok).then(|| io_error(c.errno)),
+                data,
+            }));
         }
         match view.error() {
             0 => Ok(completed),

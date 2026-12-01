@@ -1,0 +1,150 @@
+//! The export surface of the Linux io_uring completion driver (#4497).
+//!
+//! The driver itself is `@vesper/pulse`'s `uring_driver_*` (rings mapped with
+//! `mmap`, libc called directly through `PulseSys`, no Rust shim). As in
+//! `@vesper/pulse-epoll`, this package gives it an exportable C-ABI shape: the
+//! driver is a handle, the request direction and ids are plain words, and a
+//! failed call raises `IoFail` (an errno, or one of the `io_error_*` codes).
+//! Rust keeps each request's `File`, buffer and continuation in a slab and
+//! gives Vesper the descriptor, the bytes and a token.
+use @vesper/pulse::{
+    Operation,
+    RequestId,
+    UringDriver,
+    UringPoll,
+    io_error_buffer_too_long,
+    io_error_ids_exhausted,
+    io_error_invalid_entries,
+    io_error_invalid_length,
+    io_error_queue_full,
+    io_error_unexpected_cancel,
+    io_error_unknown_event,
+    io_error_unsupported,
+    uring_driver_cancel,
+    uring_driver_cancel_all,
+    uring_driver_close,
+    uring_driver_eventfd,
+    uring_driver_new,
+    uring_driver_pending,
+    uring_driver_poll,
+    uring_driver_shutdown,
+    uring_driver_submit,
+};
+
+// A failed call: an errno, or one of the codes below, which stand for the
+// failures Rust reports without one.
+pub copy struct IoFail {
+    pub errno: u32,
+}
+
+fn fail(errno: u32) -> IoFail {
+    IoFail { errno: errno }
+}
+
+// A driver with a ring of `entries` entries at most.
+pub fn uring_open(entries: u32) -> UringDriver eff [Fail[IoFail], Ffi[PulseSys]] {
+    match uring_driver_new(entries) {
+        Result::Ok(d) => d,
+        Result::Err(e) => Fail::raise(fail(e)),
+    }
+}
+
+// Requests the driver owns until their completion is polled.
+pub fn uring_pending(in d: UringDriver) -> u64 {
+    uring_driver_pending(in d)
+}
+
+fn operation(write: bool) -> Operation {
+    if write {
+        Operation::Write
+    } else {
+        Operation::Read
+    }
+}
+
+// Queue a read into a buffer of `buffer.len()` bytes or a write of `buffer`;
+// the request's id (never 0).
+pub fn uring_submit(
+    inout d: UringDriver,
+    fd: i32,
+    write: bool,
+    in buffer: Slice[u8],
+    offset: u64,
+    token: u64,
+) -> u64 eff [Fail[IoFail], Ffi[PulseSys]] {
+    match uring_driver_submit(inout d, fd, operation(write), in buffer, offset, token) {
+        Result::Ok(id) => id.bits,
+        Result::Err(e) => Fail::raise(fail(e)),
+    }
+}
+
+// Cancel request `id`: whether a cancellation was queued.
+pub fn uring_cancel(inout d: UringDriver, id: u64) -> bool eff [Fail[IoFail], Ffi[PulseSys]] {
+    let rid = RequestId { bits: id };
+    match uring_driver_cancel(inout d, rid) {
+        Result::Ok(queued) => queued,
+        Result::Err(e) => Fail::raise(fail(e)),
+    }
+}
+
+// Cancel every request: 0 or the first errno.
+pub fn uring_cancel_all(inout d: UringDriver) -> u32 eff [Ffi[PulseSys]] {
+    uring_driver_cancel_all(inout d)
+}
+
+// The ring's eventfd, made and registered on first use.
+pub fn uring_event_fd(inout d: UringDriver) -> i32 eff [Fail[IoFail], Ffi[PulseSys]] {
+    match uring_driver_eventfd(inout d) {
+        Result::Ok(fd) => fd,
+        Result::Err(e) => Fail::raise(fail(e)),
+    }
+}
+
+// Hand queued entries to the kernel and collect the posted completions.
+pub fn uring_poll(inout d: UringDriver, wait: bool) -> UringPoll eff [Ffi[PulseSys]] {
+    uring_driver_poll(inout d, wait)
+}
+
+// Cancel and collect every request.
+pub fn uring_shutdown(inout d: UringDriver) -> UringPoll eff [Ffi[PulseSys]] {
+    uring_driver_shutdown(inout d)
+}
+
+// Release the driver (the drop path): the requests whose buffers the kernel
+// may still hold.
+pub fn uring_close(inout d: UringDriver) -> u64 eff [Ffi[PulseSys]] {
+    uring_driver_close(inout d)
+}
+
+// The codes `IoFail` and a polled completion use for failures with no errno.
+pub fn uring_code_queue_full() -> u32 {
+    io_error_queue_full()
+}
+
+pub fn uring_code_ids_exhausted() -> u32 {
+    io_error_ids_exhausted()
+}
+
+pub fn uring_code_invalid_length() -> u32 {
+    io_error_invalid_length()
+}
+
+pub fn uring_code_unknown_event() -> u32 {
+    io_error_unknown_event()
+}
+
+pub fn uring_code_invalid_entries() -> u32 {
+    io_error_invalid_entries()
+}
+
+pub fn uring_code_unexpected_cancel() -> u32 {
+    io_error_unexpected_cancel()
+}
+
+pub fn uring_code_unsupported() -> u32 {
+    io_error_unsupported()
+}
+
+pub fn uring_code_buffer_too_long() -> u32 {
+    io_error_buffer_too_long()
+}
