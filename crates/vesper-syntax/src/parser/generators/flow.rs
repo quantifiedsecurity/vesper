@@ -1083,6 +1083,14 @@ impl<'a> Bindings<'a> {
                 walk_names(iter, &mut visit, &mut |_| true, names);
                 let span = self.generated_at;
                 let mut ty = self.simple_type(iter);
+                if let Type::Named(sequence, items) = &ty
+                    && sequence == "ChunkSeq"
+                    && let [item] = items.as_slice()
+                    && matches!(iter.kind, ExprKind::Call { .. })
+                {
+                    value.kind = self.owned_sequence_loop(pat, iter, body, &ty, item, names);
+                    return;
+                }
                 let mut produced = self.method_result(&ty, "next");
                 if produced == Type::Infer {
                     let stream = self.method_result(&ty, "into_stream");
@@ -1299,6 +1307,88 @@ impl<'a> Bindings<'a> {
             .get(&format!("{}::{method}", receiver.name()))
             .cloned()
             .unwrap_or(Type::Infer)
+    }
+
+    fn owned_sequence_loop(
+        &mut self,
+        pat: &mut Pattern,
+        iter: &mut Expr,
+        body: &mut Expr,
+        sequence_ty: &Type,
+        item_ty: &Type,
+        names: &Names,
+    ) -> ExprKind {
+        let span = self.generated_at;
+        let mut scope = names.clone();
+        self.rename_pattern(pat, &mut scope, item_ty, false);
+        self.rename(body, &scope);
+        let sequence = self.local(sequence_ty, false, span);
+        let index_ty = Type::named("u64");
+        let index = self.local(&index_ty, true, span);
+        let option_ty = Type::Named("Option".into(), vec![item_ty.clone()]);
+        let polled = self.local(&option_ty, false, span);
+        let index_value = || name(&index, span);
+        let mut get = receiver_call(name(&sequence, span), Pass::In, "try_get", span);
+        if let ExprKind::Call { args, .. } = &mut get.kind {
+            args.push(Arg {
+                pass: Pass::In,
+                explicit: false,
+                expr: index_value(),
+                projections: vec![],
+            });
+        }
+        let advance = expr(
+            ExprKind::Assign(
+                "=".into(),
+                Box::new(index_value()),
+                Box::new(expr(
+                    ExprKind::Binary(
+                        "+%".into(),
+                        Box::new(index_value()),
+                        Box::new(integer(1, span)),
+                    ),
+                    span,
+                )),
+            ),
+            span,
+        );
+        let body = std::mem::replace(body, expr(ExprKind::Tuple(vec![]), span));
+        let iteration = expr(
+            ExprKind::Block {
+                statements: vec![Statement::Expr(advance)],
+                tail: Some(Box::new(body)),
+            },
+            span,
+        );
+        let (some, absent) = super::super::option_pattern_pair(pat.clone(), span);
+        let dispatch = expr(
+            ExprKind::Match {
+                value: Box::new(name(&polled, span)),
+                arms: vec![
+                    (some, iteration),
+                    (absent, expr(ExprKind::Break(None), span)),
+                ],
+            },
+            span,
+        );
+        let poll = expr(
+            ExprKind::Block {
+                // Evaluating the call separately from the match copies the
+                // element. No borrow of the sequence reaches the loop body.
+                statements: vec![bind(&polled, option_ty, get, span)],
+                tail: Some(Box::new(dispatch)),
+            },
+            span,
+        );
+        let iter = std::mem::replace(iter, expr(ExprKind::Tuple(vec![]), span));
+        let mut start = bind(&index, index_ty, integer(0, span), span);
+        if let Statement::Let { mutable, .. } = &mut start {
+            *mutable = true;
+        }
+        ExprKind::Block {
+            statements: vec![bind(&sequence, sequence_ty.clone(), iter, span), start],
+            tail: Some(Box::new(expr(ExprKind::Loop(Box::new(poll)), span))),
+        }
     }
 
     fn owned_loop_finish(&self, ty: &Type, source: &str, span: &Span) -> Expr {

@@ -1127,6 +1127,26 @@ fn port_runs_like_evaluator(sources: &[&str]) {
 }
 
 #[test]
+fn generators_resume_over_owned_sequences_like_the_evaluator() {
+    port_runs_like_evaluator(&[r#"
+fn values() -> ChunkSeq[u64] {
+    let mut seq = ChunkSeq::new[u64]();
+    seq.push(20);
+    seq.push(22);
+    seq
+}
+gen fn items() -> u64 {
+    for value in values() { yield value; }
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for value in items() { total = wrapping_add(total, value); }
+    total
+}
+"#]);
+}
+
+#[test]
 fn loops_run_like_the_evaluator() {
     let f = package().entry("wasm_backend_compile", true);
     let mut ran = 0;

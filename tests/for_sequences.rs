@@ -393,6 +393,65 @@ fn main() -> u64 {
 }
 
 #[test]
+fn generator_suspends_while_iterating_a_fresh_owned_sequence() {
+    let source = r#"
+fn values(inout calls: u64) -> ChunkSeq[u64] {
+    calls = wrapping_add(calls, 1);
+    let mut items = ChunkSeq::new[u64]();
+    items.push(100);
+    items.push(19);
+    items.push(23);
+    items.push(0);
+    items.push(100);
+    items
+}
+gen fn items() {
+    let mut calls: u64 = 0;
+    for value in values(inout calls) {
+        if value == 0 { break; }
+        if value == 100 { continue; }
+        yield value;
+    }
+    if calls != 1 { yield 100; }
+}
+fn main() -> u64 {
+    let mut cursor = items();
+    let a = cursor.next();
+    let b = cursor.next();
+    let c = cursor.next();
+    let d = cursor.next();
+    match (a, b, c, d) {
+        (Option::Some(a), Option::Some(b), Option::None, Option::None) => wrapping_add(a, b),
+        _ => 0,
+    }
+}
+"#;
+    assert_eq!(differential("generator_owned_sequence", source), 42);
+}
+
+#[test]
+fn generator_rejects_borrowing_a_noncopy_sequence_item_across_a_step() {
+    let checked = checked(
+        r#"
+affine struct Item { value: u64 }
+fn values() -> ChunkSeq[Item] {
+    let mut items = ChunkSeq::new[Item]();
+    items.push(sink Item { value: 42 });
+    items
+}
+gen fn items() -> u64 {
+    for item in values() { yield item.value; }
+}
+"#,
+    );
+    assert!(
+        checked.diagnostics.iter().any(|d| d.code == "E1522"),
+        "{:#?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
 fn generator_suspends_in_range_loops_and_stops_at_the_integer_limit() {
     let source = r#"
 gen fn items() -> u64 {
