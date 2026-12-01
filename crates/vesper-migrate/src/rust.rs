@@ -2099,7 +2099,18 @@ impl Analyzer {
     }
 
     fn is_copy_enum(&self, t: &RTy) -> bool {
-        matches!(t, RTy::Named(n) if self.enum_carriers.get(n).is_some_and(|c| c.is_ok()))
+        let (is_named, has_ok_carrier) = match t {
+            RTy::Named(n) => (true, self.enum_carriers.get(n).is_some_and(|c| c.is_ok())),
+            _ => (false, false),
+        };
+        #[cfg(feature = "vesper-port")]
+        {
+            crate::binding::migrate_rust_is_copy_enum(is_named, has_ok_carrier)
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        {
+            is_named && has_ok_carrier
+        }
     }
 
     #[cfg(feature = "vesper-port")]
