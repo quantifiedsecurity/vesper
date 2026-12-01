@@ -292,6 +292,33 @@ fn show(answer: &Answer) -> String {
     )
 }
 
+/// Keep a rewrite that changes the emitted IR in the gate's required cases.
+fn check_rewritten_ir(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
+    let input = dir.join("rewritten-ir.ves");
+    std::fs::write(&input, "fn main() -> i64 { wrapping_add(40, 2) }\n").unwrap();
+    let args = [
+        String::from("emit"),
+        input.to_string_lossy().into_owned(),
+        String::from("--emit"),
+        String::from("ir"),
+    ];
+    let argv: Vec<_> = std::iter::once(String::from("vesper"))
+        .chain(args.iter().cloned())
+        .collect();
+    let ours = cli
+        .prepared
+        .answer(&argv, repo)
+        .unwrap_or_else(|e| panic!("rewritten IR case trapped: {e}"));
+    let theirs = reference(exe, &args, repo);
+    assert_eq!(ours.code, 0, "{}", show(&ours));
+    assert!(
+        ours == theirs,
+        "rewritten IR differs from the shipped compiler:\n=== ours\n{}=== shipped\n{}",
+        show(&ours),
+        show(&theirs)
+    );
+}
+
 /// Declines print only the CLI's refusal. Source diagnostics can contain the
 /// same words in a displayed source line or path.
 fn is_decline(answer: &Answer, args: &[String]) -> bool {
@@ -379,6 +406,7 @@ fn cli_front_answers_as_the_shipped_compiler() {
             .build(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
             .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
         let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
+        check_rewritten_ir(&cli, &exe, &repo, &dir);
 
         let mut sources: Vec<String> = corpus(&repo);
         let broken = dir.join("broken");
