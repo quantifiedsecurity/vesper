@@ -24,7 +24,9 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_c_decl_action(is_kr_fn: i64, is_fn: i64, is_typedef: i64, is_static: i64) -> i64;
     fn vesper_migrate_migrate_c_declarator_check(kind: i64, has_fn_derived: i64, array_size_kind: i64, elem_is_array: i64) -> i64;
     fn vesper_migrate_migrate_c_eval_binary(op: i64, l: i64, r: i64, out_val: *mut u64) -> i64;
+    fn vesper_migrate_migrate_c_eval_ident_in_i32(found: i64, fits_i64: i64, val: i64) -> i64;
     fn vesper_migrate_migrate_c_eval_int_literal(radix: i64, digits: *mut u64, out_val: *mut u64) -> i64;
+    fn vesper_migrate_migrate_c_eval_int_radix(is_unsigned: i64, size_is_int: i64, is_imaginary: i64, base_kind: i64) -> i64;
     fn vesper_migrate_migrate_c_eval_unary(is_minus: i64, v: i64, out_val: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_fn_proto_check(is_variadic: i64, param_count: i64, param_limit: i64, void_list: i64) -> i64;
     fn vesper_migrate_migrate_c_int_specifiers(tags: *mut u64) -> i64;
@@ -209,6 +211,15 @@ pub fn migrate_c_eval_binary(op: u8, l: u64, r: u64, out_val: &mut [u64]) -> boo
     raw != 0
 }
 
+/// Calls `migrate_c_eval_ident_in_i32` of the Vesper library `migrate` (`vesper_migrate_migrate_c_eval_ident_in_i32`).
+pub fn migrate_c_eval_ident_in_i32(found: bool, fits_i64: bool, val: u64) -> bool {
+    // SAFETY: `vesper_migrate_migrate_c_eval_ident_in_i32` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_eval_ident_in_i32(found as i64, fits_i64 as i64, val as i64) };
+    raw != 0
+}
+
 /// Calls `migrate_c_eval_int_literal` of the Vesper library `migrate` (`vesper_migrate_migrate_c_eval_int_literal`).
 pub fn migrate_c_eval_int_literal(radix: u8, digits: &[u8], out_val: &mut [u64]) -> bool {
     // SAFETY: `vesper_migrate_migrate_c_eval_int_literal` has exactly this signature in the export ABI; every
@@ -216,6 +227,15 @@ pub fn migrate_c_eval_int_literal(radix: u8, digits: &[u8], out_val: &mut [u64])
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(digits, |view_digits| vesper_port_abi::with_slice_mut(out_val, |view_out_val| unsafe { vesper_migrate_migrate_c_eval_int_literal(radix as i64, view_digits, view_out_val) }));
     raw != 0
+}
+
+/// Calls `migrate_c_eval_int_radix` of the Vesper library `migrate` (`vesper_migrate_migrate_c_eval_int_radix`).
+pub fn migrate_c_eval_int_radix(is_unsigned: bool, size_is_int: bool, is_imaginary: bool, base_kind: u8) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_eval_int_radix` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_eval_int_radix(is_unsigned as i64, size_is_int as i64, is_imaginary as i64, base_kind as i64) };
+    raw as u8
 }
 
 /// Calls `migrate_c_eval_unary` of the Vesper library `migrate` (`vesper_migrate_migrate_c_eval_unary`).

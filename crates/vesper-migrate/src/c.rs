@@ -755,23 +755,54 @@ fn eval(e: &Expression, consts: &BTreeMap<String, i128>) -> Option<i128> {
     match e {
         Expression::Constant(c) => match &c.node {
             Constant::Integer(i) => {
-                if i.suffix.unsigned || i.suffix.size != IntegerSize::Int || i.suffix.imaginary {
+                let base_kind = match i.base {
+                    IntegerBase::Decimal => 0u8,
+                    IntegerBase::Octal => 1,
+                    IntegerBase::Hexadecimal => 2,
+                    IntegerBase::Binary => 3,
+                };
+                #[cfg(feature = "vesper-port")]
+                let radix = crate::binding::migrate_c_eval_int_radix(
+                    i.suffix.unsigned,
+                    i.suffix.size == IntegerSize::Int,
+                    i.suffix.imaginary,
+                    base_kind,
+                );
+                #[cfg(not(feature = "vesper-port"))]
+                let radix =
+                    if i.suffix.unsigned || i.suffix.size != IntegerSize::Int || i.suffix.imaginary
+                    {
+                        0u8
+                    } else {
+                        match base_kind {
+                            0 => 10,
+                            1 => 8,
+                            2 => 16,
+                            _ => 2,
+                        }
+                    };
+                if radix == 0 {
                     return None;
                 }
-                let radix = match i.base {
-                    IntegerBase::Decimal => 10,
-                    IntegerBase::Octal => 8,
-                    IntegerBase::Hexadecimal => 16,
-                    IntegerBase::Binary => 2,
-                };
                 eval_int_literal(radix, &i.number)
             }
             _ => None,
         },
-        Expression::Identifier(id) => consts
-            .get(&id.node.name)
-            .copied()
-            .filter(|v| (i128::from(i32::MIN)..=i128::from(i32::MAX)).contains(v)),
+        Expression::Identifier(id) => {
+            let val = consts.get(&id.node.name).copied();
+            #[cfg(feature = "vesper-port")]
+            let in_range = {
+                let (found, fits_i64, bits) = match val.and_then(|v| i64::try_from(v).ok()) {
+                    Some(n) => (true, true, n as u64),
+                    None => (val.is_some(), false, 0u64),
+                };
+                crate::binding::migrate_c_eval_ident_in_i32(found, fits_i64, bits)
+            };
+            #[cfg(not(feature = "vesper-port"))]
+            let in_range =
+                val.is_some_and(|v| (i128::from(i32::MIN)..=i128::from(i32::MAX)).contains(&v));
+            val.filter(|_| in_range)
+        }
         Expression::UnaryOperator(u) => {
             let v = eval(&u.node.operand.node, consts)?;
             match u.node.operator.node {
