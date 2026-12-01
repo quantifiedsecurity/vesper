@@ -2264,16 +2264,35 @@ pub fn analyze_header(
                     Some(decl) => ctx.declarator(&decl.node, pbase, pconst),
                     None => (None, pbase),
                 };
-                if fd.node.parameters.len() == 1 && pname.is_none() && pty == CType::Void {
+                let is_void = pty == CType::Void;
+                let is_array_ty = matches!(pty, CType::Array { .. });
+                #[cfg(feature = "vesper-port")]
+                let param_action = crate::binding::migrate_c_param_action(
+                    fd.node.parameters.len() as u64,
+                    pname.is_some(),
+                    is_void,
+                    is_array_ty,
+                );
+                #[cfg(not(feature = "vesper-port"))]
+                let param_action = if fd.node.parameters.len() == 1 && pname.is_none() && is_void {
+                    1u8
+                } else if is_array_ty {
+                    2
+                } else {
+                    0
+                };
+                if param_action == 1 {
                     break;
                 }
                 // Array parameters decay to pointers.
-                let mut is_array = false;
-                if let CType::Array {
-                    elem, elem_const, ..
-                } = pty
-                {
-                    is_array = true;
+                let is_array = param_action == 2;
+                if is_array {
+                    let CType::Array {
+                        elem, elem_const, ..
+                    } = pty
+                    else {
+                        unreachable!("action 2 requires CType::Array");
+                    };
                     pty = CType::Pointer {
                         pointee: elem,
                         pointee_const: elem_const,
