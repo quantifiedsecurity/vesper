@@ -13,9 +13,11 @@
 //! adjacent, newest first. Every decoder validates untrusted bytes fully and
 //! returns `Corrupt`, never panics.
 use super::error::{corrupt, limit, StoreResult};
+#[cfg(test)]
+use crate::page::page_crc32c;
 use crate::page::{
-    page_crc32c, HDR_CHECKSUM, HDR_FLAGS, HDR_FREE_SPACE, HDR_KIND, HDR_LEVEL, HDR_LSN,
-    HDR_PAGE_ID, HDR_RIGHT_SIBLING, HDR_SLOT_COUNT, HEADER_SIZE, PAGE_SIZE,
+    CRC_TABLES, HDR_CHECKSUM, HDR_FLAGS, HDR_FREE_SPACE, HDR_KIND, HDR_LEVEL, HDR_LSN, HDR_PAGE_ID,
+    HDR_RIGHT_SIBLING, HDR_SLOT_COUNT, HEADER_SIZE, PAGE_SIZE,
 };
 use crate::{ColumnDef, ScalarType, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -121,6 +123,10 @@ pub(crate) fn format_reference(b: &mut [u8], id: u64, kind: u8, level: u8) {
 }
 /// Writes the checksum field (done only when a page goes to the device).
 pub(crate) fn seal(b: &mut Page) {
+    crate::port::binding::store_pages_seal(b, &CRC_TABLES);
+}
+#[cfg(test)]
+pub(crate) fn seal_reference(b: &mut Page) {
     let crc = page_crc32c(b).expect("page size");
     wr32(b, HDR_CHECKSUM, crc);
 }
@@ -132,6 +138,12 @@ pub(crate) fn diff_skips(at: usize) -> bool {
 
 /// Validates a page read from the device: checksum, id and structure.
 pub(crate) fn check_disk(b: &Page, id: u64) -> StoreResult<()> {
+    let mut detail = [0u64; 1];
+    let route = crate::port::binding::store_pages_check_disk_route(b, id, &CRC_TABLES, &mut detail);
+    dispatch_structure_route(b, id, route, detail[0])
+}
+#[cfg(test)]
+pub(crate) fn check_disk_reference(b: &Page, id: u64) -> StoreResult<()> {
     let crc = page_crc32c(b).expect("page size");
     if crc != rd32(b, HDR_CHECKSUM) {
         return Err(corrupt(format!("page {id} failed its checksum")));
@@ -144,23 +156,27 @@ const STRUCT_ROUTE_INTERNAL: u64 = 2;
 const STRUCT_ROUTE_LEAF: u64 = 3;
 const STRUCT_ROUTE_UNUSED: u64 = 4;
 const STRUCT_ROUTE_BAD_ID: u64 = 5;
+const STRUCT_ROUTE_BAD_CHECKSUM: u64 = 7;
 
-/// Structural validation independent of the checksum (also applied to
-/// logged page images and after every redo).
-pub(crate) fn check_structure(b: &Page, id: u64) -> StoreResult<()> {
-    let mut detail = [0u64; 1];
-    match crate::port::binding::page_structure_route(b, id, &mut detail) {
+fn dispatch_structure_route(b: &Page, id: u64, route: u64, detail: u64) -> StoreResult<()> {
+    match route {
         STRUCT_ROUTE_META => Meta::decode(b).map(drop),
         STRUCT_ROUTE_FSM => decode_fsm(b).map(drop),
         STRUCT_ROUTE_INTERNAL => check_internal(b),
         STRUCT_ROUTE_LEAF => leaf_decode(b).map(drop),
         STRUCT_ROUTE_UNUSED => Ok(()),
-        STRUCT_ROUTE_BAD_ID => Err(corrupt(format!("page {id} holds page id {}", detail[0]))),
-        _ => Err(corrupt(format!(
-            "page {id} has unexpected kind {}",
-            detail[0]
-        ))),
+        STRUCT_ROUTE_BAD_ID => Err(corrupt(format!("page {id} holds page id {detail}"))),
+        STRUCT_ROUTE_BAD_CHECKSUM => Err(corrupt(format!("page {id} failed its checksum"))),
+        _ => Err(corrupt(format!("page {id} has unexpected kind {detail}"))),
     }
+}
+
+/// Structural validation independent of the checksum (also applied to
+/// logged page images and after every redo).
+pub(crate) fn check_structure(b: &Page, id: u64) -> StoreResult<()> {
+    let mut detail = [0u64; 1];
+    let route = crate::port::binding::page_structure_route(b, id, &mut detail);
+    dispatch_structure_route(b, id, route, detail[0])
 }
 
 // ---- meta page -----------------------------------------------------------
@@ -4056,6 +4072,104 @@ mod internal_differential {
         ratios.sort_by(f64::total_cmp);
         println!(
             "store_pages::internal_key port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    fn vesper_seal_and_check_disk_match_reference() {
+        let mut p1 = new_page();
+        let mut p2 = new_page();
+        format(&mut *p1, 5, KIND_INTERNAL, 1);
+        internal_build(&mut *p1, 5, 1, &[6, 7], &[Key::version(1, 10)]);
+        *p2 = *p1;
+        seal(&mut p1);
+        seal_reference(&mut p2);
+        assert_eq!(*p1, *p2);
+        assert_eq!(
+            check_disk(&p1, 5).is_ok(),
+            check_disk_reference(&p1, 5).is_ok()
+        );
+        assert_eq!(
+            check_disk(&p1, 6).err().map(|e| e.to_string()),
+            check_disk_reference(&p1, 6).err().map(|e| e.to_string())
+        );
+        p1[100] ^= 1;
+        assert_eq!(
+            check_disk(&p1, 5).err().map(|e| e.to_string()),
+            check_disk_reference(&p1, 5).err().map(|e| e.to_string())
+        );
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_seal() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERS: usize = 2000;
+        const EPOCHS: usize = 11;
+        let mut p_port = new_page();
+        let mut p_rust = new_page();
+        format(&mut *p_port, 5, KIND_INTERNAL, 1);
+        *p_rust = *p_port;
+        let time = |f: &mut dyn FnMut()| {
+            let t = Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let a1 = time(&mut || seal(black_box(&mut p_port)));
+            let b1 = time(&mut || seal_reference(black_box(&mut p_rust)));
+            let b2 = time(&mut || seal_reference(black_box(&mut p_rust)));
+            let a2 = time(&mut || seal(black_box(&mut p_port)));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "store_pages::seal port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_check_disk() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERS: usize = 2000;
+        const EPOCHS: usize = 11;
+        let mut p = new_page();
+        format(&mut *p, 5, KIND_INTERNAL, 1);
+        internal_build(&mut *p, 5, 1, &[6, 7], &[Key::version(1, 10)]);
+        seal(&mut p);
+        let time = |f: &dyn Fn()| {
+            let t = Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = black_box(check_disk(black_box(&p), 5));
+        };
+        let rust = || {
+            let _ = black_box(check_disk_reference(black_box(&p), 5));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "store_pages::check_disk port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
