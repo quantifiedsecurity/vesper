@@ -208,6 +208,65 @@ const PROGRAMS: &[(&str, &str)] = &[
          fn main() -> (u64, u64, u64, u64) { handle Fail[RuntimeError] in { body() } with { return x => x, raise(e, k) => (0, 0, 0, 0), } }",
     ),
     (
+        // Integer lanes: wrapping and saturating arithmetic, shifts, ordered compares, select, shuffle and reductions.
+        "vector_lanes",
+        "fn kernel() -> (u8, u8, u32, i64, u64, u64, u8) eff [Isa[Baseline128]] { \
+         let a = Vec::add(Vec::splat[u8, 16](250), Vec::splat[u8, 16](10)); \
+         let s = Vec::saturating_add(Vec::splat[u8, 16](250), Vec::splat[u8, 16](10)); \
+         let sh = Vec::shl(Vec::splat[u32, 4](1), 33); \
+         let neg = Vec::shr(Vec::splat[i64, 2](-16), 2); \
+         let lt = Vec::lt(Vec::from[i64, 2](-1, 5), Vec::from[i64, 2](0, 4)); \
+         let ult = Vec::lt(Vec::from[u64, 2](18446744073709551615, 5), Vec::from[u64, 2](0, 6)); \
+         let sel = Vec::select(Vec::lt(Vec::from[u32, 4](1, 9, 3, 7), Vec::splat[u32, 4](5)), Vec::splat[u32, 4](100), Vec::from[u32, 4](10, 20, 30, 40)); \
+         let sw = Vec::shuffle(Vec::from[u8, 16](0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0); \
+         (Vec::extract(a, 0), Vec::extract(s, 3), Vec::extract(sh, 0), Vec::extract(neg, 1), \
+         wrapping_add(Mask::bitmask(lt), Mask::bitmask(ult)), wrapping_add(widen_u64(Vec::reduce_add(sel)), widen_u64(Vec::reduce_max(Vec::from[u32, 4](3, 9, 4294967295, 1)))), Vec::extract(sw, 0)) } \
+         fn main() -> Option[(u8, u8, u32, i64, u64, u64, u8)] { if Isa::supported[Baseline128]() { Some(kernel()) } else { None } }",
+    ),
+    (
+        // Float lanes: min/max zeros, NaN compares, fused multiply-add, sqrt, bit casts.
+        "vector_floats",
+        "fn kernel() -> (u64, u64, f64, f32, u64, u64) eff [Isa[Baseline128]] { \
+         let mn = Vec::min(Vec::from[f64, 2](0.0, -0.0), Vec::from[f64, 2](-0.0, 0.0)); \
+         let mx = Vec::max(Vec::from[f64, 2](0.0, -0.0), Vec::from[f64, 2](-0.0, 0.0)); \
+         let nan = Vec::div(Vec::splat[f64, 2](0.0), Vec::splat[f64, 2](0.0)); \
+         let f = Vec::mul_add(Vec::from[f32, 4](1.5, 2.0, 3.0, 4.0), Vec::splat[f32, 4](2.0), Vec::splat[f32, 4](0.25)); \
+         let r = Vec::sqrt(Vec::from[f64, 2](9.0, 2.0)); \
+         let bits = Vec::to_bits(Vec::from[f32, 4](1.0, 2.0, 3.0, 4.0)); \
+         (Vec::extract(Vec::to_bits(mn), 0), Vec::extract(Vec::to_bits(mx), 1), \
+         Vec::extract(r, 1), Vec::extract(f, 2), \
+         wrapping_add(Mask::bitmask(Vec::ne(nan, nan)), wrapping_mul(Mask::bitmask(Vec::eq(nan, nan)), 10)), \
+         widen_u64(Vec::reduce_add(bits))) } \
+         fn main() -> Option[(u64, u64, f64, f32, u64, u64)] { if Isa::supported[Baseline128]() { Some(kernel()) } else { None } }",
+    ),
+    (
+        // Masked loads of a string, in-bounds and active masks, mask algebra.
+        "vector_strings",
+        "fn kernel() -> (u8, u8, u64, u64, bool, bool, u64) eff [Isa[Baseline128]] { \
+         let v = Vec::load_masked[u8, 16](\"abc\", 1); \
+         let m = Mask::active[u8, 16](13, 16); \
+         let hay = Vec::eq(Vec::load_masked[u8, 16](\"needle in a haystack\", 2), Vec::splat[u8, 16](97)); \
+         let both = Mask::and(Mask::in_bounds[u8, 16](\"abc\", 1), Mask::not(m)); \
+         (Vec::extract(v, 1), Vec::extract(v, 2), Mask::count(Mask::in_bounds[u8, 16](\"abc\", 1)), Mask::bitmask(m), \
+         Mask::any(m), Mask::all(m), wrapping_add(Mask::count(hay), Mask::bitmask(both))) } \
+         fn main() -> Option[(u8, u8, u64, u64, bool, bool, u64)] { if Isa::supported[Baseline128]() { Some(kernel()) } else { None } }",
+    ),
+    (
+        // Slice loads and stores of a byte sequence: plain, and masked past the end.
+        "vector_slices",
+        "fn kernel() -> (u64, u64, u8, u64) eff [Isa[Baseline128], Fail[RuntimeError]] { \
+         let mut s = ChunkSeq::new[u8](); \
+         for k in 0..20 { s.push(wrapping_u8(k)); } \
+         let v = Vec::load[u8, 16](in s, 2); \
+         let w = Vec::add(v, Vec::splat[u8, 16](100)); \
+         Vec::store(inout s, 0, w); \
+         Vec::store_masked(inout s, 12, Vec::splat[u8, 16](7)); \
+         let tail = Vec::load_masked[u8, 16](in s, 10); \
+         (wrapping_add(widen_u64(Vec::reduce_add(Vec::load[u8, 16](in s, 0))), 0), Mask::count(Mask::active[u8, 16](4, 10)), \
+         Vec::extract(tail, 1), widen_u64(Vec::extract(tail, 15))) } \
+         fn main() -> Option[(u64, u64, u8, u64)] { if Isa::supported[Baseline128]() { Some(handle Fail[RuntimeError] in { kernel() } with { return x => x, raise(e, k) => (0, 0, 0, 0), }) } else { None } }",
+    ),
+    (
         // The bounds- and alignment-checked atomic loads and stores of a byte
         // sequence, on one element and on little-endian 32- and 64-bit words.
         "byte_atomics",

@@ -42,6 +42,7 @@ use self::wide::{
     is_wide_kind, negate_wide, pattern_of_i128, put_decimal, residue, rotate_wide, saturating_wide,
     shift_wide, signed_of
 };
+use self::vector::{vector_io, vector_op};
 use self::regions::{Rb, Rm, region_end, region_perform, value_layout_size};
 use self::bytes::{
     SQ_SUM_BE16, SQ_BYTES_EQ, SQ_BYTES_CMP, SQ_FIND_BYTE, SQ_FIND_EITHER, SQ_FIND_NOT_IN,
@@ -114,8 +115,8 @@ const F32_FRACTION: u64 = 8388607;
 const F32_BITS: u64 = 4294967295;
 // The canonical quiet NaNs a DetFloat program's canonicalising operations
 // return (`canonical_value`).
-const F64_CANONICAL_NAN: u64 = 9221120237041090560;
-const F32_CANONICAL_NAN: u64 = 2143289344;
+pub const F64_CANONICAL_NAN: u64 = 9221120237041090560;
+pub const F32_CANONICAL_NAN: u64 = 2143289344;
 
 // Frame kinds (`Frame::IrResume`, `Frame::Try`).
 const FR_IR: u8 = 0;
@@ -153,6 +154,14 @@ const SITE_DYN_CALL: u64 = 5;
 const SITE_STUB_CALL: u64 = 6;
 const SITE_BOX: u64 = 7;
 const SITE_ELEMENT_BIND: u64 = 8;
+const SITE_VECTOR: u64 = 9;
+const SITE_VECTOR_IO: u64 = 10;
+// The words of a vector operation site after its kind: seven fixed words,
+// then the literal lane indices (their count is the seventh).
+const VECTOR_SITE_FIXED_WORDS: u64 = 7;
+const VECTOR_SITE_COUNT_WORD: u64 = 6;
+// The words of a slice load or store site after its kind.
+const VECTOR_IO_WORDS: u64 = 3;
 // `#` starts an element segment; no index past this fits a sequence.
 const ELEMENT_MARK: u8 = 35;
 pub const ASCII_ZERO: u8 = 48;
@@ -273,7 +282,7 @@ pub copy struct Sl {
 
 // A string (`Value::String`, also a view): bytes `str_bytes[at..at + len]`,
 // never changed (an update makes a new string).
-copy struct Sr {
+pub copy struct Sr {
     at: u64,
     len: u64,
 }
@@ -832,6 +841,22 @@ pub fn read_sites(inout machine: M, inout reader: Reader, in bytes: Slice[u8]) {
                     opt_name_word(in machine, raw_name)
                 }
             );
+        } else if kind == SITE_VECTOR {
+            let mut constants: u64 = 0;
+            for j in 0..VECTOR_SITE_FIXED_WORDS {
+                let word = reader.word(in bytes);
+                machine.sites.push(word);
+                if j == VECTOR_SITE_COUNT_WORD {
+                    constants = word;
+                }
+            }
+            for j in 0..constants {
+                machine.sites.push(reader.word(in bytes));
+            }
+        } else if kind == SITE_VECTOR_IO {
+            for j in 0..VECTOR_IO_WORDS {
+                machine.sites.push(reader.word(in bytes));
+            }
         } else if kind == SITE_BOX {
             machine.sites.push(reader.word(in bytes));
         } else if kind == SITE_STUB_CALL {
@@ -2165,11 +2190,7 @@ fn type_ok(in machine: M, ty: u32, depth: u64) -> bool {
     if node.kind == TyKind::Named {
         let name = node.name;
         let known = machine.ctx.world.k;
-        if name == known.tiled_seq
-            || name == known.vec
-            || name == known.mask
-            || name == known.dyn_
-        {
+        if name == known.tiled_seq || name == known.dyn_ {
             return false;
         }
     }
@@ -2887,7 +2908,11 @@ pub fn scan(inout machine: M) {
                     }
                 } else if op == Op::Seq {
                     let label = machine.program.pool_row(machine.program.op(operand_at)).label;
-                    let code = seq_code(in machine, label);
+                    let mut code = seq_code(in machine, label);
+                    let io_site = site(in machine, inst_id, SITE_VECTOR_IO);
+                    if code == 0 && io_site != NONE64 {
+                        code = add(SQ_VECTOR_IO, io_site);
+                    }
                     let ok = machine.aux.try_set(inst_id, code);
                     if code == 0 {
                         decline(inout machine, "a sequence operation in ", fn_info.name);
@@ -2912,7 +2937,9 @@ pub fn scan(inout machine: M) {
                             );
                         }
                     }
-                } else {
+                } else if op == Op::Vector
+                    && site(in machine, inst_id, SITE_VECTOR) != NONE64
+                {} else {
                     decline(inout machine, "a vector or tiled operation in ", fn_info.name);
                 }
             }
@@ -4971,6 +4998,22 @@ fn step(inout machine: M) {
             );
         }
         result = make(inout machine, T_DATA, machine.ctx.world.k.box_, kid_start);
+    } else if op == Op::Vector {
+        // The pool entry, then the operand values.
+        let count = machine.program.op(inc(operand_at));
+        machine.arg_vals.clear();
+        machine.arg_elems.clear();
+        for i in 0..count {
+            let value = get(inout machine, machine.program.op(add(add(operand_at, 2), i)));
+            machine.arg_vals.push(value);
+        }
+        if machine.failed {
+            return;
+        }
+        result = vector_op(inout machine, site(in machine, inst_id, SITE_VECTOR));
+        if machine.failed || machine.declined {
+            return;
+        }
     } else if op == Op::Seq {
         let n = collect_args(inout machine, inc(operand_at));
         if machine.failed {
@@ -5410,6 +5453,8 @@ const UTF8_FIRST4: u64 = 65536;
 const UTF8_TAG_MASK: u8 = 192;
 const UTF8_CONT_BYTE: u8 = 128;
 // The first non-ASCII byte.
+// A slice load or store of a vector: this plus its site.
+const SQ_VECTOR_IO: u64 = 8589934592;
 // A `SeqOp::Hoisted` access adds this to its checked access's code.
 const SQ_HOISTED: u64 = 1000;
 // A fixed-width byte access (`SeqOp::Wide`): this plus bytes * 8, then 4
@@ -5695,7 +5740,7 @@ const ORDER_LESS: u8 = 0;
 const ORDER_EQUAL: u8 = 1;
 const ORDER_GREATER: u8 = 2;
 
-fn str_at(in machine: M, id: u64) -> Sr {
+pub fn str_at(in machine: M, id: u64) -> Sr {
     match machine.strs.try_get(id) {
         Option::Some(found) => found,
         Option::None => Sr { at: 0, len: 0 },
@@ -6022,6 +6067,9 @@ fn str_op(inout machine: M, code: u64, inout oob: bool) -> Val {
 // `seq_op` of operation `code` on `arg_vals`: its value, or `oob` for the
 // `IndexOutOfBounds` the caller raises.
 fn seq_op(inout machine: M, code: u64, inout oob: bool) -> Val {
+    if code >= SQ_VECTOR_IO {
+        return vector_io(inout machine, wrapping_sub(code, SQ_VECTOR_IO), inout oob);
+    }
     if code >= SQ_GUARD {
         return guard_op(inout machine, wrapping_sub(code, SQ_GUARD));
     }

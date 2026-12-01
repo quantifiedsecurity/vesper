@@ -1,0 +1,713 @@
+// The SIMD vector operations (src/vector/eval.rs): `Op::Vector` on a vector
+// of lanes (a tuple of lane values, a mask a tuple of bools) and the slice
+// loads and stores of `SeqOp::Vector`.
+//
+// A site (tests/common/run_words.rs, `vector_site`) carries the intrinsic's
+// code (`VI_*`), its operation code, the lane type and count, the result's
+// and the literal lane indices; the lane arithmetic works on the lanes' raw
+// bits as the reference evaluator does.
+
+use @vesper/check-data::util::{add, inc, u8_at};
+use self::arith::{K_I32, K_I64, K_U32, K_U64, K_U8};
+use self::machine::{
+    F32_CANONICAL_NAN, F64_CANONICAL_NAN, M, T_BOOL, T_F32, T_F64, T_STR, T_TUPLE, Val, agg, fail,
+    kid, make, push_kid, seq_view, set_item, item, str_at, u64_val, unit, val_at, bool_val,
+    site_word
+};
+
+// The intrinsic codes.
+const VI_SPLAT: u64 = 1;
+const VI_FROM: u64 = 2;
+const VI_BINARY: u64 = 3;
+const VI_NOT: u64 = 4;
+const VI_UNARY: u64 = 5;
+const VI_MUL_ADD: u64 = 6;
+const VI_CONVERT: u64 = 7;
+const VI_SHIFT: u64 = 8;
+const VI_COMPARE: u64 = 9;
+const VI_SELECT: u64 = 10;
+const VI_MASK_BINARY: u64 = 11;
+const VI_MASK_NOT: u64 = 12;
+const VI_MASK_COUNT: u64 = 13;
+const VI_MASK_BITMASK: u64 = 14;
+const VI_MASK_ANY: u64 = 15;
+const VI_MASK_ALL: u64 = 16;
+const VI_REDUCE: u64 = 17;
+const VI_EXTRACT: u64 = 18;
+const VI_REPLACE: u64 = 19;
+const VI_SHUFFLE: u64 = 20;
+const VI_LOAD_MASKED: u64 = 21;
+const VI_IN_BOUNDS: u64 = 22;
+const VI_ACTIVE: u64 = 23;
+const VI_ISA_SUPPORTED: u64 = 24;
+
+// The binary operation codes.
+const VB_ADD: u64 = 0;
+const VB_SUB: u64 = 1;
+const VB_MUL: u64 = 2;
+const VB_DIV: u64 = 3;
+const VB_MIN: u64 = 4;
+const VB_MAX: u64 = 5;
+const VB_AND: u64 = 6;
+const VB_OR: u64 = 7;
+const VB_XOR: u64 = 8;
+const VB_SAT_ADD: u64 = 9;
+const VB_SAT_SUB: u64 = 10;
+
+// The unary, comparison, shift, mask and conversion operation codes.
+const VU_SQRT: u64 = 0;
+const VU_ABS: u64 = 1;
+const VC_EQ: u64 = 0;
+const VC_NE: u64 = 1;
+const VC_LT: u64 = 2;
+const VC_LE: u64 = 3;
+const VC_GT: u64 = 4;
+const VC_GE: u64 = 5;
+const VS_SHL: u64 = 0;
+const VM_AND: u64 = 0;
+const VM_OR: u64 = 1;
+const VCV_TO_BITS: u64 = 0;
+const VCV_FROM_BITS: u64 = 1;
+const VCV_WIDEN: u64 = 2;
+
+// The lane types.
+const VE_U8: u64 = 0;
+const VE_U32: u64 = 1;
+const VE_U64: u64 = 2;
+const VE_I64: u64 = 3;
+const VE_F32: u64 = 4;
+const VE_F64: u64 = 5;
+
+// A vector site's words after its instruction and kind.
+const VS_CODE: u64 = 2;
+const VS_SUB: u64 = 3;
+const VS_ELEM: u64 = 4;
+const VS_LANES: u64 = 5;
+const VS_OUT_ELEM: u64 = 6;
+const VS_OUT_LANES: u64 = 7;
+const VS_CONSTANT_COUNT: u64 = 8;
+const VS_CONSTANTS: u64 = 9;
+// A slice load or store site's words.
+const SIO_ELEM: u64 = 2;
+const SIO_LANES: u64 = 3;
+const SIO_FLAGS: u64 = 4;
+const SIO_STORE: u64 = 1;
+const SIO_MASKED: u64 = 2;
+
+const U32_MASK: u64 = 4294967295;
+const U8_MASK: u64 = 255;
+const U64_ALL: u64 = 18446744073709551615;
+const U8_BITS: u64 = 8;
+const U32_BITS: u64 = 32;
+const U64_BITS: u64 = 64;
+const SIGN_BIT: u64 = 9223372036854775808;
+const F64_SIGN: u64 = 9223372036854775808;
+
+fn is_float(elem: u64) -> bool {
+    elem == VE_F32 || elem == VE_F64
+}
+
+fn elem_mask(elem: u64) -> u64 {
+    if elem == VE_U8 {
+        return U8_MASK;
+    }
+    if elem == VE_U32 || elem == VE_F32 {
+        return U32_MASK;
+    }
+    U64_ALL
+}
+
+fn elem_bits(elem: u64) -> u64 {
+    if elem == VE_U8 {
+        return U8_BITS;
+    }
+    if elem == VE_U32 || elem == VE_F32 {
+        return U32_BITS;
+    }
+    U64_BITS
+}
+
+// The lane value of raw `bits`.
+fn lane_val(elem: u64, bits: u64) -> Val {
+    if elem == VE_F64 {
+        return Val { tag: T_F64, payload: bits };
+    }
+    if elem == VE_F32 {
+        return Val { tag: T_F32, payload: bits & U32_MASK };
+    }
+    if elem == VE_I64 {
+        return Val { tag: K_I64, payload: bits };
+    }
+    if elem == VE_U8 {
+        return Val { tag: K_U8, payload: bits & U8_MASK };
+    }
+    if elem == VE_U32 {
+        return Val { tag: K_U32, payload: bits & U32_MASK };
+    }
+    Val { tag: K_U64, payload: bits }
+}
+
+// The raw bits of a lane value (`raw`).
+fn raw(inout machine: M, elem: u64, value: Val) -> u64 {
+    if elem == VE_F64 {
+        if value.tag != T_F64 {
+            fail(inout machine, "f64 vector lane requires a float");
+        }
+        return value.payload;
+    }
+    if elem == VE_F32 {
+        if value.tag != T_F32 {
+            fail(inout machine, "f32 vector lane requires an f32");
+        }
+        return value.payload;
+    }
+    if value.tag > K_I32 {
+        fail(inout machine, "integer vector lane requires an integer");
+    }
+    value.payload & elem_mask(elem)
+}
+
+// The raw lanes of a vector value of `lanes` lanes.
+fn lanes_of(inout machine: M, elem: u64, lanes: u64, value: Val) -> ChunkSeq[u64] {
+    let mut res: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if value.tag != T_TUPLE {
+        fail(inout machine, "expected a vector value");
+        return res;
+    }
+    let aggregate = agg(in machine, value);
+    if aggregate.kid_count != lanes {
+        fail(inout machine, "expected a vector value");
+        return res;
+    }
+    for i in 0..lanes {
+        let lane = kid(in machine, add(aggregate.kid_start, i));
+        res.push(raw(inout machine, elem, lane));
+    }
+    res
+}
+
+// The lanes of a mask value: 1 for a set lane.
+fn mask_of(inout machine: M, lanes: u64, value: Val) -> ChunkSeq[u64] {
+    let mut res: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if value.tag != T_TUPLE {
+        fail(inout machine, "expected a mask value");
+        return res;
+    }
+    let aggregate = agg(in machine, value);
+    if aggregate.kid_count != lanes {
+        fail(inout machine, "expected a mask value");
+        return res;
+    }
+    for i in 0..lanes {
+        let lane = kid(in machine, add(aggregate.kid_start, i));
+        if lane.tag != T_BOOL {
+            fail(inout machine, "mask lane requires a bool");
+        }
+        res.push(lane.payload);
+    }
+    res
+}
+
+fn at_lane(in lanes: ChunkSeq[u64], i: u64) -> u64 {
+    match lanes.try_get(i) {
+        Option::Some(found) => found,
+        Option::None => 0,
+    }
+}
+
+fn make_vector(inout machine: M, elem: u64, in lanes: ChunkSeq[u64]) -> Val {
+    let kid_start = machine.kids.len();
+    for i in 0..lanes.len() {
+        push_kid(inout machine, 0, lane_val(elem, at_lane(in lanes, i)));
+    }
+    make(inout machine, T_TUPLE, 0, kid_start)
+}
+
+fn make_mask(inout machine: M, in lanes: ChunkSeq[u64]) -> Val {
+    let kid_start = machine.kids.len();
+    for i in 0..lanes.len() {
+        push_kid(inout machine, 0, bool_val(at_lane(in lanes, i) != 0));
+    }
+    make(inout machine, T_TUPLE, 0, kid_start)
+}
+
+// ----- lane arithmetic -----------------------------------------------------------
+
+fn f32_bits_val(bits: u64) -> f32 {
+    from_bits_f32(wrapping_u32(bits))
+}
+
+fn bits_of_f32(x: f32) -> u64 {
+    widen_u64(to_bits_f32(x))
+}
+
+// `float_min`: the `fmin`/`fmax` of Cranelift on `f64`s.
+fn float_min(a: f64, b: f64, min: bool) -> f64 {
+    if a != a || b != b {
+        return from_bits_f64(F64_CANONICAL_NAN);
+    }
+    if a == 0.0 && b == 0.0 {
+        let a_neg = to_bits_f64(a) & F64_SIGN != 0;
+        let b_neg = to_bits_f64(b) & F64_SIGN != 0;
+        let negative = if min { a_neg || b_neg } else { a_neg && b_neg };
+        return if negative {
+            from_bits_f64(F64_SIGN)
+        } else {
+            0.0
+        };
+    }
+    if (a < b) == min {
+        return a;
+    }
+    b
+}
+
+fn float_of(elem: u64, bits: u64) -> f64 {
+    if elem == VE_F32 {
+        return widen_f64(f32_bits_val(bits));
+    }
+    from_bits_f64(bits)
+}
+
+fn less(elem: u64, a: u64, b: u64) -> bool {
+    if elem == VE_I64 {
+        return wrapping_i64(a) < wrapping_i64(b);
+    }
+    a < b
+}
+
+fn binary(op: u64, elem: u64, a: u64, b: u64) -> u64 {
+    if elem == VE_F32 {
+        let x = f32_bits_val(a);
+        let y = f32_bits_val(b);
+        if op == VB_ADD {
+            return bits_of_f32(x + y);
+        }
+        if op == VB_SUB {
+            return bits_of_f32(x - y);
+        }
+        if op == VB_MUL {
+            return bits_of_f32(x * y);
+        }
+        if op == VB_DIV {
+            return bits_of_f32(x / y);
+        }
+        if op == VB_MIN || op == VB_MAX {
+            return bits_of_f32(nearest_f32(float_min(widen_f64(x), widen_f64(y), op == VB_MIN)));
+        }
+        return F32_CANONICAL_NAN;
+    }
+    if elem == VE_F64 {
+        let x = from_bits_f64(a);
+        let y = from_bits_f64(b);
+        if op == VB_ADD {
+            return to_bits_f64(x + y);
+        }
+        if op == VB_SUB {
+            return to_bits_f64(x - y);
+        }
+        if op == VB_MUL {
+            return to_bits_f64(x * y);
+        }
+        if op == VB_DIV {
+            return to_bits_f64(x / y);
+        }
+        if op == VB_MIN || op == VB_MAX {
+            return to_bits_f64(float_min(x, y, op == VB_MIN));
+        }
+        return F64_CANONICAL_NAN;
+    }
+    let m = elem_mask(elem);
+    if op == VB_ADD {
+        return wrapping_add(a, b) & m;
+    }
+    if op == VB_SUB {
+        return wrapping_sub(a, b) & m;
+    }
+    if op == VB_MUL {
+        return wrapping_mul(a, b) & m;
+    }
+    if op == VB_DIV {
+        return 0;
+    }
+    if op == VB_MIN {
+        return if less(elem, b, a) { b } else { a };
+    }
+    if op == VB_MAX {
+        return if less(elem, a, b) { b } else { a };
+    }
+    if op == VB_AND {
+        return a & b;
+    }
+    if op == VB_OR {
+        return a | b;
+    }
+    if op == VB_XOR {
+        return a ^ b;
+    }
+    if op == VB_SAT_ADD {
+        return if a > wrapping_sub(m, b) {
+            m
+        } else {
+            wrapping_add(a, b)
+        };
+    }
+    // `VB_SAT_SUB`.
+    if a >= b { wrapping_sub(a, b) } else { 0 }
+}
+
+fn compare(op: u64, elem: u64, a: u64, b: u64) -> bool {
+    if is_float(elem) {
+        let x = float_of(elem, a);
+        let y = float_of(elem, b);
+        if x != x || y != y {
+            return op == VC_NE;
+        }
+        if op == VC_EQ {
+            return x == y;
+        }
+        if op == VC_NE {
+            return x != y;
+        }
+        if op == VC_LT {
+            return x < y;
+        }
+        if op == VC_LE {
+            return x <= y;
+        }
+        if op == VC_GT {
+            return x > y;
+        }
+        return x >= y;
+    }
+    if op == VC_EQ {
+        return a == b;
+    }
+    if op == VC_NE {
+        return a != b;
+    }
+    if op == VC_LT {
+        return less(elem, a, b);
+    }
+    if op == VC_LE {
+        return !less(elem, b, a);
+    }
+    if op == VC_GT {
+        return less(elem, b, a);
+    }
+    ! less(elem, a, b)
+}
+
+fn unary(op: u64, elem: u64, a: u64) -> u64 {
+    if elem == VE_F32 {
+        let x = f32_bits_val(a);
+        if op == VU_SQRT {
+            return bits_of_f32(sqrt(x));
+        }
+        if op == VU_ABS {
+            return bits_of_f32(abs(x));
+        }
+        return bits_of_f32(-x);
+    }
+    let x = from_bits_f64(a);
+    if op == VU_SQRT {
+        return to_bits_f64(sqrt(x));
+    }
+    if op == VU_ABS {
+        return to_bits_f64(abs(x));
+    }
+    to_bits_f64(-x)
+}
+
+fn mul_add(elem: u64, a: u64, b: u64, c: u64) -> u64 {
+    if elem == VE_F32 {
+        return bits_of_f32(fma(f32_bits_val(a), f32_bits_val(b), f32_bits_val(c)));
+    }
+    to_bits_f64(fma(from_bits_f64(a), from_bits_f64(b), from_bits_f64(c)))
+}
+
+fn shift(op: u64, elem: u64, a: u64, k: u64) -> u64 {
+    let by = wrapping_u32(k);
+    if op == VS_SHL {
+        return wrapping_shl_u64(a, by) & elem_mask(elem);
+    }
+    let shifted = wrapping_shr_u64(a, by);
+    if elem == VE_I64 && a & SIGN_BIT != 0 && k > 0 {
+        // An arithmetic shift fills with the sign.
+        return shifted | wrapping_shl_u64(U64_ALL, wrapping_u32(wrapping_sub(U64_BITS, k)));
+    }
+    shifted
+}
+
+fn convert(op: u64, a: u64) -> u64 {
+    if op == VCV_WIDEN {
+        return to_bits_f64(widen_f64(f32_bits_val(a)));
+    }
+    if op == VCV_TO_BITS || op == VCV_FROM_BITS {
+        return a;
+    }
+    bits_of_f32(nearest_f32(from_bits_f64(a)))
+}
+
+// Whether lane `i` is in range: `offset + i < len`, without overflow.
+fn in_range(offset: u64, len: u64, i: u64) -> bool {
+    offset < len && i < wrapping_sub(len, offset)
+}
+
+fn index_arg(inout machine: M, value: Val) -> u64 {
+    if value.tag > K_I32 {
+        fail(inout machine, "expected a u64 operand");
+        return 0;
+    }
+    value.payload
+}
+
+// The value of the vector operation at site `at` on `arg_vals`.
+pub fn vector_op(inout machine: M, at: u64) -> Val {
+    let code = site_word(in machine, add(at, VS_CODE));
+    let sub = site_word(in machine, add(at, VS_SUB));
+    let elem = site_word(in machine, add(at, VS_ELEM));
+    let n = site_word(in machine, add(at, VS_LANES));
+    let out_elem = site_word(in machine, add(at, VS_OUT_ELEM));
+    let arg0 = val_at(in machine.arg_vals, 0);
+    let arg1 = val_at(in machine.arg_vals, 1);
+    let arg2 = val_at(in machine.arg_vals, 2);
+    if code == VI_ISA_SUPPORTED {
+        return bool_val(sub != 0);
+    }
+    let mut res: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if code == VI_SPLAT {
+        let lane = raw(inout machine, elem, arg0);
+        for i in 0..n {
+            res.push(lane);
+        }
+        return make_vector(inout machine, elem, in res);
+    }
+    if code == VI_FROM {
+        for i in 0..n {
+            res.push(raw(inout machine, elem, val_at(in machine.arg_vals, i)));
+        }
+        return make_vector(inout machine, elem, in res);
+    }
+    if code == VI_BINARY || code == VI_COMPARE {
+        let a = lanes_of(inout machine, elem, n, arg0);
+        let b = lanes_of(inout machine, elem, n, arg1);
+        for i in 0..n {
+            if code == VI_BINARY {
+                res.push(binary(sub, elem, at_lane(in a, i), at_lane(in b, i)));
+            } else if compare(sub, elem, at_lane(in a, i), at_lane(in b, i)) {
+                res.push(1);
+            } else {
+                res.push(0);
+            }
+        }
+        if code == VI_COMPARE {
+            return make_mask(inout machine, in res);
+        }
+        return make_vector(inout machine, elem, in res);
+    }
+    if code == VI_UNARY || code == VI_NOT || code == VI_CONVERT {
+        let a = lanes_of(inout machine, elem, n, arg0);
+        for i in 0..n {
+            let lane = at_lane(in a, i);
+            if code == VI_UNARY {
+                res.push(unary(sub, elem, lane));
+            } else if code == VI_NOT {
+                res.push(lane ^ elem_mask(elem));
+            } else {
+                res.push(convert(sub, lane));
+            }
+        }
+        return make_vector(inout machine, out_elem, in res);
+    }
+    if code == VI_MUL_ADD {
+        let a = lanes_of(inout machine, elem, n, arg0);
+        let b = lanes_of(inout machine, elem, n, arg1);
+        let c = lanes_of(inout machine, elem, n, arg2);
+        for i in 0..n {
+            res.push(mul_add(elem, at_lane(in a, i), at_lane(in b, i), at_lane(in c, i)));
+        }
+        return make_vector(inout machine, elem, in res);
+    }
+    if code == VI_SHIFT {
+        let k = index_arg(inout machine, arg1) % elem_bits(elem);
+        let a = lanes_of(inout machine, elem, n, arg0);
+        for i in 0..n {
+            res.push(shift(sub, elem, at_lane(in a, i), k));
+        }
+        return make_vector(inout machine, elem, in res);
+    }
+    if code == VI_SELECT {
+        let m = mask_of(inout machine, n, arg0);
+        let a = lanes_of(inout machine, elem, n, arg1);
+        let b = lanes_of(inout machine, elem, n, arg2);
+        for i in 0..n {
+            res.push(
+                if at_lane(in m, i) != 0 {
+                    at_lane(in a, i)
+                } else {
+                    at_lane(in b, i)
+                }
+            );
+        }
+        return make_vector(inout machine, elem, in res);
+    }
+    if code == VI_MASK_BINARY {
+        let a = mask_of(inout machine, n, arg0);
+        let b = mask_of(inout machine, n, arg1);
+        for i in 0..n {
+            let x = at_lane(in a, i);
+            let y = at_lane(in b, i);
+            if sub == VM_AND {
+                res.push(x & y);
+            } else if sub == VM_OR {
+                res.push(x | y);
+            } else {
+                res.push(x ^ y);
+            }
+        }
+        return make_mask(inout machine, in res);
+    }
+    if code == VI_MASK_NOT {
+        let a = mask_of(inout machine, n, arg0);
+        for i in 0..n {
+            res.push(at_lane(in a, i) ^ 1);
+        }
+        return make_mask(inout machine, in res);
+    }
+    if code >= VI_MASK_COUNT && code <= VI_MASK_ALL {
+        let a = mask_of(inout machine, n, arg0);
+        let mut count: u64 = 0;
+        let mut bits: u64 = 0;
+        for i in 0..n {
+            if at_lane(in a, i) != 0 {
+                count = inc(count);
+                bits = bits | wrapping_shl_u64(1, wrapping_u32(i));
+            }
+        }
+        if code == VI_MASK_COUNT {
+            return u64_val(count);
+        }
+        if code == VI_MASK_BITMASK {
+            return u64_val(bits);
+        }
+        if code == VI_MASK_ANY {
+            return bool_val(count != 0);
+        }
+        return bool_val(count == n);
+    }
+    if code == VI_REDUCE {
+        let a = lanes_of(inout machine, elem, n, arg0);
+        let mut acc = at_lane(in a, 0);
+        for i in 1..n {
+            acc = binary(sub, elem, acc, at_lane(in a, i));
+        }
+        return lane_val(elem, acc);
+    }
+    if code == VI_EXTRACT || code == VI_REPLACE {
+        let a = lanes_of(inout machine, elem, n, arg0);
+        let lane = site_word(in machine, add(at, VS_CONSTANTS));
+        if site_word(in machine, add(at, VS_CONSTANT_COUNT)) == 0 || lane >= n {
+            fail(inout machine, "vector lane index res of range");
+            return unit();
+        }
+        if code == VI_EXTRACT {
+            return lane_val(elem, at_lane(in a, lane));
+        }
+        let value = raw(inout machine, elem, arg1);
+        for i in 0..n {
+            res.push(if i == lane { value } else { at_lane(in a, i) });
+        }
+        return make_vector(inout machine, elem, in res);
+    }
+    if code == VI_SHUFFLE {
+        let a = lanes_of(inout machine, elem, n, arg0);
+        if site_word(in machine, add(at, VS_CONSTANT_COUNT)) != n {
+            fail(inout machine, "Vec::shuffle lane count mismatch");
+            return unit();
+        }
+        for i in 0..n {
+            let lane = site_word(in machine, add(add(at, VS_CONSTANTS), i));
+            if lane >= n {
+                fail(inout machine, "vector lane index res of range");
+                return unit();
+            }
+            res.push(at_lane(in a, lane));
+        }
+        return make_vector(inout machine, elem, in res);
+    }
+    if code == VI_ACTIVE {
+        let offset = index_arg(inout machine, arg0);
+        let len = index_arg(inout machine, arg1);
+        for i in 0..n {
+            res.push(if in_range(offset, len, i) { 1 } else { 0 });
+        }
+        return make_mask(inout machine, in res);
+    }
+    // `load_masked` and `in_bounds` on a string.
+    if arg0.tag != T_STR {
+        fail(inout machine, "expected a String operand");
+        return unit();
+    }
+    let range = str_at(in machine, arg0.payload);
+    let offset = index_arg(inout machine, arg1);
+    for i in 0..n {
+        let inside = in_range(offset, range.len, i);
+        if code == VI_LOAD_MASKED {
+            res.push(
+                if inside {
+                    widen_u64(u8_at(in machine.str_bytes, add(range.at, add(offset, i))))
+                } else {
+                    0
+                }
+            );
+        } else {
+            res.push(if inside { 1 } else { 0 });
+        }
+    }
+    if code == VI_LOAD_MASKED {
+        return make_vector(inout machine, elem, in res);
+    }
+    make_mask(inout machine, in res)
+}
+
+// A slice load or store (`SeqOp::Vector`) at site `at`: the loaded vector,
+// or the unit after a store. `oob` is set when an unmasked access does not
+// fit.
+pub fn vector_io(inout machine: M, at: u64, inout oob: bool) -> Val {
+    let elem = site_word(in machine, add(at, SIO_ELEM));
+    let n = site_word(in machine, add(at, SIO_LANES));
+    let flags = site_word(in machine, add(at, SIO_FLAGS));
+    let store = flags & SIO_STORE != 0;
+    let masked = flags & SIO_MASKED != 0;
+    let view = seq_view(inout machine, val_at(in machine.arg_vals, 0));
+    let start = index_arg(inout machine, val_at(in machine.arg_vals, 1));
+    if machine.failed {
+        return unit();
+    }
+    if !masked && !(start <= view.len && n <= wrapping_sub(view.len, start)) {
+        oob = true;
+        return unit();
+    }
+    if store {
+        let lanes = lanes_of(inout machine, elem, n, val_at(in machine.arg_vals, 2));
+        if machine.failed {
+            return unit();
+        }
+        for i in 0..n {
+            if in_range(start, view.len, i) {
+                set_item(inout machine, view, add(start, i), lane_val(elem, at_lane(in lanes, i)));
+            }
+        }
+        return unit();
+    }
+    let mut res: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..n {
+        if in_range(start, view.len, i) {
+            res.push(raw(inout machine, elem, item(in machine, view, add(start, i))));
+        } else {
+            res.push(0);
+        }
+    }
+    make_vector(inout machine, elem, in res)
+}

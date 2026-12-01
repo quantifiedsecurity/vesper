@@ -103,6 +103,11 @@ const SITE_DYN_CALL: u64 = 5;
 const SITE_STUB_CALL: u64 = 6;
 const SITE_BOX: u64 = 7;
 const SITE_ELEMENT_BIND: u64 = 8;
+// A vector operation (`Op::Vector`): the intrinsic, its operation code, the
+// lane type and count, the result's, the literal lane indices; or, with
+// `SITE_VECTOR_IO`, a vector load or store of a sequence (`SeqOp::Vector`).
+const SITE_VECTOR: u64 = 9;
+const SITE_VECTOR_IO: u64 = 10;
 // A boxed object whose vtable the world lacks (`Runtime` fails the box).
 const BOX_UNRESOLVED: u64 = u64::MAX;
 // An element view's `Some(..)` pattern that is neither a binding nor `_`.
@@ -324,6 +329,25 @@ fn sites(world: &World, program: &Program, t: &mut Tables) -> Vec<u64> {
                             u64::from(base.value),
                             u64::from(index.value),
                             bound,
+                        ]);
+                    }
+                    Op::Vector { op, .. } => {
+                        if let Some(words) = vector_site(op) {
+                            let mut row = vec![at, SITE_VECTOR];
+                            row.extend(words);
+                            rows.push(row);
+                        }
+                    }
+                    Op::Seq {
+                        op: SeqOp::Vector(io),
+                        ..
+                    } => {
+                        rows.push(vec![
+                            at,
+                            SITE_VECTOR_IO,
+                            vector_elem_word(io.shape.elem),
+                            u64::from(io.shape.lanes),
+                            u64::from(io.store) | u64::from(io.masked) << 1,
                         ]);
                     }
                     Op::Fip { args, .. } => {
@@ -579,4 +603,148 @@ fn dyn_call_row(
         row.extend([how, argument]);
     }
     row
+}
+
+// The lane type words of a vector site (machine.ves's `VE_*`).
+fn vector_elem_word(elem: vesper::vector::Elem) -> u64 {
+    use vesper::vector::Elem;
+    match elem {
+        Elem::U8 => 0,
+        Elem::U32 => 1,
+        Elem::U64 => 2,
+        Elem::I64 => 3,
+        Elem::F32 => 4,
+        Elem::F64 => 5,
+    }
+}
+
+/// The words after the site kind of a vector operation: the intrinsic's
+/// code and operation code (vector.ves's `VI_*` and sub-operation codes),
+/// the lane type word and count, the result's, the number of literal lane
+/// indices and the indices. `IsaSupported` carries the host's answer.
+/// `None` for the slice loads and stores, which are sequence operations.
+fn vector_site(op: &vesper::vector::VectorOp) -> Option<Vec<u64>> {
+    use vesper::vector::{
+        BinOp, CmpOp, Conv, Intrinsic as I, MaskOp, ReduceOp, ShiftOp, UnaryOp, VectorOp,
+    };
+    let (intrinsic, shape, constants) = match op {
+        VectorOp::IsaSupported(p) => {
+            return Some(vec![
+                24,
+                u64::from(vesper::vector::host_enabled(*p)),
+                0,
+                0,
+                0,
+                0,
+                0,
+            ]);
+        }
+        VectorOp::Lanes {
+            intrinsic,
+            shape,
+            constants,
+        } => (*intrinsic, *shape, constants),
+    };
+    let bin = |o: BinOp| match o {
+        BinOp::Add => 0,
+        BinOp::Sub => 1,
+        BinOp::Mul => 2,
+        BinOp::Div => 3,
+        BinOp::Min => 4,
+        BinOp::Max => 5,
+        BinOp::And => 6,
+        BinOp::Or => 7,
+        BinOp::Xor => 8,
+        BinOp::SaturatingAdd => 9,
+        BinOp::SaturatingSub => 10,
+    };
+    let mut target = shape;
+    let (code, sub) = match intrinsic {
+        I::Splat => (1, 0),
+        I::From => (2, 0),
+        I::Binary(o) => (3, bin(o)),
+        I::Not => (4, 0),
+        I::Unary(o) => (
+            5,
+            match o {
+                UnaryOp::Sqrt => 0,
+                UnaryOp::Abs => 1,
+                UnaryOp::Neg => 2,
+            },
+        ),
+        I::MulAdd => (6, 0),
+        I::Convert(c) => {
+            target = c.result(shape)?;
+            (
+                7,
+                match c {
+                    Conv::ToBits => 0,
+                    Conv::FromBits => 1,
+                    Conv::Widen => 2,
+                    Conv::Narrow => 3,
+                },
+            )
+        }
+        I::Shift(o) => (
+            8,
+            match o {
+                ShiftOp::Shl => 0,
+                ShiftOp::Shr => 1,
+            },
+        ),
+        I::Compare(o) => (
+            9,
+            match o {
+                CmpOp::Eq => 0,
+                CmpOp::Ne => 1,
+                CmpOp::Lt => 2,
+                CmpOp::Le => 3,
+                CmpOp::Gt => 4,
+                CmpOp::Ge => 5,
+            },
+        ),
+        I::Select => (10, 0),
+        I::MaskBinary(o) => (
+            11,
+            match o {
+                MaskOp::And => 0,
+                MaskOp::Or => 1,
+                MaskOp::Xor => 2,
+            },
+        ),
+        I::MaskNot => (12, 0),
+        I::MaskCount => (13, 0),
+        I::MaskBitmask => (14, 0),
+        I::MaskAny => (15, 0),
+        I::MaskAll => (16, 0),
+        I::Reduce(o) => (
+            17,
+            bin(match o {
+                ReduceOp::Add => BinOp::Add,
+                ReduceOp::Xor => BinOp::Xor,
+                ReduceOp::Or => BinOp::Or,
+                ReduceOp::And => BinOp::And,
+                ReduceOp::Min => BinOp::Min,
+                ReduceOp::Max => BinOp::Max,
+            }),
+        ),
+        I::Extract => (18, 0),
+        I::Replace => (19, 0),
+        I::Shuffle => (20, 0),
+        I::LoadMasked => (21, 0),
+        I::InBounds => (22, 0),
+        I::Active => (23, 0),
+        I::Load | I::Store | I::StoreMasked | I::IsaSupported => return None,
+    };
+    let mut words = vec![
+        code,
+        sub,
+        vector_elem_word(shape.elem),
+        u64::from(shape.lanes),
+        vector_elem_word(target.elem),
+        u64::from(target.lanes),
+        constants.len() as u64,
+    ];
+    words.extend(constants.iter().map(|c| u64::from(*c)));
+    Some(words)
 }
