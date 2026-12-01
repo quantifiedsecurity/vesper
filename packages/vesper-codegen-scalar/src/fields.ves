@@ -7,7 +7,7 @@
 use @vesper/check-data::util::{add, n32, u64_at};
 use @vesper/check-data::types::{TyKind, default_type};
 use @vesper/check-layout::{L_ENUM, L_PRODUCT, LField, layout_of};
-use @vesper/codegen-aggregates::{type_holds_sequence, type_needs_drop};
+use @vesper/codegen-aggregates::{contains_box, type_holds_sequence, type_needs_drop};
 use super::{Gen};
 use super::body::{Header, LANE_I128};
 
@@ -18,6 +18,11 @@ const NODE_PRODUCT: u64 = 4;
 const NODE_ENUM: u64 = 5;
 // `codegen_swap::ty_code(types::I64)`: a sequence handle's word.
 const TY_CODE_HANDLE: u64 = 4;
+// A `NODE_SEQ`'s flags: its elements need a drop, they are aggregates, and
+// the scalar type word of an aggregate element (it has none).
+const ELEMENTS_NEED_DROP: u64 = 1;
+const ELEMENT_IS_AGGREGATE: u64 = 1;
+const NO_SCALAR_TYPE: u64 = 0;
 // No type or layout (`layout_of` of a type it cannot lay out).
 const NONE32: u32 = 4294967295;
 // The words of a product node with no fields: its tag and count.
@@ -123,6 +128,56 @@ impl Gen {
         }
         self.layouts.reset(mark);
         ok
+    }
+
+    // Whether sequence type `t` has elements that need a drop.
+    fn body_seq_owns_elements(inout self, t: u32) -> bool {
+        let seq = default_type(inout self.ctx.types, t);
+        let elem = self.ctx.types.arg(seq, 0);
+        !self.body_register(elem) && type_needs_drop(inout self.ctx, elem)
+    }
+
+    // The drop tree of a sequence local whose elements are structs that
+    // need a drop (`encode_drop_tree_world` of the sequence, #4621):
+    // `[NODE_SEQ, 1, stride, hash, aggregate, 0, element tree]`. False for
+    // any other element, which stays with the walk.
+    fn body_seq_slot_tree(inout self, seq: u32, inout r#out: ChunkSeq[u64]) -> bool {
+        let elem = default_type(inout self.ctx.types, self.ctx.types.arg(seq, 0));
+        let mark = self.layouts.mark();
+        let el = layout_of(
+            inout self.layouts,
+            inout self.ctx.types,
+            inout self.ctx.names,
+            in self.ctx.world,
+            elem
+        );
+        let stride = if el != NONE32 && self.layouts.aggregate(el) && self.layouts.node(el).kind == L_PRODUCT {
+            widen_u64(self.layouts.node(el).size)
+        } else {
+            0
+        };
+        self.layouts.reset(mark);
+        if stride == 0 {
+            return false;
+        }
+        // An owned box is no field of the tree (`type_needs_drop` is false for a
+        // box), though `elem_needs_drop` frees it: the walk keeps such elements.
+        if contains_box(inout self.ctx, elem) {
+            return false;
+        }
+        let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut size: u64 = 0;
+        if !self.body_fields_tree(elem, inout tree, inout size) {
+            return false;
+        }
+        r#out.push(NODE_SEQ);
+        r#out.push(ELEMENTS_NEED_DROP);
+        r#out.push(stride);
+        r#out.push(self.body_display_hash(elem));
+        r#out.push(ELEMENT_IS_AGGREGATE);
+        r#out.push(NO_SCALAR_TYPE);
+        r#out.extend(in tree.as_slice());
+        true
     }
 
     // `encode_drop_tree_world` of product layout `l`.

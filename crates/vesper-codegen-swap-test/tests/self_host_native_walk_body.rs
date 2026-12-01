@@ -4954,11 +4954,41 @@ fn spread(n: u64, k: u64) -> u64 {
     let p = ordered(n, k);
     wrapping_sub(p.hi, p.lo)
 }
+fn cells(n: u64) -> u64 {
+    let mut slots = ChunkSeq::new[Atomic[u64]]();
+    let mut marks = ChunkSeq::new[Atomic[bool]]();
+    for i in 0..n {
+        let slot: Atomic[u64] = Atomic::new(i);
+        slots.push(sink slot);
+        let mark: Atomic[bool] = Atomic::new(false);
+        marks.push(sink mark);
+    }
+    wrapping_add(slots.len(), marks.len())
+}
+struct Cells {
+    slots: ChunkSeq[Atomic[u64]],
+    mask: u64,
+}
+fn cells_new(n: u64) -> Cells {
+    let mut slots = ChunkSeq::new[Atomic[u64]]();
+    for i in 0..n {
+        let slot: Atomic[u64] = Atomic::new(i);
+        slots.push(sink slot);
+    }
+    Cells { slots: slots, mask: wrapping_sub(n, 1) }
+}
+fn cells_use(n: u64) -> u64 {
+    let c = cells_new(n);
+    cells_len(in c)
+}
+fn cells_len(in c: Cells) -> u64 {
+    wrapping_add(c.slots.len(), c.mask)
+}
 fn main() -> i64 {
     let h = handed(4);
     let total = sized(3) ^ longer(1, 2) ^ longer(5, 2) ^ rebound(7) ^ unused(9) ^ h.len()
         ^ temp_len(2) ^ temp_pair(5) ^ discarded(6) ^ chosen(2) ^ chosen(8) ^ matched(0)
-        ^ matched(1) ^ matched(6) ^ spread(3, 9) ^ spread(9, 3);
+        ^ matched(1) ^ matched(6) ^ spread(3, 9) ^ spread(9, 3) ^ cells(3) ^ cells_use(4);
     let raised = handle Fail[u64] in {
         too_long(2) ^ too_long(9) ^ relayed(1) ^ relayed(7)
     } with {
@@ -5005,7 +5035,7 @@ fn vesper_seq_drop_slots_match() {
 
 /// `SEQ_DROPS`'s functions emitted from Vesper on this test's thread, both
 /// settings, both comparisons of a JIT-running host.
-const MIN_SEQ_DROPS_EMITTED: u64 = 52;
+const MIN_SEQ_DROPS_EMITTED: u64 = 64;
 
 /// Early returns from a body with sequence drop slots (#2909, the hybrid
 /// codegen_control module's `build_vtable_data`): each `return` frees

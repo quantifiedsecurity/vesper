@@ -38,7 +38,7 @@
 
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at};
 use @vesper/check-data::names::{Names};
-use @vesper/check-data::types::{TyKind, debug_type, default_type};
+use @vesper/check-data::types::{TyKind, debug_type, default_type, display};
 use @vesper/check-layout::{L_ENUM, L_PRODUCT, layout_of};
 use @vesper/codegen-aggregates::{AT_ENTRY, contains_box, short_name, type_needs_drop};
 use @vesper/place-ir::{FnRow, InstRow, Program};
@@ -1701,6 +1701,18 @@ impl Gen {
     fn body_debug_hash(inout self, t: u32) -> u64 {
         let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
         debug_type(in self.ctx.types, in self.ctx.names, t, inout text);
+        let mut hash = FNV_OFFSET;
+        for k in 0..text.len() {
+            hash = wrapping_mul(hash ^ widen_u64(text.try_get(k).unwrap_or(0)), FNV_PRIME);
+        }
+        hash
+    }
+
+    // `fnv1a64` of the Display text of `t`, defaulted: a drop tree's
+    // element hash, which names the element glue (`fnv1a64(&elem.to_string())`).
+    fn body_display_hash(inout self, t: u32) -> u64 {
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        display(in self.ctx.types, in self.ctx.names, t, inout text);
         let mut hash = FNV_OFFSET;
         for k in 0..text.len() {
             hash = wrapping_mul(hash ^ widen_u64(text.try_get(k).unwrap_or(0)), FNV_PRIME);
@@ -5520,7 +5532,10 @@ impl Gen {
                 // A struct or enum element with nothing to drop, copied a
                 // word at a time (`seq_store_elem`'s `copy_bytes`,
                 // connection's `plan.push(Action::Abandon { .. })`).
-                if self.body_lane(elem) != LANE_PRODUCT || type_needs_drop(inout self.ctx, elem) {
+                // An element that owns memory is moved in: the pushed value is
+                // a `sink` operand, so its slot is left empty (`seq_store_elem`
+                // copies the same bytes).
+                if self.body_lane(elem) != LANE_PRODUCT {
                     return false;
                 }
                 stride = self.body_product_size(elem);
@@ -6727,7 +6742,13 @@ impl Gen {
             let seq = default_type(inout self.ctx.types, t);
             let elem = self.ctx.types.arg(seq, 0);
             if !self.body_register(elem) && type_needs_drop(inout self.ctx, elem) {
-                return self.drop_refused(DROP_ELEMENTS);
+                // Its elements are freed by the slot's drop tree
+                // (`body_seq_slot_tree`); one that tree cannot name stays
+                // with the walk.
+                let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                if !self.body_seq_slot_tree(seq, inout tree) {
+                    return self.drop_refused(DROP_ELEMENTS);
+                }
             }
             // A `sink` parameter is a slot too: its variable holds the
             // parameter, which a move out leaves empty.
@@ -8406,6 +8427,16 @@ impl Gen {
                 graph_words.push(STRING_HEADER_BYTES);
                 graph_words.push(STRING_SLOT_TREE_WORDS);
                 graph_words.push(NODE_STR);
+            } else if drop != 0 && self.body_seq_type(t) && self.body_seq_owns_elements(t) {
+                // A sequence slot whose elements need a drop: no storage of
+                // its own (`OWNED_SLOT_SIZE`), its handle freed by the tree.
+                let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                let seq_ty = default_type(inout self.ctx.types, t);
+                let _ = self.body_seq_slot_tree(seq_ty, inout tree);
+                graph_words.push(self.body_kind(t) | home | drop | FIELDS_SLOT | (name << LOCAL_NAME_SHIFT));
+                graph_words.push(OWNED_SLOT_SIZE);
+                graph_words.push(tree.len());
+                graph_words.extend(in tree.as_slice());
             } else if drop != 0 && !seq {
                 // A struct drop slot (#2909): its storage's size and its
                 // drop tree.

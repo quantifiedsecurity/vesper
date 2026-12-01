@@ -5101,8 +5101,10 @@ impl<M: Module> Codegen<'_, '_, M> {
             .count();
         planned == seqs.len() + strings
             && seqs.iter().all(|(name, ty)| {
-                plan.get(*name) == Some(&crate::fip::SeqDrop::Seq)
-                    && crate::seq::elem(ty).is_some_and(|e| !self.needs_drop(e))
+                // A sequence of elements that own memory is the hook's when its
+                // drop tree is one it plans (`body_seq_slot_tree`), and the
+                // walk's when the hook declines it.
+                plan.get(*name) == Some(&crate::fip::SeqDrop::Seq) && crate::seq::elem(ty).is_some()
             })
     }
     /// The header hoists of graph `body` the body hook emits (#2653): on
