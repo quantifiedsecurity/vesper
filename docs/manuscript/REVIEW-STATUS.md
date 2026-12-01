@@ -16,6 +16,8 @@ Sections 2.2, 5.6, 7.3, 7.8, 8.6, 19.2, 21.2, and 39.1 incorporate the supplied 
 
 The Rust front end supports borrowed and owned stream loops and makes the streaming traits and `Emit` available on demand. Explicit imports from `@vesper-std/stream` share these declarations when the package is loaded. Named generators support suspension in statement-position blocks, conditionals, matches, and basic loops. They preserve live copy and typed affine locals and can take owned affine captures. Owned iteration and `drain` consume supported linear frames upon exhaustion. A Lean test checks extraction of resumption state and live copy slots for the straight-line subset. Linear slot discharge and unwind, delegation, stream conformance synthesis, and self-hosted and tooling parity remain open.
 
+Flux's ingestion tests cover bounded pull batches, a preserved source tail, producer and batch rejection before consolidation, successful push consolidation, and explicit frontier retirement. Owner review is requested for the pull consumption and push resumption rules.
+
 ## Corrected in the manuscript
 
 - REPO-01: Use `.ves` for source modules and identify `.vsys` bindings.

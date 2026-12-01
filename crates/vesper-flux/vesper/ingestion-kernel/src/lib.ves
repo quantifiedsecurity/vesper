@@ -101,16 +101,10 @@ pub fn ingest_batch(
     limits: IngestionLimits,
     inout budget: u64
 ) -> Result[ChunkSeq[i64], IngestionError] {
-    if partition != ticket.partition {
-        return Result::Err(IngestionError::FluxIngestionPartitionMismatch);
-    }
-    let stride = wrapping_add(width, 1);
-    if width == 0 || stride == 0 {
-        return Result::Err(IngestionError::FluxIngestionInvalidShape);
-    }
-    if width > limits.max_columns {
-        return Result::Err(IngestionError::FluxIngestionZSetError(FluxZSetError::FluxZSetColumns));
-    }
+    let stride = match row_stride(in ticket, partition, width, limits) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(error),
+    };
     let row_count = handle Fail[RuntimeError] in {
         cells.len() / stride
     } with {
@@ -146,6 +140,303 @@ pub fn ingest_batch(
     } with {
         return value => Result::Ok(value),
         raise(error, _) => Result::Err(IngestionError::FluxIngestionZSetError(error)),
+    }
+}
+
+// Timestamp, projected data columns, and signed multiplicity in wire order.
+pub affine struct IngressRow {
+    pub cells: ChunkSeq[i64],
+}
+
+pub affine struct IngestedStreamBatch {
+    pub updates: ChunkSeq[i64],
+    // True only after the source has returned None.
+    pub exhausted: bool,
+}
+
+pub enum EmittedIngestionError[E] {
+    FluxBatchFailed(IngestionError),
+    FluxProducerFailed(E),
+}
+
+fn row_stride(
+    in ticket: FrontierTicket,
+    partition_id: u32,
+    width: u64,
+    limits: IngestionLimits
+) -> Result[u64, IngestionError] {
+    if partition_id != partition(in ticket) {
+        return Result::Err(IngestionError::FluxIngestionPartitionMismatch);
+    }
+    let stride = wrapping_add(width, 1);
+    if width == 0 || stride == 0 {
+        return Result::Err(IngestionError::FluxIngestionInvalidShape);
+    }
+    if width > limits.max_columns {
+        return Result::Err(IngestionError::FluxIngestionZSetError(FluxZSetError::FluxZSetColumns));
+    }
+    Result::Ok(stride)
+}
+
+// Append exactly one timestamped, weighted row to a bounded pending batch.
+fn append_row(
+    inout cells: ChunkSeq[i64],
+    sink row: IngressRow,
+    stride: u64,
+    watermark: i64
+) -> Result[(), IngestionError] {
+    let IngressRow { cells: row } = row;
+    if row.len() != stride {
+        return Result::Err(IngestionError::FluxIngestionInvalidShape);
+    }
+    match row.try_get(0) {
+        Option::Some(time) if time >= watermark => (),
+        Option::Some(_) => return Result::Err(IngestionError::FluxIngestionLateEvent),
+        Option::None => return Result::Err(IngestionError::FluxIngestionInvalidShape),
+    };
+    for value in row {
+        cells.push(value);
+    }
+    Result::Ok(())
+}
+
+fn commit_stream_batch(
+    in ticket: FrontierTicket,
+    partition_id: u32,
+    width: u64,
+    in cells: Slice[i64],
+    limits: IngestionLimits,
+    inout budget: u64
+) -> Result[ChunkSeq[i64], IngestionError] {
+    let mut remaining = budget;
+    match ingest_batch(in ticket, partition_id, width, in cells, limits, inout remaining) {
+        Result::Ok(updates) => {
+            budget = remaining;
+            Result::Ok(updates)
+        },
+        Result::Err(error) => Result::Err(error),
+    }
+}
+
+// A successful batch stops at EOF or at the smaller of the entry and cell
+// budgets. A full batch leaves the next item in the source. An invalid row
+// consumes the prefix already read and discards its pending updates.
+pub fn ingest_stream[S: Stream[IngressRow]](
+    in ticket: FrontierTicket,
+    partition_id: u32,
+    width: u64,
+    inout source: S,
+    limits: IngestionLimits,
+    inout budget: u64
+) -> Result[IngestedStreamBatch, IngestionError] {
+    let stride = match row_stride(in ticket, partition_id, width, limits) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(error),
+    };
+    if limits.max_entries == 0 {
+        return Result::Err(IngestionError::FluxIngestionZSetError(
+            FluxZSetError::FluxZSetInputEntries
+        ));
+    }
+    if budget < stride {
+        return Result::Err(IngestionError::FluxIngestionZSetError(FluxZSetError::FluxZSetWork));
+    }
+    let progress = watermark(in ticket);
+    let mut cells = ChunkSeq::new[i64]();
+    let mut count: u64 = 0;
+    let mut exhausted = false;
+    while count < limits.max_entries && wrapping_sub(budget, cells.len()) >= stride {
+        let step: Option[IngressRow] = source.next();
+        match step {
+            Option::Some(row) => {
+                match append_row(inout cells, sink row, stride, progress) {
+                    Result::Ok(()) => (),
+                    Result::Err(error) => return Result::Err(error),
+                };
+                count = wrapping_add(count, 1);
+            },
+            Option::None => {
+                exhausted = true;
+                break;
+            },
+        };
+    }
+    match commit_stream_batch(
+        in ticket,
+        partition_id,
+        width,
+        in cells.as_slice(),
+        limits,
+        inout budget
+    ) {
+        Result::Ok(updates) => Result::Ok(IngestedStreamBatch { updates, exhausted }),
+        Result::Err(error) => Result::Err(error),
+    }
+}
+
+// Drive every linear Emit resumption. After the first invalid or oversized
+// row, discard the pending batch and resume without retaining further rows.
+// Both producer and batch failures leave the frontier and budget untouched.
+pub fn ingest_emitted[E: mod affine](
+    in ticket: FrontierTicket,
+    partition_id: u32,
+    width: u64,
+    producer: fn() -> Result[(), E] eff [Emit[IngressRow]],
+    limits: IngestionLimits,
+    inout budget: u64
+) -> Result[ChunkSeq[i64], EmittedIngestionError[E]] {
+    let stride = match row_stride(in ticket, partition_id, width, limits) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(EmittedIngestionError::FluxBatchFailed(error)),
+    };
+    let progress = watermark(in ticket);
+    let cell_limit = budget;
+    let initial: Result[(ChunkSeq[i64], u64), IngestionError] = Result::Ok(
+        (ChunkSeq::new[i64](), 0)
+    );
+    let (outcome, pending) = handle Emit[IngressRow] state batch = initial in {
+        producer()
+    } with {
+        return (outcome, batch) => (outcome, batch),
+        emit(row, batch, resume) => match batch {
+            Result::Err(error) => resume((), Result::Err(error)),
+            Result::Ok((cells, count)) => {
+                let mut cells = cells;
+                let pending = if count == limits.max_entries {
+                    Result::Err(IngestionError::FluxIngestionZSetError(
+                        FluxZSetError::FluxZSetInputEntries
+                    ))
+                } else if wrapping_sub(cell_limit, cells.len()) < stride {
+                    Result::Err(IngestionError::FluxIngestionZSetError(FluxZSetError::FluxZSetWork))
+                } else {
+                    match append_row(inout cells, sink row, stride, progress) {
+                        Result::Ok(()) => Result::Ok((cells, wrapping_add(count, 1))),
+                        Result::Err(error) => Result::Err(error),
+                    }
+                };
+                resume((), sink pending)
+            },
+        },
+    };
+    let cells = match pending {
+        Result::Ok((cells, _)) => cells,
+        Result::Err(error) => return Result::Err(EmittedIngestionError::FluxBatchFailed(error)),
+    };
+    match outcome {
+        Result::Ok(()) => (),
+        Result::Err(error) => return Result::Err(EmittedIngestionError::FluxProducerFailed(error)),
+    };
+    match commit_stream_batch(
+        in ticket,
+        partition_id,
+        width,
+        in cells.as_slice(),
+        limits,
+        inout budget
+    ) {
+        Result::Ok(updates) => Result::Ok(updates),
+        Result::Err(error) => Result::Err(EmittedIngestionError::FluxBatchFailed(error)),
+    }
+}
+
+test {
+    fn row(time: i64, weight: i64) -> IngressRow {
+        let mut cells = ChunkSeq::new[i64]();
+        cells.push(time);
+        cells.push(weight);
+        IngressRow { cells }
+    }
+
+    struct TestSource {
+        step: u64
+    }
+
+    impl Stream[IngressRow] for TestSource {
+        fn next(inout self) -> Option[IngressRow] {
+            let step = self.step;
+            self.step = wrapping_add(step, 1);
+            match step {
+                0 => Option::Some(row(12, 1)),
+                1 => Option::Some(row(12, -1)),
+                2 => Option::Some(row(11, 3)),
+                _ => Option::None,
+            }
+        }
+    }
+
+    fn test_stream_ingestion_preserves_tail_and_frontier() -> bool {
+        let ticket = begin_ingestion(2, 10);
+        let mut source = TestSource { step: 0 };
+        let mut budget: u64 = 8;
+        let limits = IngestionLimits { max_columns: 1, max_entries: 2, max_rows: 2 };
+        let first = ingest_stream(in ticket, 2, 1, inout source, limits, inout budget);
+        let stopped_at_limit = source.step == 2;
+        let second = ingest_stream(in ticket, 2, 1, inout source, limits, inout budget);
+        let watermark = retire_frontier(sink ticket);
+        match (first, second) {
+            (Result::Ok(first), Result::Ok(second)) =>
+                stopped_at_limit
+                    && !first.exhausted
+                    && first.updates.len() == 0
+                    && second.exhausted
+                    && second.updates.len() == 2
+                    && second.updates.try_get(0) == Option::Some(11)
+                    && second.updates.try_get(1) == Option::Some(3)
+                    && budget == 2
+                    && watermark == 10,
+            _ => false,
+        }
+    }
+
+    fn rejected_producer() -> Result[(), bool] eff [Emit[IngressRow]] {
+        Emit::emit(sink row(12, 1));
+        Result::Err(true)
+    }
+
+    fn overflowing_producer() -> Result[(), bool] eff [Emit[IngressRow]] {
+        Emit::emit(sink row(12, 1));
+        Emit::emit(sink row(13, 1));
+        Emit::emit(sink row(14, 1));
+        Result::Ok(())
+    }
+
+    fn completed_producer() -> Result[(), bool] eff [Emit[IngressRow]] {
+        Emit::emit(sink row(12, -3));
+        Result::Ok(())
+    }
+
+    fn test_emit_ingestion_discards_uncommitted_batches() -> bool {
+        let ticket = begin_ingestion(2, 10);
+        let mut budget: u64 = 8;
+        let limits = IngestionLimits { max_columns: 1, max_entries: 1, max_rows: 2 };
+        let rejected = ingest_emitted(in ticket, 2, 1, rejected_producer, limits, inout budget);
+        let overflowing = ingest_emitted(
+            in ticket,
+            2,
+            1,
+            overflowing_producer,
+            limits,
+            inout budget
+        );
+        let budget_after_errors = budget;
+        let completed = ingest_emitted(in ticket, 2, 1, completed_producer, limits, inout budget);
+        let watermark = retire_frontier(sink ticket);
+        match (rejected, overflowing, completed) {
+            (
+                Result::Err(EmittedIngestionError::FluxProducerFailed(true)),
+                Result::Err(EmittedIngestionError::FluxBatchFailed(
+                    IngestionError::FluxIngestionZSetError(FluxZSetError::FluxZSetInputEntries)
+                )),
+                Result::Ok(updates),
+            ) =>
+                budget_after_errors == 8
+                    && budget == 6
+                    && watermark == 10
+                    && updates.len() == 2
+                    && updates.try_get(0) == Option::Some(12)
+                    && updates.try_get(1) == Option::Some(-3),
+            _ => false,
+        }
     }
 }
 

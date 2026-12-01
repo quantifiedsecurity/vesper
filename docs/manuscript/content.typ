@@ -11782,7 +11782,7 @@ impl RelPlan {
 
 + *Lean 4 Incremental-Batch Equivalence and Watermark Monotonicity Proofs (`vesper verify`):* `vesper-verify-lean` (#link(<ch-8>)[Chapter 9]) models Z-Sets as finitely supported abelian group homomorphisms (`Tuple -> Int`) and mechanically proves that integrating Flux's incremental circuit output reproduces the exact batch query result at every timestamp (`I(Q_inc(ds)) = Q(I(ds))`), alongside zero-weight cancellation and monotonic watermark invariants.
 
-The language-level streaming proposal in #link(<ch-5-generators>)[Section 5.6] supplies single-item pull steps and push emissions. A Flux adapter would batch those items into weighted Z-set updates with explicit timestamps and frontier handling. The boundary must define how exhaustion and producer errors affect an open batch before advancing its frontier.
+Flux `ingest_stream` and `ingest_emitted` adapt #link(<ch-5-generators>)[Section 5.6]'s pull steps and push emissions to its timestamped, weighted Z-set format. Each item carries one row, with event time first and signed multiplicity last. Pull ingestion stops at the entry or work limit and reports exhaustion only after observing `None`. Invalid input discards the pending updates and leaves the already-read prefix consumed. Push ingestion bounds the pending batch and drives the remaining linear resumptions after a batch error without adding rows. It consolidates updates only after successful producer completion. Both adapters commit the work charge only for a successful batch. The caller retains the frontier ticket and advances its watermark separately.
 
 === 39.2 wire struct CDC Deltas, AoSoA Z-Set Tiles, and Linear Frontier Capabilities
 <ch-36-2>

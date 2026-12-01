@@ -1,11 +1,15 @@
 use @vesper/flux-ingestion::{
     IngestionError as KernelIngestionError,
+    EmittedIngestionError as KernelEmittedIngestionError,
     FrontierRejection as KernelFrontierRejection,
     advance_watermark as kernel_advance,
     ingest_batch as kernel_ingest,
+    ingest_stream as kernel_ingest_stream,
+    ingest_emitted as kernel_ingest_emitted,
 };
 pub use @vesper/flux-ingestion::{
-    FrontierTicket, IngestionLimits, begin_ingestion, partition, watermark, retire_frontier
+    FrontierTicket, IngestionLimits, IngressRow, IngestedStreamBatch, begin_ingestion, partition,
+    watermark, retire_frontier
 };
 use self::kernel_error::{frontier_error, zset_error};
 use self::{FrErr, ZErr};
@@ -20,6 +24,11 @@ pub copy enum IngestionError {
     IngressInvalidShape,
     IngressLateEvent,
     IngressZSetError(ZErr),
+}
+
+pub enum EmittedIngestionError[E] {
+    IngressBatchFailed(IngestionError),
+    IngressProducerFailed(E),
 }
 
 pub fn advance_watermark(
@@ -45,15 +54,55 @@ pub fn ingest_batch(
 ) -> Result[ChunkSeq[i64], IngestionError] {
     match kernel_ingest(in ticket, partition, width, in cells, limits, inout budget) {
         Result::Ok(rows) => Result::Ok(rows),
-        Result::Err(error) =>
-            Result::Err(match error {
-                KernelIngestionError::FluxIngestionPartitionMismatch =>
-                    IngestionError::IngressPartitionMismatch,
-                KernelIngestionError::FluxIngestionInvalidShape =>
-                    IngestionError::IngressInvalidShape,
-                KernelIngestionError::FluxIngestionLateEvent => IngestionError::IngressLateEvent,
-                KernelIngestionError::FluxIngestionZSetError(reason) =>
-                    IngestionError::IngressZSetError(zset_error(reason)),
-            }),
+        Result::Err(error) => Result::Err(ingestion_error(error)),
+    }
+}
+
+fn ingestion_error(error: KernelIngestionError) -> IngestionError {
+    match error {
+        KernelIngestionError::FluxIngestionPartitionMismatch =>
+            IngestionError::IngressPartitionMismatch,
+        KernelIngestionError::FluxIngestionInvalidShape => IngestionError::IngressInvalidShape,
+        KernelIngestionError::FluxIngestionLateEvent => IngestionError::IngressLateEvent,
+        KernelIngestionError::FluxIngestionZSetError(reason) =>
+            IngestionError::IngressZSetError(zset_error(reason)),
+    }
+}
+
+pub fn ingest_stream[S: Stream[IngressRow]](
+    in ticket: FrontierTicket,
+    partition_id: u32,
+    width: u64,
+    inout source: S,
+    limits: IngestionLimits,
+    inout budget: u64
+) -> Result[IngestedStreamBatch, IngestionError] {
+    match kernel_ingest_stream[S](
+        in ticket,
+        partition_id,
+        width,
+        inout source,
+        limits,
+        inout budget
+    ) {
+        Result::Ok(batch) => Result::Ok(batch),
+        Result::Err(error) => Result::Err(ingestion_error(error)),
+    }
+}
+
+pub fn ingest_emitted[E: mod affine](
+    in ticket: FrontierTicket,
+    partition_id: u32,
+    width: u64,
+    producer: fn() -> Result[(), E] eff [Emit[IngressRow]],
+    limits: IngestionLimits,
+    inout budget: u64
+) -> Result[ChunkSeq[i64], EmittedIngestionError[E]] {
+    match kernel_ingest_emitted[E](in ticket, partition_id, width, producer, limits, inout budget) {
+        Result::Ok(updates) => Result::Ok(updates),
+        Result::Err(KernelEmittedIngestionError::FluxBatchFailed(error)) =>
+            Result::Err(EmittedIngestionError::IngressBatchFailed(ingestion_error(error))),
+        Result::Err(KernelEmittedIngestionError::FluxProducerFailed(error)) =>
+            Result::Err(EmittedIngestionError::IngressProducerFailed(error)),
     }
 }
