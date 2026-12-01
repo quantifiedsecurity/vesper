@@ -7960,7 +7960,6 @@ fn vesper_float_stores_match() {
 /// both settings, both comparisons of a JIT-running host.
 const MIN_FLOAT_STORES_EMITTED: u64 = 12;
 
-<<<<<<< HEAD
 /// `swap` of two `ChunkSeq` places (ebpf's `interp_run`, forge's
 /// `fg_resolve`): a local with a field of a struct lent `inout`, and two
 /// locals.
@@ -8109,8 +8108,6 @@ fn vesper_extend_lowers_match() {
 /// both settings, both comparisons of a JIT-running host.
 const MIN_EXTEND_LOWERS_EMITTED: u64 = 4;
 
-=======
->>>>>>> origin/main
 /// `copy_from` and `try_copy_from` (#2653): resonance's `p_copy` (into a
 /// slice lent `inout`, raising `IndexOutOfBounds` when it does not fit),
 /// aegis's `sig_structure` (`try_copy_from` of a literal's bytes and of a
@@ -9797,6 +9794,32 @@ fn string_mid(in s: String, lo: u64, hi: u64) -> u64 {
     t.len()
 }
 
+fn word(in w: Slice[u64], i: u64) -> u64 {
+    match w.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => 0,
+    }
+}
+
+fn apply(in text: Str, in replace: Slice[u64], in pool: Str, output: u64) -> String {
+    let mut r#out = String::with_capacity(output);
+    let mut cursor: u64 = 0;
+    let mut at: u64 = 0;
+    let count = replace.len() / 3;
+    for i in 0..count {
+        let w = wrapping_mul(i, 3);
+        let start = word(in replace, w);
+        let end = word(in replace, wrapping_add(w, 1));
+        let len = word(in replace, wrapping_add(w, 2));
+        r#out.push_str(text[cursor..start]);
+        r#out.push_str(pool[at..wrapping_add(at, len)]);
+        at = wrapping_add(at, len);
+        cursor = end;
+    }
+    r#out.push_str(text[cursor..text.len()]);
+    r#out
+}
+
 fn main() -> i64 {
     let mut s: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for i in 0..30 {
@@ -9807,7 +9830,11 @@ fn main() -> i64 {
     w.push(4);
     w.push(5);
     w.push(6);
-    wrapping_i64(find(in s.as_slice(), 2, 40, 9) ^ tail_len(in w, 1) ^ text_tail(in \"hello\", 2) ^ string_mid(in \"world\", 1, 4))
+    let mut r: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    r.push(1);
+    r.push(3);
+    r.push(2);
+    wrapping_i64(find(in s.as_slice(), 2, 40, 9) ^ tail_len(in w, 1) ^ text_tail(in \"hello\", 2) ^ string_mid(in \"world\", 1, 4) ^ apply(in \"hello world\", in r.as_slice(), in \"XYZ\", 16).len())
 }
 ";
 
