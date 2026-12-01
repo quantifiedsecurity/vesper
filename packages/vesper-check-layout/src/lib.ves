@@ -658,21 +658,32 @@ impl Out {
             words.push(widen_u64(n.mode));
             words.push(wrapping_u64(n.lit));
         } else if n.kind == TyKind::Named || n.kind == TyKind::Tuple {
-            let mut args: ChunkSeq[u64] = ChunkSeq::new[u64]();
-            for i in 0..w(n.n) {
-                let a = self.ty(in t, in names, u32_at(in t.items, add(w(n.a), i)));
-                args.push(a);
-            }
-            if n.kind == TyKind::Named {
-                words.push(1);
-                let s = self.name(in names, n.name);
-                words.push(s);
+            if n.n == 0 {
+                if n.kind == TyKind::Named {
+                    words.push(1);
+                    let s = self.name(in names, n.name);
+                    words.push(s);
+                } else {
+                    words.push(2);
+                }
+                words.push(0);
             } else {
-                words.push(2);
-            }
-            words.push(w(n.n));
-            for i in 0..args.len() {
-                words.push(args.try_get(i).unwrap_or(0));
+                let mut args: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                for i in 0..w(n.n) {
+                    let a = self.ty(in t, in names, u32_at(in t.items, add(w(n.a), i)));
+                    args.push(a);
+                }
+                if n.kind == TyKind::Named {
+                    words.push(1);
+                    let s = self.name(in names, n.name);
+                    words.push(s);
+                } else {
+                    words.push(2);
+                }
+                words.push(w(n.n));
+                for i in 0..args.len() {
+                    words.push(args.try_get(i).unwrap_or(0));
+                }
             }
         } else if n.kind == TyKind::Fn {
             let mut ps: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -755,13 +766,18 @@ impl Out {
 }
 
 // `Layout::of(ty)` as the word stream above, appended to `o`.
-pub fn put_layout_words(
+const SCALAR_FIXED_WORDS: u64 = 10;
+const WIDE_SCALAR_BYTES: u64 = 16;
+const WORD_SCALAR_BYTES: u64 = 8;
+
+fn put_layout_words_core(
     inout ls: Layouts,
     inout t: Types,
     inout names: Names,
     in wd: World,
     ty: u32,
-    inout o: ChunkSeq[u64]
+    inout o: ChunkSeq[u64],
+    reset_mark: bool
 ) {
     let m = ls.mark();
     let l = layout_of(inout ls, inout t, inout names, in wd, ty);
@@ -773,7 +789,20 @@ pub fn put_layout_words(
         r#out.layout(in ls, in t, in names, l);
         r#out.finish(inout o);
     }
-    ls.reset(m);
+    if reset_mark {
+        ls.reset(m);
+    }
+}
+
+pub fn put_layout_words(
+    inout ls: Layouts,
+    inout t: Types,
+    inout names: Names,
+    in wd: World,
+    ty: u32,
+    inout o: ChunkSeq[u64]
+) {
+    put_layout_words_core(inout ls, inout t, inout names, in wd, ty, inout o, true);
 }
 
 // ----- the harness entries --------------------------------------------------
@@ -857,10 +886,41 @@ pub fn check_layout_text(in input: Str) -> ChunkSeq[u64] {
 pub fn layout_words(in b: Slice[u8]) -> ChunkSeq[u64] {
     let mut r = Reader { pos: 0 };
     let mut c = read_ctx(inout r, in b);
-    let ty = u32_at(in c.tmap, r.word(in b));
+    let ty = default_type(inout c.types, u32_at(in c.tmap, r.word(in b)));
+    let node = c.types.node(ty);
+    if node.kind == TyKind::Named && node.n == 0 {
+        let k = c.world.k;
+        let size = if k.is_wide(node.name) {
+            WIDE_SCALAR_BYTES
+        } else if k.is_scalar(node.name) || node.name == k.region_box || node.name == k.watermark {
+            WORD_SCALAR_BYTES
+        } else {
+            0
+        };
+        if size != 0 {
+            let mut o: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            c.names.write(node.name, inout text);
+            o.reserve(wrapping_add(
+                SCALAR_FIXED_WORDS,
+                wrapping_add(text.len(), WORD_ALIGN_MASK) >> 3
+            ));
+            o.push(1);
+            o.push(1);
+            put_bytes(inout o, in text.as_slice());
+            o.push(1);
+            o.push(1);
+            o.push(0);
+            o.push(0);
+            o.push(0);
+            o.push(size);
+            o.push(widen_u64(L_SCALAR));
+            return o;
+        }
+    }
     let mut ls = layouts_new();
     let mut o: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    put_layout_words(inout ls, inout c.types, inout c.names, in c.world, ty, inout o);
+    put_layout_words_core(inout ls, inout c.types, inout c.names, in c.world, ty, inout o, false);
     o
 }
 
