@@ -45,6 +45,13 @@ pub const INDEX_RAISES: u64 = 1;
 // An index the walk's `index_below` reads as in bounds (an integer
 // literal below the length): no check at all.
 pub const INDEX_UNCHECKED: u64 = 2;
+// A narrow index, which the optimized walk coerces with a narrow move
+// (`ireduce`, `uextend`) that `index_below` cannot see through, so the
+// check stays: as `INDEX_TRAPS` and `INDEX_RAISES`. The unoptimized walk
+// masks it instead (`band_imm`), which the emitter does not follow, so it
+// declines there.
+pub const INDEX_NARROW_TRAPS: u64 = 3;
+pub const INDEX_NARROW_RAISES: u64 = 4;
 // What `array_index_check` answers for an index the walk checks.
 pub const INDEX_CHECKED: u64 = 0;
 
@@ -377,10 +384,9 @@ impl Gen {
         }
         let base_ty = n32(u64_at(in h.vty, u64_at(in ops, 0)));
         let index_ty = n32(u64_at(in h.vty, u64_at(in ops, 1)));
-        if self.body_lane(base_ty) != LANE_PRODUCT
-            || self.body_lane(index_ty) != LANE_I64
-            || self.body_kind(index_ty) != 0
-        {
+        // A narrow index is the canonical word its register holds, as the
+        // walk reads it (`expr` coerces at each definition).
+        if self.body_lane(base_ty) != LANE_PRODUCT || self.body_lane(index_ty) != LANE_I64 {
             return false;
         }
         let mut len: u64 = 0;
@@ -404,7 +410,13 @@ impl Gen {
         // away), the copy of any other read, or a call's or an element's
         // aggregate (kinetic's `axis[0]`).
         let at = self.table_def(f, widen_u64(i.dest));
-        let check = self.array_index_check(f, at, self.program.op(inc(i.a)), len);
+        let narrow = self.body_kind(index_ty) != 0;
+        // A narrow index keeps its check whatever defines it.
+        let check = if narrow {
+            INDEX_CHECKED
+        } else {
+            self.array_index_check(f, at, self.program.op(inc(i.a)), len)
+        };
         if check == NONE64 {
             return false;
         }
@@ -417,10 +429,10 @@ impl Gen {
             return true;
         }
         if !self.ctx.world.is_partial(i.s0, i.s1) {
-            extra.push(INDEX_TRAPS);
+            extra.push(if narrow { INDEX_NARROW_TRAPS } else { INDEX_TRAPS });
             return true;
         }
-        extra.push(INDEX_RAISES);
+        extra.push(if narrow { INDEX_NARROW_RAISES } else { INDEX_RAISES });
         let ops_s = self.ops;
         self.body_raise(in h, ops_s.runtime_error, ops_s.index_out_of_bounds, inout extra)
     }

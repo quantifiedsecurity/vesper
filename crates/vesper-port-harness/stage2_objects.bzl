@@ -22,6 +22,7 @@ STAGE2_OBJECTS = [
     "bench",
     "crucible",
     "flux",
+    "fmt",
     "fnptrs",
     "grammar",
     "hybrid_backend_checks",

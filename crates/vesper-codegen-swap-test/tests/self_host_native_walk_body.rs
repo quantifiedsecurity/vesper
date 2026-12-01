@@ -12256,3 +12256,81 @@ fn vesper_atomic_operations_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// A struct holding a sequence built from a failing call inside a handled
+/// body (fmt's `gate_once`): the call's result goes to the field home of
+/// the handled value, not to zeroed fresh storage.
+const HANDLED_FIELD_HOME: &str = "
+enum Oops {
+    Macro,
+    Other,
+}
+struct Toks {
+    items: ChunkSeq[u64],
+    n: u64
+}
+struct Gated {
+    t: Toks,
+    opaque: bool
+}
+fn gate(in xs: Slice[u64], opaque: bool) -> Toks eff [Fail[Oops]] {
+    if xs.len() == 0 {
+        Fail::raise(Oops::Other);
+    }
+    let mut items = ChunkSeq::new[u64]();
+    items.push(xs.len());
+    Toks { items: items, n: xs.len() }
+}
+fn gate_once(in xs: Slice[u64]) -> Gated eff [Fail[Oops]] {
+    let g = handle Fail[Oops] in {
+        Gated { t: gate(in xs, false), opaque: false }
+    } with {
+        return v => v,
+        raise(e, _) => match e {
+            Oops::Macro => Gated { t: Toks { items: ChunkSeq::new[u64](), n: 0 }, opaque: true },
+            Oops::Other => Fail::raise(Oops::Other),
+        },
+    };
+    if g.opaque {
+        Gated { t: gate(in xs, true), opaque: true }
+    } else {
+        g
+    }
+}
+fn use_gated(in xs: Slice[u64]) -> u64 eff [Fail[Oops]] {
+    let g = gate_once(in xs);
+    g.t.n
+}
+fn main() -> i64 {
+    let mut v: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    v.push(3);
+    handle Fail[Oops] in {
+        wrapping_i64(use_gated(in v.as_slice()))
+    } with {
+        return value => value,
+        raise(error, resume) => 7,
+    }
+}
+";
+
+#[test]
+fn vesper_handled_field_home_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(HANDLED_FIELD_HOME);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("handled field home", &checked.world, false);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!("handled field home: {}; {emitted} emitted", total.summary());
+        assert!(
+            emitted >= MIN_HANDLED_FIELD_HOME_EMITTED,
+            "only {emitted} handled field home functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `HANDLED_FIELD_HOME`'s functions emitted from Vesper, both settings.
+const MIN_HANDLED_FIELD_HOME_EMITTED: u64 = 8;
