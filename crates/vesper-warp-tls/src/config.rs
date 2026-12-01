@@ -29,6 +29,15 @@ const CLIENT_APP: &str = "CLIENT_TRAFFIC_SECRET_0";
 const SERVER_APP: &str = "SERVER_TRAFFIC_SECRET_0";
 const CLIENT_EARLY: &str = "CLIENT_EARLY_TRAFFIC_SECRET";
 
+/// Longest ALPN protocol name: a `ProtocolName` has a 1-byte length
+/// (RFC 7301 §3.1).
+const MAX_ALPN_PROTOCOL_LEN: usize = u8::MAX as usize;
+/// `max_early_data_size` that turns 0-RTT off.
+const EARLY_DATA_DISABLED: u32 = 0;
+/// The ticket `max_early_data_size` QUIC requires when it allows 0-RTT,
+/// `0xffffffff` (RFC 9001 §4.6.1).
+const QUIC_MAX_EARLY_DATA_SIZE: u32 = u32::MAX;
+
 /// Secrets captured during one driver call. Zeroized on drop.
 #[derive(Default)]
 pub(crate) struct Captured {
@@ -149,7 +158,11 @@ pub fn provider() -> Arc<CryptoProvider> {
 }
 
 fn check_alpn(alpn: &[Vec<u8>]) -> Result<(), TlsError> {
-    if alpn.is_empty() || alpn.iter().any(|p| p.is_empty() || p.len() > 255) {
+    if alpn.is_empty()
+        || alpn
+            .iter()
+            .any(|p| p.is_empty() || p.len() > MAX_ALPN_PROTOCOL_LEN)
+    {
         return Err(TlsError::Config(
             "QUIC requires at least one ALPN protocol of 1 to 255 bytes (RFC 9001 §8.1)".into(),
         ));
@@ -267,7 +280,7 @@ impl ServerSetup {
     pub fn from_config(mut config: ServerConfig, alpn: Vec<Vec<u8>>) -> Result<Self, TlsError> {
         check_alpn(&alpn)?;
         config.alpn_protocols = alpn;
-        config.max_early_data_size = 0;
+        config.max_early_data_size = EARLY_DATA_DISABLED;
         config.key_log = Arc::new(ExportSecrets);
         Ok(Self {
             config: Arc::new(config),
@@ -289,12 +302,12 @@ impl ServerSetup {
     /// accepts 0-RTT.
     #[must_use]
     pub fn with_zero_rtt(mut self) -> Self {
-        Arc::make_mut(&mut self.config).max_early_data_size = u32::MAX;
+        Arc::make_mut(&mut self.config).max_early_data_size = QUIC_MAX_EARLY_DATA_SIZE;
         self
     }
 
     /// Whether 0-RTT can be accepted.
     pub fn zero_rtt(&self) -> bool {
-        self.config.max_early_data_size != 0 && !self.config.ticketer.enabled()
+        self.config.max_early_data_size != EARLY_DATA_DISABLED && !self.config.ticketer.enabled()
     }
 }

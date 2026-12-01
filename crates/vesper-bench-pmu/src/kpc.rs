@@ -13,7 +13,7 @@
 //! process (a second open is `InvalidState`), the previous counting classes
 //! are saved on open, and Drop restores exactly those. Another process that
 //! changes kpc configuration while counters are open is not detected.
-use crate::{CounterDelta, Provider, Unavailable, UnavailableReason, checked_delta};
+use crate::{COUNTER_PAIR, CounterDelta, Provider, Unavailable, UnavailableReason, checked_delta};
 use std::{
     ffi::{CStr, c_int, c_void},
     marker::PhantomData,
@@ -25,6 +25,13 @@ use vesper_bench::{Invocation, WindowCompletion, WindowObserver};
 const KPERF: &CStr = c"/System/Library/PrivateFrameworks/kperf.framework/kperf";
 const KPC_CLASS_FIXED_MASK: u32 = 1;
 const MAX_COUNTERS: usize = 32;
+/// Apple Silicon fixed counters: 0 counts core cycles, 1 retired instructions.
+const FIXED_CORE_CYCLES: usize = 0;
+const FIXED_INSTRUCTIONS: usize = 1;
+/// `kpc_get_thread_counters` thread ID 0 is the calling thread.
+const CURRENT_THREAD: u32 = 0;
+/// Effective user ID of root.
+const ROOT_UID: libc::uid_t = 0;
 
 type GetCount = unsafe extern "C" fn(u32) -> u32;
 type GetClasses = unsafe extern "C" fn() -> u32;
@@ -126,7 +133,7 @@ pub struct KpcCounters {
 pub struct KpcSnapshot {
     origin: u64,
     generation: u64,
-    counts: [u64; 2],
+    counts: [u64; COUNTER_PAIR],
     start: Instant,
     _thread_bound: PhantomData<Rc<()>>,
 }
@@ -167,7 +174,7 @@ impl KpcCounters {
     pub fn open() -> Result<Self, Unavailable> {
         let symbols = load()?;
         // SAFETY: geteuid has no arguments.
-        if unsafe { libc::geteuid() } != 0 {
+        if unsafe { libc::geteuid() } != ROOT_UID {
             return Err(Unavailable::new(
                 UnavailableReason::PermissionDenied,
                 "kpc requires root",
@@ -176,7 +183,7 @@ impl KpcCounters {
         let ownership = Ownership::acquire()?;
         // SAFETY: resolved kperf functions with plain integer arguments.
         let fixed = unsafe { (symbols.get_counter_count)(KPC_CLASS_FIXED_MASK) };
-        if !(2..=MAX_COUNTERS as u32).contains(&fixed) {
+        if !(COUNTER_PAIR as u32..=MAX_COUNTERS as u32).contains(&fixed) {
             return Err(Unavailable::new(
                 UnavailableReason::InvalidMetadata,
                 "kpc fixed counter count",
@@ -221,19 +228,20 @@ impl KpcCounters {
         counters.read()?;
         Ok(counters)
     }
-    fn read(&self) -> Result<[u64; 2], Unavailable> {
+    fn read(&self) -> Result<[u64; COUNTER_PAIR], Unavailable> {
         let mut buffer = [0u64; MAX_COUNTERS];
         // SAFETY: buffer holds MAX_COUNTERS >= fixed entries; tid 0 is the
         // calling thread.
-        let status =
-            unsafe { (self.symbols.get_thread_counters)(0, self.fixed, buffer.as_mut_ptr()) };
+        let status = unsafe {
+            (self.symbols.get_thread_counters)(CURRENT_THREAD, self.fixed, buffer.as_mut_ptr())
+        };
         if status != 0 {
             return Err(Unavailable::new(
                 UnavailableReason::OsError,
                 "kpc_get_thread_counters",
             ));
         }
-        Ok([buffer[0], buffer[1]])
+        Ok([buffer[FIXED_CORE_CYCLES], buffer[FIXED_INSTRUCTIONS]])
     }
 }
 impl Drop for KpcCounters {

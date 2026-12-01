@@ -7,11 +7,54 @@ use std::{
 };
 use vesper_bench::{Invocation, WindowCompletion, WindowObserver};
 
-const GROUP: libc::c_ulong = 1;
-const ENABLE: libc::Ioctl = 0x2400;
-const DISABLE: libc::Ioctl = 0x2401;
-const ID: libc::Ioctl = 0x8008_2407;
-const READ_FORMAT: u64 = 1 | 2 | 4 | 8; // enabled, running, ID, GROUP
+// include/uapi/linux/perf_event.h. libc exports none of these.
+/// Ioctl argument applying enable/disable to the whole group.
+const PERF_IOC_FLAG_GROUP: libc::c_ulong = 1;
+/// `_IO('$', 0)`.
+const PERF_EVENT_IOC_ENABLE: libc::Ioctl = 0x2400;
+/// `_IO('$', 1)`.
+const PERF_EVENT_IOC_DISABLE: libc::Ioctl = 0x2401;
+/// `_IOR('$', 7, __u64 *)`.
+const PERF_EVENT_IOC_ID: libc::Ioctl = 0x8008_2407;
+/// `perf_event_open` flag: the new FD is close-on-exec.
+pub(crate) const PERF_FLAG_FD_CLOEXEC: u64 = 1 << 3;
+/// `PERF_TYPE_HARDWARE` configs of the fixed pair every provider reads.
+pub(crate) const PERF_COUNT_HW_CPU_CYCLES: u64 = 0;
+pub(crate) const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1;
+const PERF_FORMAT_TOTAL_TIME_ENABLED: u64 = 1;
+const PERF_FORMAT_TOTAL_TIME_RUNNING: u64 = 1 << 1;
+const PERF_FORMAT_ID: u64 = 1 << 2;
+const PERF_FORMAT_GROUP: u64 = 1 << 3;
+const READ_FORMAT: u64 = PERF_FORMAT_TOTAL_TIME_ENABLED
+    | PERF_FORMAT_TOTAL_TIME_RUNNING
+    | PERF_FORMAT_ID
+    | PERF_FORMAT_GROUP;
+/// perf_event_attr v0 flag bits, in the kernel's bitfield order.
+pub(crate) const ATTR_DISABLED: u64 = 1;
+pub(crate) const ATTR_PINNED: u64 = 1 << 2;
+pub(crate) const ATTR_EXCLUDE_KERNEL: u64 = 1 << 5;
+pub(crate) const ATTR_EXCLUDE_HV: u64 = 1 << 6;
+/// `perf_event_open` targets: pid 0 is the calling thread, cpu -1 any CPU,
+/// group FD -1 a new group.
+pub(crate) const CURRENT_THREAD: libc::pid_t = 0;
+pub(crate) const ANY_CPU: libc::c_int = -1;
+pub(crate) const NO_GROUP: RawFd = -1;
+
+/// Layout of a `READ_FORMAT` read: the `nr`, `time_enabled` and
+/// `time_running` header words, then one `(value, id)` pair per event.
+const WORD_BYTES: usize = mem::size_of::<u64>();
+const NR_WORD: usize = 0;
+const TIME_ENABLED_WORD: usize = 1;
+const TIME_RUNNING_WORD: usize = 2;
+const GROUP_HEADER_WORDS: usize = 3;
+const WORDS_PER_EVENT: usize = 2;
+const fn group_read_words(events: usize) -> usize {
+    GROUP_HEADER_WORDS + WORDS_PER_EVENT * events
+}
+/// Words in a read of the cycles/instructions group.
+const PAIR_READ_WORDS: usize = group_read_words(COUNTER_PAIR);
+/// Most events in one extended-event group the read buffer holds.
+const MAX_GROUP_EVENTS: usize = 8;
 static NEXT_ORIGIN: AtomicU64 = AtomicU64::new(1);
 
 // Linux perf_event_attr version 0 (64 bytes), no pointers or padding with
@@ -49,7 +92,7 @@ enum State {
 pub struct PerfGroup {
     leader: OwnedFd,
     _member: OwnedFd,
-    ids: [u64; 2],
+    ids: [u64; COUNTER_PAIR],
     origin: u64,
     generation: u64,
     process: libc::pid_t,
@@ -92,7 +135,13 @@ fn open_event(config: u64, leader: Option<RawFd>) -> Result<OwnedFd, Unavailable
         size: mem::size_of::<Attr>() as u32,
         config,
         read_format: READ_FORMAT,
-        flags: (1 << 5) | (1 << 6) | if leader.is_none() { 1 | (1 << 2) } else { 0 },
+        flags: ATTR_EXCLUDE_KERNEL
+            | ATTR_EXCLUDE_HV
+            | if leader.is_none() {
+                ATTR_DISABLED | ATTR_PINNED
+            } else {
+                0
+            },
         ..Attr::default()
     };
     // SAFETY: attr is the fully initialized v0 ABI, alive for syscall; pid0,
@@ -101,10 +150,10 @@ fn open_event(config: u64, leader: Option<RawFd>) -> Result<OwnedFd, Unavailable
         libc::syscall(
             libc::SYS_perf_event_open,
             &attr as *const Attr,
-            0,
-            -1,
-            leader.unwrap_or(-1),
-            8u64,
+            CURRENT_THREAD,
+            ANY_CPU,
+            leader.unwrap_or(NO_GROUP),
+            PERF_FLAG_FD_CLOEXEC,
         )
     };
     if fd < 0 {
@@ -130,7 +179,7 @@ fn open_event(config: u64, leader: Option<RawFd>) -> Result<OwnedFd, Unavailable
 pub(crate) fn event_id(fd: &OwnedFd) -> Result<u64, Unavailable> {
     let mut id = 0u64;
     // SAFETY: ID ioctl writes one u64 to a valid aligned output and FD is live.
-    if unsafe { libc::ioctl(fd.as_raw_fd(), ID, &mut id) } < 0 {
+    if unsafe { libc::ioctl(fd.as_raw_fd(), PERF_EVENT_IOC_ID, &mut id) } < 0 {
         return Err(os_error("PERF_EVENT_IOC_ID"));
     }
     if id == 0 {
@@ -143,8 +192,8 @@ pub(crate) fn event_id(fd: &OwnedFd) -> Result<u64, Unavailable> {
 }
 fn control(fd: &OwnedFd, request: libc::Ioctl) -> Result<(), Unavailable> {
     // SAFETY: these documented ioctls use an integer group flag, not a pointer.
-    if unsafe { libc::ioctl(fd.as_raw_fd(), request, GROUP) } < 0 {
-        Err(os_error(if request == ENABLE {
+    if unsafe { libc::ioctl(fd.as_raw_fd(), request, PERF_IOC_FLAG_GROUP) } < 0 {
+        Err(os_error(if request == PERF_EVENT_IOC_ENABLE {
             "group enable"
         } else {
             "group disable"
@@ -153,19 +202,24 @@ fn control(fd: &OwnedFd, request: libc::Ioctl) -> Result<(), Unavailable> {
         Ok(())
     }
 }
-fn decode(bytes: &[u8], ids: [u64; 2]) -> Result<Counts, Unavailable> {
-    if bytes.len() != 56 {
+fn decode(bytes: &[u8], ids: [u64; COUNTER_PAIR]) -> Result<Counts, Unavailable> {
+    if bytes.len() != WORD_BYTES * PAIR_READ_WORDS {
         return Err(Unavailable::new(
             UnavailableReason::InvalidRead,
             "group read length",
         ));
     }
-    let mut words = [0u64; 7];
-    for (word, bytes) in words.iter_mut().zip(bytes.as_chunks::<8>().0) {
+    let mut words = [0u64; PAIR_READ_WORDS];
+    for (word, bytes) in words.iter_mut().zip(bytes.as_chunks::<WORD_BYTES>().0) {
         *word = u64::from_le_bytes(*bytes);
     }
     let [nr, enabled, running, v0, id0, v1, id1] = words;
-    if nr != 2 || ids[0] == 0 || ids[1] == 0 || ids[0] == ids[1] || running > enabled {
+    if nr != COUNTER_PAIR as u64
+        || ids[CYCLES_SLOT] == 0
+        || ids[INSTRUCTIONS_SLOT] == 0
+        || ids[CYCLES_SLOT] == ids[INSTRUCTIONS_SLOT]
+        || running > enabled
+    {
         return Err(Unavailable::new(
             UnavailableReason::InvalidMetadata,
             "group read metadata",
@@ -188,9 +242,9 @@ fn decode(bytes: &[u8], ids: [u64; 2]) -> Result<Counts, Unavailable> {
         running,
     })
 }
-fn read_counts(fd: &OwnedFd, ids: [u64; 2]) -> Result<Counts, Unavailable> {
+fn read_counts(fd: &OwnedFd, ids: [u64; COUNTER_PAIR]) -> Result<Counts, Unavailable> {
     // One bounded read, with room for an extra word to reject mismatched ABI.
-    let mut bytes = [0u8; 64];
+    let mut bytes = [0u8; WORD_BYTES * (PAIR_READ_WORDS + 1)];
     // SAFETY: writable initialized buffer has the provided length, FD is live.
     let read = unsafe { libc::read(fd.as_raw_fd(), bytes.as_mut_ptr().cast(), bytes.len()) };
     if read < 0 {
@@ -243,8 +297,8 @@ pub(crate) fn next_origin() -> Result<u64, Unavailable> {
 fn acquire_events(
     mut open: impl FnMut(u64, Option<RawFd>) -> Result<OwnedFd, Unavailable>,
 ) -> Result<(OwnedFd, OwnedFd), Unavailable> {
-    let leader = open(0, None)?;
-    let member = open(1, Some(leader.as_raw_fd()))?;
+    let leader = open(PERF_COUNT_HW_CPU_CYCLES, None)?;
+    let member = open(PERF_COUNT_HW_INSTRUCTIONS, Some(leader.as_raw_fd()))?;
     Ok((leader, member))
 }
 impl PerfGroup {
@@ -252,7 +306,7 @@ impl PerfGroup {
         let origin = next_origin()?;
         let (leader, member) = acquire_events(open_event)?;
         let ids = [event_id(&leader)?, event_id(&member)?];
-        if ids[0] == ids[1] {
+        if ids[CYCLES_SLOT] == ids[INSTRUCTIONS_SLOT] {
             return Err(Unavailable::new(
                 UnavailableReason::InvalidMetadata,
                 "duplicate group IDs",
@@ -287,7 +341,7 @@ impl PerfGroup {
         self.state = State::Poisoned;
         // Only invoked after successful owner validation. Best-effort disable;
         // the poisoned group is never reused regardless of this ioctl result.
-        let _ = control(&self.leader, DISABLE);
+        let _ = control(&self.leader, PERF_EVENT_IOC_DISABLE);
     }
 }
 impl WindowObserver for PerfGroup {
@@ -313,7 +367,7 @@ impl WindowObserver for PerfGroup {
                 return Err(e);
             }
         };
-        if let Err(e) = control(&self.leader, ENABLE) {
+        if let Err(e) = control(&self.leader, PERF_EVENT_IOC_ENABLE) {
             self.poison();
             return Err(e);
         }
@@ -343,7 +397,7 @@ impl WindowObserver for PerfGroup {
                 "after_window",
             ));
         }
-        if let Err(e) = control(&self.leader, DISABLE) {
+        if let Err(e) = control(&self.leader, PERF_EVENT_IOC_DISABLE) {
             self.poison();
             return Err(e);
         }
@@ -371,7 +425,7 @@ impl Drop for PerfGroup {
         // In a fork child, close only this process's copies; do not disable the
         // parent's live group through its shared open file descriptions.
         if identity() == (self.process, self.thread) {
-            let _ = control(&self.leader, DISABLE);
+            let _ = control(&self.leader, PERF_EVENT_IOC_DISABLE);
         }
         // OwnedFd fields close both FDs, including on errors.
     }
@@ -381,18 +435,18 @@ impl Drop for PerfGroup {
 // Extended events (§41.1): L1D/LLC/branch/ref-cycles/SIMD/TMA where exposed.
 // ---------------------------------------------------------------------------
 
-const EXTRA_READ_FORMAT: u64 = 1 | 2 | 4 | 8; // enabled, running, ID, GROUP
-
 fn open_encoded(encoding: &EventEncoding, leader: Option<RawFd>) -> Result<OwnedFd, Unavailable> {
     let attr = Attr {
         event_type: encoding.event_type,
         size: mem::size_of::<Attr>() as u32,
         config: encoding.config,
-        read_format: EXTRA_READ_FORMAT,
+        read_format: READ_FORMAT,
         // exclude_kernel, exclude_hv; a leader starts disabled. Not pinned:
         // these events must not evict the cycles/instructions group, and a
         // multiplexed event is reported per window instead.
-        flags: (1 << 5) | (1 << 6) | if leader.is_none() { 1 } else { 0 },
+        flags: ATTR_EXCLUDE_KERNEL
+            | ATTR_EXCLUDE_HV
+            | if leader.is_none() { ATTR_DISABLED } else { 0 },
         // bp_addr is the config1 union member in perf_event_attr v0.
         bp_addr: encoding.config1,
         ..Attr::default()
@@ -403,10 +457,10 @@ fn open_encoded(encoding: &EventEncoding, leader: Option<RawFd>) -> Result<Owned
         libc::syscall(
             libc::SYS_perf_event_open,
             &attr as *const Attr,
-            0,
-            -1,
-            leader.unwrap_or(-1),
-            8u64,
+            CURRENT_THREAD,
+            ANY_CPU,
+            leader.unwrap_or(NO_GROUP),
+            PERF_FLAG_FD_CLOEXEC,
         )
     };
     if fd < 0 {
@@ -433,23 +487,23 @@ pub(crate) struct GroupCounts {
 /// Decodes a `PERF_FORMAT_GROUP | ID | TOTAL_TIME_*` read of `ids.len()` events.
 pub(crate) fn decode_group(bytes: &[u8], ids: &[u64]) -> Result<GroupCounts, Unavailable> {
     let invalid = |what| Unavailable::new(UnavailableReason::InvalidMetadata, what);
-    if ids.is_empty() || bytes.len() != 8 * (3 + 2 * ids.len()) {
+    if ids.is_empty() || bytes.len() != WORD_BYTES * group_read_words(ids.len()) {
         return Err(Unavailable::new(
             UnavailableReason::InvalidRead,
             "extended group read length",
         ));
     }
     let words: Vec<u64> = bytes
-        .as_chunks::<8>()
+        .as_chunks::<WORD_BYTES>()
         .0
         .iter()
         .map(|b| u64::from_le_bytes(*b))
         .collect();
-    if words[0] != ids.len() as u64 || words[2] > words[1] {
+    if words[NR_WORD] != ids.len() as u64 || words[TIME_RUNNING_WORD] > words[TIME_ENABLED_WORD] {
         return Err(invalid("extended group metadata"));
     }
     let mut values = vec![None; ids.len()];
-    for [value, id] in words[3..].as_chunks::<2>().0 {
+    for [value, id] in words[GROUP_HEADER_WORDS..].as_chunks::<WORDS_PER_EVENT>().0 {
         let slot = ids
             .iter()
             .position(|known| known == id)
@@ -459,8 +513,8 @@ pub(crate) fn decode_group(bytes: &[u8], ids: &[u64]) -> Result<GroupCounts, Una
         }
     }
     Ok(GroupCounts {
-        enabled: words[1],
-        running: words[2],
+        enabled: words[TIME_ENABLED_WORD],
+        running: words[TIME_RUNNING_WORD],
         values: values
             .into_iter()
             .map(|v| v.expect("every id seen"))
@@ -529,8 +583,8 @@ impl EventGroup {
         Ok(group)
     }
     fn read(&self) -> Result<GroupCounts, Unavailable> {
-        let mut bytes = [0u8; 8 * (3 + 2 * 8)];
-        let want = 8 * (3 + 2 * self.ids.len());
+        let mut bytes = [0u8; WORD_BYTES * group_read_words(MAX_GROUP_EVENTS)];
+        let want = WORD_BYTES * group_read_words(self.ids.len());
         // SAFETY: writable initialized buffer of the given length; live FD.
         let read = unsafe {
             libc::read(
@@ -660,7 +714,7 @@ impl WindowObserver for PerfEventSet {
             counts.push(
                 group
                     .read()
-                    .and_then(|c| control(&group.leader, ENABLE).map(|()| c)),
+                    .and_then(|c| control(&group.leader, PERF_EVENT_IOC_ENABLE).map(|()| c)),
             );
         }
         self.generation = generation;
@@ -692,7 +746,7 @@ impl WindowObserver for PerfEventSet {
         let mut values = Vec::new();
         for (group, before) in self.groups.iter().zip(token.counts) {
             let result = before.and_then(|before| {
-                control(&group.leader, DISABLE)?;
+                control(&group.leader, PERF_EVENT_IOC_DISABLE)?;
                 group_delta(&before, &group.read()?)
             });
             match result {
@@ -704,7 +758,7 @@ impl WindowObserver for PerfEventSet {
         }
         // Best effort: never leave a group counting after a failed window.
         for group in &self.groups {
-            let _ = control(&group.leader, DISABLE);
+            let _ = control(&group.leader, PERF_EVENT_IOC_DISABLE);
         }
         self.active = None;
         values.extend(self.unavailable.iter().cloned().map(|(e, u)| (e, Err(u))));
@@ -716,7 +770,7 @@ impl Drop for PerfEventSet {
     fn drop(&mut self) {
         if identity() == (self.process, self.thread) {
             for group in &self.groups {
-                let _ = control(&group.leader, DISABLE);
+                let _ = control(&group.leader, PERF_EVENT_IOC_DISABLE);
             }
         }
     }
@@ -977,7 +1031,7 @@ mod tests {
         peer.set_nonblocking(true).unwrap();
         let mut first = Some(OwnedFd::from(stream));
         let error = acquire_events(|config, leader| {
-            if config == 0 {
+            if config == PERF_COUNT_HW_CPU_CYCLES {
                 assert!(leader.is_none());
                 Ok(first.take().unwrap())
             } else {

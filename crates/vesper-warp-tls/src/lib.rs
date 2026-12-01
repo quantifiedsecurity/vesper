@@ -67,7 +67,10 @@ pub enum Space {
 }
 
 impl Space {
-    pub const ALL: [Space; 3] = [Space::Initial, Space::Handshake, Space::Data];
+    /// Number of packet-number spaces with a CRYPTO stream.
+    pub(crate) const COUNT: usize = 3;
+
+    pub const ALL: [Space; Space::COUNT] = [Space::Initial, Space::Handshake, Space::Data];
 
     pub const fn index(self) -> usize {
         self as usize

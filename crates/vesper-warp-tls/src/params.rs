@@ -42,6 +42,20 @@ pub const MAX_ACK_DELAY_EXPONENT: u64 = 20;
 pub const MAX_ACK_DELAY_LIMIT_MS: u64 = 1 << 14;
 /// Stateless reset token length.
 pub const RESET_TOKEN_LEN: usize = 16;
+/// Smallest valid `active_connection_id_limit` (RFC 9000 §18.2).
+pub const MIN_ACTIVE_CONNECTION_ID_LIMIT: u64 = 2;
+
+/// `preferred_address` field widths (RFC 9000 §18.2, Figure 22).
+const IPV4_ADDR_LEN: usize = 4;
+const IPV6_ADDR_LEN: usize = 16;
+const PORT_LEN: usize = size_of::<u16>();
+const CID_LENGTH_FIELD_LEN: usize = size_of::<u8>();
+/// Length of a `preferred_address` value without its connection ID.
+const PREFERRED_ADDRESS_FIXED_LEN: usize =
+    IPV4_ADDR_LEN + PORT_LEN + IPV6_ADDR_LEN + PORT_LEN + CID_LENGTH_FIELD_LEN + RESET_TOKEN_LEN;
+
+/// Initial capacity of an encoded parameter list; a typical list fits.
+const ENCODED_CAPACITY_HINT: usize = 128;
 
 /// A QUIC v1 connection ID of 0 to 20 bytes, stored inline.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -90,9 +104,9 @@ impl fmt::Debug for ConnectionId {
 /// The server's `preferred_address` (RFC 9000 §18.2, §9.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PreferredAddress {
-    pub ipv4: [u8; 4],
+    pub ipv4: [u8; IPV4_ADDR_LEN],
     pub ipv4_port: u16,
-    pub ipv6: [u8; 16],
+    pub ipv6: [u8; IPV6_ADDR_LEN],
     pub ipv6_port: u16,
     /// Must be non-empty.
     pub connection_id: ConnectionId,
@@ -284,7 +298,7 @@ impl TransportParameters {
         if self.max_ack_delay_ms >= MAX_ACK_DELAY_LIMIT_MS {
             return Err(invalid(id::MAX_ACK_DELAY));
         }
-        if self.active_connection_id_limit < 2 {
+        if self.active_connection_id_limit < MIN_ACTIVE_CONNECTION_ID_LIMIT {
             return Err(invalid(id::ACTIVE_CONNECTION_ID_LIMIT));
         }
         if let Some(pa) = &self.preferred_address
@@ -333,7 +347,7 @@ impl TransportParameters {
             ));
         }
         let d = Self::default();
-        let mut out = Vec::with_capacity(128);
+        let mut out = Vec::with_capacity(ENCODED_CAPACITY_HINT);
         if let Some(cid) = &self.original_destination_connection_id {
             put_bytes_param(
                 &mut out,
@@ -398,7 +412,7 @@ impl TransportParameters {
             put_bytes_param(&mut out, id::DISABLE_ACTIVE_MIGRATION, &[]);
         }
         if let Some(pa) = &self.preferred_address {
-            let mut v = Vec::with_capacity(41 + pa.connection_id.len());
+            let mut v = Vec::with_capacity(PREFERRED_ADDRESS_FIXED_LEN + pa.connection_id.len());
             v.extend_from_slice(&pa.ipv4);
             v.extend_from_slice(&pa.ipv4_port.to_be_bytes());
             v.extend_from_slice(&pa.ipv6);
@@ -546,11 +560,29 @@ impl TransportParameters {
 fn decode_preferred(v: &[u8]) -> Result<PreferredAddress, TransportParameterError> {
     let bad = || invalid(id::PREFERRED_ADDRESS);
     let mut r = Reader::new(v);
-    let ipv4: [u8; 4] = r.bytes(4).ok_or_else(bad)?.try_into().map_err(|_| bad())?;
-    let ipv4_port = u16::from_be_bytes(r.bytes(2).ok_or_else(bad)?.try_into().map_err(|_| bad())?);
-    let ipv6: [u8; 16] = r.bytes(16).ok_or_else(bad)?.try_into().map_err(|_| bad())?;
-    let ipv6_port = u16::from_be_bytes(r.bytes(2).ok_or_else(bad)?.try_into().map_err(|_| bad())?);
-    let cid_len = usize::from(r.bytes(1).ok_or_else(bad)?[0]);
+    let ipv4: [u8; IPV4_ADDR_LEN] = r
+        .bytes(IPV4_ADDR_LEN)
+        .ok_or_else(bad)?
+        .try_into()
+        .map_err(|_| bad())?;
+    let ipv4_port = u16::from_be_bytes(
+        r.bytes(PORT_LEN)
+            .ok_or_else(bad)?
+            .try_into()
+            .map_err(|_| bad())?,
+    );
+    let ipv6: [u8; IPV6_ADDR_LEN] = r
+        .bytes(IPV6_ADDR_LEN)
+        .ok_or_else(bad)?
+        .try_into()
+        .map_err(|_| bad())?;
+    let ipv6_port = u16::from_be_bytes(
+        r.bytes(PORT_LEN)
+            .ok_or_else(bad)?
+            .try_into()
+            .map_err(|_| bad())?,
+    );
+    let cid_len = usize::from(r.bytes(CID_LENGTH_FIELD_LEN).ok_or_else(bad)?[0]);
     if cid_len == 0 || cid_len > MAX_CID_LEN {
         return Err(bad());
     }

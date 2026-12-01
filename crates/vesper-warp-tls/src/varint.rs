@@ -3,18 +3,47 @@
 //! The wave-five contracts let this crate depend only on
 //! `vesper-warp-crypto`, so the packet core's varint codec is not reused.
 
+/// Bits at the top of a varint's first byte that encode its length
+/// (RFC 9000 §16).
+const PREFIX_BITS: u32 = 2;
+/// Shift that brings the length prefix of the first byte down to bit 0.
+const PREFIX_SHIFT: u32 = u8::BITS - PREFIX_BITS;
+/// The value bits of the first byte, below the length prefix.
+const FIRST_BYTE_VALUE_MASK: u8 = (1 << PREFIX_SHIFT) - 1;
+
+/// The four encoding lengths (RFC 9000 §16, Table 4), in bytes.
+const ONE_BYTE: usize = size_of::<u8>();
+const TWO_BYTES: usize = size_of::<u16>();
+const FOUR_BYTES: usize = size_of::<u32>();
+const EIGHT_BYTES: usize = size_of::<u64>();
+
+/// Largest value each shorter encoding length can carry.
+const MAX_ONE_BYTE: u64 = (1 << (u8::BITS - PREFIX_BITS)) - 1;
+const MAX_TWO_BYTES: u64 = (1 << (u16::BITS - PREFIX_BITS)) - 1;
+const MAX_FOUR_BYTES: u64 = (1 << (u32::BITS - PREFIX_BITS)) - 1;
+
+/// Length prefixes (`01`, `10`, `11`) placed in the top two bits of a
+/// 2-, 4- and 8-byte encoding.
+pub(crate) const PREFIX_TWO_BYTES: u16 = 0b01 << (u16::BITS - PREFIX_BITS);
+const PREFIX_FOUR_BYTES: u32 = 0b10 << (u32::BITS - PREFIX_BITS);
+const PREFIX_EIGHT_BYTES: u64 = 0b11 << (u64::BITS - PREFIX_BITS);
+
 /// Largest value a QUIC varint can carry, `2^62 - 1`.
-pub const VARINT_MAX: u64 = (1 << 62) - 1;
+pub const VARINT_MAX: u64 = (1 << (u64::BITS - PREFIX_BITS)) - 1;
 
 /// Number of bytes the minimal encoding of `v` takes, or `None` if
 /// `v > VARINT_MAX`.
 pub fn encoded_len(v: u64) -> Option<usize> {
-    match v {
-        0..=63 => Some(1),
-        64..=16_383 => Some(2),
-        16_384..=1_073_741_823 => Some(4),
-        1_073_741_824..=VARINT_MAX => Some(8),
-        _ => None,
+    if v <= MAX_ONE_BYTE {
+        Some(ONE_BYTE)
+    } else if v <= MAX_TWO_BYTES {
+        Some(TWO_BYTES)
+    } else if v <= MAX_FOUR_BYTES {
+        Some(FOUR_BYTES)
+    } else if v <= VARINT_MAX {
+        Some(EIGHT_BYTES)
+    } else {
+        None
     }
 }
 
@@ -22,10 +51,10 @@ pub fn encoded_len(v: u64) -> Option<usize> {
 /// nothing) if `v > VARINT_MAX`.
 pub fn write(out: &mut Vec<u8>, v: u64) -> bool {
     match encoded_len(v) {
-        Some(1) => out.push(v as u8),
-        Some(2) => out.extend_from_slice(&((v as u16) | 0x4000).to_be_bytes()),
-        Some(4) => out.extend_from_slice(&((v as u32) | 0x8000_0000).to_be_bytes()),
-        Some(8) => out.extend_from_slice(&(v | 0xc000_0000_0000_0000).to_be_bytes()),
+        Some(ONE_BYTE) => out.push(v as u8),
+        Some(TWO_BYTES) => out.extend_from_slice(&((v as u16) | PREFIX_TWO_BYTES).to_be_bytes()),
+        Some(FOUR_BYTES) => out.extend_from_slice(&((v as u32) | PREFIX_FOUR_BYTES).to_be_bytes()),
+        Some(EIGHT_BYTES) => out.extend_from_slice(&(v | PREFIX_EIGHT_BYTES).to_be_bytes()),
         _ => return false,
     }
     true
@@ -50,11 +79,11 @@ impl<'a> Reader<'a> {
     /// does not require minimal encodings).
     pub fn varint(&mut self) -> Option<u64> {
         let first = *self.buf.get(self.pos)?;
-        let len = 1usize << (first >> 6);
+        let len = 1usize << (first >> PREFIX_SHIFT);
         let bytes = self.bytes(len)?;
-        let mut v = u64::from(bytes[0] & 0x3f);
+        let mut v = u64::from(bytes[0] & FIRST_BYTE_VALUE_MASK);
         for &b in &bytes[1..] {
-            v = (v << 8) | u64::from(b);
+            v = (v << u8::BITS) | u64::from(b);
         }
         Some(v)
     }

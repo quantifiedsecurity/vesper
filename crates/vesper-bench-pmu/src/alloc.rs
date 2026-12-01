@@ -26,9 +26,16 @@ static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 static REALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 static DEALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 static BYTES: AtomicU64 = AtomicU64::new(0);
+// Slots of this thread's counters in `THREAD`.
+const ALLOCATIONS_SLOT: usize = 0;
+const REALLOCATIONS_SLOT: usize = 1;
+const DEALLOCATIONS_SLOT: usize = 2;
+const BYTES_SLOT: usize = 3;
+const THREAD_SLOTS: usize = 4;
+/// Any byte: the probe only needs one real heap allocation.
+const PROBE_VALUE: u8 = 0x5a;
 thread_local! {
-    // [allocations, reallocations, deallocations, bytes] of this thread.
-    static THREAD: Cell<[u64; 4]> = const { Cell::new([0; 4]) };
+    static THREAD: Cell<[u64; THREAD_SLOTS]> = const { Cell::new([0; THREAD_SLOTS]) };
 }
 fn bump(slot: usize, by: u64) {
     // try_with: never panic inside the allocator, even during thread exit.
@@ -49,30 +56,30 @@ unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
         BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
-        bump(0, 1);
-        bump(3, layout.size() as u64);
+        bump(ALLOCATIONS_SLOT, 1);
+        bump(BYTES_SLOT, layout.size() as u64);
         // SAFETY: caller's contract is forwarded.
         unsafe { System.alloc(layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
         BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
-        bump(0, 1);
-        bump(3, layout.size() as u64);
+        bump(ALLOCATIONS_SLOT, 1);
+        bump(BYTES_SLOT, layout.size() as u64);
         // SAFETY: caller's contract is forwarded.
         unsafe { System.alloc_zeroed(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         DEALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        bump(2, 1);
+        bump(DEALLOCATIONS_SLOT, 1);
         // SAFETY: caller's contract is forwarded.
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         REALLOCATIONS.fetch_add(1, Ordering::Relaxed);
         BYTES.fetch_add(new_size as u64, Ordering::Relaxed);
-        bump(1, 1);
-        bump(3, new_size as u64);
+        bump(REALLOCATIONS_SLOT, 1);
+        bump(BYTES_SLOT, new_size as u64);
         // SAFETY: caller's contract is forwarded.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -89,13 +96,12 @@ pub struct AllocationCounts {
 impl AllocationCounts {
     /// Counts of the calling thread only.
     pub fn thread_now() -> Self {
-        let [allocations, reallocations, deallocations, bytes] =
-            THREAD.try_with(Cell::get).unwrap_or([0; 4]);
+        let slots = THREAD.try_with(Cell::get).unwrap_or([0; THREAD_SLOTS]);
         Self {
-            allocations,
-            reallocations,
-            deallocations,
-            bytes,
+            allocations: slots[ALLOCATIONS_SLOT],
+            reallocations: slots[REALLOCATIONS_SLOT],
+            deallocations: slots[DEALLOCATIONS_SLOT],
+            bytes: slots[BYTES_SLOT],
         }
     }
     /// Process-wide counts.
@@ -134,7 +140,7 @@ impl AllocationCounts {
 /// real probe allocation.
 pub fn counting_allocator_installed() -> bool {
     let before = AllocationCounts::thread_now().allocations;
-    let probe = std::hint::black_box(Box::new(std::hint::black_box(0x5au8)));
+    let probe = std::hint::black_box(Box::new(std::hint::black_box(PROBE_VALUE)));
     let after = AllocationCounts::thread_now().allocations;
     drop(probe);
     after > before

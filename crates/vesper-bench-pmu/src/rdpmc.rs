@@ -11,8 +11,15 @@
 //! sign-extend the value from `pmc_width` bits and add the kernel `offset`.
 //! No syscall runs between the two reads of a window. Hosts without a hardware
 //! PMU, or with RDPMC denied, report a typed [`Unavailable`].
-use crate::linux::{Attr, event_id, identity, next_origin, os_error};
-use crate::{CounterDelta, Provider, Unavailable, UnavailableReason, checked_delta};
+use crate::linux::{
+    ANY_CPU, ATTR_EXCLUDE_HV, ATTR_EXCLUDE_KERNEL, ATTR_PINNED, Attr, CURRENT_THREAD, NO_GROUP,
+    PERF_COUNT_HW_CPU_CYCLES, PERF_COUNT_HW_INSTRUCTIONS, PERF_FLAG_FD_CLOEXEC, event_id, identity,
+    next_origin, os_error,
+};
+use crate::{
+    COUNTER_PAIR, CYCLES_SLOT, CounterDelta, INSTRUCTIONS_SLOT, Provider, Unavailable,
+    UnavailableReason, checked_delta,
+};
 use std::{
     marker::PhantomData,
     mem,
@@ -34,6 +41,11 @@ const CAPABILITIES: usize = 40;
 const PMC_WIDTH: usize = 48;
 const CAP_USER_RDPMC: u64 = 1 << 2;
 const MAX_RETRIES: usize = 1024;
+/// arm_pmuv3 hardware number of `PMCCNTR_EL0`; the page reports it as 32
+/// (`index` is the counter number plus one). `PMEVCNTR0..30_EL0` are 0..=30.
+const ARMV8_PMU_CYCLE_IDX: u32 = 31;
+/// Smallest Linux page size; the metadata fields above all lie inside it.
+const MIN_PAGE_SIZE: libc::c_long = 4096;
 
 /// Fields the read protocol needs. Implemented by the real mapping and, in
 /// tests, by scripted pages.
@@ -51,7 +63,7 @@ pub(crate) struct Reading {
 }
 
 pub(crate) fn sign_extend(raw: u64, width: u16) -> i64 {
-    let shift = 64 - u32::from(width);
+    let shift = u64::BITS - u32::from(width);
     ((raw << shift) as i64) >> shift
 }
 
@@ -74,10 +86,10 @@ pub(crate) fn read_page(
             Err(UnavailableReason::RdpmcNotPermitted)
         } else if index == 0 {
             Err(UnavailableReason::NotScheduled)
-        } else if cfg!(target_arch = "aarch64") && index > 32 {
+        } else if cfg!(target_arch = "aarch64") && index > ARMV8_PMU_CYCLE_IDX + 1 {
             // AArch64 has PMEVCNTR0..30_EL0 (indices 1..=31) and PMCCNTR_EL0 (32).
             Err(UnavailableReason::InvalidMetadata)
-        } else if width == 0 || width > 64 {
+        } else if width == 0 || u32::from(width) > u64::BITS {
             Err(UnavailableReason::InvalidMetadata)
         } else {
             let pmc = sign_extend(rdpmc(index - 1), width);
@@ -128,7 +140,7 @@ impl Drop for Mapping {
 fn map(fd: &OwnedFd) -> Result<Mapping, Unavailable> {
     // SAFETY: sysconf has no pointer arguments.
     let len = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if len < 4096 {
+    if len < MIN_PAGE_SIZE {
         return Err(Unavailable::new(UnavailableReason::OsError, "page size"));
     }
     let len = len as usize;
@@ -157,7 +169,9 @@ fn open(config: u64, leader: Option<RawFd>) -> Result<OwnedFd, Unavailable> {
         config,
         // exclude_kernel, exclude_hv; the leader is pinned so the group stays
         // on hardware counters or reports an error state, never multiplexes.
-        flags: (1 << 5) | (1 << 6) | if leader.is_none() { 1 << 2 } else { 0 },
+        flags: ATTR_EXCLUDE_KERNEL
+            | ATTR_EXCLUDE_HV
+            | if leader.is_none() { ATTR_PINNED } else { 0 },
         bp_addr: USER_ACCESS_CONFIG1,
         ..Attr::default()
     };
@@ -167,10 +181,10 @@ fn open(config: u64, leader: Option<RawFd>) -> Result<OwnedFd, Unavailable> {
         libc::syscall(
             libc::SYS_perf_event_open,
             &attr as *const Attr,
-            0,
-            -1,
-            leader.unwrap_or(-1),
-            8u64,
+            CURRENT_THREAD,
+            ANY_CPU,
+            leader.unwrap_or(NO_GROUP),
+            PERF_FLAG_FD_CLOEXEC,
         )
     };
     if fd < 0 {
@@ -194,7 +208,11 @@ fn open(config: u64, leader: Option<RawFd>) -> Result<OwnedFd, Unavailable> {
 #[cfg(target_arch = "x86_64")]
 const USER_ACCESS_CONFIG1: u64 = 0;
 #[cfg(target_arch = "aarch64")]
-const USER_ACCESS_CONFIG1: u64 = 0b11;
+const USER_ACCESS_CONFIG1: u64 = CONFIG1_LONG | CONFIG1_RDPMC;
+#[cfg(target_arch = "aarch64")]
+const CONFIG1_LONG: u64 = 1;
+#[cfg(target_arch = "aarch64")]
+const CONFIG1_RDPMC: u64 = 1 << 1;
 
 #[cfg(target_arch = "x86_64")]
 fn rdpmc(counter: u32) -> u64 {
@@ -216,7 +234,7 @@ fn rdpmc(counter: u32) -> u64 {
             options(nostack, preserves_flags)
         );
     }
-    (u64::from(hi) << 32) | u64::from(lo)
+    (u64::from(hi) << u32::BITS) | u64::from(lo)
 }
 
 /// AArch64 counter number `index - 1`: 31 is the cycle counter.
@@ -245,7 +263,7 @@ fn rdpmc(counter: u32) -> u64 {
             }
         };
     }
-    if counter == 31 {
+    if counter == ARMV8_PMU_CYCLE_IDX {
         let value: u64;
         // ISB before and after keeps the read from drifting across the
         // window boundary, like LFENCE around RDPMC.
@@ -273,8 +291,8 @@ fn rdpmc(counter: u32) -> u64 {
 /// Current-thread cycles and instructions read with RDPMC. Not Send/Sync.
 pub struct RdpmcCounters {
     // Mappings drop (unmap) before the FDs close.
-    pages: [Mapping; 2],
-    _fds: [OwnedFd; 2],
+    pages: [Mapping; COUNTER_PAIR],
+    _fds: [OwnedFd; COUNTER_PAIR],
     origin: u64,
     generation: u64,
     active: Option<u64>,
@@ -286,7 +304,7 @@ pub struct RdpmcCounters {
 pub struct RdpmcSnapshot {
     origin: u64,
     generation: u64,
-    counts: [u64; 2],
+    counts: [u64; COUNTER_PAIR],
     start: Instant,
     _thread_bound: PhantomData<Rc<()>>,
 }
@@ -295,10 +313,10 @@ impl RdpmcCounters {
     /// Opens the events and verifies one real RDPMC read of each.
     pub fn open() -> Result<Self, Unavailable> {
         let origin = next_origin()?;
-        let leader = open(0, None)?;
-        let member = open(1, Some(leader.as_raw_fd()))?;
+        let leader = open(PERF_COUNT_HW_CPU_CYCLES, None)?;
+        let member = open(PERF_COUNT_HW_INSTRUCTIONS, Some(leader.as_raw_fd()))?;
         let ids = [event_id(&leader)?, event_id(&member)?];
-        if ids[0] == ids[1] {
+        if ids[CYCLES_SLOT] == ids[INSTRUCTIONS_SLOT] {
             return Err(Unavailable::new(
                 UnavailableReason::InvalidMetadata,
                 "duplicate event IDs",
@@ -319,10 +337,10 @@ impl RdpmcCounters {
         counters.read()?;
         Ok(counters)
     }
-    fn read(&self) -> Result<[Reading; 2], Unavailable> {
+    fn read(&self) -> Result<[Reading; COUNTER_PAIR], Unavailable> {
         Ok([
-            read_page(&self.pages[0], rdpmc)?,
-            read_page(&self.pages[1], rdpmc)?,
+            read_page(&self.pages[CYCLES_SLOT], rdpmc)?,
+            read_page(&self.pages[INSTRUCTIONS_SLOT], rdpmc)?,
         ])
     }
     fn check_owner(&self) -> Result<(), Unavailable> {
@@ -337,7 +355,7 @@ impl RdpmcCounters {
 }
 
 /// The pinned group must never have been descheduled while enabled.
-fn fully_scheduled(readings: &[Reading; 2]) -> Result<(), Unavailable> {
+fn fully_scheduled(readings: &[Reading; COUNTER_PAIR]) -> Result<(), Unavailable> {
     if readings.iter().any(|r| r.time_enabled != r.time_running) {
         return Err(Unavailable::new(
             UnavailableReason::NotFullyScheduled,
@@ -370,7 +388,10 @@ impl WindowObserver for RdpmcCounters {
         Ok(RdpmcSnapshot {
             origin: self.origin,
             generation,
-            counts: [readings[0].count, readings[1].count],
+            counts: [
+                readings[CYCLES_SLOT].count,
+                readings[INSTRUCTIONS_SLOT].count,
+            ],
             start,
             _thread_bound: PhantomData,
         })
@@ -394,7 +415,10 @@ impl WindowObserver for RdpmcCounters {
         checked_delta(
             Provider::LinuxRdpmc,
             token.counts,
-            [readings[0].count, readings[1].count],
+            [
+                readings[CYCLES_SLOT].count,
+                readings[INSTRUCTIONS_SLOT].count,
+            ],
             nanos,
         )
     }

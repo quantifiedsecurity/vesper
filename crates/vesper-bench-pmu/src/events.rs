@@ -17,6 +17,39 @@
 use crate::{Unavailable, UnavailableReason};
 use std::collections::BTreeMap;
 
+/// Where Linux lists PMU devices (`<pmu>/type`, `events/`, `format/`).
+pub(crate) const EVENT_SOURCE_DEVICES: &str = "/sys/bus/event_source/devices";
+/// Core PMU device names: x86 (`cpu`), the hybrid P-core PMU (`cpu_core`),
+/// and the prefix of Arm PMUv3 devices (`armv8_pmuv3_0`, ...).
+pub(crate) const CPU_PMU: &str = "cpu";
+const CPU_CORE_PMU: &str = "cpu_core";
+const ARMV8_PMUV3_PREFIX: &str = "armv8_pmuv3";
+/// Whether `name` is a core PMU device under [`EVENT_SOURCE_DEVICES`].
+pub(crate) fn is_core_pmu(name: &str) -> bool {
+    name == CPU_PMU || name == CPU_CORE_PMU || name.starts_with(ARMV8_PMUV3_PREFIX)
+}
+
+/// [`EventEncoding::source`] of a Linux generic event.
+const GENERIC_SOURCE: &str = "generic";
+
+/// `format/<term>` word names and their [`FormatSpec::word`] indices; only
+/// the words of perf_event_attr v0 (`config`, `config1`) are encodable.
+const CONFIG_TERM: &str = "config";
+const CONFIG1_TERM: &str = "config1";
+const CONFIG_WORD: u8 = 0;
+const CONFIG1_WORD: u8 = 1;
+const CONFIG_WORDS: usize = 2;
+/// Most bit ranges accepted in one `format/<term>` file.
+const MAX_FORMAT_RANGES: usize = 8;
+/// Most `format/` terms read from one device.
+const MAX_FORMAT_TERMS: usize = 64;
+/// Longest sysfs event string accepted, in bytes.
+const MAX_SYSFS_EVENT_LEN: usize = 512;
+/// Most bytes read from one sysfs file.
+const MAX_SYSFS_FILE_BYTES: u64 = 4096;
+/// The value of a bare event term such as `edge`.
+const BARE_TERM_VALUE: &str = "1";
+
 /// Events beyond the cycles/instructions pair every provider reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HardwareEvent {
@@ -55,17 +88,27 @@ impl HardwareEvent {
     /// The Linux generic encoding `(type, config)`, if one exists.
     pub const fn generic(self) -> Option<(u32, u64)> {
         // include/uapi/linux/perf_event.h
-        const HARDWARE: u32 = 0;
-        const HW_CACHE: u32 = 3;
-        const L1D: u64 = 0;
-        const LL: u64 = 2;
-        const OP_READ: u64 = 0;
-        const RESULT_MISS: u64 = 1;
+        const PERF_TYPE_HARDWARE: u32 = 0;
+        const PERF_TYPE_HW_CACHE: u32 = 3;
+        const PERF_COUNT_HW_BRANCH_MISSES: u64 = 5;
+        const PERF_COUNT_HW_REF_CPU_CYCLES: u64 = 9;
+        const PERF_COUNT_HW_CACHE_L1D: u64 = 0;
+        const PERF_COUNT_HW_CACHE_LL: u64 = 2;
+        const PERF_COUNT_HW_CACHE_OP_READ: u64 = 0;
+        const PERF_COUNT_HW_CACHE_RESULT_MISS: u64 = 1;
+        // PERF_TYPE_HW_CACHE config: id | (op_id << 8) | (op_result_id << 16).
+        const CACHE_OP_SHIFT: u64 = 8;
+        const CACHE_RESULT_SHIFT: u64 = 16;
+        const fn read_misses(cache: u64) -> u64 {
+            cache
+                | (PERF_COUNT_HW_CACHE_OP_READ << CACHE_OP_SHIFT)
+                | (PERF_COUNT_HW_CACHE_RESULT_MISS << CACHE_RESULT_SHIFT)
+        }
         match self {
-            Self::RefCycles => Some((HARDWARE, 9)),
-            Self::BranchMispredicts => Some((HARDWARE, 5)),
-            Self::L1dReadMisses => Some((HW_CACHE, L1D | (OP_READ << 8) | (RESULT_MISS << 16))),
-            Self::LlcReadMisses => Some((HW_CACHE, LL | (OP_READ << 8) | (RESULT_MISS << 16))),
+            Self::RefCycles => Some((PERF_TYPE_HARDWARE, PERF_COUNT_HW_REF_CPU_CYCLES)),
+            Self::BranchMispredicts => Some((PERF_TYPE_HARDWARE, PERF_COUNT_HW_BRANCH_MISSES)),
+            Self::L1dReadMisses => Some((PERF_TYPE_HW_CACHE, read_misses(PERF_COUNT_HW_CACHE_L1D))),
+            Self::LlcReadMisses => Some((PERF_TYPE_HW_CACHE, read_misses(PERF_COUNT_HW_CACHE_LL))),
             _ => None,
         }
     }
@@ -110,8 +153,8 @@ pub fn parse_format(text: &str) -> Result<FormatSpec, Unavailable> {
         .split_once(':')
         .ok_or_else(|| bad("sysfs format"))?;
     let word = match word {
-        "config" => 0,
-        "config1" => 1,
+        CONFIG_TERM => CONFIG_WORD,
+        CONFIG1_TERM => CONFIG1_WORD,
         // config2/config3 need a larger perf_event_attr than this crate's v0.
         _ => return Err(bad("sysfs format word")),
     };
@@ -123,12 +166,12 @@ pub fn parse_format(text: &str) -> Result<FormatSpec, Unavailable> {
         };
         let lo: u32 = lo.parse().map_err(|_| bad("sysfs format bit"))?;
         let hi: u32 = hi.parse().map_err(|_| bad("sysfs format bit"))?;
-        if lo > hi || hi > 63 {
+        if lo > hi || hi >= u64::BITS {
             return Err(bad("sysfs format range"));
         }
         ranges.push((lo, hi));
     }
-    if ranges.is_empty() || ranges.len() > 8 {
+    if ranges.is_empty() || ranges.len() > MAX_FORMAT_RANGES {
         return Err(bad("sysfs format ranges"));
     }
     Ok(FormatSpec { word, ranges })
@@ -139,13 +182,17 @@ fn place(spec: &FormatSpec, mut value: u64) -> Result<u64, Unavailable> {
     let mut out = 0u64;
     for &(lo, hi) in &spec.ranges {
         let width = hi - lo + 1;
-        let mask = if width == 64 {
+        let mask = if width == u64::BITS {
             u64::MAX
         } else {
             (1u64 << width) - 1
         };
         out |= (value & mask) << lo;
-        value = if width == 64 { 0 } else { value >> width };
+        value = if width == u64::BITS {
+            0
+        } else {
+            value >> width
+        };
     }
     if value != 0 {
         return Err(bad("sysfs event value exceeds format"));
@@ -159,15 +206,15 @@ pub fn encode_sysfs_event(
     text: &str,
     formats: &BTreeMap<String, FormatSpec>,
 ) -> Result<(u64, u64), Unavailable> {
-    let mut words = [0u64; 2];
+    let mut words = [0u64; CONFIG_WORDS];
     let text = text.trim();
-    if text.is_empty() || text.len() > 512 {
+    if text.is_empty() || text.len() > MAX_SYSFS_EVENT_LEN {
         return Err(bad("sysfs event"));
     }
     for term in text.split(',') {
         let (name, value) = match term.split_once('=') {
             Some((n, v)) => (n.trim(), v.trim()),
-            None => (term.trim(), "1"),
+            None => (term.trim(), BARE_TERM_VALUE),
         };
         let value = if let Some(hex) = value.strip_prefix("0x") {
             u64::from_str_radix(hex, 16)
@@ -178,7 +225,10 @@ pub fn encode_sysfs_event(
         let spec = formats.get(name).ok_or_else(|| bad("sysfs event term"))?;
         words[usize::from(spec.word)] |= place(spec, value)?;
     }
-    Ok((words[0], words[1]))
+    Ok((
+        words[usize::from(CONFIG_WORD)],
+        words[usize::from(CONFIG1_WORD)],
+    ))
 }
 
 /// A read-only view of one PMU device directory, so resolution can be
@@ -193,7 +243,7 @@ pub trait PmuDevice {
 
 fn formats_of(device: &dyn PmuDevice) -> Result<BTreeMap<String, FormatSpec>, Unavailable> {
     let mut formats = BTreeMap::new();
-    for term in device.format_terms().into_iter().take(64) {
+    for term in device.format_terms().into_iter().take(MAX_FORMAT_TERMS) {
         if let Some(text) = device.format(&term) {
             formats.insert(term, parse_format(&text)?);
         }
@@ -213,7 +263,7 @@ pub fn resolve_event(
             event_type,
             config,
             config1: 0,
-            source: "generic".into(),
+            source: GENERIC_SOURCE.into(),
         });
     }
     for device in devices {
@@ -247,7 +297,9 @@ fn read_small(path: &std::path::Path) -> Option<String> {
     use std::io::Read;
     let file = std::fs::File::open(path).ok()?;
     let mut text = String::new();
-    file.take(4096).read_to_string(&mut text).ok()?;
+    file.take(MAX_SYSFS_FILE_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
     Some(text.trim().to_string())
 }
 impl PmuDevice for SysfsDevice {
@@ -275,12 +327,12 @@ impl PmuDevice for SysfsDevice {
 }
 /// Core PMU devices (`cpu`, `cpu_core`, `armv8_pmuv3*`); empty off Linux.
 pub fn host_core_pmus() -> Vec<SysfsDevice> {
-    let root = std::path::Path::new("/sys/bus/event_source/devices");
+    let root = std::path::Path::new(EVENT_SOURCE_DEVICES);
     let mut devices: Vec<SysfsDevice> = std::fs::read_dir(root)
         .map(|d| {
             d.flatten()
                 .filter_map(|e| e.file_name().into_string().ok())
-                .filter(|n| n == "cpu" || n == "cpu_core" || n.starts_with("armv8_pmuv3"))
+                .filter(|n| is_core_pmu(n))
                 .map(|name| SysfsDevice {
                     path: root.join(&name),
                     name,

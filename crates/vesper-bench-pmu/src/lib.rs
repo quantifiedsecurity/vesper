@@ -136,6 +136,12 @@ impl fmt::Display for Unavailable {
 }
 impl std::error::Error for Unavailable {}
 
+/// Every provider reads the same pair of fixed events, cycles then
+/// instructions; these index that pair (and each provider's per-event arrays).
+const COUNTER_PAIR: usize = 2;
+const CYCLES_SLOT: usize = 0;
+const INSTRUCTIONS_SLOT: usize = 1;
+
 /// Which mechanism produced a [`CounterDelta`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provider {
@@ -331,16 +337,16 @@ pub use unsupported::{EventSetToken, PerfEventSet, PerfGroup, Snapshot};
 )]
 fn checked_delta(
     provider: Provider,
-    before: [u64; 2],
-    after: [u64; 2],
+    before: [u64; COUNTER_PAIR],
+    after: [u64; COUNTER_PAIR],
     nanos: u64,
 ) -> Result<CounterDelta, Unavailable> {
     let sub = |a: u64, b: u64| {
         a.checked_sub(b)
             .ok_or_else(|| Unavailable::new(UnavailableReason::CounterRegression, "counter delta"))
     };
-    let cycles = sub(after[0], before[0])?;
-    let instructions = sub(after[1], before[1])?;
+    let cycles = sub(after[CYCLES_SLOT], before[CYCLES_SLOT])?;
+    let instructions = sub(after[INSTRUCTIONS_SLOT], before[INSTRUCTIONS_SLOT])?;
     if nanos == 0 {
         return Err(Unavailable::new(
             UnavailableReason::NotFullyScheduled,
@@ -379,24 +385,24 @@ pub struct HostPmuStatus {
 pub fn host_pmu_status() -> HostPmuStatus {
     #[cfg(target_os = "linux")]
     {
-        let read = |path: &str| {
+        let read = |path: &std::path::Path| {
             std::fs::read_to_string(path)
                 .ok()
                 .and_then(|s| s.trim().parse::<i32>().ok())
         };
-        let devices = std::fs::read_dir("/sys/bus/event_source/devices").ok();
+        let root = std::path::Path::new(events::EVENT_SOURCE_DEVICES);
+        let devices = std::fs::read_dir(root).ok();
         let cpu = devices.map(|entries| {
             entries.flatten().any(|e| {
                 let name = e.file_name();
-                let name = name.to_string_lossy();
-                name == "cpu" || name == "cpu_core" || name.starts_with("armv8_pmuv3")
+                events::is_core_pmu(&name.to_string_lossy())
             })
         });
         HostPmuStatus {
-            perf_event_paranoid: read("/proc/sys/kernel/perf_event_paranoid"),
+            perf_event_paranoid: read("/proc/sys/kernel/perf_event_paranoid".as_ref()),
             cpu_pmu_device: cpu,
-            rdpmc_sysfs: read("/sys/bus/event_source/devices/cpu/rdpmc"),
-            perf_user_access: read("/proc/sys/kernel/perf_user_access"),
+            rdpmc_sysfs: read(&root.join(events::CPU_PMU).join("rdpmc")),
+            perf_user_access: read("/proc/sys/kernel/perf_user_access".as_ref()),
         }
     }
     #[cfg(not(target_os = "linux"))]

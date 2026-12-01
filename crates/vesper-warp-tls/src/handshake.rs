@@ -6,8 +6,9 @@ use std::fmt;
 use rustls::CipherSuite;
 use rustls::pki_types::ServerName;
 use rustls::quic::{self, KeyChange};
+use vesper_warp_crypto::protect::LONG_HEADER_BIT;
 use vesper_warp_crypto::{
-    Cipher, InitialSecrets, OneRttKeys, Opener, Sealer, Side, TAG_LEN, TrafficSecret,
+    Cipher, InitialSecrets, OneRttKeys, Opener, SAMPLE_LEN, Sealer, Side, TAG_LEN, TrafficSecret,
 };
 
 use crate::Space;
@@ -15,6 +16,7 @@ use crate::config::{Captured, ClientSetup, ServerSetup, with_capture};
 use crate::error::TlsError;
 use crate::params::{CidExpectations, ConnectionId, TransportParameters};
 use crate::reassembly::{CryptoReassembler, DEFAULT_CRYPTO_BUFFER, DEFAULT_MAX_RANGES};
+use crate::varint;
 
 /// Lifecycle of one packet-number space's keys (RFC 9001 §4.9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,11 +219,11 @@ pub struct ServerCids<'a> {
 pub struct QuicTls {
     side: Side,
     conn: quic::Connection,
-    key_state: [KeyState; 3],
-    rx: [CryptoReassembler; 3],
+    key_state: [KeyState; Space::COUNT],
+    rx: [CryptoReassembler; Space::COUNT],
     read_space: Space,
     write_space: Space,
-    tx_offset: [u64; 3],
+    tx_offset: [u64; Space::COUNT],
     events: VecDeque<Event>,
     captured: Captured,
     original_dcid: ConnectionId,
@@ -244,12 +246,8 @@ pub struct QuicTls {
     remembered: Option<Vec<u8>>,
 }
 
-fn reassemblers(capacity: usize, max_ranges: usize) -> [CryptoReassembler; 3] {
-    [
-        CryptoReassembler::new(capacity, max_ranges),
-        CryptoReassembler::new(capacity, max_ranges),
-        CryptoReassembler::new(capacity, max_ranges),
-    ]
+fn reassemblers(capacity: usize, max_ranges: usize) -> [CryptoReassembler; Space::COUNT] {
+    std::array::from_fn(|_| CryptoReassembler::new(capacity, max_ranges))
 }
 
 fn tls_error(e: rustls::Error, alert: Option<rustls::AlertDescription>) -> TlsError {
@@ -335,11 +333,11 @@ impl QuicTls {
         Self {
             side,
             conn,
-            key_state: [KeyState::Pending; 3],
+            key_state: [KeyState::Pending; Space::COUNT],
             rx: reassemblers(DEFAULT_CRYPTO_BUFFER, DEFAULT_MAX_RANGES),
             read_space: Space::Initial,
             write_space: Space::Initial,
-            tx_offset: [0; 3],
+            tx_offset: [0; Space::COUNT],
             events: VecDeque::new(),
             captured: Captured::default(),
             original_dcid,
@@ -937,6 +935,29 @@ impl QuicTls {
     }
 }
 
+/// Packet number the key-export probe is sealed under.
+const PROBE_PN: u64 = 0x1234;
+/// Encoded length of the probe's packet number, in bytes.
+const PROBE_PN_LEN: usize = 2;
+/// Length of the probe's plaintext payload.
+const PROBE_PAYLOAD_LEN: usize = 32;
+/// Long-header fixed bit (RFC 9000 §17.2).
+const FIXED_BIT: u8 = 0x40;
+/// Long packet type of a Handshake packet, in place in the first byte
+/// (RFC 9000 §17.2.4).
+const HANDSHAKE_PACKET_TYPE: u8 = 0x20;
+/// First byte of the probe: a Handshake long header whose low bits give
+/// the packet-number length minus one (RFC 9000 §17.2).
+const PROBE_FIRST_BYTE: u8 =
+    LONG_HEADER_BIT | FIXED_BIT | HANDSHAKE_PACKET_TYPE | (PROBE_PN_LEN as u8 - 1);
+/// QUIC version 1 (RFC 9000 §15).
+const QUIC_VERSION_1: u32 = 1;
+/// Length byte of an empty connection ID.
+const EMPTY_CID_LEN: u8 = 0;
+/// The header-protection sample starts this many bytes after the start of
+/// the packet number, as if it were 4 bytes long (RFC 9001 §5.4.2).
+const SAMPLE_PN_OFFSET: usize = 4;
+
 /// Seals a probe packet with rustls's key and checks that our key opens
 /// it. Header protection is rustls's when given, else our own from the
 /// same secret (QUIC key updates keep the original header key, so the
@@ -946,39 +967,37 @@ fn probe(
     header: Option<&dyn quic::HeaderProtectionKey>,
     ours: &TrafficSecret,
 ) -> bool {
-    const PN: u64 = 0x1234;
     // Handshake long header: 0xe1 (2-byte PN), v1, empty CIDs, length 50.
-    let mut buf = vec![
-        0xe1,
-        0,
-        0,
-        0,
-        1,
-        0,
-        0,
-        0x40,
-        2 + 32 + TAG_LEN as u8,
-        0x12,
-        0x34,
-    ];
-    let pn_offset = 9;
+    let mut buf = vec![PROBE_FIRST_BYTE];
+    buf.extend_from_slice(&QUIC_VERSION_1.to_be_bytes());
+    buf.push(EMPTY_CID_LEN); // Destination Connection ID length
+    buf.push(EMPTY_CID_LEN); // Source Connection ID length
+    // Length (RFC 9000 §17.2): packet number, payload and tag, written as a
+    // 2-byte varint even though the value would fit in one byte.
+    let length = (PROBE_PN_LEN + PROBE_PAYLOAD_LEN + TAG_LEN) as u16;
+    buf.extend_from_slice(&(length | varint::PREFIX_TWO_BYTES).to_be_bytes());
+    let pn_offset = buf.len();
+    buf.extend_from_slice(&PROBE_PN.to_be_bytes()[size_of::<u64>() - PROBE_PN_LEN..]);
     let hdr_len = buf.len();
-    let plain: Vec<u8> = (0u8..32).collect();
+    let plain: Vec<u8> = (0u8..PROBE_PAYLOAD_LEN as u8).collect();
     buf.extend_from_slice(&plain);
     let (head, payload) = buf.split_at_mut(hdr_len);
-    let Ok(tag) = packet.encrypt_in_place(PN, head, payload) else {
+    let Ok(tag) = packet.encrypt_in_place(PROBE_PN, head, payload) else {
         return false;
     };
     buf.extend_from_slice(tag.as_ref());
     let protected = match header {
         Some(hp) => {
-            let mut sample = [0u8; 16];
-            sample.copy_from_slice(&buf[pn_offset + 4..pn_offset + 20]);
+            let mut sample = [0u8; SAMPLE_LEN];
+            let sample_start = pn_offset + SAMPLE_PN_OFFSET;
+            sample.copy_from_slice(&buf[sample_start..sample_start + SAMPLE_LEN]);
             let (first, rest) = buf.split_at_mut(1);
+            // `rest` starts one byte in, after the first byte.
+            let pn_start = pn_offset - 1;
             hp.encrypt_in_place(
                 &sample,
                 &mut first[0],
-                &mut rest[pn_offset - 1..pn_offset + 1],
+                &mut rest[pn_start..pn_start + PROBE_PN_LEN],
             )
             .is_ok()
         }
@@ -988,7 +1007,7 @@ fn probe(
         return false;
     }
     let mut opener = Opener::new(ours.keys());
-    match opener.open_packet(&mut buf, pn_offset, |_| Some(PN)) {
+    match opener.open_packet(&mut buf, pn_offset, |_| Some(PROBE_PN)) {
         Ok(o) => buf[o.header_len..o.header_len + o.payload_len] == plain[..],
         Err(_) => false,
     }
