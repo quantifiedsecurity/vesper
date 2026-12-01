@@ -26,10 +26,7 @@ const EDITS: &[(&str, &str)] = &[
         "    let sub = wrapping_sub(wrapping_shr_u64(value, shift), wrapping_sub(OCTAVE_BINS, 1));",
     ),
     // exponential.rs: the window keeps only half the buckets it may.
-    (
-        "if span <= EXP_BUCKETS {",
-        "if span <= 80 {",
-    ),
+    ("if span <= EXP_BUCKETS {", "if span <= 80 {"),
     // traceparent.rs: uppercase hex letters are accepted.
     (
         "} else if c >= Ascii::LowerA && c <= Ascii::LowerF {",

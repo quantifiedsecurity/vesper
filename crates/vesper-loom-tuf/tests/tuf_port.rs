@@ -1,5 +1,6 @@
 //! Differential and ABBA flip-gate tests for `@vesper/loom-tuf`
 //! (Rust-exit SH6 lane 16, #1411 / #2295).
+#[rustfmt::skip]
 #[path = "../port/binding.rs"]
 #[allow(dead_code)]
 mod binding;

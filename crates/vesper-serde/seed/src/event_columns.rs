@@ -108,8 +108,6 @@ impl<'d, 'a> Fields<'d, 'a> {
     }
 }
 
-
-
 fn checked_event<'d, 'a>(
     record: RecordRef<'d, 'a>,
     work: &mut Work,
@@ -154,7 +152,6 @@ fn checked_event<'d, 'a>(
         raw_meta,
     })
 }
-
 
 fn prepaid_event<'d, 'a>(record: RecordRef<'d, 'a>) -> EventEnvelope<'d, 'a> {
     // Only project_into calls this after checking every immutable batch row and

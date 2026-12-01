@@ -9,12 +9,12 @@
 //! Every mutation runs inside one commit group's private page staging, so
 //! this code never sees a concurrent change; concurrent readers traverse
 //! installed pages with latch coupling (see `super::latched`).
-use super::error::{StoreError, StoreErrorKind, StoreResult, corrupt};
+use super::error::{corrupt, StoreError, StoreErrorKind, StoreResult};
 use super::pages::{
-    Entry, KIND_INTERNAL, KIND_LEAF, Key, Page, child, count, entry_bytes, internal_build,
-    internal_insert, internal_key, internal_parts, internal_remove, internal_set_key, kind,
-    layout_of, leaf_build, leaf_decode, leaf_insert, leaf_remove, leaf_search, level, max_capacity,
-    new_page, route, set_sibling, sibling,
+    child, count, entry_bytes, internal_build, internal_insert, internal_key, internal_parts,
+    internal_remove, internal_set_key, kind, layout_of, leaf_build, leaf_decode, leaf_insert,
+    leaf_remove, leaf_search, level, max_capacity, new_page, route, set_sibling, sibling, Entry,
+    Key, Page, KIND_INTERNAL, KIND_LEAF,
 };
 use crate::ScalarType;
 

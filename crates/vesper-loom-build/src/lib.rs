@@ -39,6 +39,7 @@
 
 #![warn(missing_debug_implementations)]
 
+#[rustfmt::skip]
 #[path = "../port/binding.rs"]
 mod binding;
 mod error;

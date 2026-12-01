@@ -98,9 +98,7 @@ pub struct IndexedJson<'a> {
 }
 impl<'a> IndexedJson<'a> {
     pub fn parse(input: &'a [u8], limits: Limits) -> Result<Self, Error> {
-        {
-            Self::rust_parse(input, limits)
-        }
+        { Self::rust_parse(input, limits) }
     }
     fn rust_parse(input: &'a [u8], limits: Limits) -> Result<Self, Error> {
         if input.len() > limits.max_input_bytes {
@@ -157,9 +155,7 @@ impl<'a> IndexedJson<'a> {
     }
     /// Tape token `i` (in bounds).
     pub(crate) fn token(&self, i: usize) -> Token {
-        {
-            self.tokens[i]
-        }
+        { self.tokens[i] }
     }
     /// Bytes reserved for the token tape.
     pub fn index_capacity_bytes(&self) -> usize {
@@ -228,9 +224,7 @@ impl<'d, 'a> Node<'d, 'a> {
         })
     }
     pub fn as_u64(self) -> Result<u64, Error> {
-        {
-            self.rust_as_u64()
-        }
+        { self.rust_as_u64() }
     }
     fn rust_as_u64(self) -> Result<u64, Error> {
         if self.kind() != Kind::Number {
@@ -241,9 +235,7 @@ impl<'d, 'a> Node<'d, 'a> {
             .map_err(|_| Error::new(ErrorKind::Number, self.token().start))
     }
     pub fn as_i64(self) -> Result<i64, Error> {
-        {
-            self.rust_as_i64()
-        }
+        { self.rust_as_i64() }
     }
     fn rust_as_i64(self) -> Result<i64, Error> {
         if self.kind() != Kind::Number {
@@ -306,9 +298,7 @@ impl<'d, 'a> Node<'d, 'a> {
     /// Lookup has an explicit independent work allowance. Keys are compared in
     /// decoded Unicode form, with no allocation. Parsing already ruled out duplicates.
     pub fn field(self, key: &str, max_work: usize) -> Result<Option<Node<'d, 'a>>, Error> {
-        {
-            self.rust_field(key, max_work)
-        }
+        { self.rust_field(key, max_work) }
     }
     fn rust_field(self, key: &str, max_work: usize) -> Result<Option<Node<'d, 'a>>, Error> {
         let mut work = max_work;
@@ -425,9 +415,7 @@ impl<'a> JsonString<'a> {
         self.escaped
     }
     pub fn equals(self, text: &str) -> bool {
-        {
-            self.chars().eq(text.chars())
-        }
+        { self.chars().eq(text.chars()) }
     }
     fn chars(self) -> DecodedChars<'a> {
         DecodedChars {

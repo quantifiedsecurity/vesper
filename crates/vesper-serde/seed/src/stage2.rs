@@ -52,9 +52,7 @@ impl<'a> IndexedJson<'a> {
         isa: Isa,
         index: &mut StructuralIndex,
     ) -> Result<Self, Error> {
-        {
-            Self::rust_parse_with_index(input, limits, isa, index)
-        }
+        { Self::rust_parse_with_index(input, limits, isa, index) }
     }
 
     fn rust_parse_with_index(
@@ -133,9 +131,7 @@ impl SimdParser {
         limits: Limits,
         f: impl FnOnce(&IndexedJson<'a>) -> R,
     ) -> Result<R, Error> {
-        {
-            self.rust_parse(input, limits, f)
-        }
+        { self.rust_parse(input, limits, f) }
     }
 
     fn rust_parse<'a, R>(

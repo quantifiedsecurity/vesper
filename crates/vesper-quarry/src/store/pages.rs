@@ -12,10 +12,10 @@
 //! Keys are row versions `(row id, !commit_ts)`: all versions of a row are
 //! adjacent, newest first. Every decoder validates untrusted bytes fully and
 //! returns `Corrupt`, never panics.
-use super::error::{StoreResult, corrupt, limit};
+use super::error::{corrupt, limit, StoreResult};
 use crate::page::{
-    HDR_CHECKSUM, HDR_FLAGS, HDR_FREE_SPACE, HDR_KIND, HDR_LEVEL, HDR_LSN, HDR_PAGE_ID,
-    HDR_RIGHT_SIBLING, HDR_SLOT_COUNT, HEADER_SIZE, PAGE_SIZE, page_crc32c,
+    page_crc32c, HDR_CHECKSUM, HDR_FLAGS, HDR_FREE_SPACE, HDR_KIND, HDR_LEVEL, HDR_LSN,
+    HDR_PAGE_ID, HDR_RIGHT_SIBLING, HDR_SLOT_COUNT, HEADER_SIZE, PAGE_SIZE,
 };
 use crate::{ColumnDef, ScalarType, Value};
 use std::collections::{BTreeMap, BTreeSet};

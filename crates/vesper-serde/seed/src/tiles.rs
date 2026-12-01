@@ -323,9 +323,7 @@ impl SwarKey {
     /// check and two word compares.
     #[inline]
     pub fn matches_raw(self, raw: &[u8]) -> bool {
-        {
-            raw.len() == self.len as usize && pack(raw) == self.words
-        }
+        { raw.len() == self.len as usize && pack(raw) == self.words }
     }
     /// Whether a validated key is this key, decoding escaped spellings such
     /// as `"\\u0069d"` without allocating.
@@ -396,7 +394,6 @@ fn field_slot(name: JsonString<'_>) -> Option<usize> {
     KEYS.iter()
         .position(|k| k.len as usize == raw.len() && k.words == words)
 }
-
 
 fn decode(root: Node<'_, '_>) -> Result<TelemetryPoint, TileErrorKind> {
     let fields = root.fields().map_err(|_| TileErrorKind::NotObject)?;

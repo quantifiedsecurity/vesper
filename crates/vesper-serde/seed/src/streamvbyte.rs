@@ -23,9 +23,7 @@ impl Default for Limits {
 
 /// Checked maximum, including controls. Usable without allocating an input.
 pub fn max_encoded_size(count: usize) -> Result<usize> {
-    {
-        rust_max_encoded_size(count)
-    }
+    { rust_max_encoded_size(count) }
 }
 fn rust_max_encoded_size(count: usize) -> Result<usize> {
     add(controls(count)?, mul(count, 4)?)
@@ -39,9 +37,7 @@ fn width(value: u32) -> usize {
 
 /// Exact encoded length with resource checks, without writing or allocating.
 pub fn encoded_size(values: &[u32], limits: Limits) -> Result<usize> {
-    {
-        rust_encoded_size(values, limits)
-    }
+    { rust_encoded_size(values, limits) }
 }
 fn rust_encoded_size(values: &[u32], limits: Limits) -> Result<usize> {
     bound(values.len(), limits.max_values, ErrorKind::CountLimit)?;
@@ -62,9 +58,7 @@ fn rust_encoded_size(values: &[u32], limits: Limits) -> Result<usize> {
 /// Every capacity/resource failure preserves the complete caller buffer.
 /// Successful writes touch exactly the returned prefix.
 pub fn encode_into(values: &[u32], output: &mut [u8], limits: Limits) -> Result<usize> {
-    {
-        rust_encode_into(values, output, limits)
-    }
+    { rust_encode_into(values, output, limits) }
 }
 fn rust_encode_into(values: &[u32], output: &mut [u8], limits: Limits) -> Result<usize> {
     let size = encoded_size(values, limits)?;
@@ -93,9 +87,7 @@ pub fn decode_into(
     output: &mut [u32],
     limits: Limits,
 ) -> Result<usize> {
-    {
-        rust_decode_into(input, count, output, limits)
-    }
+    { rust_decode_into(input, count, output, limits) }
 }
 fn rust_decode_into(
     input: &[u8],

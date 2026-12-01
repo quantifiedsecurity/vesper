@@ -124,9 +124,7 @@ impl BatchLimits {
         },
     };
     pub fn validate(self) -> Result<(), Error> {
-        {
-            self.rust_validate()
-        }
+        { self.rust_validate() }
     }
     fn rust_validate(self) -> Result<(), Error> {
         let hard = Self::HARD;
@@ -178,7 +176,6 @@ pub struct NdjsonBatch<'a> {
     stats: BatchStats,
 }
 
-
 fn relocate(error: crate::Error, payload: &Range<usize>, record: usize, line: usize) -> Error {
     let Some(offset) = payload
         .start
@@ -207,11 +204,8 @@ impl<'a> NdjsonBatch<'a> {
     }
 
     pub fn parse_with(input: &'a [u8], limits: BatchLimits, engine: Engine) -> Result<Self, Error> {
-        {
-            Self::rust_parse_with(input, limits, engine)
-        }
+        { Self::rust_parse_with(input, limits, engine) }
     }
-
 
     fn rust_parse_with(
         input: &'a [u8],

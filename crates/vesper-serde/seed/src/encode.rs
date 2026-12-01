@@ -43,9 +43,7 @@ impl Default for EncodeLimits {
 /// Checks all values, duplicate keys, limits and arithmetic without allocation.
 /// The deterministic work allowance covers both preflight and writing.
 pub fn encoded_size(value: &Value<'_>, limits: EncodeLimits) -> Result<usize, Error> {
-    {
-        rust_encoded_size(value, limits)
-    }
+    { rust_encoded_size(value, limits) }
 }
 fn rust_encoded_size(value: &Value<'_>, limits: EncodeLimits) -> Result<usize, Error> {
     let mut check = Check {
@@ -70,9 +68,7 @@ pub fn encode_into(
     output: &mut [u8],
     limits: EncodeLimits,
 ) -> Result<usize, Error> {
-    {
-        rust_encode_into(value, output, limits)
-    }
+    { rust_encode_into(value, output, limits) }
 }
 fn rust_encode_into(
     value: &Value<'_>,

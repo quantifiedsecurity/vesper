@@ -701,8 +701,7 @@ pub fn prepare_source(
 fn edit_hits(files: &[PathBuf], from: &str) -> Result<Vec<(PathBuf, String, usize)>, String> {
     let mut hits = Vec::new();
     for file in files {
-        let text =
-            std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
         let n = text.matches(from).count();
         if n > 0 {
             hits.push((file.clone(), text, n));
