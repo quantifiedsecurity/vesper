@@ -47,7 +47,8 @@ fn append_type(
 ) -> bool {
     match field.message {
         Option::Some(message) => {
-            return message.storage == MessageStorage::InlineMessage
+            return (message.storage == MessageStorage::InlineMessage
+                || message.storage == MessageStorage::RepeatedMessage)
                 && append_descriptor_message_name(inout output, in graph, message.target, limit);
         },
         Option::None => (),
@@ -203,7 +204,8 @@ fn append_decode_case(
         return false;
     }
     let name = field.field.name;
-    if field.field.cardinality == DescriptorCardinality::RepeatedElements {
+    let repeated = field.field.cardinality == DescriptorCardinality::RepeatedElements;
+    if repeated && field.message == Option::None {
         return append_packed_decoder(
             inout source,
             field,
@@ -276,9 +278,14 @@ fn append_decode_case(
             }
         },
     }
+    let assignment = if repeated {
+        ".push(sink value);\n                may_repeat = true;\n            },\n"
+    } else {
+        " = Option::Some(value);\n            },\n"
+    };
     append(inout source, in "                record.field_".as_bytes(), limit)
         && append(inout source, in descriptors[name.start..name.end], limit)
-        && append(inout source, in " = Option::Some(value);\n            },\n".as_bytes(), limit)
+        && append(inout source, in assignment.as_bytes(), limit)
 }
 
 fn append_decoder_headers(
@@ -379,6 +386,7 @@ fn append_decoders(
             return false;
         }
         let mut end = first;
+        let mut repeated_message = false;
         while end < layout.fields.len() {
             let field = match layout.fields.try_get(end) {
                 Option::Some(value) => value,
@@ -394,6 +402,7 @@ fn append_decoders(
                 return false;
             }
             if field.field.cardinality == DescriptorCardinality::RepeatedElements {
+                repeated_message = repeated_message || field.message != Option::None;
                 if !append(inout source, in ": ChunkSeq::new[".as_bytes(), max_output_bytes)
                     || !append_type(inout source, in layout.graph, field, max_output_bytes)
                     || !append(inout source, in "](),\n".as_bytes(), max_output_bytes)
@@ -405,12 +414,35 @@ fn append_decoders(
             }
             end = wrapping_add(end, 1);
         }
+        let repeat_declaration = if repeated_message {
+            "    let mut may_repeat = false;\n"
+        } else {
+            ""
+        };
+        let check_order = if repeated_message {
+            "        if key.number < previous || (key.number == previous && !may_repeat) { return Option::None; }\n        may_repeat = false;\n"
+        } else {
+            "        if key.number <= previous { return Option::None; }\n"
+        };
         if !append(
             inout source,
-            in "    };\n    let mut offset: u64 = 0;\n    let mut previous: u64 = 0;\n    while offset < bytes.len() {\n        if remaining == 0 { return Option::None; }\n        remaining = wrapping_sub(remaining, 1);\n        let key = match read_key(in bytes, offset) { Option::Some(value) => value, Option::None => return Option::None };\n        if key.number <= previous { return Option::None; }\n        previous = key.number;\n        match key.number {\n"
-                .as_bytes(),
+            in "    };\n    let mut offset: u64 = 0;\n    let mut previous: u64 = 0;\n".as_bytes(),
             max_output_bytes
-        ) {
+        )
+            || !append(inout source, in repeat_declaration.as_bytes(), max_output_bytes)
+            || !append(
+                inout source,
+                in "    while offset < bytes.len() {\n        if remaining == 0 { return Option::None; }\n        remaining = wrapping_sub(remaining, 1);\n        let key = match read_key(in bytes, offset) { Option::Some(value) => value, Option::None => return Option::None };\n"
+                    .as_bytes(),
+                max_output_bytes
+            )
+            || !append(inout source, in check_order.as_bytes(), max_output_bytes)
+            || !append(
+                inout source,
+                in "        previous = key.number;\n        match key.number {\n".as_bytes(),
+                max_output_bytes
+            )
+        {
             return false;
         }
         for index in first..end {
@@ -466,8 +498,9 @@ fn append_decoders(
 }
 
 // Emit records for singular primitives, owned strings and bytes, resolved
-// enums, inline messages and packed primitive scalars. Layouts requiring
-// boxing, oneofs or repeated length-delimited elements are rejected.
+// enums, inline and repeated submessages, and packed primitive scalars.
+// Layouts requiring boxing, oneofs, or repeated enums, strings and bytes are
+// rejected.
 pub fn emit_descriptor_records(
     in descriptors: Slice[u8],
     descriptor_limits: DescriptorLimits,
@@ -547,9 +580,7 @@ fn records_for_layout(
             let repeated = field.field.cardinality == DescriptorCardinality::RepeatedElements;
             let container = if repeated { ": ChunkSeq[" } else { ": Option[" };
             if (repeated
-                && (field.message != Option::None
-                    || field.enum_reference != Option::None
-                    || is_owned_scalar(field.field.kind)))
+                && (field.enum_reference != Option::None || is_owned_scalar(field.field.kind)))
                 || field.field.oneof_index != Option::None
                 || !append(inout source, in "    pub field_".as_bytes(), max_output_bytes)
                 || !append(inout source, in descriptors[name.start..name.end], max_output_bytes)
@@ -636,6 +667,23 @@ fn append_field_encoder(
     let mut number = ChunkSeq::new[u8]();
     emit_decimal(inout number, field.field.number);
     if field.field.cardinality == DescriptorCardinality::RepeatedElements {
+        if let Option::Some(child) = field.message {
+            return append(
+                inout source,
+                in "    {\n        for value in record.field_".as_bytes(),
+                limit
+            )
+                && append(inout source, in descriptors[name.start..name.end], limit)
+                && append(inout source, in ".as_slice() {\n".as_bytes(), limit)
+                && append_child_encoder(
+                    inout source,
+                    in graph,
+                    child.target,
+                    in number.as_slice(),
+                    limit
+                )
+                && append(inout source, in "        }\n    };\n".as_bytes(), limit);
+        }
         return append_packed_field_encoder(
             inout source,
             in descriptors[name.start..name.end],
@@ -659,27 +707,13 @@ fn append_field_encoder(
     }
     match field.message {
         Option::Some(child) => {
-            if !append(
+            if !append_child_encoder(
                 inout source,
-                in "            let remaining = wrapping_sub(max_bytes, output.len());\n            let nested = match encode_payload_"
-                    .as_bytes(),
+                in graph,
+                child.target,
+                in number.as_slice(),
                 limit
-            )
-                || !append_descriptor_message_name(inout source, in graph, child.target, limit)
-                || !append(
-                    inout source,
-                    in "(in value, remaining, wrapping_sub(depth_left, 1)) { Option::Some(value) => value, Option::None => return Option::None };\n            let field = match write_field("
-                        .as_bytes(),
-                    limit
-                )
-                || !append(inout source, in number.as_slice(), limit)
-                || !append(
-                    inout source,
-                    in ", in nested.as_slice(), remaining, false) { Option::Some(value) => value, Option::None => return Option::None };\n            output.extend(in field.as_slice());\n"
-                        .as_bytes(),
-                    limit
-                )
-            {
+            ) {
                 return false;
             }
         },
@@ -744,6 +778,35 @@ fn append_field_encoder(
         },
     }
     append(inout source, in "        },\n    }\n".as_bytes(), limit)
+}
+
+fn append_child_encoder(
+    inout source: ChunkSeq[u8],
+    in graph: DescriptorGraph,
+    target: u32,
+    in number: Slice[u8],
+    limit: u64
+) -> bool {
+    append(
+        inout source,
+        in "            let remaining = wrapping_sub(max_bytes, output.len());\n            let nested = match encode_payload_"
+            .as_bytes(),
+        limit
+    )
+        && append_descriptor_message_name(inout source, in graph, target, limit)
+        && append(
+            inout source,
+            in "(in value, remaining, wrapping_sub(depth_left, 1)) { Option::Some(value) => value, Option::None => return Option::None };\n            let field = match write_field("
+                .as_bytes(),
+            limit
+        )
+        && append(inout source, in number, limit)
+        && append(
+            inout source,
+            in ", in nested.as_slice(), remaining, false) { Option::Some(value) => value, Option::None => return Option::None };\n            output.extend(in field.as_slice());\n"
+                .as_bytes(),
+            limit
+        )
 }
 
 // Emit the declarations and bounded canonical encoders for the same subset.
@@ -1165,6 +1228,35 @@ test {
             && contains_decoder_text(
                 in bytes,
                 in "descriptor_field_present(in record.field_child)".as_bytes()
+            )
+    }
+
+    fn test_emits_typed_repeated_submessage_codecs() -> bool {
+        let descriptor = "\x0a\x37\x22\x1d\x0a\x04Root\x12\x15\x0a\x05items\x18\x01\x20\x03\x28\x0b\x32\x06.Child\x22\x16\x0a\x05Child\x12\x0d\x0a\x05value\x18\x01\x20\x01\x28\x04";
+        let output = match emit_descriptor_codec(
+            in descriptor.as_bytes(),
+            limits(),
+            2,
+            16,
+            2,
+            8192
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let source = output.as_slice();
+        contains_decoder_text(in source, in "pub field_items: ChunkSeq[Proto_pChild]".as_bytes())
+            && contains_decoder_text(
+                in source,
+                in "for value in record.field_items.as_slice()".as_bytes()
+            )
+            && contains_decoder_text(
+                in source,
+                in "record.field_items.push(sink value);".as_bytes()
+            )
+            && contains_decoder_text(
+                in source,
+                in "key.number == previous && !may_repeat".as_bytes()
             )
     }
 
