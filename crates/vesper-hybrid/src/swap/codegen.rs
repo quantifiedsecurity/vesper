@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[path = "../../port/codegen.rs"]
 mod codegen_binding;
 
-use super::{Registry, Swap, on, open};
+use super::{Registry, Swap, on, pass};
 
 /// `aggregate` requests the Vesper codegen module emitted, and declined.
 static CODEGEN_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -51,7 +51,7 @@ fn vesper_aggregate(lent: &mut vesper::codegen_swap::Lent<'_, '_>) -> Result<boo
 }
 
 /// The flip-gate rows of this file's swaps (`swaps::on`).
-pub(super) const SWAPS: &[Swap] = &[open("aggregate", "0 diffs; no flip-gate configuration")];
+pub(super) const SWAPS: &[Swap] = &[pass("aggregate", "codegen-aggregate", "#5313")];
 
 pub(super) fn register(r: &mut Registry) {
     if on("aggregate") {
