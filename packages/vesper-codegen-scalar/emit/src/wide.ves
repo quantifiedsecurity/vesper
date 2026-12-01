@@ -16,7 +16,9 @@ use @vesper/cranelift::{
 use super::body::{
     BIT_OP_CLZ, BIT_OP_CTZ, BIT_OP_POPCNT, BIT_OP_WRAPPING_NEG, DIGIT_BASE, DIGIT_BITS, DIGIT_MASK,
     KIND_WIDE_U128, WBIN_BAND, WBIN_BOR, WBIN_BXOR, WBIN_EQ, WBIN_IADD, WBIN_IMUL, WBIN_ISUB,
-    WBIN_NE, WBIN_SDIV, WBIN_SGE, WBIN_SGT, WBIN_SHL, WBIN_SLE, WBIN_SLT, WBIN_SREM, WBIN_SSHR,
+    WBIN_NE, WBIN_SDIV, WBIN_SGE, WBIN_SGT, WBIN_SHL, WBIN_SHL_BY, WBIN_SLE, WBIN_SLT, WBIN_SREM,
+    WBIN_SSHR,
+    WBIN_SSHR_BY, WBIN_USHR_BY,
     WBIN_UDIV, WBIN_UGE, WBIN_UGT, WBIN_ULE, WBIN_ULT, WBIN_UREM, WBIN_USHR, WBIN_WRAP_SHL,
     WBIN_WRAP_USHR, WBIN_WRAP_SSHR, WBIN_SAT_ADD, WBIN_SAT_SUB, WBIN_SAT_MUL, WORD_BITS,
     WORD_TOP_BIT, WUN_BIT, WUN_BNOT, WUN_CONVERT, WUN_INEG, is_wide_kind, wide_const
@@ -577,4 +579,71 @@ pub fn emit_wide_binary(
     };
     let cmp = ins_icmp(inout b, cc, lhs, rhs);
     ins_uextend(inout b, ty_i64(), cmp)
+}
+
+// `INST_WIDE_BINARY`'s shifts by a literal amount, which carry it.
+pub fn wide_shift_by(wb: u64) -> bool {
+    wb == WBIN_SHL_BY || wb == WBIN_USHR_BY || wb == WBIN_SSHR_BY
+}
+
+// The half of a wide integer, and the shift that fills a half with a sign.
+const WIDE_HALF_BITS: u64 = 64;
+const HALF_SIGN_SHIFT: i64 = 63;
+
+// `Codegen::wide_shift_const`: `lhs` shifted by `amount` (1 to 127) on its
+// two words.
+pub fn emit_wide_shift_by(
+    inout b: Builder,
+    wb: u64,
+    lhs: Value,
+    amount: u64
+) -> Value eff [Ffi[Cranelift]] {
+    let low = ins_isplit(inout b, lhs);
+    let high = inst_result(inout b, 1);
+    let left = wb == WBIN_SHL_BY;
+    let unsigned = wb == WBIN_USHR_BY;
+    let beyond = amount >= WIDE_HALF_BITS;
+    let over = wrapping_i64(wrapping_sub(amount, WIDE_HALF_BITS));
+    let under = wrapping_i64(wrapping_sub(WIDE_HALF_BITS, amount));
+    let by = wrapping_i64(amount);
+    let mut new_low = low;
+    let mut new_high = high;
+    if left {
+        if beyond {
+            new_low = ins_iconst(inout b, ty_i64(), 0);
+            new_high = if amount == WIDE_HALF_BITS {
+                low
+            } else {
+                ins_ishl_imm(inout b, low, over)
+            };
+        } else {
+            let up = ins_ishl_imm(inout b, high, by);
+            let carried = ins_ushr_imm(inout b, low, under);
+            new_high = ins_bor(inout b, up, carried);
+            new_low = ins_ishl_imm(inout b, low, by);
+        }
+    } else if beyond {
+        new_high = if unsigned {
+            ins_iconst(inout b, ty_i64(), 0)
+        } else {
+            ins_sshr_imm(inout b, high, HALF_SIGN_SHIFT)
+        };
+        new_low = if amount == WIDE_HALF_BITS {
+            high
+        } else if unsigned {
+            ins_ushr_imm(inout b, high, over)
+        } else {
+            ins_sshr_imm(inout b, high, over)
+        };
+    } else {
+        let down = ins_ushr_imm(inout b, low, by);
+        let carried = ins_ishl_imm(inout b, high, under);
+        new_low = ins_bor(inout b, down, carried);
+        new_high = if unsigned {
+            ins_ushr_imm(inout b, high, by)
+        } else {
+            ins_sshr_imm(inout b, high, by)
+        };
+    }
+    ins_iconcat(inout b, new_low, new_high)
 }

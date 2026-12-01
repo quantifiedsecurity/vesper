@@ -843,6 +843,12 @@ const WBIN_WRAP_SSHR: u64 = 26;
 const WBIN_SAT_ADD: u64 = 27;
 const WBIN_SAT_SUB: u64 = 28;
 const WBIN_SAT_MUL: u64 = 29;
+// `<<` and `>>` by a literal amount below the width (`wide_shift_const`).
+const WBIN_SHL_BY: u64 = 30;
+const WBIN_USHR_BY: u64 = 31;
+const WBIN_SSHR_BY: u64 = 32;
+// The bits of a wide integer.
+const WIDE_BITS: u64 = 128;
 
 const PAT_LIT_HI_OFFSET: u64 = 5;
 
@@ -2205,6 +2211,21 @@ impl Gen {
         NONE64
     }
 
+    // The amount of IR value `v` when an integer literal defines it, else
+    // `NONE64` (`Codegen::constant_of` of an `iconst`).
+    fn body_literal_amount(in self, v: u64) -> u64 {
+        let f = self.program.function(self.fi);
+        let at = self.body_def_index(f, v);
+        if at == NONE64 {
+            return NONE64;
+        }
+        let inst = self.program.inst(at);
+        if inst.op != Op::Const || self.program.op(inst.a) != Lit::Int {
+            return NONE64;
+        }
+        self.program.op(inc(inst.a))
+    }
+
     fn body_binary(
         inout self,
         in h: Header,
@@ -2251,6 +2272,33 @@ impl Gen {
                 extra.push(k0);
                 extra.push(k1);
                 extra.push(rk);
+                return true;
+            }
+            if op == ops_s.shl || op == ops_s.shr {
+                // `Codegen::shift`: an amount the checker could not prove
+                // below the width is tested first, which stays with the walk.
+                if l1 != LANE_I64 || self.ctx.world.may_overflow(i.s0, i.s1) {
+                    return false;
+                }
+                let amount = self.body_literal_amount(self.program.op(add(i.a, 2)));
+                let by = amount != NONE64 && amount != 0 && amount < WIDE_BITS;
+                let wb = if op == ops_s.shl {
+                    if by { WBIN_SHL_BY } else { WBIN_SHL }
+                } else if unsigned {
+                    if by { WBIN_USHR_BY } else { WBIN_USHR }
+                } else if by {
+                    WBIN_SSHR_BY
+                } else {
+                    WBIN_SSHR
+                };
+                kind = INST_WIDE_BINARY;
+                extra.push(wb);
+                extra.push(k0);
+                extra.push(k1);
+                extra.push(rk);
+                if by {
+                    extra.push(amount);
+                }
                 return true;
             }
             let bit_word = get(in self.tables.bit_builtins, op);
