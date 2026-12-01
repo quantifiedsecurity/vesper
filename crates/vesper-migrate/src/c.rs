@@ -1256,16 +1256,28 @@ impl Ctx {
                     t
                 }
                 DerivedDeclarator::Array(a) => {
-                    let (array_size_kind, len) = match &a.node.size {
+                    let (size_variant, len) = match &a.node.size {
                         ArraySize::Unknown => (0u8, None),
-                        ArraySize::VariableExpression(e) | ArraySize::StaticExpression(e) => {
-                            match eval(&e.node, &self.constants).and_then(|v| u64::try_from(v).ok())
-                            {
-                                Some(n) => (1u8, Some(n)),
-                                None => (2u8, None),
+                        ArraySize::VariableExpression(e) | ArraySize::StaticExpression(e) => (
+                            1u8,
+                            eval(&e.node, &self.constants).and_then(|v| u64::try_from(v).ok()),
+                        ),
+                        ArraySize::VariableUnknown => (2u8, None),
+                    };
+                    #[cfg(feature = "vesper-port")]
+                    let array_size_kind =
+                        crate::binding::migrate_c_array_size_kind(size_variant, len.is_some());
+                    #[cfg(not(feature = "vesper-port"))]
+                    let array_size_kind = match size_variant {
+                        0 => 0u8,
+                        1 => {
+                            if len.is_some() {
+                                1
+                            } else {
+                                2
                             }
                         }
-                        ArraySize::VariableUnknown => (3u8, None),
+                        _ => 3,
                     };
                     let elem_is_array = matches!(ty, CType::Array { .. });
                     #[cfg(feature = "vesper-port")]
