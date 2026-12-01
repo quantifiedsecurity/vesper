@@ -100,7 +100,7 @@ const PIPELINE_LIBRARIES: &[(&str, &str)] = &[
         Tree::Leaf(x) => Tree::Leaf(x),
         Tree::Node(l, r) => match l {
             Box(a) => match r {
-                Box(b) => Tree::Node(Box::new(b), Box::new(a)),
+                Box(b) => Tree::Node(Box::new(sink b), Box::new(sink a)),
             },
         },
     }
@@ -186,21 +186,21 @@ pub fn branchy(c: bool, n: u64) -> u64 {
     let b = Box::new(n);
     let mut r: u64 = 0;
     if c {
-        r = take(b);
+        r = take(sink b);
     }
     r
 }
 fn check(sink b: Box[u64]) -> bool {
-    take(b) > 2
+    take(sink b) > 2
 }
 pub fn short(c: bool, n: u64) -> bool {
     let b = Box::new(n);
-    c && check(b)
+    c && check(sink b)
 }
 pub fn arms(k: u64, n: u64) -> u64 {
     let b = Box::new(n);
     match k {
-        0 => take(b),
+        0 => take(sink b),
         _ => 5,
     }
 }
@@ -222,7 +222,7 @@ pub fn spin(n: u64) -> u64 {
         b = Box::new(i);
         i = wrapping_add(i, 1);
     }
-    take(b)
+    take(sink b)
 }
 pub fn pick(c: bool, n: u64) -> u64 {
     let b = Box::new(n);
@@ -246,7 +246,7 @@ pub fn early(n: u64) -> u64 {
 pub fn swap(n: u64) -> u64 {
     let mut p = Pair { a: Box::new(n), b: Box::new(2) };
     p.a = Box::new(5);
-    first(p)
+    first(sink p)
 }
 pub fn looped(n: u64) -> u64 {
     let mut i: u64 = 0;
@@ -295,7 +295,7 @@ pub fn lent(n: u64) -> u64 {
 }
 pub fn owned(n: u64) -> u64 {
     let b = Box::new(n);
-    once(|| take(b))
+    once(|| take(sink b))
 }",
     ),
     (
@@ -308,7 +308,7 @@ pub fn owned(n: u64) -> u64 {
 pub fn gate(c: bool, n: u64) -> u64 {
     let b = Box::new(n);
     if c {
-        return take(b);
+        return take(sink b);
     }
     3
 }
@@ -317,7 +317,7 @@ pub fn sel(k: u64, n: u64) -> u64 {
     let mut r: u64 = 1;
     match k {
         0 => {
-            r = take(b);
+            r = take(sink b);
         },
         _ => {},
     }
@@ -327,7 +327,7 @@ pub fn skip(c: bool, n: u64) -> u64 {
     let b = Box::new(n);
     let mut r: u64 = 2;
     if c {
-        r = take(b);
+        r = take(sink b);
     } else {}
     r
 }
@@ -339,7 +339,7 @@ pub fn drain(n: u64) -> u64 {
         if i == n {
             break;
         }
-        acc = wrapping_add(acc, take(b));
+        acc = wrapping_add(acc, take(sink b));
         i = wrapping_add(i, 1);
     }
     acc
