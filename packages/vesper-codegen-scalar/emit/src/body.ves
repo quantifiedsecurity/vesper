@@ -121,6 +121,11 @@ const SLOT_BY_VALUE: u64 = 1099511627776;
 const PREHEADER_VIEW: u64 = 4611686018427387904;
 // `codegen_swap::body::PREHEADER_SLICE` (1 << 61): that local is a slice.
 const PREHEADER_SLICE: u64 = 2305843009213693952;
+// With `PREHEADER_VIEW` (1 << 60): the row's low bits are the root's name
+// symbol, not its index; the plan's local of that name is the root
+// (`LOCAL_NAME_SHIFT`). Stage 2 names its roots, as its views are made of
+// the program's graph and the plan lists the rewritten one's locals.
+const PREHEADER_NAMED: u64 = 1152921504606846976;
 // The words of a `pre_views` row, in order: the local's index, whether it
 // is a slice, its preheader block, its read count, its field count, then
 // the reads and the fields' offsets.
@@ -481,6 +486,9 @@ const HANDLER_HOME: u64 = 131072;
 const DROP_SLOT: u64 = 262144;
 // With `DROP_SLOT`, a struct slot (#2909): its size and drop tree follow.
 const FIELDS_SLOT: u64 = 524288;
+// Where a local's kind word carries its name's symbol
+// (`codegen_scalar::body::LOCAL_NAME_SHIFT`).
+const LOCAL_NAME_SHIFT: u64 = 32;
 // The storage size of an owned aggregate parameter's slot: none.
 const OWNED_SLOT_SIZE: u64 = 0;
 // A struct slot's words in `Body::field_slots`: the local, its storage's
@@ -7781,7 +7789,7 @@ pub fn emit_body_words_why(
                 rest.push(w.next());
             }
             // In `PRE_VIEW_*` order.
-            pre_views.push(p);
+            pre_views.push(p | (word & PREHEADER_NAMED));
             pre_views.push(if (word & PREHEADER_SLICE) != 0 { 1 } else { 0 });
             pre_views.push(w.next());
             pre_views.push(nr);
@@ -8018,10 +8026,12 @@ pub fn emit_body_words_why(
     }
     // Locals, in name order; on the unoptimized path each one's slot.
     let nl = w.next();
+    let mut local_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for k in 0..nl {
         let mut entry = w.next();
         let kind_word = w.next();
         s.kinds.push(kind_word & KIND_MASK);
+        local_names.push(kind_word >> LOCAL_NAME_SHIFT);
         if (kind_word & DROP_SLOT) != 0 {
             s.drops.push(k);
         }
@@ -8077,6 +8087,7 @@ pub fn emit_body_words_why(
             s.spill(inout b, in m, k);
         }
     }
+    name_pre_views(inout pre_views, in local_names);
     s.views = views;
     s.nviews = nviews;
     s.pre_views = pre_views;
@@ -8084,6 +8095,33 @@ pub fn emit_body_words_why(
         return BODY_ERROR;
     }
     HANDLED
+}
+
+// The locals of the `pre_views` rows that name their root (`PREHEADER_NAMED`)
+// as their indexes among the plan's locals, `names` being the symbols of
+// those in order; a root the plan lacks gets an index no local has.
+fn name_pre_views(inout pre_views: ChunkSeq[u64], in names: ChunkSeq[u64]) {
+    let mut v: u64 = 0;
+    loop {
+        if v >= pre_views.len() {
+            break;
+        }
+        let l = at64(in pre_views, wrapping_add(v, PRE_VIEW_LOCAL));
+        let nr = at64(in pre_views, wrapping_add(v, PRE_VIEW_READ_COUNT));
+        let steps = at64(in pre_views, wrapping_add(v, PRE_VIEW_STEP_COUNT));
+        if (l & PREHEADER_NAMED) != 0 {
+            let sym = l & VIEW_PARAM_MASK;
+            let mut at = NONE64;
+            for k in 0..names.len() {
+                if at64(in names, k) == sym {
+                    at = k;
+                    break;
+                }
+            }
+            let ok = pre_views.try_set(wrapping_add(v, PRE_VIEW_LOCAL), at);
+        }
+        v = wrapping_add(wrapping_add(wrapping_add(v, PRE_VIEW_HEADER_WORDS), nr), steps);
+    }
 }
 
 // `emit_drop_glue` of a sequence of scalars: an empty one (handle 0) is not

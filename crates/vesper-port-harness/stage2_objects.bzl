@@ -28,6 +28,7 @@ STAGE2_OBJECTS = [
     "hybrid_fip",
     "hybrid_ir_opt",
     "hybrid_layout",
+    "hybrid_stack_bound",
     "kit",
     "loom_audit",
     "lean_syntax",
