@@ -1117,35 +1117,62 @@ impl Analyzer {
     ) -> Result<LiftedFunction, Refusal> {
         let item = format!("fn {display}");
         let refuse = |(r, d): Why| Refusal::new(&item, r, d);
-        if sig.asyncness.is_some() {
-            return Err(refuse((
-                RefusalReason::UnsupportedItem,
-                "async functions return opaque futures".into(),
-            )));
-        }
-        if sig.variadic.is_some() {
-            return Err(refuse((
-                RefusalReason::Variadic,
-                "variadic function".into(),
-            )));
-        }
-        if sig
+        #[cfg(feature = "vesper-port")]
+        let sig_status = crate::binding::migrate_rust_fn_sig_check(
+            sig.asyncness.is_some(),
+            sig.variadic.is_some(),
+            sig.generics
+                .params
+                .iter()
+                .any(|g| !matches!(g, syn::GenericParam::Lifetime(_))),
+            sig.generics.where_clause.is_some(),
+            sig.inputs.len() as u64,
+            limits.parameters as u64,
+        );
+        #[cfg(not(feature = "vesper-port"))]
+        let sig_status = if sig.asyncness.is_some() {
+            1u8
+        } else if sig.variadic.is_some() {
+            2
+        } else if sig
             .generics
             .params
             .iter()
             .any(|g| !matches!(g, syn::GenericParam::Lifetime(_)))
             || sig.generics.where_clause.is_some()
         {
-            return Err(refuse((
-                RefusalReason::Generic,
-                "type and const generics are not lifted".into(),
-            )));
-        }
-        if sig.inputs.len() > limits.parameters {
-            return Err(refuse((
-                RefusalReason::UnsupportedItem,
-                "parameter budget exceeded".into(),
-            )));
+            3
+        } else if sig.inputs.len() > limits.parameters {
+            4
+        } else {
+            0
+        };
+        match sig_status {
+            0 => {}
+            1 => {
+                return Err(refuse((
+                    RefusalReason::UnsupportedItem,
+                    "async functions return opaque futures".into(),
+                )));
+            }
+            2 => {
+                return Err(refuse((
+                    RefusalReason::Variadic,
+                    "variadic function".into(),
+                )));
+            }
+            3 => {
+                return Err(refuse((
+                    RefusalReason::Generic,
+                    "type and const generics are not lifted".into(),
+                )));
+            }
+            _ => {
+                return Err(refuse((
+                    RefusalReason::UnsupportedItem,
+                    "parameter budget exceeded".into(),
+                )));
+            }
         }
         let bounded_lifetimes: BTreeSet<String> = sig
             .generics
@@ -2293,20 +2320,28 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
             .as_ref()
             .is_some_and(|abi| abi.name.as_ref().is_none_or(|n| n.value() == "C"));
         let name = f.sig.ident.to_string();
-        let c_abi = if !abi_c {
-            Err(Refusal::new(
+        #[cfg(feature = "vesper-port")]
+        let abi_status = crate::binding::migrate_rust_c_abi_check(abi_c, no_mangle(&f.attrs));
+        #[cfg(not(feature = "vesper-port"))]
+        let abi_status = if !abi_c {
+            1u8
+        } else if !no_mangle(&f.attrs) {
+            2
+        } else {
+            0
+        };
+        let c_abi = match abi_status {
+            0 => Ok(()),
+            1 => Err(Refusal::new(
                 format!("fn {name}: vsys"),
                 RefusalReason::NotCAbi,
                 "not `extern \"C\"`; a C-ABI shim is needed before a .vsys entry exists",
-            ))
-        } else if !no_mangle(&f.attrs) {
-            Err(Refusal::new(
+            )),
+            _ => Err(Refusal::new(
                 format!("fn {name}: vsys"),
                 RefusalReason::NotCAbi,
                 "missing #[no_mangle]; the symbol name is mangled",
-            ))
-        } else {
-            Ok(())
+            )),
         };
         if !names.insert(name.clone()) {
             return Err(dup(&name));
