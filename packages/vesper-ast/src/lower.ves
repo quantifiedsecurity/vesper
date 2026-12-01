@@ -1824,11 +1824,22 @@ copy struct ConstantOperand {
     kind: u32,
     literal_kind: u8,
     negative: bool,
-    value: u64
+    value: u64,
+    // The 128-bit magnitude's high word and whether the operand is an
+    // integer of any width. One-word folding reads neither.
+    high: u64,
+    integer: bool
 }
 
 fn no_operand() -> ConstantOperand {
-    ConstantOperand { kind: none(), literal_kind: LIT_UNRESOLVED, negative: false, value: 0 }
+    ConstantOperand {
+        kind: none(),
+        literal_kind: LIT_UNRESOLVED,
+        negative: false,
+        value: 0,
+        high: 0,
+        integer: false
+    }
 }
 
 fn set_operand(inout known: ChunkSeq[ConstantOperand], name: u32, entry: ConstantOperand) {
@@ -1868,6 +1879,12 @@ fn const_pattern_lit(
     }
     l.buf.clear();
     push_name(inout l, name);
+    if is_wide_signed_kind(in l.buf.as_str()) {
+        return match fold_wide_member(in l.ast, value, in ops, in known, name) {
+            Option::Some(folded) => wide_literal(inout l, folded),
+            Option::None => none(),
+        };
+    }
     let bounds = match integer_fold_bounds(in l.buf.as_str()) {
         Option::Some(bounds) => bounds,
         Option::None => return none(),
@@ -1879,6 +1896,237 @@ fn const_pattern_lit(
     } else {
         none()
     }
+}
+
+// `i128` is the one two-word kind the parser folds (`fold_typed_integer`
+// skips `u128`). Its values are exact in the `i128` domain.
+const WIDE_SIGNED_KIND: Str = "i128";
+const WIDE_BITS: i128 = 128;
+const WIDE_SHIFT_MASK: u64 = 127;
+const WIDE_WORD_BITS: u32 = 64;
+// The magnitude of `i128::MIN`, and of `i128::MAX` below it.
+const WIDE_MIN_MAGNITUDE: u128 = 170141183460469231731687303715884105728;
+const WIDE_MAX_MAGNITUDE: u128 = 170141183460469231731687303715884105727;
+
+// An integer literal's value when it lies in the `i128` domain.
+fn wide_value(negative: bool, bits: u64, hi: u64) -> Option[i128] {
+    let beyond = if negative {
+        hi > HI_I128_MIN || hi == HI_I128_MIN && bits != 0
+    } else {
+        hi >= HI_I128_MIN
+    };
+    if beyond {
+        return Option::None;
+    }
+    // The magnitude `hi`:`bits` (2^127 wraps to `i128::MIN`).
+    let magnitude = wrapping_shl_i128(widen_i128(wrapping_i64(hi)), WIDE_WORD_BITS)
+        | widen_i128(bits);
+    Option::Some(
+        if negative {
+            wrapping_neg_i128(magnitude)
+        } else {
+            magnitude
+        }
+    )
+}
+
+fn wide_literal(inout l: L, value: i128) -> u32 {
+    let negative = value < 0;
+    let magnitude = if negative {
+        wrapping_neg_i128(value)
+    } else {
+        value
+    };
+    lit_wide(
+        inout l,
+        LIT_INT,
+        negative,
+        wrapping_u64(magnitude),
+        wrapping_u64(wrapping_shr_i128(magnitude, WIDE_WORD_BITS))
+    )
+}
+
+fn wide_magnitude(value: i128) -> u128 {
+    wrapping_u128(
+        if value < 0 {
+            wrapping_neg_i128(value)
+        } else {
+            value
+        }
+    )
+}
+
+fn wide_signed(negative: bool, magnitude: u128) -> Option[i128] {
+    if negative {
+        if magnitude > WIDE_MIN_MAGNITUDE {
+            return Option::None;
+        }
+        Option::Some(wrapping_neg_i128(wrapping_i128(magnitude)))
+    } else if magnitude > WIDE_MAX_MAGNITUDE {
+        Option::None
+    } else {
+        Option::Some(wrapping_i128(magnitude))
+    }
+}
+
+// Checked `/` and `%`: the quotient truncates toward zero and the
+// remainder takes the dividend's sign, as on the magnitudes.
+fn wide_divide(op: u64, a: i128, b: i128) -> Option[i128] {
+    let divisor = wide_magnitude(b);
+    if divisor == 0 {
+        return Option::None;
+    }
+    let dividend = wide_magnitude(a);
+    if op == FOLD_DIV {
+        wide_signed((a < 0) != (b < 0), dividend / divisor)
+    } else {
+        wide_signed(a < 0, dividend % divisor)
+    }
+}
+
+fn wide_saturate(op: u64, a: i128, b: i128) -> i128 {
+    let exact = if op == FOLD_SAT_ADD {
+        checked_add_i128(a, b)
+    } else if op == FOLD_SAT_SUB {
+        checked_sub_i128(a, b)
+    } else {
+        checked_mul_i128(a, b)
+    };
+    match exact {
+        Option::Some(value) => value,
+        Option::None => {
+            // Only like signs overflow `+`, only unlike signs `-`, and
+            // `*` overflows toward the sign of its product.
+            let below = if op == FOLD_SAT_MUL {
+                (a < 0) != (b < 0)
+            } else {
+                a < 0
+            };
+            if below { wide_min() } else { wide_max() }
+        }
+    }
+}
+
+fn wide_min() -> i128 {
+    wrapping_neg_i128(wrapping_i128(WIDE_MIN_MAGNITUDE))
+}
+
+fn wide_max() -> i128 {
+    wrapping_i128(WIDE_MAX_MAGNITUDE)
+}
+
+// `<<`, `>>`, `<<%` and `>>%`: a checked amount lies in `0..128`, a
+// wrapping one is reduced modulo 128, and `>>` is arithmetic.
+fn wide_shift(op: u64, a: i128, amount: i128) -> Option[i128] {
+    let wrapping = op == FOLD_WRAP_SHL || op == FOLD_WRAP_SHR;
+    let count = if wrapping {
+        wrapping_u32(wrapping_u64(amount) & WIDE_SHIFT_MASK)
+    } else if amount >= 0 && amount < WIDE_BITS {
+        wrapping_u32(wrapping_u64(amount))
+    } else {
+        return Option::None;
+    };
+    Option::Some(
+        if op == FOLD_SHL || op == FOLD_WRAP_SHL {
+            wrapping_shl_i128(a, count)
+        } else {
+            wrapping_shr_i128(a, count)
+        }
+    )
+}
+
+fn fold_wide_op(op: u64, a: i128, b: i128) -> Option[i128] {
+    if op == FOLD_ADD {
+        checked_add_i128(a, b)
+    } else if op == FOLD_SUB {
+        checked_sub_i128(a, b)
+    } else if op == FOLD_MUL {
+        checked_mul_i128(a, b)
+    } else if op == FOLD_DIV || op == FOLD_REM {
+        wide_divide(op, a, b)
+    } else if op == FOLD_AND {
+        Option::Some(a & b)
+    } else if op == FOLD_OR {
+        Option::Some(a | b)
+    } else if op == FOLD_XOR {
+        Option::Some(a ^ b)
+    } else if op == FOLD_WRAP_ADD {
+        Option::Some(wrapping_add(a, b))
+    } else if op == FOLD_WRAP_SUB {
+        Option::Some(wrapping_sub(a, b))
+    } else if op == FOLD_WRAP_MUL {
+        Option::Some(wrapping_mul(a, b))
+    } else if op == FOLD_SAT_ADD || op == FOLD_SAT_SUB || op == FOLD_SAT_MUL {
+        Option::Some(wide_saturate(op, a, b))
+    } else {
+        Option::None
+    }
+}
+
+// `fold_typed_integer` at kind `i128`: operands and results in the
+// `i128` domain, with a reference to a constant of another kind unknown.
+fn fold_wide_member(
+    in ast: Ast,
+    e: u32,
+    in ops: ChunkSeq[u32],
+    in known: ChunkSeq[ConstantOperand],
+    kind: u32
+) -> Option[i128] {
+    let x = expr_at(in ast, e);
+    if x.kind == EX_LITERAL {
+        let v = lit_at(in ast, x.a);
+        if v.kind != LIT_INT {
+            return Option::None;
+        }
+        return wide_value(v.neg, v.bits, v.hi);
+    }
+    if x.kind == EX_NAME {
+        if let Option::Some(entry) = known.try_get(w(x.a)) {
+            if entry.integer && (entry.kind == none() || entry.kind == kind) {
+                return wide_value(entry.negative, entry.value, entry.high);
+            }
+        }
+        return Option::None;
+    }
+    if x.kind == EX_BLOCK && x.a == 0 && x.b != none() {
+        return fold_wide_member(in ast, x.b, in ops, in known, kind);
+    }
+    if x.kind == EX_UNARY {
+        let value = fold_wide_member(in ast, x.b, in ops, in known, kind)?;
+        if fold_integer_literal_suffix(in ast, x.a, kind, x.b) {
+            return Option::Some(value);
+        }
+        let op = fold_operator(in ops, x.a);
+        if op == FOLD_COMPLEMENT {
+            return Option::Some(~value);
+        }
+        if op == FOLD_SUB && value != wide_min() {
+            return Option::Some(wrapping_neg_i128(value));
+        }
+        return Option::None;
+    }
+    if x.kind != EX_BINARY {
+        return Option::None;
+    }
+    let op = fold_operator(in ops, x.a);
+    let a = fold_wide_member(in ast, x.b, in ops, in known, kind)?;
+    let b = if fold_is_shift(op) && expr_at(in ast, x.c).kind != EX_NAME {
+        let (ok, amount) = fold_shift_literal(in ast, x.c, in ops);
+        if !ok {
+            return Option::None;
+        }
+        widen_i128(wrapping_i64(amount))
+    } else {
+        fold_wide_member(in ast, x.c, in ops, in known, kind)?
+    };
+    if fold_is_shift(op) {
+        return wide_shift(op, a, b);
+    }
+    fold_wide_op(op, a, b)
+}
+
+pub fn is_wide_signed_kind(in name: Str) -> bool {
+    name == WIDE_SIGNED_KIND
 }
 
 pub fn integer_fold_bounds(in name: Str) -> Option[IntegerFoldBounds] {
@@ -2095,7 +2343,7 @@ fn fold_member(
     let op = fold_operator(in ops, x.a);
     let (oka, a) = fold_member(in ast, x.b, in ops, in known, bounds, kind);
     let (okb, b) = if bounds.wrapping && fold_is_shift(op) && expr_at(in ast, x.c).kind != EX_NAME {
-        fold_shift_literal(in ast, x.c, in ops)
+        fold_shift_amount(in ast, x.c, in ops, in known, Option::Some((bounds, kind)))
     } else {
         fold_member(in ast, x.c, in ops, in known, bounds, kind)
     };
@@ -2149,11 +2397,16 @@ fn integer_literal_node(in ast: Ast, id: u32) -> u32 {
 fn shift_literal_kind(
     in ast: Ast,
     id: u32,
-    in ops: ChunkSeq[u32]
+    in ops: ChunkSeq[u32],
+    named: Option[(IntegerFoldBounds, u32)]
 ) -> Option[(IntegerFoldBounds, u32)] {
     let node = expr_at(in ast, id);
     if node.kind == EX_BLOCK && node.a == 0 && node.b != none() {
-        return shift_literal_kind(in ast, node.b, in ops);
+        return shift_literal_kind(in ast, node.b, in ops, named);
+    }
+    // A reference takes the kind of the constant that holds the shift.
+    if node.kind == EX_NAME {
+        return named;
     }
     if node.kind == EX_LITERAL {
         let lit = lit_at(in ast, node.a);
@@ -2166,7 +2419,7 @@ fn shift_literal_kind(
     if node.kind == EX_UNARY {
         let op = fold_operator(in ops, node.a);
         if op == FOLD_SUB || op == FOLD_COMPLEMENT {
-            return shift_literal_kind(in ast, node.b, in ops);
+            return shift_literal_kind(in ast, node.b, in ops, named);
         }
         let sym = symbol_from_id(node.a);
         let (start, end) = ast.names.span(sym);
@@ -2190,12 +2443,26 @@ fn shift_literal_kind(
         } else {
             node.b
         };
-        return shift_literal_kind(in ast, operand, in ops);
+        return shift_literal_kind(in ast, operand, in ops, named);
     }
     Option::None
 }
 
 pub fn fold_shift_literal(in ast: Ast, id: u32, in ops: ChunkSeq[u32]) -> (bool, u64) {
+    let known = ChunkSeq::new[ConstantOperand]();
+    fold_shift_amount(in ast, id, in ops, in known, Option::None)
+}
+
+// A shift amount: a bare literal is a `u32`, and an arithmetic expression
+// computes at its own inferred width. A reference reads `known` only when
+// that width is the enclosing constant's (`enclosing`).
+fn fold_shift_amount(
+    in ast: Ast,
+    id: u32,
+    in ops: ChunkSeq[u32],
+    in known: ChunkSeq[ConstantOperand],
+    enclosing: Option[(IntegerFoldBounds, u32)]
+) -> (bool, u64) {
     let bare = integer_literal_node(in ast, id);
     if bare != none() {
         let lit = lit_at(in ast, bare);
@@ -2204,12 +2471,19 @@ pub fn fold_shift_literal(in ast: Ast, id: u32, in ops: ChunkSeq[u32]) -> (bool,
         }
         return fold_integer_operand(lit.neg, lit.bits, integer_fold_bounds_for_width(32, false));
     }
-    let (bounds, kind) = match shift_literal_kind(in ast, id, in ops) {
+    let (bounds, kind) = match shift_literal_kind(in ast, id, in ops, enclosing) {
         Option::Some(value) => value,
         Option::None => return (false, 0),
     };
-    let known = ChunkSeq::new[ConstantOperand]();
-    fold_member(in ast, id, in ops, in known, bounds, kind)
+    let shared = match enclosing {
+        Option::Some((_, enclosing_kind)) => kind == enclosing_kind,
+        Option::None => false,
+    };
+    if shared {
+        return fold_member(in ast, id, in ops, in known, bounds, kind);
+    }
+    let none_known = ChunkSeq::new[ConstantOperand]();
+    fold_member(in ast, id, in ops, in none_known, bounds, kind)
 }
 
 pub fn fold_integer_op(op: u64, a: u64, b: u64, bounds: IntegerFoldBounds) -> (bool, u64) {
@@ -2449,7 +2723,9 @@ fn value_enum(inout l: L, name: u32) -> u32 {
                     kind: none(),
                     literal_kind: if mag_hi == 0 { LIT_INT } else { LIT_UNRESOLVED },
                     negative: neg,
-                    value: mag
+                    value: mag,
+                    high: mag_hi,
+                    integer: true
                 }
             );
         }
@@ -5259,7 +5535,9 @@ fn operand(in l: L, declaration: ConstantDecl) -> ConstantOperand {
             LIT_UNRESOLVED
         },
         negative: literal.neg,
-        value: literal.bits
+        value: literal.bits,
+        high: literal.hi,
+        integer: literal.kind == LIT_INT
     }
 }
 
@@ -5339,6 +5617,13 @@ fn fold_local_constants(inout l: L) {
     }
 }
 
+// Whether unary operator `op` is `-` or `~`: an integer initializer such
+// as `-A` or `~5` becomes its folded literal. `widen_k` stays a conversion.
+fn folds_integer_unary(in ast: Ast, op: u32) -> bool {
+    let sym = symbol_from_id(op);
+    ast.names.symbol_eq(sym, in "-") || ast.names.symbol_eq(sym, in "~")
+}
+
 // A constant function's empty body block keeps its span. Only its
 // initializer expression is replaced by the folded value.
 pub fn fold_constant_body(inout ast: Ast, body: u32, literal: u32) {
@@ -5354,7 +5639,9 @@ pub fn fold_constant_body(inout ast: Ast, body: u32, literal: u32) {
     if original.kind != EX_NAME
         && original.kind != EX_CALL
         && original.kind != EX_BINARY
-        && !(original.kind == EX_UNARY && lit_at(in ast, literal).kind == LIT_BOOL)
+        && !(original.kind == EX_UNARY
+            && (lit_at(in ast, literal).kind == LIT_BOOL
+                || folds_integer_unary(in ast, original.a)))
     {
         return;
     }
