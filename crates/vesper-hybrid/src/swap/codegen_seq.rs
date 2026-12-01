@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[path = "../../port/codegen_seq.rs"]
 mod codegen_seq_binding;
 
-use super::{Registry, Swap, env_off, lend_codegen_op, on, open};
+use super::{Registry, Swap, env_off, lend_codegen_op, on, pass};
 
 /// `seq` requests (`ChunkSeq`, `Slice`) the Vesper module emitted, and declined.
 static SEQ_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -25,7 +25,7 @@ fn vesper_seq(lent: &mut vesper::codegen_swap::Lent<'_, '_>) -> Result<bool, Str
 }
 
 /// The flip-gate rows of this file's swaps (`swaps::on`).
-pub(super) const SWAPS: &[Swap] = &[open("seq", "0 diffs; no flip-gate configuration")];
+pub(super) const SWAPS: &[Swap] = &[pass("seq", "codegen-seq", "#5082")];
 
 pub(super) fn register(r: &mut Registry) {
     if on("seq") && !env_off("VESPER_HYBRID_SEQ") {
