@@ -391,48 +391,87 @@ fn collect_items(
     notes: &mut Vec<Refusal>,
 ) -> Result<(), MigrateError> {
     for item in items {
-        match item {
+        let (is_pub_mod, has_path, is_cond, has_inline, flat_path, mod_name) = match &item {
             Item::Mod(m) if is_pub(&m.vis) => {
                 let name = m.ident.to_string();
-                if has_attr(&m.attrs, "path") {
-                    notes.push(Refusal::new(
-                        format!("mod {name}"),
-                        RefusalReason::UnsupportedItem,
-                        "`#[path]` modules are not followed",
-                    ));
-                    continue;
-                }
-                if conditional(&m.attrs) {
-                    notes.push(cfg_refusal(format!("mod {name}")));
-                    continue;
-                }
-                match m.content {
-                    Some((_, inner)) => {
-                        let mut sub = vec![];
-                        collect_items(
-                            inner,
-                            &child_dir.join(&name),
-                            &mut sub,
-                            queue,
-                            modules,
-                            resolve,
-                            notes,
-                        )?;
-                        modules.push(ModuleItems { items: sub });
-                    }
-                    None => {
-                        let flat = child_dir.join(format!("{name}.rs"));
-                        let nested = child_dir.join(&name).join("mod.rs");
-                        let file = if !resolve || flat.is_file() {
-                            flat
-                        } else {
-                            nested
-                        };
-                        queue.push((file, child_dir.join(&name), name));
-                    }
-                }
+                let flat = child_dir.join(format!("{name}.rs"));
+                (
+                    true,
+                    has_attr(&m.attrs, "path"),
+                    conditional(&m.attrs),
+                    m.content.is_some(),
+                    Some(flat),
+                    name,
+                )
             }
-            other => out.push(other),
+            _ => (false, false, false, false, None, String::new()),
+        };
+        let flat_is_file = flat_path.as_ref().is_some_and(|f| f.is_file());
+        #[cfg(feature = "vesper-port")]
+        let mod_action = crate::binding::migrate_rust_mod_action(
+            is_pub_mod,
+            has_path,
+            is_cond,
+            has_inline,
+            resolve,
+            flat_is_file,
+        );
+        #[cfg(not(feature = "vesper-port"))]
+        let mod_action = if !is_pub_mod {
+            0u8
+        } else if has_path {
+            1
+        } else if is_cond {
+            2
+        } else if has_inline {
+            3
+        } else if !resolve || flat_is_file {
+            4
+        } else {
+            5
+        };
+        match mod_action {
+            1 => {
+                notes.push(Refusal::new(
+                    format!("mod {mod_name}"),
+                    RefusalReason::UnsupportedItem,
+                    "`#[path]` modules are not followed",
+                ));
+            }
+            2 => {
+                notes.push(cfg_refusal(format!("mod {mod_name}")));
+            }
+            3 => {
+                let Item::Mod(m) = item else {
+                    unreachable!();
+                };
+                let Some((_, inner)) = m.content else {
+                    unreachable!();
+                };
+                let mut sub = vec![];
+                collect_items(
+                    inner,
+                    &child_dir.join(&mod_name),
+                    &mut sub,
+                    queue,
+                    modules,
+                    resolve,
+                    notes,
+                )?;
+                modules.push(ModuleItems { items: sub });
+            }
+            4 => {
+                queue.push((
+                    flat_path.expect("action 4 has flat path"),
+                    child_dir.join(&mod_name),
+                    mod_name,
+                ));
+            }
+            5 => {
+                let nested = child_dir.join(&mod_name).join("mod.rs");
+                queue.push((nested, child_dir.join(&mod_name), mod_name));
+            }
+            _ => out.push(item),
         }
     }
     Ok(())
