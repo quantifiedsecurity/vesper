@@ -1,0 +1,83 @@
+"""Report lexer-visible specification clauses in tracked project sources.
+
+An empty complete scan establishes that no explicit clauses were written.
+A candidate in a nonempty scan can still be an ordinary identifier. Proof
+outcomes and the number of generated obligations are measured separately.
+"""
+
+load("./bounded-stdio.axl", "bounded_run", "utf8")
+load("./lib/bazel_exec.axl", "executable")
+load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
+load("./lib/strict-json.axl", "decode_object")
+
+_STAGE2 = "//:stage2_compiler"
+_PACKAGE = "packages/vesper-verify-inventory"
+_SCANNED = "scanned"
+_SCAN_FAILURES = ["read-failed", "lex-failed"]
+_SCAN_TIMEOUT_SECONDS = 120
+_SCAN_OUTPUT_LIMIT = 4 * 1024 * 1024
+_SCAN_STDERR_LIMIT = 64 * 1024
+
+def _inventory(ctx, root, work, wasmtime, artifact, project):
+    paths = sorted([path for path in capture(ctx, "git", ["ls-files", "--deduplicate", "-z", "--", project], root).split("\x00") if path.endswith(".ves")])
+    if not paths:
+        fail("No tracked Vesper sources under " + project)
+    result = bounded_run(
+        ctx, root, work, wasmtime, ["run", "--dir", root + "::.", artifact] + paths,
+        timeout = _SCAN_TIMEOUT_SECONDS, stdout_limit = _SCAN_OUTPUT_LIMIT,
+        stderr_limit = _SCAN_STDERR_LIMIT, label = project,
+    )
+    if result.code:
+        ctx.std.io.stderr.write(utf8(result.stderr))
+        fail("Unable to run the Vesper specification inventory for " + project)
+    rows = utf8(result.stdout).splitlines()
+    if len(rows) != len(paths):
+        fail("Incomplete inventory row stream for " + project)
+    candidates = []
+    failures = []
+    for path, line in zip(paths, rows):
+        row = decode_object(line)
+        status = row.get("status")
+        spans = row.get("candidates")
+        if type(spans) != "list" or (status != _SCANNED and (status not in _SCAN_FAILURES or spans)):
+            fail("Invalid inventory result for " + path)
+        if status == _SCANNED:
+            candidates.extend([dict(span, path = path) for span in spans])
+        else:
+            failures.append({"path": path, "status": status})
+    return {
+        "source_tree": project,
+        "tracked_files": len(paths),
+        "complete": not failures,
+        "clause_candidates": candidates,
+        "scan_failures": failures,
+    }
+
+def _scan(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    argv = ctx.args.tool_args
+    if len(argv) > 1:
+        fail("usage: aspect ci inventory-native-contracts -- [STAGE2_WASM_OR_CWASM]")
+    compiler = root_path(ctx.std.env.current_dir(), argv[0]) if argv else executable(ctx, root, _STAGE2)
+    aspect = ctx.std.env.current_exe()
+    wasmtime = capture(ctx, aspect, ["bootstrap", "stage2", "--", "which"], root).strip()
+    work = scratch_dir(ctx, "vesper-contract-inventory-")
+    artifact = work + "/inventory.wasm"
+    run = ["bootstrap", "stage2", "--", "run"]
+    if compiler.endswith(".cwasm"):
+        run.append("--precompiled")
+    check(ctx, aspect, run + [compiler, _PACKAGE, artifact], root)
+    ctx.std.io.stdout.write(json.encode({
+        "schema": "vesper.native-verification-inventory/1",
+        "stdlib": _inventory(ctx, root, work, wasmtime, artifact, "packages/vesper-std"),
+        "compiler": _inventory(ctx, root, work, wasmtime, artifact, "packages/vesper-compiler"),
+    }) + "\n")
+    return 0
+
+inventory_native_contracts = task(
+    kind = "inventory-native-contracts",
+    group = ["ci"],
+    summary = "Inventory specification tokens in the standard library and compiler",
+    implementation = _scan,
+    args = {"tool_args": args.trailing_var_args(description = "Optional Stage 2 .wasm or .cwasm compiler path.")},
+)

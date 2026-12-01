@@ -1,0 +1,143 @@
+// Inventory the exact source tokens before proof-specific parsing and lowering.
+// Clause spellings are contextual, so a candidate can also be an identifier.
+use @vesper/front::diag::diags_new;
+use @vesper/front::lex::{
+    lex_spec_with_limits, max_diagnostics, max_source_bytes, max_tokens, token_end
+};
+use @vesper/front::util::{push_decimal, w32};
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::{arg_bytes, arg_count};
+use @vesper-std/fs::{IoError, read_nofollow_limit, write_stdout, write_stderr};
+
+const CLAUSES_REQUIRES: Str = "requires";
+const CLAUSES_ENSURES: Str = "ensures";
+const CLAUSES_TRY_ENSURES: Str = "try_ensures";
+const CLAUSES_INVARIANT: Str = "invariant";
+const CLAUSES_DECREASES: Str = "decreases";
+const SCANNED: Str = "scanned";
+const LEX_FAILED: Str = "lex-failed";
+const READ_FAILED: Str = "read-failed";
+
+fn contains_spelling(in text: Slice[u8], whole_token: bool) -> bool {
+    for word in [
+        CLAUSES_REQUIRES, CLAUSES_ENSURES, CLAUSES_TRY_ENSURES, CLAUSES_INVARIANT,
+        CLAUSES_DECREASES,
+    ] {
+        if whole_token {
+            if text.eq(in word.as_bytes()) {
+                return true;
+            }
+        } else if find(in text, in word.as_bytes()) != Option::None {
+            return true;
+        }
+    }
+    false
+}
+
+fn candidates(in source: Slice[u8], inout output: ChunkSeq[u8]) -> bool {
+    // Other lexer profiles admit additional syntax, such as sugar backticks.
+    // A file without any of these spellings needs no tokenization to rule out
+    // written occurrences, even when it uses a different lexer profile.
+    if !contains_spelling(in source, false) {
+        return true;
+    }
+    let mut diagnostics = diags_new();
+    let tokens = lex_spec_with_limits(
+        in source,
+        inout diagnostics,
+        max_source_bytes(),
+        max_tokens(),
+        max_diagnostics()
+    );
+    if tokens.rejected || tokens.limited || diagnostics.code.len() != 0 {
+        return false;
+    }
+    let mut first = true;
+    for i in 0..tokens.kind.len() {
+        let start = w32(in tokens.start, i);
+        let end = token_end(in tokens, i);
+        let text = source[start..end];
+        if contains_spelling(in text, true) {
+            if !first {
+                output.extend(in ",".as_bytes());
+            }
+            first = false;
+            output.extend(in "{\"kind\":\"".as_bytes());
+            output.extend(in text);
+            output.extend(in "\",\"start\":".as_bytes());
+            push_decimal(inout output, start);
+            output.extend(in ",\"end\":".as_bytes());
+            push_decimal(inout output, end);
+            output.extend(in "}".as_bytes());
+        }
+    }
+    true
+}
+
+fn append_file(in path: Slice[u8], inout row: ChunkSeq[u8]) -> Str eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let source = read_nofollow_limit(in path, wrapping_add(max_source_bytes(), 1));
+        if !source.id.regular {
+            READ_FAILED
+        } else if source.id.size > max_source_bytes() {
+            LEX_FAILED
+        } else if source.bytes.len() != source.id.size {
+            READ_FAILED
+        } else if candidates(in source.bytes.as_slice(), inout row) {
+            SCANNED
+        } else {
+            LEX_FAILED
+        }
+    } with {
+        return status => status,
+        raise(_, _) => READ_FAILED,
+    }
+}
+
+fn scan_args() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
+    if arg_count() <= 1 {
+        write_stderr(in "Provide at least one Vesper source file.\n".as_bytes());
+        return 1;
+    }
+    for i in 1..arg_count() {
+        let mut row = ChunkSeq::new[u8]();
+        row.extend(in "{\"candidates\":[".as_bytes());
+        let status = match arg_bytes(i) {
+            Option::Some(path) => append_file(in path.as_slice(), inout row),
+            Option::None => READ_FAILED,
+        };
+        row.extend(in "],\"status\":\"".as_bytes());
+        row.extend(in status.as_bytes());
+        row.extend(in "\"}\n".as_bytes());
+        write_stdout(in row.as_slice());
+    }
+    0
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+    handle Fail[IoError] in {
+        scan_args()
+    } with {
+        return status => status,
+        raise(_, _) => 1,
+    }
+}
+
+test {
+    fn test_candidates_are_real_tokens_with_byte_offsets() -> bool {
+        let input = "// requires\n\"ensures\" requires invariant r#decreases".as_bytes();
+        let mut output = ChunkSeq::new[u8]();
+        candidates(in input, inout output)
+            && output
+                .as_slice()
+                .eq(
+                    in "{\"kind\":\"requires\",\"start\":22,\"end\":30},{\"kind\":\"invariant\",\"start\":31,\"end\":40}"
+                        .as_bytes()
+                )
+    }
+
+    fn test_an_incomplete_lex_is_not_an_empty_scan() -> bool {
+        let mut output = ChunkSeq::new[u8]();
+        !candidates(in "ensures \"".as_bytes(), inout output) && output.len() == 0
+    }
+}
