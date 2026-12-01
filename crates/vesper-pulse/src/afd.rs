@@ -36,13 +36,6 @@ use windows_sys::Win32::System::Pipes::GetNamedPipeInfo;
 
 const IOCTL_AFD_POLL: u32 = 0x0001_2024;
 
-pub(crate) const AFD_POLL_RECEIVE: u32 = 0x0001;
-pub(crate) const AFD_POLL_SEND: u32 = 0x0004;
-pub(crate) const AFD_POLL_DISCONNECT: u32 = 0x0008;
-pub(crate) const AFD_POLL_ABORT: u32 = 0x0010;
-pub(crate) const AFD_POLL_LOCAL_CLOSE: u32 = 0x0020;
-pub(crate) const AFD_POLL_CONNECT_FAIL: u32 = 0x0100;
-
 /// `AFD_POLL_HANDLE_INFO`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -81,11 +74,7 @@ impl PollInfo {
 /// The events that make an operation worth attempting: its own readiness,
 /// or any condition under which it fails at once.
 pub(crate) fn interest(op: Operation) -> u32 {
-    let failure = AFD_POLL_ABORT | AFD_POLL_LOCAL_CLOSE | AFD_POLL_CONNECT_FAIL;
-    match op {
-        Operation::Read => AFD_POLL_RECEIVE | AFD_POLL_DISCONNECT | failure,
-        Operation::Write => AFD_POLL_SEND | failure,
-    }
+    crate::iocp_policy::iocp_afd_interest(op == Operation::Read) as u32
 }
 
 /// A socket behind `file`: `(socket, base provider handle)`. `None` for any

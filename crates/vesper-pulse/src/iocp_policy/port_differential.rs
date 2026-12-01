@@ -9,6 +9,8 @@ const ERROR_CODES: [u64; 6] = [0, 5, 38, 87, 109, 995];
 const BYTE_COUNTS: [u64; 4] = [0, 1, 4096, u32::MAX as u64];
 const OFFLOAD_COUNTS: [u64; 5] = [0, 1, 2, 16, 64];
 const IN_FLIGHT_COUNTS: [u64; 4] = [0, 1, 2, 64];
+const AFD_HANDLE_COUNTS: [u64; 3] = [0, 1, 2];
+const AFD_EVENT_MASKS: [u64; 6] = [0, 0x0001, 0x0004, 0x0020, 0x0021, 0x0118];
 
 const BENCH_ROUNDS: u64 = 1_000;
 const BENCH_EPOCHS: usize = 30;
@@ -87,6 +89,46 @@ fn port_matches_the_rust_iocp_policy() {
             }
         }
     }
+
+    for is_read in [false, true] {
+        assert_eq!(
+            port::iocp_afd_interest(is_read),
+            reference::iocp_afd_interest(is_read),
+            "iocp_afd_interest({is_read})"
+        );
+    }
+
+    for status_negative in [false, true] {
+        for status_cancelled in [false, true] {
+            for &num_handles in &AFD_HANDLE_COUNTS {
+                for &events in &AFD_EVENT_MASKS {
+                    assert_eq!(
+                        port::iocp_socket_poll_action(
+                            status_negative,
+                            status_cancelled,
+                            num_handles,
+                            events,
+                        ),
+                        reference::iocp_socket_poll_action(
+                            status_negative,
+                            status_cancelled,
+                            num_handles,
+                            events,
+                        ),
+                        "iocp_socket_poll_action({status_negative}, {status_cancelled}, {num_handles}, {events})"
+                    );
+                }
+            }
+        }
+    }
+
+    for cancelling in [false, true] {
+        assert_eq!(
+            port::iocp_socket_would_block_action(cancelling),
+            reference::iocp_socket_would_block_action(cancelling),
+            "iocp_socket_would_block_action({cancelling})"
+        );
+    }
 }
 
 struct Arm<F: FnMut() -> u64>(F);
@@ -118,6 +160,14 @@ fn rust_cycle() -> u64 {
             i & 8 != 0,
             i & 16 != 0,
         );
+        acc ^= reference::iocp_afd_interest(i & 1 == 0);
+        acc ^= reference::iocp_socket_poll_action(
+            i & 2 != 0,
+            i & 4 != 0,
+            i % 3,
+            AFD_EVENT_MASKS[(i % 6) as usize],
+        );
+        acc ^= reference::iocp_socket_would_block_action(i & 8 != 0);
     }
     acc
 }
@@ -137,6 +187,14 @@ fn port_cycle() -> u64 {
             i & 8 != 0,
             i & 16 != 0,
         );
+        acc ^= port::iocp_afd_interest(i & 1 == 0);
+        acc ^= port::iocp_socket_poll_action(
+            i & 2 != 0,
+            i & 4 != 0,
+            i % 3,
+            AFD_EVENT_MASKS[(i % 6) as usize],
+        );
+        acc ^= port::iocp_socket_would_block_action(i & 8 != 0);
     }
     acc
 }

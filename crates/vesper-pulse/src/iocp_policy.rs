@@ -12,6 +12,14 @@ pub(crate) const BIND_REBIND: u64 = 5;
 pub(crate) const BIND_ERR_CANNOT_REBIND: u64 = 6;
 pub(crate) const BIND_ASSUME_OWNED: u64 = 7;
 
+pub(crate) const SOCKET_POLL_STATUS_ERR: u64 = 0;
+pub(crate) const SOCKET_POLL_CANCELLED: u64 = 1;
+pub(crate) const SOCKET_POLL_LOCAL_CLOSE: u64 = 2;
+pub(crate) const SOCKET_POLL_TRANSFER: u64 = 3;
+
+pub(crate) const SOCKET_WOULD_BLOCK_CANCEL: u64 = 0;
+pub(crate) const SOCKET_WOULD_BLOCK_REARM: u64 = 1;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct IocpResult {
     pub is_ok: bool,
@@ -22,13 +30,17 @@ pub(crate) struct IocpResult {
 mod reference;
 #[cfg(not(vesper_port))]
 pub(crate) use reference::{
-    iocp_binding_step, iocp_can_offload, iocp_poll_timeout_ms, iocp_result,
+    iocp_afd_interest, iocp_binding_step, iocp_can_offload, iocp_poll_timeout_ms, iocp_result,
+    iocp_socket_poll_action, iocp_socket_would_block_action,
 };
 
 #[cfg(vesper_port)]
 mod port;
 #[cfg(vesper_port)]
-pub(crate) use port::{iocp_binding_step, iocp_can_offload, iocp_poll_timeout_ms, iocp_result};
+pub(crate) use port::{
+    iocp_afd_interest, iocp_binding_step, iocp_can_offload, iocp_poll_timeout_ms, iocp_result,
+    iocp_socket_poll_action, iocp_socket_would_block_action,
+};
 
 #[cfg(all(test, vesper_port))]
 mod port_differential;

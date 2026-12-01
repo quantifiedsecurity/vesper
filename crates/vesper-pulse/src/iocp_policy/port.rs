@@ -36,3 +36,20 @@ pub(crate) fn iocp_binding_step(
         can_rebind,
     )
 }
+
+pub(crate) fn iocp_afd_interest(is_read: bool) -> u64 {
+    ffi::iocp_afd_interest(is_read)
+}
+
+pub(crate) fn iocp_socket_poll_action(
+    status_negative: bool,
+    status_cancelled: bool,
+    number_of_handles: u64,
+    events: u64,
+) -> u64 {
+    ffi::iocp_socket_poll_action(status_negative, status_cancelled, number_of_handles, events)
+}
+
+pub(crate) fn iocp_socket_would_block_action(cancelling: bool) -> u64 {
+    ffi::iocp_socket_would_block_action(cancelling)
+}

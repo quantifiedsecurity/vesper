@@ -3,12 +3,21 @@
 use super::{
     BIND_ASSOCIATED, BIND_ASSUME_OWNED, BIND_ERR_ASSOCIATE, BIND_ERR_CANNOT_REBIND,
     BIND_ERR_FOREIGN_PORT, BIND_ERR_OTHER_IN_FLIGHT, BIND_KEEP, BIND_REBIND, IocpResult,
+    SOCKET_POLL_CANCELLED, SOCKET_POLL_LOCAL_CLOSE, SOCKET_POLL_STATUS_ERR, SOCKET_POLL_TRANSFER,
+    SOCKET_WOULD_BLOCK_CANCEL, SOCKET_WOULD_BLOCK_REARM,
 };
 
 const ERROR_HANDLE_EOF: u64 = 38;
 const ERROR_BROKEN_PIPE: u64 = 109;
 const INFINITE_TIMEOUT_MS: u64 = u32::MAX as u64;
 const CANCEL_RETRY_MS: u64 = 5;
+
+const AFD_POLL_RECEIVE: u64 = 0x0001;
+const AFD_POLL_SEND: u64 = 0x0004;
+const AFD_POLL_DISCONNECT: u64 = 0x0008;
+const AFD_POLL_ABORT: u64 = 0x0010;
+const AFD_POLL_LOCAL_CLOSE: u64 = 0x0020;
+const AFD_POLL_CONNECT_FAIL: u64 = 0x0100;
 
 pub(crate) fn iocp_result(is_read: bool, ok: bool, bytes: u64, code: u64) -> IocpResult {
     if ok {
@@ -73,4 +82,37 @@ pub(crate) fn iocp_binding_step(
         return BIND_ASSUME_OWNED;
     }
     BIND_ERR_CANNOT_REBIND
+}
+
+pub(crate) fn iocp_afd_interest(is_read: bool) -> u64 {
+    let failure = AFD_POLL_ABORT | AFD_POLL_LOCAL_CLOSE | AFD_POLL_CONNECT_FAIL;
+    if is_read {
+        return AFD_POLL_RECEIVE | AFD_POLL_DISCONNECT | failure;
+    }
+    AFD_POLL_SEND | failure
+}
+
+pub(crate) fn iocp_socket_poll_action(
+    status_negative: bool,
+    status_cancelled: bool,
+    number_of_handles: u64,
+    events: u64,
+) -> u64 {
+    if status_negative {
+        if status_cancelled {
+            return SOCKET_POLL_CANCELLED;
+        }
+        return SOCKET_POLL_STATUS_ERR;
+    }
+    if number_of_handles == 1 && (events & AFD_POLL_LOCAL_CLOSE) != 0 {
+        return SOCKET_POLL_LOCAL_CLOSE;
+    }
+    SOCKET_POLL_TRANSFER
+}
+
+pub(crate) fn iocp_socket_would_block_action(cancelling: bool) -> u64 {
+    if cancelling {
+        return SOCKET_WOULD_BLOCK_CANCEL;
+    }
+    SOCKET_WOULD_BLOCK_REARM
 }

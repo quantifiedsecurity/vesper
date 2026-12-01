@@ -712,29 +712,34 @@ impl<T> IocpDriver<T> {
         let cancelling = self.cancelling.contains(&id);
         let entry = self.entries.get_mut(&id).expect("caller checked");
         let status = entry.slot.ov.Internal as i32;
-        let outcome = if status < 0 {
-            Some(Err(afd::ntstatus_error(status)))
-        } else if entry.slot.poll.number_of_handles == 1
-            && entry.slot.poll.handles[0].events & afd::AFD_POLL_LOCAL_CLOSE != 0
-        {
-            Some(Err(io::Error::from_raw_os_error(
+        let outcome = match crate::iocp_policy::iocp_socket_poll_action(
+            status < 0,
+            false,
+            u64::from(entry.slot.poll.number_of_handles),
+            u64::from(entry.slot.poll.handles[0].events),
+        ) {
+            crate::iocp_policy::SOCKET_POLL_STATUS_ERR
+            | crate::iocp_policy::SOCKET_POLL_CANCELLED => Some(Err(afd::ntstatus_error(status))),
+            crate::iocp_policy::SOCKET_POLL_LOCAL_CLOSE => Some(Err(io::Error::from_raw_os_error(
                 ERROR_INVALID_HANDLE as i32,
-            )))
-        } else {
-            if entry.nonblocking.is_some() {
-                // Another handle of this socket may have restored blocking
-                // mode; a failed call leaves the transfer to report it.
-                let _ = afd::set_mode(socket, true);
-            }
-            match afd::transfer(socket, entry.request.operation, &mut entry.request.buffer) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    if cancelling {
-                        Some(Err(cancelled_error()))
-                    } else {
-                        None
-                    }
+            ))),
+            _ => {
+                if entry.nonblocking.is_some() {
+                    // Another handle of this socket may have restored blocking
+                    // mode; a failed call leaves the transfer to report it.
+                    let _ = afd::set_mode(socket, true);
                 }
-                done => Some(done),
+                match afd::transfer(socket, entry.request.operation, &mut entry.request.buffer) {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        match crate::iocp_policy::iocp_socket_would_block_action(cancelling) {
+                            crate::iocp_policy::SOCKET_WOULD_BLOCK_CANCEL => {
+                                Some(Err(cancelled_error()))
+                            }
+                            _ => None,
+                        }
+                    }
+                    done => Some(done),
+                }
             }
         };
         let Some(result) = outcome else {

@@ -24,10 +24,21 @@ const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
 
 unsafe extern "C" {
+    fn vesper_pulse_iocp_policy_iocp_afd_interest(is_read: i64) -> i64;
     fn vesper_pulse_iocp_policy_iocp_binding_step(known_found: i64, known_same_port: i64, known_in_flight: i64, create_ok: i64, create_err_invalid_param: i64, can_rebind: i64) -> i64;
     fn vesper_pulse_iocp_policy_iocp_can_offload(any_idle: i64, offloaders_len: i64, offload_limit: i64) -> i64;
     fn vesper_pulse_iocp_policy_iocp_poll_timeout_ms(wait: i64, retrying: i64) -> i64;
     fn vesper_pulse_iocp_policy_iocp_result(result: *mut u64, is_read: i64, ok: i64, bytes: i64, code: i64) -> i64;
+    fn vesper_pulse_iocp_policy_iocp_socket_poll_action(status_negative: i64, status_cancelled: i64, number_of_handles: i64, events: i64) -> i64;
+    fn vesper_pulse_iocp_policy_iocp_socket_would_block_action(cancelling: i64) -> i64;
+}
+
+/// Calls `iocp_afd_interest` of the Vesper library `pulse_iocp_policy` (`vesper_pulse_iocp_policy_iocp_afd_interest`).
+pub fn iocp_afd_interest(is_read: bool) -> u64 {
+    // SAFETY: `vesper_pulse_iocp_policy_iocp_afd_interest` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires.
+    let raw = unsafe { vesper_pulse_iocp_policy_iocp_afd_interest(is_read as i64) };
+    raw as u64
 }
 
 /// Calls `iocp_binding_step` of the Vesper library `pulse_iocp_policy` (`vesper_pulse_iocp_policy_iocp_binding_step`).
@@ -61,4 +72,20 @@ pub fn iocp_result(is_read: bool, ok: bool, bytes: u64, code: u64) -> IocpResult
     // pointer is a live, writable buffer of the size the ABI requires.
     unsafe { vesper_pulse_iocp_policy_iocp_result(result.as_mut_ptr(), is_read as i64, ok as i64, bytes as i64, code as i64) };
     <IocpResult as Abi>::get(&result)
+}
+
+/// Calls `iocp_socket_poll_action` of the Vesper library `pulse_iocp_policy` (`vesper_pulse_iocp_policy_iocp_socket_poll_action`).
+pub fn iocp_socket_poll_action(status_negative: bool, status_cancelled: bool, number_of_handles: u64, events: u64) -> u64 {
+    // SAFETY: `vesper_pulse_iocp_policy_iocp_socket_poll_action` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires.
+    let raw = unsafe { vesper_pulse_iocp_policy_iocp_socket_poll_action(status_negative as i64, status_cancelled as i64, number_of_handles as i64, events as i64) };
+    raw as u64
+}
+
+/// Calls `iocp_socket_would_block_action` of the Vesper library `pulse_iocp_policy` (`vesper_pulse_iocp_policy_iocp_socket_would_block_action`).
+pub fn iocp_socket_would_block_action(cancelling: bool) -> u64 {
+    // SAFETY: `vesper_pulse_iocp_policy_iocp_socket_would_block_action` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires.
+    let raw = unsafe { vesper_pulse_iocp_policy_iocp_socket_would_block_action(cancelling as i64) };
+    raw as u64
 }
