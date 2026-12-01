@@ -758,11 +758,22 @@ impl Analyzer {
                 let mut args = vec![];
                 if let PathArguments::AngleBracketed(a) = &seg.arguments {
                     for g in &a.args {
-                        match g {
-                            GenericArgument::Type(t) => {
-                                args.push(self.rty(t, self_ty, depth + 1)?)
-                            }
-                            GenericArgument::Lifetime(_) => {
+                        let (arg_kind, ty_arg) = match g {
+                            GenericArgument::Type(t) => (0u8, Some(t)),
+                            GenericArgument::Lifetime(_) => (1u8, None),
+                            _ => (2u8, None),
+                        };
+                        #[cfg(feature = "vesper-port")]
+                        let arg_status = crate::binding::migrate_rust_generic_arg_kind(arg_kind);
+                        #[cfg(not(feature = "vesper-port"))]
+                        let arg_status = arg_kind;
+                        match arg_status {
+                            0 => args.push(self.rty(
+                                ty_arg.expect("status 0 requires GenericArgument::Type"),
+                                self_ty,
+                                depth + 1,
+                            )?),
+                            1 => {
                                 return Err((
                                     RefusalReason::BorrowingType,
                                     format!("`{name}` carries a lifetime, so it stores borrows"),
