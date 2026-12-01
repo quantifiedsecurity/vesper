@@ -64,6 +64,12 @@ const TEMPORAL_WIDTH: u64 = size_of::<i64>() as u64;
 const MAX_FIXED_SIZE_BINARY_WIDTH: i32 = 64;
 /// Child values a nested node may hold per batch row.
 const MAX_VALUES_PER_ROW: u64 = 1024;
+const IPC_PREFIX_OK: u64 = 0;
+const IPC_PREFIX_TRUNCATED: u64 = 1;
+const IPC_PREFIX_EOS: u64 = 2;
+const BUF_OK: u64 = 0;
+const BUF_OUT_OF_BOUNDS: u64 = 1;
+const BUF_MISALIGNED: u64 = 2;
 /// Bits of a validity bitmap byte, and of an integer type's byte.
 const BITS_PER_BYTE: u64 = u8::BITS as u64;
 
@@ -275,18 +281,15 @@ fn check_batch(
         first_buffer += owned.len();
     }
     for buffer in buffers {
-        let end = u64::try_from(buffer.offset())
-            .ok()
-            .zip(u64::try_from(buffer.length()).ok())
-            .and_then(|(o, l)| o.checked_add(l))
-            .ok_or(bad("invalid buffer descriptor"))?;
-        if end > body_len as u64 {
-            return Err(bad("buffer outside the message body"));
-        }
-        // The IPC format pads buffers to 8 bytes; arrow-data panics on
-        // misaligned offsets buffers instead of returning an error.
-        if buffer.offset() % IPC_ALIGNMENT as i64 != 0 {
-            return Err(bad("misaligned buffer"));
+        let offset =
+            u64::try_from(buffer.offset()).map_err(|_| bad("invalid buffer descriptor"))?;
+        let length =
+            u64::try_from(buffer.length()).map_err(|_| bad("invalid buffer descriptor"))?;
+        match crate::binding::otap_ipc_check_buffer_desc(offset, length, body_len as u64) {
+            BUF_OK => {}
+            BUF_OUT_OF_BOUNDS => return Err(bad("buffer outside the message body")),
+            BUF_MISALIGNED => return Err(bad("misaligned buffer")),
+            _ => unreachable!("unexpected buffer check code"),
         }
     }
     Ok(())
@@ -439,21 +442,15 @@ impl IpcReader {
         let mut batches = Vec::new();
         let mut budget = max_decompressed;
         while !bytes.is_empty() {
-            if bytes.len() < MESSAGE_PREFIX_BYTES || bytes[..CONTINUATION.len()] != CONTINUATION {
-                return Err(DecodeError::TruncatedMessage);
+            let mut len_u64 = 0u64;
+            match crate::binding::otap_ipc_message_prefix(bytes, &mut len_u64) {
+                IPC_PREFIX_OK => {}
+                IPC_PREFIX_TRUNCATED => return Err(DecodeError::TruncatedMessage),
+                IPC_PREFIX_EOS => return Err(bad("end-of-stream marker inside a payload")),
+                _ => unreachable!("unexpected ipc prefix code"),
             }
-            let len = u32::from_le_bytes(
-                bytes[CONTINUATION.len()..MESSAGE_PREFIX_BYTES]
-                    .try_into()
-                    .expect("4 bytes"),
-            ) as usize;
-            if len == 0 {
-                return Err(bad("end-of-stream marker inside a payload"));
-            }
+            let len = len_u64 as usize;
             let rest = &bytes[MESSAGE_PREFIX_BYTES..];
-            if rest.len() < len {
-                return Err(DecodeError::TruncatedMessage);
-            }
             let message =
                 root_as_message(&rest[..len]).map_err(|_| bad("invalid message flatbuffer"))?;
             let body_len =

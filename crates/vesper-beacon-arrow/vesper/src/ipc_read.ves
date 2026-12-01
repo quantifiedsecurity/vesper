@@ -1,0 +1,72 @@
+// Arrow IPC message prefix parsing and buffer descriptor validation for
+// `vesper-beacon-arrow`.
+
+const MESSAGE_PREFIX_BYTES: u64 = 8;
+const CONTINUATION_LEN: u64 = 4;
+const CONTINUATION_BYTE: u8 = 0xff;
+
+const IPC_PREFIX_OK: u64 = 0;
+const IPC_PREFIX_TRUNCATED: u64 = 1;
+const IPC_PREFIX_EOS: u64 = 2;
+
+const IDX_LEN_0: u64 = 4;
+const IDX_LEN_1: u64 = 5;
+const IDX_LEN_2: u64 = 6;
+const IDX_LEN_3: u64 = 7;
+const SHIFT_8: u64 = 8;
+const SHIFT_16: u64 = 16;
+const SHIFT_24: u64 = 24;
+
+const BUF_OK: u64 = 0;
+const BUF_OUT_OF_BOUNDS: u64 = 1;
+const BUF_MISALIGNED: u64 = 2;
+const IPC_ALIGN_MASK: u64 = 7;
+
+fn byte_at(in bytes: Slice[u8], idx: u64) -> u8 {
+    match bytes.try_get(idx) {
+        Some(b) => b,
+        None => 0
+    }
+}
+
+// Parses and validates the 8-byte Arrow IPC message prefix (continuation
+// marker + little-endian metadata length) and verifies that `bytes` holds
+// at least `8 + meta_len` bytes.
+// Returns `0` (`IPC_PREFIX_OK`), `1` (`IPC_PREFIX_TRUNCATED`), or `2`
+// (`IPC_PREFIX_EOS`).
+pub fn parse_ipc_message_prefix(in bytes: Slice[u8], inout meta_len: u64) -> u64 {
+    if bytes.len() < MESSAGE_PREFIX_BYTES {
+        return IPC_PREFIX_TRUNCATED;
+    }
+    for i in 0..CONTINUATION_LEN {
+        if byte_at(in bytes, i) != CONTINUATION_BYTE {
+            return IPC_PREFIX_TRUNCATED;
+        }
+    }
+    let b0: u64 = widen_u64(byte_at(in bytes, IDX_LEN_0));
+    let b1: u64 = widen_u64(byte_at(in bytes, IDX_LEN_1));
+    let b2: u64 = widen_u64(byte_at(in bytes, IDX_LEN_2));
+    let b3: u64 = widen_u64(byte_at(in bytes, IDX_LEN_3));
+    let len: u64 = b0 | (b1 << SHIFT_8) | (b2 << SHIFT_16) | (b3 << SHIFT_24);
+    meta_len = len;
+    if len == 0 {
+        return IPC_PREFIX_EOS;
+    }
+    if wrapping_sub(bytes.len(), MESSAGE_PREFIX_BYTES) < len {
+        return IPC_PREFIX_TRUNCATED;
+    }
+    IPC_PREFIX_OK
+}
+
+// Checks buffer bounds (`offset + length <= body_len` without overflow) and
+// 8-byte alignment. Returns `0` (`BUF_OK`), `1` (`BUF_OUT_OF_BOUNDS`), or
+// `2` (`BUF_MISALIGNED`).
+pub fn check_buffer_desc(offset: u64, length: u64, body_len: u64) -> u64 {
+    if offset > body_len || length > wrapping_sub(body_len, offset) {
+        return BUF_OUT_OF_BOUNDS;
+    }
+    if (offset & IPC_ALIGN_MASK) != 0 {
+        return BUF_MISALIGNED;
+    }
+    BUF_OK
+}
