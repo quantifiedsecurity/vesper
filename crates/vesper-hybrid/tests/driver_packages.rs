@@ -488,3 +488,63 @@ fn absolute_dependency_paths_match_the_default_compiler() {
     let _ = std::fs::remove_dir_all(&base);
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
+
+/// A `.ves` file or a directory whose name is not UTF-8: the loader shows it
+/// with `to_string_lossy`, and `vesper check` must print what the default
+/// compiler prints with the graph read in Vesper (none handed back).
+#[cfg(unix)]
+#[test]
+fn non_utf8_names_match_the_default_compiler() {
+    use std::os::unix::ffi::OsStrExt;
+    const INVALID_BYTE: u8 = 0xff;
+    let default = default_compiler();
+    let hybrid = hybrid();
+    let base = std::env::temp_dir().join(format!("vesper-non-utf8-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let mut mismatches = vec![];
+    for (name, bad_dir) in [("file", false), ("directory", true)] {
+        let package = base.join(name);
+        let src = package.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            package.join("Loom.toml"),
+            "[package]\nname = \"@bad/names\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        )
+        .unwrap();
+        std::fs::write(src.join("lib.ves"), LIB_SOURCE).unwrap();
+        let mut bad = b"bad".to_vec();
+        bad.push(INVALID_BYTE);
+        let bad = std::ffi::OsStr::from_bytes(&bad).to_owned();
+        if bad_dir {
+            let dir = src.join(&bad);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("inner.ves"), LIB_SOURCE).unwrap();
+        } else {
+            let mut file = bad.clone();
+            file.push(".ves");
+            std::fs::write(src.join(file), LIB_SOURCE).unwrap();
+        }
+        let argv = ["check", name];
+        let d = run(&default, &base, &argv, None);
+        let h = run(&hybrid, &base, &argv, Some("time"));
+        let (report, stderr) = split_report(&h.stderr);
+        if d.status.code() != h.status.code() || d.stdout != h.stdout || d.stderr != stderr {
+            mismatches.push(format!(
+                "{name}: default {:?} {:?}, hybrid {:?} {:?}",
+                d.status.code(),
+                String::from_utf8_lossy(&d.stderr),
+                h.status.code(),
+                String::from_utf8_lossy(&stderr)
+            ));
+        }
+        let (_, back) = read(&report);
+        if !report.contains("vesper-hybrid: load read ") || back != 0 {
+            mismatches.push(format!("{name}: the graph was handed back to Rust"));
+        }
+        if let Some(n) = differ(&report).filter(|n| *n != 0) {
+            mismatches.push(format!("{name}: the Vesper assembly differs ({n})"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}

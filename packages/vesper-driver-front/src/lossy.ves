@@ -1,0 +1,125 @@
+// `String::from_utf8_lossy` for a directory entry's name: the loader shows
+// a file's path below its root with `to_string_lossy`, so a name that is not
+// UTF-8 is shown with each maximal invalid subpart replaced by U+FFFD.
+
+// U+FFFD REPLACEMENT CHARACTER in UTF-8.
+const REPLACEMENT_FIRST: u8 = 239;
+const REPLACEMENT_SECOND: u8 = 191;
+const REPLACEMENT_THIRD: u8 = 189;
+// The first byte below this one is ASCII.
+const FIRST_NON_ASCII: u8 = 128;
+// Continuation bytes are 0x80..=0xBF.
+const CONTINUATION_LOW: u8 = 128;
+const CONTINUATION_HIGH: u8 = 191;
+// Lead bytes: two-byte 0xC2..=0xDF, three-byte 0xE0..=0xEF, four-byte
+// 0xF0..=0xF4, and the leads whose second byte has a narrower range.
+const TWO_BYTE_FIRST: u8 = 194;
+const TWO_BYTE_LAST: u8 = 223;
+const OVERLONG_THREE: u8 = 224;
+const THREE_BYTE_BEFORE_SURROGATE_LAST: u8 = 236;
+const SURROGATE_LEAD: u8 = 237;
+const THREE_BYTE_AFTER_SURROGATE_FIRST: u8 = 238;
+const THREE_BYTE_LAST: u8 = 239;
+const OVERLONG_FOUR: u8 = 240;
+const FOUR_BYTE_MIDDLE_FIRST: u8 = 241;
+const FOUR_BYTE_MIDDLE_LAST: u8 = 243;
+const OUT_OF_RANGE_FOUR: u8 = 244;
+// The narrowed second-byte bounds of those leads.
+const OVERLONG_THREE_SECOND_LOW: u8 = 160;
+const SURROGATE_SECOND_HIGH: u8 = 159;
+const OVERLONG_FOUR_SECOND_LOW: u8 = 144;
+const OUT_OF_RANGE_FOUR_SECOND_HIGH: u8 = 143;
+const TWO_BYTES: u64 = 2;
+const THREE_BYTES: u64 = 3;
+const FOUR_BYTES: u64 = 4;
+
+fn at(in bytes: Slice[u8], i: u64) -> u8 {
+    match bytes.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => 0,
+    }
+}
+
+fn in_range(in bytes: Slice[u8], i: u64, low: u8, high: u8) -> bool {
+    i < bytes.len() && at(in bytes, i) >= low && at(in bytes, i) <= high
+}
+
+fn put_replacement(inout r#out: ChunkSeq[u8]) {
+    r#out.push(REPLACEMENT_FIRST);
+    r#out.push(REPLACEMENT_SECOND);
+    r#out.push(REPLACEMENT_THIRD);
+}
+
+// `String::from_utf8_lossy(bytes)`: each maximal invalid subpart becomes
+// U+FFFD.
+pub fn lossy(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::with_capacity[u8](bytes.len());
+    let mut i: u64 = 0;
+    loop {
+        if i >= bytes.len() {
+            break;
+        }
+        let c = at(in bytes, i);
+        if c < FIRST_NON_ASCII {
+            r#out.push(c);
+            i = wrapping_add(i, 1);
+            continue;
+        }
+        // The sequence length and the range of the second byte.
+        let mut seq_len: u64 = 0;
+        let mut low: u8 = CONTINUATION_LOW;
+        let mut high: u8 = CONTINUATION_HIGH;
+        if c >= TWO_BYTE_FIRST && c <= TWO_BYTE_LAST {
+            seq_len = TWO_BYTES;
+        } else if c == OVERLONG_THREE {
+            seq_len = THREE_BYTES;
+            low = OVERLONG_THREE_SECOND_LOW;
+        } else if c > OVERLONG_THREE && c <= THREE_BYTE_BEFORE_SURROGATE_LAST {
+            seq_len = THREE_BYTES;
+        } else if c == SURROGATE_LEAD {
+            seq_len = THREE_BYTES;
+            high = SURROGATE_SECOND_HIGH;
+        } else if c == THREE_BYTE_AFTER_SURROGATE_FIRST || c == THREE_BYTE_LAST {
+            seq_len = THREE_BYTES;
+        } else if c == OVERLONG_FOUR {
+            seq_len = FOUR_BYTES;
+            low = OVERLONG_FOUR_SECOND_LOW;
+        } else if c >= FOUR_BYTE_MIDDLE_FIRST && c <= FOUR_BYTE_MIDDLE_LAST {
+            seq_len = FOUR_BYTES;
+        } else if c == OUT_OF_RANGE_FOUR {
+            seq_len = FOUR_BYTES;
+            high = OUT_OF_RANGE_FOUR_SECOND_HIGH;
+        }
+        if seq_len == 0 {
+            put_replacement(inout r#out);
+            i = wrapping_add(i, 1);
+            continue;
+        }
+        let mut valid_len: u64 = 1;
+        if in_range(in bytes, wrapping_add(i, 1), low, high) {
+            valid_len = TWO_BYTES;
+            loop {
+                if valid_len >= seq_len
+                    || !in_range(
+                        in bytes,
+                        wrapping_add(i, valid_len),
+                        CONTINUATION_LOW,
+                        CONTINUATION_HIGH
+                    )
+                {
+                    break;
+                }
+                valid_len = wrapping_add(valid_len, 1);
+            }
+        }
+        if valid_len == seq_len {
+            for k in 0..seq_len {
+                r#out.push(at(in bytes, wrapping_add(i, k)));
+            }
+        } else {
+            put_replacement(inout r#out);
+        }
+        i = wrapping_add(i, valid_len);
+    }
+    r#out
+}
