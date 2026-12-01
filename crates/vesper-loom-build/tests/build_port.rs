@@ -1,6 +1,7 @@
 //! Differential and ABBA flip-gate tests for `@vesper/loom-build`
 //! (Rust-exit SH6 lane 16, L7 slice 1): the Rust reference below is the
 //! request validation as it was before the port.
+#[rustfmt::skip]
 #[path = "../port/binding.rs"]
 #[allow(dead_code)]
 mod binding;
@@ -160,6 +161,50 @@ fn build_port_matches_rust_reference() {
             "limits {limits:?}"
         );
     }
+    // Header / component preamble differential checks.
+    assert_eq!(
+        binding::build_request_header_check(true, true, true, true, &COMPONENT_PREAMBLE),
+        0
+    );
+    assert_eq!(
+        binding::build_request_header_check(false, true, true, true, &COMPONENT_PREAMBLE),
+        1
+    );
+    assert_eq!(
+        binding::build_request_header_check(true, false, true, true, &COMPONENT_PREAMBLE),
+        2
+    );
+    assert_eq!(
+        binding::build_request_header_check(true, true, false, true, &COMPONENT_PREAMBLE),
+        3
+    );
+    assert_eq!(
+        binding::build_request_header_check(true, true, true, false, &COMPONENT_PREAMBLE),
+        4
+    );
+    assert_eq!(
+        binding::build_request_header_check(true, true, true, true, b"\0asm\x01\0\0\0"),
+        5
+    );
+    // ExecutionIdentity completeness mask differential checks.
+    for mask in 0u64..64 {
+        let field = |bit: u64| if (mask >> bit) & 1 != 0 { "" } else { "abcd" };
+        assert_eq!(
+            binding::build_identity_missing_mask(
+                field(0),
+                field(1),
+                field(2),
+                field(3),
+                field(4),
+                field(5),
+            ),
+            mask
+        );
+    }
+    assert_eq!(
+        binding::build_identity_missing_mask("unknown", "a", "b", "unknown", "c", "d"),
+        0b001001
+    );
 }
 
 #[test]

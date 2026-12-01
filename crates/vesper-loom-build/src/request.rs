@@ -7,8 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use vesper_loom_sandbox::transport::PROTOCOL_VERSION;
 use vesper_loom_sandbox::{
-    ArtifactKind, Determinism, Invocation, OUTPUT_GUEST_PATH, ResourceLimits, StepKind,
-    TransportLimits, classify,
+    Determinism, Invocation, OUTPUT_GUEST_PATH, ResourceLimits, StepKind, TransportLimits, classify,
 };
 
 use crate::binding;
@@ -58,6 +57,13 @@ pub struct BuildRequest {
     pub limits: ResourceLimits,
     pub network: NetworkPolicy,
 }
+
+/// Status codes returned by `binding::build_request_header_check`.
+const HEADER_BAD_VERSION: u64 = 1;
+const HEADER_BAD_PROTOCOL: u64 = 2;
+const HEADER_BAD_STEP: u64 = 3;
+const HEADER_BAD_NETWORK: u64 = 4;
+const HEADER_NOT_COMPONENT: u64 = 5;
 
 impl BuildRequest {
     /// A `BuildScript` request with default limits and determinism.
@@ -109,29 +115,36 @@ impl BuildRequest {
     /// Checks everything that can be checked without touching input
     /// contents. Called by the runner before any snapshot or execution.
     pub fn validate(&self) -> Result<(), RequestError> {
-        if self.version != BUILD_REQUEST_VERSION {
-            return Err(RequestError::UnsupportedVersion {
-                found: self.version,
-                supported: BUILD_REQUEST_VERSION,
-            });
-        }
-        if self.invocation.protocol_version != PROTOCOL_VERSION {
-            return Err(RequestError::UnsupportedProtocol {
-                found: self.invocation.protocol_version,
-                supported: PROTOCOL_VERSION,
-            });
-        }
-        if self.invocation.step != StepKind::BuildScript {
-            return Err(RequestError::UnsupportedStep(self.invocation.step));
-        }
-        if self.network != NetworkPolicy::Denied {
-            return Err(RequestError::IncompatiblePolicy(
-                "network access cannot be granted: the sandbox has no network mode".into(),
-            ));
-        }
-        match classify(&self.component) {
-            ArtifactKind::Component => {}
-            detected => return Err(RequestError::NotAComponent(detected)),
+        match binding::build_request_header_check(
+            self.version == BUILD_REQUEST_VERSION,
+            self.invocation.protocol_version == PROTOCOL_VERSION,
+            self.invocation.step == StepKind::BuildScript,
+            self.network == NetworkPolicy::Denied,
+            &self.component,
+        ) {
+            0 => {}
+            HEADER_BAD_VERSION => {
+                return Err(RequestError::UnsupportedVersion {
+                    found: self.version,
+                    supported: BUILD_REQUEST_VERSION,
+                });
+            }
+            HEADER_BAD_PROTOCOL => {
+                return Err(RequestError::UnsupportedProtocol {
+                    found: self.invocation.protocol_version,
+                    supported: PROTOCOL_VERSION,
+                });
+            }
+            HEADER_BAD_STEP => return Err(RequestError::UnsupportedStep(self.invocation.step)),
+            HEADER_BAD_NETWORK => {
+                return Err(RequestError::IncompatiblePolicy(
+                    "network access cannot be granted: the sandbox has no network mode".into(),
+                ));
+            }
+            HEADER_NOT_COMPONENT => {
+                return Err(RequestError::NotAComponent(classify(&self.component)));
+            }
+            _ => return Err(RequestError::NotAComponent(classify(&self.component))),
         }
         label("entry", &self.invocation.entry, false)?;
         for arg in &self.invocation.args {

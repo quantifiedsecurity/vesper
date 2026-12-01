@@ -3,7 +3,18 @@
 use serde::{Deserialize, Serialize};
 use vesper_loom_sandbox::transport::{PROTOCOL_VERSION, WIT_PACKAGE, WIT_SOURCE};
 
+use crate::binding;
+
 const UNKNOWN: &str = "unknown";
+
+const IDENTITY_FIELDS: [&str; 6] = [
+    "builder_source",
+    "sandbox_source",
+    "cas_source",
+    "engine_dependencies",
+    "rustc",
+    "host_target",
+];
 
 /// Everything about the executing implementation that can change what a
 /// build step produces, independent of the request.
@@ -58,24 +69,30 @@ impl ExecutionIdentity {
         }
     }
 
+    fn missing_mask(&self) -> u64 {
+        binding::build_identity_missing_mask(
+            self.builder_source.as_deref().unwrap_or(""),
+            self.sandbox_source.as_deref().unwrap_or(""),
+            self.cas_source.as_deref().unwrap_or(""),
+            self.engine_dependencies.as_deref().unwrap_or(""),
+            self.rustc.as_deref().unwrap_or(""),
+            self.host_target.as_deref().unwrap_or(""),
+        )
+    }
+
     /// Names of the fields that could not be determined.
     pub fn missing(&self) -> Vec<&'static str> {
-        [
-            ("builder_source", &self.builder_source),
-            ("sandbox_source", &self.sandbox_source),
-            ("cas_source", &self.cas_source),
-            ("engine_dependencies", &self.engine_dependencies),
-            ("rustc", &self.rustc),
-            ("host_target", &self.host_target),
-        ]
-        .into_iter()
-        .filter(|(_, v)| v.as_deref().is_none_or(str::is_empty))
-        .map(|(n, _)| n)
-        .collect()
+        let mask = self.missing_mask();
+        IDENTITY_FIELDS
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| (mask >> i) & 1 != 0)
+            .map(|(_, name)| *name)
+            .collect()
     }
 
     pub fn is_complete(&self) -> bool {
-        self.missing().is_empty()
+        self.missing_mask() == 0
     }
 
     /// `(option key, value)` pairs bound into the derivation key.
