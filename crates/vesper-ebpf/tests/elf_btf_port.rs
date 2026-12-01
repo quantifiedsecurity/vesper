@@ -1283,3 +1283,45 @@ fn core_access_string_abba() {
         ratios[EPOCHS - 1]
     );
 }
+
+#[test]
+fn core_kind_flags_matches_reference() {
+    use vesper_ebpf::core::CoreKind;
+    for code in 0..=12u32 {
+        let kind = CoreKind::from_code(code).unwrap();
+        assert_eq!(kind.kind_flags(), kind.kind_flags_reference());
+    }
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn core_kind_flags_abba() {
+    use vesper_ebpf::core::CoreKind;
+    const ITERS: usize = 5000;
+    const EPOCHS: usize = 15;
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        std::hint::black_box(std::hint::black_box(CoreKind::TypeIdTarget).kind_flags());
+    };
+    let rust = || {
+        std::hint::black_box(std::hint::black_box(CoreKind::TypeIdTarget).kind_flags_reference());
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "core::kind_flags port/rust median {:.3}x [{:.3}, {:.3}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}

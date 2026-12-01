@@ -1173,6 +1173,7 @@ unsafe extern "C" {
     fn vesper_ebpf_core_essential_name_len(n: *mut u64) -> i64;
     fn vesper_ebpf_core_field_value(kind: i64, bits: i64, width: i64, size: i64, signed: i64, dst: *mut u64) -> i64;
     fn vesper_ebpf_core_kind_compatible(local_tag: i64, local_union: i64, target_kind: i64) -> i64;
+    fn vesper_ebpf_core_kind_flags(code: i64) -> i64;
     fn vesper_ebpf_core_local_value(kind: i64, lt: *mut u64, access: *mut u64, local_id: i64) -> i64;
     fn vesper_ebpf_core_names_match(local: *mut u64, target: *mut u64) -> i64;
     fn vesper_ebpf_core_patch(present: i64, code: i64, imm: i64, off: i64, has_next: i64, next_imm: i64, expected: i64, value: i64) -> i64;
@@ -1482,6 +1483,15 @@ pub fn core_kind_compatible(local_tag: u64, local_union: bool, target_kind: u64)
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_ebpf_core_kind_compatible(local_tag as i64, local_union as i64, target_kind as i64) };
     raw != 0
+}
+
+/// Calls `core_kind_flags` of the Vesper library `ebpf` (`vesper_ebpf_core_kind_flags`).
+pub fn core_kind_flags(code: u64) -> u64 {
+    // SAFETY: `vesper_ebpf_core_kind_flags` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ebpf_core_kind_flags(code as i64) };
+    raw as u64
 }
 
 /// Calls `core_local_value` of the Vesper library `ebpf` (`vesper_ebpf_core_local_value`).

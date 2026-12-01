@@ -261,8 +261,26 @@ impl CoreKind {
         Self::ALL.into_iter().find(|k| k.code() == c)
     }
 
-    fn is_field(self) -> bool {
-        matches!(
+    #[doc(hidden)]
+    pub fn kind_flags(self) -> u64 {
+        #[cfg(vesper_port)]
+        {
+            crate::port_binding::core_kind_flags(u64::from(self.code()))
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.kind_flags_reference()
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn kind_flags_reference(self) -> u64 {
+        const FLAG_FIELD: u64 = 1;
+        const FLAG_TYPE: u64 = 2;
+        const FLAG_NEEDS_LOCAL_ID: u64 = 4;
+        const FLAG_EXISTS: u64 = 8;
+        let mut f = 0;
+        if matches!(
             self,
             CoreKind::FieldByteOffset
                 | CoreKind::FieldByteSize
@@ -270,33 +288,53 @@ impl CoreKind {
                 | CoreKind::FieldSigned
                 | CoreKind::FieldLshiftU64
                 | CoreKind::FieldRshiftU64
-        )
-    }
-
-    fn is_type(self) -> bool {
-        matches!(
+        ) {
+            f |= FLAG_FIELD;
+        }
+        if matches!(
             self,
             CoreKind::TypeIdLocal
                 | CoreKind::TypeIdTarget
                 | CoreKind::TypeExists
                 | CoreKind::TypeSize
                 | CoreKind::TypeMatches
-        )
-    }
-
-    /// The kinds whose value is the program's own type id.
-    pub fn needs_local_id(self) -> bool {
-        matches!(self, CoreKind::TypeIdLocal | CoreKind::TypeIdTarget)
-    }
-
-    fn is_exists(self) -> bool {
-        matches!(
+        ) {
+            f |= FLAG_TYPE;
+        }
+        if matches!(self, CoreKind::TypeIdLocal | CoreKind::TypeIdTarget) {
+            f |= FLAG_NEEDS_LOCAL_ID;
+        }
+        if matches!(
             self,
             CoreKind::FieldExists
                 | CoreKind::TypeExists
                 | CoreKind::EnumvalExists
                 | CoreKind::TypeMatches
-        )
+        ) {
+            f |= FLAG_EXISTS;
+        }
+        f
+    }
+
+    fn is_field(self) -> bool {
+        const FLAG_FIELD: u64 = 1;
+        (self.kind_flags() & FLAG_FIELD) != 0
+    }
+
+    fn is_type(self) -> bool {
+        const FLAG_TYPE: u64 = 2;
+        (self.kind_flags() & FLAG_TYPE) != 0
+    }
+
+    /// The kinds whose value is the program's own type id.
+    pub fn needs_local_id(self) -> bool {
+        const FLAG_NEEDS_LOCAL_ID: u64 = 4;
+        (self.kind_flags() & FLAG_NEEDS_LOCAL_ID) != 0
+    }
+
+    fn is_exists(self) -> bool {
+        const FLAG_EXISTS: u64 = 8;
+        (self.kind_flags() & FLAG_EXISTS) != 0
     }
 
     fn is_enumval(self) -> bool {
