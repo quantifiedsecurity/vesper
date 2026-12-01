@@ -11078,3 +11078,96 @@ fn vesper_inout_split_cursor_reads_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// `kafka_api::batch_head`'s shape: a `ChunkSeq` result built in a function
+/// with `handle Fail` blocks over `inout` cursor helpers, and a wrapper
+/// that only forwards to it.
+/// Times the handled-head fixture emits `head` from Vesper: optimize on and
+/// off, each built to an object and JIT-run.
+const HANDLED_HEAD_BUILDS: usize = 4;
+
+const HANDLED_HEAD: &str = "
+pub copy enum HeadErr {
+    Short,
+    Proto(u64),
+    Code(i64),
+}
+fn fail_short() eff [Fail[HeadErr]] {
+    Fail::raise(HeadErr::Short);
+}
+fn read_word(in b: Slice[u8], inout at: u64) -> i64 eff [Fail[HeadErr]] {
+    match b.try_read_u32_be(at) {
+        Option::Some(x) => {
+            at = wrapping_add(at, 4);
+            wrapping_i64(widen_u64(x))
+        },
+        Option::None => {
+            fail_short();
+            0
+        },
+    }
+}
+fn read_byte(in b: Slice[u8], inout at: u64) -> i64 eff [Fail[HeadErr]] {
+    match b.try_get(at) {
+        Option::Some(x) => {
+            at = wrapping_add(at, 1);
+            wrapping_i64(widen_u64(x))
+        },
+        Option::None => {
+            fail_short();
+            0
+        },
+    }
+}
+pub fn head(in b: Slice[u8], at0: u64) -> ChunkSeq[i64] {
+    let mut r#out = ChunkSeq::with_capacity[i64](4);
+    let mut at: u64 = at0;
+    let res = handle Fail[HeadErr] in {
+        let _ = read_word(in b, inout at);
+        let magic = read_byte(in b, inout at);
+        if magic != 2 { 4 } else { 0 }
+    } with {
+        return x => x,
+        raise(e, k) => 3,
+    };
+    r#out.push(res);
+    r#out
+}
+pub fn head_wrapper(in b: Slice[u8], at0: u64) -> ChunkSeq[i64] {
+    head(in b, at0)
+}
+fn main() -> u64 {
+    let mut bytes = ChunkSeq::with_capacity[u8](16);
+    for i in 0..16 {
+        bytes.push(wrapping_u8(i));
+    }
+    let a = head_wrapper(in bytes.as_slice(), 0);
+    let c = head_wrapper(in bytes.as_slice(), 9);
+    wrapping_add(a.len(), c.len())
+}
+";
+
+#[test]
+fn vesper_handled_head_wrapper_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(HANDLED_HEAD);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("handled head", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!(
+            "handled head: {}; {} functions emitted from Vesper",
+            total.summary(),
+            names.len()
+        );
+        // `head` calls `read_word` and `read_byte` inside its handlers,
+        // lending the cursor `at` by the handler's alias of it (`$slotN_at`):
+        // it is emitted from Vesper only when those calls resolve their
+        // places.
+        let heads = names.iter().filter(|f| *f == "head").count();
+        assert_eq!(heads, HANDLED_HEAD_BUILDS, "{names:?}");
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}

@@ -345,6 +345,56 @@ fn header_locals(in p: Program, f: FnRow) -> Locals {
     r#out
 }
 
+// `Op::Handle`'s alias list sits after its three header words.
+const HANDLE_ALIAS_LIST: u64 = 3;
+// A handler alias is a (nested name, local name) pair.
+const ALIAS_PAIR_WORDS: u64 = 2;
+
+// `locals` and, for each alias of an `Op::Handle` directly in `f`, the alias
+// name with the type of the local it stands for (`nested_alias_locals`): the
+// locals a call in the handler's nested graphs resolves its `inout` places
+// against, since that graph names a local by its alias.
+fn with_handle_aliases(in p: Program, f: FnRow, in locals: Locals) -> Locals {
+    let mut r#out = Locals { names: ChunkSeq::new[u32](), tys: ChunkSeq::new[u32]() };
+    r#out.names.extend(in locals.names.as_slice());
+    r#out.tys.extend(in locals.tys.as_slice());
+    for bi in f.b0..add(f.b0, f.bc) {
+        let block = p.block(bi);
+        for ii in block.i0..add(block.i0, block.ic) {
+            let inst = p.inst(ii);
+            if inst.op != Op::Handle {
+                continue;
+            }
+            let list = add(inst.a, HANDLE_ALIAS_LIST);
+            for k in 0..p.op(list) {
+                let at = add(inc(list), wrapping_mul(k, ALIAS_PAIR_WORDS));
+                let name = n32(p.op(at));
+                let local = n32(p.op(inc(at)));
+                if has_name(in r#out, name) {
+                    continue;
+                }
+                for j in 0..locals.names.len() {
+                    if u32_at(in locals.names, j) == local {
+                        r#out.names.push(name);
+                        r#out.tys.push(u32_at(in locals.tys, j));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    r#out
+}
+
+fn has_name(in locals: Locals, name: u32) -> bool {
+    for j in 0..locals.names.len() {
+        if u32_at(in locals.names, j) == name {
+            return true;
+        }
+    }
+    false
+}
+
 // Whether `root` (a place root: a name + 1, or 0) names a local of a
 // scalar layout, as `plain_call` lets a whole local be borrowed `inout`.
 fn scalar_local(
@@ -787,7 +837,9 @@ fn graph_calls(
         }
     }
     // Then the calls of its handlers' nested graphs (#2831), resolved with
-    // this graph's locals as the walk resolves them (`nested_calls`).
+    // this graph's locals and its handlers' aliases of them as the walk
+    // resolves them (`nested_calls`).
+    let nested_locals = with_handle_aliases(in p, f, in locals);
     for j in 0..nested.len() {
         let inst = p.inst(nested.try_get(j).unwrap_or(0));
         o.push(plain_call(
@@ -800,7 +852,7 @@ fn graph_calls(
             b,
             in p,
             in task,
-            in locals,
+            in nested_locals,
             in vars,
             inst.s0,
             inst.s1,

@@ -417,6 +417,22 @@ fn handle_calls<'a>(
         }
     }
 }
+/// `body`'s locals and, for each alias of an `Op::Handle` directly in it,
+/// the alias name with the type of the local it stands for: the locals a
+/// call in the handler's nested graphs resolves its `inout` places against.
+fn nested_alias_locals(body: &crate::ir::FunctionIr) -> BTreeMap<String, Type> {
+    let mut locals = body.locals.clone();
+    for inst in body.blocks.iter().flat_map(|b| &b.instructions) {
+        if let crate::ir::Op::Handle { aliases, .. } = &inst.op {
+            for (name, local) in aliases {
+                if let Some(ty) = body.locals.get(local) {
+                    locals.entry(name.clone()).or_insert_with(|| ty.clone());
+                }
+            }
+        }
+    }
+    locals
+}
 /// The calls of nested graph `f`: each `Op::Call` in block and instruction
 /// order, and at each `Op::Handle` its nested graphs' calls
 /// (`handle_calls`).
@@ -4723,6 +4739,16 @@ impl<M: Module> Codegen<'_, '_, M> {
         let own = graph_ops.len();
         nested_calls(self.program, body, &mut graph_ops);
         let nested = graph_ops.len() - own;
+        // A handler's nested graph names the body's locals by the aliases
+        // of its `Op::Handle` (`$slotN_x` for `x`), so a call there lends
+        // them as the locals they stand for.
+        let nested_locals = nested_alias_locals(body);
+        let nested_set = graph_ops[own..]
+            .iter()
+            .map(|inst| std::ptr::from_ref(*inst))
+            .collect::<BTreeSet<_>>();
+        let is_nested =
+            |inst: &crate::ir::Instruction| nested_set.contains(&std::ptr::from_ref(inst));
         let calls = graph_ops
             .into_iter()
             .filter_map(|inst| match &inst.op {
@@ -4737,7 +4763,11 @@ impl<M: Module> Codegen<'_, '_, M> {
                         args,
                         capability.as_deref(),
                         &inst.span,
-                        &body.locals,
+                        if is_nested(inst) {
+                            &nested_locals
+                        } else {
+                            &body.locals
+                        },
                     )
                     .unwrap_or(crate::codegen_swap::body::NO_CALLEE),
                 ),

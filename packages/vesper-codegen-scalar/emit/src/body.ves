@@ -1484,6 +1484,27 @@ impl Body {
         false
     }
 
+    // The function's drop slot that graph local `local` stands for, as the
+    // index `drop_free` takes (the function's own graph's): `local` itself
+    // in the function's own graph; in a nested graph, whose locals are its
+    // own, the drop slot sharing its variable. NO_LOCAL when it is none.
+    fn drop_slot_of(in self, local: u64) -> u64 {
+        if local == NO_LOCAL {
+            return NO_LOCAL;
+        }
+        if self.join == invalid() {
+            return if self.is_drop_slot(local) { local } else { NO_LOCAL };
+        }
+        let var = at32(in self.locals, local);
+        for k in 0..self.drops.len() {
+            let slot = at64(in self.drops, k);
+            if at32(in self.fn_locals, slot) == var {
+                return slot;
+            }
+        }
+        NO_LOCAL
+    }
+
     // `seq_drop_free` of sequence slot `local`: unless it is empty (0),
     // `emit_drop_glue` of its handle, which tests it again and calls
     // `vesper_seq_free`.
@@ -4930,8 +4951,9 @@ impl Body {
         } else if kind == INST_BIND {
             let local = w.next();
             // Binding a drop slot frees what it held (`seq_drop_rebind`).
-            if local != NO_LOCAL && self.is_drop_slot(local) {
-                self.drop_free(inout b, inout m, local);
+            let dropped = self.drop_slot_of(local);
+            if dropped != NO_LOCAL {
+                self.drop_free(inout b, inout m, dropped);
             }
             // A struct slot's value is copied into the slot's own storage,
             // which the binding then names (`DROP_REBIND_COPY`).
@@ -4994,9 +5016,9 @@ impl Body {
                 named.push(w.next());
             }
             for k in 0..named.len() {
-                let local = at64(in named, k);
-                if self.is_drop_slot(local) {
-                    self.drop_free(inout b, inout m, local);
+                let dropped = self.drop_slot_of(at64(in named, k));
+                if dropped != NO_LOCAL {
+                    self.drop_free(inout b, inout m, dropped);
                 }
             }
             if !self.bind_node(inout b, inout m, inout w, x) {
@@ -5028,8 +5050,9 @@ impl Body {
             let stated = w.next();
             // Assigning a whole drop slot frees what it held
             // (`seq_drop_overwrite`).
-            if self.is_drop_slot(local) {
-                self.drop_free(inout b, inout m, local);
+            let dropped = self.drop_slot_of(local);
+            if dropped != NO_LOCAL {
+                self.drop_free(inout b, inout m, dropped);
             }
             let t = temp(inout b, x);
             let value = body_operand(inout b, t, temp_kind, self.optimize);
@@ -5067,8 +5090,9 @@ impl Body {
                     let skipped = w.next();
                 }
             } else {
-                if nsteps == 0 && self.is_drop_slot(local) {
-                    self.drop_free(inout b, inout m, local);
+                let dropped = if nsteps == 0 { self.drop_slot_of(local) } else { NO_LOCAL };
+                if dropped != NO_LOCAL {
+                    self.drop_free(inout b, inout m, dropped);
                 }
                 let value = if store >= STORE_AGGREGATE && self.optimize {
                     x
