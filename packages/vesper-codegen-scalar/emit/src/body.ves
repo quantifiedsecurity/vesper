@@ -359,6 +359,8 @@ const SEQ_POP_MEMORY: u64 = 68;
 
 // `String::clear`: the length word set to zero.
 const SEQ_STR_CLEAR: u64 = 69;
+// `replace` of a `ChunkSeq` place: the plan's place tag and local or root.
+const SEQ_REPLACE: u64 = 70;
 // A `String`'s `push_str` of a `Str` (#2653): `str_append` of its bytes.
 const SEQ_STR_PUSH_STR: u64 = 53;
 // A `String`'s `push_char` (#3407): `str_push_char`'s UTF-8 bytes appended,
@@ -767,6 +769,8 @@ const TERM_RETURN_SRET: u64 = 32;
 const TERM_RETURN_WORDS: u64 = 33;
 // The planner's `TERM_RETURN_MEMORY`.
 const TERM_RETURN_MEMORY: u64 = 34;
+// A `Never` returned from a struct result: zeroed storage, copied or read.
+const TERM_RETURN_NEVER: u64 = 35;
 // `codegen_swap::body::NO_VALUE`: no result pointer.
 const NO_VALUE: u64 = 18446744073709551615;
 // `codegen_swap::body::RESULT_WORDS_SHIFT` (#2581): a register result's
@@ -3564,6 +3568,9 @@ impl Body {
         if form == SEQ_SWAP {
             return self.seq_swap(inout b, in m, inout w);
         }
+        if form == SEQ_REPLACE {
+            return self.seq_replace(inout b, inout w, y);
+        }
         if form == SEQ_STR_SUB_STR {
             self.ensure_runtime(inout b, inout m);
             return str_sub_str(inout b, inout m, x, y, z);
@@ -4390,6 +4397,38 @@ impl Body {
             }
         }
         zero
+    }
+
+    // `replace(inout place, value)` of a `ChunkSeq` handle: the place's old
+    // handle loaded, `value` stored in its place and the old one returned, a
+    // local kept in a register restored from its place afterwards (the
+    // walk's `seq_place_primitive`). Invalid for a local with no home.
+    fn seq_replace(
+        inout self,
+        inout b: Builder,
+        inout w: Words,
+        value: Value
+    ) -> Value eff [Ffi[Cranelift]] {
+        let tag = w.next();
+        let l = w.next();
+        let mut local = NO_SWAP_LOCAL;
+        let pa = if tag == SWAP_LOCAL {
+            let address = at32(in self.addresses, l);
+            if address == invalid() {
+                return Value { id: invalid() };
+            }
+            local = l;
+            use_var(inout b, Var { id: address })
+        } else {
+            self.place(inout b, inout w, l)
+        };
+        let old = ins_load(inout b, ty_i64(), PLAIN, pa, 0);
+        ins_store(inout b, PLAIN, value, pa, 0);
+        if local != NO_SWAP_LOCAL {
+            let stored = ins_load(inout b, ty_i64(), PLAIN, pa, 0);
+            self.def_local(inout b, local, stored);
+        }
+        old
     }
 
     // `extend_ascii_lowercase` of a byte `ChunkSeq` (#4621): `seq_reserve`
@@ -6199,7 +6238,7 @@ impl Body {
             // `exit_to` of a struct result, then a block nothing reaches.
             self.drop_all(inout b, inout m);
             let size = w.next();
-            if !self.return_sret(inout b, at64(in ops, 0), size) {
+            if !self.return_sret(inout b, inout m, at64(in ops, 0), size, false) {
                 return false;
             }
             let dead = create_block(inout b);
@@ -7518,12 +7557,41 @@ impl Body {
     // `return` of struct value index `i` (`size` bytes) through the result
     // pointer: copied a word at a time unless it was built there, then the
     // word 0. False when the function has no result pointer.
-    fn return_sret(inout self, inout b: Builder, i: u64, size: u64) -> bool eff [Ffi[Cranelift]] {
+    fn return_sret(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        i: u64,
+        size: u64,
+        never: bool
+    ) -> bool eff [Ffi[Cranelift]] {
         if self.sret == invalid() {
-            return false;
+            if self.result_words == 0 {
+                return false;
+            }
+            // A register result kept in memory: its words read from the
+            // value's storage a word at a time (`Codegen::return_value`),
+            // `default_value`'s zeroed storage for a `Never`.
+            let from = if never {
+                self.zeroed(inout b, in m, size)
+            } else {
+                self.value(i)
+            };
+            let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            for k in 0..self.result_words {
+                let offset = wrapping_mul(k, widen_u64(WORD_BYTES));
+                r#out.push(ins_load(inout b, ty_i64(), PLAIN, from, wrapping_i32(offset)).id);
+            }
+            ins_return(inout b, in r#out.as_slice());
+            return true;
         }
-        if !has_call(in self.homes, i) {
-            let from = self.value(i);
+        if never || !has_call(in self.homes, i) {
+            // A `Never` value is `default_value`'s zeroed storage.
+            let from = if never {
+                self.zeroed(inout b, in m, size)
+            } else {
+                self.value(i)
+            };
             let to = Value { id: self.sret };
             let mut offset: u64 = 0;
             loop {
@@ -7609,7 +7677,7 @@ impl Body {
             self.emit_return_value(inout b, v);
             return true;
         }
-        if code == TERM_RETURN_SRET {
+        if code == TERM_RETURN_SRET || code == TERM_RETURN_NEVER {
             // A struct result: copied a word at a time to the result
             // pointer unless it was built there, then the word 0.
             let i = w.next();
@@ -7632,7 +7700,12 @@ impl Body {
                 // value's storage: by its shape on the optimize path
                 // (`Codegen::enum_words`), else a word at a time
                 // (`Codegen::return_value`).
-                let from = self.value(i);
+                // `default_value` of a `Never`: zeroed storage.
+                let from = if code == TERM_RETURN_NEVER {
+                    self.zeroed(inout b, in m, size)
+                } else {
+                    self.value(i)
+                };
                 if self.optimize && shape_words == self.result_words {
                     self.return_shape_words(inout b, from, in offsets);
                     return true;
@@ -7645,7 +7718,7 @@ impl Body {
                 ins_return(inout b, in r#out.as_slice());
                 return true;
             }
-            return self.return_sret(inout b, i, size);
+            return self.return_sret(inout b, inout m, i, size, code == TERM_RETURN_NEVER);
         }
         if code == TERM_RETURN_MEMORY {
             // A small enum kept in memory, returned as its words (`Terminator::Return`

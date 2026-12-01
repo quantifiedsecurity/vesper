@@ -8257,12 +8257,26 @@ fn pair(n: u64) -> u64 {
     wrapping_add(wrapping_mul(a.len(), 10), b.len())
 }
 
+fn take_field(inout m: Mach) -> u64 {
+    let old = replace(inout m.bytes, ChunkSeq::new[u8]());
+    old.len()
+}
+
+fn take_local(n: u64) -> u64 {
+    let mut a: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..n {
+        a.push(i);
+    }
+    let old = replace(inout a, ChunkSeq::new[u64]());
+    wrapping_add(wrapping_mul(old.len(), 10), a.len())
+}
+
 fn main() -> i64 {
     let mut m = Mach { words: ChunkSeq::new[u64](), bytes: ChunkSeq::new[u8]() };
     m.words.push(1);
     m.words.push(2);
     m.words.push(3);
-    let r = exchange(inout m);
+    let r = wrapping_add(exchange(inout m), wrapping_add(take_field(inout m), take_local(5)));
     let mut rec = Rec { st: St { a: 1, b: 2, v: ChunkSeq::new[u64]() }, stage: St { a: 10, b: 20, v: ChunkSeq::new[u64]() } };
     let fl = wrapping_add(flip(inout rec), flip_local(3));
     wrapping_i64(wrapping_add(fl, wrapping_add(r, wrapping_add(pair(4), m.words.len()))))
@@ -8300,7 +8314,7 @@ fn vesper_seq_swaps_match() {
 
 /// `SEQ_SWAPS`' functions emitted from Vesper on this test's thread,
 /// both settings, both comparisons of a JIT-running host.
-const MIN_SEQ_SWAPS_EMITTED: u64 = 5;
+const MIN_SEQ_SWAPS_EMITTED: u64 = 12;
 
 /// `extend_ascii_lowercase` into a byte `ChunkSeq` that is lent `inout`, a
 /// local and a struct's field (response's `response_plan_header`), from a
@@ -11897,6 +11911,93 @@ fn vesper_inout_enum_words_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// A `Never` value returned from the tail of an endless `loop` (ignis
+/// `topological_order`): a one-word enum result, a struct result through
+/// the result pointer and a scalar.
+const DEAD_TAILS: &str = "
+copy enum Outcome {
+    Ordered,
+    Cyclic
+}
+
+struct Pair {
+    a: u64,
+    b: u64,
+}
+
+fn tail(n: u64) -> Outcome {
+    let mut k: u64 = 0;
+    loop {
+        if k > n {
+            return Outcome::Cyclic;
+        }
+        k = wrapping_add(k, 1);
+    }
+    Outcome::Cyclic
+}
+
+fn tail_pair(n: u64) -> Pair {
+    let mut k: u64 = 0;
+    loop {
+        if k > n {
+            return Pair { a: k, b: n };
+        }
+        k = wrapping_add(k, 1);
+    }
+    Pair { a: 0, b: 0 }
+}
+
+fn tail_num(n: u64) -> u64 {
+    let mut k: u64 = 0;
+    loop {
+        if k > n {
+            return k;
+        }
+        k = wrapping_add(k, 1);
+    }
+    7
+}
+
+fn main() -> i64 {
+    let c = match tail(3) { Outcome::Ordered => 1, Outcome::Cyclic => 2 };
+    let p = tail_pair(2);
+    wrapping_i64(wrapping_add(c, wrapping_add(tail_num(2), wrapping_add(p.a, p.b))))
+}
+";
+
+#[test]
+fn vesper_dead_tail_returns_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(DEAD_TAILS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("dead_tails", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "dead_tails: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_DEAD_TAILS_EMITTED / 2
+        } else {
+            MIN_DEAD_TAILS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} dead tail functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `DEAD_TAILS`' functions emitted from Vesper on this test's thread, both
+/// settings, both comparisons of a JIT-running host.
+const MIN_DEAD_TAILS_EMITTED: u64 = 16;
 
 /// Tuple patterns over a call result whose fields are a copy enum
 /// (`(decision, reason)`) or a struct holding sequences, enums and a
