@@ -1616,7 +1616,9 @@ fn wasm_build_matches_the_rust_pass() {
             }
             if matches!(
                 relative.as_str(),
-                "tests/fixtures/loops/control.ves"
+                "tests/fixtures/capability_effects/more/accept/bit_intrinsics.ves"
+                    | "tests/fixtures/capability_effects/more/accept/secret_ops.ves"
+                    | "tests/fixtures/loops/control.ves"
                     | "tests/fixtures/strings/text.ves"
                     | "tests/fixtures/wide_literals.ves"
             ) {
