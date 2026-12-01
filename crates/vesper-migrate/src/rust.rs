@@ -864,42 +864,70 @@ impl Analyzer {
                             ));
                         }
                     },
-                    _ if p.path.segments.len() == 1
-                        || p.path.segments.first().is_some_and(|s| {
-                            s.ident == "crate" || s.ident == "self" || s.ident == "super"
-                        }) =>
-                    {
-                        if let Some((r, d)) = self.refused.get(&name) {
-                            return Err((*r, format!("uses `{name}`, which was refused: {d}")));
-                        }
-                        if let Some(t) = self.aliases.get(&name) {
-                            return self.rty(&t.clone(), self_ty, depth + 1);
-                        }
-                        if self.structs.contains_key(&name) || self.enums.contains_key(&name) {
-                            if !args.is_empty() {
+                    _ => {
+                        let is_local_path = p.path.segments.len() == 1
+                            || p.path.segments.first().is_some_and(|s| {
+                                s.ident == "crate" || s.ident == "self" || s.ident == "super"
+                            });
+                        let is_refused = self.refused.contains_key(&name);
+                        let is_alias = self.aliases.contains_key(&name);
+                        let is_known_item =
+                            self.structs.contains_key(&name) || self.enums.contains_key(&name);
+                        let has_args = !args.is_empty();
+                        #[cfg(feature = "vesper-port")]
+                        let path_action = crate::binding::migrate_rust_local_path_action(
+                            is_local_path,
+                            is_refused,
+                            is_alias,
+                            is_known_item,
+                            has_args,
+                        );
+                        #[cfg(not(feature = "vesper-port"))]
+                        let path_action = if !is_local_path {
+                            0u8
+                        } else if is_refused {
+                            1
+                        } else if is_alias {
+                            2
+                        } else if is_known_item {
+                            if has_args { 3 } else { 4 }
+                        } else {
+                            5
+                        };
+                        match path_action {
+                            0 => {
+                                return Err((
+                                    RefusalReason::UnsupportedType,
+                                    format!(
+                                        "unsupported external type `{}`",
+                                        quote::ToTokens::to_token_stream(&p.path)
+                                    ),
+                                ));
+                            }
+                            1 => {
+                                let (r, d) = &self.refused[&name];
+                                return Err((*r, format!("uses `{name}`, which was refused: {d}")));
+                            }
+                            2 => {
+                                let t = self.aliases[&name].clone();
+                                return self.rty(&t, self_ty, depth + 1);
+                            }
+                            3 => {
                                 return Err((
                                     RefusalReason::Generic,
                                     format!("generic use of `{name}`"),
                                 ));
                             }
-                            RTy::Named(name)
-                        } else {
-                            return Err((
-                                RefusalReason::UnsupportedType,
-                                format!(
-                                    "unknown type `{name}` (not a public crate item or supported std type)"
-                                ),
-                            ));
+                            4 => RTy::Named(name),
+                            _ => {
+                                return Err((
+                                    RefusalReason::UnsupportedType,
+                                    format!(
+                                        "unknown type `{name}` (not a public crate item or supported std type)"
+                                    ),
+                                ));
+                            }
                         }
-                    }
-                    _ => {
-                        return Err((
-                            RefusalReason::UnsupportedType,
-                            format!(
-                                "unsupported external type `{}`",
-                                quote::ToTokens::to_token_stream(&p.path)
-                            ),
-                        ));
                     }
                 }
             }

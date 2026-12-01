@@ -68,6 +68,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_rust_fn_sig_check(is_async: i64, is_variadic: i64, has_non_lifetime_generic: i64, has_where_clause: i64, param_count: i64, param_limit: i64) -> i64;
     fn vesper_migrate_migrate_rust_impl_method_check(is_conditional: i64, receiver_refused: i64, generic_impl: i64) -> i64;
     fn vesper_migrate_migrate_rust_item_action(item_kind: i64, is_public: i64, is_conditional: i64, is_inherent_impl: i64) -> i64;
+    fn vesper_migrate_migrate_rust_local_path_action(is_local_path: i64, is_refused: i64, is_alias: i64, is_known_item: i64, has_args: i64) -> i64;
     fn vesper_migrate_migrate_rust_mod_action(is_pub_mod: i64, has_path: i64, is_conditional: i64, has_inline: i64, resolve: i64, flat_is_file: i64) -> i64;
     fn vesper_migrate_migrate_rust_owned_param_mode(is_copy_value: i64, is_copy_enum: i64) -> i64;
     fn vesper_migrate_migrate_rust_pat_check(is_ident: i64, has_by_ref: i64, has_subpat: i64) -> i64;
@@ -593,6 +594,15 @@ pub fn migrate_rust_item_action(item_kind: u8, is_public: bool, is_conditional: 
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_rust_item_action(item_kind as i64, is_public as i64, is_conditional as i64, is_inherent_impl as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_rust_local_path_action` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_local_path_action`).
+pub fn migrate_rust_local_path_action(is_local_path: bool, is_refused: bool, is_alias: bool, is_known_item: bool, has_args: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_rust_local_path_action` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_local_path_action(is_local_path as i64, is_refused as i64, is_alias as i64, is_known_item as i64, has_args as i64) };
     raw as u8
 }
 
