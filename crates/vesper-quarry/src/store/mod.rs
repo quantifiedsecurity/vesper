@@ -201,6 +201,7 @@ const MIN_LEAF_VERSIONS: usize = 2;
 const MAX_LEAF_VERSIONS: usize = 4096;
 
 /// Changed byte ranges closer than this are merged into one diff range.
+#[cfg(test)]
 const DIFF_MERGE_GAP: usize = 8;
 /// A commit starts a checkpoint once `1 / CHECKPOINT_FILL_DIVISOR` of the
 /// current log region is used.
@@ -818,29 +819,16 @@ impl<D: Device> Pager for Staging<'_, D> {
 /// Changed byte runs, skipping page LSN and checksum, merged across short
 /// equal gaps.
 fn diff(before: &[u8], after: &[u8]) -> Vec<(u16, Vec<u8>)> {
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    let mut i = 0;
-    while i < PAGE_SIZE {
-        if pages::diff_skips(i) || before[i] == after[i] {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < PAGE_SIZE && !pages::diff_skips(i) && before[i] != after[i] {
-            i += 1;
-        }
-        match ranges.last_mut() {
-            Some(last)
-                if start - last.1 < DIFF_MERGE_GAP && !(last.1..start).any(pages::diff_skips) =>
-            {
-                last.1 = i;
-            }
-            _ => ranges.push((start, i)),
-        }
-    }
-    ranges
-        .into_iter()
-        .map(|(s, e)| (s as u16, after[s..e].to_vec()))
+    let words = crate::port::binding::page_diff_ranges(before, after);
+    words
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[s, e]| {
+            let s = s as usize;
+            let e = e as usize;
+            (s as u16, after[s..e].to_vec())
+        })
         .collect()
 }
 
@@ -2915,6 +2903,105 @@ mod tests {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "store::collectable port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    fn diff_reference(before: &[u8], after: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i < PAGE_SIZE {
+            if pages::diff_skips(i) || before[i] == after[i] {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < PAGE_SIZE && !pages::diff_skips(i) && before[i] != after[i] {
+                i += 1;
+            }
+            match ranges.last_mut() {
+                Some(last)
+                    if start - last.1 < DIFF_MERGE_GAP
+                        && !(last.1..start).any(pages::diff_skips) =>
+                {
+                    last.1 = i;
+                }
+                _ => ranges.push((start, i)),
+            }
+        }
+        ranges
+            .into_iter()
+            .map(|(s, e)| (s as u16, after[s..e].to_vec()))
+            .collect()
+    }
+
+    #[test]
+    fn vesper_diff_matches_reference() {
+        let mut seed = 0x000d_1ff5_cafe_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for case in 0..100 {
+            let mut before = vec![0u8; PAGE_SIZE];
+            let mut after = vec![0u8; PAGE_SIZE];
+            for _ in 0..(next() % 40) {
+                let at = (next() % PAGE_SIZE as u64) as usize;
+                let len = (1 + (next() % 16) as usize).min(PAGE_SIZE - at);
+                for j in at..at + len {
+                    after[j] = (next() & 0xff) as u8;
+                    if next() % 5 == 0 {
+                        before[j] = (next() & 0xff) as u8;
+                    }
+                }
+            }
+            assert_eq!(
+                diff(&before, &after),
+                diff_reference(&before, &after),
+                "case {case}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_diff() {
+        const ITERS: usize = 500;
+        const EPOCHS: usize = 15;
+        let before = vec![0u8; PAGE_SIZE];
+        let mut after = vec![0u8; PAGE_SIZE];
+        after[24..28].copy_from_slice(&[1, 2, 3, 4]);
+        after[4096..4120].fill(7);
+        after[16000..16010].fill(9);
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            std::hint::black_box(diff(
+                std::hint::black_box(&before),
+                std::hint::black_box(&after),
+            ));
+        };
+        let rust = || {
+            std::hint::black_box(diff_reference(
+                std::hint::black_box(&before),
+                std::hint::black_box(&after),
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "store::diff port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]

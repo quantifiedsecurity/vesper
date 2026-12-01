@@ -386,3 +386,70 @@ pub fn slot_range(in b: Slice[u8], slot: u64, inout r#out: Slice[u64]) -> u64 {
     set_u64(inout r#out, 1, end);
     0
 }
+
+const DIFF_LSN_END: u64 = 8;
+const DIFF_CRC_START: u64 = 16;
+const DIFF_CRC_END: u64 = 20;
+const DIFF_WORD_START: u64 = 24;
+const DIFF_WORD_BYTES: u64 = 8;
+const DIFF_MERGE_GAP: u64 = 8;
+
+fn diff_skips(at: u64) -> bool {
+    at < DIFF_LSN_END || (at >= DIFF_CRC_START && at < DIFF_CRC_END)
+}
+
+fn gap_has_skip(a: u64, b: u64) -> bool {
+    // Only `0..8` and `16..20` are skipped; since `a < b`, overlap with either
+    // interval occurs iff `a < 8` or (`a < 20 && b > 16`).
+    a < DIFF_LSN_END || (a < DIFF_CRC_END && b > DIFF_CRC_START)
+}
+
+fn rd_u64_le(in b: Slice[u8], off: u64) -> u64 {
+    match b.try_read_u64_le(off) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+pub fn diff_ranges(in before: Slice[u8], in after: Slice[u8]) -> ChunkSeq[u64] {
+    let mut ranges: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut i: u64 = 0;
+    loop {
+        if i >= PAGE_SIZE {
+            break;
+        }
+        if i >= DIFF_WORD_START
+            && wrapping_add(i, DIFF_WORD_BYTES) <= PAGE_SIZE
+            && rd_u64_le(in before, i) == rd_u64_le(in after, i)
+        {
+            i = wrapping_add(i, DIFF_WORD_BYTES);
+            continue;
+        }
+        if diff_skips(i) || get_u8(in before, i) == get_u8(in after, i) {
+            i = wrapping_add(i, 1);
+            continue;
+        }
+        let start = i;
+        loop {
+            if i >= PAGE_SIZE || diff_skips(i) || get_u8(in before, i) == get_u8(in after, i) {
+                break;
+            }
+            i = wrapping_add(i, 1);
+        }
+        let n = ranges.len();
+        if n >= 2 {
+            let last_end_idx = wrapping_sub(n, 1);
+            let last_end = match ranges.try_get(last_end_idx) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            if wrapping_sub(start, last_end) < DIFF_MERGE_GAP && !gap_has_skip(last_end, start) {
+                let _ = ranges.try_set(last_end_idx, i);
+                continue;
+            }
+        }
+        ranges.push(start);
+        ranges.push(i);
+    }
+    ranges
+}

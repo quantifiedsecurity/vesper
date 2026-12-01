@@ -118,6 +118,7 @@ pub(crate) fn seal(b: &mut Page) {
     wr32(b, HDR_CHECKSUM, crc);
 }
 /// Byte ranges excluded from logged diffs: page LSN and checksum.
+#[cfg(test)]
 pub(crate) fn diff_skips(at: usize) -> bool {
     LSN_BYTES.contains(&at) || CHECKSUM_BYTES.contains(&at)
 }
