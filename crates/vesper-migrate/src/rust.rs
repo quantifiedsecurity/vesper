@@ -52,6 +52,7 @@ use crate::{
     SysPointee, SysSignature, SysValue, lift::LegacyRustParamSummary,
 };
 
+#[cfg(not(feature = "vesper-port"))]
 const INTERIOR: &[&str] = &[
     "Cell",
     "RefCell",
@@ -686,12 +687,6 @@ impl Analyzer {
                         format!("`{name}` holds a borrow"),
                     ));
                 }
-                if INTERIOR.contains(&name.as_str()) || name.starts_with("Atomic") {
-                    return Err((
-                        RefusalReason::InteriorMutability,
-                        format!("`{name}` permits mutation through a shared reference"),
-                    ));
-                }
                 let scalar = |s| {
                     if args.is_empty() {
                         Ok(RTy::Scalar(s))
@@ -699,27 +694,61 @@ impl Analyzer {
                         Err((RefusalReason::UnsupportedType, "generic scalar".to_string()))
                     }
                 };
-                match name.as_str() {
-                    "u8" => scalar(Scalar::U8)?,
-                    "i8" => scalar(Scalar::I8)?,
-                    "u16" => scalar(Scalar::U16)?,
-                    "i16" => scalar(Scalar::I16)?,
-                    "u32" => scalar(Scalar::U32)?,
-                    "i32" => scalar(Scalar::I32)?,
-                    "u64" => scalar(Scalar::U64)?,
-                    "i64" => scalar(Scalar::I64)?,
-                    "usize" => scalar(Scalar::Usize)?,
-                    "bool" => RTy::Bool,
-                    "str" => RTy::Str,
-                    "isize" => RTy::Prim("isize".into(), RefusalReason::PlatformDependentWidth),
-                    "u128" | "i128" | "char" => {
-                        RTy::Prim(name.clone(), RefusalReason::UnsupportedType)
+                #[cfg(feature = "vesper-port")]
+                let path_tag = crate::binding::migrate_rust_path_type_tag(name.as_bytes());
+                #[cfg(not(feature = "vesper-port"))]
+                let path_tag = {
+                    if INTERIOR.contains(&name.as_str()) || name.starts_with("Atomic") {
+                        0u8
+                    } else {
+                        match name.as_str() {
+                            "u8" => 1,
+                            "i8" => 2,
+                            "u16" => 3,
+                            "i16" => 4,
+                            "u32" => 5,
+                            "i32" => 6,
+                            "u64" => 7,
+                            "i64" => 8,
+                            "usize" => 9,
+                            "bool" => 10,
+                            "str" => 11,
+                            "isize" => 12,
+                            "u128" | "i128" | "char" => 13,
+                            "f32" | "f64" => 14,
+                            "String" => 15,
+                            "Vec" | "Option" | "Box" => 16,
+                            "Result" => 17,
+                            "Self" => 18,
+                            _ => 19,
+                        }
                     }
-                    "f32" | "f64" => RTy::Prim(name.clone(), RefusalReason::Floating),
-                    "String" if args.is_empty() => RTy::Std("String".into(), vec![]),
-                    "Vec" | "Option" | "Box" if args.len() == 1 => RTy::Std(name.clone(), args),
-                    "Result" if args.len() == 2 => RTy::Std(name.clone(), args),
-                    "Self" => match self_ty {
+                };
+                match path_tag {
+                    0 => {
+                        return Err((
+                            RefusalReason::InteriorMutability,
+                            format!("`{name}` permits mutation through a shared reference"),
+                        ));
+                    }
+                    1 => scalar(Scalar::U8)?,
+                    2 => scalar(Scalar::I8)?,
+                    3 => scalar(Scalar::U16)?,
+                    4 => scalar(Scalar::I16)?,
+                    5 => scalar(Scalar::U32)?,
+                    6 => scalar(Scalar::I32)?,
+                    7 => scalar(Scalar::U64)?,
+                    8 => scalar(Scalar::I64)?,
+                    9 => scalar(Scalar::Usize)?,
+                    10 => RTy::Bool,
+                    11 => RTy::Str,
+                    12 => RTy::Prim("isize".into(), RefusalReason::PlatformDependentWidth),
+                    13 => RTy::Prim(name.clone(), RefusalReason::UnsupportedType),
+                    14 => RTy::Prim(name.clone(), RefusalReason::Floating),
+                    15 if args.is_empty() => RTy::Std("String".into(), vec![]),
+                    16 if args.len() == 1 => RTy::Std(name.clone(), args),
+                    17 if args.len() == 2 => RTy::Std(name.clone(), args),
+                    18 => match self_ty {
                         Some(s) => RTy::Named(s.to_owned()),
                         None => {
                             return Err((
