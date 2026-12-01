@@ -1,13 +1,14 @@
 // Interpret the immutable word instructions of a checked, isolated function.
 // Each SSA entry holds a little-endian word of checked Boolean circuit wires.
 use @vesper/coma::contract::{INVARIANT_REFUTED, DECREASES_REFUTED, REFUTED};
-use @vesper/place-ir::{BlockRow, FnRow, Op, Lit, Pat, Tag, Term};
+use @vesper/place-ir::{BlockRow, FnRow, InstRow, Op, Lit, Pat, Tag, Term};
 use @vesper/check-data::types::{TyKind, TyPass};
 use @vesper/place-ir-lower::lower::{L, verification_handler_state};
 use @vesper/sundance::bitvec::{Builder, select_word};
 use @vesper/cert::bitvec::check_select;
 use @vesper/sundance::word_proof::{
-    combine, Operator, input_bit, opposite, predicate, word_predicate, conjunction
+    combine, Operator, input_bit, opposite, predicate, word_predicate, conjunction,
+    unsigned_division_on_nonzero
 };
 use self::{PARAMETER_WORDS, PARAM_PASS_OFFSET, PARAM_PROJECTIONS_OFFSET, PARAM_TYPE_OFFSET};
 use self::word_contract::{
@@ -969,10 +970,18 @@ fn path(
             {
                 return Option::None;
             }
-            bits = match combine(inout g, in a, in b, op) {
+            let result = if dividing {
+                unsigned_division_on_nonzero(inout g, in a, in b, remainder)
+            } else {
+                combine(inout g, in a, in b, op)
+            };
+            bits = match result {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
             };
+            if dividing && !nonzero_divisor(inout g, inout safety, in state, in b, enabled, inst) {
+                return Option::None;
+            }
             if checked {
                 let fails = if state.signed {
                     signed_overflow(inout g, in a, in b, in bits, subtracting)
@@ -1186,6 +1195,31 @@ fn comparison_wire(
         Option::Some(v) => Option::Some(if ge || le || ne { opposite(v) } else { v }),
         Option::None => Option::None,
     }
+}
+
+fn nonzero_divisor(
+    inout g: Builder,
+    inout safety: ChunkSeq[Goal],
+    in state: State,
+    in bits: ChunkSeq[u64],
+    enabled: u64,
+    inst: InstRow
+) -> bool {
+    let mut zero = ChunkSeq::new[u64]();
+    zero.resize(bits.len(), state.falsity);
+    let nonzero = match predicate(inout g, in zero, in bits, true) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    obligation(
+        inout g,
+        inout safety,
+        enabled,
+        nonzero,
+        source_position(in state, widen_u64(inst.s0)),
+        source_position(in state, widen_u64(inst.s1)),
+        REFUTED
+    )
 }
 
 fn obligation(

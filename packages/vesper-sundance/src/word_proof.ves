@@ -116,6 +116,117 @@ fn saturating(
         Option::None
     }
 }
+
+fn restoring_division(
+    inout g: Builder,
+    in numerator: ChunkSeq[u64],
+    in divisor: ChunkSeq[u64],
+    return_remainder: bool,
+    symbolic: bool
+) -> Option[ChunkSeq[u64]] {
+    if numerator.len() != divisor.len() {
+        return Option::None;
+    }
+    let width = match @vesper/cert::bitvec::division_width(
+        g.inputs,
+        in g.left,
+        in g.right,
+        in divisor,
+        symbolic
+    ) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let zero = match @vesper/cert::bitvec::false_wire(g.inputs, in g.left, in g.right) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let mut denominator = ChunkSeq::new[u64]();
+    for i in 0..width {
+        denominator.push(divisor.try_get(i).unwrap_or(zero));
+    }
+    let mut quotient = ChunkSeq::new[u64]();
+    let mut differences = ChunkSeq::new[u64]();
+    let mut remainders = ChunkSeq::new[u64]();
+    let mut remainder = ChunkSeq::new[u64]();
+    quotient.resize(numerator.len(), zero);
+    remainder.resize(width, zero);
+    let mut shifted = ChunkSeq::new[u64]();
+    let rows = @vesper/cert::bitvec::without_leading_zeroes(in numerator, zero);
+    for row in 0..rows {
+        let index = wrapping_sub(wrapping_sub(rows, 1), row);
+        shifted.clear();
+        shifted.push(numerator.try_get(index).unwrap_or(0));
+        for j in 1..width {
+            shifted.push(remainder.try_get(wrapping_sub(j, 1)).unwrap_or(0));
+        }
+        let consume = match unsigned_less(inout g, in shifted, in denominator) {
+            Option::Some(v) => opposite(v),
+            Option::None => return Option::None,
+        };
+        let flipped = complement(in shifted);
+        let difference = match add_wrapping(inout g, in flipped, in denominator) {
+            Option::Some(sum) => complement(in sum),
+            Option::None => return Option::None,
+        };
+        remainder = match self::bitvec::select_word(inout g, consume, in difference, in shifted) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        let saved = quotient.try_set(index, consume);
+        differences.extend(in difference.as_slice());
+        remainders.extend(in remainder.as_slice());
+    }
+    if !@vesper/cert::bitvec::check_division(
+        g.inputs,
+        in g.left,
+        in g.right,
+        in numerator,
+        in divisor,
+        in quotient,
+        in differences,
+        in remainders,
+        symbolic
+    ) {
+        return Option::None;
+    }
+    if return_remainder {
+        remainder.resize(numerator.len(), zero);
+        Option::Some(remainder)
+    } else {
+        Option::Some(quotient)
+    }
+}
+
+// Symbolic byte divisions return a circuit valid on nonzero divisor
+// assignments. The caller checks that precondition under its path guard.
+pub fn unsigned_division_on_nonzero(
+    inout g: Builder,
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    remainder: bool
+) -> Option[ChunkSeq[u64]] {
+    division(inout g, in a, in b, remainder, true)
+}
+
+fn division(
+    inout g: Builder,
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    remainder: bool,
+    symbolic: bool
+) -> Option[ChunkSeq[u64]] {
+    let power_two = if remainder {
+        @vesper/cert::bitvec::power_two_remainder(g.inputs, in g.left, in g.right, in a, in b)
+    } else {
+        @vesper/cert::bitvec::power_two_quotient(g.inputs, in g.left, in g.right, in a, in b)
+    };
+    match power_two {
+        Option::Some(v) => Option::Some(v),
+        Option::None => restoring_division(inout g, in a, in b, remainder, symbolic),
+    }
+}
+
 fn build_word(
     inout g: Builder,
     in a: ChunkSeq[u64],
@@ -162,23 +273,8 @@ fn build_word(
     if op == Operator::WordSaturatingAdd || op == Operator::WordSaturatingSub {
         return saturating(inout g, in a, in b, op == Operator::WordSaturatingSub);
     }
-    if op == Operator::WordDiv {
-        return @vesper/cert::bitvec::power_two_quotient(
-            g.inputs,
-            in g.left,
-            in g.right,
-            in a,
-            in b
-        );
-    }
-    if op == Operator::WordRemainder {
-        return @vesper/cert::bitvec::power_two_remainder(
-            g.inputs,
-            in g.left,
-            in g.right,
-            in a,
-            in b
-        );
+    if op == Operator::WordDiv || op == Operator::WordRemainder {
+        return division(inout g, in a, in b, op == Operator::WordRemainder, false);
     }
     if op == Operator::WordAdd || op == Operator::WordSub {
         // At every fixed width, a - b = ~(~a + b).
@@ -500,6 +596,66 @@ pub fn satisfiable_seeded(in g: Builder, lit: u64, budget: u64, seed: u64) -> u6
 }
 
 test {
+    fn read_model_word(in model: ChunkSeq[u64], in bits: ChunkSeq[u64]) -> u64 {
+        let mut word = 0;
+        for i in 0..bits.len() {
+            let bit = model_bit(in model, bits.try_get(i).unwrap_or(0)).unwrap_or(0);
+            word = word | wrapping_shl_u64(bit, wrapping_u32(i));
+        }
+        word
+    }
+
+    fn test_small_division_matches_every_u8_input() -> bool {
+        let width = 8;
+        let divisor = 3;
+        let mut graph = match self::bitvec::new(width) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let first = input_bit(0);
+        let zero = match conjunction(inout graph, first, opposite(first)) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let mut a = ChunkSeq::new[u64]();
+        let mut b = ChunkSeq::new[u64]();
+        for i in 0..width {
+            a.push(input_bit(i));
+            b.push(
+                if wrapping_shr_u64(divisor, wrapping_u32(i)) & 1 == 0 {
+                    zero
+                } else {
+                    opposite(zero)
+                }
+            );
+        }
+        let quotient = match combine(inout graph, in a, in b, Operator::WordDiv) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let remainder = match combine(inout graph, in a, in b, Operator::WordRemainder) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        for n in 0..wrapping_shl_u64(1, wrapping_u32(width)) {
+            let mut model = ChunkSeq::new[u64]();
+            for i in 0..width {
+                model.push(wrapping_shr_u64(n, wrapping_u32(i)) & 1);
+            }
+            for i in 0..graph.left.len() {
+                let lhs = model_bit(in model, graph.left.try_get(i).unwrap_or(0)).unwrap_or(0);
+                let rhs = model_bit(in model, graph.right.try_get(i).unwrap_or(0)).unwrap_or(0);
+                model.push(lhs & rhs);
+            }
+            if read_model_word(in model, in quotient) != n / 3
+                || read_model_word(in model, in remainder) != n % 3
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn test_product_replays_every_row() -> bool {
         let width = 8u64;
         let mut graph = match self::bitvec::new(wrapping_add(width, width)) {
