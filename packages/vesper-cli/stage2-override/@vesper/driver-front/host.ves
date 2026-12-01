@@ -77,7 +77,6 @@ pub struct HostSession {
     merged: ChunkSeq[u64],
     pairs: ChunkSeq[u8],
     sugar: ChunkSeq[u8],
-    expanded: ChunkSeq[u64],
     words: ChunkSeq[u64],
     expansion: ChunkSeq[u64],
     count: u64,
@@ -98,7 +97,6 @@ pub fn host_session_new() -> HostSession {
         merged: ChunkSeq::new[u64](),
         pairs: ChunkSeq::new[u8](),
         sugar: ChunkSeq::new[u8](),
-        expanded: ChunkSeq::new[u64](),
         words: ChunkSeq::new[u64](),
         expansion: ChunkSeq::new[u64](),
         count: 0,
@@ -448,7 +446,6 @@ pub fn dh_step(inout s: HostSession, which: u32, in arg: Slice[u8]) -> i64 eff [
         s.merged.clear();
         s.pairs.clear();
         s.sugar.clear();
-        s.expanded.clear();
         return LOAD_IN_DRIVER;
     }
     if which == STEP_GRAPH {
@@ -525,6 +522,8 @@ const ONE_DIAGNOSTIC: u64 = 1;
 // A row of `graph_text`'s file table: the display's start and end, the
 // base, the text's start and end.
 const GRAPH_FILE_ROW: u64 = 5;
+// A `.vsys` library of the `Graph` argument: its package, display and text.
+const GRAPH_VSYS_TEXTS: u64 = 3;
 const GRAPH_BASE: u64 = 2;
 const GRAPH_TEXT_START: u64 = 3;
 const GRAPH_TEXT_END: u64 = 4;
@@ -784,7 +783,9 @@ struct GraphText {
 fn graph_text(in graph: Slice[u8]) -> GraphText {
     let mut at: u64 = 0;
     let input_len = read_word(in graph, inout at);
+    let input_start = at;
     let input = graph[at..wrapping_add(at, input_len)];
+    let input_end = wrapping_add(at, input_len);
     at = 0;
     let packages = read_word(in input, inout at);
     for _ in 0..packages {
@@ -806,8 +807,8 @@ fn graph_text(in graph: Slice[u8]) -> GraphText {
     for _ in 0..files {
         let (start, end) = read_range(in input, inout at);
         let base = read_word(in input, inout at);
-        table.push(start);
-        table.push(end);
+        table.push(wrapping_add(input_start, start));
+        table.push(wrapping_add(input_start, end));
         table.push(base);
         table.push(0);
         table.push(0);
@@ -825,6 +826,44 @@ fn graph_text(in graph: Slice[u8]) -> GraphText {
         if module_file < files
             && table.try_get(wrapping_add(row, GRAPH_TEXT_END)).unwrap_or(0) == 0
         {
+            let _ = table
+                .try_set(wrapping_add(row, GRAPH_TEXT_START), wrapping_add(input_start, start));
+            let _ = table
+                .try_set(wrapping_add(row, GRAPH_TEXT_END), wrapping_add(input_start, end));
+        }
+    }
+    // After the input: the `.vsys` libraries, the objects, then the original
+    // texts of the modules whose sugar was expanded, which are files of
+    // their own.
+    let mut tail = input_end;
+    let vsys = read_word(in graph, inout tail);
+    for _ in 0..vsys {
+        for _ in 0..GRAPH_VSYS_TEXTS {
+            let _ = read_range(in graph, inout tail);
+        }
+        let targets = read_word(in graph, inout tail);
+        for _ in 0..targets {
+            let _ = read_word(in graph, inout tail);
+            let _ = read_range(in graph, inout tail);
+            let _ = read_range(in graph, inout tail);
+        }
+    }
+    let objects = read_word(in graph, inout tail);
+    for _ in 0..objects {
+        let _ = read_range(in graph, inout tail);
+        let _ = read_range(in graph, inout tail);
+        let object_files = read_word(in graph, inout tail);
+        for _ in 0..object_files {
+            let _ = read_word(in graph, inout tail);
+            let _ = read_range(in graph, inout tail);
+        }
+    }
+    let originals = read_word(in graph, inout tail);
+    for _ in 0..originals {
+        let original = read_word(in graph, inout tail);
+        let (start, end) = read_range(in graph, inout tail);
+        let row = wrapping_mul(original, GRAPH_FILE_ROW);
+        if original < files {
             let _ = table.try_set(wrapping_add(row, GRAPH_TEXT_START), start);
             let _ = table.try_set(wrapping_add(row, GRAPH_TEXT_END), end);
         }
@@ -839,9 +878,9 @@ fn graph_text(in graph: Slice[u8]) -> GraphText {
         let text_start = table.try_get(wrapping_add(row, GRAPH_TEXT_START)).unwrap_or(0);
         let text_end = table.try_get(wrapping_add(row, GRAPH_TEXT_END)).unwrap_or(0);
         put_u64(inout result.files, base);
-        put_len_bytes(inout result.files, in input[display_start..display_end]);
-        put_len_bytes(inout result.files, in input[text_start..text_end]);
-        result.joined.extend(in input[text_start..text_end]);
+        put_len_bytes(inout result.files, in graph[display_start..display_end]);
+        put_len_bytes(inout result.files, in graph[text_start..text_end]);
+        result.joined.extend(in graph[text_start..text_end]);
         result.joined.push(CH_LF);
     }
     result
@@ -898,9 +937,6 @@ fn package_report(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
         return PASS_DONE;
     }
     let graph = graph_text(in s.graph.as_slice());
-    if sugar_touched(in graph.files.as_slice(), in s.fields.as_slice(), in s.expanded.as_slice()) {
-        return not_yet(inout s);
-    }
     let localized = localize_diagnostics_stream(
         in graph.files.as_slice(),
         in s.pairs.as_slice(),
@@ -959,87 +995,6 @@ fn package_report(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
     wrapping_i64(s.count)
 }
 
-// The range of the file shown as `display` in a files stream, in the joined
-// source, and whether a sugar region starts in it (`starts`).
-fn display_expanded(in files: Slice[u8], in display: Slice[u8], in starts: Slice[u64]) -> bool {
-    let mut at: u64 = 0;
-    let count = read_word(in files, inout at);
-    for _ in 0..count {
-        let base = read_word(in files, inout at);
-        let shown_len = read_word(in files, inout at);
-        let shown = files[at..wrapping_add(at, shown_len)];
-        at = wrapping_add(at, shown_len);
-        let text_len = read_word(in files, inout at);
-        at = wrapping_add(at, text_len);
-        if shown == display {
-            return region_within(in starts, base, wrapping_add(base, text_len));
-        }
-    }
-    false
-}
-
-// Whether a region of `starts` starts in `from..=to`.
-fn region_within(in starts: Slice[u64], from: u64, to: u64) -> bool {
-    for i in 0..starts.len() {
-        let v = starts.try_get(i).unwrap_or(0);
-        if v >= from && v <= to {
-            return true;
-        }
-    }
-    false
-}
-
-// Whether a diagnostic of the stream `fields` (the checker's, with spans in
-// the joined source) lies in a file a sugar region starts in.
-fn sugar_touched(in files: Slice[u8], in fields: Slice[u8], in starts: Slice[u64]) -> bool {
-    if starts.len() == 0 {
-        return false;
-    }
-    let mut at: u64 = 0;
-    let count = read_word(in fields, inout at);
-    for _ in 0..count {
-        let code_len = read_word(in fields, inout at);
-        at = wrapping_add(at, code_len);
-        let message_len = read_word(in fields, inout at);
-        at = wrapping_add(at, message_len);
-        let span_start = read_word(in fields, inout at);
-        let _ = read_word(in fields, inout at);
-        let related = read_word(in fields, inout at);
-        for _ in 0..related {
-            let _ = read_word(in fields, inout at);
-            let _ = read_word(in fields, inout at);
-            let label_len = read_word(in fields, inout at);
-            at = wrapping_add(at, label_len);
-        }
-        if read_word(in fields, inout at) == HELP_PRESENT {
-            let help_len = read_word(in fields, inout at);
-            at = wrapping_add(at, help_len);
-        }
-        if offset_expanded(in files, span_start, in starts) {
-            return true;
-        }
-    }
-    false
-}
-
-// Whether the file of the joined source holding `offset` has a sugar region.
-fn offset_expanded(in files: Slice[u8], offset: u64, in starts: Slice[u64]) -> bool {
-    let mut at: u64 = 0;
-    let count = read_word(in files, inout at);
-    for _ in 0..count {
-        let base = read_word(in files, inout at);
-        let shown_len = read_word(in files, inout at);
-        at = wrapping_add(at, shown_len);
-        let text_len = read_word(in files, inout at);
-        at = wrapping_add(at, text_len);
-        let end = wrapping_add(base, text_len);
-        if offset >= base && offset <= end {
-            return region_within(in starts, base, end);
-        }
-    }
-    false
-}
-
 // The text of the file shown as `display` in a files stream.
 fn graph_text_of(in files: Slice[u8], in display: Slice[u8]) -> Option[String] {
     let mut at: u64 = 0;
@@ -1081,13 +1036,10 @@ pub fn dh_assembled(inout s: HostSession, in words: Slice[u64]) -> i64 eff [Ffi[
     // The sugar regions, as `HirInput`'s sugar origins lay them out: the
     // stream's layout with a place's pass numbered from 0 (`In`).
     let mut sugar: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let regions = r.word(in bytes);
     put_u64(inout sugar, regions);
     for _ in 0..regions {
-        let region_start = r.word(in bytes);
-        starts.push(region_start);
-        put_u64(inout sugar, region_start);
+        put_u64(inout sugar, r.word(in bytes));
         put_u64(inout sugar, r.word(in bytes));
         let holes = r.word(in bytes);
         put_u64(inout sugar, holes);
@@ -1133,10 +1085,7 @@ pub fn dh_assembled(inout s: HostSession, in words: Slice[u64]) -> i64 eff [Ffi[
     }
     let count = r.word(in bytes);
     if regions != NO_SUGAR_ORIGINS {
-        // A diagnostic in a file the sugar expanded in would be projected
-        // back to the original text, which this host does not do.
         s.sugar.extend(in sugar.as_slice());
-        s.expanded.extend(in starts.as_slice());
     }
     if count == 0 {
         s.packaged = true;
@@ -1164,16 +1113,6 @@ pub fn dh_assembled(inout s: HostSession, in words: Slice[u64]) -> i64 eff [Ffi[
         let located = graph_file(in s.graph.as_slice(), file);
         if !located.found {
             return not_yet(inout s);
-        }
-        if s.expanded.len() != 0 {
-            let table = graph_text(in s.graph.as_slice());
-            if display_expanded(
-                in table.files.as_slice(),
-                in located.display.as_slice(),
-                in s.expanded.as_slice()
-            ) {
-                return not_yet(inout s);
-            }
         }
         let fields = diagnostic_fields(
             in code.as_slice(),
