@@ -242,6 +242,27 @@ impl Gen<'_> {
             );
         }
         match ty {
+            // A `ChunkSeq[Atomic[T]]` is a buffer of atomic slots: Rust
+            // reaches each cell as the matching `core::sync::atomic` type,
+            // in place and shared.
+            AbiType::Seq { elem } if is_atomic(elem) => {
+                let AbiType::Named { args, .. } = &**elem else {
+                    unreachable!("is_atomic checked the element");
+                };
+                let AbiType::Scalar { name: kind } = &args[0] else {
+                    unreachable!("is_atomic checked the cell kind");
+                };
+                let atomic = format!(
+                    "core::sync::atomic::{}",
+                    atomic_rust_type(kind).expect("is_atomic checked the cell kind")
+                );
+                (
+                    format!("vesper_port_abi::AtomicSeq<'a, {atomic}>"),
+                    format!(
+                        "unsafe {{ vesper_port_abi::AtomicSeq::<{atomic}>::from_handle({base}[{offset}]) }}"
+                    ),
+                )
+            }
             // v4 (#1149): handle elements read in place.
             AbiType::Seq { elem }
                 if self.interface.is_v4() && v4::seq_of_handles(self, elem).is_some() =>

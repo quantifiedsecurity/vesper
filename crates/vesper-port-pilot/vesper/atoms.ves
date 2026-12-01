@@ -187,3 +187,130 @@ pub fn mid_add(in c: Cells, v: i32) -> i32 {
 pub fn mid_store(in c: Cells, v: i32) {
     c.mid.store(v, MemoryOrder::SeqCst);
 }
+
+// Sequences of atomic cells: a fixed-capacity ring of slots, the shared
+// buffer a work-stealing deque or a bounded queue needs. Each slot is one
+// `Atomic[T]` cell; Rust reaches the slots through the handle's view as
+// `core::sync::atomic` types, in place and shared, and Vesper updates the
+// same slots through its own atomic operations. The capacity is a power of
+// two and `mask` is `cap - 1`, so a position `i & mask` always names a slot.
+pub struct Ring {
+    slots: ChunkSeq[Atomic[u64]],
+    marks: ChunkSeq[Atomic[bool]],
+    narrow: ChunkSeq[Atomic[i32]],
+    mask: u64
+}
+
+pub fn ring_new(cap: u64) -> Ring {
+    let mut slots = ChunkSeq::new[Atomic[u64]]();
+    let mut marks = ChunkSeq::new[Atomic[bool]]();
+    let mut narrow = ChunkSeq::new[Atomic[i32]]();
+    for i in 0..cap {
+        let slot: Atomic[u64] = Atomic::new(0);
+        slots.push(sink slot);
+        let mark: Atomic[bool] = Atomic::new(false);
+        marks.push(sink mark);
+        let small: Atomic[i32] = Atomic::new(0);
+        narrow.push(sink small);
+    }
+    Ring { slots: slots, marks: marks, narrow: narrow, mask: wrapping_sub(cap, 1) }
+}
+
+pub fn ring_cap(in r: Ring) -> u64 {
+    r.slots.len()
+}
+
+// `u64` slots: every operation.
+pub fn slot_load(in r: Ring, i: u64) -> u64 eff [Fail[RuntimeError]] {
+    r.slots[i & r.mask].load(MemoryOrder::Acquire)
+}
+
+pub fn slot_store(in r: Ring, i: u64, v: u64) eff [Fail[RuntimeError]] {
+    r.slots[i & r.mask].store(v, MemoryOrder::Release);
+}
+
+pub fn slot_swap(in r: Ring, i: u64, v: u64) -> u64 eff [Fail[RuntimeError]] {
+    r.slots[i & r.mask].swap(v, MemoryOrder::AcqRel)
+}
+
+pub fn slot_cas(
+    in r: Ring,
+    i: u64,
+    current: u64,
+    new: u64
+) -> Result[u64, u64] eff [Fail[RuntimeError]] {
+    r.slots[i & r.mask].compare_exchange(current, new, MemoryOrder::AcqRel, MemoryOrder::Acquire)
+}
+
+pub fn slot_add(in r: Ring, i: u64, v: u64) -> u64 eff [Fail[RuntimeError]] {
+    r.slots[i & r.mask].fetch_add(v, MemoryOrder::Relaxed)
+}
+
+pub fn slot_sub(in r: Ring, i: u64, v: u64) -> u64 eff [Fail[RuntimeError]] {
+    r.slots[i & r.mask].fetch_sub(v, MemoryOrder::Relaxed)
+}
+
+pub fn slot_and(in r: Ring, i: u64, v: u64) -> u64 eff [Fail[RuntimeError]] {
+    r.slots[i & r.mask].fetch_and(v, MemoryOrder::SeqCst)
+}
+
+pub fn slot_or(in r: Ring, i: u64, v: u64) -> u64 eff [Fail[RuntimeError]] {
+    r.slots[i & r.mask].fetch_or(v, MemoryOrder::SeqCst)
+}
+
+pub fn slot_xor(in r: Ring, i: u64, v: u64) -> u64 eff [Fail[RuntimeError]] {
+    r.slots[i & r.mask].fetch_xor(v, MemoryOrder::SeqCst)
+}
+
+// Many increments of one slot in one call, so threads overlap inside Vesper.
+pub fn slot_add_many(in r: Ring, i: u64, n: u64) eff [Fail[RuntimeError]] {
+    for k in 0..n {
+        r.slots[i & r.mask].fetch_add(1, MemoryOrder::Relaxed);
+    }
+}
+
+// A ring pass: every slot gets `base + position`, through Vesper stores.
+pub fn ring_fill(in r: Ring, base: u64) eff [Fail[RuntimeError]] {
+    for i in 0..r.slots.len() {
+        r.slots[i].store(wrapping_add(base, i), MemoryOrder::Release);
+    }
+}
+
+// The sum of every slot, through Vesper loads.
+pub fn ring_sum(in r: Ring) -> u64 eff [Fail[RuntimeError]] {
+    let mut total: u64 = 0;
+    for i in 0..r.slots.len() {
+        total = wrapping_add(total, r.slots[i].load(MemoryOrder::Acquire));
+    }
+    total
+}
+
+// `bool` slots.
+pub fn mark_load(in r: Ring, i: u64) -> bool eff [Fail[RuntimeError]] {
+    r.marks[i & r.mask].load(MemoryOrder::SeqCst)
+}
+
+pub fn mark_store(in r: Ring, i: u64, v: bool) eff [Fail[RuntimeError]] {
+    r.marks[i & r.mask].store(v, MemoryOrder::SeqCst);
+}
+
+pub fn mark_swap(in r: Ring, i: u64, v: bool) -> bool eff [Fail[RuntimeError]] {
+    r.marks[i & r.mask].swap(v, MemoryOrder::SeqCst)
+}
+
+pub fn mark_xor(in r: Ring, i: u64, v: bool) -> bool eff [Fail[RuntimeError]] {
+    r.marks[i & r.mask].fetch_xor(v, MemoryOrder::SeqCst)
+}
+
+// `i32` slots: a narrow signed kind wraps at its own width.
+pub fn narrow_load(in r: Ring, i: u64) -> i32 eff [Fail[RuntimeError]] {
+    r.narrow[i & r.mask].load(MemoryOrder::SeqCst)
+}
+
+pub fn narrow_store(in r: Ring, i: u64, v: i32) eff [Fail[RuntimeError]] {
+    r.narrow[i & r.mask].store(v, MemoryOrder::SeqCst);
+}
+
+pub fn narrow_add(in r: Ring, i: u64, v: i32) -> i32 eff [Fail[RuntimeError]] {
+    r.narrow[i & r.mask].fetch_add(v, MemoryOrder::SeqCst)
+}

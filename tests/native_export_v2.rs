@@ -350,3 +350,42 @@ fn atomic_cells_cross_only_inside_handles() {
         );
     }
 }
+
+const ATOMIC_RING: &str = "pub struct Ring {\n    slots: ChunkSeq[Atomic[u64]],\n    marks: ChunkSeq[Atomic[bool]]\n}\n\npub fn ring_new(cap: u64) -> Ring {\n    let mut slots = ChunkSeq::new[Atomic[u64]]();\n    let mut marks = ChunkSeq::new[Atomic[bool]]();\n    for i in 0..cap {\n        let slot: Atomic[u64] = Atomic::new(0);\n        slots.push(sink slot);\n        let mark: Atomic[bool] = Atomic::new(false);\n        marks.push(sink mark);\n    }\n    Ring { slots: slots, marks: marks }\n}\n\npub fn ring_len(in r: Ring) -> u64 {\n    r.slots.len()\n}\n";
+
+/// A handle may hold a `ChunkSeq` of `Atomic[T]` cells: its view hands Rust
+/// the slots as an `AtomicSeq` of the matching `core::sync::atomic` type.
+#[test]
+fn atomic_sequences_export_inside_handles() {
+    let lib = compile_source("t.ves", ATOMIC_RING, &options("t", None)).unwrap();
+    let ring = &lib.interface.types["Ring"];
+    assert!(ring.handle && ring.owns_sequence && ring.words == 2);
+    let binding = rust_binding(&lib.interface, &BindingOptions { types_path: None });
+    for atomic in ["AtomicU64", "AtomicBool"] {
+        assert!(
+            binding.contains(&format!(
+                "vesper_port_abi::AtomicSeq<'a, core::sync::atomic::{atomic}>"
+            )),
+            "{binding}"
+        );
+        assert!(
+            binding.contains(&format!(
+                "vesper_port_abi::AtomicSeq::<core::sync::atomic::{atomic}>::from_handle(w["
+            )),
+            "{binding}"
+        );
+    }
+    let json = export::interface_json(&lib.interface).unwrap();
+    let back: export::LibraryInterface = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, lib.interface);
+}
+
+/// A sequence of atomic cells has no home outside a handle either.
+#[test]
+fn atomic_sequences_cross_only_inside_handles() {
+    let message = refusal("pub fn bare(in a: ChunkSeq[Atomic[u64]]) -> u64 {\n    a.len()\n}\n");
+    assert!(
+        message.contains("crosses only inside a handle type"),
+        "{message}"
+    );
+}

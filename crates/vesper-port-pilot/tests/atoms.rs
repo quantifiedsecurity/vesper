@@ -381,3 +381,320 @@ fn handles_move_and_share_across_threads() {
         assert_eq!(reader.join().unwrap(), 5);
     });
 }
+
+// Sequences of atomic cells (a `ChunkSeq[Atomic[T]]` field of `Ring`): the
+// view hands Rust an `AtomicSeq`, every slot a `core::sync::atomic` type.
+
+const RING_CAP: u64 = 64;
+const RING_STEPS: usize = 6000;
+const RING_THREADS: usize = 8;
+const RING_ROUNDS: u64 = 5_000;
+
+#[test]
+fn ring_slots_are_rust_atomics_in_place() {
+    settled(|| {
+        let ring = atoms::ring_new(RING_CAP);
+        assert_eq!(atoms::ring_cap(&ring), RING_CAP);
+        let view = atoms::Ring::as_ref(&ring);
+        assert_eq!(view.mask(), RING_CAP - 1);
+        let (slots, marks, narrow) = (view.slots(), view.marks(), view.narrow());
+        for seq_len in [slots.len(), marks.len(), narrow.len()] {
+            assert_eq!(seq_len as u64, RING_CAP);
+        }
+        assert!(slots.get(RING_CAP as usize).is_none());
+        // A Rust store is what Vesper loads, and back, slot by slot.
+        for i in 0..RING_CAP {
+            slots.get(i as usize).unwrap().store(i * 3, Release);
+        }
+        for i in 0..RING_CAP {
+            assert_eq!(atoms::slot_load(&ring, i).unwrap(), i * 3);
+            assert_eq!(atoms::slot_add(&ring, i, 1).unwrap(), i * 3);
+            assert_eq!(slots.get(i as usize).unwrap().load(Acquire), i * 3 + 1);
+        }
+        // The slots are distinct cells: a write to one leaves the rest.
+        atoms::slot_store(&ring, 5, 99).unwrap();
+        for (i, slot) in slots.iter().enumerate() {
+            let expected = if i == 5 { 99 } else { i as u64 * 3 + 1 };
+            assert_eq!(slot.load(SeqCst), expected, "slot {i}");
+        }
+        // A position wraps through the mask, in Vesper.
+        assert_eq!(atoms::slot_load(&ring, RING_CAP + 5).unwrap(), 99);
+        // Vesper's own fill and sum agree with the view.
+        atoms::ring_fill(&ring, 1000).unwrap();
+        let sum: u64 = slots.iter().map(|s| s.load(SeqCst)).sum();
+        assert_eq!(atoms::ring_sum(&ring).unwrap(), sum);
+        assert_eq!(slots.get(7).unwrap().load(SeqCst), 1007);
+        // The bool and i32 buffers.
+        marks.get(3).unwrap().store(true, SeqCst);
+        assert!(atoms::mark_load(&ring, 3).unwrap());
+        assert!(!atoms::mark_load(&ring, 4).unwrap());
+        narrow.get(9).unwrap().store(i32::MAX, SeqCst);
+        assert_eq!(atoms::narrow_add(&ring, 9, 1).unwrap(), i32::MAX);
+        assert_eq!(narrow.get(9).unwrap().load(SeqCst), i32::MIN);
+        // The view is a plain `Copy` value.
+        let copy = slots;
+        assert_eq!(copy.len(), slots.len());
+    });
+}
+
+#[test]
+fn dropping_a_ring_frees_every_slot() {
+    // `settled` fails if any of the 3 * `RING_CAP` cells or the buffers leak.
+    settled(|| {
+        for _ in 0..8 {
+            let ring = atoms::ring_new(RING_CAP);
+            atoms::slot_add(&ring, 1, 1).unwrap();
+        }
+        // An empty ring has nothing to free but its buffers.
+        drop(atoms::ring_new(0));
+    });
+}
+
+/// Run random operations on one `u64` slot through Vesper and on a Rust
+/// `AtomicU64` model, comparing every result and the final value.
+#[test]
+fn ring_u64_operations_match_rust_atomics() {
+    settled(|| {
+        let ring = atoms::ring_new(RING_CAP);
+        let models: Vec<AtomicU64> = (0..RING_CAP).map(|_| AtomicU64::new(0)).collect();
+        let mut rng = Rng(0x71e6);
+        for step in 0..RING_STEPS {
+            let slot = rng.next() % RING_CAP;
+            let model = &models[slot as usize];
+            let (v, w) = (rng.operand(), rng.operand());
+            match rng.next() % 9 {
+                0 => assert_eq!(
+                    atoms::slot_load(&ring, slot).unwrap(),
+                    model.load(Acquire),
+                    "load {step}"
+                ),
+                1 => {
+                    atoms::slot_store(&ring, slot, v).unwrap();
+                    model.store(v, Release);
+                }
+                2 => assert_eq!(
+                    atoms::slot_swap(&ring, slot, v).unwrap(),
+                    model.swap(v, AcqRel),
+                    "swap {step}"
+                ),
+                3 => {
+                    let current = if w.is_multiple_of(2) {
+                        model.load(Relaxed)
+                    } else {
+                        w
+                    };
+                    assert_eq!(
+                        atoms::slot_cas(&ring, slot, current, v).unwrap(),
+                        model.compare_exchange(current, v, AcqRel, Acquire),
+                        "compare_exchange {step}"
+                    );
+                }
+                4 => assert_eq!(
+                    atoms::slot_add(&ring, slot, v).unwrap(),
+                    model.fetch_add(v, Relaxed),
+                    "add {step}"
+                ),
+                5 => assert_eq!(
+                    atoms::slot_sub(&ring, slot, v).unwrap(),
+                    model.fetch_sub(v, Relaxed),
+                    "sub {step}"
+                ),
+                6 => assert_eq!(
+                    atoms::slot_and(&ring, slot, v).unwrap(),
+                    model.fetch_and(v, SeqCst),
+                    "and {step}"
+                ),
+                7 => assert_eq!(
+                    atoms::slot_or(&ring, slot, v).unwrap(),
+                    model.fetch_or(v, SeqCst),
+                    "or {step}"
+                ),
+                _ => assert_eq!(
+                    atoms::slot_xor(&ring, slot, v).unwrap(),
+                    model.fetch_xor(v, SeqCst),
+                    "xor {step}"
+                ),
+            }
+            assert_eq!(
+                atoms::Ring::as_ref(&ring)
+                    .slots()
+                    .get(slot as usize)
+                    .unwrap()
+                    .load(SeqCst),
+                model.load(SeqCst),
+                "view {step}"
+            );
+        }
+        for (i, model) in models.iter().enumerate() {
+            assert_eq!(
+                atoms::Ring::as_ref(&ring)
+                    .slots()
+                    .get(i)
+                    .unwrap()
+                    .load(SeqCst),
+                model.load(SeqCst),
+                "final slot {i}"
+            );
+        }
+    });
+}
+
+#[test]
+fn ring_bool_and_narrow_slots_match_rust_atomics() {
+    settled(|| {
+        let ring = atoms::ring_new(RING_CAP);
+        let marks: Vec<AtomicBool> = (0..RING_CAP).map(|_| AtomicBool::new(false)).collect();
+        let narrow: Vec<AtomicI32> = (0..RING_CAP).map(|_| AtomicI32::new(0)).collect();
+        let mut rng = Rng(0xb17e);
+        for step in 0..RING_STEPS {
+            let slot = rng.next() % RING_CAP;
+            let i = slot as usize;
+            let v = rng.next().is_multiple_of(2);
+            let n = rng.operand() as i32;
+            match rng.next() % 5 {
+                0 => {
+                    atoms::mark_store(&ring, slot, v).unwrap();
+                    marks[i].store(v, SeqCst);
+                }
+                1 => assert_eq!(
+                    atoms::mark_swap(&ring, slot, v).unwrap(),
+                    marks[i].swap(v, SeqCst),
+                    "swap {step}"
+                ),
+                2 => assert_eq!(
+                    atoms::mark_xor(&ring, slot, v).unwrap(),
+                    marks[i].fetch_xor(v, SeqCst),
+                    "xor {step}"
+                ),
+                3 => {
+                    atoms::narrow_store(&ring, slot, n).unwrap();
+                    narrow[i].store(n, SeqCst);
+                }
+                _ => assert_eq!(
+                    atoms::narrow_add(&ring, slot, n).unwrap(),
+                    narrow[i].fetch_add(n, SeqCst),
+                    "i32 add {step}"
+                ),
+            }
+            let view = atoms::Ring::as_ref(&ring);
+            assert_eq!(
+                view.marks().get(i).unwrap().load(SeqCst),
+                marks[i].load(SeqCst)
+            );
+            assert_eq!(
+                view.narrow().get(i).unwrap().load(SeqCst),
+                narrow[i].load(SeqCst)
+            );
+        }
+    });
+}
+
+/// Vesper and Rust threads add to the slots of one ring: no update is lost,
+/// whether the threads share a slot or each takes its own.
+#[test]
+fn vesper_and_rust_threads_race_on_ring_slots() {
+    settled(|| {
+        let ring = Arc::new(atoms::ring_new(RING_CAP));
+        let start = Arc::new(Barrier::new(RING_THREADS));
+        let threads = (0..RING_THREADS)
+            .map(|t| {
+                let (ring, start) = (ring.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    match t % 4 {
+                        // Vesper, one call per increment, all on slot 0.
+                        0 => (0..RING_ROUNDS).for_each(|_| {
+                            atoms::slot_add(&ring, 0, 1).unwrap();
+                        }),
+                        // Vesper, a loop inside one call, on slot 0.
+                        1 => atoms::slot_add_many(&ring, 0, RING_ROUNDS).unwrap(),
+                        // Rust through the view, on slot 0.
+                        2 => {
+                            let slot = atoms::Ring::as_ref(&ring).slots().get(0).unwrap();
+                            (0..RING_ROUNDS).for_each(|_| {
+                                slot.fetch_add(1, Relaxed);
+                            });
+                        }
+                        // Each such thread owns slot `t`, mixing both sides.
+                        _ => {
+                            let slot = atoms::Ring::as_ref(&ring).slots().get(t).unwrap();
+                            for round in 0..RING_ROUNDS {
+                                if round % 2 == 0 {
+                                    atoms::slot_add(&ring, t as u64, 1).unwrap();
+                                } else {
+                                    slot.fetch_add(1, SeqCst);
+                                }
+                            }
+                        }
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for t in threads {
+            t.join().expect("worker panicked");
+        }
+        let view = atoms::Ring::as_ref(&ring);
+        let sharing = (0..RING_THREADS).filter(|t| t % 4 != 3).count() as u64;
+        assert_eq!(atoms::slot_load(&ring, 0).unwrap(), sharing * RING_ROUNDS);
+        for t in (0..RING_THREADS).filter(|t| t % 4 == 3) {
+            assert_eq!(view.slots().get(t).unwrap().load(SeqCst), RING_ROUNDS);
+        }
+    });
+}
+
+/// A single-producer, multi-consumer hand-off through the ring's slots: the
+/// producer publishes through Vesper, consumers claim through Rust
+/// compare-exchange, and every value is consumed exactly once.
+#[test]
+fn ring_hands_values_across_languages_exactly_once() {
+    const ITEMS: u64 = 4_000;
+    const CONSUMERS: usize = 4;
+    const EMPTY: u64 = 0;
+    settled(|| {
+        let ring = Arc::new(atoms::ring_new(RING_CAP));
+        let taken = Arc::new(AtomicU64::new(0));
+        let checksum = Arc::new(AtomicU64::new(0));
+        let consumers = (0..CONSUMERS)
+            .map(|c| {
+                let (ring, taken, checksum) = (ring.clone(), taken.clone(), checksum.clone());
+                std::thread::spawn(move || {
+                    let slots = atoms::Ring::as_ref(&ring).slots();
+                    let mut slot = c;
+                    while taken.load(Acquire) < ITEMS {
+                        let cell = slots.get(slot % RING_CAP as usize).unwrap();
+                        let seen = cell.load(Acquire);
+                        if seen != EMPTY
+                            && cell.compare_exchange(seen, EMPTY, AcqRel, Acquire).is_ok()
+                        {
+                            checksum.fetch_add(seen, Relaxed);
+                            taken.fetch_add(1, AcqRel);
+                        }
+                        slot += 1;
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        // Values are `1..=ITEMS`: `EMPTY` marks a free slot.
+        for value in 1..=ITEMS {
+            let position = value % RING_CAP;
+            while atoms::slot_cas(&ring, position, EMPTY, value)
+                .unwrap()
+                .is_err()
+            {
+                std::hint::spin_loop();
+            }
+        }
+        for c in consumers {
+            c.join().expect("consumer panicked");
+        }
+        assert_eq!(taken.load(SeqCst), ITEMS);
+        assert_eq!(checksum.load(SeqCst), ITEMS * (ITEMS + 1) / 2);
+    });
+}
+
+#[test]
+fn rings_are_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<atoms::Ring>();
+    assert_send_sync::<vesper_port_abi::AtomicSeq<'static, AtomicU64>>();
+}

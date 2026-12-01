@@ -304,6 +304,70 @@ pub unsafe fn atomic_cell<'a, A: AtomicCell>(handle: u64) -> &'a A {
     unsafe { &*data.cast::<A>() }
 }
 
+/// A borrowed view of a `ChunkSeq[Atomic[T]]` that an owned handle holds:
+/// a fixed-capacity buffer of atomic slots, shared in place with Vesper.
+///
+/// Each element of the sequence is the handle word of one `Atomic[T]` cell
+/// (manuscript §14.4), so [`AtomicSeq::get`] reads that word and hands back
+/// the cell as the Rust atomic `A`. Vesper's own operations on a cell are
+/// sequentially consistent, which satisfies every order Rust picks. The view
+/// is `Copy` and `Sync`, so any number of threads may hold it.
+pub struct AtomicSeq<'a, A> {
+    data: *const u8,
+    len: usize,
+    _owner: PhantomData<&'a A>,
+}
+
+// SAFETY: the view only hands out `&A` of an atomic, and atomics are `Sync`.
+unsafe impl<A: AtomicCell> Send for AtomicSeq<'_, A> {}
+// SAFETY: as for `Send`.
+unsafe impl<A: AtomicCell> Sync for AtomicSeq<'_, A> {}
+
+impl<A> Clone for AtomicSeq<'_, A> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<A> Copy for AtomicSeq<'_, A> {}
+
+impl<'a, A: AtomicCell> AtomicSeq<'a, A> {
+    /// # Safety
+    /// `handle` must be a live `ChunkSeq[Atomic[T]]` of this library whose
+    /// cell kind matches `A`, with every slot filled, that keeps its length
+    /// and its cells for `'a`.
+    pub unsafe fn from_handle(handle: u64) -> Self {
+        // SAFETY: forwarded from the caller.
+        let (len, data) = unsafe { header(handle) };
+        Self {
+            data,
+            len,
+            _owner: PhantomData,
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    /// The cell at slot `i`, in place and shared.
+    pub fn get(&self, i: usize) -> Option<&'a A> {
+        // SAFETY: `i < len` slots hold the handle words of live cells for
+        // `'a` (`from_handle`).
+        (i < self.len).then(|| unsafe { atomic_cell::<A>(self.data.cast::<u64>().add(i).read()) })
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &'a A> + use<'a, A> {
+        let this = *self;
+        (0..this.len).filter_map(move |i| this.get(i))
+    }
+}
+
+impl<A> core::fmt::Debug for AtomicSeq<'_, A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "AtomicSeq(len {})", self.len)
+    }
+}
+
 /// A borrowed view of a sequence that an owned handle holds. It reads the
 /// Vesper buffer in place; the borrow keeps the handle alive and unchanged.
 pub struct SeqRef<'a, T> {

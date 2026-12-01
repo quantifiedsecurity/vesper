@@ -82,6 +82,71 @@ impl<'a> CellsRef<'a> {
     }
 }
 
+/// Owned handle of a Vesper `Ring` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_atoms_Ring_drop`.
+pub struct Ring {
+    words: [u64; 4],
+}
+
+impl Ring {
+    /// # Safety
+    /// `words` must hold a `Ring` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 4];
+        owned.copy_from_slice(&words[..4]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> RingRef<'_> {
+        RingRef { words: &self.words }
+    }
+}
+
+impl Drop for Ring {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_atoms_Ring_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for Ring {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Ring { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for Ring {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for Ring {}
+
+/// A borrowed view of a Vesper `Ring` value, read in place.
+#[derive(Clone, Copy)]
+pub struct RingRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> RingRef<'a> {
+    pub fn slots(&self) -> vesper_port_abi::AtomicSeq<'a, core::sync::atomic::AtomicU64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::AtomicSeq::<core::sync::atomic::AtomicU64>::from_handle(w[0]) }
+    }
+    pub fn marks(&self) -> vesper_port_abi::AtomicSeq<'a, core::sync::atomic::AtomicBool> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::AtomicSeq::<core::sync::atomic::AtomicBool>::from_handle(w[1]) }
+    }
+    pub fn narrow(&self) -> vesper_port_abi::AtomicSeq<'a, core::sync::atomic::AtomicI32> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::AtomicSeq::<core::sync::atomic::AtomicI32>::from_handle(w[2]) }
+    }
+    pub fn mask(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[3..])
+    }
+}
+
 const _: () = assert!(<() as Abi>::WORDS == 1);
 const _: () = assert!(<Result<bool, bool> as Abi>::WORDS == 2);
 const _: () = assert!(<Result<i64, i64> as Abi>::WORDS == 2);
@@ -98,6 +163,7 @@ unsafe extern "C" {
     fn vesper_atoms_seq_free(seq: i64) -> i64;
     fn vesper_atoms_live_allocations() -> i64;
     fn vesper_atoms_Cells_drop(value: *mut u64) -> i64;
+    fn vesper_atoms_Ring_drop(value: *mut u64) -> i64;
     fn vesper_atoms_cells_new(result: *mut u64, plain: i64) -> i64;
     fn vesper_atoms_cells_plain(c: *mut u64) -> i64;
     fn vesper_atoms_delta_add(c: *mut u64, v: i64) -> i64;
@@ -122,9 +188,30 @@ unsafe extern "C" {
     fn vesper_atoms_hits_sub(c: *mut u64, v: i64) -> i64;
     fn vesper_atoms_hits_swap(c: *mut u64, v: i64) -> i64;
     fn vesper_atoms_hits_xor(c: *mut u64, v: i64) -> i64;
+    fn vesper_atoms_mark_load(r: *mut u64, i: i64, fail: *mut u64) -> i64;
+    fn vesper_atoms_mark_store(r: *mut u64, i: i64, v: i64, fail: *mut u64) -> i64;
+    fn vesper_atoms_mark_swap(r: *mut u64, i: i64, v: i64, fail: *mut u64) -> i64;
+    fn vesper_atoms_mark_xor(r: *mut u64, i: i64, v: i64, fail: *mut u64) -> i64;
     fn vesper_atoms_mid_add(c: *mut u64, v: i64) -> i64;
     fn vesper_atoms_mid_load(c: *mut u64) -> i64;
     fn vesper_atoms_mid_store(c: *mut u64, v: i64) -> i64;
+    fn vesper_atoms_narrow_add(r: *mut u64, i: i64, v: i64, fail: *mut u64) -> i64;
+    fn vesper_atoms_narrow_load(r: *mut u64, i: i64, fail: *mut u64) -> i64;
+    fn vesper_atoms_narrow_store(r: *mut u64, i: i64, v: i64, fail: *mut u64) -> i64;
+    fn vesper_atoms_ring_cap(r: *mut u64) -> i64;
+    fn vesper_atoms_ring_fill(r: *mut u64, base: i64, fail: *mut u64) -> i64;
+    fn vesper_atoms_ring_new(result: *mut u64, cap: i64) -> i64;
+    fn vesper_atoms_ring_sum(r: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_atoms_slot_add(r: *mut u64, i: i64, v: i64, fail: *mut u64) -> i64;
+    fn vesper_atoms_slot_add_many(r: *mut u64, i: i64, n: i64, fail: *mut u64) -> i64;
+    fn vesper_atoms_slot_and(r: *mut u64, i: i64, v: i64, fail: *mut u64) -> i64;
+    fn vesper_atoms_slot_cas(result: *mut u64, r: *mut u64, i: i64, current: i64, new: i64, fail: *mut u64) -> i64;
+    fn vesper_atoms_slot_load(r: *mut u64, i: i64, fail: *mut u64) -> i64;
+    fn vesper_atoms_slot_or(r: *mut u64, i: i64, v: i64, fail: *mut u64) -> i64;
+    fn vesper_atoms_slot_store(r: *mut u64, i: i64, v: i64, fail: *mut u64) -> i64;
+    fn vesper_atoms_slot_sub(r: *mut u64, i: i64, v: i64, fail: *mut u64) -> i64;
+    fn vesper_atoms_slot_swap(r: *mut u64, i: i64, v: i64, fail: *mut u64) -> i64;
+    fn vesper_atoms_slot_xor(r: *mut u64, i: i64, v: i64, fail: *mut u64) -> i64;
     fn vesper_atoms_slots_add(c: *mut u64, v: i64) -> i64;
     fn vesper_atoms_slots_load(c: *mut u64) -> i64;
     fn vesper_atoms_small_add(c: *mut u64, v: i64) -> i64;
@@ -387,6 +474,66 @@ pub fn hits_xor(c: &Cells, v: u64) -> u64 {
     raw as u64
 }
 
+/// Calls `mark_load` of the Vesper library `atoms` (`vesper_atoms_mark_load`).
+pub fn mark_load(r: &Ring, i: u64) -> Result<bool, vesper_port_abi::RuntimeError> {
+    let mut arg_r = r.words;
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_atoms_mark_load` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_atoms_mark_load(arg_r.as_mut_ptr(), i as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw != 0),
+        1 => Err(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_atoms_mark_load"),
+    }
+}
+
+/// Calls `mark_store` of the Vesper library `atoms` (`vesper_atoms_mark_store`).
+pub fn mark_store(r: &Ring, i: u64, v: bool) -> Result<(), vesper_port_abi::RuntimeError> {
+    let mut arg_r = r.words;
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_atoms_mark_store` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_atoms_mark_store(arg_r.as_mut_ptr(), i as i64, v as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_atoms_mark_store"),
+    }
+}
+
+/// Calls `mark_swap` of the Vesper library `atoms` (`vesper_atoms_mark_swap`).
+pub fn mark_swap(r: &Ring, i: u64, v: bool) -> Result<bool, vesper_port_abi::RuntimeError> {
+    let mut arg_r = r.words;
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_atoms_mark_swap` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_atoms_mark_swap(arg_r.as_mut_ptr(), i as i64, v as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw != 0),
+        1 => Err(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_atoms_mark_swap"),
+    }
+}
+
+/// Calls `mark_xor` of the Vesper library `atoms` (`vesper_atoms_mark_xor`).
+pub fn mark_xor(r: &Ring, i: u64, v: bool) -> Result<bool, vesper_port_abi::RuntimeError> {
+    let mut arg_r = r.words;
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_atoms_mark_xor` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_atoms_mark_xor(arg_r.as_mut_ptr(), i as i64, v as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw != 0),
+        1 => Err(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_atoms_mark_xor"),
+    }
+}
+
 /// Calls `mid_add` of the Vesper library `atoms` (`vesper_atoms_mid_add`).
 pub fn mid_add(c: &Cells, v: i32) -> i32 {
     let mut arg_c = c.words;
@@ -415,6 +562,252 @@ pub fn mid_store(c: &Cells, v: i32) -> () {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_atoms_mid_store(arg_c.as_mut_ptr(), v as i64) };
     { let _ = raw; }
+}
+
+/// Calls `narrow_add` of the Vesper library `atoms` (`vesper_atoms_narrow_add`).
+pub fn narrow_add(r: &Ring, i: u64, v: i32) -> Result<i32, vesper_port_abi::RuntimeError> {
+    let mut arg_r = r.words;
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_atoms_narrow_add` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_atoms_narrow_add(arg_r.as_mut_ptr(), i as i64, v as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw as i32),
+        1 => Err(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_atoms_narrow_add"),
+    }
+}
+
+/// Calls `narrow_load` of the Vesper library `atoms` (`vesper_atoms_narrow_load`).
+pub fn narrow_load(r: &Ring, i: u64) -> Result<i32, vesper_port_abi::RuntimeError> {
+    let mut arg_r = r.words;
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_atoms_narrow_load` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_atoms_narrow_load(arg_r.as_mut_ptr(), i as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw as i32),
+        1 => Err(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_atoms_narrow_load"),
+    }
+}
+
+/// Calls `narrow_store` of the Vesper library `atoms` (`vesper_atoms_narrow_store`).
+pub fn narrow_store(r: &Ring, i: u64, v: i32) -> Result<(), vesper_port_abi::RuntimeError> {
+    let mut arg_r = r.words;
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_atoms_narrow_store` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_atoms_narrow_store(arg_r.as_mut_ptr(), i as i64, v as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_atoms_narrow_store"),
+    }
+}
+
+/// Calls `ring_cap` of the Vesper library `atoms` (`vesper_atoms_ring_cap`).
+pub fn ring_cap(r: &Ring) -> u64 {
+    let mut arg_r = r.words;
+    // SAFETY: `vesper_atoms_ring_cap` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_atoms_ring_cap(arg_r.as_mut_ptr()) };
+    raw as u64
+}
+
+/// Calls `ring_fill` of the Vesper library `atoms` (`vesper_atoms_ring_fill`).
+pub fn ring_fill(r: &Ring, base: u64) -> Result<(), vesper_port_abi::RuntimeError> {
+    let mut arg_r = r.words;
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_atoms_ring_fill` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_atoms_ring_fill(arg_r.as_mut_ptr(), base as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_atoms_ring_fill"),
+    }
+}
+
+/// Calls `ring_new` of the Vesper library `atoms` (`vesper_atoms_ring_new`).
+pub fn ring_new(cap: u64) -> Ring {
+    let mut result = [0u64; 4];
+    // SAFETY: `vesper_atoms_ring_new` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_atoms_ring_new(result.as_mut_ptr(), cap as i64) };
+    unsafe { Ring::from_words(&result[0..]) }
+}
+
+/// Calls `ring_sum` of the Vesper library `atoms` (`vesper_atoms_ring_sum`).
+pub fn ring_sum(r: &Ring) -> Result<u64, vesper_port_abi::RuntimeError> {
+    let mut arg_r = r.words;
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_atoms_ring_sum` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_atoms_ring_sum(arg_r.as_mut_ptr(), fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw as u64),
+        1 => Err(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_atoms_ring_sum"),
+    }
+}
+
+/// Calls `slot_add` of the Vesper library `atoms` (`vesper_atoms_slot_add`).
+pub fn slot_add(r: &Ring, i: u64, v: u64) -> Result<u64, vesper_port_abi::RuntimeError> {
+    let mut arg_r = r.words;
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_atoms_slot_add` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_atoms_slot_add(arg_r.as_mut_ptr(), i as i64, v as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw as u64),
+        1 => Err(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_atoms_slot_add"),
+    }
+}
+
+/// Calls `slot_add_many` of the Vesper library `atoms` (`vesper_atoms_slot_add_many`).
+pub fn slot_add_many(r: &Ring, i: u64, n: u64) -> Result<(), vesper_port_abi::RuntimeError> {
+    let mut arg_r = r.words;
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_atoms_slot_add_many` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_atoms_slot_add_many(arg_r.as_mut_ptr(), i as i64, n as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_atoms_slot_add_many"),
+    }
+}
+
+/// Calls `slot_and` of the Vesper library `atoms` (`vesper_atoms_slot_and`).
+pub fn slot_and(r: &Ring, i: u64, v: u64) -> Result<u64, vesper_port_abi::RuntimeError> {
+    let mut arg_r = r.words;
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_atoms_slot_and` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_atoms_slot_and(arg_r.as_mut_ptr(), i as i64, v as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw as u64),
+        1 => Err(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_atoms_slot_and"),
+    }
+}
+
+/// Calls `slot_cas` of the Vesper library `atoms` (`vesper_atoms_slot_cas`).
+pub fn slot_cas(r: &Ring, i: u64, current: u64, new: u64) -> Result<Result<u64, u64>, vesper_port_abi::RuntimeError> {
+    let mut result = [0u64; 2];
+    let mut arg_r = r.words;
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_atoms_slot_cas` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_atoms_slot_cas(result.as_mut_ptr(), arg_r.as_mut_ptr(), i as i64, current as i64, new as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(<Result<u64, u64> as Abi>::get(&result[0..])),
+        1 => Err(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_atoms_slot_cas"),
+    }
+}
+
+/// Calls `slot_load` of the Vesper library `atoms` (`vesper_atoms_slot_load`).
+pub fn slot_load(r: &Ring, i: u64) -> Result<u64, vesper_port_abi::RuntimeError> {
+    let mut arg_r = r.words;
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_atoms_slot_load` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_atoms_slot_load(arg_r.as_mut_ptr(), i as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw as u64),
+        1 => Err(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_atoms_slot_load"),
+    }
+}
+
+/// Calls `slot_or` of the Vesper library `atoms` (`vesper_atoms_slot_or`).
+pub fn slot_or(r: &Ring, i: u64, v: u64) -> Result<u64, vesper_port_abi::RuntimeError> {
+    let mut arg_r = r.words;
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_atoms_slot_or` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_atoms_slot_or(arg_r.as_mut_ptr(), i as i64, v as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw as u64),
+        1 => Err(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_atoms_slot_or"),
+    }
+}
+
+/// Calls `slot_store` of the Vesper library `atoms` (`vesper_atoms_slot_store`).
+pub fn slot_store(r: &Ring, i: u64, v: u64) -> Result<(), vesper_port_abi::RuntimeError> {
+    let mut arg_r = r.words;
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_atoms_slot_store` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_atoms_slot_store(arg_r.as_mut_ptr(), i as i64, v as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_atoms_slot_store"),
+    }
+}
+
+/// Calls `slot_sub` of the Vesper library `atoms` (`vesper_atoms_slot_sub`).
+pub fn slot_sub(r: &Ring, i: u64, v: u64) -> Result<u64, vesper_port_abi::RuntimeError> {
+    let mut arg_r = r.words;
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_atoms_slot_sub` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_atoms_slot_sub(arg_r.as_mut_ptr(), i as i64, v as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw as u64),
+        1 => Err(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_atoms_slot_sub"),
+    }
+}
+
+/// Calls `slot_swap` of the Vesper library `atoms` (`vesper_atoms_slot_swap`).
+pub fn slot_swap(r: &Ring, i: u64, v: u64) -> Result<u64, vesper_port_abi::RuntimeError> {
+    let mut arg_r = r.words;
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_atoms_slot_swap` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_atoms_slot_swap(arg_r.as_mut_ptr(), i as i64, v as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw as u64),
+        1 => Err(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_atoms_slot_swap"),
+    }
+}
+
+/// Calls `slot_xor` of the Vesper library `atoms` (`vesper_atoms_slot_xor`).
+pub fn slot_xor(r: &Ring, i: u64, v: u64) -> Result<u64, vesper_port_abi::RuntimeError> {
+    let mut arg_r = r.words;
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_atoms_slot_xor` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_atoms_slot_xor(arg_r.as_mut_ptr(), i as i64, v as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw as u64),
+        1 => Err(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_atoms_slot_xor"),
+    }
 }
 
 /// Calls `slots_add` of the Vesper library `atoms` (`vesper_atoms_slots_add`).
@@ -476,5 +869,27 @@ impl Cells {
     /// `cells_plain` (`vesper_atoms_cells_plain`).
     pub fn plain(&self) -> u64 {
         cells_plain(self)
+    }
+}
+
+impl Ring {
+    /// `ring_cap` (`vesper_atoms_ring_cap`).
+    pub fn cap(&self) -> u64 {
+        ring_cap(self)
+    }
+
+    /// `ring_fill` (`vesper_atoms_ring_fill`).
+    pub fn fill(&self, base: u64) -> Result<(), vesper_port_abi::RuntimeError> {
+        ring_fill(self, base)
+    }
+
+    /// `ring_new` (`vesper_atoms_ring_new`).
+    pub fn new(cap: u64) -> Ring {
+        ring_new(cap)
+    }
+
+    /// `ring_sum` (`vesper_atoms_ring_sum`).
+    pub fn sum(&self) -> Result<u64, vesper_port_abi::RuntimeError> {
+        ring_sum(self)
     }
 }
