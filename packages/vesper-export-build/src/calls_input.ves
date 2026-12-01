@@ -499,7 +499,11 @@ fn calls_input_from_lowered(
     put_world(in lw.low.ctx.world, inout o);
     lw.low.ctx.world.source_bases = bases;
     put_program_section_by_name(in lw.low.program, in lw.low.ctx.names, inout o);
-    if !put_section(in lw, in effect_types, in root_syms, optimize, in views, library, inout o) {
+    // The calls section and the facts after it go to their own buffer: put
+    // after the rest in `o`, they made it double (a dead 256 MB copy and a
+    // 512 MB buffer for hybrid_driver), and the bytes are written from both.
+    let mut tail: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if !put_section(in lw, in effect_types, in root_syms, optimize, in views, library, inout tail) {
         return CallsInput {
             declined: CALLS_FEATURES,
             err: err,
@@ -513,13 +517,18 @@ fn calls_input_from_lowered(
     }
     // The foreign-call facts after the calls section, which
     // @vesper/native-lib hands its body plans (#2751).
-    put_foreign_facts(in lw.low.program, in lw.low.ctx.names, inout lw.foreign, in os, inout o);
+    put_foreign_facts(in lw.low.program, in lw.low.ctx.names, inout lw.foreign, in os, inout tail);
     // Then the handler facts, keyed by pool row (#2831).
-    put_handler_facts(in lw.low, inout o);
+    put_handler_facts(in lw.low, inout tail);
+    let head_words = o.len();
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    bytes.resize(wrapping_mul(o.len(), WORD_BYTES), 0);
-    for i in 0..o.len() {
+    bytes.resize(wrapping_mul(wrapping_add(head_words, tail.len()), WORD_BYTES), 0);
+    for i in 0..head_words {
         let ok = bytes.try_write_u64_le(wrapping_mul(i, WORD_BYTES), u64_at(in o, i));
+    }
+    for i in 0..tail.len() {
+        let at = wrapping_mul(wrapping_add(head_words, i), WORD_BYTES);
+        let ok = bytes.try_write_u64_le(at, u64_at(in tail, i));
     }
     CallsInput {
         declined: CALLS_OK,
