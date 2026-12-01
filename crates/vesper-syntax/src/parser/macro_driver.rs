@@ -21,6 +21,7 @@ fn parser<'a>(
         span: end..end,
     });
     let item_names = super::contextual_item_names(&owned, source, false);
+    let capture_types = super::generators::has_inline_generators(source, &owned);
     Ok(Parser {
         surface: false,
         defer_constants: false,
@@ -35,6 +36,7 @@ fn parser<'a>(
         no_struct: false,
         row_names: Default::default(),
         bound_values: item_names.into(),
+        capture_types,
         model_uses: vec![],
         trait_bounds: vec![],
         uses: vec![],
@@ -44,7 +46,9 @@ fn parser<'a>(
         effect_aliases: vec![],
         conditional_bindings: None,
         extra_items: vec![],
+        function_results: Default::default(),
         generator_suspensions: None,
+        generator_nodes: 0,
         new_constants: vec![],
         pending_bounds: vec![],
         limits: ParseLimits {

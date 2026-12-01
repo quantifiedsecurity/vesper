@@ -8,16 +8,28 @@
 //! records the trail length, and leaving it removes exactly the names added
 //! since. Membership stays a hash lookup.
 
+use crate::ast::{Pass, Span, Type};
 use std::collections::{BTreeSet, HashMap};
 
 #[derive(Debug, Default)]
 pub(crate) struct ScopedNames {
-    /// How many live bindings carry each name; a name is bound while its
-    /// count is above zero.
-    counts: HashMap<String, usize>,
-    /// Every insertion since construction, in order, so a scope can undo its
-    /// own insertions.
-    trail: Vec<String>,
+    bindings: HashMap<String, Binding>,
+    /// Each insertion records the binding it shadowed, if any.
+    trail: Vec<(String, Option<Binding>)>,
+}
+
+#[derive(Debug)]
+enum Binding {
+    Global,
+    Local(Option<Box<Capture>>),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Capture {
+    pub(crate) ty: Type,
+    pub(crate) pass: Pass,
+    pub(crate) span: Span,
+    pub(crate) mutable: bool,
 }
 
 /// A scope entry point returned by [`ScopedNames::mark`].
@@ -27,16 +39,23 @@ pub(crate) struct Mark(usize);
 
 impl ScopedNames {
     pub(crate) fn contains(&self, name: &str) -> bool {
-        self.counts.contains_key(name)
+        self.bindings.contains_key(name)
     }
     pub(crate) fn insert(&mut self, name: String) {
-        *self.counts.entry(name.clone()).or_insert(0) += 1;
-        self.trail.push(name);
+        self.bind(name, Binding::Local(None));
     }
-    pub(crate) fn extend(&mut self, names: impl IntoIterator<Item = String>) {
-        for name in names {
-            self.insert(name);
+    pub(crate) fn insert_typed(&mut self, name: String, capture: Capture) {
+        self.bind(name, Binding::Local(Some(Box::new(capture))));
+    }
+    pub(crate) fn capture(&self, name: &str) -> Option<Option<&Capture>> {
+        match self.bindings.get(name)? {
+            Binding::Global => None,
+            Binding::Local(capture) => Some(capture.as_deref()),
         }
+    }
+    fn bind(&mut self, name: String, binding: Binding) {
+        let shadowed = self.bindings.insert(name.clone(), binding);
+        self.trail.push((name, shadowed));
     }
     /// Enters a scope.
     pub(crate) fn mark(&self) -> Mark {
@@ -46,25 +65,28 @@ impl ScopedNames {
     /// added. Equivalent to restoring a clone taken when `mark` was made.
     pub(crate) fn restore(&mut self, mark: Mark) {
         while self.trail.len() > mark.0 {
-            let Some(name) = self.trail.pop() else { break };
-            if let Some(count) = self.counts.get_mut(&name) {
-                *count -= 1;
-                if *count == 0 {
-                    self.counts.remove(&name);
-                }
+            let Some((name, shadowed)) = self.trail.pop() else {
+                break;
+            };
+            if let Some(shadowed) = shadowed {
+                self.bindings.insert(name, shadowed);
+            } else {
+                self.bindings.remove(&name);
             }
         }
     }
     /// The bound names in order, for contexts stored past this parse.
     pub(crate) fn to_set(&self) -> BTreeSet<String> {
-        self.counts.keys().cloned().collect()
+        self.bindings.keys().cloned().collect()
     }
 }
 
 impl From<BTreeSet<String>> for ScopedNames {
     fn from(names: BTreeSet<String>) -> Self {
         let mut scoped = Self::default();
-        scoped.extend(names);
+        for name in names {
+            scoped.bind(name, Binding::Global);
+        }
         scoped
     }
 }

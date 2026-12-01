@@ -946,6 +946,7 @@ fn key_segment(t: &Type) -> String {
             "3-0-{}-2",
             ts.iter().map(key_segment).collect::<Vec<_>>().join("-1-")
         ),
+        Type::Row(e) if *e == Effects::default() => "4-0-2".into(),
         Type::Row(e) => format!(
             "4-0-{}-2",
             e.instances

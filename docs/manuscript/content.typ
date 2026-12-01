@@ -1683,7 +1683,7 @@ pub trait Sink[T] {
 }
 ```
 
-The Rust front end makes these traits and `Emit` available on demand. Explicit imports from `@vesper-std/stream` and implicit references resolve to the same declarations when that package is loaded. Source declarations and imports can shadow the implicit names. In the generator design, an affine generator conforms to `EffStream[T, r]` for its step row, and to `Stream[T]` when the row is empty. If its pure item type is `Result[U, E]`, its `TryStream[U, E]` projection maps exhaustion to `Ok(None)`, a yielded `Ok(u)` to `Ok(Some(u))`, and a yielded `Err(e)` to `Err(e)`.
+The Rust front end makes these traits and `Emit` available on demand. Explicit imports from `@vesper-std/stream` and implicit references resolve to the same declarations when that package is loaded. Source declarations and imports can shadow the implicit names. The front end synthesizes `EffStream[T, r]` for an affine generator's step row and `Stream[T]` when the row is empty. For a pure generator with a declared `Result[U, E]` item type it also synthesizes `TryStream[U, E]`. Its projection maps exhaustion to `Ok(None)`, a yielded `Ok(u)` to `Ok(Some(u))`, and a yielded `Err(e)` to `Err(e)`.
 
 `@vesper-std/stream` groups operations by how they drive the source. Sources include `Empty`, `Once`, `RepeatN`, `Counter` and `SeqStream`. Lazy adapters include `Take`, `Skip`, `StepBy`, `Enumerate`, `Chain`, `Zip`, `Peekable` and `Chunks`. `Chunks` exposes an inherent `next` that returns a `ChunkSeq` batch. `intersperse_seq`, `sliding_pairs` and `running_sums` use explicit state records with ordinary `next` methods. Terminals include `fold`, `try_fold`, `for_each`, `count`, `sum_i64`, `any_stream`, `all_stream`, `find`, `nth`, `last`, `collect_seq` and `try_collect_seq`. `pipe_to_sink` sends every item in order and calls `flush` on exhaustion. `SeqSink` gathers the items in a sequence.
 
@@ -2976,7 +2976,7 @@ next(inout frame):
     return Some(i)
 ```
 
-The Rust front end lowers suspension in statement-position blocks, conditionals, matches, and `while` and `loop` bodies. It uses distinct local names for shadowed bindings and computes liveness before generating the dispatch loop. Known affine slot types move through `replace`. The straight-line copy subset also supports Lean extraction. Standalone Stage 2 Wasm lowering, typed linear slots, extraction of cyclic state machines, and a proof connecting the lowering to compiled execution remain open.
+The Rust front end lowers named generators, supported inherent generator methods, and inline generators with known capture types. It can infer omitted item types from literals, known bindings and functions. Suspension in statement-position blocks, conditionals, matches, and `while` and `loop` bodies uses distinct local names for shadowed bindings and computes liveness before generating the dispatch loop. Known affine slot types move through `replace`. Delegation polls an owned source or a mutable place in the frame once per delegated item and continues the enclosing generator when the source is exhausted. The straight-line copy subset also supports Lean extraction. Full type inference, suspension in `for` bodies, standalone Stage 2 Wasm lowering, typed linear slots, extraction of cyclic state machines, and a proof connecting the lowering to compiled execution remain open.
 
 == 9. Prophecy-Free Lean 4 Verification Extractor
 <ch-8>

@@ -8,6 +8,8 @@ const GEN: &str = "gen";
 const YIELD: &str = "yield";
 const FROM: &str = "from";
 const YIELD_MARKER: &str = "$generator_yield";
+const DELEGATE_MARKER: &str = "$generator_yield_from";
+const BORROW_DELEGATE_MARKER: &str = "$generator_yield_from_inout";
 const RECEIVER: &str = "$generator_self";
 const STATE: &str = GENERATOR_STATE_FIELD;
 const PC: &str = "$generator_pc";
@@ -16,8 +18,91 @@ const ITEM: &str = "$generator_item";
 const DONE: i128 = -1;
 const OPTION_NONE: &str = "Option::None";
 const OPTION_SOME: &str = "Option::Some";
+pub(super) const INLINE_PREFIX: &str = "_generator_inline_";
+
+struct GeneratorBody {
+    mode: Mode,
+    effects: Effects,
+    body: Expr,
+    suspensions: usize,
+    mode_span: Span,
+}
+
+fn inline_follower(token: K) -> bool {
+    matches!(token, K::Arrow | K::Eff | K::LBrace)
+}
+
+pub(super) fn has_inline_generators(source: &str, tokens: &[crate::lexer::Token]) -> bool {
+    if !source.contains(GEN) {
+        return false;
+    }
+    let mut previous_was_gen = false;
+    for token in tokens.iter().filter(|token| !token.kind.trivia()) {
+        if previous_was_gen && inline_follower(token.kind) {
+            return true;
+        }
+        previous_was_gen = token.kind == K::Lower && &source[token.span.clone()] == GEN;
+    }
+    false
+}
 
 impl Parser<'_> {
+    pub(super) fn bind_generator_parameters(&mut self, params: &[Param]) {
+        for param in params {
+            if self.capture_types {
+                self.bound_values.insert_typed(
+                    param.name.clone(),
+                    super::scope::Capture {
+                        ty: param.ty.clone(),
+                        pass: param.pass,
+                        span: param.span.clone(),
+                        mutable: false,
+                    },
+                );
+            } else {
+                self.bound_values.insert(param.name.clone());
+            }
+        }
+    }
+
+    pub(super) fn bind_generator_local(
+        &mut self,
+        pat: &Pattern,
+        ty: &Type,
+        value: &Expr,
+        mutable: bool,
+    ) {
+        if self.capture_types
+            && let PatternKind::Bind(name) = &pat.kind
+        {
+            let ty = if *ty == Type::Infer {
+                flow::estimate_type(
+                    value,
+                    &|name| {
+                        self.bound_values
+                            .capture(name)
+                            .flatten()
+                            .map(|capture| capture.ty.clone())
+                    },
+                    &self.function_results,
+                )
+            } else {
+                ty.clone()
+            };
+            self.bound_values.insert_typed(
+                name.clone(),
+                super::scope::Capture {
+                    ty,
+                    pass: Pass::Sink,
+                    span: pat.span.clone(),
+                    mutable,
+                },
+            );
+        } else {
+            super::pattern_bindings(pat, &mut self.bound_values);
+        }
+    }
+
     fn generator_keyword(&mut self) {
         self.trivia();
         self.builder.start_node(GENERATOR_KEYWORD);
@@ -29,6 +114,140 @@ impl Parser<'_> {
         let head =
             offset + usize::from(matches!(self.nth(offset), K::Copy | K::Affine | K::Linear));
         self.at_word(head, GEN) && self.nth(head + 1) == K::Fn
+    }
+
+    pub(super) fn at_inherent_generator(&self) -> bool {
+        self.at_generator_item(usize::from(self.at_word(0, "pub")))
+    }
+
+    pub(super) fn at_generator_expression(&self) -> bool {
+        let head = usize::from(matches!(self.kind(), K::Copy | K::Affine | K::Linear));
+        self.at_word(head, GEN)
+            && inline_follower(self.nth(head + 1))
+            && !(self.no_struct && self.nth(head + 1) == K::LBrace)
+    }
+
+    fn generator_body(&mut self, mode: Mode, effects: Effects, mode_span: Span) -> GeneratorBody {
+        let outer = self.generator_suspensions.replace(0);
+        let body = self.block();
+        let suspensions = std::mem::replace(&mut self.generator_suspensions, outer)
+            .expect("generator body retains its suspension scope");
+        GeneratorBody {
+            mode,
+            effects,
+            body,
+            suspensions,
+            mode_span,
+        }
+    }
+
+    pub(super) fn inline_generator(&mut self) -> Expr {
+        let mode_span = self.span();
+        let start = self.start();
+        let mode = self.mode().unwrap_or(Mode::Affine);
+        self.generator_keyword();
+        let result = if self.eat(K::Arrow) {
+            self.ty()
+        } else {
+            Type::Infer
+        };
+        let effects = self.effects();
+        let mut generator = self.generator_body(mode, effects, mode_span);
+        let span = start..self.end();
+        if self.surface {
+            return expr(
+                ExprKind::Closure {
+                    params: vec![],
+                    mode: Some(mode),
+                    result,
+                    effects: generator.effects,
+                    infer_effects: false,
+                    body: Box::new(generator.body),
+                },
+                &span,
+            );
+        }
+
+        let mut params = Vec::new();
+        let mut arguments = Vec::new();
+        let mut mutable_captures = Vec::new();
+        for binding in free_names(&generator.body) {
+            let Some(capture) = self
+                .bound_values
+                .capture(&binding)
+                .map(|value| value.cloned())
+            else {
+                continue;
+            };
+            let Some(capture) = capture.filter(|capture| capture.ty != Type::Infer) else {
+                self.diagnostic(Diagnostic::new(
+                    "E0200",
+                    format!("add a type annotation to the captured binding `{binding}`"),
+                    span.clone(),
+                ));
+                return expr(ExprKind::Tuple(vec![]), &span);
+            };
+            if capture.mutable {
+                let mut init = bind(&binding, capture.ty.clone(), name(&binding, &span), &span);
+                if let Statement::Let { mutable, .. } = &mut init {
+                    *mutable = true;
+                }
+                mutable_captures.push(init);
+            }
+            let arg_span = self.generator_span(&span);
+            arguments.push(Arg {
+                pass: capture.pass,
+                explicit: true,
+                expr: name(&binding, &arg_span),
+                projections: vec![],
+            });
+            params.push(Param {
+                name: binding,
+                pass: capture.pass,
+                projections: vec![],
+                projection_passes: vec![],
+                ty: capture.ty,
+                span: capture.span,
+            });
+        }
+        if let ExprKind::Block { statements, .. } = &mut generator.body.kind {
+            statements.splice(..0, mutable_captures);
+        }
+        let mut constructor_name = format!("{INLINE_PREFIX}{start}");
+        while self.bound_values.contains(&constructor_name) {
+            constructor_name.push('_');
+        }
+        let constructor = self.lower_generator(
+            Function {
+                name: constructor_name.clone(),
+                fip: false,
+                generics: vec![],
+                params,
+                result,
+                effects: Effects::default(),
+                body: None,
+                span: span.clone(),
+            },
+            generator,
+            None,
+        );
+        self.function_results
+            .insert(constructor_name.clone(), constructor.result.clone());
+        self.extra_items.push(Item::Function(Box::new(constructor)));
+        let callee = name(&constructor_name, &self.generator_span(&span));
+        expr(
+            ExprKind::Call {
+                callee: Box::new(callee),
+                types: vec![],
+                args: arguments,
+            },
+            &span,
+        )
+    }
+
+    fn generator_span(&mut self, origin: &Span) -> Span {
+        self.generator_nodes += 1;
+        origin.start..self.source.len() + self.generator_nodes
     }
 
     pub(super) fn at_yield(&self) -> bool {
@@ -65,10 +284,16 @@ impl Parser<'_> {
             )
         };
         let delegate = self.at_word(0, FROM) && !bare(self.nth(1));
-        if delegate {
+        let marker = if delegate {
             self.generator_keyword();
-            self.eat(K::Inout);
-        }
+            if self.eat(K::Inout) {
+                BORROW_DELEGATE_MARKER
+            } else {
+                DELEGATE_MARKER
+            }
+        } else {
+            YIELD_MARKER
+        };
         let value = if bare(self.kind()) {
             Expr {
                 kind: ExprKind::Tuple(vec![]),
@@ -84,39 +309,39 @@ impl Parser<'_> {
                 "`yield` is only allowed in a generator body outside closures and handlers",
                 span.clone(),
             )),
-            Some(suspensions) => {
-                *suspensions += 1;
-                if delegate && !self.surface {
-                    self.diagnostic(Diagnostic::new(
-                        "E0002",
-                        "generator delegation is not supported yet",
-                        span.clone(),
-                    ));
-                }
-            }
+            Some(suspensions) => *suspensions += 1,
         }
         Expr {
-            kind: ExprKind::Unary(YIELD_MARKER.into(), Box::new(value)),
+            kind: ExprKind::Unary(marker.into(), Box::new(value)),
             span,
         }
     }
 
-    pub(super) fn generator_function(&mut self, start: usize) -> Function {
+    pub(super) fn generator_function(
+        &mut self,
+        start: usize,
+        owner: Option<(&Type, &[Generic])>,
+    ) -> Function {
         let mode_span = self.span();
         let mode = self.mode().unwrap_or(Mode::Affine);
         self.generator_keyword();
         let old_rows = self.row_names.clone();
         let old_values = self.bound_values.mark();
-        let header = self.function_header();
-        let outer = self.generator_suspensions.replace(0);
-        let body = self.block();
-        let suspensions = std::mem::replace(&mut self.generator_suspensions, outer)
-            .expect("generator body retains its suspension scope");
+        let mut header = self.function_header_with_default(Type::Infer);
+        if let Some((owner, _)) = owner
+            && let Some(receiver) = header.params.first_mut()
+            && receiver.name == "self"
+            && (receiver.ty == Type::Infer || receiver.ty.name() == "Self")
+        {
+            receiver.ty = owner.clone();
+            self.bind_generator_parameters(std::slice::from_ref(receiver));
+        }
+        let generator = self.generator_body(mode, header.effects, mode_span);
         self.row_names = old_rows;
         self.bound_values.restore(old_values);
         let span = start..self.end();
 
-        let mut constructor = Function {
+        let constructor = Function {
             name: header.name,
             fip: false,
             generics: header.generics,
@@ -126,6 +351,23 @@ impl Parser<'_> {
             body: None,
             span: span.clone(),
         };
+        self.lower_generator(constructor, generator, owner)
+    }
+
+    fn lower_generator(
+        &mut self,
+        mut constructor: Function,
+        generator: GeneratorBody,
+        owner: Option<(&Type, &[Generic])>,
+    ) -> Function {
+        let GeneratorBody {
+            mode,
+            effects,
+            body,
+            suspensions,
+            mode_span,
+        } = generator;
+        let span = constructor.span.clone();
         if mode == Mode::Copy {
             self.diagnostic(Diagnostic::new(
                 "E0002",
@@ -138,10 +380,19 @@ impl Parser<'_> {
             constructor.body = Some(body);
             return constructor;
         }
-        if !constructor.generics.is_empty() {
+        if constructor.result == Type::Infer {
+            match flow::infer_item_type(body.clone(), &constructor.params, &self.function_results) {
+                Ok(ty) => constructor.result = ty,
+                Err(diagnostic) => {
+                    self.diagnostic(diagnostic);
+                    return constructor;
+                }
+            }
+        }
+        if owner.is_some_and(|(_, generics)| !generics.is_empty()) {
             self.diagnostic(Diagnostic::new(
                 "E0002",
-                "generic generator lowering is not supported yet",
+                "generator methods on generic receivers require generic implementation lowering",
                 span,
             ));
             return constructor;
@@ -176,8 +427,39 @@ impl Parser<'_> {
         }
 
         let item_type = constructor.result.clone();
-        let state_name = format!("Gen${}", constructor.name);
-        let state_type = Type::named(&state_name);
+        // Pact type identifiers require ASCII identifier characters. Type
+        // declarations in source start uppercase, which keeps this private.
+        let mut state_name = match owner {
+            Some((owner, _)) => {
+                let owner = owner.name();
+                let identifier = owner
+                    .bytes()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
+                format!("_generator_method_frame_{identifier}_{}", constructor.name)
+            }
+            None => frame_name(&constructor.name),
+        };
+        while self.bound_values.contains(&state_name) {
+            state_name.push('_');
+        }
+        let state_type = Type::Named(
+            state_name.clone(),
+            constructor
+                .generics
+                .iter()
+                .map(|generic| {
+                    if generic.row {
+                        Type::Row(Effects {
+                            instances: vec![],
+                            tail: Some(generic.name.clone()),
+                        })
+                    } else {
+                        Type::named(&generic.name)
+                    }
+                })
+                .collect(),
+        );
         let straight = if constructor
             .params
             .iter()
@@ -193,7 +475,7 @@ impl Parser<'_> {
                 state_type.clone(),
                 &constructor.params,
                 item_type,
-                header.effects,
+                effects,
                 steps,
                 &slots,
                 &span,
@@ -201,13 +483,16 @@ impl Parser<'_> {
             Ok((0, slots, next))
         } else {
             flow::lower(
-                state_type.clone(),
-                &constructor.params,
-                item_type,
-                header.effects,
+                flow::Header {
+                    state_type: state_type.clone(),
+                    params: &constructor.params,
+                    item_type,
+                    effects,
+                    mode,
+                    span: &span,
+                },
                 body,
-                mode,
-                &span,
+                &self.function_results,
             )
         };
         let (entry, slots, next) = match lowered {
@@ -217,9 +502,11 @@ impl Parser<'_> {
                 return constructor;
             }
         };
-        let (adt, mut initial) =
+        let (mut adt, mut initial) =
             state(&state_name, mode, &constructor.params, &slots, entry, &span);
+        adt.generics = constructor.generics.clone();
         let mut methods = vec![next];
+        let mut conformances = Vec::new();
         if mode == Mode::Linear {
             methods.push(drain_method(
                 state_type.clone(),
@@ -227,31 +514,43 @@ impl Parser<'_> {
                 &span,
             ));
             methods.push(exhaust_method(&adt, state_type.clone(), &span));
+        } else {
+            conformances =
+                stream_conformances(&state_type, &constructor.generics, &methods[0], &span);
         }
         // Checked types, calls and moves use expression spans as keys. Keep
         // user expression locations and give each generated expression its
         // own key, anchored to this declaration after package assembly.
-        let mut end = self.source.len();
         let mut mark = |node: &mut Expr| {
             if node.span == span {
-                end += 1;
-                node.span.end = end;
+                node.span = self.generator_span(&span);
             }
         };
         super::walk_exprs(&mut initial, &mut mark);
         for method in &mut methods {
             super::function_exprs(method, &mut mark);
         }
+        for conformance in &mut conformances {
+            for method in &mut conformance.methods {
+                super::function_exprs(method, &mut mark);
+            }
+        }
         constructor.result = state_type.clone();
         constructor.body = Some(initial);
         self.extra_items.push(Item::Adt(adt));
         self.extra_items.push(Item::Impl {
             ty: state_type,
-            generics: vec![],
+            generics: constructor.generics.clone(),
             methods,
         });
+        self.extra_items
+            .extend(conformances.into_iter().map(Item::Conformance));
         constructor
     }
+}
+
+fn frame_name(constructor: &str) -> String {
+    format!("_generator_frame_{constructor}")
 }
 
 fn is_view(ty: &Type) -> bool {
@@ -468,16 +767,164 @@ fn option(ty: Type) -> Type {
 }
 
 fn some(value: Expr, ty: Type, span: &Span) -> Expr {
+    payload_constructor(OPTION_SOME, vec![ty], value, span)
+}
+
+fn payload_constructor(constructor: &str, types: Vec<Type>, value: Expr, span: &Span) -> Expr {
     expr(
         ExprKind::Call {
-            callee: Box::new(name(OPTION_SOME, span)),
-            types: vec![ty],
+            callee: Box::new(name(constructor, span)),
+            types,
             args: vec![Arg {
                 pass: Pass::Sink,
                 explicit: true,
                 expr: value,
                 projections: vec![],
             }],
+        },
+        span,
+    )
+}
+
+fn step_source(place: Expr, span: &Span) -> Expr {
+    let receiver = expr(
+        ExprKind::Unary(Pass::Inout.receiver_marker().into(), Box::new(place)),
+        span,
+    );
+    expr(
+        ExprKind::Call {
+            callee: Box::new(expr(
+                ExprKind::Field(Box::new(receiver), "next".into()),
+                span,
+            )),
+            types: vec![],
+            args: vec![],
+        },
+        span,
+    )
+}
+
+fn stream_conformances(
+    state_type: &Type,
+    generics: &[Generic],
+    next: &Function,
+    span: &Span,
+) -> Vec<Conformance> {
+    let Type::Named(_, option_args) = &next.result else {
+        unreachable!()
+    };
+    let item = &option_args[0];
+    let make = |stream_trait: &str, args: Vec<Type>, method| Conformance {
+        kind: ConformanceKind::Canonical,
+        generics: generics.to_vec(),
+        trait_ref: TraitRef {
+            package: None,
+            name: format!("{GENERATOR_STREAM_TRAIT_PREFIX}{stream_trait}"),
+            args,
+            span: span.clone(),
+        },
+        self_ty: state_type.clone(),
+        where_clauses: vec![],
+        assoc: vec![],
+        methods: vec![method],
+        span: span.clone(),
+    };
+    let mut receiver_param = next.params[0].clone();
+    receiver_param.name = "self".into();
+    let receiver = expr(
+        ExprKind::Unary(
+            Pass::Inout.receiver_marker().into(),
+            Box::new(name("self", span)),
+        ),
+        span,
+    );
+    let step = expr(
+        ExprKind::Call {
+            callee: Box::new(expr(
+                ExprKind::Field(Box::new(receiver), next.name.clone()),
+                span,
+            )),
+            types: vec![],
+            args: vec![],
+        },
+        span,
+    );
+    let mut method = Function {
+        name: next.name.clone(),
+        fip: false,
+        generics: vec![],
+        params: vec![receiver_param],
+        result: next.result.clone(),
+        effects: next.effects.clone(),
+        body: Some(step.clone()),
+        span: span.clone(),
+    };
+    let mut instances = vec![make(
+        "EffStream",
+        vec![item.clone(), Type::Row(next.effects.clone())],
+        method.clone(),
+    )];
+    if next.effects == Effects::default() {
+        instances.push(make("Stream", vec![item.clone()], method.clone()));
+        if let Type::Named(result, args) = item
+            && result == "Result"
+            && let [ok, err] = args.as_slice()
+        {
+            method.name = "try_next".into();
+            method.result = Type::Named("Result".into(), vec![option(ok.clone()), err.clone()]);
+            method.body = Some(try_projection(step, ok, err, span));
+            instances.push(make("TryStream", args.clone(), method));
+        }
+    }
+    instances
+}
+
+fn try_projection(step: Expr, ok: &Type, err: &Type, span: &Span) -> Expr {
+    const RESULT_OK: &str = "Result::Ok";
+    const RESULT_ERR: &str = "Result::Err";
+    let pattern = |kind| Pattern {
+        kind,
+        span: span.clone(),
+        integer_kind: None,
+        float_kind: None,
+    };
+    let (some_item, done) =
+        super::option_pattern_pair(pattern(PatternKind::Bind(ITEM.into())), span);
+    let payload = |constructor: &str| {
+        pattern(PatternKind::Constructor {
+            name: constructor.into(),
+            fields: vec![("0".into(), pattern(PatternKind::Bind(ITEM.into())))],
+            named: false,
+        })
+    };
+    let wrap = |constructor: &str, value| {
+        payload_constructor(
+            constructor,
+            vec![option(ok.clone()), err.clone()],
+            value,
+            span,
+        )
+    };
+    let projection = expr(
+        ExprKind::Match {
+            value: Box::new(name(ITEM, span)),
+            arms: vec![
+                (
+                    payload(RESULT_OK),
+                    wrap(RESULT_OK, some(name(ITEM, span), ok.clone(), span)),
+                ),
+                (payload(RESULT_ERR), wrap(RESULT_ERR, name(ITEM, span))),
+            ],
+        },
+        span,
+    );
+    expr(
+        ExprKind::Match {
+            value: Box::new(step),
+            arms: vec![
+                (some_item, projection),
+                (done, wrap(RESULT_OK, none(span.clone()))),
+            ],
         },
         span,
     )

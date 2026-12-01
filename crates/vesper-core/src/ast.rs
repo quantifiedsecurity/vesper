@@ -789,6 +789,7 @@ pub const CHECKED_INDEX_MUT: &str = "$checked_index_mut";
 /// Private consuming method used when an owned linear generator is exhausted.
 pub const GENERATOR_EXHAUST_METHOD: &str = "$generator_exhaust";
 pub const GENERATOR_STATE_FIELD: &str = "$generator_state";
+pub const GENERATOR_STREAM_TRAIT_PREFIX: &str = "$generator_trait_";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum ExprKind {

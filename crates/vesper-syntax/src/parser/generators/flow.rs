@@ -8,6 +8,7 @@ enum Exit {
     Done,
     Jump(BlockId),
     Yield(Expr, BlockId),
+    Delegate(Expr, BlockId),
     Branch(Expr, BlockId, BlockId),
     Match(Expr, Vec<(Pattern, BlockId)>),
 }
@@ -16,7 +17,9 @@ impl Exit {
     fn successors(&self, mut visit: impl FnMut(BlockId, Option<&Pattern>)) {
         match self {
             Self::Done => {}
-            Self::Jump(target) | Self::Yield(_, target) => visit(*target, None),
+            Self::Jump(target) | Self::Yield(_, target) | Self::Delegate(_, target) => {
+                visit(*target, None)
+            }
             Self::Branch(_, yes, no) => {
                 visit(*yes, None);
                 visit(*no, None);
@@ -31,9 +34,10 @@ impl Exit {
 
     fn operand(&self) -> Option<&Expr> {
         match self {
-            Self::Yield(value, _) | Self::Branch(value, _, _) | Self::Match(value, _) => {
-                Some(value)
-            }
+            Self::Yield(value, _)
+            | Self::Delegate(value, _)
+            | Self::Branch(value, _, _)
+            | Self::Match(value, _) => Some(value),
             _ => None,
         }
     }
@@ -55,37 +59,29 @@ struct Graph {
     blocks: Vec<Block>,
 }
 
+pub(super) struct Header<'a> {
+    pub(super) state_type: Type,
+    pub(super) params: &'a [Param],
+    pub(super) item_type: Type,
+    pub(super) effects: Effects,
+    pub(super) mode: Mode,
+    pub(super) span: &'a Span,
+}
+
 pub(super) fn lower(
-    state_type: Type,
-    params: &[Param],
-    item_type: Type,
-    effects: Effects,
+    header: Header<'_>,
     mut body: Expr,
-    mode: Mode,
-    span: &Span,
+    function_results: &BTreeMap<String, Type>,
 ) -> Result<(i128, Vec<Slot>, Function), Diagnostic> {
-    let mut bindings = Bindings {
-        locals: params
-            .iter()
-            .filter(|param| !is_copy_scalar_or_tuple(&param.ty))
-            .map(|param| {
-                (
-                    param.name.clone(),
-                    Local {
-                        span: param.span.clone(),
-                        ty: param.ty.clone(),
-                        mutable: false,
-                        simple: true,
-                        slot: None,
-                    },
-                )
-            })
-            .collect(),
-        params: params
-            .iter()
-            .map(|p| (p.name.clone(), p.ty.clone()))
-            .collect(),
-    };
+    let Header {
+        state_type,
+        params,
+        item_type,
+        effects,
+        mode,
+        span,
+    } = header;
+    let mut bindings = Bindings::new(params, function_results);
     bindings.rename(&mut body, &BTreeMap::new());
     let mut graph = Graph::default();
     let done = graph.push(vec![], Exit::Done);
@@ -182,6 +178,16 @@ impl Graph {
                 validate_ordinary(&item, targets)?;
                 self.push(vec![], Exit::Yield(*item, next))
             }
+            ExprKind::Unary(op, source) if op == BORROW_DELEGATE_MARKER => {
+                if !is_place(&source) {
+                    return Err(Diagnostic::new(
+                        "E0320",
+                        "borrowed generator delegation requires a mutable local or field place",
+                        source.span.clone(),
+                    ));
+                }
+                self.push(vec![], Exit::Delegate(*source, next))
+            }
             ExprKind::If {
                 condition,
                 then,
@@ -245,7 +251,12 @@ impl Graph {
         }
         for id in 0..self.blocks.len() {
             while let Exit::Jump(target) = self.blocks[id].exit {
-                if target == id || incoming[target] != 1 {
+                // A delegation resumes at its own poll. Its initializer
+                // belongs to the predecessor, which runs just once.
+                if target == id
+                    || incoming[target] != 1
+                    || matches!(self.blocks[target].exit, Exit::Delegate(..))
+                {
                     break;
                 }
                 let exit = std::mem::replace(&mut self.blocks[target].exit, Exit::Done);
@@ -347,7 +358,7 @@ impl Graph {
                 .collect();
             let saved = restore_slots(&live[pc], slots, &mut statements, span);
             statements.extend(block.statements);
-            let body = dispatch.block(statements, dispatch.exit(block.exit));
+            let body = dispatch.block(statements, dispatch.exit(pc, block.exit));
             let body = if let Some((value, saved)) = saved {
                 expr(
                     ExprKind::Match {
@@ -401,22 +412,29 @@ struct Dispatch<'a> {
 }
 
 impl Dispatch<'_> {
-    fn exit(&self, exit: Exit) -> Expr {
+    fn exit(&self, pc: BlockId, exit: Exit) -> Expr {
         match exit {
             Exit::Done => self.finish(none(self.span.clone())),
             Exit::Jump(target) => self.jump(target),
             Exit::Yield(item, target) => {
                 let item_span = item.span.clone();
-                let mut statements = vec![bind(ITEM, self.item_type.clone(), item, &item_span)];
-                statements.extend(self.save(target));
-                statements.push(set_state(target as i128, self.span));
-                self.block(
-                    statements,
-                    self.finish(some(
-                        name(ITEM, self.span),
-                        self.item_type.clone(),
-                        self.span,
-                    )),
+                let statements = vec![bind(ITEM, self.item_type.clone(), item, &item_span)];
+                self.suspend(statements, target)
+            }
+            Exit::Delegate(source, next) => {
+                let (some_item, done) = super::super::option_pattern_pair(
+                    self.pattern(PatternKind::Bind(ITEM.into())),
+                    self.span,
+                );
+                expr(
+                    ExprKind::Match {
+                        value: Box::new(step_source(source, self.span)),
+                        arms: vec![
+                            (some_item, self.suspend(vec![], pc)),
+                            (done, self.jump(next)),
+                        ],
+                    },
+                    self.span,
                 )
             }
             Exit::Branch(condition, yes, no) => expr(
@@ -438,6 +456,13 @@ impl Dispatch<'_> {
                 self.span,
             ),
         }
+    }
+
+    fn suspend(&self, mut statements: Vec<Statement>, target: BlockId) -> Expr {
+        statements.extend(self.save(target));
+        statements.push(set_state(target as i128, self.span));
+        let item = some(name(ITEM, self.span), self.item_type.clone(), self.span);
+        self.block(statements, self.finish(item))
     }
 
     fn save(&self, target: BlockId) -> impl Iterator<Item = Statement> {
@@ -488,9 +513,18 @@ fn contains_yield(value: &Expr) -> bool {
     let mut copy = value.clone();
     let mut found = false;
     super::super::walk_exprs(&mut copy, &mut |value| {
-        found |= matches!(&value.kind, ExprKind::Unary(op, _) if op == YIELD_MARKER);
+        found |= matches!(&value.kind, ExprKind::Unary(op, _)
+            if matches!(op.as_str(), YIELD_MARKER | DELEGATE_MARKER | BORROW_DELEGATE_MARKER));
     });
     found
+}
+
+fn is_place(value: &Expr) -> bool {
+    match &value.kind {
+        ExprKind::Name(_) => true,
+        ExprKind::Field(receiver, _) => is_place(receiver),
+        _ => false,
+    }
 }
 
 fn contains_local_jump(value: &Expr) -> bool {
@@ -549,12 +583,86 @@ fn hide(pattern: &Pattern, names: &mut Names) {
     }
 }
 
-struct Bindings {
+struct Bindings<'a> {
     locals: BTreeMap<String, Local>,
     params: BTreeMap<String, Type>,
+    function_results: &'a BTreeMap<String, Type>,
 }
 
-impl Bindings {
+pub(super) fn infer_item_type(
+    mut body: Expr,
+    params: &[Param],
+    function_results: &BTreeMap<String, Type>,
+) -> Result<Type, Diagnostic> {
+    let mut bindings = Bindings::new(params, function_results);
+    bindings.rename(&mut body, &BTreeMap::new());
+    let mut item_type = None;
+    let mut integer = false;
+    let mut error = None;
+    super::super::walk_exprs(&mut body, &mut |value| {
+        if error.is_some() {
+            return;
+        }
+        let ExprKind::Unary(op, operand) = &value.kind else {
+            return;
+        };
+        let ty = match op.as_str() {
+            YIELD_MARKER if matches!(operand.kind, ExprKind::Literal(Literal::Int(_))) => {
+                integer = true;
+                return;
+            }
+            YIELD_MARKER => bindings.simple_type(operand),
+            BORROW_DELEGATE_MARKER => Type::Infer,
+            _ => return,
+        };
+        if ty == Type::Infer || item_type.as_ref().is_some_and(|prior| *prior != ty) {
+            error = Some(Diagnostic::new(
+                "E0200",
+                "cannot infer a common generator item type; add a result type to the generator",
+                value.span.clone(),
+            ));
+        } else {
+            item_type = Some(ty);
+        }
+    });
+    if let Some(error) = error {
+        return Err(error);
+    }
+    Ok(item_type.unwrap_or_else(|| {
+        if integer {
+            Type::named("i64")
+        } else {
+            Type::unit()
+        }
+    }))
+}
+
+impl<'a> Bindings<'a> {
+    fn new(params: &[Param], function_results: &'a BTreeMap<String, Type>) -> Self {
+        Self {
+            locals: params
+                .iter()
+                .filter(|param| !is_copy_scalar_or_tuple(&param.ty))
+                .map(|param| {
+                    (
+                        param.name.clone(),
+                        Local {
+                            span: param.span.clone(),
+                            ty: param.ty.clone(),
+                            mutable: false,
+                            simple: true,
+                            slot: None,
+                        },
+                    )
+                })
+                .collect(),
+            params: params
+                .iter()
+                .map(|p| (p.name.clone(), p.ty.clone()))
+                .collect(),
+            function_results,
+        }
+    }
     fn rename(&mut self, value: &mut Expr, names: &Names) {
         let mut visit = |value: &mut Expr, names: &Names| {
             if let ExprKind::Name(name) = &mut value.kind
@@ -610,6 +718,27 @@ impl Bindings {
                 }
             }
             ExprKind::Loop(body) => self.rename(body, names),
+            ExprKind::Unary(op, operand) if op == DELEGATE_MARKER => {
+                walk_names(operand, &mut visit, &mut |_| true, names);
+                let ty = self.simple_type(operand);
+                let span = value.span.clone();
+                let source = self.local(&ty, true, &span);
+                let operand = std::mem::replace(operand, Box::new(name(&source, &span)));
+                let mut initialize = bind(&source, ty, *operand, &span);
+                if let Statement::Let { mutable, .. } = &mut initialize {
+                    *mutable = true;
+                }
+                value.kind = ExprKind::Block {
+                    statements: vec![initialize],
+                    tail: Some(Box::new(expr(
+                        ExprKind::Unary(
+                            BORROW_DELEGATE_MARKER.into(),
+                            Box::new(name(&source, &span)),
+                        ),
+                        &span,
+                    ))),
+                };
+            }
             _ => walk_names(value, &mut visit, &mut |_| true, names),
         }
     }
@@ -634,20 +763,9 @@ impl Bindings {
     ) {
         match &mut pattern.kind {
             PatternKind::Bind(name) => {
-                let fresh = bound.entry(name.clone()).or_insert_with(|| {
-                    let fresh = format!("$generator_local_{}", self.locals.len());
-                    self.locals.insert(
-                        fresh.clone(),
-                        Local {
-                            span: pattern.span.clone(),
-                            ty: ty.clone(),
-                            mutable,
-                            simple: true,
-                            slot: None,
-                        },
-                    );
-                    fresh
-                });
+                let fresh = bound
+                    .entry(name.clone())
+                    .or_insert_with(|| self.local(ty, mutable, &pattern.span));
                 names.insert(name.clone(), fresh.clone());
                 name.clone_from(fresh);
             }
@@ -670,22 +788,71 @@ impl Bindings {
         }
     }
 
+    fn local(&mut self, ty: &Type, mutable: bool, span: &Span) -> String {
+        let fresh = format!("$generator_local_{}", self.locals.len());
+        self.locals.insert(
+            fresh.clone(),
+            Local {
+                span: span.clone(),
+                ty: ty.clone(),
+                mutable,
+                simple: true,
+                slot: None,
+            },
+        );
+        fresh
+    }
+
     fn simple_type(&self, value: &Expr) -> Type {
-        match &value.kind {
-            ExprKind::Name(name) => self
-                .locals
-                .get(name)
-                .map(|local| &local.ty)
-                .or_else(|| self.params.get(name))
-                .cloned()
-                .unwrap_or(Type::Infer),
-            ExprKind::Literal(Literal::Int(_)) => Type::named("i64"),
-            ExprKind::Literal(Literal::Bool(_)) => Type::named("bool"),
-            ExprKind::Tuple(values) => {
-                Type::Tuple(values.iter().map(|value| self.simple_type(value)).collect())
+        estimate_type(
+            value,
+            &|name| {
+                self.locals
+                    .get(name)
+                    .map(|local| &local.ty)
+                    .or_else(|| self.params.get(name))
+                    .cloned()
+            },
+            self.function_results,
+        )
+    }
+}
+
+pub(super) fn estimate_type(
+    value: &Expr,
+    binding_type: &impl Fn(&str) -> Option<Type>,
+    function_results: &BTreeMap<String, Type>,
+) -> Type {
+    match &value.kind {
+        ExprKind::Name(name) => binding_type(name).unwrap_or(Type::Infer),
+        ExprKind::Literal(Literal::Int(_)) => Type::named("i64"),
+        ExprKind::Literal(Literal::Bool(_)) => Type::named("bool"),
+        ExprKind::Literal(Literal::Float(_)) => Type::named("f64"),
+        ExprKind::Struct { name, .. } => Type::named(name),
+        ExprKind::Unary(op, _) => {
+            if let Some((_, kind)) = vesper_core::numeric::conversion(op) {
+                Type::named(kind.name())
+            } else if let Some((_, kind)) = vesper_core::numeric::float::float_conversion(op) {
+                Type::named(kind.name())
+            } else {
+                Type::Infer
             }
-            _ => Type::Infer,
         }
+        ExprKind::Call { callee, .. } => {
+            if let ExprKind::Name(function) = &callee.kind
+                && let Some(ty) = function_results.get(function)
+            {
+                return ty.clone();
+            }
+            Type::Infer
+        }
+        ExprKind::Tuple(values) => Type::Tuple(
+            values
+                .iter()
+                .map(|value| estimate_type(value, binding_type, function_results))
+                .collect(),
+        ),
+        _ => Type::Infer,
     }
 }
 

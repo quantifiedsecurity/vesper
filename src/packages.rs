@@ -3345,7 +3345,11 @@ impl Renamer<'_> {
     /// Resolve a trait reference in the scope of the occurrence.
     fn trait_ref(&mut self, t: &mut TraitRef) {
         let span = t.span.clone();
-        if let Some(package) = &t.package {
+        if let Some(streaming_trait) = t.name.strip_prefix(GENERATOR_STREAM_TRAIT_PREFIX) {
+            if let Some(name) = self.resolver.streaming_name(streaming_trait, Kind::Trait) {
+                t.name = name;
+            }
+        } else if let Some(package) = &t.package {
             let mut path = format!("{package}::{}", t.name);
             if self.scoped_name(&mut path, &span, Kind::Trait) {
                 t.name = path;

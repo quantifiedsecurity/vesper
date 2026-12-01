@@ -1,7 +1,7 @@
 //! The pull-stream traits and the linear push effect. Source declarations
 //! with these names take precedence over the corresponding prelude items.
 
-use crate::ast::{Item, Module};
+use crate::ast::{GENERATOR_STREAM_TRAIT_PREFIX, Item, Module};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
@@ -17,6 +17,10 @@ const NAMES: &[&str] = &[
     EMIT,
 ];
 const PRELUDE: &str = include_str!("../packages/vesper-preludes/preludes/streaming.ves");
+
+fn hidden_trait(name: &str) -> String {
+    format!("_generator_trait_{name}")
+}
 
 pub(crate) fn is_name(name: &str) -> bool {
     NAMES.contains(&name)
@@ -39,9 +43,6 @@ pub(crate) fn with_prelude(module: &Module) -> Cow<'_, Module> {
         .chain(module.type_aliases.iter().map(|alias| alias.name.as_str()))
         .filter(|name| is_name(name))
         .collect();
-    if shadowed.len() == NAMES.len() {
-        return Cow::Borrowed(module);
-    }
     let mut wanted = BTreeSet::new();
     crate::trace_effects::visit_names(module, &mut |name| {
         let head = name.split_once("::").map_or(name, |(head, _)| head);
@@ -51,7 +52,17 @@ pub(crate) fn with_prelude(module: &Module) -> Cow<'_, Module> {
             wanted.insert(name);
         }
     });
-    if wanted.is_empty() {
+    let generated: BTreeSet<_> = module
+        .items
+        .iter()
+        .filter_map(|item| {
+            let Item::Conformance(c) = item else {
+                return None;
+            };
+            c.trait_ref.name.strip_prefix(GENERATOR_STREAM_TRAIT_PREFIX)
+        })
+        .collect();
+    if wanted.is_empty() && generated.is_empty() {
         return Cow::Borrowed(module);
     }
     static PARSED: LazyLock<Module> = LazyLock::new(|| {
@@ -67,14 +78,36 @@ pub(crate) fn with_prelude(module: &Module) -> Cow<'_, Module> {
         items: PARSED
             .items
             .iter()
-            .filter(|item| name_of(item).is_some_and(|name| wanted.contains(name)))
-            .cloned()
+            .filter_map(|item| {
+                let name = name_of(item)?;
+                if !wanted.contains(name) && !generated.contains(name) {
+                    return None;
+                }
+                let mut item = item.clone();
+                if let Item::Trait(decl) = &mut item
+                    && shadowed.contains(name)
+                {
+                    decl.name = hidden_trait(name);
+                }
+                Some(item)
+            })
             .collect(),
         ..Module::default()
     };
     let after = crate::integer_widths::module_end(module) + 1;
     crate::integer_widths::shift_spans(&mut prelude, after);
     let mut module = module.clone();
+    for item in &mut module.items {
+        if let Item::Conformance(c) = item
+            && let Some(name) = c.trait_ref.name.strip_prefix(GENERATOR_STREAM_TRAIT_PREFIX)
+        {
+            c.trait_ref.name = if shadowed.contains(name) {
+                hidden_trait(name)
+            } else {
+                name.to_owned()
+            };
+        }
+    }
     module.items.append(&mut prelude.items);
     Cow::Owned(module)
 }

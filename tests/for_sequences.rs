@@ -102,6 +102,158 @@ fn main() -> u64 {
 }
 
 #[test]
+fn generator_conforms_to_stream_traits() {
+    let source = r#"
+gen fn numbers() -> u64 { yield 20; yield 22; }
+gen fn outcomes() -> Result[u64, bool] {
+    yield Result::Ok(20);
+    yield Result::Err(true);
+    yield Result::Ok(22);
+}
+fn main() -> u64 {
+    let mut numbers = numbers();
+    let first = Stream::next(inout numbers);
+    let second = EffStream::next(inout numbers);
+    let mut outcomes = outcomes();
+    let ok = TryStream::try_next(inout outcomes);
+    let err = TryStream::try_next(inout outcomes);
+    let again = TryStream::try_next(inout outcomes);
+    let done = TryStream::try_next(inout outcomes);
+    match (first, second, ok, err, again, done) {
+        (Option::Some(a), Option::Some(b), Result::Ok(Option::Some(20)),
+            Result::Err(true), Result::Ok(Option::Some(22)), Result::Ok(Option::None)) =>
+            wrapping_add(a, b),
+        _ => 0,
+    }
+}
+"#;
+    assert_eq!(differential("generator_stream_traits", source), 42);
+}
+
+#[test]
+fn generator_canonical_conformance_survives_prelude_shadowing() {
+    accepted(
+        r#"
+trait Stream[T] { fn other(in self) -> T; }
+trait EffStream[T, r: eff] { fn other(in self) -> T; }
+gen fn items() -> u64 { yield 42; }
+fn main() -> u64 {
+    let mut items = items();
+    (inout items).next().unwrap_or(0)
+}
+"#,
+    );
+}
+
+#[test]
+fn generator_infers_item_type_and_captures_an_owned_receiver() {
+    let source = r#"
+affine struct Seed { values: ChunkSeq[u64] }
+impl Seed {
+    pub gen fn lengths(sink self) {
+        let mut values: ChunkSeq[u64] = self.values;
+        let n: u64 = values.len();
+        yield n;
+        values.push(1);
+        let n: u64 = values.len();
+        yield n;
+    }
+}
+gen fn numbers(first: u64) {
+    yield first;
+    yield 2;
+}
+fn main() -> u64 {
+    let mut values = ChunkSeq::new[u64]();
+    values.push(10);
+    let seed = Seed { values };
+    let mut total: u64 = 0;
+    for length in (sink seed).lengths() {
+        total = wrapping_add(total, length);
+    }
+    for number in numbers(37) {
+        total = wrapping_add(total, number);
+    }
+    total
+}
+"#;
+    assert_eq!(differential("generator_owned_receiver", source), 42);
+}
+
+#[test]
+fn generic_generator_yields_an_owned_parameter() {
+    let source = r#"
+gen fn single[T: mod affine](sink value: T) -> T {
+    yield value;
+}
+fn main() -> u64 {
+    let mut values = ChunkSeq::new[u64]();
+    values.push(42);
+    let mut source = single(sink values);
+    match (inout source).next() {
+        Option::Some(items) => items.try_get(0).unwrap_or(0),
+        Option::None => 0,
+    }
+}
+"#;
+    assert_eq!(differential("generator_generic", source), 42);
+}
+
+#[test]
+fn inline_generators_lift_nested_affine_and_mutable_captures() {
+    let source = r#"
+fn main() -> u64 {
+    let mut input: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    input.push(10);
+    let mut index: u64 = 19;
+    let outer = gen -> u64 {
+        let child = gen -> u64 {
+            index = wrapping_add(index, input.len());
+            yield index;
+        };
+        yield from child;
+        let index: u64 = 22;
+        yield index;
+    };
+    let mut total: u64 = 0;
+    for item in outer {
+        total = wrapping_add(total, item);
+    }
+    total
+}
+"#;
+    assert_eq!(differential("generator_inline", source), 42);
+}
+
+#[test]
+fn generator_delegates_to_owned_streams_and_borrowed_places() {
+    let source = r#"
+gen fn child(first: u64) -> u64 {
+    yield first;
+    yield wrapping_add(first, 1);
+}
+gen fn parent() -> u64 {
+    yield 5;
+    yield from child(3);
+    let mut cursor = child(5);
+    yield from inout cursor;
+    yield cursor.next().unwrap_or(11);
+}
+fn main() -> u64 {
+    let mut items = parent();
+    let mut total: u64 = 0;
+    let first = (inout items).next();
+    let second = (inout items).next();
+    for item in inout items {
+        total = wrapping_add(total, item);
+    }
+    wrapping_add(total, wrapping_add(first.unwrap_or(100), second.unwrap_or(100)))
+}
+"#;
+    assert_eq!(differential("generator_delegation", source), 34);
+}
+
+#[test]
 fn generator_resumes_through_branches_and_loops() {
     let source = r#"
 gen fn items(limit: i64) -> i64 {
@@ -283,6 +435,7 @@ fn generator_lexical_boundaries() {
         ),
         ("gen fn f() -> i64 { return 1; }", "E0220"),
         ("gen fn f(inout n: i64) -> i64 { yield n; }", "E0320"),
+        ("gen fn f() -> i64 { yield from inout g(); }", "E0320"),
         (
             "gen fn f() -> u64 { let s: Str = \"name\"; yield 1; yield s.len(); }",
             "E0320",
