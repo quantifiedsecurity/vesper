@@ -27,10 +27,11 @@
 //! backend, eBPF, batch JIT) refuse them through their typed
 //! unsupported-operation paths. The evaluator, native Cranelift backend and
 //! non-CPS Wasm lowering run the CFG directly in constant stack.
+//! Lean extraction represents pure loop CFGs with recursive definitions.
 
-/// The Lean extractor's typed refusal for loops and early exits.
-pub const LEAN_REFUSAL: &str = "Lean extraction does not model loop, for, break or return yet; \
-    write the iteration as a tail-recursive function";
+/// The Lean extractor's typed refusal for unsupported control transfers.
+pub const LEAN_REFUSAL: &str = "Lean extraction requires a pure CFG for iterative control flow \
+    and a tail expression for returns";
 
 /// The native backends' typed refusal for `Box[T]` values in a function
 /// with loops or early exits whose drops the elaboration could not plan

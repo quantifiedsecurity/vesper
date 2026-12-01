@@ -26,11 +26,11 @@ use self::ty::{emit_ty, spells, ty_check};
 use self::fn_input::{Fns, Sig, SigParam};
 use self::cfg::{
     ARG_WORDS, Fun, NONE32, NONE64, arg_at, arm_bindings, block_has, block_params, fun, liveness,
-    pattern_end, set_next, takes
+    pattern_end, reachable_blocks, set_next, takes
 };
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
 
-pub const LOOP_REFUSAL: Str = "Lean extraction does not model loop, for, break or return yet; write the iteration as a tail-recursive function";
+pub const LOOP_REFUSAL: Str = "Lean extraction requires a pure CFG for iterative control flow and a tail expression for returns";
 
 // What the emitter reads besides the builder and the type table.
 pub struct X {
@@ -1222,12 +1222,13 @@ fn instruction(
         }
         return 0;
     }
-    if op == Op::Loop || op == Op::Exit {
+    if op == Op::Exit {
         builder.fail(in LOOP_REFUSAL);
         return 0;
     }
     if !(op == Op::Const
         || op == Op::Unit
+        || op == Op::Loop
         || op == Op::Read
         || op == Op::Closure
         || op == Op::Unary
@@ -1253,7 +1254,7 @@ fn instruction(
         builder.w(T_ASCRIBE);
         literal(inout builder, in types, in env, operand_at, inst.ty);
         typ(inout builder, in types, in env, inst.ty);
-    } else if op == Op::Unit {
+    } else if op == Op::Unit || op == Op::Loop {
         unit_tuple(inout builder);
     } else if op == Op::Read {
         let root = n32(env.program.op(operand_at));
@@ -1994,7 +1995,11 @@ pub fn extract(
     if !takes(in env.program, in types, in env.world, in env.fns, in func) {
         return false;
     }
+    let reachable = reachable_blocks(in env.program, in func);
     for block_index in 0..func.row.bc {
+        if !reachable.try_get(block_index).unwrap_or(false) {
+            continue;
+        }
         let block = func.block(in env.program, block_index);
         for inst_index in 0..block.ic {
             let inst = env.program.inst(add(block.i0, inst_index));
@@ -2030,8 +2035,10 @@ pub fn extract(
     let sig = env.fns.sig(w(func.sig));
     let emitter = S { func: func, live: live, arms: arms, sig: sig };
     for k in 0..emitter.func.row.bc {
-        block_definition(inout builder, inout types, in env, in emitter, k);
-        count = inc(count);
+        if reachable.try_get(k).unwrap_or(false) {
+            block_definition(inout builder, inout types, in env, in emitter, k);
+            count = inc(count);
+        }
     }
     main_definition(inout builder, inout types, in env, in emitter);
     count = inc(count);

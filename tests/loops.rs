@@ -60,8 +60,9 @@ fn ten_million_iterations_in_constant_stack() {
 #[test]
 fn nested_loops_break_values_and_early_returns() {
     // triangle 55, break values 63 + 63, early returns 21 + 1020, closure
-    // 8, unit returns 99 + 7, inclusive range 6; 1342 % 256 = 62.
-    assert_eq!(differential(&fixture("control.ves")), "62");
+    // 8, unit returns 99 + 7, and inclusive range 6. The nested return adds
+    // 10 and updates z from 7 to 10, so 1355 % 256 = 75.
+    assert_eq!(differential(&fixture("control.ves")), "75");
 }
 
 #[test]
@@ -327,22 +328,14 @@ fn rejected_programs() {
 }
 
 #[test]
-fn backends_without_loops_refuse_them() {
+fn backends_respect_loop_and_early_exit_support() {
     let c = world(&fixture("count.ves"));
-    let lean = vesper::lean::extract(&c.world).unwrap_err();
+    vesper::lean::extract(&c.world).expect("extract the pure loop CFG");
+    let early_return = world("fn main() -> u64 { if true { return 42; } 0 }");
+    let lean = vesper::lean::extract(&early_return.world).unwrap_err();
     assert_eq!(lean, vesper::loops::LEAN_REFUSAL);
-    let wasm = vesper::wasm_backend::compile(&c.world, "main", &Default::default()).unwrap_err();
-    assert!(
-        matches!(
-            &wasm,
-            vesper::wasm_backend::WasmError::Unsupported {
-                construct: vesper::wasm_backend::Unsupported::Operation,
-                detail,
-                ..
-            } if detail == vesper::loops::WASM_REFUSAL
-        ),
-        "{wasm:?}"
-    );
+    vesper::wasm_backend::compile(&c.world, "main", &Default::default())
+        .expect("compile the pure loop CFG to Wasm");
     let verified = vesper::verified_codegen::compile(
         &c.world,
         "main",

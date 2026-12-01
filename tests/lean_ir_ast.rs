@@ -78,6 +78,33 @@ fn main() -> i64 {
 }
 
 #[test]
+fn cyclic_generator_dispatch_matches_lean_execution() {
+    agrees(
+        r#"
+gen fn items(start: i64) -> i64 {
+    let mut value: i64 = start;
+    while value < 22 {
+        yield value;
+        value = wrapping_add(value, 2);
+    }
+    yield value;
+}
+fn main() -> i64 {
+    let mut source = items(20);
+    let first = (inout source).next();
+    let second = (inout source).next();
+    let done = (inout source).next();
+    let fused = (inout source).next();
+    match (first, second, done, fused) {
+        (Option::Some(a), Option::Some(b), Option::None, Option::None) => wrapping_add(a, b),
+        _ => -1,
+    }
+}
+"#,
+    );
+}
+
+#[test]
 fn signed_literal_patterns_and_generic_closure_capture_preserve_cfg_edges() {
     agrees(
         r#"

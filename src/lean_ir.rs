@@ -237,6 +237,23 @@ fn liveness(world: &World, f: &FunctionIr) -> Vec<BTreeSet<Local>> {
         }
     }
 }
+
+fn reachable_blocks(f: &FunctionIr) -> Vec<bool> {
+    let mut reached = vec![false; f.blocks.len()];
+    let mut pending = vec![0];
+    while let Some(block) = pending.pop() {
+        if std::mem::replace(&mut reached[block], true) {
+            continue;
+        }
+        match &f.blocks[block].terminator {
+            Terminator::Jump { block, .. } => pending.push(*block),
+            Terminator::Branch { yes, no, .. } => pending.extend([*yes, *no]),
+            Terminator::Match { arms, .. } => pending.extend(arms.iter().map(|(_, b)| *b)),
+            Terminator::Return(_) | Terminator::Unreachable => {}
+        }
+    }
+    reached
+}
 /// Return structured declarations, leaving rendering to the module boundary.
 pub(crate) fn extract_function_nodes(
     world: &World,
@@ -271,7 +288,14 @@ struct Lifted {
 fn extract_closures(world: &World, f: &FunctionIr) -> Result<Option<Vec<Declaration>>, String> {
     let mut definitions = vec![];
     let mut closures = BTreeMap::new();
-    for i in f.blocks.iter().flat_map(|b| &b.instructions) {
+    let reachable = reachable_blocks(f);
+    for i in f
+        .blocks
+        .iter()
+        .zip(&reachable)
+        .filter(|(_, reached)| **reached)
+        .flat_map(|(b, _)| &b.instructions)
+    {
         if let Op::Closure { expr, aliases, .. } = &i.op {
             let ExprKind::Closure { params, body, .. } = &expr.kind else {
                 return Err("invalid closure IR".into());
@@ -347,7 +371,7 @@ fn extract_closures(world: &World, f: &FunctionIr) -> Result<Option<Vec<Declarat
             fip_active: crate::fip::active(world),
             rec_structs: nodes::recursive_structs(world),
         }
-        .emit()?,
+        .emit(&reachable)?,
     );
     Ok(Some(definitions))
 }
@@ -467,10 +491,13 @@ impl Emitter<'_> {
         }
         Ok(apply(Term::Ref(self.block_name(b)?), args))
     }
-    fn emit(&self) -> Result<Vec<Declaration>, String> {
+    fn emit(&self, reachable: &[bool]) -> Result<Vec<Declaration>, String> {
         let mut out = vec![];
         let arms = arm_bindings(self.f);
         for (b, block) in self.f.blocks.iter().enumerate() {
+            if !reachable[b] {
+                continue;
+            }
             let mut binders = self.type_params()?;
             for local in &self.live[b] {
                 binders.push(Binder::explicit(
@@ -657,7 +684,9 @@ impl Emitter<'_> {
                 value: Box::new(nodes::typed_literal(l, &i.ty)?),
                 ty: Box::new(self.ty(&i.ty)?),
             },
-            Op::Unit => Term::Tuple(vec![]),
+            // The CFG terminators carry every dispatch edge. The loop
+            // marker produces unit and has no separate state transition.
+            Op::Unit | Op::Loop => Term::Tuple(vec![]),
             Op::Read { root, path, .. } => {
                 if let Some(function) = self
                     .world
@@ -984,7 +1013,7 @@ impl Emitter<'_> {
                 };
                 value(arg.value)?
             }
-            Op::Loop | Op::Exit { .. } => return Err(crate::loops::LEAN_REFUSAL.into()),
+            Op::Exit { .. } => return Err(crate::loops::LEAN_REFUSAL.into()),
             _ => return Err("unsupported operation in Lean CFG extraction".into()),
         };
         out.push(let_value(

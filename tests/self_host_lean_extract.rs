@@ -677,6 +677,33 @@ fn cfg_mutants() -> Vec<(String, World)> {
 }
 
 #[test]
+fn cyclic_generator_cfg_matches_rust() {
+    const EXTRACTOR_STACK_BYTES: usize = 32 * 1024 * 1024;
+    std::thread::Builder::new()
+        .stack_size(EXTRACTOR_STACK_BYTES)
+        .spawn(|| {
+            let parsed = vesper::parser::parse(
+                "gen fn items(start: i64) -> i64 {
+                     let mut value: i64 = start;
+                     while value < 22 { yield value; value = wrapping_add(value, 1); }
+                 }
+                 fn main() -> Option[i64] { let mut source = items(20); source.next() }",
+            );
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let checked = vesper::check::check(&parsed.module);
+            assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+            let rust = rust_cfg_text(&checked.world);
+            assert!(rust.contains("partial def «$block__generator_frame_items::next"));
+            if let Some(port) = vesper_cfg_text(&checked.world, true) {
+                assert_eq!(first_difference(&rust, &port), None);
+            }
+        })
+        .expect("start cyclic extraction test")
+        .join()
+        .expect("check cyclic extraction");
+}
+
+#[test]
 fn cfg_functions_match_rust_on_test_sources() {
     let mut bad = 0;
     let mut cases = test_sources().to_vec();
