@@ -21,12 +21,22 @@ use @vesper/proof-audit::text::{put_io, utf8_valid};
 use @vesper-std/env::{os, os_windows, var, var_bytes};
 use @vesper-std/fs::{IoError, kind_file, read_nofollow_limit, symlink_metadata_path, write_path};
 use @vesper-std/process::{arg_bytes, command_path, cwd, env, env_clear, id};
+use self::codes::{
+    BACKSLASH, CARRIAGE_RETURN, CLOSE_BRACE, CLOSE_BRACKET, COLON, COMMA, DECIMAL_RADIX, DIGIT_ZERO,
+    MAX_FAILURE_MESSAGE_BYTES, NEWLINE, OPEN_BRACE, OPEN_BRACKET, P_NONE, QUOTE, SEMICOLON, SPACE,
+    TAB, UTF8_CONT_MASK, UTF8_CONT_TAG
+};
 use self::format::{emit, message};
 use self::model::MODEL;
 
 const MAX_INPUT: u64 = 131072;
 const MAX_JSON: u64 = 2097152;
 const SCHEMA: Str = "vesper.format-proof/1";
+const MAX_PATH_BYTES: u64 = 4096;
+// `proof_commands::DEFAULT_TIMEOUT_SECONDS`.
+const DEFAULT_TIMEOUT_SECONDS: u64 = 30;
+// A backslash escape in a JSON string: the backslash and the byte after it.
+const ESCAPE_BYTES: u64 = 2;
 
 // What `run` prints and returns: stdout, and the error when it failed.
 pub struct Ran {
@@ -35,16 +45,17 @@ pub struct Ran {
     pub err: ChunkSeq[u8]
 }
 
-// A `Failure`: its stage (0: none; see `stage_name`) and message.
+// A `Failure`: its stage (NO_STAGE, or one of `stage_name`'s) and message.
 struct Failure {
     stage: u8,
     message: ChunkSeq[u8]
 }
 
 fn ok() -> Failure {
-    Failure { stage: 0, message: ChunkSeq::new[u8]() }
+    Failure { stage: NO_STAGE, message: ChunkSeq::new[u8]() }
 }
 
+const NO_STAGE: u8 = 0;
 const CONFIG: u8 = 1;
 const IO: u8 = 2;
 const RESOURCE: u8 = 3;
@@ -80,12 +91,13 @@ fn stage_name(stage: u8) -> Str {
 
 fn failure(stage: u8, in m: Slice[u8]) -> Failure {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    // `Failure::new` keeps at most 4096 bytes, cut on a char boundary.
+    // `Failure::new` keeps at most MAX_FAILURE_MESSAGE_BYTES, cut on a char
+    // boundary.
     let mut n = m.len();
-    if n > 4096 {
-        n = 4096;
+    if n > MAX_FAILURE_MESSAGE_BYTES {
+        n = MAX_FAILURE_MESSAGE_BYTES;
         loop {
-            if n == 0 || byte(in m, n) & 192 != 128 {
+            if n == 0 || byte(in m, n) & UTF8_CONT_MASK != UTF8_CONT_TAG {
                 break;
             }
             n = wrapping_sub(n, 1);
@@ -106,7 +118,7 @@ fn failure_io(stage: u8, e: IoError) -> Failure {
 }
 
 fn failed(in f: Failure) -> bool {
-    f.stage != 0
+    f.stage != NO_STAGE
 }
 
 // The options `execute` reads for `--format`.
@@ -131,7 +143,7 @@ fn options(in args: Strs, inout f: Failure) -> Opts eff [Ffi[StdEnv]] {
     let mut o = Opts {
         source: ChunkSeq::new[u8](),
         lean: ChunkSeq::new[u8](),
-        timeout: 30,
+        timeout: DEFAULT_TIMEOUT_SECONDS,
         json: false,
         emit_lean: false
     };
@@ -169,7 +181,10 @@ fn options(in args: Strs, inout f: Failure) -> Opts eff [Ffi[StdEnv]] {
                 i = wrapping_add(i, 1);
                 let mut t: u64 = 0;
                 for k in 0..v.len() {
-                    t = wrapping_add(wrapping_mul(t, 10), widen_u64(byte(in v.as_slice(), k)) % 48);
+                    t = wrapping_add(
+                        wrapping_mul(t, DECIMAL_RADIX),
+                        widen_u64(byte(in v.as_slice(), k) % DIGIT_ZERO)
+                    );
                 }
                 o.timeout = t;
                 continue;
@@ -191,7 +206,7 @@ fn options(in args: Strs, inout f: Failure) -> Opts eff [Ffi[StdEnv]] {
             },
         };
     }
-    if o.lean.len() == 0 || o.lean.len() > 4096 {
+    if o.lean.len() == 0 || o.lean.len() > MAX_PATH_BYTES {
         f = failure_str(CONFIG, in "invalid Lean executable path");
     }
     o
@@ -269,7 +284,7 @@ fn compile(
 ) eff [Ffi[StdProcess], Ffi[StdEnv]] {
     let lib = join(in prefix, in "lib/lean".as_bytes());
     // `env::join_paths`.
-    let joiner: u8 = if windows() { 59 } else { 58 };
+    let joiner: u8 = if windows() { SEMICOLON } else { COLON };
     if has_byte(in stage, joiner) || has_byte(in lib.as_slice(), joiner) {
         if windows() {
             f = failure_str(TOOLCHAIN, in "path segment contains separator `;`");
@@ -278,7 +293,7 @@ fn compile(
         }
         return;
     }
-    if windows() && (has_byte(in stage, 34) || has_byte(in lib.as_slice(), 34)) {
+    if windows() && (has_byte(in stage, QUOTE) || has_byte(in lib.as_slice(), QUOTE)) {
         f = failure_str(TOOLCHAIN, in "path segment contains `\"`");
         return;
     }
@@ -363,13 +378,13 @@ fn execute_format(
     let source_text = text(in source.as_slice());
     let v = format_for_verification(in source_text.as_str());
     let vf = verified_error(in v);
-    if vf.code != 0 {
+    if vf.code != P_NONE {
         let m = message(vf);
         f = failure(FORMAT_MODEL, in m.as_slice());
         return none;
     }
     let e = emit(in v, in proof_limits_default());
-    if e.fail.code != 0 {
+    if e.fail.code != P_NONE {
         let m = message(e.fail);
         f = failure(EMIT, in m.as_slice());
         return none;
@@ -524,7 +539,7 @@ fn skip_ws(in s: Slice[u8], inout at: u64) {
             break;
         }
         let b = byte(in s, at);
-        if b != 32 && b != 10 && b != 13 && b != 9 {
+        if b != SPACE && b != NEWLINE && b != CARRIAGE_RETURN && b != TAB {
             break;
         }
         at = wrapping_add(at, 1);
@@ -540,12 +555,12 @@ fn string_token(in s: Slice[u8], inout at: u64, inout r#out: ChunkSeq[u8]) {
             break;
         }
         let b = byte(in s, at);
-        if b == 92 {
-            at = wrapping_add(at, 2);
+        if b == BACKSLASH {
+            at = wrapping_add(at, ESCAPE_BYTES);
             continue;
         }
         at = wrapping_add(at, 1);
-        if b == 34 {
+        if b == QUOTE {
             break;
         }
     }
@@ -557,13 +572,13 @@ fn string_token(in s: Slice[u8], inout at: u64, inout r#out: ChunkSeq[u8]) {
 fn canon(in s: Slice[u8], inout at: u64, inout r#out: ChunkSeq[u8]) {
     skip_ws(in s, inout at);
     let b = byte(in s, at);
-    if b == 123 {
+    if b == OPEN_BRACE {
         at = wrapping_add(at, 1);
         let mut keys = strs_new();
         let mut values = strs_new();
         loop {
             skip_ws(in s, inout at);
-            if byte(in s, at) == 125 {
+            if byte(in s, at) == CLOSE_BRACE {
                 at = wrapping_add(at, 1);
                 break;
             }
@@ -577,44 +592,44 @@ fn canon(in s: Slice[u8], inout at: u64, inout r#out: ChunkSeq[u8]) {
             push(inout keys, in k.as_slice());
             push(inout values, in v.as_slice());
             skip_ws(in s, inout at);
-            if byte(in s, at) == 44 {
+            if byte(in s, at) == COMMA {
                 at = wrapping_add(at, 1);
             }
         }
         let idx = order(in keys);
-        r#out.push(123);
+        r#out.push(OPEN_BRACE);
         for j in 0..idx.len() {
             let i = idx.try_get(j).unwrap_or(0);
             if j > 0 {
-                r#out.push(44);
+                r#out.push(COMMA);
             }
             r#out.extend(in keys.bytes[start(in keys, i)..end(in keys, i)]);
-            r#out.push(58);
+            r#out.push(COLON);
             r#out.extend(in values.bytes[start(in values, i)..end(in values, i)]);
         }
-        r#out.push(125);
-    } else if b == 91 {
+        r#out.push(CLOSE_BRACE);
+    } else if b == OPEN_BRACKET {
         at = wrapping_add(at, 1);
-        r#out.push(91);
+        r#out.push(OPEN_BRACKET);
         let mut first = true;
         loop {
             skip_ws(in s, inout at);
-            if byte(in s, at) == 93 {
+            if byte(in s, at) == CLOSE_BRACKET {
                 at = wrapping_add(at, 1);
                 break;
             }
             if !first {
-                r#out.push(44);
+                r#out.push(COMMA);
             }
             first = false;
             canon(in s, inout at, inout r#out);
             skip_ws(in s, inout at);
-            if byte(in s, at) == 44 {
+            if byte(in s, at) == COMMA {
                 at = wrapping_add(at, 1);
             }
         }
-        r#out.push(93);
-    } else if b == 34 {
+        r#out.push(CLOSE_BRACKET);
+    } else if b == QUOTE {
         string_token(in s, inout at, inout r#out);
     } else {
         loop {
@@ -622,7 +637,14 @@ fn canon(in s: Slice[u8], inout at: u64, inout r#out: ChunkSeq[u8]) {
                 break;
             }
             let c = byte(in s, at);
-            if c == 44 || c == 125 || c == 93 || c == 32 || c == 10 || c == 13 || c == 9 {
+            if c == COMMA
+                || c == CLOSE_BRACE
+                || c == CLOSE_BRACKET
+                || c == SPACE
+                || c == NEWLINE
+                || c == CARRIAGE_RETURN
+                || c == TAB
+            {
                 break;
             }
             r#out.push(c);

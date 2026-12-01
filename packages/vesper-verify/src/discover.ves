@@ -2,6 +2,12 @@
 // a light Lean tokenizer and the namespace/section scope walk that names
 // every theorem and lemma of a proofs file.
 use @vesper/proof-audit::{name_valid};
+use self::codes::{
+    APOSTROPHE, ASCII_END, AT_SIGN, BACKSLASH, CARRIAGE_RETURN, CLOSE_BRACE, CLOSE_BRACKET,
+    CLOSE_PAREN, DIGIT_NINE, DIGIT_ZERO, DOT, FORM_FEED, HYPHEN, LOWER_A, LOWER_Z,
+    MAX_FAILURE_MESSAGE_BYTES, NEWLINE, OPEN_BRACE, OPEN_BRACKET, OPEN_PAREN, QUOTE, SLASH, SPACE,
+    TAB, UNDERSCORE, UPPER_A, UPPER_Z, UTF8_LEAD2, UTF8_LEAD3, UTF8_LEAD4
+};
 use @vesper/proof-audit::strs::{Strs, byte, contains, push, put_str, same_str, strs_new};
 
 // What `discover` found: the names in declaration order, or `failed` and
@@ -20,6 +26,31 @@ const T_DOT: u8 = 3;
 const T_OPEN: u8 = 4;
 const T_CLOSE: u8 = 5;
 const T_OTHER: u8 = 6;
+
+// Scope kinds (`Scope`), and `scope_pop` with no scope open.
+const SCOPE_NAMESPACE: u8 = 0;
+const SCOPE_NAMED_SECTION: u8 = 1;
+const SCOPE_ANONYMOUS_SECTION: u8 = 2;
+const SCOPE_MUTUAL: u8 = 3;
+const NO_SCOPE: u8 = 255;
+
+// `«` and `»` in UTF-8: the shared lead byte, then each one's last byte.
+const GUILLEMET_LEAD: u8 = 0xc2;
+const LEFT_GUILLEMET: u8 = 0xab;
+const RIGHT_GUILLEMET: u8 = 0xbb;
+const GUILLEMET_BYTES: u64 = 2;
+// The two-byte delimiters `/-`, `-/` and `@[`.
+const DELIMITER_BYTES: u64 = 2;
+// A char literal `'c'` and an escaped one `'\c'`.
+const CHAR_LIT_BYTES: u64 = 3;
+const ESCAPED_CHAR_LIT_BYTES: u64 = 4;
+// A root-qualified theorem name's prefix.
+const ROOT_PREFIX: Str = "_root_.";
+const ROOT_PREFIX_BYTES: u64 = 7;
+// `proof_commands::MAX_THEOREMS`.
+const MAX_THEOREMS: u64 = 128;
+// A scope or theorem keyword and the name token after it.
+const DECL_TOKENS: u64 = 2;
 
 // The tokens: kind, the bracket byte of Open/Close, text range (Word and
 // Guillemet), line and whether a `.` came right before.
@@ -41,20 +72,20 @@ struct Lx {
 }
 
 fn alpha(b: u8) -> bool {
-    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+    (b >= UPPER_A && b <= UPPER_Z) || (b >= LOWER_A && b <= LOWER_Z)
 }
 
 fn ident_start(b: u8) -> bool {
-    alpha(b) || b == 95
+    alpha(b) || b == UNDERSCORE
 }
 
 fn ident_continue(b: u8) -> bool {
-    ident_start(b) || (b >= 48 && b <= 57) || b == 39
+    ident_start(b) || (b >= DIGIT_ZERO && b <= DIGIT_NINE) || b == APOSTROPHE
 }
 
 // `u8::is_ascii_whitespace`.
 fn ascii_space(b: u8) -> bool {
-    b == 32 || b == 9 || b == 10 || b == 12 || b == 13
+    b == SPACE || b == TAB || b == NEWLINE || b == FORM_FEED || b == CARRIAGE_RETURN
 }
 
 fn keyword(in w: Slice[u8]) -> bool {
@@ -99,11 +130,11 @@ fn keyword(in w: Slice[u8]) -> bool {
 
 // The UTF-8 length of the character whose lead byte is `b`.
 fn char_len(b: u8) -> u64 {
-    if b < 128 {
+    if b < ASCII_END {
         1
-    } else if b < 224 {
+    } else if b < UTF8_LEAD3 {
         2
-    } else if b < 240 {
+    } else if b < UTF8_LEAD4 {
         3
     } else {
         4
@@ -123,22 +154,22 @@ fn at(in s: Slice[u8], i: u64) -> u8 {
 
 fn skip_block_comment(in s: Slice[u8], inout l: Lx) {
     let mut depth: u64 = 1;
-    l.i = wrapping_add(l.i, 2);
+    l.i = wrapping_add(l.i, DELIMITER_BYTES);
     loop {
         if l.i >= s.len() || depth == 0 {
             break;
         }
         let b = byte(in s, l.i);
         let has_next = wrapping_add(l.i, 1) < s.len();
-        if b == 10 {
+        if b == NEWLINE {
             l.line = wrapping_add(l.line, 1);
             l.i = wrapping_add(l.i, 1);
-        } else if has_next && b == 47 && at(in s, wrapping_add(l.i, 1)) == 45 {
+        } else if has_next && b == SLASH && at(in s, wrapping_add(l.i, 1)) == HYPHEN {
             depth = wrapping_add(depth, 1);
-            l.i = wrapping_add(l.i, 2);
-        } else if has_next && b == 45 && at(in s, wrapping_add(l.i, 1)) == 47 {
+            l.i = wrapping_add(l.i, DELIMITER_BYTES);
+        } else if has_next && b == HYPHEN && at(in s, wrapping_add(l.i, 1)) == SLASH {
             depth = wrapping_sub(depth, 1);
-            l.i = wrapping_add(l.i, 2);
+            l.i = wrapping_add(l.i, DELIMITER_BYTES);
         } else {
             l.i = wrapping_add(l.i, 1);
         }
@@ -155,19 +186,19 @@ fn skip_string_lit(in s: Slice[u8], inout l: Lx) {
             break;
         }
         let b = byte(in s, l.i);
-        if b == 92 {
+        if b == BACKSLASH {
             l.i = wrapping_add(l.i, 1);
             if l.i < s.len() {
-                if byte(in s, l.i) == 10 {
+                if byte(in s, l.i) == NEWLINE {
                     l.line = wrapping_add(l.line, 1);
                 }
                 l.i = wrapping_add(l.i, 1);
             }
-        } else if b == 34 {
+        } else if b == QUOTE {
             l.i = wrapping_add(l.i, 1);
             return;
         } else {
-            if b == 10 {
+            if b == NEWLINE {
                 l.line = wrapping_add(l.line, 1);
             }
             l.i = wrapping_add(l.i, 1);
@@ -178,19 +209,19 @@ fn skip_string_lit(in s: Slice[u8], inout l: Lx) {
 
 fn try_skip_char_lit(in s: Slice[u8], inout l: Lx) -> bool {
     let i = l.i;
-    if wrapping_add(i, 2) >= s.len() || byte(in s, i) != 39 {
+    if wrapping_add(i, 2) >= s.len() || byte(in s, i) != APOSTROPHE {
         return false;
     }
     let b1 = byte(in s, wrapping_add(i, 1));
-    if b1 == 92 {
-        if wrapping_add(i, 3) < s.len() && byte(in s, wrapping_add(i, 3)) == 39 {
-            l.i = wrapping_add(i, 4);
+    if b1 == BACKSLASH {
+        if wrapping_add(i, 3) < s.len() && byte(in s, wrapping_add(i, 3)) == APOSTROPHE {
+            l.i = wrapping_add(i, ESCAPED_CHAR_LIT_BYTES);
             return true;
         }
         return false;
     }
-    if b1 != 39 && b1 != 10 && byte(in s, wrapping_add(i, 2)) == 39 {
-        l.i = wrapping_add(i, 3);
+    if b1 != APOSTROPHE && b1 != NEWLINE && byte(in s, wrapping_add(i, 2)) == APOSTROPHE {
+        l.i = wrapping_add(i, CHAR_LIT_BYTES);
         return true;
     }
     false
@@ -206,7 +237,7 @@ fn tok(inout t: Toks, kind: u8, ch: u8, s: u64, e: u64, line: u64, dot: bool) {
 }
 
 fn skip_attr(in s: Slice[u8], inout l: Lx) {
-    l.i = wrapping_add(l.i, 2);
+    l.i = wrapping_add(l.i, DELIMITER_BYTES);
     let mut depth: u64 = 1;
     loop {
         if l.i >= s.len() || depth == 0 || l.failed {
@@ -215,24 +246,24 @@ fn skip_attr(in s: Slice[u8], inout l: Lx) {
         let b = byte(in s, l.i);
         let next = at(in s, wrapping_add(l.i, 1));
         let has_next = wrapping_add(l.i, 1) < s.len();
-        if b == 10 {
+        if b == NEWLINE {
             l.line = wrapping_add(l.line, 1);
             l.i = wrapping_add(l.i, 1);
-        } else if b == 45 && has_next && next == 45 {
+        } else if b == HYPHEN && has_next && next == HYPHEN {
             loop {
-                if l.i >= s.len() || byte(in s, l.i) == 10 {
+                if l.i >= s.len() || byte(in s, l.i) == NEWLINE {
                     break;
                 }
                 l.i = wrapping_add(l.i, 1);
             }
-        } else if b == 47 && has_next && next == 45 {
+        } else if b == SLASH && has_next && next == HYPHEN {
             skip_block_comment(in s, inout l);
-        } else if b == 34 {
+        } else if b == QUOTE {
             skip_string_lit(in s, inout l);
-        } else if b == 39 && try_skip_char_lit(in s, inout l) {} else if b == 91 {
+        } else if b == APOSTROPHE && try_skip_char_lit(in s, inout l) {} else if b == OPEN_BRACKET {
             depth = wrapping_add(depth, 1);
             l.i = wrapping_add(l.i, 1);
-        } else if b == 93 {
+        } else if b == CLOSE_BRACKET {
             depth = wrapping_sub(depth, 1);
             l.i = wrapping_add(l.i, 1);
         } else {
@@ -261,25 +292,25 @@ fn tokenize(in s: Slice[u8], inout l: Lx) -> Toks {
         let b = byte(in s, l.i);
         let has_next = wrapping_add(l.i, 1) < s.len();
         let next = at(in s, wrapping_add(l.i, 1));
-        if b == 10 {
+        if b == NEWLINE {
             l.line = wrapping_add(l.line, 1);
             l.i = wrapping_add(l.i, 1);
             dot_pending = false;
         } else if ascii_space(b) {
             l.i = wrapping_add(l.i, 1);
             dot_pending = false;
-        } else if has_next && b == 45 && next == 45 {
+        } else if has_next && b == HYPHEN && next == HYPHEN {
             loop {
-                if l.i >= s.len() || byte(in s, l.i) == 10 {
+                if l.i >= s.len() || byte(in s, l.i) == NEWLINE {
                     break;
                 }
                 l.i = wrapping_add(l.i, 1);
             }
             dot_pending = false;
-        } else if has_next && b == 47 && next == 45 {
+        } else if has_next && b == SLASH && next == HYPHEN {
             skip_block_comment(in s, inout l);
             dot_pending = false;
-        } else if b == 34 {
+        } else if b == QUOTE {
             let line = l.line;
             skip_string_lit(in s, inout l);
             tok(inout t, T_OTHER, 0, 0, 0, line, false);
@@ -287,27 +318,27 @@ fn tokenize(in s: Slice[u8], inout l: Lx) -> Toks {
         } else if try_skip_char_lit(in s, inout l) {
             tok(inout t, T_OTHER, 0, 0, 0, l.line, false);
             dot_pending = false;
-        } else if has_next && b == 64 && next == 91 {
+        } else if has_next && b == AT_SIGN && next == OPEN_BRACKET {
             let line = l.line;
             skip_attr(in s, inout l);
             tok(inout t, T_ATTR, 0, 0, 0, line, false);
             dot_pending = false;
-        } else if b == 194 && next == 171 {
+        } else if b == GUILLEMET_LEAD && next == LEFT_GUILLEMET {
             // `«`: up to and including the next `»`.
             let from = l.i;
             let line = l.line;
-            l.i = wrapping_add(l.i, 2);
+            l.i = wrapping_add(l.i, GUILLEMET_BYTES);
             let mut closed = false;
             loop {
                 if l.i >= s.len() {
                     break;
                 }
                 let c = byte(in s, l.i);
-                if c == 10 {
+                if c == NEWLINE {
                     l.line = wrapping_add(l.line, 1);
                 }
-                if c == 194 && at(in s, wrapping_add(l.i, 1)) == 187 {
-                    l.i = wrapping_add(l.i, 2);
+                if c == GUILLEMET_LEAD && at(in s, wrapping_add(l.i, 1)) == RIGHT_GUILLEMET {
+                    l.i = wrapping_add(l.i, GUILLEMET_BYTES);
                     closed = true;
                     break;
                 }
@@ -328,7 +359,7 @@ fn tokenize(in s: Slice[u8], inout l: Lx) -> Toks {
                 }
                 let c = byte(in s, l.i);
                 if ident_continue(c)
-                    || (c == 46
+                    || (c == DOT
                         && wrapping_add(l.i, 1) < s.len()
                         && ident_start(byte(in s, wrapping_add(l.i, 1))))
                 {
@@ -339,16 +370,16 @@ fn tokenize(in s: Slice[u8], inout l: Lx) -> Toks {
             }
             tok(inout t, T_WORD, 0, from, l.i, l.line, dot_pending);
             dot_pending = false;
-        } else if b == 46 {
+        } else if b == DOT {
             tok(inout t, T_DOT, 0, 0, 0, l.line, false);
             dot_pending = true;
             l.i = wrapping_add(l.i, 1);
         } else {
             dot_pending = false;
-            if b == 40 || b == 91 || b == 123 {
+            if b == OPEN_PAREN || b == OPEN_BRACKET || b == OPEN_BRACE {
                 tok(inout t, T_OPEN, b, 0, 0, l.line, false);
                 l.i = wrapping_add(l.i, 1);
-            } else if b == 41 || b == 93 || b == 125 {
+            } else if b == CLOSE_PAREN || b == CLOSE_BRACKET || b == CLOSE_BRACE {
                 tok(inout t, T_CLOSE, b, 0, 0, l.line, false);
                 l.i = wrapping_add(l.i, 1);
             } else {
@@ -376,14 +407,14 @@ fn getb(in v: ChunkSeq[bool], i: u64) -> bool {
 // boundary.
 fn truncated(in m: Slice[u8]) -> ChunkSeq[u8] {
     let mut end = m.len();
-    if end > 4096 {
-        end = 4096;
+    if end > MAX_FAILURE_MESSAGE_BYTES {
+        end = MAX_FAILURE_MESSAGE_BYTES;
         loop {
             if end == 0 {
                 break;
             }
             let b = byte(in m, end);
-            if b < 128 || b >= 192 {
+            if b < ASCII_END || b >= UTF8_LEAD2 {
                 break;
             }
             end = wrapping_sub(end, 1);
@@ -422,7 +453,7 @@ fn msg2(in lead: Str, in kind: Str, in mid: Str, in what: Slice[u8], in tail: St
     found_err(in m.as_slice())
 }
 
-// Scopes: kind 0 namespace, 1 named section, 2 anonymous section, 3 mutual.
+// Scopes: each one's SCOPE_ kind and name.
 struct Scopes {
     kind: ChunkSeq[u8],
     names: Strs,
@@ -437,18 +468,18 @@ fn scope_push(inout sc: Scopes, kind: u8, in name: Slice[u8]) {
 fn scope_parts(inout sc: Scopes, kind: u8, in name: Slice[u8]) {
     let mut from: u64 = 0;
     for i in 0..wrapping_add(name.len(), 1) {
-        if i == name.len() || byte(in name, i) == 46 {
+        if i == name.len() || byte(in name, i) == DOT {
             scope_push(inout sc, kind, in name[from..i]);
             from = wrapping_add(i, 1);
         }
     }
 }
 
-// Pop the last scope: its kind, or 255 when there is none.
+// Pop the last scope: its kind, or NO_SCOPE when there is none.
 fn scope_pop(inout sc: Scopes) -> u8 {
     let n = sc.kind.len();
     if n == 0 {
-        return 255;
+        return NO_SCOPE;
     }
     let k = get8(in sc.kind, wrapping_sub(n, 1));
     sc.kind.truncate(wrapping_sub(n, 1));
@@ -485,9 +516,9 @@ fn namespace_prefix(in sc: Scopes) -> ChunkSeq[u8] {
     let mut from: u64 = 0;
     for k in 0..sc.kind.len() {
         let e = get64(in sc.names.ends, k);
-        if get8(in sc.kind, k) == 0 {
+        if get8(in sc.kind, k) == SCOPE_NAMESPACE {
             if r#out.len() > 0 {
-                r#out.push(46);
+                r#out.push(DOT);
             }
             r#out.extend(in sc.names.bytes[from..e]);
         }
@@ -523,18 +554,18 @@ pub fn discover(in s: Slice[u8]) -> Found {
         let ch = get8(in t.ch, idx);
         if kind == T_OPEN || kind == T_CLOSE {
             if kind == T_OPEN {
-                if ch == 40 {
+                if ch == OPEN_PAREN {
                     paren = wrapping_add(paren, 1);
-                } else if ch == 91 {
+                } else if ch == OPEN_BRACKET {
                     bracket = wrapping_add(bracket, 1);
                 } else {
                     brace = wrapping_add(brace, 1);
                 }
-            } else if ch == 41 {
+            } else if ch == CLOSE_PAREN {
                 if paren > 0 {
                     paren = wrapping_sub(paren, 1);
                 }
-            } else if ch == 93 {
+            } else if ch == CLOSE_BRACKET {
                 if bracket > 0 {
                     bracket = wrapping_sub(bracket, 1);
                 }
@@ -589,8 +620,8 @@ pub fn discover(in s: Slice[u8]) -> Found {
             }
             if next_kind == T_WORD {
                 if !next_dot && !keyword(in s[ns..ne]) && name_valid(in s[ns..ne]) {
-                    scope_parts(inout sc, 0, in s[ns..ne]);
-                    idx = wrapping_add(idx, 2);
+                    scope_parts(inout sc, SCOPE_NAMESPACE, in s[ns..ne]);
+                    idx = wrapping_add(idx, DECL_TOKENS);
                 } else {
                     return msg(
                         in "unsupported namespace identifier '",
@@ -619,8 +650,8 @@ pub fn discover(in s: Slice[u8]) -> Found {
                             in "' in proofs file"
                         );
                     }
-                    scope_parts(inout sc, 1, in s[ns..ne]);
-                    idx = wrapping_add(idx, 2);
+                    scope_parts(inout sc, SCOPE_NAMED_SECTION, in s[ns..ne]);
+                    idx = wrapping_add(idx, DECL_TOKENS);
                     named = true;
                 } else if next_kind == T_GUILLEMET {
                     return msg(
@@ -631,12 +662,12 @@ pub fn discover(in s: Slice[u8]) -> Found {
                 }
             }
             if !named {
-                scope_push(inout sc, 2, in s[0..0]);
+                scope_push(inout sc, SCOPE_ANONYMOUS_SECTION, in s[0..0]);
                 idx = wrapping_add(idx, 1);
             }
         } else if same_str(in w, in "mutual") {
             private = false;
-            scope_push(inout sc, 3, in s[0..0]);
+            scope_push(inout sc, SCOPE_MUTUAL, in s[0..0]);
             idx = wrapping_add(idx, 1);
         } else if same_str(in w, in "end") {
             private = false;
@@ -654,11 +685,11 @@ pub fn discover(in s: Slice[u8]) -> Found {
                     let mut e = ne;
                     let mut k = ne;
                     loop {
-                        let cut = k == ns || byte(in s, wrapping_sub(k, 1)) == 46;
+                        let cut = k == ns || byte(in s, wrapping_sub(k, 1)) == DOT;
                         if cut {
                             let top = scope_name(in sc);
                             let popped = scope_pop(inout sc);
-                            if !((popped == 0 || popped == 1)
+                            if !((popped == SCOPE_NAMESPACE || popped == SCOPE_NAMED_SECTION)
                                 && same(in top.as_slice(), in s[k..e]))
                             {
                                 return msg(
@@ -674,7 +705,7 @@ pub fn discover(in s: Slice[u8]) -> Found {
                         }
                         k = wrapping_sub(k, 1);
                     }
-                    idx = wrapping_add(idx, 2);
+                    idx = wrapping_add(idx, DECL_TOKENS);
                     named = true;
                 } else if next_kind == T_GUILLEMET {
                     return msg(
@@ -685,7 +716,7 @@ pub fn discover(in s: Slice[u8]) -> Found {
                 }
             }
             if !named {
-                if scope_pop(inout sc) == 255 {
+                if scope_pop(inout sc) == NO_SCOPE {
                     return found_str(in "unexpected 'end' with no open namespace or section");
                 }
                 idx = wrapping_add(idx, 1);
@@ -734,9 +765,13 @@ pub fn discover(in s: Slice[u8]) -> Found {
                     in ""
                 );
             }
-            let root = wrapping_sub(ne, ns) >= 7
-                && same_str(in s[ns..wrapping_add(ns, 7)], in "_root_.");
-            let is_ = if root { wrapping_add(ns, 7) } else { ns };
+            let root = wrapping_sub(ne, ns) >= ROOT_PREFIX_BYTES
+                && same_str(in s[ns..wrapping_add(ns, ROOT_PREFIX_BYTES)], in ROOT_PREFIX);
+            let is_ = if root {
+                wrapping_add(ns, ROOT_PREFIX_BYTES)
+            } else {
+                ns
+            };
             if !name_valid(in s[is_..ne]) {
                 return msg2(
                     in "unsupported ",
@@ -750,17 +785,17 @@ pub fn discover(in s: Slice[u8]) -> Found {
             if !root {
                 full = namespace_prefix(in sc);
                 if full.len() > 0 {
-                    full.push(46);
+                    full.push(DOT);
                 }
             }
             full.extend(in s[is_..ne]);
             if !contains(in found, in full.as_slice()) {
                 push(inout found, in full.as_slice());
-                if found.ends.len() > 128 {
+                if found.ends.len() > MAX_THEOREMS {
                     return found_str(in "proofs file declares more than 128 theorems");
                 }
             }
-            idx = wrapping_add(idx, 2);
+            idx = wrapping_add(idx, DECL_TOKENS);
         } else {
             private = false;
             idx = wrapping_add(idx, 1);
