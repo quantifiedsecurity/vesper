@@ -312,20 +312,27 @@ pub fn run<I: Clone, O: PartialEq>(
 }
 
 fn unavailable_text(u: &Unavailable) -> &'static str {
-    match u.reason {
-        UnavailableReason::UnsupportedTarget => {
+    let reason_kind = match u.reason {
+        UnavailableReason::UnsupportedTarget => 0u8,
+        UnavailableReason::CpuLacksFeature => 1,
+        UnavailableReason::KernelLacksSupport => 2,
+        UnavailableReason::KeysExhausted => 3,
+        UnavailableReason::Os(_) => 4,
+    };
+    #[cfg(feature = "vesper-port")]
+    let id = crate::binding::migrate_shadow_unavailable_reason_id(reason_kind);
+    #[cfg(not(feature = "vesper-port"))]
+    let id = reason_kind;
+    match id {
+        0 => {
             "hardware isolation needs Linux x86_64 (PKU) or Linux AArch64 (POE); legacy code ran in-process"
         }
-        UnavailableReason::CpuLacksFeature => {
-            "this CPU lacks PKU/POE; legacy code ran in-process without isolation"
-        }
-        UnavailableReason::KernelLacksSupport => {
+        1 => "this CPU lacks PKU/POE; legacy code ran in-process without isolation",
+        2 => {
             "the kernel does not enable protection keys; legacy code ran in-process without isolation"
         }
-        UnavailableReason::KeysExhausted => {
-            "no free protection key; legacy code ran in-process without isolation"
-        }
-        UnavailableReason::Os(_) => {
+        3 => "no free protection key; legacy code ran in-process without isolation",
+        _ => {
             "protection keys failed with an OS error; legacy code ran in-process without isolation"
         }
     }
