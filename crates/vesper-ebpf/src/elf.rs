@@ -183,12 +183,17 @@ impl BtfBuilder {
 #[cfg(vesper_port)]
 const MAP_WORDS: usize = 8;
 
-/// Minimal `.BTF` for the program's `.maps` section: the Rust writer, still
-/// the default. The Vesper writer is [`maps_btf_vesper`]; it flips here at 0
-/// differences and an ABBA 95% upper bound of at most 1.50x (measured 1.45x
-/// median, 0.96 to 1.72 range).
+/// Minimal `.BTF` for the program's `.maps` section: backed by
+/// [`maps_btf_vesper`] (`vesper/src/elf.ves`) when `vesper_port` is active.
 pub fn maps_btf(maps: &[MapDef]) -> (Vec<u8>, Vec<u64>, u64) {
-    maps_btf_reference(maps)
+    #[cfg(vesper_port)]
+    {
+        maps_btf_vesper(maps)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        maps_btf_reference(maps)
+    }
 }
 
 /// The Vesper `.maps` BTF writer (`vesper/src/elf.ves`), for the
