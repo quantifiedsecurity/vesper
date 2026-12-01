@@ -9,12 +9,12 @@
 //! Every mutation runs inside one commit group's private page staging, so
 //! this code never sees a concurrent change; concurrent readers traverse
 //! installed pages with latch coupling (see `super::latched`).
-use super::error::{corrupt, StoreError, StoreErrorKind, StoreResult};
+use super::error::{StoreError, StoreErrorKind, StoreResult, corrupt};
 use super::pages::{
-    child, count, entry_bytes, internal_build, internal_insert, internal_key, internal_parts,
-    internal_remove, internal_set_key, kind, layout_of, leaf_build, leaf_decode, leaf_insert,
-    leaf_remove, leaf_search, level, max_capacity, new_page, route, set_sibling, sibling, Entry,
-    Key, Page, KIND_INTERNAL, KIND_LEAF,
+    Entry, KIND_INTERNAL, KIND_LEAF, Key, Page, child, count, entry_bytes, internal_build,
+    internal_insert, internal_key, internal_parts, internal_remove, internal_set_key, kind,
+    layout_of, leaf_build, leaf_decode, leaf_insert, leaf_remove, leaf_search, level, max_capacity,
+    new_page, route, set_sibling, sibling,
 };
 use crate::ScalarType;
 
@@ -151,21 +151,16 @@ fn split_leaf<'e>(
     entries: &'e [Entry],
     leaf_max: usize,
 ) -> StoreResult<(&'e [Entry], &'e [Entry])> {
-    let sizes: Vec<usize> = entries.iter().map(|e| entry_bytes(types, e)).collect();
-    let total: usize = sizes.iter().sum();
-    let mut prefix = Vec::with_capacity(entries.len() + 1);
-    prefix.push(0usize);
-    for s in &sizes {
-        prefix.push(prefix.last().expect("seeded") + s);
-    }
-    let mut ks: Vec<usize> = (1..entries.len()).collect();
-    ks.sort_by_key(|&k| (2 * prefix[k]).abs_diff(total));
+    let sizes: Vec<u64> = entries
+        .iter()
+        .map(|e| entry_bytes(types, e) as u64)
+        .collect();
+    let ks = crate::port::binding::leaf_split_candidates(&sizes, leaf_max as u64);
     let mut scratch = new_page();
-    for k in ks {
+    for k_u64 in ks {
+        let k = k_u64 as usize;
         let (l, r) = entries.split_at(k);
-        if l.len() <= leaf_max
-            && r.len() <= leaf_max
-            && leaf_build(&mut scratch[..], 0, types, l, leaf_max)
+        if leaf_build(&mut scratch[..], 0, types, l, leaf_max)
             && leaf_build(&mut scratch[..], 0, types, r, leaf_max)
         {
             return Ok((l, r));
@@ -849,6 +844,98 @@ mod tests {
             "descend port/rust {mean:.3}x [{:.3}, {:.3}]",
             mean - half,
             mean + half
+        );
+    }
+
+    fn split_candidates_reference(sizes: &[u64], leaf_max: usize) -> Vec<u64> {
+        if sizes.len() < 2 || leaf_max == 0 {
+            return Vec::new();
+        }
+        let total: u64 = sizes.iter().sum();
+        let mut prefix = Vec::with_capacity(sizes.len() + 1);
+        prefix.push(0u64);
+        for &s in sizes {
+            prefix.push(prefix.last().expect("seeded") + s);
+        }
+        let mut ks: Vec<usize> = (1..sizes.len())
+            .filter(|&k| k <= leaf_max && sizes.len() - k <= leaf_max)
+            .collect();
+        ks.sort_by_key(|&k| (2 * prefix[k]).abs_diff(total));
+        ks.into_iter().map(|k| k as u64).collect()
+    }
+
+    #[test]
+    fn vesper_split_candidates_matches_reference() {
+        let mut seed = 0x5117_c41d_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for case in 0..200 {
+            let n = (next() % 40) as usize;
+            let leaf_max = 1 + (next() % 30) as usize;
+            let sizes: Vec<u64> = (0..n)
+                .map(|_| {
+                    if next() % 8 == 0 {
+                        0
+                    } else {
+                        16 + (next() % 256)
+                    }
+                })
+                .collect();
+            assert_eq!(
+                crate::port::binding::leaf_split_candidates(&sizes, leaf_max as u64),
+                split_candidates_reference(&sizes, leaf_max),
+                "case {case}"
+            );
+        }
+        assert_eq!(
+            crate::port::binding::leaf_split_candidates(&[], 10),
+            Vec::<u64>::new()
+        );
+        assert_eq!(
+            crate::port::binding::leaf_split_candidates(&[32], 10),
+            Vec::<u64>::new()
+        );
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_split_candidates() {
+        const ITERS: usize = 2000;
+        const EPOCHS: usize = 15;
+        let sizes: Vec<u64> = (0..32).map(|i| 32 + ((i * 37) % 128) as u64).collect();
+        let leaf_max = 24usize;
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            std::hint::black_box(crate::port::binding::leaf_split_candidates(
+                std::hint::black_box(&sizes),
+                leaf_max as u64,
+            ));
+        };
+        let rust = || {
+            std::hint::black_box(split_candidates_reference(
+                std::hint::black_box(&sizes),
+                leaf_max,
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "btree::split_candidates port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
         );
     }
 }
