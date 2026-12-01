@@ -61,20 +61,18 @@ impl Default for PoolLimits {
         }
     }
 }
-/// Hard ceilings of [`PoolLimits`].
+/// Hard ceilings of [`PoolLimits`] (mirrored in `vesper/src/limits.ves`).
+#[cfg(test)]
 pub(crate) const MAX_POOL_FRAMES: usize = 256;
+#[cfg(test)]
 const MAX_POOL_PINS: usize = 4096;
 
 impl PoolLimits {
     fn validate(self) -> Result<(), PoolError> {
-        if self.frames == 0
-            || self.frames > MAX_POOL_FRAMES
-            || self.pins == 0
-            || self.pins > MAX_POOL_PINS
-        {
-            Err(PoolError::Limit)
-        } else {
+        if crate::port::binding::pool_limits_validate(self.frames as u64, self.pins as u64) {
             Ok(())
+        } else {
+            Err(PoolError::Limit)
         }
     }
 }
@@ -497,5 +495,66 @@ mod tests {
         assert_eq!(pool.fix_exclusive(1).unwrap_err(), PoolError::Overflow);
         assert_eq!(pool.pin_count(), 0);
         assert_eq!(pool.evict(1).unwrap(), image);
+    }
+
+    fn pool_limits_validate_reference(l: PoolLimits) -> Result<(), PoolError> {
+        if l.frames == 0 || l.frames > MAX_POOL_FRAMES || l.pins == 0 || l.pins > MAX_POOL_PINS {
+            Err(PoolError::Limit)
+        } else {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn vesper_pool_limits_validate_matches_reference() {
+        let mut seed = 0x9001_1117_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for _ in 0..200 {
+            let l = PoolLimits {
+                frames: (next() % 300) as usize,
+                pins: (next() % 4500) as usize,
+            };
+            assert_eq!(l.validate(), pool_limits_validate_reference(l));
+        }
+        assert_eq!(
+            PoolLimits::default().validate(),
+            pool_limits_validate_reference(PoolLimits::default())
+        );
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_pool_limits_validate() {
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        let l = PoolLimits::default();
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box(std::hint::black_box(l).validate());
+        };
+        let rust = || {
+            let _ = std::hint::black_box(pool_limits_validate_reference(std::hint::black_box(l)));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "pool::limits_validate port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
     }
 }

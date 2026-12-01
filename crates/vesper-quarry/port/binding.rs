@@ -794,6 +794,7 @@ unsafe extern "C" {
     fn vesper_quarry_page_update(b: *mut u64, slot: i64, record: *mut u64, scratch: *mut u64) -> i64;
     fn vesper_quarry_page_used_bytes(b: *mut u64) -> i64;
     fn vesper_quarry_page_validate(b: *mut u64, seen: *mut u64) -> i64;
+    fn vesper_quarry_pool_limits_validate(frames: i64, pins: i64) -> i64;
     fn vesper_quarry_prepare(result: *mut u64, tabs: *mut u64, cols: *mut u64, meta: *mut u64, text: *mut u64, sql: *mut u64, limits: *mut u64) -> i64;
     fn vesper_quarry_set_rows(result: *mut u64, prog: *mut u64, text: *mut u64) -> i64;
     fn vesper_quarry_store_limits_validate(pool_frames: i64, max_pages: i64, log_region_bytes: i64, max_active_txns: i64, max_txn_writes: i64, max_group_pages: i64, checkpoint_step_pages: i64, btree_fanout: i64, leaf_max_versions: i64) -> i64;
@@ -1132,6 +1133,15 @@ pub fn page_validate(b: &[u8], seen: &mut [u64]) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(b, |view_b| vesper_port_abi::with_slice_mut(seen, |view_seen| unsafe { vesper_quarry_page_validate(view_b, view_seen) }));
     raw as u64
+}
+
+/// Calls `pool_limits_validate` of the Vesper library `quarry` (`vesper_quarry_pool_limits_validate`).
+pub fn pool_limits_validate(frames: u64, pins: u64) -> bool {
+    // SAFETY: `vesper_quarry_pool_limits_validate` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_quarry_pool_limits_validate(frames as i64, pins as i64) };
+    raw != 0
 }
 
 /// Calls `prepare` of the Vesper library `quarry` (`vesper_quarry_prepare`).
