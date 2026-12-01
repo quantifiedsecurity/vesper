@@ -109,6 +109,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_synth_roundtrip_param_match(parsed_kind: i64, sig_kind: i64, value_eq: i64, access_eq: i64, nullable_eq: i64, pointee_eq: i64) -> i64;
     fn vesper_migrate_migrate_synth_sys_spec_check(kind: i64, flag_a: i64, flag_b: i64) -> i64;
     fn vesper_migrate_migrate_synth_value_matches(rendered_kind: i64, parsed_kind: i64, names_eq: i64, nullable_eq: i64) -> i64;
+    fn vesper_migrate_migrate_sys_param_use_scalar_slice(is_scalar: i64, nullable: i64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `migrate`.
@@ -984,5 +985,14 @@ pub fn migrate_synth_value_matches(rendered_kind: u8, parsed_kind: u8, names_eq:
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_synth_value_matches(rendered_kind as i64, parsed_kind as i64, names_eq as i64, nullable_eq as i64) };
+    raw != 0
+}
+
+/// Calls `migrate_sys_param_use_scalar_slice` of the Vesper library `migrate` (`vesper_migrate_migrate_sys_param_use_scalar_slice`).
+pub fn migrate_sys_param_use_scalar_slice(is_scalar: bool, nullable: bool) -> bool {
+    // SAFETY: `vesper_migrate_migrate_sys_param_use_scalar_slice` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_sys_param_use_scalar_slice(is_scalar as i64, nullable as i64) };
     raw != 0
 }

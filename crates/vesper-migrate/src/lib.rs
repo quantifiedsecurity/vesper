@@ -298,13 +298,23 @@ impl SysParam {
     /// A slice in the canonical variant: the non-null integer form stays
     /// [`SysParam::Slice`].
     pub fn slice(element: SysPointee, access: Access, nullable: bool) -> Self {
-        match (element, nullable) {
-            (SysPointee::Scalar(element), false) => Self::Slice { element, access },
-            (element, nullable) => Self::ElementSlice {
+        let is_scalar = matches!(element, SysPointee::Scalar(_));
+        #[cfg(feature = "vesper-port")]
+        let use_scalar_slice =
+            crate::binding::migrate_sys_param_use_scalar_slice(is_scalar, nullable);
+        #[cfg(not(feature = "vesper-port"))]
+        let use_scalar_slice = is_scalar && !nullable;
+        if use_scalar_slice {
+            let SysPointee::Scalar(element) = element else {
+                unreachable!("use_scalar_slice requires SysPointee::Scalar");
+            };
+            Self::Slice { element, access }
+        } else {
+            Self::ElementSlice {
                 element,
                 access,
                 nullable,
-            },
+            }
         }
     }
 }
