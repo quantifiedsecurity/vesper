@@ -68,17 +68,12 @@ impl Session {
                 // it holds (`run` in packages/vesper-driver-passes/src/lib.ves, #2024).
                 let world = &self.checked()?.world;
                 let entry = o.entry();
-                // The Vesper evaluator (#2053), unless it declines the program.
-                if let Some(answer) =
-                    crate::vesper_hybrid::driver_run(world, entry, o.fuel, o.optimize)
-                {
-                    println!("{}", answer?);
-                    return Ok(0);
-                }
-                let mut runtime = Runtime::new(world);
-                runtime.fuel = o.fuel;
-                runtime.optimize = o.optimize;
-                println!("{}", runtime.run(entry, vec![])?);
+                // The Vesper evaluator (#2053); the Rust `Runtime` fallback is
+                // gone (#4211).
+                println!(
+                    "{}",
+                    crate::vesper_hybrid::driver_run(world, entry, o.fuel, o.optimize)?
+                );
                 Ok(0)
             }
             Step::Jit => {

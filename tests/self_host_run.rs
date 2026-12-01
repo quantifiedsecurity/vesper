@@ -26,7 +26,7 @@ mod ir_words;
 mod run_words;
 
 use check_harness::*;
-use run_words::{Answer, decode, program, run_input, world_declines};
+use run_words::{Answer, decode, program, run_input};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use vesper::check::World;
@@ -1236,6 +1236,52 @@ fn programs() -> Vec<(String, World)> {
         }
         out.push((format!("program {name}"), checked.world));
     }
+    out.extend(foreign_programs());
+    out
+}
+
+/// Programs over the generated `Pinned[T]` of a `.vsys` import: it behaves as
+/// a struct, but its `address` is refused (foreign memory), as `Runtime` does.
+const FOREIGN_PROGRAMS: &[(&str, &str)] = &[
+    (
+        "generated_pinned_struct",
+        "fn main() -> u64 { \
+           let mut b = ChunkSeq::with_capacity[u8](16); b.resize(16, 3); \
+           let p = Pinned { data: b }; \
+           let Pinned { data } = p; data.len() }",
+    ),
+    (
+        "generated_pinned_address",
+        "fn main() -> u64 { \
+           let mut b = ChunkSeq::with_capacity[u8](16); b.resize(16, 3); \
+           let mut p = Pinned { data: b }; \
+           let a = p.address(); \
+           let Pinned { data } = p; wrapping_add(a, data.len()) }",
+    ),
+];
+
+/// The worlds of [`FOREIGN_PROGRAMS`], checked against a `.vsys` import whose
+/// function takes a pinned buffer (which makes the checker declare `Pinned`).
+fn foreign_programs() -> Vec<(String, World)> {
+    use vesper::ffi_lowering::{Handler, Imports, check_source};
+    let zero = "0".repeat(64);
+    let library = format!(
+        "sys library PinAddr (\n    target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\",\n    link = \"static\", name = \"pinaddr\", artifact = \"blake3:{zero}\"\n) {{\n    fn check_addr(inout p: Pinned[u8], raw: u64) -> ForeignVal[u64];\n}}\n"
+    );
+    let mut imports = Imports::new();
+    imports
+        .add(&library, Handler::Direct)
+        .expect("the PinAddr library");
+    let mut out = vec![];
+    for (name, source) in FOREIGN_PROGRAMS {
+        match check_source(source, &imports) {
+            Ok(foreign) if runnable(&foreign.checked.world) => {
+                out.push((format!("program {name}"), foreign.checked.world));
+            }
+            Ok(_) => eprintln!("program {name}: main is not runnable"),
+            Err(e) => eprintln!("program {name} does not check: {e}"),
+        }
+    }
     out
 }
 
@@ -1261,11 +1307,15 @@ fn for_each_case(mut f: impl FnMut(&str, &World)) {
 fn cases() -> &'static [&'static World] {
     static C: OnceLock<Vec<&'static World>> = OnceLock::new();
     C.get_or_init(|| {
-        let mut out: Vec<&'static World> = corpus()
-            .iter()
-            .map(|c| &c.world)
-            .filter(|w| runnable(w))
-            .collect();
+        let mut out: Vec<&'static World> = if std::env::var_os(PROGRAMS_ONLY_ENV).is_some() {
+            vec![]
+        } else {
+            corpus()
+                .iter()
+                .map(|c| &c.world)
+                .filter(|w| runnable(w))
+                .collect()
+        };
         for (_, world) in programs() {
             out.push(Box::leak(Box::new(world)));
         }
@@ -1284,9 +1334,6 @@ fn rust_answer(world: &World, optimize: bool, fuel: u64) -> Answer {
 }
 
 fn vesper_answer(world: &World, optimize: bool, fuel: u64) -> Answer {
-    if let Some(why) = world_declines(world) {
-        return Answer::Declined(why.into());
-    }
     let program = match program(world, optimize) {
         Ok(p) => p,
         Err(e) => return Answer::Error(e),

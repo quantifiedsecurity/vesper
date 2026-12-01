@@ -22,23 +22,23 @@ pub enum Answer {
     Value(String),
     /// `Runtime::run`'s `Err`.
     Error(String),
-    /// The machine does not run this program yet; the Rust evaluator
-    /// must. The text says what it lacks.
+    /// The machine does not run this program (an internal limit); the run
+    /// fails. The text says what it lacks.
     Declined(String),
 }
 
-/// The world-level features the Vesper machine does not model, which the
-/// Rust evaluator reads from the world rather than the program: the generated
-/// `Pinned[T]` of a `.vsys` import, whose `address` the evaluator refuses
-/// (foreign memory). A source `Pinned` is an ordinary struct, and element
-/// views (§13) are lent by the machine as sequence element places. `None`
-/// when the program may run.
-pub fn world_declines(world: &World) -> Option<&'static str> {
-    if world.adts.get("Pinned").is_some_and(|a| a.span == (0..0)) {
-        Some("generated pinned buffers")
-    } else {
-        None
-    }
+/// The generated pinned-buffer type of a `.vsys` import and its `address`
+/// method (`ffi_lowering::types::PINNED_TYPE`, `PINNED_ADDRESS`).
+const PINNED_TYPE: &str = "Pinned";
+const PINNED_ADDRESS: &str = "Pinned::address";
+
+/// Whether `world` carries the generated `Pinned[T]` (declared with an empty
+/// span); a source `Pinned` is an ordinary struct.
+fn generated_pinned(world: &World) -> bool {
+    world
+        .adts
+        .get(PINNED_TYPE)
+        .is_some_and(|a| a.span == (0..0))
 }
 
 /// The program `Runtime::run` evaluates (`Runtime::new` and
@@ -122,6 +122,8 @@ const TILED_LOAD_TILE_VEC: u64 = 11;
 // `SITE_VECTOR_IO`, a vector load or store of a sequence (`SeqOp::Vector`).
 const SITE_VECTOR: u64 = 10;
 const SITE_VECTOR_IO: u64 = 11;
+// A call of the generated `Pinned::address`, which the evaluator refuses.
+const SITE_FOREIGN_MEMORY: u64 = 12;
 // A boxed object whose vtable the world lacks (`Runtime` fails the box).
 const BOX_UNRESOLVED: u64 = u64::MAX;
 // An element view's `Some(..)` pattern that is neither a binding nor `_`.
@@ -385,6 +387,11 @@ fn sites(world: &World, program: &Program, t: &mut Tables) -> Vec<u64> {
                             },
                         );
                         rows.push(vec![at, SITE_BOX, index]);
+                    }
+                    Op::Call { callee, .. }
+                        if callee == PINNED_ADDRESS && generated_pinned(world) =>
+                    {
+                        rows.push(vec![at, SITE_FOREIGN_MEMORY]);
                     }
                     Op::Call { callee, .. }
                         if world.dyn_objects.params.contains_key(callee)

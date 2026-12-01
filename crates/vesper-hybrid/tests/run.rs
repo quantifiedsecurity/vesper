@@ -1,9 +1,9 @@
 //! The `run` swap (Stage 2 retirement, #2053): `vesper-hybrid run`
-//! evaluates through `@vesper/run` (modules/run) and must print what it
-//! prints with the swap off (`VESPER_HYBRID_RUN=0`, Rust's `Runtime`): the
-//! same stdout, stderr and exit status for every single-file program of
-//! `examples/` and `tests/fixtures/` with a `main`, at the default fuel
-//! and at a small limit. The stats report must show programs the Vesper
+//! evaluates through `@vesper/run` (modules/run), and the Rust `Runtime`
+//! fallback is gone (#4211): no single-file program of `examples/` and
+//! `tests/fixtures/` with a `main` may be declined, at the default fuel and
+//! at a small limit. The differential against `Runtime` is
+//! tests/self_host_run.rs. The stats report must show programs the Vesper
 //! machine evaluated, so the swap is proved installed.
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -57,13 +57,15 @@ fn programs() -> Vec<PathBuf> {
     out
 }
 
-fn run(file: &Path, fuel: Option<&str>, swap: bool) -> Output {
+/// The error text of a program the Vesper machine declines.
+const DECLINED: &str = "the Vesper run evaluator declined this program";
+
+fn run(file: &Path, fuel: Option<&str>) -> Output {
     let mut cmd = Command::new(hybrid());
     cmd.current_dir(repository())
         .env_remove("VESPER_HYBRID_SWAPS")
         .env_remove("VESPER_HYBRID_GATED")
         .env("VESPER_HYBRID_STATS", "1")
-        .env("VESPER_HYBRID_RUN", if swap { "1" } else { "0" })
         .arg("run");
     if let Some(fuel) = fuel {
         cmd.args(["--fuel", fuel]);
@@ -91,41 +93,28 @@ fn evaluated(o: &Output) -> u64 {
 }
 
 #[test]
-fn run_swap_prints_what_rust_prints() {
-    let mut differences = vec![];
+fn run_evaluates_every_program_in_vesper() {
+    let mut failures = vec![];
     let mut from_vesper = 0;
     let files = programs();
     for file in &files {
         for fuel in [None, Some("50")] {
-            let ours = run(file, fuel, true);
-            let rust = run(file, fuel, false);
+            let ours = run(file, fuel);
             from_vesper += evaluated(&ours);
-            assert_eq!(evaluated(&rust), 0, "{}: the swap is off", file.display());
-            if ours.status.code() != rust.status.code()
-                || ours.stdout != rust.stdout
-                || diagnostics(&ours) != diagnostics(&rust)
-            {
-                differences.push(format!(
-                    "{} (fuel {fuel:?}):\n  vesper: {:?} {:?} {:?}\n  rust:   {:?} {:?} {:?}",
-                    file.display(),
-                    ours.status.code(),
-                    String::from_utf8_lossy(&ours.stdout),
-                    diagnostics(&ours),
-                    rust.status.code(),
-                    String::from_utf8_lossy(&rust.stdout),
-                    diagnostics(&rust),
-                ));
+            let text = diagnostics(&ours);
+            if text.contains(DECLINED) {
+                failures.push(format!("{} (fuel {fuel:?}): {text}", file.display()));
             }
         }
     }
     eprintln!(
-        "run swap: {} programs, {from_vesper} runs from Vesper, {} differences",
+        "run: {} programs, {from_vesper} runs from Vesper, {} declined",
         files.len(),
-        differences.len()
+        failures.len()
     );
-    for d in differences.iter().take(10) {
-        eprintln!("{d}");
+    for f in failures.iter().take(10) {
+        eprintln!("{f}");
     }
-    assert!(differences.is_empty(), "{} differences", differences.len());
+    assert!(failures.is_empty(), "{} declined", failures.len());
     assert!(from_vesper > 0, "no program ran in the Vesper evaluator");
 }

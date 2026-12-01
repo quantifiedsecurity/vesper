@@ -20,7 +20,6 @@ use std::{
 
 use vesper::{
     check, ir, lean, native, native_verifiers::NativeVerifier, optimize, packages, parser,
-    runtime::Runtime,
 };
 
 #[rustfmt::skip]

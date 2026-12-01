@@ -1,10 +1,8 @@
 // The `vesper run` evaluator (Stage 2 retirement, #1397; claim #2053), from
 // `modules/run`, behind the Vesper driver's `Run` step
-// (`driver/native.rs`). A program the Vesper machine declines (it runs
-// integers, floats, strings, data, sequences, calls, patterns, closures,
-// handlers and one-shot continuations; packages/vesper-run/src/lib.ves
-// lists what it declines) runs on Rust's `Runtime`, the default compiler's
-// path.
+// (`driver/native.rs`). The Vesper machine runs every program; the Rust
+// `Runtime` fallback is gone (#4211). A program the machine declines (an
+// internal limit, reported by packages/vesper-run/src/lib.ves) is an error.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -19,11 +17,11 @@ mod run_binding;
 mod run_words;
 
 // The word encoders read the shared ones through `super::`.
-use super::{Registry, Swap, env_off, ir_words, on, pass};
+use super::{Registry, Swap, ir_words, pass};
 
 /// Programs the Vesper machine evaluated.
 static RUN_CALLS: AtomicU64 = AtomicU64::new(0);
-/// Programs it declined, which Rust's evaluator ran.
+/// Programs it declined, which fail the run.
 static RUN_DECLINED: AtomicU64 = AtomicU64::new(0);
 
 /// The flip-gate rows of this file's swaps (`swaps::on`).
@@ -41,41 +39,34 @@ pub(super) fn report() {
 }
 
 /// `Runtime::run(entry, [])` with `fuel` and `optimize`, from Vesper: the
-/// value's `Display` text or the error, or `None` when the swap is off
-/// (`VESPER_HYBRID_RUN=0`) or the Vesper machine declines the program,
-/// and the caller runs Rust's evaluator.
+/// value's `Display` text, or the error. A program the machine declines is
+/// an error naming the reason.
 pub(crate) fn driver_run(
     world: &vesper::check::World,
     entry: &str,
     fuel: u64,
     optimize: bool,
-) -> Option<Result<String, String>> {
-    if !on("run") || env_off("VESPER_HYBRID_RUN") {
-        return None;
-    }
-    let declined = || {
+) -> Result<String, String> {
+    let declined = |why: String| {
         RUN_DECLINED.fetch_add(1, Relaxed);
-        None
+        Err(format!(
+            "the Vesper run evaluator declined this program: {why}"
+        ))
     };
-    if run_words::world_declines(world).is_some() {
-        return declined();
-    }
-    // An optimizer error is Rust's to report.
-    let Ok(program) = run_words::program(world, optimize) else {
-        return declined();
-    };
+    // An optimizer error is the run's error.
+    let program = run_words::program(world, optimize)?;
     let Some(input) = run_words::run_input(world, &program, entry, fuel) else {
-        return declined();
+        return declined("a type the check-data format cannot encode".into());
     };
     match run_words::decode(&run_binding::eval_words(&input)) {
         run_words::Answer::Value(text) => {
             RUN_CALLS.fetch_add(1, Relaxed);
-            Some(Ok(text))
+            Ok(text)
         }
         run_words::Answer::Error(message) => {
             RUN_CALLS.fetch_add(1, Relaxed);
-            Some(Err(message))
+            Err(message)
         }
-        run_words::Answer::Declined(_) => declined(),
+        run_words::Answer::Declined(why) => declined(why),
     }
 }
