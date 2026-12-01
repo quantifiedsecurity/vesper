@@ -18,10 +18,14 @@ pub(crate) const HDR_LSN: usize = 0;
 pub(crate) const HDR_PAGE_ID: usize = 8;
 pub(crate) const HDR_CHECKSUM: usize = 16;
 pub(crate) const HDR_SLOT_COUNT: usize = 20;
+#[cfg(test)]
 pub(crate) const HDR_FREE_SPACE: usize = 22;
+#[cfg(test)]
 pub(crate) const HDR_KIND: usize = 24;
+#[cfg(test)]
 pub(crate) const HDR_LEVEL: usize = 25;
 pub(crate) const HDR_FLAGS: usize = 26;
+#[cfg(test)]
 pub(crate) const HDR_RIGHT_SIBLING: usize = 28;
 /// Offset of the record length within a slot directory entry (the record
 /// offset comes first).
