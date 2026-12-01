@@ -45,6 +45,7 @@
 //! Rust ownership here is runtime evidence only; it is not an implementation
 //! of the Vesper source typing rules for portable fibers.
 use crate::driver::{CompletionDriver, Request};
+use crate::parker::{Park, Parker};
 use crate::pool_policy as policy;
 use crate::pool_queue::Queue;
 use crate::pool_rng::Rng;
@@ -397,8 +398,7 @@ struct Shared<C> {
     done: AtomicBool,
     cancelled: AtomicBool,
     parked: AtomicUsize,
-    sleep: Mutex<()>,
-    cv: Condvar,
+    parker: Parker,
     first_error: Mutex<Option<(usize, io::Error)>>,
     trace_step: AtomicU64,
 }
@@ -529,10 +529,7 @@ impl<C> Shared<C> {
     fn wake_worker(&self, i: usize) {
         let w = &self.workers[i];
         match w.state.load(SeqCst) {
-            PARKED_CV => {
-                let _g = lock(&self.sleep);
-                self.cv.notify_all();
-            }
+            PARKED_CV => self.parker.wake_all(),
             PARKED_DRIVER => {
                 if !w.wake_armed.swap(true, SeqCst)
                     && let Some(writer) = lock(&w.wake).as_mut()
@@ -568,8 +565,7 @@ impl<C> Shared<C> {
         for i in 0..self.workers.len() {
             self.wake_worker(i);
         }
-        let _g = lock(&self.sleep);
-        self.cv.notify_all();
+        self.parker.wake_all();
     }
     fn record_error(&self, worker: usize, error: io::Error) {
         let mut first = lock(&self.first_error);
@@ -758,8 +754,7 @@ impl<C> Pool<C> {
                 done: AtomicBool::new(false),
                 cancelled: AtomicBool::new(false),
                 parked: AtomicUsize::new(0),
-                sleep: Mutex::new(()),
-                cv: Condvar::new(),
+                parker: Parker::new(),
                 first_error: Mutex::new(None),
                 trace_step: AtomicU64::new(0),
             }),
@@ -1238,7 +1233,9 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
                 return;
             }
         }
-        let guard = lock(&shared.sleep);
+        // Read the epoch before looking for work: a wake-up after this point
+        // makes the wait below return at once.
+        let seen = shared.parker.epoch();
         me.state.store(PARKED_CV, SeqCst);
         shared.parked.fetch_add(1, SeqCst);
         if !self.should_wake(shared) {
@@ -1249,9 +1246,7 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
             } else {
                 Duration::from_millis(50)
             };
-            let _ = shared.cv.wait_timeout(guard, timeout);
-        } else {
-            drop(guard);
+            shared.parker.wait(seen, timeout);
         }
         shared.parked.fetch_sub(1, SeqCst);
         me.state.store(RUNNING, SeqCst);

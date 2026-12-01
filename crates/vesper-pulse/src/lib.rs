@@ -21,6 +21,7 @@ pub mod io_driver;
 pub mod iocp;
 #[cfg(target_os = "macos")]
 pub mod kqueue;
+mod parker;
 pub mod pool;
 mod pool_policy;
 mod pool_queue;

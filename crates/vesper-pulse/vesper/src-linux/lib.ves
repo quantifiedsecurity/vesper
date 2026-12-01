@@ -3106,3 +3106,53 @@ pub fn uring_driver_close(inout d: UringDriver) -> u64 eff [Ffi[PulseSys]] {
     let _ = PulseSys::close(d.fd);
     kept
 }
+
+// The pool's parker (futex), over a 32-bit word the caller owns at `addr`.
+
+const NANOS_PER_SECOND: u64 = 1_000_000_000;
+
+fn nanos_to_seconds(ns: u64) -> u64 {
+    handle Fail[RuntimeError] in {
+        ns / NANOS_PER_SECOND
+    } with {
+        return x => x,
+        raise(e, k) => 0,
+    }
+}
+
+// Sleep while the word still holds `expected`, for at most `timeout_ns`.
+// Returns 0 when woken, or the errno: EAGAIN when the word had already
+// changed, ETIMEDOUT at the timeout, EINTR on a signal. The caller rechecks
+// its own condition either way.
+pub fn futex_wait(addr: u64, expected: u32, timeout_ns: u64) -> u32 eff [Ffi[PulseSys]] {
+    let secs = nanos_to_seconds(timeout_ns);
+    let ts = Timespec {
+        tv_sec: wrapping_i64(secs),
+        tv_nsec: wrapping_i64(wrapping_sub(timeout_ns, wrapping_mul(secs, NANOS_PER_SECOND))),
+    };
+    let (rc, err) = PulseSys::futex_wait_call(
+        PulseSys::SYS_FUTEX,
+        addr,
+        PulseSys::FUTEX_WAIT_PRIVATE,
+        widen_i64(expected),
+        in ts,
+    );
+    if rc < 0 {
+        return err;
+    }
+    0
+}
+
+// Wake every sleeper on the word at `addr`; returns how many woke.
+pub fn futex_wake_all(addr: u64) -> u64 eff [Ffi[PulseSys]] {
+    let (rc, _err) = PulseSys::futex_wake_call(
+        PulseSys::SYS_FUTEX,
+        addr,
+        PulseSys::FUTEX_WAKE_PRIVATE,
+        2147483647,
+    );
+    if rc < 0 {
+        return 0;
+    }
+    wrapping_u64(rc)
+}
