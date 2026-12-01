@@ -6,6 +6,22 @@
 use vesper_port_abi::Abi;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BooleanTapes { pub rng: Rng, pub column: u64, pub shift: u32, pub systematic: bool }
+
+impl Abi for BooleanTapes {
+    const WORDS: usize = 4;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.rng, &mut out[0..]);
+        Abi::put(&self.column, &mut out[1..]);
+        Abi::put(&self.shift, &mut out[2..]);
+        Abi::put(&self.systematic, &mut out[3..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        BooleanTapes { rng: Abi::get(&words[0..]), column: Abi::get(&words[1..]), shift: Abi::get(&words[2..]), systematic: Abi::get(&words[3..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Draw { pub code: u64, pub value: u64 }
 
 impl Abi for Draw {
@@ -825,6 +841,16 @@ impl<'a> ShrinkerRef<'a> {
 /// layout (export ABI v3): `in`/`inout` parameters and slices of them are
 /// lent to Vesper in place.
 pub mod repr {
+    /// Mirror of the Vesper copy struct `BooleanTapes` (4 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct BooleanTapes {
+        pub rng: Rng,
+        pub column: u64,
+        pub shift: vesper_port_abi::Word<u32>,
+        pub systematic: vesper_port_abi::Word<bool>,
+    }
+
     /// Mirror of the Vesper copy struct `Draw` (2 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -880,6 +906,36 @@ pub mod repr {
         pub budget_exhausted: vesper_port_abi::Word<bool>,
     }
 
+}
+
+// The mirror of `BooleanTapes` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::BooleanTapes>() == 4 * 8);
+    assert!(core::mem::align_of::<repr::BooleanTapes>() == 8);
+    assert!(core::mem::offset_of!(repr::BooleanTapes, rng) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::BooleanTapes, column) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::BooleanTapes, shift) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::BooleanTapes, systematic) == 3 * 8);
+};
+
+// SAFETY: `repr::BooleanTapes` is `#[repr(C)]`, 4 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::BooleanTapes {
+    const WORDS: usize = 4;
+}
+
+impl repr::BooleanTapes {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &BooleanTapes) -> Self {
+        let mut words = [0u64; 4];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> BooleanTapes {
+        <BooleanTapes as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
 }
 
 // The mirror of `Draw` has exactly the Vesper layout.
@@ -1058,6 +1114,7 @@ impl repr::Stats {
 }
 
 const _: () = assert!(<() as Abi>::WORDS == 1);
+const _: () = assert!(<BooleanTapes as Abi>::WORDS == 4);
 const _: () = assert!(<Draw as Abi>::WORDS == 2);
 const _: () = assert!(<FuzzStats as Abi>::WORDS == 5);
 const _: () = assert!(<Key as Abi>::WORDS == 3);
@@ -1076,6 +1133,7 @@ unsafe extern "C" {
     fn vesper_crucible_Parsed_drop(value: *mut u64) -> i64;
     fn vesper_crucible_Search_drop(value: *mut u64) -> i64;
     fn vesper_crucible_Shrinker_drop(value: *mut u64) -> i64;
+    fn vesper_crucible_boolean_tapes(result: *mut u64, seed: i64) -> i64;
     fn vesper_crucible_fuzzer_candidate(f: *mut u64) -> i64;
     fn vesper_crucible_fuzzer_corpus_entry(f: *mut u64, e: i64) -> i64;
     fn vesper_crucible_fuzzer_corpus_len(f: *mut u64) -> i64;
@@ -1086,6 +1144,7 @@ unsafe extern "C" {
     fn vesper_crucible_fuzzer_seed(f: *mut u64) -> i64;
     fn vesper_crucible_fuzzer_stats(result: *mut u64, f: *mut u64) -> i64;
     fn vesper_crucible_key_smaller(a: *mut u64, b: *mut u64) -> i64;
+    fn vesper_crucible_next_boolean_tape_column(tapes: *mut u64) -> i64;
     fn vesper_crucible_rng_below_inclusive(r: *mut u64, max_inclusive: i64) -> i64;
     fn vesper_crucible_rng_chance(r: *mut u64, numerator: i64) -> i64;
     fn vesper_crucible_rng_next(r: *mut u64) -> i64;
@@ -1125,6 +1184,16 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_crucible_live_allocations() }
+}
+
+/// Calls `boolean_tapes` of the Vesper library `crucible` (`vesper_crucible_boolean_tapes`).
+pub fn boolean_tapes(seed: u64) -> repr::BooleanTapes {
+    let mut result = [0u64; 4];
+    // SAFETY: `vesper_crucible_boolean_tapes` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_crucible_boolean_tapes(result.as_mut_ptr(), seed as i64) };
+    vesper_port_abi::mirror_from_words::<repr::BooleanTapes>(&result[0..])
 }
 
 /// Calls `fuzzer_candidate` of the Vesper library `crucible` (`vesper_crucible_fuzzer_candidate`).
@@ -1217,6 +1286,15 @@ pub fn key_smaller(a: &repr::Key, b: &repr::Key) -> bool {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_crucible_key_smaller((a as *const repr::Key).cast_mut().cast::<u64>(), (b as *const repr::Key).cast_mut().cast::<u64>()) };
     raw != 0
+}
+
+/// Calls `next_boolean_tape_column` of the Vesper library `crucible` (`vesper_crucible_next_boolean_tape_column`).
+pub fn next_boolean_tape_column(tapes: &mut repr::BooleanTapes) -> u64 {
+    // SAFETY: `vesper_crucible_next_boolean_tape_column` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_crucible_next_boolean_tape_column((tapes as *mut repr::BooleanTapes).cast::<u64>()) };
+    raw as u64
 }
 
 /// Calls `rng_below_inclusive` of the Vesper library `crucible` (`vesper_crucible_rng_below_inclusive`).
