@@ -825,24 +825,36 @@ fn time(v: Option<i64>, name: &'static str) -> Result<Option<u64>, DecodeError> 
 
 // ------------------------------------------------------------------ ids
 
+const CODEC_PLAIN: u64 = 0;
+const CODEC_DELTA: u64 = 1;
+const CODEC_QUASI: u64 = 2;
+const CODEC_BAD: u64 = 3;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Codec {
     Plain,
     Delta,
     Quasi,
 }
+impl Codec {
+    fn code(self) -> u64 {
+        match self {
+            Self::Plain => CODEC_PLAIN,
+            Self::Delta => CODEC_DELTA,
+            Self::Quasi => CODEC_QUASI,
+        }
+    }
+}
 fn codec(c: &C<'_>, default: Codec) -> Result<Codec, DecodeError> {
-    match c
-        .field
-        .metadata()
-        .get(schema::ENCODING_KEY)
-        .map(String::as_str)
-    {
-        None => Ok(default),
-        Some(schema::PLAIN_ENCODING) => Ok(Codec::Plain),
-        Some(schema::DELTA_ENCODING) if default == Codec::Delta => Ok(Codec::Delta),
-        Some(schema::QUASI_DELTA_ENCODING) if default == Codec::Quasi => Ok(Codec::Quasi),
-        Some(_) => Err(DecodeError::BadIdEncoding(c.name)),
+    let Some(raw) = c.field.metadata().get(schema::ENCODING_KEY) else {
+        return Ok(default);
+    };
+    match crate::binding::otap_id_codec(raw.as_bytes(), default.code()) {
+        CODEC_PLAIN => Ok(Codec::Plain),
+        CODEC_DELTA => Ok(Codec::Delta),
+        CODEC_QUASI => Ok(Codec::Quasi),
+        CODEC_BAD => Err(DecodeError::BadIdEncoding(c.name)),
+        _ => unreachable!("unexpected id codec code"),
     }
 }
 /// Unsigned id values widened to u32; `max` is the column's width.

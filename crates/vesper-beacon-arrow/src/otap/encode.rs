@@ -1413,11 +1413,11 @@ impl<'a> HistogramPoint<'a> {
 
 /// Bucket counts and bounds of a histogram, up to its last nonzero bin.
 pub(crate) fn buckets(h: &FastLogHistogram) -> (Vec<u64>, Vec<f64>) {
-    let used = (0..HISTOGRAM_BINS)
-        .rev()
-        .find(|i| h.count(*i).unwrap_or(0) != 0)
-        .map_or(1, |last| last + 1);
-    let counts = (0..used).map(|i| h.count(i).unwrap_or(0)).collect();
+    let all_counts: Vec<u64> = (0..HISTOGRAM_BINS)
+        .map(|i| h.count(i).unwrap_or(0))
+        .collect();
+    let used = crate::binding::otap_histogram_used_bins(&all_counts) as usize;
+    let counts = all_counts[..used].to_vec();
     let bounds = (0..used - 1)
         .map(|i| FastLogHistogram::bin_range(i).expect("bin index").upper as f64)
         .collect();
