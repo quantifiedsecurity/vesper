@@ -590,22 +590,38 @@ impl Analyzer {
                     .collect::<Result<_, _>>()?,
             ),
             Type::Reference(r) => {
-                if let Some(lt) = &r.lifetime
-                    && lt.ident != "static"
-                    && mentions_lifetime(&r.elem, &lt.ident.to_string())
-                {
-                    {
-                        return Err((
-                            RefusalReason::SelfReferentialLifetime,
-                            format!(
-                                "`&'{}` borrows a referent that is itself parameterized by `'{}`",
-                                lt.ident, lt.ident
-                            ),
-                        ));
-                    }
+                let non_static_lt = r.lifetime.as_ref().filter(|lt| lt.ident != "static");
+                let elem_mentions = non_static_lt
+                    .is_some_and(|lt| mentions_lifetime(&r.elem, &lt.ident.to_string()));
+                #[cfg(feature = "vesper-port")]
+                let pre_status = crate::binding::migrate_rust_ref_check(
+                    non_static_lt.is_some(),
+                    elem_mentions,
+                    false,
+                );
+                #[cfg(not(feature = "vesper-port"))]
+                let pre_status = if non_static_lt.is_some() && elem_mentions {
+                    1u8
+                } else {
+                    0
+                };
+                if pre_status == 1 {
+                    let lt = non_static_lt.expect("status 1 requires non_static_lt");
+                    return Err((
+                        RefusalReason::SelfReferentialLifetime,
+                        format!(
+                            "`&'{}` borrows a referent that is itself parameterized by `'{}`",
+                            lt.ident, lt.ident
+                        ),
+                    ));
                 }
                 let inner = self.rty(&r.elem, self_ty, depth + 1)?;
-                if inner.contains_borrow() {
+                #[cfg(feature = "vesper-port")]
+                let post_status =
+                    crate::binding::migrate_rust_ref_check(false, false, inner.contains_borrow());
+                #[cfg(not(feature = "vesper-port"))]
+                let post_status = if inner.contains_borrow() { 2u8 } else { 0 };
+                if post_status == 2 {
                     return Err((
                         RefusalReason::BorrowingType,
                         "a borrow of a borrow cannot be made lifetime-free".into(),

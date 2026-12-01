@@ -67,6 +67,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_rust_pat_check(is_ident: i64, has_by_ref: i64, has_subpat: i64) -> i64;
     fn vesper_migrate_migrate_rust_path_type_tag(name: *mut u64) -> i64;
     fn vesper_migrate_migrate_rust_receiver_check(has_self_ty: i64, has_colon_token: i64) -> i64;
+    fn vesper_migrate_migrate_rust_ref_check(has_non_static_lt: i64, elem_mentions_lt: i64, inner_contains_borrow: i64) -> i64;
     fn vesper_migrate_migrate_rust_struct_shape_check(has_lifetimes: i64, has_generics: i64, is_tuple: i64) -> i64;
     fn vesper_migrate_migrate_safe_idents_underscores(buf: *mut u64, starts: *mut u64, lens: *mut u64, out_underscores: *mut u64) -> i64;
     fn vesper_migrate_migrate_sorted_paths_antichain(buf: *mut u64, starts: *mut u64, lens: *mut u64, out_indices: *mut u64) -> i64;
@@ -574,6 +575,15 @@ pub fn migrate_rust_receiver_check(has_self_ty: bool, has_colon_token: bool) -> 
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_rust_receiver_check(has_self_ty as i64, has_colon_token as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_rust_ref_check` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_ref_check`).
+pub fn migrate_rust_ref_check(has_non_static_lt: bool, elem_mentions_lt: bool, inner_contains_borrow: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_rust_ref_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_ref_check(has_non_static_lt as i64, elem_mentions_lt as i64, inner_contains_borrow as i64) };
     raw as u8
 }
 
