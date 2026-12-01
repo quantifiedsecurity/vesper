@@ -3,19 +3,20 @@
 // Each word below is one proposition over the bounded Boolean input table.
 use self::boolean_contract::{
     EXISTENTIAL, UNIVERSAL, Parser, Report, Postcondition, advance, bound_boolean,
-    finish_boolean_binders, kind, select_boolean_binders, spells, take, take_boolean_binders,
-    take_word, token_spells, unlocated
+    bound_boolean_after, finish_boolean_binders, kind, select_boolean_binders, spells, take,
+    take_boolean_binders, take_word, token_spells, unlocated
 };
 use self::standard_import::{SORT_MAP, SORT_SET};
+use self::ghost_statements::{Local, local_binding, lookup_local};
 use self::{MAX_BOOLEAN_PARAMETERS, check_boolean_lemma_with_receipts};
 use @vesper/coma::contract::{INVALID, VACUOUS, VERIFIED};
 use @vesper/coma::receipt_stream::{Receipts};
-use @vesper/front::lex::{token_end, token_sym};
+use @vesper/front::lex::{token_end, token_sym, trivia_kind};
 use @vesper/front::util::{shl, w32};
 use @vesper/front::kinds::{
-    k_and, k_bang, k_colon, k_colon_colon, k_comma, k_dot, k_eof, k_eq, k_eq_eq, k_fn, k_gt,
-    k_l_brace, k_l_bracket, k_l_paren, k_lower, k_ne, k_or, k_r_brace, k_r_bracket, k_r_paren,
-    k_tilde
+    k_and, k_bang, k_colon, k_colon_colon, k_comma, k_dot, k_eof, k_eq, k_eq_eq, k_fat_arrow, k_fn,
+    k_gt, k_l_brace, k_l_bracket, k_l_paren, k_lower, k_match, k_ne, k_or, k_r_brace, k_r_bracket,
+    k_r_paren, k_tilde
 };
 
 pub const EMPTY: Str = "set_new";
@@ -33,6 +34,7 @@ const SOME: Str = "Some";
 const NONE: Str = "None";
 const SET_EQUAL: Str = "=~=";
 const MEMBERSHIP_BITS: u64 = 2;
+const OPTIONAL_CELL_BITS: u64 = 2;
 const MAP_BITS: u64 = 4;
 const FALSE_VALUE_OFFSET: u64 = 2;
 const TRUE_VALUE_OFFSET: u64 = 3;
@@ -54,7 +56,8 @@ copy struct Binding {
 copy enum Sort {
     FiniteBooleanKey,
     FiniteBooleanSet,
-    FiniteBooleanMap
+    FiniteBooleanMap,
+    FiniteBooleanOption
 }
 
 copy struct Cell {
@@ -86,11 +89,31 @@ pub fn detected(in p: Parser, in src: Slice[u8]) -> bool {
             || token_spells(in p.tokens, i, in src, in EMPTY)
             || token_spells(in p.tokens, i, in src, in SORT_MAP)
             || token_spells(in p.tokens, i, in src, in EMPTY_MAP)
+            || at_boolean_option(in p, in src, i)
         {
             return true;
         }
     }
     false
+}
+
+fn next_token(in p: Parser, index: u64) -> u64 {
+    let mut pos = wrapping_add(index, 1);
+    while trivia_kind(p.tokens.kind.try_get(pos).unwrap_or(k_eof())) {
+        pos = wrapping_add(pos, 1);
+    }
+    pos
+}
+
+fn at_boolean_option(in p: Parser, in src: Slice[u8], index: u64) -> bool {
+    if !token_spells(in p.tokens, index, in src, in OPTION) {
+        return false;
+    }
+    let open = next_token(in p, index);
+    let element = next_token(in p, open);
+    p.tokens.kind.try_get(open) == Option::Some(k_l_bracket())
+        && token_spells(in p.tokens, element, in src, in BOOLEAN)
+        && p.tokens.kind.try_get(next_token(in p, element)) == Option::Some(k_r_bracket())
 }
 
 struct Signature {
@@ -142,6 +165,8 @@ fn signature(inout p: Parser, in src: Slice[u8]) -> Option[Signature] {
             Sort::FiniteBooleanSet
         } else if take_word(inout p, in src, in SORT_MAP) {
             Sort::FiniteBooleanMap
+        } else if take_word(inout p, in src, in OPTION) {
+            Sort::FiniteBooleanOption
         } else {
             Sort::FiniteBooleanKey
         };
@@ -154,6 +179,7 @@ fn signature(inout p: Parser, in src: Slice[u8]) -> Option[Signature] {
             match sort {
                 Sort::FiniteBooleanSet => MEMBERSHIP_BITS,
                 Sort::FiniteBooleanMap => MAP_BITS,
+                Sort::FiniteBooleanOption => OPTIONAL_CELL_BITS,
                 Sort::FiniteBooleanKey => 1,
             }
         );
@@ -187,7 +213,7 @@ fn read_sort(inout p: Parser, in src: Slice[u8], sort: Sort) -> bool {
     }
     take(inout p, k_l_bracket())
         && take_word(inout p, in src, in BOOLEAN)
-        && (sort == Sort::FiniteBooleanSet
+        && (sort != Sort::FiniteBooleanMap
             || (take(inout p, k_comma()) && take_word(inout p, in src, in BOOLEAN)))
         && take(inout p, k_r_bracket())
 }
@@ -307,11 +333,22 @@ fn element(inout p: Parser, in src: Slice[u8], in env: Environment) -> Option[u6
         return Option::Some(0);
     }
     let symbol = token_sym(in p.tokens, p.pos);
-    if let Option::Some(value) = bound_boolean(in p, symbol) {
+    let local = local_binding(in p, symbol);
+    let enclosing = match local {
+        Option::Some(binding) => binding.enclosing_binders,
+        Option::None => 0,
+    };
+    if let Option::Some(value) = bound_boolean_after(in p, symbol, enclosing) {
         if !take(inout p, k_lower()) {
             return Option::None;
         }
         return Option::Some(if value { env.domain } else { 0 });
+    }
+    if let Option::Some(binding) = local {
+        if take(inout p, k_lower()) {
+            return Option::Some(binding.table);
+        }
+        return Option::None;
     }
     match binding(in env, symbol) {
         Option::Some(b) => {
@@ -326,7 +363,7 @@ fn element(inout p: Parser, in src: Slice[u8], in env: Environment) -> Option[u6
 }
 
 fn term(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> Option[Collection] {
-    if depth >= MAX_DEPTH {
+    if depth >= MAX_DEPTH || lookup_local(in p, token_sym(in p.tokens, p.pos)) != Option::None {
         return Option::None;
     }
     if bound_boolean(in p, token_sym(in p.tokens, p.pos)) != Option::None {
@@ -352,7 +389,9 @@ fn term(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> 
     } else {
         match binding(in env, token_sym(in p.tokens, p.pos)) {
             Option::Some(b) => {
-                if b.sort == Sort::FiniteBooleanKey || !take(inout p, k_lower()) {
+                if (b.sort != Sort::FiniteBooleanSet && b.sort != Sort::FiniteBooleanMap)
+                    || !take(inout p, k_lower())
+                {
                     return Option::None;
                 }
                 let is_map = b.sort == Sort::FiniteBooleanMap;
@@ -484,6 +523,21 @@ fn differs(left: Cell, right: Cell) -> u64 {
 }
 
 fn optional(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> Option[Cell] {
+    let symbol = token_sym(in p.tokens, p.pos);
+    if lookup_local(in p, symbol) != Option::None || bound_boolean(in p, symbol) != Option::None {
+        return Option::None;
+    }
+    if let Option::Some(b) = binding(in env, symbol) {
+        if b.sort == Sort::FiniteBooleanOption {
+            if !take(inout p, k_lower()) {
+                return Option::None;
+            }
+            return Option::Some(Cell {
+                present: input(in env, b.index),
+                value: input(in env, wrapping_add(b.index, 1))
+            });
+        }
+    }
     if take_word(inout p, in src, in OPTION) {
         if !take(inout p, k_colon_colon()) {
             return Option::None;
@@ -515,6 +569,84 @@ fn optional(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64)
     }
 }
 
+fn starts_optional(in p: Parser, in src: Slice[u8], in env: Environment) -> bool {
+    if spells(in p, in src, in OPTION) {
+        return true;
+    }
+    match binding(in env, token_sym(in p.tokens, p.pos)) {
+        Option::Some(v) => v.sort == Sort::FiniteBooleanOption,
+        Option::None => false,
+    }
+}
+
+fn option_case(
+    inout p: Parser,
+    in src: Slice[u8],
+    in env: Environment,
+    payload: u64,
+    depth: u64
+) -> Option[(bool, u64)] {
+    if !take_word(inout p, in src, in OPTION) || !take(inout p, k_colon_colon()) {
+        return Option::None;
+    }
+    let some = take_word(inout p, in src, in SOME);
+    let before = p.locals.len();
+    if some {
+        if !take(inout p, k_l_paren()) || kind(in p) != k_lower() {
+            return Option::None;
+        }
+        let symbol = token_sym(in p.tokens, p.pos);
+        advance(inout p);
+        if !take(inout p, k_r_paren()) {
+            return Option::None;
+        }
+        p.locals.push(Local {
+            symbol: symbol,
+            table: payload,
+            enclosing_binders: p.bound_names.len()
+        });
+    } else if !take_word(inout p, in src, in NONE) {
+        return Option::None;
+    }
+    if !take(inout p, k_fat_arrow()) {
+        return Option::None;
+    }
+    let table = formula(inout p, in src, in env, IMPLICATION, depth);
+    p.locals.truncate(before);
+    match table {
+        Option::Some(v) => Option::Some((some, v)),
+        Option::None => Option::None,
+    }
+}
+
+fn option_match(
+    inout p: Parser,
+    in src: Slice[u8],
+    in env: Environment,
+    depth: u64
+) -> Option[u64] {
+    let value = optional(inout p, in src, in env, depth)?;
+    if !take(inout p, k_l_brace()) {
+        return Option::None;
+    }
+    let (first_some, first) = option_case(inout p, in src, in env, value.value, depth)?;
+    if !take(inout p, k_comma()) {
+        return Option::None;
+    }
+    let (second_some, second) = option_case(inout p, in src, in env, value.value, depth)?;
+    let trailing_comma = take(inout p, k_comma());
+    if first_some == second_some || !take(inout p, k_r_brace()) {
+        return Option::None;
+    }
+    Option::Some(
+        if first_some {
+            select(value.present, first, second, env.domain)
+        } else {
+            select(value.present, second, first, env.domain)
+        }
+    )
+}
+
 fn atom(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> Option[u64] {
     if depth >= MAX_DEPTH {
         return Option::None;
@@ -523,6 +655,9 @@ fn atom(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> 
     let universal = take_word(inout p, in src, in UNIVERSAL);
     if universal || take_word(inout p, in src, in EXISTENTIAL) {
         return quantified(inout p, in src, in env, nested, universal);
+    }
+    if take(inout p, k_match()) {
+        return option_match(inout p, in src, in env, nested);
     }
     if take(inout p, k_l_paren()) {
         let result = formula(inout p, in src, in env, IMPLICATION, nested);
@@ -541,7 +676,7 @@ fn atom(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> 
     if let Option::Some(v) = element(inout p, in src, in env) {
         return Option::Some(v);
     }
-    if spells(in p, in src, in OPTION) {
+    if starts_optional(in p, in src, in env) {
         let left = match optional(inout p, in src, in env, nested) {
             Option::Some(v) => v,
             Option::None => return Option::None,
