@@ -682,7 +682,12 @@ fn pointee_matches(
 /// against the migration.
 pub fn sys_spec(m: &Migration, options: &SysSpecOptions) -> Result<SysSpec, MigrateError> {
     let fail = |msg: String| MigrateError::new(ErrorKind::Synthesis, None, msg);
-    if !m.functions.iter().any(|f| f.sys.is_ok()) {
+    let any_c_abi = m.functions.iter().any(|f| f.sys.is_ok());
+    #[cfg(feature = "vesper-port")]
+    let has_c_abi = crate::binding::migrate_synth_sys_spec_check(0, any_c_abi, false);
+    #[cfg(not(feature = "vesper-port"))]
+    let has_c_abi = any_c_abi;
+    if !has_c_abi {
         return Err(fail(
             "no function has a C-ABI signature, and a .vsys library must declare at least one"
                 .into(),
@@ -1125,7 +1130,13 @@ pub fn sys_spec(m: &Migration, options: &SysSpecOptions) -> Result<SysSpec, Migr
                             }
                     }
                 });
-        if !same_params || !value_matches(&sig.result, parsed.result()) {
+        let result_matches = value_matches(&sig.result, parsed.result());
+        #[cfg(feature = "vesper-port")]
+        let roundtrip_ok =
+            crate::binding::migrate_synth_sys_spec_check(1, same_params, result_matches);
+        #[cfg(not(feature = "vesper-port"))]
+        let roundtrip_ok = same_params && result_matches;
+        if !roundtrip_ok {
             return Err(fail(format!("function `{}` changed in round-trip", f.name)));
         }
     }

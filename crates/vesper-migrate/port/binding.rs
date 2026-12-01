@@ -102,6 +102,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_synth_first_unlaid_pointee(laid_out_buf: *mut u64, laid_out_starts: *mut u64, laid_out_lens: *mut u64, pointees_buf: *mut u64, pointees_starts: *mut u64, pointees_lens: *mut u64) -> i64;
     fn vesper_migrate_migrate_synth_pointee_matches(parsed_is_struct: i64, rendered_is_struct: i64, names_eq: i64, decls_match: i64) -> i64;
     fn vesper_migrate_migrate_synth_roundtrip_param_match(parsed_kind: i64, sig_kind: i64, value_eq: i64, access_eq: i64, nullable_eq: i64, pointee_eq: i64) -> i64;
+    fn vesper_migrate_migrate_synth_sys_spec_check(kind: i64, flag_a: i64, flag_b: i64) -> i64;
     fn vesper_migrate_migrate_synth_value_matches(rendered_kind: i64, parsed_kind: i64, names_eq: i64, nullable_eq: i64) -> i64;
 }
 
@@ -915,6 +916,15 @@ pub fn migrate_synth_roundtrip_param_match(parsed_kind: u8, sig_kind: u8, value_
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_synth_roundtrip_param_match(parsed_kind as i64, sig_kind as i64, value_eq as i64, access_eq as i64, nullable_eq as i64, pointee_eq as i64) };
+    raw != 0
+}
+
+/// Calls `migrate_synth_sys_spec_check` of the Vesper library `migrate` (`vesper_migrate_migrate_synth_sys_spec_check`).
+pub fn migrate_synth_sys_spec_check(kind: u8, flag_a: bool, flag_b: bool) -> bool {
+    // SAFETY: `vesper_migrate_migrate_synth_sys_spec_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_synth_sys_spec_check(kind as i64, flag_a as i64, flag_b as i64) };
     raw != 0
 }
 
