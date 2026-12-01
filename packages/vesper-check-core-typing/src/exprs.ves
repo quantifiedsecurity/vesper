@@ -14,7 +14,7 @@
 // here; the clean corpus needs none of them for its expression types.
 
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
-use @vesper/check-data::names::{Names, REGION_DEREF_WORD};
+use @vesper/check-data::names::{Names, OR_PATTERN, REGION_DEREF_WORD};
 use @vesper/check-data::types::{
     EffNode, Types, Vars, debug_type, default_type, substitute, vars_new, TyKind, TyMode
 };
@@ -3233,6 +3233,128 @@ fn if_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     result
 }
 
+const OR_PATTERN_EXPANSION: u64 = 262144;
+
+fn is_or_pattern(in ck: Ck, pat_id: u32) -> bool {
+    let pat = ck.pats.pat(pat_id);
+    pat.kind == P_CTOR && ck.ctx.names.spells(pat.name, in OR_PATTERN.as_bytes())
+}
+
+fn has_alternatives(in ck: Ck, pat_id: u32) -> bool {
+    if is_or_pattern(in ck, pat_id) {
+        return true;
+    }
+    let pat = ck.pats.pat(pat_id);
+    if pat.kind == P_TUPLE || pat.kind == P_CTOR {
+        for i in 0..w(pat.kid_count) {
+            if has_alternatives(in ck, ck.pats.kid(add(w(pat.kid_start), i))) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn sat_add(a: u64, b: u64) -> u64 {
+    let limit = wrapping_add(OR_PATTERN_EXPANSION, 1);
+    if a >= limit || b >= wrapping_sub(limit, a) {
+        limit
+    } else {
+        add(a, b)
+    }
+}
+
+fn sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    let limit = wrapping_add(OR_PATTERN_EXPANSION, 1);
+    if a > limit / b {
+        limit
+    } else {
+        wrapping_mul(a, b)
+    }
+}
+
+fn or_pattern_cost(in ck: Ck, pat_id: u32) -> (u64, u64) {
+    let pat = ck.pats.pat(pat_id);
+    if is_or_pattern(in ck, pat_id) {
+        let mut count: u64 = 0;
+        let mut nodes: u64 = 0;
+        for i in 0..w(pat.kid_count) {
+            let (c, n) = or_pattern_cost(in ck, ck.pats.kid(add(w(pat.kid_start), i)));
+            count = sat_add(count, c);
+            nodes = sat_add(nodes, n);
+        }
+        return (count, nodes);
+    }
+    if pat.kind == P_TUPLE || pat.kind == P_CTOR {
+        let mut count: u64 = 1;
+        let mut nodes: u64 = 0;
+        for i in 0..w(pat.kid_count) {
+            let (c, n) = or_pattern_cost(in ck, ck.pats.kid(add(w(pat.kid_start), i)));
+            let next_count = sat_mul(count, c);
+            let next_nodes = sat_add(sat_mul(nodes, c), sat_mul(n, count));
+            count = next_count;
+            nodes = next_nodes;
+        }
+        return (count, sat_add(nodes, count));
+    }
+    (1, 1)
+}
+
+fn expand_choices(
+    inout ck: Ck,
+    pat_id: u32,
+    pos: u64,
+    inout cur_kids: ChunkSeq[u32],
+    inout r#out: ChunkSeq[u32]
+) {
+    let pat = ck.pats.pat(pat_id);
+    if pos == w(pat.kid_count) {
+        let mut kid_names: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        if pat.kind == P_CTOR {
+            for i in 0..w(pat.kid_count) {
+                kid_names.push(ck.pats.kname(add(w(pat.kid_start), i)));
+            }
+        }
+        let id = ck.pats.add(pat.kind, pat.name, in cur_kids, in kid_names);
+        let extra = ck.patx(pat_id);
+        ck.pat_extras.push(extra);
+        r#out.push(id);
+        return;
+    }
+    let child = ck.pats.kid(add(w(pat.kid_start), pos));
+    let expanded = expand_or_pattern(inout ck, child);
+    for i in 0..expanded.len() {
+        let mark = cur_kids.len();
+        cur_kids.push(u32_at(in expanded, i));
+        expand_choices(inout ck, pat_id, inc(pos), inout cur_kids, inout r#out);
+        cur_kids.truncate(mark);
+    }
+}
+
+fn expand_or_pattern(inout ck: Ck, pat_id: u32) -> ChunkSeq[u32] {
+    let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let pat = ck.pats.pat(pat_id);
+    if is_or_pattern(in ck, pat_id) {
+        for i in 0..w(pat.kid_count) {
+            let expanded = expand_or_pattern(inout ck, ck.pats.kid(add(w(pat.kid_start), i)));
+            for j in 0..expanded.len() {
+                r#out.push(u32_at(in expanded, j));
+            }
+        }
+        return r#out;
+    }
+    if pat.kind == P_TUPLE || pat.kind == P_CTOR {
+        let mut cur_kids: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        expand_choices(inout ck, pat_id, 0, inout cur_kids, inout r#out);
+        return r#out;
+    }
+    r#out.push(pat_id);
+    r#out
+}
+
 fn match_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
@@ -3245,8 +3367,31 @@ fn match_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         return hole;
     }
     let mut arm_pats: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut arm_bodies: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut remaining = OR_PATTERN_EXPANSION;
     for i in 0..w(ex.n) {
-        arm_pats.push(ck.arm(add(w(ex.a), i)).pat);
+        let arm = ck.arm(add(w(ex.a), i));
+        if has_alternatives(in ck, arm.pat) {
+            let (_, nodes) = or_pattern_cost(in ck, arm.pat);
+            if nodes > remaining {
+                error(
+                    inout ck,
+                    "E0214 or-pattern alternatives exceed the coverage limit",
+                    ex.start,
+                    ex.end
+                );
+                return hole;
+            }
+            remaining = wrapping_sub(remaining, nodes);
+            let expanded = expand_or_pattern(inout ck, arm.pat);
+            for j in 0..expanded.len() {
+                arm_pats.push(u32_at(in expanded, j));
+                arm_bodies.push(arm.body);
+            }
+        } else {
+            arm_pats.push(arm.pat);
+            arm_bodies.push(arm.body);
+        }
     }
     if !arms_cover(
         inout ck.ctx.types,
@@ -3264,16 +3409,17 @@ fn match_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         );
     }
     let mut result = named(inout ck, known.never);
-    for i in 0..w(ex.n) {
-        let arm = ck.arm(add(w(ex.a), i));
+    for i in 0..arm_pats.len() {
+        let pat = u32_at(in arm_pats, i);
+        let body = u32_at(in arm_bodies, i);
         let mark = ck.env.len();
-        bind_mode(inout ck, arm.pat, scrutinee_ty, P_SINK);
-        let arm_type = expr_expected(inout ck, arm.body, expected);
+        bind_mode(inout ck, pat, scrutinee_ty, P_SINK);
+        let arm_type = expr_expected(inout ck, body, expected);
         ck.env.truncate(mark);
         if ck.skip {
             return hole;
         }
-        let body_ex = ck.ex(arm.body);
+        let body_ex = ck.ex(body);
         if ck.ctx.types.name(result) == known.never {
             result = arm_type;
         } else {
