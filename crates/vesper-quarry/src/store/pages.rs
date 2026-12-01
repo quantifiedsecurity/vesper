@@ -546,6 +546,7 @@ impl Key {
             inv_ts: rd64(b, at + KEY_INV_TS_AT),
         }
     }
+    #[cfg(test)]
     fn write(self, b: &mut [u8], at: usize) {
         wr64(b, at, self.rowid);
         wr64(b, at + KEY_INV_TS_AT, self.inv_ts);
@@ -581,19 +582,25 @@ pub(crate) fn route(b: &[u8], key: Key) -> usize {
 }
 pub(crate) fn internal_build(b: &mut [u8], id: u64, lvl: u8, children: &[u64], keys: &[Key]) {
     debug_assert_eq!(children.len(), keys.len() + 1);
-    format(b, id, KIND_INTERNAL, lvl);
-    for (i, &c) in children.iter().enumerate() {
-        wr32(b, CHILD_OFF + CHILD_BYTES * i, c as u32);
-    }
+    const KEY_WORDS: usize = 2;
+    let mut key_words = [0u64; INTERNAL_CAP * KEY_WORDS];
     for (i, &k) in keys.iter().enumerate() {
-        k.write(b, KEY_OFF + KEY_BYTES * i);
+        let base = i * KEY_WORDS;
+        key_words[base] = k.rowid;
+        key_words[base + 1] = k.inv_ts;
     }
-    set_count(b, keys.len());
+    crate::port::binding::internal_build(
+        b,
+        id,
+        u64::from(lvl),
+        children,
+        &key_words[..keys.len() * KEY_WORDS],
+    );
 }
 /// Replaces separator `i` (the caller keeps the key order).
 pub(crate) fn internal_set_key(b: &mut [u8], i: usize, key: Key) {
     debug_assert!(i < count(b));
-    key.write(b, KEY_OFF + KEY_BYTES * i);
+    crate::port::binding::internal_set_key(b, i as u64, key.rowid, key.inv_ts);
 }
 pub(crate) fn internal_parts(b: &[u8]) -> (Vec<u64>, Vec<Key>) {
     let n = count(b);
@@ -2828,6 +2835,174 @@ mod internal_differential {
         ratios.sort_by(f64::total_cmp);
         println!(
             "ABBA internal_remove: median {:.3}x",
+            ratios[ratios.len() / 2]
+        );
+    }
+
+    fn internal_build_reference(b: &mut [u8], id: u64, lvl: u8, children: &[u64], keys: &[Key]) {
+        format(b, id, KIND_INTERNAL, lvl);
+        for (i, &c) in children.iter().enumerate() {
+            wr32(b, CHILD_OFF + CHILD_BYTES * i, c as u32);
+        }
+        for (i, &k) in keys.iter().enumerate() {
+            k.write(b, KEY_OFF + KEY_BYTES * i);
+        }
+        set_count(b, keys.len());
+    }
+
+    fn internal_set_key_reference(b: &mut [u8], i: usize, key: Key) {
+        key.write(b, KEY_OFF + KEY_BYTES * i);
+    }
+
+    #[test]
+    fn internal_build_and_set_key_match_rust() {
+        let mut bp = new_page();
+        let mut br = new_page();
+        let children = [10u64, 20, 30, 40, 50];
+        let keys = [
+            Key {
+                rowid: 100,
+                inv_ts: 50,
+            },
+            Key {
+                rowid: 200,
+                inv_ts: 40,
+            },
+            Key {
+                rowid: 300,
+                inv_ts: 30,
+            },
+            Key {
+                rowid: 400,
+                inv_ts: 20,
+            },
+        ];
+        internal_build(&mut bp[..], 7, 2, &children, &keys);
+        internal_build_reference(&mut br[..], 7, 2, &children, &keys);
+        assert_eq!(&bp[..], &br[..], "internal_build");
+
+        let new_key = Key {
+            rowid: 250,
+            inv_ts: 35,
+        };
+        internal_set_key(&mut bp[..], 2, new_key);
+        internal_set_key_reference(&mut br[..], 2, new_key);
+        assert_eq!(&bp[..], &br[..], "internal_set_key");
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark; run in release with --ignored --nocapture"]
+    fn abba_internal_build() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ABBA_EPOCHS: usize = 30;
+        const ABBA_WARMUP: usize = 2;
+        const ABBA_ITERS: usize = 500;
+
+        let children: Vec<u64> = (0..17u64).map(|i| i + 100).collect();
+        let keys: Vec<Key> = (0..16u64)
+            .map(|i| Key {
+                rowid: i * 10,
+                inv_ts: 100,
+            })
+            .collect();
+        let mut bp = new_page();
+        let mut br = new_page();
+        let mut ratios = Vec::with_capacity(ABBA_EPOCHS);
+        for epoch in 0..(ABBA_WARMUP + ABBA_EPOCHS) {
+            let t0 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                internal_build_reference(black_box(&mut br[..]), 7, 1, &children, &keys);
+            }
+            let r1 = t0.elapsed().as_nanos();
+
+            let t1 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                internal_build(black_box(&mut bp[..]), 7, 1, &children, &keys);
+            }
+            let p1 = t1.elapsed().as_nanos();
+
+            let t2 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                internal_build(black_box(&mut bp[..]), 7, 1, &children, &keys);
+            }
+            let p2 = t2.elapsed().as_nanos();
+
+            let t3 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                internal_build_reference(black_box(&mut br[..]), 7, 1, &children, &keys);
+            }
+            let r2 = t3.elapsed().as_nanos();
+
+            if epoch >= ABBA_WARMUP {
+                ratios.push((p1 + p2) as f64 / (r1 + r2) as f64);
+            }
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "ABBA internal_build: median {:.3}x",
+            ratios[ratios.len() / 2]
+        );
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark; run in release with --ignored --nocapture"]
+    fn abba_internal_set_key() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ABBA_EPOCHS: usize = 30;
+        const ABBA_WARMUP: usize = 2;
+        const ABBA_ITERS: usize = 50_000;
+
+        let children: Vec<u64> = (0..17u64).map(|i| i + 100).collect();
+        let keys: Vec<Key> = (0..16u64)
+            .map(|i| Key {
+                rowid: i * 10,
+                inv_ts: 100,
+            })
+            .collect();
+        let mut bp = new_page();
+        internal_build(&mut bp[..], 7, 1, &children, &keys);
+        let mut br = bp.clone();
+        let k = Key {
+            rowid: 85,
+            inv_ts: 99,
+        };
+        let mut ratios = Vec::with_capacity(ABBA_EPOCHS);
+        for epoch in 0..(ABBA_WARMUP + ABBA_EPOCHS) {
+            let t0 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                internal_set_key_reference(black_box(&mut br[..]), 8, k);
+            }
+            let r1 = t0.elapsed().as_nanos();
+
+            let t1 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                internal_set_key(black_box(&mut bp[..]), 8, k);
+            }
+            let p1 = t1.elapsed().as_nanos();
+
+            let t2 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                internal_set_key(black_box(&mut bp[..]), 8, k);
+            }
+            let p2 = t2.elapsed().as_nanos();
+
+            let t3 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                internal_set_key_reference(black_box(&mut br[..]), 8, k);
+            }
+            let r2 = t3.elapsed().as_nanos();
+
+            if epoch >= ABBA_WARMUP {
+                ratios.push((p1 + p2) as f64 / (r1 + r2) as f64);
+            }
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "ABBA internal_set_key: median {:.3}x",
             ratios[ratios.len() / 2]
         );
     }
