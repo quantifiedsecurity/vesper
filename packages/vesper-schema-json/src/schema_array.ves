@@ -41,6 +41,7 @@ const FIRST_PRINTABLE_ASCII: u8 = 32;
 const STRING_QUOTE_BYTES: u64 = 2;
 const SHORT_ESCAPE_BYTES: u64 = 2;
 const UNICODE_ESCAPE_BYTES: u64 = 6;
+const ARRAY_PACKAGE: Str = "@vesper-codegen/schema-json::schema_array::";
 
 pub copy struct ArrayBounds {
     pub minimum: u64,
@@ -62,6 +63,8 @@ copy enum ItemType {
 copy enum ArrayOutput {
     ArrayDecoder,
     ArrayCodec,
+    ProtocolArrayDecoder,
+    ProtocolArrayCodec,
 }
 
 pub copy struct IntegerBounds {
@@ -335,11 +338,11 @@ fn array_schema(in input: Slice[u8], budget: JsonBudget) -> Option[(ArrayBounds,
                 return Option::None;
             }
             saw_type = true;
-        } else if key.as_slice().eq(in ITEMS_KEY.as_bytes()) && items == Option::None {
-            items = scalar_items(in doc, in input, index, budget.max_work);
-            if items == Option::None {
+        } else if key.as_slice().eq(in ITEMS_KEY.as_bytes()) {
+            if let Option::Some(_) = items {
                 return Option::None;
             }
+            items = Option::Some(scalar_items(in doc, in input, index, budget.max_work)?);
         } else if key.as_slice().eq(in MIN_ITEMS_KEY.as_bytes()) && min_items == Option::None {
             min_items = item_count(in doc, in input, index);
             if min_items == Option::None {
@@ -807,6 +810,31 @@ pub fn emit_scalar_array_decoder(
     )
 }
 
+// Give an array the type and decoder signature used by generated protocols.
+// Qualified helper names allow multiple payload codecs to share one module.
+pub fn emit_protocol_array(
+    in input: Slice[u8],
+    schema: SourceRange,
+    in name: Slice[u8],
+    budget: JsonBudget,
+    max_output_bytes: u64,
+    encode: bool
+) -> Option[ChunkSeq[u8]] {
+    let kind = if encode {
+        ArrayOutput::ProtocolArrayCodec
+    } else {
+        ArrayOutput::ProtocolArrayDecoder
+    };
+    emit_array_codec(in input, schema, in name, budget, max_output_bytes, Option::None, kind)
+}
+
+fn array_symbol(inout output: ChunkSeq[u8], in name: Str, qualified: bool) {
+    if qualified {
+        output.extend(in ARRAY_PACKAGE.as_bytes());
+    }
+    output.extend(in name.as_bytes());
+}
+
 fn emit_array_codec(
     in input: Slice[u8],
     schema: SourceRange,
@@ -832,11 +860,15 @@ fn emit_array_codec(
         ArrayItem::Integer(_, _) => ItemType::Integer,
         ArrayItem::StringArrayItem(_) => ItemType::StringItemType,
     };
-    if expected != Option::None && expected != Option::Some(actual) {
-        return Option::None;
+    if let Option::Some(required) = expected {
+        if required != actual {
+            return Option::None;
+        }
     }
     let constrained = match item {
-        ArrayItem::Integer(items, divisor) if items != full_integer_bounds() || divisor != 1 =>
+        ArrayItem::Integer(items, divisor) if items.minimum != I64_MIN
+            || items.maximum != I64_MAX
+            || divisor != 1 =>
             Option::Some(items),
         _ => Option::None,
     };
@@ -844,7 +876,15 @@ fn emit_array_codec(
         ArrayItem::StringArrayItem(lengths) => Option::Some(lengths),
         _ => Option::None,
     };
-    let has_item_bounds = constrained != Option::None || string_lengths != Option::None;
+    let bounded_integer = match constrained {
+        Option::Some(_) => true,
+        Option::None => false
+    };
+    let string_item = match string_lengths {
+        Option::Some(_) => true,
+        Option::None => false
+    };
+    let has_item_bounds = bounded_integer || string_item;
     let divisor = match item {
         ArrayItem::Integer(_, divisor) => divisor,
         _ => 1,
@@ -862,33 +902,39 @@ fn emit_array_codec(
     let decode = match item {
         ArrayItem::Boolean => "decode_boolean_array",
         ArrayItem::Integer(_, _) if divisor != 1 => "decode_multiple_integer_array",
-        ArrayItem::Integer(_, _) if constrained != Option::None => "decode_bounded_integer_array",
+        ArrayItem::Integer(_, _) if bounded_integer => "decode_bounded_integer_array",
         ArrayItem::Integer(_, _) => "decode_integer_array",
         ArrayItem::StringArrayItem(_) => "decode_string_array",
     };
     let encode = match item {
         ArrayItem::Boolean => "encode_boolean_array",
         ArrayItem::Integer(_, _) if divisor != 1 => "encode_multiple_integer_array",
-        ArrayItem::Integer(_, _) if constrained != Option::None => "encode_bounded_integer_array",
+        ArrayItem::Integer(_, _) if bounded_integer => "encode_bounded_integer_array",
         ArrayItem::Integer(_, _) => "encode_integer_array",
         ArrayItem::StringArrayItem(_) => "encode_string_array",
     };
     let mut output = ChunkSeq::new[u8]();
-    output.extend(in "use @vesper-codegen/schema-json::{JsonBudget};\n".as_bytes());
-    output.extend(in "use @vesper-codegen/schema-json::schema_array::{ArrayBounds, ".as_bytes());
-    if constrained != Option::None {
-        output.extend(in "IntegerBounds, ".as_bytes());
+    let wrapped = kind == ArrayOutput::ProtocolArrayDecoder
+        || kind == ArrayOutput::ProtocolArrayCodec;
+    let with_encoder = kind == ArrayOutput::ArrayCodec || kind == ArrayOutput::ProtocolArrayCodec;
+    if !wrapped {
+        output.extend(in "use @vesper-codegen/schema-json::{JsonBudget};\n".as_bytes());
+        output
+            .extend(in "use @vesper-codegen/schema-json::schema_array::{ArrayBounds, ".as_bytes());
+        if bounded_integer {
+            output.extend(in "IntegerBounds, ".as_bytes());
+        }
+        if string_item {
+            output.extend(in "StringArray, StringLengthBounds, ".as_bytes());
+        }
+        output.extend(in decode.as_bytes());
+        if with_encoder {
+            output.extend(in ", ".as_bytes());
+            output.extend(in encode.as_bytes());
+        }
+        output.extend(in "};\n\n".as_bytes());
     }
-    if string_lengths != Option::None {
-        output.extend(in "StringArray, StringLengthBounds, ".as_bytes());
-    }
-    output.extend(in decode.as_bytes());
-    if kind == ArrayOutput::ArrayCodec {
-        output.extend(in ", ".as_bytes());
-        output.extend(in encode.as_bytes());
-    }
-    output.extend(in "};\n\n".as_bytes());
-    if kind == ArrayOutput::ArrayCodec {
+    if with_encoder {
         let max_item_bytes = match item {
             ArrayItem::Boolean => FALSE_LITERAL.len(),
             ArrayItem::Integer(items, _) => {
@@ -920,7 +966,11 @@ fn emit_array_codec(
     }
     output.extend(in "fn bounds_".as_bytes());
     output.extend(in name);
-    output.extend(in "() -> ArrayBounds {\n    ArrayBounds { minimum: ".as_bytes());
+    output.extend(in "() -> ".as_bytes());
+    array_symbol(inout output, in "ArrayBounds", wrapped);
+    output.extend(in " {\n    ".as_bytes());
+    array_symbol(inout output, in "ArrayBounds", wrapped);
+    output.extend(in " { minimum: ".as_bytes());
     put_decimal(inout output, bounds.minimum);
     output.extend(in ", maximum: ".as_bytes());
     put_decimal(inout output, bounds.maximum);
@@ -928,7 +978,11 @@ fn emit_array_codec(
     if let Option::Some(items) = constrained {
         output.extend(in "fn item_bounds_".as_bytes());
         output.extend(in name);
-        output.extend(in "() -> IntegerBounds {\n    IntegerBounds { minimum: ".as_bytes());
+        output.extend(in "() -> ".as_bytes());
+        array_symbol(inout output, in "IntegerBounds", wrapped);
+        output.extend(in " {\n    ".as_bytes());
+        array_symbol(inout output, in "IntegerBounds", wrapped);
+        output.extend(in " { minimum: ".as_bytes());
         put_signed_decimal(inout output, items.minimum);
         output.extend(in ", maximum: ".as_bytes());
         put_signed_decimal(inout output, items.maximum);
@@ -937,35 +991,70 @@ fn emit_array_codec(
     if let Option::Some(lengths) = string_lengths {
         output.extend(in "fn item_bounds_".as_bytes());
         output.extend(in name);
-        output.extend(
-            in "() -> StringLengthBounds {\n    StringLengthBounds { minimum: ".as_bytes()
-        );
+        output.extend(in "() -> ".as_bytes());
+        array_symbol(inout output, in "StringLengthBounds", wrapped);
+        output.extend(in " {\n    ".as_bytes());
+        array_symbol(inout output, in "StringLengthBounds", wrapped);
+        output.extend(in " { minimum: ".as_bytes());
         put_decimal(inout output, lengths.minimum);
         output.extend(in ", maximum: ".as_bytes());
         put_decimal(inout output, lengths.maximum);
         output.extend(in " }\n}\n\n".as_bytes());
     }
+    if wrapped {
+        output.extend(in "pub struct Schema".as_bytes());
+        output.extend(in name);
+        output.extend(in " {\n    pub values: ".as_bytes());
+        array_symbol(inout output, in decoded_type, string_item);
+        output.extend(in ",\n}\n\n".as_bytes());
+    }
     output.extend(in "pub fn decode_".as_bytes());
     output.extend(in name);
-    output.extend(in "(in data: Slice[u8], budget: JsonBudget) -> Option[".as_bytes());
-    output.extend(in decoded_type.as_bytes());
-    output.extend(in "] {\n    ".as_bytes());
-    output.extend(in decode.as_bytes());
+    if wrapped {
+        output.extend(
+            in "(in data: Slice[u8], budget: @vesper-codegen/schema-json::JsonBudget, _max_fields: u64, _max_declaration_bytes: u64) -> Option[Schema"
+                .as_bytes()
+        );
+        output.extend(in name);
+        output.extend(in "] {\n    let values = ".as_bytes());
+    } else {
+        output.extend(in "(in data: Slice[u8], budget: JsonBudget) -> Option[".as_bytes());
+        output.extend(in decoded_type.as_bytes());
+        output.extend(in "] {\n    ".as_bytes());
+    }
+    array_symbol(inout output, in decode, wrapped);
     output.extend(in "(in data, budget, bounds_".as_bytes());
     output.extend(in name);
     output.extend(in "()".as_bytes());
     if has_item_bounds {
         append_item_bounds_call(inout output, in name, divisor);
     }
-    output.extend(in ")\n}\n".as_bytes());
-    if kind == ArrayOutput::ArrayCodec {
+    if wrapped {
+        output.extend(in ")?;\n    Option::Some(Schema".as_bytes());
+        output.extend(in name);
+        output.extend(in " { values: values })\n}\n".as_bytes());
+    } else {
+        output.extend(in ")\n}\n".as_bytes());
+    }
+    if with_encoder {
         output.extend(in "\npub fn encode_".as_bytes());
         output.extend(in name);
-        output.extend(in "(in values: ".as_bytes());
-        output.extend(in encoder_input.as_bytes());
+        if wrapped {
+            output.extend(in "(in payload: Schema".as_bytes());
+            output.extend(in name);
+        } else {
+            output.extend(in "(in values: ".as_bytes());
+            output.extend(in encoder_input.as_bytes());
+        }
         output.extend(in ", max_output_bytes: u64) -> Option[ChunkSeq[u8]] {\n    ".as_bytes());
-        output.extend(in encode.as_bytes());
-        output.extend(in "(in values, bounds_".as_bytes());
+        array_symbol(inout output, in encode, wrapped);
+        if !wrapped {
+            output.extend(in "(in values, bounds_".as_bytes());
+        } else if string_item {
+            output.extend(in "(in payload.values, bounds_".as_bytes());
+        } else {
+            output.extend(in "(in payload.values.as_slice(), bounds_".as_bytes());
+        }
         output.extend(in name);
         output.extend(in "()".as_bytes());
         if has_item_bounds {

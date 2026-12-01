@@ -12,6 +12,7 @@ use self::schema_all_of::{AllOfReferenceLimits, PayloadOutput, emit_payload};
 use self::typed_codec::{emit_boolean_record_codec};
 use self::typed_emit::{emit_boolean_record_decoder, emit_boolean_record_decoder_body};
 use self::asyncapi_correlation::{correlation_expression, read_correlation_location};
+use self::schema_array::{emit_protocol_array};
 use self::asyncapi_kafka::{kafka_key_schema};
 
 const ROOT: u64 = 0;
@@ -27,6 +28,7 @@ const FLUX_SOURCE: Str = "\npub struct Delivery$KeyedEnvelope {\n    pub deliver
 const KAFKA_KEY_SUFFIX: Str = "KafkaKey";
 const REPLY_SUFFIX: Str = "Reply";
 const CORRELATION_IMPORT: Str = "use @vesper-codegen/schema-json::asyncapi_correlation::{parse_correlation_location, extract_correlation_id};\n";
+const JSON_BUDGET_IMPORT: Str = "use @vesper-codegen/schema-json::{JsonBudget};\n";
 const REQUEST_LITERAL: Str = "\nconst REQUEST_CORRELATION: Str = ";
 const REPLY_LITERAL: Str = "\nconst REPLY_CORRELATION: Str = ";
 const HEX: Str = "0123456789abcdef";
@@ -112,6 +114,54 @@ fn append_source(inout output: ChunkSeq[u8], in bytes: Slice[u8], limit: u64) ->
     }
     output.extend(in bytes);
     true
+}
+
+struct ProtocolDecoder {
+    source: ChunkSeq[u8],
+    record: bool,
+}
+
+fn protocol_decoder(
+    in input: Slice[u8],
+    schema: SourceRange,
+    in name: Slice[u8],
+    budget: JsonBudget,
+    limits: ReceiveProtocolLimits,
+    include_record_imports: bool
+) -> Option[ProtocolDecoder] {
+    let record = if include_record_imports {
+        emit_boolean_record_decoder(
+            in input,
+            schema,
+            in name,
+            budget,
+            limits.max_fields,
+            limits.max_output_bytes
+        )
+    } else {
+        emit_boolean_record_decoder_body(
+            in input,
+            schema,
+            in name,
+            budget,
+            limits.max_fields,
+            limits.max_output_bytes
+        )
+    };
+    match record {
+        Option::Some(source) => Option::Some(ProtocolDecoder { source: source, record: true }),
+        Option::None => {
+            let source = emit_protocol_array(
+                in input,
+                schema,
+                in name,
+                budget,
+                limits.max_output_bytes,
+                false
+            )?;
+            Option::Some(ProtocolDecoder { source: source, record: false })
+        },
+    }
 }
 
 fn receive_operation(
@@ -292,29 +342,25 @@ pub fn emit_request_reply_protocol(
     let mut reply_name = ChunkSeq::new[u8]();
     reply_name.extend(in name);
     reply_name.extend(in REPLY_SUFFIX.as_bytes());
-    let request_type = emit_boolean_record_decoder(
-        in input,
-        request_schema,
-        in name,
-        budget,
-        limits.max_fields,
-        limits.max_output_bytes
-    )?;
-    let reply_type = emit_boolean_record_decoder_body(
+    let request_type = protocol_decoder(in input, request_schema, in name, budget, limits, true)?;
+    let reply_type = protocol_decoder(
         in input,
         reply_schema,
         in reply_name.as_slice(),
         budget,
-        limits.max_fields,
-        limits.max_output_bytes
+        limits,
+        !request_type.record
     )?;
     let request_expression = correlation_expression(in request_correlation);
     let reply_expression = correlation_expression(in reply_correlation);
     let max_bytes = limits.max_output_bytes;
     let mut source = ChunkSeq::new[u8]();
     if !append_source(inout source, in CORRELATION_IMPORT.as_bytes(), max_bytes)
-        || !append_source(inout source, in request_type.as_slice(), max_bytes)
-        || !append_source(inout source, in reply_type.as_slice(), max_bytes)
+        || (!request_type.record
+            && !reply_type.record
+            && !append_source(inout source, in JSON_BUDGET_IMPORT.as_bytes(), max_bytes))
+        || !append_source(inout source, in request_type.source.as_slice(), max_bytes)
+        || !append_source(inout source, in reply_type.source.as_slice(), max_bytes)
         || !append_correlation(
             inout source,
             in REQUEST_LITERAL,
@@ -334,7 +380,7 @@ pub fn emit_request_reply_protocol(
     Option::Some(source)
 }
 
-// Lower one receive operation with one selectable JSON record and no reply.
+// Lower one receive operation with one selectable JSON payload and no reply.
 // The transport obtains a lease with its delivery identity and the consumer
 // exhausts the lease by returning an ack, retry, or dead-letter decision.
 pub fn emit_receive_protocol(
@@ -358,14 +404,18 @@ fn consumer_source(
     budget: JsonBudget,
     limits: ReceiveProtocolLimits
 ) -> Option[ChunkSeq[u8]] {
-    let mut output = emit_boolean_record_codec(
+    let mut output = match emit_boolean_record_codec(
         in input,
         schema,
         in name,
         budget,
         limits.max_fields,
         limits.max_output_bytes
-    )?;
+    ) {
+        Option::Some(value) => value,
+        Option::None =>
+            emit_protocol_array(in input, schema, in name, budget, limits.max_output_bytes, true)?,
+    };
     if !append_consumer(inout output, in name, limits.max_output_bytes) {
         return Option::None;
     }
