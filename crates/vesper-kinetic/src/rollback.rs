@@ -220,7 +220,11 @@ impl SnapshotRing {
     }
 
     fn check_ticket(&self, ticket: &RollbackTicket) -> Result<(), RollbackError> {
-        if ticket.ring_id != self.id {
+        #[cfg(vesper_port)]
+        let ok = crate::port::rollback_check_ticket(ticket.ring_id, self.id);
+        #[cfg(not(vesper_port))]
+        let ok = ticket.ring_id == self.id;
+        if !ok {
             return Err(RollbackError::ForeignTicket);
         }
         Ok(())
@@ -296,6 +300,16 @@ impl SnapshotRing {
 
     /// Slots currently holding a checkpoint.
     pub fn occupied(&self) -> usize {
+        #[cfg(vesper_port)]
+        {
+            let mut occupied = [0u8; 65536];
+            let n = self.slots.len();
+            for (i, s) in self.slots.iter().enumerate() {
+                occupied[i] = u8::from(s.occupied);
+            }
+            crate::port::rollback_count_occupied(&occupied[..n]) as usize
+        }
+        #[cfg(not(vesper_port))]
         self.slots.iter().filter(|s| s.occupied).count()
     }
 

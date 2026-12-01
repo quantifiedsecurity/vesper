@@ -188,7 +188,9 @@ unsafe extern "C" {
     fn vesper_kinetic_rigid_update_sleep_pass(is_dyn: *mut u64, quiet: *mut u64, edge_a: *mut u64, edge_b: *mut u64, ticks: i64, island: *mut u64, island_awake: *mut u64, asleep: *mut u64, sleep_ticks: *mut u64) -> i64;
     fn vesper_kinetic_rigid_wake_island_pass(is_dyn: *mut u64, edge_a: *mut u64, edge_b: *mut u64, island: *mut u64, island_awake: *mut u64, asleep: *mut u64, sleep_ticks: *mut u64) -> i64;
     fn vesper_kinetic_rollback_capacity_ok(capacity: i64) -> i64;
+    fn vesper_kinetic_rollback_check_ticket(ticket_ring_id: i64, ring_id: i64) -> i64;
     fn vesper_kinetic_rollback_check_world(world_id: i64, ring_world_id: i64, body_count: i64, ring_body_count: i64) -> i64;
+    fn vesper_kinetic_rollback_count_occupied(occupied: *mut u64) -> i64;
     fn vesper_kinetic_rollback_find_free_slot(occupied: *mut u64, next: i64) -> i64;
     fn vesper_kinetic_rollback_next_slot(slot: i64, capacity: i64) -> i64;
     fn vesper_kinetic_sap_build(boxes: *mut u64, keys: *mut u64, order: *mut u64, smin: *mut u64, smax: *mut u64, tk: *mut u64, tv: *mut u64, hist: *mut u64, fail: *mut u64) -> i64;
@@ -199,6 +201,7 @@ unsafe extern "C" {
     fn vesper_kinetic_snapshot_header_decode(bytes: *mut u64, meta: *mut u64, hash: *mut u64) -> i64;
     fn vesper_kinetic_snapshot_header_encode(tick: i64, active_bodies: i64, manifolds: i64, hash: *mut u64, dst: *mut u64) -> i64;
     fn vesper_kinetic_soft_substeps(substeps: i64, particles: *mut u64, prev: *mut u64, constraints: *mut u64, layer_off: *mut u64, layer_idx: *mut u64, params: *mut u64) -> i64;
+    fn vesper_kinetic_tile_count_for_bodies(len: i64) -> i64;
     fn vesper_kinetic_world_substeps(substeps: i64, bodies: *mut u64, jf: *mut u64, ju: *mut u64, contacts: *mut u64, layer_off: *mut u64, layer_idx: *mut u64, params: *mut u64, state: *mut u64, prev: *mut u64) -> i64;
 }
 
@@ -630,6 +633,15 @@ pub fn rollback_capacity_ok(capacity: u64) -> bool {
     raw != 0
 }
 
+/// Calls `rollback_check_ticket` of the Vesper library `kinetic` (`vesper_kinetic_rollback_check_ticket`).
+pub fn rollback_check_ticket(ticket_ring_id: u64, ring_id: u64) -> bool {
+    // SAFETY: `vesper_kinetic_rollback_check_ticket` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_rollback_check_ticket(ticket_ring_id as i64, ring_id as i64) };
+    raw != 0
+}
+
 /// Calls `rollback_check_world` of the Vesper library `kinetic` (`vesper_kinetic_rollback_check_world`).
 pub fn rollback_check_world(world_id: u64, ring_world_id: u64, body_count: u64, ring_body_count: u64) -> u8 {
     // SAFETY: `vesper_kinetic_rollback_check_world` has exactly this signature in the export ABI; every
@@ -637,6 +649,15 @@ pub fn rollback_check_world(world_id: u64, ring_world_id: u64, body_count: u64, 
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_kinetic_rollback_check_world(world_id as i64, ring_world_id as i64, body_count as i64, ring_body_count as i64) };
     raw as u8
+}
+
+/// Calls `rollback_count_occupied` of the Vesper library `kinetic` (`vesper_kinetic_rollback_count_occupied`).
+pub fn rollback_count_occupied(occupied: &[u8]) -> u64 {
+    // SAFETY: `vesper_kinetic_rollback_count_occupied` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(occupied, |view_occupied| unsafe { vesper_kinetic_rollback_count_occupied(view_occupied) });
+    raw as u64
 }
 
 /// Calls `rollback_find_free_slot` of the Vesper library `kinetic` (`vesper_kinetic_rollback_find_free_slot`).
@@ -732,6 +753,15 @@ pub fn soft_substeps(substeps: u32, particles: &mut [u64], prev: &mut [u64], con
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(particles, |view_particles| vesper_port_abi::with_slice_mut(prev, |view_prev| vesper_port_abi::with_slice(constraints, |view_constraints| vesper_port_abi::with_slice(layer_off, |view_layer_off| vesper_port_abi::with_slice(layer_idx, |view_layer_idx| vesper_port_abi::with_slice(params, |view_params| unsafe { vesper_kinetic_soft_substeps(substeps as i64, view_particles, view_prev, view_constraints, view_layer_off, view_layer_idx, view_params) }))))));
     { let _ = raw; }
+}
+
+/// Calls `tile_count_for_bodies` of the Vesper library `kinetic` (`vesper_kinetic_tile_count_for_bodies`).
+pub fn tile_count_for_bodies(len: u64) -> u64 {
+    // SAFETY: `vesper_kinetic_tile_count_for_bodies` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_tile_count_for_bodies(len as i64) };
+    raw as u64
 }
 
 /// Calls `world_substeps` of the Vesper library `kinetic` (`vesper_kinetic_world_substeps`).
