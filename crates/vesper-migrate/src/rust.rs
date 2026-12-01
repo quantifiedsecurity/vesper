@@ -1682,6 +1682,17 @@ impl Analyzer {
                     lifted.push(lp);
                 }
                 owned => {
+                    #[cfg(feature = "vesper-port")]
+                    let mode = if crate::binding::migrate_rust_owned_param_mode(
+                        owned.is_copy_value(),
+                        self.is_copy_enum(owned),
+                    ) == 0
+                    {
+                        Mode::Value
+                    } else {
+                        Mode::Sink
+                    };
+                    #[cfg(not(feature = "vesper-port"))]
                     let mode = if owned.is_copy_value() || self.is_copy_enum(owned) {
                         Mode::Value
                     } else {

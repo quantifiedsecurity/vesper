@@ -1505,6 +1505,172 @@ fn lift_function(
     while i < params.len() {
         let (_, ty) = &params[i];
         let pname = safe[i].clone();
+        #[cfg(feature = "vesper-port")]
+        {
+            let kind = match ty {
+                CType::Scalar(_) => 0u8,
+                CType::Pointer { .. } => 1,
+                CType::CBool | CType::Enum(_) => 2,
+                CType::Struct(_) => 3,
+                CType::Void => 4,
+                CType::Refused(_, _) => 5,
+                CType::Array { .. } => unreachable!("arrays decay before lifting"),
+            };
+            match crate::binding::migrate_c_classify_nonptr_param(kind) {
+                0 => {
+                    let CType::Scalar(s) = ty else {
+                        unreachable!("class 0 requires CType::Scalar");
+                    };
+                    sys.push((pname.clone(), SysParam::Value(SysValue::Scalar(*s))));
+                    lifted.push(LiftedParam {
+                        name: pname,
+                        mode: Mode::Value,
+                        footprint: None,
+                        ty: s.name().into(),
+                    });
+                }
+                1 => {
+                    let CType::Pointer {
+                        pointee,
+                        pointee_const,
+                        ..
+                    } = ty
+                    else {
+                        unreachable!("class 1 requires CType::Pointer");
+                    };
+                    let next_is_len =
+                        matches!(params.get(i + 1), Some((_, CType::Scalar(Scalar::Usize))));
+                    let class = classify_ptr_param(
+                        pointee,
+                        next_is_len,
+                        decayed.get(i).copied().unwrap_or(false),
+                    );
+                    let element = match (&**pointee, class) {
+                        (_, 2) => {
+                            let CType::Refused(r, d) = &**pointee else {
+                                unreachable!("class 2 requires CType::Refused");
+                            };
+                            return Err(refuse(*r, format!("parameter `{pname}`: {d}")));
+                        }
+                        (_, 3) => {
+                            return Err(refuse(
+                                RefusalReason::OpaquePointer,
+                                format!(
+                                    "parameter `{pname}` has an opaque, void or nested pointee"
+                                ),
+                            ));
+                        }
+                        (CType::Scalar(e), _) => SysPointee::Scalar(*e),
+                        (CType::Struct(n), _) => SysPointee::Struct(n.clone()),
+                        _ => unreachable!("classify_ptr_param handles non-scalar/non-struct"),
+                    };
+                    let nonnull = nonnull[i];
+                    let shared = *pointee_const;
+                    let null_note = if nonnull {
+                        "non-null as the header declares (`nonnull`/`_Nonnull`)"
+                    } else {
+                        "nullable (`Option`) because the header does not declare it `nonnull`"
+                    };
+                    if class == 0 {
+                        let access = if shared { Access::In } else { Access::Inout };
+                        let len_name = &params[i + 1].0;
+                        assumptions.push(format!(
+                            "`{pname}` + `{len_name}` lifted to a nocapture {} slice of `{}`, {null_note}; a C header cannot show that the callee does not retain the pointer",
+                            if shared { "shared" } else { "unique" },
+                            element.name()
+                        ));
+                        let slice_ty = format!("CSlice[{}]", element.name());
+                        lifted.push(LiftedParam {
+                            name: pname.clone(),
+                            mode: if shared { Mode::In } else { Mode::Inout },
+                            footprint: None,
+                            ty: if nonnull {
+                                slice_ty
+                            } else {
+                                format!("Option[{slice_ty}]")
+                            },
+                        });
+                        sys.push((pname, SysParam::slice(element, access, !nonnull)));
+                        i += 2;
+                        continue;
+                    }
+                    if class == 4 {
+                        return Err(refuse(
+                            RefusalReason::ArrayWithoutLength,
+                            format!(
+                                "array parameter `{pname}` is not followed by a size_t length; its extent is unknown"
+                            ),
+                        ));
+                    }
+                    if class == 5 {
+                        return Err(refuse(
+                            RefusalReason::ArrayWithoutLength,
+                            format!(
+                                "byte pointer `{pname}` has no size_t length: a buffer or string of unknown extent, not one element"
+                            ),
+                        ));
+                    }
+                    let access = if shared {
+                        PointerAccess::In
+                    } else {
+                        PointerAccess::Inout
+                    };
+                    assumptions.push(format!(
+                        "`{pname}` lifted to a nocapture {} pointer to one `{}`, {null_note}; a C header cannot show single-element or non-retention",
+                        access.keyword(),
+                        element.name()
+                    ));
+                    lifted.push(LiftedParam {
+                        name: pname.clone(),
+                        mode: if shared { Mode::In } else { Mode::Inout },
+                        footprint: None,
+                        ty: if nonnull {
+                            element.name().to_owned()
+                        } else {
+                            format!("Option[{}]", element.name())
+                        },
+                    });
+                    sys.push((
+                        pname,
+                        SysParam::Pointer {
+                            pointee: element,
+                            access,
+                            nullable: !nonnull,
+                        },
+                    ));
+                }
+                2 => {
+                    return Err(refuse(
+                        RefusalReason::ImplementationDefinedCarrier,
+                        format!(
+                            "parameter `{pname}` uses a C `_Bool`/enum whose ABI carrier is implementation-defined; use a fixed-width integer"
+                        ),
+                    ));
+                }
+                3 => {
+                    let CType::Struct(n) = ty else {
+                        unreachable!("class 3 requires CType::Struct");
+                    };
+                    return Err(refuse(
+                        RefusalReason::Aggregate,
+                        format!("parameter `{pname}` passes struct `{n}` by value"),
+                    ));
+                }
+                4 => {
+                    return Err(refuse(
+                        RefusalReason::UnsupportedType,
+                        format!("parameter `{pname}` has type void"),
+                    ));
+                }
+                _ => {
+                    let CType::Refused(r, d) = ty else {
+                        unreachable!("class 5 requires CType::Refused");
+                    };
+                    return Err(refuse(*r, format!("parameter `{pname}`: {d}")));
+                }
+            }
+        }
+        #[cfg(not(feature = "vesper-port"))]
         match ty {
             CType::Scalar(s) => {
                 sys.push((pname.clone(), SysParam::Value(SysValue::Scalar(*s))));
