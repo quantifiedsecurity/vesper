@@ -1,17 +1,17 @@
 // Translates `@vesper/ast::Ast` (from `@vesper/check-names-packages`) and
 // `CollectedProgram` into `@vesper/place-ir-lower::ast::Ast`.
 
-use @vesper/ast::lower::{HANDLER_EXPR_KIND};
+use @vesper/ast::lower::{HANDLER_EXPR_KIND, receiver_marker};
 use @vesper/ast::{
     ArgNode, Ast as SurfAst, ClauseNode, EffectNode, ExprNode, FnNode, Lit as SurfLit, ParamNode,
     PatNode, StmtNode, expr_at, list_at, list_len, none as ast_none, pat_at, LIT_BYTE_STRING,
-    LIT_WIDE_INT, PAT_RANGE, PROJECTION_BRANCH_WORDS, PROJECTION_BRANCH_PATH
+    LIT_WIDE_INT, PAT_RANGE, PROJECTION_BRANCH_WORDS, PROJECTION_BRANCH_PATH, EXPLICIT_PASS_BASE
 };
 use @vesper/check-data::names::{
     Names, CHECKED_INDEX, CHECKED_INDEX_MUT, HANDLER_HEAD, HANDLER_SELECTION, OR_PATTERN,
     PATTERN_REST, STRUCT_BASE
 };
-use @vesper/check-data::types::{EffNode, TyKind, TyMode, Types, Vars, substitute, vars_new};
+use @vesper/check-data::types::{EffNode, TyKind, TyMode, TyPass, Types, Vars, substitute, vars_new};
 use @vesper/check-data::util::{n32, push_decimal, u32_at, u64_at, w};
 use @vesper/check-data::world::{
     Bounds, Generic, SOURCE_OFFSET_BITS, Variant, World, bounds_new, constructor, set_by_symbol
@@ -52,6 +52,7 @@ const REST_TYPE_DEPTH_LIMIT: u64 = 128;
 const X_LITERAL: u8 = 1;
 const X_NAME: u8 = 2;
 const X_TUPLE: u8 = 3;
+const SURFACE_UNARY: u8 = 10;
 
 pub fn contains_byte_strings(in ast: IrAst) -> bool {
     for i in 0..ast.exs.len() {
@@ -393,6 +394,32 @@ fn sym(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, sym_id: u32) -> u32 {
             translate_sym(in ast, sym_id, inout lc.names, inout cache, inout lc.tmp),
         Option::None => ast_none(),
     }
+}
+
+fn field_receiver(
+    inout lc: LowerCtx,
+    in ast: SurfAst,
+    mod_idx: u64,
+    field: ExprNode
+) -> (u32, u64) {
+    let receiver = expr_at(in ast, field.a);
+    if receiver.kind == SURFACE_UNARY {
+        let marker = sym(inout lc, in ast, mod_idx, receiver.a);
+        for pass in TyPass::In..=TyPass::Sink {
+            let written = EXPLICIT_PASS_BASE +% pass;
+            if lc.names.spells(marker, in receiver_marker(written).as_bytes()) {
+                return (receiver.b, widen_u64(written));
+            }
+        }
+    }
+    (
+        field.a,
+        if field.c == NONE32 {
+            0
+        } else {
+            widen_u64(field.c)
+        }
+    )
 }
 
 // Preserve range endpoints' explicit kinds before place IR emission.
@@ -1591,7 +1618,8 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
         return idx;
     }
     if e.kind == 7 {
-        let base = lower_expr(inout lc, in ast, mod_idx, e.a);
+        let (place, pass) = field_receiver(inout lc, in ast, mod_idx, e);
+        let base = lower_expr(inout lc, in ast, mod_idx, place);
         let name = sym(inout lc, in ast, mod_idx, e.b);
         let fnm = if lc.names.spells(name, in CHECKED_INDEX.as_bytes()) {
             lc.names.intern(in "try_get".as_bytes())
@@ -1607,7 +1635,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
             s1: s1,
             a: base,
             b: widen_u64(fnm),
-            c: if e.c == NONE32 { 0 } else { widen_u64(e.c) },
+            c: pass,
             n: 0,
             m: 0,
             x: 0
@@ -1650,7 +1678,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
         lc.ir.exs.push(Ex { kind: X_TRY, s0: s0, s1: s1, a: inner, b: 0, c: 0, n: 0, m: 0, x: 0 });
         return idx;
     }
-    if e.kind == 10 {
+    if e.kind == SURFACE_UNARY {
         let op = sym(inout lc, in ast, mod_idx, e.a);
         let v = lower_expr(inout lc, in ast, mod_idx, e.b);
         let idx = lc.ir.exs.len();

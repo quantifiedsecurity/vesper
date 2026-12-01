@@ -934,7 +934,7 @@ impl<'a> Bindings<'a> {
                     if stream != Type::Infer {
                         let source =
                             std::mem::replace(iter, Box::new(expr(ExprKind::Tuple(vec![]), span)));
-                        *iter = Box::new(receiver_call(*source, Pass::Sink, "into_stream", span));
+                        **iter = receiver_call(*source, Pass::Sink, "into_stream", span);
                         ty = stream;
                         produced = self.method_result(&ty, "next");
                     }

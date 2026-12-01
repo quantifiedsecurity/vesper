@@ -1230,6 +1230,34 @@ fn boxes_and_recursive_enums_run_like_the_evaluator() {
     });
 }
 
+#[test]
+fn stage2_resumes_straight_line_generator_and_fuses_after_exhaustion() {
+    const SOURCE: &str = r#"
+pub gen fn items(first: i64) -> i64 {
+    let mut value: i64 = first;
+    yield value;
+    value = wrapping_add(value, 2);
+    yield value;
+}
+
+pub fn main() -> i64 {
+    let mut cursor = items(20);
+    let mut total: i64 = 0;
+    for item in inout cursor {
+        total = wrapping_add(total, item);
+    }
+    match cursor.next() {
+        Option::None => total,
+        Option::Some(_) => 0,
+    }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("generator-resumption", &[], SOURCE);
+        assert_eq!(answer(&component, &Ctx::default()), PROBE_OK.to_string());
+    });
+}
+
 /// The driver of `front_end_parses_under_wasmtime_and_vwasm`: for `BASE/in<i>.ves`,
 /// i = 0, 1, ... until one is missing, writes `@vesper/front`'s parse tables
 /// as little-endian words to `BASE/out<i>.bin`, and returns the file count.

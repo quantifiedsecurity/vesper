@@ -7,7 +7,8 @@ use @vesper/check-collect::prelude::{PARALLEL_FOR, declares_workers, needs_worke
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/check-names-packages::{resolve_sugar_imports_bytes};
 use @vesper/preludes::{
-    atomics_source, option_source, strings_source, telemetrable_source, trace_source, workers_source
+    atomics_source, option_source, streaming_source, strings_source, telemetrable_source,
+    trace_source, workers_source
 };
 use self::builtin_traits::{append_builtin_prelude, append_derived, builtin_trait_use};
 use self::codegen_policy::{codegen_source_problem};
@@ -2729,6 +2730,121 @@ fn append_beacon_prelude(in mods: ChunkSeq[ModEntry], inout r#out: ChunkSeq[u8])
     }
 }
 
+enum StreamingName: _ {
+    NoStreamName = 0,
+    PullStream = 1,
+    EffectfulStream = 2,
+    FallibleStream = 4,
+    ConvertStream = 8,
+    StreamSink = 16,
+    EmitEffect = 32
+}
+
+fn streaming_name(in tok: Slice[u8]) -> u64 {
+    if eq_bytes(in tok, in "Stream".as_bytes()) {
+        StreamingName::PullStream
+    } else if eq_bytes(in tok, in "EffStream".as_bytes()) {
+        StreamingName::EffectfulStream
+    } else if eq_bytes(in tok, in "TryStream".as_bytes()) {
+        StreamingName::FallibleStream
+    } else if eq_bytes(in tok, in "IntoStream".as_bytes()) {
+        StreamingName::ConvertStream
+    } else if eq_bytes(in tok, in "Sink".as_bytes()) {
+        StreamingName::StreamSink
+    } else if eq_bytes(in tok, in "Emit".as_bytes()) {
+        StreamingName::EmitEffect
+    } else {
+        StreamingName::NoStreamName
+    }
+}
+
+fn scan_streaming_names(in src: Slice[u8]) -> (u64, u64) {
+    let mut mentions: u64 = 0;
+    let mut declares: u64 = 0;
+    let mut pos: u64 = 0;
+    let mut after_decl = false;
+    let mut colons: u64 = 0;
+    while pos < src.len() {
+        let (next, skipped) = next_code_byte(in src, pos);
+        let byte = byte_at(in src, pos);
+        if skipped != 0 {
+            pos = next;
+            if byte == QUOTE_BYTE {
+                after_decl = false;
+                colons = 0;
+            }
+            continue;
+        }
+        if is_ident_byte(byte) {
+            let start = pos;
+            while pos < src.len() && is_ident_byte(byte_at(in src, pos)) {
+                pos = pos +% 1;
+            }
+            let tok = src[start..pos];
+            let name = streaming_name(in tok);
+            if after_decl {
+                declares = declares | name;
+            } else if colons < STREAM_PATH_SEPARATOR {
+                mentions = mentions | name;
+            }
+            after_decl = declares_item(in tok) || eq_bytes(in tok, in "type".as_bytes());
+            colons = 0;
+        } else {
+            pos = pos +% 1;
+            if !is_space_byte(byte) {
+                after_decl = false;
+                colons = if byte == colon_byte() { colons +% 1 } else { 0 };
+            }
+        }
+    }
+    (mentions, declares)
+}
+
+const STREAM_PATH_SEPARATOR: u64 = 2;
+const STREAM_DECL_END: Str = "}";
+
+fn append_streaming_declarations(in text: Slice[u8], wanted: u64, inout dst: ChunkSeq[u8]) {
+    let mut line: u64 = 0;
+    let mut emit = false;
+    while line < text.len() {
+        let mut end = line;
+        while end < text.len() && byte_at(in text, end) != NEWLINE {
+            end = end +% 1;
+        }
+        let content = text[line..end];
+        if !emit {
+            let (_, declaration) = scan_streaming_names(in content);
+            emit = declaration & wanted != 0;
+        }
+        if emit {
+            dst.extend(in content);
+            dst.push(NEWLINE);
+            if eq_bytes(in content, in STREAM_DECL_END.as_bytes()) {
+                emit = false;
+            }
+        }
+        line = end +% 1;
+    }
+}
+
+fn append_streaming_prelude(in mods: ChunkSeq[ModEntry], inout dst: ChunkSeq[u8]) -> bool {
+    let mut mentions: u64 = 0;
+    let mut declares: u64 = 0;
+    for i in 0..mods.len() {
+        if let Option::Some(module) = mods.try_get(i) {
+            let (used, defined) = scan_streaming_names(in module.text.as_slice());
+            mentions = mentions | used;
+            declares = declares | defined;
+        }
+    }
+    let wanted = mentions & ~declares;
+    if wanted == 0 {
+        return false;
+    }
+    append_streaming_declarations(in streaming_source().as_bytes(), wanted, inout dst);
+    true
+}
+
 fn append_option_methods(in mods: ChunkSeq[ModEntry], inout r#out: ChunkSeq[u8]) {
     let mut used = ChunkSeq::new[bool]();
     let mut defined = ChunkSeq::new[bool]();
@@ -3422,6 +3538,8 @@ fn encode_graph(
     }
     append_option_methods(in mods, inout sp_src);
     append_beacon_prelude(in mods, inout sp_src);
+    let streaming = append_streaming_prelude(in mods, inout sp_src);
+    share = share && !streaming;
     if with_builtins {
         append_builtin_prelude(inout sp_src);
     }
@@ -4278,6 +4396,19 @@ fn encode_package_graph(
 }
 
 test {
+    fn test_streaming_prelude_injects_only_unshadowed_names() -> bool {
+        let source = "trait Stream[T] { fn read(in self) -> T; }\nfn f() eff [Emit[i64]] {} // Sink\n";
+        let (mentions, declares) = scan_streaming_names(in source.as_bytes());
+        let mut selected = ChunkSeq::new[u8]();
+        append_streaming_declarations(
+            in streaming_source().as_bytes(),
+            mentions & ~declares,
+            inout selected
+        );
+        let (_, injected) = scan_streaming_names(in selected.as_slice());
+        declares == StreamingName::PullStream && injected == StreamingName::EmitEffect
+    }
+
     fn test_module_contract_preparation_preserves_offsets_and_rejects_failure() -> bool {
         let good = "pub fn identity(x:bool)->bool ensures result==x {x}";
         let mut source = ChunkSeq::new[u8]();
