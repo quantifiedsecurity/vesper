@@ -990,18 +990,33 @@ impl Ctx {
         let mut variants = vec![];
         let mut bad = None;
         for e in &et.enumerators {
-            let v = match &e.node.expression {
-                Some(x) => match eval(&x.node, &self.constants) {
-                    Some(v) => v,
-                    None => {
-                        bad = Some(format!(
-                            "enumerator `{}` is not an integer constant expression in the supported subset",
-                            e.node.identifier.node.name
-                        ));
-                        break;
-                    }
-                },
-                None => next,
+            let has_expr = e.node.expression.is_some();
+            let evaluated = e
+                .node
+                .expression
+                .as_ref()
+                .and_then(|x| eval(&x.node, &self.constants));
+            #[cfg(feature = "vesper-port")]
+            let discr_action =
+                crate::binding::migrate_c_enum_discr_action(has_expr, evaluated.is_some());
+            #[cfg(not(feature = "vesper-port"))]
+            let discr_action = if !has_expr {
+                0u8
+            } else if evaluated.is_some() {
+                1
+            } else {
+                2
+            };
+            let v = match discr_action {
+                0 => next,
+                1 => evaluated.expect("action 1 requires evaluated expression"),
+                _ => {
+                    bad = Some(format!(
+                        "enumerator `{}` is not an integer constant expression in the supported subset",
+                        e.node.identifier.node.name
+                    ));
+                    break;
+                }
             };
             let ident = e.node.identifier.node.name.clone();
             if self.constants.insert(ident.clone(), v).is_some() {

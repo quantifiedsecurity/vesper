@@ -29,6 +29,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_c_declarator_kind(is_ident: i64, is_abstract: i64) -> i64;
     fn vesper_migrate_migrate_c_derived_decl_kind(is_ptr: i64, is_array: i64) -> i64;
     fn vesper_migrate_migrate_c_enum_carrier_reason(has_bad_enumerator: i64) -> i64;
+    fn vesper_migrate_migrate_c_enum_discr_action(has_expr: i64, eval_ok: i64) -> i64;
     fn vesper_migrate_migrate_c_enum_has_body(enumerator_count: i64) -> i64;
     fn vesper_migrate_migrate_c_eval_binary(op: i64, l: i64, r: i64, out_val: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_eval_ident_in_i32(found: i64, fits_i64: i64, val: i64) -> i64;
@@ -290,6 +291,15 @@ pub fn migrate_c_enum_carrier_reason(has_bad_enumerator: bool) -> u8 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_c_enum_carrier_reason(has_bad_enumerator as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_c_enum_discr_action` of the Vesper library `migrate` (`vesper_migrate_migrate_c_enum_discr_action`).
+pub fn migrate_c_enum_discr_action(has_expr: bool, eval_ok: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_enum_discr_action` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_enum_discr_action(has_expr as i64, eval_ok as i64) };
     raw as u8
 }
 
