@@ -604,30 +604,11 @@ pub(crate) fn internal_parts(b: &[u8]) -> (Vec<u64>, Vec<Key>) {
 }
 /// Inserts separator `key` at `pos` with `right` as child `pos + 1`.
 pub(crate) fn internal_insert(b: &mut [u8], pos: usize, key: Key, right: u64) {
-    let n = count(b);
-    let ks = KEY_OFF + KEY_BYTES * pos;
-    b.copy_within(ks..KEY_OFF + KEY_BYTES * n, ks + KEY_BYTES);
-    key.write(b, ks);
-    let cs = CHILD_OFF + CHILD_BYTES * (pos + 1);
-    b.copy_within(cs..CHILD_OFF + CHILD_BYTES * (n + 1), cs + CHILD_BYTES);
-    wr32(b, cs, right as u32);
-    set_count(b, n + 1);
+    crate::port::binding::internal_insert(b, pos as u64, key.rowid, key.inv_ts, right);
 }
 /// Removes child `i` and one adjacent separator (requires at least one key).
 pub(crate) fn internal_remove(b: &mut [u8], i: usize) {
-    let n = count(b);
-    let k = i.saturating_sub(1);
-    b.copy_within(
-        KEY_OFF + KEY_BYTES * (k + 1)..KEY_OFF + KEY_BYTES * n,
-        KEY_OFF + KEY_BYTES * k,
-    );
-    b[KEY_OFF + KEY_BYTES * (n - 1)..KEY_OFF + KEY_BYTES * n].fill(0);
-    b.copy_within(
-        CHILD_OFF + CHILD_BYTES * (i + 1)..CHILD_OFF + CHILD_BYTES * (n + 1),
-        CHILD_OFF + CHILD_BYTES * i,
-    );
-    b[CHILD_OFF + CHILD_BYTES * n..CHILD_OFF + CHILD_BYTES * (n + 1)].fill(0);
-    set_count(b, n - 1);
+    crate::port::binding::internal_remove(b, i as u64);
 }
 // `internal_check` codes (0 is a valid node; any other code is bad padding).
 const INTERNAL_BAD_HEADER: u64 = 1;
@@ -2646,5 +2627,208 @@ mod leaf_differential {
         ratios.sort_by(f64::total_cmp);
         let mid = ratios.len() / 2;
         println!("ABBA leaf_insert: median {:.3}x", ratios[mid]);
+    }
+}
+
+#[cfg(test)]
+mod internal_differential {
+    use super::*;
+
+    fn internal_insert_reference(b: &mut [u8], pos: usize, key: Key, right: u64) {
+        let n = count(b);
+        let ks = KEY_OFF + KEY_BYTES * pos;
+        b.copy_within(ks..KEY_OFF + KEY_BYTES * n, ks + KEY_BYTES);
+        key.write(b, ks);
+        let cs = CHILD_OFF + CHILD_BYTES * (pos + 1);
+        b.copy_within(cs..CHILD_OFF + CHILD_BYTES * (n + 1), cs + CHILD_BYTES);
+        wr32(b, cs, right as u32);
+        set_count(b, n + 1);
+    }
+
+    fn internal_remove_reference(b: &mut [u8], i: usize) {
+        let n = count(b);
+        let k = i.saturating_sub(1);
+        b.copy_within(
+            KEY_OFF + KEY_BYTES * (k + 1)..KEY_OFF + KEY_BYTES * n,
+            KEY_OFF + KEY_BYTES * k,
+        );
+        b[KEY_OFF + KEY_BYTES * (n - 1)..KEY_OFF + KEY_BYTES * n].fill(0);
+        b.copy_within(
+            CHILD_OFF + CHILD_BYTES * (i + 1)..CHILD_OFF + CHILD_BYTES * (n + 1),
+            CHILD_OFF + CHILD_BYTES * i,
+        );
+        b[CHILD_OFF + CHILD_BYTES * n..CHILD_OFF + CHILD_BYTES * (n + 1)].fill(0);
+        set_count(b, n - 1);
+    }
+
+    #[test]
+    fn internal_insert_remove_matches_rust() {
+        let mut bp = new_page();
+        let children = [10u64, 20, 30, 40];
+        let keys = [
+            Key {
+                rowid: 100,
+                inv_ts: 50,
+            },
+            Key {
+                rowid: 200,
+                inv_ts: 40,
+            },
+            Key {
+                rowid: 300,
+                inv_ts: 30,
+            },
+        ];
+        internal_build(&mut bp[..], 7, 1, &children, &keys);
+        let mut br = bp.clone();
+
+        for &(pos, rowid, inv_ts, right) in &[
+            (0usize, 50u64, 60u64, 15u64),
+            (2, 150, 45, 25),
+            (5, 400, 10, 50),
+        ] {
+            let k = Key { rowid, inv_ts };
+            internal_insert(&mut bp[..], pos, k, right);
+            internal_insert_reference(&mut br[..], pos, k, right);
+            assert_eq!(&bp[..], &br[..], "insert pos={pos}");
+        }
+
+        for &idx in &[0usize, 2, 3, 1, 0, 0] {
+            internal_remove(&mut bp[..], idx);
+            internal_remove_reference(&mut br[..], idx);
+            assert_eq!(&bp[..], &br[..], "remove idx={idx}");
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark; run in release with --ignored --nocapture"]
+    fn abba_internal_insert() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ABBA_EPOCHS: usize = 30;
+        const ABBA_WARMUP: usize = 2;
+        const ABBA_ITERS: usize = 2000;
+
+        let mut base = new_page();
+        let children: Vec<u64> = (0..17u64).map(|i| i + 100).collect();
+        let keys: Vec<Key> = (0..16u64)
+            .map(|i| Key {
+                rowid: i * 10,
+                inv_ts: 100,
+            })
+            .collect();
+        internal_build(&mut base[..], 7, 1, &children, &keys);
+        let ins_key = Key {
+            rowid: 85,
+            inv_ts: 99,
+        };
+
+        let mut ratios = Vec::with_capacity(ABBA_EPOCHS);
+        for epoch in 0..(ABBA_WARMUP + ABBA_EPOCHS) {
+            let mut bp = base.clone();
+            let mut br = base.clone();
+
+            let t0 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                br[..].copy_from_slice(&base[..]);
+                internal_insert_reference(black_box(&mut br[..]), 8, ins_key, 999);
+            }
+            let r1 = t0.elapsed().as_nanos();
+
+            let t1 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                bp[..].copy_from_slice(&base[..]);
+                internal_insert(black_box(&mut bp[..]), 8, ins_key, 999);
+            }
+            let p1 = t1.elapsed().as_nanos();
+
+            let t2 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                bp[..].copy_from_slice(&base[..]);
+                internal_insert(black_box(&mut bp[..]), 8, ins_key, 999);
+            }
+            let p2 = t2.elapsed().as_nanos();
+
+            let t3 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                br[..].copy_from_slice(&base[..]);
+                internal_insert_reference(black_box(&mut br[..]), 8, ins_key, 999);
+            }
+            let r2 = t3.elapsed().as_nanos();
+
+            if epoch >= ABBA_WARMUP {
+                ratios.push((p1 + p2) as f64 / (r1 + r2) as f64);
+            }
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "ABBA internal_insert: median {:.3}x",
+            ratios[ratios.len() / 2]
+        );
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark; run in release with --ignored --nocapture"]
+    fn abba_internal_remove() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ABBA_EPOCHS: usize = 30;
+        const ABBA_WARMUP: usize = 2;
+        const ABBA_ITERS: usize = 2000;
+
+        let mut base = new_page();
+        let children: Vec<u64> = (0..17u64).map(|i| i + 100).collect();
+        let keys: Vec<Key> = (0..16u64)
+            .map(|i| Key {
+                rowid: i * 10,
+                inv_ts: 100,
+            })
+            .collect();
+        internal_build(&mut base[..], 7, 1, &children, &keys);
+
+        let mut ratios = Vec::with_capacity(ABBA_EPOCHS);
+        for epoch in 0..(ABBA_WARMUP + ABBA_EPOCHS) {
+            let mut bp = base.clone();
+            let mut br = base.clone();
+
+            let t0 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                br[..].copy_from_slice(&base[..]);
+                internal_remove_reference(black_box(&mut br[..]), 8);
+            }
+            let r1 = t0.elapsed().as_nanos();
+
+            let t1 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                bp[..].copy_from_slice(&base[..]);
+                internal_remove(black_box(&mut bp[..]), 8);
+            }
+            let p1 = t1.elapsed().as_nanos();
+
+            let t2 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                bp[..].copy_from_slice(&base[..]);
+                internal_remove(black_box(&mut bp[..]), 8);
+            }
+            let p2 = t2.elapsed().as_nanos();
+
+            let t3 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                br[..].copy_from_slice(&base[..]);
+                internal_remove_reference(black_box(&mut br[..]), 8);
+            }
+            let r2 = t3.elapsed().as_nanos();
+
+            if epoch >= ABBA_WARMUP {
+                ratios.push((p1 + p2) as f64 / (r1 + r2) as f64);
+            }
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "ABBA internal_remove: median {:.3}x",
+            ratios[ratios.len() / 2]
+        );
     }
 }
