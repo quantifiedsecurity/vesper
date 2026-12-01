@@ -26,9 +26,11 @@ pub const DEFAULT_MAX_FRAME: usize = 16 << 20;
 /// gRPC message prefix: the compressed-flag byte and the 4-byte big-endian
 /// body length.
 const FRAME_HEADER_BYTES: usize = size_of::<u8>() + size_of::<u32>();
-/// Compressed-flag values of the gRPC message prefix.
-const FLAG_UNCOMPRESSED: u8 = 0;
-const FLAG_COMPRESSED: u8 = 1;
+/// Return codes of `otap_frame_header_parse`.
+const FRAME_OK: u64 = 0;
+const FRAME_COMPRESSED: u64 = 1;
+const FRAME_BAD_FLAG: u64 = 2;
+const FRAME_TOO_LARGE: u64 = 3;
 
 #[derive(Debug)]
 pub enum TransportError {
@@ -67,13 +69,17 @@ impl From<io::Error> for TransportError {
 /// Writes one gRPC-style length-prefixed, uncompressed message.
 pub fn write_frame(out: &mut impl Write, message: &impl Message) -> Result<(), TransportError> {
     let len = message.encoded_len();
-    let len32 = u32::try_from(len).map_err(|_| TransportError::FrameTooLarge {
-        len,
-        max: u32::MAX as usize,
-    })?;
+    let mut header = [0u8; FRAME_HEADER_BYTES];
+    if crate::binding::otap_frame_header_encode(len as u64, &mut header)
+        != FRAME_HEADER_BYTES as u64
+    {
+        return Err(TransportError::FrameTooLarge {
+            len,
+            max: u32::MAX as usize,
+        });
+    }
     let mut frame = Vec::with_capacity(FRAME_HEADER_BYTES + len);
-    frame.push(FLAG_UNCOMPRESSED);
-    frame.extend_from_slice(&len32.to_be_bytes());
+    frame.extend_from_slice(&header);
     message
         .encode(&mut frame)
         .expect("Vec grows to the encoded length");
@@ -96,17 +102,20 @@ pub fn read_frame(input: &mut impl Read, max: usize) -> Result<Option<Vec<u8>>, 
             Err(e) => return Err(e.into()),
         }
     }
-    let [flag, length @ ..] = header;
-    match flag {
-        FLAG_UNCOMPRESSED => {}
-        FLAG_COMPRESSED => return Err(TransportError::CompressedFrame),
-        flag => return Err(TransportError::BadCompressionFlag(flag)),
+    let mut body_len = 0u64;
+    match crate::binding::otap_frame_header_parse(&header, max as u64, &mut body_len) {
+        FRAME_OK => {}
+        FRAME_COMPRESSED => return Err(TransportError::CompressedFrame),
+        FRAME_BAD_FLAG => return Err(TransportError::BadCompressionFlag(header[0])),
+        FRAME_TOO_LARGE => {
+            return Err(TransportError::FrameTooLarge {
+                len: body_len as usize,
+                max,
+            })
+        }
+        _ => unreachable!("unexpected frame header parse code"),
     }
-    let len = u32::from_be_bytes(length) as usize;
-    if len > max {
-        return Err(TransportError::FrameTooLarge { len, max });
-    }
-    let mut body = vec![0; len];
+    let mut body = vec![0; body_len as usize];
     input.read_exact(&mut body)?;
     Ok(Some(body))
 }

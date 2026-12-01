@@ -1,0 +1,76 @@
+// gRPC 5-byte length-prefixed frame header encoding and validation for
+// `vesper-beacon-arrow`.
+
+pub const FRAME_HEADER_BYTES: u64 = 5;
+const FLAG_UNCOMPRESSED: u8 = 0;
+const FLAG_COMPRESSED: u8 = 1;
+
+const FRAME_OK: u64 = 0;
+const FRAME_COMPRESSED: u64 = 1;
+const FRAME_BAD_FLAG: u64 = 2;
+const FRAME_TOO_LARGE: u64 = 3;
+const FRAME_BAD_HEADER: u64 = 4;
+
+const MAX_U32: u64 = 4294967295;
+const SHIFT_24: u64 = 24;
+const SHIFT_16: u64 = 16;
+const SHIFT_8: u64 = 8;
+const BYTE_MASK: u64 = 0xff;
+const IDX_FLAG: u64 = 0;
+const IDX_LEN_0: u64 = 1;
+const IDX_LEN_1: u64 = 2;
+const IDX_LEN_2: u64 = 3;
+const IDX_LEN_3: u64 = 4;
+
+fn byte_at(in bytes: Slice[u8], idx: u64) -> u8 {
+    match bytes.try_get(idx) {
+        Some(b) => b,
+        None => 0
+    }
+}
+
+fn write_byte(inout r#out: Slice[u8], idx: u64, value: u8) {
+    r#out.try_fill(idx, wrapping_add(idx, 1), value);
+}
+
+// Encodes an uncompressed 5-byte gRPC frame header (`[0, be_u32(len)]`) into
+// `r#out`. Returns `FRAME_HEADER_BYTES` (5) on success, or 0 if `len` exceeds
+// `u32::MAX` or `r#out` is shorter than 5 bytes.
+pub fn encode_frame_header(len: u64, inout r#out: Slice[u8]) -> u64 {
+    if len > MAX_U32 || r#out.len() < FRAME_HEADER_BYTES {
+        return 0;
+    }
+    write_byte(inout r#out, IDX_FLAG, FLAG_UNCOMPRESSED);
+    write_byte(inout r#out, IDX_LEN_0, wrapping_u8((len >> SHIFT_24) & BYTE_MASK));
+    write_byte(inout r#out, IDX_LEN_1, wrapping_u8((len >> SHIFT_16) & BYTE_MASK));
+    write_byte(inout r#out, IDX_LEN_2, wrapping_u8((len >> SHIFT_8) & BYTE_MASK));
+    write_byte(inout r#out, IDX_LEN_3, wrapping_u8(len & BYTE_MASK));
+    FRAME_HEADER_BYTES
+}
+
+// Parses and validates a 5-byte gRPC frame header against `max_len`, writing
+// the decoded body length to `body_len`. Returns `0` (`FRAME_OK`), `1`
+// (`FRAME_COMPRESSED`), `2` (`FRAME_BAD_FLAG`), `3` (`FRAME_TOO_LARGE`), or
+// `4` (`FRAME_BAD_HEADER`).
+pub fn parse_frame_header(in header: Slice[u8], max_len: u64, inout body_len: u64) -> u64 {
+    if header.len() < FRAME_HEADER_BYTES {
+        return FRAME_BAD_HEADER;
+    }
+    let flag: u8 = byte_at(in header, IDX_FLAG);
+    let b0: u64 = widen_u64(byte_at(in header, IDX_LEN_0));
+    let b1: u64 = widen_u64(byte_at(in header, IDX_LEN_1));
+    let b2: u64 = widen_u64(byte_at(in header, IDX_LEN_2));
+    let b3: u64 = widen_u64(byte_at(in header, IDX_LEN_3));
+    let len: u64 = (b0 << SHIFT_24) | (b1 << SHIFT_16) | (b2 << SHIFT_8) | b3;
+    body_len = len;
+    if flag == FLAG_COMPRESSED {
+        return FRAME_COMPRESSED;
+    }
+    if flag != FLAG_UNCOMPRESSED {
+        return FRAME_BAD_FLAG;
+    }
+    if len > max_len {
+        return FRAME_TOO_LARGE;
+    }
+    FRAME_OK
+}
