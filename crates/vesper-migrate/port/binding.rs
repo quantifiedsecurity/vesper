@@ -16,6 +16,7 @@ unsafe extern "C" {
     fn vesper_migrate_live_allocations() -> i64;
     fn vesper_migrate_migrate_aliasing_pair(classes: *mut u64, flags: *mut u64) -> i64;
     fn vesper_migrate_migrate_borrow_mode_id(is_mutable: i64) -> i64;
+    fn vesper_migrate_migrate_c_adjust_prelude_line(raw_line: i64) -> i64;
     fn vesper_migrate_migrate_c_apply_spec_null(is_ptr: i64, spec_null: i64, ptr_null: i64) -> i64;
     fn vesper_migrate_migrate_c_array_size_kind(size_variant: i64, eval_ok: i64) -> i64;
     fn vesper_migrate_migrate_c_attr_tag(name: *mut u64) -> i64;
@@ -179,6 +180,15 @@ pub fn migrate_borrow_mode_id(is_mutable: bool) -> u8 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_borrow_mode_id(is_mutable as i64) };
     raw as u8
+}
+
+/// Calls `migrate_c_adjust_prelude_line` of the Vesper library `migrate` (`vesper_migrate_migrate_c_adjust_prelude_line`).
+pub fn migrate_c_adjust_prelude_line(raw_line: u64) -> u64 {
+    // SAFETY: `vesper_migrate_migrate_c_adjust_prelude_line` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_adjust_prelude_line(raw_line as i64) };
+    raw as u64
 }
 
 /// Calls `migrate_c_apply_spec_null` of the Vesper library `migrate` (`vesper_migrate_migrate_c_apply_spec_null`).

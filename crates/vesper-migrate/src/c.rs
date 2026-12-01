@@ -2219,9 +2219,13 @@ pub fn analyze_header(
     let parsed = parse_preprocessed(&config, full).map_err(|e| {
         let mut expected: Vec<&str> = e.expected.iter().copied().collect();
         expected.sort_unstable();
+        #[cfg(feature = "vesper-port")]
+        let err_line = crate::binding::migrate_c_adjust_prelude_line(e.line as u64) as usize;
+        #[cfg(not(feature = "vesper-port"))]
+        let err_line = e.line.saturating_sub(1).max(1);
         MigrateError::new(
             ErrorKind::Syntax,
-            Some(e.line.saturating_sub(1).max(1)),
+            Some(err_line),
             format!(
                 "C syntax error at column {}; expected one of {}",
                 e.column,
