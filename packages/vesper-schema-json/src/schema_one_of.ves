@@ -27,6 +27,8 @@ const MIN_UNION_BRANCHES: u64 = 2;
 const QUOTE: u8 = 34;
 const JSON_STRING_QUOTES: u64 = 2;
 const MEMBER_COLON_BYTES: u64 = 1;
+const CHOICE_TYPE_PREFIX: Str = "Choice";
+const PROTOCOL_TYPE_PREFIX: Str = "Schema";
 
 copy struct StringBranch {
     tag: SourceRange,
@@ -329,10 +331,9 @@ pub fn string_one_of_branches(
             Option::Some(value) => value,
             Option::None => return Option::None,
         };
-        if find_string_branch(in union, in tag.as_slice(), inout work)
-            != Option::Some(Option::None)
-        {
-            return Option::None;
+        match find_string_branch(in union, in tag.as_slice(), inout work) {
+            Option::Some(Option::None) => (),
+            _ => return Option::None,
         }
         let start = union.tags.len();
         union.tags.extend(in tag.as_slice());
@@ -647,10 +648,11 @@ fn append_tagged_branch(
 fn write_string_choice(
     inout output: ChunkSeq[u8],
     in union: StringOneOf,
-    in name: Slice[u8]
+    in name: Slice[u8],
+    in prefix: Str
 ) -> bool {
     output.extend(in "pub copy enum ".as_bytes());
-    choice_type(inout output, in name);
+    type_name(inout output, in name, in prefix);
     output.extend(in " {\n".as_bytes());
     for ordinal in 0..union.branches.len() {
         output.extend(in "    Choice".as_bytes());
@@ -665,7 +667,7 @@ fn write_string_choice(
         in "(in data: Slice[u8], budget: JsonBudget, max_fields: u64, max_declaration_bytes: u64) -> Option["
             .as_bytes()
     );
-    choice_type(inout output, in name);
+    type_name(inout output, in name, in prefix);
     output.extend(in "] {\n    let tag_name = \"".as_bytes());
     output.extend(in union.discriminator.as_slice());
     output.extend(
@@ -686,7 +688,7 @@ fn write_string_choice(
             in "(in data, budget, max_fields, max_declaration_bytes, in tag_name, in tag.as_slice()) {\n            Option::Some(value) => Option::Some("
                 .as_bytes()
         );
-        choice_type(inout output, in name);
+        type_name(inout output, in name, in prefix);
         output.extend(in "::Choice".as_bytes());
         numbered_case(inout output, in name, ordinal);
         output.extend(
@@ -721,7 +723,8 @@ pub fn emit_string_one_of_decoder(
         max_branches,
         max_fields,
         max_output_bytes,
-        false
+        false,
+        in CHOICE_TYPE_PREFIX
     )
 }
 
@@ -744,8 +747,128 @@ pub fn emit_string_one_of_codec(
         max_branches,
         max_fields,
         max_output_bytes,
-        true
+        true,
+        in CHOICE_TYPE_PREFIX
     )
+}
+
+// A supported protocol union has exactly one singleton string tag in its
+// first branch. The shared codec checks that all branches require this tag,
+// have disjoint values, and contain only supported Boolean record members.
+pub fn emit_protocol_one_of_codec(
+    in input: Slice[u8],
+    schema: SourceRange,
+    in name: Slice[u8],
+    budget: JsonBudget,
+    max_branches: u64,
+    max_fields: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    if schema.start > schema.end || schema.end > input.len() {
+        return Option::None;
+    }
+    let discriminator = infer_string_discriminator(
+        in input[schema.start..schema.end],
+        budget,
+        max_fields
+    )?;
+    emit_protocol_discriminated_one_of(
+        in input,
+        schema,
+        in name,
+        in discriminator.as_slice(),
+        budget,
+        max_branches,
+        max_fields,
+        max_output_bytes
+    )
+}
+
+pub fn emit_protocol_discriminated_one_of(
+    in input: Slice[u8],
+    schema: SourceRange,
+    in name: Slice[u8],
+    in discriminator: Slice[u8],
+    budget: JsonBudget,
+    max_branches: u64,
+    max_fields: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    emit_string_one_of(
+        in input,
+        schema,
+        in name,
+        in discriminator,
+        budget,
+        max_branches,
+        max_fields,
+        max_output_bytes,
+        true,
+        in PROTOCOL_TYPE_PREFIX
+    )
+}
+
+// Validate the required singleton tag on one original branch object.
+pub fn required_string_branch_tag(
+    in source: Slice[u8],
+    in discriminator: Slice[u8],
+    budget: JsonBudget,
+    max_fields: u64
+) -> Option[ChunkSeq[u8]] {
+    let mut doc = doc_new();
+    if !parsed(inout doc, in source, parser_limits(budget)) {
+        return Option::None;
+    }
+    string_branch_tag(in doc, in source, ROOT, in discriminator, budget, max_fields)
+}
+
+fn infer_string_discriminator(
+    in source: Slice[u8],
+    budget: JsonBudget,
+    max_fields: u64
+) -> Option[ChunkSeq[u8]] {
+    let mut doc = doc_new();
+    if !parsed(inout doc, in source, parser_limits(budget)) {
+        return Option::None;
+    }
+    let array = union_array(in doc, in source)?;
+    let branch = wrapping_add(array, 1);
+    if branch >= tok(in doc.tokens, array).next {
+        return Option::None;
+    }
+    let (checked, properties) = lookup_checked(
+        in doc,
+        in source,
+        branch,
+        in PROPERTIES_KEY.as_bytes(),
+        budget.max_work
+    );
+    let index = match properties {
+        Option::Some(value) if checked => value,
+        _ => return Option::None,
+    };
+    let object = tok(in doc.tokens, index);
+    if object.kind != Kind::Object {
+        return Option::None;
+    }
+    let mut member = wrapping_add(index, 1);
+    let mut remaining = max_fields;
+    let mut candidate: Option[u64] = Option::None;
+    while member < object.next {
+        if remaining == 0 {
+            return Option::None;
+        }
+        remaining = wrapping_sub(remaining, 1);
+        let value = wrapping_add(member, 1);
+        if let Option::Some(_) = singleton_string_tag(in doc, in source, value) {
+            if candidate != Option::None {
+                return Option::None;
+            }
+            candidate = Option::Some(member);
+        }
+        member = tok(in doc.tokens, value).next;
+    }
+    decoded_string(in doc, in source, candidate?)
 }
 
 fn emit_string_one_of(
@@ -757,7 +880,8 @@ fn emit_string_one_of(
     max_branches: u64,
     max_fields: u64,
     max_output_bytes: u64,
-    include_encoder: bool
+    include_encoder: bool,
+    in prefix: Str
 ) -> Option[ChunkSeq[u8]] {
     if max_fields == 0
         || name.len() > max_output_bytes
@@ -823,12 +947,12 @@ fn emit_string_one_of(
         }
         ordinal = wrapping_add(ordinal, 1);
     }
-    if !write_string_choice(inout output, in union, in name) {
+    if !write_string_choice(inout output, in union, in name, in prefix) {
         return Option::None;
     }
     if include_encoder {
         write_size_bound(inout output, in name, union_bound);
-        if !write_string_choice_encoder(inout output, in union, in name) {
+        if !write_string_choice_encoder(inout output, in union, in name, in prefix) {
             return Option::None;
         }
     }
@@ -841,12 +965,13 @@ fn emit_string_one_of(
 fn write_string_choice_encoder(
     inout output: ChunkSeq[u8],
     in union: StringOneOf,
-    in name: Slice[u8]
+    in name: Slice[u8],
+    in prefix: Str
 ) -> bool {
     output.extend(in "\npub fn encode_".as_bytes());
     output.extend(in name);
     output.extend(in "(in choice: ".as_bytes());
-    choice_type(inout output, in name);
+    type_name(inout output, in name, in prefix);
     output.extend(
         in ", budget: JsonBudget, max_fields: u64, max_declaration_bytes: u64, max_output_bytes: u64) -> Option[ChunkSeq[u8]] {\n    let tag_name = \""
             .as_bytes()
@@ -858,7 +983,7 @@ fn write_string_choice_encoder(
         let mut quoted = ChunkSeq::new[u8]();
         quote_json(inout quoted, in union.tags[branch.tag.start..branch.tag.end]);
         output.extend(in "        ".as_bytes());
-        choice_type(inout output, in name);
+        type_name(inout output, in name, in prefix);
         output.extend(in "::Choice".as_bytes());
         numbered_case(inout output, in name, ordinal);
         output.extend(in "(value) => encode_".as_bytes());
@@ -878,7 +1003,11 @@ fn write_string_choice_encoder(
 }
 
 fn choice_type(inout output: ChunkSeq[u8], in name: Slice[u8]) {
-    output.extend(in "Choice".as_bytes());
+    type_name(inout output, in name, in CHOICE_TYPE_PREFIX);
+}
+
+fn type_name(inout output: ChunkSeq[u8], in name: Slice[u8], in prefix: Str) {
+    output.extend(in prefix.as_bytes());
     output.extend(in name);
 }
 
@@ -1164,6 +1293,65 @@ test {
                 8192
             )
                 != Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_protocol_discriminator_inference_requires_one_candidate() -> bool {
+        handle Fail[Error] in {
+            let first = json {
+                "type": "object",
+                "properties": {
+                    "variant": {
+                        "const": "left"
+                    },
+                    "active": {
+                        "type": "boolean"
+                    }
+                },
+                "required": ["variant"]
+            };
+            let second = json {
+                "type": "object",
+                "properties": {
+                    "variant": {
+                        "enum": ["right"]
+                    }
+                },
+                "required": ["variant"]
+            };
+            let ambiguous_first = json {
+                "type": "object",
+                "properties": {
+                    "variant": {
+                        "const": "left"
+                    },
+                    "alternate": {
+                        "const": "other"
+                    }
+                }
+            };
+            let unique = bytes(
+                in json {
+                    "oneOf": [first, second]
+                }
+            );
+            let multiple = bytes(
+                in json {
+                    "oneOf": [ambiguous_first, second]
+                }
+            );
+            let inferred = match infer_string_discriminator(in unique.as_slice(), budget(), 2) {
+                Option::Some(value) => value.as_slice().eq(in "variant".as_bytes()),
+                Option::None => false,
+            };
+            let ambiguous = match infer_string_discriminator(in multiple.as_slice(), budget(), 2) {
+                Option::Some(_) => false,
+                Option::None => true,
+            };
+            inferred && ambiguous
         } with {
             return result => result,
             raise(_error, _continuation) => false,

@@ -1,0 +1,350 @@
+use @vesper/serde::{Doc, Kind, doc_new};
+use @vesper/serde::index::{tok};
+use @vesper-codegen/schema-json::{
+    JsonBudget, SourceRange, decoded_string, lookup_checked, parsed, parser_limits, resolve_fragment
+};
+use @vesper-codegen/schema-json::schema_emit::{identifier};
+use @vesper-codegen/schema-json::schema_one_of::{
+    emit_protocol_discriminated_one_of, required_string_branch_tag
+};
+use self::operation::{OperationLimits};
+
+const ROOT: u64 = 0;
+const ONE_OF: Str = "oneOf";
+const TYPE: Str = "type";
+const OBJECT: Str = "object";
+const DISCRIMINATOR: Str = "discriminator";
+const PROPERTY_NAME: Str = "propertyName";
+const MAPPING: Str = "mapping";
+const REFERENCE: Str = "$ref";
+const SCHEMA_FRAGMENT: Str = "#/components/schemas/";
+const UNION_FIELDS: u64 = 2;
+const DISCRIMINATOR_FIELDS: u64 = 2;
+const REFERENCE_FIELDS: u64 = 1;
+const MIN_BRANCHES: u64 = 2;
+
+struct MappedUnion {
+    schema: ChunkSeq[u8],
+    property: ChunkSeq[u8]
+}
+
+fn member(
+    in doc: Doc,
+    in source: Slice[u8],
+    index: u64,
+    in key: Str,
+    budget: JsonBudget
+) -> Option[u64] {
+    let (checked, value) = lookup_checked(
+        in doc,
+        in source,
+        index,
+        in key.as_bytes(),
+        budget.max_work
+    );
+    if checked { value } else { Option::None }
+}
+
+fn member_count(in doc: Doc, index: u64, cap: u64) -> Option[u64] {
+    let object = tok(in doc.tokens, index);
+    if object.kind != Kind::Object {
+        return Option::None;
+    }
+    let mut key = wrapping_add(index, 1);
+    let mut count: u64 = 0;
+    while key < object.next {
+        if count == cap {
+            return Option::None;
+        }
+        key = tok(in doc.tokens, wrapping_add(key, 1)).next;
+        count = wrapping_add(count, 1);
+    }
+    Option::Some(count)
+}
+
+fn valid_union_root(in doc: Doc, in source: Slice[u8], budget: JsonBudget) -> bool {
+    let (checked, kind) = lookup_checked(
+        in doc,
+        in source,
+        ROOT,
+        in TYPE.as_bytes(),
+        budget.max_work
+    );
+    if !checked {
+        return false;
+    }
+    match kind {
+        Option::None => member_count(in doc, ROOT, UNION_FIELDS) == Option::Some(UNION_FIELDS),
+        Option::Some(value) => match decoded_string(in doc, in source, value) {
+            Option::Some(text) => {
+                let with_type = wrapping_add(UNION_FIELDS, 1);
+                text.as_slice().eq(in OBJECT.as_bytes())
+                    && member_count(in doc, ROOT, with_type) == Option::Some(with_type)
+            },
+            Option::None => false,
+        },
+    }
+}
+
+fn mapped_branch(
+    in input: Slice[u8],
+    in doc: Doc,
+    in source: Slice[u8],
+    branch: u64,
+    mapping: u64,
+    in property: Slice[u8],
+    budget: JsonBudget,
+    limits: OperationLimits
+) -> Option[SourceRange] {
+    if member_count(in doc, branch, REFERENCE_FIELDS) != Option::Some(REFERENCE_FIELDS) {
+        return Option::None;
+    }
+    let reference = member(in doc, in source, branch, in REFERENCE, budget)?;
+    let pointer = decoded_string(in doc, in source, reference)?;
+    if pointer.len() <= SCHEMA_FRAGMENT.len()
+        || !pointer[0..SCHEMA_FRAGMENT.len()].eq(in SCHEMA_FRAGMENT.as_bytes())
+    {
+        return Option::None;
+    }
+    let range = resolve_fragment(
+        in input,
+        in pointer.as_slice(),
+        budget,
+        limits.reference_bytes,
+        limits.pointer_steps
+    )?;
+    let tag = required_string_branch_tag(
+        in input[range.start..range.end],
+        in property,
+        budget,
+        limits.fields
+    )?;
+    let (checked, expected) = lookup_checked(
+        in doc,
+        in source,
+        mapping,
+        in tag.as_slice(),
+        budget.max_work
+    );
+    let value = match expected {
+        Option::Some(index) if checked => index,
+        _ => return Option::None,
+    };
+    let target = decoded_string(in doc, in source, value)?;
+    if !target.as_slice().eq(in pointer.as_slice()) {
+        return Option::None;
+    }
+    Option::Some(range)
+}
+
+fn append_bounded(inout output: ChunkSeq[u8], in bytes: Slice[u8], cap: u64) -> bool {
+    if bytes.len() > wrapping_sub(cap, output.len()) {
+        return false;
+    }
+    output.extend(in bytes);
+    true
+}
+
+// Expand a complete explicit mapping in oneOf order. Every referenced
+// schema must independently require the tag naming its own mapping edge.
+fn normalize(
+    in input: Slice[u8],
+    schema: SourceRange,
+    budget: JsonBudget,
+    max_branches: u64,
+    limits: OperationLimits
+) -> Option[MappedUnion] {
+    if schema.start > schema.end || schema.end > input.len() {
+        return Option::None;
+    }
+    let source = input[schema.start..schema.end];
+    let mut doc = doc_new();
+    if !parsed(inout doc, in source, parser_limits(budget)) {
+        return Option::None;
+    }
+    let discriminator = member(in doc, in source, ROOT, in DISCRIMINATOR, budget)?;
+    if !valid_union_root(in doc, in source, budget)
+        || member_count(in doc, discriminator, DISCRIMINATOR_FIELDS)
+            != Option::Some(DISCRIMINATOR_FIELDS)
+    {
+        return Option::None;
+    }
+    let property_name = member(in doc, in source, discriminator, in PROPERTY_NAME, budget)?;
+    let property = decoded_string(in doc, in source, property_name)?;
+    if !identifier(in property.as_slice()) {
+        return Option::None;
+    }
+    let mapping = member(in doc, in source, discriminator, in MAPPING, budget)?;
+    let count = member_count(in doc, mapping, max_branches)?;
+    if count < MIN_BRANCHES {
+        return Option::None;
+    }
+    let index = member(in doc, in source, ROOT, in ONE_OF, budget)?;
+    let array = tok(in doc.tokens, index);
+    if array.kind != Kind::Array {
+        return Option::None;
+    }
+    let cap = budget.max_input_bytes;
+    let mut output = ChunkSeq::new[u8]();
+    if !append_bounded(inout output, in "{\"oneOf\":[".as_bytes(), cap) {
+        return Option::None;
+    }
+    let mut branch = wrapping_add(index, 1);
+    let mut emitted: u64 = 0;
+    while branch < array.next {
+        if emitted == count {
+            return Option::None;
+        }
+        let range = mapped_branch(
+            in input,
+            in doc,
+            in source,
+            branch,
+            mapping,
+            in property.as_slice(),
+            budget,
+            limits
+        )?;
+        if (emitted != 0 && !append_bounded(inout output, in ",".as_bytes(), cap))
+            || !append_bounded(inout output, in input[range.start..range.end], cap)
+        {
+            return Option::None;
+        }
+        emitted = wrapping_add(emitted, 1);
+        branch = tok(in doc.tokens, branch).next;
+    }
+    if emitted != count || !append_bounded(inout output, in "]}".as_bytes(), cap) {
+        return Option::None;
+    }
+    Option::Some(MappedUnion { schema: output, property: property })
+}
+
+pub fn emit_mapped_one_of_codec(
+    in input: Slice[u8],
+    schema: SourceRange,
+    in name: Slice[u8],
+    budget: JsonBudget,
+    max_branches: u64,
+    limits: OperationLimits
+) -> Option[ChunkSeq[u8]] {
+    let union = normalize(in input, schema, budget, max_branches, limits)?;
+    emit_protocol_discriminated_one_of(
+        in union.schema.as_slice(),
+        SourceRange { start: 0, end: union.schema.len() },
+        in name,
+        in union.property.as_slice(),
+        budget,
+        max_branches,
+        limits.fields,
+        limits.output_bytes
+    )
+}
+
+test {
+    use @vesper/serde::Error;
+    use @vesper/serde::json::{JsonWrite, json};
+
+    fn test_wrong_reference_for_required_tag_is_rejected() -> bool {
+        handle Fail[Error] in {
+            let branch = json {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "const": "active"
+                    }
+                },
+                "required": ["kind"]
+            };
+            let reference = json {
+                "$ref": "#/components/schemas/Active"
+            };
+            let document = json {
+                "components": {
+                    "schemas": {
+                        "Active": branch
+                    }
+                },
+                "choice": {
+                    "branch": reference,
+                    "good": {
+                        "active": "#/components/schemas/Active"
+                    },
+                    "bad": {
+                        "active": "#/components/schemas/Other"
+                    }
+                }
+            };
+            let transfer = JsonBudget {
+                max_input_bytes: 1024,
+                max_depth: 16,
+                max_tokens: 100,
+                max_string_bytes: 128,
+                max_total_string_bytes: 768,
+                max_work: 8192,
+                max_index_bytes: 8192
+            };
+            let limits = OperationLimits {
+                paths: 1,
+                members: 2,
+                operations: 1,
+                parameters: 1,
+                responses: 1,
+                reference_bytes: 128,
+                pointer_steps: 8,
+                fields: 1,
+                output_bytes: 4096
+            };
+            let mut input = ChunkSeq::new[u8]();
+            document.write_json(inout input);
+            let range = match resolve_fragment(
+                in input.as_slice(),
+                in "#/choice".as_bytes(),
+                transfer,
+                limits.reference_bytes,
+                limits.pointer_steps
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let source = input[range.start..range.end];
+            let mut doc = doc_new();
+            if !parsed(inout doc, in source, parser_limits(transfer)) {
+                return false;
+            }
+            let indexes = (
+                member(in doc, in source, ROOT, in "branch", transfer),
+                member(in doc, in source, ROOT, in "good", transfer),
+                member(in doc, in source, ROOT, in "bad", transfer)
+            );
+            match indexes {
+                (Option::Some(branch), Option::Some(good), Option::Some(bad)) => {
+                    let resolved = mapped_branch(
+                        in input.as_slice(),
+                        in doc,
+                        in source,
+                        branch,
+                        good,
+                        in "kind".as_bytes(),
+                        transfer,
+                        limits
+                    );
+                    let invalid = mapped_branch(
+                        in input.as_slice(),
+                        in doc,
+                        in source,
+                        branch,
+                        bad,
+                        in "kind".as_bytes(),
+                        transfer,
+                        limits
+                    );
+                    resolved != Option::None && invalid == Option::None
+                },
+                _ => false,
+            }
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+}
