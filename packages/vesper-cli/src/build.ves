@@ -7,7 +7,10 @@
 // executable mode defines it. The link is the Rust CLI's,
 // `<linker> <object> -o <path> -lm` through @vesper-std/process, with the
 // object at `<path>` with the extension `vesper.o`, removed once the link
-// succeeds.
+// succeeds. A Windows target links as `src/native_windows.rs` does
+// (`link_windows`): the MSVC-style arguments of @vesper/driver's
+// `windows_link_args_nul` to `--linker`, else `lld-link` on `PATH`, else
+// `link.exe`.
 //
 // `build --lib` is @vesper/port-builder's three steps (`build_lib`
 // below): the interface and binding from @vesper/export-build, then the
@@ -15,14 +18,16 @@
 // writes them, with its summary line.
 //
 // Everything else `build` takes says it is not here yet: a single
-// source file, `--target bpf` and `wasm32-wasip2`, Windows targets,
+// source file, `--target bpf` and `wasm32-wasip2`, Windows targets with
+// `.vsys` libraries,
 // `--no-opt` and the split optimizer flags, `--target-features`, the
 // verifier flags, `--tee`, `--codegen` and `--link-search`.
 use @vesper/driver::{
-    Args, Options, cmd_build, eq, exclusive, has, item_count, lib_default_name, lib_has_instances,
-    lib_job_checks, lib_mode, parse, parsed_help, parsed_ok, slot_entry, slot_input, slot_interface,
-    slot_lib_name, slot_linker, slot_output, slot_rust_binding, slot_rust_types, slot_target,
-    slot_target_features, value_end, value_start, with_extension
+    Args, Options, cmd_build, eq, exclusive, format_windows_linker_failed, has, item_count,
+    lib_default_name, lib_has_instances, lib_job_checks, lib_mode, parse, parsed_help, parsed_ok,
+    slot_entry, slot_input, slot_interface, slot_lib_name, slot_linker, slot_output,
+    slot_rust_binding, slot_rust_types, slot_target, slot_target_features, value_end, value_start,
+    windows_link_args_nul, windows_lld_link_candidates_nul, windows_linker_flavor, with_extension
 };
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/codegen-export::iface::{
@@ -38,13 +43,13 @@ use @vesper/driver::triple::is_windows;
 use @vesper/exe-builder::object::{
     LINK_SUFFIX, OBJECT_BUILT, STEP_IO, beside, object_from_request, park_request, parked_text
 };
-use @vesper-std/env::os_name;
+use @vesper-std/env::{os_name, var_bytes};
 use @vesper-std/fs::{
     IoError, arch_name, error_text, is_file_path, read_path, remove_file, write_stderr, write_stdout
 };
 use @vesper-std/process::{
     ProcCommand, arg_bytes, capture, command_path, release, spawn, stderr as child_stderr,
-    stderr_stream, stdio, stdout_stream, success, wait
+    stderr_stream, stdio, stdout as child_stdout, stdout_stream, success, wait
 };
 use self::schema_build::{has_schema_steps, park_schema_request};
 
@@ -119,6 +124,14 @@ const ENTRY_REQUIRED: Str = "build currently requires entry 'main'";
 const LINKER_NOT_INVOKED: Str = "could not invoke native linker '";
 const LINKER_NOT_INVOKED_END: Str = "': ";
 const LINKER_FAILED: Str = "native linker failed";
+// The Windows link's names: the compiler driver `--linker` defaults to
+// (not an explicit Windows linker), the fallback linker, the `PATH`
+// variable.
+const DEFAULT_C_DRIVER: Str = "cc";
+const MSVC_LINKER: Str = "link.exe";
+const PATH_VARIABLE: Str = "PATH";
+// The byte that separates the arguments of `windows_link_args_nul`.
+const NUL: u8 = 0;
 const INPUT_SEP: Str = ": ";
 const BUILT: Str = "built ";
 
@@ -156,7 +169,7 @@ const NOT_YET_NO_OPT: Str = "--no-opt";
 const NOT_YET_FEATURES: Str = "--target-features";
 const NOT_YET_LINK_SEARCH: Str = "--link-search";
 const NOT_YET_TARGET: Str = "--target ";
-const NOT_YET_WINDOWS: Str = "for Windows targets";
+const NOT_YET_WINDOWS_VSYS: Str = "for Windows targets with .vsys libraries or objects";
 const NOT_YET_COMMAND: Str = "of another command";
 const NOT_YET_FILE: Str = "of a single source file";
 const NOT_YET_HOST: Str = "for this host";
@@ -534,6 +547,108 @@ fn link(
     }
 }
 
+// Whether the link plan names a `lib` or an `obj` line (a program with
+// `.vsys` operations), which needs the std host libraries.
+fn plan_has_libraries(in plan: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    loop {
+        if at >= plan.len() {
+            return false;
+        }
+        let end = line_end(in plan, at);
+        let line = plan[at..end];
+        at = wrapping_add(end, 1);
+        if starts_with(in line, in PLAN_LIB) || starts_with(in line, in PLAN_OBJECT) {
+            return true;
+        }
+    }
+}
+
+// The linker a Windows link runs: `linker` when it is not the default
+// `cc`, else the first `lld-link` on `PATH`, else `link.exe` (the Rust
+// CLI's search goes on into the Visual Studio installation).
+fn windows_linker(
+    in linker: Slice[u8],
+    windows_host: bool
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !eq(in linker, in DEFAULT_C_DRIVER) {
+        r#out.extend(in linker);
+        return r#out;
+    }
+    let path_env = match var_bytes(in PATH_VARIABLE) {
+        Option::Some(v) => v,
+        Option::None => ChunkSeq::new[u8](),
+    };
+    let candidates = windows_lld_link_candidates_nul(in path_env.as_slice(), windows_host);
+    let all = candidates.as_slice();
+    let mut start: u64 = 0;
+    for i in 0..wrapping_add(all.len(), 1) {
+        if i == all.len() || byte_of(in all, i) == NUL {
+            let candidate = all[start..i];
+            start = wrapping_add(i, 1);
+            if candidate.len() != 0 && is_file_path(in candidate) {
+                r#out.extend(in candidate);
+                return r#out;
+            }
+        }
+    }
+    r#out.extend(in MSVC_LINKER.as_bytes());
+    r#out
+}
+
+// `native_windows::link` for the one object: the MSVC-style link of
+// `object` into `path`. 0, or the failed command's status once its error
+// is printed.
+fn link_windows(
+    in linker: Slice[u8],
+    in object: Slice[u8],
+    in path: Slice[u8],
+    windows_host: bool
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let program = windows_linker(in linker, windows_host);
+    let flavor = windows_linker_flavor(in program.as_slice());
+    let arguments = windows_link_args_nul(flavor, in path, in object);
+    let all = arguments.as_slice();
+    let mut command: ProcCommand = command_path(in program.as_slice());
+    let mut start: u64 = 0;
+    for i in 0..wrapping_add(all.len(), 1) {
+        if i == all.len() || byte_of(in all, i) == NUL {
+            arg_bytes(inout command, in all[start..i]);
+            start = wrapping_add(i, 1);
+        }
+    }
+    stdio(inout command, stdout_stream(), capture());
+    stdio(inout command, stderr_stream(), capture());
+    let mut child = match spawn(sink command) {
+        Result::Ok(child) => child,
+        Result::Err(e) => return not_invoked(in program.as_slice(), e),
+    };
+    let waited = wait(inout child);
+    let out_text = child_stdout(in child);
+    let err_text = child_stderr(in child);
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in out_text.as_slice());
+    text.extend(in err_text.as_slice());
+    release(sink child);
+    match waited {
+        Result::Ok(status) => {
+            if success(status) {
+                EXIT_OK
+            } else {
+                let message = format_windows_linker_failed(
+                    in program.as_slice(),
+                    status.exited,
+                    status.code,
+                    in text.as_slice()
+                );
+                error(in message.as_slice())
+            }
+        },
+        Result::Err(e) => not_invoked(in program.as_slice(), e),
+    }
+}
+
 // Remove each of `paths`, quietly (the package objects compiled for a link).
 fn remove_all(in paths: ChunkSeq[ChunkSeq[u8]]) eff [Ffi[StdFs]] {
     for i in 0..paths.len() {
@@ -575,9 +690,6 @@ fn declined(in o: Options) -> ChunkSeq[u8] {
             let mut what = str_bytes(in NOT_YET_TARGET);
             what.extend(in target.as_slice());
             return what;
-        }
-        if is_windows(in target.as_slice()) {
-            return str_bytes(in NOT_YET_WINDOWS);
         }
     }
     ChunkSeq::new[u8]()
@@ -626,15 +738,14 @@ pub fn run_build(
     if triple.len() == 0 {
         return not_yet_str(in NOT_YET_HOST);
     }
-    if is_windows(in triple.as_slice()) {
-        return not_yet_str(in NOT_YET_WINDOWS);
-    }
     let path = if has(in o, slot_output()) {
         value(in o, slot_output())
     } else {
         str_bytes(in DEFAULT_OUTPUT)
     };
-    let object = with_extension(in path.as_slice(), in OBJECT_EXTENSION, false);
+    let host = os_name();
+    let windows_host = eq(in host.as_bytes(), in OS_WINDOWS);
+    let object = with_extension(in path.as_slice(), in OBJECT_EXTENSION, windows_host);
     let linker = value(in o, slot_linker());
     let reason = if has_schema_steps(in input.as_slice()) {
         park_schema_request(in input.as_slice(), in triple.as_slice(), in object.as_slice())
@@ -668,13 +779,23 @@ pub fn run_build(
     let plan_path = beside(in object.as_slice(), in LINK_SUFFIX);
     let os = target_os(in triple.as_slice());
     let macos = eq(in os.as_slice(), in OS_MACOS_NAME);
-    let linked = link(
-        in linker.as_slice(),
-        in object.as_slice(),
-        in path.as_slice(),
-        in plan.as_slice(),
-        macos
-    );
+    let windows_target = is_windows(in triple.as_slice());
+    if windows_target && plan_has_libraries(in plan.as_slice()) {
+        remove_quietly(in object.as_slice());
+        remove_quietly(in plan_path.as_slice());
+        return not_yet_str(in NOT_YET_WINDOWS_VSYS);
+    }
+    let linked = if windows_target {
+        link_windows(in linker.as_slice(), in object.as_slice(), in path.as_slice(), windows_host)
+    } else {
+        link(
+            in linker.as_slice(),
+            in object.as_slice(),
+            in path.as_slice(),
+            in plan.as_slice(),
+            macos
+        )
+    };
     remove_quietly(in plan_path.as_slice());
     if linked != EXIT_OK {
         return linked;
