@@ -10,8 +10,8 @@ use @vesper/check-data::util::{add, inc, push_decimal, w};
 use self::enc::{ABI_MEMORY, HEAP_MEMORY, Code, ValTy, code_for, code_new, function_bytes, vt};
 use self::err::{
     WErr, E_GENERIC_ENTRY, E_INOUT_ENTRY, E_PLUGIN_ENTRY_SIGNATURE, E_PLUGIN_HOST_CAPABILITY,
-    E_EMPTY_EXPORT_STRUCT, E_NO_WIT_TYPE, E_NARROW_EXPORT_INTEGER, E_FLOAT32_EXPORT, E_UNIT_EXPORT,
-    E_NEVER_EXPORT, U_FLOAT32, U_INTEGER_WIDTH, werr, werr_syms
+    E_EMPTY_EXPORT_STRUCT, E_NO_WIT_TYPE, E_FLOAT32_EXPORT, E_UNIT_EXPORT, E_NEVER_EXPORT,
+    U_FLOAT32, werr, werr_syms
 };
 use self::handlers::{abort_pending};
 use self::lower::{L, body_each, get32};
@@ -52,6 +52,8 @@ const VT_I32: u8 = 127;
 const VT_I64: u8 = 126;
 const VT_F64: u8 = 124;
 const SLOT_BYTES: i64 = 8;
+const CABI_I16_BYTES: u64 = 2;
+const ALIGN_I16: u64 = 1;
 const ALIGN_I64: u64 = 3;
 
 const OP_UNREACHABLE: u8 = 0;
@@ -63,7 +65,9 @@ const OP_SELECT: u8 = 27;
 const OP_I32_LOAD: u8 = 40;
 const OP_I64_LOAD: u8 = 41;
 const OP_F64_LOAD: u8 = 43;
+const OP_I32_LOAD8_S: u8 = 44;
 const OP_I32_LOAD8_U: u8 = 45;
+const OP_I32_LOAD16_S: u8 = 46;
 const OP_I32_LOAD16_U: u8 = 47;
 const OP_I64_STORE: u8 = 55;
 const OP_I64_STORE8: u8 = 60;
@@ -80,7 +84,11 @@ const OP_I32_WRAP_I64: u8 = 167;
 const OP_I64_EXTEND_I32_U: u8 = 173;
 const OP_I64_REINTERPRET_F64: u8 = 189;
 const OP_F64_REINTERPRET_I64: u8 = 191;
+const OP_I64_EXTEND8_S: u8 = 194;
+const OP_I64_EXTEND16_S: u8 = 195;
+const OP_I64_EXTEND32_S: u8 = 196;
 
+const LOW16: i64 = 65535;
 const LOW32: i64 = 4294967295;
 
 fn export_err(site: u64) -> WErr {
@@ -289,10 +297,18 @@ impl Wit {
             let scalar = shape.scalar;
             if scalar == SC_I64 {
                 text(inout r#out, in "s64".as_bytes());
+            } else if scalar == SC_I32 {
+                text(inout r#out, in "s32".as_bytes());
+            } else if scalar == SC_I16 {
+                text(inout r#out, in "s16".as_bytes());
+            } else if scalar == SC_I8 {
+                text(inout r#out, in "s8".as_bytes());
             } else if scalar == SC_U64 {
                 text(inout r#out, in "u64".as_bytes());
             } else if scalar == SC_U32 {
                 text(inout r#out, in "u32".as_bytes());
+            } else if scalar == SC_U16 {
+                text(inout r#out, in "u16".as_bytes());
             } else if scalar == SC_U8 {
                 text(inout r#out, in "u8".as_bytes());
             } else if scalar == SC_BOOL {
@@ -311,15 +327,6 @@ impl Wit {
                 Fail::raise(export_err(site));
             } else if scalar == SC_F32 {
                 Fail::raise(werr(K_UNSUPPORTED, U_FLOAT32, E_FLOAT32_EXPORT));
-            } else if scalar == SC_U16 || scalar == SC_I8 || scalar == SC_I16 || scalar == SC_I32 {
-                let name = lowerer.ctx.types.name(resolved);
-                Fail::raise(werr_syms(
-                    K_UNSUPPORTED,
-                    U_INTEGER_WIDTH,
-                    E_NARROW_EXPORT_INTEGER,
-                    0,
-                    name
-                ));
             } else {
                 Fail::raise(export_err(2));
             }
@@ -542,10 +549,13 @@ fn size_align(inout lowerer: L, ty: u32) -> (u64, u64) eff [Fail[WErr]] {
     let shape = lowerer.ctx.shape(ty);
     if shape.kind == SH_SCALAR {
         let scalar = shape.scalar;
-        if scalar == SC_BOOL || scalar == SC_U8 {
+        if scalar == SC_BOOL || scalar == SC_U8 || scalar == SC_I8 {
             return (1, 1);
         }
-        if scalar == SC_U32 {
+        if scalar == SC_U16 || scalar == SC_I16 {
+            return (CABI_I16_BYTES, CABI_I16_BYTES);
+        }
+        if scalar == SC_U32 || scalar == SC_I32 {
             return (4, 4);
         }
         if scalar == SC_I64 || scalar == SC_U64 || scalar == SC_F64 {
@@ -655,9 +665,11 @@ fn store(
         code.get(base);
         code.get(value);
         let scalar = shape.scalar;
-        if scalar == SC_BOOL || scalar == SC_U8 {
+        if scalar == SC_BOOL || scalar == SC_U8 || scalar == SC_I8 {
             code.mem(OP_I64_STORE8, 0, offset);
-        } else if scalar == SC_U32 {
+        } else if scalar == SC_U16 || scalar == SC_I16 {
+            code.mem(OP_I64_STORE16, ALIGN_I16, offset);
+        } else if scalar == SC_U32 || scalar == SC_I32 {
             code.mem(OP_I64_STORE32, 2, offset);
         } else {
             code.mem(OP_I64_STORE, 3, offset);
@@ -753,7 +765,16 @@ fn single_leaf(inout lowerer: L, ty: u32) -> (u8, u64, u8) eff [Fail[WErr]] {
         if scalar == SC_BOOL || scalar == SC_U8 {
             return (OP_I32_LOAD8_U, 0, VT_I32);
         }
-        if scalar == SC_U32 {
+        if scalar == SC_I8 {
+            return (OP_I32_LOAD8_S, 0, VT_I32);
+        }
+        if scalar == SC_I16 {
+            return (OP_I32_LOAD16_S, ALIGN_I16, VT_I32);
+        }
+        if scalar == SC_U16 {
+            return (OP_I32_LOAD16_U, ALIGN_I16, VT_I32);
+        }
+        if scalar == SC_U32 || scalar == SC_I32 {
             return (OP_I32_LOAD, 2, VT_I32);
         }
         if scalar == SC_F64 {
@@ -787,7 +808,14 @@ fn core_scalar(scalar: u8) -> u8 {
     if scalar == SC_I64 || scalar == SC_U64 {
         return VT_I64;
     }
-    if scalar == SC_U32 || scalar == SC_U8 || scalar == SC_BOOL {
+    if scalar == SC_U32
+        || scalar == SC_U16
+        || scalar == SC_U8
+        || scalar == SC_I32
+        || scalar == SC_I16
+        || scalar == SC_I8
+        || scalar == SC_BOOL
+    {
         return VT_I32;
     }
     if scalar == SC_F64 {
@@ -932,10 +960,22 @@ fn lift(
     if shape.kind == SH_SCALAR {
         let value = next_flat(in flat, inout cursor);
         let scalar = shape.scalar;
-        if scalar == SC_U32 || scalar == SC_U8 || scalar == SC_BOOL {
-            // A joined variant slot carries the i32 in its low bits.
+        // A joined variant slot carries the scalar in its low bits. Lift a
+        // signed value to the uniform word using its declared width.
+        if scalar == SC_I8 || scalar == SC_I16 || scalar == SC_I32 {
+            let extend = if scalar == SC_I8 {
+                OP_I64_EXTEND8_S
+            } else if scalar == SC_I16 {
+                OP_I64_EXTEND16_S
+            } else {
+                OP_I64_EXTEND32_S
+            };
             code.get(value);
-            code.i64_const(LOW32);
+            code.op(extend);
+            code.set(value);
+        } else if scalar == SC_U16 || scalar == SC_U32 || scalar == SC_U8 || scalar == SC_BOOL {
+            code.get(value);
+            code.i64_const(if scalar == SC_U16 { LOW16 } else { LOW32 });
             code.op(OP_I64_AND);
             code.set(value);
         }

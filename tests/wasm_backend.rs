@@ -55,9 +55,13 @@ fn engine(stack_switching: bool) -> Engine {
 fn render(world: &World, ty: &Type, v: &Val) -> String {
     let ty = vesper::numeric::default_type(ty);
     match (v, &ty) {
+        (Val::S8(x), _) => x.to_string(),
+        (Val::S16(x), _) => x.to_string(),
+        (Val::S32(x), _) => x.to_string(),
         (Val::S64(x), _) => x.to_string(),
         (Val::U64(x), _) => x.to_string(),
         (Val::U32(x), _) => x.to_string(),
+        (Val::U16(x), _) => x.to_string(),
         (Val::U8(x), _) => x.to_string(),
         (Val::Bool(x), _) => x.to_string(),
         (Val::Float64(x), _) => x.to_string(),
@@ -1347,6 +1351,27 @@ fn aggregate_entry_parameters() {
     );
 }
 
+#[test]
+fn generator_narrow_scalar_exports() {
+    for (ty, value, parameter) in [
+        ("i8", "-128", Val::S8(i8::MIN)),
+        ("i16", "-32768", Val::S16(i16::MIN)),
+        ("i32", "-2147483648", Val::S32(i32::MIN)),
+        ("u16", "65535", Val::U16(u16::MAX)),
+    ] {
+        let source = format!(
+            "gen fn items(value: {ty}) -> {ty} {{ yield 0; yield value; }}
+             pub fn roundtrip(value: {ty}) -> {ty} {{
+                 let mut cursor = items(value);
+                 cursor.next();
+                 let item = cursor.next().unwrap_or(0);
+                 if item < 0 {{ item }} else {{ wrapping_add(item, 1) }}
+             }}"
+        );
+        entry_differential(&source, "roundtrip", &[(value, vec![parameter])]);
+    }
+}
+
 // ---- rejections --------------------------------------------------------------
 
 #[test]
@@ -1356,12 +1381,7 @@ fn unsupported_constructs_are_typed_errors() {
         "linear effect Ask { fn ask() -> i64; } fn main() -> i64 { handle Ask in { Ask::ask() } with { return x => x, ask(k) => { let f = || k(1); f() }, } }",
         Unsupported::FirstClassContinuation,
     );
-    for ty in ["i8", "i16", "i32", "u16"] {
-        unsupported(
-            &format!("fn main() -> {ty} {{ 1 }}"),
-            Unsupported::IntegerWidth,
-        );
-    }
+    unsupported("fn main() -> i128 { 1 }", Unsupported::IntegerWidth);
 }
 
 #[test]

@@ -1,8 +1,8 @@
 //! The component boundary: a WIT world for the entry, canonical-ABI export
 //! wrappers in the core module, and `wit-component` encoding.
 //!
-//! Entry parameters are scalars. Results may be scalars, tuples, structs
-//! (WIT `record`) and enums (WIT `variant`, one per instantiation, such as
+//! Entry parameters and results support scalars, tuples, structs (WIT
+//! `record`) and enums (WIT `variant`, one per instantiation, such as
 //! `option-u8`); recursive and generic-opaque types are rejected.
 use super::{
     Unsupported, WasmError, WasmWorld,
@@ -29,6 +29,8 @@ const MAX_U16_CASES: usize = 65536;
 const CABI_STRING_LEN_OFFSET: u64 = 4;
 /// Mask of the low 32 bits of an `i64`.
 const LOW_32_BITS: i64 = 0xffff_ffff;
+/// The canonical width and alignment of a 16-bit integer.
+const CABI_I16_BYTES: u64 = 2;
 /// [`layout::STR_HEADER_BYTES`] as an `i32.const` operand.
 const STR_HEADER_BYTES_I32: i32 = layout::STR_HEADER_BYTES as i32;
 
@@ -124,18 +126,15 @@ impl Wit {
         let out = match layout::shape(world, &ty)? {
             Shape::Scalar(s) => match s {
                 Scalar::I64 => "s64".into(),
+                Scalar::I32 => "s32".into(),
+                Scalar::I16 => "s16".into(),
+                Scalar::I8 => "s8".into(),
                 Scalar::U64 => "u64".into(),
                 Scalar::U32 => "u32".into(),
+                Scalar::U16 => "u16".into(),
                 Scalar::U8 => "u8".into(),
                 Scalar::Bool => "bool".into(),
                 Scalar::F64 => "f64".into(),
-                Scalar::I32 | Scalar::I16 | Scalar::I8 | Scalar::U16 => {
-                    return Err(WasmError::unsupported(
-                        Unsupported::IntegerWidth,
-                        "",
-                        format!("integer kind {ty}"),
-                    ));
-                }
                 Scalar::Unit | Scalar::Never => {
                     return Err(export_err(format!("{ty} inside an exported aggregate")));
                 }
@@ -220,8 +219,9 @@ fn align_to(x: u64, a: u64) -> u64 {
 /// Canonical ABI (size, alignment) of the WIT image of `ty`.
 fn size_align(world: &crate::check::World, ty: &Type) -> Result<(u64, u64), WasmError> {
     Ok(match layout::shape(world, ty)? {
-        Shape::Scalar(Scalar::Bool | Scalar::U8) => (1, 1),
-        Shape::Scalar(Scalar::U32) => (4, 4),
+        Shape::Scalar(Scalar::Bool | Scalar::U8 | Scalar::I8) => (1, 1),
+        Shape::Scalar(Scalar::U16 | Scalar::I16) => (CABI_I16_BYTES, CABI_I16_BYTES),
+        Shape::Scalar(Scalar::U32 | Scalar::I32) => (4, 4),
         Shape::Scalar(Scalar::I64 | Scalar::U64 | Scalar::F64) => (8, 8),
         Shape::Str => (8, 4),
         Shape::Tuple(ts) => record(world, &ts)?.0,
@@ -339,8 +339,9 @@ fn store(
         Shape::Scalar(s) => {
             code.extend([I::LocalGet(base), I::LocalGet(v)]);
             code.push(match s {
-                Scalar::Bool | Scalar::U8 => I::I64Store8(m(offset, 0)),
-                Scalar::U32 => I::I64Store32(m(offset, layout::ALIGN_4_LOG2)),
+                Scalar::Bool | Scalar::U8 | Scalar::I8 => I::I64Store8(m(offset, 0)),
+                Scalar::U16 | Scalar::I16 => I::I64Store16(m(offset, layout::ALIGN_2_LOG2)),
+                Scalar::U32 | Scalar::I32 => I::I64Store32(m(offset, layout::ALIGN_4_LOG2)),
                 _ => I::I64Store(m(offset, layout::ALIGN_8_LOG2)),
             });
         }
@@ -426,7 +427,12 @@ fn store(
 fn single_leaf(world: &crate::check::World, ty: &Type) -> Result<(I<'static>, ValType), WasmError> {
     Ok(match layout::shape(world, ty)? {
         Shape::Scalar(Scalar::Bool | Scalar::U8) => (I::I32Load8U(m(0, 0)), ValType::I32),
-        Shape::Scalar(Scalar::U32) => (I::I32Load(m(0, layout::ALIGN_4_LOG2)), ValType::I32),
+        Shape::Scalar(Scalar::I8) => (I::I32Load8S(m(0, 0)), ValType::I32),
+        Shape::Scalar(Scalar::I16) => (I::I32Load16S(m(0, layout::ALIGN_2_LOG2)), ValType::I32),
+        Shape::Scalar(Scalar::U16) => (I::I32Load16U(m(0, layout::ALIGN_2_LOG2)), ValType::I32),
+        Shape::Scalar(Scalar::U32 | Scalar::I32) => {
+            (I::I32Load(m(0, layout::ALIGN_4_LOG2)), ValType::I32)
+        }
         Shape::Scalar(Scalar::F64) => (I::F64Load(m(0, layout::ALIGN_8_LOG2)), ValType::F64),
         Shape::Scalar(_) => (I::I64Load(m(0, layout::ALIGN_8_LOG2)), ValType::I64),
         Shape::Tuple(ts) if ts.len() == 1 => single_leaf(world, &ts[0])?,
@@ -443,9 +449,15 @@ fn single_leaf(world: &crate::check::World, ty: &Type) -> Result<(I<'static>, Va
 fn core_scalar(s: Scalar) -> Option<ValType> {
     match s {
         Scalar::I64 | Scalar::U64 => Some(ValType::I64),
-        Scalar::U32 | Scalar::U8 | Scalar::Bool => Some(ValType::I32),
+        Scalar::U32
+        | Scalar::U16
+        | Scalar::U8
+        | Scalar::I32
+        | Scalar::I16
+        | Scalar::I8
+        | Scalar::Bool => Some(ValType::I32),
         Scalar::F64 => Some(ValType::F64),
-        Scalar::I32 | Scalar::I16 | Scalar::I8 | Scalar::U16 | Scalar::Unit | Scalar::Never => None,
+        Scalar::Unit | Scalar::Never => None,
     }
 }
 
@@ -548,14 +560,26 @@ fn lift(
     Ok(match layout::shape(world, ty)? {
         Shape::Scalar(s) => {
             let x = next(cursor)?;
-            if matches!(s, Scalar::U32 | Scalar::U8 | Scalar::Bool) {
-                // A joined variant slot carries the i32 in its low bits.
-                code.extend([
-                    I::LocalGet(x),
-                    I::I64Const(LOW_32_BITS),
-                    I::I64And,
-                    I::LocalSet(x),
-                ]);
+            // A joined variant slot carries the scalar in its low bits.
+            // Lift a signed value to the uniform word using its declared width.
+            match s {
+                Scalar::I8 | Scalar::I16 | Scalar::I32 => {
+                    let extend = match s {
+                        Scalar::I8 => I::I64Extend8S,
+                        Scalar::I16 => I::I64Extend16S,
+                        _ => I::I64Extend32S,
+                    };
+                    code.extend([I::LocalGet(x), extend, I::LocalSet(x)]);
+                }
+                Scalar::U16 | Scalar::U32 | Scalar::U8 | Scalar::Bool => {
+                    let mask = if s == Scalar::U16 {
+                        i64::from(u16::MAX)
+                    } else {
+                        LOW_32_BITS
+                    };
+                    code.extend([I::LocalGet(x), I::I64Const(mask), I::I64And, I::LocalSet(x)]);
+                }
+                _ => {}
             }
             x
         }

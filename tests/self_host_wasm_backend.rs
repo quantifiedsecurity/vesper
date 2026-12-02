@@ -17,6 +17,7 @@ use vesper::ir::{Op, Program};
 use vesper::seq::SeqOp;
 use vesper::wasm_backend::{self, EffectLowering, WasmArtifact, WasmError, WasmOptions};
 use wasm_words::*;
+use wasmtime::component::Val;
 
 /// One program the backend is asked to compile.
 pub struct WasmCase {
@@ -360,7 +361,11 @@ fn engine(stack_switching: bool) -> wasmtime::Engine {
 
 /// Run a nullary command `main` under Wasmtime; its result, or the trap.
 pub fn run_main(component: &[u8], stack_switching: bool) -> String {
-    use wasmtime::component::{Component, Linker, Val};
+    call_main(component, stack_switching, &[])
+}
+
+fn call_main(component: &[u8], stack_switching: bool, args: &[Val]) -> String {
+    use wasmtime::component::{Component, Linker};
     let engine = engine(stack_switching);
     let component = match Component::new(&engine, component) {
         Ok(c) => c,
@@ -387,7 +392,7 @@ pub fn run_main(component: &[u8], stack_switching: bool) -> String {
         .expect("main export");
     let func = instance.get_func(&mut store, main).expect("main func");
     let mut results = vec![Val::Bool(false); func.ty(&store).results().len()];
-    match func.call(&mut store, &[], &mut results) {
+    match func.call(&mut store, args, &mut results) {
         Ok(()) => format!("{results:?}"),
         Err(_) => "trap".into(),
     }
@@ -1368,6 +1373,112 @@ fn assert_generator_backend_parity(source: &str, expected: &str) {
         let vesper_result = run_main(&vesper.component, vesper.stack_switching);
         assert!(same_run(&rust_result, expected), "Rust Wasm: {rust_result}");
         assert_eq!(vesper_result, rust_result, "{options:?}");
+    }
+}
+
+#[test]
+fn generator_narrow_component_arguments_and_results_match_both_backends() {
+    let source = r#"
+copy struct Parcel { byte: i8, short: i16, word: i32, upper: u16 }
+copy enum Input { Compact(Parcel), Shifted(i64, i8, i16, i32), Wide(i64, i64, i64, i64) }
+copy struct Leaf { value: i16 }
+gen fn parcels(sink input: Input) -> Input {
+    yield Input::Wide(0, 0, 0, 0);
+    yield input;
+}
+pub fn inspect(input: Input) -> (i64, Input) {
+    let mut cursor = parcels(sink input);
+    cursor.next();
+    let value = cursor.next().unwrap_or(Input::Wide(0, 0, 0, 0));
+    let total = match value {
+        Input::Compact(p) => wrapping_add(wrapping_add(widen_i64(p.byte), widen_i64(p.short)),
+            wrapping_add(widen_i64(p.word), widen_i64(p.upper))),
+        Input::Shifted(base, byte, short, word) => wrapping_add(wrapping_add(base, widen_i64(byte)),
+            wrapping_add(widen_i64(short), widen_i64(word))),
+        Input::Wide(_, _, _, _) => 0,
+    };
+    (total, value)
+}
+gen fn shorts(value: i16) -> i16 { yield 0; yield value; }
+pub fn leaf(value: i16) -> Leaf {
+    let mut cursor = shorts(value);
+    cursor.next();
+    Leaf { value: cursor.next().unwrap_or(0) }
+}
+fn verify() -> bool {
+    let compact = Input::Compact(Parcel { byte: -128, short: -32768, word: -2147483648, upper: 65535 });
+    let shifted = Input::Shifted(17, -7, -130, -65537);
+    inspect(compact) == (-2147451009, compact) && inspect(shifted) == (-65657, shifted)
+        && leaf(-32768) == Leaf { value: -32768 }
+}
+"#;
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let evaluator = vesper::runtime::Runtime::new(&checked.world)
+        .run("verify", vec![])
+        .expect("evaluator");
+    assert_eq!(evaluator.to_string(), "true");
+    let compact = Val::Variant(
+        "compact".into(),
+        Some(Box::new(Val::Record(vec![
+            ("byte".into(), Val::S8(i8::MIN)),
+            ("short".into(), Val::S16(i16::MIN)),
+            ("word".into(), Val::S32(i32::MIN)),
+            ("upper".into(), Val::U16(u16::MAX)),
+        ]))),
+    );
+    let shifted = Val::Variant(
+        "shifted".into(),
+        Some(Box::new(Val::Tuple(vec![
+            Val::S64(17),
+            Val::S8(-7),
+            Val::S16(-130),
+            Val::S32(-65537),
+        ]))),
+    );
+    let port = package().entry("wasm_backend_compile", true);
+    for (entry, cases) in [
+        (
+            "inspect",
+            vec![
+                (
+                    compact.clone(),
+                    Val::Tuple(vec![Val::S64(-2147451009), compact]),
+                ),
+                (shifted.clone(), Val::Tuple(vec![Val::S64(-65657), shifted])),
+            ],
+        ),
+        (
+            "leaf",
+            vec![(
+                Val::S16(i16::MIN),
+                Val::Record(vec![("value".into(), Val::S16(i16::MIN))]),
+            )],
+        ),
+    ] {
+        for options in configs() {
+            let rust = wasm_backend::compile(&checked.world, entry, &options).expect("Rust Wasm");
+            let vesper = compile_with(&checked.world, entry, &options, |input| port.words(input))
+                .expect("Vesper Wasm");
+            assert_eq!(rust.wit, vesper.wit);
+            assert!(
+                rust.core == vesper.core,
+                "{entry}: core modules differ for {options:?}"
+            );
+            for (param, expected) in &cases {
+                let args = std::slice::from_ref(param);
+                let rust_result = call_main(&rust.component, rust.stack_switching, args);
+                let vesper_result = call_main(&vesper.component, vesper.stack_switching, args);
+                assert_eq!(
+                    rust_result,
+                    format!("{:?}", [expected]),
+                    "{entry}: {options:?}"
+                );
+                assert_eq!(vesper_result, rust_result, "{entry}: {options:?}");
+            }
+        }
     }
 }
 
