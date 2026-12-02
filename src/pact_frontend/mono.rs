@@ -89,6 +89,17 @@ impl SpanMap {
         }
     }
 
+    /// Moves the allocator past every span of `module`. The desugarings that
+    /// run between elaboration and instantiation (`for`, `?`, struct updates)
+    /// draw fresh spans from the same point the allocator started at, so
+    /// without this a clone's range overlaps theirs and the world's span-keyed
+    /// types answer for the wrong expression.
+    pub(super) fn advance_past(&self, module: &mut Module) {
+        let end = extent(module).end + 1;
+        let mut next = self.next.borrow_mut();
+        *next = (*next).max(end);
+    }
+
     /// Moves `x` into a fresh range; `base` is where its spans came from
     /// (`None`: builtin source).
     fn relocate_value<T: VisitSpans>(&self, mut out: T, builtin: bool) -> T {
@@ -826,6 +837,7 @@ impl Elaborator {
         mut module: Module,
         world: &World,
     ) -> Result<Module, Vec<Diagnostic>> {
+        self.spans.advance_past(&mut module);
         let funcs = collect_mono_funcs(&module);
         if self.fe.bounds.is_empty() && self.fe.type_bounds.is_empty() && self.dyn_boxed.is_empty()
         {
