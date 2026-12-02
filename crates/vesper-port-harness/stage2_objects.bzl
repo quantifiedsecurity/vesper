@@ -77,4 +77,5 @@ STAGE2_OBJECTS = [
     "tcp",
     "quarry",
     "stddriver",
+    "tensor",
 ]

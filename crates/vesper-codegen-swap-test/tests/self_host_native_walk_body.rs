@@ -544,7 +544,8 @@ fn float_ops(a: f32, b: f32) -> f64 {
     x *= 2.0;
     let y: f64 = widen_f64(-x);
     let m: f64 = fma(y, 0.5, min(abs(y), max(floor(y), ceil(y))));
-    let r: f64 = round(trunc(m) + 0.25);
+    let rem32: f32 = x % 0.75;
+    let r: f64 = round(trunc(m) + 0.25) + widen_f64(rem32) + y % 1.5;
     let bits: u64 = to_bits_f64(r);
     from_bits_f64(bits)
 }
