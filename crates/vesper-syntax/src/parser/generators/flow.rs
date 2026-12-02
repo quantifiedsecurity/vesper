@@ -1059,6 +1059,25 @@ impl<'a> Bindings<'a> {
                 let prelude = self.suspending_operand(operand, Type::named("bool"), names);
                 self.prepend(value, prelude);
             }
+            ExprKind::Unary(op, operand)
+                if contains_yield(operand)
+                    && let Some(operator) = NumericOperator::from_prefix(op)
+                        .or_else(|| conversion_result(op).map(|_| NumericOperator::Cast)) =>
+            {
+                let prelude = if matches!(operator, NumericOperator::Cast)
+                    && let Some(literal) = take_numeric_literal_tail(operand, self.generated_at)
+                {
+                    // Run the operand block and leave its scope before the cast.
+                    // Let the checker give the literal its normal cast context.
+                    let mut block = std::mem::replace(operand, Box::new(literal));
+                    self.rename(&mut block, names);
+                    Some(Statement::Expr(*block))
+                } else {
+                    self.rename_numeric_operand(operator, operand, names)
+                        .map(|ty| self.capture_operand(operand, ty))
+                };
+                self.prepend(value, prelude);
+            }
             ExprKind::Try(operand) => {
                 let prelude = self.suspending_operand(operand, Type::Infer, names);
                 self.prepend(value, prelude);
@@ -1275,11 +1294,9 @@ impl<'a> Bindings<'a> {
                 walk_names(operand, &mut rename_reference, &mut |_| true, names);
                 continue;
             }
-            self.rename(operand, names);
-            let ty = self.simple_type(operand);
-            if !operator.accepts(&ty) || needs_numeric_literal_context(operand) {
+            let Some(ty) = self.rename_numeric_operand(operator, operand, names) else {
                 return vec![];
-            }
+            };
             captures.push((operand, ty));
         }
         // The left value must be saved before the right operand can change
@@ -1289,6 +1306,16 @@ impl<'a> Bindings<'a> {
             .into_iter()
             .map(|(operand, ty)| self.capture_operand(operand, ty))
             .collect()
+    }
+
+    fn rename_numeric_operand(
+        &mut self,
+        operator: NumericOperator,
+        operand: &mut Expr,
+        names: &Names,
+    ) -> Option<Type> {
+        self.rename(operand, names);
+        operator.fixed_operand_type(operand, self.simple_type(operand))
     }
 
     fn capture_operand(&mut self, operand: &mut Expr, ty: Type) -> Statement {
@@ -1572,6 +1599,10 @@ pub(super) fn estimate_type(
                 estimate(operand)
             } else if op == "!" {
                 Type::named("bool")
+            } else if let Some(operator) = NumericOperator::from_prefix(op) {
+                operator
+                    .fixed_operand_type(operand, estimate(operand))
+                    .unwrap_or(Type::Infer)
             } else {
                 conversion_result(op).unwrap_or(Type::Infer)
             }
@@ -1658,9 +1689,18 @@ enum NumericOperator {
     Arithmetic,
     Comparison,
     IntegerOnly,
+    Cast,
 }
 
 impl NumericOperator {
+    fn from_prefix(op: &str) -> Option<Self> {
+        match op {
+            "-" => Some(Self::Arithmetic),
+            "~" => Some(Self::IntegerOnly),
+            _ => None,
+        }
+    }
+
     fn from_spelling(op: &str) -> Option<Self> {
         use vesper_core::numeric;
 
@@ -1683,6 +1723,22 @@ impl NumericOperator {
 
         IntegerKind::from_type(ty).is_some()
             || (!matches!(self, Self::IntegerOnly) && FloatKind::from_type(ty).is_some())
+    }
+
+    fn fixed_operand_type(self, value: &Expr, ty: Type) -> Option<Type> {
+        (self.accepts(&ty) && !needs_numeric_literal_context(value)).then_some(ty)
+    }
+}
+
+fn take_numeric_literal_tail(value: &mut Expr, generated_at: &Span) -> Option<Expr> {
+    match &mut value.kind {
+        ExprKind::Block {
+            tail: Some(tail), ..
+        } => take_numeric_literal_tail(tail, generated_at),
+        ExprKind::Literal(Literal::Int(_) | Literal::WideInt(_) | Literal::Float(_)) => Some(
+            std::mem::replace(value, expr(ExprKind::Tuple(vec![]), generated_at)),
+        ),
+        _ => None,
     }
 }
 

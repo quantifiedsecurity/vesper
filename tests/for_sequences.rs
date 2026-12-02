@@ -206,6 +206,115 @@ gen fn items(left: f32, right: f64) -> u64 {
 }
 
 #[test]
+fn generator_resumes_numeric_prefixes_and_total_casts() {
+    let source = r#"
+gen fn items() -> u64 {
+    let flipped = ~{ yield 2; 0u8 };
+    let negative = -{ yield 3; 2.5f32 };
+    let wrapped = { yield 5; 256u64 } as% u8;
+    let saturated = { yield 7; -1i16 } as| u8;
+    let widened = { yield 11; 1i16 } :> f32;
+    if flipped == 255u8 && negative == -2.5f32 && wrapped == 0u8
+        && saturated == 0u8 && widened == 1.0f32 {
+        yield 14;
+    }
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in items() { total = wrapping_add(total, item); }
+    total
+}
+"#;
+    assert_eq!(
+        differential("generator_numeric_prefixes_and_casts", source),
+        42
+    );
+}
+
+#[test]
+fn generator_checks_unary_overflow_after_resuming_its_operand() {
+    let source = r#"
+gen fn items(negate: bool, input: i32) -> u64 eff [Fail[ArithOverflow]] {
+    if negate {
+        let result = -{ yield 17; input };
+        yield result as% u64;
+    } else {
+        let byte = { yield 17; input } as? u8;
+        yield byte :> u64;
+    }
+    yield 100;
+}
+fn collect(negate: bool, input: i32) -> (u64, bool, bool) {
+    let mut source = items(negate, input);
+    let mut sum: u64 = 0;
+    let failed = handle Fail[ArithOverflow] in {
+        for item in inout source { sum = wrapping_add(sum, item); }
+        false
+    } with { return value => value, raise(_, _) => true, };
+    let fused = handle Fail[ArithOverflow] in {
+        source.next().is_none()
+    } with { return value => value, raise(_, _) => false, };
+    (sum, failed, fused)
+}
+fn main() -> u64 {
+    if collect(false, 25) == (142u64, false, true)
+        && collect(false, -1) == (17u64, true, true)
+        && collect(false, 256) == (17u64, true, true)
+        && collect(true, -25) == (142u64, false, true)
+        && collect(true, -2147483648i32) == (17u64, true, true) {
+        42
+    } else { 0 }
+}
+"#;
+    assert_eq!(differential("generator_unary_overflow", source), 42);
+}
+
+#[test]
+fn generator_preserves_literal_context_in_suspending_casts() {
+    let source = r#"
+gen fn items() -> u64 eff [Fail[ArithOverflow]] {
+    let narrow = { yield 2; 22 } :> u8;
+    let float = { yield 3; { 1 } } :> f32;
+    let large = { yield 5; 18446744073709551615 } as? u64;
+    if narrow == 22u8 && float == 1.0f32 && large == 18446744073709551615u64 {
+        yield 25;
+    }
+    let bad = { yield 7; 256 } as? u8;
+    yield bad :> u64;
+}
+fn main() -> u64 {
+    let mut source = items();
+    let mut sum: u64 = 0;
+    let failed = handle Fail[ArithOverflow] in {
+        for item in inout source { sum = wrapping_add(sum, item); }
+        false
+    } with { return value => value, raise(_, _) => true, };
+    let fused = handle Fail[ArithOverflow] in {
+        source.next().is_none()
+    } with { return value => value, raise(_, _) => false, };
+    if failed && fused { sum } else { 0 }
+}
+"#;
+    assert_eq!(differential("generator_cast_literal_context", source), 42);
+}
+
+#[test]
+fn generator_suspending_cast_checks_the_source_width() {
+    let checked = checked(
+        r#"
+gen fn items(value: u64) -> u64 {
+    let _bad = { yield 0; value } :> u8;
+}
+"#,
+    );
+    assert!(
+        checked.diagnostics.iter().any(|d| d.code == "E0200"),
+        "{:#?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
 fn generator_saves_evaluated_tuple_and_sink_operands_once() {
     let source = r#"
 fn sum(sink left: u64, sink right: u64) -> u64 {
