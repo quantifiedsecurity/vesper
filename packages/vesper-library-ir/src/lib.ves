@@ -123,7 +123,107 @@ pub fn library_walk_calls_input_rest(
     in input: Slice[u8],
     optimize: bool
 ) -> (u64, ChunkSeq[u8], u64) {
+    // Only an input too big for the whole pipeline in one heap runs staged:
+    // the stages' answers are not always the bytes `Walk::All` ends with.
+    if optimize && stage2_heap_mark() != NO_HEAP_MARK && input.len() >= STAGED_MIN_INPUT_BYTES {
+        return library_walk_staged(in input);
+    }
     library_walk_segment(in input, optimize, Walk::All)
+}
+
+// The staged walk's first segment compacts a state about the input's size: its
+// hole is this many times the input.
+const OPTIMIZE_STAGE_HOLE_FACTOR: u64 = 2;
+
+// Inputs of at least this many bytes (128 MiB) run staged.
+const STAGED_MIN_INPUT_BYTES: u64 = 134217728;
+
+// A product kept between the stages is about the input's size: the hole
+// holds the input's bytes and twice the slack (one for the fit check). A
+// product that does not fit is simply not kept.
+const STAGE_HOLE_SLACKS: u64 = 2;
+// The inliner's input and words, which the second hole holds, are bigger:
+// this many times the input.
+const WIRE_HOLE_INPUT_FACTOR: u64 = 2;
+
+// `bytes` copied into the hole `from..to`, when it fits: the heap is reset
+// to `work` (the hole's end, or the copy's end when `tight`) after the copy, which frees everything the
+// stage that made `bytes` left above it. `bytes` is answered as it is, with
+// `false`, when it does not fit; later stages then keep nothing, since a
+// reset would free the answer that stayed above.
+fn keep_stage(
+    sink bytes: ChunkSeq[u8],
+    from: u64,
+    to: u64,
+    work: u64,
+    live: bool,
+    tight: bool
+) -> (ChunkSeq[u8], bool) {
+    if !live || wrapping_add(bytes.len(), HOLE_SLACK_BYTES) > wrapping_sub(to, from) {
+        return (bytes, false);
+    }
+    let outside = stage2_heap_swap(from);
+    let mut kept: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](bytes.len());
+    kept.extend(in bytes.as_slice());
+    let end = stage2_heap_mark();
+    let _ = stage2_heap_swap(outside);
+    if end > to {
+        return (bytes, false);
+    }
+    // A last answer for a while takes only its own size of the hole.
+    stage2_heap_reset(if tight { end } else { work });
+    (kept, true)
+}
+
+// `Walk::All` as its three segments (`Optimize`, `Inline`, `Hoist`) run one
+// after another, as a host runs them in processes of their own (#2931), the
+// inliner in its three runs (`library_inline_input`, `library_inline_words`,
+// `library_inline_apply`). Two holes are reserved below the work area, and
+// each stage's answer is copied into one of them before the heap is reset to
+// the work area's start, so a stage starts with only what the next one
+// reads: the first holds the first segment's calls input, the second the
+// inliner's input and then its words. Each answer is the same bytes
+// `Walk::All` ends with, since a calls input reads back as the state it was
+// written from.
+fn library_walk_staged(in input: Slice[u8]) -> (u64, ChunkSeq[u8], u64) {
+    let size = wrapping_add(input.len(), wrapping_mul(HOLE_SLACK_BYTES, STAGE_HOLE_SLACKS));
+    let wire_size = wrapping_add(
+        wrapping_mul(input.len(), WIRE_HOLE_INPUT_FACTOR),
+        wrapping_mul(HOLE_SLACK_BYTES, STAGE_HOLE_SLACKS)
+    );
+    // Only the first hole is reserved while the first segment runs, which
+    // needs the room; the second is reserved once that segment's heap is freed.
+    let a_from = stage2_heap_mark();
+    let mut hole_a: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    hole_a.reserve(size);
+    let work_a = stage2_heap_mark();
+    let (status, optimized, rest) = library_walk_segment_holed(
+        in input,
+        true,
+        Walk::Optimize,
+        OPTIMIZE_STAGE_HOLE_FACTOR
+    );
+    if status != Status::Ok {
+        return (status, ChunkSeq::new[u8](), rest);
+    }
+    let (first, live) = keep_stage(sink optimized, a_from, work_a, work_a, true, false);
+    let b_from = stage2_heap_mark();
+    let mut hole_b: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if live {
+        hole_b.reserve(wire_size);
+    }
+    let work_b = stage2_heap_mark();
+    let inliner_input = library_inline_input(in first.as_slice(), true);
+    let (wire, live) = keep_stage(sink inliner_input, b_from, work_b, work_b, live, false);
+    let words = library_inline_words(in wire.as_slice());
+    let (answer, live) = keep_stage(sink words, b_from, work_b, work_b, live, true);
+    let (status, inlined) = library_inline_apply(in first.as_slice(), true, in answer.as_slice());
+    if status != Status::Ok {
+        return (status, ChunkSeq::new[u8](), rest);
+    }
+    // The second hole is free again once the inliner's words are applied.
+    let (second, _live) = keep_stage(sink inlined, a_from, work_a, work_a, live, false);
+    library_walk_segment(in second.as_slice(), true, Walk::Hoist)
 }
 
 // The pipeline's segments, each of which a host can run in a process of
@@ -159,6 +259,17 @@ pub fn library_walk_segment(
     } else {
         HOLE_INPUT_FACTOR
     };
+    library_walk_segment_holed(in input, optimize, segment, factor)
+}
+
+// `library_walk_segment` with the hole `factor` times the input (and the
+// slack): the staged walk's first segment keeps only its own state there.
+fn library_walk_segment_holed(
+    in input: Slice[u8],
+    optimize: bool,
+    segment: u64,
+    factor: u64
+) -> (u64, ChunkSeq[u8], u64) {
     // The hoisting segment of a compiler-sized program has no room for a
     // hole: its state is kept by copies instead (`library_hoist_kept`).
     if segment == Walk::Hoist && optimize && stage2_heap_mark() != NO_HEAP_MARK {
@@ -183,6 +294,7 @@ pub fn library_walk_segment(
     let mut p = read_program(inout r, in input, in c);
     let mut calls = read_calls(inout r, in input, in c);
     let rest = r.pos;
+    let state_words = input.len() / WORD_BYTES;
     // A `Box` world runs the whole pipeline as it is: its drops come
     // between token threading and hoisting, and are not compacted.
     if c.world.box_active {
@@ -202,16 +314,23 @@ pub fn library_walk_segment(
         if status != Status::Ok {
             return (status, ChunkSeq::new[u8](), rest);
         }
-        let _ = compact(inout c, inout p, inout calls, hole_start, hole_end);
+        let _ = compact(inout c, inout p, inout calls, hole_start, hole_end, state_words);
         // The optimizer's token threading, which `run_optimize` leaves to
         // this budgeted loop: a compiler-sized program's threading outgrew
         // the 4 GiB memory in one go (#2931).
         if optimize {
-            let _ = thread_budgeted(inout c, inout p, inout calls, hole_start, hole_end);
+            let _ = thread_budgeted(
+                inout c,
+                inout p,
+                inout calls,
+                hole_start,
+                hole_end,
+                state_words
+            );
             if segment == Walk::Optimize {
                 return (Status::Ok, calls_input_bytes(in c, in p, in calls), rest);
             }
-            let _ = compact(inout c, inout p, inout calls, hole_start, hole_end);
+            let _ = compact(inout c, inout p, inout calls, hole_start, hole_end, state_words);
         } else if segment == Walk::Optimize {
             return (Status::Ok, calls_input_bytes(in c, in p, in calls), rest);
         }
@@ -224,16 +343,30 @@ pub fn library_walk_segment(
         if segment == Walk::Inline {
             return (Status::Ok, calls_input_bytes(in c, in p, in calls), rest);
         }
-        let _ = compact(inout c, inout p, inout calls, hole_start, hole_end);
+        let _ = compact(inout c, inout p, inout calls, hole_start, hole_end, state_words);
     }
     // Token threading and bounds hoisting go function by function, with
     // the state compacted whenever the heap outgrows the budget. A
     // compaction that did not fit ends the budget: the rest runs as it
     // would with no hole.
     if optimize {
-        let mut limit = thread_budgeted(inout c, inout p, inout calls, hole_start, hole_end);
+        let mut limit = thread_budgeted(
+            inout c,
+            inout p,
+            inout calls,
+            hole_start,
+            hole_end,
+            state_words
+        );
         if limit != 0 {
-            let compaction = compact(inout c, inout p, inout calls, hole_start, hole_end);
+            let compaction = compact(
+                inout c,
+                inout p,
+                inout calls,
+                hole_start,
+                hole_end,
+                state_words
+            );
             limit = if compaction == Compaction::Done {
                 budget_mark(hole_end)
             } else {
@@ -248,7 +381,14 @@ pub fn library_walk_segment(
             if next >= n || limit == 0 {
                 break;
             }
-            let compaction = compact(inout c, inout p, inout calls, hole_start, hole_end);
+            let compaction = compact(
+                inout c,
+                inout p,
+                inout calls,
+                hole_start,
+                hole_end,
+                state_words
+            );
             limit = if compaction == Compaction::Done {
                 budget_mark(hole_end)
             } else {
@@ -268,7 +408,8 @@ fn thread_budgeted(
     inout p: Program,
     inout calls: Calls,
     hole_start: u64,
-    hole_end: u64
+    hole_end: u64,
+    state_words: u64
 ) -> u64 {
     let mut limit = budget_mark(hole_end);
     let n = p.fn_count();
@@ -278,7 +419,7 @@ fn thread_budgeted(
         if next >= n || limit == 0 {
             break;
         }
-        let compaction = compact(inout c, inout p, inout calls, hole_start, hole_end);
+        let compaction = compact(inout c, inout p, inout calls, hole_start, hole_end, state_words);
         limit = if compaction == Compaction::Done {
             budget_mark(hole_end)
         } else {
@@ -700,6 +841,8 @@ const HOLE_INPUT_FACTOR: u64 = 8;
 const HOLE_CAP_BYTES: u64 = 1073741824;
 const HOLE_BIG_INPUT_FACTOR: u64 = 4;
 const HOLE_SLACK_BYTES: u64 = 67108864;
+// The encoded state may be this share (one in so many) bigger than the input.
+const STATE_WORDS_SLACK_SHARE: u64 = 8;
 
 // Heap a pass may use past the hole before the state is compacted.
 const COMPACT_BUDGET_BYTES: u64 = 1073741824;
@@ -768,7 +911,8 @@ fn compact(
     inout p: Program,
     inout calls: Calls,
     hole_start: u64,
-    hole_end: u64
+    hole_end: u64,
+    state_words: u64
 ) -> u64 {
     if hole_end == 0 {
         return Compaction::NoHole;
@@ -778,10 +922,13 @@ fn compact(
     let hole_words = wrapping_sub(hole_end, hole_start) / WORD_BYTES;
     // The words are sized by what the state needs, not by the whole hole: a
     // buffer the size of a compiler-sized program's hole (a GiB) is more
-    // than it needs, and this runs while the heap is at its fullest. An
-    // estimate that is short only makes the buffer grow.
-    let hint = calls_input_hint(in p);
-    let words = if hint < hole_words { hint } else { hole_words };
+    // than it needs, and this runs while the heap is at its fullest. The
+    // state encodes to about the words it was read from (`state_words`, the
+    // input's), so an estimate that is short only makes the buffer grow.
+    let mut words = wrapping_add(state_words, state_words / STATE_WORDS_SLACK_SHARE);
+    if words > hole_words {
+        words = hole_words;
+    }
     let bytes = calls_input_bytes_sized(in c, in p, in calls, words);
     let size = bytes.len();
     if wrapping_add(size, HOLE_SLACK_BYTES) > wrapping_sub(hole_end, hole_start) {
