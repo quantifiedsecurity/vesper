@@ -1,6 +1,6 @@
 //! Lower generator bodies to ordinary constructors and methods.
 mod flow;
-use super::{GENERATOR_KEYWORD, K, Parser};
+use super::{GENERATOR_KEYWORD, K, Parser, RecordFields};
 use crate::ast::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -96,6 +96,7 @@ impl Parser<'_> {
                             .map(|capture| capture.ty.clone())
                     },
                     &self.function_results,
+                    &self.record_fields,
                 )
             } else {
                 ty.clone()
@@ -394,7 +395,12 @@ impl Parser<'_> {
             return constructor;
         }
         if constructor.result == Type::Infer {
-            match flow::infer_item_type(body.clone(), &constructor.params, &self.function_results) {
+            match flow::infer_item_type(
+                body.clone(),
+                &constructor.params,
+                &self.function_results,
+                &self.record_fields,
+            ) {
                 Ok(ty) => constructor.result = ty,
                 Err(diagnostic) => {
                     self.diagnostic(diagnostic);
@@ -505,6 +511,7 @@ impl Parser<'_> {
                 },
                 body,
                 &self.function_results,
+                &self.record_fields,
             )
         };
         let flow::Lowered {
@@ -615,6 +622,17 @@ fn is_copy_scalar_or_tuple(ty: &Type) -> bool {
     match ty {
         Type::Named(name, args) => args.is_empty() && vesper_core::numeric::is_scalar_name(name),
         Type::Tuple(types) => types.iter().all(is_copy_scalar_or_tuple),
+        _ => false,
+    }
+}
+
+pub(super) fn is_known_copy_type(ty: &Type, record_fields: &RecordFields) -> bool {
+    match ty {
+        Type::Named(name, args) => {
+            args.is_empty()
+                && (vesper_core::numeric::is_scalar_name(name) || record_fields.contains_key(name))
+        }
+        Type::Tuple(types) => types.iter().all(|ty| is_known_copy_type(ty, record_fields)),
         _ => false,
     }
 }

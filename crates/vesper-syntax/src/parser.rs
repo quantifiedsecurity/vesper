@@ -574,6 +574,7 @@ fn parse_module_profile(
         conditional_bindings: None,
         extra_items: vec![],
         function_results: Default::default(),
+        record_fields: Default::default(),
         generator_suspensions: None,
         generator_nodes: 0,
         new_constants: vec![],
@@ -718,6 +719,9 @@ impl SyntaxBuilder {
     }
 }
 
+// Fields of earlier non-generic records whose representation is known to be Copy.
+type RecordFields = std::collections::BTreeMap<String, std::collections::BTreeMap<String, Type>>;
+
 struct Parser<'a> {
     surface: bool,
     defer_constants: bool,
@@ -747,6 +751,7 @@ struct Parser<'a> {
     /// value enum after its first (see [`Parser::value_enum`]).
     extra_items: Vec<Item>,
     function_results: std::collections::BTreeMap<String, Type>,
+    record_fields: RecordFields,
     /// The number of suspensions in the current generator, if any.
     generator_suspensions: Option<usize>,
     generator_nodes: usize,
@@ -1430,6 +1435,26 @@ impl<'a> Parser<'a> {
         self.builder.start_node(ITEM);
         if let Some(item) = self.item() {
             match &item {
+                Item::Adt(adt)
+                    if !self.surface
+                        && !adt.is_enum
+                        && adt.mode == Mode::Copy
+                        && adt.generics.is_empty()
+                        && let Some(variant) = adt.variants.first()
+                        && variant.fields.iter().all(|field| {
+                            field.modality.is_none_or(|mode| mode == Mode::Copy)
+                                && generators::is_known_copy_type(&field.ty, &self.record_fields)
+                        }) =>
+                {
+                    self.record_fields.insert(
+                        adt.name.clone(),
+                        variant
+                            .fields
+                            .iter()
+                            .map(|field| (field.name.clone(), field.ty.clone()))
+                            .collect(),
+                    );
+                }
                 Item::Function(function) if function.generics.is_empty() => {
                     self.function_results
                         .insert(function.name.clone(), function.result.clone());

@@ -884,6 +884,64 @@ gen fn items(inout values: [u64; 2]) -> u64 {
 }
 
 #[test]
+fn generator_projects_fields_after_a_temporary_resumes() {
+    let source = r#"
+copy struct Payload { value: u64 }
+copy struct Packet { payload: Payload }
+fn packet(inout calls: u64, value: u64) -> Packet {
+    calls = wrapping_add(calls, 1);
+    Packet { payload: Payload { value } }
+}
+gen fn items(first: bool) -> u64 {
+    let mut calls: u64 = 0;
+    let item = (if { yield 2; first } {
+        yield 3;
+        packet(inout calls, 37)
+    } else {
+        yield 5;
+        packet(inout calls, 35)
+    }).payload.value;
+    yield 0;
+    if calls == 1 { yield item; }
+}
+fn collect(first: bool) -> u64 {
+    let mut total: u64 = 0;
+    for item in items(first) { total = wrapping_add(total, item); }
+    total
+}
+fn main() -> u64 {
+    if collect(true) == 42 { collect(false) } else { 0 }
+}
+"#;
+    assert_eq!(differential("generator_temporary_fields", source), 42);
+}
+
+#[test]
+fn generator_rejects_projection_of_a_resumed_noncopy_temporary() {
+    for source in [
+        r#"
+linear struct Ticket { value: u64 }
+gen fn items() -> u64 {
+    yield ({ yield 0; Ticket { value: 42 } }).value;
+}
+"#,
+        r#"
+copy struct Packet { value: u64, contents: ChunkSeq[u64] }
+gen fn items() -> u64 {
+    yield ({ yield 0; Packet { value: 42, contents: ChunkSeq::new[u64]() } }).value;
+}
+"#,
+    ] {
+        let parsed = parser::parse(source);
+        assert!(
+            parsed.diagnostics.iter().any(|d| d.code == "E0002"),
+            "{:#?}",
+            parsed.diagnostics
+        );
+    }
+}
+
+#[test]
 fn generator_rejects_borrowing_a_noncopy_sequence_item_across_a_step() {
     let checked = checked(
         r#"

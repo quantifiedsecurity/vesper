@@ -96,6 +96,7 @@ pub(super) fn lower(
     header: Header<'_>,
     mut body: Expr,
     function_results: &BTreeMap<String, Type>,
+    record_fields: &RecordFields,
 ) -> Result<Lowered, Diagnostic> {
     let Header {
         state_type,
@@ -106,7 +107,13 @@ pub(super) fn lower(
         mode,
         span,
     } = header;
-    let mut bindings = Bindings::new(params, function_results, span, Some(&item_type));
+    let mut bindings = Bindings::new(
+        params,
+        function_results,
+        record_fields,
+        span,
+        Some(&item_type),
+    );
     if mode == Mode::Linear {
         for p in params {
             bindings
@@ -821,6 +828,7 @@ struct Bindings<'a> {
     locals: BTreeMap<String, Local>,
     params: BTreeMap<String, Type>,
     function_results: &'a BTreeMap<String, Type>,
+    record_fields: &'a RecordFields,
     ranges: BTreeMap<usize, RangeState>,
     generated_at: &'a Span,
     item_type: Option<&'a Type>,
@@ -830,9 +838,10 @@ pub(super) fn infer_item_type(
     mut body: Expr,
     params: &[Param],
     function_results: &BTreeMap<String, Type>,
+    record_fields: &RecordFields,
 ) -> Result<Type, Diagnostic> {
     let span = body.span.clone();
-    let mut bindings = Bindings::new(params, function_results, &span, None);
+    let mut bindings = Bindings::new(params, function_results, record_fields, &span, None);
     bindings.rename(&mut body, &BTreeMap::new());
     let mut item_type = None;
     let mut integer = false;
@@ -886,6 +895,7 @@ impl<'a> Bindings<'a> {
     fn new(
         params: &[Param],
         function_results: &'a BTreeMap<String, Type>,
+        record_fields: &'a RecordFields,
         generated_at: &'a Span,
         item_type: Option<&'a Type>,
     ) -> Self {
@@ -911,6 +921,7 @@ impl<'a> Bindings<'a> {
                 .map(|p| (p.name.clone(), p.ty.clone()))
                 .collect(),
             function_results,
+            record_fields,
             ranges: BTreeMap::new(),
             generated_at,
             item_type,
@@ -1026,6 +1037,16 @@ impl<'a> Bindings<'a> {
             ExprKind::Index(base, index) if contains_yield(base) || contains_yield(index) => {
                 let prelude = self.split_array_index(base, index, names);
                 self.prepend(value, prelude);
+            }
+            ExprKind::Field(base, _) if contains_yield(base) => {
+                self.rename(base, names);
+                let ty = self.simple_type(base);
+                if is_known_copy_type(&ty, self.record_fields) {
+                    // The receiver is fully evaluated before the projection.
+                    // Copy values have no unselected ownership to discharge.
+                    let saved = self.capture_operand(base, ty);
+                    self.prepend(value, [saved]);
+                }
             }
             ExprKind::Tuple(values) => {
                 let prefix = values.iter().rposition(contains_yield);
@@ -1639,6 +1660,7 @@ impl<'a> Bindings<'a> {
                     .cloned()
             },
             self.function_results,
+            self.record_fields,
         )
     }
 }
@@ -1655,14 +1677,29 @@ pub(super) fn estimate_type(
     value: &Expr,
     binding_type: &impl Fn(&str) -> Option<Type>,
     function_results: &BTreeMap<String, Type>,
+    record_fields: &RecordFields,
 ) -> Type {
-    let estimate = |value: &Expr| estimate_type(value, binding_type, function_results);
+    let estimate =
+        |value: &Expr| estimate_type(value, binding_type, function_results, record_fields);
     match &value.kind {
         ExprKind::Name(name) => binding_type(name).unwrap_or(Type::Infer),
         ExprKind::Literal(Literal::Int(_)) => Type::named("i64"),
         ExprKind::Literal(Literal::Bool(_)) => Type::named("bool"),
         ExprKind::Literal(Literal::Float(_)) => Type::named("f64"),
         ExprKind::Struct { name, .. } => Type::named(name),
+        ExprKind::Field(base, field) => match estimate(base) {
+            Type::Named(name, args) if args.is_empty() => record_fields
+                .get(&name)
+                .and_then(|fields| fields.get(field))
+                .cloned()
+                .unwrap_or(Type::Infer),
+            Type::Tuple(items) => field
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| items.get(index).cloned())
+                .unwrap_or(Type::Infer),
+            _ => Type::Infer,
+        },
         ExprKind::Index(base, _) => fixed_array_item_type(&estimate(base))
             .cloned()
             .unwrap_or(Type::Infer),

@@ -76,6 +76,7 @@ fn parser<'a>(source: &'a str, tokens: Vec<Token>, limits: Limits) -> Parser<'a>
         conditional_bindings: None,
         extra_items: vec![],
         function_results: Default::default(),
+        record_fields: Default::default(),
         capture_types: false,
         generator_suspensions: None,
         generator_nodes: 0,

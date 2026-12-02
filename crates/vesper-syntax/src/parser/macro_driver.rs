@@ -47,6 +47,7 @@ fn parser<'a>(
         conditional_bindings: None,
         extra_items: vec![],
         function_results: Default::default(),
+        record_fields: Default::default(),
         generator_suspensions: None,
         generator_nodes: 0,
         new_constants: vec![],
