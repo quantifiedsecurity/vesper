@@ -299,6 +299,46 @@ fn decide(proposition: Term) -> Term {
     Term::app(global(&["Decidable", "decide"]), [proposition])
 }
 
+pub(crate) fn narrow_machine_integer(
+    source: IntegerKind,
+    target: IntegerKind,
+    operand: Term,
+) -> Result<(Term, Term), String> {
+    let exact = if source.signed() {
+        project(operand, "toInt")
+    } else {
+        Term::app(global(&["Int", "ofNat"]), [project(operand, "toNat")])
+    };
+    let minimum = if target.signed() {
+        negative(target.min().unsigned_abs())
+    } else {
+        nat(0)
+    };
+    let fits = decide(Term::binary(
+        BinaryOp::And,
+        Term::binary(BinaryOp::Le, minimum, exact.clone()),
+        Term::binary(BinaryOp::Le, exact.clone(), nat(target.max() as u128)),
+    ));
+    let Term::Ref(namespace) = ty_with_fip(&target.ty(), false)? else {
+        return Err("Lean integer narrowing needs a scalar type".into());
+    };
+    let (constructor, input) = if target.signed() {
+        ("ofInt", exact)
+    } else {
+        ("ofNat", Term::app(global(&["Int", "toNat"]), [exact]))
+    };
+    let constructor = Name::qualified(
+        namespace
+            .components()
+            .iter()
+            .cloned()
+            .chain([ident(constructor)?]),
+    )
+    .map_err(|error| error.to_string())?
+    .rooted();
+    Ok((fits, Term::app(Term::Ref(constructor), [input])))
+}
+
 pub(crate) fn in_range(op: &str, kind: IntegerKind, a: Term, b: Term) -> Option<Term> {
     Some(if kind.unsigned() {
         match op {

@@ -20,6 +20,7 @@ pub const NONE32: u32 = 4294967295;
 pub const NONE64: u64 = 18446744073709551615;
 const FAIL_RAISE: Str = "Fail::raise";
 const GENERATOR_NEXT_SUFFIX: Str = "::next";
+const NARROW_PREFIX: Str = "narrow_";
 const REPLACE_OP_NAME: Str = "Replace";
 const RESULT_TYPE_ARGS: u32 = 2;
 
@@ -481,11 +482,12 @@ fn owned_child_argument(in program: Program, in func: Fun, at: u64) -> bool {
         && path.n == 0
 }
 
-fn checked_machine_binary(in types: Types, in world: World, inst: InstRow) -> bool {
-    if inst.op != Op::Binary || inst.fallible == 0 {
-        return false;
-    }
-    let result = types.node(inst.ty);
+fn checked_machine_integer(in types: Types, in world: World, inst: InstRow) -> bool {
+    inst.fallible != 0 && machine_integer(in types, in world, inst.ty)
+}
+
+fn machine_integer(in types: Types, in world: World, ty: u32) -> bool {
+    let result = types.node(ty);
     let k = world.k;
     result.kind == TyKind::Named
         && result.n == 0
@@ -511,7 +513,8 @@ pub fn checked_zero_divisor(
     inst: InstRow,
     failure: u32
 ) -> u64 {
-    if !checked_machine_binary(in types, in world, inst)
+    if inst.op != Op::Binary
+        || !checked_machine_integer(in types, in world, inst)
         || !fails_with(in names, in types, failure, in RUNTIME_ERROR_TYPE)
         || !world.is_partial(inst.s0, inst.s1)
         || world.may_overflow(inst.s0, inst.s1)
@@ -525,7 +528,20 @@ pub fn checked_zero_divisor(
     program.op(add(inst.a, 2))
 }
 
-pub fn checked_binary_overflow(
+fn overflow_integer(
+    in names: Names,
+    in types: Types,
+    in world: World,
+    inst: InstRow,
+    failure: u32
+) -> bool {
+    checked_machine_integer(in types, in world, inst)
+        && fails_with(in names, in types, failure, in ARITH_OVERFLOW_TYPE)
+        && !world.is_partial(inst.s0, inst.s1)
+        && world.may_overflow(inst.s0, inst.s1)
+}
+
+pub fn checked_arithmetic_overflow(
     in program: Program,
     in names: Names,
     in types: Types,
@@ -533,17 +549,62 @@ pub fn checked_binary_overflow(
     inst: InstRow,
     failure: u32
 ) -> bool {
-    if !checked_machine_binary(in types, in world, inst)
-        || !fails_with(in names, in types, failure, in ARITH_OVERFLOW_TYPE)
-        || world.is_partial(inst.s0, inst.s1)
-        || !world.may_overflow(inst.s0, inst.s1)
+    if (inst.op != Op::Binary && inst.op != Op::Unary)
+        || !overflow_integer(in names, in types, in world, inst, failure)
     {
         return false;
     }
     let op = n32(program.op(inst.a));
+    if inst.op == Op::Unary {
+        let kind = types.node(inst.ty).name;
+        let k = world.k;
+        return names.spells(op, in "-".as_bytes())
+            && (kind == k.i8_
+                || kind == k.i16_
+                || kind == k.i32_
+                || kind == k.i64_
+                || kind == k.isize_);
+    }
     names.spells(op, in "+".as_bytes())
         || names.spells(op, in "-".as_bytes())
         || names.spells(op, in "*".as_bytes())
+}
+
+fn is_narrow_opcode(in names: Names, operation: u32, target: u32) -> bool {
+    let prefix = NARROW_PREFIX.as_bytes();
+    if names.size(operation) != add(prefix.len(), names.size(target)) {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        if names.byte(operation, i) != prefix.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    for i in 0..names.size(target) {
+        if names.byte(operation, add(prefix.len(), i)) != names.byte(target, i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn checked_narrowing(
+    in program: Program,
+    in names: Names,
+    in types: Types,
+    in world: World,
+    in func: Fun,
+    inst: InstRow,
+    failure: u32
+) -> bool {
+    if inst.op != Op::Unary || !overflow_integer(in names, in types, in world, inst, failure) {
+        return false;
+    }
+    let operation = n32(program.op(inst.a));
+    let target = types.node(inst.ty).name;
+    let operand = program.op(inc(inst.a));
+    is_narrow_opcode(in names, operation, target)
+        && machine_integer(in types, in world, func.value_ty(operand))
 }
 
 pub fn takes(
@@ -584,7 +645,23 @@ pub fn takes(
             }
             if checked_zero_divisor(in program, in names, in types, in world, inst, failure)
                 != NONE64
-                || checked_binary_overflow(in program, in names, in types, in world, inst, failure)
+                || checked_arithmetic_overflow(
+                    in program,
+                    in names,
+                    in types,
+                    in world,
+                    inst,
+                    failure
+                )
+                || checked_narrowing(
+                    in program,
+                    in names,
+                    in types,
+                    in world,
+                    in func,
+                    inst,
+                    failure
+                )
             {
                 continue;
             }

@@ -208,16 +208,61 @@ pub fn overflow_action(inout builder: B) -> T {
     builder.since(mark)
 }
 
-pub fn overflow_check(inout builder: B, op: u32, kind: u64, left: T, right: T) -> Option[T] {
+pub fn overflow_check(
+    inout builder: B,
+    op: u32,
+    neg: bool,
+    kind: u64,
+    left: T,
+    right: T
+) -> Option[T] {
     let mut ok = false;
-    let fits = in_range(inout builder, op, false, kind, left, right, inout ok);
+    let fits = in_range(inout builder, op, neg, kind, left, right, inout ok);
     if !ok {
         return Option::None;
     }
+    Option::Some(overflow_guard(inout builder, fits))
+}
+
+pub fn overflow_guard(inout builder: B, fits: T) -> T {
     let condition = unary(inout builder, U_BOOL_NOT, fits);
     let failure = overflow_action(inout builder);
     let mut yes = empty();
     let statement = expr_stmt(inout builder, failure);
     yes.push(statement);
-    Option::Some(if_stmt(inout builder, condition, in yes))
+    if_stmt(inout builder, condition, in yes)
+}
+
+// Widen to mathematical Int for the range test. Only the successful path
+// converts back to the target's machine representation.
+pub fn narrow_machine_integer(
+    inout builder: B,
+    source: u64,
+    target: u64,
+    in lean_type: Str,
+    operand: T
+) -> (T, T) {
+    let exact = if kind_signed(source) {
+        project_fixed(inout builder, operand, in "toInt")
+    } else {
+        let natural = project_fixed(inout builder, operand, in "toNat");
+        gapp1(inout builder, in "Int", in "ofNat", natural)
+    };
+    let minimum = if kind_signed(target) {
+        negative(inout builder, in min_text(target))
+    } else {
+        nat_u64(inout builder, 0)
+    };
+    let maximum = nat_text(inout builder, in max_text(target));
+    let lower = binary(inout builder, OP_LE, minimum, exact);
+    let upper = binary(inout builder, OP_LE, exact, maximum);
+    let both = binary(inout builder, OP_AND, lower, upper);
+    let fits = decide(inout builder, both);
+    let converted = if kind_signed(target) {
+        gapp1(inout builder, in lean_type, in "ofInt", exact)
+    } else {
+        let natural = gapp1(inout builder, in "Int", in "toNat", exact);
+        gapp1(inout builder, in lean_type, in "ofNat", natural)
+    };
+    (fits, converted)
 }

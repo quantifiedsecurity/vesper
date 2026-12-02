@@ -370,10 +370,17 @@ fn checked_zero_divisor(
 }
 
 fn checked_machine_kind(instruction: &Instruction) -> Option<IntegerKind> {
-    let Type::Named(name, args) = &instruction.ty else {
+    if !instruction.fallible {
+        return None;
+    }
+    machine_kind(&instruction.ty)
+}
+
+fn machine_kind(ty: &Type) -> Option<IntegerKind> {
+    let Type::Named(name, args) = ty else {
         return None;
     };
-    if !instruction.fallible || !args.is_empty() {
+    if !args.is_empty() {
         return None;
     }
     IntegerKind::from_name(name).filter(|kind| !kind.wide())
@@ -383,20 +390,52 @@ fn fails_with(failure: Option<&Type>, expected: &str) -> bool {
     matches!(failure, Some(Type::Named(name, args)) if name == expected && args.is_empty())
 }
 
-fn checked_binary_overflow(
+fn overflow_kind(
     world: &World,
     instruction: &Instruction,
     failure: Option<&Type>,
 ) -> Option<IntegerKind> {
     let key = (instruction.span.start, instruction.span.end);
-    if !matches!(&instruction.op, Op::Binary(op, ..) if matches!(op.as_str(), "+" | "-" | "*"))
-        || !fails_with(failure, crate::numeric::OVERFLOW_TYPE)
+    if !fails_with(failure, crate::numeric::OVERFLOW_TYPE)
         || world.partial_ops.contains(&key)
         || !world.overflow_ops.contains(&key)
     {
         return None;
     }
     checked_machine_kind(instruction)
+}
+
+fn checked_arithmetic_overflow(
+    world: &World,
+    instruction: &Instruction,
+    failure: Option<&Type>,
+) -> Option<IntegerKind> {
+    let kind = overflow_kind(world, instruction, failure)?;
+    match &instruction.op {
+        Op::Binary(op, ..) if matches!(op.as_str(), "+" | "-" | "*") => Some(kind),
+        Op::Unary(op, _) if op == "-" && kind.signed() => Some(kind),
+        _ => None,
+    }
+}
+
+fn checked_narrowing(
+    world: &World,
+    f: &FunctionIr,
+    instruction: &Instruction,
+    failure: Option<&Type>,
+) -> Option<(IntegerKind, IntegerKind, ValueId)> {
+    let Op::Unary(operation, operand) = &instruction.op else {
+        return None;
+    };
+    let (crate::numeric::Conversion::Narrow, target) = crate::numeric::conversion(operation)?
+    else {
+        return None;
+    };
+    if overflow_kind(world, instruction, failure)? != target {
+        return None;
+    }
+    let source = machine_kind(f.values.get(operand)?)?;
+    Some((source, target, *operand))
 }
 
 /// Return structured declarations, leaving rendering to the module boundary.
@@ -415,7 +454,8 @@ pub(crate) fn extract_function_nodes(
                         if item == &i.ty && declared_error == error));
             }
             if checked_zero_divisor(world, i, failure).is_some()
-                || checked_binary_overflow(world, i, failure).is_some()
+                || checked_arithmetic_overflow(world, i, failure).is_some()
+                || checked_narrowing(world, f, i, failure).is_some()
             {
                 return false;
             }
@@ -1012,6 +1052,29 @@ impl Emitter<'_> {
         })
     }
     fn instruction(&self, i: &Instruction, out: &mut Vec<DoStatement>) -> Result<(), String> {
+        let mut narrowed = None;
+        if let Some(divisor) = checked_zero_divisor(self.world, i, self.failure) {
+            self.sync_frame(out)?;
+            out.push(crate::lean::zero_divisor_check(value(divisor)?));
+        } else if let Some(kind) = checked_arithmetic_overflow(self.world, i, self.failure) {
+            let in_range = match &i.op {
+                Op::Unary(_, operand) => {
+                    nodes::in_range("neg", kind, value(*operand)?, Term::Tuple(vec![]))
+                }
+                Op::Binary(op, a, b) => nodes::in_range(op, kind, value(*a)?, value(*b)?),
+                _ => None,
+            }
+            .ok_or("missing Lean range check for generator arithmetic")?;
+            self.sync_frame(out)?;
+            out.push(crate::lean::overflow_check(in_range));
+        } else if let Some((source, target, operand)) =
+            checked_narrowing(self.world, self.f, i, self.failure)
+        {
+            let (fits, converted) = nodes::narrow_machine_integer(source, target, value(operand)?)?;
+            self.sync_frame(out)?;
+            out.push(crate::lean::overflow_check(fits));
+            narrowed = Some(converted);
+        }
         let rhs = match &i.op {
             Op::Constant(l) => Term::Ascribe {
                 value: Box::new(nodes::typed_literal(l, &i.ty)?),
@@ -1144,6 +1207,7 @@ impl Emitter<'_> {
             {
                 return Err(crate::float_math::lean_refusal(op).unwrap());
             }
+            Op::Unary(..) if let Some(converted) = narrowed => converted,
             Op::Unary(op, v) => Term::Unary {
                 op: match op.as_str() {
                     "-" => syntax::UnaryOp::Neg,
@@ -1153,15 +1217,6 @@ impl Emitter<'_> {
                 value: Box::new(value(*v)?),
             },
             Op::Binary(op, a, b) => {
-                if let Some(divisor) = checked_zero_divisor(self.world, i, self.failure) {
-                    self.sync_frame(out)?;
-                    out.push(crate::lean::zero_divisor_check(value(divisor)?));
-                } else if let Some(kind) = checked_binary_overflow(self.world, i, self.failure) {
-                    let in_range = nodes::in_range(op, kind, value(*a)?, value(*b)?)
-                        .ok_or("missing Lean range check for generator arithmetic")?;
-                    self.sync_frame(out)?;
-                    out.push(crate::lean::overflow_check(in_range));
-                }
                 let op = crate::numeric::wrapping_intrinsic(op).unwrap_or(op);
                 if let Some(op) = match op {
                     "<" => Some(syntax::BinaryOp::Lt),

@@ -158,6 +158,28 @@ fn generator_binary_overflow_raises_and_fuses_in_lean() {
 }
 
 #[test]
+fn generator_negation_raises_on_signed_minimum_and_fuses_in_lean() {
+    assert_eq!(
+        agrees_with_proofs(
+            include_str!("fixtures/lean_extract/generator_negation.ves"),
+            &[]
+        ),
+        "4"
+    );
+}
+
+#[test]
+fn generator_narrowing_checks_both_bounds_and_fuses_in_lean() {
+    assert_eq!(
+        agrees_with_proofs(
+            include_str!("fixtures/lean_extract/generator_narrowing.ves"),
+            &[]
+        ),
+        "11"
+    );
+}
+
+#[test]
 fn early_return_preserves_current_inout_state_in_lean() {
     agrees(
         r#"

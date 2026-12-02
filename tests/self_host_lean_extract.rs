@@ -831,25 +831,39 @@ fn generator_overflow_extraction_matches_rust() {
     std::thread::Builder::new()
         .stack_size(EXTRACTOR_STACK_BYTES)
         .spawn(|| {
-            let source = include_str!("fixtures/lean_extract/generator_overflow.ves");
-            let parsed = vesper::parser::parse(source);
-            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-            let checked = vesper::check::check(&parsed.module);
-            assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
-            let rust = rust_cfg_text(&checked.world);
-            assert!(rust.contains("partial def «$block__generator_frame_values::next"));
-            assert_eq!(
-                rust.matches("«Effect_Fail».«raise» «ArithOverflow».«mk»")
-                    .count(),
-                3
-            );
-            let port =
-                vesper_cfg_text(&checked.world, true).expect("encode generator overflow CFG");
-            assert_eq!(first_difference(&rust, &port), None);
-            let rust = rust_module_text(&checked.world);
-            let port =
-                vesper_module_text(&checked.world, true).expect("encode generator overflow module");
-            assert_eq!(first_difference(&rust, &port), None);
+            for (source, checks) in [
+                (
+                    include_str!("fixtures/lean_extract/generator_overflow.ves"),
+                    3,
+                ),
+                (
+                    include_str!("fixtures/lean_extract/generator_negation.ves"),
+                    1,
+                ),
+                (
+                    include_str!("fixtures/lean_extract/generator_narrowing.ves"),
+                    4,
+                ),
+            ] {
+                let parsed = vesper::parser::parse(source);
+                assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+                let checked = vesper::check::check(&parsed.module);
+                assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+                let rust = rust_cfg_text(&checked.world);
+                assert!(rust.contains("partial def «$block__generator_frame_values::next"));
+                assert_eq!(
+                    rust.matches("«Effect_Fail».«raise» «ArithOverflow».«mk»")
+                        .count(),
+                    checks
+                );
+                let port =
+                    vesper_cfg_text(&checked.world, true).expect("encode generator overflow CFG");
+                assert_eq!(first_difference(&rust, &port), None);
+                let rust = rust_module_text(&checked.world);
+                let port = vesper_module_text(&checked.world, true)
+                    .expect("encode generator overflow module");
+                assert_eq!(first_difference(&rust, &port), None);
+            }
         })
         .expect("start generator overflow extraction test")
         .join()
