@@ -449,14 +449,14 @@ fn machine_integer_conversion(
 fn total_machine_conversion(
     f: &FunctionIr,
     instruction: &Instruction,
-) -> Option<(IntegerKind, IntegerKind, ValueId)> {
+) -> Option<(Conversion, IntegerKind, IntegerKind, ValueId)> {
     if instruction.fallible {
         return None;
     }
     let (conversion, source, target, operand) = machine_integer_conversion(f, instruction)?;
-    (conversion == Conversion::Wrapping
+    (matches!(conversion, Conversion::Wrapping | Conversion::Saturating)
         || (conversion == Conversion::Widen && source.widens_to(target)))
-    .then_some((source, target, operand))
+    .then_some((conversion, source, target, operand))
 }
 
 /// Return structured declarations, leaving rendering to the module boundary.
@@ -1230,9 +1230,15 @@ impl Emitter<'_> {
             }
             Op::Unary(..) if let Some(converted) = narrowed => converted,
             Op::Unary(..)
-                if let Some((source, target, operand)) = total_machine_conversion(self.f, i) =>
+                if let Some((conversion, source, target, operand)) =
+                    total_machine_conversion(self.f, i) =>
             {
-                nodes::total_machine_integer(source, target, value(operand)?)?
+                let operand = value(operand)?;
+                if conversion == Conversion::Saturating {
+                    nodes::saturating_machine_integer(source, target, operand)?
+                } else {
+                    nodes::total_machine_integer(source, target, operand)?
+                }
             }
             Op::Unary(op, v) => Term::Unary {
                 op: match op.as_str() {

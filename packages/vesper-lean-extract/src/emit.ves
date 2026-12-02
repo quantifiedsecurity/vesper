@@ -17,7 +17,7 @@ use @vesper/check-data::world::{Adt, Variant, World, constructor};
 use @vesper/place-ir::{InstRow, Program};
 use self::arithmetic::{
     int_kind, integer_widens_to, narrow_machine_integer, overflow_check, overflow_guard,
-    total_machine_integer
+    saturating_machine_integer, total_machine_integer
 };
 use self::build::{
     B, B_EXPLICIT, B_IMPLICIT, B_INSTANCE, D_DEF, FAIL_CLASS, K_PARTIAL, OP_ADD, OP_BOOL_AND,
@@ -46,6 +46,13 @@ const FAILURE_BLOCK_ARGS: u64 = 2;
 const SYNC_AND_CALL_STATEMENTS: u64 = 2;
 const WIDEN_PREFIX: Str = "widen_";
 const WRAPPING_PREFIX: Str = "wrapping_";
+const SATURATING_PREFIX: Str = "saturating$";
+
+copy enum CastMode {
+    Checked,
+    OfInt,
+    Saturating,
+}
 
 // What the emitter reads besides the builder and the type table.
 pub struct X {
@@ -1285,27 +1292,32 @@ fn total_integer_conversion(
     in env: X,
     in func: Fun,
     inst: InstRow
-) -> bool {
+) -> Option[CastMode] {
     if inst.op != Op::Unary
         || inst.fallible != 0
         || !machine_integer(in types, in env.world, inst.ty)
     {
-        return false;
+        return Option::None;
     }
     let source = func.value_ty(env.program.op(inc(inst.a)));
     if !machine_integer(in types, in env.world, source) {
-        return false;
+        return Option::None;
     }
     let operation = n32(env.program.op(inst.a));
     let target_name = types.node(inst.ty).name;
-    if conversion_opcode(in builder.names, operation, target_name, in WRAPPING_PREFIX) {
-        return true;
+    if conversion_opcode(in builder.names, operation, target_name, in SATURATING_PREFIX) {
+        return Option::Some(CastMode::Saturating);
     }
-    conversion_opcode(in builder.names, operation, target_name, in WIDEN_PREFIX)
-        && integer_widens_to(
-            int_kind(in builder, in types, source),
-            int_kind(in builder, in types, inst.ty)
-        )
+    if conversion_opcode(in builder.names, operation, target_name, in WRAPPING_PREFIX)
+        || (conversion_opcode(in builder.names, operation, target_name, in WIDEN_PREFIX)
+            && integer_widens_to(
+                int_kind(in builder, in types, source),
+                int_kind(in builder, in types, inst.ty)
+            ))
+    {
+        return Option::Some(CastMode::OfInt);
+    }
+    Option::None
 }
 
 fn integer_conversion_instruction(
@@ -1314,7 +1326,7 @@ fn integer_conversion_instruction(
     in env: X,
     in func: Fun,
     inst: InstRow,
-    checked: bool
+    mode: CastMode
 ) {
     let operand_id = env.program.op(inc(inst.a));
     let source = int_kind(in builder, in types, func.value_ty(operand_id));
@@ -1323,19 +1335,32 @@ fn integer_conversion_instruction(
     let scratch = builder.at();
     value(inout builder, operand_id);
     let operand = builder.since(scratch);
-    let (guard, converted) = if checked {
-        let (fits, converted) = narrow_machine_integer(
-            inout builder,
-            source,
-            target,
-            in lean_type,
-            operand
-        );
-        let guard = overflow_guard(inout builder, fits);
-        (Option::Some(guard), converted)
-    } else {
-        let converted = total_machine_integer(inout builder, source, in lean_type, operand);
-        (Option::None, converted)
+    let (guard, converted) = match mode {
+        CastMode::Checked => {
+            let (fits, converted) = narrow_machine_integer(
+                inout builder,
+                source,
+                target,
+                in lean_type,
+                operand
+            );
+            let guard = overflow_guard(inout builder, fits);
+            (Option::Some(guard), converted)
+        },
+        CastMode::OfInt => {
+            let converted = total_machine_integer(inout builder, source, in lean_type, operand);
+            (Option::None, converted)
+        },
+        CastMode::Saturating => {
+            let converted = saturating_machine_integer(
+                inout builder,
+                source,
+                target,
+                in lean_type,
+                operand
+            );
+            (Option::None, converted)
+        },
     };
 
     let start = builder.at();
@@ -1524,20 +1549,23 @@ fn instruction(
             in env,
             in emitter.func,
             inst,
-            true
+            CastMode::Checked
         );
         return inc(SYNC_AND_CALL_STATEMENTS);
     }
-    if total_integer_conversion(in builder, in types, in env, in emitter.func, inst) {
-        integer_conversion_instruction(
-            inout builder,
-            in types,
-            in env,
-            in emitter.func,
-            inst,
-            false
-        );
-        return 1;
+    match total_integer_conversion(in builder, in types, in env, in emitter.func, inst) {
+        Option::Some(mode) => {
+            integer_conversion_instruction(
+                inout builder,
+                in types,
+                in env,
+                in emitter.func,
+                inst,
+                mode
+            );
+            return 1;
+        },
+        Option::None => {},
     }
     let divisor = checked_zero_divisor(
         in env.program,

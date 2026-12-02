@@ -876,22 +876,35 @@ fn generator_integer_casts_extraction_matches_rust() {
     std::thread::Builder::new()
         .stack_size(EXTRACTOR_STACK_BYTES)
         .spawn(|| {
-            let source = include_str!("fixtures/lean_extract/generator_integer_casts.ves");
-            let parsed = vesper::parser::parse(source);
-            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-            let checked = vesper::check::check(&parsed.module);
-            assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
-            let rust = rust_cfg_text(&checked.world);
-            assert!(rust.contains("partial def «$block__generator_frame_values::next"));
-            assert!(rust.contains("_root_.«UInt64».«ofInt»"));
-            assert!(rust.contains("_root_.«Int8».«ofInt»"));
-            assert!(!rust.contains("$sync"));
-            let port = vesper_cfg_text(&checked.world, true).expect("encode generator cast CFG");
-            assert_eq!(first_difference(&rust, &port), None);
-            let rust = rust_module_text(&checked.world);
-            let port =
-                vesper_module_text(&checked.world, true).expect("encode generator cast module");
-            assert_eq!(first_difference(&rust, &port), None);
+            for (source, clamps) in [
+                (
+                    include_str!("fixtures/lean_extract/generator_integer_casts.ves"),
+                    0,
+                ),
+                (
+                    include_str!("fixtures/lean_extract/generator_saturating_casts.ves"),
+                    9,
+                ),
+            ] {
+                let parsed = vesper::parser::parse(source);
+                assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+                let checked = vesper::check::check(&parsed.module);
+                assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+                let rust = rust_cfg_text(&checked.world);
+                assert!(rust.contains("partial def «$block__generator_frame_values::next"));
+                assert!(rust.contains("_root_.«UInt64».«ofInt»"));
+                assert!(rust.contains("_root_.«Int8».«ofInt»"));
+                assert_eq!(rust.matches("_root_.«Max».«max»").count(), clamps);
+                assert_eq!(rust.matches("_root_.«Min».«min»").count(), clamps);
+                assert!(!rust.contains("$sync"));
+                let port =
+                    vesper_cfg_text(&checked.world, true).expect("encode generator cast CFG");
+                assert_eq!(first_difference(&rust, &port), None);
+                let rust = rust_module_text(&checked.world);
+                let port =
+                    vesper_module_text(&checked.world, true).expect("encode generator cast module");
+                assert_eq!(first_difference(&rust, &port), None);
+            }
         })
         .expect("start generator cast extraction test")
         .join()

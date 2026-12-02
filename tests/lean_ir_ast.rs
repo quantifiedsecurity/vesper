@@ -191,6 +191,17 @@ fn generator_integer_casts_preserve_values_and_wrapping_after_yield_in_lean() {
 }
 
 #[test]
+fn generator_saturating_casts_clamp_after_yield_in_lean() {
+    assert_eq!(
+        agrees_with_proofs(
+            include_str!("fixtures/lean_extract/generator_saturating_casts.ves"),
+            &[]
+        ),
+        "1"
+    );
+}
+
+#[test]
 fn early_return_preserves_current_inout_state_in_lean() {
     agrees(
         r#"
