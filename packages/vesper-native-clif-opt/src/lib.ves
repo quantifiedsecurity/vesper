@@ -37,6 +37,7 @@ use self::branches::{
     propagate_branch_conditions, sink_compares, thread_branches, thread_constant_param_jumps,
     thread_decided_branches
 };
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
 use @vesper/clif::{Func, inc, n32, read_func, u32_at, u64_at, w};
 use @vesper/clif::codes::{
     CC_EQ, CC_NE, F_STACK_SLOT, NONE, OP_BAND, OP_BITCAST, OP_BOR, OP_BRIF, OP_BXOR, OP_F32CONST,
@@ -1061,12 +1062,95 @@ fn is_cleanup_round(in steps: Slice[u64], start: u64) -> bool {
             == STEP_REMOVE_UNREACHABLE
 }
 
+// Each edit leaves dead rows and table buffers on Stage 2's bump heap, which
+// grows without bound over a long step list on one large function (the
+// hybrid_wasm_backend object step, #5054). Between steps the function is
+// copied into one of two holes reserved below the work area, and the heap is
+// reset to the work area's start: the copy is complete before anything is
+// freed, and the two holes alternate so a copy never overwrites the rows it
+// reads. A hole is this many bytes per byte of input words, at least the
+// minimum and at most the maximum.
+const COMPACT_HOLE_PER_INPUT_BYTE: u64 = 4;
+const COMPACT_HOLE_MIN_BYTES: u64 = 1048576;
+const COMPACT_HOLE_MAX_BYTES: u64 = 805306368;
+// Heap growth since the last copy that makes the next one worth its time.
+const COMPACT_GARBAGE_BYTES: u64 = 134217728;
+// Room kept at a hole's end past a measured copy.
+const COMPACT_SLACK_BYTES: u64 = 4096;
+
+struct Compactor {
+    // the first byte of the work area, above both holes (0: no heap marks)
+    work: u64,
+    hole_a: u64,
+    hole_b: u64,
+    // the hole the next copy goes to
+    to_b: bool,
+    enabled: bool,
+}
+
+fn compactor_new(in words: Slice[u8]) -> Compactor {
+    let off = Compactor { work: 0, hole_a: 0, hole_b: 0, to_b: false, enabled: false };
+    if stage2_heap_mark() == 0 {
+        return off;
+    }
+    let mut hole = wrapping_add(
+        wrapping_mul(words.len(), COMPACT_HOLE_PER_INPUT_BYTE),
+        COMPACT_HOLE_MIN_BYTES
+    );
+    if hole > COMPACT_HOLE_MAX_BYTES {
+        hole = COMPACT_HOLE_MAX_BYTES;
+    }
+    let hole_a = stage2_heap_mark();
+    let mut a = ChunkSeq::new[u8]();
+    a.reserve(hole);
+    let hole_b = stage2_heap_mark();
+    let mut b = ChunkSeq::new[u8]();
+    b.reserve(hole);
+    let work = stage2_heap_mark();
+    Compactor { work: work, hole_a: hole_a, hole_b: hole_b, to_b: false, enabled: true }
+}
+
+// `f` copied into the next hole when enough garbage has built up since the
+// work area began and the copy fits the hole. Only `f` is live above the
+// work area's start when this is called.
+fn compact_func(inout f: Func, inout c: Compactor) {
+    if !c.enabled {
+        return;
+    }
+    let top = stage2_heap_mark();
+    if top < c.work || wrapping_sub(top, c.work) < COMPACT_GARBAGE_BYTES {
+        return;
+    }
+    // Measured at the top first, so that a copy that would not fit the hole
+    // never writes past it.
+    let measured = f.compacted();
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    stage2_heap_reset(top);
+    let (from, room) = if c.to_b {
+        (c.hole_b, wrapping_sub(c.work, c.hole_b))
+    } else {
+        (c.hole_a, wrapping_sub(c.hole_b, c.hole_a))
+    };
+    if wrapping_add(need, COMPACT_SLACK_BYTES) > room {
+        c.enabled = false;
+        return;
+    }
+    let s_top = stage2_heap_swap(from);
+    let copied = f.compacted();
+    let _ = stage2_heap_swap(s_top);
+    stage2_heap_reset(c.work);
+    f = copied;
+    c.to_b = !c.to_b;
+}
+
 // `steps` (all ported) in order on the function `words` encodes: the edit
 // script.
 pub fn run_steps(in words: Slice[u8], in steps: Slice[u64]) -> ChunkSeq[u64] {
+    let mut c = compactor_new(in words);
     let mut f = read_func(in words);
     let mut k: u64 = 0;
     while k < steps.len() {
+        compact_func(inout f, inout c);
         if !is_cleanup_round(in steps, k) {
             run_step(inout f, steps.try_get(k).unwrap_or(STEP_REMOVE_UNREACHABLE));
             k = inc(k);
@@ -1074,7 +1158,9 @@ pub fn run_steps(in words: Slice[u8], in steps: Slice[u64]) -> ChunkSeq[u64] {
         }
         let before = f.edit_word_count();
         merge_blocks(inout f);
+        compact_func(inout f, inout c);
         fold_constant_branches(inout f);
+        compact_func(inout f, inout c);
         remove_unreachable(inout f);
         k = wrapping_add(k, CLEANUP_ROUND_STEPS);
         // These three passes record every edit. A round with no edits

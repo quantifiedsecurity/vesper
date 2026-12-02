@@ -47,8 +47,8 @@ use self::tables::{lower_table_reads, restore_seq_eq};
 pub use self::ffi::{ForeignSource, called_libraries, foreign_source, put_foreign_facts};
 pub use self::handler_facts::{put_handler_facts};
 use self::ffi::{
-    Foreign, add_foreign_decls, close_foreign_ops, define_foreign_consts, foreign_none,
-    foreign_read, rename_foreign_calls
+    Foreign, add_foreign_decls, close_foreign_ops, define_foreign_consts, foreign_is_empty,
+    foreign_none, foreign_read, rename_foreign_calls
 };
 use self::loader::{
     PackageGraph, copy_package_graph, discover_package_graph, encode_discovered_graph_generated,
@@ -810,6 +810,15 @@ fn lower_dir_with_modules(
             },
         }
     };
+    // A second, untouched table for the optimizer's second lowering, made
+    // before the front's mark so that it survives the reset to it: the
+    // first check changes `foreign`, and the front's other state above the
+    // mark does not outlive that reset.
+    let again = if ast_optimize && generated.len() == 0 && foreign_sources.len() != 0 {
+        foreign_read(in foreign_sources)
+    } else {
+        Option::None
+    };
     let mut generated_indices = ChunkSeq::new[u64]();
     profile_heap(profile, in "encode_package_graph");
     let graph = if generated.len() == 0 {
@@ -833,7 +842,7 @@ fn lower_dir_with_modules(
     // The lowerings reset the heap, so they answer their error text by
     // value; `err`'s cell was made before the front's mark and survives.
     if ast_optimize && generated.len() == 0 {
-        let (optimized, optimize_why) = optimize_library_front(sink front);
+        let (optimized, optimize_why) = optimize_library_front_with(sink front, sink again);
         return match optimized {
             Option::Some(f) => {
                 let (lowered, why) = stage2_lower_library_front(sink f);
@@ -964,6 +973,15 @@ fn check_library_front(
 pub fn optimize_library_front(
     sink front: LibraryFront
 ) -> (Option[LibraryFront], ChunkSeq[u8]) eff [Ffi[StdFs]] {
+    optimize_library_front_with(sink front, Option::None)
+}
+
+// `optimize_library_front` with an untouched copy of the front's import
+// table (made below the front's mark) for the second lowering.
+fn optimize_library_front_with(
+    sink front: LibraryFront,
+    sink again: Option[Foreign]
+) -> (Option[LibraryFront], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let shared = has_declarations(in front);
     let retain = front.scratch != 0;
     // The first lowering resets the heap to the front's mark, which frees
@@ -1034,7 +1052,24 @@ pub fn optimize_library_front(
             Option::None => break,
         }
     }
-    let foreign = first.foreign;
+    // The second lowering resets to the first one's mark and reuses its
+    // front hole when nothing the first pass left above the mark is still
+    // needed: that frees the first check, the first assembly and these
+    // modules together. The import table must then be one made below the
+    // mark: the untouched copy, or an empty one, rebuilt after the reset
+    // (`lower_assembled_dir`).
+    let (foreign, scratch) = match again {
+        Option::Some(fresh) => if retain {
+            (fresh, mark)
+        } else {
+            (first.foreign, scratch)
+        },
+        Option::None => if retain && foreign_is_empty(in first.foreign) {
+            (first.foreign, mark)
+        } else {
+            (first.foreign, scratch)
+        },
+    };
     let declarations = if shared {
         Option::Some(collect_program(in mods))
     } else {
@@ -1181,6 +1216,10 @@ fn lower_assembled_dir(
         return (Option::None, err);
     }
     profile_heap(profile, in "move_frontend_tables");
+    // An empty import table is rebuilt after the move: the move resets the
+    // heap, which frees a table made above the front's mark, and an empty
+    // one holds nothing to lose.
+    let foreign_empty = foreign_is_empty(in foreign);
     let (ir_ast, names0, types0, world0, sugar, dyn_out) = move_lowered_front(
         sink ir_ast,
         sink names0,
@@ -1191,6 +1230,9 @@ fn lower_assembled_dir(
         front_perm,
         m_front
     );
+    if foreign_empty {
+        foreign = foreign_none();
+    }
     profile_heap(profile, in "typecheck");
     let mut err = ChunkSeq::new[u8]();
     let (names, types, world, call_rows, call_pairs, bad_sugar) = typecheck_ast(
