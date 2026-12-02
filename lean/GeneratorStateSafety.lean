@@ -1,6 +1,6 @@
 -- A model of generator resumption and owned slot extraction (manuscript §8.6).
 -- The abstract drivers model ownership transitions. PollCfg validates a
--- phase projection of a lowered affine polling graph.
+-- phase and resume-dispatch projection of a lowered affine polling graph.
 namespace Vesper.Generator
 
 structure Frame (Slots : Type) where
@@ -238,22 +238,24 @@ namespace PollCfg
 
 inductive Phase where
   | entry
+  | captured
   | fused
-  | published
+  | published (label : Nat)
   deriving DecidableEq
 
 inductive Action where
   | readResume
   | fuse
   | work
-  | publish
+  | publish (label : Nat)
   | administrative
+  deriving DecidableEq
 
 def transfer : Phase → Action → Option Phase
-  | .entry, .readResume => some .entry
-  | .entry, .fuse => some .fused
+  | .entry, .readResume => some .captured
+  | .captured, .fuse => some .fused
   | .fused, .work => some .fused
-  | .fused, .publish => some .published
+  | .fused, .publish label => some (.published label)
   | phase, .administrative => some phase
   | _, _ => none
 
@@ -276,43 +278,85 @@ theorem work_after_fused_prefix (before outgoing : Phase)
 
 inductive Exit where
   | branch (targets : List Nat)
+  | dispatch (arms : List (Nat × Nat)) (idle : Nat)
   | yielded
   | finished
+  deriving DecidableEq
+
+def Exit.successors : Exit → List Nat
+  | .branch targets => targets
+  | .dispatch arms idle => idle :: arms.map Prod.snd
+  | .yielded | .finished => []
 
 structure Block where
   phase : Phase
   code : List Action
   exit : Exit
 
-abbrev Cfg := List (Option Block)
+structure Cfg where
+  blocks : List (Option Block)
+  dispatcher : Nat
 
 def lookup (cfg : Cfg) (pc : Nat) : Option Block :=
-  cfg[pc]?.join
+  cfg.blocks[pc]?.join
 
 def phaseAt (cfg : Cfg) (pc : Nat) : Option Phase :=
   (lookup cfg pc).map Block.phase
 
-def acceptsExit (cfg : Cfg) (outgoing : Phase) : Exit → Bool
-  | .branch targets => targets.all (fun target => decide (phaseAt cfg target = some outgoing))
-  | .yielded => decide (outgoing = .published)
-  | .finished => decide (outgoing = .fused)
+-- A published label must select an explicit arm, never the idle fallback.
+-- `none` represents the negative sentinel stored in a fused frame.
+def dispatchTarget (cfg : Cfg) (resume : Option Nat) : Option Nat :=
+  match lookup cfg cfg.dispatcher with
+  | some ⟨_, _, .dispatch arms idle⟩ =>
+    match resume with
+    | none => some idle
+    | some label => (arms.find? (fun arm => arm.1 == label)).map Prod.snd
+  | _ => none
+
+def acceptsExit (cfg : Cfg) (outgoing : Phase) (exit : Exit) : Bool :=
+  exit.successors.all (fun target => decide (phaseAt cfg target = some outgoing)) &&
+    match exit with
+    | .yielded =>
+      match outgoing with
+      | .published label =>
+        match dispatchTarget cfg (some label) with
+        | some target => decide (phaseAt cfg target = some .fused)
+        | none => false
+      | _ => false
+    | .finished => decide (outgoing = .fused)
+    | .branch _ | .dispatch _ _ => true
 
 def acceptsBlock (cfg : Cfg) (block : Block) : Bool :=
   match actions block.phase block.code with
   | some outgoing => acceptsExit cfg outgoing block.exit
   | none => false
 
+def administrativeOnly (code : List Action) : Bool :=
+  code.all (fun action => decide (action = .administrative))
+
+def acceptsIdle (cfg : Cfg) (idle : Nat) : Bool :=
+  match lookup cfg idle with
+  | some ⟨.fused, code, .finished⟩ => administrativeOnly code
+  | _ => false
+
+def acceptsDispatch (cfg : Cfg) : Bool :=
+  match lookup cfg 0, lookup cfg cfg.dispatcher with
+  | some entry, some ⟨.fused, code, .dispatch arms idle⟩ =>
+    decide (entry.exit = .branch [cfg.dispatcher]) &&
+      (administrativeOnly code && (decide ((arms.map Prod.fst).Nodup) && acceptsIdle cfg idle))
+  | _, _ => false
+
 def accepts (cfg : Cfg) : Bool :=
-  decide (phaseAt cfg 0 = some .entry) &&
-    cfg.all (fun row => match row with
+  decide (phaseAt cfg 0 = some .entry) && (acceptsDispatch cfg &&
+    cfg.blocks.all (fun row => match row with
       | some block => acceptsBlock cfg block
-      | none => true)
+      | none => true))
 
 private theorem accepts_lookup (cfg : Cfg) (checked : accepts cfg = true)
     (pc : Nat) (block : Block) (atPc : lookup cfg pc = some block) :
     acceptsBlock cfg block = true := by
-  have rows := (Bool.and_eq_true_iff.mp checked).2
-  cases hit : cfg[pc]? with
+  have rows := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp checked).2).2
+  cases hit : cfg.blocks[pc]? with
   | none => simp [lookup, hit] at atPc
   | some row =>
     have member := List.mem_of_getElem? hit
@@ -324,12 +368,11 @@ private theorem accepts_lookup (cfg : Cfg) (checked : accepts cfg = true)
 -- listed targets is sufficient for paths with arbitrarily many back edges.
 inductive Reaches (cfg : Cfg) : Nat → Phase → Prop where
   | entry : Reaches cfg 0 .entry
-  | branch {pc phase block outgoing targets target} :
+  | branch {pc phase block outgoing target} :
       Reaches cfg pc phase →
       lookup cfg pc = some block →
       actions phase block.code = some outgoing →
-      block.exit = .branch targets →
-      target ∈ targets →
+      target ∈ block.exit.successors →
       Reaches cfg target outgoing
 
 theorem accepted_reachable_phase (cfg : Cfg) (checked : accepts cfg = true)
@@ -337,11 +380,12 @@ theorem accepted_reachable_phase (cfg : Cfg) (checked : accepts cfg = true)
     phaseAt cfg pc = some phase := by
   induction reached with
   | entry => exact of_decide_eq_true (Bool.and_eq_true_iff.mp checked).1
-  | @branch source before block after targets target _ hit walked exits member ih =>
+  | @branch source before block after target _ hit walked member ih =>
     have phaseEq : block.phase = before := by simpa [phaseAt, hit] using ih
     have valid := accepts_lookup cfg checked source block hit
-    have successors : targets.all (fun j => decide (phaseAt cfg j = some after)) = true := by
-      simpa [acceptsBlock, phaseEq, walked, exits, acceptsExit] using valid
+    have allowed : acceptsExit cfg after block.exit = true := by
+      simpa [acceptsBlock, phaseEq, walked] using valid
+    have successors := (Bool.and_eq_true_iff.mp allowed).1
     exact of_decide_eq_true (List.all_eq_true.mp successors target member)
 
 theorem accepted_reachable_exit (cfg : Cfg) (checked : accepts cfg = true)
@@ -364,14 +408,21 @@ theorem accepted_work_is_fused (cfg : Cfg) (checked : accepts cfg = true)
   obtain ⟨outgoing, walked, _⟩ := accepted_reachable_exit cfg checked pc phase reached block hit
   exact work_after_fused_prefix phase outgoing preceding remaining (by simpa [code] using walked)
 
-theorem accepted_yield_publishes (cfg : Cfg) (checked : accepts cfg = true)
+theorem accepted_yield_resumes (cfg : Cfg) (checked : accepts cfg = true)
     (pc : Nat) (phase : Phase) (reached : Reaches cfg pc phase)
     (block : Block) (hit : lookup cfg pc = some block) (exit : block.exit = .yielded) :
-    actions phase block.code = some .published := by
+    ∃ label target, actions phase block.code = some (.published label) ∧
+      dispatchTarget cfg (some label) = some target ∧ phaseAt cfg target = some .fused := by
   obtain ⟨outgoing, walked, allowed⟩ :=
     accepted_reachable_exit cfg checked pc phase reached block hit
-  have eq : outgoing = .published := by simpa [exit, acceptsExit] using allowed
-  simpa [eq] using walked
+  cases outgoing with
+  | entry | captured | fused => simp [exit, acceptsExit, Exit.successors] at allowed
+  | published label =>
+    cases target : dispatchTarget cfg (some label) with
+    | none => simp [exit, acceptsExit, Exit.successors, target] at allowed
+    | some targetPc =>
+      exact ⟨label, targetPc, walked, target,
+        by simpa [exit, acceptsExit, Exit.successors, target] using allowed⟩
 
 theorem accepted_completion_is_fused (cfg : Cfg) (checked : accepts cfg = true)
     (pc : Nat) (phase : Phase) (reached : Reaches cfg pc phase)
@@ -379,8 +430,45 @@ theorem accepted_completion_is_fused (cfg : Cfg) (checked : accepts cfg = true)
     actions phase block.code = some .fused := by
   obtain ⟨outgoing, walked, allowed⟩ :=
     accepted_reachable_exit cfg checked pc phase reached block hit
-  have eq : outgoing = .fused := by simpa [exit, acceptsExit] using allowed
+  have eq : outgoing = .fused := by simpa [exit, acceptsExit, Exit.successors] using allowed
   simpa [eq] using walked
+
+private theorem checked_dispatch (cfg : Cfg) (checked : accepts cfg = true) :
+    ∃ entry code arms idle, lookup cfg 0 = some entry ∧ entry.exit = .branch [cfg.dispatcher] ∧
+      lookup cfg cfg.dispatcher = some ⟨.fused, code, .dispatch arms idle⟩ ∧
+      acceptsIdle cfg idle = true := by
+  have dispatch := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp checked).2).1
+  cases entry : lookup cfg 0 with
+  | none => simp [acceptsDispatch, entry] at dispatch
+  | some entryBlock =>
+    cases selected : lookup cfg cfg.dispatcher with
+    | none => simp [acceptsDispatch, entry, selected] at dispatch
+    | some dispatchBlock =>
+      obtain ⟨phase, code, exit⟩ := dispatchBlock
+      cases phase <;> cases exit <;> simp [acceptsDispatch, entry, selected] at dispatch
+      rename_i arms idle
+      exact ⟨entryBlock, code, arms, idle, rfl, dispatch.1, rfl, dispatch.2.2.2⟩
+
+theorem accepted_entry_dispatches_fused (cfg : Cfg) (checked : accepts cfg = true) :
+    ∃ entry, lookup cfg 0 = some entry ∧ entry.exit = .branch [cfg.dispatcher] ∧
+      actions .entry entry.code = some .fused := by
+  obtain ⟨entry, _, _, _, hit, exit, selected, _⟩ := checked_dispatch cfg checked
+  obtain ⟨outgoing, walked, allowed⟩ := accepted_reachable_exit cfg checked 0 .entry .entry entry hit
+  have phase : phaseAt cfg cfg.dispatcher = some outgoing := by
+    simpa [acceptsExit, exit, Exit.successors] using allowed
+  have fused : outgoing = .fused := by simpa [phaseAt, selected, eq_comm] using phase
+  exact ⟨entry, hit, exit, by simpa [fused] using walked⟩
+
+theorem accepted_idle_finishes (cfg : Cfg) (checked : accepts cfg = true) :
+    ∃ target code, dispatchTarget cfg none = some target ∧
+      lookup cfg target = some ⟨.fused, code, .finished⟩ ∧ administrativeOnly code = true := by
+  obtain ⟨_, _, _, idle, _, _, selected, accepted⟩ := checked_dispatch cfg checked
+  cases idleBlock : lookup cfg idle with
+  | none => simp [acceptsIdle, idleBlock] at accepted
+  | some block =>
+    obtain ⟨phase, code, exit⟩ := block
+    cases phase <;> cases exit <;> simp [acceptsIdle, idleBlock] at accepted
+    exact ⟨idle, code, by simp [dispatchTarget, selected], idleBlock, accepted⟩
 
 end PollCfg
 
