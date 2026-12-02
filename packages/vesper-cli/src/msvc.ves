@@ -1,0 +1,275 @@
+// Visual Studio discovery for the Windows link of `vesper build`
+// (`find_msvc_tools::find_tool(MSVC_TARGET, "link.exe")` in
+// src/native_windows.rs, #5466): the installed x64 `link.exe` and the
+// `LIB` and `PATH` it needs outside a developer shell.
+//
+// `vswhere.exe` (installed with Visual Studio 2017 and later) names the
+// newest installation with the x64 C++ tools; its newest MSVC toolset
+// holds `link.exe` and the C runtime libraries, and the newest Windows 10
+// SDK that has the static UCRT holds `ucrt` and `um`.
+use @vesper-std/env::var_bytes;
+use @vesper-std/fs::{IoError, is_file_path};
+use @vesper-std/fs::walk::{entry_count, entry_end, entry_start, list_dir_path};
+use @vesper-std/process::{
+    ProcCommand, arg_bytes, capture, command_path, null, release, spawn, stderr_stream, stdio,
+    stdout as child_stdout, stdout_stream, success, wait
+};
+
+// The environment variable of the 32-bit Program Files directory, and
+// where it is when the variable is not set.
+const PROGRAM_FILES_X86: Str = "ProgramFiles(x86)";
+const PROGRAM_FILES_X86_DEFAULT: Str = "C:\\Program Files (x86)";
+// `vswhere.exe` under Program Files (x86), and its arguments: the newest
+// installation with the x64 C++ tools, as its install path.
+const VSWHERE: Str = "\\Microsoft Visual Studio\\Installer\\vswhere.exe";
+const VSWHERE_LATEST: Str = "-latest";
+const VSWHERE_PRODUCTS: Str = "-products";
+const VSWHERE_ANY_PRODUCT: Str = "*";
+const VSWHERE_REQUIRES: Str = "-requires";
+const VSWHERE_X64_TOOLS: Str = "Microsoft.VisualStudio.Component.VC.Tools.x86.x64";
+const VSWHERE_PROPERTY: Str = "-property";
+const VSWHERE_INSTALL_PATH: Str = "installationPath";
+// Under the installation: the MSVC toolsets, and in one the host x64
+// linker's directory, its `link.exe` and the x64 libraries.
+const MSVC_TOOLSETS: Str = "\\VC\\Tools\\MSVC";
+const MSVC_LINKER_DIR: Str = "\\bin\\Hostx64\\x64";
+const MSVC_LINK: Str = "\\link.exe";
+const MSVC_LIB_DIR: Str = "\\lib\\x64";
+// The Windows 10 SDK under Program Files (x86), its library versions and
+// the x64 libraries of each (the static UCRT marks a usable version).
+const KITS_LIB: Str = "\\Windows Kits\\10\\Lib";
+const UCRT_X64: Str = "\\ucrt\\x64";
+const UM_X64: Str = "\\um\\x64";
+const UCRT_STATIC: Str = "\\libucrt.lib";
+const BACKSLASH: u8 = 92;
+const SEMICOLON: u8 = 59;
+const DOT: u8 = 46;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const DECIMAL_BASE: u64 = 10;
+const NEWLINE: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const SPACE: u8 = 32;
+
+// What was found: the `link.exe` path, its directory (for `PATH`) and the
+// `LIB` value. `found` is false when no installation has them.
+pub struct MsvcTools {
+    pub found: bool,
+    pub link: ChunkSeq[u8],
+    pub bin: ChunkSeq[u8],
+    pub lib: ChunkSeq[u8],
+}
+
+fn push_str(inout r#out: ChunkSeq[u8], in s: Str) {
+    r#out.extend(in s.as_bytes());
+}
+
+// `a` and `b` joined by `middle`.
+fn joined(in a: Slice[u8], in middle: Str, in b: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in a);
+    push_str(inout r#out, in middle);
+    r#out.extend(in b);
+    r#out
+}
+
+// The numeric component `k` of a dotted version (`14.44.35207`): 0 past
+// its last component.
+fn component(in v: Slice[u8], k: u64) -> u64 {
+    let mut index: u64 = 0;
+    let mut value: u64 = 0;
+    for i in 0..v.len() {
+        let b = match v.try_get(i) {
+            Option::Some(b) => b,
+            Option::None => break,
+        };
+        if b == DOT {
+            if index == k {
+                return value;
+            }
+            index = wrapping_add(index, 1);
+            value = 0;
+        } else if b >= DIGIT_ZERO && b <= DIGIT_NINE {
+            value = wrapping_add(
+                wrapping_mul(value, DECIMAL_BASE),
+                widen_u64(wrapping_sub(b, DIGIT_ZERO))
+            );
+        }
+    }
+    if index == k {
+        return value;
+    }
+    0
+}
+
+// The most components a version is compared by.
+const VERSION_COMPONENTS: u64 = 5;
+
+// Whether version `a` is newer than `b`, component by component.
+fn newer(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    for k in 0..VERSION_COMPONENTS {
+        let x = component(in a, k);
+        let y = component(in b, k);
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
+// The newest child directory of `dir` that holds the file `marker` (a
+// path with a leading `\`), or empty.
+fn newest_child(in dir: Slice[u8], in marker: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut best: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let listing = handle Fail[IoError] in {
+        Option::Some(list_dir_path(in dir))
+    } with {
+        return v => v,
+        raise(_e, _) => Option::None,
+    };
+    let entries = match listing {
+        Option::Some(e) => e,
+        Option::None => return best,
+    };
+    for i in 0..entry_count(in entries) {
+        let name = entries.bytes[entry_start(in entries, i)..entry_end(in entries, i)];
+        let child = joined(in dir, in "\\", in name);
+        let probe = joined(in child.as_slice(), in "", in marker);
+        if is_file_path(in probe.as_slice())
+            && (best.len() == 0 || newer(in name, in best.as_slice()))
+        {
+            best = ChunkSeq::new[u8]();
+            best.extend(in name);
+        }
+    }
+    best
+}
+
+// The length of `s` without trailing whitespace.
+fn trimmed(in s: Slice[u8]) -> u64 {
+    let mut n = s.len();
+    loop {
+        if n == 0 {
+            return 0;
+        }
+        let b = match s.try_get(wrapping_sub(n, 1)) {
+            Option::Some(b) => b,
+            Option::None => return 0,
+        };
+        if b != NEWLINE && b != CARRIAGE_RETURN && b != SPACE {
+            return n;
+        }
+        n = wrapping_sub(n, 1);
+    }
+}
+
+// The first line of `s`.
+fn first_line(in s: Slice[u8]) -> u64 {
+    for i in 0..s.len() {
+        match s.try_get(i) {
+            Option::Some(b) => {
+                if b == NEWLINE || b == CARRIAGE_RETURN {
+                    return i;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    s.len()
+}
+
+// The newest Visual Studio installation with the x64 C++ tools, from
+// `vswhere.exe` under `program_files`, or empty.
+fn installation(in program_files: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let vswhere = joined(in program_files, in "", in VSWHERE.as_bytes());
+    let mut none: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !is_file_path(in vswhere.as_slice()) {
+        return none;
+    }
+    let mut command: ProcCommand = command_path(in vswhere.as_slice());
+    arg_bytes(inout command, in VSWHERE_LATEST.as_bytes());
+    arg_bytes(inout command, in VSWHERE_PRODUCTS.as_bytes());
+    arg_bytes(inout command, in VSWHERE_ANY_PRODUCT.as_bytes());
+    arg_bytes(inout command, in VSWHERE_REQUIRES.as_bytes());
+    arg_bytes(inout command, in VSWHERE_X64_TOOLS.as_bytes());
+    arg_bytes(inout command, in VSWHERE_PROPERTY.as_bytes());
+    arg_bytes(inout command, in VSWHERE_INSTALL_PATH.as_bytes());
+    // One captured pipe and the other discarded, so neither can fill.
+    stdio(inout command, stdout_stream(), capture());
+    stdio(inout command, stderr_stream(), null());
+    let mut child = match spawn(sink command) {
+        Result::Ok(child) => child,
+        Result::Err(_) => return none,
+    };
+    let waited = wait(inout child);
+    let text = child_stdout(in child);
+    release(sink child);
+    let ok = match waited {
+        Result::Ok(status) => success(status),
+        Result::Err(_) => false,
+    };
+    if !ok {
+        return none;
+    }
+    let first = first_line(in text.as_slice());
+    let kept = trimmed(in text[0..first]);
+    none.extend(in text[0..kept]);
+    none
+}
+
+// The x64 `link.exe` and its environment from the newest installed
+// Visual Studio with the x64 C++ tools and a Windows 10 SDK, when `needed`
+// (else nothing is looked up and `found` is false).
+pub fn find_msvc_if(needed: bool) -> MsvcTools eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut tools = MsvcTools {
+        found: false,
+        link: ChunkSeq::new[u8](),
+        bin: ChunkSeq::new[u8](),
+        lib: ChunkSeq::new[u8](),
+    };
+    if !needed {
+        return tools;
+    }
+    let program_files = match var_bytes(in PROGRAM_FILES_X86) {
+        Option::Some(v) => v,
+        Option::None => {
+            let mut d: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            push_str(inout d, in PROGRAM_FILES_X86_DEFAULT);
+            d
+        },
+    };
+    let root = installation(in program_files.as_slice());
+    if root.len() == 0 {
+        return tools;
+    }
+    let toolsets = joined(in root.as_slice(), in MSVC_TOOLSETS, in "".as_bytes());
+    let mut marker: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_str(inout marker, in MSVC_LINKER_DIR);
+    push_str(inout marker, in MSVC_LINK);
+    let version = newest_child(in toolsets.as_slice(), in marker.as_slice());
+    if version.len() == 0 {
+        return tools;
+    }
+    let kits = joined(in program_files.as_slice(), in KITS_LIB, in "".as_bytes());
+    let mut ucrt_marker: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_str(inout ucrt_marker, in UCRT_X64);
+    push_str(inout ucrt_marker, in UCRT_STATIC);
+    let sdk = newest_child(in kits.as_slice(), in ucrt_marker.as_slice());
+    if sdk.len() == 0 {
+        return tools;
+    }
+    let toolset = joined(in toolsets.as_slice(), in "\\", in version.as_slice());
+    tools.bin = joined(in toolset.as_slice(), in MSVC_LINKER_DIR, in "".as_bytes());
+    tools.link = joined(in tools.bin.as_slice(), in MSVC_LINK, in "".as_bytes());
+    let sdk_dir = joined(in kits.as_slice(), in "\\", in sdk.as_slice());
+    tools.lib.extend(in toolset.as_slice());
+    push_str(inout tools.lib, in MSVC_LIB_DIR);
+    tools.lib.push(SEMICOLON);
+    tools.lib.extend(in sdk_dir.as_slice());
+    push_str(inout tools.lib, in UCRT_X64);
+    tools.lib.push(SEMICOLON);
+    tools.lib.extend(in sdk_dir.as_slice());
+    push_str(inout tools.lib, in UM_X64);
+    tools.found = true;
+    tools
+}

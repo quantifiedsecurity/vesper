@@ -44,12 +44,13 @@ use @vesper/exe-builder::object::{
     LINK_SUFFIX, OBJECT_BUILT, STEP_IO, beside, object_from_request, park_request, parked_text
 };
 use @vesper-std/env::{os_name, var_bytes};
+use self::msvc::find_msvc_if;
 use @vesper-std/fs::{
     IoError, arch_name, error_text, is_file_path, read_path, remove_file, write_stderr, write_stdout
 };
 use @vesper-std/process::{
-    ProcCommand, arg_bytes, capture, command_path, release, spawn, stderr as child_stderr,
-    stderr_stream, stdio, stdout_stream, success, wait
+    ProcCommand, arg_bytes, capture, command_path, env_bytes, release, spawn,
+    stderr as child_stderr, stderr_stream, stdio, stdout_stream, success, wait
 };
 use self::schema_build::{has_schema_steps, park_schema_request};
 
@@ -130,6 +131,8 @@ const LINKER_FAILED: Str = "native linker failed";
 const DEFAULT_C_DRIVER: Str = "cc";
 const MSVC_LINKER: Str = "link.exe";
 const PATH_VARIABLE: Str = "PATH";
+const LIB_VARIABLE: Str = "LIB";
+const PATH_SEPARATOR: u8 = 59;
 const IMPORT_LIBRARY_SUFFIX: Str = ".lib";
 // A Windows package object's compile: clang on `PATH` for the MSVC target,
 // as `native_windows::assemble` falls back to (cl.exe and MASM are not
@@ -594,8 +597,8 @@ fn plan_needs_more(in plan: Slice[u8]) -> bool {
 }
 
 // The linker a Windows link runs: `linker` when it is not the default
-// `cc`, else the first `lld-link` on `PATH`, else `link.exe` (the Rust
-// CLI's search goes on into the Visual Studio installation).
+// `cc`, else the first `lld-link` on `PATH`, else empty (the caller goes on
+// to the Visual Studio installation, then `link.exe` on `PATH`).
 fn windows_linker(
     in linker: Slice[u8],
     windows_host: bool
@@ -622,7 +625,6 @@ fn windows_linker(
             }
         }
     }
-    r#out.extend(in MSVC_LINKER.as_bytes());
     r#out
 }
 
@@ -636,7 +638,21 @@ fn link_windows(
     in plan: Slice[u8],
     windows_host: bool
 ) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
-    let program = windows_linker(in linker, windows_host);
+    let mut program = windows_linker(in linker, windows_host);
+    // Outside a developer shell `LIB` is unset: borrow the installed Visual
+    // Studio's library paths, and its `link.exe` when no linker was found.
+    let lib_set = match var_bytes(in LIB_VARIABLE) {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+    let tools = find_msvc_if(windows_host && (!lib_set || program.len() == 0));
+    if program.len() == 0 {
+        if tools.found {
+            program.extend(in tools.link.as_slice());
+        } else {
+            program.extend(in MSVC_LINKER.as_bytes());
+        }
+    }
     let flavor = windows_linker_flavor(in program.as_slice());
     let arguments = windows_link_args_nul(flavor, in path, in object);
     let all = arguments.as_slice();
@@ -684,6 +700,19 @@ fn link_windows(
             arg_bytes(inout command, in all[start..i]);
             start = wrapping_add(i, 1);
         }
+    }
+    if tools.found && !lib_set {
+        env_bytes(inout command, in LIB_VARIABLE, in tools.lib.as_slice());
+        let mut search: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        search.extend(in tools.bin.as_slice());
+        match var_bytes(in PATH_VARIABLE) {
+            Option::Some(old) => {
+                search.push(PATH_SEPARATOR);
+                search.extend(in old.as_slice());
+            },
+            Option::None => {},
+        }
+        env_bytes(inout command, in PATH_VARIABLE, in search.as_slice());
     }
     // Each dynamic `.vsys` library's import library (`lib <name> d`).
     let mut at: u64 = 0;
