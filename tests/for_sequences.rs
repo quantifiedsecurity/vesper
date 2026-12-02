@@ -168,6 +168,44 @@ gen fn items(left: u32, right: u64) -> u64 {
 }
 
 #[test]
+fn generator_resumes_float_operands_at_their_declared_widths() {
+    let source = r#"
+gen fn items() -> u64 {
+    let mut state: f32 = 16777216.0f32;
+    let rounded = { yield 2; state } + { state = 3.0f32; yield 3; 1.0f32 };
+    let equal = { yield 5; rounded } == 16777216.0f32;
+    if equal { yield 7; }
+    let doubled: f32 = 2.0 * { yield 0; state };
+    if doubled == 6.0f32 { yield 9; }
+    let quotient = { yield 4; 20.0f64 } / { yield 1; 0.0f64 };
+    if quotient == (1.0f64 / 0.0f64) { yield 11; }
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in items() { total = wrapping_add(total, item); }
+    total
+}
+"#;
+    assert_eq!(differential("generator_float_operands", source), 42);
+}
+
+#[test]
+fn generator_float_operands_reject_mixed_widths() {
+    let checked = checked(
+        r#"
+gen fn items(left: f32, right: f64) -> u64 {
+    let _mixed: f32 = { yield 0; left } + { yield 0; right };
+}
+"#,
+    );
+    assert!(
+        checked.diagnostics.iter().any(|d| d.code == "E0200"),
+        "{:#?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
 fn generator_saves_evaluated_tuple_and_sink_operands_once() {
     let source = r#"
 fn sum(sink left: u64, sink right: u64) -> u64 {
@@ -373,6 +411,38 @@ fn main() -> u64 {
 }
 "#;
     assert_eq!(differential("generator_stream_traits", source), 42);
+}
+
+#[test]
+fn generator_pacts_resolve_float_and_narrow_integer_items() {
+    let source = r#"
+gen fn floats(start: f32) -> f32 {
+    yield start;
+    yield start * 2.0f32;
+}
+gen fn narrow(start: i32) -> i32 {
+    yield start;
+    yield wrapping_add(start, 1);
+}
+fn main() -> u64 {
+    let mut floats = floats(1.25f32);
+    let mut narrow = narrow(-21i32);
+    let a = Stream::next(inout floats);
+    let b = EffStream::next(inout floats);
+    let c = Stream::next(inout narrow);
+    let d = EffStream::next(inout narrow);
+    let float_end = Stream::next(inout floats);
+    let narrow_end = Stream::next(inout narrow);
+    match (a, b, c, d, float_end, narrow_end) {
+        (Option::Some(a), Option::Some(b), Option::Some(c), Option::Some(d),
+            Option::None, Option::None) => {
+            if a == 1.25f32 && b == 2.5f32 && c == -21i32 && d == -20i32 { 42 } else { 0 }
+        }
+        _ => 0,
+    }
+}
+"#;
+    assert_eq!(differential("generator_numeric_item_pacts", source), 42);
 }
 
 #[test]
@@ -601,6 +671,30 @@ fn main() -> u64 {
 }
 "#;
     assert_eq!(differential("generator_fixed_arrays", source), 42);
+}
+
+#[test]
+fn generator_resumes_over_named_immutable_arrays() {
+    let source = r#"
+gen fn items(values: [u64; 4]) -> u64 {
+    for value in values {
+        if value == 0 { continue; }
+        yield value;
+        if value == 20 { break; }
+    }
+    let pairs: [(u64, u64); 2] = [(1, 4), (5, 6)];
+    for (left, right) in pairs { yield wrapping_add(left, right); }
+    yield values[0];
+}
+fn main() -> u64 {
+    let mut cursor = items([3, 0, 20, 100]);
+    let mut sum: u64 = 0;
+    for item in inout cursor { sum = wrapping_add(sum, item); }
+    for _ in inout cursor { return 0; }
+    sum
+}
+"#;
+    assert_eq!(differential("generator_named_arrays", source), 42);
 }
 
 #[test]

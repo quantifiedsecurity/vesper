@@ -9,6 +9,9 @@ use crate::source::SourceWorld;
 use crate::tables::*;
 use std::collections::{BTreeMap, BTreeSet};
 use vesper_core::ast::{Adt, Mode, OS_STR_VIEW_TYPE};
+use vesper_core::numeric::{
+    FloatKind, INTEGER_KINDS, IntegerKind, WIDE_INTEGER_KINDS, float::FLOAT_KINDS,
+};
 use vesper_pact::{
     AssocBound, AssocDecl, AssocIdx, Brand, ConformanceDecl, EffectDecl, EffectId, EffectLabel,
     EffectRow, GenericArg, Goal, ImplDecl, ImplId, ModeScheme, ModeTerm, ModelDecl, ModelId,
@@ -19,12 +22,7 @@ use vesper_pact::{
 /// Largest tuple arity with a builtin constructor.
 pub const MAX_TUPLE_ARITY: usize = 12;
 
-const PRIMITIVES: &[(&str, Mode)] = &[
-    ("u8", Mode::Copy),
-    ("u32", Mode::Copy),
-    ("u64", Mode::Copy),
-    ("i64", Mode::Copy),
-    ("f64", Mode::Copy),
+const NON_NUMERIC_PRIMITIVES: &[(&str, Mode)] = &[
     ("bool", Mode::Copy),
     ("Never", Mode::Copy),
     ("String", Mode::Affine),
@@ -135,10 +133,19 @@ pub(crate) fn lower(
 
     // Types.
     let mut pending: Vec<PendingType<'_>> = vec![];
-    for &(name, _) in PRIMITIVES {
+    let integers = INTEGER_KINDS
+        .into_iter()
+        .chain(WIDE_INTEGER_KINDS)
+        .map(IntegerKind::name);
+    let floats = FLOAT_KINDS.into_iter().map(FloatKind::name);
+    let primitives = integers
+        .chain(floats)
+        .map(|name| (name, Mode::Copy))
+        .chain(NON_NUMERIC_PRIMITIVES.iter().copied());
+    for (name, mode) in primitives {
         pending.push(PendingType {
             path: DefPath::new(builtin.clone(), DefKind::Type, name),
-            origin: TypeOrigin::Primitive,
+            origin: TypeOrigin::Primitive(mode),
             adt: None,
             brands: None,
         });
@@ -338,14 +345,7 @@ pub(crate) fn lower(
         tables.type_index.insert(p.path.clone(), id);
         let package = tables.package_index[&p.path.package];
         let (params, mode) = match (&p.origin, &p.adt) {
-            (TypeOrigin::Primitive, _) => {
-                let m = PRIMITIVES
-                    .iter()
-                    .find(|(n, _)| *n == p.path.name)
-                    .map(|(_, m)| *m)
-                    .unwrap_or(Mode::Linear);
-                (vec![], scheme(m, vec![]))
-            }
+            (TypeOrigin::Primitive(mode), _) => (vec![], scheme(*mode, vec![])),
             (TypeOrigin::Unit, _) => (vec![], scheme(Mode::Copy, vec![])),
             (TypeOrigin::Tuple(k), _) => (
                 (0..*k)

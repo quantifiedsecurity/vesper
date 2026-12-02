@@ -14,7 +14,7 @@ use vesper_pact::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TypeOrigin {
-    Primitive,
+    Primitive(Mode),
     Unit,
     Tuple(usize),
     Adt,

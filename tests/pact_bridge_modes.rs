@@ -10,6 +10,9 @@ mod vesper_pact_bridge;
 use common::*;
 use std::collections::BTreeMap;
 use vesper::ast::{Mode, Type};
+use vesper_core::numeric::{
+    FloatKind, INTEGER_KINDS, IntegerKind, WIDE_INTEGER_KINDS, float::FLOAT_KINDS,
+};
 use vesper_pact_bridge::*;
 
 const MODE_SOURCE: &str = "
@@ -65,6 +68,23 @@ fn pact_mode(s: &CoherentSession, t: &Type) -> Mode {
 
 fn named(n: &str, args: Vec<Type>) -> Type {
     Type::Named(n.into(), args)
+}
+
+#[test]
+fn numeric_primitives_are_copy_in_the_world_and_pact() {
+    let (checked, s) = session();
+    let integers = INTEGER_KINDS
+        .into_iter()
+        .chain(WIDE_INTEGER_KINDS)
+        .map(IntegerKind::ty);
+    for ty in integers.chain(FLOAT_KINDS.into_iter().map(FloatKind::ty)) {
+        assert_eq!(
+            checked.world().mode(&ty, &BTreeMap::new()),
+            Mode::Copy,
+            "{ty}"
+        );
+        assert_eq!(pact_mode(&s, &ty), Mode::Copy, "{ty}");
+    }
 }
 
 #[test]

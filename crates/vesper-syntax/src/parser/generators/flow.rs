@@ -1017,10 +1017,10 @@ impl<'a> Bindings<'a> {
                 self.rename(value, names);
             }
             ExprKind::Binary(op, left, right)
-                if strict_integer_operator(op)
+                if let Some(operator) = NumericOperator::from_spelling(op)
                     && (contains_yield(left) || contains_yield(right)) =>
             {
-                let prelude = self.split_integer_operands(left, right, names);
+                let prelude = self.split_numeric_operands(operator, left, right, names);
                 self.prepend(value, prelude);
             }
             ExprKind::Tuple(values) => {
@@ -1112,15 +1112,20 @@ impl<'a> Bindings<'a> {
                     }),
                     _ => None,
                 };
+                let can_index = match &iter.kind {
+                    ExprKind::Name(name) => {
+                        matches!(ty, Type::Tuple(_))
+                            && self.locals.get(name).is_none_or(|local| !local.mutable)
+                    }
+                    ExprKind::Tuple(_)
+                    | ExprKind::Call { .. }
+                    | ExprKind::Block { .. }
+                    | ExprKind::If { .. }
+                    | ExprKind::Match { .. } => true,
+                    _ => false,
+                };
                 if let Some(item) = indexed_item
-                    && matches!(
-                        iter.kind,
-                        ExprKind::Tuple(_)
-                            | ExprKind::Call { .. }
-                            | ExprKind::Block { .. }
-                            | ExprKind::If { .. }
-                            | ExprKind::Match { .. }
-                    )
+                    && can_index
                 {
                     value.kind = self.owned_indexed_loop(pat, iter, body, &ty, item, names);
                     return;
@@ -1256,8 +1261,9 @@ impl<'a> Bindings<'a> {
         statements
     }
 
-    fn split_integer_operands(
+    fn split_numeric_operands(
         &mut self,
+        operator: NumericOperator,
         left: &mut Expr,
         right: &mut Expr,
         names: &Names,
@@ -1271,9 +1277,7 @@ impl<'a> Bindings<'a> {
             }
             self.rename(operand, names);
             let ty = self.simple_type(operand);
-            if vesper_core::numeric::IntegerKind::from_type(&ty).is_none()
-                || needs_integer_literal_context(operand)
-            {
+            if !operator.accepts(&ty) || needs_numeric_literal_context(operand) {
                 return vec![];
             }
             captures.push((operand, ty));
@@ -1397,7 +1401,16 @@ impl<'a> Bindings<'a> {
         let mut scope = names.clone();
         self.rename_pattern(pat, &mut scope, item_ty, false);
         self.rename(body, &scope);
-        let sequence = self.local(sequence_ty, false, span);
+        let mut statements = Vec::new();
+        let sequence = if let ExprKind::Name(source) = &iter.kind {
+            // The immutable array already has a binding in the frame.
+            source.clone()
+        } else {
+            let source = self.local(sequence_ty, false, span);
+            let value = std::mem::replace(iter, expr(ExprKind::Tuple(vec![]), span));
+            statements.push(bind(&source, sequence_ty.clone(), value, span));
+            source
+        };
         let index_ty = Type::named("u64");
         let index = self.local(&index_ty, true, span);
         let option_ty = Type::Named("Option".into(), vec![item_ty.clone()]);
@@ -1479,13 +1492,13 @@ impl<'a> Bindings<'a> {
             },
             span,
         );
-        let iter = std::mem::replace(iter, expr(ExprKind::Tuple(vec![]), span));
         let mut start = bind(&index, index_ty, integer(0, span), span);
         if let Statement::Let { mutable, .. } = &mut start {
             *mutable = true;
         }
+        statements.push(start);
         ExprKind::Block {
-            statements: vec![bind(&sequence, sequence_ty.clone(), iter, span), start],
+            statements,
             tail: Some(Box::new(expr(ExprKind::Loop(Box::new(poll)), span))),
         }
     }
@@ -1563,6 +1576,21 @@ pub(super) fn estimate_type(
                 conversion_result(op).unwrap_or(Type::Infer)
             }
         }
+        ExprKind::Binary(op, left, right)
+            if let Some(operator) = NumericOperator::from_spelling(op)
+                && !needs_numeric_literal_context(left)
+                && !needs_numeric_literal_context(right) =>
+        {
+            let ty = estimate(left);
+            if operator.accepts(&ty) && ty == estimate(right) {
+                match operator {
+                    NumericOperator::Comparison => Type::named("bool"),
+                    _ => ty,
+                }
+            } else {
+                Type::Infer
+            }
+        }
         ExprKind::Try(operand) => match estimate(operand) {
             Type::Named(name, args) if matches!(name.as_str(), "Result" | "Option") => {
                 args.into_iter().next().unwrap_or(Type::Infer)
@@ -1625,35 +1653,56 @@ fn conversion_result(name: &str) -> Option<Type> {
         })
 }
 
-fn strict_integer_operator(op: &str) -> bool {
-    use vesper_core::numeric;
+#[derive(Clone, Copy)]
+enum NumericOperator {
+    Arithmetic,
+    Comparison,
+    IntegerOnly,
+}
 
-    matches!(
-        op,
-        "+" | "-" | "*" | "/" | "%" | "==" | "!=" | "<" | "<=" | ">" | ">="
-    ) || numeric::is_bit_operator(op)
-        || numeric::wrapping_operator(op).is_some()
-        || numeric::wrapping_shift(op).is_some()
-        || numeric::saturating_operator(op).is_some()
+impl NumericOperator {
+    fn from_spelling(op: &str) -> Option<Self> {
+        use vesper_core::numeric;
+
+        match op {
+            "+" | "-" | "*" | "/" | "%" => Some(Self::Arithmetic),
+            "==" | "!=" | "<" | "<=" | ">" | ">=" => Some(Self::Comparison),
+            _ if numeric::is_bit_operator(op)
+                || numeric::wrapping_operator(op).is_some()
+                || numeric::wrapping_shift(op).is_some()
+                || numeric::saturating_operator(op).is_some() =>
+            {
+                Some(Self::IntegerOnly)
+            }
+            _ => None,
+        }
+    }
+
+    fn accepts(self, ty: &Type) -> bool {
+        use vesper_core::numeric::{FloatKind, IntegerKind};
+
+        IntegerKind::from_type(ty).is_some()
+            || (!matches!(self, Self::IntegerOnly) && FloatKind::from_type(ty).is_some())
+    }
 }
 
 /// A temporary would fix the width of these results before the operator's
 /// usual type context is available. Direct literals can stay in the operator.
-fn needs_integer_literal_context(value: &Expr) -> bool {
+fn needs_numeric_literal_context(value: &Expr) -> bool {
     match &value.kind {
-        ExprKind::Literal(Literal::Int(_)) => true,
-        ExprKind::Block { tail, .. } => tail.as_deref().is_some_and(needs_integer_literal_context),
+        ExprKind::Literal(Literal::Int(_) | Literal::Float(_)) => true,
+        ExprKind::Block { tail, .. } => tail.as_deref().is_some_and(needs_numeric_literal_context),
         ExprKind::If {
             then, otherwise, ..
         } => {
-            needs_integer_literal_context(then)
+            needs_numeric_literal_context(then)
                 || otherwise
                     .as_deref()
-                    .is_some_and(needs_integer_literal_context)
+                    .is_some_and(needs_numeric_literal_context)
         }
         ExprKind::Match { arms, .. } => arms
             .iter()
-            .any(|(_, arm)| needs_integer_literal_context(arm)),
+            .any(|(_, arm)| needs_numeric_literal_context(arm)),
         _ => false,
     }
 }
