@@ -7,11 +7,12 @@
 
 use @vesper/check-data::types::{TyKind, TyPass, display};
 use @vesper/check-data::util::{add, inc, push_decimal, w};
-use self::enc::{ABI_MEMORY, HEAP_MEMORY, Code, ValTy, code_for, code_new, function_bytes, vt};
+use self::enc::{
+    ABI_MEMORY, HEAP_MEMORY, Code, ValTy, VT_F32, code_for, code_new, function_bytes, vt
+};
 use self::err::{
     WErr, E_GENERIC_ENTRY, E_INOUT_ENTRY, E_PLUGIN_ENTRY_SIGNATURE, E_PLUGIN_HOST_CAPABILITY,
-    E_EMPTY_EXPORT_STRUCT, E_NO_WIT_TYPE, E_FLOAT32_EXPORT, E_UNIT_EXPORT, E_NEVER_EXPORT,
-    U_FLOAT32, werr, werr_syms
+    E_EMPTY_EXPORT_STRUCT, E_NO_WIT_TYPE, E_UNIT_EXPORT, E_NEVER_EXPORT, werr, werr_syms
 };
 use self::handlers::{abort_pending};
 use self::lower::{L, body_each, get32};
@@ -54,6 +55,7 @@ const VT_F64: u8 = 124;
 const SLOT_BYTES: i64 = 8;
 const CABI_I16_BYTES: u64 = 2;
 const ALIGN_I16: u64 = 1;
+const ALIGN_WORD: u64 = 2;
 const ALIGN_I64: u64 = 3;
 
 const OP_UNREACHABLE: u8 = 0;
@@ -64,6 +66,7 @@ const OP_DROP: u8 = 26;
 const OP_SELECT: u8 = 27;
 const OP_I32_LOAD: u8 = 40;
 const OP_I64_LOAD: u8 = 41;
+const OP_F32_LOAD: u8 = 42;
 const OP_F64_LOAD: u8 = 43;
 const OP_I32_LOAD8_S: u8 = 44;
 const OP_I32_LOAD8_U: u8 = 45;
@@ -82,7 +85,9 @@ const OP_I64_AND: u8 = 131;
 const OP_I64_GT_U: u8 = 86;
 const OP_I32_WRAP_I64: u8 = 167;
 const OP_I64_EXTEND_I32_U: u8 = 173;
+const OP_I32_REINTERPRET_F32: u8 = 188;
 const OP_I64_REINTERPRET_F64: u8 = 189;
+const OP_F32_REINTERPRET_I32: u8 = 190;
 const OP_F64_REINTERPRET_I64: u8 = 191;
 const OP_I64_EXTEND8_S: u8 = 194;
 const OP_I64_EXTEND16_S: u8 = 195;
@@ -313,6 +318,8 @@ impl Wit {
                 text(inout r#out, in "u8".as_bytes());
             } else if scalar == SC_BOOL {
                 text(inout r#out, in "bool".as_bytes());
+            } else if scalar == SC_F32 {
+                text(inout r#out, in "f32".as_bytes());
             } else if scalar == SC_F64 {
                 text(inout r#out, in "f64".as_bytes());
             } else if scalar == SC_UNIT || scalar == SC_NEVER {
@@ -325,8 +332,6 @@ impl Wit {
                     E_NEVER_EXPORT
                 };
                 Fail::raise(export_err(site));
-            } else if scalar == SC_F32 {
-                Fail::raise(werr(K_UNSUPPORTED, U_FLOAT32, E_FLOAT32_EXPORT));
             } else {
                 Fail::raise(export_err(2));
             }
@@ -555,7 +560,7 @@ fn size_align(inout lowerer: L, ty: u32) -> (u64, u64) eff [Fail[WErr]] {
         if scalar == SC_U16 || scalar == SC_I16 {
             return (CABI_I16_BYTES, CABI_I16_BYTES);
         }
-        if scalar == SC_U32 || scalar == SC_I32 {
+        if scalar == SC_U32 || scalar == SC_I32 || scalar == SC_F32 {
             return (4, 4);
         }
         if scalar == SC_I64 || scalar == SC_U64 || scalar == SC_F64 {
@@ -669,8 +674,8 @@ fn store(
             code.mem(OP_I64_STORE8, 0, offset);
         } else if scalar == SC_U16 || scalar == SC_I16 {
             code.mem(OP_I64_STORE16, ALIGN_I16, offset);
-        } else if scalar == SC_U32 || scalar == SC_I32 {
-            code.mem(OP_I64_STORE32, 2, offset);
+        } else if scalar == SC_U32 || scalar == SC_I32 || scalar == SC_F32 {
+            code.mem(OP_I64_STORE32, ALIGN_WORD, offset);
         } else {
             code.mem(OP_I64_STORE, 3, offset);
         }
@@ -775,7 +780,10 @@ fn single_leaf(inout lowerer: L, ty: u32) -> (u8, u64, u8) eff [Fail[WErr]] {
             return (OP_I32_LOAD16_U, ALIGN_I16, VT_I32);
         }
         if scalar == SC_U32 || scalar == SC_I32 {
-            return (OP_I32_LOAD, 2, VT_I32);
+            return (OP_I32_LOAD, ALIGN_WORD, VT_I32);
+        }
+        if scalar == SC_F32 {
+            return (OP_F32_LOAD, ALIGN_WORD, VT_F32);
         }
         if scalar == SC_F64 {
             return (OP_F64_LOAD, 3, VT_F64);
@@ -817,6 +825,9 @@ fn core_scalar(scalar: u8) -> u8 {
         || scalar == SC_BOOL
     {
         return VT_I32;
+    }
+    if scalar == SC_F32 {
+        return VT_F32;
     }
     if scalar == SC_F64 {
         return VT_F64;
@@ -867,8 +878,14 @@ fn flatten(inout lowerer: L, ty: u32, inout r#out: ChunkSeq[u8]) eff [Fail[WErr]
                 let kind = k_at(in case, i);
                 if i >= joined.len() {
                     joined.push(kind);
-                } else if k_at(in joined, i) != kind {
-                    let ok = joined.try_set(i, VT_I64);
+                } else {
+                    let prior = k_at(in joined, i);
+                    if prior != kind {
+                        // The variant join carries a mixed i32/f32 as i32 bits.
+                        let word = (prior == VT_I32 && kind == VT_F32)
+                            || (prior == VT_F32 && kind == VT_I32);
+                        let ok = joined.try_set(i, if word { VT_I32 } else { VT_I64 });
+                    }
                 }
             }
         }
@@ -973,7 +990,12 @@ fn lift(
             code.get(value);
             code.op(extend);
             code.set(value);
-        } else if scalar == SC_U16 || scalar == SC_U32 || scalar == SC_U8 || scalar == SC_BOOL {
+        } else if scalar == SC_U16
+            || scalar == SC_U32
+            || scalar == SC_U8
+            || scalar == SC_BOOL
+            || scalar == SC_F32
+        {
             code.get(value);
             code.i64_const(if scalar == SC_U16 { LOW16 } else { LOW32 });
             code.op(OP_I64_AND);
@@ -1325,6 +1347,9 @@ pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] ef
         let core_ty = k_at(in core_params, i);
         if core_ty == VT_I32 {
             code.op(OP_I64_EXTEND_I32_U);
+        } else if core_ty == VT_F32 {
+            code.op(OP_I32_REINTERPRET_F32);
+            code.op(OP_I64_EXTEND_I32_U);
         } else if core_ty == VT_F64 {
             code.op(OP_I64_REINTERPRET_F64);
         }
@@ -1363,6 +1388,9 @@ pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] ef
         let core_ty = core_scalar(shape.scalar);
         if core_ty == VT_I32 {
             code.op(OP_I32_WRAP_I64);
+        } else if core_ty == VT_F32 {
+            code.op(OP_I32_WRAP_I64);
+            code.op(OP_F32_REINTERPRET_I32);
         } else if core_ty == VT_F64 {
             code.op(OP_F64_REINTERPRET_I64);
         }
