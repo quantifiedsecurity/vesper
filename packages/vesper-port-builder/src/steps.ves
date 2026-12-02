@@ -18,7 +18,7 @@ use @vesper/export-build::{
     export_selected_files_discovered, optimize_library_front, stage2_lower_library_front
 };
 use @vesper/export-build::native_request::{
-    native_front_end_error, native_request_lowered, native_request_with_discovery
+    native_front_end_error, write_native_request_lowered, write_native_request_with_discovery
 };
 use @vesper/native-lib::{library_object_bytes};
 use @vesper-std/fs::{IoError, read_path, write_path};
@@ -141,28 +141,29 @@ pub fn request_step(
     sink discovery: Option[PackageGraph]
 ) -> u64 eff [Ffi[StdFs]] {
     handle Fail[IoError] in {
-        let (reason, req) = if has_request {
-            (OBJECT_BUILT, read_path(in request))
-        } else {
-            let parked = read_path(in object);
-            let n = parked.as_slice().try_read_u64_le(0).unwrap_or(0);
-            let start = WORD_BYTES;
-            let end = wrapping_add(start, n);
-            if end < start || end > parked.len() {
-                (OBJECT_NO_CALLS, ChunkSeq::new[u8]())
-            } else {
-                let (made, req) = native_request_with_discovery(
-                    in root,
-                    in triple,
-                    in parked[start..end],
-                    in parked[end..parked.len()],
-                    sink discovery
-                );
-                (if made { OBJECT_BUILT } else { OBJECT_NO_CALLS }, req)
-            }
-        };
-        write_path(in object, in req.as_slice());
-        reason
+        if has_request {
+            let req = read_path(in request);
+            write_path(in object, in req.as_slice());
+            return OBJECT_BUILT;
+        }
+        let parked = read_path(in object);
+        let n = parked.as_slice().try_read_u64_le(0).unwrap_or(0);
+        let start = WORD_BYTES;
+        let end = wrapping_add(start, n);
+        if end < start || end > parked.len() {
+            let empty = ChunkSeq::new[u8]();
+            write_path(in object, in empty.as_slice());
+            return OBJECT_NO_CALLS;
+        }
+        let made = write_native_request_with_discovery(
+            in root,
+            in triple,
+            in parked[start..end],
+            in parked[end..parked.len()],
+            sink discovery,
+            in object
+        );
+        if made { OBJECT_BUILT } else { OBJECT_NO_CALLS }
     } with {
         return v => v,
         raise(_e, _k) => EXPORT_IO,
@@ -213,12 +214,13 @@ fn request_step_lowered(
         let n = parked.as_slice().try_read_u64_le(0).unwrap_or(0);
         let start = WORD_BYTES;
         let end = wrapping_add(start, n);
-        let (made, request) = if end >= start && end <= parked.len() {
-            native_request_lowered(inout program, in triple, in parked[start..end])
+        let made = if end >= start && end <= parked.len() {
+            write_native_request_lowered(inout program, in triple, in parked[start..end], in object)
         } else {
-            (false, ChunkSeq::new[u8]())
+            let empty = ChunkSeq::new[u8]();
+            write_path(in object, in empty.as_slice());
+            false
         };
-        write_path(in object, in request.as_slice());
         if made { OBJECT_BUILT } else { OBJECT_NO_CALLS }
     } with {
         return v => v,

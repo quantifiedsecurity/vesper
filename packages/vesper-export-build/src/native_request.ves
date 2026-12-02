@@ -6,14 +6,15 @@
 // optimized library for an explicit triple. The Stage 2 port builder
 // (packages/vesper-port-builder) and the hybrid driver's `build --lib`
 // (crates/vesper-hybrid/modules/driver, #1893) both build it here.
+use @vesper-std/fs::{IoError, append_path, write_path};
 use @vesper/codegen-export::iface::{read_iface};
 use @vesper/codegen-export::native::{NativeExports, native_exports};
 use @vesper/stage2::{Lowered};
 use @vesper/stage2::loader::{PackageGraph};
 use self::{target_os};
 use self::calls_input::{
-    CALLS_FEATURES, CALLS_FRONT_END, CALLS_NO_ROOT, CALLS_OK, CallsInput, put_calls_wire,
-    stage2_calls_input_discovered, stage2_library_calls_input_lowered
+    CALLS_FEATURES, CALLS_FRONT_END, CALLS_NO_ROOT, CALLS_OK, CallsInput, calls_wire_len,
+    put_calls_wire, stage2_calls_input_discovered, stage2_library_calls_input_lowered
 };
 
 // The request's header (`native_export::object` and
@@ -42,6 +43,8 @@ const WINDOWS: Str = "windows";
 const LINUX: Str = "linux";
 const DARWIN: Str = "darwin";
 const WORD_BYTES: u64 = 8;
+// The words of the wire written to the request file at a time (1 MiB).
+const WIRE_CHUNK_WORDS: u64 = 131072;
 // Why no calls input was made (`CALLS_*`), for the declined request's text.
 const FRONT_END_WHY: Str = "Stage 2's front end failed: ";
 const FEATURES_WHY: Str = "the calls section needs a feature Stage 2 does not write";
@@ -87,15 +90,8 @@ pub fn append_windows_stack_probes(in triple: Slice[u8], inout flags: ChunkSeq[u
     }
 }
 
-// @vesper/native-lib's request (packages/vesper-native-lib/src/lib.ves
-// and exports.ves) for the library whose interface is `e`, over the calls
-// input `calls`.
-fn request_of(
-    in triple: Slice[u8],
-    in e: NativeExports,
-    in interface: Slice[u8],
-    in calls: CallsInput
-) -> ChunkSeq[u8] {
+// The request's bytes before the calls wire (the header and the exports).
+fn request_prefix(in triple: Slice[u8], in e: NativeExports, in calls: CallsInput) -> ChunkSeq[u8] {
     let mut q: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put_bytes(inout q, in triple);
     let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -112,7 +108,16 @@ fn request_of(
     put_word(inout q, KEEP_CLIF);
     put_word(inout q, SOURCE_LOCATIONS);
     q.extend(in e.exports.as_slice());
-    put_calls_wire(inout q, in calls);
+    q
+}
+
+// The request's bytes after the calls wire.
+fn request_suffix(
+    in triple: Slice[u8],
+    in e: NativeExports,
+    in interface: Slice[u8]
+) -> ChunkSeq[u8] {
+    let mut q: ChunkSeq[u8] = ChunkSeq::new[u8]();
     q.extend(in e.wide.as_slice());
     if e.v2 {
         put_word(inout q, 1);
@@ -129,6 +134,66 @@ fn request_of(
     q
 }
 
+// @vesper/native-lib's request (packages/vesper-native-lib/src/lib.ves
+// and exports.ves) for the library whose interface is `e`, over the calls
+// input `calls`.
+fn request_of(
+    in triple: Slice[u8],
+    in e: NativeExports,
+    in interface: Slice[u8],
+    in calls: CallsInput
+) -> ChunkSeq[u8] {
+    let mut q = request_prefix(in triple, in e, in calls);
+    put_calls_wire(inout q, in calls);
+    let suffix = request_suffix(in triple, in e, in interface);
+    q.extend(in suffix.as_slice());
+    q
+}
+
+// `words` appended to the file `path` as little-endian words, a chunk at a
+// time: the wire is hundreds of MiB for a compiler-sized library, and a
+// request buffer holding it would be a second copy on Stage 2's heap.
+fn append_words(in path: Slice[u8], in words: ChunkSeq[u64]) eff [Ffi[StdFs], Fail[IoError]] {
+    let view = words.as_slice();
+    let mut buf: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](wrapping_mul(
+        WIRE_CHUNK_WORDS,
+        WORD_BYTES
+    ));
+    let mut from: u64 = 0;
+    while from < view.len() {
+        let mut to = wrapping_add(from, WIRE_CHUNK_WORDS);
+        if to > view.len() {
+            to = view.len();
+        }
+        buf.resize(wrapping_mul(wrapping_sub(to, from), WORD_BYTES), 0);
+        let mut at: u64 = 0;
+        for x in view[from..to] {
+            let ok = buf.try_write_u64_le(wrapping_mul(at, WORD_BYTES), x);
+            at = wrapping_add(at, 1);
+        }
+        append_path(in path, in buf.as_slice());
+        from = to;
+    }
+}
+
+// `request_of`'s bytes written to the file `path`, without building them in
+// one buffer: the prefix, the wire's length and words, and the suffix.
+fn write_request(
+    in path: Slice[u8],
+    in triple: Slice[u8],
+    in e: NativeExports,
+    in interface: Slice[u8],
+    in calls: CallsInput
+) eff [Ffi[StdFs], Fail[IoError]] {
+    let mut head = request_prefix(in triple, in e, in calls);
+    put_word(inout head, calls_wire_len(in calls));
+    write_path(in path, in head.as_slice());
+    append_words(in path, in calls.head);
+    append_words(in path, in calls.tail);
+    let tail = request_suffix(in triple, in e, in interface);
+    append_path(in path, in tail.as_slice());
+}
+
 // @vesper/native-lib's request for the library at `root`, whose
 // interface (`native_exports`' input, `ExportFiles.native`) is
 // `interface` and whose root module ends with the instance wrappers
@@ -141,6 +206,36 @@ pub fn native_request(
     in wrappers: Slice[u8]
 ) -> (bool, ChunkSeq[u8]) eff [Ffi[StdFs]] {
     native_request_with_discovery(in root, in triple, in interface, in wrappers, Option::None)
+}
+
+// `native_request_with_discovery`'s request written to the file `path` by
+// `write_request`: whether Stage 2's front end made the calls input. When
+// it did not, the file holds the reason.
+pub fn write_native_request_with_discovery(
+    in root: Slice[u8],
+    in triple: Slice[u8],
+    in interface: Slice[u8],
+    in wrappers: Slice[u8],
+    sink discovery: Option[PackageGraph],
+    in path: Slice[u8]
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let e = native_exports(in interface);
+    let os = target_os(in triple);
+    let calls = stage2_calls_input_discovered(
+        in root,
+        in os.as_slice(),
+        in e.roots.as_slice(),
+        OPTIMIZE,
+        in wrappers,
+        sink discovery
+    );
+    let (made, why) = declined_request(in calls);
+    if !made {
+        write_path(in path, in why.as_slice());
+        return false;
+    }
+    write_request(in path, in triple, in e, in interface, in calls);
+    true
 }
 
 pub fn native_request_with_discovery(
@@ -163,11 +258,16 @@ pub fn native_request_with_discovery(
     request_from_calls(in triple, in e, in interface, in calls)
 }
 
-pub fn native_request_lowered(
+// The request for `program` written to the file `path` by
+// `write_request` (the wire is not copied into a request buffer): whether
+// Stage 2's front end made the calls input. When it did not, the file holds
+// the reason.
+pub fn write_native_request_lowered(
     inout program: Lowered,
     in triple: Slice[u8],
-    in interface: Slice[u8]
-) -> (bool, ChunkSeq[u8]) {
+    in interface: Slice[u8],
+    in path: Slice[u8]
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
     let e = native_exports(in interface);
     let os = target_os(in triple);
     let calls = stage2_library_calls_input_lowered(
@@ -176,7 +276,13 @@ pub fn native_request_lowered(
         in e.roots.as_slice(),
         OPTIMIZE
     );
-    request_from_calls(in triple, in e, in interface, in calls)
+    let (made, why) = declined_request(in calls);
+    if !made {
+        write_path(in path, in why.as_slice());
+        return false;
+    }
+    write_request(in path, in triple, in e, in interface, in calls);
+    true
 }
 
 pub fn native_front_end_error(in err: Slice[u8]) -> ChunkSeq[u8] {
@@ -186,17 +292,13 @@ pub fn native_front_end_error(in err: Slice[u8]) -> ChunkSeq[u8] {
     why
 }
 
-fn request_from_calls(
-    in triple: Slice[u8],
-    in exports: NativeExports,
-    in interface: Slice[u8],
-    in calls: CallsInput
-) -> (bool, ChunkSeq[u8]) {
+// Whether `calls` was made (`CALLS_OK`), or else the text saying why not.
+fn declined_request(in calls: CallsInput) -> (bool, ChunkSeq[u8]) {
     if calls.declined == CALLS_FRONT_END {
         return (false, native_front_end_error(in calls.err.as_slice()));
     }
+    let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if calls.declined != CALLS_OK {
-        let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
         if calls.declined == CALLS_FEATURES {
             why.extend(in FEATURES_WHY.as_bytes());
         } else if calls.declined == CALLS_NO_ROOT {
@@ -204,12 +306,20 @@ fn request_from_calls(
         }
         return (false, why);
     }
-    let req = request_of(
-        in triple,
-        in exports,
-        in interface,
-        in calls
-    );
+    (true, why)
+}
+
+fn request_from_calls(
+    in triple: Slice[u8],
+    in exports: NativeExports,
+    in interface: Slice[u8],
+    in calls: CallsInput
+) -> (bool, ChunkSeq[u8]) {
+    let (made, why) = declined_request(in calls);
+    if !made {
+        return (false, why);
+    }
+    let req = request_of(in triple, in exports, in interface, in calls);
     (true, req)
 }
 
