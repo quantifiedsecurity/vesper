@@ -1,5 +1,5 @@
--- An executable projection for polling a scalar generator with immutable
--- captures. Payload identities remain symbolic during control flow.
+-- An executable projection for polling scalar generators with immutable
+-- captures and a single saved scalar slot.
 namespace Vesper.Generator.PollTrace
 
 inductive Payload where
@@ -10,8 +10,9 @@ inductive Payload where
 inductive Value where
   | label (value : Int)
   | flag (value : Bool)
-  | payload (value : Payload)
-  | item (value : Option Payload)
+  | payload (value : Int64)
+  | item (value : Option Int64)
+  | savedTuple (value : Option Int64)
   | unit
 
 inductive Op where
@@ -19,17 +20,27 @@ inductive Op where
   | readResume
   | readFlag
   | readPayload (payload : Payload)
+  | readSaved
   | readLocal (slot : Nat)
   | writeLocal (slot value : Nat)
   | writeResume (value : Nat)
+  | writeSaved (value : Nat)
   | requireLabel (operand : Nat) (label : Int)
   | someItem (payload : Nat)
+  | wrapSaved (operand : Nat)
+  | restoreSaved (slot operand : Nat)
+  | wrappingAdd (left right : Nat)
+
+inductive Guard where
+  | any
+  | label (expected : Int)
+  | hasSaved
 
 inductive Exit where
   | ret (value : Nat)
   | jump (target : Nat) (args : List Nat)
   | branch (condition yes no : Nat)
-  | dispatch (value : Nat) (arms : List (Option Int × Nat))
+  | dispatch (value : Nat) (arms : List (Guard × Nat))
   | unreachable
 
 structure Block where
@@ -42,29 +53,61 @@ abbrev Graph := List Block
 private def set (values : Nat → Option Value) (dest : Nat) (value : Value) :
     Nat → Option Value := fun id => if id = dest then some value else values id
 
-private structure Machine where
+structure Frame where
   resume : Int
+  saved : Option Int64 := none
+
+private structure Machine where
+  frame : Frame
   enabled : Bool
+  low : Int64
+  high : Int64
   locals : Nat → Option Value := fun _ => none
   values : Nat → Option Value := fun _ => none
 
+private def scalar : Value → Option Int64
+  | .payload value => some value
+  | .label value => some (Int64.ofInt value)
+  | _ => none
+
+private def matchesGuard : Guard → Value → Bool
+  | .any, _ => true
+  | .label expected, .label value => expected == value
+  | .hasSaved, .savedTuple payload => payload.isSome
+  | _, _ => false
+
 private def evalOp (m : Machine) : Op → Option (Value × Machine)
   | .literal value => some (value, m)
-  | .readResume => some (.label m.resume, m)
+  | .readResume => some (.label m.frame.resume, m)
   | .readFlag => some (.flag m.enabled, m)
-  | .readPayload payload => some (.payload payload, m)
+  | .readPayload .low => some (.payload m.low, m)
+  | .readPayload .high => some (.payload m.high, m)
+  | .readSaved => some (.item m.frame.saved, m)
   | .readLocal slot => (m.locals slot).map (fun value => (value, m))
   | .writeLocal slot operand => (m.values operand).map (fun value =>
       (.unit, { m with locals := set m.locals slot value }))
   | .writeResume operand => do
     let .label resume ← m.values operand | none
-    pure (.unit, { m with resume })
+    pure (.unit, { m with frame := { m.frame with resume } })
+  | .writeSaved operand => do
+    let .item saved ← m.values operand | none
+    pure (.unit, { m with frame := { m.frame with saved } })
   | .requireLabel operand label => do
     let .label value ← m.values operand | none
     if value = label then pure (.unit, m) else none
   | .someItem operand => do
-    let .payload payload ← m.values operand | none
+    let payload ← (m.values operand).bind scalar
     pure (.item (some payload), m)
+  | .wrapSaved operand => do
+    let .item saved ← m.values operand | none
+    pure (.savedTuple saved, m)
+  | .restoreSaved slot operand => do
+    let .savedTuple (some payload) ← m.values operand | none
+    pure (.unit, { m with locals := set m.locals slot (.payload payload) })
+  | .wrappingAdd left right => do
+    let a ← (m.values left).bind scalar
+    let b ← (m.values right).bind scalar
+    pure (.payload (a + b), m)
 
 private def execute : List (Nat × Op) → Machine → Option Machine
   | [], m => some m
@@ -77,7 +120,7 @@ private def bindArgs (m : Machine) (params : List Nat) (args : List Value) : Opt
     some { m with values := (params.zip args).foldl (fun values (dest, v) => set values dest v) m.values }
   else none
 
-private def run (graph : Graph) : Nat → Nat → List Value → Machine → Option (Option Payload × Int)
+private def run (graph : Graph) : Nat → Nat → List Value → Machine → Option (Option Int64 × Frame)
   | 0, _, _, _ => none
   | fuel + 1, pc, args, m => do
     let block ← graph[pc]?
@@ -86,7 +129,7 @@ private def run (graph : Graph) : Nat → Nat → List Value → Machine → Opt
     match block.exit with
     | .ret operand =>
       let .item item ← next.values operand | none
-      pure (item, next.resume)
+      pure (item, next.frame)
     | .jump target operands =>
       let passed ← operands.mapM next.values
       run graph fuel target passed next
@@ -94,15 +137,19 @@ private def run (graph : Graph) : Nat → Nat → List Value → Machine → Opt
       let .flag enabled ← next.values operand | none
       run graph fuel (if enabled then yes else no) [] next
     | .dispatch operand arms =>
-      let .label label ← next.values operand | none
-      let (_, target) ← arms.find? (fun (key, _) => key.isNone || key == some label)
+      let value ← next.values operand
+      let (_, target) ← arms.find? (fun (guard, _) => matchesGuard guard value)
       run graph fuel target [] next
     | .unreachable => none
 
+def pollFrame (graph : Graph) (enabled : Bool) (low high : Int64) (frame : Frame) :
+    Option (Option Int64 × Frame) :=
+  run graph graph.length 0 [] { frame, enabled, low, high }
+
 def poll (graph : Graph) (enabled : Bool) (low high : Int64) (resume : Int) :
     Option (Option Int64 × Int) := do
-  let (item, next) ← run graph graph.length 0 [] { resume, enabled }
-  pure (item.map (fun | .low => low | .high => high), next)
+  let (item, next) ← pollFrame graph enabled low high ⟨resume, none⟩
+  pure (item, next.resume)
 
 def trace (step : State → Option (Item × State)) : Nat → State → Option (List Item × State)
   | 0, state => some ([], state)

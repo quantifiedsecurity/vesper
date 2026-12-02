@@ -40,6 +40,19 @@ const ALTERNATE_FRAME: &str = "_generator_frame_alternate";
 const FLAG_CAPTURE: &str = "enabled";
 const LOW_CAPTURE: &str = "low";
 const HIGH_CAPTURE: &str = "high";
+const TALLY: &str = r#"
+gen fn tally(start: i64) -> i64 {
+    let mut current = start;
+    loop {
+        yield current;
+        current = wrapping_add(current, 1);
+    }
+}
+"#;
+const TALLY_FRAME: &str = "_generator_frame_tally";
+const START_CAPTURE: &str = "start";
+const SAVED_FIELD: &str = "$generator_slot_0";
+const WRAPPING_ADD: &str = "wrapping_add";
 
 #[derive(PartialEq, Eq)]
 enum Exit {
@@ -339,27 +352,25 @@ example : accepts idleReenters = false := by decide
     check_lean(&source);
 }
 
-fn initial_resume(constructor: &FunctionIr) -> i128 {
+fn initial_resume(
+    constructor: &FunctionIr,
+    frame_name: &str,
+    captures: &[&str],
+    saves_scalar: bool,
+) -> i128 {
     let [body] = constructor.blocks.as_slice() else {
-        panic!("alternate constructor must construct a frame directly");
+        panic!("constructor must construct a frame directly");
     };
     let Terminator::Return(frame) = body.terminator else {
-        panic!("alternate constructor must return the frame");
+        panic!("constructor must return the frame");
     };
     let Op::Data(name, fields) = defines(body, frame) else {
-        panic!("alternate constructor must return a record");
+        panic!("constructor must return a record");
     };
-    assert_eq!(name, ALTERNATE_FRAME);
-    let [enabled, low, high] = constructor.params.as_slice() else {
-        panic!("alternate constructor must have the three immutable captures");
-    };
-    let captures = [
-        (enabled, FLAG_CAPTURE),
-        (low, LOW_CAPTURE),
-        (high, HIGH_CAPTURE),
-    ];
-    assert_eq!(fields.len(), captures.len() + 1);
-    for (param, field) in captures {
+    assert_eq!(name, frame_name);
+    assert_eq!(constructor.params.len(), captures.len());
+    assert_eq!(fields.len(), captures.len() + 1 + usize::from(saves_scalar));
+    for (param, &field) in constructor.params.iter().zip(captures) {
         assert_eq!(param.name, field);
         let &(_, value) = fields.iter().find(|(name, _)| name == field).unwrap();
         assert!(
@@ -367,14 +378,43 @@ fn initial_resume(constructor: &FunctionIr) -> i128 {
             if root == field && path.is_empty() && projections.is_empty())
         );
     }
+    if saves_scalar {
+        let &(_, saved) = fields.iter().find(|(name, _)| name == SAVED_FIELD).unwrap();
+        assert!(matches!(defines(body, saved), Op::Data(name, fields)
+            if name == OPTION_NONE && fields.is_empty()));
+    }
     let &(_, value) = fields
         .iter()
         .find(|(name, _)| name == GENERATOR_STATE_FIELD)
         .unwrap();
     let Op::Constant(Literal::Int(label)) = defines(body, value) else {
-        panic!("alternate constructor must install a constant resume label");
+        panic!("constructor must install a constant resume label");
     };
     *label
+}
+
+fn saved_binding(pattern: &Pattern) -> Option<&str> {
+    let PatternKind::Tuple(elements) = &pattern.kind else {
+        return None;
+    };
+    let [optional] = elements.as_slice() else {
+        return None;
+    };
+    let PatternKind::Constructor {
+        name,
+        fields,
+        named: false,
+    } = &optional.kind
+    else {
+        return None;
+    };
+    let [(_, payload)] = fields.as_slice() else {
+        return None;
+    };
+    match &payload.kind {
+        PatternKind::Bind(name_in_slot) if name == OPTION_SOME => Some(name_in_slot),
+        _ => None,
+    }
 }
 
 fn project_poll_op(
@@ -398,8 +438,11 @@ fn project_poll_op(
             match path.as_slice() {
                 [field] if field == GENERATOR_STATE_FIELD => ".readResume".into(),
                 [field] if field == FLAG_CAPTURE => ".readFlag".into(),
-                [field] if field == LOW_CAPTURE => ".readPayload .low".into(),
+                [field] if field == LOW_CAPTURE || field == START_CAPTURE => {
+                    ".readPayload .low".into()
+                }
                 [field] if field == HIGH_CAPTURE => ".readPayload .high".into(),
+                [field] if field == SAVED_FIELD => ".readSaved".into(),
                 _ => panic!("unexpected frame capture: {instruction:?}"),
             }
         }
@@ -416,17 +459,36 @@ fn project_poll_op(
             PatternKind::Bind(name) => format!(".writeLocal {} {value}", local(name)),
             PatternKind::Literal(Literal::Int(label)) => format!(".requireLabel {value} ({label})"),
             PatternKind::Wild => ".literal .unit".into(),
-            _ => panic!("unexpected binding: {instruction:?}"),
+            _ => format!(
+                ".restoreSaved {} {value}",
+                local(saved_binding(pattern).unwrap())
+            ),
         },
         Op::Write { place, op, value } => {
             assert_eq!(op, "=");
             if place == state_place {
                 format!(".writeResume {value}")
+            } else if place
+                .strip_prefix(receiver)
+                .and_then(|field| field.strip_prefix('.'))
+                == Some(SAVED_FIELD)
+            {
+                format!(".writeSaved {value}")
             } else {
                 format!(".writeLocal {} {value}", local(place))
             }
         }
         Op::Constant(Literal::Int(label)) => format!(".literal (.label ({label}))"),
+        Op::Binary(op, left, right) if op == WRAPPING_ADD => {
+            assert_eq!(instruction.ty, Type::named("i64"));
+            format!(".wrappingAdd {left} {right}")
+        }
+        Op::Tuple(fields) => {
+            let [payload] = fields.as_slice() else {
+                panic!("saved-state check must have a single slot");
+            };
+            format!(".wrapSaved {payload}")
+        }
         Op::Data(name, fields) if name == OPTION_SOME => {
             let [(_, item)] = fields.as_slice() else {
                 panic!("Some must have a single payload");
@@ -437,7 +499,7 @@ fn project_poll_op(
             ".literal (.item none)".into()
         }
         Op::Unit | Op::Loop => ".literal .unit".into(),
-        _ => panic!("unsupported alternating-poll operation: {instruction:?}"),
+        _ => panic!("unsupported scalar-poll operation: {instruction:?}"),
     }
 }
 
@@ -450,10 +512,11 @@ fn project_poll_exit(terminator: &Terminator) -> String {
             let arms: Vec<_> = arms
                 .iter()
                 .map(|(pattern, block)| match pattern.kind {
-                    PatternKind::Wild => format!("(none, {block})"),
+                    PatternKind::Wild => format!("(.any, {block})"),
                     PatternKind::Literal(Literal::Int(label)) => {
-                        format!("(some ({label}), {block})")
+                        format!("(.label ({label}), {block})")
                     }
+                    _ if saved_binding(pattern).is_some() => format!("(.hasSaved, {block})"),
                     _ => panic!("unexpected resume pattern: {pattern:?}"),
                 })
                 .collect();
@@ -463,13 +526,13 @@ fn project_poll_exit(terminator: &Terminator) -> String {
     }
 }
 
-fn project_poll_trace(function: &FunctionIr) -> String {
+fn project_poll_trace(function: &FunctionIr, frame_name: &str) -> String {
     let [receiver] = function.params.as_slice() else {
         panic!("next must have a single receiver");
     };
     assert_eq!(receiver.pass, Pass::Inout);
     assert!(receiver.projections.is_empty());
-    assert_eq!(receiver.ty, Type::named(ALTERNATE_FRAME));
+    assert_eq!(receiver.ty, Type::named(frame_name));
     assert_eq!(
         function.result,
         Type::Named("Option".into(), vec![Type::named("i64")])
@@ -505,9 +568,14 @@ fn project_poll_trace(function: &FunctionIr) -> String {
 #[test]
 fn lean_proves_compiled_cyclic_poll_traces_for_arbitrary_captures() {
     let program = lower(ALTERNATE);
-    let initial = initial_resume(&program.functions["alternate"]);
+    let initial = initial_resume(
+        &program.functions["alternate"],
+        ALTERNATE_FRAME,
+        &[FLAG_CAPTURE, LOW_CAPTURE, HIGH_CAPTURE],
+        false,
+    );
     let next = &program.functions[&format!("{ALTERNATE_FRAME}::next")];
-    let emitted = project_poll_trace(next);
+    let emitted = project_poll_trace(next, ALTERNATE_FRAME);
 
     // Send each suspension to the valid initial label. This preserves the
     // phase invariants but restarts the loop before yielding its second item.
@@ -533,7 +601,7 @@ fn lean_proves_compiled_cyclic_poll_traces_for_arbitrary_captures() {
     }
     assert_eq!(changed, 2);
     let wrong_phase = project(&wrong_resume);
-    let wrong_resume = project_poll_trace(&wrong_resume);
+    let wrong_resume = project_poll_trace(&wrong_resume, ALTERNATE_FRAME);
 
     // Swap the captured payload reads while keeping the published states.
     let receiver = &next.params[0].name;
@@ -562,7 +630,7 @@ fn lean_proves_compiled_cyclic_poll_traces_for_arbitrary_captures() {
         }
     }
     assert!(saw_low && saw_high);
-    let swapped_payloads = project_poll_trace(&swapped_payloads);
+    let swapped_payloads = project_poll_trace(&swapped_payloads, ALTERNATE_FRAME);
     let mut source = concat!(
         include_str!("../lean/GeneratorStateSafety.lean"),
         "\n",
@@ -582,6 +650,55 @@ private def wrongPhase : Vesper.Generator.PollCfg.Cfg := {wrong_phase}
 example : Vesper.Generator.PollCfg.accepts wrongPhase = true := by decide
 {}"#,
         include_str!("fixtures/lean_extract/cyclic_generator_trace.lean")
+    )
+    .unwrap();
+    check_lean(&source);
+}
+
+#[test]
+fn lean_proves_compiled_cyclic_trace_with_a_mutable_scalar() {
+    let program = lower(TALLY);
+    let initial = initial_resume(
+        &program.functions["tally"],
+        TALLY_FRAME,
+        &[START_CAPTURE],
+        true,
+    );
+    let next = &program.functions[&format!("{TALLY_FRAME}::next")];
+    let emitted = project_poll_trace(next, TALLY_FRAME);
+
+    // Keep the control-flow graph and frame writes while changing the
+    // operand of the actual scalar update.
+    let mut wrong_stride = next.clone();
+    let mut changed = 0;
+    for block in &mut wrong_stride.blocks {
+        let stride = block.instructions.iter().find_map(|inst| match &inst.op {
+            Op::Binary(op, _, stride) if op == WRAPPING_ADD => Some(*stride),
+            _ => None,
+        });
+        if let Some(stride) = stride {
+            let literal = block
+                .instructions
+                .iter_mut()
+                .find(|inst| inst.dest == stride)
+                .unwrap();
+            assert!(matches!(literal.op, Op::Constant(Literal::Int(1))));
+            literal.op = Op::Constant(Literal::Int(2));
+            changed += 1;
+        }
+    }
+    assert_eq!(changed, 1);
+    let wrong_stride = project_poll_trace(&wrong_stride, TALLY_FRAME);
+    let mut source = include_str!("../lean/GeneratorPollTrace.lean").to_owned();
+    writeln!(
+        source,
+        r#"
+open Vesper.Generator.PollTrace
+private def emittedTally : Graph := {emitted}
+private def wrongStride : Graph := {wrong_stride}
+private def tallyEntry : Int := {initial}
+{}"#,
+        include_str!("fixtures/lean_extract/cyclic_generator_scalar_trace.lean")
     )
     .unwrap();
     check_lean(&source);
