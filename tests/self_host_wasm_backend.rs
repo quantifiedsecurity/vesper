@@ -1302,12 +1302,59 @@ fn main() -> bool {
         && drive(20, 1, 18446744073709551615) == 1041
 }
 "#;
+    assert_generator_backend_parity(source, "true");
+}
+
+#[test]
+fn generator_preserves_narrow_integers_across_yields() {
+    let source = r#"
+gen fn steps(start: i32) -> i32 eff [Fail[ArithOverflow]] {
+    let mut current: i32 = start;
+    yield current;
+    current = wrapping_add(current, 1);
+    yield current;
+    yield current + 1;
+}
+fn collect_steps(start: i32) -> (i64, bool) {
+    let mut cursor = steps(start);
+    let mut value: i64 = 0;
+    let failed = handle Fail[ArithOverflow] in {
+        for item in inout cursor { value = wrapping_add(value, widen_i64(item)); }
+        false
+    } with { return value => value, raise(_, _) => true, };
+    let fused = handle Fail[ArithOverflow] in {
+        cursor.next().is_none()
+    } with { return value => value, raise(_, _) => false, };
+    (value, failed && fused)
+}
+gen fn widths(small: i8, medium: i16, word: u16) -> i64 {
+    let signed8: i8 = wrapping_mul(small, 4);
+    let signed16: i16 = wrapping_add(medium, 1);
+    let unsigned16: u16 = wrapping_add(word, 1);
+    yield widen_i64(signed8);
+    yield widen_i64(signed16 >>% 17);
+    yield widen_i64(~unsigned16);
+    yield widen_i64(~signed8);
+    yield widen_i64(wrapping_i16(65535u32));
+}
+fn main() -> bool {
+    let mut total: i64 = 0;
+    for item in widths(32, 32767, 65535) { total = wrapping_add(total, item); }
+    collect_steps(-15) == (-42, false)
+        && collect_steps(2147483646) == (4294967293, true)
+        && collect_steps(2147483647) == (-2147483648, false)
+        && total == 49149
+}
+"#;
+    assert_generator_backend_parity(source, "true");
+}
+
+fn assert_generator_backend_parity(source: &str, expected: &str) {
     let parsed = vesper::parser::parse(source);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let checked = vesper::check::check(&parsed.module);
     assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
-    let expected = evaluate(&checked.world);
-    assert_eq!(expected, "true");
+    assert_eq!(evaluate(&checked.world), expected);
     let port = package().entry("wasm_backend_compile", true);
     for options in configs() {
         let rust = wasm_backend::compile(&checked.world, "main", &options).expect("Rust Wasm");
@@ -1319,10 +1366,7 @@ fn main() -> bool {
         );
         let rust_result = run_main(&rust.component, rust.stack_switching);
         let vesper_result = run_main(&vesper.component, vesper.stack_switching);
-        assert!(
-            same_run(&rust_result, &expected),
-            "Rust Wasm: {rust_result}"
-        );
+        assert!(same_run(&rust_result, expected), "Rust Wasm: {rust_result}");
         assert_eq!(vesper_result, rust_result, "{options:?}");
     }
 }

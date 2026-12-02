@@ -1,7 +1,7 @@
 //! The uniform value representation: every Vesper value is one Wasm `i64`.
 //!
-//! Integers are zero-extended (`u8`, `u32`) or stored as their bits (`u64`,
-//! `i64`), `bool` is 0 or 1, `Unit`/`Never` are 0, `f64` is its IEEE bits and
+//! Narrow integers are sign- or zero-extended, wider integers occupy the
+//! full word, `bool` is 0 or 1, `Unit`/`Never` are 0, `f64` is its IEEE bits and
 //! every aggregate is a pointer into linear memory. An aggregate block is a
 //! sequence of 8-byte slots: tuples and structs store their fields in
 //! declaration order; an enum stores its variant index in slot 0 and the
@@ -33,8 +33,12 @@ pub(crate) const ALIGN_8_LOG2: u32 = 3;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Scalar {
     I64,
+    I32,
+    I16,
+    I8,
     U64,
     U32,
+    U16,
     U8,
     Bool,
     F64,
@@ -46,8 +50,12 @@ impl Scalar {
     pub(crate) fn integer_kind(self) -> Option<IntegerKind> {
         Some(match self {
             Self::I64 => IntegerKind::I64,
+            Self::I32 => IntegerKind::I32,
+            Self::I16 => IntegerKind::I16,
+            Self::I8 => IntegerKind::I8,
             Self::U64 => IntegerKind::U64,
             Self::U32 => IntegerKind::U32,
+            Self::U16 => IntegerKind::U16,
             Self::U8 => IntegerKind::U8,
             _ => return None,
         })
@@ -95,8 +103,12 @@ pub(crate) fn shape(world: &World, ty: &Type) -> Result<Shape, WasmError> {
     Ok(match &ty {
         Type::Named(n, args) => match n.as_str() {
             "i64" => Shape::Scalar(Scalar::I64),
+            "i32" => Shape::Scalar(Scalar::I32),
+            "i16" => Shape::Scalar(Scalar::I16),
+            "i8" => Shape::Scalar(Scalar::I8),
             "u64" => Shape::Scalar(Scalar::U64),
             "u32" => Shape::Scalar(Scalar::U32),
+            "u16" => Shape::Scalar(Scalar::U16),
             "u8" => Shape::Scalar(Scalar::U8),
             "bool" => Shape::Scalar(Scalar::Bool),
             "f64" => Shape::Scalar(Scalar::F64),

@@ -1356,6 +1356,12 @@ fn unsupported_constructs_are_typed_errors() {
         "linear effect Ask { fn ask() -> i64; } fn main() -> i64 { handle Ask in { Ask::ask() } with { return x => x, ask(k) => { let f = || k(1); f() }, } }",
         Unsupported::FirstClassContinuation,
     );
+    for ty in ["i8", "i16", "i32", "u16"] {
+        unsupported(
+            &format!("fn main() -> {ty} {{ 1 }}"),
+            Unsupported::IntegerWidth,
+        );
+    }
 }
 
 #[test]
