@@ -130,6 +130,7 @@ const LINKER_FAILED: Str = "native linker failed";
 const DEFAULT_C_DRIVER: Str = "cc";
 const MSVC_LINKER: Str = "link.exe";
 const PATH_VARIABLE: Str = "PATH";
+const IMPORT_LIBRARY_SUFFIX: Str = ".lib";
 // The Windows linker writes to this process's own streams, not to pipes
 // read after it exits (two captured pipes can fill and hang the link), so
 // its failure message carries no output.
@@ -173,7 +174,7 @@ const NOT_YET_NO_OPT: Str = "--no-opt";
 const NOT_YET_FEATURES: Str = "--target-features";
 const NOT_YET_LINK_SEARCH: Str = "--link-search";
 const NOT_YET_TARGET: Str = "--target ";
-const NOT_YET_WINDOWS_VSYS: Str = "for Windows targets with .vsys libraries or objects";
+const NOT_YET_WINDOWS_VSYS: Str = "for Windows targets with package objects or static .vsys libraries";
 const NOT_YET_COMMAND: Str = "of another command";
 const NOT_YET_FILE: Str = "of a single source file";
 const NOT_YET_HOST: Str = "for this host";
@@ -551,9 +552,10 @@ fn link(
     }
 }
 
-// Whether the link plan names a `lib` or an `obj` line (a program with
-// `.vsys` operations), which needs the std host libraries.
-fn plan_has_libraries(in plan: Slice[u8]) -> bool {
+// Whether the link plan names what the Windows link cannot take yet: an
+// `obj` line (a package object, C source for the host compiler), or a
+// static `lib` (`lib <name> s`). A dynamic `lib` is an import library.
+fn plan_needs_more(in plan: Slice[u8]) -> bool {
     let mut at: u64 = 0;
     loop {
         if at >= plan.len() {
@@ -562,7 +564,13 @@ fn plan_has_libraries(in plan: Slice[u8]) -> bool {
         let end = line_end(in plan, at);
         let line = plan[at..end];
         at = wrapping_add(end, 1);
-        if starts_with(in line, in PLAN_LIB) || starts_with(in line, in PLAN_OBJECT) {
+        if starts_with(in line, in PLAN_OBJECT) {
+            return true;
+        }
+        if starts_with(in line, in PLAN_LIB)
+            && line.len() > wrapping_add(PLAN_LIB.len(), 1)
+            && byte_of(in line, wrapping_sub(line.len(), 1)) == PLAN_STATIC
+        {
             return true;
         }
     }
@@ -608,6 +616,7 @@ fn link_windows(
     in linker: Slice[u8],
     in object: Slice[u8],
     in path: Slice[u8],
+    in plan: Slice[u8],
     windows_host: bool
 ) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
     let program = windows_linker(in linker, windows_host);
@@ -621,6 +630,24 @@ fn link_windows(
             arg_bytes(inout command, in all[start..i]);
             start = wrapping_add(i, 1);
         }
+    }
+    // Each dynamic `.vsys` library's import library (`lib <name> d`).
+    let mut at: u64 = 0;
+    loop {
+        if at >= plan.len() {
+            break;
+        }
+        let end = line_end(in plan, at);
+        let line = plan[at..end];
+        at = wrapping_add(end, 1);
+        if !starts_with(in line, in PLAN_LIB) || line.len() <= wrapping_add(PLAN_LIB.len(), 1) {
+            continue;
+        }
+        let name_at = PLAN_LIB.len();
+        let mut import: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        import.extend(in line[name_at..wrapping_sub(line.len(), 2)]);
+        import.extend(in IMPORT_LIBRARY_SUFFIX.as_bytes());
+        arg_bytes(inout command, in import.as_slice());
     }
     let mut child = match spawn(sink command) {
         Result::Ok(child) => child,
@@ -777,13 +804,19 @@ pub fn run_build(
     let os = target_os(in triple.as_slice());
     let macos = eq(in os.as_slice(), in OS_MACOS_NAME);
     let windows_target = is_windows(in triple.as_slice());
-    if windows_target && plan_has_libraries(in plan.as_slice()) {
+    if windows_target && plan_needs_more(in plan.as_slice()) {
         remove_quietly(in object.as_slice());
         remove_quietly(in plan_path.as_slice());
         return not_yet_str(in NOT_YET_WINDOWS_VSYS);
     }
     let linked = if windows_target {
-        link_windows(in linker.as_slice(), in object.as_slice(), in path.as_slice(), windows_host)
+        link_windows(
+            in linker.as_slice(),
+            in object.as_slice(),
+            in path.as_slice(),
+            in plan.as_slice(),
+            windows_host
+        )
     } else {
         link(
             in linker.as_slice(),
