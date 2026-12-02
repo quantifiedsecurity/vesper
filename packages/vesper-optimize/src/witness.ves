@@ -119,7 +119,10 @@ pub struct Bound {
     kind: u8,
     terms: ChunkSeq[TermRow],
     keys: ChunkSeq[u64],
-    consts: ChunkSeq[i128],
+    // The `i128` constants as two word columns (low, high), so that the
+    // search compares plain words.
+    consts_lo: ChunkSeq[u64],
+    consts_hi: ChunkSeq[u64],
     stack: ChunkSeq[Frame],
     values: ChunkSeq[u32],
     terms_cap: u64,
@@ -137,7 +140,8 @@ pub fn bound_new() -> Bound {
         kind: 0,
         terms: ChunkSeq::new[TermRow](),
         keys: ChunkSeq::new[u64](),
-        consts: ChunkSeq::new[i128](),
+        consts_lo: ChunkSeq::new[u64](),
+        consts_hi: ChunkSeq::new[u64](),
         stack: ChunkSeq::new[Frame](),
         values: ChunkSeq::new[u32](),
         terms_cap: 0,
@@ -353,8 +357,13 @@ fn term_key(term: TermRow) -> u64 {
         | widen_u64(term.b)
 }
 
-fn const_at(in consts: ChunkSeq[i128], i: u64) -> i128 {
-    consts.try_get(i).unwrap_or(0)
+fn const_word_at(in words: ChunkSeq[u64], i: u64) -> u64 {
+    words.try_get(i).unwrap_or(0)
+}
+
+// Whether the constant stored at `i` is `bits` (`term.value`'s two words).
+fn const_is(in los: ChunkSeq[u64], in his: ChunkSeq[u64], i: u64, lo: u64, hi: u64) -> bool {
+    const_word_at(in los, i) == lo && const_word_at(in his, i) == hi
 }
 
 // `intern`: a linear search, one unit of work per compared term. The
@@ -364,11 +373,15 @@ fn const_at(in consts: ChunkSeq[i128], i: u64) -> i128 {
 fn intern_term(inout bound: Bound, term: TermRow, inout budget: Budget, inout id: u32) -> u8 {
     let key = term_key(term);
     let constant = term.tag == T_CONST;
+    let bits = wrapping_u128(term.value);
+    let lo = wrapping_u64(bits);
+    // The high word, as `add_int` splits a literal.
+    let hi = wrapping_u64(bits >> 64);
     let n = bound.keys.len();
     let mut found = n;
     let mut i: u64 = 0;
     for stored_key in bound.keys {
-        if stored_key == key && (!constant || const_at(in bound.consts, i) == term.value) {
+        if stored_key == key && (!constant || const_is(in bound.consts_lo, in bound.consts_hi, i, lo, hi)) {
             found = i;
             break;
         }
@@ -396,7 +409,8 @@ fn intern_term(inout bound: Bound, term: TermRow, inout budget: Budget, inout id
     id = wrapping_u32(n);
     bound.terms.push(term);
     bound.keys.push(key);
-    bound.consts.push(term.value);
+    bound.consts_lo.push(lo);
+    bound.consts_hi.push(hi);
     0
 }
 
@@ -452,7 +466,8 @@ pub fn bind_source(
     bound.kind = kind;
     bound.terms.clear();
     bound.keys.clear();
-    bound.consts.clear();
+    bound.consts_lo.clear();
+    bound.consts_hi.clear();
     bound.stack.clear();
     bound.values.clear();
     bound.terms_cap = 0;
