@@ -131,6 +131,13 @@ const DEFAULT_C_DRIVER: Str = "cc";
 const MSVC_LINKER: Str = "link.exe";
 const PATH_VARIABLE: Str = "PATH";
 const IMPORT_LIBRARY_SUFFIX: Str = ".lib";
+// A Windows package object's compile: clang on `PATH` for the MSVC target,
+// as `native_windows::assemble` falls back to (cl.exe and MASM are not
+// found yet).
+const WINDOWS_C_COMPILER: Str = "clang";
+const WINDOWS_TARGET_FLAG: Str = "--target=x86_64-pc-windows-msvc";
+const NO_TARGET_FLAG: Str = "";
+const MASM_SUFFIX: Str = ".asm";
 // The Windows linker writes to this process's own streams, not to pipes
 // read after it exits (two captured pipes can fill and hang the link), so
 // its failure message carries no output.
@@ -174,7 +181,7 @@ const NOT_YET_NO_OPT: Str = "--no-opt";
 const NOT_YET_FEATURES: Str = "--target-features";
 const NOT_YET_LINK_SEARCH: Str = "--link-search";
 const NOT_YET_TARGET: Str = "--target ";
-const NOT_YET_WINDOWS_VSYS: Str = "for Windows targets with package objects or static .vsys libraries";
+const NOT_YET_WINDOWS_VSYS: Str = "for Windows targets with MASM package objects or static .vsys libraries";
 const NOT_YET_COMMAND: Str = "of another command";
 const NOT_YET_FILE: Str = "of a single source file";
 const NOT_YET_HOST: Str = "for this host";
@@ -387,6 +394,7 @@ fn package_object(
     in linker: Slice[u8],
     in object: Slice[u8],
     in file: Slice[u8],
+    in target_flag: Slice[u8],
     index: u64
 ) -> (u64, ChunkSeq[u8], bool) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -399,6 +407,9 @@ fn package_object(
     push_dec(inout path, index);
     path.extend(in OBJECT_SUFFIX.as_bytes());
     let mut command: ProcCommand = command_path(in linker);
+    if target_flag.len() != 0 {
+        arg_bytes(inout command, in target_flag);
+    }
     if ends_with(in file, in C_SOURCE_SUFFIX) {
         arg_bytes(inout command, in OPTIMIZE_FLAG.as_bytes());
     }
@@ -474,7 +485,13 @@ fn link(
         }
         let file_at = PLAN_OBJECT.len();
         let file = line[file_at..line.len()];
-        let (status, made, ours) = package_object(in linker, in object, in file, index);
+        let (status, made, ours) = package_object(
+            in linker,
+            in object,
+            in file,
+            in NO_TARGET_FLAG.as_bytes(),
+            index
+        );
         index = wrapping_add(index, 1);
         if ours {
             let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -553,8 +570,8 @@ fn link(
 }
 
 // Whether the link plan names what the Windows link cannot take yet: an
-// `obj` line (a package object, C source for the host compiler), or a
-// static `lib` (`lib <name> s`). A dynamic `lib` is an import library.
+// `obj` line of MASM source (`.asm`), or a static `lib` (`lib <name> s`).
+// A dynamic `lib` is an import library; other `obj` files are compiled.
 fn plan_needs_more(in plan: Slice[u8]) -> bool {
     let mut at: u64 = 0;
     loop {
@@ -564,7 +581,7 @@ fn plan_needs_more(in plan: Slice[u8]) -> bool {
         let end = line_end(in plan, at);
         let line = plan[at..end];
         at = wrapping_add(end, 1);
-        if starts_with(in line, in PLAN_OBJECT) {
+        if starts_with(in line, in PLAN_OBJECT) && ends_with(in line, in MASM_SUFFIX) {
             return true;
         }
         if starts_with(in line, in PLAN_LIB)
@@ -623,6 +640,43 @@ fn link_windows(
     let flavor = windows_linker_flavor(in program.as_slice());
     let arguments = windows_link_args_nul(flavor, in path, in object);
     let all = arguments.as_slice();
+    // The package objects: a prebuilt object as it is, a source compiled.
+    let mut package_objects: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut compiled: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut plan_at: u64 = 0;
+    let mut index: u64 = 0;
+    loop {
+        if plan_at >= plan.len() {
+            break;
+        }
+        let plan_end = line_end(in plan, plan_at);
+        let plan_line = plan[plan_at..plan_end];
+        plan_at = wrapping_add(plan_end, 1);
+        if !starts_with(in plan_line, in PLAN_OBJECT) {
+            continue;
+        }
+        let file_at = PLAN_OBJECT.len();
+        let file = plan_line[file_at..plan_line.len()];
+        let compiler = str_bytes(in WINDOWS_C_COMPILER);
+        let (status, made, ours) = package_object(
+            in compiler.as_slice(),
+            in object,
+            in file,
+            in WINDOWS_TARGET_FLAG.as_bytes(),
+            index
+        );
+        index = wrapping_add(index, 1);
+        if ours {
+            let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            copy.extend(in made.as_slice());
+            compiled.push(sink copy);
+        }
+        if status != EXIT_OK {
+            remove_all(in compiled);
+            return status;
+        }
+        package_objects.push(sink made);
+    }
     let mut command: ProcCommand = command_path(in program.as_slice());
     let mut start: u64 = 0;
     for i in 0..wrapping_add(all.len(), 1) {
@@ -649,12 +703,22 @@ fn link_windows(
         import.extend(in IMPORT_LIBRARY_SUFFIX.as_bytes());
         arg_bytes(inout command, in import.as_slice());
     }
+    for i in 0..package_objects.len() {
+        match package_objects.try_get(i) {
+            Option::Some(o) => arg_bytes(inout command, in o.as_slice()),
+            Option::None => {},
+        }
+    }
     let mut child = match spawn(sink command) {
         Result::Ok(child) => child,
-        Result::Err(e) => return not_invoked(in program.as_slice(), e),
+        Result::Err(e) => {
+            remove_all(in compiled);
+            return not_invoked(in program.as_slice(), e);
+        },
     };
     let waited = wait(inout child);
     release(sink child);
+    remove_all(in compiled);
     match waited {
         Result::Ok(status) => {
             if success(status) {
