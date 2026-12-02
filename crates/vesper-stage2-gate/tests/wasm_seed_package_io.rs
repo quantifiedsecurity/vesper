@@ -1319,6 +1319,115 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_generators_hold_owned_sequences_in_their_frames() {
+    const SOURCE: &str = r#"
+gen fn words(sink wire: ChunkSeq[u64]) -> u64 {
+    let mut index: u64 = 0;
+    while index < wire.len() {
+        let word: u64 = match wire.try_get(index) {
+            Option::Some(found) => found,
+            Option::None => 0,
+        };
+        yield word;
+        index = wrapping_add(index, 1);
+    }
+}
+
+gen fn pair(sink wire: ChunkSeq[u64]) -> u64 {
+    let first: u64 = match wire.try_get(0) {
+        Option::Some(found) => found,
+        Option::None => 0,
+    };
+    yield first;
+    let second: u64 = match wire.try_get(1) {
+        Option::Some(found) => found,
+        Option::None => 0,
+    };
+    yield second;
+}
+
+fn sum_words(sink wire: ChunkSeq[u64]) -> u64 {
+    let mut total: u64 = 0;
+    for word in wire {
+        total = wrapping_add(total, word);
+    }
+    total
+}
+
+// The last segment may consume the captured sequence: nothing resumes after it.
+gen fn then_total(sink wire: ChunkSeq[u64]) -> u64 {
+    yield wire.len();
+    let total: u64 = sum_words(sink wire);
+    yield total;
+}
+
+gen fn lengths(count: u64) -> u64 {
+    let mut seen: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut index: u64 = 0;
+    while index < count {
+        seen.push(wrapping_mul(index, 3));
+        yield seen.len();
+        index = wrapping_add(index, 1);
+    }
+}
+
+pub fn main() -> u64 {
+    let mut wire = ChunkSeq::new[u64]();
+    wire.push(20);
+    wire.push(22);
+    wire.push(100);
+    let mut total: u64 = 0;
+    let mut cursor = words(sink wire);
+    for word in inout cursor {
+        total = wrapping_add(total, word);
+    }
+    if total != 142 { return 0; }
+    let mut two = ChunkSeq::new[u64]();
+    two.push(5);
+    two.push(7);
+    let mut both = pair(sink two);
+    let mut pair_total: u64 = 0;
+    for word in inout both {
+        pair_total = wrapping_add(pair_total, word);
+    }
+    if pair_total != 12 { return 0; }
+    let mut tail = ChunkSeq::new[u64]();
+    tail.push(30);
+    tail.push(12);
+    let mut consumed = then_total(sink tail);
+    let mut consumed_total: u64 = 0;
+    for value in inout consumed {
+        consumed_total = wrapping_add(consumed_total, value);
+    }
+    if consumed_total != 44 { return 0; }
+    let mut counted: u64 = 0;
+    let mut sizes = lengths(4);
+    for size in inout sizes {
+        counted = wrapping_add(counted, size);
+    }
+    if counted != 10 { return 0; }
+    42
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("generator-owned-sequences", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the Stage 2 generator"),
+            PROBE_OK
+        );
+        let borrowed = "gen fn words(in wire: ChunkSeq[u64]) -> u64 { yield wire.len(); }
+            pub fn main() -> u64 { 0 }";
+        let stem = "generator-borrowed-sequence";
+        let error = build(stem, &manifest(stem, &[], &[]), borrowed)
+            .expect_err("reject a borrowed sequence capture");
+        assert!(
+            error.contains("requires supported affine suspension points"),
+            "{error}"
+        );
+    });
+}
+
+#[test]
 fn stage2_resumes_generators_inside_branches_and_loops() {
     const SOURCE: &str = r#"
 gen fn items(start: u64) {
