@@ -1,0 +1,121 @@
+"""Replay supporting theorems against declarations taken directly from the package blobs."""
+
+load("./bounded-stdio.axl", "utf8")
+load("./lib/bazel_exec.axl", "VESPER", "executable")
+load("./lib/process.axl", "capture", "check")
+
+_COLLECTIONS = "packages/vesper-std/collections/src/"
+_COMPILER = "packages/vesper-compiler/src/"
+_PROOFS = "tests/fixtures/lean_extract/"
+_FLAT = _COLLECTIONS + "flat_table.ves"
+_BTREE = _COLLECTIONS + "btree_edit.ves"
+_VERIFY_TIMEOUT_SECONDS = 180
+_AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
+_MODELS = ["lean/CompilerDeclarationTraversal.lean", "lean/SortRunComposition.lean"]
+_TYPED_CHECKS = [
+    ("self_host_check", [
+        "validator_trace::every_normal_checker_path_completes_the_validators_in_order",
+        "validator_trace::steps::declaration_steps_refine_the_traversal_model",
+        "validator_trace::token_origin::every_normal_lexer_return_starts_at_its_input_cursor",
+        "validator_trace::token_origin::lexer_origin_proof_rejects_changed_returns",
+    ], ["tests/fixtures/self_host/" + f + ".rs" for f in ["validator_trace", "validator_steps", "token_origin"]]),
+    ("std_sort", [
+        "stable_merge_refines_the_left_biased_merge_step",
+        "unstable_heap_and_pivot_helpers_preserve_permutations",
+    ], ["tests/fixtures/sort/merge_step.rs", "tests/fixtures/sort/swap_permutation.rs"]),
+]
+
+# Each group is a self-contained extraction unit. Keep dependency order
+# explicit, including the package constants and effects used by its functions.
+_CASES = [
+    (_PROOFS + "flat_table_capacity.proofs.lean", ["Vesper.rebuild_leaves_room"], [
+        (_FLAT, "const", ["KEEP_INDEX"]), (_FLAT, "fn", ["rebuild_capacity"]),
+    ]),
+    (_PROOFS + "flat_table_keys.proofs.lean", ["Vesper.moved_keys_at"], [
+        (_FLAT, "fn", ["move_last_key"]),
+    ]),
+    (_PROOFS + "btree_arenas.proofs.lean", ["BTreeArenas.append_binding", "BTreeArenas.write_entry"], [
+        (_BTREE, "fn", ["write_leaf_entry", "push_value"]),
+    ]),
+    (_PROOFS + "stable_run_end.proofs.lean", ["Vesper.run_end_exact", "Vesper.run_end_progress"], [
+        ("packages/vesper-std/sort/src/stable.ves", "fn", ["min_u64", "run_end"]),
+    ]),
+    ("tests/fixtures/self_host/parser_attach.lean", ["ParserAttachment.attach_range"], [
+        (_COMPILER + "lexer.ves", "enum", ["Diag"]),
+        (_COMPILER + "lexer.ves", "fn", ["fail_i"]),
+        (_COMPILER + "syntax_buffer.ves", "fn", ["syntax_buffer_cells"]),
+        (_COMPILER + "syntax_buffer.ves", "effect", ["SyntaxMemory"]),
+        (_COMPILER + "syntax_buffer.ves", "fn", ["syntax_cell", "syntax_put"]),
+        (_COMPILER + "syntax_tree.ves", "fn", ["syntax_open_node_cell", "syntax_token_base", "syntax_token_cells", "syntax_parent_field", "syntax_token_budget", "syntax_attach"]),
+    ]),
+    ("tests/fixtures/self_host/parser_recovery.lean", ["ParserAttachment.recovery_is_negative"], [
+        (_COMPILER + "driver.ves", "fn", ["result_code_scale", "encode"]),
+    ]),
+]
+
+def replay_refinements(ctx, root, work, wasmtime, artifact):
+    vesper = ctx.std.env.var("VESPER_BIN") or executable(ctx, root, VESPER)
+    lean = ctx.std.env.var("VESPER_LEAN") or (ctx.std.fs.try_read_to_string(root + "/.ci-lean-path") or "").strip() or "lean"
+    blobs = {}
+    cases = []
+    for proof, theorems, sources in _CASES:
+        declarations = []
+        fragments = []
+        for path, kind, names in sources:
+            if path not in blobs:
+                blobs[path] = capture(ctx, "git", ["hash-object", "--", path], root).strip()
+            source = bytes(ctx.std.fs.read_to_string(root + "/" + path))
+            for name in names:
+                offsets = capture(ctx, wasmtime, ["run", "--allow-precompiled", "--dir", root + "::.", artifact, "--locate", path, name, kind], root)
+                start, body, end = [int(n) for n in offsets.split()]
+                if not (0 <= start and start < body and body < end and end <= len(source)):
+                    fail("Invalid source span for " + name)
+                fragments.append(utf8(source[start:end]))
+                declarations.append(dict(path = path, kind = kind, name = name, start = start, end = end))
+        unit = work + "/refinement.ves"
+        ctx.std.fs.write(unit, "\n\n".join(fragments) + "\n")
+        argv = ["verify", unit, "--extract", "--proofs", root + "/" + proof, "--lean", lean, "--timeout", str(_VERIFY_TIMEOUT_SECONDS), "--json"]
+        for name in theorems:
+            argv.extend(["--theorem", name])
+        for axiom in _AXIOMS:
+            argv.extend(["--allow-axiom", axiom])
+        ctx.std.io.stderr.write("Checking " + ", ".join(theorems) + "\n")
+        result = json.decode(capture(ctx, vesper, argv, root))
+        audit = result["audit"]
+        if result["status"] != "kernel_checked" or not audit["accepted"] or not audit["kernel_replayed"] or audit["forbidden_axioms"]:
+            fail("Extraction proof rejected: " + proof)
+        checked = [dict(name = t["name"], axioms = t["axioms"]) for t in audit["theorems"]]
+        if sorted([t["name"] for t in checked]) != sorted(theorems):
+            fail("Missing audited theorem: " + proof)
+        blobs[proof] = capture(ctx, "git", ["hash-object", "--", proof], root).strip()
+        cases.append(dict(
+            proofs = proof,
+            declarations = declarations,
+            status = result["status"],
+            theorems = checked,
+            source_blake3 = result["source_blake3"],
+            lean_model_blake3 = result["lean_model_blake3"],
+            totality = result["totality"],
+            omitted_executable_definitions = result["omitted_executable_definitions"],
+        ))
+    for model in _MODELS:
+        check(ctx, lean, ["-DwarningAsError=true", model], root)
+        blobs[model] = capture(ctx, "git", ["hash-object", "--", model], root).strip()
+    typed_checks = []
+    for target, tests, fixtures in _TYPED_CHECKS:
+        argv = ["test", "--locked", "-p", "vesper", "--test", target, "--", "--exact", "--format", "pretty", "--color", "never"] + tests
+        lines = capture(ctx, "cargo", argv, root).splitlines()
+        for name in tests:
+            if "test " + name + " ... ok" not in lines:
+                fail("Test did not report success: " + name)
+        for path in fixtures + ["tests/" + target + ".rs"]:
+            blobs[path] = capture(ctx, "git", ["hash-object", "--", path], root).strip()
+        typed_checks.append(dict(target = target, tests = tests, status = "passed"))
+    return dict(
+        schema = "vesper.native-project-refinements/1",
+        span_units = "Zero-based UTF-8 byte offsets, end exclusive.",
+        source_blobs = blobs,
+        cases = cases,
+        checked_lean_models = _MODELS,
+        typed_source_checks = typed_checks,
+    )

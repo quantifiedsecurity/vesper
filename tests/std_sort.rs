@@ -655,3 +655,21 @@ fn helpers_match_rust() {
 fn sort_package_checks_on_its_own() {
     load(Path::new("packages/vesper-std/sort"));
 }
+
+#[path = "fixtures/sort/merge_step.rs"]
+mod merge_step;
+
+#[test]
+fn stable_merge_refines_the_left_biased_merge_step() {
+    let checked = load(Path::new("packages/vesper-std/sort"));
+    merge_step::check(&vesper::ir::lower(&checked));
+}
+
+#[path = "fixtures/sort/swap_permutation.rs"]
+mod swap_permutation;
+
+#[test]
+fn unstable_heap_and_pivot_helpers_preserve_permutations() {
+    let checked = load(Path::new("packages/vesper-std/sort"));
+    swap_permutation::check(&vesper::ir::lower(&checked));
+}

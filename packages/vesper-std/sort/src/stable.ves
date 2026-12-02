@@ -14,6 +14,21 @@ fn min_u64(a: u64, b: u64) -> u64 {
     if a < b { a } else { b }
 }
 
+// Clamp the distance before adding, so the exclusive end fits even when
+// start + width would exceed u64::MAX. Callers maintain start <= limit.
+fn run_end(start: u64, width: u64, limit: u64) -> u64 {
+    wrapping_add(start, min_u64(width, wrapping_sub(limit, start)))
+}
+
+// Emit one merged element and return the next destination index.
+// @verify requires index < dst.len()
+// @verify ensures Option::Some(dst.view()) =~= old(dst.view()).updated(index, value)
+// @verify ensures result == wrapping_add(index, 1)
+fn write_next[T: mod copy](inout dst: Slice[T], index: u64, value: T) -> u64 {
+    dst.try_set(index, value);
+    wrapping_add(index, 1)
+}
+
 // Merges the sorted runs `src[lo..mid]` and `src[mid..hi]` into
 // `dst[lo..hi]`. On equal elements the left run's comes first. Once one run
 // is used up, the rest of the other is copied in one block.
@@ -33,14 +48,14 @@ fn merge[T: mod copy + Ord](in src: Slice[T], inout dst: Slice[T], lo: u64, mid:
             right = hi;
             continue;
         };
-        if lt(b, a) {
-            dst.try_set(r#out, b);
+        let value = if lt(b, a) {
             right = wrapping_add(right, 1);
+            b
         } else {
-            dst.try_set(r#out, a);
             left = wrapping_add(left, 1);
-        }
-        r#out = wrapping_add(r#out, 1);
+            a
+        };
+        r#out = write_next(inout dst, r#out, value);
     }
     if left < mid {
         dst.try_copy_from(r#out, in src[left..mid]);
@@ -54,14 +69,8 @@ fn merge[T: mod copy + Ord](in src: Slice[T], inout dst: Slice[T], lo: u64, mid:
 fn pass[T: mod copy + Ord](in src: Slice[T], inout dst: Slice[T], n: u64, width: u64) {
     let mut lo: u64 = 0;
     while lo < n {
-        let mid = min_u64(wrapping_add(lo, width), n);
-        // `hi` wraps past the end only when `width` is near `u64::MAX`.
-        let hi_unclamped = wrapping_add(mid, width);
-        let hi = if hi_unclamped < n && hi_unclamped > mid {
-            hi_unclamped
-        } else {
-            n
-        };
+        let mid = run_end(lo, width, n);
+        let hi = run_end(mid, width, n);
         merge(in src, inout dst, lo, mid, hi);
         lo = hi;
     };
@@ -87,7 +96,7 @@ pub fn stable_sort[T: mod copy + Ord](inout s: Slice[T]) {
     }
     let mut lo: u64 = 0;
     while lo < n {
-        let hi = min_u64(wrapping_add(lo, RUN), n);
+        let hi = run_end(lo, RUN, n);
         insertion(inout s, lo, hi);
         lo = hi;
     };
@@ -113,7 +122,7 @@ fn merge_runs[T: mod copy + Ord](inout s: Slice[T], n: u64, run: u64, first: T) 
             pass(in s, inout scratch.as_slice_mut(), n, width);
         }
         in_scratch = !in_scratch;
-        width = wrapping_mul(width, 2);
+        width = run_end(width, width, n);
     };
     if in_scratch {
         s.try_copy_from(0, in scratch.as_slice());

@@ -25,12 +25,45 @@ fn none_id() -> u64 {
 
 // Largest power of two at which the load test's factor of eight fits u64.
 const MAX_LOAD_TEST_CAPACITY: u64 = 1152921504606846976;
+const KEEP_INDEX: u64 = 0;
+
+// Return the new slot count, or KEEP_INDEX when another entry fits. An
+// insertion that reuses the capacity removes all tombstones by rebuilding.
+fn rebuild_capacity(capacity: u64, size: u64, tombs: u64) -> u64 {
+    let load_parts: u64 = 8;
+    let occupied_parts: u64 = 7;
+    let growth_factor: u64 = 2;
+    let used = wrapping_add(wrapping_add(size, tombs), 1);
+    if wrapping_mul(used, load_parts) > wrapping_mul(capacity, occupied_parts) {
+        let live = wrapping_add(size, 1);
+        if wrapping_mul(live, growth_factor) > capacity {
+            wrapping_mul(capacity, growth_factor)
+        } else {
+            capacity
+        }
+    } else {
+        KEEP_INDEX
+    }
+}
 
 fn at[T: mod copy](in s: Slice[T], i: u64, fallback: T) -> T {
     match s.try_get(i) {
         Option::Some(x) => x,
         Option::None => fallback,
     }
+}
+
+// The last dense key takes the removed entry's position.
+fn move_last_key[K: mod copy](inout keys: ChunkSeq[K], hole: u64, last: u64) {
+    if hole != last {
+        match keys.try_get(last) {
+            Option::Some(k) => {
+                keys.try_set(hole, k);
+            },
+            Option::None => {},
+        }
+    }
+    keys.pop();
 }
 
 // The builtin `Hash` (FNV-style, deterministic) with its bits mixed so
@@ -228,16 +261,9 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
                 Option::None => Option::None,
             };
         }
-        // Keep occupied slots plus tombstones at most 7/8 of capacity.
         let capacity = wrapping_add(self.mask, 1);
-        let used = wrapping_add(wrapping_add(self.keys.len(), self.tombs), 1);
-        if wrapping_mul(used, 8) > wrapping_mul(capacity, 7) {
-            let live = wrapping_add(self.keys.len(), 1);
-            let grown = if wrapping_mul(live, 2) > capacity {
-                wrapping_mul(capacity, 2)
-            } else {
-                capacity
-            };
+        let grown = rebuild_capacity(capacity, self.keys.len(), self.tombs);
+        if grown != KEEP_INDEX {
             self.rebuild(grown);
         }
         let e = self.keys.len();
@@ -288,15 +314,9 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
             let lh = at(in self.hashes.as_slice(), last, 0);
             let ls = self.slot_of(lh, wrapping_add(last, 1));
             self.slots.try_set(ls, wrapping_add(e, 1));
-            match self.keys.try_get(last) {
-                Option::Some(x) => {
-                    self.keys.try_set(e, x);
-                },
-                Option::None => {},
-            }
             self.hashes.try_set(e, lh);
         }
-        self.keys.pop();
+        move_last_key(inout self.keys, e, last);
         self.hashes.pop();
         // The last value moves into the hole and the removed one out.
         match self.vals.pop() {

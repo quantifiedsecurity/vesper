@@ -181,6 +181,16 @@ fn failures_from_all_three_validation_passes_reach_check_main_in_order() {
                 "copy struct Pair { x: i64, x: i64 }",
             ),
             (valid_adt.as_str(), "E0200", "1"),
+            (
+                "fn z() -> bool { 1 } /* next */ fn a() -> bool { 2 }",
+                "E0200",
+                "2",
+            ),
+            (
+                "copy struct Key {} /* same namespace */ copy enum Key { Item }",
+                "E0100",
+                "copy enum Key { Item }",
+            ),
         ] {
             let at = subject.rfind(marker).unwrap();
             let diag = evaluate(&world(&checker, subject)).expect("invalid input accepted");

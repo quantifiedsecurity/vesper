@@ -4,7 +4,9 @@ use @vesper/coma::contract::{VERIFIED, status_label};
 use @vesper/fmt::{format, FmtFail};
 use @vesper/front::diag::diags_new;
 use @vesper/front::verify_comments::unmark;
-use @vesper/front::kinds::{k_fn, k_l_brace, k_r_brace};
+use @vesper/front::kinds::{
+    k_fn, k_struct, k_enum, k_effect, k_lower, k_eq, k_semi, k_l_brace, k_r_brace
+};
 use @vesper/front::lex::{
     lex_sugar_with_limits, max_source_bytes, max_tokens, max_diagnostics, token_end, trivia_kind
 };
@@ -19,6 +21,7 @@ use @vesper-std/fs::{IoError, read_nofollow_limit, write_stderr, write_stdout};
 
 const PATH_ARG: u64 = 2;
 const NAME_ARG: u64 = 3;
+const KIND_ARG: u64 = 4;
 const START_ARG: u64 = 3;
 const BODY_ARG: u64 = 4;
 const END_ARG: u64 = 5;
@@ -43,6 +46,25 @@ pub fn locate() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
         Option::Some(s) => s,
         Option::None => return 1,
     };
+    let (item_kind, is_const) = match arg_bytes(KIND_ARG) {
+        Option::None => (k_fn(), false),
+        Option::Some(value) => {
+            let word = value.as_slice();
+            if word.eq(in "fn".as_bytes()) {
+                (k_fn(), false)
+            } else if word.eq(in "struct".as_bytes()) {
+                (k_struct(), false)
+            } else if word.eq(in "enum".as_bytes()) {
+                (k_enum(), false)
+            } else if word.eq(in "effect".as_bytes()) {
+                (k_effect(), false)
+            } else if word.eq(in "const".as_bytes()) {
+                (k_lower(), true)
+            } else {
+                return 1;
+            }
+        },
+    };
     let file = read_nofollow_limit(in path.as_slice(), max_source_bytes());
     let src = file.bytes.as_slice();
     let mut diags = diags_new();
@@ -62,31 +84,34 @@ pub fn locate() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
         return 1;
     }
     let mut result = ChunkSeq::new[u8]();
-    let mut previous = tokens.kind.len();
-    let mut earlier = previous;
+    let mut after_keyword = false;
+    let mut prefix = tokens.kind.len();
+    let mut declaration_start = prefix;
     for i in 0..tokens.kind.len() {
         if trivia_kind(u8_at(in tokens.kind, i)) {
             continue;
         }
-        if tokens.kind.try_get(previous) == Option::Some(k_fn())
-            && token_spells(in tokens, i, in src, in name.as_str())
-        {
+        if after_keyword && token_spells(in tokens, i, in src, in name.as_str()) {
             if result.len() != 0 {
                 return 1;
             }
-            let first = if earlier < tokens.kind.len()
-                && token_spells(in tokens, earlier, in src, in "pub")
-            {
-                earlier
-            } else {
-                previous
-            };
-            push_decimal(inout result, w32(in tokens.start, first));
+            push_decimal(inout result, w32(in tokens.start, declaration_start));
             let mut depth: u64 = 0;
+            let mut has_body = false;
+            let mut complete = false;
             for j in wrapping_add(i, 1)..tokens.kind.len() {
                 let kind = u8_at(in tokens.kind, j);
-                if kind == k_l_brace() {
-                    if depth == 0 {
+                if is_const && kind == k_eq() && !has_body {
+                    result.extend(in " ".as_bytes());
+                    push_decimal(inout result, w32(in tokens.start, j));
+                    has_body = true;
+                } else if is_const && kind == k_semi() && depth == 0 {
+                    result.extend(in " ".as_bytes());
+                    push_decimal(inout result, token_end(in tokens, j));
+                    complete = has_body;
+                    break;
+                } else if kind == k_l_brace() {
+                    if depth == 0 && !is_const {
                         result.extend(in " ".as_bytes());
                         push_decimal(inout result, w32(in tokens.start, j));
                     }
@@ -96,16 +121,41 @@ pub fn locate() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
                         return 1;
                     }
                     depth = wrapping_sub(depth, 1);
-                    if depth == 0 {
+                    if depth == 0 && !is_const {
                         result.extend(in " ".as_bytes());
                         push_decimal(inout result, token_end(in tokens, j));
+                        complete = true;
                         break;
                     }
                 }
             }
+            if !complete {
+                return 1;
+            }
         }
-        earlier = previous;
-        previous = i;
+        after_keyword = if is_const {
+            token_spells(in tokens, i, in src, in "const")
+        } else {
+            tokens.kind.try_get(i) == Option::Some(item_kind)
+        };
+        if after_keyword {
+            declaration_start = if prefix < tokens.kind.len() {
+                prefix
+            } else {
+                i
+            };
+        }
+        if token_spells(in tokens, i, in src, in "pub")
+            || token_spells(in tokens, i, in src, in "linear")
+            || token_spells(in tokens, i, in src, in "copy")
+            || token_spells(in tokens, i, in src, in "affine")
+        {
+            if prefix == tokens.kind.len() {
+                prefix = i;
+            }
+        } else {
+            prefix = tokens.kind.len();
+        }
     }
     if result.len() == 0 {
         return 1;

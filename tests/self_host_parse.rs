@@ -229,17 +229,24 @@ fn production_handler_preserves_parser_postconditions() {
             read_front_end(),
             include_str!("fixtures/self_host/parser_poststate.ves")
         );
-        for source in [
-            "",
-            "// no declarations\n ",
-            "fn f() {}",
-            " /* leading */ fn f() -> i64 { 42 }\nfn g() { f(); } // trailing\n",
+        for (entry, source) in [
+            ("main", ""),
+            ("main", "// no declarations\n "),
+            ("main", "fn f() {}"),
+            (
+                "main",
+                " /* leading */ fn f() -> i64 { 42 }\nfn g() { f(); } // trailing\n",
+            ),
+            ("recovery_main", "fn f() {} copy // modifier at EOF"),
+            ("recovery_main", "fn f() { let a = ; let b = ; } fn g() {}"),
+            ("recovery_main", "/* unterminated"),
+            ("recovery_main", "@ fn next() {}"),
         ] {
             let program = program(&front, source.as_bytes());
             let mut runtime = Runtime::new(&program.world);
             runtime.optimize = false;
             runtime.fuel = u64::MAX / 2;
-            let outcome = runtime.run("main", vec![]).unwrap();
+            let outcome = runtime.run(entry, vec![]).unwrap();
             assert!(
                 matches!(outcome, Value::UInt(0, 64)),
                 "{source:?}: {outcome:?}"

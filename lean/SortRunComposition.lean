@@ -17,6 +17,46 @@ structure Lawful : Prop where
 -- stable.ves takes the left head unless the right head is strictly less.
 def leftFirst (a b : α) : Bool := decide (cmp b a ≠ .lt)
 
+-- View of an in-bounds try_copy_from. The source slice is immutable.
+private def copyAt (dst : List α) (pos : Nat) (src : List α) : List α :=
+  dst.take pos ++ src ++ dst.drop (pos + src.length)
+
+-- left/right are the unread source intervals. Each nonterminal step
+-- applies write_next's proven store and advances the destination cursor.
+noncomputable def mergeInto (dst : List α) (pos : Nat) : List α → List α → List α
+  | [], right => copyAt dst pos right
+  | left, [] => copyAt dst pos left
+  | a :: left, b :: right =>
+    if leftFirst cmp a b then
+      mergeInto (dst.set pos a) (pos + 1) left (b :: right)
+    else mergeInto (dst.set pos b) (pos + 1) (a :: left) right
+termination_by left right => left.length + right.length
+
+private theorem copy_frame (pre old post src : List α) (h : old.length = src.length) :
+    copyAt (pre ++ old ++ post) pre.length src = pre ++ src ++ post := by
+  simp [copyAt, List.append_assoc, ← h]
+
+-- The complete destination is specified, including its untouched frame.
+-- No initial destination contents or comparison laws are needed here.
+theorem merge_frame (left right pre old post : List α)
+    (hlen : old.length = left.length + right.length) :
+    mergeInto cmp (pre ++ old ++ post) pre.length left right =
+      pre ++ List.merge left right (leftFirst cmp) ++ post := by
+  match left, right with
+  | [], right => simpa [mergeInto] using copy_frame pre old post right (by simpa using hlen)
+  | a :: left, [] =>
+    simpa [mergeInto] using copy_frame pre old post (a :: left) (by simpa using hlen)
+  | a :: left, b :: right =>
+    cases old with
+    | nil => simp at hlen
+    | cons _ tail =>
+      by_cases h : leftFirst cmp a b = true
+      · have step := merge_frame left (b :: right) (pre ++ [a]) tail post (by simp_all; omega)
+        simpa [mergeInto, h, List.append_assoc] using step
+      · have step := merge_frame (a :: left) right (pre ++ [b]) tail post (by simp_all; omega)
+        simpa [mergeInto, h, List.append_assoc] using step
+termination_by left.length + right.length
+
 theorem leftFirst_iff (laws : Lawful cmp) (a b : α) :
     leftFirst cmp a b ↔ cmp a b ≠ .gt := by
   simp only [leftFirst, decide_eq_true_eq]

@@ -7,6 +7,7 @@ Pass --corpus-only to reproduce the current corpus. The v1 baseline is archived.
 """
 
 load("./lib/verify-comments.axl", "adjacent_clauses")
+load("./native-verifier-refinements.axl", "replay_refinements")
 load("./bounded-stdio.axl", "bounded_run", "utf8")
 load("./compiler-corpus-witness.axl", "COMPILER_INPUT", "parser_witness", "witness_reproduced")
 load("./lib/bazel_exec.axl", "executable")
@@ -24,6 +25,7 @@ _SCAN_OUTPUT_LIMIT = 4 * 1024 * 1024
 _SCAN_STDERR_LIMIT = 64 * 1024
 _CORPUS_ONLY = "--corpus-only"
 _REQUIRE_COMPLETE = "--require-complete"
+_REFINEMENTS = "--refinements"
 _COLLECTIONS = "packages/vesper-std/collections/src/"
 _SORT = "packages/vesper-std/sort/src/"
 _COMPILER = "packages/vesper-compiler/src/"
@@ -86,6 +88,10 @@ _MEMBERS = [
     ("type checking", _COMPILER + "check_driver.ves", "c_check", "Success requires each declaration and function to pass validation."),
 ]
 
+_SUPPORT = [
+    ("sort", _SORT + "stable.ves", "write_next", "requires index < dst.len()\nensures Option::Some(dst.view()) =~= old(dst.view()).updated(index, value)\nensures result == wrapping_add(index, 1)"),
+]
+
 def _member(ctx, root, work, wasmtime, artifact, path, name, expected, scan):
     source = bytes(ctx.std.fs.read_to_string(root + "/" + path))
     locate = bounded_run(
@@ -133,20 +139,21 @@ def _package_witnesses(ctx, root, work, wasmtime, run):
 
 def _corpus(ctx, root, work, wasmtime, artifact, scans, evidence):
     members = []
+    supporting = []
     blobs = {}
     prior = decode_object(ctx.std.fs.read_to_string(root + "/" + _V3))
     previous = {(m["path"], m["function"]): m for m in prior["members"]}
-    for area, path, name, expected in _MEMBERS:
+    if sorted(previous.keys()) != sorted([(path, name) for _, path, name, _ in _MEMBERS]):
+        fail("The versioned corpus selection differs from the baseline")
+    for area, path, name, expected in _MEMBERS + _SUPPORT:
         scan = scans["compiler" if path.startswith(_COMPILER) else "stdlib"]
         if any([s["path"] == path for s in scan["scan_failures"]]):
             fail("Corpus source scan failed for " + path)
         row, body = _member(ctx, root, work, wasmtime, artifact, path, name, expected, scan)
         key = (path, name)
-        old = previous[key]
         clauses = [c["text"] for c in row["clauses"]]
-        expected_clauses = [c["text"] for c in old["clauses"]]
         additions = _SCOPE_CHANGES.get(key, [])
-        if clauses != additions + expected_clauses:
+        if key in previous and clauses != additions + [c["text"] for c in previous[key]["clauses"]]:
             fail("Source clauses differ from the scoped corpus obligation for " + name)
         if additions:
             row["added_preconditions"] = [c for c in additions if c.startswith("requires ")]
@@ -182,9 +189,12 @@ def _corpus(ctx, root, work, wasmtime, artifact, scans, evidence):
                 fail("Unexpected proof outcome for %s in %s: %s" % (name, path, outcome))
         else:
             row["outcome"] = {"proof": "missing-contract"}
-        members.append(row)
+        if key in previous:
+            members.append(row)
+        else:
+            supporting.append(row)
     return {
-        "schema": "vesper.native-project-corpus/4",
+        "schema": "vesper.native-project-corpus/5",
         "scope": "Selected production functions. ChunkSeq is represented by its graph construction helpers.",
         "span_units": "Zero-based UTF-8 byte offsets, end exclusive, relative to the named Git blob.",
         "summary": {
@@ -195,9 +205,11 @@ def _corpus(ctx, root, work, wasmtime, artifact, scans, evidence):
             "unknown": len([m for m in members if m["outcome"]["proof"] == "unknown"]),
             "refuted": len([m for m in members if m["outcome"]["proof"] == "refuted"]),
             "replayed_v3_counterexamples": len(evidence),
+            "verified_supporting_functions": len([m for m in supporting if m["outcome"]["proof"] == "verified"]),
         },
         "source_blobs": blobs,
         "members": members,
+        "supporting_members": supporting,
     }
 
 def _inventory(ctx, root, work, wasmtime, artifact, project):
@@ -244,9 +256,10 @@ def _scan(ctx: TaskContext) -> int:
     argv = ctx.args.tool_args
     corpus_only = _CORPUS_ONLY in argv
     require_complete = _REQUIRE_COMPLETE in argv
-    argv = [value for value in argv if value not in [_CORPUS_ONLY, _REQUIRE_COMPLETE]]
-    if len(argv) > 1:
-        fail("usage: aspect ci inventory-native-contracts -- [--corpus-only] [--require-complete] [STAGE2_WASM_OR_CWASM]")
+    refinements = _REFINEMENTS in argv
+    argv = [value for value in argv if value not in [_CORPUS_ONLY, _REQUIRE_COMPLETE, _REFINEMENTS]]
+    if len(argv) > 1 or (refinements and (require_complete or corpus_only)):
+        fail("usage: aspect ci inventory-native-contracts -- [[--corpus-only] [--require-complete] | --refinements] [STAGE2_WASM_OR_CWASM]")
     compiler = root_path(ctx.std.env.current_dir(), argv[0]) if argv else executable(ctx, root, _STAGE2)
     aspect = ctx.std.env.current_exe()
     wasmtime = capture(ctx, aspect, ["bootstrap", "stage2", "--", "which"], root).strip()
@@ -256,13 +269,16 @@ def _scan(ctx: TaskContext) -> int:
     if compiler.endswith(".cwasm"):
         run.append("--precompiled")
     check(ctx, aspect, run + [compiler, _PACKAGE, artifact], root)
+    compiled = work + "/inventory.cwasm"
+    check(ctx, wasmtime, ["compile", artifact, "-o", compiled], root)
+    if refinements:
+        ctx.std.io.stdout.write(json.encode(replay_refinements(ctx, root, work, wasmtime, compiled)) + "\n")
+        return 0
     report = {
-        "schema": "vesper.native-verification-inventory/4",
+        "schema": "vesper.native-verification-inventory/5",
         "stdlib": _inventory(ctx, root, work, wasmtime, artifact, "packages/vesper-std"),
         "compiler": _inventory(ctx, root, work, wasmtime, artifact, "packages/vesper-compiler"),
     }
-    compiled = work + "/inventory.cwasm"
-    check(ctx, wasmtime, ["compile", artifact, "-o", compiled], root)
     evidence = _package_witnesses(ctx, root, work, wasmtime, run + [compiler])
     parser = parser_witness(ctx, root, compiler, wasmtime, work)
     if parser:
@@ -280,5 +296,5 @@ inventory_native_contracts = task(
     group = ["ci"],
     summary = "Inventory written clauses and verify the selected project corpus",
     implementation = _scan,
-    args = {"tool_args": args.trailing_var_args(description = "--corpus-only selects the corpus report. --require-complete fails if any proof is outstanding. An optional path selects the Stage 2 compiler.")},
+    args = {"tool_args": args.trailing_var_args(description = "--corpus-only selects the corpus report. --require-complete fails if any proof is outstanding. --refinements replays the supporting Lean proofs and typed-source checks. An optional path selects the Stage 2 compiler.")},
 )

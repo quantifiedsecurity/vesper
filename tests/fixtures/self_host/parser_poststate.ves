@@ -1,16 +1,27 @@
 // Observe the flat CST inside syntax_run, before the region is released.
-fn parser_contract_observed() -> bool eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+copy enum ParserObservation {
+    Accepted,
+    Recovered,
+    Invalid
+}
+
+fn parser_contract_observed()
+    -> ParserObservation eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
     let result = parse_build();
     if result < 0 {
-        return false;
+        return if syntax_cell(syntax_diag_count_cell()) > 0 {
+            ParserObservation::Recovered
+        } else {
+            ParserObservation::Invalid
+        };
     }
     let count = syntax_cell(syntax_token_count_cell());
     if count < 1 {
-        return false;
+        return ParserObservation::Invalid;
     }
     let eof = syntax_tok(count - 1);
     if eof.kind != eof_kind() || eof.start != source_len() {
-        return false;
+        return ParserObservation::Invalid;
     }
     let mut index = 0;
     while index < count - 1 {
@@ -20,25 +31,38 @@ fn parser_contract_observed() -> bool eff [SyntaxMemory, Fail[Diag], Fail[ArithO
                 syntax_token_base() + index * syntax_token_cells() + syntax_parent_field()
             );
             if parent <= 1 {
-                return false;
+                return ParserObservation::Invalid;
             }
         }
         index = index + 1;
     }
-    true
+    ParserObservation::Accepted
 }
 
-pub fn main() -> u64 {
-    let passed = handle Fail[ArithOverflow] in {
+fn observe_poststate() -> ParserObservation {
+    handle Fail[ArithOverflow] in {
         handle Fail[Diag] in {
             syntax_run(parser_contract_observed)
         } with {
             return value => value,
-            raise(_, _) => false,
+            raise(_, _) => ParserObservation::Invalid,
         }
     } with {
         return value => value,
-        raise(_, _) => false,
-    };
-    if passed { 0 } else { 1 }
+        raise(_, _) => ParserObservation::Invalid,
+    }
+}
+
+pub fn main() -> u64 {
+    match observe_poststate() {
+        ParserObservation::Accepted => 0,
+        _ => 1,
+    }
+}
+
+fn recovery_main() -> u64 {
+    match observe_poststate() {
+        ParserObservation::Recovered => 0,
+        _ => 1,
+    }
 }

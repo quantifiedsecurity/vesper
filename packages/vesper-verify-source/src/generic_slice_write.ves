@@ -1,0 +1,227 @@
+// Straight-line writes to one borrowed slice at one in-bounds index. Each
+// store preserves the slice length and every other element. The final
+// value comes from the last store; the result is an offset from the index.
+use self::boolean_contract::{
+    Parser, Report, advance, erase_span, kind, spells, take_word, unlocated, words
+};
+use self::pact_contract::symbol;
+use @vesper/check-lower-input::lowered_from_source;
+use @vesper/coma::contract::{INVALID, REFUTED, VERIFIED};
+use @vesper/front::kinds::{k_eof, k_int, k_lower, k_upper};
+use @vesper/front::lex::token_end;
+use @vesper/front::util::w32;
+use @vesper/place-ir::{Op, PoolKind, Tag};
+use @vesper/front::parse::integer_word;
+
+pub const UPDATED: Str = "updated";
+const INTRINSIC: Str = "wrapping_add";
+const STORE_OPERATION: Str = "TrySet";
+
+fn ident(inout p: Parser, in src: Slice[u8]) -> Option[u32] {
+    let text = src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)];
+    if @vesper-std/bytes::views::starts_with(in text, in "r#".as_bytes())
+        || spells(in p, in src, in "_")
+        || spells(in p, in src, in "result")
+        || spells(in p, in src, in INTRINSIC)
+    {
+        return Option::None;
+    }
+    symbol(inout p, k_lower())
+}
+fn same(inout p: Parser, in src: Slice[u8], id: u32) -> bool {
+    ident(inout p, in src) == Option::Some(id)
+}
+fn has(in ids: ChunkSeq[u32], id: u32) -> bool {
+    for v in ids {
+        if v == id {
+            return true;
+        }
+    }
+    false
+}
+fn offset(inout p: Parser, in src: Slice[u8], index: u32) -> Option[u64] {
+    if !spells(in p, in src, in INTRINSIC) {
+        if same(inout p, in src, index) {
+            return Option::Some(0);
+        }
+        return Option::None;
+    }
+    if !words(inout p, in src, in "wrapping_add (")
+        || !same(inout p, in src, index)
+        || !take_word(inout p, in src, in ",")
+    {
+        return Option::None;
+    }
+    if kind(in p) != k_int() {
+        return Option::None;
+    }
+    let (ok, step) = integer_word(
+        in src,
+        w32(in p.tokens.start, p.pos),
+        token_end(in p.tokens, p.pos)
+    );
+    if !ok {
+        return Option::None;
+    }
+    advance(inout p);
+    if take_word(inout p, in src, in ")") {
+        Option::Some(step)
+    } else {
+        Option::None
+    }
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8]
+) -> Option[Report] {
+    let public = take_word(inout p, in src, in "pub");
+    if !take_word(inout p, in src, in "fn") {
+        return Option::None;
+    }
+    let fn_name = src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)];
+    let function = ident(inout p, in src)?;
+    if !take_word(inout p, in src, in "[")
+        || spells(in p, in src, in "Slice")
+        || spells(in p, in src, in "Option")
+    {
+        return Option::None;
+    }
+    let ty = symbol(inout p, k_upper())?;
+    if !words(inout p, in src, in ": mod copy ] ( inout") {
+        return Option::None;
+    }
+    let dst = ident(inout p, in src)?;
+    if !words(inout p, in src, in ": Slice [")
+        || symbol(inout p, k_upper()) != Option::Some(ty)
+        || !words(inout p, in src, in "] ,")
+    {
+        return Option::None;
+    }
+    let index = ident(inout p, in src)?;
+    if dst == index || !words(inout p, in src, in ": u64") {
+        return Option::None;
+    }
+    let mut args = ChunkSeq::new[u32]();
+    while take_word(inout p, in src, in ",") {
+        let arg = ident(inout p, in src)?;
+        if arg == dst
+            || arg == index
+            || has(in args, arg)
+            || !take_word(inout p, in src, in ":")
+            || symbol(inout p, k_upper()) != Option::Some(ty)
+        {
+            return Option::None;
+        }
+        args.push(arg);
+    }
+    if !words(inout p, in src, in ") -> u64") {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    if !take_word(inout p, in src, in "requires")
+        || !same(inout p, in src, index)
+        || !take_word(inout p, in src, in "<")
+        || !same(inout p, in src, dst)
+        || !words(inout p, in src, in ". len ( )")
+    {
+        return Option::None;
+    }
+    let first = w32(in p.tokens.start, p.pos);
+    if !words(inout p, in src, in "ensures Option :: Some (")
+        || !same(inout p, in src, dst)
+        || !words(inout p, in src, in ". view ( ) ) = ~ = old (")
+        || !same(inout p, in src, dst)
+        || !words(inout p, in src, in ". view ( ) ) . updated (")
+        || !same(inout p, in src, index)
+        || !take_word(inout p, in src, in ",")
+    {
+        return Option::None;
+    }
+    let wanted = ident(inout p, in src)?;
+    if !has(in args, wanted) || !take_word(inout p, in src, in ")") {
+        return Option::None;
+    }
+    let first_end = p.last_end;
+    let second = w32(in p.tokens.start, p.pos);
+    if !words(inout p, in src, in "ensures result ==") {
+        return Option::None;
+    }
+    let expected_offset = offset(inout p, in src, index)?;
+    let end = p.last_end;
+    if !take_word(inout p, in src, in "{") {
+        return Option::None;
+    }
+    let mut stored: Option[u32] = Option::None;
+    let mut stores: u64 = 0;
+    while @vesper/front::lex::token_sym(in p.tokens, p.pos) == dst && kind(in p) == k_lower() {
+        if !same(inout p, in src, dst)
+            || !words(inout p, in src, in ". try_set (")
+            || !same(inout p, in src, index)
+            || !take_word(inout p, in src, in ",")
+        {
+            return Option::None;
+        }
+        let value = ident(inout p, in src)?;
+        if !has(in args, value) || !words(inout p, in src, in ") ;") {
+            return Option::None;
+        }
+        stored = Option::Some(value);
+        stores = wrapping_add(stores, 1);
+    }
+    let actual_offset = offset(inout p, in src, index)?;
+    if !take_word(inout p, in src, in "}") || kind(in p) != k_eof() {
+        return Option::None;
+    }
+    if !all && !fn_name.eq(in name.as_bytes()) {
+        return Option::Some(unlocated(INVALID));
+    }
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    let executable = String::from_utf8(in erased.as_slice())?;
+    let mut decline: u64 = 0;
+    match lowered_from_source(in executable.as_str(), inout decline) {
+        Option::Some(l) => {
+            if l.program.fn_count() != 1 {
+                return Option::Some(unlocated(INVALID));
+            }
+            let mut writes: u64 = 0;
+            for i in 0..l.program.insts.len() {
+                let ins = l.program.inst(i);
+                if ins.op == Op::Seq {
+                    if ins.n == 0 || l.program.tag(ins.a) != Tag::Pool {
+                        return Option::Some(unlocated(INVALID));
+                    }
+                    let op = l.program.pool_row(l.program.op(ins.a));
+                    if op.kind != PoolKind::MakeSeq
+                        || !l.ctx.names.spells(op.label, in STORE_OPERATION.as_bytes())
+                    {
+                        return Option::Some(unlocated(INVALID));
+                    }
+                    writes = wrapping_add(writes, 1);
+                }
+            }
+            if writes != stores {
+                return Option::Some(unlocated(INVALID));
+            }
+        },
+        Option::None => return Option::Some(unlocated(INVALID)),
+    }
+    // For a missing/different value choose T=bool and an opposite pre-state
+    // value or argument. For unequal offsets choose index zero and length one.
+    if stored != Option::Some(wanted) {
+        return Option::Some(Report { status: REFUTED, start: first, end: first_end });
+    }
+    if actual_offset != expected_offset {
+        return Option::Some(Report { status: REFUTED, start: second, end: end });
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}

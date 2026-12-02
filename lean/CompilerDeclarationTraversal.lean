@@ -3,9 +3,9 @@
    declarations, so membership in the validation trace requires the original
    declaration, not just another declaration of the same name.
 
-   The model takes the decoded source list, byte names and declaration-class
-   test as inputs. The source linkage to c_decl, c_name and the completed
-   validator calls remains an obligation of the native checker.
+   The typed-source checks in tests/fixtures/self_host/validator_steps.rs
+   compare each recursive step to the equations below. The checker input
+   is a fixed byte provider which returns EOF outside its source bounds.
 -/
 import Init.Data.List.Lex
 
@@ -48,6 +48,155 @@ theorem equal_bytes_eq (read : Nat → Nat) (a b n : Nat) :
   | zero => simp [equalBytes, span]
   | succ n ih => simp [equalBytes, span, ih]
 
+namespace BoundedOffsets
+
+/- Shift signed word offsets by the word's negative lower bound, so that
+   they range from zero to maxIndex. Comparisons and differences agree
+   before and after this shift. The source is immutable. Its byte values
+   (including EOF) also admit an order-preserving embedding into Nat.
+
+   The scanner normally supplies ordinary half-open spans. Even if an end
+   precedes its start, a *normal return* of the two byte comparators still
+   agrees with a single total order. For such a span, append a distinguished
+   marker and its end after the remaining bytes through maxIndex. The source
+   procedure cannot read past maxIndex on a normal path. This completion
+   lets us use the ordering theorem without assuming well-formed spans. -/
+def key (read : Nat → Nat) (maxIndex a e : Nat) : Name :=
+  let cells := fun i => read i + 1
+  if a ≤ e then span cells a (e - a)
+  else span cells a (maxIndex + 1 - a) ++ [0, e]
+
+private theorem span_length (read : Nat → Nat) (a n : Nat) :
+    (span read a n).length = n := by
+  induction n generalizing a with
+  | zero => rfl
+  | succ n ih => simp [span, ih]
+
+private theorem no_marker (read : Nat → Nat) (a n : Nat) :
+    0 ∉ span (fun i => read i + 1) a n := by
+  induction n generalizing a with
+  | zero => simp [span]
+  | succ n ih => simp [span, ih]
+
+private theorem key_step {read : Nat → Nat} {a e m : Nat} (hm : a ≤ m) (h : a ≠ e) :
+    key read m a e = (read a + 1) :: key read m (a+1) e := by
+  by_cases valid : a ≤ e
+  · have next : a+1 ≤ e := by omega
+    have step : e - a = (e - (a+1)) + 1 := by omega
+    simp [key, valid, next, step, span]
+  · have next : ¬a+1 ≤ e := by omega
+    have step : m+1-a = (m+1-(a+1)) + 1 := by omega
+    simp [key, valid, next, step, span]
+
+private theorem empty_key (read : Nat → Nat) (m a : Nat) :
+    key read m a a = [] := by simp [key, span]
+
+theorem same_lengths {read : Nat → Nat} {a ae b be m : Nat} (ha : a ≤ m) (hb : b ≤ m)
+    (same : key read m a ae = key read m b be) :
+    (ae : Int) - a = (be : Int) - b := by
+  by_cases va : a ≤ ae <;> by_cases vb : b ≤ be
+  · have lengths := congrArg List.length same
+    simp [key, va, vb, span_length] at lengths
+    omega
+  · have mark : 0 ∈ key read m b be := by simp [key, vb]
+    rw [← same] at mark
+    simp [key, va, no_marker] at mark
+  · have mark : 0 ∈ key read m a ae := by simp [key, va]
+    rw [same] at mark
+    simp [key, vb, no_marker] at mark
+  · have lengths := congrArg List.length same
+    simp [key, va, vb, span_length] at lengths
+    have starts : a = b := by omega
+    subst b
+    simp [key, va, vb] at same
+    omega
+
+def fitsSigned (maxIndex : Nat) (n : Int) : Prop :=
+  -((maxIndex / 2 : Nat) : Int) - 1 ≤ n ∧ n ≤ (maxIndex / 2 : Nat)
+
+-- Normal-return equations of c_equal_bytes(a,b,n). A checked addition
+-- returning at a successor requires the offset to have been below maxIndex.
+inductive EqualReturns (read : Nat → Nat) (maxIndex : Nat) : Nat → Nat → Int → Bool → Prop where
+  | empty : EqualReturns read maxIndex a b 0 true
+  | mismatch : n ≠ 0 → read a ≠ read b → EqualReturns read maxIndex a b n false
+  | next : n ≠ 0 → read a = read b → a < maxIndex → b < maxIndex → fitsSigned maxIndex (n-1) →
+      EqualReturns read maxIndex (a+1) (b+1) (n-1) result → EqualReturns read maxIndex a b n result
+
+theorem equal_refines {read : Nat → Nat} {m a b ae be : Nat} {n : Int} {result : Bool}
+    (run : EqualReturns read m a b n result) (ha : a ≤ m) (hb : b ≤ m)
+    (left : (ae : Int) - a = n) (right : (be : Int) - b = n) :
+    result = true ↔ key read m a ae = key read m b be := by
+  induction run generalizing ae be with
+  | empty =>
+    have la : ae = _ := Int.ofNat_inj.mp (Int.sub_eq_zero.mp left)
+    have rb : be = _ := Int.ofNat_inj.mp (Int.sub_eq_zero.mp right)
+    simp [la, rb, empty_key]
+  | mismatch nz diff =>
+    rw [key_step ha (by omega), key_step hb (by omega)]
+    simp [diff]
+  | next nz same ltA ltB _ _ ih =>
+    rw [key_step ha (by omega), key_step hb (by omega)]
+    simpa [same] using ih (by omega) (by omega) (by omega) (by omega)
+
+theorem equal_symmetric {read : Nat → Nat} {m a b n result}
+    (run : EqualReturns read m a b n result) : EqualReturns read m b a n result := by
+  induction run with
+  | empty => exact .empty
+  | mismatch nz ne => exact .mismatch nz (Ne.symm ne)
+  | next nz eq a b count _ ih => exact .next nz eq.symm b a count ih
+
+-- Both checked length subtractions precede the optional byte comparison.
+-- Reversing a completed call preserves the normal result, including when
+-- the byte recursion would not have terminated on some other argument.
+inductive NameReturns (read : Nat → Nat) (m : Nat) : Nat → Nat → Nat → Nat → Bool → Prop where
+  | different {a ae b be : Nat} : fitsSigned m ((ae : Int) - a) → fitsSigned m ((be : Int) - b) →
+      (ae : Int) - a ≠ (be : Int) - b → NameReturns read m a ae b be false
+  | compare {a ae b be : Nat} : fitsSigned m n → (ae : Int) - a = n → (be : Int) - b = n →
+      EqualReturns read m a b n r → NameReturns read m a ae b be r
+
+theorem name_symmetric {read : Nat → Nat} {m a ae b be r}
+    (run : NameReturns read m a ae b be r) : NameReturns read m b be a ae r := by
+  cases run with
+  | different left right ne => exact .different right left (Ne.symm ne)
+  | compare fits left right bytes => exact .compare fits right left (equal_symmetric bytes)
+
+theorem name_refines {read : Nat → Nat} {m a ae b be r} (ha : a ≤ m) (hb : b ≤ m)
+    (run : NameReturns read m a ae b be r) : r = true ↔ key read m a ae = key read m b be := by
+  cases run with
+  | different _ _ ne =>
+    simp
+    exact fun same => ne (same_lengths ha hb same)
+  | compare _ left right bytes => exact equal_refines bytes ha hb left right
+
+inductive LessReturns (read : Nat → Nat) (maxIndex : Nat) : Nat → Nat → Nat → Nat → Bool → Prop where
+  | leftEnd : LessReturns read maxIndex ae ae b be (b != be)
+  | rightEnd : a ≠ ae → LessReturns read maxIndex a ae be be false
+  | compare : a ≠ ae → b ≠ be → read a ≠ read b →
+      LessReturns read maxIndex a ae b be (decide (read a < read b))
+  | next : a ≠ ae → b ≠ be → read a = read b → a < maxIndex → b < maxIndex →
+      LessReturns read maxIndex (a+1) ae (b+1) be result → LessReturns read maxIndex a ae b be result
+
+theorem less_refines {read : Nat → Nat} {m a ae b be : Nat} {result : Bool}
+    (run : LessReturns read m a ae b be result) (ha : a ≤ m) (hb : b ≤ m) :
+    result = true ↔ key read m a ae < key read m b be := by
+  induction run with
+  | @leftEnd ae b be =>
+    by_cases doneB : b = be
+    · simp [doneB, empty_key]
+    · rw [empty_key, key_step hb doneB]
+      simp [doneB]
+  | rightEnd left =>
+    rw [key_step ha left, empty_key]
+    simp
+  | compare left right diff =>
+    rw [key_step ha left, key_step hb right]
+    simp [List.cons_lt_cons_iff, diff]
+  | next left right same ltA ltB _ ih =>
+    rw [key_step ha left, key_step hb right]
+    simpa [same] using ih (by omega) (by omega)
+
+end BoundedOffsets
+
 -- next_sig returns the first nontrivia token at or after a decoder cursor.
 -- lex_at must put its input offset in each token it returns. Under that
 -- condition a subsequent lookup at the returned start finds the same token.
@@ -55,6 +204,7 @@ structure Token where
   start : Nat
   stop : Nat
   trivia : Bool
+  eof : Bool
 
 inductive Significant (lex : Nat → Option Token) : Nat → Token → Prop where
   | here : lex i = some t → t.trivia = false → Significant lex i t
@@ -67,6 +217,20 @@ theorem same_significant_at_start {lex : Nat → Option Token}
   induction result with
   | here h ht => exact Significant.here (by rwa [starts _ _ h]) ht
   | skip _ _ _ ih => exact ih
+
+-- Coordinates use the order-preserving signed-word shift described above.
+-- An in-bounds origin cannot collide with the negative miss sentinel.
+theorem non_eof_inside {lex : Nat → Option Token} {inside : Nat → Prop}
+    (starts : ∀ i t, lex i = some t → t.start = i)
+    (outside : ∀ i t, ¬inside i → lex i = some t → t.eof = true)
+    {i t} (result : Significant lex i t) (live : t.eof = false) : inside t.start := by
+  induction result with
+  | here h _ =>
+    rw [starts _ _ h]
+    apply Classical.byContradiction
+    intro miss
+    simp [outside _ _ miss h] at live
+  | skip _ _ _ ih => exact ih live
 
 variable {D : Type} (name : D → Name) (eligible : D → Bool)
 
@@ -151,14 +315,16 @@ theorem scan_origin (last : Option Name) (ds : List D) (best : Option D) (q : D)
     · exact Or.inr ⟨List.mem_cons_of_mem _ tail, he, hl⟩
 
 -- Induction over finite successful returns; failed validators provide no trace.
-inductive Returned (ds : List D) : Option Name → List D → Prop where
-  | stop : scan name eligible last ds none = none → Returned ds last []
+inductive Returned (initialName : D → Bool) (ds : List D) : Option Name → List D → Prop where
+  | stop : scan name eligible last ds none = none → Returned initialName ds last []
   | visit : scan name eligible last ds none = some d →
-      Returned ds (some (name d)) tail → Returned ds last (d :: tail)
+      Returned initialName ds (if initialName d then none else some (name d)) tail →
+      Returned initialName ds last (d :: tail)
 
 theorem every_eligible_visited {ds trace : List D} {last : Option Name}
+    {initialName : D → Bool}
     (unique : ∀ a ∈ ds, ∀ b ∈ ds, eligible a → eligible b → name a = name b → a = b)
-    (returned : Returned name eligible ds last trace) :
+    (returned : Returned name eligible initialName ds last trace) :
     ∀ q ∈ ds, eligible q → later last (name q) → q ∈ trace := by
   induction returned with
   | stop empty =>
@@ -173,7 +339,7 @@ theorem every_eligible_visited {ds trace : List D} {last : Option Name}
     rw [chosen] at hb
     cases Option.some.inj hb
     by_cases hlt : name d < name q
-    · exact List.mem_cons_of_mem _ (ih q hq he (by simp [later, hlt]))
+    · exact List.mem_cons_of_mem _ (ih q hq he (by cases initialName d <;> simp [later, hlt]))
     · have equal : name d = name q := Std.le_antisymm hle hlt
       have same := unique d horigin.1 q hq horigin.2.1 he equal
       subst q
@@ -226,9 +392,9 @@ theorem unique_names {ds trace : List D} (h : Reserved name group ds trace) :
 
 -- Instantiate once with the ADT namespace and once with the function
 -- namespace. Starting from none represents the EOF sentinel for "last".
-theorem validator_coverage {ds reserved visits : List D} {target : Nat}
+theorem validator_coverage {ds reserved visits : List D} {target : Nat} {initialName : D → Bool}
     (decls : Reserved name group ds reserved)
-    (validated : Returned name (fun d => group d == target) ds none visits) :
+    (validated : Returned name (fun d => group d == target) initialName ds none visits) :
     ∀ d ∈ ds, group d = target → d ∈ reserved ∧ d ∈ visits := by
   intro d hd kind
   have unique := unique_names name group decls
@@ -236,5 +402,269 @@ theorem validator_coverage {ds reserved visits : List D} {target : Nat}
     (fun a ha b hb ea eb => unique a ha b hb ((beq_iff_eq.mp ea).trans (beq_iff_eq.mp eb).symm))
     validated d hd (by simp [kind]) rfl
   exact ⟨reservation_trace name group decls ▸ hd, visited⟩
+
+-- c_find and c_next_decl store signed offsets, while findDuplicate and
+-- scan return whole declarations. A successful reservation pass defines
+-- the list by reading at zero, then at each predecessor's end, until EOF.
+-- Deterministic reads force every completed rescan to see the same suffix.
+inductive Decoded (read : Int → Option (Option D)) (stop : D → Int) : Int → List D → Prop where
+  | eof : read i = some none → Decoded read stop i []
+  | next : read i = some (some d) → Decoded read stop (stop d) ds → Decoded read stop i (d :: ds)
+
+theorem decoded_unique {read : Int → Option (Option D)} {stop : D → Int} {i ds}
+    (first : Decoded read stop i ds) {again} (second : Decoded read stop i again) : ds = again := by
+  induction first generalizing again with
+  | eof eof =>
+    cases second with
+    | eof => rfl
+    | next hit _ => simp_all
+  | next hit _ ih =>
+    cases second with
+    | eof eof => simp_all
+    | next another tail =>
+      have same := Option.some.inj (Option.some.inj (hit.symm.trans another))
+      cases same
+      simp [ih tail]
+
+def saved (start : D → Int) : Option D → Int
+  | none => -1
+  | some d => start d
+
+def lookupOffset (start : D → Int) (q : D) : List D → Int
+  | [] => -1
+  | d :: ds =>
+    if group d = group q ∧ name d = name q then start d else lookupOffset start q ds
+
+theorem lookup_offset {start : D → Int} (q : D) (ds : List D) :
+    lookupOffset name group start q ds = saved start (findDuplicate name group q ds) := by
+  induction ds with
+  | nil => rfl
+  | cons d ds ih =>
+    simp only [lookupOffset, findDuplicate]
+    by_cases same : group q = group d ∧ name q = name d
+    · simp [same, saved]
+    · have reverse : ¬(group d = group q ∧ name d = name q) := fun h => same ⟨h.1.symm, h.2.symm⟩
+      simp [same, reverse, ih]
+
+theorem lookup_miss {start : D → Int} (q : D) (ds : List D)
+    (nonnegative : ∀ d ∈ ds, 0 ≤ start d) :
+    lookupOffset name group start q ds < 0 ↔ findDuplicate name group q ds = none := by
+  induction ds with
+  | nil => simp [lookupOffset, findDuplicate]
+  | cons d ds ih =>
+    have dLive := nonnegative d List.mem_cons_self
+    have tail := ih (fun x h => nonnegative x (List.mem_cons_of_mem _ h))
+    by_cases same : group q = group d ∧ name q = name d
+    · have reverse := And.intro same.1.symm same.2.symm
+      simp only [lookupOffset, findDuplicate, ite_eq_left same, ite_eq_left reverse]
+      simp [Int.not_lt.mpr dLive]
+    · have reverse : ¬(group d = group q ∧ name d = name q) := fun h => same ⟨h.1.symm, h.2.symm⟩
+      simp [lookupOffset, findDuplicate, same, reverse, tail]
+
+def selectOffset (start : D → Int) (decode : Int → D) (last : Option Name) :
+    List D → Int → Int
+  | [], best => best
+  | d :: ds, best =>
+    let better := best < 0 ∨ name d < name (decode best)
+    let take := eligible d && later last (name d) && decide better
+    selectOffset start decode last ds (if take then start d else best)
+
+theorem selected_offset (start : D → Int) (decode : Int → D) (last : Option Name)
+    (ds : List D) (initial : Option D)
+    (source : ∀ d ∈ ds, 0 ≤ start d ∧ decode (start d) = d)
+    (carried : ∀ d ∈ initial, 0 ≤ start d ∧ decode (start d) = d) :
+    selectOffset name eligible start decode last ds (saved start initial) =
+      saved start (scan name eligible last ds initial) := by
+  induction ds generalizing initial with
+  | nil => rfl
+  | cons d ds ih =>
+    have current := source d List.mem_cons_self
+    have tail := fun x hx => source x (List.mem_cons_of_mem _ hx)
+    have replace : ∀ x ∈ some d, 0 ≤ start x ∧ decode (start x) = x := by simpa using current
+    simp only [selectOffset, scan]
+    by_cases qualifies : eligible d && later last (name d)
+    · cases initial with
+      | none => simpa [qualifies, saved, keepBetter] using ih (some d) tail replace
+      | some b =>
+        have prev : 0 ≤ start b ∧ decode (start b) = b := by simpa using carried
+        have live : ¬ start b < 0 := Int.not_lt.mpr prev.1
+        by_cases better : name d < name b
+        · simpa [qualifies, saved, keepBetter, live, prev.2, better] using ih (some d) tail replace
+        · simpa [qualifies, saved, keepBetter, live, prev.2, better] using ih (some b) tail carried
+    · simpa [qualifies] using ih initial tail carried
+
+-- Normal execution rules for the typed IR. The head reservation/visit is
+-- recorded only after that invocation returns; an error cannot construct a
+-- recursive trace. The next declaration keeps its signed offset until the
+-- visitor has checked the negative sentinel and decoded the saved offset.
+inductive LookupRun (compared : D → D → Bool → Prop) (start : D → Int) (q : D) :
+    List D → Int → Prop where
+  | eof : LookupRun compared start q [] (-1)
+  | skip : group d ≠ group q → LookupRun compared start q ds o → LookupRun compared start q (d :: ds) o
+  | hit : group d = group q → compared d q true → LookupRun compared start q (d :: ds) (start d)
+  | miss : group d = group q → compared d q false → LookupRun compared start q ds o →
+      LookupRun compared start q (d :: ds) o
+
+theorem lookup_returns {compared : D → D → Bool → Prop} {q ds o} {start : D → Int}
+    (agrees : ∀ x y r, compared x y r → (r = true ↔ name x = name y))
+    (run : LookupRun group compared start q ds o) : lookupOffset name group start q ds = o := by
+  induction run with
+  | eof => rfl
+  | skip diff _ ih => simp [lookupOffset, diff, ih]
+  | hit same test => simp [lookupOffset, same, (agrees _ _ _ test).mp rfl]
+  | miss same test _ ih =>
+    have diff : name _ ≠ name _ := fun eq => Bool.noConfusion ((agrees _ _ _ test).mpr eq)
+    simp [lookupOffset, same, diff, ih]
+
+theorem missed_comparisons {compared : D → D → Bool → Prop} {q ds o} {start : D → Int}
+    (run : LookupRun group compared start q ds o) (miss : o < 0) (live : ∀ d ∈ ds, 0 ≤ start d) :
+    ∀ x ∈ ds, group x = group q → compared x q false := by
+  induction run with
+  | eof => simp
+  | hit _ _ => have h := live _ List.mem_cons_self; omega
+  | skip different _ ih =>
+    intro x hx same
+    rcases List.mem_cons.mp hx with rfl | tail
+    · exact False.elim (different same)
+    · exact ih miss (fun y h => live y (List.mem_cons_of_mem _ h)) x tail same
+  | miss _ test _ ih =>
+    intro x hx same
+    rcases List.mem_cons.mp hx with rfl | tail
+    · exact test
+    · exact ih miss (fun y h => live y (List.mem_cons_of_mem _ h)) x tail same
+
+inductive ReservationRun (compared : D → D → Bool → Prop) (start : D → Int) : List D → List D → Prop where
+  | eof : ReservationRun compared start [] []
+  | visit : LookupRun group compared start d ds o → o < 0 → ReservationRun compared start ds rest →
+      ReservationRun compared start (d :: ds) (d :: rest)
+
+theorem reservation_refines {start : D → Int} {ds trace} {compared : D → D → Bool → Prop}
+    (agrees : ∀ x y r, compared x y r → (r = true ↔ name x = name y))
+    (run : ReservationRun group compared start ds trace) (live : ∀ d ∈ ds, 0 ≤ start d) :
+    Reserved name group ds trace := by
+  induction run with
+  | eof => exact .eof
+  | visit lookup miss _ ih =>
+    have tail := fun d hd => live d (List.mem_cons_of_mem _ hd)
+    rw [← lookup_returns name group agrees lookup] at miss
+    exact .visit ((lookup_miss name group _ _ tail).mp miss) (ih tail)
+
+theorem reservation_compared {start : D → Int} {ds trace} {compared : D → D → Bool → Prop}
+    (flip : ∀ x y, compared x y false → compared y x false)
+    (run : ReservationRun group compared start ds trace) (live : ∀ d ∈ ds, 0 ≤ start d) :
+    ∀ x ∈ ds, ∀ y ∈ ds, start x ≠ start y → group x = group y → compared x y false := by
+  induction run with
+  | eof => simp
+  | visit lookup miss _ ih =>
+    intro x hx y hy apart same
+    have tail := fun d hd => live d (List.mem_cons_of_mem _ hd)
+    have comparisons := missed_comparisons group lookup miss tail
+    rcases List.mem_cons.mp hx with rfl | tx <;> rcases List.mem_cons.mp hy with rfl | ty
+    · exact False.elim (apart rfl)
+    · exact flip _ _ (comparisons _ ty same.symm)
+    · exact comparisons _ tx same
+    · exact ih tail x tx y ty apart same
+
+inductive VisitorRun (start : D → Int) (decode : Int → D) (initial : D → Bool) (ds : List D) :
+    Option Name → List D → Prop where
+  | stop : selectOffset name eligible start decode last ds (-1) < 0 →
+      VisitorRun start decode initial ds last []
+  | visit : selectOffset name eligible start decode last ds (-1) = o → 0 ≤ o →
+      VisitorRun start decode initial ds (if initial (decode o) then none else some (name (decode o))) rest →
+      VisitorRun start decode initial ds last (decode o :: rest)
+
+theorem visitor_refines {start : D → Int} {decode : Int → D} {initial : D → Bool} {ds last trace}
+    (run : VisitorRun name eligible start decode initial ds last trace)
+    (source : ∀ d ∈ ds, 0 ≤ start d ∧ decode (start d) = d) :
+    Returned name eligible initial ds last trace := by
+  have selected := fun previous => selected_offset name eligible start decode previous ds none source (by simp)
+  have inSource := fun previous d success =>
+    (scan_origin name eligible previous ds none d success).resolve_left (by simp)
+  induction run with
+  | @stop previous miss =>
+    apply Returned.stop
+    rw [show (-1 : Int) = saved start none from rfl, selected] at miss
+    cases h : scan name eligible previous ds none with
+    | none => rfl
+    | some d =>
+      have live := (source d (inSource previous d h).1).1
+      simp [h, saved, Int.not_lt.mpr live] at miss
+  | @visit previous o rest offset live _ ih =>
+    rw [show (-1 : Int) = saved start none from rfl, selected] at offset
+    cases h : scan name eligible previous ds none with
+    | none => simp [h, saved] at offset; omega
+    | some d =>
+      have canonical := (source d (inSource previous d h).1).2
+      simp [h, saved] at offset
+      subst o
+      rw [canonical] at ih ⊢
+      exact .visit h ih
+
+inductive DeclKind where
+  | function | structureDecl | enumeration
+  deriving DecidableEq
+
+private def namespaceId : DeclKind → Nat
+  | .function => 0
+  | .structureDecl | .enumeration => 1
+
+-- Invocation arguments correspond to validation() in validator_steps.rs.
+-- Field and variant events retain the declaration and the result of the
+-- actual c_next(d.body) observation; only the field validator takes true.
+inductive Validation (D : Type) where
+  | reserved (d : D) | function (d : D)
+  | fields (offset : Int) (requireNames : Bool) (d : D)
+  | variants (offset : Int) (d : D)
+
+private def adtEvent (kind : D → DeclKind) (afterBody : D → Int) (d : D) : Validation D :=
+  if kind d = .structureDecl then .fields (afterBody d) true d else .variants (afterBody d) d
+
+theorem checked_declarations (kind : D → DeclKind) (afterBody start : D → Int)
+    {ds seen r a f : List D} {initialName : D → Bool}
+    {decode : Int → D} {read : Int → Option (Option D)} {stop : D → Int}
+    {compared : D → D → Bool → Prop}
+    (source : Decoded read stop 0 ds) (observed : Decoded read stop 0 seen)
+    (canonical : ∀ d ∈ ds, 0 ≤ start d ∧ decode (start d) = d)
+    (agrees : ∀ x y r, compared x y r → (r = true ↔ name x = name y))
+    (symmetric : ∀ x y, compared x y false → compared y x false)
+    (reservation : ReservationRun (fun d => namespaceId (kind d)) compared start ds r)
+    (adtRun : VisitorRun name (fun d => namespaceId (kind d) == 1) start decode initialName ds none a)
+    (fnRun : VisitorRun name (fun d => namespaceId (kind d) == 0) start decode initialName ds none f) :
+    let events := r.map Validation.reserved ++ a.map (adtEvent kind afterBody) ++ f.map Validation.function
+    (∀ d ∈ seen, .reserved d ∈ events ∧
+      (kind d = .function → .function d ∈ events) ∧
+      (kind d = .structureDecl → .fields (afterBody d) true d ∈ events) ∧
+      (kind d = .enumeration → .variants (afterBody d) d ∈ events)) ∧
+    (∀ x ∈ seen, ∀ y ∈ seen, start x ≠ start y →
+      (kind x = kind y ∨ (kind x ≠ .function ∧ kind y ≠ .function)) → compared x y false) := by
+  dsimp only
+  cases decoded_unique source observed
+  have live := fun d hd => (canonical d hd).1
+  have reserved := reservation_refines name _ agrees reservation live
+  have adts := visitor_refines name _ adtRun canonical
+  have functions := visitor_refines name _ fnRun canonical
+  constructor
+  · intro d hd
+    have hr : d ∈ r := reservation_trace name _ reserved ▸ hd
+    have ha := validator_coverage name _ reserved adts d hd
+    have hf := validator_coverage name _ reserved functions d hd
+    refine ⟨by simp [hr], ?_, ?_, ?_⟩
+    · intro k
+      have mem := (hf (by simp [k, namespaceId])).2
+      simp [mem]
+    · intro k
+      have mem := (ha (by simp [k, namespaceId])).2
+      have event := List.mem_map_of_mem (f := adtEvent kind afterBody) mem
+      simpa [adtEvent, k] using event
+    · intro k
+      have mem := (ha (by simp [k, namespaceId])).2
+      have event := List.mem_map_of_mem (f := adtEvent kind afterBody) mem
+      simpa [adtEvent, k] using event
+  · intro x hx y hy different shared
+    have groupEq : namespaceId (kind x) = namespaceId (kind y) := by
+      rcases shared with e | ⟨a, b⟩
+      · rw [e]
+      · cases kx : kind x <;> cases ky : kind y <;> simp_all [namespaceId]
+    exact reservation_compared _ symmetric reservation live x hx y hy different groupEq
 
 end Vesper.CompilerDeclarationTraversal

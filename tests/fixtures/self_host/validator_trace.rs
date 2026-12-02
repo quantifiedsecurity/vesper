@@ -8,15 +8,31 @@ use vesper::{
     ir::{FunctionIr, Op, Terminator, ValueId, lower_world},
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[path = "validator_steps.rs"]
+mod steps;
+#[path = "token_origin.rs"]
+mod token_origin;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum AbstractValue {
-    Unknown,
+    Param(String),
     Int(i128),
+    Bool(bool),
     Data(String, Vec<(String, AbstractValue)>),
+    Field(Box<AbstractValue>, String),
+    Call(String, Vec<AbstractValue>),
+    Binary(String, Box<AbstractValue>, Box<AbstractValue>),
 }
 
 type Call = (String, Vec<AbstractValue>);
-type Trace = (AbstractValue, Vec<Call>);
+type Facts = BTreeMap<AbstractValue, bool>;
+
+#[derive(Clone, Debug)]
+struct Trace {
+    result: AbstractValue,
+    calls: Vec<Call>,
+    conditions: Facts,
+}
 
 #[derive(Clone, Default)]
 struct Path {
@@ -25,12 +41,30 @@ struct Path {
     values: BTreeMap<ValueId, AbstractValue>,
     slots: BTreeMap<String, AbstractValue>,
     calls: Vec<Call>,
+    conditions: Facts,
 }
 
 // Summaries are computed from callees' own IR. An empty set of returns
 // means a callee cannot return normally. All other calls remain opaque.
 fn normal_returns(function: &FunctionIr, summaries: &BTreeMap<&str, Vec<Trace>>) -> Vec<Trace> {
-    let mut paths = vec![Path::default()];
+    normal_returns_under(function, summaries, Facts::new())
+}
+
+fn normal_returns_under(
+    function: &FunctionIr,
+    summaries: &BTreeMap<&str, Vec<Trace>>,
+    conditions: Facts,
+) -> Vec<Trace> {
+    let slots = function
+        .params
+        .iter()
+        .map(|p| (p.name.clone(), AbstractValue::Param(p.name.clone())))
+        .collect();
+    let mut paths = vec![Path {
+        slots,
+        conditions,
+        ..Path::default()
+    }];
     let mut returns = Vec::new();
     'path: while let Some(mut path) = paths.pop() {
         assert!(!path.visited.contains(&path.block), "unsupported cycle");
@@ -39,6 +73,7 @@ fn normal_returns(function: &FunctionIr, summaries: &BTreeMap<&str, Vec<Trace>>)
         for instr in &block.instructions {
             let value = match &instr.op {
                 Op::Constant(Literal::Int(n)) => AbstractValue::Int(*n),
+                Op::Constant(Literal::Bool(b)) => AbstractValue::Bool(*b),
                 Op::Data(tag, fields) => AbstractValue::Data(
                     tag.clone(),
                     fields
@@ -51,17 +86,16 @@ fn normal_returns(function: &FunctionIr, summaries: &BTreeMap<&str, Vec<Trace>>)
                     path: fields,
                     projections,
                     ..
-                } if fields.is_empty() && projections.is_empty() => path
-                    .slots
-                    .get(root)
-                    .cloned()
-                    .unwrap_or(AbstractValue::Unknown),
+                } if projections.is_empty() => fields
+                    .iter()
+                    .fold(path.slots[root].clone(), |a, field| a.field(field)),
+                Op::Project(id, field) => path.values[id].clone().field(field),
                 Op::Bind { pattern, value } => {
                     let PatternKind::Bind(slot) = &pattern.kind else {
                         panic!("unsupported pattern")
                     };
                     path.slots.insert(slot.clone(), path.values[value].clone());
-                    AbstractValue::Unknown
+                    AbstractValue::Data("()".into(), vec![])
                 }
                 Op::Call {
                     callee,
@@ -70,16 +104,17 @@ fn normal_returns(function: &FunctionIr, summaries: &BTreeMap<&str, Vec<Trace>>)
                     ..
                 } => {
                     assert!(args.iter().all(|arg| arg.pass != Pass::Inout));
+                    let operands: Vec<_> =
+                        args.iter().map(|a| path.values[&a.value].clone()).collect();
                     let value = match summaries.get(callee.as_str()).map(Vec::as_slice) {
                         Some([]) => continue 'path,
-                        Some([(value, calls)]) if calls.is_empty() => value.clone(),
-                        None => AbstractValue::Unknown,
+                        Some([trace]) if trace.calls.is_empty() && trace.conditions.is_empty() => {
+                            trace.result.clone()
+                        }
+                        None => AbstractValue::Call(callee.clone(), operands.clone()),
                         _ => panic!("unsupported summary for {callee}"),
                     };
-                    path.calls.push((
-                        callee.clone(),
-                        args.iter().map(|a| path.values[&a.value].clone()).collect(),
-                    ));
+                    path.calls.push((callee.clone(), operands));
                     value
                 }
                 Op::Try(id) => {
@@ -89,18 +124,32 @@ fn normal_returns(function: &FunctionIr, summaries: &BTreeMap<&str, Vec<Trace>>)
                     assert_eq!(tag, "Err");
                     continue 'path;
                 }
-                Op::Binary(_, _, _) => AbstractValue::Unknown,
+                Op::Binary(op, a, b) => AbstractValue::Binary(
+                    op.clone(),
+                    Box::new(path.values[a].clone()),
+                    Box::new(path.values[b].clone()),
+                ),
                 op => panic!("unsupported instruction {op:?}"),
             };
             path.values.insert(instr.dest, value);
         }
         match &block.terminator {
-            Terminator::Branch { yes, no, .. } => {
-                paths.push(Path {
-                    block: *yes,
-                    ..path.clone()
-                });
-                paths.push(Path { block: *no, ..path });
+            Terminator::Branch { condition, yes, no } => {
+                let guard = &path.values[condition];
+                let known = match guard {
+                    AbstractValue::Bool(b) => Some(*b),
+                    other => path.conditions.get(other).copied(),
+                };
+                for (target, value) in [(*yes, true), (*no, false)] {
+                    if known.is_none_or(|b| b == value) {
+                        let mut next = path.clone();
+                        next.block = target;
+                        if known.is_none() {
+                            next.conditions.insert(guard.clone(), value);
+                        }
+                        paths.push(next);
+                    }
+                }
             }
             Terminator::Jump { block, args } => {
                 let params = &function.blocks[*block].params;
@@ -110,11 +159,21 @@ fn normal_returns(function: &FunctionIr, summaries: &BTreeMap<&str, Vec<Trace>>)
                 path.block = *block;
                 paths.push(path);
             }
-            Terminator::Return(id) => returns.push((path.values[id].clone(), path.calls)),
+            Terminator::Return(id) => returns.push(Trace {
+                result: path.values[id].clone(),
+                calls: path.calls,
+                conditions: path.conditions,
+            }),
             term => panic!("unsupported terminator {term:?}"),
         }
     }
     returns
+}
+
+impl AbstractValue {
+    fn field(self, field: &str) -> Self {
+        Self::Field(Box::new(self), field.to_owned())
+    }
 }
 
 #[test]
@@ -127,7 +186,13 @@ fn every_normal_checker_path_completes_the_validators_in_order() {
         assert!(limit.is_empty());
         summaries.insert("c_limit", limit);
         let eof = normal_returns(&program.functions["eof_kind"], &summaries);
-        let [(kind @ AbstractValue::Int(_), _)] = eof.as_slice() else {
+        let [
+            Trace {
+                result: kind @ AbstractValue::Int(_),
+                ..
+            },
+        ] = eof.as_slice()
+        else {
             panic!("expected constant EOF kind")
         };
         let zero = AbstractValue::Int(0);
@@ -147,9 +212,10 @@ fn every_normal_checker_path_completes_the_validators_in_order() {
         ];
         let returns = normal_returns(&program.functions["c_check"], &summaries);
         assert!(!returns.is_empty());
-        for (result, calls) in returns {
-            assert_eq!(result, zero);
-            let validators: Vec<_> = calls
+        for trace in returns {
+            assert_eq!(trace.result, zero);
+            let validators: Vec<_> = trace
+                .calls
                 .into_iter()
                 .filter(|(f, _)| expected.iter().any(|(v, _)| f == v))
                 .collect();
