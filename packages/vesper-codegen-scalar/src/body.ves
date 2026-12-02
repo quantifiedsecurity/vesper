@@ -437,6 +437,8 @@ const SWAP_LABEL: Str = "Swap";
 const SWAP_OPERANDS: u64 = 2;
 const SWAP_LOCAL: u64 = 0;
 const SWAP_FIELD: u64 = 1;
+// A narrow element view's local: the form's tag, the local, its stride.
+const SWAP_VIEW: u64 = 2;
 // `extend_ascii_lowercase` of a `ChunkSeq[u8]` (#4621): the form, the
 // receiver's local, whether the source is a `ChunkSeq`, then the receiver
 // field's offsets (as `SEQ_EXTEND`'s).
@@ -618,6 +620,11 @@ pub const INST_PROJECT_COPY: u64 = 135;
 // payload offset (zeros otherwise), then the read kind of the receiver and
 // each value operand.
 pub const INST_ATOMIC: u64 = 136;
+// An arm's `Bind` of a fused `try_get` that is an element view (§13,
+// `seq_bind_view` of an eight-byte element): `Some(x)` loads the element
+// and names its address as `x`'s home, so a write to `x` (a `replace`)
+// reaches the buffer. The words are the local only.
+pub const INST_BIND_VIEW: u64 = 137;
 // The arguments of an atomic call: the receiver, the values (none for a
 // load, two for a compare_exchange, else one) and the memory orders.
 const ATOMIC_RECEIVER_ARGS: u64 = 1;
@@ -771,17 +778,21 @@ const MATCH_JUMP: u64 = 7;
 // An arm on a text literal (`pattern_condition`'s `Literal::String`): the
 // target, then the literal's byte count and packed words (`SEQ_LITERAL`).
 const MATCH_STR: u64 = 8;
+// A span's words in `Gen::view_spans`.
+const VIEW_SPAN_WORDS: u64 = 2;
 const FUSED_SOME: u64 = 0;
 const FUSED_NONE: u64 = 1;
 const FUSED_ANY: u64 = 2;
 // The words of each fused read (`Gen::fused`): its value index, its
 // block, and its element's stride and lane once its `try_get` is planned.
-const FUSED_WORDS: u64 = 5;
+const FUSED_WORDS: u64 = 6;
 const FUSED_BLOCK: u64 = 1;
 const FUSED_STRIDE: u64 = 2;
 const FUSED_LANE: u64 = 3;
 // Whether the read is hoisted, so its `Some` is always taken.
 const FUSED_ALWAYS: u64 = 4;
+// Whether the read's `Seq` is an element view (`Gen::view_spans`).
+const FUSED_VIEW: u64 = 5;
 // `fused_try_gets`' words per read: its value id and its block.
 pub const FUSED_READ_WORDS: u64 = 2;
 // The names `fused_try_gets` matches: a checked `try_get`'s pool label
@@ -4570,6 +4581,7 @@ impl Gen {
                 // An arm's bind of a fused read (`seq_fused_bind`): `Some(x)`
                 // loads the element at the read's address into `x`.
                 kind = INST_BIND_FUSED;
+                let view = u64_at(in self.fused, add(fused, FUSED_VIEW)) != 0;
                 let mut next: u64 = 0;
                 let mut bound: u64 = 0;
                 let mut split_bound: u64 = NONE64;
@@ -4579,7 +4591,33 @@ impl Gen {
                 {
                     return false;
                 }
-                if bound == NONE64 {
+                if view && bound != NONE64 {
+                    // An eight-byte integer element named in place
+                    // (`bind_alias`): any other view stays with the walk.
+                    // (A `None` arm binds nothing.)
+                    if (stride != STRIDE_WORD
+                        && stride != STRIDE_BYTE
+                        && stride != STRIDE_HALF
+                        && stride != STRIDE_QUARTER)
+                        || u64_at(in self.fused, add(fused, FUSED_LANE)) != LANE_I64
+                    {
+                        return false;
+                    }
+                    let k = self.body_local(in h, bound);
+                    if k == NONE64 || self.split_of(k) != NONE64 {
+                        return false;
+                    }
+                    // A narrow view lent to a call is lent as scratch and
+                    // written back (`element_writebacks`), which a plan
+                    // does not carry.
+                    if stride != STRIDE_WORD && self.body_view_lent(bound) {
+                        return false;
+                    }
+                    kind = INST_BIND_VIEW;
+                    self.view_locals.push(k);
+                    self.view_locals.push(stride);
+                    extra.push(k);
+                } else if bound == NONE64 {
                     extra.push(NO_LOCAL);
                 } else {
                     let k = self.body_local(in h, bound);
@@ -4959,7 +4997,10 @@ impl Gen {
                 return false;
             }
             // A fused read is only bound by its match's arms.
-            if kind != INST_BIND_FUSED && self.body_fused_at(u64_at(in ops, k)) != NONE64 {
+            if kind != INST_BIND_FUSED
+                && kind != INST_BIND_VIEW
+                && self.body_fused_at(u64_at(in ops, k)) != NONE64
+            {
                 return false;
             }
         }
@@ -5012,6 +5053,7 @@ impl Gen {
                 && kind != INST_BIND
                 && kind != INST_BIND_FIELDS
                 && kind != INST_BIND_FUSED
+                && kind != INST_BIND_VIEW
                 && kind != INST_CALL
                 && kind != INST_FAIL_CALL
                 && kind != INST_INOUT_CALL
@@ -5647,6 +5689,36 @@ impl Gen {
             // or a field of one.
             extra.push(SEQ_REPLACE);
             return self.body_swap_place(in h, i, 0, inout extra);
+        }
+        if !(slice || chunk || text)
+            && n == REPLACE_OPERANDS
+            && self.ctx.names.spells(label, in REPLACE_LABEL.as_bytes())
+        {
+            // `replace(inout slot, value)` of an eight-byte integer element
+            // view bound by a fused `try_get` (`seq_place_primitive`): the
+            // old word loaded from the element, the value stored, the local
+            // restored from it.
+            let at = add(i.a, CALL_ARGS);
+            let root = self.program.op(add(at, CALL_ARG_ROOT_OFFSET));
+            let path = self.program.path(self.program.op(add(at, CALL_ARG_PATH_OFFSET)));
+            if root == 0 || path.n != 0 || !self.body_integer_field(receiver) {
+                return false;
+            }
+            let l = self.body_local(in h, wrapping_sub(root, 1));
+            let stride = self.body_view_stride(l);
+            if l == NONE64 || stride == 0 {
+                return false;
+            }
+            extra.push(SEQ_REPLACE);
+            if stride == STRIDE_WORD {
+                extra.push(SWAP_LOCAL);
+                extra.push(l);
+            } else {
+                extra.push(SWAP_VIEW);
+                extra.push(l);
+                extra.push(stride);
+            }
+            return true;
         }
         if chunk && n == 1 && self.ctx.names.spells(label, in CLEAR_LABEL.as_bytes()) {
             let (stride, _) = self.body_elem(receiver);
@@ -8119,6 +8191,7 @@ impl Gen {
     // read.
     fn body_fused_reads(inout self, in h: Header, fi: u64) {
         self.fused = ChunkSeq::new[u64]();
+        self.view_locals = ChunkSeq::new[u64]();
         let reads = fused_try_gets(inout self.ctx.names, in self.program, fi);
         let mut k: u64 = 0;
         loop {
@@ -8132,9 +8205,81 @@ impl Gen {
                 self.fused.push(0);
                 self.fused.push(0);
                 self.fused.push(0);
+                self.fused.push(
+                    if self.body_view_read(fi, u64_at(in reads, k), u64_at(in reads, inc(k))) {
+                        1
+                    } else {
+                        0
+                    }
+                );
             }
             k = add(k, FUSED_READ_WORDS);
         }
+    }
+
+    // Whether the fused read of value id `v` in block `bi` of graph `fi` is
+    // an element view: its `Seq` instruction's span is one of the views'.
+    fn body_view_read(in self, fi: u64, v: u64, bi: u64) -> bool {
+        let f = self.program.function(fi);
+        let block = self.program.block(add(f.b0, bi));
+        for ii in block.i0..add(block.i0, block.ic) {
+            let inst = self.program.inst(ii);
+            if widen_u64(inst.dest) == v && inst.op == Op::Seq {
+                let mut k: u64 = 0;
+                loop {
+                    if add(k, VIEW_SPAN_WORDS) > self.view_spans.len() {
+                        break;
+                    }
+                    if u64_at(in self.view_spans, k) == inst.s0
+                        && u64_at(in self.view_spans, inc(k)) == inst.s1
+                    {
+                        return true;
+                    }
+                    k = add(k, VIEW_SPAN_WORDS);
+                }
+            }
+        }
+        false
+    }
+
+    // Whether local `l` was named by a view bind of this function.
+    // Whether a call of this function takes local `name` (the index its
+    // `Bind` names) as an argument.
+    fn body_view_lent(in self, name: u64) -> bool {
+        let f = self.program.function(self.fi);
+        for bi in f.b0..add(f.b0, f.bc) {
+            let block = self.program.block(bi);
+            for ii in block.i0..add(block.i0, block.ic) {
+                let inst = self.program.inst(ii);
+                if inst.op != Op::Call {
+                    continue;
+                }
+                let nargs = self.program.op(inc(inst.a));
+                for k in 0..nargs {
+                    let at = add(add(inst.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
+                    let root = self.program.op(add(at, CALL_ARG_ROOT_OFFSET));
+                    if root != 0 && wrapping_sub(root, 1) == name {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    // Its element's stride, or 0 when it is none.
+    fn body_view_stride(in self, l: u64) -> u64 {
+        let mut k: u64 = 0;
+        loop {
+            if add(k, 1) >= self.view_locals.len() {
+                break;
+            }
+            if u64_at(in self.view_locals, k) == l {
+                return u64_at(in self.view_locals, inc(k));
+            }
+            k = add(k, 2);
+        }
+        0
     }
 
     // Whether value index `v`'s fused read is hoisted (`FUSED_ALWAYS`).

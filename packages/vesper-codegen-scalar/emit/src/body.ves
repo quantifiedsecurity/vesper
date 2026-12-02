@@ -232,6 +232,7 @@ const INST_WORDS_CALL: u64 = 56;
 const INST_SEQ: u64 = 80;
 // An arm's `Bind` of a fused `try_get` (`seq_fused_bind`).
 const INST_BIND_FUSED: u64 = 81;
+const INST_BIND_VIEW: u64 = 137;
 // A constant table read and an array element (#2789, tables.ves): a table
 // every use only reads is its read-only data itself; a bounds check that
 // does not raise traps with `index_check`'s code.
@@ -353,6 +354,9 @@ const SEQ_STR_SUB_STR: u64 = 65;
 const SEQ_SWAP: u64 = 66;
 const SWAP_OPERANDS: u64 = 2;
 const SWAP_LOCAL: u64 = 0;
+// A narrow element view's local (`SWAP_VIEW`): the local, then its stride.
+const SWAP_VIEW: u64 = 2;
+const NARROW_WORDS: u64 = 3;
 const NO_SWAP_LOCAL: u64 = 18446744073709551615;
 // `extend_ascii_lowercase` of a byte `ChunkSeq` (#4621).
 const SEQ_EXTEND_LOWER: u64 = 67;
@@ -469,6 +473,7 @@ const VIEW_BYTES: u32 = 24;
 const STRIDE_BYTE: u64 = 1;
 const STRIDE_HALF: u64 = 2;
 const STRIDE_QUARTER: u64 = 4;
+const STRIDE_WORD: u64 = 8;
 // A struct or tuple destructured (#2654): the pattern's nodes follow.
 const INST_BIND_FIELDS: u64 = 72;
 const CALLEE_ID_MASK: u64 = 4294967295;
@@ -1458,6 +1463,9 @@ pub struct Body {
     fn_addresses: ChunkSeq[u32],
     kinds: ChunkSeq[u64],
     addresses: ChunkSeq[u32],
+    // The narrow element views bound so far: `NARROW_WORDS` words each, the
+    // local, its address variable and the element's stride (`narrow_homes`).
+    narrow: ChunkSeq[u64],
     // value index -> its register variable, its block parameter (if
     // any), and the Cranelift value the walk last read it as
     registers: ChunkSeq[u32],
@@ -2277,6 +2285,15 @@ impl Body {
     }
 
     fn use_local(inout self, inout b: Builder, l: u64) -> Value eff [Ffi[Cranelift]] {
+        // A narrow element view reads its element at its width
+        // (`use_var` of a `narrow_homes` variable).
+        for k in 0..self.narrow.len() / NARROW_WORDS {
+            let at = wrapping_mul(k, NARROW_WORDS);
+            if at64(in self.narrow, at) == l {
+                let home = use_var(inout b, Var { id: wrapping_u32(at64(in self.narrow, wrapping_add(at, 1))) });
+                return load_elem(inout b, home, at64(in self.narrow, wrapping_add(at, 2)), LANE_I64);
+            }
+        }
         let raw = use_var(inout b, var_at(in self.locals, l));
         let address = at32(in self.addresses, l);
         if address == invalid() {
@@ -3604,7 +3621,7 @@ impl Body {
             return self.seq_swap(inout b, in m, inout w);
         }
         if form == SEQ_REPLACE {
-            return self.seq_replace(inout b, inout w, y);
+            return self.seq_replace(inout b, in m, inout w, y);
         }
         if form == SEQ_STR_SUB_STR {
             self.ensure_runtime(inout b, inout m);
@@ -4519,11 +4536,15 @@ impl Body {
     fn seq_replace(
         inout self,
         inout b: Builder,
+        in m: Module,
         inout w: Words,
         value: Value
     ) -> Value eff [Ffi[Cranelift]] {
         let tag = w.next();
         let l = w.next();
+        if tag == SWAP_VIEW {
+            return self.narrow_replace(inout b, in m, l, w.next(), value);
+        }
         let mut local = NO_SWAP_LOCAL;
         let pa = if tag == SWAP_LOCAL {
             let address = at32(in self.addresses, l);
@@ -4541,6 +4562,47 @@ impl Body {
             let stored = ins_load(inout b, ty_i64(), PLAIN, pa, 0);
             self.def_local(inout b, local, stored);
         }
+        old
+    }
+
+    // `replace(inout slot, value)` of a narrow element view's local
+    // (`seq_place_primitive`): the element read at its width into a scratch
+    // word (`address`), the old value loaded and the new one stored there,
+    // the local redefined from it and stored to the element, then the
+    // scratch written back (`seq_element_writeback`).
+    fn narrow_replace(
+        inout self,
+        inout b: Builder,
+        in m: Module,
+        l: u64,
+        stride: u64,
+        value: Value
+    ) -> Value eff [Ffi[Cranelift]] {
+        let mut address = invalid();
+        for k in 0..self.narrow.len() / NARROW_WORDS {
+            if at64(in self.narrow, wrapping_mul(k, NARROW_WORDS)) == l {
+                address = wrapping_u32(at64(in self.narrow, wrapping_add(wrapping_mul(k, NARROW_WORDS), 1)));
+            }
+        }
+        if address == invalid() {
+            return Value { id: invalid() };
+        }
+        let pointer = use_var(inout b, Var { id: address });
+        let kind = at64(in self.kinds, l);
+        let value = body_coerce(inout b, value, kind, self.optimize);
+        let current = load_elem(inout b, pointer, stride, LANE_I64);
+        let scratch = self.uninit_storage(inout b, in m, widen_u64(WORD_BYTES));
+        ins_store(inout b, PLAIN, current, scratch, 0);
+        let old = ins_load(inout b, ty_i64(), PLAIN, scratch, 0);
+        let narrowed = body_coerce(inout b, value, kind, self.optimize);
+        ins_store(inout b, PLAIN, narrowed, scratch, 0);
+        let stored = ins_load(inout b, ty_i64(), PLAIN, scratch, 0);
+        def_var(inout b, var_at(in self.locals, l), stored);
+        let home = use_var(inout b, Var { id: address });
+        self.store_elem(inout b, home, stored, stride, kind);
+        let back = ins_load(inout b, ty_i64(), PLAIN, scratch, 0);
+        let home2 = use_var(inout b, Var { id: address });
+        self.store_elem(inout b, home2, back, stride, kind);
         old
     }
 
@@ -5378,6 +5440,39 @@ impl Body {
                     };
                     self.def_local(inout b, local, element);
                 }
+            }
+            ins_iconst(inout b, ty_i64(), 0)
+        } else if kind == INST_BIND_VIEW {
+            // `seq_bind_view` of an eight-byte element (`bind_alias`): the
+            // element loaded into `x`, whose home is then the element's
+            // address (`set_pointer`).
+            let local = w.next();
+            let stride = w.next();
+            let lane = w.next();
+            let at = self.fused_at(at64(in ops, 0));
+            if at == NO_LOCAL {
+                return false;
+            }
+            let addr_var = Var {
+                id: wrapping_u32(at64(in self.fused, wrapping_add(at, FUSED_ADDR)))
+            };
+            let addr = use_var(inout b, addr_var);
+            let element = load_elem(inout b, addr, stride, lane);
+            let narrow = stride != STRIDE_WORD;
+            if narrow {
+                def_var(inout b, var_at(in self.locals, local), element);
+            } else {
+                self.def_local(inout b, local, element);
+            }
+            let pointer_ty = value_type(inout b, addr);
+            let address = declare_var(inout b, pointer_ty);
+            def_var(inout b, address, addr);
+            if narrow {
+                self.narrow.push(local);
+                self.narrow.push(widen_u64(address.id));
+                self.narrow.push(stride);
+            } else {
+                let _ok = self.addresses.try_set(local, address.id);
             }
             ins_iconst(inout b, ty_i64(), 0)
         } else if kind == INST_BIND_FIELDS {
@@ -7413,6 +7508,7 @@ impl Body {
         let mut locals: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut kinds: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut addresses: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut narrow: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut registers: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut params: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut values: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -7433,6 +7529,7 @@ impl Body {
         swap(inout locals, inout self.locals);
         swap(inout kinds, inout self.kinds);
         swap(inout addresses, inout self.addresses);
+        swap(inout narrow, inout self.narrow);
         swap(inout registers, inout self.registers);
         swap(inout params, inout self.params);
         swap(inout values, inout self.values);
@@ -7518,6 +7615,7 @@ impl Body {
         swap(inout locals, inout self.locals);
         swap(inout kinds, inout self.kinds);
         swap(inout addresses, inout self.addresses);
+        swap(inout narrow, inout self.narrow);
         swap(inout registers, inout self.registers);
         swap(inout params, inout self.params);
         swap(inout values, inout self.values);
@@ -8395,6 +8493,7 @@ fn emit_body_words_why_divs(
         fn_addresses: ChunkSeq::new[u32](),
         kinds: ChunkSeq::new[u64](),
         addresses: ChunkSeq::new[u32](),
+        narrow: ChunkSeq::new[u64](),
         registers: ChunkSeq::new[u32](),
         params: ChunkSeq::new[u32](),
         values: ChunkSeq::new[u32](),

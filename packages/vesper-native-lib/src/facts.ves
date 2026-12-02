@@ -33,7 +33,6 @@ use @vesper/codegen-calls::instances::{
 };
 use @vesper/codegen-calls::abi::{Errs, default_abi, internal};
 use @vesper/codegen-aggregates::{enum_shape_words};
-use @vesper/codegen-scalar::body::{FUSED_READ_WORDS, fused_try_gets};
 
 // The bytes of a facts word, and the pad of a text to whole words.
 const WORD_BYTES: u64 = 8;
@@ -102,13 +101,11 @@ pub fn instance_abis(
 
 // Whether graph `fi` can be planned from these facts: no closure, and,
 // when the world has element views, no sequence operation unless the
-// input names the views' spans. With element views, a graph with a fused
-// `try_get` that is itself an element view stays with the walk, whose
-// view binds name the element in place (`seq_native::seq_bind_view`), so
-// it has no plan either. A fused `try_get` that is no view (a copy
-// element, read through `try_get`) lowers as it does in a world without
-// views, so its graph keeps its plan.
-pub fn plannable(inout names: Names, in calls: Calls, in p: Program, fi: u64) -> bool {
+// input names the views' spans. With them, the planner binds a fused
+// `try_get` that is an element view in place (`INST_BIND_VIEW`, as
+// `seq_native::seq_bind_view` does) for an eight-byte integer element,
+// and declines any other view, which stays with the walk.
+pub fn plannable(in calls: Calls, in p: Program, fi: u64) -> bool {
     let f = p.function(fi);
     let mut seq = false;
     for bi in f.b0..add(f.b0, f.bc) {
@@ -126,53 +123,7 @@ pub fn plannable(inout names: Names, in calls: Calls, in p: Program, fi: u64) ->
     if !calls.element_views || !seq {
         return true;
     }
-    if !calls.view_spans_known {
-        return false;
-    }
-    let fused = fused_try_gets(inout names, in p, fi);
-    !fused_view(in calls, in p, fi, in fused)
-}
-
-// Whether a fused read of graph `fi` (`fused`: `fused_try_gets`' value and
-// block words, the block counted from the graph's first) is an element
-// view: its `Seq` instruction's span is one of the calls input's view
-// spans.
-fn fused_view(in calls: Calls, in p: Program, fi: u64, in fused: ChunkSeq[u64]) -> bool {
-    let f = p.function(fi);
-    let mut k: u64 = 0;
-    loop {
-        if k >= fused.len() {
-            break;
-        }
-        let v = u64_at(in fused, k);
-        let block = p.block(add(f.b0, u64_at(in fused, inc(k))));
-        for ii in block.i0..add(block.i0, block.ic) {
-            let inst = p.inst(ii);
-            if widen_u64(inst.dest) == v
-                && inst.op == Op::Seq
-                && view_span(in calls, inst.s0, inst.s1)
-            {
-                return true;
-            }
-        }
-        k = add(k, FUSED_READ_WORDS);
-    }
-    false
-}
-
-// Whether `(start, end)` is one of the calls input's element view spans.
-fn view_span(in calls: Calls, start: u64, end: u64) -> bool {
-    let mut k: u64 = 0;
-    loop {
-        if add(k, VIEW_SPAN_WORDS) > calls.view_spans.len() {
-            break;
-        }
-        if u64_at(in calls.view_spans, k) == start && u64_at(in calls.view_spans, inc(k)) == end {
-            return true;
-        }
-        k = add(k, VIEW_SPAN_WORDS);
-    }
-    false
+    calls.view_spans_known
 }
 
 fn put_text(inout o: ChunkSeq[u64], in names: Names, sym: u32) {

@@ -4953,8 +4953,10 @@ impl<M: Module> Codegen<'_, '_, M> {
     /// Whether the walk lowers graph `body`'s sequence and string
     /// operations with no drops, element view matches or hoisted header
     /// reads (#2653): true for a graph with none. A `try_get` fused with
-    /// its `match` is planned by the body hook unless the world has
-    /// element views, whose binds name the element in place.
+    /// its `match` is planned by the body hook; where the world has element
+    /// views, only on the optimize path, whose facts name the views' spans
+    /// (the hook binds an eight-byte integer view in place and declines any
+    /// other).
     fn seq_body_plain(&self, body: &crate::ir::FunctionIr) -> bool {
         use crate::ir::Op;
         let has_seq = body
@@ -4986,7 +4988,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                 || !crate::fip::fail_exit_drops(self.world, graph).is_empty());
         !drops
             && self.seq_slots_plain(graph)
-            && !self.fused_element_view(graph)
+            && (self.operands_only || !self.fused_element_view(graph))
             && self.entry_views(body).is_some()
     }
     /// Whether every write of graph `f` that frees what it replaces

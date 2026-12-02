@@ -8346,6 +8346,104 @@ fn vesper_seq_swaps_match() {
 /// both settings, both comparisons of a JIT-running host.
 const MIN_SEQ_SWAPS_EMITTED: u64 = 12;
 
+/// `replace(inout slot, ..)` of an element view (`FlatTable::insert`'s
+/// `match self.vals.try_get_mut(e)`): the bind names the eight-byte element
+/// in place, the `replace` writes it, and a later read sees the new word.
+const VIEW_REPLACES: &str = "
+fn put(inout vals: ChunkSeq[u64], e: u64, sink v: u64) -> Option[u64] {
+    return match vals.try_get_mut(e) {
+        Option::Some(slot) => Option::Some(replace(inout slot, sink v)),
+        Option::None => Option::None,
+    };
+}
+
+fn put_read(inout vals: ChunkSeq[u64], e: u64) -> u64 {
+    return match vals.try_get_mut(e) {
+        Option::Some(slot) => {
+            let old = replace(inout slot, 7);
+            wrapping_add(old, slot)
+        }
+        Option::None => 0,
+    };
+}
+
+fn put_byte(inout vals: ChunkSeq[u8], e: u64, sink v: u8) -> Option[u8] {
+    return match vals.try_get_mut(e) {
+        Option::Some(slot) => Option::Some(replace(inout slot, sink v)),
+        Option::None => Option::None,
+    };
+}
+
+fn put_quarter(inout vals: ChunkSeq[u32], e: u64, sink v: u32) -> u64 {
+    return match vals.try_get_mut(e) {
+        Option::Some(slot) => {
+            let old = replace(inout slot, v);
+            wrapping_add(widen_u64(old), widen_u64(slot))
+        }
+        Option::None => 0,
+    };
+}
+
+fn main() -> i64 {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.push(3);
+    bytes.push(4);
+    let mut quarters: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    quarters.push(5);
+    let nb = match put_byte(inout bytes, 1, 200) {
+        Option::Some(old) => widen_u64(old),
+        Option::None => 100,
+    };
+    let nq = put_quarter(inout quarters, 0, 70000);
+    let mut vals: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    vals.push(1);
+    vals.push(2);
+    let a = match put(inout vals, 1, 9) {
+        Option::Some(old) => old,
+        Option::None => 100,
+    };
+    let b = match put(inout vals, 5, 9) {
+        Option::Some(old) => old,
+        Option::None => 100,
+    };
+    wrapping_i64(wrapping_add(wrapping_add(nb, nq), wrapping_add(wrapping_add(a, b), wrapping_add(put_read(inout vals, 0), vals.len()))))
+}
+";
+
+#[test]
+fn vesper_view_replaces_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(VIEW_REPLACES);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        assert!(
+            !checked.world.element_views.is_empty(),
+            "the fixture names no element view"
+        );
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("view_replaces", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "view_replaces: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let min_emitted = if cross() {
+            MIN_VIEW_REPLACES_EMITTED / 2
+        } else {
+            MIN_VIEW_REPLACES_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} view functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `VIEW_REPLACES`' `put` and `put_read` emitted from Vesper, both settings.
+const MIN_VIEW_REPLACES_EMITTED: u64 = 6;
+
 /// `extend_ascii_lowercase` into a byte `ChunkSeq` that is lent `inout`, a
 /// local and a struct's field (response's `response_plan_header`), from a
 /// slice and a `ChunkSeq`, with and without room.
