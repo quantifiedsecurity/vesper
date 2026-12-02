@@ -2988,7 +2988,7 @@ Standalone Stage 2 supports borrowed iteration and owned iteration over copy cur
 
 The Rust and Vesper Wasm backends agree with the evaluator on the tested cyclic programs lowered from the Rust front end, including integer conversions in resumed steps and generators that own a `ChunkSeq` of copy items. Lean extraction executes the tested straight-line and cyclic copy generators, a linear generator that transfers owned items, and cyclic generators with a single closed `Fail` effect. The extraction supports a direct raise, failure propagated by postfix `?`, and polling an owned child with the same effect. Lean verifies the continuation behavior of one emitted linear generator. A separate certificate checks the phase invariants of a projected cyclic affine generator CFG.
 
-Owner review is requested for this implementation account. Remaining work includes broader type inference, suspension in additional expression positions and iterator loops, match patterns with bindings in standalone Stage 2, wider standalone linear frames and delegation, dynamic Wasm dispatch, general effectful Lean extraction, and a proof of end-to-end compiler correspondence.
+The owner approved this implementation account. Remaining work includes broader type inference, suspension in additional expression positions and iterator loops, match patterns with bindings in standalone Stage 2, wider standalone linear frames and delegation, dynamic Wasm dispatch, general effectful Lean extraction, and a proof of end-to-end compiler correspondence.
 
 == 9. Prophecy-Free Lean 4 Verification Extractor
 <ch-8>
