@@ -108,7 +108,11 @@ pub struct CallsInput {
     declined: u8,
     // the front end's error, when `declined` is `CALLS_FRONT_END`
     err: ChunkSeq[u8],
-    bytes: ChunkSeq[u8],
+    // The wire's words: `head` (names, types, world, program) then `tail`
+    // (calls section and facts). Kept as words and written into the request
+    // by `put_calls_wire`, so no byte copy of the whole wire is made.
+    head: ChunkSeq[u64],
+    tail: ChunkSeq[u64],
     // whether a function's row names `DetFloat` (`needs_nan_canonicalization`:
     // the ISA then canonicalizes NaNs)
     det_float: bool,
@@ -368,7 +372,8 @@ fn calls_input_of(
             return CallsInput {
                 declined: CALLS_FRONT_END,
                 err: err,
-                bytes: ChunkSeq::new[u8](),
+                head: ChunkSeq::new[u64](),
+                tail: ChunkSeq::new[u64](),
                 det_float: false,
                 verified: false,
                 foreign: false,
@@ -392,7 +397,8 @@ fn calls_input_of(
             return CallsInput {
                 declined: CALLS_FRONT_END,
                 err: err,
-                bytes: ChunkSeq::new[u8](),
+                head: ChunkSeq::new[u64](),
+                tail: ChunkSeq::new[u64](),
                 det_float: false,
                 verified: false,
                 foreign: false,
@@ -444,6 +450,44 @@ pub fn stage2_library_calls_input_lowered(
     calls_input_from_lowered(inout program, in os, in roots, optimize, true, sink err)
 }
 
+// The wire's length in bytes.
+pub fn calls_wire_len(in c: CallsInput) -> u64 {
+    wrapping_mul(wrapping_add(c.head.len(), c.tail.len()), WORD_BYTES)
+}
+
+// The wire as a length-prefixed byte string appended to `q` (what
+// `put_bytes` writes for the wire's bytes): `q` is grown once and the words
+// are written in place.
+pub fn put_calls_wire(inout q: ChunkSeq[u8], in c: CallsInput) {
+    let total = calls_wire_len(in c);
+    let base = q.len();
+    q.resize(wrapping_add(wrapping_add(base, WORD_BYTES), total), 0);
+    let ok_len = q.try_write_u64_le(base, total);
+    let first = wrapping_add(base, WORD_BYTES);
+    for i in 0..c.head.len() {
+        let ok = q.try_write_u64_le(wrapping_add(first, wrapping_mul(i, WORD_BYTES)), u64_at(in c.head, i));
+    }
+    let second = wrapping_add(first, wrapping_mul(c.head.len(), WORD_BYTES));
+    for i in 0..c.tail.len() {
+        let ok = q.try_write_u64_le(wrapping_add(second, wrapping_mul(i, WORD_BYTES)), u64_at(in c.tail, i));
+    }
+}
+
+// The wire as its own byte string, for a caller that reads it back (the
+// calls-input test driver); the request path uses `put_calls_wire`.
+pub fn calls_wire_bytes(in c: CallsInput) -> ChunkSeq[u8] {
+    let mut wire: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    wire.resize(calls_wire_len(in c), 0);
+    for i in 0..c.head.len() {
+        let ok = wire.try_write_u64_le(wrapping_mul(i, WORD_BYTES), u64_at(in c.head, i));
+    }
+    let skip = wrapping_mul(c.head.len(), WORD_BYTES);
+    for i in 0..c.tail.len() {
+        let ok = wire.try_write_u64_le(wrapping_add(skip, wrapping_mul(i, WORD_BYTES)), u64_at(in c.tail, i));
+    }
+    wire
+}
+
 fn calls_input_from_lowered(
     inout lw: Lowered,
     in os: Slice[u8],
@@ -469,7 +513,8 @@ fn calls_input_from_lowered(
         return CallsInput {
             declined: CALLS_NO_ROOT,
             err: err,
-            bytes: ChunkSeq::new[u8](),
+            head: ChunkSeq::new[u64](),
+            tail: ChunkSeq::new[u64](),
             det_float: false,
             verified: false,
             foreign: false,
@@ -507,7 +552,8 @@ fn calls_input_from_lowered(
         return CallsInput {
             declined: CALLS_FEATURES,
             err: err,
-            bytes: ChunkSeq::new[u8](),
+            head: ChunkSeq::new[u64](),
+            tail: ChunkSeq::new[u64](),
             det_float: false,
             verified: false,
             foreign: false,
@@ -520,20 +566,11 @@ fn calls_input_from_lowered(
     put_foreign_facts(in lw.low.program, in lw.low.ctx.names, inout lw.foreign, in os, inout tail);
     // Then the handler facts, keyed by pool row (#2831).
     put_handler_facts(in lw.low, inout tail);
-    let head_words = o.len();
-    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    bytes.resize(wrapping_mul(wrapping_add(head_words, tail.len()), WORD_BYTES), 0);
-    for i in 0..head_words {
-        let ok = bytes.try_write_u64_le(wrapping_mul(i, WORD_BYTES), u64_at(in o, i));
-    }
-    for i in 0..tail.len() {
-        let at = wrapping_mul(wrapping_add(head_words, i), WORD_BYTES);
-        let ok = bytes.try_write_u64_le(at, u64_at(in tail, i));
-    }
     CallsInput {
         declined: CALLS_OK,
         err: err,
-        bytes: bytes,
+        head: o,
+        tail: tail,
         det_float: det_float,
         verified: verified,
         foreign: foreign,

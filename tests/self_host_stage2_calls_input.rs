@@ -33,7 +33,7 @@ use std::process::Command;
 /// With a sixth argument, it writes only the calls section's world-flags
 /// word (8 bytes, little-endian) of the input it made.
 const DRIVER: &str = r#"use @vesper/check-data::input::{Reader, read_ctx};
-use @vesper/export-build::calls_input::{stage2_calls_input};
+use @vesper/export-build::calls_input::{calls_wire_bytes, stage2_calls_input};
 use @vesper/place-ir::{read_program};
 use @vesper-std/env::{arg_bytes, arg_count};
 use @vesper-std/fs::{IoError, read_path, write_path};
@@ -64,7 +64,7 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
         in roots.as_slice(),
         optimize.try_get(0).unwrap_or(0) == 49
     );
-    let mut body = if made.declined == 0 { made.bytes } else { made.err };
+    let mut body = if made.declined == 0 { calls_wire_bytes(in made) } else { made.err };
     if made.declined == 0 && arg_count() > 6 {
         let mut reader = Reader { pos: 0 };
         let ctx = read_ctx(inout reader, in body.as_slice());
