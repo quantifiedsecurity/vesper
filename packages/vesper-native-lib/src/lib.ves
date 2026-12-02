@@ -70,8 +70,8 @@ use @vesper/codegen-aggregates::homes::{HOMES_ELSEWHERE, HOMES_LISTED, HOMES_UNP
 use @vesper/native-walk::{native_walk_call_words_nested_bytes};
 use @vesper/native-walk::frame::{graph_plain};
 use @vesper/library-ir::{
-    Status as IrStatus, Walk, library_inline_apply, library_inline_input, library_inline_words,
-    library_walk_calls_input_rest, library_walk_segment
+    Status as IrStatus, Walk, library_inline_apply, library_inline_apply_words,
+    library_inline_input, library_inline_words, library_walk_calls_input_rest, library_walk_segment
 };
 use self::declare::{
     Declared, Exports, NEWLINE, PARAM_VALUE, RESULT_BUFFER, RESULT_SRET, RESULT_WORDS,
@@ -1249,6 +1249,32 @@ pub fn executable_inline_apply(in walk: Slice[u8], in words: Slice[u8]) -> Chunk
 
 // An answer's words before its bytes: the status and their length.
 const ANSWER_HEADER_WORDS: u64 = 2;
+
+// The on-disk inline-apply writer needs the header and the encoded words
+// separately so it can drain them without copying the whole program.
+pub fn executable_inline_checkpoint(
+    in walk: Slice[u8],
+    in words: Slice[u8]
+) -> (bool, ChunkSeq[u8], ChunkSeq[u64]) {
+    let from = wrapping_mul(WALK_FILE_WORDS, WORD_BYTES);
+    let mut header: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if walk.len() < from {
+        header.extend(in MALFORMED_WALK.as_bytes());
+        return (false, header, ChunkSeq::new[u64]());
+    }
+    let rest = walk.try_read_u64_le(0).unwrap_or(0);
+    let optimize = walk.try_read_u64_le(WORD_BYTES).unwrap_or(0) != 0;
+    let (status, payload) = library_inline_apply_words(
+        in walk[from..walk.len()],
+        optimize,
+        in words
+    );
+    if status != IrStatus::Ok {
+        return (false, walk_error(status), ChunkSeq::new[u64]());
+    }
+    put_walk_header(inout header, rest, optimize);
+    (true, header, payload)
+}
 
 // Return the checkpoint header and payload separately so the writer can
 // publish them without allocating a second buffer for the program.

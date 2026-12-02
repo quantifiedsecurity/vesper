@@ -595,6 +595,11 @@ pub fn build_executable(r: &ExeRequest<'_>) -> Result<ExeOutcome, String> {
     finish_exe_phases(r, whole)
 }
 
+/// Run the shipping front end through lowering and persist its native request.
+pub fn park_executable_request(r: &ExeRequest<'_>) -> Result<ExeOutcome, String> {
+    run_exe_builder(r, Some(EXE_REQUEST_PHASE))
+}
+
 fn finish_exe_phases(r: &ExeRequest<'_>, outcome: ExeOutcome) -> Result<ExeOutcome, String> {
     let result = run_exe_phases(r, outcome);
     for suffix in EXE_PHASE_SUFFIXES {
@@ -847,21 +852,28 @@ pub fn parse_exe_status(text: &str) -> Option<ExeOutcome> {
 }
 
 /// `vesper build`'s linker on the host.
+#[cfg(not(windows))]
 const LINKER: &str = "cc";
 /// The extension of a package object that needs no compiling, and of a C
 /// source (`-O2`).
 const PREBUILT_OBJECT: &str = "o";
 const C_SOURCE: &str = "c";
+const ARCHIVE_SEARCH_PATH: &str = "LIBRARY_PATH";
 
+#[cfg(not(windows))]
 fn linked(command: &mut Command) -> Result<(), String> {
     crate::run(command, Path::new(LINKER))
 }
 
+#[cfg(windows)]
+mod windows_link;
+#[cfg(windows)]
+pub use windows_link::link_executable;
+
 /// `vesper build`'s link of `object` and the exe builder's link plan
-/// (`vsys_commands::link_executable`): the package objects compiled first
-/// (`-O2` for C) into `dir`, then `-l<name>` for each library (between
-/// `-Bstatic` and `-Bdynamic` for a static one), `-lpthread -ldl` when
-/// there is one, and `-lm`.
+/// (`vsys_commands::link_executable`): compile the package objects first,
+/// then link them with the libraries named in the plan.
+#[cfg(not(windows))]
 pub fn link_executable(
     object: &Path,
     plan: &[ExeLinkInput],
@@ -888,21 +900,43 @@ pub fn link_executable(
     }
     let mut command = Command::new(LINKER);
     command.arg(object).args(&objects).arg("-o").arg(exe);
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        command.arg("-Wl,-adhoc_codesign");
+    }
+    let search = std::env::var_os(ARCHIVE_SEARCH_PATH).unwrap_or_default();
+    let dirs: Vec<_> = std::env::split_paths(&search)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    unix_libraries(&mut command, plan, &dirs, cfg!(target_os = "macos"));
+    linked(command.arg("-lm"))
+}
+
+#[cfg(any(not(windows), test))]
+fn unix_libraries(command: &mut Command, plan: &[ExeLinkInput], search: &[PathBuf], macos: bool) {
+    for dir in search {
+        command.arg("-L").arg(dir);
+    }
     let mut libraries = false;
     for input in plan {
         if let ExeLinkInput::Library { name, statically } = input {
             libraries = true;
-            if *statically {
+            if *statically
+                && let Some(archive) = search
+                    .iter()
+                    .map(|dir| dir.join(format!("lib{name}.a")))
+                    .find(|archive| archive.is_file())
+            {
+                command.arg(archive);
+            } else if *statically && !macos {
                 command.args(["-Wl,-Bstatic", &format!("-l{name}"), "-Wl,-Bdynamic"]);
             } else {
                 command.arg(format!("-l{name}"));
             }
         }
     }
-    if libraries {
+    if libraries && !macos {
         command.args(["-lpthread", "-ldl"]);
     }
-    linked(command.arg("-lm"))
 }
 
 /// Builds `package` (a directory of regular files holding the declared
@@ -918,6 +952,8 @@ pub fn build_shipped(
     exe: &Path,
     scratch: &Path,
 ) -> Result<(), String> {
+    #[cfg(windows)]
+    windows_link::check_target(target)?;
     let object = scratch.join("shipped.o");
     let request = ExeRequest {
         builder,
@@ -930,7 +966,7 @@ pub fn build_shipped(
     // Resetting the guest heap does not return its committed pages to
     // Wasmtime. Give the shipping front end and each native phase its own
     // process so their resident memory never has to fit together.
-    let parked = run_exe_builder(&request, Some(EXE_REQUEST_PHASE))?;
+    let parked = park_executable_request(&request)?;
     let built = if parked.object == EXE_OBJECT_PARKED {
         finish_exe_phases(&request, parked)?
     } else {
@@ -950,6 +986,53 @@ pub fn build_shipped(
 #[cfg(test)]
 mod link_tests {
     use super::*;
+
+    #[test]
+    fn unix_link_plans_resolve_archives_and_use_platform_library_options() {
+        let temp = tempfile::tempdir().unwrap();
+        let search = [temp.path().to_owned()];
+        let archive = temp.path().join("libavailable.a");
+        std::fs::write(&archive, []).unwrap();
+        let plan = parse_link_plan(
+            "lib available s\nlib missing s\nlib shared d\n",
+            temp.path(),
+        )
+        .unwrap();
+        for (macos, expected) in [
+            (true, vec!["-lmissing", "-lshared"]),
+            (
+                false,
+                vec![
+                    "-Wl,-Bstatic",
+                    "-lmissing",
+                    "-Wl,-Bdynamic",
+                    "-lshared",
+                    "-lpthread",
+                    "-ldl",
+                ],
+            ),
+        ] {
+            let mut command = Command::new("cc");
+            unix_libraries(&mut command, &plan, &search, macos);
+            let args: Vec<_> = command.get_args().collect();
+            assert_eq!(args[0], "-L");
+            assert_eq!(args[1], temp.path().as_os_str());
+            assert_eq!(args[2], archive.as_os_str());
+            assert_eq!(args[3..], expected);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shipping_rejects_targets_the_linker_cannot_link() {
+        windows_link::check_target("x86_64-pc-windows-msvc").unwrap();
+        let target = "aarch64-pc-windows-msvc";
+        assert!(
+            windows_link::check_target(target)
+                .unwrap_err()
+                .contains(target)
+        );
+    }
 
     #[test]
     fn validates_link_plan_library_modes() {
@@ -994,6 +1077,9 @@ mod link_tests {
         std::fs::write(&main_c, MAIN_C).unwrap();
         std::fs::write(&answer_c, ANSWER_C).unwrap();
         let object = dir.join("main.o");
+        #[cfg(windows)]
+        windows_link::assemble(&main_c, &object).unwrap();
+        #[cfg(not(windows))]
         let compiled = match Command::new(LINKER)
             .arg("-c")
             .arg(&main_c)
@@ -1008,6 +1094,7 @@ mod link_tests {
             }
             Err(error) => panic!("could not invoke C compiler '{LINKER}': {error}"),
         };
+        #[cfg(not(windows))]
         assert!(
             compiled.status.success(),
             "C compiler '{LINKER}' could not compile the link fixture ({}):\n{}{}",
@@ -1016,7 +1103,8 @@ mod link_tests {
             String::from_utf8_lossy(&compiled.stderr),
         );
         let exe = dir.join("exe");
-        link_executable(&object, &[ExeLinkInput::Object(answer_c)], dir, &exe).unwrap();
+        let staged_source = std::fs::canonicalize(answer_c).unwrap();
+        link_executable(&object, &[ExeLinkInput::Object(staged_source)], dir, &exe).unwrap();
         let status = Command::new(&exe).status().unwrap();
         assert!(status.success());
     }

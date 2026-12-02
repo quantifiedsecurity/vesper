@@ -6441,6 +6441,9 @@ fn keep_trait_call_rows(inout rows: TraitCalls, n: (u64, u64, u64, u64)) {
     }
 }
 
+// Copy the retained rows once above the live function to measure their exact
+// allocation. The same copy can then run below the function if the slab fits
+// it. Writing past the slab would overwrite rows still needed by later calls.
 fn rebuild_tc(
     sink old_tc: Tc,
     m: u64,
@@ -6454,6 +6457,47 @@ fn rebuild_tc(
     n_effs: u64,
     n_tcalls: (u64, u64, u64, u64)
 ) -> (Tc, u64) {
+    let start = stage2_heap_mark();
+    let high = copy_checked_rows(
+        sink old_tc,
+        n_spans,
+        n_calls,
+        n_pairs,
+        n_nodes,
+        n_rows,
+        n_effs,
+        n_tcalls
+    );
+    let bytes = wrapping_sub(stage2_heap_mark(), start);
+    if bytes >= wrapping_sub(tc_perm_end, tc_perm) {
+        return (high, tc_perm_end);
+    }
+    let top = stage2_heap_swap(tc_perm);
+    let kept = copy_checked_rows(
+        sink high,
+        n_spans,
+        n_calls,
+        n_pairs,
+        n_nodes,
+        n_rows,
+        n_effs,
+        n_tcalls
+    );
+    let next_perm = stage2_heap_swap(top);
+    stage2_heap_reset(m);
+    (kept, next_perm)
+}
+
+fn copy_checked_rows(
+    sink old_tc: Tc,
+    n_spans: u64,
+    n_calls: u64,
+    n_pairs: u64,
+    n_nodes: u64,
+    n_rows: u64,
+    n_effs: u64,
+    n_tcalls: (u64, u64, u64, u64)
+) -> Tc {
     let Tc {
         names: tc_names,
         types: tc_types,
@@ -6518,7 +6562,6 @@ fn rebuild_tc(
     let mut tc_spans = tc_spans_in;
     let mut tc_calls = tc_calls_in;
     let mut tc_pairs = tc_pairs_in;
-    let s_rb = stage2_heap_swap(tc_perm);
     let mut new_spans = ChunkSeq::new[SpanRow]();
     let sn = wrapping_sub(tc_spans.len(), n_spans);
     for si in n_spans..tc_spans.len() {
@@ -6573,7 +6616,7 @@ fn rebuild_tc(
     keep_trait_call_rows(inout tc_trait_calls, n_tcalls);
     let fresh_names = tc_names.clone_in_heap();
     let fresh_types = tc_types.clone_tail_in_heap(n_nodes, n_rows, n_effs);
-    let fresh_tc = Tc {
+    Tc {
         names: fresh_names,
         types: fresh_types,
         world: tc_world,
@@ -6632,14 +6675,7 @@ fn rebuild_tc(
         loop_goal: tc_loop_goal,
         loop_value: tc_loop_value,
         loop_value_lit: tc_loop_value_lit,
-    };
-    let next_perm = stage2_heap_swap(s_rb);
-    if next_perm < tc_perm_end {
-        stage2_heap_reset(m);
-    } else if next_perm > s_rb {
-        let _ = stage2_heap_swap(next_perm);
     }
-    (fresh_tc, next_perm)
 }
 
 pub fn typecheck_ast(

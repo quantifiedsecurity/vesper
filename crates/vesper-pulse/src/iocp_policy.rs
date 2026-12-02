@@ -46,7 +46,7 @@ pub(crate) struct IocpResult {
 
 #[cfg_attr(vesper_port, allow(dead_code))]
 mod reference;
-#[cfg(not(vesper_port))]
+#[cfg(all(windows, not(vesper_port)))]
 pub(crate) use reference::{
     iocp_afd_interest, iocp_binding_step, iocp_can_offload, iocp_cancel_io_ex_result,
     iocp_finish_action, iocp_poll_timeout_ms, iocp_result, iocp_socket_poll_action,
@@ -56,7 +56,7 @@ pub(crate) use reference::{
 
 #[cfg(vesper_port)]
 mod port;
-#[cfg(vesper_port)]
+#[cfg(all(windows, vesper_port))]
 pub(crate) use port::{
     iocp_afd_interest, iocp_binding_step, iocp_can_offload, iocp_cancel_io_ex_result,
     iocp_finish_action, iocp_poll_timeout_ms, iocp_result, iocp_socket_poll_action,

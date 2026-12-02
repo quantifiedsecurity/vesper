@@ -11,7 +11,7 @@
 // back, asks native-lib's executable mode for the object (the entry
 // exported as `main`, every other instance local), and writes the object
 // there, or an empty file when native-lib refused it.
-use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset, u64_at};
 use @vesper/export-build::{link_target_ok, plan_unresolved, target_os};
 use @vesper/export-build::native_request::{append_windows_stack_probes};
 use @vesper/export-build::calls_input::{
@@ -19,8 +19,8 @@ use @vesper/export-build::calls_input::{
     stage2_entry_calls_input_lowered
 };
 use @vesper/native-lib::{
-    executable_inline_apply, executable_inline_input, executable_inline_words, executable_object,
-    executable_facts, executable_main, executable_object_walked, executable_walk,
+    executable_inline_checkpoint, executable_inline_input, executable_inline_words,
+    executable_object, executable_facts, executable_main, executable_object_walked, executable_walk,
     executable_walk_hoist, executable_instance_batch, executable_object_batched
 };
 use @vesper/stage2::{Lowered, profile_heap};
@@ -392,7 +392,7 @@ fn answer_span(in answer: ChunkSeq[u8]) -> (bool, u64, u64) {
 
 fn hoist_phase(in walk_path: Slice[u8]) -> Built eff [Ffi[StdFs]] {
     let pending = beside(in walk_path, in WALK_PENDING_SUFFIX);
-    handle Fail[IoError] in {
+    let result = handle Fail[IoError] in {
         let walk = read_path(in walk_path);
         let (built, header, payload) = executable_walk_hoist(in walk.as_slice());
         if built {
@@ -405,11 +405,75 @@ fn hoist_phase(in walk_path: Slice[u8]) -> Built eff [Ffi[StdFs]] {
         }
     } with {
         return v => v,
-        raise(_e, _k) => {
-            remove_staged(in pending.as_slice());
-            Built { reason: STEP_IO, error: ChunkSeq::new[u8]() }
-        },
+        raise(_e, _k) => Built { reason: STEP_IO, error: ChunkSeq::new[u8]() },
+    };
+    if result.reason == STEP_IO {
+        remove_staged(in pending.as_slice());
     }
+    result
+}
+
+// Reuse one MiB of byte storage even for compiler-sized checkpoints.
+const CHECKPOINT_CHUNK_WORDS: u64 = 131072;
+
+fn append_checkpoint_words(
+    in path: Slice[u8],
+    in words: ChunkSeq[u64]
+) eff [Ffi[StdFs], Fail[IoError]] {
+    let chunk_words = if words.len() < CHECKPOINT_CHUNK_WORDS {
+        words.len()
+    } else {
+        CHECKPOINT_CHUNK_WORDS
+    };
+    let mut bytes = ChunkSeq::with_capacity[u8](wrapping_mul(chunk_words, WORD_BYTES));
+    let mut first: u64 = 0;
+    while first < words.len() {
+        let left = wrapping_sub(words.len(), first);
+        let count = if left < chunk_words {
+            left
+        } else {
+            chunk_words
+        };
+        bytes.resize(wrapping_mul(count, WORD_BYTES), 0);
+        for i in 0..count {
+            let _ok = bytes.try_write_u64_le(
+                wrapping_mul(i, WORD_BYTES),
+                u64_at(in words, wrapping_add(first, i))
+            );
+        }
+        append_path(in path, in bytes.as_slice());
+        first = wrapping_add(first, count);
+    }
+}
+
+fn inline_apply_phase(in walk_path: Slice[u8], in words_path: Slice[u8]) -> Built eff [Ffi[StdFs]] {
+    let pending = beside(in walk_path, in WALK_PENDING_SUFFIX);
+    let result = handle Fail[IoError] in {
+        let walk = read_path(in walk_path);
+        let words = read_path(in words_path);
+        let (built, header, payload) = executable_inline_checkpoint(
+            in walk.as_slice(),
+            in words.as_slice()
+        );
+        if !built {
+            return Built { reason: OBJECT_FAILED, error: header };
+        }
+        write_path(in pending.as_slice(), in header.as_slice());
+        if payload.len() == 0 {
+            append_path(in pending.as_slice(), in walk[header.len()..walk.len()]);
+        } else {
+            append_checkpoint_words(in pending.as_slice(), in payload);
+        }
+        rename_path(in pending.as_slice(), in walk_path);
+        Built { reason: OBJECT_PARKED, error: ChunkSeq::new[u8]() }
+    } with {
+        return v => v,
+        raise(_e, _k) => Built { reason: STEP_IO, error: ChunkSeq::new[u8]() },
+    };
+    if result.reason == STEP_IO {
+        remove_staged(in pending.as_slice());
+    }
+    result
 }
 
 // One phase after `park_request`: `OBJECT_PARKED` when it parked its file,
@@ -423,6 +487,9 @@ pub fn object_phase(in object: Slice[u8], phase: u64) -> Built eff [Ffi[StdFs], 
     }
     let inline_path = beside(in object, in INLINE_SUFFIX);
     let words_path = beside(in object, in WORDS_SUFFIX);
+    if phase == PHASE_INLINE_APPLY {
+        return inline_apply_phase(in walk_path.as_slice(), in words_path.as_slice());
+    }
     let facts_path = beside(in object, in FACTS_SUFFIX);
     let main_path = beside(in object, in MAIN_SUFFIX);
     let emits_object = phase == PHASE_OBJECT || phase == PHASE_OBJECT_BATCHED;
@@ -437,10 +504,6 @@ pub fn object_phase(in object: Slice[u8], phase: u64) -> Built eff [Ffi[StdFs], 
         } else if phase == PHASE_INLINE {
             let input = read_path(in inline_path.as_slice());
             executable_inline_words(in input.as_slice())
-        } else if phase == PHASE_INLINE_APPLY {
-            let walk = read_path(in walk_path.as_slice());
-            let words = read_path(in words_path.as_slice());
-            executable_inline_apply(in walk.as_slice(), in words.as_slice())
         } else if phase == PHASE_FACTS {
             let req = read_path(in object);
             let walk = read_path(in walk_path.as_slice());

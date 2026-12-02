@@ -10,14 +10,13 @@ does, with no Rust compiler in the loop:
    package's object under the pinned wasmtime CLI in the phases of
    `stage2::build_executable` (#2931), and parks its link plan (`.vsys`
    libraries and package objects, #2918) beside it.
-3. The host linker (`cc`, as `vesper build` runs it) links the object, the
-   plan's inputs and `-lm` into the executable.
+3. The host links the object and the plan's inputs with MSVC on Windows
+   or the C compiler driver on Unix.
 
-The action fails with the exe builder's own reason while it declines the
-program (the front-end trap #2931, native-lib refusals counted by
-MAX_CLI_REFUSED in crates/vesper-port-harness/tests/stage2_executable.rs,
-`.vsys` operations), so the target is the E5 meter: it builds the day the
-exe builder links @vesper/cli. Nothing builds it by default (`manual`).
+This manual target succeeds only after the native linker produces the CLI.
+The action reports the failed phase or the emitter's first refusal and total
+count. The integration test's MAX_CLI_REFUSED allowance applies only to
+that test.
 """
 
 load("//tools/bazel:vesper_port.bzl", "VesperPackageInfo")
@@ -69,7 +68,7 @@ def _stage2_shipped_impl(ctx):
 
 stage2_shipped = rule(
     implementation = _stage2_shipped_impl,
-    doc = "packages/vesper-cli built into a native executable by the Stage 2 exe builder and linked with cc.",
+    doc = "packages/vesper-cli built into a native executable by the Stage 2 exe builder and host linker.",
     attrs = {
         "out": attr.output(mandatory = True, doc = "The executable (`shipped-stage2/vesper`)."),
         "package": attr.label(providers = [VesperPackageInfo], mandatory = True, doc = "//packages/vesper-cli:package."),

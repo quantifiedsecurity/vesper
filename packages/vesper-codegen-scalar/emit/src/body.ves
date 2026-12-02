@@ -66,6 +66,7 @@ use @vesper/cranelift::{
 use @vesper/codegen-numeric::boxes::{define_box_runtime};
 use @vesper/codegen-numeric::atomic_ops::{AO_CAS, AtomicOperands, atomic_emit};
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
+use @vesper/ffi-emit::{foreign_cwstr_copy};
 use @vesper/codegen-seq-emit::seq_ops::{sub_slice};
 use @vesper/codegen-seq-emit::hoist::{bounds_guard};
 use @vesper/codegen-seq-emit::strings::{emit_str_order, str_append, str_push_char, str_sub_str};
@@ -886,6 +887,7 @@ const MEMCPY_SYMBOL: Str = "memcpy";
 const MEMCHR_SYMBOL: Str = "memchr";
 const FREE_SYMBOL: Str = "free";
 const FOREIGN_RESULT_OPTION_HANDLE: u64 = 2;
+const FOREIGN_RESULT_CWSTR: u64 = 3;
 // How an `errno` import reads the OS error code after the call
 // (`foreign_os_error`): not at all, or through these C functions (the
 // first two return the address of `errno`, the last the code itself).
@@ -1623,6 +1625,22 @@ impl Body {
     fn field_slot_is_seq(in self, at: u64) -> bool {
         let start = at64(in self.field_slots, wrapping_add(at, FIELD_SLOT_TREE));
         at64(in self.field_trees, start) == NODE_SEQ
+    }
+
+    // Only a slot with its own storage copies a binding. The function's
+    // owned parameters and sequence handles take the incoming value directly.
+    fn binding_storage(in self, dropped: u64) -> u64 {
+        if dropped == NO_LOCAL {
+            return NO_LOCAL;
+        }
+        let at = self.field_slot(dropped);
+        if at == NO_LOCAL
+            || at64(in self.field_slots, wrapping_add(at, FIELD_SLOT_SIZE)) == OWNED_SLOT_SIZE
+            || self.field_slot_is_seq(at)
+        {
+            return NO_LOCAL;
+        }
+        at
     }
 
     // Whether the struct slot at `at` is a string's: a tree of the one
@@ -2640,7 +2658,9 @@ impl Body {
         let mut some: u64 = 0;
         let mut some_offset: u64 = 0;
         let mut none: u64 = 0;
-        if result == FOREIGN_RESULT_OPTION_HANDLE {
+        let option_pointer = result == FOREIGN_RESULT_OPTION_HANDLE
+            || result == FOREIGN_RESULT_CWSTR;
+        if option_pointer {
             option_size = w.next();
             some = w.next();
             some_offset = w.next();
@@ -2713,7 +2733,7 @@ impl Body {
         } else {
             let _ = ins_call(inout b, FuncRef { id: callee }, in args.as_slice());
         }
-        let raw = if result == FOREIGN_RESULT_OPTION_HANDLE || result == FOREIGN_RESULT_SCALAR {
+        let raw = if option_pointer || result == FOREIGN_RESULT_SCALAR {
             inst_result(inout b, 0)
         } else {
             Value { id: invalid() }
@@ -2743,11 +2763,15 @@ impl Body {
                 ins_store(inout b, PLAIN, restored, destination, 0);
             }
         }
-        let mut value = if result == FOREIGN_RESULT_OPTION_HANDLE {
-            // `ValueType::Handle { nullable: true }`: `Some(handle)` when
-            // the word is not `NULL`, else `None`, in fresh zeroed storage.
-            let word = raw;
-            let present = ins_icmp_imm(inout b, cc_ne(), word, 0);
+        let mut value = if option_pointer {
+            let word = if result == FOREIGN_RESULT_CWSTR {
+                self.ensure_runtime(inout b, inout m);
+                let jit = module_kind(in m) == module_jit();
+                foreign_cwstr_copy(inout b, inout m, raw, jit)
+            } else {
+                raw
+            };
+            let present = ins_icmp_imm(inout b, cc_ne(), raw, 0);
             let ptr = self.zeroed(inout b, in m, option_size);
             let some_tag = ins_iconst(inout b, ty_i64(), wrapping_i64(some));
             let none_tag = ins_iconst(inout b, ty_i64(), wrapping_i64(none));
@@ -5394,15 +5418,7 @@ impl Body {
             }
             // A struct slot's value is copied into the slot's own storage,
             // which the binding then names (`DROP_REBIND_COPY`).
-            let mut at = if local != NO_LOCAL {
-                self.field_slot(local)
-            } else {
-                NO_LOCAL
-            };
-            // A sequence slot is its handle, with no storage to copy into.
-            if at != NO_LOCAL && self.field_slot_is_seq(at) {
-                at = NO_LOCAL;
-            }
+            let at = self.binding_storage(dropped);
             if at != NO_LOCAL {
                 let size = at64(in self.field_slots, wrapping_add(at, FIELD_SLOT_SIZE));
                 let storage = Value {
@@ -5506,10 +5522,7 @@ impl Body {
             }
             for k in 0..named.len() {
                 let local = at64(in named, k);
-                let mut at = self.field_slot(local);
-                if at != NO_LOCAL && self.field_slot_is_seq(at) {
-                    at = NO_LOCAL;
-                }
+                let at = self.binding_storage(self.drop_slot_of(local));
                 if at != NO_LOCAL {
                     let size = at64(in self.field_slots, wrapping_add(at, FIELD_SLOT_SIZE));
                     let storage = Value {

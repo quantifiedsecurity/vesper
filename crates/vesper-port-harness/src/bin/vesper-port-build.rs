@@ -267,24 +267,29 @@ fn stage2_exe(args: &[std::ffi::OsString]) -> Result<(), String> {
         ));
     };
     let output = absolute(output)?;
-    let stage = scratch(&output);
-    std::fs::create_dir(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
-    let result = (|| {
-        let root = stage.join("root");
-        materialize(Path::new(sources), &root)?;
-        let work = stage.join("work");
-        std::fs::create_dir(&work).map_err(|e| format!("{}: {e}", work.display()))?;
-        stage2::build_shipped(
-            &absolute(builder)?,
-            &absolute(wasmtime)?,
-            &root.join(package),
-            &host_target()?,
-            &output,
-            &work,
-        )
-    })();
-    let _ = std::fs::remove_dir_all(stage);
-    result
+    let parent = output
+        .parent()
+        .ok_or("shipping needs an output directory")?;
+    let name = output
+        .file_name()
+        .ok_or("shipping needs an output file name")?;
+    let stage = tempfile::tempdir_in(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    let root = stage.path().join("root");
+    materialize(Path::new(sources), &root)?;
+    let work = stage.path().join("work");
+    std::fs::create_dir(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+    let linked_dir = stage.path().join("linked");
+    std::fs::create_dir(&linked_dir).map_err(|e| format!("{}: {e}", linked_dir.display()))?;
+    let linked = linked_dir.join(name);
+    stage2::build_shipped(
+        &absolute(builder)?,
+        &absolute(wasmtime)?,
+        &root.join(package),
+        &host_target()?,
+        &linked,
+        &work,
+    )?;
+    persist_output(linked, &output)
 }
 
 fn absolute(path: &std::ffi::OsStr) -> Result<PathBuf, String> {
@@ -369,5 +374,50 @@ fn main() -> ExitCode {
             eprintln!("vesper-port-build: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod shipping_tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_shipping_scratch_does_not_block_the_next_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("vesper");
+        std::fs::write(&output, b"previous executable").unwrap();
+        let abandoned = scratch(&output);
+        std::fs::create_dir(&abandoned).unwrap();
+        let manifest = dir.path().join("Loom.toml");
+        std::fs::write(&manifest, "[package]\nname = \"retry\"\n").unwrap();
+        let source = dir.path().join("main.ves");
+        std::fs::write(&source, "pub fn main() -> i32 { 0 }").unwrap();
+        let sources = dir.path().join("sources");
+        std::fs::write(
+            &sources,
+            format!(
+                "{}\tpackages/retry/Loom.toml\n{}\tpackages/retry/src/main.ves\n",
+                manifest.display(),
+                source.display()
+            ),
+        )
+        .unwrap();
+        let missing_runtime = dir.path().join("missing-wasmtime");
+
+        let error = stage2_exe(&[
+            missing_runtime.clone().into_os_string(),
+            "builder.wasm".into(),
+            "packages/retry".into(),
+            output.as_os_str().into(),
+            sources.into_os_string(),
+        ])
+        .unwrap_err();
+
+        assert!(
+            error.starts_with(&format!("{}: ", missing_runtime.display())),
+            "{error}"
+        );
+        assert!(abandoned.is_dir());
+        assert_eq!(std::fs::read(output).unwrap(), b"previous executable");
     }
 }

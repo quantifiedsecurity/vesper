@@ -2018,7 +2018,8 @@ pub mod plan_probe {
     /// slice, the struct's bytes for a pointer, 0 for the others), then
     /// the result's two: [`BODY_RESULT_UNIT`] and 0,
     /// [`BODY_RESULT_SCALAR`] and its scalar word, or
-    /// [`BODY_RESULT_OPTION_HANDLE`] and 0, then how the call reads the
+    /// a nullable pointer form ([`BODY_RESULT_OPTION_HANDLE`] or [`BODY_RESULT_CWSTR`])
+    /// and 0, then how the call reads the
     /// OS error code (`errno` imports, a `(value, code)` pair):
     /// [`BODY_ERRNO_NONE`], [`BODY_ERRNO_LOCATION`], [`BODY_ERRNO_ERROR`]
     /// or [`BODY_ERRNO_LAST_ERROR`] (`os_error_symbol` of `target`).
@@ -2075,6 +2076,7 @@ pub mod plan_probe {
         match function.result() {
             sys::ValueType::Unit => words.extend([BODY_RESULT_UNIT, 0]),
             sys::ValueType::Scalar(s) => words.extend([BODY_RESULT_SCALAR, scalar(*s)]),
+            sys::ValueType::CWStr => words.extend([BODY_RESULT_CWSTR, 0]),
             sys::ValueType::Handle { nullable: true, .. } => {
                 words.extend([BODY_RESULT_OPTION_HANDLE, 0])
             }
@@ -2168,7 +2170,7 @@ pub mod plan_probe {
         match rest {
             [BODY_RESULT_UNIT, ..] => {}
             [BODY_RESULT_SCALAR, word, ..] => key.push(carrier(*word)),
-            [BODY_RESULT_OPTION_HANDLE, ..] => key.push(SIGNATURE_WORD),
+            [BODY_RESULT_OPTION_HANDLE | BODY_RESULT_CWSTR, ..] => key.push(SIGNATURE_WORD),
             _ => return None,
         }
         Some(key)
@@ -2189,6 +2191,7 @@ pub mod plan_probe {
     pub const BODY_RESULT_UNIT: u64 = 0;
     pub const BODY_RESULT_SCALAR: u64 = 1;
     pub const BODY_RESULT_OPTION_HANDLE: u64 = 2;
+    pub const BODY_RESULT_CWSTR: u64 = 3;
     /// [`body_call`]'s OS error words: none, or the code read after the
     /// call through `__errno_location`, `__error` or `GetLastError`.
     pub const BODY_ERRNO_NONE: u64 = 0;

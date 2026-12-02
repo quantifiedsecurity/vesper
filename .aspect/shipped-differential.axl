@@ -1,0 +1,55 @@
+"""Compare the two native compiler artifacts used by the shipping flip gate."""
+
+load("./lib/process.axl", "check", "command", "exit_code", "root_path", "scratch_dir")
+
+_PACKAGE = "crates/vesper-port-harness/tests/stage2_executable/hello"
+_REJECTED = "examples/rejected/error_unwind.ves"
+_HELLO_EXIT = 42
+_DIAGNOSTIC_EXIT = 1
+_PROGRAM = "hello"
+_INPUT = "package"
+
+def _observe(ctx, binary, args, cwd):
+    result = command(ctx, binary, args, cwd).stdout("piped").stderr("piped").spawn().wait_with_output()
+    return (exit_code(result.status), result.stdout, result.stderr)
+
+def _answers(ctx, binary, root):
+    # Each build gets its own package and output directory. Both commands
+    # still see identical arguments and report the same relative paths.
+    work = scratch_dir(ctx, "vesper-shipped-diff-")
+    check(ctx, "cp", ["-R", root_path(root, _PACKAGE), _INPUT], work)
+    build = _observe(ctx, binary, ["build", _INPUT, "-o", _PROGRAM], work)
+    program = root_path(work, _PROGRAM)
+    executed = _observe(ctx, program, [], work) if build[0] == 0 and ctx.std.fs.exists(program) else None
+    return [
+        ("version", 0, _observe(ctx, binary, ["--version"], root)),
+        ("check package", 0, _observe(ctx, binary, ["check", _PACKAGE], root)),
+        ("reject source", _DIAGNOSTIC_EXIT, _observe(ctx, binary, ["check", _REJECTED, "--json"], root)),
+        ("run package", 0, _observe(ctx, binary, ["run", _PACKAGE], root)),
+        ("jit package", 0, _observe(ctx, binary, ["jit", _PACKAGE], root)),
+        ("build", 0, build),
+        ("run built executable", _HELLO_EXIT, executed),
+    ]
+
+def _differential(ctx: TaskContext) -> int:
+    if len(ctx.args.tool_args) != 2:
+        ctx.std.process.exit(2, "supply the reference and candidate executable paths")
+    root = ctx.std.env.aspect_root_dir()
+    reference, candidate = [root_path(ctx.std.env.current_dir(), path) for path in ctx.args.tool_args]
+    reference_answers = _answers(ctx, reference, root)
+    candidate_answers = _answers(ctx, candidate, root)
+    differences = 0
+    for (name, expected, old), (_, _, new) in zip(reference_answers, candidate_answers):
+        if old == None or old[0] != expected or old != new:
+            ctx.std.io.stderr.write("%s: expected exit %d; reference %r; candidate %r\n" % (name, expected, old, new))
+            differences += 1
+    ctx.std.io.stdout.write("flip-gate differential differences=%d cases=%d\n" % (differences, len(reference_answers)))
+    return 1 if differences else 0
+
+shipped_differential = task(
+    kind = "shipped-differential",
+    group = ["ci"],
+    summary = "Compare the native reference and Stage 2 shipping executables",
+    implementation = _differential,
+    args = {"tool_args": args.trailing_var_args(description = "Reference and Stage 2 executable paths.")},
+)
