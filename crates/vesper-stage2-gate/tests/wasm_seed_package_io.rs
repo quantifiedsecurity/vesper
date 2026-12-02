@@ -1973,6 +1973,117 @@ pub fn main() -> u64 { poll(in Cursor { value: 42 }) }
 }
 
 #[test]
+fn stage2_drives_owned_streams_through_static_pacts() {
+    const PACTS: &str = r#"
+affine struct Source { item: u64 }
+affine struct Cursor { pending: Option[u64] }
+
+impl IntoStream[u64, Cursor] for Source {
+    fn into_stream(sink self) -> Cursor { Cursor { pending: Option::Some(self.item) } }
+}
+
+impl Stream[u64] for Cursor {
+    fn next(inout self) -> Option[u64] { replace(inout self.pending, sink Option::None) }
+}
+
+model Twice: Stream[u64] for Cursor {
+    fn next(inout self) -> Option[u64] {
+        match replace(inout self.pending, sink Option::None) {
+            Option::Some(item) => Option::Some(wrapping_mul(item, 2)),
+            Option::None => Option::None,
+        }
+    }
+}
+"#;
+    const STATIC: &str = r#"
+pub fn main() -> u64 {
+    let source = Source { item: 20 };
+    let direct = Cursor { pending: Option::Some(11) };
+    let mut total: u64 = 0;
+    for item in source {
+        total = wrapping_add(total, item);
+        continue;
+    }
+    with model Twice {
+        for item in direct {
+            total = wrapping_add(total, item);
+            break;
+        }
+    }
+    total
+}
+"#;
+    const EFFECTFUL: &str = r#"
+affine struct Source { item: u64 }
+affine struct Cursor { item: u64 }
+
+trait Convert { fn into_stream(sink self) -> Cursor eff [Emit[u64]]; }
+trait Poll { fn next(inout self) -> Option[u64] eff [Emit[u64]]; }
+
+impl Convert for Source {
+    fn into_stream(sink self) -> Cursor eff [Emit[u64]] {
+        Emit::emit(4);
+        Cursor { item: self.item }
+    }
+}
+
+impl Poll for Cursor {
+    fn next(inout self) -> Option[u64] eff [Emit[u64]] {
+        Emit::emit(self.item);
+        Option::Some(self.item)
+    }
+}
+
+pub fn main() -> u64 {
+    handle Emit[u64] state total = 0u64 in {
+        let source = Source { item: 2 };
+        for _ in source { break; }
+    } with {
+        return (_, total) => total,
+        emit(item, total, resume) => resume((), wrapping_add(wrapping_mul(total, 10), item)),
+    }
+}
+"#;
+    const REUSED: &str = r#"
+pub fn main() -> u64 {
+    let source = Source { item: 42 };
+    for _ in source { break; }
+    for _ in source {}
+    42
+}
+"#;
+    const BORROWED: &str = r#"
+fn drive(in source: Source) -> u64 {
+    for _ in source {}
+    42
+}
+pub fn main() -> u64 { drive(in Source { item: 42 }) }
+"#;
+    with_large_stack(|| {
+        let static_pacts = format!("{PACTS}{STATIC}");
+        for (stem, source) in [
+            ("generator-owned-static-pacts", static_pacts.as_str()),
+            ("generator-owned-effectful-pacts", EFFECTFUL),
+        ] {
+            let component = build_std(stem, &[], source);
+            assert_eq!(
+                run(&component, &Ctx::default()).expect("drive the selected Pact methods"),
+                PROBE_OK
+            );
+        }
+        for (stem, source, diagnostic) in [
+            ("generator-reused-pact-stream", REUSED, "E0303"),
+            ("generator-borrowed-pact-stream", BORROWED, "E0305"),
+        ] {
+            let source = format!("{PACTS}{source}");
+            let error = build(stem, &manifest(stem, &[], &[]), &source)
+                .expect_err("reject unsafe Pact stream ownership");
+            assert!(error.contains(diagnostic), "{error}");
+        }
+    });
+}
+
+#[test]
 fn stage2_consumes_linear_streams_only_on_exhaustion() {
     const CURSOR: &str = "linear gen fn item(value: u64) -> u64 { yield value; }\n";
     const EXHAUSTED: &str = r#"

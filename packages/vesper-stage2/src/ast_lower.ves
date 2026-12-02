@@ -35,8 +35,8 @@ use self::float_math::{
 use self::rest_borrows::{borrowed_patterns};
 use self::memory_profile::{profile_heap, profile_heap_progress};
 use self::traits::{
-    MonoPlan, ProjectionSite, Rename, TraitInfo, find_rename, inst_at, inst_vars,
-    normalize_associated, projection_owner, split_last_colon, thunk_at
+    MonoPlan, ProjectionSite, Rename, TraitCallSite, TraitInfo, find_rename, find_site_rename,
+    inst_at, inst_vars, normalize_associated, projection_owner, split_last_colon, thunk_at
 };
 use self::type_aliases::{Aliases, alias_type_or_mark};
 
@@ -1819,8 +1819,43 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
         let pt = lower_pat(inout lc, in ast, mod_idx, e.a);
         let it = lower_expr(inout lc, in ast, mod_idx, e.b);
         let body = lower_expr(inout lc, in ast, mod_idx, e.c);
+        let mut convert: u64 = 0;
+        let mut next: u64 = 0;
+        if lc.mono.active && lc.ir.ex(it).kind != X_RANGE {
+            let home = wrapping_shl_u64(mod_idx, SOURCE_OFFSET_BITS);
+            let begin = home | widen_u64(e.start);
+            let end = home | widen_u64(e.end);
+            if let Option::Some(r) = find_site_rename(
+                in lc.mono,
+                lc.inst,
+                begin,
+                end,
+                TraitCallSite::StreamConvert
+            ) {
+                convert = wrapping_add(w(r.target), 1);
+            }
+            if let Option::Some(r) = find_site_rename(
+                in lc.mono,
+                lc.inst,
+                begin,
+                end,
+                TraitCallSite::StreamNext
+            ) {
+                next = wrapping_add(w(r.target), 1);
+            }
+        }
         let idx = lc.ir.exs.len();
-        lc.ir.exs.push(Ex { kind: X_FOR, s0: s0, s1: s1, a: pt, b: it, c: body, n: 0, m: 0, x: 0 });
+        lc.ir.exs.push(Ex {
+            kind: X_FOR,
+            s0: s0,
+            s1: s1,
+            a: pt,
+            b: it,
+            c: body,
+            n: convert,
+            m: next,
+            x: 0
+        });
         return idx;
     }
     if e.kind == 19 {
@@ -2583,6 +2618,12 @@ pub fn build_ir_ast_traits(
                 } else if ex.kind == X_FIELD {
                     seed_syms.push(n32(ex.b));
                 } else if ex.kind == X_FOR && lc.ir.ex(ex.b).kind != X_RANGE {
+                    if ex.n != 0 {
+                        seed_syms.push(n32(wrapping_sub(ex.n, 1)));
+                    }
+                    if ex.m != 0 {
+                        seed_syms.push(n32(wrapping_sub(ex.m, 1)));
+                    }
                     if stream_next != NONE32 {
                         seed_syms.push(stream_next);
                     }

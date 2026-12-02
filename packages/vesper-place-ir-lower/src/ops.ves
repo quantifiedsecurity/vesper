@@ -81,23 +81,29 @@ pub const STREAM_NEXT: Str = "next";
 pub const INTO_STREAM: Str = "into_stream";
 const STREAM_RESULT: Str = "Option";
 
-fn stream_method(
+pub fn stream_method(
     in a: Ast,
     in names: Names,
     inout types: Types,
     in world: World,
     ty: u32,
     in member: Str,
-    pass: u8
+    pass: u8,
+    target: u32
 ) -> Option[FnR] {
     if ty == NONE32 || types.kind(ty) != TyKind::Named {
         return Option::None;
     }
-    let mut qualified = ChunkSeq::new[u8]();
-    names.write(types.name(ty), inout qualified);
-    qualified.extend(in "::".as_bytes());
-    qualified.extend(in member.as_bytes());
-    let index = a.fn_index(names.lookup(in qualified.as_slice()));
+    let name = if target == NONE32 {
+        let mut qualified = ChunkSeq::new[u8]();
+        names.write(types.name(ty), inout qualified);
+        qualified.extend(in "::".as_bytes());
+        qualified.extend(in member.as_bytes());
+        names.lookup(in qualified.as_slice())
+    } else {
+        target
+    };
+    let index = a.fn_index(name);
     if index == NONE64 {
         return Option::None;
     }
@@ -119,7 +125,8 @@ fn stream_method(
     // The generated frame and its next method share a parameter list of
     // copy types. Arbitrary generic methods also need proof of their
     // additional trait bounds, which this implicit call does not construct.
-    if member != STREAM_NEXT
+    if target != NONE32
+        || member != STREAM_NEXT
         || !generator_cursor(in names, in world, types.name(ty))
         || types.kind(receiver.ty) != TyKind::Named
         || types.name(receiver.ty) != types.name(ty)
@@ -198,7 +205,8 @@ fn pull_stream(
     in world: World,
     cursor: u32,
     convert: u32,
-    convert_effects: u32
+    convert_effects: u32,
+    next_target: u32
 ) -> Option[OwnedStream] {
     let method = match stream_method(
         in a,
@@ -207,7 +215,8 @@ fn pull_stream(
         in world,
         cursor,
         in STREAM_NEXT,
-        TyPass::Inout
+        TyPass::Inout,
+        next_target
     ) {
         Option::Some(method) => method,
         Option::None => return Option::None,
@@ -304,11 +313,39 @@ pub fn owned_stream(
     in names: Names,
     inout types: Types,
     in world: World,
-    iter: Ex,
+    loop_: Ex,
     ty: u32
 ) -> Option[OwnedStream] {
+    owned_stream_targets(
+        in a,
+        in names,
+        inout types,
+        in world,
+        loop_,
+        ty,
+        n32(wrapping_sub(loop_.n, 1)),
+        n32(wrapping_sub(loop_.m, 1))
+    )
+}
+
+pub fn owned_stream_targets(
+    in a: Ast,
+    in names: Names,
+    inout types: Types,
+    in world: World,
+    loop_: Ex,
+    ty: u32,
+    convert_target: u32,
+    next_target: u32
+) -> Option[OwnedStream] {
+    let iter = a.ex(loop_.b);
     let empty = types.empty_row;
-    let found = match pull_stream(in a, in names, inout types, in world, ty, NONE32, empty) {
+    let direct = if convert_target == NONE32 {
+        pull_stream(in a, in names, inout types, in world, ty, NONE32, empty, next_target)
+    } else {
+        Option::None
+    };
+    let found = match direct {
         Option::Some(stream) => Option::Some(stream),
         Option::None => {
             let convert = match stream_method(
@@ -318,7 +355,8 @@ pub fn owned_stream(
                 in world,
                 ty,
                 in INTO_STREAM,
-                TyPass::Sink
+                TyPass::Sink,
+                convert_target
             ) {
                 Option::Some(method) => method,
                 Option::None => return Option::None,
@@ -330,7 +368,8 @@ pub fn owned_stream(
                 in world,
                 convert.result,
                 convert.name,
-                convert.effects
+                convert.effects,
+                next_target
             )
         },
     };
@@ -365,7 +404,8 @@ pub fn owned_stream(
             in world,
             stream.cursor,
             in GENERATOR_EXHAUST_METHOD,
-            TyPass::Sink
+            TyPass::Sink,
+            NONE32
         ) {
             Option::Some(method) => method,
             Option::None => return Option::None,

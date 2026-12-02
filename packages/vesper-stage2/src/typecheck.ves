@@ -46,8 +46,9 @@ use @vesper/place-ir-lower::ast::{
     handler_parameters, handler_return_input
 };
 use @vesper/place-ir-lower::ops::{
-    generator_copy_arguments, owned_stream, resolve_seq_call, resolve_tiled, seq_element_pass,
-    stream_effects_available
+    INTO_STREAM, STREAM_NEXT, OwnedStream, generator_copy_arguments, owned_stream,
+    owned_stream_targets, resolve_seq_call, resolve_tiled, seq_element_pass,
+    stream_effects_available, stream_method
 };
 use self::box_types::{
     check_box_call, exact_nullary_argument, record_box_coercion, refine_nullary_arguments
@@ -61,8 +62,8 @@ use self::facts::{LOOP_BREAKS, LOOP_NEVER_BREAKS, loop_break_values, loop_breaks
 use self::vector_types::{ARRAY_SET_ARGS, array_element, check_array_set, check_vector_call};
 use self::tables::{int_fits, int_kind};
 use self::traits::{
-    BoxCo, GenCall, TraitCall, TraitCalls, TraitInfo, boxed_trait, bound_stub, conf_fn,
-    fn_of as find_fn, is_object, select_conf, split_last_colon, stub_of, stub_trait,
+    BoxCo, GenCall, TraitCall, TraitCallSite, TraitCalls, TraitInfo, boxed_trait, bound_stub,
+    conf_fn, fn_of as find_fn, is_object, select_conf, split_last_colon, stub_of, stub_trait,
     trait_calls_new, trait_index, trait_info_new
 };
 use self::sugar_policy::{
@@ -1926,6 +1927,159 @@ fn check_stream_row(inout tc: Tc, e: Ex, effects: u32) {
     {
         note_callable_fault(inout tc, e);
     }
+}
+
+fn stream_pact(inout tc: Tc, receiver: u32, in member: Str, start: u64) -> u32 {
+    let method = tc.names.lookup(in member.as_bytes());
+    if method == NONE32 {
+        return NONE32;
+    }
+    let conf = select_conf(in tc.tr, inout tc.types, NONE32, method, receiver, start);
+    conf_fn(in tc.tr, conf, method)
+}
+
+fn record_stream_pact(inout tc: Tc, at: Ex, receiver: u32, target: u32, in member: Str, site: u8) {
+    if target != NONE32 {
+        tc.trait_calls.calls.push(TraitCall {
+            s0: at.s0,
+            s1: at.s1,
+            site,
+            caller: tc.cur_fn,
+            target,
+            recv: receiver,
+            stub: false,
+            boxed: false,
+            trait_name: NONE32,
+            method: tc.names.lookup(in member.as_bytes())
+        });
+    }
+}
+
+// Stage 1 selects concrete methods with ordinary Pact lookup. Stage 2
+// revalidates their signatures and ownership via the shared stream resolver.
+fn checked_owned_stream(inout tc: Tc, in a: Ast, at: Ex, source: u32) -> Option[OwnedStream] {
+    let inherent = owned_stream(in a, in tc.names, inout tc.types, in tc.world, at, source);
+    if !tc.tr.active || at.n != 0 || at.m != 0 {
+        return inherent;
+    }
+    if let Option::Some(stream) = inherent {
+        if stream.convert == NONE32 {
+            return inherent;
+        }
+    }
+    // A direct next wins over constructing another cursor.
+    let next = stream_pact(inout tc, source, in STREAM_NEXT, at.s0);
+    if next != NONE32 {
+        let direct = owned_stream_targets(
+            in a,
+            in tc.names,
+            inout tc.types,
+            in tc.world,
+            at,
+            source,
+            NONE32,
+            next
+        );
+        if direct.is_some() {
+            record_stream_pact(
+                inout tc,
+                at,
+                source,
+                next,
+                in STREAM_NEXT,
+                TraitCallSite::StreamNext
+            );
+            return direct;
+        }
+    }
+    if inherent.is_some() {
+        return inherent;
+    }
+    let with_inherent_conversion = converted_stream_pact(inout tc, in a, at, source, NONE32);
+    if with_inherent_conversion.is_some() {
+        return with_inherent_conversion;
+    }
+    let convert = stream_pact(inout tc, source, in INTO_STREAM, at.s0);
+    if convert == NONE32 {
+        return Option::None;
+    }
+    converted_stream_pact(inout tc, in a, at, source, convert)
+}
+
+fn converted_stream_pact(
+    inout tc: Tc,
+    in a: Ast,
+    at: Ex,
+    source: u32,
+    convert: u32
+) -> Option[OwnedStream] {
+    let method = match stream_method(
+        in a,
+        in tc.names,
+        inout tc.types,
+        in tc.world,
+        source,
+        in INTO_STREAM,
+        TyPass::Sink,
+        convert
+    ) {
+        Option::Some(method) => method,
+        Option::None => return Option::None,
+    };
+    let inherent_next = owned_stream_targets(
+        in a,
+        in tc.names,
+        inout tc.types,
+        in tc.world,
+        at,
+        source,
+        convert,
+        NONE32
+    );
+    if inherent_next.is_some() {
+        record_stream_pact(
+            inout tc,
+            at,
+            source,
+            convert,
+            in INTO_STREAM,
+            TraitCallSite::StreamConvert
+        );
+        return inherent_next;
+    }
+    let next = stream_pact(inout tc, method.result, in STREAM_NEXT, at.s0);
+    if next == NONE32 {
+        return Option::None;
+    }
+    let found = owned_stream_targets(
+        in a,
+        in tc.names,
+        inout tc.types,
+        in tc.world,
+        at,
+        source,
+        convert,
+        next
+    );
+    if found.is_some() {
+        record_stream_pact(
+            inout tc,
+            at,
+            source,
+            convert,
+            in INTO_STREAM,
+            TraitCallSite::StreamConvert
+        );
+        record_stream_pact(
+            inout tc,
+            at,
+            method.result,
+            next,
+            in STREAM_NEXT,
+            TraitCallSite::StreamNext
+        );
+    }
+    found
 }
 
 fn check_sugar_resolved_place(inout tc: Tc, in a: Ast, site: PolicySpan, place: u64, mode: u8) {
@@ -4768,7 +4922,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         } else if (tc.types.kind(it) == TyKind::Tuple && tc.types.arity(it) > 0) || sequence {
             default_type(inout tc.types, tc.types.arg(it, 0))
         } else {
-            match owned_stream(in a, in tc.names, inout tc.types, in tc.world, a.ex(e.b), it) {
+            match checked_owned_stream(inout tc, in a, e, it) {
                 Option::Some(stream) => {
                     check_value_place(inout tc, in a, e.b, it, true);
                     check_stream_row(inout tc, e, stream.convert_effects);
@@ -6186,6 +6340,7 @@ fn keep_trait_call_rows(inout rows: TraitCalls, n: (u64, u64, u64, u64)) {
             calls.push(TraitCall {
                 s0: r.s0,
                 s1: r.s1,
+                site: r.site,
                 caller: r.caller,
                 target: r.target,
                 recv: r.recv,
@@ -6238,6 +6393,7 @@ fn keep_trait_call_rows(inout rows: TraitCalls, n: (u64, u64, u64, u64)) {
             rows.calls.push(TraitCall {
                 s0: r.s0,
                 s1: r.s1,
+                site: r.site,
                 caller: r.caller,
                 target: r.target,
                 recv: r.recv,
@@ -6984,6 +7140,7 @@ fn trait_call(
     tc.trait_calls.calls.push(TraitCall {
         s0: e.s0,
         s1: e.s1,
+        site: TraitCallSite::Explicit,
         caller: tc.cur_fn,
         target: target,
         recv: recv,

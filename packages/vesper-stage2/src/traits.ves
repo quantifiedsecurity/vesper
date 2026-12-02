@@ -682,12 +682,19 @@ pub fn stub_name(inout names: Names, trait_name: u32, method: u32) -> u32 {
 // ---------------------------------------------------------------------------
 // What the first check records
 
+pub enum TraitCallSite: _ {
+    Explicit = 0,
+    StreamConvert = 1,
+    StreamNext = 2,
+}
+
 // A trait call at `s0..s1` in function `caller`: resolved to `target` (a
 // generated function, or the stub of a bound when `stub`) for receiver
 // type `recv`.
 pub copy struct TraitCall {
     s0: u64,
     s1: u64,
+    site: u8,
     caller: u32,
     target: u32,
     recv: u32,
@@ -745,6 +752,7 @@ impl TraitCalls {
                     self.calls.push(TraitCall {
                         s0: call.s0,
                         s1: call.s1,
+                        site: TraitCallSite::Explicit,
                         caller: caller,
                         target: target,
                         recv: conf.self_ty,
@@ -876,6 +884,7 @@ pub copy struct Rename {
     ctx: u32,
     s0: u64,
     s1: u64,
+    site: u8,
     target: u32,
     pass0: u8,
     inst: bool,
@@ -997,6 +1006,7 @@ fn copy_renames(in seq: ChunkSeq[Rename]) -> ChunkSeq[Rename] {
                     ctx: v.ctx,
                     s0: v.s0,
                     s1: v.s1,
+                    site: v.site,
                     target: v.target,
                     pass0: v.pass0,
                     inst: v.inst
@@ -1129,18 +1139,25 @@ pub fn inst_vars(in plan: MonoPlan, ctx: u32) -> Vars {
     vars
 }
 
-fn rename_lt(in a: Rename, ctx: u32, s0: u64, s1: u64) -> bool {
+fn rename_lt(in a: Rename, ctx: u32, s0: u64, s1: u64, site: u8) -> bool {
     if a.ctx != ctx {
         return a.ctx < ctx;
     }
     if a.s0 != s0 {
         return a.s0 < s0;
     }
-    a.s1 < s1
+    if a.s1 != s1 {
+        return a.s1 < s1;
+    }
+    a.site < site
 }
 
 // The rename of the call at original span `s0..s1` in instance `ctx`.
 pub fn find_rename(in plan: MonoPlan, ctx: u32, s0: u64, s1: u64) -> Option[Rename] {
+    find_site_rename(in plan, ctx, s0, s1, TraitCallSite::Explicit)
+}
+
+pub fn find_site_rename(in plan: MonoPlan, ctx: u32, s0: u64, s1: u64, site: u8) -> Option[Rename] {
     let mut lo: u64 = 0;
     let mut hi = plan.renames.len();
     loop {
@@ -1152,7 +1169,7 @@ pub fn find_rename(in plan: MonoPlan, ctx: u32, s0: u64, s1: u64) -> Option[Rena
             Option::Some(v) => v,
             Option::None => return Option::None,
         };
-        if rename_lt(in r, ctx, s0, s1) {
+        if rename_lt(in r, ctx, s0, s1, site) {
             lo = wrapping_add(mid, 1);
         } else {
             hi = mid;
@@ -1160,7 +1177,7 @@ pub fn find_rename(in plan: MonoPlan, ctx: u32, s0: u64, s1: u64) -> Option[Rena
     }
     match plan.renames.try_get(lo) {
         Option::Some(r) => {
-            if r.ctx == ctx && r.s0 == s0 && r.s1 == s1 {
+            if r.ctx == ctx && r.s0 == s0 && r.s1 == s1 && r.site == site {
                 Option::Some(r)
             } else {
                 Option::None
@@ -1253,10 +1270,19 @@ struct Planner {
     co_next: ChunkSeq[u32],
 }
 
-fn push_rename(inout p: Planner, ctx: u32, s0: u64, s1: u64, target: u32, pass0: u8, inst: bool) {
+fn push_rename(
+    inout p: Planner,
+    ctx: u32,
+    s0: u64,
+    s1: u64,
+    site: u8,
+    target: u32,
+    pass0: u8,
+    inst: bool
+) {
     p.plan
         .renames
-        .push(Rename { ctx: ctx, s0: s0, s1: s1, target: target, pass0: pass0, inst: inst });
+        .push(Rename { ctx: ctx, s0: s0, s1: s1, site, target: target, pass0: pass0, inst: inst });
 }
 
 // `Mono::instance`: the instance of `origin` at `vars` (in the order of
@@ -1490,7 +1516,7 @@ fn visit(
         if c.boxed {
             let stub = vtable_stub_name(inout names, c.trait_name, c.method);
             mark_boxed(inout p.plan, c.trait_name);
-            push_rename(inout p, ctx, c.s0, c.s1, stub, first_pass(in a, c.target), false);
+            push_rename(inout p, ctx, c.s0, c.s1, c.site, stub, first_pass(in a, c.target), false);
         } else if c.stub {
             let recv = substitute(inout types, c.recv, in vars);
             if mentions_generic(in a, in types, in f, recv) {
@@ -1524,12 +1550,30 @@ fn visit(
                     in hv,
                     in evs
                 );
-                push_rename(inout p, ctx, c.s0, c.s1, name, first_pass(in a, target), true);
+                push_rename(inout p, ctx, c.s0, c.s1, c.site, name, first_pass(in a, target), true);
             } else {
-                push_rename(inout p, ctx, c.s0, c.s1, target, first_pass(in a, target), false);
+                push_rename(
+                    inout p,
+                    ctx,
+                    c.s0,
+                    c.s1,
+                    c.site,
+                    target,
+                    first_pass(in a, target),
+                    false
+                );
             }
         } else if !needs_instance(in tr, c.target) {
-            push_rename(inout p, ctx, c.s0, c.s1, c.target, first_pass(in a, c.target), false);
+            push_rename(
+                inout p,
+                ctx,
+                c.s0,
+                c.s1,
+                c.site,
+                c.target,
+                first_pass(in a, c.target),
+                false
+            );
         }
     }
     let mut gcur = u32_at(in p.gc_head, w(fsym));
@@ -1573,7 +1617,16 @@ fn visit(
         }
         let evs = callee_evidence(in p, in tr, inout types, ctx, g.callee, in args, g.s0);
         let name = instance(inout p, in a, in tr, inout names, in types, g.callee, in args, in evs);
-        push_rename(inout p, ctx, g.s0, g.s1, name, first_pass(in a, g.callee), true);
+        push_rename(
+            inout p,
+            ctx,
+            g.s0,
+            g.s1,
+            TraitCallSite::Explicit,
+            name,
+            first_pass(in a, g.callee),
+            true
+        );
     }
     let mut next_coercion = u32_at(in p.co_head, w(fsym));
     loop {
@@ -1693,7 +1746,7 @@ fn sort_renames(inout rs: ChunkSeq[Rename]) {
                 Option::Some(v) => v,
                 Option::None => break,
             };
-            if !rename_lt(in x, y.ctx, y.s0, y.s1) {
+            if !rename_lt(in x, y.ctx, y.s0, y.s1, y.site) {
                 break;
             }
             let _ = rs.try_set(j, y);
