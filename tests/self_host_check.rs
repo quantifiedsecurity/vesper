@@ -1,5 +1,8 @@
 //! The Stage 1 checker runs entirely in Vesper. Rust only supplies source
 //! bytes, invokes the evaluator/JIT, and compares against the seed oracle.
+#[path = "fixtures/self_host/validator_trace.rs"]
+mod validator_trace;
+
 use std::path::{Path, PathBuf};
 use vesper::{
     check, lexer, native, parser,

@@ -1,0 +1,285 @@
+// Induct on the finite evaluation tree of a normally returning lookup.
+// EOF supplies the sentinel. A hit witnesses the existential at the cursor:
+// substituting read(cursor) for item makes its tested guard the postcondition.
+// A tail call keeps both query arguments, so its induction hypothesis applies.
+// Closed Fail rows and read-only arguments make repeated normal observations
+// interchangeable. Check the erased unit with the actual callees in scope.
+use self::boolean_contract::{
+    Parser, Report, advance, erase_span, has_contract, kind, ordinary_module, spells, take_word,
+    unlocated
+};
+use self::pact_contract::symbol;
+use @vesper/check-collect::checked_collected;
+use @vesper/coma::contract::VERIFIED;
+use @vesper/front::kinds::{
+    k_lower, k_upper, k_dot, k_l_paren, k_r_paren, k_and, k_or, k_eq_eq, k_eof, k_l_brace
+};
+use @vesper/front::lex::{token_sym, token_end, trivia_kind};
+use @vesper/front::util::w32;
+
+const SPACE: u8 = 32;
+
+fn words(inout p: Parser, in src: Slice[u8], in pattern: Str) -> bool {
+    let text = pattern.as_bytes();
+    let mut first = 0u64;
+    while first < text.len() {
+        let mut end = first;
+        while end < text.len() && text.try_get(end) != Option::Some(SPACE) {
+            end = wrapping_add(end, 1);
+        }
+        let token = src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)];
+        if !token.eq(in text[first..end]) {
+            return false;
+        }
+        advance(inout p);
+        first = wrapping_add(end, 1);
+    }
+    true
+}
+
+fn local(inout p: Parser, in src: Slice[u8]) -> Option[u32] {
+    if spells(in p, in src, in "result")
+        || spells(in p, in src, in "_")
+        || spells(in p, in src, in "return")
+        || spells(in p, in src, in "break")
+        || spells(in p, in src, in "continue")
+        || @vesper-std/bytes::views::starts_with(
+            in src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)],
+            in "r#".as_bytes()
+        )
+    {
+        return Option::None;
+    }
+    symbol(inout p, k_lower())
+}
+fn eq_name(inout p: Parser, name: u32) -> bool {
+    symbol(inout p, k_lower()) == Option::Some(name)
+}
+fn advance_index(in p: Parser, i: u64) -> u64 {
+    let mut n = wrapping_add(i, 1);
+    while trivia_kind(p.tokens.kind.try_get(n).unwrap_or(k_eof())) {
+        n = wrapping_add(n, 1);
+    }
+    n
+}
+
+// Compare the two guards token by token under the witness substitution.
+// Only positive Boolean formulae over immutable parameters, record fields,
+// and first-order observations from the checked unit are admitted.
+fn guard(
+    inout p: Parser,
+    in src: Slice[u8],
+    begin: u64,
+    end: u64,
+    decoder: u32,
+    witness: u32,
+    item: u32,
+    query: u32,
+    category: u32
+) -> bool {
+    let mut i = begin;
+    let mut prev = k_eof();
+    while i < end {
+        let t = p.tokens.kind.try_get(i).unwrap_or(k_eof());
+        let id = token_sym(in p.tokens, i);
+        let n = advance_index(in p, i);
+        if prev == k_r_paren() && t == k_l_paren() {
+            return false;
+        }
+        if t == k_lower() && id == decoder && prev != k_dot() {
+            let var = advance_index(in p, n);
+            let close = advance_index(in p, var);
+            if p.tokens.kind.try_get(n) != Option::Some(k_l_paren())
+                || token_sym(in p.tokens, var) != witness
+                || p.tokens.kind.try_get(close) != Option::Some(k_r_paren())
+                || !eq_name(inout p, item)
+            {
+                return false;
+            }
+            i = advance_index(in p, close);
+            prev = k_r_paren();
+        } else {
+            if t == k_lower() {
+                if p.tokens.kind.try_get(n) == Option::Some(k_l_paren())
+                    && (prev == k_dot()
+                        || id == query
+                        || id == category
+                        || !(spells(in p, in src, in "c_name")
+                            || spells(in p, in src, in "struct_kind")
+                            || spells(in p, in src, in "enum_kind")
+                            || spells(in p, in src, in "c_any_adt_kind")))
+                {
+                    return false;
+                }
+                if prev != k_dot()
+                    && id != query
+                    && id != category
+                    && (id == witness
+                        || id == item
+                        || p.tokens.kind.try_get(n) != Option::Some(k_l_paren()))
+                {
+                    return false;
+                }
+                if !eq_name(inout p, id) {
+                    return false;
+                }
+            } else {
+                if t != k_l_paren()
+                    && t != k_r_paren()
+                    && t != k_and()
+                    && t != k_or()
+                    && t != k_eq_eq()
+                    && t != k_dot()
+                    && t != @vesper/front::kinds::k_comma()
+                {
+                    return false;
+                }
+                if kind(in p) != t {
+                    return false;
+                }
+                advance(inout p);
+            }
+            i = n;
+            prev = t;
+        }
+    }
+    true
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8]
+) -> Option[Report] {
+    take_word(inout p, in src, in "pub");
+    if !take_word(inout p, in src, in "fn") || (!all && !spells(in p, in src, in name)) {
+        return Option::None;
+    }
+    let function = local(inout p, in src)?;
+    if !take_word(inout p, in src, in "(") {
+        return Option::None;
+    }
+    let query = local(inout p, in src)?;
+    if !take_word(inout p, in src, in ":")
+        || symbol(inout p, k_upper()) == Option::None
+        || !take_word(inout p, in src, in ",")
+    {
+        return Option::None;
+    }
+    let category = local(inout p, in src)?;
+    if !words(inout p, in src, in ": i64 ,") {
+        return Option::None;
+    }
+    let cursor = local(inout p, in src)?;
+    if !words(inout p, in src, in ": i64 ) -> i64") {
+        return Option::None;
+    }
+    self::guarded_record::error_types(inout p, in src)?;
+    let start = w32(in p.tokens.start, p.pos);
+    if !words(inout p, in src, in "ensures result == - 1 || exists ( |") {
+        return Option::None;
+    }
+    let witness = local(inout p, in src)?;
+    if !words(inout p, in src, in ": i64 |") {
+        return Option::None;
+    }
+    // The logical observations in this compiler model refer to ordinary
+    // declared functions. Do not interpret built-ins such as old as calls.
+    if !spells(in p, in src, in "c_decl") {
+        return Option::None;
+    }
+    let decoder = local(inout p, in src)?;
+    if !take_word(inout p, in src, in "(")
+        || !eq_name(inout p, witness)
+        || !words(inout p, in src, in ") .")
+    {
+        return Option::None;
+    }
+    let field = local(inout p, in src)?;
+    if !words(inout p, in src, in "== result &&") {
+        return Option::None;
+    }
+    let begin = p.pos;
+    let mut depth = 0u64;
+    while kind(in p) != k_r_paren() || depth != 0 {
+        if kind(in p) == k_eof()
+            || kind(in p) == k_l_brace()
+            || kind(in p) == k_or() && depth == 0
+        {
+            return Option::None;
+        }
+        if kind(in p) == k_l_paren() {
+            depth = wrapping_add(depth, 1);
+        }
+        if kind(in p) == k_r_paren() {
+            depth = wrapping_sub(depth, 1);
+        }
+        advance(inout p);
+    }
+    let end_guard = p.pos;
+    if begin == end_guard {
+        return Option::None;
+    }
+    advance(inout p);
+    let end = p.last_end;
+    if !words(inout p, in src, in "{ if c_kind (")
+        || !eq_name(inout p, cursor)
+        || !words(inout p, in src, in ") == eof_kind ( ) { - 1 } else { let")
+    {
+        return Option::None;
+    }
+    let item = local(inout p, in src)?;
+    let names: ChunkSeq[u32] = [function, query, category, cursor, witness, decoder, item];
+    for i in 0..names.len() {
+        for j in 0..i {
+            if names.try_get(i) == names.try_get(j) {
+                return Option::None;
+            }
+        }
+    }
+    if !take_word(inout p, in src, in "=")
+        || !eq_name(inout p, decoder)
+        || !take_word(inout p, in src, in "(")
+        || !eq_name(inout p, cursor)
+        || !words(inout p, in src, in ") ; if")
+        || !guard(inout p, in src, begin, end_guard, decoder, witness, item, query, category)
+    {
+        return Option::None;
+    }
+    if !take_word(inout p, in src, in "{")
+        || !eq_name(inout p, item)
+        || !take_word(inout p, in src, in ".")
+        || !eq_name(inout p, field)
+        || !words(inout p, in src, in "} else {")
+        || !eq_name(inout p, function)
+        || !take_word(inout p, in src, in "(")
+        || !eq_name(inout p, query)
+        || !take_word(inout p, in src, in ",")
+        || !eq_name(inout p, category)
+        || !take_word(inout p, in src, in ",")
+        || !eq_name(inout p, item)
+        || !take_word(inout p, in src, in ".")
+        || local(inout p, in src) == Option::None
+        || !words(inout p, in src, in ") } } }")
+    {
+        return Option::None;
+    }
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    let executable = String::from_utf8(in erased.as_slice())?;
+    if has_contract(in erased.as_slice())
+        || !ordinary_module(in executable.as_str())
+        || checked_collected(in executable.as_str()).c.diags.len() != 0
+        || !self::ghost_linear::ordinary_checked(in executable.as_str())
+    {
+        return Option::None;
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}

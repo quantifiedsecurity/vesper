@@ -1,0 +1,51 @@
+"""Replay a parser contract counterexample against the production compiler sources."""
+
+load("./bounded-stdio.axl", "bounded_run", "utf8")
+load("./lib/process.axl", "check")
+
+_COMPILER = "packages/vesper-compiler"
+COMPILER_INPUT = "packages/vesper-verify-inventory/contexts/compiler-empty-input.ves"
+_PARSER_WITNESS = "packages/vesper-verify-inventory/counterexamples/parse-build.ves"
+_FRONT_FILES = ["cursor.ves", "driver.ves", "expressions.ves", "lexer.ves", "types_items.ves"]
+_WITNESS_REPRODUCED = "0"
+_WITNESS_ABSENT = "1"
+_REPLAY_TIMEOUT_SECONDS = 30
+_REPLAY_OUTPUT_LIMIT = 64 * 1024
+
+def witness_reproduced(ctx, root, work, wasmtime, artifact, entry):
+    result = bounded_run(
+        ctx, root, work, wasmtime, ["run", "--invoke", "main()", artifact],
+        timeout = _REPLAY_TIMEOUT_SECONDS, stdout_limit = _REPLAY_OUTPUT_LIMIT,
+        stderr_limit = _REPLAY_OUTPUT_LIMIT, label = entry,
+    )
+    if result.code:
+        fail("Witness execution failed for %s: %s" % (entry, utf8(result.stderr)))
+    value = utf8(result.stdout).strip()
+    if value not in [_WITNESS_REPRODUCED, _WITNESS_ABSENT]:
+        fail("Unexpected witness result for %s: %s" % (entry, value))
+    return value == _WITNESS_REPRODUCED
+
+def parser_witness(ctx, root, compiler, wasmtime, work):
+    # Stage 1 uses a single compilation unit and caller-supplied source
+    # intrinsics. Match the source selection in tests/fixtures/self_host/driver.rs.
+    source_dir = root + "/" + _COMPILER + "/src"
+    sources = sorted([
+        entry.path
+        for entry in ctx.std.fs.read_dir(source_dir)
+        if entry.is_file and entry.path.endswith(".ves") and
+           (entry.path.startswith(("parse_", "syntax_")) or entry.path in _FRONT_FILES)
+    ])
+    package = ctx.std.fs.mkdtemp(parent = root, prefix = ".vesper-parser-witness-")
+    ctx.defer(lambda: ctx.std.fs.remove_dir_all(package))
+    ctx.std.fs.create_dir_all(package + "/src")
+    ctx.std.fs.copy(root + "/" + _COMPILER + "/Loom.toml", package + "/Loom.toml")
+    inputs = [source_dir + "/" + name for name in sources] + [root + "/" + COMPILER_INPUT, root + "/" + _PARSER_WITNESS]
+    ctx.std.fs.write(package + "/src/main.ves", "\n".join([ctx.std.fs.read_to_string(path) for path in inputs]))
+    artifact = work + "/parser-witness.wasm"
+    run = ["bootstrap", "stage2", "--", "run"]
+    if compiler.endswith(".cwasm"):
+        run.append("--precompiled")
+    check(ctx, ctx.std.env.current_exe(), run + [compiler, package.removeprefix(root + "/"), artifact], root)
+    if witness_reproduced(ctx, root, work, wasmtime, artifact, "parse_build"):
+        return {"path": _PARSER_WITNESS, "entry": "main"}
+    return None

@@ -1,0 +1,86 @@
+use @vesper/verify-source::DEFAULT_SEARCH_BUDGET;
+use @vesper/verify-source::boolean_contract::{erase_checked, ordinary_module};
+
+const PREFIX: Str = "fn step(old:State)->State eff [Fail[Error]] ensures ! result.finished ==> result.offset > old.offset { let candidate = arbitrary(old); let after:i64=candidate.offset; ";
+const PRIOR: Str = "let before:i64=old.offset; ";
+const GUARD: Str = "if candidate.finished || after>before {candidate}";
+const FAILURE: Str = " else { let bad:Result[State,Error]=Err(Error::Bad(old.offset)); bad? } }";
+const CONTEXT: Str = " copy struct State { finished: bool, offset: i64 } copy enum Error { Bad(i64) } fn arbitrary(x:State)->State{x}";
+
+fn accepted(in before: Str, in guard: Str, in failure: Str) -> bool {
+    accepted_in(in before, in guard, in failure, in CONTEXT)
+}
+
+fn accepted_in(in before: Str, in guard: Str, in failure: Str, in context: Str) -> bool {
+    let mut src = ChunkSeq::new[u8]();
+    src.extend(in PREFIX.as_bytes());
+    src.extend(in before.as_bytes());
+    src.extend(in guard.as_bytes());
+    src.extend(in failure.as_bytes());
+    src.extend(in context.as_bytes());
+    let text = match String::from_utf8(in src.as_slice()) {
+        Option::Some(s) => s,
+        Option::None => return false,
+    };
+    match erase_checked(in text.as_str(), DEFAULT_SEARCH_BUDGET) {
+        Option::Some(erased) => ordinary_module(in erased.as_str()),
+        Option::None => false,
+    }
+}
+
+test {
+    fn test_checked_record_transition_preserves_contract() -> bool {
+        accepted(in PRIOR, in GUARD, in FAILURE)
+    }
+
+    fn test_record_transition_requires_typed_package_declarations() -> bool {
+        !accepted_in(in PRIOR, in GUARD, in FAILURE, in "")
+            && !accepted_in(
+                in PRIOR,
+                in GUARD,
+                in FAILURE,
+                in " copy struct State { finished: bool, offset: i64 } copy enum Error { Bad(i64) }"
+            )
+            && !accepted_in(
+                in PRIOR,
+                in GUARD,
+                in FAILURE,
+                in " copy struct State { finished: bool, offset: bool } copy enum Error { Bad(i64) } fn arbitrary(x:State)->State{x}"
+            )
+            && !accepted_in(
+                in PRIOR,
+                in GUARD,
+                in FAILURE,
+                in " copy struct State { finished: bool, offset: i64 } copy enum Error { Bad(i64) } fn arbitrary(x:State)->State ensures false{x}"
+            )
+            && !accepted_in(
+                in PRIOR,
+                in GUARD,
+                in FAILURE,
+                in " copy struct State { finished: bool, offset: i64 } copy enum Error { Bad(i64) } fn arbitrary(x:State)->State{x} copy enum Result[T,E] { Ok(T), Err(E) }"
+            )
+            && !accepted_in(
+                in PRIOR,
+                in GUARD,
+                in FAILURE,
+                in " copy struct State { finished: bool, offset: i64 } copy enum Error { Bad(i64) } fn arbitrary(x:State)->State{x} effect Fail[E] { fn raise(sink error:E)->State; }"
+            )
+    }
+
+    fn test_record_transition_checks_guard_result_and_failing_edge() -> bool {
+        !accepted(in PRIOR, in "if candidate.finished || after>=before {candidate}", in FAILURE)
+            && !accepted(in PRIOR, in "if candidate.finished || after>before {old}", in FAILURE)
+            && !accepted(in PRIOR, in "if old.finished || after>before {candidate}", in FAILURE)
+            && !accepted(in PRIOR, in GUARD, in " else { candidate } }")
+    }
+
+    fn test_record_transition_rejects_shadowing_and_early_return() -> bool {
+        !accepted(in "let after:i64=old.offset; ", in GUARD, in FAILURE)
+            && !accepted(in "let before:i64=candidate.offset; ", in GUARD, in FAILURE)
+            && !accepted(
+                in PRIOR,
+                in "return candidate; if candidate.finished || after>before {candidate}",
+                in FAILURE
+            )
+    }
+}

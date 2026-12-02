@@ -222,6 +222,33 @@ fn truncated_declarations_keep_the_seed_first_diagnostic() {
 }
 
 #[test]
+fn production_handler_preserves_parser_postconditions() {
+    on_big_stack(|| {
+        let front = format!(
+            "{}\n{}",
+            read_front_end(),
+            include_str!("fixtures/self_host/parser_poststate.ves")
+        );
+        for source in [
+            "",
+            "// no declarations\n ",
+            "fn f() {}",
+            " /* leading */ fn f() -> i64 { 42 }\nfn g() { f(); } // trailing\n",
+        ] {
+            let program = program(&front, source.as_bytes());
+            let mut runtime = Runtime::new(&program.world);
+            runtime.optimize = false;
+            runtime.fuel = u64::MAX / 2;
+            let outcome = runtime.run("main", vec![]).unwrap();
+            assert!(
+                matches!(outcome, Value::UInt(0, 64)),
+                "{source:?}: {outcome:?}"
+            );
+        }
+    });
+}
+
+#[test]
 fn storage_bounds_and_little_endian_byte_view() {
     on_big_stack(|| {
         let front = format!(

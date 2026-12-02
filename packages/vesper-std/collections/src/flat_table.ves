@@ -23,6 +23,9 @@ fn none_id() -> u64 {
     18446744073709551615
 }
 
+// Largest power of two at which the load test's factor of eight fits u64.
+const MAX_LOAD_TEST_CAPACITY: u64 = 1152921504606846976;
+
 fn at[T: mod copy](in s: Slice[T], i: u64, fallback: T) -> T {
     match s.try_get(i) {
         Option::Some(x) => x,
@@ -77,6 +80,54 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
 
     pub fn is_empty(in self) -> bool {
         self.keys.len() == 0
+    }
+
+    // Model predicate for the source contracts. Check the existence of an
+    // empty slot before calling find_slot, so malformed inputs terminate too.
+    fn index_valid(in self) -> bool {
+        let capacity = self.slots.len();
+        let size = self.keys.len();
+        if capacity == 0
+            || (capacity & wrapping_sub(capacity, 1)) != 0
+            || self.mask != wrapping_sub(capacity, 1)
+            || self.vals.len() != size
+            || self.hashes.len() != size
+        {
+            return false;
+        }
+        let mut empty = false;
+        let mut occupied: u64 = 0;
+        let mut tombstones: u64 = 0;
+        for i in 0..capacity {
+            let slot = at(in self.slots.as_slice(), i, 0);
+            if slot == 0 {
+                empty = true;
+            } else if slot == none_id() {
+                tombstones = wrapping_add(tombstones, 1);
+            } else if slot > size {
+                return false;
+            } else {
+                occupied = wrapping_add(occupied, 1);
+            }
+        }
+        if !empty || occupied != size || tombstones != self.tombs {
+            return false;
+        }
+        // Each dense entry must be reachable under its own key, before any
+        // empty slot. Together with the occupied count this is a bijection.
+        for i in 0..size {
+            match self.keys.try_get(i) {
+                Option::Some(key) => {
+                    if self.hashes.try_get(i) != Option::Some(mix(key.hash()))
+                        || self.position(key) != i
+                    {
+                        return false;
+                    }
+                },
+                Option::None => return false,
+            }
+        }
+        true
     }
 
     // The slot holding `k`, or `none_id()`.
@@ -159,6 +210,12 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
 
     // Insert or replace; the previous value for `k`, if any. The value is
     // moved in, and the previous one moved out.
+    // @verify requires self.index_valid()
+    // @verify requires self.slots.len() <= MAX_LOAD_TEST_CAPACITY
+    // @verify requires forall(|a:K| a.eq(a))
+    // @verify requires forall(|a:K, b:K| a.eq(b) ==> b.eq(a) && a.hash() == b.hash())
+    // @verify requires forall(|a:K, b:K, c:K| a.eq(b) && b.eq(c) ==> a.eq(c))
+    // @verify ensures self.index_valid()
     // @verify ensures self.vals.try_get(self.position(k)) == Option::Some(old(v))
     // @verify ensures result == old(self.vals.try_get(self.position(k)))
     pub fn insert(inout self, k: K, sink v: V) -> Option[V] {
@@ -209,6 +266,11 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
 
     // Remove `k`; its value, if it was present. The last entry takes the
     // removed entry's position.
+    // @verify requires self.index_valid()
+    // @verify requires forall(|a:K| a.eq(a))
+    // @verify requires forall(|a:K, b:K| a.eq(b) ==> b.eq(a) && a.hash() == b.hash())
+    // @verify requires forall(|a:K, b:K, c:K| a.eq(b) && b.eq(c) ==> a.eq(c))
+    // @verify ensures self.index_valid()
     // @verify ensures !self.contains_key(k)
     // @verify ensures result == old(self.vals.try_get(self.position(k)))
     // @verify ensures forall(|q:K| !q.eq(k) ==> self.vals.try_get(self.position(q)) == old(self.vals.try_get(self.position(q))))
@@ -313,6 +375,48 @@ impl [K: mod copy + Eq + Hash, V: mod copy] FlatTable[K, V] {
 }
 
 test {
+    fn test_index_valid_after_slot_and_dense_edits() -> bool {
+        let mut table = flat_table_new[u64, u64]();
+        if !table.index_valid() {
+            return false;
+        }
+        for i in 0..40 {
+            let value = i;
+            table.insert(i, value);
+            if !table.index_valid() {
+                return false;
+            }
+        }
+        for i in 0..40 {
+            table.insert(i, wrapping_add(i, 1));
+            table.remove(i);
+            if !table.index_valid() {
+                return false;
+            }
+        }
+        table.clear();
+        table.index_valid()
+    }
+
+    fn test_index_valid_rejects_orphan_values_and_slots() -> bool {
+        let mut table = flat_table_new[u64, u64]();
+        table.insert(1, 10);
+        table.vals.clear();
+        if table.index_valid() {
+            return false;
+        }
+        table.vals.push(10);
+        table.vals.push(99);
+        if table.index_valid() {
+            return false;
+        }
+        table.vals.pop();
+        let key: u64 = 1;
+        let slot = table.find_slot(key, mix(key.hash()));
+        table.slots.try_set(slot, 0);
+        !table.index_valid()
+    }
+
     // @case empty(0, 8)
     // @case at_threshold(7, 8)
     // @case exceeds_threshold(8, 16)

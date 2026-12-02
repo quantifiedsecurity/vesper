@@ -22,6 +22,7 @@ const START_ARG: u64 = 3;
 const BODY_ARG: u64 = 4;
 const END_ARG: u64 = 5;
 const FIRST_CLAUSE: u64 = 6;
+const CONTEXT: Str = "--context";
 const RANGE_WORDS: u64 = 2;
 const FORMAT_INPUT: u64 = 1048576;
 const FORMAT_OUTPUT: u64 = 4194304;
@@ -183,6 +184,13 @@ pub fn proof() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
         return 1;
     }
     while i < arg_count() {
+        let argument = match arg_bytes(i) {
+            Option::Some(value) => value,
+            Option::None => return 1,
+        };
+        if argument.as_slice().eq(in CONTEXT.as_bytes()) {
+            break;
+        }
         let lo = offset(i, invalid);
         let hi = offset(wrapping_add(i, 1), invalid);
         if lo >= hi || hi > start {
@@ -193,6 +201,32 @@ pub fn proof() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
         i = wrapping_add(i, RANGE_WORDS);
     }
     input.extend(in src[body..end]);
+    let declaration_length = input.len();
+    let with_context = i < arg_count();
+    if with_context {
+        // Complete the ordinary compilation unit around the annotated item.
+        // These declarations are type-checked together in their package.
+        input.extend(in "\n".as_bytes());
+        input.extend(in src[0..start]);
+        input.extend(in src[end..src.len()]);
+        i = wrapping_add(i, 1);
+        if i >= arg_count() {
+            return 1;
+        }
+        while i < arg_count() {
+            let dependency = match arg_bytes(i) {
+                Option::Some(value) => value,
+                Option::None => return 1,
+            };
+            let external = read_nofollow_limit(in dependency.as_slice(), max_source_bytes());
+            if !external.id.regular || external.id.size != external.bytes.len() {
+                return 1;
+            }
+            input.extend(in "\n".as_bytes());
+            input.extend(in external.bytes.as_slice());
+            i = wrapping_add(i, 1);
+        }
+    }
     let contract = match String::from_utf8(in input.as_slice()) {
         Option::Some(s) => s,
         Option::None => return 1,
@@ -217,7 +251,18 @@ pub fn proof() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
     // both complete modules checks erasure in its surrounding source.
     let mut replaced = ChunkSeq::new[u8]();
     replaced.extend(in src[0..start]);
-    replaced.extend(in executable.as_bytes());
+    if with_context {
+        let bytes = executable.as_bytes();
+        if bytes.len() != input.len()
+            || !bytes[declaration_length..bytes.len()]
+                .eq(in input.as_slice()[declaration_length..input.len()])
+        {
+            return 1;
+        }
+        replaced.extend(in bytes[0..declaration_length]);
+    } else {
+        replaced.extend(in executable.as_bytes());
+    }
     replaced.extend(in src[end..src.len()]);
     let erased_module = match String::from_utf8(in replaced.as_slice()) {
         Option::Some(s) => s,

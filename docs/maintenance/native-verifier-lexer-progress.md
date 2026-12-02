@@ -1,6 +1,8 @@
 # Source argument for lexer progress
 
-The corpus postcondition on `lex_step(s)` is `!result.done ==> result.pos > s.pos`. The argument below applies to normal returns on an immutable input with the compiler's byte accessor. A diagnostic or checked arithmetic overflow exits the phase. The native checker currently reports `invalid` for the source contract. Its selected declaration does not include the record definitions or the scanner callees used in this argument.
+The corpus postcondition on `lex_step(s)` is `!result.done ==> result.pos > s.pos`. In v2 the native checker could not establish this from the scanner callees. The current implementation obtains the candidate state from `lex_one` and returns it when its EOF flag is set or its signed byte offset exceeds the input offset. A stalled active token raises a lexical diagnostic at the input offset.
+
+The native verifier type-checks and ownership-checks the ordinary compilation unit formed from the complete lexer and cursor modules and the injected input accessors. The proof itself allows the scanner call to return any well-typed candidate, independently of the byte stream. It binds the two signed positions, checks that the success edge returns the tested candidate, and checks that the other edge propagates an explicit error. There is no subtraction or addition in the comparison. This proves progress on every normal return. The scanner argument below explains why the stall diagnostic is unreachable on ordinary inputs. [Native rule](../../packages/vesper-verify-source/src/guarded_record.ves)
 
 ## Bounds on successful scanner returns
 
@@ -24,7 +26,7 @@ For `lex_at(i)`, the EOF branch constructs a token ending at `i`. Every other su
 - Character and byte literals call `scan_quoted_end` after the opening delimiter. A valid literal ends one byte after that scan's result. Byte strings use the checked closing index from `check_byte_string` and likewise add one byte.
 - In `number`, `decimal = scan_decimal(i + 1) >= i + 1`. A nonnegative `prefix_end` comes from a radix scan begun at `i + 2`. Otherwise `last_digit` is at least `decimal`. The float and suffix branches select a larger end, and the integer fallback uses `integer_token` with `decimal`. The absent-prefix sentinel never reaches a successful token constructor.
 
-Finally, `lex_step` returns an already-finished state unchanged. On an active state, exceeding the token budget raises a diagnostic. The remaining branch sets `result.pos` to the returned token's end and `result.done` to its EOF test. A false `result.done` therefore selects exactly the strict-progress cases above.
+Finally, `lex_one` returns an already-finished state unchanged. On an active state, exceeding the token budget raises a diagnostic. The remaining branch sets the candidate's position to the returned token's end and its done flag to the EOF test. A false done flag therefore selects exactly the strict-progress cases above.
 
 The named scanners, token construction and lexer step can be reviewed in the [lexer](../../packages/vesper-compiler/src/lexer.ves) and [cursor](../../packages/vesper-compiler/src/cursor.ves).
 

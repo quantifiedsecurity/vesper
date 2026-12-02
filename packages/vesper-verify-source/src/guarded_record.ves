@@ -1,0 +1,230 @@
+// Normal-return proof for a checked record transition. A call on the input
+// may produce any record of the result type. The success edge returns precisely
+// the record tested by the guard, and Err(...)? has no normal successor.
+use self::boolean_contract::{
+    Parser, Report, erase_span, has_contract, ordinary_module, spells, take_word, unlocated
+};
+use self::pact_contract::symbol;
+use @vesper/coma::contract::VERIFIED;
+use @vesper/check-collect::checked_collected;
+use @vesper/front::kinds::{k_lower, k_upper};
+use @vesper/front::util::w32;
+
+pub const PROPAGATE_ERROR: Str = "?";
+
+fn local_name(inout p: Parser, in src: Slice[u8]) -> Option[u32] {
+    if spells(in p, in src, in "result")
+        || spells(in p, in src, in "r#result")
+        || spells(in p, in src, in "_")
+        || spells(in p, in src, in "r#_")
+    {
+        return Option::None;
+    }
+    symbol(inout p, k_lower())
+}
+
+fn projection(inout p: Parser, in src: Slice[u8], owner: u32, field: u32) -> bool {
+    local_name(inout p, in src) == Option::Some(owner)
+        && take_word(inout p, in src, in ".")
+        && symbol(inout p, k_lower()) == Option::Some(field)
+}
+
+fn signed_field(inout p: Parser, in src: Slice[u8], owner: u32, field: u32) -> Option[u32] {
+    if !take_word(inout p, in src, in "let") {
+        return Option::None;
+    }
+    let binding = local_name(inout p, in src)?;
+    if take_word(inout p, in src, in ":")
+        && take_word(inout p, in src, in "i64")
+        && take_word(inout p, in src, in "=")
+        && projection(inout p, in src, owner, field)
+        && take_word(inout p, in src, in ";")
+    {
+        Option::Some(binding)
+    } else {
+        Option::None
+    }
+}
+
+pub fn error_types(inout p: Parser, in src: Slice[u8]) -> Option[ChunkSeq[u32]] {
+    if !take_word(inout p, in src, in "eff") || !take_word(inout p, in src, in "[") {
+        return Option::None;
+    }
+    let mut errors = ChunkSeq::new[u32]();
+    loop {
+        if !take_word(inout p, in src, in "Fail") || !take_word(inout p, in src, in "[") {
+            return Option::None;
+        }
+        errors.push(symbol(inout p, k_upper())?);
+        if !take_word(inout p, in src, in "]") {
+            return Option::None;
+        }
+        if !take_word(inout p, in src, in ",") {
+            break;
+        }
+    }
+    if take_word(inout p, in src, in "]") {
+        Option::Some(errors)
+    } else {
+        Option::None
+    }
+}
+
+fn abort_edge(
+    inout p: Parser,
+    in src: Slice[u8],
+    record: u32,
+    in errors: ChunkSeq[u32],
+    input: u32,
+    field: u32
+) -> bool {
+    if !take_word(inout p, in src, in "let") {
+        return false;
+    }
+    let failure = local_name(inout p, in src);
+    if failure == Option::None
+        || !take_word(inout p, in src, in ":")
+        || !take_word(inout p, in src, in "Result")
+        || !take_word(inout p, in src, in "[")
+        || symbol(inout p, k_upper()) != Option::Some(record)
+        || !take_word(inout p, in src, in ",")
+    {
+        return false;
+    }
+    let error = symbol(inout p, k_upper());
+    let mut declared = false;
+    for ty in errors {
+        if error == Option::Some(ty) {
+            declared = true;
+        }
+    }
+    declared
+        && take_word(inout p, in src, in "]")
+        && take_word(inout p, in src, in "=")
+        && take_word(inout p, in src, in "Err")
+        && take_word(inout p, in src, in "(")
+        && symbol(inout p, k_upper()) == error
+        && take_word(inout p, in src, in "::")
+        && symbol(inout p, k_upper()) != Option::None
+        && take_word(inout p, in src, in "(")
+        && projection(inout p, in src, input, field)
+        && take_word(inout p, in src, in ")")
+        && take_word(inout p, in src, in ")")
+        && take_word(inout p, in src, in ";")
+        && local_name(inout p, in src) == failure
+        && take_word(inout p, in src, in "?")
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8]
+) -> Option[Report] {
+    take_word(inout p, in src, in "pub");
+    if !take_word(inout p, in src, in "fn") || (!all && !spells(in p, in src, in name)) {
+        return Option::None;
+    }
+    symbol(inout p, k_lower())?;
+    if !take_word(inout p, in src, in "(") {
+        return Option::None;
+    }
+    let input = local_name(inout p, in src)?;
+    if !take_word(inout p, in src, in ":") {
+        return Option::None;
+    }
+    let record = symbol(inout p, k_upper())?;
+    if !take_word(inout p, in src, in ")")
+        || !take_word(inout p, in src, in "->")
+        || symbol(inout p, k_upper()) != Option::Some(record)
+    {
+        return Option::None;
+    }
+    let errors = error_types(inout p, in src)?;
+    let start = w32(in p.tokens.start, p.pos);
+    if !take_word(inout p, in src, in "ensures")
+        || !take_word(inout p, in src, in "!")
+        || !take_word(inout p, in src, in "result")
+        || !take_word(inout p, in src, in ".")
+    {
+        return Option::None;
+    }
+    let flag = symbol(inout p, k_lower())?;
+    if !take_word(inout p, in src, in "==")
+        || p.last_end != w32(in p.tokens.start, p.pos)
+        || !take_word(inout p, in src, in ">")
+        || !take_word(inout p, in src, in "result")
+        || !take_word(inout p, in src, in ".")
+    {
+        return Option::None;
+    }
+    let field = symbol(inout p, k_lower())?;
+    if flag == field
+        || !take_word(inout p, in src, in ">")
+        || !projection(inout p, in src, input, field)
+    {
+        return Option::None;
+    }
+    let end = p.last_end;
+    if !take_word(inout p, in src, in "{") || !take_word(inout p, in src, in "let") {
+        return Option::None;
+    }
+    let next = local_name(inout p, in src)?;
+    if next == input
+        || !take_word(inout p, in src, in "=")
+        || symbol(inout p, k_lower()) == Option::None
+        || !take_word(inout p, in src, in "(")
+        || local_name(inout p, in src) != Option::Some(input)
+        || !take_word(inout p, in src, in ")")
+        || !take_word(inout p, in src, in ";")
+    {
+        return Option::None;
+    }
+    let new_pos = signed_field(inout p, in src, next, field)?;
+    let old_pos = signed_field(inout p, in src, input, field)?;
+    if new_pos == old_pos
+        || new_pos == next
+        || new_pos == input
+        || old_pos == next
+        || old_pos == input
+    {
+        return Option::None;
+    }
+    if !take_word(inout p, in src, in "if")
+        || !projection(inout p, in src, next, flag)
+        || !take_word(inout p, in src, in "||")
+        || local_name(inout p, in src) != Option::Some(new_pos)
+        || !take_word(inout p, in src, in ">")
+        || local_name(inout p, in src) != Option::Some(old_pos)
+        || !take_word(inout p, in src, in "{")
+        || local_name(inout p, in src) != Option::Some(next)
+        || !take_word(inout p, in src, in "}")
+        || !take_word(inout p, in src, in "else")
+        || !take_word(inout p, in src, in "{")
+        || !abort_edge(inout p, in src, record, in errors, input, field)
+        || !take_word(inout p, in src, in "}")
+        || !take_word(inout p, in src, in "}")
+    {
+        return Option::None;
+    }
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    let executable = String::from_utf8(in erased.as_slice())?;
+    // The remaining items supply the actual types and callees. The lowered
+    // ordinary program must type-check and pass ownership checking, and this
+    // rule may only erase the single obligation it examined.
+    if has_contract(in erased.as_slice())
+        || !ordinary_module(in executable.as_str())
+        || checked_collected(in executable.as_str()).c.diags.len() != 0
+        || !self::ghost_linear::ordinary_checked(in executable.as_str())
+    {
+        return Option::None;
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}
