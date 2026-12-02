@@ -1023,6 +1023,10 @@ impl<'a> Bindings<'a> {
                 let prelude = self.split_numeric_operands(operator, left, right, names);
                 self.prepend(value, prelude);
             }
+            ExprKind::Index(base, index) if contains_yield(base) || contains_yield(index) => {
+                let prelude = self.split_array_index(base, index, names);
+                self.prepend(value, prelude);
+            }
             ExprKind::Tuple(values) => {
                 let prefix = values.iter().rposition(contains_yield);
                 let prelude = self.split_operands(values.iter_mut(), prefix, names);
@@ -1064,18 +1068,20 @@ impl<'a> Bindings<'a> {
                     && let Some(operator) = NumericOperator::from_prefix(op)
                         .or_else(|| conversion_result(op).map(|_| NumericOperator::Cast)) =>
             {
-                let prelude = if matches!(operator, NumericOperator::Cast)
-                    && let Some(literal) = take_numeric_literal_tail(operand, self.generated_at)
-                {
-                    // Run the operand block and leave its scope before the cast.
-                    // Let the checker give the literal its normal cast context.
-                    let mut block = std::mem::replace(operand, Box::new(literal));
-                    self.rename(&mut block, names);
-                    Some(Statement::Expr(*block))
+                let literal = if matches!(operator, NumericOperator::Cast) {
+                    self.literal_operand_prelude(operand, names, |literal| {
+                        matches!(
+                            literal,
+                            Literal::Int(_) | Literal::WideInt(_) | Literal::Float(_)
+                        )
+                    })
                 } else {
+                    None
+                };
+                let prelude = literal.or_else(|| {
                     self.rename_numeric_operand(operator, operand, names)
                         .map(|ty| self.capture_operand(operand, ty))
-                };
+                });
                 self.prepend(value, prelude);
             }
             ExprKind::Try(operand) => {
@@ -1126,15 +1132,11 @@ impl<'a> Bindings<'a> {
                     Type::Named(sequence, items) if sequence == "ChunkSeq" && items.len() == 1 => {
                         items.first()
                     }
-                    Type::Tuple(items) => items.first().filter(|item| {
-                        is_copy_scalar_or_tuple(item) && items.iter().all(|other| other == *item)
-                    }),
-                    _ => None,
+                    _ => fixed_array_item_type(&ty),
                 };
                 let can_index = match &iter.kind {
                     ExprKind::Name(name) => {
-                        matches!(ty, Type::Tuple(_))
-                            && self.locals.get(name).is_none_or(|local| !local.mutable)
+                        matches!(ty, Type::Tuple(_)) && self.is_immutable_binding(name)
                     }
                     ExprKind::Tuple(_)
                     | ExprKind::Call { .. }
@@ -1316,6 +1318,76 @@ impl<'a> Bindings<'a> {
     ) -> Option<Type> {
         self.rename(operand, names);
         operator.fixed_operand_type(operand, self.simple_type(operand))
+    }
+
+    fn split_array_index(
+        &mut self,
+        base: &mut Expr,
+        index: &mut Expr,
+        names: &Names,
+    ) -> Vec<Statement> {
+        use vesper_core::numeric::IntegerKind;
+
+        self.rename(base, names);
+        let base_ty = self.simple_type(base);
+        if fixed_array_item_type(&base_ty).is_none() {
+            return vec![];
+        }
+        let copy_base = match &base.kind {
+            ExprKind::Name(name) => self.is_immutable_binding(name),
+            ExprKind::Tuple(_)
+            | ExprKind::Call { .. }
+            | ExprKind::Block { .. }
+            | ExprKind::If { .. }
+            | ExprKind::Match { .. } => true,
+            _ => false,
+        };
+        if !copy_base {
+            return vec![];
+        }
+        if !contains_yield(index) {
+            walk_names(index, &mut rename_reference, &mut |_| true, names);
+            return vec![self.capture_operand(base, base_ty)];
+        }
+        if let Some(prelude) = self.literal_operand_prelude(
+            index,
+            names,
+            |literal| matches!(literal, Literal::Int(n) if !IntegerKind::default_for(*n).wide()),
+        ) {
+            return vec![self.capture_operand(base, base_ty), prelude];
+        }
+        let Some(index_ty) = self
+            .rename_numeric_operand(NumericOperator::IntegerOnly, index, names)
+            .filter(|ty| IntegerKind::from_type(ty).is_some_and(|k| !k.wide()))
+        else {
+            return vec![];
+        };
+        // Retain a by-value copy of the array, so polling the index never
+        // has to hold or reconstruct a borrow of its source.
+        vec![
+            self.capture_operand(base, base_ty),
+            self.capture_operand(index, index_ty),
+        ]
+    }
+
+    fn is_immutable_binding(&self, name: &str) -> bool {
+        self.locals
+            .get(name)
+            .map_or_else(|| self.params.contains_key(name), |local| !local.mutable)
+    }
+
+    fn literal_operand_prelude(
+        &mut self,
+        operand: &mut Expr,
+        names: &Names,
+        accepts: fn(&Literal) -> bool,
+    ) -> Option<Statement> {
+        // Run the block and leave its scope before using the literal. Its
+        // consumer still sees the literal's usual typing and bounds facts.
+        let literal = take_literal_tail(operand, self.generated_at, accepts)?;
+        let mut block = std::mem::replace(operand, literal);
+        self.rename(&mut block, names);
+        Some(Statement::Expr(block))
     }
 
     fn capture_operand(&mut self, operand: &mut Expr, ty: Type) -> Statement {
@@ -1591,6 +1663,9 @@ pub(super) fn estimate_type(
         ExprKind::Literal(Literal::Bool(_)) => Type::named("bool"),
         ExprKind::Literal(Literal::Float(_)) => Type::named("f64"),
         ExprKind::Struct { name, .. } => Type::named(name),
+        ExprKind::Index(base, _) => fixed_array_item_type(&estimate(base))
+            .cloned()
+            .unwrap_or(Type::Infer),
         ExprKind::Unary(op, _) if op == YIELD_MARKER || op == BORROW_DELEGATE_MARKER => {
             Type::unit()
         }
@@ -1684,6 +1759,15 @@ fn conversion_result(name: &str) -> Option<Type> {
         })
 }
 
+fn fixed_array_item_type(ty: &Type) -> Option<&Type> {
+    let Type::Tuple(items) = ty else {
+        return None;
+    };
+    items
+        .first()
+        .filter(|item| is_copy_scalar_or_tuple(item) && items.iter().all(|other| other == *item))
+}
+
 #[derive(Clone, Copy)]
 enum NumericOperator {
     Arithmetic,
@@ -1730,14 +1814,19 @@ impl NumericOperator {
     }
 }
 
-fn take_numeric_literal_tail(value: &mut Expr, generated_at: &Span) -> Option<Expr> {
+fn take_literal_tail(
+    value: &mut Expr,
+    generated_at: &Span,
+    accepts: fn(&Literal) -> bool,
+) -> Option<Expr> {
     match &mut value.kind {
         ExprKind::Block {
             tail: Some(tail), ..
-        } => take_numeric_literal_tail(tail, generated_at),
-        ExprKind::Literal(Literal::Int(_) | Literal::WideInt(_) | Literal::Float(_)) => Some(
-            std::mem::replace(value, expr(ExprKind::Tuple(vec![]), generated_at)),
-        ),
+        } => take_literal_tail(tail, generated_at, accepts),
+        ExprKind::Literal(literal) if accepts(literal) => Some(std::mem::replace(
+            value,
+            expr(ExprKind::Tuple(vec![]), generated_at),
+        )),
         _ => None,
     }
 }

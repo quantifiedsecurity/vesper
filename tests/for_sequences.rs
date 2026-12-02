@@ -807,6 +807,83 @@ fn main() -> u64 {
 }
 
 #[test]
+fn generator_resumes_copy_array_reads_in_evaluation_order() {
+    let source = r#"
+gen fn items(index: i32) -> u64 eff [Fail[RuntimeError]] {
+    let mut mark: u64 = 0;
+    let item = ({ yield 2; mark = 7; [13u64, 29u64] })[{
+        yield mark;
+        mark = 1;
+        index
+    }];
+    yield item;
+    let direct = ({ yield 0; [1u64, 2u64] })[1];
+    let values: [u64; 2] = [10, 2];
+    let indirect = values[{ yield 0; index }];
+    if mark == 1 { yield wrapping_add(direct, indirect); }
+}
+gen fn fixed_literal(in values: [u64; 2]) -> u64 {
+    yield values[{ yield 1; 1 }];
+}
+fn collect(index: i32) -> (u64, bool, bool) {
+    let mut source = items(index);
+    let mut sum: u64 = 0;
+    let failed = handle Fail[RuntimeError] in {
+        for item in inout source { sum = wrapping_add(sum, item); }
+        false
+    } with {
+        return value => value,
+        raise(error, _) => error == RuntimeError::IndexOutOfBounds,
+    };
+    let fused = handle Fail[RuntimeError] in {
+        source.next().is_none()
+    } with { return value => value, raise(_, _) => false, };
+    (sum, failed, fused)
+}
+fn main() -> u64 {
+    let mut original: [u64; 2] = [0, 2];
+    let mut cursor = fixed_literal(in original);
+    original = [0, 100];
+    let mut literal_sum: u64 = 0;
+    for item in inout cursor { literal_sum = wrapping_add(literal_sum, item); }
+    if literal_sum == 3 && original[1] == 100 && collect(1) == (42u64, false, true)
+        && collect(2) == (9u64, true, true)
+        && collect(-1) == (9u64, true, true) { 42 } else { 0 }
+}
+"#;
+    assert_eq!(differential("generator_copy_array_index", source), 42);
+}
+
+#[test]
+fn generator_rejects_suspending_index_of_mutable_array_place() {
+    let parsed = parser::parse(
+        r#"
+gen fn items() -> u64 {
+    let mut values: [u64; 2] = [1, 2];
+    yield values[{ values = [3, 4]; yield 0; 1u64 }];
+}
+"#,
+    );
+    assert!(
+        parsed.diagnostics.iter().any(|d| d.code == "E0002"),
+        "{:#?}",
+        parsed.diagnostics
+    );
+    let parsed = parser::parse(
+        r#"
+gen fn items(inout values: [u64; 2]) -> u64 {
+    yield values[{ yield 0; 1u64 }];
+}
+"#,
+    );
+    assert!(
+        parsed.diagnostics.iter().any(|d| d.code == "E0320"),
+        "{:#?}",
+        parsed.diagnostics
+    );
+}
+
+#[test]
 fn generator_rejects_borrowing_a_noncopy_sequence_item_across_a_step() {
     let checked = checked(
         r#"
