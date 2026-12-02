@@ -46,7 +46,8 @@ use @vesper/place-ir-lower::ast::{
     handler_parameters, handler_return_input
 };
 use @vesper/place-ir-lower::ops::{
-    generator_copy_arguments, owned_stream, resolve_seq_call, resolve_tiled, seq_element_pass
+    generator_copy_arguments, owned_stream, resolve_seq_call, resolve_tiled, seq_element_pass,
+    stream_effects_available
 };
 use self::box_types::{
     check_box_call, exact_nullary_argument, record_box_coercion, refine_nullary_arguments
@@ -1229,13 +1230,6 @@ fn push_effect_args(in types: Types, effect: EffNode, inout args: ChunkSeq[u32])
 // restored on exit so there is no separately allocated lexical stack.
 fn policy_handler_row(inout tc: Tc, in a: Ast, handler: Hd) -> u32 {
     let previous = tc.sugar_handler_row;
-    // Unlabeled Fail handlers also guide ordinary `?` and `!?` inference.
-    if tc.sugar.policies.regions.len() == 0
-        && handler.label == 0
-        && !tc.names.spells(handler.eff_name, in FAIL_NAME.as_bytes())
-    {
-        return previous;
-    }
     let row = tc.types.row(previous);
     let mut effects = ChunkSeq::new[EffNode]();
     let mut args = ChunkSeq::new[u32]();
@@ -1913,6 +1907,25 @@ fn check_sugar_call_row(inout tc: Tc, e: Ex, actual: u32) {
     };
     let denied = effect_failure(in tc.names, in tc.types, in tc.sugar, site, actual);
     note_sugar_violation(inout tc, denied);
+}
+
+fn check_stream_row(inout tc: Tc, e: Ex, effects: u32) {
+    if effects == tc.types.empty_row {
+        return;
+    }
+    observe_region_call(inout tc, effects, false);
+    check_region_call_row(inout tc, effects, e);
+    check_sugar_call_row(inout tc, e, effects);
+    if tc.region_closure
+        || !stream_effects_available(
+            in tc.types,
+            effects,
+            tc.sugar_ambient_row,
+            tc.sugar_handler_row
+        )
+    {
+        note_callable_fault(inout tc, e);
+    }
 }
 
 fn check_sugar_resolved_place(inout tc: Tc, in a: Ast, site: PolicySpan, place: u64, mode: u8) {
@@ -4758,6 +4771,8 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             match owned_stream(in a, in tc.names, inout tc.types, in tc.world, a.ex(e.b), it) {
                 Option::Some(stream) => {
                     check_value_place(inout tc, in a, e.b, it, true);
+                    check_stream_row(inout tc, e, stream.convert_effects);
+                    check_stream_row(inout tc, e, stream.next_effects);
                     if tc.range_fault.is_none()
                         && !stream_pattern_irrefutable(
                             in a,

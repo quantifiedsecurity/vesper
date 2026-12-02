@@ -1319,6 +1319,260 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_resumes_inherent_generator_methods() {
+    const SOURCE: &str = r#"
+copy struct Range { start: u64 }
+impl Range {
+    pub gen fn items(in self) -> u64 {
+        let mut value: u64 = self.start;
+        yield value;
+        value = wrapping_add(value, 1);
+        yield value;
+    }
+    fn start(in self) -> u64 { self.start }
+}
+
+copy struct Last { value: u64 }
+impl Last {
+    affine gen fn items(sink self: Self) -> u64 { yield self.value; }
+}
+
+pub fn main() -> u64 {
+    let first = Range { start: 10 };
+    let mut both = first.items();
+    let mut total: u64 = 0;
+    for value in inout both { total = wrapping_add(total, value); }
+    let last = Last { value: 21 };
+    let mut one = (sink last).items();
+    for value in inout one { total = wrapping_add(total, value); }
+    if first.start() == 10 { total } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("generator-methods", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run Stage 2 generator methods"),
+            PROBE_OK
+        );
+        let borrowed = "copy struct Cursor { value: u64 }
+            impl Cursor {
+                gen fn items(inout self) -> u64 { yield self.value; }
+            }
+            pub fn main() -> u64 { 0 }";
+        let stem = "generator-method-borrow";
+        let error = build(stem, &manifest(stem, &[], &[]), borrowed)
+            .expect_err("reject an exclusive generator receiver");
+        assert!(
+            error.contains("supported affine suspension points"),
+            "{error}"
+        );
+    });
+}
+
+#[test]
+fn stage2_delegates_to_fresh_and_local_generators() {
+    const SOURCE: &str = r#"
+gen fn leaf(start: u64) -> u64 {
+    yield start;
+    yield wrapping_add(start, 1);
+}
+
+gen fn empty() -> u64 { return; }
+
+fn delegate_start(inout calls: u64) -> u64 {
+    calls = wrapping_add(calls, 1);
+    11
+}
+
+gen fn parent(use_leaf: bool) {
+    let mut calls: u64 = 0;
+    yield 10;
+    yield from empty();
+    if use_leaf { yield from leaf(delegate_start(inout calls)); }
+    if calls == 1 { yield 9; }
+}
+
+gen fn outer() { yield from parent(true) }
+
+gen fn lend() {
+    let mut child = leaf(20);
+    yield from inout child;
+    match child.next() {
+        Option::None => { yield 1; },
+        Option::Some(_) => { yield 100; },
+    }
+}
+
+pub fn main() -> u64 {
+    let mut cursor = outer();
+    let mut total: u64 = 0;
+    for item in inout cursor { total = wrapping_add(total, item); }
+    let mut local = lend();
+    let mut other: u64 = 0;
+    for item in inout local { other = wrapping_add(other, item); }
+    if other != total { return 0; }
+    match cursor.next() {
+        Option::None => total,
+        Option::Some(_) => 0,
+    }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("generator-owned-delegation", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run Stage 2 owned delegation"),
+            PROBE_OK
+        );
+        let borrowed = "gen fn leaf() -> u64 { yield 42; }
+            gen fn parent() -> u64 {
+                let stream = leaf();
+                yield from inout stream;
+            }
+            pub fn main() -> u64 { 0 }";
+        let stem = "generator-borrowed-delegation";
+        let error = build(stem, &manifest(stem, &[], &[]), borrowed)
+            .expect_err("reject delegation from an immutable local");
+        assert!(
+            error.contains("supported affine suspension points"),
+            "{error}"
+        );
+    });
+}
+
+#[test]
+fn stage2_delegation_moves_affine_items_and_fuses_on_failure() {
+    const SOURCE: &str = r#"
+fn word(value: u64) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(value);
+    words
+}
+
+gen fn rows() -> ChunkSeq[u64] {
+    yield word(20);
+    yield word(22);
+}
+
+gen fn rows_parent() { yield from rows() }
+
+gen fn dividing(divisor: u64) -> u64 eff [Fail[RuntimeError]] {
+    yield 10;
+    yield 84 / divisor;
+}
+
+gen fn guarded(divisor: u64) -> u64 eff [Fail[RuntimeError]] {
+    yield from dividing(divisor);
+    yield 100;
+}
+
+fn after_failure() -> u64 {
+    let mut cursor = guarded(0);
+    let first = handle Fail[RuntimeError] in {
+        match cursor.next() { Option::Some(v) => v, Option::None => 0 }
+    } with { return v => v, raise(error, _) => 0, };
+    let second = handle Fail[RuntimeError] in {
+        match cursor.next() { Option::Some(_) => 0, Option::None => 1 }
+    } with { return v => v, raise(error, _) => 32, };
+    let fused = handle Fail[RuntimeError] in {
+        match cursor.next() { Option::None => true, Option::Some(_) => false }
+    } with { return v => v, raise(error, _) => false, };
+    if fused { wrapping_add(first, second) } else { 0 }
+}
+
+pub fn main() -> u64 {
+    let mut cursor = rows_parent();
+    let mut total: u64 = 0;
+    for words in inout cursor {
+        total = wrapping_add(total, words.try_get(0).unwrap_or(0));
+    }
+    if after_failure() == total { total } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("generator-delegated-effects-and-owners", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run Stage 2 delegated effect and owner paths"),
+            PROBE_OK
+        );
+    });
+}
+
+#[test]
+fn stage2_pure_copy_linear_generator_drains_remaining_items() {
+    const SOURCE: &str = r#"
+linear gen fn items(first: u64) -> u64 {
+    let mut value: u64 = first;
+    while value < 45 {
+        yield value;
+        value = wrapping_add(value, 1);
+    }
+}
+
+linear gen fn empty() -> u64 { return; }
+
+pub fn main() -> u64 {
+    let mut cursor = items(42);
+    let first = cursor.next().unwrap_or(0);
+    (sink cursor).drain();
+    let clean = empty();
+    (sink clean).drain();
+    first
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("generator-linear-drain", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("drain Stage 2 linear generators"),
+            PROBE_OK
+        );
+        let affine_item = "linear gen fn items() -> ChunkSeq[u64] {
+                yield ChunkSeq::new[u64]();
+            }
+            pub fn main() -> u64 { 0 }";
+        let stem = "generator-linear-affine-item";
+        let error = build(stem, &manifest(stem, &[], &[]), affine_item)
+            .expect_err("reject a non-copy item in a copy-only linear frame");
+        assert!(error.contains("require copy yielded items"), "{error}");
+    });
+}
+
+#[test]
+fn stage2_resumes_typed_copy_initializers() {
+    const SOURCE: &str = r#"
+gen fn items(chosen: bool) -> u64 {
+    let mut outer: u64 = 5;
+    let result: u64 = {
+        let outer: u64 = {
+            outer = wrapping_add(outer, 2);
+            yield 10;
+            12
+        };
+        if chosen { yield outer; 13 } else { 100 }
+    };
+    yield result;
+    yield outer;
+}
+
+pub fn main() -> u64 {
+    let mut cursor = items(true);
+    let mut total: u64 = 0;
+    for item in inout cursor { total = wrapping_add(total, item); }
+    match cursor.next() {
+        Option::None => total,
+        Option::Some(_) => 0,
+    }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("generator-copy-initializer", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("resume a Stage 2 initializer"),
+            PROBE_OK
+        );
+    });
+}
+
+#[test]
 fn stage2_generators_hold_owned_sequences_in_their_frames() {
     const SOURCE: &str = r#"
 gen fn words(sink wire: ChunkSeq[u64]) -> u64 {
@@ -1488,9 +1742,38 @@ pub fn main() -> u64 {
 }
 
 #[test]
-fn stage2_resumes_independent_inline_generators() {
+fn stage2_resumes_inline_generators_with_copy_captures() {
     const SOURCE: &str = r#"
 fn gen() -> u64 { 3 }
+
+fn captured(in base: u64) -> u64 {
+    let mut value: u64 = base;
+    let noise = 100;
+    let mut cursor = gen -> u64 {
+        let noise: u64 = 2;
+        yield base;
+        value = wrapping_add(value, noise);
+        yield value;
+    };
+    value = 99;
+    let mut total: u64 = 0;
+    for item in inout cursor { total = wrapping_add(total, item); }
+    if value == 99 && noise == 100 { total } else { 0 }
+}
+
+fn nested(base: u64) -> u64 {
+    let mut outer = gen -> u64 {
+        let mut total: u64 = 0;
+        for part in gen -> u64 { yield base; return; } {
+            total = wrapping_add(total, part);
+        }
+        for part in gen -> u64 { yield 22; } {
+            total = wrapping_add(total, part);
+        }
+        yield total;
+    };
+    if let Option::Some(total) = outer.next() { total } else { 0 }
+}
 
 pub fn main() -> u64 {
     let mut total = gen();
@@ -1508,7 +1791,7 @@ pub fn main() -> u64 {
     if let Option::Some(_) = flags.next() { return 0; }
     if let Option::Some(_) = cursor.next() { return 0; }
     for item in gen -> u64 { yield 0; } { total = wrapping_add(total, item); }
-    total
+    if captured(20) == total && nested(20) == total { total } else { 0 }
 }
 "#;
     with_large_stack(|| {
@@ -1520,11 +1803,21 @@ pub fn main() -> u64 {
 
         let unsupported = [
             (
-                "inline-generator-capture",
-                "pub fn main(value: u64) -> u64 {
+                "inline-generator-exclusive-capture",
+                "fn borrowed(inout value: u64) {
                     let _cursor = gen -> u64 { yield value; };
-                    0
-                }",
+                }
+                pub fn main() -> u64 { 0 }",
+                "require known copy captures without exclusive loans",
+            ),
+            (
+                "inline-generator-noncopy-capture",
+                "affine struct Ticket { value: u64 }
+                fn borrow(sink ticket: Ticket) {
+                    let _cursor = gen -> u64 { yield ticket.value; };
+                }
+                pub fn main() -> u64 { 0 }",
+                "require known copy captures without exclusive loans",
             ),
             (
                 "inline-generator-generic-scope",
@@ -1532,15 +1825,13 @@ pub fn main() -> u64 {
                     let _cursor = gen -> T {};
                 }
                 pub fn main() -> u64 { 0 }",
+                "require an independent body",
             ),
         ];
-        for (stem, source) in unsupported {
+        for (stem, source, diagnostic) in unsupported {
             let error = build(stem, &manifest(stem, &[], &[]), source)
                 .expect_err("reject inline generators that depend on enclosing scopes");
-            assert!(
-                error.contains("standalone inline generators require an independent body"),
-                "{error}"
-            );
+            assert!(error.contains(diagnostic), "{error}");
         }
     });
 }
@@ -1598,6 +1889,260 @@ pub fn main() -> u64 {
         let error = build(stem, &manifest(stem, &[], &[]), refutable)
             .expect_err("reject a refutable stream binding");
         assert!(error.contains("E0210"), "{error}");
+    });
+}
+
+#[test]
+fn stage2_moves_a_named_affine_stream_before_stepping() {
+    const CURSOR: &str = r#"
+affine struct Cursor { value: u64 }
+impl Cursor {
+    fn next(inout self) -> Option[u64] {
+        if self.value == 0 {
+            Option::None
+        } else {
+            let value = self.value;
+            self.value = 0;
+            Option::Some(value)
+        }
+    }
+}
+"#;
+    const OWNED: &str = r#"
+pub fn main() -> u64 {
+    let mut total: u64 = 0;
+    let mut source = Cursor { value: 20 };
+    for item in source {
+        total = item;
+        break;
+    }
+    source = Cursor { value: 22 };
+    for item in source {
+        total = wrapping_add(total, item);
+    }
+    total
+}
+"#;
+    const USED_AFTER_MOVE: &str = r#"
+pub fn main() -> u64 {
+    let mut source = Cursor { value: 42 };
+    for _ in source { break; }
+    match source.next() {
+        Option::Some(value) => value,
+        Option::None => 0,
+    }
+}
+"#;
+    const CONDITIONAL_MOVE: &str = r#"
+fn poll(take: bool, sink source: Cursor) -> u64 {
+    if take { for _ in source {} }
+    for _ in source {}
+    42
+}
+pub fn main() -> u64 { poll(true, sink Cursor { value: 42 }) }
+"#;
+    const BORROWED: &str = r#"
+fn poll(in source: Cursor) -> u64 {
+    for _ in source {}
+    42
+}
+pub fn main() -> u64 { poll(in Cursor { value: 42 }) }
+"#;
+    with_large_stack(|| {
+        let source = format!("{CURSOR}{OWNED}");
+        let component = build_std("generator-named-affine-source", &[], &source);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("consume the named cursor"),
+            PROBE_OK
+        );
+        for (stem, source, diagnostic) in [
+            ("generator-source-use-after-move", USED_AFTER_MOVE, "E0303"),
+            (
+                "generator-conditional-source-move",
+                CONDITIONAL_MOVE,
+                "E0303",
+            ),
+            ("generator-borrowed-affine-source", BORROWED, "E0305"),
+        ] {
+            let source = format!("{CURSOR}{source}");
+            let error = build(stem, &manifest(stem, &[], &[]), &source)
+                .expect_err("reject an invalid owned stream move");
+            assert!(error.contains(diagnostic), "{error}");
+        }
+    });
+}
+
+#[test]
+fn stage2_consumes_linear_streams_only_on_exhaustion() {
+    const CURSOR: &str = "linear gen fn item(value: u64) -> u64 { yield value; }\n";
+    const EXHAUSTED: &str = r#"
+pub fn main() -> u64 {
+    let cursor = item(20);
+    let mut total: u64 = 0;
+    for number in cursor {
+        total = wrapping_add(total, number);
+        continue;
+    }
+    for number in item(22) {
+        total = wrapping_add(total, number);
+    }
+    total
+}
+"#;
+    with_large_stack(|| {
+        let source = format!("{CURSOR}{EXHAUSTED}");
+        let component = build_std("generator-linear-exhaustion", &[], &source);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("consume both cursors at EOF"),
+            PROBE_OK
+        );
+        for (stem, source, diagnostic) in [
+            (
+                "generator-linear-loop-break",
+                "pub fn main() -> u64 { for _ in item(42) { break; } 42 }",
+                "E0302",
+            ),
+            (
+                "generator-linear-loop-return",
+                "pub fn main() -> u64 { for _ in item(42) { return 42; } 42 }",
+                "E0302",
+            ),
+            (
+                "generator-linear-unconsumed-value",
+                "pub fn main() -> u64 { let cursor = item(42); 42 }",
+                "E0302",
+            ),
+            (
+                "generator-linear-discarded-value",
+                "pub fn main() -> u64 { let _ = item(42); 42 }",
+                "E0302",
+            ),
+            (
+                "generator-linear-loop-unwind",
+                "pub fn main() -> u64 {
+                    for number in item(42) { let _ = number / 0; }
+                    42
+                }",
+                "E0402",
+            ),
+        ] {
+            let source = format!("{CURSOR}{source}");
+            let error = build(stem, &manifest(stem, &[], &[]), &source)
+                .expect_err("reject an early exit or abandoned linear cursor");
+            assert!(error.contains(diagnostic), "{error}");
+        }
+    });
+}
+
+#[test]
+fn stage2_checks_effect_rows_of_owned_stream_loops() {
+    const MEASURED: &str = r#"
+gen fn measured() -> u64 eff [Emit[u64]] {
+    Emit::emit(20);
+    yield 22;
+    Emit::emit(100);
+}
+"#;
+    const HANDLED: &str = r#"
+pub fn main() -> u64 {
+    handle Emit[u64] state total = 0u64 in {
+        let mut pulled: u64 = 0;
+        for item in measured() {
+            pulled = item;
+            break;
+        }
+        pulled
+    } with {
+        return (value, total) => wrapping_add(value, total),
+        emit(item, total, resume) => resume((), wrapping_add(total, item)),
+    }
+}
+"#;
+    const UNHANDLED: &str = r#"
+pub fn main() -> u64 {
+    for _ in measured() {}
+    42
+}
+"#;
+    const CONVERSION: &str = r#"
+affine struct Source { value: u64 }
+affine struct Cursor { value: u64 }
+
+impl Source {
+    fn into_stream(sink self) -> Cursor eff [Emit[u64]] {
+        Emit::emit(4);
+        Cursor { value: self.value }
+    }
+}
+
+impl Cursor {
+    fn next(inout self) -> Option[u64] eff [Emit[u64]] {
+        Emit::emit(2);
+        Option::Some(self.value)
+    }
+}
+
+fn drive() -> () eff [Emit[u64]] {
+    let source = Source { value: 1 };
+    for _ in source { break; }
+}
+
+pub fn main() -> u64 {
+    handle Emit[u64] state total = 0u64 in {
+        drive()
+    } with {
+        return (_, total) => total,
+        emit(item, total, resume) => resume((), wrapping_add(wrapping_mul(total, 10), item)),
+    }
+}
+"#;
+    const LIVE_LINEAR: &str = r#"
+effect Pause { fn pause() -> (); }
+linear struct Ticket {}
+
+gen fn items() -> u64 eff [Pause] {
+    Pause::pause();
+    yield 20;
+}
+
+fn consume(sink ticket: Ticket) -> u64 eff [Pause] {
+    for _ in items() {}
+    let Ticket {} = ticket;
+    42
+}
+
+pub fn main() -> u64 {
+    handle Pause in { consume(sink Ticket {}) } with {
+        return value => value,
+        pause(resume) => resume(()),
+    }
+}
+"#;
+    with_large_stack(|| {
+        let source = format!("{MEASURED}{HANDLED}");
+        let component = build_std("generator-owned-effectful-source", &[], &source);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("handle the implicit poll effect"),
+            PROBE_OK
+        );
+        let component = build_std("generator-owned-effectful-conversion", &[], CONVERSION);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("convert once before the first poll"),
+            PROBE_OK
+        );
+        let unhandled = format!("{MEASURED}{UNHANDLED}");
+        for (stem, source, diagnostic) in [
+            (
+                "generator-unhandled-poll-effect",
+                unhandled.as_str(),
+                "E0200",
+            ),
+            ("generator-linear-value-at-abort", LIVE_LINEAR, "E0402"),
+        ] {
+            let error = build(stem, &manifest(stem, &[], &[]), source)
+                .expect_err("reject unsafe implicit poll effects");
+            assert!(error.contains(diagnostic), "{error}");
+        }
     });
 }
 

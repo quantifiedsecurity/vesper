@@ -2654,7 +2654,11 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
 fn lower_for_stream(inout l: L, ex: Ex, stream: OwnedStream) -> u32 {
     let unit_ty = l.ctx.types.unit;
     let value = if stream.convert == NONE32 {
-        expr(inout l, ex.b)
+        if stream.move_source {
+            argument(inout l, ex.b, TyPass::Sink, 0, 0).value
+        } else {
+            expr(inout l, ex.b)
+        }
     } else {
         let receiver = argument(inout l, ex.b, TyPass::Sink, 0, 0);
         call_stream_method(inout l, ex, stream.convert, receiver, stream.cursor, 0, NONE32)
@@ -2667,15 +2671,16 @@ fn lower_for_stream(inout l: L, ex: Ex, stream: OwnedStream) -> u32 {
     let header = new_block(inout l);
     let body = new_block(inout l);
     let exit = new_block(inout l);
+    let exhausted = if stream.exhaust == NONE32 {
+        exit
+    } else {
+        new_block(inout l)
+    };
     jump(inout l, l.cur_block, header, NONE32);
     l.cur_block = header;
     let loop_at = l.operands.len();
     let _loop = emit_at(inout l, Op::Loop, loop_at, ex.s0, ex.s1, unit_ty);
-    let read_at = l.operands.len();
-    let projections = ChunkSeq::new[u64]();
-    put_read(inout l, cursor, 0, TyPass::Inout, in projections);
-    let recv = emit_at(inout l, Op::Read, read_at, ex.s0, ex.s1, stream.cursor);
-    let receiver = Arg { pass: TyPass::Inout, value: recv, root: wrapping_add(cursor, 1), path: 0 };
+    let receiver = stream_argument(inout l, ex, cursor, stream.cursor, TyPass::Inout);
     let next = call_stream_method(
         inout l,
         ex,
@@ -2696,14 +2701,28 @@ fn lower_for_stream(inout l: L, ex: Ex, stream: OwnedStream) -> u32 {
     try_pattern(inout l, ex, some, field, NONE32);
     put(inout l, body, Tag::Block);
     try_pattern(inout l, ex, none, NONE32, NONE32);
-    put(inout l, exit, Tag::Block);
+    put(inout l, exhausted, Tag::Block);
     set_term(inout l, l.cur_block, Term::Match, match_at);
     l.cur_block = body;
     let payload = bind_try_payload(inout l, ex, next, some, field, stream.item);
     for_body(inout l, ex, payload, stream.item, exit);
     jump(inout l, l.cur_block, header, NONE32);
+    if stream.exhaust != NONE32 {
+        l.cur_block = exhausted;
+        let receiver = stream_argument(inout l, ex, cursor, stream.cursor, TyPass::Sink);
+        let _closed = call_stream_method(inout l, ex, stream.exhaust, receiver, unit_ty, 0, NONE32);
+        jump(inout l, l.cur_block, exit, NONE32);
+    }
     l.cur_block = exit;
     unit(inout l, ex.s0, ex.s1)
+}
+
+fn stream_argument(inout l: L, ex: Ex, cursor: u32, ty: u32, pass: u8) -> Arg {
+    let read_at = l.operands.len();
+    let projections = ChunkSeq::new[u64]();
+    put_read(inout l, cursor, 0, pass, in projections);
+    let recv = emit_at(inout l, Op::Read, read_at, ex.s0, ex.s1, ty);
+    Arg { pass, value: recv, root: wrapping_add(cursor, 1), path: 0 }
 }
 
 fn call_stream_method(

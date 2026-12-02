@@ -4,8 +4,10 @@
 // `src/ir.rs`.
 
 use @vesper/check-data::input::{Ctx};
-use @vesper/check-data::names::{GENERATOR_STATE_FIELD, Names};
-use @vesper/check-data::types::{Types, TyKind, TyMode, TyPass, substitute, vars_new};
+use @vesper/check-data::names::{GENERATOR_EXHAUST_METHOD, GENERATOR_STATE_FIELD, Names};
+use @vesper/check-data::types::{
+    EffNode, Types, TyKind, TyMode, TyPass, substitute, substitute_row, vars_new
+};
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u8_at, w};
 use @vesper/check-data::world::{World, bounds_new, mode_of};
 use self::ast::{Ast, Ex, FnR, X_CALL};
@@ -66,8 +68,13 @@ pub copy struct OwnedStream {
     cursor: u32,
     next: u32,
     next_args: u64,
+    exhaust: u32,
     result: u32,
     item: u32,
+    move_source: bool,
+    convert_effects: u32,
+    next_effects: u32,
+    may_abort: bool,
 }
 
 pub const STREAM_NEXT: Str = "next";
@@ -95,7 +102,7 @@ fn stream_method(
         return Option::None;
     }
     let mut method = a.function(index);
-    if method.param_count != 1 || method.effects != types.empty_row {
+    if method.param_count != 1 || types.row(method.effects).tail != 0 {
         return Option::None;
     }
     let receiver = a.param(method.param_start);
@@ -138,6 +145,7 @@ fn stream_method(
         vars.set(generic.name, actual);
     }
     method.result = substitute(inout types, method.result, in vars);
+    method.effects = substitute_row(inout types, method.effects, in vars);
     Option::Some(method)
 }
 
@@ -149,6 +157,11 @@ fn generator_cursor(in names: Names, in world: World, name: u32) -> bool {
     }
     let adt = world.adt(id);
     !adt.is_enum && adt.vn != 0 && world.find_field(world.variant(w(adt.va)), field) != NONE32
+}
+
+pub fn linear_generator_cursor(in names: Names, in world: World, name: u32) -> bool {
+    generator_cursor(in names, in world, name)
+        && world.adt(world.lookup(name)).mode == TyMode::Linear
 }
 
 // Validate concrete frame construction after inference. A generic caller
@@ -184,7 +197,8 @@ fn pull_stream(
     inout types: Types,
     in world: World,
     cursor: u32,
-    convert: u32
+    convert: u32,
+    convert_effects: u32
 ) -> Option[OwnedStream] {
     let method = match stream_method(
         in a,
@@ -210,14 +224,81 @@ fn pull_stream(
         cursor,
         next: method.name,
         next_args: method.generic_count,
+        exhaust: NONE32,
         result,
-        item: types.arg(result, 0)
+        item: types.arg(result, 0),
+        move_source: false,
+        convert_effects,
+        next_effects: method.effects,
+        may_abort: stream_row_may_abort(in a, in types, convert_effects)
+            || stream_row_may_abort(in a, in types, method.effects)
     })
 }
 
+fn stream_row_may_abort(in a: Ast, in types: Types, effects: u32) -> bool {
+    let row = types.row(effects);
+    for i in 0..w(row.n) {
+        let e = types.effect_at(add(w(row.a), i));
+        let key = a.effect_index(e.name);
+        match a.effs.try_get(key) {
+            Option::Some(decl) => {
+                if !decl.linear {
+                    return true;
+                }
+            },
+            Option::None => return true,
+        }
+    }
+    false
+}
+
+fn stream_effect_in_row(in types: Types, effect: EffNode, row_id: u32) -> bool {
+    let row = types.row(row_id);
+    for i in 0..w(row.n) {
+        let candidate = types.effect_at(add(w(row.a), i));
+        if effect.name != candidate.name
+            || effect.n != candidate.n
+            || (effect.label != 0 && effect.label != candidate.label)
+        {
+            continue;
+        }
+        let mut same_args = true;
+        for j in 0..w(effect.n) {
+            same_args = same_args
+                && u32_at(in types.items, add(w(effect.a), j))
+                    == u32_at(in types.items, add(w(candidate.a), j));
+        }
+        if same_args {
+            return true;
+        }
+    }
+    false
+}
+
+// Check the effects of a synthesized call against the same capabilities
+// that are available at the loop. A differently instantiated effect is
+// not evidence of authority for this call.
+pub fn stream_effects_available(
+    in types: Types,
+    effects: u32,
+    ambient: u32,
+    handlers: u32
+) -> bool {
+    let row = types.row(effects);
+    for i in 0..w(row.n) {
+        let req = types.effect_at(add(w(row.a), i));
+        if !stream_effect_in_row(in types, req, handlers)
+            && !stream_effect_in_row(in types, req, ambient)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 // Owned loops need an exact inout cursor and a droppable remainder.
-// Stage 2 can take an affine temporary here. Moves from affine places
-// require tracking the source place after the loop.
+// The ownership walk follows whole affine bindings. Affine projections
+// would require tracking a partial move from their container.
 pub fn owned_stream(
     in a: Ast,
     in names: Names,
@@ -226,7 +307,8 @@ pub fn owned_stream(
     iter: Ex,
     ty: u32
 ) -> Option[OwnedStream] {
-    let found = match pull_stream(in a, in names, inout types, in world, ty, NONE32) {
+    let empty = types.empty_row;
+    let found = match pull_stream(in a, in names, inout types, in world, ty, NONE32, empty) {
         Option::Some(stream) => Option::Some(stream),
         Option::None => {
             let convert = match stream_method(
@@ -241,24 +323,59 @@ pub fn owned_stream(
                 Option::Some(method) => method,
                 Option::None => return Option::None,
             };
-            pull_stream(in a, in names, inout types, in world, convert.result, convert.name)
+            pull_stream(
+                in a,
+                in names,
+                inout types,
+                in world,
+                convert.result,
+                convert.name,
+                convert.effects
+            )
         },
     };
-    let stream = match found {
+    let mut stream = match found {
         Option::Some(stream) => stream,
         Option::None => return Option::None,
     };
     let bounds = bounds_new();
     let mode = mode_of(inout types, in names, in world, ty, in bounds);
+    let owned_binding = iter.kind == X_NAME;
     let temporary = iter.kind == X_CALL || iter.kind == X_STRUCT;
-    if mode == TyMode::Linear
-        || (mode == TyMode::Affine && !temporary)
-        || (stream.convert != NONE32
-            && mode_of(inout types, in names, in world, stream.cursor, in bounds) == TyMode::Linear)
+    let cursor_mode = mode_of(inout types, in names, in world, stream.cursor, in bounds);
+    if (mode != TyMode::Copy && !temporary && !owned_binding)
         || mode_of(inout types, in names, in world, stream.item, in bounds) == TyMode::Linear
     {
         return Option::None;
     }
+    if cursor_mode == TyMode::Linear || mode == TyMode::Linear {
+        // Only compiler-generated linear frames have an unspellable
+        // exhaustion operation with verified semantics. An arbitrary
+        // user's sink method is not evidence that polling reached EOF.
+        if stream.convert != NONE32
+            || stream.next_effects != types.empty_row
+            || !linear_generator_cursor(in names, in world, types.name(stream.cursor))
+        {
+            return Option::None;
+        }
+        let exhaust = match stream_method(
+            in a,
+            in names,
+            inout types,
+            in world,
+            stream.cursor,
+            in GENERATOR_EXHAUST_METHOD,
+            TyPass::Sink
+        ) {
+            Option::Some(method) => method,
+            Option::None => return Option::None,
+        };
+        if exhaust.result != types.unit || exhaust.effects != types.empty_row {
+            return Option::None;
+        }
+        stream.exhaust = exhaust.name;
+    }
+    stream.move_source = owned_binding && mode != TyMode::Copy;
     Option::Some(stream)
 }
 
