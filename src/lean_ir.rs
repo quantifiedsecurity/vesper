@@ -6,7 +6,7 @@ use crate::{
     check::{Place, World},
     ir::{Argument, Block, FunctionIr, Instruction, Op, Terminator, ValueId},
     lean_nodes as nodes,
-    numeric::IntegerKind,
+    numeric::{Conversion, IntegerKind},
     seq::SeqOp,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -424,18 +424,39 @@ fn checked_narrowing(
     instruction: &Instruction,
     failure: Option<&Type>,
 ) -> Option<(IntegerKind, IntegerKind, ValueId)> {
-    let Op::Unary(operation, operand) = &instruction.op else {
-        return None;
-    };
-    let (crate::numeric::Conversion::Narrow, target) = crate::numeric::conversion(operation)?
+    let (Conversion::Narrow, source, target, operand) = machine_integer_conversion(f, instruction)?
     else {
         return None;
     };
-    if overflow_kind(world, instruction, failure)? != target {
+    (overflow_kind(world, instruction, failure)? == target).then_some((source, target, operand))
+}
+
+fn machine_integer_conversion(
+    f: &FunctionIr,
+    instruction: &Instruction,
+) -> Option<(Conversion, IntegerKind, IntegerKind, ValueId)> {
+    let Op::Unary(operation, operand) = &instruction.op else {
+        return None;
+    };
+    let (conversion, target) = crate::numeric::conversion(operation)?;
+    if machine_kind(&instruction.ty)? != target {
         return None;
     }
     let source = machine_kind(f.values.get(operand)?)?;
-    Some((source, target, *operand))
+    Some((conversion, source, target, *operand))
+}
+
+fn total_machine_conversion(
+    f: &FunctionIr,
+    instruction: &Instruction,
+) -> Option<(IntegerKind, IntegerKind, ValueId)> {
+    if instruction.fallible {
+        return None;
+    }
+    let (conversion, source, target, operand) = machine_integer_conversion(f, instruction)?;
+    (conversion == Conversion::Wrapping
+        || (conversion == Conversion::Widen && source.widens_to(target)))
+    .then_some((source, target, operand))
 }
 
 /// Return structured declarations, leaving rendering to the module boundary.
@@ -1208,6 +1229,11 @@ impl Emitter<'_> {
                 return Err(crate::float_math::lean_refusal(op).unwrap());
             }
             Op::Unary(..) if let Some(converted) = narrowed => converted,
+            Op::Unary(..)
+                if let Some((source, target, operand)) = total_machine_conversion(self.f, i) =>
+            {
+                nodes::total_machine_integer(source, target, value(operand)?)?
+            }
             Op::Unary(op, v) => Term::Unary {
                 op: match op.as_str() {
                     "-" => syntax::UnaryOp::Neg,

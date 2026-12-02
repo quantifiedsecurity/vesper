@@ -871,6 +871,34 @@ fn generator_overflow_extraction_matches_rust() {
 }
 
 #[test]
+fn generator_integer_casts_extraction_matches_rust() {
+    const EXTRACTOR_STACK_BYTES: usize = 32 * 1024 * 1024;
+    std::thread::Builder::new()
+        .stack_size(EXTRACTOR_STACK_BYTES)
+        .spawn(|| {
+            let source = include_str!("fixtures/lean_extract/generator_integer_casts.ves");
+            let parsed = vesper::parser::parse(source);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let checked = vesper::check::check(&parsed.module);
+            assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+            let rust = rust_cfg_text(&checked.world);
+            assert!(rust.contains("partial def «$block__generator_frame_values::next"));
+            assert!(rust.contains("_root_.«UInt64».«ofInt»"));
+            assert!(rust.contains("_root_.«Int8».«ofInt»"));
+            assert!(!rust.contains("$sync"));
+            let port = vesper_cfg_text(&checked.world, true).expect("encode generator cast CFG");
+            assert_eq!(first_difference(&rust, &port), None);
+            let rust = rust_module_text(&checked.world);
+            let port =
+                vesper_module_text(&checked.world, true).expect("encode generator cast module");
+            assert_eq!(first_difference(&rust, &port), None);
+        })
+        .expect("start generator cast extraction test")
+        .join()
+        .expect("check generator cast extraction");
+}
+
+#[test]
 fn cfg_functions_match_rust_on_test_sources() {
     let mut bad = 0;
     let mut cases = test_sources().to_vec();
