@@ -26,7 +26,7 @@ use crate::{
     ast::*,
     check::World,
     ir::{Argument, FunctionIr, Op, Program, Terminator, ValueId},
-    numeric::IntegerKind,
+    numeric::{Conversion, IntegerKind, conversion},
     seq::SeqOp,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -3555,10 +3555,19 @@ impl<'l, 'a> Emit<'l, 'a> {
                 let s = self.scalar_of(&self.vty(*v))?;
                 let d = self.dest(inst.dest);
                 match (op.as_str(), s) {
-                    (_, _)
-                        if let Some((crate::numeric::Conversion::Saturating, to)) =
-                            crate::numeric::conversion(op) =>
+                    (_, Scalar::I64 | Scalar::U64 | Scalar::U32 | Scalar::U8)
+                        if let Some((kind @ (Conversion::Widen | Conversion::Wrapping), to)) =
+                            conversion(op) =>
                     {
+                        self.scalar_of(&ty)?;
+                        // Integer operands already carry their numeric value in one
+                        // word. Only wrapping to a smaller word changes its bits.
+                        self.push(I::LocalGet(x));
+                        if kind == Conversion::Wrapping && to.mask() != u64::MAX {
+                            self.code.extend([I::I64Const(to.mask() as i64), I::I64And]);
+                        }
+                    }
+                    (_, _) if let Some((Conversion::Saturating, to)) = conversion(op) => {
                         self.scalar_of(&ty)?;
                         self.saturating_conversion(x, s, to)?;
                     }

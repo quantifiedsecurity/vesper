@@ -1226,6 +1226,51 @@ fn main() -> u64 {
 }
 
 #[test]
+fn generator_conversion_paths_run_in_both_backends() {
+    let source = r#"
+gen fn items(start: i64, base: u32) -> u64 {
+    let first: u64 = widen_u64(base);
+    let second: u64 = wrapping_u64(start);
+    let pair: (u64, u64) = (first, { yield 5; second });
+    let (first, second) = pair;
+    for value in 254u8..=255u8 {
+        if value == 254 { continue; }
+        yield widen_u64(value);
+        yield wrapping_add(first, widen_u64(wrapping_u8(second)));
+    }
+    match { yield 3; 0u64 } {
+        0 => { yield 2; }
+        _ => { yield 100; }
+    }
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for value in items(-1, 17) { total = wrapping_add(total, value); }
+    total
+}
+"#;
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let expected = evaluate(&checked.world);
+    assert_eq!(expected, "537");
+    let port = package().entry("wasm_backend_compile", true);
+    for options in configs() {
+        let rust = wasm_backend::compile(&checked.world, "main", &options).expect("Rust Wasm");
+        let vesper = compile_with(&checked.world, "main", &options, |input| port.words(input))
+            .expect("Vesper Wasm");
+        let rust_result = run_main(&rust.component, rust.stack_switching);
+        let vesper_result = run_main(&vesper.component, vesper.stack_switching);
+        assert!(
+            same_run(&rust_result, &expected),
+            "Rust Wasm: {rust_result}"
+        );
+        assert_eq!(vesper_result, rust_result, "{options:?}");
+    }
+}
+
+#[test]
 fn oversized_sequence_capacity_traps_in_both_backends() {
     let port = package().entry("wasm_backend_compile", true);
     for source in [
