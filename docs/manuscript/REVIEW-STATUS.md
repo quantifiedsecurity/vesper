@@ -12,6 +12,14 @@ The revised introduction identifies the audience, prerequisites, and reading pat
 
 ## Owner review requested for generators and streaming
 
+Submitted for owner review after `3db12332e`:
+
+- Native field projection transfers the selected field out of a temporary and releases the other owned fields. A generator can resume evaluation of an affine temporary before projecting its field. The ownership check rejects a projection that would abandon a linear obligation. Native tests check allocation counts across repeated calls.
+- Standalone Stage 2 can resume arithmetic, comparisons, short-circuit conditions and arguments to known functions when it can establish the saved operand types. Match arms can retain copy bindings from tuples, `Option` and `Result`. Range bounds are evaluated once, and an inclusive range ending at the largest integer of its type terminates without wrapping. Tests also cover loops over a fresh affine generator and freshly produced `ChunkSeq` values, and inline copy captures inferred from literals and lexical aliases.
+- A pure linear generator can transfer statically known linear records and tuples through polling and owned iteration. Tests consume nested owners and sequence fields, carry multiple sink-owned captures across suspension, and reject leaks, repeated consumption, and exits with live obligations. The private exhaustion operation closes the cursor after its last item.
+- Standalone owned iteration resolves multiple stream bounds and propagates the caller's effect row through nested adapters and generic helpers. Tests cover heterogeneous `zip`, `chain`, two effect-row specializations of the same receiver, and a pure adapter that handles its child's effect locally. An adapter that lets the effect escape must declare it.
+- Lean checks the projected countdown generator for every signed `i64` start and every finite number of polls. A positive start yields each integer down to one and then stays exhausted. A nonpositive start stays exhausted from its first poll. The certificate trusts the translation from PlaceIR to the Lean graph.
+
 Submitted for owner review after `3b54b1e88`:
 
 - A generator can resume evaluation of a temporary `Copy` record before reading its field. Chained reads preserve the declared field types and evaluate the selected receiver once. The compiler checks each field recursively and rejects affine and linear temporaries on this path.
