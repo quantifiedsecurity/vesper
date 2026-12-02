@@ -115,9 +115,6 @@ pub fn stream_receiver_vars(in a: Ast, in types: Types, method: FnR, ty: u32) ->
     let mut parameters = ChunkSeq::new[u32]();
     for i in 0..method.generic_count {
         let generic = a.generic(add(method.generic_start, i));
-        if generic.is_row {
-            return Option::None;
-        }
         parameters.push(generic.name);
     }
     let mut vars = vars_new();
@@ -133,8 +130,10 @@ pub fn stream_receiver_vars(in a: Ast, in types: Types, method: FnR, ty: u32) ->
     ) {
         return Option::None;
     }
-    for i in 0..parameters.len() {
-        if vars.get(u32_at(in parameters, i)) == NONE32 {
+    for i in 0..method.generic_count {
+        let generic = a.generic(add(method.generic_start, i));
+        let argument = vars.get(generic.name);
+        if argument == NONE32 || generic.is_row != (types.kind(argument) == TyKind::Row) {
             return Option::None;
         }
     }
@@ -173,7 +172,7 @@ pub fn stream_method(
         method.result = target.stub_result;
         method.effects = target.stub_effects;
     }
-    if method.param_count != 1 || types.row(method.effects).tail != 0 {
+    if method.param_count != 1 {
         return Option::None;
     }
     let receiver = a.param(method.param_start);
@@ -181,7 +180,7 @@ pub fn stream_method(
         return Option::None;
     }
     if method.generic_count == 0 {
-        return if receiver.ty == ty {
+        return if receiver.ty == ty && types.row(method.effects).tail == 0 {
             Option::Some(method)
         } else {
             Option::None
@@ -205,19 +204,25 @@ pub fn stream_method(
             for i in 0..method.generic_count {
                 let generic = a.generic(add(method.generic_start, i));
                 let arg = vars.get(generic.name);
-                if mode_of(inout types, in names, in world, arg, in bounds) > generic.bound {
+                if !generic.is_row
+                    && mode_of(inout types, in names, in world, arg, in bounds) > generic.bound
+                {
                     return Option::None;
                 }
             }
         }
         method.result = substitute(inout types, method.result, in vars);
         method.effects = substitute_row(inout types, method.effects, in vars);
+        if !target.bound_stub && types.row(method.effects).tail != 0 {
+            return Option::None;
+        }
         return Option::Some(method);
     }
     // The generated frame and its next method share a parameter list of
     // copy types. Arbitrary generic methods also need proof of their
     // additional trait bounds, which this implicit call does not construct.
     if member != STREAM_NEXT
+        || types.row(method.effects).tail != 0
         || !generator_cursor(in names, in world, types.name(ty))
         || types.kind(receiver.ty) != TyKind::Named
         || types.name(receiver.ty) != types.name(ty)
@@ -395,6 +400,9 @@ pub fn stream_effects_available(
     handlers: u32
 ) -> bool {
     let row = types.row(effects);
+    if row.tail != 0 && row.tail != types.row(ambient).tail {
+        return false;
+    }
     for i in 0..w(row.n) {
         let req = types.effect_at(add(w(row.a), i));
         if !stream_effect_in_row(in types, req, handlers)
@@ -500,8 +508,12 @@ pub fn owned_stream_targets(
     let owned_binding = iter.kind == X_NAME;
     let temporary = iter.kind == X_CALL || iter.kind == X_STRUCT;
     let cursor_mode = mode_of(inout types, in names, in world, stream.cursor, in bounds);
+    let linear_item = mode_of(inout types, in names, in world, stream.item, in bounds)
+        == TyMode::Linear;
+    let generated_linear = cursor_mode == TyMode::Linear
+        && linear_generator_cursor(in names, in world, types.name(stream.cursor));
     if (mode != TyMode::Copy && !temporary && !owned_binding)
-        || mode_of(inout types, in names, in world, stream.item, in bounds) == TyMode::Linear
+        || (linear_item && !generated_linear)
     {
         return Option::None;
     }
@@ -509,10 +521,7 @@ pub fn owned_stream_targets(
         // Only compiler-generated linear frames have an unspellable
         // exhaustion operation with verified semantics. An arbitrary
         // user's sink method is not evidence that polling reached EOF.
-        if stream.convert != NONE32
-            || stream.next_effects != types.empty_row
-            || !linear_generator_cursor(in names, in world, types.name(stream.cursor))
-        {
+        if stream.convert != NONE32 || stream.next_effects != types.empty_row || !generated_linear {
             return Option::None;
         }
         let exhaust = match stream_method(

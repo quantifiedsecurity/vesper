@@ -51,6 +51,7 @@ const NONE64: u64 = 18446744073709551615;
 const LOW32: u64 = 4294967295;
 // Width of each symbol in a stream evidence cycle key.
 const SYMBOL_WORD_BITS: u32 = 32;
+const ROW_TYPE_KEY: Str = "6-0-";
 // The byte `Mono::instance` joins instance key segments with.
 const KEY_JOIN: u8 = 46;
 // `$`, which joins the parts of generated names.
@@ -247,12 +248,16 @@ pub fn bound_method(
     in tr: TraitInfo,
     owner: u32,
     param: u32,
+    trait_name: u32,
     method: u32
 ) -> Option[(u32, BoundRow)] {
     for i in 0..tr.bounds.len() {
         match tr.bounds.try_get(i) {
             Option::Some(b) => {
-                if b.owner == owner && b.param == param {
+                if b.owner == owner
+                    && b.param == param
+                    && (trait_name == NONE32 || b.trait_name == trait_name)
+                {
                     let s = stub_of(in tr, b.trait_name, method);
                     if s != NONE32 {
                         return Option::Some((s, b));
@@ -263,13 +268,6 @@ pub fn bound_method(
         }
     }
     Option::None
-}
-
-pub fn bound_stub(in tr: TraitInfo, owner: u32, param: u32, method: u32) -> u32 {
-    match bound_method(in tr, owner, param, method) {
-        Option::Some((stub, _)) => stub,
-        Option::None => NONE32,
-    }
 }
 
 // Instantiate the trait's parameters in the bound stub; its synthetic
@@ -310,12 +308,17 @@ pub fn bound_stream_signature(
             Option::None => return stream_target(NONE32),
         };
         let argument = types.arg(application, i);
-        if parameter.row
-            || types.kind(argument) == TyKind::Row
-            || types.kind(argument) == TyKind::Infer
-            || mode_of(inout types, in names, in world, argument, in bounds) > parameter.bound
-        {
-            return stream_target(NONE32);
+        if parameter.row {
+            if types.kind(argument) != TyKind::Row {
+                return stream_target(NONE32);
+            }
+        } else {
+            if types.kind(argument) == TyKind::Row
+                || types.kind(argument) == TyKind::Infer
+                || mode_of(inout types, in names, in world, argument, in bounds) > parameter.bound
+            {
+                return stream_target(NONE32);
+            }
         }
         vars.set(parameter.name, argument);
     }
@@ -696,6 +699,30 @@ pub fn key_segment(in types: Types, in names: Names, ty: u32, inout r#out: Chunk
                 r#out.extend(in "-1-".as_bytes());
             }
             key_segment(in types, in names, types.arg(ty, i), inout r#out);
+        }
+        r#out.extend(in "-2".as_bytes());
+        return;
+    }
+    if k == TyKind::Row {
+        let row = types.row(types.node(ty).r2);
+        r#out.extend(in ROW_TYPE_KEY.as_bytes());
+        if row.tail != 0 {
+            names.write(wrapping_sub(row.tail, 1), inout r#out);
+        }
+        for i in 0..w(row.n) {
+            let effect = types.effect_at(wrapping_add(w(row.a), i));
+            r#out.extend(in "-1-".as_bytes());
+            if effect.label != 0 {
+                names.write(effect.label, inout r#out);
+            }
+            r#out.extend(in "-0-".as_bytes());
+            names.write(effect.name, inout r#out);
+            for j in 0..w(effect.n) {
+                r#out.extend(in "-1-".as_bytes());
+                let arg = u32_at(in types.items, wrapping_add(w(effect.a), j));
+                key_segment(in types, in names, arg, inout r#out);
+            }
+            r#out.extend(in "-2".as_bytes());
         }
         r#out.extend(in "-2".as_bytes());
         return;
@@ -1783,9 +1810,15 @@ fn matching_stream_method(
     Option::Some(actual)
 }
 
-// Verify the single extra Pact used by an adapter before recording its
-// specialization. Keep the selected, verified poll symbol in its evidence
-// so forwarding the bound cannot select a different nested model.
+struct StreamSearch {
+    active: ChunkSeq[u64],
+    // Branching prerequisites can revisit the same specialization. Bound
+    // proof work independently of the number of instances it allocates.
+    remaining: u64,
+}
+
+// Verify each required poll Pact in declaration order before recording
+// the adapter specialization.
 fn stream_callee_evidence(
     inout p: Planner,
     in a: IrAst,
@@ -1797,37 +1830,61 @@ fn stream_callee_evidence(
     callee: u32,
     in vars: Vars,
     span: u64,
-    inout active: ChunkSeq[u64]
+    inout search: StreamSearch
 ) -> Option[ChunkSeq[Evidence]] {
-    let mut requirement: Option[BoundRow] = Option::None;
+    let evidence = callee_evidence(in p, in tr, inout types, ctx, callee, in vars, span);
+    let mut selected = ChunkSeq::with_capacity[Evidence](evidence.len());
     for i in 0..tr.bounds.len() {
         if let Option::Some(bound) = tr.bounds.try_get(i) {
             if bound.owner == callee {
-                if requirement.is_some() {
+                let carried = evidence_at(in evidence, selected.len());
+                let verified = stream_poll_evidence(
+                    inout p,
+                    in a,
+                    in tr,
+                    inout names,
+                    inout types,
+                    in world,
+                    ctx,
+                    bound,
+                    in vars,
+                    carried,
+                    span,
+                    inout search
+                );
+                if verified.poll == NONE32 {
                     return Option::None;
                 }
-                requirement = Option::Some(bound);
+                selected.push(verified);
             }
         }
     }
-    let bound = match requirement {
-        Option::Some(bound) => bound,
-        Option::None => return Option::Some(ChunkSeq::new[Evidence]()),
-    };
+    Option::Some(selected)
+}
+
+fn stream_poll_evidence(
+    inout p: Planner,
+    in a: IrAst,
+    in tr: TraitInfo,
+    inout names: Names,
+    inout types: Types,
+    in world: World,
+    ctx: u32,
+    bound: BoundRow,
+    in vars: Vars,
+    carried: Evidence,
+    span: u64,
+    inout search: StreamSearch
+) -> Evidence {
     let decl = trait_at(in tr, trait_index(in tr, bound.trait_name));
     let method = names.lookup(in STREAM_NEXT.as_bytes());
     let stub = stub_of(in tr, bound.trait_name, method);
     if decl.mn != 1 || stub == NONE32 {
-        return Option::None;
+        return no_evidence();
     }
-    let evidence = callee_evidence(in p, in tr, inout types, ctx, callee, in vars, span);
-    let carried = match evidence.try_get(0) {
-        Option::Some(carried) => carried,
-        Option::None => return Option::None,
-    };
     let target = conf_fn(in tr, carried.conf, method);
     if target == NONE32 {
-        return Option::None;
+        return no_evidence();
     }
     let receiver = vars.get(bound.param);
     let application = if bound.trait_type == NONE32 {
@@ -1851,7 +1908,7 @@ fn stream_callee_evidence(
         || receiver == NONE32
         || mode_of(inout types, in names, in world, receiver, in bounds) == TyMode::Linear
     {
-        return Option::None;
+        return no_evidence();
     }
     let actual = match matching_stream_method(
         in a,
@@ -1866,17 +1923,16 @@ fn stream_callee_evidence(
         in bounds
     ) {
         Option::Some(method) => method,
-        Option::None => return Option::None,
+        Option::None => return no_evidence(),
     };
     let item = stream_item(in names, in types, actual.result);
-    if actual.effects != types.empty_row
-        || item == NONE32
+    if item == NONE32
         || mode_of(inout types, in names, in world, item, in bounds) == TyMode::Linear
     {
-        return Option::None;
+        return no_evidence();
     }
     if carried.poll != NONE32 {
-        return Option::Some(evidence);
+        return carried;
     }
     let poll = stream_instance(
         inout p,
@@ -1889,14 +1945,10 @@ fn stream_callee_evidence(
         target,
         receiver,
         evidence_scope(carried, span),
-        inout active
+        inout search
     );
-    if poll == NONE32 {
-        return Option::None;
-    }
-    let mut selected = ChunkSeq::new[Evidence]();
-    selected.push(Evidence { conf: carried.conf, poll, scope: NONE64 });
-    Option::Some(selected)
+    // Forward the exact verified poll rather than revisiting a nested model.
+    Evidence { conf: carried.conf, poll, scope: NONE64 }
 }
 
 fn stream_instance(
@@ -1910,8 +1962,12 @@ fn stream_instance(
     target: u32,
     receiver: u32,
     span: u64,
-    inout active: ChunkSeq[u64]
+    inout search: StreamSearch
 ) -> u32 {
+    if search.remaining == 0 {
+        return NONE32;
+    }
+    search.remaining = wrapping_sub(search.remaining, 1);
     let method = match fn_of(in a, target) {
         Option::Some(method) => method,
         Option::None => return NONE32,
@@ -1919,12 +1975,12 @@ fn stream_instance(
     if method.generic_count == 0 {
         return target;
     }
-    if wrapping_add(p.depth, active.len()) >= MAX_MONO_DEPTH {
+    if wrapping_add(p.depth, search.active.len()) >= MAX_MONO_DEPTH {
         return NONE32;
     }
     let key = wrapping_shl_u64(w(target), SYMBOL_WORD_BITS) | w(receiver);
-    for i in 0..active.len() {
-        if active.try_get(i) == Option::Some(key) {
+    for i in 0..search.active.len() {
+        if search.active.try_get(i) == Option::Some(key) {
             return NONE32;
         }
     }
@@ -1932,7 +1988,7 @@ fn stream_instance(
         Option::Some(vars) => vars,
         Option::None => return NONE32,
     };
-    active.push(key);
+    search.active.push(key);
     let proof = stream_callee_evidence(
         inout p,
         in a,
@@ -1944,9 +2000,9 @@ fn stream_instance(
         target,
         in vars,
         span,
-        inout active
+        inout search
     );
-    let _ = active.pop();
+    let _ = search.active.pop();
     match proof {
         Option::Some(evidence) =>
             instance(inout p, in a, in tr, inout names, in types, target, in vars, in evidence),
@@ -1991,7 +2047,10 @@ fn visit_stream_pact(
     } else if mentions_generic(in a, in types, in caller, receiver) {
         NONE32
     } else {
-        let mut active = ChunkSeq::new[u64]();
+        let mut search = StreamSearch {
+            active: ChunkSeq::new[u64](),
+            remaining: MAX_MONO_INSTANCES
+        };
         stream_instance(
             inout p,
             in a,
@@ -2003,7 +2062,7 @@ fn visit_stream_pact(
             target,
             receiver,
             evidence_scope(carried, call.s0),
-            inout active
+            inout search
         )
     };
     push_rename(
@@ -2023,27 +2082,17 @@ fn carried_stream_evidence(
     in tr: TraitInfo,
     inout types: Types,
     ctx: u32,
-    caller: u32,
     call: TraitCall,
     receiver: u32,
     in vars: Vars
 ) -> Evidence {
     let param = types.name(call.recv);
-    let bound = match bound_method(in tr, caller, param, call.method) {
-        Option::Some((stub, bound)) => {
-            if stub != call.target {
-                return no_evidence();
-            }
-            bound
-        },
-        Option::None => return no_evidence(),
-    };
-    let application = if bound.trait_type == NONE32 {
+    let application = if call.stream_bound == NONE32 {
         NONE32
     } else {
-        substitute(inout types, bound.trait_type, in vars)
+        substitute(inout types, call.stream_bound, in vars)
     };
-    instance_evidence(in p, in tr, inout types, ctx, bound.trait_name, application, param, receiver)
+    instance_evidence(in p, in tr, inout types, ctx, call.trait_name, application, param, receiver)
 }
 
 // Visits the calls of function `fsym` in instance context `ctx` under
@@ -2103,7 +2152,6 @@ fn visit(
                     in tr,
                     inout types,
                     ctx,
-                    f.name,
                     c,
                     recv,
                     in vars

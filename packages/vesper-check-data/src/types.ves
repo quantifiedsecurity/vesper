@@ -36,7 +36,7 @@ pub const MAX_MONO_DEPTH: u64 = 64;
 pub const MAX_MONO_TYPE_SIZE: u64 = 256;
 
 // Spend at most the caller's budget, even for a type DAG that represents
-// an exponentially large tree of nested tuples.
+// an exponentially large tree of tuple, function and effect arguments.
 pub fn fits_type_budget(in types: Types, ty: u32, inout remaining: u64) -> bool {
     if remaining == 0 {
         return false;
@@ -48,7 +48,26 @@ pub fn fits_type_budget(in types: Types, ty: u32, inout remaining: u64) -> bool 
         }
     }
     let node = types.node(ty);
-    node.kind != TyKind::Fn || fits_type_budget(in types, node.r, inout remaining)
+    if node.kind == TyKind::Fn && !fits_type_budget(in types, node.r, inout remaining) {
+        return false;
+    }
+    if node.kind == TyKind::Fn || node.kind == TyKind::Row {
+        let row = types.row(node.r2);
+        for i in 0..w(row.n) {
+            if remaining == 0 {
+                return false;
+            }
+            remaining = wrapping_sub(remaining, 1);
+            let effect = types.effect_at(add(w(row.a), i));
+            for j in 0..w(effect.n) {
+                let arg = u32_at(in types.items, add(w(effect.a), j));
+                if !fits_type_budget(in types, arg, inout remaining) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 // A type node's kind. Every checker, lowering and backend package that
@@ -998,8 +1017,8 @@ fn debug_list(in types: Types, in names: Names, ty: u32, inout r#out: ChunkSeq[u
 // ----- substitute and default_type --------------------------------------------
 
 // A substitution `vars`: generic name symbols and their types, in pairs.
-// Match a nominal or tuple type pattern against an exact type. Repeated
-// parameters must bind to the same type.
+// Match a nominal, tuple or bare effect row pattern against an exact type.
+// Repeated parameters must bind to the same type.
 pub fn bind_type_parameters(
     in types: Types,
     pattern: u32,
@@ -1010,15 +1029,26 @@ pub fn bind_type_parameters(
     inout vars: Vars
 ) -> bool {
     let kind = types.kind(pattern);
-    if kind == TyKind::Named && types.arity(pattern) == 0 {
-        let name = types.name(pattern);
+    let parameter = if kind == TyKind::Named && types.arity(pattern) == 0 {
+        types.name(pattern)
+    } else if kind == TyKind::Row && types.kind(actual) == TyKind::Row {
+        let row = types.row(types.node(pattern).r2);
+        if row.n == 0 && row.tail != 0 {
+            wrapping_sub(row.tail, 1)
+        } else {
+            NONE32
+        }
+    } else {
+        NONE32
+    };
+    if parameter != NONE32 {
         for i in 0..count {
-            if parameters.try_get(add(first, i)) == Option::Some(name) {
-                let bound = vars.get(name);
+            if parameters.try_get(add(first, i)) == Option::Some(parameter) {
+                let bound = vars.get(parameter);
                 if bound != NONE32 {
                     return bound == actual;
                 }
-                vars.set(name, actual);
+                vars.set(parameter, actual);
                 return true;
             }
         }
@@ -1127,6 +1157,10 @@ pub fn substitute(inout types: Types, ty: u32, in vars: Vars) -> u32 {
         let result = substitute(inout types, node.r, in vars);
         let row = substitute_row(inout types, node.r2, in vars);
         return types.mk_with(TyKind::Fn, node.mode, 0, in args, in passes, result, row, 0);
+    }
+    if node.kind == TyKind::Row {
+        let row = substitute_row(inout types, node.r2, in vars);
+        return types.row_type(row);
     }
     ty
 }

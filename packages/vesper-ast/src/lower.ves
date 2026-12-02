@@ -121,7 +121,8 @@ copy struct ConditionalBinding {
 pub copy struct ValueBinding {
     name: u32,
     ty: u32,
-    mutable: bool
+    mutable: bool,
+    initializer: u32
 }
 
 pub copy struct GeneratorChild {
@@ -415,10 +416,10 @@ fn bound(in l: L, sym: u32) -> bool {
 }
 
 fn val_insert(inout l: L, sym: u32) {
-    val_declare(inout l, sym, none(), false);
+    val_declare(inout l, sym, none(), false, none());
 }
 
-fn val_declare(inout l: L, sym: u32, ty: u32, mutable: bool) {
+fn val_declare(inout l: L, sym: u32, ty: u32, mutable: bool, initializer: u32) {
     if sym == none() {
         return;
     }
@@ -428,7 +429,7 @@ fn val_declare(inout l: L, sym: u32, ty: u32, mutable: bool) {
     }
     let c = u32_at(in l.vals, i);
     l.vals.try_set(i, wrapping_add(c, 1));
-    l.vals_trail.push(ValueBinding { name: sym, ty, mutable });
+    l.vals_trail.push(ValueBinding { name: sym, ty, mutable, initializer });
 }
 
 fn vals_mark(in l: L) -> u64 {
@@ -455,6 +456,96 @@ pub fn begin_inline_captures(inout l: L) {
     l.capture_scope = Option::Some(vals_mark(in l));
 }
 
+fn value_binding_before(in l: L, sym: u32, before: u64) -> Option[(u64, ValueBinding)] {
+    let mut i = before;
+    while i != 0 {
+        i = i -% 1;
+        if let Option::Some(binding) = l.vals_trail.try_get(i) {
+            if binding.name == sym {
+                return Option::Some((i, binding));
+            }
+        }
+    }
+    Option::None
+}
+
+const LIT_FLOAT: u8 = 2;
+
+pub fn capture_literal_type(inout l: L, id: u32, node: ExprNode) -> u32 {
+    let name = if node.kind == EX_LITERAL {
+        let literal = lit_at(in l.ast, node.a);
+        if literal.kind == LIT_BOOL {
+            "bool"
+        } else if literal.kind == LIT_FLOAT {
+            "f64"
+        } else if literal.kind == LIT_INT {
+            let signed = match integer_fold_bounds(in "i64") {
+                Option::Some(bounds) => bounds,
+                Option::None => return none(),
+            };
+            let min_magnitude = wrapping_add(signed.maximum, 1);
+            if literal.hi != 0 || (literal.neg && literal.bits > min_magnitude) {
+                "i128"
+            } else if !literal.neg && literal.bits > signed.maximum {
+                "u64"
+            } else {
+                "i64"
+            }
+        } else {
+            return none();
+        }
+    } else if node.kind == EX_UNARY {
+        if let Option::Some(suffix) = fold_integer_suffix_kind(in l.ast, id) {
+            return named(inout l, suffix, 0);
+        }
+        let operand = ex(in l, node.b);
+        let operator = symbol_from_id(node.a);
+        if operand.kind != EX_LITERAL
+            || operand.start != operand.end
+            || lit_at(in l.ast, operand.a).kind != LIT_FLOAT
+        {
+            return none();
+        }
+        if l.ast.names.symbol_eq(operator, in "nearest_f32") {
+            "f32"
+        } else if l.ast.names.symbol_eq(operator, in "nearest_f64") {
+            "f64"
+        } else {
+            return none();
+        }
+    } else {
+        return none();
+    };
+    let symbol = l.ast.names.intern(in name).id();
+    named(inout l, symbol, 0)
+}
+
+// Follow initializer names in their declaration scopes. An alias keeps its
+// type when a later binding shadows the name used by its initializer.
+fn inline_capture_type(inout l: L, index: u64, binding: ValueBinding) -> u32 {
+    let mut before = index;
+    let mut current = binding;
+    loop {
+        if current.ty == none() || type_at(in l.ast, current.ty).kind != INFERRED_TYPE {
+            return current.ty;
+        }
+        if current.initializer == none() {
+            return none();
+        }
+        let node = ex(in l, current.initializer);
+        if node.kind != EX_NAME {
+            return capture_literal_type(inout l, current.initializer, node);
+        }
+        match value_binding_before(in l, node.a, before) {
+            Option::Some((prior, source)) => {
+                before = prior;
+                current = source;
+            },
+            Option::None => return none(),
+        };
+    }
+}
+
 fn note_inline_reference(inout l: L, sym: u32) {
     let scope = match l.capture_scope {
         Option::Some(scope) => scope,
@@ -463,26 +554,22 @@ fn note_inline_reference(inout l: L, sym: u32) {
     if !bound(in l, sym) {
         return;
     }
-    let mut i = vals_mark(in l);
-    while i != 0 {
-        i = i -% 1;
-        let binding = l.vals_trail.try_get(i);
-        if let Option::Some(binding) = binding {
-            if binding.name == sym {
-                if i < scope {
-                    for j in 0..l.captures.len() {
-                        if let Option::Some(other) = l.captures.try_get(j) {
-                            if other.name == sym {
-                                return;
-                            }
-                        }
-                    }
-                    l.captures.push(binding);
-                }
+    let (i, binding) = match value_binding_before(in l, sym, vals_mark(in l)) {
+        Option::Some(found) => found,
+        Option::None => return,
+    };
+    if i >= scope {
+        return;
+    }
+    for j in 0..l.captures.len() {
+        if let Option::Some(other) = l.captures.try_get(j) {
+            if other.name == sym {
                 return;
             }
         }
     }
+    let ty = inline_capture_type(inout l, i, binding);
+    l.captures.push(ValueBinding { ty, ..binding });
 }
 
 // `pattern_bindings`.
@@ -1773,7 +1860,7 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
             } else {
                 p.ty
             };
-            val_declare(inout l, p.name, ty, false);
+            val_declare(inout l, p.name, ty, false, none());
         }
     }
     expect(inout l, k_r_paren());
@@ -3948,7 +4035,7 @@ pub fn block(inout l: L) -> u32 {
             expect(inout l, k_semi());
             let binder = pat_at(in l.ast, pat);
             if binder.kind == PAT_BIND {
-                val_declare(inout l, binder.a, t, mutable);
+                val_declare(inout l, binder.a, t, mutable, value);
             } else {
                 bind_pattern(inout l, pat);
             }

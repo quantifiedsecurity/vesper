@@ -2,7 +2,7 @@ use self::{
     Ast, AdtNode, FieldNode, GenericNode, VariantNode, list_len, list_at, type_at, TYPE_NAMED,
     TYPE_TUPLE
 };
-use self::generators::{NO_AST_MODE};
+use self::generators::{AFFINE_AST_MODE, LINEAR_AST_MODE, NO_AST_MODE};
 use self::lower::{integer_fold_bounds};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
@@ -55,6 +55,90 @@ pub fn generator_copy_generics(in ast: Ast, generics: u32) -> bool {
 
 pub fn generator_copy_capture(in ast: Ast, generics: u32, id: u32) -> bool {
     copy_capture_type(in ast, generics, id, true)
+}
+
+pub fn generator_linear_item(in ast: Ast, id: u32) -> bool {
+    let mut enclosing = ChunkSeq::new[u32]();
+    item_component_mode(in ast, id, inout enclosing) == Option::Some(LINEAR_AST_MODE)
+}
+
+fn item_component_mode(in ast: Ast, id: u32, inout enclosing: ChunkSeq[u32]) -> Option[u8] {
+    if generator_copy_capture(in ast, 0, id) {
+        return Option::Some(COPY_AST_MODE);
+    }
+    if generator_sequence_type(in ast, id) {
+        return if generator_owned_capture(in ast, 0, id) {
+            Option::Some(AFFINE_AST_MODE)
+        } else {
+            Option::None
+        };
+    }
+    let ty = type_at(in ast, id);
+    if ty.kind == TYPE_TUPLE {
+        let mut mode = COPY_AST_MODE;
+        for i in 0..list_len(in ast, ty.a) {
+            let part = list_at(in ast, ty.a, i);
+            match item_component_mode(in ast, part, inout enclosing) {
+                Option::Some(m) => {
+                    if m > mode {
+                        mode = m;
+                    }
+                },
+                Option::None => return Option::None,
+            }
+        }
+        return Option::Some(mode);
+    }
+    if ty.kind != TYPE_NAMED || ty.b != 0 {
+        return Option::None;
+    }
+    for i in 0..enclosing.len() {
+        if enclosing.try_get(i) == Option::Some(ty.a) {
+            return Option::None;
+        }
+    }
+    for i in 0..ast.adts.len() {
+        if let Option::Some(adt) = ast.adts.get(idx_from_raw[AdtNode](wrapping_u32(i))) {
+            if adt.name == ty.a && adt.generics == 0 && !adt.tiled {
+                enclosing.push(ty.a);
+                let mode = item_record_mode(in ast, adt, inout enclosing);
+                let _ = enclosing.pop();
+                return mode;
+            }
+        }
+    }
+    Option::None
+}
+
+fn item_record_mode(in ast: Ast, adt: AdtNode, inout enclosing: ChunkSeq[u32]) -> Option[u8] {
+    let mut mode = adt.mode;
+    for i in 0..list_len(in ast, adt.variants) {
+        let variant = match ast.variants
+            .get(idx_from_raw[VariantNode](list_at(in ast, adt.variants, i)))
+        {
+            Option::Some(variant) => variant,
+            Option::None => return Option::None,
+        };
+        for j in 0..list_len(in ast, variant.fields) {
+            let field = match ast.fields
+                .get(idx_from_raw[FieldNode](list_at(in ast, variant.fields, j)))
+            {
+                Option::Some(field) => field,
+                Option::None => return Option::None,
+            };
+            let field_mode = match item_component_mode(in ast, field.ty, inout enclosing) {
+                Option::Some(field_mode) => field_mode,
+                Option::None => return Option::None,
+            };
+            if field.modality != NO_AST_MODE && field.modality != field_mode {
+                return Option::None;
+            }
+            if field_mode > mode {
+                mode = field_mode;
+            }
+        }
+    }
+    Option::Some(mode)
 }
 
 // An owned `ChunkSeq[E]` of copy elements: the one affine capture a frame can

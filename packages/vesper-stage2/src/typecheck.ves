@@ -64,7 +64,7 @@ use self::vector_types::{ARRAY_SET_ARGS, array_element, check_array_set, check_v
 use self::tables::{int_fits, int_kind};
 use self::traits::{
     BoxCo, GenCall, TraitCall, TraitCallSite, TraitCalls, TraitInfo, boxed_trait, bound_method,
-    bound_stream_signature, bound_stub, conf_fn, fn_of as find_fn, is_object, mentions_generic,
+    bound_stream_signature, conf_fn, fn_of as find_fn, is_object, mentions_generic, needs_instance,
     select_conf, split_last_colon, stub_of, stub_trait, trait_calls_new, trait_index, trait_info_new
 };
 use self::sugar_policy::{
@@ -1935,6 +1935,32 @@ fn check_stream_row(inout tc: Tc, e: Ex, effects: u32) {
     }
 }
 
+// Poll adapters can have effectful dependencies. Validate their calls
+// against the adapter's row and local handlers before specializing them.
+fn has_stream_call_bound(in tc: Tc) -> bool {
+    if !tc.tr.active || !needs_instance(in tc.tr, tc.cur_fn) {
+        return false;
+    }
+    let next = tc.names.lookup(in STREAM_NEXT.as_bytes());
+    if next == NONE32 {
+        return false;
+    }
+    for i in 0..tc.tr.bounds.len() {
+        if let Option::Some(bound) = tc.tr.bounds.try_get(i) {
+            if bound.owner == tc.cur_fn && stub_of(in tc.tr, bound.trait_name, next) != NONE32 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn require_stream_call_effects(inout tc: Tc, at: Ex, effects: u32) {
+    if !stream_effects_available(in tc.types, effects, tc.sugar_ambient_row, tc.sugar_handler_row) {
+        note_callable_fault(inout tc, at);
+    }
+}
+
 fn stream_pact(inout tc: Tc, in a: Ast, receiver: u32, in member: Str, start: u64) -> StreamTarget {
     let method = tc.names.lookup(in member.as_bytes());
     if method == NONE32 {
@@ -1945,6 +1971,7 @@ fn stream_pact(inout tc: Tc, in a: Ast, receiver: u32, in member: Str, start: u6
             in tc.tr,
             tc.cur_fn,
             tc.types.name(receiver),
+            NONE32,
             method
         ) {
             Option::Some(found) => found,
@@ -2986,8 +3013,12 @@ fn check_fn_call(
     );
     let check_projections = a.projs.len() != 0;
     let mut arg_types = ChunkSeq::new[u32]();
+    let check_stream_effects = f.effects != tc.types.empty_row && has_stream_call_bound(in tc);
     if f.generic_count == 0 {
         check_sugar_call_row(inout tc, e, f.effects);
+        if check_stream_effects {
+            require_stream_call_effects(inout tc, e, f.effects);
+        }
         let p_off: u64 = if receiver_ty != NONE32 { 1 } else { 0 };
         for ai in 0..e.n {
             let av = call_arg_expr(in a, e, ai);
@@ -3130,9 +3161,16 @@ fn check_fn_call(
             }
         }
     }
-    if tc.sugar.policies.regions.len() != 0 || has_codegen_policy_at(in tc.sugar, e.s0) {
+    let check_sugar_effects = tc.sugar.policies.regions.len() != 0
+        || has_codegen_policy_at(in tc.sugar, e.s0);
+    if check_stream_effects || check_sugar_effects {
         let call_row = substitute_row(inout tc.types, f.effects, in vars);
-        check_sugar_call_row(inout tc, e, call_row);
+        if check_sugar_effects {
+            check_sugar_call_row(inout tc, e, call_row);
+        }
+        if check_stream_effects {
+            require_stream_call_effects(inout tc, e, call_row);
+        }
     }
     let substituted = substitute(inout tc.types, f.result, in vars);
     let rty = region_annotation(inout tc, substituted);
@@ -7243,6 +7281,7 @@ fn trait_call(
     let mut boxed = false;
     let mut target = NONE32;
     let mut tname = trait_name;
+    let mut application = NONE32;
     let object_trait = boxed_trait(inout tc.names, in tc.types, recv);
     if object_trait != NONE32 && trait_index(in tc.tr, object_trait) != NONE64 {
         // A call on a boxed trait object (§7.3): typed by the trait's stub,
@@ -7254,10 +7293,17 @@ fn trait_call(
         boxed = true;
         tname = object_trait;
     } else if is_own_generic(in tc, in a, recv) {
-        target = bound_stub(in tc.tr, tc.cur_fn, tc.types.name(recv), method);
-        stub = true;
-        if target != NONE32 && tname == NONE32 {
-            tname = stub_trait(in tc.tr, target);
+        if let Option::Some((bound_target, bound)) = bound_method(
+            in tc.tr,
+            tc.cur_fn,
+            tc.types.name(recv),
+            trait_name,
+            method
+        ) {
+            target = bound_target;
+            tname = bound.trait_name;
+            application = bound.trait_type;
+            stub = true;
         }
     } else {
         // A `use model` in scope at the call selects its model (§7.2).
@@ -7267,10 +7313,28 @@ fn trait_call(
     if target == NONE32 {
         return Option::None;
     }
-    let f = match find_fn(in a, target) {
+    let mut f = match find_fn(in a, target) {
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
+    if stub && tc.names.spells(method, in STREAM_NEXT.as_bytes()) {
+        let bounds = stream_mode_bounds(in tc, in a);
+        let poll = bound_stream_signature(
+            in a,
+            in tc.tr,
+            in tc.names,
+            inout tc.types,
+            in tc.world,
+            in bounds,
+            tname,
+            application,
+            target
+        );
+        if poll.stub_result != NONE32 {
+            f.result = poll.stub_result;
+            f.effects = poll.stub_effects;
+        }
+    }
     tc.trait_calls.calls.push(TraitCall {
         s0: e.s0,
         s1: e.s1,
@@ -7281,7 +7345,7 @@ fn trait_call(
         stub: stub,
         boxed: boxed,
         trait_name: tname,
-        stream_bound: NONE32,
+        stream_bound: application,
         method: method
     });
     Option::Some(check_fn_call(inout tc, in a, f, recv, e, ce, expected))

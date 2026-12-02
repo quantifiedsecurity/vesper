@@ -1,6 +1,7 @@
 // Linear ownership in Stage 2 (#2701): every owned binding of a linear type
 // that names a Cranelift handle, a region handle, or a generated linear
-// frame, or lives in a function with Option propagation, is
+// frame or yielded linear item (including through an aggregate), or lives in
+// a function with Option propagation, is
 // consumed exactly once on every returning path, as src/check.rs requires:
 //
 // - E0302: an owned linear binding is still live where its scope ends, at
@@ -21,12 +22,15 @@
 
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::names::{GENERATOR_STATE_FIELD, Names};
-use @vesper/check-data::types::{TyKind, TyMode, TyPass, Types};
+use @vesper/check-data::types::{TyKind, TyMode, TyPass, Types, substitute};
 use @vesper/check-data::util::{add, copy_seq, inc, n32, push_decimal, u32_at, w};
 use @vesper/check-data::world::{Bounds, World, bounds_new, constructor, mode_of};
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/place-ir-lower::ast::{Ast, Cl, Ex, FnR, Hd};
-use @vesper/place-ir-lower::ops::{linear_generator_cursor, owned_stream, resolve_seq_call};
+use @vesper/place-ir-lower::ops::{
+    STREAM_NEXT, linear_generator_cursor, owned_stream, resolve_seq_call, stream_item,
+    stream_method, stream_target
+};
 use @vesper/place-ir-lower::lower::{
     FreeNames, closure_free_names, expression_free_names, free_names_new
 };
@@ -34,6 +38,7 @@ use @vesper/check-regions-seqs::regions::{box_label, watermark_label};
 use self::facts::{children};
 use self::region_flow::{builtin_region};
 use self::region_signatures::{has_region};
+use self::traits::{split_last_colon};
 use self::vcl_decls::{vcl_decl, vcl_decl_count};
 
 const NONE32: u32 = 4294967295;
@@ -123,7 +128,7 @@ copy struct Lb {
     // and of a supported non-copy type.
     tracked: bool,
     stream: bool,
-    linear_frame: bool,
+    strict_linear: bool,
     required: bool,
     region: bool,
     ty: u32,
@@ -186,6 +191,7 @@ copy struct CatchFrame {
 
 copy struct StreamSite {
     id: u64,
+    item: u32,
     move_source: bool,
     may_abort: bool,
     must_exhaust: bool,
@@ -195,6 +201,7 @@ copy struct StreamSite {
 struct StreamMoves {
     types: ChunkSeq[u32],
     linear_frames: ChunkSeq[u32],
+    linear_items: ChunkSeq[u32],
     sites: ChunkSeq[StreamSite]
 }
 
@@ -212,6 +219,7 @@ struct Lc {
     handles: ChunkSeq[u32],
     stream_types: ChunkSeq[u32],
     linear_frames: ChunkSeq[u32],
+    linear_items: ChunkSeq[u32],
     stream_sites: ChunkSeq[StreamSite],
     handler_floor: u64,
     pure: bool,
@@ -242,6 +250,63 @@ fn is_linear(inout c: Ctx, in lc: Lc, ty: u32) -> bool {
         && (lc.track_option_exits
             || (lc.handles.len() > 0 && mentions_handle(in c.types, in lc.handles, ty, 0)))
         && mode_of(inout c.types, in c.names, in c.world, ty, in lc.bounds) == TyMode::Linear
+}
+
+fn strict_linear_item(inout c: Ctx, in lc: Lc, ty: u32) -> bool {
+    if lc.linear_items.len() == 0 || ty == NONE32 || ty == lc.never_ty {
+        return false;
+    }
+    let mut seen = ChunkSeq::new[u32]();
+    contains_linear_item(in c, in lc.linear_items, ty, inout seen, 0)
+        && mode_of(inout c.types, in c.names, in c.world, ty, in lc.bounds) == TyMode::Linear
+}
+
+fn strict_linear_resource(inout c: Ctx, in lc: Lc, ty: u32) -> bool {
+    generator_resource(in c, in lc, ty) || strict_linear_item(inout c, in lc, ty)
+}
+
+fn contains_linear_item(
+    in c: Ctx,
+    in items: ChunkSeq[u32],
+    ty: u32,
+    inout seen: ChunkSeq[u32],
+    depth: u64
+) -> bool {
+    if depth > MAX_TYPE_DEPTH {
+        return true;
+    }
+    let kind = c.types.kind(ty);
+    if kind != TyKind::Named && kind != TyKind::Tuple {
+        return false;
+    }
+    for i in 0..c.types.arity(ty) {
+        if contains_linear_item(in c, in items, c.types.arg(ty, i), inout seen, inc(depth)) {
+            return true;
+        }
+    }
+    if kind != TyKind::Named {
+        return false;
+    }
+    let name = c.types.name(ty);
+    if has_name(in items, name) {
+        return true;
+    }
+    let index = c.world.lookup(name);
+    if index == NONE32 || has_name(in seen, name) {
+        return false;
+    }
+    seen.push(name);
+    let adt = c.world.adt(index);
+    for i in 0..w(adt.vn) {
+        let variant = c.world.variant(add(w(adt.va), i));
+        for j in 0..w(variant.fc) {
+            let field = c.world.field(add(w(variant.fa), j));
+            if contains_linear_item(in c, in items, field.ty, inout seen, inc(depth)) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // Whether type `ty` names one of the `handles` (in its arguments or
@@ -370,7 +435,7 @@ fn binding(in lc: Lc, i: u64) -> Lb {
                 name: 0,
                 tracked: false,
                 stream: false,
-                linear_frame: false,
+                strict_linear: false,
                 required: false,
                 region: false,
                 ty: NONE32,
@@ -449,12 +514,12 @@ fn pop_to(inout lc: Lc, mark: u64) {
 
 fn bind(inout c: Ctx, inout lc: Lc, name: u32, ty: u32, owned: bool, s0: u64, s1: u64) {
     let region = lc.region_active && ty != NONE32 && has_region(in c.types, c.world.k, ty);
-    let linear_frame = generator_resource(in c, in lc, ty);
+    let strict_linear = strict_linear_resource(inout c, in lc, ty);
     let named_record = owned
         && ty != NONE32
         && c.types.kind(ty) == TyKind::Named
         && has_name(in lc.handles, c.types.name(ty));
-    let mode = if owned && linear_frame {
+    let mode = if owned && strict_linear {
         TyMode::Linear
     } else if owned && (region || named_record) {
         mode_of(inout c.types, in c.names, in c.world, ty, in lc.bounds)
@@ -468,7 +533,7 @@ fn bind(inout c: Ctx, inout lc: Lc, name: u32, ty: u32, owned: bool, s0: u64, s1
         name: name,
         tracked: mode != TyMode::Copy || stream,
         stream,
-        linear_frame,
+        strict_linear,
         required: mode == TyMode::Linear,
         region: region,
         ty: ty,
@@ -558,6 +623,57 @@ fn preserves_generator_pattern(in names: Names, in a: Ast, pid: u64) -> bool {
     false
 }
 
+// `ty` supplies the types of wildcards and fields the pattern omits.
+fn consumes_linear_item_pattern(inout c: Ctx, in lc: Lc, in a: Ast, pid: u64, ty: u32) -> bool {
+    if !strict_linear_item(inout c, in lc, ty) {
+        return true;
+    }
+    if pid == NONE64 {
+        return false;
+    }
+    let p = a.pt(pid);
+    if p.kind == Pat::Bind {
+        return true;
+    }
+    if p.kind == Pat::Tuple && c.types.kind(ty) == TyKind::Tuple {
+        for i in 0..p.n {
+            let part = c.types.arg(ty, i);
+            if !consumes_linear_item_pattern(inout c, in lc, in a, a.px(add(p.b, i)), part) {
+                return false;
+            }
+        }
+        return p.n == c.types.arity(ty);
+    }
+    if p.kind != Pat::Constructor {
+        return false;
+    }
+    let name = c.types.name(ty);
+    let (_, short) = split_last_colon(inout c.names, n32(p.a));
+    let variant = constructor(in c.world, name, short);
+    if variant == NONE64 {
+        return false;
+    }
+    let adt = c.world.adt(c.world.lookup(name));
+    let vars = c.world.vars_of(in c.types, adt, ty);
+    let entry = c.world.variant(variant & HALF_WORD_MASK);
+    for i in 0..w(entry.fc) {
+        let field = c.world.field(add(w(entry.fa), i));
+        let field_ty = substitute(inout c.types, field.ty, in vars);
+        let mut part = NONE64;
+        for j in 0..p.n {
+            let at = add(p.b, wrapping_mul(j, PAIR_WORDS));
+            if (p.c != 0 && n32(a.px(at)) == field.name) || (p.c == 0 && i == j) {
+                part = a.px(inc(at));
+                break;
+            }
+        }
+        if !consumes_linear_item_pattern(inout c, in lc, in a, part, field_ty) {
+            return false;
+        }
+    }
+    true
+}
+
 // A use of binding `name`: a move when `moving`, else a borrow.
 fn use_name(inout lc: Lc, name: u32, moving: bool, e: Ex) {
     let i = find(in lc, name);
@@ -565,7 +681,7 @@ fn use_name(inout lc: Lc, name: u32, moving: bool, e: Ex) {
         return;
     }
     let mut b = binding(in lc, i);
-    if moving && b.linear_frame && !b.owned {
+    if moving && b.strict_linear && !b.owned {
         report_stream_move(inout lc, e);
         return;
     }
@@ -600,7 +716,7 @@ fn forget_name(inout lc: Lc, name: u32) {
     let i = find(in lc, name);
     if i != NONE64 {
         let b = binding(in lc, i);
-        if b.linear_frame {
+        if b.strict_linear {
             report(inout lc, LinearCode::UnsafeStreamMove, b);
         } else if b.stream && b.state == Own::Moved {
             report(inout lc, LinearCode::MovedPlace, b);
@@ -652,7 +768,7 @@ fn generator_resource_live(in lc: Lc) -> bool {
     }
     for i in 0..lc.env.len() {
         let b = binding(in lc, i);
-        if b.owned && b.linear_frame && b.state != Own::Moved {
+        if b.owned && b.strict_linear && b.state != Own::Moved {
             return true;
         }
     }
@@ -1001,7 +1117,7 @@ fn forget(in c: Ctx, inout lc: Lc, in a: Ast, id: u64) {
     }
     let e = a.ex(id);
     let k = e.kind;
-    if generator_resource(in c, in lc, c.world.expr_type(e.s0, e.s1)) {
+    if strict_linear_resource(inout c, in lc, c.world.expr_type(e.s0, e.s1)) {
         report_stream_control(inout lc, LinearCode::StreamExit, e);
     }
     if k == X_NAME {
@@ -1113,7 +1229,7 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         && k != X_NAME
         && k != X_FIELD
         && k != X_INDEX
-        && generator_resource(in c, in lc, c.world.expr_type(e.s0, e.s1))
+        && strict_linear_resource(inout c, in lc, c.world.expr_type(e.s0, e.s1))
     {
         report_stream_control(inout lc, LinearCode::StreamExit, e);
     }
@@ -1146,7 +1262,7 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
     } else if k == X_FIELD {
         walk(inout c, inout lc, in a, e.a, false);
         let ty = c.world.expr_type(e.s0, e.s1);
-        if moving && (generator_resource(in c, in lc, ty) || is_linear(inout c, in lc, ty)) {
+        if moving && (strict_linear_resource(inout c, in lc, ty) || is_linear(inout c, in lc, ty)) {
             // A move out of a field: not followed.
             let root = place_root(in a, id);
             if root != NONE32 {
@@ -1154,6 +1270,12 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
             }
         }
     } else if k == X_INDEX || k == X_RANGE {
+        if k == X_INDEX
+            && moving
+            && strict_linear_item(inout c, in lc, c.world.expr_type(e.s0, e.s1))
+        {
+            report_stream_control(inout lc, LinearCode::StreamExit, e);
+        }
         walk(inout c, inout lc, in a, e.a, false);
         walk(inout c, inout lc, in a, e.b, false);
     } else if k == X_UNARY {
@@ -1176,12 +1298,15 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
             let i = find(in lc, n32(target.a));
             if i != NONE64 && binding(in lc, i).state != Own::Unknown {
                 let old = binding(in lc, i);
-                if old.linear_frame && (!old.owned || old.state == Own::Live) {
+                if old.strict_linear && (!old.owned || old.state == Own::Live) {
                     report(inout lc, LinearCode::Leaked, old);
                 }
                 set_state(inout lc, i, Own::Live);
             }
         } else {
+            if strict_linear_item(inout c, in lc, c.world.expr_type(target.s0, target.s1)) {
+                report_stream_control(inout lc, LinearCode::StreamExit, target);
+            }
             walk(inout c, inout lc, in a, e.b, false);
         }
     } else if k == X_BLOCK {
@@ -1194,18 +1319,19 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
                 let pat = a.x(inc(at));
                 let value_expr = a.ex(value);
                 let ty = c.world.expr_type(value_expr.s0, value_expr.s1);
-                if generator_resource(in c, in lc, ty)
-                    && !preserves_generator_pattern(in c.names, in a, pat)
+                let owned = owned_value(in lc, in a, value);
+                if (generator_resource(in c, in lc, ty)
+                    && !preserves_generator_pattern(in c.names, in a, pat))
+                    || (owned && !consumes_linear_item_pattern(inout c, in lc, in a, pat, ty))
                 {
                     report_stream_control(inout lc, LinearCode::StreamExit, value_expr);
                 }
-                let owned = owned_value(in lc, in a, value);
                 walk(inout c, inout lc, in a, value, true);
                 bind_pattern(inout c, inout lc, in a, pat, owned);
             } else {
                 let value_expr = a.ex(value);
-                if generator_resource(
-                    in c,
+                if strict_linear_resource(
+                    inout c,
                     in lc,
                     c.world.expr_type(value_expr.s0, value_expr.s1)
                 ) {
@@ -1246,24 +1372,30 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
     } else if k == X_MATCH {
         let owned = owned_value(in lc, in a, e.a);
         let value = a.ex(e.a);
-        let linear = generator_resource(in c, in lc, c.world.expr_type(value.s0, value.s1));
+        let value_ty = c.world.expr_type(value.s0, value.s1);
+        let linear = generator_resource(in c, in lc, value_ty);
+        let consumes_item = owned && strict_linear_item(inout c, in lc, value_ty);
         let mut binding_arms = false;
         for i in 0..e.n {
             if binds(in a, a.x(add(e.b, wrapping_mul(i, PAIR_WORDS)))) {
                 binding_arms = true;
             }
         }
-        if linear && binding_arms {
+        if (linear && binding_arms) || consumes_item {
             for i in 0..e.n {
                 if a.first_match_row(e, i) {
                     let pat = a.match_pattern(e, i);
-                    if !preserves_generator_pattern(in c.names, in a, pat) {
+                    if (linear && binding_arms
+                        && !preserves_generator_pattern(in c.names, in a, pat))
+                        || (consumes_item
+                            && !consumes_linear_item_pattern(inout c, in lc, in a, pat, value_ty))
+                    {
                         report_stream_control(inout lc, LinearCode::StreamExit, value);
                     }
                 }
             }
         }
-        walk(inout c, inout lc, in a, e.a, owned && binding_arms);
+        walk(inout c, inout lc, in a, e.a, (owned && binding_arms) || consumes_item);
         if lc.dead {
             return;
         }
@@ -1318,6 +1450,9 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         if let Option::Some(info) = site {
             move_source = info.move_source;
             must_exhaust = info.must_exhaust;
+            if !consumes_linear_item_pattern(inout c, in lc, in a, e.a, info.item) {
+                report_stream_control(inout lc, LinearCode::StreamExit, e);
+            }
             if (must_exhaust && !lc.pure) || (info.effectful && generator_resource_live(in lc)) {
                 report_stream_abort(inout lc, e);
             }
@@ -2090,6 +2225,7 @@ fn ownership_context(
         handles: copy_u32s(in handles),
         stream_types: copy_u32s(in moves.types),
         linear_frames: copy_u32s(in moves.linear_frames),
+        linear_items: copy_u32s(in moves.linear_items),
         stream_sites: copy_seq(in moves.sites),
         handler_floor: NONE64,
         pure: func.effects == c.types.empty_row,
@@ -2210,17 +2346,94 @@ pub fn check_region_linear(in a: Ast, inout c: Ctx) -> LinearFault {
     check_functions(in a, inout c, in ChunkSeq::new[u32](), region_active)
 }
 
+fn remember_linear_item(inout c: Ctx, in bounds: Bounds, inout items: ChunkSeq[u32], ty: u32) {
+    let mut seen = ChunkSeq::new[u32]();
+    remember_linear_components(inout c, in bounds, inout items, inout seen, ty);
+}
+
+fn remember_linear_components(
+    inout c: Ctx,
+    in bounds: Bounds,
+    inout items: ChunkSeq[u32],
+    inout seen: ChunkSeq[u32],
+    ty: u32
+) {
+    if ty == NONE32
+        || has_name(in seen, ty)
+        || mode_of(inout c.types, in c.names, in c.world, ty, in bounds) != TyMode::Linear
+    {
+        return;
+    }
+    seen.push(ty);
+    let kind = c.types.kind(ty);
+    if kind != TyKind::Named && kind != TyKind::Tuple {
+        return;
+    }
+    let arity = c.types.arity(ty);
+    for i in 0..arity {
+        let part = c.types.arg(ty, i);
+        remember_linear_components(inout c, in bounds, inout items, inout seen, part);
+    }
+    if kind == TyKind::Tuple {
+        return;
+    }
+    let name = c.types.name(ty);
+    let index = c.world.lookup(name);
+    if index == NONE32 {
+        return;
+    }
+    if arity == 0 && !has_name(in items, name) {
+        items.push(name);
+    }
+    let adt = c.world.adt(index);
+    let vars = c.world.vars_of(in c.types, adt, ty);
+    for i in 0..w(adt.vn) {
+        let variant = c.world.variant(add(w(adt.va), i));
+        for j in 0..w(variant.fc) {
+            let field = c.world.field(add(w(variant.fa), j));
+            let part = substitute(inout c.types, field.ty, in vars);
+            remember_linear_components(inout c, in bounds, inout items, inout seen, part);
+        }
+    }
+}
+
 fn collect_stream_moves(in a: Ast, inout c: Ctx) -> StreamMoves {
     let mut moves = StreamMoves {
         types: ChunkSeq::new[u32](),
         linear_frames: ChunkSeq::new[u32](),
+        linear_items: ChunkSeq::new[u32](),
         sites: ChunkSeq::new[StreamSite]()
     };
+    let bounds = bounds_new();
     if c.names.lookup(in GENERATOR_STATE_FIELD.as_bytes()) != NONE32 {
         for i in 0..c.world.adts.len() {
-            let name = c.world.adt(n32(i)).name;
+            let adt = c.world.adt(n32(i));
+            let name = adt.name;
             if linear_generator_cursor(in c.names, in c.world, name) {
                 moves.linear_frames.push(name);
+                // The generated owner slots use Option. Taking a capture
+                // leaves an empty slot before its continuation runs.
+                let variant = c.world.variant(w(adt.va));
+                for j in 0..w(variant.fc) {
+                    let field = c.world.field(add(w(variant.fa), j));
+                    let payload = stream_item(in c.names, in c.types, field.ty);
+                    remember_linear_item(inout c, in bounds, inout moves.linear_items, payload);
+                }
+                let cursor = c.types.named0(name);
+                if let Option::Some(next) = stream_method(
+                    in a,
+                    in c.names,
+                    inout c.types,
+                    in c.world,
+                    cursor,
+                    in STREAM_NEXT,
+                    TyPass::Inout,
+                    stream_target(NONE32),
+                    in bounds
+                ) {
+                    let item = stream_item(in c.names, in c.types, next.result);
+                    remember_linear_item(inout c, in bounds, inout moves.linear_items, item);
+                }
             }
         }
     }
@@ -2244,6 +2457,7 @@ fn collect_stream_moves(in a: Ast, inout c: Ctx) -> StreamMoves {
         ) {
             moves.sites.push(StreamSite {
                 id: i,
+                item: stream.item,
                 move_source: stream.move_source,
                 may_abort: stream.may_abort,
                 must_exhaust: stream.exhaust != NONE32,
