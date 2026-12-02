@@ -5,7 +5,7 @@ load("./lib/stage2_seed.axl", "SEED", "fetch_seed")
 
 _VERSION = "50.0.1"
 _TARGET = "@wasmtime//:wasmtime"
-_USAGE = "usage: aspect bootstrap stage2 -- <which|precompile|run|core|verify|refresh-seed> ..."
+_USAGE = "usage: aspect bootstrap stage2 -- <which|precompile|run|core|verify|refresh-seed|port-builder-memory> ..."
 
 _STAGE2_PACKAGE = "packages/vesper-stage2"
 
@@ -137,9 +137,34 @@ def _stage2(ctx: TaskContext) -> int:
         ctx.std.io.stdout.write("== Stage 2 fixed-point verified under wasmtime: stage2 == stage3 (%d bytes)\n" % ctx.std.fs.metadata(stage3).size)
     elif mode == "refresh-seed" and len(values) <= 1:
         _refresh_seed(ctx, root, cwd, root_path(cwd, values[0]) if values else root + "/target/bootstrap-stage2", syms)
+    elif mode == "port-builder-memory" and len(values) <= 1:
+        _port_builder_memory(ctx, root, cwd, root_path(cwd, values[0]) if values else root + "/target/bootstrap-stage2", syms)
     else:
         ctx.std.process.exit(2, _USAGE)
     return 0
+
+# The port builder's package is compiled by a Stage 2 compiler built from
+# today's sources. Its peak was about 2.4 GB until a program-size cliff took
+# it past 10 GB and the process was OOM-killed (#5495), so the check runs the
+# compile with Wasmtime's linear memory capped well below that: a runaway
+# traps in seconds instead of exhausting the machine.
+_PORT_BUILDER_PACKAGE = "packages/vesper-port-builder"
+_PORT_BUILDER_MEMORY_LIMIT_BYTES = 4 * 1024 * 1024 * 1024
+_PORT_BUILDER_HEAP_PAGES = 65536
+_STAGE2_HEAP_PAGES = 262144
+_HEAP_PAGES_ENV = "VESPER_STAGE2_HEAP_PAGES="
+
+def _port_builder_memory(ctx: TaskContext, root: str, cwd: str, work: str, syms: str):
+    binary = _wasmtime(ctx, root, cwd)
+    _version(ctx, binary, cwd)
+    stage_a = work + "/stage2_a.wasm"
+    stage_b = work + "/stage2_b.wasm"
+    wide = ["--env", _HEAP_PAGES_ENV + str(_STAGE2_HEAP_PAGES)]
+    _run(ctx, binary, root, cwd, root + "/" + SEED, _STAGE2_PACKAGE, stage_a, "main", wide, syms)
+    _run(ctx, binary, root, cwd, stage_a, _STAGE2_PACKAGE, stage_b, "main", wide, syms)
+    capped = ["-W", "max-memory-size=" + str(_PORT_BUILDER_MEMORY_LIMIT_BYTES), "--env", _HEAP_PAGES_ENV + str(_PORT_BUILDER_HEAP_PAGES)]
+    _run(ctx, binary, root, cwd, stage_b, _PORT_BUILDER_PACKAGE, work + "/port_builder_core.wasm", "main", capped, syms)
+    ctx.std.io.stdout.write("== The port builder compiles within %d bytes of linear memory\n" % _PORT_BUILDER_MEMORY_LIMIT_BYTES)
 
 def _core(ctx: TaskContext, root: str, cwd: str, package: str, output: str, work: str, syms: str):
     # The seed builds stage A from today's sources, and stage A builds
