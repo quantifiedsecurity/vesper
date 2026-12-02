@@ -19,7 +19,11 @@ use @vesper/check-data::types::{TyKind, default_type};
 use @vesper/place-ir::{FnRow, InstRow, Program};
 use @vesper/place-ir::codes::{Op, Term};
 use super::{Gen};
-use super::body::{Header, LANE_I64, LANE_PRODUCT, NO_LOCAL, grow_set};
+use super::body::{
+    FIELDS_SLOT, Header, LANE_I64, LANE_PRODUCT, NO_LOCAL, OWNED_SLOT_SIZE,
+    STRING_HEADER_BYTES, STRING_SLOT_TREE_WORDS, grow_set
+};
+use super::fields::{NODE_STR};
 use super::splits::{splits_new};
 
 // The first word of the facts: "HANDLERS" in ASCII (`HANDLER_FACTS`).
@@ -368,6 +372,9 @@ pub struct CallSlots {
     bases: ChunkSeq[u64],
 }
 
+// The prefix of a handled body or clause graph's name.
+const HANDLER_GRAPH_PREFIX: Str = "$";
+
 // Whether `homed` (`body_homed`) names local `name`.
 fn homed_has(in homed: ChunkSeq[u64], name: u64) -> bool {
     for k in 0..homed.len() {
@@ -705,6 +712,30 @@ impl Gen {
         let mut fails: ChunkSeq[u64] = ChunkSeq::new[u64]();
         fails.extend(in top.fails.as_slice());
         h.fails = fails;
+        // The sequence, string and struct locals this graph declares are drop
+        // slots freed at its exits (`seq_drop_slots` of the locals it owns);
+        // the emitter keeps those that are fresh in its scope. They join the
+        // function's while the graph is planned, so its reads move them as the
+        // walk does.
+        let mut owned: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        if !self.body_drop_slots(f, in h, inout owned) {
+            owned.clear();
+        }
+        // A handled body or clause shares its parameters with its function; only
+        // a function inlined for its handler effects owns its `sink` parameters.
+        if self.ctx.names.has_prefix(f.name, in HANDLER_GRAPH_PREFIX.as_bytes()) {
+            let mut kept: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            for k in 0..owned.len() {
+                if !self.body_is_param(in h, u64_at(in owned, k)) {
+                    kept.push(u64_at(in owned, k));
+                }
+            }
+            swap(inout kept, inout owned);
+        }
+        let mut merged: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        merged.extend(in self.drops.as_slice());
+        merged.extend(in owned.as_slice());
+        swap(inout merged, inout self.drops);
         // Its field homes (`aggregates::plan` with `nested` set, no splits).
         if !self.body_splits(f, in h) {
             return false;
@@ -742,7 +773,38 @@ impl Gen {
                 0
             };
             let kind = if cont { 0 } else { self.body_kind(t) };
-            o.push(kind | regs);
+            let drop = self.body_drop_bit(name);
+            let seq = self.body_seq_type(t) || self.body_is_box(t);
+            if drop != 0 && self.body_string_type(t) {
+                // A string slot: its header's storage and the one-string tree.
+                o.push(kind | regs | drop | FIELDS_SLOT);
+                o.push(STRING_HEADER_BYTES);
+                o.push(STRING_SLOT_TREE_WORDS);
+                o.push(NODE_STR);
+            } else if drop != 0 && self.body_seq_type(t) && self.body_seq_owns_elements(t) {
+                // A sequence whose elements need a drop: no storage of its own.
+                let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                let seq_ty = default_type(inout self.ctx.types, t);
+                let _ = self.body_seq_slot_tree(seq_ty, inout tree);
+                o.push(kind | regs | drop | FIELDS_SLOT);
+                o.push(OWNED_SLOT_SIZE);
+                o.push(tree.len());
+                o.extend(in tree.as_slice());
+            } else if drop != 0 && !seq {
+                // A struct slot: its storage's size and drop tree.
+                let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                let mut size: u64 = 0;
+                let _ = self.body_fields_tree(t, inout tree, inout size);
+                if self.body_is_param(in h, name) {
+                    size = OWNED_SLOT_SIZE;
+                }
+                o.push(kind | regs | drop | FIELDS_SLOT);
+                o.push(size);
+                o.push(tree.len());
+                o.extend(in tree.as_slice());
+            } else {
+                o.push(kind | regs | drop);
+            }
         }
         o.push(h.vty.len());
         for k in 0..h.vty.len() {
@@ -758,7 +820,9 @@ impl Gen {
             return false;
         }
         let slots = self.call_slots(fi, base);
-        if !self.body_blocks(in h, f, in slots, inout builtin_calls, inout o) {
+        let blocks_ok = self.body_blocks(in h, f, in slots, inout builtin_calls, inout o);
+        swap(inout merged, inout self.drops);
+        if !blocks_ok {
             return false;
         }
         true

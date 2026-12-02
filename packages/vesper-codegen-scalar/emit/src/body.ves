@@ -854,6 +854,8 @@ const FOREIGN_CALL_INDIRECT: u64 = 2;
 // A runtime symbol called through the runtime's declaration (`foreign_import`).
 const FOREIGN_CALL_SHARED: u64 = 3;
 const FOREIGN_PARAM_CSTR: u64 = 4;
+// A list of C strings: a copy of a byte slice and a pointer array to its strings.
+const FOREIGN_PARAM_CSTR_LIST: u64 = 7;
 const FOREIGN_PARAM_POINTER: u64 = 5;
 const FOREIGN_SOURCE_STRUCT_IN: u64 = 9;
 const FOREIGN_SOURCE_STRUCT_INOUT: u64 = 10;
@@ -884,6 +886,9 @@ const PAIR_CODE_OFFSET: u64 = 3;
 const PAIR_CODE_KIND: u64 = 4;
 // A pair value kind word of an aggregate copied whole: this, plus its bytes.
 const PAIR_AGGREGATE: u64 = 4294967296;
+// Added to a narrow scalar's kind in the `Ok` size word of a refusable call
+// with no `errno`: the value is coerced to its type before it is stored.
+const FOREIGN_OK_NARROW: u64 = 8589934592;
 // `ffi::CSTR_ALLOC_TRAP`: `malloc` of a C string's copy failed.
 const CSTR_ALLOC_TRAP: u32 = 7;
 // The C library functions a C string argument calls (`foreign_libc`).
@@ -1517,6 +1522,9 @@ pub struct Body {
     invariant: ChunkSeq[u32],
     // The sequence drop slots, by local index, in name order.
     drops: ChunkSeq[u64],
+    // Where the graph being emitted's own drop slots start in `drops`: a nested
+    // graph frees from there on at its `return` (`seq_drop_exit` of its depth).
+    drop_base: u64,
     // The struct drop slots (#2909): (local, size, tree start, tree
     // length, storage) each, the trees' words in `field_trees`.
     field_slots: ChunkSeq[u64],
@@ -1574,6 +1582,9 @@ pub struct Body {
     hcap_n: ChunkSeq[u64],
     hcap_names: ChunkSeq[u64],
     hcap_slots: ChunkSeq[u64],
+    // Where each handler in scope starts in `drops` (`exits_depth`): what a raise
+    // frees, the slots of the graphs the handled body opened.
+    hbase: ChunkSeq[u64],
     // the function's `try_set` discard slot (`Codegen::discard_slot`), or
     // invalid
     discard: u32,
@@ -2018,6 +2029,10 @@ impl Body {
     // in name order.
     fn drop_exit(inout self, inout b: Builder, inout m: Module) eff [Ffi[Cranelift]] {
         if self.join != invalid() {
+            // A nested graph's `return` frees the slots it declared.
+            for k in self.drop_base..self.drops.len() {
+                self.drop_free(inout b, inout m, at64(in self.drops, k));
+            }
             return;
         }
         for k in 0..self.drops.len() {
@@ -2437,6 +2452,9 @@ impl Body {
         // Each C string argument's `malloc` copy and first NUL offset.
         let mut buffers: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut nuls: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        // Each list argument's `malloc` copy and pointer array, freed after the
+        // strings' copies.
+        let mut lists: ChunkSeq[u32] = ChunkSeq::new[u32]();
         // Each scalar lent through a pointer: its local, its address and
         // its C scratch word (`copies` and `restores`).
         let mut lent: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -2606,10 +2624,10 @@ impl Body {
             };
             let form = w.next();
             let scalar = w.next();
-            if form == FOREIGN_PARAM_SLICE || form == FOREIGN_PARAM_CSTR {
+            if form == FOREIGN_PARAM_SLICE || form == FOREIGN_PARAM_CSTR || form == FOREIGN_PARAM_CSTR_LIST {
                 // `(data + start * stride, len)`, a zeroed word's address
                 // when the sequence has no data.
-                let stride = if form == FOREIGN_PARAM_CSTR {
+                let stride = if form == FOREIGN_PARAM_CSTR || form == FOREIGN_PARAM_CSTR_LIST {
                     1
                 } else {
                     scalar
@@ -2628,6 +2646,11 @@ impl Body {
                     self.cstr(inout b, inout m, view, len, inout buffers, inout nuls);
                     sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
                     args.push(at32(in buffers, wrapping_sub(buffers.len(), 1)));
+                } else if form == FOREIGN_PARAM_CSTR_LIST {
+                    // `foreign_cstr_list`: the C argument is the pointer array.
+                    let array = self.cstr_list(inout b, inout m, view, len, inout lists);
+                    sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                    args.push(array.id);
                 } else {
                     sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
                     sig_param_ext(inout m, sig, ty_i64(), ext_none());
@@ -2877,6 +2900,9 @@ impl Body {
             let copied = at64(in refusal, REFUSAL_OK_SIZE);
             if copied == 0 {
                 ins_store(inout b, PLAIN, value, at, 0);
+            } else if copied >= FOREIGN_OK_NARROW {
+                let narrowed = coerce(inout b, value, wrapping_sub(copied, FOREIGN_OK_NARROW), self.optimize);
+                ins_store(inout b, PLAIN, narrowed, at, 0);
             } else {
                 // `copy_bytes` of the aggregate payload.
                 let mut off: u64 = 0;
@@ -2899,6 +2925,12 @@ impl Body {
             let free = self.libc(inout b, inout m, in FREE_SYMBOL, 1, false);
             let mut one: ChunkSeq[u32] = ChunkSeq::new[u32]();
             one.push(at32(in buffers, j));
+            let _ = ins_call(inout b, free, in one.as_slice());
+        }
+        for j in 0..lists.len() {
+            let free = self.libc(inout b, inout m, in FREE_SYMBOL, 1, false);
+            let mut one: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            one.push(at32(in lists, j));
             let _ = ins_call(inout b, free, in one.as_slice());
         }
         value
@@ -3029,6 +3061,117 @@ impl Body {
         switch_to_block(inout b, join);
         seal_block(inout b, join);
         header
+    }
+
+    // `foreign_cstr_list`: a NUL-terminated `malloc` copy of the `len` bytes
+    // at `data` and a `malloc`'d NULL-terminated array of pointers at each
+    // NUL-ended string in it. Returns the copy (freed after the call, then
+    // the array).
+    fn cstr_list(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        data: Value,
+        len: Value,
+        inout lists: ChunkSeq[u32]
+    ) -> Value eff [Ffi[Cranelift]] {
+        let malloc = self.libc(inout b, inout m, in MALLOC_SYMBOL, 1, true);
+        let memcpy = self.libc(inout b, inout m, in MEMCPY_SYMBOL, 3, true);
+        let size = ins_iadd_imm(inout b, len, 1);
+        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        args.push(size.id);
+        let _ = ins_call(inout b, malloc, in args.as_slice());
+        let buffer = inst_result(inout b, 0);
+        ins_trapz(inout b, buffer, trap_user(CSTR_ALLOC_TRAP));
+        args.clear();
+        args.push(buffer.id);
+        args.push(data.id);
+        args.push(len.id);
+        let _ = ins_call(inout b, memcpy, in args.as_slice());
+        let end = ins_iadd(inout b, buffer, len);
+        let nul = ins_iconst(inout b, ty_i8(), 0);
+        ins_store(inout b, PLAIN, nul, end, 0);
+        // Count the strings first, so the array holds just them and the NULL.
+        let none = Value { id: invalid() };
+        let count = self.cstr_list_walk(inout b, inout m, buffer, len, none);
+        let slots = ins_iadd_imm(inout b, count, 1);
+        let bytes = ins_imul_imm(inout b, slots, wrapping_i64(WORD_BYTES_64));
+        args.clear();
+        args.push(bytes.id);
+        let _ = ins_call(inout b, malloc, in args.as_slice());
+        let array = inst_result(inout b, 0);
+        ins_trapz(inout b, array, trap_user(CSTR_ALLOC_TRAP));
+        let filled = self.cstr_list_walk(inout b, inout m, buffer, len, array);
+        let slot = ins_imul_imm(inout b, filled, wrapping_i64(WORD_BYTES_64));
+        let slot = ins_iadd(inout b, array, slot);
+        let zero = ins_iconst(inout b, ty_i64(), 0);
+        ins_store(inout b, PLAIN, zero, slot, 0);
+        lists.push(buffer.id);
+        lists.push(array.id);
+        array
+    }
+
+    // `cstr_list_walk`: the strings of a list copy (`len` bytes at `buffer`,
+    // a NUL at `buffer + len`) found with `memchr`, one step per string,
+    // each start stored into `array` when it is given; the string count.
+    fn cstr_list_walk(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        buffer: Value,
+        len: Value,
+        array: Value
+    ) -> Value eff [Ffi[Cranelift]] {
+        let memchr = self.libc(inout b, inout m, in MEMCHR_SYMBOL, 3, true);
+        let walk = create_block(inout b);
+        let body = create_block(inout b);
+        let done = create_block(inout b);
+        let walk_start = append_block_param(inout b, walk, ty_i64());
+        let body_start = append_block_param(inout b, body, ty_i64());
+        let walk_count = append_block_param(inout b, walk, ty_i64());
+        let body_count = append_block_param(inout b, body, ty_i64());
+        let finished = append_block_param(inout b, done, ty_i64());
+        let zero = ins_iconst(inout b, ty_i64(), 0);
+        let mut first: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        first.push(zero.id);
+        first.push(zero.id);
+        ins_jump(inout b, walk, in first.as_slice());
+        switch_to_block(inout b, walk);
+        let more = ins_icmp(inout b, cc_ult(), walk_start, len);
+        let mut again: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        again.push(walk_start.id);
+        again.push(walk_count.id);
+        let mut stop: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        stop.push(walk_count.id);
+        ins_brif(inout b, more, body, in again.as_slice(), done, in stop.as_slice());
+        switch_to_block(inout b, body);
+        seal_block(inout b, body);
+        let here = ins_iadd(inout b, buffer, body_start);
+        if array.id != invalid() {
+            let slot = ins_imul_imm(inout b, body_count, wrapping_i64(WORD_BYTES_64));
+            let slot = ins_iadd(inout b, array, slot);
+            ins_store(inout b, PLAIN, here, slot, 0);
+        }
+        // The copy's terminator at `len` bounds every search.
+        let rest = ins_isub(inout b, len, body_start);
+        let rest = ins_iadd_imm(inout b, rest, 1);
+        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        args.push(here.id);
+        args.push(zero.id);
+        args.push(rest.id);
+        let _ = ins_call(inout b, memchr, in args.as_slice());
+        let found = inst_result(inout b, 0);
+        let at = ins_isub(inout b, found, buffer);
+        let next = ins_iadd_imm(inout b, at, 1);
+        let counted = ins_iadd_imm(inout b, body_count, 1);
+        let mut onward: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        onward.push(next.id);
+        onward.push(counted.id);
+        ins_jump(inout b, walk, in onward.as_slice());
+        seal_block(inout b, walk);
+        switch_to_block(inout b, done);
+        seal_block(inout b, done);
+        finished
     }
 
     // `foreign_cstr`: a NUL-terminated `malloc` copy of the `len` bytes at
@@ -7757,6 +7900,11 @@ impl Body {
                 self.fn_addresses.push(at32(in addresses, k));
             }
         }
+        let saved_base = self.drop_base;
+        let saved_drops = self.drops.len();
+        let saved_locals = self.fn_locals.len();
+        let saved_fields = self.field_slots.len();
+        self.drop_base = saved_drops;
         self.join = join.id;
         let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let entry = create_block(inout b);
@@ -7795,7 +7943,18 @@ impl Body {
             let name = w.next();
             let lane = w.next();
             let kind_word = w.next();
+            // A drop slot's storage size and tree follow its kind.
+            let mut slot_size: u64 = 0;
+            let mut slot_tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            if (kind_word & FIELDS_SLOT) != 0 {
+                slot_size = w.next();
+                let n = w.next();
+                for _ in 0..n {
+                    slot_tree.push(w.next());
+                }
+            }
             let mut slot = self.lookup(name);
+            let fresh = slot == NONE64;
             if slot == NONE64 {
                 let var = zeroed(inout b, lane);
                 let register = self.optimize && (kind_word & NESTED_REGISTER) != 0;
@@ -7814,8 +7973,29 @@ impl Body {
                 self.spill(inout b, in m, k);
                 let ok = self.saddr.try_set(slot, at32(in self.addresses, k));
             }
+            // A drop slot this graph declares is freed at its exits: the
+            // function's slots stand for it from here (`drop_slot_of`).
+            if fresh && (kind_word & DROP_SLOT) != 0 {
+                let index = self.fn_locals.len();
+                self.fn_locals.push(at32(in self.svar, slot));
+                self.fn_addresses.push(at32(in self.saddr, slot));
+                self.drops.push(index);
+                if (kind_word & FIELDS_SLOT) != 0 {
+                    self.field_slots.push(index);
+                    self.field_slots.push(slot_size);
+                    self.field_slots.push(self.field_trees.len());
+                    self.field_slots.push(slot_tree.len());
+                    self.field_slots.push(widen_u64(invalid()));
+                    self.field_trees.extend(in slot_tree.as_slice());
+                }
+            }
         }
         let ok = self.graph_rest(inout b, inout m, inout w, nb);
+        self.drops.truncate(saved_drops);
+        self.fn_locals.truncate(saved_locals);
+        self.fn_addresses.truncate(saved_locals);
+        self.field_slots.truncate(saved_fields);
+        self.drop_base = saved_base;
         swap(inout entry_reads, inout self.entry_reads);
         swap(inout header_words, inout self.header_words);
         swap(inout blocks, inout self.blocks);
@@ -7921,6 +8101,7 @@ impl Body {
         self.herr.push(err_name);
         self.hcont.push(cont_name);
         self.hclause.push(clause);
+        self.hbase.push(self.drops.len());
         self.hcap_a.push(self.hcap_names.len());
         self.hcap_n.push(captured_names.len());
         self.hcap_names.extend(in captured_names.as_slice());
@@ -7932,6 +8113,7 @@ impl Body {
         let he = self.herr.pop();
         let hn_cont = self.hcont.pop();
         let hc = self.hclause.pop();
+        let _ = self.hbase.pop();
         let ha = self.hcap_a.pop();
         let hn = self.hcap_n.pop();
         if is_invalid(body) {
@@ -7987,6 +8169,17 @@ impl Body {
         depth: u64,
         error: Value
     ) -> Value eff [Ffi[Cranelift]] {
+        // `raise` never resumes: the slots the handled body owns are freed
+        // here and left out of the clause, which is emitted without them.
+        let base = at64(in self.hbase, depth);
+        let mut unwound: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for k in base..self.drops.len() {
+            unwound.push(at64(in self.drops, k));
+        }
+        for k in 0..unwound.len() {
+            self.drop_free(inout b, inout m, at64(in unwound, k));
+        }
+        self.drops.truncate(base);
         let a = at64(in self.hcap_a, depth);
         let n = at64(in self.hcap_n, depth);
         let mut cap_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -8016,6 +8209,7 @@ impl Body {
         w.at = back;
         swap(inout names, inout self.snames);
         swap(inout slots, inout self.sslots);
+        self.drops.extend(in unwound.as_slice());
         if is_invalid(r#out) {
             return r#out;
         }
@@ -8720,6 +8914,7 @@ fn emit_body_words_why_divs(
         entry_reads: ChunkSeq::new[u32](),
         invariant: ChunkSeq::new[u32](),
         drops: ChunkSeq::new[u64](),
+        drop_base: 0,
         field_slots: ChunkSeq::new[u64](),
         early_temps: ChunkSeq::new[u32](),
         field_trees: ChunkSeq::new[u64](),
@@ -8748,6 +8943,7 @@ fn emit_body_words_why_divs(
         hcap_n: ChunkSeq::new[u64](),
         hcap_names: ChunkSeq::new[u64](),
         hcap_slots: ChunkSeq::new[u64](),
+        hbase: ChunkSeq::new[u64](),
         discard: invalid(),
         wide_divs: ChunkSeq::new[u64](),
     };
