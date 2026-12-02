@@ -12,11 +12,11 @@ The revised introduction identifies the audience, prerequisites, and reading pat
 
 ## Owner review requested for generators and streaming
 
-Sections 2.2, 5.6, 7.3, 7.8, 8.6, 19.2, 21.2, and 39.1 incorporate the supplied streaming proposal. Owner review is requested for suspension ownership, linear exhaustion and unwind, and the assignment of `E0222` to out-of-context `yield`. The compiler uses `E0221` for type alias errors. [Issue #5189](https://github.com/robot-head/vesper/issues/5189)
+Sections 2.2, 5.6, 7.3, 7.8, 8.6, 19.2, 21.2, and 39.1 incorporate the supplied streaming proposal. The approved changes cover suspension ownership, linear exhaustion and unwind, and the assignment of `E0222` to out-of-context `yield`. The compiler uses `E0221` for type alias errors. [Issue #5189](https://github.com/robot-head/vesper/issues/5189)
 
 The owner approved the updated implementation account on 1 December 2026.
 
-The following additional implementation results are submitted for owner review.
+On 2 December 2026 the owner approved the generator and streaming manuscript changes through commit `3b54b1e88`, including the implementation results below.
 
 - A generator can suspend while evaluating a read from a homogeneous fixed array of copy values. The base is evaluated before the index. A dynamic bounds failure occurs on the resumed poll and leaves the cursor exhausted.
 - Stage 2 owned loops can poll `Take` and `Chunks` when the adapter needs one additional pure stream conformance from its source. Tests cover `RepeatN` as the source and reject incompatible item types, extra effects, and recursively bounded adapters.
@@ -45,7 +45,7 @@ The Lean extractors preserve `inout` state on pure early return. Scoped extracti
 
 The stream package tests exercise sources, adapters, terminal folds, sinks, and push transducers. Standalone prelude tests exercise the generated `Stream`, `EffStream`, and `TryStream` conformances and call implicit `IntoStream` and `Sink` methods. Core comprehension tests cover `count` and `collect` over sequence and stream sources. Formatter and Chroma tests check contextual generator syntax. The TextMate grammar recognizes contextual generator headers, `yield` with an operand, and `yield from`. Bare `yield;` in TextMate remains open.
 
-Flux's ingestion tests cover bounded pull batches, a preserved source tail, producer and batch rejection before consolidation, successful push consolidation, and explicit frontier retirement. A native acceptance test feeds pull and push updates to the public Z-set equijoin and checks the joined row and its signed weight. Owner review is requested for the pull consumption and push resumption rules.
+Flux's ingestion tests cover bounded pull batches, a preserved source tail, producer and batch rejection before consolidation, successful push consolidation, and explicit frontier retirement. A native acceptance test feeds pull and push updates to the public Z-set equijoin and checks the joined row and its signed weight. The owner approved the pull consumption and push resumption rules.
 
 ## Corrected in the manuscript
 
