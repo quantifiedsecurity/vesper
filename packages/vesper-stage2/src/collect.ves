@@ -1296,7 +1296,14 @@ fn collect_program_with(
                     }
                 }
                 if traits {
-                    collect_bounds(in m.ast, inout names, inout cache, inout tmp, inout tr);
+                    collect_bounds(
+                        in m.ast,
+                        inout names,
+                        inout types,
+                        inout cache,
+                        inout tmp,
+                        inout tr
+                    );
                     collect_model_uses(
                         in m.ast,
                         n32(mi),
@@ -2330,7 +2337,56 @@ fn collect_trait(
             Option::None => {},
         }
     }
-    tr.traits.push(TraitRow { name: tname, m0: m0, mn: wrapping_sub(n32(tr.methods.len()), m0) });
+    let g0 = n32(tr.trait_generics.len());
+    let gn = list_len(in ast, t.generics);
+    for i in 0..gn {
+        let generic = match ast.generics
+            .get(idx_from_raw[GenericNode](list_at(in ast, t.generics, i)))
+        {
+            Option::Some(g) =>
+                Generic {
+                    name: translate_sym(in ast, g.name, inout names, inout cache, inout tmp),
+                    bound: g.bound,
+                    row: g.row
+                },
+            Option::None => Generic { name: NONE32, bound: TyMode::Copy, row: true },
+        };
+        tr.trait_generics.push(generic);
+    }
+    tr.traits.push(TraitRow {
+        name: tname,
+        m0,
+        mn: wrapping_sub(n32(tr.methods.len()), m0),
+        g0,
+        gn: n32(gn)
+    });
+}
+
+fn lower_trait_application(
+    in ast: Ast,
+    tref: TraitRefNode,
+    base: u32,
+    inout names: Names,
+    inout types: Types,
+    inout cache: ChunkSeq[u32],
+    inout tmp: String
+) -> u32 {
+    let n = list_len(in ast, tref.args);
+    if n == 0 {
+        return NONE32;
+    }
+    let mut args = ChunkSeq::new[u32]();
+    for i in 0..n {
+        args.push(lower_ty(
+            in ast,
+            list_at(in ast, tref.args, i),
+            inout names,
+            inout types,
+            inout cache,
+            inout tmp
+        ));
+    }
+    types.named(base, in args)
 }
 
 // A canonical conformance (`Item::Conformance`): each method becomes the
@@ -2378,23 +2434,20 @@ fn collect_conformance(
         return;
     }
     // A trait with arguments keys as the named type `Trait[args]`.
-    let tname = if list_len(in ast, tref.args) == 0 {
+    let trait_type = lower_trait_application(
+        in ast,
+        tref,
+        tname0,
+        inout names,
+        inout types,
+        inout cache,
+        inout tmp
+    );
+    let tname = if trait_type == NONE32 {
         tname0
     } else {
-        let mut targs = ChunkSeq::new[u32]();
-        for i in 0..list_len(in ast, tref.args) {
-            targs.push(lower_ty(
-                in ast,
-                list_at(in ast, tref.args, i),
-                inout names,
-                inout types,
-                inout cache,
-                inout tmp
-            ));
-        }
-        let tty = types.named(tname0, in targs);
         let mut buf = ChunkSeq::new[u8]();
-        key_segment(in types, in names, tty, inout buf);
+        key_segment(in types, in names, trait_type, inout buf);
         names.intern(in buf.as_slice())
     };
     let self_ty = lower_ty(in ast, c.self_ty, inout names, inout types, inout cache, inout tmp);
@@ -2463,10 +2516,21 @@ fn collect_conformance(
             if types.kind(wty) != TyKind::Named || types.arity(wty) != 0 {
                 continue;
             }
+            let trait_name = translate_sym(in ast, wref.name, inout names, inout cache, inout tmp);
+            let bound_type = lower_trait_application(
+                in ast,
+                wref,
+                trait_name,
+                inout names,
+                inout types,
+                inout cache,
+                inout tmp
+            );
             tr.bounds.push(BoundRow {
                 owner: gname,
                 param: types.name(wty),
-                trait_name: translate_sym(in ast, wref.name, inout names, inout cache, inout tmp)
+                trait_name,
+                trait_type: bound_type
             });
             mark_for_instantiation(inout tr, gname);
         }
@@ -2500,6 +2564,7 @@ fn collect_conformance(
     }
     tr.confs.push(ConfRow {
         trait_name: tname0,
+        trait_type,
         model: model,
         self_ty: self_ty,
         g0: g0,
@@ -2560,6 +2625,7 @@ fn collect_model_uses(
 fn collect_bounds(
     in ast: Ast,
     inout names: Names,
+    inout types: Types,
     inout cache: ChunkSeq[u32],
     inout tmp: String,
     inout tr: TraitInfo
@@ -2577,10 +2643,21 @@ fn collect_bounds(
             continue;
         }
         let owner = translate_sym(in ast, b.owner, inout names, inout cache, inout tmp);
+        let trait_name = translate_sym(in ast, tref.name, inout names, inout cache, inout tmp);
+        let trait_type = lower_trait_application(
+            in ast,
+            tref,
+            trait_name,
+            inout names,
+            inout types,
+            inout cache,
+            inout tmp
+        );
         tr.bounds.push(BoundRow {
             owner: owner,
             param: translate_sym(in ast, b.param, inout names, inout cache, inout tmp),
-            trait_name: translate_sym(in ast, tref.name, inout names, inout cache, inout tmp)
+            trait_name,
+            trait_type
         });
         mark_for_instantiation(inout tr, owner);
     }

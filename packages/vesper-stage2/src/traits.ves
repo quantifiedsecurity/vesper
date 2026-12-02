@@ -33,13 +33,16 @@ use @vesper/ast::{
 };
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{
-    TyKind, Types, Vars, fits_type_budget, MAX_MONO_DEPTH, MAX_MONO_INSTANCES, MAX_MONO_TYPE_SIZE,
-    bind_type_parameters, substitute, vars_new
+    TyKind, TyPass, Types, Vars, fits_type_budget, MAX_MONO_DEPTH, MAX_MONO_INSTANCES,
+    MAX_MONO_TYPE_SIZE, bind_type_parameters, substitute, substitute_row, vars_new
 };
 use @vesper/check-data::util::{copy_seq, n32, u32_at, u64_at, w};
-use @vesper/check-data::world::{set_by_symbol};
+use @vesper/check-data::world::{Bounds, Generic, World, bounds_new, mode_of, set_by_symbol};
 use @vesper/place-ir-lower::ast::{Ast as IrAst, Ex, FnR};
-use @vesper/place-ir-lower::ops::{stream_receiver_vars};
+use @vesper/place-ir-lower::ops::{
+    INTO_STREAM, STREAM_NEXT, StreamTarget, stream_effects_available, stream_method,
+    stream_receiver_vars, stream_target
+};
 use @vesper/wasm-backend::ir::{Pair};
 
 const NONE32: u32 = 4294967295;
@@ -67,6 +70,8 @@ pub copy struct TraitRow {
     name: u32,
     m0: u32,
     mn: u32,
+    g0: u32,
+    gn: u32,
 }
 
 // A canonical conformance `impl[gens] Trait for self_ty`: its generics'
@@ -74,6 +79,7 @@ pub copy struct TraitRow {
 // are generated as `cf_fn[f0..f0+fnn]`.
 pub copy struct ConfRow {
     trait_name: u32,
+    trait_type: u32,
     // A named model's name (`model Name: Trait for T`), or NONE32 for the
     // canonical conformance.
     model: u32,
@@ -111,6 +117,7 @@ pub copy struct BoundRow {
     owner: u32,
     param: u32,
     trait_name: u32,
+    trait_type: u32,
 }
 
 pub struct TraitInfo {
@@ -118,6 +125,7 @@ pub struct TraitInfo {
     traits: ChunkSeq[TraitRow],
     methods: ChunkSeq[u32],
     stubs: ChunkSeq[u32],
+    trait_generics: ChunkSeq[Generic],
     confs: ChunkSeq[ConfRow],
     conf_gens: ChunkSeq[u32],
     cf_method: ChunkSeq[u32],
@@ -138,6 +146,7 @@ pub fn trait_info_new(active: bool) -> TraitInfo {
         traits: ChunkSeq::new[TraitRow](),
         methods: ChunkSeq::new[u32](),
         stubs: ChunkSeq::new[u32](),
+        trait_generics: ChunkSeq::new[Generic](),
         confs: ChunkSeq::new[ConfRow](),
         conf_gens: ChunkSeq::new[u32](),
         cf_method: ChunkSeq::new[u32](),
@@ -181,7 +190,7 @@ pub fn mark_stub(inout tr: TraitInfo, sym: u32) {
 fn trait_at(in tr: TraitInfo, i: u64) -> TraitRow {
     match tr.traits.try_get(i) {
         Option::Some(t) => t,
-        Option::None => TraitRow { name: NONE32, m0: 0, mn: 0 },
+        Option::None => TraitRow { name: NONE32, m0: 0, mn: 0, g0: 0, gn: 0 },
     }
 }
 
@@ -191,6 +200,7 @@ fn conf_at(in tr: TraitInfo, i: u64) -> ConfRow {
         Option::None =>
             ConfRow {
                 trait_name: NONE32,
+                trait_type: NONE32,
                 model: NONE32,
                 self_ty: NONE32,
                 g0: 0,
@@ -242,21 +252,85 @@ pub fn stub_trait(in tr: TraitInfo, stub: u32) -> u32 {
 
 // The stub that a call of `method` on parameter `param` of function
 // `owner` selects through one of the function's bounds, or NONE32.
-pub fn bound_stub(in tr: TraitInfo, owner: u32, param: u32, method: u32) -> u32 {
+pub fn bound_method(
+    in tr: TraitInfo,
+    owner: u32,
+    param: u32,
+    method: u32
+) -> Option[(u32, BoundRow)] {
     for i in 0..tr.bounds.len() {
         match tr.bounds.try_get(i) {
             Option::Some(b) => {
                 if b.owner == owner && b.param == param {
                     let s = stub_of(in tr, b.trait_name, method);
                     if s != NONE32 {
-                        return s;
+                        return Option::Some((s, b));
                     }
                 }
             },
             Option::None => {},
         }
     }
-    NONE32
+    Option::None
+}
+
+pub fn bound_stub(in tr: TraitInfo, owner: u32, param: u32, method: u32) -> u32 {
+    match bound_method(in tr, owner, param, method) {
+        Option::Some((stub, _)) => stub,
+        Option::None => NONE32,
+    }
+}
+
+// Instantiate the trait's parameters in the bound stub; its synthetic
+// Self is still bound from the receiver by stream_method.
+pub fn bound_stream_signature(
+    in a: IrAst,
+    in tr: TraitInfo,
+    in names: Names,
+    inout types: Types,
+    in world: World,
+    in bounds: Bounds,
+    trait_name: u32,
+    application: u32,
+    stub: u32
+) -> StreamTarget {
+    let decl = trait_at(in tr, trait_index(in tr, trait_name));
+    let mut target = stream_target(stub);
+    target.bound_stub = true;
+    target.bound_type = application;
+    if application == NONE32 {
+        return if decl.gn == 0 {
+            target
+        } else {
+            stream_target(NONE32)
+        };
+    }
+    if types.name(application) != trait_name || types.arity(application) != w(decl.gn) {
+        return stream_target(NONE32);
+    }
+    let method = match fn_of(in a, stub) {
+        Option::Some(method) => method,
+        Option::None => return stream_target(NONE32),
+    };
+    let mut vars = vars_new();
+    for i in 0..w(decl.gn) {
+        let parameter = match tr.trait_generics.try_get(wrapping_add(w(decl.g0), i)) {
+            Option::Some(parameter) => parameter,
+            Option::None => return stream_target(NONE32),
+        };
+        let argument = types.arg(application, i);
+        if parameter.row
+            || types.kind(argument) == TyKind::Row
+            || types.kind(argument) == TyKind::Infer
+            || mode_of(inout types, in names, in world, argument, in bounds) > parameter.bound
+        {
+            return stream_target(NONE32);
+        }
+        vars.set(parameter.name, argument);
+    }
+    target.stub_result = substitute(inout types, method.result, in vars);
+    target.stub_effects = substitute_row(inout types, method.effects, in vars);
+    target
 }
 
 // The generated function of conformance `ci` for `method`, or NONE32.
@@ -278,6 +352,7 @@ fn conf_covers(
     inout types: Types,
     ci: u64,
     trait_name: u32,
+    trait_type: u32,
     method: u32,
     recv: u32
 ) -> bool {
@@ -288,11 +363,25 @@ fn conf_covers(
     if method != NONE32 && conf_fn(in tr, ci, method) == NONE32 {
         return false;
     }
+    if trait_type != NONE32 && c.trait_type == NONE32 {
+        return false;
+    }
     if c.gn == 0 {
-        return c.self_ty == recv;
+        return c.self_ty == recv && (trait_type == NONE32 || c.trait_type == trait_type);
     }
     let mut vars = vars_new();
-    bind_type_parameters(in types, c.self_ty, recv, in tr.conf_gens, w(c.g0), w(c.gn), inout vars)
+    if !bind_type_parameters(
+        in types,
+        c.self_ty,
+        recv,
+        in tr.conf_gens,
+        w(c.g0),
+        w(c.gn),
+        inout vars
+    ) {
+        return false;
+    }
+    trait_type == NONE32 || substitute(inout types, c.trait_type, in vars) == trait_type
 }
 
 // The conformance whose generated function implements `method` for
@@ -313,7 +402,7 @@ pub fn resolve_conf(
             if canonical != (pass == 0) {
                 continue;
             }
-            if conf_covers(in tr, inout types, ci, trait_name, method, recv) {
+            if conf_covers(in tr, inout types, ci, trait_name, NONE32, method, recv) {
                 return (conf_fn(in tr, ci, method), ci);
             }
         }
@@ -329,6 +418,18 @@ pub fn select_conf(
     in tr: TraitInfo,
     inout types: Types,
     trait_name: u32,
+    method: u32,
+    recv: u32,
+    span: u64
+) -> u64 {
+    select_conf_application(in tr, inout types, trait_name, NONE32, method, recv, span)
+}
+
+fn select_conf_application(
+    in tr: TraitInfo,
+    inout types: Types,
+    trait_name: u32,
+    trait_type: u32,
     method: u32,
     recv: u32,
     span: u64
@@ -349,7 +450,7 @@ pub fn select_conf(
             if conf_at(in tr, ci).model != u.model {
                 continue;
             }
-            if !conf_covers(in tr, inout types, ci, trait_name, method, recv) {
+            if !conf_covers(in tr, inout types, ci, trait_name, trait_type, method, recv) {
                 continue;
             }
             let inner = match tr.muses.try_get(best_use) {
@@ -369,7 +470,7 @@ pub fn select_conf(
     }
     for ci in 0..tr.confs.len() {
         if conf_at(in tr, ci).model == NONE32
-            && conf_covers(in tr, inout types, ci, trait_name, method, recv)
+            && conf_covers(in tr, inout types, ci, trait_name, trait_type, method, recv)
         {
             return ci;
         }
@@ -663,6 +764,7 @@ pub copy struct TraitCall {
     // object's vtable stub `vtable$Trait$method`.
     boxed: bool,
     trait_name: u32,
+    stream_bound: u32,
     method: u32,
 }
 
@@ -719,6 +821,7 @@ impl TraitCalls {
                         stub: false,
                         boxed: false,
                         trait_name: conf.trait_name,
+                        stream_bound: NONE32,
                         method: method
                     });
                 }
@@ -1382,18 +1485,17 @@ fn push_dec(inout r#out: ChunkSeq[u8], v: u64) {
     }
 }
 
-// `Mono::evidence`: the conformance discharging `ty: trait_name` in
-// instance context `ctx`: the evidence of the matching bound of the
-// instance's origin, else the one selected at `span` (under its `use
-// model` scopes); NONE64 when none does.
-fn evidence(
+// Evidence carried by the instantiated caller, optionally for one exact
+// parameter. An implicit owned loop on a bound must use this evidence.
+fn instance_evidence(
     in p: Planner,
     in tr: TraitInfo,
     inout types: Types,
     ctx: u32,
     trait_name: u32,
-    ty: u32,
-    span: u64
+    trait_type: u32,
+    param: u32,
+    ty: u32
 ) -> u64 {
     if ctx != 0 {
         let inst = inst_at(in p.plan, wrapping_sub(w(ctx), 1));
@@ -1407,11 +1509,37 @@ fn evidence(
             if b.owner != inst.origin {
                 continue;
             }
-            if b.trait_name == trait_name && vars.get(b.param) == ty && bi < inst.en {
-                return u64_at(in p.plan.evs, wrapping_add(inst.e0, bi));
+            if b.trait_name == trait_name
+                && (param == NONE32 || b.param == param)
+                && vars.get(b.param) == ty
+                && bi < inst.en
+            {
+                if trait_type == NONE32
+                    || (b.trait_type != NONE32
+                        && substitute(inout types, b.trait_type, in vars) == trait_type)
+                {
+                    return u64_at(in p.plan.evs, wrapping_add(inst.e0, bi));
+                }
             }
             bi = wrapping_add(bi, 1);
         }
+    }
+    NONE64
+}
+
+// Ordinary Pact calls can resolve additional evidence at their own scope.
+fn evidence(
+    in p: Planner,
+    in tr: TraitInfo,
+    inout types: Types,
+    ctx: u32,
+    trait_name: u32,
+    ty: u32,
+    span: u64
+) -> u64 {
+    let stored = instance_evidence(in p, in tr, inout types, ctx, trait_name, NONE32, NONE32, ty);
+    if stored != NONE64 {
+        return stored;
     }
     select_conf(in tr, inout types, trait_name, NONE32, ty, span)
 }
@@ -1436,7 +1564,35 @@ fn callee_evidence(
         if b.owner != callee {
             continue;
         }
-        let ev = evidence(in p, in tr, inout types, ctx, b.trait_name, cvars.get(b.param), span);
+        let receiver = cvars.get(b.param);
+        let ev = if b.trait_type == NONE32 {
+            evidence(in p, in tr, inout types, ctx, b.trait_name, receiver, span)
+        } else {
+            let application = substitute(inout types, b.trait_type, in cvars);
+            let stored = instance_evidence(
+                in p,
+                in tr,
+                inout types,
+                ctx,
+                b.trait_name,
+                application,
+                NONE32,
+                receiver
+            );
+            if stored != NONE64 {
+                stored
+            } else {
+                select_conf_application(
+                    in tr,
+                    inout types,
+                    b.trait_name,
+                    application,
+                    NONE32,
+                    receiver,
+                    span
+                )
+            }
+        };
         if ev == NONE64 {
             break;
         }
@@ -1445,45 +1601,169 @@ fn callee_evidence(
     r#out
 }
 
+fn bound_stream_method(
+    in p: Planner,
+    in a: IrAst,
+    in tr: TraitInfo,
+    in names: Names,
+    inout types: Types,
+    in world: World,
+    ctx: u32,
+    caller: FnR,
+    receiver: u32,
+    call: TraitCall,
+    in caller_vars: Vars
+) -> u32 {
+    let param = types.name(call.recv);
+    let bounds = bounds_new();
+    let mut mode_valid = false;
+    for i in 0..caller.generic_count {
+        let generic = a.generic(wrapping_add(caller.generic_start, i));
+        if !generic.is_row {
+            let actual = caller_vars.get(generic.name);
+            if actual != NONE32 {
+                if mode_of(inout types, in names, in world, actual, in bounds) > generic.bound {
+                    return NONE32;
+                }
+                if generic.name == param && actual == receiver {
+                    mode_valid = true;
+                }
+            }
+        }
+    }
+    if !mode_valid {
+        return NONE32;
+    }
+    let application = if call.stream_bound == NONE32 {
+        NONE32
+    } else {
+        substitute(inout types, call.stream_bound, in caller_vars)
+    };
+    if application != NONE32 && mentions_generic(in a, in types, in caller, application) {
+        return NONE32;
+    }
+    let conf = instance_evidence(
+        in p,
+        in tr,
+        inout types,
+        ctx,
+        call.trait_name,
+        application,
+        param,
+        receiver
+    );
+    let target = conf_fn(in tr, conf, call.method);
+    if target == NONE32 || has_pact_bounds(in tr, target) {
+        return NONE32;
+    }
+    let (member, pass) = if call.site == TraitCallSite::StreamConvert {
+        (INTO_STREAM, TyPass::Sink)
+    } else {
+        (STREAM_NEXT, TyPass::Inout)
+    };
+    let stub = bound_stream_signature(
+        in a,
+        in tr,
+        in names,
+        inout types,
+        in world,
+        in bounds,
+        call.trait_name,
+        application,
+        call.target
+    );
+    if stub.name == NONE32 {
+        return NONE32;
+    }
+    let expected = match stream_method(
+        in a,
+        in names,
+        inout types,
+        in world,
+        receiver,
+        in member,
+        pass,
+        stub,
+        in bounds
+    ) {
+        Option::Some(method) => method,
+        Option::None => return NONE32,
+    };
+    let actual = match stream_method(
+        in a,
+        in names,
+        inout types,
+        in world,
+        receiver,
+        in member,
+        pass,
+        stream_target(target),
+        in bounds
+    ) {
+        Option::Some(method) => method,
+        Option::None => return NONE32,
+    };
+    if actual.result != expected.result
+        || !stream_effects_available(in types, actual.effects, expected.effects, types.empty_row)
+    {
+        return NONE32;
+    }
+    target
+}
+
 fn visit_stream_pact(
     inout p: Planner,
     in a: IrAst,
     in tr: TraitInfo,
     inout names: Names,
     inout types: Types,
+    in world: World,
     ctx: u32,
     caller: FnR,
     call: TraitCall,
     in caller_vars: Vars
 ) {
-    let method = match fn_of(in a, call.target) {
-        Option::Some(method) => method,
-        Option::None => return,
-    };
-    let mut target = call.target;
-    let specialize = method.generic_count != 0;
-    if specialize {
-        // The first check admits receiver-inferred generic stream calls
-        // that have mode bounds only. The loop stores the concrete function.
-        let receiver = substitute(inout types, call.recv, in caller_vars);
-        if mentions_generic(in a, in types, in caller, receiver) || has_pact_bounds(in tr, target) {
-            return;
-        }
-        let bound = match stream_receiver_vars(in a, in types, method, receiver) {
-            Option::Some(bound) => bound,
-            Option::None => return,
-        };
-        let evidence = ChunkSeq::new[u64]();
-        target = instance(
-            inout p,
+    let receiver = substitute(inout types, call.recv, in caller_vars);
+    let target = if call.stub {
+        bound_stream_method(
+            in p,
             in a,
             in tr,
-            inout names,
-            in types,
-            target,
-            in bound,
-            in evidence
-        );
+            in names,
+            inout types,
+            in world,
+            ctx,
+            caller,
+            receiver,
+            call,
+            in caller_vars
+        )
+    } else {
+        call.target
+    };
+    let mut selected = NONE32;
+    let mut specialize = false;
+    if let Option::Some(method) = fn_of(in a, target) {
+        if method.generic_count == 0 {
+            selected = target;
+        } else if !mentions_generic(in a, in types, in caller, receiver)
+            && !has_pact_bounds(in tr, target)
+        {
+            if let Option::Some(bound) = stream_receiver_vars(in a, in types, method, receiver) {
+                let evidence = ChunkSeq::new[u64]();
+                selected = instance(
+                    inout p,
+                    in a,
+                    in tr,
+                    inout names,
+                    in types,
+                    target,
+                    in bound,
+                    in evidence
+                );
+                specialize = true;
+            }
+        }
     }
     push_rename(
         inout p,
@@ -1491,8 +1771,8 @@ fn visit_stream_pact(
         call.s0,
         call.s1,
         call.site,
-        target,
-        first_pass(in a, call.target),
+        selected,
+        first_pass(in a, target),
         specialize
     );
 }
@@ -1506,6 +1786,7 @@ fn visit(
     in r#out: TraitCalls,
     inout names: Names,
     inout types: Types,
+    in world: World,
     ctx: u32,
     fsym: u32,
     in vars: Vars
@@ -1529,6 +1810,19 @@ fn visit(
             let stub = vtable_stub_name(inout names, c.trait_name, c.method);
             mark_boxed(inout p.plan, c.trait_name);
             push_rename(inout p, ctx, c.s0, c.s1, c.site, stub, first_pass(in a, c.target), false);
+        } else if c.site != TraitCallSite::Explicit {
+            visit_stream_pact(
+                inout p,
+                in a,
+                in tr,
+                inout names,
+                inout types,
+                in world,
+                ctx,
+                f,
+                c,
+                in vars
+            );
         } else if c.stub {
             let recv = substitute(inout types, c.recv, in vars);
             if mentions_generic(in a, in types, in f, recv) {
@@ -1575,8 +1869,6 @@ fn visit(
                     false
                 );
             }
-        } else if c.site != TraitCallSite::Explicit {
-            visit_stream_pact(inout p, in a, in tr, inout names, inout types, ctx, f, c, in vars);
         } else if !needs_instance(in tr, c.target) {
             push_rename(
                 inout p,
@@ -1777,7 +2069,8 @@ pub fn mono_plan(
     in tr: TraitInfo,
     in r#out: TraitCalls,
     inout names: Names,
-    inout types: Types
+    inout types: Types,
+    in world: World
 ) -> Option[MonoPlan] {
     let mut plan = mono_plan_new();
     plan.active = true;
@@ -1840,7 +2133,18 @@ pub fn mono_plan(
         if !f.has_body {
             continue;
         }
-        visit(inout p, in a, in tr, in r#out, inout names, inout types, 0, f.name, in empty);
+        visit(
+            inout p,
+            in a,
+            in tr,
+            in r#out,
+            inout names,
+            inout types,
+            in world,
+            0,
+            f.name,
+            in empty
+        );
     }
     let mut wi: u64 = 0;
     loop {
@@ -1855,7 +2159,18 @@ pub fn mono_plan(
         wi = wrapping_add(wi, 1);
         let inst = inst_at(in p.plan, wrapping_sub(w(ctx), 1));
         let vars = inst_vars(in p.plan, ctx);
-        visit(inout p, in a, in tr, in r#out, inout names, inout types, ctx, inst.origin, in vars);
+        visit(
+            inout p,
+            in a,
+            in tr,
+            in r#out,
+            inout names,
+            inout types,
+            in world,
+            ctx,
+            inst.origin,
+            in vars
+        );
     }
     let Planner {
         plan: done,

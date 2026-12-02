@@ -35,7 +35,7 @@ use @vesper/check-data::types::{
 };
 use @vesper/check-data::util::{copy_seq, n32, push_decimal, u8_at, u32_at, u64_at, w};
 use @vesper/check-data::world::{
-    Known, SpanRow, World, bounds_new, constructor, field_step, mode_of, world_new
+    Bounds, Known, SpanRow, World, bounds_new, constructor, field_step, mode_of, world_new
 };
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/wasm-backend::ir::{CallRow, Pair};
@@ -46,9 +46,10 @@ use @vesper/place-ir-lower::ast::{
     handler_parameters, handler_return_input
 };
 use @vesper/place-ir-lower::ops::{
-    INTO_STREAM, STREAM_NEXT, OwnedStream, generator_copy_arguments, owned_stream,
-    owned_stream_targets, resolve_seq_call, resolve_tiled, seq_element_pass,
-    stream_effects_available, stream_method
+    INTO_STREAM, INVALID_STREAM_DISPATCH, STREAM_NEXT, OwnedStream, StreamTarget,
+    generator_copy_arguments, has_stream_dispatch, owned_stream, owned_stream_targets,
+    resolve_seq_call, resolve_tiled, seq_element_pass, stream_effects_available, stream_method,
+    stream_target
 };
 use self::box_types::{
     check_box_call, exact_nullary_argument, record_box_coercion, refine_nullary_arguments
@@ -62,9 +63,10 @@ use self::facts::{LOOP_BREAKS, LOOP_NEVER_BREAKS, loop_break_values, loop_breaks
 use self::vector_types::{ARRAY_SET_ARGS, array_element, check_array_set, check_vector_call};
 use self::tables::{int_fits, int_kind};
 use self::traits::{
-    BoxCo, GenCall, TraitCall, TraitCallSite, TraitCalls, TraitInfo, boxed_trait, bound_stub,
-    conf_fn, fn_of as find_fn, has_pact_bounds, is_object, mentions_generic, select_conf,
-    split_last_colon, stub_of, stub_trait, trait_calls_new, trait_index, trait_info_new
+    BoxCo, GenCall, TraitCall, TraitCallSite, TraitCalls, TraitInfo, boxed_trait, bound_method,
+    bound_stream_signature, bound_stub, conf_fn, fn_of as find_fn, has_pact_bounds, is_object,
+    mentions_generic, select_conf, split_last_colon, stub_of, stub_trait, trait_calls_new,
+    trait_index, trait_info_new
 };
 use self::sugar_policy::{
     CODEGEN_EFFECT_DENIED, POLICY_BAD_METADATA, POLICY_OK, PolicyFailure, PolicyInputs, PolicySpan,
@@ -1929,50 +1931,97 @@ fn check_stream_row(inout tc: Tc, e: Ex, effects: u32) {
     }
 }
 
-fn stream_pact(inout tc: Tc, in a: Ast, receiver: u32, in member: Str, start: u64) -> u32 {
+fn stream_pact(inout tc: Tc, in a: Ast, receiver: u32, in member: Str, start: u64) -> StreamTarget {
     let method = tc.names.lookup(in member.as_bytes());
     if method == NONE32 {
-        return NONE32;
+        return stream_target(NONE32);
+    }
+    if is_own_generic(in tc, in a, receiver) {
+        let (stub, bound) = match bound_method(
+            in tc.tr,
+            tc.cur_fn,
+            tc.types.name(receiver),
+            method
+        ) {
+            Option::Some(found) => found,
+            Option::None => return stream_target(NONE32),
+        };
+        let bounds = stream_mode_bounds(in tc, in a);
+        return bound_stream_signature(
+            in a,
+            in tc.tr,
+            in tc.names,
+            inout tc.types,
+            in tc.world,
+            in bounds,
+            bound.trait_name,
+            bound.trait_type,
+            stub
+        );
     }
     let conf = select_conf(in tc.tr, inout tc.types, NONE32, method, receiver, start);
     let target = conf_fn(in tc.tr, conf, method);
     if let Option::Some(method) = find_fn(in a, target) {
         if method.generic_count != 0 {
             if has_pact_bounds(in tc.tr, target) {
-                return NONE32;
+                return stream_target(NONE32);
             }
             if let Option::Some(caller) = find_fn(in a, tc.cur_fn) {
                 if mentions_generic(in a, in tc.types, in caller, receiver) {
-                    return NONE32;
+                    return stream_target(NONE32);
                 }
             }
         }
     }
-    target
+    stream_target(target)
 }
 
-fn record_stream_pact(inout tc: Tc, at: Ex, receiver: u32, target: u32, in member: Str, site: u8) {
-    if target != NONE32 {
+fn record_stream_pact(
+    inout tc: Tc,
+    at: Ex,
+    receiver: u32,
+    target: StreamTarget,
+    in member: Str,
+    site: u8
+) {
+    if target.name != NONE32 {
+        let trait_name = if target.bound_stub {
+            stub_trait(in tc.tr, target.name)
+        } else {
+            NONE32
+        };
         tc.trait_calls.calls.push(TraitCall {
             s0: at.s0,
             s1: at.s1,
             site,
             caller: tc.cur_fn,
-            target,
+            target: target.name,
             recv: receiver,
-            stub: false,
+            stub: target.bound_stub,
             boxed: false,
-            trait_name: NONE32,
+            trait_name,
+            stream_bound: target.bound_type,
             method: tc.names.lookup(in member.as_bytes())
         });
     }
 }
 
-// Stage 1 selects concrete methods with ordinary Pact lookup. Stage 2
+fn stream_mode_bounds(in tc: Tc, in a: Ast) -> Bounds {
+    let mut bounds = bounds_new();
+    for i in 0..tc.sugar_generic_count {
+        let generic = a.generic(wrapping_add(tc.sugar_generic_start, i));
+        if !generic.is_row {
+            bounds.set(generic.name, generic.bound);
+        }
+    }
+    bounds
+}
+
+// Stage 1 selects methods with ordinary Pact lookup. Stage 2
 // revalidates their signatures and ownership via the shared stream resolver.
 fn checked_owned_stream(inout tc: Tc, in a: Ast, at: Ex, source: u32) -> Option[OwnedStream] {
     let inherent = owned_stream(in a, in tc.names, inout tc.types, in tc.world, at, source);
-    if !tc.tr.active || at.n != 0 || at.m != 0 {
+    if !tc.tr.active || has_stream_dispatch(at) {
         return inherent;
     }
     if let Option::Some(stream) = inherent {
@@ -1981,8 +2030,10 @@ fn checked_owned_stream(inout tc: Tc, in a: Ast, at: Ex, source: u32) -> Option[
         }
     }
     // A direct next wins over constructing another cursor.
+    let bounds = stream_mode_bounds(in tc, in a);
+    let no_target = stream_target(NONE32);
     let next = stream_pact(inout tc, in a, source, in STREAM_NEXT, at.s0);
-    if next != NONE32 {
+    if next.name != NONE32 {
         let direct = owned_stream_targets(
             in a,
             in tc.names,
@@ -1990,8 +2041,9 @@ fn checked_owned_stream(inout tc: Tc, in a: Ast, at: Ex, source: u32) -> Option[
             in tc.world,
             at,
             source,
-            NONE32,
-            next
+            no_target,
+            next,
+            in bounds
         );
         if direct.is_some() {
             record_stream_pact(
@@ -2008,15 +2060,22 @@ fn checked_owned_stream(inout tc: Tc, in a: Ast, at: Ex, source: u32) -> Option[
     if inherent.is_some() {
         return inherent;
     }
-    let with_inherent_conversion = converted_stream_pact(inout tc, in a, at, source, NONE32);
+    let with_inherent_conversion = converted_stream_pact(
+        inout tc,
+        in a,
+        at,
+        source,
+        no_target,
+        in bounds
+    );
     if with_inherent_conversion.is_some() {
         return with_inherent_conversion;
     }
     let convert = stream_pact(inout tc, in a, source, in INTO_STREAM, at.s0);
-    if convert == NONE32 {
+    if convert.name == NONE32 {
         return Option::None;
     }
-    converted_stream_pact(inout tc, in a, at, source, convert)
+    converted_stream_pact(inout tc, in a, at, source, convert, in bounds)
 }
 
 fn converted_stream_pact(
@@ -2024,7 +2083,8 @@ fn converted_stream_pact(
     in a: Ast,
     at: Ex,
     source: u32,
-    convert: u32
+    convert: StreamTarget,
+    in bounds: Bounds
 ) -> Option[OwnedStream] {
     let method = match stream_method(
         in a,
@@ -2034,7 +2094,8 @@ fn converted_stream_pact(
         source,
         in INTO_STREAM,
         TyPass::Sink,
-        convert
+        convert,
+        in bounds
     ) {
         Option::Some(method) => method,
         Option::None => return Option::None,
@@ -2047,7 +2108,8 @@ fn converted_stream_pact(
         at,
         source,
         convert,
-        NONE32
+        stream_target(NONE32),
+        in bounds
     );
     if inherent_next.is_some() {
         record_stream_pact(
@@ -2061,7 +2123,7 @@ fn converted_stream_pact(
         return inherent_next;
     }
     let next = stream_pact(inout tc, in a, method.result, in STREAM_NEXT, at.s0);
-    if next == NONE32 {
+    if next.name == NONE32 {
         return Option::None;
     }
     let found = owned_stream_targets(
@@ -2072,7 +2134,8 @@ fn converted_stream_pact(
         at,
         source,
         convert,
-        next
+        next,
+        in bounds
     );
     if found.is_some() {
         record_stream_pact(
@@ -4930,9 +4993,14 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         let sequence = tc.types.kind(it) == TyKind::Named
             && tc.types.arity(it) == 1
             && (tc.types.name(it) == tc.world.k.chunk_seq || tc.types.name(it) == tc.world.k.slice);
-        let elem = if ranged {
+        let elem = if e.x == INVALID_STREAM_DISPATCH {
+            note_callable_fault(inout tc, e);
             it
-        } else if (tc.types.kind(it) == TyKind::Tuple && tc.types.arity(it) > 0) || sequence {
+        } else if ranged {
+            it
+        } else if !has_stream_dispatch(e)
+            && ((tc.types.kind(it) == TyKind::Tuple && tc.types.arity(it) > 0) || sequence)
+        {
             default_type(inout tc.types, tc.types.arg(it, 0))
         } else {
             match checked_owned_stream(inout tc, in a, e, it) {
@@ -4959,7 +5027,12 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                     }
                     stream.item
                 },
-                Option::None => it,
+                Option::None => {
+                    if is_own_generic(in tc, in a, it) {
+                        note_callable_fault(inout tc, e);
+                    }
+                    it
+                },
             }
         };
         push_scope(inout tc);
@@ -6360,6 +6433,7 @@ fn keep_trait_call_rows(inout rows: TraitCalls, n: (u64, u64, u64, u64)) {
                 stub: r.stub,
                 boxed: r.boxed,
                 trait_name: r.trait_name,
+                stream_bound: r.stream_bound,
                 method: r.method
             });
         }
@@ -6413,6 +6487,7 @@ fn keep_trait_call_rows(inout rows: TraitCalls, n: (u64, u64, u64, u64)) {
                 stub: r.stub,
                 boxed: r.boxed,
                 trait_name: r.trait_name,
+                stream_bound: r.stream_bound,
                 method: r.method
             });
         }
@@ -7196,6 +7271,7 @@ fn trait_call(
         stub: stub,
         boxed: boxed,
         trait_name: tname,
+        stream_bound: NONE32,
         method: method
     });
     Option::Some(check_fn_call(inout tc, in a, f, recv, e, ce, expected))
