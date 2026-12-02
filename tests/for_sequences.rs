@@ -110,7 +110,7 @@ fn sum(sink left: u64, sink right: u64) -> u64 {
 }
 gen fn items() -> u64 {
     let mut value: u64 = 3;
-    let pair: (u64, u64) = (value, { value = 9; yield value; value });
+    let pair: (u64, u64) = (widen_u64(value), { value = 9; yield value; value });
     let (left, right) = pair;
     yield sum(sink left, sink { yield 2; right });
     yield sum(sink value, sink { value = 8; yield value; 2u64 });

@@ -1489,12 +1489,8 @@ pub(super) fn estimate_type(
                 estimate(operand)
             } else if op == "!" {
                 Type::named("bool")
-            } else if let Some((_, kind)) = vesper_core::numeric::conversion(op) {
-                Type::named(kind.name())
-            } else if let Some((_, kind)) = vesper_core::numeric::float::float_conversion(op) {
-                Type::named(kind.name())
             } else {
-                Type::Infer
+                conversion_result(op).unwrap_or(Type::Infer)
             }
         }
         ExprKind::Try(operand) => match estimate(operand) {
@@ -1520,10 +1516,21 @@ pub(super) fn estimate_type(
                 Type::Infer
             }
         }
-        ExprKind::Call { callee, .. } => match &callee.kind {
+        ExprKind::Call {
+            callee,
+            args,
+            types,
+        } => match &callee.kind {
             ExprKind::Name(function) => function_results
                 .get(function)
                 .cloned()
+                .or_else(|| {
+                    if args.len() == 1 && types.is_empty() && binding_type(function).is_none() {
+                        conversion_result(function)
+                    } else {
+                        None
+                    }
+                })
                 .unwrap_or(Type::Infer),
             ExprKind::Field(receiver, method) => {
                 let ty = estimate(receiver);
@@ -1537,6 +1544,15 @@ pub(super) fn estimate_type(
         ExprKind::Tuple(values) => Type::Tuple(values.iter().map(estimate).collect()),
         _ => Type::Infer,
     }
+}
+
+fn conversion_result(name: &str) -> Option<Type> {
+    vesper_core::numeric::conversion(name)
+        .map(|(_, kind)| Type::named(kind.name()))
+        .or_else(|| {
+            vesper_core::numeric::float::float_conversion(name)
+                .map(|(_, kind)| Type::named(kind.name()))
+        })
 }
 
 /// Visit references in an expression that stays in a single block, with
