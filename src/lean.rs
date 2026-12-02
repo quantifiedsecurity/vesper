@@ -226,7 +226,20 @@ pub(crate) fn try_action(operand: Term) -> Term {
     }
 }
 fn overflow_action() -> Term {
-    fail_action(Term::Ref(fixed_name(&["ArithOverflow", "mk"])))
+    fail_action(Term::Ref(fixed_name(&[
+        crate::numeric::OVERFLOW_TYPE,
+        "mk",
+    ])))
+}
+pub(crate) fn overflow_check(in_range: Term) -> DS {
+    DS::If {
+        condition: Term::Unary {
+            op: UnaryOp::BoolNot,
+            value: Box::new(in_range),
+        },
+        yes: vec![DS::Expr(overflow_action())],
+        no: None,
+    }
 }
 fn runtime_failure(variant: &str) -> Term {
     fail_action(Term::Ref(fixed_name(&[RUNTIME_ERROR_TYPE, variant])))
@@ -3332,14 +3345,7 @@ impl Generator<'_> {
         if self.world.overflow_ops.contains(&key)
             && let Some(ok) = kind.and_then(|k| in_range(op, k, left, right))
         {
-            checks.push(DS::If {
-                condition: Term::Unary {
-                    op: UnaryOp::BoolNot,
-                    value: Box::new(ok),
-                },
-                yes: vec![DS::Expr(overflow_action())],
-                no: None,
-            });
+            checks.push(overflow_check(ok));
         }
         checks
     }

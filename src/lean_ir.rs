@@ -361,14 +361,42 @@ fn checked_zero_divisor(
         return None;
     };
     let key = (instruction.span.start, instruction.span.end);
-    (instruction.fallible
-        && matches!(op.as_str(), "/" | "%")
-        && matches!(&instruction.ty, Type::Named(name, args) if args.is_empty()
-            && IntegerKind::from_name(name).is_some_and(|kind| !kind.wide()))
-        && matches!(failure, Some(Type::Named(name, args)) if name == crate::lean::RUNTIME_ERROR_TYPE && args.is_empty())
+    (matches!(op.as_str(), "/" | "%")
+        && checked_machine_kind(instruction).is_some()
+        && fails_with(failure, crate::lean::RUNTIME_ERROR_TYPE)
         && world.partial_ops.contains(&key)
         && !world.overflow_ops.contains(&key))
     .then_some(*divisor)
+}
+
+fn checked_machine_kind(instruction: &Instruction) -> Option<IntegerKind> {
+    let Type::Named(name, args) = &instruction.ty else {
+        return None;
+    };
+    if !instruction.fallible || !args.is_empty() {
+        return None;
+    }
+    IntegerKind::from_name(name).filter(|kind| !kind.wide())
+}
+
+fn fails_with(failure: Option<&Type>, expected: &str) -> bool {
+    matches!(failure, Some(Type::Named(name, args)) if name == expected && args.is_empty())
+}
+
+fn checked_binary_overflow(
+    world: &World,
+    instruction: &Instruction,
+    failure: Option<&Type>,
+) -> Option<IntegerKind> {
+    let key = (instruction.span.start, instruction.span.end);
+    if !matches!(&instruction.op, Op::Binary(op, ..) if matches!(op.as_str(), "+" | "-" | "*"))
+        || !fails_with(failure, crate::numeric::OVERFLOW_TYPE)
+        || world.partial_ops.contains(&key)
+        || !world.overflow_ops.contains(&key)
+    {
+        return None;
+    }
+    checked_machine_kind(instruction)
 }
 
 /// Return structured declarations, leaving rendering to the module boundary.
@@ -386,12 +414,18 @@ pub(crate) fn extract_function_nodes(
                     if name == RESULT_TYPE && matches!(args.as_slice(), [item, declared_error]
                         if item == &i.ty && declared_error == error));
             }
-            if checked_zero_divisor(world, i, failure).is_some() {
+            if checked_zero_divisor(world, i, failure).is_some()
+                || checked_binary_overflow(world, i, failure).is_some()
+            {
                 return false;
             }
+            // Match-arm binds can share the first arm expression's source
+            // span. Their own instruction never evaluates that expression.
+            let key = (i.span.start, i.span.end);
+            let source_failure = !matches!(i.op, Op::Bind { .. })
+                && (world.partial_ops.contains(&key) || world.overflow_ops.contains(&key));
             i.fallible
-                || world.partial_ops.contains(&(i.span.start, i.span.end))
-                || world.overflow_ops.contains(&(i.span.start, i.span.end))
+                || source_failure
                 || match &i.op {
                     Op::Handle { .. } | Op::Index(..) => true,
                     Op::Closure { .. } => failure.is_some(),
@@ -1122,6 +1156,11 @@ impl Emitter<'_> {
                 if let Some(divisor) = checked_zero_divisor(self.world, i, self.failure) {
                     self.sync_frame(out)?;
                     out.push(crate::lean::zero_divisor_check(value(divisor)?));
+                } else if let Some(kind) = checked_binary_overflow(self.world, i, self.failure) {
+                    let in_range = nodes::in_range(op, kind, value(*a)?, value(*b)?)
+                        .ok_or("missing Lean range check for generator arithmetic")?;
+                    self.sync_frame(out)?;
+                    out.push(crate::lean::overflow_check(in_range));
                 }
                 let op = crate::numeric::wrapping_intrinsic(op).unwrap_or(op);
                 if let Some(op) = match op {

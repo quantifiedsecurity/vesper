@@ -22,30 +22,30 @@ use self::ast::{
 };
 use self::build::{
     B, B_EXPLICIT, B_IMPLICIT, B_INSTANCE, D_DEF, K_DEF, K_PARTIAL, OP_ADD, OP_BOOL_AND, OP_BOOL_EQ,
-    OP_BOOL_NE, OP_BOOL_OR, OP_DIV, OP_GE, OP_GT, OP_LE, OP_LT, OP_MOD, OP_MUL, OP_SUB, OP_AND,
-    P_BOOL, P_INT, P_RECORD, P_STRING, RUNTIME_ERROR_TYPE, SYNC, T, T_BOOL, T_REF, T_STRING,
-    U_BOOL_NOT, U_NEG
+    OP_BOOL_NE, OP_BOOL_OR, OP_DIV, OP_GE, OP_GT, OP_LE, OP_LT, OP_MOD, OP_MUL, OP_SUB, P_BOOL,
+    P_INT, P_RECORD, P_STRING, RUNTIME_ERROR_TYPE, SYNC, T, T_BOOL, T_REF, T_STRING, U_BOOL_NOT,
+    U_NEG
 };
 use self::tm::{
     arrow, arrows, let_instance, match_stmt2, app, app1, app2, app3, app_args, arm, ascribe,
     assign as push_assign, bind_local, bind_pattern_stmt, binary, empty, explicit, anonymous,
     binder_sym, expr_stmt, extend, field as record_field, gapp1, gapp2, gapp3, get, global, global2,
     if_stmt, infer, ite, lambda, let_local, let_pattern, lref, match_term, named, named_arg,
-    named_arg_sym, nat, nat_u64, p_ctor, p_tuple, p_wild, p_bind, p_nat, pos, product, project,
+    named_arg_sym, nat_u64, p_ctor, p_tuple, p_wild, p_bind, p_nat, pos, product, project,
     project_fixed, pure, pair_get, record, rooted2, sequence, sref, tuple, tuple_get, unary, unit,
     update
 };
 use self::ty::{E_NONE, emit_ty, emit_ty_m, report, spells, ty_check, ty_error, ty_error_m};
 use self::cfg::{effectful_arrow, is_generator_next};
+use self::arithmetic::{
+    decide, in_range, int_kind, kind_signed, negative, op_is, overflow_action, overflow_check
+};
 use self::fn_input::{Fns, Sig};
 use self::emit::{
     LOOP_REFUSAL, X, adt_of, f32_bits, lookup_constructor, parse_index, put_u128, variant_of
 };
 
 const NONE64: u64 = 18446744073709551615;
-
-// Integer kinds: bits, plus 256 when signed; 0 is no kind.
-const SIGNED: u64 = 256;
 
 const INOUT_SLICE: Str = "Lean extraction does not model inout Slice arguments: they write through to their sequence";
 
@@ -939,55 +939,6 @@ fn never(in builder: B, in types: Types, ty: u32) -> bool {
     is_named(in builder, in types, ty, in "Never")
 }
 
-// `IntegerKind::from_type`.
-fn int_kind(in builder: B, in types: Types, ty: u32) -> u64 {
-    if ty == NONE32 {
-        return 0;
-    }
-    let node = types.node(ty);
-    if node.kind == TyKind::Lit {
-        if node.mode == 0 && wrapping_u64(node.lit) > 9223372036854775807 {
-            return 64;
-        }
-        return add(64, SIGNED);
-    }
-    if node.kind != TyKind::Named {
-        return 0;
-    }
-    let name = node.name;
-    if spells(in builder, name, in "u8") {
-        8
-    } else if spells(in builder, name, in "u16") {
-        16
-    } else if spells(in builder, name, in "u32") {
-        32
-    } else if spells(in builder, name, in "u64") || spells(in builder, name, in "usize") {
-        64
-    } else if spells(in builder, name, in "u128") {
-        128
-    } else if spells(in builder, name, in "i8") {
-        add(8, SIGNED)
-    } else if spells(in builder, name, in "i16") {
-        add(16, SIGNED)
-    } else if spells(in builder, name, in "i32") {
-        add(32, SIGNED)
-    } else if spells(in builder, name, in "i64") || spells(in builder, name, in "isize") {
-        add(64, SIGNED)
-    } else if spells(in builder, name, in "i128") {
-        add(128, SIGNED)
-    } else {
-        0
-    }
-}
-
-fn kind_bits(kind: u64) -> u64 {
-    kind & 255
-}
-
-fn kind_signed(kind: u64) -> bool {
-    (kind & SIGNED) != 0
-}
-
 // `ty(t)?` (`ty_monad_with_fip` over the ambient monad): checks, then
 // writes.
 fn ty(inout builder: B, in types: Types, in ctx: Y, inout gen: G, ty: u32) -> T {
@@ -1116,145 +1067,6 @@ fn ref2(inout builder: B, in first: Str, in second: Str) -> T {
 fn runtime_failure(inout builder: B, in variant: Str) -> T {
     let error_ref = ref2(inout builder, in RUNTIME_ERROR_TYPE, in variant);
     fail_action(inout builder, error_ref)
-}
-
-fn overflow_action(inout builder: B) -> T {
-    let error_ref = ref2(inout builder, in "ArithOverflow", in "mk");
-    fail_action(inout builder, error_ref)
-}
-
-fn decide(inout builder: B, prop: T) -> T {
-    gapp1(inout builder, in "Decidable", in "decide", prop)
-}
-
-fn nat_text(inout builder: B, in digits: Str) -> T {
-    nat(inout builder, in digits)
-}
-
-fn negative(inout builder: B, in digits: Str) -> T {
-    let magnitude = nat_text(inout builder, in digits);
-    unary(inout builder, U_NEG, magnitude)
-}
-
-fn max_text(kind: u64) -> Str {
-    let bits = kind_bits(kind);
-    if kind_signed(kind) {
-        if bits == 8 {
-            "127"
-        } else if bits == 16 {
-            "32767"
-        } else if bits == 32 {
-            "2147483647"
-        } else if bits == 64 {
-            "9223372036854775807"
-        } else {
-            "170141183460469231731687303715884105727"
-        }
-    } else if bits == 8 {
-        "255"
-    } else if bits == 16 {
-        "65535"
-    } else if bits == 32 {
-        "4294967295"
-    } else if bits == 64 {
-        "18446744073709551615"
-    } else {
-        "170141183460469231731687303715884105727"
-    }
-}
-
-fn min_text(kind: u64) -> Str {
-    let bits = kind_bits(kind);
-    if bits == 8 {
-        "128"
-    } else if bits == 16 {
-        "32768"
-    } else if bits == 32 {
-        "2147483648"
-    } else if bits == 64 {
-        "9223372036854775808"
-    } else {
-        "170141183460469231731687303715884105728"
-    }
-}
-
-fn op_is(in builder: B, op: u32, in text: Str) -> bool {
-    spells(in builder, op, in text)
-}
-
-// `in_range(op, kind, a, x)`; `ok` is false for None.
-fn in_range(inout builder: B, op: u32, neg: bool, kind: u64, a: T, x: T, inout ok: bool) -> T {
-    ok = true;
-    if !kind_signed(kind) {
-        if !neg && (op_is(in builder, op, in "+") || op_is(in builder, op, in "*")) {
-            let a_nat = project_fixed(inout builder, a, in "toNat");
-            let x_nat = project_fixed(inout builder, x, in "toNat");
-            let nat_result = binary(
-                inout builder,
-                if op_is(in builder, op, in "+") {
-                    OP_ADD
-                } else {
-                    OP_MUL
-                },
-                a_nat,
-                x_nat
-            );
-            let max_value = nat_text(inout builder, in max_text(kind));
-            let fits = binary(inout builder, OP_LE, nat_result, max_value);
-            return decide(inout builder, fits);
-        }
-        if !neg && op_is(in builder, op, in "-") {
-            let fits = binary(inout builder, OP_LE, x, a);
-            return decide(inout builder, fits);
-        }
-        if neg {
-            let zero = nat_u64(inout builder, 0);
-            return binary(inout builder, OP_BOOL_EQ, a, zero);
-        }
-        ok = false;
-        return a;
-    }
-    if !neg
-        && (op_is(in builder, op, in "+")
-            || op_is(in builder, op, in "-")
-            || op_is(in builder, op, in "*"))
-    {
-        let min = negative(inout builder, in min_text(kind));
-        let a_int = project_fixed(inout builder, a, in "toInt");
-        let x_int = project_fixed(inout builder, x, in "toInt");
-        let code = if op_is(in builder, op, in "+") {
-            OP_ADD
-        } else if op_is(in builder, op, in "-") {
-            OP_SUB
-        } else {
-            OP_MUL
-        };
-        let exact = binary(inout builder, code, a_int, x_int);
-        if kind_bits(kind) == 64 {
-            let check_sym = builder.intern(in "inI64");
-            let check_fn = sref(inout builder, check_sym);
-            return app1(inout builder, check_fn, exact);
-        }
-        let lo = binary(inout builder, OP_LE, min, exact);
-        let max_value = nat_text(inout builder, in max_text(kind));
-        let hi = binary(inout builder, OP_LE, exact, max_value);
-        let both = binary(inout builder, OP_AND, lo, hi);
-        return decide(inout builder, both);
-    }
-    if !neg && op_is(in builder, op, in "/") {
-        let min = negative(inout builder, in min_text(kind));
-        let one = negative(inout builder, in "1");
-        let a_is_min = binary(inout builder, OP_BOOL_EQ, a, min);
-        let x_is_minus_one = binary(inout builder, OP_BOOL_EQ, x, one);
-        let both = binary(inout builder, OP_BOOL_AND, a_is_min, x_is_minus_one);
-        return unary(inout builder, U_BOOL_NOT, both);
-    }
-    if neg {
-        let min = negative(inout builder, in min_text(kind));
-        return binary(inout builder, OP_BOOL_NE, a, min);
-    }
-    ok = false;
-    a
 }
 
 // `arith_term(op, kind, a, x)`.
@@ -2057,16 +1869,9 @@ fn failure_checks(
         r#out.push(builder.since(mark));
     }
     if overflow(in ctx, expr_id) && kind != 0 {
-        let mut ok = false;
-        let fits = in_range(inout builder, op, false, kind, left, right, inout ok);
-        if ok {
-            let cond = unary(inout builder, U_BOOL_NOT, fits);
-            let failure = overflow_action(inout builder);
-            let mut yes = empty();
-            let stmt = expr_stmt(inout builder, failure);
-            yes.push(stmt);
-            let check = if_stmt(inout builder, cond, in yes);
-            r#out.push(check);
+        match overflow_check(inout builder, op, kind, left, right) {
+            Option::Some(check) => r#out.push(check),
+            Option::None => {},
         }
     }
 }

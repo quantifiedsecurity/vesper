@@ -1,0 +1,223 @@
+// Integer range guards shared by the structured and CFG Lean extractors.
+
+use @vesper/check-data::types::{Types, TyKind};
+use @vesper/check-data::util::{add};
+use self::build::{
+    ARITH_OVERFLOW_TYPE, B, OP_ADD, OP_AND, OP_BOOL_AND, OP_BOOL_EQ, OP_BOOL_NE, OP_LE, OP_MUL,
+    OP_SUB, T, U_BOOL_NOT, U_NEG
+};
+use self::cfg::{NONE32};
+use self::tm::{
+    app1, binary, empty, expr_stmt, gapp1, if_stmt, nat, nat_u64, project_fixed, sref, unary
+};
+use self::ty::{spells};
+
+// Integer kinds encode the width and one signedness bit.
+const SIGNED: u64 = 256;
+const WIDTH_MASK: u64 = 255;
+const I64_MAX: u64 = 9223372036854775807;
+
+// `IntegerKind::from_type`.
+pub fn int_kind(in builder: B, in types: Types, ty: u32) -> u64 {
+    if ty == NONE32 {
+        return 0;
+    }
+    let node = types.node(ty);
+    if node.kind == TyKind::Lit {
+        if node.mode == 0 && wrapping_u64(node.lit) > I64_MAX {
+            return 64;
+        }
+        return add(64, SIGNED);
+    }
+    if node.kind != TyKind::Named {
+        return 0;
+    }
+    let name = node.name;
+    if spells(in builder, name, in "u8") {
+        8
+    } else if spells(in builder, name, in "u16") {
+        16
+    } else if spells(in builder, name, in "u32") {
+        32
+    } else if spells(in builder, name, in "u64") || spells(in builder, name, in "usize") {
+        64
+    } else if spells(in builder, name, in "u128") {
+        128
+    } else if spells(in builder, name, in "i8") {
+        add(8, SIGNED)
+    } else if spells(in builder, name, in "i16") {
+        add(16, SIGNED)
+    } else if spells(in builder, name, in "i32") {
+        add(32, SIGNED)
+    } else if spells(in builder, name, in "i64") || spells(in builder, name, in "isize") {
+        add(64, SIGNED)
+    } else if spells(in builder, name, in "i128") {
+        add(128, SIGNED)
+    } else {
+        0
+    }
+}
+
+fn kind_bits(kind: u64) -> u64 {
+    kind & WIDTH_MASK
+}
+
+pub fn kind_signed(kind: u64) -> bool {
+    (kind & SIGNED) != 0
+}
+
+pub fn decide(inout builder: B, prop: T) -> T {
+    gapp1(inout builder, in "Decidable", in "decide", prop)
+}
+
+fn nat_text(inout builder: B, in digits: Str) -> T {
+    nat(inout builder, in digits)
+}
+
+pub fn negative(inout builder: B, in digits: Str) -> T {
+    let magnitude = nat_text(inout builder, in digits);
+    unary(inout builder, U_NEG, magnitude)
+}
+
+fn max_text(kind: u64) -> Str {
+    let bits = kind_bits(kind);
+    if kind_signed(kind) {
+        if bits == 8 {
+            "127"
+        } else if bits == 16 {
+            "32767"
+        } else if bits == 32 {
+            "2147483647"
+        } else if bits == 64 {
+            "9223372036854775807"
+        } else {
+            "170141183460469231731687303715884105727"
+        }
+    } else if bits == 8 {
+        "255"
+    } else if bits == 16 {
+        "65535"
+    } else if bits == 32 {
+        "4294967295"
+    } else if bits == 64 {
+        "18446744073709551615"
+    } else {
+        "170141183460469231731687303715884105727"
+    }
+}
+
+fn min_text(kind: u64) -> Str {
+    let bits = kind_bits(kind);
+    if bits == 8 {
+        "128"
+    } else if bits == 16 {
+        "32768"
+    } else if bits == 32 {
+        "2147483648"
+    } else if bits == 64 {
+        "9223372036854775808"
+    } else {
+        "170141183460469231731687303715884105728"
+    }
+}
+
+pub fn op_is(in builder: B, op: u32, in text: Str) -> bool {
+    spells(in builder, op, in text)
+}
+
+// `in_range(op, kind, a, x)`; `ok` is false for None.
+pub fn in_range(inout builder: B, op: u32, neg: bool, kind: u64, a: T, x: T, inout ok: bool) -> T {
+    ok = true;
+    if !kind_signed(kind) {
+        if !neg && (op_is(in builder, op, in "+") || op_is(in builder, op, in "*")) {
+            let a_nat = project_fixed(inout builder, a, in "toNat");
+            let x_nat = project_fixed(inout builder, x, in "toNat");
+            let nat_result = binary(
+                inout builder,
+                if op_is(in builder, op, in "+") {
+                    OP_ADD
+                } else {
+                    OP_MUL
+                },
+                a_nat,
+                x_nat
+            );
+            let max_value = nat_text(inout builder, in max_text(kind));
+            let fits = binary(inout builder, OP_LE, nat_result, max_value);
+            return decide(inout builder, fits);
+        }
+        if !neg && op_is(in builder, op, in "-") {
+            let fits = binary(inout builder, OP_LE, x, a);
+            return decide(inout builder, fits);
+        }
+        if neg {
+            let zero = nat_u64(inout builder, 0);
+            return binary(inout builder, OP_BOOL_EQ, a, zero);
+        }
+        ok = false;
+        return a;
+    }
+    if !neg
+        && (op_is(in builder, op, in "+")
+            || op_is(in builder, op, in "-")
+            || op_is(in builder, op, in "*"))
+    {
+        let min = negative(inout builder, in min_text(kind));
+        let a_int = project_fixed(inout builder, a, in "toInt");
+        let x_int = project_fixed(inout builder, x, in "toInt");
+        let code = if op_is(in builder, op, in "+") {
+            OP_ADD
+        } else if op_is(in builder, op, in "-") {
+            OP_SUB
+        } else {
+            OP_MUL
+        };
+        let exact = binary(inout builder, code, a_int, x_int);
+        if kind_bits(kind) == 64 {
+            let check_sym = builder.intern(in "inI64");
+            let check_fn = sref(inout builder, check_sym);
+            return app1(inout builder, check_fn, exact);
+        }
+        let lo = binary(inout builder, OP_LE, min, exact);
+        let max_value = nat_text(inout builder, in max_text(kind));
+        let hi = binary(inout builder, OP_LE, exact, max_value);
+        let both = binary(inout builder, OP_AND, lo, hi);
+        return decide(inout builder, both);
+    }
+    if !neg && op_is(in builder, op, in "/") {
+        let min = negative(inout builder, in min_text(kind));
+        let one = negative(inout builder, in "1");
+        let a_is_min = binary(inout builder, OP_BOOL_EQ, a, min);
+        let x_is_minus_one = binary(inout builder, OP_BOOL_EQ, x, one);
+        let both = binary(inout builder, OP_BOOL_AND, a_is_min, x_is_minus_one);
+        return unary(inout builder, U_BOOL_NOT, both);
+    }
+    if neg {
+        let min = negative(inout builder, in min_text(kind));
+        return binary(inout builder, OP_BOOL_NE, a, min);
+    }
+    ok = false;
+    a
+}
+
+pub fn overflow_action(inout builder: B) -> T {
+    let mark = builder.at();
+    builder.fail_action_prefix();
+    builder.named2(in ARITH_OVERFLOW_TYPE, in "mk");
+    builder.fail_action_end();
+    builder.since(mark)
+}
+
+pub fn overflow_check(inout builder: B, op: u32, kind: u64, left: T, right: T) -> Option[T] {
+    let mut ok = false;
+    let fits = in_range(inout builder, op, false, kind, left, right, inout ok);
+    if !ok {
+        return Option::None;
+    }
+    let condition = unary(inout builder, U_BOOL_NOT, fits);
+    let failure = overflow_action(inout builder);
+    let mut yes = empty();
+    let statement = expr_stmt(inout builder, failure);
+    yes.push(statement);
+    Option::Some(if_stmt(inout builder, condition, in yes))
+}

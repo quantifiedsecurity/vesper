@@ -147,6 +147,17 @@ fn generator_division_and_remainder_fuse_on_zero_in_lean() {
 }
 
 #[test]
+fn generator_binary_overflow_raises_and_fuses_in_lean() {
+    assert_eq!(
+        agrees_with_proofs(
+            include_str!("fixtures/lean_extract/generator_overflow.ves"),
+            &[]
+        ),
+        "6"
+    );
+}
+
+#[test]
 fn early_return_preserves_current_inout_state_in_lean() {
     agrees(
         r#"

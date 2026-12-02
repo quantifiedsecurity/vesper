@@ -15,6 +15,7 @@ use @vesper/check-data::types::{Types, substitute, TyKind, TyPass};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
 use @vesper/check-data::world::{Adt, Variant, World, constructor};
 use @vesper/place-ir::{InstRow, Program};
+use self::arithmetic::{int_kind, overflow_check};
 use self::build::{
     B, B_EXPLICIT, B_IMPLICIT, B_INSTANCE, D_DEF, FAIL_CLASS, K_PARTIAL, OP_ADD, OP_BOOL_AND,
     OP_BOOL_EQ, OP_BOOL_NE, OP_BOOL_OR, OP_DIV, OP_GE, OP_GT, OP_LE, OP_LT, OP_MOD, OP_MUL, OP_SUB,
@@ -26,8 +27,8 @@ use self::ty::{emit_ty, spells, ty_check};
 use self::fn_input::{Fns, Sig, SigParam};
 use self::cfg::{
     ARG_WORDS, Fun, NONE32, NONE64, arg_at, arm_bindings, block_has, block_params, fun, liveness,
-    checked_zero_divisor, generator_failure, is_fail_raise, is_replace, pattern_end,
-    reachable_blocks, set_next, takes
+    checked_binary_overflow, checked_zero_divisor, generator_failure, is_fail_raise, is_replace,
+    pattern_end, reachable_blocks, set_next, takes
 };
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
 
@@ -1239,6 +1240,29 @@ fn raise(inout builder: B, in env: X, in emitter: S, inst: InstRow) {
     value(inout builder, env.program.op(inc(arg_at(inc(inst.a), 0))));
 }
 
+fn binary_overflow_guard(inout builder: B, in types: Types, in program: Program, inst: InstRow) {
+    let op = n32(program.op(inst.a));
+    let kind = int_kind(in builder, in types, inst.ty);
+    let scratch = builder.at();
+    value(inout builder, program.op(inc(inst.a)));
+    let left = builder.since(scratch);
+    let right_at = builder.at();
+    value(inout builder, program.op(add(inst.a, 2)));
+    let right = builder.since(right_at);
+    match overflow_check(inout builder, op, kind, left, right) {
+        Option::Some(check) => {
+            // Keep only the finished statement in the block's word stream.
+            let statement = builder.cut(check.a);
+            builder.words.truncate(scratch);
+            builder.paste(in statement);
+        },
+        Option::None => {
+            builder.words.truncate(scratch);
+            builder.fail(in "missing Lean range check for generator arithmetic");
+        },
+    }
+}
+
 // Statements of instruction `inst`; returns how many.
 fn instruction(
     inout builder: B,
@@ -1404,11 +1428,23 @@ fn instruction(
         inst,
         emitter.failure
     );
-    if divisor != NONE64 {
+    let overflow = checked_binary_overflow(
+        in env.program,
+        in builder.names,
+        in types,
+        in env.world,
+        inst,
+        emitter.failure
+    );
+    if divisor != NONE64 || overflow {
         sync_frame(inout builder, in emitter);
+    }
+    if divisor != NONE64 {
         builder.zero_divisor_prefix();
         value(inout builder, divisor);
         builder.zero_divisor_end();
+    } else if overflow {
+        binary_overflow_guard(inout builder, in types, in env.program, inst);
     }
     let_dest(inout builder, in types, in env, inst);
     if op == Op::Const {
@@ -1547,7 +1583,7 @@ fn instruction(
         }
     }
     let_dest_end(inout builder, in types, in env, inst);
-    if divisor == NONE64 {
+    if divisor == NONE64 && !overflow {
         1
     } else {
         inc(SYNC_AND_CALL_STATEMENTS)
