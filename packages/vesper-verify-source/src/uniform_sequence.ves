@@ -1,0 +1,309 @@
+// A fresh builtin sequence has length zero regardless of reserved capacity.
+// Its first resize gives length L and value V at every index in [0,L).
+// Bind L and V from the checked body before comparing either postcondition.
+use self::boolean_contract::{Parser, Report, advance, erase_span, kind, take_word, unlocated};
+use self::word_contract::RESULT_NAME;
+use self::slice_word::CHUNK_SEQ;
+use @vesper/front::lex::{token_end, token_sym};
+use @vesper/front::util::w32;
+use @vesper/front::kinds::{k_eof, k_lower};
+use @vesper/coma::contract::{INVALID, REFUTED, VERIFIED};
+use @vesper/check-lower-input::lowered_from_source;
+use @vesper/place-ir::PoolKind;
+
+const ENSURES: Str = "ensures";
+const WORD_ELEMENT: Str = "u32";
+const BOOL_ELEMENT: Str = "bool";
+pub const WITH_CAPACITY: Str = "with_capacity";
+const RESIZE: Str = "resize";
+const LOWERED_CAPACITY: Str = "WithCapacity";
+const LOWERED_RESIZE: Str = "Resize";
+const CAPACITY_OP: u64 = 0;
+const RESIZE_OP: u64 = 1;
+const OP_COUNT: u64 = 2;
+
+fn ident(inout p: Parser, in src: Slice[u8]) -> Option[u32] {
+    if kind(in p) != k_lower() || self::boolean_contract::spells(in p, in src, in RESULT_NAME) {
+        return Option::None;
+    }
+    let symbol = token_sym(in p.tokens, p.pos);
+    advance(inout p);
+    Option::Some(symbol)
+}
+
+fn sym(inout p: Parser, s: u32) -> bool {
+    if kind(in p) != k_lower() || token_sym(in p.tokens, p.pos) != s {
+        return false;
+    }
+    advance(inout p);
+    true
+}
+
+fn generic_arg(inout p: Parser, in src: Slice[u8], in element: Str) -> bool {
+    take_word(inout p, in src, in "[")
+        && take_word(inout p, in src, in element)
+        && take_word(inout p, in src, in "]")
+}
+
+fn result_len(inout p: Parser, in src: Slice[u8]) -> bool {
+    take_word(inout p, in src, in RESULT_NAME)
+        && take_word(inout p, in src, in ".")
+        && take_word(inout p, in src, in "len")
+        && take_word(inout p, in src, in "(")
+        && take_word(inout p, in src, in ")")
+}
+
+fn result_read(inout p: Parser, in src: Slice[u8], index: u32) -> bool {
+    take_word(inout p, in src, in RESULT_NAME)
+        && take_word(inout p, in src, in "[")
+        && sym(inout p, index)
+        && take_word(inout p, in src, in "]")
+}
+
+fn each_element(inout p: Parser, in src: Slice[u8], length: u32, fill: u32) -> bool {
+    if !(take_word(inout p, in src, in ENSURES)
+        && take_word(inout p, in src, in self::boolean_contract::UNIVERSAL)
+        && take_word(inout p, in src, in "(")
+        && take_word(inout p, in src, in "|"))
+    {
+        return false;
+    }
+    let index = match ident(inout p, in src) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    if index == length || index == fill {
+        return false;
+    }
+    if !(take_word(inout p, in src, in ":")
+        && take_word(inout p, in src, in self::integer_contract::INT_TYPE)
+        && take_word(inout p, in src, in "|")
+        && take_word(inout p, in src, in "#")
+        && take_word(inout p, in src, in "[")
+        && take_word(inout p, in src, in self::integer_binders::TRIGGER)
+        && take_word(inout p, in src, in "("))
+    {
+        return false;
+    }
+    if !result_read(inout p, in src, index) {
+        return false;
+    }
+    if !(take_word(inout p, in src, in ")")
+        && take_word(inout p, in src, in "]")
+        && take_word(inout p, in src, in "(")
+        && take_word(inout p, in src, in "0")
+        && take_word(inout p, in src, in "<="))
+    {
+        return false;
+    }
+    if !(sym(inout p, index)
+        && take_word(inout p, in src, in "&&")
+        && sym(inout p, index)
+        && take_word(inout p, in src, in "<")
+        && result_len(inout p, in src))
+    {
+        return false;
+    }
+    if !(take_word(inout p, in src, in ")")
+        && take_word(inout p, in src, in "==")
+        && take_word(inout p, in src, in ">"))
+    {
+        return false;
+    }
+    result_read(inout p, in src, index)
+        && take_word(inout p, in src, in "==")
+        && sym(inout p, fill)
+        && take_word(inout p, in src, in ")")
+}
+
+copy struct Uniform {
+    parameter_length: bool,
+    parameter_value: bool
+}
+
+fn body(
+    inout p: Parser,
+    in src: Slice[u8],
+    in element: Str,
+    length: u32,
+    fill: u32
+) -> Option[Uniform] {
+    if !(take_word(inout p, in src, in "{")
+        && take_word(inout p, in src, in "let")
+        && take_word(inout p, in src, in "mut"))
+    {
+        return Option::None;
+    }
+    let local = ident(inout p, in src)?;
+    if local == length
+        || local == fill
+        || !take_word(inout p, in src, in ":")
+        || !take_word(inout p, in src, in CHUNK_SEQ)
+        || !generic_arg(inout p, in src, in element)
+    {
+        return Option::None;
+    }
+    if !(take_word(inout p, in src, in "=")
+        && take_word(inout p, in src, in CHUNK_SEQ)
+        && take_word(inout p, in src, in "::")
+        && take_word(inout p, in src, in WITH_CAPACITY))
+    {
+        return Option::None;
+    }
+    if !(generic_arg(inout p, in src, in element)
+        && take_word(inout p, in src, in "(")
+        && (sym(inout p, length) || take_word(inout p, in src, in "0"))
+        && take_word(inout p, in src, in ")")
+        && take_word(inout p, in src, in ";")
+        && sym(inout p, local))
+    {
+        return Option::None;
+    }
+    if !(take_word(inout p, in src, in ".")
+        && take_word(inout p, in src, in RESIZE)
+        && take_word(inout p, in src, in "("))
+    {
+        return Option::None;
+    }
+    let uses_length = sym(inout p, length);
+    if (!uses_length && !take_word(inout p, in src, in "0"))
+        || !take_word(inout p, in src, in ",")
+    {
+        return Option::None;
+    }
+    let uses_fill = sym(inout p, fill);
+    if !uses_fill {
+        let is_bool = element.as_bytes().eq(in BOOL_ELEMENT.as_bytes());
+        let literal = if is_bool {
+            take_word(inout p, in src, in "true") || take_word(inout p, in src, in "false")
+        } else {
+            take_word(inout p, in src, in "0")
+        };
+        if !literal {
+            return Option::None;
+        }
+    }
+    if !(take_word(inout p, in src, in ")")
+        && take_word(inout p, in src, in ";")
+        && sym(inout p, local)
+        && take_word(inout p, in src, in "}")
+        && kind(in p) == k_eof())
+    {
+        return Option::None;
+    }
+    Option::Some(Uniform { parameter_length: uses_length, parameter_value: uses_fill })
+}
+
+// Only a single complete function may enter this rule. In particular no
+// surrounding declaration can replace the builtin type or its methods.
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8]
+) -> Option[Report] {
+    let visible = take_word(inout p, in src, in "pub");
+    if !take_word(inout p, in src, in "fn") || kind(in p) != k_lower() {
+        return Option::None;
+    }
+    let fn_start = w32(in p.tokens.start, p.pos);
+    let fn_end = token_end(in p.tokens, p.pos);
+    advance(inout p);
+    if !take_word(inout p, in src, in "(") {
+        return Option::None;
+    }
+    let length = ident(inout p, in src)?;
+    if !(take_word(inout p, in src, in ":")
+        && take_word(inout p, in src, in "u64")
+        && take_word(inout p, in src, in ","))
+    {
+        return Option::None;
+    }
+    let fill = ident(inout p, in src)?;
+    if fill == length || !take_word(inout p, in src, in ":") {
+        return Option::None;
+    }
+    let element = if take_word(inout p, in src, in WORD_ELEMENT) {
+        WORD_ELEMENT
+    } else if take_word(inout p, in src, in BOOL_ELEMENT) {
+        BOOL_ELEMENT
+    } else {
+        return Option::None;
+    };
+    if !(take_word(inout p, in src, in ")")
+        && take_word(inout p, in src, in "->")
+        && take_word(inout p, in src, in CHUNK_SEQ))
+    {
+        return Option::None;
+    }
+    if !generic_arg(inout p, in src, in element) {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    if !(take_word(inout p, in src, in ENSURES)
+        && result_len(inout p, in src)
+        && take_word(inout p, in src, in "==")
+        && sym(inout p, length))
+    {
+        return Option::None;
+    }
+    let end_length = p.last_end;
+    let start_fill = w32(in p.tokens.start, p.pos);
+    if !each_element(inout p, in src, length, fill) {
+        return Option::Some(Report {
+            status: INVALID,
+            start: w32(in p.tokens.start, p.pos),
+            end: token_end(in p.tokens, p.pos)
+        });
+    }
+    let end_fill = p.last_end;
+    let state = match body(inout p, in src, in element, length, fill) {
+        Option::Some(v) => v,
+        Option::None =>
+            return Option::Some(Report {
+                status: INVALID,
+                start: w32(in p.tokens.start, p.pos),
+                end: token_end(in p.tokens, p.pos)
+            }),
+    };
+    if !all && !src[fn_start..fn_end].eq(in name.as_bytes()) {
+        return Option::Some(unlocated(INVALID));
+    }
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end_fill);
+    let executable = String::from_utf8(in erased.as_slice())?;
+    let mut code: u64 = 0;
+    match lowered_from_source(in executable.as_str(), inout code) {
+        Option::Some(l) => {
+            if l.program.fn_count() != 1 || l.program.pool.len() != OP_COUNT {
+                return Option::Some(unlocated(INVALID));
+            }
+            let create = l.program.pool_row(CAPACITY_OP);
+            let resize = l.program.pool_row(RESIZE_OP);
+            if create.kind != PoolKind::MakeSeq
+                || resize.kind != PoolKind::MakeSeq
+                || !l.ctx.names.spells(create.label, in LOWERED_CAPACITY.as_bytes())
+                || !l.ctx.names.spells(resize.label, in LOWERED_RESIZE.as_bytes())
+            {
+                return Option::Some(unlocated(INVALID));
+            }
+        },
+        Option::None =>
+            return Option::Some(Report { status: INVALID, start: fn_start, end: fn_end }),
+    }
+    // With no preconditions, n=1 witnesses a wrong constant length; n=1
+    // and a different element witness a wrong constant fill at index zero.
+    if !state.parameter_length {
+        return Option::Some(Report { status: REFUTED, start: start, end: end_length });
+    }
+    if !state.parameter_value {
+        return Option::Some(Report { status: REFUTED, start: start_fill, end: end_fill });
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}

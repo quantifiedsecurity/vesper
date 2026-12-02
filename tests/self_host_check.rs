@@ -20,6 +20,7 @@ const SOURCES: &[&str] = &[
     "check_blocks",
     "check_driver",
 ];
+const CHECKER_EVALUATION_FUEL: u64 = 100_000_000;
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -107,13 +108,89 @@ fn world(checker: &Checker, source: &str) -> check::World {
 }
 fn evaluate(world: &check::World) -> Option<Diagnostic> {
     let mut runtime = Runtime::new(world);
-    runtime.fuel = 100_000_000;
+    runtime.fuel = CHECKER_EVALUATION_FUEL;
     runtime.optimize = false;
     decode(
         runtime
             .run("check_main", vec![])
             .expect("self-host checker execution"),
     )
+}
+
+#[test]
+fn declaration_lookup_preserves_the_requested_name_and_kind() {
+    on_stack(|| {
+        let source =
+            "fn first() {}  copy struct Key { x: i64 }  copy enum Item { One } fn last() {}";
+        let world = world(&checker(), source);
+        let mut runtime = Runtime::new(&world);
+        runtime.optimize = false;
+        let end = source.len();
+        let key = source.find("copy struct").unwrap();
+        let item = source.find("copy enum").unwrap();
+        let last = source.find("fn last").unwrap();
+        for (query, kind, cursor, expected) in [
+            ("Key", "struct_kind", 0, Some(key)),
+            ("Key", "c_any_adt_kind", 0, Some(key)),
+            ("Item", "enum_kind", 0, Some(item)),
+            ("Item", "c_any_adt_kind", 0, Some(item)),
+            ("last", "fn_kind", 0, Some(last)),
+            ("first", "fn_kind", 0, Some(0)),
+            ("Key", "enum_kind", 0, None),
+            ("Key", "fn_kind", 0, None),
+            ("first", "c_any_adt_kind", 0, None),
+            ("first", "fn_kind", key, None),
+            ("last", "fn_kind", end, None),
+        ] {
+            runtime.fuel = CHECKER_EVALUATION_FUEL;
+            let offset = i64::try_from(source.find(query).unwrap()).unwrap();
+            let token = runtime.run("c_token", vec![Value::Int(offset)]).unwrap();
+            let requested = runtime.run(kind, vec![]).unwrap();
+            let cursor = Value::Int(i64::try_from(cursor).unwrap());
+            let Value::Int(actual) = runtime
+                .run("c_find", vec![token, requested, cursor])
+                .unwrap()
+            else {
+                panic!("lookup did not return an offset")
+            };
+            assert_eq!(
+                actual,
+                expected.map_or(-1, |i| i64::try_from(i).unwrap()),
+                "{query}, {kind}"
+            );
+        }
+    });
+}
+
+#[test]
+fn failures_from_all_three_validation_passes_reach_check_main_in_order() {
+    on_stack(|| {
+        let checker = checker();
+        let source =
+            "fn dup() {} copy struct Pair { x: i64, x: i64 } fn bad() -> bool { 1 } fn dup() {}";
+        let distinct = source.replacen("fn dup()", "fn one()", 1);
+        let valid_adt = distinct.replacen("x: i64", "y: i64", 1);
+        for (subject, code, marker) in [
+            (source, "E0100", "fn dup() {}"),
+            (
+                distinct.as_str(),
+                "E0100",
+                "copy struct Pair { x: i64, x: i64 }",
+            ),
+            (valid_adt.as_str(), "E0200", "1"),
+        ] {
+            let at = subject.rfind(marker).unwrap();
+            let diag = evaluate(&world(&checker, subject)).expect("invalid input accepted");
+            assert_eq!(
+                (diag.code.as_str(), diag.start, diag.end),
+                (code, at, at + marker.len())
+            );
+        }
+        assert_eq!(
+            evaluate(&world(&checker, &valid_adt.replace("{ 1 }", "{ true }"))),
+            None
+        );
+    });
 }
 fn oracle(source: &str) -> Option<Diagnostic> {
     let parsed = parser::parse(source);

@@ -90,6 +90,17 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
 
     // Insert or replace; the previous value for `k`, if any. The value is
     // moved in, and the previous one moved out.
+    // In the ghost model, btree_keys follows cursor_first and advance to the
+    // end cursor. btree_bindings maps each key in that traversal to the value
+    // at its entry_position. Values here denote ghost snapshots even for
+    // affine V. btree_valid requires a finite, acyclic tree and leaf chain,
+    // consistent child ranges, separators and links, strictly ordered unique
+    // keys, and one reachable entry per value slot (self.len entries total).
+    // @verify requires btree_valid(self)
+    // @verify ensures btree_valid(self)
+    // @verify ensures btree_bindings(self) =~= old(btree_bindings(self)).inserted(k, old(v))
+    // @verify ensures result == old(btree_bindings(self)).get(k)
+    // @verify ensures is_sorted(btree_keys(self))
     pub fn insert(inout self, k: K, sink v: V) -> Option[V] {
         if self.root == none_id() {
             let leaf = self.new_leaf(k);
@@ -318,6 +329,49 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
 
 test {
     use self::btree::btree_new;
+
+    // Compare the whole cursor sequence with a dense reference map after
+    // each pass. Alternating ends splits on both sides. A second pass visits
+    // each key again to exercise replacement after splitting.
+    // @case single(1)
+    // @case split_leaf(17)
+    // @case split_internal(160)
+    fn test_insert_matches_ordered_bindings(count: u64) -> bool {
+        let mut tree = btree_new[u64, u64]();
+        let mut model = ChunkSeq::new[Option[u64]]();
+        model.resize(count, Option::None);
+        for pass in 0..2 {
+            for i in 0..count {
+                let half = i >> 1;
+                let k = if (i & 1) == 0 {
+                    half
+                } else {
+                    wrapping_sub(wrapping_sub(count, 1), half)
+                };
+                let v = wrapping_add(wrapping_mul(pass, count), k);
+                let previous = model.try_get(k).unwrap_or(Option::None);
+                if tree.insert(k, v) != previous || !model.try_set(k, Option::Some(v)) {
+                    return false;
+                }
+            }
+            let mut cursor = tree.cursor_first();
+            for key in 0..count {
+                match model.try_get(key).unwrap_or(Option::None) {
+                    Option::Some(value) => {
+                        if tree.entry(cursor) != Option::Some((key, value)) {
+                            return false;
+                        }
+                        cursor = tree.advance(cursor);
+                    },
+                    Option::None => {},
+                }
+            }
+            if tree.entry(cursor) != Option::None {
+                return false;
+            }
+        }
+        true
+    }
 
     fn test_reinsert_key_into_emptied_leaf() -> bool {
         let mut tree = btree_new[u64, u64]();

@@ -1,8 +1,9 @@
-"""Report lexer-visible and source-adjacent proof clauses in tracked sources.
+"""Report written clauses in tracked sources and check the versioned project corpus.
 
 Inline clause candidates can also be ordinary identifiers. Adjacent clause
 candidates identify `@verify` markers and their complete clause byte ranges.
-Proof outcomes and generated obligations are measured separately.
+The selected corpus pairs each named function with its expected obligation.
+Pass --corpus-only to reproduce the current corpus. The v1 baseline is archived.
 """
 
 load("./bounded-stdio.axl", "bounded_run", "utf8")
@@ -17,6 +18,114 @@ _SCAN_FAILURES = ["read-failed", "lex-failed"]
 _SCAN_TIMEOUT_SECONDS = 120
 _SCAN_OUTPUT_LIMIT = 4 * 1024 * 1024
 _SCAN_STDERR_LIMIT = 64 * 1024
+_CORPUS_ONLY = "--corpus-only"
+_REQUIRE_COMPLETE = "--require-complete"
+_MARKER = "// @verify "
+_COLLECTIONS = "packages/vesper-std/collections/src/"
+_SORT = "packages/vesper-std/sort/src/"
+_COMPILER = "packages/vesper-compiler/src/"
+_FILL_CONTRACT = "ensures result.len() == n\nensures forall(|i: Int| #[trigger(result[i])] (0 <= i && i < result.len()) ==> result[i] == v)"
+
+# Versioned sampling frame. The last field records the expected obligation,
+# including for functions where no source contract has yet been written.
+_MEMBERS = [
+    ("ChunkSeq", "packages/vesper-std/graph/src/util.ves", "filled32", _FILL_CONTRACT),
+    ("ChunkSeq", "packages/vesper-std/graph/src/util.ves", "filled_bool", _FILL_CONTRACT),
+    ("FlatTable", _COLLECTIONS + "flat_table.ves", "mix", "requires h == 0\nensures result == 0"),
+    ("FlatTable", _COLLECTIONS + "flat_table.ves", "insert", "Lookup returns the inserted value and insertion returns the previous binding."),
+    ("FlatTable", _COLLECTIONS + "flat_table.ves", "remove", "The key becomes absent and other bindings are preserved."),
+    ("BTree", _COLLECTIONS + "btree.ves", "none_id", "ensures result == 18446744073709551615"),
+    ("BTree", _COLLECTIONS + "btree.ves", "at", "requires i >= s.len()\nensures result =~= fallback"),
+    ("BTree", _COLLECTIONS + "btree_edit.ves", "insert", "The binding is updated while ordered traversal remains sorted."),
+    ("sort", _SORT + "stable.ves", "min_u64", "requires b == 0\nensures result == 0"),
+    ("sort", _SORT + "stable.ves", "stable_sort", "Output is a sorted permutation preserving the order of equal elements."),
+    ("sort", _SORT + "unstable.ves", "sort", "Output is a sorted permutation of the input."),
+    ("core", "packages/vesper-std/core/src/saturating.ves", "saturating_sub_u64", "requires a < b\nensures result == 0"),
+    ("lexer", _COMPILER + "cursor.ves", "lex_step", "A successful non-EOF step advances the source cursor."),
+    ("lexer", _COMPILER + "cursor.ves", "digest", "requires h < 0\nensures result >= 0"),
+    ("parser", _COMPILER + "lexer.ves", "max_depth", "ensures result > 0"),
+    ("parser", _COMPILER + "parse_driver.ves", "parse_build", "A successful parse consumes the item stream through EOF."),
+    ("name resolution", _COMPILER + "resolve_core.ves", "c_find", "A successful lookup identifies a declaration with the requested name and compatible kind."),
+    ("type checking", _COMPILER + "check_driver.ves", "c_check", "Success requires each declaration and function to pass validation."),
+]
+
+def _member(ctx, root, work, wasmtime, artifact, path, name, expected, scan):
+    source = bytes(ctx.std.fs.read_to_string(root + "/" + path))
+    locate = bounded_run(
+        ctx, root, work, wasmtime, ["run", "--allow-precompiled", "--dir", root + "::.", artifact, "--locate", path, name],
+        timeout = _SCAN_TIMEOUT_SECONDS, stdout_limit = _SCAN_STDERR_LIMIT,
+        stderr_limit = _SCAN_STDERR_LIMIT, label = name,
+    )
+    if locate.code:
+        fail("Cannot locate %s in %s: %s" % (name, path, utf8(locate.stderr)))
+    start, body, end = [int(n) for n in utf8(locate.stdout).split()]
+    # Only uninterrupted annotation lines immediately before this header
+    # belong to the declaration. Use the lexer's spans for the clause text.
+    by_start = {s["start"]: s for s in scan["adjacent_clause_candidates"] if s["path"] == path}
+    before = utf8(source[:start]).split("\n")
+    indent = before[-1]
+    cursor = start - len(bytes(indent))
+    attached = []
+    for line in reversed(before[:-1]):
+        cursor -= len(bytes(line)) + 1
+        if not line.startswith(indent + _MARKER):
+            break
+        pos = cursor + len(bytes(indent)) + len(_MARKER)
+        if pos not in by_start:
+            fail("Unrecognized annotation on " + name)
+        attached.append(by_start[pos])
+    if any([s["path"] == path and start <= s["start"] and s["start"] < body for s in scan["clause_candidates"]]):
+        fail("Review inline contract in corpus member " + name)
+    clauses = [dict(kind = s["kind"], start = s["start"], end = s["end"], text = utf8(source[s["start"]:s["end"]])) for s in reversed(attached)]
+    if expected.startswith(("requires ", "ensures ")):
+        if "\n".join([c["text"] for c in clauses]) != expected:
+            fail("Written clauses differ from the corpus expectation for " + name)
+    return dict(path = path, function = name, start = start, end = end, expected = expected, clauses = clauses), body
+
+def _corpus(ctx, root, work, wasmtime, artifact, scans):
+    members = []
+    blobs = {}
+    for area, path, name, expected in _MEMBERS:
+        scan = scans["compiler" if path.startswith(_COMPILER) else "stdlib"]
+        if any([s["path"] == path for s in scan["scan_failures"]]):
+            fail("Corpus source scan failed for " + path)
+        row, body = _member(ctx, root, work, wasmtime, artifact, path, name, expected, scan)
+        if path not in blobs:
+            blobs[path] = capture(ctx, "git", ["hash-object", "--", path], root).strip()
+        row["area"] = area
+        if row["clauses"]:
+            offsets = [row["start"], body, row["end"]]
+            for clause in row["clauses"]:
+                offsets.extend([clause["start"], clause["end"]])
+            result = bounded_run(
+                ctx, root, work, wasmtime,
+                ["run", "--allow-precompiled", "--dir", root + "::.", artifact, "--proof", path] + [str(i) for i in offsets],
+                timeout = _SCAN_TIMEOUT_SECONDS, stdout_limit = _SCAN_STDERR_LIMIT,
+                stderr_limit = _SCAN_STDERR_LIMIT, label = name,
+            )
+            if result.code:
+                fail("Source proof pipeline failed for %s (%s): %s" % (name, path, utf8(result.stderr)))
+            row["outcome"] = decode_object(utf8(result.stdout))
+            outcome = row["outcome"]["proof"]
+            if outcome != "verified" and (expected.startswith(("requires ", "ensures ")) or outcome not in ["invalid", "unknown"]):
+                fail("Unexpected proof outcome for %s in %s: %s" % (name, path, outcome))
+        else:
+            row["outcome"] = {"proof": "missing-contract"}
+        members.append(row)
+    return {
+        "schema": "vesper.native-project-corpus/2",
+        "scope": "Selected production functions. ChunkSeq is represented by its graph construction helpers.",
+        "span_units": "Zero-based UTF-8 byte offsets, end exclusive, relative to the named Git blob.",
+        "summary": {
+            "selected_functions": len(members),
+            "verified": len([m for m in members if m["outcome"]["proof"] == "verified"]),
+            "missing_contract": len([m for m in members if m["outcome"]["proof"] == "missing-contract"]),
+            "invalid": len([m for m in members if m["outcome"]["proof"] == "invalid"]),
+            "unknown": len([m for m in members if m["outcome"]["proof"] == "unknown"]),
+        },
+        "source_blobs": blobs,
+        "members": members,
+    }
 
 def _inventory(ctx, root, work, wasmtime, artifact, project):
     paths = sorted([path for path in capture(ctx, "git", ["ls-files", "--deduplicate", "-z", "--", project], root).split("\x00") if path.endswith(".ves")])
@@ -60,8 +169,11 @@ def _inventory(ctx, root, work, wasmtime, artifact, project):
 def _scan(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     argv = ctx.args.tool_args
+    corpus_only = _CORPUS_ONLY in argv
+    require_complete = _REQUIRE_COMPLETE in argv
+    argv = [value for value in argv if value not in [_CORPUS_ONLY, _REQUIRE_COMPLETE]]
     if len(argv) > 1:
-        fail("usage: aspect ci inventory-native-contracts -- [STAGE2_WASM_OR_CWASM]")
+        fail("usage: aspect ci inventory-native-contracts -- [--corpus-only] [--require-complete] [STAGE2_WASM_OR_CWASM]")
     compiler = root_path(ctx.std.env.current_dir(), argv[0]) if argv else executable(ctx, root, _STAGE2)
     aspect = ctx.std.env.current_exe()
     wasmtime = capture(ctx, aspect, ["bootstrap", "stage2", "--", "which"], root).strip()
@@ -71,17 +183,25 @@ def _scan(ctx: TaskContext) -> int:
     if compiler.endswith(".cwasm"):
         run.append("--precompiled")
     check(ctx, aspect, run + [compiler, _PACKAGE, artifact], root)
-    ctx.std.io.stdout.write(json.encode({
-        "schema": "vesper.native-verification-inventory/1",
+    report = {
+        "schema": "vesper.native-verification-inventory/2",
         "stdlib": _inventory(ctx, root, work, wasmtime, artifact, "packages/vesper-std"),
         "compiler": _inventory(ctx, root, work, wasmtime, artifact, "packages/vesper-compiler"),
-    }) + "\n")
+    }
+    compiled = work + "/inventory.cwasm"
+    check(ctx, wasmtime, ["compile", artifact, "-o", compiled], root)
+    corpus = _corpus(ctx, root, work, wasmtime, compiled, report)
+    report["corpus"] = corpus
+    ctx.std.io.stdout.write(json.encode(corpus if corpus_only else report) + "\n")
+    if require_complete and corpus["summary"]["verified"] != len(corpus["members"]):
+        ctx.std.io.stderr.write("Some corpus obligations remain unverified.\n")
+        return 1
     return 0
 
 inventory_native_contracts = task(
     kind = "inventory-native-contracts",
     group = ["ci"],
-    summary = "Inventory inline and source-adjacent verification clauses",
+    summary = "Inventory written clauses and verify the selected project corpus",
     implementation = _scan,
-    args = {"tool_args": args.trailing_var_args(description = "Optional Stage 2 .wasm or .cwasm compiler path.")},
+    args = {"tool_args": args.trailing_var_args(description = "--corpus-only selects the corpus report. --require-complete fails if any proof is outstanding. An optional path selects the Stage 2 compiler.")},
 )

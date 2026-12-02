@@ -463,6 +463,98 @@ fn table_wire(in values: ChunkSeq[u64], literal: u64) -> Option[u64] {
     }
 }
 
+// In lane i, input bit i takes its opposite from the candidate and all
+// other inputs are unknown. A false hypothesis in every lane excludes
+// every other assignment. The concrete bit evaluates the sole candidate.
+copy struct FixedCases {
+    yes: u64,
+    no: u64,
+    concrete: bool
+}
+
+fn fixed_wire(in values: ChunkSeq[FixedCases], literal: u64) -> Option[FixedCases] {
+    if literal < self::quantified::LITERAL_RADIX {
+        return Option::None;
+    }
+    let v = values.try_get(literal / self::quantified::LITERAL_RADIX)?;
+    Option::Some(
+        if literal & 1 == 0 {
+            v
+        } else {
+            FixedCases { yes: v.no, no: v.yes, concrete: !v.concrete }
+        }
+    )
+}
+
+pub fn fixed_word_implies(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in word: ChunkSeq[u64],
+    in constant: ChunkSeq[u64],
+    hypothesis: u64,
+    goal: u64
+) -> bool {
+    if inputs == 0
+        || inputs > MAX_WIDTH
+        || word.len() != inputs
+        || constant.len() != inputs
+        || left.len() != right.len()
+        || left.len() > MAX_GATES
+    {
+        return false;
+    }
+    let zero = match false_wire(inputs, in left, in right) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let mut values = ChunkSeq::new[FixedCases]();
+    values.push(FixedCases { yes: 0, no: 0, concrete: false });
+    let mut active: u64 = 0;
+    for i in 0..inputs {
+        let variable = wrapping_mul(wrapping_add(i, 1), self::quantified::LITERAL_RADIX);
+        let fixed = at(in constant, i);
+        if word.try_get(i) != Option::Some(variable) || (fixed != zero && fixed != negate(zero)) {
+            return false;
+        }
+        let lane = wrapping_shl_u64(1, wrapping_u32(i));
+        active = active | lane;
+        values.push(
+            if fixed == zero {
+                FixedCases { yes: lane, no: 0, concrete: false }
+            } else {
+                FixedCases { yes: 0, no: lane, concrete: true }
+            }
+        );
+    }
+    // Check the actual hypothesis circuit, independent of the proposed
+    // equality metadata. Each operand must reference an earlier value.
+    for i in 0..left.len() {
+        let x = at(in left, i);
+        let y = at(in right, i);
+        let a = match fixed_wire(in values, x) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let b = match fixed_wire(in values, y) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        values.push(FixedCases {
+            yes: a.yes & b.yes,
+            no: if x == negate(y) { active } else { a.no | b.no },
+            concrete: a.concrete && b.concrete
+        });
+    }
+    match fixed_wire(in values, hypothesis) {
+        Option::Some(h) => h.concrete && h.no == active && match fixed_wire(in values, goal) {
+            Option::Some(g) => g.concrete,
+            Option::None => false,
+        },
+        Option::None => false,
+    }
+}
+
 struct TableSupport {
     gates: ChunkSeq[bool],
     inputs: ChunkSeq[u64]

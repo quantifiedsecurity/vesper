@@ -20,24 +20,34 @@ const LINE_FEED: u8 = 10;
 const CARRIAGE_RETURN: u8 = 13;
 const SPACE: u8 = 32;
 const TAB: u8 = 9;
-const SCANNED: Str = "scanned";
-const LEX_FAILED: Str = "lex-failed";
-const READ_FAILED: Str = "read-failed";
+copy enum ScanStatus {
+    Scanned,
+    LexFailed,
+    ReadFailed
+}
+
+fn status_name(status: ScanStatus) -> Str {
+    match status {
+        ScanStatus::Scanned => "scanned",
+        ScanStatus::LexFailed => "lex-failed",
+        ScanStatus::ReadFailed => "read-failed",
+    }
+}
+
+fn matches_spelling(in text: Slice[u8], in word: Str, whole_token: bool) -> bool {
+    if whole_token {
+        text.eq(in word.as_bytes())
+    } else {
+        find(in text, in word.as_bytes()) != Option::None
+    }
+}
 
 fn contains_spelling(in text: Slice[u8], whole_token: bool) -> bool {
-    for word in [
-        CLAUSES_REQUIRES, CLAUSES_ENSURES, CLAUSES_TRY_ENSURES, CLAUSES_INVARIANT,
-        CLAUSES_DECREASES,
-    ] {
-        if whole_token {
-            if text.eq(in word.as_bytes()) {
-                return true;
-            }
-        } else if find(in text, in word.as_bytes()) != Option::None {
-            return true;
-        }
-    }
-    false
+    matches_spelling(in text, in CLAUSES_REQUIRES, whole_token)
+        || matches_spelling(in text, in CLAUSES_ENSURES, whole_token)
+        || matches_spelling(in text, in CLAUSES_TRY_ENSURES, whole_token)
+        || matches_spelling(in text, in CLAUSES_INVARIANT, whole_token)
+        || matches_spelling(in text, in CLAUSES_DECREASES, whole_token)
 }
 
 fn append_span(in kind: Slice[u8], start: u64, end: u64, inout output: ChunkSeq[u8]) {
@@ -53,11 +63,18 @@ fn append_span(in kind: Slice[u8], start: u64, end: u64, inout output: ChunkSeq[
     output.extend(in "}".as_bytes());
 }
 
-// The project proof task lifts column-zero annotation comments. Match a
-// lexer-recognized line comment so marker text in strings and blocks is ignored.
+// Accept standalone line comments, including indented method contracts.
 fn adjacent_span(in source: Slice[u8], start: u64, end: u64, inout output: ChunkSeq[u8]) {
-    if start != 0 && source.try_get(wrapping_sub(start, 1)) != Option::Some(LINE_FEED) {
-        return;
+    let mut pos = start;
+    while pos > 0 {
+        pos = wrapping_sub(pos, 1);
+        let byte = source.try_get(pos).unwrap_or(0);
+        if byte == LINE_FEED {
+            break;
+        }
+        if byte != SPACE && byte != TAB {
+            return;
+        }
     }
     let prefix = VERIFY_PREFIX.as_bytes();
     let clause_start = wrapping_add(start, prefix.len());
@@ -125,27 +142,38 @@ fn read_candidates(
     in path: Slice[u8],
     inout inline_spans: ChunkSeq[u8],
     inout adjacent: ChunkSeq[u8]
-) -> Str eff [Ffi[StdFs]] {
+) -> ScanStatus eff [Ffi[StdFs]] {
     handle Fail[IoError] in {
         let source = read_nofollow_limit(in path, wrapping_add(max_source_bytes(), 1));
         if !source.id.regular {
-            READ_FAILED
+            ScanStatus::ReadFailed
         } else if source.id.size > max_source_bytes() {
-            LEX_FAILED
+            ScanStatus::LexFailed
         } else if source.bytes.len() != source.id.size {
-            READ_FAILED
+            ScanStatus::ReadFailed
         } else if candidates(in source.bytes.as_slice(), inout inline_spans, inout adjacent) {
-            SCANNED
+            ScanStatus::Scanned
         } else {
-            LEX_FAILED
+            ScanStatus::LexFailed
         }
     } with {
         return status => status,
-        raise(_, _) => READ_FAILED,
+        raise(_, _) => ScanStatus::ReadFailed,
     }
 }
 
 fn scan_args() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
+    match arg_bytes(1) {
+        Option::Some(mode) => {
+            if mode.as_slice().eq(in "--proof".as_bytes()) {
+                return self::corpus::proof();
+            }
+            if mode.as_slice().eq(in "--locate".as_bytes()) {
+                return self::corpus::locate();
+            }
+        },
+        Option::None => {},
+    }
     if arg_count() <= 1 {
         write_stderr(in "Provide at least one Vesper source file.\n".as_bytes());
         return 1;
@@ -156,7 +184,7 @@ fn scan_args() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
         let status = match arg_bytes(i) {
             Option::Some(path) =>
                 read_candidates(in path.as_slice(), inout inline_spans, inout adjacent),
-            Option::None => READ_FAILED,
+            Option::None => ScanStatus::ReadFailed,
         };
         let mut row = ChunkSeq::new[u8]();
         row.extend(in "{\"candidates\":[".as_bytes());
@@ -164,7 +192,7 @@ fn scan_args() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
         row.extend(in "],\"adjacent_candidates\":[".as_bytes());
         row.extend(in adjacent.as_slice());
         row.extend(in "],\"status\":\"".as_bytes());
-        row.extend(in status.as_bytes());
+        row.extend(in status_name(status).as_bytes());
         row.extend(in "\"}\n".as_bytes());
         write_stdout(in row.as_slice());
     }
@@ -203,8 +231,18 @@ test {
             && adjacent.len() == 0
     }
 
+    fn test_indented_method_marker_has_module_byte_offsets() -> bool {
+        let input = "    // @verify ensures result\n    pub fn f(in self) -> bool { true }";
+        let mut inline_spans = ChunkSeq::new[u8]();
+        let mut adjacent = ChunkSeq::new[u8]();
+        candidates(in input.as_bytes(), inout inline_spans, inout adjacent)
+            && adjacent
+                .as_slice()
+                .eq(in "{\"kind\":\"ensures\",\"start\":15,\"end\":29}".as_bytes())
+    }
+
     fn test_adjacent_clauses_keep_full_spans_and_ignore_marker_text() -> bool {
-        let input = "// @verify requires x < 4  \r\n// @verify ensures result == x\n\"// @verify ensures ignored\" /* // @verify ensures ignored */\n  // @verify ensures ignored\n// @verify ensures   \nfn f() {}"
+        let input = "// @verify requires x < 4  \r\n// @verify ensures result == x\n\"// @verify ensures ignored\" /* // @verify ensures ignored */\nx // @verify ensures ignored\n// @verify ensures   \nfn f() {}"
             .as_bytes();
         let mut output = ChunkSeq::new[u8]();
         let mut adjacent = ChunkSeq::new[u8]();
