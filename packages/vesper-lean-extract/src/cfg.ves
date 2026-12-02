@@ -12,6 +12,7 @@ use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
 use @vesper/check-data::world::{World};
 use @vesper/check-data::names::{GENERATOR_STATE_FIELD, Names};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
+use self::build::{RUNTIME_ERROR_TYPE};
 use self::fn_input::{Fns, Sig};
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
 
@@ -480,6 +481,47 @@ fn owned_child_argument(in program: Program, in func: Fun, at: u64) -> bool {
         && path.n == 0
 }
 
+// The operand of a checked division or remainder whose only possible
+// failure is a zero divisor in a matching single Fail row.
+pub fn checked_zero_divisor(
+    in program: Program,
+    in names: Names,
+    in types: Types,
+    in world: World,
+    inst: InstRow,
+    failure: u32
+) -> u64 {
+    if inst.op != Op::Binary
+        || inst.fallible == 0
+        || failure == NONE32
+        || !world.is_partial(inst.s0, inst.s1)
+        || world.may_overflow(inst.s0, inst.s1)
+    {
+        return NONE64;
+    }
+    let op = n32(program.op(inst.a));
+    if !names.spells(op, in "/".as_bytes()) && !names.spells(op, in "%".as_bytes()) {
+        return NONE64;
+    }
+    let error = types.node(failure);
+    if error.kind != TyKind::Named
+        || error.n != 0
+        || !names.spells(error.name, in RUNTIME_ERROR_TYPE.as_bytes())
+    {
+        return NONE64;
+    }
+    let result = types.node(inst.ty);
+    let k = world.k;
+    if result.kind != TyKind::Named
+        || result.n != 0
+        || !k.is_integer(result.name)
+        || k.is_wide(result.name)
+    {
+        return NONE64;
+    }
+    program.op(add(inst.a, 2))
+}
+
 pub fn takes(
     in program: Program,
     in names: Names,
@@ -514,6 +556,11 @@ pub fn takes(
                 {
                     return false;
                 }
+                continue;
+            }
+            if checked_zero_divisor(in program, in names, in types, in world, inst, failure)
+                != NONE64
+            {
                 continue;
             }
             if inst.fallible != 0

@@ -4,8 +4,9 @@
 use crate::{
     ast::*,
     check::{Place, World},
-    ir::{Argument, Block, FunctionIr, Op, Terminator, ValueId},
+    ir::{Argument, Block, FunctionIr, Instruction, Op, Terminator, ValueId},
     lean_nodes as nodes,
+    numeric::IntegerKind,
     seq::SeqOp,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -348,6 +349,28 @@ fn owned_fail_poll(
         && callee.params[0].projections.is_empty()
 }
 
+// A marked zero-divisor check can use the generator's single Fail row.
+// Signed division with a separately reachable overflow uses a different
+// error type, so this path only admits a divisor check on its own.
+fn checked_zero_divisor(
+    world: &World,
+    instruction: &Instruction,
+    failure: Option<&Type>,
+) -> Option<ValueId> {
+    let Op::Binary(op, _, divisor) = &instruction.op else {
+        return None;
+    };
+    let key = (instruction.span.start, instruction.span.end);
+    (instruction.fallible
+        && matches!(op.as_str(), "/" | "%")
+        && matches!(&instruction.ty, Type::Named(name, args) if args.is_empty()
+            && IntegerKind::from_name(name).is_some_and(|kind| !kind.wide()))
+        && matches!(failure, Some(Type::Named(name, args)) if name == crate::lean::RUNTIME_ERROR_TYPE && args.is_empty())
+        && world.partial_ops.contains(&key)
+        && !world.overflow_ops.contains(&key))
+    .then_some(*divisor)
+}
+
 /// Return structured declarations, leaving rendering to the module boundary.
 pub(crate) fn extract_function_nodes(
     world: &World,
@@ -362,6 +385,9 @@ pub(crate) fn extract_function_nodes(
                     (Some(error), Some(Type::Named(name, args)))
                     if name == RESULT_TYPE && matches!(args.as_slice(), [item, declared_error]
                         if item == &i.ty && declared_error == error));
+            }
+            if checked_zero_divisor(world, i, failure).is_some() {
+                return false;
             }
             i.fallible
                 || world.partial_ops.contains(&(i.span.start, i.span.end))
@@ -951,11 +977,7 @@ impl Emitter<'_> {
             }
         })
     }
-    fn instruction(
-        &self,
-        i: &crate::ir::Instruction,
-        out: &mut Vec<DoStatement>,
-    ) -> Result<(), String> {
+    fn instruction(&self, i: &Instruction, out: &mut Vec<DoStatement>) -> Result<(), String> {
         let rhs = match &i.op {
             Op::Constant(l) => Term::Ascribe {
                 value: Box::new(nodes::typed_literal(l, &i.ty)?),
@@ -1097,6 +1119,10 @@ impl Emitter<'_> {
                 value: Box::new(value(*v)?),
             },
             Op::Binary(op, a, b) => {
+                if let Some(divisor) = checked_zero_divisor(self.world, i, self.failure) {
+                    self.sync_frame(out)?;
+                    out.push(crate::lean::zero_divisor_check(value(divisor)?));
+                }
                 let op = crate::numeric::wrapping_intrinsic(op).unwrap_or(op);
                 if let Some(op) = match op {
                     "<" => Some(syntax::BinaryOp::Lt),

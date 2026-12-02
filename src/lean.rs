@@ -24,6 +24,7 @@ const FUEL: &str = "$fuel";
 /// The keep-writes capability of a function that may abort across `inout`.
 pub(crate) const SYNC: &str = "$sync";
 pub(crate) const FAIL_EFFECT: &str = "Fail";
+pub(crate) const RUNTIME_ERROR_TYPE: &str = "RuntimeError";
 fn fuel_name(function: &str) -> Result<Name, String> {
     source_name(&format!("{function}$fuel"))
 }
@@ -228,7 +229,14 @@ fn overflow_action() -> Term {
     fail_action(Term::Ref(fixed_name(&["ArithOverflow", "mk"])))
 }
 fn runtime_failure(variant: &str) -> Term {
-    fail_action(Term::Ref(fixed_name(&["RuntimeError", variant])))
+    fail_action(Term::Ref(fixed_name(&[RUNTIME_ERROR_TYPE, variant])))
+}
+pub(crate) fn zero_divisor_check(divisor: Term) -> DS {
+    DS::If {
+        condition: Term::binary(BinaryOp::BoolEq, divisor, Term::Nat(0u64.into())),
+        yes: vec![DS::Expr(runtime_failure("DivisionByZero"))],
+        no: None,
+    }
 }
 fn known_type(t: &Type) -> bool {
     match t {
@@ -3319,11 +3327,7 @@ impl Generator<'_> {
     ) -> Statements {
         let mut checks = vec![];
         if matches!(op, "/" | "%") && self.world.partial_ops.contains(&key) {
-            checks.push(DS::If {
-                condition: Term::binary(BinaryOp::BoolEq, right.clone(), Term::Nat(0u64.into())),
-                yes: vec![DS::Expr(runtime_failure("DivisionByZero"))],
-                no: None,
-            });
+            checks.push(zero_divisor_check(right.clone()));
         }
         if self.world.overflow_ops.contains(&key)
             && let Some(ok) = kind.and_then(|k| in_range(op, k, left, right))
