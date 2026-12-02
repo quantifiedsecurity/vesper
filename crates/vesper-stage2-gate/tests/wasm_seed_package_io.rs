@@ -2147,6 +2147,84 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_moves_affine_sources_owned_by_handler_bodies() {
+    const CURSOR: &str = r#"
+gen fn once() -> u64 { yield 1; }
+
+affine struct Source { value: u64 }
+affine struct Cursor { value: u64 }
+
+impl Source {
+    fn into_stream(sink self) -> Cursor eff [Emit[u64]] {
+        Emit::emit(4);
+        Cursor { value: self.value }
+    }
+}
+
+impl Cursor {
+    fn next(inout self) -> Option[u64] eff [Emit[u64]] {
+        Emit::emit(2);
+        Option::Some(self.value)
+    }
+}
+"#;
+    const BIND: &str = "let source = Source { value: 1 };";
+    const DRIVE: &str = "for _ in source { break; }";
+    let with_handler = |before: &str, body: &str| {
+        format!(
+            r#"
+{CURSOR}
+pub fn main() -> u64 {{
+    {before}
+    handle Emit[u64] state total = 0u64 in {{
+        {body}
+    }} with {{
+        return (_, total) => total,
+        emit(item, total, resume) => resume((), wrapping_add(wrapping_mul(total, 10), item)),
+    }}
+}}
+"#
+        )
+    };
+    with_large_stack(move || {
+        let moved_outer = format!("let source = once(); {DRIVE}");
+        let source = with_handler(&moved_outer, &format!("{BIND} {DRIVE}"));
+        let component = build_std("generator-local-handler-source", &[], &source);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("move a source local to the handler body"),
+            PROBE_OK
+        );
+        for (stem, source, diagnostic) in [
+            (
+                "generator-local-handler-reused-source",
+                with_handler("", &format!("{BIND} {DRIVE} {DRIVE}")),
+                "E0303",
+            ),
+            (
+                "generator-handler-captured-source",
+                with_handler(BIND, DRIVE),
+                "E0305",
+            ),
+            (
+                "generator-handler-dead-capture",
+                with_handler(
+                    &moved_outer,
+                    "let local = Source { value: 1 };
+                    for _ in local { break; }
+                    return 42;
+                    let _unreachable = source;",
+                ),
+                "E0303",
+            ),
+        ] {
+            let error = build(stem, &manifest(stem, &[], &[]), &source)
+                .expect_err("reject an unsafe handler stream move");
+            assert!(error.contains(diagnostic), "{error}");
+        }
+    });
+}
+
+#[test]
 fn stage2_derives_canonical_generator_stream_conformances() {
     const SOURCE: &str = r#"
 gen fn pure() -> u64 { yield 10; yield 12; }

@@ -27,7 +27,9 @@ use @vesper/check-data::world::{Bounds, World, bounds_new, constructor, mode_of}
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/place-ir-lower::ast::{Ast, Cl, Ex, FnR, Hd};
 use @vesper/place-ir-lower::ops::{linear_generator_cursor, owned_stream, resolve_seq_call};
-use @vesper/place-ir-lower::lower::{FreeNames, closure_free_names, free_names_new};
+use @vesper/place-ir-lower::lower::{
+    FreeNames, closure_free_names, expression_free_names, free_names_new
+};
 use @vesper/check-regions-seqs::regions::{box_label, watermark_label};
 use self::facts::{children};
 use self::region_flow::{builtin_region};
@@ -211,6 +213,7 @@ struct Lc {
     stream_types: ChunkSeq[u32],
     linear_frames: ChunkSeq[u32],
     stream_sites: ChunkSeq[StreamSite],
+    handler_floor: u64,
     pure: bool,
     region_labels: ChunkSeq[u32],
     region_active: bool,
@@ -566,6 +569,10 @@ fn use_name(inout lc: Lc, name: u32, moving: bool, e: Ex) {
         report_stream_move(inout lc, e);
         return;
     }
+    if moving && b.stream && outside_handler_scope(in lc, i) {
+        report_stream_move(inout lc, e);
+        return;
+    }
     if !b.tracked || b.state == Own::Unknown {
         return;
     }
@@ -585,19 +592,21 @@ fn use_name(inout lc: Lc, name: u32, moving: bool, e: Ex) {
     }
 }
 
+fn outside_handler_scope(in lc: Lc, binding_index: u64) -> bool {
+    lc.handler_floor != NONE64 && binding_index < lc.handler_floor
+}
+
 fn forget_name(inout lc: Lc, name: u32) {
     let i = find(in lc, name);
     if i != NONE64 {
         let b = binding(in lc, i);
         if b.linear_frame {
             report(inout lc, LinearCode::UnsafeStreamMove, b);
-            return;
-        }
-        if b.stream && b.state == Own::Moved {
+        } else if b.stream && b.state == Own::Moved {
             report(inout lc, LinearCode::MovedPlace, b);
-            return;
+        } else {
+            set_state(inout lc, i, Own::Unknown);
         }
-        set_state(inout lc, i, Own::Unknown);
     }
 }
 
@@ -1313,8 +1322,13 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
                 report_stream_abort(inout lc, e);
             }
             if info.move_source {
-                let b = binding(in lc, find(in lc, n32(iter.a)));
-                if !b.stream || b.state == Own::Unknown || lc.catches.len() != 0 {
+                let index = find(in lc, n32(iter.a));
+                let b = binding(in lc, index);
+                if !b.stream
+                    || b.state == Own::Unknown
+                    || outside_handler_scope(in lc, index)
+                    || lc.catches.len() != 0
+                {
                     report_stream_move(inout lc, iter);
                     return;
                 }
@@ -1372,11 +1386,75 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
             if !lc.dead {
                 walk_handled_body(inout c, inout lc, in a, handler, e);
             }
+        } else if lc.stream_sites.len() != 0 && has_named_stream_move(in lc, in a, handler.body) {
+            walk_opaque_handler(inout c, inout lc, in a, handler);
         } else {
             forget(in c, inout lc, in a, id);
         }
     } else if k != X_LITERAL {
         forget(in c, inout lc, in a, id);
+    }
+}
+
+fn has_named_stream_move(in lc: Lc, in a: Ast, id: u64) -> bool {
+    let e = a.ex(id);
+    if e.kind == X_FOR {
+        if let Option::Some(site) = stream_site(in lc, id) {
+            if site.move_source {
+                return true;
+            }
+        }
+    }
+    if e.kind == X_CLOSURE {
+        return false;
+    }
+    let mut kids = ChunkSeq::new[u64]();
+    children(in a, e, inout kids);
+    for i in 0..kids.len() {
+        if let Option::Some(child) = kids.try_get(i) {
+            if has_named_stream_move(in lc, in a, child) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn walk_opaque_handler(inout c: Ctx, inout lc: Lc, in a: Ast, handler: Hd) {
+    if handler.has_state {
+        forget(in c, inout lc, in a, handler.state_expr);
+    }
+    let (captures, known) = expression_free_names(
+        in a,
+        in c.names,
+        inout lc.free_names,
+        handler.body
+    );
+    if known {
+        let floor = lc.env.len();
+        let saved = snapshot(in lc, floor);
+        let old_floor = lc.handler_floor;
+        let dead = lc.dead;
+        let mut loops = ChunkSeq::new[Lp]();
+        swap(inout lc.loops, inout loops);
+        lc.handler_floor = floor;
+        walk(inout c, inout lc, in a, handler.body, true);
+        lc.handler_floor = old_floor;
+        lc.dead = dead;
+        swap(inout lc.loops, inout loops);
+        lc.env.truncate(floor);
+        restore(inout lc, in saved);
+
+        // Lowering captures lexical free names, including those in dead code.
+        // A handler can exit before executing a body move on an outer owner.
+        for i in 0..captures.len() {
+            forget_name(inout lc, u32_at(in captures, i));
+        }
+    } else {
+        forget(in c, inout lc, in a, handler.body);
+    }
+    for ci in 0..inc(handler.op_count) {
+        forget(in c, inout lc, in a, a.clause(add(handler.return_clause, ci)).body);
     }
 }
 
@@ -2013,6 +2091,7 @@ fn ownership_context(
         stream_types: copy_u32s(in moves.types),
         linear_frames: copy_u32s(in moves.linear_frames),
         stream_sites: copy_seq(in moves.sites),
+        handler_floor: NONE64,
         pure: func.effects == c.types.empty_row,
         region_labels: ChunkSeq::new[u32](),
         region_active: region_active,
