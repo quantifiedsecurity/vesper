@@ -71,7 +71,7 @@ use @vesper/codegen-seq-emit::hoist::{bounds_guard};
 use @vesper/codegen-seq-emit::strings::{emit_str_order, str_append, str_push_char, str_sub_str};
 use @vesper/codegen-seq-emit::bytes::{
     byte_scans_vectorized, compare_bytes, find_bytes, find_not_in_bytes, lowercase_copy,
-    seq_fill_elems, seq_move_overlapping
+    seq_fill_elems, seq_move_overlapping, sum_be16
 };
 use @vesper/codegen-seq-emit::common::{
     ElemDesc, NO_VALUE_WORD, alloc, copy_bytes, runtime_call, seq_move, seq_set_len_if, seq_set_word,
@@ -363,6 +363,13 @@ const SEQ_POP_MEMORY: u64 = 68;
 const SEQ_STR_CLEAR: u64 = 69;
 // `replace` of a `ChunkSeq` place: the plan's place tag and local or root.
 const SEQ_REPLACE: u64 = 70;
+// `sum_be16` of a byte slice or sequence: the view's bytes summed as
+// big-endian 16-bit words (`sum_be16`).
+const SEQ_SUM_BE16: u64 = 71;
+// `fill(lo, hi, v)` of a slice or sequence of plain elements: `seq_fill_elems`
+// over `lo..hi`; the value is the fourth operand.
+const SEQ_FILL_RANGE: u64 = 72;
+const FILL_RANGE_VALUE: u64 = 3;
 // A `String`'s `push_str` of a `Str` (#2653): `str_append` of its bytes.
 const SEQ_STR_PUSH_STR: u64 = 53;
 // A `String`'s `push_char` (#3407): `str_push_char`'s UTF-8 bytes appended,
@@ -3732,7 +3739,7 @@ impl Body {
             return self.seq_wide(inout b, inout m, inout w, x, y, dest, hoisted);
         }
         if form == SEQ_WIDE_WRITE {
-            return self.seq_wide_write(inout b, inout m, inout w, x, y, z);
+            return self.seq_wide_write(inout b, inout m, inout w, x, y, z, hoisted);
         }
         if form == SEQ_CLEAR {
             let zero = ins_iconst(inout b, ty_i64(), 0);
@@ -3768,6 +3775,76 @@ impl Body {
                 invariant
             );
             return ins_iconst(inout b, ty_i64(), 0);
+        }
+        if form == SEQ_FILL_RANGE {
+            let chunk = w.next() != 0;
+            let stride = w.next();
+            let flags = w.next();
+            let ty = w.next();
+            let total = w.next() != 0;
+            let (handle, start, len) = if chunk {
+                self.chunk_view(inout b, x)
+            } else {
+                self.seq_view(inout b, x)
+            };
+            let value = self.value(at64(in ops, FILL_RANGE_VALUE));
+            let desc = ElemDesc { flags: flags, size_or_ty: ty, stride: wrapping_i64(stride) };
+            let invariant = self.is_invariant(handle);
+            if total {
+                // `try_fill`: the stores behind `lo <= hi <= len`, the test
+                // as the result.
+                let ordered = ins_icmp(inout b, cc_ule(), y, z);
+                let inside = ins_icmp(inout b, cc_ule(), z, len);
+                let valid = ins_band(inout b, ordered, inside);
+                let yes = create_block(inout b);
+                let done = create_block(inout b);
+                ins_brif0(inout b, valid, yes, done);
+                switch_to_block(inout b, yes);
+                let from = ins_iadd(inout b, start, y);
+                let count = ins_isub(inout b, z, y);
+                seq_fill_elems(
+                    inout b,
+                    in m,
+                    handle,
+                    from,
+                    count,
+                    value,
+                    desc,
+                    self.optimize,
+                    NO_VALUE_WORD,
+                    invariant
+                );
+                let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                ins_jump(inout b, done, in none.as_slice());
+                switch_to_block(inout b, done);
+                return ins_uextend(inout b, ty_i64(), valid);
+            }
+            let from = ins_iadd(inout b, start, y);
+            let count = ins_isub(inout b, z, y);
+            seq_fill_elems(
+                inout b,
+                in m,
+                handle,
+                from,
+                count,
+                value,
+                desc,
+                self.optimize,
+                NO_VALUE_WORD,
+                invariant
+            );
+            return ins_iconst(inout b, ty_i64(), 0);
+        }
+        if form == SEQ_SUM_BE16 {
+            let chunk = w.next() != 0;
+            let (handle, start, len) = if chunk {
+                self.chunk_view(inout b, x)
+            } else {
+                self.seq_view(inout b, x)
+            };
+            let zero = ins_iconst(inout b, ty_i64(), 0);
+            let p = self.seq_elem_addr(inout b, handle, start, zero, STRIDE_BYTE);
+            return sum_be16(inout b, in m, zero, p, len, self.optimize);
         }
         if form == SEQ_TRUNCATE {
             let len = self.seq_word(inout b, x, HEADER_LEN);
@@ -4034,7 +4111,8 @@ impl Body {
         inout w: Words,
         x: Value,
         y: Value,
-        value: Value
+        value: Value,
+        hoisted: bool
     ) -> Value eff [Ffi[Cranelift]] {
         let chunk = w.next() != 0;
         let bytes = w.next();
@@ -4045,6 +4123,13 @@ impl Body {
         } else {
             self.seq_view(inout b, x)
         };
+        if hoisted {
+            // A write `bounds_hoist` proved in bounds: stored with no check,
+            // its result the constant 1 (`byte_seq_op`'s unchecked write).
+            let addr = self.seq_elem_addr(inout b, handle, start, y, STRIDE_BYTE);
+            wide_store(inout b, addr, value, bytes, big);
+            return ins_iconst(inout b, ty_i64(), 1);
+        }
         let width = ins_iconst(inout b, ty_i64(), wrapping_i64(bytes));
         let below = ins_icmp(inout b, cc_ule(), y, len);
         let room = ins_isub(inout b, len, y);

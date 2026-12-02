@@ -9378,17 +9378,28 @@ fn quarters(n: u64) -> u64 {
     s.len()
 }
 
+fn ranged(inout s: Slice[u8], lo: u64, hi: u64) -> bool {
+    s.try_fill(lo, hi, 7)
+}
+
+fn sum(in s: Slice[u8]) -> u64 {
+    s.sum_be16()
+}
+
 fn main() -> i64 {
     let mut b: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for i in 0..20 {
         b.push(165);
     }
+    let r = ranged(inout b[2..12], 1, 5);
+    let t = sum(in b.as_slice());
     zero(inout b[4..9]);
     let mut w: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 0..6 {
         w.push(i);
     }
-    wrapping_i64(words(inout w, 3) ^ quarters(7) ^ b.len())
+    let flag = if r { 1 } else { 0 };
+    wrapping_i64(words(inout w, 3) ^ quarters(7) ^ b.len() ^ t ^ flag)
 }
 ";
 
@@ -10048,10 +10059,18 @@ fn local_clear(n: u64) -> u64 {
     s.len()
 }
 
+fn wide_clear(inout s: ChunkSeq[i128], x: i128) -> u64 {
+    s.push(x);
+    s.clear();
+    s.push(wrapping_add(x, 1));
+    s.len()
+}
+
 fn main() -> i64 {
     let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
     s.push(3);
-    wrapping_i64(reset(inout s, 4) ^ local_clear(5) ^ s.len())
+    let mut w: ChunkSeq[i128] = ChunkSeq::new[i128]();
+    wrapping_i64(reset(inout s, 4) ^ local_clear(5) ^ s.len() ^ wide_clear(inout w, 6))
 }
 ";
 
@@ -12373,5 +12392,65 @@ fn vesper_foreign_split_arguments_match() {
             emitted >= MIN_FFI_SPLIT_EMITTED,
             "only {emitted} foreign split argument functions came from Vesper"
         );
+    });
+}
+
+/// Pact's SHA-256 `compress`: a total big-endian word read per input word,
+/// then arrays of words (hybrid_pact's one differing function).
+const SHA_COMPRESS: &str = "
+fn be32(in bytes: Slice[u8], at: u64) -> u32 {
+    bytes.try_read_u32_be(at).unwrap_or(0)
+}
+
+fn compress(h: [u32; 8], in bytes: Slice[u8], base: u64) -> [u32; 8] {
+    let mut w: [u32; 64] = [0; 64];
+    for t in 0..16 {
+        w[t] = be32(in bytes, wrapping_add(base, wrapping_mul(t, 4)));
+    }
+    for i in 16..64 {
+        let w15 = w[i - 15];
+        let w2 = w[i - 2];
+        let s0 = rotate_right(w15, 7) ^ rotate_right(w15, 18) ^ (w15 >> 3);
+        let s1 = rotate_right(w2, 17) ^ rotate_right(w2, 19) ^ (w2 >> 10);
+        w[i] = wrapping_add(wrapping_add(w[i - 16], s0), wrapping_add(w[i - 7], s1));
+    }
+    [
+        wrapping_add(h[0], w[63]),
+        wrapping_add(h[1], w[62]),
+        wrapping_add(h[2], w[61]),
+        wrapping_add(h[3], w[60]),
+        wrapping_add(h[4], w[59]),
+        wrapping_add(h[5], w[58]),
+        wrapping_add(h[6], w[57]),
+        wrapping_add(h[7], w[56])
+    ]
+}
+
+fn main() -> i64 {
+    let mut b: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..64 {
+        b.push(i);
+    }
+    let h: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+    let r = compress(h, in b.as_slice(), 0);
+    widen_i64(r[0] ^ r[7])
+}
+";
+
+#[test]
+fn vesper_sha_compress_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(SHA_COMPRESS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("sha_compress", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "sha_compress: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert!(total.is_clean(), "{}", total.summary());
     });
 }

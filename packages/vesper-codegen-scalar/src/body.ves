@@ -367,6 +367,13 @@ const SEQ_FILL: u64 = 62;
 // stride, the receiver's local, then its field steps.
 const SEQ_RESERVE: u64 = 63;
 const FILL_LABEL: Str = "Fill";
+// `fill(lo, hi, v)` of a slice or sequence of plain elements (quarry's
+// `internal_build`): `SEQ_FILL`'s words, stored over `lo..hi`.
+const SEQ_FILL_RANGE: u64 = 72;
+const FILL_RANGE_LABEL: Str = "FillRange { total: false }";
+const TRY_FILL_RANGE_LABEL: Str = "FillRange { total: true }";
+// `fill`'s range operands: the receiver, `lo`, `hi` and the value.
+const FILL_RANGE_OPERANDS: u64 = 4;
 // `fill`'s operands: the receiver and the value.
 const FILL_OPERANDS: u64 = 2;
 // A `ChunkSeq`'s `pop` (#2653) with its `Option` kept as tag and payload
@@ -408,6 +415,11 @@ const COPY_WITHIN_OPERANDS: u64 = 4;
 // are `ChunkSeq`s, whether folding case, whether `cmp`.
 const SEQ_COMPARE_BYTES: u64 = 49;
 const BYTES_EQ_LABEL: Str = "BytesEq";
+// `sum_be16` of a byte slice or sequence (`SeqOp::SumBe16`, tcp's
+// `sum_view`): the form and whether the receiver is a `ChunkSeq`; the
+// result is the sum's word.
+const SEQ_SUM_BE16: u64 = 71;
+const SUM_BE16_LABEL: Str = "SumBe16";
 const EQ_IGNORE_CASE_LABEL: Str = "EqIgnoreAsciiCase";
 const BYTES_CMP_LABEL: Str = "BytesCmp";
 // `s[lo..hi]` of a slice or `ChunkSeq` (`SeqOp::SubSlice`, #2653): the
@@ -3561,7 +3573,7 @@ impl Gen {
             add(STORE_AGGREGATE, size)
         } else {
             let field_kind = self.body_kind(field_ty);
-            if field_kind == NONE64 || lane == LANE_I128 {
+            if field_kind == NONE64 {
                 return false;
             }
             field_kind
@@ -5230,6 +5242,15 @@ impl Gen {
             extra.push(if order { 1 } else { 0 });
             return true;
         }
+        if n == 1 && self.ctx.names.spells(label, in SUM_BE16_LABEL.as_bytes()) {
+            let (stride, _) = self.body_elem(receiver);
+            if !(slice || chunk) || stride != STRIDE_BYTE || kept != 0 {
+                return false;
+            }
+            extra.push(SEQ_SUM_BE16);
+            extra.push(if chunk { 1 } else { 0 });
+            return true;
+        }
         let find_byte = self.ctx.names.spells(label, in FIND_BYTE_LABEL.as_bytes());
         let find_either = self.ctx.names.spells(label, in FIND_EITHER_LABEL.as_bytes());
         let find_not_in = self.ctx.names.spells(label, in FIND_NOT_IN_LABEL.as_bytes());
@@ -5632,9 +5653,13 @@ impl Gen {
             if stride == 0 {
                 // A struct or enum element with nothing to drop: the
                 // walk's `seq_drop_range` emits nothing (serde's
-                // `doc.tokens.clear()`).
+                // `doc.tokens.clear()`), or a 128-bit integer
+                // (optimize's `bound.consts.clear()`).
                 let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
-                if self.body_lane(elem) != LANE_PRODUCT || type_needs_drop(inout self.ctx, elem) {
+                let lane = self.body_lane(elem);
+                if (lane != LANE_PRODUCT && lane != LANE_I128)
+                    || type_needs_drop(inout self.ctx, elem)
+                {
                     return false;
                 }
             }
@@ -5673,6 +5698,25 @@ impl Gen {
             extra.push(stride);
             extra.push(flags);
             extra.push(ty);
+            return true;
+        }
+        let fill_total = self.ctx.names.spells(label, in TRY_FILL_RANGE_LABEL.as_bytes());
+        if (slice || chunk)
+            && n == FILL_RANGE_OPERANDS
+            && (fill_total || self.ctx.names.spells(label, in FILL_RANGE_LABEL.as_bytes()))
+        {
+            let (stride, lane) = self.body_elem(receiver);
+            if stride == 0 {
+                return false;
+            }
+            let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+            let (flags, ty) = self.body_elem_desc(elem, stride, lane);
+            extra.push(SEQ_FILL_RANGE);
+            extra.push(if chunk { 1 } else { 0 });
+            extra.push(stride);
+            extra.push(flags);
+            extra.push(ty);
+            extra.push(if fill_total { 1 } else { 0 });
             return true;
         }
         if chunk && n == 3 && label == ops_s.seq_resize {
@@ -5950,9 +5994,11 @@ impl Gen {
         if (write || !total) && kept != 0 {
             return false;
         }
-        // A hoisted write (no bounds check) waits for a fixture that
-        // `bounds_hoist` proves.
-        if write && hoisted {
+        // A hoisted write of a `ChunkSeq` waits for hybrid_pact: its object
+        // then builds, and `sha256::compress` differs from Rust's (the
+        // `unwrap_or(0)` of `try_read_u32_be` is a tag branch with a trap
+        // arm, Rust's a select).
+        if write && hoisted && chunk {
             return false;
         }
         let form = if write { SEQ_WIDE_WRITE } else { SEQ_WIDE };
