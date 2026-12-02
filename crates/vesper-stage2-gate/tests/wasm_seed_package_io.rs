@@ -2290,10 +2290,38 @@ pub fn main() -> u64 {
     }
 }
 "#;
+    const CONVERSION_AND_SINK: &str = r#"
+affine struct Source { item: u64 }
+struct Cursor { pending: Option[u64] }
+struct Total { value: u64 }
+
+impl IntoStream[u64, Cursor] for Source {
+    fn into_stream(sink self) -> Cursor { Cursor { pending: Option::Some(self.item) } }
+}
+
+impl Cursor {
+    fn next(inout self) -> Option[u64] { replace(inout self.pending, sink Option::None) }
+}
+
+impl Sink[u64] for Total {
+    fn send(inout self, sink item: u64) { self.value = wrapping_add(self.value, item); }
+    fn flush(inout self) { self.value = wrapping_add(self.value, 1); }
+}
+
+pub fn main() -> u64 {
+    let source = Source { item: 41 };
+    let cursor = IntoStream::into_stream(sink source);
+    let mut total = Total { value: 0 };
+    for item in cursor { Sink::send(inout total, sink item); }
+    Sink::flush(inout total);
+    total.value
+}
+"#;
     with_large_stack(|| {
         for (stem, source) in [
             ("generator-stream-conformances", SOURCE),
             ("generator-shadowed-stream", SHADOWED),
+            ("implicit-into-stream-and-sink", CONVERSION_AND_SINK),
         ] {
             let component = build_std(stem, &[], source);
             assert_eq!(
