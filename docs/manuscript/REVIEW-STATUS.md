@@ -18,6 +18,11 @@ The owner approved the updated implementation account on 1 December 2026.
 
 The following additional implementation results are submitted for owner review.
 
+- A generator can suspend while evaluating a read from a homogeneous fixed array of copy values. The base is evaluated before the index. A dynamic bounds failure occurs on the resumed poll and leaves the cursor exhausted.
+- Stage 2 owned loops can poll `Take` and `Chunks` when the adapter needs one additional pure stream conformance from its source. Tests cover `RepeatN` as the source and reject incompatible item types, extra effects, and recursively bounded adapters.
+- Wasm generator steps can keep `f32` values live across suspension. Backend comparisons exercise binary32 rounding, signed zero, remainder, and conversions.
+- Both Lean extractors model total widening and wrapping between one-word integers. For a cyclic counter, Lean also checks the sequence of yielded `i64` values and the saved mutable frame after any finite number of polls, including signed wraparound. The proof uses the scoped PlaceIR projection.
+
 - The Rust front end preserves evaluation order and operand widths for suspending `f32` and `f64` arithmetic and comparisons. Negation, complement, and postfix numeric conversions can resume after a yield. An overflowing checked cast or signed negation raises on the resumed poll and leaves the generator exhausted. An immutable fixed-array loop can resume, destructure copy elements, and reuse the array after the loop.
 - Standalone Stage 2 specializes static `IntoStream` and `Stream` methods from the receiver and checks their mode bounds. Owned loops in generic functions can use caller-selected evidence for `Stream[u64]` or forward a type parameter in `Stream[T]`. Tests cover `once[u64]`, `repeat_n[u64]`, scoped models, effectful conversion and polling, and rejection of a mismatched item type or effect.
 - Wasm generator frames and component signatures support `i8`, `i16`, `i32`, and `u16`. Component calls exercise signed lower bounds and the unsigned upper bound through scalar results, records, and distinct variant payloads.
