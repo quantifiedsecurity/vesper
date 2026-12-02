@@ -917,28 +917,47 @@ fn main() -> u64 {
 }
 
 #[test]
-fn generator_rejects_projection_of_a_resumed_noncopy_temporary() {
-    for source in [
+fn generator_projects_owned_field_and_releases_its_affine_temporary() {
+    let source = r#"
+affine struct Packet { retained: ChunkSeq[u64], discarded: ChunkSeq[u64] }
+fn packet(inout calls: u64) -> Packet {
+    calls = wrapping_add(calls, 1);
+    let mut retained = ChunkSeq::new[u64]();
+    retained.push(27);
+    let mut discarded = ChunkSeq::new[u64]();
+    discarded.push(0);
+    Packet { retained, discarded }
+}
+gen fn items() -> u64 {
+    let mut calls: u64 = 0;
+    let retained = ({ yield 10; packet(inout calls) }).retained;
+    yield 5;
+    if calls == 1 { yield retained.try_get(0).unwrap_or(0); }
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in items() { total = wrapping_add(total, item); }
+    total
+}
+"#;
+    assert_eq!(differential("generator_affine_temporary_field", source), 42);
+}
+
+#[test]
+fn generator_rejects_projection_of_a_resumed_linear_temporary() {
+    let checked = checked(
         r#"
 linear struct Ticket { value: u64 }
 gen fn items() -> u64 {
     yield ({ yield 0; Ticket { value: 42 } }).value;
 }
 "#,
-        r#"
-copy struct Packet { value: u64, contents: ChunkSeq[u64] }
-gen fn items() -> u64 {
-    yield ({ yield 0; Packet { value: 42, contents: ChunkSeq::new[u64]() } }).value;
-}
-"#,
-    ] {
-        let parsed = parser::parse(source);
-        assert!(
-            parsed.diagnostics.iter().any(|d| d.code == "E0002"),
-            "{:#?}",
-            parsed.diagnostics
-        );
-    }
+    );
+    assert!(
+        checked.diagnostics.iter().any(|d| d.code == "E0306"),
+        "{:#?}",
+        checked.diagnostics
+    );
 }
 
 #[test]

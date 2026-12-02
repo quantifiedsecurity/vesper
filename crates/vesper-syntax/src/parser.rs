@@ -719,7 +719,7 @@ impl SyntaxBuilder {
     }
 }
 
-// Fields of earlier non-generic records whose representation is known to be Copy.
+// Fields of earlier non-generic records.
 type RecordFields = std::collections::BTreeMap<String, std::collections::BTreeMap<String, Type>>;
 
 struct Parser<'a> {
@@ -1438,13 +1438,8 @@ impl<'a> Parser<'a> {
                 Item::Adt(adt)
                     if !self.surface
                         && !adt.is_enum
-                        && adt.mode == Mode::Copy
                         && adt.generics.is_empty()
-                        && let Some(variant) = adt.variants.first()
-                        && variant.fields.iter().all(|field| {
-                            field.modality.is_none_or(|mode| mode == Mode::Copy)
-                                && generators::is_known_copy_type(&field.ty, &self.record_fields)
-                        }) =>
+                        && let Some(variant) = adt.variants.first() =>
                 {
                     self.record_fields.insert(
                         adt.name.clone(),

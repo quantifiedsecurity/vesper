@@ -254,7 +254,7 @@ pub fn finished() -> u64 {
     s.push(1);
     let n = s.len();
     s.clear();
-    handle Fail[RuntimeError] in { ChunkSeq::finish(s); n } with {
+    handle Fail[RuntimeError] in { ChunkSeq::finish(sink s); n } with {
         return x => x,
         raise(e, k) => 0,
     }
@@ -309,34 +309,34 @@ pub fn by_value() -> u64 {
     let mut a: ChunkSeq[u64] = ChunkSeq::new[u64]();
     a.push(1);
     a.push(2);
-    consume(a)
+    consume(sink a)
 }
 
 pub fn moved_then_dropped() -> u64 {
     let mut a: ChunkSeq[u64] = ChunkSeq::new[u64]();
     a.push(1);
     let b = a;
-    let c = pass_on(b);
+    let c = pass_on(sink b);
     c.len()
 }
 
 pub fn returned() -> u64 {
     let s = build(6);
     let t = build(3);
-    wrapping_add(s.len(), consume(t))
+    wrapping_add(s.len(), consume(sink t))
 }
 
 pub fn through_aggregate() -> u64 {
     let s = build(4);
     let h = Holder { items: s, tag: 9 };
-    let back = unwrap(h);
+    let back = unwrap(sink h);
     back.len()
 }
 
 pub fn moved_in_handled() -> u64 {
     let s = build(5);
     let t = build(2);
-    handle Fail[RuntimeError] in { wrapping_add(consume(s), t.len()) } with {
+    handle Fail[RuntimeError] in { wrapping_add(consume(sink s), t.len()) } with {
         return x => x,
         raise(e, k) => 0,
     }
@@ -348,7 +348,7 @@ pub fn local_in_handled() -> u64 {
     let t = build(2);
     handle Fail[RuntimeError] in {
         let v = build(3);
-        wrapping_add(wrapping_add(consume(v), consume(build(4))), t.len())
+        wrapping_add(wrapping_add(consume(sink v), consume(build(4))), t.len())
     } with {
         return x => x,
         raise(e, k) => 0,
@@ -360,7 +360,7 @@ pub fn branches() -> u64 {
     for i in u(0)..u(6) {
         let s = build(i);
         if i % 2 == 0 {
-            total = wrapping_add(total, consume(s));
+            total = wrapping_add(total, consume(sink s));
         } else {
             total = wrapping_add(total, s.len());
         }
@@ -421,7 +421,7 @@ pub fn local_strings() -> u64 {
 pub fn string_args() -> u64 {
     let mut s = String::new();
     s.push_str(in "owned");
-    let a = owned_param(s);
+    let a = owned_param(sink s);
     let b = shout(String::new());
     let c = grow(String::new());
     wrapping_add(wrapping_add(a, b), c)
@@ -450,6 +450,36 @@ fn strings_are_freed() {
         100,
     ) {
         assert_eq!(before, after, "the library leaked string buffers");
+    }
+}
+
+#[test]
+fn temporary_projection_releases_unselected_fields() {
+    let source = r#"
+affine struct Nested { values: ChunkSeq[u64], label: String }
+affine struct Packet { retained: ChunkSeq[u64], nested: Nested, tag: u64 }
+fn packet(value: u64) -> Packet {
+    let mut retained = ChunkSeq::new[u64]();
+    retained.push(value);
+    let mut values = ChunkSeq::new[u64]();
+    values.push(0);
+    let mut label = String::new();
+    label.push_str(in "temporary packet");
+    Packet { retained, nested: Nested { values, label }, tag: value }
+}
+fn size(in values: ChunkSeq[u64]) -> u64 { values.len() }
+pub fn project_temporary() -> u64 {
+    let retained = packet(16).retained;
+    let tag = ({ packet(25) }).tag;
+    packet(0).retained;
+    let count = size(in packet(0).retained);
+    wrapping_add(wrapping_add(retained.try_get(0).unwrap_or(0), tag), count)
+}
+fn main() -> u64 { project_temporary() }
+"#;
+    assert_eq!(differential("temporary_projection_drop", source), 42);
+    if let Some((before, after)) = library_live("projection", source, &["project_temporary"], 100) {
+        assert_eq!(before, after, "a projection leaked owned fields");
     }
 }
 

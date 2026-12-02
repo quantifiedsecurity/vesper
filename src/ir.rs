@@ -62,6 +62,7 @@ pub enum Op {
     Binary(String, ValueId, ValueId),
     Tuple(Vec<ValueId>),
     Data(String, Vec<(String, ValueId)>),
+    /// Consume an owned temporary and transfer its selected field.
     Project(ValueId, String),
     Index(ValueId, ValueId),
     Call {

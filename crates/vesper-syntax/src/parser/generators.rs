@@ -626,17 +626,6 @@ fn is_copy_scalar_or_tuple(ty: &Type) -> bool {
     }
 }
 
-pub(super) fn is_known_copy_type(ty: &Type, record_fields: &RecordFields) -> bool {
-    match ty {
-        Type::Named(name, args) => {
-            args.is_empty()
-                && (vesper_core::numeric::is_scalar_name(name) || record_fields.contains_key(name))
-        }
-        Type::Tuple(types) => types.iter().all(|ty| is_known_copy_type(ty, record_fields)),
-        _ => false,
-    }
-}
-
 struct Step {
     statements: Vec<Statement>,
     item: Option<Expr>,

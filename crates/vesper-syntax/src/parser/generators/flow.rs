@@ -1039,14 +1039,23 @@ impl<'a> Bindings<'a> {
                 self.prepend(value, prelude);
             }
             ExprKind::Field(base, _) if contains_yield(base) => {
-                self.rename(base, names);
-                let ty = self.simple_type(base);
-                if is_known_copy_type(&ty, self.record_fields) {
-                    // The receiver is fully evaluated before the projection.
-                    // Copy values have no unselected ownership to discharge.
-                    let saved = self.capture_operand(base, ty);
-                    self.prepend(value, [saved]);
+                let prelude = self.suspending_operand(base, Type::Infer, names);
+                if prelude.is_some() {
+                    // Keep the receiver a temporary. A projection of a named
+                    // place could otherwise partially move a linear receiver.
+                    let saved = std::mem::replace(
+                        &mut **base,
+                        expr(ExprKind::Tuple(vec![]), self.generated_at),
+                    );
+                    **base = expr(
+                        ExprKind::Block {
+                            statements: vec![],
+                            tail: Some(Box::new(saved)),
+                        },
+                        self.generated_at,
+                    );
                 }
+                self.prepend(value, prelude);
             }
             ExprKind::Tuple(values) => {
                 let prefix = values.iter().rposition(contains_yield);

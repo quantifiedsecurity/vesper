@@ -3107,8 +3107,9 @@ pub const AT_BLOCK_ENTRY: usize = usize::MAX;
 /// their definition when nothing uses them, or at the entry of the block
 /// whose parameter receives them ([`AT_BLOCK_ENTRY`]) when that parameter
 /// is unused (§13, port gaps lane 2). A value is owned when a call
-/// (`Call`, `Indirect`) or a sequence constructor produces it, when it
-/// moves a [`seq_drop_plan`] slot out (`Read` by value: the slot is then
+/// (`Call`, `Indirect`), a sequence constructor or a by-value field
+/// projection produces it, when a `Read` by value moves a
+/// [`seq_drop_plan`] slot out (the slot is then
 /// empty), or when it is a block parameter that every incoming jump passes
 /// such a value used nowhere else (the result of an inlined call). It is a
 /// temporary when every other use is an `in` or `inout` argument of a call
@@ -3170,6 +3171,7 @@ pub fn temporary_drops(
             let owned = match &inst.op {
                 Op::Call { .. } | Op::Indirect { .. } => !f.fip_call_slots.contains_key(&inst.dest),
                 Op::Seq { op, .. } => matches!(op, SeqOp::New | SeqOp::WithCapacity),
+                Op::Project(..) => may_need_drop(world, &inst.ty),
                 Op::Read {
                     root, path, pass, ..
                 } => {
