@@ -194,7 +194,7 @@ fn fail_action(value: Term) -> Term {
         vec![DS::Bind {
             pattern: LP::Bind(impossible.clone()),
             action: app(
-                effect_operation("Fail", "raise").expect("fixed effect"),
+                effect_operation(FAIL_EFFECT, "raise").expect("fixed effect"),
                 [value],
             ),
         }],
@@ -202,6 +202,27 @@ fn fail_action(value: Term) -> Term {
             value: Box::new(reference(&impossible)),
         },
     )
+}
+pub(crate) fn try_action(operand: Term) -> Term {
+    Term::Match {
+        scrutinee: Box::new(operand),
+        arms: vec![
+            MatchArm {
+                pattern: ctor_pattern(
+                    fixed_name(&["Except", "ok"]).rooted(),
+                    vec![LP::Bind(fixed("$value"))],
+                ),
+                body: pure(named("$value")),
+            },
+            MatchArm {
+                pattern: ctor_pattern(
+                    fixed_name(&["Except", "error"]).rooted(),
+                    vec![LP::Bind(fixed("$error"))],
+                ),
+                body: fail_action(named("$error")),
+            },
+        ],
+    }
 }
 fn overflow_action() -> Term {
     fail_action(Term::Ref(fixed_name(&["ArithOverflow", "mk"])))
@@ -3247,26 +3268,7 @@ impl Generator<'_> {
                 let value = self.expr(v, out)?;
                 self.sync_abort(out)?;
                 let t = self.temp();
-                let action = Term::Match {
-                    scrutinee: Box::new(value),
-                    arms: vec![
-                        MatchArm {
-                            pattern: ctor_pattern(
-                                fixed_name(&["Except", "ok"]).rooted(),
-                                vec![LP::Bind(fixed("$value"))],
-                            ),
-                            body: pure(named("$value")),
-                        },
-                        MatchArm {
-                            pattern: ctor_pattern(
-                                fixed_name(&["Except", "error"]).rooted(),
-                                vec![LP::Bind(fixed("$error"))],
-                            ),
-                            body: fail_action(named("$error")),
-                        },
-                    ],
-                };
-                bind_local(out, t.clone(), action, None);
+                bind_local(out, t.clone(), try_action(value), None);
                 reference(&t)
             }
             ExprKind::Index(..) if let Some(term) = self.seq_expr(e, out) => term?,

@@ -17,6 +17,7 @@ use vesper_lean_syntax as syntax;
 const FAIL_RAISE: &str = "Fail::raise";
 const FAIL_CLASS: &str = "Effect_Fail";
 const GENERATOR_NEXT: &str = "next";
+const RESULT_TYPE: &str = "Result";
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Local {
@@ -97,7 +98,7 @@ fn uses_defs(world: &World, f: &FunctionIr, op: &Op) -> (BTreeSet<Local>, BTreeS
             }
             defs.insert(Local::Slot(root));
         }
-        Op::Unary(_, v) | Op::Project(v, _) => {
+        Op::Unary(_, v) | Op::Project(v, _) | Op::Try(v) => {
             uses.insert(Local::Value(*v));
         }
         Op::Binary(_, a, b) | Op::Index(a, b) => {
@@ -356,11 +357,17 @@ pub(crate) fn extract_function_nodes(
     if f.values.values().any(nodes::effectful_arrow)
         || (failure.is_none() && (!f.effects.instances.is_empty() || f.effects.tail.is_some()))
         || f.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
+            if let Op::Try(operand) = &i.op {
+                return !matches!((failure, f.values.get(operand)),
+                    (Some(error), Some(Type::Named(name, args)))
+                    if name == RESULT_TYPE && matches!(args.as_slice(), [item, declared_error]
+                        if item == &i.ty && declared_error == error));
+            }
             i.fallible
                 || world.partial_ops.contains(&(i.span.start, i.span.end))
                 || world.overflow_ops.contains(&(i.span.start, i.span.end))
                 || match &i.op {
-                    Op::Handle { .. } | Op::Try(_) | Op::Index(..) => true,
+                    Op::Handle { .. } | Op::Index(..) => true,
                     Op::Closure { .. } => failure.is_some(),
                     Op::Seq { op, .. } => *op != SeqOp::Replace,
                     Op::Call {
@@ -882,8 +889,8 @@ impl Emitter<'_> {
         match (adt.name.as_str(), variant.name.as_str()) {
             ("Option", "Some") => named_path(&["Option", "some"], true),
             ("Option", "None") => named_path(&["Option", "none"], true),
-            ("Result", "Ok") => named_path(&["Except", "ok"], true),
-            ("Result", "Err") => named_path(&["Except", "error"], true),
+            (RESULT_TYPE, "Ok") => named_path(&["Except", "ok"], true),
+            (RESULT_TYPE, "Err") => named_path(&["Except", "error"], true),
             _ => named_path(
                 &[&adt.name, if adt.is_enum { &variant.name } else { "mk" }],
                 false,
@@ -957,6 +964,14 @@ impl Emitter<'_> {
             // The CFG terminators carry every dispatch edge. The loop
             // marker produces unit and has no separate state transition.
             Op::Unit | Op::Loop => Term::Tuple(vec![]),
+            Op::Try(operand) => {
+                self.sync_frame(out)?;
+                out.push(DoStatement::Bind {
+                    pattern: syntax::Pattern::Bind(nodes::ident(&Local::Value(i.dest).raw_name())?),
+                    action: crate::lean::try_action(value(*operand)?),
+                });
+                return Ok(());
+            }
             Op::Read { root, path, .. } => {
                 if let Some(function) = self
                     .world

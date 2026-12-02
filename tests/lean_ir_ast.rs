@@ -130,6 +130,11 @@ fn effectful_generator_preserves_fused_state_on_failure_in_lean() {
 }
 
 #[test]
+fn generator_try_propagates_the_resumed_result_and_fuses_on_error_in_lean() {
+    agrees(include_str!("fixtures/lean_extract/generator_try.ves"));
+}
+
+#[test]
 fn early_return_preserves_current_inout_state_in_lean() {
     agrees(
         r#"

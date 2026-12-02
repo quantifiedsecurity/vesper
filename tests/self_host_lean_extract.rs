@@ -769,6 +769,32 @@ fn effectful_generator_extraction_matches_rust() {
 }
 
 #[test]
+fn generator_try_extraction_matches_rust() {
+    const EXTRACTOR_STACK_BYTES: usize = 32 * 1024 * 1024;
+    std::thread::Builder::new()
+        .stack_size(EXTRACTOR_STACK_BYTES)
+        .spawn(|| {
+            let source = include_str!("fixtures/lean_extract/generator_try.ves");
+            let parsed = vesper::parser::parse(source);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let checked = vesper::check::check(&parsed.module);
+            assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+            let rust = rust_cfg_text(&checked.world);
+            assert!(rust.contains("partial def «$block__generator_frame_items::next"));
+            assert!(rust.contains("(_root_.«Except».«error» «$error»)"));
+            let port = vesper_cfg_text(&checked.world, true).expect("encode generator try CFG");
+            assert_eq!(first_difference(&rust, &port), None);
+            let rust = rust_module_text(&checked.world);
+            let port =
+                vesper_module_text(&checked.world, true).expect("encode generator try module");
+            assert_eq!(first_difference(&rust, &port), None);
+        })
+        .expect("start generator try extraction test")
+        .join()
+        .expect("check generator try extraction");
+}
+
+#[test]
 fn cfg_functions_match_rust_on_test_sources() {
     let mut bad = 0;
     let mut cases = test_sources().to_vec();
