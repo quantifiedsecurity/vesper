@@ -61,6 +61,7 @@ STAGE2_OBJECTS = [
     "lean_syntax",
     "lint",
     "loom_audit",
+    "loom_calculus",
     "loom_solver",
     "pact",
     "pilot",
