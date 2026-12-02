@@ -12,8 +12,9 @@ use self::datatype_source_model::{
 use @vesper/cert::datatype::{Arena, at, count, child, head, MAX_TERMS, MAX_ATOMS, MAX_FIELDS};
 use @vesper/cert::theory::Terms;
 use @vesper/sundance::dpll::LITERAL_RADIX;
-use @vesper/sundance::datatype_search::refute;
 use @vesper/coma::contract::{INVALID, REFUTED, UNKNOWN, VACUOUS, VERIFIED};
+use @vesper/coma::discharge::PROVED;
+use @vesper/coma::receipt_stream::{DatatypeLimits, Receipts, resolve_datatype};
 use @vesper/front::lex::{token_sym, token_end, trivia_kind};
 use @vesper/front::util::w32;
 use @vesper/front::kinds::{
@@ -401,7 +402,9 @@ fn contradicted(
     in q: Query,
     in required: ChunkSeq[Condition],
     goal: Option[Condition],
-    budget: u64
+    in vc: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
 ) -> bool {
     let mut literals = ChunkSeq::new[u64]();
     let mut offsets = ChunkSeq::new[u64]();
@@ -414,12 +417,8 @@ fn contradicted(
         literals.push(literal(fact, true));
         offsets.push(literals.len());
     }
-    // Sundance returns a receipt only after independent replay of its
-    // datatype steps and LRAT against these original inputs.
-    match refute(in literals, in offsets, in q.arena, LEMMA_LIMIT, budget, budget) {
-        Option::Some(_) => true,
-        Option::None => false,
-    }
+    let limits = DatatypeLimits { lemmas: LEMMA_LIMIT, theory: budget, search: budget };
+    resolve_datatype(in literals, in offsets, in q.arena, in vc, limits, inout receipts) == PROVED
 }
 
 fn proof(
@@ -427,9 +426,11 @@ fn proof(
     in src: Slice[u8],
     in layouts: ChunkSeq[Layout],
     first: u64,
-    budget: u64
+    budget: u64,
+    inout receipts: Receipts
 ) -> Report {
     let invalid = unlocated(INVALID);
+    let signature_start = w32(in p.tokens.start, p.pos);
     let name = match symbol(inout p, k_lower()) {
         Option::Some(v) => v,
         Option::None => return invalid
@@ -477,7 +478,14 @@ fn proof(
     }
     if !witnessed(in layouts, in q.numbers, in q.arena, in required, Option::None, budget) {
         return unlocated(
-            if contradicted(in q, in required, Option::None, budget) {
+            if contradicted(
+                in q,
+                in required,
+                Option::None,
+                in src[signature_start..p.last_end],
+                budget,
+                inout receipts
+            ) {
                 VACUOUS
             } else {
                 UNKNOWN
@@ -485,7 +493,14 @@ fn proof(
         );
     }
     for goal in goals {
-        if contradicted(in q, in required, Option::Some(goal.fact), budget) {
+        if contradicted(
+            in q,
+            in required,
+            Option::Some(goal.fact),
+            in src[goal.start..goal.end],
+            budget,
+            inout receipts
+        ) {
             continue;
         }
         let negated = Condition { atom: goal.fact.atom, equal: !goal.fact.equal };
@@ -513,7 +528,8 @@ pub fn check(
     all: bool,
     budget: u64,
     emit: bool,
-    inout output: ChunkSeq[u8]
+    inout output: ChunkSeq[u8],
+    inout receipts: Receipts
 ) -> Report {
     let invalid = unlocated(INVALID);
     let mut layouts = ChunkSeq::new[Layout]();
@@ -545,7 +561,7 @@ pub fn check(
             return invalid;
         }
         found = found || all || spells(in p, in src, in selected);
-        let result = proof(inout p, in src, in layouts, first, budget);
+        let result = proof(inout p, in src, in layouts, first, budget, inout receipts);
         if result.status != VERIFIED {
             return result;
         }

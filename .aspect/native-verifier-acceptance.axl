@@ -183,6 +183,13 @@ fn sum_order(a: Int, b: Int, c: Int, d: Int)
 {}
 """
 
+_DATATYPE_PROOF = """copy enum Packet { Idle, Data(u64,bool) }
+@proof fn fields(a:u64,b:u64,left:bool,right:bool)
+    requires Packet::Data(a,left)==Packet::Data(b,right)
+    ensures left==right
+{}
+"""
+
 def _outcome(ctx, binary, artifact, directory, name, source, expected, diagnostic = "", marker = "", stable = False):
     ctx.std.fs.write(directory + "/" + name, source)
     args = [
@@ -233,6 +240,47 @@ def _source_probe(ctx, root, path, signature, contract):
         fail("Expected one standalone function for %s in %s" % (signature, path))
     body = parts[1].partition("\n}\n")[0]
     return signature + "\n    " + contract + "\n{\n" + body + "\n}\n"
+
+def _sole_receipt_file(ctx, folder, excluding = ""):
+    files = [folder + "/" + e.path.rsplit("/", 1)[-1] for e in ctx.std.fs.read_dir(folder) if e.is_file]
+    selected = [path for path in files if path != excluding]
+    if len(selected) != 1:
+        fail("Expected one new receipt file in %s, found %s" % (folder, selected))
+    return selected[0]
+
+def _datatype_receipts(ctx, binary, artifact, directory):
+    work = directory + "/datatype"
+    ctx.std.fs.create_dir_all(work + "/home")
+    store = work + "/home/.vesper/store/verification-v1"
+    inputs = store + "/inputs"
+    name = "fields.ves"
+    _outcome(ctx, binary, artifact, work, name, _DATATYPE_PROOF, [_VERIFIED])
+    index = _sole_receipt_file(ctx, inputs)
+    blob = _sole_receipt_file(ctx, store + "/objects")
+    original = ctx.std.fs.open(blob).read()
+    if not original:
+        fail("The datatype proof published an empty receipt")
+    _outcome(ctx, binary, artifact, work, name, _DATATYPE_PROOF, [_VERIFIED])
+
+    ctx.std.fs.write(blob, "damaged receipt")
+    _outcome(ctx, binary, artifact, work, name, _DATATYPE_PROOF, [_VERIFIED])
+    if ctx.std.fs.open(blob).read() != original:
+        fail("The CLI did not repair the damaged datatype receipt")
+
+    # Keep the stale object intact so it passes the store's content hash.
+    # Point the changed source's lookup record at that object and reverify.
+    changed = _DATATYPE_PROOF.replace("ensures left==right", "ensures a==b")
+    _outcome(ctx, binary, artifact, work, name, changed, [_VERIFIED])
+    changed_index = _sole_receipt_file(ctx, inputs, excluding = index)
+    expected = ctx.std.fs.open(changed_index).read()
+    if expected == ctx.std.fs.open(index).read():
+        fail("Different datatype obligations published the same receipt")
+    ctx.std.fs.copy(index, changed_index)
+    _outcome(ctx, binary, artifact, work, name, changed, [_VERIFIED])
+    if ctx.std.fs.open(changed_index).read() != expected:
+        fail("The CLI reused a stale receipt for a different datatype obligation")
+    mutant = _DATATYPE_PROOF.replace("ensures left==right", "ensures left!=right")
+    _outcome(ctx, binary, artifact, work, name, mutant, [_REFUTED], _POSTCONDITION, "ensures left!=right")
 
 def _project_outcomes(ctx, root, binary, artifact, directory, probes):
     counts = {_VERIFIED: 0, _UNKNOWN: 0, _INVALID: 0}
@@ -330,6 +378,7 @@ def _verify_native_source(ctx: TaskContext) -> int:
     packaged = directory + "/vesper-cli.cwasm"
     check(ctx, binary, ["compile", artifact, "-o", packaged], directory)
 
+    _datatype_receipts(ctx, binary, packaged, directory)
     _corpus_outcomes(ctx, root, binary, packaged, directory)
     lookup, body = _kernel_outcomes(
         ctx, root, binary, packaged, directory, _MODEL_LOOKUP_SOURCE, _MODEL_LOOKUP_READ,
