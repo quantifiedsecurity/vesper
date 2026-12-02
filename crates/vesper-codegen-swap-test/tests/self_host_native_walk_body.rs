@@ -4845,6 +4845,66 @@ fn vesper_chunk_seq_bodies_match() {
 /// comparisons of a JIT-running host.
 const MIN_CHUNK_SEQ_EMITTED: u64 = 72;
 
+/// Enum values whose payload is a sequence handle (`Option[ChunkSeq[u64]]`,
+/// as `find_last_reads` of the native backend returns): built, matched,
+/// moved out of an arm, and returned early on `None`.
+const OPTION_SEQS: &str = "
+fn maybe(n: u64) -> Option[ChunkSeq[u64]] {
+    if n == 0 {
+        return Option::None;
+    }
+    let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    s.push(n);
+    s.push(wrapping_add(n, 1));
+    Option::Some(s)
+}
+fn sum_of(n: u64) -> u64 {
+    let s = match maybe(n) {
+        Option::Some(s) => s,
+        Option::None => return 99,
+    };
+    let first = match s.try_get(0) {
+        Option::Some(x) => x,
+        Option::None => 0,
+    };
+    wrapping_add(first, s.len())
+}
+fn len_or(n: u64) -> u64 {
+    match maybe(n) {
+        Option::Some(s) => s.len(),
+        Option::None => 0,
+    }
+}
+fn main() -> i64 {
+    wrapping_i64(wrapping_add(wrapping_add(sum_of(0), sum_of(5)), len_or(3)))
+}
+";
+
+#[test]
+fn vesper_option_seq_bodies_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(OPTION_SEQS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("option_seqs", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "option_seqs: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert!(
+            emitted >= MIN_OPTION_SEQ_EMITTED,
+            "only {emitted} Option[ChunkSeq] functions came from Vesper (expected {MIN_OPTION_SEQ_EMITTED})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `OPTION_SEQS`'s functions emitted from Vesper.
+const MIN_OPTION_SEQ_EMITTED: u64 = 9;
+
 /// Sequence drop slots (#2653): `ChunkSeq` locals bound from calls or from
 /// an `if` or `match` that joins several (a block parameter, #2909), freed
 /// when bound again, at each return and at each failure that leaves the
