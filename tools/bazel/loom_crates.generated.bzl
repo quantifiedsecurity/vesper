@@ -176,6 +176,11 @@ LOOM_CRATES = {
                 "//packages/vesper-std/fs:package",
             ],
         ),
+        struct(
+            name = "streaming-ingestion_package",
+            directory = "vesper/tests/streaming-ingestion",
+            deps = ["//crates/vesper-flux:port_package"],
+        ),
     ],
     "crates/vesper-fmt": [
         struct(

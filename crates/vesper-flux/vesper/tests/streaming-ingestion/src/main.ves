@@ -1,0 +1,108 @@
+use @vesper/flux::{ZErr, zs_join};
+use @vesper/flux::ingestion::{
+    FrontierRejection, IngressRow, IngestionLimits, advance_watermark, begin_ingestion,
+    ingest_emitted, ingest_stream, retire_frontier, watermark
+};
+
+const ROW_WIDTH: u64 = 2;
+const ROW_STRIDE: u64 = 3;
+const KEY_COLUMN: u64 = 1;
+const JOIN_WIDTH: u64 = 4;
+const PARTITION: u32 = 2;
+const INITIAL_WATERMARK: i64 = 10;
+const NEXT_WATERMARK: i64 = 15;
+const EXPECTED_REMAINING_WORK: u64 = 3;
+
+fn ingress_row(time: i64, key: i64, weight: i64) -> IngressRow {
+    let mut cells = ChunkSeq::new[i64]();
+    cells.push(time);
+    cells.push(key);
+    cells.push(weight);
+    IngressRow { cells }
+}
+
+gen fn pull_rows() -> IngressRow {
+    yield ingress_row(11, 7, 1);
+    yield ingress_row(11, 7, -1);
+    yield ingress_row(12, 7, 3);
+}
+
+fn push_rows() -> Result[(), bool] eff [Emit[IngressRow]] {
+    Emit::emit(sink ingress_row(13, 7, -2));
+    Emit::emit(sink ingress_row(14, 8, 4));
+    Result::Ok(())
+}
+
+fn join_updates(in left: ChunkSeq[i64], in right: ChunkSeq[i64]) -> bool {
+    let left_rows: u64 = 1;
+    let right_rows: u64 = 2;
+    if left.len() != wrapping_mul(left_rows, ROW_STRIDE)
+        || right.len() != wrapping_mul(right_rows, ROW_STRIDE)
+    {
+        return false;
+    }
+    let mut work: u64 = 20;
+    let joined: Result[ChunkSeq[i64], ZErr] = handle Fail[ZErr] in {
+        zs_join(
+            ROW_WIDTH,
+            in left.as_slice(),
+            left_rows,
+            ROW_WIDTH,
+            in right.as_slice(),
+            right_rows,
+            KEY_COLUMN,
+            KEY_COLUMN,
+            JOIN_WIDTH,
+            right_rows,
+            left_rows,
+            inout work
+        )
+    } with {
+        return rows => Result::Ok(rows),
+        raise(error, _) => Result::Err(error),
+    };
+    match joined {
+        Result::Ok(rows) =>
+            rows.len() == wrapping_add(JOIN_WIDTH, 1)
+                && rows.try_get(0) == Option::Some(12)
+                && rows.try_get(1) == Option::Some(7)
+                && rows.try_get(2) == Option::Some(13)
+                && rows.try_get(3) == Option::Some(7)
+                && rows.try_get(JOIN_WIDTH) == Option::Some(-6),
+        Result::Err(_) => false,
+    }
+}
+
+fn ingestion_feeds_circuit_join() -> bool {
+    let ticket = begin_ingestion(PARTITION, INITIAL_WATERMARK);
+    let limits = IngestionLimits { max_columns: ROW_WIDTH, max_entries: 2, max_rows: 2 };
+    let mut work: u64 = 18;
+    let mut source = pull_rows();
+    let first = ingest_stream(in ticket, PARTITION, ROW_WIDTH, inout source, limits, inout work);
+    let tail = ingest_stream(in ticket, PARTITION, ROW_WIDTH, inout source, limits, inout work);
+    let pushed = ingest_emitted(in ticket, PARTITION, ROW_WIDTH, push_rows, limits, inout work);
+    let accepted = match (first, tail, pushed) {
+        (Result::Ok(first), Result::Ok(tail), Result::Ok(pushed)) =>
+            !first.exhausted
+                && first.updates.len() == 0
+                && tail.exhausted
+                && join_updates(in tail.updates, in pushed),
+        _ => false,
+    };
+    if !accepted || watermark(in ticket) != INITIAL_WATERMARK || work != EXPECTED_REMAINING_WORK {
+        let _retired = retire_frontier(sink ticket);
+        return false;
+    }
+    match advance_watermark(sink ticket, NEXT_WATERMARK) {
+        Result::Ok(next) => retire_frontier(sink next) == NEXT_WATERMARK,
+        Result::Err(rejected) => {
+            let FrontierRejection { reason: _, ticket: live } = rejected;
+            let _retired = retire_frontier(sink live);
+            false
+        },
+    }
+}
+
+fn main() -> i64 {
+    if ingestion_feeds_circuit_join() { 0 } else { 1 }
+}
