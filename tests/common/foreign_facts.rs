@@ -63,7 +63,11 @@ pub fn facts(world: &World, program: &Program, target: &str) -> Vec<u8> {
         .filter(|(_, symbol, words)| {
             matches!(
                 words.first(),
-                Some(&plan_probe::BODY_CALL_DIRECT | &plan_probe::BODY_CALL_INDIRECT)
+                Some(
+                    &plan_probe::BODY_CALL_DIRECT
+                        | &plan_probe::BODY_CALL_INDIRECT
+                        | &plan_probe::BODY_CALL_SHARED
+                )
             ) && rows.iter().all(|(_, s, w)| {
                 s != symbol
                     || w == words

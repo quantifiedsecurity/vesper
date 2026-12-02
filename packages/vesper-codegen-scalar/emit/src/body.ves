@@ -53,7 +53,7 @@ use @vesper/cranelift::{
     ty_i128, ty_i32, ty_i64, ty_i8, use_var, vals1, value_type, create_stack_slot, ins_iadd_imm,
     ins_load, ins_stack_addr, ins_store, module_pointer_type, ins_imul_imm, ins_uload8, ins_uload16,
     ins_uload32, mem_can_move, mem_readonly, mem_trusted, intern_readonly_data, import_data,
-    ins_symbol_value, Slot, ins_istore8, ins_istore16, ins_istore32, module_get_function,
+    ins_symbol_value, ins_func_addr, Slot, ins_istore8, ins_istore16, ins_istore32, module_get_function,
     isa_profile_enabled, module_jit, module_kind, set_cold_block, module_get_data, call_conv_default,
     declare_function,
     ext_none, ext_sext, ext_uext, linkage_import, linkage_local, module_freestanding, sig_new,
@@ -851,6 +851,8 @@ const FOREIGN_SOURCE_FIELD: u64 = 7;
 const FOREIGN_SOURCE_HANDLE_FIELD: u64 = 8;
 const FOREIGN_RESULT_SCALAR: u64 = 1;
 const FOREIGN_CALL_INDIRECT: u64 = 2;
+// A runtime symbol called through the runtime's declaration (`foreign_import`).
+const FOREIGN_CALL_SHARED: u64 = 3;
 const FOREIGN_PARAM_CSTR: u64 = 4;
 const FOREIGN_PARAM_POINTER: u64 = 5;
 const FOREIGN_SOURCE_STRUCT_IN: u64 = 9;
@@ -880,15 +882,20 @@ const PAIR_VALUE_OFFSET: u64 = 1;
 const PAIR_VALUE_KIND: u64 = 2;
 const PAIR_CODE_OFFSET: u64 = 3;
 const PAIR_CODE_KIND: u64 = 4;
+// A pair value kind word of an aggregate copied whole: this, plus its bytes.
+const PAIR_AGGREGATE: u64 = 4294967296;
 // `ffi::CSTR_ALLOC_TRAP`: `malloc` of a C string's copy failed.
 const CSTR_ALLOC_TRAP: u32 = 7;
 // The C library functions a C string argument calls (`foreign_libc`).
 const MALLOC_SYMBOL: Str = "malloc";
 const MEMCPY_SYMBOL: Str = "memcpy";
+const STRLEN_SYMBOL: Str = "strlen";
 const MEMCHR_SYMBOL: Str = "memchr";
 const FREE_SYMBOL: Str = "free";
 const FOREIGN_RESULT_OPTION_HANDLE: u64 = 2;
 const FOREIGN_RESULT_CWSTR: u64 = 3;
+// A C string: an `Option` of a `ChunkSeq[u8]` copy of it, `None` for `NULL`.
+const FOREIGN_RESULT_CSTR: u64 = 4;
 // How an `errno` import reads the OS error code after the call
 // (`foreign_os_error`): not at all, or through these C functions (the
 // first two return the address of `errno`, the last the code itself).
@@ -2417,7 +2424,15 @@ impl Body {
         let sig = sig_new(inout m, call_conv_default());
         // A callback type's call: its first argument's handle word is the
         // pointer called, not a C argument.
-        let indirect = w.next() == FOREIGN_CALL_INDIRECT;
+        let call = w.next();
+        let indirect = call == FOREIGN_CALL_INDIRECT;
+        let shared = call == FOREIGN_CALL_SHARED;
+        let mut shared_params: u64 = 0;
+        let mut shared_returns = false;
+        if shared {
+            shared_params = w.next();
+            shared_returns = w.next() != 0;
+        }
         let mut pointer = Value { id: invalid() };
         // Each C string argument's `malloc` copy and first NUL offset.
         let mut buffers: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -2427,6 +2442,7 @@ impl Body {
         let mut lent: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut lent_ptrs: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut lent_buffers: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut lent_scalars: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let nargs = w.next();
         let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut ti: u64 = 0;
@@ -2625,8 +2641,14 @@ impl Body {
                 // a zeroed word of scratch, whose address C gets.
                 let buffer = self.zeroed_word(inout b, in m);
                 let word = ins_load(inout b, ty_i64(), PLAIN, value, 0);
-                ins_store(inout b, PLAIN, word, buffer, 0);
+                let narrowed = if foreign_bits(scalar) == WORD_BITS {
+                    word
+                } else {
+                    ins_ireduce(inout b, foreign_carrier(scalar), word)
+                };
+                ins_store(inout b, PLAIN, narrowed, buffer, 0);
                 lent_buffers.push(buffer.id);
+                lent_scalars.push(scalar);
                 sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
                 args.push(buffer.id);
             } else if form == FOREIGN_PARAM_POINTER {
@@ -2660,7 +2682,8 @@ impl Body {
         let mut some_offset: u64 = 0;
         let mut none: u64 = 0;
         let option_pointer = result == FOREIGN_RESULT_OPTION_HANDLE
-            || result == FOREIGN_RESULT_CWSTR;
+            || result == FOREIGN_RESULT_CWSTR
+            || result == FOREIGN_RESULT_CSTR;
         if option_pointer {
             option_size = w.next();
             some = w.next();
@@ -2692,6 +2715,20 @@ impl Body {
         // The callee is imported before a refusable call's check
         // (`foreign_import`, or the signature of an indirect call).
         let callee = if indirect {
+            import_signature(inout b, in m, sig).id
+        } else if shared {
+            // The runtime's word signature is the declaration; the call goes
+            // through its address with the C signature.
+            let word_sig = sig_new(inout m, call_conv_default());
+            for _ in 0..shared_params {
+                sig_param_ext(inout m, word_sig, ty_i64(), ext_none());
+            }
+            if shared_returns {
+                sig_return_ext(inout m, word_sig, ty_i64(), ext_none());
+            }
+            let id = declare_function(inout m, in name.as_slice(), linkage_import(), word_sig);
+            let f = import_function(inout b, inout m, id);
+            pointer = ins_func_addr(inout b, module_pointer_type(in m), f);
             import_signature(inout b, in m, sig).id
         } else {
             let id = declare_function(inout m, in name.as_slice(), linkage_import(), sig);
@@ -2729,7 +2766,7 @@ impl Body {
             switch_to_block(inout b, call_block);
             seal_block(inout b, call_block);
         }
-        if indirect {
+        if indirect || shared {
             let _ = ins_call_indirect(inout b, SigRef { id: callee }, pointer, in args.as_slice());
         } else {
             let _ = ins_call(inout b, FuncRef { id: callee }, in args.as_slice());
@@ -2750,8 +2787,16 @@ impl Body {
         for k in 0..lent_buffers.len() {
             let buffer = Value { id: at32(in lent_buffers, k) };
             let ptr = Value { id: at32(in lent_ptrs, k) };
-            let word = ins_load(inout b, ty_i64(), PLAIN, buffer, 0);
-            ins_store(inout b, PLAIN, word, ptr, 0);
+            let narrow = at64(in lent_scalars, k);
+            let word = ins_load(inout b, foreign_carrier(narrow), PLAIN, buffer, 0);
+            let widened = if foreign_bits(narrow) == WORD_BITS {
+                word
+            } else if (narrow & FOREIGN_SIGNED) != 0 {
+                ins_sextend(inout b, ty_i64(), word)
+            } else {
+                ins_uextend(inout b, ty_i64(), word)
+            };
+            ins_store(inout b, PLAIN, widened, ptr, 0);
         }
         for k in 0..lent.len() {
             let l = at64(in lent, k);
@@ -2769,6 +2814,12 @@ impl Body {
                 self.ensure_runtime(inout b, inout m);
                 let jit = module_kind(in m) == module_jit();
                 foreign_cwstr_copy(inout b, inout m, raw, jit)
+            } else if result == FOREIGN_RESULT_CSTR {
+                let copy = self.cstr_copy(inout b, inout m, raw);
+                if is_invalid(copy) {
+                    return Value { id: invalid() };
+                }
+                copy
             } else {
                 raw
             };
@@ -2796,8 +2847,23 @@ impl Body {
             // stored as its type (`Codegen::store`).
             let ptr = self.zeroed(inout b, in m, at64(in pair, PAIR_SIZE));
             let at = ins_iadd_imm(inout b, ptr, wrapping_i64(at64(in pair, PAIR_VALUE_OFFSET)));
-            let v = coerce(inout b, value, at64(in pair, PAIR_VALUE_KIND), self.optimize);
-            ins_store(inout b, PLAIN, v, at, 0);
+            let kind = at64(in pair, PAIR_VALUE_KIND);
+            if kind >= PAIR_AGGREGATE {
+                // `copy_bytes` of the aggregate value (an `Option`).
+                let bytes = wrapping_sub(kind, PAIR_AGGREGATE);
+                let mut off: u64 = 0;
+                loop {
+                    if off >= bytes {
+                        break;
+                    }
+                    let word = ins_load(inout b, ty_i64(), PLAIN, value, wrapping_i32(off));
+                    ins_store(inout b, PLAIN, word, at, wrapping_i32(off));
+                    off = wrapping_add(off, WORD_BYTES_64);
+                }
+            } else {
+                let v = coerce(inout b, value, kind, self.optimize);
+                ins_store(inout b, PLAIN, v, at, 0);
+            }
             let at = ins_iadd_imm(inout b, ptr, wrapping_i64(at64(in pair, PAIR_CODE_OFFSET)));
             let c = coerce(inout b, code, at64(in pair, PAIR_CODE_KIND), self.optimize);
             ins_store(inout b, PLAIN, c, at, 0);
@@ -2888,6 +2954,81 @@ impl Body {
         }
         let id = declare_function(inout m, in name.as_bytes(), linkage_import(), sig);
         import_function(inout b, inout m, id)
+    }
+
+    // `foreign_cstr_copy` of the C string at `address`: the handle of a
+    // `ChunkSeq[u8]` holding its bytes, or 0 for `NULL`. An object declares
+    // `strlen`, defines the sequence runtime and declares `memcpy` first,
+    // in that order, as the walk's `RESULT` step does; a freestanding image
+    // has no allocator, so it is the walk's (an invalid value).
+    fn cstr_copy(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        address: Value
+    ) -> Value eff [Ffi[Cranelift]] {
+        let jit = module_kind(in m) == module_jit();
+        if !jit {
+            if module_kind(in m) == module_freestanding() {
+                return Value { id: invalid() };
+            }
+            let strlen_sig = sig_new(inout m, call_conv_default());
+            sig_param_ext(inout m, strlen_sig, ty_i64(), ext_none());
+            sig_return_ext(inout m, strlen_sig, ty_i64(), ext_none());
+            let _ = declare_function(
+                inout m,
+                in STRLEN_SYMBOL.as_bytes(),
+                linkage_import(),
+                strlen_sig
+            );
+            self.ensure_runtime(inout b, inout m);
+            let memcpy_sig = sig_new(inout m, call_conv_default());
+            for _ in 0..3 {
+                sig_param_ext(inout m, memcpy_sig, ty_i64(), ext_none());
+            }
+            sig_return_ext(inout m, memcpy_sig, ty_i64(), ext_none());
+            let _ = declare_function(
+                inout m,
+                in MEMCPY_SYMBOL.as_bytes(),
+                linkage_import(),
+                memcpy_sig
+            );
+        }
+        let copy = create_block(inout b);
+        let join = create_block(inout b);
+        let header = append_block_param(inout b, join, ty_i64());
+        let zero = ins_iconst(inout b, ty_i64(), 0);
+        let null = ins_icmp_imm(inout b, cc_eq(), address, 0);
+        let zero_args = vals1(zero);
+        let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        ins_brif(inout b, null, join, in zero_args.as_slice(), copy, in none.as_slice());
+        switch_to_block(inout b, copy);
+        seal_block(inout b, copy);
+        let strlen = self.libc(inout b, inout m, in STRLEN_SYMBOL, 1, true);
+        let memcpy = self.libc(inout b, inout m, in MEMCPY_SYMBOL, 3, true);
+        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        args.push(address.id);
+        let _ = ins_call(inout b, strlen, in args.as_slice());
+        let len = inst_result(inout b, 0);
+        let cap = ins_iadd_imm(inout b, len, 1);
+        let stride = ins_iconst(inout b, ty_i64(), 1);
+        self.ensure_runtime(inout b, inout m);
+        let mut make_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        make_args.push(cap.id);
+        make_args.push(stride.id);
+        let made = runtime_call(inout b, inout m, in SEQ_MAKE, in make_args.as_slice());
+        let data = ins_load(inout b, ty_i64(), PLAIN, made, HEADER_DATA);
+        args.clear();
+        args.push(data.id);
+        args.push(address.id);
+        args.push(len.id);
+        let _ = ins_call(inout b, memcpy, in args.as_slice());
+        ins_store(inout b, PLAIN, len, made, HEADER_LEN);
+        let made_args = vals1(made);
+        ins_jump(inout b, join, in made_args.as_slice());
+        switch_to_block(inout b, join);
+        seal_block(inout b, join);
+        header
     }
 
     // `foreign_cstr`: a NUL-terminated `malloc` copy of the `len` bytes at

@@ -47,6 +47,8 @@ const NO_REFUSAL: u64 = 0;
 const REFUSAL: u64 = 1;
 // A scalar word's bits.
 const SCALAR_BITS: u64 = 255;
+// A pair's value kind word of an aggregate copied whole: this, plus its bytes.
+const PAIR_AGGREGATE: u64 = 4294967296;
 
 // A struct field (`body_field`).
 copy struct Field {
@@ -59,6 +61,9 @@ copy struct Pair {
     size: u64,
     first: Field,
     second: Field,
+    // The bytes of the first field when it is an aggregate copied whole (an
+    // `Option` of a nullable handle), else 0.
+    first_copy: u64,
 }
 
 // Two variants of an in-memory enum (`body_two_variants`).
@@ -76,6 +81,10 @@ const CALL_DIRECT: u64 = 1;
 // A callback type's call, through the pointer its first (handle)
 // argument holds (`Callee::Indirect`).
 const CALL_INDIRECT: u64 = 2;
+// A symbol the runtimes import, called through their declaration of it:
+// the form words end with the runtime's parameter count and result flag.
+const CALL_SHARED: u64 = 3;
+const SHARED_WORDS: u64 = 2;
 pub const PARAM_SCALAR: u64 = 0;
 pub const PARAM_BOOL: u64 = 1;
 pub const PARAM_HANDLE: u64 = 2;
@@ -98,6 +107,9 @@ const RESULT_SCALAR: u64 = 1;
 // `Option` of its struct, built from the word.
 const RESULT_OPTION_HANDLE: u64 = 2;
 const RESULT_CWSTR: u64 = 3;
+// A C string (`ValueType::CStr`): an `Option` of a `ChunkSeq[u8]` copy of
+// it, `None` for `NULL`.
+const RESULT_CSTR: u64 = 4;
 // A plan form's words: the form, then its scalar word.
 const FORM_WORDS: u64 = 2;
 // The OS error word after the result's (`body_call`): none, or how an
@@ -259,7 +271,7 @@ impl Gen {
             return false;
         }
         let call = self.foreign.word(row, 0);
-        if call != CALL_DIRECT && call != CALL_INDIRECT {
+        if call != CALL_DIRECT && call != CALL_INDIRECT && call != CALL_SHARED {
             return false;
         }
         let nparams = self.foreign.word(row, 1);
@@ -272,6 +284,14 @@ impl Gen {
         }
         self.body_symbol(u32_at(in self.foreign.symbol, row), inout extra);
         extra.push(call);
+        if call == CALL_SHARED {
+            let n = u64_at(in self.foreign.n, row);
+            if n < SHARED_WORDS {
+                return false;
+            }
+            extra.push(self.foreign.word(row, wrapping_sub(n, SHARED_WORDS)));
+            extra.push(self.foreign.word(row, wrapping_sub(n, 1)));
+        }
         let mut refused = false;
         extra.push(nargs);
         for k in 0..nargs {
@@ -346,7 +366,7 @@ impl Gen {
                 extra.push(l);
                 extra.push(size);
             } else if form == PARAM_SCALAR_POINTER {
-                // An integer local lent `inout` (#2909): its address
+                // An integer local lent `inout` (#2909), of any width: its address
                 // (`Codegen::address`), whose word is copied to the C
                 // scratch word and back, then the local restored.
                 if pass != PASS_INOUT
@@ -360,11 +380,7 @@ impl Gen {
                     return false;
                 }
                 let ty = self.body_local_type(in h, l);
-                let scalar = self.foreign.word(row, add(add(2, wrapping_mul(k, FORM_WORDS)), 1));
-                if self.body_lane(ty) != LANE_I64
-                    || !self.body_word_integer(ty)
-                    || (scalar & SCALAR_BITS) != widen_u64(WORD_BITS)
-                {
+                if !self.body_integer_field(ty) {
                     return false;
                 }
                 extra.push(SOURCE_SCALAR_INOUT);
@@ -451,13 +467,18 @@ impl Gen {
         let mut pair = Pair {
             size: 0,
             first: Field { offset: NONE64, ty: NONE32 },
-            second: Field { offset: NONE64, ty: NONE32 }
+            second: Field { offset: NONE64, ty: NONE32 },
+            first_copy: 0
         };
+        // The type of the call's own value: the pair's first half for an `errno`
+        // import.
+        let mut value_ty = ty;
         if errno != ERRNO_NONE {
-            pair = self.body_pair(ty);
-            if pair.size == 0 || result != RESULT_SCALAR {
+            pair = self.body_pair(ty, result == RESULT_OPTION_HANDLE);
+            if pair.size == 0 || (result != RESULT_SCALAR && result != RESULT_OPTION_HANDLE) {
                 return false;
             }
+            value_ty = pair.first.ty;
         }
         // The size of the `Ok` payload copied into the `Result` (0 for a
         // word stored whole).
@@ -472,8 +493,8 @@ impl Gen {
             }
             extra.push(result);
             extra.push(scalar);
-        } else if result == RESULT_OPTION_HANDLE || result == RESULT_CWSTR {
-            if !self.body_foreign_option(ty, result, inout extra) {
+        } else if result == RESULT_OPTION_HANDLE || result == RESULT_CWSTR || result == RESULT_CSTR {
+            if !self.body_foreign_option(value_ty, result, inout extra) {
                 return false;
             }
             ok_size = self.body_product_size(ty);
@@ -484,7 +505,11 @@ impl Gen {
         if errno != ERRNO_NONE {
             extra.push(pair.size);
             extra.push(pair.first.offset);
-            extra.push(self.body_kind(pair.first.ty));
+            if pair.first_copy != 0 {
+                extra.push(wrapping_add(PAIR_AGGREGATE, pair.first_copy));
+            } else {
+                extra.push(self.body_kind(pair.first.ty));
+            }
             extra.push(pair.second.offset);
             extra.push(self.body_kind(pair.second.ty));
             ok_size = pair.size;
@@ -503,8 +528,9 @@ impl Gen {
         true
     }
 
-    // A nullable handle or owned wide string carries its Option storage
-    // size, Some tag, payload offset and None tag after its result form.
+    // A nullable handle, owned wide string or C string carries its Option
+    // storage size, Some tag, payload offset and None tag after its result
+    // form (`foreign_result_layout`).
     fn body_foreign_option(inout self, t: u32, result: u64, inout extra: ChunkSeq[u64]) -> bool {
         let o = self.body_two_variants(t, in OPTION_SOME, in OPTION_NONE);
         if o.first == NONE64 || o.second == NONE64 {
@@ -720,11 +746,13 @@ impl Gen {
 
     // The two fields of the pair type `t` (an `errno` import's
     // `(value, code)`): a size of 0 for any other type.
-    fn body_pair(inout self, t: u32) -> Pair {
+    fn body_pair(inout self, t: u32, aggregate: bool) -> Pair {
         let mut r#out = Pair {
             size: 0,
             first: Field { offset: NONE64, ty: NONE32 },
             second: Field { offset: NONE64, ty: NONE32 }
+,
+            first_copy: 0
         };
         if t == NONE32 || self.body_lane(t) != LANE_PRODUCT {
             return r#out;
@@ -749,10 +777,14 @@ impl Gen {
             }
         }
         self.layouts.reset(mark);
-        if r#out.size != 0
-            && (self.body_lane(r#out.first.ty) == LANE_PRODUCT
-                || self.body_lane(r#out.second.ty) == LANE_PRODUCT)
-        {
+        if r#out.size != 0 && self.body_lane(r#out.first.ty) == LANE_PRODUCT {
+            if aggregate {
+                r#out.first_copy = self.body_product_size(r#out.first.ty);
+            } else {
+                r#out.size = 0;
+            }
+        }
+        if r#out.size != 0 && self.body_lane(r#out.second.ty) == LANE_PRODUCT {
             r#out.size = 0;
         }
         r#out
