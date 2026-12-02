@@ -56,8 +56,8 @@ use super::refusals::{
     WHY_CAPTURES, WHY_DROP_SLOTS, WHY_FIELD_HOME, WHY_INST_ARM, WHY_INST_DEST, WHY_INST_LANE,
     WHY_LAYOUT, WHY_LOCAL_TYPE, WHY_NONE, WHY_NO_BLOCKS, WHY_NOT_PLAIN, WHY_RESULT_LANE,
     WHY_TEMPORARIES, WHY_TERMINATOR, WHY_SPLIT_LOCAL, WHY_TRAILER, WHY_VALUE_LANE, DROP_ELEMENTS,
-    DROP_SINK_PARAM, DROP_INST, DROP_READ_PATH, DROP_BIND, DROP_BIND_LENT,
-    DROP_BIND_SCRUTINEE, DROP_ARM_BINDS, DROP_ARM_PATTERN, DROP_OWNED_AGGREGATE, DROP_OWNED_LOCAL,
+    DROP_SINK_PARAM, DROP_INST, DROP_READ_PATH, DROP_BIND, DROP_BIND_LENT, DROP_BIND_SCRUTINEE,
+    DROP_ARM_BINDS, DROP_ARM_PATTERN, DROP_OWNED_AGGREGATE, DROP_OWNED_LOCAL,
     DROP_OWNED_PARAM, DROP_STRING,
     DROP_WRITE_COMPOUND, DROP_WRITE_OWNING, DROP_WRITE_UNRESOLVED,
     TEMP_NO_VALUE,
@@ -6921,6 +6921,8 @@ impl Gen {
         if slots.len() == 0 {
             return true;
         }
+        // Names bound from a borrow: dropped from `slots` at the end.
+        let mut refused: ChunkSeq[u64] = ChunkSeq::new[u64]();
         // value id -> its defining instruction + 1
         let mut defs: ChunkSeq[u64] = ChunkSeq::new[u64]();
         for bi in 0..f.bc {
@@ -7028,10 +7030,13 @@ impl Gen {
                                 return self.drop_refused(DROP_BIND_LENT);
                             }
                         }
-                        if (shape == Pat::Bind && self.body_scrutinee(f, value))
-                            || (shape != Pat::Bind && self.body_borrowed_scrutinee(in h, f, value))
-                        {
+                        if shape == Pat::Bind && self.body_scrutinee(f, value) {
                             return self.drop_refused(DROP_BIND_SCRUTINEE);
+                        }
+                        // A name a borrowed `match` or `if let` binds owns
+                        // nothing: it is no slot (`seq_drop_plan`'s `refused`).
+                        if shape != Pat::Bind && self.body_borrowed_scrutinee(in h, f, value) {
+                            refused.push(name);
                         }
                     }
                 }
@@ -7053,6 +7058,17 @@ impl Gen {
                     p = inc(end);
                 }
             }
+        }
+        if refused.len() != 0 {
+            let mut kept: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            for k in 0..slots.len() {
+                let name = u64_at(in slots, k);
+                if !word_in(in refused, name) {
+                    kept.push(name);
+                }
+            }
+            slots.truncate(0);
+            slots.extend(in kept.as_slice());
         }
         true
     }
@@ -7099,7 +7115,12 @@ impl Gen {
             }
             let seq = default_type(inout self.ctx.types, t);
             if !self.body_register(self.ctx.types.arg(seq, 0)) {
-                return self.temp_refused(TEMP_ELEMENTS);
+                // Elements that own memory are freed by the sequence's drop
+                // tree (`emit_drop_glue`); any other stays with the walk.
+                let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                if !self.body_temp_tree(t, inout tree) {
+                    return self.temp_refused(TEMP_ELEMENTS);
+                }
             }
             let row = self.program.block(add(f.b0, bi));
             if self.body_never(self.program.inst(add(row.i0, ii)).ty) {
@@ -7110,6 +7131,14 @@ impl Gen {
             self.temps.push(index);
         }
         true
+    }
+
+    // The drop tree of a temporary of sequence type `t` whose elements are
+    // not registers: `body_seq_node` when they own memory, else none.
+    fn body_temp_tree(inout self, t: u32, inout tree: ChunkSeq[u64]) -> bool {
+        let seq = default_type(inout self.ctx.types, t);
+        let elem = self.ctx.types.arg(seq, 0);
+        type_needs_drop(inout self.ctx, elem) && self.body_seq_node(seq, inout tree)
     }
 
     // How many temporaries are dropped in block `bi` (after instruction
@@ -8404,11 +8433,19 @@ impl Gen {
                 for k in 0..self.temps.len() / TEMP_WORDS {
                     let at = wrapping_mul(k, TEMP_WORDS);
                     if u64_at(in self.temps, at) == bi && u64_at(in self.temps, inc(at)) == ii {
+                        // The operands of the record are the drop tree's words
+                        // for a sequence whose elements own memory (none for
+                        // one of scalars, which frees its buffer alone).
+                        let index = u64_at(in self.temps, add(at, 2));
+                        let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                        let t = n32(u64_at(in h.vty, index));
+                        let _ = self.body_temp_tree(t, inout tree);
                         block_words.push(INST_DROP_TEMP);
-                        block_words.push(u64_at(in self.temps, add(at, 2)));
+                        block_words.push(index);
                         block_words.push(0);
                         block_words.push(NONE64);
-                        block_words.push(0);
+                        block_words.push(tree.len());
+                        block_words.extend(in tree.as_slice());
                     }
                 }
             }

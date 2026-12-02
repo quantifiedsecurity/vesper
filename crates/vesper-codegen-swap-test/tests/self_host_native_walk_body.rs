@@ -5037,6 +5037,131 @@ fn vesper_seq_drop_slots_match() {
 /// settings, both comparisons of a JIT-running host.
 const MIN_SEQ_DROPS_EMITTED: u64 = 64;
 
+/// Sequence drop slots and temporaries whose elements own memory: a
+/// sequence of sequences, of strings and of structs, a struct local that
+/// owns such a sequence, a call result of that type dropped as a temporary,
+/// and a `let` bound from a borrowed `if let` (which is no slot).
+const OWNING_ELEMENTS: &str = "
+struct Bank {
+    base: u64,
+    regs: ChunkSeq[u64],
+}
+struct Fabric {
+    files: ChunkSeq[Bank],
+    names: ChunkSeq[String],
+}
+fn bank(n: u64) -> Bank {
+    let mut regs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    regs.push(n);
+    Bank { base: n, regs: regs }
+}
+fn name(i: u64) -> String {
+    let mut s = String::new();
+    s.push_str(in \"file\");
+    s.push_char(if i == 0 { 48 } else { 49 });
+    s
+}
+fn fabric(n: u64) -> Fabric {
+    if n > 1000 {
+        return fabric(wrapping_sub(n, 1000));
+    }
+    let mut f = Fabric {
+        files: ChunkSeq::with_capacity[Bank](n),
+        names: ChunkSeq::with_capacity[String](n),
+    };
+    for i in 0..n {
+        f.files.push(bank(i));
+        f.names.push(name(i));
+    }
+    f
+}
+fn nested(n: u64) -> u64 {
+    let mut rows: ChunkSeq[ChunkSeq[u64]] = ChunkSeq::new[ChunkSeq[u64]]();
+    for i in 0..n {
+        let mut row: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        row.push(i);
+        rows.push(sink row);
+    }
+    rows.len()
+}
+fn names_of(n: u64) -> ChunkSeq[String] {
+    if n > 1000 {
+        return names_of(wrapping_sub(n, 1000));
+    }
+    let mut acc: ChunkSeq[String] = ChunkSeq::new[String]();
+    for i in 0..n {
+        acc.push(name(i));
+    }
+    acc
+}
+fn name_count(in v: ChunkSeq[String]) -> u64 {
+    v.len()
+}
+fn temp_names(n: u64) -> u64 {
+    name_count(in names_of(n))
+}
+fn banks(n: u64) -> u64 {
+    let f = fabric(n);
+    wrapping_add(f.files.len(), f.names.len())
+}
+struct Step {
+    statements: ChunkSeq[u32],
+    action: u64,
+}
+struct Flow {
+    steps: ChunkSeq[Step],
+}
+fn close(inout flow: Flow, pc: u64, action: u64) {
+    if let Option::Some(step) = flow.steps.try_get_mut(pc) {
+        step.action = action;
+    }
+}
+fn flow_new(n: u64) -> Flow {
+    if n > 1000 {
+        return flow_new(wrapping_sub(n, 1000));
+    }
+    let mut flow = Flow { steps: ChunkSeq::new[Step]() };
+    for i in 0..n {
+        flow.steps.push(Step { statements: ChunkSeq::new[u32](), action: i });
+    }
+    flow
+}
+fn closed(n: u64) -> u64 {
+    let mut flow = flow_new(n);
+    close(inout flow, 1, 7);
+    flow.steps.len()
+}
+struct Tree {
+    children: ChunkSeq[Tree],
+    tag: u64,
+}
+fn leaf(n: u64) -> u64 {
+    let t = Tree { children: ChunkSeq::new[Tree](), tag: n };
+    t.tag
+}
+fn main() -> i64 {
+    wrapping_i64(nested(3) ^ temp_names(2) ^ banks(2) ^ closed(3) ^ leaf(5))
+}
+";
+
+#[test]
+fn vesper_owning_element_drops_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(OWNING_ELEMENTS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("owning_element_drops", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "owning_element_drops: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// Early returns from a body with sequence drop slots (#2909, the hybrid
 /// codegen_control module's `build_vtable_data`): each `return` frees
 /// every slot still holding a sequence (`exit_to`'s `seq_drop_exit`)

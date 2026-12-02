@@ -25,6 +25,11 @@ const ELEMENT_IS_AGGREGATE: u64 = 1;
 const NO_SCALAR_TYPE: u64 = 0;
 // No type or layout (`layout_of` of a type it cannot lay out).
 const NONE32: u32 = 4294967295;
+// How deep a drop tree nests sequences before the plan gives up (a type
+// that owns itself through a sequence has no finite tree).
+const MAX_DROP_TREE_DEPTH: u64 = 8;
+// A sequence element that is itself a sequence is its eight-byte handle.
+const SEQ_HANDLE_STRIDE: u64 = 8;
 // The words of a product node with no fields: its tag and count.
 const EMPTY_PRODUCT_WORDS: u64 = 2;
 
@@ -137,12 +142,36 @@ impl Gen {
         !self.body_register(elem) && type_needs_drop(inout self.ctx, elem)
     }
 
-    // The drop tree of a sequence local whose elements are structs that
-    // need a drop (`encode_drop_tree_world` of the sequence, #4621):
-    // `[NODE_SEQ, 1, stride, hash, aggregate, 0, element tree]`. False for
-    // any other element, which stays with the walk.
+    // The drop tree of a sequence local whose elements need a drop
+    // (`encode_drop_tree_world` of the sequence, #4621): `body_seq_node`.
+    // False for any element the tree cannot name, which stays with the walk.
     fn body_seq_slot_tree(inout self, seq: u32, inout r#out: ChunkSeq[u64]) -> bool {
+        self.body_seq_node(seq, inout r#out)
+    }
+
+    // `encode_drop_tree_world` of a sequence type: `[NODE_SEQ, elements need
+    // a drop, stride, hash, aggregate, scalar type]`, then the element tree
+    // when they do. The element tree is a string, a sequence, or a struct or
+    // enum that owns something (`body_drop_tree`). False for an element that
+    // holds a box (`elem_needs_drop` frees it, though `type_needs_drop` does
+    // not name it), one with no stride, or a type that owns itself through
+    // sequences deeper than `MAX_DROP_TREE_DEPTH` (the walk keeps those).
+    fn body_seq_node(inout self, seq: u32, inout r#out: ChunkSeq[u64]) -> bool {
+        if self.drop_depth >= MAX_DROP_TREE_DEPTH {
+            return false;
+        }
+        self.drop_depth = add(self.drop_depth, 1);
+        let ok = self.body_seq_node_at(seq, inout r#out);
+        self.drop_depth = wrapping_sub(self.drop_depth, 1);
+        ok
+    }
+
+    fn body_seq_node_at(inout self, seq: u32, inout r#out: ChunkSeq[u64]) -> bool {
         let elem = default_type(inout self.ctx.types, self.ctx.types.arg(seq, 0));
+        if contains_box(inout self.ctx, elem) {
+            return false;
+        }
+        let needs = type_needs_drop(inout self.ctx, elem);
         let mark = self.layouts.mark();
         let el = layout_of(
             inout self.layouts,
@@ -151,33 +180,66 @@ impl Gen {
             in self.ctx.world,
             elem
         );
-        let stride = if el != NONE32 && self.layouts.aggregate(el) && self.layouts.node(el).kind == L_PRODUCT {
-            widen_u64(self.layouts.node(el).size)
-        } else {
-            0
-        };
+        let mut stride: u64 = 0;
+        let mut aggregate = false;
+        let mut scalar_ty: u64 = NO_SCALAR_TYPE;
+        if el != NONE32 {
+            if self.layouts.aggregate(el) {
+                stride = widen_u64(self.layouts.node(el).size);
+                aggregate = true;
+            } else if self.body_seq_type(elem) {
+                stride = SEQ_HANDLE_STRIDE;
+                scalar_ty = TY_CODE_HANDLE;
+            } else {
+                let (s, lane) = self.body_elem(seq);
+                let (_, ty) = self.body_elem_desc(elem, s, lane);
+                stride = s;
+                scalar_ty = ty;
+            }
+        }
         self.layouts.reset(mark);
         if stride == 0 {
             return false;
         }
-        // An owned box is no field of the tree (`type_needs_drop` is false for a
-        // box), though `elem_needs_drop` frees it: the walk keeps such elements.
-        if contains_box(inout self.ctx, elem) {
-            return false;
-        }
-        let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut size: u64 = 0;
-        if !self.body_fields_tree(elem, inout tree, inout size) {
-            return false;
-        }
         r#out.push(NODE_SEQ);
-        r#out.push(ELEMENTS_NEED_DROP);
+        r#out.push(if needs { ELEMENTS_NEED_DROP } else { 0 });
         r#out.push(stride);
         r#out.push(self.body_display_hash(elem));
-        r#out.push(ELEMENT_IS_AGGREGATE);
-        r#out.push(NO_SCALAR_TYPE);
-        r#out.extend(in tree.as_slice());
-        true
+        r#out.push(if aggregate { ELEMENT_IS_AGGREGATE } else { 0 });
+        r#out.push(scalar_ty);
+        !needs || self.body_drop_tree(elem, inout r#out)
+    }
+
+    // `encode_drop_tree_world` of a value of type `t` that owns something:
+    // a sequence, a string, or a struct or enum.
+    fn body_drop_tree(inout self, t: u32, inout r#out: ChunkSeq[u64]) -> bool {
+        let d = default_type(inout self.ctx.types, t);
+        if self.body_seq_type(d) {
+            return self.body_seq_node(d, inout r#out);
+        }
+        if self.body_string_type(d) {
+            r#out.push(NODE_STR);
+            return true;
+        }
+        let mark = self.layouts.mark();
+        let l = layout_of(
+            inout self.layouts,
+            inout self.ctx.types,
+            inout self.ctx.names,
+            in self.ctx.world,
+            d
+        );
+        let mut ok = false;
+        if l != NONE32 {
+            let kind = self.layouts.node(l).kind;
+            if kind == L_PRODUCT {
+                ok = self.body_fields_product(l, inout r#out);
+            } else if kind == L_ENUM {
+                ok = self.body_fields_enum(l, inout r#out);
+            }
+        }
+        self.layouts.reset(mark);
+        ok
     }
 
     // `encode_drop_tree_world` of product layout `l`.
@@ -264,7 +326,8 @@ impl Gen {
             }
             let elem = default_type(inout self.ctx.types, self.ctx.types.arg(ft, 0));
             if type_needs_drop(inout self.ctx, elem) {
-                return false;
+                // Elements that own memory: their tree follows the node.
+                return self.body_seq_node(ft, inout r#out);
             }
             // An element that frees nothing: its type's hash names no
             // element glue (`emit_drop_elements_tree`).
