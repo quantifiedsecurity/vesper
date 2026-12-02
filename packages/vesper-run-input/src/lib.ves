@@ -20,11 +20,13 @@
 
 use @vesper/check-data::input::{Ctx, put_world};
 use @vesper/check-data::names::{Names};
+use @vesper/check-data::types::{TyKind};
 use @vesper/check-data::util::{put_text_words};
 use @vesper/check-lower-input::{lowered_from_source};
 use @vesper/place-ir::{Program, put_names, put_program_section, put_types};
 use @vesper/place-ir::codes::{Op};
 use @vesper/run::{RUN_DECLINED, run_word_args, run_words, unsigned_division_fault};
+use @vesper/run::{RunOutput, evaluate};
 pub use @vesper/run::{DIVISION_FAULT_NAME, MAX_REPLAY_SLICE_ELEMENTS, run_boolean};
 
 pub const DEFAULT_REPLAY_FUEL: u64 = 4096;
@@ -193,24 +195,73 @@ pub fn run_input_words(
             return Option::None;
         },
     };
+    checked_words(in source, inout l.ctx, in l.program, in entry, fuel, inout why)
+}
+
+fn checked_words(
+    in source: Str,
+    inout ctx: Ctx,
+    in program: Program,
+    in entry: Str,
+    fuel: u64,
+    inout why: u64
+) -> Option[ChunkSeq[u64]] {
     if mentions(in source, in FLOAT_MODE_DET) || mentions(in source, in FLOAT_MODE_DENORM) {
         why = WHY_FLOAT_MODES;
         return Option::None;
     }
-    if has_sites(in l.program, in l.ctx.names) {
+    if has_sites(in program, in ctx.names) {
         why = WHY_SITES;
         return Option::None;
     }
-    let overflow = l.ctx.names.intern(in OVERFLOW_KEY.as_bytes());
-    let runtime_error = l.ctx.names.intern(in RUNTIME_ERROR_KEY.as_bytes());
-    let entry_name = l.ctx.names.intern(in entry.as_bytes());
-    let mut o = program_words(in l.ctx, in l.program, entry_name, fuel);
+    let overflow = ctx.names.intern(in OVERFLOW_KEY.as_bytes());
+    let runtime_error = ctx.names.intern(in RUNTIME_ERROR_KEY.as_bytes());
+    let entry_name = ctx.names.intern(in entry.as_bytes());
+    let mut o = program_words(in ctx, in program, entry_name, fuel);
     primitive_effect_table(
         inout o,
         wrapping_add(widen_u64(overflow), 1),
         wrapping_add(widen_u64(runtime_error), 1)
     );
     Option::Some(o)
+}
+
+const ATOMIC_TYPE: Str = "Atomic";
+const MISSING_RUNTIME_ROWS: Str = "run input: atomic or dynamic object metadata";
+
+// Run the checked module using the driver's optimized IR. Atomics and
+// dynamic objects need interception or vtable rows in the evaluator input.
+pub fn run_checked(
+    in source: Str,
+    inout ctx: Ctx,
+    in program: Program,
+    in entry: Str,
+    fuel: u64
+) -> RunOutput {
+    let atomic = ctx.names.lookup(in ATOMIC_TYPE.as_bytes());
+    for i in 0..ctx.types.nodes.len() {
+        let node = ctx.types.node(wrapping_u32(i));
+        if node.kind == TyKind::Named
+            && node.n != 0
+            && (node.name == ctx.world.k.dyn_ || node.name == atomic)
+        {
+            return declined_output(in MISSING_RUNTIME_ROWS);
+        }
+    }
+    let mut why = WHY_LOWERING;
+    match checked_words(in source, inout ctx, in program, in entry, fuel, inout why) {
+        Option::Some(words) => {
+            let bytes = le_bytes(in words);
+            evaluate(in bytes.as_slice())
+        },
+        Option::None => declined_output(in reason(why)),
+    }
+}
+
+fn declined_output(in why: Str) -> RunOutput {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in why.as_bytes());
+    RunOutput { status: RUN_DECLINED, message: message }
 }
 
 // Little-endian bytes of `words`.

@@ -38,6 +38,7 @@
 
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at};
 use @vesper/check-data::names::{Names};
+use @vesper/codegen-seq::{SEQ_CHUNK_LAST, SEQ_LAST_MEMORY, SEQ_TRUNCATE_DROP, SHAPE_TEXT};
 use @vesper/check-data::types::{TyKind, debug_type, default_type, display};
 use @vesper/check-layout::{L_ENUM, L_PRODUCT, layout_of};
 use @vesper/codegen-aggregates::{AT_ENTRY, contains_box, short_name, type_needs_drop};
@@ -5396,11 +5397,11 @@ impl Gen {
             if !(slice || chunk) || n != 2 || label != ops_s.seq_try_get || kept != 0 {
                 return false;
             }
-            let (word_stride, word_lane) = self.body_elem(receiver);
+            let (word_stride, word_lane) = self.body_loaded_elem(receiver);
             let mut stride = word_stride;
             let mut lane = word_lane;
             if stride == 0 {
-                // A struct or tuple element with nothing to drop: the arm's
+                // A struct or tuple element: the arm's
                 // bind copies it (`seq_load_elem`).
                 let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
                 if self.body_lane(elem) != LANE_PRODUCT {
@@ -5427,8 +5428,10 @@ impl Gen {
             return true;
         }
         // An `Option` result kept as its tag and payload words (#2653).
-        if slice && n == 1 && label == ops_s.seq_last {
-            return self.body_seq_option(in h, i, dest, kept, receiver, SEQ_LAST, inout extra);
+        let last = (slice || chunk) && n == 1 && label == ops_s.seq_last;
+        if last && kept != 0 {
+            let form = if chunk { SEQ_CHUNK_LAST } else { SEQ_LAST };
+            return self.body_seq_option(in h, i, dest, kept, receiver, form, inout extra);
         }
         if chunk
             && n == 1
@@ -5648,7 +5651,7 @@ impl Gen {
             );
         }
         if chunk && n == 2 && label == ops_s.seq_push {
-            let (word_stride, lane) = self.body_elem(receiver);
+            let (word_stride, _) = self.body_loaded_elem(receiver);
             let mut steps: ChunkSeq[u64] = ChunkSeq::new[u64]();
             let mut l = self.body_receiver_local(in h, i);
             if l == NONE64 {
@@ -5779,7 +5782,11 @@ impl Gen {
                 // A struct or enum element with nothing to drop, as
                 // `clear`'s.
                 let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
-                if self.body_lane(elem) != LANE_PRODUCT || type_needs_drop(inout self.ctx, elem) {
+                if type_needs_drop(inout self.ctx, elem) {
+                    extra.push(SEQ_TRUNCATE_DROP);
+                    return self.body_seq_elements(receiver, inout extra);
+                }
+                if self.body_lane(elem) != LANE_PRODUCT || contains_box(inout self.ctx, elem) {
                     return false;
                 }
             }
@@ -5964,7 +5971,7 @@ impl Gen {
         }
         let get = (slice && label == ops_s.seq_slice_get) || (chunk && label == ops_s.seq_get);
         if n == 2 && get {
-            let (word_stride, word_lane) = self.body_elem(receiver);
+            let (word_stride, word_lane) = self.body_loaded_elem(receiver);
             // A `Box` element read for a vtable call's receiver (#3987):
             // its block pointer, one word.
             let boxed = word_stride == 0 && self.body_box_elem(receiver);
@@ -6001,8 +6008,8 @@ impl Gen {
             extra.push(SEQ_TRY_BYTE_AT);
             return self.body_option(in h, i, self.ctx.world.k.u8_, inout extra);
         }
-        if (slice || chunk) && n == 2 && label == ops_s.seq_try_get {
-            let (word_stride, word_lane) = self.body_elem(receiver);
+        if last || ((slice || chunk) && n == 2 && label == ops_s.seq_try_get) {
+            let (word_stride, word_lane) = self.body_loaded_elem(receiver);
             let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
             let mut stride = word_stride;
             let mut lane = word_lane;
@@ -6019,14 +6026,19 @@ impl Gen {
             if stride == 0 {
                 return false;
             }
-            extra.push(add(
-                unchecked,
-                if chunk {
-                    SEQ_CHUNK_TRY_GET
-                } else {
-                    SEQ_TRY_GET
-                }
-            ));
+            if last {
+                extra.push(SEQ_LAST_MEMORY);
+                extra.push(if chunk { 1 } else { 0 });
+            } else {
+                extra.push(add(
+                    unchecked,
+                    if chunk {
+                        SEQ_CHUNK_TRY_GET
+                    } else {
+                        SEQ_TRY_GET
+                    }
+                ));
+            }
             extra.push(stride);
             extra.push(lane);
             return self.body_option(in h, i, self.ctx.types.node(elem).name, inout extra);
@@ -6338,6 +6350,16 @@ impl Gen {
         self.is_box(elem)
     }
 
+    // An inner ChunkSeq is stored as its header pointer. Loading or moving
+    // the element copies that word, just as the native seq_load_elem does.
+    fn body_loaded_elem(inout self, receiver: u32) -> (u64, u64) {
+        let elem = self.ctx.types.arg(receiver, 0);
+        if self.body_seq_type(elem) {
+            return (STRIDE_WORD, LANE_I64);
+        }
+        self.body_elem(receiver)
+    }
+
     fn body_elem(inout self, receiver: u32) -> (u64, u64) {
         let k = self.ctx.world.k;
         let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
@@ -6397,7 +6419,10 @@ impl Gen {
         let lane = self.body_lane(elem);
         // A struct or enum payload (generic ones included) is copied whole.
         let product = lane == LANE_PRODUCT && kept == 0;
-        if en.kind != TyKind::Named || (en.n != 0 && !product) || en.name != elem_name {
+        if en.kind != TyKind::Named
+            || (en.n != 0 && !product && !self.body_seq_type(elem))
+            || en.name != elem_name
+        {
             return false;
         }
         if kept != 0 && (kept != OPTION_WORDS || lane != LANE_I64) {
@@ -6477,7 +6502,7 @@ impl Gen {
             return false;
         }
         let ops_s = self.ops;
-        let (stride, lane) = self.body_elem(receiver);
+        let (stride, lane) = self.body_loaded_elem(receiver);
         if stride == 0 || lane != LANE_I64 {
             return false;
         }
@@ -7173,9 +7198,13 @@ impl Gen {
         true
     }
 
-    // The drop tree of a temporary of sequence type `t` whose elements are
-    // not registers: `body_seq_node` when they own memory, else none.
+    // The drop tree for an owned temporary. Scalar sequence elements
+    // need only the sequence header's release.
     fn body_temp_tree(inout self, t: u32, inout tree: ChunkSeq[u64]) -> bool {
+        if self.body_string_type(t) {
+            tree.push(NODE_STR);
+            return true;
+        }
         if !self.body_seq_type(t) {
             let mut size: u64 = 0;
             return self.body_fields_tree(t, inout tree, inout size);
@@ -7515,7 +7544,7 @@ impl Gen {
     // `reserve`), RUNTIME_EMPTY_HEADER when it
     // makes an empty one (`seq_empty_header`). An AOT build needs the
     // runtime in the module for either.
-    fn body_runtime(inout self, f: FnRow) -> u64 {
+    fn body_runtime(inout self, f: FnRow, in h: Header) -> u64 {
         let mut uses: u64 = 0;
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
@@ -7547,6 +7576,17 @@ impl Gen {
                     uses = uses | RUNTIME_GROWS;
                 } else if pool.label == self.ops.seq_new {
                     uses = uses | RUNTIME_EMPTY_HEADER;
+                } else if self.ctx.names.spells(pool.label, in TRUNCATE_LABEL.as_bytes()) {
+                    let value = self.body_value(in h, self.program.op(inc(add(i.a, CALL_ARGS))));
+                    if value != NONE64 {
+                        let seq = default_type(inout self.ctx.types, n32(u64_at(in h.vty, value)));
+                        if self.body_seq_type(seq) {
+                            let elem = self.ctx.types.arg(seq, 0);
+                            if type_needs_drop(inout self.ctx, elem) {
+                                uses = uses | RUNTIME_FREES;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -7674,9 +7714,8 @@ impl Gen {
             // `str_compare`), not by its header words.
             let fd = default_type(inout self.ctx.types, field.ty);
             if self.is_text(fd) {
-                return false;
-            }
-            if self.layouts.aggregate(field.layout) {
+                extra.push(SHAPE_TEXT);
+            } else if self.layouts.aggregate(field.layout) {
                 if !self.body_equal_shape(field.layout, inout extra) {
                     return false;
                 }
@@ -8838,7 +8877,7 @@ impl Gen {
         // What of the sequence runtime the body uses: what it grows (#2750),
         // and whether it frees sequences (#2653).
         o.push(
-            self.body_runtime(f) | if self.drops.len() != 0 || self.temps.len() != 0 {
+            self.body_runtime(f, in h) | if self.drops.len() != 0 || self.temps.len() != 0 {
                 RUNTIME_FREES
             } else {
                 0

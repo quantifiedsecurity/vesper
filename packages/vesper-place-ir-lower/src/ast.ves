@@ -6,6 +6,7 @@
 // are check-data type ids.
 
 use @vesper/check-data::util::{add, copy_seq, inc, n32, u32_at, u64_at, w};
+use @vesper/check-data::names::{Names, OR_PATTERN};
 use @vesper/check-data::world::{set_by_symbol};
 use @vesper/check-data::input::{Ctx, Reader};
 use @vesper/check-data::types::{Types, TyKind, TyMode, TyPass, substitute, vars_new};
@@ -81,6 +82,7 @@ pub const BLOCK_STATEMENT_VALUE_OFFSET: u64 = 2;
 // A match row stores its pattern followed by the shared arm body.
 pub const MATCH_ROW_WORDS: u64 = 2;
 const MATCH_BODY_WORD: u64 = 1;
+const PATTERN_FIELD_WORDS: u64 = 2;
 
 // The low byte is the passing mode. Source calls also record whether
 // the caller wrote it explicitly.
@@ -999,6 +1001,253 @@ fn read_literal(inout reader: Reader, in bytes: Slice[u8], in ctx: Ctx, inout ex
         expr.b = w(sym(in ctx, expr.b));
     }
     expr.c = reader.word(in bytes);
+}
+
+// Bound the Cartesian products before allocating any dispatch rows.
+pub const OR_PATTERN_BUDGET: u64 = 262144;
+
+copy struct PatternCost {
+    choices: u64,
+    nodes: u64,
+    has_or: bool
+}
+
+fn pattern_has_fields(p: Pt) -> bool {
+    p.kind == Pat::Tuple || p.kind == Pat::Constructor
+}
+
+fn or_pattern(or_name: u32, p: Pt) -> bool {
+    p.kind == Pat::Constructor && n32(p.a) == or_name
+}
+
+fn pattern_child(in ast: Ast, p: Pt, index: u64) -> u64 {
+    let at = if p.kind == Pat::Constructor {
+        wrapping_add(wrapping_mul(index, PATTERN_FIELD_WORDS), 1)
+    } else {
+        index
+    };
+    ast.px(wrapping_add(p.b, at))
+}
+
+fn capped_pattern_size(value: u64) -> u64 {
+    if value > OR_PATTERN_BUDGET {
+        wrapping_add(OR_PATTERN_BUDGET, 1)
+    } else {
+        value
+    }
+}
+
+fn pattern_cost(in ast: Ast, or_name: u32, p: Pt) -> PatternCost {
+    if !pattern_has_fields(p) {
+        return PatternCost { choices: 1, nodes: 1, has_or: false };
+    }
+    let choice = or_pattern(or_name, p);
+    let mut count: u64 = if choice { 0 } else { 1 };
+    let mut nodes: u64 = 0;
+    let mut has_or = choice;
+    for i in 0..p.n {
+        let child = pattern_cost(in ast, or_name, ast.pt(pattern_child(in ast, p, i)));
+        has_or = has_or || child.has_or;
+        if choice {
+            count = capped_pattern_size(wrapping_add(count, child.choices));
+            nodes = capped_pattern_size(wrapping_add(nodes, child.nodes));
+        } else {
+            nodes = capped_pattern_size(wrapping_add(
+                wrapping_mul(nodes, child.choices),
+                wrapping_mul(child.nodes, count)
+            ));
+            count = capped_pattern_size(wrapping_mul(count, child.choices));
+        }
+    }
+    if !choice {
+        nodes = capped_pattern_size(wrapping_add(nodes, count));
+    }
+    PatternCost { choices: count, nodes: nodes, has_or: has_or }
+}
+
+copy struct PatternChoice {
+    pattern: u64,
+    first_child: u64,
+    choices: u64
+}
+
+copy struct ChoiceChild {
+    node: u64,
+    end: u64
+}
+
+fn pattern_choice(in plan: ChoicePlan, node: u64) -> PatternChoice {
+    plan.nodes.try_get(node).unwrap_or(PatternChoice { pattern: 0, first_child: 0, choices: 1 })
+}
+
+fn choice_child(in plan: ChoicePlan, child: u64) -> ChoiceChild {
+    plan.children.try_get(child).unwrap_or(ChoiceChild { node: 0, end: 0 })
+}
+
+struct ChoicePlan {
+    nodes: ChunkSeq[PatternChoice],
+    children: ChunkSeq[ChoiceChild]
+}
+
+// The cost pass has already bounded this arm. Record each child's width
+// once and the cumulative boundaries of each disjunction.
+fn plan_pattern(in ast: Ast, or_name: u32, inout plan: ChoicePlan, id: u64) -> u64 {
+    let p = ast.pt(id);
+    let choice = or_pattern(or_name, p);
+    let mut choices: u64 = if choice { 0 } else { 1 };
+    let first = plan.children.len();
+    if pattern_has_fields(p) {
+        for _ in 0..p.n {
+            plan.children.push(ChoiceChild { node: 0, end: 0 });
+        }
+        for i in 0..p.n {
+            let child = plan_pattern(in ast, or_name, inout plan, pattern_child(in ast, p, i));
+            let width = pattern_choice(in plan, child).choices;
+            choices = if choice {
+                choices +% width
+            } else {
+                choices *% width
+            };
+            let stored = plan.children
+                .try_set(first +% i, ChoiceChild { node: child, end: choices });
+        }
+    }
+    let node = plan.nodes.len();
+    plan.nodes.push(PatternChoice { pattern: id, first_child: first, choices: choices });
+    node
+}
+
+// Select one choice in source order. The suffix's width is the radix
+// for the current child, so later children vary fastest.
+fn select_pattern(inout ast: Ast, or_name: u32, in plan: ChoicePlan, node: u64, index: u64) -> u64 {
+    let choice = pattern_choice(in plan, node);
+    if choice.choices <= 1 {
+        return choice.pattern;
+    }
+    let mut p = ast.pt(choice.pattern);
+    let first = choice.first_child;
+    let mut index = index;
+    if or_pattern(or_name, p) {
+        let mut low = 0u64;
+        let mut high = p.n;
+        while low < high {
+            let mid = low +% ((high -% low) / 2);
+            if index < choice_child(in plan, first +% mid).end {
+                high = mid;
+            } else {
+                low = mid +% 1;
+            }
+        }
+        let begin = if low == 0 {
+            0
+        } else {
+            choice_child(in plan, first +% (low -% 1)).end
+        };
+        let child = choice_child(in plan, first +% low);
+        return select_pattern(inout ast, or_name, in plan, child.node, index -% begin);
+    }
+    let mut children = ChunkSeq::new[u64]();
+    let mut suffix = choice.choices;
+    for i in 0..p.n {
+        let child = choice_child(in plan, first +% i).node;
+        let width = pattern_choice(in plan, child).choices;
+        if width == 0 {
+            return choice.pattern;
+        }
+        let remaining = suffix / width;
+        if remaining == 0 {
+            return choice.pattern;
+        }
+        let selected = select_pattern(inout ast, or_name, in plan, child, index / remaining);
+        index = index % remaining;
+        suffix = remaining;
+        if p.kind == Pat::Constructor {
+            let label = wrapping_add(p.b, wrapping_mul(i, PATTERN_FIELD_WORDS));
+            children.push(ast.px(label));
+        }
+        children.push(selected);
+    }
+    p.b = ast.pxs.len();
+    for i in 0..children.len() {
+        ast.pxs.push(u64_at(in children, i));
+    }
+    let result = ast.pts.len();
+    ast.pts.push(p);
+    result
+}
+
+// Add one source arm's dispatch rows in order. All alternatives reuse its body.
+pub fn append_match_arm(
+    inout ast: Ast,
+    or_name: u32,
+    pt: u64,
+    body: u64,
+    inout remaining: u64,
+    inout arms: ChunkSeq[u64]
+) -> bool {
+    let cost = pattern_cost(in ast, or_name, ast.pt(pt));
+    if cost.has_or {
+        if cost.nodes > remaining {
+            return false;
+        }
+        remaining = wrapping_sub(remaining, cost.nodes);
+    }
+    let pattern = ast.pt(pt);
+    if !cost.has_or {
+        arms.push(pt);
+        arms.push(body);
+    } else if or_pattern(or_name, pattern) && cost.choices == pattern.n {
+        for i in 0..pattern.n {
+            arms.push(pattern_child(in ast, pattern, i));
+            arms.push(body);
+        }
+    } else {
+        let mut plan = ChoicePlan {
+            nodes: ChunkSeq::new[PatternChoice](),
+            children: ChunkSeq::new[ChoiceChild]()
+        };
+        let root = plan_pattern(in ast, or_name, inout plan, pt);
+        for choice in 0..cost.choices {
+            arms.push(select_pattern(inout ast, or_name, in plan, root, choice));
+            arms.push(body);
+        }
+    }
+    true
+}
+
+// Source-produced lowering inputs retain the synthetic disjunction constructor.
+// The Rust lowering wire already carries expanded match rows.
+pub fn expand_source_matches(inout ast: Ast, in names: Names) -> bool {
+    let or_name = names.lookup(in OR_PATTERN.as_bytes());
+    if or_name == NONE32 {
+        return true;
+    }
+    for i in 0..ast.exs.len() {
+        let mut ex = ast.ex(i);
+        if ex.kind == X_MATCH {
+            let mut arms = ChunkSeq::new[u64]();
+            let mut remaining = OR_PATTERN_BUDGET;
+            for j in 0..ex.n {
+                let pattern = ast.match_pattern(ex, j);
+                let body = ast.match_body(ex, j);
+                if !append_match_arm(
+                    inout ast,
+                    or_name,
+                    pattern,
+                    body,
+                    inout remaining,
+                    inout arms
+                ) {
+                    return false;
+                }
+            }
+            ex.b = ast.xs.len();
+            ex.n = arms.len() / MATCH_ROW_WORDS;
+            ast.xs.extend(in arms.as_slice());
+            let _ = ast.exs.try_set(i, ex);
+        }
+    }
+    true
 }
 
 fn read_pattern(inout reader: Reader, in bytes: Slice[u8], in ctx: Ctx, inout ast: Ast) {

@@ -5,20 +5,29 @@
 // with `NOT_YET` as its message, so the command exits 1 with
 // `vesper: <NOT_YET>` on stderr. Only Stage 2 builds this file: the Rust
 // loader never reads it.
-use @vesper/driver::{parse, parsed_ok, slot_input};
+use @vesper/driver::{parse, parsed_ok, slot_entry, slot_input};
 use @vesper/driver::cli::{cli_help};
 use @vesper-std/fs::{IoError, write_stderr, write_stdout};
 use @vesper/check-diagnostics::{CheckedFields, checked_fields, checked_fields_of, is_clean_decline};
 use @vesper/check-lower-input::{
-    emit_ir_input_words_of, optimizer_types, post_checks_from_source, post_checks_of
+    emit_ir_input_words_of, optimizer_types, post_checks_from_source, post_checks_of,
+    run_lower_input_words_of
 };
+use @vesper/check-collect::{decls_bytes_of};
+use @vesper/check-data::input::{Reader, read_ctx};
+use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast};
+use @vesper/place-ir-lower::lower::{l_new, lower_all};
+use @vesper/run::{RUN_OK, RUN_DECLINED};
+use @vesper/run-input::{run_checked};
+use super::ir::{IrStatus, optimize_program};
+use super::world::{run_entry_error, world_of};
 use @vesper/optimize::{optimize_checked};
 use @vesper/ast::{Ast, StmtNode, none, type_at};
 use @vesper/ast::lower::{lower_source};
 use @vesper/ast::words::{WordReader, put_ast_words, read_ast_words, word_reader};
 use @vesper/driver::{format_unlocated_error, localize_diagnostics_stream, package_diagnostics_json};
 use @vesper/ast::merge::{ast_merge};
-use super::{read_args, value};
+use super::{read_args, step_run, value};
 use self::check::{CH_LF, report_text};
 use self::front::{report_of};
 
@@ -83,7 +92,10 @@ pub struct HostSession {
     file: ChunkSeq[u8],
     json: bool,
     include_tests: bool,
-    ast_optimize: bool
+    ast_optimize: bool,
+    ir_optimize: bool,
+    entry: ChunkSeq[u8],
+    fuel: u64
 }
 
 // An empty session.
@@ -103,7 +115,10 @@ pub fn host_session_new() -> HostSession {
         file: ChunkSeq::new[u8](),
         json: false,
         include_tests: false,
-        ast_optimize: true
+        ast_optimize: true,
+        ir_optimize: true,
+        entry: ChunkSeq::new[u8](),
+        fuel: 0
     }
 }
 
@@ -146,6 +161,9 @@ pub fn dh_open(inout s: HostSession, in record: Slice[u8]) -> bool eff [Ffi[StdE
     s.json = o.json;
     s.include_tests = o.include_tests;
     s.ast_optimize = o.ast_optimize;
+    s.ir_optimize = o.optimize;
+    s.entry = value(in o, slot_entry());
+    s.fuel = o.fuel;
     true
 }
 
@@ -365,33 +383,40 @@ fn session_module(in s: HostSession) -> Option[(String, Ast)] {
     Option::Some((text, parsed))
 }
 
-// `EmitIr`'s answer: the checked lowering input of the session's module,
-// for the driver's Vesper lowering (`EMIT_IR_LOWER_INPUT`). As in Rust,
-// lower the rewritten AST only when the optimizer changed an expression.
+// The module that Run and EmitIr lower. As in Rust, select the rewritten
+// AST only when the optimizer changed an expression.
 // Package rewrites, sugar expansion and test blocks still decline here.
-fn emit_ir_input(inout s: HostSession) -> i64 {
+fn lowering_module(in s: HostSession) -> Option[(String, Ast)] {
     if s.expansion.len() != 0 || s.include_tests {
-        return not_yet(inout s);
+        return Option::None;
     }
     let (text, parsed) = match session_module(in s) {
         Option::Some(m) => m,
-        Option::None => return not_yet(inout s),
+        Option::None => return Option::None,
     };
     let parsed = if s.ast_optimize {
         let (_, again) = match session_module(in s) {
             Option::Some(m) => m,
-            Option::None => return not_yet(inout s),
+            Option::None => return Option::None,
         };
         let (optimized, changed) = match optimized_ast(in text.as_str(), sink again) {
             Option::Some(result) => result,
-            Option::None => return not_yet(inout s),
+            Option::None => return Option::None,
         };
         if changed && s.packaged {
-            return not_yet(inout s);
+            return Option::None;
         }
         if changed { optimized } else { parsed }
     } else {
         parsed
+    };
+    Option::Some((text, parsed))
+}
+
+fn emit_ir_input(inout s: HostSession) -> i64 {
+    let (text, parsed) = match lowering_module(in s) {
+        Option::Some(m) => m,
+        Option::None => return not_yet(inout s),
     };
     let words = emit_ir_input_words_of(in text.as_str(), in parsed);
     let first = match words.try_get(0) {
@@ -404,6 +429,65 @@ fn emit_ir_input(inout s: HostSession) -> i64 {
     s.text.clear();
     push_word_bytes(inout s.text, in words, 1);
     EMIT_IR_LOWER_INPUT
+}
+
+const RUN_DECLINED_PREFIX: Str = "the Vesper run evaluator declined this program: ";
+
+fn run_program(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
+    let (text, parsed) = match lowering_module(in s) {
+        Option::Some(m) => m,
+        Option::None => return not_yet(inout s),
+    };
+    let words = run_lower_input_words_of(in text.as_str(), in parsed);
+    let decls = match decls_bytes_of(in text.as_str(), sink parsed) {
+        Option::Some(d) => d,
+        Option::None => return not_yet(inout s),
+    };
+    let w = world_of(sink decls);
+    let message = run_entry_error(in w, in s.entry.as_slice());
+    if message.len() != 0 {
+        s.text.clear();
+        s.text.extend(in message.as_bytes());
+        return PASS_FAILED;
+    }
+    if words.try_get(0).unwrap_or(0) != INPUT_PRODUCED {
+        return not_yet(inout s);
+    }
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_word_bytes(inout bytes, in words, 1);
+    let mut reader = Reader { pos: 0 };
+    let ctx = read_ctx(inout reader, in bytes.as_slice());
+    let mut ast = read_ast(inout reader, in bytes.as_slice(), in ctx);
+    if !expand_source_matches(inout ast, in ctx.names) {
+        return not_yet(inout s);
+    }
+    let mut l = l_new(sink ctx, sink ast);
+    lower_all(inout l);
+    if l.skipped != 0 || (s.ir_optimize && optimize_program(inout l) != IrStatus::Ok) {
+        return not_yet(inout s);
+    }
+    let entry = match String::from_utf8(in s.entry.as_slice()) {
+        Option::Some(name) => name,
+        Option::None => return not_yet(inout s),
+    };
+    let answer = run_checked(
+        in text.as_str(),
+        inout l.ctx,
+        in l.program,
+        in entry.as_str(),
+        s.fuel
+    );
+    if answer.status == RUN_OK {
+        let mut output = answer.message;
+        output.push(CH_LF);
+        return dh_write(inout s, in output.as_slice());
+    }
+    s.text.clear();
+    if answer.status == RUN_DECLINED {
+        s.text.extend(in RUN_DECLINED_PREFIX.as_bytes());
+    }
+    s.text.extend(in answer.message.as_slice());
+    PASS_FAILED
 }
 
 // Pass `which` with its argument: its count or 0, or -1 with its error
@@ -433,6 +517,9 @@ pub fn dh_step(inout s: HostSession, which: u32, in arg: Slice[u8]) -> i64 eff [
     }
     if which == STEP_EMIT_IR {
         return emit_ir_input(inout s);
+    }
+    if which == step_run() {
+        return run_program(inout s);
     }
     if which == STEP_LOAD_BEGIN {
         s.graph.clear();

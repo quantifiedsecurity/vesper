@@ -30,6 +30,10 @@ const FIXTURES: &[(&str, bool)] = &[
     ("unreached", true),
     ("handlers", true),
     ("handler_owned_parameter", true),
+    ("aggregate_text_equality", true),
+    ("nested_sequence_handles", true),
+    ("sequence_last", true),
+    ("sequence_truncate_drop", true),
 ];
 /// Fixtures with `.vsys` operations: the exe builder's link plan names the
 /// libraries and the package objects the executable links (#2918). `vesper
@@ -572,6 +576,72 @@ fn stage2_cli(
         .args(["--argv0", "vesper"])
         .arg(cli)
         .args(args))
+}
+
+#[test]
+fn rust_free_run_matches_reference() {
+    let Some((cli, compiler)) =
+        env_path(STAGE2_CLI_ENV).zip(env_path(vesper_port_harness::COMPILER_ENV))
+    else {
+        assert!(
+            !bazel(),
+            "the Stage 2 CLI and reference compiler are required under Bazel"
+        );
+        eprintln!("skipped: set {STAGE2_CLI_ENV} and the reference compiler");
+        return;
+    };
+    let root = fixtures();
+    let wasmtime = stage2::wasmtime();
+    for (input, options, success) in [
+        ("", &[][..], false),
+        ("", &["--help"][..], true),
+        ("", &["-h"][..], true),
+        ("hello", &[][..], true),
+        ("hello/src/lib.ves", &["--no-ast-opt"][..], true),
+        ("hello", &["--no-ir-opt"][..], true),
+        ("hello", &["--no-opt"][..], true),
+        ("fib", &[][..], true),
+        ("unit", &["--entry", "nothing"][..], true),
+        ("hello", &["--entry", "missing"][..], false),
+        ("hello", &["--entry", "add"][..], false),
+        ("hello", &["--fuel", "1"][..], false),
+        ("hello", &["--fuel", "invalid"][..], false),
+    ] {
+        // Invoke the component's public main directly. The wasi:cli/run
+        // adapter drops the return value, whereas Wasmtime's --invoke prints
+        // that value to stdout after the program has written its output.
+        let mut candidate = Command::new(&wasmtime);
+        candidate
+            .args(["run", "--invoke", "main()", "--dir"])
+            .arg(format!("{}::{GUEST_ROOT}", root.display()))
+            .args(["--argv0", "vesper"])
+            .arg(&cli)
+            .arg("run");
+        let mut reference = Command::new(&compiler);
+        reference.arg("run");
+        if !input.is_empty() {
+            candidate.arg(format!("{GUEST_ROOT}/{input}"));
+            reference.arg(root.join(input));
+        }
+        let candidate = run(candidate.args(options)).unwrap();
+        let reference = run(reference.args(options)).unwrap();
+        assert_eq!(
+            reference.status.success(),
+            success,
+            "run {input} {options:?}"
+        );
+        assert!(
+            candidate.status.success(),
+            "Wasmtime failed for run {input} {options:?}: {candidate:?}"
+        );
+        let mut expected_stdout = reference.stdout;
+        expected_stdout.extend(format!("{}\n", reference.status.code().unwrap()).bytes());
+        assert_eq!(
+            (candidate.stdout, candidate.stderr),
+            (expected_stdout, reference.stderr),
+            "run {input} {options:?}"
+        );
+    }
 }
 
 #[test]
