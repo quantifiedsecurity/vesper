@@ -1271,6 +1271,63 @@ fn main() -> u64 {
 }
 
 #[test]
+fn generator_checked_narrowing_fuses_on_overflow() {
+    let source = r#"
+gen fn items(small: i64, signed: i64, unsigned: u64) -> u64 eff [Fail[ArithOverflow]] {
+    yield 20;
+    yield widen_u64(narrow_u8(small));
+    yield narrow_u64(signed);
+    yield wrapping_u64(narrow_i64(unsigned));
+    yield 1;
+}
+fn drive(small: i64, signed: i64, unsigned: u64) -> u64 {
+    let mut cursor = items(small, signed, unsigned);
+    let mut total: u64 = 0;
+    let failure = handle Fail[ArithOverflow] in {
+        for value in inout cursor {
+            total = wrapping_add(total, value);
+        }
+        0u64
+    } with { return value => value, raise(_, _) => 1000, };
+    let exhausted = handle Fail[ArithOverflow] in {
+        cursor.next().is_none()
+    } with { return value => value, raise(_, _) => false, };
+    if exhausted { wrapping_add(total, failure) } else { 0 }
+}
+fn main() -> bool {
+    drive(255, 0, 4) == 280
+        && drive(-1, 0, 0) == 1020
+        && drive(256, 0, 0) == 1020
+        && drive(20, -1, 0) == 1040
+        && drive(20, 1, 18446744073709551615) == 1041
+}
+"#;
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let expected = evaluate(&checked.world);
+    assert_eq!(expected, "true");
+    let port = package().entry("wasm_backend_compile", true);
+    for options in configs() {
+        let rust = wasm_backend::compile(&checked.world, "main", &options).expect("Rust Wasm");
+        let vesper = compile_with(&checked.world, "main", &options, |input| port.words(input))
+            .expect("Vesper Wasm");
+        assert!(
+            rust.core == vesper.core,
+            "core module differs for {options:?}"
+        );
+        let rust_result = run_main(&rust.component, rust.stack_switching);
+        let vesper_result = run_main(&vesper.component, vesper.stack_switching);
+        assert!(
+            same_run(&rust_result, &expected),
+            "Rust Wasm: {rust_result}"
+        );
+        assert_eq!(vesper_result, rust_result, "{options:?}");
+    }
+}
+
+#[test]
 fn oversized_sequence_capacity_traps_in_both_backends() {
     let port = package().entry("wasm_backend_compile", true);
     for source in [

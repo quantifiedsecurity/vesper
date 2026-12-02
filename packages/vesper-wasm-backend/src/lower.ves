@@ -3296,33 +3296,8 @@ impl L {
         if !is_int(to) {
             return false;
         }
-        if kind == CONVERSION_NARROW && from != to {
-            if ik_unsigned(to) {
-                self.cur_fn.code.get(operand);
-                self.cur_fn.code.u64_const(ik_mask(to));
-                self.cur_fn.code.op(OP_I64_GT_U);
-                if ik_signed(from) && to == SC_U64 {
-                    self.cur_fn.code.op(OP_DROP);
-                    self.cur_fn.code.get(operand);
-                    self.cur_fn.code.i64_const(0);
-                    self.cur_fn.code.op(OP_I64_LT_S);
-                }
-            } else if ik_signed(from) {
-                self.cur_fn.code.get(operand);
-                self.cur_fn.code.i64_const(ik_min(to));
-                self.cur_fn.code.op(OP_I64_LT_S);
-                self.cur_fn.code.get(operand);
-                self.cur_fn.code.i64_const(ik_max(to));
-                self.cur_fn.code.op(OP_I64_GT_S);
-                self.cur_fn.code.op(OP_I32_OR);
-            } else {
-                self.cur_fn.code.get(operand);
-                self.cur_fn.code.u64_const(wrapping_u64(ik_max(to)));
-                self.cur_fn.code.op(OP_I64_GT_U);
-            }
-            self.cur_fn.code.open(OP_IF);
-            self.raise_overflow();
-            self.cur_fn.code.op(OP_END);
+        if kind == CONVERSION_NARROW {
+            self.narrow_integer_conversion(operand, from, to);
         }
         self.cur_fn.code.get(operand);
         if kind == CONVERSION_WRAP && (to == SC_U8 || to == SC_U16 || to == SC_U32) {
@@ -3336,6 +3311,49 @@ impl L {
             self.cur_fn.code.op(OP_I64_SHR_S);
         }
         true
+    }
+
+    fn narrow_integer_conversion(inout self, operand: u32, from: u8, to: u8) eff [Fail[WErr]] {
+        let source_bits = ik_bits(from);
+        let target_bits = ik_bits(to);
+        let source_signed = ik_signed(from);
+        let target_signed = ik_signed(to);
+        let check_upper = source_bits > target_bits
+            || (source_bits == target_bits && !source_signed && target_signed);
+        // For a bounded unsigned target, a negative word also exceeds the
+        // upper bound when interpreted as unsigned.
+        let check_lower = source_signed
+            && ((target_signed && source_bits > target_bits) || (!target_signed && !check_upper));
+        if check_lower {
+            self.cur_fn.code.get(operand);
+            self.cur_fn.code.i64_const(if target_signed { ik_min(to) } else { 0 });
+            self.cur_fn.code.op(OP_I64_LT_S);
+        }
+        if check_upper {
+            self.cur_fn.code.get(operand);
+            self.cur_fn.code.u64_const(
+                if target_signed {
+                    wrapping_u64(ik_max(to))
+                } else {
+                    ik_mask(to)
+                }
+            );
+            self.cur_fn.code.op(
+                if source_signed && target_signed {
+                    OP_I64_GT_S
+                } else {
+                    OP_I64_GT_U
+                }
+            );
+        }
+        if check_lower && check_upper {
+            self.cur_fn.code.op(OP_I32_OR);
+        }
+        if check_lower || check_upper {
+            self.cur_fn.code.open(OP_IF);
+            self.raise_overflow();
+            self.cur_fn.code.op(OP_END);
+        }
     }
 
     // An `Atomic[T]` operation (src/atomics.rs): the prelude bodies only

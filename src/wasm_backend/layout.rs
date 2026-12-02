@@ -11,7 +11,7 @@
 #[allow(unused_imports)]
 use super::Unsupported as _;
 use super::{Unsupported, WasmError};
-use crate::{ast::*, check::World};
+use crate::{ast::*, check::World, numeric::IntegerKind};
 use std::collections::BTreeMap;
 
 /// Bytes of one slot of an aggregate block (one uniform `i64` value).
@@ -40,6 +40,18 @@ pub(crate) enum Scalar {
     F64,
     Unit,
     Never,
+}
+
+impl Scalar {
+    pub(crate) fn integer_kind(self) -> Option<IntegerKind> {
+        Some(match self {
+            Self::I64 => IntegerKind::I64,
+            Self::U64 => IntegerKind::U64,
+            Self::U32 => IntegerKind::U32,
+            Self::U8 => IntegerKind::U8,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Clone, Debug)]

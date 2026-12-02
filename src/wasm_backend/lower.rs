@@ -3410,6 +3410,42 @@ impl<'l, 'a> Emit<'l, 'a> {
         })
     }
 
+    fn narrow_integer_conversion(
+        &mut self,
+        source: u32,
+        from: IntegerKind,
+        to: IntegerKind,
+    ) -> Result<(), WasmError> {
+        let check_upper = from.max_u128() > to.max_u128();
+        // For a bounded unsigned target, an unsigned upper check also rejects
+        // negative inputs, whose sign-extended bit patterns exceed the bound.
+        let check_lower = from.min() < to.min() && (to.signed() || !check_upper);
+        if check_lower {
+            self.code
+                .extend([I::LocalGet(source), I::I64Const(to.min() as i64), I::I64LtS]);
+        }
+        if check_upper {
+            self.code.extend([
+                I::LocalGet(source),
+                I::I64Const(to.max_u128() as i64),
+                if from.signed() && to.signed() {
+                    I::I64GtS
+                } else {
+                    I::I64GtU
+                },
+            ]);
+        }
+        if check_lower && check_upper {
+            self.push(I::I32Or);
+        }
+        if check_lower || check_upper {
+            self.push(I::If(BlockType::Empty));
+            self.raise_overflow()?;
+            self.push(I::End);
+        }
+        Ok(())
+    }
+
     fn saturating_conversion(
         &mut self,
         source: u32,
@@ -3434,11 +3470,12 @@ impl<'l, 'a> Emit<'l, 'a> {
                 ]);
                 (local, if to.signed() { K::I64 } else { K::U64 })
             }
-            Scalar::I64 => (source, K::I64),
-            Scalar::U64 => (source, K::U64),
-            Scalar::U32 => (source, K::U32),
-            Scalar::U8 => (source, K::U8),
-            _ => return Err(self.err(Unsupported::Operation, "saturating cast source")),
+            scalar => (
+                source,
+                scalar
+                    .integer_kind()
+                    .ok_or_else(|| self.err(Unsupported::Operation, "saturating cast source"))?,
+            ),
         };
         self.push(I::LocalGet(source));
         if from.min() < to.min() {
@@ -3555,11 +3592,17 @@ impl<'l, 'a> Emit<'l, 'a> {
                 let s = self.scalar_of(&self.vty(*v))?;
                 let d = self.dest(inst.dest);
                 match (op.as_str(), s) {
-                    (_, Scalar::I64 | Scalar::U64 | Scalar::U32 | Scalar::U8)
-                        if let Some((kind @ (Conversion::Widen | Conversion::Wrapping), to)) =
-                            conversion(op) =>
+                    (_, s)
+                        if let Some((
+                            kind @ (Conversion::Widen | Conversion::Narrow | Conversion::Wrapping),
+                            to,
+                        )) = conversion(op)
+                            && let Some(from) = s.integer_kind() =>
                     {
                         self.scalar_of(&ty)?;
+                        if kind == Conversion::Narrow {
+                            self.narrow_integer_conversion(x, from, to)?;
+                        }
                         // Integer operands already carry their numeric value in one
                         // word. Only wrapping to a smaller word changes its bits.
                         self.push(I::LocalGet(x));
