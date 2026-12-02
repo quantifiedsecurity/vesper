@@ -2510,7 +2510,7 @@ pub fn main() -> u64 { drive[Packet, Cursor](sink Cursor {}) }
 }
 
 #[test]
-fn stage2_specializes_owned_adapters_with_one_pact_bound() {
+fn stage2_specializes_owned_adapters_with_recursive_pact_evidence() {
     const TAKE: &str = r#"
 use @vesper-std/stream::{Stream, Take, RepeatN, repeat_n, take};
 fn sum[S: mod affine + Stream[u64]](sink source: S) -> u64 {
@@ -2527,9 +2527,10 @@ pub fn main() -> u64 {
 }
 "#;
     const CHUNKS: &str = r#"
-use @vesper-std/stream::{RepeatN, repeat_n, chunks};
+use @vesper-std/stream::{RepeatN, Take, chunks, repeat_n, take};
 pub fn main() -> u64 {
-    let source = chunks[u64, RepeatN[u64]](sink repeat_n[u64](14, 3), 2);
+    let inner = take[u64, RepeatN[u64]](sink repeat_n[u64](14, 4), 3);
+    let source = chunks[u64, Take[u64, RepeatN[u64]]](sink inner, 2);
     let mut total: u64 = 0;
     for batch in source {
         for value in batch { total = wrapping_add(total, value); }
@@ -2553,7 +2554,7 @@ impl [S: mod affine + Stream[u64]] Stream[u64] for Adapter[S] {
 impl Cursor { fn next(inout self) -> Option[u64] { Option::None } }
 impl Stream[i64] for Cursor { fn next(inout self) -> Option[i64] { Option::None } }
 pub fn main() -> u64 {
-    let source: Adapter[Cursor] = Adapter { source: Cursor {} };
+    let source: Adapter[Adapter[Cursor]] = Adapter { source: Adapter { source: Cursor {} } };
     for item in source { return item; }
     0
 }
@@ -2567,7 +2568,7 @@ impl Stream[u64] for Cursor {
 }
 pub fn main() -> u64 {
     handle Emit[u64] state sum = 0u64 in {
-        let source: Adapter[Cursor] = Adapter { source: Cursor {} };
+        let source: Adapter[Adapter[Cursor]] = Adapter { source: Adapter { source: Cursor {} } };
         for _ in source { break; }
     } with {
         return (_, sum) => sum,
@@ -2585,36 +2586,101 @@ pub fn main() -> u64 {
     total
 }
 "#;
+    const SCOPED_MODEL: &str = r#"
+affine struct Adapter[S: mod affine] { source: S }
+affine struct Cursor { pending: Option[u64] }
+
+fn poll[S: mod affine + Stream[u64]](inout source: S) -> Option[u64] { source.next() }
+
+impl Stream[u64] for Cursor {
+    fn next(inout self) -> Option[u64] { replace(inout self.pending, sink Option::None) }
+}
+model Twice: Stream[u64] for Cursor {
+    fn next(inout self) -> Option[u64] {
+        match replace(inout self.pending, sink Option::None) {
+            Option::Some(value) => Option::Some(wrapping_mul(value, 2)),
+            Option::None => Option::None,
+        }
+    }
+}
+impl [S: mod affine + Stream[u64]] Stream[u64] for Adapter[S] {
+    fn next(inout self) -> Option[u64] { poll[S](inout self.source) }
+}
+
+fn nested(value: u64) -> Adapter[Adapter[Cursor]] {
+    Adapter { source: Adapter { source: Cursor { pending: Option::Some(value) } } }
+}
+fn sum[S: mod affine + Stream[u64]](sink source: S) -> u64 {
+    let mut total: u64 = 0;
+    for item in source { total = wrapping_add(total, item); }
+    total
+}
+fn forward[S: mod affine + Stream[u64]](sink source: S) -> u64 { sum[S](sink source) }
+pub fn main() -> u64 {
+    let ordinary = nested(6);
+    let doubled = nested(10);
+    let through_bound = nested(8);
+    let mut total: u64 = 0;
+    for item in ordinary { total = wrapping_add(total, item); }
+    with model Twice {
+        for item in doubled { total = wrapping_add(total, item); }
+        total = wrapping_add(total, forward[Adapter[Adapter[Cursor]]](sink through_bound));
+    }
+    total
+}
+"#;
+    const CYCLE: &str = r#"
+affine struct Cursor {}
+impl [S: mod affine + Stream[u64]] Stream[u64] for S {
+    fn next(inout self) -> Option[u64] { Option::None }
+}
+pub fn main() -> u64 {
+    let source = Cursor {};
+    for _ in source { break; }
+    42
+}
+"#;
+    const EXCESSIVE_ADAPTER_DEPTH: usize = 65;
+    const DEPTH_SETUP: &str = r#"
+impl Stream[u64] for Cursor { fn next(inout self) -> Option[u64] { Option::None } }
+fn wrap[S: mod affine](sink source: S) -> Adapter[S] { Adapter { source: source } }
+pub fn main() -> u64 {
+    let layer0 = Cursor {};
+"#;
     with_large_stack(|| {
-        for (stem, source) in [
-            ("generator-pact-bounded-take", TAKE),
-            ("generator-pact-bounded-chunks", CHUNKS),
+        for (stem, libs, source) in [
+            ("generator-pact-bounded-take", &["stream"][..], TAKE),
+            ("generator-pact-nested-chunks", &["stream"][..], CHUNKS),
+            ("generator-pact-nested-take", &["stream"][..], RECURSIVE),
+            ("generator-pact-nested-model", &[][..], SCOPED_MODEL),
         ] {
-            let component = build_std(stem, &["stream"], source);
+            let component = build_std(stem, libs, source);
             assert_eq!(
                 run(&component, &Ctx::default()).expect("drive the adapter's verified Pact"),
                 PROBE_OK
             );
         }
-        for (stem, libs, source) in [
+        let layers: String = (0..EXCESSIVE_ADAPTER_DEPTH)
+            .map(|i| format!("    let layer{} = wrap(sink layer{i});\n", i + 1))
+            .collect();
+        let deep = format!(
+            "{ADAPTER}{DEPTH_SETUP}{layers}    for item in layer{EXCESSIVE_ADAPTER_DEPTH} \
+             {{ return item; }}\n    42\n}}"
+        );
+        for (stem, source) in [
             (
                 "generator-pact-adapter-wrong-item",
-                &[][..],
                 format!("{ADAPTER}{WRONG_ITEM}"),
             ),
             (
                 "generator-pact-adapter-wrong-effect",
-                &[][..],
                 format!("{ADAPTER}{WRONG_EFFECT}"),
             ),
-            (
-                "generator-pact-adapter-recursive-bound",
-                &["stream"][..],
-                RECURSIVE.to_owned(),
-            ),
+            ("generator-pact-adapter-cyclic-bound", CYCLE.to_owned()),
+            ("generator-pact-adapter-depth", deep),
         ] {
-            let error = build(stem, &manifest(stem, libs, &[]), &source)
-                .expect_err("reject an unsupported adapter Pact dependency");
+            let error = build(stem, &manifest(stem, &[], &[]), &source)
+                .expect_err("reject unsatisfied adapter Pact evidence");
             assert!(error.contains("E0200"), "{error}");
         }
     });
