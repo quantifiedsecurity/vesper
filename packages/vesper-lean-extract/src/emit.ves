@@ -16,21 +16,28 @@ use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
 use @vesper/check-data::world::{Adt, Variant, World, constructor};
 use @vesper/place-ir::{InstRow, Program};
 use self::build::{
-    B, B_EXPLICIT, B_IMPLICIT, D_DEF, K_PARTIAL, OP_ADD, OP_BOOL_AND, OP_BOOL_EQ, OP_BOOL_NE,
-    OP_BOOL_OR, OP_DIV, OP_GE, OP_GT, OP_LE, OP_LT, OP_MOD, OP_MUL, OP_SUB, P_BIND, P_BOOL, P_CTOR,
-    P_INT, P_STRING, P_TUPLE, P_WILD, S_LET, T_APP, T_ASCRIBE, T_BOOL, T_DO, T_FUN, T_IF, T_MATCH,
-    T_NAT, T_PRODUCT, T_PROJECT, T_REF, T_STRING, T_TUPLE, T_UNARY, T_UPDATE, U_BOOL_NOT, U_NEG,
-    put_decimal
+    B, B_EXPLICIT, B_IMPLICIT, B_INSTANCE, D_DEF, FAIL_CLASS, K_PARTIAL, OP_ADD, OP_BOOL_AND,
+    OP_BOOL_EQ, OP_BOOL_NE, OP_BOOL_OR, OP_DIV, OP_GE, OP_GT, OP_LE, OP_LT, OP_MOD, OP_MUL, OP_SUB,
+    P_BIND, P_BOOL, P_CTOR, P_INT, P_STRING, P_TUPLE, P_WILD, S_BIND, S_LET, SYNC, T_APP, T_ARROW,
+    T_ASCRIBE, T_BOOL, T_DO, T_FUN, T_IF, T_MATCH, T_NAT, T_PRODUCT, T_PROJECT, T_REF, T_STRING,
+    T_TUPLE, T_UNARY, T_UPDATE, U_BOOL_NOT, U_NEG, put_decimal
 };
 use self::ty::{emit_ty, spells, ty_check};
 use self::fn_input::{Fns, Sig, SigParam};
 use self::cfg::{
     ARG_WORDS, Fun, NONE32, NONE64, arg_at, arm_bindings, block_has, block_params, fun, liveness,
-    pattern_end, reachable_blocks, set_next, takes
+    generator_failure, is_fail_raise, is_replace, pattern_end, reachable_blocks, set_next, takes
 };
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
 
 pub const LOOP_REFUSAL: Str = "Lean extraction requires a pure CFG for iterative control flow and a tail expression for returns";
+const GENERATOR_EXHAUST_SUFFIX: Str = "::$generator_exhaust";
+const IDLE_ASSERTION_ERROR: Str = "generator continuation is not idle";
+// The monad, its typeclass, the Fail instance, and the state callback.
+const FAILURE_BINDERS: u64 = 4;
+// A named monad argument and a positional state callback.
+const FAILURE_BLOCK_ARGS: u64 = 2;
+const SYNC_AND_CALL_STATEMENTS: u64 = 2;
 
 // What the emitter reads besides the builder and the type table.
 pub struct X {
@@ -50,6 +57,8 @@ pub struct S {
     live: ChunkSeq[u64],
     arms: ChunkSeq[u64],
     sig: Sig,
+    failure: u32,
+    frame_slot: u64,
 }
 
 fn put(inout r#out: ChunkSeq[u8], in text: Str) {
@@ -179,6 +188,49 @@ fn generic_args(inout builder: B, in env: X, sig: Sig) {
     }
 }
 
+fn failure_params(inout builder: B, in types: Types, in env: X, failure: u32) {
+    if failure == NONE32 {
+        return;
+    }
+    builder.implicit_type_m();
+    builder.monad_instance();
+    builder.binder(B_INSTANCE, in "$cap0");
+    let mark = builder.app(2);
+    builder.named(in FAIL_CLASS);
+    builder.args(mark);
+    builder.arg();
+    typ(inout builder, in types, in env, failure);
+    builder.arg();
+    builder.named(in "m");
+}
+
+fn sync_param(inout builder: B, in types: Types, in env: X, in emitter: S, optional: bool) {
+    if emitter.failure == NONE32 {
+        return;
+    }
+    builder.binder(B_EXPLICIT, in SYNC);
+    if optional {
+        let mark = builder.app(2);
+        builder.global(in "optParam");
+        builder.args(mark);
+        builder.arg();
+    }
+    builder.w(T_ARROW);
+    typ(inout builder, in types, in env, emitter.func.param(0).ty);
+    let mark = builder.app(1);
+    builder.named(in "m");
+    builder.args(mark);
+    builder.arg();
+    builder.global(in "Unit");
+    if optional {
+        builder.arg();
+        builder.lambda(1);
+        builder.lambda_name(in "$ignored");
+        pure_app(inout builder);
+        unit_tuple(inout builder);
+    }
+}
+
 // The inout parameters of the function.
 fn inout_count(in func: Fun) -> u64 {
     let mut count: u64 = 0;
@@ -191,15 +243,21 @@ fn inout_count(in func: Fun) -> u64 {
 }
 
 // `result_type` without its checks.
-fn result_type(inout builder: B, in types: Types, in env: X, in func: Fun) {
-    let inout_params = inout_count(in func);
+fn result_type(inout builder: B, in types: Types, in env: X, in emitter: S) {
+    if emitter.failure != NONE32 {
+        let mark = builder.app(1);
+        builder.named(in "m");
+        builder.args(mark);
+        builder.arg();
+    }
+    let inout_params = inout_count(in emitter.func);
     if inout_params > 0 {
         builder.w(T_PRODUCT);
         builder.w(inc(inout_params));
     }
-    emit_ty(inout builder, in types, func.result, env.fip);
-    for k in 0..func.params.len() {
-        let param_row = func.param(k);
+    emit_ty(inout builder, in types, emitter.func.result, env.fip);
+    for k in 0..emitter.func.params.len() {
+        let param_row = emitter.func.param(k);
         if param_row.pass == TyPass::Inout {
             emit_ty(inout builder, in types, param_row.ty, env.fip);
         }
@@ -237,7 +295,9 @@ fn set_next_in(in emitter: S, block_index: u64, from: u64) -> u64 {
         if bit >= emitter.func.set_bits {
             return NONE64;
         }
-        if block_has(in emitter.live, block_index, emitter.func.set_words, bit) {
+        if bit == emitter.frame_slot
+            || block_has(in emitter.live, block_index, emitter.func.set_words, bit)
+        {
             return bit;
         }
         bit = inc(bit);
@@ -247,7 +307,15 @@ fn set_next_in(in emitter: S, block_index: u64, from: u64) -> u64 {
 // `call_block(k, replacements)`: the replacements are the jump's
 // arguments at `args` (NONE64 for none) for the target's parameters.
 fn call_block(inout builder: B, in env: X, in emitter: S, block_index: u64, args: u64) {
-    let arity = add(generic_count(in env, emitter.sig), live_count(in emitter, block_index));
+    let failure_args = if emitter.failure == NONE32 {
+        0
+    } else {
+        FAILURE_BLOCK_ARGS
+    };
+    let arity = add(
+        add(generic_count(in env, emitter.sig), live_count(in emitter, block_index)),
+        failure_args
+    );
     let mark = builder.app(arity);
     let name = block_sym(inout builder, in emitter.func, block_index);
     builder.quiet = inc(builder.quiet);
@@ -255,6 +323,10 @@ fn call_block(inout builder: B, in env: X, in emitter: S, block_index: u64, args
     builder.quiet = wrapping_sub(builder.quiet, 1);
     builder.args(mark);
     generic_args(inout builder, in env, emitter.sig);
+    if emitter.failure != NONE32 {
+        builder.named_arg(in "m");
+        builder.named(in "m");
+    }
     let target_block = emitter.func.block(in env.program, block_index);
     let params_at = block_params(in env.program, target_block);
     let mut bit = set_next_in(in emitter, block_index, 0);
@@ -284,7 +356,18 @@ fn call_block(inout builder: B, in env: X, in emitter: S, block_index: u64, args
         }
         bit = set_next_in(in emitter, block_index, inc(bit));
     }
+    if emitter.failure != NONE32 {
+        builder.arg();
+        builder.named(in SYNC);
+    }
     builder.check(name, in "name");
+}
+
+fn jump_block(inout builder: B, in env: X, in emitter: S, block_index: u64, args: u64) {
+    if emitter.failure == NONE32 {
+        pure_app(inout builder);
+    }
+    call_block(inout builder, in env, in emitter, block_index, args);
 }
 
 // ----- types and constructors -----------------------------------------------------
@@ -1133,6 +1216,34 @@ fn float_intrinsic(in builder: B, name: u32) -> bool {
         || float_kind_after(in builder, name, in "from_bits_")
 }
 
+// Publish the current frame so the handler observes its writes on abort.
+fn sync_frame(inout builder: B, in emitter: S) {
+    builder.w(S_BIND);
+    builder.w(P_WILD);
+    let sync = builder.app(1);
+    builder.named(in SYNC);
+    builder.args(sync);
+    builder.arg();
+    builder.sref(emitter.func.param(0).name);
+}
+
+// Perform Fail.raise. The caller eliminates its Empty result.
+fn raise(inout builder: B, in env: X, in emitter: S, inst: InstRow) {
+    sync_frame(inout builder, in emitter);
+    builder.w(S_BIND);
+    builder.w(P_BIND);
+    let dest = value_sym(inout builder, w(inst.dest));
+    builder.ident(dest);
+    let raises_abort = builder.app(1);
+    builder.w(T_REF);
+    let class = builder.intern(in FAIL_CLASS);
+    let method = builder.intern(in "raise");
+    builder.name2(class, method);
+    builder.args(raises_abort);
+    builder.arg();
+    value(inout builder, env.program.op(inc(arg_at(inc(inst.a), 0))));
+}
+
 // Statements of instruction `inst`; returns how many.
 fn instruction(
     inout builder: B,
@@ -1204,6 +1315,36 @@ fn instruction(
     }
     if op == Op::Tiled {
         return tiled(inout builder, inout types, in env, in emitter, inst);
+    }
+    if is_replace(in env.program, in builder.names, inst) {
+        let args = inc(operand_at);
+        if env.program.op(args) != 2 {
+            builder.fail(in "replace needs two operands");
+            return 0;
+        }
+        let target = arg_at(args, 0);
+        let root = env.program.op(add(target, 2));
+        if root == 0 {
+            builder.fail(in "replace requires a place");
+            return 0;
+        }
+        let path = ir_path(in env.program, env.program.op(add(target, 3)));
+        let mark = builder.slice_len();
+        value(inout builder, env.program.op(inc(arg_at(args, 1))));
+        let new = builder.cut(mark);
+        let_update(
+            inout builder,
+            inout types,
+            in env,
+            in emitter.func,
+            n32(wrapping_sub(root, 1)),
+            in path,
+            in new
+        );
+        let_dest(inout builder, in types, in env, inst);
+        value(inout builder, env.program.op(inc(target)));
+        let_dest_end(inout builder, in types, in env, inst);
+        return 2;
     }
     if (op == Op::Unary || op == Op::Binary)
         && float_intrinsic(in builder, n32(env.program.op(operand_at)))
@@ -1433,10 +1574,8 @@ fn closure(inout builder: B, in types: Types, in env: X, in emitter: S, inst: In
     builder.check(row.lifted, in "name");
 }
 
-// The `let ($value{d}, $state{d}_0, ..) := call` of a call with states.
-fn let_states(inout builder: B, dest: u64, state_count: u64) {
-    builder.w(S_LET);
-    builder.w(0);
+// The result and the returned inout states of a call.
+fn state_pattern(inout builder: B, dest: u64, state_count: u64) {
     builder.w(P_TUPLE);
     builder.w(inc(state_count));
     builder.w(P_BIND);
@@ -1447,6 +1586,13 @@ fn let_states(inout builder: B, dest: u64, state_count: u64) {
         let state_name = state_sym(inout builder, dest, k);
         builder.ident(state_name);
     }
+}
+
+// The `let ($value{d}, $state{d}_0, ..) := call` of a pure call with states.
+fn let_states(inout builder: B, dest: u64, state_count: u64) {
+    builder.w(S_LET);
+    builder.w(0);
+    state_pattern(inout builder, dest, state_count);
     builder.w(0);
 }
 
@@ -1533,6 +1679,7 @@ fn call(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: In
     let sig_index = env.fns.find(callee);
     let sig = env.fns.sig(w(sig_index));
     let call_row = env.fns.call(inst.s0, inst.s1);
+    let delegate = emitter.failure != NONE32 && sig.effectful;
     // call_states: the inout parameters zipped with the arguments
     let mut states: u64 = 0;
     for k in 0..arg_count {
@@ -1540,12 +1687,16 @@ fn call(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: In
             states = inc(states);
         }
     }
-    if states == 0 {
+    if delegate {
+        sync_frame(inout builder, in emitter);
+        builder.w(S_BIND);
+        state_pattern(inout builder, w(inst.dest), states);
+    } else if states == 0 {
         let_dest(inout builder, in types, in env, inst);
     } else {
         let_states(inout builder, w(inst.dest), states);
     }
-    let mut named_count: u64 = 0;
+    let mut named_count: u64 = if delegate { 1 } else { 0 };
     for i in 0..sig.gn {
         let generic = env.fns.generic(sig, i);
         if !generic.row && env.fns.call_var(call_row, generic.name) != NONE32 {
@@ -1566,6 +1717,10 @@ fn call(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: In
             typ(inout builder, in types, in env, var_ty);
         }
     }
+    if delegate {
+        builder.named_arg(in "m");
+        builder.named(in "m");
+    }
     for k in 0..arg_count {
         builder.arg();
         value(inout builder, env.program.op(inc(arg_at(args, k))));
@@ -1575,7 +1730,11 @@ fn call(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: In
         let_dest_end(inout builder, in types, in env, inst);
         return 1;
     }
-    let mut count: u64 = 1;
+    let mut count: u64 = if delegate {
+        SYNC_AND_CALL_STATEMENTS
+    } else {
+        1
+    };
     let mut state_index: u64 = 0;
     for k in 0..arg_count {
         if k < sig.param_count && widen_u64(env.fns.param(sig, k).pass) == TyPass::Inout {
@@ -1843,6 +2002,25 @@ fn tiled(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: I
 
 // ----- definitions -------------------------------------------------------------------
 
+fn idle_assertion(in builder: B, in types: Types, in func: Fun, arms: u64) -> bool {
+    if arms != 1 || types.node(func.result).kind != TyKind::Tuple || types.arity(func.result) != 0 {
+        return false;
+    }
+    let name = func.row.name;
+    let size = builder.names.size(name);
+    let suffix = GENERATOR_EXHAUST_SUFFIX.as_bytes();
+    if size < suffix.len() {
+        return false;
+    }
+    let start = wrapping_sub(size, suffix.len());
+    for i in 0..suffix.len() {
+        if builder.names.byte(name, add(start, i)) != suffix.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
 // The terminator of block `block_index` (its `pure` result).
 fn terminator(inout builder: B, in types: Types, in env: X, in emitter: S, block_index: u64) {
     let block = emitter.func.block(in env.program, block_index);
@@ -1862,19 +2040,23 @@ fn terminator(inout builder: B, in types: Types, in env: X, in emitter: S, block
             }
         }
     } else if block.term == Term::Jump {
-        pure_app(inout builder);
-        call_block(inout builder, in env, in emitter, env.program.op(term_at), inc(term_at));
+        jump_block(inout builder, in env, in emitter, env.program.op(term_at), inc(term_at));
     } else if block.term == Term::Branch {
         builder.w(T_IF);
         value(inout builder, env.program.op(term_at));
-        pure_app(inout builder);
-        call_block(inout builder, in env, in emitter, env.program.op(inc(term_at)), NONE64);
-        pure_app(inout builder);
-        call_block(inout builder, in env, in emitter, env.program.op(add(term_at, 2)), NONE64);
+        jump_block(inout builder, in env, in emitter, env.program.op(inc(term_at)), NONE64);
+        jump_block(inout builder, in env, in emitter, env.program.op(add(term_at, 2)), NONE64);
     } else if block.term == Term::Match {
         let arm_count = env.program.op(inc(term_at));
+        let failure_arm = idle_assertion(in builder, in types, in emitter.func, arm_count);
         builder.w(T_MATCH);
-        builder.w(arm_count);
+        builder.w(
+            if failure_arm {
+                inc(arm_count)
+            } else {
+                arm_count
+            }
+        );
         value(inout builder, env.program.op(term_at));
         let mut pattern_at = add(term_at, 2);
         for m in 0..arm_count {
@@ -1886,9 +2068,19 @@ fn terminator(inout builder: B, in types: Types, in env: X, in emitter: S, block
             } else {
                 pattern(inout builder, in types, in env, bound);
             }
-            pure_app(inout builder);
-            call_block(inout builder, in env, in emitter, target, NONE64);
+            jump_block(inout builder, in env, in emitter, target, NONE64);
             pattern_at = inc(end);
+        }
+        if failure_arm {
+            builder.w(P_WILD);
+            pure_app(inout builder);
+            let mark = builder.app(1);
+            builder.global(in "panic");
+            builder.args(mark);
+            builder.arg();
+            builder.w(T_STRING);
+            let message = builder.intern(in IDLE_ASSERTION_ERROR);
+            builder.sym(message);
         }
     } else {
         builder.fail(in "unreachable control flow has no pure Lean value");
@@ -1911,8 +2103,17 @@ fn block_definition(
     builder.quiet = inc(builder.quiet);
     builder.name(name);
     builder.quiet = wrapping_sub(builder.quiet, 1);
-    builder.w(add(generic_count(in env, emitter.sig), live_count(in emitter, block_index)));
+    let failure_binders = if emitter.failure == NONE32 {
+        0
+    } else {
+        FAILURE_BINDERS
+    };
+    builder.w(add(
+        add(generic_count(in env, emitter.sig), live_count(in emitter, block_index)),
+        failure_binders
+    ));
     type_params(inout builder, in env, emitter.sig);
+    failure_params(inout builder, in types, in env, emitter.failure);
     let mut bit = set_next_in(in emitter, block_index, 0);
     loop {
         if bit == NONE64 {
@@ -1925,12 +2126,15 @@ fn block_definition(
         typ(inout builder, in types, in env, emitter.func.bit_ty(bit));
         bit = set_next_in(in emitter, block_index, inc(bit));
     }
-    result_type(inout builder, in types, in env, in emitter.func);
-    // Id.run (do ..)
-    global_app(inout builder, in "Id", in "run");
+    sync_param(inout builder, in types, in env, in emitter, false);
+    result_type(inout builder, in types, in env, in emitter);
+    if emitter.failure == NONE32 {
+        global_app(inout builder, in "Id", in "run");
+    }
     builder.w(T_DO);
     let count_at = builder.hole();
     let mut stmt_count: u64 = 0;
+    let mut abort = NONE64;
     let arm = u64_at(in emitter.arms, block_index) != NONE64;
     for j in 0..block.ic {
         let inst = env.program.inst(add(block.i0, j));
@@ -1945,6 +2149,13 @@ fn block_definition(
             builder.global(in "Unit");
             unit_tuple(inout builder);
             stmt_count = inc(stmt_count);
+        } else if emitter.failure != NONE32
+            && is_fail_raise(in env.program, in builder.names, in env.fns, inst)
+        {
+            raise(inout builder, in env, in emitter, inst);
+            stmt_count = add(stmt_count, SYNC_AND_CALL_STATEMENTS);
+            abort = w(inst.dest);
+            break;
         } else {
             stmt_count = add(
                 stmt_count,
@@ -1953,7 +2164,12 @@ fn block_definition(
         }
     }
     builder.fill(count_at, stmt_count);
-    terminator(inout builder, in types, in env, in emitter, block_index);
+    if abort == NONE64 {
+        terminator(inout builder, in types, in env, in emitter, block_index);
+    } else {
+        global_app(inout builder, in "Empty", in "elim");
+        value(inout builder, abort);
+    }
     builder.check(name, in "name");
     result_check(inout builder, in types, in env, in emitter.func);
 }
@@ -1965,8 +2181,17 @@ fn main_definition(inout builder: B, inout types: Types, in env: X, in emitter: 
     builder.quiet = inc(builder.quiet);
     builder.name(emitter.func.row.name);
     builder.quiet = wrapping_sub(builder.quiet, 1);
-    builder.w(add(generic_count(in env, emitter.sig), emitter.func.params.len()));
+    let failure_binders = if emitter.failure == NONE32 {
+        0
+    } else {
+        FAILURE_BINDERS
+    };
+    builder.w(add(
+        add(generic_count(in env, emitter.sig), emitter.func.params.len()),
+        failure_binders
+    ));
     type_params(inout builder, in env, emitter.sig);
+    failure_params(inout builder, in types, in env, emitter.failure);
     for j in 0..emitter.func.params.len() {
         let param_row = emitter.func.param(j);
         builder.w(B_EXPLICIT);
@@ -1974,7 +2199,8 @@ fn main_definition(inout builder: B, inout types: Types, in env: X, in emitter: 
         builder.ident(param_row.name);
         typ(inout builder, in types, in env, param_row.ty);
     }
-    result_type(inout builder, in types, in env, in emitter.func);
+    sync_param(inout builder, in types, in env, in emitter, true);
+    result_type(inout builder, in types, in env, in emitter);
     builder.check(emitter.func.row.name, in "name");
     result_check(inout builder, in types, in env, in emitter.func);
     call_block(inout builder, in env, in emitter, 0, NONE64);
@@ -1992,7 +2218,17 @@ pub fn extract(
     inout count: u64
 ) -> bool {
     let func = fun(in env.program, in env.fns, func_index);
-    if !takes(in env.program, in types, in env.world, in env.fns, in func) {
+    let failure = generator_failure(in builder.names, in types, in env.world, in func);
+    if !takes(
+        in env.program,
+        in builder.names,
+        in types,
+        in env.world,
+        in env.fns,
+        in env.fn_by_name,
+        in func,
+        failure
+    ) {
         return false;
     }
     let reachable = reachable_blocks(in env.program, in func);
@@ -2033,7 +2269,21 @@ pub fn extract(
     let arms = arm_bindings(in env.program, in func);
     let live = liveness(in env.program, inout builder.names, in env.fns, in func, in arms);
     let sig = env.fns.sig(w(func.sig));
-    let emitter = S { func: func, live: live, arms: arms, sig: sig };
+    // The incoming frame inhabits Lean's recursive result and is available to
+    // the keep-writes callback at each Fail.raise site.
+    let frame_slot = if failure == NONE32 {
+        NONE64
+    } else {
+        func.slot_bit(func.param(0).name)
+    };
+    let emitter = S {
+        func: func,
+        live: live,
+        arms: arms,
+        sig: sig,
+        failure: failure,
+        frame_slot: frame_slot
+    };
     for k in 0..emitter.func.row.bc {
         if reachable.try_get(k).unwrap_or(false) {
             block_definition(inout builder, inout types, in env, in emitter, k);

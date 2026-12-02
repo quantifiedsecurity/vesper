@@ -7,16 +7,19 @@
 // `f.values`). So a set's bits in order are Rust's `BTreeSet<Local>`
 // order: slots by name, then values by id.
 
-use @vesper/check-data::types::{Types, TyKind, TyPass};
+use @vesper/check-data::types::{FAIL_NAME, Types, TyKind, TyPass};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
 use @vesper/check-data::world::{World};
-use @vesper/check-data::names::{Names};
+use @vesper/check-data::names::{GENERATOR_STATE_FIELD, Names};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
 use self::fn_input::{Fns, Sig};
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
 
 pub const NONE32: u32 = 4294967295;
 pub const NONE64: u64 = 18446744073709551615;
+const FAIL_RAISE: Str = "Fail::raise";
+const GENERATOR_NEXT_SUFFIX: Str = "::next";
+const REPLACE_OP_NAME: Str = "Replace";
 
 // Argument width: pass, value, place root (symbol + 1, or 0), place path.
 pub const ARG_WORDS: u64 = 4;
@@ -394,19 +397,104 @@ pub fn effectful_arrow(in types: Types, ty: u32) -> bool {
 
 // The gate of `extract_function_nodes`: whether the CFG extractor takes
 // the function (before its closures).
+pub fn is_replace(in program: Program, in names: Names, inst: InstRow) -> bool {
+    inst.op == Op::Seq
+        && names.spells(program.pool_row(program.op(inst.a)).label, in REPLACE_OP_NAME.as_bytes())
+}
+
+pub fn is_generator_next(in names: Names, in world: World, owner: u32, method: u32) -> bool {
+    let owner_size = names.size(owner);
+    let suffix = GENERATOR_NEXT_SUFFIX.as_bytes();
+    if names.size(method) != add(owner_size, suffix.len()) {
+        return false;
+    }
+    for i in 0..owner_size {
+        if names.byte(method, i) != names.byte(owner, i) {
+            return false;
+        }
+    }
+    for i in 0..suffix.len() {
+        if names.byte(method, add(owner_size, i)) != suffix.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    let index = world.lookup(owner);
+    if index == NONE32 {
+        return false;
+    }
+    let adt = world.adt(index);
+    for i in 0..w(adt.vn) {
+        let variant = world.variant(add(w(adt.va), i));
+        for j in 0..w(variant.fc) {
+            let field = world.field(add(w(variant.fa), j));
+            if names.spells(field.name, in GENERATOR_STATE_FIELD.as_bytes()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The error type of a single, unlabeled Fail effect on a generated next method.
+pub fn generator_failure(in names: Names, in types: Types, in world: World, in func: Fun) -> u32 {
+    let row = types.row(types.node(func.effects).r2);
+    if row.n != 1 || row.tail != 0 || func.params.len() != 1 {
+        return NONE32;
+    }
+    let effect = types.effect_at(w(row.a));
+    if effect.n != 1 || effect.label != 0 || !names.spells(effect.name, in FAIL_NAME.as_bytes()) {
+        return NONE32;
+    }
+    let receiver = func.param(0);
+    let owner = types.node(receiver.ty);
+    if receiver.pass != TyPass::Inout
+        || owner.kind != TyKind::Named
+        || !is_generator_next(in names, in world, owner.name, func.row.name)
+    {
+        return NONE32;
+    }
+    u32_at(in types.items, w(effect.a))
+}
+
+pub fn is_fail_raise(in program: Program, in names: Names, in fns: Fns, inst: InstRow) -> bool {
+    if inst.op != Op::Call {
+        return false;
+    }
+    let callee = n32(program.op(inst.a));
+    fns.find(callee) == NONE32 && names.spells(callee, in FAIL_RAISE.as_bytes())
+}
+
+fn call_has_capability(in program: Program, args: u64) -> bool {
+    let ty_args = args_end(in program, args);
+    let capability = add(inc(ty_args), program.op(ty_args));
+    program.op(capability) != 0
+}
+
+fn owned_child_argument(in program: Program, in func: Fun, at: u64) -> bool {
+    let root = program.op(add(at, 2));
+    let path = program.path(program.op(add(at, 3)));
+    program.op(at) == TyPass::Inout
+        && root != 0
+        && root != inc(w(func.param(0).name))
+        && path.n == 0
+}
+
 pub fn takes(
     in program: Program,
+    in names: Names,
     in types: Types,
     in world: World,
     in fns: Fns,
-    in func: Fun
+    in fn_by_name: ChunkSeq[u32],
+    in func: Fun,
+    failure: u32
 ) -> bool {
     for k in 0..func.value_tys.len() {
         if effectful_arrow(in types, u32_at(in func.value_tys, k)) {
             return false;
         }
     }
-    if has_effects(in types, func.effects) {
+    if failure == NONE32 && has_effects(in types, func.effects) {
         return false;
     }
     for block_index in 0..func.row.bc {
@@ -422,14 +510,46 @@ pub fn takes(
             if inst.op == Op::Handle
                 || inst.op == Op::Try
                 || inst.op == Op::Index
-                || inst.op == Op::Seq
+                || (inst.op == Op::Closure && failure != NONE32)
+                || (inst.op == Op::Seq && !is_replace(in program, in names, inst))
             {
                 return false;
             }
             if inst.op == Op::Call {
+                let args = inc(inst.a);
+                if failure != NONE32 && is_fail_raise(in program, in names, in fns, inst) {
+                    if program.op(args) != 1
+                        || call_has_capability(in program, args)
+                        || types.node(inst.ty).name != world.k.never
+                    {
+                        return false;
+                    }
+                    continue;
+                }
                 let callee = fns.find(n32(program.op(inst.a)));
-                if callee == NONE32 || fns.sig(w(callee)).effectful {
+                if callee == NONE32 {
                     return false;
+                }
+                let sig = fns.sig(w(callee));
+                if sig.effectful {
+                    if failure == NONE32
+                        || sig.gn != 0
+                        || sig.param_count != 1
+                        || fns.param(sig, 0).proj_count != 0
+                        || program.op(args) != 1
+                        || call_has_capability(in program, args)
+                        || !owned_child_argument(in program, in func, arg_at(args, 0))
+                    {
+                        return false;
+                    }
+                    let index = u32_at(in fn_by_name, w(sig.name));
+                    if index == 0 {
+                        return false;
+                    }
+                    let child = fun(in program, in fns, w(wrapping_sub(index, 1)));
+                    if generator_failure(in names, in types, in world, in child) != failure {
+                        return false;
+                    }
                 }
             }
         }

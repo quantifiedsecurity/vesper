@@ -7,6 +7,10 @@ use std::{
 use vesper::{check, lean, parser, runtime::Runtime};
 
 fn agrees(source: &str) {
+    agrees_with_proofs(source, &[]);
+}
+
+fn agrees_with_proofs(source: &str, proofs: &[&str]) {
     let parsed = parser::parse(source);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let checked = check::check(&parsed.module);
@@ -16,6 +20,10 @@ fn agrees(source: &str) {
         .unwrap()
         .to_string();
     let mut rendered = lean::extract(&checked.world).unwrap();
+    for proof in proofs {
+        rendered.push('\n');
+        rendered.push_str(proof);
+    }
     rendered.push_str("\n#eval Vesper.«main»\n");
     let compiler = std::env::var("VESPER_LEAN").unwrap_or_else(|_| "lean".into());
     if Command::new(&compiler).arg("--version").output().is_err() {
@@ -103,6 +111,22 @@ fn main() -> i64 {
 }
 "#,
     );
+}
+
+#[test]
+fn linear_generator_transfers_its_items_and_exhausts_in_lean() {
+    agrees_with_proofs(
+        include_str!("fixtures/lean_extract/linear_generator.ves"),
+        &[
+            include_str!("../lean/GeneratorStateSafety.lean"),
+            include_str!("fixtures/lean_extract/linear_generator_model.lean"),
+        ],
+    );
+}
+
+#[test]
+fn effectful_generator_preserves_fused_state_on_failure_in_lean() {
+    agrees(include_str!("fixtures/lean_extract/failing_generator.ves"));
 }
 
 #[test]

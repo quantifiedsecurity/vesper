@@ -6,12 +6,17 @@ use crate::{
     check::{Place, World},
     ir::{Argument, Block, FunctionIr, Op, Terminator, ValueId},
     lean_nodes as nodes,
+    seq::SeqOp,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use syntax::{
     Binder, BinderKind, Declaration, Definition, DefinitionKind, DoStatement, LetBinding, Term,
 };
 use vesper_lean_syntax as syntax;
+
+const FAIL_RAISE: &str = "Fail::raise";
+const FAIL_CLASS: &str = "Effect_Fail";
+const GENERATOR_NEXT: &str = "next";
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Local {
@@ -273,22 +278,107 @@ fn reachable_blocks(f: &FunctionIr) -> Vec<bool> {
     }
     reached
 }
+
+// A generator step with one unlabeled Fail operation can use the same
+// keep-writes callback as structured Lean extraction. We still defer
+// closures, handled effects, and calls that may abort through their own
+// inout arguments to the structured extractor.
+fn generator_failure<'a>(world: &World, f: &'a FunctionIr) -> Option<&'a Type> {
+    if is_generator_next(world, &f.name, &f.params) {
+        fail_error(&f.effects)
+    } else {
+        None
+    }
+}
+
+fn fail_error(effects: &Effects) -> Option<&Type> {
+    let [effect] = effects.instances.as_slice() else {
+        return None;
+    };
+    let [error] = effect.args.as_slice() else {
+        return None;
+    };
+    (effect.name == crate::lean::FAIL_EFFECT && effect.label.is_none() && effects.tail.is_none())
+        .then_some(error)
+}
+
+pub(crate) fn is_generator_next(world: &World, name: &str, params: &[Param]) -> bool {
+    let [receiver] = params else {
+        return false;
+    };
+    receiver.pass == Pass::Inout
+        && name.rsplit_once("::").is_some_and(|(owner, method)| {
+            receiver.ty.name() == owner
+                && method == GENERATOR_NEXT
+                && world.adts.get(owner).is_some_and(|adt| {
+                    adt.variants
+                        .iter()
+                        .flat_map(|variant| &variant.fields)
+                        .any(|field| field.name == GENERATOR_STATE_FIELD)
+                })
+        })
+}
+
+fn is_fail_raise(world: &World, op: &Op) -> bool {
+    matches!(op, Op::Call { callee, .. } if callee == FAIL_RAISE && !world.functions.contains_key(callee))
+}
+
+// An owned child has no observable inout write on its abort edge. The
+// enclosing generator must still publish its own current frame before
+// delegating so an outer handler observes the fused continuation.
+fn owned_fail_poll(
+    f: &FunctionIr,
+    callee: &Function,
+    args: &[Argument],
+    error: &Type,
+    world: &World,
+) -> bool {
+    let [argument] = args else {
+        return false;
+    };
+    argument.pass == Pass::Inout
+        && argument
+            .place
+            .as_ref()
+            .is_some_and(|place| place.root != f.params[0].name && place.path.is_empty())
+        && callee.generics.is_empty()
+        && fail_error(&callee.effects) == Some(error)
+        && is_generator_next(world, &callee.name, &callee.params)
+        && callee.params[0].projections.is_empty()
+}
+
 /// Return structured declarations, leaving rendering to the module boundary.
 pub(crate) fn extract_function_nodes(
     world: &World,
     f: &FunctionIr,
 ) -> Option<Result<Vec<Declaration>, String>> {
+    let failure = generator_failure(world, f);
     if f.values.values().any(nodes::effectful_arrow)
-        || !f.effects.instances.is_empty()
-        || f.effects.tail.is_some()
+        || (failure.is_none() && (!f.effects.instances.is_empty() || f.effects.tail.is_some()))
         || f.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
             i.fallible
                 || world.partial_ops.contains(&(i.span.start, i.span.end))
                 || world.overflow_ops.contains(&(i.span.start, i.span.end))
                 || match &i.op {
-                    Op::Handle { .. } | Op::Try(_) | Op::Index(..) | Op::Seq { .. } => true,
-                    Op::Call { callee, .. } => world.functions.get(callee).is_none_or(|f| {
-                        !f.effects.instances.is_empty() || f.effects.tail.is_some()
+                    Op::Handle { .. } | Op::Try(_) | Op::Index(..) => true,
+                    Op::Closure { .. } => failure.is_some(),
+                    Op::Seq { op, .. } => *op != SeqOp::Replace,
+                    Op::Call {
+                        args, capability, ..
+                    } if failure.is_some() && is_fail_raise(world, &i.op) => {
+                        args.len() != 1 || capability.is_some() || i.ty.name() != "Never"
+                    }
+                    Op::Call {
+                        callee,
+                        args,
+                        capability,
+                        ..
+                    } => world.functions.get(callee).is_none_or(|callee| {
+                        (!callee.effects.instances.is_empty() || callee.effects.tail.is_some())
+                            && !(capability.is_none()
+                                && failure.is_some_and(|error| {
+                                    owned_fail_poll(f, callee, args, error, world)
+                                }))
                     }),
                     _ => false,
                 }
@@ -296,7 +386,7 @@ pub(crate) fn extract_function_nodes(
     {
         return None;
     }
-    extract_closures(world, f).transpose()
+    extract_closures(world, f, failure).transpose()
 }
 
 struct Lifted {
@@ -304,7 +394,11 @@ struct Lifted {
     captures: Vec<String>,
     params: Vec<(Pass, Type)>,
 }
-fn extract_closures(world: &World, f: &FunctionIr) -> Result<Option<Vec<Declaration>>, String> {
+fn extract_closures(
+    world: &World,
+    f: &FunctionIr,
+    failure: Option<&Type>,
+) -> Result<Option<Vec<Declaration>>, String> {
     let mut definitions = vec![];
     let mut closures = BTreeMap::new();
     let reachable = reachable_blocks(f);
@@ -381,14 +475,24 @@ fn extract_closures(world: &World, f: &FunctionIr) -> Result<Option<Vec<Declarat
             );
         }
     }
+    let mut live = liveness(world, f);
+    if failure.is_some() {
+        // Lean uses the incoming frame to inhabit a recursive block's result.
+        // It also gives the failure operation the current frame to publish.
+        let receiver = Local::Slot(f.params[0].name.clone());
+        for block in &mut live {
+            block.insert(receiver.clone());
+        }
+    }
     definitions.extend(
         Emitter {
             world,
             f,
-            live: liveness(world, f),
+            live,
             closures,
             fip_active: crate::fip::active(world),
             rec_structs: nodes::recursive_structs(world),
+            failure,
         }
         .emit(&reachable)?,
     );
@@ -441,6 +545,7 @@ struct Emitter<'a> {
     closures: BTreeMap<ValueId, Lifted>,
     fip_active: bool,
     rec_structs: BTreeSet<String>,
+    failure: Option<&'a Type>,
 }
 impl Emitter<'_> {
     fn ty(&self, t: &Type) -> Result<Term, String> {
@@ -450,7 +555,7 @@ impl Emitter<'_> {
         nodes::source_name(&format!("$block_{}_{}", self.f.name, b))
     }
     fn type_params(&self) -> Result<Vec<Binder>, String> {
-        self.world.functions[&self.f.name]
+        let mut binders = self.world.functions[&self.f.name]
             .generics
             .iter()
             .filter(|g| !g.row)
@@ -461,10 +566,35 @@ impl Emitter<'_> {
                     kind: BinderKind::Implicit,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, String>>()?;
+        if let Some(error) = self.failure {
+            let sort = || Term::Sort(syntax::Sort::Type(0));
+            let monad = nodes::source_ref("m")?;
+            binders.extend([
+                Binder {
+                    name: Some(nodes::ident("m")?),
+                    ty: Box::new(Term::Arrow(Box::new(sort()), Box::new(sort()))),
+                    kind: BinderKind::Implicit,
+                },
+                Binder {
+                    name: None,
+                    ty: Box::new(Term::app(nodes::global(&["Monad"]), [monad.clone()])),
+                    kind: BinderKind::Instance,
+                },
+                Binder {
+                    name: Some(nodes::ident("$cap0")?),
+                    ty: Box::new(Term::app(
+                        nodes::source_ref(FAIL_CLASS)?,
+                        [self.ty(error)?, monad],
+                    )),
+                    kind: BinderKind::Instance,
+                },
+            ]);
+        }
+        Ok(binders)
     }
     fn generic_args(&self) -> Result<Vec<syntax::Argument>, String> {
-        self.world.functions[&self.f.name]
+        let mut args = self.world.functions[&self.f.name]
             .generics
             .iter()
             .filter(|g| !g.row)
@@ -474,7 +604,14 @@ impl Emitter<'_> {
                     value: nodes::source_ref(&g.name)?,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, String>>()?;
+        if self.failure.is_some() {
+            args.push(syntax::Argument::Named {
+                name: nodes::ident("m")?,
+                value: nodes::source_ref("m")?,
+            });
+        }
+        Ok(args)
     }
     fn result_type(&self) -> Result<Term, String> {
         let mut types = vec![self.ty(&self.f.result)?];
@@ -486,12 +623,43 @@ impl Emitter<'_> {
                 .map(|p| self.ty(&p.ty))
                 .collect::<Result<Vec<_>, _>>()?,
         );
-        Ok(if types.len() == 1 {
+        let result = if types.len() == 1 {
             types.remove(0)
         } else {
             Term::ProductType(types)
+        };
+        Ok(if self.failure.is_some() {
+            Term::app(nodes::source_ref("m")?, [result])
+        } else {
+            result
         })
     }
+
+    fn sync_binder(&self, optional: bool) -> Result<Binder, String> {
+        let unit = nodes::global(&["Unit"]);
+        let arrow = Term::Arrow(
+            Box::new(self.ty(&self.f.params[0].ty)?),
+            Box::new(Term::app(nodes::source_ref("m")?, [unit])),
+        );
+        let ty = if optional {
+            let default = Term::Lambda {
+                binders: vec![Binder {
+                    name: Some(nodes::ident("$ignored")?),
+                    ty: Box::new(Term::Infer),
+                    kind: BinderKind::Explicit,
+                }],
+                body: Box::new(Term::app(
+                    nodes::global(&["Pure", "pure"]),
+                    [Term::Tuple(vec![])],
+                )),
+            };
+            Term::app(nodes::global(&["optParam"]), [arrow, default])
+        } else {
+            arrow
+        };
+        Ok(Binder::explicit(nodes::ident(crate::lean::SYNC)?, ty))
+    }
+
     fn call_block(
         &self,
         b: usize,
@@ -508,8 +676,55 @@ impl Emitter<'_> {
             };
             args.push(syntax::Argument::Positional(term));
         }
+        if self.failure.is_some() {
+            args.push(syntax::Argument::Positional(nodes::source_ref(
+                crate::lean::SYNC,
+            )?));
+        }
         Ok(apply(Term::Ref(self.block_name(b)?), args))
     }
+
+    fn jump_block(
+        &self,
+        b: usize,
+        replacements: &BTreeMap<ValueId, ValueId>,
+    ) -> Result<Term, String> {
+        let call = self.call_block(b, replacements)?;
+        Ok(if self.failure.is_some() {
+            call
+        } else {
+            Term::app(nodes::global(&["Pure", "pure"]), [call])
+        })
+    }
+
+    fn sync_frame(&self, out: &mut Vec<DoStatement>) -> Result<(), String> {
+        out.push(DoStatement::Bind {
+            pattern: syntax::Pattern::Wildcard,
+            action: Term::app(
+                nodes::source_ref(crate::lean::SYNC)?,
+                [nodes::source_ref(&self.f.params[0].name)?],
+            ),
+        });
+        Ok(())
+    }
+
+    fn raise(
+        &self,
+        argument: ValueId,
+        dest: ValueId,
+        out: &mut Vec<DoStatement>,
+    ) -> Result<Term, String> {
+        self.sync_frame(out)?;
+        out.push(DoStatement::Bind {
+            pattern: syntax::Pattern::Bind(nodes::ident(&Local::Value(dest).raw_name())?),
+            action: Term::app(
+                Term::Ref(named_path(&[FAIL_CLASS, "raise"], false)?),
+                [value(argument)?],
+            ),
+        });
+        Ok(Term::app(nodes::global(&["Empty", "elim"]), [value(dest)?]))
+    }
+
     fn emit(&self, reachable: &[bool]) -> Result<Vec<Declaration>, String> {
         let mut out = vec![];
         let arms = arm_bindings(self.f);
@@ -524,9 +739,13 @@ impl Emitter<'_> {
                     self.ty(local.ty(self.f))?,
                 ));
             }
+            if self.failure.is_some() {
+                binders.push(self.sync_binder(false)?);
+            }
             let mut statements = vec![];
             let exit = local_exit(self.f, block);
             let instruction_count = block.instructions.len() - usize::from(exit.is_some());
+            let mut abort = None;
             for (index, i) in block.instructions[..instruction_count].iter().enumerate() {
                 if index == 0 && arms.contains_key(&b) {
                     statements.push(let_value(
@@ -534,12 +753,21 @@ impl Emitter<'_> {
                         Some(nodes::global(&["Unit"])),
                         Term::Tuple(vec![]),
                     ));
+                } else if self.failure.is_some() && is_fail_raise(self.world, &i.op) {
+                    let Op::Call { args, .. } = &i.op else {
+                        unreachable!()
+                    };
+                    abort = Some(self.raise(args[0].value, i.dest, &mut statements)?);
+                    // Fail.raise returns Empty. Its IR continuation carries
+                    // placeholders that no source handler can reach.
+                    break;
                 } else {
                     self.instruction(i, &mut statements)?;
                 }
             }
-            let result = match exit.as_ref().unwrap_or(&block.terminator) {
-                Terminator::Return(v) => {
+            let result = match (abort, exit.as_ref().unwrap_or(&block.terminator)) {
+                (Some(abort), _) => abort,
+                (_, Terminator::Return(v)) => {
                     let mut values = vec![value(*v)?];
                     values.extend(
                         self.f
@@ -551,59 +779,77 @@ impl Emitter<'_> {
                     );
                     Term::app(nodes::global(&["Pure", "pure"]), [tuple(values)])
                 }
-                Terminator::Jump { block, args } => {
+                (_, Terminator::Jump { block, args }) => {
                     let replacements = self.f.blocks[*block]
                         .params
                         .iter()
                         .copied()
                         .zip(args.iter().copied())
                         .collect();
-                    Term::app(
-                        nodes::global(&["Pure", "pure"]),
-                        [self.call_block(*block, &replacements)?],
-                    )
+                    self.jump_block(*block, &replacements)?
                 }
-                Terminator::Branch { condition, yes, no } => Term::If {
+                (_, Terminator::Branch { condition, yes, no }) => Term::If {
                     condition: Box::new(value(*condition)?),
-                    yes: Box::new(Term::app(
-                        nodes::global(&["Pure", "pure"]),
-                        [self.call_block(*yes, &BTreeMap::new())?],
-                    )),
-                    no: Box::new(Term::app(
-                        nodes::global(&["Pure", "pure"]),
-                        [self.call_block(*no, &BTreeMap::new())?],
-                    )),
+                    yes: Box::new(self.jump_block(*yes, &BTreeMap::new())?),
+                    no: Box::new(self.jump_block(*no, &BTreeMap::new())?),
                 },
-                Terminator::Match {
-                    value: v,
-                    arms: matches,
-                } => Term::Match {
-                    scrutinee: Box::new(value(*v)?),
-                    arms: matches
+                (
+                    _,
+                    Terminator::Match {
+                        value: v,
+                        arms: matches,
+                    },
+                ) => {
+                    let mut match_arms = matches
                         .iter()
                         .map(|(pattern, target)| {
                             Ok(syntax::MatchArm {
                                 pattern: self
                                     .pattern(arms.get(target).copied().unwrap_or(pattern))?,
-                                body: Term::app(
-                                    nodes::global(&["Pure", "pure"]),
-                                    [self.call_block(*target, &BTreeMap::new())?],
-                                ),
+                                body: self.jump_block(*target, &BTreeMap::new())?,
                             })
                         })
-                        .collect::<Result<Vec<_>, String>>()?,
-                },
-                Terminator::Unreachable => {
+                        .collect::<Result<Vec<_>, String>>()?;
+                    // The private exhaustion witness checks the idle variant.
+                    // Checked generator calls only use it in the idle state,
+                    // but Lean still needs a failure arm for raw frame values.
+                    if matches.len() == 1
+                        && self.f.result == Type::unit()
+                        && self
+                            .f
+                            .name
+                            .rsplit_once("::")
+                            .is_some_and(|(_, method)| method == GENERATOR_EXHAUST_METHOD)
+                    {
+                        match_arms.push(syntax::MatchArm {
+                            pattern: syntax::Pattern::Wildcard,
+                            body: Term::app(
+                                nodes::global(&["Pure", "pure"]),
+                                [Term::app(
+                                    nodes::global(&["panic"]),
+                                    [Term::String("generator continuation is not idle".into())],
+                                )],
+                            ),
+                        });
+                    }
+                    Term::Match {
+                        scrutinee: Box::new(value(*v)?),
+                        arms: match_arms,
+                    }
+                }
+                (_, Terminator::Unreachable) => {
                     return Err("unreachable control flow has no pure Lean value".into());
                 }
             };
-            let body = Term::app(
-                nodes::global(&["Id", "run"]),
-                [Term::Do {
-                    statements,
-                    result: Box::new(result),
-                }],
-            );
+            let body = Term::Do {
+                statements,
+                result: Box::new(result),
+            };
+            let body = if self.failure.is_some() {
+                body
+            } else {
+                Term::app(nodes::global(&["Id", "run"]), [body])
+            };
             out.push(Declaration::Definition(Definition {
                 name: self.block_name(b)?,
                 binders,
@@ -615,6 +861,9 @@ impl Emitter<'_> {
         let mut binders = self.type_params()?;
         for p in &self.f.params {
             binders.push(Binder::explicit(nodes::ident(&p.name)?, self.ty(&p.ty)?));
+        }
+        if self.failure.is_some() {
+            binders.push(self.sync_binder(true)?);
         }
         out.push(Declaration::Definition(Definition {
             name: nodes::source_name(&self.f.name)?,
@@ -933,6 +1182,7 @@ impl Emitter<'_> {
                     return Err(refusal);
                 }
                 let function = &self.world.functions[callee];
+                let delegate = self.failure.is_some() && !function.effects.instances.is_empty();
                 let vars = self.world.calls.get(&(i.span.start, i.span.end));
                 let mut arguments = function
                     .generics
@@ -947,6 +1197,13 @@ impl Emitter<'_> {
                         })
                     })
                     .collect::<Result<Vec<_>, String>>()?;
+                if delegate {
+                    self.sync_frame(out)?;
+                    arguments.push(syntax::Argument::Named {
+                        name: nodes::ident("m")?,
+                        value: nodes::source_ref("m")?,
+                    });
+                }
                 arguments.extend(
                     args.iter()
                         .map(|arg| value(arg.value).map(syntax::Argument::Positional))
@@ -969,7 +1226,15 @@ impl Emitter<'_> {
                             .map(|name| nodes::ident(name).map(syntax::Pattern::Bind))
                             .collect::<Result<Vec<_>, _>>()?,
                     );
-                    out.push(let_value(tuple_pattern(ps), None, call));
+                    let pattern = tuple_pattern(ps);
+                    if delegate {
+                        out.push(DoStatement::Bind {
+                            pattern,
+                            action: call,
+                        });
+                    } else {
+                        out.push(let_value(pattern, None, call));
+                    }
                     for ((param, arg), state) in states.iter().zip(names) {
                         let place = arg
                             .place
@@ -1033,6 +1298,28 @@ impl Emitter<'_> {
                     return Err("Box op expects 1 argument".into());
                 };
                 value(arg.value)?
+            }
+            Op::Seq {
+                op: SeqOp::Replace,
+                args,
+            } => {
+                let [target, replacement] = args.as_slice() else {
+                    return Err("replace needs two operands".into());
+                };
+                let place = target.place.as_ref().ok_or("replace requires a place")?;
+                // Both operands are SSA values evaluated before the write.
+                out.push(let_value(
+                    syntax::Pattern::Bind(nodes::ident(&place.root)?),
+                    None,
+                    nodes::update_place_typed(
+                        self.world,
+                        place,
+                        value(replacement.value)?,
+                        self.f.locals.get(&place.root),
+                        &self.rec_structs,
+                    )?,
+                ));
+                value(target.value)?
             }
             Op::Exit { .. } => return Err(crate::loops::LEAN_REFUSAL.into()),
             _ => return Err("unsupported operation in Lean CFG extraction".into()),
