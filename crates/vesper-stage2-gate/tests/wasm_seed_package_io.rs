@@ -2510,6 +2510,117 @@ pub fn main() -> u64 { drive[Packet, Cursor](sink Cursor {}) }
 }
 
 #[test]
+fn stage2_specializes_owned_adapters_with_one_pact_bound() {
+    const TAKE: &str = r#"
+use @vesper-std/stream::{Stream, Take, RepeatN, repeat_n, take};
+fn sum[S: mod affine + Stream[u64]](sink source: S) -> u64 {
+    let mut total: u64 = 0;
+    for value in source { total = wrapping_add(total, value); }
+    total
+}
+pub fn main() -> u64 {
+    let direct = take[u64, RepeatN[u64]](sink repeat_n[u64](10, 4), 2);
+    let mut total: u64 = 0;
+    for item in direct { total = wrapping_add(total, item); }
+    let through_bound = take[u64, RepeatN[u64]](sink repeat_n[u64](11, 4), 2);
+    wrapping_add(total, sum[Take[u64, RepeatN[u64]]](sink through_bound))
+}
+"#;
+    const CHUNKS: &str = r#"
+use @vesper-std/stream::{RepeatN, repeat_n, chunks};
+pub fn main() -> u64 {
+    let source = chunks[u64, RepeatN[u64]](sink repeat_n[u64](14, 3), 2);
+    let mut total: u64 = 0;
+    for batch in source {
+        for value in batch { total = wrapping_add(total, value); }
+    }
+    total
+}
+"#;
+    const ADAPTER: &str = r#"
+affine struct Adapter[S: mod affine] { source: S }
+affine struct Cursor {}
+impl [S: mod affine + Stream[u64]] Stream[u64] for Adapter[S] {
+    fn next(inout self) -> Option[u64] {
+        match self.source.next() {
+            Option::Some(_) => Option::Some(42),
+            Option::None => Option::None,
+        }
+    }
+}
+"#;
+    const WRONG_ITEM: &str = r#"
+impl Cursor { fn next(inout self) -> Option[u64] { Option::None } }
+impl Stream[i64] for Cursor { fn next(inout self) -> Option[i64] { Option::None } }
+pub fn main() -> u64 {
+    let source: Adapter[Cursor] = Adapter { source: Cursor {} };
+    for item in source { return item; }
+    0
+}
+"#;
+    const WRONG_EFFECT: &str = r#"
+impl Stream[u64] for Cursor {
+    fn next(inout self) -> Option[u64] eff [Emit[u64]] {
+        Emit::emit(42);
+        Option::None
+    }
+}
+pub fn main() -> u64 {
+    handle Emit[u64] state sum = 0u64 in {
+        let source: Adapter[Cursor] = Adapter { source: Cursor {} };
+        for _ in source { break; }
+    } with {
+        return (_, sum) => sum,
+        emit(item, sum, resume) => resume((), wrapping_add(sum, item)),
+    }
+}
+"#;
+    const RECURSIVE: &str = r#"
+use @vesper-std/stream::{Take, RepeatN, repeat_n, take};
+pub fn main() -> u64 {
+    let inner = take[u64, RepeatN[u64]](sink repeat_n[u64](21, 4), 3);
+    let outer = take[u64, Take[u64, RepeatN[u64]]](sink inner, 2);
+    let mut total: u64 = 0;
+    for value in outer { total = wrapping_add(total, value); }
+    total
+}
+"#;
+    with_large_stack(|| {
+        for (stem, source) in [
+            ("generator-pact-bounded-take", TAKE),
+            ("generator-pact-bounded-chunks", CHUNKS),
+        ] {
+            let component = build_std(stem, &["stream"], source);
+            assert_eq!(
+                run(&component, &Ctx::default()).expect("drive the adapter's verified Pact"),
+                PROBE_OK
+            );
+        }
+        for (stem, libs, source) in [
+            (
+                "generator-pact-adapter-wrong-item",
+                &[][..],
+                format!("{ADAPTER}{WRONG_ITEM}"),
+            ),
+            (
+                "generator-pact-adapter-wrong-effect",
+                &[][..],
+                format!("{ADAPTER}{WRONG_EFFECT}"),
+            ),
+            (
+                "generator-pact-adapter-recursive-bound",
+                &["stream"][..],
+                RECURSIVE.to_owned(),
+            ),
+        ] {
+            let error = build(stem, &manifest(stem, libs, &[]), &source)
+                .expect_err("reject an unsupported adapter Pact dependency");
+            assert!(error.contains("E0200"), "{error}");
+        }
+    });
+}
+
+#[test]
 fn stage2_consumes_linear_streams_only_on_exhaustion() {
     const CURSOR: &str = "linear gen fn item(value: u64) -> u64 { yield value; }\n";
     const EXHAUSTED: &str = r#"
