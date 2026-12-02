@@ -1,6 +1,6 @@
 -- A model of generator resumption and owned slot extraction (manuscript §8.6).
--- Theorems apply to this abstract driver. A correspondence proof for the
--- compiler's generated code and its ownership analysis is separate.
+-- The abstract drivers model ownership transitions. PollCfg validates a
+-- phase projection of a lowered affine polling graph.
 namespace Vesper.Generator
 
 structure Frame (Slots : Type) where
@@ -132,5 +132,256 @@ theorem delegated_exhaustion_runs_successor (edge : Nat → Slots → Edge Slots
     (he : edge pc slots = delegate poll pc after slots) :
     runGraph edge (fuel + 1) pc slots = runGraph edge fuel after updated := by
   simp [runGraph, he, delegate, hp]
+
+-- A linear continuation owns the payload of exactly one active state.
+-- An idle state cannot contain the owners of a suspended computation.
+inductive Continuation (Slots : Type) where
+  | idle
+  | active (pc : Nat) (slots : Slots)
+
+def Continuation.observe : Continuation Slots → Option (Nat × Slots)
+  | .idle => none
+  | .active pc slots => some (pc, slots)
+
+-- This is the generated exchange with the idle constructor. The driver
+-- consumes the old continuation as it evaluates the selected step.
+def takeContinuation (state : Continuation Slots) : Continuation Slots × Continuation Slots :=
+  (state, .idle)
+
+theorem takeContinuation_clears_frame (state : Continuation Slots) :
+    (takeContinuation state).1 = state ∧ (takeContinuation state).2 = .idle :=
+  ⟨rfl, rfl⟩
+
+theorem takeContinuation_twice_cannot_recover_owner (state : Continuation Slots) :
+    (takeContinuation (takeContinuation state).2).1.observe = none := rfl
+
+def finishStep : Step Slots Item Error → Except Error (Option Item) × Continuation Slots
+  | .yielded item resume slots => (.ok (some item), .active resume slots)
+  | .finished => (.ok none, .idle)
+  | .aborted error => (.error error, .idle)
+
+def nextContinuation (step : Nat → Slots → Step Slots Item Error) (state : Continuation Slots) :
+    Except Error (Option Item) × Continuation Slots :=
+  match (takeContinuation state).1 with
+  | .idle => (.ok none, .idle)
+  | .active pc slots => finishStep (step pc slots)
+
+-- The affine model may retain bytes after completion; both models expose the
+-- same active states and results, regardless of the contents of inactive bytes.
+theorem continuation_refines_next (step : Nat → Slots → Step Slots Item Error)
+    (frame : Frame Slots) (state : Continuation Slots)
+    (h : state.observe = frame.resume.map (fun pc => (pc, frame.slots))) :
+    let observed := next step frame
+    let linear := nextContinuation step state
+    linear.1 = observed.1 ∧
+      linear.2.observe = observed.2.resume.map (fun pc => (pc, observed.2.slots)) := by
+  cases state with
+  | idle =>
+    cases hr : frame.resume with
+    | none => simp [next, nextContinuation, takeContinuation, Continuation.observe, hr]
+    | some pc => simp [Continuation.observe, hr] at h
+  | active pc slots =>
+    cases hr : frame.resume with
+    | none => simp [Continuation.observe, hr] at h
+    | some saved =>
+      simp [Continuation.observe, hr] at h
+      obtain ⟨rfl, rfl⟩ := h
+      cases hs : step pc frame.slots <;>
+        simp [next, nextContinuation, takeContinuation, finishStep, Continuation.observe, hr, hs]
+
+def Continuation.owners (owned : Slots → List Resource) : Continuation Slots → List Resource
+  | .idle => []
+  | .active _ slots => owned slots
+
+def itemOwners (owned : Item → List Resource) : Except Error (Option Item) → List Resource
+  | .ok (some item) => owned item
+  | _ => []
+
+-- A step's certificate accounts for every input or freshly allocated owner
+-- as retired, yielded, or carried by its next active continuation.
+def Accounts (owned : Slots → List Resource) (yielded : Item → List Resource)
+    (prior : Slots) (allocated retired : List Resource) (step : Step Slots Item Error) : Prop :=
+  (owned prior ++ allocated).Perm
+    (retired ++ itemOwners yielded (finishStep step).1 ++ (finishStep step).2.owners owned)
+
+theorem validated_step_conserves_owners
+    (owned : Slots → List Resource) (yielded : Item → List Resource)
+    (step : Nat → Slots → Step Slots Item Error) (pc : Nat) (slots : Slots)
+    (allocated retired : List Resource)
+    (checked : Accounts owned yielded slots allocated retired (step pc slots)) :
+    let polled := nextContinuation step (.active pc slots)
+    (owned slots ++ allocated).Perm (retired ++ itemOwners yielded polled.1 ++ polled.2.owners owned) :=
+  checked
+
+theorem validated_step_does_not_duplicate
+    (owned : Slots → List Resource) (yielded : Item → List Resource)
+    (slots : Slots) (allocated retired : List Resource) (step : Step Slots Item Error)
+    (checked : Accounts owned yielded slots allocated retired step)
+    (unique : (owned slots ++ allocated).Nodup) :
+    (retired ++ itemOwners yielded (finishStep step).1 ++ (finishStep step).2.owners owned).Nodup :=
+  checked.nodup_iff.mp unique
+
+-- Abort publishes no item and leaves no live continuation. A certificate
+-- therefore has to account for every owner as already retired on this edge.
+theorem validated_abort_retires_every_owner
+    (owned : Slots → List Resource) (yielded : Item → List Resource)
+    (slots : Slots) (allocated retired : List Resource) (error : Error)
+    (checked : Accounts owned yielded slots allocated retired (.aborted error)) :
+    (owned slots ++ allocated).Perm retired := by
+  simpa [Accounts, finishStep, itemOwners, Continuation.owners] using checked
+
+-- Finite validation of the frame phase in a lowered affine polling CFG.
+-- A projection of checked IR marks operations that can evaluate the step or
+-- touch a slot as work. Transfer models the order of those operations, even
+-- when a block or its successors can repeat.
+namespace PollCfg
+
+inductive Phase where
+  | entry
+  | fused
+  | published
+  deriving DecidableEq
+
+inductive Action where
+  | readResume
+  | fuse
+  | work
+  | publish
+  | administrative
+
+def transfer : Phase → Action → Option Phase
+  | .entry, .readResume => some .entry
+  | .entry, .fuse => some .fused
+  | .fused, .work => some .fused
+  | .fused, .publish => some .published
+  | phase, .administrative => some phase
+  | _, _ => none
+
+def actions (phase : Phase) : List Action → Option Phase
+  | [] => some phase
+  | action :: rest => (transfer phase action).bind (fun next => actions next rest)
+
+theorem work_after_fused_prefix (before outgoing : Phase)
+    (preceding remaining : List Action)
+    (h : actions before (preceding ++ .work :: remaining) = some outgoing) :
+    actions before preceding = some .fused := by
+  induction preceding generalizing before with
+  | nil => cases before <;> simp [actions, transfer] at *
+  | cons action rest ih =>
+    cases took : transfer before action with
+    | none => simp [actions, took] at h
+    | some next =>
+      have walked := ih next (by simpa [actions, took] using h)
+      simpa [actions, took] using walked
+
+inductive Exit where
+  | branch (targets : List Nat)
+  | yielded
+  | finished
+
+structure Block where
+  phase : Phase
+  code : List Action
+  exit : Exit
+
+abbrev Cfg := List (Option Block)
+
+def lookup (cfg : Cfg) (pc : Nat) : Option Block :=
+  cfg[pc]?.join
+
+def phaseAt (cfg : Cfg) (pc : Nat) : Option Phase :=
+  (lookup cfg pc).map Block.phase
+
+def acceptsExit (cfg : Cfg) (outgoing : Phase) : Exit → Bool
+  | .branch targets => targets.all (fun target => decide (phaseAt cfg target = some outgoing))
+  | .yielded => decide (outgoing = .published)
+  | .finished => decide (outgoing = .fused)
+
+def acceptsBlock (cfg : Cfg) (block : Block) : Bool :=
+  match actions block.phase block.code with
+  | some outgoing => acceptsExit cfg outgoing block.exit
+  | none => false
+
+def accepts (cfg : Cfg) : Bool :=
+  decide (phaseAt cfg 0 = some .entry) &&
+    cfg.all (fun row => match row with
+      | some block => acceptsBlock cfg block
+      | none => true)
+
+private theorem accepts_lookup (cfg : Cfg) (checked : accepts cfg = true)
+    (pc : Nat) (block : Block) (atPc : lookup cfg pc = some block) :
+    acceptsBlock cfg block = true := by
+  have rows := (Bool.and_eq_true_iff.mp checked).2
+  cases hit : cfg[pc]? with
+  | none => simp [lookup, hit] at atPc
+  | some row =>
+    have member := List.mem_of_getElem? hit
+    have good := List.all_eq_true.mp rows row member
+    simp [lookup, hit] at atPc
+    simpa [atPc] using good
+
+-- The path relation does not evaluate branch conditions. Validating all
+-- listed targets is sufficient for paths with arbitrarily many back edges.
+inductive Reaches (cfg : Cfg) : Nat → Phase → Prop where
+  | entry : Reaches cfg 0 .entry
+  | branch {pc phase block outgoing targets target} :
+      Reaches cfg pc phase →
+      lookup cfg pc = some block →
+      actions phase block.code = some outgoing →
+      block.exit = .branch targets →
+      target ∈ targets →
+      Reaches cfg target outgoing
+
+theorem accepted_reachable_phase (cfg : Cfg) (checked : accepts cfg = true)
+    (pc : Nat) (phase : Phase) (reached : Reaches cfg pc phase) :
+    phaseAt cfg pc = some phase := by
+  induction reached with
+  | entry => exact of_decide_eq_true (Bool.and_eq_true_iff.mp checked).1
+  | @branch source before block after targets target _ hit walked exits member ih =>
+    have phaseEq : block.phase = before := by simpa [phaseAt, hit] using ih
+    have valid := accepts_lookup cfg checked source block hit
+    have successors : targets.all (fun j => decide (phaseAt cfg j = some after)) = true := by
+      simpa [acceptsBlock, phaseEq, walked, exits, acceptsExit] using valid
+    exact of_decide_eq_true (List.all_eq_true.mp successors target member)
+
+theorem accepted_reachable_exit (cfg : Cfg) (checked : accepts cfg = true)
+    (pc : Nat) (phase : Phase) (reached : Reaches cfg pc phase)
+    (block : Block) (hit : lookup cfg pc = some block) :
+    ∃ outgoing, actions phase block.code = some outgoing ∧
+      acceptsExit cfg outgoing block.exit = true := by
+  have phaseEq : block.phase = phase := by
+    simpa [phaseAt, hit] using accepted_reachable_phase cfg checked pc phase reached
+  have valid := accepts_lookup cfg checked pc block hit
+  cases h : actions phase block.code with
+  | none => simp [acceptsBlock, phaseEq, h] at valid
+  | some outgoing => exact ⟨outgoing, rfl, by simpa [acceptsBlock, phaseEq, h] using valid⟩
+
+theorem accepted_work_is_fused (cfg : Cfg) (checked : accepts cfg = true)
+    (pc : Nat) (phase : Phase) (reached : Reaches cfg pc phase)
+    (block : Block) (hit : lookup cfg pc = some block) (preceding remaining : List Action)
+    (code : block.code = preceding ++ .work :: remaining) :
+    actions phase preceding = some .fused := by
+  obtain ⟨outgoing, walked, _⟩ := accepted_reachable_exit cfg checked pc phase reached block hit
+  exact work_after_fused_prefix phase outgoing preceding remaining (by simpa [code] using walked)
+
+theorem accepted_yield_publishes (cfg : Cfg) (checked : accepts cfg = true)
+    (pc : Nat) (phase : Phase) (reached : Reaches cfg pc phase)
+    (block : Block) (hit : lookup cfg pc = some block) (exit : block.exit = .yielded) :
+    actions phase block.code = some .published := by
+  obtain ⟨outgoing, walked, allowed⟩ :=
+    accepted_reachable_exit cfg checked pc phase reached block hit
+  have eq : outgoing = .published := by simpa [exit, acceptsExit] using allowed
+  simpa [eq] using walked
+
+theorem accepted_completion_is_fused (cfg : Cfg) (checked : accepts cfg = true)
+    (pc : Nat) (phase : Phase) (reached : Reaches cfg pc phase)
+    (block : Block) (hit : lookup cfg pc = some block) (exit : block.exit = .finished) :
+    actions phase block.code = some .fused := by
+  obtain ⟨outgoing, walked, allowed⟩ :=
+    accepted_reachable_exit cfg checked pc phase reached block hit
+  have eq : outgoing = .fused := by simpa [exit, acceptsExit] using allowed
+  simpa [eq] using walked
+
+end PollCfg
 
 end Vesper.Generator
