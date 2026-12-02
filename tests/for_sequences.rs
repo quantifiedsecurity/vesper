@@ -179,6 +179,10 @@ gen fn items() -> u64 {
     if doubled == 6.0f32 { yield 9; }
     let quotient = { yield 4; 20.0f64 } / { yield 1; 0.0f64 };
     if quotient == (1.0f64 / 0.0f64) { yield 11; }
+    let greater: bool = state > { yield 0; -3.25 };
+    if !greater { yield 100; }
+    let rounded_literal: bool = { yield 0; 16777217.0 } == rounded;
+    if !rounded_literal { yield 100; }
 }
 fn main() -> u64 {
     let mut total: u64 = 0;

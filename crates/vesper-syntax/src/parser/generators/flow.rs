@@ -1320,13 +1320,32 @@ impl<'a> Bindings<'a> {
         names: &Names,
     ) -> Vec<Statement> {
         let right_suspends = contains_yield(right);
+        self.rename(left, names);
+        if right_suspends {
+            self.rename(right, names);
+        } else {
+            walk_names(right, &mut rename_reference, &mut |_| true, names);
+        }
+        // Comparisons return bool. A typed operand supplies the numeric width
+        // for a contextual literal in the other operand's suspended block.
+        let comparison_type = if matches!(operator, NumericOperator::Comparison) {
+            [&*left, &*right]
+                .into_iter()
+                .find_map(|value| operator.fixed_operand_type(value, self.simple_type(value)))
+        } else {
+            None
+        };
         let mut captures = Vec::new();
         for (operand, save) in [(left, true), (right, right_suspends)] {
             if !save || matches!(operand.kind, ExprKind::Literal(_)) {
-                walk_names(operand, &mut rename_reference, &mut |_| true, names);
                 continue;
             }
-            let Some(ty) = self.rename_numeric_operand(operator, operand, names) else {
+            let ty = if needs_numeric_literal_context(operand) {
+                comparison_type.clone()
+            } else {
+                operator.fixed_operand_type(operand, self.simple_type(operand))
+            };
+            let Some(ty) = ty else {
                 return vec![];
             };
             captures.push((operand, ty));
@@ -1882,6 +1901,7 @@ fn take_literal_tail(
 fn needs_numeric_literal_context(value: &Expr) -> bool {
     match &value.kind {
         ExprKind::Literal(Literal::Int(_) | Literal::Float(_)) => true,
+        ExprKind::Unary(op, operand) if op == "-" => needs_numeric_literal_context(operand),
         ExprKind::Block { tail, .. } => tail.as_deref().is_some_and(needs_numeric_literal_context),
         ExprKind::If {
             then, otherwise, ..
