@@ -53,6 +53,17 @@ const TALLY_FRAME: &str = "_generator_frame_tally";
 const START_CAPTURE: &str = "start";
 const SAVED_FIELD: &str = "$generator_slot_0";
 const WRAPPING_ADD: &str = "wrapping_add";
+const SIGNED_LESS: &str = "<";
+const COUNTDOWN: &str = r#"
+gen fn countdown(start: i64) -> i64 {
+    let mut current = start;
+    while 0 < current {
+        yield current;
+        current = wrapping_add(current, -1);
+    }
+}
+"#;
+const COUNTDOWN_FRAME: &str = "_generator_frame_countdown";
 
 #[derive(PartialEq, Eq)]
 enum Exit {
@@ -483,6 +494,10 @@ fn project_poll_op(
             assert_eq!(instruction.ty, Type::named("i64"));
             format!(".wrappingAdd {left} {right}")
         }
+        Op::Binary(op, left, right) if op == SIGNED_LESS => {
+            assert_eq!(instruction.ty, Type::named("bool"));
+            format!(".signedLess {left} {right}")
+        }
         Op::Tuple(fields) => {
             let [payload] = fields.as_slice() else {
                 panic!("saved-state check must have a single slot");
@@ -554,6 +569,10 @@ fn project_poll_trace(function: &FunctionIr, frame_name: &str) -> String {
                 .instructions
                 .iter()
                 .map(|inst| {
+                    if let Op::Binary(_, left, right) = &inst.op {
+                        assert_eq!(function.values[left], Type::named("i64"));
+                        assert_eq!(function.values[right], Type::named("i64"));
+                    }
                     let op = project_poll_op(inst, &receiver.name, &state_place, &local);
                     format!("({}, {op})", inst.dest)
                 })
@@ -699,6 +718,70 @@ private def wrongStride : Graph := {wrong_stride}
 private def tallyEntry : Int := {initial}
 {}"#,
         include_str!("fixtures/lean_extract/cyclic_generator_scalar_trace.lean")
+    )
+    .unwrap();
+    check_lean(&source);
+}
+
+#[test]
+fn lean_proves_compiled_countdown_terminates_and_fuses() {
+    let program = lower(COUNTDOWN);
+    let initial = initial_resume(
+        &program.functions["countdown"],
+        COUNTDOWN_FRAME,
+        &[START_CAPTURE],
+        true,
+    );
+    let next = &program.functions[&format!("{COUNTDOWN_FRAME}::next")];
+    let emitted = project_poll_trace(next, COUNTDOWN_FRAME);
+    let state_place = format!("{}.{GENERATOR_STATE_FIELD}", next.params[0].name);
+    let published: Vec<_> = next
+        .blocks
+        .iter()
+        .flat_map(|block| {
+            block.instructions.iter().filter_map(|inst| match &inst.op {
+                Op::Write { place, value, .. } if place == &state_place => {
+                    match defines(block, *value) {
+                        Op::Constant(Literal::Int(label)) if *label >= 0 => Some(*label),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+        })
+        .collect();
+    let [resume] = published.as_slice() else {
+        panic!("countdown emits a single suspension label");
+    };
+
+    let mut reversed = next.clone();
+    let mut changed = 0;
+    for inst in reversed
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.instructions)
+    {
+        if let Op::Binary(op, left, right) = &mut inst.op
+            && op == SIGNED_LESS
+        {
+            std::mem::swap(left, right);
+            changed += 1;
+        }
+    }
+    assert_eq!(changed, 1);
+    let reversed = project_poll_trace(&reversed, COUNTDOWN_FRAME);
+    let mut source = include_str!("../lean/GeneratorPollTrace.lean").to_owned();
+    writeln!(
+        source,
+        r#"
+open Vesper.Generator.PollTrace
+private def emittedCountdown : Graph := {emitted}
+private def reversedGuard : Graph := {reversed}
+private def countdownEntry : Int := {initial}
+private def countdownResume : Int := {resume}
+private def fusedLabel : Int := {FUSED_PC}
+{}"#,
+        include_str!("fixtures/lean_extract/finite_generator_trace.lean")
     )
     .unwrap();
     check_lean(&source);

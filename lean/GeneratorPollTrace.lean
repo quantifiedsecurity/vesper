@@ -30,6 +30,7 @@ inductive Op where
   | wrapSaved (operand : Nat)
   | restoreSaved (slot operand : Nat)
   | wrappingAdd (left right : Nat)
+  | signedLess (left right : Nat)
 
 inductive Guard where
   | any
@@ -108,6 +109,10 @@ private def evalOp (m : Machine) : Op → Option (Value × Machine)
     let a ← (m.values left).bind scalar
     let b ← (m.values right).bind scalar
     pure (.payload (a + b), m)
+  | .signedLess left right => do
+    let a ← (m.values left).bind scalar
+    let b ← (m.values right).bind scalar
+    pure (.flag (decide (a < b)), m)
 
 private def execute : List (Nat × Op) → Machine → Option Machine
   | [], m => some m
@@ -135,7 +140,7 @@ private def run (graph : Graph) : Nat → Nat → List Value → Machine → Opt
       run graph fuel target passed next
     | .branch operand yes no =>
       let .flag enabled ← next.values operand | none
-      run graph fuel (if enabled then yes else no) [] next
+      if enabled then run graph fuel yes [] next else run graph fuel no [] next
     | .dispatch operand arms =>
       let value ← next.values operand
       let (_, target) ← arms.find? (fun (guard, _) => matchesGuard guard value)
