@@ -63,8 +63,8 @@ use self::vector_types::{ARRAY_SET_ARGS, array_element, check_array_set, check_v
 use self::tables::{int_fits, int_kind};
 use self::traits::{
     BoxCo, GenCall, TraitCall, TraitCallSite, TraitCalls, TraitInfo, boxed_trait, bound_stub,
-    conf_fn, fn_of as find_fn, is_object, select_conf, split_last_colon, stub_of, stub_trait,
-    trait_calls_new, trait_index, trait_info_new
+    conf_fn, fn_of as find_fn, has_pact_bounds, is_object, mentions_generic, select_conf,
+    split_last_colon, stub_of, stub_trait, trait_calls_new, trait_index, trait_info_new
 };
 use self::sugar_policy::{
     CODEGEN_EFFECT_DENIED, POLICY_BAD_METADATA, POLICY_OK, PolicyFailure, PolicyInputs, PolicySpan,
@@ -1929,13 +1929,26 @@ fn check_stream_row(inout tc: Tc, e: Ex, effects: u32) {
     }
 }
 
-fn stream_pact(inout tc: Tc, receiver: u32, in member: Str, start: u64) -> u32 {
+fn stream_pact(inout tc: Tc, in a: Ast, receiver: u32, in member: Str, start: u64) -> u32 {
     let method = tc.names.lookup(in member.as_bytes());
     if method == NONE32 {
         return NONE32;
     }
     let conf = select_conf(in tc.tr, inout tc.types, NONE32, method, receiver, start);
-    conf_fn(in tc.tr, conf, method)
+    let target = conf_fn(in tc.tr, conf, method);
+    if let Option::Some(method) = find_fn(in a, target) {
+        if method.generic_count != 0 {
+            if has_pact_bounds(in tc.tr, target) {
+                return NONE32;
+            }
+            if let Option::Some(caller) = find_fn(in a, tc.cur_fn) {
+                if mentions_generic(in a, in tc.types, in caller, receiver) {
+                    return NONE32;
+                }
+            }
+        }
+    }
+    target
 }
 
 fn record_stream_pact(inout tc: Tc, at: Ex, receiver: u32, target: u32, in member: Str, site: u8) {
@@ -1968,7 +1981,7 @@ fn checked_owned_stream(inout tc: Tc, in a: Ast, at: Ex, source: u32) -> Option[
         }
     }
     // A direct next wins over constructing another cursor.
-    let next = stream_pact(inout tc, source, in STREAM_NEXT, at.s0);
+    let next = stream_pact(inout tc, in a, source, in STREAM_NEXT, at.s0);
     if next != NONE32 {
         let direct = owned_stream_targets(
             in a,
@@ -1999,7 +2012,7 @@ fn checked_owned_stream(inout tc: Tc, in a: Ast, at: Ex, source: u32) -> Option[
     if with_inherent_conversion.is_some() {
         return with_inherent_conversion;
     }
-    let convert = stream_pact(inout tc, source, in INTO_STREAM, at.s0);
+    let convert = stream_pact(inout tc, in a, source, in INTO_STREAM, at.s0);
     if convert == NONE32 {
         return Option::None;
     }
@@ -2047,7 +2060,7 @@ fn converted_stream_pact(
         );
         return inherent_next;
     }
-    let next = stream_pact(inout tc, method.result, in STREAM_NEXT, at.s0);
+    let next = stream_pact(inout tc, in a, method.result, in STREAM_NEXT, at.s0);
     if next == NONE32 {
         return Option::None;
     }

@@ -34,11 +34,12 @@ use @vesper/ast::{
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{
     TyKind, Types, Vars, fits_type_budget, MAX_MONO_DEPTH, MAX_MONO_INSTANCES, MAX_MONO_TYPE_SIZE,
-    substitute, vars_new
+    bind_type_parameters, substitute, vars_new
 };
 use @vesper/check-data::util::{copy_seq, n32, u32_at, u64_at, w};
 use @vesper/check-data::world::{set_by_symbol};
 use @vesper/place-ir-lower::ast::{Ast as IrAst, Ex, FnR};
+use @vesper/place-ir-lower::ops::{stream_receiver_vars};
 use @vesper/wasm-backend::ir::{Pair};
 
 const NONE32: u32 = 4294967295;
@@ -158,6 +159,17 @@ pub fn is_stub(in tr: TraitInfo, sym: u32) -> bool {
     u32_at(in tr.is_stub, w(sym)) != 0
 }
 
+pub fn has_pact_bounds(in tr: TraitInfo, function: u32) -> bool {
+    for i in 0..tr.bounds.len() {
+        if let Option::Some(bound) = tr.bounds.try_get(i) {
+            if bound.owner == function {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn mark_for_instantiation(inout tr: TraitInfo, sym: u32) {
     set_by_symbol(inout tr.specialized, sym, 1);
 }
@@ -247,58 +259,6 @@ pub fn bound_stub(in tr: TraitInfo, owner: u32, param: u32, method: u32) -> u32 
     NONE32
 }
 
-// Whether `ty` is an instance of `pat`, whose names `gens` are variables;
-// binds them in `vars`.
-pub fn ty_bind(
-    inout types: Types,
-    pat: u32,
-    ty: u32,
-    in gens: ChunkSeq[u32],
-    g0: u64,
-    gn: u64,
-    inout vars: Vars
-) -> bool {
-    let pk = types.kind(pat);
-    if pk == TyKind::Named && types.arity(pat) == 0 {
-        let pn = types.name(pat);
-        for i in 0..gn {
-            match gens.try_get(wrapping_add(g0, i)) {
-                Option::Some(g) => {
-                    if g == pn {
-                        let had = vars.get(pn);
-                        if had != NONE32 {
-                            return had == ty;
-                        }
-                        vars.set(pn, ty);
-                        return true;
-                    }
-                },
-                Option::None => {},
-            }
-        }
-    }
-    if pat == ty {
-        return true;
-    }
-    if pk != types.kind(ty) || types.arity(pat) != types.arity(ty) {
-        return false;
-    }
-    if pk == TyKind::Named && types.name(pat) != types.name(ty) {
-        return false;
-    }
-    if pk != TyKind::Named && pk != TyKind::Tuple {
-        return false;
-    }
-    for i in 0..types.arity(pat) {
-        let pa = types.arg(pat, i);
-        let ta = types.arg(ty, i);
-        if !ty_bind(inout types, pa, ta, in gens, g0, gn, inout vars) {
-            return false;
-        }
-    }
-    true
-}
-
 // The generated function of conformance `ci` for `method`, or NONE32.
 pub fn conf_fn(in tr: TraitInfo, ci: u64, method: u32) -> u32 {
     let c = conf_at(in tr, ci);
@@ -332,7 +292,7 @@ fn conf_covers(
         return c.self_ty == recv;
     }
     let mut vars = vars_new();
-    ty_bind(inout types, c.self_ty, recv, in tr.conf_gens, w(c.g0), w(c.gn), inout vars)
+    bind_type_parameters(in types, c.self_ty, recv, in tr.conf_gens, w(c.g0), w(c.gn), inout vars)
 }
 
 // The conformance whose generated function implements `method` for
@@ -1207,7 +1167,7 @@ fn first_pass(in a: IrAst, sym: u32) -> u8 {
 }
 
 // Whether `ty` mentions one of the generic parameters of `f`.
-fn mentions_generic(in a: IrAst, in types: Types, in f: FnR, ty: u32) -> bool {
+pub fn mentions_generic(in a: IrAst, in types: Types, in f: FnR, ty: u32) -> bool {
     let k = types.kind(ty);
     if k == TyKind::Named && types.arity(ty) == 0 {
         let nm = types.name(ty);
@@ -1485,6 +1445,58 @@ fn callee_evidence(
     r#out
 }
 
+fn visit_stream_pact(
+    inout p: Planner,
+    in a: IrAst,
+    in tr: TraitInfo,
+    inout names: Names,
+    inout types: Types,
+    ctx: u32,
+    caller: FnR,
+    call: TraitCall,
+    in caller_vars: Vars
+) {
+    let method = match fn_of(in a, call.target) {
+        Option::Some(method) => method,
+        Option::None => return,
+    };
+    let mut target = call.target;
+    let specialize = method.generic_count != 0;
+    if specialize {
+        // The first check admits receiver-inferred generic stream calls
+        // that have mode bounds only. The loop stores the concrete function.
+        let receiver = substitute(inout types, call.recv, in caller_vars);
+        if mentions_generic(in a, in types, in caller, receiver) || has_pact_bounds(in tr, target) {
+            return;
+        }
+        let bound = match stream_receiver_vars(in a, in types, method, receiver) {
+            Option::Some(bound) => bound,
+            Option::None => return,
+        };
+        let evidence = ChunkSeq::new[u64]();
+        target = instance(
+            inout p,
+            in a,
+            in tr,
+            inout names,
+            in types,
+            target,
+            in bound,
+            in evidence
+        );
+    }
+    push_rename(
+        inout p,
+        ctx,
+        call.s0,
+        call.s1,
+        call.site,
+        target,
+        first_pass(in a, call.target),
+        specialize
+    );
+}
+
 // Visits the calls of function `fsym` in instance context `ctx` under
 // `vars`.
 fn visit(
@@ -1530,8 +1542,8 @@ fn visit(
             let cr = conf_at(in tr, conf);
             if cr.gn > 0 && needs_instance(in tr, target) {
                 let mut hv = vars_new();
-                let _ok = ty_bind(
-                    inout types,
+                let _ok = bind_type_parameters(
+                    in types,
                     cr.self_ty,
                     recv,
                     in tr.conf_gens,
@@ -1563,6 +1575,8 @@ fn visit(
                     false
                 );
             }
+        } else if c.site != TraitCallSite::Explicit {
+            visit_stream_pact(inout p, in a, in tr, inout names, inout types, ctx, f, c, in vars);
         } else if !needs_instance(in tr, c.target) {
             push_rename(
                 inout p,
@@ -1690,8 +1704,8 @@ fn dyn_vtable(
         let cr = conf_at(in tr, conf);
         let target = if cr.gn > 0 && needs_instance(in tr, generated) {
             let mut hv = vars_new();
-            let _ok = ty_bind(
-                inout types,
+            let _ok = bind_type_parameters(
+                in types,
                 cr.self_ty,
                 ty,
                 in tr.conf_gens,

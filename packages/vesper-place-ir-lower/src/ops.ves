@@ -6,7 +6,8 @@
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::names::{GENERATOR_EXHAUST_METHOD, GENERATOR_STATE_FIELD, Names};
 use @vesper/check-data::types::{
-    EffNode, Types, TyKind, TyMode, TyPass, substitute, substitute_row, vars_new
+    EffNode, Types, TyKind, TyMode, TyPass, Vars, bind_type_parameters, substitute, substitute_row,
+    vars_new
 };
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u8_at, w};
 use @vesper/check-data::world::{World, bounds_new, mode_of};
@@ -81,6 +82,41 @@ pub const STREAM_NEXT: Str = "next";
 pub const INTO_STREAM: Str = "into_stream";
 const STREAM_RESULT: Str = "Option";
 
+// An implicit stream call has only a receiver, so every type argument
+// must be determined by its exact type.
+pub fn stream_receiver_vars(in a: Ast, in types: Types, method: FnR, ty: u32) -> Option[Vars] {
+    if method.param_count != 1 {
+        return Option::None;
+    }
+    let mut parameters = ChunkSeq::new[u32]();
+    for i in 0..method.generic_count {
+        let generic = a.generic(add(method.generic_start, i));
+        if generic.is_row {
+            return Option::None;
+        }
+        parameters.push(generic.name);
+    }
+    let mut vars = vars_new();
+    let receiver = a.param(method.param_start);
+    if !bind_type_parameters(
+        in types,
+        receiver.ty,
+        ty,
+        in parameters,
+        0,
+        parameters.len(),
+        inout vars
+    ) {
+        return Option::None;
+    }
+    for i in 0..parameters.len() {
+        if vars.get(u32_at(in parameters, i)) == NONE32 {
+            return Option::None;
+        }
+    }
+    Option::Some(vars)
+}
+
 pub fn stream_method(
     in a: Ast,
     in names: Names,
@@ -122,11 +158,30 @@ pub fn stream_method(
             Option::None
         };
     }
+    if target != NONE32 {
+        let vars = match stream_receiver_vars(in a, in types, method, ty) {
+            Option::Some(vars) => vars,
+            Option::None => return Option::None,
+        };
+        if substitute(inout types, receiver.ty, in vars) != ty {
+            return Option::None;
+        }
+        let bounds = bounds_new();
+        for i in 0..method.generic_count {
+            let generic = a.generic(add(method.generic_start, i));
+            let arg = vars.get(generic.name);
+            if mode_of(inout types, in names, in world, arg, in bounds) > generic.bound {
+                return Option::None;
+            }
+        }
+        method.result = substitute(inout types, method.result, in vars);
+        method.effects = substitute_row(inout types, method.effects, in vars);
+        return Option::Some(method);
+    }
     // The generated frame and its next method share a parameter list of
     // copy types. Arbitrary generic methods also need proof of their
     // additional trait bounds, which this implicit call does not construct.
-    if target != NONE32
-        || member != STREAM_NEXT
+    if member != STREAM_NEXT
         || !generator_cursor(in names, in world, types.name(ty))
         || types.kind(receiver.ty) != TyKind::Named
         || types.name(receiver.ty) != types.name(ty)

@@ -2084,6 +2084,136 @@ pub fn main() -> u64 { drive(in Source { item: 42 }) }
 }
 
 #[test]
+fn stage2_specializes_generic_pact_stream_receivers() {
+    const STANDARD: &str = r#"
+use @vesper-std/stream::{once, repeat_n};
+
+pub fn main() -> u64 {
+    let source = once[u64](20);
+    let mut total: u64 = 0;
+    for item in source {
+        total = wrapping_add(total, item);
+    }
+    for item in repeat_n[u64](11, 2) {
+        total = wrapping_add(total, item);
+    }
+    total
+}
+"#;
+    const PACTS: &str = r#"
+affine struct Source[T: mod affine] { item: T }
+affine struct Cursor[T: mod affine] { pending: Option[T] }
+
+impl [T: mod affine] IntoStream[T, Cursor[T]] for Source[T] {
+    fn into_stream(sink self) -> Cursor[T] { Cursor { pending: Option::Some(self.item) } }
+}
+
+impl [T: mod affine] Stream[T] for Cursor[T] {
+    fn next(inout self) -> Option[T] { replace(inout self.pending, sink Option::None) }
+}
+"#;
+    const CONVERTED: &str = r#"
+pub fn main() -> u64 {
+    let source: Source[u64] = Source { item: 20 };
+    let direct: Cursor[u64] = Cursor { pending: Option::Some(22) };
+    let mut total: u64 = 0;
+    for item in source {
+        total = wrapping_add(total, item);
+        continue;
+    }
+    for item in direct {
+        total = wrapping_add(total, item);
+        break;
+    }
+    total
+}
+"#;
+    const EFFECTS: &str = r#"
+affine struct Source[T: mod copy] { item: T }
+affine struct Cursor[T: mod copy] { item: T }
+
+trait Convert[T] { fn into_stream(sink self) -> Cursor[T] eff [Emit[T]]; }
+trait Poll[T] { fn next(inout self) -> Option[T] eff [Emit[T]]; }
+
+impl [T: mod copy] Convert[T] for Source[T] {
+    fn into_stream(sink self) -> Cursor[T] eff [Emit[T]] {
+        Emit::emit(self.item);
+        Cursor { item: self.item }
+    }
+}
+
+impl [T: mod copy] Poll[T] for Cursor[T] {
+    fn next(inout self) -> Option[T] eff [Emit[T]] {
+        Emit::emit(self.item);
+        Option::Some(self.item)
+    }
+}
+
+pub fn main() -> u64 {
+    handle Emit[u64] state total = 0u64 in {
+        let source: Source[u64] = Source { item: 21 };
+        for _ in source { break; }
+    } with {
+        return (_, total) => total,
+        emit(item, total, resume) => resume((), wrapping_add(total, item)),
+    }
+}
+"#;
+    const REUSED: &str = r#"
+pub fn main() -> u64 {
+    let source: Source[u64] = Source { item: 42 };
+    for _ in source { break; }
+    for _ in source {}
+    42
+}
+"#;
+    const BOUND_MISMATCH: &str = r#"
+affine struct Packet { item: u64 }
+affine struct Cursor[T: mod affine] { item: T }
+
+impl [T: mod copy] Stream[T] for Cursor[T] {
+    fn next(inout self) -> Option[T] { Option::Some(self.item) }
+}
+
+pub fn main() -> u64 {
+    let source: Cursor[Packet] = Cursor { item: Packet { item: 42 } };
+    for _ in source { break; }
+    42
+}
+"#;
+    with_large_stack(|| {
+        let converted = format!("{PACTS}{CONVERTED}");
+        for (stem, libs, source) in [
+            (
+                "generator-generic-standard-cursors",
+                &["stream"][..],
+                STANDARD,
+            ),
+            (
+                "generator-generic-converter-and-cursor",
+                &[][..],
+                converted.as_str(),
+            ),
+            ("generator-generic-pact-effects", &[][..], EFFECTS),
+        ] {
+            let component = build_std(stem, libs, source);
+            assert_eq!(
+                run(&component, &Ctx::default()).expect("drive the specialized generic cursor"),
+                PROBE_OK
+            );
+        }
+        let stem = "generator-reused-generic-cursor";
+        let reused = format!("{PACTS}{REUSED}");
+        let error = build(stem, &manifest(stem, &[], &[]), &reused)
+            .expect_err("reject reuse of a consumed generic source");
+        assert!(error.contains("E0303"), "{error}");
+        let stem = "generator-generic-cursor-mode-bound";
+        let _ = build(stem, &manifest(stem, &[], &[]), BOUND_MISMATCH)
+            .expect_err("reject an affine type argument to a copy-bound method");
+    });
+}
+
+#[test]
 fn stage2_consumes_linear_streams_only_on_exhaustion() {
     const CURSOR: &str = "linear gen fn item(value: u64) -> u64 { yield value; }\n";
     const EXHAUSTED: &str = r#"
