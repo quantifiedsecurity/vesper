@@ -1048,6 +1048,14 @@ impl<'a> Bindings<'a> {
                 let prelude = self.suspending_operand(operand, ty, names);
                 self.prepend(value, prelude);
             }
+            ExprKind::Unary(op, operand) if op == "!" => {
+                let prelude = self.suspending_operand(operand, Type::named("bool"), names);
+                self.prepend(value, prelude);
+            }
+            ExprKind::Try(operand) => {
+                let prelude = self.suspending_operand(operand, Type::Infer, names);
+                self.prepend(value, prelude);
+            }
             ExprKind::Loop(body) => self.rename(body, names),
             ExprKind::For { pat, iter, body }
                 if matches!(iter.kind, ExprKind::Range { .. })
@@ -1080,26 +1088,46 @@ impl<'a> Bindings<'a> {
                 self.prepend(value, prelude);
             }
             ExprKind::For { pat, iter, body } if contains_yield(body) => {
-                walk_names(iter, &mut visit, &mut |_| true, names);
+                let source_suspends = contains_yield(iter);
+                if source_suspends {
+                    self.rename(iter, names);
+                } else {
+                    walk_names(iter, &mut visit, &mut |_| true, names);
+                }
                 let span = self.generated_at;
                 let mut ty = self.simple_type(iter);
                 if let Type::Named(sequence, items) = &ty
                     && sequence == "ChunkSeq"
                     && let [item] = items.as_slice()
-                    && matches!(iter.kind, ExprKind::Call { .. })
+                    && matches!(
+                        iter.kind,
+                        ExprKind::Call { .. }
+                            | ExprKind::Block { .. }
+                            | ExprKind::If { .. }
+                            | ExprKind::Match { .. }
+                    )
                 {
                     value.kind = self.owned_sequence_loop(pat, iter, body, &ty, item, names);
                     return;
                 }
                 let mut produced = self.method_result(&ty, "next");
+                let mut statements = Vec::new();
                 if produced == Type::Infer {
                     let stream = self.method_result(&ty, "into_stream");
                     if stream != Type::Infer {
+                        produced = self.method_result(&stream, "next");
+                        if !matches!(&produced, Type::Named(option, args)
+                            if option == "Option" && args.len() == 1)
+                        {
+                            return;
+                        }
+                        if source_suspends {
+                            statements.push(self.capture_operand(iter, ty));
+                        }
                         let source =
                             std::mem::replace(iter, Box::new(expr(ExprKind::Tuple(vec![]), span)));
                         **iter = receiver_call(*source, Pass::Sink, "into_stream", span);
                         ty = stream;
-                        produced = self.method_result(&ty, "next");
                     }
                 }
                 let Type::Named(option, args) = produced else {
@@ -1118,6 +1146,7 @@ impl<'a> Bindings<'a> {
                 if let Statement::Let { mutable, .. } = &mut initialize {
                     *mutable = true;
                 }
+                statements.push(initialize);
                 let (some, absent) = super::super::option_pattern_pair(pat.clone(), span);
                 let body = std::mem::replace(body, Box::new(expr(ExprKind::Tuple(vec![]), span)));
                 let finish = self.owned_loop_finish(&ty, &source, span);
@@ -1129,7 +1158,7 @@ impl<'a> Bindings<'a> {
                     span,
                 );
                 value.kind = ExprKind::Block {
-                    statements: vec![initialize],
+                    statements,
                     tail: Some(Box::new(expr(ExprKind::Loop(Box::new(dispatch)), span))),
                 };
             }
@@ -1458,6 +1487,8 @@ pub(super) fn estimate_type(
         ExprKind::Unary(op, operand) => {
             if Pass::from_receiver_marker(op).is_some() {
                 estimate(operand)
+            } else if op == "!" {
+                Type::named("bool")
             } else if let Some((_, kind)) = vesper_core::numeric::conversion(op) {
                 Type::named(kind.name())
             } else if let Some((_, kind)) = vesper_core::numeric::float::float_conversion(op) {
@@ -1466,6 +1497,12 @@ pub(super) fn estimate_type(
                 Type::Infer
             }
         }
+        ExprKind::Try(operand) => match estimate(operand) {
+            Type::Named(name, args) if matches!(name.as_str(), "Result" | "Option") => {
+                args.into_iter().next().unwrap_or(Type::Infer)
+            }
+            _ => Type::Infer,
+        },
         ExprKind::Block { tail, .. } => tail.as_deref().map_or_else(Type::unit, estimate),
         ExprKind::If {
             then, otherwise, ..

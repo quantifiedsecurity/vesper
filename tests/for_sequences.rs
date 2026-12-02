@@ -150,6 +150,78 @@ fn main() -> u64 {
 }
 
 #[test]
+fn generator_resumes_while_initializing_an_owned_stream_loop() {
+    let source = r#"
+gen fn child(value: u64) -> u64 { yield value; yield 12; }
+copy struct Cursor { value: u64 }
+impl Cursor {
+    fn next(inout self) -> Option[u64] {
+        let value = self.value;
+        self.value = 0;
+        if value == 0 { Option::None } else { Option::Some(value) }
+    }
+}
+copy struct Source { value: u64 }
+impl Source {
+    fn into_stream(sink self) -> Cursor { Cursor { value: self.value } }
+}
+fn one(value: u64) -> Source { Source { value } }
+gen fn parent() -> u64 {
+    let mut initializations: u64 = 0;
+    for item in {
+        yield 2;
+        initializations = wrapping_add(initializations, 1);
+        yield 3;
+        child(19)
+    } {
+        if !{ yield 0; initializations == 1 } { yield 100; }
+        yield item;
+    }
+    for item in { yield 1; one(5) } { yield item; }
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in parent() { total = wrapping_add(total, item); }
+    total
+}
+"#;
+    assert_eq!(differential("generator_owned_stream_source", source), 42);
+}
+
+#[test]
+fn generator_applies_try_after_its_operand_resumes() {
+    let source = r#"
+fn item(ok: bool) -> Result[u64, RuntimeError] {
+    if ok { Result::Ok(22) } else { Result::Err(RuntimeError::DivisionByZero) }
+}
+gen fn items(ok: bool) eff [Fail[RuntimeError]] {
+    let value: u64 = ({ yield 20; item(ok) })?;
+    yield value;
+}
+fn main() -> u64 {
+    let mut good = items(true);
+    let sum = handle Fail[RuntimeError] in {
+        let mut sum: u64 = 0;
+        for value in inout good { sum = wrapping_add(sum, value); }
+        sum
+    } with { return x => x, raise(e, k) => 0, };
+    let mut bad = items(false);
+    let first = handle Fail[RuntimeError] in { bad.next() }
+        with { return x => x, raise(e, k) => Option::None, };
+    let failed = handle Fail[RuntimeError] in { bad.next(); false }
+        with { return x => x, raise(e, k) => true, };
+    let fused = handle Fail[RuntimeError] in { bad.next() }
+        with { return x => x, raise(e, k) => Option::Some(0), };
+    match (first, failed, fused) {
+        (Option::Some(20), true, Option::None) => sum,
+        _ => 0,
+    }
+}
+"#;
+    assert_eq!(differential("generator_try_operand", source), 42);
+}
+
+#[test]
 fn generator_rejects_suspension_across_a_call_loan() {
     let parsed = parser::parse(
         r#"
@@ -400,14 +472,14 @@ fn values(inout calls: u64) -> ChunkSeq[u64] {
     let mut items = ChunkSeq::new[u64]();
     items.push(100);
     items.push(19);
-    items.push(23);
+    items.push(22);
     items.push(0);
     items.push(100);
     items
 }
 gen fn items() {
     let mut calls: u64 = 0;
-    for value in values(inout calls) {
+    for value in { yield 1; values(inout calls) } {
         if value == 0 { break; }
         if value == 100 { continue; }
         yield value;
@@ -420,8 +492,10 @@ fn main() -> u64 {
     let b = cursor.next();
     let c = cursor.next();
     let d = cursor.next();
-    match (a, b, c, d) {
-        (Option::Some(a), Option::Some(b), Option::None, Option::None) => wrapping_add(a, b),
+    let e = cursor.next();
+    match (a, b, c, d, e) {
+        (Option::Some(a), Option::Some(b), Option::Some(c), Option::None, Option::None) =>
+            wrapping_add(a, wrapping_add(b, c)),
         _ => 0,
     }
 }
