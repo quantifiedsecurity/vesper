@@ -78,4 +78,5 @@ STAGE2_OBJECTS = [
     "quarry",
     "stddriver",
     "tensor",
+    "hybrid_freestanding",
 ]
