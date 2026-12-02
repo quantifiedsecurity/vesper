@@ -510,6 +510,8 @@ pub const DYN_TYPE: &str = "dyn";
 
 /// A shared OS-byte parameter that accepts a text view by coercion.
 pub const OS_STR_VIEW_TYPE: &str = "OsStrView";
+/// The builtin owned, growable sequence type `ChunkSeq[T]`.
+pub const CHUNK_SEQ_TYPE: &str = "ChunkSeq";
 /// Placeholder trait of a shorthand projection whose trait is inferred.
 pub const PROJECTION_ANY_TRAIT: &str = "$any";
 

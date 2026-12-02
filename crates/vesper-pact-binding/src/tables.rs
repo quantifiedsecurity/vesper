@@ -16,6 +16,7 @@ use vesper_pact::{
 pub(crate) enum TypeOrigin {
     Primitive(Mode),
     Unit,
+    ChunkSeq,
     Tuple(usize),
     Adt,
 }

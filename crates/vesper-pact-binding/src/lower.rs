@@ -8,7 +8,7 @@ use crate::source::SourcePackage;
 use crate::source::SourceWorld;
 use crate::tables::*;
 use std::collections::{BTreeMap, BTreeSet};
-use vesper_core::ast::{Adt, Mode, OS_STR_VIEW_TYPE};
+use vesper_core::ast::{Adt, CHUNK_SEQ_TYPE, Mode, OS_STR_VIEW_TYPE};
 use vesper_core::numeric::{
     FloatKind, INTEGER_KINDS, IntegerKind, WIDE_INTEGER_KINDS, float::FLOAT_KINDS,
 };
@@ -153,6 +153,12 @@ pub(crate) fn lower(
     pending.push(PendingType {
         path: DefPath::new(builtin.clone(), DefKind::Type, "Unit"),
         origin: TypeOrigin::Unit,
+        adt: None,
+        brands: None,
+    });
+    pending.push(PendingType {
+        path: DefPath::new(builtin.clone(), DefKind::Type, CHUNK_SEQ_TYPE),
+        origin: TypeOrigin::ChunkSeq,
         adt: None,
         brands: None,
     });
@@ -347,6 +353,15 @@ pub(crate) fn lower(
         let (params, mode) = match (&p.origin, &p.adt) {
             (TypeOrigin::Primitive(mode), _) => (vec![], scheme(*mode, vec![])),
             (TypeOrigin::Unit, _) => (vec![], scheme(Mode::Copy, vec![])),
+            (TypeOrigin::ChunkSeq, _) => (
+                vec![SourceParam {
+                    name: "T".into(),
+                    kind: ParamKind::Type,
+                    bound: Mode::Linear,
+                }],
+                // The sequence owns its buffer and its elements.
+                scheme(Mode::Affine, vec![0]),
+            ),
             (TypeOrigin::Tuple(k), _) => (
                 (0..*k)
                     .map(|j| SourceParam {
@@ -602,10 +617,9 @@ fn resolve_type(tables: &IdTables, site: &PackageIdentity, r: &DefRefDto) -> R<T
         // Tuple constructors are internal and reachable only as tuples.
         return invalid(format!("`{}` is not a type name", r.name));
     }
-    if r.package.is_none() && r.name == "Unit" {
-        return Ok(
-            tables.type_index[&DefPath::new(PackageIdentity::builtin(), DefKind::Type, "Unit")]
-        );
+    if r.package.is_none() && matches!(r.name.as_str(), "Unit" | CHUNK_SEQ_TYPE) {
+        let builtin = DefPath::new(PackageIdentity::builtin(), DefKind::Type, r.name.clone());
+        return Ok(tables.type_index[&builtin]);
     }
     resolve(&tables.type_index, tables, site, r, DefKind::Type)
 }

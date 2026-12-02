@@ -10,6 +10,7 @@ mod vesper_pact_bridge;
 use common::*;
 use std::collections::BTreeMap;
 use vesper::ast::{Mode, Type};
+use vesper_core::ast::CHUNK_SEQ_TYPE;
 use vesper_core::numeric::{
     FloatKind, INTEGER_KINDS, IntegerKind, WIDE_INTEGER_KINDS, float::FLOAT_KINDS,
 };
@@ -84,6 +85,65 @@ fn numeric_primitives_are_copy_in_the_world_and_pact() {
             "{ty}"
         );
         assert_eq!(pact_mode(&s, &ty), Mode::Copy, "{ty}");
+    }
+}
+
+#[test]
+fn chunk_seq_mode_agrees_for_copy_affine_and_linear_elements() {
+    let (checked, s) = session();
+    for (element, expected) in [
+        ("u64", Mode::Affine),
+        ("String", Mode::Affine),
+        ("Lin", Mode::Linear),
+    ] {
+        let seq = named(CHUNK_SEQ_TYPE, vec![named(element, vec![])]);
+        assert_eq!(checked.world().mode(&seq, &BTreeMap::new()), expected);
+        assert_eq!(pact_mode(&s, &seq), expected, "{seq}");
+    }
+}
+
+#[test]
+fn chunk_seq_uses_the_builtin_arity_and_argument_kind() {
+    let checked = check(pkg(), "copy struct ChunkSeq {}");
+    let s = SessionBuilder::new()
+        .package(checked, BindingsDto::empty(pkg()))
+        .build()
+        .unwrap();
+    let elem = ty("u64", vec![]);
+    let seq = named(CHUNK_SEQ_TYPE, vec![named("u64", vec![])]);
+    assert_eq!(pact_mode(&s, &seq), Mode::Affine);
+
+    for (ty, diagnostic) in [
+        (ty(CHUNK_SEQ_TYPE, vec![]), "expects 1 argument"),
+        (
+            ty(CHUNK_SEQ_TYPE, vec![elem.clone(), elem]),
+            "expects 1 argument",
+        ),
+        (
+            TypeDto::Def {
+                def: DefRefDto::local(CHUNK_SEQ_TYPE),
+                args: vec![ArgDto::Row(RowDto {
+                    labels: vec![],
+                    tail: None,
+                })],
+            },
+            "expected a Type argument",
+        ),
+        (
+            ty(CHUNK_SEQ_TYPE, vec![ty("Slice", vec![ty("u64", vec![])])]),
+            "unknown type `Slice`",
+        ),
+    ] {
+        let q = query(
+            pkg(),
+            GoalDto::ModeBound {
+                ty,
+                bound: ModeDto::Const(Mode::Linear),
+            },
+        );
+        let error = s.solve(&q).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidQuery);
+        assert!(error.mentions(diagnostic), "{error}");
     }
 }
 

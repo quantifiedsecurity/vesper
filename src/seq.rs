@@ -57,8 +57,7 @@ pub mod element_paths;
 #[path = "seq/native_runtime.rs"]
 pub mod native_runtime;
 
-/// The growable sequence type `ChunkSeq[T]`.
-pub const CHUNK_SEQ_TYPE: &str = "ChunkSeq";
+pub use vesper_core::ast::CHUNK_SEQ_TYPE;
 /// The borrowed view type `Slice[T]`.
 pub const SLICE_TYPE: &str = "Slice";
 /// Exit status of an executable whose sequence allocation fails.
