@@ -376,6 +376,19 @@ fn capability_only(f: &Function) -> bool {
 pub fn cyclic_blocks(f: &crate::ir::FunctionIr) -> BTreeSet<usize> {
     aggregates::cyclic_blocks(f)
 }
+/// `locals` with the locals the nested graph of a call declares itself.
+fn nested_locals_of(
+    locals: &BTreeMap<String, Type>,
+    own: Option<&&BTreeMap<String, Type>>,
+) -> BTreeMap<String, Type> {
+    let mut all = locals.clone();
+    for (name, ty) in own.into_iter().flat_map(|own| own.iter()) {
+        all.entry(name.clone()).or_insert_with(|| ty.clone());
+    }
+    all
+}
+/// The locals of the nested graph each of its calls sits in, by instruction.
+type NestedOwners<'a> = BTreeMap<*const crate::ir::Instruction, &'a BTreeMap<String, Type>>;
 /// The calls of the nested graphs of graph `f`'s handlers (#2657), as the
 /// body hook's request lists them after the body's own: at each
 /// `Op::Handle` in block and instruction order, the calls of its nested
@@ -384,9 +397,10 @@ fn nested_calls<'a>(
     program: &'a crate::ir::Program,
     f: &'a crate::ir::FunctionIr,
     out: &mut Vec<&'a crate::ir::Instruction>,
+    owners: &mut NestedOwners<'a>,
 ) {
     for inst in f.blocks.iter().flat_map(|b| &b.instructions) {
-        handle_calls(program, inst, out);
+        handle_calls(program, inst, out, owners);
     }
 }
 /// The calls of the nested graphs of `op` when it is an `Op::Handle`: its
@@ -397,6 +411,7 @@ fn handle_calls<'a>(
     program: &'a crate::ir::Program,
     inst: &'a crate::ir::Instruction,
     out: &mut Vec<&'a crate::ir::Instruction>,
+    owners: &mut NestedOwners<'a>,
 ) {
     if let crate::ir::Op::Handle { expr, .. } = &inst.op
         && let ExprKind::Handle { body, ret, ops, .. } = &expr.kind
@@ -412,7 +427,7 @@ fn handle_calls<'a>(
             );
         for name in nested {
             if let Some(g) = program.functions.get(&name) {
-                graph_calls(program, g, out);
+                graph_calls(program, g, out, owners);
             }
         }
     }
@@ -440,11 +455,15 @@ fn graph_calls<'a>(
     program: &'a crate::ir::Program,
     f: &'a crate::ir::FunctionIr,
     out: &mut Vec<&'a crate::ir::Instruction>,
+    owners: &mut NestedOwners<'a>,
 ) {
     for inst in f.blocks.iter().flat_map(|b| &b.instructions) {
         match &inst.op {
-            crate::ir::Op::Call { .. } => out.push(inst),
-            _ => handle_calls(program, inst, out),
+            crate::ir::Op::Call { .. } => {
+                owners.insert(std::ptr::from_ref(inst), &f.locals);
+                out.push(inst);
+            }
+            _ => handle_calls(program, inst, out, owners),
         }
     }
 }
@@ -4474,6 +4493,17 @@ impl<M: Module> Codegen<'_, '_, M> {
             // A slice view with no place (`s[lo..hi]`, #2653) passes a
             // fresh copy of its header, as `call_function_into` does.
             let lent_view = a.place.is_none() && crate::seq::is_slice_type(&p.ty);
+            // A scalar field of a local struct borrowed `inout` is lent the
+            // address of the field (`Codegen::address`), nothing restored.
+            let lent_scalar_field =
+                lent_place && a.place.as_ref().is_some_and(|place| !place.path.is_empty()) && {
+                    let t = crate::numeric::default_type(&p.ty);
+                    !crate::seq::is_seq_type(&t)
+                        && !crate::seq::is_slice_type(&t)
+                        && !matches!(t, Type::Function { .. })
+                        && !contains_function(self.world, &t)
+                        && Layout::of(self.world, &t).is_ok_and(|l| !l.aggregate())
+                };
             match (a.pass, p.pass) {
                 (Pass::In, Pass::In) => {}
                 // A scalar handed on `sink` (#2962), such as a linear
@@ -4483,6 +4513,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                 (Pass::Inout, Pass::Inout) if whole_local => {}
                 (Pass::Inout, Pass::Inout) if lent_place && lent_type(&p.ty) => {}
                 (Pass::Inout, Pass::Inout) if lent_view => {}
+                (Pass::Inout, Pass::Inout) if lent_scalar_field => {}
                 // A `ChunkSeq` field of a local (#3104) is lent the
                 // address of its handle word (`Codegen::address`), as a
                 // struct field is.
@@ -4743,7 +4774,8 @@ impl<M: Module> Codegen<'_, '_, M> {
             .filter(|inst| matches!(inst.op, crate::ir::Op::Call { .. }))
             .collect::<Vec<_>>();
         let own = graph_ops.len();
-        nested_calls(self.program, body, &mut graph_ops);
+        let mut owners = NestedOwners::new();
+        nested_calls(self.program, body, &mut graph_ops, &mut owners);
         let nested = graph_ops.len() - own;
         // A handler's nested graph names the body's locals by the aliases
         // of its `Op::Handle` (`$slotN_x` for `x`), so a call there lends
@@ -4763,20 +4795,21 @@ impl<M: Module> Codegen<'_, '_, M> {
                     args,
                     capability,
                     ..
-                } => Some(
-                    self.plain_call(
-                        callee,
-                        args,
-                        capability.as_deref(),
-                        &inst.span,
-                        if is_nested(inst) {
-                            &nested_locals
-                        } else {
-                            &body.locals
-                        },
+                } => {
+                    let merged = is_nested(inst).then(|| {
+                        nested_locals_of(&nested_locals, owners.get(&std::ptr::from_ref(inst)))
+                    });
+                    Some(
+                        self.plain_call(
+                            callee,
+                            args,
+                            capability.as_deref(),
+                            &inst.span,
+                            merged.as_ref().unwrap_or(&body.locals),
+                        )
+                        .unwrap_or(crate::codegen_swap::body::NO_CALLEE),
                     )
-                    .unwrap_or(crate::codegen_swap::body::NO_CALLEE),
-                ),
+                }
                 _ => None,
             })
             .collect::<Vec<_>>();

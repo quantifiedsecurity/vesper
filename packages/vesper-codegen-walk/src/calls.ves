@@ -386,6 +386,34 @@ fn with_handle_aliases(in p: Program, f: FnRow, in locals: Locals) -> Locals {
     r#out
 }
 
+// `locals` and the locals declared by the nested graph that holds instruction
+// `ii` (the walk's `nested_locals_of`): a call in a handler's body lends
+// the locals the body declares itself.
+fn with_graph_locals(in p: Program, in locals: Locals, ii: u64) -> Locals {
+    let mut r#out = Locals { names: ChunkSeq::new[u32](), tys: ChunkSeq::new[u32]() };
+    r#out.names.extend(in locals.names.as_slice());
+    r#out.tys.extend(in locals.tys.as_slice());
+    for fi in 0..p.fn_count() {
+        let g = p.function(fi);
+        for bi in g.b0..add(g.b0, g.bc) {
+            let block = p.block(bi);
+            if ii < block.i0 || ii >= add(block.i0, block.ic) {
+                continue;
+            }
+            let own = header_locals(in p, g);
+            for j in 0..own.names.len() {
+                let name = u32_at(in own.names, j);
+                if !has_name(in r#out, name) {
+                    r#out.names.push(name);
+                    r#out.tys.push(u32_at(in own.tys, j));
+                }
+            }
+            return r#out;
+        }
+    }
+    r#out
+}
+
 fn has_name(in locals: Locals, name: u32) -> bool {
     for j in 0..locals.names.len() {
         if u32_at(in locals.names, j) == name {
@@ -591,7 +619,15 @@ fn plain_call(
             && param == PASS_INOUT
             && p.op(add(at, ARG_ROOT)) == 0
             && slice_type(in t, b, param_ty);
-        if !whole_local && !lent_place && !lent_seq_field && !lent_view {
+        // A scalar field of a local struct is lent the address of the field.
+        let lent_scalar_field = pass == PASS_INOUT
+            && param == PASS_INOUT
+            && !whole_path
+            && is_local(in locals, p.op(add(at, ARG_ROOT)))
+            && !handle_type(inout t, k, param_ty)
+            && !slice_type(in t, b, param_ty)
+            && scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, param_ty);
+        if !whole_local && !lent_place && !lent_seq_field && !lent_view && !lent_scalar_field {
             return NO_CALLEE;
         }
     }
@@ -922,6 +958,7 @@ fn graph_calls(
     let nested_locals = with_handle_aliases(in p, f, in locals);
     for j in 0..nested.len() {
         let inst = p.inst(nested.try_get(j).unwrap_or(0));
+        let own_locals = with_graph_locals(in p, in nested_locals, nested.try_get(j).unwrap_or(0));
         o.push(plain_call(
             inout ls,
             inout t,
@@ -932,7 +969,7 @@ fn graph_calls(
             b,
             in p,
             in task,
-            in nested_locals,
+            in own_locals,
             in vars,
             inst.s0,
             inst.s1,
