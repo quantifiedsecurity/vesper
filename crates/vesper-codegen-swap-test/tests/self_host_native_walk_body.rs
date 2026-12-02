@@ -12334,3 +12334,44 @@ fn vesper_handled_field_home_matches() {
 
 /// `HANDLED_FIELD_HOME`'s functions emitted from Vesper, both settings.
 const MIN_HANDLED_FIELD_HOME_EMITTED: u64 = 8;
+
+/// Word fields of split locals passed by value to foreign calls
+/// (`Cranelift::vcl_ternary(.., x.id, y.id, z.id)` over `Value` locals): the
+/// leaf variables are read at the call.
+const FFI_SPLIT_SOURCE: &str = "
+copy struct Pair {
+    lo: u32,
+    hi: u64
+}
+fn pair_of(a: u64, b: u64) -> Pair {
+    Pair { lo: wrapping_u32(a), hi: b }
+}
+fn split_args(a: u64, b: u64) -> u32 eff [Ffi[Probe]] {
+    let p = pair_of(a, b);
+    let q = pair_of(b, a);
+    Probe::probe_sum(p.lo, wrapping_add(p.hi, q.hi));
+    Probe::probe_sum(q.lo, p.hi)
+}
+fn main() -> u64 eff [Ffi[Probe]] {
+    widen_u64(split_args(3, 4))
+}
+";
+
+/// `FFI_SPLIT_SOURCE`'s functions emitted from Vesper, both settings.
+const MIN_FFI_SPLIT_EMITTED: u64 = 4;
+
+#[test]
+fn vesper_foreign_split_arguments_match() {
+    big_stack(|| {
+        let (total, emitted) = foreign_bodies(FFI_VSYS, FFI_SPLIT_SOURCE, "ffi_split");
+        eprintln!(
+            "foreign split arguments: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+        assert!(
+            emitted >= MIN_FFI_SPLIT_EMITTED,
+            "only {emitted} foreign split argument functions came from Vesper"
+        );
+    });
+}

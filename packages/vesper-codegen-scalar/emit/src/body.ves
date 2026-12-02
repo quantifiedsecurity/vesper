@@ -765,6 +765,9 @@ const FUSED_SPLIT_LOCAL: u64 = 18446744073709551614;
 const NO_CALLEE: u64 = 18446744073709551615;
 const TERM_RETURN: u64 = 0;
 const TERM_JUMP: u64 = 1;
+// A jump argument's words in `TERM_JUMP`: its value, its default lane, and the
+// product default's size.
+const JUMP_ARG_WORDS: u64 = 3;
 const TERM_BRANCH: u64 = 2;
 const TERM_MATCH: u64 = 3;
 const TERM_UNREACHABLE: u64 = 4;
@@ -841,6 +844,9 @@ const FOREIGN_SOURCE_STRUCT_INOUT: u64 = 10;
 // An integer local lent `inout` through a C pointer (#2909): its address,
 // a word of scratch copied back after the call, the local restored.
 const FOREIGN_SOURCE_SCALAR_INOUT: u64 = 11;
+// A word field of a split local: its leaf's variable, coerced to the field's
+// kind.
+const FOREIGN_SOURCE_SPLIT: u64 = 12;
 const FOREIGN_PARAM_SCALAR_POINTER: u64 = 6;
 // A refusable call's words: its `Result`'s size, `Err` tag and offset,
 // `Ok` tag and offset, and the `Ok` payload's copied size.
@@ -2494,6 +2500,11 @@ impl Body {
                     ins_store(inout b, PLAIN, word, copy, 0);
                     ins_load(inout b, ty_i64(), PLAIN, copy, 0)
                 }
+            } else if source == FOREIGN_SOURCE_SPLIT {
+                let leaf = self.leaf(w.next());
+                let read = w.next();
+                let raw = use_var(inout b, leaf);
+                body_coerce(inout b, raw, read, self.optimize)
             } else if source == FOREIGN_SOURCE_SCALAR_INOUT {
                 // `expr` of the local, then its address
                 // (`Codegen::address`: its own, or a scratch word holding
@@ -7846,15 +7857,21 @@ impl Body {
             for k in 0..n {
                 let i = w.next();
                 args.push(i);
-                args.push(w.next());
+                let default = w.next();
+                args.push(default);
+                // A product default's size follows it.
+                args.push(if default == LANE_PRODUCT { w.next() } else { 0 });
                 ops.push(i);
             }
             self.read_operands(inout b, in ops);
             let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
             for k in 0..n {
-                let i = at64(in args, wrapping_mul(k, 2));
-                let default = at64(in args, wrapping_add(wrapping_mul(k, 2), 1));
-                let v = if default != 0 {
+                let i = at64(in args, wrapping_mul(k, JUMP_ARG_WORDS));
+                let default = at64(in args, wrapping_add(wrapping_mul(k, JUMP_ARG_WORDS), 1));
+                let size = at64(in args, wrapping_add(wrapping_mul(k, JUMP_ARG_WORDS), 2));
+                let v = if default == LANE_PRODUCT {
+                    self.zeroed(inout b, in m, size)
+                } else if default != 0 {
                     zero_of(inout b, default)
                 } else {
                     self.value(i)
