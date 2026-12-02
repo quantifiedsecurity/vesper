@@ -35,6 +35,8 @@ use wasm_encoder::{
     BlockType, Function, Handle, HeapType, Instruction as I, MemArg, RefType, ValType,
 };
 
+mod sequence;
+
 /// Mark unproven bodies, then propagate through reverse direct calls.
 fn non_aborting_instances<'a>(program: &Program, plan: &'a Plan) -> BTreeSet<&'a str> {
     let mut callers: BTreeMap<_, Vec<_>> = BTreeMap::new();
@@ -3729,6 +3731,7 @@ impl<'l, 'a> Emit<'l, 'a> {
                 self.write_place(&place.root, &place.path, new)?;
                 self.values.insert(inst.dest, old);
             }
+            Op::Seq { op, args } => self.sequence(*op, args, &ty, inst.dest)?,
             Op::Call {
                 callee,
                 args,

@@ -589,6 +589,39 @@ fn main() -> u64 {
 }
 
 #[test]
+fn generators_resume_over_owned_sequences() {
+    differential(
+        r#"
+copy struct Item { amount: u64 }
+fn values() -> ChunkSeq[Item] {
+    let mut seq = ChunkSeq::with_capacity[Item](1);
+    seq.push(Item { amount: 20 });
+    let mut separate = ChunkSeq::new[u8]();
+    let marker: u8 = 251;
+    separate.push(marker);
+    seq.reserve(4);
+    let second = match (separate.len(), separate.try_get(0), separate.try_get(18446744073709551615)) {
+        (1, Option::Some(251), Option::None) => 22,
+        _ => 0,
+    };
+    seq.push(Item { amount: second });
+    seq
+}
+gen fn items() -> u64 {
+    for item in values() { yield item.amount; }
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    let mut cursor = items();
+    for value in inout cursor { total = wrapping_add(total, value); break; }
+    for value in cursor { total = wrapping_add(total, value); }
+    total
+}
+"#,
+    );
+}
+
+#[test]
 fn tail_calls_do_not_grow_the_stack() {
     let w = world(
         "fn count(n: u64, acc: u64) -> u64 { if n == 0 { acc } else { count(wrapping_sub(n, 1), wrapping_add(acc, n)) } } fn main() -> u64 { count(10000000, 0) }",
