@@ -1354,6 +1354,48 @@ fn main() -> bool {
     assert_generator_backend_parity(source, "true");
 }
 
+#[test]
+fn generator_preserves_binary32_words_across_suspension() {
+    let source = r#"
+gen fn values(start: f32) -> f32 {
+    let mut current: f32 = start;
+    yield current;
+    current = (current + 2.0) * 3.0;
+    yield current / 2.0;
+    yield -(current % 2.0);
+}
+gen fn keep_bits(bits: u32) -> f32 {
+    let current: f32 = f32::from_bits(bits);
+    yield current;
+    yield -current;
+    yield current % 2.0;
+}
+fn main() -> bool {
+    let mut stream = values(2.5);
+    let a = stream.next().unwrap_or(0.0);
+    let b = stream.next().unwrap_or(0.0);
+    let c = stream.next().unwrap_or(0.0);
+    let mut zeros = keep_bits(2147483648);
+    let negative = zeros.next().unwrap_or(1.0);
+    let positive = zeros.next().unwrap_or(1.0);
+    let remainder = zeros.next().unwrap_or(1.0);
+    let mut payloads = keep_bits(2143289401);
+    let nan = payloads.next().unwrap_or(0.0);
+    let negative_nan = payloads.next().unwrap_or(0.0);
+    let bound: f32 = -32769.0;
+    let midpoint: i64 = 16777217;
+    let rounded: f32 = 16777216.0;
+    a == 2.5 && b == 6.75 && widen_f64(c) == -1.5 && stream.next().is_none()
+        && to_bits_f32(negative) == 2147483648 && to_bits_f32(positive) == 0
+        && to_bits_f32(remainder) == 2147483648 && (negative, true) == (positive, true)
+        && to_bits_f32(nan) == 2143289401 && to_bits_f32(negative_nan) == 4290773049
+        && (nan, true) != (nan, true) && nearest_f32(midpoint) == rounded
+        && saturating_i16(bound) == -32768
+}
+"#;
+    assert_generator_backend_parity(source, "true");
+}
+
 fn assert_generator_backend_parity(source: &str, expected: &str) {
     let parsed = vesper::parser::parse(source);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);

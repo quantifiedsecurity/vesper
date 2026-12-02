@@ -26,7 +26,10 @@ use crate::{
     ast::*,
     check::World,
     ir::{Argument, FunctionIr, Op, Program, Terminator, ValueId},
-    numeric::{Conversion, IntegerKind, conversion},
+    numeric::{
+        Conversion, IntegerKind, conversion,
+        float::{self, FloatKind},
+    },
     seq::SeqOp,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,7 +38,10 @@ use wasm_encoder::{
     BlockType, Function, Handle, HeapType, Instruction as I, MemArg, RefType, ValType,
 };
 
+mod floats;
 mod sequence;
+
+use floats::{F32_FROM_WORD, F32_SIGN_MASK, push_f32};
 
 /// Mark unproven bodies, then propagate through reverse direct calls.
 fn non_aborting_instances<'a>(program: &Program, plan: &'a Plan) -> BTreeSet<&'a str> {
@@ -1402,13 +1408,18 @@ impl<'a> Lowerer<'a> {
                 I::I64Load(mem(off)),
             ]);
             let test = match layout::shape(l.world, t)? {
-                Shape::Scalar(scalar) if scalar != Scalar::F64 => I::I64Eq,
+                Shape::Scalar(scalar) if !matches!(scalar, Scalar::F32 | Scalar::F64) => I::I64Eq,
                 _ => I::Call(l.eq_fn(t)?),
             };
             code.push(test);
             Ok(())
         };
         match layout::shape(self.world, ty)? {
+            Shape::Scalar(Scalar::F32) => {
+                push_f32(&mut code, a);
+                push_f32(&mut code, b);
+                code.push(I::F32Eq);
+            }
             Shape::Scalar(Scalar::F64) => code.extend([
                 I::LocalGet(a),
                 I::F64ReinterpretI64,
@@ -1517,6 +1528,7 @@ impl<'a> Lowerer<'a> {
                 Value::UInt(n, _),
             ) => n,
             (Shape::Scalar(Scalar::Bool), Value::Bool(b)) => u64::from(b),
+            (Shape::Scalar(Scalar::F32), Value::Float32(n)) => u64::from(n.to_bits()),
             (Shape::Scalar(Scalar::F64), Value::Float(n)) => n.to_bits(),
             (Shape::Scalar(Scalar::Unit), Value::Tuple(values)) if values.is_empty() => 0,
             (Shape::Tuple(types), Value::Tuple(values)) => {
@@ -3265,6 +3277,13 @@ impl<'l, 'a> Emit<'l, 'a> {
                 let s = layout::shape(self.l.world, ty)?.scalar();
                 self.get(v);
                 match (l, s) {
+                    (Literal::Float(_), Some(Scalar::F32)) => {
+                        self.code.extend(F32_FROM_WORD);
+                        let c = self.constant_bits(l, ty)?;
+                        self.push(I::I64Const(c));
+                        self.code.extend(F32_FROM_WORD);
+                        self.push(I::F32Eq);
+                    }
                     (Literal::Float(x), _) => {
                         self.code
                             .extend([I::F64ReinterpretI64, I::F64Const((*x).into()), I::F64Eq])
@@ -3396,6 +3415,9 @@ impl<'l, 'a> Emit<'l, 'a> {
                 return Err(WasmError::Invalid(format!("literal {n} does not fit {ty}")));
             }
             Literal::Bool(b) => i64::from(*b),
+            Literal::Float(x) if FloatKind::from_type(ty) == Some(FloatKind::F32) => {
+                i64::from((*x as f32).to_bits())
+            }
             Literal::Float(x) => x.to_bits() as i64,
             Literal::String(_) => return Err(self.err(Unsupported::String, "string literal")),
             Literal::ByteString(_) => {
@@ -3449,19 +3471,10 @@ impl<'l, 'a> Emit<'l, 'a> {
         use crate::numeric::IntegerKind as K;
 
         let (source, from) = match from {
-            Scalar::F64 => {
+            Scalar::F32 | Scalar::F64 => {
                 let local = self.local();
-                let trunc = if to.signed() {
-                    I::I64TruncSatF64S
-                } else {
-                    I::I64TruncSatF64U
-                };
-                self.code.extend([
-                    I::LocalGet(source),
-                    I::F64ReinterpretI64,
-                    trunc,
-                    I::LocalSet(local),
-                ]);
+                self.float_trunc_sat(source, from, to.signed());
+                self.push(I::LocalSet(local));
                 (local, if to.signed() { K::I64 } else { K::U64 })
             }
             scalar => (
@@ -3625,6 +3638,19 @@ impl<'l, 'a> Emit<'l, 'a> {
                         self.scalar_of(&ty)?;
                         self.saturating_conversion(x, s, to)?;
                     }
+                    (_, Scalar::F32 | Scalar::F64)
+                        if let Some(to) = float::saturating_conversion(op) =>
+                    {
+                        self.scalar_of(&ty)?;
+                        self.saturating_conversion(x, s, to)?;
+                    }
+                    (_, _) if let Some((_, to)) = float::float_conversion(op) => {
+                        self.float_conversion(x, s, to)?;
+                    }
+                    (_, _) if float::bits_intrinsic(op).is_some() => {
+                        // A checked bit reinterpretation already carries the right word.
+                        self.get(x);
+                    }
                     ("~", s) if let Some(kind) = s.integer_kind() => {
                         let mask = if kind.signed() {
                             -1
@@ -3644,6 +3670,10 @@ impl<'l, 'a> Emit<'l, 'a> {
                         I::F64Neg,
                         I::I64ReinterpretF64,
                     ]),
+                    ("-", Scalar::F32) => {
+                        self.code
+                            .extend([I::LocalGet(x), I::I64Const(F32_SIGN_MASK), I::I64Xor])
+                    }
                     ("-", s) if let Some(kind) = s.integer_kind().filter(|k| k.signed()) => {
                         self.code.extend([
                             I::LocalGet(x),
@@ -4334,6 +4364,9 @@ impl<'l, 'a> Emit<'l, 'a> {
         s1: Scalar,
         s2: Scalar,
     ) -> Result<u32, WasmError> {
+        if s1 == Scalar::F32 || s2 == Scalar::F32 {
+            return self.f32_binary(op, x, y);
+        }
         let d = self.local();
         if s1 == Scalar::F64 || s2 == Scalar::F64 {
             let f = |c: &mut Vec<I<'static>>| {

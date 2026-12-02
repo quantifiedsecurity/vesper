@@ -134,6 +134,13 @@ impl Wit {
                 Scalar::U16 => "u16".into(),
                 Scalar::U8 => "u8".into(),
                 Scalar::Bool => "bool".into(),
+                Scalar::F32 => {
+                    return Err(WasmError::unsupported(
+                        Unsupported::Float32,
+                        "",
+                        "float kind f32",
+                    ));
+                }
                 Scalar::F64 => "f64".into(),
                 Scalar::Unit | Scalar::Never => {
                     return Err(export_err(format!("{ty} inside an exported aggregate")));
@@ -457,7 +464,7 @@ fn core_scalar(s: Scalar) -> Option<ValType> {
         | Scalar::I8
         | Scalar::Bool => Some(ValType::I32),
         Scalar::F64 => Some(ValType::F64),
-        Scalar::Unit | Scalar::Never => None,
+        Scalar::F32 | Scalar::Unit | Scalar::Never => None,
     }
 }
 

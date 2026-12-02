@@ -1,8 +1,9 @@
 //! The uniform value representation: every Vesper value is one Wasm `i64`.
 //!
 //! Narrow integers are sign- or zero-extended, wider integers occupy the
-//! full word, `bool` is 0 or 1, `Unit`/`Never` are 0, `f64` is its IEEE bits and
-//! every aggregate is a pointer into linear memory. An aggregate block is a
+//! full word, `bool` is 0 or 1, `Unit`/`Never` are 0, and floats are their IEEE bits
+//! (`f32` zero-extended). Aggregates are pointers into linear memory.
+//! An aggregate block is a
 //! sequence of 8-byte slots: tuples and structs store their fields in
 //! declaration order; an enum stores its variant index in slot 0 and the
 //! variant's fields after it. A `String` is a pointer to its byte length
@@ -41,6 +42,7 @@ pub(crate) enum Scalar {
     U16,
     U8,
     Bool,
+    F32,
     F64,
     Unit,
     Never,
@@ -111,17 +113,11 @@ pub(crate) fn shape(world: &World, ty: &Type) -> Result<Shape, WasmError> {
             "u16" => Shape::Scalar(Scalar::U16),
             "u8" => Shape::Scalar(Scalar::U8),
             "bool" => Shape::Scalar(Scalar::Bool),
+            "f32" => Shape::Scalar(Scalar::F32),
             "f64" => Shape::Scalar(Scalar::F64),
             "Unit" => Shape::Scalar(Scalar::Unit),
             "Never" => Shape::Scalar(Scalar::Never),
             "String" => Shape::Str,
-            "f32" => {
-                return Err(WasmError::unsupported(
-                    Unsupported::Float32,
-                    "",
-                    "float kind f32".to_string(),
-                ));
-            }
             n if crate::numeric::is_integer_name(n) => {
                 return Err(WasmError::unsupported(
                     Unsupported::IntegerWidth,
