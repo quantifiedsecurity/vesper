@@ -16,6 +16,13 @@ Sections 2.2, 5.6, 7.3, 7.8, 8.6, 19.2, 21.2, and 39.1 incorporate the supplied 
 
 The owner approved the updated implementation account on 1 December 2026.
 
+The following additional implementation results are submitted for owner review.
+
+- The Rust front end preserves evaluation order and operand widths for suspending `f32` and `f64` arithmetic and comparisons. A loop over an immutable fixed array can resume, destructure copy elements, and reuse the array after the loop. Evaluator and native tests cover both paths.
+- Standalone Stage 2 specializes static `IntoStream` and `Stream` methods when it can infer their type parameters from the receiver and satisfy their mode bounds. Examples include `once[u64]`, `repeat_n[u64]`, and user-defined conversions and cursors. The effect check uses the specialized method signature.
+- Wasm generator frames can hold `i8`, `i16`, `i32`, and `u16` values across a step. The Wasm component export restrictions still apply to public signatures.
+- Both Lean extractors model checked integer addition, subtraction, and multiplication in generator steps with a closed `Fail[ArithOverflow]` effect. The cyclic generator certificate also checks that each published resume label has a dispatch arm and that polling the fused frame takes a direct completion path. Its scope is the projected PlaceIR graph of the tested generator.
+
 Standalone Stage 2 lowers affine inline generators, including nested bodies, and snapshots typed copy captures by value. Mutable captures become private locals. A nested constructor forwards captures through enclosing inline generators, and inner declarations shadow enclosing bindings. Inherent generator methods support nongeneric copy receivers. Inferred and non-copy inline captures, generic enclosing scopes, and generic receivers still need lowering support. Captures from exclusive loans are rejected.
 
 Standalone named generators can store a preceding non-generic copy ADT with scalar or tuple fields in a parameter or local slot. The lowering checks the individual fields and rejects second-class views. Owned `ChunkSeq` parameters and locals with copy elements move into and out of affine frames across resumption. Borrowed sequence parameters are rejected. Delegation supports known, earlier same-module nongeneric affine generator constructors, including direct `Fail` propagation and owned sequence items, and polling a mutable parent-owned local cursor with a fresh loan for each step.
@@ -32,7 +39,7 @@ The Lean extractors preserve `inout` state on pure early return. Scoped extracti
 
 The stream package tests exercise sources, adapters, terminal folds, sinks, and push transducers. Standalone prelude tests exercise the generated `Stream`, `EffStream`, and `TryStream` conformances and call implicit `IntoStream` and `Sink` methods. Core comprehension tests cover `count` and `collect` over sequence and stream sources. Formatter and Chroma tests check contextual generator syntax. The TextMate grammar recognizes contextual generator headers, `yield` with an operand, and `yield from`. Bare `yield;` in TextMate remains open.
 
-Flux's ingestion tests cover bounded pull batches, a preserved source tail, producer and batch rejection before consolidation, successful push consolidation, and explicit frontier retirement. Owner review is requested for the pull consumption and push resumption rules.
+Flux's ingestion tests cover bounded pull batches, a preserved source tail, producer and batch rejection before consolidation, successful push consolidation, and explicit frontier retirement. A native acceptance test feeds pull and push updates to the public Z-set equijoin and checks the joined row and its signed weight. Owner review is requested for the pull consumption and push resumption rules.
 
 ## Corrected in the manuscript
 
