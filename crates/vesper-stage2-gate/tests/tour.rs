@@ -31,6 +31,20 @@ const CASES: &[(&str, &str)] = &[
         r#"not json"#,
         r#"{"ok":false,"output":"Invalid Vesper tour request."}"#,
     ),
+    (
+        r#"{"source":"fn main() -> i64 { 42 }","mode":"check"}"#,
+        r#"{"ok":true,"output":"Source checks successfully."}"#,
+    ),
+    // Columns count characters, ranges count UTF-16 units.
+    (
+        "{\"source\":\"// \u{1F600}\\nfn main() -> i64 { true }\",\"mode\":\"check\"}",
+        "{\"ok\":false,\"output\":\"2:20  E0200  expected i64, found bool\\n2:18  E0200  expected i64, found bool\\n\",\"diagnostics\":[{\"code\":\"E0200\",\"message\":\"expected i64, found bool\",\"start\":25,\"end\":29},{\"code\":\"E0200\",\"message\":\"expected i64, found bool\",\"start\":23,\"end\":31}]}",
+    ),
+    // A `sugar` source is declined until the expansion is ported.
+    (
+        r#"{"source":"sugar s: infix(`.+`, additive, left) {}","mode":"check"}"#,
+        r#"{"ok":false,"output":"The 'check' mode is not available in this build of the tour yet."}"#,
+    ),
 ];
 
 /// The tour module, instantiated: `call` runs one request.

@@ -1,0 +1,247 @@
+// The tour's `check` mode (src/browser_tour.rs `Mode::Check` and
+// `diagnostics`): @vesper/check-diagnostics' fields rendered as the
+// tour's response.
+//
+// The output text is one `line:column  code  message` line per
+// diagnostic (columns count characters). The `diagnostics` array gives
+// each one's range in UTF-16 units, as the editor reads them, and its
+// related labels.
+use @vesper/check-diagnostics::{CheckedFields, checked_fields, is_clean_decline};
+use @vesper/check-lower-input::{post_checks_from_source};
+use self::json::{put_decimal, put_string, response};
+
+// `CheckedFields::Fields` words are u64 little-endian.
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+// `push_diag_fields`: the help flag word that says a help text follows.
+const HELP_PRESENT: u64 = 1;
+
+const NEWLINE: u8 = 10;
+// Punctuation bytes of the text lines and the JSON array.
+const COLON: u8 = 58;
+const COMMA: u8 = 44;
+const CLOSE_BRACE: u8 = 125;
+const CLOSE_BRACKET: u8 = 93;
+// A UTF-8 continuation byte is `10xxxxxx`.
+const CONTINUATION_MASK: u8 = 192;
+const CONTINUATION_TAG: u8 = 128;
+// A four-byte sequence's lead byte starts at `11110000`; it is two UTF-16
+// units, every other character is one.
+const FOUR_BYTE_LEAD: u8 = 240;
+const UTF16_PAIR: u64 = 2;
+
+const SUCCESS_TEXT: Str = "Source checks successfully.";
+// The Rust tour expands `sugar` items before it checks. The Vesper checker
+// does not, so it would report the sugared syntax as errors: a source that
+// mentions the keyword is declined (conservatively, comments included)
+// until the expansion is ported.
+const SUGAR_KEYWORD: Str = "sugar";
+
+fn mentions_sugar(in source: Slice[u8]) -> bool {
+    let word = SUGAR_KEYWORD.as_bytes();
+    if source.len() < word.len() {
+        return false;
+    }
+    for i in 0..wrapping_add(wrapping_sub(source.len(), word.len()), 1) {
+        let mut same = true;
+        for k in 0..word.len() {
+            if source.try_get(wrapping_add(i, k)).unwrap_or(0) != word.try_get(k).unwrap_or(0) {
+                same = false;
+            }
+        }
+        if same {
+            return true;
+        }
+    }
+    false
+}
+
+// One diagnostic's bytes, read from `CheckedFields::Fields`.
+struct Cursor {
+    pos: u64
+}
+
+fn read_word(in b: Slice[u8], inout c: Cursor) -> u64 {
+    let mut value: u64 = 0;
+    for k in 0..WORD_BYTES {
+        let byte = widen_u64(b.try_get(wrapping_add(c.pos, k)).unwrap_or(0));
+        value = value | (byte << wrapping_mul(k, BYTE_BITS));
+    }
+    c.pos = wrapping_add(c.pos, WORD_BYTES);
+    value
+}
+
+// A length-prefixed byte string, as the range it occupies in `b`.
+fn read_range(in b: Slice[u8], inout c: Cursor) -> (u64, u64) {
+    let len = read_word(in b, inout c);
+    let start = c.pos;
+    c.pos = wrapping_add(c.pos, len);
+    (start, wrapping_add(start, len))
+}
+
+fn is_continuation(b: u8) -> bool {
+    (b & CONTINUATION_MASK) == CONTINUATION_TAG
+}
+
+// `offset` clamped to the source and moved back to a character boundary
+// (`floor_char_boundary`).
+fn floor_boundary(in source: Slice[u8], offset: u64) -> u64 {
+    let mut at = offset;
+    if at > source.len() {
+        at = source.len();
+    }
+    loop {
+        if at == 0 {
+            break;
+        }
+        if !is_continuation(source.try_get(at).unwrap_or(0)) {
+            break;
+        }
+        at = wrapping_sub(at, 1);
+    }
+    at
+}
+
+// `test_discovery::location`: the 1-based line and the 1-based character
+// column of `offset`.
+fn location(in source: Slice[u8], offset: u64) -> (u64, u64) {
+    let end = floor_boundary(in source, offset);
+    let mut line: u64 = 1;
+    let mut column: u64 = 1;
+    for i in 0..end {
+        let b = source.try_get(i).unwrap_or(0);
+        if b == NEWLINE {
+            line = wrapping_add(line, 1);
+            column = 1;
+        } else if !is_continuation(b) {
+            column = wrapping_add(column, 1);
+        }
+    }
+    (line, column)
+}
+
+// `offset` in UTF-16 units (`encode_utf16().count()` of the prefix).
+fn utf16_offset(in source: Slice[u8], offset: u64) -> u64 {
+    let end = floor_boundary(in source, offset);
+    let mut units: u64 = 0;
+    for i in 0..end {
+        let b = source.try_get(i).unwrap_or(0);
+        if b >= FOUR_BYTE_LEAD {
+            units = wrapping_add(units, UTF16_PAIR);
+        } else if !is_continuation(b) {
+            units = wrapping_add(units, 1);
+        }
+    }
+    units
+}
+
+fn put_range(inout r#out: ChunkSeq[u8], in b: Slice[u8], a: u64, z: u64) {
+    r#out.extend(in b[a..z]);
+}
+
+fn put_field_decimal(inout r#out: ChunkSeq[u8], in key: Str, n: u64) {
+    r#out.extend(in key.as_bytes());
+    put_decimal(inout r#out, n);
+}
+
+// The response of a source with `count` diagnostics in `fields`.
+fn render(in source: Slice[u8], count: u64, in fields: Slice[u8]) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    let mut json = ChunkSeq::new[u8]();
+    let mut c = Cursor { pos: 0 };
+    // The count word comes first.
+    read_word(in fields, inout c);
+    for d in 0..count {
+        let (ca, cz) = read_range(in fields, inout c);
+        let (ma, mz) = read_range(in fields, inout c);
+        let start = read_word(in fields, inout c);
+        let end = read_word(in fields, inout c);
+        let related = read_word(in fields, inout c);
+        let (line, column) = location(in source, start);
+        put_decimal(inout text, line);
+        text.push(COLON);
+        put_decimal(inout text, column);
+        text.extend(in "  ".as_bytes());
+        put_range(inout text, in fields, ca, cz);
+        text.extend(in "  ".as_bytes());
+        put_range(inout text, in fields, ma, mz);
+        text.push(NEWLINE);
+        if d != 0 {
+            json.push(COMMA);
+        }
+        json.extend(in "{\"code\":".as_bytes());
+        put_string(inout json, in fields[ca..cz]);
+        json.extend(in ",\"message\":".as_bytes());
+        put_string(inout json, in fields[ma..mz]);
+        put_field_decimal(inout json, in ",\"start\":", utf16_offset(in source, start));
+        put_field_decimal(inout json, in ",\"end\":", utf16_offset(in source, end));
+        if related != 0 {
+            json.extend(in ",\"related\":[".as_bytes());
+        }
+        for j in 0..related {
+            let rs = read_word(in fields, inout c);
+            let re = read_word(in fields, inout c);
+            let (la, lz) = read_range(in fields, inout c);
+            if j != 0 {
+                json.push(COMMA);
+            }
+            json.extend(in "{\"message\":".as_bytes());
+            put_string(inout json, in fields[la..lz]);
+            put_field_decimal(inout json, in ",\"start\":", utf16_offset(in source, rs));
+            put_field_decimal(inout json, in ",\"end\":", utf16_offset(in source, re));
+            json.push(CLOSE_BRACE);
+        }
+        if related != 0 {
+            json.push(CLOSE_BRACKET);
+        }
+        json.push(CLOSE_BRACE);
+        let help = read_word(in fields, inout c);
+        if help == HELP_PRESENT {
+            read_range(in fields, inout c);
+        }
+    }
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in "{\"ok\":false,\"output\":".as_bytes());
+    put_string(inout r#out, in text.as_slice());
+    r#out.extend(in ",\"diagnostics\":[".as_bytes());
+    r#out.extend(in json.as_slice());
+    r#out.extend(in "]}".as_bytes());
+    r#out
+}
+
+fn fields_response(in source: Str, count: u64, in bytes: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    if count == 0 {
+        response(true, in SUCCESS_TEXT.as_bytes())
+    } else {
+        render(in source.as_bytes(), count, in bytes.as_slice())
+    }
+}
+
+// What `check` answers for `source`: `Some(response)`, or `None` when the
+// Vesper checker declines the source (its chain does not compute it).
+// `parses` says the formatter's parser accepts the source: the Vesper
+// checker repairs a syntax error silently where the Rust tour reports it,
+// so a source with one is declined.
+// A front end with no diagnostics hands over to the post checks
+// (`check::check_core`'s later rules), as @vesper/cli's front end does.
+pub fn check_response(in source: Str, parses: bool) -> Option[ChunkSeq[u8]] {
+    if !parses || mentions_sugar(in source.as_bytes()) {
+        return Option::None;
+    }
+    match checked_fields(in source) {
+        CheckedFields::Fields(count, bytes) => {
+            Option::Some(fields_response(in source, count, in bytes))
+        },
+        CheckedFields::Declined(reason) => {
+            if !is_clean_decline(in reason.as_slice()) {
+                return Option::None;
+            }
+            match post_checks_from_source(in source) {
+                CheckedFields::Fields(count, bytes) => {
+                    Option::Some(fields_response(in source, count, in bytes))
+                },
+                CheckedFields::Declined(_why) => Option::None,
+            }
+        },
+    }
+}

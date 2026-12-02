@@ -17,6 +17,10 @@ import { tourPrograms } from './tour-programs.mjs';
 const MODES = ['run', 'check', 'test', 'test-case', 'check-tests', 'macro', 'expand', 'lean', 'format', 'highlight'];
 // The modes whose engines @vesper/tour has in Vesper.
 const PORTED_MODES = new Set(['format']);
+// Modes @vesper/tour serves for some sources and declines for the rest
+// ("not available"): a decline is counted apart, any other difference fails.
+const PARTIAL_MODES = new Set(['check']);
+const DECLINED_TEXT = 'is not available in this build';
 const SHOWN_DIFFERENCES = 5;
 const SHOWN_SOURCE_CHARS = 80;
 const SHOWN_RESPONSE_CHARS = 200;
@@ -53,19 +57,21 @@ export async function compareTour(rustPath, stage2Path) {
   for (const mode of MODES) {
     const differences = [];
     let matched = 0;
+    let declined = 0;
     for (const request of requests.filter(r => r.mode === mode)) {
       const want = JSON.stringify(evaluate(rust, request));
       // A fresh instance per request, as the Stage 2 heap only grows.
       const got = JSON.stringify(evaluate((await WebAssembly.instantiate(stage2)).exports, request));
       if (want === got) matched += 1;
+      else if (PARTIAL_MODES.has(mode) && got.includes(DECLINED_TEXT)) declined += 1;
       else differences.push({
         source: request.source.slice(0, SHOWN_SOURCE_CHARS),
         want: want.slice(0, SHOWN_RESPONSE_CHARS),
         got: got.slice(0, SHOWN_RESPONSE_CHARS),
       });
     }
-    const ported = PORTED_MODES.has(mode);
-    console.log(`Stage 2 tour ${mode}: ${matched} match, ${differences.length} differ${ported ? '' : ' (not ported yet)'}`);
+    const ported = PORTED_MODES.has(mode) || PARTIAL_MODES.has(mode);
+    console.log(`Stage 2 tour ${mode}: ${matched} match, ${differences.length} differ${declined ? `, ${declined} declined` : ''}${ported ? '' : ' (not ported yet)'}`);
     if (ported && differences.length) {
       failed = true;
       for (const difference of differences.slice(0, SHOWN_DIFFERENCES)) console.log(JSON.stringify(difference, null, 2));
