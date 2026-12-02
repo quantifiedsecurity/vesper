@@ -138,6 +138,52 @@ fn first_dest_at(in f: Func, i: u32, d: u64) -> bool {
     true
 }
 
+// `cfg_of` into the buffers of `cfg` and `fill` (the same result), for a
+// pass that rebuilds the graph after each edit: the heap is only ever
+// reset in segments, so a fresh graph per edit leaks `blocks + edges`
+// words each time, which a large body (`Body::inst`) multiplies by its
+// edited blocks.
+fn cfg_refill(in f: Func, inout cfg: Cfg, inout fill: ChunkSeq[u64]) {
+    let nb = f.nblocks();
+    let ni = f.ninsts();
+    cfg.at.clear();
+    cfg.at.resize(inc(nb), 0);
+    for i0 in 0..ni {
+        let i = n32(i0);
+        if !is_terminator_in_layout(in f, i) {
+            continue;
+        }
+        for d in 0..f.ndests(i) {
+            if first_dest_at(in f, i, d) {
+                let slot = inc(w(f.dest_block(i, d)));
+                let ok = cfg.at.try_set(slot, inc(cfg.at.try_get(slot).unwrap_or(0)));
+            }
+        }
+    }
+    for b in 0..nb {
+        let sum = wrapping_add(cfg.at.try_get(b).unwrap_or(0), cfg.at.try_get(inc(b)).unwrap_or(0));
+        let ok = cfg.at.try_set(inc(b), sum);
+    }
+    fill.clear();
+    fill.extend(in cfg.at.as_slice());
+    cfg.inst.clear();
+    cfg.inst.resize(cfg.at.try_get(nb).unwrap_or(0), NONE);
+    for i0 in 0..ni {
+        let i = n32(i0);
+        if !is_terminator_in_layout(in f, i) {
+            continue;
+        }
+        for d in 0..f.ndests(i) {
+            if first_dest_at(in f, i, d) {
+                let b = w(f.dest_block(i, d));
+                let slot = fill.try_get(b).unwrap_or(0);
+                let ok = cfg.inst.try_set(slot, i);
+                let ok2 = fill.try_set(b, inc(slot));
+            }
+        }
+    }
+}
+
 pub fn cfg_of(in f: Func) -> Cfg {
     let nb = f.nblocks();
     let ni = f.ninsts();
@@ -660,6 +706,7 @@ fn pure_test_op(op: u64) -> bool {
 // each incoming edge where a dominating branch already decided the test.
 pub fn thread_decided_branches(inout f: Func) {
     let mut cfg = cfg_of(in f);
+    let mut fill: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut outside = ChunkSeq::new[u8]();
     outside.resize(f.nvalues(), 0);
     let blocks = layout_blocks(in f);
@@ -776,7 +823,7 @@ pub fn thread_decided_branches(inout f: Func) {
             }
         }
         if changed {
-            cfg = cfg_of(in f);
+            cfg_refill(in f, inout cfg, inout fill);
         }
     }
 }
