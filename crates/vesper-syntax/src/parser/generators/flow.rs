@@ -1087,7 +1087,7 @@ impl<'a> Bindings<'a> {
                 self.rename(body, &names);
                 self.prepend(value, prelude);
             }
-            ExprKind::For { pat, iter, body } if contains_yield(body) => {
+            ExprKind::For { pat, iter, body } if contains_yield(body) || contains_yield(iter) => {
                 let source_suspends = contains_yield(iter);
                 if source_suspends {
                     self.rename(iter, names);

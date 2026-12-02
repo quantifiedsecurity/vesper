@@ -526,6 +526,39 @@ gen fn items() -> u64 {
 }
 
 #[test]
+fn generator_suspends_in_sources_of_ordinary_loop_bodies() {
+    let source = r#"
+gen fn child() -> u64 { yield 11; yield 100; }
+fn sequence() -> ChunkSeq[u64] {
+    let mut items = ChunkSeq::new[u64]();
+    items.push(12);
+    items.push(13);
+    items
+}
+gen fn parent() -> u64 {
+    let mut total: u64 = 0;
+    for item in { yield 2; child() } {
+        total = wrapping_add(total, item);
+        break;
+    }
+    for item in { yield 4; sequence() } {
+        total = wrapping_add(total, item);
+    }
+    yield total;
+}
+fn main() -> u64 {
+    let mut cursor = parent();
+    let first = cursor.next().unwrap_or(100);
+    let second = cursor.next().unwrap_or(100);
+    let third = cursor.next().unwrap_or(100);
+    let fused = cursor.next().unwrap_or(0);
+    wrapping_add(first, wrapping_add(second, wrapping_add(third, fused)))
+}
+"#;
+    assert_eq!(differential("generator_ordinary_loop_body", source), 42);
+}
+
+#[test]
 fn generator_suspends_in_range_loops_and_stops_at_the_integer_limit() {
     let source = r#"
 gen fn items() -> u64 {
