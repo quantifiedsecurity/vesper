@@ -6,6 +6,7 @@ live body byte for byte. Each contract must also refute a deliberate mutation.
 The report locates the postcondition in the original production source.
 """
 
+load("./lib/verify-comments.axl", "adjacent_clauses")
 load("./bounded-stdio.axl", "bounded_run", "utf8")
 load("./lib/bazel_exec.axl", "executable")
 load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
@@ -13,7 +14,6 @@ load("./lib/strict-json.axl", "decode_object")
 
 _CLI_TARGET = "//:cli_wasm"
 _NATIVE_REPORT = "vesper.native-verification/1"
-_CLAUSE_PREFIX = "// @verify "
 _POSTCONDITION_PREFIX = "ensures "
 _POSTCONDITION_FAILURE = "E0701"
 _VERIFIED = "verified"
@@ -69,18 +69,9 @@ def _source(ctx, root, path, signature, original, replacement):
     if len(parts) != 2 or "\n}\n" not in parts[1]:
         fail("Expected one standalone body for %s in %s" % (signature, path))
     before = parts[0].removeprefix("\n")
-    end = len(bytes(before))
-    clauses = []
-    ensures = []
-    for line in reversed(before.split("\n")):
-        if not line.startswith(_CLAUSE_PREFIX):
-            break
-        clause = line.removeprefix(_CLAUSE_PREFIX)
-        clauses.append(clause)
-        if clause.startswith(_POSTCONDITION_PREFIX):
-            ensures.append((clause, {"start": end - len(bytes(clause)), "end": end}))
-        end -= len(bytes(line)) + 1
-    clauses = list(reversed(clauses))
+    rows = adjacent_clauses(before, "")
+    clauses = [row["text"] for row in rows]
+    ensures = [(row["text"], {"start": row["start"], "end": row["end"]}) for row in rows if row["text"].startswith(_POSTCONDITION_PREFIX)]
     if len(ensures) != 1:
         fail("Expected one adjacent postcondition for %s in %s" % (signature, path))
     header = signature + "\n    " + "\n    ".join(clauses) + "\n{"
@@ -104,8 +95,8 @@ def _require_outcome(ctx, directory, wasmtime, artifact, name, source, expected,
     if report.get("schema") != _NATIVE_REPORT or report.get("status") != expected:
         fail("Expected %s for %s, got %s" % (expected, name, utf8(result.stdout)))
     if postcondition:
-        start = source.find(postcondition)
-        if start < 0 or report.get("code") != _POSTCONDITION_FAILURE or report.get("start") != start or report.get("end") != start + len(postcondition):
+        start = len(bytes(source.partition(postcondition)[0])) if postcondition in source else -1
+        if start < 0 or report.get("code") != _POSTCONDITION_FAILURE or report.get("start") != start or report.get("end") != start + len(bytes(postcondition)):
             fail("The mutation did not refute the specified postcondition for " + name)
 
 def _verify(ctx: TaskContext) -> int:

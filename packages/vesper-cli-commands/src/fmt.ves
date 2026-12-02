@@ -11,7 +11,7 @@ use @vesper-std/fs::{
 };
 use @vesper-std/fs::walk::{Entries, entry_count, entry_start, entry_end, entry_kind, list_dir_path};
 use @vesper/fmt::{
-    FmtFail, format, format_recovery, recovery_ok, recovery_error, recovery_output,
+    FmtFail, format, format_comments, format_recovery, recovery_ok, recovery_error, recovery_output,
     recovery_changed, recovery_edits, fail_code, fail_offset
 };
 use super::{
@@ -64,7 +64,7 @@ fn stat_edits() -> u64 {
 }
 
 fn fmt_help() -> Str {
-    "Usage: vesper fmt [PATH...] [--recovery] [--check] [--json]\n\nWith no PATH the current directory is formatted. Directories are walked for .ves files in sorted\norder without following symlinks, skipping hidden, target/ and bazel-* directories.\nFormat supported Vesper source and expression macros with a canonical 100-column ribbon.\nRecovery mode formats only complete functions and preserves damaged or opaque source bytes.\nCheck mode never writes and exits nonzero when formatting is needed.\nInputs are bounded to 256 KiB regular UTF-8 files without final symlinks.\nDefault mode rejects invalid/incomplete source; failures always leave input unchanged.\nToken/string/comment bytes are preserved; indivisible leaves may exceed 100 columns.\n"
+    "Usage: vesper fmt [PATH...] [--recovery | --proof-comments] [--check] [--json]\n\nWith no PATH the current directory is formatted. Directories are walked for .ves files in sorted\norder without following symlinks, skipping hidden, target/ and bazel-* directories.\nFormat supported Vesper source and expression macros with a canonical 100-column ribbon.\nRecovery mode formats only complete functions and preserves damaged or opaque source bytes.\nProof-comment mode formats standalone // @verify clauses and wraps long expressions with an indented // @verify continuation.\nCheck mode never writes and exits nonzero when formatting is needed.\nInputs are bounded to 256 KiB regular UTF-8 files without final symlinks.\nDefault mode rejects invalid/incomplete source; failures always leave input unchanged.\nToken/string/comment bytes are preserved; indivisible leaves may exceed 100 columns.\n"
 }
 
 // A list of paths in one byte arena: path `i` is `bytes[start(i)..ends[i]]`.
@@ -123,8 +123,18 @@ fn status_name(status: u32) -> Str {
     }
 }
 
-fn mode_name(recovery: bool) -> Str {
-    if recovery { "recovery" } else { "source" }
+copy enum FormatMode {
+    Source,
+    Recovery,
+    ProofComments
+}
+
+fn mode_name(mode: FormatMode) -> Str {
+    match mode {
+        FormatMode::Recovery => "recovery",
+        FormatMode::Source => "source",
+        FormatMode::ProofComments => "proof-comments"
+    }
 }
 
 // One file's `format_file` report (its keys sorted, as serde_json's map
@@ -134,7 +144,7 @@ fn file_report(
     status: u32,
     in stats: Slice[u64],
     check: bool,
-    recovery: bool,
+    mode: FormatMode,
     in path: Slice[u8],
     entry: bool
 ) {
@@ -150,7 +160,7 @@ fn file_report(
     json_key(inout r#out, in "input_bytes", false);
     push_decimal(inout r#out, span_at(in stats, stat_input_bytes()));
     json_key(inout r#out, in "mode", false);
-    json_string(inout r#out, in mode_name(recovery).as_bytes());
+    json_string(inout r#out, in mode_name(mode).as_bytes());
     json_key(inout r#out, in "output_bytes", false);
     push_decimal(inout r#out, span_at(in stats, stat_output_bytes()));
     if entry {
@@ -540,8 +550,8 @@ fn fmt_run_failed(f: FmtFail) -> FmtRun {
     FmtRun { ok: false, fail: f, output: ChunkSeq::new[u8](), changed: false, edits: 0 }
 }
 
-fn fmt_run(in text: Str, recovery: bool) -> FmtRun {
-    if recovery {
+fn fmt_run(in text: Str, mode: FormatMode) -> FmtRun {
+    if mode == FormatMode::Recovery {
         let r = format_recovery(
             in text,
             FMT_LIMIT_INPUT,
@@ -564,15 +574,19 @@ fn fmt_run(in text: Str, recovery: bool) -> FmtRun {
         };
     }
     handle Fail[FmtFail] in {
-        let output = format(
-            in text,
-            FMT_LIMIT_INPUT,
-            FMT_LIMIT_OUTPUT,
-            FMT_LIMIT_TOKENS,
-            FMT_LIMIT_NODES,
-            FMT_LIMIT_DEPTH,
-            FMT_LIMIT_WORK
-        );
+        let output = if mode == FormatMode::ProofComments {
+            format_comments(in text, FMT_LIMIT_INPUT, FMT_LIMIT_OUTPUT)
+        } else {
+            format(
+                in text,
+                FMT_LIMIT_INPUT,
+                FMT_LIMIT_OUTPUT,
+                FMT_LIMIT_TOKENS,
+                FMT_LIMIT_NODES,
+                FMT_LIMIT_DEPTH,
+                FMT_LIMIT_WORK
+            )
+        };
         let changed = !eq(in output.as_slice(), in text);
         FmtRun {
             ok: true,
@@ -694,7 +708,7 @@ fn fmt_replace(
 fn fmt_steps(
     in path: Slice[u8],
     check: bool,
-    recovery: bool,
+    mode: FormatMode,
     next: u64
 ) -> FmtDone eff [Ffi[StdFs], Ffi[StdEnv], Fail[FmtStop]] {
     let input = fmt_open(in path);
@@ -702,14 +716,14 @@ fn fmt_steps(
         Option::Some(t) => t,
         Option::None => return Fail::raise(fmt_stop(FMT_NOT_UTF8)),
     };
-    let run = fmt_run(in text.as_str(), recovery);
+    let run = fmt_run(in text.as_str(), mode);
     if !run.ok {
         return Fail::raise(FmtStop {
             code: FMT_FORMATTER,
             io_error: IoError { kind: 0, os: 0 },
             fmt: fail_code(run.fail),
             offset: fail_offset(run.fail),
-            recovery: recovery,
+            recovery: mode == FormatMode::Recovery,
         });
     }
     let changed = run.changed;
@@ -730,7 +744,7 @@ fn fmt_steps(
         changed: changed,
         input_bytes: input.bytes.len(),
         output_bytes: output.len(),
-        has_edits: recovery,
+        has_edits: mode == FormatMode::Recovery,
         edits: run.edits,
     }
 }
@@ -765,13 +779,13 @@ fn fmt_message(inout r#out: ChunkSeq[u8], stop: FmtStop) eff [Ffi[StdFs]] {
 fn format_one(
     in path: Slice[u8],
     check: bool,
-    recovery: bool,
+    mode: FormatMode,
     inout stats: ChunkSeq[u64],
     inout err: ChunkSeq[u8],
     next: u64
 ) -> u32 eff [Ffi[StdFs], Ffi[StdEnv]] {
     let done = handle Fail[FmtStop] in {
-        fmt_steps(in path, check, recovery, next)
+        fmt_steps(in path, check, mode, next)
     } with {
         return v => v,
         raise(e, _) =>
@@ -855,7 +869,7 @@ pub fn run_fmt(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[PrintFai
     // `execute`.
     let mut paths = paths_new();
     let mut check = false;
-    let mut recovery = false;
+    let mut mode = FormatMode::Source;
     let mut positional = false;
     for i in 1..n {
         let arg_buf = arg(in args, i);
@@ -867,8 +881,20 @@ pub fn run_fmt(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[PrintFai
                 taken = true;
             } else if eq(in arg_text, in "--json") {
                 taken = true;
-            } else if eq(in arg_text, in "--recovery") {
-                recovery = true;
+            } else if eq(in arg_text, in "--recovery") || eq(in arg_text, in "--proof-comments") {
+                let selected = if eq(in arg_text, in "--recovery") {
+                    FormatMode::Recovery
+                } else {
+                    FormatMode::ProofComments
+                };
+                if mode != FormatMode::Source && mode != selected {
+                    return fmt_failed(
+                        in "--proof-comments and --recovery select different formatting modes"
+                            .as_bytes(),
+                        json
+                    );
+                }
+                mode = selected;
                 taken = true;
             } else if eq(in arg_text, in "--") {
                 positional = true;
@@ -891,7 +917,7 @@ pub fn run_fmt(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[PrintFai
     if paths.ends.len() == 1 {
         let only = paths_get(in paths, 0);
         if !is_dir(in only.as_slice()) {
-            let status = format_one(in only.as_slice(), check, recovery, inout stats, inout err, 0);
+            let status = format_one(in only.as_slice(), check, mode, inout stats, inout err, 0);
             if status == fmt_error() {
                 return fmt_failed(in err.as_slice(), json);
             }
@@ -903,7 +929,7 @@ pub fn run_fmt(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[PrintFai
                     status,
                     in stats.as_slice(),
                     check,
-                    recovery,
+                    mode,
                     in none.as_slice(),
                     false
                 );
@@ -949,7 +975,7 @@ pub fn run_fmt(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[PrintFai
     for i in 0..count {
         let file = paths_get(in files, i);
         let shown = file.as_slice();
-        let status = format_one(in shown, check, recovery, inout stats, inout err, i);
+        let status = format_one(in shown, check, mode, inout stats, inout err, i);
         if i != 0 {
             reports.push(44);
         }
@@ -979,15 +1005,7 @@ pub fn run_fmt(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[PrintFai
                 lines.push(32);
                 line(inout lines, in shown);
             }
-            file_report(
-                inout reports,
-                status,
-                in stats.as_slice(),
-                check,
-                recovery,
-                in shown,
-                true
-            );
+            file_report(inout reports, status, in stats.as_slice(), check, mode, in shown, true);
         }
     }
     let mut overall = fmt_unchanged();
@@ -1014,7 +1032,7 @@ pub fn run_fmt(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[PrintFai
         json_key(inout r#out, in "formatted", false);
         push_decimal(inout r#out, changed);
         json_key(inout r#out, in "mode", false);
-        json_string(inout r#out, in mode_name(recovery).as_bytes());
+        json_string(inout r#out, in mode_name(mode).as_bytes());
         json_key(inout r#out, in "needs_format", false);
         push_decimal(inout r#out, needs);
         json_key(inout r#out, in "schema_version", false);

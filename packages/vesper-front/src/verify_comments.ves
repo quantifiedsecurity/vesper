@@ -1,0 +1,127 @@
+// Standalone proof comments. A continuation repeats the marker at the same
+// indentation and adds a hanging indent after it.
+use self::util::byte;
+
+pub const MARKER: Str = "// @verify ";
+pub const CONTINUATION: Str = "// @verify     ";
+const LF: u8 = 10;
+const CR: u8 = 13;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+
+pub copy struct Clause {
+    pub line: u64,
+    pub start: u64,
+    pub keyword_end: u64,
+    pub end: u64
+}
+
+fn horizontal(b: u8) -> bool {
+    b == SPACE || b == TAB
+}
+
+fn starts(in src: Slice[u8], i: u64, in prefix: Slice[u8]) -> bool {
+    i <= src.len()
+        && prefix.len() <= wrapping_sub(src.len(), i)
+        && src[i..wrapping_add(i, prefix.len())].eq(in prefix)
+}
+
+fn indent_start(in src: Slice[u8], i: u64) -> u64 {
+    let mut p = i;
+    while p > 0 && horizontal(byte(in src, wrapping_sub(p, 1))) {
+        p = wrapping_sub(p, 1);
+    }
+    p
+}
+
+pub fn keyword(in word: Slice[u8]) -> bool {
+    word.eq(in "requires".as_bytes())
+        || word.eq(in "ensures".as_bytes())
+        || word.eq(in "try_ensures".as_bytes())
+        || word.eq(in "invariant".as_bytes())
+        || word.eq(in "decreases".as_bytes())
+}
+
+fn line_end(in src: Slice[u8], i: u64) -> u64 {
+    let mut p = i;
+    while p < src.len() && byte(in src, p) != LF {
+        p = wrapping_add(p, 1);
+    }
+    p
+}
+
+// Caller has established that marker is the beginning of a line-comment token.
+pub fn clause(in src: Slice[u8], marker: u64) -> Option[Clause] {
+    if !starts(in src, marker, in MARKER.as_bytes()) {
+        return Option::None;
+    }
+    let line = indent_start(in src, marker);
+    if line > 0 && byte(in src, wrapping_sub(line, 1)) != LF {
+        return Option::None;
+    }
+    let start = wrapping_add(marker, MARKER.as_bytes().len());
+    let mut word_end = start;
+    while word_end < src.len()
+        && !horizontal(byte(in src, word_end))
+        && byte(in src, word_end) != LF
+        && byte(in src, word_end) != CR
+    {
+        word_end = wrapping_add(word_end, 1);
+    }
+    if !keyword(in src[start..word_end]) {
+        return Option::None;
+    }
+    let mut end = line_end(in src, word_end);
+    let indent = src[line..marker];
+    while end < src.len() {
+        let next = wrapping_add(end, 1);
+        let m = wrapping_add(next, indent.len());
+        if !starts(in src, next, in indent) || !starts(in src, m, in CONTINUATION.as_bytes()) {
+            break;
+        }
+        let body = wrapping_add(m, CONTINUATION.as_bytes().len());
+        let after = line_end(in src, body);
+        let content_end = if after > body && byte(in src, wrapping_sub(after, 1)) == CR {
+            wrapping_sub(after, 1)
+        } else {
+            after
+        };
+        if indent_start(in src, content_end) <= body {
+            break;
+        }
+        end = after;
+    }
+    while end > word_end
+        && (horizontal(byte(in src, wrapping_sub(end, 1)))
+            || byte(in src, wrapping_sub(end, 1)) == CR)
+    {
+        end = wrapping_sub(end, 1);
+    }
+    if end == word_end {
+        return Option::None;
+    }
+    Option::Some(Clause { line: line, start: start, keyword_end: word_end, end: end })
+}
+
+// Remove continuation markers from a clause's original half-open byte range.
+// Keep the byte positions of the expression tokens for diagnostic mapping.
+pub fn unmark(in span: Slice[u8], inout output: ChunkSeq[u8]) {
+    let mut i = 0u64;
+    while i < span.len() {
+        let b = byte(in span, i);
+        output.push(b);
+        i = wrapping_add(i, 1);
+        if b == LF {
+            while i < span.len() && horizontal(byte(in span, i)) {
+                output.push(byte(in span, i));
+                i = wrapping_add(i, 1);
+            }
+            if starts(in span, i, in CONTINUATION.as_bytes()) {
+                for j in 0..CONTINUATION.as_bytes().len() {
+                    output.push(SPACE);
+                }
+                i = wrapping_add(i, CONTINUATION.as_bytes().len());
+            }
+        }
+    }
+}

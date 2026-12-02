@@ -1,5 +1,21 @@
 # Bounded canonical source formatter
 
+The Vesper CLI provides `vesper fmt --proof-comments PATH` for standalone source
+contracts. It formats just the marked clauses and accepts `--check`, `--json`,
+and directory paths. Long expressions wrap at logical operators, quantifier
+binders, and argument boundaries within the 100-column ribbon. For example:
+
+```vesper
+// @verify ensures forall(|i: Int, j: Int| (0 <= i && i < j && j < s.view().len())
+// @verify         ==> s.view()[i].cmp(s.view()[j]) != Greater)
+```
+
+A continuation uses the same leading indentation as its clause and at least
+four extra spaces after `// @verify `. Keep the lines consecutive. A new
+`// @verify requires …` or `// @verify ensures …` starts a separate clause.
+Ordinary source formatting preserves comment payloads.
+
+
 This allocating host library uses the existing `vesper-syntax` lossless lexer
 and Rowan CST. It formats the grammar currently accepted by that parser; it does
 not implement the entire design's new surface grammar or semantic autofixes.

@@ -17,6 +17,11 @@
 // recovery CST, or over the surface CST when they also use sugar.
 
 use @vesper/front::{Tokens, P, Diags};
+use @vesper/front::kinds::k_spec_hash;
+use @vesper/front::lex::{
+    lex_spec_with_limits, lex_sugar_raw_with_limits, max_source_bytes, max_tokens
+};
+use @vesper/front::verify_comments::{clause, unmark, MARKER, CONTINUATION};
 use @vesper/front::source_macro::{
     MacroLimits, MacroError, MacroSource, macro_limits_default, parse_macro_source,
     parse_macro_surface_tokens, has_call_sugar
@@ -3704,6 +3709,297 @@ fn once_macro(
         fail(E_MACRO);
     }
     layout(in src, in p, sink nodes, in lim, inout w, true)
+}
+
+// A proof comment has its own lexical grammar and may span several comment
+// tokens. Format it separately from Stylus's byte-preserving comment leaves.
+const SPACE: u8 = 32;
+const LF: u8 = 10;
+const CR: u8 = 13;
+
+const PROOF_INDENT: u64 = 4;
+const MAX_HANGING_LEVELS: u64 = 3;
+
+copy struct ProofBreak {
+    position: u64,
+    rank: u64,
+    indent: u64
+}
+
+fn lex_clause(in src: Slice[u8]) -> Option[Tokens] {
+    let mut d = diags_new();
+    let t = lex_spec_with_limits(
+        in src,
+        inout d,
+        max_source_bytes(),
+        max_tokens(),
+        max_diagnostics()
+    );
+    if t.rejected || t.limited || d.code.len() != 0 {
+        Option::None
+    } else {
+        Option::Some(t)
+    }
+}
+
+// Implication, strong update and extensional equality span source lexer tokens.
+// Treat their contiguous spelling as a single layout unit.
+fn operator_end(in t: Tokens, i: u64) -> u64 {
+    let k = tok_kind(in t, i);
+    let j = wrapping_add(i, 1);
+    if (k == K_EQ_EQ || k == K_TILDE) && tok_kind(in t, j) == K_GT {
+        return j;
+    }
+    if (k == K_EQ || k == K_BANG)
+        && tok_kind(in t, j) == K_TILDE
+        && tok_kind(in t, wrapping_add(j, 1)) == K_EQ
+    {
+        return wrapping_add(j, 1);
+    }
+    i
+}
+
+// A break before a connective keeps it with its right operand. Closing a
+// quantifier binder is another natural boundary. Ordinary spaces are the
+// last choice (in particular, the space immediately after the clause name).
+fn proof_layout(
+    in src: Slice[u8],
+    in t: Tokens,
+    inout flat: ChunkSeq[u8],
+    inout breaks: ChunkSeq[ProofBreak]
+) -> bool {
+    let mut i = 0u64;
+    let mut prev = K_EOF;
+    let mut depth = 0u64;
+    let mut trigger_depth = NONE;
+    let mut after_trigger = false;
+    let mut binder = false;
+    let mut tight_after = false;
+    let mut operand = false;
+    let mut after_keyword = false;
+    let mut after_operator = false;
+    while i < t.kind.len() {
+        let k = tok_kind(in t, i);
+        if k == K_EOF {
+            break;
+        }
+        if k == K_WHITESPACE {
+            i = wrapping_add(i, 1);
+            continue;
+        }
+        if is_comment(k) || has_break(in src, tok_start(in t, i), tok_end(in t, i)) {
+            return false;
+        }
+        let last = operator_end(in t, i);
+        let open = k == K_PIPE && !binder && prev == K_L_PAREN;
+        let close = k == K_PIPE && binder;
+        let unary = k == K_BANG || k == K_MINUS && !operand;
+        let g = gap(prev, k, false, false);
+        let spaced = g != G_NONE && g != G_EMPTY && prev != K_L_PAREN && prev != K_L_BRACKET;
+        if prev != K_EOF
+            && !close
+            && !tight_after
+            && (after_keyword || after_trigger || spaced || prev == K_PIPE && !binder)
+        {
+            let priority = if k == K_AND || k == K_OR || last != i || prev == K_PIPE && !binder {
+                0
+            } else if prev == K_COMMA || k == K_FAT_ARROW {
+                1
+            } else {
+                2
+            };
+            if !after_operator {
+                breaks.push(ProofBreak {
+                    position: flat.len(),
+                    rank: wrapping_add(
+                        wrapping_mul(priority, LINE_WIDTH),
+                        min64(depth, LINE_WIDTH)
+                    ),
+                    indent: wrapping_mul(PROOF_INDENT, min64(depth, MAX_HANGING_LEVELS))
+                });
+            }
+            flat.push(SPACE);
+        }
+        flat.extend(in src[tok_start(in t, i)..tok_end(in t, last)]);
+        after_trigger = k == K_R_BRACKET && depth == trigger_depth;
+        if after_trigger {
+            trigger_depth = NONE;
+        }
+        if k == K_L_PAREN || k == K_L_BRACKET || k == K_L_BRACE {
+            depth = wrapping_add(depth, 1);
+            if prev == k_spec_hash() && k == K_L_BRACKET {
+                trigger_depth = depth;
+            }
+        } else if depth > 0 && (k == K_R_PAREN || k == K_R_BRACKET || k == K_R_BRACE) {
+            depth = wrapping_sub(depth, 1);
+        }
+        if open || close {
+            binder = open;
+        }
+        after_keyword = prev == K_EOF;
+        after_operator = last != i || is_binary_operator(k) && !unary;
+        tight_after = open || unary || k == k_spec_hash();
+        operand = ends_operand(k) && !after_keyword && last == i;
+        prev = tok_kind(in t, last);
+        i = wrapping_add(last, 1);
+    }
+    true
+}
+
+fn wrapped(
+    in flat: Slice[u8],
+    in breaks: ChunkSeq[ProofBreak],
+    in indent: Slice[u8],
+    in newline: Slice[u8],
+    inout output: ChunkSeq[u8],
+    max_output: u64
+) eff [Fail[FmtFail]] {
+    let mut start = 0u64;
+    let mut next = 0u64;
+    let mut prefix = wrapping_add(indent.len(), MARKER.as_bytes().len());
+    while wrapping_add(prefix, wrapping_sub(flat.len(), start)) > LINE_WIDTH
+        && next < breaks.len()
+    {
+        let mut best = next;
+        let mut chosen = match breaks.try_get(next) {
+            Option::Some(b) => b,
+            Option::None => break,
+        };
+        for j in next..breaks.len() {
+            let b = match breaks.try_get(j) {
+                Option::Some(value) => value,
+                Option::None => break
+            };
+            if wrapping_add(prefix, wrapping_sub(b.position, start)) > LINE_WIDTH {
+                break;
+            }
+            if b.rank <= chosen.rank {
+                best = j;
+                chosen = b;
+            }
+        }
+        prefix = wrapping_add(
+            wrapping_add(indent.len(), CONTINUATION.as_bytes().len()),
+            chosen.indent
+        );
+        let added = wrapping_add(
+            wrapping_sub(chosen.position, start),
+            wrapping_add(newline.len(), prefix)
+        );
+        if wrapping_add(output.len(), added) > max_output {
+            fail(E_OUTPUT);
+        }
+        output.extend(in flat[start..chosen.position]);
+        output.extend(in newline);
+        output.extend(in indent);
+        output.extend(in CONTINUATION.as_bytes());
+        for pad in 0..chosen.indent {
+            output.push(SPACE);
+        }
+        start = wrapping_add(chosen.position, 1);
+        next = wrapping_add(best, 1);
+    }
+    output.extend(in flat[start..flat.len()]);
+}
+
+pub fn format_comments(
+    in source: Str,
+    max_input: u64,
+    max_output: u64
+) -> ChunkSeq[u8] eff [Fail[FmtFail]] {
+    let src = source.as_bytes();
+    if src.len() > max_input {
+        fail(E_INPUT);
+    }
+    let mut d = diags_new();
+    let host = lex_sugar_raw_with_limits(
+        in src,
+        inout d,
+        max_source_bytes(),
+        max_tokens(),
+        max_diagnostics()
+    );
+    if host.limited || host.rejected {
+        fail(E_TOKEN);
+    }
+    let t = if d.code.len() == 0 {
+        host
+    } else {
+        // Inline specifications may contain trigger attributes outside comments.
+        // Only use line boundaries from a successful source lexer.
+        match lex_clause(in src) {
+            Option::Some(v) => v,
+            Option::None =>
+                return Fail::raise(FmtFail {
+                    code: E_SYNTAX,
+                    offset: widen_u64(d.start.try_get(0).unwrap_or(0))
+                }),
+        }
+    };
+    let mut output = ChunkSeq::new[u8]();
+    let mut copied = 0u64;
+    for i in 0..t.kind.len() {
+        let marker = tok_start(in t, i);
+        if marker < copied || tok_kind(in t, i) != K_COMMENT {
+            continue;
+        }
+        let c = match clause(in src, marker) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        let mut logical = ChunkSeq::new[u8]();
+        unmark(in src[c.start..c.end], inout logical);
+        let tokens = match lex_clause(in logical.as_slice()) {
+            Option::Some(v) => v,
+            Option::None => {
+                fail_at(c.start);
+                return output;
+            },
+        };
+        let mut flat = ChunkSeq::new[u8]();
+        let mut breaks = ChunkSeq::new[ProofBreak]();
+        if !proof_layout(in logical.as_slice(), in tokens, inout flat, inout breaks) {
+            continue;
+        }
+        let check = match lex_clause(in flat.as_slice()) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        if !same_pieces(in logical.as_slice(), in tokens, in flat.as_slice(), in check) {
+            continue;
+        }
+        // Match the annotation's own line ending (including a CRLF at EOF).
+        let mut eol = marker;
+        while eol < src.len() && byte(in src, eol) != LF {
+            eol = wrapping_add(eol, 1);
+        }
+        if eol == src.len() && c.line > 0 {
+            eol = wrapping_sub(c.line, 1);
+        }
+        let newline = if eol > 0 && byte(in src, wrapping_sub(eol, 1)) == CR {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        output.extend(in src[copied..c.start]);
+        wrapped(
+            in flat.as_slice(),
+            in breaks,
+            in src[c.line..marker],
+            in newline.as_bytes(),
+            inout output,
+            max_output
+        );
+        copied = c.end;
+        if output.len() > max_output {
+            fail(E_OUTPUT);
+        }
+    }
+    output.extend(in src[copied..src.len()]);
+    if output.len() > max_output {
+        fail(E_OUTPUT);
+    }
+    output
 }
 
 // `format_source(source, limits)`: the canonical text, or the error.

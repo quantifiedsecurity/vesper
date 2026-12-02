@@ -2,6 +2,7 @@
 // Clause spellings are contextual, so a candidate can also be an identifier.
 use @vesper/front::diag::diags_new;
 use @vesper/front::kinds::k_comment;
+use @vesper/front::verify_comments::clause;
 use @vesper/front::lex::{
     lex_spec_with_limits, max_diagnostics, max_source_bytes, max_tokens, token_end
 };
@@ -15,11 +16,6 @@ const CLAUSES_ENSURES: Str = "ensures";
 const CLAUSES_TRY_ENSURES: Str = "try_ensures";
 const CLAUSES_INVARIANT: Str = "invariant";
 const CLAUSES_DECREASES: Str = "decreases";
-const VERIFY_PREFIX: Str = "// @verify ";
-const LINE_FEED: u8 = 10;
-const CARRIAGE_RETURN: u8 = 13;
-const SPACE: u8 = 32;
-const TAB: u8 = 9;
 copy enum ScanStatus {
     Scanned,
     LexFailed,
@@ -63,46 +59,6 @@ fn append_span(in kind: Slice[u8], start: u64, end: u64, inout output: ChunkSeq[
     output.extend(in "}".as_bytes());
 }
 
-// Accept standalone line comments, including indented method contracts.
-fn adjacent_span(in source: Slice[u8], start: u64, end: u64, inout output: ChunkSeq[u8]) {
-    let mut pos = start;
-    while pos > 0 {
-        pos = wrapping_sub(pos, 1);
-        let byte = source.try_get(pos).unwrap_or(0);
-        if byte == LINE_FEED {
-            break;
-        }
-        if byte != SPACE && byte != TAB {
-            return;
-        }
-    }
-    let prefix = VERIFY_PREFIX.as_bytes();
-    let clause_start = wrapping_add(start, prefix.len());
-    if clause_start >= end || !source[start..clause_start].eq(in prefix) {
-        return;
-    }
-    let mut clause_end = end;
-    while clause_end > clause_start {
-        let byte = source.try_get(wrapping_sub(clause_end, 1)).unwrap_or(0);
-        if byte != SPACE && byte != TAB && byte != CARRIAGE_RETURN {
-            break;
-        }
-        clause_end = wrapping_sub(clause_end, 1);
-    }
-    let mut word_end = clause_start;
-    while word_end < clause_end {
-        let byte = source.try_get(word_end).unwrap_or(0);
-        if byte == SPACE || byte == TAB {
-            break;
-        }
-        word_end = wrapping_add(word_end, 1);
-    }
-    let kind = source[clause_start..word_end];
-    if word_end < clause_end && contains_spelling(in kind, true) {
-        append_span(in kind, clause_start, clause_end, inout output);
-    }
-}
-
 fn candidates(
     in source: Slice[u8],
     inout output: ChunkSeq[u8],
@@ -132,7 +88,9 @@ fn candidates(
         if contains_spelling(in text, true) {
             append_span(in text, start, end, inout output);
         } else if tokens.kind.try_get(i) == Option::Some(k_comment()) {
-            adjacent_span(in source, start, end, inout adjacent);
+            if let Option::Some(c) = clause(in source, start) {
+                append_span(in source[c.start..c.keyword_end], c.start, c.end, inout adjacent);
+            }
         }
     }
     true
@@ -239,6 +197,16 @@ test {
             && adjacent
                 .as_slice()
                 .eq(in "{\"kind\":\"ensures\",\"start\":15,\"end\":29}".as_bytes())
+    }
+
+    fn test_wrapped_clause_reports_original_byte_span() -> bool {
+        let source = "// λ\r\n    // @verify ensures x\r\n    // @verify     && y\r\n    // ordinary\r\n    // @verify     && orphan\r\nfn f() {}";
+        let mut inline = ChunkSeq::new[u8]();
+        let mut adjacent = ChunkSeq::new[u8]();
+        candidates(in source.as_bytes(), inout inline, inout adjacent)
+            && adjacent
+                .as_slice()
+                .eq(in "{\"kind\":\"ensures\",\"start\":22,\"end\":56}".as_bytes())
     }
 
     fn test_adjacent_clauses_keep_full_spans_and_ignore_marker_text() -> bool {

@@ -5,6 +5,7 @@ counts measure the selected contracts and keep unsupported inputs distinct
 from solver unknowns and successful proofs.
 """
 
+load("./lib/verify-comments.axl", "lift_header")
 load("./bounded-stdio.axl", "bounded_run", "utf8")
 load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
 load("./lib/strict-json.axl", "decode_object")
@@ -22,7 +23,6 @@ _POSTCONDITION = "E0701"
 _INVARIANT = "E0702"
 _CASE_TIMEOUT_SECONDS = 30
 _CASE_OUTPUT_LIMIT = 64 * 1024
-_KERNEL_PROOF_PREFIX = "\n// @verify "
 _KERNEL_BODY_OPEN = "\n{"
 _MODEL_LOOKUP_SOURCE = "packages/vesper-cert/src/model_lookup.ves"
 _MODEL_LOOKUP_READ = "model[i]"
@@ -248,6 +248,28 @@ def _sole_receipt_file(ctx, folder, excluding = ""):
         fail("Expected one new receipt file in %s, found %s" % (folder, selected))
     return selected[0]
 
+def _proof_comment_format(ctx, binary, artifact, work):
+    # Byte-for-byte checks include a CRLF file, its final unterminated line,
+    # a marker inside a string and the surrounding unformatted declaration.
+    name = "proof-format.ves"
+    body = '    fn f(){let s="// @verify ensures x==y";}'
+    input = "\r\n".join([
+        "    // prose  😀", "    // @verify requires x==y", "    // @verify ensures old(x)~>x&&s=~=old(s)",
+        "    // @verify ensures forall(|i:Int,j:Int| #[trigger(s[i],s[j])] (0<=i&&i<j&&j<s.len())==>s[i]<=s[j])&&result==old(x)", body,
+    ])
+    expected = "\r\n".join([
+        "    // prose  😀", "    // @verify requires x == y", "    // @verify ensures old(x) ~> x && s =~= old(s)", "    // @verify ensures forall(|i: Int, j: Int|",
+        "    // @verify         #[trigger(s[i], s[j])] (0 <= i && i < j && j < s.len()) ==> s[i] <= s[j])",
+        "    // @verify     && result == old(x)", body,
+    ])
+    ctx.std.fs.write(work + "/" + name, input)
+    for flags, changed, contents in [(["--check"], True, input), ([], True, expected), (["--check"], False, expected)]:
+        args = ["run", "--allow-precompiled", "--dir", work + "::.", "--argv0", "vesper", artifact, "fmt", name, "--proof-comments", "--json"] + flags
+        result = bounded_run(ctx, work, work, binary, args, timeout = _CASE_TIMEOUT_SECONDS, stdout_limit = _CASE_OUTPUT_LIMIT, stderr_limit = _CASE_OUTPUT_LIMIT, label = name)
+        report = decode_object(utf8(result.stdout))
+        if result.code not in ([0, 1] if changed and flags else [0]) or report.get("mode") != "proof-comments" or report.get("changed") != changed or ctx.std.fs.open(work + "/" + name).read() != bytes(contents):
+            fail("Unexpected proof comment format result: " + utf8(result.stdout))
+
 def _datatype_receipts(ctx, binary, artifact, directory):
     work = directory + "/datatype"
     ctx.std.fs.create_dir_all(work + "/home")
@@ -346,7 +368,7 @@ def _kernel_outcomes(ctx, root, binary, artifact, directory, path, implementatio
     # Reveal the documented ensures clauses without editing the kernel body.
     source = ctx.std.fs.read_to_string(root + "/" + path)
     signature, opener, body = source.partition(_KERNEL_BODY_OPEN)
-    contract = signature.replace(_KERNEL_PROOF_PREFIX, "\n")
+    contract = lift_header(signature)
     if not opener or len(body.split(implementation)) != 2:
         ctx.std.process.exit(1, "Could not identify the kernel implementation in " + path)
     for clause in clauses:
@@ -378,6 +400,7 @@ def _verify_native_source(ctx: TaskContext) -> int:
     packaged = directory + "/vesper-cli.cwasm"
     check(ctx, binary, ["compile", artifact, "-o", packaged], directory)
 
+    _proof_comment_format(ctx, binary, packaged, directory)
     _datatype_receipts(ctx, binary, packaged, directory)
     _corpus_outcomes(ctx, root, binary, packaged, directory)
     lookup, body = _kernel_outcomes(
