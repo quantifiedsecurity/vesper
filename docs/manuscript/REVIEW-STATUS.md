@@ -12,6 +12,13 @@ The revised introduction identifies the audience, prerequisites, and reading pat
 
 ## Owner review requested for generators and streaming
 
+Submitted for owner review after `3b54b1e88`:
+
+- A generator can resume evaluation of a temporary `Copy` record before reading its field. Chained reads preserve the declared field types and evaluate the selected receiver once. The compiler checks each field recursively and rejects affine and linear temporaries on this path.
+- Stage 2 owned loops can compose nested `take` and `chunks` adapters. Polling uses the caller's selected implementation through each adapter. Resolution rejects cyclic evidence and incompatible item types or effects.
+- Wasm components can pass and return `f32` values in scalar, record and variant signatures. Tests exercise the canonical ABI when different variant arms share an argument slot.
+- Both Lean extractors clamp saturating integer casts to the target range. For the countdown generator, Lean proves the source model yields every integer from a nonnegative `i64` start down to one. For compiler-emitted IR, it checks the initial guard for every signed start, the final step from one, and the complete trace from three followed by any number of exhausted polls.
+
 Sections 2.2, 5.6, 7.3, 7.8, 8.6, 19.2, 21.2, and 39.1 incorporate the supplied streaming proposal. The approved changes cover suspension ownership, linear exhaustion and unwind, and the assignment of `E0222` to out-of-context `yield`. The compiler uses `E0221` for type alias errors. [Issue #5189](https://github.com/robot-head/vesper/issues/5189)
 
 The owner approved the updated implementation account on 1 December 2026.
