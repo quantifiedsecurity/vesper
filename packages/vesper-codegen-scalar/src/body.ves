@@ -2305,6 +2305,25 @@ impl Gen {
         }
         let op = n32(self.program.op(i.a));
         let ops_s = self.ops;
+        let rotation = get(in self.tables.rotations, op);
+        if rotation != 0 {
+            // The integer count can have a different width from the value.
+            // Cranelift rotates modulo the value's width (`Codegen::shift`).
+            let lhs = default_type(inout self.ctx.types, t0);
+            let rhs = default_type(inout self.ctx.types, t1);
+            let ik = self.kind_of(lhs);
+            if ik == 0 || self.kind_of(rhs) == 0 {
+                return false;
+            }
+            kind = INST_INT_EXTRA;
+            extra.push(IEX_ROTATE);
+            extra.push(widen_u64(rotation));
+            extra.push(widen_u64(ik));
+            extra.push(self.body_kind(lhs));
+            extra.push(self.body_kind(rhs));
+            extra.push(self.body_expr_kind(i.s0, i.s1));
+            return true;
+        }
         if l0 == LANE_I128 {
             let d0 = default_type(inout self.ctx.types, t0);
             let d1 = default_type(inout self.ctx.types, t1);
@@ -2377,17 +2396,6 @@ impl Gen {
                     return true;
                 }
                 return false;
-            }
-            let rotation = get(in self.tables.rotations, op);
-            if rotation != 0 && l1 == LANE_I64 {
-                kind = INST_INT_EXTRA;
-                extra.push(IEX_ROTATE);
-                extra.push(widen_u64(rotation));
-                extra.push(k0);
-                extra.push(k0);
-                extra.push(k1);
-                extra.push(rk);
-                return true;
             }
             if l1 != LANE_I128 {
                 return false;
@@ -2681,22 +2689,6 @@ impl Gen {
             extra.push(sub_iex);
             extra.push(0);
             extra.push(0);
-            extra.push(k0);
-            extra.push(k1);
-            extra.push(rk);
-            return true;
-        }
-        let rotation = get(in self.tables.rotations, op);
-        if rotation != 0 {
-            // `Codegen::shift`'s rotation: in the kind's own width.
-            let ik = self.kind_of(d0);
-            if ik == 0 || kind_wide(ik) {
-                return false;
-            }
-            kind = INST_INT_EXTRA;
-            extra.push(IEX_ROTATE);
-            extra.push(widen_u64(rotation));
-            extra.push(widen_u64(ik));
             extra.push(k0);
             extra.push(k1);
             extra.push(rk);
@@ -5408,7 +5400,7 @@ impl Gen {
             if !(slice || chunk) || n != 2 || label != ops_s.seq_try_get || kept != 0 {
                 return false;
             }
-            let (word_stride, word_lane) = self.body_loaded_elem(receiver);
+            let (word_stride, word_lane) = self.body_loaded_elem(receiver, true);
             let mut stride = word_stride;
             let mut lane = word_lane;
             if stride == 0 {
@@ -5662,7 +5654,7 @@ impl Gen {
             );
         }
         if chunk && n == 2 && label == ops_s.seq_push {
-            let (word_stride, _) = self.body_loaded_elem(receiver);
+            let (word_stride, _) = self.body_loaded_elem(receiver, true);
             let mut steps: ChunkSeq[u64] = ChunkSeq::new[u64]();
             let mut l = self.body_receiver_local(in h, i);
             if l == NONE64 {
@@ -5982,7 +5974,7 @@ impl Gen {
         }
         let get = (slice && label == ops_s.seq_slice_get) || (chunk && label == ops_s.seq_get);
         if n == 2 && get {
-            let (word_stride, word_lane) = self.body_loaded_elem(receiver);
+            let (word_stride, word_lane) = self.body_loaded_elem(receiver, false);
             // A `Box` element read for a vtable call's receiver (#3987):
             // its block pointer, one word.
             let boxed = word_stride == 0 && self.body_box_elem(receiver);
@@ -6020,7 +6012,7 @@ impl Gen {
             return self.body_option(in h, i, self.ctx.world.k.u8_, inout extra);
         }
         if last || ((slice || chunk) && n == 2 && label == ops_s.seq_try_get) {
-            let (word_stride, word_lane) = self.body_loaded_elem(receiver);
+            let (word_stride, word_lane) = self.body_loaded_elem(receiver, !last);
             let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
             let mut stride = word_stride;
             let mut lane = word_lane;
@@ -6363,18 +6355,27 @@ impl Gen {
 
     // An inner ChunkSeq is stored as its header pointer. Loading or moving
     // the element copies that word, just as the native seq_load_elem does.
-    fn body_loaded_elem(inout self, receiver: u32) -> (u64, u64) {
+    fn body_loaded_elem(inout self, receiver: u32, allow_wide: bool) -> (u64, u64) {
         let elem = self.ctx.types.arg(receiver, 0);
         if self.body_seq_type(elem) {
             return (STRIDE_WORD, LANE_I64);
         }
-        self.body_elem(receiver)
+        self.body_elem_lane(receiver, allow_wide)
     }
 
     fn body_elem(inout self, receiver: u32) -> (u64, u64) {
+        self.body_elem_lane(receiver, false)
+    }
+
+    // Push and try_get can store or load a whole 128-bit register. Other
+    // sequence operations only support single-word elements.
+    fn body_elem_lane(inout self, receiver: u32, allow_wide: bool) -> (u64, u64) {
         let k = self.ctx.world.k;
         let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
         let lane = self.body_lane(elem);
+        if allow_wide && lane == LANE_I128 {
+            return (self.body_product_size(elem), lane);
+        }
         let en = self.ctx.types.node(elem);
         if en.kind != TyKind::Named
             || en.n != 0
@@ -6513,7 +6514,7 @@ impl Gen {
             return false;
         }
         let ops_s = self.ops;
-        let (stride, lane) = self.body_loaded_elem(receiver);
+        let (stride, lane) = self.body_loaded_elem(receiver, false);
         if stride == 0 || lane != LANE_I64 {
             return false;
         }
