@@ -7,12 +7,35 @@ inductive Payload where
   | high
   deriving DecidableEq
 
+inductive Scalar where
+  | literal (value : Int)
+  | captured (payload : Payload)
+  | initialSaved
+  | wrappingAdd (left right : Scalar)
+  deriving DecidableEq
+
+structure Inputs where
+  low : Int64
+  high : Int64
+  saved : Option Int64
+
+def Scalar.eval (inputs : Inputs) : Scalar → Option Int64
+  | .literal value => some (Int64.ofInt value)
+  | .captured .low => some inputs.low
+  | .captured .high => some inputs.high
+  | .initialSaved => inputs.saved
+  | .wrappingAdd left right => do
+    let a ← left.eval inputs
+    let b ← right.eval inputs
+    pure (a + b)
+
 inductive Value where
   | label (value : Int)
   | flag (value : Bool)
-  | payload (value : Int64)
-  | item (value : Option Int64)
-  | savedTuple (value : Option Int64)
+  | comparison (left right : Scalar)
+  | payload (value : Scalar)
+  | item (value : Option Scalar)
+  | savedTuple (value : Option Scalar)
   | unit
 
 inductive Op where
@@ -58,17 +81,20 @@ structure Frame where
   resume : Int
   saved : Option Int64 := none
 
+structure ScalarFrame where
+  resume : Int
+  saved : Option Scalar
+  deriving DecidableEq
+
 private structure Machine where
-  frame : Frame
+  frame : ScalarFrame
   enabled : Bool
-  low : Int64
-  high : Int64
   locals : Nat → Option Value := fun _ => none
   values : Nat → Option Value := fun _ => none
 
-private def scalar : Value → Option Int64
+private def scalar : Value → Option Scalar
   | .payload value => some value
-  | .label value => some (Int64.ofInt value)
+  | .label value => some (.literal value)
   | _ => none
 
 private def matchesGuard : Guard → Value → Bool
@@ -81,8 +107,7 @@ private def evalOp (m : Machine) : Op → Option (Value × Machine)
   | .literal value => some (value, m)
   | .readResume => some (.label m.frame.resume, m)
   | .readFlag => some (.flag m.enabled, m)
-  | .readPayload .low => some (.payload m.low, m)
-  | .readPayload .high => some (.payload m.high, m)
+  | .readPayload payload => some (.payload (.captured payload), m)
   | .readSaved => some (.item m.frame.saved, m)
   | .readLocal slot => (m.locals slot).map (fun value => (value, m))
   | .writeLocal slot operand => (m.values operand).map (fun value =>
@@ -108,11 +133,11 @@ private def evalOp (m : Machine) : Op → Option (Value × Machine)
   | .wrappingAdd left right => do
     let a ← (m.values left).bind scalar
     let b ← (m.values right).bind scalar
-    pure (.payload (a + b), m)
+    pure (.payload (.wrappingAdd a b), m)
   | .signedLess left right => do
     let a ← (m.values left).bind scalar
     let b ← (m.values right).bind scalar
-    pure (.flag (decide (a < b)), m)
+    pure (.comparison a b, m)
 
 private def execute : List (Nat × Op) → Machine → Option Machine
   | [], m => some m
@@ -125,31 +150,67 @@ private def bindArgs (m : Machine) (params : List Nat) (args : List Value) : Opt
     some { m with values := (params.zip args).foldl (fun values (dest, v) => set values dest v) m.values }
   else none
 
-private def run (graph : Graph) : Nat → Nat → List Value → Machine → Option (Option Int64 × Frame)
-  | 0, _, _, _ => none
-  | fuel + 1, pc, args, m => do
-    let block ← graph[pc]?
-    let bound ← bindArgs m block.params args
-    let next ← execute block.code bound
-    match block.exit with
-    | .ret operand =>
-      let .item item ← next.values operand | none
-      pure (item, next.frame)
-    | .jump target operands =>
-      let passed ← operands.mapM next.values
-      run graph fuel target passed next
-    | .branch operand yes no =>
-      let .flag enabled ← next.values operand | none
-      if enabled then run graph fuel yes [] next else run graph fuel no [] next
-    | .dispatch operand arms =>
-      let value ← next.values operand
-      let (_, target) ← arms.find? (fun (guard, _) => matchesGuard guard value)
-      run graph fuel target [] next
-    | .unreachable => none
+-- Keep scalar tests as a tree until control flow is reduced. The resulting
+-- branches are then interpreted with signed machine comparison.
+inductive PollResult where
+  | unavailable
+  | returned (item : Option Scalar) (frame : ScalarFrame)
+  | compare (left right : Scalar) (yes no : PollResult)
+  deriving DecidableEq
+
+def PollResult.observe (inputs : Inputs) : PollResult → Option (Option Int64 × Frame)
+  | .unavailable => none
+  | .returned item frame => do
+    let item ← item.mapM (Scalar.eval inputs)
+    let saved ← frame.saved.mapM (Scalar.eval inputs)
+    pure (item, ⟨frame.resume, saved⟩)
+  | .compare left right yes no => do
+    let a ← left.eval inputs
+    let b ← right.eval inputs
+    if decide (a < b) then yes.observe inputs else no.observe inputs
+
+private def run (graph : Graph) : Nat → Nat → List Value → Machine → PollResult
+  | 0, _, _, _ => .unavailable
+  | fuel + 1, pc, args, m =>
+    let executed : Option (Exit × Machine) := do
+      let block ← graph[pc]?
+      let bound ← bindArgs m block.params args
+      let next ← execute block.code bound
+      pure (block.exit, next)
+    match executed with
+    | none => .unavailable
+    | some (exit, next) =>
+      match exit with
+      | .ret operand =>
+        match next.values operand with
+        | some (.item item) => .returned item next.frame
+        | _ => .unavailable
+      | .jump target operands =>
+        match operands.mapM next.values with
+        | some passed => run graph fuel target passed next
+        | none => .unavailable
+      | .branch operand yes no =>
+        match next.values operand with
+        | some (.flag enabled) => run graph fuel (if enabled then yes else no) [] next
+        | some (.comparison left right) =>
+          .compare left right (run graph fuel yes [] next) (run graph fuel no [] next)
+        | _ => .unavailable
+      | .dispatch operand arms =>
+        let selected : Option (Guard × Nat) := do
+          let value ← next.values operand
+          arms.find? (fun (guard, _) => matchesGuard guard value)
+        match selected with
+        | some (_, target) => run graph fuel target [] next
+        | none => .unavailable
+      | .unreachable => .unavailable
+
+def pollTree (graph : Graph) (enabled : Bool) (resume : Int) (hasSaved : Bool) : PollResult :=
+  let saved := if hasSaved then some Scalar.initialSaved else none
+  run graph graph.length 0 [] { frame := ⟨resume, saved⟩, enabled }
 
 def pollFrame (graph : Graph) (enabled : Bool) (low high : Int64) (frame : Frame) :
     Option (Option Int64 × Frame) :=
-  run graph graph.length 0 [] { frame, enabled, low, high }
+  (pollTree graph enabled frame.resume frame.saved.isSome).observe ⟨low, high, frame.saved⟩
 
 def poll (graph : Graph) (enabled : Bool) (low high : Int64) (resume : Int) :
     Option (Option Int64 × Int) := do

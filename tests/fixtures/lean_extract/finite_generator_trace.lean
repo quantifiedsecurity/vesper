@@ -10,18 +10,83 @@ private def currentAt (start : Int64) : CountdownState → Option Int64
   | .afterYield previous => some (previous + -1)
   | .finished _ => none
 
+private def pollValue (current : Int64) : Option Int64 × CountdownState :=
+  if 0 < current then (some current, .afterYield current) else (none, .finished current)
+
 private def countdownPoll (start : Int64) (state : CountdownState) : Option Int64 × CountdownState :=
   match currentAt start state with
   | none => (none, state)
-  | some current =>
-    if 0 < current then (some current, .afterYield current) else (none, .finished current)
+  | some current => pollValue current
 
 private def freshCountdown : Frame := ⟨countdownEntry, none⟩
+
+private def encodeCountdown : CountdownState → Frame
+  | .start => freshCountdown
+  | .afterYield current => ⟨countdownResume, some current⟩
+  | .finished current => ⟨fusedLabel, some current⟩
+
+private def countdownTree (current : Scalar) : PollResult :=
+  .compare (.literal 0) current
+    (.returned (some current) ⟨countdownResume, some current⟩)
+    (.returned none ⟨fusedLabel, some current⟩)
+
+private theorem compiled_first_tree :
+    pollTree emittedCountdown false countdownEntry false = countdownTree (.captured .low) := by decide
 
 theorem compiled_countdown_first_poll (start : Int64) :
     pollFrame emittedCountdown false start 0 freshCountdown =
       if decide (0 < start) then some (some start, ⟨countdownResume, some start⟩)
-      else some (none, ⟨fusedLabel, some start⟩) := rfl
+      else some (none, ⟨fusedLabel, some start⟩) := by
+  change (pollTree emittedCountdown false countdownEntry false).observe ⟨start, 0, none⟩ = _
+  rw [compiled_first_tree]
+  rfl
+
+private theorem compiled_resumed_tree :
+    pollTree emittedCountdown false countdownResume true =
+      countdownTree (.wrappingAdd .initialSaved (.literal (-1))) := by decide
+
+private theorem observe_countdown_tree (inputs : Inputs) (current : Scalar) (value : Int64)
+    (evaluated : current.eval inputs = some value) :
+    (countdownTree current).observe inputs =
+      if decide (0 < value) then some (some value, ⟨countdownResume, some value⟩)
+      else some (none, ⟨fusedLabel, some value⟩) := by
+  have zero : (Scalar.literal 0).eval inputs = some 0 := rfl
+  simp only [countdownTree, PollResult.observe, zero, evaluated, Option.mapM_some, Option.mapM_none]
+  rfl
+
+private theorem observe_poll_value (value : Int64) :
+    (if decide (0 < value) then some (some value, ⟨countdownResume, some value⟩)
+      else some (none, ⟨fusedLabel, some value⟩)) =
+    some ((pollValue value).1, encodeCountdown (pollValue value).2) := by
+  by_cases positive : 0 < value <;> simp [pollValue, encodeCountdown, positive]
+
+private theorem countdown_poll_agrees (start : Int64) (state : CountdownState) :
+    pollFrame emittedCountdown false start 0 (encodeCountdown state) =
+      some ((countdownPoll start state).1, encodeCountdown (countdownPoll start state).2) := by
+  cases state with
+  | start =>
+    change pollFrame emittedCountdown false start 0 freshCountdown = _
+    rw [compiled_countdown_first_poll]
+    exact observe_poll_value start
+  | afterYield previous =>
+    change (pollTree emittedCountdown false countdownResume true).observe ⟨start, 0, some previous⟩ = _
+    rw [compiled_resumed_tree]
+    have negativeOne : Int64.ofInt (-1) = (-1 : Int64) := by decide
+    have decremented : (Scalar.wrappingAdd .initialSaved (.literal (-1))).eval
+        ⟨start, 0, some previous⟩ = some (previous + -1) := by
+      calc
+        _ = some (previous + Int64.ofInt (-1)) := rfl
+        _ = _ := congrArg (fun delta => some (previous + delta)) negativeOne
+    rw [observe_countdown_tree _ _ _ decremented]
+    exact observe_poll_value (previous + -1)
+  | finished _ => rfl
+
+theorem compiled_countdown_trace (start : Int64) (count : Nat) :
+    trace (pollFrame emittedCountdown false start 0) count freshCountdown =
+      some ((sourceTrace (countdownPoll start) count .start).1,
+        encodeCountdown (sourceTrace (countdownPoll start) count .start).2) :=
+  trace_correspondence encodeCountdown (pollFrame emittedCountdown false start 0) (countdownPoll start)
+    (countdown_poll_agrees start) count .start
 
 theorem compiled_countdown_terminal_resume (start : Int64) :
     pollFrame emittedCountdown false start 0 ⟨countdownResume, some 1⟩ =
@@ -38,7 +103,7 @@ private theorem exact_countdown (start : Int64) (n : Nat) (state : CountdownStat
   | zero =>
     have isZero : current = 0 := Int64.toInt.inj (by simpa [Int64.toInt_zero] using value)
     subst current
-    simp [sourceTrace, countdownItems, countdownPoll, atCurrent]
+    simp [sourceTrace, countdownItems, countdownPoll, pollValue, atCurrent]
   | succ n ih =>
     have positive : 0 < current := by
       rw [Int64.lt_iff_toInt_lt, Int64.toInt_zero, value]
@@ -54,7 +119,7 @@ private theorem exact_countdown (start : Int64) (n : Nat) (state : CountdownStat
       rw [← value, Int64.ofInt_toInt]
     have rest := ih (.afterYield current) (current + -1) rfl decrement
     rw [sourceTrace]
-    simp only [countdownPoll, atCurrent, ite_eq_left positive, countdownItems]
+    simp only [countdownPoll, atCurrent, pollValue, ite_eq_left positive, countdownItems]
     change (some current :: (sourceTrace (countdownPoll start) (n + 1) (.afterYield current)).1,
       (sourceTrace (countdownPoll start) (n + 1) (.afterYield current)).2) = _
     rw [rest]
@@ -64,6 +129,12 @@ private theorem exact_countdown (start : Int64) (n : Nat) (state : CountdownStat
 theorem source_countdown_terminates (start : Int64) (n : Nat) (value : start.toInt = n) :
     sourceTrace (countdownPoll start) (n + 1) .start = (countdownItems n, .finished 0) :=
   exact_countdown start n .start start rfl value
+
+theorem compiled_countdown_terminates (start : Int64) (n : Nat) (value : start.toInt = n) :
+    trace (pollFrame emittedCountdown false start 0) (n + 1) freshCountdown =
+      some (countdownItems n, ⟨fusedLabel, some 0⟩) := by
+  rw [compiled_countdown_trace, source_countdown_terminates start n value]
+  rfl
 
 theorem compiled_countdown_stays_fused (start saved : Int64) (count : Nat) :
     trace (pollFrame emittedCountdown false start 0) count ⟨fusedLabel, some saved⟩ =
@@ -75,6 +146,18 @@ theorem compiled_countdown_stays_fused (start saved : Int64) (count : Nat) :
       (fun result => some (none :: result.1, result.2)) = _
     rw [ih]
     rfl
+
+theorem compiled_countdown_nonpositive (start : Int64) (notPositive : ¬ 0 < start)
+    (extra : Nat) :
+    trace (pollFrame emittedCountdown false start 0) (extra + 1) freshCountdown =
+      some (List.replicate (extra + 1) none, ⟨fusedLabel, some start⟩) := by
+  have inactive : ¬ decide (0 < start) = true := by
+    simpa only [decide_eq_true_eq] using notPositive
+  rw [trace, compiled_countdown_first_poll, ite_eq_right inactive]
+  change (trace (pollFrame emittedCountdown false start 0) extra ⟨fusedLabel, some start⟩).bind
+    (fun result => some (none :: result.1, result.2)) = _
+  rw [compiled_countdown_stays_fused]
+  rfl
 
 private theorem trace_append (step : State → Option (Item × State))
     (before after : Nat) (state : State) :
@@ -102,16 +185,16 @@ private theorem trace_append (step : State → Option (Item × State))
         cases evaluated : trace step after mid <;> simp [front, evaluated]
 
 -- Replay all three source yields and the completion poll from compiled IR.
-private theorem compiled_countdown_three :
+example :
     trace (pollFrame emittedCountdown false 3 0) 4 freshCountdown =
     some ((sourceTrace (countdownPoll 3) 4 .start).1, ⟨fusedLabel, some 0⟩) := rfl
 
-theorem compiled_countdown_three_then_fused (extra : Nat) :
-    trace (pollFrame emittedCountdown false 3 0) (extra + 4) freshCountdown =
-      some ([some 3, some 2, some 1, none] ++ List.replicate extra none, ⟨fusedLabel, some 0⟩) := by
-  rw [trace_append, compiled_countdown_three]
-  change (trace (pollFrame emittedCountdown false 3 0) extra ⟨fusedLabel, some 0⟩).bind
-    (fun result => some ([some 3, some 2, some 1, none] ++ result.1, result.2)) = _
+theorem compiled_countdown_then_fused (start : Int64) (n extra : Nat) (value : start.toInt = n) :
+    trace (pollFrame emittedCountdown false start 0) (extra + (n + 1)) freshCountdown =
+      some (countdownItems n ++ List.replicate extra none, ⟨fusedLabel, some 0⟩) := by
+  rw [trace_append, compiled_countdown_terminates start n value]
+  change (trace (pollFrame emittedCountdown false start 0) extra ⟨fusedLabel, some 0⟩).bind
+    (fun result => some (countdownItems n ++ result.1, result.2)) = _
   rw [compiled_countdown_stays_fused]
   rfl
 
