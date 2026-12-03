@@ -10,6 +10,7 @@ use @vesper/ast::{
 };
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-data::names::{Names, names_new};
+use @vesper/place-ir-lower::ops::{stream_object};
 use @vesper/check-data::types::{
     EffNode, TyKind, TyMode, Types, Vars, substitute, substitute_row, types_new, vars_new
 };
@@ -1318,6 +1319,29 @@ fn collect_program_with(
                 }
             },
             Option::None => {},
+        }
+    }
+    // Each applied stream item has its own erased Wasm cursor layout.
+    // Instantiate generic consumers before replacing their object types.
+    if traits {
+        for fi in 0..fns.len() {
+            if let Option::Some(f) = fns.try_get(fi) {
+                if f.gn == 0 {
+                    continue;
+                }
+                if stream_object(in names, in types, f.result) != NONE32 {
+                    mark_for_instantiation(inout tr, f.name);
+                    continue;
+                }
+                for pi in 0..w(f.pn) {
+                    if let Option::Some(p) = params.try_get(wrapping_add(w(f.pa), pi)) {
+                        if stream_object(in names, in types, p.ty) != NONE32 {
+                            mark_for_instantiation(inout tr, f.name);
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
     // The parser represents lexical regions as handlers of this effect.
@@ -2863,6 +2887,15 @@ fn add_dyn_functions(
         };
         let mut vars = vars_new();
         vars.set(self_old.name, th.self_ty);
+        let decl = match tr.traits.try_get(trait_index(in tr, th.trait_name)) {
+            Option::Some(decl) => decl,
+            Option::None => continue,
+        };
+        for gi in 0..w(decl.gn) {
+            if let Option::Some(param) = tr.trait_generics.try_get(w(decl.g0) +% gi) {
+                vars.set(param.name, types.arg(th.application, gi));
+            }
+        }
         let pa = copy_params(inout params, inout types, stub.pa, stub.pn, in vars);
         stubs.push(FnInfo {
             name: th.name,

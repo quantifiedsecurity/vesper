@@ -1,0 +1,246 @@
+//! Pack concrete stream arguments at a call to an erased parameter. A mutable
+//! argument is unpacked into its original place on return, before the caller
+//! observes the result or any later expression.
+use @vesper/check-data::input::{Ctx};
+use @vesper/check-data::types::{TyKind, TyPass};
+use @vesper/check-data::util::{add, n32, push_decimal, w};
+use @vesper/place-ir::codes::{Lit, Pat, STREAM_END_BORROW};
+use @vesper/place-ir-lower::ast::{
+    Ast, Ex, FnR, Pt, BLOCK_STATEMENT_WORDS, CALL_ARG_WORDS, CALL_ARG_VALUE_OFFSET,
+    CALL_STREAM_WRITEBACK, X_CALL, X_FIELD
+};
+use self::wasm_streams::{PAYLOAD_FIELD, StreamLayouts, stream_storage, stream_variant, typed_expr};
+
+const NONE32: u32 = 4294967295;
+const NONE64: u64 = 18446744073709551615;
+const X_NAME: u8 = 2;
+const X_LITERAL: u8 = 1;
+const X_STRUCT: u8 = 4;
+const X_INDEX: u8 = 6;
+const X_ASSIGN: u8 = 9;
+const X_BLOCK: u8 = 10;
+const LET_STATEMENT: u64 = 1;
+const EXPR_STATEMENT: u64 = 0;
+
+fn node(kind: u8, a: u64, b: u64, c: u64, n: u64) -> Ex {
+    Ex { kind, s0: 0, s1: 0, a, b, c, n, m: 0, x: 0 }
+}
+
+fn binding(inout a: Ast, kind: u8, symbol: u32, fields: u64, count: u64) -> u64 {
+    let id = a.pts.len();
+    a.pts.push(Pt { kind, s0: 0, s1: 0, a: w(symbol), b: fields, c: 0, n: count });
+    id
+}
+
+fn statement(inout rows: ChunkSeq[u64], tag: u64, pattern: u64, value: u64) {
+    rows.push(tag);
+    rows.push(pattern);
+    rows.push(value);
+}
+
+fn temp_symbol(inout c: Ctx, id: u64) -> u32 {
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in "$wasm_stream_arg_".as_bytes());
+    push_decimal(inout name, id);
+    c.names.intern(in name.as_slice())
+}
+
+fn temp(inout a: Ast, inout c: Ctx, inout rows: ChunkSeq[u64], value: u64, ty: u32) -> u64 {
+    let symbol = temp_symbol(inout c, a.exs.len());
+    let pattern = binding(inout a, Pat::Bind, symbol, 0, 0);
+    statement(inout rows, LET_STATEMENT, pattern, value);
+    typed_expr(inout a, inout c, node(X_NAME, w(symbol), 0, 0, 0), ty)
+}
+
+// Lowering permits an inout index only for a constant element of a tuple.
+// Use its numbered field for both reads and writes, as mutable arguments do.
+fn stream_place(inout a: Ast, inout c: Ctx, id: u64) -> u64 {
+    let expr = a.ex(id);
+    if expr.kind == X_NAME {
+        return id;
+    }
+    if expr.kind != X_FIELD && expr.kind != X_INDEX {
+        return NONE64;
+    }
+    let mut field = expr.b;
+    if expr.kind == X_INDEX {
+        let index = a.ex(expr.b);
+        let aggregate = a.ex(expr.a);
+        let ty = c.world.expr_type(aggregate.s0, aggregate.s1);
+        if ty == NONE32
+            || c.types.kind(ty) != TyKind::Tuple
+            || index.kind != X_LITERAL
+            || index.a != Lit::Int
+            || index.c != 0
+            || index.b >= c.types.arity(ty)
+        {
+            return NONE64;
+        }
+        let mut digits = ChunkSeq::new[u8]();
+        push_decimal(inout digits, index.b);
+        field = w(c.names.intern(in digits.as_slice()));
+    }
+    let base = stream_place(inout a, inout c, expr.a);
+    if base == NONE64 {
+        return NONE64;
+    }
+    if expr.kind == X_FIELD && base == expr.a {
+        return id;
+    }
+    let ty = c.world.expr_type(expr.s0, expr.s1);
+    typed_expr(inout a, inout c, node(X_FIELD, base, field, 0, 0), ty)
+}
+
+fn write_back(
+    inout a: Ast,
+    inout c: Ctx,
+    inout rows: ChunkSeq[u64],
+    place: u64,
+    wrapped: u64,
+    variant: u32,
+    field: u32,
+    actual: u32
+) {
+    let symbol = temp_symbol(inout c, a.exs.len());
+    let inner = binding(inout a, Pat::Bind, symbol, 0, 0);
+    let fields = a.pxs.len();
+    a.pxs.push(w(field));
+    a.pxs.push(inner);
+    let pattern = binding(inout a, Pat::Constructor, variant, fields, 1);
+    statement(inout rows, LET_STATEMENT, pattern, wrapped);
+    let payload = typed_expr(inout a, inout c, node(X_NAME, w(symbol), 0, 0, 0), actual);
+    let assign = c.names.intern(in "=".as_bytes());
+    let unit = c.types.unit;
+    let write = typed_expr(inout a, inout c, node(X_ASSIGN, w(assign), place, payload, 0), unit);
+    statement(inout rows, EXPR_STATEMENT, 0, write);
+}
+
+fn lower_arguments(
+    inout a: Ast,
+    inout c: Ctx,
+    in layouts: StreamLayouts,
+    id: u64,
+    call: Ex,
+    f: FnR
+) -> bool {
+    let mut changed = false;
+    for i in 0..call.n {
+        let at = add(call.b, wrapping_mul(i, CALL_ARG_WORDS));
+        let value = a.ex(a.x(add(at, CALL_ARG_VALUE_OFFSET)));
+        let formal = a.param(add(f.param_start, i));
+        let storage = stream_storage(in layouts, in c, formal.ty);
+        let actual = c.world.expr_type(value.s0, value.s1);
+        if storage != NONE32 && stream_variant(in layouts, storage, actual) != NONE32 {
+            changed = true;
+            break;
+        }
+    }
+    if !changed {
+        return true;
+    }
+    let mut before = ChunkSeq::new[u64]();
+    let mut after = ChunkSeq::new[u64]();
+    let mut args = ChunkSeq::new[u64]();
+    let field = c.names.intern(in PAYLOAD_FIELD.as_bytes());
+    for i in 0..call.n {
+        let at = add(call.b, wrapping_mul(i, CALL_ARG_WORDS));
+        let value = a.x(add(at, CALL_ARG_VALUE_OFFSET));
+        let row = a.ex(value);
+        let actual = c.world.expr_type(row.s0, row.s1);
+        let formal = a.param(add(f.param_start, i));
+        let storage = stream_storage(in layouts, in c, formal.ty);
+        let variant = if storage == NONE32 {
+            NONE32
+        } else {
+            stream_variant(in layouts, storage, actual)
+        };
+        let mut arg = value;
+        if variant != NONE32 {
+            let place = if formal.pass == TyPass::Inout {
+                stream_place(inout a, inout c, value)
+            } else {
+                value
+            };
+            if place == NONE64 {
+                return false;
+            }
+            let fields = a.xs.len();
+            a.xs.push(w(field));
+            a.xs.push(place);
+            let packed = typed_expr(
+                inout a,
+                inout c,
+                node(X_STRUCT, w(variant), fields, 0, 1),
+                storage
+            );
+            arg = temp(inout a, inout c, inout before, packed, storage);
+            if formal.pass == TyPass::Inout {
+                write_back(inout a, inout c, inout after, place, arg, variant, field, actual);
+            }
+        } else if formal.pass != TyPass::Inout {
+            // Evaluate every value argument in source order, including those
+            // before or between stream arguments.
+            arg = temp(inout a, inout c, inout before, value, actual);
+        }
+        args.push(a.x(at));
+        args.push(arg);
+    }
+    let mut inner = call;
+    inner.b = a.xs.len();
+    if after.len() != 0 {
+        inner.x = inner.x | CALL_STREAM_WRITEBACK;
+        let marker = c.names.intern(in STREAM_END_BORROW.as_bytes());
+        let unit = c.types.unit;
+        let callee = typed_expr(inout a, inout c, node(X_NAME, w(marker), 0, 0, 0), unit);
+        let finish = typed_expr(inout a, inout c, node(X_CALL, callee, 0, 0, 0), unit);
+        statement(inout after, EXPR_STATEMENT, 0, finish);
+    }
+    for word in args {
+        a.xs.push(word);
+    }
+    // Keep the original span on the call: resolved-call metadata is keyed by it.
+    let invoke = a.exs.len();
+    a.exs.push(inner);
+    let result = c.world.expr_type(call.s0, call.s1);
+    let tail = if after.len() == 0 {
+        invoke
+    } else {
+        temp(inout a, inout c, inout before, invoke, result)
+    };
+    let start = a.xs.len();
+    let count = wrapping_add(before.len(), after.len()) / BLOCK_STATEMENT_WORDS;
+    for word in before {
+        a.xs.push(word);
+    }
+    for word in after {
+        a.xs.push(word);
+    }
+    let mut block = node(X_BLOCK, start, tail, 0, count);
+    block.s0 = call.s0;
+    block.s1 = call.s1;
+    let _ = a.exs.try_set(id, block);
+    true
+}
+
+pub fn lower_stream_arguments(inout a: Ast, inout c: Ctx, in layouts: StreamLayouts) -> bool {
+    let count = a.exs.len();
+    for id in 0..count {
+        let call = a.ex(id);
+        if call.kind != X_CALL {
+            continue;
+        }
+        let callee = a.ex(call.a);
+        if callee.kind != X_NAME {
+            continue;
+        }
+        let index = a.fn_index(n32(callee.a));
+        if index == NONE64 {
+            continue;
+        }
+        let f = a.function(index);
+        if f.param_count == call.n && !lower_arguments(inout a, inout c, in layouts, id, call, f) {
+            return false;
+        }
+    }
+    true
+}

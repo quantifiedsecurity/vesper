@@ -84,6 +84,61 @@ pub const INTO_STREAM: Str = "into_stream";
 // X_FOR.x marks a selected Pact whose evidence failed during specialization.
 pub const INVALID_STREAM_DISPATCH: u64 = 1;
 const STREAM_RESULT: Str = "Option";
+const STREAM_OBJECT_TRAIT: Str = "Stream";
+const STREAM_POLL_STUB: Str = "vtable$Stream$next";
+// The assembler qualifies explicit package imports. A root declaration
+// and the implicit prelude keep the ordinary source name.
+const LIBRARY_STREAM_TRAIT: Str = "vesper_2std__stream__Stream";
+const LIBRARY_STREAM_STUB: Str = "vtable$vesper_2std__stream__Stream$next";
+pub const OBJECT_TYPE: Str = "dyn";
+pub const BOX_OBJECT_TYPE: Str = "Box";
+
+pub fn is_stream_trait(in names: Names, symbol: u32) -> bool {
+    names.spells(symbol, in STREAM_OBJECT_TRAIT.as_bytes())
+        || names.spells(symbol, in LIBRARY_STREAM_TRAIT.as_bytes())
+}
+
+pub fn is_stream_poll_stub(in names: Names, symbol: u32) -> bool {
+    names.spells(symbol, in STREAM_POLL_STUB.as_bytes())
+        || names.spells(symbol, in LIBRARY_STREAM_STUB.as_bytes())
+}
+
+// A box and a borrowed object carry the same applied stream trait.
+pub fn stream_object(in names: Names, in types: Types, ty: u32) -> u32 {
+    if types.kind(ty) != TyKind::Named || types.arity(ty) != 1 {
+        return NONE32;
+    }
+    let object = if names.spells(types.name(ty), in BOX_OBJECT_TYPE.as_bytes()) {
+        types.arg(ty, 0)
+    } else {
+        ty
+    };
+    if types.kind(object) != TyKind::Named
+        || types.arity(object) != 1
+        || !names.spells(types.name(object), in OBJECT_TYPE.as_bytes())
+    {
+        return NONE32;
+    }
+    let application = types.arg(object, 0);
+    if types.kind(application) == TyKind::Named
+        && types.arity(application) == 1
+        && is_stream_trait(in names, types.name(application))
+    {
+        return object;
+    }
+    NONE32
+}
+
+pub fn stream_object_poll_result(in names: Names, inout types: Types, ty: u32, result: u32) -> u32 {
+    let object = stream_object(in names, in types, ty);
+    if object == NONE32 || !names.spells(types.name(result), in STREAM_RESULT.as_bytes()) {
+        return NONE32;
+    }
+    let mut arguments = ChunkSeq::new[u32]();
+    arguments.push(types.arg(types.arg(object, 0), 0));
+    let name = types.name(result);
+    types.named(name, in arguments)
+}
 
 pub copy struct StreamTarget {
     name: u32,
@@ -169,6 +224,19 @@ pub fn stream_method(
         return Option::None;
     }
     let mut method = a.function(index);
+    if is_stream_poll_stub(in names, name) {
+        let result = stream_object_poll_result(in names, inout types, ty, method.result);
+        if result == NONE32
+            || method.param_count != 1
+            || a.param(method.param_start).pass != pass
+            || types.row(method.effects).n != 0
+            || types.row(method.effects).tail != 0
+        {
+            return Option::None;
+        }
+        method.result = result;
+        return Option::Some(method);
+    }
     if target.bound_stub && target.stub_result != NONE32 {
         method.result = target.stub_result;
         method.effects = target.stub_effects;

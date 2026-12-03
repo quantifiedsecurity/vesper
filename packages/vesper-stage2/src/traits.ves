@@ -40,8 +40,8 @@ use @vesper/check-data::util::{copy_seq, n32, u32_at, u64_at, w};
 use @vesper/check-data::world::{Bounds, Generic, World, bounds_new, mode_of, set_by_symbol};
 use @vesper/place-ir-lower::ast::{Ast as IrAst, Ex, FnR};
 use @vesper/place-ir-lower::ops::{
-    INTO_STREAM, STREAM_NEXT, StreamTarget, stream_effects_available, stream_item, stream_method,
-    stream_receiver_vars, stream_target
+    BOX_OBJECT_TYPE, OBJECT_TYPE, is_stream_trait, INTO_STREAM, STREAM_NEXT, StreamTarget,
+    stream_effects_available, stream_item, stream_method, stream_receiver_vars, stream_target
 };
 use @vesper/wasm-backend::ir::{Pair};
 
@@ -58,10 +58,7 @@ const KEY_JOIN: u8 = 46;
 const DOLLAR: u8 = 36;
 const COLON: u8 = 58;
 const PATH_SEPARATOR_BYTES: u64 = 2;
-// src/fip.rs `BOX_TYPE`, crates/vesper-core/src/ast.rs `DYN_TYPE` and
 // src/dyn_trait.rs `VTABLE_STUB`.
-const BOX_TYPE: Str = "Box";
-const DYN_TYPE: Str = "dyn";
 const VTABLE_STUB: Str = "vtable$";
 const ANY_TRAIT: Str = "$any";
 const PROJECTION_DEPTH: u64 = 64;
@@ -419,7 +416,7 @@ pub fn select_conf(
     select_conf_application(in tr, inout types, trait_name, NONE32, method, recv, span)
 }
 
-fn select_conf_application(
+pub fn select_conf_application(
     in tr: TraitInfo,
     inout types: Types,
     trait_name: u32,
@@ -786,12 +783,13 @@ pub copy struct TraitCall {
     method: u32,
 }
 
-// A boxed-object coercion (§7.3) in function `caller`: a `Box::new` call
-// typed `Box[object]` whose value has the concrete type `self_ty`.
+// An object coercion in `caller`: boxing a value or lending it to an
+// erased stream parameter selects a conformance at the coercion site.
 pub copy struct BoxCo {
     caller: u32,
     self_ty: u32,
     object: u32,
+    site: u64,
 }
 
 // A call at `s0..s1` in function `caller` of generic function `callee`,
@@ -907,14 +905,14 @@ pub fn boxed_object(inout names: Names, in types: Types, ty: u32) -> u32 {
     if types.kind(ty) != TyKind::Named || types.arity(ty) != 1 {
         return NONE32;
     }
-    if types.name(ty) != names.intern(in BOX_TYPE.as_bytes()) {
+    if types.name(ty) != names.intern(in BOX_OBJECT_TYPE.as_bytes()) {
         return NONE32;
     }
     let object = types.arg(ty, 0);
     if types.kind(object) != TyKind::Named || types.arity(object) != 1 {
         return NONE32;
     }
-    if types.name(object) != names.intern(in DYN_TYPE.as_bytes()) {
+    if types.name(object) != names.intern(in OBJECT_TYPE.as_bytes()) {
         return NONE32;
     }
     object
@@ -924,7 +922,7 @@ pub fn boxed_object(inout names: Names, in types: Types, ty: u32) -> u32 {
 pub fn is_object(inout names: Names, in types: Types, ty: u32) -> bool {
     types.kind(ty) == TyKind::Named
         && types.arity(ty) == 1
-        && types.name(ty) == names.intern(in DYN_TYPE.as_bytes())
+        && types.name(ty) == names.intern(in OBJECT_TYPE.as_bytes())
 }
 
 // The vtable stub of a trait method, `vtable$<Trait>$<method>`
@@ -986,6 +984,7 @@ pub copy struct Thunk {
     trait_name: u32,
     method: u32,
     self_ty: u32,
+    application: u32,
     target: u32,
 }
 
@@ -1116,6 +1115,7 @@ fn copy_thunks(in seq: ChunkSeq[Thunk]) -> ChunkSeq[Thunk] {
                     trait_name: v.trait_name,
                     method: v.method,
                     self_ty: v.self_ty,
+                    application: v.application,
                     target: v.target
                 }),
             Option::None => {},
@@ -1145,6 +1145,7 @@ pub fn thunk_at(in plan: MonoPlan, i: u64) -> Thunk {
                 trait_name: NONE32,
                 method: NONE32,
                 self_ty: NONE32,
+                application: NONE32,
                 target: NONE32
             },
     }
@@ -2304,7 +2305,7 @@ fn visit(
         {
             continue;
         }
-        dyn_vtable(inout p, in a, in tr, inout names, inout types, object, ty);
+        dyn_vtable(inout p, in a, in tr, inout names, inout types, object, ty, co.site);
     }
 }
 
@@ -2318,7 +2319,8 @@ fn dyn_vtable(
     inout names: Names,
     inout types: Types,
     object: u32,
-    ty: u32
+    ty: u32,
+    site: u64
 ) {
     for vi in 0..p.plan.vtabs.len() {
         match p.plan.vtabs.try_get(vi) {
@@ -2341,7 +2343,12 @@ fn dyn_vtable(
     let t0 = p.plan.thunks.len();
     for k in 0..w(t.mn) {
         let m = u32_at(in tr.methods, wrapping_add(w(t.m0), k));
-        let (generated, conf) = resolve_conf(in tr, inout types, trait_name, m, ty);
+        let (generated, conf) = if is_stream_trait(in names, trait_name) {
+            let conf = select_conf_application(in tr, inout types, trait_name, inner, m, ty, site);
+            (conf_fn(in tr, conf, m), conf)
+        } else {
+            resolve_conf(in tr, inout types, trait_name, m, ty)
+        };
         if generated == NONE32 {
             return;
         }
@@ -2380,6 +2387,7 @@ fn dyn_vtable(
             trait_name: trait_name,
             method: m,
             self_ty: ty,
+            application: inner,
             target: target
         });
     }

@@ -42,6 +42,7 @@ use self::collect::{
     CollectedProgram, collect_program, collect_program_traits, record_native_prelude
 };
 use self::byte_views::{byte_views_valid};
+use self::wasm_streams::{lower_wasm_streams, stream_objects_supported};
 use self::traits::{
     DynOut, MonoPlan, copy_dyn_out, copy_plan, dyn_out, dyn_out_new, mark_for_instantiation,
     mono_plan, mono_plan_new
@@ -546,11 +547,12 @@ fn move_front_to_perm(
     sink types0: Types,
     sink world0: World,
     sink sugar0: PolicyInputs,
+    sink objects: DynOut,
     front_perm: u64,
     m_front: u64
-) -> (IrAst, Names, Types, World, PolicyInputs, u64, bool) {
+) -> (IrAst, Names, Types, World, PolicyInputs, DynOut, u64, bool) {
     if m_front == 0 || front_perm >= m_front {
-        return (ir_ast0, names0, types0, world0, sugar0, 0, false);
+        return (ir_ast0, names0, types0, world0, sugar0, objects, 0, false);
     }
     let s_front = stage2_heap_swap(front_perm);
     let ir_c = ir_ast0.deep_clone_in_heap();
@@ -558,13 +560,14 @@ fn move_front_to_perm(
     let types_c = types0.deep_clone_in_heap();
     let world_c = world0.deep_clone_in_heap();
     let sugar_c = copy_inputs(in sugar0);
+    let objects_c = copy_dyn_out(in objects);
     let front_after = stage2_heap_mark();
     let _ = stage2_heap_swap(s_front);
     let used = wrapping_sub(front_after, front_perm);
     if front_after < m_front {
-        (ir_c, names_c, types_c, world_c, sugar_c, used, true)
+        (ir_c, names_c, types_c, world_c, sugar_c, objects_c, used, true)
     } else {
-        (ir_ast0, names0, types0, world0, sugar0, used, false)
+        (ir_ast0, names0, types0, world0, sugar0, objects, used, false)
     }
 }
 
@@ -1834,7 +1837,9 @@ fn stage2_lower_entry_impl(
             return Option::None;
         },
     };
-    if objects.vtabs.len() != 0 || objects.stubs.len() != 0 {
+    if (objects.vtabs.len() != 0 || objects.stubs.len() != 0)
+        && (native || !stream_objects_supported(in objects, in names_seed, in types_seed))
+    {
         let message = "boxed trait objects require a backend with vtable support";
         write_err_header(in out_wasm, in "typecheck", in message.as_bytes());
         fault = (FRONTEND_FAILED, message.len());
@@ -1872,12 +1877,13 @@ fn stage2_lower_entry_impl(
         return Option::None;
     }
     write_stage(want_syms, in out_wasm, in "front_clone", inout stage_log);
-    let (ir_ast, names0, types0, world0, sugar, front_used, front_ok) = move_front_to_perm(
+    let (ir_ast, names0, types0, world0, sugar, objects, front_used, front_ok) = move_front_to_perm(
         sink ir_ast0,
         sink names0_in,
         sink types0_in,
         sink world0_in,
         sink sugar0,
+        sink objects,
         front_perm,
         m_front
     );
@@ -1952,6 +1958,12 @@ fn stage2_lower_entry_impl(
         return Option::None;
     }
     entry = c.names.intern(in entry_name.as_bytes());
+    if objects.vtabs.len() != 0 && !lower_wasm_streams(inout ir_ast, inout c, in objects) {
+        let message = "cannot lower an erased stream without its checked polling implementation";
+        write_err_header(in out_wasm, in "lower_all", in message.as_bytes());
+        fault = (FRONTEND_FAILED, message.len());
+        return Option::None;
+    }
     calls = call_rows;
     pairs = call_pairs;
     write_stage(want_syms, in out_wasm, in "lower_all", inout stage_log);

@@ -1,0 +1,431 @@
+// Lower erased streams after checking, using the closed set of conformances
+// selected by Pact. Each variant describes its payload to Wasm heap evacuation.
+use @vesper/check-data::input::{Ctx};
+use @vesper/check-data::names::{Names};
+use @vesper/check-data::types::{Types, TyKind, TyMode, TyPass};
+use @vesper/check-data::util::{inc, n32, push_decimal, u32_at, w};
+use @vesper/check-data::world::{Adt, Field, SpanRow, Variant, set_by_symbol};
+use @vesper/place-ir::codes::{Pat};
+use @vesper/place-ir-lower::ast::{
+    Ast, Ex, FnR, Pm, Pt, X_CALL, MATCH_ROW_WORDS, call_arg_mode_word
+};
+use @vesper/wasm-backend::lower::{STREAM_UPDATE_PAYLOAD};
+use self::traits::{DynOut};
+use @vesper/place-ir-lower::ops::{is_stream_poll_stub, stream_object, stream_object_poll_result};
+use self::box_types::{BOX_CONSTRUCTOR};
+use self::typecheck::{X_NAME, X_BLOCK};
+use @vesper/ast::{EXPLICIT_PASS_BASE};
+use @vesper/ast::lower::{receiver_marker};
+use self::wasm_stream_calls::{lower_stream_arguments};
+
+const NONE32: u32 = 4294967295;
+const NONE64: u64 = 18446744073709551615;
+const SYNTHETIC_BASE: u64 = 0xffff000000000000;
+const X_STRUCT: u8 = 4;
+const X_UNARY: u8 = 7;
+const X_MATCH: u8 = 14;
+const X_FOR: u8 = 16;
+pub const PAYLOAD_FIELD: Str = "0";
+const STORAGE_PREFIX: Str = "$WasmStream";
+const POLL_SUFFIX: Str = "$next";
+const VARIANT_PREFIX: Str = "Impl";
+const STREAM_METHOD_COUNT: u64 = 1;
+
+pub copy struct StreamLayout {
+    object: u32,
+    storage: u32,
+    poll: u32,
+    result: u32,
+}
+pub copy struct StreamCase {
+    storage: u32,
+    concrete: u32,
+    variant: u32,
+    thunk: u32,
+}
+pub struct StreamLayouts {
+    streams: ChunkSeq[StreamLayout],
+    cases: ChunkSeq[StreamCase],
+}
+
+pub fn stream_objects_supported(in objects: DynOut, in names: Names, in types: Types) -> bool {
+    for i in 0..objects.stubs.len() {
+        if !is_stream_poll_stub(in names, u32_at(in objects.stubs, i)) {
+            return false;
+        }
+    }
+    for i in 0..objects.vtabs.len() {
+        if let Option::Some(t) = objects.vtabs.try_get(i) {
+            if t.tn != STREAM_METHOD_COUNT
+                || stream_object(in names, in types, t.object) != t.object
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn stream_storage(in layouts: StreamLayouts, in c: Ctx, ty: u32) -> u32 {
+    if ty == NONE32 {
+        return NONE32;
+    }
+    let object = if c.types.name(ty) == c.world.k.box_ && c.types.arity(ty) == 1 {
+        c.types.arg(ty, 0)
+    } else {
+        ty
+    };
+    for i in 0..layouts.streams.len() {
+        if let Option::Some(s) = layouts.streams.try_get(i) {
+            if object == s.object || ty == s.storage {
+                return s.storage;
+            }
+        }
+    }
+    NONE32
+}
+
+pub fn stream_variant(in layouts: StreamLayouts, storage: u32, actual: u32) -> u32 {
+    for i in 0..layouts.cases.len() {
+        if let Option::Some(case_) = layouts.cases.try_get(i) {
+            if case_.storage == storage && case_.concrete == actual {
+                return case_.variant;
+            }
+        }
+    }
+    NONE32
+}
+
+fn spelling(inout names: Names, in prefix: Str, index: u64, in suffix: Str) -> u32 {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in prefix.as_bytes());
+    push_decimal(inout text, index);
+    text.extend(in suffix.as_bytes());
+    names.intern(in text.as_slice())
+}
+
+fn make_layouts(in a: Ast, inout c: Ctx, in objects: DynOut, inout layouts: StreamLayouts) -> bool {
+    let positional = c.names.intern(in PAYLOAD_FIELD.as_bytes());
+    for i in 0..objects.vtabs.len() {
+        let t = match objects.vtabs.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => return false
+        };
+        if stream_storage(in layouts, in c, t.object) != NONE32 {
+            continue;
+        }
+        let name = spelling(inout c.names, in STORAGE_PREFIX, i, in "");
+        let poll = spelling(inout c.names, in STORAGE_PREFIX, i, in POLL_SUFFIX);
+        let storage = c.types.named0(name);
+        let va = c.world.variants.len();
+        let mut result = NONE32;
+        for j in i..objects.vtabs.len() {
+            let v = match objects.vtabs.try_get(j) {
+                Option::Some(v) => v,
+                Option::None => return false
+            };
+            if t.object != v.object {
+                continue;
+            }
+            let thunk = u32_at(in objects.slots, v.t0);
+            let index = a.fn_index(thunk);
+            if index == NONE64 {
+                return false;
+            }
+            let f = a.function(index);
+            if !f.has_body
+                || f.param_count != 1
+                || a.param(f.param_start).pass != TyPass::Inout
+                || a.param(f.param_start).ty != v.self_ty
+                || f.effects != c.types.empty_row
+                || stream_object_poll_result(in c.names, inout c.types, t.object, f.result)
+                    != f.result
+            {
+                return false;
+            }
+            result = f.result;
+            let short = spelling(inout c.names, in VARIANT_PREFIX, j, in "");
+            let mut qualified = ChunkSeq::new[u8]();
+            c.names.write(name, inout qualified);
+            qualified.extend(in "::".as_bytes());
+            c.names.write(short, inout qualified);
+            let variant = c.names.intern(in qualified.as_slice());
+            let fa = n32(c.world.fields.len());
+            c.world.fields.push(Field { name: positional, ty: v.self_ty, modality: 0 });
+            c.world.variants.push(Variant { name: short, fa, fc: 1, named: false });
+            layouts.cases.push(StreamCase { concrete: v.self_ty, storage, variant, thunk });
+        }
+        let vn = n32(c.world.variants.len() -% va);
+        c.world.adts.push(Adt {
+            name,
+            mode: TyMode::Affine,
+            ga: 0,
+            gn: 0,
+            va: n32(va),
+            vn,
+            is_enum: true,
+            tile: 0,
+            span_zero: false
+        });
+        set_by_symbol(inout c.world.by_name, name, n32(c.world.adts.len()));
+        layouts.streams.push(StreamLayout { object: t.object, storage, poll, result });
+    }
+    true
+}
+
+fn node(kind: u8, a: u64, b: u64, n: u64) -> Ex {
+    Ex { kind, s0: 0, s1: 0, a, b, c: 0, n, m: 0, x: 0 }
+}
+
+pub fn typed_expr(inout a: Ast, inout c: Ctx, expr: Ex, ty: u32) -> u64 {
+    let id = a.exs.len();
+    let span = SYNTHETIC_BASE +% id;
+    c.world.expr_types.push(SpanRow { start: span, end: span, ty });
+    a.exs.push(Ex { s0: span, s1: span, ..expr });
+    id
+}
+
+fn read(inout a: Ast, inout c: Ctx, sym: u32, ty: u32) -> u64 {
+    typed_expr(inout a, inout c, node(X_NAME, w(sym), 0, 0), ty)
+}
+
+fn binding(inout a: Ast, sym: u32) -> u64 {
+    let id = a.pts.len();
+    a.pts.push(Pt { kind: Pat::Bind, a: w(sym), s0: 0, s1: 0, b: 0, c: 0, n: 0 });
+    id
+}
+
+fn call(inout a: Ast, inout c: Ctx, target: u32, args: u64, count: u64, ty: u32) -> u64 {
+    let callee = read(inout a, inout c, target, c.types.unit);
+    typed_expr(inout a, inout c, node(X_CALL, callee, args, count), ty)
+}
+
+fn add_dispatch(inout a: Ast, inout c: Ctx, in layouts: StreamLayouts, s: StreamLayout) {
+    let recv = c.names.intern(in "$stream".as_bytes());
+    let payload = c.names.intern(in "$payload".as_bytes());
+    let yielded = c.names.intern(in "$yielded".as_bytes());
+    let positional = c.names.intern(in PAYLOAD_FIELD.as_bytes());
+    let update = c.names.intern(in STREAM_UPDATE_PAYLOAD.as_bytes());
+    let subject = read(inout a, inout c, recv, s.storage);
+    let mut arms = ChunkSeq::new[u64]();
+    for i in 0..layouts.cases.len() {
+        let v = match layouts.cases.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => continue
+        };
+        if v.storage != s.storage {
+            continue;
+        }
+        let pat = binding(inout a, payload);
+        let fields = a.pxs.len();
+        a.pxs.push(w(positional));
+        a.pxs.push(pat);
+        arms.push(a.pts.len());
+        a.pts.push(Pt {
+            kind: Pat::Constructor,
+            a: w(v.variant),
+            b: fields,
+            n: 1,
+            c: 0,
+            s0: 0,
+            s1: 0
+        });
+        let arg = read(inout a, inout c, payload, v.concrete);
+        let args = a.xs.len();
+        a.xs.push(call_arg_mode_word(TyPass::Inout, true));
+        a.xs.push(arg);
+        let polled = call(inout a, inout c, v.thunk, args, 1, s.result);
+        let object = read(inout a, inout c, recv, s.storage);
+        let updated = read(inout a, inout c, payload, v.concrete);
+        let args = a.xs.len();
+        a.xs.push(call_arg_mode_word(TyPass::In, true));
+        a.xs.push(object);
+        a.xs.push(call_arg_mode_word(TyPass::Sink, true));
+        a.xs.push(updated);
+        let write = call(inout a, inout c, update, args, 2, c.types.unit);
+        let tail = read(inout a, inout c, yielded, s.result);
+        let bind = binding(inout a, yielded);
+        let statements = a.xs.len();
+        a.xs.push(1);
+        a.xs.push(bind);
+        a.xs.push(polled);
+        a.xs.push(0);
+        a.xs.push(0);
+        a.xs.push(write);
+        arms.push(typed_expr(inout a, inout c, node(X_BLOCK, statements, tail, 2), s.result));
+    }
+    let at = a.xs.len();
+    a.xs.extend(in arms.as_slice());
+    let body = typed_expr(
+        inout a,
+        inout c,
+        node(X_MATCH, subject, at, arms.len() / MATCH_ROW_WORDS),
+        s.result
+    );
+    let first = a.pms.len();
+    a.pms.push(Pm {
+        name: recv,
+        pass: TyPass::Inout,
+        ty: s.storage,
+        proj_start: 0,
+        proj_count: 0,
+        s0: 0,
+        s1: 0
+    });
+    a.fns.push(FnR {
+        key: s.poll,
+        name: s.poll,
+        has_body: true,
+        constant: false,
+        body,
+        param_start: first,
+        param_count: 1,
+        result: s.result,
+        effects: c.types.empty_row,
+        generic_start: 0,
+        generic_count: 0,
+        cap_start: 0,
+        cap_count: 0,
+        owner: s.poll,
+        ext_start: 0,
+        ext_count: 0
+    });
+    set_by_symbol(inout a.fn_by_key, s.poll, n32(a.fns.len()));
+}
+
+fn replace_ty(in layouts: StreamLayouts, inout c: Ctx, ty: u32) -> u32 {
+    let storage = stream_storage(in layouts, in c, ty);
+    if storage != NONE32 {
+        return storage;
+    }
+    if ty == NONE32 {
+        return ty;
+    }
+    let kind = c.types.kind(ty);
+    if (kind != TyKind::Tuple && kind != TyKind::Named) || c.types.arity(ty) == 0 {
+        return ty;
+    }
+    let mut args = ChunkSeq::new[u32]();
+    let mut changed = false;
+    for i in 0..c.types.arity(ty) {
+        let original = c.types.arg(ty, i);
+        let arg = replace_ty(in layouts, inout c, original);
+        changed = changed || original != arg;
+        args.push(arg);
+    }
+    if !changed {
+        return ty;
+    }
+    if kind == TyKind::Tuple {
+        c.types.tuple(in args)
+    } else {
+        c.types.named(c.types.name(ty), in args)
+    }
+}
+
+pub fn lower_wasm_streams(inout a: Ast, inout c: Ctx, in objects: DynOut) -> bool {
+    let mut layouts = StreamLayouts {
+        streams: ChunkSeq::new[StreamLayout](),
+        cases: ChunkSeq::new[StreamCase]()
+    };
+    if !make_layouts(in a, inout c, in objects, inout layouts) {
+        return false;
+    }
+    if !lower_stream_arguments(inout a, inout c, in layouts) {
+        return false;
+    }
+    for i in 0..a.exs.len() {
+        let x = a.ex(i);
+        if x.kind == X_CALL {
+            let callee = a.ex(x.a);
+            if callee.kind != X_NAME || x.n != 1 {
+                continue;
+            }
+            let arg = a.ex(a.x(inc(x.b)));
+            let arg_ty = c.world.expr_type(arg.s0, arg.s1);
+            let storage = stream_storage(in layouts, in c, c.world.expr_type(x.s0, x.s1));
+            if storage != NONE32 && c.names.spells(n32(callee.a), BOX_CONSTRUCTOR.as_bytes()) {
+                let variant = stream_variant(in layouts, storage, arg_ty);
+                if variant == NONE32 {
+                    return false;
+                }
+                let fields = a.xs.len();
+                let pos = c.names.intern(in PAYLOAD_FIELD.as_bytes());
+                a.xs.push(w(pos));
+                a.xs.push(a.x(inc(x.b)));
+                let _ = a.exs
+                    .try_set(i, Ex { kind: X_STRUCT, a: w(variant), b: fields, m: 0, x: 0, ..x });
+            } else if is_stream_poll_stub(in c.names, n32(callee.a)) {
+                let receiver = stream_storage(in layouts, in c, arg_ty);
+                for j in 0..layouts.streams.len() {
+                    if let Option::Some(s) = layouts.streams.try_get(j) {
+                        if s.storage == receiver {
+                            let place = if arg.kind == X_UNARY
+                                && c.names.spells(
+                                    n32(arg.a),
+                                    in receiver_marker(EXPLICIT_PASS_BASE +% TyPass::Inout)
+                                        .as_bytes()
+                                )
+                            {
+                                arg.b
+                            } else {
+                                a.x(inc(x.b))
+                            };
+                            let args = a.xs.len();
+                            a.xs.push(call_arg_mode_word(TyPass::Inout, true));
+                            a.xs.push(place);
+                            let target = read(inout a, inout c, s.poll, c.types.unit);
+                            // Borrowed-loop sugar gives the call and receiver the same
+                            // span. Keep their representation and Option result distinct.
+                            let polled = typed_expr(
+                                inout a,
+                                inout c,
+                                Ex { a: target, b: args, m: 0, x: 0, ..x },
+                                s.result
+                            );
+                            let result = a.ex(polled);
+                            let _ = a.exs.try_set(i, result);
+                        }
+                    }
+                }
+            }
+        } else if x.kind == X_FOR {
+            let arg = a.ex(x.b);
+            let storage = stream_storage(in layouts, in c, c.world.expr_type(arg.s0, arg.s1));
+            for j in 0..layouts.streams.len() {
+                if let Option::Some(s) = layouts.streams.try_get(j) {
+                    if s.storage == storage {
+                        let _ = a.exs.try_set(i, Ex { n: 0, m: inc(w(s.poll)), x: 0, ..x });
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..a.pms.len() {
+        let pm = a.param(i);
+        let ty = replace_ty(in layouts, inout c, pm.ty);
+        let _ = a.pms.try_set(i, Pm { ty, ..pm });
+    }
+    for i in 0..a.fns.len() {
+        let f = a.function(i);
+        let result = replace_ty(in layouts, inout c, f.result);
+        let _ = a.fns.try_set(i, FnR { result, ..f });
+    }
+    for i in 0..c.world.fields.len() {
+        let field = c.world.field(i);
+        let ty = replace_ty(in layouts, inout c, field.ty);
+        let _ = c.world.fields.try_set(i, Field { ty, ..field });
+    }
+    for i in 0..c.world.expr_types.len() {
+        if let Option::Some(row) = c.world.expr_types.try_get(i) {
+            let ty = replace_ty(in layouts, inout c, row.ty);
+            let _ = c.world.expr_types.try_set(i, SpanRow { ty, ..row });
+        }
+    }
+    for i in 0..layouts.streams.len() {
+        if let Option::Some(s) = layouts.streams.try_get(i) {
+            add_dispatch(inout a, inout c, in layouts, s);
+        }
+    }
+    true
+}

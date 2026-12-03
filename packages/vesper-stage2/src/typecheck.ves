@@ -46,10 +46,10 @@ use @vesper/place-ir-lower::ast::{
     handler_parameters, handler_return_input
 };
 use @vesper/place-ir-lower::ops::{
-    INTO_STREAM, INVALID_STREAM_DISPATCH, STREAM_NEXT, OwnedStream, StreamTarget,
-    generator_copy_arguments, generator_cursor, has_stream_dispatch, owned_stream,
-    owned_stream_targets, resolve_seq_call, resolve_tiled, seq_element_pass,
-    stream_effects_available, stream_method, stream_target
+    INTO_STREAM, INVALID_STREAM_DISPATCH, STREAM_NEXT, is_stream_poll_stub, stream_object,
+    stream_object_poll_result, OwnedStream, StreamTarget, generator_copy_arguments,
+    generator_cursor, has_stream_dispatch, owned_stream, owned_stream_targets, resolve_seq_call,
+    resolve_tiled, seq_element_pass, stream_effects_available, stream_method, stream_target
 };
 use self::box_types::{
     check_box_call, exact_nullary_argument, record_box_coercion, refine_nullary_arguments
@@ -65,7 +65,8 @@ use self::tables::{int_fits, int_kind};
 use self::traits::{
     BoxCo, GenCall, TraitCall, TraitCallSite, TraitCalls, TraitInfo, boxed_trait, bound_method,
     bound_stream_signature, conf_fn, fn_of as find_fn, is_object, mentions_generic, needs_instance,
-    select_conf, split_last_colon, stub_of, stub_trait, trait_calls_new, trait_index, trait_info_new
+    select_conf, select_conf_application, split_last_colon, stub_of, stub_trait, trait_calls_new,
+    trait_index, trait_info_new
 };
 use self::sugar_policy::{
     CODEGEN_EFFECT_DENIED, POLICY_BAD_METADATA, POLICY_OK, PolicyFailure, PolicyInputs, PolicySpan,
@@ -1966,6 +1967,24 @@ fn stream_pact(inout tc: Tc, in a: Ast, receiver: u32, in member: Str, start: u6
     if method == NONE32 {
         return stream_target(NONE32);
     }
+    let object = stream_object(in tc.names, in tc.types, receiver);
+    if member == STREAM_NEXT && object != NONE32 {
+        let application = tc.types.arg(object, 0);
+        let trait_name = tc.types.name(application);
+        let stub = stub_of(in tc.tr, trait_name, method);
+        let bounds = stream_mode_bounds(in tc, in a);
+        return bound_stream_signature(
+            in a,
+            in tc.tr,
+            in tc.names,
+            inout tc.types,
+            in tc.world,
+            in bounds,
+            trait_name,
+            application,
+            stub
+        );
+    }
     if is_own_generic(in tc, in a, receiver) {
         let (stub, bound) = match bound_method(
             in tc.tr,
@@ -2026,7 +2045,7 @@ fn record_stream_pact(
             target: target.name,
             recv: receiver,
             stub: target.bound_stub,
-            boxed: false,
+            boxed: stream_object(in tc.names, in tc.types, receiver) != NONE32,
             trait_name,
             stream_bound: target.bound_type,
             method: tc.names.lookup(in member.as_bytes())
@@ -2983,6 +3002,40 @@ fn write_sequence_view_fault(fault: SequenceViewFault, inout output: ChunkSeq[u8
     push_decimal(inout output, fault.stop);
 }
 
+pub fn record_stream_argument(inout tc: Tc, formal: u32, actual: u32, at: Ex) {
+    if !tc.tr.active
+        || !is_object(inout tc.names, in tc.types, formal)
+        || stream_object(in tc.names, in tc.types, formal) == NONE32
+    {
+        return;
+    }
+    let carried = stream_object(in tc.names, in tc.types, actual);
+    if carried == formal {
+        return;
+    }
+    let application = tc.types.arg(formal, 0);
+    let trait_name = tc.types.name(application);
+    let method = tc.names.lookup(in STREAM_NEXT.as_bytes());
+    if carried != NONE32
+        || select_conf_application(
+            in tc.tr,
+            inout tc.types,
+            trait_name,
+            application,
+            method,
+            actual,
+            at.s0
+        )
+            == NONE64
+    {
+        note_callable_fault(inout tc, at);
+        return;
+    }
+    tc.trait_calls
+        .cos
+        .push(BoxCo { caller: tc.cur_fn, self_ty: actual, object: formal, site: at.s0 });
+}
+
 fn check_fn_call(
     inout tc: Tc,
     in a: Ast,
@@ -3027,6 +3080,7 @@ fn check_fn_call(
                 let pm = a.param(wrapping_add(f.param_start, pi));
                 check_argument_projection(inout tc, in a, e, ai, pm);
                 let at = check_projected_argument(inout tc, in a, av, pm.ty, pm);
+                record_stream_argument(inout tc, pm.ty, at, a.ex(av));
                 check_argument_mode(inout tc, in a, e, ai, pm.pass, at);
                 if check_projections {
                     arg_types.push(at);
@@ -3113,6 +3167,7 @@ fn check_fn_call(
                         infer(inout tc.types, tc.world.k, pm.ty, inferred, in gnames, inout vars);
                     }
                     let target = substitute(inout tc.types, pm.ty, in vars);
+                    record_stream_argument(inout tc, target, at, a.ex(av));
                     check_sequence_view(inout tc, in a, f, receiver, e, ai, pm, target, at);
                     check_region_call_argument(inout tc, target, at, a.ex(av));
                     constrain_literals(inout tc, in a, av, target);
@@ -3172,7 +3227,17 @@ fn check_fn_call(
             require_stream_call_effects(inout tc, e, call_row);
         }
     }
-    let substituted = substitute(inout tc.types, f.result, in vars);
+    // In the second trait pass an erased call names its vtable stub.
+    // The object's item argument still fixes the result of this poll.
+    let mut substituted = substitute(inout tc.types, f.result, in vars);
+    if e.n == 1 && is_stream_poll_stub(in tc.names, f.name) {
+        let arg = a.ex(call_arg_expr(in a, e, 0));
+        let recv = span_ty(in tc, arg.s0, arg.s1);
+        let result = stream_object_poll_result(in tc.names, inout tc.types, recv, f.result);
+        if result != NONE32 {
+            substituted = result;
+        }
+    }
     let rty = region_annotation(inout tc, substituted);
     record_span(inout tc, ce.s0, ce.s1, rty);
     record_span(inout tc, e.s0, e.s1, rty);
@@ -5637,7 +5702,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 }
                             };
                             if tc.tr.active && is_op(in tc, cname, in "Box::new") {
-                                record_box_coercion(inout tc, rty, arg0_ty);
+                                record_box_coercion(inout tc, rty, arg0_ty, e);
                             }
                             record_span(inout tc, ce.s0, ce.s1, rty);
                             record_span(inout tc, e.s0, e.s1, rty);
@@ -6547,7 +6612,12 @@ fn keep_trait_call_rows(inout rows: TraitCalls, n: (u64, u64, u64, u64)) {
     let mut cos = ChunkSeq::new[BoxCo]();
     for i in n_cos..rows.cos.len() {
         if let Option::Some(r) = rows.cos.try_get(i) {
-            cos.push(BoxCo { caller: r.caller, self_ty: r.self_ty, object: r.object });
+            cos.push(BoxCo {
+                caller: r.caller,
+                self_ty: r.self_ty,
+                object: r.object,
+                site: r.site
+            });
         }
     }
     for _ in 0..calls.len() {
@@ -6598,7 +6668,12 @@ fn keep_trait_call_rows(inout rows: TraitCalls, n: (u64, u64, u64, u64)) {
     }
     for i in 0..cos.len() {
         if let Option::Some(r) = cos.try_get(i) {
-            rows.cos.push(BoxCo { caller: r.caller, self_ty: r.self_ty, object: r.object });
+            rows.cos.push(BoxCo {
+                caller: r.caller,
+                self_ty: r.self_ty,
+                object: r.object,
+                site: r.site
+            });
         }
     }
 }
@@ -7321,7 +7396,12 @@ fn trait_call(
     let mut target = NONE32;
     let mut tname = trait_name;
     let mut application = NONE32;
-    let object_trait = boxed_trait(inout tc.names, in tc.types, recv);
+    let stream = stream_object(in tc.names, in tc.types, recv);
+    let object_trait = if stream != NONE32 {
+        tc.types.name(tc.types.arg(stream, 0))
+    } else {
+        boxed_trait(inout tc.names, in tc.types, recv)
+    };
     if object_trait != NONE32 && trait_index(in tc.tr, object_trait) != NONE64 {
         // A call on a boxed trait object (§7.3): typed by the trait's stub,
         // with `Self` the box, and made through its vtable stub.
@@ -7331,6 +7411,9 @@ fn trait_call(
         target = stub_of(in tc.tr, object_trait, method);
         boxed = true;
         tname = object_trait;
+        if stream != NONE32 {
+            application = tc.types.arg(stream, 0);
+        }
     } else if is_own_generic(in tc, in a, recv) {
         if let Option::Some((bound_target, bound)) = bound_method(
             in tc.tr,
@@ -7356,7 +7439,7 @@ fn trait_call(
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
-    if stub && tc.names.spells(method, in STREAM_NEXT.as_bytes()) {
+    if (stub || stream != NONE32) && tc.names.spells(method, in STREAM_NEXT.as_bytes()) {
         let bounds = stream_mode_bounds(in tc, in a);
         let poll = bound_stream_signature(
             in a,

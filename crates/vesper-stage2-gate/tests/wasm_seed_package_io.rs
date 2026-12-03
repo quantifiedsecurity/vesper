@@ -1443,6 +1443,123 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_polls_borrowed_and_boxed_dynamic_streams() {
+    const SOURCE: &str = r#"
+trait Stream[T] { fn next(inout self) -> Option[T]; }
+affine struct Ticket { value: Option[u64] }
+affine struct Double { value: Option[u64] }
+affine struct Holder { pending: Ticket, base: u64 }
+impl Stream[u64] for Ticket {
+    fn next(inout self) -> Option[u64] { replace(inout self.value, Option::None) }
+}
+impl Stream[u64] for Double {
+    fn next(inout self) -> Option[u64] {
+        match replace(inout self.value, Option::None) {
+            Option::Some(n) => Option::Some(n *% 2), Option::None => Option::None,
+        }
+    }
+}
+fn first(inout cursor: dyn Stream[u64]) -> u64 {
+    let mut value: u64 = 0;
+    for item in inout cursor { value = item; break; }
+    value
+}
+fn choose(double: bool) -> Box[dyn Stream[u64]] {
+    if double { Box::new(Double { value: Option::Some(10) }) }
+    else { Box::new(Ticket { value: Option::Some(10) }) }
+}
+pub fn main() -> u64 {
+    let mut holder = Holder { pending: Ticket { value: Option::Some(11) }, base: 1 };
+    let mut sum = first(inout holder.pending) +% first(inout holder.pending) +% holder.base;
+    let mut boxed = choose(true);
+    sum = sum +% first(inout boxed) +% first(inout boxed);
+    for item in choose(false) { sum = sum +% item; }
+    sum
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("dynamic-stream-writeback", &[], SOURCE);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        let ordered = r#"
+            trait Stream[T] { fn next(inout self) -> Option[T]; }
+            affine struct Counter { pending: Option[u64] }
+            impl Stream[u64] for Counter {
+                fn next(inout self) -> Option[u64] { replace(inout self.pending, Option::None) }
+            }
+            fn read(sink before: u64, inout cursor: dyn Stream[u64], after: u64) -> u64 {
+                for item in inout cursor { return before +% item +% after; }
+                0
+            }
+            pub fn main() -> u64 {
+                let mut before: u64 = 12;
+                let mut counter = Counter { pending: Option::Some(20) };
+                let value = read(sink before, inout counter, { before = 99; 10 });
+                value +% read(0, inout counter, 0)
+            }
+        "#;
+        let component = build_std("dynamic-stream-argument-order", &[], ordered);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        let aborted = r#"
+            trait Stream[T] { fn next(inout self) -> Option[T]; }
+            affine struct Counter { left: u64 }
+            impl Stream[u64] for Counter {
+                fn next(inout self) -> Option[u64] {
+                    self.left = self.left -% 1;
+                    Option::Some(self.left)
+                }
+            }
+            fn partial(inout stream: dyn Stream[u64]) -> u64 eff [Fail[u64]] {
+                for item in inout stream { Fail::raise(item); }
+                0
+            }
+            pub fn main() -> u64 {
+                let mut counter = Counter { left: 22 };
+                let value = handle Fail[u64] in { partial(inout counter) }
+                    with { return result => result, raise(error, k) => error, };
+                value +% counter.left
+            }
+        "#;
+        let component = build_std("dynamic-stream-abort-writeback", &[], aborted);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        let generated = r#"
+            use @vesper-std/stream::{Stream};
+            gen fn items(value: u64) -> u64 { yield value; }
+            fn first(inout stream: dyn Stream[u64]) -> u64 {
+                for item in inout stream { return item; }
+                0
+            }
+            fn boxed() -> Box[dyn Stream[u64]] { Box::new(items(22)) }
+            pub fn main() -> u64 {
+                let mut concrete = items(20);
+                let mut erased = boxed();
+                first(inout concrete) +% first(inout erased) +% first(inout concrete)
+            }
+        "#;
+        let component = build_std("dynamic-stream-generated-cursors", &["stream"], generated);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        let mismatched = r#"
+            trait Stream[T] { fn next(inout self) -> Option[T]; }
+            affine struct Flag { value: bool }
+            impl Stream[bool] for Flag {
+                fn next(inout self) -> Option[bool] { Option::Some(self.value) }
+            }
+            fn first(inout cursor: dyn Stream[u64]) -> u64 {
+                for item in inout cursor { return item; }
+                0
+            }
+            pub fn main() -> u64 {
+                let mut flag = Flag { value: true };
+                first(inout flag)
+            }
+        "#;
+        let stem = "dynamic-stream-wrong-item";
+        let error = build(stem, &manifest(stem, &[], &[]), mismatched)
+            .expect_err("reject a concrete Stream[bool] argument at a dyn Stream[u64] boundary");
+        assert!(error.contains("E0200"), "{error}");
+    });
+}
+
+#[test]
 fn stage2_delegates_generic_constructors() {
     const SOURCE: &str = r#"
 linear gen fn once[T: mod copy](sink value: T) -> T { yield value; }
