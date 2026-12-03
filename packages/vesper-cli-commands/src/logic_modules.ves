@@ -1,7 +1,12 @@
 use @vesper/verify-source::logic_interface::{is_root, Linked, imports, assemble, declaration};
 use @vesper/verify-source::boolean_contract::{Export, Report, checked_exports};
 use @vesper/verify-source::max_contract_source_bytes;
-use @vesper-std/fs::{IoError, is_dir_path, kind_dir, kind_file};
+use @vesper/verify-source::errdefer_source::{author_matches, is_binding, possible};
+use @vesper-std/env::{os, os_windows, os_name};
+use @vesper-std/fs::{
+    IoError, canonicalize_path, is_dir_path, kind_dir, kind_file, kind_symlink, not_found,
+    symlink_metadata_path
+};
 use @vesper-std/fs::walk::{
     Entries, walk_path, entry_count, entry_kind, entry_start, entry_end, entry_join
 };
@@ -10,7 +15,7 @@ use @vesper/loom-calculus::loader::{
     LoadedManifest, parse_manifest, version_matches, DEP_WORDS, DEP_NAME_START, DEP_NAME_END,
     DEP_REQ_START, DEP_REQ_END, DEP_OPTIONAL, DEP_HAS_PATH, DEP_PATH_START, DEP_PATH_END
 };
-use self::{Ascii, is_separator, join};
+use self::{Ascii, is_separator, join, parent};
 use self::verify::{regular_text, path_kind};
 
 const MAX_OPEN_MODULES: u64 = 128;
@@ -18,6 +23,9 @@ const MAX_IMPORT_DEPTH: u64 = 32;
 const MAX_INTERFACE_BYTES: u64 = 16777216;
 pub const PACKAGE_MANIFEST: Str = "Loom.toml";
 const FALLBACK_SOURCE: Str = "src";
+const WASI_HOST: Str = "wasi";
+const WASI_SOURCE: Str = "src-wasip2";
+const MISSING_MANIFEST: u32 = 0;
 struct Snapshot {
     file: ChunkSeq[u8],
     digest: Digest
@@ -76,6 +84,17 @@ pub fn source_dir(
         return specific;
     }
     join(in root, in FALLBACK_SOURCE.as_bytes(), windows)
+}
+
+pub fn preferred_source() -> ChunkSeq[u8] {
+    let mut target = ChunkSeq::new[u8]();
+    if os_name().as_bytes().eq(in WASI_HOST.as_bytes()) {
+        target.extend(in WASI_SOURCE.as_bytes());
+    } else {
+        target.extend(in "src-".as_bytes());
+        target.extend(in os_name().as_bytes());
+    }
+    target
 }
 
 fn dependency(
@@ -263,6 +282,109 @@ fn imported(
     };
     resolve(in target, entry, budget, inout lib)
 }
+
+fn standard_sugar(
+    in owner: Slice[u8],
+    in manifest: LoadedManifest,
+    in binding: @vesper/verify-source::logic_interface::Binding,
+    inout lib: Library
+) -> bool eff [Ffi[StdFs]] {
+    let target = match dependency(in owner, in manifest, in binding.package.as_bytes(), inout lib) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let entry = match find(in target.entries, in binding.path.as_slice()) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let path = entry_join(in target.source.as_slice(), in target.entries, entry);
+    match regular_text(in path.as_slice()) {
+        Option::Some(source) =>
+            author_matches(in source.as_str())
+                && observe(inout lib, in path.as_slice(), in source.as_str()),
+        Option::None => false,
+    }
+}
+
+// An explicit path inside a package resolves against that package's
+// manifest. Outside a package, the compiled standard rule is authoritative.
+pub fn authorize_file_sugar(in path: Slice[u8], in source: Str) -> bool eff [Ffi[StdFs]] {
+    if !possible(in source.as_bytes()) {
+        return true;
+    }
+    let uses = match imports(in source.as_bytes(), in "".as_bytes()) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    for binding in uses.bindings {
+        if is_binding(in binding) {
+            return authorize_file_binding(in path, in binding);
+        }
+    }
+    true
+}
+
+fn authorize_file_binding(
+    in path: Slice[u8],
+    in binding: @vesper/verify-source::logic_interface::Binding
+) -> bool eff [Ffi[StdFs]] {
+    let windows = os() == os_windows();
+    let mut directory = if os_name().as_bytes().eq(in WASI_HOST.as_bytes()) {
+        // WASI path operations resolve within guest preopens. Keep the
+        // original relative path so they use the same preopen as the read.
+        let mut relative = ChunkSeq::new[u8]();
+        relative.extend(in path);
+        relative
+    } else {
+        match handle Fail[IoError] in {
+            Option::Some(canonicalize_path(in path))
+        } with {
+            return path => path,
+            raise(_, _) => Option::None,
+        }
+        {
+            Option::Some(v) => v,
+            Option::None => return false,
+        }
+    };
+    loop {
+        let mut none = false;
+        directory = parent(in directory.as_slice(), windows, inout none);
+        if none {
+            return true;
+        }
+        if directory.len() != 0 && path_kind(in directory.as_slice()) == kind_symlink() {
+            return false;
+        }
+        let manifest_file = join(in directory.as_slice(), in PACKAGE_MANIFEST.as_bytes(), windows);
+        let kind = handle Fail[IoError] in {
+            Option::Some(symlink_metadata_path(in manifest_file.as_slice()).kind)
+        } with {
+            return value => value,
+            raise(e, _) => if e.kind == not_found() {
+                Option::Some(MISSING_MANIFEST)
+            } else {
+                Option::None
+            },
+        };
+        match kind {
+            Option::Some(k) if k == MISSING_MANIFEST => {},
+            Option::Some(k) if k == kind_file() => {
+                let text = match regular_text(in manifest_file.as_slice()) {
+                    Option::Some(v) => v,
+                    Option::None => return false,
+                };
+                let manifest = parse_manifest(in text.as_bytes());
+                let mut lib = library(windows, preferred_source());
+                return manifest.ok
+                    && observe(inout lib, in manifest_file.as_slice(), in text.as_str())
+                    && standard_sugar(in directory.as_slice(), in manifest, in binding, inout lib);
+            },
+            _ => return false,
+        }
+    }
+}
+
 pub fn link(
     in scope: Scope,
     entry: u64,
@@ -281,6 +403,17 @@ pub fn link(
     for binding in uses.bindings {
         failure.start = binding.start;
         failure.end = binding.end;
+        if is_binding(in binding) {
+            if !standard_sugar(
+                in scope.package.as_slice(),
+                in scope.manifest,
+                in binding,
+                inout lib
+            ) {
+                return Option::None;
+            }
+            continue;
+        }
         let index = match imported(in scope, in binding, budget, inout lib) {
             Option::Some(v) => v,
             Option::None => return Option::None,

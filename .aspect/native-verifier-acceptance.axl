@@ -193,6 +193,11 @@ fn down(n:u64)->u64 eff [Fail[ArithOverflow]] ensures result==0 {
     } with {return (value,end)=>end,read(payload,previous,resume)=>resume(payload,previous-1),}
 }
 """ % (_CARRIED_STATE_HEADER, _CARRIED_PAYLOAD_CALL)
+_PAYLOAD_STEP_BODY = "read_feed(value)-%1"
+_PAYLOAD_ADJUSTMENT = "read_feed(value-%1)"
+_PAYLOAD_FORWARDERS = """fn step(value:u64)->u64 eff [Feed] {%s}
+fn read_feed(value:u64)->u64 eff [Feed] {Feed::read(value)}
+""" % _PAYLOAD_STEP_BODY
 _GRADED_HANDLER_RETURN = """linear effect Feed {fn read(value:u64)->u64;}
 fn drain(n:u64)->u64 eff [Fail[ArithOverflow], %s]
     requires n>0
@@ -208,6 +213,26 @@ fn drain(n:u64)->u64 eff [Fail[ArithOverflow], %s]
     } with {return (value,end)=>end+%%2,read(payload,previous,resume)=>resume(payload,previous-1),}
 }
 """ % (_REGION_GRADE, _CARRIED_PAYLOAD_CALL)
+_ITERATION_REGION_GRADE = "Region @ <= 8*n"
+_SHORT_ITERATION_REGION_GRADE = "Region @ <= 7*n"
+_GRADED_HANDLER_ITERATIONS = """linear effect Feed {fn read(value:u64)->u64;}
+fn drain(n:u64)->u64 eff [Fail[ArithOverflow], %s]
+    ensures result==0
+{
+    let mut remaining=n;
+    while remaining>0 invariant remaining==remaining decreases remaining {
+        let payload=region scratch(8) {
+            let allocation=scratch.box(remaining);
+            scratch.get(in allocation)
+        };
+        remaining=handle Feed state count=remaining in {Feed::read(payload)} with {
+            return (value,next)=>next,
+            read(argument,previous,resume)=>resume(previous,argument-1),
+        };
+    };
+    remaining
+}
+""" % _ITERATION_REGION_GRADE
 
 _WORD_STABILITY = """fn masked(x:u8)->u8
     ensures result==(x & 15)
@@ -420,10 +445,14 @@ def _corpus_outcomes(ctx, root, binary, artifact, directory):
     over_budget = graded.replace(_REGION_GRADE, _EXCEEDED_REGION_GRADE)
     lost_carried_state = _CARRIED_STATE_LOOP.replace(_CARRIED_STATE_UPDATE, "resume(previous-1,previous)")
     cyclic_forwarding = _CARRIED_STATE_LOOP.replace(_CARRIED_STATE_OPERATION, "{step()}")
-    changed_forwarding = _CARRIED_STATE_LOOP.replace(_CARRIED_STATE_FORWARDER, "{read_feed()+%1}")
+    changed_forwarding = _CARRIED_STATE_LOOP.replace(_CARRIED_STATE_FORWARDER, "{read_feed()+%read_feed()}")
     wrong_payload = _CARRIED_PAYLOAD_LOOP.replace(_CARRIED_PAYLOAD_CALL, "Feed::read(i)")
     missing_payload = _CARRIED_PAYLOAD_LOOP + "fn step()->u64 eff [Feed] {Feed::read()}\n"
+    forwarded_payload = _CARRIED_PAYLOAD_LOOP.replace(_CARRIED_PAYLOAD_CALL, "step(i)") + _PAYLOAD_FORWARDERS
+    adjusted_payload = forwarded_payload.replace(_PAYLOAD_STEP_BODY, _PAYLOAD_ADJUSTMENT)
+    wrong_forwarder_result = forwarded_payload.replace(_PAYLOAD_STEP_BODY, "read_feed(value)+%1")
     early_return_over_budget = _GRADED_HANDLER_RETURN.replace(_REGION_GRADE, _EXCEEDED_REGION_GRADE)
+    iterations_over_budget = _GRADED_HANDLER_ITERATIONS.replace(_ITERATION_REGION_GRADE, _SHORT_ITERATION_REGION_GRADE)
     fixtures = [
         ("nested_result.ves", _NESTED_RESULT, [_VERIFIED], "", "", False),
         ("nested_result_mutant.ves", _NESTED_RESULT.replace("Flag::On => true", "Flag::On => false"), [_REFUTED], _POSTCONDITION, "ensures result", False),
@@ -445,8 +474,13 @@ def _corpus_outcomes(ctx, root, binary, artifact, directory):
         ("stateful_handler_payload.ves", _CARRIED_PAYLOAD_LOOP, [_VERIFIED], "", "", False),
         ("stateful_handler_wrong_payload.ves", wrong_payload, [_REFUTED], _INVARIANT, _CARRIED_STATE_HEADER, False),
         ("stateful_handler_missing_payload.ves", missing_payload, [_INVALID], "", "", False),
+        ("stateful_handler_forwarded_payload.ves", forwarded_payload, [_VERIFIED], "", "", False),
+        ("stateful_handler_adjusted_payload.ves", adjusted_payload, [_VERIFIED], "", "", False),
+        ("stateful_handler_wrong_forwarder_result.ves", wrong_forwarder_result, [_REFUTED], _INVARIANT, _CARRIED_STATE_HEADER, False),
         ("stateful_handler_graded_return.ves", _GRADED_HANDLER_RETURN, [_VERIFIED], "", "", False),
         ("stateful_handler_graded_return_over_budget.ves", early_return_over_budget, [_REFUTED], _POSTCONDITION, _EXCEEDED_REGION_GRADE, False),
+        ("stateful_handler_graded_iterations.ves", _GRADED_HANDLER_ITERATIONS, [_VERIFIED], "", "", False),
+        ("stateful_handler_graded_iterations_over_budget.ves", iterations_over_budget, [_REFUTED], _POSTCONDITION, _SHORT_ITERATION_REGION_GRADE, False),
         ("masked.ves", _WORD_STABILITY, [_VERIFIED], "", "", True),
         ("finite_map.ves", _FINITE_MAP, [_VERIFIED], "", "", False),
         ("division_fault.ves", _DIVISION_FAULT, [_REFUTED], _POSTCONDITION, "x / y", False),

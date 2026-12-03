@@ -3,12 +3,13 @@
 use self::boolean_contract::{Parser, advance, erase_span, kind, spells, take, take_word};
 use self::record_layout::{append, name};
 use @vesper/front::kinds::{
-    k_arrow, k_at, k_colon, k_colon_colon, k_comma, k_eof, k_fn, k_int, k_l_brace, k_l_bracket,
-    k_l_paren, k_le, k_lower, k_r_brace, k_r_bracket, k_r_paren, k_semi, k_star, k_upper
+    k_arrow, k_at, k_colon, k_colon_colon, k_comma, k_eof, k_eq, k_fn, k_in, k_int, k_l_brace,
+    k_l_bracket, k_l_paren, k_le, k_let, k_lower, k_r_brace, k_r_bracket, k_r_paren, k_semi, k_star,
+    k_suffixed_int, k_upper, k_wrap_add, k_wrap_sub
 };
 use @vesper/front::lex::{token_end, token_sym};
 use @vesper/front::parse::integer_word;
-use @vesper/front::util::w32;
+use @vesper/front::util::{integer_suffix_start, w32};
 
 const PRIMITIVE_ROW: Str = " eff [Fail[ArithOverflow],Fail[RuntimeError]] ";
 pub const REGION: Str = "Region";
@@ -29,6 +30,7 @@ copy struct ScalarForwarder {
     effect: u32,
     function: u32,
     target: ForwardTarget,
+    has_payload: bool,
     first: u64,
     after: u64,
     end: u64
@@ -216,6 +218,24 @@ pub fn admitted_row(
     Option::Some(grade)
 }
 
+fn scalar_parameters(inout p: Parser, in src: Slice[u8]) -> Option[Option[u32]] {
+    if !take(inout p, k_l_paren()) {
+        return Option::None;
+    }
+    if take(inout p, k_r_paren()) {
+        return Option::Some(Option::None);
+    }
+    let explicit_in = take(inout p, k_in());
+    let parameter = name(inout p, k_lower())?;
+    if !take(inout p, k_colon())
+        || !take_word(inout p, in src, in SCALAR_TYPE)
+        || !take(inout p, k_r_paren())
+    {
+        return Option::None;
+    }
+    Option::Some(Option::Some(parameter.sym))
+}
+
 fn linear_scalar_declaration(inout p: Parser, in src: Slice[u8]) -> Option[ScalarOperation] {
     let public = take_word(inout p, in src, in PUBLIC_DECLARATION);
     if !take_word(inout p, in src, in LINEAR_EFFECT) || !take_word(inout p, in src, in "effect") {
@@ -226,19 +246,7 @@ fn linear_scalar_declaration(inout p: Parser, in src: Slice[u8]) -> Option[Scala
         return Option::None;
     }
     let operation = name(inout p, k_lower())?;
-    if !take(inout p, k_l_paren()) {
-        return Option::None;
-    }
-    let has_payload = !take(inout p, k_r_paren());
-    if has_payload {
-        let _payload = name(inout p, k_lower())?;
-        if !take(inout p, k_colon())
-            || !take_word(inout p, in src, in SCALAR_TYPE)
-            || !take(inout p, k_r_paren())
-        {
-            return Option::None;
-        }
-    }
+    let payload = scalar_parameters(inout p, in src)?;
     if !take_word(inout p, in src, in "->")
         || !take_word(inout p, in src, in SCALAR_TYPE)
         || !take_word(inout p, in src, in ";")
@@ -249,7 +257,7 @@ fn linear_scalar_declaration(inout p: Parser, in src: Slice[u8]) -> Option[Scala
     Option::Some(ScalarOperation {
         effect: effect.sym,
         operation: operation.sym,
-        has_payload: has_payload
+        has_payload: payload != Option::None
     })
 }
 
@@ -264,7 +272,12 @@ pub fn consume_linear_declaration(inout p: Parser, in src: Slice[u8]) -> bool {
     false
 }
 
-fn forward_target(inout p: Parser, effect: u32) -> Option[ForwardTarget] {
+fn forward_target(
+    inout p: Parser,
+    in src: Slice[u8],
+    effect: u32,
+    payload: Option[u32]
+) -> Option[ForwardTarget] {
     let qualified = kind(in p) == k_upper();
     if qualified {
         if token_sym(in p.tokens, p.pos) != effect {
@@ -280,7 +293,24 @@ fn forward_target(inout p: Parser, effect: u32) -> Option[ForwardTarget] {
     }
     let callee = token_sym(in p.tokens, p.pos);
     advance(inout p);
-    if !take(inout p, k_l_paren()) || !take(inout p, k_r_paren()) {
+    if !take(inout p, k_l_paren()) {
+        return Option::None;
+    }
+    if let Option::Some(parameter) = payload {
+        let explicit_in = take(inout p, k_in());
+        if kind(in p) != k_lower() || token_sym(in p.tokens, p.pos) != parameter {
+            return Option::None;
+        }
+        advance(inout p);
+        while kind(in p) == k_wrap_add() || kind(in p) == k_wrap_sub() {
+            advance(inout p);
+            if !forward_operand(in p, in src, Option::None) {
+                return Option::None;
+            }
+            advance(inout p);
+        }
+    }
+    if !take(inout p, k_r_paren()) {
         return Option::None;
     }
     Option::Some(
@@ -292,6 +322,29 @@ fn forward_target(inout p: Parser, effect: u32) -> Option[ForwardTarget] {
     )
 }
 
+fn forward_operand(in p: Parser, in src: Slice[u8], payload: Option[u32]) -> bool {
+    let token = kind(in p);
+    if token == k_lower() {
+        return payload == Option::Some(token_sym(in p.tokens, p.pos));
+    }
+    if token != k_int() && token != k_suffixed_int() {
+        return false;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    let end = token_end(in p.tokens, p.pos);
+    let number_end = if token == k_suffixed_int() {
+        let suffix = integer_suffix_start(in src, start, end);
+        if !src[suffix..end].eq(in SCALAR_TYPE.as_bytes()) {
+            return false;
+        }
+        suffix
+    } else {
+        end
+    };
+    let (valid, _) = integer_word(in src, start, number_end);
+    valid
+}
+
 fn forwarding_function(inout p: Parser, in src: Slice[u8]) -> Option[ScalarForwarder] {
     let first = p.pos;
     let public = take_word(inout p, in src, in PUBLIC_DECLARATION);
@@ -300,9 +353,8 @@ fn forwarding_function(inout p: Parser, in src: Slice[u8]) -> Option[ScalarForwa
     }
     let function = token_sym(in p.tokens, p.pos);
     advance(inout p);
-    if !take(inout p, k_l_paren())
-        || !take(inout p, k_r_paren())
-        || !take(inout p, k_arrow())
+    let payload = scalar_parameters(inout p, in src)?;
+    if !take(inout p, k_arrow())
         || !take_word(inout p, in src, in SCALAR_TYPE)
         || !take_word(inout p, in src, in EFFECT_ROW)
         || !take(inout p, k_l_bracket())
@@ -315,7 +367,32 @@ fn forwarding_function(inout p: Parser, in src: Slice[u8]) -> Option[ScalarForwa
     if !take(inout p, k_r_bracket()) || !take(inout p, k_l_brace()) {
         return Option::None;
     }
-    let target = forward_target(inout p, effect)?;
+    let result_binding = if take(inout p, k_let()) {
+        let binding = name(inout p, k_lower())?;
+        if payload == Option::Some(binding.sym) || !take(inout p, k_eq()) {
+            return Option::None;
+        }
+        Option::Some(binding.sym)
+    } else {
+        Option::None
+    };
+    let target = forward_target(inout p, in src, effect, payload)?;
+    if let Option::Some(binding) = result_binding {
+        if !take(inout p, k_semi())
+            || kind(in p) != k_lower()
+            || token_sym(in p.tokens, p.pos) != binding
+        {
+            return Option::None;
+        }
+        advance(inout p);
+    }
+    while kind(in p) == k_wrap_add() || kind(in p) == k_wrap_sub() {
+        advance(inout p);
+        if !forward_operand(in p, in src, payload) {
+            return Option::None;
+        }
+        advance(inout p);
+    }
     if !take(inout p, k_r_brace()) {
         return Option::None;
     }
@@ -323,6 +400,7 @@ fn forwarding_function(inout p: Parser, in src: Slice[u8]) -> Option[ScalarForwa
         effect: effect,
         function: function,
         target: target,
+        has_payload: payload != Option::None,
         first: first,
         after: p.pos,
         end: p.last_end
@@ -354,7 +432,8 @@ fn resolve_forwarder(
                     ForwardTarget::ForwardedOperation(operation) => {
                         return match operations.try_get(widen_u64(forwarder.effect)) {
                             Option::Some(declaration) =>
-                                declaration.operation == operation && !declaration.has_payload,
+                                declaration.operation == operation
+                                    && declaration.has_payload == forwarder.has_payload,
                             Option::None => false,
                         };
                     },
@@ -365,7 +444,10 @@ fn resolve_forwarder(
                         }
                         index = wrapping_sub(candidate, 1);
                         match forwarders.try_get(index) {
-                            Option::Some(next) => if next.effect != forwarder.effect {
+                            Option::Some(next) =>
+                                if next.effect != forwarder.effect
+                                    || next.has_payload != forwarder.has_payload
+                            {
                                 return false;
                             },
                             Option::None => return false,

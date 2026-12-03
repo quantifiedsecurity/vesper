@@ -2,9 +2,9 @@ use @vesper/check-data::types::{TyKind, TyPass};
 use @vesper/check-data::names::{region_identity_lookup};
 use @vesper/place-ir::{InstRow, Tag};
 use @vesper/place-ir-lower::lower::{L, VERIFICATION_REGION_END, verification_region_capacity};
-use @vesper/coma::contract::{REFUTED};
+use @vesper/coma::contract::{REFUTED, UNKNOWN};
 use @vesper/sundance::bitvec::{Builder};
-use @vesper/sundance::word_proof::{input_bit, opposite, predicate};
+use @vesper/sundance::word_proof::{input_bit, opposite, predicate, combine, conjunction, Operator};
 use self::place_word::{ReturnPath, obligation};
 use self::word_contract::{Goal};
 use self::word_effects::{Bound, Grade};
@@ -58,6 +58,20 @@ pub copy enum Action {
     RegionUsedBytes(u64),
     RegionCheckpoint(u64),
     RegionFinishCheckpoint(u64, u64, bool)
+}
+
+pub struct LoopCharge {
+    pub rank: ChunkSeq[u64],
+    pub rate: u64,
+    pub backedge_rate: Option[u64],
+    pub exact: bool,
+    pub entry: u64,
+    pub prefix: u64
+}
+
+pub copy struct PrefixCharge {
+    pub guard: u64,
+    pub bytes: u64
 }
 
 pub fn watermark_type(in l: L, ty: u32) -> bool {
@@ -151,35 +165,336 @@ pub fn grade_goals(
     inout goals: ChunkSeq[Goal],
     grade: Grade,
     in paths: ChunkSeq[ReturnPath],
+    in loops: ChunkSeq[LoopCharge],
+    in prefixes: ChunkSeq[PrefixCharge],
     width: u64,
     falsity: u64
 ) -> bool {
+    if grade.bound == Bound::NoRegionBound {
+        return true;
+    }
+    for prefix in prefixes {
+        let wire = match fixed_grade(inout g, grade.bound, prefix.bytes, width, falsity) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if !obligation(inout g, inout goals, prefix.guard, wire, grade.start, grade.end, REFUTED) {
+            return false;
+        }
+    }
+    // An exact countdown witnesses an excess at its concrete entry. Its
+    // gross charges cannot be refunded by anything after the loop.
+    for charge in loops {
+        if charge.exact && charge.backedge_rate == Option::Some(charge.rate) && charge.rate != 0 {
+            let wire = match exact_loop_grade(inout g, grade.bound, in charge, width, falsity) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            if !obligation(
+                inout g,
+                inout goals,
+                charge.entry,
+                wire,
+                grade.start,
+                grade.end,
+                REFUTED
+            ) {
+                return false;
+            }
+        }
+    }
     for path in paths {
-        if path.region_bytes == 0 {
+        if path.region_bytes == 0 && path.region_loops.len() == 0 {
             continue;
         }
-        let wire = match grade.bound {
-            Bound::NoRegionBound => return true,
-            Bound::ConstantRegionBound(limit) => {
-                if path.region_bytes <= limit {
-                    opposite(falsity)
-                } else {
-                    falsity
-                }
-            },
-            Bound::ScaledRegionBound(index, scale) => {
-                // k * x >= used iff x >= ceil(used / k), in natural arithmetic.
-                match scaled_wire(inout g, index, scale, path.region_bytes, width, falsity) {
-                    Option::Some(v) => v,
-                    Option::None => return false,
-                }
-            },
+        if path.region_loops.len() != 0 {
+            let wire = match path_grade(inout g, grade.bound, in path, in loops, width, falsity) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            if !obligation(
+                inout g,
+                inout goals,
+                path.guard,
+                wire,
+                grade.start,
+                grade.end,
+                UNKNOWN
+            ) {
+                return false;
+            }
+            continue;
+        }
+        let wire = match fixed_grade(inout g, grade.bound, path.region_bytes, width, falsity) {
+            Option::Some(v) => v,
+            Option::None => return false,
         };
-        if !obligation(inout g, inout goals, path.guard, wire, grade.start, grade.end, REFUTED) {
+        let failure = if path.inductive { UNKNOWN } else { REFUTED };
+        if !obligation(inout g, inout goals, path.guard, wire, grade.start, grade.end, failure) {
             return false;
         }
     }
     true
+}
+
+fn fixed_grade(
+    inout g: Builder,
+    bound: Bound,
+    bytes: u64,
+    width: u64,
+    falsity: u64
+) -> Option[u64] {
+    match bound {
+        Bound::NoRegionBound => Option::Some(opposite(falsity)),
+        Bound::ConstantRegionBound(limit) =>
+            Option::Some(
+                if bytes <= limit {
+                    opposite(falsity)
+                } else {
+                    falsity
+                }
+            ),
+        // k * x >= used iff x >= ceil(used / k), in natural arithmetic.
+        Bound::ScaledRegionBound(index, scale) =>
+            scaled_wire(inout g, index, scale, bytes, width, falsity),
+    }
+}
+
+// A grade is a natural number, and a u64 coefficient times a u64 argument
+// needs two words. A cost fits in the same size: the instruction and path
+// limits bound the total of all per-iteration coefficients and direct charges
+// well below a word, and each entry rank fits in one word.
+struct Cost {
+    low: ChunkSeq[u64],
+    high: ChunkSeq[u64]
+}
+
+fn proportional_rate(
+    in path: ReturnPath,
+    in loops: ChunkSeq[LoopCharge],
+    index: u64,
+    width: u64
+) -> Option[u64] {
+    let mut rate = 0u64;
+    for id in path.region_loops {
+        let charge = loops.try_get(id)?;
+        if charge.rate == 0 {
+            continue;
+        }
+        if !parameter_rank(in charge.rank, index, width) {
+            return Option::None;
+        }
+        rate = checked_add_u64(rate, charge.rate)?;
+    }
+    Option::Some(rate)
+}
+
+fn parameter_rank(in rank: ChunkSeq[u64], index: u64, width: u64) -> bool {
+    if rank.len() != width {
+        return false;
+    }
+    let first = wrapping_mul(index, width);
+    for i in 0..width {
+        if rank.try_get(i) != Option::Some(input_bit(wrapping_add(first, i))) {
+            return false;
+        }
+    }
+    true
+}
+
+fn rate_wire(
+    inout g: Builder,
+    index: u64,
+    scale: u64,
+    rate: u64,
+    bytes: u64,
+    width: u64,
+    falsity: u64
+) -> Option[u64] {
+    // rate*x + bytes <= scale*x. Cancel the shared term over naturals.
+    if rate <= scale {
+        if bytes == 0 {
+            return Option::Some(opposite(falsity));
+        }
+        return scaled_wire(inout g, index, wrapping_sub(scale, rate), bytes, width, falsity);
+    }
+    if bytes != 0 {
+        return Option::Some(falsity);
+    }
+    // A larger coefficient fits only at x == 0.
+    Option::Some(opposite(scaled_wire(inout g, index, 1, 1, width, falsity)?))
+}
+
+fn path_grade(
+    inout g: Builder,
+    bound: Bound,
+    in path: ReturnPath,
+    in loops: ChunkSeq[LoopCharge],
+    width: u64,
+    falsity: u64
+) -> Option[u64] {
+    if let Bound::ScaledRegionBound(index, scale) = bound {
+        if let Option::Some(rate) = proportional_rate(in path, in loops, index, width) {
+            return rate_wire(inout g, index, scale, rate, path.region_bytes, width, falsity);
+        }
+    }
+    let cost = path_cost(inout g, in path, in loops, falsity)?;
+    grade_wire(inout g, bound, in cost, width, falsity)
+}
+
+fn path_cost(
+    inout g: Builder,
+    in path: ReturnPath,
+    in loops: ChunkSeq[LoopCharge],
+    falsity: u64
+) -> Option[Cost] {
+    let mut cost = constant_cost(path.region_bytes, falsity);
+    let mut accounted = ChunkSeq::new[bool]();
+    accounted.resize(path.region_loops.len(), false);
+    for i in 0..path.region_loops.len() {
+        if accounted.try_get(i)? {
+            continue;
+        }
+        let charge = loops.try_get(path.region_loops.try_get(i)?)?;
+        let mut rate = charge.rate;
+        // Combine equal entry ranks as coefficients before creating a circuit.
+        for j in wrapping_add(i, 1)..path.region_loops.len() {
+            let other = loops.try_get(path.region_loops.try_get(j)?)?;
+            if self::word_memory::same_word(in charge.rank, in other.rank) {
+                rate = checked_add_u64(rate, other.rate)?;
+                if !accounted.try_set(j, true) {
+                    return Option::None;
+                }
+            }
+        }
+        let next = product(inout g, in charge.rank, rate, falsity)?;
+        cost = add_cost(inout g, in cost, in next, falsity)?;
+    }
+    Option::Some(cost)
+}
+
+fn constant_word(value: u64, falsity: u64) -> ChunkSeq[u64] {
+    let mut bits = ChunkSeq::new[u64]();
+    for i in 0..REGION_WORD_WIDTH {
+        bits.push(
+            if (wrapping_shr_u64(value, wrapping_u32(i)) & 1) == 0 {
+                falsity
+            } else {
+                opposite(falsity)
+            }
+        );
+    }
+    bits
+}
+
+fn constant_cost(value: u64, falsity: u64) -> Cost {
+    Cost { low: constant_word(value, falsity), high: constant_word(0, falsity) }
+}
+
+fn add_cost(inout g: Builder, in a: Cost, in b: Cost, falsity: u64) -> Option[Cost] {
+    if zero_cost(in a, falsity) {
+        return Option::Some(copy_cost(in b));
+    }
+    if zero_cost(in b, falsity) {
+        return Option::Some(copy_cost(in a));
+    }
+    let low = combine(inout g, in a.low, in b.low, Operator::WordAdd)?;
+    let carry = predicate(inout g, in low, in a.low, true)?;
+    let upper = combine(inout g, in a.high, in b.high, Operator::WordAdd)?;
+    let mut carry_bits = ChunkSeq::new[u64]();
+    carry_bits.push(carry);
+    carry_bits.resize(REGION_WORD_WIDTH, falsity);
+    let high = combine(inout g, in upper, in carry_bits, Operator::WordAdd)?;
+    Option::Some(Cost { low: low, high: high })
+}
+
+fn zero_cost(in cost: Cost, falsity: u64) -> bool {
+    for bit in cost.low {
+        if bit != falsity {
+            return false;
+        }
+    }
+    for bit in cost.high {
+        if bit != falsity {
+            return false;
+        }
+    }
+    true
+}
+
+fn copy_cost(in cost: Cost) -> Cost {
+    let mut low = ChunkSeq::new[u64]();
+    low.extend(in cost.low.as_slice());
+    let mut high = ChunkSeq::new[u64]();
+    high.extend(in cost.high.as_slice());
+    Cost { low: low, high: high }
+}
+
+fn product(inout g: Builder, in bits: ChunkSeq[u64], scale: u64, falsity: u64) -> Option[Cost] {
+    if bits.len() != REGION_WORD_WIDTH {
+        return Option::None;
+    }
+    let mut result = constant_cost(0, falsity);
+    for shift in 0..REGION_WORD_WIDTH {
+        if (wrapping_shr_u64(scale, wrapping_u32(shift)) & 1) == 0 {
+            continue;
+        }
+        let mut low = ChunkSeq::new[u64]();
+        let mut high = ChunkSeq::new[u64]();
+        low.resize(shift, falsity);
+        for i in 0..wrapping_sub(REGION_WORD_WIDTH, shift) {
+            low.push(bits.try_get(i)?);
+        }
+        for i in wrapping_sub(REGION_WORD_WIDTH, shift)..REGION_WORD_WIDTH {
+            high.push(bits.try_get(i)?);
+        }
+        high.resize(REGION_WORD_WIDTH, falsity);
+        result = add_cost(inout g, in result, in Cost { low: low, high: high }, falsity)?;
+    }
+    Option::Some(result)
+}
+
+fn exact_loop_grade(
+    inout g: Builder,
+    bound: Bound,
+    in charge: LoopCharge,
+    width: u64,
+    falsity: u64
+) -> Option[u64] {
+    if let Bound::ScaledRegionBound(index, scale) = bound {
+        if parameter_rank(in charge.rank, index, width) {
+            return rate_wire(inout g, index, scale, charge.rate, charge.prefix, width, falsity);
+        }
+    }
+    let cost = product(inout g, in charge.rank, charge.rate, falsity)?;
+    let total = add_cost(inout g, in cost, in constant_cost(charge.prefix, falsity), falsity)?;
+    grade_wire(inout g, bound, in total, width, falsity)
+}
+
+fn grade_wire(
+    inout g: Builder,
+    bound: Bound,
+    in cost: Cost,
+    width: u64,
+    falsity: u64
+) -> Option[u64] {
+    let limit = match bound {
+        Bound::NoRegionBound => return Option::Some(opposite(falsity)),
+        Bound::ConstantRegionBound(value) => constant_cost(value, falsity),
+        Bound::ScaledRegionBound(index, scale) => {
+            let mut bits = ChunkSeq::new[u64]();
+            let first = wrapping_mul(index, width);
+            for i in 0..width {
+                bits.push(input_bit(wrapping_add(first, i)));
+            }
+            product(inout g, in bits, scale, falsity)?
+        },
+    };
+    let lower_high = predicate(inout g, in limit.high, in cost.high, true)?;
+    let higher_high = predicate(inout g, in cost.high, in limit.high, true)?;
+    let lower_low = predicate(inout g, in limit.low, in cost.low, true)?;
+    let higher_or_low_enough = conjunction(inout g, opposite(higher_high), lower_low)?;
+    conjunction(inout g, opposite(lower_high), opposite(higher_or_low_enough))
 }
 
 fn scaled_wire(

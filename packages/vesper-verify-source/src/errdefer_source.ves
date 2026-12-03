@@ -1,0 +1,139 @@
+// Import the standard rule from the exact compiler-bundled author source.
+use self::boolean_contract::{Parser, advance, kind, spells, take_word};
+use self::logic_interface::Binding;
+use self::record_layout::{Name, name};
+use @vesper/front::kinds::{k_eof, k_lower};
+use @vesper/front::util::w32;
+use @vesper-std/core::errdefer_declaration;
+use @vesper/sugar::driver::{
+    expand_module, plan_bootstrap_sugars, ModuleSugarOutput, PackageSugarBinding,
+    PackageSugarDefinition, FREE_NAME_WORDS
+};
+
+pub const STANDARD_PACKAGE: Str = "@vesper-std/core";
+const MODULE: Str = "errdefer";
+const MODULE_FILE: Str = "errdefer.ves";
+const AUTHOR: u64 = 0;
+const CALLER: u64 = 1;
+const MODULE_COUNT: u64 = 2;
+const AUTHOR_DECLARATION: u64 = 0;
+const FREE_START: u64 = 1;
+const FREE_END: u64 = 2;
+const FAIL_EFFECT: Str = "Fail";
+const RAISE_CLAUSE: Str = "raise";
+
+pub fn possible(in source: Slice[u8]) -> bool {
+    let package = STANDARD_PACKAGE.as_bytes();
+    if source.len() < package.len() {
+        return false;
+    }
+    let limit = wrapping_add(wrapping_sub(source.len(), package.len()), 1);
+    for start in 0..limit {
+        let end = wrapping_add(start, package.len());
+        if source[start..end].eq(in package) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_binding(in binding: Binding) -> bool {
+    !binding.reexport
+        && binding.package.as_bytes().eq(in STANDARD_PACKAGE.as_bytes())
+        && binding.path.as_slice().eq(in MODULE_FILE.as_bytes())
+        && binding.name.as_bytes().eq(in MODULE.as_bytes())
+        && binding.alias.as_bytes().eq(in MODULE.as_bytes())
+}
+
+pub fn author_matches(in source: Str) -> bool {
+    source.as_bytes().eq(in errdefer_declaration().as_bytes())
+}
+
+// A declared import must bind exactly the public standard alias. The
+// surrounding verifier handles the leading use and records its source span.
+pub fn read(inout p: Parser, in src: Slice[u8]) -> Option[Name] {
+    let first = w32(in p.tokens.start, p.pos);
+    let end = wrapping_add(first, STANDARD_PACKAGE.len());
+    if end > src.len() || !src[first..end].eq(in STANDARD_PACKAGE.as_bytes()) {
+        return Option::None;
+    }
+    while kind(in p) != k_eof() && w32(in p.tokens.start, p.pos) < end {
+        advance(inout p);
+    }
+    if p.last_end != end
+        || !take_word(inout p, in src, in "::")
+        || !take_word(inout p, in src, in MODULE)
+        || !take_word(inout p, in src, in "::")
+    {
+        return Option::None;
+    }
+    let grouped = take_word(inout p, in src, in "{");
+    if !spells(in p, in src, in MODULE) {
+        return Option::None;
+    }
+    let imported = name(inout p, k_lower())?;
+    if grouped {
+        let comma = take_word(inout p, in src, in ",");
+        if !take_word(inout p, in src, in "}") {
+            return Option::None;
+        }
+    }
+    if !take_word(inout p, in src, in ";") {
+        return Option::None;
+    }
+    Option::Some(imported)
+}
+
+pub fn shadows_fail(inout p: Parser, in src: Slice[u8]) -> bool {
+    let pos = p.pos;
+    let end = p.last_end;
+    let public = take_word(inout p, in src, in "pub");
+    let shadowed = take_word(inout p, in src, in self::word_effects::LINEAR_EFFECT)
+        && take_word(inout p, in src, in "effect")
+        && spells(in p, in src, in FAIL_EFFECT);
+    p.pos = pos;
+    p.last_end = end;
+    shadowed
+}
+
+fn text_bytes(in text: Str) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in text.as_bytes());
+    bytes
+}
+
+pub fn expand(in source: ChunkSeq[u8]) -> Option[ModuleSugarOutput] {
+    let mut definitions = ChunkSeq::new[PackageSugarDefinition]();
+    definitions.push(PackageSugarDefinition {
+        module_index: AUTHOR,
+        name: text_bytes(in MODULE),
+        declaration: text_bytes(in errdefer_declaration())
+    });
+    let mut bindings = ChunkSeq::new[PackageSugarBinding]();
+    bindings.push(PackageSugarBinding {
+        module_index: CALLER,
+        alias: text_bytes(in MODULE),
+        definition: AUTHOR_DECLARATION
+    });
+    let plan = plan_bootstrap_sugars(CALLER, MODULE_COUNT, in definitions, in bindings)?;
+    let output = match expand_module(in source, in plan) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return Option::None,
+    };
+    let expanded = output.source.as_slice();
+    for i in 0..output.free.len() / FREE_NAME_WORDS {
+        let row = wrapping_mul(i, FREE_NAME_WORDS);
+        let start = output.free.try_get(wrapping_add(row, FREE_START)).unwrap_or(0);
+        let end = output.free.try_get(wrapping_add(row, FREE_END)).unwrap_or(0);
+        if start >= end || end > expanded.len() {
+            return Option::None;
+        }
+        let word = expanded[start..end];
+        // Both names are fixed by the built-in Fail effect. A future rule
+        // that needs another authored binding must resolve it explicitly.
+        if !word.eq(in FAIL_EFFECT.as_bytes()) && !word.eq(in RAISE_CLAUSE.as_bytes()) {
+            return Option::None;
+        }
+    }
+    Option::Some(output)
+}
