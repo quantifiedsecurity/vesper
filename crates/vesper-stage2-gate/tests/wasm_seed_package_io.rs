@@ -1537,6 +1537,31 @@ pub fn main() -> u64 {
         "#;
         let component = build_std("dynamic-stream-generated-cursors", &["stream"], generated);
         assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        let generic = r#"
+            trait Stream[T] { fn next(inout self) -> Option[T]; }
+            struct Number { value: u64 }
+            struct Flag { value: bool }
+            impl Stream[u64] for Number {
+                fn next(inout self) -> Option[u64] { Option::Some(self.value) }
+            }
+            impl Stream[bool] for Flag {
+                fn next(inout self) -> Option[bool] { Option::Some(self.value) }
+            }
+            fn first[T: mod copy](otherwise: T, inout stream: dyn Stream[T]) -> T {
+                for item in inout stream { return item; }
+                otherwise
+            }
+            fn forward[U: mod copy](otherwise: U, inout stream: dyn Stream[U]) -> U {
+                first[U](otherwise, inout stream)
+            }
+            pub fn main() -> u64 {
+                let mut n = Number { value: 42 };
+                let mut flag = Flag { value: true };
+                if forward[bool](false, inout flag) { forward[u64](0, inout n) } else { 0 }
+            }
+        "#;
+        let component = build_std("dynamic-generic-stream-consumer", &[], generic);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
         let mismatched = r#"
             trait Stream[T] { fn next(inout self) -> Option[T]; }
             affine struct Flag { value: bool }
