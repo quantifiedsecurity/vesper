@@ -45,9 +45,12 @@ use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-data::types::{TyKind, TyMode};
 use @vesper/check-data::util::{push_decimal, u32_at, u64_at};
-use @vesper/check-world::{typing_input_words_of};
+use @vesper/check-pact::{declaration_diagnostics};
+use @vesper/check-world::{
+    pact_declaration_input_words_of, typing_input_words_of, STANDALONE_PACT_IDENTITY
+};
 use @vesper-std/arena::{idx_from_raw};
-use self::bounds::{FunctionBoundFailure, function_bound_failures};
+use self::bounds::{FunctionBoundFailure, function_bound_failures, has_local_pact_declarations};
 use self::declarations::{maybe_declaration_error};
 use self::effects::{effectful_fn_types, isa_profile_nodes, maybe_invalid_rows};
 use self::linear::{
@@ -82,6 +85,7 @@ const LOWER_Z: u8 = 122;
 
 // The status word of `typing_input_words`: 1 when it built the stream.
 const STREAM_BUILT: u64 = 1;
+const STREAM_PAYLOAD_WORD: u64 = 1;
 
 // Row tags of core typing's text (`D code start end message`, `L start
 // end label`, `N help`, `S start end`).
@@ -1027,10 +1031,9 @@ fn use_node(in a: Ast, i: u32) -> UseNode {
 
 // ----- the entries -----------------------------------------------------------
 
-// The words of a stream after its status word, as bytes.
-fn stream_bytes(in words: ChunkSeq[u64]) -> ChunkSeq[u8] {
+fn stream_bytes(in words: ChunkSeq[u64], first: u64) -> ChunkSeq[u8] {
     let mut r#out = ChunkSeq::with_capacity[u8](wrapping_mul(words.len(), WORD_BYTES));
-    for i in 1..words.len() {
+    for i in first..words.len() {
         let mut word = u64_at(in words, i);
         for k in 0..WORD_BYTES {
             r#out.push(wrapping_u8(word & BYTE_MASK));
@@ -1072,7 +1075,41 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
 // declines the source (empty when it computed them).
 fn checked(in source: Str, inout d: Diags) -> ChunkSeq[u8] {
     let a = lower_source(in source).ast;
-    checked_of(in source, in a, inout d)
+    checked_of(in source, in a, true, inout d)
+}
+
+// Pact reports declaration failures before resolving calls and checking any
+// function bodies. A clean declaration pass cannot certify the rest of Check.
+fn rejected_pact_declarations(in source: Str, in a: Ast, inout d: Diags) -> bool {
+    if !has_local_pact_declarations(in source, in a) {
+        return false;
+    }
+    let words = match pact_declaration_input_words_of(in a, in STANDALONE_PACT_IDENTITY) {
+        Option::Some(words) => words,
+        Option::None => return false,
+    };
+    let bytes = stream_bytes(in words, 0);
+    let diagnostics = declaration_diagnostics(in bytes.as_slice());
+    let text = diagnostics.as_slice();
+    let mut at: u64 = 0;
+    while at < text.len() {
+        let line_end = find_byte(in text, at, NEWLINE);
+        // `CODE START END MESSAGE`, from @vesper/check-pact.
+        let code_end = find_byte(in text, at, SPACE);
+        let (start, past_start) = number_at(in text, wrapping_add(code_end, 1));
+        let (end, past_end) = number_at(in text, wrapping_add(past_start, 1));
+        let message_at = wrapping_add(past_end, 1);
+        let row = new_diag(
+            inout d,
+            in text[at..code_end],
+            in text[message_at..line_end],
+            start,
+            end
+        );
+        d.rows.push(row);
+        at = wrapping_add(line_end, 1);
+    }
+    text.len() != 0
 }
 
 fn report_function_bound(in a: Ast, failure: FunctionBoundFailure, inout d: Diags) {
@@ -1115,9 +1152,12 @@ fn report_function_bound(in a: Ast, failure: FunctionBoundFailure, inout d: Diag
 
 // `checked` over the module `a` the caller lowered, `source` being the
 // text its spans index (a package graph's joined sources).
-fn checked_of(in source: Str, in a: Ast, inout d: Diags) -> ChunkSeq[u8] {
+fn checked_of(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> ChunkSeq[u8] {
     let words = typing_input_words_of(in source, in a);
     if u64_at(in words, 0) != STREAM_BUILT {
+        if standalone && rejected_pact_declarations(in source, in a, inout d) {
+            return ChunkSeq::new[u8]();
+        }
         match function_bound_failures(in source, in a) {
             Option::Some(failures) => {
                 for failure in failures.as_slice() {
@@ -1129,7 +1169,7 @@ fn checked_of(in source: Str, in a: Ast, inout d: Diags) -> ChunkSeq[u8] {
         }
         return reason_text(in REASON_FRONTEND);
     }
-    let bytes = stream_bytes(in words);
+    let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
     let mut reader = Reader { pos: 0 };
     let ctx = read_ctx(inout reader, in bytes.as_slice());
     let input_types = ctx.types.nodes.len();
@@ -1308,14 +1348,18 @@ fn put_len_bytes(inout r#out: ChunkSeq[u8], in text: Slice[u8], a: u64, b: u64) 
 // the Rust-free front end to hand to @vesper/driver's renderer.
 pub fn checked_fields(in source: Str) -> CheckedFields {
     let a = lower_source(in source).ast;
-    checked_fields_of(in source, in a)
+    checked_fields_in(in source, in a, true)
 }
 
 // `checked_fields` over the module `a` the caller lowered (a package
 // graph's merged module), `source` being the text its spans index.
 pub fn checked_fields_of(in source: Str, in a: Ast) -> CheckedFields {
+    checked_fields_in(in source, in a, false)
+}
+
+fn checked_fields_in(in source: Str, in a: Ast, standalone: bool) -> CheckedFields {
     let mut d = diags_new();
-    let reason = checked_of(in source, in a, inout d);
+    let reason = checked_of(in source, in a, standalone, inout d);
     if reason.len() != 0 {
         return CheckedFields::Declined(reason);
     }

@@ -871,6 +871,65 @@ fn declarations_entry() -> &'static Entry {
     ENTRY.get_or_init(|| package().entry("check_pact_declarations", true))
 }
 
+#[test]
+fn source_declarations_match_rust_for_named_bounds() {
+    if !owned_by_shard(0) {
+        return;
+    }
+    let encoder =
+        Package::load("packages/vesper-check-world").entry("pact_declaration_input_words", true);
+    let cases = [
+        (
+            "accepted trait, conformance, and bound",
+            "trait Show { fn show(in self) -> i64; }\n\
+             impl Show for i64 { fn show(in self) -> i64 { self } }\n\
+             fn show_value[T: Show](in x: T) -> i64 { x.show() }",
+            true,
+        ),
+        (
+            "bound names unknown trait",
+            "trait Show { fn show(in self) -> i64; }\n\
+             fn show_value[T: Missing](in x: T) -> i64 { 0 }",
+            false,
+        ),
+        (
+            "bound names trait with the wrong arity",
+            "trait Show[Format] { fn show(in self) -> i64; }\n\
+             fn show_value[T: Show](in x: T) -> i64 { 0 }",
+            false,
+        ),
+        (
+            "conformance has the wrong result",
+            "trait Show { fn show(in self) -> i64; }\n\
+             impl Show for i64 { fn show(in self) -> bool { true } }\n\
+             fn show_value[T: Show](in x: T) -> i64 { x.show() }",
+            false,
+        ),
+        (
+            "named model and associated type declarations",
+            "trait Show { type Out: mod copy; fn show(in self) -> Self::Out; }\n\
+             model ShowInt: Show for i64 { type Out = i64; fn show(in self) -> i64 { self } }\n\
+             use model ShowInt;",
+            true,
+        ),
+        (
+            "inherent impl method's bound uses the owner generic scope",
+            "trait Show { fn show(in self) -> i64; }\n\
+             struct Value[T] { item: T }\n\
+             impl[T: Show] Value[T] { fn show(in self) -> i64 { self.item.show() } }",
+            true,
+        ),
+    ];
+    for (name, source, clean) in cases {
+        let (_, reference) = task(&parse(source)).expect(name);
+        assert_eq!(reference.is_empty(), clean, "{name}: {reference}");
+        let words = encoder.words(source.as_bytes());
+        assert!(!words.is_empty(), "{name}");
+        let input: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(declarations_entry().text(&input), reference, "{name}");
+    }
+}
+
 fn vesper_declarations(
     m: &Module,
     base: &World,

@@ -19,15 +19,19 @@
 // the Rust checker's.
 
 use @vesper/ast::{
-    AdtNode, ArgNode, Ast, ClauseNode, EffectDeclNode, EffectNode, EffectsNode, ExprNode, FieldNode,
-    FnNode, GenericNode, ImplNode, Lit, ParamNode, StmtNode, VariantNode, expr_at, list_at,
-    list_len, lit_at, none, pat_at, type_at, LIT_BYTE_STRING as AST_BYTE_STRING
+    AdtNode, ArgNode, AssocBindNode, AssocDeclNode, Ast, BoundNode, ClauseNode, ConfNode,
+    EffectDeclNode, EffectNode, EffectsNode, ExprNode, FieldNode, FnNode, GenericNode, ImplNode,
+    ItemNode, Lit, ModelUseNode, ParamNode, StmtNode, TraitNode, TraitRefNode, VariantNode,
+    WhereNode, expr_at, list_at, list_len, lit_at, none, pat_at, type_at,
+    LIT_BYTE_STRING as AST_BYTE_STRING
 };
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-collect::{
-    Collected, Entry, Norm, Srcs, checked_collected_of, declined, entry_at, key_text, label_index,
-    name_is, name_text, norm_of, region_active, shift_of, sorted_keys, source_name, word32
+    Collected, Entry, Norm, Srcs, checked_collected_of, collected_of, declined, entry_at, key_text,
+    label_index, name_is, name_text, norm_of, region_active, shift_of, sorted_keys, source_name,
+    word32
 };
+use @vesper/check-collect::codes::{I_ADT, I_CONFORMANCE, I_EFFECT, I_TRAIT};
 use @vesper/check-data::util::{put_text_words};
 use @vesper/check-data::names::{REGION_DEREF_WORD};
 use @vesper-std/arena::{idx_from_raw};
@@ -1638,4 +1642,225 @@ fn typing_words_of(in source: Str, in module: Ast, verification: bool) -> ChunkS
     tail_section(inout e, in w, inout tail);
     finish(in e, in world, in tail, inout r#out);
     r#out
+}
+
+// ---------------------------------------------------------------- Pact declaration input
+
+pub const STANDALONE_PACT_IDENTITY: Str = "@local/main@0.0.0";
+
+fn declaration_span(inout words: ChunkSeq[u64], start: u32, end: u32) {
+    words.push(widen_u64(start));
+    words.push(widen_u64(end));
+}
+
+fn declaration_generics(inout e: Enc, in a: Ast, list: u32, inout words: ChunkSeq[u64]) {
+    words.push(list_len(in a, list));
+    generics(inout e, in a, list, inout words);
+}
+
+fn declaration_trait_ref(
+    inout e: Enc,
+    in a: Ast,
+    id: u32,
+    inout words: ChunkSeq[u64]
+) -> Option[Unit] {
+    let r = a.trait_refs.get(idx_from_raw[TraitRefNode](id))?;
+    words.push(opt_ast_name(inout e, in a, r.package));
+    words.push(ast_name(inout e, in a, r.name));
+    words.push(list_len(in a, r.args));
+    for i in 0..list_len(in a, r.args) {
+        words.push(ty(inout e, in a, list_at(in a, r.args, i), in off()));
+    }
+    declaration_span(inout words, r.start, r.end);
+    Option::Some(())
+}
+
+fn declaration_signatures(inout e: Enc, in a: Ast, sigs: u32, inout words: ChunkSeq[u64]) {
+    words.push(list_len(in a, sigs));
+    for i in 0..list_len(in a, sigs) {
+        let f = fn_node(in a, list_at(in a, sigs, i));
+        words.push(ast_name(inout e, in a, f.name));
+        declaration_span(inout words, f.start, f.end);
+        declaration_generics(inout e, in a, f.generics, inout words);
+        words.push(list_len(in a, f.params));
+        for j in 0..list_len(in a, f.params) {
+            let p = param_node(in a, list_at(in a, f.params, j));
+            words.push(ast_name(inout e, in a, p.name));
+            words.push(widen_u64(p.pass));
+            words.push(list_len(in a, p.projections));
+            for k in 0..list_len(in a, p.projections) {
+                let path = list_at(in a, p.projections, k);
+                words.push(list_len(in a, path));
+                for part in 0..list_len(in a, path) {
+                    words.push(ast_name(inout e, in a, list_at(in a, path, part)));
+                }
+            }
+            words.push(ty(inout e, in a, p.ty, in off()));
+            declaration_span(inout words, p.start, p.end);
+        }
+        words.push(ty(inout e, in a, f.result, in off()));
+        let mut effects = ChunkSeq::new[u64]();
+        effects.push(TY_ROW);
+        row(inout e, in a, f.effects, inout effects);
+        words.push(intern_type(inout e, in effects));
+    }
+}
+
+// Pact reads base-world generic scopes when resolving the owner of a bound.
+// Only the supplied module can declare a bound. Collect's lookup still decides
+// the surviving function and its qualified name, including inherent methods.
+fn declaration_functions(inout e: Enc, in w: Collected, inout words: ChunkSeq[u64]) {
+    let functions = sorted_keys(in w.c.functions);
+    let mut locals = ChunkSeq::new[u32]();
+    for i in 0..functions.len() {
+        let id = word32(in functions, i);
+        if entry_at(in w.c.functions, id).src == SRC_MODULE {
+            locals.push(id);
+        }
+    }
+    words.push(locals.len());
+    for id in locals {
+        let x = entry_at(in w.c.functions, id);
+        let key = key_text(in w.c.functions, id);
+        words.push(name_of(inout e, in key.as_str()));
+        let f = fn_node(in w.s.module, x.node);
+        let receiver = if x.imp == none() {
+            none()
+        } else {
+            impl_node(in w.s.module, x.imp).generics
+        };
+        words.push(wrapping_add(
+            list_len(in w.s.module, receiver),
+            list_len(in w.s.module, f.generics)
+        ));
+        generics(inout e, in w.s.module, receiver, inout words);
+        generics(inout e, in w.s.module, f.generics, inout words);
+    }
+}
+
+fn declaration_tail(inout e: Enc, in a: Ast, inout words: ChunkSeq[u64]) -> Option[Unit] {
+    let mut traits = ChunkSeq::new[u32]();
+    let mut conformances = ChunkSeq::new[u32]();
+    let mut typed = ChunkSeq::new[ItemNode]();
+    for id in a.m_items.as_slice() {
+        let item = a.items.get(idx_from_raw[ItemNode](id))?;
+        if item.kind == I_TRAIT {
+            traits.push(item.node);
+        } else if item.kind == I_CONFORMANCE {
+            conformances.push(item.node);
+        } else if item.kind == I_ADT || item.kind == I_EFFECT {
+            typed.push(item);
+        }
+    }
+    words.push(traits.len());
+    for id in traits {
+        let t = a.traits.get(idx_from_raw[TraitNode](id))?;
+        words.push(ast_name(inout e, in a, t.name));
+        declaration_span(inout words, t.start, t.end);
+        declaration_generics(inout e, in a, t.generics, inout words);
+        words.push(list_len(in a, t.assoc));
+        for i in 0..list_len(in a, t.assoc) {
+            let d = a.assoc_decls.get(idx_from_raw[AssocDeclNode](list_at(in a, t.assoc, i)))?;
+            words.push(ast_name(inout e, in a, d.name));
+            words.push(widen_u64(d.bound));
+            declaration_span(inout words, d.start, d.end);
+        }
+        declaration_signatures(inout e, in a, t.methods, inout words);
+    }
+    words.push(conformances.len());
+    for id in conformances {
+        let c = a.confs.get(idx_from_raw[ConfNode](id))?;
+        words.push(flag(c.model != none()));
+        words.push(
+            if c.model == none() {
+                name_of(inout e, in "")
+            } else {
+                ast_name(inout e, in a, c.model)
+            }
+        );
+        declaration_generics(inout e, in a, c.generics, inout words);
+        declaration_trait_ref(inout e, in a, c.trait_ref, inout words)?;
+        words.push(ty(inout e, in a, c.self_ty, in off()));
+        words.push(list_len(in a, c.wheres));
+        for i in 0..list_len(in a, c.wheres) {
+            let w = a.wheres.get(idx_from_raw[WhereNode](list_at(in a, c.wheres, i)))?;
+            words.push(ty(inout e, in a, w.ty, in off()));
+            declaration_trait_ref(inout e, in a, w.trait_ref, inout words)?;
+        }
+        words.push(list_len(in a, c.assoc));
+        for i in 0..list_len(in a, c.assoc) {
+            let b = a.assoc_binds.get(idx_from_raw[AssocBindNode](list_at(in a, c.assoc, i)))?;
+            words.push(ast_name(inout e, in a, b.name));
+            words.push(ty(inout e, in a, b.ty, in off()));
+            declaration_span(inout words, b.start, b.end);
+        }
+        declaration_signatures(inout e, in a, c.methods, inout words);
+        declaration_span(inout words, c.start, c.end);
+    }
+    words.push(a.m_model_uses.len());
+    for id in a.m_model_uses.as_slice() {
+        let u = a.model_uses.get(idx_from_raw[ModelUseNode](id))?;
+        words.push(ast_name(inout e, in a, u.model));
+        declaration_span(inout words, u.start, u.end);
+    }
+    words.push(a.m_bounds.len());
+    for id in a.m_bounds.as_slice() {
+        let b = a.bounds.get(idx_from_raw[BoundNode](id))?;
+        words.push(ast_name(inout e, in a, b.param));
+        declaration_trait_ref(inout e, in a, b.trait_ref, inout words)?;
+        declaration_span(inout words, b.start, b.end);
+        words.push(ast_name(inout e, in a, b.owner));
+    }
+    words.push(typed.len());
+    for item in typed {
+        words.push(flag(item.kind == I_ADT));
+        if item.kind == I_ADT {
+            let d = adt_node(in a, item.node);
+            words.push(ast_name(inout e, in a, d.name));
+            declaration_span(inout words, d.start, d.end);
+            let mut fields = ChunkSeq::new[u64]();
+            for i in 0..list_len(in a, d.variants) {
+                let v = variant_node(in a, list_at(in a, d.variants, i));
+                for j in 0..list_len(in a, v.fields) {
+                    let f = field_node(in a, list_at(in a, v.fields, j));
+                    fields.push(ty(inout e, in a, f.ty, in off()));
+                }
+            }
+            words.push(fields.len());
+            words.extend(in fields.as_slice());
+        } else {
+            let d = effect_decl_node(in a, item.node);
+            words.push(ast_name(inout e, in a, d.name));
+            declaration_span(inout words, d.start, d.end);
+            declaration_signatures(inout e, in a, d.ops, inout words);
+        }
+    }
+    Option::Some(())
+}
+
+// The common context and declaration section read by @vesper/check-pact.
+// The caller supplies the frontend's prepared AST, after any builtin-trait
+// injection or function-object lowering. Encoding declarations does not
+// check function bodies or prove trait dispatch.
+pub fn pact_declaration_input_words_of(in module: Ast, in identity: Str) -> Option[ChunkSeq[u64]] {
+    let w = collected_of(in module);
+    let mut e = enc_new(false);
+    let mut world = ChunkSeq::new[u64]();
+    world_section(inout e, in w, inout world);
+    let mut declarations = ChunkSeq::new[u64]();
+    declarations.push(name_of(inout e, in identity));
+    declaration_functions(inout e, in w, inout declarations);
+    declaration_tail(inout e, in module, inout declarations)?;
+    let mut r#out = ChunkSeq::new[u64]();
+    finish(in e, in world, in declarations, inout r#out);
+    Option::Some(r#out)
+}
+
+// Standalone counterpart for a source whose traits are already explicit.
+pub fn pact_declaration_input_words(in source: Str) -> ChunkSeq[u64] {
+    let a = lower_source(in source).ast;
+    match pact_declaration_input_words_of(in a, in STANDALONE_PACT_IDENTITY) {
+        Option::Some(words) => words,
+        Option::None => ChunkSeq::new[u64](),
+    }
 }

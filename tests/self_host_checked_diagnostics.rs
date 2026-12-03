@@ -365,6 +365,35 @@ fn missing_traits_on_function_bounds_match_rust() {
 }
 
 #[test]
+fn explicit_local_trait_declarations_match_rust_rejections() {
+    let rejected = [
+        "trait Show[Format] { fn show(in self) -> i64; }
+         fn show_value[T: Show](in x: T) -> i64 { 0 }",
+        "trait Show { fn show(in self) -> i64; }
+         impl Show for i64 { fn show(in self) -> bool { true } }
+         fn show_value[T: Show](in x: T) -> i64 { x.show() }",
+        "trait Show { fn show(in self) -> i64; }
+         fn show_value[T: Missing](in x: T) -> i64 { 0 }",
+    ];
+    for source in rejected {
+        let reference = rust(source).unwrap();
+        assert!(!reference.is_empty(), "{source}");
+        assert_eq!(vesper_fields(source), Ok(hybrid_fields(&reference)));
+    }
+    let valid = "trait Show { fn show(in self) -> i64; }
+         impl Show for i64 { fn show(in self) -> i64 { self } }
+         fn show_value[T: Show](in x: T) -> i64 { x.show() }";
+    assert!(rust(valid).unwrap().is_empty());
+    assert_eq!(vesper_fields(valid), Err("frontend".to_owned()));
+    for needs_preparation in [
+        "trait Show { fn show(in self) -> i64; } fn f[T: Eq](in x: T) -> i64 { 0 }",
+        "trait Show { fn show(in self) -> i64; } type Alias = i64; fn f[T: Show](x: T) -> Alias { 0 }",
+    ] {
+        assert_eq!(vesper_fields(needs_preparation), Err("frontend".to_owned()));
+    }
+}
+
+#[test]
 fn small_sources_match_rust() {
     let sources = [
         "fn f() -> u64 { true }",
