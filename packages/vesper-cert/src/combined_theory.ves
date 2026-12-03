@@ -5,7 +5,7 @@ use self::euf::check_horn_lemma;
 use self::farkas::check_rounded_lemma;
 use self::theory::{Terms, Lemma as EufLemma, Refutation};
 use self::arith_theory::{Atoms, IntegerLemma};
-use self::ClauseDatabase;
+use self::{ClauseDatabase, valid_offsets};
 
 pub const BOOLEAN_ATOM: u64 = 0;
 pub const EUF_ATOM: u64 = 1;
@@ -14,26 +14,99 @@ pub const MAX_LEMMAS: u64 = 256;
 const FIRST_LITERAL: u64 = 2;
 const LITERAL_RADIX: u64 = 2;
 
-fn at(in xs: ChunkSeq[u64], i: u64) -> u64 {
-    xs.try_get(i).unwrap_or(0)
-}
+use self::{word_at as at};
 
 fn clause_has_kind(in clause: ChunkSeq[u64], in kinds: ChunkSeq[u64], kind: u64) -> bool {
-    for i in 0..clause.len() {
-        let lit = at(in clause, i);
-        if lit < FIRST_LITERAL
-            || lit / LITERAL_RADIX > kinds.len()
-            || at(in kinds, wrapping_sub(lit / LITERAL_RADIX, 1)) != kind
-        {
+    for lit in clause {
+        let atom = wrapping_sub(lit / LITERAL_RADIX, 1);
+        if lit < FIRST_LITERAL || kinds.try_get(atom) != Option::Some(kind) {
             return false;
         }
     }
     true
 }
 
-// `order_kinds` and `order_indices` give a permutation of the two lemma
-// arrays. Every supplied lemma is checked exactly once before its clause is
-// appended; only those checked clauses enter the propositional database.
+pub fn valid_input(in input: ChunkSeq[u64], in kinds: ChunkSeq[u64]) -> bool {
+    for kind in kinds {
+        if kind != BOOLEAN_ATOM && kind != EUF_ATOM && kind != INTEGER_ATOM {
+            return false;
+        }
+    }
+    for lit in input {
+        if lit < FIRST_LITERAL || lit / LITERAL_RADIX > kinds.len() {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn valid_euf(in kinds: ChunkSeq[u64], in terms: Terms, in lemma: EufLemma) -> bool {
+    clause_has_kind(in lemma.clause, in kinds, EUF_ATOM)
+        && check_horn_lemma(
+            in terms.symbols,
+            in terms.offsets,
+            in terms.children,
+            in terms.atom_left,
+            in terms.atom_right,
+            in lemma.clause,
+            in lemma.rules,
+            in lemma.left,
+            in lemma.right,
+            in lemma.ref_a,
+            in lemma.ref_b
+        )
+}
+
+pub fn valid_integer(in kinds: ChunkSeq[u64], in atoms: Atoms, in lemma: IntegerLemma) -> bool {
+    clause_has_kind(in lemma.clause, in kinds, INTEGER_ATOM)
+        && check_rounded_lemma(
+            atoms.columns,
+            in atoms.coefficients,
+            in atoms.bounds,
+            in lemma.clause,
+            in lemma.divisors,
+            in lemma.multipliers
+        )
+}
+
+// Clauses are checked as they arrive, in one pool with EUF first. Only a
+// permutation of the entire pool may define the IDs used by subsequent RUP.
+pub fn ordered_database(
+    sink base: ClauseDatabase,
+    in pool: ChunkSeq[ChunkSeq[u64]],
+    euf_count: u64,
+    in kinds: ChunkSeq[u64],
+    in indices: ChunkSeq[u64]
+) -> Option[ClauseDatabase] {
+    let mut db = base;
+    if kinds.len() != pool.len() || indices.len() != pool.len() || euf_count > pool.len() {
+        return Option::None;
+    }
+    let mut seen = ChunkSeq::new[bool]();
+    seen.resize(pool.len(), false);
+    for i in 0..pool.len() {
+        let kind = at(in kinds, i);
+        let j = at(in indices, i);
+        let index = if kind == EUF_ATOM && j < euf_count {
+            j
+        } else if kind == INTEGER_ATOM && j < wrapping_sub(pool.len(), euf_count) {
+            wrapping_add(euf_count, j)
+        } else {
+            return Option::None;
+        };
+        if seen.try_get(index).unwrap_or(true) {
+            return Option::None;
+        }
+        let marked = seen.try_set(index, true);
+        match pool.try_get(index) {
+            Option::Some(clause) => db.literals.extend(in clause.as_slice()),
+            Option::None => return Option::None,
+        }
+        db.offsets.push(db.literals.len());
+    }
+    Option::Some(db)
+}
+
 pub fn checked_clauses(
     in input: ChunkSeq[u64],
     in input_offsets: ChunkSeq[u64],
@@ -45,112 +118,35 @@ pub fn checked_clauses(
     in order_kinds: ChunkSeq[u64],
     in order_indices: ChunkSeq[u64]
 ) -> Option[ClauseDatabase] {
-    if input_offsets.len() == 0
-        || at(in input_offsets, 0) != 0
+    if !valid_offsets(in input_offsets, input.len())
+        || !valid_input(in input, in kinds)
         || terms.atom_left.len() != kinds.len()
         || terms.atom_right.len() != kinds.len()
         || atoms.bounds.len() != kinds.len()
-        || order_kinds.len() != order_indices.len()
     {
         return Option::None;
     }
-    let total = match checked_add_u64(euf_lemmas.len(), integer_lemmas.len()) {
-        Option::Some(v) => v,
-        Option::None => return Option::None,
-    };
-    if total != order_kinds.len() {
-        return Option::None;
-    }
-    for i in 0..kinds.len() {
-        let kind = at(in kinds, i);
-        if kind != BOOLEAN_ATOM && kind != EUF_ATOM && kind != INTEGER_ATOM {
+    let mut clauses = ChunkSeq::new[ChunkSeq[u64]]();
+    for lemma in euf_lemmas {
+        if !valid_euf(in kinds, in terms, in lemma) {
             return Option::None;
         }
+        let mut clause = ChunkSeq::new[u64]();
+        clause.extend(in lemma.clause.as_slice());
+        clauses.push(sink clause);
     }
-    let mut previous: u64 = 0;
-    for i in 0..input_offsets.len() {
-        let end = at(in input_offsets, i);
-        if end < previous || end > input.len() {
+    for lemma in integer_lemmas {
+        if !valid_integer(in kinds, in atoms, in lemma) {
             return Option::None;
         }
-        previous = end;
+        let mut clause = ChunkSeq::new[u64]();
+        clause.extend(in lemma.clause.as_slice());
+        clauses.push(sink clause);
     }
-    if previous != input.len() {
-        return Option::None;
-    }
-    for i in 0..input.len() {
-        let lit = at(in input, i);
-        if lit < FIRST_LITERAL || lit / LITERAL_RADIX > kinds.len() {
-            return Option::None;
-        }
-    }
-    let mut seen_euf = ChunkSeq::new[u64]();
-    seen_euf.resize(euf_lemmas.len(), 0);
-    let mut seen_integer = ChunkSeq::new[u64]();
-    seen_integer.resize(integer_lemmas.len(), 0);
-    let mut literals = ChunkSeq::new[u64]();
-    literals.extend(in input.as_slice());
-    let mut offsets = ChunkSeq::new[u64]();
-    offsets.extend(in input_offsets.as_slice());
-    for i in 0..order_kinds.len() {
-        let index = at(in order_indices, i);
-        if at(in order_kinds, i) == EUF_ATOM {
-            if index >= seen_euf.len() || at(in seen_euf, index) != 0 {
-                return Option::None;
-            }
-            let ok = seen_euf.try_set(index, 1);
-            match euf_lemmas.try_get(index) {
-                Option::Some(lemma) => {
-                    if !clause_has_kind(in lemma.clause, in kinds, EUF_ATOM)
-                        || !check_horn_lemma(
-                            in terms.symbols,
-                            in terms.offsets,
-                            in terms.children,
-                            in terms.atom_left,
-                            in terms.atom_right,
-                            in lemma.clause,
-                            in lemma.rules,
-                            in lemma.left,
-                            in lemma.right,
-                            in lemma.ref_a,
-                            in lemma.ref_b
-                        )
-                    {
-                        return Option::None;
-                    }
-                    literals.extend(in lemma.clause.as_slice());
-                },
-                Option::None => return Option::None,
-            }
-        } else if at(in order_kinds, i) == INTEGER_ATOM {
-            if index >= seen_integer.len() || at(in seen_integer, index) != 0 {
-                return Option::None;
-            }
-            let ok = seen_integer.try_set(index, 1);
-            match integer_lemmas.try_get(index) {
-                Option::Some(lemma) => {
-                    if !clause_has_kind(in lemma.clause, in kinds, INTEGER_ATOM)
-                        || !check_rounded_lemma(
-                            atoms.columns,
-                            in atoms.coefficients,
-                            in atoms.bounds,
-                            in lemma.clause,
-                            in lemma.divisors,
-                            in lemma.multipliers
-                        )
-                    {
-                        return Option::None;
-                    }
-                    literals.extend(in lemma.clause.as_slice());
-                },
-                Option::None => return Option::None,
-            }
-        } else {
-            return Option::None;
-        }
-        offsets.push(literals.len());
-    }
-    Option::Some(ClauseDatabase { literals: literals, offsets: offsets })
+    let mut db = ClauseDatabase { literals: ChunkSeq::new[u64](), offsets: ChunkSeq::new[u64]() };
+    db.literals.extend(in input.as_slice());
+    db.offsets.extend(in input_offsets.as_slice());
+    ordered_database(sink db, in clauses, euf_lemmas.len(), in order_kinds, in order_indices)
 }
 
 pub fn check(

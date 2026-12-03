@@ -12,6 +12,13 @@ pub const MAX_INPUT_LIMBS: u64 = 128;
 const MAX_SUM_LIMBS: u64 = 264;
 const DIVISION_COST_FACTOR: u64 = 256;
 
+pub fn valid_shape(columns: u64, in coefficients: ChunkSeq[Int], in bounds: ChunkSeq[Int]) -> bool {
+    columns <= MAX_COLUMNS
+        && bounds.len() > 0
+        && bounds.len() <= MAX_ROWS
+        && coefficients.len() == wrapping_mul(columns, bounds.len())
+}
+
 fn charge_input(in value: Int, inout budget: u64) -> bool {
     let limbs = limb_count(in value);
     if limbs > MAX_INPUT_LIMBS {
@@ -45,6 +52,29 @@ fn accumulate(inout total: Int, in coefficient: Int, in weight: Int, inout budge
     limb_count(in total) <= MAX_SUM_LIMBS
 }
 
+// Striding a matrix column and striding the bounds by one use the same
+// budgeted dot product, with the same accumulation order.
+fn weighted_sum(
+    in values: ChunkSeq[Int],
+    first: u64,
+    stride: u64,
+    in weights: ChunkSeq[Int],
+    inout budget: u64
+) -> Option[Int] {
+    let mut sum = zero();
+    let mut index = first;
+    for weight in weights {
+        match values.try_get(index) {
+            Option::Some(value) => if !accumulate(inout sum, in value, in weight, inout budget) {
+                return Option::None;
+            },
+            Option::None => return Option::None,
+        }
+        index = wrapping_add(index, stride);
+    }
+    Option::Some(sum)
+}
+
 // Budget exhaustion and unsupported sizes return false, never a proof.
 pub fn check_conflict(
     columns: u64,
@@ -53,61 +83,28 @@ pub fn check_conflict(
     in weights: ChunkSeq[Int],
     work_budget: u64
 ) -> bool {
-    if columns > MAX_COLUMNS
-        || bounds.len() == 0
-        || bounds.len() > MAX_ROWS
-        || weights.len() != bounds.len()
-        || coefficients.len() != wrapping_mul(columns, bounds.len())
-    {
+    if !valid_shape(columns, in coefficients, in bounds) || weights.len() != bounds.len() {
         return false;
     }
     let z = zero();
-    for row in 0..weights.len() {
-        match weights.try_get(row) {
-            Option::Some(weight) =>
-                if limb_count(in weight) > MAX_INPUT_LIMBS || compare(in weight, in z) < 0
-            {
+    for weight in weights {
+        if limb_count(in weight) > MAX_INPUT_LIMBS || compare(in weight, in z) < 0 {
+            return false;
+        }
+    }
+    let mut budget = work_budget;
+    for column in 0..columns {
+        match weighted_sum(in coefficients, column, columns, in weights, inout budget) {
+            Option::Some(total) => if compare(in total, in z) != 0 {
                 return false;
             },
             Option::None => return false,
         }
     }
-    let mut budget = work_budget;
-    for column in 0..columns {
-        let mut total = zero();
-        for row in 0..bounds.len() {
-            let index = wrapping_add(wrapping_mul(row, columns), column);
-            match coefficients.try_get(index) {
-                Option::Some(coefficient) => match weights.try_get(row) {
-                    Option::Some(weight) =>
-                        if !accumulate(inout total, in coefficient, in weight, inout budget)
-                    {
-                        return false;
-                    },
-                    Option::None => return false,
-                },
-                Option::None => return false,
-            }
-        }
-        if compare(in total, in z) != 0 {
-            return false;
-        }
+    match weighted_sum(in bounds, 0, 1, in weights, inout budget) {
+        Option::Some(total) => compare(in total, in z) < 0,
+        Option::None => false,
     }
-    let mut total = zero();
-    for row in 0..bounds.len() {
-        match bounds.try_get(row) {
-            Option::Some(bound) => match weights.try_get(row) {
-                Option::Some(weight) =>
-                    if !accumulate(inout total, in bound, in weight, inout budget)
-                {
-                    return false;
-                },
-                Option::None => return false,
-            },
-            Option::None => return false,
-        }
-    }
-    compare(in total, in z) < 0
 }
 
 // Charge a conservative bound for binary long division before executing it.
@@ -128,6 +125,32 @@ fn charge_division(in value: Int, in divisor: Int, inout budget: u64) -> bool {
     true
 }
 
+fn divide_at(
+    in values: ChunkSeq[Int],
+    i: u64,
+    in divisor: Int,
+    exact: bool,
+    inout budget: u64
+) -> Option[Int] {
+    match values.try_get(i) {
+        Option::Some(value) => quotient(in value, in divisor, exact, inout budget),
+        Option::None => Option::None,
+    }
+}
+
+fn quotient(in value: Int, in divisor: Int, exact: bool, inout budget: u64) -> Option[Int] {
+    if !charge_division(in value, in divisor, inout budget) {
+        return Option::None;
+    }
+    let (q, r) = div_rem(in value, in divisor)?;
+    let z = zero();
+    if exact && compare(in r, in z) != 0 {
+        Option::None
+    } else {
+        Option::Some(q)
+    }
+}
+
 // Integer-only Farkas checker with exact common-divisor rounding per row.
 // For positive d dividing every coefficient, a*x <= b entails
 // (a/d)*x <= floor(b/d). No such rounding is valid for real variables.
@@ -139,17 +162,14 @@ pub fn check_rounded_conflict(
     in weights: ChunkSeq[Int],
     work_budget: u64
 ) -> bool {
-    if columns > MAX_COLUMNS
-        || bounds.len() == 0
-        || bounds.len() > MAX_ROWS
-        || coefficients.len() != wrapping_mul(columns, bounds.len())
+    if !valid_shape(columns, in coefficients, in bounds)
         || divisors.len() != bounds.len()
         || weights.len() != bounds.len()
     {
         return false;
     }
-    let z = zero();
     let mut budget = work_budget;
+    let z = zero();
     let mut reduced = ChunkSeq::new[Int]();
     let mut reduced_bounds = ChunkSeq::new[Int]();
     for row in 0..bounds.len() {
@@ -160,34 +180,13 @@ pub fn check_rounded_conflict(
                 }
                 for column in 0..columns {
                     let index = wrapping_add(wrapping_mul(row, columns), column);
-                    match coefficients.try_get(index) {
-                        Option::Some(value) => {
-                            if !charge_division(in value, in divisor, inout budget) {
-                                return false;
-                            }
-                            let (q, r) = match div_rem(in value, in divisor) {
-                                Option::Some(pair) => pair,
-                                Option::None => return false,
-                            };
-                            if compare(in r, in z) != 0 {
-                                return false;
-                            }
-                            reduced.push(sink q);
-                        },
+                    match divide_at(in coefficients, index, in divisor, true, inout budget) {
+                        Option::Some(q) => reduced.push(sink q),
                         Option::None => return false,
                     }
                 }
-                match bounds.try_get(row) {
-                    Option::Some(bound) => {
-                        if !charge_division(in bound, in divisor, inout budget) {
-                            return false;
-                        }
-                        let (q, r) = match div_rem(in bound, in divisor) {
-                            Option::Some(pair) => pair,
-                            Option::None => return false,
-                        };
-                        reduced_bounds.push(sink q);
-                    },
+                match divide_at(in bounds, row, in divisor, false, inout budget) {
+                    Option::Some(q) => reduced_bounds.push(sink q),
                     Option::None => return false,
                 }
             },

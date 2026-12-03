@@ -11,7 +11,9 @@ _ROOTS = {
     "Exact integer": ["acceptance::check_integer"],
     "Mixed theory": ["acceptance::check_mixed"],
 }
-_PREPARATION = ["mixed_receipt::derive_arrangements", "aig::renamed", "aig::check_slice", "aig::check_encoding", "bitvec::ground_constant", "bitvec::small_constant", "lib::check_rup"]
+_PREPARATION = ["mixed_receipt::extend_arrangements", "aig::renamed", "aig::check_slice", "aig::encode", "bitvec::ground_constant", "bitvec::small_constant", "lib::check_rup"]
+# Candidate term pairs are revalidated before they can enter the query.
+_PROPOSERS = ["mixed_receipt::propose_arrangements"]
 _WRITERS = ["datatype_receipt::encode", "integer_receipt::write_split", "integer_receipt::write_values", "mixed_receipt::encode"]
 _AUDITED_IMPORTS = ["@vesper-std/verify"]
 
@@ -89,6 +91,20 @@ def _calls(module_name, module, lines):
             targets[module.imports[name]] = True
     return targets
 
+def _resolve_alias(modules, symbol):
+    # A package may publicly re-export a function imported from another module.
+    # Resolve the qualified path as well as the import in the caller.
+    seen = {}
+    for _ in range(len(modules) + 1):
+        if symbol in seen:
+            fail("Cyclic checker re-export: " + symbol)
+        seen[symbol] = True
+        module, _, local = symbol.partition("::")
+        if module not in modules or local in modules[module].functions or local not in modules[module].imports:
+            return symbol
+        symbol = modules[module].imports[local]
+    fail("Unresolved checker re-export: " + symbol)
+
 def _reachable(graph, roots):
     reached = {}
     for name in roots:
@@ -110,8 +126,8 @@ def _reachable(graph, roots):
 
 def _audit(ctx: TaskContext) -> int:
     args = ctx.args.tool_args
-    if args not in [[], ["--check-limit"], ["--functions"]]:
-        fail("usage: aspect maintenance certificate-inventory -- [--check-limit | --functions]")
+    if args not in [[], ["--check-limit"], ["--check-reached-limit"], ["--functions"]]:
+        fail("usage: aspect maintenance certificate-inventory -- [--check-limit | --check-reached-limit | --functions]")
     root = ctx.std.env.aspect_root_dir() + "/" + _PACKAGE
     modules = {}
     for entry in ctx.std.fs.read_dir(root):
@@ -125,13 +141,18 @@ def _audit(ctx: TaskContext) -> int:
         for name, lines in module.functions.items():
             symbol = module_name + "::" + name
             lengths[symbol] = len(lines)
-            graph[symbol] = _calls(module_name, module, lines)
+            graph[symbol] = [_resolve_alias(modules, callee) for callee in _calls(module_name, module, lines)]
     roots = [name for names in _ROOTS.values() for name in names]
     for name, lines in modules["acceptance"].functions.items():
         if lines[0].startswith("pub fn ") and "acceptance::" + name not in roots:
             fail("Classify new public receipt entry point: acceptance::" + name)
     dispatch = _reachable(graph, roots)
     reached = _reachable(graph, roots + _PREPARATION)
+    prepared = _reachable(graph, roots + _PREPARATION + _PROPOSERS)
+    proposal_only = 0
+    for symbol in prepared:
+        if symbol not in reached:
+            proposal_only += lengths[symbol]
     writers = _reachable(graph, _WRITERS)
     physical, tests, bodies = 0, 0, 0
     support, other_functions, body_code = 0, 0, 0
@@ -165,8 +186,11 @@ def _audit(ctx: TaskContext) -> int:
     ctx.std.io.stdout.write("Of reached bodies: %d from receipt dispatch, %d additional from checked preparation\n" % (dispatch_count, bodies - dispatch_count))
     ctx.std.io.stdout.write("Writer-only bodies: %d; other function bodies: %d; types, declarations and surrounding lines: %d\n" % (support, other_functions, production - bodies - support - other_functions))
     ctx.std.io.stdout.write("Reached bodies excluding blank and comment-only lines: %d\n" % body_code)
+    ctx.std.io.stdout.write("Additional bodies reached by candidate search before validated preparation: %d (combined %d)\n" % (proposal_only, bodies + proposal_only))
     verdict = "exceeded by reached checker bodies alone" if bodies >= _LINE_TARGET else ("met within this package" if production < _LINE_TARGET else "requires finer attribution")
     ctx.std.io.stdout.write("Trusted kernel target (< %d physical lines): %s\n" % (_LINE_TARGET, verdict))
+    if args == ["--check-reached-limit"]:
+        return 1 if bodies + proposal_only >= _LINE_TARGET else 0
     return 1 if args == ["--check-limit"] and production >= _LINE_TARGET else 0
 
 inventory = task(
@@ -174,5 +198,5 @@ inventory = task(
     kind = "certificate-inventory",
     summary = "Audit the trusted certificate package and enumerate reachable checker functions",
     implementation = _audit,
-    args = {"tool_args": args.trailing_var_args(description = "Print --functions or enforce --check-limit.")},
+    args = {"tool_args": args.trailing_var_args(description = "List reached functions or enforce the package or reached-body limit.")},
 )

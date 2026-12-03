@@ -5,8 +5,97 @@
 // The caller must supply the exact inequalities from the VC context. This
 // fixed-width checker does not support integer cuts or arbitrary precision.
 
+use self::FIRST_LITERAL;
+const LITERAL_RADIX: u64 = 2;
 const MAX_COLUMNS: u64 = 256;
 const MAX_ROWS: u64 = 4096;
+
+// Calculate the selected, normalized row directly from its source atom. The
+// bound is the final column, with downward rounding in place of exact division.
+fn normalized_entry(value: i64, divisor: i64, complemented: bool, bound: bool) -> Option[i64] {
+    if divisor <= 0 {
+        return Option::None;
+    }
+    let selected = if complemented {
+        checked_sub_i64(if bound { -1 } else { 0 }, value)?
+    } else {
+        value
+    };
+    let quotient = selected / divisor;
+    if selected % divisor == 0 {
+        Option::Some(quotient)
+    } else if bound {
+        Option::Some(
+            if selected < 0 {
+                checked_sub_i64(quotient, 1)?
+            } else {
+                quotient
+            }
+        )
+    } else {
+        Option::None
+    }
+}
+
+// Empty selectors use the input rows in order. Empty divisors leave rows
+// unchanged. Accumulating in row order preserves the checked overflow boundary.
+fn combination(
+    columns: u64,
+    in coefficients: ChunkSeq[i64],
+    in bounds: ChunkSeq[i64],
+    in clause: ChunkSeq[u64],
+    in divisors: ChunkSeq[i64],
+    in weights: ChunkSeq[i64]
+) -> Option[bool] {
+    let count = if clause.len() == 0 {
+        bounds.len()
+    } else {
+        clause.len()
+    };
+    if columns > MAX_COLUMNS
+        || bounds.len() == 0
+        || bounds.len() > MAX_ROWS
+        || count > MAX_ROWS
+        || weights.len() != count
+        || coefficients.len() != wrapping_mul(columns, bounds.len())
+    {
+        return Option::None;
+    }
+    let mut sums = ChunkSeq::new[i64]();
+    sums.resize(wrapping_add(columns, 1), 0);
+    for i in 0..count {
+        let lit = clause
+            .try_get(i)
+            .unwrap_or(wrapping_add(wrapping_mul(wrapping_add(i, 1), LITERAL_RADIX), 1));
+        if lit < FIRST_LITERAL || lit / LITERAL_RADIX > bounds.len() {
+            return Option::None;
+        }
+        let row = wrapping_sub(lit / LITERAL_RADIX, 1);
+        let divisor = divisors.try_get(i).unwrap_or(1);
+        let weight = weights.try_get(i)?;
+        if weight < 0 {
+            return Option::None;
+        }
+        for column in 0..sums.len() {
+            let bound = column == columns;
+            let value = if bound {
+                bounds.try_get(row)?
+            } else {
+                coefficients.try_get(wrapping_add(wrapping_mul(row, columns), column))?
+            };
+            let normalized = normalized_entry(value, divisor, lit & 1 == 0, bound)?;
+            let product = checked_mul_i64(normalized, weight)?;
+            let sum = checked_add_i64(sums.try_get(column)?, product)?;
+            let updated = sums.try_set(column, sum);
+        }
+    }
+    for column in 0..columns {
+        if sums.try_get(column)? != 0 {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(sums.try_get(columns)? < 0)
+}
 
 pub fn check_conflict(
     columns: u64,
@@ -14,53 +103,10 @@ pub fn check_conflict(
     in bounds: ChunkSeq[i64],
     in multipliers: ChunkSeq[i64]
 ) -> bool {
-    if columns > MAX_COLUMNS
-        || bounds.len() == 0
-        || bounds.len() > MAX_ROWS
-        || bounds.len() != multipliers.len()
-        || coefficients.len() != wrapping_mul(columns, bounds.len())
-    {
-        return false;
-    }
-    for row in 0..bounds.len() {
-        if multipliers.try_get(row).unwrap_or(-1) < 0 {
-            return false;
-        }
-    }
-    for column in 0..columns {
-        let mut sum: i64 = 0;
-        for row in 0..bounds.len() {
-            let index = wrapping_add(wrapping_mul(row, columns), column);
-            let coefficient = coefficients.try_get(index).unwrap_or(0);
-            let multiplier = multipliers.try_get(row).unwrap_or(-1);
-            let product = match checked_mul_i64(coefficient, multiplier) {
-                Option::Some(value) => value,
-                Option::None => return false
-            };
-            sum = match checked_add_i64(sum, product) {
-                Option::Some(value) => value,
-                Option::None => return false
-            };
-        }
-        if sum != 0 {
-            return false;
-        }
-    }
-    let mut bound_sum: i64 = 0;
-    for row in 0..bounds.len() {
-        let product = match checked_mul_i64(
-            bounds.try_get(row).unwrap_or(0),
-            multipliers.try_get(row).unwrap_or(-1)
-        ) {
-            Option::Some(value) => value,
-            Option::None => return false
-        };
-        bound_sum = match checked_add_i64(bound_sum, product) {
-            Option::Some(value) => value,
-            Option::None => return false
-        };
-    }
-    bound_sum < 0
+    let clause = ChunkSeq::new[u64]();
+    let divisors = ChunkSeq::new[i64]();
+    combination(columns, in coefficients, in bounds, in clause, in divisors, in multipliers)
+        .unwrap_or(false)
 }
 
 // Normalize integer rows by an exact positive divisor of all coefficients.
@@ -71,23 +117,10 @@ pub fn normalize_integer_row(
     bound: i64,
     divisor: i64
 ) -> Option[(ChunkSeq[i64], i64)] {
-    if divisor <= 0 {
-        return Option::None;
-    }
+    let rounded = normalized_entry(bound, divisor, false, true)?;
     let mut reduced = ChunkSeq::new[i64]();
-    for i in 0..coefficients.len() {
-        let value = coefficients.try_get(i).unwrap_or(0);
-        if value % divisor != 0 {
-            return Option::None;
-        }
-        reduced.push(value / divisor);
-    }
-    let mut rounded = bound / divisor;
-    if bound < 0 && bound % divisor != 0 {
-        rounded = match checked_sub_i64(rounded, 1) {
-            Option::Some(v) => v,
-            Option::None => return Option::None
-        };
+    for value in coefficients {
+        reduced.push(normalized_entry(value, divisor, false, false)?);
     }
     Option::Some((reduced, rounded))
 }
@@ -99,135 +132,44 @@ pub fn check_rounded_conflict(
     in divisors: ChunkSeq[i64],
     in multipliers: ChunkSeq[i64]
 ) -> bool {
-    if columns > MAX_COLUMNS
-        || bounds.len() == 0
-        || bounds.len() > MAX_ROWS
-        || coefficients.len() != wrapping_mul(columns, bounds.len())
-        || divisors.len() != bounds.len()
-    {
-        return false;
-    }
-    let mut reduced_coefficients = ChunkSeq::new[i64]();
-    let mut reduced_bounds = ChunkSeq::new[i64]();
-    for row in 0..bounds.len() {
-        let mut row_values = ChunkSeq::new[i64]();
-        for column in 0..columns {
-            row_values.push(
-                coefficients.try_get(wrapping_add(wrapping_mul(row, columns), column)).unwrap_or(0)
-            );
-        }
-        let (reduced, rounded) = match normalize_integer_row(
-            in row_values,
-            bounds.try_get(row).unwrap_or(0),
-            divisors.try_get(row).unwrap_or(0)
-        ) {
-            Option::Some(value) => value,
-            Option::None => return false,
-        };
-        reduced_coefficients.extend(in reduced.as_slice());
-        reduced_bounds.push(rounded);
-    }
-    check_conflict(columns, in reduced_coefficients, in reduced_bounds, in multipliers)
+    let clause = ChunkSeq::new[u64]();
+    divisors.len() == bounds.len()
+        && combination(columns, in coefficients, in bounds, in clause, in divisors, in multipliers)
+            .unwrap_or(false)
 }
 
-// Check a conflict clause over integer inequality atoms. Variable i+1 in the
-// caller's trusted VC mapping denotes row i: sum(a*x) <= b. This entry accepts
-// only negative literals, so negating the clause selects precisely those rows
-// as assumptions. Strict-inequality normalization and arbitrary mixed theory
-// clauses are outside this interface.
 pub fn check_lemma(
     columns: u64,
-    in atom_coefficients: ChunkSeq[i64],
-    in atom_bounds: ChunkSeq[i64],
+    in coefficients: ChunkSeq[i64],
+    in bounds: ChunkSeq[i64],
     in clause: ChunkSeq[u64],
     in multipliers: ChunkSeq[i64]
 ) -> bool {
-    if columns > MAX_COLUMNS
-        || atom_bounds.len() == 0
-        || atom_bounds.len() > MAX_ROWS
-        || atom_coefficients.len() != wrapping_mul(columns, atom_bounds.len())
-        || clause.len() == 0
-        || clause.len() > MAX_ROWS
-        || multipliers.len() != clause.len()
-    {
+    if clause.len() == 0 || clause.len() > MAX_ROWS {
         return false;
     }
-    let mut coefficients = ChunkSeq::new[i64]();
-    let mut bounds = ChunkSeq::new[i64]();
-    for i in 0..clause.len() {
-        let lit = clause.try_get(i).unwrap_or(0);
-        if lit < 3 || lit % 2 == 0 || lit / 2 > atom_bounds.len() {
+    for lit in clause {
+        if lit & 1 == 0 {
             return false;
         }
-        let row = wrapping_sub(lit / 2, 1);
-        bounds.push(atom_bounds.try_get(row).unwrap_or(0));
-        for column in 0..columns {
-            coefficients.push(
-                atom_coefficients
-                    .try_get(wrapping_add(wrapping_mul(row, columns), column))
-                    .unwrap_or(0)
-            );
-        }
     }
-    check_conflict(columns, in coefficients, in bounds, in multipliers)
+    let divisors = ChunkSeq::new[i64]();
+    combination(columns, in coefficients, in bounds, in clause, in divisors, in multipliers)
+        .unwrap_or(false)
 }
 
-// Integer-only counterpart: negating a positive clause literal selects the
-// complement -a*x <= -b-1; negating a negative literal selects the original
-// atom. Each selected row is rounded before its Farkas combination is checked.
 pub fn check_rounded_lemma(
     columns: u64,
-    in atom_coefficients: ChunkSeq[i64],
-    in atom_bounds: ChunkSeq[i64],
+    in coefficients: ChunkSeq[i64],
+    in bounds: ChunkSeq[i64],
     in clause: ChunkSeq[u64],
     in divisors: ChunkSeq[i64],
     in multipliers: ChunkSeq[i64]
 ) -> bool {
-    if columns > MAX_COLUMNS
-        || atom_bounds.len() == 0
-        || atom_bounds.len() > MAX_ROWS
-        || atom_coefficients.len() != wrapping_mul(columns, atom_bounds.len())
-        || clause.len() == 0
-        || clause.len() > MAX_ROWS
-        || multipliers.len() != clause.len()
-        || divisors.len() != clause.len()
-    {
-        return false;
-    }
-    let mut coefficients = ChunkSeq::new[i64]();
-    let mut bounds = ChunkSeq::new[i64]();
-    for i in 0..clause.len() {
-        let lit = clause.try_get(i).unwrap_or(0);
-        if lit < 2 || lit / 2 > atom_bounds.len() {
-            return false;
-        }
-        let row = wrapping_sub(lit / 2, 1);
-        let bound = atom_bounds.try_get(row).unwrap_or(0);
-        let selected_bound = if lit % 2 == 0 {
-            match checked_sub_i64(-1, bound) {
-                Option::Some(value) => value,
-                Option::None => return false
-            }
-        } else {
-            bound
-        };
-        bounds.push(selected_bound);
-        for column in 0..columns {
-            let value = atom_coefficients
-                .try_get(wrapping_add(wrapping_mul(row, columns), column))
-                .unwrap_or(0);
-            let selected = if lit % 2 == 0 {
-                match checked_sub_i64(0, value) {
-                    Option::Some(v) => v,
-                    Option::None => return false
-                }
-            } else {
-                value
-            };
-            coefficients.push(selected);
-        }
-    }
-    check_rounded_conflict(columns, in coefficients, in bounds, in divisors, in multipliers)
+    clause.len() != 0
+        && divisors.len() == clause.len()
+        && combination(columns, in coefficients, in bounds, in clause, in divisors, in multipliers)
+            .unwrap_or(false)
 }
 
 test {

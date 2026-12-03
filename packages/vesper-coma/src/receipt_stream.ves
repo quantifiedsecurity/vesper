@@ -13,7 +13,8 @@ use @vesper/cert::datatype_receipt::{check as check_datatype, encode as encode_d
 use @vesper/cert::datatype_theory::{checked_clauses as datatype_clauses, Receipt as DatatypeProof};
 use @vesper/cert::integer_receipt::{IntegerSplit, valid_shape, write_values, write_split};
 use @vesper/cert::mixed_receipt::{
-    Query as MixedQuery, database as mixed_database, encode as encode_mixed, derive_arrangements
+    Query as MixedQuery, database as mixed_database, encode as encode_mixed, propose_arrangements,
+    extend_arrangements
 };
 use @vesper/sundance::lrat::{encode, encode_arrays};
 use @vesper/sundance::combined_search::Witness as MixedProofs;
@@ -720,7 +721,11 @@ pub fn try_resolve_derived_mixed(
     derivation_budget: u64,
     inout tape: Receipts
 ) -> u64 {
-    let context = match derive_arrangements(in query, derivation_budget) {
+    let pairs = match propose_arrangements(in query, derivation_budget) {
+        Option::Some(v) => v,
+        Option::None => return UNKNOWN,
+    };
+    let context = match extend_arrangements(in query, in pairs) {
         Option::Some(v) => v,
         Option::None => return UNKNOWN,
     };
@@ -1156,6 +1161,7 @@ test {
     use @vesper/sundance::word_proof::{conjunction, input_bit, opposite};
 
     use @vesper/cert::combined_theory::{EUF_ATOM, INTEGER_ATOM};
+    use @vesper/cert::mixed_receipt::Pair;
     use @vesper/cert::theory::Terms;
     use @vesper/cert::arith_theory::Atoms;
 
@@ -1285,9 +1291,12 @@ test {
         // Reinterpreting C as an ordinary function permits C(x)=C(y), x!=y.
         let first = a.constructors.try_set(2, false);
         let second = a.constructors.try_set(3, false);
-        let raw = rejected.output.as_slice();
-        let payload = HEADER_BYTES;
-        if check_datatype(in input, in offsets, in a, in raw[payload..raw.len()]) {
+        let accepted = {
+            let raw = rejected.output.as_slice();
+            let payload = HEADER_BYTES;
+            check_datatype(in input, in offsets, in a, in raw[payload..raw.len()])
+        };
+        if accepted {
             return false;
         }
         let mut changed = begin(in source, sink rejected.output);
@@ -1508,6 +1517,36 @@ test {
             terms: terms,
             atoms: atoms,
             term_columns: term_columns
+        }
+    }
+
+    fn test_untrusted_arrangement_proposals_cannot_capture_an_input_literal() -> bool {
+        let mut query = mixed_query();
+        let mut pairs = ChunkSeq::new[Pair]();
+        pairs.push(Pair { first: 0, second: 1 });
+        match extend_arrangements(in query, in pairs) {
+            Option::Some(expanded) => {
+                if expanded.kinds.len() != 8
+                    || expanded.literals.len() != query.literals.len()
+                    || expanded.terms.atom_left.try_get(5) != Option::Some(0)
+                    || expanded.terms.atom_right.try_get(5) != Option::Some(1)
+                {
+                    return false;
+                }
+            },
+            Option::None => return false,
+        }
+        // f(a) has no integer column and cannot be given one by the proposal.
+        let replaced = pairs.try_set(0, Pair { first: 2, second: 1 });
+        if let Option::Some(_) = extend_arrangements(in query, in pairs) {
+            return false;
+        }
+        let restored = pairs.try_set(0, Pair { first: 0, second: 1 });
+        // Capture of the first fresh ID by an original input clause must fail.
+        let captured = query.literals.try_set(0, 12);
+        match extend_arrangements(in query, in pairs) {
+            Option::Some(_) => false,
+            Option::None => true,
         }
     }
 

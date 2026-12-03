@@ -2,7 +2,7 @@
 // Signed integers use little-endian base-128 varints of 2*abs(n)+(n<0),
 // and zero terminates the literal and hint lists. The fast RUP path rejects
 // negative RAT hints; the mixed path replays them against live clauses.
-use self::check_lrat_rup;
+use self::{rup_database, append_rup, clause_index};
 use self::clause_id::input_clause_id;
 use self::lrat_signed::signed_magnitude;
 use self::varint_digit::append_varint_digit;
@@ -29,42 +29,102 @@ fn byte(in input: Slice[u8], pos: u64) -> u8 {
 // Decode one complete prefix as in KernelReceipt.Decode.word. Each frame
 // consumes one byte and at most ten frames can be live. A nonterminal byte
 // requires a nonzero higher-order part (canonical form) that fits 57 bits.
-fn read_varint_bounded(in input: Slice[u8], start: u64, remaining: u64) -> Option[Decoded] {
+fn read_varint_bounded(in input: Slice[u8], inout pos: u64, remaining: u64) -> Option[u64] {
     if remaining == 0 {
         return Option::None;
     }
-    let b = widen_u64(input.try_get(start)?);
-    let next = wrapping_add(start, 1);
+    let b = widen_u64(input.try_get(pos)?);
+    pos = wrapping_add(pos, 1);
     if b < VARINT_RADIX {
-        return Option::Some(Decoded { value: b, next: next });
+        return Option::Some(b);
     }
-    let high = read_varint_bounded(in input, next, wrapping_sub(remaining, 1))?;
-    if high.value == 0 || varint_overflow_bits(high.value) != 0 {
+    let high = read_varint_bounded(in input, inout pos, wrapping_sub(remaining, 1))?;
+    if high == 0 || varint_overflow_bits(high) != 0 {
         return Option::None;
     }
-    Option::Some(Decoded { value: append_varint_digit(high.value, b), next: high.next })
+    Option::Some(append_varint_digit(high, b))
 }
 
 fn read_varint(in input: Slice[u8], start: u64) -> Option[Decoded] {
-    read_varint_bounded(in input, start, MAX_VARINT_BYTES)
+    let mut pos = start;
+    let value = next_word(in input, inout pos)?;
+    Option::Some(Decoded { value: value, next: pos })
 }
 
-fn find(in ids: ChunkSeq[u64], target: u64) -> u64 {
-    let mut low: u64 = 0;
-    let mut high = ids.len();
-    while low < high {
-        let mid = wrapping_add(low, wrapping_sub(high, low) / 2);
-        if ids.try_get(mid).unwrap_or(0) < target {
-            low = wrapping_add(mid, 1);
-        } else {
-            high = mid;
+fn next_word(in input: Slice[u8], inout pos: u64) -> Option[u64] {
+    read_varint_bounded(in input, inout pos, MAX_VARINT_BYTES)
+}
+
+fn replay_rup(
+    in input_literals: ChunkSeq[u64],
+    in input_offsets: ChunkSeq[u64],
+    in input: Slice[u8]
+) -> Option[bool] {
+    if input.len() > MAX_BYTES {
+        return Option::None;
+    }
+    let mut db = rup_database(in input_literals, in input_offsets)?;
+    let originals = wrapping_sub(input_offsets.len(), 1);
+    let mut known = ChunkSeq::new[u64]();
+    let mut active = ChunkSeq::new[bool]();
+    for i in 0..originals {
+        known.push(input_clause_id(i));
+        active.push(true);
+    }
+    let mut previous = originals;
+    let mut pos = 0u64;
+    let mut complete = false;
+    while pos < input.len() {
+        let record = input.try_get(pos)?;
+        pos = wrapping_add(pos, 1);
+        let mut clause = ChunkSeq::new[u64]();
+        let mut id = 0u64;
+        if record == RECORD_ADD {
+            let code = next_word(in input, inout pos)?;
+            id = signed_magnitude(code);
+            if code % SIGN_RADIX != 0
+                || id <= previous
+                || wrapping_sub(known.len(), originals) >= MAX_STEPS
+            {
+                return Option::None;
+            }
+            loop {
+                let lit = next_word(in input, inout pos)?;
+                if lit == 0 {
+                    break;
+                }
+                clause.push(lit);
+            }
+        } else if record != RECORD_DELETE {
+            return Option::None;
+        }
+        let mut hints = ChunkSeq::new[u64]();
+        loop {
+            let code = next_word(in input, inout pos)?;
+            if code == 0 {
+                break;
+            }
+            let index = clause_index(in known, signed_magnitude(code));
+            if code % SIGN_RADIX != 0 || !active.try_get(index).unwrap_or(false) {
+                return Option::None;
+            }
+            if record == RECORD_DELETE {
+                let removed = active.try_set(index, false);
+            } else {
+                hints.push(index);
+            }
+        }
+        if record == RECORD_ADD {
+            if !append_rup(inout db, in clause, in hints) {
+                return Option::None;
+            }
+            known.push(id);
+            active.push(true);
+            previous = id;
+            complete = clause.len() == 0;
         }
     }
-    if low < ids.len() && ids.try_get(low).unwrap_or(0) == target {
-        low
-    } else {
-        ids.len()
-    }
+    Option::Some(complete)
 }
 
 pub fn check_rup(
@@ -72,114 +132,7 @@ pub fn check_rup(
     in input_offsets: ChunkSeq[u64],
     in input: Slice[u8]
 ) -> bool {
-    if input.len() > MAX_BYTES || input_offsets.len() == 0 {
-        return false;
-    }
-    let mut proof = ChunkSeq::new[u64]();
-    let mut proof_offsets = ChunkSeq::new[u64]();
-    let mut ids = ChunkSeq::new[u64]();
-    let mut hints = ChunkSeq::new[u64]();
-    let mut hint_offsets = ChunkSeq::new[u64]();
-    let mut known = ChunkSeq::new[u64]();
-    let mut active = ChunkSeq::new[bool]();
-    let original_count = wrapping_sub(input_offsets.len(), 1);
-    for i in 0..original_count {
-        known.push(input_clause_id(i));
-        active.push(true);
-    }
-    let mut previous = original_count;
-    proof_offsets.push(0);
-    hint_offsets.push(0);
-    let mut pos: u64 = 0;
-    while pos < input.len() {
-        let record = byte(in input, pos);
-        pos = wrapping_add(pos, 1);
-        if record == RECORD_DELETE {
-            loop {
-                let id = match read_varint(in input, pos) {
-                    Option::Some(v) => v,
-                    Option::None => return false
-                };
-                pos = id.next;
-                if id.value == 0 {
-                    break;
-                }
-                if id.value % SIGN_RADIX != 0 {
-                    return false;
-                }
-                let index = find(in known, signed_magnitude(id.value));
-                if index == known.len() || !active.try_get(index).unwrap_or(false) {
-                    return false;
-                }
-                let ok = active.try_set(index, false);
-            }
-            continue;
-        }
-        if record != RECORD_ADD || ids.len() >= MAX_STEPS {
-            return false;
-        }
-        let id = match read_varint(in input, pos) {
-            Option::Some(v) => v,
-            Option::None => return false
-        };
-        if id.value == 0 || id.value % SIGN_RADIX != 0 {
-            return false;
-        }
-        let decoded_id = signed_magnitude(id.value);
-        if decoded_id <= previous {
-            return false;
-        }
-        pos = id.next;
-        loop {
-            let lit = match read_varint(in input, pos) {
-                Option::Some(v) => v,
-                Option::None => return false
-            };
-            pos = lit.next;
-            if lit.value == 0 {
-                break;
-            }
-            if lit.value < 2 {
-                return false;
-            }
-            // The internal literal representation uses the same signed code.
-            proof.push(lit.value);
-        }
-        proof_offsets.push(proof.len());
-        loop {
-            let hint = match read_varint(in input, pos) {
-                Option::Some(v) => v,
-                Option::None => return false
-            };
-            pos = hint.next;
-            if hint.value == 0 {
-                break;
-            }
-            if hint.value % SIGN_RADIX != 0 {
-                return false;
-            }
-            let hint_id = signed_magnitude(hint.value);
-            let index = find(in known, hint_id);
-            if index == known.len() || !active.try_get(index).unwrap_or(false) {
-                return false;
-            }
-            hints.push(hint_id);
-        }
-        hint_offsets.push(hints.len());
-        ids.push(decoded_id);
-        known.push(decoded_id);
-        active.push(true);
-        previous = decoded_id;
-    }
-    check_lrat_rup(
-        in input_literals,
-        in input_offsets,
-        in proof,
-        in proof_offsets,
-        in ids,
-        in hints,
-        in hint_offsets
-    )
+    replay_rup(in input_literals, in input_offsets, in input).unwrap_or(false)
 }
 
 // Use the fast RUP path when possible and the mixed checker for RAT records.
@@ -281,6 +234,32 @@ pub fn check_mixed(
 }
 
 test {
+    fn test_rup_completion_tracks_the_last_addition() -> bool {
+        let input = ChunkSeq::new[u64]();
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(0);
+        let mut bytes = ChunkSeq::new[u8]();
+        // Derive empty from the original empty clause, then delete the original.
+        for b in [RECORD_ADD, 4u8, 0u8, 2u8, 0u8, RECORD_DELETE, 2u8, 0u8] {
+            bytes.push(b);
+        }
+        if !check_rup(in input, in offsets, in bytes.as_slice()) {
+            return false;
+        }
+        // A checked nonempty addition supersedes the previous terminal clause.
+        for b in [RECORD_ADD, 6u8, 2u8, 0u8, 4u8, 0u8] {
+            bytes.push(b);
+        }
+        if check_rup(in input, in offsets, in bytes.as_slice()) {
+            return false;
+        }
+        for b in [RECORD_ADD, 8u8, 0u8, 4u8, 0u8] {
+            bytes.push(b);
+        }
+        check_rup(in input, in offsets, in bytes.as_slice())
+    }
+
     fn test_large_sparse_binary_id_and_complete_consumption() -> bool {
         // [x], [!x]. Add the empty clause with ID 2^32 and both original hints.
         let mut input = ChunkSeq::new[u64]();

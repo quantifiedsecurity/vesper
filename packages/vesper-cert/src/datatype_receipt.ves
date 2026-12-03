@@ -1,7 +1,9 @@
 // Verify a datatype refutation against a caller-supplied clause database and
 // term arena. Only proof evidence comes from the receipt.
-use self::datatype::{Arena, Clash, Edge, Proof, Rule, Step, MAX_ATOMS, MAX_TERMS};
-use self::datatype_theory::{Lemma, checked_clauses, MAX_LEMMAS};
+use self::datatype::{
+    Arena, Clash, Edge, Proof, Rule, Step, initial, apply, clashes, valid, MAX_ATOMS, MAX_TERMS
+};
+use self::datatype_theory::{Lemma, blocking_clause, MAX_LEMMAS};
 use self::lrat_binary::{check_rup, MAX_BYTES};
 use self::receipt_words::{read_word, write_word};
 
@@ -126,39 +128,48 @@ fn read_clash(in data: Slice[u8], inout pos: u64, terms: u64) -> Option[Clash] {
         Option::None
     }
 }
-fn read_lemmas(
+// Consume each lemma once. Only the checked blocking clauses survive to LRAT.
+fn checked_database(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in a: Arena,
     in data: Slice[u8],
-    inout pos: u64,
-    terms: u64,
-    atoms: u64
-) -> Option[ChunkSeq[Lemma]] {
+    inout pos: u64
+) -> Option[self::ClauseDatabase] {
     let count = read_word(in data, inout pos)?;
-    if count > MAX_LEMMAS {
+    if count > MAX_LEMMAS || !valid(in a) || !self::valid_offsets(in offsets, input.len()) {
         return Option::None;
     }
-    let mut lemmas = ChunkSeq::new[Lemma]();
+    let mut literals = ChunkSeq::new[u64]();
+    literals.extend(in input.as_slice());
+    let mut ends = ChunkSeq::new[u64]();
+    ends.extend(in offsets.as_slice());
     for _ in 0..count {
         let mut model = ChunkSeq::new[u64]();
-        for _ in 0..atoms {
-            let bit = data.try_get(pos)?;
-            if bit > 1 {
-                return Option::None;
-            }
-            model.push(widen_u64(bit));
+        for _ in 0..a.terms.atom_left.len() {
+            model.push(widen_u64(data.try_get(pos)?));
             pos = wrapping_add(pos, 1);
         }
-        let step_count = read_word(in data, inout pos)?;
-        if step_count >= terms {
+        let mut classes = initial(in a, in model)?;
+        let steps = read_word(in data, inout pos)?;
+        if steps >= a.sorts.len() {
             return Option::None;
         }
-        let mut steps = ChunkSeq::new[Step]();
-        for _ in 0..step_count {
-            steps.push(read_step(in data, inout pos)?);
+        for _ in 0..steps {
+            let step = read_step(in data, inout pos)?;
+            if !apply(in a, inout classes, step) {
+                return Option::None;
+            }
         }
-        let clash = read_clash(in data, inout pos, terms)?;
-        lemmas.push(Lemma { model: model, proof: Proof { steps: steps, clash: clash } });
+        let clash = read_clash(in data, inout pos, a.sorts.len())?;
+        if !clashes(in a, in classes, in model, in clash) {
+            return Option::None;
+        }
+        let clause = blocking_clause(in model);
+        literals.extend(in clause.as_slice());
+        ends.push(literals.len());
     }
-    Option::Some(lemmas)
+    Option::Some(self::ClauseDatabase { literals: literals, offsets: ends })
 }
 
 pub fn check(
@@ -167,17 +178,11 @@ pub fn check(
     in a: Arena,
     in data: Slice[u8]
 ) -> bool {
-    let terms = a.terms.symbols.len();
-    let atoms = a.terms.atom_left.len();
-    if data.len() > MAX_BYTES || terms > MAX_TERMS || atoms > MAX_ATOMS {
+    if data.len() > MAX_BYTES {
         return false;
     }
     let mut pos = 0u64;
-    let lemmas = match read_lemmas(in data, inout pos, terms, atoms) {
-        Option::Some(value) => value,
-        Option::None => return false,
-    };
-    let database = match checked_clauses(in input, in offsets, in a, in lemmas) {
+    let database = match checked_database(in input, in offsets, in a, in data, inout pos) {
         Option::Some(value) => value,
         Option::None => return false,
     };
