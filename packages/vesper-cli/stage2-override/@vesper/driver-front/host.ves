@@ -22,7 +22,7 @@ use @vesper/run-input::{run_checked};
 use super::ir::{IrStatus, optimize_program};
 use super::world::{run_entry_error, world_of};
 use @vesper/optimize::{optimize_checked};
-use @vesper/ast::{Ast, StmtNode, none, type_at};
+use @vesper/ast::{Ast, StmtNode, ast_clone_in_heap, none, type_at};
 use @vesper/ast::lower::{lower_source};
 use @vesper/ast::words::{WordReader, put_ast_words, read_ast_words, word_reader};
 use @vesper/driver::{format_unlocated_error, localize_diagnostics_stream, package_diagnostics_json};
@@ -82,7 +82,8 @@ pub struct HostSession {
     source: ChunkSeq[u8],
     graph: ChunkSeq[u8],
     packaged: bool,
-    merged: ChunkSeq[u64],
+    // The package AST is kept in a single slot so the checker can borrow it.
+    merged: ChunkSeq[Ast],
     pairs: ChunkSeq[u8],
     sugar: ChunkSeq[u8],
     words: ChunkSeq[u64],
@@ -105,7 +106,7 @@ pub fn host_session_new() -> HostSession {
         source: ChunkSeq::new[u8](),
         graph: ChunkSeq::new[u8](),
         packaged: false,
-        merged: ChunkSeq::new[u64](),
+        merged: ChunkSeq::new[Ast](),
         pairs: ChunkSeq::new[u8](),
         sugar: ChunkSeq::new[u8](),
         words: ChunkSeq::new[u64](),
@@ -314,7 +315,10 @@ fn hir_input(inout s: HostSession) -> i64 {
         Option::Some(t) => t,
         Option::None => return not_yet(inout s),
     };
-    let parsed = session_ast(in s, in text.as_str());
+    let parsed = match session_ast(in s, in text.as_str()) {
+        Option::Some(a) => a,
+        Option::None => return not_yet(inout s),
+    };
     let ast = if s.ast_optimize {
         match optimized_ast(in text.as_str(), sink parsed) {
             Option::Some((a, _)) => a,
@@ -350,19 +354,25 @@ fn hir_input(inout s: HostSession) -> i64 {
 // to its joined source, even though its names resolve in separate files.
 fn session_text(in s: HostSession) -> Option[String] {
     if s.packaged {
-        let joined = graph_text(in s.graph.as_slice()).joined;
+        let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
         return String::from_utf8(in joined.as_slice());
     }
     String::from_utf8(in s.source.as_slice())
 }
 
-fn session_ast(in s: HostSession, in text: Str) -> Ast {
+// Only commands that take ownership of an AST need a working copy. Keep
+// the session's original for a retry or for lowering after a no-op rewrite.
+fn session_ast(in s: HostSession, in text: Str) -> Option[Ast] {
     if s.packaged {
-        let bytes = word_bytes(in s.merged.as_slice());
-        let mut r = word_reader();
-        return read_ast_words(inout r, in bytes.as_slice());
+        return match s.merged.try_get(0) {
+            Option::Some(merged) => {
+                let mut scratch = String::new();
+                Option::Some(ast_clone_in_heap(in merged, inout scratch))
+            },
+            Option::None => Option::None,
+        };
     }
-    lower_source(in text).ast
+    Option::Some(lower_source(in text).ast)
 }
 
 // The module that Run and EmitIr lower. As in Rust, select the rewritten
@@ -376,7 +386,7 @@ fn lowering_module(in s: HostSession) -> Option[(String, Ast)] {
         Option::Some(t) => t,
         Option::None => return Option::None,
     };
-    let parsed = session_ast(in s, in text.as_str());
+    let parsed = session_ast(in s, in text.as_str())?;
     let parsed = if s.ast_optimize {
         let (optimized, changed) = match optimized_ast(in text.as_str(), sink parsed) {
             Option::Some(result) => result,
@@ -391,7 +401,7 @@ fn lowering_module(in s: HostSession) -> Option[(String, Ast)] {
         if changed {
             optimized
         } else {
-            session_ast(in s, in text.as_str())
+            session_ast(in s, in text.as_str())?
         }
     } else {
         parsed
@@ -891,14 +901,14 @@ fn sorted_pairs(in pairs: Slice[u8], in starts: Slice[u64]) -> ChunkSeq[u8] {
 // `localize_diagnostics_stream` reads (the count, then per file its base,
 // display and text) and the joined source (every text and a newline, at
 // the file's base).
-struct GraphText {
-    files: ChunkSeq[u8],
-    joined: ChunkSeq[u8]
+copy enum GraphText {
+    DiagnosticFiles,
+    JoinedSource
 }
 
 // The text of every file of the graph the session kept, from the input's
 // file and module tables (as `graph_file` reads them).
-fn graph_text(in graph: Slice[u8]) -> GraphText {
+fn graph_text(in graph: Slice[u8], kind: GraphText) -> ChunkSeq[u8] {
     let mut at: u64 = 0;
     let input_len = read_word(in graph, inout at);
     let input_start = at;
@@ -986,20 +996,26 @@ fn graph_text(in graph: Slice[u8]) -> GraphText {
             let _ = table.try_set(wrapping_add(row, GRAPH_TEXT_END), end);
         }
     }
-    let mut result = GraphText { files: ChunkSeq::new[u8](), joined: ChunkSeq::new[u8]() };
-    put_u64(inout result.files, files);
+    let mut result = ChunkSeq::new[u8]();
+    let joined = kind == GraphText::JoinedSource;
+    if !joined {
+        put_u64(inout result, files);
+    }
     for f in 0..files {
         let row = wrapping_mul(f, GRAPH_FILE_ROW);
-        let display_start = table.try_get(row).unwrap_or(0);
-        let display_end = table.try_get(wrapping_add(row, 1)).unwrap_or(0);
-        let base = table.try_get(wrapping_add(row, GRAPH_BASE)).unwrap_or(0);
         let text_start = table.try_get(wrapping_add(row, GRAPH_TEXT_START)).unwrap_or(0);
         let text_end = table.try_get(wrapping_add(row, GRAPH_TEXT_END)).unwrap_or(0);
-        put_u64(inout result.files, base);
-        put_len_bytes(inout result.files, in graph[display_start..display_end]);
-        put_len_bytes(inout result.files, in graph[text_start..text_end]);
-        result.joined.extend(in graph[text_start..text_end]);
-        result.joined.push(CH_LF);
+        if joined {
+            result.extend(in graph[text_start..text_end]);
+            result.push(CH_LF);
+        } else {
+            let display_start = table.try_get(row).unwrap_or(0);
+            let display_end = table.try_get(wrapping_add(row, 1)).unwrap_or(0);
+            let base = table.try_get(wrapping_add(row, GRAPH_BASE)).unwrap_or(0);
+            put_u64(inout result, base);
+            put_len_bytes(inout result, in graph[display_start..display_end]);
+            put_len_bytes(inout result, in graph[text_start..text_end]);
+        }
     }
     result
 }
@@ -1013,15 +1029,16 @@ fn check_package(inout s: HostSession) -> i64 {
     if s.include_tests {
         return not_yet(inout s);
     }
-    let joined = graph_text(in s.graph.as_slice()).joined;
+    let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
     let text = match String::from_utf8(in joined.as_slice()) {
         Option::Some(t) => t,
         Option::None => return not_yet(inout s),
     };
-    let bytes = word_bytes(in s.merged.as_slice());
-    let mut r = word_reader();
-    let merged = read_ast_words(inout r, in bytes.as_slice());
-    match checked_package_fields(in text.as_str(), in merged) {
+    let fields = match s.merged.try_get(0) {
+        Option::Some(merged) => checked_package_fields(in text.as_str(), in merged),
+        Option::None => return not_yet(inout s),
+    };
+    match fields {
         Option::Some((count, fields)) => {
             s.count = count;
             s.fields = fields;
@@ -1058,9 +1075,9 @@ fn package_report(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
     if s.count == 0 {
         return PASS_DONE;
     }
-    let graph = graph_text(in s.graph.as_slice());
+    let files = graph_text(in s.graph.as_slice(), GraphText::DiagnosticFiles);
     let localized = localize_diagnostics_stream(
-        in graph.files.as_slice(),
+        in files.as_slice(),
         in s.pairs.as_slice(),
         in s.fields.as_slice()
     );
@@ -1103,7 +1120,7 @@ fn package_report(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
             terminal.extend(in format_unlocated_error(in code, in message).as_slice());
             continue;
         }
-        let text = match graph_text_of(in graph.files.as_slice(), in display) {
+        let text = match graph_text_of(in files.as_slice(), in display) {
             Option::Some(t) => t,
             Option::None => return not_yet(inout s),
         };
@@ -1216,7 +1233,7 @@ pub fn dh_assembled(inout s: HostSession, in words: Slice[u64]) -> i64 eff [Ffi[
     if count == 0 {
         s.packaged = true;
         s.merged.clear();
-        put_ast_words(inout s.merged, in merged);
+        s.merged.push(sink merged);
         s.pairs = sorted_pairs(in pairs.as_slice(), in spans.as_slice());
         return PASS_DONE;
     }
