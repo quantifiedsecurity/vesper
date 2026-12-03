@@ -173,8 +173,6 @@ _CARRIED_STATE_UPDATE = "resume(previous-1,previous-1)"
 _CARRIED_STATE_OPERATION = "{Feed::read()}"
 _CARRIED_STATE_FORWARDER = "{read_feed()}"
 _CARRIED_STATE_LOOP = """linear effect Feed {fn read()->u64;}
-fn read_feed()->u64 eff [Feed] %s
-fn step()->u64 eff [Feed] %s
 fn down(n:u64)->u64 eff [Fail[ArithOverflow]] ensures result==0 {
     let mut i=n;
     handle Feed state s=i in {
@@ -182,7 +180,34 @@ fn down(n:u64)->u64 eff [Fail[ArithOverflow]] ensures result==0 {
         i
     } with {return (value,end)=>end,read(previous,resume)=>%s,}
 }
-""" % (_CARRIED_STATE_OPERATION, _CARRIED_STATE_FORWARDER, _CARRIED_STATE_HEADER, _CARRIED_STATE_UPDATE)
+fn step()->u64 eff [Feed] %s
+fn read_feed()->u64 eff [Feed] %s
+""" % (_CARRIED_STATE_HEADER, _CARRIED_STATE_UPDATE, _CARRIED_STATE_FORWARDER, _CARRIED_STATE_OPERATION)
+_CARRIED_PAYLOAD_CALL = "Feed::read(i-1)"
+_CARRIED_PAYLOAD_LOOP = """linear effect Feed {fn read(value:u64)->u64;}
+fn down(n:u64)->u64 eff [Fail[ArithOverflow]] ensures result==0 {
+    let mut i=n;
+    handle Feed state s=i in {
+        %s {i=%s;};
+        i
+    } with {return (value,end)=>end,read(payload,previous,resume)=>resume(payload,previous-1),}
+}
+""" % (_CARRIED_STATE_HEADER, _CARRIED_PAYLOAD_CALL)
+_GRADED_HANDLER_RETURN = """linear effect Feed {fn read(value:u64)->u64;}
+fn drain(n:u64)->u64 eff [Fail[ArithOverflow], %s]
+    requires n>0
+    ensures result==7
+{
+    let mut i=region scratch(8) {let initial=scratch.box(n);scratch.get(in initial)};
+    handle Feed state s=i in {
+        while i>0 invariant i>0 decreases i {
+            i=%s;
+            if i==0 {return 7;};
+        };
+        i
+    } with {return (value,end)=>end+%%2,read(payload,previous,resume)=>resume(payload,previous-1),}
+}
+""" % (_REGION_GRADE, _CARRIED_PAYLOAD_CALL)
 
 _WORD_STABILITY = """fn masked(x:u8)->u8
     ensures result==(x & 15)
@@ -396,6 +421,9 @@ def _corpus_outcomes(ctx, root, binary, artifact, directory):
     lost_carried_state = _CARRIED_STATE_LOOP.replace(_CARRIED_STATE_UPDATE, "resume(previous-1,previous)")
     cyclic_forwarding = _CARRIED_STATE_LOOP.replace(_CARRIED_STATE_OPERATION, "{step()}")
     changed_forwarding = _CARRIED_STATE_LOOP.replace(_CARRIED_STATE_FORWARDER, "{read_feed()+%1}")
+    wrong_payload = _CARRIED_PAYLOAD_LOOP.replace(_CARRIED_PAYLOAD_CALL, "Feed::read(i)")
+    missing_payload = _CARRIED_PAYLOAD_LOOP + "fn step()->u64 eff [Feed] {Feed::read()}\n"
+    early_return_over_budget = _GRADED_HANDLER_RETURN.replace(_REGION_GRADE, _EXCEEDED_REGION_GRADE)
     fixtures = [
         ("nested_result.ves", _NESTED_RESULT, [_VERIFIED], "", "", False),
         ("nested_result_mutant.ves", _NESTED_RESULT.replace("Flag::On => true", "Flag::On => false"), [_REFUTED], _POSTCONDITION, "ensures result", False),
@@ -414,6 +442,11 @@ def _corpus_outcomes(ctx, root, binary, artifact, directory):
         ("stateful_handler_carried_state_lost_write.ves", lost_carried_state, [_REFUTED], _INVARIANT, _CARRIED_STATE_HEADER, False),
         ("stateful_handler_forwarding_cycle.ves", cyclic_forwarding, [_INVALID], "", "", False),
         ("stateful_handler_forwarding_computation.ves", changed_forwarding, [_INVALID], "", "", False),
+        ("stateful_handler_payload.ves", _CARRIED_PAYLOAD_LOOP, [_VERIFIED], "", "", False),
+        ("stateful_handler_wrong_payload.ves", wrong_payload, [_REFUTED], _INVARIANT, _CARRIED_STATE_HEADER, False),
+        ("stateful_handler_missing_payload.ves", missing_payload, [_INVALID], "", "", False),
+        ("stateful_handler_graded_return.ves", _GRADED_HANDLER_RETURN, [_VERIFIED], "", "", False),
+        ("stateful_handler_graded_return_over_budget.ves", early_return_over_budget, [_REFUTED], _POSTCONDITION, _EXCEEDED_REGION_GRADE, False),
         ("masked.ves", _WORD_STABILITY, [_VERIFIED], "", "", True),
         ("finite_map.ves", _FINITE_MAP, [_VERIFIED], "", "", False),
         ("division_fault.ves", _DIVISION_FAULT, [_REFUTED], _POSTCONDITION, "x / y", False),

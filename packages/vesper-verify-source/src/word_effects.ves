@@ -1,10 +1,10 @@
 // Only the verification copy admits these primitive failures. Each checked
 // IR operation contributes a safety obligation at its original source span.
-use self::boolean_contract::{Parser, advance, erase_span, kind, take, take_word};
+use self::boolean_contract::{Parser, advance, erase_span, kind, spells, take, take_word};
 use self::record_layout::{append, name};
 use @vesper/front::kinds::{
-    k_arrow, k_at, k_colon_colon, k_comma, k_fn, k_int, k_l_brace, k_l_bracket, k_l_paren, k_le,
-    k_lower, k_r_brace, k_r_bracket, k_r_paren, k_star, k_upper
+    k_arrow, k_at, k_colon, k_colon_colon, k_comma, k_eof, k_fn, k_int, k_l_brace, k_l_bracket,
+    k_l_paren, k_le, k_lower, k_r_brace, k_r_bracket, k_r_paren, k_semi, k_star, k_upper
 };
 use @vesper/front::lex::{token_end, token_sym};
 use @vesper/front::parse::integer_word;
@@ -16,20 +16,48 @@ pub const EFFECT_ROW: Str = "eff";
 const FAIL_EFFECT: Str = "Fail";
 const OVERFLOW_TYPE: Str = "ArithOverflow";
 const SCALAR_TYPE: Str = "u64";
+pub const LINEAR_EFFECT: Str = "linear";
+const PUBLIC_DECLARATION: Str = "pub";
 
-pub copy struct ScalarOperation {
+copy struct ScalarOperation {
     effect: u32,
-    operation: u32
+    operation: u32,
+    has_payload: bool
 }
 
-pub copy struct ScalarForwarder {
+copy struct ScalarForwarder {
     effect: u32,
-    function: u32
+    function: u32,
+    target: ForwardTarget,
+    first: u64,
+    after: u64,
+    end: u64
 }
 
 copy enum ForwardTarget {
     ForwardedOperation(u32),
     ForwardedFunction(u32)
+}
+
+copy enum ForwardCheck {
+    ForwardUnchecked,
+    ForwardVisiting,
+    ForwardAccepted,
+    ForwardRejected
+}
+
+pub struct ScalarProjection {
+    declarations: ChunkSeq[u8],
+    forwarders: ChunkSeq[ScalarForwarder],
+    consumed: u64
+}
+
+pub fn empty_projection() -> ScalarProjection {
+    ScalarProjection {
+        declarations: ChunkSeq::new[u8](),
+        forwarders: ChunkSeq::new[ScalarForwarder](),
+        consumed: 0
+    }
 }
 
 pub copy enum Bound {
@@ -188,46 +216,52 @@ pub fn admitted_row(
     Option::Some(grade)
 }
 
-// Retain the original declaration so normal source checking resolves the
-// operation before the verification lowering specializes its local handler.
-pub fn linear_scalar_declaration(
-    inout p: Parser,
-    in src: Slice[u8],
-    start: u64,
-    inout declarations: ChunkSeq[u8],
-    inout operations: ChunkSeq[ScalarOperation]
-) -> bool {
-    if !take_word(inout p, in src, in "effect") {
-        return false;
+fn linear_scalar_declaration(inout p: Parser, in src: Slice[u8]) -> Option[ScalarOperation] {
+    let public = take_word(inout p, in src, in PUBLIC_DECLARATION);
+    if !take_word(inout p, in src, in LINEAR_EFFECT) || !take_word(inout p, in src, in "effect") {
+        return Option::None;
     }
-    let effect = match name(inout p, k_upper()) {
-        Option::Some(value) => value.sym,
-        Option::None => return false,
-    };
+    let effect = name(inout p, k_upper())?;
     if !take_word(inout p, in src, in "{") || !take_word(inout p, in src, in "fn") {
-        return false;
+        return Option::None;
     }
-    let operation = match name(inout p, k_lower()) {
-        Option::Some(value) => value.sym,
-        Option::None => return false,
-    };
-    if !take_word(inout p, in src, in "(")
-        || !take_word(inout p, in src, in ")")
-        || !take_word(inout p, in src, in "->")
+    let operation = name(inout p, k_lower())?;
+    if !take(inout p, k_l_paren()) {
+        return Option::None;
+    }
+    let has_payload = !take(inout p, k_r_paren());
+    if has_payload {
+        let _payload = name(inout p, k_lower())?;
+        if !take(inout p, k_colon())
+            || !take_word(inout p, in src, in SCALAR_TYPE)
+            || !take(inout p, k_r_paren())
+        {
+            return Option::None;
+        }
+    }
+    if !take_word(inout p, in src, in "->")
         || !take_word(inout p, in src, in SCALAR_TYPE)
         || !take_word(inout p, in src, in ";")
         || !take_word(inout p, in src, in "}")
     {
-        return false;
+        return Option::None;
     }
-    for known in operations {
-        if effect == known.effect {
-            return false;
-        }
+    Option::Some(ScalarOperation {
+        effect: effect.sym,
+        operation: operation.sym,
+        has_payload: has_payload
+    })
+}
+
+pub fn consume_linear_declaration(inout p: Parser, in src: Slice[u8]) -> bool {
+    let pos = p.pos;
+    let end = p.last_end;
+    if let Option::Some(_) = linear_scalar_declaration(inout p, in src) {
+        return true;
     }
-    operations.push(ScalarOperation { effect: effect, operation: operation });
-    append(inout declarations, in src, start, p.last_end);
-    true
+    p.pos = pos;
+    p.last_end = end;
+    false
 }
 
 fn forward_target(inout p: Parser, effect: u32) -> Option[ForwardTarget] {
@@ -258,10 +292,9 @@ fn forward_target(inout p: Parser, effect: u32) -> Option[ForwardTarget] {
     )
 }
 
-fn forwarding_function(
-    inout p: Parser,
-    in src: Slice[u8]
-) -> Option[(ScalarForwarder, ForwardTarget)] {
+fn forwarding_function(inout p: Parser, in src: Slice[u8]) -> Option[ScalarForwarder] {
+    let first = p.pos;
+    let public = take_word(inout p, in src, in PUBLIC_DECLARATION);
     if !take(inout p, k_fn()) || kind(in p) != k_lower() {
         return Option::None;
     }
@@ -286,65 +319,196 @@ fn forwarding_function(
     if !take(inout p, k_r_brace()) {
         return Option::None;
     }
-    Option::Some((ScalarForwarder { effect: effect, function: function }, target))
+    Option::Some(ScalarForwarder {
+        effect: effect,
+        function: function,
+        target: target,
+        first: first,
+        after: p.pos,
+        end: p.last_end
+    })
 }
 
-fn admitted_forward_target(
-    effect: u32,
-    target: ForwardTarget,
+fn resolve_forwarder(
+    first: u64,
     in operations: ChunkSeq[ScalarOperation],
-    in forwarders: ChunkSeq[ScalarForwarder]
+    in functions: ChunkSeq[u64],
+    in forwarders: ChunkSeq[ScalarForwarder],
+    inout checks: ChunkSeq[ForwardCheck],
+    inout path: ChunkSeq[u64]
 ) -> bool {
-    match target {
-        ForwardTarget::ForwardedOperation(operation) => {
-            for known in operations {
-                if known.effect == effect && known.operation == operation {
-                    return true;
+    let mut index = first;
+    loop {
+        match checks.try_get(index) {
+            Option::Some(ForwardCheck::ForwardAccepted) => return true,
+            Option::Some(ForwardCheck::ForwardUnchecked) => {},
+            _ => return false,
+        }
+        match forwarders.try_get(index) {
+            Option::Some(forwarder) => {
+                if !checks.try_set(index, ForwardCheck::ForwardVisiting) {
+                    return false;
                 }
-            }
-        },
-        ForwardTarget::ForwardedFunction(function) => {
-            for known in forwarders {
-                if known.effect == effect && known.function == function {
-                    return true;
+                path.push(index);
+                match forwarder.target {
+                    ForwardTarget::ForwardedOperation(operation) => {
+                        return match operations.try_get(widen_u64(forwarder.effect)) {
+                            Option::Some(declaration) =>
+                                declaration.operation == operation && !declaration.has_payload,
+                            Option::None => false,
+                        };
+                    },
+                    ForwardTarget::ForwardedFunction(function) => {
+                        let candidate = functions.try_get(widen_u64(function)).unwrap_or(0);
+                        if candidate == 0 {
+                            return false;
+                        }
+                        index = wrapping_sub(candidate, 1);
+                        match forwarders.try_get(index) {
+                            Option::Some(next) => if next.effect != forwarder.effect {
+                                return false;
+                            },
+                            Option::None => return false,
+                        }
+                    },
                 }
-            }
-        },
+            },
+            Option::None => return false,
+        }
     }
-    false
 }
 
-// Preserve exact scalar effect forwarders for checked projection in dependency
-// order. Each forwarder calls the operation or an earlier admitted forwarder.
-pub fn retain_forwarder(
-    inout p: Parser,
-    in src: Slice[u8],
-    in operations: ChunkSeq[ScalarOperation],
-    inout forwarders: ChunkSeq[ScalarForwarder],
-    inout declarations: ChunkSeq[u8]
-) -> bool {
+// A prepass sees the entire declaration graph before projecting any contract.
+// Only standalone top-level declarations enter the projection. In particular,
+// an attributed function cannot be mistaken for an executable forwarder.
+fn discover(inout p: Parser, in src: Slice[u8]) -> Option[ScalarProjection] {
+    let mut result = empty_projection();
+    let mut operations = ChunkSeq::new[ScalarOperation]();
+    let mut functions = ChunkSeq::new[u64]();
+    let symbols = wrapping_add(p.tokens.sym_start.len(), 1);
+    let missing = ScalarOperation { effect: 0, operation: 0, has_payload: false };
+    operations.resize(symbols, missing);
+    functions.resize(symbols, 0);
+    let mut candidates = ChunkSeq::new[ScalarForwarder]();
+    let mut boundary = true;
+    let mut depth = 0u64;
+    while kind(in p) != k_eof() {
+        let first = p.pos;
+        if boundary {
+            let end = p.last_end;
+            if let Option::Some(operation) = linear_scalar_declaration(inout p, in src) {
+                let slot = widen_u64(operation.effect);
+                if operations.try_get(slot).unwrap_or(missing).operation != 0
+                    || !operations.try_set(slot, operation)
+                {
+                    return Option::None;
+                }
+                append(
+                    inout result.declarations,
+                    in src,
+                    w32(in p.tokens.start, first),
+                    p.last_end
+                );
+                continue;
+            }
+            p.pos = first;
+            p.last_end = end;
+            if let Option::Some(candidate) = forwarding_function(inout p, in src) {
+                let slot = widen_u64(candidate.function);
+                if functions.try_get(slot) != Option::Some(0)
+                    || !functions.try_set(slot, wrapping_add(candidates.len(), 1))
+                {
+                    return Option::None;
+                }
+                candidates.push(candidate);
+                continue;
+            }
+            p.pos = first;
+            p.last_end = end;
+        }
+        let token = kind(in p);
+        if token == k_l_brace() || token == k_l_paren() || token == k_l_bracket() {
+            depth = wrapping_add(depth, 1);
+        }
+        if (token == k_r_brace() || token == k_r_paren() || token == k_r_bracket()) && depth > 0 {
+            depth = wrapping_sub(depth, 1);
+        }
+        boundary = depth == 0 && (token == k_r_brace() || token == k_semi());
+        advance(inout p);
+    }
+    let mut checks = ChunkSeq::new[ForwardCheck]();
+    checks.resize(candidates.len(), ForwardCheck::ForwardUnchecked);
+    let mut path = ChunkSeq::new[u64]();
+    for index in 0..candidates.len() {
+        let declaration = candidates.try_get(index)?;
+        if operations.try_get(widen_u64(declaration.effect)).unwrap_or(missing).operation == 0 {
+            continue;
+        }
+        if checks.try_get(index) == Option::Some(ForwardCheck::ForwardUnchecked) {
+            let valid = resolve_forwarder(
+                index,
+                in operations,
+                in functions,
+                in candidates,
+                inout checks,
+                inout path
+            );
+            let verdict = if valid {
+                ForwardCheck::ForwardAccepted
+            } else {
+                ForwardCheck::ForwardRejected
+            };
+            while let Option::Some(visited) = path.pop() {
+                if !checks.try_set(visited, verdict) {
+                    return Option::None;
+                }
+            }
+        }
+        if checks.try_get(index) != Option::Some(ForwardCheck::ForwardAccepted) {
+            return Option::None;
+        }
+        append(
+            inout result.declarations,
+            in src,
+            w32(in p.tokens.start, declaration.first),
+            declaration.end
+        );
+        result.forwarders.push(declaration);
+    }
+    Option::Some(result)
+}
+
+pub fn discover_projection(inout p: Parser, in src: Slice[u8]) -> Option[ScalarProjection] {
     let pos = p.pos;
     let end = p.last_end;
-    if let Option::Some((forwarder, target)) = forwarding_function(inout p, in src) {
-        let mut unique = true;
-        for known in p.declared {
-            if known == forwarder.function {
-                unique = false;
-                break;
-            }
-        }
-        if unique
-            && admitted_forward_target(forwarder.effect, target, in operations, in forwarders)
-        {
-            p.declared.push(forwarder.function);
-            forwarders.push(forwarder);
-            append(inout declarations, in src, w32(in p.tokens.start, pos), p.last_end);
-            return true;
-        }
-    }
+    let result = discover(inout p, in src);
     p.pos = pos;
     p.last_end = end;
-    false
+    result
+}
+
+pub fn consume_forwarder(inout p: Parser, inout projection: ScalarProjection) -> bool {
+    let forwarder = match projection.forwarders.try_get(projection.consumed) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if forwarder.first != p.pos {
+        return false;
+    }
+    for known in p.declared {
+        if known == forwarder.function {
+            return false;
+        }
+    }
+    p.declared.push(forwarder.function);
+    p.pos = forwarder.after;
+    p.last_end = forwarder.end;
+    projection.consumed = wrapping_add(projection.consumed, 1);
+    true
+}
+
+pub fn projection_consumed(in projection: ScalarProjection) -> bool {
+    projection.consumed == projection.forwarders.len()
 }
 
 pub fn projection(

@@ -8,11 +8,12 @@ use @vesper/front::util::{w32, shl};
 use @vesper/check-pact::refinement::{Contract, obligations, feasible_post, ALL};
 use @vesper/coma::contract::{VERIFIED, INVALID};
 use self::pact_law::Law;
-use self::boolean_contract::Logic;
 use @vesper/coma::receipt_stream::Receipts;
 use self::{check_boolean_lemma_with_receipts, MAX_BOOLEAN_PARAMETERS};
 use @vesper/check-lower-input::lowered_from_source;
 pub const SELF_SYMBOL: u32 = 4294967295;
+pub const SELF_TYPE: Str = "Self";
+pub const RECEIVER_MASK: u64 = 1;
 const RECEIVER: Str = "vesper_pact_receiver";
 pub const BODY: Str = "vesper_pact_body";
 pub copy struct Method {
@@ -20,6 +21,7 @@ pub copy struct Method {
     name: u32,
     arity: u64,
     passes: u64,
+    self_params: u64,
     c: Contract,
     body: Option[u64]
 }
@@ -134,7 +136,7 @@ pub fn read(
         return bad;
     }
     let mut seen = ChunkSeq::new[u32]();
-    let mut interpretations = ChunkSeq::new[Logic]();
+    let mut interpretations = ChunkSeq::new[self::pact_law::Interpretation]();
     loop {
         if take_word(inout p, in src, in "}") {
             break;
@@ -188,6 +190,7 @@ pub fn read(
         p.unit_result = false;
         p.mutable_params = 0;
         let mut passes = 0u64;
+        let mut self_params = 0u64;
         while take_word(inout p, in src, in ",") {
             let borrowed = take_word(inout p, in src, in "in");
             if p.params.len() >= wrapping_sub(MAX_BOOLEAN_PARAMETERS, 1)
@@ -200,14 +203,20 @@ pub fn read(
                 Option::Some(v) => v,
                 Option::None => return bad,
             };
-            if known(in p.params, param)
-                || !take_word(inout p, in src, in ":")
-                || !take_word(inout p, in src, in "bool")
-            {
+            if known(in p.params, param) || !take_word(inout p, in src, in ":") {
+                return bad;
+            }
+            let parameter = shl(1, wrapping_u32(p.params.len()));
+            if trait_item && take_word(inout p, in src, in SELF_TYPE) {
+                if !borrowed {
+                    return bad;
+                }
+                self_params = self_params | parameter;
+            } else if !take_word(inout p, in src, in "bool") {
                 return bad;
             }
             if borrowed {
-                passes = passes | shl(1, wrapping_u32(p.params.len()));
+                passes = passes | parameter;
             }
             p.params.push(param);
         }
@@ -229,6 +238,7 @@ pub fn read(
         let mut pre_end = signature_end;
         let mut post_end = signature_end;
         p.pact_receiver = !trait_item;
+        p.law_self_params = self_params;
         loop {
             let at = w32(in p.tokens.start, p.pos);
             let post = take_word(inout p, in src, in "ensures");
@@ -252,6 +262,7 @@ pub fn read(
             }
         }
         p.pact_receiver = false;
+        p.law_self_params = 0;
         erase_span(inout erased, signature_end, p.last_end);
         if trait_item {
             if !take_word(inout p, in src, in ";") {
@@ -272,6 +283,7 @@ pub fn read(
                 name: n,
                 arity: arity,
                 passes: passes,
+                self_params: self_params,
                 c: c,
                 body: Option::None
             });
@@ -378,13 +390,14 @@ pub fn read(
                 Option::Some(v) => v,
                 Option::None => return unlocated(@vesper/coma::contract::UNKNOWN),
             };
-            interpretations.push(Logic { symbol: n, arity: arity, table: table });
+            interpretations.push(self::pact_law::Interpretation { method: base, table: table });
         }
         book.concrete.push(Method {
             owner: owner,
             name: n,
             arity: arity,
             passes: passes,
+            self_params: base.self_params,
             c: c,
             body: Option::Some(book.bodies.len())
         });

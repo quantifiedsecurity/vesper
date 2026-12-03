@@ -29,6 +29,14 @@ copy struct Span {
     to: u64,
     body: u64,
 }
+copy struct ProofCandidate {
+    span: Span,
+    name: u64,
+}
+copy struct ProofReference {
+    caller: u64,
+    next: u64,
+}
 pub enum Module {
     Ordinary,
     InvalidGhostModule,
@@ -67,6 +75,64 @@ fn uses_ownership(
         pos = next(in t, pos);
     }
     false
+}
+
+fn ownership_helpers(
+    in t: Tokens,
+    in types: ChunkSeq[u32],
+    in candidates: ChunkSeq[ProofCandidate]
+) -> ChunkSeq[bool] {
+    let symbols = wrapping_add(t.sym_start.len(), 1);
+    let mut declared = ChunkSeq::new[bool]();
+    declared.resize(symbols, false);
+    for candidate in candidates {
+        let stored = declared.try_set(widen_u64(token_sym(in t, candidate.name)), true);
+    }
+    let mut references = ChunkSeq::new[ProofReference]();
+    let mut heads = ChunkSeq::new[u64]();
+    heads.resize(symbols, 0);
+    let mut erased = ChunkSeq::new[bool]();
+    erased.resize(symbols, false);
+    let mut pending = ChunkSeq::new[u64]();
+    for candidate in candidates {
+        let caller = widen_u64(token_sym(in t, candidate.name));
+        let mut pos = next(in t, candidate.name);
+        while pos < candidate.span.to {
+            let kind = t.kind.try_get(pos).unwrap_or(k_eof());
+            let sym = token_sym(in t, pos);
+            let key = widen_u64(sym);
+            if kind == k_upper() && has(in types, sym) && !erased.try_get(caller).unwrap_or(false) {
+                let stored = erased.try_set(caller, true);
+                pending.push(caller);
+            } else if kind == k_lower() && declared.try_get(key).unwrap_or(false) {
+                references.push(ProofReference {
+                    caller: caller,
+                    next: heads.try_get(key).unwrap_or(0)
+                });
+                let stored = heads.try_set(key, references.len());
+            }
+            pos = next(in t, pos);
+        }
+    }
+    // Walk callers of every identified helper, regardless of declaration order.
+    // A zero list head denotes no reference, so edge indices are one based.
+    let mut index = 0u64;
+    while index < pending.len() {
+        let callee = pending.try_get(index).unwrap_or(0);
+        let mut head = heads.try_get(callee).unwrap_or(0);
+        while head != 0 {
+            let reference = references
+                .try_get(wrapping_sub(head, 1))
+                .unwrap_or(ProofReference { caller: 0, next: 0 });
+            if !erased.try_get(reference.caller).unwrap_or(false) {
+                let stored = erased.try_set(reference.caller, true);
+                pending.push(reference.caller);
+            }
+            head = reference.next;
+        }
+        index = wrapping_add(index, 1);
+    }
+    erased
 }
 
 pub fn marker(in t: Tokens, in src: Slice[u8], i: u64) -> bool {
@@ -303,6 +369,7 @@ pub fn split(in src: Slice[u8], in requested: Str, all: bool) -> Module {
         return Module::Ordinary;
     }
     let mut selected = all;
+    let mut candidates = ChunkSeq::new[ProofCandidate]();
     pos = 0;
     while pos < t.kind.len() {
         let attr = next(in t, pos);
@@ -330,17 +397,8 @@ pub fn split(in src: Slice[u8], in requested: Str, all: bool) -> Module {
             if end == NO_TOKEN {
                 return Module::InvalidGhostModule;
             }
-            if uses_ownership(in t, in types, in proofs, start, end) {
-                let sym = token_sym(in t, n);
-                if has(in proofs, sym) {
-                    return Module::InvalidGhostModule;
-                }
-                proofs.push(sym);
-                if token_spells(in t, n, in src, in requested) {
-                    selected = true;
-                }
-                spans.push(Span { from: pos, to: end, body: item });
-            }
+            candidates
+                .push(ProofCandidate { span: Span { from: pos, to: end, body: item }, name: n });
             pos = next(in t, end);
         } else if t.kind.try_get(pos) == Option::Some(k_l_brace()) {
             let end = close(in t, pos);
@@ -350,6 +408,20 @@ pub fn split(in src: Slice[u8], in requested: Str, all: bool) -> Module {
             pos = next(in t, end);
         } else {
             pos = next(in t, pos);
+        }
+    }
+    let erased = ownership_helpers(in t, in types, in candidates);
+    for candidate in candidates {
+        let sym = token_sym(in t, candidate.name);
+        if erased.try_get(widen_u64(sym)).unwrap_or(false) {
+            if has(in proofs, sym) || proofs.len() == MAX_FUNCTIONS {
+                return Module::InvalidGhostModule;
+            }
+            proofs.push(sym);
+            if token_spells(in t, candidate.name, in src, in requested) {
+                selected = true;
+            }
+            spans.push(candidate.span);
         }
     }
     // A closed linear ghost block has no runtime captures. The standalone

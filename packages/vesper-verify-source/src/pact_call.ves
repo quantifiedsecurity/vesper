@@ -4,7 +4,7 @@ use self::boolean_contract::{
     Parser, Report, take_word, spells, kind, advance, expression, erase_span,
     IMPLICATION_PRECEDENCE, unlocated
 };
-use self::pact_contract::{Items, Method, SELF_SYMBOL, known, symbol, find_method};
+use self::pact_contract::{Items, Method, RECEIVER_MASK, SELF_SYMBOL, known, symbol, find_method};
 use @vesper/front::kinds::{k_lower, k_upper, k_eof, k_l_brace};
 use @vesper/front::util::{w32, shl};
 use @vesper/front::lex::token_sym;
@@ -63,7 +63,7 @@ copy enum Argument {
     CallerParameter(u64),
     CallerLiteral(bool)
 }
-fn input(inout p: Parser, in src: Slice[u8]) -> Option[Argument] {
+fn input(inout p: Parser, in src: Slice[u8], receiver: u32) -> Option[Argument] {
     if take_word(inout p, in src, in "true") {
         return Option::Some(Argument::CallerLiteral(true));
     }
@@ -74,6 +74,9 @@ fn input(inout p: Parser, in src: Slice[u8]) -> Option[Argument] {
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
+    if n == receiver {
+        return Option::Some(Argument::CallerParameter(0));
+    }
     for i in 0..p.params.len() {
         if p.params.try_get(i) == Option::Some(n) {
             return Option::Some(Argument::CallerParameter(i));
@@ -177,11 +180,13 @@ pub fn read(
     p.params.truncate(0);
     p.unit_result = false;
     p.mutable_params = 0;
+    let mut self_params = 0u64;
     if ty != Option::None {
         if symbol(inout p, k_upper()) != ty {
             return bad;
         }
         p.params.push(SELF_SYMBOL);
+        self_params = RECEIVER_MASK;
     } else {
         if !take_word(inout p, in src, in "bool") {
             return bad;
@@ -199,12 +204,14 @@ pub fn read(
             Option::Some(v) => v,
             Option::None => return bad,
         };
-        if n == recv
-            || known(in p.params, n)
-            || !take_word(inout p, in src, in ":")
-            || !take_word(inout p, in src, in "bool")
-        {
+        if n == recv || known(in p.params, n) || !take_word(inout p, in src, in ":") {
             return bad;
+        }
+        if !take_word(inout p, in src, in "bool") {
+            if ty == Option::None || symbol(inout p, k_upper()) != ty {
+                return bad;
+            }
+            self_params = self_params | shl(1, wrapping_u32(p.params.len()));
         }
         p.params.push(n);
     }
@@ -220,6 +227,7 @@ pub fn read(
     p.domain = wrapping_sub(shl(1, wrapping_u32(p.rows)), 1);
     let mut pre = p.domain;
     let mut posts = ChunkSeq::new[self::boolean_contract::Postcondition]();
+    p.law_self_params = self_params;
     loop {
         let at = w32(in p.tokens.start, p.pos);
         let post = take_word(inout p, in src, in "ensures");
@@ -238,6 +246,7 @@ pub fn read(
             pre = pre & bits;
         }
     }
+    p.law_self_params = 0;
     if posts.len() == 0 {
         return bad;
     }
@@ -301,8 +310,20 @@ pub fn read(
         if mode && (m.passes & shl(1, wrapping_u32(i))) == 0 {
             return bad;
         }
-        match input(inout p, in src) {
-            Option::Some(v) => args.push(v),
+        match input(inout p, in src, recv) {
+            Option::Some(v) => {
+                if ty != Option::None {
+                    let nominal = match v {
+                        Argument::CallerParameter(i) =>
+                            (self_params & shl(1, wrapping_u32(i))) != 0,
+                        Argument::CallerLiteral(_) => false,
+                    };
+                    if nominal != ((m.self_params & shl(1, wrapping_u32(i))) != 0) {
+                        return bad;
+                    }
+                }
+                args.push(v);
+            },
             Option::None => return bad,
         }
     }

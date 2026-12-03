@@ -1,9 +1,10 @@
 // Re-evaluate a trait law against each concrete implementation or model.
 // Its callable methods must be total on every Boolean input.
 use self::boolean_contract::{
-    Parser, Logic, Report, advance, expression, IMPLICATION_PRECEDENCE, kind, take_word, unlocated
+    Parser, Report, advance, expression, IMPLICATION_PRECEDENCE, kind, take_word, unlocated,
+    apply_arguments, bound_boolean
 };
-use self::pact_contract::{Method, SELF_SYMBOL, known, symbol};
+use self::pact_contract::{Method, RECEIVER_MASK, SELF_SYMBOL, SELF_TYPE, known, symbol};
 use self::{
     MAX_BOOLEAN_PARAMETERS, check_lowered_table_with_receipts, check_boolean_lemma_with_receipts
 };
@@ -16,10 +17,15 @@ pub struct Law {
     pub owner: u32,
     pub name: u32,
     params: ChunkSeq[u32],
+    self_params: u64,
     start: u64,
     end: u64,
     pos: u64,
     after: u64
+}
+pub copy struct Interpretation {
+    method: Method,
+    table: u64
 }
 pub fn has(in laws: ChunkSeq[Law], owner: u32) -> bool {
     for law in laws {
@@ -29,14 +35,19 @@ pub fn has(in laws: ChunkSeq[Law], owner: u32) -> bool {
     }
     false
 }
-fn context(inout p: Parser, in params: ChunkSeq[u32], in methods: ChunkSeq[Logic]) {
+fn context(inout p: Parser, in law: Law, in methods: ChunkSeq[Interpretation], typed: bool) {
     p.params.truncate(0);
-    p.params.extend(in params.as_slice());
-    p.rows = shl(1, wrapping_u32(params.len()));
+    p.params.extend(in law.params.as_slice());
+    p.rows = shl(1, wrapping_u32(law.params.len()));
     p.domain = wrapping_sub(shl(1, wrapping_u32(p.rows)), 1);
     p.mutable_params = 0;
     p.unit_result = false;
     p.pact_receiver = true;
+    p.law_self_params = if typed || law.self_params != 0 {
+        law.self_params | RECEIVER_MASK
+    } else {
+        0
+    };
     p.law_methods.truncate(0);
     p.law_methods.extend(in methods.as_slice());
 }
@@ -65,6 +76,7 @@ pub fn read(inout p: Parser, in src: Slice[u8], owner: u32) -> Option[Law] {
     }
     let mut params = ChunkSeq::new[u32]();
     params.push(SELF_SYMBOL);
+    let mut self_params = 0u64;
     while take_word(inout p, in src, in ",") {
         let borrowed = take_word(inout p, in src, in "in");
         let n = match symbol(inout p, k_lower()) {
@@ -74,8 +86,12 @@ pub fn read(inout p: Parser, in src: Slice[u8], owner: u32) -> Option[Law] {
         if params.len() >= MAX_BOOLEAN_PARAMETERS
             || known(in params, n)
             || !take_word(inout p, in src, in ":")
-            || !take_word(inout p, in src, in "bool")
         {
+            return Option::None;
+        }
+        if take_word(inout p, in src, in SELF_TYPE) {
+            self_params = self_params | shl(1, wrapping_u32(params.len()));
+        } else if !take_word(inout p, in src, in "bool") {
             return Option::None;
         }
         params.push(n);
@@ -102,20 +118,116 @@ pub fn read(inout p: Parser, in src: Slice[u8], owner: u32) -> Option[Law] {
         owner: owner,
         name: name,
         params: params,
+        self_params: self_params,
         start: start,
         end: p.last_end,
         pos: pos,
         after: after
     })
 }
-pub fn signatures(in methods: ChunkSeq[Method], owner: u32) -> ChunkSeq[Logic] {
-    let mut available = ChunkSeq::new[Logic]();
+pub fn signatures(in methods: ChunkSeq[Method], owner: u32) -> ChunkSeq[Interpretation] {
+    let mut available = ChunkSeq::new[Interpretation]();
     for m in methods {
         if m.owner == owner {
-            available.push(Logic { symbol: m.name, arity: m.arity, table: 0 });
+            available.push(Interpretation { method: m, table: 0 });
         }
     }
     available
+}
+fn parameter(in p: Parser, name: u32) -> Option[u64] {
+    if bound_boolean(in p, name) != Option::None {
+        return Option::None;
+    }
+    for i in 0..p.params.len() {
+        if p.params.try_get(i) == Option::Some(name) {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+fn parameter_rows(in p: Parser, index: u64) -> u64 {
+    let mut bits = 0u64;
+    for row in 0..wrapping_mul(p.rows, 2) {
+        if (row & shl(1, wrapping_u32(index))) != 0 {
+            bits = bits | shl(1, wrapping_u32(row));
+        }
+    }
+    bits
+}
+fn self_argument(inout p: Parser, in src: Slice[u8]) -> Option[u64] {
+    let name = if take_word(inout p, in src, in "self") {
+        SELF_SYMBOL
+    } else {
+        match symbol(inout p, k_lower()) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        }
+    };
+    match parameter(in p, name) {
+        Option::Some(index) => {
+            if (p.law_self_params & shl(1, wrapping_u32(index))) == 0 {
+                return Option::None;
+            }
+            Option::Some(parameter_rows(in p, index))
+        },
+        Option::None => Option::None,
+    }
+}
+pub fn call(
+    inout p: Parser,
+    in src: Slice[u8],
+    post: bool,
+    depth: u64,
+    receiver: u32
+) -> Option[u64] {
+    let name = match symbol(inout p, k_lower()) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let index = match parameter(in p, receiver) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if (p.law_self_params != 0 && (p.law_self_params & shl(1, wrapping_u32(index))) == 0)
+        || !take_word(inout p, in src, in "(")
+    {
+        return Option::None;
+    }
+    let mut selected: Option[Interpretation] = Option::None;
+    for entry in p.law_methods {
+        if entry.method.name == name {
+            selected = Option::Some(entry);
+            break;
+        }
+    }
+    let op = match selected {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let mut args = ChunkSeq::new[u64]();
+    args.push(parameter_rows(in p, index));
+    for i in 1..op.method.arity {
+        if i != 1 && !take_word(inout p, in src, in ",") {
+            return Option::None;
+        }
+        let bit = shl(1, wrapping_u32(i));
+        if take_word(inout p, in src, in "in") && (op.method.passes & bit) == 0 {
+            return Option::None;
+        }
+        let value = if (op.method.self_params & bit) != 0 {
+            self_argument(inout p, in src)
+        } else {
+            expression(inout p, in src, post, IMPLICATION_PRECEDENCE, depth)
+        };
+        match value {
+            Option::Some(v) => args.push(v),
+            Option::None => return Option::None,
+        }
+    }
+    if !take_word(inout p, in src, in ")") {
+        return Option::None;
+    }
+    Option::Some(apply_arguments(in p, in args, op.table))
 }
 pub fn interpret(
     in l: L,
@@ -167,16 +279,20 @@ pub fn check(
     in src: Slice[u8],
     in laws: ChunkSeq[Law],
     owner: u32,
-    in methods: ChunkSeq[Logic],
+    in methods: ChunkSeq[Interpretation],
     prove: bool,
     budget: u64,
     inout receipts: Receipts
 ) -> Report {
     let end = p.last_end;
     let pos = p.pos;
+    let mut typed = false;
+    for entry in methods {
+        typed = typed || entry.method.self_params != 0;
+    }
     for law in laws {
         if law.owner == owner {
-            context(inout p, in law.params, in methods);
+            context(inout p, in law, in methods, typed);
             p.pos = law.pos;
             let invalid = Report { status: INVALID, start: law.start, end: law.end };
             let goal = match expression(inout p, in src, false, IMPLICATION_PRECEDENCE, 0) {
@@ -204,6 +320,7 @@ pub fn check(
     p.last_end = end;
     p.pos = pos;
     p.pact_receiver = false;
+    p.law_self_params = 0;
     p.law_methods.truncate(0);
     unlocated(VERIFIED)
 }

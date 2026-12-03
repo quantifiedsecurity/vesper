@@ -1,0 +1,99 @@
+"""Verify a real std/core errdefer expansion and its cleanup mutations."""
+
+load("./bounded-stdio.axl", "bounded_run", "utf8")
+load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
+load("./lib/stage2_seed.axl", "SEED", "fetch_seed_if_pointer")
+load("./lib/strict-json.axl", "decode_object")
+load("./lib/verify-comments.axl", "lift_header")
+
+_PACKAGE = "tests/fixtures/native_verifier_sugar"
+_CALLER = _PACKAGE + "/staged.ves"
+_AUTHOR = "packages/vesper-std/core/src/errdefer.ves"
+_IMPORT = "use @vesper-std/core::errdefer::errdefer;\n"
+_CLEANUP = "trace = cell;\n        Cancel::check();"
+_CANCEL_CLAUSE = "try_ensures Cancel => cell == payload && trace == payload"
+_CLI_TARGET = "//:cli_wasm"
+_CLI_ARTIFACT = "bazel-bin/vesper-cli.wasm"
+_VERIFY_SCHEMA = "vesper.native-verification/1"
+_VERIFIED = "verified"
+_REFUTED = "refuted"
+_POSTCONDITION = "E0701"
+_CASE_TIMEOUT_SECONDS = 30
+_CASE_OUTPUT_LIMIT = 64 * 1024
+
+def _run(ctx, binary, directory, component, argv, name):
+    result = bounded_run(
+        ctx, directory, directory, binary,
+        ["run", "--allow-precompiled", "--dir", directory + "::.", "--argv0", "vesper", component] + argv,
+        timeout = _CASE_TIMEOUT_SECONDS, stdout_limit = _CASE_OUTPUT_LIMIT, stderr_limit = _CASE_OUTPUT_LIMIT,
+        label = name,
+    )
+    if result.code not in [0, 1]:
+        fail(name + " failed: " + utf8(result.stderr))
+    return utf8(result.stdout)
+
+def _proof_outcome(ctx, binary, directory, expander, cli, name, caller, expected):
+    source_name = name + "-caller.ves"
+    ctx.std.fs.write(directory + "/" + source_name, caller)
+    expanded = _run(ctx, binary, directory, expander, [source_name, "errdefer-author.ves"], name + " expansion")
+    # The caller's `use` has served its purpose once the production sugar's
+    # hygienic expansion is materialized. Expose the copied proof comments.
+    header, opener, body = expanded.partition("\n{")
+    if not header.startswith(_IMPORT) or not opener or "errdefer(reason)" in body or "handle Fail[u64]" not in body:
+        fail("The compiler sugar expander did not produce an errdefer body for " + name)
+    source = lift_header(header.removeprefix(_IMPORT)) + opener + body
+    proof_name = name + "-expanded.ves"
+    ctx.std.fs.write(directory + "/" + proof_name, source)
+    report = decode_object(_run(ctx, binary, directory, cli, ["verify", proof_name, "--json"], name))
+    if report.get("schema") != _VERIFY_SCHEMA or report.get("status") != expected:
+        fail("Unexpected verification outcome for " + name + ": " + json.encode(report))
+    if expected == _REFUTED:
+        start = report.get("start", 0)
+        end = report.get("end", 0)
+        if report.get("code") != _POSTCONDITION or bytes(source)[start:end] != bytes(_CANCEL_CLAUSE):
+            fail("Unexpected cancellation diagnostic for " + name + ": " + json.encode(report))
+    ctx.std.io.stdout.write(name + ": " + expected + "\n")
+
+def _verify_errdefer(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    cwd = ctx.std.env.current_dir()
+    argv = ctx.args.tool_args
+    if len(argv) > 2:
+        ctx.std.process.exit(2, "usage: aspect ci verify-errdefer -- [VESPER_CLI_WASM [STAGE2_COMPILER_WASM]]")
+    if len(argv) < 2:
+        fetch_seed_if_pointer(ctx, root)
+    compiler = root_path(cwd, argv[1]) if len(argv) == 2 else root_path(root, SEED)
+    if argv:
+        artifact = root_path(cwd, argv[0])
+    else:
+        bazel = ctx.std.process.which("bazel") or ctx.std.process.which("bazelisk")
+        if not bazel:
+            ctx.std.process.exit(1, "Could not find Bazel to build " + _CLI_TARGET)
+        check(ctx, bazel, ["build", "--jobs=1", _CLI_TARGET], root)
+        artifact = root_path(root, _CLI_ARTIFACT)
+    aspect = ctx.std.env.current_exe()
+    binary = capture(ctx, aspect, ["bootstrap", "stage2", "--", "which"], root).strip()
+    directory = scratch_dir(ctx, "vesper-errdefer-verification-")
+    expander = directory + "/expand.wasm"
+    check(ctx, aspect, ["bootstrap", "stage2", "--", "run", compiler, _PACKAGE, expander], root)
+    cli = directory + "/vesper.cwasm"
+    check(ctx, binary, ["compile", artifact, "-o", cli], directory)
+    ctx.std.fs.write(directory + "/errdefer-author.ves", ctx.std.fs.read_to_string(root + "/" + _AUTHOR))
+    caller = ctx.std.fs.read_to_string(root + "/" + _CALLER).replace("\r\n", "\n")
+    if len(caller.split(_CLEANUP)) != 2:
+        fail("Could not find the cleanup mutation site in " + _CALLER)
+    for name, source, expected in [
+        ("errdefer", caller, _VERIFIED),
+        ("errdefer_lost_write", caller.replace(_CLEANUP, "trace = 0;\n        Cancel::check();"), _REFUTED),
+        ("errdefer_late_write", caller.replace(_CLEANUP, "Cancel::check();\n        trace = cell;"), _REFUTED),
+    ]:
+        _proof_outcome(ctx, binary, directory, expander, cli, name, source, expected)
+    return 0
+
+verify_errdefer = task(
+    kind = "verify-errdefer",
+    group = ["ci"],
+    summary = "Verify standard errdefer expansion and refute cleanup mutations",
+    implementation = _verify_errdefer,
+    args = {"tool_args": args.trailing_var_args(description = "Optional Vesper CLI and Stage 2 compiler Wasm paths.")},
+)

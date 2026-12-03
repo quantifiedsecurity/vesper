@@ -72,7 +72,8 @@ pub struct Parser {
     mutable_params: u64,
     option_result: bool,
     pact_receiver: bool,
-    law_methods: ChunkSeq[Logic],
+    law_methods: ChunkSeq[self::pact_law::Interpretation],
+    law_self_params: u64,
     unit_result: bool,
     sequence_params: ChunkSeq[bool],
     chunk_sequence_params: u64,
@@ -232,38 +233,7 @@ pub fn expression(
         let old = spells(in p, in src, in PRE_STATE);
         advance(inout p);
         if take(inout p, @vesper/front::kinds::k_dot()) {
-            let method = match self::pact_contract::symbol(inout p, k_lower()) {
-                Option::Some(v) => v,
-                Option::None => return Option::None,
-            };
-            let mut index = p.params.len();
-            for i in 0..p.params.len() {
-                if p.params.try_get(i) == Option::Some(sym) {
-                    index = i;
-                    break;
-                }
-            }
-            if index >= p.params.len() || !take(inout p, k_l_paren()) {
-                return Option::None;
-            }
-            let mut bits = 0u64;
-            for row in 0..wrapping_mul(p.rows, 2) {
-                if (row & shl(1, index)) != 0 {
-                    bits = bits | shl(1, row);
-                }
-            }
-            let mut target: Option[Logic] = Option::None;
-            for d in p.law_methods {
-                if d.symbol == method {
-                    target = Option::Some(d);
-                    break;
-                }
-            }
-            let def = match target {
-                Option::Some(v) => v,
-                Option::None => return Option::None,
-            };
-            match apply_with_receiver(inout p, in src, post, next, def, Option::Some(bits)) {
+            match self::pact_law::call(inout p, in src, post, next, sym) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
             }
@@ -309,6 +279,9 @@ pub fn expression(
             let mut bits: u64 = 0;
             for i in 0..p.params.len() {
                 if p.params.try_get(i).unwrap_or(0) == sym {
+                    if (p.law_self_params & shl(1, i)) != 0 {
+                        break;
+                    }
                     found = true;
                     let index = if post && (p.mutable_params & shl(1, i)) != 0 {
                         self::state_contract::post_index(p.params.len(), p.mutable_params, i)
@@ -512,17 +485,7 @@ pub fn apply_table(
     depth: u64,
     def: Logic
 ) -> Option[u64] {
-    apply_with_receiver(inout p, in src, post, depth, def, Option::None)
-}
-fn apply_with_receiver(
-    inout p: Parser,
-    in src: Slice[u8],
-    post: bool,
-    depth: u64,
-    def: Logic,
-    receiver: Option[u64]
-) -> Option[u64] {
-    let args = match read_argument_tables(inout p, in src, post, depth, def.arity, receiver) {
+    let args = match read_argument_tables(inout p, in src, post, depth, def.arity, Option::None) {
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
@@ -1490,7 +1453,8 @@ fn check_executable_file(
         mutable_params: 0,
         option_result: false,
         pact_receiver: false,
-        law_methods: ChunkSeq::new[Logic](),
+        law_methods: ChunkSeq::new[self::pact_law::Interpretation](),
+        law_self_params: 0,
         unit_result: false,
         sequence_params: ChunkSeq::new[bool](),
         chunk_sequence_params: 0,
@@ -1706,9 +1670,16 @@ fn check_executable_file(
     }
     let mut shapes = ChunkSeq::new[self::record_layout::Shape]();
     let mut cancel_decl: Option[self::record_layout::CancelDecl] = Option::None;
-    let mut scalar_effects = ChunkSeq::new[u8]();
-    let mut scalar_operations = ChunkSeq::new[self::word_effects::ScalarOperation]();
-    let mut scalar_forwarders = ChunkSeq::new[self::word_effects::ScalarForwarder]();
+    let mut scalar_projection = if find(in src, in self::word_effects::LINEAR_EFFECT.as_bytes())
+        != Option::None
+    {
+        match self::word_effects::discover_projection(inout p, in src) {
+            Option::Some(value) => value,
+            Option::None => return unlocated(INVALID),
+        }
+    } else {
+        self::word_effects::empty_projection()
+    };
     let mut pact = self::pact_contract::items();
     let mut contracts = ChunkSeq::new[Contract]();
     let mut bodies = ChunkSeq::new[ExecutableBody]();
@@ -1907,16 +1878,7 @@ fn check_executable_file(
             }
             continue;
         }
-        if take_word(inout p, in src, in "linear") {
-            if !self::word_effects::linear_scalar_declaration(
-                inout p,
-                in src,
-                start,
-                inout scalar_effects,
-                inout scalar_operations
-            ) {
-                return unlocated(INVALID);
-            }
+        if self::word_effects::consume_linear_declaration(inout p, in src) {
             continue;
         }
         if take_word(inout p, in src, in "effect") {
@@ -1973,15 +1935,7 @@ fn check_executable_file(
             }
             continue;
         }
-        if scalar_operations.len() != 0
-            && self::word_effects::retain_forwarder(
-                inout p,
-                in src,
-                in scalar_operations,
-                inout scalar_forwarders,
-                inout scalar_effects
-            )
-        {
+        if self::word_effects::consume_forwarder(inout p, inout scalar_projection) {
             continue;
         }
         let width = self::word_contract::signature_width(in p, in src);
@@ -1998,7 +1952,7 @@ fn check_executable_file(
                 width,
                 budget,
                 false,
-                in scalar_effects.as_slice(),
+                in scalar_projection.declarations.as_slice(),
                 inout erased,
                 inout receipts,
                 inout capture,
@@ -2055,6 +2009,9 @@ fn check_executable_file(
         }
         bodies.push(ExecutableBody { start: contract.body_start, end: contract.body_end });
         contracts.push(sink contract);
+    }
+    if !self::word_effects::projection_consumed(in scalar_projection) {
+        return unlocated(INVALID);
     }
     if bodies.len() == 0 {
         if pact.owners.len() > 0 {

@@ -32,7 +32,7 @@ use @vesper/check-data::input::{Ctx, ctx_new};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, PoolRow, Program, program_new};
 use self::ast::{
     Ast, Ex, FnR, Gn, Pm, Pt, ast_empty, handler_parameters, handler_return_input, hd_body_ty,
-    hd_out_ty, CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS
+    hd_out_ty, call_arg_mode_word, CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS
 };
 use self::ops::{
     SEQ_FINISH_LABEL, OwnedStream, SeqRes, TiledRes, VecRes, has_stream_dispatch, is_seq_type,
@@ -145,10 +145,17 @@ copy struct ScalarHandlerState {
     return_body: u64,
 }
 
+copy enum ScalarPayload {
+    NoScalarPayload,
+    IgnoreScalarPayload,
+    BindScalarPayload(u32)
+}
+
 copy struct ScalarHandler {
     effect: u32,
     operation: u32,
     ty: u32,
+    payload: ScalarPayload,
     value: u64,
     state: Option[ScalarHandlerState],
 }
@@ -163,6 +170,7 @@ copy struct ActiveResume {
     effect: u32,
     operation: u32,
     ty: u32,
+    payload: ScalarPayload,
     value: u64,
     update: Option[ActiveState],
 }
@@ -2066,9 +2074,7 @@ fn call(inout l: L, ex: Ex) -> u32 {
     if let Option::Some(resume) = l.scalar_resume {
         if callee.kind == X_NAME
             && !local_alias
-            && ex.n == 0
-            && ex.m == 0
-            && scalar_operation(in l, n32(callee.a), resume)
+            && scalar_operation_call(in l, ex, n32(callee.a), resume)
         {
             return lower_resumption(inout l, ex, resume);
         }
@@ -3679,6 +3685,40 @@ fn scalar_operation(in l: L, name: u32, resume: ActiveResume) -> bool {
     target == resume.operation
 }
 
+fn scalar_operation_call(in l: L, call: Ex, name: u32, resume: ActiveResume) -> bool {
+    if call.m != 0 {
+        return false;
+    }
+    match resume.payload {
+        ScalarPayload::NoScalarPayload => call.n == 0 && scalar_operation(in l, name, resume),
+        _ => {
+            if call.n != 1 || name != resume.operation || is_fn(in l, name) {
+                return false;
+            }
+            let mode = l.ast.x(call.b);
+            mode == call_arg_mode_word(TyPass::In, false)
+                || mode == call_arg_mode_word(TyPass::In, true)
+        },
+    }
+}
+
+fn scalar_payload(in l: L, pattern: Pt, param: Pm) -> Option[ScalarPayload] {
+    if param.pass != TyPass::In
+        || param.proj_count != 0
+        || !is_named(in l, param.ty, l.ctx.world.k.u64_)
+        || l.ctx.types.arity(param.ty) != 0
+    {
+        return Option::None;
+    }
+    if pattern.kind == Pat::Bind {
+        Option::Some(ScalarPayload::BindScalarPayload(n32(pattern.a)))
+    } else if pattern.kind == Pat::Wild {
+        Option::Some(ScalarPayload::IgnoreScalarPayload)
+    } else {
+        Option::None
+    }
+}
+
 // The sole operation must tail-call its linear continuation. Its optional
 // state is an isolated scalar slot in the verification control-flow graph.
 fn scalar_resume(in l: L, ex: Ex) -> Option[ScalarHandler] {
@@ -3697,28 +3737,41 @@ fn scalar_resume(in l: L, ex: Ex) -> Option[ScalarHandler] {
         return Option::None;
     }
     let op = l.ast.eop(effect.op_start);
-    if op.param_count != 0 || !is_named(in l, op.result, l.ctx.world.k.u64_) {
+    if op.param_count > 1 || !is_named(in l, op.result, l.ctx.world.k.u64_) {
         return Option::None;
     }
     let ret = l.ast.clause(h.return_clause);
     let clause = l.ast.clause(inc(h.return_clause));
-    let arity = if h.has_state { SCALAR_STATE_PAIR } else { 1 };
-    if ret.pattern_count != 1 || clause.pattern_count != arity || clause.name != op.name {
+    let resume_arity = if h.has_state { SCALAR_STATE_PAIR } else { 1 };
+    let clause_arity = add(op.param_count, resume_arity);
+    if ret.pattern_count != 1 || clause.pattern_count != clause_arity || clause.name != op.name {
         return Option::None;
     }
     let binder = l.ast.pt(l.ast.x(ret.pattern_start));
     let returned = l.ast.ex(ret.body);
-    let continuation = l.ast.pt(l.ast.x(add(clause.pattern_start, wrapping_sub(arity, 1))));
+    let continuation = l.ast.pt(l.ast.x(add(clause.pattern_start, wrapping_sub(clause_arity, 1))));
     let resume = l.ast.ex(clause.body);
     if continuation.kind != Pat::Bind
         || resume.kind != X_CALL
-        || resume.n != arity
+        || resume.n != resume_arity
         || resume.m != 0
     {
         return Option::None;
     }
     let callee = l.ast.ex(resume.a);
     if callee.kind != X_NAME || callee.a != continuation.a {
+        return Option::None;
+    }
+    let payload = if op.param_count == 0 {
+        ScalarPayload::NoScalarPayload
+    } else {
+        scalar_payload(in l, l.ast.pt(l.ast.x(clause.pattern_start)), l.ast.param(op.param_start))?
+    };
+    let payload_name = match payload {
+        ScalarPayload::BindScalarPayload(name) => name,
+        _ => NONE32,
+    };
+    if payload_name == n32(continuation.a) {
         return Option::None;
     }
     let mut qualified = ChunkSeq::new[u8]();
@@ -3729,7 +3782,7 @@ fn scalar_resume(in l: L, ex: Ex) -> Option[ScalarHandler] {
         if binder.kind != Pat::Bind
             || returned.kind != X_NAME
             || binder.a != returned.a
-            || !scalar_clause_term(in l, value, NONE32, NONE32, 0)
+            || !scalar_clause_term(in l, value, payload_name, NONE32, 0)
         {
             return Option::None;
         }
@@ -3737,12 +3790,13 @@ fn scalar_resume(in l: L, ex: Ex) -> Option[ScalarHandler] {
             effect: effect.name,
             operation: operation,
             ty: op.result,
+            payload: payload,
             value: value,
             state: Option::None
         });
     }
 
-    let previous = l.ast.pt(l.ast.x(clause.pattern_start));
+    let previous = l.ast.pt(l.ast.x(add(clause.pattern_start, op.param_count)));
     let initializer = l.ast.ex(h.state_expr);
     let body = l.ast.ex(h.body);
     let body_type = if hd_body_ty(h) == NONE32 {
@@ -3756,6 +3810,8 @@ fn scalar_resume(in l: L, ex: Ex) -> Option[ScalarHandler] {
         hd_out_ty(h)
     };
     if previous.kind != Pat::Bind
+        || n32(previous.a) == payload_name
+        || previous.a == continuation.a
         || binder.kind != Pat::Tuple
         || binder.n != SCALAR_STATE_PAIR
         || !is_named(in l, span_type(in l, initializer.s0, initializer.s1), l.ctx.world.k.u64_)
@@ -3777,8 +3833,8 @@ fn scalar_resume(in l: L, ex: Ex) -> Option[ScalarHandler] {
     }
     let next = l.ast.x(add(add(resume.b, CALL_ARG_WORDS), CALL_ARG_VALUE_OFFSET));
     let previous = n32(previous.a);
-    if !scalar_clause_term(in l, value, previous, NONE32, 0)
-        || !scalar_clause_term(in l, next, previous, NONE32, 0)
+    if !scalar_clause_term(in l, value, previous, payload_name, 0)
+        || !scalar_clause_term(in l, next, previous, payload_name, 0)
     {
         return Option::None;
     }
@@ -3786,6 +3842,7 @@ fn scalar_resume(in l: L, ex: Ex) -> Option[ScalarHandler] {
         effect: effect.name,
         operation: operation,
         ty: op.result,
+        payload: payload,
         value: value,
         state: Option::Some(ScalarHandlerState {
             initial_expr: h.state_expr,
@@ -3816,23 +3873,41 @@ fn bind_handler_scalar(inout l: L, at: Ex, slot: u32, value: u32, ty: u32) {
 }
 
 fn lower_resumption(inout l: L, at: Ex, resume: ActiveResume) -> u32 {
-    match resume.update {
+    // A payload may perform the very same operation. Evaluate it once in
+    // the caller's scope before introducing the clause's parameter aliases.
+    let supplied = match resume.payload {
+        ScalarPayload::NoScalarPayload => NONE32,
+        _ => {
+            let arg = l.ast.x(add(at.b, CALL_ARG_VALUE_OFFSET));
+            argument(inout l, arg, TyPass::In, 0, 0).value
+        },
+    };
+    let mark = l.alias_trail.len();
+    if let ScalarPayload::BindScalarPayload(name) = resume.payload {
+        let id = fresh(inout l);
+        let payload = slot_name(inout l, "$slot", id, name, "");
+        bind_handler_scalar(inout l, at, payload, supplied, resume.ty);
+        set_alias(inout l, name, payload);
+    }
+    let (value, update) = match resume.update {
         Option::Some(state) => {
-            // Both arguments observe the state of this operation before resuming.
-            let mark = l.alias_trail.len();
+            // Both resume arguments observe the payload and the same prior state.
             set_alias(inout l, state.previous, state.slot);
             let value = lower_clause_term(inout l, resume.value, resume.ty);
             let updated = lower_clause_term(inout l, state.next, resume.ty);
-            restore(inout l, mark);
-            let start = l.operands.len();
-            put(inout l, w(state.slot), Tag::Name);
-            put(inout l, w(l.assign_sym), Tag::Name);
-            put(inout l, w(updated), Tag::Value);
-            let write = emit_at(inout l, Op::Write, start, at.s0, at.s1, l.ctx.types.unit);
-            value
+            (value, Option::Some((state.slot, updated)))
         },
-        Option::None => lower_clause_term(inout l, resume.value, resume.ty),
+        Option::None => (lower_clause_term(inout l, resume.value, resume.ty), Option::None),
+    };
+    restore(inout l, mark);
+    if let Option::Some((slot, updated)) = update {
+        let start = l.operands.len();
+        put(inout l, w(slot), Tag::Name);
+        put(inout l, w(l.assign_sym), Tag::Name);
+        put(inout l, w(updated), Tag::Value);
+        let write = emit_at(inout l, Op::Write, start, at.s0, at.s1, l.ctx.types.unit);
     }
+    value
 }
 
 fn lower_clause_term(inout l: L, id: u64, ty: u32) -> u32 {
@@ -3858,6 +3933,7 @@ fn lower_scalar_handler(inout l: L, at: Ex, plan: ScalarHandler) -> u32 {
         effect: plan.effect,
         operation: plan.operation,
         ty: plan.ty,
+        payload: plan.payload,
         value: plan.value,
         update: update
     });

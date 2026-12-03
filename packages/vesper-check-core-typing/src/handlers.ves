@@ -4,9 +4,9 @@
 // point with the function results.
 
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
-use @vesper/check-data::types::{EffNode, debug_type, substitute, vars_new, TyKind, TyMode};
+use @vesper/check-data::types::{EffNode, debug_type, substitute, vars_new, TyKind, TyMode, TyPass};
 use self::exprs::{
-    Bind, Ck, Ex, HandlerObs, Inst, bind_mode, cap_label, clause_at, constrain_literals,
+    Bind, Ck, EffDecl, Ex, HandlerObs, Inst, bind_mode, cap_label, clause_at, constrain_literals,
     effect_decl, expect_type, expr, expr_expected, handler_label, handler_observing, holds_wide,
     inc32w, is_named, join, note, observe_handled, put, put_u64, region_block, same_inst_args
 };
@@ -252,10 +252,10 @@ fn row_inst(inout ck: Ck, eff: EffNode) -> Inst {
 
 // The continuation's row (`resume_effects`): the effects the body (less
 // the handler's own capability) and the return clause observed, in order,
-// joined with the inferred ones. NONE32 when it is unknown: before
-// inference, after a nested handler whose effects were, or when an
-// observed effect is not among the inferred ones.
-fn resume_row(inout ck: Ck, inferred: u32) -> u32 {
+// joined with the inferred ones. Ordinary checking waits on the inferred
+// row. Scalar verification can seed it with newly observed body effects
+// so a tail resume does not stop the round before those effects are recorded.
+fn resume_row(inout ck: Ck, inferred: u32, seed_with_observed: bool) -> u32 {
     if inferred == NONE32 {
         return NONE32;
     }
@@ -291,7 +291,7 @@ fn resume_row(inout ck: Ck, inferred: u32) -> u32 {
             order.push(inst);
         }
     }
-    if order.len() != w(row.n) {
+    if order.len() != w(row.n) && !seed_with_observed {
         return NONE32;
     }
     let mut effs: ChunkSeq[EffNode] = ChunkSeq::new[EffNode]();
@@ -308,6 +308,35 @@ fn resume_row(inout ck: Ck, inferred: u32) -> u32 {
         effs.push(EffNode { label: inst.label, name: inst.name, a: arg_start, n: inst.arg_count });
     }
     ck.ctx.types.mk_row(in effs, in args, 0)
+}
+
+fn scalar_word(in ck: Ck, ty: u32) -> bool {
+    is_named(in ck, ty, ck.ctx.world.k.u64_) && ck.ctx.types.arity(ty) == 0
+}
+
+fn scalar_verification_handler(in ck: Ck, decl: EffDecl, ex: Ex, state: u32) -> bool {
+    if !ck.verification_scalar_handlers
+        || decl.generic_count != 0
+        || decl.op_count != 1
+        || ex.m != 0
+        || handler_label(in ck, ex) != 0
+        || (ex.z != NONE32 && !scalar_word(in ck, state))
+    {
+        return false;
+    }
+    let index = ck.ctx.world.effect_index(decl.name);
+    if index == NONE32 || !ck.ctx.world.effect_row(index).linear {
+        return false;
+    }
+    let operation = ck.fsig(decl.op_start);
+    if !scalar_word(in ck, operation.result) || operation.param_count > 1 {
+        return false;
+    }
+    if operation.param_count == 0 {
+        return true;
+    }
+    let payload = ck.param(w(operation.param_start));
+    payload.pass == TyPass::In && payload.projections == 0 && scalar_word(in ck, payload.ty)
 }
 
 // Drops the handler's own capability from its body's observed effects.
@@ -406,10 +435,8 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         depth: ck.frames.len(),
         unknown: false
     });
-    let scalar_verification = ck.verification_scalar_handler_return
-        && is_named(in ck, state_ty, known.u64_)
-        && ck.ctx.types.arity(state_ty) == 0;
-    let blocks_return = region || (ex.z != NONE32 && !scalar_verification);
+    let scalar_state = ck.verification_scalar_handlers && scalar_word(in ck, state_ty);
+    let blocks_return = region || (ex.z != NONE32 && !scalar_state);
     if blocks_return {
         ck.no_return = inc(ck.no_return);
     }
@@ -461,7 +488,8 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     // The continuation's row; a clause that uses one still unknown skips
     // at the use.
     let inferred = inferred_row(inout ck, ex);
-    let resume_effects = resume_row(inout ck, inferred);
+    let seed_with_observed = scalar_verification_handler(in ck, decl, ex, state_ty);
+    let resume_effects = resume_row(inout ck, inferred, seed_with_observed);
     let mut r#out = if is_named(in ck, returned, known.never) && expected != hole {
         expected
     } else {
