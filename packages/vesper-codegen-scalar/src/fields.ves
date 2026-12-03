@@ -6,6 +6,7 @@
 
 use @vesper/check-data::util::{add, n32, u64_at};
 use @vesper/check-data::types::{TyKind, default_type};
+use @vesper/place-ir::codes::{Op};
 use @vesper/check-layout::{L_ENUM, L_PRODUCT, LField, layout_of};
 use @vesper/codegen-aggregates::{contains_box, type_holds_sequence, type_needs_drop};
 use super::{Gen};
@@ -269,6 +270,70 @@ impl Gen {
             }
         }
         true
+    }
+
+    // The drop tree of the fields a by-value projection `x` releases
+    // (`projection_drop_fields`): the owning fields of its temporary other
+    // than the selected one, as a product tree over the temporary. False
+    // when `x` is no projection or releases nothing. `base` is set to the
+    // temporary's value index.
+    fn body_project_drops(
+        inout self,
+        in h: Header,
+        x: u64,
+        inout base: u64,
+        inout r#out: ChunkSeq[u64]
+    ) -> bool {
+        let i = self.program.inst(x);
+        if i.op != Op::Project || self.body_never(i.ty) {
+            return false;
+        }
+        let mut ops: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        if !self.body_operand(in h, i.a, inout ops) {
+            return false;
+        }
+        base = u64_at(in ops, 0);
+        let base_ty = n32(u64_at(in h.vty, base));
+        let selected = n32(self.program.op(add(i.a, 1)));
+        let mark = self.layouts.mark();
+        let d = default_type(inout self.ctx.types, base_ty);
+        let l = layout_of(
+            inout self.layouts,
+            inout self.ctx.types,
+            inout self.ctx.names,
+            in self.ctx.world,
+            d
+        );
+        let mut ok = false;
+        if l != NONE32
+            && self.layouts.node(l).kind == L_PRODUCT
+            && type_needs_drop(inout self.ctx, d)
+        {
+            let node = self.layouts.node(l);
+            let mut owning: u64 = 0;
+            for k in 0..widen_u64(node.n) {
+                let field = self.layouts.lfield(add(widen_u64(node.a), k));
+                if field.name != selected && type_needs_drop(inout self.ctx, field.ty) {
+                    owning = add(owning, 1);
+                }
+            }
+            if owning != 0 {
+                r#out.push(NODE_PRODUCT);
+                r#out.push(owning);
+                ok = true;
+                for k in 0..widen_u64(node.n) {
+                    let field = self.layouts.lfield(add(widen_u64(node.a), k));
+                    if field.name != selected
+                        && type_needs_drop(inout self.ctx, field.ty)
+                        && !self.body_drop_field(field, inout r#out)
+                    {
+                        ok = false;
+                    }
+                }
+            }
+        }
+        self.layouts.reset(mark);
+        ok
     }
 
     // `encode_drop_tree_world` of enum layout `l`: the variants that own
