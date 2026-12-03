@@ -18,7 +18,7 @@
 // OS error code read after the call. A struct already in its C layout
 // is lent in place, and a 64-bit integer local lent `inout` through a word
 // of scratch copied back after the call (#2909). Other pointers, wire
-// structs, enums, variadic tails and validated results stay on the walk.
+// structs, variadic tails and validated results stay on the walk.
 
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at};
 use @vesper/check-data::types::{TyKind, default_type};
@@ -110,6 +110,8 @@ pub const PARAM_POINTER: u64 = 5;
 pub const PARAM_SCALAR_POINTER: u64 = 6;
 // A non-null inout wire record of packed u32 fields.
 pub const PARAM_PACKED_U32: u64 = 9;
+const PARAM_ENUM: u64 = 10;
+const ENUM_TAG_BYTES: u64 = 8;
 const RESULT_UNIT: u64 = 0;
 const RESULT_SCALAR: u64 = 1;
 // A nullable handle (`ValueType::Handle { nullable: true }`): an
@@ -302,6 +304,14 @@ impl Gen {
             extra.push(self.foreign.word(row, wrapping_sub(n, SHARED_WORDS)));
             extra.push(self.foreign.word(row, wrapping_sub(n, 1)));
         }
+        let fixed = add(add(2, wrapping_mul(nargs, FORM_WORDS)), inc(FORM_WORDS));
+        let rows_end = u64_at(in self.foreign.n, row);
+        let enum_end = if call == CALL_SHARED {
+            wrapping_sub(rows_end, SHARED_WORDS)
+        } else {
+            rows_end
+        };
+        let mut enum_at = fixed;
         let mut refused = false;
         extra.push(nargs);
         for k in 0..nargs {
@@ -320,7 +330,20 @@ impl Gen {
             ops.push(v);
             let split_root = root != 0
                 && self.split_of(self.body_local(in h, wrapping_sub(root, 1))) != NONE64;
-            if split_root {
+            if form == PARAM_ENUM {
+                let count = self.foreign.word(row, enum_at);
+                if enum_at >= enum_end
+                    || count == 0
+                    || count > wrapping_sub(enum_end, inc(enum_at))
+                    || pass != PASS_IN
+                    || split_root
+                    || !self.body_foreign_enum(n32(u64_at(in h.vty, v)), count)
+                {
+                    return false;
+                }
+                extra.push(SOURCE_TEMP);
+                extra.push(0);
+            } else if split_root {
                 // A split local has no storage: only a word field read by
                 // value (`expr` of the field, its leaf's variable) is
                 // planned.
@@ -461,6 +484,15 @@ impl Gen {
             }
             extra.push(form);
             extra.push(self.foreign.word(row, add(add(2, wrapping_mul(k, FORM_WORDS)), 1)));
+            if form == PARAM_ENUM {
+                let count = self.foreign.word(row, enum_at);
+                extra.push(count);
+                enum_at = inc(enum_at);
+                for _ in 0..count {
+                    extra.push(self.foreign.word(row, enum_at));
+                    enum_at = inc(enum_at);
+                }
+            }
         }
         let at = add(2, wrapping_mul(nargs, FORM_WORDS));
         let result = self.foreign.word(row, at);
@@ -555,6 +587,27 @@ impl Gen {
             extra.push(NO_REFUSAL);
         }
         true
+    }
+
+    // A wire enum value occupies its ordinal tag alone.
+    fn body_foreign_enum(inout self, t: u32, count: u64) -> bool {
+        let mark = self.layouts.mark();
+        let layout = layout_of(
+            inout self.layouts,
+            inout self.ctx.types,
+            inout self.ctx.names,
+            in self.ctx.world,
+            t
+        );
+        let mut ok = false;
+        if layout != NONE32 {
+            let node = self.layouts.node(layout);
+            ok = node.kind == L_ENUM
+                && widen_u64(node.size) == ENUM_TAG_BYTES
+                && widen_u64(node.n) == count;
+        }
+        self.layouts.reset(mark);
+        ok
     }
 
     // A nullable handle, owned wide string or C string carries its Option

@@ -2062,12 +2062,18 @@ pub mod plan_probe {
             BODY_CALL_DIRECT
         };
         let mut words = vec![call, function.parameters().len() as u64];
+        let mut enums = Vec::new();
         for p in function.parameters() {
             match p.ty() {
                 ParameterType::Value(sys::ValueType::Scalar(s)) => {
                     words.extend([BODY_PARAM_SCALAR, scalar(*s)])
                 }
                 ParameterType::Value(sys::ValueType::Bool) => words.extend([BODY_PARAM_BOOL, 0]),
+                ParameterType::Value(sys::ValueType::Enum(e)) => {
+                    words.extend([BODY_PARAM_ENUM, scalar(e.scalar())]);
+                    enums.push(e.variants().len() as u64);
+                    enums.extend(e.variants().iter().map(|(_, value)| *value));
+                }
                 ParameterType::Handle { handle, .. } if handle.mapping().is_none() => {
                     words.extend([BODY_PARAM_HANDLE, 0])
                 }
@@ -2123,6 +2129,7 @@ pub mod plan_probe {
             BODY_ERRNO_NONE
         };
         words.push(errno);
+        words.extend(enums);
         // Apple targets pass variadic arguments on the stack, after zero
         // padding words (`sys::Variadic`); elsewhere a variadic call is a
         // fixed one.
@@ -2197,7 +2204,7 @@ pub mod plan_probe {
             };
             rest = tail;
             match *form {
-                BODY_PARAM_SCALAR => key.push(carrier(*word)),
+                BODY_PARAM_SCALAR | BODY_PARAM_ENUM => key.push(carrier(*word)),
                 BODY_PARAM_BOOL => key.push(SIGNATURE_BOOL),
                 BODY_PARAM_SLICE => key.extend([SIGNATURE_WORD, SIGNATURE_WORD]),
                 BODY_PARAM_HANDLE
@@ -2247,6 +2254,8 @@ pub mod plan_probe {
     pub const BODY_PARAM_CWSTR: u64 = 8;
     /// A non-null inout pointer to contiguous unsigned 32-bit fields.
     pub const BODY_PARAM_PACKED_U32: u64 = 9;
+    /// A wire enum's scalar carrier and ordinal-to-discriminant table.
+    pub const BODY_PARAM_ENUM: u64 = 10;
     pub const BODY_RESULT_UNIT: u64 = 0;
     pub const BODY_RESULT_SCALAR: u64 = 1;
     pub const BODY_RESULT_OPTION_HANDLE: u64 = 2;

@@ -337,6 +337,7 @@ pub struct S {
     libs: ChunkSeq[Lib],
     enums: ChunkSeq[EnumRow],
     variant_names: ChunkSeq[u32],
+    variant_values: ChunkSeq[u64],
     funs: ChunkSeq[Fun],
     params: ChunkSeq[Par],
     wire_structs: ChunkSeq[Ws],
@@ -411,6 +412,7 @@ pub fn s_new() -> S {
         libs: ChunkSeq::new[Lib](),
         enums: ChunkSeq::new[EnumRow](),
         variant_names: ChunkSeq::new[u32](),
+        variant_values: ChunkSeq::new[u64](),
         funs: ChunkSeq::new[Fun](),
         params: ChunkSeq::new[Par](),
         wire_structs: ChunkSeq::new[Ws](),
@@ -1244,7 +1246,7 @@ pub fn read_library(in bytes: Slice[u8], start: u64, end: u64, handler: u64, ino
         for j in 0..variant_count {
             let variant_name = field_sym(inout reader, in bytes, inout state);
             state.variant_names.push(variant_name);
-            let value = reader.field(in bytes);
+            state.variant_values.push(reader.count(in bytes));
         }
         state.enums.push(EnumRow {
             name: enum_name,
@@ -2977,6 +2979,9 @@ pub const BODY_PARAM_CWSTR: u64 = 8;
 // A non-null inout pointer to contiguous unsigned 32-bit fields. Its word
 // is the C record size in bytes.
 pub const BODY_PARAM_PACKED_U32: u64 = 9;
+// The scalar carrier and a row of ordinal-to-discriminant values after the
+// fixed call facts.
+pub const BODY_PARAM_ENUM: u64 = 10;
 pub const BODY_RESULT_UNIT: u64 = 0;
 pub const BODY_RESULT_SCALAR: u64 = 1;
 // A nullable handle: an `Option` of its struct.
@@ -3304,11 +3309,26 @@ pub fn body_call(
     // Apple targets pass variadic arguments on the stack, after zero
     // padding words; elsewhere a variadic call is a fixed one.
     let mut plain = lib_row.handler == H_DIRECT && !(apple && func.has_variadic) && !func.mapped;
+    let mut enums = ChunkSeq::new[u64]();
     for k in 0..func.param_count {
         let p = state.par(add(func.param_start, k));
         if p.tag == P_VALUE && p.value_ty.tag == VT_SCALAR {
             words.push(BODY_PARAM_SCALAR);
             words.push(body_scalar(p.value_ty.scalar));
+        } else if p.tag == P_VALUE && p.value_ty.tag == VT_ENUM {
+            if let Option::Some(row) = enum_of(in state, lib, p.value_ty.name) {
+                if row.variant_count == 0 {
+                    plain = false;
+                }
+                words.push(BODY_PARAM_ENUM);
+                words.push(body_scalar(row.scalar));
+                enums.push(row.variant_count);
+                for i in 0..row.variant_count {
+                    enums.push(u64_at(in state.variant_values, add(row.variant_start, i)));
+                }
+            } else {
+                plain = false;
+            }
         } else if p.tag == P_VALUE && p.value_ty.tag == VT_BOOL {
             words.push(BODY_PARAM_BOOL);
             words.push(0);
@@ -3376,6 +3396,7 @@ pub fn body_call(
     } else {
         words.push(os_error);
     }
+    words.extend(in enums.as_slice());
     // A symbol the runtime also imports is plain when the call's C
     // signature is the runtime's word signature (#2909): the walk then
     // calls the one declaration directly, whichever declares it first.
@@ -3427,7 +3448,7 @@ pub fn body_signature(in words: Slice[u64], inout key: ChunkSeq[u64]) -> bool {
         let form = words.try_get(k).unwrap_or(NONE64);
         let word = words.try_get(add(k, 1)).unwrap_or(0);
         k = add(k, 2);
-        if form == BODY_PARAM_SCALAR {
+        if form == BODY_PARAM_SCALAR || form == BODY_PARAM_ENUM {
             key.push(body_carrier(word));
         } else if form == BODY_PARAM_BOOL {
             key.push(BITS_8);
@@ -3477,14 +3498,21 @@ fn body_carrier(word: u64) -> u64 {
 
 // The scalar carrier of an enum of library `lib`.
 fn enum_scalar(in state: S, lib: u64, name: u32) -> u8 {
+    match enum_of(in state, lib, name) {
+        Option::Some(row) => row.scalar,
+        Option::None => SC_U32,
+    }
+}
+
+fn enum_of(in state: S, lib: u64, name: u32) -> Option[EnumRow] {
     let lib_row = state.lib(lib);
     for i in 0..lib_row.enum_count {
         let row = state.enum_row(add(lib_row.enum_start, i));
         if row.name == name {
-            return row.scalar;
+            return Option::Some(row);
         }
     }
-    SC_U32
+    Option::None
 }
 
 // `carrier`: an ABI type, written; false for `Unit`.
