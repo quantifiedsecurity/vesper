@@ -2894,6 +2894,65 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_suspends_inside_inclusive_range_for_loops() {
+    // `lo..=hi` that yields: both bounds are visited, an empty range runs
+    // nothing, and a bound at the type's maximum ends instead of wrapping.
+    const SOURCE: &str = r#"
+gen fn through(first: u64, last: u64) -> u64 {
+    for index in first..=last {
+        if index == 3 { continue; }
+        yield index;
+    }
+}
+
+gen fn at_maximum(first: u8) -> u8 {
+    for index in first..=255 { yield index; }
+}
+
+fn pick(value: u64) -> u64 { value }
+fn top() -> u8 { 255 }
+
+gen fn computed(first: u64, last: u64) -> u64 {
+    let low = pick(first);
+    for index in low..=pick(last) { yield index; }
+}
+
+gen fn computed_maximum(first: u8) -> u8 {
+    let low = first;
+    for index in low..=top() { yield index; }
+}
+
+pub fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in through(1, 4) { total = wrapping_add(total, item); }
+    if total != 1 + 2 + 4 { return 0; }
+    let mut empty: u64 = 0;
+    for _ in through(5, 4) { empty = wrapping_add(empty, 1); }
+    if empty != 0 { return 0; }
+    let mut single: u64 = 0;
+    for item in through(9, 9) { single = wrapping_add(single, item); }
+    if single != 9 { return 0; }
+    let mut count: u64 = 0;
+    for _ in at_maximum(253) { count = wrapping_add(count, 1); }
+    if count != 3 { return 0; }
+    let mut computed_total: u64 = 0;
+    for item in computed(2, 4) { computed_total = wrapping_add(computed_total, item); }
+    if computed_total != 2 + 3 + 4 { return 0; }
+    let mut computed_count: u64 = 0;
+    for _ in computed_maximum(254) { computed_count = wrapping_add(computed_count, 1); }
+    if computed_count == 2 { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("inclusive-range-for-across-suspension", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the inclusive range-for generators"),
+            PROBE_OK
+        );
+    });
+}
+
+#[test]
 fn stage2_inlines_generators_with_borrowed_parameters() {
     // A generator that borrows a sequence keeps no frame: its consumer's
     // `for` loop runs the generator's body with each `yield` as the loop body
@@ -3409,6 +3468,82 @@ pub fn main() -> u64 {
         let component = build_std("push-style-jumps", &[], SOURCE);
         assert_eq!(
             run(&component, &Ctx::default()).expect("run the push-style consumers"),
+            PROBE_OK
+        );
+    });
+}
+
+#[test]
+fn stage2_push_style_consumers_may_break() {
+    // The consumer's own `break` ends the whole expansion: out of the
+    // generator's nested loops and its `yield from` delegate, without running
+    // any statement after the yield that met it.
+    const SOURCE: &str = r#"
+gen fn row(in values: ChunkSeq[u64], base: u64) -> u64 {
+    for at in 0..values.len() {
+        if let Option::Some(value) = values.try_get(at) {
+            yield wrapping_add(base, value);
+        }
+    }
+}
+
+gen fn grid(in values: ChunkSeq[u64]) -> u64 {
+    for outer in 0..3 {
+        let base = wrapping_mul(outer, 100);
+        yield from row(values, base);
+        yield 7;
+    }
+    yield 999;
+}
+
+fn until(in values: ChunkSeq[u64], limit: u64, inout count: u64) -> u64 {
+    let mut last: u64 = 0;
+    for item in grid(values) {
+        count = wrapping_add(count, 1);
+        if item >= limit { break; }
+        last = item;
+    }
+    last
+}
+
+fn inner_break(in values: ChunkSeq[u64]) -> u64 {
+    let mut total: u64 = 0;
+    for item in grid(values) {
+        let mut spin: u64 = 0;
+        loop {
+            spin = wrapping_add(spin, 1);
+            if spin == 2 { break; }
+        }
+        total = wrapping_add(total, wrapping_add(item, spin));
+        if item == 102 { break; }
+    }
+    total
+}
+
+pub fn main() -> u64 {
+    let mut values = ChunkSeq::new[u64]();
+    values.push(1);
+    values.push(2);
+    let mut count: u64 = 0;
+    // 1 2 7 101 102 7 ...: stops at 101, having seen 1 2 7 101.
+    let got = until(values, 100, inout count);
+    if got != 7 { return 1; }
+    if count != 4 { return 2; }
+    // Never reached: the limit is past every item but the last.
+    let mut all: u64 = 0;
+    if until(values, 998, inout all) != 7 { return 3; }
+    if all != 3 * 3 + 1 { return 4; }
+    // 1 2 7 101 102: the inner loop's break is unchanged.
+    if inner_break(values) != (1 + 2) + (2 + 2) + (7 + 2) + (101 + 2) + (102 + 2) + (0 + 0) {
+        return 5;
+    }
+    42
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("push-style-break", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the breaking push-style consumers"),
             PROBE_OK
         );
     });

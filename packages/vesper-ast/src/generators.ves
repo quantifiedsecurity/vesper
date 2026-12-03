@@ -5150,6 +5150,8 @@ fn desugar_range_loops(
 // and return are refused in the consumer's body, and return in the generator's.
 
 const GENERATOR_PUSH_LOCAL_PREFIX: Str = "$generator_push_";
+const GENERATOR_PUSH_STOP_PREFIX: Str = "$generator_push_stop_";
+const GENERATOR_BOOL_TYPE: Str = "bool";
 // The mode a push-style shell records in place of a written mode.
 pub const PUSH_AST_MODE: u8 = 4;
 const CLONE_UNMAPPED: u64 = 18446744073709551615;
@@ -5177,7 +5179,11 @@ struct CloneEnv {
     // The consumer's loops open at this point of its body, and whether a
     // `continue` of its own (not of an inner loop) was met.
     loops: u64,
-    continues: bool
+    continues: bool,
+    // The flag a consumer's own `break` sets to end the whole expansion, or
+    // `none()` when its body has no such `break`; and whether one was met.
+    stop: u32,
+    breaks: bool
 }
 
 fn clone_env(callee: bool) -> CloneEnv {
@@ -5197,7 +5203,9 @@ fn clone_env(callee: bool) -> CloneEnv {
         counter: 0,
         refused: false,
         loops: 0,
-        continues: false
+        continues: false,
+        stop: none(),
+        breaks: false
     }
 }
 
@@ -5309,16 +5317,21 @@ fn clone_expression(inout l: L, e: u32, inout env: CloneEnv) -> u32 {
     if n.kind == EX_CONTINUE || n.kind == EX_BREAK || n.kind == EX_RETURN {
         // A generator's return would leave the consumer's function. In the
         // consumer's body a return does leave it, as written; a jump of an
-        // inner loop is unchanged; its own `continue` ends the item (see
-        // `clone_yield`); its own `break` would have to end the generator.
+        // inner loop is unchanged; its own `continue` ends the item and its
+        // own `break` sets the stop flag and ends the item (see `clone_yield`),
+        // after which every loop and yield of the expansion leaves at once.
         if env.callee && n.kind == EX_RETURN {
             env.refused = true;
             return e;
         }
         if !env.callee && env.loops == 0 {
             if n.kind == EX_BREAK {
-                env.refused = true;
-                return e;
+                if env.stop == none() || n.a != none() {
+                    env.refused = true;
+                    return e;
+                }
+                env.breaks = true;
+                return generator_stop_and_break(inout l, env.stop, start, end);
             }
             if n.kind == EX_CONTINUE {
                 env.continues = true;
@@ -5435,7 +5448,8 @@ fn clone_expression(inout l: L, e: u32, inout env: CloneEnv) -> u32 {
         env.loops = inc(env.loops);
         let inner = clone_expression(inout l, n.a, inout env);
         env.loops = wrapping_sub(env.loops, 1);
-        return mk(inout l, n.kind, start, end, inner, n.b, n.c);
+        let looping = mk(inout l, n.kind, start, end, inner, n.b, n.c);
+        return generator_leave_after_loop(inout l, in env, looping, start, end);
     }
     if n.kind == EX_FOR {
         let iter = clone_expression(inout l, n.b, inout env);
@@ -5445,7 +5459,8 @@ fn clone_expression(inout l: L, e: u32, inout env: CloneEnv) -> u32 {
         let body = clone_expression(inout l, n.c, inout env);
         env.loops = wrapping_sub(env.loops, 1);
         clone_scope_end(inout env, scope);
-        return mk(inout l, n.kind, start, end, pattern, iter, body);
+        let looping = mk(inout l, n.kind, start, end, pattern, iter, body);
+        return generator_leave_after_loop(inout l, in env, looping, start, end);
     }
     if n.kind == EX_RANGE {
         let low = clone_expression(inout l, n.a, inout env);
@@ -5491,6 +5506,7 @@ fn clone_delegate(inout l: L, n: ExprNode, inout env: CloneEnv) -> u32 {
     nested.borrowed = env.borrowed;
     nested.pattern = env.pattern;
     nested.body = env.body;
+    nested.stop = env.stop;
     nested.counter = env.counter;
     nested.depth = inc(env.depth);
     for i in 0..env.shells.len() {
@@ -5581,15 +5597,16 @@ fn generator_push_loan_block(inout l: L, block: u32, loans: u32) {
 fn clone_yield(inout l: L, n: ExprNode, inout env: CloneEnv) -> u32 {
     let item = clone_expression(inout l, n.b, inout env);
     let mut consumer = clone_env(false);
+    consumer.stop = env.stop;
     let pattern = clone_pattern(inout l, env.pattern, inout consumer);
     let body = clone_expression(inout l, env.body, inout consumer);
     if consumer.refused {
         env.refused = true;
     }
     let mut item_body = body;
-    if consumer.continues {
-        // The consumer's own `continue` became a `break` out of a loop that
-        // runs once: `loop { body; break; }`.
+    if consumer.continues || consumer.breaks {
+        // The consumer's own `continue` or `break` became a `break` out of a
+        // loop that runs once: `loop { body; break; }`.
         let at = w(n.start);
         let to = w(n.end);
         let run = expr_stmt(inout l, body);
@@ -5606,11 +5623,206 @@ fn clone_yield(inout l: L, n: ExprNode, inout env: CloneEnv) -> u32 {
     let bind = let_stmt(inout l, pattern, unannotated, item, false);
     let first = mark(in l);
     push(inout l, bind);
+    if consumer.breaks {
+        // After a `break` of the consumer's, the expansion leaves at once:
+        // `{ let p = e; loop { body; break; } if stop { break; } }`.
+        let at = w(n.start);
+        let to = w(n.end);
+        let run = expr_stmt(inout l, item_body);
+        push(inout l, run);
+        let leave = generator_leave_if_stop(inout l, env.stop, at, to);
+        let leave_stmt = expr_stmt(inout l, leave);
+        push(inout l, leave_stmt);
+        let statements = list_from(inout l, first);
+        return mk(inout l, EX_BLOCK, at, generator_at(in l), statements, none(), none());
+    }
     let statements = list_from(inout l, first);
     mk(inout l, EX_BLOCK, w(n.start), w(n.end), statements, item_body, none())
 }
 
-pub const GENERATOR_PUSH_MESSAGE: Str = "E0002 a generator with a borrowed parameter must be consumed by a `for` loop whose arguments are plain places, with no `break` of its own in the loop body and no return in the generator, and no `use model` scope in the modules that share it";
+// Whether `body` holds a `break` that ends its own loop: one not inside a
+// loop of the body's.
+fn consumer_breaks(in l: L, body: ExprNode) -> bool {
+    let mut jumps = ChunkSeq::new[u32]();
+    let mut loops = ChunkSeq::new[u32]();
+    for id in 0..l.ast.exprs.len() {
+        let x = ex(in l, n32(id));
+        if (x.kind == EX_BREAK || x.kind == EX_LOOP || x.kind == EX_FOR)
+            && body.start <= x.start
+            && x.end <= body.end
+        {
+            if x.kind == EX_BREAK {
+                jumps.push(n32(id));
+            } else {
+                loops.push(n32(id));
+            }
+        }
+    }
+    for j in 0..jumps.len() {
+        let jump = ex(in l, u32_at(in jumps, j));
+        let mut inner = false;
+        for k in 0..loops.len() {
+            let around = ex(in l, u32_at(in loops, k));
+            if around.start <= jump.start && jump.end <= around.end {
+                inner = true;
+            }
+        }
+        if !inner {
+            return true;
+        }
+    }
+    false
+}
+
+// `{ stop = true; break; }`
+fn generator_stop_and_break(inout l: L, stop: u32, start: u64, end: u64) -> u32 {
+    let assign_op = l.ast.names.intern(in GENERATOR_ASSIGN).id();
+    let flag = generator_name(inout l, generator_at(in l), stop);
+    let truth = lit(inout l, LIT_BOOL, false, 1);
+    let truth = mk(
+        inout l,
+        EX_LITERAL,
+        generator_at(in l),
+        generator_at(in l),
+        truth,
+        none(),
+        none()
+    );
+    let set = mk(
+        inout l,
+        EX_ASSIGN,
+        generator_at(in l),
+        generator_at(in l),
+        assign_op,
+        flag,
+        truth
+    );
+    let set_stmt = expr_stmt(inout l, set);
+    let leave = mk(
+        inout l,
+        EX_BREAK,
+        generator_at(in l),
+        generator_at(in l),
+        none(),
+        none(),
+        none()
+    );
+    let leave_stmt = expr_stmt(inout l, leave);
+    let first = mark(in l);
+    push(inout l, set_stmt);
+    push(inout l, leave_stmt);
+    let statements = list_from(inout l, first);
+    mk(inout l, EX_BLOCK, generator_at(in l), generator_at(in l), statements, none(), none())
+}
+
+// `if stop { break; }`
+fn generator_leave_if_stop(inout l: L, stop: u32, start: u64, end: u64) -> u32 {
+    let flag = generator_name(inout l, generator_at(in l), stop);
+    let leave = mk(
+        inout l,
+        EX_BREAK,
+        generator_at(in l),
+        generator_at(in l),
+        none(),
+        none(),
+        none()
+    );
+    let leave_stmt = expr_stmt(inout l, leave);
+    let first = mark(in l);
+    push(inout l, leave_stmt);
+    let statements = list_from(inout l, first);
+    let leave_block = mk(
+        inout l,
+        EX_BLOCK,
+        generator_at(in l),
+        generator_at(in l),
+        statements,
+        none(),
+        none()
+    );
+    mk(inout l, EX_IF, generator_at(in l), generator_at(in l), flag, leave_block, none())
+}
+
+// A loop of the generator's body, then `if stop { break; }` so a consumer's
+// `break` leaves every loop around the yield that met it.
+fn generator_leave_after_loop(
+    inout l: L,
+    in env: CloneEnv,
+    looping: u32,
+    start: u64,
+    end: u64
+) -> u32 {
+    if !env.callee || env.stop == none() {
+        return looping;
+    }
+    let run = expr_stmt(inout l, looping);
+    let leave = generator_leave_if_stop(inout l, env.stop, start, end);
+    let leave_stmt = expr_stmt(inout l, leave);
+    let first = mark(in l);
+    push(inout l, run);
+    push(inout l, leave_stmt);
+    let statements = list_from(inout l, first);
+    mk(inout l, EX_BLOCK, generator_at(in l), generator_at(in l), statements, none(), none())
+}
+
+// `{ let mut stop: bool = false; loop { expansion; break; } }`: the loop that
+// runs once is where a consumer's `break` ends up after the loops inside the
+// expansion have all left.
+fn generator_stop_scope(inout l: L, stop: u32, expansion: u32, start: u64, end: u64) -> u32 {
+    let run = expr_stmt(inout l, expansion);
+    let leave = mk(
+        inout l,
+        EX_BREAK,
+        generator_at(in l),
+        generator_at(in l),
+        none(),
+        none(),
+        none()
+    );
+    let leave_stmt = expr_stmt(inout l, leave);
+    let once = mark(in l);
+    push(inout l, run);
+    push(inout l, leave_stmt);
+    let once_list = list_from(inout l, once);
+    let once_block = mk(
+        inout l,
+        EX_BLOCK,
+        generator_at(in l),
+        generator_at(in l),
+        once_list,
+        none(),
+        none()
+    );
+    let looping = mk(
+        inout l,
+        EX_LOOP,
+        generator_at(in l),
+        generator_at(in l),
+        once_block,
+        none(),
+        none()
+    );
+    let flag_pat = generator_bind_pattern(inout l, start, stop);
+    let bool_name = l.ast.names.intern(in GENERATOR_BOOL_TYPE).id();
+    let bool_type = named(inout l, bool_name, 0);
+    let falsehood = lit(inout l, LIT_BOOL, false, 0);
+    let falsehood = mk(
+        inout l,
+        EX_LITERAL,
+        generator_at(in l),
+        generator_at(in l),
+        falsehood,
+        none(),
+        none()
+    );
+    let make_flag = let_stmt(inout l, flag_pat, bool_type, falsehood, true);
+    let outer = mark(in l);
+    push(inout l, make_flag);
+    let outer_list = list_from(inout l, outer);
+    mk(inout l, EX_BLOCK, generator_at(in l), generator_at(in l), outer_list, looping, none())
+}
+
+pub const GENERATOR_PUSH_MESSAGE: Str = "E0002 a generator with a borrowed parameter must be consumed by a `for` loop whose arguments are plain places, and no return in the generator, and no `use model` scope in the modules that share it";
 const NO_ITEM_NODE: u32 = 4294967295;
 
 // Inline every push-style shell at its consumers in this module. False when a
@@ -5834,6 +6046,10 @@ fn inline_push_shell(
         env.borrowed = borrowed;
         env.pattern = x.a;
         env.body = x.c;
+        // A `break` of the consumer's own needs a stop flag; find out first.
+        if consumer_breaks(in l, ex(in l, x.c)) {
+            env.stop = named_marker(inout l, GENERATOR_PUSH_STOP_PREFIX, id);
+        }
         for k in 0..shells.len() {
             if let Option::Some(other) = shells.try_get(k) {
                 env.shells.push(other);
@@ -5848,7 +6064,12 @@ fn inline_push_shell(
             return PUSH_REFUSED;
         }
         generator_reserve_push_places(inout l, cloned, in env.loan_places);
-        let row = ex(in l, cloned);
+        let expansion = if env.stop == none() {
+            cloned
+        } else {
+            generator_stop_scope(inout l, env.stop, cloned, w(x.start), w(x.end))
+        };
+        let row = ex(in l, expansion);
         let replacement = ExprNode {
             kind: row.kind,
             start: x.start,
