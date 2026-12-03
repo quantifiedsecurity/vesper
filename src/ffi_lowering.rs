@@ -1868,6 +1868,24 @@ impl<'a> Rewriter<'a> {
 #[doc(hidden)]
 pub mod plan_probe {
     use super::*;
+    use vesper_ffi::{Endian, FieldKind, WireLayout};
+
+    fn packed_u32_struct(layout: &WireLayout) -> bool {
+        const FIELD_BYTES: usize = size_of::<u32>();
+        const BYTES_PER_C_BYTE: usize = size_of::<u64>() / FIELD_BYTES;
+        const MAX_C_BYTES: usize = i32::MAX as usize / BYTES_PER_C_BYTE;
+        layout.size() != 0
+            && layout.size() <= MAX_C_BYTES
+            && layout.alignment() == align_of::<u32>()
+            && layout.size().is_multiple_of(FIELD_BYTES)
+            && layout.fields().len() == layout.size() / FIELD_BYTES
+            && layout.fields().iter().enumerate().all(|(index, field)| {
+                field.offset() == index * FIELD_BYTES
+                    && matches!(field.kind(), FieldKind::Integer(integer)
+                        if integer.bits == u32::BITS as u16
+                            && !integer.signed && integer.endian != Endian::Big)
+            })
+    }
 
     /// How one foreign parameter maps to source (`types::ParamKind`).
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2067,6 +2085,13 @@ pub mod plan_probe {
                 } if crate::native::ffi::identical_struct(w.layout(), little) => {
                     words.extend([BODY_PARAM_POINTER, w.layout().size() as u64])
                 }
+                ParameterType::Pointer {
+                    pointee: sys::Pointee::Struct(w),
+                    access: sys::PointerAccess::Inout,
+                    nullable: false,
+                } if little && packed_u32_struct(w.layout()) => {
+                    words.extend([BODY_PARAM_PACKED_U32, w.layout().size() as u64]);
+                }
                 // A scalar lent through a word of scratch (#2909).
                 ParameterType::Pointer {
                     pointee: sys::Pointee::Scalar(s),
@@ -2180,7 +2205,8 @@ pub mod plan_probe {
                 | BODY_PARAM_CSTR_LIST
                 | BODY_PARAM_CWSTR
                 | BODY_PARAM_POINTER
-                | BODY_PARAM_SCALAR_POINTER => key.push(SIGNATURE_WORD),
+                | BODY_PARAM_SCALAR_POINTER
+                | BODY_PARAM_PACKED_U32 => key.push(SIGNATURE_WORD),
                 _ => return None,
             }
         }
@@ -2219,6 +2245,8 @@ pub mod plan_probe {
     pub const BODY_PARAM_CSTR_LIST: u64 = 7;
     /// A checked, NUL-terminated copy of a UTF-16 slice.
     pub const BODY_PARAM_CWSTR: u64 = 8;
+    /// A non-null inout pointer to contiguous unsigned 32-bit fields.
+    pub const BODY_PARAM_PACKED_U32: u64 = 9;
     pub const BODY_RESULT_UNIT: u64 = 0;
     pub const BODY_RESULT_SCALAR: u64 = 1;
     pub const BODY_RESULT_OPTION_HANDLE: u64 = 2;

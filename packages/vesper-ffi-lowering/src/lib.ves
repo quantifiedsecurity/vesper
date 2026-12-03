@@ -2974,6 +2974,9 @@ pub const BODY_PARAM_SCALAR_POINTER: u64 = 6;
 pub const BODY_PARAM_CSTR_LIST: u64 = 7;
 // A checked, NUL-terminated copy of a UTF-16 slice.
 pub const BODY_PARAM_CWSTR: u64 = 8;
+// A non-null inout pointer to contiguous unsigned 32-bit fields. Its word
+// is the C record size in bytes.
+pub const BODY_PARAM_PACKED_U32: u64 = 9;
 pub const BODY_RESULT_UNIT: u64 = 0;
 pub const BODY_RESULT_SCALAR: u64 = 1;
 // A nullable handle: an `Option` of its struct.
@@ -3010,6 +3013,9 @@ const BITS_32: u64 = 32;
 const BITS_64: u64 = 64;
 // A 64-bit word's bytes.
 const WORD_BYTES: u64 = 8;
+const U32_BYTES: u64 = BITS_32 / BITS_8;
+// Each C DWORD occupies a source word. Both offsets must fit Cranelift's i32.
+const MAX_PACKED_U32_BYTES: u64 = 1073741823;
 
 // `os_error_symbol` of target `target` (a triple, or an OS name) as a
 // body word: BODY_ERRNO_UNSUPPORTED for a target without one.
@@ -3194,6 +3200,34 @@ fn identical_struct(in state: S, lib: u64, name: u32) -> u64 {
     0
 }
 
+fn packed_u32_struct_size(in state: S, lib: u64, name: u32) -> u64 {
+    let row = lib_ws(in state, lib, name);
+    if row == NONE64 {
+        return 0;
+    }
+    let wire = state.ws(row);
+    if wire.size == 0
+        || wire.size > MAX_PACKED_U32_BYTES
+        || wire.align != U32_BYTES
+        || wire.size % U32_BYTES != 0
+        || wire.field_count != wire.size / U32_BYTES
+    {
+        return 0;
+    }
+    for j in 0..wire.field_count {
+        let field = state.wf(add(wire.field_start, j));
+        if field.kind != F_INT
+            || field.bits != BITS_32
+            || field.signed
+            || (field.endian != E_NATIVE && field.endian != E_LITTLE)
+            || field.offset != wrapping_mul(j, U32_BYTES)
+        {
+            return 0;
+        }
+    }
+    wire.size
+}
+
 // The library row of effect `eff_name` (`Ffi$Lib`), or NONE64.
 fn effect_lib(in state: S, eff_name: u32) -> u64 {
     let mut lib = NONE64;
@@ -3301,6 +3335,14 @@ pub fn body_call(
             // A struct already in its C layout is lent in place.
             words.push(BODY_PARAM_POINTER);
             words.push(identical_struct(in state, lib, p.type_name));
+        } else if p.tag == P_POINTER
+            && !p.nullable
+            && p.elem_is_struct
+            && p.access == A_INOUT
+            && packed_u32_struct_size(in state, lib, p.type_name) != 0
+        {
+            words.push(BODY_PARAM_PACKED_U32);
+            words.push(packed_u32_struct_size(in state, lib, p.type_name));
         } else if p.tag == P_POINTER && !p.nullable && !p.elem_is_struct {
             // A scalar lent through a word of scratch (#2909).
             words.push(BODY_PARAM_SCALAR_POINTER);
@@ -3398,6 +3440,7 @@ pub fn body_signature(in words: Slice[u64], inout key: ChunkSeq[u64]) -> bool {
             || form == BODY_PARAM_CWSTR
             || form == BODY_PARAM_POINTER
             || form == BODY_PARAM_SCALAR_POINTER
+            || form == BODY_PARAM_PACKED_U32
         {
             key.push(BITS_64);
         } else {

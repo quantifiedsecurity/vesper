@@ -108,6 +108,8 @@ pub const PARAM_POINTER: u64 = 5;
 // zeroed word of scratch, copied back after the call; its word is the
 // scalar's.
 pub const PARAM_SCALAR_POINTER: u64 = 6;
+// A non-null inout wire record of packed u32 fields.
+pub const PARAM_PACKED_U32: u64 = 9;
 const RESULT_UNIT: u64 = 0;
 const RESULT_SCALAR: u64 = 1;
 // A nullable handle (`ValueType::Handle { nullable: true }`): an
@@ -169,6 +171,7 @@ const PASS_SINK: u64 = 2;
 const BYTE_BITS: u32 = 8;
 const WORD_BITS: u32 = 64;
 const WORD_BYTES: u64 = 8;
+const U32_BYTES: u64 = 4;
 
 pub struct ForeignFacts {
     // per row: the callee's name, its C symbol, and its words
@@ -347,9 +350,11 @@ impl Gen {
                 if !self.body_foreign_handle(in h, at, pass, root, inout ops, inout extra) {
                     return false;
                 }
-            } else if form == PARAM_POINTER {
+            } else if form == PARAM_POINTER || form == PARAM_PACKED_U32 {
                 let size = self.foreign.word(row, add(add(2, wrapping_mul(k, FORM_WORDS)), 1));
+                let packed = form == PARAM_PACKED_U32;
                 if (pass != PASS_IN && pass != PASS_INOUT)
+                    || (packed && (pass != PASS_INOUT || size == 0 || size % U32_BYTES != 0))
                     || root == 0
                     || self.program.path(self.program.op(add(at, ARG_PATH))).n != 0
                 {
@@ -360,7 +365,12 @@ impl Gen {
                     return false;
                 }
                 let ty = self.body_local_type(in h, l);
-                if self.body_lane(ty) != LANE_PRODUCT || self.body_product_size(ty) != size {
+                let native_size = if packed {
+                    wrapping_mul(size / U32_BYTES, WORD_BYTES)
+                } else {
+                    size
+                };
+                if self.body_lane(ty) != LANE_PRODUCT || self.body_product_size(ty) != native_size {
                     return false;
                 }
                 extra.push(
@@ -371,7 +381,7 @@ impl Gen {
                     }
                 );
                 extra.push(l);
-                extra.push(size);
+                extra.push(native_size);
             } else if form == PARAM_SCALAR_POINTER {
                 // An integer local lent `inout` (#2909), of any width: its address
                 // (`Codegen::address`), whose word is copied to the C

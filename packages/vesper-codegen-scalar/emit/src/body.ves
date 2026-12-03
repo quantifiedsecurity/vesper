@@ -70,7 +70,10 @@ use @vesper/cranelift::{
 use @vesper/codegen-numeric::boxes::{define_box_runtime};
 use @vesper/codegen-numeric::atomic_ops::{AO_CAS, AtomicOperands, atomic_emit};
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
-use @vesper/ffi-emit::{CWSTR_UNIT_BYTES, foreign_cstr_list, foreign_cwstr, foreign_cwstr_copy};
+use @vesper/ffi-emit::{
+    CWSTR_UNIT_BYTES, foreign_cstr_list, foreign_cwstr, foreign_cwstr_copy, pack_u32_wire,
+    restore_u32_wire
+};
 use @vesper/codegen-seq-emit::seq_ops::{sub_slice};
 use @vesper/codegen-seq-emit::hoist::{bounds_guard};
 use @vesper/codegen-seq-emit::strings::{emit_str_order, str_append, str_push_char, str_sub_str};
@@ -880,6 +883,13 @@ const FOREIGN_SOURCE_SCALAR_INOUT: u64 = 11;
 // kind.
 const FOREIGN_SOURCE_SPLIT: u64 = 12;
 const FOREIGN_PARAM_SCALAR_POINTER: u64 = 6;
+const FOREIGN_PARAM_PACKED_U32: u64 = 9;
+
+copy struct PackedU32Argument {
+    native: Value,
+    buffer: Value,
+    bytes: u64
+}
 // A refusable call's words: its `Result`'s size, `Err` tag and offset,
 // `Ok` tag and offset, and the `Ok` payload's copied size.
 const FOREIGN_REFUSAL: u64 = 1;
@@ -2516,6 +2526,7 @@ impl Body {
         let mut lent_ptrs: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut lent_buffers: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut lent_scalars: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut packed = ChunkSeq::new[PackedU32Argument]();
         let nargs = w.next();
         let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut ti: u64 = 0;
@@ -2741,6 +2752,11 @@ impl Body {
                 lent_scalars.push(scalar);
                 sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
                 args.push(buffer.id);
+            } else if form == FOREIGN_PARAM_PACKED_U32 {
+                let buffer = pack_u32_wire(inout b, in m, value, scalar);
+                packed.push(PackedU32Argument { native: value, buffer: buffer, bytes: scalar });
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                args.push(buffer.id);
             } else if form == FOREIGN_PARAM_POINTER {
                 // `ParameterType::Pointer` of a struct in its C layout:
                 // its address.
@@ -2872,6 +2888,9 @@ impl Body {
         } else {
             Value { id: invalid() }
         };
+        for argument in packed {
+            restore_u32_wire(inout b, argument.native, argument.buffer, argument.bytes);
+        }
         // Each scratch word copied back to its place (`foreign_copy_back`),
         // then each lent local loaded back and defined (`restores`).
         for k in 0..lent_buffers.len() {
