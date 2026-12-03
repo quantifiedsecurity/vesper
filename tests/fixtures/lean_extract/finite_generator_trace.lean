@@ -7,11 +7,11 @@ private inductive CountdownState where
 
 private def currentAt (start : Int64) : CountdownState → Option Int64
   | .start => some start
-  | .afterYield previous => some (previous + -1)
+  | .afterYield previous => some (previous + sourceStride)
   | .finished _ => none
 
 private def pollValue (current : Int64) : Option Int64 × CountdownState :=
-  if 0 < current then (some current, .afterYield current) else (none, .finished current)
+  if sourceThreshold < current then (some current, .afterYield current) else (none, .finished current)
 
 private def countdownPoll (start : Int64) (state : CountdownState) : Option Int64 × CountdownState :=
   match currentAt start state with
@@ -26,7 +26,7 @@ private def encodeCountdown : CountdownState → Frame
   | .finished current => ⟨fusedLabel, some current⟩
 
 private def countdownTree (current : Scalar) : PollResult :=
-  .compare (.literal 0) current
+  .compare (.literal sourceThreshold.toInt) current
     (.returned (some current) ⟨countdownResume, some current⟩)
     (.returned none ⟨fusedLabel, some current⟩)
 
@@ -43,7 +43,7 @@ theorem compiled_countdown_first_poll (start : Int64) :
 
 private theorem compiled_resumed_tree :
     pollTree emittedCountdown false countdownResume true =
-      countdownTree (.wrappingAdd .initialSaved (.literal (-1))) := by decide
+      countdownTree (.wrappingAdd .initialSaved (.literal sourceStride.toInt)) := by decide
 
 private theorem observe_countdown_tree (inputs : Inputs) (current : Scalar) (value : Int64)
     (evaluated : current.eval inputs = some value) :
@@ -51,14 +51,15 @@ private theorem observe_countdown_tree (inputs : Inputs) (current : Scalar) (val
       if decide (0 < value) then some (some value, ⟨countdownResume, some value⟩)
       else some (none, ⟨fusedLabel, some value⟩) := by
   have zero : (Scalar.literal 0).eval inputs = some 0 := rfl
-  simp only [countdownTree, PollResult.observe, zero, evaluated, Option.mapM_some, Option.mapM_none]
+  change (PollResult.compare (.literal 0) current _ _).observe inputs = _
+  simp only [PollResult.observe, zero, evaluated, Option.mapM_some, Option.mapM_none]
   rfl
 
 private theorem observe_poll_value (value : Int64) :
     (if decide (0 < value) then some (some value, ⟨countdownResume, some value⟩)
       else some (none, ⟨fusedLabel, some value⟩)) =
     some ((pollValue value).1, encodeCountdown (pollValue value).2) := by
-  by_cases positive : 0 < value <;> simp [pollValue, encodeCountdown, positive]
+  by_cases positive : 0 < value <;> simp [pollValue, sourceThreshold, encodeCountdown, positive]
 
 private theorem countdown_poll_agrees (start : Int64) (state : CountdownState) :
     pollFrame emittedCountdown false start 0 (encodeCountdown state) =
@@ -71,14 +72,12 @@ private theorem countdown_poll_agrees (start : Int64) (state : CountdownState) :
   | afterYield previous =>
     change (pollTree emittedCountdown false countdownResume true).observe ⟨start, 0, some previous⟩ = _
     rw [compiled_resumed_tree]
-    have negativeOne : Int64.ofInt (-1) = (-1 : Int64) := by decide
-    have decremented : (Scalar.wrappingAdd .initialSaved (.literal (-1))).eval
-        ⟨start, 0, some previous⟩ = some (previous + -1) := by
-      calc
-        _ = some (previous + Int64.ofInt (-1)) := rfl
-        _ = _ := congrArg (fun delta => some (previous + delta)) negativeOne
+    have decremented : (Scalar.wrappingAdd .initialSaved (.literal sourceStride.toInt)).eval
+        ⟨start, 0, some previous⟩ = some (previous + sourceStride) := by
+      change some (previous + Int64.ofInt sourceStride.toInt) = _
+      rw [Int64.ofInt_toInt]
     rw [observe_countdown_tree _ _ _ decremented]
-    exact observe_poll_value (previous + -1)
+    exact observe_poll_value (previous + sourceStride)
   | finished _ => rfl
 
 theorem compiled_countdown_trace (start : Int64) (count : Nat) :
@@ -103,7 +102,7 @@ private theorem exact_countdown (start : Int64) (n : Nat) (state : CountdownStat
   | zero =>
     have isZero : current = 0 := Int64.toInt.inj (by simpa [Int64.toInt_zero] using value)
     subst current
-    simp [sourceTrace, countdownItems, countdownPoll, pollValue, atCurrent]
+    simp [sourceTrace, countdownItems, countdownPoll, pollValue, sourceThreshold, atCurrent]
   | succ n ih =>
     have positive : 0 < current := by
       rw [Int64.lt_iff_toInt_lt, Int64.toInt_zero, value]
@@ -119,7 +118,9 @@ private theorem exact_countdown (start : Int64) (n : Nat) (state : CountdownStat
       rw [← value, Int64.ofInt_toInt]
     have rest := ih (.afterYield current) (current + -1) rfl decrement
     rw [sourceTrace]
-    simp only [countdownPoll, atCurrent, pollValue, ite_eq_left positive, countdownItems]
+    have emit : pollValue current = (some current, .afterYield current) :=
+      if_pos (show sourceThreshold < current from positive)
+    simp only [countdownPoll, atCurrent, emit, countdownItems]
     change (some current :: (sourceTrace (countdownPoll start) (n + 1) (.afterYield current)).1,
       (sourceTrace (countdownPoll start) (n + 1) (.afterYield current)).2) = _
     rw [rest]

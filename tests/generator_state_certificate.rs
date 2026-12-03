@@ -1,8 +1,13 @@
 //! Check frame phase, resume dispatch, and cyclic poll traces from checked PlaceIR.
 //!
-//! The trusted Rust projection checks the captured selector and the
-//! operations used by this pure scalar fixture. Lean checks all branch and
-//! back edges of the resulting graph independently of any one execution's path.
+//! Rust projects the parsed source and checked PlaceIR independently. Lean
+//! checks poll observations across branch and back edges of each projected
+//! graph for arbitrary capture values. To validate another pure generator,
+//! set `VESPER_GENERATOR_CERT_SOURCE` to a file defining a single generator
+//! with parameters `(enabled: bool, low: i64, high: i64)` and run
+//! `cargo test --test generator_state_certificate lean_validates_surface_yields`.
+//! Accepted bodies sequence scalar yields, branch on `enabled`, and optionally
+//! enclose a productive period in `while enabled`.
 use std::{
     collections::{BTreeMap, VecDeque},
     fmt::Write as _,
@@ -10,7 +15,10 @@ use std::{
     process::{Command, Stdio},
 };
 use vesper::{
-    ast::{GENERATOR_STATE_FIELD, Literal, Pass, Pattern, PatternKind, Type},
+    ast::{
+        Expr, ExprKind, GENERATOR_STATE_FIELD, Item, Literal, Pass, Pattern, PatternKind,
+        Statement, Type,
+    },
     check,
     ir::{self, Block, FunctionIr, Instruction, Op, Terminator, ValueId},
     parser,
@@ -54,6 +62,7 @@ const START_CAPTURE: &str = "start";
 const SAVED_FIELD: &str = "$generator_slot_0";
 const WRAPPING_ADD: &str = "wrapping_add";
 const SIGNED_LESS: &str = "<";
+const YIELD_MARKER: &str = "$generator_yield";
 const COUNTDOWN: &str = r#"
 gen fn countdown(start: i64) -> i64 {
     let mut current = start;
@@ -725,6 +734,7 @@ private def tallyEntry : Int := {initial}
 
 #[test]
 fn lean_proves_compiled_countdown_terminates_and_fuses() {
+    let (threshold, stride) = project_counted_loop(COUNTDOWN);
     let program = lower(COUNTDOWN);
     let initial = initial_resume(
         &program.functions["countdown"],
@@ -780,11 +790,314 @@ private def reversedGuard : Graph := {reversed}
 private def countdownEntry : Int := {initial}
 private def countdownResume : Int := {resume}
 private def fusedLabel : Int := {FUSED_PC}
+private def sourceThreshold : Int64 := {threshold}
+private def sourceStride : Int64 := {stride}
 {}"#,
         include_str!("fixtures/lean_extract/finite_generator_trace.lean")
     )
     .unwrap();
     check_lean(&source);
+}
+
+// Identify a mutable induction variable by its binding: capture -> local,
+// guard, yielded value and resumed wrapping update must all refer to it.
+// The threshold and stride used by the source semantics come from this AST.
+fn project_counted_loop(source: &str) -> (i128, i128) {
+    let parsed = parser::parse_surface_cst(source, Default::default(), true).unwrap();
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let [Item::Function(f)] = parsed.module.items.as_slice() else {
+        panic!("expected one generator")
+    };
+    let [start] = f.params.as_slice() else {
+        panic!("expected one initial count")
+    };
+    assert_eq!(start.ty, Type::named("i64"));
+    let Some(Expr {
+        kind: ExprKind::Block { statements, tail },
+        ..
+    }) = f.body.as_ref()
+    else {
+        panic!("expected generator body")
+    };
+    let (binding, loop_expr) = match (statements.as_slice(), tail.as_deref()) {
+        ([binding], Some(tail)) | ([binding, Statement::Expr(tail)], None) => (binding, tail),
+        _ => panic!("expected a binding and a loop"),
+    };
+    let Statement::Let {
+        pat,
+        value,
+        mutable: true,
+        ..
+    } = binding
+    else {
+        panic!("expected mutable binding")
+    };
+    let PatternKind::Bind(current) = &pat.kind else {
+        panic!("expected simple binding")
+    };
+    assert!(matches!(&value.kind, ExprKind::Name(name) if *name == start.name));
+    let is_current = |e: &Expr| matches!(&e.kind, ExprKind::Name(name) if name == current);
+    let ExprKind::Loop(guard) = &loop_expr.kind else {
+        panic!("expected while loop")
+    };
+    let ExprKind::If {
+        condition,
+        then,
+        otherwise: Some(exit),
+    } = &guard.kind
+    else {
+        panic!("expected while condition")
+    };
+    assert!(matches!(exit.kind, ExprKind::Break(None)));
+    let ExprKind::Binary(op, limit, tested) = &condition.kind else {
+        panic!("expected comparison")
+    };
+    assert_eq!(op.as_str(), SIGNED_LESS);
+    assert!(is_current(tested));
+    let ExprKind::Literal(Literal::Int(threshold)) = limit.kind else {
+        panic!("expected literal threshold")
+    };
+    let ExprKind::Block {
+        statements,
+        tail: None,
+    } = &then.kind
+    else {
+        panic!("expected loop body")
+    };
+    let [Statement::Expr(emit), Statement::Expr(update)] = statements.as_slice() else {
+        panic!("expected yield and update")
+    };
+    assert!(
+        matches!(&emit.kind, ExprKind::Unary(marker, item) if marker == YIELD_MARKER && is_current(item))
+    );
+    let ExprKind::Assign(op, dest, rhs) = &update.kind else {
+        panic!("expected resumed assignment")
+    };
+    assert!(op == "=" && is_current(dest));
+    let ExprKind::Call {
+        callee,
+        types,
+        args,
+    } = &rhs.kind
+    else {
+        panic!("expected wrapping update")
+    };
+    assert!(
+        matches!(&callee.kind, ExprKind::Name(name) if name == WRAPPING_ADD) && types.is_empty()
+    );
+    let [lhs, stride] = args.as_slice() else {
+        panic!("expected two operands")
+    };
+    assert!(is_current(&lhs.expr));
+    let ExprKind::Literal(Literal::Int(stride)) = stride.expr.kind else {
+        panic!("expected literal stride")
+    };
+    (threshold, stride)
+}
+
+// The surface parse keeps yields in lexical order, before frame synthesis.
+// Translate only the source fragment modeled in GeneratorPollTrace.lean.
+fn project_yield_value(expr: &Expr) -> String {
+    match &expr.kind {
+        ExprKind::Literal(Literal::Int(n)) => format!("(.literal ({n}))"),
+        ExprKind::Name(name) if name == LOW_CAPTURE => ".low".into(),
+        ExprKind::Name(name) if name == HIGH_CAPTURE => ".high".into(),
+        ExprKind::Call {
+            callee,
+            types,
+            args,
+        } if matches!(&callee.kind, ExprKind::Name(name) if name == WRAPPING_ADD)
+            && types.is_empty() =>
+        {
+            let [left, right] = args.as_slice() else {
+                panic!("wrapping_add takes two operands")
+            };
+            format!(
+                "(.wrappingAdd {} {})",
+                project_yield_value(&left.expr),
+                project_yield_value(&right.expr)
+            )
+        }
+        _ => panic!("unsupported source scalar: {:?}", expr.kind),
+    }
+}
+
+fn project_yield_body(expr: &Expr) -> String {
+    match &expr.kind {
+        ExprKind::Block { statements, tail } => {
+            let mut rest = tail
+                .as_deref()
+                .map_or_else(|| ".done".into(), project_yield_body);
+            for stmt in statements.iter().rev() {
+                let Statement::Expr(statement) = stmt else {
+                    panic!("unexpected binding in immutable generator")
+                };
+                rest = format!("(.seq {} {rest})", project_yield_body(statement));
+            }
+            rest
+        }
+        ExprKind::Unary(op, expr) if op == YIELD_MARKER => {
+            format!("(.emit {})", project_yield_value(expr))
+        }
+        ExprKind::If {
+            condition,
+            then,
+            otherwise,
+        } if matches!(&condition.kind, ExprKind::Name(name) if name == FLAG_CAPTURE) => {
+            let otherwise = otherwise
+                .as_deref()
+                .map_or_else(|| ".done".into(), project_yield_body);
+            format!("(.branch {} {otherwise})", project_yield_body(then))
+        }
+        _ => panic!("unsupported source generator body: {:?}", expr.kind),
+    }
+}
+
+struct SourceYields {
+    name: String,
+    body: String,
+    repeats_while_enabled: bool,
+}
+
+fn surface_generator_body(source: &str) -> SourceYields {
+    let parsed = parser::parse_surface_cst(source, Default::default(), true).unwrap();
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let [Item::Function(function)] = parsed.module.items.as_slice() else {
+        panic!("expected the source generator before frame synthesis");
+    };
+    let parameters: Vec<_> = function
+        .params
+        .iter()
+        .map(|p| (p.name.as_str(), p.ty.clone()))
+        .collect();
+    assert_eq!(
+        parameters,
+        [
+            (FLAG_CAPTURE, Type::named("bool")),
+            (LOW_CAPTURE, Type::named("i64")),
+            (HIGH_CAPTURE, Type::named("i64")),
+        ]
+    );
+    let body = function.body.as_ref().unwrap();
+    // A parsed while has an explicit break in the false arm of its guard.
+    let top = match &body.kind {
+        ExprKind::Block { statements, tail } if statements.is_empty() => tail.as_deref(),
+        ExprKind::Block { statements, tail } if tail.is_none() => match statements.as_slice() {
+            [Statement::Expr(only)] => Some(only),
+            _ => None,
+        },
+        _ => None,
+    };
+    let period = top.and_then(|expr| match &expr.kind {
+        ExprKind::Loop(guard) => match &guard.kind {
+            ExprKind::If {
+                condition,
+                then,
+                otherwise,
+            } if matches!(&condition.kind, ExprKind::Name(name) if name == FLAG_CAPTURE)
+                && otherwise
+                    .as_deref()
+                    .is_some_and(|e| matches!(e.kind, ExprKind::Break(None))) =>
+            {
+                Some(then.as_ref())
+            }
+            _ => None,
+        },
+        _ => None,
+    });
+    SourceYields {
+        name: function.name.clone(),
+        body: project_yield_body(period.unwrap_or(body)),
+        repeats_while_enabled: period.is_some(),
+    }
+}
+
+fn source_certificate(input: &str) -> String {
+    let SourceYields {
+        name,
+        body,
+        repeats_while_enabled,
+    } = surface_generator_body(input);
+    let compiled = lower(input);
+    let frame = format!("_generator_frame_{name}");
+    let initial = initial_resume(
+        &compiled.functions[&name],
+        &frame,
+        &[FLAG_CAPTURE, LOW_CAPTURE, HIGH_CAPTURE],
+        false,
+    );
+    let next = &compiled.functions[&format!("{frame}::next")];
+    let graph = project_poll_trace(next, &frame);
+    let mut source = include_str!("../lean/GeneratorPollTrace.lean").to_owned();
+    writeln!(
+        source,
+        r#"
+open Vesper.Generator.PollTrace
+private def sourceBody : YieldBody := {body}
+private def sourceEntry : Int := {initial}
+private def compiledBody : Graph := {graph}
+"#
+    )
+    .unwrap();
+    if repeats_while_enabled {
+        writeln!(
+            source,
+            r#"
+private def period := sourceBody.items true
+private def loopPc := (scanPeriod compiledBody period sourceEntry).getD ({FUSED_PC})
+example (enabled : Bool) (low high : Int64) (count : Nat) :
+    (trace (poll compiledBody enabled low high) count sourceEntry).map Prod.fst =
+      some (whileTrace enabled period low high count) :=
+  while_generator_correspondence compiledBody period sourceEntry loopPc ({FUSED_PC})
+    (by decide) (by decide) (by decide) (by decide) enabled low high count
+"#
+        )
+        .unwrap();
+    } else {
+        writeln!(
+            source,
+            r#"
+example (enabled : Bool) (low high : Int64) (count : Nat) :
+    (trace (poll compiledBody enabled low high) count sourceEntry).map Prod.fst =
+      some (sourceYieldTrace low high count (sourceBody.items enabled)) :=
+  finite_generator_correspondence sourceBody compiledBody sourceEntry ({FUSED_PC})
+    (by decide) (by decide) enabled low high count
+"#
+        )
+        .unwrap();
+    }
+    source
+}
+
+#[test]
+fn lean_validates_surface_yields_against_lowered_control_flow() {
+    const BRANCHED: &str = r#"
+        gen fn sequence(enabled: bool, low: i64, high: i64) -> i64 {
+            yield low;
+            if enabled {
+                yield wrapping_add(low, high);
+                yield 17;
+            } else {
+                yield high;
+            }
+            yield wrapping_add(high, 1);
+        }
+    "#;
+    let mut source = source_certificate(BRANCHED);
+    // Keep the compiled graph fixed and change the source's first observable.
+    let changed = BRANCHED.replacen("yield low;", "yield high;", 1);
+    let wrong = surface_generator_body(&changed).body;
+    writeln!(source, r#"
+private def wrongBody : YieldBody := {wrong}
+example : validatesYields compiledBody true ({FUSED_PC}) (wrongBody.items true) sourceEntry = false :=
+  by decide
+"#).unwrap();
+    check_lean(&source);
+    check_lean(&source_certificate(ALTERNATE));
+    if let Some(path) = std::env::var_os("VESPER_GENERATOR_CERT_SOURCE") {
+        let input = std::fs::read_to_string(path).expect("cannot read generator source");
+        check_lean(&source_certificate(&input));
+    }
 }
 
 fn check_lean(source: &str) {
@@ -799,7 +1112,8 @@ fn check_lean(source: &str) {
         Ok(compiler) => compiler,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             assert!(
-                std::env::var_os("VESPER_LEAN").is_none(),
+                std::env::var_os("VESPER_LEAN").is_none()
+                    && std::env::var_os("VESPER_GENERATOR_CERT_SOURCE").is_none(),
                 "configured Lean is missing"
             );
             eprintln!("Lean validation skipped: install the pinned toolchain or set VESPER_LEAN");

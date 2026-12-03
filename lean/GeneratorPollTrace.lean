@@ -246,4 +246,183 @@ theorem trace_correspondence (encode : Source → State)
     rw [ih]
     rfl
 
+-- Surface terms for finite, affine generators over two immutable scalar
+-- captures and one Boolean. The source interpreter has no frame labels.
+inductive YieldExpr where
+  | literal (value : Int)
+  | low
+  | high
+  | wrappingAdd (left right : YieldExpr)
+
+def YieldExpr.eval (low high : Int64) : YieldExpr → Int64
+  | .literal value => Int64.ofInt value
+  | .low => low
+  | .high => high
+  | .wrappingAdd l r => l.eval low high + r.eval low high
+
+def YieldExpr.symbolic : YieldExpr → Scalar
+  | .literal value => .literal value
+  | .low => .captured .low
+  | .high => .captured .high
+  | .wrappingAdd l r => .wrappingAdd l.symbolic r.symbolic
+
+private theorem eval_symbolic (e : YieldExpr) (low high : Int64) :
+    e.symbolic.eval ⟨low, high, none⟩ = some (e.eval low high) := by
+  induction e <;> simp_all [YieldExpr.symbolic, YieldExpr.eval, Scalar.eval]
+
+inductive YieldBody where
+  | done
+  | emit (value : YieldExpr)
+  | seq (first rest : YieldBody)
+  | branch (yes no : YieldBody)
+
+def YieldBody.items (enabled : Bool) : YieldBody → List YieldExpr
+  | .done => []
+  | .emit value => [value]
+  | .seq first rest => first.items enabled ++ rest.items enabled
+  | .branch yes no => if enabled then yes.items enabled else no.items enabled
+
+-- Follow the emitted continuations, checking both the payload expression
+-- and absence of spills. After the last item require an absorbing empty poll.
+def validatesYields (graph : Graph) (enabled : Bool) (fused : Int) :
+    List YieldExpr → Int → Bool
+  | [], resume =>
+    let finished := PollResult.returned none ⟨fused, none⟩
+    pollTree graph enabled resume false == finished &&
+      pollTree graph enabled fused false == finished
+  | value :: rest, resume =>
+    match pollTree graph enabled resume false with
+    | .returned (some actual) ⟨next, none⟩ =>
+      actual == value.symbolic && validatesYields graph enabled fused rest next
+    | _ => false
+
+def sourceYieldTrace (low high : Int64) : Nat → List YieldExpr → List (Option Int64)
+  | 0, _ => []
+  | n + 1, [] => none :: sourceYieldTrace low high n []
+  | n + 1, x :: xs => some (x.eval low high) :: sourceYieldTrace low high n xs
+
+private theorem validated_trace (g : Graph) (enabled : Bool) (fused : Int)
+    (low high : Int64) (count : Nat) (xs : List YieldExpr) (resume : Int)
+    (valid : validatesYields g enabled fused xs resume = true) :
+    (trace (poll g enabled low high) count resume).map Prod.fst =
+      some (sourceYieldTrace low high count xs) := by
+  induction count generalizing xs resume with
+  | zero => rfl
+  | succ n ih =>
+    cases xs with
+    | nil =>
+      simp only [validatesYields, Bool.and_eq_true, beq_iff_eq] at valid
+      have step : poll g enabled low high resume = some (none, fused) := by
+        simp [poll, pollFrame, valid.1, PollResult.observe]
+      have again : validatesYields g enabled fused [] fused = true := by
+        simp [validatesYields, valid.2]
+      have tail := ih [] fused again
+      cases h : trace (poll g enabled low high) n fused with
+      | none => simp [h] at tail
+      | some p => simpa [trace, step, h, sourceYieldTrace] using (show
+          p.1 = sourceYieldTrace low high n [] from by simpa [h] using tail)
+    | cons x xs =>
+      simp only [validatesYields] at valid
+      split at valid <;> try contradiction
+      rename_i actual next tree
+      simp only [Bool.and_eq_true, beq_iff_eq] at valid
+      have step : poll g enabled low high resume = some (some (x.eval low high), next) := by
+        simp [poll, pollFrame, tree, valid.1, PollResult.observe, eval_symbolic]
+      have tail := ih xs next valid.2
+      cases h : trace (poll g enabled low high) n next with
+      | none => simp [h] at tail
+      | some p => simpa [trace, step, h, sourceYieldTrace] using (show
+          p.1 = sourceYieldTrace low high n xs from by simpa [h] using tail)
+
+-- For any source in this fragment and any projected lowering that passes
+-- the decidable checks, every poll (including all polls after completion)
+-- agrees for all captured machine integers and both branches.
+theorem finite_generator_correspondence (body : YieldBody) (g : Graph) (entry fused : Int)
+    (yes : validatesYields g true fused (body.items true) entry = true)
+    (no : validatesYields g false fused (body.items false) entry = true)
+    (enabled : Bool) (low high : Int64) (count : Nat) :
+    (trace (poll g enabled low high) count entry).map Prod.fst =
+      some (sourceYieldTrace low high count (body.items enabled)) := by
+  cases enabled
+  · exact validated_trace g false fused low high count _ entry no
+  · exact validated_trace g true fused low high count _ entry yes
+
+-- Check a productive period, retaining its end PC so the caller can certify
+-- both a cold entry and the back edge without assigning source-level labels.
+def scanPeriod (g : Graph) : List YieldExpr → Int → Option Int
+  | [], pc => some pc
+  | x :: xs, pc => do
+    let .returned (some actual) ⟨next, none⟩ := pollTree g true pc false | none
+    if actual != x.symbolic then none else
+      scanPeriod g xs next
+
+private theorem scan_cons (g : Graph) (x : YieldExpr) (xs : List YieldExpr) (pc stop : Int)
+    (ok : scanPeriod g (x :: xs) pc = some stop) :
+    ∃ next, (∀ low high, poll g true low high pc = some (some (x.eval low high), next)) ∧
+      scanPeriod g xs next = some stop := by
+  simp only [scanPeriod] at ok
+  split at ok <;> try contradiction
+  rename_i actual next tree
+  by_cases h : actual = x.symbolic
+  · exact ⟨next, fun low high => by
+        simp [poll, pollFrame, tree, h, PollResult.observe, eval_symbolic],
+      by simpa [h] using ok⟩
+  · simp [h] at ok
+
+def periodTrace (low high : Int64) (first : YieldExpr) (rest : List YieldExpr) :
+    Nat → List YieldExpr → List (Option Int64)
+  | 0, _ => []
+  | n + 1, [] => some (first.eval low high) :: periodTrace low high first rest n rest
+  | n + 1, x :: xs => some (x.eval low high) :: periodTrace low high first rest n xs
+
+theorem periodic_generator_correspondence (g : Graph) (first : YieldExpr)
+    (rest : List YieldExpr) (loopPc : Int)
+    (cycle : scanPeriod g (first :: rest) loopPc = some loopPc)
+    (low high : Int64) (count : Nat) (suffix : List YieldExpr) (pc : Int)
+    (valid : scanPeriod g suffix pc = some loopPc) :
+    (trace (poll g true low high) count pc).map Prod.fst =
+      some (periodTrace low high first rest count suffix) := by
+  induction count generalizing suffix pc with
+  | zero => rfl
+  | succ n ih =>
+    have step {x : YieldExpr} {xs : List YieldExpr}
+        (ok : scanPeriod g (x :: xs) pc = some loopPc) :
+        (trace (poll g true low high) (n + 1) pc).map Prod.fst =
+          some (some (x.eval low high) :: periodTrace low high first rest n xs) := by
+      obtain ⟨next, obs, following⟩ := scan_cons g x xs pc loopPc ok
+      have tail := ih xs next following
+      cases h : trace (poll g true low high) n next with
+      | none => simp [h] at tail
+      | some p => simpa [trace, obs, h] using (show
+          p.1 = periodTrace low high first rest n xs from by simpa [h] using tail)
+    cases suffix with
+    | nil =>
+      have eq : pc = loopPc := by simpa [scanPeriod] using valid
+      exact step (eq ▸ cycle)
+    | cons x xs => exact step valid
+
+def whileTrace (enabled : Bool) (period : List YieldExpr) (low high : Int64) (count : Nat) :
+    List (Option Int64) :=
+  if enabled then
+    match period with
+    | [] => []
+    | first :: rest => periodTrace low high first rest count period
+  else sourceYieldTrace low high count []
+
+theorem while_generator_correspondence (g : Graph) (period : List YieldExpr)
+    (entry loopPc fused : Int) (productive : period ≠ [])
+    (firstCycle : scanPeriod g period entry = some loopPc)
+    (nextCycle : scanPeriod g period loopPc = some loopPc)
+    (stopped : validatesYields g false fused [] entry = true)
+    (enabled : Bool) (low high : Int64) (count : Nat) :
+    (trace (poll g enabled low high) count entry).map Prod.fst =
+      some (whileTrace enabled period low high count) := by
+  cases enabled with
+  | false => exact validated_trace g false fused low high count [] entry stopped
+  | true =>
+    cases period with
+    | nil => contradiction
+    | cons x xs =>
+      exact periodic_generator_correspondence g x xs loopPc nextCycle low high count _ entry firstCycle
+
 end Vesper.Generator.PollTrace
