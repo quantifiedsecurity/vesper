@@ -719,8 +719,11 @@ impl SyntaxBuilder {
     }
 }
 
-// Fields of earlier non-generic records.
-type RecordFields = std::collections::BTreeMap<String, std::collections::BTreeMap<String, Type>>;
+struct RecordSignature {
+    parameters: Vec<String>,
+    fields: std::collections::BTreeMap<String, Type>,
+}
+type RecordFields = std::collections::BTreeMap<String, RecordSignature>;
 
 struct Parser<'a> {
     surface: bool,
@@ -750,7 +753,7 @@ struct Parser<'a> {
     /// Further items of the latest declaration: the member constants of a
     /// value enum after its first (see [`Parser::value_enum`]).
     extra_items: Vec<Item>,
-    function_results: std::collections::BTreeMap<String, Type>,
+    function_results: generators::FunctionResults,
     record_fields: RecordFields,
     /// The number of suspensions in the current generator, if any.
     generator_suspensions: Option<usize>,
@@ -1438,20 +1441,24 @@ impl<'a> Parser<'a> {
                 Item::Adt(adt)
                     if !self.surface
                         && !adt.is_enum
-                        && adt.generics.is_empty()
+                        && adt.generics.iter().all(|parameter| !parameter.row)
                         && let Some(variant) = adt.variants.first() =>
                 {
                     self.record_fields.insert(
                         adt.name.clone(),
-                        variant
-                            .fields
-                            .iter()
-                            .map(|field| (field.name.clone(), field.ty.clone()))
-                            .collect(),
+                        RecordSignature {
+                            parameters: adt.generics.iter().map(|p| p.name.clone()).collect(),
+                            fields: variant
+                                .fields
+                                .iter()
+                                .map(|field| (field.name.clone(), field.ty.clone()))
+                                .collect(),
+                        },
                     );
                 }
                 Item::Function(function) if function.generics.is_empty() => {
                     self.function_results
+                        .known
                         .insert(function.name.clone(), function.result.clone());
                 }
                 Item::Impl {
@@ -1460,7 +1467,7 @@ impl<'a> Parser<'a> {
                     methods,
                 } if generics.is_empty() => {
                     for method in methods.iter().filter(|method| method.generics.is_empty()) {
-                        self.function_results.insert(
+                        self.function_results.known.insert(
                             format!("{}::{}", ty.name(), method.name),
                             method.result.clone(),
                         );

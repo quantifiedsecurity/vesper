@@ -66,6 +66,7 @@ impl Parser<'_> {
                 && matches!(self.nth(2), K::LParen | K::LBrace))
             || (self.at_word(0, "break") && !self.bound_values.contains("break"))
             || self.at_continue()
+            || self.at_yield()
         {
             return false;
         }

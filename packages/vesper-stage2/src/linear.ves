@@ -1110,19 +1110,35 @@ fn add_argument_loan(inout lc: Lc, index: u64, in path: ChunkSeq[LoanStep], excl
     add_loan(inout lc, index, in path, exclusive, LoanKind::Argument);
 }
 
-fn reserve_sequence_iteration(inout lc: Lc, index: u64) {
-    let root = ChunkSeq::new[LoanStep]();
-    add_loan(inout lc, index, in root, false, LoanKind::SequenceIteration);
+fn check_scoped_loan_root(inout lc: Lc, root: u32, e: Ex) {
+    if lc.loans.len() == 0 {
+        return;
+    }
+    let path = ChunkSeq::new[LoanStep]();
+    check_scoped_path(inout lc, root, in path, e);
 }
 
-fn check_scoped_loan_root(inout lc: Lc, root: u32, e: Ex) {
+fn check_scoped_loan_place(in c: Ctx, inout lc: Lc, in a: Ast, id: u64) {
+    if lc.loans.len() == 0 {
+        return;
+    }
+    let mut path = ChunkSeq::new[LoanStep]();
+    let root = argument_place(in c.names, in a, id, inout path);
+    check_scoped_path(inout lc, root, in path, a.ex(id));
+}
+
+fn check_scoped_path(inout lc: Lc, root: u32, in path: ChunkSeq[LoanStep], e: Ex) {
     if lc.loans.len() == 0 || lc.fault.code != LinearCode::None {
         return;
     }
     let index = find(in lc, root);
     for i in 0..lc.loans.len() {
         if let Option::Some(loan) = lc.loans.try_get(i) {
-            if loan.kind != LoanKind::Argument && loan.binding == index {
+            if loan.kind != LoanKind::Argument
+                && loan.binding == index
+                && (loan.kind != LoanKind::SequenceIteration
+                    || loan_paths_overlap(in lc, loan, in path))
+            {
                 let mut entry = binding(in lc, index);
                 entry.s0 = e.s0;
                 entry.s1 = e.s1;
@@ -1360,7 +1376,10 @@ fn clause_binds_resume(in lc: Lc, in a: Ast, clause: Cl) -> bool {
     if lc.resume == NONE64 {
         return false;
     }
-    let symbol = binding(in lc, lc.resume).name;
+    clause_binds_name(in a, clause, binding(in lc, lc.resume).name)
+}
+
+fn clause_binds_name(in a: Ast, clause: Cl, symbol: u32) -> bool {
     for i in 0..clause.pattern_count {
         if pattern_binds_symbol(in a, a.x(add(clause.pattern_start, i)), symbol) {
             return true;
@@ -1805,19 +1824,23 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
             move_source || (iter.kind != X_NAME && iter.kind != X_FIELD)
         );
         let loan_mark = lc.loans.len();
+        let mut sequence_path = ChunkSeq::new[LoanStep]();
+        let step_mark = lc.loan_steps.len();
+        let iter_ty = c.world.expr_type(iter.s0, iter.s1);
         let borrow_source = if lc.sequence_probe
-            && iter.kind == X_NAME
-            && is_seq_type(in c, c.world.expr_type(iter.s0, iter.s1))
+            && place_root(in a, e.b) != NONE32
+            && (is_seq_type(in c, iter_ty) || c.types.kind(iter_ty) == TyKind::Tuple)
         {
-            find(in lc, n32(iter.a))
+            find(in lc, argument_place(in c.names, in a, e.b, inout sequence_path))
         } else {
             NONE64
         };
         if borrow_source != NONE64 {
-            reserve_sequence_iteration(inout lc, borrow_source);
+            add_loan(inout lc, borrow_source, in sequence_path, false, LoanKind::SequenceIteration);
         }
         walk_loop(inout c, inout lc, in a, e.a, e.c, true, site.is_some(), must_exhaust);
         lc.loans.truncate(loan_mark);
+        lc.loan_steps.truncate(step_mark);
         if borrow_source != NONE64 && lc.fault.code == LinearCode::None {
             lc.sequence_loops.push(SequenceLoop { start: e.s0, end: e.s1 });
         }
@@ -1846,7 +1869,12 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         forget(inout c, inout lc, in a, e.c);
     } else if k == X_HANDLE {
         let handler = a.handler(e.a);
-        if let Option::Some(call) = checked_generator_poll_handler(inout c, in lc, in a, handler) {
+        if let Option::Some(call) = checked_generator_poll_handler(
+            inout c,
+            inout lc,
+            in a,
+            handler
+        ) {
             walk_call(inout c, inout lc, in a, call, true);
             return;
         }
@@ -1911,11 +1939,26 @@ fn returns_clause_payload(in names: Names, in a: Ast, clause: Cl, in constructor
 
 // The handler either packages an already-discharged failure, or resumes
 // immediately and returns the generator's result unchanged.
-fn checked_generator_poll_handler(inout c: Ctx, in lc: Lc, in a: Ast, handler: Hd) -> Option[Ex] {
+fn checked_generator_poll_handler(
+    inout c: Ctx,
+    inout lc: Lc,
+    in a: Ast,
+    handler: Hd
+) -> Option[Ex] {
     if lc.linear_frames.len() == 0 || handler.label != 0 || handler.has_state {
         return Option::None;
     }
-    let call = handled_expression(in a, handler.body);
+    let mut handlers = ChunkSeq::new[Hd]();
+    handlers.push(handler);
+    let mut call = handled_expression(in a, handler.body);
+    while call.kind == X_HANDLE {
+        let nested = a.handler(call.a);
+        if nested.label != 0 || nested.has_state {
+            return Option::None;
+        }
+        handlers.push(nested);
+        call = handled_expression(in a, nested.body);
+    }
     if call.kind != X_CALL || call.n != 0 {
         return Option::None;
     }
@@ -1969,7 +2012,7 @@ fn checked_generator_poll_handler(inout c: Ctx, in lc: Lc, in a: Ast, handler: H
         Option::None => return Option::None,
     };
     let row = c.types.row(method.effects);
-    if row.n != 1
+    if w(row.n) != handlers.len()
         || row.tail != 0
         || mode_of(inout c.types, in c.names, in c.world, method.result, in lc.bounds)
             != TyMode::Copy
@@ -1977,9 +2020,6 @@ fn checked_generator_poll_handler(inout c: Ctx, in lc: Lc, in a: Ast, handler: H
         return Option::None;
     }
     let effect = c.types.effect_at(w(row.a));
-    if effect.name != handler.eff_name || effect.label != 0 {
-        return Option::None;
-    }
     // Drain's generated failure branch consumes the cursor. Audit its
     // underlying step, including calls made after the capture is gone.
     let next = if borrows {
@@ -2004,16 +2044,30 @@ fn checked_generator_poll_handler(inout c: Ctx, in lc: Lc, in a: Ast, handler: H
     if next.effects != method.effects {
         return Option::None;
     }
-    if effect.name != c.names.lookup(in FAIL_NAME.as_bytes()) {
-        return if effect.n == 0
-            && handler.arg_ty_count == 0
-            && verified_generator_step(inout c, in a, next, NONE32, method.effects)
-            && tail_resuming_handler(inout c, in a, handler)
-        {
-            Option::Some(call)
-        } else {
-            Option::None
-        };
+    if resumptive_generator_row(in c, method.effects) {
+        let mut covered = ChunkSeq::new[u32]();
+        for h in handlers {
+            if h.arg_ty_count != 0
+                || has_name(in covered, h.eff_name)
+                || !row_has_generator_effect(in c, method.effects, h.eff_name)
+                || !tail_resuming_handler(inout c, in a, h)
+                || !copy_handler_captures(inout c, inout lc, in a, h)
+            {
+                return Option::None;
+            }
+            covered.push(h.eff_name);
+        }
+        if verified_generator_step(inout c, in a, next, NONE32, method.effects) {
+            return Option::Some(call);
+        }
+        return Option::None;
+    }
+    if row.n != 1
+        || effect.label != 0
+        || effect.name != handler.eff_name
+        || effect.name != c.names.lookup(in FAIL_NAME.as_bytes())
+    {
+        return Option::None;
     }
     let error = n32(a.x(handler.arg_ty_start));
     if effect.n != 1
@@ -2037,6 +2091,37 @@ fn checked_generator_poll_handler(inout c: Ctx, in lc: Lc, in a: Ast, handler: H
     } else {
         Option::None
     }
+}
+
+// The poll check walks the cursor call directly. Operation clauses may
+// borrow their own parameters, but must not take any enclosing owner.
+fn copy_handler_captures(inout c: Ctx, inout lc: Lc, in a: Ast, handler: Hd) -> bool {
+    for i in 0..handler.op_count {
+        let clause = a.clause(add(inc(handler.return_clause), i));
+        let (names, known) = expression_free_names(
+            in a,
+            in c.names,
+            inout lc.free_names,
+            clause.body
+        );
+        if !known {
+            return false;
+        }
+        for name in names {
+            let index = find(in lc, name);
+            if index != NONE64 && !clause_binds_name(in a, clause, name) {
+                let entry = binding(in lc, index);
+                if entry.continuation
+                    || entry.ty == NONE32
+                    || mode_of(inout c.types, in c.names, in c.world, entry.ty, in lc.bounds)
+                        != TyMode::Copy
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn tail_resuming_handler(inout c: Ctx, in a: Ast, handler: Hd) -> bool {
@@ -2109,19 +2194,65 @@ fn transparent_resumption_handler(
 }
 
 fn tail_resuming_clause(inout c: Ctx, in a: Ast, clause: Cl) -> bool {
-    let call = handled_expression(in a, clause.body);
-    if clause.pattern_count == 0 || call.kind != X_CALL {
+    if clause.pattern_count == 0 {
         return false;
     }
     let resume = a.pt(a.x(add(clause.pattern_start, wrapping_sub(clause.pattern_count, 1))));
+    return resume.kind == Pat::Bind
+        && tail_resuming_body(inout c, in a, clause, clause.body, resume.a);
+}
+
+fn tail_resuming_body(inout c: Ctx, in a: Ast, clause: Cl, body: u64, resume: u64) -> bool {
+    let call = handled_expression(in a, body);
+    if call.kind == X_IF && call.c != NONE64 {
+        // Testing a boolean operation argument cannot move a captured owner
+        // or invoke another effect before the continuation is resumed.
+        let guard = a.ex(call.a);
+        if guard.kind == X_NAME {
+            for i in 0..wrapping_sub(clause.pattern_count, 1) {
+                let param = a.pt(a.x(add(clause.pattern_start, i)));
+                if param.kind == Pat::Bind && param.a == guard.a {
+                    return tail_resuming_body(inout c, in a, clause, call.b, resume)
+                        && tail_resuming_body(inout c, in a, clause, call.c, resume);
+                }
+            }
+        }
+        return false;
+    }
+    if call.kind != X_CALL {
+        return false;
+    }
     let callee = a.ex(call.a);
-    if resume.kind != Pat::Bind || callee.kind != X_NAME || callee.a != resume.a {
+    if callee.kind != X_NAME || callee.a != resume {
         return false;
     }
     let mut checked = ChunkSeq::new[u32]();
     for i in 0..call.n {
         let arg = a.x(inc(add(call.b, wrapping_mul(i, PAIR_WORDS))));
-        if !resumptive_expression(inout c, in a, arg, inout checked, 0, NONE32, NONE32) {
+        if !stays_in_resume_argument(in a, arg, resume)
+            || !resumptive_expression(inout c, in a, arg, inout checked, 0, NONE32, NONE32)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// A total callee alone cannot certify the evaluation of k's argument.
+// The argument must reach k without transferring control or retaining k.
+fn stays_in_resume_argument(in a: Ast, id: u64, resume: u64) -> bool {
+    let e = a.ex(id);
+    if e.kind == X_RETURN
+        || e.kind == X_BREAK
+        || e.kind == X_CONTINUE
+        || (e.kind == X_NAME && e.a == resume)
+    {
+        return false;
+    }
+    let mut kids = ChunkSeq::new[u64]();
+    children(in a, e, inout kids);
+    for child in kids {
+        if !stays_in_resume_argument(in a, child, resume) {
             return false;
         }
     }
@@ -2504,7 +2635,7 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_cal
         } else if has_scoped_loan(in lc) {
             let sequence = resolve_seq_call(inout c, in a, e, callee, false);
             if !sequence.matched || !sequence.has_receiver || sequence.receiver_pass != TyPass::In {
-                check_scoped_loan_root(inout lc, place_root(in a, callee.a), a.ex(callee.a));
+                check_scoped_loan_place(in c, inout lc, in a, callee.a);
             }
         }
         walk(inout c, inout lc, in a, callee.a, false);
@@ -2581,7 +2712,7 @@ fn resumptive_generator_method(inout c: Ctx, in a: Ast, name: u32) -> Option[(u3
         return Option::None;
     }
     let method = a.function(index);
-    if method.param_count != 1 || resumptive_generator_effect(in c, method.effects) == NONE32 {
+    if method.param_count != 1 || !resumptive_generator_row(in c, method.effects) {
         return Option::None;
     }
     let receiver = a.param(method.param_start);
@@ -2605,7 +2736,15 @@ fn resumptive_generator_method(inout c: Ctx, in a: Ast, name: u32) -> Option[(u3
 
 fn generator_body_resumption(inout c: Ctx, in a: Ast, function: u32, operation: u32) -> bool {
     if let Option::Some((_, pass, row)) = resumptive_generator_method(inout c, in a, function) {
-        return pass == TyPass::Inout && direct_generator_resumption(inout c, in a, operation, row);
+        if pass != TyPass::Inout {
+            return false;
+        }
+        let helper = a.fn_index(operation);
+        if helper != NONE64 {
+            let mut checked = ChunkSeq::new[u32]();
+            return resumptive_function(inout c, in a, a.function(helper), inout checked, 0, row);
+        }
+        return direct_generator_resumption(inout c, in a, operation, row);
     }
     false
 }
@@ -2633,7 +2772,7 @@ fn walk_resume(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, owner: u64) {
 // needs a pure signature and a check of the statically resolved transitive body.
 pub fn verified_resumptive_function(inout c: Ctx, in a: Ast, decl: FnR) -> bool {
     let mut checked = ChunkSeq::new[u32]();
-    resumptive_function(inout c, in a, decl, inout checked, 0)
+    resumptive_function(inout c, in a, decl, inout checked, 0, NONE32)
 }
 
 fn verified_generator_step(inout c: Ctx, in a: Ast, decl: FnR, failure: u32, row: u32) -> bool {
@@ -2646,10 +2785,12 @@ fn resumptive_function(
     in a: Ast,
     decl: FnR,
     inout checked: ChunkSeq[u32],
-    depth: u64
+    depth: u64,
+    handled_row: u32
 ) -> bool {
     if !decl.has_body
-        || !capability_only_signature(in c, in a, decl.effects)
+        || (!capability_only_signature(in c, in a, decl.effects)
+            && !generator_effect_subset(in c, decl.effects, handled_row))
         || depth >= RESUMPTIVE_CALL_DEPTH_BUDGET
     {
         return false;
@@ -2660,7 +2801,7 @@ fn resumptive_function(
     // A back edge visits the same function body, including all of its other
     // outgoing calls. The scan stops as soon as any of those paths is unsafe.
     checked.push(decl.name);
-    resumptive_expression(inout c, in a, decl.body, inout checked, inc(depth), NONE32, NONE32)
+    resumptive_expression(inout c, in a, decl.body, inout checked, inc(depth), NONE32, handled_row)
 }
 
 // Marker capabilities constrain code generation and have no operations
@@ -2746,7 +2887,14 @@ fn resumptive_expression(
             }
             let func = a.fn_index(name);
             if func != NONE64 {
-                if !resumptive_function(inout c, in a, a.function(func), inout checked, depth) {
+                if !resumptive_function(
+                    inout c,
+                    in a,
+                    a.function(func),
+                    inout checked,
+                    depth,
+                    handled_row
+                ) {
                     return false;
                 }
             } else if !is_constructor(in c, name)
@@ -2791,32 +2939,57 @@ fn direct_generator_failure(in c: Ctx, in a: Ast, call: Ex, name: u32, error: u3
     c.world.expr_type(value.s0, value.s1) == error
 }
 
-fn resumptive_generator_effect(in c: Ctx, row: u32) -> u32 {
+fn resumptive_generator_row(in c: Ctx, row: u32) -> bool {
     if row == NONE32 {
-        return NONE32;
+        return false;
     }
     let row = c.types.row(row);
-    if row.n != 1 || row.tail != 0 {
-        return NONE32;
+    if row.n == 0 || row.tail != 0 {
+        return false;
     }
-    let required = c.types.effect_at(w(row.a));
-    if required.label != 0
-        || required.n != 0
-        || !c.world.effect_row(c.world.effect_index(required.name)).linear
-    {
-        return NONE32;
+    for i in 0..w(row.n) {
+        let required = c.types.effect_at(add(w(row.a), i));
+        if required.label != 0
+            || required.n != 0
+            || !c.world.effect_row(c.world.effect_index(required.name)).linear
+        {
+            return false;
+        }
     }
-    required.name
+    true
+}
+
+fn row_has_generator_effect(in c: Ctx, row: u32, name: u32) -> bool {
+    let row = c.types.row(row);
+    for i in 0..w(row.n) {
+        if c.types.effect_at(add(w(row.a), i)).name == name {
+            return true;
+        }
+    }
+    false
+}
+
+fn generator_effect_subset(in c: Ctx, required: u32, handled: u32) -> bool {
+    if !resumptive_generator_row(in c, required) || !resumptive_generator_row(in c, handled) {
+        return false;
+    }
+    let row = c.types.row(required);
+    for i in 0..w(row.n) {
+        if !row_has_generator_effect(in c, handled, c.types.effect_at(add(w(row.a), i)).name) {
+            return false;
+        }
+    }
+    true
 }
 
 fn direct_generator_resumption(inout c: Ctx, in a: Ast, name: u32, row: u32) -> bool {
-    let required = resumptive_generator_effect(in c, row);
-    if required == NONE32 {
+    if !resumptive_generator_row(in c, row) {
         return false;
     }
     match find_eop(in a, inout c.names, name) {
         Option::Some((effect, _)) =>
-            effect.linear && effect.name == required && effect.generic_count == 0,
+            effect.linear && effect.generic_count == 0
+                && row_has_generator_effect(in c, row, effect.name),
         Option::None => false,
     }
 }
@@ -2957,7 +3130,7 @@ fn walk_arg(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8) {
         check_argument_write(in c.names, inout lc, in a, id, NONE64);
     }
     if pass == PASS_UNRESOLVED {
-        check_scoped_loan_root(inout lc, place_root(in a, id), a.ex(id));
+        check_scoped_loan_place(in c, inout lc, in a, id);
         walk(inout c, inout lc, in a, id, false);
         let e = a.ex(id);
         if e.kind == X_NAME {

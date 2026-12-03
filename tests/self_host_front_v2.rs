@@ -323,6 +323,8 @@ fn generator_syntax_matches_the_rust_cst() {
     ] {
         let difference = compare(source);
         assert!(difference.is_none(), "{source}: {difference:?}");
+        let difference = compare_surface(source, sugar_limits(), true);
+        assert!(difference.is_none(), "{source}: {difference:?}");
     }
 }
 

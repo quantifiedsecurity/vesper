@@ -95,7 +95,7 @@ pub(super) struct Lowered {
 pub(super) fn lower(
     header: Header<'_>,
     mut body: Expr,
-    function_results: &BTreeMap<String, Type>,
+    function_results: &FunctionResults,
     record_fields: &RecordFields,
 ) -> Result<Lowered, Diagnostic> {
     let Header {
@@ -773,10 +773,14 @@ fn contains_yield(value: &Expr) -> bool {
 }
 
 fn is_place(value: &Expr) -> bool {
+    place_root(value).is_some()
+}
+
+fn place_root(value: &Expr) -> Option<&str> {
     match &value.kind {
-        ExprKind::Name(_) => true,
-        ExprKind::Field(receiver, _) => is_place(receiver),
-        _ => false,
+        ExprKind::Name(root) => Some(root),
+        ExprKind::Field(receiver, _) => place_root(receiver),
+        _ => None,
     }
 }
 
@@ -830,7 +834,7 @@ fn hide(pattern: &Pattern, names: &mut Names) {
 struct Bindings<'a> {
     locals: BTreeMap<String, Local>,
     params: BTreeMap<String, (Type, Pass)>,
-    function_results: &'a BTreeMap<String, Type>,
+    function_results: &'a FunctionResults,
     record_fields: &'a RecordFields,
     ranges: BTreeMap<usize, RangeState>,
     generated_at: &'a Span,
@@ -841,7 +845,7 @@ struct Bindings<'a> {
 pub(super) fn infer_item_type(
     mut body: Expr,
     params: &[Param],
-    function_results: &BTreeMap<String, Type>,
+    function_results: &FunctionResults,
     record_fields: &RecordFields,
 ) -> Result<Type, Diagnostic> {
     let span = body.span.clone();
@@ -901,7 +905,7 @@ pub(super) fn infer_item_type(
 impl<'a> Bindings<'a> {
     fn new(
         params: &[Param],
-        function_results: &'a BTreeMap<String, Type>,
+        function_results: &'a FunctionResults,
         record_fields: &'a RecordFields,
         generated_at: &'a Span,
         item_type: Option<&'a Type>,
@@ -1176,24 +1180,30 @@ impl<'a> Bindings<'a> {
                     Type::Named(_, items) if chunk_seq => items.first(),
                     _ => fixed_array_item_type(&ty),
                 };
-                let can_index = match &iter.kind {
-                    ExprKind::Name(source) if chunk_seq => {
+                let can_index = match (place_root(iter), &iter.kind) {
+                    (_, ExprKind::Name(name))
+                        if matches!(ty, Type::Tuple(_))
+                            && self.locals.get(name).is_some_and(|local| !local.mutable) =>
+                    {
+                        true
+                    }
+                    (Some(source), _) if indexed_item.is_some() => {
                         if let Err(error) =
-                            self.check_named_sequence_loan(source, iter, pat, body, names)
+                            self.check_sequence_loan(source, iter, pat, body, names, chunk_seq)
                         {
                             self.loan_error = Some(error);
                             return;
                         }
                         true
                     }
-                    ExprKind::Name(name) => {
-                        matches!(ty, Type::Tuple(_)) && self.is_immutable_binding(name)
-                    }
-                    ExprKind::Tuple(_)
-                    | ExprKind::Call { .. }
-                    | ExprKind::Block { .. }
-                    | ExprKind::If { .. }
-                    | ExprKind::Match { .. } => true,
+                    (
+                        _,
+                        ExprKind::Tuple(_)
+                        | ExprKind::Call { .. }
+                        | ExprKind::Block { .. }
+                        | ExprKind::If { .. }
+                        | ExprKind::Match { .. },
+                    ) => true,
                     _ => false,
                 };
                 if let Some(item) = indexed_item
@@ -1552,32 +1562,33 @@ impl<'a> Bindings<'a> {
 
     fn method_result(&self, receiver: &Type, method: &str) -> Type {
         self.function_results
-            .get(&format!("{}::{method}", receiver.name()))
-            .cloned()
+            .method(receiver, method)
             .unwrap_or(Type::Infer)
     }
 
-    fn check_named_sequence_loan(
+    fn check_sequence_loan(
         &self,
         source: &str,
         iter: &Expr,
         pat: &Pattern,
         body: &mut Expr,
         names: &Names,
+        owns_sequence: bool,
     ) -> Result<(), Diagnostic> {
-        if !self.locals.contains_key(source)
-            || self
-                .params
-                .get(source)
-                .is_some_and(|(_, pass)| *pass != Pass::Sink)
-        {
+        // Only a sink parameter can own a ChunkSeq. An array may also
+        // reside in a copied parameter; the checker verifies the capture's mode.
+        let owned = self.params.get(source).map_or_else(
+            || self.locals.contains_key(source),
+            |(_, pass)| *pass == Pass::Sink || (!owns_sequence && *pass == Pass::In),
+        );
+        if !owned {
             return Err(Diagnostic::new(
                 "E0320",
                 "a suspended sequence loop needs a generator-owned local or sink capture",
                 iter.span.clone(),
             ));
         }
-        // The frame owns the sequence across suspensions. Reserve its binding
+        // The frame owns the sequence across suspensions. Reserve its place
         // for the whole original body, since the generated per-poll borrows do
         // not themselves enforce the source-level iteration loan.
         let mut scope = names.clone();
@@ -1585,7 +1596,8 @@ impl<'a> Bindings<'a> {
             scope.entry(name.clone()).or_insert_with(|| name.clone());
         }
         hide(pat, &mut scope);
-        if let Some((name, span)) = sequence_loan_conflict(body, source, &scope, true) {
+        let path = field_projection(iter);
+        if let Some((name, span)) = sequence_loan_conflict(body, source, &path, &scope, true) {
             return Err(Diagnostic::new(
                 "E0301",
                 format!("access to '{name}' conflicts with the suspended sequence loop; only direct 'len()' reads of its source are supported in its body"),
@@ -1610,15 +1622,13 @@ impl<'a> Bindings<'a> {
         self.rename_pattern(pat, &mut scope, item_ty, false);
         self.rename(body, &scope);
         let mut statements = Vec::new();
-        let sequence = if let ExprKind::Name(source) = &iter.kind {
-            // The source already has a binding in the frame. A named
-            // sequence's iteration loan was checked before lowering.
-            source.clone()
+        let sequence = if is_place(iter) {
+            iter.clone()
         } else {
             let source = self.local(sequence_ty, false, span);
             let value = std::mem::replace(iter, expr(ExprKind::Tuple(vec![]), span));
             statements.push(bind(&source, sequence_ty.clone(), value, span));
-            source
+            name(&source, span)
         };
         let index_ty = Type::named("u64");
         let index = self.local(&index_ty, true, span);
@@ -1635,7 +1645,7 @@ impl<'a> Bindings<'a> {
                 span,
             );
             let item = expr(
-                ExprKind::Index(Box::new(name(&sequence, span)), Box::new(index_value())),
+                ExprKind::Index(Box::new(sequence), Box::new(index_value())),
                 span,
             );
             expr(
@@ -1647,7 +1657,7 @@ impl<'a> Bindings<'a> {
                 span,
             )
         } else {
-            let mut get = receiver_call(name(&sequence, span), Pass::In, "try_get", span);
+            let mut get = receiver_call(sequence, Pass::In, "try_get", span);
             if let ExprKind::Call { args, .. } = &mut get.kind {
                 args.push(Arg {
                     pass: Pass::In,
@@ -1754,9 +1764,20 @@ impl<'a> Bindings<'a> {
     }
 }
 
+fn field_projection(mut value: &Expr) -> Vec<&str> {
+    let mut path = Vec::new();
+    while let ExprKind::Field(base, field) = &value.kind {
+        path.push(field.as_str());
+        value = base;
+    }
+    path.reverse();
+    path
+}
+
 fn sequence_loan_conflict(
     body: &mut Expr,
     source: &str,
+    path: &[&str],
     scope: &Names,
     allow_length: bool,
 ) -> Option<(String, Span)> {
@@ -1776,26 +1797,49 @@ fn sequence_loan_conflict(
             if allow_length && captures(value) {
                 // A length read in a closure or handler could capture the
                 // sequence itself. Check mentions without the read exception.
-                conflict = sequence_loan_conflict(value, source, scope, false);
+                conflict = sequence_loan_conflict(value, source, path, scope, false);
+            } else if allow_length
+                && let ExprKind::Call {
+                    callee,
+                    types,
+                    args,
+                } = &mut value.kind
+                && let ExprKind::Field(receiver, method) = &mut callee.kind
+            {
+                // The final field of a method call names the method. Only the
+                // receiver's projections can identify a disjoint place.
+                if method != "len"
+                    || !types.is_empty()
+                    || !args.is_empty()
+                    || !is_place(receiver)
+                    || field_projection(receiver) != path
+                {
+                    conflict = sequence_loan_conflict(receiver, source, path, scope, true);
+                }
+                for arg in args {
+                    if conflict.is_none() {
+                        conflict = sequence_loan_conflict(&mut arg.expr, source, path, scope, true);
+                    }
+                }
             } else if let ExprKind::Name(name) = &value.kind
                 && scope.get(name).is_some_and(|binding| binding == source)
             {
                 conflict = Some((name.clone(), value.span.clone()));
             }
         },
-        &mut |value| !allow_length || !(captures(value) || direct_sequence_length_read(value)),
+        &mut |value| {
+            !allow_length
+                || !(captures(value)
+                    || matches!(&value.kind, ExprKind::Call {callee, ..} if matches!(callee.kind, ExprKind::Field(..)))
+                    || (is_place(value)
+                        && field_projection(value)
+                            .iter()
+                            .zip(path)
+                            .any(|(a, b)| a != b)))
+        },
         scope,
     );
     conflict
-}
-
-// A direct length read cannot change the frame, move the sequence, or
-// retain a view. Method typing still checks the builtin after lowering.
-fn direct_sequence_length_read(value: &Expr) -> bool {
-    matches!(&value.kind, ExprKind::Call { callee, types, args }
-        if types.is_empty() && args.is_empty()
-            && matches!(&callee.kind, ExprKind::Field(receiver, method)
-                if method == "len" && matches!(receiver.kind, ExprKind::Name(_))))
 }
 
 fn rename_reference(value: &mut Expr, names: &Names) {
@@ -1809,7 +1853,7 @@ fn rename_reference(value: &mut Expr, names: &Names) {
 pub(super) fn estimate_type(
     value: &Expr,
     binding_type: &impl Fn(&str) -> Option<Type>,
-    function_results: &BTreeMap<String, Type>,
+    function_results: &FunctionResults,
     record_fields: &RecordFields,
 ) -> Type {
     let estimate =
@@ -1821,11 +1865,21 @@ pub(super) fn estimate_type(
         ExprKind::Literal(Literal::Float(_)) => Type::named("f64"),
         ExprKind::Struct { name, .. } => Type::named(name),
         ExprKind::Field(base, field) => match estimate(base) {
-            Type::Named(name, args) if args.is_empty() => record_fields
-                .get(&name)
-                .and_then(|fields| fields.get(field))
-                .cloned()
-                .unwrap_or(Type::Infer),
+            Type::Named(name, args) => {
+                let Some(record) = record_fields.get(&name) else {
+                    return Type::Infer;
+                };
+                let Some(ty) = record.fields.get(field) else {
+                    return Type::Infer;
+                };
+                if record.parameters.len() != args.len() {
+                    Type::Infer
+                } else if args.is_empty() {
+                    ty.clone()
+                } else {
+                    substitute(ty, &record.parameters.iter().cloned().zip(args).collect())
+                }
+            }
             Type::Tuple(items) => field
                 .parse::<usize>()
                 .ok()
@@ -1896,8 +1950,7 @@ pub(super) fn estimate_type(
             types,
         } => match &callee.kind {
             ExprKind::Name(function) => function_results
-                .get(function)
-                .cloned()
+                .call(function, types, args, estimate)
                 .or_else(|| {
                     if let [item] = types.as_slice()
                         && matches!(
@@ -1918,10 +1971,7 @@ pub(super) fn estimate_type(
                 .unwrap_or(Type::Infer),
             ExprKind::Field(receiver, method) => {
                 let ty = estimate(receiver);
-                function_results
-                    .get(&format!("{}::{method}", ty.name()))
-                    .cloned()
-                    .unwrap_or(Type::Infer)
+                function_results.method(&ty, method).unwrap_or(Type::Infer)
             }
             _ => Type::Infer,
         },

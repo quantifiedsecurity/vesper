@@ -965,6 +965,48 @@ gen fn items() -> u64 {
 }
 
 #[test]
+fn generator_resumes_iteration_over_nested_sequence_fields() {
+    let source = r#"
+affine struct Bucket[T: mod copy] { items: ChunkSeq[T] }
+affine struct Store { bucket: Bucket[u64], seen: u64 }
+copy struct Row { samples: [u64; 2] }
+gen fn fixed() -> u64 {
+    let row: Row = Row { samples: [19, 23] };
+    for sample in row.samples { yield sample; }
+}
+gen fn values() -> u64 {
+    let mut items = ChunkSeq::new[u64]();
+    items.push(19);
+    items.push(21);
+    let mut store: Store = Store { bucket: Bucket { items }, seen: 0 };
+    for value in store.bucket.items {
+        yield value;
+        store.seen = wrapping_add(store.seen, 1);
+    }
+    yield store.seen;
+}
+pub fn main() -> u64 {
+    let mut total: u64 = 0;
+    for value in values() { total = wrapping_add(total, value); }
+    if total != 42 { return 0; }
+    let mut sum: u64 = 0;
+    for value in fixed() { sum = wrapping_add(sum, value); }
+    sum
+}
+"#;
+    assert_eq!(differential("generator_nested_sequence_field", source), 42);
+    for mutation in ["store.bucket.items.push(1);", "let moved = store;"] {
+        let invalid = source.replace("yield value;", &format!("yield value; {mutation}"));
+        let parsed = parser::parse(&invalid);
+        assert!(
+            parsed.diagnostics.iter().any(|d| d.code == "E0301"),
+            "{mutation}: {:#?}",
+            parsed.diagnostics
+        );
+    }
+}
+
+#[test]
 fn generator_resumes_iteration_over_frame_owned_named_sequences() {
     let source = r#"
 gen fn readings(sink source: ChunkSeq[u64]) -> u64 {
@@ -1438,6 +1480,24 @@ fn main() -> i64 {
 }
 "#;
     assert_eq!(differential("linear_generator_delegation", source), 42);
+}
+
+#[test]
+fn generic_generator_exhausts_specialized_child() {
+    let source = r#"
+linear gen fn once[T: mod copy](sink item: T) -> T { yield item; }
+linear gen fn twice[U: mod copy](sink value: U) -> U {
+    let child = once(value);
+    yield from child;
+    yield from once[U](value);
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in twice[u64](21) { total = total +% item; }
+    total
+}
+"#;
+    assert_eq!(differential("generic_generator_delegation", source), 42);
 }
 
 #[test]

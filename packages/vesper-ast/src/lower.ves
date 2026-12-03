@@ -40,8 +40,9 @@ use self::{
 use self::text::{parse_float, parse_f32, decode_string};
 use self::effect_aliases::{expand_effect_aliases};
 use self::generators::{
-    generator_function, generator_method, generator_yield, inline_generator, single_payload_pattern,
-    GeneratorSource, GENERATOR_KEYWORD_NODE, STMT_EXPR, PAT_BIND, INFERRED_TYPE
+    generator_call_result, generator_inferred_call_result, generator_function, generator_method,
+    generator_yield, inline_generator, single_payload_pattern, GeneratorSource,
+    GENERATOR_KEYWORD_NODE, STMT_EXPR, PAT_BIND, INFERRED_TYPE
 };
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{Interner, symbol_from_id};
@@ -163,6 +164,7 @@ pub struct L {
     // Per pattern id, the surface type of a binding found by the probe pass
     // (`none()` otherwise): what lets a suspending match bind names.
     generator_pattern_types: ChunkSeq[u32],
+    generator_expr_types: ChunkSeq[u32],
     generator_sequence_sources: ChunkSeq[u32],
     generator_sources: ChunkSeq[GeneratorSource],
     // Scratch stack the lists are built on.
@@ -535,7 +537,7 @@ fn inline_capture_type(inout l: L, index: u64, binding: ValueBinding) -> u32 {
         }
         let node = ex(in l, current.initializer);
         if node.kind != EX_NAME {
-            return capture_literal_type(inout l, current.initializer, node);
+            return inline_capture_expr_type(inout l, before, current.initializer);
         }
         match value_binding_before(in l, node.a, before) {
             Option::Some((prior, source)) => {
@@ -545,6 +547,49 @@ fn inline_capture_type(inout l: L, index: u64, binding: ValueBinding) -> u32 {
             Option::None => return none(),
         };
     }
+}
+
+fn inline_capture_expr_type(inout l: L, before: u64, id: u32) -> u32 {
+    let node = ex(in l, id);
+    if node.kind == EX_NAME {
+        if let Option::Some((index, binding)) = value_binding_before(in l, node.a, before) {
+            return inline_capture_type(inout l, index, binding);
+        }
+    } else if node.kind == EX_CALL {
+        let callee = ex(in l, node.a);
+        if callee.kind == EX_NAME {
+            if let Option::Some(_) = value_binding_before(in l, callee.a, before) {
+                return none();
+            }
+            let result = generator_call_result(inout l, node);
+            if result != none() || node.b != 0 {
+                return result;
+            }
+            let mut actuals = ChunkSeq::new[u32]();
+            for i in 0..list_len(in l.ast, node.c) {
+                let id = list_at(in l.ast, node.c, i);
+                if let Option::Some(arg) = l.ast.args.get(idx_from_raw[ArgNode](id)) {
+                    let ty = inline_capture_expr_type(inout l, before, arg.expr);
+                    actuals.push(ty);
+                }
+            }
+            return generator_inferred_call_result(inout l, node, in actuals);
+        }
+    } else if node.kind == EX_TUPLE {
+        let elements = mark(in l);
+        for i in 0..list_len(in l.ast, node.a) {
+            let child = list_at(in l.ast, node.a, i);
+            let ty = inline_capture_expr_type(inout l, before, child);
+            if ty == none() {
+                l.stk.truncate(elements);
+                return none();
+            }
+            push(inout l, ty);
+        }
+        let types = list_from(inout l, elements);
+        return mkt(inout l, TYPE_TUPLE, types, 0, 0, 0);
+    }
+    capture_literal_type(inout l, id, node)
 }
 
 fn note_inline_reference(inout l: L, sym: u32) {
@@ -6272,6 +6317,7 @@ fn lower_permanent(
         captures: ChunkSeq::new[ValueBinding](),
         generator_children: ChunkSeq::new[GeneratorChild](),
         generator_pattern_types: ChunkSeq::new[u32](),
+        generator_expr_types: ChunkSeq::new[u32](),
         generator_sequence_sources: ChunkSeq::new[u32](),
         generator_sources: ChunkSeq::new[GeneratorSource](),
         stk: ChunkSeq::new[u32](),
@@ -6403,6 +6449,7 @@ fn lower_core_bytes(
         captures: ChunkSeq::new[ValueBinding](),
         generator_children: ChunkSeq::new[GeneratorChild](),
         generator_pattern_types: ChunkSeq::new[u32](),
+        generator_expr_types: ChunkSeq::new[u32](),
         generator_sequence_sources: ChunkSeq::new[u32](),
         generator_sources: ChunkSeq::new[GeneratorSource](),
         stk: ChunkSeq::new[u32](),
@@ -6515,6 +6562,7 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         captures: ChunkSeq::new[ValueBinding](),
         generator_children: ChunkSeq::new[GeneratorChild](),
         generator_pattern_types: ChunkSeq::new[u32](),
+        generator_expr_types: ChunkSeq::new[u32](),
         generator_sequence_sources: ChunkSeq::new[u32](),
         generator_sources: ChunkSeq::new[GeneratorSource](),
         stk: ChunkSeq::new[u32](),
@@ -6575,6 +6623,7 @@ pub fn l_for_assembled(sink ast: Ast) -> L {
         captures: ChunkSeq::new[ValueBinding](),
         generator_children: ChunkSeq::new[GeneratorChild](),
         generator_pattern_types: ChunkSeq::new[u32](),
+        generator_expr_types: ChunkSeq::new[u32](),
         generator_sequence_sources: ChunkSeq::new[u32](),
         generator_sources: ChunkSeq::new[GeneratorSource](),
         stk: ChunkSeq::new[u32](),
