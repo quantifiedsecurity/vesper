@@ -1806,12 +1806,13 @@ impl Gen {
         k.is_integer(n.name) || n.name == k.f32_ || n.name == k.f64_ || n.name == k.bool_
     }
 
-    // `Unit`, which an enum payload holds as one scalar word
-    // (`Result[Unit, E]`'s `Ok`).
+    // Both spellings of unit are scalar words in the native layout:
+    // `Result[Unit, E]` and `Result[(), E]` have the same payload.
     fn body_unit(inout self, t: u32) -> bool {
         let d = default_type(inout self.ctx.types, t);
         let n = self.ctx.types.node(d);
-        n.kind == TyKind::Named && n.n == 0 && n.name == self.ctx.world.k.unit
+        d == self.ctx.types.unit
+            || (n.kind == TyKind::Named && n.n == 0 && n.name == self.ctx.world.k.unit)
     }
 
     // The integer kind `Codegen::coerce` adjusts a value of type `t` to:
@@ -3385,6 +3386,11 @@ impl Gen {
             return self.body_box_pattern(in h, p, t, bind, inout o);
         }
         let tuple = pkind == Pat::Tuple;
+        // An empty tuple binds no fields. Its condition on Unit is always true.
+        if tuple && self.program.op(add(p, PAT_TUPLE_COUNT_OFFSET)) == 0 && self.body_unit(t) {
+            o.push(PNODE_NONE);
+            return add(p, PAT_TUPLE_WORDS);
+        }
         if (!tuple && pkind != Pat::Constructor) || self.body_lane(t) != LANE_PRODUCT {
             return NONE64;
         }
@@ -3432,7 +3438,6 @@ impl Gen {
                 o.push(variant);
             }
         } else {
-            // `pattern_condition` of `()` is no product: left to the walk.
             // A destructuring bind loads each field as `bind_ir` does (an
             // aggregate field is its address), so the fields' own shapes
             // matter only to a condition, which compares them.
@@ -6823,10 +6828,14 @@ impl Gen {
                 } else if pkind == Pat::Bind {
                     akind = MATCH_TRUE;
                     p = add(p, PAT_BIND_WORDS);
+                } else if pkind == Pat::Tuple
+                    && self.program.op(add(p, PAT_TUPLE_COUNT_OFFSET)) == 0
+                    && self.body_unit(vty)
+                {
+                    akind = MATCH_TRUE;
+                    p = add(p, PAT_TUPLE_WORDS);
                 } else if (pkind == Pat::Tuple || pkind == Pat::Constructor)
-                    && (vlane == LANE_PRODUCT
-                        || (pkind == Pat::Constructor
-                            && vbox))
+                    && (vlane == LANE_PRODUCT || (pkind == Pat::Constructor && vbox))
                 {
                     // A struct or tuple pattern (#2654): its target, then
                     // its nodes.

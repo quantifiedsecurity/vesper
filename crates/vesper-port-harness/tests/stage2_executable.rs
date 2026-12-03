@@ -27,6 +27,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("branch", true),
     ("structs", true),
     ("unit", false),
+    ("unit_patterns", true),
     ("unreached", true),
     ("handlers", true),
     ("handler_owned_parameter", true),
