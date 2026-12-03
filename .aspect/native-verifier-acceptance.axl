@@ -476,6 +476,47 @@ fn count(n:u64)->u64 ensures result==n+%%3 {
 }
 """ % _AFFINE_RECURSIVE_STATE
 
+_INDUCTIVE_STATE_CONTRACT = "ensures result==(3+%n+%n)+%(3+%n+%(n*%2))"
+_INDUCTIVE_RECURSION = """linear effect Tick {
+    fn before()->u64;
+    fn after()->u64;
+    fn peek()->u64;
+}
+fn step(rank:u64)->u64 eff [Tick] {
+    if rank==0 {Tick::peek()} else {
+        Tick::before();
+        let child=step(rank-%%1);
+        Tick::after();
+        child+%%1
+    }
+}
+fn run(n:u64)->u64 %s {
+    handle Tick state counter=3u64 in {step(n)} with {
+        return (value,end)=>value+%%end,
+        before(prior,resume)=>resume(prior,prior+%%1),
+        after(prior,resume)=>resume(prior,prior+%%2),
+        peek(prior,resume)=>resume(prior,prior),
+    }
+}
+""" % _INDUCTIVE_STATE_CONTRACT
+
+_INDUCTIVE_PAYLOAD_RECURSION = """linear effect Tick {fn add(value:u64)->u64;}
+fn step(rank:u64,delta:u64)->u64 eff [Tick] {
+    if rank==0 {rank} else {
+        Tick::add(delta);
+        let child=step(rank-%1,delta);
+        Tick::add(1u64);
+        child
+    }
+}
+fn run(n:u64)->u64 ensures result==3+%(n*%2)+%n {
+    handle Tick state counter=3u64 in {step(n,2u64)} with {
+        return (value,end)=>end,
+        add(payload,prior,resume)=>resume(payload,prior+%payload),
+    }
+}
+"""
+
 _WORD_STABILITY = """fn masked(x:u8)->u8
     ensures result==(x & 15)
 {
@@ -726,6 +767,10 @@ def _corpus_outcomes(ctx, root, binary, artifact, directory):
     reachable_recursive_cutoff = _EFFECTFUL_RECURSION.replace("walk(2u64)", "walk(9u64)")
     stalled_effectful_recursion = _EFFECTFUL_RECURSION.replace(_EFFECTFUL_RECURSIVE_STEP, "walk(rank)")
     changed_affine_recursion = _AFFINE_RECURSION.replace(_AFFINE_RECURSIVE_STATE, "prior+%2")
+    missing_unwind_update = _INDUCTIVE_RECURSION.replace(
+        "fn run(n:u64)->u64 " + _INDUCTIVE_STATE_CONTRACT,
+        "fn run()->u64 ensures result==46",
+    ).replace("{step(n)}", "{step(8u64)}").replace("resume(prior,prior+%2)", "resume(prior,prior)")
     fixtures = [
         ("nested_result.ves", _NESTED_RESULT, [_VERIFIED], "", "", False),
         ("nested_result_mutant.ves", _NESTED_RESULT.replace("Flag::On => true", "Flag::On => false"), [_REFUTED], _POSTCONDITION, "ensures result", False),
@@ -788,6 +833,9 @@ def _corpus_outcomes(ctx, root, binary, artifact, directory):
         ("helper_ordered_arguments_reversed.ves", reversed_helper_arguments, [_REFUTED], _POSTCONDITION, "ensures result==4", False),
         ("helper_recursive_countdown.ves", _RECURSIVE_HELPER, [_VERIFIED], "", "", False),
         ("helper_recursive_without_decrease.ves", nondecreasing_helper, [_INVALID], "", "", False),
+        ("inductive_recursive_state.ves", _INDUCTIVE_RECURSION, [_VERIFIED], "", "", False),
+        ("inductive_recursive_lost_unwind.ves", missing_unwind_update, [_REFUTED], _POSTCONDITION, "ensures result==46", False),
+        ("inductive_recursive_invariant_payload.ves", _INDUCTIVE_PAYLOAD_RECURSION, [_VERIFIED], "", "", False),
         ("effectful_recursive_unwind.ves", _EFFECTFUL_RECURSION, [_VERIFIED], "", "", False),
         ("effectful_recursive_unwind_mutant.ves", changed_recursive_unwind, [_REFUTED], _POSTCONDITION, "ensures result==30", False),
         ("effectful_recursive_symbolic_bound.ves", bounded_symbolic_recursion, [_VERIFIED], "", "", False),

@@ -1,5 +1,5 @@
 use @vesper/verify-source::boolean_contract::file_report;
-use @vesper/coma::contract::{REFUTED, VERIFIED};
+use @vesper/coma::contract::{REFUTED, UNKNOWN, VERIFIED};
 
 const BUDGET: u64 = 4096;
 
@@ -21,6 +21,31 @@ test {
 
     fn test_unbounded_countdown_evaluates_base_with_accumulated_state() -> bool {
         let source = "linear effect Tick {fn tick()->u64;} fn step(rank:u64)->u64 eff [Tick] {if rank==0 {Tick::tick()} else {Tick::tick();step(rank-%1)}} fn run(n:u64)->u64 ensures result==n+%3 {handle Tick state s=3u64 in {step(n)} with {return (value,end)=>value,tick(previous,resume)=>resume(previous,previous+%1),}}";
+        file_report(in source, BUDGET).status == VERIFIED
+    }
+
+    fn test_unbounded_recursion_summarizes_state_on_both_sides() -> bool {
+        let source = "linear effect Tick {fn before()->u64; fn after()->u64; fn peek()->u64;} fn step(rank:u64)->u64 eff [Tick] {if rank==0 {Tick::peek()} else {Tick::before();let child=step(rank-%1);Tick::after();child+%1}} fn run(n:u64)->u64 ensures result==(3+%n+%n)+%(3+%n+%(n*%2)) {handle Tick state s=3u64 in {step(n)} with {return (value,end)=>value+%end,before(prior,resume)=>resume(prior,prior+%1),after(prior,resume)=>resume(prior,prior+%2),peek(prior,resume)=>resume(prior,prior),}}";
+        file_report(in source, BUDGET).status == VERIFIED
+    }
+
+    fn test_unbounded_recursion_refutes_missing_unwind_update() -> bool {
+        let source = "linear effect Tick {fn before()->u64; fn after()->u64; fn peek()->u64;} fn step(rank:u64)->u64 eff [Tick] {if rank==0 {Tick::peek()} else {Tick::before();let child=step(rank-%1);Tick::after();child+%1}} fn run()->u64 ensures result==46 {handle Tick state s=3u64 in {step(8u64)} with {return (value,end)=>value+%end,before(prior,resume)=>resume(prior,prior+%1),after(prior,resume)=>resume(prior,prior),peek(prior,resume)=>resume(prior,prior),}}";
+        file_report(in source, BUDGET).status == REFUTED
+    }
+
+    fn test_unbounded_recursion_composes_updates_from_invariant_payloads() -> bool {
+        let source = "linear effect Tick {fn add(value:u64)->u64;} fn step(rank:u64,delta:u64)->u64 eff [Tick] {if rank==0 {rank} else {Tick::add(delta);let child=step(rank-%1,delta);Tick::add(1u64);child}} fn run(n:u64,delta:u64)->u64 ensures result==3+%(n*%delta)+%n {handle Tick state s=3u64 in {step(n,delta)} with {return (value,end)=>end,add(payload,prior,resume)=>resume(payload,prior+%payload),}}";
+        file_report(in source, BUDGET).status == VERIFIED
+    }
+
+    fn test_changing_rank_is_not_an_invariant_payload() -> bool {
+        let source = "linear effect Tick {fn add(value:u64)->u64;} fn step(rank:u64)->u64 eff [Tick] {if rank==0 {rank} else {Tick::add(rank);step(rank-%1)}} fn run()->u64 ensures result==67 {handle Tick state s=3u64 in {step(8u64)} with {return (value,end)=>end,add(payload,prior,resume)=>resume(payload,prior+%payload),}}";
+        file_report(in source, BUDGET).status == UNKNOWN
+    }
+
+    fn test_unbounded_recursion_keeps_handler_slots_separate() -> bool {
+        let source = "linear effect Before {fn tick()->u64;} linear effect After {fn tick()->u64;} fn step(rank:u64)->u64 eff [Before,After] {if rank==0 {Before::tick()} else {Before::tick();let child=step(rank-%1);After::tick();child}} fn run(n:u64)->u64 ensures result==(3+%n)+%(9+%(n*%2)) {handle Before state prefix=3u64 in {handle After state suffix=9u64 in {step(n)} with {return (value,end)=>value+%end,tick(prior,resume)=>resume(prior,prior+%2),}} with {return (value,end)=>value,tick(prior,resume)=>resume(prior,prior+%1),}}";
         file_report(in source, BUDGET).status == VERIFIED
     }
 }
