@@ -3033,6 +3033,61 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_push_style_consumers_may_continue_and_return() {
+    // The consumer's body skips an item with `continue`, jumps inside an inner
+    // loop, and leaves its function with `return`.
+    const SOURCE: &str = r#"
+gen fn items(in values: ChunkSeq[u64]) -> u64 {
+    for at in 0..values.len() {
+        if let Option::Some(value) = values.try_get(at) {
+            yield value;
+        }
+    }
+}
+
+fn skipping(in values: ChunkSeq[u64]) -> u64 {
+    let mut total: u64 = 0;
+    for item in items(values) {
+        if item == 2 { continue; }
+        let mut spin: u64 = 0;
+        loop {
+            spin = wrapping_add(spin, 1);
+            if spin == 3 { break; }
+            continue;
+        }
+        total = wrapping_add(total, wrapping_add(item, spin));
+    }
+    total
+}
+
+fn first_big(in values: ChunkSeq[u64]) -> u64 {
+    for item in items(values) {
+        if item > 4 { return item; }
+    }
+    0
+}
+
+pub fn main() -> u64 {
+    let mut values = ChunkSeq::new[u64]();
+    values.push(1);
+    values.push(2);
+    values.push(5);
+    values.push(9);
+    if skipping(values) != (1 + 3) + (5 + 3) + (9 + 3) { return 0; }
+    if first_big(values) != 5 { return 0; }
+    42
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("push-style-jumps", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the push-style consumers"),
+            PROBE_OK
+        );
+    });
+}
+
+#[test]
 fn stage2_resumes_inline_generators_with_copy_captures() {
     const SOURCE: &str = r#"
 fn gen() -> u64 { 3 }

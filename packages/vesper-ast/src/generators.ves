@@ -4634,7 +4634,11 @@ struct CloneEnv {
     body: u32,
     callee: bool,
     counter: u64,
-    refused: bool
+    refused: bool,
+    // The consumer's loops open at this point of its body, and whether a
+    // `continue` of its own (not of an inner loop) was met.
+    loops: u64,
+    continues: bool
 }
 
 fn clone_env(callee: bool) -> CloneEnv {
@@ -4652,7 +4656,9 @@ fn clone_env(callee: bool) -> CloneEnv {
         body: none(),
         callee: callee,
         counter: 0,
-        refused: false
+        refused: false,
+        loops: 0,
+        continues: false
     }
 }
 
@@ -4762,11 +4768,23 @@ fn clone_expression(inout l: L, e: u32, inout env: CloneEnv) -> u32 {
         return mk(inout l, n.kind, start, end, n.a, n.b, n.c);
     }
     if n.kind == EX_CONTINUE || n.kind == EX_BREAK || n.kind == EX_RETURN {
-        // The consumer's body has no loop of its own to jump out of here, and
-        // a generator's return would leave the consumer's function.
-        if !env.callee || n.kind == EX_RETURN {
+        // A generator's return would leave the consumer's function. In the
+        // consumer's body a return does leave it, as written; a jump of an
+        // inner loop is unchanged; its own `continue` ends the item (see
+        // `clone_yield`); its own `break` would have to end the generator.
+        if env.callee && n.kind == EX_RETURN {
             env.refused = true;
             return e;
+        }
+        if !env.callee && env.loops == 0 {
+            if n.kind == EX_BREAK {
+                env.refused = true;
+                return e;
+            }
+            if n.kind == EX_CONTINUE {
+                env.continues = true;
+                return mk(inout l, EX_BREAK, start, end, none(), none(), none());
+            }
         }
         if n.kind == EX_CONTINUE {
             return mk(inout l, n.kind, start, end, n.a, n.b, n.c);
@@ -4875,14 +4893,18 @@ fn clone_expression(inout l: L, e: u32, inout env: CloneEnv) -> u32 {
         return mk(inout l, n.kind, start, end, scrutinee, arms, n.c);
     }
     if n.kind == EX_LOOP {
+        env.loops = inc(env.loops);
         let inner = clone_expression(inout l, n.a, inout env);
+        env.loops = wrapping_sub(env.loops, 1);
         return mk(inout l, n.kind, start, end, inner, n.b, n.c);
     }
     if n.kind == EX_FOR {
         let iter = clone_expression(inout l, n.b, inout env);
         let scope = env.from.len();
         let pattern = clone_pattern(inout l, n.a, inout env);
+        env.loops = inc(env.loops);
         let body = clone_expression(inout l, n.c, inout env);
+        env.loops = wrapping_sub(env.loops, 1);
         clone_scope_end(inout env, scope);
         return mk(inout l, n.kind, start, end, pattern, iter, body);
     }
@@ -5025,15 +5047,31 @@ fn clone_yield(inout l: L, n: ExprNode, inout env: CloneEnv) -> u32 {
     if consumer.refused {
         env.refused = true;
     }
+    let mut item_body = body;
+    if consumer.continues {
+        // The consumer's own `continue` became a `break` out of a loop that
+        // runs once: `loop { body; break; }`.
+        let at = w(n.start);
+        let to = w(n.end);
+        let run = expr_stmt(inout l, body);
+        let leave = mk(inout l, EX_BREAK, at, to, none(), none(), none());
+        let leave_stmt = expr_stmt(inout l, leave);
+        let once = mark(in l);
+        push(inout l, run);
+        push(inout l, leave_stmt);
+        let once_list = list_from(inout l, once);
+        let once_block = mk(inout l, EX_BLOCK, at, to, once_list, none(), none());
+        item_body = mk(inout l, EX_LOOP, at, to, once_block, none(), none());
+    }
     let unannotated = infer(inout l);
     let bind = let_stmt(inout l, pattern, unannotated, item, false);
     let first = mark(in l);
     push(inout l, bind);
     let statements = list_from(inout l, first);
-    mk(inout l, EX_BLOCK, w(n.start), w(n.end), statements, body, none())
+    mk(inout l, EX_BLOCK, w(n.start), w(n.end), statements, item_body, none())
 }
 
-pub const GENERATOR_PUSH_MESSAGE: Str = "E0002 a generator with a borrowed parameter must be consumed by a `for` loop whose arguments are plain places, with no break, continue or return in the loop body and no return in the generator, and no `use model` scope in the modules that share it";
+pub const GENERATOR_PUSH_MESSAGE: Str = "E0002 a generator with a borrowed parameter must be consumed by a `for` loop whose arguments are plain places, with no `break` of its own in the loop body and no return in the generator, and no `use model` scope in the modules that share it";
 const NO_ITEM_NODE: u32 = 4294967295;
 
 // Inline every push-style shell at its consumers in this module. False when a
