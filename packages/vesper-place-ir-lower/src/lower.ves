@@ -227,10 +227,21 @@ copy struct ScalarTranslation {
     subtracts: u64
 }
 
+copy enum RecursiveFrames {
+    All,
+    Even,
+    Odd
+}
+
+copy enum ScalarStateChange {
+    Additive(Option[u64], ScalarTranslation),
+    Bitwise(u64, u64),
+}
+
 copy struct ScalarStateTranslation {
     slot: u32,
-    factor: Option[u64],
-    change: ScalarTranslation
+    frames: RecursiveFrames,
+    change: ScalarStateChange
 }
 
 struct ScalarRecursionSummary {
@@ -380,6 +391,14 @@ pub const WRAPPING_SUB_OPERATOR: Str = "wrapping_sub";
 pub const WRAPPING_MUL_OPERATOR: Str = "wrapping_mul";
 const WRAPPING_ADD_TOKEN: Str = "+%";
 const WRAPPING_SUB_TOKEN: Str = "-%";
+const BIT_AND_OPERATOR: Str = "&";
+const BIT_OR_OPERATOR: Str = "|";
+const BIT_XOR_OPERATOR: Str = "^";
+const WRAPPING_SHR_OPERATOR: Str = ">>%";
+const ALL_STATE_BITS: u64 = 0xffffffffffffffff;
+const PARITY_MASK: u64 = 1;
+const PARITY_SHIFT: u64 = 1;
+const U64_SIGN_BIT_INDEX: u64 = 63;
 
 pub fn wrapping_op(inout names: Names, op: u32) -> u32 {
     if names.spells(op, in WRAPPING_ADD_TOKEN.as_bytes()) {
@@ -4309,6 +4328,7 @@ fn checked_helper_expr(
             || op == l.le_sym
             || op == l.gt_sym
             || op == l.ge_sym
+            || l.ctx.names.spells(op, in BIT_AND_OPERATOR.as_bytes())
             || l.ctx.names.spells(op, in WRAPPING_ADD_TOKEN.as_bytes())
             || l.ctx.names.spells(op, in WRAPPING_SUB_TOKEN.as_bytes());
         return supported
@@ -4688,13 +4708,19 @@ fn lower_scalar_arguments(inout l: L, at: Ex) -> ChunkSeq[u32] {
 
 // Wrapping subtraction by one is a strict decrease in the nonzero arm.
 // The remaining formal arguments retain their values.
-fn scalar_recursive_step(in l: L, helper: FnR, id: u64) -> Option[u64] {
+fn scalar_recursive_step(in l: L, helper: FnR, id: u64, resume: ActiveResume) -> Option[u64] {
     let recursive = l.ast.ex(id);
     if recursive.kind != X_CALL || !scalar_call_shape(in l, recursive, helper.param_count) {
         return Option::None;
     }
     let callee = l.ast.ex(recursive.a);
-    if callee.kind != X_NAME || n32(callee.a) != helper.key {
+    if callee.kind != X_NAME {
+        return Option::None;
+    }
+    let target = n32(callee.a);
+    if target != helper.key
+        && (!l.verification_matches || !scalar_recursion_forwarder(in l, target, helper, resume))
+    {
         return Option::None;
     }
     let step = l.ast.ex(scalar_call_argument(in l, recursive, 0)?);
@@ -4719,7 +4745,44 @@ fn scalar_recursive_step(in l: L, helper: FnR, id: u64) -> Option[u64] {
     Option::Some(id)
 }
 
-fn scalar_recursion(in l: L, helper: FnR) -> Option[ScalarRecursion] {
+// A mutually recursive edge can pass through a helper that forwards each
+// argument unchanged. The forwarder contributes neither state nor a result
+// transformation to the recurrence.
+fn scalar_recursion_forwarder(in l: L, name: u32, helper: FnR, resume: ActiveResume) -> bool {
+    let Option::Some(forwarder) = scalar_helper_signature(
+        in l,
+        name,
+        helper.param_count,
+        resume
+    ) else {
+        return false;
+    };
+    let body = l.ast.ex(forwarder.body);
+    if body.kind != X_BLOCK || body.n != 0 || body.b == NONE64 {
+        return false;
+    }
+    let call = l.ast.ex(body.b);
+    if call.kind != X_CALL || !scalar_call_shape(in l, call, helper.param_count) {
+        return false;
+    }
+    let callee = l.ast.ex(call.a);
+    if callee.kind != X_NAME || n32(callee.a) != helper.key {
+        return false;
+    }
+    for index in 0..helper.param_count {
+        let formal = l.ast.param(add(forwarder.param_start, index)).name;
+        let Option::Some(id) = scalar_call_argument(in l, call, index) else {
+            return false;
+        };
+        let actual = l.ast.ex(id);
+        if formal == helper.key || actual.kind != X_NAME || n32(actual.a) != formal {
+            return false;
+        }
+    }
+    true
+}
+
+fn scalar_recursion(in l: L, helper: FnR, resume: ActiveResume) -> Option[ScalarRecursion] {
     let body = l.ast.ex(helper.body);
     if helper.param_count == 0 || body.kind != X_BLOCK || body.n != 0 || body.b == NONE64 {
         return Option::None;
@@ -4744,7 +4807,7 @@ fn scalar_recursion(in l: L, helper: FnR) -> Option[ScalarRecursion] {
     if descent.kind != X_BLOCK || descent.b == NONE64 {
         return Option::None;
     }
-    if let Option::Some(tail) = scalar_recursive_step(in l, helper, descent.b) {
+    if let Option::Some(tail) = scalar_recursive_step(in l, helper, descent.b, resume) {
         // An empty prelude means traversing the descent has no effects. The
         // first reachable computation is then the base with rank zero.
         let base = if descent.n == 0 {
@@ -4758,7 +4821,7 @@ fn scalar_recursion(in l: L, helper: FnR) -> Option[ScalarRecursion] {
         let statement = add(descent.a, wrapping_mul(index, BLOCK_STATEMENT_WORDS));
         if l.ast.x(statement) == BLOCK_LET {
             let initializer = l.ast.x(add(statement, BLOCK_STATEMENT_VALUE_OFFSET));
-            if let Option::Some(call) = scalar_recursive_step(in l, helper, initializer) {
+            if let Option::Some(call) = scalar_recursive_step(in l, helper, initializer, resume) {
                 return Option::Some(ScalarRecursion { call, collapsed_base: Option::None });
             }
         }
@@ -4860,7 +4923,8 @@ fn scalar_effect_translation(
     in l: L,
     helper: FnR,
     id: u64,
-    ty: u32
+    ty: u32,
+    frames: RecursiveFrames
 ) -> Option[ScalarStateTranslation] {
     let call = l.ast.ex(id);
     if call.kind != X_CALL || call.n > 1 || !scalar_call_shape(in l, call, call.n) {
@@ -4902,44 +4966,193 @@ fn scalar_effect_translation(
     if let Option::Some(change) = scalar_translation(in l, state.next, state.previous) {
         return Option::Some(ScalarStateTranslation {
             slot: state.slot,
-            factor: Option::None,
-            change: change
+            frames: frames,
+            change: ScalarStateChange::Additive(Option::None, change)
         });
     }
-    let change = scalar_payload_delta(in l, state.next, state.previous, payload, amount)?;
-    Option::Some(ScalarStateTranslation { slot: state.slot, factor: factor, change: change })
+    let change = if let Option::Some(delta) = scalar_payload_delta(
+        in l,
+        state.next,
+        state.previous,
+        payload,
+        amount
+    ) {
+        ScalarStateChange::Additive(factor, delta)
+    } else {
+        scalar_bitwise_update(in l, state.next, state.previous)?
+    };
+    Option::Some(ScalarStateTranslation { slot: state.slot, frames: frames, change: change })
+}
+
+// Interpret the total word map as (prior & keep) ^ toggle.
+fn scalar_bitwise_update(in l: L, id: u64, prior: u32) -> Option[ScalarStateChange] {
+    let update = l.ast.ex(id);
+    if let Option::Some(value) = scalar_literal(in l, update) {
+        return Option::Some(ScalarStateChange::Bitwise(0, value));
+    }
+    if update.kind != X_BINARY {
+        return Option::None;
+    }
+    let left = l.ast.ex(update.b);
+    if left.kind != X_NAME || n32(left.a) != prior {
+        return Option::None;
+    }
+    let mask = scalar_literal(in l, l.ast.ex(update.c))?;
+    let op = n32(update.a);
+    if l.ctx.names.spells(op, in BIT_AND_OPERATOR.as_bytes()) {
+        Option::Some(ScalarStateChange::Bitwise(mask, 0))
+    } else if l.ctx.names.spells(op, in BIT_OR_OPERATOR.as_bytes()) {
+        Option::Some(ScalarStateChange::Bitwise(ALL_STATE_BITS ^ mask, mask))
+    } else if l.ctx.names.spells(op, in BIT_XOR_OPERATOR.as_bytes()) {
+        Option::Some(ScalarStateChange::Bitwise(ALL_STATE_BITS, mask))
+    } else {
+        Option::None
+    }
 }
 
 fn collect_scalar_translation(
     inout changes: ChunkSeq[ScalarStateTranslation],
     update: ScalarStateTranslation
 ) -> bool {
-    if update.change.adds == update.change.subtracts {
-        return true;
+    match update.change {
+        ScalarStateChange::Additive(_, change) => {
+            if change.adds == change.subtracts {
+                return true;
+            }
+        },
+        ScalarStateChange::Bitwise(keep, toggle) => {
+            if keep == ALL_STATE_BITS && toggle == 0 {
+                return true;
+            }
+        },
     }
     for i in 0..changes.len() {
-        match changes.try_get_mut(i) {
-            Option::Some(existing) =>
-                if existing.slot == update.slot && existing.factor == update.factor
-            {
-                existing.change.adds = wrapping_add(existing.change.adds, update.change.adds);
-                existing
-                    .change
-                    .subtracts = wrapping_add(existing.change.subtracts, update.change.subtracts);
-                return true;
-            },
-            Option::None => return false,
+        let Option::Some(existing) = changes.try_get(i) else {
+            return false;
+        };
+        if existing.slot != update.slot {
+            continue;
         }
+        let change = match (existing.change, update.change) {
+            (
+                ScalarStateChange::Additive(first, sum),
+                ScalarStateChange::Additive(second, addend)
+            ) => {
+                if first != second || existing.frames != update.frames {
+                    continue;
+                }
+                ScalarStateChange::Additive(
+                    first,
+                    ScalarTranslation {
+                        adds: wrapping_add(sum.adds, addend.adds),
+                        subtracts: wrapping_add(sum.subtracts, addend.subtracts)
+                    }
+                )
+            },
+            (
+                ScalarStateChange::Bitwise(keep, toggle),
+                ScalarStateChange::Bitwise(next_keep, next_toggle)
+            ) => {
+                if existing.frames != update.frames {
+                    return false;
+                }
+                ScalarStateChange::Bitwise(keep & next_keep, (toggle & next_keep) ^ next_toggle)
+            },
+            _ => return false,
+        };
+        return changes.try_set(
+            i,
+            ScalarStateTranslation { slot: existing.slot, frames: existing.frames, change: change }
+        );
     }
     changes.push(update);
     true
 }
 
+fn even_recursive_frame(in l: L, helper: FnR, id: u64) -> Option[bool] {
+    let condition = l.ast.ex(id);
+    let op = n32(condition.a);
+    if condition.kind != X_BINARY || (op != l.eq_sym && op != l.ne_sym) {
+        return Option::None;
+    }
+    let test = l.ast.ex(condition.b);
+    if test.kind != X_BINARY
+        || !l.ctx.names.spells(n32(test.a), in BIT_AND_OPERATOR.as_bytes())
+        || scalar_literal(in l, l.ast.ex(test.c)) != Option::Some(PARITY_MASK)
+    {
+        return Option::None;
+    }
+    let rank = l.ast.ex(test.b);
+    if rank.kind != X_NAME || n32(rank.a) != l.ast.param(helper.param_start).name {
+        return Option::None;
+    }
+    let right = scalar_literal(in l, l.ast.ex(condition.c))?;
+    if right == 0 {
+        Option::Some(op == l.eq_sym)
+    } else if right == PARITY_MASK {
+        Option::Some(op == l.ne_sym)
+    } else {
+        Option::None
+    }
+}
+
+fn collect_scalar_effect(
+    in l: L,
+    helper: FnR,
+    id: u64,
+    ty: u32,
+    frames: RecursiveFrames,
+    inout changes: ChunkSeq[ScalarStateTranslation]
+) -> bool {
+    let expression = l.ast.ex(id);
+    if expression.kind == X_BLOCK {
+        for i in 0..expression.n {
+            let statement = add(expression.a, wrapping_mul(i, BLOCK_STATEMENT_WORDS));
+            if l.ast.x(statement) != BLOCK_EXPRESSION
+                || !collect_scalar_effect(
+                    in l,
+                    helper,
+                    l.ast.x(add(statement, BLOCK_STATEMENT_VALUE_OFFSET)),
+                    ty,
+                    frames,
+                    inout changes
+                )
+            {
+                return false;
+            }
+        }
+        return expression.b == NONE64
+            || collect_scalar_effect(in l, helper, expression.b, ty, frames, inout changes);
+    }
+    if expression.kind == X_IF && frames == RecursiveFrames::All && expression.c != NONE64 {
+        let Option::Some(even) = even_recursive_frame(in l, helper, expression.a) else {
+            return false;
+        };
+        let then_frames = if even {
+            RecursiveFrames::Even
+        } else {
+            RecursiveFrames::Odd
+        };
+        let else_frames = if even {
+            RecursiveFrames::Odd
+        } else {
+            RecursiveFrames::Even
+        };
+        return collect_scalar_effect(in l, helper, expression.b, ty, then_frames, inout changes)
+            && collect_scalar_effect(in l, helper, expression.c, ty, else_frames, inout changes);
+    }
+    let Option::Some(update) = scalar_effect_translation(in l, helper, id, ty, frames) else {
+        return false;
+    };
+    collect_scalar_translation(inout changes, update)
+}
+
 // For a checked unit descent, the step is P; recurse; Q; add a result delta.
 // The base sees rank applications of P, and its state then receives rank
 // applications of Q. Each delta is constant across frames, even when it is an
-// unchanged argument. Within either part, the translations commute because
-// their replies are discarded and cannot fail or perform effects.
+// unchanged argument. Additive updates commute, so their counts can depend on
+// parity. Bitwise updates compose in source order and may repeat as a group
+// only on a common set of frames. Replies are discarded and cannot fail.
 fn scalar_recursion_summary(
     in l: L,
     helper: FnR,
@@ -4976,11 +5189,10 @@ fn scalar_recursion_summary(
         if l.ast.x(statement) != BLOCK_EXPRESSION {
             return Option::None;
         }
-        let update = scalar_effect_translation(in l, helper, value, ty)?;
         let recorded = if recursive_result == NONE32 {
-            collect_scalar_translation(inout before, update)
+            collect_scalar_effect(in l, helper, value, ty, RecursiveFrames::All, inout before)
         } else {
-            collect_scalar_translation(inout after, update)
+            collect_scalar_effect(in l, helper, value, ty, RecursiveFrames::All, inout after)
         };
         if !recorded {
             return Option::None;
@@ -5037,28 +5249,150 @@ fn apply_scalar_state_translations(
     in supplied: ChunkSeq[u32],
     in changes: ChunkSeq[ScalarStateTranslation]
 ) {
+    let mut half: Option[u32] = Option::None;
+    let mut odd: Option[u32] = Option::None;
     for translation in changes {
-        if translation.change.adds == translation.change.subtracts {
-            continue;
-        }
-        let scale = match translation.factor {
-            Option::Some(index) => {
-                let factor = u32_at(in supplied, index);
-                scalar_wrapping_binary(inout l, at, ty, in WRAPPING_MUL_OPERATOR, rank, factor)
+        let count = match translation.frames {
+            RecursiveFrames::All => rank,
+            RecursiveFrames::Even | RecursiveFrames::Odd => {
+                let even_count = if let Option::Some(value) = half {
+                    value
+                } else {
+                    let step = emit_scalar(inout l, at, PARITY_SHIFT, ty);
+                    let value = scalar_wrapping_binary(
+                        inout l,
+                        at,
+                        ty,
+                        in WRAPPING_SHR_OPERATOR,
+                        rank,
+                        step
+                    );
+                    half = Option::Some(value);
+                    value
+                };
+                if translation.frames == RecursiveFrames::Even {
+                    even_count
+                } else if let Option::Some(value) = odd {
+                    value
+                } else {
+                    let value = scalar_wrapping_binary(
+                        inout l,
+                        at,
+                        ty,
+                        in WRAPPING_SUB_OPERATOR,
+                        rank,
+                        even_count
+                    );
+                    odd = Option::Some(value);
+                    value
+                }
             },
-            Option::None => rank,
         };
+        if let ScalarStateChange::Additive(_, change) = translation.change {
+            if change.adds == change.subtracts {
+                continue;
+            }
+        }
         let previous = read(inout l, translation.slot, 0, TyPass::In, 0, 0, at.s0, at.s1);
-        let updated = apply_scalar_translation(
+        let updated = match translation.change {
+            ScalarStateChange::Additive(factor, change) => {
+                let scale = if let Option::Some(index) = factor {
+                    let factor = u32_at(in supplied, index);
+                    scalar_wrapping_binary(inout l, at, ty, in WRAPPING_MUL_OPERATOR, count, factor)
+                } else {
+                    count
+                };
+                apply_scalar_translation(inout l, at, ty, scale, previous, change)
+            },
+            ScalarStateChange::Bitwise(keep, toggle) =>
+                apply_recursive_bitwise(inout l, at, ty, count, previous, keep, toggle),
+        };
+        write_scalar_state(inout l, at, translation.slot, updated);
+    }
+}
+
+fn apply_recursive_bitwise(
+    inout l: L,
+    at: Ex,
+    ty: u32,
+    count: u32,
+    previous: u32,
+    keep: u64,
+    toggle: u64
+) -> u32 {
+    // At positive counts the overwritten bits are constant and surviving
+    // bits toggle only on odd counts. At zero the transition is identity.
+    let mut value = previous;
+    if keep != ALL_STATE_BITS {
+        let overwritten = ALL_STATE_BITS ^ keep;
+        let mask = emit_scalar(inout l, at, overwritten, ty);
+        let mut difference = scalar_wrapping_binary(
             inout l,
             at,
             ty,
-            scale,
+            in BIT_AND_OPERATOR,
             previous,
-            translation.change
+            mask
         );
-        write_scalar_state(inout l, at, translation.slot, updated);
+        let fixed = toggle & overwritten;
+        if fixed != 0 {
+            let target = emit_scalar(inout l, at, fixed, ty);
+            difference = scalar_wrapping_binary(
+                inout l,
+                at,
+                ty,
+                in BIT_XOR_OPERATOR,
+                difference,
+                target
+            );
+        }
+        // For any nonzero u64, either it or its wrapping negation has
+        // the high bit set. Expand that bit into a mask for the change.
+        let zero = emit_scalar(inout l, at, 0, ty);
+        let negated = scalar_wrapping_binary(
+            inout l,
+            at,
+            ty,
+            in WRAPPING_SUB_OPERATOR,
+            zero,
+            count
+        );
+        let either = scalar_wrapping_binary(inout l, at, ty, in BIT_OR_OPERATOR, count, negated);
+        let shift = emit_scalar(inout l, at, U64_SIGN_BIT_INDEX, ty);
+        let nonzero = scalar_wrapping_binary(
+            inout l,
+            at,
+            ty,
+            in WRAPPING_SHR_OPERATOR,
+            either,
+            shift
+        );
+        let active = scalar_wrapping_binary(
+            inout l,
+            at,
+            ty,
+            in WRAPPING_SUB_OPERATOR,
+            zero,
+            nonzero
+        );
+        let change = scalar_wrapping_binary(
+            inout l,
+            at,
+            ty,
+            in BIT_AND_OPERATOR,
+            difference,
+            active
+        );
+        value = scalar_wrapping_binary(inout l, at, ty, in BIT_XOR_OPERATOR, previous, change);
     }
+    let alternating = toggle & keep;
+    if alternating != 0 {
+        let one = emit_scalar(inout l, at, PARITY_MASK, ty);
+        let parity = scalar_wrapping_binary(inout l, at, ty, in BIT_AND_OPERATOR, count, one);
+        let mask = scale_scalar_delta(inout l, at, ty, parity, alternating);
+        value = scalar_wrapping_binary(inout l, at, ty, in BIT_XOR_OPERATOR, value, mask);
+    }
+    value
 }
 
 fn lower_scalar_helper(inout l: L, at: Ex, id: u64, helper: FnR, resume: ActiveResume) -> u32 {
@@ -5072,7 +5406,7 @@ fn lower_scalar_helper(inout l: L, at: Ex, id: u64, helper: FnR, resume: ActiveR
         return unit(inout l, at.s0, at.s1);
     }
     let fallback = ScalarRecursion { call: NONE64, collapsed_base: Option::None };
-    let recursion = scalar_recursion(in l, helper).unwrap_or(fallback);
+    let recursion = scalar_recursion(in l, helper, resume).unwrap_or(fallback);
     let mut recursive_base = recursion.collapsed_base;
     let mut recursive_steps = 0;
     for active in l.scalar_helpers {

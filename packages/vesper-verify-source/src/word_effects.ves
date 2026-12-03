@@ -3,10 +3,10 @@
 use self::boolean_contract::{Parser, advance, erase_span, kind, spells, take, take_word};
 use self::record_layout::{append, name};
 use @vesper/front::kinds::{
-    k_and, k_arrow, k_at, k_bang, k_colon, k_colon_colon, k_comma, k_else, k_eof, k_eq, k_eq_eq,
-    k_false, k_fn, k_ge, k_gt, k_if, k_in, k_int, k_l_brace, k_l_bracket, k_l_paren, k_le, k_let,
-    k_lower, k_lt, k_ne, k_or, k_r_brace, k_r_bracket, k_r_paren, k_semi, k_star, k_suffixed_int,
-    k_true, k_upper, k_wrap_add, k_wrap_sub
+    k_amp, k_and, k_arrow, k_at, k_bang, k_colon, k_colon_colon, k_comma, k_else, k_eof, k_eq,
+    k_eq_eq, k_false, k_fn, k_ge, k_gt, k_if, k_in, k_int, k_l_brace, k_l_bracket, k_l_paren, k_le,
+    k_let, k_lower, k_lt, k_ne, k_or, k_r_brace, k_r_bracket, k_r_paren, k_semi, k_star,
+    k_suffixed_int, k_true, k_upper, k_wrap_add, k_wrap_sub
 };
 use @vesper/front::lex::{token_end, token_sym};
 use @vesper/front::parse::integer_word;
@@ -41,6 +41,7 @@ copy struct ScalarForwarder {
     edge_start: u64,
     edge_end: u64,
     recursive_call: Option[u64],
+    forwarded_to: Option[u32],
     arity: u64,
     first: u64,
     after: u64,
@@ -398,6 +399,7 @@ fn scalar_body_token(token: u8) -> bool {
         || token == k_gt()
         || token == k_ge()
         || token == k_and()
+        || token == k_amp()
         || token == k_or()
         || token == k_bang()
 }
@@ -545,9 +547,9 @@ fn take_forward_literal(inout p: Parser, in src: Slice[u8], value: u64) -> bool 
     true
 }
 
-// Only the nonzero arm may call itself. Record the exact statement-level
-// call so all other call dependencies still pass the ordinary graph checks.
-fn guarded_self_call(
+// Only the nonzero arm can supply the exact decreasing edge. Every other
+// call still passes the ordinary acyclic dependency check.
+fn guarded_recursive_call(
     inout p: Parser,
     in src: Slice[u8],
     function: u32,
@@ -581,59 +583,105 @@ fn guarded_self_call(
     if !forwarder_body(inout p, in src, in formals, inout arm_edges) || kind(in p) != k_r_brace() {
         return Option::None;
     }
-    let mut chosen: Option[ForwardSite] = Option::None;
+    let mut chosen: Option[u64] = Option::None;
+    let mut ambiguous = false;
+    let end = p.pos;
     for edge in arm_edges {
-        if let ForwardTarget::ForwardedFunction(callee, _, site) = edge {
-            if callee == function {
-                if chosen != Option::None {
-                    return Option::None;
-                }
-                chosen = Option::Some(site);
+        if let ForwardTarget::ForwardedFunction(callee, arity, site) = edge {
+            if arity != formals.len() {
+                continue;
             }
+            if take_decreasing_call(inout p, in src, callee, in formals, site) {
+                if callee == function {
+                    return Option::Some(site.position);
+                }
+                if chosen != Option::None {
+                    ambiguous = true;
+                }
+                chosen = Option::Some(site.position);
+            }
+            p.pos = end;
         }
     }
-    let site = chosen?;
-    let statement = site.statement?;
+    if ambiguous { Option::None } else { chosen }
+}
+
+fn take_decreasing_call(
+    inout p: Parser,
+    in src: Slice[u8],
+    callee: u32,
+    in formals: ChunkSeq[u32],
+    site: ForwardSite
+) -> bool {
+    let Option::Some(statement) = site.statement else {
+        return false;
+    };
+    let Option::Some(rank) = formals.try_get(0) else {
+        return false;
+    };
     let tail = statement == site.position;
     p.pos = statement;
     if !tail {
         if !take(inout p, k_let()) {
-            return Option::None;
+            return false;
         }
-        let binding = name(inout p, k_lower())?;
+        if name(inout p, k_lower()) == Option::None {
+            return false;
+        }
         if take(inout p, k_colon()) && !take_word(inout p, in src, in SCALAR_TYPE) {
-            return Option::None;
+            return false;
         }
         if !take(inout p, k_eq()) {
-            return Option::None;
+            return false;
         }
     }
-    if p.pos != site.position || !forward_name(inout p, function) || !take(inout p, k_l_paren()) {
-        return Option::None;
+    if p.pos != site.position || !forward_name(inout p, callee) || !take(inout p, k_l_paren()) {
+        return false;
     }
     let explicit_in = take(inout p, k_in());
     if !forward_name(inout p, rank)
         || !take(inout p, k_wrap_sub())
         || !take_forward_literal(inout p, in src, 1)
     {
-        return Option::None;
+        return false;
     }
     for index in 1..formals.len() {
         if !take(inout p, k_comma()) {
-            return Option::None;
+            return false;
         }
         let explicit_in = take(inout p, k_in());
-        let formal = formals.try_get(index)?;
+        let Option::Some(formal) = formals.try_get(index) else {
+            return false;
+        };
         if !forward_name(inout p, formal) {
-            return Option::None;
+            return false;
         }
     }
     let trailing = take(inout p, k_comma());
     let terminator = if tail { k_r_brace() } else { k_semi() };
-    if !take(inout p, k_r_paren()) || kind(in p) != terminator {
+    take(inout p, k_r_paren()) && kind(in p) == terminator
+}
+
+fn unchanged_forwarding_target(inout p: Parser, in formals: ChunkSeq[u32]) -> Option[u32] {
+    let callee = name(inout p, k_lower())?.sym;
+    if !take(inout p, k_l_paren()) {
         return Option::None;
     }
-    Option::Some(site.position)
+    for i in 0..formals.len() {
+        if i != 0 && !take(inout p, k_comma()) {
+            return Option::None;
+        }
+        let explicit_in = take(inout p, k_in());
+        let formal = formals.try_get(i)?;
+        if formal == callee || !forward_name(inout p, formal) {
+            return Option::None;
+        }
+    }
+    let trailing = take(inout p, k_comma());
+    if !take(inout p, k_r_paren()) || kind(in p) != k_r_brace() {
+        return Option::None;
+    }
+    Option::Some(callee)
 }
 
 fn forwarding_function(
@@ -674,7 +722,10 @@ fn forwarding_function(
     }
     let pos = p.pos;
     let end = p.last_end;
-    let recursive_call = guarded_self_call(inout p, in src, function, in formals);
+    let recursive_call = guarded_recursive_call(inout p, in src, function, in formals);
+    p.pos = pos;
+    p.last_end = end;
+    let forwarded_to = unchanged_forwarding_target(inout p, in formals);
     p.pos = pos;
     p.last_end = end;
     let edge_start = edges.len();
@@ -692,6 +743,7 @@ fn forwarding_function(
         edge_start: edge_start,
         edge_end: edges.len(),
         recursive_call: recursive_call,
+        forwarded_to: forwarded_to,
         arity: arity,
         first: first,
         after: p.pos,
@@ -769,6 +821,12 @@ fn resolve_forwarder(
                     if !row_has_effect(in rows, forwarder, rows.try_get(entry)?) {
                         return Option::None;
                     }
+                }
+                if index != visit.function_index
+                    && forwarder.recursive_call == Option::Some(site.position)
+                    && callee.forwarded_to == Option::Some(forwarder.function)
+                {
+                    continue;
                 }
                 match checks.try_get(index)? {
                     ForwardCheck::ForwardAccepted => {},
