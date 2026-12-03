@@ -90,7 +90,8 @@ pub copy struct Piece {
     address: u64,
 }
 
-// A symbol of the output (`LinkedSymbol`); its name is `names[name_at..]`.
+// For an input symbol, name_at is an offset in the request. For a linker-defined
+// symbol it is the Defined index used by linker_name.
 pub copy struct Linked {
     obj_index: u64,
     next_global: u64,
@@ -118,7 +119,6 @@ pub struct Linker {
     // Piece of each section row (`secs` index), Absent::Row for none.
     piece_of: ChunkSeq[u64],
     piece_data: ChunkSeq[u8],
-    names: ChunkSeq[u8],
     linked: ChunkSeq[Linked],
     global_heads: FlatTable[u64, u64],
     defined_values: ChunkSeq[u64],
@@ -198,7 +198,6 @@ pub fn linker_new(opts: LinkOptions) -> Linker {
         pieces: ChunkSeq::new[Piece](),
         piece_of: ChunkSeq::new[u64](),
         piece_data: ChunkSeq::new[u8](),
-        names: ChunkSeq::new[u8](),
         linked: ChunkSeq::new[Linked](),
         global_heads: flat_table_new[u64, u64](),
         defined_values: ChunkSeq::new[u64](),
@@ -428,13 +427,11 @@ impl Linker {
                 let hash = fnv(in name);
                 if global
                     && (self.is_linker_symbol(in name)
-                        || self.global_hashed(in name, hash) != Absent::Row)
+                        || self.global_hashed(in req, in name, hash) != Absent::Row)
                 {
                     fail_duplicate(inout err, in name);
                     return false;
                 }
-                let name_at = self.names.len();
-                self.names.extend(in name);
                 let mut next_global = Absent::Row;
                 if global {
                     next_global = self.global_heads.get(hash).unwrap_or(Absent::Row);
@@ -443,7 +440,7 @@ impl Linker {
                 self.linked.push(Linked {
                     obj_index: obj_index,
                     next_global: next_global,
-                    name_at: name_at,
+                    name_at: symbol.name_at,
                     name_len: symbol.name_len,
                     address: address,
                     size: symbol.size,
@@ -451,7 +448,7 @@ impl Linker {
                 });
             }
         }
-        let start_row = self.global(in "_start".as_bytes());
+        let start_row = self.global(in req, in "_start".as_bytes());
         if start_row == Absent::Row {
             fail_unresolved(inout err, in "_start".as_bytes(), in "linker".as_bytes());
             return false;
@@ -496,11 +493,11 @@ impl Linker {
     }
 
     // Row of `linked` of the global `name`, Absent::Row for none.
-    fn global(in self, in name: Slice[u8]) -> u64 {
-        self.global_hashed(in name, fnv(in name))
+    fn global(in self, in req: Slice[u8], in name: Slice[u8]) -> u64 {
+        self.global_hashed(in req, in name, fnv(in name))
     }
 
-    fn global_hashed(in self, in name: Slice[u8], hash: u64) -> u64 {
+    fn global_hashed(in self, in req: Slice[u8], in name: Slice[u8], hash: u64) -> u64 {
         let mut row = self.global_heads.get(hash).unwrap_or(Absent::Row);
         loop {
             if row == Absent::Row {
@@ -508,7 +505,7 @@ impl Linker {
             }
             let linked_sym = linked_at(in self.linked, row);
             if linked_sym.name_len == name.len()
-                && bytes_eq(in self.names.as_slice(), linked_sym.name_at, in name, 0, name.len())
+                && bytes_eq(in req, linked_sym.name_at, in name, 0, name.len())
             {
                 return row;
             }
@@ -560,7 +557,7 @@ impl Linker {
             }
             target = add(piece_at(in self.pieces, target_piece).address, symbol.value);
         } else if sym_undefined(symbol) {
-            let global_row = self.global(in name);
+            let global_row = self.global(in req, in name);
             if global_row != Absent::Row {
                 target = linked_at(in self.linked, global_row).address;
             } else {
@@ -688,14 +685,12 @@ impl Linker {
             executable: false
         });
         for i in 0..LINKER_SYMBOLS {
-            let at = self.names.len();
             let name_bytes = linker_name(i).as_bytes();
-            self.names.extend(in name_bytes);
             let value = w_at(in self.defined_values, i);
             self.linked.push(Linked {
                 obj_index: LINKER_OBJECT,
                 next_global: Absent::Row,
-                name_at: at,
+                name_at: i,
                 name_len: name_bytes.len(),
                 address: value,
                 size: 0,
@@ -718,7 +713,6 @@ impl Linker {
             in self.pieces,
             in req,
             in self.piece_data,
-            in self.names,
             in self.linked,
             in file_offsets,
             in self.placements,
@@ -727,7 +721,7 @@ impl Linker {
         );
         self.piece_data = ChunkSeq::new[u8]();
         let ok = r#out.try_write_u64_le(length_at, sub(r#out.len(), base));
-        self.patch_traps(in pcs, base, inout r#out, inout err)
+        self.patch_traps(in req, in pcs, base, inout r#out, inout err)
     }
 
     // Resolve the trap PCs before writing the result prefix.
@@ -765,7 +759,7 @@ impl Linker {
                             name_span.len
                         )
                         && bytes_eq(
-                            in self.names.as_slice(),
+                            in req,
                             linked_sym.name_at,
                             in req,
                             trap.function.start,
@@ -791,6 +785,7 @@ impl Linker {
 
     fn patch_traps(
         in self,
+        in req: Slice[u8],
         in pcs: ChunkSeq[u64],
         base: u64,
         inout r#out: ChunkSeq[u8],
@@ -800,8 +795,9 @@ impl Linker {
         for k in 0..self.linked.len() {
             let linked_sym = linked_at(in self.linked, k);
             if table == Absent::Row
+                && linked_sym.obj_index != LINKER_OBJECT
                 && name_is(
-                    in self.names[linked_sym.name_at..add(linked_sym.name_at, linked_sym.name_len)],
+                    in req[linked_sym.name_at..add(linked_sym.name_at, linked_sym.name_len)],
                     in "vesper_trap_table"
                 )
             {
@@ -904,10 +900,8 @@ impl Linker {
                 let name_span = obj_at(in self.objs, linked_sym.obj_index).name;
                 put_str(inout r#out, in req[name_span.start..add(name_span.start, name_span.len)]);
             }
-            put_str(
-                inout r#out,
-                in self.names[linked_sym.name_at..add(linked_sym.name_at, linked_sym.name_len)]
-            );
+            push64(inout r#out, linked_sym.name_len);
+            append_symbol_name(in req, linked_sym, inout r#out);
             push64(inout r#out, linked_sym.address);
             push64(inout r#out, linked_sym.size);
             push64(inout r#out, if linked_sym.global { 1 } else { 0 });
@@ -916,6 +910,14 @@ impl Linker {
         for i in 0..pcs.len() {
             push64(inout r#out, w_at(in pcs, i));
         }
+    }
+}
+
+pub fn append_symbol_name(in req: Slice[u8], symbol: Linked, inout r#out: ChunkSeq[u8]) {
+    if symbol.obj_index == LINKER_OBJECT {
+        r#out.extend(in linker_name(symbol.name_at).as_bytes());
+    } else {
+        r#out.extend(in req[symbol.name_at..add(symbol.name_at, symbol.name_len)]);
     }
 }
 
