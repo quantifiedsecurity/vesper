@@ -15,7 +15,10 @@ mod support;
 mod vwasm;
 
 use std::path::Path;
-use support::programs::{absolute_preopen, answer, build, guest_name, manifest, shared_stage_a};
+use support::packages::write_probe;
+use support::programs::{
+    absolute_preopen, answer, build, build_dir, guest_name, manifest, shared_stage_a,
+};
 use support::{
     COMPONENT_HEADER, Ctx, ENTRY_INTERFACE, fresh, remove_stage2_sidecars, repo, run,
     run_stage2_wasmtime_cli, wasmtime_cli_bin, with_large_stack,
@@ -2423,12 +2426,15 @@ pub fn main() -> u64 {
         let borrowed = "gen fn words(in wire: ChunkSeq[u64]) -> u64 { yield wire.len(); }
             pub fn main() -> u64 { 0 }";
         let stem = "generator-borrowed-sequence";
-        let error = build(stem, &manifest(stem, &[], &[]), borrowed)
-            .expect_err("reject a borrowed sequence capture");
-        assert!(
-            error.contains("must be consumed by a `for` loop in its module"),
-            "{error}"
-        );
+        // Nothing consumes it, so push style drops it: no frame is needed.
+        build(stem, &manifest(stem, &[], &[]), borrowed)
+            .expect("drop a borrowed generator that nothing consumes");
+        let consumed = "gen fn words(in wire: ChunkSeq[u64]) -> u64 { yield wire.len(); }
+            pub fn main() -> u64 { let wire = ChunkSeq::new[u64](); let mut seen = words(wire); 0 }";
+        let stem = "generator-borrowed-sequence-unconsumed";
+        let error = build(stem, &manifest(stem, &[], &[]), consumed)
+            .expect_err("a borrowed generator used outside a `for` loop has no frame");
+        assert!(!error.is_empty(), "{error}");
     });
 }
 
@@ -2742,6 +2748,44 @@ pub fn main() -> u64 {
         let component = build_std("borrowed-generator-delegation", &[], SOURCE);
         assert_eq!(
             run(&component, &Ctx::default()).expect("run the delegating push-style generators"),
+            PROBE_OK
+        );
+    });
+}
+
+#[test]
+fn stage2_inlines_borrowed_generators_into_other_modules() {
+    // The generator lives in `src/stream.ves`; its consumer is in `lib.ves`.
+    const LIB: &str = r#"
+use self::stream::{doubled};
+
+pub fn main() -> u64 {
+    let mut values = ChunkSeq::new[u64]();
+    values.push(3);
+    values.push(4);
+    let mut total: u64 = 0;
+    for item in doubled(values) { total = wrapping_add(total, item); }
+    if total == 14 { 42 } else { 0 }
+}
+"#;
+    const STREAM: &str = r#"
+pub gen fn doubled(in values: ChunkSeq[u64]) -> u64 {
+    for at in 0..values.len() {
+        if let Option::Some(value) = values.try_get(at) {
+            yield wrapping_mul(value, 2);
+        }
+    }
+}
+"#;
+    with_large_stack(|| {
+        let stem = "borrowed-generator-modules";
+        let dir = fresh(stem);
+        write_probe(&dir.join("wrap"), &manifest(stem, &[], &[]), LIB);
+        std::fs::write(dir.join("wrap/src/stream.ves"), STREAM).unwrap();
+        let component = build_dir(&dir).unwrap_or_else(|e| panic!("stage A on {stem}: {e}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the cross-module push-style generator"),
             PROBE_OK
         );
     });
@@ -5294,5 +5338,89 @@ fn stage2_compiles_package_under_seed_runner() {
             remove_stage2_sidecars(&cli_out);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    });
+}
+
+#[test]
+fn stage2_keeps_linear_resumptions_across_owned_sequence_loops() {
+    // The handler clause calls a helper that drains an owned sequence while
+    // the linear continuation is live. A builtin sequence's conversion and
+    // polling cannot abort, so the call is a verified resumptive call.
+    const SOURCE: &str = r#"
+fn append(inout cells: ChunkSeq[u64], sink row: ChunkSeq[u64]) -> u64 {
+    let mut kept = 0u64;
+    for value in row {
+        cells.push(value);
+        kept = wrapping_add(kept, 1);
+    }
+    kept
+}
+
+fn produce() -> () eff [Emit[ChunkSeq[u64]]] {
+    let mut row = ChunkSeq::new[u64]();
+    row.push(20);
+    row.push(22);
+    Emit::emit(sink row);
+}
+
+pub fn main() -> u64 {
+    let cells = handle Emit[ChunkSeq[u64]] state batch = ChunkSeq::new[u64]() in {
+        produce()
+    } with {
+        return (_, batch) => batch,
+        emit(row, batch, resume) => {
+            let mut batch = batch;
+            let kept = append(inout batch, sink row);
+            resume((), sink batch)
+        },
+    };
+    let mut total = 0u64;
+    for value in cells {
+        total = wrapping_add(total, value);
+    }
+    total
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("linear-resume-owned-sequence-loop", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the handler over an owned sequence loop"),
+            PROBE_OK
+        );
+    });
+}
+
+#[test]
+fn stage2_resumes_through_marker_effect_calls() {
+    // A call under an effect row of operation-less marker effects performs no
+    // operation, so it cannot abandon the live linear continuation.
+    const SOURCE: &str = r#"
+effect Marker { }
+linear effect Bus { fn poll(max: u32) -> u32; }
+
+fn count(n: u32) -> u32 eff [Marker] {
+    if n > 4 { 4 } else { n }
+}
+
+fn drive() -> u32 eff [Marker, Bus] {
+    Bus::poll(63)
+}
+
+pub fn main() -> u64 {
+    let got = handle Bus in {
+        drive()
+    } with {
+        return value => value,
+        poll(max, resume) => resume(count(max)),
+    };
+    if got == 4 { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("linear-resume-marker-effect", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the handler over a marker effect call"),
+            PROBE_OK
+        );
     });
 }

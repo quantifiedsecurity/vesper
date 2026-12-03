@@ -82,6 +82,12 @@ const PATH_SEPARATOR_BYTES: u64 = 2;
 const INDEX_WRITE_PREFIX: Str = "[]";
 const SET_OPERATION: Str = "set";
 const TRY_SET_OPERATION: Str = "try_set";
+// Capabilities the checker declares itself: rows may name them, but they have
+// no operations to perform.
+const CONST_TIME_CAPABILITY: Str = "ConstTime";
+const REALTIME_CAPABILITY: Str = "Realtime";
+const DET_FLOAT_CAPABILITY: Str = "DetFloat";
+const CONST_DENORM_CAPABILITY: Str = "ConstDenorm";
 const SHORT_AND: Str = "&&";
 const SHORT_OR: Str = "||";
 const SHORT_DEFAULT: Str = "??";
@@ -1340,9 +1346,54 @@ fn forget(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64) {
         }
         forget(inout c, inout lc, in a, h.body);
         for ci in 0..inc(h.op_count) {
-            forget(inout c, inout lc, in a, a.clause(add(h.return_clause, ci)).body);
+            let clause = a.clause(add(h.return_clause, ci));
+            // A clause binder of the same name shadows the live continuation.
+            if !clause_binds_resume(in lc, in a, clause) {
+                forget(inout c, inout lc, in a, clause.body);
+            }
         }
     }
+}
+
+fn clause_binds_resume(in lc: Lc, in a: Ast, clause: Cl) -> bool {
+    if lc.resume == NONE64 {
+        return false;
+    }
+    let symbol = binding(in lc, lc.resume).name;
+    for i in 0..clause.pattern_count {
+        if pattern_binds_symbol(in a, a.x(add(clause.pattern_start, i)), symbol) {
+            return true;
+        }
+    }
+    false
+}
+
+fn pattern_binds_symbol(in a: Ast, pid: u64, symbol: u32) -> bool {
+    if pid == NONE64 {
+        return false;
+    }
+    let p = a.pt(pid);
+    if p.kind == Pat::Bind {
+        return n32(p.a) == symbol;
+    }
+    if p.kind == Pat::Tuple {
+        for i in 0..p.n {
+            if pattern_binds_symbol(in a, a.px(add(p.b, i)), symbol) {
+                return true;
+            }
+        }
+    } else if p.kind == Pat::Constructor {
+        for i in 0..p.n {
+            if pattern_binds_symbol(
+                in a,
+                a.px(add(p.b, inc(wrapping_mul(i, PAIR_WORDS)))),
+                symbol
+            ) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn guard_access(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, write: bool) {
@@ -1367,6 +1418,29 @@ fn guard_access(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, write: bool) {
     }
 }
 
+// `let j = k;` moves the live continuation `k` into `j`: the binding keeps
+// its place and takes the new name, so a direct call of `j` resumes it.
+fn rename_resume_alias(inout lc: Lc, in a: Ast, pat: u64, value: Ex) -> bool {
+    if lc.resume == NONE64 || value.kind != X_NAME || pat == NONE64 {
+        return false;
+    }
+    let target = a.pt(pat);
+    if target.kind != Pat::Bind || find(in lc, n32(value.a)) != lc.resume {
+        return false;
+    }
+    let mut moved = binding(in lc, lc.resume);
+    moved.name = n32(target.a);
+    let _ = lc.env.try_set(lc.resume, moved);
+    true
+}
+
+// The operator `e` itself can fail once its operands have run.
+fn check_operator_resume_abort(inout c: Ctx, inout lc: Lc, e: Ex) {
+    if lc.resume != NONE64 && (c.world.is_partial(e.s0, e.s1) || c.world.may_overflow(e.s0, e.s1)) {
+        check_resume_abort(inout lc, e);
+    }
+}
+
 fn check_resume_abort(inout lc: Lc, e: Ex) {
     if lc.resume != NONE64 && binding(in lc, lc.resume).state == Own::Live {
         let mut resume = binding(in lc, lc.resume);
@@ -1383,11 +1457,18 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
     }
     let e = a.ex(id);
     let k = e.kind;
+    // An operator fails after its operands run, so a continuation they
+    // resume is no longer live when it does; those are checked afterwards.
+    let operator = k == X_BINARY || k == X_UNARY;
     if lc.resume != NONE64
-        && (k == X_TRY
-            || k == X_HANDLE
-            || c.world.is_partial(e.s0, e.s1)
-            || c.world.may_overflow(e.s0, e.s1))
+        && (
+            k
+                == X_TRY
+                // A nested handler only ends its own body: the operations and
+            // calls inside it are checked where they occur.
+            || (!operator && c.world.is_partial(e.s0, e.s1))
+                || (!operator && c.world.may_overflow(e.s0, e.s1))
+        )
     {
         check_resume_abort(inout lc, e);
     }
@@ -1457,6 +1538,7 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
             && (c.names.spells(n32(e.a), in GENERATOR_YIELD.as_bytes())
                 || c.names.spells(n32(e.a), in GENERATOR_DELEGATE.as_bytes()));
         walk(inout c, inout lc, in a, e.b, generator_move);
+        check_operator_resume_abort(inout c, inout lc, e);
     } else if k == X_BINARY {
         walk(inout c, inout lc, in a, e.b, false);
         if lc.resume != NONE64
@@ -1471,6 +1553,7 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         } else {
             walk(inout c, inout lc, in a, e.c, false);
         }
+        check_operator_resume_abort(inout c, inout lc, e);
     } else if k == X_ASSIGN {
         guard_access(inout c, inout lc, in a, e.b, true);
         let write_index = if c.names.has_prefix(n32(e.a), in INDEX_WRITE_PREFIX.as_bytes()) {
@@ -1512,6 +1595,9 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
             if is_let {
                 let pat = a.x(inc(at));
                 let value_expr = a.ex(value);
+                if rename_resume_alias(inout lc, in a, pat, value_expr) {
+                    continue;
+                }
                 let ty = c.world.expr_type(value_expr.s0, value_expr.s1);
                 let owned = owned_value(in lc, in a, value);
                 if (owned || generator_resource(in c, in lc, ty))
@@ -2479,6 +2565,40 @@ fn verified_generator_step(inout c: Ctx, in a: Ast, decl: FnR, failure: u32, row
     decl.has_body && resumptive_expression(inout c, in a, decl.body, inout checked, 0, failure, row)
 }
 
+fn is_marker_capability(in names: Names, name: u32) -> bool {
+    names.spells(name, in CONST_TIME_CAPABILITY.as_bytes())
+        || names.spells(name, in REALTIME_CAPABILITY.as_bytes())
+        || names.spells(name, in DET_FLOAT_CAPABILITY.as_bytes())
+        || names.spells(name, in CONST_DENORM_CAPABILITY.as_bytes())
+}
+
+// Whether `row` is empty or names only effects with no operations (marker
+// capabilities such as `Realtime`): a call under it performs no operation,
+// so it cannot reach a handler and abandon the continuation.
+fn inert_effect_row(inout c: Ctx, in a: Ast, row: u32) -> bool {
+    if row == c.types.empty_row {
+        return true;
+    }
+    let effects = c.types.row(row);
+    if effects.tail != 0 {
+        return false;
+    }
+    for i in 0..w(effects.n) {
+        let required = c.types.effect_at(add(w(effects.a), i));
+        let index = a.effect_index(required.name);
+        if index == NONE64 {
+            // A capability marker the checker declares itself, so no AST
+            // declaration names it.
+            if !is_marker_capability(in c.names, required.name) {
+                return false;
+            }
+        } else if a.effect_decl(index).op_count != 0 {
+            return false;
+        }
+    }
+    true
+}
+
 fn resumptive_function(
     inout c: Ctx,
     in a: Ast,
@@ -2487,7 +2607,7 @@ fn resumptive_function(
     depth: u64
 ) -> bool {
     if !decl.has_body
-        || decl.effects != c.types.empty_row
+        || !inert_effect_row(inout c, in a, decl.effects)
         || depth >= RESUMPTIVE_CALL_DEPTH_BUDGET
     {
         return false;
@@ -2537,8 +2657,12 @@ fn resumptive_expression(
         return false;
     }
     if e.kind == X_FOR && a.ex(e.b).kind != X_RANGE {
-        // A user cursor's conversion and polling can abort implicitly.
-        return false;
+        // A user cursor's conversion and polling can abort implicitly. A
+        // builtin sequence's cannot: its loop is as total as its body.
+        let iter = a.ex(e.b);
+        if !is_seq_type(in c, c.world.expr_type(iter.s0, iter.s1)) {
+            return false;
+        }
     }
     if e.kind == X_CALL {
         let callee = a.ex(e.a);
@@ -3089,6 +3213,14 @@ fn check_linear_handler(
     let handler = a.handler(at.a);
     let effect = a.effect_decl(a.effect_index(handler.eff_name));
     if !effect.linear {
+        return no_fault();
+    }
+    // A `region` block is a labelled handler of the builtin Region effect.
+    // Its operations are implemented by the compiler, not by clauses.
+    if handler.eff_name == c.world.k.region
+        && handler.label != 0
+        && builtin_region(in a, in c.names, c.world.k.region)
+    {
         return no_fault();
     }
     for i in 0.. effect.op_count {
