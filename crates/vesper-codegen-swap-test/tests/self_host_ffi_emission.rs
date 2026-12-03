@@ -218,13 +218,13 @@ fn handles() -> u64 eff [Ffi[Forms]] {
                 },
                 Err(e) => e.raw,
             };
-            Forms::forms_close(c);
+            Forms::forms_close(sink c);
             r
         },
         None => 0,
     };
     let c = Forms::forms_must();
-    Forms::forms_close(c);
+    Forms::forms_close(sink c);
     n
 }
 fn scalars() -> u64 eff [Ffi[Forms]] {
@@ -335,7 +335,7 @@ fn cstr_ret_and_argv() -> u64 eff [Ffi[Forms]] {
 fn multibyte_mapping() -> u64 eff [Ffi[Forms]] {
     match Forms::forms_map32(Forms::forms_usize(4)) {
         Some(r) => {
-            Forms::forms_unmap32(r);
+            Forms::forms_unmap32(sink r);
             1
         },
         None => 0,

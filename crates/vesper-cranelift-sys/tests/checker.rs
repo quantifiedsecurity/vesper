@@ -19,7 +19,7 @@ fn the_checker_refuses_leaked_and_reused_handles() {
                         let mut m = m;
                         let s = sig_new(inout m, 0);
                         let b = builder_new(in m, s);
-                        module_free(m);
+                        module_free(sink m);
                         0
                     },
                     None => 1,
@@ -37,12 +37,12 @@ fn the_checker_refuses_leaked_and_reused_handles() {
                         let f = declare_function(inout m, in \"f\".as_bytes(), 4, s);
                         match builder_new(in m, s) {
                             Some(b) => {
-                                define_function(inout m, f, b);
-                                define_function(inout m, f, b);
+                                define_function(inout m, f, sink b);
+                                define_function(inout m, f, sink b);
                             },
                             None => {},
                         }
-                        module_free(m);
+                        module_free(sink m);
                         0
                     },
                     None => 1,
