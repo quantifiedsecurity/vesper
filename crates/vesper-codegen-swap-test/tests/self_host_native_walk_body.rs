@@ -723,6 +723,215 @@ fn vesper_scalar_bodies_part_6e() {
     });
 }
 
+/// Checked 128-bit arithmetic as `@vesper/run::wide::checked_wide` writes it.
+const SCALARS_WIDE_CHECKED: &str = "
+const B_ADD: u8 = 1;
+const B_SUB: u8 = 2;
+const B_MUL: u8 = 3;
+const B_DIV: u8 = 4;
+const B_REM: u8 = 5;
+const F_OK: u8 = 0;
+const F_OVERFLOW: u8 = 1;
+const F_DIV_ZERO: u8 = 2;
+fn signed_arith(op: u8, a: i128, b: i128) -> Option[i128] {
+    handle Fail[ArithOverflow] in {
+        Option::Some(
+            if op == B_ADD {
+                a + b
+            } else if op == B_SUB {
+                a - b
+            } else {
+                a * b
+            }
+        )
+    } with {
+        return value => value,
+        raise(e, resume) => Option::None,
+    }
+}
+
+fn unsigned_arith(op: u8, a: u128, b: u128) -> Option[u128] {
+    handle Fail[ArithOverflow] in {
+        Option::Some(
+            if op == B_ADD {
+                a + b
+            } else if op == B_SUB {
+                a - b
+            } else {
+                a * b
+            }
+        )
+    } with {
+        return value => value,
+        raise(e, resume) => Option::None,
+    }
+}
+
+fn signed_div_rem(op: u8, a: i128, b: i128) -> Option[i128] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            Option::Some(if op == B_DIV { a / b } else { a % b })
+        } with {
+            return value => value,
+            raise(e, resume) => Option::None,
+        }
+    } with {
+        return value => value,
+        raise(e, resume) => Option::None,
+    }
+}
+
+fn unsigned_div_rem(op: u8, a: u128, b: u128) -> Option[u128] {
+    handle Fail[RuntimeError] in {
+        Option::Some(if op == B_DIV { a / b } else { a % b })
+    } with {
+        return value => value,
+        raise(e, resume) => Option::None,
+    }
+}
+
+fn checked_wide(signed: bool, op: u8, a: u128, b: u128, inout failure: u8) -> u128 {
+    let divides = op == B_DIV || op == B_REM;
+    if divides && b == 0 {
+        failure = F_DIV_ZERO;
+        return 0;
+    }
+    let mut ok = false;
+    let mut result: u128 = 0;
+    if signed {
+        let x = signed_of(a);
+        let y = signed_of(b);
+        let minus_one: i128 = wrapping_sub(0, 1);
+        let outcome = if op == B_REM && y == minus_one {
+            // MIN % -1 is 0, as for every signed kind.
+            Option::Some(0)
+        } else if divides {
+            signed_div_rem(op, x, y)
+        } else {
+            signed_arith(op, x, y)
+        };
+        match outcome {
+            Option::Some(value) => {
+                ok = true;
+                result = pattern_of_i128(value);
+            }
+            Option::None => {}
+        }
+    } else {
+        let outcome = if divides {
+            unsigned_div_rem(op, a, b)
+        } else {
+            unsigned_arith(op, a, b)
+        };
+        match outcome {
+            Option::Some(value) => {
+                ok = true;
+                result = value;
+            }
+            Option::None => {}
+        }
+    }
+    if !ok {
+        failure = F_OVERFLOW;
+        return 0;
+    }
+    result
+}
+
+fn signed_of(pattern: u128) -> i128 {
+    wrapping_i128(pattern)
+}
+
+fn pattern_of_i128(n: i128) -> u128 {
+    wrapping_u128(n)
+}
+fn main() -> i64 {
+    let mut f: u8 = 0;
+    let r = checked_wide(true, B_ADD, widen_u128(5), widen_u128(7), inout f);
+    let s = checked_wide(false, B_MUL, widen_u128(5), widen_u128(7), inout f);
+    let d = checked_wide(true, B_DIV, widen_u128(35), widen_u128(7), inout f);
+    wrapping_i64(wrapping_u64(r ^ s ^ d)) ^ widen_i64(f)
+}
+";
+
+#[test]
+fn vesper_wide_checked_arithmetic_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(SCALARS_WIDE_CHECKED);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the wide checked program does not build: {e}");
+        }
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("wide_checked", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "wide_checked: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// The evaluator's wide pattern table: `ChunkSeq[u128]` push, `try_get` and
+/// 128-bit rotations by a 128-bit count (hybrid_run `wide_val`/`wide_pattern`).
+const SCALARS_WIDE_TABLE: &str = "
+struct Machine {
+    wides: ChunkSeq[u128],
+    count: u64,
+}
+fn wide_val(inout machine: Machine, pattern: u128) -> u64 {
+    let index = machine.wides.len();
+    machine.wides.push(pattern);
+    index
+}
+fn wide_pattern(in machine: Machine, index: u64) -> u128 {
+    match machine.wides.try_get(index) {
+        Option::Some(pattern) => pattern,
+        Option::None => 0,
+    }
+}
+fn rotate_wide(left: bool, a: u128, amount: u128) -> u128 {
+    if left {
+        rotate_left(a, amount)
+    } else {
+        rotate_right(a, amount)
+    }
+}
+fn main() -> i64 {
+    let mut m = Machine { wides: ChunkSeq::new[u128](), count: 0 };
+    let i = wide_val(inout m, widen_u128(5));
+    let j = wide_val(inout m, rotate_wide(true, widen_u128(9), widen_u128(3)));
+    let a = wide_pattern(in m, i);
+    let b = wide_pattern(in m, j);
+    let c = wide_pattern(in m, 7);
+    wrapping_i64(wrapping_u64(a ^ b ^ c))
+}
+";
+
+#[test]
+fn vesper_wide_pattern_table_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(SCALARS_WIDE_TABLE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the wide table program does not build: {e}");
+        }
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("wide_table", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "wide_table: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// Part 6f: range-proven signed `%` (`IEX_SREM`), `bit_shr` (`BIT_INTR_SHR`),
 /// and call-form bitwise/wide-convert builtins.
 const SCALARS_6F: &str = "

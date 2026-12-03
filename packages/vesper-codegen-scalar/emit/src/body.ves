@@ -82,7 +82,7 @@ use @vesper/codegen-seq-emit::common::{
 use @vesper/codegen-seq-emit::drops::{emit_drop_elements_tree_words, emit_drop_tree_words};
 use super::wide::{
     emit_wide_binary, emit_wide_shift_by, emit_wide_surface_recorded,
-    emit_wide_unary, integer_range_cast, wide_shift_by
+    emit_wide_unary, integer_range_cast, wide_checked_test, wide_shift_by
 };
 use super::{
     BODY_ERROR, DECLINED, HANDLED, coerce, emit_overflow_test, kind_max_imm, kind_min_imm,
@@ -177,11 +177,11 @@ const INST_WIDE_BINARY: u64 = 15;
 const INST_CHECKED: u64 = 40;
 
 // `INST_CHECKED`'s operators (`emit_overflow_test`'s numbers, and `%`).
-const CK_ADD: u64 = 1;
-const CK_SUB: u64 = 2;
-const CK_MUL: u64 = 3;
-const CK_DIV: u64 = 4;
-const CK_REM: u64 = 5;
+pub const CK_ADD: u64 = 1;
+pub const CK_SUB: u64 = 2;
+pub const CK_MUL: u64 = 3;
+pub const CK_DIV: u64 = 4;
+pub const CK_REM: u64 = 5;
 // The sub word of an `IEX_SHL`, `IEX_USHR` or `IEX_SSHR` whose amount is
 // range-checked: the `Fail[ArithOverflow]` raise descriptor follows.
 const SHIFT_CHECKED: u64 = 1;
@@ -1066,6 +1066,25 @@ struct OptionEdges {
 }
 
 // Full `Codegen::coerce` including `I64 <-> I128` widening/narrowing.
+fn lane_tag(inout b: Builder, v: Value) -> u64 eff [Ffi[Cranelift]] {
+    let code = value_type(inout b, v).code;
+    if code == TyCode::I8 {
+        1
+    } else if code == TyCode::I16 {
+        2
+    } else if code == TyCode::I32 {
+        3
+    } else if code == TyCode::I64 {
+        4
+    } else if code == TyCode::I128 {
+        5
+    } else if code == TyCode::F32 {
+        6
+    } else {
+        7
+    }
+}
+
 fn body_coerce(
     inout b: Builder,
     v: Value,
@@ -1615,6 +1634,10 @@ pub struct Body {
     // Emitted 128-bit divisions (`(lhs, rhs, signed, start_block, join)` each)
     // for host-side `fuse_wide_divisions`.
     wide_divs: ChunkSeq[u64],
+    // Diagnostic: what a lane self-check found (0 when none).
+    fault: u64,
+    // Diagnostic: `(dest, instruction kind)` per planned instruction.
+    made: ChunkSeq[u64],
 }
 
 impl Body {
@@ -5674,6 +5697,8 @@ impl Body {
         for k in 0..n {
             ops.push(w.next());
         }
+        self.made.push(dest);
+        self.made.push(kind);
         // `drop_temporaries`: the temporary as the walk holds it, no read.
         if kind == INST_DROP_TEMP {
             self.ensure_runtime(inout b, inout m);
@@ -5781,6 +5806,31 @@ impl Body {
                 copy_bytes(inout b, x, storage, wrapping_u32(size));
                 self.def_local(inout b, local, storage);
             } else if local != NO_LOCAL {
+                let got = lane_tag(inout b, x);
+                let declared_wide = is_wide_kind(at64(in self.kinds, local));
+                if declared_wide != (got == 5) {
+                    let mut producer: u64 = 0;
+                    let operand = at64(in ops, 0);
+                    for k in 0..self.made.len() / 2 {
+                        if at64(in self.made, wrapping_mul(k, 2)) == operand {
+                            producer = at64(in self.made, wrapping_add(wrapping_mul(k, 2), 1));
+                        }
+                    }
+                    self.fault = wrapping_add(
+                        wrapping_mul(
+                            wrapping_add(
+                                wrapping_mul(
+                                    wrapping_add(wrapping_mul(local, 1000), at64(in self.kinds, local)),
+                                    10
+                                ),
+                                got
+                            ),
+                            1000
+                        ),
+                        producer
+                    );
+                    return false;
+                }
                 self.def_local(inout b, local, x);
             }
             ins_iconst(inout b, ty_i64(), 0)
@@ -6463,8 +6513,8 @@ impl Body {
             let rk = w.next();
             let lv = temp(inout b, x);
             let rv = temp(inout b, y);
-            let lhs = operand(inout b, lv, k0, self.optimize);
-            let rhs = operand(inout b, rv, k1, self.optimize);
+            let lhs = body_operand(inout b, lv, k0, self.optimize);
+            let rhs = body_operand(inout b, rv, k1, self.optimize);
             let divisor = w.next();
             if divisor != NO_RAISE {
                 let size = w.next();
@@ -6475,11 +6525,14 @@ impl Body {
                 }
             }
             let overflow = w.next();
+            let mut product = Value { id: invalid() };
             if overflow != NO_RAISE {
                 let size = w.next();
                 let tag = w.next();
                 // `checked_arithmetic` tests `+`, `-`, `*` and `/` only.
-                let flag = if op == CK_REM {
+                let flag = if is_wide_kind(ik) {
+                    wide_checked_test(inout b, op, ik, lhs, rhs, inout product)
+                } else if op == CK_REM {
                     Value { id: invalid() }
                 } else {
                     emit_overflow_test(inout b, op, ik, lhs, rhs)
@@ -6491,14 +6544,26 @@ impl Body {
                 }
             }
             let unsigned = kind_unsigned(ik);
-            let raw = if op == CK_ADD {
+            let raw = if !is_invalid(product) {
+                product
+            } else if op == CK_ADD {
                 ins_iadd(inout b, lhs, rhs)
             } else if op == CK_SUB {
                 ins_isub(inout b, lhs, rhs)
             } else if op == CK_MUL {
                 ins_imul(inout b, lhs, rhs)
             } else if op == CK_DIV {
-                if unsigned {
+                if is_wide_kind(ik) {
+                    emit_wide_surface_recorded(
+                        inout b,
+                        WBIN_SDIV,
+                        lhs,
+                        rhs,
+                        k0,
+                        k1,
+                        inout self.wide_divs
+                    )
+                } else if unsigned {
                     ins_udiv(inout b, lhs, rhs)
                 } else {
                     emit_sdiv_guarded(inout b, lhs, rhs)
@@ -6512,7 +6577,14 @@ impl Body {
             } else {
                 return false;
             };
-            coerce(inout b, raw, rk, self.optimize)
+            if is_wide_kind(ik)
+                && (value_type(inout b, lhs).code != TyCode::I128
+                    || value_type(inout b, rhs).code != TyCode::I128
+                    || value_type(inout b, raw).code != TyCode::I128)
+            {
+                return false;
+            }
+            body_coerce(inout b, raw, rk, self.optimize)
         } else if kind == INST_F32CONST {
             ins_f32const(inout b, wrapping_u32(w.next()))
         } else if kind == INST_ICONST {
@@ -8970,6 +9042,8 @@ fn emit_body_words_why_divs(
         hbase: ChunkSeq::new[u64](),
         discard: invalid(),
         wide_divs: ChunkSeq::new[u64](),
+        fault: 0,
+        made: ChunkSeq::new[u64](),
     };
     // A drop slot's free calls the sequence runtime: the JIT's, or the
     // object's own, which the first free defines when the request gives
@@ -9058,6 +9132,7 @@ fn emit_body_words_why_divs(
     s.nviews = nviews;
     s.pre_views = pre_views;
     if !s.graph_rest(inout b, inout m, inout w, nb) {
+        why = s.fault;
         return BODY_ERROR;
     }
     for k in 0..s.wide_divs.len() {

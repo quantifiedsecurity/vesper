@@ -1238,6 +1238,15 @@ pub struct Header {
 impl Gen {
     // The lane code of a value of type `t`, or 0 for a type part 6 does
     // not emit.
+    // Whether the instruction type `t` of an integer literal is a 128-bit kind.
+    fn body_literal_wide(inout self, t: u32) -> bool {
+        if t == NONE32 {
+            return false;
+        }
+        let d = default_type(inout self.ctx.types, t);
+        kind_wide(self.kind_of(d))
+    }
+
     fn body_lane(inout self, t: u32) -> u64 {
         if t == NONE32 {
             return 0;
@@ -2421,6 +2430,45 @@ impl Gen {
                 }
             }
             let overflow = self.ctx.world.may_overflow(i.s0, i.s1);
+            if overflow && !unsigned && op == ops_s.slash {
+                self.wide_divisions = wrapping_add(self.wide_divisions, 1);
+                let partial = self.ctx.world.is_partial(i.s0, i.s1);
+                return self.body_checked(
+                    in h,
+                    i,
+                    CK_DIV,
+                    partial,
+                    d0,
+                    k0,
+                    k1,
+                    rk,
+                    inout kind,
+                    inout extra
+                );
+            }
+            if overflow
+                && (op == ops_s.plus || op == ops_s.minus || op == ops_s.star)
+            {
+                let checked = if op == ops_s.plus {
+                    CK_ADD
+                } else if op == ops_s.minus {
+                    CK_SUB
+                } else {
+                    CK_MUL
+                };
+                return self.body_checked(
+                    in h,
+                    i,
+                    checked,
+                    false,
+                    d0,
+                    k0,
+                    k1,
+                    rk,
+                    inout kind,
+                    inout extra
+                );
+            }
             let wb = if op == ops_s.amp {
                 WBIN_BAND
             } else if op == ops_s.pipe {
@@ -2439,9 +2487,7 @@ impl Gen {
                 WBIN_SAT_SUB
             } else if op == ops_s.saturating_mul {
                 WBIN_SAT_MUL
-            } else if (op == ops_s.slash || op == ops_s.percent)
-                && !overflow
-            {
+            } else if op == ops_s.slash || op == ops_s.percent {
                 // `Codegen::wide_divide` after `check_divisor`: no
                 // `MIN / -1` to raise; a partial division tests its
                 // divisor first and raises `DivisionByZero`. The host
@@ -2822,7 +2868,7 @@ impl Gen {
         inout extra: ChunkSeq[u64]
     ) -> bool {
         let ik = self.kind_of(d0);
-        if ik == 0 || kind_wide(ik) {
+        if ik == 0 {
             return false;
         }
         kind = INST_CHECKED;
@@ -4325,7 +4371,12 @@ impl Gen {
                         true
                     } else if lit == Lit::Int && expr_ty != NONE32 {
                         let expr_def = default_type(inout self.ctx.types, expr_ty);
-                        kind_wide(self.kind_of(expr_def))
+                        // Inlined code keeps the callee's spans, which may not
+                        // name this literal's type: the instruction's own type
+                        // decides then (`let mut result: u128 = 0`).
+                        kind_wide(self.kind_of(expr_def)) || self.body_literal_wide(ty)
+                    } else if lit == Lit::Int {
+                        self.body_literal_wide(ty)
                     } else {
                         false
                     };
