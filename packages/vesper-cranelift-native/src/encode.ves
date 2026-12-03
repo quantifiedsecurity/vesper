@@ -1,0 +1,89 @@
+use @vesper/hybrid-native-backend::{
+    aarch64_relocatable_block, x86_64_relocatable_block, x86_64_windows_function
+};
+use self::func::{Func};
+use self::machine::{CC_WINDOWS, Decls, Target};
+use self::machine_cfg::{hosted_program};
+
+fn encode_words(in words: Slice[u64], aarch64: bool, windows: bool) -> ChunkSeq[u8] {
+    if aarch64 {
+        return aarch64_relocatable_block(in words);
+    }
+    if windows {
+        return x86_64_windows_function(in words);
+    }
+    x86_64_relocatable_block(in words)
+}
+
+// The encoder's relocation packet for a completed function. An empty packet
+// means the machine lowering or byte encoder declined. The linear fallback
+// represents the same function with fewer frame homes.
+pub fn encode_hosted(in function: Func, target: Target, in declarations: Decls) -> ChunkSeq[u8] {
+    if target.aarch64 == target.x86 {
+        return ChunkSeq::new[u8]();
+    }
+    let program = hosted_program(in function, target, in declarations);
+    if !program.ok {
+        return ChunkSeq::new[u8]();
+    }
+    let windows = function.sig.cc == CC_WINDOWS;
+    let packet = encode_words(in program.words.as_slice(), target.aarch64, windows);
+    if packet.len() == 0 && program.has_fallback {
+        return encode_words(in program.fallback.as_slice(), target.aarch64, windows);
+    }
+    packet
+}
+
+test {
+    use self::builder::{new_builder};
+    use self::func::{AbiParam, SigData};
+    use self::machine::{CC_APPLE_AARCH64, CC_SYSTEM_V};
+    use self::machine_cfg::{TARGET_AARCH64, TARGET_X86, target_flags};
+    use self::types::{TY_I64};
+
+    const CALLEE: u32 = 7;
+    const SYMBOL_ID_BYTES: u64 = 8;
+
+    fn direct_call_packet(cc: u32, target: Target) -> bool {
+        let mut returns = ChunkSeq::new[AbiParam]();
+        returns.push(AbiParam { ty: TY_I64, ext: 0 });
+        let signature = SigData { cc: cc, p0: 0, pn: 0, r0: 0, rn: 1 };
+        let mut builder = new_builder(signature, in returns.as_slice());
+        let params = ChunkSeq::new[AbiParam]();
+        let callee = builder
+            .import_function(CALLEE, cc, in params.as_slice(), in returns.as_slice(), true);
+        let entry = builder.create_block();
+        builder.switch_to_block(entry);
+        let mut values = ChunkSeq::new[u32]();
+        if builder.call(callee, in values.as_slice()) != 1 {
+            return false;
+        }
+        values.push(builder.inst_result(0));
+        builder.return_(in values.as_slice());
+        builder.seal_all_blocks();
+        if !builder.finalize() {
+            return false;
+        }
+        let function = builder.into_func();
+        let mut declarations = Decls {
+            present: true,
+            functions: widen_u64(CALLEE),
+            data_local: ChunkSeq::new[u8]()
+        };
+        let refused = encode_hosted(in function, target, in declarations);
+        if refused.len() != 0 {
+            return false;
+        }
+        declarations.functions = wrapping_add(declarations.functions, 1);
+        let packet = encode_hosted(in function, target, in declarations);
+        packet.len() >= SYMBOL_ID_BYTES
+            && packet.as_slice().try_read_u64_le(wrapping_sub(packet.len(), SYMBOL_ID_BYTES))
+                == Option::Some(widen_u64(CALLEE))
+    }
+
+    fn test_direct_call_packets_require_the_callee_declaration() -> bool {
+        direct_call_packet(CC_SYSTEM_V, target_flags(TARGET_X86))
+            && direct_call_packet(CC_WINDOWS, target_flags(TARGET_X86))
+            && direct_call_packet(CC_APPLE_AARCH64, target_flags(TARGET_AARCH64))
+    }
+}
