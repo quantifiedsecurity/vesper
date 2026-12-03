@@ -255,7 +255,7 @@ copy struct RecursiveLimit {
 
 copy enum ScalarStateChange {
     Additive(Option[u64], ScalarTranslation),
-    Bitwise(u64, u64),
+    MaskedXor(u64, u64),
     ShiftState(u64),
 }
 
@@ -4752,13 +4752,9 @@ fn scalar_recursive_step(
         return Option::None;
     }
     let target = n32(callee.a);
-    let bridge = if target == helper.key {
-        Option::None
-    } else if l.verification_matches {
-        Option::Some(scalar_recursion_bridge(in l, target, helper, resume)?)
-    } else {
+    if target != helper.key && !l.verification_matches {
         return Option::None;
-    };
+    }
     let step = l.ast.ex(scalar_call_argument(in l, recursive, 0)?);
     if step.kind != X_BINARY
         || !l.ctx.names.spells(n32(step.a), in WRAPPING_SUB_TOKEN.as_bytes())
@@ -4778,6 +4774,11 @@ fn scalar_recursive_step(
             return Option::None;
         }
     }
+    let bridge = if target == helper.key {
+        Option::None
+    } else {
+        Option::Some(scalar_recursion_bridge(in l, target, helper, resume)?)
+    };
     Option::Some(ScalarRecursion { call: id, collapsed_base: Option::None, bridge: bridge })
 }
 
@@ -5041,7 +5042,7 @@ fn scalar_effect_translation(
 fn scalar_word_update(in l: L, id: u64, prior: u32) -> Option[ScalarStateChange] {
     let update = l.ast.ex(id);
     if let Option::Some(value) = scalar_literal(in l, update) {
-        return Option::Some(ScalarStateChange::Bitwise(0, value));
+        return Option::Some(ScalarStateChange::MaskedXor(0, value));
     }
     if update.kind != X_BINARY {
         return Option::None;
@@ -5053,14 +5054,14 @@ fn scalar_word_update(in l: L, id: u64, prior: u32) -> Option[ScalarStateChange]
     let mask = scalar_literal(in l, l.ast.ex(update.c))?;
     let op = n32(update.a);
     if l.ctx.names.spells(op, in BIT_AND_OPERATOR.as_bytes()) {
-        Option::Some(ScalarStateChange::Bitwise(mask, 0))
+        Option::Some(ScalarStateChange::MaskedXor(mask, 0))
     } else if l.ctx.names.spells(op, in BIT_OR_OPERATOR.as_bytes()) {
-        Option::Some(ScalarStateChange::Bitwise(ALL_STATE_BITS ^ mask, mask))
+        Option::Some(ScalarStateChange::MaskedXor(ALL_STATE_BITS ^ mask, mask))
     } else if l.ctx.names.spells(op, in BIT_XOR_OPERATOR.as_bytes()) {
-        Option::Some(ScalarStateChange::Bitwise(ALL_STATE_BITS, mask))
+        Option::Some(ScalarStateChange::MaskedXor(ALL_STATE_BITS, mask))
     } else if l.ctx.names.spells(op, in WRAPPING_MUL_TOKEN.as_bytes()) {
         if mask == 0 {
-            return Option::Some(ScalarStateChange::Bitwise(0, 0));
+            return Option::Some(ScalarStateChange::MaskedXor(0, 0));
         }
         if (mask & wrapping_sub(mask, 1)) != 0 {
             return Option::None;
@@ -5087,7 +5088,7 @@ fn collect_scalar_translation(
                 return true;
             }
         },
-        ScalarStateChange::Bitwise(keep, toggle) => {
+        ScalarStateChange::MaskedXor(keep, toggle) => {
             if keep == ALL_STATE_BITS && toggle == 0 {
                 return true;
             }
@@ -5122,13 +5123,13 @@ fn collect_scalar_translation(
                 )
             },
             (
-                ScalarStateChange::Bitwise(keep, toggle),
-                ScalarStateChange::Bitwise(next_keep, next_toggle)
+                ScalarStateChange::MaskedXor(keep, toggle),
+                ScalarStateChange::MaskedXor(next_keep, next_toggle)
             ) => {
                 if existing.frames != update.frames {
                     return false;
                 }
-                ScalarStateChange::Bitwise(keep & next_keep, (toggle & next_keep) ^ next_toggle)
+                ScalarStateChange::MaskedXor(keep & next_keep, (toggle & next_keep) ^ next_toggle)
             },
             (ScalarStateChange::ShiftState(first), ScalarStateChange::ShiftState(second)) => {
                 if existing.frames != update.frames {
@@ -5559,7 +5560,7 @@ fn apply_scalar_state_translations(
                 };
                 apply_scalar_translation(inout l, at, ty, scale, previous, change)
             },
-            ScalarStateChange::Bitwise(keep, toggle) =>
+            ScalarStateChange::MaskedXor(keep, toggle) =>
                 apply_recursive_bitwise(inout l, at, ty, count, previous, keep, toggle),
             ScalarStateChange::ShiftState(bits) =>
                 apply_recursive_shift(
