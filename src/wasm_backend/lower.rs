@@ -119,7 +119,7 @@ type Writebacks = Vec<(u32, crate::check::Place, u32)>;
 
 /// A row label, the `$label:l` global it reads, and the evidence globals it
 /// sets for a call.
-type LabelBinding = (String, Option<u32>, Vec<u32>);
+type LabelBinding = (Option<String>, u32, Vec<u32>);
 
 // Handler frame layout (byte offsets).
 const F_DISPATCH: u64 = 0;
@@ -1076,23 +1076,54 @@ impl<'a> Lowerer<'a> {
             return Ok(vec![]);
         };
         let mut out = vec![];
-        for e in &f.effects.instances {
-            let Some(label) = e.label.as_ref().filter(|l| !l.starts_with('$')) else {
+        for (i, e) in f.effects.instances.iter().enumerate() {
+            let label = super::analysis::row_label(self.world, e);
+            let formal = format!("$label:{}", crate::check::function_capability(&f.name, i));
+            if label.is_none() && (e.label.is_some() || !self.env.contains_key(&formal)) {
                 continue;
-            };
-            let source = self.env.get(&format!("$label:{label}")).copied();
+            }
             let args: Vec<Type> = e
                 .args
                 .iter()
                 .map(|t| subst(&substitute(t, &vars)))
                 .collect();
-            let mut targets = vec![format!("$effect:{}", e.name), format!("$label:{label}")];
-            targets.extend(crate::numeric::instance_key(&e.name, &args));
+            let general = format!("$effect:{}", e.name);
+            let exact = crate::numeric::instance_key(&e.name, &args);
+            let source = match label {
+                Some(l) => self.env.get(&format!("$label:{l}")),
+                None => exact
+                    .as_ref()
+                    .and_then(|k| self.env.get(k))
+                    .or_else(|| self.env.get(&general)),
+            }
+            .copied();
+            let Some(source) = source else {
+                // Host operations may have no dynamic handler to forward.
+                if label.is_none() {
+                    continue;
+                }
+                return Err(WasmError::Invalid(format!(
+                    "no handler installs evidence for '{}'",
+                    e.name
+                )));
+            };
+            let mut targets = vec![general];
+            targets.extend(label.map(|l| format!("$label:{l}")));
+            targets.extend(exact);
+            targets.push(formal);
+            if let Some(alias) = self
+                .world
+                .formal_slot_labels
+                .get(&base)
+                .and_then(|s| s.get(&i))
+            {
+                targets.push(format!("$label:{alias}"));
+            }
             let globals = targets
                 .iter()
                 .filter_map(|t| self.env.get(t).copied())
                 .collect();
-            out.push((label.clone(), source, globals));
+            out.push((label.cloned(), source, globals));
         }
         Ok(out)
     }
@@ -1173,11 +1204,8 @@ impl<'a> Lowerer<'a> {
             f.instruction(&I::End);
         }
         f.instruction(&I::End);
-        for (n, (label, source, _)) in bindings.iter().enumerate() {
-            let source = source.ok_or_else(|| {
-                WasmError::Invalid(format!("no handler installs label '{label}'"))
-            })?;
-            f.instruction(&I::GlobalGet(source));
+        for (n, (_, source, _)) in bindings.iter().enumerate() {
+            f.instruction(&I::GlobalGet(*source));
             f.instruction(&I::LocalSet(tmp + n as u32));
         }
         for (n, (_, _, targets)) in bindings.iter().enumerate() {
@@ -3261,11 +3289,13 @@ impl<'l, 'a> Emit<'l, 'a> {
             && args.iter().all(|a| a.pass != Pass::Inout)
             && self.l.world.functions.get(callee).is_some_and(|w| {
                 w.params.iter().all(|p| p.pass != Pass::Inout)
-                    && !w
-                        .effects
-                        .instances
-                        .iter()
-                        .any(|e| e.label.as_ref().is_some_and(|l| !l.starts_with('$')))
+                    && !w.effects.instances.iter().enumerate().any(|(i, e)| {
+                        super::analysis::row_label(self.l.world, e).is_some()
+                            || self.l.env.contains_key(&format!(
+                                "$label:{}",
+                                crate::check::function_capability(&w.name, i)
+                            ))
+                    })
             })
     }
 
@@ -4229,15 +4259,14 @@ impl<'l, 'a> Emit<'l, 'a> {
         let mut saved: Vec<(u32, u32)> = vec![];
         let mut sets = vec![];
         for (label, source, targets) in bindings {
-            if !self.labels.contains(&label) {
+            if let Some(label) = label
+                && !self.labels.contains(&label)
+            {
                 return Err(self.err(
                     Unsupported::LabelledEffectRow,
                     format!("call to '{callee}' needs label '{label}', which is not in scope"),
                 ));
             }
-            let source = source.ok_or_else(|| {
-                WasmError::Invalid(format!("no handler installs label '{label}'"))
-            })?;
             let s = self.local();
             self.code.extend([I::GlobalGet(source), I::LocalSet(s)]);
             for g in targets {

@@ -93,6 +93,9 @@ pub struct World {
     pub lent_closures: BTreeMap<String, BTreeSet<String>>,
     pub string_capacity: usize,
     pub calls: SourceTable<BTreeMap<String, Type>>,
+    /// Source labels of uniquely identifiable lexical slots passed to a
+    /// monomorphized function, indexed by function name and effect position.
+    pub formal_slot_labels: BTreeMap<String, BTreeMap<usize, String>>,
     /// Source trait/model elaboration metadata (empty without traits).
     pub elaboration: Elaboration,
     /// Names of the generated transcendental prelude functions this module
@@ -306,7 +309,71 @@ impl World {
         }
         generators::remove_undrainable_methods(&mut w);
         handler_groups::expand(&mut w, &mut errors);
+        w.formal_slot_labels = w.specialized_slot_labels();
         (w, errors)
+    }
+    fn capability_sources(&self) -> BTreeMap<String, Option<String>> {
+        let mut labels = BTreeMap::new();
+        for f in self.functions.values() {
+            for (index, effect) in f.effects.instances.iter().enumerate() {
+                labels.insert(function_capability(&f.name, index), effect.label.clone());
+            }
+            if let Some(body) = &f.body {
+                crate::regions::visit_expr(body, &mut |e| {
+                    if let ExprKind::Handle { effect, .. } = &e.kind {
+                        labels.insert(handler_capability(&e.span), effect.label.clone());
+                    }
+                });
+            }
+        }
+        labels
+    }
+
+    pub(crate) fn restore_slot_labels(
+        &self,
+        ty: &mut Type,
+        sources: &std::cell::OnceCell<BTreeMap<String, Option<String>>>,
+    ) {
+        if !bound_capabilities(ty).is_empty() {
+            *ty = rename_capabilities(ty, sources.get_or_init(|| self.capability_sources()));
+        }
+    }
+
+    fn specialized_slot_labels(&self) -> BTreeMap<String, BTreeMap<usize, String>> {
+        let sources = std::cell::OnceCell::new();
+        let mut out = BTreeMap::new();
+        for f in self.functions.values() {
+            let mut slots = BTreeMap::new();
+            for (index, effect) in f.effects.instances.iter().enumerate() {
+                let Some(id) = effect.label.as_deref().filter(|l| is_scoped_capability(l)) else {
+                    continue;
+                };
+                let labels = sources.get_or_init(|| self.capability_sources());
+                if let Some(Some(label)) = labels.get(id)
+                    && !label.starts_with('$')
+                    && !f
+                        .effects
+                        .instances
+                        .iter()
+                        .any(|e| e.label.as_ref() == Some(label))
+                {
+                    // Two shadowed binders with the same spelling cannot
+                    // supply a uniquely named slot inside the callee.
+                    slots
+                        .entry(label.clone())
+                        .and_modify(|i| *i = None)
+                        .or_insert(Some(index));
+                }
+            }
+            let by_index: BTreeMap<_, _> = slots
+                .into_iter()
+                .filter_map(|(l, i)| Some((i?, l)))
+                .collect();
+            if !by_index.is_empty() {
+                out.insert(f.name.clone(), by_index);
+            }
+        }
+        out
     }
     pub fn constructor(&self, name: &str) -> Option<(&Adt, &Variant)> {
         // The checker has no namespace resolution for multi-component paths.
@@ -439,9 +506,11 @@ impl World {
         let mut for_plans;
         let mut view_args;
         let mut iteration = 0usize;
+        let capability_sources = std::cell::OnceCell::new();
         loop {
             iteration += 1;
             let mut c = Checker {
+                capability_sources: &capability_sources,
                 receiver_modes: &receiver_modes,
                 sugar: &sugar::Ceilings::default(),
                 world: &world,
@@ -1085,9 +1154,11 @@ fn check_core_round(
     let mut script_pipes;
     let mut view_args;
     let mut struct_updates;
+    let capability_sources = std::cell::OnceCell::new();
     loop {
         iteration += 1;
         let mut c = Checker {
+            capability_sources: &capability_sources,
             receiver_modes: &receiver_modes,
             sugar: &ceilings,
             world: &world,
@@ -1316,6 +1387,7 @@ fn finish_check(world: World, mut diagnostics: Vec<Diagnostic>) -> Checked {
 }
 #[derive(Clone)]
 struct Checker<'a> {
+    capability_sources: &'a std::cell::OnceCell<BTreeMap<String, Option<String>>>,
     receiver_modes: &'a BTreeMap<(usize, usize), Pass>,
     sugar: &'a sugar::Ceilings<'a>,
     world: &'a World,
@@ -1410,6 +1482,15 @@ struct Checker<'a> {
     total_operands: usize,
 }
 impl Checker<'_> {
+    /// Project only the receiver supplied to Pact. The call itself keeps
+    /// its concrete receiver for inout, escape checks and code generation.
+    fn trait_receiver(&self, ty: &Type) -> Type {
+        let mut receiver = ty.clone();
+        self.world
+            .restore_slot_labels(&mut receiver, self.capability_sources);
+        receiver
+    }
+
     fn error(&mut self, code: &str, msg: impl Into<String>, span: Span) {
         self.diagnostics.push(Diagnostic::new(code, msg, span));
     }
@@ -1798,6 +1879,12 @@ impl Checker<'_> {
                     .map(|label| (label, function_capability(&f.name, i)))
             })
             .collect();
+        if let Some(slots) = self.world.formal_slot_labels.get(&f.name) {
+            for (index, label) in slots {
+                self.cap_aliases
+                    .insert(label.clone(), function_capability(&f.name, *index));
+            }
+        }
         self.loans.clear();
         self.reserved_loans.clear();
         self.valid_type(&f.result, &f.generics, f.span.clone());
@@ -3912,7 +3999,7 @@ impl Checker<'_> {
                             let call = TraitCall {
                                 callee: method,
                                 path: false,
-                                receiver: base_ty.clone(),
+                                receiver: self.trait_receiver(&base_ty),
                                 generics: &generics,
                                 function: &current,
                                 span: e.span.clone(),
@@ -3976,7 +4063,7 @@ impl Checker<'_> {
         let call = TraitCall {
             callee,
             path,
-            receiver: receiver.clone(),
+            receiver: self.trait_receiver(&receiver),
             generics: &generics,
             function: &current,
             span: span.clone(),
@@ -5866,7 +5953,7 @@ impl Checker<'_> {
                 }),
             );
         }
-        let prefix = format!("c{}", span.start);
+        let prefix = closure_effect_origin(&span);
         let mut resolved_effects = effects.clone();
         for e in &mut resolved_effects.instances {
             e.label = self
@@ -5963,7 +6050,7 @@ impl Checker<'_> {
             .unwrap_or_else(Type::unit);
         let outer = env.clone();
         let mut cap = effect.clone();
-        cap.label = Some(format!("$cap{}", span.start));
+        cap.label = Some(handler_capability(&span));
         let aliases = self.cap_aliases.clone();
         if let Some(label) = &effect.label {
             self.cap_aliases
@@ -6628,7 +6715,7 @@ fn bound_capabilities(t: &Type) -> BTreeSet<String> {
             Type::Row(effects) => {
                 for e in &effects.instances {
                     if let Some(label) = &e.label
-                        && (label.starts_with("$cap") || label.starts_with("$fncap:"))
+                        && is_scoped_capability(label)
                     {
                         caps.insert(label.clone());
                     }
@@ -6645,7 +6732,7 @@ fn bound_capabilities(t: &Type) -> BTreeSet<String> {
             } => {
                 for e in &effects.instances {
                     if let Some(label) = &e.label
-                        && (label.starts_with("$cap") || label.starts_with("$fncap:"))
+                        && is_scoped_capability(label)
                     {
                         caps.insert(label.clone());
                     }
@@ -6756,8 +6843,17 @@ pub fn clause_free_names(c: &Clause) -> BTreeSet<String> {
     free
 }
 
+const FUNCTION_CAPABILITY_PREFIX: &str = "$fncap:";
+const HANDLER_CAPABILITY_PREFIX: &str = "$cap";
+
+pub(crate) fn is_scoped_capability(label: &str) -> bool {
+    label.starts_with(FUNCTION_CAPABILITY_PREFIX) || label.starts_with(HANDLER_CAPABILITY_PREFIX)
+}
 pub(crate) fn function_capability(name: &str, index: usize) -> String {
-    format!("$fncap:{name}:{index}")
+    format!("{FUNCTION_CAPABILITY_PREFIX}{name}:{index}")
+}
+pub(crate) fn handler_capability(span: &Span) -> String {
+    format!("{HANDLER_CAPABILITY_PREFIX}{}", span.start)
 }
 fn required_label(label: &Option<String>) -> Option<String> {
     label.as_ref().and_then(|s| {
@@ -6771,7 +6867,10 @@ fn required_label(label: &Option<String>) -> Option<String> {
         }
     })
 }
-fn latent_capability(origin: &str, e: &Effect) -> String {
+pub(crate) fn closure_effect_origin(span: &Span) -> String {
+    format!("c{}", span.start)
+}
+pub(crate) fn latent_capability(origin: &str, e: &Effect) -> String {
     format!(
         "$latent:{origin}:{}:{}",
         required_label(&e.label).unwrap_or_default(),

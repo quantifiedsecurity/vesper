@@ -10257,6 +10257,14 @@ impl<M: Module> Codegen<'_, '_, M> {
                     if let Some(label) = &effect.label {
                         incoming_caps.insert(format!("$label:{label}"), id.clone());
                     }
+                    if let Some(label) = self
+                        .world
+                        .formal_slot_labels
+                        .get(name)
+                        .and_then(|s| s.get(&index))
+                    {
+                        incoming_caps.insert(format!("$label:{label}"), id.clone());
+                    }
                 }
             }
             if f.effects.tail.is_some() {

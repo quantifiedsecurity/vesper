@@ -28,17 +28,19 @@
 // Concrete associated-type bindings participate in signature and local
 // annotation lowering. Coherence is checked by the Rust frontend.
 
+use self::facts::{children};
 use @vesper/ast::{
     PROJECTION_TYPE_NAME, PROJECTION_ARITY, PROJECTION_SUBJECT, PROJECTION_TRAIT, PROJECTION_MEMBER
 };
-use @vesper/check-data::names::{Names};
+use @vesper/check-data::names::{Names, function_region_name, region_identity};
 use @vesper/check-data::types::{
-    TyKind, TyMode, TyPass, Types, Vars, fits_type_budget, MAX_MONO_DEPTH, MAX_MONO_INSTANCES,
-    MAX_MONO_TYPE_SIZE, bind_type_parameters, substitute, substitute_row, vars_new
+    EffNode, TyKind, TyMode, TyPass, Types, Vars, fits_type_budget, MAX_MONO_DEPTH,
+    MAX_MONO_INSTANCES, MAX_MONO_TYPE_SIZE, bind_type_parameters, substitute, substitute_row,
+    vars_new
 };
 use @vesper/check-data::util::{copy_seq, n32, u32_at, u64_at, w};
 use @vesper/check-data::world::{Bounds, Generic, World, bounds_new, mode_of, set_by_symbol};
-use @vesper/place-ir-lower::ast::{Ast as IrAst, Ex, FnR};
+use @vesper/place-ir-lower::ast::{Ast as IrAst, Ex, FnR, X_CALL};
 use @vesper/place-ir-lower::ops::{
     BOX_OBJECT_TYPE, OBJECT_TYPE, is_stream_trait, INTO_STREAM, STREAM_NEXT, StreamTarget,
     stream_effects_available, stream_item, stream_method, stream_receiver_vars, stream_target
@@ -120,8 +122,282 @@ pub copy struct BoundRow {
     trait_type: u32,
 }
 
+pub copy struct ScopedArgument {
+    owner: u32,
+    start: u64,
+    end: u64,
+    raw: u32,
+    resolved: u32,
+}
+
+const HANDLE_EXPRESSION: u8 = 22;
+
+fn same_effect_arguments(in types: Types, a: EffNode, b: EffNode) -> bool {
+    if a.name != b.name || a.n != b.n || (a.label != 0 && a.label != b.label) {
+        return false;
+    }
+    for i in 0..w(a.n) {
+        if u32_at(in types.items, wrapping_add(w(a.a), i))
+            != u32_at(in types.items, wrapping_add(w(b.a), i))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn capture_slot(
+    in a: IrAst,
+    in types: Types,
+    inout names: Names,
+    in handlers: ChunkSeq[u64],
+    f: FnR,
+    effect: EffNode
+) -> Option[Pair] {
+    for i in 0..handlers.len() {
+        let index = u64_at(in handlers, wrapping_sub(wrapping_sub(handlers.len(), 1), i));
+        let site = a.ex(index);
+        let h = a.handler(site.a);
+        if h.eff_name != effect.name
+            || h.arg_ty_count != w(effect.n)
+            || (effect.label != 0 && h.label != effect.label)
+        {
+            continue;
+        }
+        let mut matches = true;
+        for j in 0..h.arg_ty_count {
+            if n32(a.x(wrapping_add(h.arg_ty_start, j)))
+                != u32_at(in types.items, wrapping_add(w(effect.a), j))
+            {
+                matches = false;
+            }
+        }
+        if matches {
+            return Option::Some(Pair {
+                name: wrapping_add(region_identity(inout names, site.s0), 1),
+                ty: h.label,
+            });
+        }
+    }
+    let formals = types.row(f.effects);
+    for i in 0..w(formals.n) {
+        let formal = types.effect_at(wrapping_add(w(formals.a), i));
+        if same_effect_arguments(in types, effect, formal) {
+            return Option::Some(Pair {
+                name: wrapping_add(function_region_name(inout names, f.name, i), 1),
+                ty: formal.label,
+            });
+        }
+    }
+    Option::None
+}
+
+// Resolve explicit row arguments in their source scopes before specialization.
+// The generated signature retains the identity, while Pact compares the
+// source capability's slot spelling when choosing the dictionary.
+pub fn prepare_row_captures(
+    inout tr: TraitInfo,
+    in a: IrAst,
+    inout names: Names,
+    inout types: Types
+) {
+    if tr.bounds.len() == 0 {
+        return;
+    }
+    let mut needed = false;
+    for i in 0..a.exs.len() {
+        let e = a.ex(i);
+        if e.kind == X_CALL {
+            for j in 0..e.m {
+                let ty = types.node(n32(a.x(wrapping_add(e.c, j))));
+                if ty.kind == TyKind::Row && types.row(ty.r2).n != 0 {
+                    needed = true;
+                    break;
+                }
+            }
+        }
+        if needed {
+            break;
+        }
+    }
+    if !needed {
+        return;
+    }
+    let mut handlers = ChunkSeq::new[u64]();
+    for fi in 0..a.fns.len() {
+        let f = a.function(fi);
+        if f.has_body && f.body != NONE64 {
+            capture_in_expression(
+                inout tr,
+                in a,
+                inout names,
+                inout types,
+                f,
+                f.body,
+                inout handlers
+            );
+        }
+    }
+}
+
+fn capture_in_expression(
+    inout tr: TraitInfo,
+    in a: IrAst,
+    inout names: Names,
+    inout types: Types,
+    f: FnR,
+    id: u64,
+    inout handlers: ChunkSeq[u64]
+) {
+    let e = a.ex(id);
+    if e.kind == X_CALL && e.m != 0 {
+        capture_arguments(inout tr, in a, inout names, inout types, f, e, in handlers);
+    }
+    let handler_body = if e.kind == HANDLE_EXPRESSION {
+        a.handler(e.a).body
+    } else {
+        NONE64
+    };
+    let mut kids = ChunkSeq::new[u64]();
+    children(in a, e, inout kids);
+    for i in 0..kids.len() {
+        let child = u64_at(in kids, i);
+        let depth = handlers.len();
+        if child == handler_body {
+            handlers.push(id);
+        }
+        capture_in_expression(inout tr, in a, inout names, inout types, f, child, inout handlers);
+        handlers.truncate(depth);
+    }
+}
+
+fn capture_arguments(
+    inout tr: TraitInfo,
+    in a: IrAst,
+    inout names: Names,
+    inout types: Types,
+    f: FnR,
+    call: Ex,
+    in handlers: ChunkSeq[u64]
+) {
+    for j in 0..call.m {
+        let raw = n32(a.x(wrapping_add(call.c, j)));
+        let node = types.node(raw);
+        if node.kind != TyKind::Row {
+            continue;
+        }
+        let row = types.row(node.r2);
+        let mut effects = ChunkSeq::new[EffNode]();
+        let mut args = ChunkSeq::new[u32]();
+        let mut changed = false;
+        for k in 0..w(row.n) {
+            let mut effect = types.effect_at(wrapping_add(w(row.a), k));
+            if let Option::Some(slot) = capture_slot(
+                in a,
+                in types,
+                inout names,
+                in handlers,
+                f,
+                effect
+            ) {
+                effect.label = slot.name;
+                changed = true;
+                tr.capability_sources.push(slot);
+            }
+            let first = n32(args.len());
+            for m in 0..w(effect.n) {
+                args.push(u32_at(in types.items, wrapping_add(w(effect.a), m)));
+            }
+            effect.a = first;
+            effects.push(effect);
+        }
+        if changed {
+            let id = types.mk_row(in effects, in args, row.tail);
+            let resolved = types.row_type(id);
+            tr.scoped_arguments.push(ScopedArgument {
+                owner: f.name,
+                start: call.s0,
+                end: call.s1,
+                raw,
+                resolved
+            });
+        }
+    }
+}
+
+pub fn captured_argument(in tr: TraitInfo, owner: u32, call: Ex, raw: u32) -> u32 {
+    for i in 0..tr.scoped_arguments.len() {
+        if let Option::Some(arg) = tr.scoped_arguments.try_get(i) {
+            if arg.owner == owner && arg.start == call.s0 && arg.end == call.s1 && arg.raw == raw {
+                return arg.resolved;
+            }
+        }
+    }
+    raw
+}
+
+fn evidence_matches(in tr: TraitInfo, in types: Types, formal: u32, actual: u32) -> bool {
+    if formal == actual {
+        return true;
+    }
+    let left = types.node(formal);
+    let right = types.node(actual);
+    if left.kind != right.kind || left.name != right.name || left.n != right.n {
+        return false;
+    }
+    if left.kind == TyKind::Named || left.kind == TyKind::Tuple {
+        for i in 0..w(left.n) {
+            if !evidence_matches(in tr, in types, types.arg(formal, i), types.arg(actual, i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if left.kind != TyKind::Row {
+        return false;
+    }
+    let expected = types.row(left.r2);
+    let supplied = types.row(right.r2);
+    if expected.tail != supplied.tail || expected.n != supplied.n {
+        return false;
+    }
+    // Replacing lexical identities with their source labels may change row
+    // order. Consume one matching occurrence for each required instance.
+    let mut matched = ChunkSeq::new[bool]();
+    matched.resize(w(supplied.n), false);
+    for i in 0..w(expected.n) {
+        let ef = types.effect_at(wrapping_add(w(expected.a), i));
+        let mut found = false;
+        for k in 0..w(supplied.n) {
+            if matched.try_get(k).unwrap_or(false) {
+                continue;
+            }
+            let mut given = types.effect_at(wrapping_add(w(supplied.a), k));
+            for j in 0..tr.capability_sources.len() {
+                if let Option::Some(slot) = tr.capability_sources.try_get(j) {
+                    if slot.name == given.label {
+                        given.label = slot.ty;
+                        break;
+                    }
+                }
+            }
+            if ef.label == given.label && same_effect_arguments(in types, ef, given) {
+                let _ = matched.try_set(k, true);
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
 pub struct TraitInfo {
     active: bool,
+    scoped_arguments: ChunkSeq[ScopedArgument],
+    capability_sources: ChunkSeq[Pair],
     traits: ChunkSeq[TraitRow],
     methods: ChunkSeq[u32],
     stubs: ChunkSeq[u32],
@@ -143,6 +419,8 @@ pub struct TraitInfo {
 pub fn trait_info_new(active: bool) -> TraitInfo {
     TraitInfo {
         active: active,
+        scoped_arguments: ChunkSeq::new[ScopedArgument](),
+        capability_sources: ChunkSeq::new[Pair](),
         traits: ChunkSeq::new[TraitRow](),
         methods: ChunkSeq::new[u32](),
         stubs: ChunkSeq::new[u32](),
@@ -358,7 +636,9 @@ fn conf_covers(
         return false;
     }
     if c.gn == 0 {
-        return c.self_ty == recv && (trait_type == NONE32 || c.trait_type == trait_type);
+        return evidence_matches(in tr, in types, c.self_ty, recv)
+            && (trait_type == NONE32
+                || evidence_matches(in tr, in types, c.trait_type, trait_type));
     }
     let mut vars = vars_new();
     if !bind_type_parameters(
@@ -372,7 +652,11 @@ fn conf_covers(
     ) {
         return false;
     }
-    trait_type == NONE32 || substitute(inout types, c.trait_type, in vars) == trait_type
+    if trait_type == NONE32 {
+        return true;
+    }
+    let applied = substitute(inout types, c.trait_type, in vars);
+    evidence_matches(in tr, in types, applied, trait_type)
 }
 
 // The conformance whose generated function implements `method` for
@@ -710,7 +994,7 @@ pub fn key_segment(in types: Types, in names: Names, ty: u32, inout r#out: Chunk
             let effect = types.effect_at(wrapping_add(w(row.a), i));
             r#out.extend(in "-1-".as_bytes());
             if effect.label != 0 {
-                names.write(effect.label, inout r#out);
+                names.write(wrapping_sub(effect.label, 1), inout r#out);
             }
             r#out.extend(in "-0-".as_bytes());
             names.write(effect.name, inout r#out);

@@ -21,6 +21,7 @@ use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
 pub const NONE32: u32 = 4294967295;
 pub const NONE64: u64 = 18446744073709551615;
 const GENERATOR_NEXT_SUFFIX: Str = "::next";
+const MONOMORPHIZATION_MARKER: Str = "$mono$";
 pub const EFFECT_SEPARATOR: Str = "::";
 const NARROW_PREFIX: Str = "narrow_";
 const REPLACE_OP_NAME: Str = "Replace";
@@ -410,8 +411,23 @@ pub fn is_replace(in program: Program, in names: Names, inst: InstRow) -> bool {
 pub fn is_generator_next(in names: Names, in world: World, owner: u32, method: u32) -> bool {
     let owner_size = names.size(owner);
     let suffix = GENERATOR_NEXT_SUFFIX.as_bytes();
-    if names.size(method) != add(owner_size, suffix.len()) {
+    let qualified = add(owner_size, suffix.len());
+    let method_size = names.size(method);
+    if method_size < qualified {
         return false;
+    }
+    // The checked-world wire preserves the compiler-generated monomorph name.
+    // The marker cannot occur in a source identifier.
+    if method_size > qualified {
+        let marker = MONOMORPHIZATION_MARKER.as_bytes();
+        if method_size <= add(qualified, marker.len()) {
+            return false;
+        }
+        for i in 0..marker.len() {
+            if names.byte(method, add(qualified, i)) != marker.try_get(i).unwrap_or(0) {
+                return false;
+            }
+        }
     }
     for i in 0..owner_size {
         if names.byte(method, i) != names.byte(owner, i) {
@@ -503,6 +519,7 @@ pub fn instruction_failure(
 pub fn row_operation(
     in names: Names,
     in types: Types,
+    in fns: Fns,
     in func: Fun,
     callee: u32,
     capability: u32
@@ -528,7 +545,11 @@ pub fn row_operation(
     for offset in 0..w(row.n) {
         let i = wrapping_sub(w(row.n), inc(offset));
         let effect = types.effect_at(add(w(row.a), i));
-        if effect.name == owner && (capability == 0 || effect.label == capability) {
+        if effect.name == owner
+            && (capability == 0
+                || effect.label == capability
+                || fns.slot_matches(func.row.name, i, capability))
+        {
             return n32(i);
         }
     }
@@ -700,6 +721,8 @@ pub fn call_bindings(in fns: Fns, sig: Sig, call: u32) -> Vars {
 
 pub fn matching_effect(
     inout types: Types,
+    in fns: Fns,
+    function: u32,
     caller_row: u32,
     required_row: u32,
     index: u64,
@@ -717,7 +740,9 @@ pub fn matching_effect(
         let j = wrapping_sub(w(available.n), inc(offset));
         let effect = types.effect_at(add(w(available.a), j));
         if effect.name != req.name
-            || (req.label != 0 && effect.label != req.label)
+            || (req.label != 0
+                && effect.label != req.label
+                && !fns.slot_matches(function, j, req.label))
             || effect.n != req.n
         {
             continue;
@@ -753,7 +778,17 @@ fn compatible_effects(
     }
     let solved = vars_new();
     for i in 0..w(required.n) {
-        if matching_effect(inout types, caller_row, required_row, i, in solved) == NONE32 {
+        if matching_effect(
+            inout types,
+            in fns,
+            caller.row.name,
+            caller_row,
+            required_row,
+            i,
+            in solved
+        )
+            == NONE32
+        {
             return false;
         }
     }
@@ -847,6 +882,7 @@ pub fn takes(
                     if row_operation(
                         in names,
                         in types,
+                        in fns,
                         in func,
                         n32(program.op(inst.a)),
                         call_capability(in program, args)

@@ -2493,7 +2493,12 @@ impl<'a> Runtime<'a> {
                     .unwrap_or_default();
                 for (index, effect) in f.effects.instances.iter().enumerate() {
                     let target = if let Some(label) = &effect.label {
-                        capability(caller, &format!("$label:{label}"))
+                        let key = if crate::check::is_scoped_capability(label) {
+                            format!("$static:{label}")
+                        } else {
+                            format!("$label:{label}")
+                        };
+                        capability(caller, &key)
                     } else {
                         let args = effect
                             .args
@@ -2516,6 +2521,20 @@ impl<'a> Runtime<'a> {
                             env.insert(key, Slot::new(Value::Capability(id)));
                         }
                         if let Some(label) = &effect.label {
+                            env.insert(format!("$label:{label}"), Slot::new(Value::Capability(id)));
+                            if crate::check::is_scoped_capability(label) {
+                                env.insert(
+                                    format!("$static:{label}"),
+                                    Slot::new(Value::Capability(id)),
+                                );
+                            }
+                        }
+                        if let Some(label) = self
+                            .world
+                            .formal_slot_labels
+                            .get(&name)
+                            .and_then(|s| s.get(&index))
+                        {
                             env.insert(format!("$label:{label}"), Slot::new(Value::Capability(id)));
                         }
                     }
@@ -2750,8 +2769,8 @@ impl<'a> Runtime<'a> {
         for e in &effects.instances {
             let bound = e
                 .label
-                .as_ref()
-                .is_some_and(|l| l.starts_with("$cap") || l.starts_with("$fncap:"));
+                .as_deref()
+                .is_some_and(crate::check::is_scoped_capability);
             if !ambient && !bound {
                 continue;
             }

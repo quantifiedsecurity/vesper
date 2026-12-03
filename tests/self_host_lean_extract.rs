@@ -82,16 +82,28 @@ fn rust_text(world: &World) -> String {
     }
 }
 
-fn package() -> &'static Package {
+const EXTRACTOR_STACK_BYTES: usize = 32 * 1024 * 1024;
+
+// The package checker and native compiler recurse through the extractor's
+// Vesper functions. Any test can be the first to initialize a JIT entry.
+fn compile_entry(name: &'static str, optimize: bool) -> Entry {
     static PACKAGE: OnceLock<Package> = OnceLock::new();
-    PACKAGE.get_or_init(|| Package::load("packages/vesper-lean-extract"))
+    std::thread::Builder::new()
+        .stack_size(EXTRACTOR_STACK_BYTES)
+        .spawn(move || {
+            let package = PACKAGE.get_or_init(|| Package::load("packages/vesper-lean-extract"));
+            package.entry(name, optimize)
+        })
+        .expect("start Lean extractor compilation")
+        .join()
+        .expect("compile Lean extractor JIT entry")
 }
 
 fn entry(optimize: bool) -> &'static Entry {
     static ON: OnceLock<Entry> = OnceLock::new();
     static OFF: OnceLock<Entry> = OnceLock::new();
     let cell = if optimize { &ON } else { &OFF };
-    cell.get_or_init(|| package().entry("extract_head", optimize))
+    cell.get_or_init(|| compile_entry("extract_head", optimize))
 }
 
 fn vesper_text(world: &World, optimize: bool) -> String {
@@ -391,6 +403,11 @@ fn abba_head() {
 /// extractor gives: `none` (the structured extractor's function), the
 /// error, or the definitions as a module without imports.
 fn rust_cfg_text(world: &World) -> String {
+    let prepared = match vesper::lean::generator_callback_world(world) {
+        Ok(prepared) => prepared,
+        Err(error) => return format!("error: {error}\n"),
+    };
+    let world = prepared.as_ref().unwrap_or(world);
     let mut out = String::new();
     for (name, r) in vesper::lean::cfg_function_nodes(world, &vesper::ir::lower_world(world)) {
         out.push_str(&format!("fn {name}\n"));
@@ -415,7 +432,7 @@ fn cfg_entry(optimize: bool) -> &'static Entry {
     static ON: OnceLock<Entry> = OnceLock::new();
     static OFF: OnceLock<Entry> = OnceLock::new();
     let cell = if optimize { &ON } else { &OFF };
-    cell.get_or_init(|| package().entry("extract_cfg_functions", optimize))
+    cell.get_or_init(|| compile_entry("extract_cfg_functions", optimize))
 }
 
 /// Vesper's text for [`rust_cfg_text`], or `None` when the input format
@@ -678,7 +695,6 @@ fn cfg_mutants() -> Vec<(String, World)> {
 
 #[test]
 fn cyclic_generator_cfg_matches_rust() {
-    const EXTRACTOR_STACK_BYTES: usize = 32 * 1024 * 1024;
     std::thread::Builder::new()
         .stack_size(EXTRACTOR_STACK_BYTES)
         .spawn(|| {
@@ -720,7 +736,6 @@ fn cyclic_generator_cfg_matches_rust() {
 
 #[test]
 fn linear_generator_cfg_matches_rust() {
-    const EXTRACTOR_STACK_BYTES: usize = 32 * 1024 * 1024;
     std::thread::Builder::new()
         .stack_size(EXTRACTOR_STACK_BYTES)
         .spawn(|| {
@@ -742,11 +757,20 @@ fn linear_generator_cfg_matches_rust() {
 
 #[test]
 fn effectful_generator_extraction_matches_rust() {
-    const EXTRACTOR_STACK_BYTES: usize = 32 * 1024 * 1024;
     std::thread::Builder::new()
         .stack_size(EXTRACTOR_STACK_BYTES)
         .spawn(|| {
             for (source, frames, evidence) in [
+                (
+                    include_str!("fixtures/lean_extract/generator_residual_callback.ves"),
+                    &["readings"][..],
+                    "$generator_invoke_",
+                ),
+                (
+                    include_str!("fixtures/lean_extract/generator_residual_helper.ves"),
+                    &["readings"][..],
+                    "«fetch$mono$",
+                ),
                 (
                     include_str!("fixtures/lean_extract/generator_labeled_row.ves"),
                     &["readings", "checked"][..],
@@ -794,8 +818,36 @@ fn effectful_generator_extraction_matches_rust() {
 }
 
 #[test]
+fn scoped_generator_row_dictionary_selection_matches_rust() {
+    std::thread::Builder::new()
+        .stack_size(EXTRACTOR_STACK_BYTES)
+        .spawn(|| {
+            for source in [
+                include_str!("fixtures/bounded_generics/generator_scoped_rows.ves"),
+                include_str!("fixtures/bounded_generics/generator_scoped_shadow.ves"),
+            ] {
+                let parsed = vesper::parser::parse(source);
+                assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+                let checked = vesper::check::check(&parsed.module);
+                assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+                let rust = rust_module_text(&checked.world);
+                assert!(rust.starts_with("import"), "{rust}");
+                let port =
+                    vesper_module_text(&checked.world, true).expect("encode scoped generator");
+                assert_eq!(first_difference(&rust, &port), None);
+                let input = lowering_input_full(&checked.world)
+                    .expect("encode scoped generator for lowering");
+                let lowered = module_from_lowering_entry(true).text(&input);
+                assert_eq!(first_difference(&rust, &lowered), None);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn generator_try_extraction_matches_rust() {
-    const EXTRACTOR_STACK_BYTES: usize = 32 * 1024 * 1024;
     std::thread::Builder::new()
         .stack_size(EXTRACTOR_STACK_BYTES)
         .spawn(|| {
@@ -821,7 +873,6 @@ fn generator_try_extraction_matches_rust() {
 
 #[test]
 fn generator_division_extraction_matches_rust() {
-    const EXTRACTOR_STACK_BYTES: usize = 32 * 1024 * 1024;
     std::thread::Builder::new()
         .stack_size(EXTRACTOR_STACK_BYTES)
         .spawn(|| {
@@ -852,7 +903,6 @@ fn generator_division_extraction_matches_rust() {
 
 #[test]
 fn generator_overflow_extraction_matches_rust() {
-    const EXTRACTOR_STACK_BYTES: usize = 32 * 1024 * 1024;
     std::thread::Builder::new()
         .stack_size(EXTRACTOR_STACK_BYTES)
         .spawn(|| {
@@ -897,7 +947,6 @@ fn generator_overflow_extraction_matches_rust() {
 
 #[test]
 fn generator_integer_casts_extraction_matches_rust() {
-    const EXTRACTOR_STACK_BYTES: usize = 32 * 1024 * 1024;
     std::thread::Builder::new()
         .stack_size(EXTRACTOR_STACK_BYTES)
         .spawn(|| {
@@ -1012,6 +1061,11 @@ fn abba_cfg() {
 /// function that needs the ambient monad), the error, or the definition as
 /// a module without imports.
 fn rust_structured_text(world: &World) -> String {
+    let prepared = match vesper::lean::generator_callback_world(world) {
+        Ok(prepared) => prepared,
+        Err(error) => return format!("error: {error}\n"),
+    };
+    let world = prepared.as_ref().unwrap_or(world);
     let mut out = String::new();
     for (name, r) in vesper::lean::structured_function_nodes(world, &vesper::ir::lower_world(world))
     {
@@ -1037,7 +1091,7 @@ fn structured_entry(optimize: bool) -> &'static Entry {
     static ON: OnceLock<Entry> = OnceLock::new();
     static OFF: OnceLock<Entry> = OnceLock::new();
     let cell = if optimize { &ON } else { &OFF };
-    cell.get_or_init(|| package().entry("extract_structured_functions", optimize))
+    cell.get_or_init(|| compile_entry("extract_structured_functions", optimize))
 }
 
 /// Vesper's text for [`rust_structured_text`] (with `skip` for what the
@@ -1249,7 +1303,7 @@ fn module_entry(optimize: bool) -> &'static Entry {
     static ON: OnceLock<Entry> = OnceLock::new();
     static OFF: OnceLock<Entry> = OnceLock::new();
     let cell = if optimize { &ON } else { &OFF };
-    cell.get_or_init(|| package().entry("extract_module", optimize))
+    cell.get_or_init(|| compile_entry("extract_module", optimize))
 }
 
 /// Vesper's [`rust_module_text`], or `None` when the input cannot hold the
@@ -1448,7 +1502,7 @@ fn lift_closures_entry(optimize: bool) -> &'static Entry {
     static ON: OnceLock<Entry> = OnceLock::new();
     static OFF: OnceLock<Entry> = OnceLock::new();
     let cell = if optimize { &ON } else { &OFF };
-    cell.get_or_init(|| package().entry("lean_lift_closures", optimize))
+    cell.get_or_init(|| compile_entry("lean_lift_closures", optimize))
 }
 
 fn rust_lifted_closures_text(world: &World) -> String {
@@ -1498,7 +1552,7 @@ fn fns_from_lowering_entry(optimize: bool) -> &'static Entry {
     static ON: OnceLock<Entry> = OnceLock::new();
     static OFF: OnceLock<Entry> = OnceLock::new();
     let cell = if optimize { &ON } else { &OFF };
-    cell.get_or_init(|| package().entry("lean_fns_from_lowering", optimize))
+    cell.get_or_init(|| compile_entry("lean_fns_from_lowering", optimize))
 }
 
 fn rust_fns_summary_text(world: &World) -> String {
@@ -1570,10 +1624,43 @@ fn module_from_lowering_entry(optimize: bool) -> &'static Entry {
     static ON: OnceLock<Entry> = OnceLock::new();
     static OFF: OnceLock<Entry> = OnceLock::new();
     let cell = if optimize { &ON } else { &OFF };
-    cell.get_or_init(|| package().entry("extract_module_from_lowering", optimize))
+    cell.get_or_init(|| compile_entry("extract_module_from_lowering", optimize))
+}
+
+#[test]
+fn checked_element_view_extraction_matches_rust_on_both_inputs() {
+    std::thread::Builder::new()
+        .stack_size(EXTRACTOR_STACK_BYTES)
+        .spawn(compare_checked_element_views)
+        .expect("start checked element-view extraction")
+        .join()
+        .expect("compare checked element-view extraction");
+}
+
+fn compare_checked_element_views() {
+    for function in ["replace_at", "unsupported"] {
+        let (_, world) = test_sources()
+            .iter()
+            .find(|(name, world)| {
+                name.starts_with("lean.rs#")
+                    && world.functions.contains_key(function)
+                    && world
+                        .element_views
+                        .values()
+                        .any(|pass| *pass == vesper::ast::Pass::Inout)
+            })
+            .expect("mutable-view regression source in lean.rs");
+        let expected = rust_module_text(world);
+        assert_eq!(expected.starts_with("error: "), function == "unsupported");
+        assert_eq!(vesper_module_text(world, false).unwrap(), expected);
+        let input = lowering_input_full(world).expect("encode checked element view");
+        assert_eq!(module_from_lowering_entry(false).text(&input), expected);
+    }
 }
 
 fn lowering_input_full(world: &World) -> Option<Vec<u8>> {
+    let prepared = vesper::lean::generator_callback_world(world).ok()?;
+    let world = prepared.as_ref().unwrap_or(world);
     let reference = vesper::ir::lower_world(world);
     if !ir_words::encodable(world, &reference) {
         return None;
@@ -1593,6 +1680,36 @@ fn lowering_input_full(world: &World) -> Option<Vec<u8>> {
         return None;
     }
     Some(enc.finish(&world_section, &section))
+}
+
+#[test]
+fn residual_callback_module_from_lowering_matches_rust() {
+    std::thread::Builder::new()
+        .stack_size(EXTRACTOR_STACK_BYTES)
+        .spawn(compare_residual_callback_from_lowering)
+        .expect("start residual callback extraction")
+        .join()
+        .expect("compare residual callback extraction");
+}
+
+fn compare_residual_callback_from_lowering() {
+    for source in [
+        include_str!("fixtures/lean_extract/generator_residual_callback.ves"),
+        include_str!("fixtures/lean_extract/generator_captured_callback.ves"),
+    ] {
+        let parsed = vesper::parser::parse(source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let input =
+            lowering_input_full(&checked.world).expect("encode callback frame for lowering");
+        let rust = rust_module_text(&checked.world);
+        assert!(rust.contains("$generator_invoke_"), "{rust}");
+        let port = module_from_lowering_entry(true).text(&input);
+        assert_eq!(first_difference(&rust, &port), None);
+        let port = vesper_module_text(&checked.world, true).expect("encode checked callback frame");
+        assert_eq!(first_difference(&rust, &port), None);
+    }
 }
 
 #[test]

@@ -100,7 +100,7 @@ impl Checker<'_> {
                 .resolve(&TraitCall {
                     callee: method,
                     path: false,
-                    receiver: receiver.clone(),
+                    receiver: self.trait_receiver(receiver),
                     generics: &self.generics,
                     function: &self.current,
                     span: span.clone(),

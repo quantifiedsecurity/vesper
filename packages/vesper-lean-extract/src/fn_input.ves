@@ -66,6 +66,12 @@ pub copy struct Var {
     ty: u32,
 }
 
+pub copy struct SlotAlias {
+    function: u32,
+    slot: u64,
+    label: u32,
+}
+
 pub copy struct Closure {
     owner: u32,
     dest: u64,
@@ -76,6 +82,7 @@ pub copy struct Closure {
 }
 
 pub struct Fns {
+    aliases: ChunkSeq[SlotAlias],
     sigs: ChunkSeq[Sig],
     gens: ChunkSeq[Generic],
     params: ChunkSeq[SigParam],
@@ -105,6 +112,7 @@ pub fn read_fns(
     in tmap: ChunkSeq[u32]
 ) -> Fns {
     let mut r#out = Fns {
+        aliases: ChunkSeq::new[SlotAlias](),
         sigs: ChunkSeq::new[Sig](),
         gens: ChunkSeq::new[Generic](),
         params: ChunkSeq::new[SigParam](),
@@ -150,6 +158,12 @@ pub fn read_fns(
             });
         }
         let effectful = reader.word(in bytes) != 0;
+        let aliases = reader.word(in bytes);
+        for k in 0..aliases {
+            let slot = reader.word(in bytes);
+            let label = sym(inout reader, in bytes, in nmap);
+            r#out.aliases.push(SlotAlias { function: name, slot: slot, label: label });
+        }
         set_by_symbol(inout r#out.by_name, name, n32(add(r#out.sigs.len(), 1)));
         r#out.sigs.push(Sig {
             name: name,
@@ -185,6 +199,19 @@ pub fn read_fns(
 }
 
 impl Fns {
+    // Row labels use symbol plus one, with zero for an unlabelled slot.
+    pub fn slot_matches(in self, func: u32, slot: u64, label: u32) -> bool {
+        for i in 0..self.aliases.len() {
+            let alias = match self.aliases.try_get(i) {
+                Option::Some(value) => value,
+                Option::None => continue,
+            };
+            if alias.function == func && alias.slot == slot && add(w(alias.label), 1) == w(label) {
+                return true;
+            }
+        }
+        false
+    }
     // `world.functions.get(name)`: the signature index, or NONE32.
     pub fn find(in self, name: u32) -> u32 {
         let entry = u32_at(in self.by_name, w(name));
@@ -335,6 +362,7 @@ pub fn read_calls(
 
 pub fn fns_from_lowering(in low: L, in lifted: LiftedClosures, world_fn_count: u64) -> Fns {
     let mut r#out = Fns {
+        aliases: ChunkSeq::new[SlotAlias](),
         sigs: ChunkSeq::new[Sig](),
         gens: ChunkSeq::new[Generic](),
         params: ChunkSeq::new[SigParam](),

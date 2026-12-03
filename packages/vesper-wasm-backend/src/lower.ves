@@ -7,7 +7,7 @@
 
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, STREAM_END_BORROW, Term};
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u8_at, u32_at, u64_at, w};
-use @vesper/check-data::names::{function_region_name};
+use @vesper/check-data::names::{function_region_lookup};
 use @vesper/check-data::types::{TyKind, TyPass, Vars, vars_new};
 use self::enc::{
     Code, OP_I32_SHL, OP_I32_SHR_S, OP_I32_SHR_U, ValTy, code_for, function_bytes, uleb, vt
@@ -32,7 +32,7 @@ use self::host::{
 };
 use self::plan::{
     Cx, Handler, Inst, Plan, Shape, TVars, alias_of, captures, closure_operands, cmp_syms,
-    contains32, instance_key, instance_name, prefixed_key, tvars_new
+    contains32, formal_slot, instance_key, instance_name, prefixed_key, tvars_new
 };
 use self::tables::{alloc_code, stage2_heap_mark, stage2_heap_reset};
 use self::seq_runtime::{check_sequence_capacity};
@@ -2308,7 +2308,10 @@ impl L {
         }
         for k in 0..sig.eff_count {
             let effect = self.ctx.facts.eff(add(sig.eff_start, k));
-            if effect.label != NONE32 && self.ctx.names.byte(effect.label, 0) != 36 {
+            if self.plan.slots.binds_label(in self.ctx.names, effect.label)
+                || (self.plan.slots.ids.len() > 0
+                    && self.plan.slots.uses(function_region_lookup(in self.ctx.names, callee, k)))
+            {
                 return false;
             }
         }
@@ -4417,11 +4420,11 @@ impl L {
         let sig = self.ctx.facts.sig(wrapping_sub(sig_ref, 1));
         for i in 0..sig.eff_count {
             let eff_row = self.ctx.facts.eff(add(sig.eff_start, i));
-            if eff_row.label == NONE32 || self.ctx.names.byte(eff_row.label, 0) == 36 {
+            let identity = formal_slot(inout self.ctx, in self.plan.slots, base, i, eff_row);
+            let labelled = self.plan.slots.binds_label(in self.ctx.names, eff_row.label);
+            if !labelled && (eff_row.label != NONE32 || identity == NONE32) {
                 continue;
             }
-            let label_key = prefixed_key(inout self.ctx, true, eff_row.label);
-            let source = self.env_global(label_key);
             let mut args = ChunkSeq::new[u32]();
             for k in 0..eff_row.arg_count {
                 let raw_arg = self.ctx
@@ -4435,27 +4438,53 @@ impl L {
             }
             let eff_key = prefixed_key(inout self.ctx, false, eff_row.name);
             let inst_key = instance_key(inout self.ctx, eff_row.name, in args);
-            r#out.labels.push(eff_row.label);
-            r#out.sources.push(source);
-            r#out.t0.push(r#out.targets.len());
+            let label_global = if labelled {
+                let key = prefixed_key(inout self.ctx, true, eff_row.label);
+                self.env_global(key)
+            } else {
+                NONE32
+            };
+            let inst_global = self.env_global(inst_key);
             let eff_global = self.env_global(eff_key);
+            // An unlabelled host effect such as Ffi[StdFs] can have a
+            // formal slot even though its operations lower to WASI imports.
+            // There is no dynamic frame to forward for that effect.
+            if !labelled && inst_global == NONE32 && eff_global == NONE32 {
+                continue;
+            }
+            r#out.labels.push(if labelled { eff_row.label } else { NONE32 });
+            r#out.sources.push(
+                if labelled {
+                    label_global
+                } else if inst_global != NONE32 {
+                    inst_global
+                } else {
+                    eff_global
+                }
+            );
+            r#out.t0.push(r#out.targets.len());
             if eff_global != NONE32 {
                 r#out.targets.push(eff_global);
             }
-            let label_global = self.env_global(label_key);
             if label_global != NONE32 {
                 r#out.targets.push(label_global);
             }
-            let inst_global = self.env_global(inst_key);
             if inst_global != NONE32 {
                 r#out.targets.push(inst_global);
             }
-            if self.ctx.facts.builtin_region && eff_row.name == self.ctx.known.region {
-                let identity = function_region_name(inout self.ctx.names, base, i);
+            if identity != NONE32 {
                 let key = prefixed_key(inout self.ctx, true, identity);
                 let region_global = self.env_global(key);
                 if region_global != NONE32 {
                     r#out.targets.push(region_global);
+                }
+            }
+            let alias = self.plan.slots.alias(in self.ctx, sig, i);
+            if alias != NONE32 {
+                let key = prefixed_key(inout self.ctx, true, alias);
+                let global = self.env_global(key);
+                if global != NONE32 {
+                    r#out.targets.push(global);
                 }
             }
             r#out.tn.push(wrapping_sub(
@@ -4473,12 +4502,13 @@ impl L {
         let bindings = self.row_label_bindings(callee, true);
         let mut sets = ChunkSeq::new[u32]();
         for i in 0..bindings.labels.len() {
-            if !self.plan.has_label(self.cur_fn.inst, u32_at(in bindings.labels, i)) {
+            let label = u32_at(in bindings.labels, i);
+            if label != NONE32 && !self.plan.has_label(self.cur_fn.inst, label) {
                 Fail::raise(werr(K_UNSUPPORTED, U_LABELLED_EFFECT_ROW, 230));
             }
             let source = u32_at(in bindings.sources, i);
             if source == NONE32 {
-                Fail::raise(werr(K_INVALID, 0, 231));
+                Fail::raise(werr_syms(K_INVALID, 0, 231, callee, label));
             }
             let val_local = self.local();
             self.cur_fn.code.global_get(source);

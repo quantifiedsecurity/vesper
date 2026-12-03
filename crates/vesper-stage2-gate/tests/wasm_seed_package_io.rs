@@ -41,6 +41,26 @@ fn with_base(src: &str, base: &str) -> String {
     src.replace("BASE", base)
 }
 
+#[test]
+fn stage2_preserves_scoped_generator_dictionaries() {
+    with_large_stack(|| {
+        let fixtures = support::repo().join("tests/fixtures/bounded_generics");
+        for name in [
+            "generator_scoped_rows",
+            "generator_scoped_shadow",
+            "generator_scoped_pair",
+        ] {
+            let source = std::fs::read_to_string(fixtures.join(format!("{name}.ves"))).unwrap();
+            // The gate's Wasmtime runner calls a u64 entry. Keep the fixture's
+            // signed generator and handler arithmetic intact.
+            let mut program = source.replace("fn main()", "fn signed_result()");
+            program.push_str("\npub fn main() -> u64 { wrapping_u64(signed_result()) }\n");
+            let component = build_std(&name.replace('_', "-"), &[], &program);
+            assert_eq!(run(&component, &Ctx::default()).unwrap(), 42, "{name}");
+        }
+    });
+}
+
 /// The fold the file-system programs use (`mix` in [`PRELUDE`]).
 fn mix(a: u64, x: u64) -> u64 {
     a.wrapping_mul(1000003).wrapping_add(x)

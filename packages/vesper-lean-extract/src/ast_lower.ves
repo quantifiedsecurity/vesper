@@ -86,6 +86,7 @@ use self::ast::{
     X_LITERAL,
     X_LOOP,
     X_MATCH,
+    X_MUTABLE_VIEW_MATCH,
     X_NAME,
     X_STRUCT,
     X_TRY,
@@ -894,7 +895,15 @@ fn push_clause_names_walk(in lower: LowerAst, expr_id: u64, inout r#out: ChunkSe
             push_clause_names_walk(in lower, ex.b, inout r#out);
         }
     } else if ek == X_CALL {
-        push_clause_names_walk(in lower, ex.a, inout r#out);
+        let callee = lower.ex(ex.a);
+        if widen_u64(callee.kind) == X_NAME {
+            // A direct continuation resumes after evaluating its arguments.
+            r#out.push(callee.a);
+            r#out.push(callee.s0);
+            r#out.push(ex.s1);
+        } else {
+            push_clause_names_walk(in lower, ex.a, inout r#out);
+        }
         for i in 0..ex.n {
             let base = add(ex.b, wrapping_mul(i, CALL_ARG_WORDS));
             push_clause_names_walk(
@@ -1763,6 +1772,28 @@ fn collect_handle_routes(
     }
 }
 
+// The lowered-source input has no separate element-view table. Recover the
+// checked mutable loan from the same receiver, method and place as the checker.
+fn mutable_view_match(inout low: L, value: u64) -> bool {
+    let call = low.ast.ex(value);
+    if widen_u64(call.kind) != X_CALL || call.n != 1 {
+        return false;
+    }
+    let field = low.ast.ex(call.a);
+    if widen_u64(field.kind) != X_FIELD || place_root(in low.ast, field.a) == NONE32 {
+        return false;
+    }
+    let method = n32(field.b);
+    if !spells(in low.ctx.names, method, in "try_get_mut")
+        && !spells(in low.ctx.names, method, in "$checked_index_mut")
+    {
+        return false;
+    }
+    let receiver = low.ast.ex(field.a);
+    let ty = expr_type_id(inout low.ctx, receiver.s0, receiver.s1);
+    is_seq_type(in low.ctx, ty) || is_slice_type(in low.ctx, ty)
+}
+
 fn push_expr(inout low: L, ex: Ex, world_fn_count: u64, inout r#out: ChunkSeq[u64]) {
     let raw_kind = widen_u64(ex.kind);
     let out_kind = if ex.kind == LOWER_X_FOR
@@ -1772,6 +1803,8 @@ fn push_expr(inout low: L, ex: Ex, world_fn_count: u64, inout r#out: ChunkSeq[u6
         || ex.kind == LOWER_X_RETURN
     {
         X_LOOP
+    } else if raw_kind == X_MATCH && mutable_view_match(inout low, ex.a) {
+        X_MUTABLE_VIEW_MATCH
     } else {
         raw_kind
     };
@@ -1894,7 +1927,7 @@ fn push_expr(inout low: L, ex: Ex, world_fn_count: u64, inout r#out: ChunkSeq[u6
         r#out.push(ex.a);
         r#out.push(ex.b);
         r#out.push(ex.c);
-    } else if out_kind == X_MATCH {
+    } else if out_kind == X_MATCH || out_kind == X_MUTABLE_VIEW_MATCH {
         r#out.push(ex.a);
         r#out.push(ex.n);
         let pairs = add(ex.n, ex.n);

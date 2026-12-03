@@ -25,6 +25,17 @@ fn agrees_with_proofs(source: &str, proofs: &[&str]) -> String {
         rendered.push_str(proof);
     }
     rendered.push_str("\n#eval Vesper.«main»\n");
+    if let Some(stdout) = check_lean(&rendered) {
+        assert_eq!(
+            stdout.trim().lines().last(),
+            Some(expected.as_str()),
+            "{rendered}"
+        );
+    }
+    expected
+}
+
+fn check_lean(rendered: &str) -> Option<String> {
     let compiler = std::env::var("VESPER_LEAN").unwrap_or_else(|_| "lean".into());
     if Command::new(&compiler).arg("--version").output().is_err() {
         assert!(
@@ -32,7 +43,7 @@ fn agrees_with_proofs(source: &str, proofs: &[&str]) -> String {
             "configured Lean compiler is missing"
         );
         eprintln!("Lean validation skipped: install the pinned toolchain or set VESPER_LEAN");
-        return expected;
+        return None;
     }
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let path = std::env::temp_dir().join(format!(
@@ -40,7 +51,7 @@ fn agrees_with_proofs(source: &str, proofs: &[&str]) -> String {
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    fs::write(&path, &rendered).unwrap();
+    fs::write(&path, rendered).unwrap();
     let output = Command::new(compiler).arg(&path).output().unwrap();
     let _ = fs::remove_file(&path);
     assert!(
@@ -49,15 +60,45 @@ fn agrees_with_proofs(source: &str, proofs: &[&str]) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .lines()
-            .last(),
-        Some(expected.as_str()),
-        "{rendered}"
+    Some(String::from_utf8(output.stdout).unwrap())
+}
+
+#[test]
+fn linear_generator_corresponds_for_arbitrary_effect_handlers() {
+    let source_semantics =
+        include_str!("../lean/GeneratorSource.lean").replace("import GeneratorPollTrace\n", "");
+    let verify = |source: &str, extra_proofs: &str| {
+        let parsed = parser::parse(source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let rendered = lean::extract(&checked.world).unwrap();
+        let owned_input = serde_json::to_string(source).unwrap();
+        let proof = format!(
+            "import Lean\n{rendered}\n{}\n{source_semantics}\n{}\n\
+             namespace Vesper.OwnedEffectProof\ndef ownedInput : String := {owned_input}\n\
+             end Vesper.OwnedEffectProof\n{}\n{extra_proofs}",
+            include_str!("../lean/GeneratorPollTrace.lean"),
+            include_str!("../lean/GeneratorEffectTrace.lean"),
+            include_str!("fixtures/lean_extract/owned_effect_trace.proofs.lean"),
+        );
+        check_lean(&proof);
+    };
+    verify(
+        include_str!("fixtures/lean_extract/owned_effect_trace.ves"),
+        include_str!("fixtures/lean_extract/owned_effect_abort.proofs.lean"),
     );
-    expected
+    verify(
+        include_str!("fixtures/lean_extract/owned_effect_nested.ves"),
+        "",
+    );
+    verify(
+        include_str!("fixtures/lean_extract/owned_effect_branch.ves"),
+        "",
+    );
+    if let Some(path) = std::env::var_os("VESPER_GENERATOR_TICKET_SOURCE") {
+        verify(&fs::read_to_string(path).unwrap(), "");
+    }
 }
 
 #[test]
@@ -136,6 +177,117 @@ fn effectful_generator_uses_each_polls_lexical_dictionaries_in_lean() {
         agrees_with_proofs(
             include_str!("fixtures/lean_extract/generator_effect_row.ves"),
             &[]
+        ),
+        "42"
+    );
+}
+
+#[test]
+fn generator_open_row_forwards_the_residual_monad_in_lean() {
+    assert_eq!(
+        agrees_with_proofs(
+            include_str!("fixtures/lean_extract/generator_open_row.ves"),
+            &[include_str!(
+                "fixtures/lean_extract/generator_open_row.proofs.lean"
+            )]
+        ),
+        "42"
+    );
+}
+
+#[test]
+fn generator_trait_helper_runs_the_instantiated_residual_effect() {
+    assert_eq!(
+        agrees_with_proofs(
+            include_str!("fixtures/lean_extract/generator_residual_helper.ves"),
+            &[include_str!(
+                "fixtures/lean_extract/generator_residual_helper.proofs.lean"
+            )]
+        ),
+        "42"
+    );
+}
+
+#[test]
+fn scoped_generator_row_conformances_receive_their_lexical_dictionaries() {
+    assert_eq!(
+        agrees_with_proofs(
+            include_str!("fixtures/bounded_generics/generator_scoped_rows.ves"),
+            &[include_str!(
+                "fixtures/bounded_generics/generator_scoped_rows.proofs.lean"
+            )]
+        ),
+        "42"
+    );
+    assert_eq!(
+        agrees_with_proofs(
+            include_str!("fixtures/bounded_generics/generator_scoped_shadow.ves"),
+            &[]
+        ),
+        "42"
+    );
+}
+
+#[test]
+fn suspended_callback_uses_each_polls_effect_handler() {
+    for source in [
+        include_str!("fixtures/lean_extract/generator_residual_callback.ves"),
+        include_str!("fixtures/lean_extract/generator_captured_callback.ves"),
+    ] {
+        assert_eq!(
+            agrees_with_proofs(
+                source,
+                &[include_str!(
+                    "fixtures/lean_extract/generator_residual_callback.proofs.lean"
+                )]
+            ),
+            "42"
+        );
+    }
+}
+
+#[test]
+fn suspended_callback_rejects_unknown_function_values() {
+    let source = include_str!("fixtures/lean_extract/generator_residual_callback.ves").replace(
+        "let mut cursor = readings[eff [Offset]](supplied);",
+        "let cb: copy fn() -> i64 eff [Offset] = supplied; let mut cursor = readings[eff [Offset]](cb);",
+    );
+    let parsed = parser::parse(&source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    assert!(
+        lean::extract(&checked.world)
+            .unwrap_err()
+            .contains("statically named callback")
+    );
+}
+
+#[test]
+fn suspended_callback_rejects_writes_to_captured_locals() {
+    let source = include_str!("fixtures/lean_extract/generator_captured_callback.ves").replace(
+        "wrapping_add(Offset::offset(), wrapping_sub(delta, adjustment))",
+        "{ delta = wrapping_add(delta, 1); wrapping_add(Offset::offset(), wrapping_sub(delta, adjustment)) }",
+    );
+    let parsed = parser::parse(&source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    assert!(
+        lean::extract(&checked.world)
+            .unwrap_err()
+            .contains("immutable Copy closure")
+    );
+}
+
+#[test]
+fn generator_labeled_row_forwards_each_dictionary_in_lean() {
+    assert_eq!(
+        agrees_with_proofs(
+            include_str!("fixtures/lean_extract/generator_labeled_row.ves"),
+            &[include_str!(
+                "fixtures/lean_extract/generator_labeled_row.proofs.lean"
+            )]
         ),
         "42"
     );
@@ -307,4 +459,68 @@ fn main() -> i64 {
 }
 "#,
     );
+}
+
+#[test]
+fn owned_delegation_corresponds_to_the_checked_place_ir() {
+    let (declarations, _) = include_str!("fixtures/lean_extract/linear_generator.ves")
+        .split_once("fn main()")
+        .expect("linear generator declarations before the test driver");
+    let modules = [
+        include_str!("../lean/GeneratorStateSafety.lean"),
+        include_str!("../lean/GeneratorPollTrace.lean"),
+        include_str!("../lean/GeneratorSource.lean"),
+        include_str!("../lean/GeneratorIntake.lean"),
+        include_str!("../lean/GeneratorEffectTrace.lean"),
+        include_str!("../lean/GeneratorOwnedPlaceIR.lean"),
+    ]
+    .into_iter()
+    .flat_map(str::lines)
+    .filter(|line| !line.starts_with("import "))
+    .collect::<Vec<_>>()
+    .join("\n");
+    for source in [
+        declarations.to_owned(),
+        declarations.replace(
+            "yield Ticket { amount: 20 };",
+            "yield Ticket { amount: 9 }; yield Ticket { amount: 22 }; yield Ticket { amount: 11 };",
+        ),
+    ] {
+        let parsed = parser::parse(&source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let raw = serde_json::to_string(&vesper::ir::lower(&checked)).unwrap();
+        let program = serde_json::to_string(&raw).unwrap();
+        let original = serde_json::to_string(&source).unwrap();
+        let keep = r#"["tickets", "delegated", "_generator_frame_tickets::next",
+            "_generator_frame_tickets::$generator_exhaust", "_generator_frame_delegated::next",
+            "_generator_frame_delegated::$generator_exhaust"]"#;
+        let proof = format!(
+            r#"import Lean
+{modules}
+noncomputable section
+open Vesper.Generator Vesper.Generator.OwnedIR
+set_option maxRecDepth 100000
+set_option cbv.maxSteps 20000000
+set_option maxHeartbeats 0
+private def freshTickets : List UInt64 := ownedTicket% {original}
+private def ownedProgram : Program := ownedPlaceIR% {program} {keep}
+private def rawProgram : Intake.J := placeIRJSON% {program}
+private def original := {original}
+private def letters : List Char := ownedSourceChars% {original}
+private def rawSourceYields := Source.tokenize original >>= decodeDelegation
+private def rawCompiled := OwnedIR.decodeProgram ticketPatternDepth {keep} rawProgram
+private theorem sourceChecked : rawSourceYields = .ok freshTickets := by
+  change (Source.tokenize original >>= decodeDelegation) = _
+  have raw : original = String.ofList letters := rfl
+  rw [raw, Source.tokenize, String.toList_ofList]
+  rfl
+private theorem programChecked : rawCompiled = .ok ownedProgram := rfl
+{correspondence}"#,
+            correspondence =
+                include_str!("fixtures/lean_extract/owned_delegation_trace.proofs.lean"),
+        );
+        check_lean(&proof);
+    }
 }

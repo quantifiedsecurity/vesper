@@ -15,7 +15,7 @@ use syntax::{
 };
 use vesper_lean_syntax as syntax;
 
-const GENERATOR_NEXT: &str = "next";
+pub(crate) const GENERATOR_NEXT: &str = "next";
 const RESULT_TYPE: &str = "Result";
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -313,7 +313,25 @@ fn has_effects(row: &Effects) -> bool {
     row.tail.is_some() || !row.instances.is_empty()
 }
 
+fn slot_matches(
+    world: &World,
+    f: &FunctionIr,
+    i: usize,
+    slot: &Effect,
+    label: Option<&str>,
+) -> bool {
+    label.is_none_or(|required| {
+        slot.label.as_deref() == Some(required)
+            || world
+                .formal_slot_labels
+                .get(&f.name)
+                .and_then(|slots| slots.get(&i))
+                .is_some_and(|alias| alias == required)
+    })
+}
+
 fn row_operation<'a>(
+    world: &World,
     f: &FunctionIr,
     callee: &'a str,
     label: Option<&str>,
@@ -322,16 +340,22 @@ fn row_operation<'a>(
     f.effects
         .instances
         .iter()
-        .rposition(|e| e.name == effect && label.is_none_or(|l| e.label.as_deref() == Some(l)))
+        .enumerate()
+        .rposition(|(i, e)| e.name == effect && slot_matches(world, f, i, e, label))
         .map(|index| (effect, op, index))
 }
 
-fn evidence_index(parent: &Effects, required: &Effect) -> Option<usize> {
-    parent.instances.iter().rposition(|e| {
-        e.name == required.name
-            && e.args == required.args
-            && (required.label.is_none() || required.label == e.label)
-    })
+fn evidence_index(world: &World, parent: &FunctionIr, required: &Effect) -> Option<usize> {
+    parent
+        .effects
+        .instances
+        .iter()
+        .enumerate()
+        .rposition(|(i, e)| {
+            e.name == required.name
+                && e.args == required.args
+                && slot_matches(world, parent, i, e, required.label.as_deref())
+        })
 }
 
 fn evidence_arg(index: usize, source: usize) -> Result<syntax::Argument, String> {
@@ -345,6 +369,12 @@ pub(crate) fn is_generator_next(world: &World, name: &str, params: &[Param]) -> 
     let [receiver] = params else {
         return false;
     };
+    // Pact records the original method on each concrete trait-bound instance.
+    let name = world
+        .elaboration
+        .generated
+        .get(name)
+        .map_or(name, |origin| origin.method.as_str());
     receiver.pass == Pass::Inout
         && name.rsplit_once("::").is_some_and(|(owner, method)| {
             receiver.ty.name() == owner
@@ -402,7 +432,7 @@ fn supported_effect_call(
         && effects
             .instances
             .iter()
-            .all(|effect| evidence_index(&f.effects, effect).is_some())
+            .all(|effect| evidence_index(world, f, effect).is_some())
 }
 
 // A marked zero-divisor check can use the generator's Fail instance.
@@ -555,7 +585,7 @@ pub(crate) fn extract_function_nodes(
                     } => world.functions.get(callee).map_or_else(
                         || {
                             args.iter().any(|arg| arg.pass == Pass::Inout)
-                                || row_operation(f, callee, capability.as_deref()).is_none()
+                                || row_operation(world, f, callee, capability.as_deref()).is_none()
                         },
                         |callee| {
                             has_effects(&callee.effects)
@@ -1406,8 +1436,9 @@ impl Emitter<'_> {
                     return Err(refusal);
                 }
                 let Some(function) = self.world.functions.get(callee) else {
-                    let (effect, op, index) = row_operation(self.f, callee, capability.as_deref())
-                        .ok_or("unknown effect operation")?;
+                    let (effect, op, index) =
+                        row_operation(self.world, self.f, callee, capability.as_deref())
+                            .ok_or("unknown effect operation")?;
                     if self.needs_sync() && self.world.effects.get(effect).is_none_or(|e| !e.linear)
                     {
                         self.sync_frame(out)?;
@@ -1463,7 +1494,7 @@ impl Emitter<'_> {
                             if let Some(vars) = vars {
                                 req.args = req.args.iter().map(|ty| substitute(ty, vars)).collect();
                             }
-                            let source = evidence_index(&self.f.effects, &req)
+                            let source = evidence_index(self.world, self.f, &req)
                                 .ok_or("effect requirement has no matching generator capability")?;
                             arguments.push(evidence_arg(index, source)?);
                         }

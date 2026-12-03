@@ -1509,6 +1509,16 @@ fn main() -> bool {
     assert_generator_backend_parity(source, "true");
 }
 
+#[test]
+fn scoped_generator_rows_preserve_handler_identity() {
+    for source in [
+        include_str!("fixtures/bounded_generics/generator_scoped_rows.ves"),
+        include_str!("fixtures/bounded_generics/generator_scoped_shadow.ves"),
+    ] {
+        assert_generator_backend_parity(source, "42");
+    }
+}
+
 fn assert_generator_backend_parity(source: &str, expected: &str) {
     let parsed = vesper::parser::parse(source);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);

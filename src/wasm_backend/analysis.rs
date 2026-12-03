@@ -155,6 +155,15 @@ pub(crate) fn closure(
     ))
 }
 
+/// The built-in Region uses its dedicated lifetime evidence for scoped slots.
+pub(super) fn row_label<'a>(world: &World, effect: &'a Effect) -> Option<&'a String> {
+    effect.label.as_ref().filter(|label| {
+        !label.starts_with('$')
+            || (crate::check::is_scoped_capability(label)
+                && !(effect.name == crate::regions::REGION_EFFECT && crate::regions::active(world)))
+    })
+}
+
 /// Labels a function's own effect row binds (`eff [l: E]`).
 pub(crate) fn row_labels(world: &World, base: &str) -> BTreeSet<String> {
     world
@@ -164,8 +173,14 @@ pub(crate) fn row_labels(world: &World, base: &str) -> BTreeSet<String> {
             f.effects
                 .instances
                 .iter()
-                .filter_map(|e| e.label.clone())
-                .filter(|l| !l.starts_with('$'))
+                .filter_map(|e| row_label(world, e).cloned())
+                .chain(
+                    world
+                        .formal_slot_labels
+                        .get(base)
+                        .into_iter()
+                        .flat_map(|s| s.values().cloned()),
+                )
                 .collect()
         })
         .unwrap_or_default()
@@ -239,6 +254,16 @@ pub(crate) fn plan(
         host,
         ..Plan::default()
     };
+    // A specialized row can refer back to a particular handler or formal
+    // parameter. Reserve evidence slots only for identities the program uses.
+    let scoped: BTreeSet<_> = world
+        .functions
+        .values()
+        .flat_map(|f| &f.effects.instances)
+        .filter_map(|e| row_label(world, e).map(String::as_str))
+        .filter(|l| crate::check::is_scoped_capability(l))
+        .collect();
+    p.keys.extend(scoped.iter().map(|l| format!("$label:{l}")));
     for c in &p.host {
         p.keys.insert(format!("$effect:{}", c.effect()));
     }
@@ -253,7 +278,7 @@ pub(crate) fn plan(
         row_labels(world, entry),
     )]);
     let mut seen = BTreeSet::new();
-    while let Some((name, inst, role, labels)) = queue.pop_front() {
+    while let Some((name, inst, role, mut labels)) = queue.pop_front() {
         if !seen.insert(name.clone()) {
             continue;
         }
@@ -270,6 +295,13 @@ pub(crate) fn plan(
             )
         })?;
         let vars = inst.vars.clone();
+        if let Some(decl) = world.functions.get(&inst.base) {
+            labels.extend(
+                (0..decl.effects.instances.len())
+                    .map(|i| crate::check::function_capability(&decl.name, i))
+                    .filter(|l| scoped.contains(l.as_str())),
+            );
+        }
         let nested = |base: String| -> (String, Instance) {
             (
                 instance_name(&base, &vars),
@@ -328,7 +360,7 @@ pub(crate) fn plan(
                         ..
                     } => {
                         let id = p.handlers.len();
-                        let h = handler(
+                        let mut h = handler(
                             world,
                             program,
                             f,
@@ -341,6 +373,11 @@ pub(crate) fn plan(
                             stack_switching,
                         )?;
                         let mut inner = labels.clone();
+                        let identity = crate::check::handler_capability(&expr.span);
+                        if scoped.contains(identity.as_str()) {
+                            h.keys.push(format!("$label:{identity}"));
+                            inner.insert(identity);
+                        }
                         if let Some(l) = &h.effect.label {
                             inner.insert(l.clone());
                         }

@@ -1,5 +1,7 @@
 open Vesper.Generator.PollTrace
 
+private theorem source_threshold_zero : sourceThreshold = 0 := by decide
+
 private inductive CountdownState where
   | start
   | afterYield (current : Int64)
@@ -59,7 +61,7 @@ private theorem observe_poll_value (value : Int64) :
     (if decide (0 < value) then some (some value, ⟨countdownResume, some value⟩)
       else some (none, ⟨fusedLabel, some value⟩)) =
     some ((pollValue value).1, encodeCountdown (pollValue value).2) := by
-  by_cases positive : 0 < value <;> simp [pollValue, sourceThreshold, encodeCountdown, positive]
+  by_cases positive : 0 < value <;> simp [pollValue, source_threshold_zero, encodeCountdown, positive]
 
 private theorem countdown_poll_agrees (start : Int64) (state : CountdownState) :
     pollFrame emittedCountdown false start 0 (encodeCountdown state) =
@@ -102,7 +104,7 @@ private theorem exact_countdown (start : Int64) (n : Nat) (state : CountdownStat
   | zero =>
     have isZero : current = 0 := Int64.toInt.inj (by simpa [Int64.toInt_zero] using value)
     subst current
-    simp [sourceTrace, countdownItems, countdownPoll, pollValue, sourceThreshold, atCurrent]
+    simp [sourceTrace, countdownItems, countdownPoll, pollValue, source_threshold_zero, atCurrent]
   | succ n ih =>
     have positive : 0 < current := by
       rw [Int64.lt_iff_toInt_lt, Int64.toInt_zero, value]

@@ -556,6 +556,53 @@ fn main() -> i64 {
 }
 
 #[test]
+fn generator_polls_the_residual_effect_via_callback_and_bounded_helper() {
+    let callback = include_str!("fixtures/lean_extract/generator_residual_callback.ves");
+    assert_eq!(differential("generator_residual_callback", callback), 42);
+
+    let helper = include_str!("fixtures/lean_extract/generator_residual_helper.ves");
+    assert_eq!(differential("generator_residual_helper", helper), 42);
+    let explicit = helper
+        .replacen("state.next()", "EffStream::next(inout state)", 1)
+        .replace("state.next()", "(inout state).next()");
+    assert_eq!(differential("generator_residual_trait_poll", &explicit), 42);
+    let ctor = "let mut state = readings[eff [Offset], Sensor](Sensor { bias: 1 });";
+    let scoped = include_str!("fixtures/bounded_generics/generator_scoped_shadow.ves");
+    assert_eq!(differential("generator_residual_scoped", scoped), 42);
+    let escapes = helper.replace(ctor, "let mut state = handle Offset in { readings[eff [Offset], Sensor](Sensor { bias: 1 }) } with { return x => x, offset(k) => k(99) };");
+    assert!(
+        checked(&escapes)
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E0403" && d.message.contains("escapes its handler"))
+    );
+    let mismatched = helper.replace("readings[eff [Offset], Sensor]", "readings[eff [], Sensor]");
+    assert!(
+        checked(&mismatched).diagnostics.iter().any(|d| {
+            d.code == "E0608" && d.message.contains("_generator_frame_readings::next")
+        })
+    );
+}
+
+#[test]
+fn generator_scoped_row_conformances_keep_their_source_labels() {
+    let source = include_str!("fixtures/bounded_generics/generator_scoped_rows.ves");
+    assert_eq!(differential("generator_scoped_labels", source), 42);
+    // Both slots remain declared. Only the requested receiver loses the
+    // right-hand conformance, so this tests instance selection directly.
+    let mismatch = source.replace(
+        "impl Source[eff [right: Offset]] for Sensor",
+        "copy struct Other {} impl Source[eff [right: Offset]] for Other",
+    );
+    assert!(
+        checked(&mismatch)
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E0608" && d.message.contains("Sensor"))
+    );
+}
+
+#[test]
 fn generator_pacts_resolve_float_and_narrow_integer_items() {
     let source = r#"
 gen fn floats(start: f32) -> f32 {

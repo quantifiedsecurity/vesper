@@ -3,16 +3,18 @@ use self::merge::{copy_function_into};
 use self::{
     Ast, ast_new, expr_at, ExprNode, ClauseNode, StmtNode, ArgNode, ParamNode, GenericNode,
     EffectDeclNode, FieldNode, VariantNode, AdtNode, FnNode, ImplNode, ItemNode, TraitRefNode,
-    ConfNode, TypeNode, EffectsNode, EffectNode, none, list_len, list_at, pat_at, type_at, lit_at,
-    LIT_INT, LIT_BOOL, TYPE_NAMED, TYPE_TUPLE, TYPE_ROW, EX_LITERAL, EX_NAME, EX_BLOCK, EX_CALL,
-    EX_TUPLE, EX_IF, EX_FIELD, EX_UNARY, EX_BINARY, PAT_CONSTRUCTOR, EXPLICIT_PASS_BASE
+    ConfNode, WhereNode, TypeNode, EffectsNode, EffectNode, none, list_len, list_at, pat_at,
+    type_at, lit_at, LIT_INT, LIT_BOOL, TYPE_NAMED, TYPE_TUPLE, TYPE_ROW, EX_LITERAL, EX_NAME,
+    EX_BLOCK, EX_CALL, EX_TUPLE, EX_IF, EX_FIELD, EX_UNARY, EX_BINARY, PAT_CONSTRUCTOR,
+    EXPLICIT_PASS_BASE
 };
 use self::lower::{
     L, ValueBinding, GeneratorChild, inc, n32, w, u32_at, kind, cur_start, bump, eat, intern_buf,
     push_name, push_decimal, mark, push, list_from, lit, mk, mk5, mkp, mkt, named, infer, unit,
-    effects_node, ex, fn_at, item_node, mode, receiver_marker, function_with_result, ty, effects,
-    block, let_stmt, expr_stmt, expr, ends_value, option_payload_patterns, option_arms, node_ahead,
-    at_text, begin_inline_captures, l_for_assembled, integer_fold_bounds, capture_literal_type
+    join_names, bound_at, push_bound, effects_node, ex, fn_at, item_node, mode, receiver_marker,
+    function_with_result, ty, effects, block, let_stmt, expr_stmt, expr, ends_value,
+    option_payload_patterns, option_arms, node_ahead, at_text, begin_inline_captures,
+    l_for_assembled, integer_fold_bounds, capture_literal_type
 };
 use self::generator_types::{
     same_generator_type, generator_copy_generics, generator_copy_capture, generator_linear_item,
@@ -485,7 +487,7 @@ fn lower_generator(
     let mut returns: u64 = 0;
     let mut control_nodes = ChunkSeq::new[u32]();
     let captures = mark(in l);
-    let mut supported = generator_copy_generics(in l.ast, constructor.generics)
+    let mut supported = generator_copy_generics(in l.ast, constructor.generics, !linear)
         && (written_mode == NO_AST_MODE
             || written_mode == AFFINE_AST_MODE
             || (linear && (generator_pure(in l.ast, constructor.effects)
@@ -1480,7 +1482,12 @@ fn generator_named_type_parameters(inout l: L, generics: u32) -> u32 {
     for i in 0..list_len(in l.ast, generics) {
         let id = list_at(in l.ast, generics, i);
         if let Option::Some(g) = l.ast.generics.get(idx_from_raw[GenericNode](id)) {
-            let argument = named(inout l, g.name, 0);
+            let argument = if g.row {
+                let row = effects_node(inout l, 0, g.name);
+                mkt(inout l, TYPE_ROW, row, none(), none(), none())
+            } else {
+                named(inout l, g.name, 0)
+            };
             push(inout l, argument);
         }
     }
@@ -1496,7 +1503,7 @@ pub fn generator_call_result(inout l: L, node: ExprNode) -> u32 {
         return f.result;
     }
     if list_len(in l.ast, f.generics) != list_len(in l.ast, node.b)
-        || !generator_copy_generics(in l.ast, f.generics)
+        || !generator_copy_generics(in l.ast, f.generics, false)
     {
         return none();
     }
@@ -1513,7 +1520,7 @@ pub fn generator_inferred_call_result(
         Option::Some(f) => f,
         Option::None => return none(),
     };
-    if f.generics == 0 || node.b != 0 || !generator_copy_generics(in l.ast, f.generics) {
+    if f.generics == 0 || node.b != 0 || !generator_copy_generics(in l.ast, f.generics, false) {
         return none();
     }
     let variables = generator_named_type_parameters(inout l, f.generics);
@@ -2084,7 +2091,8 @@ fn generator_item_instance(inout l: L, item: u32, variables: u32, arguments: u32
     if children == 0 {
         if ty.kind == TYPE_NAMED {
             for i in 0..list_len(in l.ast, variables) {
-                if type_at(in l.ast, list_at(in l.ast, variables, i)).a == ty.a {
+                let variable = type_at(in l.ast, list_at(in l.ast, variables, i));
+                if variable.kind == TYPE_NAMED && variable.a == ty.a {
                     return list_at(in l.ast, arguments, i);
                 }
             }
@@ -4109,6 +4117,7 @@ fn generator_conformance(
     inout l: L,
     state: u32,
     generics: u32,
+    wheres: u32,
     step: FnNode,
     args: u32,
     trait_name: Str
@@ -4128,7 +4137,7 @@ fn generator_conformance(
         generics,
         trait_ref: trait_ref.raw(),
         self_ty: state,
-        wheres: 0,
+        wheres,
         assoc: 0,
         methods,
         start: step.start,
@@ -4392,7 +4401,14 @@ fn generator_consuming_method(
         .raw()
 }
 
-fn generator_stream_conformances(inout l: L, state: u32, generics: u32, item: u32, next: u32) {
+fn generator_stream_conformances(
+    inout l: L,
+    state: u32,
+    generics: u32,
+    wheres: u32,
+    item: u32,
+    next: u32
+) {
     let step = fn_at(in l, next);
     let args = mark(in l);
     push(inout l, item);
@@ -4402,20 +4418,27 @@ fn generator_stream_conformances(inout l: L, state: u32, generics: u32, item: u3
     push(inout l, row.raw());
     let args = list_from(inout l, args);
     let method = generator_forwarder(inout l, state, step);
-    generator_conformance(inout l, state, generics, method, args, "EffStream");
+    generator_conformance(inout l, state, generics, wheres, method, args, "EffStream");
     if let Option::Some(row) = l.ast.effects.get(idx_from_raw[EffectsNode](step.effects)) {
         if row.instances == 0 && row.tail == none() {
             let args = mark(in l);
             push(inout l, item);
             let args = list_from(inout l, args);
             let method = generator_forwarder(inout l, state, step);
-            generator_conformance(inout l, state, generics, method, args, "Stream");
-            generator_try_conformance(inout l, state, generics, item, step);
+            generator_conformance(inout l, state, generics, wheres, method, args, "Stream");
+            generator_try_conformance(inout l, state, generics, wheres, item, step);
         }
     }
 }
 
-fn generator_try_conformance(inout l: L, state: u32, generics: u32, item: u32, step: FnNode) {
+fn generator_try_conformance(
+    inout l: L,
+    state: u32,
+    generics: u32,
+    wheres: u32,
+    item: u32,
+    step: FnNode
+) {
     let result = type_at(in l.ast, item);
     if result.kind != TYPE_NAMED
         || !l.ast.names.symbol_eq(symbol_from_id(result.a), in "Result")
@@ -4434,7 +4457,7 @@ fn generator_try_conformance(inout l: L, state: u32, generics: u32, item: u32, s
     method.name = l.ast.names.intern(in "try_next").id();
     method.result = named(inout l, result.a, args);
     method.body = generator_try_body(inout l, w(step.start), method.body, ok, args);
-    generator_conformance(inout l, state, generics, method, result.b, "TryStream");
+    generator_conformance(inout l, state, generics, wheres, method, result.b, "TryStream");
 }
 
 fn generator_try_body(inout l: L, start: u64, step: u32, item: u32, args: u32) -> u32 {
@@ -4465,6 +4488,45 @@ pub fn single_payload_pattern(inout l: L, start: u64, variant: Str, payload: u32
     push(inout l, payload);
     let fields = list_from(inout l, fields);
     mkp(inout l, PAT_CONSTRUCTOR, start, start, name, fields, 0)
+}
+
+// The constructor owns its declared bounds. Their source spans distinguish
+// methods with the same name on different receiver types.
+fn generator_frame_bounds(inout l: L, original: FnNode, frame_name: u32, methods: u32) -> u32 {
+    if original.generics == 0 {
+        return 0;
+    }
+    let wheres = mark(in l);
+    let count = l.ast.m_bounds.len();
+    for i in 0..count {
+        let bound = bound_at(in l, u32_at(in l.ast.m_bounds, i));
+        if bound.owner == original.name
+            && original.start <= bound.start
+            && bound.end <= original.end
+        {
+            for j in 0..list_len(in l.ast, methods) {
+                let name = fn_at(in l, list_at(in l.ast, methods, j)).name;
+                let owner = join_names(inout l, frame_name, in "::", name);
+                push_bound(
+                    inout l,
+                    bound.param,
+                    bound.trait_ref,
+                    w(bound.start),
+                    w(bound.end),
+                    owner
+                );
+            }
+            let ty = named(inout l, bound.param, 0);
+            let clause = l.ast.wheres.alloc(WhereNode {
+                ty,
+                trait_ref: bound.trait_ref,
+                start: bound.start,
+                end: bound.end
+            });
+            push(inout l, clause.raw());
+        }
+    }
+    list_from(inout l, wheres)
 }
 
 fn generator_frame(
@@ -4593,13 +4655,21 @@ fn generator_frame(
         push(inout l, witness);
     }
     let methods = list_from(inout l, methods);
+    let wheres = generator_frame_bounds(inout l, original, frame_name, methods);
     let implementation = l.ast
         .impls
         .alloc(ImplNode { ty: state_ty, generics: original.generics, methods });
     let implementation = item_node(inout l, IMPL_ITEM, implementation.raw());
     l.extra.push(implementation);
     if !linear {
-        generator_stream_conformances(inout l, state_ty, original.generics, frame.item, next);
+        generator_stream_conformances(
+            inout l,
+            state_ty,
+            original.generics,
+            wheres,
+            frame.item,
+            next
+        );
     }
     let initial = mark(in l);
     push(inout l, state);

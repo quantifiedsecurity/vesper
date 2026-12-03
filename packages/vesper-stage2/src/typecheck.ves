@@ -26,7 +26,7 @@ use @vesper/check-core-typing::relations::{
 };
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::names::{
-    Names, STRUCT_BASE, function_region_name, names_new, region_identity
+    Names, STRUCT_BASE, function_region_name, names_new, region_identity, region_identity_lookup
 };
 use @vesper/check-data::types::{
     EffNode, TyKind, TyMode, TyPass, Types, Vars, types_new, default_type, substitute,
@@ -66,7 +66,7 @@ use self::traits::{
     BoxCo, GenCall, TraitCall, TraitCallSite, TraitCalls, TraitInfo, boxed_trait, bound_method,
     bound_stream_signature, conf_fn, fn_of as find_fn, is_object, mentions_generic, needs_instance,
     select_conf, select_conf_application, split_last_colon, stub_of, stub_trait, trait_calls_new,
-    trait_index, trait_info_new
+    trait_index, trait_info_new, captured_argument, prepare_row_captures
 };
 use self::sugar_policy::{
     CODEGEN_EFFECT_DENIED, POLICY_BAD_METADATA, POLICY_OK, PolicyFailure, PolicyInputs, PolicySpan,
@@ -3106,7 +3106,12 @@ fn check_fn_call(
                 gnames.push(gn.name);
                 if gi < e.m {
                     let ta = n32(u64_at(in a.xs, wrapping_add(e.c, gi)));
-                    vars.set(gn.name, ta);
+                    let arg = if gn.is_row {
+                        captured_argument(in tc.tr, tc.cur_fn, e, ta)
+                    } else {
+                        ta
+                    };
+                    vars.set(gn.name, arg);
                 }
             },
             Option::None => {},
@@ -5344,6 +5349,19 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                     Option::None => {},
                 }
                 let effect = a.effect_decl(a.effect_index(h.eff_name));
+                if tc.tr.capability_sources.len() != 0 && tc.region_fault.is_none() {
+                    let cap = region_identity_lookup(in tc.names, e.s0);
+                    if cap != NONE32
+                        && type_contains_capability(in tc.types, rt, wrapping_add(cap, 1))
+                    {
+                        note_region_form(
+                            inout tc,
+                            RegionProblem::EffectEscapesHandler,
+                            h.eff_name,
+                            e
+                        );
+                    }
+                }
                 for oi in 0..h.op_count {
                     match a.cls.try_get(wrapping_add(h.return_clause, wrapping_add(oi, 1))) {
                         Option::Some(oc) => {
@@ -7001,6 +7019,7 @@ pub fn typecheck_ast_traits(
         tc.projected_methods.resize(a.exs.len(), false);
     }
     tc.tr = tr;
+    prepare_row_captures(inout tc.tr, in a, inout tc.names, inout tc.types);
     tc.region_active = builtin_region(in a, in tc.names, tc.world.k.region);
     if tc.sugar.policies.regions.len() != 0 {
         tc.sugar_checked_calls.resize(a.exs.len(), false);

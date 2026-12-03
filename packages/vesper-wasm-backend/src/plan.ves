@@ -15,7 +15,8 @@ use @vesper/check-data::util::{
     u64_at, w
 };
 use @vesper/check-data::names::{
-    Names, REGION_DEFAULT_CAPACITY, function_region_name, names_sized, region_identity
+    Names, REGION_DEFAULT_CAPACITY, function_region_lookup, function_region_name, names_sized,
+    region_identity, region_identity_lookup
 };
 use @vesper/check-data::types::{
     TyKind, TyMode, TyPass, Types, Vars, default_type, display, substitute, types_sized, vars_new
@@ -736,6 +737,7 @@ pub copy struct CallTarget {
 }
 
 pub struct Plan {
+    slots: SlotSources,
     insts: ChunkSeq[Inst],
     vkeys: ChunkSeq[u32],
     vvals: ChunkSeq[u32],
@@ -1011,8 +1013,129 @@ fn call_vars(
     r#out
 }
 
+const HANDLER_CAPABILITY_PREFIX: Str = "$cap";
+const FUNCTION_CAPABILITY_PREFIX: Str = "$fncap:";
+const INTERNAL_NAME_PREFIX: u8 = 36;
+const HANDLER_POOL_OFFSET: u64 = 2;
+
+// Only specialized signatures with a lexical capability need this table.
+// The label at the original handler or formal can give the slot a second,
+// source-level name inside the specialization.
+pub struct SlotSources {
+    ids: ChunkSeq[u32],
+    names: ChunkSeq[u32],
+}
+
+fn empty_slots() -> SlotSources {
+    SlotSources { ids: ChunkSeq::new[u32](), names: ChunkSeq::new[u32]() }
+}
+
+impl SlotSources {
+    fn record(inout self, id: u32, label: u32) {
+        for i in 0..self.ids.len() {
+            if u32_at(in self.ids, i) == id {
+                let ok = self.names.try_set(i, label);
+                return;
+            }
+        }
+    }
+
+    fn source(in self, id: u32) -> u32 {
+        for i in 0..self.ids.len() {
+            if u32_at(in self.ids, i) == id {
+                return u32_at(in self.names, i);
+            }
+        }
+        NONE32
+    }
+
+    pub fn uses(in self, id: u32) -> bool {
+        id != NONE32 && contains32(in self.ids, id)
+    }
+
+    pub fn binds_label(in self, in names: Names, id: u32) -> bool {
+        id != NONE32 && (names.byte(id, 0) != INTERNAL_NAME_PREFIX || self.uses(id))
+    }
+
+    pub fn alias(in self, in ctx: Cx, sig: Sig, index: u64) -> u32 {
+        let id = ctx.facts.eff(add(sig.eff_start, index)).label;
+        let candidate = self.source(id);
+        if candidate == NONE32 || ctx.names.byte(candidate, 0) == INTERNAL_NAME_PREFIX {
+            return NONE32;
+        }
+        for i in 0..sig.eff_count {
+            let other = ctx.facts.eff(add(sig.eff_start, i)).label;
+            if i != index && (other == candidate || self.source(other) == candidate) {
+                return NONE32;
+            }
+        }
+        candidate
+    }
+}
+
+fn slot_sources(in ctx: Cx) -> SlotSources {
+    let mut slots = empty_slots();
+    for i in 0..ctx.facts.effs.len() {
+        let eff = ctx.facts.eff(i);
+        // Region aliases have their own lifetime and evidence lowering.
+        if ctx.facts.builtin_region && eff.name == ctx.known.region {
+            continue;
+        }
+        let id = eff.label;
+        if id != NONE32
+            && (ctx.names.has_prefix(id, in HANDLER_CAPABILITY_PREFIX.as_bytes())
+                || ctx.names.has_prefix(id, in FUNCTION_CAPABILITY_PREFIX.as_bytes()))
+            && !slots.uses(id)
+        {
+            slots.ids.push(id);
+            slots.names.push(NONE32);
+        }
+    }
+    if slots.ids.len() == 0 {
+        return slots;
+    }
+    for i in 0..ctx.ir.program.insts.len() {
+        let inst = ctx.ir.program.inst(i);
+        if inst.op == Op::Handle {
+            let id = region_identity_lookup(in ctx.names, inst.s0);
+            if slots.uses(id) {
+                let pool = ctx.ir.word(add(inst.a, HANDLER_POOL_OFFSET));
+                let fact = ctx.facts.expr(pool);
+                let label = hop(in ctx, fact.hop_start);
+                if fact.kind == ExprFactKind::Handler && label != 0 {
+                    slots.record(id, n32(wrapping_sub(label, 1)));
+                }
+            }
+        }
+    }
+    for i in 0..ctx.ir.fns.len() {
+        let base = ctx.ir.info(i).name;
+        let sig = ctx.sig(base);
+        for j in 0..sig.eff_count {
+            let id = function_region_lookup(in ctx.names, base, j);
+            if slots.uses(id) {
+                slots.record(id, ctx.facts.eff(add(sig.eff_start, j)).label);
+            }
+        }
+    }
+    slots
+}
+
+pub fn formal_slot(inout ctx: Cx, in slots: SlotSources, base: u32, i: u64, eff: EffInst) -> u32 {
+    if ctx.facts.builtin_region && eff.name == ctx.known.region && eff.label != NONE32 {
+        return function_region_name(inout ctx.names, base, i);
+    }
+    if slots.ids.len() != 0 {
+        let id = function_region_lookup(in ctx.names, base, i);
+        if slots.uses(id) {
+            return id;
+        }
+    }
+    NONE32
+}
+
 // The labels a function's own effect row binds (`eff [l: E]`).
-fn row_labels(inout ctx: Cx, inout r#out: ChunkSeq[u32], base: u32) {
+fn row_labels(inout ctx: Cx, in slots: SlotSources, inout r#out: ChunkSeq[u32], base: u32) {
     let sig_ref = ctx.fn_sig(base);
     if sig_ref == 0 {
         return;
@@ -1020,17 +1143,21 @@ fn row_labels(inout ctx: Cx, inout r#out: ChunkSeq[u32], base: u32) {
     let sig = ctx.facts.sig(wrapping_sub(sig_ref, 1));
     for i in 0..sig.eff_count {
         let effect = ctx.facts.eff(add(sig.eff_start, i));
-        if effect.label != NONE32 && ctx.names.byte(effect.label, 0) != 36 {
+        if slots.binds_label(in ctx.names, effect.label) {
             sorted_insert(in ctx.names, inout r#out, effect.label);
-            if ctx.facts.builtin_region && effect.name == ctx.known.region {
-                let identity = function_region_name(inout ctx.names, base, i);
-                sorted_insert(in ctx.names, inout r#out, identity);
+            let alias = slots.alias(in ctx, sig, i);
+            if alias != NONE32 {
+                sorted_insert(in ctx.names, inout r#out, alias);
             }
+        }
+        let identity = formal_slot(inout ctx, in slots, base, i, effect);
+        if identity != NONE32 {
+            sorted_insert(in ctx.names, inout r#out, identity);
         }
     }
 }
 
-fn region_row_keys(inout ctx: Cx, inout keys: ChunkSeq[u32]) {
+fn formal_row_keys(inout ctx: Cx, in slots: SlotSources, inout keys: ChunkSeq[u32]) {
     for i in 0..ctx.ir.fns.len() {
         let base = ctx.ir.info(i).name;
         let sig = ctx.fn_sig(base);
@@ -1038,11 +1165,8 @@ fn region_row_keys(inout ctx: Cx, inout keys: ChunkSeq[u32]) {
             let row = ctx.facts.sig(wrapping_sub(sig, 1));
             for j in 0..row.eff_count {
                 let effect = ctx.facts.eff(add(row.eff_start, j));
-                if ctx.facts.builtin_region
-                    && effect.name == ctx.known.region
-                    && effect.label != NONE32
-                {
-                    let identity = function_region_name(inout ctx.names, base, j);
+                let identity = formal_slot(inout ctx, in slots, base, j, effect);
+                if identity != NONE32 {
                     let key = prefixed_key(inout ctx, true, identity);
                     sorted_insert(in ctx.names, inout keys, key);
                 }
@@ -1397,6 +1521,7 @@ pub fn closure_operands(in ctx: Cx, at: u64) -> (u64, u64, u64) {
 
 pub fn empty_plan() -> Plan {
     Plan {
+        slots: empty_slots(),
         insts: ChunkSeq::new[Inst](),
         vkeys: ChunkSeq::new[u32](),
         vvals: ChunkSeq::new[u32](),
@@ -1430,7 +1555,8 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
     let mut p_clauses = ChunkSeq::new[HClause]();
     let mut p_hw = ChunkSeq::new[u32]();
     capabilities(inout ctx, inout p_host, entry);
-    region_row_keys(inout ctx, inout p_keys);
+    let slots = slot_sources(in ctx);
+    formal_row_keys(inout ctx, in slots, inout p_keys);
     if has_host(in p_host, HOST_CLOCK) {
         let effect = ctx.syms.clock;
         let key = prefixed_key(inout ctx, false, effect);
@@ -1466,7 +1592,7 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
     let mut qvals = ChunkSeq::new[u32]();
     let mut qlabels = ChunkSeq::new[u32]();
     let mut entry_labels = ChunkSeq::new[u32]();
-    row_labels(inout ctx, inout entry_labels, entry);
+    row_labels(inout ctx, in slots, inout entry_labels, entry);
     let entry_label_start = qlabels.len();
     for i in 0..entry_labels.len() {
         qlabels.push(u32_at(in entry_labels, i));
@@ -1629,7 +1755,7 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
                     p_calls.push(CallTarget { dest: widen_u64(instr.dest), callee: key });
                     perm = stage2_heap_swap(scratch_at_call);
                     let mut labels = ChunkSeq::new[u32]();
-                    row_labels(inout ctx, inout labels, callee);
+                    row_labels(inout ctx, in slots, inout labels, callee);
                     let queued_var_start = qkeys.len();
                     for k in 0..callee_vars.len() {
                         qkeys.push(callee_vars.key(k));
@@ -1699,7 +1825,7 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
                     let path = ctx.ir.word(inc(instr.a));
                     if path == 0 && !ctx.ir.has_local(info, root) && ctx.ir.find(root) != 0 {
                         let mut labels = ChunkSeq::new[u32]();
-                        row_labels(inout ctx, inout labels, root);
+                        row_labels(inout ctx, in slots, inout labels, root);
                         let queued_label_start = qlabels.len();
                         for k in 0..labels.len() {
                             qlabels.push(u32_at(in labels, k));
@@ -1731,7 +1857,8 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
                         in vars,
                         widen_u64(instr.dest),
                         instr.a,
-                        instr.s0
+                        instr.s0,
+                        in slots
                     );
                     for part in 0..wrapping_add(2, handler_row.clause_count) {
                         let (key, base, role, op) = if part == 0 {
@@ -1766,9 +1893,9 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
                             if !seen_label {
                                 qlabels.push(handler_row.label);
                             }
-                            if handler_row.region_identity != NONE32 {
-                                qlabels.push(handler_row.region_identity);
-                            }
+                        }
+                        if part == 0 && handler_row.identity != NONE32 {
+                            qlabels.push(handler_row.identity);
                         }
                         queue.push(Queued {
                             key: key,
@@ -1880,6 +2007,7 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
         let _ = stage2_heap_swap(perm);
     }
     Plan {
+        slots: slots,
         insts: p_insts,
         vkeys: p_vkeys,
         vvals: p_vvals,
@@ -1986,6 +2114,7 @@ pub copy struct Handler {
     site: u32,
     dest: u64,
     label: u32,
+    identity: u32,
     region_identity: u32,
     region_capacity: u64,
     effect_name: u32,
@@ -2036,6 +2165,7 @@ fn handler0() -> Handler {
         dest: 0,
         label: NONE32,
         region_identity: NONE32,
+        identity: NONE32,
         region_capacity: 0,
         effect_name: 0,
         e0: 0,
@@ -2258,7 +2388,8 @@ fn handler(
     in vars: TVars,
     dest: u64,
     operands_at: u64,
-    start: u64
+    start: u64,
+    in slots: SlotSources
 ) -> Handler eff [Fail[WErr]] {
     // has state, state value, pool, aliases (n, pairs), moves
     let has_state = ctx.ir.word(operands_at);
@@ -2478,12 +2609,16 @@ fn handler(
         Option::None
     };
     let identity = if region.is_some() {
-        let symbol = region_identity(inout ctx.names, start);
-        p_hw.push(prefixed_key(inout ctx, true, symbol));
-        symbol
+        region_identity(inout ctx.names, start)
+    } else if slots.ids.len() != 0 {
+        let id = region_identity_lookup(in ctx.names, start);
+        if slots.uses(id) { id } else { NONE32 }
     } else {
         NONE32
     };
+    if identity != NONE32 {
+        p_hw.push(prefixed_key(inout ctx, true, identity));
+    }
     let key_count = wrapping_sub(p_hw.len(), key_start);
     let capacity = region.unwrap_or(0);
     let body_type = ctx.subst(ctx.ir.info(wrapping_sub(body_found, 1)).result, in outer_vars);
@@ -2495,7 +2630,8 @@ fn handler(
         site: site,
         dest: dest,
         label: label,
-        region_identity: identity,
+        identity: identity,
+        region_identity: if region.is_some() { identity } else { NONE32 },
         region_capacity: capacity,
         effect_name: effect_name,
         e0: key_start,

@@ -73,6 +73,8 @@ pub(crate) fn driver_lean_lower_input(world: &vesper::check::World) -> Option<Ve
     if cfg!(feature = "divergent-lean-extract") || env_off("VESPER_HYBRID_DRIVER_LEAN") {
         return None;
     }
+    let prepared = vesper::lean::generator_callback_world(world).ok()?;
+    let world = prepared.as_ref().unwrap_or(world);
     let mut enc = check_words::Enc::default();
     let mut section = ir_lower_words::Lw::new(&mut enc, world).section(world);
     section.push(world.calls.len() as u64);

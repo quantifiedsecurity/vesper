@@ -981,6 +981,17 @@ fn generic_functions_are_monomorphized() {
 }
 
 #[test]
+fn scoped_generator_rows_preserve_handler_identity() {
+    for source in [
+        include_str!("fixtures/bounded_generics/generator_scoped_rows.ves"),
+        include_str!("fixtures/bounded_generics/generator_scoped_shadow.ves"),
+    ] {
+        assert_eq!(evaluate(&world(source)).unwrap(), "42");
+        differential(source);
+    }
+}
+
+#[test]
 fn labelled_rows_and_inout_operation_arguments() {
     for source in [
         "linear effect Ask { fn ask() -> i64; } fn get(b: bool) -> i64 eff [outer: Ask] { if b { outer.ask() } else { wrapping_add(outer.ask(), 1) } } fn main() -> i64 { handle outer: Ask in { get(true) } with { return x => x, ask(k) => k(40), } }",

@@ -100,6 +100,12 @@ fn changed(
 fn lean_validates_cyclic_generator_frame_phase_from_place_ir() {
     let p = lower(SOURCE);
     let mut lean = harness();
+    for line in include_str!("../lean/GeneratorSourceExamples.lean")
+        .lines()
+        .filter(|line| !line.starts_with("import "))
+    {
+        writeln!(lean, "{line}").unwrap();
+    }
     artifact(&mut lean, "original", SOURCE, &p, true);
     let unfused = changed(&p, "ticks", |f| {
         let before = f.blocks[0].instructions.len();

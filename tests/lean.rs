@@ -274,6 +274,14 @@ fn handler_calls_effectful_helper() {
 }
 
 #[test]
+fn wrapping_infix_arithmetic_uses_machine_width() {
+    validates(
+        "fn wrap(a: u8, b: u8) -> u8 { (a +% b) *% b -% a }
+         fn main() -> u8 { wrap(255, 3) }",
+    );
+}
+
+#[test]
 fn checked_primitives() {
     validates(
         "fn divide(b: i64) -> i64 eff [Fail[RuntimeError]] { 84 / b } fn main() -> i64 { handle Fail[RuntimeError] in { divide(0) } with { return x => x, raise(e, k) => match e { RuntimeError::DivisionByZero => 42, RuntimeError::IndexOutOfBounds => 0, }, } }",

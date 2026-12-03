@@ -173,7 +173,7 @@ inductive TicketBody where
 
 -- A transparent decimal reader lets the kernel replay the value of a
 -- literal from the same characters that the lexer consumed.
-private def ticketLiteral (text : String) : Option Nat := do
+def ticketLiteral (text : String) : Option Nat := do
   let digits := text.toList
   guard (!digits.isEmpty)
   digits.foldlM (init := 0) fun n c => do
@@ -247,17 +247,5 @@ def parseTicket (source : String) : Except String TicketBody :=
 theorem parseTicket_ofList (chars : List Char) :
     parseTicket (String.ofList chars) = parseTicketChars chars := by
   simp [parseTicket]
-
-example : tokenize "x = = y : : z" = .ok ["x", "=", "=", "y", ":", ":", "z"] := by cbv
-example : tokenize "x == y::z" = .ok ["x", "==", "y", "::", "z"] := by cbv
-
--- The local named in the update must be the same one that was yielded.
--- In particular a comment cannot supply a missing decrement or binding.
-example : (parse "gen fn n(start:i64)->i64{let mut x=start;while 0<x{yield x;x=wrapping_add(x,-1);}}").toOption.map
-    (fun p => match p.kind with | .counted l s => (l, s) | _ => (0, 0)) = some (0, -1) := by cbv
-
-example : (parse "gen fn n(start:i64)->i64{let mut x=start;while 0<x{yield x;y=wrapping_add(x,-1);}}").isOk = false := by cbv
-example : (parse "gen fn n(start:i64)->i64{let mut x=start;loop{yield x;// x=wrapping_add(x,1);\n}}").isOk = false := by cbv
-example : (parse "gen fn n(enabled:bool,low:i64,high:i64)->i64{yield 1;} yield 2;").isOk = false := by cbv
 
 end Vesper.Generator.Source

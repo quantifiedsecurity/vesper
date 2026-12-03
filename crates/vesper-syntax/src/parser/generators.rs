@@ -357,6 +357,7 @@ impl Parser<'_> {
             },
             generator,
             None,
+            &[],
         );
         self.function_results
             .known
@@ -457,7 +458,9 @@ impl Parser<'_> {
         self.generator_keyword();
         let old_rows = self.row_names.clone();
         let old_values = self.bound_values.mark();
+        let bound_start = self.trait_bounds.len();
         let mut header = self.function_header_with_default(Type::Infer);
+        let bounds = self.trait_bounds[bound_start..].to_vec();
         if let Some((owner, _)) = owner
             && let Some(receiver) = header.params.first_mut()
             && receiver.name == "self"
@@ -481,7 +484,7 @@ impl Parser<'_> {
             body: None,
             span: span.clone(),
         };
-        self.lower_generator(constructor, generator, owner)
+        self.lower_generator(constructor, generator, owner, &bounds)
     }
 
     fn lower_generator(
@@ -489,6 +492,7 @@ impl Parser<'_> {
         mut constructor: Function,
         generator: GeneratorBody,
         owner: Option<(&Type, &[Generic])>,
+        bounds: &[TraitBoundSyntax],
     ) -> Function {
         let GeneratorBody {
             mode,
@@ -694,6 +698,22 @@ impl Parser<'_> {
         } else {
             conformances =
                 stream_conformances(&state_type, &constructor.generics, &methods[0], &span);
+        }
+        // The user body executes inside next. Each generated entry point
+        // must carry the evidence originally available on the constructor.
+        for bound in bounds {
+            self.trait_bounds
+                .extend(methods.iter().map(|method| TraitBoundSyntax {
+                    owner: format!("{state_name}::{}", method.name),
+                    ..bound.clone()
+                }));
+            for conformance in &mut conformances {
+                conformance.where_clauses.push(WhereClause {
+                    ty: Type::named(&bound.param),
+                    trait_ref: bound.trait_ref.clone(),
+                    span: bound.span.clone(),
+                });
+            }
         }
         // Checked types, calls and moves use expression spans as keys. Keep
         // user expression locations and give each generated expression its

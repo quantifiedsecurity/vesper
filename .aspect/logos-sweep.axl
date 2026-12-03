@@ -104,6 +104,12 @@ def _topological(modules):
     _require(not pending, "incomplete import traversal")
     return order
 
+_TICKET_FIXTURE = "owned_effect_trace"
+_TICKET_BODIES = [_TICKET_FIXTURE, "owned_effect_nested", "owned_effect_branch"]
+_SHARED_PROOFS = {
+    "generator_captured_callback": "generator_residual_callback",
+}
+
 def _extract(ctx, repository, compiler, destination):
     fixtures = repository + "/tests/fixtures/lean_extract"
     package = destination + "/VesperExtracted"
@@ -111,12 +117,24 @@ def _extract(ctx, repository, compiler, destination):
     for entry in sorted([entry.path for entry in ctx.std.fs.read_dir(fixtures) if entry.path.endswith(".ves")]):
         name = entry.rsplit("/", 1)[-1][:-4]
         path = fixtures + "/" + name
-        proofs = path + ".proofs.lean"
+        ticket = name in _TICKET_BODIES
+        proof_name = _TICKET_FIXTURE if ticket else _SHARED_PROOFS.get(name, name)
+        proofs = fixtures + "/" + proof_name + ".proofs.lean"
         if not ctx.std.fs.exists(proofs) or not ctx.std.fs.metadata(proofs).is_file:
             continue
         extracted = _run(ctx, repository, [compiler, "emit", path + ".ves", "--emit", "lean"])
         module = "".join([part[:1].upper() + part[1:].lower() for part in name.split("_")])
-        ctx.std.fs.write(package + "/" + module + ".lean", extracted + "\n" + ctx.std.fs.read_to_string(proofs))
+        parts = [extracted]
+        if ticket:
+            parts = [
+                "import Lean\nimport GeneratorSource\nimport GeneratorEffectTrace",
+                extracted,
+                "namespace Vesper.OwnedEffectProof\ndef ownedInput : String := " + json.encode(ctx.std.fs.read_to_string(entry)) + "\nend Vesper.OwnedEffectProof",
+            ]
+        parts.append(ctx.std.fs.read_to_string(proofs))
+        if name == _TICKET_FIXTURE:
+            parts.append(ctx.std.fs.read_to_string(fixtures + "/owned_effect_abort.proofs.lean"))
+        ctx.std.fs.write(package + "/" + module + ".lean", "\n".join(parts))
     return _modules(ctx, destination)
 
 def _compile(ctx, repository, lean, work, env, jobs, extracted):

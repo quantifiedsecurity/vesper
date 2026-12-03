@@ -1941,7 +1941,10 @@ impl<'a> Parser<'a> {
                 // impl's generics followed by the method's).
                 let owner = ty.name().to_owned();
                 for b in &mut self.trait_bounds[mark..] {
-                    b.owner = format!("{owner}::{}", b.owner);
+                    // Generator frame methods already have a qualified owner.
+                    if !b.owner.contains("::") {
+                        b.owner = format!("{owner}::{}", b.owner);
+                    }
                 }
                 for b in bounds {
                     for m in &methods {

@@ -278,7 +278,7 @@ elab "ownedPlaceIR% " raw:str "[" keep:str,* "]" : term => do
 -- ticket is transferred. The enclosing decoder checks the remaining source.
 private def ticketYields : List String → R (List UInt64 × List String)
   | "yield" :: "Ticket" :: "{" :: "amount" :: ":" :: word :: "}" :: ";" :: rest => do
-    let some n := word.toNat? | throw "expected ticket literal"
+    let some n := Source.ticketLiteral word | throw "expected ticket literal"
     need (n < UInt64.size) "ticket literal out of range"
     let (later, tail) ← ticketYields rest
     return (n.toUInt64 :: later, tail)
@@ -297,6 +297,9 @@ def decodeDelegation (tokens : List String) : R (List UInt64) := do
   let (values, rest) ← ticketYields (tokens.drop header.length)
   need (rest == tail) "unexpected owned yields or delegation"
   return values
+
+open Elab Term in
+elab "ownedSourceChars% " raw:str : term => return toExpr raw.getString.toList
 
 open Elab Term in
 elab "ownedTicket% " raw:str : term => do

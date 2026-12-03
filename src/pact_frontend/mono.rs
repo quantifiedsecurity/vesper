@@ -373,6 +373,7 @@ struct Ctx {
 struct Mono<'a> {
     el: &'a Elaborator,
     world: &'a World,
+    capability_sources: std::cell::OnceCell<BTreeMap<String, Option<String>>>,
     /// Every checked function of the module by World name (inherent
     /// methods as `Type::m`, with the impl's generics and `self` type).
     funcs: BTreeMap<String, Function>,
@@ -616,6 +617,7 @@ impl Elaborator {
         let mut m = Mono {
             el: self,
             world,
+            capability_sources: Default::default(),
             bounded: funcs
                 .keys()
                 .filter(|n| !self.bounds_of(n).is_empty() || n.starts_with(STUB))
@@ -629,7 +631,7 @@ impl Elaborator {
             record_rewrites: false,
             rewrites: vec![],
         };
-        let mut outcome = m.build_input();
+        let mut outcome = m.proof_input();
         m.close_bounded();
         m.check_obligations();
         outcome.bounded = m.funcs.keys().map(|n| m.bounded.contains(n)).collect();
@@ -639,6 +641,23 @@ impl Elaborator {
 }
 
 impl Mono<'_> {
+    /// The Vesper obligation checker consumes source slot identities, while
+    /// the instantiation planner needs the original lexical identities.
+    fn proof_input(&self) -> MonoCheckOutcome {
+        let mut input = self.build_input();
+        for f in &mut input.funcs {
+            for call in &mut f.calls {
+                for (_, ty) in &mut call.vars {
+                    self.restore_slot_labels(ty);
+                }
+            }
+            for ty in &mut f.walked_types {
+                self.restore_slot_labels(ty);
+            }
+        }
+        input
+    }
+
     fn build_input(&self) -> MonoCheckOutcome {
         let fn_names: Vec<String> = self.funcs.keys().cloned().collect();
         let fn_index: BTreeMap<String, usize> = fn_names
@@ -785,11 +804,11 @@ impl Elaborator {
     /// Differential probe for `Mono::evidence`, `Mono::instance`, and
     /// `Mono::instantiate_body` (`#1668`).
     pub(super) fn probe_mono_plan_step(&self, module: &Module, world: &World) -> MonoPlanOutcome {
-        let check = self.probe_mono_check_step(module, world);
         let funcs = collect_mono_funcs(module);
         let mut m = Mono {
             el: self,
             world,
+            capability_sources: Default::default(),
             bounded: funcs
                 .keys()
                 .filter(|n| !self.bounds_of(n).is_empty() || n.starts_with(STUB))
@@ -805,6 +824,9 @@ impl Elaborator {
         };
         m.close_bounded();
         m.check_obligations();
+        let mut check = m.build_input();
+        check.bounded = m.funcs.keys().map(|n| m.bounded.contains(n)).collect();
+        check.errors = m.errors.clone();
         if m.errors.is_empty() {
             let roots: Vec<String> = m
                 .funcs
@@ -851,6 +873,7 @@ impl Elaborator {
         let mut m = Mono {
             el: self,
             world,
+            capability_sources: Default::default(),
             bounded: funcs
                 .keys()
                 .filter(|n| !self.bounds_of(n).is_empty() || n.starts_with(STUB))
@@ -865,7 +888,7 @@ impl Elaborator {
             rewrites: vec![],
         };
         let vesper_bounded = if let SessionBackend::Vesper(vs) = &self.session {
-            let input = m.build_input();
+            let input = m.proof_input();
             match vs.mono_check(&input) {
                 Some(Ok(flags)) => {
                     m.bounded = input
@@ -1191,7 +1214,18 @@ impl Mono<'_> {
         let name = match &callee.kind {
             ExprKind::Name(n) => n.clone(),
             ExprKind::Field(base, method) => {
-                let t = self.world.types.get(&(base.span.start, base.span.end))?;
+                let receiver = match &base.kind {
+                    ExprKind::Unary(marker, operand)
+                        if Pass::from_receiver_marker(marker).is_some() =>
+                    {
+                        operand
+                    }
+                    _ => base,
+                };
+                let t = self
+                    .world
+                    .types
+                    .get(&(receiver.span.start, receiver.span.end))?;
                 format!("{}::{method}", t.name())
             }
             _ => return None,
@@ -1383,6 +1417,22 @@ impl Mono<'_> {
         }
     }
 
+    /// Pact keys use the source slot declared at the capability binder. Keep
+    /// the generative identity in the checked call and specialization cache.
+    fn restore_slot_labels(&self, ty: &mut Type) {
+        self.world.restore_slot_labels(ty, &self.capability_sources);
+    }
+
+    fn evidence_types(&self, ty: &Type, args: &[Type]) -> (Type, Vec<Type>) {
+        let mut receiver = ty.clone();
+        let mut args = args.to_vec();
+        self.restore_slot_labels(&mut receiver);
+        for arg in &mut args {
+            self.restore_slot_labels(arg);
+        }
+        (receiver, args)
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "The inputs mirror one obligation and where it is reported"
@@ -1397,10 +1447,16 @@ impl Mono<'_> {
         what: &str,
         seen: &mut BTreeSet<((usize, usize), String)>,
     ) {
-        match self
-            .el
-            .select(key, ty, None, args, &f.generics, &f.name, span)
-        {
+        let (receiver, proof_args) = self.evidence_types(ty, args);
+        match self.el.select(
+            key,
+            &receiver,
+            None,
+            &proof_args,
+            &f.generics,
+            &f.name,
+            span,
+        ) {
             Ok(_) | Err((5, _)) => {}
             Err(e) => {
                 let generic = f.generics.iter().any(|g| mentions(ty, &g.name));
@@ -1444,7 +1500,11 @@ impl Mono<'_> {
                 return Some(*ev);
             }
         }
-        match self.el.select(key, ty, None, args, &[], "", span) {
+        let (receiver, proof_args) = self.evidence_types(ty, args);
+        match self
+            .el
+            .select(key, &receiver, None, &proof_args, &[], "", span)
+        {
             Ok((index, _, _)) => Some(index),
             Err(e) => {
                 let diag = self.el.failure(&key.1, ty, e, span);

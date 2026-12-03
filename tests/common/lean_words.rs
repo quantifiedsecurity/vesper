@@ -203,7 +203,8 @@ pub fn add_closures(
 /// ```text
 /// sigs:     n, per function of the lifted world (name order): name,
 ///           source (1, or 0 for a lifted closure), ng, ng x (name, row),
-///           np, np x (pass, k, k x (len, len names), type), effectful
+///           np, np x (pass, k, k x (len, len names), type), effectful,
+///           alias count, (row slot, unique source label) per alias
 /// calls:    n, per call span of the program: start, end, k, k x (name, type)
 /// closures: n, per closure: owner, dest, lifted name, nc, nc slot names
 /// ```
@@ -221,6 +222,8 @@ pub fn cfg_input_with(world: &World, structured: bool) -> Option<Vec<u8>> {
 /// [`cfg_input_with`], then with `effects` the head's effect section
 /// ([`effect_task`]): the input of `extract_module`.
 pub fn cfg_input_full(world: &World, structured: bool, effects: bool) -> Option<Vec<u8>> {
+    let prepared = vesper::lean::generator_callback_world(world).ok()?;
+    let world = prepared.as_ref().unwrap_or(world);
     let l = lift(world);
     let mut t = ir_words::Tables::of(&l.program);
     t.label_names();
@@ -248,6 +251,12 @@ pub fn cfg_input_full(world: &World, structured: bool, effects: bool) -> Option<
             tail.push(enc.ty(&p.ty));
         }
         tail.push((!f.effects.instances.is_empty() || f.effects.tail.is_some()) as u64);
+        let aliases = world.formal_slot_labels.get(&f.name);
+        tail.push(aliases.map_or(0, |s| s.len() as u64));
+        for (slot, label) in aliases.into_iter().flatten() {
+            tail.push(*slot as u64);
+            tail.push(enc.name(label));
+        }
     }
     let spans: std::collections::BTreeSet<(usize, usize)> = l
         .program
@@ -390,6 +399,7 @@ pub const X_MATCH: u64 = 14;
 pub const X_LOOP: u64 = 15;
 pub const X_CLOSURE: u64 = 21;
 pub const X_HANDLE: u64 = 22;
+pub const X_MUTABLE_VIEW_MATCH: u64 = 23;
 
 /// The refusal `seq_lean::INOUT_SLICE`.
 pub const INOUT_SLICE: &str =
@@ -943,7 +953,16 @@ impl<'a> Ast<'a> {
                 for (p, b) in kids {
                     w.extend([p, b]);
                 }
-                X_MATCH
+                if self
+                    .world
+                    .element_views
+                    .get(&(value.span.start, value.span.end))
+                    == Some(&Pass::Inout)
+                {
+                    X_MUTABLE_VIEW_MATCH
+                } else {
+                    X_MATCH
+                }
             }
             ExprKind::Loop(_)
             | ExprKind::For { .. }
@@ -1083,12 +1102,19 @@ impl<'a> Ast<'a> {
             w.push(self.name(n));
         }
         if names {
-            // The names the body mentions with their spans
-            // (`post_resume_access`).
+            // Reads begin at the name. A direct call can resume only after
+            // its arguments have been evaluated (`post_resume_access`).
             let mut found = vec![];
+            let mut call_ends = BTreeMap::new();
             vesper::lean::visit_exprs(&c.body, &mut |x| {
-                if let ExprKind::Name(n) = &x.kind {
-                    found.push((n.clone(), x.span.start, x.span.end));
+                if let ExprKind::Call { callee, .. } = &x.kind {
+                    call_ends.insert((callee.span.start, callee.span.end), x.span.end);
+                } else if let ExprKind::Name(n) = &x.kind {
+                    let end = call_ends
+                        .get(&(x.span.start, x.span.end))
+                        .copied()
+                        .unwrap_or(x.span.end);
+                    found.push((n.clone(), x.span.start, end));
                 }
             });
             w.push(found.len() as u64);

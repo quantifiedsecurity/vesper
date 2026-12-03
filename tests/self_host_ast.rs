@@ -1248,6 +1248,43 @@ fn borrowed_stream_loops_lower_like_rust() {
 }
 
 #[test]
+fn generator_frame_retains_declared_trait_bounds() {
+    let source = "trait Source[r: eff] { fn value(in self) -> i64 eff [r]; }
+        gen fn readings[r: eff, S: mod copy + Source[eff r]](source: S) -> i64 eff [r] {
+            yield source.value();
+        }";
+    let (dump, desyncs) = vesper_dump(source);
+    assert_eq!(desyncs, 0);
+    for dump in [dump, rust_dump(source)] {
+        let bounds: Vec<_> = dump
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("bound \"S\""))
+            .collect();
+        assert_eq!(bounds.len(), 2, "{dump}");
+        assert!(
+            bounds
+                .iter()
+                .any(|line| line.contains("owner=\"readings\"")),
+            "{dump}"
+        );
+        assert!(
+            bounds.iter().any(|line| line.contains("::next\"")),
+            "{dump}"
+        );
+        let mut lines = dump
+            .lines()
+            .map(str::trim)
+            .skip_while(|line| !line.starts_with("where @"));
+        assert!(lines.next().is_some(), "{dump}");
+        assert_eq!(lines.next(), Some("T \"S\""));
+        assert!(lines.next().unwrap().contains("\"Source\""));
+        assert_eq!(lines.next(), Some("T row"));
+        assert_eq!(lines.next(), Some("effects tail=\"r\""));
+    }
+}
+
+#[test]
 fn core_while_matches_rust_parse() {
     assert_eq!(
         compare("fn f(x: u64, limit: u64) { while x < limit && x != 0 { x -= 1; } }"),
