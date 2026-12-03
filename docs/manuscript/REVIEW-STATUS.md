@@ -12,6 +12,14 @@ The revised introduction identifies the audience, prerequisites, and reading pat
 
 ## Owner review requested for generators and streaming
 
+The December 3 revision adds the following implementation results for owner review.
+
+- Standalone Stage 2 preserves previously evaluated copy operands across suspension in tuple construction, negation, field reads and specialized calls. It can infer the capture type of a nested tuple returned by a generic function when the arguments determine the specialization.
+- A generator can iterate over a fixed array or a `ChunkSeq` of copy elements in a nested field of a frame-owned record, including generic records. The iteration loan rejects overlapping writes and moves of the owner and permits updates to disjoint fields.
+- Generic parents can delegate to named or temporary cursors produced by generic constructors. Linear delegation consumes the specialized child's exhaustion witness.
+- A linear generator may retain an owner while calling helpers with closed rows of linear effects. Nested stateless handlers must cover the row and resume on every path. Tests exercise opposite handler orders for polling and draining and reject a clause that consumes an enclosing owner.
+- The Rust and Vesper Wasm emitters and standalone Stage 2 exercise borrowed and boxed dynamic streams with two concrete implementations, early exit, resumption and writeback. A standalone probe imports the stream prelude and passes compiler-generated cursors through both representations. Lean extraction exercises an effectful generator that is polled under different handlers. The scalar correspondence tests compare the parsed source and emitted poll graph, including a periodic generator and a mutable countdown. The proofs trust the projections into Lean.
+
 Submitted for owner review after `951a8cc0d`.
 
 - Native and standalone generators can suspend in borrowed loops over a named, frame-owned `ChunkSeq` of Copy items. Tests cover the lifetime of the loan and use of the source after iteration.
