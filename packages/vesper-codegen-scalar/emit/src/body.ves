@@ -70,7 +70,7 @@ use @vesper/cranelift::{
 use @vesper/codegen-numeric::boxes::{define_box_runtime};
 use @vesper/codegen-numeric::atomic_ops::{AO_CAS, AtomicOperands, atomic_emit};
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
-use @vesper/ffi-emit::{foreign_cstr_list, foreign_cwstr_copy};
+use @vesper/ffi-emit::{CWSTR_UNIT_BYTES, foreign_cstr_list, foreign_cwstr, foreign_cwstr_copy};
 use @vesper/codegen-seq-emit::seq_ops::{sub_slice};
 use @vesper/codegen-seq-emit::hoist::{bounds_guard};
 use @vesper/codegen-seq-emit::strings::{emit_str_order, str_append, str_push_char, str_sub_str};
@@ -869,6 +869,7 @@ const FOREIGN_CALL_SHARED: u64 = 3;
 const FOREIGN_PARAM_CSTR: u64 = 4;
 // A list of C strings: a copy of a byte slice and a pointer array to its strings.
 const FOREIGN_PARAM_CSTR_LIST: u64 = 7;
+const FOREIGN_PARAM_CWSTR: u64 = 8;
 const FOREIGN_PARAM_POINTER: u64 = 5;
 const FOREIGN_SOURCE_STRUCT_IN: u64 = 9;
 const FOREIGN_SOURCE_STRUCT_INOUT: u64 = 10;
@@ -2681,11 +2682,14 @@ impl Body {
             if form == FOREIGN_PARAM_SLICE
                 || form == FOREIGN_PARAM_CSTR
                 || form == FOREIGN_PARAM_CSTR_LIST
+                || form == FOREIGN_PARAM_CWSTR
             {
                 // `(data + start * stride, len)`, a zeroed word's address
                 // when the sequence has no data.
                 let stride = if form == FOREIGN_PARAM_SLICE {
                     scalar
+                } else if form == FOREIGN_PARAM_CWSTR {
+                    CWSTR_UNIT_BYTES
                 } else {
                     1
                 };
@@ -2698,9 +2702,14 @@ impl Body {
                 let dummy = self.zeroed_word(inout b, in m);
                 let empty = ins_icmp_imm(inout b, cc_eq(), data, 0);
                 let view = ins_select(inout b, empty, dummy, lent);
-                if form == FOREIGN_PARAM_CSTR {
-                    // `foreign_cstr`: the C argument is the copy.
-                    self.cstr(inout b, inout m, view, len, inout buffers, inout nuls);
+                if form == FOREIGN_PARAM_CSTR || form == FOREIGN_PARAM_CWSTR {
+                    if form == FOREIGN_PARAM_CWSTR {
+                        let (buffer, nul_at) = foreign_cwstr(inout b, inout m, view, len);
+                        buffers.push(buffer.id);
+                        nuls.push(nul_at.id);
+                    } else {
+                        self.cstr(inout b, inout m, view, len, inout buffers, inout nuls);
+                    }
                     sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
                     args.push(at32(in buffers, wrapping_sub(buffers.len(), 1)));
                 } else if form == FOREIGN_PARAM_CSTR_LIST {

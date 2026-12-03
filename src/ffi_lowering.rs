@@ -2057,6 +2057,7 @@ pub mod plan_probe {
                     words.extend([BODY_PARAM_SLICE, element.size() as u64])
                 }
                 ParameterType::CStr => words.extend([BODY_PARAM_CSTR, 0]),
+                ParameterType::CWStr => words.extend([BODY_PARAM_CWSTR, 0]),
                 ParameterType::CStrList => words.extend([BODY_PARAM_CSTR_LIST, 0]),
                 // A struct already in its C layout is lent in place.
                 ParameterType::Pointer {
@@ -2177,6 +2178,7 @@ pub mod plan_probe {
                 BODY_PARAM_HANDLE
                 | BODY_PARAM_CSTR
                 | BODY_PARAM_CSTR_LIST
+                | BODY_PARAM_CWSTR
                 | BODY_PARAM_POINTER
                 | BODY_PARAM_SCALAR_POINTER => key.push(SIGNATURE_WORD),
                 _ => return None,
@@ -2215,6 +2217,8 @@ pub mod plan_probe {
     /// A list of C strings: a `malloc` copy of a byte slice whose NUL-ended
     /// strings a NULL-terminated pointer array points at.
     pub const BODY_PARAM_CSTR_LIST: u64 = 7;
+    /// A checked, NUL-terminated copy of a UTF-16 slice.
+    pub const BODY_PARAM_CWSTR: u64 = 8;
     pub const BODY_RESULT_UNIT: u64 = 0;
     pub const BODY_RESULT_SCALAR: u64 = 1;
     pub const BODY_RESULT_OPTION_HANDLE: u64 = 2;

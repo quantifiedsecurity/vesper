@@ -340,17 +340,21 @@ fn cstr(
     r#out.push(value_word(nul_at));
 }
 
-fn cwstr(
+pub const CWSTR_UNIT_BYTES: u64 = 2;
+const CWSTR_UNIT_SHIFT: i64 = 1;
+
+// Copy UTF-16 units, append a terminator, and return the first interior NUL's
+// unit index, or -1 if every source unit is nonzero.
+pub fn foreign_cwstr(
     inout builder: Builder,
     inout module: Module,
     data: Value,
-    len: Value,
-    inout r#out: ChunkSeq[u64]
-) eff [Ffi[Cranelift]] {
+    len: Value
+) -> (Value, Value) eff [Ffi[Cranelift]] {
     let malloc = libc(inout builder, inout module, MALLOC, 1, true);
     let memcpy = libc(inout builder, inout module, MEMCPY, 3, true);
-    let bytes = ins_ishl_imm(inout builder, len, 1);
-    let size = ins_iadd_imm(inout builder, bytes, 2);
+    let bytes = ins_ishl_imm(inout builder, len, CWSTR_UNIT_SHIFT);
+    let size = ins_iadd_imm(inout builder, bytes, wrapping_i64(CWSTR_UNIT_BYTES));
     call1(inout builder, malloc, size);
     let buffer = inst_result(inout builder, 0);
     ins_trapz(inout builder, buffer, trap_user(CSTR_ALLOC_TRAP));
@@ -388,7 +392,7 @@ fn cwstr(
 
     switch_to_block(inout builder, check_blk);
     seal_block(inout builder, check_blk);
-    let byte_off = ins_ishl_imm(inout builder, index, 1);
+    let byte_off = ins_ishl_imm(inout builder, index, CWSTR_UNIT_SHIFT);
     let ptr = ins_iadd(inout builder, buffer, byte_off);
     let unit = ins_load(inout builder, ty_i16(), PLAIN, ptr, 0);
     let is_nul = ins_icmp_imm(inout builder, cc_eq(), unit, 0);
@@ -413,8 +417,7 @@ fn cwstr(
     switch_to_block(inout builder, done_blk);
     seal_block(inout builder, loop_blk);
     seal_block(inout builder, done_blk);
-    r#out.push(value_word(buffer));
-    r#out.push(value_word(block_param(inout builder, done_blk, 0)));
+    (buffer, block_param(inout builder, done_blk, 0))
 }
 
 fn cstr_list_walk(
@@ -1062,15 +1065,16 @@ fn arg(call: u64, inout builder: Builder, inout module: Module) -> u64 eff [Ffi[
         reply.c.push(word_at(in reply.text, 0));
     } else if kind == KIND_CWSTR {
         let mut lent: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        view(inout builder, in module, source, 2, inout lent);
-        cwstr(
+        view(inout builder, in module, source, CWSTR_UNIT_BYTES, inout lent);
+        let (buffer, nul_at) = foreign_cwstr(
             inout builder,
             inout module,
             val(word_at(in lent, 0)),
-            val(word_at(in lent, 1)),
-            inout reply.text
+            val(word_at(in lent, 1))
         );
-        reply.c.push(word_at(in reply.text, 0));
+        reply.c.push(value_word(buffer));
+        reply.text.push(value_word(buffer));
+        reply.text.push(value_word(nul_at));
     } else if kind == KIND_LENT {
         let stride = next(inout cursor);
         view(inout builder, in module, source, stride, inout reply.c);

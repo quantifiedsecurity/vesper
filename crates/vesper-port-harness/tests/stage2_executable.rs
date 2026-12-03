@@ -73,6 +73,7 @@ const FOREIGN_FIXTURES: &[(&str, bool)] = &[
     ("vsys_blake3", true),
     ("vsys_wide_result", true),
     ("vsys_cstr_list", true),
+    ("vsys_cwstr", true),
     ("vsys_stdout", true),
 ];
 /// The target both compilers build for (an explicit triple with no extra
