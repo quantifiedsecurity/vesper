@@ -236,8 +236,8 @@ pub struct OutSegment {
 
 /// A symbol written to `.symtab`.
 #[derive(Clone, Debug)]
-pub struct OutSymbol {
-    pub name: String,
+pub struct OutSymbol<Name = String> {
+    pub name: Name,
     pub value: u64,
     pub size: u64,
     pub global: bool,
@@ -264,7 +264,19 @@ pub fn write_executable(
         entry,
         sections,
         segments,
-        symbols,
+        |global| {
+            symbols
+                .iter()
+                .filter(move |s| s.global == global)
+                .map(|s| OutSymbol {
+                    name: s.name.as_str(),
+                    value: s.value,
+                    size: s.size,
+                    global: s.global,
+                    function: s.function,
+                    section: s.section,
+                })
+        },
         |out, section| {
             out.extend_from_slice(&sections[section].data);
         },
@@ -272,14 +284,15 @@ pub fn write_executable(
 }
 
 /// Append each file-backed section at its final offset, including any
-/// zero-filled space between its input pieces.
-pub(super) fn write_executable_with(
+/// zero-filled space between its input pieces. Replay locals then globals in
+/// the same order for both the symbol records and their names.
+pub(super) fn write_executable_with<'a, I: Iterator<Item = OutSymbol<&'a str>>>(
     machine: u16,
     e_flags: u32,
     entry: u64,
     sections: &[OutSection],
     segments: &[OutSegment],
-    symbols: &[OutSymbol],
+    symbols_for: impl Fn(bool) -> I,
     mut append_section: impl FnMut(&mut Vec<u8>, usize),
 ) -> Result<(Vec<u8>, Vec<SegmentPlacement>), String> {
     let ehsize = u64::from(EHDR_BYTES);
@@ -329,13 +342,10 @@ pub(super) fn write_executable_with(
     let shstrtab_name = name_of(".shstrtab", &mut shstrtab);
     let symtab_off = (out.len() as u64).next_multiple_of(ELF64_TABLE_ALIGN);
     out.resize(symtab_off as usize + usize::from(SYM_BYTES), 0);
-    let ordered = symbols
-        .iter()
-        .filter(|s| !s.global)
-        .chain(symbols.iter().filter(|s| s.global));
+    let ordered = || symbols_for(false).chain(symbols_for(true));
     let mut first_global = 1;
     let mut strtab_size = 1u64;
-    for s in ordered.clone() {
+    for s in ordered() {
         first_global += usize::from(!s.global);
         let name = strtab_size as u32;
         strtab_size += s.name.len() as u64 + 1;
@@ -354,7 +364,7 @@ pub(super) fn write_executable_with(
     }
     let strtab_off = out.len() as u64;
     out.push(0);
-    for s in ordered {
+    for s in ordered() {
         out.extend_from_slice(s.name.as_bytes());
         out.push(0);
     }
