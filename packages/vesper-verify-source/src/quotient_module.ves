@@ -157,7 +157,20 @@ fn relation(
 }
 struct Interface {
     name: u32,
-    methods: ChunkSeq[u32]
+    methods: ChunkSeq[Method]
+}
+copy struct Method {
+    name: u32,
+    arity: u64,
+    quotient_result: bool
+}
+fn find_method(in api: Interface, name: u32) -> Option[Method] {
+    for entry in api.methods {
+        if entry.name == name {
+            return Option::Some(entry);
+        }
+    }
+    Option::None
 }
 fn method(
     inout api: Interface,
@@ -178,10 +191,9 @@ fn method(
         Option::Some(v) => v,
         Option::None => return bad,
     };
-    if contains(in api.methods, method_name) {
+    if let Option::Some(_) = find_method(in api, method_name) {
         return bad;
     }
-    api.methods.push(method_name);
     if !take_word(inout p, in src, in "(")
         || !take_word(inout p, in src, in "in")
         || !take_word(inout p, in src, in "self")
@@ -302,6 +314,13 @@ fn method(
         budget,
         inout receipts
     );
+    if status == VERIFIED {
+        api.methods.push(Method {
+            name: method_name,
+            arity: names.len(),
+            quotient_result: quotient_result
+        });
+    }
     Report { status: status, start: origin, end: p.last_end }
 }
 fn read_quotient(
@@ -361,7 +380,7 @@ fn read_quotient(
     output.extend(in src[cursor..p.last_end]);
     unlocated(VERIFIED)
 }
-// Only a checked observation can move a value from the quotient into bool.
+// A chain can observe or transform a quotient through its checked methods.
 fn forward(inout p: Parser, in src: Slice[u8], in api: Interface) -> bool {
     if symbol(inout p, false) == Option::None || !take_word(inout p, in src, in "(") {
         return false;
@@ -390,39 +409,64 @@ fn forward(inout p: Parser, in src: Slice[u8], in api: Interface) -> bool {
         }
         args.push(name);
     }
-    if !take_word(inout p, in src, in ")")
-        || !take_word(inout p, in src, in "->")
-        || !take_word(inout p, in src, in "bool")
-        || !take_word(inout p, in src, in "{")
-        || symbol(inout p, false) != Option::Some(receiver)
-        || !take_word(inout p, in src, in ".")
-    {
+    if !take_word(inout p, in src, in ")") || !take_word(inout p, in src, in "->") {
         return false;
     }
+    let quotient_result = !take_word(inout p, in src, in "bool");
+    if quotient_result && symbol(inout p, true) != Option::Some(api.name) {
+        return false;
+    }
+    if !open_body(inout p, in src) || symbol(inout p, false) != Option::Some(receiver) {
+        return false;
+    }
+    let mut still_quotient = true;
+    while take_word(inout p, in src, in ".") {
+        if !still_quotient {
+            return false;
+        }
+        match forward_call(inout p, in src, in api, in args) {
+            Option::Some(entry) => still_quotient = entry.quotient_result,
+            Option::None => return false,
+        }
+    }
+    still_quotient == quotient_result && take_word(inout p, in src, in "}")
+}
+fn forward_call(
+    inout p: Parser,
+    in src: Slice[u8],
+    in api: Interface,
+    in args: ChunkSeq[u32]
+) -> Option[Method] {
     let name = match symbol(inout p, false) {
         Option::Some(v) => v,
-        Option::None => return false,
+        Option::None => return Option::None,
     };
-    if !contains(in api.methods, name) || !take_word(inout p, in src, in "(") {
-        return false;
+    let entry = match find_method(in api, name) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if !take_word(inout p, in src, in "(") {
+        return Option::None;
     }
-    if !spells(in p, in src, in ")") {
-        loop {
-            if !(take_word(inout p, in src, in "true") || take_word(inout p, in src, in "false")) {
-                let arg = match symbol(inout p, false) {
-                    Option::Some(v) => v,
-                    Option::None => return false,
-                };
-                if !contains(in args, arg) {
-                    return false;
-                }
-            }
-            if !take_word(inout p, in src, in ",") {
-                break;
+    for i in 0..entry.arity {
+        if i != 0 && !take_word(inout p, in src, in ",") {
+            return Option::None;
+        }
+        if !(take_word(inout p, in src, in "true") || take_word(inout p, in src, in "false")) {
+            let arg = match symbol(inout p, false) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            if !contains(in args, arg) {
+                return Option::None;
             }
         }
     }
-    take_word(inout p, in src, in ")") && take_word(inout p, in src, in "}")
+    let trailing_comma = entry.arity != 0 && take_word(inout p, in src, in ",");
+    if !take_word(inout p, in src, in ")") {
+        return Option::None;
+    }
+    Option::Some(entry)
 }
 pub fn check(
     inout p: Parser,
@@ -435,7 +479,7 @@ pub fn check(
     let bad = unlocated(INVALID);
     let mut layout = Layout { name: 0, fields: ChunkSeq::new[u32](), scalar: true };
     let mut rel: Option[Relation] = Option::None;
-    let mut api = Interface { name: 0, methods: ChunkSeq::new[u32]() };
+    let mut api = Interface { name: 0, methods: ChunkSeq::new[Method]() };
     let mut checked = false;
     let mut defined = false;
     let mut erased = ChunkSeq::new[u8]();

@@ -323,6 +323,7 @@ fn typed_from(
     let mut reader = Reader { pos: 0 };
     let ctx = read_ctx(inout reader, in bytes);
     let mut ck = ck_new(sink ctx);
+    ck.verification_scalar_handler_return = verification;
     check_exprs(inout reader, in bytes, inout ck);
     let text = copy_seq(in ck.r#out);
     let rows = read_rows(in ck.ctx, in text);
@@ -764,11 +765,15 @@ fn identity(n: u64) -> ChunkSeq[u32] {
 // after `PRODUCED` its diagnostics (`ir_check_words`' format). Without
 // `with_program` a decline of the IR check is the answer's first word.
 fn lower_and_check(in source: Str, with_program: bool) -> ChunkSeq[u64] {
-    check_lowered(in lower_input(in source), with_program)
+    check_lowered(in lower_input(in source), with_program, false)
 }
 
 // `lower_and_check` of a lowering input already built.
-fn check_lowered(in lowering: LowerInput, with_program: bool) -> ChunkSeq[u64] {
+fn check_lowered(
+    in lowering: LowerInput,
+    with_program: bool,
+    check_local_returns: bool
+) -> ChunkSeq[u64] {
     let first = word_at(in lowering.words, 0);
     if first != PRODUCED {
         return status(first);
@@ -799,7 +804,7 @@ fn check_lowered(in lowering: LowerInput, with_program: bool) -> ChunkSeq[u64] {
     } else if lowering.element_views {
         check_status = DECLINED_ELEMENT_VIEW;
     }
-    let body = ir_body(inout l, world_fns);
+    let body = ir_body(inout l, world_fns, check_local_returns);
     if check_status == PRODUCED && body.open_calls != 0 {
         check_status = DECLINED_OPEN_ROW_CALL;
     }
@@ -831,6 +836,12 @@ fn check_lowered(in lowering: LowerInput, with_program: bool) -> ChunkSeq[u64] {
 // `DECLINED_OPEN_ROW_CALL` or `DECLINED_ELEMENT_VIEW`).
 pub fn ir_check_from_source(in source: Str) -> ChunkSeq[u64] {
     lower_and_check(in source, false)
+}
+
+// Ghost computations must discharge their linear frame on explicit returns
+// as well as on the final expression.
+pub fn ir_check_ghost_from_source(in source: Str) -> ChunkSeq[u64] {
+    check_lowered(in lower_input(in source), false, true)
 }
 
 // `ir_check_from_source` with the lowered program ahead of the IR check's
@@ -1031,7 +1042,7 @@ pub fn post_checks_of(in source: Str, in a: Ast) -> CheckedFields {
     }
     const_diagnostics(inout t.ck.ctx, in t.w, inout post);
     if post.len() == 0 {
-        let checked = check_lowered(in lower_typed(inout t), false);
+        let checked = check_lowered(in lower_typed(inout t), false, false);
         let ir_first = word_at(in checked, 0);
         if ir_first != PRODUCED {
             return post_declined_code(ir_first);

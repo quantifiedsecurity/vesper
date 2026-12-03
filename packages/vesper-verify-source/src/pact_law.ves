@@ -1,13 +1,13 @@
 // Re-evaluate a trait law against each concrete implementation or model.
 // Its callable methods must be total on every Boolean input.
 use self::boolean_contract::{
-    Parser, Logic, Report, expression, IMPLICATION_PRECEDENCE, kind, take_word, unlocated
+    Parser, Logic, Report, advance, expression, IMPLICATION_PRECEDENCE, kind, take_word, unlocated
 };
 use self::pact_contract::{Method, SELF_SYMBOL, known, symbol};
 use self::{
     MAX_BOOLEAN_PARAMETERS, check_lowered_table_with_receipts, check_boolean_lemma_with_receipts
 };
-use @vesper/front::kinds::{k_lower, k_upper};
+use @vesper/front::kinds::{k_eof, k_lower, k_r_brace};
 use @vesper/front::util::{w32, shl};
 use @vesper/coma::contract::{VERIFIED, REFUTED, INVALID};
 use @vesper/coma::receipt_stream::Receipts;
@@ -40,12 +40,7 @@ fn context(inout p: Parser, in params: ChunkSeq[u32], in methods: ChunkSeq[Logic
     p.law_methods.truncate(0);
     p.law_methods.extend(in methods.as_slice());
 }
-pub fn read(
-    inout p: Parser,
-    in src: Slice[u8],
-    owner: u32,
-    in methods: ChunkSeq[Method]
-) -> Option[Law] {
+pub fn read(inout p: Parser, in src: Slice[u8], owner: u32) -> Option[Law] {
     let start = w32(in p.tokens.start, p.pos);
     if !take_word(inout p, in src, in "@") || !take_word(inout p, in src, in "logic") {
         return Option::None;
@@ -93,23 +88,16 @@ pub fn read(
         return Option::None;
     }
     let pos = p.pos;
-    let mut signatures = ChunkSeq::new[Logic]();
-    for m in methods {
-        if m.owner == owner {
-            signatures.push(Logic { symbol: m.name, arity: m.arity, table: 0 });
+    while kind(in p) != k_r_brace() {
+        if kind(in p) == k_eof() {
+            return Option::None;
         }
-    }
-    context(inout p, in params, in signatures);
-    match expression(inout p, in src, false, IMPLICATION_PRECEDENCE, 0) {
-        Option::Some(_) => {},
-        Option::None => return Option::None,
+        advance(inout p);
     }
     let after = p.pos;
     if !take_word(inout p, in src, in "}") {
         return Option::None;
     }
-    p.pact_receiver = false;
-    p.law_methods.truncate(0);
     Option::Some(Law {
         owner: owner,
         name: name,
@@ -119,6 +107,15 @@ pub fn read(
         pos: pos,
         after: after
     })
+}
+pub fn signatures(in methods: ChunkSeq[Method], owner: u32) -> ChunkSeq[Logic] {
+    let mut available = ChunkSeq::new[Logic]();
+    for m in methods {
+        if m.owner == owner {
+            available.push(Logic { symbol: m.name, arity: m.arity, table: 0 });
+        }
+    }
+    available
 }
 pub fn interpret(
     in l: L,
@@ -171,6 +168,7 @@ pub fn check(
     in laws: ChunkSeq[Law],
     owner: u32,
     in methods: ChunkSeq[Logic],
+    prove: bool,
     budget: u64,
     inout receipts: Receipts
 ) -> Report {
@@ -180,12 +178,16 @@ pub fn check(
         if law.owner == owner {
             context(inout p, in law.params, in methods);
             p.pos = law.pos;
+            let invalid = Report { status: INVALID, start: law.start, end: law.end };
             let goal = match expression(inout p, in src, false, IMPLICATION_PRECEDENCE, 0) {
                 Option::Some(v) => v,
-                Option::None => return unlocated(INVALID),
+                Option::None => return invalid,
             };
             if p.pos != law.after {
-                return unlocated(INVALID);
+                return invalid;
+            }
+            if !prove {
+                continue;
             }
             let status = check_boolean_lemma_with_receipts(
                 law.params.len(),

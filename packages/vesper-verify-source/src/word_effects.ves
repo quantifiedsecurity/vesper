@@ -3,7 +3,8 @@
 use self::boolean_contract::{Parser, advance, erase_span, kind, take, take_word};
 use self::record_layout::{append, name};
 use @vesper/front::kinds::{
-    k_at, k_comma, k_int, k_l_bracket, k_le, k_lower, k_r_bracket, k_star, k_upper
+    k_arrow, k_at, k_colon_colon, k_comma, k_fn, k_int, k_l_brace, k_l_bracket, k_l_paren, k_le,
+    k_lower, k_r_brace, k_r_bracket, k_r_paren, k_star, k_upper
 };
 use @vesper/front::lex::{token_end, token_sym};
 use @vesper/front::parse::integer_word;
@@ -14,6 +15,22 @@ pub const REGION: Str = "Region";
 pub const EFFECT_ROW: Str = "eff";
 const FAIL_EFFECT: Str = "Fail";
 const OVERFLOW_TYPE: Str = "ArithOverflow";
+const SCALAR_TYPE: Str = "u64";
+
+pub copy struct ScalarOperation {
+    effect: u32,
+    operation: u32
+}
+
+pub copy struct ScalarForwarder {
+    effect: u32,
+    function: u32
+}
+
+copy enum ForwardTarget {
+    ForwardedOperation(u32),
+    ForwardedFunction(u32)
+}
 
 pub copy enum Bound {
     NoRegionBound,
@@ -177,33 +194,157 @@ pub fn linear_scalar_declaration(
     inout p: Parser,
     in src: Slice[u8],
     start: u64,
-    inout declarations: ChunkSeq[u8]
+    inout declarations: ChunkSeq[u8],
+    inout operations: ChunkSeq[ScalarOperation]
 ) -> bool {
     if !take_word(inout p, in src, in "effect") {
         return false;
     }
-    match name(inout p, k_upper()) {
-        Option::Some(_) => {},
+    let effect = match name(inout p, k_upper()) {
+        Option::Some(value) => value.sym,
         Option::None => return false,
-    }
+    };
     if !take_word(inout p, in src, in "{") || !take_word(inout p, in src, in "fn") {
         return false;
     }
-    match name(inout p, k_lower()) {
-        Option::Some(_) => {},
+    let operation = match name(inout p, k_lower()) {
+        Option::Some(value) => value.sym,
         Option::None => return false,
-    }
+    };
     if !take_word(inout p, in src, in "(")
         || !take_word(inout p, in src, in ")")
         || !take_word(inout p, in src, in "->")
-        || !take_word(inout p, in src, in "u64")
+        || !take_word(inout p, in src, in SCALAR_TYPE)
         || !take_word(inout p, in src, in ";")
         || !take_word(inout p, in src, in "}")
     {
         return false;
     }
+    for known in operations {
+        if effect == known.effect {
+            return false;
+        }
+    }
+    operations.push(ScalarOperation { effect: effect, operation: operation });
     append(inout declarations, in src, start, p.last_end);
     true
+}
+
+fn forward_target(inout p: Parser, effect: u32) -> Option[ForwardTarget] {
+    let qualified = kind(in p) == k_upper();
+    if qualified {
+        if token_sym(in p.tokens, p.pos) != effect {
+            return Option::None;
+        }
+        advance(inout p);
+        if !take(inout p, k_colon_colon()) {
+            return Option::None;
+        }
+    }
+    if kind(in p) != k_lower() {
+        return Option::None;
+    }
+    let callee = token_sym(in p.tokens, p.pos);
+    advance(inout p);
+    if !take(inout p, k_l_paren()) || !take(inout p, k_r_paren()) {
+        return Option::None;
+    }
+    Option::Some(
+        if qualified {
+            ForwardTarget::ForwardedOperation(callee)
+        } else {
+            ForwardTarget::ForwardedFunction(callee)
+        }
+    )
+}
+
+fn forwarding_function(
+    inout p: Parser,
+    in src: Slice[u8]
+) -> Option[(ScalarForwarder, ForwardTarget)] {
+    if !take(inout p, k_fn()) || kind(in p) != k_lower() {
+        return Option::None;
+    }
+    let function = token_sym(in p.tokens, p.pos);
+    advance(inout p);
+    if !take(inout p, k_l_paren())
+        || !take(inout p, k_r_paren())
+        || !take(inout p, k_arrow())
+        || !take_word(inout p, in src, in SCALAR_TYPE)
+        || !take_word(inout p, in src, in EFFECT_ROW)
+        || !take(inout p, k_l_bracket())
+        || kind(in p) != k_upper()
+    {
+        return Option::None;
+    }
+    let effect = token_sym(in p.tokens, p.pos);
+    advance(inout p);
+    if !take(inout p, k_r_bracket()) || !take(inout p, k_l_brace()) {
+        return Option::None;
+    }
+    let target = forward_target(inout p, effect)?;
+    if !take(inout p, k_r_brace()) {
+        return Option::None;
+    }
+    Option::Some((ScalarForwarder { effect: effect, function: function }, target))
+}
+
+fn admitted_forward_target(
+    effect: u32,
+    target: ForwardTarget,
+    in operations: ChunkSeq[ScalarOperation],
+    in forwarders: ChunkSeq[ScalarForwarder]
+) -> bool {
+    match target {
+        ForwardTarget::ForwardedOperation(operation) => {
+            for known in operations {
+                if known.effect == effect && known.operation == operation {
+                    return true;
+                }
+            }
+        },
+        ForwardTarget::ForwardedFunction(function) => {
+            for known in forwarders {
+                if known.effect == effect && known.function == function {
+                    return true;
+                }
+            }
+        },
+    }
+    false
+}
+
+// Preserve exact scalar effect forwarders for checked projection in dependency
+// order. Each forwarder calls the operation or an earlier admitted forwarder.
+pub fn retain_forwarder(
+    inout p: Parser,
+    in src: Slice[u8],
+    in operations: ChunkSeq[ScalarOperation],
+    inout forwarders: ChunkSeq[ScalarForwarder],
+    inout declarations: ChunkSeq[u8]
+) -> bool {
+    let pos = p.pos;
+    let end = p.last_end;
+    if let Option::Some((forwarder, target)) = forwarding_function(inout p, in src) {
+        let mut unique = true;
+        for known in p.declared {
+            if known == forwarder.function {
+                unique = false;
+                break;
+            }
+        }
+        if unique
+            && admitted_forward_target(forwarder.effect, target, in operations, in forwarders)
+        {
+            p.declared.push(forwarder.function);
+            forwarders.push(forwarder);
+            append(inout declarations, in src, w32(in p.tokens.start, pos), p.last_end);
+            return true;
+        }
+    }
+    p.pos = pos;
+    p.last_end = end;
+    false
 }
 
 pub fn projection(

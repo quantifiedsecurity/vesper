@@ -143,6 +143,7 @@ copy struct ScalarHandlerState {
 }
 
 copy struct ScalarHandler {
+    effect: u32,
     operation: u32,
     ty: u32,
     value: u64,
@@ -156,6 +157,7 @@ copy struct ActiveState {
 }
 
 copy struct ActiveResume {
+    effect: u32,
     operation: u32,
     ty: u32,
     value: u64,
@@ -1067,16 +1069,7 @@ pub fn expr(inout l: L, id: u64) -> u32 {
     let ex = l.ast.ex(id);
     let kind = ex.kind;
     if let Option::Some(_) = l.scalar_resume {
-        if kind == X_CLOSURE
-            || kind == X_HANDLE
-            || kind == X_RETURN
-            || kind == X_TRY
-            || kind == X_ASSIGN
-            || kind == X_LOOP
-            || kind == X_FOR
-            || kind == X_BREAK
-            || kind == X_CONTINUE
-        {
+        if kind == X_CLOSURE || kind == X_HANDLE || kind == X_TRY || kind == X_FOR {
             l.skip = true;
             return unit(inout l, ex.s0, ex.s1);
         }
@@ -2066,11 +2059,10 @@ fn call(inout l: L, ex: Ex) -> u32 {
     let local_alias = callee.kind == X_NAME && has_alias(in l, n32(callee.a));
     if let Option::Some(resume) = l.scalar_resume {
         if callee.kind == X_NAME
-            && n32(callee.a) == resume.operation
             && !local_alias
             && ex.n == 0
             && ex.m == 0
-            && !is_fn(in l, resume.operation)
+            && scalar_operation(in l, n32(callee.a), resume)
         {
             return lower_resumption(inout l, ex, resume);
         }
@@ -3533,6 +3525,70 @@ fn scalar_clause_term(in l: L, id: u64, first: u32, second: u32, depth: u64) -> 
     }
 }
 
+// Each hop must be a checked tail call with the handler's exact effect row.
+fn scalar_forward_target(in l: L, name: u32, resume: ActiveResume) -> Option[u32] {
+    let index = l.ast.fn_index(name);
+    if index == NONE64 {
+        return Option::None;
+    }
+    let function = l.ast.function(index);
+    if !function.has_body
+        || function.constant
+        || function.param_count != 0
+        || function.generic_count != 0
+        || function.cap_count != 0
+        || function.ext_count != 0
+        || function.result != resume.ty
+    {
+        return Option::None;
+    }
+    let effects = l.ctx.types.node(function.effects);
+    if effects.kind != TyKind::Row {
+        return Option::None;
+    }
+    let row = l.ctx.types.row(effects.r2);
+    if row.n != 1 || row.tail != 0 {
+        return Option::None;
+    }
+    let effect = l.ctx.types.effect_at(w(row.a));
+    if effect.label != 0 || effect.n != 0 || effect.name != resume.effect {
+        return Option::None;
+    }
+    let body = l.ast.ex(function.body);
+    if body.kind != X_BLOCK || body.n != 0 || body.b == NONE64 {
+        return Option::None;
+    }
+    let call = l.ast.ex(body.b);
+    if call.kind != X_CALL || call.n != 0 || call.m != 0 {
+        return Option::None;
+    }
+    let callee = l.ast.ex(call.a);
+    if callee.kind == X_NAME {
+        Option::Some(n32(callee.a))
+    } else {
+        Option::None
+    }
+}
+
+fn scalar_operation(in l: L, name: u32, resume: ActiveResume) -> bool {
+    if is_fn(in l, resume.operation) {
+        return false;
+    }
+    // An acyclic chain can visit every source function at most once. A
+    // cycle cannot reach the operation before this bound is exhausted.
+    let mut target = name;
+    for _hop in 0..l.ast.fns.len() {
+        if target == resume.operation {
+            return true;
+        }
+        target = match scalar_forward_target(in l, target, resume) {
+            Option::Some(next) => next,
+            Option::None => return false,
+        };
+    }
+    target == resume.operation
+}
+
 // The sole operation must tail-call its linear continuation. Its optional
 // state is an isolated scalar slot in the verification control-flow graph.
 fn scalar_resume(in l: L, ex: Ex) -> Option[ScalarHandler] {
@@ -3588,6 +3644,7 @@ fn scalar_resume(in l: L, ex: Ex) -> Option[ScalarHandler] {
             return Option::None;
         }
         return Option::Some(ScalarHandler {
+            effect: effect.name,
             operation: operation,
             ty: op.result,
             value: value,
@@ -3636,6 +3693,7 @@ fn scalar_resume(in l: L, ex: Ex) -> Option[ScalarHandler] {
         return Option::None;
     }
     Option::Some(ScalarHandler {
+        effect: effect.name,
         operation: operation,
         ty: op.result,
         value: value,
@@ -3707,6 +3765,7 @@ fn lower_scalar_handler(inout l: L, at: Ex, plan: ScalarHandler) -> u32 {
         Option::None => Option::None,
     };
     l.scalar_resume = Option::Some(ActiveResume {
+        effect: plan.effect,
         operation: plan.operation,
         ty: plan.ty,
         value: plan.value,

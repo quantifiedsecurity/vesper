@@ -61,6 +61,10 @@ pub copy enum SliceJoins {
     SeparateSlicePaths,
     UsedSliceJoin
 }
+copy struct HandlerStateLink {
+    root: u64,
+    word: u64
+}
 struct LoopFrame {
     parent: Option[u64],
     spec: u64,
@@ -68,9 +72,11 @@ struct LoopFrame {
     exit_block: u64,
     initial_rank: ChunkSeq[u64],
     head_words: ChunkSeq[u64],
+    handler_links: ChunkSeq[HandlerStateLink],
     rank_negative: u64
 }
 struct State {
+    function: FnRow,
     regions: ChunkSeq[Scope],
     revoked: ChunkSeq[Revoked],
     checkpoints: ChunkSeq[CheckpointState],
@@ -202,12 +208,18 @@ pub fn return_paths(
     sink loops: ChunkSeq[self::word_loop::Spec],
     inout safety: ChunkSeq[Goal]
 ) -> Option[ChunkSeq[ReturnPath]] {
-    if l.program.fn_count() != 1 {
-        return Option::None;
+    let mut entry: Option[FnRow] = Option::None;
+    for at in 0..l.program.fn_count() {
+        let function = l.program.function(at);
+        if l.ctx.names.spells(function.name, in name.as_bytes()) {
+            if let Option::Some(_) = entry {
+                return Option::None;
+            }
+            entry = Option::Some(function);
+        }
     }
-    let f = l.program.function(0);
-    if !l.ctx.names.spells(f.name, in name.as_bytes())
-        || f.bc == 0
+    let f = entry?;
+    if f.bc == 0
         || f.bc > MAX_BLOCK_VISITS
         || !l.program.trailer_plain(f)
         || f.hn < wrapping_add(1, wrapping_mul(arity, PARAMETER_WORDS))
@@ -253,6 +265,7 @@ pub fn return_paths(
     let mut reached_loops = ChunkSeq::new[bool]();
     reached_loops.resize(loops.len(), false);
     let mut state = State {
+        function: f,
         regions: ChunkSeq::new[Scope](),
         revoked: ChunkSeq::new[Revoked](),
         checkpoints: ChunkSeq::new[CheckpointState](),
@@ -327,8 +340,7 @@ fn loop_spec(in state: State, header: u64) -> Option[u64] {
     Option::None
 }
 
-fn loop_exit(in l: L, false_arm: u64) -> Option[u64] {
-    let f = l.program.function(0);
+fn loop_exit(in l: L, f: FnRow, false_arm: u64) -> Option[u64] {
     if false_arm >= f.bc {
         return Option::None;
     }
@@ -360,18 +372,17 @@ fn loop_exit(in l: L, false_arm: u64) -> Option[u64] {
     Option::Some(successor)
 }
 
-// Follow the checked body CFG up to the header, exit or return. Loop
-// abstraction can preserve a scalar root when neither this body nor any
-// nested body can write it.
-fn loop_writes(in l: L, header: u64, body: u64, exit_block: u64) -> Option[ChunkSeq[u64]] {
-    let f = l.program.function(0);
+// Account for writes from the guard and the body, stopping at loop exits.
+// An effect operation in the guard can write its handler slot before the
+// first body instruction runs or the false arm leaves the loop.
+fn loop_writes(in l: L, f: FnRow, header: u64, exit_block: u64) -> Option[ChunkSeq[u64]] {
     let mut pending = ChunkSeq::new[u64]();
-    pending.push(body);
+    pending.push(header);
     let mut seen = ChunkSeq::new[bool]();
     seen.resize(f.bc, false);
     let mut writes = ChunkSeq::new[u64]();
     while let Option::Some(id) = pending.pop() {
-        if id == header || id == exit_block || seen.try_get(id) == Option::Some(true) {
+        if id == exit_block || seen.try_get(id) == Option::Some(true) {
             continue;
         }
         if !seen.try_set(id, true) {
@@ -403,6 +414,53 @@ fn loop_writes(in l: L, header: u64, body: u64, exit_block: u64) -> Option[Chunk
         }
     }
     Option::Some(writes)
+}
+
+fn head_word(in words: ChunkSeq[u64], index: u64, width: u64) -> Option[ChunkSeq[u64]] {
+    let start = wrapping_mul(index, width);
+    let mut bits = ChunkSeq::new[u64]();
+    for bit in 0..width {
+        bits.push(words.try_get(wrapping_add(start, bit))?);
+    }
+    Option::Some(bits)
+}
+
+// Handler state is private in source. At the loop entry a generated slot may
+// agree with a visible word. Generalize the two together only when we can add
+// an ordinary inductive preservation obligation for that equality.
+fn handler_links(
+    in l: L,
+    in state: State,
+    in writes: ChunkSeq[u64],
+    in current: ChunkSeq[u64]
+) -> Option[ChunkSeq[HandlerStateLink]] {
+    let mut links = ChunkSeq::new[HandlerStateLink]();
+    for root in writes {
+        if contains_root(in state.loop_roots, state.loop_roots.len(), root) {
+            continue;
+        }
+        if let Option::Some(handler) = ssa(in state.roots, in state.slots, root) {
+            if !verification_handler_state(in l.ctx.names, wrapping_u32(root)) {
+                return Option::None;
+            }
+            let mut linked = false;
+            for i in 0.. state.loop_roots.len() {
+                if !contains_root(in writes, writes.len(), state.loop_roots.try_get(i)?) {
+                    continue;
+                }
+                let visible = head_word(in current, i, state.width)?;
+                if self::word_memory::same_word(in handler, in visible) {
+                    links.push(HandlerStateLink { root: root, word: i });
+                    linked = true;
+                    break;
+                }
+            }
+            if !linked {
+                return Option::None;
+            }
+        }
+    }
+    Option::Some(links)
 }
 
 fn loop_step(
@@ -466,6 +524,22 @@ fn loop_step(
                     if frame.header == block_id {
                         if frame.spec != spec_index {
                             return Option::None;
+                        }
+                        for link in frame.handler_links {
+                            let actual = ssa(in state.roots, in state.slots, link.root)?;
+                            let expected = head_word(in current, link.word, state.width)?;
+                            let preserved = predicate(inout g, in actual, in expected, false)?;
+                            if !obligation(
+                                inout g,
+                                inout safety,
+                                enabled,
+                                preserved,
+                                source_header,
+                                spec.rank_end,
+                                INVARIANT_REFUTED
+                            ) {
+                                return Option::None;
+                            }
                         }
                         let descends = match self::word_loop::same_endpoint_descent(
                             inout g,
@@ -534,18 +608,10 @@ fn loop_step(
                     return Option::None;
                 }
             }
-            let (body, false_arm) = branch_targets(in l, block)?;
-            let exit_block = loop_exit(in l, false_arm)?;
-            let writes = loop_writes(in l, block_id, body, exit_block)?;
-            // A loop-local handler creates fresh state on each iteration. A source
-            // invariant cannot describe writes to hidden state already live here.
-            for root in writes {
-                if contains_root(in state.roots, state.roots.len(), root)
-                    && !contains_root(in state.loop_roots, state.loop_roots.len(), root)
-                {
-                    return Option::None;
-                }
-            }
+            let (_, false_arm) = branch_targets(in l, block)?;
+            let exit_block = loop_exit(in l, state.function, false_arm)?;
+            let writes = loop_writes(in l, state.function, block_id, exit_block)?;
+            let links = handler_links(in l, in state, in writes, in current)?;
             if !state.reached_loops.try_set(spec_index, true) {
                 return Option::None;
             }
@@ -572,6 +638,12 @@ fn loop_step(
                     let window = current.as_slice();
                     fresh.extend(in window[offset..wrapping_add(offset, state.width)]);
                 }
+            }
+            for link in links {
+                let bits = head_word(in fresh, link.word, state.width)?;
+                state.roots.push(link.root);
+                state.writable.push(true);
+                state.slots.push(sink bits);
             }
             for c in spec.invariants {
                 let wire = match self::word_loop::invariant(
@@ -608,6 +680,7 @@ fn loop_step(
                 header: block_id,
                 exit_block: exit_block,
                 head_words: fresh,
+                handler_links: links,
                 rank_negative: rank.negative,
                 initial_rank: rank.bits
             });
@@ -643,11 +716,7 @@ fn region_call(
     inst: InstRow,
     enabled: u64
 ) -> Option[bool] {
-    if state.width != REGION_WORD_WIDTH
-        || state.result_width != state.width
-        || state.signed
-        || state.loops.len() != 0
-    {
+    if state.width != REGION_WORD_WIDTH || state.result_width != state.width || state.signed {
         return Option::None;
     }
     let action = match self::word_region::action(in l, inst) {
@@ -1100,7 +1169,7 @@ fn path(
             return Option::None;
         }
     }
-    let f = l.program.function(0);
+    let f = state.function;
     if id >= f.bc || state.visits >= MAX_BLOCK_VISITS {
         return Option::None;
     }
@@ -1113,8 +1182,11 @@ fn path(
     for i in block.i0..wrapping_add(block.i0, block.ic) {
         let inst = l.program.inst(i);
         if inst.op == Op::Call {
-            if region_call(in l, inout state, inout g, inout safety, inst, enabled)
-                != Option::Some(true)
+            // The loop proof visits an arbitrary iteration. A charge in that
+            // iteration would omit charges on previous backedges.
+            if loop_scope != Option::None
+                || region_call(in l, inout state, inout g, inout safety, inst, enabled)
+                    != Option::Some(true)
             {
                 return Option::None;
             }
@@ -1139,6 +1211,7 @@ fn path(
         if inst.op == Op::Loop {
             at_header = true;
             if block.term != Term::Branch
+                || state.regions.len() != 0
                 || i != block.i0
                 || inst.n != 0
                 || inst.fallible != 0

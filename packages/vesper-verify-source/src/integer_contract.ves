@@ -755,18 +755,6 @@ fn rounded_bound(sink bound: Int, in positive_scale: Int) -> Option[Int] {
     }
 }
 
-fn comparison(
-    inout p: Parser,
-    in src: Slice[u8],
-    inout guards: ChunkSeq[Edge],
-    inout rows: ChunkSeq[Edge],
-    inout products: ChunkSeq[Product]
-) -> bool {
-    let mut linear = ChunkSeq::new[Row]();
-    comparison_rows(inout p, in src, inout guards, inout rows, inout products, inout linear)
-        && linear.len() == 0
-}
-
 pub fn comparison_rows(
     inout p: Parser,
     in src: Slice[u8],
@@ -1314,31 +1302,9 @@ fn scoped_assertions(
 
 struct Measure {
     present: bool,
-    term: Endpoint,
+    term: Affine,
     start: u64,
     end: u64
-}
-
-// The difference fragment represents an actual argument as a parameter plus
-// an integer constant. A constant argument uses the zero column.
-fn affine_argument(inout p: Parser, in src: Slice[u8]) -> Option[Endpoint] {
-    let expr = argument_form(inout p, in src)?;
-    let mut column = p.integer_origin;
-    for i in 0..expr.coeff.len() {
-        let factor = match expr.coeff.try_get(i) {
-            Option::Some(v) => copy_int(in v),
-            Option::None => return Option::None,
-        };
-        if compare(in factor, in from_i64(1)) == 0
-            && column == p.integer_origin
-            && i < p.params.len()
-        {
-            column = i;
-        } else if compare(in factor, in zero()) != 0 {
-            return Option::None;
-        }
-    }
-    Option::Some(Endpoint { column: column, offset: expr.value })
 }
 
 fn argument_form(inout p: Parser, in src: Slice[u8]) -> Option[Affine] {
@@ -1354,17 +1320,22 @@ fn argument_form(inout p: Parser, in src: Slice[u8]) -> Option[Affine] {
     Option::Some(expr)
 }
 
-fn call_arguments(inout p: Parser, in src: Slice[u8], arity: u64) -> Option[ChunkSeq[Endpoint]] {
+fn call_arguments(inout p: Parser, in src: Slice[u8], arity: u64) -> Option[ChunkSeq[Affine]] {
     if !take(inout p, k_l_paren()) {
         return Option::None;
     }
-    let mut arguments = ChunkSeq::new[Endpoint]();
+    let mut arguments = ChunkSeq::new[Affine]();
     for i in 0..arity {
         if i != 0 && !take(inout p, k_comma()) {
             return Option::None;
         }
-        match affine_argument(inout p, in src) {
-            Option::Some(v) => arguments.push(sink v),
+        match argument_form(inout p, in src) {
+            Option::Some(v) => {
+                if v.coeff.len() > p.integer_origin {
+                    return Option::None;
+                }
+                arguments.push(sink v);
+            },
             Option::None => return Option::None,
         }
     }
@@ -1374,49 +1345,24 @@ fn call_arguments(inout p: Parser, in src: Slice[u8], arity: u64) -> Option[Chun
     Option::Some(arguments)
 }
 
-fn substitute_endpoint(
-    in args: ChunkSeq[Endpoint],
-    formal_origin: u64,
-    actual_origin: u64,
-    column: u64,
-    in offset: Int
-) -> Option[Endpoint] {
-    if column == formal_origin {
-        return Option::Some(Endpoint { column: actual_origin, offset: copy_int(in offset) });
+fn substitute_affine(
+    in args: ChunkSeq[Affine],
+    origin: u64,
+    in coefficients: ChunkSeq[Int],
+    sink constant: Int
+) -> Option[Affine] {
+    let mut result = Affine { coeff: ChunkSeq::new[Int](), value: constant };
+    for i in 0..coefficients.len() {
+        match coefficients.try_get(i) {
+            Option::Some(factor) => {
+                if !substitute_argument(inout result, in args, origin, i, in factor) {
+                    return Option::None;
+                }
+            },
+            Option::None => return Option::None,
+        }
     }
-    match args.try_get(column) {
-        Option::Some(arg) =>
-            Option::Some(Endpoint {
-                column: arg.column,
-                offset: add_int(in arg.offset, in offset)
-            }),
-        Option::None => Option::None,
-    }
-}
-
-// Rebase lhs - rhs <= bound by moving the bound onto the left endpoint.
-fn substitute_edge(
-    in args: ChunkSeq[Endpoint],
-    formal_origin: u64,
-    actual_origin: u64,
-    in row: Edge
-) -> Option[Edge] {
-    let neg_bound = subtract(in zero(), in row.bound);
-    let lhs = match substitute_endpoint(
-        in args,
-        formal_origin,
-        actual_origin,
-        row.lhs,
-        in neg_bound
-    ) {
-        Option::Some(v) => v,
-        Option::None => return Option::None,
-    };
-    let rhs = match substitute_endpoint(in args, formal_origin, actual_origin, row.rhs, in zero()) {
-        Option::Some(v) => v,
-        Option::None => return Option::None,
-    };
-    Option::Some(at_most(in lhs, in rhs))
+    Option::Some(result)
 }
 
 fn integer_predicate(in p: Parser) -> Option[u64] {
@@ -1489,8 +1435,8 @@ fn expand_predicate(
             coeff: ChunkSeq::new[Int](),
             value: subtract(in zero(), in edge.bound)
         };
-        if !substitute_argument(inout expr, in arguments, edge.lhs, in from_i64(1))
-            || !substitute_argument(inout expr, in arguments, edge.rhs, in from_i64(-1))
+        if !substitute_argument(inout expr, in arguments, arity, edge.lhs, in from_i64(1))
+            || !substitute_argument(inout expr, in arguments, arity, edge.rhs, in from_i64(-1))
             || !emit_substitution(in expr, p.integer_origin, inout rows, inout linear)
         {
             return false;
@@ -1504,7 +1450,7 @@ fn expand_predicate(
         for column in 0..row.coefficients.len() {
             match row.coefficients.try_get(column) {
                 Option::Some(factor) =>
-                    if !substitute_argument(inout expr, in arguments, column, in factor)
+                    if !substitute_argument(inout expr, in arguments, arity, column, in factor)
                 {
                     return false;
                 },
@@ -1521,10 +1467,11 @@ fn expand_predicate(
 fn substitute_argument(
     inout expr: Affine,
     in args: ChunkSeq[Affine],
+    origin: u64,
     column: u64,
     in factor: Int
 ) -> bool {
-    if column == args.len() || compare(in factor, in zero()) == 0 {
+    if column == origin || compare(in factor, in zero()) == 0 {
         return true;
     }
     match args.try_get(column) {
@@ -1551,26 +1498,89 @@ fn measure_status(status: u64) -> u64 {
     }
 }
 
+fn affine_obligation(
+    in p: Parser,
+    in products: ChunkSeq[Product],
+    inout required: ChunkSeq[Edge],
+    in linear: ChunkSeq[Row],
+    in expression: Affine,
+    reverse: bool,
+    strict: bool,
+    in vc: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
+) -> u64 {
+    let mut claims = self::linear_integer::empty();
+    let scaled = difference_scale(in expression.coeff, p.integer_origin);
+    if !emit_row(
+        in expression,
+        in scaled,
+        reverse,
+        strict,
+        inout claims.differences,
+        inout claims.affine
+    ) {
+        return INVALID;
+    }
+    let claim = match claims.differences.pop() {
+        Option::Some(edge) => {
+            if linear.len() == 0 {
+                return obligation(in p, in products, inout required, in edge, budget);
+            }
+            Constraint::IntegerDifference(edge)
+        },
+        Option::None => match claims.affine.pop() {
+            Option::Some(row) => Constraint::IntegerLinear(row),
+            Option::None => return INVALID,
+        },
+    };
+    if products.len() != 0 || p.observed_reads.len() != 0 {
+        return INVALID;
+    }
+    contradiction(
+        p.integer_origin,
+        in required,
+        in linear,
+        in Option::Some(claim),
+        in vc,
+        budget,
+        inout receipts
+    )
+}
+
 fn guarded_call(
     inout p: Parser,
     in src: Slice[u8],
     symbol: u32,
     in measure: Measure,
     in required: ChunkSeq[Edge],
-    budget: u64
+    in linear_required: ChunkSeq[Row],
+    budget: u64,
+    inout receipts: Receipts
 ) -> Report {
     let invalid = unlocated(INVALID);
     let mut local = ChunkSeq::new[Edge]();
     for e in required {
         local.push(copy_edge(in e));
     }
+    let mut linear = ChunkSeq::new[Row]();
+    for row in linear_required {
+        linear.push(copy_row(in row));
+    }
     let mut guards = ChunkSeq::new[Edge]();
     let mut products = ChunkSeq::new[Product]();
     loop {
-        if !comparison(inout p, in src, inout guards, inout local, inout products)
+        if !comparison_rows(
+            inout p,
+            in src,
+            inout guards,
+            inout local,
+            inout products,
+            inout linear
+        )
             || guards.len() != 0
             || products.len() != 0
-            || local.len() > MAX_CONSTRAINTS
+            || wrapping_add(local.len(), linear.len()) > MAX_CONSTRAINTS
         {
             return invalid;
         }
@@ -1598,34 +1608,98 @@ fn guarded_call(
         return invalid;
     }
     let delimiter = take_word(inout p, in src, in ";");
+    let call = src[start..end];
     let origin = p.integer_origin;
-    let next = match substitute_endpoint(
+    let mut next = match substitute_affine(
         in arguments,
         origin,
-        origin,
-        measure.term.column,
-        in measure.term.offset
+        in measure.term.coeff,
+        copy_int(in measure.term.value)
     ) {
         Option::Some(v) => v,
         Option::None => return invalid,
     };
-    let zero_endpoint = Endpoint { column: origin, offset: zero() };
-    let nonnegative = at_most(in zero_endpoint, in next);
-    let descent = less(in next, in measure.term);
-    let lower = obligation(in p, in products, inout local, in nonnegative, budget);
+    let lower = affine_obligation(
+        in p,
+        in products,
+        inout local,
+        in linear,
+        in next,
+        true,
+        false,
+        in call,
+        budget,
+        inout receipts
+    );
     if lower != VERIFIED {
         return Report { status: measure_status(lower), start: start, end: end };
     }
-    let decreasing = obligation(in p, in products, inout local, in descent, budget);
+    if !accumulate_affine(inout next, in measure.term, in from_i64(-1)) {
+        return invalid;
+    }
+    let decreasing = affine_obligation(
+        in p,
+        in products,
+        inout local,
+        in linear,
+        in next,
+        false,
+        true,
+        in call,
+        budget,
+        inout receipts
+    );
     if decreasing != VERIFIED {
         return Report { status: measure_status(decreasing), start: start, end: end };
     }
     for e in required {
-        let req = match substitute_edge(in arguments, origin, origin, in e) {
+        let mut req = Affine {
+            coeff: ChunkSeq::new[Int](),
+            value: subtract(in zero(), in e.bound)
+        };
+        if !substitute_argument(inout req, in arguments, origin, e.lhs, in from_i64(1))
+            || !substitute_argument(inout req, in arguments, origin, e.rhs, in from_i64(-1))
+        {
+            return invalid;
+        }
+        let status = affine_obligation(
+            in p,
+            in products,
+            inout local,
+            in linear,
+            in req,
+            false,
+            false,
+            in call,
+            budget,
+            inout receipts
+        );
+        if status != VERIFIED {
+            return Report { status: status, start: start, end: end };
+        }
+    }
+    for row in linear_required {
+        let req = match substitute_affine(
+            in arguments,
+            origin,
+            in row.coefficients,
+            subtract(in zero(), in row.bound)
+        ) {
             Option::Some(v) => v,
             Option::None => return invalid,
         };
-        let status = obligation(in p, in products, inout local, in req, budget);
+        let status = affine_obligation(
+            in p,
+            in products,
+            inout local,
+            in linear,
+            in req,
+            false,
+            false,
+            in call,
+            budget,
+            inout receipts
+        );
         if status != VERIFIED {
             return Report { status: status, start: start, end: end };
         }
@@ -1735,7 +1809,7 @@ fn check_body(
     let mut premise_reads = false;
     let mut decreases = Measure {
         present: false,
-        term: Endpoint { column: p.integer_origin, offset: zero() },
+        term: Affine { coeff: ChunkSeq::new[Int](), value: zero() },
         start: 0,
         end: 0
     };
@@ -1747,10 +1821,13 @@ fn check_body(
                 if goals.len() == 0 {
                     return (name, invalid);
                 }
-                let measure = match endpoint(inout p, in src) {
+                let measure = match argument_form(inout p, in src) {
                     Option::Some(v) => v,
                     Option::None => return (name, invalid),
                 };
+                if measure.coeff.len() > p.integer_origin {
+                    return (name, invalid);
+                }
                 decreases = Measure { present: true, term: measure, start: start, end: p.last_end };
             }
             break;
@@ -2021,11 +2098,7 @@ fn check_body(
     }
     let symbol = p.declared.try_get(wrapping_sub(p.declared.len(), 1)).unwrap_or(0);
     if spells(in p, in src, in IF) {
-        if !decreases.present
-            || products.len() != 0
-            || linear_required.len() != 0
-            || p.integer_option_count != 0
-        {
+        if !decreases.present || products.len() != 0 || p.integer_option_count != 0 {
             return (name, invalid);
         }
         for i in 0..p.params.len() {
@@ -2048,7 +2121,16 @@ fn check_body(
         if calls >= MAX_RECURSIVE_CALLS {
             return (name, invalid);
         }
-        let result = guarded_call(inout p, in src, symbol, in decreases, in required, budget);
+        let result = guarded_call(
+            inout p,
+            in src,
+            symbol,
+            in decreases,
+            in required,
+            in linear_required,
+            budget,
+            inout receipts
+        );
         if result.status != VERIFIED {
             return (name, result);
         }
@@ -2162,22 +2244,18 @@ fn check_body(
         }
     }
     if decreases.present {
-        let origin = Endpoint { column: p.integer_origin, offset: zero() };
-        let nonnegative = at_most(in origin, in decreases.term);
-        let status = if linear_required.len() == 0 {
-            obligation(in p, in products, inout required, in nonnegative, budget)
-        } else {
-            let claim = Option::Some(Constraint::IntegerDifference(nonnegative));
-            contradiction(
-                p.integer_origin,
-                in required,
-                in linear_required,
-                in claim,
-                in src[decreases.start..decreases.end],
-                budget,
-                inout receipts
-            )
-        };
+        let status = affine_obligation(
+            in p,
+            in products,
+            inout required,
+            in linear_required,
+            in decreases.term,
+            true,
+            false,
+            in src[decreases.start..decreases.end],
+            budget,
+            inout receipts
+        );
         if status != VERIFIED {
             return (
                 name,

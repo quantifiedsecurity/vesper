@@ -9,7 +9,7 @@ use self::MAX_BOOLEAN_PARAMETERS;
 use @vesper/front::Tokens;
 use @vesper/front::lex::{token_sym, trivia_kind};
 use @vesper/front::util::w32;
-use @vesper/front::kinds::{k_eof, k_upper, k_lower, k_l_brace, k_r_brace, k_int};
+use @vesper/front::kinds::{k_eof, k_upper, k_lower, k_l_brace, k_r_brace, k_int, k_eq_eq, k_gt};
 use @vesper/check-data::util::push_decimal;
 use @vesper/coma::contract::{VERIFIED, INVALID};
 use @vesper/coma::receipt_stream::Receipts;
@@ -211,6 +211,17 @@ fn logical(inout p: Parser, in src: Slice[u8]) -> bool {
         || take_word(inout p, in src, in "true")
         || take_word(inout p, in src, in "false")
 }
+fn implication(inout p: Parser) -> bool {
+    // The lexer represents specification implication as adjacent == and > tokens.
+    if kind(in p) != k_eq_eq()
+        || p.tokens.kind.try_get(wrapping_add(p.pos, 1)) != Option::Some(k_gt())
+    {
+        return false;
+    }
+    advance(inout p);
+    advance(inout p);
+    true
+}
 fn predicate(inout p: Parser, in src: Slice[u8], inout layout: Layout, origin: u64) -> bool {
     if layout.predicate.len() != 0
         || !take_word(inout p, in src, in "{")
@@ -260,7 +271,7 @@ fn predicate(inout p: Parser, in src: Slice[u8], inout layout: Layout, origin: u
                 }
                 i
             }
-        } else if logical(inout p, in src) {
+        } else if implication(inout p) || logical(inout p, in src) {
             SCALAR
         } else {
             return false;
@@ -278,7 +289,13 @@ fn predicate(inout p: Parser, in src: Slice[u8], inout layout: Layout, origin: u
     layout.declaration = Span { start: origin, end: p.last_end };
     true
 }
-fn emit_predicate(inout buf: Text, in layout: Layout, base: u64, in src: Slice[u8], at: Span) {
+fn emit_predicate(
+    inout buf: Text,
+    in layout: Layout,
+    base: Option[u64],
+    in src: Slice[u8],
+    at: Span
+) {
     literal(inout buf, in " ( ", at);
     for t in layout.predicate {
         if t.field == SCALAR {
@@ -287,7 +304,10 @@ fn emit_predicate(inout buf: Text, in layout: Layout, base: u64, in src: Slice[u
             if t.negated {
                 literal(inout buf, in "!", at);
             }
-            scalar(inout buf, wrapping_add(base, t.field), at);
+            match base {
+                Option::Some(index) => scalar(inout buf, wrapping_add(index, t.field), at),
+                Option::None => literal(inout buf, in "result", at),
+            }
         }
         literal(inout buf, in " ", at);
     }
@@ -338,7 +358,7 @@ fn inhabited(
     literal(inout buf, in "fn inhabited(", at);
     parameters(inout buf, 0, width(in layout), false, at);
     literal(inout buf, in ")->bool requires ", at);
-    emit_predicate(inout buf, in layout, 0, in src, at);
+    emit_predicate(inout buf, in layout, Option::Some(0), in src, at);
     literal(inout buf, in " ensures result {true}", at);
     let r = checked(in buf, budget, inout receipts);
     Report { status: r.status, start: at.start, end: at.end }
@@ -362,7 +382,8 @@ fn term(
     spec: bool
 ) -> bool {
     let first = start(in p);
-    if logical(inout p, in src)
+    if (spec && implication(inout p))
+        || logical(inout p, in src)
         || (spec
             && (take_word(inout p, in src, in "result") || take_word(inout p, in src, in "old")))
     {
@@ -437,7 +458,7 @@ fn term(
                     emit_predicate(
                         inout buf,
                         in layout,
-                        arg.base,
+                        Option::Some(arg.base),
                         in src,
                         Span { start: first, end: p.last_end }
                     );
@@ -481,7 +502,7 @@ fn boundary(
         match layouts.try_get(arg.layout) {
             Option::Some(layout) => {
                 literal(inout buf, in clause, at);
-                emit_predicate(inout buf, in layout, arg.base, in src, at);
+                emit_predicate(inout buf, in layout, Option::Some(arg.base), in src, at);
             },
             Option::None => {},
         }
@@ -497,8 +518,10 @@ fn parse_formals(
     if !take_word(inout p, in src, in "(") {
         return false;
     }
+    if take_word(inout p, in src, in ")") {
+        return true;
+    }
     let mut arity = 0u64;
-    let mut nominal = false;
     loop {
         let first = start(in p);
         let writable = take_word(inout p, in src, in "inout");
@@ -527,7 +550,6 @@ fn parse_formals(
             if t == SCALAR {
                 return false;
             }
-            nominal = true;
             t
         };
         let count = if layout == SCALAR {
@@ -553,13 +575,14 @@ fn parse_formals(
             break;
         }
     }
-    nominal && take_word(inout p, in src, in ")")
+    take_word(inout p, in src, in ")")
 }
 fn user_clauses(
     inout p: Parser,
     in src: Slice[u8],
     in params: ChunkSeq[Param],
     in layouts: ChunkSeq[Layout],
+    in result_layout: Option[u64],
     inout buf: Text,
     inout erased: ChunkSeq[u8]
 ) -> bool {
@@ -568,6 +591,7 @@ fn user_clauses(
         || spells(in p, in src, in PREDICATE)
     {
         let first = start(in p);
+        let post = spells(in p, in src, in "ensures");
         advance(inout p);
         let at = Span { start: first, end: p.last_end };
         append(inout buf, in src[first..p.last_end], at);
@@ -582,7 +606,23 @@ fn user_clauses(
         )
             == false
         {
-            if !term(inout p, in src, in params, in layouts, inout buf, true) {
+            if post && spells(in p, in src, in "result") && result_layout != Option::None {
+                let begin = start(in p);
+                advance(inout p);
+                let layout = match layouts.try_get(result_layout.unwrap_or(SCALAR)) {
+                    Option::Some(v) => v,
+                    Option::None => return false,
+                };
+                let negated = match comparison(inout p, in src, in layout) {
+                    Option::Some(v) => v,
+                    Option::None => return false,
+                };
+                let at = Span { start: begin, end: p.last_end };
+                if negated {
+                    literal(inout buf, in "!", at);
+                }
+                literal(inout buf, in "result ", at);
+            } else if !term(inout p, in src, in params, in layouts, inout buf, true) {
                 return false;
             }
             any = true;
@@ -663,13 +703,28 @@ fn routine(
     if !parse_formals(inout p, in src, in layouts, inout params, inout buf) {
         return bad;
     }
+    let mut result_layout: Option[u64] = Option::None;
     let returns_bool = if take_word(inout p, in src, in "->") {
         if take_word(inout p, in src, in "bool") {
             true
         } else if take_word(inout p, in src, in "Unit") {
             false
         } else {
-            return bad;
+            let name = match symbol(inout p, true) {
+                Option::Some(v) => v,
+                Option::None => return bad,
+            };
+            let slot = lookup(in layouts, name);
+            match layouts.try_get(slot) {
+                Option::Some(layout) => {
+                    if !layout.enumeration || layout.predicate.len() == 0 {
+                        return bad;
+                    }
+                },
+                Option::None => return bad,
+            }
+            result_layout = Option::Some(slot);
+            true
         }
     } else {
         false
@@ -686,12 +741,29 @@ fn routine(
         return bad;
     }
     boundary(inout buf, in params, in layouts, in src, in " requires ", false, at);
-    if !user_clauses(inout p, in src, in params, in layouts, inout buf, inout erased) {
+    if !user_clauses(
+        inout p,
+        in src,
+        in params,
+        in layouts,
+        in result_layout,
+        inout buf,
+        inout erased
+    ) {
         return bad;
     }
     // Always give read-only routines a totality obligation as well.
     literal(inout buf, in " ensures true ", at);
     boundary(inout buf, in params, in layouts, in src, in " ensures ", true, at);
+    if let Option::Some(slot) = result_layout {
+        match layouts.try_get(slot) {
+            Option::Some(layout) => {
+                literal(inout buf, in " ensures ", at);
+                emit_predicate(inout buf, in layout, Option::None, in src, at);
+            },
+            Option::None => return bad,
+        }
+    }
     if !take_word(inout p, in src, in "{") {
         return bad;
     }
@@ -742,7 +814,15 @@ fn routine(
                 }
             }
             boundary(inout buf, in params, in layouts, in src, in " invariant ", false, head);
-            if !user_clauses(inout p, in src, in params, in layouts, inout buf, inout erased) {
+            if !user_clauses(
+                inout p,
+                in src,
+                in params,
+                in layouts,
+                in Option::None,
+                inout buf,
+                inout erased
+            ) {
                 return bad;
             }
             let rank_start = start(in p);

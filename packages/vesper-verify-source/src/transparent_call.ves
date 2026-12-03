@@ -57,7 +57,7 @@ copy struct Actual {
 }
 struct Closure {
     target: u64,
-    captures: ChunkSeq[u64]
+    captures: ChunkSeq[Actual]
 }
 pub copy struct Requirement {
     name: u32,
@@ -172,10 +172,10 @@ fn closure(in l: L, inst: InstRow, in env: Bindings, inout w: Work) -> Option[Ac
     if f.param_count < arity {
         return Option::None;
     }
-    let mut captures = ChunkSeq::new[u64]();
+    let mut captures = ChunkSeq::new[Actual]();
     for j in 0..wrapping_sub(f.param_count, arity) {
         let param = l.ast.param(wrapping_add(f.param_start, j));
-        if param.pass != TyPass::Sink || !boolean(in l, param.ty) {
+        if param.pass != TyPass::Sink {
             return Option::None;
         }
         let mut slot: Option[u64] = Option::None;
@@ -189,8 +189,18 @@ fn closure(in l: L, inst: InstRow, in env: Bindings, inout w: Work) -> Option[Ac
             Option::Some(v) => v,
             Option::None => return Option::None,
         };
-        match lookup(in env.keys, in env.nodes, key) {
-            Option::Some(v) => captures.push(v),
+        match read(in env, key) {
+            Option::Some(v) => {
+                // The frontend permits a lent literal to borrow an enclosing
+                // lent parameter. The synthetic capture parameter is sink,
+                // but this argument still names the original lent recipe.
+                if (v.lent && l.ctx.types.kind(param.ty) != TyKind::Fn)
+                    || (!v.lent && (v.value == UNIT || !boolean(in l, param.ty)))
+                {
+                    return Option::None;
+                }
+                captures.push(v);
+            },
             Option::None => return Option::None,
         }
     }
@@ -244,9 +254,7 @@ fn call(
         };
         match w.closures.try_get(id) {
             Option::Some(c) => {
-                for v in c.captures {
-                    args.push(Actual { value: v, lent: false });
-                }
+                args.extend(in c.captures.as_slice());
                 c.target
             },
             Option::None => return Option::None,

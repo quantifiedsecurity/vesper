@@ -20,7 +20,7 @@ use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::world::{effectful_row};
-use @vesper/place-ir::{Lit, Op, Pat, Program, Term};
+use @vesper/place-ir::{BlockRow, FnRow, InstRow, Lit, Op, Pat, Program, Term};
 use @vesper/place-ir-lower::lower::{L};
 
 const NONE32: u32 = 4294967295;
@@ -96,6 +96,8 @@ const WRITE_VALUE: u64 = 2;
 const UNARY_VALUE: u64 = 1;
 const BINARY_LHS: u64 = 1;
 const BINARY_RHS: u64 = 2;
+// `exit`: returned value, lexical function owner.
+const EXIT_OWNER: u64 = 1;
 // `data`: name, field count, (field, value) pairs.
 const DATA_COUNT: u64 = 1;
 const DATA_FIELDS: u64 = 2;
@@ -129,6 +131,7 @@ const RESULT_AND_EFFECTS: u64 = 2;
 // A block header: entry, incoming count, incoming pairs, outgoing token,
 // then the parameters (a count and values).
 const BLOCK_INCOMING_COUNT: u64 = 1;
+const BLOCK_INCOMING_PAIRS: u64 = 2;
 const BLOCK_HEADER_WORDS: u64 = 3;
 
 // The names the flags compare against: the `Never` type, plain assignment,
@@ -697,8 +700,20 @@ fn terminator(inout l: L, term: u8, ta: u64, inout r#out: ChunkSeq[u64]) {
     }
 }
 
+pub fn local_return_instruction(in l: L, f: FnRow, block: BlockRow) -> Option[InstRow] {
+    if block.term != Term::Unreachable || block.ic == 0 {
+        return Option::None;
+    }
+    let inst = l.program.inst(wrapping_sub(add(block.i0, block.ic), 1));
+    if inst.op == Op::Exit && l.program.op(add(inst.a, EXIT_OWNER)) == w(f.name) {
+        Option::Some(inst)
+    } else {
+        Option::None
+    }
+}
+
 // One function (`ir_body`'s loop body).
-fn function(inout l: L, world_fns: u64, fi: u64, inout body: IrBody) {
+fn function(inout l: L, world_fns: u64, fi: u64, check_local_returns: bool, inout body: IrBody) {
     let f = l.program.function(fi);
     let mut pos = f.ha;
     let np = l.program.op(pos);
@@ -750,12 +765,29 @@ fn function(inout l: L, world_fns: u64, fi: u64, inout body: IrBody) {
     body.words.push(f.bc);
     for bi in 0..f.bc {
         let bk = l.program.block(add(f.b0, bi));
+        let early_return = if check_local_returns {
+            local_return_instruction(in l, f, bk)
+        } else {
+            Option::None
+        };
         // entry, incoming pairs, outgoing, parameters: as the Place IR has them.
+        let incoming = l.program.op(add(bk.ha, BLOCK_INCOMING_COUNT));
+        let outgoing = add(BLOCK_INCOMING_PAIRS, wrapping_mul(incoming, PAIR_WORDS));
         for i in 0..bk.hn {
-            body.words.push(l.program.op(add(bk.ha, i)));
+            let word = match early_return {
+                Option::Some(exit) if i == outgoing => exit.tin,
+                _ => l.program.op(add(bk.ha, i)),
+            };
+            body.words.push(word);
         }
-        body.words.push(bk.ic);
-        for k in 0..bk.ic {
+        // The lexical Exit consumes the returned value at function exit.
+        // Encode it as Return so the checker also checks the remaining frame.
+        let inst_count = match early_return {
+            Option::Some(_) => wrapping_sub(bk.ic, 1),
+            Option::None => bk.ic,
+        };
+        body.words.push(inst_count);
+        for k in 0..inst_count {
             let i = l.program.inst(add(bk.i0, k));
             let fallible = i.fallible != 0;
             let mut flags: u64 = 0;
@@ -801,14 +833,20 @@ fn function(inout l: L, world_fns: u64, fi: u64, inout body: IrBody) {
             body.words.push(code);
             body.words.extend(in ops.as_slice());
         }
-        terminator(inout l, bk.term, bk.ta, inout body.words);
+        match early_return {
+            Option::Some(exit) => {
+                body.words.push(IT_RETURN);
+                body.words.push(l.program.op(exit.a));
+            },
+            Option::None => terminator(inout l, bk.term, bk.ta, inout body.words),
+        }
     }
 }
 
 // The program part of the IR check's input after the name ranks: the
 // non-linear effects and each function in name order. `world_fns` is the
 // number of world functions (lowering appends closure bodies after them).
-pub fn ir_body(inout l: L, world_fns: u64) -> IrBody {
+pub fn ir_body(inout l: L, world_fns: u64, check_local_returns: bool) -> IrBody {
     let mut body = IrBody { words: ChunkSeq::new[u64](), open_calls: 0 };
     let mut nonlinear = ChunkSeq::new[u64]();
     for i in 0..l.ctx.world.effects.len() {
@@ -830,7 +868,7 @@ pub fn ir_body(inout l: L, world_fns: u64) -> IrBody {
         let name = u32_at(in order, k);
         for fi in 0..n {
             if l.program.function(fi).name == name {
-                function(inout l, world_fns, fi, inout body);
+                function(inout l, world_fns, fi, check_local_returns, inout body);
                 break;
             }
         }

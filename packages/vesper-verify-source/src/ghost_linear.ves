@@ -9,12 +9,17 @@ use @vesper/front::lex::{
 };
 use @vesper/front::kinds::{k_l_brace, k_r_brace, k_lower, k_upper, k_eof};
 use @vesper/front::util::w32;
-use @vesper/check-lower-input::{ir_check_from_source, lowered_from_source};
-use @vesper/place-ir::{Op, Term, Tag};
+use @vesper/check-lower-input::{
+    ir_check_from_source, ir_check_ghost_from_source, lowered_from_source
+};
+use @vesper/check-lower-input::ircheck::local_return_instruction;
+use @vesper/place-ir::{FnRow, Op, Term, Tag};
 use @vesper/place-ir-lower::lower::L;
 use self::boolean_contract::{erase_span, token_spells};
 const GHOST: Str = "ghost";
 const LINEAR: Str = "linear";
+const STRUCT: Str = "struct";
+const ENUM: Str = "enum";
 const OWNERSHIP_PRODUCED: u64 = 1;
 const CLEAN_DIAGNOSTIC_WORDS: u64 = 2;
 const NO_TOKEN: u64 = 18446744073709551615;
@@ -44,6 +49,26 @@ fn has(in seq: ChunkSeq[u32], sym: u32) -> bool {
     }
     false
 }
+
+fn uses_ownership(
+    in t: Tokens,
+    in types: ChunkSeq[u32],
+    in proofs: ChunkSeq[u32],
+    start: u64,
+    end: u64
+) -> bool {
+    let mut pos = start;
+    while pos < end {
+        let k = t.kind.try_get(pos).unwrap_or(k_eof());
+        let sym = token_sym(in t, pos);
+        if (k == k_upper() && has(in types, sym)) || (k == k_lower() && has(in proofs, sym)) {
+            return true;
+        }
+        pos = next(in t, pos);
+    }
+    false
+}
+
 pub fn marker(in t: Tokens, in src: Slice[u8], i: u64) -> bool {
     token_spells(in t, i, in src, in GHOST) && token_spells(in t, next(in t, i), in src, in LINEAR)
 }
@@ -65,15 +90,58 @@ fn close(in t: Tokens, open: u64) -> u64 {
     }
     NO_TOKEN
 }
-fn clean(in src: Str) -> bool {
-    let words = ir_check_from_source(in src);
+fn clean(in words: ChunkSeq[u64]) -> bool {
     words.len() == CLEAN_DIAGNOSTIC_WORDS
         && words.try_get(0) == Option::Some(OWNERSHIP_PRODUCED)
         && words.try_get(1) == Option::Some(0)
 }
 pub fn ordinary_checked(in source: Str) -> bool {
-    clean(in source)
+    clean(in ir_check_from_source(in source))
 }
+
+fn acyclic_blocks(in l: L, f: FnRow) -> bool {
+    let mut incoming = ChunkSeq::new[u64]();
+    incoming.resize(f.bc, 0);
+    for j in 0..f.bc {
+        let block = l.program.block(wrapping_add(f.b0, j));
+        for pos in block.ta..wrapping_add(block.ta, block.tn) {
+            if l.program.tag(pos) == Tag::Block {
+                let target = l.program.op(pos);
+                let count = match incoming.try_get(target) {
+                    Option::Some(n) => n,
+                    Option::None => return false,
+                };
+                let stored = incoming.try_set(target, wrapping_add(count, 1));
+            }
+        }
+    }
+    // Lowering can allocate a join before the arms that branch into it.
+    // Count edges in the graph so those jumps do not look like loop backs.
+    let mut ready = ChunkSeq::new[u64]();
+    for j in 0..f.bc {
+        if incoming.try_get(j) == Option::Some(0) {
+            ready.push(j);
+        }
+    }
+    let mut visited = 0u64;
+    while visited < ready.len() {
+        let j = ready.try_get(visited).unwrap_or(0);
+        let block = l.program.block(wrapping_add(f.b0, j));
+        for pos in block.ta..wrapping_add(block.ta, block.tn) {
+            if l.program.tag(pos) == Tag::Block {
+                let target = l.program.op(pos);
+                let count = wrapping_sub(incoming.try_get(target).unwrap_or(0), 1);
+                let stored = incoming.try_set(target, count);
+                if count == 0 {
+                    ready.push(target);
+                }
+            }
+        }
+        visited = wrapping_add(visited, 1);
+    }
+    visited == f.bc
+}
+
 fn terminating(in l: L) -> bool {
     let count = l.program.fn_count();
     if count > MAX_FUNCTIONS {
@@ -83,25 +151,25 @@ fn terminating(in l: L) -> bool {
     calls.resize(wrapping_mul(count, count), false);
     for i in 0..count {
         let f = l.program.function(i);
-        if f.bc == 0 {
+        if f.bc == 0 || !acyclic_blocks(in l, f) {
             return false;
         }
         for j in 0..f.bc {
             let block = l.program.block(wrapping_add(f.b0, j));
+            let end = wrapping_add(block.i0, block.ic);
+            let returns_early = match local_return_instruction(in l, f, block) {
+                Option::Some(_) => true,
+                Option::None => false,
+            };
             if block.term != Term::Return
                 && block.term != Term::Branch
                 && block.term != Term::Jump
+                && block.term != Term::Match
+                && !returns_early
             {
                 return false;
             }
-            for pos in block.ta..wrapping_add(block.ta, block.tn) {
-                if l.program.tag(pos) == Tag::Block
-                    && (l.program.op(pos) <= j || l.program.op(pos) >= f.bc)
-                {
-                    return false;
-                }
-            }
-            for index in block.i0..wrapping_add(block.i0, block.ic) {
+            for index in block.i0..end {
                 let inst = l.program.inst(index);
                 if inst.fallible != 0 {
                     return false;
@@ -126,6 +194,7 @@ fn terminating(in l: L) -> bool {
                     && inst.op != Op::Const
                     && inst.op != Op::Tuple
                     && inst.op != Op::Project
+                    && !(returns_early && wrapping_add(index, 1) == end)
                 {
                     return false;
                 }
@@ -183,7 +252,8 @@ pub fn split(in src: Slice[u8], in requested: Str, all: bool) -> Module {
             let linear = next(in t, pos);
             let item = next(in t, linear);
             let n = next(in t, item);
-            if !token_spells(in t, item, in src, in "struct")
+            if (!token_spells(in t, item, in src, in STRUCT)
+                && !token_spells(in t, item, in src, in ENUM))
                 || t.kind.try_get(n) != Option::Some(k_upper())
             {
                 return Module::InvalidGhostModule;
@@ -248,14 +318,9 @@ pub fn split(in src: Slice[u8], in requested: Str, all: bool) -> Module {
             if t.kind.try_get(n) != Option::Some(k_lower()) {
                 return Module::InvalidGhostModule;
             }
-            let mut open = next(in t, n);
-            let mut owns = false;
+            let start = next(in t, n);
+            let mut open = start;
             while open < t.kind.len() && t.kind.try_get(open) != Option::Some(k_l_brace()) {
-                if t.kind.try_get(open) == Option::Some(k_upper())
-                    && has(in types, token_sym(in t, open))
-                {
-                    owns = true;
-                }
                 open = next(in t, open);
             }
             if open >= t.kind.len() {
@@ -265,7 +330,7 @@ pub fn split(in src: Slice[u8], in requested: Str, all: bool) -> Module {
             if end == NO_TOKEN {
                 return Module::InvalidGhostModule;
             }
-            if owns {
+            if uses_ownership(in t, in types, in proofs, start, end) {
                 let sym = token_sym(in t, n);
                 if has(in proofs, sym) {
                     return Module::InvalidGhostModule;
@@ -322,17 +387,7 @@ pub fn split(in src: Slice[u8], in requested: Str, all: bool) -> Module {
             if end == NO_TOKEN {
                 return Module::InvalidGhostModule;
             }
-            let mut uses_token = false;
-            let mut i = next(in t, open);
-            while i < end {
-                let sym = token_sym(in t, i);
-                if has(in types, sym) || has(in proofs, sym) {
-                    uses_token = true;
-                    break;
-                }
-                i = next(in t, i);
-            }
-            if uses_token {
+            if uses_ownership(in t, in types, in proofs, next(in t, open), end) {
                 if t.kind.try_get(previous) != Option::Some(k_l_brace())
                     && t.kind.try_get(previous) != Option::Some(@vesper/front::kinds::k_semi())
                 {
@@ -381,7 +436,7 @@ pub fn split(in src: Slice[u8], in requested: Str, all: bool) -> Module {
         Option::Some(s) => s,
         Option::None => return Module::InvalidGhostModule,
     };
-    if !clean(in text.as_str()) {
+    if !clean(in ir_check_ghost_from_source(in text.as_str())) {
         return Module::InvalidGhostModule;
     }
     let mut code = 0u64;

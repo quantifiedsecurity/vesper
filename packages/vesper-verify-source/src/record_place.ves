@@ -24,6 +24,7 @@ const CHECKPOINT_WORDS: u64 = 4;
 const CHECKPOINT_TYPE_COUNT: u64 = 2;
 const CHECKPOINT_CAPABILITY: u64 = 3;
 const CANCEL_CHECK: Str = "Cancel::check";
+const EXIT_WORDS: u64 = 2;
 const HANDLER_POOL: u64 = 2;
 const HANDLER_ALIAS_COUNT: u64 = 3;
 const HANDLER_ALIASES: u64 = 4;
@@ -40,6 +41,11 @@ const RESULT_TYPE_ARGS: u32 = 2;
 const RESULT_FIELDS: u64 = 4;
 const PAYLOAD_FIELD: Str = "0";
 const PAYLOAD_WORD: u64 = 3;
+const PATTERN_HEADER: u64 = 3;
+const CONSTRUCTOR_FIELD_COUNT: u64 = 5;
+const CONSTRUCTOR_FIELD: u64 = 6;
+const CONSTRUCTOR_PAYLOAD: u64 = 7;
+const RESULT_MATCH_ARMS: u64 = 2;
 const TRY_WORDS: u64 = 1;
 const DOT: u8 = 46;
 copy enum Value {
@@ -63,6 +69,7 @@ struct Frame {
 }
 pub copy enum Outcome {
     AffineNormal,
+    AffineReturned,
     AffineFailed,
     AffineCancelled
 }
@@ -71,7 +78,7 @@ pub struct Exit {
     pub guard: ChunkSeq[Inequality],
     pub outcome: Outcome,
     pub error: Option[u64],
-    result: Option[u64]
+    result: Value
 }
 struct Context {
     visits: u64,
@@ -92,6 +99,7 @@ copy struct Cursor {
 copy enum ResultKind {
     ReturnsUnit,
     ReturnsWord,
+    ReturnsResultWord,
     NeverReturns
 }
 copy struct HandlerClause {
@@ -182,15 +190,78 @@ fn result_word(in l: L, in state: Frame, inst: InstRow) -> Value {
     {
         return Value::MissingRecordPlace;
     }
-    let constructor = wrapping_u32(l.program.op(at));
-    let ok = l.ctx.names.spells(constructor, in RESULT_OK.as_bytes());
-    if !ok && !l.ctx.names.spells(constructor, in RESULT_ERR.as_bytes()) {
-        return Value::MissingRecordPlace;
-    }
-    match register(in state, l.program.op(payload)) {
-        Value::Word(term) => Value::ResultWord(term, ok),
+    match (result_variant(in l, at), register(in state, l.program.op(payload))) {
+        (Option::Some(ok), Value::Word(term)) => Value::ResultWord(term, ok),
         _ => Value::MissingRecordPlace,
     }
+}
+fn result_variant(in l: L, at: u64) -> Option[bool] {
+    if l.program.tag(at) != Tag::Name {
+        return Option::None;
+    }
+    let constructor = wrapping_u32(l.program.op(at));
+    if l.ctx.names.spells(constructor, in RESULT_OK.as_bytes()) {
+        Option::Some(true)
+    } else if l.ctx.names.spells(constructor, in RESULT_ERR.as_bytes()) {
+        Option::Some(false)
+    } else {
+        Option::None
+    }
+}
+copy struct ResultPattern {
+    ok: bool,
+    binder: Option[u64],
+    end: u64
+}
+fn result_pattern(in l: L, at: u64, limit: u64) -> Option[ResultPattern] {
+    let payload = wrapping_add(at, CONSTRUCTOR_PAYLOAD);
+    let end = wrapping_add(payload, PATTERN_HEADER);
+    if end > limit || l.program.op(at) != Pat::Constructor {
+        return Option::None;
+    }
+    let count = wrapping_add(at, CONSTRUCTOR_FIELD_COUNT);
+    let field = wrapping_add(at, CONSTRUCTOR_FIELD);
+    if l.program.tag(count) != Tag::Raw
+        || l.program.op(count) != 1
+        || l.program.tag(field) != Tag::Name
+        || !l.ctx.names.spells(wrapping_u32(l.program.op(field)), in PAYLOAD_FIELD.as_bytes())
+    {
+        return Option::None;
+    }
+    let ok = result_variant(in l, wrapping_add(at, PATTERN_HEADER))?;
+    if l.program.op(payload) == Pat::Wild {
+        return Option::Some(ResultPattern { ok: ok, binder: Option::None, end: end });
+    }
+    if end >= limit || l.program.op(payload) != Pat::Bind || l.program.tag(end) != Tag::Name {
+        return Option::None;
+    }
+    Option::Some(ResultPattern {
+        ok: ok,
+        binder: Option::Some(l.program.op(end)),
+        end: wrapping_add(end, 1)
+    })
+}
+fn result_match_target(in l: L, at: u64, count: u64, ok: bool) -> Option[u64] {
+    let limit = wrapping_add(at, count);
+    let mut arm = wrapping_add(at, RIGHT);
+    if arm > limit || l.program.op(wrapping_add(at, 1)) != RESULT_MATCH_ARMS {
+        return Option::None;
+    }
+    let mut selected: Option[u64] = Option::None;
+    for i in 0..RESULT_MATCH_ARMS {
+        let pattern = result_pattern(in l, arm, limit)?;
+        if pattern.end >= limit || l.program.tag(pattern.end) != Tag::Block {
+            return Option::None;
+        }
+        if pattern.ok == ok {
+            if selected != Option::None {
+                return Option::None;
+            }
+            selected = Option::Some(l.program.op(pattern.end));
+        }
+        arm = wrapping_add(pattern.end, 1);
+    }
+    if arm == limit { selected } else { Option::None }
 }
 fn word_type(in l: L, ty: u32) -> bool {
     self::place_word::typed_width(in l, widen_u64(ty)) == WORD_BITS
@@ -201,12 +272,25 @@ fn never_type(in l: L, ty: u32) -> bool {
         && node.n == 0
         && l.ctx.names.spells(node.name, in NEVER_TYPE.as_bytes())
 }
+fn result_kind(in l: L, ty: u32) -> Option[ResultKind] {
+    if word_type(in l, ty) {
+        Option::Some(ResultKind::ReturnsWord)
+    } else if unit_type(in l, ty) {
+        Option::Some(ResultKind::ReturnsUnit)
+    } else if result_type(in l, ty) {
+        Option::Some(ResultKind::ReturnsResultWord)
+    } else if never_type(in l, ty) {
+        Option::Some(ResultKind::NeverReturns)
+    } else {
+        Option::None
+    }
+}
 fn handler_clause(
     in l: L,
     body: u64,
     pat: Pt,
     word_input: bool,
-    word_result: bool
+    result: ResultKind
 ) -> Option[HandlerClause] {
     let bind = if pat.kind == Pat::Bind && word_input {
         Option::Some(pat.a)
@@ -219,9 +303,7 @@ fn handler_clause(
         if !f.has_body || f.body != body || f.name != f.owner {
             continue;
         }
-        if (word_result && !word_type(in l, f.result))
-            || (!word_result && !unit_type(in l, f.result))
-        {
+        if result_kind(in l, f.result) != Option::Some(result) {
             return Option::None;
         }
         match bind {
@@ -254,10 +336,10 @@ fn handler_clause(
 // The body borrows the enclosing slots. Clauses may consume their own
 // scalar input and must omit the continuation and ambient captures.
 fn abortive_handler(in l: L, inst: InstRow, owner: u32) -> Option[AbortiveHandler] {
-    let result_word = word_type(in l, inst.ty);
+    let result = result_kind(in l, inst.ty)?;
     if inst.n <= HANDLER_ALIASES
         || l.program.op(inst.a) != 0
-        || (!result_word && !unit_type(in l, inst.ty))
+        || result == ResultKind::NeverReturns
     {
         return Option::None;
     }
@@ -301,16 +383,7 @@ fn abortive_handler(in l: L, inst: InstRow, owner: u32) -> Option[AbortiveHandle
         }
         for f in l.ast.fns {
             if f.has_body && f.body == h.body && f.owner == owner && f.name != owner {
-                let body_word = word_type(in l, f.result);
-                let body_result = if body_word {
-                    ResultKind::ReturnsWord
-                } else if unit_type(in l, f.result) {
-                    ResultKind::ReturnsUnit
-                } else if never_type(in l, f.result) {
-                    ResultKind::NeverReturns
-                } else {
-                    return Option::None;
-                };
+                let body_result = result_kind(in l, f.result)?;
                 let body = match graph(in l, f.name) {
                     Option::Some(v) => v,
                     Option::None => return Option::None,
@@ -319,8 +392,8 @@ fn abortive_handler(in l: L, inst: InstRow, owner: u32) -> Option[AbortiveHandle
                     in l,
                     ret.body,
                     l.ast.pt(l.ast.x(ret.pattern_start)),
-                    body_word,
-                    result_word
+                    body_result == ResultKind::ReturnsWord,
+                    result
                 ) {
                     Option::Some(v) => v,
                     Option::None => return Option::None,
@@ -330,7 +403,7 @@ fn abortive_handler(in l: L, inst: InstRow, owner: u32) -> Option[AbortiveHandle
                     raise.body,
                     l.ast.pt(l.ast.x(raise.pattern_start)),
                     true,
-                    result_word
+                    result
                 ) {
                     Option::Some(v) => v,
                     Option::None => return Option::None,
@@ -340,11 +413,7 @@ fn abortive_handler(in l: L, inst: InstRow, owner: u32) -> Option[AbortiveHandle
                     body_result: body_result,
                     return_clause: return_clause,
                     raise_clause: raise_clause,
-                    result: if result_word {
-                        ResultKind::ReturnsWord
-                    } else {
-                        ResultKind::ReturnsUnit
-                    }
+                    result: result
                 });
             }
         }
@@ -373,7 +442,7 @@ fn propagate_exit(inout exits: ChunkSeq[Exit], in exit: Exit) -> bool {
         guard: guard,
         outcome: exit.outcome,
         error: exit.error,
-        result: Option::None
+        result: Value::Unit
     });
     true
 }
@@ -441,16 +510,50 @@ fn walk(
         if inst.fallible != 0 && inst.op != Op::Binary {
             return unlocated(INVALID);
         }
-        if inst.op == Op::Bind {
-            let name_at = wrapping_add(at, BIND_NAME);
-            if inst.n != BIND_WORDS
+        if inst.op == Op::Exit {
+            if inst.n != EXIT_WORDS
                 || l.program.tag(at) != Tag::Value
-                || l.program.op(first) != Pat::Bind
-                || l.program.tag(name_at) != Tag::Name
+                || l.program.tag(first) != Tag::Name
+                || l.program.op(first) != widen_u64(cursor.owner)
+                || register(in state, root) != Value::Unit
             {
                 return unlocated(INVALID);
             }
-            let symbol = l.program.op(name_at);
+            // The owner returns with the state at the exit. A handled body's
+            // early return bypasses both clauses and the rest of the owner.
+            exits.push(Exit {
+                slots: state.slots,
+                guard: state.guard,
+                outcome: Outcome::AffineReturned,
+                error: Option::None,
+                result: Value::Unit
+            });
+            return unlocated(VERIFIED);
+        }
+        if inst.op == Op::Bind {
+            let name_at = wrapping_add(at, BIND_NAME);
+            if l.program.tag(at) != Tag::Value {
+                return unlocated(INVALID);
+            }
+            let value = register(in state, root);
+            let (symbol, binding) = if inst.n == BIND_WORDS
+                && l.program.op(first) == Pat::Bind
+                && l.program.tag(name_at) == Tag::Name
+            {
+                (l.program.op(name_at), value)
+            } else if let Value::ResultWord(term, ok) = value {
+                let limit = wrapping_add(at, inst.n);
+                let pattern = match result_pattern(in l, first, limit) {
+                    Option::Some(v) if v.end == limit && v.ok == ok => v,
+                    _ => return unlocated(INVALID),
+                };
+                match pattern.binder {
+                    Option::Some(symbol) => (symbol, Value::Word(term)),
+                    Option::None => continue,
+                }
+            } else {
+                return unlocated(INVALID);
+            };
             for slot in layout.slots {
                 if named(in l, symbol, in src, slot.root) {
                     return unlocated(INVALID);
@@ -461,10 +564,9 @@ fn walk(
                     return unlocated(INVALID);
                 }
             }
-            let value = register(in state, root);
-            match value {
+            match binding {
                 Value::Word(_) | Value::ResultWord(_, _) =>
-                    state.locals.push(Local { symbol: symbol, value: value }),
+                    state.locals.push(Local { symbol: symbol, value: binding }),
                 _ => return unlocated(INVALID),
             }
             continue;
@@ -500,7 +602,9 @@ fn walk(
                 return status;
             }
             for exit in handled {
-                if exit.outcome == Outcome::AffineCancelled {
+                if exit.outcome == Outcome::AffineCancelled
+                    || exit.outcome == Outcome::AffineReturned
+                {
                     if !propagate_exit(inout exits, in exit) {
                         return unlocated(UNKNOWN);
                     }
@@ -523,7 +627,13 @@ fn walk(
                                 return unlocated(INVALID);
                             }
                         }
-                        let term = if failed { exit.error } else { exit.result };
+                        let term = if failed {
+                            exit.error
+                        } else if let Value::Word(v) = exit.result {
+                            Option::Some(v)
+                        } else {
+                            Option::None
+                        };
                         match term {
                             Option::Some(v) =>
                                 input.locals.push(Local { symbol: symbol, value: Value::Word(v) }),
@@ -565,10 +675,7 @@ fn walk(
                     }
                     let mut next = continue_with(in state, in result);
                     next.keys.push(widen_u64(inst.dest));
-                    next.regs.push(match result.result {
-                        Option::Some(term) => Value::Word(term),
-                        Option::None => Value::Unit,
-                    });
+                    next.regs.push(result.result);
                     let mut after = cursor;
                     after.offset = wrapping_add(wrapping_sub(j, block.i0), 1);
                     let status = walk(
@@ -712,7 +819,7 @@ fn walk(
                         guard: state.guard,
                         outcome: Outcome::AffineFailed,
                         error: Option::Some(term),
-                        result: Option::None
+                        result: Value::Unit
                     });
                     return unlocated(VERIFIED);
                 },
@@ -753,7 +860,7 @@ fn walk(
                 guard: guard,
                 outcome: Outcome::AffineCancelled,
                 error: Option::None,
-                result: Option::None
+                result: Value::Unit
             });
             Value::Unit
         } else if inst.op == Op::Call
@@ -781,7 +888,7 @@ fn walk(
                 guard: state.guard,
                 outcome: Outcome::AffineFailed,
                 error: error,
-                result: Option::None
+                result: Value::Unit
             });
             return unlocated(VERIFIED);
         } else if (inst.op == Op::Unit && inst.n == 0)
@@ -800,19 +907,12 @@ fn walk(
     }
     let at = block.ta;
     if block.term == Term::Return && block.tn == 1 {
-        let result = match register(in state, l.program.op(at)) {
-            Value::Word(term) => if cursor.result == ResultKind::ReturnsWord {
-                Option::Some(term)
-            } else {
-                return unlocated(INVALID);
-            },
-            Value::Unit => if cursor.result == ResultKind::ReturnsUnit {
-                Option::None
-            } else {
-                return unlocated(INVALID);
-            },
+        let result = register(in state, l.program.op(at));
+        match (result, cursor.result) {
+            (Value::Word(_), ResultKind::ReturnsWord) | (Value::Unit, ResultKind::ReturnsUnit)
+            | (Value::ResultWord(_, _), ResultKind::ReturnsResultWord) => {},
             _ => return unlocated(INVALID),
-        };
+        }
         exits.push(Exit {
             slots: state.slots,
             guard: state.guard,
@@ -821,6 +921,29 @@ fn walk(
             result: result
         });
         return unlocated(VERIFIED);
+    }
+    if block.term == Term::Match && block.tn >= RIGHT {
+        let target = match register(in state, l.program.op(at)) {
+            Value::ResultWord(_, ok) => result_match_target(in l, at, block.tn, ok),
+            _ => Option::None,
+        };
+        let mut next = cursor;
+        next.block = match target {
+            Option::Some(v) if v < fun.bc => v,
+            _ => return unlocated(INVALID),
+        };
+        next.offset = 0;
+        return walk(
+            in l,
+            in src,
+            in layout,
+            inout a,
+            in pre,
+            inout c,
+            inout exits,
+            sink state,
+            next
+        );
     }
     if block.term == Term::Branch && block.tn == BINARY_WORDS {
         let q = match register(in state, l.program.op(at)) {

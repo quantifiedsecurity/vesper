@@ -21,6 +21,7 @@ _INVALID = "invalid"
 _VALID_PROBE_OUTCOMES = [_VERIFIED, _UNKNOWN, _INVALID]
 _POSTCONDITION = "E0701"
 _INVARIANT = "E0702"
+_DECREASES = "E0703"
 _CASE_TIMEOUT_SECONDS = 30
 _CASE_OUTPUT_LIMIT = 64 * 1024
 _KERNEL_BODY_OPEN = "\n{"
@@ -136,6 +137,52 @@ fn clear(inout p:Pair) {
     p.b=false;
 }
 """
+
+_STATEFUL_RESUME = "resume(previous, previous - 1)"
+_STATEFUL_DECREASES = "decreases remaining"
+_STATEFUL_EFFECTS = "eff [Fail[ArithOverflow]]"
+_STATEFUL_INITIAL = "let mut remaining = n;"
+_REGION_GRADE = "Region @ <= 8"
+_EXCEEDED_REGION_GRADE = "Region @ <= 0"
+_REGION_INITIAL = """let mut remaining = region scratch(8) {
+        let initial = scratch.box(n);
+        scratch.get(in initial)
+    };"""
+_STATEFUL_HANDLER_LOOP = """linear effect Feed { fn read() -> u64; }
+
+fn drain(n: u64) -> u64 %s
+    ensures result == 0
+{
+    %s
+    while remaining > 0
+        invariant remaining == remaining
+        %s
+    {
+        remaining = handle Feed state count = remaining in {
+            Feed::read()
+        } with {
+            return (value, next) => next,
+            read(previous, resume) => %s,
+        };
+    };
+    remaining
+}
+""" % (_STATEFUL_EFFECTS, _STATEFUL_INITIAL, _STATEFUL_DECREASES, _STATEFUL_RESUME)
+_CARRIED_STATE_HEADER = "while i>0 invariant i==i decreases i"
+_CARRIED_STATE_UPDATE = "resume(previous-1,previous-1)"
+_CARRIED_STATE_OPERATION = "{Feed::read()}"
+_CARRIED_STATE_FORWARDER = "{read_feed()}"
+_CARRIED_STATE_LOOP = """linear effect Feed {fn read()->u64;}
+fn read_feed()->u64 eff [Feed] %s
+fn step()->u64 eff [Feed] %s
+fn down(n:u64)->u64 eff [Fail[ArithOverflow]] ensures result==0 {
+    let mut i=n;
+    handle Feed state s=i in {
+        %s {i=step();};
+        i
+    } with {return (value,end)=>end,read(previous,resume)=>%s,}
+}
+""" % (_CARRIED_STATE_OPERATION, _CARRIED_STATE_FORWARDER, _CARRIED_STATE_HEADER, _CARRIED_STATE_UPDATE)
 
 _WORD_STABILITY = """fn masked(x:u8)->u8
     ensures result==(x & 15)
@@ -314,11 +361,30 @@ def _project_outcomes(ctx, root, binary, artifact, directory, probes):
 
 def _corpus_outcomes(ctx, root, binary, artifact, directory):
     changed = _TRANSFER.replace("        Fail::raise", "        src.id = amount;\n        Fail::raise")
+    lost_write = _STATEFUL_HANDLER_LOOP.replace(_STATEFUL_RESUME, "resume(previous, previous)")
+    invalid_resume = _STATEFUL_HANDLER_LOOP.replace(_STATEFUL_RESUME, _STATEFUL_RESUME + " +% resume(previous, previous)")
+    graded = _STATEFUL_HANDLER_LOOP.replace(_STATEFUL_INITIAL, _REGION_INITIAL).replace(
+        _STATEFUL_EFFECTS,
+        "eff [Fail[ArithOverflow], " + _REGION_GRADE + "]",
+    )
+    over_budget = graded.replace(_REGION_GRADE, _EXCEEDED_REGION_GRADE)
+    lost_carried_state = _CARRIED_STATE_LOOP.replace(_CARRIED_STATE_UPDATE, "resume(previous-1,previous)")
+    cyclic_forwarding = _CARRIED_STATE_LOOP.replace(_CARRIED_STATE_OPERATION, "{step()}")
+    changed_forwarding = _CARRIED_STATE_LOOP.replace(_CARRIED_STATE_FORWARDER, "{read_feed()+%1}")
     fixtures = [
         ("binary_search.ves", _BINARY_SEARCH, [_VERIFIED], "", "", False),
         ("transfer.ves", _TRANSFER, [_VERIFIED], "", "", False),
         ("transfer_mutant.ves", changed, [_REFUTED], _POSTCONDITION, _TRANSFER_FAILURE, False),
         ("loop_mutant.ves", _LOOP_MUTANT, [_REFUTED], _INVARIANT, "while", False),
+        ("stateful_handler_loop.ves", _STATEFUL_HANDLER_LOOP, [_VERIFIED], "", "", False),
+        ("stateful_handler_loop_lost_write.ves", lost_write, [_REFUTED], _DECREASES, _STATEFUL_DECREASES, False),
+        ("stateful_handler_loop_invalid_resume.ves", invalid_resume, [_INVALID], "", "", False),
+        ("stateful_handler_loop_graded.ves", graded, [_VERIFIED], "", "", False),
+        ("stateful_handler_loop_over_budget.ves", over_budget, [_REFUTED], _POSTCONDITION, _EXCEEDED_REGION_GRADE, False),
+        ("stateful_handler_carried_state.ves", _CARRIED_STATE_LOOP, [_VERIFIED], "", "", False),
+        ("stateful_handler_carried_state_lost_write.ves", lost_carried_state, [_REFUTED], _INVARIANT, _CARRIED_STATE_HEADER, False),
+        ("stateful_handler_forwarding_cycle.ves", cyclic_forwarding, [_INVALID], "", "", False),
+        ("stateful_handler_forwarding_computation.ves", changed_forwarding, [_INVALID], "", "", False),
         ("masked.ves", _WORD_STABILITY, [_VERIFIED], "", "", True),
         ("finite_map.ves", _FINITE_MAP, [_VERIFIED], "", "", False),
         ("division_fault.ves", _DIVISION_FAULT, [_REFUTED], _POSTCONDITION, "x / y", False),
