@@ -19,6 +19,9 @@ use vesper::{check, native, packages, runtime::Runtime, seq::native_runtime};
 #[path = "fixtures/collections/btree_replace.rs"]
 mod btree_replace;
 
+#[path = "fixtures/collections/btree_descent.rs"]
+mod btree_descent;
+
 #[path = "fixtures/collections/flat_steps.rs"]
 mod flat_steps;
 

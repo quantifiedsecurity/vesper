@@ -6,17 +6,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use vesper::{
     ast::{Expr, ExprKind, Literal, Pass, PatternKind, Statement, pattern_names},
     check::World,
-    ir::{FunctionIr, Op, ValueId, lower_world},
+    ir::{FunctionIr, Op, Program, ValueId, lower_world},
     lean::visit_exprs,
 };
+
+#[path = "parser_eof.rs"]
+mod eof;
 
 const TOKEN_COLUMNS: i128 = 4;
 const ALL_RESIDUES: u8 = (1 << TOKEN_COLUMNS) - 1;
 
 #[derive(Clone, Copy)]
-struct Range {
-    low: i128,
-    high: i128,
+pub(super) struct Range {
+    pub(super) low: i128,
+    pub(super) high: i128,
     residues: u8,
 }
 
@@ -64,7 +67,7 @@ impl Range {
 
 // Resolve only unique immutable local definitions. Block parameters,
 // destructuring, reassignment and opaque calls may produce any i64.
-struct Operands<'a> {
+pub(super) struct Operands<'a> {
     defs: BTreeMap<ValueId, &'a Op>,
     locals: BTreeMap<String, Option<ValueId>>,
     constants: &'a BTreeMap<String, i128>,
@@ -72,7 +75,7 @@ struct Operands<'a> {
 }
 
 impl<'a> Operands<'a> {
-    fn new(
+    pub(super) fn new(
         f: &'a FunctionIr,
         constants: &'a BTreeMap<String, i128>,
         reset: &'a BTreeSet<i128>,
@@ -110,7 +113,7 @@ impl<'a> Operands<'a> {
         }
     }
 
-    fn range(&self, id: ValueId) -> Range {
+    pub(super) fn range(&self, id: ValueId) -> Range {
         match self.defs.get(&id).copied() {
             Some(Op::Constant(Literal::Int(n))) => Range::constant(*n),
             Some(Op::Read {
@@ -253,14 +256,7 @@ fn check_frame(world: &World) {
         "let r: Result[i64, Diag] = Err(d); r?",
     );
     let ir = lower_world(world);
-    let constants: BTreeMap<_,_> = ir.functions.iter().filter_map(|(n,f)| {
-        let [block] = f.blocks.as_slice() else { return None };
-        let [instruction] = block.instructions.as_slice() else { return None };
-        if let Op::Constant(Literal::Int(value)) = instruction.op
-            && f.params.is_empty()
-            && matches!(block.terminator, vesper::ir::Terminator::Return(v) if v == instruction.dest)
-        { Some((n.clone(), value)) } else { None }
-    }).collect();
+    let constants = package_constants(&ir);
     let base = constants["syntax_token_base"];
     let count = constants["syntax_token_count_cell"];
     let budget = constants["syntax_token_budget"];
@@ -376,6 +372,20 @@ fn check_frame(world: &World) {
         }
         work.extend(refs);
     }
+}
+
+pub(super) fn package_constants(ir: &Program) -> BTreeMap<String, i128> {
+    // The checked package is linked to a sample byte provider. Its length
+    // and bytes are universally quantified inputs to the parser proofs.
+    ir.functions.iter().filter_map(|(name,f)| {
+        if matches!(name.as_str(), "source_len" | "source_byte") { return None }
+        let [block] = f.blocks.as_slice() else { return None };
+        let [instruction] = block.instructions.as_slice() else { return None };
+        if let Op::Constant(Literal::Int(value)) = instruction.op
+            && f.params.is_empty()
+            && matches!(block.terminator, vesper::ir::Terminator::Return(v) if v == instruction.dest)
+        { Some((name.clone(), value)) } else { None }
+    }).collect()
 }
 
 #[test]

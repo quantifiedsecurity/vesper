@@ -83,3 +83,32 @@ The refinement runner audits named Lean theorems after compilation and records t
 | `parse_build` | The sparse storage recurrence gives read-after-write and preserves every other address. The lexer budget proof establishes a nonempty stream ending in an EOF token, and typed-source replay checks that the grammar preserves the token count, kinds and spans. |
 
 The native gate verifies 11 of 18 contracts and the stable-sort write helper. All 18 parse and format. The linked sort and checker results rely on the audited Lean models and the typed-source checks. The native verifier still lacks admission for those combined proofs. FlatTable still needs the bridge from its concrete index invariant to the probe model. BTree still needs descent and split propagation at arbitrary height. The parser still needs the EOF byte offset and nontrivia ownership proofs across the complete parse.
+
+## Concrete collection and parser proofs
+
+The third refinement report records the production byte spans, audited theorems and typed-source checks for each obligation. The package contracts and the native verifier results are identical to corpus v6. Replay this evidence with `aspect ci inventory-native-contracts -- --refinements` using the repository Rust toolchain and Lean 4.35.0. [Refinement report](native-verifier-refinements-v3.json) · [Native outcomes](native-verifier-corpus-v7.json)
+
+| Obligation | What the replay checks |
+| --- | --- |
+| FlatTable index preservation | The two loops in `index_valid` establish a bijection between occupied slots and dense entries. The proofs follow the actual slot encoding, cached hashes and masked probe order through replacement, tombstone reuse, rebuild and swap-removal. Removal preserves the binding of every inequivalent query key. |
+| BTree descent | Under the tree's ordering and child-range invariants, physical descent finds exactly the reachable comparator-equivalent binding. The recorded path leads to the selected leaf. The paired key and value-ID shifts implement ordered insertion at its lower bound. |
+| BTree split propagation | The leaf split promotes the first key of the right leaf. The typed replay checks the contents of both rows, the leaf-chain writes, and every legal parent row occupancy and insertion position. Lean proves the ordered traversal splice, correct separator routing and equal leaf depth after propagation through any number of parents. The height grows by at most one. |
+| Parser EOF offset | The scanner certificate discharges 306 conditions from 33 checked scanner and recovery functions, including trivia and escape paths. The stream induction places the final EOF token at the immutable input's byte length on normal completion. Grammar operations preserve the token spans. |
+| Parser token ownership | A successful `parse_build` assigns every nontrivia token before EOF an owner greater than 1. The grammar check tracks balanced opens and closes and cursor advancement. For the malformed input `;`, recovery closes an empty item and consumes the unexpected token under owner 1. The diagnostic makes the return negative. |
+
+The collection IR checks run on the typed instantiations in the package fixtures. The Lean theorems quantify over keys satisfying the stated equality, hashing or ordering laws. These results cover the listed obligations. Whole-function native admission and the full BTree arena validity postcondition remain separate proof obligations.
+
+## BTree arena representation
+
+The fourth refinement report follows one physical BTree through insertion. It records the production declarations, typed checks and kernel-audited theorems for each obligation. The package defines separate leaf and internal row IDs. Each allocated key or value-ID row reserves 16 cells and each internal child row reserves 17. The model uses those padded lengths, the allocation counts, and the package convention that a reachable value ID indexes both its payload and its key in the dense arenas. [Refinement report](native-verifier-refinements-v4.json) · [Package layout](../../packages/vesper-std/collections/src/btree.ves)
+
+| Observation | Checked result |
+| --- | --- |
+| Allocation and row writes | The allocator returns the previous count. Appending padding preserves every old cell. For representable lengths on normal return, the word offset reaches the intended row and slot. Writing one cell preserves every other coordinate. |
+| Reachable nodes | Split propagation preserves the old reachable addresses and introduces the new leaf and a contiguous interval of internal IDs. Every reachable node has one occurrence. No nonempty path from a reachable node returns to that node. Previously allocated rows outside the edited path retain their contents. |
+| Cursor and key lookup | Starting at the physical root, following child zero and settling past empty leaves enumerates the linked rows in order. Each advance reads the key and value ID from the same slot. Key lookup returns the binding observed in that traversal, including for comparator-equivalent keys. |
+| Dense values | Replacement returns the previous payload. Fresh insertion appends one payload and one key. Traversal contains every dense value ID exactly once and lookup at any inequivalent key preserves its old value. |
+
+The aggregate theorem `normal_insert_contract` covers an empty root, replacement, insertion into a leaf with room, and insertion into a full leaf. Every well-formed input with a lawful comparator selects a modeled branch. Each normal return preserves the same arena invariant, including inherited separator bounds for empty subtrees. Another insertion can therefore use the theorem on the resulting tree. The typed checks replay the production allocator, search, cursor and mutation code. Direct native admission of this combined proof remains open. [Insertion contract](../../lean/BTreeArenaContract.lean)
+
+The FlatTable capacity extraction now includes the production `MAX_LOAD_TEST_CAPACITY` declaration. The certificate checks its value and uses it to justify the word arithmetic in the resize decision. The native replay still gives 11 verified whole-function contracts out of 18. [Native outcomes](native-verifier-corpus-v7.json)

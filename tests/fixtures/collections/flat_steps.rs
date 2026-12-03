@@ -64,6 +64,19 @@ enum V {
     GenericSlice,
     Fallback,
     NoKey,
+    ValLength,
+    HashLength,
+    CapacityMaskTest,
+    HasEmpty,
+    Occupied,
+    CountedTombs,
+    MoreOccupied,
+    MoreCountedTombs,
+    DenseI,
+    NextDenseI,
+    SavedHash,
+    ExpectedHash,
+    ActualPosition,
 }
 use V::*;
 
@@ -78,6 +91,7 @@ enum Method {
     At,
     None,
     Position,
+    Validate,
 }
 
 #[derive(Clone, Copy)]
@@ -85,6 +99,32 @@ enum CellKind {
     Empty,
     Tomb,
     Live,
+}
+
+#[derive(Clone, Copy, Default)]
+enum ValidationCase {
+    #[default]
+    Accept,
+    Header {
+        zero_capacity: bool,
+        not_power: bool,
+        wrong_mask: bool,
+        wrong_values: bool,
+        wrong_hashes: bool,
+    },
+    Slot {
+        oversized: bool,
+    },
+    Totals {
+        no_empty: bool,
+        wrong_occupied: bool,
+        wrong_tombs: bool,
+    },
+    Dense {
+        missing_key: bool,
+        wrong_hash: bool,
+        wrong_position: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -95,6 +135,7 @@ struct Case {
     target: bool,
     slots_done: bool,
     entries_done: bool,
+    validation: ValidationCase,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -129,6 +170,8 @@ enum Event {
     MoveKey,
     PopHash,
     Remove,
+    ReadCachedHash,
+    CheckPosition,
 }
 
 struct State<'a> {
@@ -139,6 +182,7 @@ struct State<'a> {
     values: BTreeMap<ValueId, V>,
     events: Vec<Event>,
     headers: Vec<usize>,
+    counted: Vec<&'a str>,
 }
 
 fn place(arg: &Argument, path: &[&str], pass: Pass) {
@@ -158,6 +202,26 @@ impl<'a> State<'a> {
 
     fn header(&mut self, pc: usize) {
         match (self.method, self.headers.len()) {
+            (Method::Validate, 0) => {
+                assert!(self.events.is_empty());
+                assert_eq!(
+                    self.slots.insert(self.local("_empty"), HasEmpty),
+                    Some(Bool(false))
+                );
+                assert_eq!(
+                    self.slots.insert(self.local("_occupied"), Occupied),
+                    Some(Word(0))
+                );
+                assert_eq!(
+                    self.slots.insert(self.local("_tombstones"), CountedTombs),
+                    Some(Word(0))
+                );
+                self.begin_counted(pc, Capacity, I);
+            }
+            (Method::Validate, 1) => {
+                assert!(self.events.is_empty());
+                self.begin_counted(pc, DenseLength, DenseI);
+            }
             (Method::Rebuild, 0) => {
                 assert_eq!(self.events, [Event::Clear]);
                 assert_eq!(self.slots.insert(self.local("_i"), I), Some(Word(0)));
@@ -178,8 +242,81 @@ impl<'a> State<'a> {
         self.values.clear();
     }
 
+    fn begin_counted(&mut self, pc: usize, bound: V, cursor: V) {
+        let block = &self.f.blocks[pc];
+        let Terminator::Branch { condition, .. } = block.terminator else {
+            panic!("counted loop needs a conditional header");
+        };
+        let definition = |id| {
+            &block
+                .instructions
+                .iter()
+                .find(|ins| ins.dest == id)
+                .unwrap()
+                .op
+        };
+        let Op::Binary(op, cursor_id, bound_id) = definition(condition) else {
+            panic!("counted loop needs a cursor comparison");
+        };
+        assert_eq!(op, "<");
+        let local_name = |id| {
+            let Op::Read {
+                root,
+                path,
+                projections,
+                ..
+            } = definition(id)
+            else {
+                panic!("counted loop needs local cursor and bound");
+            };
+            assert!(path.is_empty() && projections.is_empty());
+            root.as_str()
+        };
+        let cursor_name = local_name(*cursor_id);
+        let bound_name = local_name(*bound_id);
+        assert_eq!(self.slots[bound_name], bound);
+        let (&name, &initial) = self.slots.get_key_value(cursor_name).unwrap();
+        assert_eq!(initial, Word(0));
+        self.slots.insert(name, cursor);
+        self.counted.push(name);
+    }
+
     fn continue_at(&self, pc: usize) {
         let events: &[Event] = match self.method {
+            Method::Validate if self.headers[0] == pc => {
+                let ValidationCase::Slot { oversized } = self.case.validation else {
+                    panic!("unexpected slot loop continuation");
+                };
+                assert!(!oversized || !matches!(self.case.cell, CellKind::Live));
+                assert_eq!(self.slots[self.counted[0]], Plus);
+                let (empty, occupied, tombs) = match self.case.cell {
+                    CellKind::Empty => (Bool(true), Occupied, CountedTombs),
+                    CellKind::Tomb => (HasEmpty, Occupied, MoreCountedTombs),
+                    CellKind::Live => (HasEmpty, MoreOccupied, CountedTombs),
+                };
+                assert_eq!(self.slots[self.local("_empty")], empty);
+                assert_eq!(self.slots[self.local("_occupied")], occupied);
+                assert_eq!(self.slots[self.local("_tombstones")], tombs);
+                &[Event::ReadSlot]
+            }
+            Method::Validate => {
+                assert!(matches!(
+                    self.case.validation,
+                    ValidationCase::Dense {
+                        missing_key: false,
+                        wrong_hash: false,
+                        wrong_position: false
+                    }
+                ));
+                assert_eq!(self.slots[self.counted[1]], NextDenseI);
+                &[
+                    Event::ReadKey,
+                    Event::ReadCachedHash,
+                    Event::Hash,
+                    Event::Mix,
+                    Event::CheckPosition,
+                ]
+            }
             Method::Rebuild if self.headers[0] == pc => {
                 assert!(!self.case.slots_done);
                 assert_eq!(self.slots[self.local("_i")], Plus);
@@ -224,6 +361,46 @@ impl<'a> State<'a> {
 
     fn result(&self, value: V) {
         use Event as Ev;
+        if self.method == Method::Validate {
+            use ValidationCase::*;
+            let (expected, loops, events): (_, _, &[_]) = match self.case.validation {
+                Accept => (true, 2, &[]),
+                Header { .. } => (false, 0, &[]),
+                Slot { oversized: true } if matches!(self.case.cell, CellKind::Live) => {
+                    (false, 1, &[Ev::ReadSlot])
+                }
+                Totals { .. } => (false, 1, &[]),
+                Dense {
+                    missing_key: true, ..
+                } => (false, 2, &[Ev::ReadKey]),
+                Dense {
+                    wrong_hash: true, ..
+                } => (
+                    false,
+                    2,
+                    &[Ev::ReadKey, Ev::ReadCachedHash, Ev::Hash, Ev::Mix],
+                ),
+                Dense {
+                    wrong_position: true,
+                    ..
+                } => (
+                    false,
+                    2,
+                    &[
+                        Ev::ReadKey,
+                        Ev::ReadCachedHash,
+                        Ev::Hash,
+                        Ev::Mix,
+                        Ev::CheckPosition,
+                    ],
+                ),
+                _ => panic!("unexpected return from index_valid"),
+            };
+            assert_eq!(self.headers.len(), loops);
+            assert_eq!(self.events, events);
+            assert_eq!(value, Bool(expected));
+            return;
+        }
         if self.method == Method::Position {
             let mut expected = vec![Ev::Hash, Ev::Mix, Ev::Find];
             if self.case.target {
@@ -331,6 +508,7 @@ impl<'a> State<'a> {
     }
 
     fn binary(&self, op: &str, a: V, b: V) -> V {
+        use ValidationCase::*;
         match (op, a, b) {
             ("&", H, Mask) => Initial,
             ("wrapping_add", I, Word(1)) => Plus,
@@ -357,6 +535,79 @@ impl<'a> State<'a> {
             ("==", Cell, Target) => Bool(self.case.target),
             (">=", I, Capacity) => Bool(self.case.slots_done),
             (">=", E, DenseLength) => Bool(self.case.entries_done),
+            ("==", Capacity, Word(0)) => Bool(matches!(
+                self.case.validation,
+                Header {
+                    zero_capacity: true,
+                    ..
+                }
+            )),
+            ("&", Capacity, NewMask) => CapacityMaskTest,
+            ("!=", CapacityMaskTest, Word(0)) => Bool(matches!(
+                self.case.validation,
+                Header {
+                    not_power: true,
+                    ..
+                }
+            )),
+            ("!=", Mask, NewMask) => Bool(matches!(
+                self.case.validation,
+                Header {
+                    wrong_mask: true,
+                    ..
+                }
+            )),
+            ("!=", ValLength, DenseLength) => Bool(matches!(
+                self.case.validation,
+                Header {
+                    wrong_values: true,
+                    ..
+                }
+            )),
+            ("!=", HashLength, DenseLength) => Bool(matches!(
+                self.case.validation,
+                Header {
+                    wrong_hashes: true,
+                    ..
+                }
+            )),
+            ("<", I, Capacity) => Bool(matches!(self.case.validation, Slot { .. })),
+            ("<", DenseI, DenseLength) => Bool(matches!(self.case.validation, Dense { .. })),
+            (">", Cell, DenseLength) => {
+                Bool(matches!(self.case.validation, Slot { oversized: true }))
+            }
+            ("+", I, Word(1)) => Plus,
+            ("+", DenseI, Word(1)) => NextDenseI,
+            ("wrapping_add", Occupied, Word(1)) => MoreOccupied,
+            ("wrapping_add", CountedTombs, Word(1)) => MoreCountedTombs,
+            ("!=", Occupied, DenseLength) => Bool(matches!(
+                self.case.validation,
+                Totals {
+                    wrong_occupied: true,
+                    ..
+                }
+            )),
+            ("!=", CountedTombs, Tombs) => Bool(matches!(
+                self.case.validation,
+                Totals {
+                    wrong_tombs: true,
+                    ..
+                }
+            )),
+            ("!=", SavedHash, ExpectedHash) => Bool(matches!(
+                self.case.validation,
+                Dense {
+                    wrong_hash: true,
+                    ..
+                }
+            )),
+            ("!=", ActualPosition, DenseI) => Bool(matches!(
+                self.case.validation,
+                Dense {
+                    wrong_position: true,
+                    ..
+                }
+            )),
             other => panic!("unexpected probe arithmetic {other:?}"),
         }
     }
@@ -375,6 +626,38 @@ impl<'a> State<'a> {
             (SeqOp::Len, [Keys]) => {
                 place(&args[0], &["keys"], Pass::In);
                 DenseLength
+            }
+            (SeqOp::Len, [Slots]) => {
+                place(&args[0], &["slots"], Pass::In);
+                Capacity
+            }
+            (SeqOp::Len, [Vals]) => {
+                place(&args[0], &["vals"], Pass::In);
+                ValLength
+            }
+            (SeqOp::Len, [Hashes]) => {
+                place(&args[0], &["hashes"], Pass::In);
+                HashLength
+            }
+            (SeqOp::TryGet, [Keys, DenseI]) => {
+                place(&args[0], &["keys"], Pass::In);
+                self.events.push(Ev::ReadKey);
+                if matches!(
+                    self.case.validation,
+                    ValidationCase::Dense {
+                        missing_key: true,
+                        ..
+                    }
+                ) {
+                    NoKey
+                } else {
+                    SomeKey
+                }
+            }
+            (SeqOp::TryGet, [Hashes, DenseI]) => {
+                place(&args[0], &["hashes"], Pass::In);
+                self.events.push(Ev::ReadCachedHash);
+                SavedHash
             }
             (SeqOp::TryGet, [Keys, Entry]) => {
                 place(&args[0], &["keys"], Pass::In);
@@ -465,7 +748,7 @@ impl<'a> State<'a> {
                 self.events.push(Ev::ReadLastHash);
                 LastHash
             }
-            (_, [Key]) if callee == "impl$Hash.u64$hash" => {
+            (_, [Key | StoredKey]) if callee == "impl$Hash.u64$hash" => {
                 assert_eq!(args[0].pass, Pass::In);
                 self.events.push(Ev::Hash);
                 RawHash
@@ -480,6 +763,12 @@ impl<'a> State<'a> {
                 assert!(args[1..].iter().all(|a| a.pass == Pass::In));
                 self.events.push(Ev::Find);
                 FoundSlot
+            }
+            (Some("FlatTable::position$mono$u64.u64"), [Table, StoredKey]) => {
+                place(&args[0], &[], Pass::In);
+                assert_eq!(args[1].pass, Pass::In);
+                self.events.push(Ev::CheckPosition);
+                ActualPosition
             }
             (Some("FlatTable::slot_of$mono$u64.u64"), [Table, LastHash, LastEncoded]) => {
                 place(&args[0], &[], Pass::In);
@@ -592,6 +881,7 @@ fn replay(f: &FunctionIr, method: Method, case: Case) {
         ],
         Method::None => &[],
         Method::Position => &[("self", Pass::In, Table), ("k", Pass::In, Key)],
+        Method::Validate => &[("self", Pass::In, Table)],
     };
     assert_eq!(params.len(), f.params.len());
     for ((name, pass, _), p) in params.iter().zip(&f.params) {
@@ -605,6 +895,7 @@ fn replay(f: &FunctionIr, method: Method, case: Case) {
         values: BTreeMap::new(),
         events: vec![],
         headers: vec![],
+        counted: vec![],
     };
     let mut pc = 0;
     let mut seen = BTreeSet::new();
@@ -667,14 +958,24 @@ fn replay(f: &FunctionIr, method: Method, case: Case) {
                         ("self.tombs", MoreTombs) => s.events.push(Event::IncrementTombs),
                         ("self.mask", NewMask) => s.events.push(Event::SetMask),
                         ("self.tombs", Word(0)) => s.events.push(Event::ResetTombs),
-                        (slot, Next | Plus | NextEntry) => {
+                        (
+                            slot,
+                            Next | Plus | NextEntry | NextDenseI | MoreOccupied | MoreCountedTombs,
+                        ) => {
                             assert!(s.slots.insert(slot, value).is_some());
+                        }
+                        (slot, Bool(true)) if slot == s.local("_empty") => {
+                            assert_eq!(s.slots.insert(slot, value), Some(HasEmpty));
                         }
                         other => panic!("unexpected probe write {other:?}"),
                     }
                     Unit
                 }
                 Op::Binary(op, a, b) => s.binary(op, s.values[a], s.values[b]),
+                Op::Unary(op, value) if op == "!" && s.values[value] == HasEmpty => Bool(matches!(
+                    s.case.validation,
+                    ValidationCase::Totals { no_empty: true, .. }
+                )),
                 Op::Seq { op, args } => {
                     let inputs: Vec<_> = args.iter().map(|a| s.values[&a.value]).collect();
                     s.sequence(op, args, &inputs)
@@ -689,6 +990,16 @@ fn replay(f: &FunctionIr, method: Method, case: Case) {
                     s.call(callee, args, &inputs)
                 }
                 Op::Data(name, fields) if name == "Option::None" && fields.is_empty() => Absent,
+                Op::Data(name, fields)
+                    if name == "Option::Some" && s.method == Method::Validate =>
+                {
+                    let [(member, value)] = fields.as_slice() else {
+                        panic!("invalid Some payload")
+                    };
+                    assert_eq!(member, "0");
+                    assert_eq!(s.values[value], H);
+                    ExpectedHash
+                }
                 Op::Exit { value, owner } if owner == &f.name => {
                     assert!(matches!(block.terminator, Terminator::Unreachable));
                     s.result(s.values[value]);
@@ -731,6 +1042,76 @@ fn replay(f: &FunctionIr, method: Method, case: Case) {
     }
 }
 
+fn truth_assignments<const N: usize>() -> impl Iterator<Item = [bool; N]> {
+    (0..1_usize.checked_shl(N.try_into().unwrap()).unwrap())
+        .map(|bits| std::array::from_fn(|i| bits & (1 << i) != 0))
+}
+
+fn validate(program: &Program) {
+    use ValidationCase::*;
+    let f = &program.functions[&format!("{METHODS}index_valid$mono$u64.u64")];
+    let verify = |validation, cell| {
+        replay(
+            f,
+            Method::Validate,
+            Case {
+                validation,
+                cell,
+                slots_done: false,
+                entries_done: false,
+                key_equal: false,
+                query_hash: false,
+                target: false,
+            },
+        )
+    };
+    verify(Accept, CellKind::Empty);
+    for [
+        zero_capacity,
+        not_power,
+        wrong_mask,
+        wrong_values,
+        wrong_hashes,
+    ] in truth_assignments().skip(1)
+    {
+        verify(
+            Header {
+                zero_capacity,
+                not_power,
+                wrong_mask,
+                wrong_values,
+                wrong_hashes,
+            },
+            CellKind::Empty,
+        );
+    }
+    for cell in [CellKind::Empty, CellKind::Tomb, CellKind::Live] {
+        for oversized in [false, true] {
+            verify(Slot { oversized }, cell);
+        }
+    }
+    for [no_empty, wrong_occupied, wrong_tombs] in truth_assignments().skip(1) {
+        verify(
+            Totals {
+                no_empty,
+                wrong_occupied,
+                wrong_tombs,
+            },
+            CellKind::Empty,
+        );
+    }
+    for [missing_key, wrong_hash, wrong_position] in truth_assignments() {
+        verify(
+            Dense {
+                missing_key,
+                wrong_hash,
+                wrong_position,
+            },
+            CellKind::Empty,
+        );
+    }
+}
+
 fn check(program: &Program) {
     const INSTANCE: &str = "$mono$u64.u64";
     for (name, method) in [
@@ -746,10 +1127,7 @@ fn check(program: &Program) {
     ] {
         let f = &program.functions[&name];
         for cell in [CellKind::Empty, CellKind::Tomb, CellKind::Live] {
-            const BRANCH_COUNT: usize = 5;
-            for bits in 0..1 << BRANCH_COUNT {
-                let [query_hash, key_equal, target, slots_done, entries_done]: [bool;
-                    BRANCH_COUNT] = std::array::from_fn(|i| bits & (1 << i) != 0);
+            for [query_hash, key_equal, target, slots_done, entries_done] in truth_assignments() {
                 replay(
                     f,
                     method,
@@ -760,11 +1138,13 @@ fn check(program: &Program) {
                         target,
                         slots_done,
                         entries_done,
+                        validation: ValidationCase::default(),
                     },
                 );
             }
         }
     }
+    validate(program);
 }
 
 #[test]
@@ -775,7 +1155,7 @@ fn flat_table_probe_and_rebuild_steps() {
              let mut table = flat_table_new[u64, u64]();\n\
              table.insert(3, 5);\n\
              let index = table.position(3);\n\
-             index ^ table.remove(3).unwrap_or(0)\n\
+             if table.index_valid() { index ^ table.remove(3).unwrap_or(0) } else { 0 }\n\
          }\n",
     );
     check(&vesper::ir::lower(&super::load(&package.0)));

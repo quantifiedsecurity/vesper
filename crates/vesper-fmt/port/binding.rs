@@ -305,6 +305,7 @@ unsafe extern "C" {
     fn vesper_fmt_fail_code(f: *mut u64) -> i64;
     fn vesper_fmt_fail_offset(f: *mut u64) -> i64;
     fn vesper_fmt_format(source: *mut u64, max_input_bytes: i64, max_output_bytes: i64, max_tokens: i64, max_doc_nodes: i64, max_depth: i64, max_work: i64, fail: *mut u64) -> i64;
+    fn vesper_fmt_format_comments(source: *mut u64, max_input: i64, max_output: i64, fail: *mut u64) -> i64;
     fn vesper_fmt_format_for_verification(result: *mut u64, source: *mut u64) -> i64;
     fn vesper_fmt_format_recovery(result: *mut u64, source: *mut u64, max_input_bytes: i64, max_output_bytes: i64, max_tokens: i64, max_doc_nodes: i64, max_depth: i64, max_work: i64) -> i64;
     fn vesper_fmt_hash_hex(h: *mut u64) -> i64;
@@ -387,6 +388,20 @@ pub fn format(source: &str, max_input_bytes: u64, max_output_bytes: u64, max_tok
         0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
         1 => Err(<crate::port::FmtFail as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_fmt_format"),
+    }
+}
+
+/// Calls `format_comments` of the Vesper library `fmt` (`vesper_fmt_format_comments`).
+pub fn format_comments(source: &str, max_input: u64, max_output: u64) -> Result<Vec<u8>, crate::port::FmtFail> {
+    let mut fail = [0u64; 3];
+    // SAFETY: `vesper_fmt_format_comments` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(source, |view_source| unsafe { vesper_fmt_format_comments(view_source, max_input as i64, max_output as i64, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
+        1 => Err(<crate::port::FmtFail as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_fmt_format_comments"),
     }
 }
 

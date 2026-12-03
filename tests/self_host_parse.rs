@@ -1,4 +1,6 @@
 //! Flat syntax transport, recovery and the Vesper-only region adapter.
+#[path = "fixtures/self_host/parser_ownership.rs"]
+mod parser_ownership;
 #[path = "fixtures/self_host/parser_sparse.rs"]
 mod parser_sparse;
 #[path = "fixtures/self_host/parser_token_frame.rs"]
