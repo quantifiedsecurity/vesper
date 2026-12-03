@@ -2,8 +2,8 @@
 // the trap-table fill of src/native_freestanding.rs (`resolve_traps`,
 // `patch_trap_table`).
 //
-// Objects are parsed in place in the request (obj.ves); the pieces' bytes
-// are copied into one buffer so relocations can patch them. Symbol names
+// Objects are parsed in place in the request (obj.ves). Only pieces with
+// relocations get a writable copy. Symbol names
 // are copied into one name pool. Global lookup indexes the name hash and
 // compares bytes within each collision chain.
 
@@ -23,7 +23,7 @@ use self::obj::{
 };
 use self::stub::{is_riscv, machine_of};
 use self::script::{triple};
-use self::elf::{OutSec, OutSym, Placement, pf_rw, pf_rx, write_executable};
+use self::elf::{OutSec, OutSym, Placement, executable_layout, pf_rw, pf_rx, write_executable};
 
 // The four sections contributed by input objects precede the stack.
 const OUTS: u64 = Out::Stack;
@@ -83,6 +83,7 @@ pub copy struct Piece {
     out_index: u8,
     boot: bool,
     align: u64,
+    relocated: bool,
     data_at: u64,
     data_len: u64,
     size: u64,
@@ -125,7 +126,6 @@ pub struct Linker {
     entry: u64,
     stack_bottom: u64,
     stack_top: u64,
-    elf: ChunkSeq[u8],
     placements: ChunkSeq[Placement],
     e_flags: u32,
 }
@@ -140,6 +140,7 @@ fn piece_at(in pieces: ChunkSeq[Piece], i: u64) -> Piece {
                 out_index: 0,
                 boot: false,
                 align: 1,
+                relocated: false,
                 data_at: 0,
                 data_len: 0,
                 size: 0,
@@ -205,7 +206,6 @@ pub fn linker_new(opts: LinkOptions) -> Linker {
         entry: 0,
         stack_bottom: 0,
         stack_top: 0,
-        elf: ChunkSeq::new[u8](),
         placements: ChunkSeq::new[Placement](),
         e_flags: 0
     }
@@ -299,7 +299,8 @@ impl Linker {
                     );
                     return false;
                 }
-                let data_at = self.piece_data.len();
+                let mut data_at = section.data_at;
+                let mut relocated = false;
                 let mut data_len: u64 = 0;
                 if out_index != Out::Bss {
                     if !section.data_ok {
@@ -311,9 +312,13 @@ impl Linker {
                         return false;
                     }
                     if !is_nobits(section) {
-                        self.piece_data
-                            .extend(in req[section.data_at..add(section.data_at, section.size)]);
                         data_len = section.size;
+                        if section.rel_chain != 0 && data_len != 0 {
+                            relocated = true;
+                            data_at = self.piece_data.len();
+                            self.piece_data
+                                .extend(in req[section.data_at..add(section.data_at, data_len)]);
+                        }
                     }
                 }
                 let ok = self.piece_of.try_set(add(obj.sec_start, sec_index), self.pieces.len());
@@ -323,6 +328,7 @@ impl Linker {
                     out_index: out_index,
                     boot: text_eq(in req, section.name_at, section.name_len, in ".text.boot"),
                     align: if section.align == 0 { 1 } else { section.align },
+                    relocated: relocated,
                     data_at: data_at,
                     data_len: data_len,
                     size: section.size,
@@ -477,7 +483,6 @@ impl Linker {
                 }
             }
         }
-        self.write(in req);
         true
     }
 
@@ -650,7 +655,17 @@ impl Linker {
     }
 
     // The output sections, symbols and the executable.
-    fn write(inout self, in req: Slice[u8]) {
+    pub fn write_result(
+        inout self,
+        in req: Slice[u8],
+        in entries: ChunkSeq[TrapEntry],
+        inout err: ChunkSeq[u8],
+        inout r#out: ChunkSeq[u8]
+    ) -> bool {
+        let mut pcs = ChunkSeq::new[u64]();
+        if !self.resolve_traps(in req, in entries, inout pcs, inout err) {
+            return false;
+        }
         let mut secs: ChunkSeq[OutSec] = ChunkSeq::new[OutSec]();
         for out_index in 0..OUTS {
             let start = w_at(in self.out_ranges, wrapping_mul(out_index, 2));
@@ -710,26 +725,37 @@ impl Linker {
                 global: true
             });
         }
+        let mut file_offsets = ChunkSeq::new[u64]();
+        let payload_end = executable_layout(in secs, inout file_offsets, inout self.placements);
+        push64(inout r#out, 0);
+        self.put_metadata(in req, in pcs, inout r#out);
+        let length_at = r#out.len();
+        push64(inout r#out, 0);
+        let base = r#out.len();
         let machine = machine_of(self.opts.target);
-        self.elf = write_executable(
+        write_executable(
             machine,
             self.e_flags,
             self.entry,
             in secs,
             in self.pieces,
+            in req,
             in self.piece_data,
             in self.names,
             in out_syms,
-            inout self.placements
+            in file_offsets,
+            in self.placements,
+            payload_end,
+            inout r#out
         );
-        // Trap patching and result serialization now read from the ELF.
         self.piece_data = ChunkSeq::new[u8]();
+        let ok = r#out.try_write_u64_le(length_at, sub(r#out.len(), base));
+        self.patch_traps(in pcs, base, inout r#out, inout err)
     }
 
-    // `resolve_traps` and `patch_trap_table`: the PC of each entry, written
-    // into the linked image's trap table.
-    pub fn patch_traps(
-        inout self,
+    // Resolve the trap PCs before writing the result prefix.
+    fn resolve_traps(
+        in self,
         in req: Slice[u8],
         in entries: ChunkSeq[TrapEntry],
         inout pcs: ChunkSeq[u64],
@@ -783,6 +809,16 @@ impl Linker {
             }
             pcs.push(add(linked_at(in self.linked, found).address, trap.offset));
         }
+        true
+    }
+
+    fn patch_traps(
+        in self,
+        in pcs: ChunkSeq[u64],
+        base: u64,
+        inout r#out: ChunkSeq[u8],
+        inout err: ChunkSeq[u8]
+    ) -> bool {
         let mut table = Absent::Row;
         for k in 0..self.linked.len() {
             let linked_sym = linked_at(in self.linked, k);
@@ -808,7 +844,7 @@ impl Linker {
             self.not_loaded(table, inout err);
             return false;
         }
-        let count = self.elf.try_read_u64_le(count_at).unwrap_or(0);
+        let count = r#out.try_read_u64_le(add(base, count_at)).unwrap_or(0);
         if count != pcs.len() {
             let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
             message.extend(in "trap table holds ".as_bytes());
@@ -829,7 +865,7 @@ impl Linker {
                 self.not_loaded(addr, inout err);
                 return false;
             }
-            let ok = self.elf.try_write_u64_le(at, w_at(in pcs, i));
+            let ok = r#out.try_write_u64_le(add(base, at), w_at(in pcs, i));
         }
         true
     }
@@ -858,12 +894,7 @@ impl Linker {
     }
 
     // The result words of a successful link (lib.ves `freestanding_link`).
-    pub fn put_result(
-        in self,
-        in req: Slice[u8],
-        in pcs: ChunkSeq[u64],
-        inout r#out: ChunkSeq[u8]
-    ) {
+    fn put_metadata(in self, in req: Slice[u8], in pcs: ChunkSeq[u64], inout r#out: ChunkSeq[u8]) {
         push64(inout r#out, self.entry);
         for k in 0..OUTS {
             let start = w_at(in self.out_ranges, wrapping_mul(k, 2));
@@ -908,7 +939,6 @@ impl Linker {
         for i in 0..pcs.len() {
             push64(inout r#out, w_at(in pcs, i));
         }
-        put_str(inout r#out, in self.elf.as_slice());
     }
 }
 

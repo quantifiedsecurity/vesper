@@ -91,8 +91,8 @@ fn append_name(inout table: ChunkSeq[u8], in name: Slice[u8]) -> u32 {
     at
 }
 
-fn place(inout r#out: ChunkSeq[u8], in data: ChunkSeq[u8], align: u64) -> u64 {
-    let len = r#out.len();
+fn place(inout r#out: ChunkSeq[u8], in data: ChunkSeq[u8], align: u64, base: u64) -> u64 {
+    let len = sub(r#out.len(), base);
     if align <= 1 {
         r#out.extend(in data.as_slice());
         return len;
@@ -102,7 +102,7 @@ fn place(inout r#out: ChunkSeq[u8], in data: ChunkSeq[u8], align: u64) -> u64 {
     } else {
         wrapping_mul(add(len / align, 1), align)
     };
-    r#out.resize(at, 0);
+    r#out.resize(add(base, at), 0);
     r#out.extend(in data.as_slice());
     at
 }
@@ -115,32 +115,21 @@ gen fn load_segments(section_count: u64) -> OutSeg {
     yield OutSeg { first: Out::Data, end: section_count, flags: pf_rw() };
 }
 
-// `elf::write_executable`. Returns the bytes; `placements` gets one row per
-// segment.
-pub fn write_executable(
-    machine: u16,
-    e_flags: u32,
-    entry: u64,
+// Compute ELF-relative offsets before serializing the link result.
+pub fn executable_layout(
     in secs: ChunkSeq[OutSec],
-    in pieces: ChunkSeq[Piece],
-    in piece_data: ChunkSeq[u8],
-    in names: ChunkSeq[u8],
-    in syms: ChunkSeq[OutSym],
+    inout file_offsets: ChunkSeq[u64],
     inout placements: ChunkSeq[Placement]
-) -> ChunkSeq[u8] {
-    let phnum = LOAD_SEGMENT_COUNT;
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    r#out.resize(add(Ehdr::Bytes, wrapping_mul(phnum, Phdr::Bytes)), 0);
-    let mut file_offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+) -> u64 {
+    let mut end = add(Ehdr::Bytes, wrapping_mul(LOAD_SEGMENT_COUNT, Phdr::Bytes));
     file_offsets.resize(secs.len(), 0);
     for seg in load_segments(secs.len()) {
         let first = s_at(in secs, seg.first);
-        let mut off = r#out.len();
+        let mut off = end;
         let page_offset = first.address % Page::Bytes;
         if off % Page::Bytes != page_offset {
             off = add(off, (add(page_offset, sub(Page::Bytes, off % Page::Bytes))) % Page::Bytes);
         }
-        r#out.resize(off, 0);
         let seg_base = first.address;
         let mut file_end = off;
         let mut mem_end = seg_base;
@@ -150,7 +139,6 @@ pub fn write_executable(
             let ok = file_offsets.try_set(i, at);
             if !out_sec.nobits {
                 file_end = add(at, out_sec.mem_bytes);
-                r#out.resize(file_end, 0);
             }
             mem_end = max64(mem_end, add(out_sec.address, out_sec.mem_bytes));
         }
@@ -160,8 +148,31 @@ pub fn write_executable(
             file_bytes: sub(file_end, off),
             mem_bytes: sub(mem_end, seg_base)
         });
+        end = file_end;
     }
-    // Copy from the relocation buffer to each piece's final file offset.
+    end
+}
+
+// Append the ELF directly after the link result metadata.
+pub fn write_executable(
+    machine: u16,
+    e_flags: u32,
+    entry: u64,
+    in secs: ChunkSeq[OutSec],
+    in pieces: ChunkSeq[Piece],
+    in req: Slice[u8],
+    in piece_data: ChunkSeq[u8],
+    in names: ChunkSeq[u8],
+    in syms: ChunkSeq[OutSym],
+    in file_offsets: ChunkSeq[u64],
+    in placements: ChunkSeq[Placement],
+    payload_end: u64,
+    inout r#out: ChunkSeq[u8]
+) {
+    let phnum = LOAD_SEGMENT_COUNT;
+    let base = r#out.len();
+    r#out.resize(add(base, payload_end), 0);
+    // Stream each piece from the input or relocation buffer to its file offset.
     // The zero-filled space between pieces provides the section alignment.
     for piece in pieces {
         if piece.data_len == 0 {
@@ -170,9 +181,13 @@ pub fn write_executable(
         let section = widen_u64(piece.out_index);
         let start = file_offsets.try_get(section).unwrap_or(0);
         let address = s_at(in secs, section).address;
-        let dest = add(start, sub(piece.address, address));
-        let ok = r#out
-            .try_copy_from(dest, in piece_data[piece.data_at..add(piece.data_at, piece.data_len)]);
+        let dest = add(base, add(start, sub(piece.address, address)));
+        let end = add(piece.data_at, piece.data_len);
+        if piece.relocated {
+            let ok = r#out.try_copy_from(dest, in piece_data[piece.data_at..end]);
+        } else {
+            let ok = r#out.try_copy_from(dest, in req[piece.data_at..end]);
+        }
     }
     // String tables and symbols.
     let mut shstrtab: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -238,16 +253,16 @@ pub fn write_executable(
         }
     }
     let first_global = add(1, locals);
-    let symtab_off = place(inout r#out, in symtab, 8);
-    let strtab_off = place(inout r#out, in strtab, 1);
-    let shstrtab_off = place(inout r#out, in shstrtab, 1);
-    let len = r#out.len();
+    let symtab_off = place(inout r#out, in symtab, 8, base);
+    let strtab_off = place(inout r#out, in strtab, 1, base);
+    let shstrtab_off = place(inout r#out, in shstrtab, 1, base);
+    let len = sub(r#out.len(), base);
     let shoff = if len % 8 == 0 {
         len
     } else {
         wrapping_mul(add(len / 8, 1), 8)
     };
-    r#out.resize(shoff, 0);
+    r#out.resize(add(base, shoff), 0);
     let shnum = add(secs.len(), 4);
     let null_header = grow(inout r#out, Shdr::Bytes);
     for i in 0..secs.len() {
@@ -347,7 +362,7 @@ pub fn write_executable(
     push16(inout header, Shdr::Bytes);
     push16(inout header, wrapping_u16(shnum));
     push16(inout header, wrapping_u16(sub(shnum, 1)));
-    let ok = r#out.try_copy_from(0, in header.as_slice());
+    let ok = r#out.try_copy_from(base, in header.as_slice());
     let mut k: u64 = 0;
     for seg in load_segments(secs.len()) {
         let placement = match placements.try_get(k) {
@@ -363,11 +378,10 @@ pub fn write_executable(
         push64(inout phdr, placement.file_bytes);
         push64(inout phdr, placement.mem_bytes);
         push64(inout phdr, Page::Bytes);
-        let ok2 = r#out
-            .try_copy_from(add(Ehdr::Bytes, wrapping_mul(k, Phdr::Bytes)), in phdr.as_slice());
+        let at = add(base, add(Ehdr::Bytes, wrapping_mul(k, Phdr::Bytes)));
+        let ok2 = r#out.try_copy_from(at, in phdr.as_slice());
         k = add(k, 1);
     }
-    r#out
 }
 
 // A section header with an address (`elf::write_executable`'s
