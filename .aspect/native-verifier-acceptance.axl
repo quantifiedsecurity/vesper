@@ -441,6 +441,41 @@ fn count(n:u64)->u64 ensures result==7 {
 }
 """ % _TAIL_HELPER_STEP
 
+_EFFECTFUL_RECURSIVE_STEP = "walk(rank-%1)"
+_EFFECTFUL_RECURSIVE_UNWIND = "Trace::emit(rank+%2)"
+_EFFECTFUL_RECURSION = """linear effect Trace {fn emit(payload:u64)->u64;}
+fn walk(rank:u64)->u64 eff [Trace] {
+    if rank==0 {0u64} else {
+        let pre=Trace::emit(rank);
+        let child=%s;
+        let post=%s;
+        child
+    }
+}
+fn run()->u64 ensures result==30 {
+    handle Trace state logged=0u64 in {walk(2u64)} with {
+        return (value,log)=>log,
+        emit(payload,prior,resume)=>resume(payload,prior+%%prior+%%payload),
+    }
+}
+""" % (_EFFECTFUL_RECURSIVE_STEP, _EFFECTFUL_RECURSIVE_UNWIND)
+
+_AFFINE_RECURSIVE_STATE = "prior+%1"
+_AFFINE_RECURSION = """linear effect Tick {fn next()->u64;}
+fn repeat(rank:u64)->u64 eff [Tick] {
+    if rank==0 {rank} else {
+        Tick::next();
+        repeat(rank-%%1)
+    }
+}
+fn count(n:u64)->u64 ensures result==n+%%3 {
+    handle Tick state counter=3u64 in {repeat(n)} with {
+        return (value,end)=>end,
+        next(prior,resume)=>resume(prior,%s),
+    }
+}
+""" % _AFFINE_RECURSIVE_STATE
+
 _WORD_STABILITY = """fn masked(x:u8)->u8
     ensures result==(x & 15)
 {
@@ -683,6 +718,14 @@ def _corpus_outcomes(ctx, root, binary, artifact, directory):
     lost_second_effect_update = _MULTIROW_HANDLER_HELPER.replace(_SECOND_ACTIVE_EFFECT, "resume(2u64,previous)")
     reversed_helper_arguments = _ORDERED_HELPER_ARGUMENTS.replace(_ORDERED_HELPER_RESULT, "(left-%right)+%previous")
     nondecreasing_helper = _RECURSIVE_HELPER.replace(_TAIL_HELPER_STEP, "descend(rank,value)")
+    changed_recursive_unwind = _EFFECTFUL_RECURSION.replace(_EFFECTFUL_RECURSIVE_UNWIND, "Trace::emit(rank)")
+    bounded_symbolic_recursion = _EFFECTFUL_RECURSION.replace(
+        "fn run()->u64 ensures result==30",
+        "fn run(n:u64)->u64 requires n<=2 ensures (result & 1)==0",
+    ).replace("walk(2u64)", "walk(n)").replace("prior+%prior+%payload", "prior+%1")
+    reachable_recursive_cutoff = _EFFECTFUL_RECURSION.replace("walk(2u64)", "walk(9u64)")
+    stalled_effectful_recursion = _EFFECTFUL_RECURSION.replace(_EFFECTFUL_RECURSIVE_STEP, "walk(rank)")
+    changed_affine_recursion = _AFFINE_RECURSION.replace(_AFFINE_RECURSIVE_STATE, "prior+%2")
     fixtures = [
         ("nested_result.ves", _NESTED_RESULT, [_VERIFIED], "", "", False),
         ("nested_result_mutant.ves", _NESTED_RESULT.replace("Flag::On => true", "Flag::On => false"), [_REFUTED], _POSTCONDITION, "ensures result", False),
@@ -745,6 +788,13 @@ def _corpus_outcomes(ctx, root, binary, artifact, directory):
         ("helper_ordered_arguments_reversed.ves", reversed_helper_arguments, [_REFUTED], _POSTCONDITION, "ensures result==4", False),
         ("helper_recursive_countdown.ves", _RECURSIVE_HELPER, [_VERIFIED], "", "", False),
         ("helper_recursive_without_decrease.ves", nondecreasing_helper, [_INVALID], "", "", False),
+        ("effectful_recursive_unwind.ves", _EFFECTFUL_RECURSION, [_VERIFIED], "", "", False),
+        ("effectful_recursive_unwind_mutant.ves", changed_recursive_unwind, [_REFUTED], _POSTCONDITION, "ensures result==30", False),
+        ("effectful_recursive_symbolic_bound.ves", bounded_symbolic_recursion, [_VERIFIED], "", "", False),
+        ("effectful_recursive_reachable_cutoff.ves", reachable_recursive_cutoff, [_UNKNOWN], "", "", False),
+        ("effectful_recursive_without_decrease.ves", stalled_effectful_recursion, [_INVALID], "", "", False),
+        ("effectful_recursive_affine_state.ves", _AFFINE_RECURSION, [_VERIFIED], "", "", False),
+        ("effectful_recursive_affine_mutant.ves", changed_affine_recursion, [_REFUTED], _POSTCONDITION, "ensures result==n+%3", False),
         ("masked.ves", _WORD_STABILITY, [_VERIFIED], "", "", True),
         ("finite_map.ves", _FINITE_MAP, [_VERIFIED], "", "", False),
         ("division_fault.ves", _DIVISION_FAULT, [_REFUTED], _POSTCONDITION, "x / y", False),

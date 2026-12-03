@@ -3,7 +3,10 @@
 use @vesper/coma::contract::{INVARIANT_REFUTED, DECREASES_REFUTED, REFUTED, UNKNOWN};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Op, Lit, Pat, Tag, Term};
 use @vesper/check-data::types::{TyKind, TyPass};
-use @vesper/place-ir-lower::lower::{L, verification_handler_state};
+use @vesper/place-ir-lower::lower::{
+    L, MAX_SCALAR_RECURSIVE_STEPS, VERIFICATION_RECURSION_BOUND, VERIFICATION_RECURSIVE_CUTOFF,
+    verification_handler_state
+};
 use @vesper/sundance::bitvec::{Builder, select_word};
 use @vesper/cert::bitvec::check_select;
 use @vesper/sundance::word_proof::{
@@ -54,6 +57,13 @@ const MAX_BLOCK_VISITS: u64 = 64;
 const MAX_NESTED_REGION_RANK: u64 = 64;
 const MAX_CHARGED_LOOP_DEPTH: u64 = 3;
 const EXIT_WORDS: u64 = 2;
+const EMPTY_CALL_WORDS: u64 = 4;
+const CALL_ARGUMENT_COUNT: u64 = 1;
+const CALL_ARGUMENT_WORDS: u64 = 4;
+const CALL_ARGUMENT_MODE: u64 = 2;
+const CALL_ARGUMENT_VALUE: u64 = 3;
+const CALL_ARGUMENT_ROOT: u64 = 4;
+const CALL_ARGUMENT_PATH: u64 = 5;
 const HEADER_WORDS: u64 = 4;
 const INCOMING_WORDS: u64 = 2;
 const BRANCH_WORDS: u64 = 3;
@@ -135,6 +145,61 @@ struct State {
 }
 fn source_position(in state: State, offset: u64) -> u64 {
     wrapping_add(state.body_offset, wrapping_sub(offset, state.projected_body))
+}
+
+fn recursion_marker(in l: L, inst: InstRow, in marker: Str, arity: u64) -> bool {
+    let arguments = wrapping_mul(arity, CALL_ARGUMENT_WORDS);
+    let types = wrapping_add(inst.a, wrapping_add(CALL_ARGUMENT_MODE, arguments));
+    let capability = wrapping_add(types, 1);
+    inst.n == wrapping_add(EMPTY_CALL_WORDS, arguments)
+        && l.program.tag(inst.a) == Tag::Name
+        && l.ctx.names.spells(wrapping_u32(l.program.op(inst.a)), in marker.as_bytes())
+        && l.program.tag(wrapping_add(inst.a, CALL_ARGUMENT_COUNT)) == Tag::Raw
+        && l.program.op(wrapping_add(inst.a, CALL_ARGUMENT_COUNT)) == arity
+        && l.program.tag(types) == Tag::Raw
+        && l.program.op(types) == 0
+        && l.program.tag(capability) == Tag::OptName
+        && l.program.op(capability) == 0
+}
+
+fn check_recursion_bound(
+    in l: L,
+    inout state: State,
+    inout g: Builder,
+    inout safety: ChunkSeq[Goal],
+    inst: InstRow,
+    enabled: u64
+) -> Option[bool] {
+    let mode = wrapping_add(inst.a, CALL_ARGUMENT_MODE);
+    let value = wrapping_add(inst.a, CALL_ARGUMENT_VALUE);
+    let root = wrapping_add(inst.a, CALL_ARGUMENT_ROOT);
+    let path = wrapping_add(inst.a, CALL_ARGUMENT_PATH);
+    if l.program.tag(mode) != Tag::Raw
+        || l.program.op(mode) != TyPass::In
+        || l.program.tag(value) != Tag::Value
+        || l.program.tag(root) != Tag::OptName
+        || l.program.op(root) != 0
+        || l.program.tag(path) != Tag::Path
+        || l.program.op(path) != 0
+        || !matches_word(in l, widen_u64(inst.ty), state.width, state.signed)
+    {
+        return Option::None;
+    }
+    let rank = ssa(in state.keys, in state.words, l.program.op(value))?;
+    let limit = self::word_region::constant_word(MAX_SCALAR_RECURSIVE_STEPS, state.falsity);
+    let exceeds = predicate(inout g, in limit, in rank, true)?;
+    let origin = widen_u64(inst.s0);
+    let (start, end) = if origin >= state.projected_body {
+        (source_position(in state, origin), source_position(in state, widen_u64(inst.s1)))
+    } else {
+        (state.body_offset, state.body_offset)
+    };
+    if !obligation(inout g, inout safety, enabled, opposite(exceeds), start, end, UNKNOWN) {
+        return Option::None;
+    }
+    state.keys.push(widen_u64(inst.dest));
+    state.words.push(sink rank);
+    Option::Some(true)
 }
 pub fn typed_width(in l: L, ty: u64) -> u64 {
     if ty >= l.ctx.types.nodes.len() {
@@ -1867,6 +1932,27 @@ fn path(
     for i in block.i0..wrapping_add(block.i0, block.ic) {
         let inst = l.program.inst(i);
         if inst.op == Op::Call {
+            if recursion_marker(in l, inst, in VERIFICATION_RECURSION_BOUND, 1) {
+                if check_recursion_bound(in l, inout state, inout g, inout safety, inst, enabled)
+                    != Option::Some(true)
+                {
+                    return Option::None;
+                }
+                continue;
+            }
+            if recursion_marker(in l, inst, in VERIFICATION_RECURSIVE_CUTOFF, 0) {
+                // Lowering emits the bound at entry and checks the zero guard and
+                // exact decrement on each recursive edge before emitting a cutoff.
+                if !matches_word(in l, widen_u64(inst.ty), state.width, state.signed) {
+                    return Option::None;
+                }
+                enabled = state.falsity;
+                let mut bits = ChunkSeq::new[u64]();
+                bits.resize(state.width, state.falsity);
+                state.keys.push(widen_u64(inst.dest));
+                state.words.push(sink bits);
+                continue;
+            }
             if region_call(in l, inout state, inout g, inout safety, inst, enabled, loop_scope)
                 != Option::Some(true)
             {

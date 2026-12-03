@@ -40,7 +40,7 @@ copy struct ScalarForwarder {
     row_end: u64,
     edge_start: u64,
     edge_end: u64,
-    recursive_tail: Option[u64],
+    recursive_call: Option[u64],
     arity: u64,
     first: u64,
     after: u64,
@@ -49,13 +49,18 @@ copy struct ScalarForwarder {
 
 copy enum ForwardTarget {
     ForwardedOperation(u32, u32, u64),
-    ForwardedFunction(u32, u64, u64)
+    ForwardedFunction(u32, u64, ForwardSite)
+}
+
+copy struct ForwardSite {
+    position: u64,
+    statement: Option[u64]
 }
 
 copy struct ForwardCall {
     name: u32,
     effect: Option[u32],
-    position: u64,
+    site: ForwardSite,
     parentheses: u64,
     braces: u64,
     arity: u64
@@ -402,18 +407,45 @@ fn scalar_body_token(token: u8) -> bool {
 fn forwarder_body(
     inout p: Parser,
     in src: Slice[u8],
+    in protected: ChunkSeq[u32],
     inout edges: ChunkSeq[ForwardTarget]
 ) -> bool {
     let mut braces = 1u64;
     let mut parentheses = 0u64;
+    let mut statement = p.pos;
     let mut calls = ChunkSeq::new[ForwardCall]();
     while braces != 0 {
         let token = kind(in p);
         if token == k_eof() {
             return false;
         }
+        if token == k_semi() && braces == 1 && parentheses == 0 {
+            advance(inout p);
+            statement = p.pos;
+            continue;
+        }
+        if token == k_let() && protected.len() != 0 {
+            advance(inout p);
+            if kind(in p) != k_lower() || spells(in p, in src, in "mut") {
+                return false;
+            }
+            let binding = token_sym(in p.tokens, p.pos);
+            for formal in protected {
+                if formal == binding {
+                    return false;
+                }
+            }
+            continue;
+        }
         if token == k_upper() || token == k_lower() {
-            let position = p.pos;
+            let site = ForwardSite {
+                position: p.pos,
+                statement: if braces == 1 && parentheses == 0 {
+                    Option::Some(statement)
+                } else {
+                    Option::None
+                }
+            };
             let effect = if token == k_upper() {
                 let symbol = token_sym(in p.tokens, p.pos);
                 advance(inout p);
@@ -431,7 +463,7 @@ fn forwarder_body(
                 calls.push(ForwardCall {
                     name: callee,
                     effect: effect,
-                    position: position,
+                    site: site,
                     parentheses: parentheses,
                     braces: braces,
                     arity: if kind(in p) == k_r_paren() { 0 } else { 1 }
@@ -476,7 +508,7 @@ fn forwarder_body(
                         Option::Some(effect) =>
                             ForwardTarget::ForwardedOperation(effect, call.name, call.arity),
                         Option::None =>
-                            ForwardTarget::ForwardedFunction(call.name, call.arity, call.position),
+                            ForwardTarget::ForwardedFunction(call.name, call.arity, call.site),
                     });
                 }
             }
@@ -513,9 +545,9 @@ fn take_forward_literal(inout p: Parser, in src: Slice[u8], value: u64) -> bool 
     true
 }
 
-// The nonzero arm may make only the same tail call with its first parameter
-// decremented. Record its token so other self calls still fail cycle checks.
-fn recursive_tail(
+// Only the nonzero arm may call itself. Record the exact statement-level
+// call so all other call dependencies still pass the ordinary graph checks.
+fn guarded_self_call(
     inout p: Parser,
     in src: Slice[u8],
     function: u32,
@@ -530,15 +562,53 @@ fn recursive_tail(
     {
         return Option::None;
     }
-    let mut base_edges = ChunkSeq::new[ForwardTarget]();
-    if !forwarder_body(inout p, in src, inout base_edges)
+    let mut arm_edges = ChunkSeq::new[ForwardTarget]();
+    let no_protection = ChunkSeq::new[u32]();
+    if !forwarder_body(inout p, in src, in no_protection, inout arm_edges)
         || !take(inout p, k_else())
         || !take(inout p, k_l_brace())
     {
         return Option::None;
     }
-    let position = p.pos;
-    if !forward_name(inout p, function) || !take(inout p, k_l_paren()) {
+    for edge in arm_edges {
+        if let ForwardTarget::ForwardedFunction(callee, _, _) = edge {
+            if callee == function {
+                return Option::None;
+            }
+        }
+    }
+    arm_edges.clear();
+    if !forwarder_body(inout p, in src, in formals, inout arm_edges) || kind(in p) != k_r_brace() {
+        return Option::None;
+    }
+    let mut chosen: Option[ForwardSite] = Option::None;
+    for edge in arm_edges {
+        if let ForwardTarget::ForwardedFunction(callee, _, site) = edge {
+            if callee == function {
+                if chosen != Option::None {
+                    return Option::None;
+                }
+                chosen = Option::Some(site);
+            }
+        }
+    }
+    let site = chosen?;
+    let statement = site.statement?;
+    let tail = statement == site.position;
+    p.pos = statement;
+    if !tail {
+        if !take(inout p, k_let()) {
+            return Option::None;
+        }
+        let binding = name(inout p, k_lower())?;
+        if take(inout p, k_colon()) && !take_word(inout p, in src, in SCALAR_TYPE) {
+            return Option::None;
+        }
+        if !take(inout p, k_eq()) {
+            return Option::None;
+        }
+    }
+    if p.pos != site.position || !forward_name(inout p, function) || !take(inout p, k_l_paren()) {
         return Option::None;
     }
     let explicit_in = take(inout p, k_in());
@@ -559,10 +629,11 @@ fn recursive_tail(
         }
     }
     let trailing = take(inout p, k_comma());
-    if !take(inout p, k_r_paren()) || !take(inout p, k_r_brace()) || kind(in p) != k_r_brace() {
+    let terminator = if tail { k_r_brace() } else { k_semi() };
+    if !take(inout p, k_r_paren()) || kind(in p) != terminator {
         return Option::None;
     }
-    Option::Some(position)
+    Option::Some(site.position)
 }
 
 fn forwarding_function(
@@ -603,11 +674,14 @@ fn forwarding_function(
     }
     let pos = p.pos;
     let end = p.last_end;
-    let tail = recursive_tail(inout p, in src, function, in formals);
+    let recursive_call = guarded_self_call(inout p, in src, function, in formals);
     p.pos = pos;
     p.last_end = end;
     let edge_start = edges.len();
-    if !forwarder_body(inout p, in src, inout edges) || edges.len() == edge_start {
+    let no_protection = ChunkSeq::new[u32]();
+    if !forwarder_body(inout p, in src, in no_protection, inout edges)
+        || edges.len() == edge_start
+    {
         edges.truncate(edge_start);
         return Option::None;
     }
@@ -617,7 +691,7 @@ fn forwarding_function(
         row_end: rows.len(),
         edge_start: edge_start,
         edge_end: edges.len(),
-        recursive_tail: tail,
+        recursive_call: recursive_call,
         arity: arity,
         first: first,
         after: p.pos,
@@ -676,7 +750,7 @@ fn resolve_forwarder(
                     return Option::None;
                 }
             },
-            ForwardTarget::ForwardedFunction(function, arity, position) => {
+            ForwardTarget::ForwardedFunction(function, arity, site) => {
                 let candidate = functions.try_get(widen_u64(function))?;
                 if candidate == 0 {
                     return Option::None;
@@ -687,7 +761,7 @@ fn resolve_forwarder(
                     return Option::None;
                 }
                 if index == visit.function_index
-                    && forwarder.recursive_tail == Option::Some(position)
+                    && forwarder.recursive_call == Option::Some(site.position)
                 {
                     continue;
                 }
