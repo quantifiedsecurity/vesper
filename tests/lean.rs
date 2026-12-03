@@ -89,6 +89,48 @@ fn enum_match() {
         "fn main() -> i64 { let x: Option[i64] = Some(42); match x { Some(v) => v, None => 0, } }",
     );
 }
+
+#[test]
+fn replace_through_checked_sequence_view() {
+    validates(
+        "fn replace_at[V: mod affine](inout xs: ChunkSeq[V], i: u64, sink v: V) -> Option[V] {
+            match xs.try_get_mut(i) {
+                Option::Some(slot) => Option::Some(replace(inout slot, sink v)),
+                Option::None => Option::None,
+            }
+        }
+        fn main() -> bool {
+            let mut xs = ChunkSeq::new[u64]();
+            xs.push(7);
+            xs.push(13);
+            let old = replace_at(inout xs, 1, 21);
+            let missing = replace_at(inout xs, 2, 99);
+            old == Option::Some(13) && missing == Option::None &&
+                xs.len() == 2 && xs.try_get(0) == Option::Some(7) &&
+                xs.try_get(1) == Option::Some(21)
+        }",
+    );
+}
+
+#[test]
+fn unsupported_mutable_sequence_view_refuses_extraction() {
+    let parsed = parser::parse(
+        "fn unsupported(inout xs: ChunkSeq[u64], i: u64) {
+            match xs.try_get_mut(i) {
+                Option::Some(slot) => { slot = 42; },
+                Option::None => (),
+            }
+        }",
+    );
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    assert!(
+        lean::extract(&checked.world)
+            .unwrap_err()
+            .contains("replacing a ChunkSeq element through a mutable view")
+    );
+}
 #[test]
 fn struct_destructure() {
     validates(

@@ -1,4 +1,8 @@
 //! Flat syntax transport, recovery and the Vesper-only region adapter.
+#[path = "fixtures/self_host/parser_sparse.rs"]
+mod parser_sparse;
+#[path = "fixtures/self_host/parser_token_frame.rs"]
+mod parser_token_frame;
 #[path = "fixtures/self_host/driver.rs"]
 mod support;
 use support::*;

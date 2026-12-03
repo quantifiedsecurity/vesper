@@ -66,6 +66,26 @@ fn move_last_key[K: mod copy](inout keys: ChunkSeq[K], hole: u64, last: u64) {
     keys.pop();
 }
 
+fn replace_binding[V: mod affine](inout values: ChunkSeq[V], e: u64, sink v: V) -> Option[V] {
+    match values.try_get_mut(e) {
+        Option::Some(slot) => Option::Some(replace(inout slot, sink v)),
+        Option::None => Option::None,
+    }
+}
+
+fn remove_binding[V: mod affine](inout values: ChunkSeq[V], e: u64, last: u64) -> Option[V] {
+    match values.pop() {
+        Option::Some(moved) => {
+            if e == last {
+                Option::Some(moved)
+            } else {
+                replace_binding(inout values, e, sink moved)
+            }
+        },
+        Option::None => Option::None,
+    }
+}
+
 // The builtin `Hash` (FNV-style, deterministic) with its bits mixed so
 // that the low bits used for probing depend on every input bit.
 // @verify requires h == 0
@@ -249,17 +269,14 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
     // @verify requires forall(|a: K, b: K| a.eq(b) ==> b.eq(a) && a.hash() == b.hash())
     // @verify requires forall(|a: K, b: K, c: K| a.eq(b) && b.eq(c) ==> a.eq(c))
     // @verify ensures self.index_valid()
-    // @verify ensures self.vals.try_get(self.position(k)) == Option::Some(old(v))
-    // @verify ensures result == old(self.vals.try_get(self.position(k)))
+    // @verify ensures self.vals.try_get(self.position(k)) =~= Option::Some(old(v))
+    // @verify ensures result =~= old(self.vals.try_get(self.position(k)))
     pub fn insert(inout self, k: K, sink v: V) -> Option[V] {
         let h = mix(k.hash());
         let s = self.find_slot(k, h);
         if s != none_id() {
             let e = wrapping_sub(at(in self.slots.as_slice(), s, 1), 1);
-            return match self.vals.try_get_mut(e) {
-                Option::Some(slot) => Option::Some(replace(inout slot, sink v)),
-                Option::None => Option::None,
-            };
+            return replace_binding(inout self.vals, e, sink v);
         }
         let capacity = wrapping_add(self.mask, 1);
         let grown = rebuild_capacity(capacity, self.keys.len(), self.tombs);
@@ -298,10 +315,9 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
     // @verify requires forall(|a: K, b: K, c: K| a.eq(b) && b.eq(c) ==> a.eq(c))
     // @verify ensures self.index_valid()
     // @verify ensures !self.contains_key(k)
-    // @verify ensures result == old(self.vals.try_get(self.position(k)))
-    // @verify ensures forall(|q: K| !q.eq(k)
-    // @verify         ==> self.vals.try_get(self.position(q))
-    // @verify         == old(self.vals.try_get(self.position(q))))
+    // @verify ensures result =~= old(self.vals.try_get(self.position(k)))
+    // @verify ensures forall(|q: K| !q.eq(k) ==> self.vals.try_get(self.position(q))
+    // @verify         =~= old(self.vals.try_get(self.position(q))))
     pub fn remove(inout self, k: K) -> Option[V] {
         let h = mix(k.hash());
         let s = self.find_slot(k, h);
@@ -321,19 +337,7 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
         move_last_key(inout self.keys, e, last);
         self.hashes.pop();
         // The last value moves into the hole and the removed one out.
-        match self.vals.pop() {
-            Option::Some(moved) => {
-                if e == last {
-                    Option::Some(moved)
-                } else {
-                    match self.vals.try_get_mut(e) {
-                        Option::Some(slot) => Option::Some(replace(inout slot, sink moved)),
-                        Option::None => Option::None,
-                    }
-                }
-            },
-            Option::None => Option::None,
-        }
+        remove_binding(inout self.vals, e, last)
     }
 
     // Remove every entry.

@@ -2,17 +2,38 @@
 
 load("./bounded-stdio.axl", "utf8")
 load("./lib/bazel_exec.axl", "VESPER", "executable")
-load("./lib/process.axl", "capture", "check")
+load("./lib/process.axl", "capture", "command")
 
 _COLLECTIONS = "packages/vesper-std/collections/src/"
 _COMPILER = "packages/vesper-compiler/src/"
 _PROOFS = "tests/fixtures/lean_extract/"
 _FLAT = _COLLECTIONS + "flat_table.ves"
 _BTREE = _COLLECTIONS + "btree_edit.ves"
+_SORT = "packages/vesper-std/sort/src/"
 _VERIFY_TIMEOUT_SECONDS = 180
 _AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
-_MODELS = ["lean/CompilerDeclarationTraversal.lean", "lean/SortRunComposition.lean"]
+_MODELS = [
+    ("CompilerDeclarationTraversal", ["CheckerInput.check_normal_return"]),
+    ("SortRunComposition", ["StableExecution.contract", "insertion_frame", "merge_frame"]),
+    ("IntrosortPartition", ["partition", "partition_terminates", "quick_correct", "Heap.heapsort", "Heap.range", "Heap.child_words", "Heap.offset_word"]),
+    ("FlatTableDenseEdits", ["physical_placement", "physical_removal", "physical_rebuild"]),
+]
+_LINKED_MEMBERS = [
+    (_SORT + "stable.ves", "stable_sort", "Vesper.SortRunComposition.StableExecution.contract", "stable_merge_refines_the_left_biased_merge_step"),
+    (_SORT + "unstable.ves", "sort", "Vesper.IntrosortPartition.quick_correct", "unstable_partition_refines_the_scan_and_exchange_steps"),
+    (_COMPILER + "check_driver.ves", "c_check", "Vesper.CompilerDeclarationTraversal.CheckerInput.check_normal_return", "validator_trace::steps::declaration_steps_refine_the_traversal_model"),
+]
+_TYPED_PACKAGES = {
+    "owning_collections": ["packages/vesper-std/collections"],
+    "self_host_check": ["packages/vesper-compiler"],
+    "self_host_parse": ["packages/vesper-compiler"],
+    "std_sort": ["packages/vesper-std/sort"],
+}
 _TYPED_CHECKS = [
+    ("owning_collections", [
+        "btree_replace::equal_arm_replaces_and_returns_the_matching_binding",
+        "flat_steps::flat_table_probe_and_rebuild_steps",
+    ], ["tests/fixtures/collections/btree_replace.rs", "tests/fixtures/collections/flat_steps.rs"]),
     ("self_host_check", [
         "validator_trace::every_normal_checker_path_completes_the_validators_in_order",
         "validator_trace::steps::declaration_steps_refine_the_traversal_model",
@@ -22,7 +43,28 @@ _TYPED_CHECKS = [
     ("std_sort", [
         "stable_merge_refines_the_left_biased_merge_step",
         "unstable_heap_and_pivot_helpers_preserve_permutations",
-    ], ["tests/fixtures/sort/merge_step.rs", "tests/fixtures/sort/swap_permutation.rs"]),
+        "unstable_partition_refines_the_scan_and_exchange_steps",
+    ], [
+        "tests/fixtures/sort/merge_step.rs",
+        "tests/fixtures/sort/swap_permutation.rs",
+        "tests/fixtures/sort/partition_steps.rs",
+        "tests/fixtures/sort/heap_steps.rs",
+        "tests/fixtures/sort/stable_schedule.rs",
+    ]),
+    ("self_host_parse", [
+        "parser_sparse::production_handler_implements_the_sparse_table",
+        "parser_token_frame::parser_preserves_the_lexed_token_columns",
+        "production_handler_preserves_parser_postconditions",
+    ], [
+        "tests/fixtures/self_host/parser_sparse.rs",
+        "tests/fixtures/self_host/parser_token_frame.rs",
+        "tests/fixtures/self_host/parser_poststate.ves",
+        "tests/fixtures/self_host/driver.rs",
+    ]),
+    ("lean", [
+        "replace_through_checked_sequence_view",
+        "unsupported_mutable_sequence_view_refuses_extraction",
+    ], ["src/lean.rs", "src/seq/lean.rs"]),
 ]
 
 # Each group is a self-contained extraction unit. Keep dependency order
@@ -34,8 +76,11 @@ _CASES = [
     (_PROOFS + "flat_table_keys.proofs.lean", ["Vesper.moved_keys_at"], [
         (_FLAT, "fn", ["move_last_key"]),
     ]),
-    (_PROOFS + "btree_arenas.proofs.lean", ["BTreeArenas.append_binding", "BTreeArenas.write_entry"], [
-        (_BTREE, "fn", ["write_leaf_entry", "push_value"]),
+    (_PROOFS + "flat_table_values.proofs.lean", ["Vesper.replace_binding_exact", "Vesper.remove_binding_exact"], [
+        (_FLAT, "fn", ["replace_binding", "remove_binding"]),
+    ]),
+    (_PROOFS + "btree_arenas.proofs.lean", ["BTreeArenas.append_binding", "BTreeArenas.write_entry", "BTreeArenas.replace_entry", "BTreeArenas.replace_found", "BTreeArenas.split_links"], [
+        (_BTREE, "fn", ["none_id", "at", "write_leaf_entry", "push_value", "replace_value", "link_leaf_after"]),
     ]),
     (_PROOFS + "stable_run_end.proofs.lean", ["Vesper.run_end_exact", "Vesper.run_end_progress"], [
         ("packages/vesper-std/sort/src/stable.ves", "fn", ["min_u64", "run_end"]),
@@ -51,7 +96,40 @@ _CASES = [
     ("tests/fixtures/self_host/parser_recovery.lean", ["ParserAttachment.recovery_is_negative"], [
         (_COMPILER + "driver.ves", "fn", ["result_code_scale", "encode"]),
     ]),
+    ("tests/fixtures/self_host/parser_sparse.lean", ["ParserSparse.slot_selected", "ParserSparse.source_widths", "ParserSparse.syntax_run_store"], [
+        (_COMPILER + "syntax_buffer.ves", "fn", ["syntax_level_1_slot_cells", "syntax_level_2_slot_cells", "syntax_level_3_slot_cells", "syntax_level_4_slot_cells", "syntax_buffer_cells"]),
+        (_COMPILER + "syntax_buffer.ves", "struct", ["SyntaxSlots"]),
+        (_COMPILER + "syntax_buffer.ves", "fn", ["syntax_slot"]),
+    ]),
+    ("tests/fixtures/self_host/parser_stream.lean", ["ParserStream.lexed_count_and_eof_kind"], [
+        (_COMPILER + "lexer.ves", "fn", ["max_tokens", "eof_kind"]),
+        (_COMPILER + "syntax_tree.ves", "fn", ["syntax_token_budget"]),
+    ]),
 ]
+
+def _run_audit(ctx, vesper, argv, root, lean, theorems):
+    argv = argv + ["--lean", lean, "--timeout", str(_VERIFY_TIMEOUT_SECONDS), "--json"]
+    for name in theorems:
+        argv.extend(["--theorem", name])
+    for axiom in _AXIOMS:
+        argv.extend(["--allow-axiom", axiom])
+    ctx.std.io.stderr.write("Checking " + ", ".join(theorems) + "\n")
+    return json.decode(capture(ctx, vesper, argv, root))
+
+def _theorems(audit, expected):
+    if not audit["accepted"] or not audit["kernel_replayed"] or audit["forbidden_axioms"]:
+        fail("Kernel audit rejected: " + ", ".join(expected))
+    checked = [dict(name = t["name"], axioms = t["axioms"]) for t in audit["theorems"]]
+    if sorted([t["name"] for t in checked]) != sorted(expected):
+        fail("Missing audited theorem: " + ", ".join(expected))
+    return checked
+
+def _declaration(ctx, root, wasmtime, artifact, path, kind, name, size):
+    offsets = capture(ctx, wasmtime, ["run", "--allow-precompiled", "--dir", root + "::.", artifact, "--locate", path, name, kind], root)
+    start, body, end = [int(n) for n in offsets.split()]
+    if not (0 <= start and start < body and body < end and end <= size):
+        fail("Invalid source span for " + name)
+    return dict(path = path, kind = kind, name = name, start = start, end = end)
 
 def replay_refinements(ctx, root, work, wasmtime, artifact):
     vesper = ctx.std.env.var("VESPER_BIN") or executable(ctx, root, VESPER)
@@ -66,56 +144,75 @@ def replay_refinements(ctx, root, work, wasmtime, artifact):
                 blobs[path] = capture(ctx, "git", ["hash-object", "--", path], root).strip()
             source = bytes(ctx.std.fs.read_to_string(root + "/" + path))
             for name in names:
-                offsets = capture(ctx, wasmtime, ["run", "--allow-precompiled", "--dir", root + "::.", artifact, "--locate", path, name, kind], root)
-                start, body, end = [int(n) for n in offsets.split()]
-                if not (0 <= start and start < body and body < end and end <= len(source)):
-                    fail("Invalid source span for " + name)
-                fragments.append(utf8(source[start:end]))
-                declarations.append(dict(path = path, kind = kind, name = name, start = start, end = end))
+                declaration = _declaration(ctx, root, wasmtime, artifact, path, kind, name, len(source))
+                fragments.append(utf8(source[declaration["start"]:declaration["end"]]))
+                declarations.append(declaration)
         unit = work + "/refinement.ves"
         ctx.std.fs.write(unit, "\n\n".join(fragments) + "\n")
-        argv = ["verify", unit, "--extract", "--proofs", root + "/" + proof, "--lean", lean, "--timeout", str(_VERIFY_TIMEOUT_SECONDS), "--json"]
-        for name in theorems:
-            argv.extend(["--theorem", name])
-        for axiom in _AXIOMS:
-            argv.extend(["--allow-axiom", axiom])
-        ctx.std.io.stderr.write("Checking " + ", ".join(theorems) + "\n")
-        result = json.decode(capture(ctx, vesper, argv, root))
-        audit = result["audit"]
-        if result["status"] != "kernel_checked" or not audit["accepted"] or not audit["kernel_replayed"] or audit["forbidden_axioms"]:
+        result = _run_audit(ctx, vesper, ["verify", unit, "--extract", "--proofs", root + "/" + proof], root, lean, theorems)
+        if result["status"] != "kernel_checked":
             fail("Extraction proof rejected: " + proof)
-        checked = [dict(name = t["name"], axioms = t["axioms"]) for t in audit["theorems"]]
-        if sorted([t["name"] for t in checked]) != sorted(theorems):
-            fail("Missing audited theorem: " + proof)
         blobs[proof] = capture(ctx, "git", ["hash-object", "--", proof], root).strip()
         cases.append(dict(
             proofs = proof,
             declarations = declarations,
             status = result["status"],
-            theorems = checked,
+            theorems = _theorems(result["audit"], theorems),
             source_blake3 = result["source_blake3"],
             lean_model_blake3 = result["lean_model_blake3"],
             totality = result["totality"],
             omitted_executable_definitions = result["omitted_executable_definitions"],
         ))
-    for model in _MODELS:
-        check(ctx, lean, ["-DwarningAsError=true", model], root)
+    checked_models = []
+    for module, names in _MODELS:
+        model = "lean/" + module + ".lean"
+        output = work + "/" + module + ".olean"
+        checked_model = command(ctx, lean, ["--root=lean", "-DwarningAsError=true", "-o", output, model], root).stdout("piped").stderr("piped").spawn().wait_with_output()
+        if not checked_model.status.success:
+            ctx.std.io.stderr.write(checked_model.stdout)
+            ctx.std.io.stderr.write(checked_model.stderr)
+            fail("Lean model rejected: " + model)
         blobs[model] = capture(ctx, "git", ["hash-object", "--", model], root).strip()
+        theorems = ["Vesper." + module + "." + name for name in names]
+        result = _run_audit(ctx, vesper, ["proof-audit", module, "--root", work], root, lean, theorems)
+        checked_models.append(dict(path = model, theorems = _theorems(result, theorems)))
     typed_checks = []
     for target, tests, fixtures in _TYPED_CHECKS:
         argv = ["test", "--locked", "-p", "vesper", "--test", target, "--", "--exact", "--format", "pretty", "--color", "never"] + tests
-        lines = capture(ctx, "cargo", argv, root).splitlines()
+        lines = capture(ctx, "cargo", argv, root, {"VESPER_LEAN": lean}).splitlines()
         for name in tests:
             if "test " + name + " ... ok" not in lines:
                 fail("Test did not report success: " + name)
-        for path in fixtures + ["tests/" + target + ".rs"]:
-            blobs[path] = capture(ctx, "git", ["hash-object", "--", path], root).strip()
-        typed_checks.append(dict(target = target, tests = tests, status = "passed"))
+        packages = _TYPED_PACKAGES.get(target, [])
+        package_sources = []
+        if packages:
+            package_sources = [
+                path
+                for path in capture(ctx, "git", ["ls-files", "-z", "--"] + packages, root).split("\x00")
+                if path.endswith((".ves", "/Loom.toml"))
+            ]
+        for path in fixtures + ["tests/" + target + ".rs"] + package_sources:
+            if path not in blobs:
+                blobs[path] = capture(ctx, "git", ["hash-object", "--", path], root).strip()
+        typed_checks.append(dict(target = target, tests = tests, fixtures = fixtures, package_sources = package_sources, status = "passed"))
+    audited_names = [t["name"] for model in checked_models for t in model["theorems"]]
+    executed_tests = [name for check in typed_checks for name in check["tests"]]
+    linked_members = []
+    for path, name, theorem, test in _LINKED_MEMBERS:
+        if theorem not in audited_names or test not in executed_tests or path not in blobs:
+            fail("Incomplete source refinement for " + name)
+        size = len(bytes(ctx.std.fs.read_to_string(root + "/" + path)))
+        linked_members.append(dict(
+            declaration = _declaration(ctx, root, wasmtime, artifact, path, "fn", name, size),
+            theorem = theorem,
+            typed_source_check = test,
+        ))
     return dict(
-        schema = "vesper.native-project-refinements/1",
+        schema = "vesper.native-project-refinements/2",
         span_units = "Zero-based UTF-8 byte offsets, end exclusive.",
         source_blobs = blobs,
         cases = cases,
-        checked_lean_models = _MODELS,
+        checked_lean_models = checked_models,
         typed_source_checks = typed_checks,
+        linked_members = linked_members,
     )

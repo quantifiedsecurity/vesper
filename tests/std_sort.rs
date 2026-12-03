@@ -673,3 +673,12 @@ fn unstable_heap_and_pivot_helpers_preserve_permutations() {
     let checked = load(Path::new("packages/vesper-std/sort"));
     swap_permutation::check(&vesper::ir::lower(&checked));
 }
+
+#[path = "fixtures/sort/partition_steps.rs"]
+mod partition_steps;
+
+#[test]
+fn unstable_partition_refines_the_scan_and_exchange_steps() {
+    let checked = load(Path::new("packages/vesper-std/sort"));
+    partition_steps::check(&vesper::ir::lower(&checked));
+}

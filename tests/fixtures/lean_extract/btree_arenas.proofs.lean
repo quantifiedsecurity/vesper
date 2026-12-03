@@ -35,4 +35,37 @@ theorem write_entry (keys : Array K) (ids : Array UInt64) (slot : UInt64)
   intro j hj
   simp [Array.getElem?_setIfInBounds_ne (Ne.symm hj)]
 
+-- The replacement returns the old payload itself, including for affine
+-- payloads and IEEE NaNs. This equality never calls a payload comparator.
+theorem replace_entry (values : Array V) (slot : UInt64) (v : V) :
+    replace_value values slot v =
+      (values[slot.toNat]?, values.setIfInBounds slot.toNat v) := by
+  by_cases bound : slot.toNat < values.size <;>
+    simp [replace_value, Id.run, pure, bound, Array.setIfInBounds]
+
+-- The typed-IR Equal arm reads the ID at the same offset it compared, then
+-- moves the new payload into that ID. Here the physical-to-logical binding
+-- premise supplies the actual value-slot index at the occupied offset.
+theorem replace_found (values : Array V) (ids : Array UInt64)
+    (offset slot : UInt64) (v previous : V)
+    (paired : ids[offset.toNat]? = some slot)
+    (occupied : values[slot.toNat]? = some previous) :
+    let (result, values') := replace_value values («at» ids offset none_id) v
+    result = some previous ∧ values'[slot.toNat]? = some v ∧
+      ∀ j, j ≠ slot.toNat → values'[j]? = values[j]? := by
+  obtain ⟨valid, _⟩ := Array.getElem?_eq_some_iff.mp occupied
+  simp [«at», paired, replace_entry, occupied, Id.run, bind, pure,
+    Array.getElem?_setIfInBounds_self_of_lt valid]
+  intro j unequal
+  exact Array.getElem?_setIfInBounds_ne (Ne.symm unequal)
+
+-- Exact frame for both cursor links, including the last-leaf sentinel.
+-- Valid allocated indices give ordinary writes. Other slots are preserved.
+theorem split_links (forward backward : Array UInt64) (leaf right next : UInt64) :
+    link_leaf_after forward backward leaf right next =
+      ((), (forward.setIfInBounds right.toNat next).setIfInBounds leaf.toNat right,
+        let prev := backward.setIfInBounds right.toNat leaf
+        if next = none_id then prev else prev.setIfInBounds next.toNat right) := by
+  by_cases last : next = none_id <;> simp [link_leaf_after, last, Id.run, pure]
+
 end BTreeArenas

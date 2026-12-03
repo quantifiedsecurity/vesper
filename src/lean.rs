@@ -3239,6 +3239,14 @@ impl Generator<'_> {
                 reference(&t)
             }
             ExprKind::Match { value, arms } => {
+                if self
+                    .world
+                    .element_views
+                    .get(&(value.span.start, value.span.end))
+                    == Some(&Pass::Inout)
+                {
+                    return self.seq_replace_view(value, arms, out);
+                }
                 let scrutinee_type = self.type_of(value).unwrap_or(Type::Infer);
                 let v = self.expr(value, out)?;
                 let t = self.temp();

@@ -46,6 +46,115 @@ pub(super) const INOUT_SLICE: &str =
     "Lean extraction does not model inout Slice arguments: they write through to their sequence";
 
 impl Generator<'_> {
+    /// Lower the single write through a checked element loan as an array
+    /// update. Save the lookup before updating and return its old option.
+    pub(super) fn seq_replace_view(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[(Pattern, Expr)],
+        out: &mut Statements,
+    ) -> Result<Term, String> {
+        const REFUSAL: &str =
+            "Lean extraction only supports replacing a ChunkSeq element through a mutable view";
+        let ExprKind::Call { callee, args, .. } = &scrutinee.kind else {
+            return Err(REFUSAL.into());
+        };
+        let (ExprKind::Field(base, method), [index]) = (&callee.kind, args.as_slice()) else {
+            return Err(REFUSAL.into());
+        };
+        if method != "try_get_mut"
+            || !self.type_of(base).is_some_and(|ty| seq::is_seq_type(&ty))
+            || !matches!(index.expr.kind, ExprKind::Name(_) | ExprKind::Literal(_))
+        {
+            return Err(REFUSAL.into());
+        }
+        let [(some, present), (none, absent)] = arms else {
+            return Err(REFUSAL.into());
+        };
+        let PatternKind::Constructor {
+            name,
+            fields,
+            named: false,
+        } = &some.kind
+        else {
+            return Err(REFUSAL.into());
+        };
+        let [(_, slot)] = fields.as_slice() else {
+            return Err(REFUSAL.into());
+        };
+        let (
+            PatternKind::Bind(slot),
+            PatternKind::Constructor {
+                name: none, fields, ..
+            },
+        ) = (&slot.kind, &none.kind)
+        else {
+            return Err(REFUSAL.into());
+        };
+        if name != "Option::Some"
+            || none != "Option::None"
+            || !fields.is_empty()
+            || !matches!(&absent.kind, ExprKind::Name(n) if n == "Option::None")
+        {
+            return Err(REFUSAL.into());
+        }
+        let ExprKind::Call { callee, args, .. } = &present.kind else {
+            return Err(REFUSAL.into());
+        };
+        let (ExprKind::Name(some), [payload]) = (&callee.kind, args.as_slice()) else {
+            return Err(REFUSAL.into());
+        };
+        let ExprKind::Call { callee, args, .. } = &payload.expr.kind else {
+            return Err(REFUSAL.into());
+        };
+        let (ExprKind::Name(replace), [target, new]) = (&callee.kind, args.as_slice()) else {
+            return Err(REFUSAL.into());
+        };
+        if some != "Option::Some"
+            || replace != "replace"
+            || self.scope.contains_key(replace)
+            || self.world.functions.contains_key(replace)
+            || target.pass != Pass::Inout
+            || new.pass != Pass::Sink
+            || !matches!(&target.expr.kind, ExprKind::Name(n) if n == slot)
+            || !matches!(&new.expr.kind, ExprKind::Name(n) if n != slot && self.scope.contains_key(n))
+        {
+            return Err(REFUSAL.into());
+        }
+
+        let array = self.expr(base, out)?;
+        let index = self.expr(&index.expr, out)?;
+        let i = self.temp();
+        let_local(out, i.clone(), nat(index), None, false);
+        let old = self.temp();
+        let_local(
+            out,
+            old.clone(),
+            Term::app(
+                global(&["GetElem?", "getElem?"]),
+                [array.clone(), reference(&i)],
+            ),
+            None,
+            false,
+        );
+        let mut update = vec![];
+        let value = self.expr(&new.expr, &mut update)?;
+        self.seq_update(
+            base,
+            Term::app(
+                global(&["Array", "setIfInBounds"]),
+                [array, reference(&i), value],
+            ),
+            &mut update,
+        )?;
+        out.push(DS::If {
+            condition: Term::app(global(&["Option", "isSome"]), [reference(&old)]),
+            yes: update,
+            no: None,
+        });
+        Ok(reference(&old))
+    }
+
     /// A checked action `do { unless ok fail; pure value }` bound to a fresh
     /// local, as the other partial operations are.
     fn seq_checked(&mut self, ok: Term, value: Term, out: &mut Statements) -> Result<Term, String> {

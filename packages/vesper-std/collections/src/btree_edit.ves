@@ -38,6 +38,30 @@ fn push_value[K: mod copy, V: mod affine](
     id
 }
 
+// Exchange the payload at a dense value slot and return its previous owner.
+fn replace_value[V: mod affine](inout values: ChunkSeq[V], id: u64, sink v: V) -> Option[V] {
+    match values.try_get_mut(id) {
+        Option::Some(slot) => Option::Some(replace(inout slot, sink v)),
+        Option::None => Option::None,
+    }
+}
+
+// Splice a newly allocated right leaf into the cursor chain.
+fn link_leaf_after(
+    inout forward: ChunkSeq[u64],
+    inout backward: ChunkSeq[u64],
+    leaf: u64,
+    right: u64,
+    next: u64
+) {
+    forward.try_set(right, next);
+    backward.try_set(right, leaf);
+    if next != none_id() {
+        backward.try_set(next, right);
+    }
+    forward.try_set(leaf, right);
+}
+
 impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
     // A new empty leaf, padded with `k`.
     fn new_leaf(inout self, k: K) -> u64 {
@@ -96,14 +120,6 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
         self.lcount.try_set(leaf, wrapping_add(n, 1));
     }
 
-    // Replace the value at position `id`; the value it held.
-    fn replace_value(inout self, id: u64, sink v: V) -> Option[V] {
-        match self.vals.try_get_mut(id) {
-            Option::Some(slot) => Option::Some(replace(inout slot, sink v)),
-            Option::None => Option::None,
-        }
-    }
-
     // Insert or replace; the previous value for `k`, if any. The value is
     // moved in, and the previous one moved out.
     // In the ghost model, btree_keys follows cursor_first and advance to the
@@ -121,7 +137,7 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
     // @verify requires btree_valid(self)
     // @verify ensures btree_valid(self)
     // @verify ensures btree_bindings(self) =~= old(btree_bindings(self)).inserted(k, old(v))
-    // @verify ensures result == old(btree_bindings(self)).get(k)
+    // @verify ensures result =~= old(btree_bindings(self)).get(k)
     // @verify ensures is_sorted(btree_keys(self))
     pub fn insert(inout self, k: K, sink v: V) -> Option[V] {
         if self.root == none_id() {
@@ -156,7 +172,7 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
             match found.cmp(k) {
                 Equal => {
                     let id = at(in self.lvids.as_slice(), wrapping_add(base, pos), none_id());
-                    return self.replace_value(id, sink v);
+                    return replace_value(inout self.vals, id, sink v);
                 },
                 _ => {},
             }
@@ -190,12 +206,7 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
         self.lcount.try_set(leaf, 8);
         self.lcount.try_set(right, 8);
         let next = self.leaf_next(leaf);
-        self.lnext.try_set(right, next);
-        self.lprev.try_set(right, leaf);
-        if next != none_id() {
-            self.lprev.try_set(next, right);
-        }
-        self.lnext.try_set(leaf, right);
+        link_leaf_after(inout self.lnext, inout self.lprev, leaf, right, next);
         if pos <= 8 {
             self.leaf_insert_at(leaf, pos, k, id);
         } else {
@@ -308,7 +319,7 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
                 if id == last {
                     Option::Some(moved)
                 } else {
-                    self.replace_value(id, sink moved)
+                    replace_value(inout self.vals, id, sink moved)
                 }
             },
             Option::None => Option::None,

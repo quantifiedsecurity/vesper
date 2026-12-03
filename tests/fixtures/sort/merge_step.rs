@@ -11,6 +11,9 @@ use vesper::{
     seq::SeqOp,
 };
 
+#[path = "stable_schedule.rs"]
+mod stable_schedule;
+
 const MERGE: &str = "vesper_2std__sort__stable__merge$mono$";
 const WRITE_NEXT: &str = "vesper_2std__sort__stable__write_1next";
 const LESS: &str = "vesper_2std__sort__unstable__lt$mono$";
@@ -294,6 +297,7 @@ pub(super) fn check(program: &Program) {
         };
         let less = format!("{LESS}{instance}");
         assert!(program.functions.contains_key(&less));
+        stable_schedule::check(program, instance);
         for left in [false, true] {
             for right in [false, true] {
                 for take_right in [false, true] {

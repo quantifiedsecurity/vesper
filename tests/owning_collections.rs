@@ -16,6 +16,12 @@ use std::{
 };
 use vesper::{check, native, packages, runtime::Runtime, seq::native_runtime};
 
+#[path = "fixtures/collections/btree_replace.rs"]
+mod btree_replace;
+
+#[path = "fixtures/collections/flat_steps.rs"]
+mod flat_steps;
+
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 struct Temp(PathBuf);

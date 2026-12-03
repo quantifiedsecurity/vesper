@@ -29,6 +29,17 @@ _REFINEMENTS = "--refinements"
 _COLLECTIONS = "packages/vesper-std/collections/src/"
 _SORT = "packages/vesper-std/sort/src/"
 _COMPILER = "packages/vesper-compiler/src/"
+_FLAT_TABLE = _COLLECTIONS + "flat_table.ves"
+_BTREE_EDIT = _COLLECTIONS + "btree_edit.ves"
+_V3_WITNESS = "replayed_v3_counterexample"
+_V5_WITNESS = "replayed_v5_counterexample"
+_VALUE_EQUALITIES = {
+    (_FLAT_TABLE, "insert"): " == ",
+    (_FLAT_TABLE, "remove"): " == ",
+    (_BTREE_EDIT, "insert"): "result == ",
+    (_SORT + "stable.ves", "stable_sort"): "s.view()[i] == ",
+    (_SORT + "unstable.ves", "sort"): "s.view()[i] == ",
+}
 _LEX_STEP = (_COMPILER + "cursor.ves", "lex_step")
 _C_FIND = (_COMPILER + "resolve_core.ves", "c_find")
 _VERIFIED_SINCE_V2 = [_LEX_STEP, _C_FIND]
@@ -123,18 +134,30 @@ def _member(ctx, root, work, wasmtime, artifact, path, name, expected, scan):
 def _package_witnesses(ctx, root, work, wasmtime, run):
     evidence = {}
     cases = [
-        ("flat-table", _COLLECTIONS + "flat_table.ves", "insert", "insert_witness"),
-        ("flat-table", _COLLECTIONS + "flat_table.ves", "remove", "remove_witness"),
-        ("ordering", _COLLECTIONS + "btree_edit.ves", "insert", "btree_insert_witness"),
-        ("ordering", _SORT + "unstable.ves", "sort", "sort_witness"),
-        ("ordering", _SORT + "stable.ves", "stable_sort", "stable_sort_witness"),
+        (_V3_WITNESS, "flat-table", _FLAT_TABLE, "insert", "insert_witness"),
+        (_V3_WITNESS, "flat-table", _FLAT_TABLE, "remove", "remove_witness"),
+        (_V3_WITNESS, "ordering", _COLLECTIONS + "btree_edit.ves", "insert", "btree_insert_witness"),
+        (_V3_WITNESS, "ordering", _SORT + "unstable.ves", "sort", "sort_witness"),
+        (_V3_WITNESS, "ordering", _SORT + "stable.ves", "stable_sort", "stable_sort_witness"),
+        (_V5_WITNESS, "flat-table", _FLAT_TABLE, "insert", "insert_nan_witness"),
+        (_V5_WITNESS, "flat-table", _FLAT_TABLE, "remove", "remove_nan_witness"),
+        (_V5_WITNESS, "ordering", _BTREE_EDIT, "insert", "btree_insert_nan_witness"),
+        (_V5_WITNESS, "ordering", _SORT + "stable.ves", "stable_sort", "stable_sort_nan_witness"),
+        (_V5_WITNESS, "ordering", _SORT + "unstable.ves", "sort", "sort_nan_witness"),
     ]
-    for fixture, path, name, entry in cases:
+    for version, fixture, path, name, entry in cases:
         package = _COUNTEREXAMPLES + fixture
         artifact = work + "/" + fixture + "-" + entry + ".wasm"
         check(ctx, ctx.std.env.current_exe(), run + [package, artifact, entry], root)
         if witness_reproduced(ctx, root, work, wasmtime, artifact, entry):
-            evidence[(path, name)] = dict(package = package, entry = entry)
+            witness = dict(package = package, entry = entry)
+            if version == _V5_WITNESS:
+                source = package + "/src/main.ves"
+                witness["source"] = source
+                witness["blob"] = capture(ctx, "git", ["hash-object", "--", source], root).strip()
+            evidence.setdefault((path, name), {})[version] = witness
+        elif version == _V5_WITNESS:
+            fail("Archived value-equality counterexample no longer reproduces: " + entry)
     return evidence
 
 def _corpus(ctx, root, work, wasmtime, artifact, scans, evidence):
@@ -152,12 +175,15 @@ def _corpus(ctx, root, work, wasmtime, artifact, scans, evidence):
         row, body = _member(ctx, root, work, wasmtime, artifact, path, name, expected, scan)
         key = (path, name)
         clauses = [c["text"] for c in row["clauses"]]
-        # V3 predates proof formatting. Its compact binder types are the only
-        # spelling differences in the archived obligations.
-        expected_clauses = [c["text"].replace(":CDecl", ": CDecl").replace(":i64", ": i64").replace(":K", ": K") for c in previous.get(key, {}).get("clauses", [])]
         additions = _SCOPE_CHANGES.get(key, [])
-        if key in previous and clauses != additions + expected_clauses:
-            fail("Source clauses differ from the scoped corpus obligation for " + name)
+        if key in previous:
+            # V3 predates proof formatting of binder types.
+            prior_clauses = [c["text"].replace(":CDecl", ": CDecl").replace(":i64", ": i64").replace(":K", ": K") for c in previous[key]["clauses"]]
+            equality = _VALUE_EQUALITIES.get(key)
+            if equality:
+                prior_clauses = [clause.replace(equality, equality.replace("==", "=~=")) for clause in prior_clauses]
+            if clauses != additions + prior_clauses:
+                fail("Source clauses differ from the scoped corpus obligation for %s in %s" % (name, path))
         if additions:
             row["added_preconditions"] = [c for c in additions if c.startswith("requires ")]
         if path not in blobs:
@@ -184,8 +210,7 @@ def _corpus(ctx, root, work, wasmtime, artifact, scans, evidence):
                 fail("Source proof pipeline failed for %s (%s): %s" % (name, path, utf8(result.stderr)))
             row["outcome"] = decode_object(utf8(result.stdout))
             outcome = row["outcome"]["proof"]
-            if key in evidence:
-                row["replayed_v3_counterexample"] = evidence[key]
+            row.update(evidence.get(key, {}))
             allowed = ["invalid", "unknown", "refuted"]
             proof_required = expected.startswith(("requires ", "ensures ")) or key in _VERIFIED_SINCE_V2
             if outcome != "verified" and (proof_required or outcome not in allowed):
@@ -197,7 +222,7 @@ def _corpus(ctx, root, work, wasmtime, artifact, scans, evidence):
         else:
             supporting.append(row)
     return {
-        "schema": "vesper.native-project-corpus/5",
+        "schema": "vesper.native-project-corpus/6",
         "scope": "Selected production functions. ChunkSeq is represented by its graph construction helpers.",
         "span_units": "Zero-based UTF-8 byte offsets, end exclusive, relative to the named Git blob.",
         "summary": {
@@ -207,7 +232,8 @@ def _corpus(ctx, root, work, wasmtime, artifact, scans, evidence):
             "invalid": len([m for m in members if m["outcome"]["proof"] == "invalid"]),
             "unknown": len([m for m in members if m["outcome"]["proof"] == "unknown"]),
             "refuted": len([m for m in members if m["outcome"]["proof"] == "refuted"]),
-            "replayed_v3_counterexamples": len(evidence),
+            "replayed_v3_counterexamples": len([m for m in members if _V3_WITNESS in m]),
+            "replayed_v5_counterexamples": len([m for m in members if _V5_WITNESS in m]),
             "verified_supporting_functions": len([m for m in supporting if m["outcome"]["proof"] == "verified"]),
         },
         "source_blobs": blobs,
@@ -278,14 +304,14 @@ def _scan(ctx: TaskContext) -> int:
         ctx.std.io.stdout.write(json.encode(replay_refinements(ctx, root, work, wasmtime, compiled)) + "\n")
         return 0
     report = {
-        "schema": "vesper.native-verification-inventory/5",
+        "schema": "vesper.native-verification-inventory/6",
         "stdlib": _inventory(ctx, root, work, wasmtime, artifact, "packages/vesper-std"),
         "compiler": _inventory(ctx, root, work, wasmtime, artifact, "packages/vesper-compiler"),
     }
     evidence = _package_witnesses(ctx, root, work, wasmtime, run + [compiler])
     parser = parser_witness(ctx, root, compiler, wasmtime, work)
     if parser:
-        evidence[(_COMPILER + "parse_driver.ves", "parse_build")] = parser
+        evidence[(_COMPILER + "parse_driver.ves", "parse_build")] = {_V3_WITNESS: parser}
     corpus = _corpus(ctx, root, work, wasmtime, compiled, report, evidence)
     report["corpus"] = corpus
     ctx.std.io.stdout.write(json.encode(corpus if corpus_only else report) + "\n")

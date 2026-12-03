@@ -11,16 +11,18 @@ import Init.Data.List.Lex
 
 namespace Vesper.CompilerDeclarationTraversal
 
+noncomputable section
+
 abbrev Name := List Nat
 
 -- c_{less,equal}_bytes on a shared immutable source. A span (start, end)
 -- with start ≤ end has remaining length end - start; advancing both indices
 -- consumes one byte of each span on every recursive call.
-def span (read : Nat → Nat) (start : Nat) : Nat → Name
+noncomputable def span (read : Nat → Nat) (start : Nat) : Nat → Name
   | 0 => []
   | n+1 => read start :: span read (start+1) n
 
-def lessBytes (read : Nat → Nat) (a b : Nat) : Nat → Nat → Bool
+noncomputable def lessBytes (read : Nat → Nat) (a b : Nat) : Nat → Nat → Bool
   | 0, n => n != 0
   | _+1, 0 => false
   | m+1, n+1 =>
@@ -38,7 +40,7 @@ theorem less_bytes_lex (read : Nat → Nat) (a b m n : Nat) :
       · simp [lessBytes, span, h, ih]
       · simp [lessBytes, span, h, List.cons_lt_cons_iff]
 
-def equalBytes (read : Nat → Nat) (a b : Nat) : Nat → Bool
+noncomputable def equalBytes (read : Nat → Nat) (a b : Nat) : Nat → Bool
   | 0 => true
   | n+1 => read a == read b && equalBytes read (a+1) (b+1) n
 
@@ -201,6 +203,7 @@ end BoundedOffsets
 -- lex_at must put its input offset in each token it returns. Under that
 -- condition a subsequent lookup at the returned start finds the same token.
 structure Token where
+  kind : Int
   start : Nat
   stop : Nat
   trivia : Bool
@@ -244,7 +247,7 @@ def keepBetter (old : Option D) (d : D) : Option D :=
   | none => some d
   | some b => if name d < name b then some d else old
 
-def scan (last : Option Name) : List D → Option D → Option D
+noncomputable def scan (last : Option Name) : List D → Option D → Option D
   | [], best => best
   | d :: ds, best =>
     let next := if eligible d && later last (name d) then keepBetter name best d else best
@@ -349,7 +352,7 @@ theorem every_eligible_visited {ds trace : List D} {last : Option Name}
 -- the remainder. Structs and enums use the same namespace in that lookup.
 variable (group : D → Nat)
 
-def findDuplicate (d : D) : List D → Option D
+noncomputable def findDuplicate (d : D) : List D → Option D
   | [] => none
   | q :: ds => if group d = group q ∧ name d = name q then some q else findDuplicate d ds
 
@@ -430,7 +433,7 @@ def saved (start : D → Int) : Option D → Int
   | none => -1
   | some d => start d
 
-def lookupOffset (start : D → Int) (q : D) : List D → Int
+noncomputable def lookupOffset (start : D → Int) (q : D) : List D → Int
   | [] => -1
   | d :: ds =>
     if group d = group q ∧ name d = name q then start d else lookupOffset start q ds
@@ -461,7 +464,7 @@ theorem lookup_miss {start : D → Int} (q : D) (ds : List D)
     · have reverse : ¬(group d = group q ∧ name d = name q) := fun h => same ⟨h.1.symm, h.2.symm⟩
       simp [lookupOffset, findDuplicate, same, reverse, tail]
 
-def selectOffset (start : D → Int) (decode : Int → D) (last : Option Name) :
+noncomputable def selectOffset (start : D → Int) (decode : Int → D) (last : Option Name) :
     List D → Int → Int
   | [], best => best
   | d :: ds, best =>
@@ -667,4 +670,244 @@ theorem checked_declarations (kind : D → DeclKind) (afterBody start : D → In
       · cases kx : kind x <;> cases ky : kind y <;> simp_all [namespaceId]
     exact reservation_compared _ symmetric reservation live x hx y hy different groupEq
 
+/- These judgments take an input cursor, as the package does. In particular
+   a visitor has no declaration list and each of its c_next_decl calls starts
+   a fresh scan at zero. read is the partial result of inspecting the first
+   significant token and, unless it is EOF, decoding that declaration. -/
+structure CheckerInput (D : Type) where
+  read : Int → Option (Option D)
+  start : D → Int
+  stop : D → Int
+  decode : Int → D
+  kind : D → DeclKind
+  afterBody : D → Int
+  initial : D → Bool
+  bytes : Nat → Nat
+  maxIndex : Nat
+  nameStart : D → Fin (maxIndex + 1)
+  nameEnd : D → Fin (maxIndex + 1)
+
+namespace CheckerInput
+
+variable (s : CheckerInput D)
+
+private def key (d : D) := BoundedOffsets.key s.bytes s.maxIndex (s.nameStart d) (s.nameEnd d)
+private def same (x y : D) := BoundedOffsets.NameReturns s.bytes s.maxIndex
+  (s.nameStart x) (s.nameEnd x) (s.nameStart y) (s.nameEnd y)
+private def ltRun (x y : D) := BoundedOffsets.LessReturns s.bytes s.maxIndex
+  (s.nameStart x) (s.nameEnd x) (s.nameStart y) (s.nameEnd y)
+private def ns (d : D) := namespaceId (s.kind d)
+
+inductive Find (q : D) : Int → Int → Prop where
+  | eof : s.read i = some none → Find q i (-1)
+  | skip : s.read i = some (some d) → s.ns d ≠ s.ns q → Find q (s.stop d) o → Find q i o
+  | hit : s.read i = some (some d) → s.ns d = s.ns q → s.same d q true → Find q i (s.start d)
+  | miss : s.read i = some (some d) → s.ns d = s.ns q → s.same d q false →
+      Find q (s.stop d) o → Find q i o
+
+private theorem find_on {q i o ds} (f : s.Find q i o) (src : Decoded s.read s.stop i ds) :
+    LookupRun s.ns s.same s.start q ds o := by
+  induction f generalizing ds with
+  | eof h => cases src <;> first | exact .eof | simp_all
+  | skip h g _ ih =>
+    cases src with
+    | eof => simp_all
+    | next h' tail => cases Option.some.inj (Option.some.inj (h'.symm.trans h)); exact .skip g (ih tail)
+  | hit h g c =>
+    cases src with
+    | eof => simp_all
+    | next h' _ => cases Option.some.inj (Option.some.inj (h'.symm.trans h)); exact .hit g c
+  | miss h g c _ ih =>
+    cases src with
+    | eof => simp_all
+    | next h' tail => cases Option.some.inj (Option.some.inj (h'.symm.trans h)); exact .miss g c (ih tail)
+
+inductive Reserve : Int → List D → Prop where
+  | eof : s.read i = some none → Reserve i []
+  | next : s.read i = some (some d) → s.Find d (s.stop d) o → o < 0 →
+      Reserve (s.stop d) rest → Reserve i (d :: rest)
+
+private theorem reservation_on {i events} (run : s.Reserve i events) :
+    Decoded s.read s.stop i events ∧ ReservationRun s.ns s.same s.start events events := by
+  induction run with
+  | eof h => exact ⟨.eof h, .eof⟩
+  | next h lookup miss _ ih => exact ⟨.next h ih.1, .visit (s.find_on lookup ih.1) miss ih.2⟩
+
+-- Comparisons return booleans independently of the mathematical key order.
+-- The two short-circuit cases have no completed comparator call.
+inductive Later : Option D → D → Bool → Prop where
+  | initial : Later none d true
+  | compare : s.ltRun prev d b → Later (some prev) d b
+
+inductive Better : Int → D → Bool → Prop where
+  | empty : best < 0 → Better best d true
+  | compare : 0 ≤ best → s.ltRun d (s.decode best) b → Better best d b
+
+private theorem lt_result {a b r} (h : s.ltRun a b r) : r = decide (s.key a < s.key b) := by
+  have eq := BoundedOffsets.less_refines h (Nat.le_of_lt_succ (s.nameStart a).isLt)
+    (Nat.le_of_lt_succ (s.nameStart b).isLt)
+  change r = decide (_ < _)
+  cases r
+  · exact (decide_eq_false (fun h => Bool.noConfusion (eq.mpr h))).symm
+  · exact (decide_eq_true (eq.mp rfl)).symm
+
+private theorem later_result {prev d b} (h : s.Later prev d b) :
+    b = later (prev.map s.key) (s.key d) := by
+  cases h with
+  | initial => rfl
+  | compare cmp => exact s.lt_result cmp
+
+private theorem better_result {best d b} (h : s.Better best d b) :
+    b = decide (best < 0 ∨ s.key d < s.key (s.decode best)) := by
+  cases h with
+  | empty neg => simp [neg]
+  | compare live cmp => simpa [Int.not_lt.mpr live] using s.lt_result cmp
+
+inductive Select (eligible : D → Bool) (last : Option D) : Int → Int → Int → Prop where
+  | eof : s.read i = some none → Select eligible last i best best
+  | next : s.read i = some (some d) → s.Later last d isLater → s.Better best d better →
+      Select eligible last (s.stop d) (if eligible d && isLater && better then s.start d else best) o →
+      Select eligible last i best o
+
+private theorem select_on {eligible last i best o ds} (run : s.Select eligible last i best o)
+    (src : Decoded s.read s.stop i ds) :
+    selectOffset s.key eligible s.start s.decode (last.map s.key) ds best = o := by
+  induction run generalizing ds with
+  | eof h => cases src <;> first | rfl | simp_all
+  | next h laterRun betterRun _ ih =>
+    cases src with
+    | eof => simp_all
+    | next h' tail =>
+      cases Option.some.inj (Option.some.inj (h'.symm.trans h))
+      simpa only [selectOffset, s.later_result laterRun, s.better_result betterRun] using ih tail
+
+inductive Visit (eligible : D → Bool) : Option D → List D → Prop where
+  | stop : s.Select eligible last 0 (-1) o → o < 0 → Visit eligible last []
+  | next : s.Select eligible last 0 (-1) o → 0 ≤ o →
+      Visit eligible (if s.initial (s.decode o) then none else some (s.decode o)) rest →
+      Visit eligible last (s.decode o :: rest)
+
+private theorem visit_on {eligible last trace ds} (run : s.Visit eligible last trace)
+    (src : Decoded s.read s.stop 0 ds) :
+    VisitorRun s.key eligible s.start s.decode s.initial ds (last.map s.key) trace := by
+  induction run with
+  | stop scan neg => exact .stop (s.select_on scan src ▸ neg)
+  | next scan live _ ih =>
+    apply VisitorRun.visit (s.select_on scan src) live
+    split at ih <;> simp_all
+
+-- The caller's ordered completions come from its normal-path IR check.
+-- Root events are appended *after* their nested validators return.
+inductive Completion (D : Type) where
+  | call (v : Validation D)
+  | declPass | adtPass | fnPass
+
+inductive Check : Int → List (Completion D) → Prop where
+  | normal : s.Reserve 0 r → s.Visit (fun d => s.ns d == 1) none a →
+      s.Visit (fun d => s.ns d == 0) none f →
+      Check 0 ((r.map (fun d => .call (.reserved d))) ++ [.declPass] ++
+        (a.map (fun d => .call (adtEvent s.kind s.afterBody d))) ++ [.adtPass] ++
+        (f.map (fun d => .call (.function d))) ++ [.fnPass])
+
+-- Reading a declaration at its significant token's start preserves its
+-- fields. This local decoder property covers arbitrary input cursors, and
+-- does not assume that the validator ever selected or visited a declaration.
+def Contract (result : Int) (trace : List (Completion D)) : Prop :=
+    result = 0 ∧ trace.filterMap (fun e => match e with
+      | .call _ => none | e => some e) = [.declPass, .adtPass, .fnPass] ∧
+    ∀ seen, Decoded s.read s.stop 0 seen →
+      (∀ d ∈ seen, .call (.reserved d) ∈ trace ∧
+        (s.kind d = .function → .call (.function d) ∈ trace) ∧
+        (s.kind d = .structureDecl → .call (.fields (s.afterBody d) true d) ∈ trace) ∧
+        (s.kind d = .enumeration → .call (.variants (s.afterBody d) d) ∈ trace)) ∧
+      (∀ x ∈ seen, ∀ y ∈ seen, s.start x ≠ s.start y →
+        (s.kind x = s.kind y ∨ (s.kind x ≠ .function ∧ s.kind y ≠ .function)) → s.same x y false)
+
+private theorem check_with_origins {result trace} (run : s.Check result trace)
+    (origin : ∀ i d, s.read i = some (some d) → 0 ≤ s.start d ∧ s.decode (s.start d) = d) :
+    s.Contract result trace := by
+  cases run with
+  | normal reserve adts fns =>
+    have dropCalls (ds : List D) : ds.filterMap (fun _ => (none : Option (Completion D))) = [] := by
+      induction ds <;> simp_all
+    refine ⟨rfl, by simp [List.filterMap_map, Function.comp_def, dropCalls], ?_⟩
+    intro seen source
+    obtain ⟨decoded, reservations⟩ := s.reservation_on reserve
+    have allOrigins {i ds} (h : Decoded s.read s.stop i ds) :
+        ∀ d ∈ ds, 0 ≤ s.start d ∧ s.decode (s.start d) = d := by
+      induction h with
+      | eof => simp
+      | next read _ ih =>
+        intro d hd
+        rcases List.mem_cons.mp hd with rfl | tail
+        · exact origin _ _ read
+        · exact ih d tail
+    have coverage := checked_declarations s.key s.kind s.afterBody s.start decoded source
+      (allOrigins decoded) (fun x y _ h => BoundedOffsets.name_refines
+        (Nat.le_of_lt_succ (s.nameStart x).isLt) (Nat.le_of_lt_succ (s.nameStart y).isLt) h)
+      (fun _ _ h => BoundedOffsets.name_symmetric h) reservations
+      (s.visit_on adts decoded) (s.visit_on fns decoded)
+    refine ⟨?_, coverage.2⟩
+    intro d hd
+    have lift {v : Validation D} {vs : List (Validation D)} (hv : v ∈ vs) :=
+      List.mem_map_of_mem (f := Completion.call) hv
+    obtain ⟨hr, hf, hs, he⟩ := coverage.1 d hd
+    constructor
+    · simpa [List.map_append, List.map_map, Function.comp_def] using lift hr
+    · refine ⟨fun k => ?_, fun k => ?_, fun k => ?_⟩
+      · simpa [List.map_append, List.map_map, Function.comp_def] using lift (hf k)
+      · simpa [List.map_append, List.map_map, Function.comp_def] using lift (hs k)
+      · simpa [List.map_append, List.map_map, Function.comp_def] using lift (he k)
+
+-- The source adapter exposes immutable bytes. The signed-word shift embeds
+-- token coordinates in Nat and its inverse recovers the original offsets.
+-- first/head is next_sig; the normal c_decl IR factors through its returned
+-- token. Its partial builder retains all token fields, including kind.
+structure Decoder (D : Type) where
+  lex : Nat → Option Token
+  head : Nat → Option Token
+  build : Token → Option D
+  bias : Nat
+  fallback : D
+  lexStart : ∀ i t, lex i = some t → t.start = i
+  outside : ∀ i t, i < bias → lex i = some t → t.eof = true
+  significant : ∀ i t, head i = some t ↔ Significant lex i t
+
+private def Decoder.inspect (p : Decoder D) (i : Int) : Option (Option D) := do
+  let t ← p.head (i + p.bias).toNat
+  if t.eof then return none else return some (← p.build t)
+
+private def Decoder.declaration (p : Decoder D) (i : Int) : D :=
+  ((p.inspect i).join).getD p.fallback
+
+theorem check_normal_return (p : Decoder D) {result trace} (run : s.Check result trace)
+    (readIR : s.read = p.inspect) (decodeIR : s.decode = p.declaration)
+    (startIR : ∀ t d, p.build t = some d → s.start d = (t.start : Int) - p.bias) :
+    s.Contract result trace := by
+  apply s.check_with_origins run
+  intro i d hit
+  rw [readIR] at hit
+  unfold Decoder.inspect at hit
+  cases hh : p.head (i + p.bias).toNat with
+  | none => simp [hh] at hit
+  | some t =>
+    cases live : t.eof with
+    | true => simp [hh, live] at hit
+    | false =>
+      cases hb : p.build t with
+      | none => simp [hh, live, hb] at hit
+      | some actual =>
+        simp [hh, live, hb] at hit
+        subst actual
+        have sig := (p.significant _ _).mp hh
+        have again := (p.significant _ _).mpr (same_significant_at_start p.lexStart sig)
+        have positive := non_eof_inside (inside := fun j => p.bias ≤ j) p.lexStart
+          (fun j tok neg h => p.outside j tok (Nat.lt_of_not_ge neg) h) sig live
+        have offset := startIR _ _ hb
+        constructor
+        · omega
+        · simp [decodeIR, Decoder.declaration, Decoder.inspect, offset, again, hb, live]
+
+end CheckerInput
+end
 end Vesper.CompilerDeclarationTraversal
