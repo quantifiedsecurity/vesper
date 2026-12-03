@@ -7,7 +7,9 @@
 // `f.values`). So a set's bits in order are Rust's `BTreeSet<Local>`
 // order: slots by name, then values by id.
 
-use @vesper/check-data::types::{FAIL_NAME, RESULT_NAME, Types, TyKind, TyPass};
+use @vesper/check-data::types::{
+    FAIL_NAME, RESULT_NAME, Types, TyKind, TyPass, substitute, vars_new
+};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
 use @vesper/check-data::world::{World};
 use @vesper/check-data::names::{GENERATOR_STATE_FIELD, Names};
@@ -18,8 +20,8 @@ use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
 
 pub const NONE32: u32 = 4294967295;
 pub const NONE64: u64 = 18446744073709551615;
-const FAIL_RAISE: Str = "Fail::raise";
 const GENERATOR_NEXT_SUFFIX: Str = "::next";
+pub const EFFECT_SEPARATOR: Str = "::";
 const NARROW_PREFIX: Str = "narrow_";
 const REPLACE_OP_NAME: Str = "Replace";
 const RESULT_TYPE_ARGS: u32 = 2;
@@ -438,33 +440,66 @@ pub fn is_generator_next(in names: Names, in world: World, owner: u32, method: u
     false
 }
 
-// The error type of a single, unlabeled Fail effect on a generated next method.
-pub fn generator_failure(in names: Names, in types: Types, in world: World, in func: Fun) -> u32 {
+pub fn generator_row(in names: Names, in types: Types, in world: World, in func: Fun) -> bool {
     let row = types.row(types.node(func.effects).r2);
-    if row.n != 1 || row.tail != 0 || func.params.len() != 1 {
-        return NONE32;
+    if row.n == 0 || row.tail != 0 || func.params.len() != 1 {
+        return false;
     }
-    let effect = types.effect_at(w(row.a));
-    if effect.n != 1 || effect.label != 0 || !names.spells(effect.name, in FAIL_NAME.as_bytes()) {
-        return NONE32;
+    for i in 0..w(row.n) {
+        let effect = types.effect_at(add(w(row.a), i));
+        if effect.label != 0 {
+            return false;
+        }
+        for j in 0..i {
+            if types.effect_at(add(w(row.a), j)).name == effect.name {
+                return false;
+            }
+        }
     }
     let receiver = func.param(0);
     let owner = types.node(receiver.ty);
-    if receiver.pass != TyPass::Inout
-        || owner.kind != TyKind::Named
-        || !is_generator_next(in names, in world, owner.name, func.row.name)
-    {
-        return NONE32;
-    }
-    u32_at(in types.items, w(effect.a))
+    receiver.pass == TyPass::Inout
+        && owner.kind == TyKind::Named
+        && is_generator_next(in names, in world, owner.name, func.row.name)
 }
 
-pub fn is_fail_raise(in program: Program, in names: Names, in fns: Fns, inst: InstRow) -> bool {
-    if inst.op != Op::Call {
-        return false;
+pub fn row_failure(in names: Names, in types: Types, in func: Fun) -> u32 {
+    let row = types.row(types.node(func.effects).r2);
+    for i in 0..w(row.n) {
+        let effect = types.effect_at(add(w(row.a), i));
+        if effect.n == 1 && names.spells(effect.name, in FAIL_NAME.as_bytes()) {
+            return u32_at(in types.items, w(effect.a));
+        }
     }
-    let callee = n32(program.op(inst.a));
-    fns.find(callee) == NONE32 && names.spells(callee, in FAIL_RAISE.as_bytes())
+    NONE32
+}
+
+pub fn row_operation(in names: Names, in types: Types, in func: Fun, callee: u32) -> u32 {
+    let separator = EFFECT_SEPARATOR.as_bytes();
+    let start = names.start(callee);
+    let end = names.end(callee);
+    let mut split = end;
+    loop {
+        if split <= inc(start) {
+            return NONE32;
+        }
+        split = wrapping_sub(split, 1);
+        if split < wrapping_sub(end, separator.len())
+            && names.text.try_get(split).unwrap_or(0) == separator.try_get(0).unwrap_or(0)
+            && names.text.try_get(inc(split)).unwrap_or(0) == separator.try_get(1).unwrap_or(0)
+        {
+            break;
+        }
+    }
+    let owner = names.lookup(in names.text[start..split]);
+    let row = types.row(types.node(func.effects).r2);
+    for i in 0..w(row.n) {
+        let effect = types.effect_at(add(w(row.a), i)).name;
+        if effect == owner {
+            return effect;
+        }
+    }
+    NONE32
 }
 
 fn call_has_capability(in program: Program, args: u64) -> bool {
@@ -504,7 +539,7 @@ fn fails_with(in names: Names, in types: Types, failure: u32, in expected: Str) 
 }
 
 // The operand of a checked division or remainder whose only possible
-// failure is a zero divisor in a matching single Fail row.
+// failure is a zero divisor in a matching Fail instance.
 pub fn checked_zero_divisor(
     in program: Program,
     in names: Names,
@@ -607,10 +642,70 @@ pub fn checked_narrowing(
         && machine_integer(in types, in world, func.value_ty(operand))
 }
 
+pub fn row_aborts(in types: Types, in world: World, in func: Fun) -> bool {
+    let row = types.row(types.node(func.effects).r2);
+    for i in 0..w(row.n) {
+        let name = types.effect_at(add(w(row.a), i)).name;
+        if !world.effect_row(world.effect_index(name)).linear {
+            return true;
+        }
+    }
+    row.tail != 0
+}
+
+fn compatible_effects(
+    inout types: Types,
+    in fns: Fns,
+    in caller: Fun,
+    in callee: Fun,
+    sig: Sig,
+    call: u32
+) -> bool {
+    let required = types.row(types.node(callee.effects).r2);
+    if required.tail != 0 {
+        return false;
+    }
+    let available = types.row(types.node(caller.effects).r2);
+    let mut vars = vars_new();
+    for i in 0..sig.gn {
+        let generic = fns.generic(sig, i);
+        let ty = fns.call_var(call, generic.name);
+        if ty != NONE32 {
+            vars.set(generic.name, ty);
+        }
+    }
+    for i in 0..w(required.n) {
+        let req = types.effect_at(add(w(required.a), i));
+        let mut found = false;
+        for j in 0..w(available.n) {
+            let effect = types.effect_at(add(w(available.a), j));
+            if effect.name != req.name || effect.label != req.label || effect.n != req.n {
+                continue;
+            }
+            let mut same = true;
+            for k in 0..w(req.n) {
+                let arg = u32_at(in types.items, add(w(req.a), k));
+                let solved = substitute(inout types, arg, in vars);
+                if solved != u32_at(in types.items, add(w(effect.a), k)) {
+                    same = false;
+                }
+            }
+            if same {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn takes(
     in program: Program,
     in names: Names,
-    in types: Types,
+    inout types: Types,
     in world: World,
     in fns: Fns,
     in fn_by_name: ChunkSeq[u32],
@@ -622,7 +717,8 @@ pub fn takes(
             return false;
         }
     }
-    if failure == NONE32 && has_effects(in types, func.effects) {
+    let monadic = generator_row(in names, in types, in world, in func);
+    if !monadic && has_effects(in types, func.effects) {
         return false;
     }
     for block_index in 0..func.row.bc {
@@ -674,36 +770,31 @@ pub fn takes(
             }
             if inst.op == Op::Handle
                 || inst.op == Op::Index
-                || (inst.op == Op::Closure && failure != NONE32)
+                || (inst.op == Op::Closure && monadic)
                 || (inst.op == Op::Seq && !is_replace(in program, in names, inst))
             {
                 return false;
             }
             if inst.op == Op::Call {
                 let args = inc(inst.a);
-                if failure != NONE32 && is_fail_raise(in program, in names, in fns, inst) {
-                    if program.op(args) != 1
-                        || call_has_capability(in program, args)
-                        || types.node(inst.ty).name != world.k.never
+                let callee = fns.find(n32(program.op(inst.a)));
+                if callee == NONE32 {
+                    if call_has_capability(in program, args)
+                        || row_operation(in names, in types, in func, n32(program.op(inst.a)))
+                            == NONE32
                     {
                         return false;
                     }
+                    for k in 0..program.op(args) {
+                        if program.op(arg_at(args, k)) == TyPass::Inout {
+                            return false;
+                        }
+                    }
                     continue;
-                }
-                let callee = fns.find(n32(program.op(inst.a)));
-                if callee == NONE32 {
-                    return false;
                 }
                 let sig = fns.sig(w(callee));
                 if sig.effectful {
-                    if failure == NONE32
-                        || sig.gn != 0
-                        || sig.param_count != 1
-                        || fns.param(sig, 0).proj_count != 0
-                        || program.op(args) != 1
-                        || call_has_capability(in program, args)
-                        || !owned_child_argument(in program, in func, arg_at(args, 0))
-                    {
+                    if !monadic || call_has_capability(in program, args) {
                         return false;
                     }
                     let index = u32_at(in fn_by_name, w(sig.name));
@@ -711,7 +802,31 @@ pub fn takes(
                         return false;
                     }
                     let child = fun(in program, in fns, w(wrapping_sub(index, 1)));
-                    if generator_failure(in names, in types, in world, in child) != failure {
+                    if !compatible_effects(
+                        inout types,
+                        in fns,
+                        in func,
+                        in child,
+                        sig,
+                        fns.call(inst.s0, inst.s1)
+                    ) {
+                        return false;
+                    }
+                    let mut mutable_param = false;
+                    for k in 0..sig.param_count {
+                        if widen_u64(fns.param(sig, k).pass) == TyPass::Inout {
+                            mutable_param = true;
+                        }
+                    }
+                    if !mutable_param {
+                        continue;
+                    }
+                    if sig.param_count != 1
+                        || fns.param(sig, 0).proj_count != 0
+                        || program.op(args) != 1
+                        || !owned_child_argument(in program, in func, arg_at(args, 0))
+                        || !generator_row(in names, in types, in world, in child)
+                    {
                         return false;
                     }
                 }

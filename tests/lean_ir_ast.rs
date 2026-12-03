@@ -131,6 +131,17 @@ fn effectful_generator_preserves_fused_state_on_failure_in_lean() {
 }
 
 #[test]
+fn effectful_generator_uses_each_polls_lexical_dictionaries_in_lean() {
+    assert_eq!(
+        agrees_with_proofs(
+            include_str!("fixtures/lean_extract/generator_effect_row.ves"),
+            &[]
+        ),
+        "42"
+    );
+}
+
+#[test]
 fn generator_try_propagates_the_resumed_result_and_fuses_on_error_in_lean() {
     agrees(include_str!("fixtures/lean_extract/generator_try.ves"));
 }

@@ -180,10 +180,10 @@ fn fixed_name(parts: &[&str]) -> Name {
 fn effect_name(effect: &str) -> Result<Name, String> {
     source_name(&format!("Effect_{effect}"))
 }
-fn effect_ref(effect: &str) -> Result<Term, String> {
+pub(crate) fn effect_ref(effect: &str) -> Result<Term, String> {
     Ok(Term::Ref(effect_name(effect)?))
 }
-fn effect_operation(effect: &str, op: &str) -> Result<Term, String> {
+pub(crate) fn effect_operation(effect: &str, op: &str) -> Result<Term, String> {
     Ok(Term::Ref(
         Name::qualified([ident(&format!("Effect_{effect}"))?, ident(op)?])
             .map_err(|e| e.to_string())?,
@@ -1830,7 +1830,7 @@ fn effectful_function(f: &Function) -> bool {
 }
 /// Whether a row may abort (`res(epsilon) = affine`): it has a non-linear
 /// effect, or an open tail that may stand for one.
-fn abortable_row(world: &World, effects: &Effects) -> bool {
+pub(crate) fn abortable_row(world: &World, effects: &Effects) -> bool {
     effects.tail.is_some()
         || effects
             .instances
@@ -1845,7 +1845,7 @@ fn abortable_row(world: &World, effects: &Effects) -> bool {
 /// such as `ExceptT E (StateM Σ_io)` with `$sync := set`) sees the last
 /// write. The default ignores the values, so contracts over successful
 /// returns and function values are unchanged.
-fn takes_sync(world: &World, f: &Function) -> bool {
+pub(crate) fn takes_sync(world: &World, f: &Function) -> bool {
     effectful_function(f)
         && f.params.iter().any(|p| p.pass == Pass::Inout)
         && abortable_row(world, &f.effects)
@@ -3683,9 +3683,7 @@ impl Generator<'_> {
                     .get(label)
                     .map(|cap| self.evidence(cap))
                     .transpose()?
-            } else if req.name == FAIL_EFFECT
-                && crate::lean_ir::is_generator_next(self.world, n, &f.params)
-            {
+            } else if crate::lean_ir::is_generator_next(self.world, n, &f.params) {
                 let args = req
                     .args
                     .iter()

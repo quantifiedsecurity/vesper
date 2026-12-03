@@ -15,8 +15,6 @@ use syntax::{
 };
 use vesper_lean_syntax as syntax;
 
-const FAIL_RAISE: &str = "Fail::raise";
-const FAIL_CLASS: &str = "Effect_Fail";
 const GENERATOR_NEXT: &str = "next";
 const RESULT_TYPE: &str = "Result";
 
@@ -281,27 +279,34 @@ fn reachable_blocks(f: &FunctionIr) -> Vec<bool> {
     reached
 }
 
-// A generator step with one unlabeled Fail operation can use the same
-// keep-writes callback as structured Lean extraction. We still defer
-// closures, handled effects, and calls that may abort through their own
-// inout arguments to the structured extractor.
-fn generator_failure<'a>(world: &World, f: &'a FunctionIr) -> Option<&'a Type> {
-    if is_generator_next(world, &f.name, &f.params) {
-        fail_error(&f.effects)
-    } else {
-        None
-    }
-}
-
 fn fail_error(effects: &Effects) -> Option<&Type> {
-    let [effect] = effects.instances.as_slice() else {
-        return None;
-    };
+    let effect = effects
+        .instances
+        .iter()
+        .find(|effect| effect.name == crate::lean::FAIL_EFFECT)?;
     let [error] = effect.args.as_slice() else {
         return None;
     };
-    (effect.name == crate::lean::FAIL_EFFECT && effect.label.is_none() && effects.tail.is_none())
-        .then_some(error)
+    (effect.label.is_none() && effects.tail.is_none()).then_some(error)
+}
+
+fn generator_effect_row(world: &World, f: &FunctionIr) -> bool {
+    let mut seen = BTreeSet::new();
+    is_generator_next(world, &f.name, &f.params)
+        && f.effects.tail.is_none()
+        && f.effects
+            .instances
+            .iter()
+            .all(|e| e.label.is_none() && seen.insert(&e.name))
+}
+
+fn row_operation<'a>(f: &FunctionIr, callee: &'a str) -> Option<(&'a str, &'a str)> {
+    let (effect, op) = callee.rsplit_once("::")?;
+    f.effects
+        .instances
+        .iter()
+        .any(|e| e.name == effect)
+        .then_some((effect, op))
 }
 
 pub(crate) fn is_generator_next(world: &World, name: &str, params: &[Param]) -> bool {
@@ -321,18 +326,13 @@ pub(crate) fn is_generator_next(world: &World, name: &str, params: &[Param]) -> 
         })
 }
 
-fn is_fail_raise(world: &World, op: &Op) -> bool {
-    matches!(op, Op::Call { callee, .. } if callee == FAIL_RAISE && !world.functions.contains_key(callee))
-}
-
 // An owned child has no observable inout write on its abort edge. The
 // enclosing generator must still publish its own current frame before
 // delegating so an outer handler observes the fused continuation.
-fn owned_fail_poll(
+fn owned_generator_poll(
     f: &FunctionIr,
     callee: &Function,
     args: &[Argument],
-    error: &Type,
     world: &World,
 ) -> bool {
     let [argument] = args else {
@@ -343,13 +343,37 @@ fn owned_fail_poll(
             .place
             .as_ref()
             .is_some_and(|place| place.root != f.params[0].name && place.path.is_empty())
-        && callee.generics.is_empty()
-        && fail_error(&callee.effects) == Some(error)
         && is_generator_next(world, &callee.name, &callee.params)
         && callee.params[0].projections.is_empty()
 }
 
-// A marked zero-divisor check can use the generator's single Fail row.
+fn supported_effect_call(
+    world: &World,
+    f: &FunctionIr,
+    callee: &Function,
+    args: &[Argument],
+    instruction: &Instruction,
+) -> bool {
+    if callee.effects.tail.is_some()
+        || (callee.params.iter().any(|p| p.pass == Pass::Inout)
+            && !owned_generator_poll(f, callee, args, world))
+    {
+        return false;
+    }
+    let solved = world
+        .calls
+        .get(&(instruction.span.start, instruction.span.end));
+    let effects = solved.map_or_else(
+        || callee.effects.clone(),
+        |vars| substitute_effects(&callee.effects, vars),
+    );
+    effects
+        .instances
+        .iter()
+        .all(|effect| f.effects.instances.contains(effect))
+}
+
+// A marked zero-divisor check can use the generator's Fail instance.
 // Signed division with a separately reachable overflow uses a different
 // error type, so this path only admits a divisor check on its own.
 fn checked_zero_divisor(
@@ -464,9 +488,10 @@ pub(crate) fn extract_function_nodes(
     world: &World,
     f: &FunctionIr,
 ) -> Option<Result<Vec<Declaration>, String>> {
-    let failure = generator_failure(world, f);
+    let failure = fail_error(&f.effects);
     if f.values.values().any(nodes::effectful_arrow)
-        || (failure.is_none() && (!f.effects.instances.is_empty() || f.effects.tail.is_some()))
+        || ((!f.effects.instances.is_empty() || f.effects.tail.is_some())
+            && !generator_effect_row(world, f))
         || f.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
             if let Op::Try(operand) = &i.op {
                 return !matches!((failure, f.values.get(operand)),
@@ -489,25 +514,26 @@ pub(crate) fn extract_function_nodes(
                 || source_failure
                 || match &i.op {
                     Op::Handle { .. } | Op::Index(..) => true,
-                    Op::Closure { .. } => failure.is_some(),
+                    Op::Closure { .. } => !f.effects.instances.is_empty(),
                     Op::Seq { op, .. } => *op != SeqOp::Replace,
-                    Op::Call {
-                        args, capability, ..
-                    } if failure.is_some() && is_fail_raise(world, &i.op) => {
-                        args.len() != 1 || capability.is_some() || i.ty.name() != "Never"
-                    }
                     Op::Call {
                         callee,
                         args,
                         capability,
                         ..
-                    } => world.functions.get(callee).is_none_or(|callee| {
-                        (!callee.effects.instances.is_empty() || callee.effects.tail.is_some())
-                            && !(capability.is_none()
-                                && failure.is_some_and(|error| {
-                                    owned_fail_poll(f, callee, args, error, world)
-                                }))
-                    }),
+                    } => world.functions.get(callee).map_or_else(
+                        || {
+                            capability.is_some()
+                                || args.iter().any(|arg| arg.pass == Pass::Inout)
+                                || row_operation(f, callee).is_none()
+                        },
+                        |callee| {
+                            (!callee.effects.instances.is_empty() || callee.effects.tail.is_some())
+                                && !(capability.is_none()
+                                    && !f.effects.instances.is_empty()
+                                    && supported_effect_call(world, f, callee, args, i))
+                        },
+                    ),
                     _ => false,
                 }
         })
@@ -604,7 +630,7 @@ fn extract_closures(
         }
     }
     let mut live = liveness(world, f);
-    if failure.is_some() {
+    if !f.effects.instances.is_empty() {
         // Lean uses the incoming frame to inhabit a recursive block's result.
         // It also gives the failure operation the current frame to publish.
         let receiver = Local::Slot(f.params[0].name.clone());
@@ -676,6 +702,12 @@ struct Emitter<'a> {
     failure: Option<&'a Type>,
 }
 impl Emitter<'_> {
+    fn monadic(&self) -> bool {
+        !self.f.effects.instances.is_empty()
+    }
+    fn needs_sync(&self) -> bool {
+        crate::lean::takes_sync(self.world, &self.world.functions[&self.f.name])
+    }
     fn ty(&self, t: &Type) -> Result<Term, String> {
         nodes::ty_with_fip(t, self.fip_active)
     }
@@ -695,7 +727,7 @@ impl Emitter<'_> {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        if let Some(error) = self.failure {
+        if self.monadic() {
             let sort = || Term::Sort(syntax::Sort::Type(0));
             let monad = nodes::source_ref("m")?;
             binders.extend([
@@ -709,15 +741,20 @@ impl Emitter<'_> {
                     ty: Box::new(Term::app(nodes::global(&["Monad"]), [monad.clone()])),
                     kind: BinderKind::Instance,
                 },
-                Binder {
-                    name: Some(nodes::ident("$cap0")?),
-                    ty: Box::new(Term::app(
-                        nodes::source_ref(FAIL_CLASS)?,
-                        [self.ty(error)?, monad],
-                    )),
-                    kind: BinderKind::Instance,
-                },
             ]);
+            for (index, effect) in self.f.effects.instances.iter().enumerate() {
+                let mut args = effect
+                    .args
+                    .iter()
+                    .map(|t| self.ty(t))
+                    .collect::<Result<Vec<_>, _>>()?;
+                args.push(monad.clone());
+                binders.push(Binder {
+                    name: Some(nodes::ident(&format!("$cap{index}"))?),
+                    ty: Box::new(Term::app(crate::lean::effect_ref(&effect.name)?, args)),
+                    kind: BinderKind::Instance,
+                });
+            }
         }
         Ok(binders)
     }
@@ -733,7 +770,7 @@ impl Emitter<'_> {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        if self.failure.is_some() {
+        if self.monadic() {
             args.push(syntax::Argument::Named {
                 name: nodes::ident("m")?,
                 value: nodes::source_ref("m")?,
@@ -756,7 +793,7 @@ impl Emitter<'_> {
         } else {
             Term::ProductType(types)
         };
-        Ok(if self.failure.is_some() {
+        Ok(if self.monadic() {
             Term::app(nodes::source_ref("m")?, [result])
         } else {
             result
@@ -804,7 +841,7 @@ impl Emitter<'_> {
             };
             args.push(syntax::Argument::Positional(term));
         }
-        if self.failure.is_some() {
+        if self.needs_sync() {
             args.push(syntax::Argument::Positional(nodes::source_ref(
                 crate::lean::SYNC,
             )?));
@@ -818,7 +855,7 @@ impl Emitter<'_> {
         replacements: &BTreeMap<ValueId, ValueId>,
     ) -> Result<Term, String> {
         let call = self.call_block(b, replacements)?;
-        Ok(if self.failure.is_some() {
+        Ok(if self.monadic() {
             call
         } else {
             Term::app(nodes::global(&["Pure", "pure"]), [call])
@@ -836,23 +873,6 @@ impl Emitter<'_> {
         Ok(())
     }
 
-    fn raise(
-        &self,
-        argument: ValueId,
-        dest: ValueId,
-        out: &mut Vec<DoStatement>,
-    ) -> Result<Term, String> {
-        self.sync_frame(out)?;
-        out.push(DoStatement::Bind {
-            pattern: syntax::Pattern::Bind(nodes::ident(&Local::Value(dest).raw_name())?),
-            action: Term::app(
-                Term::Ref(named_path(&[FAIL_CLASS, "raise"], false)?),
-                [value(argument)?],
-            ),
-        });
-        Ok(Term::app(nodes::global(&["Empty", "elim"]), [value(dest)?]))
-    }
-
     fn emit(&self, reachable: &[bool]) -> Result<Vec<Declaration>, String> {
         let mut out = vec![];
         let arms = arm_bindings(self.f);
@@ -867,7 +887,7 @@ impl Emitter<'_> {
                     self.ty(local.ty(self.f))?,
                 ));
             }
-            if self.failure.is_some() {
+            if self.needs_sync() {
                 binders.push(self.sync_binder(false)?);
             }
             let mut statements = vec![];
@@ -881,16 +901,15 @@ impl Emitter<'_> {
                         Some(nodes::global(&["Unit"])),
                         Term::Tuple(vec![]),
                     ));
-                } else if self.failure.is_some() && is_fail_raise(self.world, &i.op) {
-                    let Op::Call { args, .. } = &i.op else {
-                        unreachable!()
-                    };
-                    abort = Some(self.raise(args[0].value, i.dest, &mut statements)?);
-                    // Fail.raise returns Empty. Its IR continuation carries
-                    // placeholders that no source handler can reach.
-                    break;
                 } else {
                     self.instruction(i, &mut statements)?;
+                    if self.monadic() && matches!(i.op, Op::Call { .. }) && i.ty.name() == "Never" {
+                        abort = Some(Term::app(
+                            nodes::global(&["Empty", "elim"]),
+                            [value(i.dest)?],
+                        ));
+                        break;
+                    }
                 }
             }
             let result = match (abort, exit.as_ref().unwrap_or(&block.terminator)) {
@@ -973,7 +992,7 @@ impl Emitter<'_> {
                 statements,
                 result: Box::new(result),
             };
-            let body = if self.failure.is_some() {
+            let body = if self.monadic() {
                 body
             } else {
                 Term::app(nodes::global(&["Id", "run"]), [body])
@@ -990,7 +1009,7 @@ impl Emitter<'_> {
         for p in &self.f.params {
             binders.push(Binder::explicit(nodes::ident(&p.name)?, self.ty(&p.ty)?));
         }
-        if self.failure.is_some() {
+        if self.needs_sync() {
             binders.push(self.sync_binder(true)?);
         }
         out.push(Declaration::Definition(Definition {
@@ -1348,8 +1367,26 @@ impl Emitter<'_> {
                 {
                     return Err(refusal);
                 }
-                let function = &self.world.functions[callee];
-                let delegate = self.failure.is_some() && !function.effects.instances.is_empty();
+                let Some(function) = self.world.functions.get(callee) else {
+                    let (effect, op) =
+                        row_operation(self.f, callee).ok_or("unknown effect operation")?;
+                    if self.needs_sync() && self.world.effects.get(effect).is_none_or(|e| !e.linear)
+                    {
+                        self.sync_frame(out)?;
+                    }
+                    let args = args
+                        .iter()
+                        .map(|arg| value(arg.value))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    out.push(DoStatement::Bind {
+                        pattern: syntax::Pattern::Bind(nodes::ident(
+                            &Local::Value(i.dest).raw_name(),
+                        )?),
+                        action: Term::app(crate::lean::effect_operation(effect, op)?, args),
+                    });
+                    return Ok(());
+                };
+                let delegate = !function.effects.instances.is_empty();
                 let vars = self.world.calls.get(&(i.span.start, i.span.end));
                 let mut arguments = function
                     .generics
@@ -1365,7 +1402,11 @@ impl Emitter<'_> {
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 if delegate {
-                    self.sync_frame(out)?;
+                    if self.needs_sync()
+                        && crate::lean::abortable_row(self.world, &function.effects)
+                    {
+                        self.sync_frame(out)?;
+                    }
                     arguments.push(syntax::Argument::Named {
                         name: nodes::ident("m")?,
                         value: nodes::source_ref("m")?,
@@ -1379,6 +1420,15 @@ impl Emitter<'_> {
                 let call = apply(nodes::source_ref(callee)?, arguments);
                 let states = call_states(self.world, callee, args);
                 if states.is_empty() {
+                    if delegate {
+                        out.push(DoStatement::Bind {
+                            pattern: syntax::Pattern::Bind(nodes::ident(
+                                &Local::Value(i.dest).raw_name(),
+                            )?),
+                            action: call,
+                        });
+                        return Ok(());
+                    }
                     call
                 } else {
                     let names = (0..states.len())

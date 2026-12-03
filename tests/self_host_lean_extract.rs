@@ -746,22 +746,35 @@ fn effectful_generator_extraction_matches_rust() {
     std::thread::Builder::new()
         .stack_size(EXTRACTOR_STACK_BYTES)
         .spawn(|| {
-            let source = include_str!("fixtures/lean_extract/failing_generator.ves");
-            let parsed = vesper::parser::parse(source);
-            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-            let checked = vesper::check::check(&parsed.module);
-            assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
-            let rust = rust_cfg_text(&checked.world);
-            assert!(rust.contains("partial def «$block__generator_frame_values::next"));
-            assert!(rust.contains("partial def «$block__generator_frame_delegated::next"));
-            assert!(rust.contains("let _ ← («$sync» «$generator_self»)"));
-            let port =
-                vesper_cfg_text(&checked.world, true).expect("encode effectful generator CFG");
-            assert_eq!(first_difference(&rust, &port), None);
-            let rust = rust_module_text(&checked.world);
-            let port = vesper_module_text(&checked.world, true)
-                .expect("encode effectful generator module");
-            assert_eq!(first_difference(&rust, &port), None);
+            for (source, frames) in [
+                (
+                    include_str!("fixtures/lean_extract/failing_generator.ves"),
+                    &["values", "delegated"][..],
+                ),
+                (
+                    include_str!("fixtures/lean_extract/generator_effect_row.ves"),
+                    &["samples", "readings"][..],
+                ),
+            ] {
+                let parsed = vesper::parser::parse(source);
+                assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+                let checked = vesper::check::check(&parsed.module);
+                assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+                let rust = rust_cfg_text(&checked.world);
+                for frame in frames {
+                    assert!(rust.contains(&format!(
+                        "partial def «$block__generator_frame_{frame}::next"
+                    )));
+                }
+                assert!(rust.contains("let _ ← («$sync» «$generator_self»)"));
+                let port =
+                    vesper_cfg_text(&checked.world, true).expect("encode effectful generator CFG");
+                assert_eq!(first_difference(&rust, &port), None);
+                let rust = rust_module_text(&checked.world);
+                let port = vesper_module_text(&checked.world, true)
+                    .expect("encode effectful generator module");
+                assert_eq!(first_difference(&rust, &port), None);
+            }
         })
         .expect("start effectful generator extraction test")
         .join()
