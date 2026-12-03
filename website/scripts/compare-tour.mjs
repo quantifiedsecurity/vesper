@@ -19,7 +19,7 @@ const MODES = ['run', 'check', 'test', 'test-case', 'check-tests', 'macro', 'exp
 const PORTED_MODES = new Set(['format']);
 // Modes @vesper/tour serves for some sources and declines for the rest
 // ("not available"): a decline is counted apart, any other difference fails.
-const PARTIAL_MODES = new Set(['check']);
+const PARTIAL_MODES = new Set(['check', 'highlight']);
 const DECLINED_TEXT = 'is not available in this build';
 const SHOWN_DIFFERENCES = 5;
 const SHOWN_SOURCE_CHARS = 80;
@@ -30,6 +30,8 @@ const PROBES = [
   'fn main() -> i64 { 42 }',
   'fn main() -> i64 { true }',
   'fn main() {\n    // π <img> &\n',
+  'fn main() -> i64 {\r\n    // a < b & "c"\r\n    true\r\n}\r\n',
+  'fn main() -> i64 {\r    true\r}\r',
   'fn main()->i64{42}',
   'fn main(',
   'fn main() { loop {} }',

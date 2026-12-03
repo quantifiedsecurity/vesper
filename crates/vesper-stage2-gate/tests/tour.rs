@@ -45,6 +45,16 @@ const CASES: &[(&str, &str)] = &[
         r#"{"source":"sugar s: infix(`.+`, additive, left) {}","mode":"check"}"#,
         r#"{"ok":false,"output":"The 'check' mode is not available in this build of the tour yet."}"#,
     ),
+    // A source with diagnostics highlights at Tier 0, as the Rust tour does.
+    (
+        r#"{"source":"fn main() -> i64 { true }","mode":"highlight"}"#,
+        "{\"ok\":true,\"output\":\"<pre class=\\\"vc\\\" data-vc-tier=\\\"0\\\"><code><span class=\\\"vc-k\\\">fn</span> <span class=\\\"vc-f\\\">main</span><span class=\\\"vc-o\\\">(</span><span class=\\\"vc-o\\\">)</span> <span class=\\\"vc-o\\\">-&gt;</span> <span class=\\\"vc-t\\\">i64</span> <span class=\\\"vc-o\\\">{</span> <span class=\\\"vc-n\\\">true</span> <span class=\\\"vc-o\\\">}</span></code></pre>\\n\"}",
+    ),
+    // A source that checks needs Tier 1 facts: declined for now.
+    (
+        r#"{"source":"fn main() -> i64 { 42 }","mode":"highlight"}"#,
+        r#"{"ok":false,"output":"The 'highlight' mode is not available in this build of the tour yet."}"#,
+    ),
 ];
 
 /// The tour module, instantiated: `call` runs one request.
