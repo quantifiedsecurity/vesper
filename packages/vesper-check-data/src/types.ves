@@ -722,6 +722,7 @@ impl Types {
     }
 
     pub fn row_type(inout self, row: u32) -> u32 {
+        let row = canonical_type_row(inout self, row);
         let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
         self.mk(TyKind::Row, 0, 0, in no_args, 0, row, 0)
     }
@@ -1016,11 +1017,104 @@ fn debug_list(in types: Types, in names: Names, ty: u32, inout r#out: ChunkSeq[u
 
 // ----- substitute and default_type --------------------------------------------
 
-// A substitution `vars`: generic name symbols and their types, in pairs.
-// Match a nominal, tuple or bare effect row pattern against an exact type.
-// Repeated parameters must bind to the same type.
-pub fn bind_type_parameters(
+fn effect_before(in types: Types, left: EffNode, right: EffNode) -> bool {
+    if left.name != right.name {
+        return left.name < right.name;
+    }
+    if left.label != right.label {
+        return left.label < right.label;
+    }
+    if left.n != right.n {
+        return left.n < right.n;
+    }
+    for i in 0..w(left.n) {
+        let l = u32_at(in types.items, add(w(left.a), i));
+        let r = u32_at(in types.items, add(w(right.a), i));
+        if l != r {
+            return l < r;
+        }
+    }
+    false
+}
+
+fn copy_effect(
     in types: Types,
+    effect: EffNode,
+    inout effects: ChunkSeq[EffNode],
+    inout args: ChunkSeq[u32]
+) {
+    let start = n32(args.len());
+    for i in 0..w(effect.n) {
+        args.push(u32_at(in types.items, add(w(effect.a), i)));
+    }
+    effects.push(EffNode { label: effect.label, name: effect.name, a: start, n: effect.n });
+}
+
+// Row-valued type arguments have a set of explicit effect instances. Keep
+// that identity independent of source order and of duplicates introduced by
+// substitution. Function signatures keep their original effect-row order.
+fn canonical_type_row(inout types: Types, row_id: u32) -> u32 {
+    let row = types.row(row_id);
+    if row.n <= 1 {
+        return row_id;
+    }
+    let mut ordered = true;
+    for i in 1..w(row.n) {
+        let left = types.effect_at(add(w(row.a), wrapping_sub(i, 1)));
+        let right = types.effect_at(add(w(row.a), i));
+        if !effect_before(in types, left, right) {
+            ordered = false;
+            break;
+        }
+    }
+    if ordered {
+        return row_id;
+    }
+    let mut sorted = ChunkSeq::with_capacity[EffNode](w(row.n));
+    for i in 0..w(row.n) {
+        let effect = types.effect_at(add(w(row.a), i));
+        let mut at = sorted.len();
+        sorted.push(effect);
+        while at != 0 {
+            let before = wrapping_sub(at, 1);
+            let previous = match sorted.try_get(before) {
+                Option::Some(value) => value,
+                Option::None => break,
+            };
+            if !effect_before(in types, effect, previous) {
+                break;
+            }
+            let _ = sorted.try_set(at, previous);
+            at = before;
+        }
+        let _ = sorted.try_set(at, effect);
+    }
+    let mut effects = ChunkSeq::with_capacity[EffNode](w(row.n));
+    let mut args = ChunkSeq::new[u32]();
+    let mut previous: Option[EffNode] = Option::None;
+    for i in 0..sorted.len() {
+        if let Option::Some(effect) = sorted.try_get(i) {
+            if let Option::Some(kept) = previous {
+                if !effect_before(in types, kept, effect) {
+                    continue;
+                }
+            }
+            copy_effect(in types, effect, inout effects, inout args);
+            previous = Option::Some(effect);
+        }
+    }
+    types.mk_row(in effects, in args, row.tail)
+}
+
+copy struct RowMatch {
+    pattern: u32,
+    actual: u32,
+}
+
+// A substitution `vars`: generic name symbols and their types, in pairs.
+// Resolve nominal arguments before matching the known effects of any row.
+pub fn bind_type_parameters(
+    inout types: Types,
     pattern: u32,
     actual: u32,
     in parameters: ChunkSeq[u32],
@@ -1028,30 +1122,70 @@ pub fn bind_type_parameters(
     count: u64,
     inout vars: Vars
 ) -> bool {
-    let kind = types.kind(pattern);
-    let parameter = if kind == TyKind::Named && types.arity(pattern) == 0 {
-        types.name(pattern)
-    } else if kind == TyKind::Row && types.kind(actual) == TyKind::Row {
-        let row = types.row(types.node(pattern).r2);
-        if row.n == 0 && row.tail != 0 {
-            wrapping_sub(row.tail, 1)
-        } else {
-            NONE32
-        }
-    } else {
-        NONE32
-    };
-    if parameter != NONE32 {
-        for i in 0..count {
-            if parameters.try_get(add(first, i)) == Option::Some(parameter) {
-                let bound = vars.get(parameter);
-                if bound != NONE32 {
-                    return bound == actual;
-                }
-                vars.set(parameter, actual);
-                return true;
+    let mut rows = ChunkSeq::new[RowMatch]();
+    if !bind_type_shape(
+        in types,
+        pattern,
+        actual,
+        in parameters,
+        first,
+        count,
+        inout vars,
+        inout rows
+    ) {
+        return false;
+    }
+    for i in 0..rows.len() {
+        if let Option::Some(row) = rows.try_get(i) {
+            if !bind_row_remainder(inout types, row, in parameters, first, count, inout vars) {
+                return false;
             }
         }
+    }
+    true
+}
+
+fn is_bind_parameter(in parameters: ChunkSeq[u32], first: u64, count: u64, parameter: u32) -> bool {
+    if parameter == NONE32 {
+        return false;
+    }
+    for i in 0..count {
+        if parameters.try_get(add(first, i)) == Option::Some(parameter) {
+            return true;
+        }
+    }
+    false
+}
+
+fn bind_parameter(inout vars: Vars, parameter: u32, actual: u32) -> bool {
+    let bound = vars.get(parameter);
+    if bound != NONE32 {
+        return bound == actual;
+    }
+    vars.set(parameter, actual);
+    true
+}
+
+fn bind_type_shape(
+    in types: Types,
+    pattern: u32,
+    actual: u32,
+    in parameters: ChunkSeq[u32],
+    first: u64,
+    count: u64,
+    inout vars: Vars,
+    inout rows: ChunkSeq[RowMatch]
+) -> bool {
+    let kind = types.kind(pattern);
+    if kind == TyKind::Named && types.arity(pattern) == 0 {
+        let parameter = types.name(pattern);
+        if is_bind_parameter(in parameters, first, count, parameter) {
+            return bind_parameter(inout vars, parameter, actual);
+        }
+    }
+    if kind == TyKind::Row && types.kind(actual) == TyKind::Row {
+        rows.push(RowMatch { pattern, actual });
+        return true;
     }
     if pattern == actual {
         return true;
@@ -1068,11 +1202,73 @@ pub fn bind_type_parameters(
     for i in 0..types.arity(pattern) {
         let pa = types.arg(pattern, i);
         let ta = types.arg(actual, i);
-        if !bind_type_parameters(in types, pa, ta, in parameters, first, count, inout vars) {
+        if !bind_type_shape(in types, pa, ta, in parameters, first, count, inout vars, inout rows) {
             return false;
         }
     }
     true
+}
+
+fn bind_row_remainder(
+    inout types: Types,
+    pair: RowMatch,
+    in parameters: ChunkSeq[u32],
+    first: u64,
+    count: u64,
+    inout vars: Vars
+) -> bool {
+    let pattern = types.row(types.node(pair.pattern).r2);
+    let parameter = wrapping_sub(pattern.tail, 1);
+    if !is_bind_parameter(in parameters, first, count, parameter) {
+        return substitute(inout types, pair.pattern, in vars) == pair.actual;
+    }
+    if pattern.n == 0 {
+        return bind_parameter(inout vars, parameter, pair.actual);
+    }
+    let actual = types.row(types.node(pair.actual).r2);
+    let mut matched = ChunkSeq::new[bool]();
+    matched.resize(w(actual.n), false);
+    for i in 0..w(pattern.n) {
+        let required = types.effect_at(add(w(pattern.a), i));
+        let mut args = ChunkSeq::with_capacity[u32](w(required.n));
+        for j in 0..w(required.n) {
+            let arg = u32_at(in types.items, add(w(required.a), j));
+            args.push(substitute(inout types, arg, in vars));
+        }
+        let mut found = false;
+        for j in 0..w(actual.n) {
+            let candidate = types.effect_at(add(w(actual.a), j));
+            if candidate.name == required.name
+                && candidate.label == required.label
+                && candidate.n == required.n
+            {
+                let mut same = true;
+                for k in 0..w(candidate.n) {
+                    same = same
+                        && u32_at(in types.items, add(w(candidate.a), k)) == u32_at(in args, k);
+                }
+                if same {
+                    let _ = matched.try_set(j, true);
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    let mut effects = ChunkSeq::new[EffNode]();
+    let mut args = ChunkSeq::new[u32]();
+    for i in 0..w(actual.n) {
+        if matched.try_get(i) == Option::Some(false) {
+            let effect = types.effect_at(add(w(actual.a), i));
+            copy_effect(in types, effect, inout effects, inout args);
+        }
+    }
+    let tail = types.mk_row(in effects, in args, actual.tail);
+    let remainder = types.row_type(tail);
+    bind_parameter(inout vars, parameter, remainder)
 }
 
 pub struct Vars {

@@ -925,6 +925,81 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_checks_linear_handler_resumptions_on_each_path() {
+    with_large_stack(|| {
+        let dir = fresh("linear-handler-resumption");
+        let compiler = stage_a(&dir);
+        let source = r#"
+linear effect Ask { fn ask(flag: bool) -> u64; }
+effect Stop { fn stop() -> u64; }
+
+fn reply(flag: bool) -> u64 { if flag { 20 } else { 22 } }
+
+fn main() -> u64 {
+    handle outer: Stop in {
+        handle Ask in {
+            wrapping_add(Ask::ask(true), Ask::ask(false))
+        } with {
+            ask(flag, resume) => CLAUSE,
+        }
+    } with {
+        stop(_resume) => 0,
+    }
+}
+"#;
+        let positive = source.replace(
+            "CLAUSE",
+            "if flag { resume(reply(flag)) } else { let answer = resume(reply(flag)); answer }",
+        );
+        let component = build(&compiler, &dir, "linear-handler-branches", &positive).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        for (name, clause, diagnostic) in [
+            ("omitted", "42", "E0302"),
+            ("branch", "if flag { resume(20) } else { 22 }", "E0309"),
+            (
+                "repeated",
+                "{ let answer = resume(20); resume(answer) }",
+                "E0303",
+            ),
+            ("escape", "{ let saved = resume; saved(20) }", "E0305"),
+            ("argument-abort", "resume(outer.stop())", "E0301"),
+        ] {
+            let negative = source.replace("CLAUSE", clause);
+            let error = build(&compiler, &dir, name, &negative).unwrap_err();
+            assert!(error.contains(diagnostic), "{name}: {error}");
+        }
+
+        let wildcard = source.replace("ask(flag, resume) => CLAUSE", "ask(flag, _) => 42");
+        let error = build(&compiler, &dir, "wildcard", &wildcard).unwrap_err();
+        assert!(error.contains("E0405"), "{error}");
+
+        // Standalone lowering may resolve this effect dynamically even
+        // though the helper omits it from its declared row.
+        let transitive_abort = positive.replace(
+            "fn reply(flag: bool) -> u64 { if flag { 20 } else { 22 } }",
+            "fn hidden_abort() -> u64 { Stop::stop() } fn reply(_flag: bool) -> u64 { hidden_abort() }",
+        );
+        let error = build(
+            &compiler,
+            &dir,
+            "omitted-transitive-effect",
+            &transitive_abort,
+        )
+        .unwrap_err();
+        assert!(error.contains("E0301"), "{error}");
+        let indirect_abort = source
+            .replace("fn reply", "fn stop_now() -> u64 { Stop::stop() } fn reply")
+            .replace("CLAUSE", "{ let get = stop_now; resume(get()) }");
+        let error = build(&compiler, &dir, "indirect-before-resume", &indirect_abort).unwrap_err();
+        assert!(error.contains("E0301"), "{error}");
+    });
+}
+
+#[test]
 fn stage2_expands_hygienic_call_sugar_with_lazy_syntax() {
     with_large_stack(|| {
         let dir = fresh("call-sugar");

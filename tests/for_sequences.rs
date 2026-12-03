@@ -965,9 +965,103 @@ gen fn items() -> u64 {
 }
 
 #[test]
-fn generator_rejects_borrowing_a_noncopy_sequence_item_across_a_step() {
-    let checked = checked(
+fn generator_resumes_iteration_over_frame_owned_named_sequences() {
+    let source = r#"
+gen fn readings(sink source: ChunkSeq[u64]) -> u64 {
+    for item in source {
+        if item == 2 { continue; }
+        if item == 4 { break; }
+        yield wrapping_add(item, source.len());
+    }
+    yield source.len();
+    for source in source { yield source; }
+}
+
+gen fn growing() -> u64 {
+    let mut source = ChunkSeq::new[u64]();
+    source.push(20);
+    for item in source { yield item; }
+    source.push(22);
+    yield source.try_get(1).unwrap_or(0);
+}
+
+pub fn main() -> u64 {
+    let mut source = ChunkSeq::new[u64]();
+    source.push(1); source.push(2); source.push(3); source.push(4);
+    let mut cursor = readings(sink source);
+    if let Option::Some(5) = cursor.next() {} else { return 0; }
+    if let Option::Some(7) = cursor.next() {} else { return 0; }
+    if let Option::Some(4) = cursor.next() {} else { return 0; }
+    if let Option::Some(1) = cursor.next() {} else { return 0; }
+    if let Option::Some(2) = cursor.next() {} else { return 0; }
+    if let Option::Some(3) = cursor.next() {} else { return 0; }
+    if let Option::Some(4) = cursor.next() {} else { return 0; }
+    if let Option::Some(_) = cursor.next() { return 0; }
+    if let Option::Some(_) = cursor.next() { return 0; }
+    let mut total: u64 = 0;
+    for item in growing() { total = wrapping_add(total, item); }
+    total
+}
+"#;
+    assert_eq!(differential("generator_named_chunkseq_loan", source), 42);
+}
+
+#[test]
+fn generator_reserves_the_named_sequence_throughout_iteration() {
+    const SOURCE: &str = r#"
+fn consume(sink source: ChunkSeq[u64]) {}
+fn append(inout source: ChunkSeq[u64]) { source.push(1); }
+gen fn items(sink input: ChunkSeq[u64]) -> u64 {
+    let mut source: ChunkSeq[u64] = input;
+    for item in source {
+        yield item;
+        ACCESS
+    }
+}
+"#;
+    for access in [
+        "source.push(item);",
+        "source = ChunkSeq::new[u64]();",
+        "consume(sink source);",
+        "append(inout source);",
+        "let view = source.as_slice();",
+        "let view = source[0..1];",
+        "let callback = || source.len();",
+    ] {
+        let parsed = parser::parse(&SOURCE.replace("ACCESS", access));
+        assert!(
+            parsed.diagnostics.iter().any(|d| d.code == "E0301"),
+            "{access}: {:#?}",
+            parsed.diagnostics
+        );
+    }
+    let borrowed = parser::parse(
+        "gen fn items(in source: ChunkSeq[u64]) -> u64 { for item in source { yield item; } }",
+    );
+    assert!(
+        borrowed.diagnostics.iter().any(|d| d.code == "E0320"),
+        "{:#?}",
+        borrowed.diagnostics
+    );
+    let retained = parser::parse(
         r#"
+gen fn items(sink source: ChunkSeq[u64]) -> u64 {
+    let view: Slice[u64] = source.as_slice();
+    for item in source { yield item; }
+    yield view.len();
+}
+"#,
+    );
+    assert!(
+        retained.diagnostics.iter().any(|d| d.code == "E0320"),
+        "{:#?}",
+        retained.diagnostics
+    );
+}
+
+#[test]
+fn generator_rejects_borrowing_a_noncopy_sequence_item_across_a_step() {
+    const SOURCE: &str = r#"
 affine struct Item { value: u64 }
 fn values() -> ChunkSeq[Item] {
     let mut items = ChunkSeq::new[Item]();
@@ -975,15 +1069,18 @@ fn values() -> ChunkSeq[Item] {
     items
 }
 gen fn items() -> u64 {
-    for item in values() { yield item.value; }
+    PREFIX
+    for item in SOURCE { yield item.value; }
 }
-"#,
-    );
-    assert!(
-        checked.diagnostics.iter().any(|d| d.code == "E1522"),
-        "{:#?}",
-        checked.diagnostics
-    );
+"#;
+    for (prefix, source) in [("", "values()"), ("let xs = values();", "xs")] {
+        let checked = checked(&SOURCE.replace("PREFIX", prefix).replace("SOURCE", source));
+        assert!(
+            checked.diagnostics.iter().any(|d| d.code == "E1522"),
+            "{:#?}",
+            checked.diagnostics
+        );
+    }
 }
 
 #[test]

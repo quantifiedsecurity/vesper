@@ -2992,7 +2992,11 @@ The Rust and Vesper Wasm backends agree with the evaluator on the tested cyclic 
 
 For the countdown generator, Lean checks the compiler-emitted PlaceIR projection for every signed `i64` starting value. A positive start yields each integer down to one, then every poll returns `None`. A nonpositive start returns `None` from its first poll. The proof uses the Rust translation of PlaceIR into the Lean graph.
 
-The latest implementation results are submitted for owner review. Remaining work includes broader contextual type inference, general suspension over borrowed sequence places, wider linear delegation, dynamic Wasm dispatch, general effectful Lean extraction, and a proof of end-to-end compiler correspondence.
+A generator can suspend while iterating over a named, frame-owned `ChunkSeq` of copy items. Each poll borrows the sequence for the read. The loop retains shared access to its source until it finishes. Stage 2 can carry typed affine and linear locals between polls and rejects exits that abandon a linear local. A linear parent can delegate to an owned cursor produced by a known nongeneric generator function. The parent consumes the child's exhaustion witness before continuing.
+
+Standalone linear generators can capture a linear record instantiated with a concrete copy type. A generator can raise a closed `Fail` effect after discharging its live owners. It can also retain a live owner across a direct operation of a single closed, unlabelled, nongeneric linear effect when polling or draining occurs under a stateless handler that resumes exactly once in tail position. For a stream bound with a row of the form `eff [Known | r]`, inference removes the required effect instances and binds the remaining effects and any open tail to `r`. Repeated occurrences of the same row parameter must agree.
+
+The latest implementation results are submitted for owner review. Remaining work includes broader contextual type inference, borrowed iteration over arbitrary places across suspension, delegation through generic constructors, dynamic Wasm dispatch, general effectful Lean extraction, and a proof of end-to-end compiler correspondence.
 
 == 9. Prophecy-Free Lean 4 Verification Extractor
 <ch-8>

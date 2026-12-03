@@ -129,6 +129,9 @@ pub(super) fn lower(
         }
     }
     bindings.rename(&mut body, &BTreeMap::new());
+    if let Some(error) = bindings.loan_error.take() {
+        return Err(error);
+    }
     let mut graph = Graph {
         blocks: vec![],
         ranges: &bindings.ranges,
@@ -826,12 +829,13 @@ fn hide(pattern: &Pattern, names: &mut Names) {
 
 struct Bindings<'a> {
     locals: BTreeMap<String, Local>,
-    params: BTreeMap<String, Type>,
+    params: BTreeMap<String, (Type, Pass)>,
     function_results: &'a BTreeMap<String, Type>,
     record_fields: &'a RecordFields,
     ranges: BTreeMap<usize, RangeState>,
     generated_at: &'a Span,
     item_type: Option<&'a Type>,
+    loan_error: Option<Diagnostic>,
 }
 
 pub(super) fn infer_item_type(
@@ -843,6 +847,9 @@ pub(super) fn infer_item_type(
     let span = body.span.clone();
     let mut bindings = Bindings::new(params, function_results, record_fields, &span, None);
     bindings.rename(&mut body, &BTreeMap::new());
+    if let Some(error) = bindings.loan_error.take() {
+        return Err(error);
+    }
     let mut item_type = None;
     let mut integer = false;
     let mut error = None;
@@ -918,16 +925,20 @@ impl<'a> Bindings<'a> {
                 .collect(),
             params: params
                 .iter()
-                .map(|p| (p.name.clone(), p.ty.clone()))
+                .map(|p| (p.name.clone(), (p.ty.clone(), p.pass)))
                 .collect(),
             function_results,
             record_fields,
             ranges: BTreeMap::new(),
             generated_at,
             item_type,
+            loan_error: None,
         }
     }
     fn rename(&mut self, value: &mut Expr, names: &Names) {
+        if self.loan_error.is_some() {
+            return;
+        }
         let mut visit = rename_reference;
         match &mut value.kind {
             ExprKind::Block { statements, tail } => {
@@ -1158,13 +1169,23 @@ impl<'a> Bindings<'a> {
                 }
                 let span = self.generated_at;
                 let mut ty = self.simple_type(iter);
+                let chunk_seq = matches!(&ty,
+                    Type::Named(sequence, items) if sequence == "ChunkSeq" && items.len() == 1
+                );
                 let indexed_item = match &ty {
-                    Type::Named(sequence, items) if sequence == "ChunkSeq" && items.len() == 1 => {
-                        items.first()
-                    }
+                    Type::Named(_, items) if chunk_seq => items.first(),
                     _ => fixed_array_item_type(&ty),
                 };
                 let can_index = match &iter.kind {
+                    ExprKind::Name(source) if chunk_seq => {
+                        if let Err(error) =
+                            self.check_named_sequence_loan(source, iter, pat, body, names)
+                        {
+                            self.loan_error = Some(error);
+                            return;
+                        }
+                        true
+                    }
                     ExprKind::Name(name) => {
                         matches!(ty, Type::Tuple(_)) && self.is_immutable_binding(name)
                     }
@@ -1536,6 +1557,45 @@ impl<'a> Bindings<'a> {
             .unwrap_or(Type::Infer)
     }
 
+    fn check_named_sequence_loan(
+        &self,
+        source: &str,
+        iter: &Expr,
+        pat: &Pattern,
+        body: &mut Expr,
+        names: &Names,
+    ) -> Result<(), Diagnostic> {
+        if !self.locals.contains_key(source)
+            || self
+                .params
+                .get(source)
+                .is_some_and(|(_, pass)| *pass != Pass::Sink)
+        {
+            return Err(Diagnostic::new(
+                "E0320",
+                "a suspended sequence loop needs a generator-owned local or sink capture",
+                iter.span.clone(),
+            ));
+        }
+        // The frame owns the sequence across suspensions. Reserve its binding
+        // for the whole original body, since the generated per-poll borrows do
+        // not themselves enforce the source-level iteration loan.
+        let mut scope = names.clone();
+        for name in self.params.keys() {
+            scope.entry(name.clone()).or_insert_with(|| name.clone());
+        }
+        hide(pat, &mut scope);
+        if let Some((name, span)) = sequence_loan_conflict(body, source, &scope, true) {
+            return Err(Diagnostic::new(
+                "E0301",
+                format!("access to '{name}' conflicts with the suspended sequence loop; only direct 'len()' reads of its source are supported in its body"),
+                span,
+            )
+            .with_related(iter.span.clone(), "this loop iterates the borrowed sequence"));
+        }
+        Ok(())
+    }
+
     fn owned_indexed_loop(
         &mut self,
         pat: &mut Pattern,
@@ -1551,7 +1611,8 @@ impl<'a> Bindings<'a> {
         self.rename(body, &scope);
         let mut statements = Vec::new();
         let sequence = if let ExprKind::Name(source) = &iter.kind {
-            // The immutable array already has a binding in the frame.
+            // The source already has a binding in the frame. A named
+            // sequence's iteration loan was checked before lowering.
             source.clone()
         } else {
             let source = self.local(sequence_ty, false, span);
@@ -1684,13 +1745,57 @@ impl<'a> Bindings<'a> {
                 self.locals
                     .get(name)
                     .map(|local| &local.ty)
-                    .or_else(|| self.params.get(name))
+                    .or_else(|| self.params.get(name).map(|(ty, _)| ty))
                     .cloned()
             },
             self.function_results,
             self.record_fields,
         )
     }
+}
+
+fn sequence_loan_conflict(
+    body: &mut Expr,
+    source: &str,
+    scope: &Names,
+    allow_length: bool,
+) -> Option<(String, Span)> {
+    let captures = |value: &Expr| {
+        matches!(
+            value.kind,
+            ExprKind::Closure { .. } | ExprKind::Handle { .. }
+        )
+    };
+    let mut conflict = None;
+    walk_names(
+        body,
+        &mut |value, scope| {
+            if conflict.is_some() {
+                return;
+            }
+            if allow_length && captures(value) {
+                // A length read in a closure or handler could capture the
+                // sequence itself. Check mentions without the read exception.
+                conflict = sequence_loan_conflict(value, source, scope, false);
+            } else if let ExprKind::Name(name) = &value.kind
+                && scope.get(name).is_some_and(|binding| binding == source)
+            {
+                conflict = Some((name.clone(), value.span.clone()));
+            }
+        },
+        &mut |value| !allow_length || !(captures(value) || direct_sequence_length_read(value)),
+        scope,
+    );
+    conflict
+}
+
+// A direct length read cannot change the frame, move the sequence, or
+// retain a view. Method typing still checks the builtin after lowering.
+fn direct_sequence_length_read(value: &Expr) -> bool {
+    matches!(&value.kind, ExprKind::Call { callee, types, args }
+        if types.is_empty() && args.is_empty()
+            && matches!(&callee.kind, ExprKind::Field(receiver, method)
+                if method == "len" && matches!(receiver.kind, ExprKind::Name(_))))
 }
 
 fn rename_reference(value: &mut Expr, names: &Names) {
@@ -1794,7 +1899,17 @@ pub(super) fn estimate_type(
                 .get(function)
                 .cloned()
                 .or_else(|| {
-                    if args.len() == 1 && types.is_empty() && binding_type(function).is_none() {
+                    if let [item] = types.as_slice()
+                        && matches!(
+                            (function.as_str(), args.len()),
+                            ("ChunkSeq::new", 0) | ("ChunkSeq::with_capacity", 1)
+                        )
+                    {
+                        Some(Type::Named("ChunkSeq".into(), vec![item.clone()]))
+                    } else if args.len() == 1
+                        && types.is_empty()
+                        && binding_type(function).is_none()
+                    {
                         conversion_result(function)
                     } else {
                         None

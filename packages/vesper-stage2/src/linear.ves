@@ -21,15 +21,18 @@
 // bindings involved are no longer checked.
 
 use @vesper/check-data::input::{Ctx};
-use @vesper/check-data::names::{GENERATOR_STATE_FIELD, Names};
-use @vesper/check-data::types::{TyKind, TyMode, TyPass, Types, substitute};
+use @vesper/ast::generators::{GENERATOR_SHELL, GENERATOR_YIELD, GENERATOR_DELEGATE};
+use @vesper/check-data::names::{GENERATOR_LOCAL_SLOT_PREFIX, GENERATOR_STATE_FIELD, Names};
+use @vesper/check-data::types::{
+    FAIL_NAME, RESULT_OK_CTOR, RESULT_ERROR_CTOR, TyKind, TyMode, TyPass, Types, substitute
+};
 use @vesper/check-data::util::{add, copy_seq, inc, n32, push_decimal, u32_at, w};
 use @vesper/check-data::world::{Bounds, World, bounds_new, constructor, mode_of};
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/place-ir-lower::ast::{Ast, Cl, Ex, FnR, Hd};
 use @vesper/place-ir-lower::ops::{
-    STREAM_NEXT, linear_generator_cursor, owned_stream, resolve_seq_call, stream_item,
-    stream_method, stream_target
+    STREAM_DRAIN, STREAM_NEXT, generator_cursor, is_seq_type, linear_generator_cursor, owned_stream,
+    resolve_seq_call, stream_item, stream_method, stream_target
 };
 use @vesper/place-ir-lower::lower::{
     FreeNames, closure_free_names, expression_free_names, free_names_new
@@ -39,6 +42,7 @@ use self::facts::{children};
 use self::region_flow::{builtin_region};
 use self::region_signatures::{has_region};
 use self::traits::{split_last_colon};
+use self::typecheck::{find_eop};
 use self::vcl_decls::{vcl_decl, vcl_decl_count};
 
 const NONE32: u32 = 4294967295;
@@ -78,6 +82,10 @@ const PATH_SEPARATOR_BYTES: u64 = 2;
 const INDEX_WRITE_PREFIX: Str = "[]";
 const SET_OPERATION: Str = "set";
 const TRY_SET_OPERATION: Str = "try_set";
+const SHORT_AND: Str = "&&";
+const SHORT_OR: Str = "||";
+const SHORT_DEFAULT: Str = "??";
+const RESUMPTIVE_CALL_DEPTH_BUDGET: u64 = 64;
 // A parameter range packs its start into the high half of a word.
 const HALF_WORD_BITS: u32 = 32;
 const HALF_WORD_MASK: u64 = 4294967295;
@@ -92,6 +100,7 @@ const UPPER_A: u8 = 65;
 const UPPER_Z: u8 = 90;
 const OPTION: Str = "Option";
 const OPTION_OPEN: Str = "Option[";
+const POLL_FAILURE_OPERATION: Str = "raise";
 const UNIT_TYPE: Str = "Unit";
 // The effect collect.ves declares for a program that names Cranelift.
 const CRANELIFT_EFFECT: Str = "Ffi$Cranelift";
@@ -120,6 +129,12 @@ pub enum LinearCode: _ {
     UnsafeStreamMove = 8,
     StreamAbort = 9,
     StreamExit = 10,
+    IterationLoan = 11,
+    ResumeEscape = 12,
+    ResumeAbort = 13,
+    ResumeClause = 14,
+    PushGeneratorLoan = 15,
+    OpaquePushGeneratorLoan = 16,
 }
 
 copy struct Lb {
@@ -163,6 +178,18 @@ copy struct ArgumentLoan {
     start: u64,
     count: u64,
     exclusive: bool,
+    kind: u8,
+}
+
+enum LoanKind: _ {
+    Argument = 0,
+    SequenceIteration = 1,
+    PushGenerator = 2,
+}
+
+pub copy struct SequenceLoop {
+    pub start: u64,
+    pub end: u64,
 }
 
 enum LoanStepKind: _ {
@@ -207,6 +234,7 @@ struct StreamMoves {
 
 struct Lc {
     env: ChunkSeq[Lb],
+    resume: u64,
     // After a `return`, `break`, `continue` or a call that never returns.
     dead: bool,
     loops: ChunkSeq[Lp],
@@ -218,6 +246,7 @@ struct Lc {
     // The `.vsys` handle types (`cranelift_handles`).
     handles: ChunkSeq[u32],
     stream_types: ChunkSeq[u32],
+    affine_spills: ChunkSeq[u32],
     linear_frames: ChunkSeq[u32],
     linear_items: ChunkSeq[u32],
     stream_sites: ChunkSeq[StreamSite],
@@ -233,6 +262,8 @@ struct Lc {
     locating_projection: u64,
     catches: ChunkSeq[CatchFrame],
     reached_clauses: ChunkSeq[bool],
+    sequence_probe: bool,
+    sequence_loops: ChunkSeq[SequenceLoop],
 }
 
 fn no_fault() -> LinearFault {
@@ -240,6 +271,9 @@ fn no_fault() -> LinearFault {
 }
 
 fn report(inout lc: Lc, code: u8, b: Lb) {
+    if lc.sequence_probe && code != LinearCode::IterationLoan {
+        return;
+    }
     if lc.fault.code == LinearCode::None {
         lc.fault = LinearFault { code: code, name: b.name, s0: b.s0, s1: b.s1, func: lc.func };
     }
@@ -523,6 +557,8 @@ fn bind(inout c: Ctx, inout lc: Lc, name: u32, ty: u32, owned: bool, s0: u64, s1
         TyMode::Linear
     } else if owned && (region || named_record) {
         mode_of(inout c.types, in c.names, in c.world, ty, in lc.bounds)
+    } else if owned && has_name(in lc.affine_spills, ty) {
+        TyMode::Affine
     } else if owned && is_linear(inout c, in lc, ty) {
         TyMode::Linear
     } else {
@@ -625,7 +661,7 @@ fn preserves_generator_pattern(in names: Names, in a: Ast, pid: u64) -> bool {
 
 // `ty` supplies the types of wildcards and fields the pattern omits.
 fn consumes_linear_item_pattern(inout c: Ctx, in lc: Lc, in a: Ast, pid: u64, ty: u32) -> bool {
-    if !strict_linear_item(inout c, in lc, ty) {
+    if !strict_linear_resource(inout c, in lc, ty) {
         return true;
     }
     if pid == NONE64 {
@@ -634,6 +670,14 @@ fn consumes_linear_item_pattern(inout c: Ctx, in lc: Lc, in a: Ast, pid: u64, ty
     let p = a.pt(pid);
     if p.kind == Pat::Bind {
         return true;
+    }
+    // A container may transfer its child cursor to a binding. Only the
+    // compiler-generated exhaustion pattern can open the cursor itself.
+    if c.types.kind(ty) == TyKind::Named
+        && has_name(in lc.linear_frames, c.types.name(ty))
+        && !preserves_generator_pattern(in c.names, in a, pid)
+    {
+        return false;
     }
     if p.kind == Pat::Tuple && c.types.kind(ty) == TyKind::Tuple {
         for i in 0..p.n {
@@ -681,6 +725,10 @@ fn use_name(inout lc: Lc, name: u32, moving: bool, e: Ex) {
         return;
     }
     let mut b = binding(in lc, i);
+    if i == lc.resume {
+        report(inout lc, LinearCode::ResumeEscape, b);
+        return;
+    }
     if moving && b.strict_linear && !b.owned {
         report_stream_move(inout lc, e);
         return;
@@ -716,7 +764,9 @@ fn forget_name(inout lc: Lc, name: u32) {
     let i = find(in lc, name);
     if i != NONE64 {
         let b = binding(in lc, i);
-        if b.strict_linear {
+        if i == lc.resume {
+            report(inout lc, LinearCode::ResumeEscape, b);
+        } else if b.strict_linear || (b.owned && has_name(in lc.affine_spills, b.ty)) {
             report(inout lc, LinearCode::UnsafeStreamMove, b);
         } else if b.stream && b.state == Own::Moved {
             report(inout lc, LinearCode::MovedPlace, b);
@@ -724,6 +774,16 @@ fn forget_name(inout lc: Lc, name: u32) {
             set_state(inout lc, i, Own::Unknown);
         }
     }
+}
+
+fn moves_affine_spill_field(inout c: Ctx, in lc: Lc, root: u32, ty: u32) -> bool {
+    if lc.affine_spills.len() == 0 || ty == NONE32 || root == NONE32 {
+        return false;
+    }
+    let at = find(in lc, root);
+    at != NONE64
+        && has_name(in lc.affine_spills, binding(in lc, at).ty)
+        && mode_of(inout c.types, in c.names, in c.world, ty, in lc.bounds) != TyMode::Copy
 }
 
 fn stream_site(in lc: Lc, id: u64) -> Option[StreamSite] {
@@ -1003,28 +1063,112 @@ fn check_argument_path(
     for i in 0..lc.loans.len() {
         if let Option::Some(loan) = lc.loans.try_get(i) {
             if loan.binding == index
+                && (!lc.sequence_probe || loan.kind != LoanKind::Argument)
                 && (exclusive || loan.exclusive)
                 && loan_paths_overlap(in lc, loan, in path)
             {
                 let mut entry = binding(in lc, index);
                 entry.s0 = expr.s0;
                 entry.s1 = expr.s1;
-                report(inout lc, LinearCode::ArgumentLoan, entry);
+                report(inout lc, loan_fault_code(loan.kind), entry);
                 return;
             }
         }
     }
 }
 
-fn add_argument_loan(inout lc: Lc, index: u64, in path: ChunkSeq[LoanStep], exclusive: bool) {
+fn loan_fault_code(kind: u8) -> u8 {
+    if kind == LoanKind::SequenceIteration {
+        LinearCode::IterationLoan
+    } else if kind == LoanKind::PushGenerator {
+        LinearCode::PushGeneratorLoan
+    } else {
+        LinearCode::ArgumentLoan
+    }
+}
+
+fn add_loan(inout lc: Lc, index: u64, in path: ChunkSeq[LoanStep], exclusive: bool, kind: u8) {
     let start = lc.loan_steps.len();
     lc.loan_steps.extend(in path.as_slice());
     lc.loans.push(ArgumentLoan {
         binding: index,
         start: start,
         count: path.len(),
-        exclusive: exclusive
+        exclusive: exclusive,
+        kind
     });
+}
+
+fn add_argument_loan(inout lc: Lc, index: u64, in path: ChunkSeq[LoanStep], exclusive: bool) {
+    add_loan(inout lc, index, in path, exclusive, LoanKind::Argument);
+}
+
+fn reserve_sequence_iteration(inout lc: Lc, index: u64) {
+    let root = ChunkSeq::new[LoanStep]();
+    add_loan(inout lc, index, in root, false, LoanKind::SequenceIteration);
+}
+
+fn check_scoped_loan_root(inout lc: Lc, root: u32, e: Ex) {
+    if lc.loans.len() == 0 || lc.fault.code != LinearCode::None {
+        return;
+    }
+    let index = find(in lc, root);
+    for i in 0..lc.loans.len() {
+        if let Option::Some(loan) = lc.loans.try_get(i) {
+            if loan.kind != LoanKind::Argument && loan.binding == index {
+                let mut entry = binding(in lc, index);
+                entry.s0 = e.s0;
+                entry.s1 = e.s1;
+                report(inout lc, loan_fault_code(loan.kind), entry);
+                return;
+            }
+        }
+    }
+}
+
+fn has_scoped_loan(in lc: Lc) -> bool {
+    for i in 0..lc.loans.len() {
+        if let Option::Some(loan) = lc.loans.try_get(i) {
+            if loan.kind != LoanKind::Argument {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_push_loans(block: Ex) -> bool {
+    // A struct update also uses the extra block fields, with a nonzero c.
+    block.kind == X_BLOCK && block.c == 0 && block.m != 0
+}
+
+fn reserve_push_loans(in names: Names, inout lc: Lc, in a: Ast, block: Ex) {
+    if !has_push_loans(block) {
+        return;
+    }
+    for i in 0..block.m {
+        let site = a.x(add(block.x, i));
+        let mut path = ChunkSeq::new[LoanStep]();
+        let root = argument_place(in names, in a, site, inout path);
+        let index = find(in lc, root);
+        if index == NONE64 {
+            report_opaque_push_loan(inout lc, in a, block);
+            return;
+        }
+        check_argument_path(inout lc, index, in path, a.ex(site), false);
+        add_loan(inout lc, index, in path, false, LoanKind::PushGenerator);
+    }
+}
+
+fn report_opaque_push_loan(inout lc: Lc, in a: Ast, block: Ex) {
+    let source = a.x(block.x);
+    let at = a.ex(source);
+    let name = place_root(in a, source);
+    let mut entry = binding(in lc, find(in lc, name));
+    entry.name = name;
+    entry.s0 = at.s0;
+    entry.s1 = at.s1;
+    report(inout lc, LinearCode::OpaquePushGeneratorLoan, entry);
 }
 
 fn reserve_place(in names: Names, inout lc: Lc, in a: Ast, id: u64, exclusive: bool) {
@@ -1111,59 +1255,64 @@ fn owned_value(in lc: Lc, in a: Ast, id: u64) -> bool {
 
 // Every binding a subtree names stops being checked (a construct the walk
 // does not follow).
-fn forget(in c: Ctx, inout lc: Lc, in a: Ast, id: u64) {
+fn forget(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64) {
     if id == NONE64 {
         return;
     }
     let e = a.ex(id);
     let k = e.kind;
-    if strict_linear_resource(inout c, in lc, c.world.expr_type(e.s0, e.s1)) {
+    let ty = c.world.expr_type(e.s0, e.s1);
+    if strict_linear_resource(inout c, in lc, ty) {
         report_stream_control(inout lc, LinearCode::StreamExit, e);
     }
     if k == X_NAME {
+        check_scoped_loan_root(inout lc, n32(e.a), e);
         forget_name(inout lc, n32(e.a));
     } else if k == X_TUPLE {
         for i in 0..e.n {
-            forget(in c, inout lc, in a, a.x(add(e.a, i)));
+            forget(inout c, inout lc, in a, a.x(add(e.a, i)));
         }
     } else if k == X_STRUCT {
         for i in 0..e.n {
-            forget(in c, inout lc, in a, a.x(add(e.b, inc(wrapping_mul(i, PAIR_WORDS)))));
+            forget(inout c, inout lc, in a, a.x(add(e.b, inc(wrapping_mul(i, PAIR_WORDS)))));
         }
     } else if k == X_FIELD || k == X_TRY || k == X_LOOP {
-        forget(in c, inout lc, in a, e.a);
+        forget(inout c, inout lc, in a, e.a);
     } else if k == X_INDEX || k == X_RANGE {
-        forget(in c, inout lc, in a, e.a);
-        forget(in c, inout lc, in a, e.b);
+        forget(inout c, inout lc, in a, e.a);
+        forget(inout c, inout lc, in a, e.b);
     } else if k == X_UNARY {
-        forget(in c, inout lc, in a, e.b);
+        forget(inout c, inout lc, in a, e.b);
     } else if k == X_BINARY || k == X_ASSIGN {
-        forget(in c, inout lc, in a, e.b);
-        forget(in c, inout lc, in a, e.c);
+        forget(inout c, inout lc, in a, e.b);
+        forget(inout c, inout lc, in a, e.c);
     } else if k == X_BLOCK {
+        if has_push_loans(e) {
+            report_opaque_push_loan(inout lc, in a, e);
+        }
         for i in 0..e.n {
             forget(
-                in c,
+                inout c,
                 inout lc,
                 in a,
                 a.x(add(e.a, add(wrapping_mul(i, STATEMENT_WORDS), PAIR_WORDS)))
             );
         }
-        forget(in c, inout lc, in a, e.b);
+        forget(inout c, inout lc, in a, e.b);
     } else if k == X_CALL {
-        forget(in c, inout lc, in a, e.a);
+        forget(inout c, inout lc, in a, e.a);
         for i in 0..e.n {
-            forget(in c, inout lc, in a, a.x(add(e.b, inc(wrapping_mul(i, PAIR_WORDS)))));
+            forget(inout c, inout lc, in a, a.x(add(e.b, inc(wrapping_mul(i, PAIR_WORDS)))));
         }
     } else if k == X_IF {
-        forget(in c, inout lc, in a, e.a);
-        forget(in c, inout lc, in a, e.b);
-        forget(in c, inout lc, in a, e.c);
+        forget(inout c, inout lc, in a, e.a);
+        forget(inout c, inout lc, in a, e.b);
+        forget(inout c, inout lc, in a, e.c);
     } else if k == X_MATCH {
-        forget(in c, inout lc, in a, e.a);
+        forget(inout c, inout lc, in a, e.a);
         for i in 0..e.n {
             if a.first_match_row(e, i) {
-                forget(in c, inout lc, in a, a.match_body(e, i));
+                forget(inout c, inout lc, in a, a.match_body(e, i));
             }
         }
     } else if k == X_FOR {
@@ -1178,20 +1327,20 @@ fn forget(in c: Ctx, inout lc: Lc, in a: Ast, id: u64) {
                 report_stream_abort(inout lc, e);
             }
         }
-        forget(in c, inout lc, in a, e.b);
-        forget(in c, inout lc, in a, e.c);
+        forget(inout c, inout lc, in a, e.b);
+        forget(inout c, inout lc, in a, e.c);
     } else if k == X_BREAK || k == X_RETURN {
-        forget(in c, inout lc, in a, e.a);
+        forget(inout c, inout lc, in a, e.a);
     } else if k == X_CLOSURE {
-        forget(in c, inout lc, in a, e.c);
+        forget(inout c, inout lc, in a, e.c);
     } else if k == X_HANDLE {
         let h = a.handler(e.a);
         if h.has_state {
-            forget(in c, inout lc, in a, h.state_expr);
+            forget(inout c, inout lc, in a, h.state_expr);
         }
-        forget(in c, inout lc, in a, h.body);
+        forget(inout c, inout lc, in a, h.body);
         for ci in 0..inc(h.op_count) {
-            forget(in c, inout lc, in a, a.clause(add(h.return_clause, ci)).body);
+            forget(inout c, inout lc, in a, a.clause(add(h.return_clause, ci)).body);
         }
     }
 }
@@ -1218,6 +1367,15 @@ fn guard_access(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, write: bool) {
     }
 }
 
+fn check_resume_abort(inout lc: Lc, e: Ex) {
+    if lc.resume != NONE64 && binding(in lc, lc.resume).state == Own::Live {
+        let mut resume = binding(in lc, lc.resume);
+        resume.s0 = e.s0;
+        resume.s1 = e.s1;
+        report(inout lc, LinearCode::ResumeAbort, resume);
+    }
+}
+
 // Walks expression `id`; `moving` when its value is consumed.
 fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
     if id == NONE64 || lc.dead {
@@ -1225,6 +1383,14 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
     }
     let e = a.ex(id);
     let k = e.kind;
+    if lc.resume != NONE64
+        && (k == X_TRY
+            || k == X_HANDLE
+            || c.world.is_partial(e.s0, e.s1)
+            || c.world.may_overflow(e.s0, e.s1))
+    {
+        check_resume_abort(inout lc, e);
+    }
     if !moving
         && k != X_NAME
         && k != X_FIELD
@@ -1240,10 +1406,15 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
     }
     if moving && (k == X_NAME || k == X_FIELD || k == X_INDEX) {
         guard_access(inout c, inout lc, in a, id, false);
+        if k == X_NAME {
+            check_scoped_loan_root(inout lc, n32(e.a), e);
+        }
         if lc.loans.len() != 0 && id != lc.locating_projection {
             let ty = c.world.expr_type(e.s0, e.s1);
-            if ty != NONE32
-                && mode_of(inout c.types, in c.names, in c.world, ty, in lc.bounds) != TyMode::Copy
+            if (ty == NONE32 && has_scoped_loan(in lc))
+                || (ty != NONE32
+                    && mode_of(inout c.types, in c.names, in c.world, ty, in lc.bounds)
+                        != TyMode::Copy)
             {
                 check_argument_write(in c.names, inout lc, in a, id, NONE64);
             }
@@ -1262,12 +1433,15 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
     } else if k == X_FIELD {
         walk(inout c, inout lc, in a, e.a, false);
         let ty = c.world.expr_type(e.s0, e.s1);
-        if moving && (strict_linear_resource(inout c, in lc, ty) || is_linear(inout c, in lc, ty)) {
+        let root = place_root(in a, id);
+        if moving
+            && root != NONE32
+            && (strict_linear_resource(inout c, in lc, ty)
+                || is_linear(inout c, in lc, ty)
+                || moves_affine_spill_field(inout c, in lc, root, ty))
+        {
             // A move out of a field: not followed.
-            let root = place_root(in a, id);
-            if root != NONE32 {
-                forget_name(inout lc, root);
-            }
+            forget_name(inout lc, root);
         }
     } else if k == X_INDEX || k == X_RANGE {
         if k == X_INDEX
@@ -1279,10 +1453,24 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         walk(inout c, inout lc, in a, e.a, false);
         walk(inout c, inout lc, in a, e.b, false);
     } else if k == X_UNARY {
-        walk(inout c, inout lc, in a, e.b, false);
+        let generator_move = lc.sequence_probe
+            && (c.names.spells(n32(e.a), in GENERATOR_YIELD.as_bytes())
+                || c.names.spells(n32(e.a), in GENERATOR_DELEGATE.as_bytes()));
+        walk(inout c, inout lc, in a, e.b, generator_move);
     } else if k == X_BINARY {
         walk(inout c, inout lc, in a, e.b, false);
-        walk(inout c, inout lc, in a, e.c, false);
+        if lc.resume != NONE64
+            && !lc.dead
+            && (c.names.spells(n32(e.a), in SHORT_AND.as_bytes())
+                || c.names.spells(n32(e.a), in SHORT_OR.as_bytes())
+                || c.names.spells(n32(e.a), in SHORT_DEFAULT.as_bytes()))
+        {
+            let mut skipped = snapshot(in lc, lc.env.len());
+            walk(inout c, inout lc, in a, e.c, false);
+            merge(inout lc, inout skipped, false, lc.env.len());
+        } else {
+            walk(inout c, inout lc, in a, e.c, false);
+        }
     } else if k == X_ASSIGN {
         guard_access(inout c, inout lc, in a, e.b, true);
         let write_index = if c.names.has_prefix(n32(e.a), in INDEX_WRITE_PREFIX.as_bytes()) {
@@ -1296,6 +1484,9 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         if target.kind == X_NAME {
             // An assignment gives the binding a new value.
             let i = find(in lc, n32(target.a));
+            if i != NONE64 && i == lc.resume {
+                report(inout lc, LinearCode::ResumeEscape, binding(in lc, i));
+            }
             if i != NONE64 && binding(in lc, i).state != Own::Unknown {
                 let old = binding(in lc, i);
                 if old.strict_linear && (!old.owned || old.state == Own::Live) {
@@ -1311,6 +1502,9 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         }
     } else if k == X_BLOCK {
         let mark = lc.env.len();
+        let loan_mark = lc.loans.len();
+        let loan_steps = lc.loan_steps.len();
+        reserve_push_loans(in c.names, inout lc, in a, e);
         for i in 0..e.n {
             let at = add(e.a, wrapping_mul(i, STATEMENT_WORDS));
             let is_let = a.x(at) != 0;
@@ -1320,9 +1514,8 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
                 let value_expr = a.ex(value);
                 let ty = c.world.expr_type(value_expr.s0, value_expr.s1);
                 let owned = owned_value(in lc, in a, value);
-                if (generator_resource(in c, in lc, ty)
-                    && !preserves_generator_pattern(in c.names, in a, pat))
-                    || (owned && !consumes_linear_item_pattern(inout c, in lc, in a, pat, ty))
+                if (owned || generator_resource(in c, in lc, ty))
+                    && !consumes_linear_item_pattern(inout c, in lc, in a, pat, ty)
                 {
                     report_stream_control(inout lc, LinearCode::StreamExit, value_expr);
                 }
@@ -1341,10 +1534,13 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
             }
         }
         walk(inout c, inout lc, in a, e.b, moving);
+        lc.loans.truncate(loan_mark);
+        lc.loan_steps.truncate(loan_steps);
         pop_to(inout lc, mark);
     } else if k == X_CALL {
-        walk_call(inout c, inout lc, in a, e);
+        walk_call(inout c, inout lc, in a, e, false);
         if c.world.expr_type(e.s0, e.s1) == lc.never_ty {
+            check_resume_abort(inout lc, e);
             if generator_resource_live(in lc) {
                 report_stream_abort(inout lc, e);
             }
@@ -1381,21 +1577,26 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
                 binding_arms = true;
             }
         }
-        if (linear && binding_arms) || consumes_item {
+        // A constructor producing an owned container has no binding to keep
+        // it alive. Check even a nullary arm (e.g. taking an empty slot).
+        let temporary_cursor = linear && place_root(in a, e.a) == NONE32;
+        if (linear && binding_arms) || temporary_cursor || consumes_item {
             for i in 0..e.n {
                 if a.first_match_row(e, i) {
                     let pat = a.match_pattern(e, i);
-                    if (linear && binding_arms
-                        && !preserves_generator_pattern(in c.names, in a, pat))
-                        || (consumes_item
-                            && !consumes_linear_item_pattern(inout c, in lc, in a, pat, value_ty))
-                    {
+                    if !consumes_linear_item_pattern(inout c, in lc, in a, pat, value_ty) {
                         report_stream_control(inout lc, LinearCode::StreamExit, value);
                     }
                 }
             }
         }
-        walk(inout c, inout lc, in a, e.a, (owned && binding_arms) || consumes_item);
+        walk(
+            inout c,
+            inout lc,
+            in a,
+            e.a,
+            (owned && binding_arms) || temporary_cursor || consumes_item
+        );
         if lc.dead {
             return;
         }
@@ -1448,6 +1649,9 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         let mut move_source = false;
         let mut must_exhaust = false;
         if let Option::Some(info) = site {
+            if info.may_abort {
+                check_resume_abort(inout lc, e);
+            }
             move_source = info.move_source;
             must_exhaust = info.must_exhaust;
             if !consumes_linear_item_pattern(inout c, in lc, in a, e.a, info.item) {
@@ -1479,7 +1683,23 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
             e.b,
             move_source || (iter.kind != X_NAME && iter.kind != X_FIELD)
         );
+        let loan_mark = lc.loans.len();
+        let borrow_source = if lc.sequence_probe
+            && iter.kind == X_NAME
+            && is_seq_type(in c, c.world.expr_type(iter.s0, iter.s1))
+        {
+            find(in lc, n32(iter.a))
+        } else {
+            NONE64
+        };
+        if borrow_source != NONE64 {
+            reserve_sequence_iteration(inout lc, borrow_source);
+        }
         walk_loop(inout c, inout lc, in a, e.a, e.c, true, site.is_some(), must_exhaust);
+        lc.loans.truncate(loan_mark);
+        if borrow_source != NONE64 && lc.fault.code == LinearCode::None {
+            lc.sequence_loops.push(SequenceLoop { start: e.s0, end: e.s1 });
+        }
     } else if k == X_BREAK {
         walk(inout c, inout lc, in a, e.a, true);
         leave_loop(inout lc, true, e);
@@ -1498,14 +1718,20 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         // Captured moves leave the bindings; the body is a function of its
         // own.
         for i in 0..e.m {
-            forget_name(inout lc, n32(a.x(add(e.x, wrapping_mul(i, PAIR_WORDS)))));
+            let name = n32(a.x(add(e.x, wrapping_mul(i, PAIR_WORDS))));
+            check_scoped_loan_root(inout lc, name, e);
+            forget_name(inout lc, name);
         }
-        forget(in c, inout lc, in a, e.c);
+        forget(inout c, inout lc, in a, e.c);
     } else if k == X_HANDLE {
+        let handler = a.handler(e.a);
+        if let Option::Some(call) = checked_generator_poll_handler(inout c, in lc, in a, handler) {
+            walk_call(inout c, inout lc, in a, call, true);
+            return;
+        }
         if generator_resource_live(in lc) {
             report_stream_abort(inout lc, e);
         }
-        let handler = a.handler(e.a);
         if lc.region_active && handler.eff_name == c.world.k.region && handler.label != 0 {
             lc.region_labels.push(handler.label);
             walk(inout c, inout lc, in a, handler.body, true);
@@ -1524,11 +1750,222 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         } else if lc.stream_sites.len() != 0 && has_named_stream_move(in lc, in a, handler.body) {
             walk_opaque_handler(inout c, inout lc, in a, handler);
         } else {
-            forget(in c, inout lc, in a, id);
+            forget(inout c, inout lc, in a, id);
         }
     } else if k != X_LITERAL {
-        forget(in c, inout lc, in a, id);
+        forget(inout c, inout lc, in a, id);
     }
+}
+
+fn handled_expression(in a: Ast, body: u64) -> Ex {
+    let mut expr = a.ex(body);
+    while expr.kind == X_BLOCK && expr.n == 0 && expr.b != NONE64 {
+        expr = a.ex(expr.b);
+    }
+    expr
+}
+
+fn returns_clause_payload(in names: Names, in a: Ast, clause: Cl, in constructor: Str) -> bool {
+    let result = handled_expression(in a, clause.body);
+    if result.kind != X_CALL || result.n != 1 {
+        return false;
+    }
+    let callee = a.ex(result.a);
+    let value = a.ex(a.x(inc(result.b)));
+    let pat = a.pt(a.x(clause.pattern_start));
+    callee.kind == X_NAME
+        && names.spells(n32(callee.a), in constructor.as_bytes())
+        && pat.kind == Pat::Bind
+        && value.kind == X_NAME
+        && value.a == pat.a
+}
+
+// The handler either packages an already-discharged failure, or resumes
+// immediately and returns the generator's result unchanged.
+fn checked_generator_poll_handler(inout c: Ctx, in lc: Lc, in a: Ast, handler: Hd) -> Option[Ex] {
+    if lc.linear_frames.len() == 0 || handler.label != 0 || handler.has_state {
+        return Option::None;
+    }
+    let call = handled_expression(in a, handler.body);
+    if call.kind != X_CALL || call.n != 0 {
+        return Option::None;
+    }
+    let callee = a.ex(call.a);
+    if callee.kind != X_FIELD {
+        return Option::None;
+    }
+    let member = n32(callee.b);
+    let receiver = a.ex(callee.a);
+    if receiver.kind != X_NAME {
+        return Option::None;
+    }
+    let cursor = binding(in lc, find(in lc, n32(receiver.a)));
+    if !cursor.owned
+        || cursor.state != Own::Live
+        || cursor.ty == NONE32
+        || !linear_generator_cursor(in c.names, in c.world, c.types.name(cursor.ty))
+    {
+        return Option::None;
+    }
+    let borrows = c.names.spells(member, in STREAM_NEXT.as_bytes());
+    let method = if borrows {
+        stream_method(
+            in a,
+            in c.names,
+            inout c.types,
+            in c.world,
+            cursor.ty,
+            in STREAM_NEXT,
+            TyPass::Inout,
+            stream_target(NONE32),
+            in lc.bounds
+        )
+    } else if c.names.spells(member, in STREAM_DRAIN.as_bytes()) {
+        stream_method(
+            in a,
+            in c.names,
+            inout c.types,
+            in c.world,
+            cursor.ty,
+            in STREAM_DRAIN,
+            TyPass::Sink,
+            stream_target(NONE32),
+            in lc.bounds
+        )
+    } else {
+        Option::None
+    };
+    let method = match method {
+        Option::Some(method) => method,
+        Option::None => return Option::None,
+    };
+    let row = c.types.row(method.effects);
+    if row.n != 1
+        || row.tail != 0
+        || mode_of(inout c.types, in c.names, in c.world, method.result, in lc.bounds)
+            != TyMode::Copy
+    {
+        return Option::None;
+    }
+    let effect = c.types.effect_at(w(row.a));
+    if effect.name != handler.eff_name || effect.label != 0 {
+        return Option::None;
+    }
+    // Drain's generated failure branch consumes the cursor. Audit its
+    // underlying step, including calls made after the capture is gone.
+    let next = if borrows {
+        Option::Some(method)
+    } else {
+        stream_method(
+            in a,
+            in c.names,
+            inout c.types,
+            in c.world,
+            cursor.ty,
+            in STREAM_NEXT,
+            TyPass::Inout,
+            stream_target(NONE32),
+            in lc.bounds
+        )
+    };
+    let next = match next {
+        Option::Some(next) => next,
+        Option::None => return Option::None,
+    };
+    if next.effects != method.effects {
+        return Option::None;
+    }
+    if effect.name != c.names.lookup(in FAIL_NAME.as_bytes()) {
+        return if effect.n == 0
+            && handler.arg_ty_count == 0
+            && verified_generator_step(inout c, in a, next, NONE32, method.effects)
+            && tail_resuming_handler(inout c, in a, handler)
+        {
+            Option::Some(call)
+        } else {
+            Option::None
+        };
+    }
+    let error = n32(a.x(handler.arg_ty_start));
+    if effect.n != 1
+        || handler.arg_ty_count != 1
+        || handler.op_count != 1
+        || u32_at(in c.types.items, w(effect.a)) != error
+        || mode_of(inout c.types, in c.names, in c.world, error, in lc.bounds) != TyMode::Copy
+        || !verified_generator_step(inout c, in a, next, error, NONE32)
+    {
+        return Option::None;
+    }
+    let returned = a.clause(handler.return_clause);
+    let failed = a.clause(inc(handler.return_clause));
+    if returned.pattern_count == 1
+        && failed.pattern_count == 2
+        && c.names.spells(failed.name, in POLL_FAILURE_OPERATION.as_bytes())
+        && returns_clause_payload(in c.names, in a, returned, in RESULT_OK_CTOR)
+        && returns_clause_payload(in c.names, in a, failed, in RESULT_ERROR_CTOR)
+    {
+        Option::Some(call)
+    } else {
+        Option::None
+    }
+}
+
+fn tail_resuming_handler(inout c: Ctx, in a: Ast, handler: Hd) -> bool {
+    let index = a.effect_index(handler.eff_name);
+    if index == NONE64 {
+        return false;
+    }
+    let effect = a.effect_decl(index);
+    if !effect.linear || effect.generic_count != 0 || handler.op_count != effect.op_count {
+        return false;
+    }
+    let returned = a.clause(handler.return_clause);
+    let pat = a.pt(a.x(returned.pattern_start));
+    let value = handled_expression(in a, returned.body);
+    if returned.pattern_count != 1
+        || pat.kind != Pat::Bind
+        || value.kind != X_NAME
+        || value.a != pat.a
+    {
+        return false;
+    }
+    for i in 0.. effect.op_count {
+        let op = a.eop(add(effect.op_start, i));
+        let mut found = false;
+        for j in 0..handler.op_count {
+            let clause = a.clause(add(inc(handler.return_clause), j));
+            if clause.name == op.name {
+                if found || !tail_resuming_clause(inout c, in a, clause) {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+fn tail_resuming_clause(inout c: Ctx, in a: Ast, clause: Cl) -> bool {
+    let call = handled_expression(in a, clause.body);
+    if clause.pattern_count == 0 || call.kind != X_CALL {
+        return false;
+    }
+    let resume = a.pt(a.x(add(clause.pattern_start, wrapping_sub(clause.pattern_count, 1))));
+    let callee = a.ex(call.a);
+    if resume.kind != Pat::Bind || callee.kind != X_NAME || callee.a != resume.a {
+        return false;
+    }
+    let mut checked = ChunkSeq::new[u32]();
+    for i in 0..call.n {
+        let arg = a.x(inc(add(call.b, wrapping_mul(i, PAIR_WORDS))));
+        if !resumptive_expression(inout c, in a, arg, inout checked, 0, NONE32, NONE32) {
+            return false;
+        }
+    }
+    true
 }
 
 fn has_named_stream_move(in lc: Lc, in a: Ast, id: u64) -> bool {
@@ -1557,7 +1994,7 @@ fn has_named_stream_move(in lc: Lc, in a: Ast, id: u64) -> bool {
 
 fn walk_opaque_handler(inout c: Ctx, inout lc: Lc, in a: Ast, handler: Hd) {
     if handler.has_state {
-        forget(in c, inout lc, in a, handler.state_expr);
+        forget(inout c, inout lc, in a, handler.state_expr);
     }
     let (captures, known) = expression_free_names(
         in a,
@@ -1586,10 +2023,10 @@ fn walk_opaque_handler(inout c: Ctx, inout lc: Lc, in a: Ast, handler: Hd) {
             forget_name(inout lc, u32_at(in captures, i));
         }
     } else {
-        forget(in c, inout lc, in a, handler.body);
+        forget(inout c, inout lc, in a, handler.body);
     }
     for ci in 0..inc(handler.op_count) {
-        forget(in c, inout lc, in a, a.clause(add(handler.return_clause, ci)).body);
+        forget(inout c, inout lc, in a, a.clause(add(handler.return_clause, ci)).body);
     }
 }
 
@@ -1638,7 +2075,7 @@ fn walk_handled_body(inout c: Ctx, inout lc: Lc, in a: Ast, handler: Hd, expr: E
         lc.dead = false;
         for i in 0..handler.op_count {
             if lc.reached_clauses.try_get(add(first, i)).unwrap_or(false) {
-                forget(in c, inout lc, in a, a.clause(add(inc(handler.return_clause), i)).body);
+                forget(inout c, inout lc, in a, a.clause(add(inc(handler.return_clause), i)).body);
             }
         }
     }
@@ -1827,9 +2264,36 @@ fn region_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, callee: Ex) -> bool
 // parameter (a world function's, an effect operation's, or the receiver
 // method's, as place-ir-lower resolves them); a constructor moves its
 // arguments. A bare argument to anything else is not followed.
-fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex) {
+fn inherent_function_name(in c: Ctx, in a: Ast, callee: Ex) -> u32 {
+    if callee.kind != X_FIELD {
+        return NONE32;
+    }
+    let base = a.ex(callee.a);
+    let base_ty = c.world.expr_type(base.s0, base.s1);
+    if base_ty == NONE32 {
+        return NONE32;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    push_name(in c.names, c.types.name(base_ty), inout text);
+    text.push(COLON);
+    text.push(COLON);
+    push_name(in c.names, n32(callee.b), inout text);
+    let qualified = c.names.lookup(in text.as_slice());
+    if qualified != NONE32 && a.fn_index(qualified) != NONE64 {
+        qualified
+    } else {
+        NONE32
+    }
+}
+
+fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_call: bool) {
     let callee = a.ex(e.a);
+    if lc.resume != NONE64 && callee.kind == X_NAME && find(in lc, n32(callee.a)) == lc.resume {
+        walk_resume(inout c, inout lc, in a, e);
+        return;
+    }
     if region_call(inout c, inout lc, in a, e, callee) {
+        check_resume_abort(inout lc, e);
         if generator_resource_live(in lc) {
             report_stream_abort(inout lc, e);
         }
@@ -1840,19 +2304,9 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex) {
     if callee.kind == X_NAME && find(in lc, n32(callee.a)) == NONE64 {
         name = n32(callee.a);
     } else if callee.kind == X_FIELD {
-        let base = a.ex(callee.a);
-        let base_ty = c.world.expr_type(base.s0, base.s1);
-        if base_ty != NONE32 {
-            let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            push_name(in c.names, c.types.name(base_ty), inout text);
-            text.push(COLON);
-            text.push(COLON);
-            push_name(in c.names, n32(callee.b), inout text);
-            let qualified = c.names.lookup(in text.as_slice());
-            if qualified != NONE32 && a.fn_index(qualified) != NONE64 {
-                receiver = callee.a;
-                name = qualified;
-            }
+        name = inherent_function_name(in c, in a, callee);
+        if name != NONE32 {
+            receiver = callee.a;
         }
     }
     let range = if name == NONE32 {
@@ -1884,6 +2338,11 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex) {
             && intrinsic_writes_receiver(inout c, in a, e, callee);
         if writes {
             guard_access(inout c, inout lc, in a, callee.a, true);
+        } else if has_scoped_loan(in lc) {
+            let sequence = resolve_seq_call(inout c, in a, e, callee, false);
+            if !sequence.matched || !sequence.has_receiver || sequence.receiver_pass != TyPass::In {
+                check_scoped_loan_root(inout lc, place_root(in a, callee.a), a.ex(callee.a));
+            }
         }
         walk(inout c, inout lc, in a, callee.a, false);
         if writes && !lc.dead {
@@ -1924,15 +2383,252 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex) {
     }
     lc.loans.truncate(loan_mark);
     lc.loan_steps.truncate(step_mark);
-    if generator_resource_live(in lc)
-        && !total_stream_call(inout c, in a, e, callee, name, value_type, constructs)
+    let mut relay = false;
+    if lc.linear_frames.len() != 0 && !handled_generator_call {
+        if let Option::Some((owner, pass, row)) = resumptive_generator_method(inout c, in a, name) {
+            relay = pass == TyPass::Inout
+                && resumptive_generator_method(inout c, in a, lc.func)
+                    == Option::Some((owner, TyPass::Sink, row));
+            if !relay {
+                report_stream_abort(inout lc, e);
+            }
+        }
+    }
+    if lc.resume != NONE64
+        && binding(in lc, lc.resume).state == Own::Live
+        && !resumptive_call(inout c, in a, e, callee, name, value_type, constructs)
+    {
+        check_resume_abort(inout lc, e);
+    }
+    if !handled_generator_call
+        && !relay
+        && generator_resource_live(in lc)
+        && !total_stream_call(inout c, in a, e, callee, name, constructs)
+        && !generator_body_resumption(inout c, in a, lc.func, name)
     {
         report_stream_abort(inout lc, e);
     }
-    record_call_effects(in c, inout lc, in a, callee, name);
+    if !handled_generator_call {
+        record_call_effects(in c, inout lc, in a, callee, name);
+    }
 }
 
-fn total_stream_call(
+fn resumptive_generator_method(inout c: Ctx, in a: Ast, name: u32) -> Option[(u32, u8, u32)] {
+    let index = a.fn_index(name);
+    if index == NONE64 {
+        return Option::None;
+    }
+    let method = a.function(index);
+    if method.param_count != 1 || resumptive_generator_effect(in c, method.effects) == NONE32 {
+        return Option::None;
+    }
+    let receiver = a.param(method.param_start);
+    let owner = c.types.name(receiver.ty);
+    if !linear_generator_cursor(in c.names, in c.world, owner) {
+        return Option::None;
+    }
+    let (qual, member) = split_last_colon(inout c.names, name);
+    if qual != owner {
+        return Option::None;
+    }
+    let supported = (receiver.pass == TyPass::Inout
+        && c.names.spells(member, in STREAM_NEXT.as_bytes()))
+        || (receiver.pass == TyPass::Sink && c.names.spells(member, in STREAM_DRAIN.as_bytes()));
+    if supported {
+        Option::Some((owner, receiver.pass, method.effects))
+    } else {
+        Option::None
+    }
+}
+
+fn generator_body_resumption(inout c: Ctx, in a: Ast, function: u32, operation: u32) -> bool {
+    if let Option::Some((_, pass, row)) = resumptive_generator_method(inout c, in a, function) {
+        return pass == TyPass::Inout && direct_generator_resumption(inout c, in a, operation, row);
+    }
+    false
+}
+
+fn walk_resume(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex) {
+    // Argument evaluation still owns the continuation and can itself abort.
+    for i in 0..e.n {
+        walk(inout c, inout lc, in a, a.x(inc(add(e.b, wrapping_mul(i, PAIR_WORDS)))), true);
+    }
+    if lc.dead {
+        return;
+    }
+    let resume = binding(in lc, lc.resume);
+    if lc.guard_limit != NONE64 {
+        report(inout lc, LinearCode::GuardAccess, resume);
+    } else if resume.state != Own::Live {
+        report(inout lc, LinearCode::Reused, resume);
+    } else {
+        set_state(inout lc, lc.resume, Own::Moved);
+    }
+}
+
+// An omitted effect row presently does not establish that a function body
+// cannot perform an abortive operation. A caller holding a linear obligation
+// needs a pure signature and a check of the statically resolved transitive body.
+pub fn verified_resumptive_function(inout c: Ctx, in a: Ast, decl: FnR) -> bool {
+    let mut checked = ChunkSeq::new[u32]();
+    resumptive_function(inout c, in a, decl, inout checked, 0)
+}
+
+fn verified_generator_step(inout c: Ctx, in a: Ast, decl: FnR, failure: u32, row: u32) -> bool {
+    let mut checked = ChunkSeq::new[u32]();
+    decl.has_body && resumptive_expression(inout c, in a, decl.body, inout checked, 0, failure, row)
+}
+
+fn resumptive_function(
+    inout c: Ctx,
+    in a: Ast,
+    decl: FnR,
+    inout checked: ChunkSeq[u32],
+    depth: u64
+) -> bool {
+    if !decl.has_body
+        || decl.effects != c.types.empty_row
+        || depth >= RESUMPTIVE_CALL_DEPTH_BUDGET
+    {
+        return false;
+    }
+    if has_name(in checked, decl.name) {
+        return true;
+    }
+    // A back edge visits the same function body, including all of its other
+    // outgoing calls. The scan stops as soon as any of those paths is unsafe.
+    checked.push(decl.name);
+    resumptive_expression(inout c, in a, decl.body, inout checked, inc(depth), NONE32, NONE32)
+}
+
+fn names_local_value(in a: Ast, symbol: u32) -> bool {
+    for i in 0..a.pts.len() {
+        let pattern = a.pt(i);
+        if pattern.kind == Pat::Bind && n32(pattern.a) == symbol {
+            return true;
+        }
+    }
+    for i in 0..a.pms.len() {
+        if a.param(i).name == symbol {
+            return true;
+        }
+    }
+    false
+}
+
+fn resumptive_expression(
+    inout c: Ctx,
+    in a: Ast,
+    id: u64,
+    inout checked: ChunkSeq[u32],
+    depth: u64,
+    caught_failure: u32,
+    handled_row: u32
+) -> bool {
+    let e = a.ex(id);
+    if e.kind == X_CLOSURE {
+        return true;
+    }
+    if e.kind == X_HANDLE
+        || e.kind == X_TRY
+        || c.world.is_partial(e.s0, e.s1)
+        || c.world.may_overflow(e.s0, e.s1)
+    {
+        return false;
+    }
+    if e.kind == X_FOR && a.ex(e.b).kind != X_RANGE {
+        // A user cursor's conversion and polling can abort implicitly.
+        return false;
+    }
+    if e.kind == X_CALL {
+        let callee = a.ex(e.a);
+        if e.x == 0 && !resolve_seq_call(inout c, in a, e, callee, false).matched {
+            let name = if callee.kind == X_NAME && !names_local_value(in a, n32(callee.a)) {
+                n32(callee.a)
+            } else {
+                inherent_function_name(in c, in a, callee)
+            };
+            if name == NONE32 {
+                return false;
+            }
+            let func = a.fn_index(name);
+            if func != NONE64 {
+                if !resumptive_function(inout c, in a, a.function(func), inout checked, depth) {
+                    return false;
+                }
+            } else if !is_constructor(in c, name)
+                && !direct_generator_failure(in c, in a, e, name, caught_failure)
+                && !direct_generator_resumption(inout c, in a, name, handled_row)
+            {
+                return false;
+            }
+        }
+    }
+    let mut kids = ChunkSeq::new[u64]();
+    children(in a, e, inout kids);
+    for i in 0..kids.len() {
+        if let Option::Some(child) = kids.try_get(i) {
+            if !resumptive_expression(
+                inout c,
+                in a,
+                child,
+                inout checked,
+                depth,
+                caught_failure,
+                handled_row
+            ) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn direct_generator_failure(in c: Ctx, in a: Ast, call: Ex, name: u32, error: u32) -> bool {
+    if error == NONE32 || call.n != 1 {
+        return false;
+    }
+    let (effect, op) = split_path(in c.names, name);
+    if !c.names.spells(effect, in FAIL_NAME.as_bytes())
+        || !c.names.spells(op, in POLL_FAILURE_OPERATION.as_bytes())
+    {
+        return false;
+    }
+    let value = a.ex(a.x(inc(call.b)));
+    c.world.expr_type(value.s0, value.s1) == error
+}
+
+fn resumptive_generator_effect(in c: Ctx, row: u32) -> u32 {
+    if row == NONE32 {
+        return NONE32;
+    }
+    let row = c.types.row(row);
+    if row.n != 1 || row.tail != 0 {
+        return NONE32;
+    }
+    let required = c.types.effect_at(w(row.a));
+    if required.label != 0
+        || required.n != 0
+        || !c.world.effect_row(c.world.effect_index(required.name)).linear
+    {
+        return NONE32;
+    }
+    required.name
+}
+
+fn direct_generator_resumption(inout c: Ctx, in a: Ast, name: u32, row: u32) -> bool {
+    let required = resumptive_generator_effect(in c, row);
+    if required == NONE32 {
+        return false;
+    }
+    match find_eop(in a, inout c.names, name) {
+        Option::Some((effect, _)) =>
+            effect.linear && effect.name == required && effect.generic_count == 0,
+        Option::None => false,
+    }
+}
+
+fn resumptive_call(
     inout c: Ctx,
     in a: Ast,
     e: Ex,
@@ -1947,17 +2643,44 @@ fn total_stream_call(
     if name != NONE32 {
         let func = a.fn_index(name);
         if func != NONE64 {
-            return a.function(func).effects == c.types.empty_row;
+            return verified_resumptive_function(inout c, in a, a.function(func));
+        }
+        if let Option::Some((effect, _op)) = find_eop(in a, inout c.names, name) {
+            return effect.linear;
+        }
+    }
+    if c.types.kind(value_type) == TyKind::Fn {
+        // A function value's signature cannot certify its implementation.
+        // Keep the continuation live only across a verified direct call.
+        return false;
+    }
+    e.x != 0 || resolve_seq_call(inout c, in a, e, callee, false).matched
+}
+
+fn total_stream_call(
+    inout c: Ctx,
+    in a: Ast,
+    e: Ex,
+    callee: Ex,
+    name: u32,
+    constructs: bool
+) -> bool {
+    if constructs {
+        return true;
+    }
+    if name != NONE32 {
+        let func = a.fn_index(name);
+        if func != NONE64 {
+            let declaration = a.function(func);
+            return declaration.effects == c.types.empty_row
+                && verified_resumptive_function(inout c, in a, declaration);
         }
         let (effect, _) = split_path(in c.names, name);
         if effect != NONE32 && a.effect_index(effect) != NONE64 {
             return false;
         }
     }
-    if e.x != 0 || resolve_seq_call(inout c, in a, e, callee, false).matched {
-        return true;
-    }
-    c.types.kind(value_type) == TyKind::Fn && c.types.node(value_type).r2 == c.types.empty_row
+    e.x != 0 || resolve_seq_call(inout c, in a, e, callee, false).matched
 }
 
 fn intrinsic_writes_receiver(inout c: Ctx, in a: Ast, call: Ex, callee: Ex) -> bool {
@@ -1999,6 +2722,7 @@ fn walk_lent_closure(in c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8, ty: 
         let name = u32_at(in names, i);
         let index = find(in lc, name);
         if index != NONE64 {
+            check_scoped_loan_root(inout lc, name, closure);
             use_name(inout lc, name, false, closure);
             check_argument_path(inout lc, index, in root, closure, false);
             add_argument_loan(inout lc, index, in root, false);
@@ -2040,6 +2764,7 @@ fn walk_arg(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8) {
         check_argument_write(in c.names, inout lc, in a, id, NONE64);
     }
     if pass == PASS_UNRESOLVED {
+        check_scoped_loan_root(inout lc, place_root(in a, id), a.ex(id));
         walk(inout c, inout lc, in a, id, false);
         let e = a.ex(id);
         if e.kind == X_NAME {
@@ -2196,6 +2921,31 @@ fn has_option_exit(in a: Ast, in c: Ctx, id: u64) -> bool {
     false
 }
 
+fn affine_generator_spills(inout c: Ctx, function: u32, in bounds: Bounds) -> ChunkSeq[u32] {
+    let mut spills = ChunkSeq::new[u32]();
+    let (owner, member) = split_path(in c.names, function);
+    if !c.names.spells(member, in STREAM_NEXT.as_bytes())
+        || !generator_cursor(in c.names, in c.world, owner)
+    {
+        return spills;
+    }
+    let adt = c.world.adt(c.world.lookup(owner));
+    let variant = c.world.variant(w(adt.va));
+    for i in 0..w(variant.fc) {
+        let field = c.world.field(add(w(variant.fa), i));
+        if c.names.has_prefix(field.name, in GENERATOR_LOCAL_SLOT_PREFIX.as_bytes()) {
+            let payload = stream_item(in c.names, in c.types, field.ty);
+            if payload != NONE32
+                && mode_of(inout c.types, in c.names, in c.world, payload, in bounds)
+                    == TyMode::Affine
+            {
+                spills.push(payload);
+            }
+        }
+    }
+    spills
+}
+
 fn ownership_context(
     inout c: Ctx,
     in a: Ast,
@@ -2213,8 +2963,10 @@ fn ownership_context(
         }
     }
     let never_ty = c.types.named0(c.world.k.never);
+    let affine_spills = affine_generator_spills(inout c, func.name, in bounds);
     let mut lc = Lc {
         env: ChunkSeq::new[Lb](),
+        resume: NONE64,
         dead: false,
         loops: ChunkSeq::new[Lp](),
         exhaustive_loops: 0,
@@ -2224,6 +2976,7 @@ fn ownership_context(
         never_ty: never_ty,
         handles: copy_u32s(in handles),
         stream_types: copy_u32s(in moves.types),
+        affine_spills,
         linear_frames: copy_u32s(in moves.linear_frames),
         linear_items: copy_u32s(in moves.linear_items),
         stream_sites: copy_seq(in moves.sites),
@@ -2239,6 +2992,8 @@ fn ownership_context(
         locating_projection: NONE64,
         catches: ChunkSeq::new[CatchFrame](),
         reached_clauses: ChunkSeq::new[bool](),
+        sequence_probe: false,
+        sequence_loops: ChunkSeq::new[SequenceLoop](),
     };
     if region_active {
         let row = c.types.row(func.effects);
@@ -2324,11 +3079,161 @@ fn check_option_closures(
     no_fault()
 }
 
+fn check_linear_handler(
+    in a: Ast,
+    inout c: Ctx,
+    owner: FnR,
+    in moves: StreamMoves,
+    at: Ex
+) -> LinearFault {
+    let handler = a.handler(at.a);
+    let effect = a.effect_decl(a.effect_index(handler.eff_name));
+    if !effect.linear {
+        return no_fault();
+    }
+    for i in 0.. effect.op_count {
+        let operation = a.eop(add(effect.op_start, i));
+        let mut clause: Option[Cl] = Option::None;
+        for j in 0..handler.op_count {
+            let candidate = a.clause(add(inc(handler.return_clause), j));
+            if candidate.name == operation.name {
+                if clause.is_some() {
+                    return resume_clause_fault(owner, operation.name, at);
+                }
+                clause = Option::Some(candidate);
+            }
+        }
+        let clause = match clause {
+            Option::Some(clause) => clause,
+            Option::None => return resume_clause_fault(owner, operation.name, at),
+        };
+        let resume_arg = if handler.has_state {
+            inc(operation.param_count)
+        } else {
+            operation.param_count
+        };
+        if clause.pattern_count != inc(resume_arg) {
+            return resume_clause_fault(owner, operation.name, at);
+        }
+        let param = a.pt(a.x(add(clause.pattern_start, resume_arg)));
+        if param.kind != Pat::Bind {
+            return LinearFault {
+                code: LinearCode::ResumeClause,
+                name: operation.name,
+                s0: param.s0,
+                s1: param.s1,
+                func: owner.name
+            };
+        }
+        let empty = ChunkSeq::new[u32]();
+        let mut lc = ownership_context(inout c, in a, owner, in empty, false, false, in moves);
+        for pi in 0..resume_arg {
+            bind_pattern(inout c, inout lc, in a, a.x(add(clause.pattern_start, pi)), false);
+        }
+        lc.resume = lc.env.len();
+        lc.env.push(Lb {
+            name: n32(param.a),
+            tracked: true,
+            stream: false,
+            strict_linear: false,
+            required: true,
+            region: false,
+            ty: NONE32,
+            owned: true,
+            state: Own::Live,
+            s0: param.s0,
+            s1: param.s1
+        });
+        let fault = finish_body(inout c, inout lc, in a, clause.body);
+        if fault.code != LinearCode::None {
+            return fault;
+        }
+    }
+    no_fault()
+}
+
+fn resume_clause_fault(owner: FnR, name: u32, at: Ex) -> LinearFault {
+    LinearFault { code: LinearCode::ResumeClause, name, s0: at.s0, s1: at.s1, func: owner.name }
+}
+
+fn check_linear_handlers(
+    in a: Ast,
+    inout c: Ctx,
+    owner: FnR,
+    in moves: StreamMoves,
+    id: u64
+) -> LinearFault {
+    let expr = a.ex(id);
+    if expr.kind == X_HANDLE {
+        let fault = check_linear_handler(in a, inout c, owner, in moves, expr);
+        if fault.code != LinearCode::None {
+            return fault;
+        }
+    }
+    let mut kids = ChunkSeq::new[u64]();
+    children(in a, expr, inout kids);
+    for i in 0..kids.len() {
+        if let Option::Some(child) = kids.try_get(i) {
+            let fault = check_linear_handlers(in a, inout c, owner, in moves, child);
+            if fault.code != LinearCode::None {
+                return fault;
+            }
+        }
+    }
+    no_fault()
+}
+
 // The first linear-ownership fault of the program's function bodies.
 pub fn check_linear(in a: Ast, inout c: Ctx) -> LinearFault {
     let handles = cranelift_handles(in c.names);
     let region_active = builtin_region(in a, in c.names, c.world.k.region);
     check_functions(in a, inout c, in handles, region_active)
+}
+
+// The probe types deferred generators before their dispatch loops replace
+// source `for` bodies. Verify each named sequence loan in that lexical form.
+pub fn check_generator_sequence_loans(
+    in a: Ast,
+    inout c: Ctx
+) -> (ChunkSeq[SequenceLoop], LinearFault) {
+    let mut sites = ChunkSeq::new[SequenceLoop]();
+    let marker = c.names.lookup(in GENERATOR_SHELL.as_bytes());
+    if marker == NONE32 {
+        return (sites, no_fault());
+    }
+    let handles = ChunkSeq::new[u32]();
+    let moves = StreamMoves {
+        types: ChunkSeq::new[u32](),
+        linear_frames: ChunkSeq::new[u32](),
+        linear_items: ChunkSeq::new[u32](),
+        sites: ChunkSeq::new[StreamSite]()
+    };
+    for fi in 0..a.fns.len() {
+        let func = a.function(fi);
+        if !func.has_body || func.body == NONE64 {
+            continue;
+        }
+        let body = a.ex(func.body);
+        if body.kind != X_BLOCK || body.n == 0 || a.x(body.a) == 0 {
+            continue;
+        }
+        let pat = a.pt(a.x(inc(body.a)));
+        if pat.kind != Pat::Bind || n32(pat.a) != marker {
+            continue;
+        }
+        let mut lc = ownership_context(inout c, in a, func, in handles, false, false, in moves);
+        lc.sequence_probe = true;
+        for i in 0..func.param_count {
+            let pm = a.param(add(func.param_start, i));
+            bind(inout c, inout lc, pm.name, pm.ty, pm.pass == TyPass::Sink, pm.s0, pm.s1);
+        }
+        let fault = finish_body(inout c, inout lc, in a, func.body);
+        if fault.code != LinearCode::None {
+            return (sites, fault);
+        }
+        sites.extend(in lc.sequence_loops.as_slice());
+    }
+    (sites, no_fault())
 }
 
 /// Check ownership of the source record types a native backend can lower.
@@ -2382,10 +3287,10 @@ fn remember_linear_components(
     if index == NONE32 {
         return;
     }
-    if arity == 0 && !has_name(in items, name) {
+    let adt = c.world.adt(index);
+    if (arity == 0 || adt.mode == TyMode::Linear) && !has_name(in items, name) {
         items.push(name);
     }
-    let adt = c.world.adt(index);
     let vars = c.world.vars_of(in c.types, adt, ty);
     for i in 0..w(adt.vn) {
         let variant = c.world.variant(add(w(adt.va), i));
@@ -2481,12 +3386,32 @@ fn check_functions(
     region_active: bool
 ) -> LinearFault {
     let moves = collect_stream_moves(in a, inout c);
+    let mut has_linear_handler = false;
+    for i in 0..a.hds.len() {
+        let handler = a.handler(i);
+        if a.effect_decl(a.effect_index(handler.eff_name)).linear {
+            has_linear_handler = true;
+            break;
+        }
+    }
+    if has_linear_handler {
+        for fi in 0..a.fns.len() {
+            let func = a.function(fi);
+            if func.has_body && func.body != NONE64 {
+                let fault = check_linear_handlers(in a, inout c, func, in moves, func.body);
+                if fault.code != LinearCode::None {
+                    return fault;
+                }
+            }
+        }
+    }
     let mut option_exits = false;
     let mut argument_loans = false;
     for i in 0..a.exs.len() {
         let expr = a.ex(i);
         option_exits = option_exits || option_exit(in c, expr);
         argument_loans = argument_loans
+            || has_push_loans(expr)
             || (expr.kind == X_CALL
                 && (expr.n > 1 || (expr.n == 1 && a.ex(expr.a).kind == X_FIELD)));
         if option_exits && argument_loans {
@@ -2562,6 +3487,34 @@ pub fn write_linear_fault(in names: Names, fault: LinearFault, inout r#out: Chun
         r#out.extend(in "'".as_bytes());
     } else if fault.code == LinearCode::ArgumentLoan {
         r#out.extend(in "E0301 a write or move in an argument overlaps a loan of '".as_bytes());
+        push_name(in names, fault.name, inout r#out);
+        r#out.extend(in "'".as_bytes());
+    } else if fault.code == LinearCode::IterationLoan {
+        r#out.extend(in "E0301 cannot move or modify the iterated sequence '".as_bytes());
+        push_name(in names, fault.name, inout r#out);
+        r#out.extend(in "'".as_bytes());
+    } else if fault.code == LinearCode::PushGeneratorLoan {
+        r#out.extend(in "E0301 cannot move or modify the borrowed generator source '".as_bytes());
+        push_name(in names, fault.name, inout r#out);
+        r#out.extend(in "'".as_bytes());
+    } else if fault.code == LinearCode::OpaquePushGeneratorLoan {
+        r#out.extend(in "E0301 cannot verify the borrowed generator source '".as_bytes());
+        push_name(in names, fault.name, inout r#out);
+        r#out.extend(in "'".as_bytes());
+    } else if fault.code == LinearCode::ResumeEscape {
+        r#out.extend(in "E0305: the linear continuation '".as_bytes());
+        push_name(in names, fault.name, inout r#out);
+        r#out.extend(in "' must be resumed by a direct call".as_bytes());
+    } else if fault.code == LinearCode::ResumeAbort {
+        r#out.extend(
+            in "E0301: an operation may abandon the live linear continuation '".as_bytes()
+        );
+        push_name(in names, fault.name, inout r#out);
+        r#out.extend(in "'".as_bytes());
+    } else if fault.code == LinearCode::ResumeClause {
+        r#out.extend(
+            in "E0405: expected one handler clause binding the linear continuation for '".as_bytes()
+        );
         push_name(in names, fault.name, inout r#out);
         r#out.extend(in "'".as_bytes());
     } else if fault.code == LinearCode::RegionRewindLive {

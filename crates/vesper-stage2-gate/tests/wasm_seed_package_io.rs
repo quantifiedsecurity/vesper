@@ -1440,6 +1440,92 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_exhausts_owned_linear_delegates() {
+    const SOURCE: &str = r#"
+linear struct Ticket { amount: u64 }
+fn take(sink t: Ticket) -> u64 { let Ticket { amount } = t; amount }
+
+linear gen fn tickets(start: u64) -> Ticket {
+    yield Ticket { amount: start };
+    yield Ticket { amount: start +% 1 };
+}
+linear gen fn empty() -> Ticket { return; }
+linear gen fn parent(start: u64) -> Ticket {
+    yield from empty();
+    yield from tickets(start);
+    yield from empty();
+    yield Ticket { amount: 3 };
+}
+linear gen fn outer() -> Ticket {
+    let child = parent(1);
+    yield from child;
+}
+
+linear gen fn numbers(start: u64) -> u64 { yield start; yield start +% 1; }
+linear gen fn counted() -> u64 { yield from numbers(41); yield 43; }
+linear gen fn lent() -> u64 {
+    let mut child = numbers(20);
+    yield from inout child;
+    (sink child).drain();
+    yield 1;
+}
+"#;
+    const MAIN: &str = r#"
+pub fn main() -> u64 {
+    let mut order: u64 = 0;
+    for ticket in outer() { order = order *% 10 +% take(sink ticket); }
+    let mut cursor = counted();
+    let first = cursor.next().unwrap_or(0);
+    let second = cursor.next().unwrap_or(0);
+    let third = cursor.next().unwrap_or(0);
+    let done = cursor.next().is_none() && cursor.next().is_none();
+    (sink cursor).drain();
+    let mut borrowed_total: u64 = 0;
+    for item in lent() { borrowed_total = borrowed_total +% item; }
+    if order == 123 && first == 41 && third == 43 && done && borrowed_total == 42 { second } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let source = format!("{SOURCE}{MAIN}");
+        let component = build_std("generator-linear-delegation", &[], &source);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        for (stem, body, code) in [
+            (
+                "generator-affine-parent-linear-child",
+                "gen fn bad() -> u64 { yield from numbers(41); } pub fn main() -> u64 { 42 }",
+                "E0002",
+            ),
+            (
+                "generator-dropped-linear-delegate",
+                "pub fn main() -> u64 { let mut cursor = counted(); cursor.next(); 42 }",
+                "E0302",
+            ),
+            (
+                "generator-abandoned-linear-delegated-item",
+                "pub fn main() -> u64 { for _ in outer() {} 42 }",
+                "E0302",
+            ),
+            (
+                "generator-dropped-wrapped-linear-delegate",
+                "pub fn main() -> u64 { match Option::Some(counted()) { Option::Some(_) => 42, Option::None => 0 } }",
+                "E0302",
+            ),
+            (
+                "generator-reused-linear-delegate",
+                "linear gen fn reused() -> u64 { let mut child = numbers(1); yield from child; (sink child).drain(); }
+                 pub fn main() -> u64 { let stream = reused(); (sink stream).drain(); 42 }",
+                "E0303",
+            ),
+        ] {
+            let source = format!("{SOURCE}{body}");
+            let error = build(stem, &manifest(stem, &[], &[]), &source)
+                .expect_err("reject abandonment of an owned child or its item");
+            assert!(error.contains(code), "{error}");
+        }
+    });
+}
+
+#[test]
 fn stage2_delegation_moves_affine_items_and_fuses_on_failure() {
     const SOURCE: &str = r#"
 fn word(value: u64) -> ChunkSeq[u64] {
@@ -1760,6 +1846,228 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_specializes_linear_generator_captures_and_exhaustion() {
+    const SOURCE: &str = r#"
+linear struct Ticket[T: mod copy] { stamp: T }
+linear struct NonCopy {}
+fn finish[T: mod copy](sink ticket: Ticket[T]) {
+    let Ticket { stamp: _ } = ticket;
+}
+linear gen fn items[T: mod copy](sink ticket: Ticket[T], last: T) -> T {
+    yield ticket.stamp;
+    yield last;
+    finish[T](sink ticket);
+}
+"#;
+    const MAIN: &str = r#"
+pub fn main() -> u64 {
+    let mut total: u64 = 0;
+    let ticket: Ticket[u64] = Ticket { stamp: 20 };
+    for item in items[u64](sink ticket, 22) {
+        total = total +% item;
+    }
+    let ticket: Ticket[bool] = Ticket { stamp: true };
+    let mut cursor = items[bool](sink ticket, false);
+    let first = match cursor.next() { Option::Some(value) => value, Option::None => false };
+    (sink cursor).drain();
+    if first { total } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let source = format!("{SOURCE}{MAIN}");
+        let component = build_std("generator-generic-linear-capture", &[], &source);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+
+        let stem = "generator-generic-linear-capture-noncopy-argument";
+        let source = format!(
+            "{SOURCE} pub fn main() -> u64 {{
+                let cursor = items[NonCopy](sink Ticket {{ stamp: NonCopy {{}} }}, NonCopy {{}});
+                (sink cursor).drain();
+                42
+            }}"
+        );
+        let error = build(stem, &manifest(stem, &[], &[]), &source)
+            .expect_err("non-copy type argument cannot use a frame specialized for Copy");
+        assert!(error.contains("E0200"), "{error}");
+    });
+}
+
+#[test]
+fn stage2_fuses_linear_generator_after_consuming_its_capture_on_failure() {
+    const SOURCE: &str = r#"
+linear struct Ticket { amount: u64 }
+fn finish(sink ticket: Ticket) {
+    let Ticket { amount: _ } = ticket;
+}
+linear gen fn items(sink ticket: Ticket, fail: bool) -> u64 eff [Fail[RuntimeError]] {
+    yield ticket.amount;
+    finish(sink ticket);
+    if fail { Fail::raise(RuntimeError::DivisionByZero); }
+    yield 22;
+}
+pub fn main() -> u64 {
+    let mut failed = items(sink Ticket { amount: 20 }, true);
+    let start: Result[Option[u64], RuntimeError] = handle Fail[RuntimeError] in { failed.next() } with {
+        return value => Result::Ok(value), raise(error, _) => Result::Err(error),
+    };
+    let error: Result[Option[u64], RuntimeError] = handle Fail[RuntimeError] in { failed.next() } with {
+        return value => Result::Ok(value), raise(error, _) => Result::Err(error),
+    };
+    let fused: Result[Option[u64], RuntimeError] = handle Fail[RuntimeError] in { failed.next() } with {
+        return value => Result::Ok(value), raise(error, _) => Result::Err(error),
+    };
+    let finished: Result[(), RuntimeError] = handle Fail[RuntimeError] in { (sink failed).drain() } with {
+        return value => Result::Ok(value), raise(error, _) => Result::Err(error),
+    };
+    let pending = items(sink Ticket { amount: 1 }, true);
+    let propagated: Result[(), RuntimeError] = handle Fail[RuntimeError] in { (sink pending).drain() } with {
+        return value => Result::Ok(value), raise(error, _) => Result::Err(error),
+    };
+    let mut healthy = items(sink Ticket { amount: 2 }, false);
+    let first: Result[Option[u64], RuntimeError] = handle Fail[RuntimeError] in { healthy.next() } with {
+        return value => Result::Ok(value), raise(error, _) => Result::Err(error),
+    };
+    let last: Result[Option[u64], RuntimeError] = handle Fail[RuntimeError] in { healthy.next() } with {
+        return value => Result::Ok(value), raise(error, _) => Result::Err(error),
+    };
+    let healthy_done: Result[(), RuntimeError] = handle Fail[RuntimeError] in { (sink healthy).drain() } with {
+        return value => Result::Ok(value), raise(error, _) => Result::Err(error),
+    };
+    match (
+        start, error, fused, finished, propagated, first, last, healthy_done
+    ) {
+        (
+            Result::Ok(Option::Some(20)), Result::Err(RuntimeError::DivisionByZero),
+            Result::Ok(Option::None), Result::Ok(()), Result::Err(RuntimeError::DivisionByZero),
+            Result::Ok(Option::Some(2)), Result::Ok(Option::Some(22)), Result::Ok(())
+        ) => 42,
+        _ => 0,
+    }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("generator-linear-capture-failure", &[], SOURCE);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+
+        let stem = "generator-linear-capture-abort-live";
+        let source = SOURCE.replace(
+            "    finish(sink ticket);\n    if fail { Fail::raise(RuntimeError::DivisionByZero); }",
+            "    if fail { Fail::raise(RuntimeError::DivisionByZero); }\n    finish(sink ticket);",
+        );
+        let error = build(stem, &manifest(stem, &[], &[]), &source)
+            .expect_err("aborting while the restored owner is live must fail");
+        assert!(error.contains("E0402"), "{error}");
+
+        let stem = "generator-linear-capture-hidden-abort";
+        let source = source
+            .replace(
+                "if fail { Fail::raise(RuntimeError::DivisionByZero); }",
+                "if fail { hidden(); }",
+            )
+            .replace(
+                "linear gen fn items",
+                "fn hidden() { Fail::raise(RuntimeError::DivisionByZero); }\nlinear gen fn items",
+            );
+        let error = build(stem, &manifest(stem, &[], &[]), &source)
+            .expect_err("an omitted effect annotation must not hide an abort with a live capture");
+        assert!(error.contains("E0402"), "{error}");
+
+        let stem = "generator-linear-capture-unrelated-after-discharge";
+        let source = SOURCE
+            .replace("pub fn main()", "fn run_case()")
+            .replace(
+                "linear gen fn items",
+                "effect Stop { fn stop(); }\nfn hidden() { Stop::stop(); }\nlinear gen fn items",
+            )
+            .replace(
+                "    finish(sink ticket);",
+                "    finish(sink ticket);\n    if fail { hidden(); }",
+            );
+        let source = format!(
+            "{source}\npub fn main() -> u64 {{ handle Stop in {{ run_case() }} with {{ return value => value, stop(_) => 0 }} }}"
+        );
+        let error = build(stem, &manifest(stem, &[], &[]), &source)
+            .expect_err("an unrelated abort must not escape the checked Fail poll");
+        assert!(error.contains("E0402"), "{error}");
+    });
+}
+
+#[test]
+fn stage2_resumes_linear_generator_effects_with_a_live_capture() {
+    const SOURCE: &str = r#"
+linear effect Ask { fn ask(base: u64) -> u64; }
+linear struct Ticket { amount: u64 }
+fn finish(sink ticket: Ticket) {
+    let Ticket { amount: _ } = ticket;
+}
+linear gen fn items(sink ticket: Ticket) -> u64 eff [Ask] {
+    yield Ask::ask(ticket.amount);
+    yield Ask::ask(ticket.amount +% 1);
+    finish(sink ticket);
+}
+fn run_case() -> u64 {
+    let mut cursor = items(sink Ticket { amount: 10 });
+    let first: Option[u64] = handle Ask in { cursor.next() } with {
+        return value => value, ask(base, resume) => resume(base +% 10),
+    };
+    let second: Option[u64] = handle Ask in { cursor.next() } with {
+        return value => value, ask(base, resume) => resume(base +% 10),
+    };
+    let done: Option[u64] = handle Ask in { cursor.next() } with {
+        return value => value, ask(base, resume) => resume(base +% 10),
+    };
+    handle Ask in { (sink cursor).drain() } with {
+        return value => value, ask(base, resume) => resume(base +% 10),
+    };
+    let pending = items(sink Ticket { amount: 1 });
+    handle Ask in { (sink pending).drain() } with {
+        return value => value, ask(base, resume) => resume(base +% 10),
+    };
+    match (first, second, done) {
+        (Option::Some(20), Option::Some(21), Option::None) => 42,
+        _ => 0,
+    }
+}
+pub fn main() -> u64 { run_case() }
+"#;
+    with_large_stack(|| {
+        let component = build_std("generator-linear-capture-resumption", &[], SOURCE);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+
+        let stem = "generator-linear-capture-discarded-resumption";
+        let source = SOURCE.replacen(
+            "ask(base, resume) => resume(base +% 10)",
+            "ask(_, resume) => Option::None",
+            1,
+        );
+        let error = build(stem, &manifest(stem, &[], &[]), &source)
+            .expect_err("a live generator capture requires its handler to resume");
+        assert!(error.contains("E0302"), "{error}");
+
+        let stem = "generator-linear-capture-post-resume-abort";
+        let source = SOURCE
+            .replacen("ask(base, resume) => resume(base +% 10)", "ask(base, resume) => { let value = resume(base +% 10); Stop::stop(); value }", 1)
+            .replace("fn run_case() -> u64", "effect Stop { fn stop(); }\nfn run_case() -> u64 eff [Stop]")
+            .replace("pub fn main() -> u64 { run_case() }", "pub fn main() -> u64 { handle Stop in { run_case() } with { return value => value, stop(_) => 0 } }");
+        let error = build(stem, &manifest(stem, &[], &[]), &source)
+            .expect_err("an effect after resumption could abandon the republished capture");
+        assert!(error.contains("E0402"), "{error}");
+
+        let stem = "generator-linear-capture-ambient-drain";
+        let source = SOURCE
+            .replace(
+                "handle Ask in { (sink pending).drain() } with {\n        return value => value, ask(base, resume) => resume(base +% 10),\n    };",
+                "(sink pending).drain();",
+            )
+            .replace("fn run_case() -> u64", "fn run_case() -> u64 eff [Ask]")
+            .replace("pub fn main() -> u64 { run_case() }", "pub fn main() -> u64 { handle Ask in { run_case() } with { return value => value, ask(base, resume) => resume(base +% 10) } }");
+        let error = build(stem, &manifest(stem, &[], &[]), &source)
+            .expect_err("a declared ambient effect alone cannot protect a consuming drain");
+        assert!(error.contains("E0402"), "{error}");
+    });
+}
+
+#[test]
 fn stage2_transfers_linear_capture_owners_in_yield_order() {
     const SOURCE: &str = r#"
 linear struct Ticket { amount: u64 }
@@ -1947,6 +2255,71 @@ pub fn main() -> u64 {
             run(&component, &Ctx::default()).expect("resume a Stage 2 initializer"),
             PROBE_OK
         );
+    });
+}
+
+#[test]
+fn stage2_generators_transfer_noncopy_locals_between_polls() {
+    const SOURCE: &str = r#"
+linear struct Ticket { amount: u64 }
+affine struct Packet { amount: u64 }
+fn redeem(sink ticket: Ticket) -> u64 {
+    let Ticket { amount } = ticket;
+    amount
+}
+fn unpack(sink packet: Packet) -> u64 {
+    let Packet { amount } = packet;
+    amount
+}
+linear gen fn tickets(chosen: bool) -> u64 {
+    let ticket: Ticket = { yield 1; Ticket { amount: 19 } };
+    if chosen { yield 2; }
+    let amount: u64 = redeem(sink ticket);
+    yield amount;
+    yield 1;
+}
+gen fn packets() -> u64 {
+    let packet: Packet = Packet { amount: 17 };
+    yield 1;
+    let amount: u64 = unpack(sink packet);
+    yield amount;
+    yield 1;
+}
+pub fn main() -> u64 {
+    let mut total: u64 = 0;
+    for amount in tickets(true) { total = wrapping_add(total, amount); }
+    for amount in packets() { total = wrapping_add(total, amount); }
+    total
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("generator-noncopy-locals", &[], SOURCE);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        for (stem, from, to, diagnostic) in [
+            (
+                "generator-linear-local-abandoned",
+                "let amount: u64 = redeem(sink ticket);",
+                "let amount: u64 = 0;",
+                "E0302",
+            ),
+            (
+                "generator-linear-local-reused",
+                "let amount: u64 = redeem(sink ticket);",
+                "redeem(sink ticket); let amount: u64 = redeem(sink ticket);",
+                "E0303",
+            ),
+            (
+                "generator-affine-local-reused",
+                "let amount: u64 = unpack(sink packet);",
+                "unpack(sink packet); let amount: u64 = unpack(sink packet);",
+                "E0303",
+            ),
+        ] {
+            let source = SOURCE.replace(from, to);
+            let error = build(stem, &manifest(stem, &[], &[]), &source)
+                .expect_err("reject unsafe moves of a generator local");
+            assert!(error.contains(diagnostic), "{stem}: {error}");
+        }
     });
 }
 
@@ -2268,6 +2641,70 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_borrows_push_generator_sources_through_consumers() {
+    const SOURCE: &str = r#"
+fn consume(sink values: ChunkSeq[u64]) -> u64 { values.len() }
+
+gen fn producer(in values: ChunkSeq[u64]) -> u64 {
+    GENERATOR_BODY
+}
+
+pub fn main() -> u64 {
+    let mut values = ChunkSeq::new[u64]();
+    values.push(10);
+    values.push(20);
+    let mut sum: u64 = 0;
+    for item in producer(values) {
+        CONSUMER
+        sum = wrapping_add(sum, item);
+    }
+    values.push(12);
+    wrapping_add(sum, values.try_get(2).unwrap_or(0))
+}
+"#;
+    with_large_stack(|| {
+        for (producer, body) in [
+            ("indexed", "for item in values { yield item; }"),
+            (
+                "stepped",
+                "let mut index: u64 = 0;
+                 while index < values.len() {
+                     if let Option::Some(value) = values.try_get(index) { yield value; }
+                     index = wrapping_add(index, 1);
+                 }",
+            ),
+        ] {
+            let stem = format!("push-source-released-{producer}");
+            let source = SOURCE
+                .replace("GENERATOR_BODY", body)
+                .replace("CONSUMER", "let count = values.len();");
+            let component = build_std(&stem, &[], &source);
+            assert_eq!(
+                run(&component, &Ctx::default()).expect("mutate after consuming the generator"),
+                PROBE_OK
+            );
+            for (access, consumer) in [
+                ("write", "values.push(73);"),
+                ("move", "consume(sink values);"),
+            ] {
+                let stem = format!("push-source-{producer}-{access}");
+                let invalid = SOURCE
+                    .replace("GENERATOR_BODY", body)
+                    .replace("CONSUMER", consumer);
+                let error = build(&stem, &manifest(&stem, &[], &[]), &invalid)
+                    .expect_err("reject access that overlaps the push generator's loan");
+                assert!(
+                    error.contains(
+                        "E0301 cannot move or modify the borrowed generator source 'values'"
+                    ),
+                    "{error}"
+                );
+            }
+        }
+    });
+}
+
+#[test]
 fn stage2_inlines_delegating_generators_over_borrowed_fields() {
     // Push style with a field place as the argument, and `yield from` between
     // two borrowed generators: both run in the consumer's loop.
@@ -2423,6 +2860,88 @@ pub fn main() -> u64 {
             run(&component, &Ctx::default()).expect("resume Stage 2 generator range loops"),
             PROBE_OK
         );
+    });
+}
+
+#[test]
+fn stage2_resumes_generator_loops_over_named_sequences() {
+    const SOURCE: &str = r#"
+fn count(in source: ChunkSeq[u64]) -> u64 { source.len() }
+
+gen fn readings(sink source: ChunkSeq[u64]) -> u64 {
+    for item in source {
+        if item == 2 { continue; }
+        if item == 4 { break; }
+        yield wrapping_add(item, count(in source));
+    }
+    yield count(in source);
+    for source in source { yield source; }
+}
+
+gen fn growing() -> u64 {
+    let mut source = ChunkSeq::new[u64]();
+    source.push(20);
+    for item in source { yield item; }
+    source.push(22);
+    yield source.try_get(1).unwrap_or(0);
+}
+
+pub fn main() -> u64 {
+    let mut source = ChunkSeq::new[u64]();
+    source.push(1); source.push(2); source.push(3); source.push(4);
+    let mut cursor = readings(sink source);
+    if let Option::Some(5) = cursor.next() {} else { return 0; }
+    if let Option::Some(7) = cursor.next() {} else { return 0; }
+    if let Option::Some(4) = cursor.next() {} else { return 0; }
+    if let Option::Some(1) = cursor.next() {} else { return 0; }
+    if let Option::Some(2) = cursor.next() {} else { return 0; }
+    if let Option::Some(3) = cursor.next() {} else { return 0; }
+    if let Option::Some(4) = cursor.next() {} else { return 0; }
+    if let Option::Some(_) = cursor.next() { return 0; }
+    if let Option::Some(_) = cursor.next() { return 0; }
+    let mut total: u64 = 0;
+    for item in growing() { total = wrapping_add(total, item); }
+    total
+}
+"#;
+    const INVALID: &str = r#"
+fn mutate(inout source: ChunkSeq[u64]) -> () { source.push(73); }
+fn consume(sink source: ChunkSeq[u64]) -> u64 { source.len() }
+
+gen fn invalid() -> u64 {
+    let mut source = ChunkSeq::new[u64]();
+    source.push(1);
+    for item in source {
+        MUTATION
+        yield item;
+    }
+}
+pub fn main() -> u64 { 0 }
+"#;
+    with_large_stack(|| {
+        let component = build_std("generator-named-sequence-resumption", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("resume loops over named Stage 2 sequences"),
+            PROBE_OK
+        );
+        for (stem, operation) in [
+            ("generator-sequence-push", "source.push(73);"),
+            ("generator-sequence-write", "source = ChunkSeq::new[u64]();"),
+            ("generator-sequence-loan", "mutate(inout source);"),
+            ("generator-sequence-move", "consume(sink source);"),
+            (
+                "generator-sequence-view",
+                "let view = source.as_slice_mut();",
+            ),
+        ] {
+            let source = INVALID.replace("MUTATION", operation);
+            let error = build(stem, &manifest(stem, &[], &[]), &source)
+                .expect_err("reject access overlapping the iterated sequence's loan");
+            assert!(
+                error.contains("E0301 cannot move or modify the iterated sequence 'source'"),
+                "{error}"
+            );
+        }
     });
 }
 
@@ -3694,6 +4213,194 @@ pub fn main() -> u64 {
         )
         .expect_err("count the effect argument toward the specialization size");
         assert!(error.contains("E0615"), "{error}");
+    });
+}
+
+#[test]
+fn stage2_specializes_owned_adapters_with_effect_row_remainders() {
+    const SOURCE: &str = r#"
+effect Audit[T] { fn track(value: T) -> (); }
+effect Pulse { fn tick() -> (); }
+affine struct Relay[row: eff, check: eff, T: mod copy, S: mod affine] { source: S }
+affine struct Pulsed[row: eff, S: mod affine] { source: S }
+affine struct Cursor { pending: Option[u64] }
+
+impl EffStream[u64, eff [Emit[u64]]] for Cursor {
+    fn next(inout self) -> Option[u64] eff [Emit[u64]] {
+        let item = replace(inout self.pending, sink Option::None);
+        if item.is_some() { Emit::emit(4); }
+        item
+    }
+}
+
+impl [r: eff, T: mod copy, S: mod affine + EffStream[T, eff r]]
+    EffStream[T, eff [Audit[T] | r]] for Relay[eff [Audit[T], Audit[T] | r], eff r, T, S] {
+    fn next(inout self) -> Option[T] eff [Audit[T] | r] {
+        let item = self.source.next();
+        match item {
+            Option::Some(value) => {
+                Audit::track(value);
+                Option::Some(value)
+            },
+            Option::None => Option::None,
+        }
+    }
+}
+
+impl [r: eff, S: mod affine + EffStream[u64, eff r]]
+    EffStream[u64, eff [Pulse | r]] for Pulsed[eff [Pulse | r], S] {
+    fn next(inout self) -> Option[u64] eff [Pulse | r] {
+        let item = self.source.next();
+        if item.is_some() { Pulse::tick(); }
+        item
+    }
+}
+
+pub fn main() -> u64 {
+    PULSE_SCOPE {
+        handle Audit[u64] state audit = 0u64 in {
+            handle Emit[u64] state emits = 0u64 in {
+                let inner: Relay[INNER_ROW,
+                    CHECK_ROW, u64, Cursor] =
+                    Relay { source: Cursor { pending: Option::Some(12) } };
+                let outside: Pulsed[eff [Emit[u64], Audit[u64], Pulse],
+                    Relay[INNER_ROW, CHECK_ROW, u64, Cursor]] =
+                    Pulsed { source: inner };
+                let mut sum: u64 = 0;
+                for item in outside { sum = wrapping_add(sum, item); }
+                sum
+            } with {
+                return (value, tally) => wrapping_add(value, tally),
+                emit(item, tally, resume) => resume((), wrapping_add(tally, item)),
+            }
+        } with {
+            return (value, tally) => wrapping_add(value, tally),
+            track(item, tally, resume) => resume((), wrapping_add(tally, item)),
+        }
+    } PULSE_CLAUSES
+}
+"#;
+    const PULSE_SCOPE: &str = "handle Pulse state pulses = 0u64 in";
+    const PULSE_CLAUSES: &str = r#"with {
+        return (value, tally) => wrapping_add(value, tally),
+        tick(tally, resume) => resume((), wrapping_add(tally, 14)),
+    }"#;
+    const INNER: &str = "eff [Emit[u64], Audit[u64], Audit[u64]]";
+    const CHECK: &str = "eff [Emit[u64]]";
+
+    with_large_stack(|| {
+        let nested = |row, repeated, handled| {
+            SOURCE
+                .replace("INNER_ROW", row)
+                .replace("CHECK_ROW", repeated)
+                .replace("PULSE_SCOPE", if handled { PULSE_SCOPE } else { "" })
+                .replace("PULSE_CLAUSES", if handled { PULSE_CLAUSES } else { "" })
+        };
+        let component = build_std(
+            "generator-pact-row-remainders",
+            &[],
+            &nested(INNER, CHECK, true),
+        );
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("drive both inferred remainders"),
+            PROBE_OK
+        );
+        for (stem, source) in [
+            (
+                "generator-pact-row-remainder-repeat",
+                nested(INNER, "eff []", true),
+            ),
+            (
+                "generator-pact-row-remainder-wrong-instance",
+                nested("eff [Emit[u64], Audit[u32]]", CHECK, true),
+            ),
+            (
+                "generator-pact-row-remainder-missing-prefix",
+                nested("eff [Emit[u64]]", CHECK, true),
+            ),
+            (
+                "generator-pact-row-remainder-unhandled",
+                nested(INNER, CHECK, false),
+            ),
+        ] {
+            let error = build(stem, &manifest(stem, &[], &[]), &source)
+                .expect_err("reject invalid or unhandled row evidence");
+            assert!(error.contains("E0200"), "{error}");
+        }
+    });
+}
+
+#[test]
+fn stage2_preserves_open_tails_when_inferring_effect_row_remainders() {
+    const SOURCE: &str = r#"
+use @vesper/check-data::names::{names_new};
+use @vesper/check-data::types::{EffNode, Types, bind_type_parameters, substitute, types_new, vars_new};
+
+fn effect(inout effects: ChunkSeq[EffNode], name: u32, label: u32) {
+    effects.push(EffNode { name, label, a: 0, n: 0 });
+}
+
+fn row(inout types: Types, in effects: ChunkSeq[EffNode], tail: u32) -> u32 {
+    let args = ChunkSeq::new[u32]();
+    let id = types.mk_row(in effects, in args, tail);
+    types.row_type(id)
+}
+
+pub fn main() -> u64 {
+    let mut names = names_new();
+    let mut types = types_new(inout names);
+    let known = names.intern(in "Known".as_bytes());
+    let extra = names.intern(in "Extra".as_bytes());
+    let rest = names.intern(in "rest".as_bytes());
+    let outer = wrapping_add(names.intern(in "outer".as_bytes()), 1);
+    let other = wrapping_add(names.intern(in "other".as_bytes()), 1);
+    let label = wrapping_add(names.intern(in "known".as_bytes()), 1);
+    let mut parameters = ChunkSeq::new[u32]();
+    parameters.push(rest);
+
+    let mut effects = ChunkSeq::new[EffNode]();
+    effect(inout effects, known, label);
+    let pattern = row(inout types, in effects, wrapping_add(rest, 1));
+    let closed = row(inout types, in effects, 0);
+    effect(inout effects, extra, 0);
+    let actual = row(inout types, in effects, outer);
+    let inconsistent = row(inout types, in effects, other);
+
+    effects.clear();
+    effect(inout effects, extra, 0);
+    let remaining = row(inout types, in effects, outer);
+    effect(inout effects, known, 0);
+    let wrong_label = row(inout types, in effects, outer);
+
+    let mut vars = vars_new();
+    if !bind_type_parameters(inout types, pattern, actual, in parameters, 0, 1, inout vars)
+        || vars.get(rest) != remaining
+        || substitute(inout types, pattern, in vars) != actual { return 1; }
+    if bind_type_parameters(inout types, pattern, inconsistent, in parameters, 0, 1, inout vars) {
+        return 2;
+    }
+    let mut vars = vars_new();
+    if bind_type_parameters(inout types, pattern, remaining, in parameters, 0, 1, inout vars)
+        || bind_type_parameters(inout types, pattern, wrong_label, in parameters, 0, 1, inout vars) {
+        return 3;
+    }
+    if !bind_type_parameters(inout types, pattern, closed, in parameters, 0, 1, inout vars) {
+        return 4;
+    }
+    effects.clear();
+    let empty = row(inout types, in effects, 0);
+    if vars.get(rest) != empty || substitute(inout types, pattern, in vars) != closed { return 5; }
+    42
+}
+"#;
+    with_large_stack(|| {
+        let stem = "generator-pact-row-remainder-tails";
+        let component = build(stem, &manifest(stem, &[], &["check-data"]), SOURCE)
+            .expect("compile the check-data probe");
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("check row substitution and tails"),
+            PROBE_OK
+        );
     });
 }
 
