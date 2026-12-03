@@ -80,4 +80,7 @@ STAGE2_OBJECTS = [
     "stddriver",
     "tensor",
     "hybrid_freestanding",
+    "hybrid_parse",
+    "hybrid_test_runner",
+    "hybrid_lean_extract",
 ]
