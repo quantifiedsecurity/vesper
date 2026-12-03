@@ -776,18 +776,21 @@ fn pair_at(in pairs: Slice[u8], start: u64) -> (u64, u64, u64, u64) {
     (mangled, wrapping_add(mangled, mangled_len), shown, wrapping_add(shown, shown_len))
 }
 
-// Whether the pair at `a` is before the pair at `b` in the order
+copy struct PairKey {
+    offset: u64,
+    length: u64
+}
+
+// Whether `a` is before `b` in the order
 // `SourceMap::demangle` rewrites in: the longer mangled name first, equal
 // lengths by their bytes.
-fn pair_before(in pairs: Slice[u8], a: u64, b: u64) -> bool {
-    let (a_start, a_end, _, _) = pair_at(in pairs, a);
-    let (b_start, b_end, _, _) = pair_at(in pairs, b);
-    let a_len = wrapping_sub(a_end, a_start);
-    let b_len = wrapping_sub(b_end, b_start);
-    if a_len != b_len {
-        return a_len > b_len;
+fn pair_before(in pairs: Slice[u8], a: PairKey, b: PairKey) -> bool {
+    if a.length != b.length {
+        return a.length > b.length;
     }
-    for i in 0..a_len {
+    let a_start = wrapping_add(a.offset, WORD_BYTES);
+    let b_start = wrapping_add(b.offset, WORD_BYTES);
+    for i in 0..a.length {
         let x = pairs.try_get(wrapping_add(a_start, i)).unwrap_or(0);
         let y = pairs.try_get(wrapping_add(b_start, i)).unwrap_or(0);
         if x != y {
@@ -797,37 +800,87 @@ fn pair_before(in pairs: Slice[u8], a: u64, b: u64) -> bool {
     false
 }
 
+fn pair_key(in keys: Slice[PairKey], index: u64) -> PairKey {
+    keys.try_get(index).unwrap_or(PairKey { offset: 0, length: 0 })
+}
+
+fn pair_run_end(start: u64, width: u64, count: u64) -> u64 {
+    if width < wrapping_sub(count, start) {
+        wrapping_add(start, width)
+    } else {
+        count
+    }
+}
+
+// Merge adjacent runs of `width`, keeping the earlier input on a tie.
+fn merge_pair_runs(
+    in pairs: Slice[u8],
+    in src: Slice[PairKey],
+    inout dst: Slice[PairKey],
+    width: u64
+) {
+    let n = src.len();
+    let mut start = 0;
+    while start < n {
+        let middle = pair_run_end(start, width, n);
+        let end = pair_run_end(middle, width, n);
+        let mut left = start;
+        let mut right = middle;
+        for next in start..end {
+            let key = if left == middle {
+                let right_key = pair_key(in src, right);
+                right = wrapping_add(right, 1);
+                right_key
+            } else if right == end {
+                let left_key = pair_key(in src, left);
+                left = wrapping_add(left, 1);
+                left_key
+            } else {
+                let left_key = pair_key(in src, left);
+                let right_key = pair_key(in src, right);
+                if pair_before(in pairs, right_key, left_key) {
+                    right = wrapping_add(right, 1);
+                    right_key
+                } else {
+                    left = wrapping_add(left, 1);
+                    left_key
+                }
+            };
+            let _ = dst.try_set(next, key);
+        }
+        start = end;
+    }
+}
+
 // The pairs stream `localize_diagnostics_stream` reads: the count, then
 // each pair (`starts` are the offsets of the pairs in `pairs`), longest
 // mangled name first.
 fn sorted_pairs(in pairs: Slice[u8], in starts: Slice[u64]) -> ChunkSeq[u8] {
-    let mut sorted: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put_u64(inout sorted, starts.len());
-    let mut used: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for _ in 0..starts.len() {
-        used.push(0);
+    let n = starts.len();
+    let mut order = ChunkSeq::with_capacity[PairKey](n);
+    let mut scratch = ChunkSeq::with_capacity[PairKey](n);
+    for i in 0..n {
+        let offset = starts.try_get(i).unwrap_or(0);
+        let mut at = offset;
+        let length = read_word(in pairs, inout at);
+        let key = PairKey { offset: offset, length: length };
+        order.push(key);
+        scratch.push(key);
     }
-    for _ in 0..starts.len() {
-        let mut best: u64 = starts.len();
-        for i in 0..starts.len() {
-            if used.try_get(i).unwrap_or(1) != 0 {
-                continue;
-            }
-            if best == starts.len()
-                || pair_before(
-                    in pairs,
-                    starts.try_get(i).unwrap_or(0),
-                    starts.try_get(best).unwrap_or(0)
-                )
-            {
-                best = i;
-            }
-        }
-        let _ = used.try_set(best, 1);
-        let (mangled, mangled_end, shown, shown_end) = pair_at(
-            in pairs,
-            starts.try_get(best).unwrap_or(0)
-        );
+    let mut width: u64 = 1;
+    while width < n {
+        merge_pair_runs(in pairs, in order.as_slice(), inout scratch.as_slice_mut(), width);
+        let previous = order;
+        order = scratch;
+        scratch = previous;
+        width = pair_run_end(width, width, n);
+    }
+    let mut sorted: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_u64(inout sorted, n);
+    let ordered = order.as_slice();
+    for i in 0..n {
+        let key = pair_key(in ordered, i);
+        let (mangled, mangled_end, shown, shown_end) = pair_at(in pairs, key.offset);
         put_len_bytes(inout sorted, in pairs[mangled..mangled_end]);
         put_len_bytes(inout sorted, in pairs[shown..shown_end]);
     }

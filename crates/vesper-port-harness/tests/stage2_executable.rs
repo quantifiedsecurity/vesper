@@ -13,6 +13,7 @@
 //! and [`vesper_port_harness::COMPILER_ENV`] (the Rust compiler). Bazel
 //! passes all three. Without the builder or the compiler, the test says so
 //! and passes, unless it runs under Bazel.
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use vesper_port_harness::stage2::{self, ExeLinkInput};
@@ -624,6 +625,66 @@ fn rust_free_run_matches_reference() {
             "run {input} {options:?}"
         );
     }
+}
+
+#[test]
+fn rust_free_check_localizes_large_qualified_name_sets() {
+    let Some((cli, compiler)) =
+        env_path(STAGE2_CLI_ENV).zip(env_path(vesper_port_harness::COMPILER_ENV))
+    else {
+        assert!(
+            !bazel(),
+            "the Stage 2 CLI and reference compiler are required under Bazel"
+        );
+        eprintln!("skipped: set {STAGE2_CLI_ENV} and the reference compiler");
+        return;
+    };
+    const FILLER_NAMES: usize = 4096;
+    let package = tempfile::tempdir().unwrap();
+    let path = package.path();
+    let src = path.join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(
+        path.join("Loom.toml"),
+        "[package]\nname = \"@fixture/diagnostic-names\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("main.ves"),
+        "use self::types::{Pair, Pair_long, Pear_long};\n\
+         fn first(value: Pair_long) -> Pair { value }\n\
+         fn second(value: Pair_long) -> Pear_long { value }\n",
+    )
+    .unwrap();
+    let mut types = String::from(
+        "pub copy struct Pair { pub value: u64 }\n\
+         pub copy struct Pair_long { pub value: u64 }\n\
+         pub copy struct Pear_long { pub value: u64 }\n",
+    );
+    for index in 0..FILLER_NAMES {
+        writeln!(types, "pub fn filler_{index:04}() {{}}").unwrap();
+    }
+    std::fs::write(src.join("types.ves"), types).unwrap();
+
+    let args = ["check", ".", "--json"];
+    let reference = run(Command::new(compiler).current_dir(path).args(args)).unwrap();
+    assert_eq!(reference.status.code(), Some(1), "{reference:?}");
+    let diagnostics = String::from_utf8_lossy(&reference.stdout);
+    for name in ["Pair", "Pair_long", "Pear_long"] {
+        assert!(diagnostics.contains(&format!("@fixture/diagnostic-names::types::{name}")));
+    }
+    let candidate = run(Command::new(stage2::wasmtime())
+        .args(["run", "--invoke", "main()", "--dir"])
+        .arg(format!("{}::.", path.display()))
+        .args(["--argv0", "vesper"])
+        .arg(cli)
+        .args(args))
+    .unwrap();
+    assert!(candidate.status.success(), "{candidate:?}");
+    let mut expected_stdout = reference.stdout;
+    expected_stdout.extend_from_slice(b"1\n");
+    assert_eq!(candidate.stdout, expected_stdout);
+    assert_eq!(candidate.stderr, reference.stderr);
 }
 
 #[test]
