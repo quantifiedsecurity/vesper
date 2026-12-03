@@ -35,6 +35,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("nested_sequence_handles", true),
     ("sequence_last", true),
     ("sequence_truncate_drop", true),
+    ("slice_iteration", true),
 ];
 /// Fixtures with `.vsys` operations: the exe builder's link plan names the
 /// libraries and the package objects the executable links (#2918). `vesper
