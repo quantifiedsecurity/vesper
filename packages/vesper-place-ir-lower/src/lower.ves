@@ -219,7 +219,13 @@ struct ScalarHelperCheck {
 
 copy struct ScalarRecursion {
     call: u64,
-    collapsed_base: Option[u64]
+    collapsed_base: Option[u64],
+    bridge: Option[ScalarRecursionBridge]
+}
+
+copy struct ScalarRecursionBridge {
+    helper: FnR,
+    call: u64
 }
 
 copy struct ScalarTranslation {
@@ -230,12 +236,27 @@ copy struct ScalarTranslation {
 copy enum RecursiveFrames {
     All,
     Even,
-    Odd
+    Odd,
+    FramesAtMost(RecursiveLimit),
+    FramesAbove(RecursiveLimit),
+    FramesEqual(RecursiveLimit),
+    FramesDifferent(RecursiveLimit),
+}
+
+copy enum RecursiveLimitValue {
+    LimitLiteral(u64),
+    LimitParameter(u64),
+}
+
+copy struct RecursiveLimit {
+    value: RecursiveLimitValue,
+    before: bool
 }
 
 copy enum ScalarStateChange {
     Additive(Option[u64], ScalarTranslation),
     Bitwise(u64, u64),
+    ShiftState(u64),
 }
 
 copy struct ScalarStateTranslation {
@@ -246,6 +267,10 @@ copy struct ScalarStateTranslation {
 
 struct ScalarRecursionSummary {
     base: u64,
+    step: ScalarRecursionStep
+}
+
+struct ScalarRecursionStep {
     before: ChunkSeq[ScalarStateTranslation],
     after: ChunkSeq[ScalarStateTranslation],
     result: ScalarTranslation
@@ -391,21 +416,25 @@ pub const WRAPPING_SUB_OPERATOR: Str = "wrapping_sub";
 pub const WRAPPING_MUL_OPERATOR: Str = "wrapping_mul";
 const WRAPPING_ADD_TOKEN: Str = "+%";
 const WRAPPING_SUB_TOKEN: Str = "-%";
+const WRAPPING_MUL_TOKEN: Str = "*%";
 const BIT_AND_OPERATOR: Str = "&";
 const BIT_OR_OPERATOR: Str = "|";
 const BIT_XOR_OPERATOR: Str = "^";
 const WRAPPING_SHR_OPERATOR: Str = ">>%";
+const WRAPPING_SHL_OPERATOR: Str = "<<%";
+const SATURATING_SUB_OPERATOR: Str = "-|";
 const ALL_STATE_BITS: u64 = 0xffffffffffffffff;
 const PARITY_MASK: u64 = 1;
 const PARITY_SHIFT: u64 = 1;
-const U64_SIGN_BIT_INDEX: u64 = 63;
+const SCALAR_STATE_WIDTH: u64 = 64;
+const U64_SIGN_BIT_INDEX: u64 = SCALAR_STATE_WIDTH - 1;
 
 pub fn wrapping_op(inout names: Names, op: u32) -> u32 {
     if names.spells(op, in WRAPPING_ADD_TOKEN.as_bytes()) {
         names.intern(WRAPPING_ADD_OPERATOR.as_bytes())
     } else if names.spells(op, in WRAPPING_SUB_TOKEN.as_bytes()) {
         names.intern(WRAPPING_SUB_OPERATOR.as_bytes())
-    } else if names.spells(op, in "*%".as_bytes()) {
+    } else if names.spells(op, in WRAPPING_MUL_TOKEN.as_bytes()) {
         names.intern(WRAPPING_MUL_OPERATOR.as_bytes())
     } else {
         op
@@ -4708,7 +4737,12 @@ fn lower_scalar_arguments(inout l: L, at: Ex) -> ChunkSeq[u32] {
 
 // Wrapping subtraction by one is a strict decrease in the nonzero arm.
 // The remaining formal arguments retain their values.
-fn scalar_recursive_step(in l: L, helper: FnR, id: u64, resume: ActiveResume) -> Option[u64] {
+fn scalar_recursive_step(
+    in l: L,
+    helper: FnR,
+    id: u64,
+    resume: ActiveResume
+) -> Option[ScalarRecursion] {
     let recursive = l.ast.ex(id);
     if recursive.kind != X_CALL || !scalar_call_shape(in l, recursive, helper.param_count) {
         return Option::None;
@@ -4718,11 +4752,13 @@ fn scalar_recursive_step(in l: L, helper: FnR, id: u64, resume: ActiveResume) ->
         return Option::None;
     }
     let target = n32(callee.a);
-    if target != helper.key
-        && (!l.verification_matches || !scalar_recursion_forwarder(in l, target, helper, resume))
-    {
+    let bridge = if target == helper.key {
+        Option::None
+    } else if l.verification_matches {
+        Option::Some(scalar_recursion_bridge(in l, target, helper, resume)?)
+    } else {
         return Option::None;
-    }
+    };
     let step = l.ast.ex(scalar_call_argument(in l, recursive, 0)?);
     if step.kind != X_BINARY
         || !l.ctx.names.spells(n32(step.a), in WRAPPING_SUB_TOKEN.as_bytes())
@@ -4742,44 +4778,57 @@ fn scalar_recursive_step(in l: L, helper: FnR, id: u64, resume: ActiveResume) ->
             return Option::None;
         }
     }
-    Option::Some(id)
+    Option::Some(ScalarRecursion { call: id, collapsed_base: Option::None, bridge: bridge })
 }
 
-// A mutually recursive edge can pass through a helper that forwards each
-// argument unchanged. The forwarder contributes neither state nor a result
-// transformation to the recurrence.
-fn scalar_recursion_forwarder(in l: L, name: u32, helper: FnR, resume: ActiveResume) -> bool {
-    let Option::Some(forwarder) = scalar_helper_signature(
-        in l,
-        name,
-        helper.param_count,
-        resume
-    ) else {
-        return false;
-    };
-    let body = l.ast.ex(forwarder.body);
-    if body.kind != X_BLOCK || body.n != 0 || body.b == NONE64 {
-        return false;
-    }
-    let call = l.ast.ex(body.b);
-    if call.kind != X_CALL || !scalar_call_shape(in l, call, helper.param_count) {
+fn unchanged_recursive_call(in l: L, forwarder: FnR, target: u32, id: u64) -> bool {
+    let call = l.ast.ex(id);
+    if call.kind != X_CALL || !scalar_call_shape(in l, call, forwarder.param_count) {
         return false;
     }
     let callee = l.ast.ex(call.a);
-    if callee.kind != X_NAME || n32(callee.a) != helper.key {
+    if callee.kind != X_NAME || n32(callee.a) != target {
         return false;
     }
-    for index in 0..helper.param_count {
+    for index in 0..forwarder.param_count {
         let formal = l.ast.param(add(forwarder.param_start, index)).name;
         let Option::Some(id) = scalar_call_argument(in l, call, index) else {
             return false;
         };
         let actual = l.ast.ex(id);
-        if formal == helper.key || actual.kind != X_NAME || n32(actual.a) != formal {
+        if formal == target || actual.kind != X_NAME || n32(actual.a) != formal {
             return false;
         }
     }
     true
+}
+
+// The guarded helper decreases the rank before entering the bridge. The
+// bridge must hand that rank and the other arguments back unchanged.
+fn scalar_recursion_bridge(
+    in l: L,
+    name: u32,
+    helper: FnR,
+    resume: ActiveResume
+) -> Option[ScalarRecursionBridge] {
+    let forwarder = scalar_helper_signature(in l, name, helper.param_count, resume)?;
+    let body = l.ast.ex(forwarder.body);
+    if body.kind != X_BLOCK || body.b == NONE64 {
+        return Option::None;
+    }
+    if unchanged_recursive_call(in l, forwarder, helper.key, body.b) {
+        return Option::Some(ScalarRecursionBridge { helper: forwarder, call: body.b });
+    }
+    for i in 0..body.n {
+        let statement = add(body.a, wrapping_mul(i, BLOCK_STATEMENT_WORDS));
+        let value = l.ast.x(add(statement, BLOCK_STATEMENT_VALUE_OFFSET));
+        if l.ast.x(statement) == BLOCK_LET
+            && unchanged_recursive_call(in l, forwarder, helper.key, value)
+        {
+            return Option::Some(ScalarRecursionBridge { helper: forwarder, call: value });
+        }
+    }
+    Option::None
 }
 
 fn scalar_recursion(in l: L, helper: FnR, resume: ActiveResume) -> Option[ScalarRecursion] {
@@ -4807,22 +4856,26 @@ fn scalar_recursion(in l: L, helper: FnR, resume: ActiveResume) -> Option[Scalar
     if descent.kind != X_BLOCK || descent.b == NONE64 {
         return Option::None;
     }
-    if let Option::Some(tail) = scalar_recursive_step(in l, helper, descent.b, resume) {
+    if let Option::Some(recursion) = scalar_recursive_step(in l, helper, descent.b, resume) {
         // An empty prelude means traversing the descent has no effects. The
         // first reachable computation is then the base with rank zero.
-        let base = if descent.n == 0 {
-            Option::Some(branch.b)
-        } else {
-            Option::None
-        };
-        return Option::Some(ScalarRecursion { call: tail, collapsed_base: base });
+        let mut recursion = recursion;
+        if descent.n == 0 && recursion.bridge == Option::None {
+            recursion.collapsed_base = Option::Some(branch.b);
+        }
+        return Option::Some(recursion);
     }
     for index in 0..descent.n {
         let statement = add(descent.a, wrapping_mul(index, BLOCK_STATEMENT_WORDS));
         if l.ast.x(statement) == BLOCK_LET {
             let initializer = l.ast.x(add(statement, BLOCK_STATEMENT_VALUE_OFFSET));
-            if let Option::Some(call) = scalar_recursive_step(in l, helper, initializer, resume) {
-                return Option::Some(ScalarRecursion { call, collapsed_base: Option::None });
+            if let Option::Some(recursion) = scalar_recursive_step(
+                in l,
+                helper,
+                initializer,
+                resume
+            ) {
+                return Option::Some(recursion);
             }
         }
     }
@@ -4979,13 +5032,13 @@ fn scalar_effect_translation(
     ) {
         ScalarStateChange::Additive(factor, delta)
     } else {
-        scalar_bitwise_update(in l, state.next, state.previous)?
+        scalar_word_update(in l, state.next, state.previous)?
     };
     Option::Some(ScalarStateTranslation { slot: state.slot, frames: frames, change: change })
 }
 
 // Interpret the total word map as (prior & keep) ^ toggle.
-fn scalar_bitwise_update(in l: L, id: u64, prior: u32) -> Option[ScalarStateChange] {
+fn scalar_word_update(in l: L, id: u64, prior: u32) -> Option[ScalarStateChange] {
     let update = l.ast.ex(id);
     if let Option::Some(value) = scalar_literal(in l, update) {
         return Option::Some(ScalarStateChange::Bitwise(0, value));
@@ -5005,6 +5058,20 @@ fn scalar_bitwise_update(in l: L, id: u64, prior: u32) -> Option[ScalarStateChan
         Option::Some(ScalarStateChange::Bitwise(ALL_STATE_BITS ^ mask, mask))
     } else if l.ctx.names.spells(op, in BIT_XOR_OPERATOR.as_bytes()) {
         Option::Some(ScalarStateChange::Bitwise(ALL_STATE_BITS, mask))
+    } else if l.ctx.names.spells(op, in WRAPPING_MUL_TOKEN.as_bytes()) {
+        if mask == 0 {
+            return Option::Some(ScalarStateChange::Bitwise(0, 0));
+        }
+        if (mask & wrapping_sub(mask, 1)) != 0 {
+            return Option::None;
+        }
+        let mut power = mask;
+        let mut shift = 0u64;
+        while power > 1 {
+            power = power >>% 1;
+            shift = inc(shift);
+        }
+        Option::Some(ScalarStateChange::ShiftState(shift))
     } else {
         Option::None
     }
@@ -5022,6 +5089,11 @@ fn collect_scalar_translation(
         },
         ScalarStateChange::Bitwise(keep, toggle) => {
             if keep == ALL_STATE_BITS && toggle == 0 {
+                return true;
+            }
+        },
+        ScalarStateChange::ShiftState(shift) => {
+            if shift == 0 {
                 return true;
             }
         },
@@ -5057,6 +5129,13 @@ fn collect_scalar_translation(
                     return false;
                 }
                 ScalarStateChange::Bitwise(keep & next_keep, (toggle & next_keep) ^ next_toggle)
+            },
+            (ScalarStateChange::ShiftState(first), ScalarStateChange::ShiftState(second)) => {
+                if existing.frames != update.frames {
+                    return false;
+                }
+                let shift = min_u64(SCALAR_STATE_WIDTH, wrapping_add(first, second));
+                ScalarStateChange::ShiftState(shift)
             },
             _ => return false,
         };
@@ -5096,6 +5175,48 @@ fn even_recursive_frame(in l: L, helper: FnR, id: u64) -> Option[bool] {
     }
 }
 
+fn recursive_frame_split(
+    in l: L,
+    helper: FnR,
+    id: u64
+) -> Option[(RecursiveFrames, RecursiveFrames)] {
+    if let Option::Some(even) = even_recursive_frame(in l, helper, id) {
+        if even {
+            return Option::Some((RecursiveFrames::Even, RecursiveFrames::Odd));
+        }
+        return Option::Some((RecursiveFrames::Odd, RecursiveFrames::Even));
+    }
+    let condition = l.ast.ex(id);
+    let rank = l.ast.ex(condition.b);
+    if condition.kind != X_BINARY
+        || rank.kind != X_NAME
+        || n32(rank.a) != l.ast.param(helper.param_start).name
+    {
+        return Option::None;
+    }
+    let right = l.ast.ex(condition.c);
+    let value = if let Option::Some(bits) = scalar_literal(in l, right) {
+        RecursiveLimitValue::LimitLiteral(bits)
+    } else if right.kind == X_NAME {
+        RecursiveLimitValue::LimitParameter(immutable_scalar_argument(in l, helper, n32(right.a))?)
+    } else {
+        return Option::None;
+    };
+    let op = n32(condition.a);
+    let limit = RecursiveLimit { value: value, before: op == l.lt_sym || op == l.ge_sym };
+    if op == l.lt_sym || op == l.le_sym {
+        Option::Some((RecursiveFrames::FramesAtMost(limit), RecursiveFrames::FramesAbove(limit)))
+    } else if op == l.gt_sym || op == l.ge_sym {
+        Option::Some((RecursiveFrames::FramesAbove(limit), RecursiveFrames::FramesAtMost(limit)))
+    } else if op == l.eq_sym {
+        Option::Some((RecursiveFrames::FramesEqual(limit), RecursiveFrames::FramesDifferent(limit)))
+    } else if op == l.ne_sym {
+        Option::Some((RecursiveFrames::FramesDifferent(limit), RecursiveFrames::FramesEqual(limit)))
+    } else {
+        Option::None
+    }
+}
+
 fn collect_scalar_effect(
     in l: L,
     helper: FnR,
@@ -5125,18 +5246,12 @@ fn collect_scalar_effect(
             || collect_scalar_effect(in l, helper, expression.b, ty, frames, inout changes);
     }
     if expression.kind == X_IF && frames == RecursiveFrames::All && expression.c != NONE64 {
-        let Option::Some(even) = even_recursive_frame(in l, helper, expression.a) else {
+        let Option::Some((then_frames, else_frames)) = recursive_frame_split(
+            in l,
+            helper,
+            expression.a
+        ) else {
             return false;
-        };
-        let then_frames = if even {
-            RecursiveFrames::Even
-        } else {
-            RecursiveFrames::Odd
-        };
-        let else_frames = if even {
-            RecursiveFrames::Odd
-        } else {
-            RecursiveFrames::Even
         };
         return collect_scalar_effect(in l, helper, expression.b, ty, then_frames, inout changes)
             && collect_scalar_effect(in l, helper, expression.c, ty, else_frames, inout changes);
@@ -5156,14 +5271,57 @@ fn collect_scalar_effect(
 fn scalar_recursion_summary(
     in l: L,
     helper: FnR,
-    tail: u64,
+    recursion: ScalarRecursion,
     ty: u32
 ) -> Option[ScalarRecursionSummary] {
     if !l.verification_matches || !is_named(in l, ty, l.ctx.world.k.u64_) {
         return Option::None;
     }
     let branch = l.ast.ex(l.ast.ex(helper.body).b);
-    let descent = l.ast.ex(branch.c);
+    let mut step = scalar_recursion_segment(in l, helper, l.ast.ex(branch.c), recursion.call, ty)?;
+    if let Option::Some(bridge) = recursion.bridge {
+        let ScalarRecursionStep { before, after, result } = scalar_recursion_segment(
+            in l,
+            bridge.helper,
+            l.ast.ex(bridge.helper.body),
+            bridge.call,
+            ty
+        )?;
+        // In one cycle prefixes execute in call order and suffixes in
+        // reverse call order. The bridge sees rank-1, so its effects must
+        // apply regardless of rank before they can share this summary.
+        for update in before {
+            if update.frames != RecursiveFrames::All
+                || !collect_scalar_translation(inout step.before, update)
+            {
+                return Option::None;
+            }
+        }
+        let mut unwind = after;
+        for update in unwind {
+            if update.frames != RecursiveFrames::All {
+                return Option::None;
+            }
+        }
+        for update in step.after {
+            if !collect_scalar_translation(inout unwind, update) {
+                return Option::None;
+            }
+        }
+        step.after = unwind;
+        step.result.adds = wrapping_add(step.result.adds, result.adds);
+        step.result.subtracts = wrapping_add(step.result.subtracts, result.subtracts);
+    }
+    Option::Some(ScalarRecursionSummary { base: branch.b, step: step })
+}
+
+fn scalar_recursion_segment(
+    in l: L,
+    helper: FnR,
+    descent: Ex,
+    tail: u64,
+    ty: u32
+) -> Option[ScalarRecursionStep] {
     if descent.kind != X_BLOCK {
         return Option::None;
     }
@@ -5205,12 +5363,7 @@ fn scalar_recursion_summary(
     } else {
         return Option::None;
     };
-    Option::Some(ScalarRecursionSummary {
-        base: branch.b,
-        before: before,
-        after: after,
-        result: result
-    })
+    Option::Some(ScalarRecursionStep { before: before, after: after, result: result })
 }
 
 fn scale_scalar_delta(inout l: L, at: Ex, ty: u32, rank: u32, amount: u64) -> u32 {
@@ -5241,6 +5394,97 @@ fn apply_scalar_translation(
     value
 }
 
+fn count_through_limit(inout l: L, at: Ex, ty: u32, rank: u32, limit: u32) -> u32 {
+    let excess = scalar_wrapping_binary(inout l, at, ty, in SATURATING_SUB_OPERATOR, rank, limit);
+    scalar_wrapping_binary(inout l, at, ty, in WRAPPING_SUB_OPERATOR, rank, excess)
+}
+
+fn count_threshold_frames(
+    inout l: L,
+    at: Ex,
+    ty: u32,
+    rank: u32,
+    frames: RecursiveFrames,
+    limit: RecursiveLimit,
+    in supplied: ChunkSeq[u32]
+) -> u32 {
+    if let Option::Some(bits) = constant_recursive_count(in l, at, frames) {
+        return emit_scalar(inout l, at, bits, ty);
+    }
+    let mut bound = match limit.value {
+        RecursiveLimitValue::LimitLiteral(bits) => emit_scalar(inout l, at, bits, ty),
+        RecursiveLimitValue::LimitParameter(index) => u32_at(in supplied, index),
+    };
+    if limit.before {
+        let one = emit_scalar(inout l, at, 1, ty);
+        bound = scalar_wrapping_binary(inout l, at, ty, in SATURATING_SUB_OPERATOR, bound, one);
+    }
+    match frames {
+        RecursiveFrames::FramesAbove(_) =>
+            scalar_wrapping_binary(inout l, at, ty, in SATURATING_SUB_OPERATOR, rank, bound),
+        RecursiveFrames::FramesAtMost(_) => count_through_limit(inout l, at, ty, rank, bound),
+        _ => {
+            // The recurrence visits 1 through rank, so equality with zero
+            // has count zero even when the limit is a symbolic parameter.
+            let one = emit_scalar(inout l, at, 1, ty);
+            let prior = scalar_wrapping_binary(
+                inout l,
+                at,
+                ty,
+                in SATURATING_SUB_OPERATOR,
+                bound,
+                one
+            );
+            let through = count_through_limit(inout l, at, ty, rank, bound);
+            let below = count_through_limit(inout l, at, ty, rank, prior);
+            let exact = scalar_wrapping_binary(
+                inout l,
+                at,
+                ty,
+                in WRAPPING_SUB_OPERATOR,
+                through,
+                below
+            );
+            if let RecursiveFrames::FramesDifferent(_) = frames {
+                scalar_wrapping_binary(inout l, at, ty, in WRAPPING_SUB_OPERATOR, rank, exact)
+            } else {
+                exact
+            }
+        },
+    }
+}
+
+fn constant_recursive_bound(in l: L, at: Ex, limit: RecursiveLimit) -> Option[u64] {
+    let bound = match limit.value {
+        RecursiveLimitValue::LimitLiteral(bits) => bits,
+        RecursiveLimitValue::LimitParameter(index) =>
+            scalar_literal(in l, l.ast.ex(scalar_call_argument(in l, at, index)?))?,
+    };
+    Option::Some(if limit.before { bound -| 1 } else { bound })
+}
+
+fn constant_recursive_count(in l: L, at: Ex, frames: RecursiveFrames) -> Option[u64] {
+    let rank = scalar_literal(in l, l.ast.ex(scalar_call_argument(in l, at, 0)?))?;
+    let count = match frames {
+        RecursiveFrames::All => rank,
+        RecursiveFrames::Even => rank >>% PARITY_SHIFT,
+        RecursiveFrames::Odd => wrapping_sub(rank, rank >>% PARITY_SHIFT),
+        RecursiveFrames::FramesAtMost(limit) =>
+            min_u64(rank, constant_recursive_bound(in l, at, limit)?),
+        RecursiveFrames::FramesAbove(limit) => rank -| constant_recursive_bound(in l, at, limit)?,
+        RecursiveFrames::FramesEqual(limit) | RecursiveFrames::FramesDifferent(limit) => {
+            let bound = constant_recursive_bound(in l, at, limit)?;
+            let exact = if bound != 0 && bound <= rank { 1 } else { 0 };
+            if let RecursiveFrames::FramesDifferent(_) = frames {
+                wrapping_sub(rank, exact)
+            } else {
+                exact
+            }
+        },
+    };
+    Option::Some(count)
+}
+
 fn apply_scalar_state_translations(
     inout l: L,
     at: Ex,
@@ -5254,6 +5498,17 @@ fn apply_scalar_state_translations(
     for translation in changes {
         let count = match translation.frames {
             RecursiveFrames::All => rank,
+            RecursiveFrames::FramesAtMost(limit) | RecursiveFrames::FramesAbove(limit)
+            | RecursiveFrames::FramesEqual(limit) | RecursiveFrames::FramesDifferent(limit) =>
+                count_threshold_frames(
+                    inout l,
+                    at,
+                    ty,
+                    rank,
+                    translation.frames,
+                    limit,
+                    in supplied
+                ),
             RecursiveFrames::Even | RecursiveFrames::Odd => {
                 let even_count = if let Option::Some(value) = half {
                     value
@@ -5306,9 +5561,74 @@ fn apply_scalar_state_translations(
             },
             ScalarStateChange::Bitwise(keep, toggle) =>
                 apply_recursive_bitwise(inout l, at, ty, count, previous, keep, toggle),
+            ScalarStateChange::ShiftState(bits) =>
+                apply_recursive_shift(
+                    inout l,
+                    at,
+                    ty,
+                    count,
+                    previous,
+                    bits,
+                    constant_recursive_count(in l, at, translation.frames)
+                ),
         };
         write_scalar_state(inout l, at, translation.slot, updated);
     }
+}
+
+fn apply_recursive_shift(
+    inout l: L,
+    at: Ex,
+    ty: u32,
+    count: u32,
+    previous: u32,
+    shift: u64,
+    known: Option[u64]
+) -> u32 {
+    // After one word width of shifts every bit is gone. Clamp the count
+    // before multiplying so a huge count cannot wrap the distance.
+    if let Option::Some(times) = known {
+        let distance = wrapping_mul(min_u64(SCALAR_STATE_WIDTH, times), shift);
+        if distance == 0 {
+            return previous;
+        }
+        if distance >= SCALAR_STATE_WIDTH {
+            return emit_scalar(inout l, at, 0, ty);
+        }
+        let steps = emit_scalar(inout l, at, distance, ty);
+        return scalar_wrapping_binary(inout l, at, ty, in WRAPPING_SHL_OPERATOR, previous, steps);
+    }
+    let width = emit_scalar(inout l, at, SCALAR_STATE_WIDTH, ty);
+    let bounded = count_through_limit(inout l, at, ty, count, width);
+    let distance = scale_scalar_delta(inout l, at, ty, bounded, shift);
+    let remaining = scalar_wrapping_binary(
+        inout l,
+        at,
+        ty,
+        in SATURATING_SUB_OPERATOR,
+        width,
+        distance
+    );
+    let active = nonzero_scalar_mask(inout l, at, ty, remaining);
+    let shifted = scalar_wrapping_binary(
+        inout l,
+        at,
+        ty,
+        in WRAPPING_SHL_OPERATOR,
+        previous,
+        distance
+    );
+    scalar_wrapping_binary(inout l, at, ty, in BIT_AND_OPERATOR, shifted, active)
+}
+
+fn nonzero_scalar_mask(inout l: L, at: Ex, ty: u32, value: u32) -> u32 {
+    // Either a nonzero u64 or its wrapping negation has the high bit set.
+    let zero = emit_scalar(inout l, at, 0, ty);
+    let negated = scalar_wrapping_binary(inout l, at, ty, in WRAPPING_SUB_OPERATOR, zero, value);
+    let either = scalar_wrapping_binary(inout l, at, ty, in BIT_OR_OPERATOR, value, negated);
+    let shift = emit_scalar(inout l, at, U64_SIGN_BIT_INDEX, ty);
+    let nonzero = scalar_wrapping_binary(inout l, at, ty, in WRAPPING_SHR_OPERATOR, either, shift);
+    scalar_wrapping_binary(inout l, at, ty, in WRAPPING_SUB_OPERATOR, zero, nonzero)
 }
 
 fn apply_recursive_bitwise(
@@ -5346,35 +5666,7 @@ fn apply_recursive_bitwise(
                 target
             );
         }
-        // For any nonzero u64, either it or its wrapping negation has
-        // the high bit set. Expand that bit into a mask for the change.
-        let zero = emit_scalar(inout l, at, 0, ty);
-        let negated = scalar_wrapping_binary(
-            inout l,
-            at,
-            ty,
-            in WRAPPING_SUB_OPERATOR,
-            zero,
-            count
-        );
-        let either = scalar_wrapping_binary(inout l, at, ty, in BIT_OR_OPERATOR, count, negated);
-        let shift = emit_scalar(inout l, at, U64_SIGN_BIT_INDEX, ty);
-        let nonzero = scalar_wrapping_binary(
-            inout l,
-            at,
-            ty,
-            in WRAPPING_SHR_OPERATOR,
-            either,
-            shift
-        );
-        let active = scalar_wrapping_binary(
-            inout l,
-            at,
-            ty,
-            in WRAPPING_SUB_OPERATOR,
-            zero,
-            nonzero
-        );
+        let active = nonzero_scalar_mask(inout l, at, ty, count);
         let change = scalar_wrapping_binary(
             inout l,
             at,
@@ -5405,7 +5697,11 @@ fn lower_scalar_helper(inout l: L, at: Ex, id: u64, helper: FnR, resume: ActiveR
         l.skip = true;
         return unit(inout l, at.s0, at.s1);
     }
-    let fallback = ScalarRecursion { call: NONE64, collapsed_base: Option::None };
+    let fallback = ScalarRecursion {
+        call: NONE64,
+        collapsed_base: Option::None,
+        bridge: Option::None
+    };
     let recursion = scalar_recursion(in l, helper, resume).unwrap_or(fallback);
     let mut recursive_base = recursion.collapsed_base;
     let mut recursive_steps = 0;
@@ -5444,7 +5740,7 @@ fn lower_scalar_helper(inout l: L, at: Ex, id: u64, helper: FnR, resume: ActiveR
     let mut summary: Option[ScalarRecursionSummary] = Option::None;
     if recursive_steps == 0 && recursion.call != NONE64 && recursive_base == Option::None {
         let rank = u32_at(in supplied, 0);
-        match scalar_recursion_summary(in l, helper, recursion.call, resume.ty) {
+        match scalar_recursion_summary(in l, helper, recursion, resume.ty) {
             Option::Some(plan) => {
                 recursive_base = Option::Some(plan.base);
                 apply_scalar_state_translations(
@@ -5453,7 +5749,7 @@ fn lower_scalar_helper(inout l: L, at: Ex, id: u64, helper: FnR, resume: ActiveR
                     resume.ty,
                     rank,
                     in supplied,
-                    in plan.before
+                    in plan.step.before
                 );
                 summary = Option::Some(sink plan);
             },
@@ -5488,8 +5784,15 @@ fn lower_scalar_helper(inout l: L, at: Ex, id: u64, helper: FnR, resume: ActiveR
     restore(inout l, mark);
     if let Option::Some(plan) = summary {
         let rank = u32_at(in supplied, 0);
-        apply_scalar_state_translations(inout l, at, resume.ty, rank, in supplied, in plan.after);
-        return apply_scalar_translation(inout l, at, resume.ty, rank, result, plan.result);
+        apply_scalar_state_translations(
+            inout l,
+            at,
+            resume.ty,
+            rank,
+            in supplied,
+            in plan.step.after
+        );
+        return apply_scalar_translation(inout l, at, resume.ty, rank, result, plan.step.result);
     }
     result
 }

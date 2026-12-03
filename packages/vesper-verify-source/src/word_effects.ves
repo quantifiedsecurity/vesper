@@ -591,7 +591,7 @@ fn guarded_recursive_call(
             if arity != formals.len() {
                 continue;
             }
-            if take_decreasing_call(inout p, in src, callee, in formals, site) {
+            if take_recursive_call(inout p, in src, callee, in formals, site, true) {
                 if callee == function {
                     return Option::Some(site.position);
                 }
@@ -606,17 +606,15 @@ fn guarded_recursive_call(
     if ambiguous { Option::None } else { chosen }
 }
 
-fn take_decreasing_call(
+fn take_recursive_call(
     inout p: Parser,
     in src: Slice[u8],
     callee: u32,
     in formals: ChunkSeq[u32],
-    site: ForwardSite
+    site: ForwardSite,
+    decreasing: bool
 ) -> bool {
     let Option::Some(statement) = site.statement else {
-        return false;
-    };
-    let Option::Some(rank) = formals.try_get(0) else {
         return false;
     };
     let tail = statement == site.position;
@@ -638,22 +636,21 @@ fn take_decreasing_call(
     if p.pos != site.position || !forward_name(inout p, callee) || !take(inout p, k_l_paren()) {
         return false;
     }
-    let explicit_in = take(inout p, k_in());
-    if !forward_name(inout p, rank)
-        || !take(inout p, k_wrap_sub())
-        || !take_forward_literal(inout p, in src, 1)
-    {
-        return false;
-    }
-    for index in 1..formals.len() {
-        if !take(inout p, k_comma()) {
+    for index in 0..formals.len() {
+        if index != 0 && !take(inout p, k_comma()) {
             return false;
         }
         let explicit_in = take(inout p, k_in());
         let Option::Some(formal) = formals.try_get(index) else {
             return false;
         };
-        if !forward_name(inout p, formal) {
+        if formal == callee || !forward_name(inout p, formal) {
+            return false;
+        }
+        if index == 0
+            && decreasing
+            && (!take(inout p, k_wrap_sub()) || !take_forward_literal(inout p, in src, 1))
+        {
             return false;
         }
     }
@@ -662,26 +659,26 @@ fn take_decreasing_call(
     take(inout p, k_r_paren()) && kind(in p) == terminator
 }
 
-fn unchanged_forwarding_target(inout p: Parser, in formals: ChunkSeq[u32]) -> Option[u32] {
-    let callee = name(inout p, k_lower())?.sym;
-    if !take(inout p, k_l_paren()) {
-        return Option::None;
-    }
-    for i in 0..formals.len() {
-        if i != 0 && !take(inout p, k_comma()) {
-            return Option::None;
+fn unchanged_forwarding_target(
+    inout p: Parser,
+    in src: Slice[u8],
+    in formals: ChunkSeq[u32],
+    in edges: ChunkSeq[ForwardTarget],
+    edge_start: u64
+) -> Option[u32] {
+    let mut target: Option[u32] = Option::None;
+    for i in edge_start..edges.len() {
+        if let ForwardTarget::ForwardedFunction(callee, arity, site) = edges.try_get(i)? {
+            if target != Option::None
+                || arity != formals.len()
+                || !take_recursive_call(inout p, in src, callee, in formals, site, false)
+            {
+                return Option::None;
+            }
+            target = Option::Some(callee);
         }
-        let explicit_in = take(inout p, k_in());
-        let formal = formals.try_get(i)?;
-        if formal == callee || !forward_name(inout p, formal) {
-            return Option::None;
-        }
     }
-    let trailing = take(inout p, k_comma());
-    if !take(inout p, k_r_paren()) || kind(in p) != k_r_brace() {
-        return Option::None;
-    }
-    Option::Some(callee)
+    target
 }
 
 fn forwarding_function(
@@ -725,9 +722,6 @@ fn forwarding_function(
     let recursive_call = guarded_recursive_call(inout p, in src, function, in formals);
     p.pos = pos;
     p.last_end = end;
-    let forwarded_to = unchanged_forwarding_target(inout p, in formals);
-    p.pos = pos;
-    p.last_end = end;
     let edge_start = edges.len();
     let no_protection = ChunkSeq::new[u32]();
     if !forwarder_body(inout p, in src, in no_protection, inout edges)
@@ -736,6 +730,17 @@ fn forwarding_function(
         edges.truncate(edge_start);
         return Option::None;
     }
+    let after = p.pos;
+    let body_end = p.last_end;
+    let forwarded_to = unchanged_forwarding_target(
+        inout p,
+        in src,
+        in formals,
+        in edges,
+        edge_start
+    );
+    p.pos = after;
+    p.last_end = body_end;
     Option::Some(ScalarForwarder {
         function: function,
         row_start: row_start,

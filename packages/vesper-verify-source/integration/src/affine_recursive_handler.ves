@@ -88,4 +88,49 @@ test {
         let source = "linear effect Tick {fn tick()->u64;} fn step(rank:u64)->u64 eff [Tick] {if rank==0 {rank} else {Tick::tick();bounce(rank-%1)}} fn bounce(rank:u64)->u64 eff [Tick] {step(rank+%1)} fn run(n:u64)->u64 ensures result==3+%(n*%2) {handle Tick state s=3u64 in {bounce(n)} with {return (value,end)=>end,tick(prior,resume)=>resume(prior,prior+%2),}}";
         file_report(in source, BUDGET).status == INVALID
     }
+
+    fn test_mutual_recursion_summarizes_effects_and_results_from_both_functions() -> bool {
+        let source = "linear effect Trace {fn before()->u64;fn enter()->u64;fn leave()->u64;fn after()->u64;fn observe()->u64;} fn outer(rank:u64)->u64 eff [Trace] {if rank==0 {Trace::observe()} else {Trace::before();let child=inner(rank-%1);Trace::after();child+%32}} fn inner(rank:u64)->u64 eff [Trace] {Trace::enter();let child=outer(rank);Trace::leave();child+%16} fn run(n:u64)->u64 ensures result==((3+%(n*%3))+%(n*%48))+%((3+%(n*%3))+%(n*%12)) {handle Trace state log=3u64 in {outer(n)} with {return (value,end)=>value+%end,before(p,resume)=>resume(p,p+%1),enter(p,resume)=>resume(p,p+%2),leave(p,resume)=>resume(p,p+%4),after(p,resume)=>resume(p,p+%8),observe(p,resume)=>resume(p,p),}}";
+        file_report(in source, BUDGET).status == VERIFIED
+    }
+
+    fn test_mutual_recursion_refutes_lost_write_in_second_function() -> bool {
+        let source = "linear effect Trace {fn before()->u64;fn enter()->u64;fn leave()->u64;fn after()->u64;fn observe()->u64;} fn outer(rank:u64)->u64 eff [Trace] {if rank==0 {Trace::observe()} else {Trace::before();let child=inner(rank-%1);Trace::after();child+%32}} fn inner(rank:u64)->u64 eff [Trace] {Trace::enter();let child=outer(rank);Trace::leave();child+%16} fn run()->u64 ensures result==600 {handle Trace state log=3u64 in {outer(9u64)} with {return (value,end)=>value+%end,before(p,resume)=>resume(p,p+%1),enter(p,resume)=>resume(p,p+%2),leave(p,resume)=>resume(p,p),after(p,resume)=>resume(p,p+%8),observe(p,resume)=>resume(p,p),}}";
+        file_report(in source, BUDGET).status == REFUTED
+    }
+
+    fn test_mutual_recursion_composes_noncommuting_prefixes_in_call_order() -> bool {
+        let source = "linear effect Trace {fn mask()->u64;fn flip()->u64;fn observe()->u64;} fn outer(rank:u64)->u64 eff [Trace] {if rank==0 {Trace::observe()} else {Trace::mask();inner(rank-%1)}} fn inner(rank:u64)->u64 eff [Trace] {Trace::flip();outer(rank)} fn run()->u64 ensures result==34 {handle Trace state log=3u64 in {outer(9u64)} with {return (value,end)=>value,mask(p,resume)=>resume(p,p&7),flip(p,resume)=>resume(p,p^33),observe(p,resume)=>resume(p,p),}}";
+        file_report(in source, BUDGET).status == VERIFIED
+    }
+
+    fn test_mutual_recursion_composes_noncommuting_suffixes_in_unwind_order() -> bool {
+        let source = "linear effect Trace {fn mask()->u64;fn flip()->u64;} fn outer(rank:u64)->u64 eff [Trace] {if rank==0 {rank} else {let child=inner(rank-%1);Trace::mask();child}} fn inner(rank:u64)->u64 eff [Trace] {let child=outer(rank);Trace::flip();child} fn run()->u64 ensures result==2 {handle Trace state log=3u64 in {outer(9u64)} with {return (value,end)=>end,mask(p,resume)=>resume(p,p&7),flip(p,resume)=>resume(p,p^33),}}";
+        file_report(in source, BUDGET).status == VERIFIED
+    }
+
+    fn test_recursive_branches_count_symbolic_cutoff() -> bool {
+        let source = "linear effect Trace {fn low()->u64;fn high()->u64;} fn step(rank:u64,cutoff:u64)->u64 eff [Trace] {if rank==0 {rank} else {if rank<=cutoff {Trace::low()} else {Trace::high()};step(rank-%1,cutoff)}} fn run(n:u64,limit:u64)->u64 ensures result==(3+%(n-%(n-|limit)))+%((n-|limit)*%2) {handle Trace state log=3u64 in {step(n,limit)} with {return (value,end)=>end,low(p,resume)=>resume(p,p+%1),high(p,resume)=>resume(p,p+%2),}}";
+        file_report(in source, BUDGET).status == VERIFIED
+    }
+
+    fn test_recursive_equality_branch_excludes_rank_zero() -> bool {
+        let source = "linear effect Trace {fn low()->u64;fn high()->u64;} fn step(rank:u64,cutoff:u64)->u64 eff [Trace] {if rank==0 {rank} else {if rank==cutoff {Trace::low()} else {Trace::high()};step(rank-%1,cutoff)}} fn run()->u64 ensures result==21 {handle Trace state log=3u64 in {step(9u64,0u64)} with {return (value,end)=>end,low(p,resume)=>resume(p,p+%1),high(p,resume)=>resume(p,p+%2),}}";
+        file_report(in source, BUDGET).status == VERIFIED
+    }
+
+    fn test_recursive_multiplication_shifts_symbolic_state() -> bool {
+        let source = "linear effect Trace {fn twice()->u64;fn observe()->u64;} fn step(rank:u64)->u64 eff [Trace] {if rank==0 {Trace::observe()} else {Trace::twice();step(rank-%1)}} fn run(seed:u64)->u64 ensures result==(seed <<% 9) {handle Trace state log=seed in {step(9u64)} with {return (value,end)=>value,twice(p,resume)=>resume(p,p*%2),observe(p,resume)=>resume(p,p),}}";
+        file_report(in source, BUDGET).status == VERIFIED
+    }
+
+    fn test_recursive_multiplication_clears_state_past_word_width() -> bool {
+        let source = "linear effect Trace {fn twice()->u64;fn observe()->u64;} fn step(rank:u64)->u64 eff [Trace] {if rank==0 {Trace::observe()} else {Trace::twice();step(rank-%1)}} fn run(seed:u64)->u64 ensures result==0 {handle Trace state log=seed in {step(18446744073709551615u64)} with {return (value,end)=>value,twice(p,resume)=>resume(p,p*%2),observe(p,resume)=>resume(p,p),}}";
+        file_report(in source, BUDGET).status == VERIFIED
+    }
+
+    fn test_recursive_multiplication_refutes_wrong_factor() -> bool {
+        let source = "linear effect Trace {fn twice()->u64;fn observe()->u64;} fn step(rank:u64)->u64 eff [Trace] {if rank==0 {Trace::observe()} else {Trace::twice();step(rank-%1)}} fn run(seed:u64)->u64 ensures result==(seed <<% 9) {handle Trace state log=seed in {step(9u64)} with {return (value,end)=>value,twice(p,resume)=>resume(p,p*%4),observe(p,resume)=>resume(p,p),}}";
+        file_report(in source, BUDGET).status == REFUTED
+    }
 }
