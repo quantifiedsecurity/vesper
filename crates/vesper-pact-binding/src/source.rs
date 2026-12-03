@@ -7,7 +7,7 @@
 
 use crate::error::{BridgeError, ErrorKind};
 use crate::identity::PackageIdentity;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 use vesper_core::ast::{Adt, EffectDecl, Item, Mode, Module, Span, Type};
@@ -32,6 +32,7 @@ pub struct SourcePackage {
     world: Arc<dyn SourceWorld>,
     adt_spans: BTreeMap<String, Span>,
     effect_spans: BTreeMap<String, Span>,
+    pub(crate) effect_slots: BTreeSet<(String, String)>,
     fingerprint: Option<String>,
 }
 
@@ -56,6 +57,7 @@ impl SourcePackage {
         }
         let mut adt_spans = BTreeMap::new();
         let mut effect_spans = BTreeMap::new();
+        let mut effect_slots = BTreeSet::new();
         for item in &module.items {
             match item {
                 Item::Adt(a) => {
@@ -63,6 +65,19 @@ impl SourcePackage {
                 }
                 Item::Effect(e) => {
                     effect_spans.insert(e.name.clone(), e.span.clone());
+                }
+                Item::Conformance(c) => {
+                    for arg in &c.trait_ref.args {
+                        if let Type::Row(row) = arg {
+                            for effect in &row.instances {
+                                if let Some(label) = &effect.label
+                                    && crate::identity::valid_ident(label)
+                                {
+                                    effect_slots.insert((label.clone(), effect.name.clone()));
+                                }
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -72,6 +87,7 @@ impl SourcePackage {
             world,
             adt_spans,
             effect_spans,
+            effect_slots,
             fingerprint: None,
         })
     }

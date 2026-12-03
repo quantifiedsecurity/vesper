@@ -1128,6 +1128,7 @@ pub fn substitute(ty: &Type, vars: &std::collections::BTreeMap<String, Type>) ->
             effects: substitute_effects(effects, vars),
             mode: *mode,
         },
+        Type::Row(effects) => Type::Row(substitute_effects(effects, vars)),
         _ => ty.clone(),
     }
 }

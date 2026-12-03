@@ -105,7 +105,12 @@ fn typed(value: &Type, monad: Option<&Term>, erase_box: bool) -> Result<Term, St
             } else if name == "TiledSeq" && !arguments.is_empty() {
                 vec![&arguments[0]]
             } else {
-                arguments.iter().collect()
+                // A nominal declaration binds only its value type parameters.
+                // The caller supplies effect rows as monads and dictionaries.
+                arguments
+                    .iter()
+                    .filter(|t| !matches!(t, Type::Row(_)))
+                    .collect()
             };
             if ordered.is_empty() {
                 constructor

@@ -8,7 +8,7 @@
 // order: slots by name, then values by id.
 
 use @vesper/check-data::types::{
-    FAIL_NAME, RESULT_NAME, Types, TyKind, TyPass, substitute, vars_new
+    FAIL_NAME, RESULT_NAME, Types, TyKind, TyPass, Vars, substitute, substitute_row, vars_new
 };
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
 use @vesper/check-data::world::{World};
@@ -442,19 +442,8 @@ pub fn is_generator_next(in names: Names, in world: World, owner: u32, method: u
 
 pub fn generator_row(in names: Names, in types: Types, in world: World, in func: Fun) -> bool {
     let row = types.row(types.node(func.effects).r2);
-    if row.n == 0 || row.tail != 0 || func.params.len() != 1 {
+    if (row.n == 0 && row.tail == 0) || func.params.len() != 1 {
         return false;
-    }
-    for i in 0..w(row.n) {
-        let effect = types.effect_at(add(w(row.a), i));
-        if effect.label != 0 {
-            return false;
-        }
-        for j in 0..i {
-            if types.effect_at(add(w(row.a), j)).name == effect.name {
-                return false;
-            }
-        }
     }
     let receiver = func.param(0);
     let owner = types.node(receiver.ty);
@@ -463,18 +452,61 @@ pub fn generator_row(in names: Names, in types: Types, in world: World, in func:
         && is_generator_next(in names, in world, owner.name, func.row.name)
 }
 
-pub fn row_failure(in names: Names, in types: Types, in func: Fun) -> u32 {
+pub fn instruction_failure(
+    in program: Program,
+    in names: Names,
+    in types: Types,
+    in world: World,
+    in func: Fun,
+    inst: InstRow
+) -> u32 {
+    if inst.op != Op::Try && inst.fallible == 0 {
+        return NONE32;
+    }
+    let mut required = NONE32;
+    let partial = world.is_partial(inst.s0, inst.s1);
+    let expected = if partial {
+        RUNTIME_ERROR_TYPE
+    } else {
+        ARITH_OVERFLOW_TYPE
+    };
+    if inst.op == Op::Try {
+        let result = func.value_ty(program.op(inst.a));
+        let node = types.node(result);
+        if node.kind != TyKind::Named
+            || node.n != RESULT_TYPE_ARGS
+            || !names.spells(node.name, in RESULT_NAME.as_bytes())
+        {
+            return NONE32;
+        }
+        required = types.arg(result, 1);
+    } else if !partial && !world.may_overflow(inst.s0, inst.s1) {
+        return NONE32;
+    }
     let row = types.row(types.node(func.effects).r2);
-    for i in 0..w(row.n) {
+    for offset in 0..w(row.n) {
+        let i = wrapping_sub(w(row.n), inc(offset));
         let effect = types.effect_at(add(w(row.a), i));
-        if effect.n == 1 && names.spells(effect.name, in FAIL_NAME.as_bytes()) {
-            return u32_at(in types.items, w(effect.a));
+        if effect.n != 1 || !names.spells(effect.name, in FAIL_NAME.as_bytes()) {
+            continue;
+        }
+        let error = u32_at(in types.items, w(effect.a));
+        if error == required
+            || (inst.op != Op::Try && fails_with(in names, in types, error, in expected))
+        {
+            return error;
         }
     }
     NONE32
 }
 
-pub fn row_operation(in names: Names, in types: Types, in func: Fun, callee: u32) -> u32 {
+pub fn row_operation(
+    in names: Names,
+    in types: Types,
+    in func: Fun,
+    callee: u32,
+    capability: u32
+) -> u32 {
     let separator = EFFECT_SEPARATOR.as_bytes();
     let start = names.start(callee);
     let end = names.end(callee);
@@ -493,19 +525,20 @@ pub fn row_operation(in names: Names, in types: Types, in func: Fun, callee: u32
     }
     let owner = names.lookup(in names.text[start..split]);
     let row = types.row(types.node(func.effects).r2);
-    for i in 0..w(row.n) {
-        let effect = types.effect_at(add(w(row.a), i)).name;
-        if effect == owner {
-            return effect;
+    for offset in 0..w(row.n) {
+        let i = wrapping_sub(w(row.n), inc(offset));
+        let effect = types.effect_at(add(w(row.a), i));
+        if effect.name == owner && (capability == 0 || effect.label == capability) {
+            return n32(i);
         }
     }
     NONE32
 }
 
-fn call_has_capability(in program: Program, args: u64) -> bool {
+pub fn call_capability(in program: Program, args: u64) -> u32 {
     let ty_args = args_end(in program, args);
     let capability = add(inc(ty_args), program.op(ty_args));
-    program.op(capability) != 0
+    n32(program.op(capability))
 }
 
 fn owned_child_argument(in program: Program, in func: Fun, at: u64) -> bool {
@@ -653,19 +686,7 @@ pub fn row_aborts(in types: Types, in world: World, in func: Fun) -> bool {
     row.tail != 0
 }
 
-fn compatible_effects(
-    inout types: Types,
-    in fns: Fns,
-    in caller: Fun,
-    in callee: Fun,
-    sig: Sig,
-    call: u32
-) -> bool {
-    let required = types.row(types.node(callee.effects).r2);
-    if required.tail != 0 {
-        return false;
-    }
-    let available = types.row(types.node(caller.effects).r2);
+pub fn call_bindings(in fns: Fns, sig: Sig, call: u32) -> Vars {
     let mut vars = vars_new();
     for i in 0..sig.gn {
         let generic = fns.generic(sig, i);
@@ -674,28 +695,65 @@ fn compatible_effects(
             vars.set(generic.name, ty);
         }
     }
-    for i in 0..w(required.n) {
-        let req = types.effect_at(add(w(required.a), i));
-        let mut found = false;
-        for j in 0..w(available.n) {
-            let effect = types.effect_at(add(w(available.a), j));
-            if effect.name != req.name || effect.label != req.label || effect.n != req.n {
-                continue;
-            }
-            let mut same = true;
-            for k in 0..w(req.n) {
-                let arg = u32_at(in types.items, add(w(req.a), k));
-                let solved = substitute(inout types, arg, in vars);
-                if solved != u32_at(in types.items, add(w(effect.a), k)) {
-                    same = false;
-                }
-            }
-            if same {
-                found = true;
-                break;
+    vars
+}
+
+pub fn matching_effect(
+    inout types: Types,
+    caller_row: u32,
+    required_row: u32,
+    index: u64,
+    in vars: Vars
+) -> u32 {
+    let required = types.row(required_row);
+    let req = types.effect_at(add(w(required.a), index));
+    let mut args = ChunkSeq::with_capacity[u32](w(req.n));
+    for i in 0..w(req.n) {
+        let declared = u32_at(in types.items, add(w(req.a), i));
+        args.push(substitute(inout types, declared, in vars));
+    }
+    let available = types.row(caller_row);
+    for offset in 0..w(available.n) {
+        let j = wrapping_sub(w(available.n), inc(offset));
+        let effect = types.effect_at(add(w(available.a), j));
+        if effect.name != req.name
+            || (req.label != 0 && effect.label != req.label)
+            || effect.n != req.n
+        {
+            continue;
+        }
+        let mut same = true;
+        for k in 0..w(req.n) {
+            if u32_at(in args, k) != u32_at(in types.items, add(w(effect.a), k)) {
+                same = false;
             }
         }
-        if !found {
+        if same {
+            return n32(j);
+        }
+    }
+    NONE32
+}
+
+fn compatible_effects(
+    inout types: Types,
+    in fns: Fns,
+    in caller: Fun,
+    in callee: Fun,
+    sig: Sig,
+    call: u32
+) -> bool {
+    let vars = call_bindings(in fns, sig, call);
+    let child_row = types.node(callee.effects).r2;
+    let required_row = substitute_row(inout types, child_row, in vars);
+    let required = types.row(required_row);
+    let caller_row = types.node(caller.effects).r2;
+    if required.tail != 0 && required.tail != types.row(caller_row).tail {
+        return false;
+    }
+    let solved = vars_new();
+    for i in 0..w(required.n) {
+        if matching_effect(inout types, caller_row, required_row, i, in solved) == NONE32 {
             return false;
         }
     }
@@ -709,8 +767,7 @@ pub fn takes(
     in world: World,
     in fns: Fns,
     in fn_by_name: ChunkSeq[u32],
-    in func: Fun,
-    failure: u32
+    in func: Fun
 ) -> bool {
     for k in 0..func.value_tys.len() {
         if effectful_arrow(in types, u32_at(in func.value_tys, k)) {
@@ -725,6 +782,14 @@ pub fn takes(
         let block = func.block(in program, block_index);
         for inst_index in 0..block.ic {
             let inst = program.inst(add(block.i0, inst_index));
+            let failure = instruction_failure(
+                in program,
+                in names,
+                in types,
+                in world,
+                in func,
+                inst
+            );
             if inst.op == Op::Try {
                 let input = func.value_ty(program.op(inst.a));
                 let result = types.node(input);
@@ -779,9 +844,14 @@ pub fn takes(
                 let args = inc(inst.a);
                 let callee = fns.find(n32(program.op(inst.a)));
                 if callee == NONE32 {
-                    if call_has_capability(in program, args)
-                        || row_operation(in names, in types, in func, n32(program.op(inst.a)))
-                            == NONE32
+                    if row_operation(
+                        in names,
+                        in types,
+                        in func,
+                        n32(program.op(inst.a)),
+                        call_capability(in program, args)
+                    )
+                        == NONE32
                     {
                         return false;
                     }
@@ -794,7 +864,7 @@ pub fn takes(
                 }
                 let sig = fns.sig(w(callee));
                 if sig.effectful {
-                    if !monadic || call_has_capability(in program, args) {
+                    if !monadic || call_capability(in program, args) != 0 {
                         return false;
                     }
                     let index = u32_at(in fn_by_name, w(sig.name));

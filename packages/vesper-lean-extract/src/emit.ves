@@ -31,8 +31,8 @@ use self::fn_input::{Fns, Sig, SigParam};
 use self::cfg::{
     ARG_WORDS, EFFECT_SEPARATOR, Fun, NONE32, NONE64, arg_at, arm_bindings, block_has, block_params,
     fun, liveness, checked_arithmetic_overflow, checked_narrowing, checked_zero_divisor, row_aborts,
-    row_failure, row_operation, conversion_opcode, is_replace, machine_integer, pattern_end,
-    reachable_blocks, set_next, takes
+    call_bindings, call_capability, matching_effect, instruction_failure, row_operation,
+    conversion_opcode, is_replace, machine_integer, pattern_end, reachable_blocks, set_next, takes
 };
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
 
@@ -70,8 +70,9 @@ pub struct S {
     live: ChunkSeq[u64],
     arms: ChunkSeq[u64],
     sig: Sig,
-    failure: u32,
     effect_count: u64,
+    monadic: bool,
+    explicit_caps: bool,
     sync: bool,
     frame_slot: u64,
 }
@@ -204,14 +205,14 @@ fn generic_args(inout builder: B, in env: X, sig: Sig) {
 }
 
 fn effect_binder_count(in emitter: S) -> u64 {
-    if emitter.effect_count == 0 {
+    if !emitter.monadic {
         return 0;
     }
     add(add(MONAD_BINDERS, emitter.effect_count), if emitter.sync { 1 } else { 0 })
 }
 
 fn effect_params(inout builder: B, in types: Types, in env: X, in emitter: S) {
-    if emitter.effect_count == 0 {
+    if !emitter.monadic {
         return;
     }
     builder.implicit_type_m();
@@ -276,7 +277,7 @@ fn inout_count(in func: Fun) -> u64 {
 
 // `result_type` without its checks.
 fn result_type(inout builder: B, in types: Types, in env: X, in emitter: S) {
-    if emitter.effect_count != 0 {
+    if emitter.monadic {
         let mark = builder.app(1);
         builder.named(in "m");
         builder.args(mark);
@@ -336,13 +337,27 @@ fn set_next_in(in emitter: S, block_index: u64, from: u64) -> u64 {
     }
 }
 
-// `call_block(k, replacements)`: the replacements are the jump's
-// arguments at `args` (NONE64 for none) for the target's parameters.
+fn pass_capability(inout builder: B, target: u64, source: u64) {
+    let target_name = builder.numbered(in "$cap", target);
+    let source_name = builder.numbered(in "$cap", source);
+    builder.w(1);
+    builder.ident(target_name);
+    builder.sref(source_name);
+}
+
+// The replacements for the target parameters are the jump arguments at `args` (NONE64 for none).
 fn call_block(inout builder: B, in env: X, in emitter: S, block_index: u64, args: u64) {
-    let effect_args = if emitter.effect_count == 0 {
+    let effect_args = if !emitter.monadic {
         0
     } else {
-        if emitter.sync { 2 } else { 1 }
+        add(
+            if emitter.sync { 2 } else { 1 },
+            if emitter.explicit_caps {
+                emitter.effect_count
+            } else {
+                0
+            }
+        )
     };
     let arity = add(
         add(generic_count(in env, emitter.sig), live_count(in emitter, block_index)),
@@ -355,9 +370,14 @@ fn call_block(inout builder: B, in env: X, in emitter: S, block_index: u64, args
     builder.quiet = wrapping_sub(builder.quiet, 1);
     builder.args(mark);
     generic_args(inout builder, in env, emitter.sig);
-    if emitter.effect_count != 0 {
+    if emitter.monadic {
         builder.named_arg(in "m");
         builder.named(in "m");
+    }
+    if emitter.explicit_caps {
+        for i in 0..emitter.effect_count {
+            pass_capability(inout builder, i, i);
+        }
     }
     let target_block = emitter.func.block(in env.program, block_index);
     let params_at = block_params(in env.program, target_block);
@@ -396,7 +416,7 @@ fn call_block(inout builder: B, in env: X, in emitter: S, block_index: u64, args
 }
 
 fn jump_block(inout builder: B, in env: X, in emitter: S, block_index: u64, args: u64) {
-    if emitter.effect_count == 0 {
+    if !emitter.monadic {
         pure_app(inout builder);
     }
     call_block(inout builder, in env, in emitter, block_index, args);
@@ -1539,6 +1559,14 @@ fn instruction(
         let_dest_end(inout builder, in types, in env, inst);
         return 1;
     }
+    let failure = instruction_failure(
+        in env.program,
+        in builder.names,
+        in types,
+        in env.world,
+        in emitter.func,
+        inst
+    );
     if checked_narrowing(
         in env.program,
         in builder.names,
@@ -1546,7 +1574,7 @@ fn instruction(
         in env.world,
         in emitter.func,
         inst,
-        emitter.failure
+        failure
     ) {
         sync_frame(inout builder, in emitter);
         integer_conversion_instruction(
@@ -1579,7 +1607,7 @@ fn instruction(
         in types,
         in env.world,
         inst,
-        emitter.failure
+        failure
     );
     let overflow = checked_arithmetic_overflow(
         in env.program,
@@ -1587,7 +1615,7 @@ fn instruction(
         in types,
         in env.world,
         inst,
-        emitter.failure
+        failure
     );
     if divisor != NONE64 || overflow {
         sync_frame(inout builder, in emitter);
@@ -1893,7 +1921,11 @@ fn call(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: In
     let arg_count = env.program.op(args);
     let sig_index = env.fns.find(callee);
     if sig_index == NONE32 {
-        let effect = row_operation(in builder.names, in types, in emitter.func, callee);
+        let row = types.row(types.node(emitter.func.effects).r2);
+        let capability = call_capability(in env.program, args);
+        let index = row_operation(in builder.names, in types, in emitter.func, callee, capability);
+        let effect = types.effect_at(add(w(row.a), w(index))).name;
+        let explicit_self = capability != 0;
         let mut suffix = ChunkSeq::new[u8]();
         let separator = EFFECT_SEPARATOR.as_bytes();
         let op_start = add(builder.names.size(effect), separator.len());
@@ -1907,11 +1939,16 @@ fn call(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: In
         }
         builder.w(S_BIND);
         state_pattern(inout builder, w(inst.dest), 0);
-        let mark = builder.app(arg_count);
+        let mark = builder.app(add(arg_count, if explicit_self { 1 } else { 0 }));
         let class_name = builder.joined(in EFFECT_CLASS_PREFIX, effect, in "");
         builder.w(T_REF);
         builder.name2(class_name, op);
         builder.args(mark);
+        if explicit_self {
+            builder.named_arg(in "self");
+            let dictionary = builder.numbered(in "$cap", w(index));
+            builder.sref(dictionary);
+        }
         for k in 0..arg_count {
             builder.arg();
             value(inout builder, env.program.op(inc(arg_at(args, k))));
@@ -1946,7 +1983,18 @@ fn call(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: In
     } else {
         let_states(inout builder, w(inst.dest), states);
     }
-    let mut named_count: u64 = if delegate { 1 } else { 0 };
+    let mut dictionaries = ChunkSeq::new[u32]();
+    if delegate && emitter.explicit_caps {
+        let entry = u32_at(in env.fn_by_name, w(callee));
+        let child = fun(in env.program, in env.fns, w(wrapping_sub(entry, 1)));
+        let child_row = types.node(child.effects).r2;
+        let vars = call_bindings(in env.fns, sig, call_row);
+        let caller_row = types.node(emitter.func.effects).r2;
+        for i in 0..w(types.row(child_row).n) {
+            dictionaries.push(matching_effect(inout types, caller_row, child_row, i, in vars));
+        }
+    }
+    let mut named_count: u64 = if delegate { inc(dictionaries.len()) } else { 0 };
     for i in 0..sig.gn {
         let generic = env.fns.generic(sig, i);
         if !generic.row && env.fns.call_var(call_row, generic.name) != NONE32 {
@@ -1970,6 +2018,9 @@ fn call(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: In
     if delegate {
         builder.named_arg(in "m");
         builder.named(in "m");
+        for i in 0..dictionaries.len() {
+            pass_capability(inout builder, i, w(u32_at(in dictionaries, i)));
+        }
     }
     for k in 0..arg_count {
         builder.arg();
@@ -2373,7 +2424,7 @@ fn block_definition(
     }
     sync_param(inout builder, in types, in env, in emitter, false);
     result_type(inout builder, in types, in env, in emitter);
-    if emitter.effect_count == 0 {
+    if !emitter.monadic {
         global_app(inout builder, in "Id", in "run");
     }
     builder.w(T_DO);
@@ -2399,7 +2450,7 @@ fn block_definition(
                 stmt_count,
                 instruction(inout builder, inout types, in env, in emitter, inst)
             );
-            if emitter.effect_count != 0
+            if emitter.monadic
                 && inst.op == Op::Call
                 && types.node(inst.ty).name == env.world.k.never
             {
@@ -2459,7 +2510,6 @@ pub fn extract(
     inout count: u64
 ) -> bool {
     let func = fun(in env.program, in env.fns, func_index);
-    let failure = row_failure(in builder.names, in types, in func);
     if !takes(
         in env.program,
         in builder.names,
@@ -2467,8 +2517,7 @@ pub fn extract(
         in env.world,
         in env.fns,
         in env.fn_by_name,
-        in func,
-        failure
+        in func
     ) {
         return false;
     }
@@ -2514,7 +2563,14 @@ pub fn extract(
     // the keep-writes callback before a potentially aborting action.
     let row = types.row(types.node(func.effects).r2);
     let sync = row_aborts(in types, in env.world, in func);
-    let frame_slot = if row.n == 0 {
+    let monadic = row.n != 0 || row.tail != 0;
+    let mut explicit_caps = false;
+    for i in 0..w(row.n) {
+        if types.effect_at(add(w(row.a), i)).label != 0 {
+            explicit_caps = true;
+        }
+    }
+    let frame_slot = if !monadic {
         NONE64
     } else {
         func.slot_bit(func.param(0).name)
@@ -2524,8 +2580,9 @@ pub fn extract(
         live: live,
         arms: arms,
         sig: sig,
-        failure: failure,
         effect_count: w(row.n),
+        monadic: monadic,
+        explicit_caps: explicit_caps,
         sync: sync,
         frame_slot: frame_slot
     };

@@ -746,14 +746,26 @@ fn effectful_generator_extraction_matches_rust() {
     std::thread::Builder::new()
         .stack_size(EXTRACTOR_STACK_BYTES)
         .spawn(|| {
-            for (source, frames) in [
+            for (source, frames, evidence) in [
+                (
+                    include_str!("fixtures/lean_extract/generator_labeled_row.ves"),
+                    &["readings", "checked"][..],
+                    "(«self» := «$cap1»)",
+                ),
+                (
+                    include_str!("fixtures/lean_extract/generator_open_row.ves"),
+                    &["readings", "single"][..],
+                    "let _ ← («$sync» «$generator_self»)",
+                ),
                 (
                     include_str!("fixtures/lean_extract/failing_generator.ves"),
                     &["values", "delegated"][..],
+                    "let _ ← («$sync» «$generator_self»)",
                 ),
                 (
                     include_str!("fixtures/lean_extract/generator_effect_row.ves"),
                     &["samples", "readings"][..],
+                    "let _ ← («$sync» «$generator_self»)",
                 ),
             ] {
                 let parsed = vesper::parser::parse(source);
@@ -766,7 +778,7 @@ fn effectful_generator_extraction_matches_rust() {
                         "partial def «$block__generator_frame_{frame}::next"
                     )));
                 }
-                assert!(rust.contains("let _ ← («$sync» «$generator_self»)"));
+                assert!(rust.contains(evidence), "missing {evidence} in {rust}");
                 let port =
                     vesper_cfg_text(&checked.world, true).expect("encode effectful generator CFG");
                 assert_eq!(first_difference(&rust, &port), None);

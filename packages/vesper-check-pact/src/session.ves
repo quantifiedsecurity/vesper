@@ -37,7 +37,7 @@ use self::session_input::{
 use self::session_tables::{
     DiagSink, NONE64, ORIGIN_TUPLE, Tables, build_tables, diag_sink_new, emit_line, empty_tables,
     find_assoc_idx, put_def_path, rename_ids, render_query_text, resolve_effect_id,
-    resolve_model_id, resolve_trait_id, resolve_type_id
+    resolve_effect_slot, resolve_model_id, resolve_trait_id, resolve_type_id
 };
 use self::tyops::{
     Sy, contains_projection, conform_type, is_projection, proj_assoc, proj_self, proj_trait,
@@ -609,21 +609,6 @@ fn lower_row(
     let mut label_idx: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](label_count);
     for i in 0..label_count {
         let row_effect = ctx.types.effect_at(add(w(row.a), i));
-        if row_effect.label != 0 {
-            let label_sym = wrapping_sub(row_effect.label, 1);
-            if ctx.names.size(label_sym) > 0 && ctx.names.byte(label_sym, 0) == 36 {
-                scope.status = FAIL_INVALID;
-                put_str(inout scope.err, "checker-internal capability label ");
-                put_quoted_sym(inout scope.err, in ctx.names, label_sym);
-                put_str(inout scope.err, " is not a stable source name");
-                return;
-            }
-            scope.status = FAIL_INVALID;
-            put_str(inout scope.err, "unknown Capability parameter `");
-            put_sym(inout scope.err, in ctx.names, label_sym);
-            scope.err.push(96);
-            return;
-        }
         let eff_id = resolve_effect_id(in tables, tables.local_pkg, row_effect.name);
         if eff_id == NONE64 {
             scope.status = FAIL_INVALID;
@@ -633,7 +618,36 @@ fn lower_row(
             put_sym(inout scope.err, in ctx.names, tables.pkg_str(tables.local_pkg));
             return;
         }
-        label_eff.push(eff_id);
+        let mut evidence_id = eff_id;
+        if row_effect.label != 0 {
+            let label_sym = wrapping_sub(row_effect.label, 1);
+            if ctx.names.size(label_sym) > 0 && ctx.names.byte(label_sym, 0) == 36 {
+                scope.status = FAIL_INVALID;
+                put_str(inout scope.err, "checker-internal capability label ");
+                put_quoted_sym(inout scope.err, in ctx.names, label_sym);
+                put_str(inout scope.err, " is not a stable source name");
+                return;
+            }
+            let parameter = scope_find(in scope, label_sym);
+            if parameter != NONE64 {
+                scope.status = FAIL_INVALID;
+                put_str(inout scope.err, "parameter `");
+                put_sym(inout scope.err, in ctx.names, label_sym);
+                put_str(inout scope.err, "` has kind ");
+                put_str(inout scope.err, in kind_name(widen_u64(u8_at(in scope.kinds, parameter))));
+                put_str(inout scope.err, ", used as Capability");
+                return;
+            }
+            evidence_id = resolve_effect_slot(in tables, label_sym, eff_id);
+            if evidence_id == NONE64 {
+                scope.status = FAIL_INVALID;
+                put_str(inout scope.err, "unknown Capability parameter `");
+                put_sym(inout scope.err, in ctx.names, label_sym);
+                scope.err.push(96);
+                return;
+            }
+        }
+        label_eff.push(evidence_id);
         label_idx.push(i);
     }
 
@@ -705,8 +719,13 @@ fn lower_row(
     r#out.push(g_row());
     r#out.push(label_count);
     for i in 0..label_count {
-        let eff_id = u64_at(in label_eff, i);
+        let evidence_id = u64_at(in label_eff, i);
         let row_effect = ctx.types.effect_at(add(w(row.a), u64_at(in label_idx, i)));
+        let eff_id = if evidence_id < tables.source_effect_count {
+            evidence_id
+        } else {
+            u64_at(in tables.slot_effects, wrapping_sub(evidence_id, tables.source_effect_count))
+        };
         let eff_arity = w(u32_at(in tables.ef_param_count, eff_id));
         if w(row_effect.n) != eff_arity {
             scope.status = FAIL_INVALID;
@@ -728,7 +747,7 @@ fn lower_row(
         let eff_param_start = w(u32_at(in tables.ef_param_start, eff_id));
         let mut arg_modes: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](eff_arity);
         r#out.push(l_eff());
-        r#out.push(eff_id);
+        r#out.push(evidence_id);
         r#out.push(eff_arity);
         for j in 0..eff_arity {
             let param_kind = widen_u64(u8_at(in tables.ef_param_kinds, add(eff_param_start, j)));
@@ -1841,6 +1860,27 @@ fn outcome_str(status: u8, val: u64, in text: Str) -> SolveOutcome {
     SolveOutcome { status: status, val: val, msg: msg }
 }
 
+fn query_lowering_error(
+    in scope: Scope,
+    in sess: PactSession,
+    in ph_names: ChunkSeq[u32]
+) -> SolveOutcome {
+    let mut msg = ChunkSeq::new[u8]();
+    if scope.status == FAIL_UNSUP {
+        put_str(inout msg, "unsupported error\n  BRIDGE0002: ");
+    } else {
+        put_str(inout msg, "invalid-query error\n  BRIDGE0004: ");
+    }
+    render_query_text(
+        in scope.err.as_slice(),
+        in sess.tables,
+        in sess.ctx.names,
+        in ph_names,
+        inout msg
+    );
+    SolveOutcome { status: 1, val: 0, msg: msg }
+}
+
 pub fn solve_spec(inout sess: PactSession, in spec: QuerySpec) -> SolveOutcome {
     if !sess.ok {
         return outcome_str(1, 0, "pact session is not open");
@@ -1883,15 +1923,7 @@ pub fn solve_spec(inout sess: PactSession, in spec: QuerySpec) -> SolveOutcome {
         };
         lower_q_goal(inout sess, inout scope, assumption, in spec, inout env_words);
         if scope.status != FAIL_OK {
-            let mut rendered: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            render_query_text(
-                in scope.err.as_slice(),
-                in sess.tables,
-                in sess.ctx.names,
-                in ph_names,
-                inout rendered
-            );
-            return SolveOutcome { status: 1, val: 0, msg: rendered };
+            return query_lowering_error(in scope, in sess, in ph_names);
         }
     }
 
@@ -1931,15 +1963,7 @@ pub fn solve_spec(inout sess: PactSession, in spec: QuerySpec) -> SolveOutcome {
     let mut goal_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
     lower_q_goal(inout sess, inout scope, spec.goal, in spec, inout goal_words);
     if scope.status != FAIL_OK {
-        let mut rendered: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        render_query_text(
-            in scope.err.as_slice(),
-            in sess.tables,
-            in sess.ctx.names,
-            in ph_names,
-            inout rendered
-        );
-        return SolveOutcome { status: 1, val: 0, msg: rendered };
+        return query_lowering_error(in scope, in sess, in ph_names);
     }
 
     for i in 0..scope.infer_used.len() {

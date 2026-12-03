@@ -285,7 +285,7 @@ fn boxed_objects_drop_exactly_once() {
 #[test]
 fn bounded_generics_box_their_type_arguments() {
     let src = format!(
-        "{SHAPES}fn boxed[T: mod affine + Shape](sink x: T) -> Box[dyn Shape] {{ Box::new(x) }}
+        "{SHAPES}fn boxed[T: mod affine + Shape](sink x: T) -> Box[dyn Shape] {{ Box::new(sink x) }}
 enum Slot {{ Empty, Full(Box[dyn Shape]) }}
 fn area(sink s: Slot) -> i64 {{
     match s {{ Slot::Empty => 0, Slot::Full(b) => b.area() }}
@@ -386,7 +386,7 @@ fn main() -> i64 {{
     let f = Squares {{ base: 2 }};
     let b = f.make(1);
     let mut c = f.make(2);
-    Shape::grow(c, 1);
+    Shape::grow(inout c, 1);
     wrapping_add(Shape::area(b), wrapping_mul(c.area(), 100))
 }}
 "
@@ -542,7 +542,7 @@ impl Eat for P { fn eat(sink self) -> i64 eff [Fail[RuntimeError]] { wrapping_ad
 fn go(sink b: Box[dyn Eat]) -> i64 eff [Fail[RuntimeError]] { b.eat() }
 fn main() -> i64 {
     let b: Box[dyn Eat] = Box::new(P { x: 1 });
-    handle Fail[RuntimeError] in { go(b) } with { return x => x, raise(e, k) => -1, }
+    handle Fail[RuntimeError] in { go(sink b) } with { return x => x, raise(e, k) => -1, }
 }
 ";
     assert_eq!(execute(src), "-1");

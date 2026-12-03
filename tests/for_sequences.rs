@@ -527,6 +527,35 @@ fn main() -> u64 {
 }
 
 #[test]
+fn generator_poll_dispatch_preserves_labelled_slots_and_infers_open_rows() {
+    let source = r#"
+linear effect Read { fn read() -> i64; }
+gen fn readings[r: eff]() -> i64 eff [left: Read, right: Read | r] {
+    yield left.read();
+    yield right.read();
+}
+fn main() -> i64 {
+    let mut cursor = readings[eff []]();
+    handle left: Read in {
+        handle right: Read in {
+            let a = EffStream::next(inout cursor).unwrap_or(0);
+            let b = (inout cursor).next().unwrap_or(0);
+            wrapping_add(wrapping_mul(a, 2), b)
+        } with { return value => value, read(k) => k(30), }
+    } with { return value => value, read(k) => k(6), }
+}
+"#;
+    assert_eq!(differential("generator_labelled_open_row", source), 42);
+    let unhandled = source.replace("readings[eff []]", "readings[eff [Fail[bool]]]");
+    assert!(
+        checked(&unhandled)
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E0401")
+    );
+}
+
+#[test]
 fn generator_pacts_resolve_float_and_narrow_integer_items() {
     let source = r#"
 gen fn floats(start: f32) -> f32 {

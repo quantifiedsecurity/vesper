@@ -844,7 +844,7 @@ fn every_message_of_the_pass_fires() {
         "has type",
         "returns",
         "but the trait signature does not permit it",
-        "labelled capabilities in trait method signatures",
+        "performs cap: Fail but the trait signature does not permit it",
         "has an open effect row",
         "is not supported here; bounds go on",
         "constrains an unknown item",
@@ -1366,6 +1366,14 @@ impl Show for i64 { fn show(in self) -> i64 { 1 } }
 impl[T] Show for Boxed[T] where T: Show { fn show(in self) -> i64 { 2 } }
 model Fast: Rank for i64 { fn rank(in self) -> i64 { 10 } }
 model Slow: Rank for i64 { fn rank(in self) -> i64 { 20 } }
+linear effect Read { fn read() -> i64; }
+trait Readable[r: eff] { fn read_value(in self) -> i64 eff [r]; }
+impl Readable[eff [right: Read]] for i64 {
+    fn read_value(in self) -> i64 eff [right: Read] { right.read() }
+}
+impl Readable[eff [left: Read]] for i64 {
+    fn read_value(in self) -> i64 eff [left: Read] { left.read() }
+}
 fn helper() -> i64 { 0 }
 fn main() -> i64 { 0 }
 "#;
@@ -1378,45 +1386,21 @@ fn main() -> i64 { 0 }
             rust_res.checked.diagnostics
         );
         let rust_sess = rust_res.session.as_ref().unwrap();
-        let conf_paths: Vec<String> = rust_res
-            .bindings
-            .impls
-            .iter()
-            .map(|i| format!("impl {ident}::{}", i.key))
-            .chain(
-                rust_res
-                    .bindings
-                    .models
-                    .iter()
-                    .map(|m| format!("model {ident}::{}", m.name)),
-            )
-            .collect();
-        // Match `Frontend::confs` order as Rust iterates `impl` + `model` items in module order:
+        let mut impls = rust_res.bindings.impls.iter();
+        // The query wire indexes both kinds of conformance in declaration order.
         let conf_paths_decl_order: Vec<String> = m
             .items
             .iter()
             .filter_map(|it| match it {
                 Item::Conformance(c) => match &c.kind {
                     ConformanceKind::Canonical => {
-                        let key = match &c.self_ty {
-                            Type::Named(n, args) if args.is_empty() => {
-                                format!("{}.{n}", c.trait_ref.name)
-                            }
-                            Type::Named(n, args) => {
-                                let segs: Vec<String> =
-                                    args.iter().map(|a| format!("{a}")).collect();
-                                format!("{}.{n}-0-{}-2", c.trait_ref.name, segs.join("-1-"))
-                            }
-                            _ => unreachable!(),
-                        };
-                        Some(format!("impl {ident}::{key}"))
+                        Some(format!("impl {ident}::{}", impls.next().unwrap().key))
                     }
                     ConformanceKind::Model { name, .. } => Some(format!("model {ident}::{name}")),
                 },
                 _ => None,
             })
             .collect();
-        let _ = conf_paths;
 
         let g_param = |n: &str| Generic {
             name: n.into(),
@@ -1426,7 +1410,7 @@ fn main() -> i64 { 0 }
         let t_named = |n: &str| Type::Named(n.into(), vec![]);
         let t_app = |n: &str, a: Type| Type::Named(n.into(), vec![a]);
 
-        let queries = vec![
+        let mut queries = vec![
             // 1. Direct canonical impl: `i64: Show`
             (
                 vec![],
@@ -1493,6 +1477,24 @@ fn main() -> i64 { 0 }
             ),
         ];
 
+        for label in [Some("left"), Some("right"), None, Some("undeclared")] {
+            let row = Type::Row(vesper::ast::Effects {
+                instances: vec![Effect {
+                    label: label.map(str::to_owned),
+                    name: "Read".into(),
+                    args: vec![],
+                }],
+                tail: None,
+            });
+            queries.push((
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                (t_named("i64"), "Readable".into(), vec![(true, row)], None),
+            ));
+        }
+
         let (_, sess_bytes) =
             build_session_input_for(&m, "@test/q", "0.1.0", 48, 100_000, 16).unwrap();
         let mut full_input = sess_bytes;
@@ -1557,7 +1559,11 @@ fn main() -> i64 { 0 }
                 vesper_pact_binding::GoalDto::Implements {
                     self_ty: vesper_pact_binding::TypeDto::from_source(&goal.0).unwrap(),
                     trait_ref: vesper_pact_binding::DefRefDto::local(goal.1.clone()),
-                    args: vec![],
+                    args: goal
+                        .2
+                        .iter()
+                        .map(|(_, ty)| vesper_pact_binding::ArgDto::from_source(ty).unwrap())
+                        .collect(),
                     brand: goal.3.as_ref().map(|m| {
                         vesper_pact_binding::BrandDto::Model(vesper_pact_binding::DefRefDto::local(
                             m.clone(),
@@ -1574,6 +1580,9 @@ fn main() -> i64 { 0 }
         assert!(decoded.ok);
         assert_eq!(decoded.revision.len(), 64);
         assert_eq!(decoded.answers, rust_answers);
+        let slots = &decoded.answers[decoded.answers.len() - 4..];
+        assert_ne!(slots[0].as_ref().unwrap().0, slots[1].as_ref().unwrap().0);
+        assert!(slots[2].is_err() && slots[3].is_err());
 
         // Revision stability across whitespace/reformat vs sensitivity to signature edit:
         let reformatted = parse(&format!("\n  /* comment */ \n{src}\n"));
@@ -1628,6 +1637,12 @@ fn resolve_call_and_normalize_agree_with_rust() {
                 copy struct Circle { r: i64 }
                 copy struct Rect { w: i64, h: i64 }
                 copy struct Wrap[T] { val: T }
+                linear effect Read { fn read() -> i64; }
+                trait Readable[r: eff] { type Value; fn reading(in self) -> i64 eff [r]; }
+                impl Readable[eff [left: Read]] for Circle {
+                    type Value = i64;
+                    fn reading(in self) -> i64 eff [left: Read] { left.read() }
+                }
                 impl Area for Circle {
                     fn area(in self) -> i64 { self.r }
                 }
@@ -1690,6 +1705,14 @@ fn resolve_call_and_normalize_agree_with_rust() {
             type GenBounds = Vec<Vec<(String, Vec<Type>)>>;
             type CallCase<'a> = (&'a str, bool, Type, Vec<Generic>, GenBounds, &'a str);
             let call_cases: Vec<CallCase<'_>> = vec![
+                (
+                    "Readable::reading",
+                    true,
+                    t_circle.clone(),
+                    vec![],
+                    no_bounds.clone(),
+                    "main",
+                ),
                 (
                     "area",
                     false,
@@ -1881,6 +1904,29 @@ fn resolve_call_and_normalize_agree_with_rust() {
 
             type NormCase<'a> = (Type, Vec<Generic>, GenBounds, &'a str);
             let norm_cases: Vec<NormCase<'_>> = vec![
+                (
+                    Type::Named(
+                        "$projection".into(),
+                        vec![
+                            t_circle.clone(),
+                            Type::Named(
+                                "Readable".into(),
+                                vec![Type::Row(vesper::ast::Effects {
+                                    instances: vec![Effect {
+                                        label: Some("left".into()),
+                                        name: "Read".into(),
+                                        args: vec![],
+                                    }],
+                                    tail: None,
+                                })],
+                            ),
+                            Type::named("Value"),
+                        ],
+                    ),
+                    vec![],
+                    no_bounds.clone(),
+                    "main",
+                ),
                 (proj_wrap_i64, vec![], no_bounds.clone(), "main"),
                 (proj_nested, vec![], no_bounds.clone(), "main"),
                 (proj_tuple, vec![], no_bounds.clone(), "main"),
@@ -1912,6 +1958,8 @@ fn resolve_call_and_normalize_agree_with_rust() {
             .unwrap();
             let rust_calls = probe.calls;
             let rust_norms = probe.norms;
+            assert!(matches!(&rust_calls[0], Some(Ok(_))), "{:?}", rust_calls[0]);
+            assert_eq!(rust_norms[0].as_ref().unwrap(), &t_i64);
 
             let mut full_resolve = sess_bytes.clone();
             full_resolve.extend((call_cases.len() as u64).to_le_bytes());

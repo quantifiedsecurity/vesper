@@ -338,6 +338,27 @@ pub(crate) fn lower(
             bounds: bounds.clone(),
         });
     }
+    // Append rigid slot identities without changing any ordinary effect ID.
+    // Their internal paths cannot collide with a source identifier.
+    let mut slots = BTreeMap::new();
+    for input in inputs {
+        let site = input.package.identity();
+        for (label, name) in &input.package.effect_slots {
+            if let Ok(effect) = resolve_effect(&tables, site, &DefRefDto::local(name)) {
+                slots.insert((site.clone(), label.clone(), name.clone()), effect);
+            }
+        }
+    }
+    for ((site, label, name), effect) in slots {
+        let id = EffectId(tables.effects.len() as u32);
+        let underlying = tables.effects[effect.index()].clone();
+        tables.effects.push(EffectEntry {
+            path: DefPath::new(site.clone(), DefKind::Effect, format!("({label}:{name})")),
+            package: tables.package_index[&site],
+            ..underlying
+        });
+        tables.effect_slots.insert((site, label, effect), id);
+    }
     // Conformance traits are resolved now so brand checks can use them.
     for (idx, (_, dto, pkg)) in impls.iter().enumerate() {
         tables.impls[idx].trait_id = resolve_trait(&tables, pkg, &dto.decl.trait_ref).ok();
@@ -959,6 +980,15 @@ impl<'t> Cx<'t> {
             match &l.capability {
                 None => labels.push(EffectLabel::Effect { effect, args }),
                 Some(c) => {
+                    if self.lookup(c).is_none()
+                        && let Some(&slot) =
+                            self.tables
+                                .effect_slots
+                                .get(&(self.site.clone(), c.clone(), effect))
+                    {
+                        labels.push(EffectLabel::Effect { effect: slot, args });
+                        continue;
+                    }
                     let var = self.param_var(c, ParamKind::Capability)?;
                     let declared = self
                         .params

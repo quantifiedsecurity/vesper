@@ -114,6 +114,17 @@ fn ordered_arg(in builder: B, in types: Types, ty: u32, i: u64) -> u32 {
     }
 }
 
+// Row parameters on nominal declarations are represented by the ambient monad
+// and its dictionaries. Result payloads and TiledSeq elements remain value types.
+fn erased_row_arg(in builder: B, in types: Types, ty: u32, arg: u32) -> bool {
+    if types.kind(arg) != TyKind::Row {
+        return false;
+    }
+    let node = types.node(ty);
+    !(node.n == 2 && spells(in builder, node.name, in "Result"))
+        && !spells(in builder, node.name, in "TiledSeq")
+}
+
 fn has_effects(in types: Types, row_ty: u32) -> bool {
     let row = types.row(row_ty);
     row.n > 0 || row.tail != 0
@@ -154,14 +165,11 @@ pub fn ty_error_m(
             return E_NAME;
         }
         for i in 0..ordered_count(in builder, in types, ty) {
-            let code = ty_error_m(
-                in builder,
-                in types,
-                ordered_arg(in builder, in types, ty, i),
-                erase_box,
-                monad,
-                inout name
-            );
+            let arg = ordered_arg(in builder, in types, ty, i);
+            if erased_row_arg(in builder, in types, ty, arg) {
+                continue;
+            }
+            let code = ty_error_m(in builder, in types, arg, erase_box, monad, inout name);
             if code != E_NONE {
                 return code;
             }
@@ -274,7 +282,14 @@ pub fn emit_ty_m(
             emit_ty_m(inout builder, in types, types.arg(ty, 0), erase_box, has_monad, monad);
             return;
         }
-        let count = ordered_count(in builder, in types, ty);
+        let width = ordered_count(in builder, in types, ty);
+        let mut count: u64 = 0;
+        for i in 0..width {
+            let arg = ordered_arg(in builder, in types, ty, i);
+            if !erased_row_arg(in builder, in types, ty, arg) {
+                count = wrapping_add(count, 1);
+            }
+        }
         let mut mark: u64 = 0;
         if count > 0 {
             mark = builder.app(count);
@@ -287,9 +302,12 @@ pub fn emit_ty_m(
         }
         if count > 0 {
             builder.args(mark);
-            for i in 0..count {
-                builder.arg();
+            for i in 0..width {
                 let arg_ty = ordered_arg(in builder, in types, ty, i);
+                if erased_row_arg(in builder, in types, ty, arg_ty) {
+                    continue;
+                }
+                builder.arg();
                 emit_ty_m(inout builder, in types, arg_ty, erase_box, has_monad, monad);
             }
         }

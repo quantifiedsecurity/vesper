@@ -279,34 +279,66 @@ fn reachable_blocks(f: &FunctionIr) -> Vec<bool> {
     reached
 }
 
-fn fail_error(effects: &Effects) -> Option<&Type> {
-    let effect = effects
-        .instances
-        .iter()
-        .find(|effect| effect.name == crate::lean::FAIL_EFFECT)?;
-    let [error] = effect.args.as_slice() else {
+fn failure_payload<'a>(world: &World, f: &'a FunctionIr, i: &Instruction) -> Option<&'a Type> {
+    if f.effects.instances.is_empty() {
+        return None;
+    }
+    let key = (i.span.start, i.span.end);
+    let expected = if let Op::Try(value) = i.op {
+        let Type::Named(name, args) = f.values.get(&value)? else {
+            return None;
+        };
+        let [_, error] = args.as_slice() else {
+            return None;
+        };
+        (name == RESULT_TYPE).then_some(error.clone())?
+    } else if world.partial_ops.contains(&key) {
+        Type::named(crate::lean::RUNTIME_ERROR_TYPE)
+    } else if world.overflow_ops.contains(&key) {
+        Type::named(crate::numeric::OVERFLOW_TYPE)
+    } else {
         return None;
     };
-    (effect.label.is_none() && effects.tail.is_none()).then_some(error)
+    f.effects
+        .instances
+        .iter()
+        .rev()
+        .find_map(|effect| match effect.args.as_slice() {
+            [error] if effect.name == crate::lean::FAIL_EFFECT && *error == expected => Some(error),
+            _ => None,
+        })
 }
 
-fn generator_effect_row(world: &World, f: &FunctionIr) -> bool {
-    let mut seen = BTreeSet::new();
-    is_generator_next(world, &f.name, &f.params)
-        && f.effects.tail.is_none()
-        && f.effects
-            .instances
-            .iter()
-            .all(|e| e.label.is_none() && seen.insert(&e.name))
+fn has_effects(row: &Effects) -> bool {
+    row.tail.is_some() || !row.instances.is_empty()
 }
 
-fn row_operation<'a>(f: &FunctionIr, callee: &'a str) -> Option<(&'a str, &'a str)> {
+fn row_operation<'a>(
+    f: &FunctionIr,
+    callee: &'a str,
+    label: Option<&str>,
+) -> Option<(&'a str, &'a str, usize)> {
     let (effect, op) = callee.rsplit_once("::")?;
     f.effects
         .instances
         .iter()
-        .any(|e| e.name == effect)
-        .then_some((effect, op))
+        .rposition(|e| e.name == effect && label.is_none_or(|l| e.label.as_deref() == Some(l)))
+        .map(|index| (effect, op, index))
+}
+
+fn evidence_index(parent: &Effects, required: &Effect) -> Option<usize> {
+    parent.instances.iter().rposition(|e| {
+        e.name == required.name
+            && e.args == required.args
+            && (required.label.is_none() || required.label == e.label)
+    })
+}
+
+fn evidence_arg(index: usize, source: usize) -> Result<syntax::Argument, String> {
+    Ok(syntax::Argument::Named {
+        name: nodes::ident(&format!("$cap{index}"))?,
+        value: nodes::source_ref(&format!("$cap{source}"))?,
+    })
 }
 
 pub(crate) fn is_generator_next(world: &World, name: &str, params: &[Param]) -> bool {
@@ -354,9 +386,8 @@ fn supported_effect_call(
     args: &[Argument],
     instruction: &Instruction,
 ) -> bool {
-    if callee.effects.tail.is_some()
-        || (callee.params.iter().any(|p| p.pass == Pass::Inout)
-            && !owned_generator_poll(f, callee, args, world))
+    if callee.params.iter().any(|p| p.pass == Pass::Inout)
+        && !owned_generator_poll(f, callee, args, world)
     {
         return false;
     }
@@ -367,10 +398,11 @@ fn supported_effect_call(
         || callee.effects.clone(),
         |vars| substitute_effects(&callee.effects, vars),
     );
-    effects
-        .instances
-        .iter()
-        .all(|effect| f.effects.instances.contains(effect))
+    (effects.tail.is_none() || effects.tail == f.effects.tail)
+        && effects
+            .instances
+            .iter()
+            .all(|effect| evidence_index(&f.effects, effect).is_some())
 }
 
 // A marked zero-divisor check can use the generator's Fail instance.
@@ -488,11 +520,10 @@ pub(crate) fn extract_function_nodes(
     world: &World,
     f: &FunctionIr,
 ) -> Option<Result<Vec<Declaration>, String>> {
-    let failure = fail_error(&f.effects);
     if f.values.values().any(nodes::effectful_arrow)
-        || ((!f.effects.instances.is_empty() || f.effects.tail.is_some())
-            && !generator_effect_row(world, f))
+        || (has_effects(&f.effects) && !is_generator_next(world, &f.name, &f.params))
         || f.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
+            let failure = failure_payload(world, f, i);
             if let Op::Try(operand) = &i.op {
                 return !matches!((failure, f.values.get(operand)),
                     (Some(error), Some(Type::Named(name, args)))
@@ -514,7 +545,7 @@ pub(crate) fn extract_function_nodes(
                 || source_failure
                 || match &i.op {
                     Op::Handle { .. } | Op::Index(..) => true,
-                    Op::Closure { .. } => !f.effects.instances.is_empty(),
+                    Op::Closure { .. } => has_effects(&f.effects),
                     Op::Seq { op, .. } => *op != SeqOp::Replace,
                     Op::Call {
                         callee,
@@ -523,14 +554,13 @@ pub(crate) fn extract_function_nodes(
                         ..
                     } => world.functions.get(callee).map_or_else(
                         || {
-                            capability.is_some()
-                                || args.iter().any(|arg| arg.pass == Pass::Inout)
-                                || row_operation(f, callee).is_none()
+                            args.iter().any(|arg| arg.pass == Pass::Inout)
+                                || row_operation(f, callee, capability.as_deref()).is_none()
                         },
                         |callee| {
-                            (!callee.effects.instances.is_empty() || callee.effects.tail.is_some())
+                            has_effects(&callee.effects)
                                 && !(capability.is_none()
-                                    && !f.effects.instances.is_empty()
+                                    && has_effects(&f.effects)
                                     && supported_effect_call(world, f, callee, args, i))
                         },
                     ),
@@ -540,7 +570,7 @@ pub(crate) fn extract_function_nodes(
     {
         return None;
     }
-    extract_closures(world, f, failure).transpose()
+    extract_closures(world, f).transpose()
 }
 
 struct Lifted {
@@ -548,11 +578,7 @@ struct Lifted {
     captures: Vec<String>,
     params: Vec<(Pass, Type)>,
 }
-fn extract_closures(
-    world: &World,
-    f: &FunctionIr,
-    failure: Option<&Type>,
-) -> Result<Option<Vec<Declaration>>, String> {
+fn extract_closures(world: &World, f: &FunctionIr) -> Result<Option<Vec<Declaration>>, String> {
     let mut definitions = vec![];
     let mut closures = BTreeMap::new();
     let reachable = reachable_blocks(f);
@@ -630,7 +656,7 @@ fn extract_closures(
         }
     }
     let mut live = liveness(world, f);
-    if !f.effects.instances.is_empty() {
+    if has_effects(&f.effects) {
         // Lean uses the incoming frame to inhabit a recursive block's result.
         // It also gives the failure operation the current frame to publish.
         let receiver = Local::Slot(f.params[0].name.clone());
@@ -646,7 +672,6 @@ fn extract_closures(
             closures,
             fip_active: crate::fip::active(world),
             rec_structs: nodes::recursive_structs(world),
-            failure,
         }
         .emit(&reachable)?,
     );
@@ -699,11 +724,13 @@ struct Emitter<'a> {
     closures: BTreeMap<ValueId, Lifted>,
     fip_active: bool,
     rec_structs: BTreeSet<String>,
-    failure: Option<&'a Type>,
 }
 impl Emitter<'_> {
     fn monadic(&self) -> bool {
-        !self.f.effects.instances.is_empty()
+        has_effects(&self.f.effects)
+    }
+    fn labelled_row(&self) -> bool {
+        self.f.effects.instances.iter().any(|e| e.label.is_some())
     }
     fn needs_sync(&self) -> bool {
         crate::lean::takes_sync(self.world, &self.world.functions[&self.f.name])
@@ -775,6 +802,11 @@ impl Emitter<'_> {
                 name: nodes::ident("m")?,
                 value: nodes::source_ref("m")?,
             });
+            if self.labelled_row() {
+                for index in 0..self.f.effects.instances.len() {
+                    args.push(evidence_arg(index, index)?);
+                }
+            }
         }
         Ok(args)
     }
@@ -1093,10 +1125,11 @@ impl Emitter<'_> {
     }
     fn instruction(&self, i: &Instruction, out: &mut Vec<DoStatement>) -> Result<(), String> {
         let mut narrowed = None;
-        if let Some(divisor) = checked_zero_divisor(self.world, i, self.failure) {
+        let failure = failure_payload(self.world, self.f, i);
+        if let Some(divisor) = checked_zero_divisor(self.world, i, failure) {
             self.sync_frame(out)?;
             out.push(crate::lean::zero_divisor_check(value(divisor)?));
-        } else if let Some(kind) = checked_arithmetic_overflow(self.world, i, self.failure) {
+        } else if let Some(kind) = checked_arithmetic_overflow(self.world, i, failure) {
             let in_range = match &i.op {
                 Op::Unary(_, operand) => {
                     nodes::in_range("neg", kind, value(*operand)?, Term::Tuple(vec![]))
@@ -1108,7 +1141,7 @@ impl Emitter<'_> {
             self.sync_frame(out)?;
             out.push(crate::lean::overflow_check(in_range));
         } else if let Some((source, target, operand)) =
-            checked_narrowing(self.world, self.f, i, self.failure)
+            checked_narrowing(self.world, self.f, i, failure)
         {
             let (fits, converted) = nodes::narrow_machine_integer(source, target, value(operand)?)?;
             self.sync_frame(out)?;
@@ -1361,32 +1394,45 @@ impl Emitter<'_> {
                 ));
                 Term::Tuple(vec![])
             }
-            Op::Call { callee, args, .. } => {
+            Op::Call {
+                callee,
+                args,
+                capability,
+                ..
+            } => {
                 if let Some(refusal) = crate::float_math::lean_refusal(callee)
                     && !self.world.functions.contains_key(callee)
                 {
                     return Err(refusal);
                 }
                 let Some(function) = self.world.functions.get(callee) else {
-                    let (effect, op) =
-                        row_operation(self.f, callee).ok_or("unknown effect operation")?;
+                    let (effect, op, index) = row_operation(self.f, callee, capability.as_deref())
+                        .ok_or("unknown effect operation")?;
                     if self.needs_sync() && self.world.effects.get(effect).is_none_or(|e| !e.linear)
                     {
                         self.sync_frame(out)?;
                     }
-                    let args = args
-                        .iter()
-                        .map(|arg| value(arg.value))
-                        .collect::<Result<Vec<_>, _>>()?;
+                    let mut arguments = Vec::new();
+                    if capability.is_some() {
+                        arguments.push(syntax::Argument::Named {
+                            name: nodes::ident("self")?,
+                            value: nodes::source_ref(&format!("$cap{index}"))?,
+                        });
+                    }
+                    arguments.extend(
+                        args.iter()
+                            .map(|arg| value(arg.value).map(syntax::Argument::Positional))
+                            .collect::<Result<Vec<_>, _>>()?,
+                    );
                     out.push(DoStatement::Bind {
                         pattern: syntax::Pattern::Bind(nodes::ident(
                             &Local::Value(i.dest).raw_name(),
                         )?),
-                        action: Term::app(crate::lean::effect_operation(effect, op)?, args),
+                        action: apply(crate::lean::effect_operation(effect, op)?, arguments),
                     });
                     return Ok(());
                 };
-                let delegate = !function.effects.instances.is_empty();
+                let delegate = has_effects(&function.effects);
                 let vars = self.world.calls.get(&(i.span.start, i.span.end));
                 let mut arguments = function
                     .generics
@@ -1411,6 +1457,17 @@ impl Emitter<'_> {
                         name: nodes::ident("m")?,
                         value: nodes::source_ref("m")?,
                     });
+                    if self.labelled_row() {
+                        for (index, requirement) in function.effects.instances.iter().enumerate() {
+                            let mut req = requirement.clone();
+                            if let Some(vars) = vars {
+                                req.args = req.args.iter().map(|ty| substitute(ty, vars)).collect();
+                            }
+                            let source = evidence_index(&self.f.effects, &req)
+                                .ok_or("effect requirement has no matching generator capability")?;
+                            arguments.push(evidence_arg(index, source)?);
+                        }
+                    }
                 }
                 arguments.extend(
                     args.iter()

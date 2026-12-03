@@ -4,7 +4,7 @@
 
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::names::{Names};
-use @vesper/check-data::types::{TyMode};
+use @vesper/check-data::types::{TyKind, TyMode};
 
 const M_AFFINE: u8 = TyMode::Affine;
 const M_COPY: u8 = TyMode::Copy;
@@ -70,6 +70,10 @@ pub struct Tables {
     pub ef_param_names: ChunkSeq[u32],
     pub ef_param_kinds: ChunkSeq[u8],
     pub ef_param_bounds: ChunkSeq[u8],
+    // Rigid labelled capabilities occupy the suffix of the effect table.
+    pub source_effect_count: u64,
+    pub slot_labels: ChunkSeq[u32],
+    pub slot_effects: ChunkSeq[u64],
 
     // Sorted `traits` table.
     pub tr_decl_idx: ChunkSeq[u32],
@@ -137,6 +141,9 @@ pub fn empty_tables() -> Tables {
         ef_param_names: ChunkSeq::new[u32](),
         ef_param_kinds: ChunkSeq::new[u8](),
         ef_param_bounds: ChunkSeq::new[u8](),
+        source_effect_count: 0,
+        slot_labels: ChunkSeq::new[u32](),
+        slot_effects: ChunkSeq::new[u64](),
         tr_decl_idx: ChunkSeq::new[u32](),
         tr_name: ChunkSeq::new[u32](),
         tr_span_start: ChunkSeq::new[u64](),
@@ -591,6 +598,9 @@ pub fn build_tables(
         }
     }
 
+    tables.source_effect_count = tables.ef_name.len();
+    collect_effect_slots(inout ctx, in decls, inout tables);
+
     // 3. Collect and sort pending `types`.
     let mut cand_origin: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut cand_tag: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -864,13 +874,101 @@ pub fn resolve_type_id(in tables: Tables, in names: Names, site_pkg: u64, name: 
     find_type_in_pkg(in tables, tables.builtin_pkg, name)
 }
 
+// Source conformance heads introduce rigid slots in the declaring package.
+// Insert each distinct pair in name order so allocation is independent of source order.
+fn insert_effect_slot(inout tables: Tables, in names: Names, label: u32, effect: u64) {
+    let effect_name = u32_at(in tables.ef_name, effect);
+    let mut position = tables.slot_labels.len();
+    for i in 0..tables.slot_labels.len() {
+        let other_label = u32_at(in tables.slot_labels, i);
+        let other_effect = u64_at(in tables.slot_effects, i);
+        if label == other_label && effect == other_effect {
+            return;
+        }
+        let order = cmp_sym_ascii(in names, label, other_label);
+        if order == 0
+            || (order == 1
+                && cmp_sym_ascii(in names, effect_name, u32_at(in tables.ef_name, other_effect))
+                    == 0)
+        {
+            position = i;
+            break;
+        }
+    }
+    let mut i = tables.slot_labels.len();
+    tables.slot_labels.push(label);
+    tables.slot_effects.push(effect);
+    while i > position {
+        let previous = wrapping_sub(i, 1);
+        let other_label = u32_at(in tables.slot_labels, previous);
+        let other_effect = u64_at(in tables.slot_effects, previous);
+        let _ = tables.slot_labels.try_set(i, other_label);
+        let _ = tables.slot_effects.try_set(i, other_effect);
+        i = previous;
+    }
+    let _ = tables.slot_labels.try_set(position, label);
+    let _ = tables.slot_effects.try_set(position, effect);
+}
+
+fn collect_effect_slots(inout ctx: Ctx, in decls: Decls, inout tables: Tables) {
+    for i in 0..decls.confs.len() {
+        let tref = decls.tref(w(decls.conf(i).tref));
+        for j in 0..w(tref.arg_count) {
+            let node = ctx.types.node(decls.word(add(w(tref.arg_start), j)));
+            if node.kind == TyKind::Row {
+                let row = ctx.types.row(node.r2);
+                for k in 0..w(row.n) {
+                    let member = ctx.types.effect_at(add(w(row.a), k));
+                    if member.label != 0 {
+                        let label = wrapping_sub(member.label, 1);
+                        let effect = resolve_effect_id(in tables, tables.local_pkg, member.name);
+                        if effect != NONE64 && valid_ident(in ctx.names, label) {
+                            insert_effect_slot(inout tables, in ctx.names, label, effect);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..tables.slot_labels.len() {
+        let base = u64_at(in tables.slot_effects, i);
+        let mut text = ChunkSeq::new[u8]();
+        put_str(inout text, "(");
+        ctx.names.write(u32_at(in tables.slot_labels, i), inout text);
+        put_str(inout text, ":");
+        ctx.names.write(u32_at(in tables.ef_name, base), inout text);
+        put_str(inout text, ")");
+        tables.ef_name.push(ctx.names.intern(in text.as_slice()));
+        tables.ef_pkg.push(tables.local_pkg);
+        let start = u64_at(in tables.ef_span_start, base);
+        let end = u64_at(in tables.ef_span_end, base);
+        let param_start = u32_at(in tables.ef_param_start, base);
+        let param_count = u32_at(in tables.ef_param_count, base);
+        tables.ef_span_start.push(start);
+        tables.ef_span_end.push(end);
+        tables.ef_param_start.push(param_start);
+        tables.ef_param_count.push(param_count);
+    }
+}
+
+pub fn resolve_effect_slot(in tables: Tables, label: u32, effect: u64) -> u64 {
+    for i in 0..tables.slot_labels.len() {
+        if label == u32_at(in tables.slot_labels, i)
+            && effect == u64_at(in tables.slot_effects, i)
+        {
+            return add(tables.source_effect_count, i);
+        }
+    }
+    NONE64
+}
+
 pub fn resolve_effect_id(in tables: Tables, site_pkg: u64, name: u32) -> u64 {
-    for i in 0..tables.ef_name.len() {
+    for i in 0..tables.source_effect_count {
         if u64_at(in tables.ef_pkg, i) == site_pkg && u32_at(in tables.ef_name, i) == name {
             return i;
         }
     }
-    for i in 0..tables.ef_name.len() {
+    for i in 0..tables.source_effect_count {
         if u64_at(in tables.ef_pkg, i) == tables.builtin_pkg
             && u32_at(in tables.ef_name, i) == name
         {
@@ -1102,7 +1200,12 @@ fn write_id_name(
     false
 }
 
-pub fn rename_ids(in raw: Slice[u8], in tables: Tables, in names: Names, inout r#out: ChunkSeq[u8]) {
+pub fn rename_ids(
+    in raw: Slice[u8],
+    in tables: Tables,
+    in names: Names,
+    inout r#out: ChunkSeq[u8]
+) {
     let mut i: u64 = 0;
     loop {
         if i >= raw.len() {

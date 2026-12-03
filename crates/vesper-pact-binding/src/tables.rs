@@ -85,6 +85,9 @@ pub struct IdTables {
     pub(crate) package_index: BTreeMap<PackageIdentity, PackageId>,
     pub(crate) type_index: BTreeMap<DefPath, TypeCtorId>,
     pub(crate) effect_index: BTreeMap<DefPath, EffectId>,
+    /// Rigid named slots in source conformance heads. Unlike environment
+    /// capability variables, these have the same identity in each query.
+    pub(crate) effect_slots: BTreeMap<(PackageIdentity, String, EffectId), EffectId>,
     pub(crate) trait_index: BTreeMap<DefPath, TraitId>,
     pub(crate) impl_index: BTreeMap<DefPath, ImplId>,
     pub(crate) model_index: BTreeMap<DefPath, ModelId>,

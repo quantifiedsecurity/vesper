@@ -15,6 +15,7 @@ const K_NAMED: u8 = TyKind::Named;
 const K_ROW: u8 = TyKind::Row;
 const K_TUPLE: u8 = TyKind::Tuple;
 use @vesper/check-data::util::{add, n32, u32_at, u64_at, u8_at, w};
+use @vesper/pact::term::{kd_row, kd_type};
 use self::decl::{Bind, Conf, Decls, Gen, Par, Sig, TRef, TraitRow, Where};
 use self::frontend::{Fe, fe_new};
 use self::session::{PactSession, SolveOutcome, session_open_reader, solve_spec};
@@ -28,6 +29,7 @@ use self::tyops::{
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
+const INFERRED_TRAIT_ARG_PREFIX: Str = "_arg";
 
 const ST_NONE: u8 = 0;
 const ST_OK: u8 = 1;
@@ -890,10 +892,40 @@ pub fn select_in_cx(
     let mut args = ChunkSeq::with_capacity[QArg](add(context.args.len(), targs.len()));
     args.extend(in context.args.as_slice());
     let arg_start = n32(args.len());
-    for i in 0..targs.len() {
-        let ty = targs.try_get(i).unwrap_or(0);
-        args.push(QArg { is_row: false, ty: ty });
+    let mut infer_names = ChunkSeq::new[u32]();
+    let mut infer_kinds = ChunkSeq::new[u8]();
+    let trait_index = find_trait_idx(in sess.decls, trait_name);
+    if trait_index != NONE64 {
+        let trait_row = trait_at(in sess.decls, trait_index);
+        for i in 0..w(trait_row.gen_count) {
+            let param = gen_at(in sess.decls.gens, add(w(trait_row.gen_start), i));
+            let mut ty = targs.try_get(i).unwrap_or(0);
+            if i < targs.len() {
+                if param.row {
+                    ty = row_arg(inout sess.ctx.types, ty);
+                }
+            } else {
+                let mut text = ChunkSeq::new[u8]();
+                put_str(inout text, INFERRED_TRAIT_ARG_PREFIX);
+                put_num(inout text, i);
+                let name = sess.ctx.names.intern(in text.as_slice());
+                infer_names.push(name);
+                infer_kinds.push(wrapping_u8(if param.row { kd_row() } else { kd_type() }));
+                if param.row {
+                    let effects = ChunkSeq::new[EffNode]();
+                    let effect_args = ChunkSeq::new[u32]();
+                    let row = sess.ctx
+                        .types
+                        .mk_row(in effects, in effect_args, wrapping_add(name, 1));
+                    ty = sess.ctx.types.row_type(row);
+                } else {
+                    ty = sess.ctx.types.named0(name);
+                }
+            }
+            args.push(QArg { is_row: param.row, ty: ty });
+        }
     }
+    let arg_count = wrapping_sub(n32(args.len()), arg_start);
     let mut env_params = ChunkSeq::with_capacity[Gen](context.env_params.len());
     env_params.extend(in context.env_params.as_slice());
     let mut assumptions = ChunkSeq::with_capacity[QGoal](context.assumptions.len());
@@ -911,14 +943,14 @@ pub fn select_in_cx(
         scope_at: scope_at,
         scope_len: scope_len,
         scope_models: scope_models,
-        infer_names: ChunkSeq::new[u32](),
-        infer_kinds: ChunkSeq::new[u8](),
+        infer_names: infer_names,
+        infer_kinds: infer_kinds,
         goal: QGoal {
             self_ty: self_ty,
             trait_name: trait_name,
             brand_opt: brand_opt,
             arg_start: arg_start,
-            arg_count: n32(targs.len())
+            arg_count: arg_count
         }
     };
     solve_spec(inout sess, in spec)

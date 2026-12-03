@@ -4483,15 +4483,6 @@ impl Checker<'_> {
                     binding.integer = None;
                     binding.nonzero = false;
                 }
-                if bound_capabilities(&actual) != bound_capabilities(&target)
-                    || !compatible(&actual, &target)
-                {
-                    self.error(
-                        "E0403",
-                        "inout arguments must preserve the place's capability scope and value type",
-                        expr.span.clone(),
-                    );
-                }
             } else {
                 actual = instantiate_latent_effects(&actual, &target);
             }
@@ -4534,14 +4525,21 @@ impl Checker<'_> {
                 vars.insert(row.clone(), Type::Row(fixed.clone()));
             }
             constraints.push((expr, param, actual.clone()));
-            self.expect_type(
-                &rename_capabilities(
-                    &substitute(&bind_signature_capabilities(&param.ty, f), vars),
-                    &cap_labels,
-                ),
-                &actual,
-                expr.span.clone(),
+            let inferred = rename_capabilities(
+                &substitute(&bind_signature_capabilities(&param.ty, f), vars),
+                &cap_labels,
             );
+            if param.pass == Pass::Inout
+                && (bound_capabilities(&actual) != bound_capabilities(&inferred)
+                    || !compatible(&actual, &inferred))
+            {
+                self.error(
+                    "E0403",
+                    "inout arguments must preserve the place's capability scope and value type",
+                    expr.span.clone(),
+                );
+            }
+            self.expect_type(&inferred, &actual, expr.span.clone());
             if let (
                 Type::Function {
                     effects: expected, ..
@@ -6285,6 +6283,30 @@ pub fn compatible(a: &Type, b: &Type) -> bool {
 }
 fn infer(expected: &Type, actual: &Type, generics: &[Generic], vars: &mut BTreeMap<String, Type>) {
     match (expected, actual) {
+        (Type::Row(formal), Type::Row(actual)) => {
+            // Row arguments of nominal types (including generator frames)
+            // carry the remainder just as function effect rows do.
+            if let Some(tail) = &formal.tail
+                && generics.iter().any(|g| g.row && g.name == *tail)
+                && !vars.contains_key(tail)
+            {
+                let fixed = substitute_effects(formal, vars);
+                if fixed.instances.iter().all(|e| actual.instances.contains(e)) {
+                    vars.insert(
+                        tail.clone(),
+                        Type::Row(Effects {
+                            instances: actual
+                                .instances
+                                .iter()
+                                .filter(|e| !fixed.instances.contains(e))
+                                .cloned()
+                                .collect(),
+                            tail: actual.tail.clone(),
+                        }),
+                    );
+                }
+            }
+        }
         (Type::Named(n, a), _) if a.is_empty() && generics.iter().any(|g| &g.name == n) => {
             if !vars.contains_key(n) || vars[n] == Type::Infer {
                 vars.insert(n.clone(), actual.clone());

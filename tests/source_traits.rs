@@ -316,6 +316,17 @@ fn mode_and_effect_mismatches_are_rejected() {
     rejects(src, "E0603");
     let src = "struct C { n: i64 } effect Log { fn log(x: i64) -> Unit; } trait Next { fn next(inout self) -> i64; } impl Next for C { fn next(inout self) -> i64 eff [Log] { Log::log(1); self.n } } fn main() -> i64 { 0 }";
     rejects(src, "E0604");
+    let labelled = r#"
+linear effect Read { fn read() -> i64; }
+trait Slot { fn value(in self) -> i64 eff [left: Read]; }
+impl Slot for i64 { fn value(in self) -> i64 eff [right: Read] { right.read() } }
+fn main() -> i64 { 0 }
+"#;
+    assert!(
+        rejects(labelled, "E0604")
+            .iter()
+            .any(|d| d.message.contains("right: Read"))
+    );
     // Modal bounds are rechecked after substitution.
     let src = "struct C { n: i64 } trait Src { type Item: mod copy; fn get(in self) -> Self::Item; } impl Src for C { type Item = String; fn get(in self) -> String { \"x\" } } fn main() -> i64 { 0 }";
     rejects(src, "E0606");
