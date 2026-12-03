@@ -1,10 +1,10 @@
 // Lower the standalone generator subset to ordinary constructors and stream frames.
 use self::{
     Ast, ast_new, expr_at, ExprNode, StmtNode, ArgNode, ParamNode, GenericNode, FieldNode,
-    VariantNode, AdtNode, FnNode, ImplNode, TraitRefNode, ConfNode, TypeNode, EffectsNode, none,
-    list_len, list_at, pat_at, type_at, lit_at, LIT_INT, LIT_BOOL, TYPE_NAMED, TYPE_TUPLE, TYPE_ROW,
-    EX_LITERAL, EX_NAME, EX_BLOCK, EX_CALL, EX_TUPLE, EX_IF, EX_FIELD, EX_UNARY, EX_BINARY,
-    PAT_CONSTRUCTOR, EXPLICIT_PASS_BASE
+    VariantNode, AdtNode, FnNode, ImplNode, ItemNode, TraitRefNode, ConfNode, TypeNode, EffectsNode,
+    none, list_len, list_at, pat_at, type_at, lit_at, LIT_INT, LIT_BOOL, TYPE_NAMED, TYPE_TUPLE,
+    TYPE_ROW, EX_LITERAL, EX_NAME, EX_BLOCK, EX_CALL, EX_TUPLE, EX_IF, EX_FIELD, EX_UNARY,
+    EX_BINARY, PAT_CONSTRUCTOR, EXPLICIT_PASS_BASE
 };
 use self::lower::{
     L, ValueBinding, GeneratorChild, inc, n32, w, u32_at, kind, cur_start, bump, eat, intern_buf,
@@ -453,11 +453,22 @@ fn lower_generator(
         && !linear && !method
         && constructor.generics == 0
         && body_range.children == l.generator_children.len();
+    // A borrowed parameter that cannot be copied into a frame sends the
+    // generator down the push-style path (see `clone_expression`).
+    let mut borrowed_params = false;
+    let mut push_style = defer
+        && !linear && !method
+        && constructor.generics == 0
+        && body_range.children == l.generator_children.len();
     for i in 0..list_len(in l.ast, constructor.params) {
         let param = l.ast
             .params
             .get(idx_from_raw[ParamNode](list_at(in l.ast, constructor.params, i)));
         if let Option::Some(param) = param {
+            borrowed_params = borrowed_params
+                || (param.pass == TyPass::In
+                    && !generator_copy_capture(in l.ast, constructor.generics, param.ty));
+            push_style = push_style && param.pass != TyPass::Inout && param.projections == 0;
             supported = supported
                 && param.pass != TyPass::Inout
                 && param.projections == 0
@@ -470,6 +481,10 @@ fn lower_generator(
                 );
             deferrable = deferrable && supported;
         }
+    }
+    if push_style && borrowed_params {
+        defer_generator(inout l, id, constructor, body_range, PUSH_AST_MODE);
+        return false;
     }
     let mut i = body_range.first;
     let mut child_index = body_range.children;
@@ -2480,11 +2495,19 @@ pub fn lower_deferred_generators(sink ast: Ast, in oracle: GeneratorOracle) -> (
         };
         l.generator_pattern_types.push(ty);
     }
+    if !inline_push_shells(inout l, in shells) {
+        failure.extend(in GENERATOR_PUSH_MESSAGE.as_bytes());
+        let lowered = replace(inout l.ast, sink ast_new());
+        return (lowered, failure);
+    }
     for i in 0..shells.len() {
         let shell = match shells.try_get(i) {
             Option::Some(shell) => shell,
             Option::None => continue,
         };
+        if shell.mode == PUSH_AST_MODE {
+            continue;
+        }
         let mut constructor = fn_at(in l, shell.id);
         constructor.body = shell.body;
         l.ast.fns.set(idx_from_raw[FnNode](shell.id), constructor);
@@ -2754,4 +2777,522 @@ fn desugar_range_loops(
         };
         l.ast.exprs.set(idx_from_raw[ExprNode](n32(id)), replacement);
     }
+}
+
+// ---------------------------------------------------------------- push style
+// A generator with a borrowed (`in`) parameter cannot keep a frame: the frame
+// would outlive the borrow. It is inlined at its consumer instead. `for p in
+// g(a, b) { body }` becomes a block holding `g`'s body, in which every `yield
+// e` is `{ let p = e; body }`. The body's own names are renamed fresh and the
+// parameters become the argument names, so nothing captures. Break, continue
+// and return are refused in the consumer's body, and return in the generator's.
+
+const GENERATOR_PUSH_LOCAL_PREFIX: Str = "$generator_push_";
+// The mode a push-style shell records in place of a written mode.
+pub const PUSH_AST_MODE: u8 = 4;
+const CLONE_UNMAPPED: u64 = 18446744073709551615;
+const PUSH_INLINE_DEPTH: u64 = 8;
+
+struct CloneEnv {
+    // Name substitutions, innermost last: `from[i]` reads as `to[i]`.
+    from: ChunkSeq[u32],
+    to: ChunkSeq[u32],
+    // The argument expression a parameter reads as, or `none()` for a rename.
+    exprs: ChunkSeq[u32],
+    shells: ChunkSeq[GeneratorShell],
+    depth: u64,
+    yield_symbol: u32,
+    delegate: u32,
+    borrowed: u32,
+    // The consumer's pattern and body, when this env clones the generator's.
+    pattern: u32,
+    body: u32,
+    callee: bool,
+    counter: u64,
+    refused: bool
+}
+
+fn clone_env(callee: bool) -> CloneEnv {
+    CloneEnv {
+        from: ChunkSeq::new[u32](),
+        to: ChunkSeq::new[u32](),
+        exprs: ChunkSeq::new[u32](),
+        shells: ChunkSeq::new[GeneratorShell](),
+        depth: 0,
+        yield_symbol: none(),
+        delegate: none(),
+        borrowed: none(),
+        pattern: none(),
+        body: none(),
+        callee: callee,
+        counter: 0,
+        refused: false
+    }
+}
+
+// The innermost substitution for `name`, or `CLONE_UNMAPPED`.
+fn clone_lookup(in env: CloneEnv, name: u32) -> u64 {
+    let mut i = env.from.len();
+    while i != 0 {
+        i = wrapping_sub(i, 1);
+        if u32_at(in env.from, i) == name {
+            return i;
+        }
+    }
+    CLONE_UNMAPPED
+}
+
+fn clone_scope_end(inout env: CloneEnv, length: u64) {
+    env.from.truncate(length);
+    env.to.truncate(length);
+    env.exprs.truncate(length);
+}
+
+fn clone_bind(inout env: CloneEnv, name: u32, to: u32, expr: u32) {
+    env.from.push(name);
+    env.to.push(to);
+    env.exprs.push(expr);
+}
+
+fn clone_pattern(inout l: L, p: u32, inout env: CloneEnv) -> u32 {
+    let n = pat_at(in l.ast, p);
+    if n.kind == PAT_BIND && env.callee {
+        env.counter = inc(env.counter);
+        let fresh = named_marker(inout l, GENERATOR_PUSH_LOCAL_PREFIX, env.counter);
+        clone_bind(inout env, n.a, fresh, none());
+        return mkp(inout l, n.kind, w(n.start), w(n.end), fresh, n.b, n.c);
+    }
+    if n.kind == PAT_WILD || n.kind == PAT_BIND || n.kind == PAT_LITERAL {
+        return mkp(inout l, n.kind, w(n.start), w(n.end), n.a, n.b, n.c);
+    }
+    if n.kind == PAT_TUPLE {
+        let first = mark(in l);
+        for i in 0..list_len(in l.ast, n.a) {
+            let child = clone_pattern(inout l, list_at(in l.ast, n.a, i), inout env);
+            push(inout l, child);
+        }
+        let children = list_from(inout l, first);
+        return mkp(inout l, n.kind, w(n.start), w(n.end), children, n.b, n.c);
+    }
+    if n.kind == PAT_CONSTRUCTOR {
+        let first = mark(in l);
+        for i in 0..(list_len(in l.ast, n.b) / NAMED_PATTERN_FIELD_WORDS) {
+            let at = wrapping_mul(i, NAMED_PATTERN_FIELD_WORDS);
+            let field = list_at(in l.ast, n.b, at);
+            let child = clone_pattern(
+                inout l,
+                list_at(in l.ast, n.b, wrapping_add(at, 1)),
+                inout env
+            );
+            push(inout l, field);
+            push(inout l, child);
+        }
+        let fields = list_from(inout l, first);
+        return mkp(inout l, n.kind, w(n.start), w(n.end), n.a, fields, n.c);
+    }
+    env.refused = true;
+    p
+}
+
+fn clone_statement(inout l: L, s: u32, inout env: CloneEnv) -> u32 {
+    let n = generator_statement(in l, s);
+    if n.kind == STMT_LET {
+        // The value is read before the pattern's names are in scope.
+        let value = clone_expression(inout l, n.value, inout env);
+        let pat = clone_pattern(inout l, n.pat, inout env);
+        return let_stmt(inout l, pat, n.ty, value, n.mutable);
+    }
+    let value = clone_expression(inout l, n.value, inout env);
+    expr_stmt(inout l, value)
+}
+
+fn clone_expression(inout l: L, e: u32, inout env: CloneEnv) -> u32 {
+    if e == none() {
+        return none();
+    }
+    let n = ex(in l, e);
+    let start = w(n.start);
+    let end = w(n.end);
+    if n.kind == EX_LITERAL {
+        return mk(inout l, n.kind, start, end, n.a, n.b, n.c);
+    }
+    if n.kind == EX_NAME {
+        if env.callee {
+            let at = clone_lookup(in env, n.a);
+            if at != CLONE_UNMAPPED {
+                let target = u32_at(in env.exprs, at);
+                if target != none() {
+                    // An argument place, read where the parameter was.
+                    let mut plain = clone_env(false);
+                    let copy = clone_expression(inout l, target, inout plain);
+                    if plain.refused {
+                        env.refused = true;
+                    }
+                    return copy;
+                }
+                return mk(inout l, n.kind, start, end, u32_at(in env.to, at), n.b, n.c);
+            }
+        }
+        return mk(inout l, n.kind, start, end, n.a, n.b, n.c);
+    }
+    if n.kind == EX_CONTINUE || n.kind == EX_BREAK || n.kind == EX_RETURN {
+        // The consumer's body has no loop of its own to jump out of here, and
+        // a generator's return would leave the consumer's function.
+        if !env.callee || n.kind == EX_RETURN {
+            env.refused = true;
+            return e;
+        }
+        if n.kind == EX_CONTINUE {
+            return mk(inout l, n.kind, start, end, n.a, n.b, n.c);
+        }
+        let inner = clone_expression(inout l, n.a, inout env);
+        return mk(inout l, n.kind, start, end, inner, n.b, n.c);
+    }
+    if n.kind == EX_TUPLE {
+        let first = mark(in l);
+        for i in 0..list_len(in l.ast, n.a) {
+            let child = clone_expression(inout l, list_at(in l.ast, n.a, i), inout env);
+            push(inout l, child);
+        }
+        let elements = list_from(inout l, first);
+        return mk(inout l, n.kind, start, end, elements, n.b, n.c);
+    }
+    if n.kind == EX_BLOCK {
+        let scope = env.from.len();
+        let first = mark(in l);
+        for i in 0..list_len(in l.ast, n.a) {
+            let child = clone_statement(inout l, list_at(in l.ast, n.a, i), inout env);
+            push(inout l, child);
+        }
+        let statements = list_from(inout l, first);
+        let value = clone_expression(inout l, n.b, inout env);
+        clone_scope_end(inout env, scope);
+        return mk(inout l, n.kind, start, end, statements, value, n.c);
+    }
+    if n.kind == EX_CALL {
+        let callee = clone_expression(inout l, n.a, inout env);
+        let first = mark(in l);
+        for i in 0..list_len(in l.ast, n.c) {
+            let arg = l.ast.args.get_or(
+                idx_from_raw[ArgNode](list_at(in l.ast, n.c, i)),
+                ArgNode { pass: TyPass::In, explicit: false, expr: none(), projections: 0 }
+            );
+            let expr = clone_expression(inout l, arg.expr, inout env);
+            let copied = l.ast.args.alloc(ArgNode {
+                pass: arg.pass,
+                explicit: arg.explicit,
+                expr: expr,
+                projections: arg.projections
+            });
+            push(inout l, copied.raw());
+        }
+        let arguments = list_from(inout l, first);
+        return mk(inout l, n.kind, start, end, callee, n.b, arguments);
+    }
+    if n.kind == EX_FIELD {
+        let inner = clone_expression(inout l, n.a, inout env);
+        return mk(inout l, n.kind, start, end, inner, n.b, n.c);
+    }
+    if n.kind == EX_UNARY {
+        if n.a == env.delegate || n.a == env.borrowed {
+            if env.callee {
+                return clone_delegate(inout l, n, inout env);
+            }
+            env.refused = true;
+            return e;
+        }
+        if n.a == env.yield_symbol && env.callee {
+            return clone_yield(inout l, n, inout env);
+        }
+        let inner = clone_expression(inout l, n.b, inout env);
+        return mk(inout l, n.kind, start, end, n.a, inner, n.c);
+    }
+    if n.kind == EX_BINARY || n.kind == EX_ASSIGN {
+        let left = clone_expression(inout l, n.b, inout env);
+        let right = clone_expression(inout l, n.c, inout env);
+        return mk(inout l, n.kind, start, end, n.a, left, right);
+    }
+    if n.kind == EX_IF {
+        let condition = clone_expression(inout l, n.a, inout env);
+        let scope = env.from.len();
+        let then = clone_expression(inout l, n.b, inout env);
+        clone_scope_end(inout env, scope);
+        let otherwise = clone_expression(inout l, n.c, inout env);
+        return mk(inout l, n.kind, start, end, condition, then, otherwise);
+    }
+    if n.kind == EX_MATCH {
+        let scrutinee = clone_expression(inout l, n.a, inout env);
+        let first = mark(in l);
+        for i in 0..(list_len(in l.ast, n.b) / GENERATOR_MATCH_ARM_WORDS) {
+            let at = wrapping_mul(i, GENERATOR_MATCH_ARM_WORDS);
+            let scope = env.from.len();
+            let pattern = clone_pattern(inout l, list_at(in l.ast, n.b, at), inout env);
+            let value = clone_expression(
+                inout l,
+                list_at(in l.ast, n.b, wrapping_add(at, 1)),
+                inout env
+            );
+            clone_scope_end(inout env, scope);
+            push(inout l, pattern);
+            push(inout l, value);
+        }
+        let arms = list_from(inout l, first);
+        return mk(inout l, n.kind, start, end, scrutinee, arms, n.c);
+    }
+    if n.kind == EX_LOOP {
+        let inner = clone_expression(inout l, n.a, inout env);
+        return mk(inout l, n.kind, start, end, inner, n.b, n.c);
+    }
+    if n.kind == EX_FOR {
+        let iter = clone_expression(inout l, n.b, inout env);
+        let scope = env.from.len();
+        let pattern = clone_pattern(inout l, n.a, inout env);
+        let body = clone_expression(inout l, n.c, inout env);
+        clone_scope_end(inout env, scope);
+        return mk(inout l, n.kind, start, end, pattern, iter, body);
+    }
+    if n.kind == EX_RANGE {
+        let low = clone_expression(inout l, n.a, inout env);
+        let high = clone_expression(inout l, n.b, inout env);
+        return mk(inout l, n.kind, start, end, low, high, n.c);
+    }
+    env.refused = true;
+    e
+}
+
+// `yield from g(args)` inside an inlined generator, with `g` another
+// push-style generator of the module: its body runs here, and its yields reach
+// the same consumer.
+fn clone_delegate(inout l: L, n: ExprNode, inout env: CloneEnv) -> u32 {
+    let call = ex(in l, n.b);
+    let callee = ex(in l, call.a);
+    if call.kind != EX_CALL || callee.kind != EX_NAME || env.depth >= PUSH_INLINE_DEPTH {
+        env.refused = true;
+        return n.b;
+    }
+    let mut found = none();
+    let mut target = GeneratorShell { id: none(), mode: 0, first: 0, end: 0, body: none() };
+    for i in 0..env.shells.len() {
+        if let Option::Some(shell) = env.shells.try_get(i) {
+            if shell.mode == PUSH_AST_MODE && fn_at(in l, shell.id).name == callee.a {
+                found = shell.id;
+                target = shell;
+            }
+        }
+    }
+    if found == none() {
+        env.refused = true;
+        return n.b;
+    }
+    let f = fn_at(in l, found);
+    if list_len(in l.ast, call.c) != list_len(in l.ast, f.params) {
+        env.refused = true;
+        return n.b;
+    }
+    let mut nested = clone_env(true);
+    nested.yield_symbol = env.yield_symbol;
+    nested.delegate = env.delegate;
+    nested.borrowed = env.borrowed;
+    nested.pattern = env.pattern;
+    nested.body = env.body;
+    nested.counter = env.counter;
+    nested.depth = inc(env.depth);
+    for i in 0..env.shells.len() {
+        if let Option::Some(shell) = env.shells.try_get(i) {
+            nested.shells.push(shell);
+        }
+    }
+    if !clone_bind_arguments(inout l, f.params, call.c, inout env, inout nested) {
+        env.refused = true;
+        return n.b;
+    }
+    let cloned = clone_expression(inout l, target.body, inout nested);
+    env.counter = nested.counter;
+    if nested.refused {
+        env.refused = true;
+    }
+    cloned
+}
+
+// A place expression: a name, or a field of one.
+fn generator_place(in l: L, e: u32) -> bool {
+    let x = ex(in l, e);
+    if x.kind == EX_NAME {
+        return true;
+    }
+    x.kind == EX_FIELD && generator_place(in l, x.a)
+}
+
+// Bind each parameter in `params` to its argument in `args`, cloned in `from`.
+fn clone_bind_arguments(
+    inout l: L,
+    params: u32,
+    args: u32,
+    inout from: CloneEnv,
+    inout into: CloneEnv
+) -> bool {
+    for i in 0..list_len(in l.ast, params) {
+        let arg = l.ast.args.get_or(
+            idx_from_raw[ArgNode](list_at(in l.ast, args, i)),
+            ArgNode { pass: TyPass::In, explicit: false, expr: none(), projections: 0 }
+        );
+        let param = l.ast.params.get_or(
+            idx_from_raw[ParamNode](list_at(in l.ast, params, i)),
+            ParamNode {
+                name: none(),
+                pass: TyPass::In,
+                projections: 0,
+                projection_passes: 0,
+                ty: none(),
+                start: 0,
+                end: 0
+            }
+        );
+        if arg.expr == none() || !generator_place(in l, arg.expr) {
+            return false;
+        }
+        let value = clone_expression(inout l, arg.expr, inout from);
+        clone_bind(inout into, param.name, none(), value);
+    }
+    true
+}
+
+// `yield e` inside an inlined generator: `{ let p = e; body }`, with `p` and
+// `body` the consumer's, copied afresh for each yield.
+fn clone_yield(inout l: L, n: ExprNode, inout env: CloneEnv) -> u32 {
+    let item = clone_expression(inout l, n.b, inout env);
+    let mut consumer = clone_env(false);
+    let pattern = clone_pattern(inout l, env.pattern, inout consumer);
+    let body = clone_expression(inout l, env.body, inout consumer);
+    if consumer.refused {
+        env.refused = true;
+    }
+    let unannotated = infer(inout l);
+    let bind = let_stmt(inout l, pattern, unannotated, item, false);
+    let first = mark(in l);
+    push(inout l, bind);
+    let statements = list_from(inout l, first);
+    mk(inout l, EX_BLOCK, w(n.start), w(n.end), statements, body, none())
+}
+
+const GENERATOR_PUSH_MESSAGE: Str = "E0002 a generator with a borrowed parameter must be consumed by a `for` loop in its module, with plain names as arguments, no break, continue or return in the loop body, and no return in the generator";
+const NO_ITEM_NODE: u32 = 4294967295;
+
+// Inline every push-style shell at its consumers and drop its function. False
+// when a consumer is outside the supported shape or a shell has no consumer.
+fn inline_push_shells(inout l: L, in shells: ChunkSeq[GeneratorShell]) -> bool {
+    let yield_symbol = l.ast.names.intern(in GENERATOR_YIELD).id();
+    let delegate = l.ast.names.intern(in GENERATOR_DELEGATE).id();
+    let borrowed = l.ast.names.intern(in GENERATOR_BORROW_DELEGATE).id();
+    let mut dropped = ChunkSeq::new[u32]();
+    for s in 0..shells.len() {
+        let shell = match shells.try_get(s) {
+            Option::Some(shell) => shell,
+            Option::None => continue,
+        };
+        if shell.mode != PUSH_AST_MODE {
+            continue;
+        }
+        if inline_push_shell(inout l, in shells, shell, yield_symbol, delegate, borrowed) == 0 {
+            return false;
+        }
+        dropped.push(shell.id);
+    }
+    if dropped.len() == 0 {
+        return true;
+    }
+    let mut kept = ChunkSeq::new[u32]();
+    for i in 0..l.ast.m_items.len() {
+        let item_id = u32_at(in l.ast.m_items, i);
+        let item = l.ast
+            .items
+            .get_or(idx_from_raw[ItemNode](item_id), ItemNode { kind: 0, node: NO_ITEM_NODE });
+        let mut remove = false;
+        if item.kind == FN_ITEM {
+            for j in 0..dropped.len() {
+                remove = remove || u32_at(in dropped, j) == item.node;
+            }
+        }
+        if !remove {
+            kept.push(item_id);
+        }
+    }
+    l.ast.m_items.truncate(0);
+    for i in 0..kept.len() {
+        l.ast.m_items.push(u32_at(in kept, i));
+    }
+    for j in 0..dropped.len() {
+        let mut f = fn_at(in l, u32_at(in dropped, j));
+        f.body = none();
+        l.ast.fns.set(idx_from_raw[FnNode](u32_at(in dropped, j)), f);
+    }
+    true
+}
+
+fn inline_push_shell(
+    inout l: L,
+    in shells: ChunkSeq[GeneratorShell],
+    shell: GeneratorShell,
+    yield_symbol: u32,
+    delegate: u32,
+    borrowed: u32
+) -> u64 {
+    let f = fn_at(in l, shell.id);
+    let count = list_len(in l.ast, f.params);
+    let mut sites: u64 = 0;
+    let total = l.ast.exprs.len();
+    for id in 0..total {
+        let x = ex(in l, n32(id));
+        if x.kind != EX_FOR {
+            continue;
+        }
+        let iter = ex(in l, x.b);
+        if iter.kind != EX_CALL {
+            continue;
+        }
+        let callee = ex(in l, iter.a);
+        if callee.kind != EX_NAME || callee.a != f.name {
+            continue;
+        }
+        // A consumer inside the generator itself would be recursion.
+        if id >= shell.first && id < shell.end {
+            return 0;
+        }
+        if list_len(in l.ast, iter.c) != count {
+            return 0;
+        }
+        let mut env = clone_env(true);
+        env.yield_symbol = yield_symbol;
+        env.delegate = delegate;
+        env.borrowed = borrowed;
+        env.pattern = x.a;
+        env.body = x.c;
+        for k in 0..shells.len() {
+            if let Option::Some(other) = shells.try_get(k) {
+                env.shells.push(other);
+            }
+        }
+        let mut outer = clone_env(false);
+        if !clone_bind_arguments(inout l, f.params, iter.c, inout outer, inout env) {
+            return 0;
+        }
+        let cloned = clone_expression(inout l, shell.body, inout env);
+        if env.refused {
+            return 0;
+        }
+        let row = ex(in l, cloned);
+        let replacement = ExprNode {
+            kind: row.kind,
+            start: x.start,
+            end: x.end,
+            a: row.a,
+            b: row.b,
+            c: row.c,
+            d: row.d,
+            e: row.e
+        };
+        l.ast.exprs.set(idx_from_raw[ExprNode](n32(id)), replacement);
+        sites = inc(sites);
+    }
+    sites
 }

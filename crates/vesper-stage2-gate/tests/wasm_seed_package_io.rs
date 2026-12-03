@@ -1675,7 +1675,7 @@ pub fn main() -> u64 {
         let error = build(stem, &manifest(stem, &[], &[]), borrowed)
             .expect_err("reject a borrowed sequence capture");
         assert!(
-            error.contains("requires supported affine suspension points"),
+            error.contains("must be consumed by a `for` loop in its module"),
             "{error}"
         );
     });
@@ -1849,6 +1849,84 @@ pub fn main() -> u64 {
         let component = build_std("range-for-across-suspension", &[], SOURCE);
         assert_eq!(
             run(&component, &Ctx::default()).expect("run the range-for Stage 2 generators"),
+            PROBE_OK
+        );
+    });
+}
+
+#[test]
+fn stage2_inlines_generators_with_borrowed_parameters() {
+    // A generator that borrows a sequence keeps no frame: its consumer's
+    // `for` loop runs the generator's body with each `yield` as the loop body
+    // (issue #5442, push style).
+    const SOURCE: &str = r#"
+gen fn doubled(in values: ChunkSeq[u64]) -> u64 {
+    let mut at: u64 = 0;
+    while at < values.len() {
+        if let Option::Some(value) = values.try_get(at) {
+            yield wrapping_mul(value, 2);
+        }
+        at = wrapping_add(at, 1);
+    }
+}
+
+pub fn main() -> u64 {
+    let mut values = ChunkSeq::new[u64]();
+    values.push(3);
+    values.push(4);
+    let mut total: u64 = 0;
+    for item in doubled(values) { total = wrapping_add(total, item); }
+    for item in doubled(values) { total = wrapping_add(total, wrapping_add(item, 1)); }
+    if total == 14 + 16 { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("borrowed-generator-parameters", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the push-style Stage 2 generator"),
+            PROBE_OK
+        );
+    });
+}
+
+#[test]
+fn stage2_inlines_delegating_generators_over_borrowed_fields() {
+    // Push style with a field place as the argument, and `yield from` between
+    // two borrowed generators: both run in the consumer's loop.
+    const SOURCE: &str = r#"
+struct Book { words: ChunkSeq[u64], extra: ChunkSeq[u64] }
+
+gen fn each(in values: ChunkSeq[u64]) -> u64 {
+    for at in 0..values.len() {
+        if let Option::Some(value) = values.try_get(at) {
+            yield value;
+        }
+    }
+}
+
+gen fn both(in book: Book) -> u64 {
+    yield from each(book.words);
+    yield 100;
+    yield from each(book.extra);
+}
+
+pub fn main() -> u64 {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(1);
+    words.push(2);
+    let mut extra = ChunkSeq::new[u64]();
+    extra.push(3);
+    let book = Book { words: words, extra: extra };
+    let mut total: u64 = 0;
+    for item in both(book) { total = wrapping_add(total, item); }
+    for item in each(book.extra) { total = wrapping_add(total, wrapping_mul(item, 10)); }
+    if total == 106 + 30 { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("borrowed-generator-delegation", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the delegating push-style generators"),
             PROBE_OK
         );
     });
