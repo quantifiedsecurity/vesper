@@ -190,6 +190,46 @@ fn checked_index_types_match_rust() {
 }
 
 #[test]
+fn shared_slice_loop_types_match_rust() {
+    let source = "fn sum(in bytes: Slice[u8], start: u64) -> u64 {
+        let mut n: u64 = 0;
+        for x in bytes { n = wrapping_add(n, widen_u64(x)); }
+        for x in bytes[start..bytes.len()] { n = wrapping_add(n, widen_u64(x)); }
+        n
+    }";
+    let module = vesper::parser::parse(source).module;
+    let checked = vesper::check::check(&module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let (world, errors) = World::collect(&module);
+    assert!(errors.is_empty());
+    let entry = package().entry("core_typing_exprs", false);
+    let text = entry.text(&exprs_input(&world, &module));
+    let (vesper, functions, skipped) = vesper_types(&text);
+    assert_eq!((functions.len(), skipped), (1, 0), "{text}");
+    assert_eq!(rust_types(&checked.world, &functions), vesper);
+
+    let wrong = source.replace("widen_u64(x)", "x");
+    let module = vesper::parser::parse(&wrong).module;
+    let checked = vesper::check::check(&module);
+    let (world, _) = World::collect(&module);
+    let text = entry.text(&exprs_input(&world, &module));
+    let mut actual: Vec<_> = text.lines().filter(|line| line.starts_with("D ")).collect();
+    // The public checker deduplicates identical core diagnostics in finish_check.
+    actual.dedup();
+    assert!(!checked.diagnostics.is_empty());
+    assert_eq!(actual.len(), checked.diagnostics.len(), "{text}");
+    for (actual, expected) in actual.iter().zip(checked.diagnostics) {
+        assert_eq!(
+            *actual,
+            format!(
+                "D {} {} {} {}",
+                expected.code, expected.span.start, expected.span.end, expected.message
+            )
+        );
+    }
+}
+
+#[test]
 fn implicit_sequence_views_type_check() {
     let source = "fn length[T: copy](in x: Slice[T]) -> u64 { x.len() }
                   fn read(in source: ChunkSeq[u8]) -> u64 { length(source) }

@@ -26,6 +26,26 @@ fn cli_check_run_and_jit_accept_a_package_directory() {
 }
 
 #[test]
+fn jit_renders_typed_package_entries_for_each_optimization_mode() {
+    const PACKAGE: &str = "tests/fixtures/packages/jit_scalars";
+    for (entry, flags, expected) in [
+        ("main", &[][..], "-38\n"),
+        ("decision", &["--no-opt"], "true\n"),
+        ("opposite", &["--no-ast-opt"], "false\n"),
+        ("maximum", &["--no-ir-opt"], "18446744073709551615\n"),
+    ] {
+        let out = cli()
+            .args(["jit", PACKAGE, "--entry", entry])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{entry}: {out:?}");
+        assert_eq!(out.stdout, expected.as_bytes(), "{entry}");
+        assert!(out.stderr.is_empty(), "{entry}: {out:?}");
+    }
+}
+
+#[test]
 #[cfg_attr(
     target_os = "windows",
     ignore = "vesper build uses a Unix cc linker; MSVC executable linking is not implemented"

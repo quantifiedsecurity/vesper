@@ -21,13 +21,13 @@
 
 use @vesper/check-data::pack_text;
 use @vesper/check-data::util::{
-    add, inc, n32, push_decimal, stage2_heap_mark, stage2_heap_reset, stage2_heap_swap, u32_at,
-    u64_at, w
+    add, inc, le_word_at, n32, push_decimal, stage2_heap_mark, stage2_heap_reset, stage2_heap_swap,
+    u32_at, u64_at, w
 };
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{Types, default_type, TyKind};
 use @vesper/check-data::world::{set_by_symbol};
-use @vesper/check-data::input::{Ctx, Reader, read_ctx};
+use @vesper/check-data::input::{Ctx, Reader, WORLD_VIEW_SPANS, read_ctx, read_view_spans};
 use @vesper/check-layout::{Layouts, layout_of, layouts_new};
 use @vesper/place-ir::{FnRow, InstRow, Program, read_program_sized};
 use self::blocks::{block_layout};
@@ -723,6 +723,8 @@ pub struct Gen {
     bound_cont: u64,
     // Nesting depth of the handler graph being planned (0: the function's own).
     nested_depth: u64,
+    exit_owner: u32,
+    exit_result: u32,
     handle_row: u64,
     handle_base: u64,
     // The 128-bit divisions the function `body` plans holds so far: the
@@ -1642,7 +1644,7 @@ impl Gen {
 
 // The planner over the input's program and world.
 fn read_gen(in bytes: Slice[u8]) -> Gen {
-    read_gen_with(in bytes, true, in NO_FOREIGN.as_bytes())
+    read_gen_with(in bytes, BodyFacts::Plan, in NO_FOREIGN.as_bytes())
 }
 
 // The start of each function's entry in `split_plan_words` output `words`.
@@ -1670,19 +1672,30 @@ fn split_entries(in words: ChunkSeq[u64], functions: u64) -> ChunkSeq[u64] {
 // No separate foreign-call facts: any follow the handler facts.
 const NO_FOREIGN: Str = "";
 
-// `read_gen`, reading what follows the program as `scalar_enums` facts
-// only when `facts` is set (a calls input has its calls section there),
+// The first word of the hybrid hook's unoptimized element-view facts, ASCII "VIEWSPAN".
+const VIEW_FACTS: u64 = 5638876527321237846;
+
+enum BodyFacts {
+    // Aggregate rewrite facts or a marked views-only section from the body hook.
+    Plan,
+    // The calls input's world flags and optional view spans.
+    Calls,
+    // No contract on the words following the program.
+    Prefix,
+}
+
+// `read_gen`, reading the facts after the program according to the input,
 // and the foreign-call facts from `foreign_bytes` when it is not empty
 // (@vesper/native-lib, whose input has the calls section after the
 // program).
-fn read_gen_with(in bytes: Slice[u8], facts: bool, in foreign_bytes: Slice[u8]) -> Gen {
+fn read_gen_with(in bytes: Slice[u8], facts: BodyFacts, in foreign_bytes: Slice[u8]) -> Gen {
     let (gen, _) = read_gen_with_homes(in bytes, facts, in foreign_bytes, false);
     gen
 }
 
 fn read_gen_with_homes(
     in bytes: Slice[u8],
-    facts: bool,
+    facts: BodyFacts,
     in foreign_bytes: Slice[u8],
     collect_homes: bool
 ) -> (Gen, ChunkSeq[u64]) {
@@ -1713,10 +1726,24 @@ fn read_gen_with_homes(
         }
         found
     };
-    // `scalar_enums` facts after the program (the optimize path's body
-    // plans): the graphs as the walk lowers them, small enums as words.
+    // The checked source spans determine which fused matches alias an element,
+    // including when the walk has no optimized aggregate facts.
     let facts_at = reader.pos;
-    let has_facts = facts && reader.pos < bytes.len();
+    let tag = le_word_at(in bytes, facts_at);
+    let views_only = match facts {
+        BodyFacts::Calls => tag & WORLD_VIEW_SPANS != 0,
+        BodyFacts::Plan => tag == VIEW_FACTS,
+        BodyFacts::Prefix => false,
+    };
+    let mut view_spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if views_only {
+        let _tag = reader.word(in bytes);
+        view_spans = read_view_spans(inout reader, in bytes);
+    }
+    let has_facts = match facts {
+        BodyFacts::Plan => !views_only && reader.pos < bytes.len(),
+        _ => false,
+    };
     let enums = if has_facts {
         scalar_enum_words(inout ctx, inout program, inout reader, in bytes)
     } else {
@@ -1727,7 +1754,6 @@ fn read_gen_with_homes(
     let mut splits: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut split_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut homes: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut view_spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
     if has_facts {
         let mut again = Reader { pos: facts_at };
         let mut env = read_env(inout again, in bytes, inout ctx.names, program.fn_count());
@@ -1770,6 +1796,8 @@ fn read_gen_with_homes(
             foreign: foreign,
             bound_cont: NO_LOCAL,
             nested_depth: 0,
+            exit_owner: NONE32,
+            exit_result: NONE32,
             handle_row: 0,
             handle_base: 0,
             wide_divisions: 0,
@@ -1835,14 +1863,14 @@ pub fn codegen_scalar_body_plan_bytes_with(
     in bytes: Slice[u8],
     in foreign: Slice[u8]
 ) -> ChunkSeq[u64] {
-    body_plans(read_gen_with(in bytes, true, in foreign))
+    body_plans(read_gen_with(in bytes, BodyFacts::Plan, in foreign))
 }
 
 // `codegen_scalar_body_plan_bytes` of the context and program at the
 // start of `bytes`, whatever follows them (@vesper/native-lib's calls
 // input, bootstrap switch slice 3a of #2349).
 pub fn codegen_scalar_body_plan_prefix(in bytes: Slice[u8]) -> ChunkSeq[u64] {
-    body_plans(read_gen_with(in bytes, false, in NO_FOREIGN.as_bytes()))
+    body_plans(read_gen_with(in bytes, BodyFacts::Prefix, in NO_FOREIGN.as_bytes()))
 }
 
 // `codegen_scalar_body_plan_prefix` with the foreign-call facts `foreign`
@@ -1853,7 +1881,7 @@ pub fn codegen_scalar_body_plan_prefix_with(
     in bytes: Slice[u8],
     in foreign: Slice[u8]
 ) -> ChunkSeq[u64] {
-    let codegen = read_gen_with(in bytes, false, in foreign);
+    let codegen = read_gen_with(in bytes, BodyFacts::Prefix, in foreign);
     let nested = nested_entries(in codegen);
     let mut r#out = body_plans(sink codegen);
     r#out.extend(in nested.as_slice());
@@ -1887,7 +1915,7 @@ pub fn codegen_scalar_body_plan_prefix_why(
     in bytes: Slice[u8],
     in foreign: Slice[u8]
 ) -> (ChunkSeq[u64], ChunkSeq[u64]) {
-    let codegen = read_gen_with(in bytes, false, in foreign);
+    let codegen = read_gen_with(in bytes, BodyFacts::Calls, in foreign);
     let nested = nested_entries(in codegen);
     let mut whys: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut plans = body_plans_why(sink codegen, inout whys);
@@ -1901,14 +1929,14 @@ pub fn codegen_scalar_body_plan_bytes_why(
     in bytes: Slice[u8],
     in foreign: Slice[u8]
 ) -> (ChunkSeq[u64], ChunkSeq[u64]) {
-    finish_body_plans(read_gen_with(in bytes, true, in foreign))
+    finish_body_plans(read_gen_with(in bytes, BodyFacts::Plan, in foreign))
 }
 
 pub fn codegen_scalar_body_plan_bytes_with_homes(
     in bytes: Slice[u8],
     in foreign: Slice[u8]
 ) -> (ChunkSeq[u64], ChunkSeq[u64], ChunkSeq[u64]) {
-    let (codegen, homes) = read_gen_with_homes(in bytes, true, in foreign, true);
+    let (codegen, homes) = read_gen_with_homes(in bytes, BodyFacts::Plan, in foreign, true);
     let (plans, whys) = finish_body_plans(sink codegen);
     (plans, whys, homes)
 }

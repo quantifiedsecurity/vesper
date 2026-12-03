@@ -5,19 +5,20 @@
 // owned linear binding is live (`check_abort_frame_for`, E0402).
 //
 // `linear_proof` walks a checked function the way `Checker::expr` threads
-// its environment and answers whether it proves none of them can fire. It
+// its environment. It records the E0402s it can establish at an outward
+// Result `?` and checks that all other obligations hold. It
 // answers false, and the caller declines, for every construct it does not
 // follow exactly: a linear value bound or consumed in a loop, a closure
-// near a linear value, handler state, a move out of part of a linear
+// near a linear value, non-scalar handler state, a move out of part of a linear
 // value, a pass it cannot resolve, a linear temporary that is borrowed or
 // dropped. Every call to a function with an open row or a non-linear
 // effect, every `?` and every failing operation (core typing's `P` and
 // `O` rows) is an abortable checkpoint.
 
-use @vesper/check-core-typing::exprs::{Ck, Ex, fn_index};
-use @vesper/check-data::types::{TyKind, TyMode, substitute};
+use @vesper/check-core-typing::exprs::{Ck, Ex, checked_mode_at, fn_index};
+use @vesper/check-data::types::{TyKind, TyMode, TyPass, substitute};
 use @vesper/check-data::util::{u32_at, u64_at, u8_at};
-use @vesper/check-data::world::{bounds_new, constructor, mode_of};
+use @vesper/check-data::world::{constructor};
 
 const NONE8: u8 = 255;
 const NONE32: u32 = 4294967295;
@@ -68,6 +69,7 @@ const P_SINK: u8 = 2;
 const LIN_NO: u8 = 0;
 const LIN_YES: u8 = 1;
 const LIN_UNKNOWN: u8 = 2;
+const RESULT_TYPE: Str = "Result";
 
 const METHOD_SEPARATOR: Str = "::";
 const COLON: u8 = 58;
@@ -103,12 +105,27 @@ const WRAPPING_MUL: Str = "wrapping_mul";
 copy struct Bound {
     name: u32,
     lin: u8,
+    // A known scalar local or a scalar parameter passed by value or shared borrow.
+    capture_copy: bool,
     owned: bool,
-    consumed: bool
+    consumed: bool,
+    start: u64,
+    end: u64
+}
+
+pub copy struct FailUnwind {
+    start: u64,
+    end: u64,
+    name: u32,
+    binding_start: u64,
+    binding_end: u64
 }
 
 struct Proof {
+    scope: u64,
     binds: ChunkSeq[Bound],
+    unwinds: ChunkSeq[FailUnwind],
+    in_handler: bool,
     ok: bool,
     // The bindings below this index were bound outside the loop being
     // walked (NONE64 outside loops).
@@ -128,13 +145,35 @@ pub fn ex_type(in ck: Ck, e: u32) -> u32 {
     u32_at(in ck.ex_types, widen_u64(e))
 }
 
-// `World::mode` with no generic bounds: a generic is linear.
-pub fn mode_free(inout ck: Ck, ty: u32) -> u8 {
+pub fn mode_at(inout ck: Ck, ty: u32, scope: u64) -> u8 {
     if ty == NONE32 {
         return TyMode::Copy;
     }
-    let bounds = bounds_new();
-    mode_of(inout ck.ctx.types, in ck.ctx.names, in ck.ctx.world, ty, in bounds)
+    checked_mode_at(inout ck, ty, scope)
+}
+
+// Core typing accepts a non-range iterable only for a shared slice
+// parameter or an interval of it, with copy elements. The loop borrows
+// the iterable and binds an owned copy of each element.
+pub fn copy_slice_iter(inout ck: Ck, e: u32) -> bool {
+    let iter = ck.ex(e);
+    let base = if iter.kind == E_INDEX && iter.y != 0 {
+        ck.ex(iter.x)
+    } else {
+        iter
+    };
+    if base.kind != E_NAME {
+        return false;
+    }
+    let ty = ex_type(in ck, e);
+    if ty == NONE32 {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    node.kind == TyKind::Named
+        && node.name == ck.ctx.world.k.slice
+        && node.n == 1
+        && mode_at(inout ck, ck.ctx.types.arg(ty, 0), iter.start) == TyMode::Copy
 }
 
 // The binding a place expression starts from (`x` of `x.f[i]`), or NONE32.
@@ -236,11 +275,11 @@ pub fn wrapping_intrinsic(inout ck: Ck, name: u32) -> bool {
 }
 
 // Whether a value of `ty` is linear, or LIN_UNKNOWN for no type.
-fn lin_of(inout ck: Ck, ty: u32) -> u8 {
+fn lin_of(inout ck: Ck, scope: u64, ty: u32) -> u8 {
     if ty == NONE32 {
         return LIN_UNKNOWN;
     }
-    if mode_free(inout ck, ty) == TyMode::Linear {
+    if mode_at(inout ck, ty, scope) == TyMode::Linear {
         LIN_YES
     } else {
         LIN_NO
@@ -283,7 +322,16 @@ fn never_of(in ck: Ck, e: u32) -> bool {
 fn bound_at(in st: Proof, i: u64) -> Bound {
     match st.binds.try_get(i) {
         Option::Some(b) => b,
-        Option::None => Bound { name: NONE32, lin: LIN_UNKNOWN, owned: true, consumed: false },
+        Option::None =>
+            Bound {
+                name: NONE32,
+                lin: LIN_UNKNOWN,
+                capture_copy: false,
+                owned: true,
+                consumed: false,
+                start: 0,
+                end: 0
+            },
     }
 }
 
@@ -333,6 +381,65 @@ fn checkpoint(inout st: Proof) {
     exhaust_from(inout st, 0);
 }
 
+// Rust visits the live bindings in lexical name order at each checkpoint.
+fn name_before(in ck: Ck, a: u32, b: u32) -> bool {
+    let an = ck.ctx.names.size(a);
+    let bn = ck.ctx.names.size(b);
+    let n = if an < bn { an } else { bn };
+    for i in 0..n {
+        let x = ck.ctx.names.byte(a, i);
+        let y = ck.ctx.names.byte(b, i);
+        if x != y {
+            return x < y;
+        }
+    }
+    an < bn
+}
+
+// An outward Result `?` raises Fail after evaluating and moving its operand.
+// Early returns and Option rewrites are excluded by checked_of. An intervening
+// handler can preserve its outer bindings, so retain the conservative check there.
+fn try_checkpoint(inout ck: Ck, inout st: Proof, ex: Ex) {
+    let ty = ex_type(in ck, ex.x);
+    let node = ck.ctx.types.node(ty);
+    if st.in_handler || node.kind != TyKind::Named || !name_is(inout ck, node.name, RESULT_TYPE) {
+        checkpoint(inout st);
+        return;
+    }
+    let mut previous = NONE32;
+    loop {
+        let mut found = NONE64;
+        for i in 0..st.binds.len() {
+            let b = bound_at(in st, i);
+            if !owes(b) {
+                continue;
+            }
+            if b.lin == LIN_UNKNOWN {
+                st.ok = false;
+                return;
+            }
+            if previous != NONE32 && !name_before(in ck, previous, b.name) {
+                continue;
+            }
+            if found == NONE64 || name_before(in ck, b.name, bound_at(in st, found).name) {
+                found = i;
+            }
+        }
+        if found == NONE64 {
+            break;
+        }
+        let b = bound_at(in st, found);
+        st.unwinds.push(FailUnwind {
+            start: ex.start,
+            end: ex.end,
+            name: b.name,
+            binding_start: b.start,
+            binding_end: b.end
+        });
+        previous = b.name;
+    }
+}
+
 // `merge` of two environments of one shape (E0309 when they disagree on a
 // linear binding), into `st`.
 fn join(inout st: Proof, in left: ChunkSeq[Bound], in right: ChunkSeq[Bound]) {
@@ -363,8 +470,11 @@ fn join(inout st: Proof, in left: ChunkSeq[Bound], in right: ChunkSeq[Bound]) {
         r#out.push(Bound {
             name: a.name,
             lin: lin,
+            capture_copy: a.capture_copy && b.capture_copy,
             owned: a.owned,
-            consumed: a.consumed || b.consumed
+            consumed: a.consumed || b.consumed,
+            start: a.start,
+            end: a.end
         });
     }
     st.binds = r#out;
@@ -485,7 +595,7 @@ fn use_name(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
     }
     let mut b = bound_at(in st, i);
     if b.lin == LIN_UNKNOWN {
-        b.lin = lin_of(inout ck, ex_type(in ck, e));
+        b.lin = lin_of(inout ck, st.scope, ex_type(in ck, e));
         if b.lin == LIN_UNKNOWN {
             st.ok = false;
             return;
@@ -647,7 +757,7 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
                 st.ok = false;
                 return;
             }
-            if root == NONE32 && lin_of(inout ck, receiver_ty) != LIN_NO {
+            if root == NONE32 && lin_of(inout ck, st.scope, receiver_ty) != LIN_NO {
                 st.ok = false;
                 return;
             }
@@ -710,7 +820,7 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
             }
         }
         if pass == NONE8 {
-            if lin_of(inout ck, ex_type(in ck, arg.expr)) != LIN_NO {
+            if lin_of(inout ck, st.scope, ex_type(in ck, arg.expr)) != LIN_NO {
                 st.ok = false;
                 return;
             }
@@ -760,7 +870,7 @@ fn ctor_field_type(inout ck: Ck, ty: u32, variant: u32, field: u32) -> u32 {
 fn bind_pattern(inout ck: Ck, inout st: Proof, pat: u32, ty: u32, may_lin: bool, owned: bool) {
     let p = ck.pats.pat(pat);
     let lin = if may_lin {
-        lin_of(inout ck, ty)
+        lin_of(inout ck, st.scope, ty)
     } else {
         LIN_NO
     };
@@ -781,7 +891,7 @@ fn bind_pattern(inout ck: Ck, inout st: Proof, pat: u32, ty: u32, may_lin: bool,
         let recorded = u32_at(in ck.facts.pat_types, widen_u64(pat));
         let mut bound_lin = lin;
         if may_lin && recorded != 0 {
-            bound_lin = lin_of(inout ck, wrapping_sub(recorded, 1));
+            bound_lin = lin_of(inout ck, st.scope, wrapping_sub(recorded, 1));
         }
         let old = find(in st, x.name);
         // Shadowing would discard an unconsumed linear value (E0302).
@@ -791,7 +901,15 @@ fn bind_pattern(inout ck: Ck, inout st: Proof, pat: u32, ty: u32, may_lin: bool,
         if bound_lin != LIN_NO && st.loop_floor != NONE64 {
             st.ok = false;
         }
-        st.binds.push(Bound { name: x.name, lin: bound_lin, owned: owned, consumed: false });
+        st.binds.push(Bound {
+            name: x.name,
+            lin: bound_lin,
+            capture_copy: false,
+            owned: owned,
+            consumed: false,
+            start: x.start,
+            end: x.end
+        });
     } else if p.kind == PAT_TUPLE {
         let node = ck.ctx.types.node(ty);
         let tuple = ty != NONE32 && node.kind == TyKind::Tuple;
@@ -836,16 +954,27 @@ fn block(inout ck: Ck, inout st: Proof, ex: Ex) {
             let node = ck.ctx.types.node(ty);
             // A bound view (`bind_view`) borrows its source.
             if ty != NONE32 && node.kind == TyKind::Named && node.name == ck.ctx.world.k.slice {
-                if lin_of(inout ck, ty) != LIN_NO {
+                if lin_of(inout ck, st.scope, ty) != LIN_NO {
                     st.ok = false;
                 }
             }
+            let next = st.binds.len();
             bind_pattern(inout ck, inout st, s.pat, ty, true, true);
+            // A direct scalar let stores a copy, including a read from a
+            // borrowed scalar. Destructured patterns may bind element views.
+            if ck.pats.pat(s.pat).kind == PAT_BIND
+                && next < st.binds.len()
+                && known_scalar(in ck, ty)
+            {
+                let mut b = bound_at(in st, next);
+                b.capture_copy = true;
+                set_bound(inout st, next, b);
+            }
         } else {
             walk(inout ck, inout st, s.value, true);
             let ty = ex_type(in ck, s.value);
             // An unused linear result must be consumed (E0302).
-            if lin_of(inout ck, ty) != LIN_NO {
+            if lin_of(inout ck, st.scope, ty) != LIN_NO {
                 st.ok = false;
             }
             if never_of(in ck, s.value) {
@@ -911,7 +1040,7 @@ fn match_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
     };
     let borrowed = at != NONE64
         && !bound_at(in st, at).owned
-        && mode_free(inout ck, scrutinee_ty) != TyMode::Copy;
+        && mode_at(inout ck, scrutinee_ty, st.scope) != TyMode::Copy;
     walk(inout ck, inout st, ex.x, !borrowed);
     let original = copy_binds(in st.binds);
     let floor = original.len();
@@ -966,7 +1095,7 @@ fn loop_body(inout ck: Ck, inout st: Proof, ex: Ex, body: u32, pat: u32) {
     }
     walk(inout ck, inout st, body, true);
     // An unused linear loop body value must be consumed (E0302).
-    if lin_of(inout ck, ex_type(in ck, body)) != LIN_NO {
+    if lin_of(inout ck, st.scope, ex_type(in ck, body)) != LIN_NO {
         st.ok = false;
     }
     st.binds.truncate(saved);
@@ -988,14 +1117,14 @@ fn opaque(inout ck: Ck, inout st: Proof, ex: Ex) {
             continue;
         }
         let ty = ex_type(in ck, wrapping_u32(i));
-        if ty != NONE32 && lin_of(inout ck, ty) != LIN_NO {
+        if ty != NONE32 && lin_of(inout ck, st.scope, ty) != LIN_NO {
             st.ok = false;
             return;
         }
     }
     for i in 0..ck.params.len() {
         let p = ck.param(i);
-        if p.start >= ex.start && p.end <= ex.end && lin_of(inout ck, p.ty) != LIN_NO {
+        if p.start >= ex.start && p.end <= ex.end && lin_of(inout ck, st.scope, p.ty) != LIN_NO {
             st.ok = false;
             return;
         }
@@ -1007,14 +1136,17 @@ fn opaque(inout ck: Ck, inout st: Proof, ex: Ex) {
 // and the continuation), NONE8 for an unknown operation.
 // Also its type (NONE32 for the continuation) and whether it may be
 // linear (a continuation is only for a linear effect).
-fn clause_pass(inout ck: Ck, effect: u32, op: u32, i: u64) -> (u8, u32, bool) {
+fn clause_pass(inout ck: Ck, ex: Ex, op: u32, i: u64) -> (u8, u32, bool) {
     for f in 0..ck.fns.len() {
         let sig = ck.fsig(wrapping_u32(f));
-        if sig.effect != effect || !names_method(inout ck, sig.name, op) {
+        if sig.effect != ex.y || !names_method(inout ck, sig.name, op) {
             continue;
         }
+        if i == widen_u64(sig.param_count) && ex.z != NONE32 {
+            return (P_SINK, ex_type(in ck, ex.z), false);
+        }
         if i >= widen_u64(sig.param_count) {
-            return (P_SINK, NONE32, !abortable_effect(in ck, effect));
+            return (P_SINK, NONE32, !abortable_effect(in ck, ex.y));
         }
         let p = ck.param(wrapping_add(widen_u64(sig.param_start), i));
         return (p.pass, p.ty, true);
@@ -1063,7 +1195,12 @@ fn clause(inout ck: Ck, inout st: Proof, ex: Ex, c: u64) {
                 own_name = true;
             }
         }
-        if b.lin != LIN_NO && !own_name && names_inside(in ck, b.name, body.start, body.end) {
+        // Stateful clauses can snapshot a known copy. Inout borrows and
+        // bindings whose ownership or type is unknown still need E0404.
+        if (b.lin != LIN_NO || (ex.z != NONE32 && !b.capture_copy))
+            && !own_name
+            && names_inside(in ck, b.name, body.start, body.end)
+        {
             st.ok = false;
             return;
         }
@@ -1073,9 +1210,20 @@ fn clause(inout ck: Ck, inout st: Proof, ex: Ex, c: u64) {
     for i in 0..widen_u64(cl.pat_count) {
         let pat = u32_at(in ck.clause_pats, wrapping_add(widen_u64(cl.pat_start), i));
         if c == 0 {
-            bind_pattern(inout ck, inout st, pat, ex_type(in ck, ex.x), true, true);
+            let mut ty = ex_type(in ck, ex.x);
+            if ex.z != NONE32 {
+                if ty == NONE32 || ck.ctx.types.kind(ty) == TyKind::Infer {
+                    st.ok = false;
+                    return;
+                }
+                let mut pair = ChunkSeq::new[u32]();
+                pair.push(ty);
+                pair.push(ex_type(in ck, ex.z));
+                ty = ck.ctx.types.tuple(in pair);
+            }
+            bind_pattern(inout ck, inout st, pat, ty, true, true);
         } else {
-            let (pass, ty, may_lin) = clause_pass(inout ck, ex.y, cl.name, i);
+            let (pass, ty, may_lin) = clause_pass(inout ck, ex, cl.name, i);
             if pass == NONE8 {
                 st.ok = false;
                 return;
@@ -1088,13 +1236,24 @@ fn clause(inout ck: Ck, inout st: Proof, ex: Ex, c: u64) {
     st.binds = outer;
 }
 
-// A `handle` expression without handler state: its body in the enclosing
-// environment, where no jump is followed, then each clause in its own.
+fn known_scalar(in ck: Ck, ty: u32) -> bool {
+    if ty == NONE32 {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    node.kind == TyKind::Lit
+        || (node.kind == TyKind::Named && node.n == 0 && ck.ctx.world.k.is_scalar(node.name))
+}
+
+// A `handle` evaluates its state before installation. Scalar state is copy
+// and needs no linear state guard. Other state still requires its own proof.
 fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
     if ex.z != NONE32 {
-        // Linear handler state (`state_guards`) is not followed.
-        st.ok = false;
-        return;
+        if !known_scalar(in ck, ex_type(in ck, ex.z)) {
+            st.ok = false;
+            return;
+        }
+        walk(inout ck, inout st, ex.z, true);
     }
     let floor = st.loop_floor;
     let args = st.args;
@@ -1103,6 +1262,8 @@ fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
     if floor != NONE64 || ex.y == ck.ctx.world.k.region {
         st.args = wrapping_add(st.args, 1);
     }
+    let in_handler = st.in_handler;
+    st.in_handler = true;
     walk(inout ck, inout st, ex.x, true);
     // No jump leaves a clause.
     st.loop_floor = NONE64;
@@ -1115,6 +1276,7 @@ fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
     }
     st.loop_floor = floor;
     st.args = args;
+    st.in_handler = in_handler;
 }
 
 // Walks `e`, a value the context owns (`Usage::Own`) when `own`, else a
@@ -1131,19 +1293,24 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
     let k = ex.kind;
     let ty = ex_type(in ck, e);
     // A linear temporary cannot be borrowed: bind it first (E0302).
-    if !own && k != E_NAME && k != E_FIELD && k != E_INDEX && lin_of(inout ck, ty) != LIN_NO {
+    if !own
+        && k != E_NAME
+        && k != E_FIELD
+        && k != E_INDEX
+        && lin_of(inout ck, st.scope, ty) != LIN_NO
+    {
         st.ok = false;
         return;
     }
     if k == E_NAME {
         use_name(inout ck, inout st, e, own);
     } else if k == E_FIELD {
-        if own && (ty == NONE32 || mode_free(inout ck, ty) != TyMode::Copy) {
+        if own && (ty == NONE32 || mode_at(inout ck, ty, st.scope) != TyMode::Copy) {
             part_move(inout ck, inout st, e);
         }
         walk(inout ck, inout st, ex.x, false);
     } else if k == E_INDEX {
-        if own && (ty == NONE32 || mode_free(inout ck, ty) != TyMode::Copy) {
+        if own && (ty == NONE32 || mode_at(inout ck, ty, st.scope) != TyMode::Copy) {
             part_move(inout ck, inout st, e);
         }
         walk(inout ck, inout st, ex.x, false);
@@ -1161,7 +1328,7 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         call(inout ck, inout st, ex);
     } else if k == E_UNARY {
         walk(inout ck, inout st, ex.x, true);
-        if lin_of(inout ck, ex_type(in ck, ex.x)) != LIN_NO {
+        if lin_of(inout ck, st.scope, ex_type(in ck, ex.x)) != LIN_NO {
             st.ok = false;
         }
     } else if k == E_BINARY {
@@ -1172,8 +1339,8 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         if consumed_count(in st) != before {
             st.ok = false;
         }
-        if lin_of(inout ck, ex_type(in ck, ex.x)) != LIN_NO
-            || lin_of(inout ck, ex_type(in ck, ex.z)) != LIN_NO
+        if lin_of(inout ck, st.scope, ex_type(in ck, ex.x)) != LIN_NO
+            || lin_of(inout ck, st.scope, ex_type(in ck, ex.z)) != LIN_NO
         {
             st.ok = false;
         }
@@ -1197,13 +1364,13 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         }
         if k == E_BREAK && ex.y != 0 {
             walk(inout ck, inout st, ex.x, true);
-            if lin_of(inout ck, ex_type(in ck, ex.x)) != LIN_NO {
+            if lin_of(inout ck, st.scope, ex_type(in ck, ex.x)) != LIN_NO {
                 st.ok = false;
             }
         }
     } else if k == E_ASSIGN || k == E_ARRAY_WRITE {
         walk(inout ck, inout st, ex.z, true);
-        if lin_of(inout ck, ex_type(in ck, ex.x)) != LIN_NO {
+        if lin_of(inout ck, st.scope, ex_type(in ck, ex.x)) != LIN_NO {
             st.ok = false;
         }
         part_move(inout ck, inout st, ex.x);
@@ -1214,15 +1381,16 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
     } else if k == E_LOOP {
         loop_body(inout ck, inout st, ex, ex.x, NONE32);
     } else if k == E_FOR {
-        if ck.ex(ex.x).kind != E_RANGE {
+        let range = ck.ex(ex.x).kind == E_RANGE;
+        if !range && !copy_slice_iter(inout ck, ex.x) {
             st.ok = false;
             return;
         }
-        walk(inout ck, inout st, ex.x, true);
+        walk(inout ck, inout st, ex.x, range);
         loop_body(inout ck, inout st, ex, ex.z, ex.y);
     } else if k == E_TRY {
         walk(inout ck, inout st, ex.x, true);
-        checkpoint(inout st);
+        try_checkpoint(inout ck, inout st, ex);
     } else if k == E_HANDLE {
         handle(inout ck, inout st, ex);
     } else if k == E_CLOSURE {
@@ -1248,14 +1416,14 @@ pub fn linear_function(inout ck: Ck, lo: u64, hi: u64) -> bool {
             return true;
         }
         let ty = ex_type(in ck, wrapping_u32(i));
-        if ty != NONE32 && lin_of(inout ck, ty) == LIN_YES {
+        if ty != NONE32 && lin_of(inout ck, lo, ty) == LIN_YES {
             return true;
         }
     }
     for i in 0..ck.params.len() {
         let p = ck.param(i);
         if p.start >= lo && p.end <= hi {
-            if lin_of(inout ck, p.ty) != LIN_NO {
+            if lin_of(inout ck, lo, p.ty) != LIN_NO {
                 return true;
             }
         }
@@ -1263,10 +1431,15 @@ pub fn linear_function(inout ck: Ck, lo: u64, hi: u64) -> bool {
     false
 }
 
-// Whether the checked function spanning `lo..hi` provably consumes every
-// owned linear binding exactly once on every returning path, agrees on
-// them across branches and holds none across an abortable checkpoint.
-pub fn linear_proof(inout ck: Ck, in user: ChunkSeq[u8], lo: u64, hi: u64) -> bool {
+// Check the function's moves, joins and checkpoints. Publish its known
+// Fail unwinds only after the entire function's ownership walk succeeds.
+pub fn linear_proof(
+    inout ck: Ck,
+    in user: ChunkSeq[u8],
+    lo: u64,
+    hi: u64,
+    inout unwinds: ChunkSeq[FailUnwind]
+) -> bool {
     // The body: the last expression read inside the span.
     let mut body = NONE32;
     for i in 0..ck.exs.len() {
@@ -1285,7 +1458,10 @@ pub fn linear_proof(inout ck: Ck, in user: ChunkSeq[u8], lo: u64, hi: u64) -> bo
         ops.push(u64_at(in overflow, i));
     }
     let mut st = Proof {
+        scope: lo,
         binds: ChunkSeq::new[Bound](),
+        unwinds: ChunkSeq::new[FailUnwind](),
+        in_handler: false,
         ok: true,
         loop_floor: NONE64,
         ops: ops,
@@ -1296,8 +1472,17 @@ pub fn linear_proof(inout ck: Ck, in user: ChunkSeq[u8], lo: u64, hi: u64) -> bo
         if !marked(in user, wrapping_u32(i)) || p.start < lo || p.end > root.start {
             continue;
         }
-        let lin = lin_of(inout ck, p.ty);
-        st.binds.push(Bound { name: p.name, lin: lin, owned: p.pass == P_SINK, consumed: false });
+        let lin = lin_of(inout ck, lo, p.ty);
+        st.binds.push(Bound {
+            name: p.name,
+            lin: lin,
+            capture_copy: (p.pass == TyPass::Sink || p.pass == TyPass::In)
+                && known_scalar(in ck, p.ty),
+            owned: p.pass == P_SINK,
+            consumed: false,
+            start: p.start,
+            end: p.end
+        });
     }
     for i in 0..ck.exs.len() {
         let ex = ck.ex(wrapping_u32(i));
@@ -1308,5 +1493,8 @@ pub fn linear_proof(inout ck: Ck, in user: ChunkSeq[u8], lo: u64, hi: u64) -> bo
     }
     walk(inout ck, inout st, body, true);
     exhaust_from(inout st, 0);
+    if st.ok {
+        unwinds.extend(in st.unwinds.as_slice());
+    }
     st.ok
 }

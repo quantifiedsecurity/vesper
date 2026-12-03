@@ -21,7 +21,7 @@ mod native_walk_words;
 mod codegen_calls_words;
 
 // The word encoders read the shared ones through `super::`.
-use super::{Registry, Swap, check_words, env_off, ir_words, on, open, pass};
+use super::{Registry, Swap, check_words, env_off, ir_words, on, pass};
 
 /// `register_locals` plans answered by Vesper (`@vesper/native-walk`), and declined.
 static WALK_CALLS: AtomicU64 = AtomicU64::new(0);

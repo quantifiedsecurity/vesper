@@ -348,21 +348,7 @@ impl<M: Module> Codegen<'_, '_, M> {
     /// `uextend` to `I128` (`widen_u128` of an unsigned kind, or a
     /// widened `u64` constant) or an `iconcat` with a zero high word.
     fn low_word_of(&self, v: ir::Value) -> Option<ir::Value> {
-        use ir::{InstructionData as D, Opcode as O};
-        let ir::ValueDef::Result(inst, 0) = self.b.func.dfg.value_def(v) else {
-            return None;
-        };
-        match self.b.func.dfg.insts[inst] {
-            D::Unary {
-                opcode: O::Uextend,
-                arg,
-            } if self.b.func.dfg.value_type(arg) == types::I64 => Some(arg),
-            D::Binary {
-                opcode: O::Iconcat,
-                args: [low, high],
-            } if self.constant_of(high) == Some(0) => Some(low),
-            _ => None,
-        }
+        vesper_cranelift_sys::value_facts::unsigned_low_word(&self.b.func.dfg, v)
     }
     /// [`Self::wide_product`] when `b`'s high word is zero: `a * bl` leaves
     /// 128 bits only when `ah * bl` does, or when its low word plus the
@@ -709,41 +695,7 @@ impl<M: Module> Codegen<'_, '_, M> {
     /// seen through the reductions `coerce` applies to a literal (`band_imm`
     /// with a low mask, `ireduce` then `uextend`).
     fn constant_of(&self, v: ir::Value) -> Option<i64> {
-        use ir::{InstructionData as D, Opcode as O};
-        let ir::ValueDef::Result(inst, 0) = self.b.func.dfg.value_def(v) else {
-            return None;
-        };
-        let k = match self.b.func.dfg.insts[inst] {
-            D::UnaryImm {
-                opcode: O::Iconst,
-                imm,
-            } => imm.bits(),
-            D::BinaryImm64 {
-                opcode: O::BandImm,
-                arg,
-                imm,
-            } => self.constant_of(arg)? & imm.bits(),
-            D::Unary {
-                opcode: O::Uextend | O::Ireduce,
-                arg,
-            } => {
-                let bits = self
-                    .b
-                    .func
-                    .dfg
-                    .value_type(arg)
-                    .bits()
-                    .min(self.b.func.dfg.value_type(v).bits());
-                let k = self.constant_of(arg)?;
-                if bits >= 64 {
-                    k
-                } else {
-                    k & ((1i64 << bits) - 1)
-                }
-            }
-            _ => return None,
-        };
-        (k >= 0).then_some(k)
+        vesper_cranelift_sys::value_facts::nonnegative_word(&self.b.func.dfg, v)
     }
     /// `<<` or `>>` of an `I128` lane by a constant amount in `1..128`, on
     /// its two words: Cranelift lowers a 128-bit shift by its variable

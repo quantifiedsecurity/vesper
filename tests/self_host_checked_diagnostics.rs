@@ -319,6 +319,47 @@ impl Tally {
 }
 
 #[test]
+fn missing_traits_on_function_bounds_match_rust() {
+    for source in [
+        include_str!("fixtures/bounded_generics/reject/unknown_trait.ves"),
+        "fn f[T: Missing + Other](x: T) -> u64 { false }",
+    ] {
+        let ds = rust(source).unwrap();
+        assert!(!ds.is_empty() && ds.iter().all(|d| d.code == "E0601"));
+        assert_eq!(vesper_fields(source), Ok(hybrid_fields(&ds)));
+    }
+    let mut injected_traits = vec!["Eq".to_owned(), "Ord".to_owned(), "Hash".to_owned()];
+    for prelude in [
+        include_str!("../packages/vesper-preludes/preludes/streaming.ves"),
+        include_str!("../packages/vesper-preludes/preludes/telemetrable.ves"),
+    ] {
+        let parsed = vesper::parser::parse(prelude);
+        assert!(parsed.diagnostics.is_empty());
+        injected_traits.extend(
+            parsed
+                .module
+                .items
+                .into_iter()
+                .filter_map(|item| match item {
+                    vesper::ast::Item::Trait(t) => Some(t.name),
+                    _ => None,
+                }),
+        );
+    }
+    for name in injected_traits {
+        let source = format!("fn f[T: {name}](x: T) -> u64 {{ 0 }}");
+        assert_eq!(vesper_fields(&source), Err("frontend".to_owned()), "{name}");
+    }
+    for source in [
+        "trait Present {} fn f[T: Present](x: T) -> u64 { 0 }",
+        "fn f[T](x: T) -> u64 where X: Missing { 0 }",
+        "use model Ghost; fn f[T: Missing](x: T) -> u64 { 0 }",
+    ] {
+        assert_eq!(vesper_fields(source), Err("frontend".to_owned()));
+    }
+}
+
+#[test]
 fn small_sources_match_rust() {
     let sources = [
         "fn f() -> u64 { true }",
@@ -330,6 +371,11 @@ fn small_sources_match_rust() {
         "fn invert(x: u64) -> u64 { !x }",
         "fn a(x: u64) -> u64 { a(x, x) }",
         "struct S { a: u64 } fn g(s: S) -> u64 { s.b }",
+        include_str!("../examples/rejected/error_unwind.ves"),
+        "linear struct L {} fn step() -> Result[u64, u64] { Err(1) }
+         fn f(sink z: L, sink a: L) eff [Fail[u64]] {
+             step()?; let L {} = a; step()?; let L {} = z;
+         }",
     ];
     for source in sources {
         let r = rust(source).expect("parses");
@@ -337,6 +383,12 @@ fn small_sources_match_rust() {
         assert_eq!(vesper(source), Answer::Rows(rows_of(&r)), "{source}");
         assert_eq!(vesper_fields(source), Ok(hybrid_fields(&r)), "{source}");
     }
+    // A Result operand can consume the last obligation before it raises.
+    let moved = "linear struct L {} fn step(sink x: L) -> Result[u64, u64] {
+        let L {} = x; Err(1)
+    } fn f(sink x: L) eff [Fail[u64]] { step(sink x)?; }";
+    assert!(rust(moved).unwrap().is_empty());
+    assert_eq!(vesper_fields(moved), Err("post-checks".into()));
     // A clean world needs the checks the chain does not run yet.
     assert_eq!(
         vesper("fn f(x: u64) -> u64 { x }"),
@@ -346,6 +398,506 @@ fn small_sources_match_rust() {
         vesper_fields("fn f(x: u64) -> u64 { x }"),
         Err("post-checks".into())
     );
+}
+
+#[test]
+fn shared_slice_loops_borrow_the_iterable() {
+    let valid = "fn check(in bytes: Slice[u8], start: u64) -> u64 {
+        let mut total: u64 = 0;
+        for x in bytes[start..bytes.len()] { total = wrapping_add(total, widen_u64(x)); }
+        wrapping_add(total, widen_u64(bytes.try_get(start).unwrap_or(0)))
+    }";
+    assert!(rust(valid).unwrap().is_empty());
+    assert_eq!(vesper_fields(valid), Err("post-checks".into()));
+
+    let writes = "fn check(in bytes: Slice[u8]) {
+        for x in bytes { let _ = bytes.try_set(0, x); }
+    }";
+    assert!(rust(writes).unwrap().iter().any(|d| d.code == "E0307"));
+    assert_eq!(vesper_fields(writes), Err("ownership-shared".into()));
+
+    let changes_length = "fn check(inout bytes: ChunkSeq[u8]) {
+        for x in bytes { bytes.push(x); }
+    }";
+    assert!(
+        rust(changes_length)
+            .unwrap()
+            .iter()
+            .any(|d| d.code == "E0301")
+    );
+    assert_eq!(
+        vesper_fields(changes_length),
+        Err("skipped-function".into())
+    );
+}
+
+#[test]
+fn operations_on_declared_capability_labels_reach_post_checks() {
+    let effect = "linear effect Counter { fn next() -> i64; }";
+    for body in [
+        "fn tick() -> i64 eff [c: Counter] { c.next() }",
+        "fn tick() -> i64 eff [a: Counter, b: Counter] { wrapping_add(a.next(), b.next()) }",
+    ] {
+        let source = format!("{effect}\n{body}");
+        assert!(rust(&source).unwrap().is_empty());
+        assert_eq!(vesper_fields(&source), Err("post-checks".into()));
+    }
+    for (source, code) in [
+        (format!("{effect}\nfn tick() -> i64 eff [c: Counter] {{ c.next() }}\nfn bad() -> i64 {{ tick() }}"), "E0401"),
+        ("linear effect Counter[T] { fn get() -> T; }\nfn tick() -> u64 eff [c: Counter[u64]] { c.get() }\nfn bad() -> u64 eff [c: Counter[bool]] { tick() }".into(), "E0400"),
+    ] {
+        assert!(rust(&source).unwrap().iter().any(|d| d.code == code));
+        assert_eq!(vesper_fields(&source), Err("effects".into()));
+    }
+}
+
+#[test]
+fn scalar_handler_state_preserves_linear_obligations() {
+    let counting = include_str!("fixtures/packages/workspace/geometry/src/counting.ves");
+    let initialized = "linear struct Ticket { id: i64 }
+        fn spend(sink t: Ticket) -> i64 { let Ticket { id } = t; id }
+        linear effect Counter { fn next() -> i64; }
+        fn count(sink t: Ticket) -> i64 {
+            let value = handle c: Counter state count = spend(sink t) in { c.next() } with {
+                return (v, count) => wrapping_add(v, count),
+                next(count, resume) => resume(count, 1),
+            }; value
+        }";
+    let owned_result = "linear struct Ticket { id: i64 }
+        linear effect Get { fn next() -> Ticket; }
+        fn count() -> i64 { handle c: Get state ready = true in { c.next() } with {
+            return (t, ready) => { let Ticket { id } = t; if ready { id } else { 0 } },
+            next(ready, resume) => resume(Ticket { id: 1 }, ready),
+        } }";
+    for source in [counting, initialized, owned_result] {
+        assert!(rust(source).unwrap().is_empty(), "{source}");
+        assert_eq!(vesper_fields(source), Err("post-checks".into()), "{source}");
+    }
+    for (source, code) in [
+        (initialized.replace("resume(count, 1)", "count"), "E0302"),
+        (
+            initialized.replace(
+                "resume(count, 1)",
+                "wrapping_add(resume(count, 1), resume(count, 2))",
+            ),
+            "E0303",
+        ),
+        (
+            initialized.replace("}; value", "}; let _ = spend(sink t); value"),
+            "E0303",
+        ),
+        (
+            initialized
+                .replace(
+                    "fn count(sink t: Ticket)",
+                    "fn count(sink t: Ticket, inout captured: i64)",
+                )
+                .replace("wrapping_add(v, count)", "wrapping_add(v, captured)"),
+            "E0404",
+        ),
+        (
+            owned_result.replace(
+                "(t, ready) => { let Ticket { id } = t; if ready { id } else { 0 } }",
+                "(_, ready) => 0",
+            ),
+            "E0302",
+        ),
+    ] {
+        assert!(
+            rust(&source).unwrap().iter().any(|d| d.code == code),
+            "{source}"
+        );
+        assert_eq!(
+            vesper_fields(&source),
+            Err("ownership-linear".into()),
+            "{source}"
+        );
+    }
+    let linear_state = "linear struct Ticket { id: i64 }
+        linear effect Read { fn next() -> i64; }
+        fn count(sink seed: Ticket) -> i64 { handle c: Read state t = seed in { c.next() } with {
+            return (value, t) => { let Ticket { id } = t; wrapping_add(value, id) },
+            next(t, resume) => resume(1, sink t),
+        } }";
+    assert!(rust(linear_state).unwrap().is_empty());
+    assert_eq!(vesper_fields(linear_state), Err("ownership-linear".into()));
+}
+
+#[test]
+fn ownership_respects_each_checked_functions_mode_bounds() {
+    let option_methods = "fn read(values: Option[u8]) -> u8 {
+        values.unwrap_or(0)
+    }";
+    let copy = "fn discard_copy[T: mod copy](sink value: Option[T]) {
+        match value { Option::Some(_) => (), Option::None => () }
+    }";
+    let linear = "fn discard_linear[T: mod linear](sink value: Option[T]) {
+        match value { Option::Some(_) => (), Option::None => () }
+    }";
+    let affine = "fn discard_affine[T: mod affine](sink value: T) {}
+        fn use_twice[T: mod affine](sink value: T) {
+            discard_affine[T](sink value);
+            discard_affine[T](sink value);
+        }";
+    for source in [option_methods, copy] {
+        assert!(rust(source).unwrap().is_empty(), "{source}");
+        assert_eq!(vesper_fields(source), Err("post-checks".into()), "{source}");
+    }
+    for (source, code, reason) in [
+        (format!("{copy}\n{linear}"), "E0302", "ownership-linear"),
+        (format!("{linear}\n{copy}"), "E0302", "ownership-linear"),
+        (affine.into(), "E0303", "ownership-move"),
+    ] {
+        assert!(
+            rust(&source).unwrap().iter().any(|d| d.code == code),
+            "{source}"
+        );
+        assert_eq!(vesper_fields(&source), Err(reason.into()), "{source}");
+    }
+}
+
+#[test]
+fn stateful_handler_captures_only_proven_scalar_copies() {
+    let local = "linear effect Counter { fn next() -> i64; }
+        fn count() -> i64 {
+            let step: i64 = 3;
+            handle c: Counter state n = 5 in { c.next() } with {
+                return (value, n) => wrapping_add(value, n),
+                next(n, resume) => resume(n, wrapping_add(n, step)),
+            }
+        }";
+    let parameter = |pass: &str| {
+        local
+            .replace("fn count()", &format!("fn count({pass} step: i64)"))
+            .replace("let step: i64 = 3;", "")
+    };
+    for source in [local.to_owned(), parameter("in"), parameter("sink")] {
+        assert!(rust(&source).unwrap().is_empty(), "{source}");
+        assert_eq!(
+            vesper_fields(&source),
+            Err("post-checks".into()),
+            "{source}"
+        );
+    }
+    let affine = format!(
+        "affine struct Cell {{ n: i64 }}\n{}",
+        local
+            .replace("let step: i64 = 3;", "let step = Cell { n: 3 };")
+            .replace("wrapping_add(n, step)", "wrapping_add(n, step.n)")
+    );
+    for source in [parameter("inout"), affine] {
+        assert!(rust(&source).unwrap().iter().any(|d| d.code == "E0404"));
+        assert_eq!(
+            vesper_fields(&source),
+            Err("ownership-linear".into()),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn ownership_allows_a_scalar_read_from_a_sibling_record_field() {
+    let fields = "struct Args { values: ChunkSeq[u8], ends: ChunkSeq[u64] }";
+    let disjoint = format!(
+        "{fields} fn append_end(inout args: Args) {{ args.ends.push(args.values.len()); }}"
+    );
+    assert!(rust(&disjoint).unwrap().is_empty());
+    assert_eq!(vesper_fields(&disjoint), Err("post-checks".into()));
+
+    let overlap = format!(
+        "{fields} fn append_end(inout args: Args) {{ args.ends.extend(in args.ends.as_slice()); }}"
+    );
+    assert!(rust(&overlap).unwrap().iter().any(|d| d.code == "E0301"));
+    assert_eq!(vesper_fields(&overlap), Err("ownership-call".into()));
+}
+
+#[test]
+fn ownership_uses_the_resolved_loan_of_whole_sequence_views() {
+    let args = "struct Args { ends: ChunkSeq[u64] }";
+    let shared = format!(
+        "{args}
+         fn read(in ends: Slice[u64], in other: Slice[u64]) -> u64 {{ ends.len() }}
+         fn good(in a: Args) -> u64 {{ read(in a.ends.as_slice(), in a.ends.as_slice()) }}"
+    );
+    let write = format!("{args} fn write(inout ends: Slice[u64]) {{}}");
+    let mutable =
+        format!("{write} fn good(inout a: Args) {{ write(inout a.ends.as_slice_mut()); }}");
+    for good in [shared, mutable] {
+        assert!(rust(&good).unwrap().is_empty(), "{good}");
+        assert_eq!(vesper_fields(&good), Err("post-checks".into()), "{good}");
+    }
+
+    for method in ["as_slice", "as_slice_mut"] {
+        let bad = format!("{write} fn bad(in a: Args) {{ write(inout a.ends.{method}()); }}");
+        assert!(rust(&bad).unwrap().iter().any(|d| d.code == "E0307"));
+        assert_eq!(vesper_fields(&bad), Err("ownership-shared".into()), "{bad}");
+    }
+
+    let overlap = format!(
+        "{args}
+         fn combine(in first: Slice[u64], inout second: Slice[u64]) {{}}
+         fn bad(inout a: Args) {{ combine(in a.ends.as_slice(), inout a.ends.as_slice_mut()); }}"
+    );
+    assert!(rust(&overlap).unwrap().iter().any(|d| d.code == "E0301"));
+    assert_eq!(vesper_fields(&overlap), Err("ownership-call".into()));
+}
+
+#[test]
+fn ownership_keeps_bound_str_byte_views_read_only_and_in_scope() {
+    let read = "fn count(in bytes: Slice[u8]) -> u64 { bytes.len() }";
+    let good = format!(
+        "{read}
+         fn view(in s: Str, lo: u64) -> u64 {{
+             let bytes = s.as_bytes();
+             let tail = bytes[lo..bytes.len()];
+             wrapping_add(count(in tail), count(in bytes[lo..bytes.len()]))
+         }}"
+    );
+    assert!(rust(&good).unwrap().is_empty());
+    assert_eq!(vesper_fields(&good), Err("post-checks".into()));
+
+    let direct = format!("{read} fn view(in s: Str) -> u64 {{ count(in s.as_bytes()) }}");
+    assert!(rust(&direct).unwrap().is_empty());
+    assert_eq!(vesper_fields(&direct), Err("post-checks".into()));
+
+    let escaped = "fn view(in s: Str) -> Slice[u8] {
+        let bytes = s.as_bytes();
+        let tail = bytes[0..bytes.len()];
+        tail
+    }";
+    let capture = format!(
+        "{read}
+         fn view(in s: Str) -> fn() -> u64 {{
+             let bytes = s.as_bytes();
+             || count(in bytes)
+         }}"
+    );
+    let overlap = "fn both(in a: Slice[u8], inout b: Slice[u8]) {}
+        fn view(in s: Str) {
+            let bytes = s.as_bytes();
+            both(in bytes, inout bytes[0..bytes.len()]);
+        }";
+    for (bad, code) in [(escaped, "E0305"), (&capture, "E0310"), (overlap, "E0301")] {
+        assert!(rust(bad).unwrap().iter().any(|d| d.code == code), "{bad}");
+        assert_eq!(vesper_fields(bad), Err("skipped-function".into()), "{bad}");
+    }
+
+    let mutable = good.replace("let bytes", "let mut bytes");
+    assert!(rust(&mutable).unwrap().iter().any(|d| d.code == "E1531"));
+    assert!(vesper_fields(&mutable).is_err());
+}
+
+#[test]
+fn ownership_recognizes_shared_view_operands_of_sequence_builtins() {
+    let header = "fn banner(in arch: Str) -> ChunkSeq[u8] {
+        let mut text = ChunkSeq::new[u8]();";
+    let direct = format!("{header} text.extend(in arch.as_bytes()); text }}");
+    let bound = format!(
+        "{header} let bytes = arch.as_bytes(); text.extend(in bytes[0..bytes.len()]); text }}"
+    );
+    for good in [direct, bound] {
+        assert!(rust(&good).unwrap().is_empty(), "{good}");
+        assert_eq!(vesper_fields(&good), Err("post-checks".into()), "{good}");
+    }
+
+    for (bad, code, reason) in [
+        (
+            "fn bad(inout text: ChunkSeq[u8]) { text.extend(in text.as_slice()); }",
+            "E0301",
+            "ownership-call",
+        ),
+        (
+            "fn bad(in text: ChunkSeq[u8], in arch: Str) { text.extend(in arch.as_bytes()); }",
+            "E0307",
+            "ownership-shared",
+        ),
+    ] {
+        assert!(rust(bad).unwrap().iter().any(|d| d.code == code), "{bad}");
+        assert_eq!(vesper_fields(bad), Err(reason.into()), "{bad}");
+    }
+}
+
+#[test]
+fn frozen_binding_guard_respects_resolved_mutable_places() {
+    let sources = [
+        (
+            "fn observe() -> u64 { let count: u64 = 5; count }
+             fn acc() -> u64 {
+                 let mut count: u64 = 0;
+                 count = wrapping_add(count, 1);
+                 count
+             }",
+            "let mut count: u64 = 0",
+            "let count: u64 = 0",
+        ),
+        (
+            "fn change(inout count: u64) { count = wrapping_add(count, 1); }
+             fn observe() -> u64 {
+                 let count: u64 = 2;
+                 let inner = { let mut count: u64 = 1; change(inout count); count };
+                 count
+             }",
+            "let mut count: u64 = 1",
+            "let count: u64 = 1",
+        ),
+        (
+            "struct Counter { n: u64 }
+             impl Counter {
+                 fn bump(inout self) { self.n = wrapping_add(self.n, 1); }
+             }
+             fn observe() -> u64 { let tally = Counter { n: 5 }; tally.n }
+             fn acc() -> u64 { let mut tally = Counter { n: 0 }; tally.bump(); tally.n }",
+            "let mut tally",
+            "let tally",
+        ),
+    ];
+    for (good, mutable, frozen) in sources {
+        assert!(rust(good).unwrap().is_empty(), "{good}");
+        assert_eq!(vesper_fields(good), Err("post-checks".into()), "{good}");
+        let bad = good.replace(mutable, frozen);
+        assert!(rust(&bad).unwrap().iter().any(|d| d.code == "E0313"));
+        assert_eq!(vesper_fields(&bad), Err("frozen-binding".into()), "{bad}");
+    }
+}
+
+#[test]
+fn frozen_binding_guard_respects_resolved_numeric_intrinsics() {
+    for source in [
+        "fn read() -> u32 { let byte: u8 = 5; widen_u32(byte) }",
+        "fn read() -> u64 {
+            let word: u64 = 5;
+            let shift: u64 = 1;
+            rotate_left(word, shift)
+        }",
+    ] {
+        assert!(rust(source).unwrap().is_empty());
+        assert_eq!(vesper_fields(source), Err("post-checks".into()));
+    }
+
+    let shadowed = "fn widen_u32(inout byte: u8) -> u32 { byte = 5; 32 }
+        fn read() -> u32 { let byte: u8 = 5; widen_u32(inout byte) }";
+    let local = "fn mutate(inout byte: u8) -> u32 { byte = 5; 32 }
+        fn read() -> u32 {
+            let mut widen_u32 = mutate;
+            let byte: u8 = 5;
+            widen_u32(byte)
+        }";
+    for source in [shadowed, local] {
+        assert!(rust(source).unwrap().iter().any(|d| d.code == "E0313"));
+        assert_eq!(vesper_fields(source), Err("frozen-binding".into()));
+    }
+}
+
+#[test]
+fn frozen_binding_guard_respects_owned_constructor_operands() {
+    let declarations = "struct Payload { bytes: ChunkSeq[u8] }
+        enum Packet { Value(Payload) }";
+    let binding = "let payload = Payload { bytes: ChunkSeq::new[u8]() };";
+    let good =
+        format!("{declarations} fn packet() -> Packet {{ {binding} Packet::Value(payload) }}");
+    assert!(rust(&good).unwrap().is_empty());
+    assert_eq!(vesper_fields(&good), Err("post-checks".into()));
+
+    let reused = format!(
+        "{declarations} fn packet() -> u64 {{
+            {binding} let packet = Packet::Value(payload); payload.bytes.len()
+        }}"
+    );
+    assert!(rust(&reused).unwrap().iter().any(|d| d.code == "E0303"));
+    assert_eq!(vesper_fields(&reused), Err("ownership-move".into()));
+}
+
+#[test]
+fn ownership_recognizes_terminal_returns_of_affine_values() {
+    let source = "struct Args { values: ChunkSeq[u8] }
+        fn discard(sink value: Args) {}
+        fn choose(sink value: Args, limit: u64) -> Args {
+            for i in 0..limit {
+                if i == 0 { return value; }
+            }
+            value
+        }";
+    assert!(rust(source).unwrap().is_empty());
+    assert_eq!(vesper_fields(source), Err("post-checks".into()));
+
+    for (bad, code) in [
+        (
+            source.replace("return value;", "discard(sink value);"),
+            "E0312",
+        ),
+        (
+            source.replace("    for i", "    discard(sink value);\n    for i"),
+            "E0303",
+        ),
+        (
+            source.replace("choose(sink value", "choose(in value"),
+            "E0305",
+        ),
+    ] {
+        assert!(rust(&bad).unwrap().iter().any(|d| d.code == code), "{bad}");
+        assert_eq!(vesper_fields(&bad), Err("ownership-move".into()), "{bad}");
+    }
+}
+
+#[test]
+fn ownership_follows_disjoint_sink_arguments_in_returned_calls() {
+    let source = "struct Args { values: ChunkSeq[u8] }
+        fn consume(sink value: Args) {}
+        fn choose(sink value: Args, limit: u64) {
+            for i in 0..limit {
+                if i == 0 { return consume(sink value); }
+            }
+            consume(sink value);
+        }";
+    assert!(rust(source).unwrap().is_empty());
+    assert_eq!(vesper_fields(source), Err("post-checks".into()));
+
+    let prior_move = source.replace("for i", "consume(sink value);\n            for i");
+    assert!(rust(&prior_move).unwrap().iter().any(|d| d.code == "E0303"));
+    assert_eq!(vesper_fields(&prior_move), Err("ownership-move".into()));
+
+    for (params, args) in [
+        ("sink first: Args, in second: Args", "sink value, in value"),
+        ("in first: Args, sink second: Args", "in value, sink value"),
+    ] {
+        let bad = format!(
+            "struct Args {{ values: ChunkSeq[u8] }}
+             fn consume({params}) {{}}
+             fn choose(sink value: Args) {{ return consume({args}); }}"
+        );
+        assert!(rust(&bad).unwrap().iter().any(|d| d.code == "E0301"));
+        assert_eq!(vesper_fields(&bad), Err("ownership-move".into()), "{bad}");
+    }
+}
+
+#[test]
+fn ownership_follows_unique_affine_fields_in_returned_records() {
+    let source = "struct Args { values: ChunkSeq[u8] }
+        struct Parsed { value: Args, flag: bool }
+        fn choose(sink value: Args, limit: u64) -> Parsed {
+            for i in 0..limit {
+                if i == 0 { return Parsed { value: value, flag: true }; }
+            }
+            Parsed { value: value, flag: false }
+        }";
+    assert!(rust(source).unwrap().is_empty());
+    assert_eq!(vesper_fields(source), Err("post-checks".into()));
+
+    let overlap = "struct Args { values: ChunkSeq[u8] }
+        struct Parsed { first: Args, second: Args }
+        fn choose(sink value: Args) -> Parsed {
+            return Parsed { first: value, second: value };
+        }";
+    let borrowed = source.replace("choose(sink value", "choose(in value");
+    let incomplete = source.replace("value: value, flag: true", "value: value");
+    for (bad, code) in [
+        (overlap, "E0303"),
+        (&borrowed, "E0305"),
+        (&incomplete, "E0204"),
+    ] {
+        assert!(rust(bad).unwrap().iter().any(|d| d.code == code), "{bad}");
+        assert_eq!(vesper_fields(bad), Err("ownership-move".into()), "{bad}");
+    }
 }
 
 /// Sources where an `ok` once held fewer diagnostics than Rust's, or a

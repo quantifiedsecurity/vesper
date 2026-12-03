@@ -15,8 +15,9 @@ use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset, u64_at};
 use @vesper/export-build::{link_target_ok, plan_unresolved, target_os};
 use @vesper/export-build::native_request::{append_windows_stack_probes};
 use @vesper/export-build::calls_input::{
-    CALLS_OK, CallsInput, calls_wire_len, put_calls_wire, stage2_entry_calls_input,
-    stage2_entry_calls_input_lowered
+    CALLS_OK, CallsInput, calls_wire_bytes, calls_wire_len, put_calls_wire,
+    stage2_entry_calls_input, stage2_entry_calls_input_lowered,
+    stage2_entry_calls_input_with_optimizers
 };
 use @vesper/native-lib::{
     executable_inline_checkpoint, executable_inline_input, executable_inline_words,
@@ -24,6 +25,7 @@ use @vesper/native-lib::{
     executable_walk_hoist, executable_instance_batch, executable_object_batched
 };
 use @vesper/stage2::{Lowered, profile_heap};
+use @vesper/native-lib::jit::{execute};
 use @vesper-std/fs::{IoError, append_path, read_path, remove_staged, rename_path, write_path};
 
 // The object was written.
@@ -86,6 +88,42 @@ const ONE_EXPORT: u64 = 1;
 pub struct Built {
     pub reason: u64,
     pub error: ChunkSeq[u8],
+}
+
+// Prepare the same checked entry task used by the executable builder.
+// JIT code is defined and invoked in the current process, without a file.
+pub fn jit_package(
+    in root: Slice[u8],
+    in triple: Slice[u8],
+    in entry: Slice[u8],
+    ast_optimize: bool,
+    optimize: bool
+) -> (bool, ChunkSeq[u8]) eff [Ffi[StdFs], Ffi[Cranelift]] {
+    let os = target_os(in triple);
+    let calls = stage2_entry_calls_input_with_optimizers(
+        in root,
+        in os.as_slice(),
+        in entry,
+        ast_optimize,
+        optimize,
+        false
+    );
+    if calls.declined != CALLS_OK || calls_wire_len(in calls) == 0 {
+        let mut error = calls.err;
+        if error.len() == 0 {
+            error.extend(in "Stage 2 could not lower this package for JIT compilation".as_bytes());
+        }
+        return (false, error);
+    }
+    if calls.verified {
+        let mut error = ChunkSeq::new[u8]();
+        error.extend(
+            in "Stage 2 JIT does not support this package's verified capabilities".as_bytes()
+        );
+        return (false, error);
+    }
+    let wire = calls_wire_bytes(in calls);
+    execute(in wire.as_slice(), in triple, in entry, optimize)
 }
 
 fn put_word(inout r#out: ChunkSeq[u8], v: u64) {

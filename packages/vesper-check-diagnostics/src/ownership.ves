@@ -9,12 +9,15 @@
 // `linear_proof` (linear.ves), which also follows its moves.
 
 use @vesper/check-core-typing::exprs::{Arg, Ck, Ex, fn_index};
+use @vesper/check-core-typing::methods::{
+    is_method, is_seq_or_slice, is_text, seq_elem, sequence_view_pass
+};
 use @vesper/check-data::types::{TyKind, TyMode};
 use @vesper/check-data::util::{u32_at};
-use @vesper/check-data::world::{constructor};
+use @vesper/check-data::world::{Variant, constructor};
 use self::linear::{
-    builtin_receiver, ex_type, linear_function, linear_proof, marked, mode_free, names_inside,
-    names_method, place_root, row_spans, span_count, span_end, span_start
+    FailUnwind, builtin_receiver, copy_slice_iter, ex_type, linear_function, linear_proof, marked,
+    mode_at, names_inside, names_method, place_root, row_spans, span_count, span_end, span_start
 };
 
 const NONE32: u32 = 4294967295;
@@ -22,12 +25,15 @@ const NONE64: u64 = 18446744073709551615;
 
 // Expression kinds of the stream (`E_*` of check-core-typing's exprs.ves).
 const E_NAME: u8 = 5;
+const E_STRUCT: u8 = 7;
 const E_CALL: u8 = 9;
 const E_FIELD: u8 = 10;
 const E_MATCH: u8 = 14;
+const E_RETURN: u8 = 15;
 const E_FOR: u8 = 17;
 const E_LOOP: u8 = 19;
 const E_ASSIGN: u8 = 16;
+const E_HANDLE: u8 = 22;
 const E_CLOSURE: u8 = 24;
 const E_ARRAY_WRITE: u8 = 25;
 const E_INDEX: u8 = 40;
@@ -151,7 +157,7 @@ fn borrowed_param(
         if p.pass == P_INOUT && lent {
             return true;
         }
-        if p.pass == P_IN && !(copy_ok && mode_free(inout ck, p.ty) == TyMode::Copy) {
+        if p.pass == P_IN && !(copy_ok && mode_at(inout ck, p.ty, p.start) == TyMode::Copy) {
             return true;
         }
     }
@@ -188,6 +194,147 @@ fn mark(inout seen: ChunkSeq[u8], e: u32) {
     let ok = seen.try_set(widen_u64(e), 1);
 }
 
+fn ordinary_record(in ck: Ck, ty: u32) -> Option[Variant] {
+    let node = ck.ctx.types.node(ty);
+    if node.kind != TyKind::Named {
+        return Option::None;
+    }
+    let index = ck.ctx.world.lookup(node.name);
+    if index == NONE32 {
+        return Option::None;
+    }
+    let adt = ck.ctx.world.adt(index);
+    if adt.is_enum || adt.tile != 0 || adt.vn != 1 {
+        return Option::None;
+    }
+    let variant = ck.ctx.world.variant(widen_u64(adt.va));
+    if variant.named {
+        Option::Some(variant)
+    } else {
+        Option::None
+    }
+}
+
+fn mark_unique_move(in ck: Ck, inout returns: ChunkSeq[u8], container: Ex, operand: u32) {
+    let taken = ck.ex(operand);
+    if taken.kind == E_NAME
+        && taken.y == 0
+        && !names_inside(in ck, taken.x, container.start, taken.start)
+        && !names_inside(in ck, taken.x, taken.end, container.end)
+    {
+        mark(inout returns, operand);
+    }
+}
+
+// Only a complete explicit record supplies every value here. An omitted
+// field could evaluate a default outside the recorded initializer operands.
+fn mark_returned_record(in ck: Ck, inout returns: ChunkSeq[u8], e: u32, value: Ex) {
+    let variant = match ordinary_record(in ck, ex_type(in ck, e)) {
+        Option::Some(v) => v,
+        Option::None => return,
+    };
+    if value.n != variant.fc {
+        return;
+    }
+    let count = widen_u64(value.n);
+    let mut seen = ChunkSeq::new[bool]();
+    seen.resize(count, false);
+    for i in 0..count {
+        let name = u32_at(in ck.field_names, wrapping_add(widen_u64(value.a), i));
+        let field = ck.ctx.world.find_field(variant, name);
+        if field == NONE32 || ck.ctx.world.field(widen_u64(field)).modality != 0 {
+            return;
+        }
+        let index = wrapping_sub(widen_u64(field), widen_u64(variant.fa));
+        if seen.try_get(index).unwrap_or(true) || !seen.try_set(index, true) {
+            return;
+        }
+    }
+    for i in 0..count {
+        mark_unique_move(in ck, inout returns, value, ck.kid(wrapping_add(widen_u64(value.a), i)));
+    }
+}
+
+// A direct `return call(...)` also exits the frame after taking an argument
+// by value. Allow a bare explicit sink only when the rest of the call never
+// mentions that binding, regardless of argument order.
+fn mark_return_operands(in ck: Ck, inout returns: ChunkSeq[u8], e: u32) {
+    let value = ck.ex(e);
+    if value.kind == E_NAME {
+        mark(inout returns, e);
+        return;
+    }
+    if value.kind == E_STRUCT {
+        mark_returned_record(in ck, inout returns, e, value);
+        return;
+    }
+    if value.kind != E_CALL {
+        return;
+    }
+    let callee = ck.ex(value.x);
+    if callee.kind != E_NAME || callee.y != 0 || fn_index(in ck, callee.x) == NONE32 {
+        return;
+    }
+    for i in 0..widen_u64(value.n) {
+        let arg = arg_at(in ck, wrapping_add(widen_u64(value.a), i));
+        if !arg.explicit || arg.pass != P_SINK || widen_u64(arg.expr) >= ck.exs.len() {
+            continue;
+        }
+        mark_unique_move(in ck, inout returns, value, arg.expr);
+    }
+}
+
+// Builtin queries which take a shared receiver and return an independent
+// value. A non-copy element view and mutable element access keep their
+// conservative loan checks.
+fn shared_builtin_read(inout ck: Ck, ty: u32, method: u32, ex: Ex) -> bool {
+    if ty == NONE32 {
+        return false;
+    }
+    let seq = is_seq_or_slice(in ck, ty);
+    if ex.n == 0 && is_method(in ck, method, "len") {
+        return seq || is_text(in ck, ty);
+    }
+    seq
+        && ex.n == 1
+        && is_method(in ck, method, "try_get")
+        && mode_at(inout ck, seq_elem(in ck, ty), ex.start) == TyMode::Copy
+}
+
+// A built-in scalar query of a distinct field of the same named record.
+// The argument must be only that query: there are no other operands,
+// dynamic projections, or enclosing scopes to conceal a use of the loan.
+fn sibling_field_query(inout ck: Ck, receiver_id: u32, arg: Ex) -> bool {
+    let receiver = ck.ex(receiver_id);
+    if receiver.kind != E_FIELD || arg.kind != E_CALL || arg.n != 0 {
+        return false;
+    }
+    let query = ck.ex(arg.x);
+    if query.kind != E_FIELD {
+        return false;
+    }
+    let field = ck.ex(query.x);
+    if field.kind != E_FIELD || field.y == receiver.y {
+        return false;
+    }
+    let recv_base = ck.ex(receiver.x);
+    let read_base = ck.ex(field.x);
+    if recv_base.kind != E_NAME || read_base.kind != E_NAME || recv_base.x != read_base.x {
+        return false;
+    }
+    let base_ty = u32_at(in ck.field_base_types, widen_u64(receiver_id));
+    if base_ty == NONE32 || base_ty != u32_at(in ck.field_base_types, widen_u64(query.x)) {
+        return false;
+    }
+    let variant = match ordinary_record(in ck, base_ty) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    ck.ctx.world.find_field(variant, receiver.y) != NONE32
+        && ck.ctx.world.find_field(variant, field.y) != NONE32
+        && shared_builtin_read(inout ck, ex_type(in ck, query.x), query.y, arg)
+}
+
 // Whether a call may break a loan: an `inout` argument whose binding
 // another argument (or the receiver) names, a function value that is not
 // `copy` lent by an expression other than a closure or a parameter. Marks
@@ -196,6 +343,7 @@ fn call_conflicts(
     inout ck: Ck,
     in user: ChunkSeq[u8],
     in spans: ChunkSeq[u64],
+    e: u32,
     ex: Ex,
     inout borrowed: ChunkSeq[u8],
     inout writes: ChunkSeq[Write]
@@ -205,9 +353,13 @@ fn call_conflicts(
     let mut hi = ex.end;
     if callee.kind == E_FIELD {
         let mut pass = method_pass(inout ck, callee.y, 0);
-        if pass == P_SINK && builtin_receiver(inout ck, ex_type(in ck, callee.x)) {
-            // The sequence and text methods of `Checker::call` lend their
-            // receiver (counted as an `inout` write).
+        let ty = ex_type(in ck, callee.x);
+        if ck.shared_view_args.try_get(widen_u64(e)).unwrap_or(false)
+            || shared_builtin_read(inout ck, ty, callee.y, ex)
+        {
+            pass = P_IN;
+        } else if pass == P_SINK && builtin_receiver(inout ck, ty) {
+            // Conservatively count other builtin loans as writes.
             pass = P_INOUT;
         }
         if pass != P_SINK {
@@ -222,7 +374,9 @@ fn call_conflicts(
                     let arg = arg_at(in ck, wrapping_add(widen_u64(ex.a), i));
                     if widen_u64(arg.expr) < ck.exs.len() {
                         let a = ck.ex(arg.expr);
-                        if names_inside(in ck, root, a.start, a.end) {
+                        if names_inside(in ck, root, a.start, a.end)
+                            && !sibling_field_query(inout ck, callee.x, a)
+                        {
                             return true;
                         }
                     }
@@ -243,7 +397,7 @@ fn call_conflicts(
         let a = ck.ex(arg.expr);
         let ty = ex_type(in ck, arg.expr);
         if ty != NONE32 && ck.ctx.types.node(ty).kind == TyKind::Fn && pass != P_SINK {
-            if mode_free(inout ck, ty) != TyMode::Copy && a.kind != E_CLOSURE {
+            if mode_at(inout ck, ty, a.start) != TyMode::Copy && a.kind != E_CLOSURE {
                 if a.kind != E_NAME
                     || !borrowed_param(inout ck, in user, in spans, a.start, a.x, true, false)
                 {
@@ -254,7 +408,14 @@ fn call_conflicts(
         if pass != P_INOUT {
             continue;
         }
-        let root = place_root(in ck, arg.expr);
+        let mut root = place_root(in ck, arg.expr);
+        if root == NONE32 && a.kind == E_CALL {
+            let view = ck.ex(a.x);
+            let ty = ex_type(in ck, view.x);
+            if let Option::Some(_) = sequence_view_pass(in ck, a, view, ty) {
+                root = place_root(in ck, view.x);
+            }
+        }
         writes.push(Write { root: root, start: a.start, end: a.end });
         if root == NONE32 {
             continue;
@@ -313,6 +474,24 @@ fn bound_inside(in ck: Ck, root: u32, start: u64, end: u64) -> bool {
     false
 }
 
+// A marked return operand has no successor in the function. Closures and
+// handlers can delimit other scopes.
+fn returns_from_function(in ck: Ck, moved: Ex, function_end: u64) -> bool {
+    if moved.kind != E_NAME || function_end == NONE64 {
+        return false;
+    }
+    for i in 0..ck.exs.len() {
+        let around = ck.ex(wrapping_u32(i));
+        if (around.kind == E_CLOSURE || around.kind == E_HANDLE)
+            && around.start <= moved.start
+            && moved.end <= around.end
+        {
+            return false;
+        }
+    }
+    true
+}
+
 // Whether moving the place `e` (rooted at `root`) may be an error: a move
 // through a borrowed parameter (unless `matched`, a match scrutinee), a
 // later access of the binding in its function, an earlier one in a call
@@ -324,7 +503,8 @@ fn move_conflicts(
     in spans: ChunkSeq[u64],
     e: u32,
     root: u32,
-    matched: bool
+    matched: bool,
+    returned: bool
 ) -> bool {
     if root == NONE32 {
         return false;
@@ -334,7 +514,8 @@ fn move_conflicts(
         return true;
     }
     let end = function_end(in spans, moved.start);
-    if names_inside(in ck, root, moved.end, end) {
+    let terminal = returned && returns_from_function(in ck, moved, end);
+    if !terminal && names_inside(in ck, root, moved.end, end) {
         return true;
     }
     for i in 0..ck.exs.len() {
@@ -345,7 +526,9 @@ fn move_conflicts(
         if around.kind == E_CALL && names_inside(in ck, root, around.start, moved.start) {
             return true;
         }
-        if around.kind == E_LOOP || around.kind == E_FOR || around.kind == E_CLOSURE {
+        if !terminal
+            && (around.kind == E_LOOP || around.kind == E_FOR || around.kind == E_CLOSURE)
+        {
             if !bound_inside(in ck, root, around.start, around.end) {
                 return true;
             }
@@ -356,7 +539,11 @@ fn move_conflicts(
 
 // Whether a checked body may hold an ownership error core typing does
 // not write. `user[i]` marks `params[i]` as a parameter of the source.
-pub fn maybe_ownership_error(inout ck: Ck, in user: ChunkSeq[u8]) -> Str {
+pub fn maybe_ownership_error(
+    inout ck: Ck,
+    in user: ChunkSeq[u8],
+    inout unwinds: ChunkSeq[FailUnwind]
+) -> Str {
     let count = ck.exs.len();
     let mut borrowed: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut callees: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -376,7 +563,9 @@ pub fn maybe_ownership_error(inout ck: Ck, in user: ChunkSeq[u8]) -> Str {
     for k in 0..span_count(in spans) {
         let lo = span_start(in spans, k);
         let hi = span_end(in spans, k);
-        if linear_function(inout ck, lo, hi) && !linear_proof(inout ck, in user, lo, hi) {
+        if linear_function(inout ck, lo, hi)
+            && !linear_proof(inout ck, in user, lo, hi, inout unwinds)
+        {
             return OWNERSHIP_LINEAR;
         }
     }
@@ -386,7 +575,7 @@ pub fn maybe_ownership_error(inout ck: Ck, in user: ChunkSeq[u8]) -> Str {
         let (lo, hi) = function_at(in spans, ex.start);
         if lo == 0
             && hi == NONE64
-            && mode_free(inout ck, ex_type(in ck, wrapping_u32(i))) == TyMode::Linear
+            && mode_at(inout ck, ex_type(in ck, wrapping_u32(i)), ex.start) == TyMode::Linear
         {
             return OWNERSHIP_LINEAR;
         }
@@ -402,19 +591,29 @@ pub fn maybe_ownership_error(inout ck: Ck, in user: ChunkSeq[u8]) -> Str {
             if callee.kind == E_NAME
                 && callee.y == 0
                 && fn_index(in ck, callee.x) == NONE32
-                && mode_free(inout ck, ex_type(in ck, ex.x)) != TyMode::Copy
+                && mode_at(inout ck, ex_type(in ck, ex.x), callee.start) != TyMode::Copy
                 && !lent_param(inout ck, in user, in spans, callee.start, callee.x)
-                && move_conflicts(inout ck, in user, in spans, ex.x, callee.x, false)
+                && move_conflicts(inout ck, in user, in spans, ex.x, callee.x, false, false)
             {
                 return OWNERSHIP_CALL;
             }
             mark(inout callees, ex.x);
-            if call_conflicts(inout ck, in user, in spans, ex, inout borrowed, inout writes) {
+            if call_conflicts(
+                inout ck,
+                in user,
+                in spans,
+                wrapping_u32(i),
+                ex,
+                inout borrowed,
+                inout writes
+            ) {
                 return OWNERSHIP_CALL;
             }
         } else if ex.kind == E_ASSIGN || ex.kind == E_ARRAY_WRITE {
             mark(inout borrowed, ex.x);
             writes.push(Write { root: place_root(in ck, ex.x), start: ex.start, end: ex.end });
+        } else if ex.kind == E_FOR && copy_slice_iter(inout ck, ex.x) {
+            mark(inout borrowed, ex.x);
         } else if ex.kind == E_INDEX {
             mark(inout borrowed, ex.x);
         } else if ex.kind == E_CLOSURE {
@@ -435,13 +634,17 @@ pub fn maybe_ownership_error(inout ck: Ck, in user: ChunkSeq[u8]) -> Str {
     }
     // Moves of values that are not `copy`.
     let mut scrutinees: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut returns: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for i in 0..count {
         scrutinees.push(0);
+        returns.push(0);
     }
     for i in 0..count {
         let ex = ck.ex(wrapping_u32(i));
         if ex.kind == E_MATCH {
             mark(inout scrutinees, ex.x);
+        } else if ex.kind == E_RETURN && ex.y != 0 {
+            mark_return_operands(in ck, inout returns, ex.x);
         }
     }
     for i in 0..count {
@@ -460,14 +663,23 @@ pub fn maybe_ownership_error(inout ck: Ck, in user: ChunkSeq[u8]) -> Str {
         } else if ex.kind != E_FIELD {
             continue;
         }
-        if mode_free(inout ck, ex_type(in ck, e)) == TyMode::Copy {
+        let value_mode = mode_at(inout ck, ex_type(in ck, e), ex.start);
+        if value_mode == TyMode::Copy {
             continue;
         }
         let matched = marked(in scrutinees, e);
         let root = place_root(in ck, e);
         // A linear value's moves are the proof's above.
-        let linear = mode_free(inout ck, ex_type(in ck, e)) == TyMode::Linear;
-        if !linear && move_conflicts(inout ck, in user, in spans, e, root, matched) {
+        let linear = value_mode == TyMode::Linear;
+        if !linear && move_conflicts(
+            inout ck,
+            in user,
+            in spans,
+            e,
+            root,
+            matched,
+            marked(in returns, e)
+        ) {
             return OWNERSHIP_MOVE;
         }
         if !matched {

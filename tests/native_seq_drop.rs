@@ -390,6 +390,25 @@ fn moved_and_by_value_sequences_are_freed_once() {
     }
 }
 
+#[test]
+fn a_match_payload_can_shadow_a_live_sequence_owner() {
+    let source = r#"
+fn count(sink values: ChunkSeq[u64], choice: Option[u64]) -> u64 {
+    let addend = match choice {
+        Option::Some(values) => values,
+        Option::None => 0,
+    };
+    wrapping_add(values.len(), addend)
+}
+fn main() -> u64 {
+    let mut s = ChunkSeq::new[u64]();
+    s.push(8);
+    count(sink s, Option::Some(41))
+}
+"#;
+    assert_eq!(differential("shadowed_owner", source), 42);
+}
+
 const STRINGS: &str = r#"
 fn u(x: u64) -> u64 { x }
 fn shout(sink s: String) -> u64 {

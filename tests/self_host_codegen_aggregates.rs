@@ -263,8 +263,8 @@ fn decisions_match_rust() {
 /// The scalar-enum rewrite (#1330): every graph the native path plans,
 /// rewritten by the package's `scalar_enum_rewrite` entry, against the
 /// graph `scalar_enums` returns (`aggregate_decisions::scalar_enum_rewrite`),
-/// `Debug`-equal function by function. The entry's output is the indices
-/// of the wide-integer graphs it leaves to Rust, then the program.
+/// `Debug`-equal function by function. The entry returns zero skipped graphs
+/// followed by the rewritten program.
 #[test]
 fn rewrite_matches_rust() {
     let entry = package().entry("scalar_enum_rewrite", true);
@@ -276,11 +276,10 @@ fn rewrite_matches_rust() {
         };
         bytes.extend(facts(c.world, &c.program));
         let out = entry.words(&bytes);
-        let nw = out[0] as usize;
-        let wide: BTreeSet<usize> = out[1..1 + nw].iter().map(|x| *x as usize).collect();
-        let theirs = ir_words::decode_program(&out[1 + nw..], &pool);
-        for (i, (name, f)) in c.program.functions.iter().enumerate() {
-            if wide.contains(&i) || c.world.functions.get(name).is_some_and(|src| src.fip) {
+        assert_eq!(out[0], 0, "the scalar enum rewrite skipped a graph");
+        let theirs = ir_words::decode_program(&out[1..], &pool);
+        for (name, f) in &c.program.functions {
+            if c.world.functions.get(name).is_some_and(|src| src.fip) {
                 continue;
             }
             functions += 1;

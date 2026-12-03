@@ -214,9 +214,7 @@ fn body_plan(
         // The optimize path plans its graphs with small enums kept as
         // words (`aggregates::scalar_enums`, #2581): the facts let the
         // planner rewrite them as the walk does.
-        if optimize {
-            input.extend(aggregate_facts::facts(world, program));
-        }
+        input.extend(aggregate_facts::body_facts(world, program, optimize));
         let names: Vec<&String> = program.functions.keys().collect();
         let words = codegen_scalar_binding::body_plan(&input);
         let mut rest = &words[..];

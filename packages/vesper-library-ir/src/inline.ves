@@ -22,7 +22,7 @@ use @vesper/check-data::world::{Bounds, World, bounds_new};
 use @vesper/check-layout::{Layouts, layouts_new};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
 use @vesper/place-ir::codes::{Lit, Op, Pat, Tag, Term};
-use @vesper/codegen-calls::data::{Calls};
+use @vesper/codegen-calls::data::{Calls, ExprKind};
 use @vesper/ir-inline::{MapU, inline_for_program_words, map_new};
 use self::facts::{FactNames, borrowed_match, fact_names, type_facts};
 
@@ -114,9 +114,6 @@ const CMP_GE: u64 = 6;
 // The report's leading counts: sites, added, folded, constants.
 const REPORT_SITES: u64 = 0;
 const REPORT_CONSTANTS: u64 = 3;
-
-// `ExprKind::Handle`'s tag in @vesper/codegen-calls' expression rows.
-const E_HANDLE: u8 = 15;
 
 // Words of a pattern before its kind's own words: kind, span start, end.
 const PAT_HEAD: u64 = 3;
@@ -625,21 +622,19 @@ fn nested_name(inout names: Names, in kind: Slice[u8], s0: u64, s1: u64) -> u32 
     names.intern(in text.as_slice())
 }
 
-fn handler_rows(in calls: Calls) -> ChunkSeq[u64] {
+pub fn nested_rows(in calls: Calls, kind: u8) -> ChunkSeq[u64] {
     let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 0..calls.exprs.len() {
-        if calls.expr(i).kind == E_HANDLE {
+        if calls.expr(i).kind == kind {
             rows.push(i);
         }
     }
     rows
 }
 
-// `handler_graphs`: the graphs the handle at span (s0, s1) lowers, from
-// the handled expression's row in the calls section: its children are the
-// state (when it has one), the body, the return clause and the operation
-// clauses.
-fn handler_graphs(
+// The closure body or handler graphs the expression at (s0, s1) lowers.
+// The handler's children are its optional state, body and clauses.
+pub fn nested_graphs(
     inout names: Names,
     in calls: Calls,
     in rows: ChunkSeq[u64],
@@ -662,6 +657,13 @@ fn handler_graphs(
     }
     let node = calls.expr(at);
     let mut child = inc(at);
+    if node.kind == ExprKind::Closure {
+        if node.children != 0 {
+            let body = calls.expr(child);
+            r#out.push(nested_name(inout names, in "closure".as_bytes(), body.s0, body.s1));
+        }
+        return r#out;
+    }
     for k in 0..w(node.children) {
         let c = calls.expr(child);
         let skip = if has_state { 1 } else { 0 };
@@ -824,10 +826,10 @@ fn instruction(
             at = add(at, 2);
         }
         if !e.handler_rows_ready {
-            e.handler_rows = handler_rows(in calls);
+            e.handler_rows = nested_rows(in calls, ExprKind::Handle);
             e.handler_rows_ready = true;
         }
-        let graphs = handler_graphs(
+        let graphs = nested_graphs(
             inout names,
             in calls,
             in e.handler_rows,

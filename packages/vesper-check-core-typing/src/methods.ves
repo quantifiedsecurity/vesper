@@ -15,7 +15,7 @@ use @vesper/check-data::types::{default_type, substitute, vars_new, TyKind, TyMo
 use self::exprs::{
     Arg, Ck, Ex, actual_arg, mode, note, binding, expect_type, expr, expr_expected, field_path,
     fn_index, fn_generics, is_named, lookup, named, place_of, record, constrain_literals,
-    literal_unconstrained, trait_method, join, integer, E_BYTE_STRING
+    literal_unconstrained, trait_method, join, integer, mark_shared_view_operand, E_BYTE_STRING
 };
 use self::report::{error, fail};
 use self::relations::{compatible, infer, item, lit_of, mk_lit};
@@ -39,6 +39,9 @@ const P_IN: u8 = 0;
 const P_INOUT: u8 = 1;
 const P_SINK: u8 = 2;
 const NO_ELEMENT_VIEW: u8 = 255;
+const AS_SLICE: Str = "as_slice";
+const AS_SLICE_MUT: Str = "as_slice_mut";
+const AS_BYTES: Str = "as_bytes";
 // Pattern kinds (keep equal to patterns.ves).
 const P_WILD: u8 = 0;
 const P_BIND: u8 = 1;
@@ -159,9 +162,13 @@ pub fn peek_type(inout ck: Ck, e: u32) -> u32 {
         if bind_index == NONE32 {
             return hole;
         }
-        let ty = field_path(inout ck, binding(in ck, bind_index).ty, in path);
+        let root_ty = binding(in ck, bind_index).ty;
+        let ty = field_path(inout ck, root_ty, in path);
         if ty == NONE32 {
             return hole;
+        }
+        if path.len() == 1 && ck.ex(e).kind == E_FIELD {
+            let stored = ck.field_base_types.try_set(w(e), root_ty);
         }
         return ty;
     }
@@ -318,7 +325,7 @@ fn compared_text(inout ck: Ck, e: u32) {
     }
 }
 
-fn is_method(in ck: Ck, method: u32, in name: Str) -> bool {
+pub fn is_method(in ck: Ck, method: u32, in name: Str) -> bool {
     ck.ctx.names.lookup(in name.as_bytes()) == method
 }
 
@@ -332,7 +339,7 @@ fn resolve(in ck: Ck, method: u32, receiver_ty: u32) -> u8 {
         OP_TRY_BYTE_AT
     } else if is_method(in ck, method, "as_str") {
         OP_AS_STR
-    } else if is_method(in ck, method, "as_bytes") {
+    } else if is_method(in ck, method, AS_BYTES) {
         OP_AS_BYTES
     } else if is_method(in ck, method, "push_str") {
         OP_PUSH_STR
@@ -357,6 +364,23 @@ fn resolve(in ck: Ck, method: u32, receiver_ty: u32) -> u8 {
 
 fn mutates(op: u8) -> bool {
     op == OP_PUSH_STR || op == OP_PUSH_CHAR || op == OP_CLEAR || op == OP_RESERVE
+}
+
+// The source of a whole byte view resolved on a `Str` receiver.
+pub fn str_bytes_view(in ck: Ck, value: Ex) -> u32 {
+    if value.kind != E_CALL || value.n != 0 || value.m != 0 {
+        return NONE32;
+    }
+    let callee = ck.ex(value.x);
+    if callee.kind != E_FIELD || !is_method(in ck, callee.y, AS_BYTES) {
+        return NONE32;
+    }
+    let receiver = u32_at(in ck.ex_types, w(callee.x));
+    if is_str(in ck, receiver) && resolve(in ck, callee.y, receiver) == OP_AS_BYTES {
+        callee.x
+    } else {
+        NONE32
+    }
 }
 
 fn arity(op: u8) -> u32 {
@@ -677,7 +701,7 @@ fn seq_resolve(in ck: Ck, method: u32, seq: bool, operands: u32) -> SeqOp {
         seq_op(SEQ_EXTEND_FROM_WITHIN, true)
     } else if is_method(in ck, method, "extend_reversed") {
         seq_op(SEQ_EXTEND_REVERSED, false)
-    } else if is_method(in ck, method, "as_slice") || is_method(in ck, method, "as_slice_mut") {
+    } else if is_method(in ck, method, AS_SLICE) || is_method(in ck, method, AS_SLICE_MUT) {
         seq_op(SEQ_AS_SLICE, false)
     } else {
         shared_op(in ck, method)
@@ -686,6 +710,25 @@ fn seq_resolve(in ck: Ck, method: u32, seq: bool, operands: u32) -> SeqOp {
         return seq_op(SEQ_FILL_RANGE, false);
     }
     op
+}
+
+// The receiver's own loan for a whole sequence view. Its enclosing
+// argument can impose a mutable loan even on the shared method.
+pub fn sequence_view_pass(in ck: Ck, ex: Ex, callee: Ex, receiver: u32) -> Option[u8] {
+    if callee.kind != E_FIELD || ex.n != 0 || ex.m != 0 || !is_seq(in ck, receiver) {
+        return Option::None;
+    }
+    let op = seq_resolve(in ck, callee.y, true, ex.n);
+    if op.code != SEQ_AS_SLICE {
+        return Option::None;
+    }
+    Option::Some(
+        if is_method(in ck, callee.y, AS_SLICE_MUT) {
+            P_INOUT
+        } else {
+            P_IN
+        }
+    )
 }
 
 // `SeqOp::fallible`.
@@ -808,9 +851,9 @@ pub fn view_base(in ck: Ck, e: u32) -> u32 {
     }
     let callee = ck.ex(ex.x);
     if callee.kind == E_FIELD
-        && (is_method(in ck, callee.y, "as_slice")
-            || is_method(in ck, callee.y, "as_slice_mut")
-            || is_method(in ck, callee.y, "as_bytes"))
+        && (is_method(in ck, callee.y, AS_SLICE)
+            || is_method(in ck, callee.y, AS_SLICE_MUT)
+            || is_method(in ck, callee.y, AS_BYTES))
     {
         return callee.x;
     }
@@ -908,7 +951,7 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     if view != NONE32 {
         // `as_bytes` is a view receiver only of text.
         let base_ex = ck.ex(base);
-        let bytes_call = base_ex.kind == E_CALL && is_method(in ck, ck.ex(base_ex.x).y, "as_bytes");
+        let bytes_call = base_ex.kind == E_CALL && is_method(in ck, ck.ex(base_ex.x).y, AS_BYTES);
         let inner_ty = peek_type(inout ck, view);
         if bytes_call && !is_text(in ck, inner_ty) {
             view = NONE32;
@@ -995,6 +1038,9 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     if ex.n != arity {
         error(inout ck, "E0207", ex.start, ex.end);
     }
+    if c == SEQ_LEN && ex.n == 0 && ck.ex(base).kind == E_NAME {
+        let set = ck.shared_view_args.try_set(w(base), true);
+    }
     if view != NONE32 {
         record(inout ck, base, base_ty);
     }
@@ -1024,6 +1070,9 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
                 let want = slice_of(inout ck, elem_ty);
                 let ty = shared_sequence_view(inout ck, arg.expr, ty, want);
                 expect_type(inout ck, want, ty, arg_ex.start, arg_ex.end);
+                if !arg.explicit || arg.pass == P_IN {
+                    mark_shared_view_operand(inout ck, arg.expr, ty);
+                }
             }
         } else if c == SEQ_FIND_NOT_IN {
             by_value(inout ck, arg);

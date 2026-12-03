@@ -4347,7 +4347,7 @@ impl<'a> Parser<'a> {
                         && !self.at_contextual_name()
                     {
                         let span = self.end()..self.end();
-                        let receiver = recovery_driver::receiver(&e);
+                        let receiver = recovery_driver::receiver(&e, &self.tokens);
                         self.site(span, crate::recovery::SiteKind::MissingMember, receiver);
                         self.error("expected a lower-case member name after '.'");
                         self.builder.start_node_at(checkpoint, INCOMPLETE);

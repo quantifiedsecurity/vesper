@@ -624,6 +624,30 @@ fn vesper_decls(source: &str) -> Vec<u8> {
     bytes
 }
 
+#[test]
+fn folded_value_enum_members_leave_the_checked_world() {
+    let source = "enum Code: _ { Byte = 7, Next = 8 }
+                  fn small() -> u8 { Code::Byte }
+                  fn big() -> u64 { Code::Next }";
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty());
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty());
+    let bytes = vesper_decls(source);
+    assert_eq!(bytes.first(), Some(&1));
+    assert_eq!(&bytes[1..], world_words::encode(&checked.world));
+
+    for (source, code) in [
+        ("enum Code: _ { Byte = 7, Byte = 9 }", "E0100"),
+        ("struct Code {} enum Code: _ { Byte = 7 }", "E1542"),
+        ("enum Code: _ { A = B, B = A }", "E1541"),
+    ] {
+        let checked = vesper::check::check(&vesper::parser::parse(source).module);
+        assert!(checked.diagnostics.iter().any(|d| d.code == code));
+        assert_eq!(vesper_decls(source), [0]);
+    }
+}
+
 /// `decls_words` against the driver's encoding of `check::check`'s world
 /// for every source that checks, or declines (the checker elaborates it).
 #[test]

@@ -129,6 +129,7 @@ uint32_t vcl_emit(vcl_builder *b, const uint64_t *code, size_t code_len, uint32_
 vcl_module *vcl_jit_module_new(const uint8_t *flags, size_t flags_len, const uint8_t *symbols, size_t symbols_len, const uint64_t *addrs, size_t addrs_len);
 uint32_t vcl_module_finalize(vcl_module *m);
 uint64_t vcl_function_address(vcl_module *m, uint32_t func);
+uint32_t vcl_jit_invoke_scalar(vcl_module *m, uint32_t func, uint32_t ty, uint64_t *out, size_t out_len);
 uint32_t vcl_module_function_count(const vcl_module *m);
 uint64_t vcl_module_function_name(const vcl_module *m, uint32_t func, uint8_t *out, size_t out_len);
 /* The function declared as `name`, or UINT32_MAX. */

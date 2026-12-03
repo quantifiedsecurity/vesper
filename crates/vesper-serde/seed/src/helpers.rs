@@ -11,7 +11,7 @@ pub struct SwarFieldMatcher {
 }
 impl SwarFieldMatcher {
     pub fn compile_key(field_idx: u16, key: &str) -> Option<Self> {
-        { Self::rust_compile_key(field_idx, key) }
+        Self::rust_compile_key(field_idx, key)
     }
     fn rust_compile_key(field_idx: u16, key: &str) -> Option<Self> {
         if key.len() > 7
@@ -42,7 +42,7 @@ impl SwarFieldMatcher {
     /// quote. A short slice is safe and returns false; no padded over-read.
     /// This is lexical dispatch only; JSON syntax must be validated separately.
     pub fn matches_window(self, window: &[u8]) -> bool {
-        { self.rust_matches_window(window) }
+        self.rust_matches_window(window)
     }
     fn rust_matches_window(self, window: &[u8]) -> bool {
         let count = self.key_len() + 1;
@@ -56,7 +56,7 @@ impl SwarFieldMatcher {
     /// Semantic dispatch for a validated key, with an allocation-free fallback
     /// for escaped-equivalent spellings such as `"id"` and `"\\u0069d"`.
     pub fn matches_key(self, key: JsonString<'_>) -> bool {
-        { self.rust_matches_key(key) }
+        self.rust_matches_key(key)
     }
     fn rust_matches_key(self, key: JsonString<'_>) -> bool {
         let bytes = self.word.to_le_bytes();
@@ -72,7 +72,7 @@ impl SwarFieldMatcher {
 /// byte zero of the next block. A bit marks any escaped byte, including a
 /// backslash. This deliberately makes no SIMD or throughput claim.
 pub fn compute_escaped_mask_64(backslashes: u64, carry_in: bool) -> (u64, bool) {
-    { rust_compute_escaped_mask_64(backslashes, carry_in) }
+    rust_compute_escaped_mask_64(backslashes, carry_in)
 }
 fn rust_compute_escaped_mask_64(backslashes: u64, carry_in: bool) -> (u64, bool) {
     let mut escaped = 0;
@@ -107,7 +107,7 @@ impl JsonSizeBound {
     /// Conservative quoted-string ceiling for at most `max_utf8_bytes` input
     /// bytes. Each control byte may need six output bytes (`\\u00xx`).
     pub fn string(max_utf8_bytes: usize) -> Result<Self, Error> {
-        { Self::rust_string(max_utf8_bytes) }
+        Self::rust_string(max_utf8_bytes)
     }
     fn rust_string(max_utf8_bytes: usize) -> Result<Self, Error> {
         let escaped = max_utf8_bytes
@@ -122,7 +122,7 @@ impl JsonSizeBound {
         field: Self,
         first: bool,
     ) -> Result<Self, Error> {
-        { self.rust_combine_field(key_escaped_len, field, first) }
+        self.rust_combine_field(key_escaped_len, field, first)
     }
     fn rust_combine_field(
         self,

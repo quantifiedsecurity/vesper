@@ -607,8 +607,8 @@ fn mixed_expansion_enforces_sugar_and_macro_effect_authority() {
 }
 
 #[test]
-fn expression_macros_and_sugar_compose_in_both_directions() {
-    let keep = "macro keep($x:expr) -> expr { quote { $x } }";
+fn call_and_infix_sugar_compose_in_both_directions() {
+    let keep = "sugar keep: call { rule (keep!($x:expr_syntax)) => { $x } }";
     let inputs = [
         format!(
             "{keep}\nsugar select: infix(`.+`, additive, left) {{ rule ($a:expr .+ $b:expr) => {{ $b }} }}\nfn main() -> i64 {{ keep!(0 .+ 42) }}"
@@ -631,12 +631,16 @@ fn expression_macros_and_sugar_compose_in_both_directions() {
             report["source_blake3"],
             blake3::hash(source.as_bytes()).to_hex().as_str()
         );
-        assert_eq!(report["invocations"], 1);
-        assert_eq!(report["audits"].as_array().unwrap().len(), 1);
-        for mapping in report["source_map"].as_array().unwrap() {
-            range(&mapping["original"], source);
-        }
         let expanded = fixture.expand(&[]);
+        assert_eq!(report["expanded_source"], expanded);
+        let mappings = report["source_map"].as_array().unwrap();
+        assert!(mappings.iter().any(|mapping| {
+            mapping["kind"] == "source" && &source[range(&mapping["original"], source)] == "42"
+        }));
+        for mapping in mappings {
+            range(&mapping["original"], source);
+            range(&mapping["expanded"], &expanded);
+        }
         fixture.run_expanded(&expanded);
         let evaluated = output(support::command(&binary()).arg("run").arg(&fixture.path));
         assert!(
@@ -844,9 +848,9 @@ fn repeated_arguments_keep_each_value_and_position() {
 }
 
 #[test]
-fn standalone_test_file_discovers_and_runs_core_sugar_and_macro_cases() {
+fn standalone_test_file_discovers_and_runs_tag_and_call_sugar_cases() {
     let fixture = Fixture::new(
-        r#"macro keep($x:expr) -> expr { quote { $x } }
+        r#"sugar keep: call { rule (keep!($x:expr_syntax)) => { $x } }
     sugar literal : tag { rule (literal{ $n:expr }) => { $n } }
     test {
         fn test_mixed() -> bool { keep!(literal{true}) }
@@ -864,6 +868,14 @@ fn standalone_test_file_discovers_and_runs_core_sugar_and_macro_cases() {
     assert!(result.status.success(), "{report}");
     assert_eq!(report["total"], 2);
     assert_eq!(report["passed"], true);
+    let names: Vec<_> = report["files"][0]["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|test| test["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"test_mixed"));
+    assert!(names.contains(&"test_case_mixed::positive"));
 }
 
 #[test]
@@ -879,19 +891,20 @@ fn ordinary_builds_skip_unresolved_sugar_in_disabled_test_blocks() {
     let source = r#"sugar literal: tag { rule (literal{ $n:expr }) => { $n } }
     test { fn test_future() -> bool { missing_sugar {} } }
     fn main() -> i64 { literal{42} }"#;
-    assert_sugar_run(source, 42);
-    let fixture = Fixture::new(source);
-    let enabled = output(
-        support::command(&binary())
-            .args(["check", "--include-tests", "--json"])
-            .arg(&fixture.path),
-    );
-    assert!(!enabled.status.success());
-    let diagnostics: Vec<Value> = serde_json::from_slice(&enabled.stdout).unwrap();
-    assert_eq!(diagnostics[0]["code"], "E0142");
-    let mixed = r#"macro keep($x:expr) -> expr { quote { $x } }
+    let mixed = r#"sugar keep: call { rule (keep!($x:expr_syntax)) => { $x } }
     sugar literal: tag { rule (literal{ $n:expr }) => { $n } }
     test { fn broken() { let missing = ; } }
     fn main() -> i64 { keep!(literal{42}) }"#;
-    assert_sugar_run(mixed, 42);
+    for (source, expected_error) in [(source, "E0142"), (mixed, "E0002")] {
+        assert_sugar_run(source, 42);
+        let fixture = Fixture::new(source);
+        let enabled = output(
+            support::command(&binary())
+                .args(["check", "--include-tests", "--json"])
+                .arg(&fixture.path),
+        );
+        assert!(!enabled.status.success());
+        let diagnostics: Vec<Value> = serde_json::from_slice(&enabled.stdout).unwrap();
+        assert_eq!(diagnostics[0]["code"], expected_error);
+    }
 }

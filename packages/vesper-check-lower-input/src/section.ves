@@ -583,18 +583,38 @@ fn opt_expr(inout lw: Lw, inout ctx: Ctx, in a: Ast, x: u32, shift: u32) -> u64 
     }
 }
 
-// Whether a `match` scrutinee may be an element view: a one-argument
-// `try_get` or `try_get_mut` method call (`element_view_scrutinee` of
-// src/seq/check.rs, which also asks for a sequence or slice base and,
-// for `try_get`, a non-copy element: this over-approximates it).
-fn element_view_scrutinee(in a: Ast, x: u32) -> bool {
+// A shared lookup of a scalar in a checked sequence returns a copy. Keep
+// treating other matching call shapes as potential element borrows until
+// the evaluator and IR checker carry their borrow-site metadata.
+fn element_view_scrutinee(in ctx: Ctx, in a: Ast, x: u32, shift: u32) -> bool {
     let call = expr_at(in a, x);
     if call.kind != A_CALL || list_len(in a, call.c) != 1 {
         return false;
     }
     let callee = expr_at(in a, call.a);
-    callee.kind == A_FIELD
-        && (name_is(in a, callee.b, TRY_GET) || name_is(in a, callee.b, TRY_GET_MUT))
+    if callee.kind != A_FIELD {
+        return false;
+    }
+    if name_is(in a, callee.b, TRY_GET_MUT) {
+        return true;
+    }
+    if !name_is(in a, callee.b, TRY_GET) {
+        return false;
+    }
+    let base = expr_at(in a, callee.a);
+    let start = widen_u64(wrapping_add(base.start, shift));
+    let end = widen_u64(wrapping_add(base.end, shift));
+    let ty = ctx.world.expr_type(start, end);
+    let node = ctx.types.node(ty);
+    let known = ctx.world.k;
+    if node.kind != TyKind::Named
+        || node.n != 1
+        || (node.name != known.slice && node.name != known.chunk_seq)
+    {
+        return true;
+    }
+    let element = ctx.types.node(ctx.types.arg(ty, 0));
+    !(element.kind == TyKind::Named && element.n == 0 && known.is_scalar(element.name))
 }
 
 // An expression row, children first; its index (`Lw::expr`).
@@ -728,7 +748,7 @@ fn expr(inout lw: Lw, inout ctx: Ctx, in a: Ast, x: u32, shift: u32) -> u64 {
         w.push(o);
         kind = X_IF;
     } else if n.kind == A_MATCH {
-        if element_view_scrutinee(in a, n.a) {
+        if element_view_scrutinee(in ctx, in a, n.a, shift) {
             lw.element_views = true;
         }
         let v = expr(inout lw, inout ctx, in a, n.a, shift);

@@ -154,6 +154,48 @@ fn vesper_lower(entry: &Entry, w: &World, reference: &Program) -> Option<(Progra
 }
 
 #[test]
+fn native_scalar_handlers_follow_checked_helpers_and_preserve_other_scopes() {
+    use vesper::ir::Op;
+
+    let fixture = repo().join("tests/fixtures/packages/workspace/geometry/src/counting.ves");
+    let source = std::fs::read_to_string(fixture).unwrap();
+    let conditional = source.replace(
+        "wrapping_add(tick(counter()), c.next())",
+        "if true { tick(counter()) } else { c.next() }",
+    );
+    let entry = package().entry("ir_lower_native_words", false);
+    for (source, specialized) in [(&source, true), (&conditional, false)] {
+        let parsed = vesper::parser::parse(source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let world = &checked.world;
+        let rust = vesper::ir::lower_world(world);
+        let (port, _, skipped) = vesper_lower(&entry, world, &rust).expect("lower Counter handler");
+        assert_eq!(skipped, 0);
+        let errors = vesper::ir_check::validate(world, &port);
+        assert!(errors.is_empty(), "{errors:?}");
+        let body = &port.functions["count_twice"];
+        if specialized {
+            let mut writes = Vec::new();
+            for inst in body.blocks.iter().flat_map(|b| &b.instructions) {
+                match &inst.op {
+                    Op::Write { place, .. } => writes.push(place),
+                    Op::Constant(_) | Op::Bind { .. } | Op::Read { .. } | Op::Binary(..) => {}
+                    other => panic!("unexpected operation in scalar handler: {other:?}"),
+                }
+            }
+            // The direct perform and the perform in tick update the same dynamic instance.
+            assert_eq!(writes.len(), 2);
+            assert_eq!(writes[0], writes[1]);
+        } else {
+            let expected = format!("{:#?}", rust.functions["count_twice"]);
+            assert_eq!(first_difference(&expected, &format!("{body:#?}")), None);
+        }
+    }
+}
+
+#[test]
 fn scalar_constant_reads_lower_as_typed_literals() {
     let parsed = vesper::parser::parse(
         "const LIMIT: u64 = 40;

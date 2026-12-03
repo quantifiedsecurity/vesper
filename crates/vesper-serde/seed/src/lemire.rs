@@ -282,7 +282,7 @@ fn assemble(negative: bool, (power2, mantissa): (i32, u64)) -> f64 {
 /// infinite or a signed zero), reporting the path taken. `None` if `text`
 /// is not a JSON number.
 pub fn decode_f64(text: &str) -> Option<(f64, DecodePath)> {
-    { rust_decode_f64(text) }
+    rust_decode_f64(text)
 }
 
 fn rust_decode_f64(text: &str) -> Option<(f64, DecodePath)> {

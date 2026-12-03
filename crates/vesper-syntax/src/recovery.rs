@@ -371,6 +371,14 @@ mod assembly {
         }
         Ok(())
     }
+    fn source_identifier(spelling: &str, cap: usize) -> Result<(), Error> {
+        bound(spelling.len(), cap, Resource::Identifier)?;
+        let name = crate::lexer::lower_name(spelling);
+        if name.len() != spelling.len() && name.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return Err(Error::InvalidInventory);
+        }
+        identifier(name, cap)
+    }
     /// Trusted parser/incremental entry point. Supplied vectors/GreenNode already
     /// belong to those bounded producers; this function validates without copying
     /// source text or metadata and publishes only the complete checked aggregate.
@@ -441,7 +449,7 @@ mod assembly {
                     }
                     if matches!(token.kind().0,k if k==TokenKind::Lower as u16||k==TokenKind::Upper as u16)
                     {
-                        identifier(text, limits.max_identifier_bytes)?;
+                        source_identifier(text, limits.max_identifier_bytes)?;
                     }
                     cursor = end;
                 }
@@ -491,7 +499,7 @@ mod assembly {
                     &[TokenKind::Lower, TokenKind::Upper, TokenKind::SelfKw],
                     &mut budget,
                 )?;
-                identifier(
+                source_identifier(
                     source.get(name.clone()).ok_or(Error::InvalidSpan)?,
                     limits.max_identifier_bytes,
                 )?;

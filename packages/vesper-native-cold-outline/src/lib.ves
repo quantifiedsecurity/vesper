@@ -17,7 +17,7 @@
 // - graph.ves: successors, predecessors, dominators and loops.
 
 use self::graph::{Graph, graph};
-use @vesper/clif::{Func, read_func, u32_at, w};
+use @vesper/clif::{Func, read_func, u32_at, u64_at, w};
 use @vesper/clif::codes::{
     E_END, E_OUTLINE, E_SKIP, F_BRANCH, F_CALL, F_PURE_GV, F_STACK_SLOT, F_STORE, F_TERMINATOR,
     F_UNARY_CONST, NONE, OP_BRIF, OP_BR_TABLE, OP_DYNAMIC_STACK_LOAD, OP_DYNAMIC_STACK_STORE,
@@ -37,6 +37,7 @@ const FAST_RETURN_MAX_TOTAL: u64 = 48;
 const EXPLICIT_COLD_MIN_INSTS: u64 = 12;
 const ASYM_MIN_COLD_INSTS: u64 = 16;
 const LOOP_EXIT_MIN_INSTS: u64 = 16;
+const BLOCKS_PER_WORD: u64 = 64;
 
 // OutlineKind (0: none).
 const K_EXPLICIT: u64 = 1;
@@ -178,11 +179,21 @@ pub struct Region {
     max_live_ins: u64,
 }
 
-// `bfs_reachable` from `start`, as a sorted set.
-fn bfs(in g: Graph, start: u32) -> ChunkSeq[u32] {
-    let mut seen = ChunkSeq::new[u32]();
+fn mark_block(inout seen: ChunkSeq[u64], block: u32) -> bool {
+    let index = w(block) / BLOCKS_PER_WORD;
+    let bit = wrapping_shl_u64(1, wrapping_u32(w(block) % BLOCKS_PER_WORD));
+    let old = u64_at(in seen, index);
+    old & bit == 0 && seen.try_set(index, old | bit)
+}
+
+// Visit in successor order. Enumerating the completed bitmap gives the
+// caller its sorted set without shifting earlier discoveries to make room.
+fn bfs(in g: Graph, start: u32, block_count: u64) -> ChunkSeq[u32] {
+    let mut seen = ChunkSeq::new[u64]();
+    let words = wrapping_add(block_count, wrapping_sub(BLOCKS_PER_WORD, 1)) / BLOCKS_PER_WORD;
+    seen.resize(words, 0);
     let mut queue = ChunkSeq::new[u32]();
-    let ok = insert(inout seen, start);
+    let ok = mark_block(inout seen, start);
     queue.push(start);
     let mut at: u64 = 0;
     loop {
@@ -193,12 +204,24 @@ fn bfs(in g: Graph, start: u32) -> ChunkSeq[u32] {
         at = inc(at);
         for k in 0..g.nsuccs(b) {
             let s = g.succ_at(b, k);
-            if insert(inout seen, s) {
+            if mark_block(inout seen, s) {
                 queue.push(s);
             }
         }
     }
-    seen
+    queue.clear();
+    for index in 0..words {
+        let mut bits = u64_at(in seen, index);
+        let base = wrapping_u32(wrapping_mul(index, BLOCKS_PER_WORD));
+        loop {
+            if bits == 0 {
+                break;
+            }
+            queue.push(base | trailing_zeros_u64(bits));
+            bits = bits & wrapping_sub(bits, 1);
+        }
+    }
+    queue
 }
 
 // `is_fast_return_arm`: whether `start` reaches a return cleanly.
@@ -260,19 +283,16 @@ fn classify_root(in f: Func, in g: Graph, entry: u32, root: u32) -> u64 {
         return K_EXPLICIT;
     }
     let mut pred = NONE;
-    let mut npred: u64 = 0;
-    let mut b = f.first_block();
-    loop {
-        if b == NONE {
-            break;
-        }
-        if g.reachable(b) && g.has_succ(b, root) {
+    for k in 0..g.npreds(root) {
+        let b = g.pred_block(root, k);
+        if g.reachable(b) {
+            if pred != NONE {
+                return 0;
+            }
             pred = b;
-            npred = inc(npred);
         }
-        b = f.next_block(b);
     }
-    if npred != 1 {
+    if pred == NONE {
         return 0;
     }
     if !g.dominates(pred, root) {
@@ -362,7 +382,7 @@ fn block_supported(in f: Func, b: u32, shared: bool, inout r: Region) -> bool {
 
 // `build_closed_region`.
 fn closed_region(in f: Func, in g: Graph, root: u32, inout r: Region) -> bool {
-    let reach = bfs(in g, root);
+    let reach = bfs(in g, root, f.nblocks());
     for k in 0..reach.len() {
         let b = u32_at(in reach, k);
         if b != root && g.has_succ(b, root) {

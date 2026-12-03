@@ -235,6 +235,7 @@ impl HostModule {
             self.data,
             imports,
             &HashMap::new(),
+            host::process_symbol,
         )
     }
 }
@@ -246,6 +247,7 @@ struct Published {
     images: Vec<host::Executable>,
     symbols: HashMap<String, (*const u8, usize)>,
     functions: HashMap<FuncId, *const u8>,
+    explicit_imports_only: bool,
 }
 
 /// A module that can publish further definitions while previously returned
@@ -269,6 +271,9 @@ impl Jit {
     }
     pub fn finalize(&mut self) -> Result<(), String> {
         self.published.finalize(&mut self.module, &self.imports)
+    }
+    pub(crate) fn require_explicit_imports(&mut self) {
+        self.published.explicit_imports_only = true;
     }
     pub fn function(&self, id: FuncId) -> Result<*const u8, String> {
         self.published
@@ -303,6 +308,11 @@ impl Published {
             module.data.clone(),
             imports,
             &self.symbols,
+            if self.explicit_imports_only {
+                |_| None
+            } else {
+                host::process_symbol
+            },
         )?;
         let mut symbols = Vec::new();
         let mut functions = Vec::new();
@@ -348,6 +358,7 @@ fn link_parts(
     data: Vec<(cranelift_module::DataId, cranelift_module::DataDescription)>,
     imports: &HashMap<String, *const u8>,
     published: &HashMap<String, (*const u8, usize)>,
+    process_symbol: fn(&str) -> Option<usize>,
 ) -> Result<host::Executable, String> {
     let declare = |name: String, linkage| {
         host_declaration((
@@ -378,7 +389,7 @@ fn link_parts(
                 .get(name)
                 .map(|&(ptr, size)| (ptr as usize, size))
                 .or_else(|| imports.get(name).map(|ptr| (*ptr as usize, 0)))
-                .or_else(|| host::process_symbol(name).map(|address| (address, 0)))
+                .or_else(|| process_symbol(name).map(|address| (address, 0)))
         },
     )
 }

@@ -24,18 +24,45 @@ const FIXTURES: &[(&str, bool)] = &[
     ("hello", true),
     ("main_module", true),
     ("fib", true),
+    ("float_remainders", true),
+    ("wide_rotations", true),
+    ("checked_wide", true),
+    ("checked_unsigned_product", true),
+    ("checked_wide_negation", true),
+    ("mixed_enum_words", true),
+    ("truncate_owned", true),
+    ("float_views", true),
+    ("wide_seq", true),
+    ("finish_sequence", true),
+    ("slice_iteration", true),
+    ("lent_iteration", true),
+    ("guarded_drop", true),
+    ("guarded_view", true),
     ("branch", true),
     ("structs", true),
+    ("aggregate_text", true),
+    ("owned_sequence_field", true),
+    ("match_owned_sequence", true),
+    ("replace_aggregate", true),
+    ("sink_string", true),
     ("unit", false),
     ("unit_patterns", true),
+    ("never_result", true),
+    ("handler_lexical_return", true),
     ("unreached", true),
+    ("entry_inline", true),
+    ("entry_table", true),
+    ("packed_enum_result", true),
+    ("owned_string_result", true),
+    ("constructor_join", true),
     ("handlers", true),
     ("handler_owned_parameter", true),
     ("aggregate_text_equality", true),
     ("nested_sequence_handles", true),
+    ("nested_sequence_pop", true),
     ("sequence_last", true),
     ("sequence_truncate_drop", true),
-    ("slice_iteration", true),
+    ("sequence_try_set_drop", true),
 ];
 /// Fixtures with `.vsys` operations: the exe builder's link plan names the
 /// libraries and the package objects the executable links (#2918). `vesper
@@ -45,11 +72,16 @@ const FOREIGN_FIXTURES: &[(&str, bool)] = &[
     ("vsys_argc", true),
     ("vsys_blake3", true),
     ("vsys_wide_result", true),
+    ("vsys_cstr_list", true),
+    ("vsys_stdout", true),
 ];
 /// The target both compilers build for (an explicit triple with no extra
 /// CPU features, so objects do not depend on the machine).
 const TRIPLE: &str = "x86_64-unknown-linux-gnu";
 const BATCH_FIXTURE: &str = "vsys_blake3";
+// Stage 2 specializes this scalar handler before native emission. Qualify
+// its linked result against the Rust compiler's general handler lowering.
+const STATEFUL_FIXTURE: &str = "stateful_handlers";
 /// `vesper build`'s linker on this target.
 const LINKER: &str = "cc";
 /// Why @vesper/exe-builder declines the object (`OBJECT_*`).
@@ -323,7 +355,8 @@ fn stage2_executables_match_rust() {
             FOREIGN_FIXTURES
                 .iter()
                 .map(|&(name, status)| (name, (status, false))),
-        );
+        )
+        .chain(std::iter::once((STATEFUL_FIXTURE, (true, false))));
     for (name, checks) in fixtures {
         match compare(&builder, &wasmtime, &compiler, name, checks, &scratch) {
             Ok(()) => eprintln!("{name}: identical"),
@@ -335,7 +368,7 @@ fn stage2_executables_match_rust() {
         failures.is_empty(),
         "{} of {} fixtures differ:\n{}",
         failures.len(),
-        FIXTURES.len() + FOREIGN_FIXTURES.len(),
+        FIXTURES.len() + FOREIGN_FIXTURES.len() + 1,
         failures.join("\n")
     );
 }
@@ -343,33 +376,8 @@ fn stage2_executables_match_rust() {
 /// The Rust-free `vesper` (packages/vesper-cli, Stage 2 retirement slice
 /// 4g, #2831), relative to this crate.
 const CLI_PACKAGE: &str = "../../packages/vesper-cli";
-/// @vesper/exe-builder's `OBJECT_FAILED`: native-lib refused definitions.
-const OBJECT_FAILED: u64 = 2;
-/// @vesper/exe-builder's `OBJECT_FOREIGN`: the program performs `.vsys`
-/// operations, whose host library and package objects the exe builder
-/// does not link yet (#2918).
-const OBJECT_FOREIGN: u64 = 6;
-/// The progress meter while the body hook still refuses some of the
-/// Rust-free `vesper`'s definitions: at most this many may be refused.
-/// Lower it as the native walk lanes land; once it reaches 0 the
-/// executable is built and must answer as the Rust compiler does.
-const MAX_CLI_REFUSED: usize = 16;
 /// The arguments both `vesper`s must answer byte for byte.
 const CLI_ANSWERS: &[&[&str]] = &[&[], &["--help"], &["-h"], &["--version"], &["-V"]];
-/// What the Rust-free `vesper` says for a command it does not have yet.
-const NOT_YET: &str = "not yet in the Rust-free vesper";
-/// A compiler command the Rust-free `vesper` does not run yet (`fmt`,
-/// `graph`, `ebpf` and the tool hand-off run in Vesper since #2906).
-const NOT_YET_COMMAND: &str = "jit";
-/// What wasmtime says when the builder traps (#2931).
-const WASM_TRAP: &str = "wasm trap";
-
-/// The refused count of native-lib's executable error (its last line,
-/// `<refused> of <count> definitions refused`).
-fn refused_count(error: &str) -> Option<usize> {
-    let last = error.trim_end().lines().last()?;
-    last.split_once(" of ")?.0.parse().ok()
-}
 
 #[test]
 fn stage2_builds_the_rust_free_vesper() {
@@ -415,53 +423,9 @@ fn stage2_builds_the_rust_free_vesper() {
     assert!(std::fs::metadata(&windows_object).unwrap().len() > 0);
     // Release the large request before running the Linux object phases below.
     std::fs::remove_dir_all(windows).unwrap();
-    let object = scratch.join("vesper.o");
-    let built = stage2::build_executable(&stage2::ExeRequest {
-        builder: &builder,
-        wasmtime: &wasmtime,
-        package: &package,
-        target: TRIPLE,
-        object: &object,
-        scratch: &scratch.join("scratch"),
-    });
-    // This progress meter records Wasmtime traps. Keep the invocation and
-    // backtrace so a trap in a later object phase is visible (#2931).
-    let built = match built {
-        Ok(built) => built,
-        Err(e) if e.contains(WASM_TRAP) => {
-            eprintln!("the Rust-free vesper build trapped (#2931)\n{e}");
-            return;
-        }
-        Err(e) => panic!("{e}"),
-    };
-    if built.object != 0 {
-        // The Rust-free vesper reads and writes files through @vesper-std/fs's
-        // `.vsys` operations, which the exe builder declines until it links
-        // their host library (#2918): until then that decline is the meter's
-        // state.
-        if built.object == OBJECT_FOREIGN {
-            eprintln!("the Rust-free vesper: .vsys operations not linked yet (#2918)");
-            return;
-        }
-        assert_eq!(
-            built.object, OBJECT_FAILED,
-            "the Rust-free vesper build returned object status {}\n{}",
-            built.object, built.error
-        );
-        let refused = refused_count(&built.error)
-            .unwrap_or_else(|| panic!("no refused count in: {}", built.error));
-        eprintln!(
-            "the Rust-free vesper: {refused} definitions refused (at most {MAX_CLI_REFUSED})"
-        );
-        assert!(
-            refused <= MAX_CLI_REFUSED,
-            "{refused} definitions refused, more than {MAX_CLI_REFUSED}: {}",
-            built.error
-        );
-        return;
-    }
     let exe = scratch.join("vesper");
-    link(&object, &built.link, scratch, &exe).unwrap();
+    stage2::build_shipped(&builder, &wasmtime, &package, TRIPLE, &exe, scratch)
+        .unwrap_or_else(|e| panic!("the Rust-free vesper build failed: {e}"));
     for args in CLI_ANSWERS {
         let ours = run(Command::new(&exe).args(*args)).unwrap();
         let theirs = run(Command::new(&compiler).args(*args)).unwrap();
@@ -469,6 +433,20 @@ fn stage2_builds_the_rust_free_vesper() {
             (ours.status.code(), &ours.stdout, &ours.stderr),
             (theirs.status.code(), &theirs.stdout, &theirs.stderr),
             "vesper {args:?} answers differently"
+        );
+    }
+    let hello = fixtures().join("hello");
+    for command in ["check", "run", "jit"] {
+        let ours = run(Command::new(&exe).arg(command).arg(&hello)).unwrap();
+        let theirs = run(Command::new(&compiler).arg(command).arg(&hello)).unwrap();
+        assert!(
+            theirs.status.success(),
+            "reference {command} failed: {theirs:?}"
+        );
+        assert_eq!(
+            (ours.status.code(), &ours.stdout, &ours.stderr),
+            (theirs.status.code(), &theirs.stdout, &theirs.stderr),
+            "vesper {command} answers differently for the hello package"
         );
     }
     let input = scratch.join("usage-mode.ves");
@@ -520,9 +498,6 @@ fn stage2_builds_the_rust_free_vesper() {
             SOURCE_MODE
         );
     }
-    let later = run(Command::new(&exe).arg(NOT_YET_COMMAND)).unwrap();
-    assert_eq!(later.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&later.stderr).contains(NOT_YET));
 }
 
 /// The Rust-free `vesper` built for wasm32-wasip2 (`//:vesper-cli.wasm`,
@@ -538,11 +513,9 @@ const GUEST_ROOT: &str = "/w";
 const NO_LINKER: &str = "vesper: could not invoke native linker 'cc': ";
 /// `vesper build`'s object beside the executable (`with_extension`).
 const OBJECT_EXTENSION: &str = "vesper.o";
-/// Fixtures the Rust-free `vesper build` declines with a message, and
-/// leaves no object for: a capability verifier the Rust CLI runs
-/// (`Realtime`), and a `.vsys` operation Stage 2's native code does not
-/// yet cover (@vesper-std/fs).
-const DECLINED: &[&str] = &["declined_realtime", "declined_vsys"];
+/// A capability verifier the Rust CLI runs (`Realtime`). The Rust-free
+/// `vesper build` reports a diagnostic and leaves no object.
+const DECLINED: &str = "declined_realtime";
 /// How each declined build begins its message.
 const DECLINED_MESSAGE: &str = "vesper: ";
 /// What a `.vsys` build says under WASI when a package object needs the
@@ -551,7 +524,11 @@ const NO_ASSEMBLER: &str = "vesper: could not invoke assembler 'cc': ";
 /// `.vsys` fixtures whose object the Rust-free `vesper build` writes: the
 /// link plan is the host's, so `build` ends at the missing process (a
 /// native linker, or the compiler for a package's C objects).
-const VSYS_FIXTURES: &[(&str, &str)] = &[("vsys_argc", NO_LINKER), ("vsys_blake3", NO_ASSEMBLER)];
+const VSYS_FIXTURES: &[(&str, &str)] = &[
+    ("vsys_argc", NO_LINKER),
+    ("vsys_blake3", NO_ASSEMBLER),
+    ("vsys_stdout", NO_LINKER),
+];
 /// `build` arguments both `vesper`s refuse before reading any file, with
 /// the same message and status.
 const BUILD_ARGUMENT_ERRORS: &[&[&str]] = &[
@@ -862,10 +839,8 @@ fn rust_free_vesper_build_matches_rust() {
             ));
         }
     }
-    for name in DECLINED {
-        if let Err(e) = cli_declines(&wasmtime, &cli, name, DECLINED_MESSAGE, false, &scratch) {
-            failures.push(format!("{name}: {e}"));
-        }
+    if let Err(e) = cli_declines(&wasmtime, &cli, DECLINED, DECLINED_MESSAGE, false, &scratch) {
+        failures.push(format!("{DECLINED}: {e}"));
     }
     for &(name, expected) in VSYS_FIXTURES {
         if let Err(e) = cli_declines(&wasmtime, &cli, name, expected, true, &scratch) {

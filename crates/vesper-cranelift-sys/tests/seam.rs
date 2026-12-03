@@ -60,6 +60,51 @@ unsafe fn error(b: *const Builder) -> String {
     String::from_utf8_lossy(&out[..n.min(out.len())]).into_owned()
 }
 
+#[test]
+fn invalid_definition_operand_sets_the_builder_error() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: all handles are live, and each null slice is empty.
+    unsafe {
+        let null = std::ptr::null();
+        let m = vcl_module_new(null, 0, null, 0, null, 0);
+        let sig = vcl_sig_new(m, 0);
+        let b = vcl_builder_new(m, sig);
+        let entry = vcl_create_block(b);
+        vcl_switch_to_block(b, entry);
+        let var = vcl_declare_var(b, I64);
+        vcl_def_var(b, var, INVALID);
+        assert_eq!(error(b), format!("invalid builder value {INVALID}"));
+        vcl_builder_free(b);
+        vcl_module_free(m);
+    }
+}
+
+#[test]
+fn invalid_store_operands_set_the_builder_error() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: each live builder owns its SSA values and is freed after the check.
+    unsafe {
+        let null = std::ptr::null();
+        let m = vcl_module_new(null, 0, null, 0, null, 0);
+        let sig = vcl_sig_new(m, 0);
+        for bad_address in [false, true] {
+            let b = vcl_builder_new(m, sig);
+            let entry = vcl_create_block(b);
+            vcl_switch_to_block(b, entry);
+            let valid = vcl_iconst(b, I64, 0);
+            let (value, address) = if bad_address {
+                (valid, INVALID)
+            } else {
+                (INVALID, valid)
+            };
+            vcl_store(b, codes::store::STORE, 0, value, address, 0);
+            assert_eq!(error(b), format!("invalid builder value {INVALID}"));
+            vcl_builder_free(b);
+        }
+        vcl_module_free(m);
+    }
+}
+
 /// The seam's words, read as its callers do: the length, then the bytes.
 unsafe fn words(b: *mut Builder, flags: u32, ptr: u32) -> Vec<u8> {
     // SAFETY: a live handle and buffers of the lengths passed.

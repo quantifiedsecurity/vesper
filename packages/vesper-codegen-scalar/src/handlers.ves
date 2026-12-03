@@ -20,8 +20,8 @@ use @vesper/place-ir::{FnRow, InstRow, Program};
 use @vesper/place-ir::codes::{Op, Term};
 use super::{Gen};
 use super::body::{
-    FIELDS_SLOT, Header, LANE_I64, LANE_PRODUCT, NO_LOCAL, OWNED_SLOT_SIZE,
-    STRING_HEADER_BYTES, STRING_SLOT_TREE_WORDS, grow_set
+    FIELDS_SLOT, Header, LANE_I64, LANE_PRODUCT, NO_LOCAL, OWNED_SLOT_SIZE, STRING_HEADER_BYTES,
+    STRING_SLOT_TREE_WORDS, grow_set
 };
 use super::fields::{NODE_STR};
 use super::splits::{splits_new};
@@ -57,6 +57,8 @@ pub const HANDLER_HOME: u64 = 131072;
 const HANDLE_POOL: u64 = 2;
 const HANDLE_ALIASES: u64 = 3;
 const PAIR_WORDS: u64 = 2;
+// A capture keeps its scalar kind in the low word and its copy size above it.
+const CAPTURE_SIZE_SHIFT: u32 = 32;
 
 // The clause count, pattern count and operation of a slice 1 handler.
 const SLICE_OPS: u64 = 1;
@@ -828,10 +830,23 @@ impl Gen {
         true
     }
 
+    fn handler_moves_at(in self, i: InstRow) -> u64 {
+        let aliases = self.program.op(add(i.a, HANDLE_ALIASES));
+        add(add(i.a, inc(HANDLE_ALIASES)), wrapping_mul(aliases, PAIR_WORDS))
+    }
+
+    fn handler_moved_names(in self, i: InstRow, inout names: ChunkSeq[u64]) {
+        let moves = self.handler_moves_at(i);
+        for k in 0..self.program.op(moves) {
+            let at = add(inc(moves), wrapping_mul(k, PAIR_WORDS));
+            names.push(self.program.op(at));
+        }
+    }
+
     // `Op::Handle` (#2657): `INST_HANDLE`'s words after its header. The
     // result's lane and kind; the aliases the handler's graphs see, each
     // a name and the local of this graph it names; the names its clauses
-    // capture, each with its kind; the `return` pattern's name (NO_LOCAL
+    // capture, each with its kind and copy size; the `return` pattern's name (NO_LOCAL
     // for `_`); the `raise` clause's error name and plan; the handled
     // body's plan; the `return` clause's plan.
     pub fn body_handle(
@@ -877,14 +892,22 @@ impl Gen {
         {
             return false;
         }
-        // No state, and nothing moved into the handler.
+        // The body shares the storage of a whole sequence moved into it.
+        // The enclosing graph excludes that sequence from its drop slots.
         if self.program.op(i.a) != 0 {
             return false;
         }
         let na = self.program.op(add(i.a, HANDLE_ALIASES));
-        let moves_at = add(add(i.a, inc(HANDLE_ALIASES)), wrapping_mul(na, PAIR_WORDS));
-        if self.program.op(moves_at) != 0 {
-            return false;
+        let moves = self.handler_moves_at(i);
+        for k in 0..self.program.op(moves) {
+            let at = add(inc(moves), wrapping_mul(k, PAIR_WORDS));
+            let local = self.body_local(in h, self.program.op(at));
+            if local == NONE64
+                || self.program.path(self.program.op(inc(at))).n != 0
+                || !self.body_seq_type(self.body_local_type(in h, local))
+            {
+                return false;
+            }
         }
         let lane = self.body_lane(i.ty);
         if lane == 0 {
@@ -896,10 +919,12 @@ impl Gen {
         extra.push(na);
         let mut alias_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut alias_locals: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut body_drops: ChunkSeq[u64] = ChunkSeq::new[u64]();
         for k in 0..na {
             let at = add(add(i.a, inc(HANDLE_ALIASES)), wrapping_mul(k, PAIR_WORDS));
             let name = self.program.op(at);
-            let local = self.body_local(in h, self.program.op(inc(at)));
+            let outer_name = self.program.op(inc(at));
+            let local = self.body_local(in h, outer_name);
             if local == NONE64 {
                 return false;
             }
@@ -907,9 +932,12 @@ impl Gen {
             extra.push(local);
             alias_names.push(name);
             alias_locals.push(local);
+            if self.body_drop_bit(outer_name) != 0 {
+                body_drops.push(name);
+            }
         }
         // The captures (`copy_bindings`): the clauses' free names in scope,
-        // in name order, each a scalar.
+        // in name order. Each aggregate needs a fresh copy of its layout.
         let mut captures: ChunkSeq[u64] = ChunkSeq::new[u64]();
         for k in r.free_a..add(r.free_a, r.free_n) {
             let name = widen_u64(u32_at(in self.handlers.names, k));
@@ -917,11 +945,19 @@ impl Gen {
                 if u64_at(in alias_names, j) == name {
                     let t = self.body_local_type(in h, u64_at(in alias_locals, j));
                     let l = self.body_lane(t);
-                    if l == 0 || l == LANE_PRODUCT {
+                    if l == 0 {
+                        return false;
+                    }
+                    let size = if l == LANE_PRODUCT {
+                        self.body_product_size(t)
+                    } else {
+                        0
+                    };
+                    if l == LANE_PRODUCT && size == 0 {
                         return false;
                     }
                     captures.push(name);
-                    captures.push(self.body_kind(t));
+                    captures.push(self.body_kind(t) | wrapping_shl_u64(size, CAPTURE_SIZE_SHIFT));
                 }
             }
         }
@@ -954,7 +990,12 @@ impl Gen {
         let handled = self.handled_type(r);
         let handled_name = widen_u64(self.ctx.types.node(handled).name);
         self.hstack.push(handled_name);
+        // The handled body shares its aliased locals with the enclosing graph.
+        // A move through the lexical name must clear the outer slot even when
+        // the enclosing graph renamed it.
+        swap(inout body_drops, inout self.drops);
         let ok = self.body_nested(r.body, body_base, in h, inout builtin_calls, inout extra);
+        swap(inout body_drops, inout self.drops);
         let popped = self.hstack.pop();
         if !ok {
             return false;

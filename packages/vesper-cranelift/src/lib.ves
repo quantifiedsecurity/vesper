@@ -150,6 +150,7 @@
 // |     fn vcl_define_with_cold_helpers(inout m: Module, func: u32, sink b: Builder) -> ForeignVal[u32];
 // |     fn vcl_intern_readonly_data(inout m: Module, nocapture in bytes: CSlice[u8], align: u64) -> ForeignVal[u32];
 // |     fn vcl_isa_profile_enabled(in m: Module, profile: u32) -> ForeignVal[u32];
+// |     fn vcl_jit_invoke_scalar(inout m: Module, func: u32, ty: u32, nocapture inout out: CSlice[u64]) -> ForeignVal[u32];
 // | }
 //
 // @vesper/cranelift: Cranelift 0.125 from Vesper (self-hosting wave SH0,
@@ -1129,6 +1130,29 @@ pub fn ins_trapz(inout b: Builder, c: Value, code: u32) eff [Ffi[Cranelift]] {
 const BATCH_CONVERT: u64 = 7;
 const BATCH_LOAD: u64 = 9;
 const BATCH_STORE: u64 = 10;
+const BATCH_UNSIGNED_LOW_WORD: u64 = 11;
+
+// Query both operands in one builder call. Each answer is the existing
+// I64 source of a widened word, or invalid() for a general I128 value.
+pub fn unsigned_low_words(
+    inout b: Builder,
+    lhs: Value,
+    rhs: Value
+) -> (Value, Value) eff [Ffi[Cranelift]] {
+    let mut query = ChunkSeq::new[u64]();
+    query.push(BATCH_UNSIGNED_LOW_WORD);
+    query.push(batch_value(lhs));
+    query.push(BATCH_UNSIGNED_LOW_WORD);
+    query.push(batch_value(rhs));
+    let mut answers = ChunkSeq::new[u32]();
+    answers.push(invalid());
+    answers.push(invalid());
+    let _ = emit(inout b, in query.as_slice(), inout answers.as_slice_mut());
+    (
+        Value { id: answers.try_get(0).unwrap_or(invalid()) },
+        Value { id: answers.try_get(1).unwrap_or(invalid()) }
+    )
+}
 
 pub fn batch_ref(i: u32) -> u64 {
     9223372036854775808 | widen_u64(i)
@@ -1220,6 +1244,21 @@ pub fn module_finalize(inout m: Module) -> bool eff [Ffi[Cranelift]] {
 // The address of finalized JIT function `func` (0 if none).
 pub fn function_address(inout m: Module, func: FuncId) -> u64 eff [Ffi[Cranelift]] {
     Cranelift::vcl_function_address(inout m, func.id)
+}
+
+// Invoke an already finalized, nullary host function. Float values are
+// returned as bits, preserving negative zero and NaN payloads.
+pub fn jit_invoke_scalar(
+    inout m: Module,
+    func: FuncId,
+    ty: Ty
+) -> Option[u64] eff [Ffi[Cranelift]] {
+    let mut bits = ChunkSeq::new[u64]();
+    bits.push(0);
+    if Cranelift::vcl_jit_invoke_scalar(inout m, func.id, ty.code, inout bits.as_slice_mut()) != 0 {
+        return Option::None;
+    }
+    bits.try_get(0)
 }
 pub fn module_function_count(in m: Module) -> u32 eff [Ffi[Cranelift]] {
     Cranelift::vcl_module_function_count(in m)

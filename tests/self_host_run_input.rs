@@ -29,9 +29,8 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use vesper::check::World;
 
-/// The stack of the thread that checks and runs the corpus (deep programs
-/// recurse far).
-const CORPUS_STACK_BYTES: usize = 256 << 20;
+/// Checking and compiling the run-input package recurses deeply.
+const COMPILER_STACK_BYTES: usize = 256 << 20;
 
 /// The default fuel of `vesper run`.
 const DEFAULT_FUEL: u64 = 10_000_000;
@@ -91,7 +90,7 @@ const PROGRAMS: &[(&str, &str)] = &[
          fn main() -> (Option[i64], Option[i64], bool) { (pick(true), pick(false), pick(true) == pick(true)) }",
     ),
     (
-        "handler_is_declined",
+        "primitive_failure_handler",
         "fn d(a: u64, b: u64) -> u64 { handle Fail[RuntimeError] in { a / b } with { \
          return v => wrapping_add(v, 1), raise(e, k) => 0 } } fn main() -> u64 { d(7, 0) }",
     ),
@@ -159,10 +158,14 @@ fn corpus_paths() -> Vec<std::path::PathBuf> {
 }
 
 fn rust_answer(world: &World, optimize: bool, fuel: u64) -> Answer {
+    rust_entry_answer(world, "main", optimize, fuel)
+}
+
+fn rust_entry_answer(world: &World, entry: &str, optimize: bool, fuel: u64) -> Answer {
     let mut runtime = vesper::runtime::Runtime::new(world);
     runtime.fuel = fuel;
     runtime.optimize = optimize;
-    match runtime.run("main", vec![]) {
+    match runtime.run(entry, vec![]) {
         Ok(v) => Answer::Value(v.to_string()),
         Err(e) => Answer::Error(e),
     }
@@ -171,17 +174,119 @@ fn rust_answer(world: &World, optimize: bool, fuel: u64) -> Answer {
 /// The package's answer: the case string is the fuel, the entry and the
 /// source, one per line (`run_case`).
 fn vesper_answer(source: &str, fuel: u64) -> Answer {
+    vesper_entry_answer(source, "main", fuel)
+}
+
+fn vesper_entry_answer(source: &str, name: &str, fuel: u64) -> Answer {
     static E: OnceLock<Entry> = OnceLock::new();
     let entry = E.get_or_init(|| package().entry("run_case", true));
-    let case = format!("{fuel}\nmain\n{source}");
+    let case = format!("{fuel}\n{name}\n{source}");
     decode(&entry.words(case.as_bytes()))
 }
 
 #[test]
+fn run_input_checks_effect_sites_from_the_selected_entry() {
+    on_compiler_stack(check_selected_entry_sites);
+}
+
+fn check_selected_entry_sites() {
+    let source = r#"
+        linear effect Read { fn number() -> u64; }
+        fn operation() -> u64 eff [Read] { Read::number() }
+        fn closure() -> fn @copy(u64) -> u64 { |x| x }
+        fn propagate() -> u64 eff [Fail[RuntimeError]] {
+            let x: Result[u64, RuntimeError] = Result::Ok(1);
+            x?
+        }
+        fn guarded(x: u64) -> u64 {
+            handle Fail[RuntimeError] in { 4 / x } with {
+                return value => value, raise(_, _) => 0,
+            }
+        }
+        fn helper() -> u64 { guarded(2) }
+        fn direct() -> u64 { helper() }
+        fn reference() -> fn(u64) -> u64 { guarded }
+        fn indirect(sink callback: fn(u64) -> u64) -> u64 { callback(2) }
+        fn clean() -> u64 { 42 }
+    "#;
+    assert_eq!(
+        vesper_entry_answer(source, "clean", DEFAULT_FUEL),
+        Answer::Value("42".into())
+    );
+    let world = checked(source).expect("selected entry fixture checks");
+    for name in ["direct", "reference", "operation", "propagate"] {
+        assert_eq!(
+            vesper_entry_answer(source, name, DEFAULT_FUEL),
+            rust_entry_answer(&world, name, false, DEFAULT_FUEL),
+            "entry {name}"
+        );
+    }
+    // Indirect targets can reach the unsupported closure in this module.
+    for name in ["indirect", "closure"] {
+        assert_eq!(
+            vesper_entry_answer(source, name, DEFAULT_FUEL),
+            Answer::Declined("run input: a handler, closure, `?` or effect operation call".into()),
+            "entry {name}"
+        );
+    }
+    let indirect_without_sites = "
+        fn identity(x: u64) -> u64 { x }
+        fn invoke(sink callback: fn(u64) -> u64) -> u64 { callback(42) }
+        fn main() -> u64 { invoke(identity) }
+    ";
+    assert_eq!(
+        vesper_answer(indirect_without_sites, DEFAULT_FUEL),
+        Answer::Value("42".into())
+    );
+}
+
+#[test]
+fn run_input_stateful_handler_matches_rust() {
+    on_compiler_stack(|| {
+        let source = r#"
+            linear effect Counter { fn next() -> i64; }
+            fn tick(n: i64) -> i64 eff [c: Counter] { wrapping_add(c.next(), n) }
+            fn main() -> i64 {
+                let bias: i64 = 3;
+                handle c: Counter state counter = 5 in {
+                    wrapping_add(tick(7), c.next())
+                } with {
+                    return (value, counter) => wrapping_add(value, counter),
+                    next(counter, resume) => resume(counter, wrapping_add(counter, bias)),
+                }
+            }
+        "#;
+        let world = checked(source).expect("stateful handler checks");
+        let complete = rust_answer(&world, false, DEFAULT_FUEL);
+        assert_eq!(complete, Answer::Value("31".into()));
+        let mut low = 0;
+        let mut high = DEFAULT_FUEL;
+        while low + 1 < high {
+            let middle = low + (high - low) / 2;
+            if rust_answer(&world, false, middle) == complete {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        for fuel in [low, high, DEFAULT_FUEL] {
+            assert_eq!(
+                vesper_answer(source, fuel),
+                rust_answer(&world, false, fuel)
+            );
+        }
+    });
+}
+
+#[test]
 fn run_input_from_source_matches_rust() {
+    on_compiler_stack(differential);
+}
+
+fn on_compiler_stack(run: fn()) {
     std::thread::Builder::new()
-        .stack_size(CORPUS_STACK_BYTES)
-        .spawn(differential)
+        .stack_size(COMPILER_STACK_BYTES)
+        .spawn(run)
         .unwrap()
         .join()
         .unwrap();

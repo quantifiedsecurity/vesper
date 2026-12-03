@@ -34,19 +34,25 @@
 
 use @vesper/ast::{Ast, ParamNode, PatNode, StmtNode, UseNode, none};
 use @vesper/ast::lower::{lower_source};
-use @vesper/check-collect::{collected_of, word32};
+use @vesper/check-collect::{collected_of, name_text, word32};
 use @vesper/check-collect::boxes::{needs_atomics};
 use @vesper/check-collect::prelude::{needs_workers, uses_of};
-use @vesper/check-core-typing::exprs::{Arg, Ck, Ex, check_exprs, ck_new, fn_index};
+use @vesper/check-core-typing::exprs::{
+    Arg, Ck, Ex, check_exprs, ck_new, fn_index, frozen_fact, FROZEN_MUTABLE_PLACE,
+    FROZEN_OWNED_CALLEE
+};
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-data::types::{TyKind, TyMode};
 use @vesper/check-data::util::{push_decimal, u32_at, u64_at};
 use @vesper/check-world::{typing_input_words_of};
 use @vesper-std/arena::{idx_from_raw};
+use self::bounds::{unknown_function_bounds};
 use self::declarations::{maybe_declaration_error};
 use self::effects::{effectful_fn_types, isa_profile_nodes, maybe_invalid_rows};
-use self::linear::{op_index, push_span, span_count, span_end, span_start, wrapping_intrinsic};
+use self::linear::{
+    FailUnwind, op_index, push_span, span_count, span_end, span_start, wrapping_intrinsic
+};
 use self::ownership::{maybe_ownership_error};
 use self::scopes::{unscoped_generic};
 
@@ -97,6 +103,13 @@ const USE_OUTSIDE_PACKAGE: Str = "E0110";
 const USE_MESSAGE: Str = "`use` imports need a package; check the package directory instead of one file";
 const USE_HELP: Str = "a package is a directory with a Loom.toml and src/**/*.ves";
 
+const ABORT_CODE: Str = "E0402";
+const FAIL_UNWIND_MESSAGE: Str = "potentially abortable effect 'Fail' may discard live linear value '";
+const NAME_QUOTE: Str = "'";
+const LIVE_BINDING: Str = "live linear binding introduced here";
+const ABORT_HELP: Str = "An abortable checkpoint may discard a continuation that still owns this linear binding.";
+const REASON_UNWIND_ORDER: Str = "ownership-diagnostic-order";
+
 // Expression kinds of core typing (`E_*` in exprs.ves).
 const E_NAME: u8 = 5;
 const E_CALL: u8 = 9;
@@ -117,6 +130,8 @@ const COLON: u8 = 58;
 
 // @vesper/ast statement kind of a `let`.
 const STMT_LET: u8 = 1;
+
+const UNKNOWN_TRAIT_CODE: Str = "E0601";
 
 // Why an input is declined: the first that applies.
 const REASON_FRONTEND: Str = "frontend";
@@ -824,6 +839,12 @@ fn place_root(in ck: Ck, e: u32) -> u32 {
     NONE32
 }
 
+// A typed place may resolve to a mutable binding which happens to share a
+// name with an unrelated frozen binding. Unknown places retain the guard.
+fn possibly_frozen(in ck: Ck, in frozen: ChunkSeq[u32], e: u32) -> bool {
+    frozen_fact(in ck, e) != FROZEN_MUTABLE_PLACE && contains32(in frozen, place_root(in ck, e))
+}
+
 fn arg_at(in ck: Ck, i: u64) -> Arg {
     match ck.args.try_get(i) {
         Option::Some(arg) => arg,
@@ -882,6 +903,9 @@ fn method_param_inout(inout ck: Ck, method: u32, i: u64) -> bool {
 // Whether a call may lend a frozen binding `inout`: as an argument whose
 // parameter is (or may be) `inout`, or as a method's receiver.
 fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
+    if frozen_fact(in ck, ex.x) == FROZEN_OWNED_CALLEE {
+        return false;
+    }
     let callee = ck.ex(ex.x);
     let method = callee.kind == E_FIELD;
     let mut f = if callee.kind == E_NAME {
@@ -909,14 +933,14 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
             }
         }
     }
-    if method && contains32(in frozen, place_root(in ck, callee.x)) {
+    if method && possibly_frozen(in ck, in frozen, callee.x) {
         if method_param_inout(inout ck, callee.y, 0) {
             return true;
         }
     }
     for i in 0..widen_u64(ex.n) {
         let arg = arg_at(in ck, wrapping_add(widen_u64(ex.a), i));
-        if !contains32(in frozen, place_root(in ck, arg.expr)) {
+        if !possibly_frozen(in ck, in frozen, arg.expr) {
             continue;
         }
         if arg.pass == PASS_INOUT {
@@ -949,7 +973,7 @@ fn borrows_frozen(inout ck: Ck, in frozen: ChunkSeq[u32]) -> bool {
     for i in 0..ck.exs.len() {
         let ex = ex_at(in ck, i);
         if ex.kind == E_ASSIGN || ex.kind == E_ARRAY_WRITE {
-            if contains32(in frozen, place_root(in ck, ex.x)) {
+            if possibly_frozen(in ck, in frozen, ex.x) {
                 return true;
             }
         } else if ex.kind == E_CALL && call_borrows_frozen(inout ck, ex, in frozen) {
@@ -1021,6 +1045,28 @@ fn reason_text(in reason: Str) -> ChunkSeq[u8] {
     r#out
 }
 
+fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in FAIL_UNWIND_MESSAGE.as_bytes());
+    ck.ctx.names.write(unwind.name, inout message);
+    message.extend(in NAME_QUOTE.as_bytes());
+    let mut row = new_diag(
+        inout d,
+        in ABORT_CODE.as_bytes(),
+        in message.as_slice(),
+        unwind.start,
+        unwind.end
+    );
+    let (a, b) = add_text(inout d, in LIVE_BINDING.as_bytes());
+    d.rels.push(Rel { start: unwind.binding_start, end: unwind.binding_end, a: a, b: b });
+    row.rel_n = 1;
+    let (help_a, help_b) = add_text(inout d, in ABORT_HELP.as_bytes());
+    row.has_help = true;
+    row.help_a = help_a;
+    row.help_b = help_b;
+    d.rows.push(row);
+}
+
 // `check::check(source).diagnostics` into `d`, or the reason the chain
 // declines the source (empty when it computed them).
 fn checked(in source: Str, inout d: Diags) -> ChunkSeq[u8] {
@@ -1033,6 +1079,27 @@ fn checked(in source: Str, inout d: Diags) -> ChunkSeq[u8] {
 fn checked_of(in source: Str, in a: Ast, inout d: Diags) -> ChunkSeq[u8] {
     let words = typing_input_words_of(in source, in a);
     if u64_at(in words, 0) != STREAM_BUILT {
+        match unknown_function_bounds(in source, in a) {
+            Option::Some(unknown) => {
+                for t in unknown.as_slice() {
+                    let name = name_text(in a, t.name);
+                    let mut message = ChunkSeq::new[u8]();
+                    message.extend(in "unknown trait '".as_bytes());
+                    message.extend(in name.as_bytes());
+                    message.extend(in "'".as_bytes());
+                    let row = new_diag(
+                        inout d,
+                        in UNKNOWN_TRAIT_CODE.as_bytes(),
+                        in message.as_slice(),
+                        widen_u64(t.start),
+                        widen_u64(t.end)
+                    );
+                    d.rows.push(row);
+                }
+                return ChunkSeq::new[u8]();
+            }
+            Option::None => (),
+        }
         return reason_text(in REASON_FRONTEND);
     }
     let bytes = stream_bytes(in words);
@@ -1064,7 +1131,8 @@ fn checked_of(in source: Str, in a: Ast, inout d: Diags) -> ChunkSeq[u8] {
         return reason_text(in REASON_EFFECTS);
     }
     let user = source_params(in ck, in a);
-    let ownership = maybe_ownership_error(inout ck, in user);
+    let mut unwinds = ChunkSeq::new[FailUnwind]();
+    let ownership = maybe_ownership_error(inout ck, in user, inout unwinds);
     if ownership.len() != 0 {
         return reason_text(in ownership);
     }
@@ -1085,7 +1153,13 @@ fn checked_of(in source: Str, in a: Ast, inout d: Diags) -> ChunkSeq[u8] {
         if a.m_uses.len() != 0 {
             return reason_text(in REASON_USE);
         }
-        return reason_text(in REASON_CLEAN);
+        if unwinds.len() == 0 {
+            return reason_text(in REASON_CLEAN);
+        }
+    } else if unwinds.len() != 0 {
+        // The ownership walk runs separately from core typing. Mixed diagnostics
+        // need their original evaluation order before the driver can print them.
+        return reason_text(in REASON_UNWIND_ORDER);
     }
     let unported = world_check_reason(in source, in a);
     if unported.len() != 0 {
@@ -1093,6 +1167,12 @@ fn checked_of(in source: Str, in a: Ast, inout d: Diags) -> ChunkSeq[u8] {
     }
     if d.unported {
         return reason_text(in REASON_MESSAGE);
+    }
+    for i in 0..unwinds.len() {
+        match unwinds.try_get(i) {
+            Option::Some(unwind) => report_unwind(inout d, in ck, unwind),
+            Option::None => {},
+        }
     }
     let kept = deduplicated(in d);
     d.rows = kept;

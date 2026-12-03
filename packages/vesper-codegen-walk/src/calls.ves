@@ -639,12 +639,10 @@ fn plain_call(
     let abi = task.abi(i);
     let result_type = default_type(inout t, f.result);
     let shape_words = enum_words(inout ls, inout t, inout names, in wd, f.result);
-    // A struct result the callee returns in registers (#2893), plain data or
-    // not (an `Arena[T]` holds a sequence handle): the caller stores the
-    // words to storage that needs no zeroing, as `call_function_into` does
-    // for `result_words`.
+    // `call_function_into` stores packed aggregate results in a buffer.
+    // This includes enums whose variants share payload storage: a
+    // Result[u64,u32] uses two ABI words for its three scalar enum words.
     let buffer_result = !fails
-        && shape_words == NONE64
         && abi.result_words != 0
         && !contains_function(inout t, in wd, result_type)
         && aggregate_type(inout ls, inout t, inout names, in wd, result_type);
@@ -660,10 +658,7 @@ fn plain_call(
     // (`ZEROED_CALL`), as `call_function_into` allocates it.
     let sret_result = abi.result_words == 0
         && !contains_function(inout t, in wd, result_type)
-        && aggregate_type(inout ls, inout t, inout names, in wd, result_type)
-        // A `String` result stays with the walk, which frees it as a
-    // string temporary.
-    && !string_type(in t, b, result_type);
+        && aggregate_type(inout ls, inout t, inout names, in wd, result_type);
     let zeroed = if sret_result
         && !plain_aggregate(inout ls, inout t, inout names, in wd, result_type)
     {
@@ -828,13 +823,15 @@ fn by_value_aggregate(
     pass: u64
 ) -> bool {
     let node = t.node(param.ty);
+    // A consumed String passes a copy of its header, like a consumed struct.
+    let owned_string = pass == PASS_SINK && string_type(in t, b, param.ty);
     if widen_u64(param.pass) != pass
         || (node.kind == TyKind::Named
             && node.n == 1
             && (node.name == k.chunk_seq || node.name == b.slice))
         || node.kind == TyKind::Fn
         || contains_function(inout t, in wd, param.ty)
-        || view_type(in t, b, param.ty)
+        || (view_type(in t, b, param.ty) && !owned_string)
     {
         return false;
     }

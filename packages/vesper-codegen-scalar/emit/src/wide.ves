@@ -11,17 +11,16 @@ use @vesper/cranelift::{
     ins_iconst, ins_imul, ins_ineg, ins_ireduce, ins_ishl, ins_ishl_imm, ins_isplit, ins_isub,
     ins_jump, ins_popcnt, ins_select, ins_sextend, ins_sshr, ins_sshr_imm, ins_udiv, ins_uextend,
     ins_umulhi, ins_ushr, ins_ushr_imm, inst_result, invalid, is_invalid, switch_to_block, ty_i128,
-    ty_i64, ty_i8, vals2
+    ty_i64, ty_i8, unsigned_low_words, vals2
 };
 use super::body::{
-    CK_ADD, CK_DIV, CK_MUL, BIT_OP_CLZ, BIT_OP_CTZ, BIT_OP_POPCNT, BIT_OP_WRAPPING_NEG, DIGIT_BASE, DIGIT_BITS, DIGIT_MASK,
-    KIND_WIDE_U128, WBIN_BAND, WBIN_BOR, WBIN_BXOR, WBIN_EQ, WBIN_IADD, WBIN_IMUL, WBIN_ISUB,
-    WBIN_NE, WBIN_SDIV, WBIN_SGE, WBIN_SGT, WBIN_SHL, WBIN_SHL_BY, WBIN_SLE, WBIN_SLT, WBIN_SREM,
-    WBIN_SSHR,
-    WBIN_SSHR_BY, WBIN_USHR_BY,
-    WBIN_UDIV, WBIN_UGE, WBIN_UGT, WBIN_ULE, WBIN_ULT, WBIN_UREM, WBIN_USHR, WBIN_WRAP_SHL,
-    WBIN_WRAP_USHR, WBIN_WRAP_SSHR, WBIN_SAT_ADD, WBIN_SAT_SUB, WBIN_SAT_MUL, WORD_BITS,
-    WORD_TOP_BIT, WUN_BIT, WUN_BNOT, WUN_CONVERT, WUN_INEG, is_wide_kind, wide_const
+    CK_ADD, CK_DIV, CK_MUL, CK_SUB, BIT_OP_CLZ, BIT_OP_CTZ, BIT_OP_POPCNT, BIT_OP_WRAPPING_NEG,
+    DIGIT_BASE, DIGIT_BITS, DIGIT_MASK, KIND_WIDE_U128, WBIN_BAND, WBIN_BOR, WBIN_BXOR, WBIN_EQ,
+    WBIN_IADD, WBIN_IMUL, WBIN_ISUB, WBIN_NE, WBIN_SDIV, WBIN_SGE, WBIN_SGT, WBIN_SHL, WBIN_SHL_BY,
+    WBIN_SLE, WBIN_SLT, WBIN_SREM, WBIN_SSHR, WBIN_SSHR_BY, WBIN_USHR_BY, WBIN_UDIV, WBIN_UGE,
+    WBIN_UGT, WBIN_ULE, WBIN_ULT, WBIN_UREM, WBIN_USHR, WBIN_WRAP_SHL, WBIN_WRAP_USHR,
+    WBIN_WRAP_SSHR, WBIN_SAT_ADD, WBIN_SAT_SUB, WBIN_SAT_MUL, WORD_BITS, WORD_TOP_BIT, WUN_BIT,
+    WUN_BNOT, WUN_CONVERT, WUN_INEG, is_wide_kind, wide_const
 };
 use super::{coerce, kind_min_imm, kind_max_imm, kind_unsigned};
 
@@ -141,6 +140,45 @@ fn wide_signed_product(
     (wide_magnitude(inout b, magnitude, negative), overflow)
 }
 
+// When one high word is zero, only one cross product contributes.
+fn widened_product(
+    inout b: Builder,
+    wide: Value,
+    word: Value
+) -> (Value, Value) eff [Ffi[Cranelift]] {
+    let al = ins_isplit(inout b, wide);
+    let ah = inst_result(inout b, 1);
+    let c = ins_umulhi(inout b, ah, word);
+    let cross_high = ins_icmp_imm(inout b, cc_ne(), c, 0);
+    let cross = ins_imul(inout b, ah, word);
+    let low_high = ins_umulhi(inout b, al, word);
+    let high = ins_iadd(inout b, low_high, cross);
+    let carry = ins_icmp(inout b, cc_ult(), high, cross);
+    let overflow = ins_bor(inout b, cross_high, carry);
+    let low = ins_imul(inout b, al, word);
+    (ins_iconcat(inout b, low, high), overflow)
+}
+
+fn wide_unsigned_product(
+    inout b: Builder,
+    lhs: Value,
+    rhs: Value
+) -> (Value, Value) eff [Ffi[Cranelift]] {
+    let (left, right) = unsigned_low_words(inout b, lhs, rhs);
+    if !is_invalid(left) && !is_invalid(right) {
+        let low = ins_imul(inout b, left, right);
+        let high = ins_umulhi(inout b, left, right);
+        return (ins_iconcat(inout b, low, high), Value { id: invalid() });
+    }
+    if !is_invalid(left) {
+        return widened_product(inout b, rhs, left);
+    }
+    if !is_invalid(right) {
+        return widened_product(inout b, lhs, right);
+    }
+    wide_product(inout b, lhs, rhs)
+}
+
 // The overflow flag of a planned wide arithmetic operation. The checked
 // product is also the value of the expression.
 pub fn wide_checked_test(
@@ -158,13 +196,12 @@ pub fn wide_checked_test(
         let is_minus_one = ins_icmp(inout b, cc_eq(), rhs, minus_one);
         return ins_band(inout b, is_min, is_minus_one);
     }
-    if op == CK_MUL && kind == KIND_WIDE_U128 {
-        let (value, overflow) = wide_product(inout b, lhs, rhs);
-        product = value;
-        return overflow;
-    }
     if op == CK_MUL {
-        let (value, overflow) = wide_signed_product(inout b, lhs, rhs);
+        let (value, overflow) = if kind == KIND_WIDE_U128 {
+            wide_unsigned_product(inout b, lhs, rhs)
+        } else {
+            wide_signed_product(inout b, lhs, rhs)
+        };
         product = value;
         return overflow;
     }
@@ -195,52 +232,48 @@ fn saturating_wide(
     op: u64,
     lhs: Value,
     rhs: Value,
-    unsigned: bool
+    kind: u64
 ) -> Value eff [Ffi[Cranelift]] {
+    let unsigned = kind == KIND_WIDE_U128;
     if op == WBIN_SAT_MUL {
         if unsigned {
-            let (product, overflow) = wide_product(inout b, lhs, rhs);
+            let (product, overflow) = wide_unsigned_product(inout b, lhs, rhs);
+            if is_invalid(overflow) {
+                return product;
+            }
             let max = wide_const(inout b, ALL_WORD_BITS, ALL_WORD_BITS);
             return wide_select(inout b, overflow, max, product);
         }
-        let lhs_negative = wide_negative(inout b, lhs);
-        let rhs_negative = wide_negative(inout b, rhs);
-        let left = wide_magnitude(inout b, lhs, lhs_negative);
-        let right = wide_magnitude(inout b, rhs, rhs_negative);
-        let (magnitude, overflow) = wide_product(inout b, left, right);
-        let negative = ins_bxor(inout b, lhs_negative, rhs_negative);
+        let (product, overflow) = wide_signed_product(inout b, lhs, rhs);
+        let sign = ins_bxor(inout b, lhs, rhs);
+        let negative = wide_negative(inout b, sign);
         let min = wide_const(inout b, 0, SIGNED_MIN_HIGH);
         let max = wide_const(inout b, ALL_WORD_BITS, SIGNED_MAX_HIGH);
         let limit = wide_select(inout b, negative, min, max);
-        let outside = ins_icmp(inout b, cc_ugt(), magnitude, limit);
-        let clamp = ins_bor(inout b, overflow, outside);
-        let product = wide_magnitude(inout b, magnitude, negative);
-        return wide_select(inout b, clamp, limit, product);
+        return wide_select(inout b, overflow, limit, product);
     }
     let add = op == WBIN_SAT_ADD;
+    // The reference emits the overflow check before the arithmetic value.
+    // Both instructions remain visible when optimization is disabled.
+    let mut product = Value { id: invalid() };
+    let overflow = wide_checked_test(
+        inout b,
+        if add { CK_ADD } else { CK_SUB },
+        kind,
+        lhs,
+        rhs,
+        inout product
+    );
     let result = if add {
         ins_iadd(inout b, lhs, rhs)
     } else {
         ins_isub(inout b, lhs, rhs)
     };
     if unsigned {
-        let overflow = if add {
-            ins_icmp(inout b, cc_ult(), result, lhs)
-        } else {
-            ins_icmp(inout b, cc_ult(), lhs, rhs)
-        };
         let word = if add { ALL_WORD_BITS } else { 0 };
         let bound = wide_const(inout b, word, word);
         return wide_select(inout b, overflow, bound, result);
     }
-    let changed = ins_bxor(inout b, lhs, result);
-    let sign_test = if add {
-        ins_bxor(inout b, rhs, result)
-    } else {
-        ins_bxor(inout b, lhs, rhs)
-    };
-    let signs = ins_band(inout b, changed, sign_test);
-    let overflow = wide_negative(inout b, signs);
     let negative = wide_negative(inout b, lhs);
     let min = wide_const(inout b, 0, SIGNED_MIN_HIGH);
     let max = wide_const(inout b, ALL_WORD_BITS, SIGNED_MAX_HIGH);
@@ -257,7 +290,7 @@ pub fn emit_wide_surface(
     rhs_kind: u64
 ) -> Value eff [Ffi[Cranelift]] {
     if op == WBIN_SAT_ADD || op == WBIN_SAT_SUB || op == WBIN_SAT_MUL {
-        return saturating_wide(inout b, op, lhs, rhs, lhs_kind == KIND_WIDE_U128);
+        return saturating_wide(inout b, op, lhs, rhs, lhs_kind);
     }
     if op == WBIN_WRAP_SHL || op == WBIN_WRAP_USHR || op == WBIN_WRAP_SSHR {
         let low = if is_wide_kind(rhs_kind) {
@@ -536,6 +569,19 @@ pub fn emit_wide_divide_recorded(
     } else {
         r
     }
+}
+
+// The reference raises on signed MIN, or on any nonzero unsigned operand.
+pub fn wide_negation_overflow(
+    inout b: Builder,
+    kind: u64,
+    src: Value
+) -> Value eff [Ffi[Cranelift]] {
+    if kind == KIND_WIDE_U128 {
+        return ins_icmp_imm(inout b, cc_ne(), src, 0);
+    }
+    let min = wide_const(inout b, 0, SIGNED_MIN_HIGH);
+    ins_icmp(inout b, cc_eq(), src, min)
 }
 
 pub fn emit_wide_unary(

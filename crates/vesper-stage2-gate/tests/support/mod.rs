@@ -230,7 +230,7 @@ pub fn read_stage2_sidecar_notes(base: &Path) -> String {
 const STATUS_ARGUMENT_ERRORS: std::ops::RangeInclusive<u64> = 10..=12;
 const STATUS_KIND_SCALE: u64 = 1_000_000;
 const STATUS_LOAD: u64 = 1;
-const STATUS_ASSEMBLY: u64 = 2;
+const STATUS_FRONTEND: u64 = 2;
 const STATUS_BACKEND: u64 = 3;
 const STATUS_WRITE: u64 = 4;
 
@@ -242,9 +242,7 @@ pub fn format_stage2_error(label: &str, got: u64, base: Option<&Path>) -> String
         let val = got % STATUS_KIND_SCALE;
         match code {
             STATUS_LOAD => format!("load_package_graph failed (code={code}, detail={val})"),
-            STATUS_ASSEMBLY => {
-                format!("name/package assembly failed with {val} diagnostic(s) (code={code})")
-            }
+            STATUS_FRONTEND => format!("front end failed (code={code}, detail={val})"),
             STATUS_BACKEND => format!("wasm-backend WErr failed at site={val} (code={code})"),
             STATUS_WRITE => format!("IoError writing core wasm (code={code}, detail={val})"),
             _ => format!("unexpected stage2 status code={code} val={val}"),

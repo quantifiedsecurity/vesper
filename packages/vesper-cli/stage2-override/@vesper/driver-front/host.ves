@@ -310,25 +310,11 @@ fn hir_input(inout s: HostSession) -> i64 {
     if s.expansion.len() != 0 || s.include_tests {
         return not_yet(inout s);
     }
-    let (text, parsed) = if s.packaged {
-        // The package graph's merged module and the joined source its
-        // spans index.
-        let joined = graph_text(in s.graph.as_slice()).joined;
-        let text = match String::from_utf8(in joined.as_slice()) {
-            Option::Some(t) => t,
-            Option::None => return not_yet(inout s),
-        };
-        let bytes = word_bytes(in s.merged.as_slice());
-        let mut r = word_reader();
-        (text, read_ast_words(inout r, in bytes.as_slice()))
-    } else {
-        let text = match String::from_utf8(in s.source.as_slice()) {
-            Option::Some(t) => t,
-            Option::None => return not_yet(inout s),
-        };
-        let parsed = lower_source(in text.as_str()).ast;
-        (text, parsed)
+    let text = match session_text(in s) {
+        Option::Some(t) => t,
+        Option::None => return not_yet(inout s),
     };
+    let parsed = session_ast(in s, in text.as_str());
     let ast = if s.ast_optimize {
         match optimized_ast(in text.as_str(), sink parsed) {
             Option::Some((a, _)) => a,
@@ -360,53 +346,53 @@ fn hir_input(inout s: HostSession) -> i64 {
     PASS_DONE
 }
 
-// The text the session's spans index and its module as parsed: the
-// package graph's joined source and merged module, or the standalone
-// source and its parse; None when the text is not UTF-8.
-fn session_module(in s: HostSession) -> Option[(String, Ast)] {
+// The text the session's spans index. A package's offsets are relative
+// to its joined source, even though its names resolve in separate files.
+fn session_text(in s: HostSession) -> Option[String] {
     if s.packaged {
         let joined = graph_text(in s.graph.as_slice()).joined;
-        let text = match String::from_utf8(in joined.as_slice()) {
-            Option::Some(t) => t,
-            Option::None => return Option::None,
-        };
+        return String::from_utf8(in joined.as_slice());
+    }
+    String::from_utf8(in s.source.as_slice())
+}
+
+fn session_ast(in s: HostSession, in text: Str) -> Ast {
+    if s.packaged {
         let bytes = word_bytes(in s.merged.as_slice());
         let mut r = word_reader();
-        let merged = read_ast_words(inout r, in bytes.as_slice());
-        return Option::Some((text, merged));
+        return read_ast_words(inout r, in bytes.as_slice());
     }
-    let text = match String::from_utf8(in s.source.as_slice()) {
-        Option::Some(t) => t,
-        Option::None => return Option::None,
-    };
-    let parsed = lower_source(in text.as_str()).ast;
-    Option::Some((text, parsed))
+    lower_source(in text).ast
 }
 
 // The module that Run and EmitIr lower. As in Rust, select the rewritten
 // AST only when the optimizer changed an expression.
-// Package rewrites, sugar expansion and test blocks still decline here.
+// A rewritten package must pass the same checks as its original module.
 fn lowering_module(in s: HostSession) -> Option[(String, Ast)] {
     if s.expansion.len() != 0 || s.include_tests {
         return Option::None;
     }
-    let (text, parsed) = match session_module(in s) {
-        Option::Some(m) => m,
+    let text = match session_text(in s) {
+        Option::Some(t) => t,
         Option::None => return Option::None,
     };
+    let parsed = session_ast(in s, in text.as_str());
     let parsed = if s.ast_optimize {
-        let (_, again) = match session_module(in s) {
-            Option::Some(m) => m,
-            Option::None => return Option::None,
-        };
-        let (optimized, changed) = match optimized_ast(in text.as_str(), sink again) {
+        let (optimized, changed) = match optimized_ast(in text.as_str(), sink parsed) {
             Option::Some(result) => result,
             Option::None => return Option::None,
         };
         if changed && s.packaged {
-            return Option::None;
+            match checked_package_fields(in text.as_str(), in optimized) {
+                Option::Some((count, _)) if count == 0 => {},
+                _ => return Option::None,
+            }
         }
-        if changed { optimized } else { parsed }
+        if changed {
+            optimized
+        } else {
+            session_ast(in s, in text.as_str())
+        }
     } else {
         parsed
     };
@@ -470,13 +456,7 @@ fn run_program(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
         Option::Some(name) => name,
         Option::None => return not_yet(inout s),
     };
-    let answer = run_checked(
-        in text.as_str(),
-        inout l.ctx,
-        in l.program,
-        in entry.as_str(),
-        s.fuel
-    );
+    let answer = run_checked(in text.as_str(), inout l, in entry.as_str(), s.fuel);
     if answer.status == RUN_OK {
         let mut output = answer.message;
         output.push(CH_LF);
@@ -643,15 +623,13 @@ fn put_len_bytes(inout bytes: ChunkSeq[u8], in text: Slice[u8]) {
 // A diagnostic code's text: `E` and its number in `CODE_DIGITS` digits.
 fn code_text(number: u64) -> ChunkSeq[u8] {
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    text.push(CODE_LETTER);
-    let mut scale: u64 = 1;
-    for _ in 1..CODE_DIGITS {
-        scale = wrapping_mul(scale, DECIMAL);
-    }
-    for _ in 0..CODE_DIGITS {
-        let digit = (number / scale) % DECIMAL;
-        text.push(wrapping_u8(wrapping_add(DIGIT_ZERO, digit)));
-        scale = scale / DECIMAL;
+    text.resize(wrapping_add(CODE_DIGITS, 1), CODE_LETTER);
+    let mut remaining = number;
+    for i in 0..CODE_DIGITS {
+        let digit = remaining % DECIMAL;
+        let byte = wrapping_u8(wrapping_add(DIGIT_ZERO, digit));
+        let _ = text.try_set(wrapping_sub(CODE_DIGITS, i), byte);
+        remaining = remaining / DECIMAL;
     }
     text
 }
@@ -984,27 +962,31 @@ fn check_package(inout s: HostSession) -> i64 {
     let bytes = word_bytes(in s.merged.as_slice());
     let mut r = word_reader();
     let merged = read_ast_words(inout r, in bytes.as_slice());
-    match checked_fields_of(in text.as_str(), in merged) {
-        CheckedFields::Fields(count, fields) => {
-            if count == 0 {
-                return not_yet(inout s);
-            }
+    match checked_package_fields(in text.as_str(), in merged) {
+        Option::Some((count, fields)) => {
             s.count = count;
             s.fields = fields;
             PASS_DONE
         },
+        Option::None => not_yet(inout s),
+    }
+}
+
+fn checked_package_fields(in text: Str, in merged: Ast) -> Option[(u64, ChunkSeq[u8])] {
+    match checked_fields_of(in text, in merged) {
+        CheckedFields::Fields(count, fields) => {
+            if count == 0 {
+                return Option::None;
+            }
+            Option::Some((count, fields))
+        },
         CheckedFields::Declined(reason) => {
             if !is_clean_decline(in reason.as_slice()) {
-                return not_yet(inout s);
+                return Option::None;
             }
-            // No diagnostics so far: the checks after the front end decide.
-            match post_checks_of(in text.as_str(), in merged) {
-                CheckedFields::Fields(count, fields) => {
-                    s.count = count;
-                    s.fields = fields;
-                    PASS_DONE
-                },
-                CheckedFields::Declined(_) => not_yet(inout s),
+            match post_checks_of(in text, in merged) {
+                CheckedFields::Fields(count, fields) => Option::Some((count, fields)),
+                CheckedFields::Declined(_) => Option::None,
             }
         },
     }
@@ -1149,8 +1131,12 @@ pub fn dh_assembled(inout s: HostSession, in words: Slice[u64]) -> i64 eff [Ffi[
     let mut merged = ast_merge(in asts);
     let public = r.word(in bytes);
     for _ in 0..public {
-        let name = assembled_text(inout r, in bytes);
-        let id = merged.names.intern(in name.as_slice()).id();
+        let (start, end) = read_range(in bytes, inout r.pos);
+        let name = match String::from_utf8(in bytes[start..end]) {
+            Option::Some(name) => name,
+            Option::None => return not_yet(inout s),
+        };
+        let id = merged.names.intern(in name.as_str()).id();
         merged.m_public.push(id);
     }
     // The qualified pairs: each mangled name's text, then its shown text.

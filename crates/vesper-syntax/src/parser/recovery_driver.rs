@@ -700,7 +700,7 @@ pub fn parse_recovery(source: &str, limits: Limits) -> Result<RecoverySyntax, Er
     )
 }
 
-pub(super) fn receiver(expr: &Expr) -> Option<recovery::Receiver> {
+pub(super) fn receiver(expr: &Expr, tokens: &[Token]) -> Option<recovery::Receiver> {
     let mut projections = Vec::new();
     let mut current = expr;
     while let ExprKind::Field(base, name) = &current.kind {
@@ -708,8 +708,12 @@ pub(super) fn receiver(expr: &Expr) -> Option<recovery::Receiver> {
             return None;
         }
         let end = current.span.end;
-        let start = end.checked_sub(name.len())?;
-        projections.push(start..end);
+        // A raw member's semantic name omits its source prefix.
+        let member = tokens.get(tokens.partition_point(|t| t.span.end < end))?;
+        if member.span.end != end || !matches!(member.kind, K::Lower | K::SelfKw | K::Int) {
+            return None;
+        }
+        projections.push(member.span.clone());
         current = base;
     }
     let ExprKind::Name(name) = &current.kind else {

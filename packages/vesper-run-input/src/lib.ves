@@ -7,13 +7,9 @@
 // The chain: @vesper/check-lower-input's typed world and Place IR lowering
 // (`lowered_run_source`), then, as `run_input` writes them, the names, the
 // types, the world, the program section, the fuel, the entry's name and
-// the effect table. M1 (this file) writes the table of a program with no
-// handler, closure, `?` or effect operation call and no float mode, whose
-// table is the two primitive failure keys and empty lists; any other
-// program is declined with a reason, as @vesper/run declines what it does
-// not run, so the caller keeps the Rust evaluator for it until a later
-// milestone writes that site kind. Verification replay can also use the
-// checked AST to encode lifted closures and monomorphic effect handlers.
+// the effect table. Handler rows retain the checked clause patterns, nested
+// functions, captures, instance keys and capability labels used by the machine.
+// Verification replay also encodes checked lifted closures and monomorphic handlers.
 //
 // `run_source` is the differential's entry (tests/self_host_run_input.rs):
 // the answer words of @vesper/run's `run_words`, or `RUN_DECLINED` and a
@@ -22,10 +18,11 @@
 use @vesper/check-data::input::{Ctx, put_world};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind};
-use @vesper/check-data::util::{put_text_words};
+use @vesper/check-data::util::{add, inc, n32, put_text_words, u32_at, w};
 use @vesper/check-lower-input::{lowered_run_source};
-use @vesper/place-ir-lower::lower::L;
-use @vesper/place-ir::{Program, put_names, put_program_section, put_types};
+use @vesper/place-ir-lower::lower::{L};
+use self::sites::{Sites, empty_sites, effect_sites};
+use @vesper/place-ir::{InstRow, Program, put_names, put_program_section, put_types};
 use @vesper/place-ir::codes::{Op};
 use @vesper/run::{RUN_DECLINED, run_word_args, run_words, unsigned_division_fault};
 use @vesper/run::{RunOutput, evaluate};
@@ -43,7 +40,7 @@ pub const DEFAULT_REPLAY_FUEL: u64 = 4096;
 const BYTE_BITS: u32 = 8;
 const BYTE_MASK: u64 = 255;
 const WORD_BYTES: u64 = 8;
-const COLON: u8 = 58;
+pub const COLON: u8 = 58;
 
 // `numeric::instance_key` of the primitive failures: the Fail keys the
 // machine installs for overflow and runtime errors (`sites`, run_words.rs).
@@ -136,21 +133,98 @@ pub fn has_function(in p: Program, name: u32) -> bool {
     false
 }
 
-// Whether `p` has an instruction whose effect-table row M1 does not write.
-fn has_sites(in p: Program, in names: Names) -> bool {
+fn needs_site(in p: Program, in names: Names, in rows: ChunkSeq[u32], inst: InstRow) -> bool {
+    if inst.op == Op::Handle || inst.op == Op::Closure || inst.op == Op::Try {
+        return true;
+    }
+    if inst.op == Op::Call {
+        let callee = n32(p.op(inst.a));
+        return u32_at(in rows, w(callee)) == 0 && scoped(in names, callee);
+    }
+    false
+}
+
+fn whole_program_needs_sites(
+    in p: Program,
+    in names: Names,
+    in rows: ChunkSeq[u32],
+    in sites: Sites
+) -> bool {
     for k in 0..p.insts.len() {
-        let inst = p.inst(k);
-        if inst.op == Op::Handle || inst.op == Op::Closure || inst.op == Op::Try {
+        if u32_at(in sites.slots, k) == 0 && needs_site(in p, in names, in rows, p.inst(k)) {
             return true;
-        }
-        if inst.op == Op::Call {
-            let callee = wrapping_u32(p.op(inst.a));
-            if scoped(in names, callee) && !has_function(in p, callee) {
-                return true;
-            }
         }
     }
     false
+}
+
+// Follow the same direct calls and bare function reads as the evaluator's
+// scan. A computed call target can escape this graph, so keep the whole
+// program check when an indirect call is reachable.
+fn has_sites(in p: Program, in names: Names, entry: u32, in sites: Sites) -> bool {
+    let mut rows = ChunkSeq::new[u32]();
+    rows.resize(names.len(), 0);
+    for i in 0..p.fn_count() {
+        // The evaluator indexes function rows by symbol, plus one for presence.
+        let _ = rows.try_set(w(p.function(i).name), n32(inc(i)));
+    }
+    let entry_slot = u32_at(in rows, w(entry));
+    if entry_slot == 0 {
+        return whole_program_needs_sites(in p, in names, in rows, in sites);
+    }
+    let mut seen = ChunkSeq::new[bool]();
+    seen.resize(p.fn_count(), false);
+    let mut todo = ChunkSeq::new[u64]();
+    let first = wrapping_sub(w(entry_slot), 1);
+    let _ = seen.try_set(first, true);
+    todo.push(first);
+    loop {
+        let fi = match todo.pop() {
+            Option::Some(i) => i,
+            Option::None => {
+                return false;
+            },
+        };
+        let f = p.function(fi);
+        for bi in f.b0..add(f.b0, f.bc) {
+            let b = p.block(bi);
+            for ii in b.i0..add(b.i0, b.ic) {
+                let inst = p.inst(ii);
+                let slot = w(u32_at(in sites.slots, ii));
+                if slot != 0 {
+                    let start = sites.edges_at.try_get(wrapping_sub(slot, 1)).unwrap_or(0);
+                    let end = sites.edges_at.try_get(slot).unwrap_or(sites.edges.len());
+                    for i in start..end {
+                        let row = sites.edges.try_get(i).unwrap_or(p.fn_count());
+                        if !seen.try_get(row).unwrap_or(true) {
+                            let _ = seen.try_set(row, true);
+                            todo.push(row);
+                        }
+                    }
+                    continue;
+                }
+                if needs_site(in p, in names, in rows, inst) {
+                    return true;
+                }
+                if inst.op == Op::Indirect {
+                    return whole_program_needs_sites(in p, in names, in rows, in sites);
+                }
+                let bare_read = inst.op == Op::Read && p.op(inc(inst.a)) == 0;
+                if inst.op != Op::Call && !bare_read {
+                    continue;
+                }
+                let slot = u32_at(in rows, w(n32(p.op(inst.a))));
+                if slot == 0 {
+                    continue;
+                }
+                let row = wrapping_sub(w(slot), 1);
+                if !seen.try_get(row).unwrap_or(false) {
+                    let _ = seen.try_set(row, true);
+                    todo.push(row);
+                }
+            }
+        }
+    }
 }
 
 fn program_words(in ctx: Ctx, in program: Program, entry: u32, fuel: u64) -> ChunkSeq[u64] {
@@ -228,7 +302,8 @@ pub fn boolean_replay_input(
     entry: u32,
     fuel: u64
 ) -> Option[ChunkSeq[u8]] {
-    if has_sites(in program, in ctx.names) {
+    let sites = empty_sites();
+    if has_sites(in program, in ctx.names, entry, in sites) {
         return Option::None;
     }
     let mut words = program_words(in ctx, in program, entry, fuel);
@@ -269,7 +344,7 @@ pub fn run_input_words(
             return Option::None;
         },
     };
-    let mut words = checked_words(in source, inout l.ctx, in l.program, in entry, fuel, inout why)?;
+    let mut words = checked_words(in source, inout l, in entry, fuel, inout why)?;
     if atomic_prelude {
         put_atomic_table(inout words, in l.ctx.names, in l.program);
     }
@@ -278,8 +353,7 @@ pub fn run_input_words(
 
 fn checked_words(
     in source: Str,
-    inout ctx: Ctx,
-    in program: Program,
+    inout l: L,
     in entry: Str,
     fuel: u64,
     inout why: u64
@@ -288,19 +362,25 @@ fn checked_words(
         why = WHY_FLOAT_MODES;
         return Option::None;
     }
-    if has_sites(in program, in ctx.names) {
-        why = WHY_SITES;
-        return Option::None;
+    let mut sites = empty_sites();
+    let entry_name = l.ctx.names.intern(in entry.as_bytes());
+    if has_sites(in l.program, in l.ctx.names, entry_name, in sites) {
+        sites = effect_sites(inout l);
+        if has_sites(in l.program, in l.ctx.names, entry_name, in sites) {
+            why = WHY_SITES;
+            return Option::None;
+        }
     }
-    let overflow = ctx.names.intern(in OVERFLOW_KEY.as_bytes());
-    let runtime_error = ctx.names.intern(in RUNTIME_ERROR_KEY.as_bytes());
-    let entry_name = ctx.names.intern(in entry.as_bytes());
-    let mut o = program_words(in ctx, in program, entry_name, fuel);
-    primitive_effect_table(
-        inout o,
-        wrapping_add(widen_u64(overflow), 1),
-        wrapping_add(widen_u64(runtime_error), 1)
-    );
+    let overflow = l.ctx.names.intern(in OVERFLOW_KEY.as_bytes());
+    let runtime_error = l.ctx.names.intern(in RUNTIME_ERROR_KEY.as_bytes());
+    let mut o = program_words(in l.ctx, in l.program, entry_name, fuel);
+    o.push(inc(w(overflow)));
+    o.push(inc(w(runtime_error)));
+    o.push(sites.edges_at.len());
+    o.extend(in sites.words.as_slice());
+    // NaN mode and flush rows.
+    o.push(0);
+    o.push(0);
     Option::Some(o)
 }
 
@@ -309,25 +389,19 @@ const MISSING_RUNTIME_ROWS: Str = "run input: atomic or dynamic object metadata"
 
 // Run the checked module using the driver's optimized IR. Atomics and
 // dynamic objects need interception or vtable rows in the evaluator input.
-pub fn run_checked(
-    in source: Str,
-    inout ctx: Ctx,
-    in program: Program,
-    in entry: Str,
-    fuel: u64
-) -> RunOutput {
-    let atomic = ctx.names.lookup(in ATOMIC_TYPE.as_bytes());
-    for i in 0..ctx.types.nodes.len() {
-        let node = ctx.types.node(wrapping_u32(i));
+pub fn run_checked(in source: Str, inout l: L, in entry: Str, fuel: u64) -> RunOutput {
+    let atomic = l.ctx.names.lookup(in ATOMIC_TYPE.as_bytes());
+    for i in 0..l.ctx.types.nodes.len() {
+        let node = l.ctx.types.node(wrapping_u32(i));
         if node.kind == TyKind::Named
             && node.n != 0
-            && (node.name == ctx.world.k.dyn_ || node.name == atomic)
+            && (node.name == l.ctx.world.k.dyn_ || node.name == atomic)
         {
             return declined_output(in MISSING_RUNTIME_ROWS);
         }
     }
     let mut why = WHY_LOWERING;
-    match checked_words(in source, inout ctx, in program, in entry, fuel, inout why) {
+    match checked_words(in source, inout l, in entry, fuel, inout why) {
         Option::Some(words) => {
             let bytes = le_bytes(in words);
             evaluate(in bytes.as_slice())
@@ -395,18 +469,19 @@ fn word_replay_input(in source: Str, in entry: Str, fuel: u64) -> Option[ChunkSe
     let mut code = 0u64;
     let mut atomic = false;
     let mut l = lowered_run_source(in source, inout atomic, inout code)?;
-    if has_sites(in l.program, in l.ctx.names) {
+    let sym = l.ctx.names.lookup(in entry.as_bytes());
+    let sites = empty_sites();
+    if has_sites(in l.program, in l.ctx.names, sym, in sites) {
         if atomic
             || mentions(in source, in FLOAT_MODE_DET)
             || mentions(in source, in FLOAT_MODE_DENORM)
         {
             return Option::None;
         }
-        let sym = l.ctx.names.lookup(in entry.as_bytes());
         return lowered_replay_input(in l, sym, fuel);
     }
     let mut why = WHY_LOWERING;
-    let mut words = checked_words(in source, inout l.ctx, in l.program, in entry, fuel, inout why)?;
+    let mut words = checked_words(in source, inout l, in entry, fuel, inout why)?;
     if atomic {
         put_atomic_table(inout words, in l.ctx.names, in l.program);
     }

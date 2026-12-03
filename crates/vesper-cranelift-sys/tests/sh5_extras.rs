@@ -311,6 +311,60 @@ fn vector_float_conversions_match_the_rust_builder() {
     }
 }
 
+#[test]
+fn batched_low_word_query_preserves_the_last_instruction() {
+    let _serial = serial();
+    let m = shim_module(TRIPLES[0]);
+    // SAFETY: all values belong to this live builder.
+    unsafe {
+        let sig = vcl_sig_new(m, 0);
+        let b = vcl_builder_new(m, sig);
+        let entry = vcl_create_block(b);
+        vcl_switch_to_block(b, entry);
+        let lo = vcl_iconst(b, ty(types::I64), 42);
+        let hi = vcl_iconst(b, ty(types::I64), 2);
+        let zero = vcl_binary_imm(b, codes::binary_imm::BAND_IMM, hi, 1);
+        let concat = vcl_iconcat(b, lo, zero);
+        let general = vcl_iconcat(b, lo, hi);
+        let widened = vcl_convert(b, codes::convert::UEXTEND, ty(types::I128), lo);
+        let query = batch::head(batch::UNSIGNED_LOW_WORD, 0, 0);
+        let records = [
+            query,
+            u64::from(widened),
+            query,
+            u64::from(concat),
+            query,
+            u64::from(general),
+        ];
+        let mut answers = [INVALID; 3];
+        assert_eq!(
+            vcl_emit(
+                b,
+                records.as_ptr(),
+                records.len(),
+                answers.as_mut_ptr(),
+                answers.len()
+            ),
+            answers.len() as u32
+        );
+        assert_eq!(answers, [lo, lo, INVALID]);
+        assert_eq!(vcl_inst_result(b, 0), widened);
+        let malformed = [query, u64::from(INVALID)];
+        assert_eq!(
+            vcl_emit(
+                b,
+                malformed.as_ptr(),
+                malformed.len(),
+                answers.as_mut_ptr(),
+                answers.len()
+            ),
+            INVALID
+        );
+        vcl_builder_free(b);
+        vcl_module_free(m);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 3. Declaration listing.
 
@@ -691,6 +745,100 @@ fn windows_coff_keeps_unwind_tables_without_definition_readback() {
             RUNTIME_FUNCTION_SIZE / std::mem::size_of::<u32>()
         ]
     );
+}
+
+#[test]
+fn jit_invokes_published_nullary_scalars_with_the_declared_abi() {
+    let _lock = serial();
+    // SAFETY: each result buffer is writable and all function handles stay
+    // in their defining module until its final call.
+    unsafe {
+        let empty = std::ptr::null();
+        let m = vcl_jit_module_new(empty, 0, empty, 0, std::ptr::null(), 0);
+        assert!(!m.is_null(), "{}", new_error());
+        let entries = [
+            ("word", types::I64, u64::MAX),
+            ("single", types::F32, u64::from((-0.0_f32).to_bits())),
+            ("double", types::F64, (-19.75_f64).to_bits()),
+        ];
+        let mut ids = Vec::new();
+        for (name, lane, bits) in entries {
+            let sig = vcl_sig_new(m, 0);
+            vcl_sig_return(m, sig, ty(lane));
+            let id = decl(m, name, Linkage::Export, sig);
+            let b = vcl_builder_new(m, sig);
+            let block = vcl_create_block(b);
+            vcl_switch_to_block(b, block);
+            let value = match lane {
+                types::I64 => vcl_iconst(b, ty(lane), bits as i64),
+                types::F32 => vcl_f32const(b, bits as u32),
+                types::F64 => vcl_f64const(b, bits),
+                _ => unreachable!(),
+            };
+            vcl_return(b, &value, 1);
+            vcl_seal_all_blocks(b);
+            assert_eq!(vcl_define_function(m, id, b), 0, "{}", module_error(m));
+            ids.push(id);
+        }
+        let mut result = 0;
+        assert_ne!(
+            vcl_jit_invoke_scalar(m, ids[0], ty(types::I64), &mut result, 1),
+            0
+        );
+        assert_eq!(result, 0);
+        assert!(module_error(m).contains("not finalized"));
+        assert_eq!(vcl_module_finalize(m), 0, "{}", module_error(m));
+        for ((_, lane, bits), id) in entries.into_iter().zip(ids.iter().copied()) {
+            assert_eq!(vcl_jit_invoke_scalar(m, id, ty(lane), &mut result, 1), 0);
+            assert_eq!(result, bits);
+        }
+        let previous = result;
+        assert_ne!(
+            vcl_jit_invoke_scalar(m, ids[0], ty(types::F64), &mut result, 1),
+            0
+        );
+        assert_eq!(result, previous);
+        vcl_module_free(m);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn explicit_jit_imports_only_require_bindings_for_referenced_symbols() {
+    let _lock = serial();
+    let flags = b"vesper_explicit_jit_imports=true";
+    let null = std::ptr::null();
+    // SAFETY: live module and builder handles with the declared signatures.
+    unsafe {
+        let m = vcl_jit_module_new(flags.as_ptr(), flags.len(), null, 0, std::ptr::null(), 0);
+        assert!(!m.is_null(), "{}", new_error());
+        let sig = vcl_sig_new(m, 0);
+        vcl_sig_return(m, sig, ty(types::I32));
+        let getpid = decl(m, "getpid", Linkage::Import, sig);
+        let first = decl(m, "first", Linkage::Export, sig);
+        let b = vcl_builder_new(m, sig);
+        let entry = vcl_create_block(b);
+        vcl_switch_to_block(b, entry);
+        let value = vcl_iconst(b, ty(types::I32), 42);
+        vcl_return(b, &value, 1);
+        vcl_seal_all_blocks(b);
+        assert_eq!(vcl_define_function(m, first, b), 0, "{}", module_error(m));
+        assert_eq!(vcl_module_finalize(m), 0, "{}", module_error(m));
+
+        let second = decl(m, "second", Linkage::Export, sig);
+        let b = vcl_builder_new(m, sig);
+        let entry = vcl_create_block(b);
+        vcl_switch_to_block(b, entry);
+        let callee = vcl_import_function(b, m, getpid);
+        vcl_call(b, callee, std::ptr::null(), 0);
+        let value = vcl_inst_result(b, 0);
+        vcl_return(b, &value, 1);
+        vcl_seal_all_blocks(b);
+        assert_eq!(vcl_define_function(m, second, b), 0, "{}", module_error(m));
+        assert_ne!(vcl_module_finalize(m), 0);
+        assert!(!module_error(m).is_empty());
+        vcl_module_free(m);
+    }
 }
 
 #[test]

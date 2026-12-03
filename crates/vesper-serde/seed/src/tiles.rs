@@ -323,7 +323,7 @@ impl SwarKey {
     /// check and two word compares.
     #[inline]
     pub fn matches_raw(self, raw: &[u8]) -> bool {
-        { raw.len() == self.len as usize && pack(raw) == self.words }
+        raw.len() == self.len as usize && pack(raw) == self.words
     }
     /// Whether a validated key is this key, decoding escaped spellings such
     /// as `"\\u0069d"` without allocating.

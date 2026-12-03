@@ -2897,10 +2897,10 @@ pub fn elem_needs_drop(world: &World, ty: &Type) -> bool {
 /// [`SeqDrop::Fields`] (#972). Both free everything their value owns, and a
 /// field of either may be replaced ([`replace_drops`]).
 ///
-/// Slots a closure names (by alias or move) or a handler captures by move,
-/// external captures, partial moves, match-arm bindings and bindings under a
-/// `Box` pattern are never planned; they keep today's behavior (freed at JIT
-/// teardown, never in executables). `@fip` functions are never planned.
+/// The plan excludes closure captures, slots moved into a handler, external
+/// captures, partial moves and bindings under a `Box` pattern. JIT teardown
+/// frees any remaining allocations for those slots. `@fip` functions have
+/// no drop plan here.
 pub fn seq_drop_plan(world: &World, f: &crate::ir::FunctionIr) -> BTreeMap<String, SeqDrop> {
     use crate::ir::Op;
     let mut plan = BTreeMap::new();
@@ -2999,6 +2999,8 @@ pub fn seq_drop_plan(world: &World, f: &crate::ir::FunctionIr) -> BTreeMap<Strin
             Op::Bind { pattern, value } => {
                 let mut names = vec![];
                 pattern_names(pattern, &mut names);
+                // Match tests only inspect values. The Bind in the selected
+                // arm carries the actual (possibly renamed) local.
                 // A binding owns its value unless the value is a borrow; a
                 // `Box` pattern frees its box as it binds.
                 if matches!(defs.get(value), Some(Op::Read { pass, .. }) if *pass != Pass::Sink)
@@ -3039,16 +3041,6 @@ pub fn seq_drop_plan(world: &World, f: &crate::ir::FunctionIr) -> BTreeMap<Strin
                 );
             }
             _ => {}
-        }
-    }
-    // A match arm binds through its pattern, not a `let`.
-    for b in &f.blocks {
-        if let crate::ir::Terminator::Match { arms, .. } = &b.terminator {
-            for (p, _) in arms {
-                let mut names = vec![];
-                pattern_names(p, &mut names);
-                refused.extend(names);
-            }
         }
     }
     refused.extend(

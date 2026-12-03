@@ -77,6 +77,34 @@ fn compound_bitwise_assignments_are_lossless_single_tokens() {
     }
 }
 #[test]
+fn raw_identifiers_preserve_spans_and_count_the_prefix_toward_the_byte_limit() {
+    use vesper_syntax::recovery::{Error, Resource};
+
+    let raw_name = "r#out";
+    let source = "fn r#out(r#in: u64) -> u64 { r#in }";
+    let mut limits = Limits {
+        max_identifier_bytes: raw_name.len(),
+        ..Limits::default()
+    };
+    let recovered = parser::parse_recovery(source, limits).unwrap();
+    assert_eq!(recovered.syntax().text().to_string(), source);
+    let declaration = &recovered.declarations()[0];
+    assert_eq!(declaration.status, DS::Complete);
+    assert_eq!(&source[declaration.name_span.clone().unwrap()], raw_name);
+    let module = parser::parse_complete_items(&recovered, &[0], limits).unwrap();
+    let vesper_syntax::ast::Item::Function(function) = &module.items[0] else {
+        panic!("expected a function");
+    };
+    assert_eq!(function.name, "out");
+    assert_eq!(function.params[0].name, "in");
+
+    limits.max_identifier_bytes -= 1;
+    assert_eq!(
+        parser::parse_recovery(source, limits).unwrap_err(),
+        Error::Budget(Resource::Identifier)
+    );
+}
+#[test]
 fn raw_strings_keep_their_contents_and_delimiters() {
     use vesper_syntax::ast::{ExprKind, Item, Literal};
 
@@ -298,6 +326,25 @@ fn legacy_self_names_and_projections_retain_actual_token_ranges() {
     assert_eq!(&source[receiver.root.clone()], "tx");
     assert_eq!(receiver.projections.len(), 1);
     assert_eq!(&source[receiver.projections[0].clone()], "self");
+}
+
+#[test]
+fn missing_member_retains_raw_receiver_and_projection_spans() {
+    let source = "fn broken(){r#in.r#out.next.}";
+    let recovered = parser::parse_recovery(source, Limits::default()).unwrap();
+    let site = recovered
+        .sites()
+        .iter()
+        .find(|s| s.kind == SiteKind::MissingMember)
+        .unwrap();
+    let receiver = site.receiver.as_ref().unwrap();
+    assert_eq!(&source[receiver.root.clone()], "r#in");
+    let fields: Vec<_> = receiver
+        .projections
+        .iter()
+        .map(|span| &source[span.clone()])
+        .collect();
+    assert_eq!(fields, ["r#out", "next"]);
 }
 
 #[test]

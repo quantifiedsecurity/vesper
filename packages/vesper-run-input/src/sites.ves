@@ -1,0 +1,335 @@
+// The evaluator's site table, derived from the same checked AST and Place IR
+// that supplied the program. Site instruction numbers follow serialization
+// order, including when optimized functions use new instruction ranges.
+use @vesper/check-data::names::{Names};
+use @vesper/check-data::types::{
+    Types, TyKind, FAIL_NAME, RESULT_NAME, RESULT_ARITY, RESULT_ERROR_ARG, default_type, display
+};
+use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, w};
+use @vesper/ir-opt::view::{fn_view};
+use @vesper/place-ir::{InstRow};
+use @vesper/place-ir::codes::{Op, Pat};
+use @vesper/place-ir-lower::ast::{Ast, Cl, Hd};
+use @vesper/place-ir-lower::lower::{
+    L, NK_BODY, NK_CLAUSE, clause_free_names, nested_name, sorted_names
+};
+use @vesper/run::machine::{
+    SITE_HANDLE, SITE_EFFECT_CALL, SITE_TRY, FLAG_COERCE, FLAG_INIT_COERCE, FLAG_STATE, PAT_OTHER,
+    PAT_PAIR, PAT_WILD
+};
+
+const MISSING_NAME: u32 = 4294967295;
+const MISSING_DECL: u64 = 18446744073709551615;
+const ARG_WORDS: u64 = 4;
+const HANDLE_POOL_OPERAND: u64 = 2;
+const NAME_SORT_SHIFT: u32 = 32;
+const PAIR_ARITY: u64 = 2;
+const KEY_PREFIX: Str = "$effect:";
+const STATIC_CAP_PREFIX: Str = "$static:$cap";
+const REGION_EFFECT: Str = "Region";
+
+pub struct Sites {
+    words: ChunkSeq[u64],
+    // Instruction id -> serialized site index + 1. Each site records the
+    // range of nested functions it enters in edges_at/edges.
+    slots: ChunkSeq[u32],
+    edges_at: ChunkSeq[u64],
+    edges: ChunkSeq[u64],
+}
+
+pub fn empty_sites() -> Sites {
+    Sites {
+        words: ChunkSeq::new[u64](),
+        slots: ChunkSeq::new[u32](),
+        edges_at: ChunkSeq::new[u64](),
+        edges: ChunkSeq::new[u64]()
+    }
+}
+
+fn open_type(in types: Types, ty: u32) -> bool {
+    let node = types.node(ty);
+    if node.kind == TyKind::Fn || node.kind == TyKind::Row || node.kind == TyKind::Infer {
+        return true;
+    }
+    for i in 0..w(node.n) {
+        if open_type(in types, types.arg(ty, i)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn instance_key(inout l: L, name: u32, in args: ChunkSeq[u32]) -> u64 {
+    if args.len() == 0 {
+        return 0;
+    }
+    let mut key = ChunkSeq::new[u8]();
+    key.extend(in KEY_PREFIX.as_bytes());
+    l.ctx.names.write(name, inout key);
+    key.extend(in "[".as_bytes());
+    for i in 0..args.len() {
+        let ty = u32_at(in args, i);
+        if open_type(in l.ctx.types, ty) {
+            return 0;
+        }
+        if i != 0 {
+            key.extend(in ", ".as_bytes());
+        }
+        let resolved = default_type(inout l.ctx.types, ty);
+        display(in l.ctx.types, in l.ctx.names, resolved, inout key);
+    }
+    key.extend(in "]".as_bytes());
+    inc(w(l.ctx.names.intern(in key.as_slice())))
+}
+
+fn simple_pattern(in a: Ast, pat: u64) -> u64 {
+    let p = a.pt(pat);
+    if p.kind == Pat::Wild {
+        PAT_WILD
+    } else if p.kind == Pat::Bind {
+        inc(p.a)
+    } else {
+        PAT_OTHER
+    }
+}
+
+fn return_pattern(in a: Ast, ret: Cl, inout words: ChunkSeq[u64]) {
+    let mut word = PAT_OTHER;
+    let mut first: u64 = 0;
+    let mut second: u64 = 0;
+    if ret.pattern_count == 1 {
+        let id = a.x(ret.pattern_start);
+        let pat = a.pt(id);
+        word = simple_pattern(in a, id);
+        if pat.kind == Pat::Tuple && pat.n == PAIR_ARITY {
+            let left = simple_pattern(in a, a.px(pat.b));
+            let right = simple_pattern(in a, a.px(inc(pat.b)));
+            if left != PAT_OTHER && right != PAT_OTHER {
+                word = PAT_PAIR;
+                first = left;
+                second = right;
+            }
+        }
+    }
+    words.push(word);
+    words.push(first);
+    words.push(second);
+}
+
+fn nested(inout l: L, in rows: ChunkSeq[u32], kind: u8, expr: u64, inout s: Sites) -> u64 {
+    let body = l.ast.ex(expr);
+    let name = nested_name(inout l, kind, body.s0, body.s1);
+    let slot = u32_at(in rows, w(name));
+    if slot == 0 {
+        return 0;
+    }
+    s.edges.push(w(wrapping_sub(slot, 1)));
+    inc(w(name))
+}
+
+fn handle_site(
+    inout l: L,
+    inst: InstRow,
+    h: Hd,
+    in rows: ChunkSeq[u32],
+    global: u64,
+    inout s: Sites
+) -> bool {
+    // Region operations need the region book and its capacity/payload row.
+    if l.ctx.names.spells(h.eff_name, in REGION_EFFECT.as_bytes()) {
+        return false;
+    }
+    let mut free = ChunkSeq::new[u64]();
+    for i in 0..inc(h.op_count) {
+        let mut clause_names = ChunkSeq::new[u32]();
+        if !clause_free_names(inout l, add(h.return_clause, i), inout clause_names) {
+            return false;
+        }
+        for j in 0..clause_names.len() {
+            free.push(wrapping_shl_u64(w(u32_at(in clause_names, j)), NAME_SORT_SHIFT));
+        }
+    }
+    let names = sorted_names(in l.ctx.names, inout free);
+    let mut args = ChunkSeq::new[u32]();
+    for i in 0..h.arg_ty_count {
+        args.push(n32(l.ast.x(add(h.arg_ty_start, i))));
+    }
+    let key = instance_key(inout l, h.eff_name, in args);
+    let mut flags: u64 = 0;
+    if l.ctx.world.expr_type(inst.s0, inst.s1) != MISSING_NAME {
+        flags = flags | FLAG_COERCE;
+    }
+    if h.has_state {
+        flags = flags | FLAG_STATE;
+    }
+    if l.ctx.world.expr_type(0, 0) != MISSING_NAME {
+        flags = flags | FLAG_INIT_COERCE;
+    }
+    let mut cap = ChunkSeq::new[u8]();
+    cap.extend(in STATIC_CAP_PREFIX.as_bytes());
+    push_decimal(inout cap, inst.s0);
+    let static_cap = l.ctx.names.intern(in cap.as_slice());
+    s.words.push(global);
+    s.words.push(SITE_HANDLE);
+    s.words.push(w(h.eff_name));
+    s.words.push(w(h.label));
+    s.words.push(key);
+    s.words.push(flags);
+    s.words.push(w(static_cap));
+    s.words.push(0);
+    s.words.push(names.len());
+    for i in 0..names.len() {
+        s.words.push(w(u32_at(in names, i)));
+    }
+    let ret = l.ast.clause(h.return_clause);
+    let body = nested(inout l, in rows, NK_BODY, h.body, inout s);
+    let ret_fn = nested(inout l, in rows, NK_CLAUSE, ret.body, inout s);
+    s.words.push(body);
+    s.words.push(ret_fn);
+    return_pattern(in l.ast, ret, inout s.words);
+    s.words.push(h.op_count);
+    for i in 0..h.op_count {
+        let cl = l.ast.clause(add(inc(h.return_clause), i));
+        let clause_fn = nested(inout l, in rows, NK_CLAUSE, cl.body, inout s);
+        s.words.push(w(cl.name));
+        s.words.push(clause_fn);
+        s.words.push(cl.pattern_count);
+        for j in 0..cl.pattern_count {
+            s.words.push(simple_pattern(in l.ast, l.ast.x(add(cl.pattern_start, j))));
+        }
+    }
+    true
+}
+
+fn effect_operation(in names: Names, callee: u32) -> Option[(u32, u32)] {
+    let bytes = names.text.as_slice();
+    let start = names.start(callee);
+    let end = names.end(callee);
+    for i in inc(start)..end {
+        if names.byte(callee, wrapping_sub(i, start)) == super::COLON
+            && names.byte(callee, wrapping_sub(wrapping_sub(i, start), 1)) == super::COLON
+        {
+            let name = names.lookup(in bytes[start..wrapping_sub(i, 1)]);
+            let op = names.lookup(in bytes[inc(i)..end]);
+            if name != MISSING_NAME && op != MISSING_NAME {
+                return Option::Some((name, op));
+            }
+            break;
+        }
+    }
+    Option::None
+}
+
+fn call_site(
+    inout l: L,
+    inst: InstRow,
+    callee: u32,
+    global: u64,
+    inout words: ChunkSeq[u64]
+) -> bool {
+    let (effect, op) = match effect_operation(in l.ctx.names, callee) {
+        Option::Some(found) => found,
+        Option::None => return false,
+    };
+    if l.ctx.names.spells(effect, in REGION_EFFECT.as_bytes()) {
+        return false;
+    }
+    let decl = l.ast.effect_index(effect);
+    if decl == MISSING_DECL {
+        return false;
+    }
+    let eff = l.ast.effect_decl(decl);
+    let mut declared = false;
+    for i in 0.. eff.op_count {
+        if l.ast.eop(add(eff.op_start, i)).name == op {
+            declared = true;
+            break;
+        }
+    }
+    if !declared {
+        return false;
+    }
+    let args_at = inc(inst.a);
+    let at = add(inc(args_at), wrapping_mul(l.program.op(args_at), ARG_WORDS));
+    let count = l.program.op(at);
+    let mut types = ChunkSeq::new[u32]();
+    for i in 0..count {
+        types.push(n32(l.program.op(add(inc(at), i))));
+    }
+    let key = instance_key(inout l, effect, in types);
+    words.push(global);
+    words.push(SITE_EFFECT_CALL);
+    words.push(w(effect));
+    words.push(w(op));
+    words.push(key);
+    words.push(l.program.op(add(inc(at), count)));
+    words.push(0);
+    words.push(0);
+    true
+}
+
+pub fn effect_sites(inout l: L) -> Sites {
+    let mut s = empty_sites();
+    s.slots.resize(l.program.insts.len(), 0);
+    let mut rows = ChunkSeq::new[u32]();
+    rows.resize(l.ctx.names.len(), 0);
+    for i in 0..l.program.fn_count() {
+        let _ = rows.try_set(w(l.program.function(i).name), n32(inc(i)));
+    }
+    let mut handlers = ChunkSeq::new[u64]();
+    handlers.resize(l.ast.pool_count, 0);
+    for i in 0..l.ast.hds.len() {
+        let _ = handlers.try_set(l.ast.handler(i).pool, inc(i));
+    }
+    let fail = l.ctx.names.intern(in FAIL_NAME.as_bytes());
+    let mut global: u64 = 0;
+    for i in 0..l.program.fn_count() {
+        let f = l.program.function(i);
+        let view = fn_view(in l.program, f);
+        for bi in f.b0..add(f.b0, f.bc) {
+            let b = l.program.block(bi);
+            for ii in b.i0..add(b.i0, b.ic) {
+                let inst = l.program.inst(ii);
+                let edge_start = s.edges.len();
+                let mut ready = false;
+                if inst.op == Op::Handle {
+                    let slot = handlers
+                        .try_get(l.program.op(add(inst.a, HANDLE_POOL_OPERAND)))
+                        .unwrap_or(0);
+                    if slot != 0 {
+                        let h = l.ast.handler(wrapping_sub(slot, 1));
+                        ready = handle_site(inout l, inst, h, in rows, global, inout s);
+                    }
+                } else if inst.op == Op::Call {
+                    let callee = n32(l.program.op(inst.a));
+                    if u32_at(in rows, w(callee)) == 0 {
+                        ready = call_site(inout l, inst, callee, global, inout s.words);
+                    }
+                } else if inst.op == Op::Try {
+                    let ty = view.vtype(l.program.op(inst.a));
+                    let mut args = ChunkSeq::new[u32]();
+                    if ty != MISSING_NAME {
+                        let node = l.ctx.types.node(ty);
+                        if node.kind == TyKind::Named
+                            && w(node.n) == RESULT_ARITY
+                            && l.ctx.names.spells(node.name, in RESULT_NAME.as_bytes())
+                        {
+                            args.push(l.ctx.types.arg(ty, RESULT_ERROR_ARG));
+                        }
+                    }
+                    let key = instance_key(inout l, fail, in args);
+                    s.words.push(global);
+                    s.words.push(SITE_TRY);
+                    s.words.push(key);
+                    ready = true;
+                }
+                if ready {
+                    s.edges_at.push(edge_start);
+                    let _ = s.slots.try_set(ii, n32(s.edges_at.len()));
+                }
+                global = inc(global);
+            }
+        }
+    }
+    s
+}

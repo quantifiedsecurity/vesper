@@ -961,11 +961,31 @@ fn main() -> u64 {
             ("omitted", "42", "E0302"),
             ("branch", "if flag { resume(20) } else { 22 }", "E0309"),
             (
+                "nested-abort",
+                "{ let next = handle Ask in { outer.stop() } with { return resume => resume, ask(_, inner) => inner(7), }; resume(next) }",
+                "E0301",
+            ),
+            (
                 "repeated",
                 "{ let answer = resume(20); resume(answer) }",
                 "E0303",
             ),
-            ("escape", "{ let saved = resume; saved(20) }", "E0305"),
+            ("alias-leak", "{ let saved = resume; 20 }", "E0302"),
+            (
+                "alias-reuse",
+                "{ let saved = resume; wrapping_add(saved(20), resume(20)) }",
+                "E0303",
+            ),
+            (
+                "escape",
+                "{ let pair = (resume, 20); let (f, n) = pair; f(n) }",
+                "E0305",
+            ),
+            (
+                "alias-argument-abort",
+                "{ let saved = resume; saved(outer.stop()) }",
+                "E0301",
+            ),
             ("argument-abort", "resume(outer.stop())", "E0301"),
         ] {
             let negative = source.replace("CLAUSE", clause);
@@ -995,6 +1015,27 @@ fn main() -> u64 {
             .replace("fn reply", "fn stop_now() -> u64 { Stop::stop() } fn reply")
             .replace("CLAUSE", "{ let get = stop_now; resume(get()) }");
         let error = build(&compiler, &dir, "indirect-before-resume", &indirect_abort).unwrap_err();
+        assert!(error.contains("E0301"), "{error}");
+
+        let annotated_abort = transitive_abort.replace(
+            "fn reply(_flag: bool) -> u64",
+            "fn reply(_flag: bool) -> u64 eff [Realtime]",
+        );
+        let error =
+            build(&compiler, &dir, "marker-transitive-abort", &annotated_abort).unwrap_err();
+        assert!(error.contains("E0301"), "{error}");
+
+        let checked_argument = r#"
+linear effect Ask { fn ask(n: u64) -> u64; }
+fn probe(start: u64) -> u64 {
+    handle Fail[ArithOverflow] in {
+        handle Ask in { Ask::ask(start) } with { ask(n, k) => k(n + 1), }
+    } with { return v => v, raise(_, _) => 0, }
+}
+fn main() -> u64 { probe(41) }
+"#;
+        let error =
+            build(&compiler, &dir, "checked-resume-argument", checked_argument).unwrap_err();
         assert!(error.contains("E0301"), "{error}");
     });
 }

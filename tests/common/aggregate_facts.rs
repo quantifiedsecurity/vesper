@@ -19,6 +19,30 @@ fn put(out: &mut Vec<u8>, x: u64) {
     out.extend(x.to_le_bytes());
 }
 
+fn put_views(out: &mut Vec<u8>, world: &World) {
+    put(out, world.element_views.len() as u64);
+    for (start, end) in world.element_views.keys() {
+        put(out, *start as u64);
+        put(out, *end as u64);
+    }
+}
+
+/// On the unoptimized path the body planner needs checked views without aggregate rewrites.
+#[allow(dead_code)]
+pub fn body_facts(world: &World, program: &Program, optimize: bool) -> Vec<u8> {
+    if optimize {
+        return facts(world, program);
+    }
+    if world.element_views.is_empty() {
+        return Vec::new();
+    }
+    const VIEW_FACTS: u64 = u64::from_le_bytes(*b"VIEWSPAN");
+    let mut out = Vec::new();
+    put(&mut out, VIEW_FACTS);
+    put_views(&mut out, world);
+    out
+}
+
 /// The `World` facts the decisions read beyond check-data's world, after
 /// the program section:
 ///
@@ -48,11 +72,7 @@ pub fn facts(w: &World, program: &Program) -> Vec<u8> {
         put(&mut out, quiet as u64);
         put(&mut out, f.fip as u64);
     }
-    put(&mut out, w.element_views.len() as u64);
-    for (a, b) in w.element_views.keys() {
-        put(&mut out, *a as u64);
-        put(&mut out, *b as u64);
-    }
+    put_views(&mut out, w);
     for f in program.functions.values() {
         let mut free = BTreeSet::new();
         for inst in f.blocks.iter().flat_map(|b| &b.instructions) {

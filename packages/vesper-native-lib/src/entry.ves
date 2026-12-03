@@ -1,0 +1,117 @@
+// The graphs Rust's native::set_aside_unreached keeps for an optimized
+// executable. Count sites and spend the inlining budget on this entry's
+// program, including nested graphs that have no standalone instance.
+use @vesper/check-data::names::{Names};
+use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at};
+use @vesper/codegen-calls::data::{Calls, ExprKind};
+use @vesper/codegen-calls::instances::{Found, ProgramFacts, drop_callees};
+use @vesper/library-ir::inline::{nested_graphs, nested_rows};
+use @vesper/place-ir::{Op, Program};
+use self::generic::{NO_INSTANCE_PLAN, graph_index, graph_rows_by_name};
+
+const TABLE_PREFIX: Str = "$table$";
+
+struct Reach {
+    rows: ChunkSeq[u32],
+    selected: ChunkSeq[u8],
+    todo: ChunkSeq[u64],
+}
+
+impl Reach {
+    fn visit(inout self, name: u32) {
+        let row = graph_index(in self.rows, name);
+        if row == NO_INSTANCE_PLAN || self.selected.try_get(row).unwrap_or(0) != 0 {
+            return;
+        }
+        let _ = self.selected.try_set(row, 1);
+        self.todo.push(row);
+    }
+
+    // A table read names a synthetic callee. The body planner reads the
+    // aggregate initializer from the graph whose name follows the prefix.
+    fn visit_call(inout self, in names: Names, callee: u32) {
+        if names.has_prefix(callee, in TABLE_PREFIX.as_bytes()) {
+            let mut text = ChunkSeq::new[u8]();
+            names.write(callee, inout text);
+            let start = TABLE_PREFIX.len();
+            self.visit(names.lookup(in text[start..text.len()]));
+        } else {
+            self.visit(callee);
+        }
+    }
+}
+
+pub fn entry_graphs(
+    inout names: Names,
+    in calls: Calls,
+    in p: Program,
+    in facts: ProgramFacts,
+    in found: Found,
+    entry: u32
+) -> ChunkSeq[u8] {
+    let mut seen = Reach {
+        rows: graph_rows_by_name(in p, names.len()),
+        selected: ChunkSeq::new[u8](),
+        todo: ChunkSeq::new[u64](),
+    };
+    seen.selected.resize(p.fn_count(), 0);
+    seen.visit(entry);
+    for i in 0..found.insts.len() {
+        seen.visit(found.inst(i).name);
+    }
+    // Instance discovery has already followed these sources' implicit drops.
+    let declared = seen.todo.len();
+    let handlers = nested_rows(in calls, ExprKind::Handle);
+    let closures = nested_rows(in calls, ExprKind::Closure);
+    let mut drops = ChunkSeq::new[u32]();
+    let mut next: u64 = 0;
+    loop {
+        if next >= seen.todo.len() {
+            break;
+        }
+        let f = p.function(u64_at(in seen.todo, next));
+        if next >= declared {
+            drops.clear();
+            drop_callees(in calls, in facts, f.name, inout drops);
+            for i in 0..drops.len() {
+                seen.visit(u32_at(in drops, i));
+            }
+        }
+        next = inc(next);
+        for bi in f.b0..add(f.b0, f.bc) {
+            let block = p.block(bi);
+            for ii in block.i0..add(block.i0, block.ic) {
+                let inst = p.inst(ii);
+                if inst.op == Op::Call {
+                    seen.visit_call(in names, n32(p.op(inst.a)));
+                } else if inst.op == Op::Read {
+                    seen.visit(n32(p.op(inst.a)));
+                } else if inst.op == Op::Exit {
+                    seen.visit(n32(p.op(inc(inst.a))));
+                } else if inst.op == Op::Closure || inst.op == Op::Handle {
+                    let nested = if inst.op == Op::Closure {
+                        nested_graphs(inout names, in calls, in closures, inst.s0, inst.s1, false)
+                    } else {
+                        nested_graphs(
+                            inout names,
+                            in calls,
+                            in handlers,
+                            inst.s0,
+                            inst.s1,
+                            p.op(inst.a) != 0
+                        )
+                    };
+                    // Older calls inputs can lack the expressions that name
+                    // nested graphs. Keep the full program in that case.
+                    if nested.len() == 0 {
+                        return ChunkSeq::new[u8]();
+                    }
+                    for i in 0..nested.len() {
+                        seen.visit(u32_at(in nested, i));
+                    }
+                }
+            }
+        }
+    }
+    seen.selected
+}

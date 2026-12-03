@@ -8,8 +8,8 @@
 // builder then refuses every later call, as the shim's does.
 
 use self::func::{
-    AbiParam, Cat, ExtFunc, Func, GlobalData, InstData, LibCall, NONE, NameKind, SigData, n32,
-    new_func, u32_at, w
+    AbiParam, Cat, ExtFunc, Func, GlobalData, InstData, LibCall, NONE, NameKind, SigData, ValKind,
+    n32, new_func, u32_at, w
 };
 use self::ssa::{Ssa, new_ssa};
 use self::types::{
@@ -31,6 +31,7 @@ const UN_FVDEMOTE: u32 = 21;
 const BIN_IMM_SDIV: u32 = 4;
 const BIN_IMM_SREM: u32 = 6;
 const BIN_IMM_IADD: u32 = 1;
+const BIN_IMM_BAND: u32 = 10;
 const LOAD_UNSIGNED_32: u32 = 6;
 const LOAD_SIGNED_32: u32 = 7;
 const LOAD_LAST: u32 = 7;
@@ -79,6 +80,8 @@ const BATCH_CONVERT: u64 = 7;
 const BATCH_TERNARY: u64 = 8;
 const BATCH_LOAD: u64 = 9;
 const BATCH_STORE: u64 = 10;
+const BATCH_UNSIGNED_LOW_WORD: u64 = 11;
+const BATCH_UNSIGNED_LOW_WORD_WORDS: u64 = 2;
 const BATCH_KIND_MASK: u64 = 255;
 const BATCH_OP_SHIFT: u32 = 8;
 const BATCH_OP_MASK: u64 = 65535;
@@ -237,6 +240,72 @@ impl Builder {
             return NONE;
         }
         self.f.value_type(v)
+    }
+
+    // The same nonnegative constant forms as the native builder query.
+    fn nonnegative_word(in self, value: u32) -> Option[u64] {
+        let mut v = value;
+        let mut keep: u64 = ~0;
+        loop {
+            let def = self.f.val(self.f.resolve(v));
+            if def.kind != ValKind::Result || def.b != 0 {
+                return Option::None;
+            }
+            let ins = self.f.inst(def.a);
+            if ins.cat == Cat::Iconst {
+                return if wrapping_i64(ins.imm) >= 0 {
+                    Option::Some(ins.imm & keep)
+                } else {
+                    Option::None
+                };
+            }
+            let arg = self.f.arg(def.a, 0);
+            if ins.cat == Cat::BinaryImm && ins.op == BIN_IMM_BAND {
+                keep = keep & ins.imm;
+            } else if ins.cat == Cat::Convert
+                && (ins.op == CONVERT_IREDUCE || ins.op == CONVERT_UEXTEND)
+            {
+                let input_bits = lane_bits(self.f.value_type(arg));
+                let output_bits = lane_bits(def.ty);
+                keep = mask(
+                    keep,
+                    if input_bits < output_bits {
+                        input_bits
+                    } else {
+                        output_bits
+                    }
+                );
+            } else {
+                return Option::None;
+            }
+            v = arg;
+        }
+        Option::None
+    }
+
+    fn unsigned_low_word(inout self, v: u32) -> u32 {
+        if !self.valid(v) || self.f.value_type(v) != TY_I128 {
+            return NONE;
+        }
+        let def = self.f.val(self.f.resolve(v));
+        if def.kind != ValKind::Result || def.b != 0 {
+            return NONE;
+        }
+        let ins = self.f.inst(def.a);
+        if ins.cat == Cat::Convert && ins.op == CONVERT_UEXTEND {
+            let arg = self.f.arg(def.a, 0);
+            return if self.f.value_type(arg) == TY_I64 {
+                arg
+            } else {
+                NONE
+            };
+        }
+        if ins.cat == Cat::Iconcat
+            && self.nonnegative_word(self.f.arg(def.a, 1)) == Option::Some(0)
+        {
+            return self.f.arg(def.a, 0);
+        }
+        NONE
     }
 
     // ----- blocks -------------------------------------------------------------
@@ -1149,7 +1218,11 @@ impl Builder {
                 v = self.iconst(ty, a1);
                 width = 2;
             } else if kind == BATCH_BINARY {
-                v = self.binary(op, batch_value(in r#out, start, a1), batch_value(in r#out, start, a2));
+                v = self.binary(
+                    op,
+                    batch_value(in r#out, start, a1),
+                    batch_value(in r#out, start, a2)
+                );
                 width = 3;
             } else if kind == BATCH_BINARY_IMM {
                 v = self.binary_imm(op, batch_value(in r#out, start, a1), a2);
@@ -1157,8 +1230,15 @@ impl Builder {
             } else if kind == BATCH_UNARY {
                 v = self.unary(op, batch_value(in r#out, start, a1));
                 width = 2;
+            } else if kind == BATCH_UNSIGNED_LOW_WORD {
+                v = self.unsigned_low_word(batch_value(in r#out, start, a1));
+                width = BATCH_UNSIGNED_LOW_WORD_WORDS;
             } else if kind == BATCH_ICMP {
-                v = self.icmp(op, batch_value(in r#out, start, a1), batch_value(in r#out, start, a2));
+                v = self.icmp(
+                    op,
+                    batch_value(in r#out, start, a1),
+                    batch_value(in r#out, start, a2)
+                );
                 width = 3;
             } else if kind == BATCH_ICMP_IMM {
                 v = self.icmp_imm(op, batch_value(in r#out, start, a1), a2);
@@ -1175,7 +1255,13 @@ impl Builder {
                 );
                 width = 4;
             } else if kind == BATCH_LOAD {
-                v = self.load(op, ty, n32(a1), batch_value(in r#out, start, a2), sign_extend_32(a3));
+                v = self.load(
+                    op,
+                    ty,
+                    n32(a1),
+                    batch_value(in r#out, start, a2),
+                    sign_extend_32(a3)
+                );
                 width = 4;
             } else if kind == BATCH_STORE {
                 self.store(

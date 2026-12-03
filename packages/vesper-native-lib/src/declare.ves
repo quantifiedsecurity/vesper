@@ -22,6 +22,7 @@ use @vesper/codegen-calls::abi::{
 };
 use @vesper/native-walk::frame::{frame_plan};
 use @vesper/check-data::types::{Types};
+use self::entry::{entry_graphs};
 
 const NO_LIBRARY: Str = "the calls input has no library task";
 const NO_ENTRY: Str = "the calls input has no executable entry task";
@@ -198,6 +199,9 @@ pub struct Declared {
     pub optimize: bool,
     // whether the keys above are collected (the request keeps the CLIF text)
     pub keep_keys: bool,
+    // Only an optimized executable's first walk needs the graph selection.
+    pub select_entry: bool,
+    pub walk_graphs: ChunkSeq[u8],
 }
 
 // A copy of `d` in fresh rows (`keep_declared` in lib.ves).
@@ -224,6 +228,8 @@ pub fn copy_declared(in d: Declared) -> Declared {
         export: copy_words(in d.export),
         optimize: d.optimize,
         keep_keys: d.keep_keys,
+        select_entry: d.select_entry,
+        walk_graphs: copy_bytes(in d.walk_graphs),
     }
 }
 
@@ -262,6 +268,8 @@ pub fn declared_new() -> Declared {
         export: ChunkSeq::new[u64](),
         optimize: false,
         keep_keys: false,
+        select_entry: false,
+        walk_graphs: ChunkSeq::new[u8](),
     }
 }
 
@@ -320,7 +328,8 @@ pub fn declare_library(
     in exports: Exports,
     inout d: Declared
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
-    declare_task(inout m, in input, in exports, false, inout d)
+    let mut result = JitValue::Object;
+    declare_task(inout m, in input, in exports, false, inout d, inout result)
 }
 
 // Declares the instances of the first executable entry task of `input`
@@ -334,7 +343,27 @@ pub fn declare_executable(
     in exports: Exports,
     inout d: Declared
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
-    declare_task(inout m, in input, in exports, true, inout d)
+    let mut result = JitValue::Object;
+    declare_task(inout m, in input, in exports, true, inout d, inout result)
+}
+
+pub enum JitValue: _ {
+    Object = 0,
+    Requested = 1,
+    Unsigned = 2,
+    Signed = 3,
+    Bool = 4,
+}
+
+pub fn declare_jit(
+    inout m: Module,
+    in input: Slice[u8],
+    in exports: Exports,
+    inout d: Declared,
+    inout result: u8
+) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
+    result = JitValue::Requested;
+    declare_task(inout m, in input, in exports, true, inout d, inout result)
 }
 
 fn declare_task(
@@ -342,7 +371,8 @@ fn declare_task(
     in input: Slice[u8],
     in exports: Exports,
     executable: bool,
-    inout d: Declared
+    inout d: Declared,
+    inout jit: u8
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut r = Reader { pos: 0 };
@@ -376,11 +406,32 @@ fn declare_task(
         // `vesper build`'s check of `main`, then `compile_entry`'s.
         let func_index = calls.function(task.entry);
         let mut entry_ok = false;
+        if func_index == NO_FUNCTION && jit == JitValue::Requested {
+            err.extend(in "missing entry function".as_bytes());
+            return err;
+        }
         if func_index != NO_FUNCTION {
             let info = calls.fn_info(func_index);
             let result = c.types.name(info.result);
             entry_ok = info.param_count == 0
                 && (k.is_integer(result) || result == k.unit || result == NO_NAME);
+            if jit == JitValue::Requested {
+                if info.param_count != 0 {
+                    err.extend(in "JIT entry must take no arguments".as_bytes());
+                    return err;
+                }
+                jit = if result == k.u64_ || result == k.usize_ {
+                    JitValue::Unsigned
+                } else if result == k.i64_ || result == k.isize_ {
+                    JitValue::Signed
+                } else if result == k.bool_ {
+                    JitValue::Bool
+                } else {
+                    err.extend(in "Stage 2 JIT does not support this entry result type".as_bytes());
+                    return err;
+                };
+                entry_ok = true;
+            }
         }
         if !entry_ok {
             err.extend(in BAD_MAIN.as_bytes());
@@ -420,6 +471,9 @@ fn declare_task(
     if found.err.len() != 0 {
         err.extend(in found.err.as_slice());
         return err;
+    }
+    if executable && task.optimize && d.select_entry {
+        d.walk_graphs = entry_graphs(inout c.names, in calls, in p, in facts, in found, task.entry);
     }
     for ri in 0..roots.len() {
         let root = roots.try_get(ri).unwrap_or(0);

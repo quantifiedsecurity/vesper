@@ -38,7 +38,10 @@
 
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at};
 use @vesper/check-data::names::{Names};
-use @vesper/codegen-seq::{SEQ_CHUNK_LAST, SEQ_LAST_MEMORY, SEQ_TRUNCATE_DROP, SHAPE_TEXT};
+use @vesper/codegen-seq::{
+    RUNTIME_DROP_RANGE, SEQ_CHUNK_LAST, SEQ_CLEAR_DROP, SEQ_FINISH_EMPTY, SEQ_LAST_MEMORY,
+    SEQ_REPLACE_PRODUCT, SEQ_TRUNCATE_DROP, SEQ_TRY_SET_DROP, SHAPE_TEXT
+};
 use @vesper/check-data::types::{TyKind, debug_type, default_type, display};
 use @vesper/check-layout::{L_ENUM, L_PRODUCT, layout_of};
 use @vesper/codegen-aggregates::{AT_ENTRY, contains_box, short_name, type_needs_drop};
@@ -57,14 +60,12 @@ use super::refusals::{
     WHY_CAPTURES, WHY_DROP_SLOTS, WHY_FIELD_HOME, WHY_INST_ARM, WHY_INST_DEST, WHY_INST_LANE,
     WHY_LAYOUT, WHY_LOCAL_TYPE, WHY_NONE, WHY_NO_BLOCKS, WHY_NOT_PLAIN, WHY_RESULT_LANE,
     WHY_TEMPORARIES, WHY_TERMINATOR, WHY_SPLIT_LOCAL, WHY_TRAILER, WHY_VALUE_LANE, DROP_ELEMENTS,
-    DROP_SINK_PARAM, DROP_INST, DROP_READ_PATH, DROP_BIND, DROP_BIND_LENT, DROP_BIND_SCRUTINEE,
-    DROP_ARM_BINDS, DROP_ARM_PATTERN, DROP_OWNED_AGGREGATE, DROP_OWNED_LOCAL,
-    DROP_OWNED_PARAM, DROP_STRING,
-    DROP_WRITE_COMPOUND, DROP_WRITE_OWNING, DROP_WRITE_UNRESOLVED,
-    TEMP_NO_VALUE,
-    TEMP_AT_ENTRY, TEMP_NOT_SEQ, TEMP_ELEMENTS, why_of, SEQ_RECEIVER_CHUNK, SEQ_RECEIVER_NONE,
-    SEQ_RECEIVER_OTHER, SEQ_RECEIVER_SLICE, SEQ_RECEIVER_TEXT, SEQ_WHY_COUNT_SHIFT,
-    SEQ_WHY_LABEL_SHIFT, SEQ_WHY_RECEIVER_SHIFT, seq_label_code
+    DROP_SINK_PARAM, DROP_INST, DROP_READ_PATH, DROP_BIND, DROP_BIND_SCRUTINEE,
+    DROP_OWNED_AGGREGATE, DROP_OWNED_LOCAL, DROP_OWNED_PARAM, DROP_STRING, DROP_WRITE_COMPOUND,
+    DROP_WRITE_OWNING, DROP_WRITE_UNRESOLVED, TEMP_NO_VALUE, TEMP_AT_ENTRY, TEMP_NOT_SEQ,
+    TEMP_ELEMENTS, why_of, SEQ_RECEIVER_CHUNK, SEQ_RECEIVER_NONE, SEQ_RECEIVER_OTHER,
+    SEQ_RECEIVER_SLICE, SEQ_RECEIVER_TEXT, SEQ_WHY_COUNT_SHIFT, SEQ_WHY_LABEL_SHIFT,
+    SEQ_WHY_RECEIVER_SHIFT, seq_label_code
 };
 use super::handlers::{CallSlots, HANDLER_BASE, HANDLER_HOME};
 use super::splits::{INST_SPLIT_COPY, INST_SPLIT_LOAD, INST_SPLIT_READ, LANE_SPLIT};
@@ -353,6 +354,7 @@ const SEQ_FIND: u64 = 47;
 // `ChunkSeq::clear` of one-word elements (no drops): the length set to
 // 0 when it was not.
 const SEQ_CLEAR: u64 = 48;
+const FINISH_LABEL: Str = "Finish";
 const CLEAR_LABEL: Str = "Clear";
 // `ChunkSeq::truncate` of elements with nothing to drop: the length
 // lowered to the shorter of itself and the operand.
@@ -2231,14 +2233,15 @@ impl Gen {
                 extra.push(res_kind);
                 return true;
             }
-            if op == self.ops.minus && !self.ctx.world.may_overflow(i.s0, i.s1) {
+            if op == self.ops.minus {
+                let checked = self.ctx.world.may_overflow(i.s0, i.s1);
                 kind = INST_WIDE_UNARY;
                 extra.push(WUN_INEG);
-                extra.push(0);
+                extra.push(if checked { 1 } else { 0 });
                 extra.push(0);
                 extra.push(op_kind);
                 extra.push(res_kind);
-                return true;
+                return !checked || self.body_raise(in h, self.ops.arith_overflow, 0, inout extra);
             }
         }
         if op_lane == LANE_I64 {
@@ -2447,9 +2450,7 @@ impl Gen {
                     inout extra
                 );
             }
-            if overflow
-                && (op == ops_s.plus || op == ops_s.minus || op == ops_s.star)
-            {
+            if overflow && (op == ops_s.plus || op == ops_s.minus || op == ops_s.star) {
                 let checked = if op == ops_s.plus {
                     CK_ADD
                 } else if op == ops_s.minus {
@@ -2526,8 +2527,12 @@ impl Gen {
             extra.push(rk);
             if wide_division(wb) {
                 if self.ctx.world.is_partial(i.s0, i.s1) {
-                    let raised =
-                        self.body_raise(in h, ops_s.runtime_error, ops_s.division_by_zero, inout extra);
+                    let raised = self.body_raise(
+                        in h,
+                        ops_s.runtime_error,
+                        ops_s.division_by_zero,
+                        inout extra
+                    );
                     if !raised {
                         return false;
                     }
@@ -2849,7 +2854,7 @@ impl Gen {
         false
     }
 
-    // `expr_at`'s general `Binary` arm on one-word integers when it raises
+    // `expr_at`'s general `Binary` arm on integers when it raises
     // (#2425): the divisor test of a partial `/` or `%` (`check_divisor`),
     // then `checked_arithmetic`'s overflow test, each raising through the
     // function's failure record, then `binary`. Words: the operator, the
@@ -3616,10 +3621,15 @@ impl Gen {
                 // as replaced), so the write frees its handle first.
                 drop_old = WRITE_FREE_OLD;
             } else if known || self.body_inout_root(in h, u64_at(in parts, 0)) {
-                // The place holds the old value to free through the drop
-                // tree of its owning fields (`drop_in_place`).
+                // A sequence with owning elements drops them before its
+                // handle. A product or enum drops its owning fields.
                 let mut tree_size: u64 = 0;
-                if !self.body_fields_tree(owned_ty, inout drop_tree, inout tree_size) {
+                let planned = if self.body_seq_type(owned_ty) {
+                    self.body_seq_slot_tree(owned_ty, inout drop_tree)
+                } else {
+                    self.body_fields_tree(owned_ty, inout drop_tree, inout tree_size)
+                };
+                if !planned {
                     return false;
                 }
                 drop_old = WRITE_DROP_TREE;
@@ -4421,8 +4431,26 @@ impl Gen {
                     }
                 }
             }
+        } else if i.op == Op::Exit && n32(self.program.op(inc(i.a))) != fname {
+            // The handled graph can return from its enclosing native
+            // function even when the handler has a different result type.
+            if self.nested_depth == 0
+                || n32(self.program.op(inc(i.a))) != self.exit_owner
+                || self.body_lane(self.exit_result) != LANE_I64
+                || !self.body_operand(in h, i.a, inout ops)
+            {
+                return false;
+            }
+            let v = u64_at(in ops, 0);
+            let vty = n32(u64_at(in h.vty, v));
+            let default_lane = self.body_default(vty, self.exit_result);
+            if default_lane == 0 && self.body_lane(vty) != LANE_I64 {
+                return false;
+            }
+            kind = INST_EXIT;
+            extra.push(default_lane);
         } else if i.op == Op::Exit {
-            if n32(self.program.op(inc(i.a))) != fname || !self.body_operand(in h, i.a, inout ops) {
+            if !self.body_operand(in h, i.a, inout ops) {
                 return false;
             }
             let v = u64_at(in ops, 0);
@@ -4684,14 +4712,15 @@ impl Gen {
                     kind = INST_BIND_VIEW;
                     extra.push(k);
                 } else if view && bound != NONE64 {
-                    // An eight-byte integer element named in place
-                    // (`bind_alias`): any other view stays with the walk.
-                    // (A `None` arm binds nothing.)
+                    // Scalar elements name their buffer storage. Only
+                    // integers have packed sub-word element slots.
+                    let lane = u64_at(in self.fused, add(fused, FUSED_LANE));
                     if (stride != STRIDE_WORD
                         && stride != STRIDE_BYTE
                         && stride != STRIDE_HALF
                         && stride != STRIDE_QUARTER)
-                        || u64_at(in self.fused, add(fused, FUSED_LANE)) != LANE_I64
+                        || (lane != LANE_I64
+                            && !(stride == STRIDE_WORD && (lane == LANE_F32 || lane == LANE_F64)))
                     {
                         return false;
                     }
@@ -4928,10 +4957,15 @@ impl Gen {
                         self.body_function(n32(self.program.op(i.a)))
                     };
                     let mut callee_fails: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                    let mut never_result = false;
                     if callee != NONE64 {
                         let ch = self.body_header(self.program.function(callee));
+                        never_result = self.body_never(ch.result);
                         callee_fails = ch.fails;
                     }
+                    // A Never-returning helper may supply a branch of an aggregate
+                    // expression. Its declared return ABI has no result pointer.
+                    let product = !never_result && self.body_lane(i.ty) == LANE_PRODUCT;
                     kind = if callee_fails.len() != 0 {
                         INST_FAIL_CALL
                     } else if kept != 0 {
@@ -4970,7 +5004,6 @@ impl Gen {
                         // writes it: its size follows the arguments (0 for
                         // a scalar result).
                         let fails = kind == INST_FAIL_CALL;
-                        let product = self.body_lane(i.ty) == LANE_PRODUCT;
                         // A kept enum result (`scalar_call_words`) is no stored
                         // aggregate: its size word is KEPT_RESULT, the words follow.
                         let kept_call = kind == INST_WORDS_CALL;
@@ -5007,19 +5040,7 @@ impl Gen {
                     // A struct or enum result (#2654, of a `fail_only`
                     // callee too, #2873): its size, which the caller's
                     // storage for it takes (0 for a scalar result).
-                    // A callee that never returns (`Never`) is typed as the
-                    // product it stands for, but has no result storage
-                    // (`SRET_CALL`) to build it in: left to the walk.
                     if kind == INST_CALL || kind == INST_FAIL_CALL {
-                        let callee_result = if callee == NONE64 {
-                            NONE32
-                        } else {
-                            self.body_header(self.program.function(callee)).result
-                        };
-                        let product = self.body_lane(i.ty) == LANE_PRODUCT;
-                        if product && self.body_never(callee_result) {
-                            return false;
-                        }
                         extra.push(
                             if product {
                                 self.body_product_size(i.ty)
@@ -5513,10 +5534,19 @@ impl Gen {
         if kept != 0 {
             return false;
         }
+        if chunk && n == 1 && self.ctx.names.spells(label, in FINISH_LABEL.as_bytes()) {
+            extra.push(SEQ_FINISH_EMPTY);
+            return self.body_raise(
+                in h,
+                ops_s.runtime_error,
+                ops_s.index_out_of_bounds,
+                inout extra
+            );
+        }
         if chunk && n == 1 && self.ctx.names.spells(label, in POP_LABEL.as_bytes()) {
             // `pop` with the `Option` built in memory (#4621): the same
             // test and element load, then `seq_option`'s storage.
-            let (word_stride, word_lane) = self.body_elem(receiver);
+            let (word_stride, word_lane) = self.body_loaded_elem(receiver, false);
             let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
             let mut stride = word_stride;
             let mut lane = word_lane;
@@ -5666,13 +5696,44 @@ impl Gen {
             let (word_stride, lane) = self.body_elem(receiver);
             let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
             let try_set = label == ops_s.seq_try_set;
+            if try_set && !hoisted && type_needs_drop(inout self.ctx, elem) {
+                if contains_box(inout self.ctx, elem) {
+                    return false;
+                }
+                let handle = self.body_seq_type(elem);
+                if !handle && self.body_lane(elem) != LANE_PRODUCT {
+                    return false;
+                }
+                let size = if handle {
+                    STRIDE_WORD
+                } else {
+                    self.body_product_size(elem)
+                };
+                if size == 0 {
+                    return false;
+                }
+                extra.push(SEQ_TRY_SET_DROP);
+                extra.push(if slice { 1 } else { 0 });
+                extra.push(size);
+                extra.push(
+                    if handle {
+                        self.body_kind(elem)
+                    } else {
+                        PUSH_KIND_PRODUCT
+                    }
+                );
+                return self.body_drop_tree(elem, inout extra);
+            }
             let mut stride = word_stride;
             let mut kind = self.body_kind(elem);
             if stride == 0 && (try_set || hoisted) {
                 // A struct or enum element with nothing to drop: `try_set`
                 // (and a store `bounds_hoist` proved in bounds) copies its
                 // words (`seq_store_elem`), as `push` does.
-                if self.body_lane(elem) != LANE_PRODUCT || type_needs_drop(inout self.ctx, elem) {
+                if self.body_lane(elem) != LANE_PRODUCT
+                    || type_needs_drop(inout self.ctx, elem)
+                    || (!hoisted && contains_box(inout self.ctx, elem))
+                {
                     return false;
                 }
                 stride = self.body_product_size(elem);
@@ -5774,28 +5835,38 @@ impl Gen {
             extra.push(size);
             return true;
         }
-        if chunk
+        if (chunk || swap_struct)
             && n == REPLACE_OPERANDS
             && self.ctx.names.spells(label, in REPLACE_LABEL.as_bytes())
         {
             // `replace(inout place, value)` (`seq_place_primitive`): the
-            // old handle returned, the value stored in the place, a local
-            // or a field of one.
-            extra.push(SEQ_REPLACE);
+            // old value returned, the replacement stored in the same place.
+            if swap_struct {
+                let size = self.body_product_size(receiver);
+                if kept != 0 || size == 0 || size % WORD_BYTES != 0 {
+                    return false;
+                }
+                extra.push(SEQ_REPLACE_PRODUCT);
+                extra.push(size);
+            } else {
+                extra.push(SEQ_REPLACE);
+            }
             return self.body_swap_place(in h, i, 0, inout extra);
         }
         if !(slice || chunk || text)
             && n == REPLACE_OPERANDS
             && self.ctx.names.spells(label, in REPLACE_LABEL.as_bytes())
         {
-            // `replace(inout slot, value)` of an eight-byte integer element
-            // view bound by a fused `try_get` (`seq_place_primitive`): the
-            // old word loaded from the element, the value stored, the local
-            // restored from it.
+            // `replace(inout slot, value)` of a scalar element view loads
+            // the previous value and writes the replacement at its lane width.
             let at = add(i.a, CALL_ARGS);
             let root = self.program.op(add(at, CALL_ARG_ROOT_OFFSET));
             let path = self.program.path(self.program.op(add(at, CALL_ARG_PATH_OFFSET)));
-            if root == 0 || path.n != 0 || !self.body_integer_field(receiver) {
+            let lane = self.body_lane(receiver);
+            if root == 0
+                || path.n != 0
+                || (!self.body_integer_field(receiver) && lane != LANE_F32 && lane != LANE_F64)
+            {
                 return false;
             }
             let l = self.body_local(in h, wrapping_sub(root, 1));
@@ -5814,42 +5885,33 @@ impl Gen {
             }
             return true;
         }
-        if chunk && n == 1 && self.ctx.names.spells(label, in CLEAR_LABEL.as_bytes()) {
-            let (stride, _) = self.body_elem(receiver);
-            if stride == 0 {
-                // A struct or enum element with nothing to drop: the
-                // walk's `seq_drop_range` emits nothing (serde's
-                // `doc.tokens.clear()`), or a 128-bit integer
-                // (optimize's `bound.consts.clear()`).
-                let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
-                let lane = self.body_lane(elem);
-                if (lane != LANE_PRODUCT && lane != LANE_I128)
-                    || type_needs_drop(inout self.ctx, elem)
-                {
-                    return false;
-                }
-            }
-            extra.push(SEQ_CLEAR);
-            return true;
-        }
-        if chunk
+        let clear = chunk && n == 1 && self.ctx.names.spells(label, in CLEAR_LABEL.as_bytes());
+        let truncate = chunk
             && n == TRUNCATE_OPERANDS
-            && self.ctx.names.spells(label, in TRUNCATE_LABEL.as_bytes())
-        {
+            && self.ctx.names.spells(label, in TRUNCATE_LABEL.as_bytes());
+        if clear || truncate {
+            let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+            if contains_box(inout self.ctx, elem) {
+                return false;
+            }
+            if type_needs_drop(inout self.ctx, elem) {
+                extra.push(
+                    if clear {
+                        SEQ_CLEAR_DROP
+                    } else {
+                        SEQ_TRUNCATE_DROP
+                    }
+                );
+                return self.body_seq_elements(receiver, inout extra);
+            }
             let (stride, _) = self.body_elem(receiver);
             if stride == 0 {
-                // A struct or enum element with nothing to drop, as
-                // `clear`'s.
-                let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
-                if type_needs_drop(inout self.ctx, elem) {
-                    extra.push(SEQ_TRUNCATE_DROP);
-                    return self.body_seq_elements(receiver, inout extra);
-                }
-                if self.body_lane(elem) != LANE_PRODUCT || contains_box(inout self.ctx, elem) {
+                let lane = self.body_lane(elem);
+                if lane != LANE_PRODUCT && !(clear && lane == LANE_I128) {
                     return false;
                 }
             }
-            extra.push(SEQ_TRUNCATE);
+            extra.push(if clear { SEQ_CLEAR } else { SEQ_TRUNCATE });
             return true;
         }
 
@@ -6719,12 +6781,9 @@ impl Gen {
                 // Copied to the result pointer unless built in it.
                 // A `Never` value is `default_value`'s zeroed storage: copied
                 // to the result pointer, or read as the result's words.
-                // A payload enum's words read from that storage differ from
-                // the walk's by a value (the CLIF's numbering), so only a
-                // one-word result is taken.
-                if (never && returned > 1)
-                    || (!never && self.body_lane(vt) != LANE_PRODUCT && !dead_unit)
-                {
+                // A register-returned enum reads its tag and payload words
+                // from that storage according to the result's shape.
+                if !never && self.body_lane(vt) != LANE_PRODUCT && !dead_unit {
                     return false;
                 }
                 o.push(
@@ -6802,7 +6861,11 @@ impl Gen {
             }
             let fused = self.body_fused_at(v);
             if fused != NONE64 {
-                if u64_at(in self.fused, add(fused, FUSED_BLOCK)) != bi {
+                // A guard can dispatch on the same lookup again. Loop
+                // versioning can also reuse the value id for two lookups.
+                if u64_at(in self.fused, add(fused, FUSED_BLOCK)) != bi
+                    && !self.body_unique_definition(f, self.program.op(ta))
+                {
                     return false;
                 }
                 return self.body_fused_match(f, ta, v, inout o);
@@ -6931,11 +6994,9 @@ impl Gen {
     // The sequence drop slots of `f` (`fip::seq_drop_plan`, #2653): its
     // `ChunkSeq` locals and `sink` sequence parameters, by name. False when
     // the walk handles a sink parameter whose aggregate fields need drops,
-    // or a use the body plan does not carry yet (a slot written whole,
-    // bound from a borrow, destructured or by a match
-    // arm, a closure or handler, a raise or fallible call, which frees the
-    // slots on its failure exit, or an early `Exit`), or a sequence whose
-    // elements own memory.
+    // or a use or element drop this plan cannot represent. Match terminators
+    // test source patterns. The target blocks' Bind instructions name the
+    // actual locals, which may shadow an outer slot.
     fn body_drop_slots(inout self, f: FnRow, in h: Header, inout slots: ChunkSeq[u64]) -> bool {
         for k in 0..h.pty.len() {
             if u64_at(in h.ppass, k) == PASS_SINK {
@@ -7046,7 +7107,7 @@ impl Gen {
         if slots.len() == 0 {
             return true;
         }
-        // Names bound from a borrow: dropped from `slots` at the end.
+        // Names bound from a borrow or moved into a handler are owned elsewhere.
         let mut refused: ChunkSeq[u64] = ChunkSeq::new[u64]();
         // value id -> its defining instruction + 1
         let mut defs: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -7068,6 +7129,9 @@ impl Gen {
                 // and one leaving from a handler's graph (`seq_drop_exit(0)`).
                 if i.op == Op::Closure {
                     return self.drop_refused(DROP_INST);
+                }
+                if i.op == Op::Handle {
+                    self.handler_moved_names(i, inout refused);
                 }
                 for k in 0..slots.len() {
                     let name = u64_at(in slots, k);
@@ -7152,7 +7216,11 @@ impl Gen {
                             if d.op == Op::Read
                                 && self.program.op(add(d.a, READ_PASS)) != PASS_SINK
                             {
-                                return self.drop_refused(DROP_BIND_LENT);
+                                // A guard can bind a borrowed payload before
+                                // the accepted arm moves it. Its source still
+                                // owns it (fip::seq_drop_plan).
+                                refused.push(name);
+                                continue;
                             }
                         }
                         if shape == Pat::Bind && self.body_scrutinee(f, value) {
@@ -7164,23 +7232,6 @@ impl Gen {
                             refused.push(name);
                         }
                     }
-                }
-            }
-            if row.term == Term::Match {
-                let narms = self.program.op(inc(row.ta));
-                let mut p = add(row.ta, 2);
-                for a in 0..narms {
-                    for k in 0..slots.len() {
-                        if self.body_binds(p, u64_at(in slots, k), 0) {
-                            return self.drop_refused(DROP_ARM_BINDS);
-                        }
-                    }
-                    let end = self.body_pattern_end(p, NONE64, 0);
-                    if end == NONE64 {
-                        return self.drop_refused(DROP_ARM_PATTERN);
-                    }
-                    // the arm's target block
-                    p = inc(end);
                 }
             }
         }
@@ -7313,7 +7364,7 @@ impl Gen {
     // `try_get` counts, the other sequence operations are left to the walk),
     // and what those matches bind, transitively. The walk's drop plan binds
     // no drop slot from one.
-    fn body_borrowed_scrutinee(in self, in h: Header, f: FnRow, v: u64) -> bool {
+    fn body_borrowed_scrutinee(inout self, in h: Header, f: FnRow, v: u64) -> bool {
         let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
         for j in 0..h.params.len() {
             if u64_at(in h.ppass, j) != PASS_SINK {
@@ -7336,8 +7387,16 @@ impl Gen {
                         {
                             marked.push(dest);
                         }
-                    } else if i.op == Op::Seq && self.body_scrutinee(f, dest) && !word_in(in marked, dest) {
-                        marked.push(dest);
+                    } else if i.op == Op::Seq && self.body_scrutinee(f, dest)
+                        && !word_in(in marked, dest)
+                    {
+                        // A matched lookup lends its element. Pop transfers
+                        // ownership to the binding and must keep its drop.
+                        let row = self.program.pool_row(self.program.op(i.a));
+                        let label = seq_pool_label(inout self.ctx.names, row.kind, row.label);
+                        if label == self.ops.seq_try_get || label == self.ops.seq_hoisted_try_get {
+                            marked.push(dest);
+                        }
                     } else if i.op == Op::Bind && word_in(in marked, self.program.op(i.a)) {
                         let mut bound: ChunkSeq[u64] = ChunkSeq::new[u64]();
                         if !self.body_pattern_locals(in h, inc(i.a), 0, inout bound) {
@@ -7369,6 +7428,22 @@ impl Gen {
             }
         }
         false
+    }
+
+    fn body_unique_definition(in self, f: FnRow, value: u64) -> bool {
+        let mut found = false;
+        for bi in f.b0..add(f.b0, f.bc) {
+            let block = self.program.block(bi);
+            for ii in block.i0..add(block.i0, block.ic) {
+                if widen_u64(self.program.inst(ii).dest) == value {
+                    if found {
+                        return false;
+                    }
+                    found = true;
+                }
+            }
+        }
+        found
     }
 
     // The `match` on fused read `v` (`Terminator::Match` with
@@ -7652,16 +7727,21 @@ impl Gen {
                     || self.ctx.names.spells(pool.label, in EXTEND_LOWER_LABEL.as_bytes())
                 {
                     uses = uses | RUNTIME_GROWS;
+                } else if self.ctx.names.spells(pool.label, in FINISH_LABEL.as_bytes()) {
+                    uses = uses | RUNTIME_FREES;
                 } else if pool.label == self.ops.seq_new {
                     uses = uses | RUNTIME_EMPTY_HEADER;
-                } else if self.ctx.names.spells(pool.label, in TRUNCATE_LABEL.as_bytes()) {
+                } else if self.ctx.names.spells(pool.label, in TRUNCATE_LABEL.as_bytes())
+                    || self.ctx.names.spells(pool.label, in CLEAR_LABEL.as_bytes())
+                    || pool.label == self.ops.seq_try_set
+                {
                     let value = self.body_value(in h, self.program.op(inc(add(i.a, CALL_ARGS))));
                     if value != NONE64 {
                         let seq = default_type(inout self.ctx.types, n32(u64_at(in h.vty, value)));
-                        if self.body_seq_type(seq) {
+                        if self.body_seq_type(seq) || self.body_slice_type(seq) {
                             let elem = self.ctx.types.arg(seq, 0);
                             if type_needs_drop(inout self.ctx, elem) {
-                                uses = uses | RUNTIME_FREES;
+                                uses = uses | RUNTIME_DROP_RANGE;
                             }
                         }
                     }
@@ -7674,8 +7754,7 @@ impl Gen {
     // `==` or `!=` of operands of types `t0` and `t1` kept in memory
     // (`ExprKind::Binary` of an aggregate, #3033): each operand copied
     // (`expr` of a name), then `emit_equal_inline` over the type's layout.
-    // False for any other operator, two types, or a layout holding a
-    // field `emit_equal` does not compare as a scalar or by its fields.
+    // Each nested field uses its own comparison (including text by bytes).
     fn body_equal(
         inout self,
         t0: u32,
@@ -7687,10 +7766,7 @@ impl Gen {
         let ops_s = self.ops;
         let d0 = default_type(inout self.ctx.types, t0);
         let d1 = default_type(inout self.ctx.types, t1);
-        // Text compares by its bytes (`str_compare`), not by its words. The
-        // walk copies each text operand into a slot of its own before the
-        // call, which `INST_STR_CMP` does not, so the object differs: text
-        // stays with the walk until the emitter copies as it does.
+        // A top-level text comparison has its own operand copies and plan.
         if self.is_text(d0) || self.is_text(d1) {
             return false;
         }
@@ -8783,6 +8859,8 @@ impl Gen {
         self.fi = fi;
         let f = self.program.function(fi);
         let h = self.body_header(f);
+        self.exit_owner = f.name;
+        self.exit_result = h.result;
         if !h.plain
             || h.captures != 0
             || f.bc == 0

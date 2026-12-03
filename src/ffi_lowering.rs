@@ -2007,13 +2007,14 @@ pub mod plan_probe {
     /// symbol only with the runtime's word signature (an indirect one's first parameter is the pointer's handle),
     /// its parameters are scalars, `bool`s, handles, slices, C strings
     /// (a call taking one is refused, `Err`, when a string holds a NUL
-    /// byte) or pointers to structs already in their C layout
+    /// byte), packed lists of C strings, or pointers to structs already in their C layout
     /// (`identical_struct`, lent in place) or to scalars (lent
     /// through a word of scratch, [`BODY_PARAM_SCALAR_POINTER`]) and its result is `Unit`, a scalar or a nullable handle (an
     /// `Option` of its struct). Its words are the parameter count, then two
     /// words per parameter, its form ([`BODY_PARAM_SCALAR`],
     /// [`BODY_PARAM_BOOL`], [`BODY_PARAM_HANDLE`], [`BODY_PARAM_SLICE`],
-    /// [`BODY_PARAM_CSTR`] or [`BODY_PARAM_POINTER`]) and its word
+    /// [`BODY_PARAM_CSTR`], [`BODY_PARAM_CSTR_LIST`], [`BODY_PARAM_POINTER`]
+    /// or [`BODY_PARAM_SCALAR_POINTER`]) and its word
     /// (`bits | signed << 8` for a scalar, the element's bytes for a
     /// slice, the struct's bytes for a pointer, 0 for the others), then
     /// the result's two: [`BODY_RESULT_UNIT`] and 0,

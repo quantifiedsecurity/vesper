@@ -20,7 +20,7 @@ pub struct RelPtr32 {
 }
 impl RelPtr32 {
     pub fn between(field_offset: usize, target_offset: usize) -> Result<Self> {
-        { Self::rust_between(field_offset, target_offset) }
+        Self::rust_between(field_offset, target_offset)
     }
     fn rust_between(field_offset: usize, target_offset: usize) -> Result<Self> {
         let offset = if target_offset >= field_offset {
@@ -43,7 +43,7 @@ impl RelPtr32 {
         alignment: usize,
         archive_len: usize,
     ) -> Result<Range<usize>> {
-        { self.rust_resolve(field_offset, size, alignment, archive_len) }
+        self.rust_resolve(field_offset, size, alignment, archive_len)
     }
     fn rust_resolve(
         self,
@@ -85,7 +85,7 @@ impl RelSlice32 {
         alignment: usize,
         archive_len: usize,
     ) -> Result<Range<usize>> {
-        { self.rust_resolve(field_offset, item_size, alignment, archive_len) }
+        self.rust_resolve(field_offset, item_size, alignment, archive_len)
     }
     fn rust_resolve(
         self,
@@ -198,7 +198,7 @@ pub struct TreeNode<'a> {
 /// Requested metadata payload for encoding preflight or validation. This does
 /// not include allocator bookkeeping. No memory is allocated by this calculator.
 pub fn validation_bytes(count: usize) -> Result<usize> {
-    { rust_validation_bytes(count) }
+    rust_validation_bytes(count)
 }
 fn rust_validation_bytes(count: usize) -> Result<usize> {
     mul(count, size_of::<Meta>())
@@ -291,7 +291,7 @@ impl Check {
 /// Full preflight, including schema/tree/limits; no caller buffer is modified.
 /// One bounded, fallible temporary metadata allocation is made and then dropped.
 pub fn encoded_size(nodes: &[TreeNode<'_>], limits: Limits) -> Result<usize> {
-    { rust_encoded_size(nodes, limits) }
+    rust_encoded_size(nodes, limits)
 }
 fn rust_encoded_size(nodes: &[TreeNode<'_>], limits: Limits) -> Result<usize> {
     let mut check = Check::new(nodes.len(), limits)?;
@@ -315,7 +315,7 @@ fn rust_encoded_size(nodes: &[TreeNode<'_>], limits: Limits) -> Result<usize> {
 /// Writes the canonical V1/tree archive only after complete preflight and one
 /// output capacity check. All Result failures preserve every output byte.
 pub fn encode_into(nodes: &[TreeNode<'_>], output: &mut [u8], limits: Limits) -> Result<usize> {
-    { rust_encode_into(nodes, output, limits) }
+    rust_encode_into(nodes, output, limits)
 }
 fn rust_encode_into(nodes: &[TreeNode<'_>], output: &mut [u8], limits: Limits) -> Result<usize> {
     let size = encoded_size(nodes, limits)?;
@@ -379,7 +379,7 @@ pub struct Archive<'a> {
 }
 impl<'a> Archive<'a> {
     pub fn validate(bytes: &'a [u8], limits: Limits) -> Result<Self> {
-        { Self::rust_validate(bytes, limits) }
+        Self::rust_validate(bytes, limits)
     }
     fn rust_validate(bytes: &'a [u8], limits: Limits) -> Result<Self> {
         bound(bytes.len(), limits.max_archive_bytes, ErrorKind::ByteLimit)?;

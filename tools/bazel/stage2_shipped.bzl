@@ -14,9 +14,8 @@ does, with no Rust compiler in the loop:
    or the C compiler driver on Unix.
 
 This manual target succeeds only after the native linker produces the CLI.
-The action reports the failed phase or the emitter's first refusal and total
-count. The integration test's MAX_CLI_REFUSED allowance applies only to
-that test.
+The action reports failed phases and refused definitions. The executable
+integration test uses the same shipping driver.
 """
 
 load("//tools/bazel:vesper_port.bzl", "VesperPackageInfo")

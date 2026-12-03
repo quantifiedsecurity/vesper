@@ -325,7 +325,17 @@ pub fn stage2_calls_input_discovered(
     in wrappers: Slice[u8],
     sink discovery: Option[PackageGraph]
 ) -> CallsInput eff [Ffi[StdFs]] {
-    calls_input_of(in root_dir, in os, in roots, optimize, in wrappers, true, false, sink discovery)
+    calls_input_of(
+        in root_dir,
+        in os,
+        in roots,
+        optimize,
+        optimize,
+        in wrappers,
+        true,
+        false,
+        sink discovery
+    )
 }
 
 // The calls input of the package at `root_dir` for native target OS `os`
@@ -340,10 +350,24 @@ pub fn stage2_entry_calls_input(
     optimize: bool,
     profile: bool
 ) -> CallsInput eff [Ffi[StdFs]] {
+    stage2_entry_calls_input_with_optimizers(in root_dir, in os, in entry, false, optimize, profile)
+}
+
+// Executables historically leave the AST as checked. JIT accepts separate
+// AST and IR optimization options, which select independent passes.
+pub fn stage2_entry_calls_input_with_optimizers(
+    in root_dir: Slice[u8],
+    in os: Slice[u8],
+    in entry: Slice[u8],
+    ast_optimize: bool,
+    optimize: bool,
+    profile: bool
+) -> CallsInput eff [Ffi[StdFs]] {
     calls_input_of(
         in root_dir,
         in os,
         in entry,
+        ast_optimize,
         optimize,
         in NO_WRAPPERS.as_bytes(),
         false,
@@ -356,6 +380,7 @@ fn calls_input_of(
     in root_dir: Slice[u8],
     in os: Slice[u8],
     in roots: Slice[u8],
+    ast_optimize: bool,
     optimize: bool,
     in wrappers: Slice[u8],
     library: bool,
@@ -388,7 +413,7 @@ fn calls_input_of(
         in sources,
         in wrappers,
         in graph,
-        library && optimize,
+        ast_optimize,
         profile,
         inout err
     ) {
@@ -465,11 +490,17 @@ pub fn put_calls_wire(inout q: ChunkSeq[u8], in c: CallsInput) {
     let ok_len = q.try_write_u64_le(base, total);
     let first = wrapping_add(base, WORD_BYTES);
     for i in 0..c.head.len() {
-        let ok = q.try_write_u64_le(wrapping_add(first, wrapping_mul(i, WORD_BYTES)), u64_at(in c.head, i));
+        let ok = q.try_write_u64_le(
+            wrapping_add(first, wrapping_mul(i, WORD_BYTES)),
+            u64_at(in c.head, i)
+        );
     }
     let second = wrapping_add(first, wrapping_mul(c.head.len(), WORD_BYTES));
     for i in 0..c.tail.len() {
-        let ok = q.try_write_u64_le(wrapping_add(second, wrapping_mul(i, WORD_BYTES)), u64_at(in c.tail, i));
+        let ok = q.try_write_u64_le(
+            wrapping_add(second, wrapping_mul(i, WORD_BYTES)),
+            u64_at(in c.tail, i)
+        );
     }
 }
 
@@ -483,7 +514,10 @@ pub fn calls_wire_bytes(in c: CallsInput) -> ChunkSeq[u8] {
     }
     let skip = wrapping_mul(c.head.len(), WORD_BYTES);
     for i in 0..c.tail.len() {
-        let ok = wire.try_write_u64_le(wrapping_add(skip, wrapping_mul(i, WORD_BYTES)), u64_at(in c.tail, i));
+        let ok = wire.try_write_u64_le(
+            wrapping_add(skip, wrapping_mul(i, WORD_BYTES)),
+            u64_at(in c.tail, i)
+        );
     }
     wire
 }
@@ -827,6 +861,16 @@ fn element_view_spans(inout lw: Lowered) -> ChunkSeq[u64] {
     let ex_len = lw.low.ast.exs.len();
     for ii in 0..ex_len {
         let e = lw.low.ast.ex(ii);
+        if e.kind == X_FOR && e.b < ex_len {
+            // checked_for_element emits the synthetic try_get at the
+            // start of the sequence place. Its mode is checked below.
+            let iter = lw.low.ast.ex(e.b);
+            if iter.kind == X_NAME || iter.kind == X_FIELD {
+                starts.push(iter.s0);
+                ends.push(iter.s0);
+                muts.push(false);
+            }
+        }
         if e.kind != X_MATCH || e.a >= ex_len {
             continue;
         }

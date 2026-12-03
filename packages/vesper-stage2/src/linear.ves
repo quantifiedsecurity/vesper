@@ -39,6 +39,8 @@ use @vesper/place-ir-lower::lower::{
 };
 use @vesper/check-regions-seqs::regions::{box_label, watermark_label};
 use self::facts::{children};
+use self::handler_facts::{region_block};
+use self::handler_rows::{is_capability_effect};
 use self::region_flow::{builtin_region};
 use self::region_signatures::{has_region};
 use self::traits::{split_last_colon};
@@ -84,10 +86,6 @@ const SET_OPERATION: Str = "set";
 const TRY_SET_OPERATION: Str = "try_set";
 // Capabilities the checker declares itself: rows may name them, but they have
 // no operations to perform.
-const CONST_TIME_CAPABILITY: Str = "ConstTime";
-const REALTIME_CAPABILITY: Str = "Realtime";
-const DET_FLOAT_CAPABILITY: Str = "DetFloat";
-const CONST_DENORM_CAPABILITY: Str = "ConstDenorm";
 const SHORT_AND: Str = "&&";
 const SHORT_OR: Str = "||";
 const SHORT_DEFAULT: Str = "??";
@@ -145,6 +143,7 @@ pub enum LinearCode: _ {
 
 copy struct Lb {
     name: u32,
+    continuation: bool,
     // Owned (`let`, a sink parameter, or a pattern over an owned value)
     // and of a supported non-copy type.
     tracked: bool,
@@ -473,6 +472,7 @@ fn binding(in lc: Lc, i: u64) -> Lb {
         Option::None =>
             Lb {
                 name: 0,
+                continuation: false,
                 tracked: false,
                 stream: false,
                 strict_linear: false,
@@ -573,6 +573,7 @@ fn bind(inout c: Ctx, inout lc: Lc, name: u32, ty: u32, owned: bool, s0: u64, s1
     let stream = owned && has_name(in lc.stream_types, ty);
     lc.env.push(Lb {
         name: name,
+        continuation: false,
         tracked: mode != TyMode::Copy || stream,
         stream,
         strict_linear,
@@ -731,7 +732,7 @@ fn use_name(inout lc: Lc, name: u32, moving: bool, e: Ex) {
         return;
     }
     let mut b = binding(in lc, i);
-    if i == lc.resume {
+    if b.continuation {
         report(inout lc, LinearCode::ResumeEscape, b);
         return;
     }
@@ -770,7 +771,7 @@ fn forget_name(inout lc: Lc, name: u32) {
     let i = find(in lc, name);
     if i != NONE64 {
         let b = binding(in lc, i);
-        if i == lc.resume {
+        if b.continuation {
             report(inout lc, LinearCode::ResumeEscape, b);
         } else if b.strict_linear || (b.owned && has_name(in lc.affine_spills, b.ty)) {
             report(inout lc, LinearCode::UnsafeStreamMove, b);
@@ -1418,20 +1419,16 @@ fn guard_access(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, write: bool) {
     }
 }
 
-// `let j = k;` moves the live continuation `k` into `j`: the binding keeps
-// its place and takes the new name, so a direct call of `j` resumes it.
-fn rename_resume_alias(inout lc: Lc, in a: Ast, pat: u64, value: Ex) -> bool {
-    if lc.resume == NONE64 || value.kind != X_NAME || pat == NONE64 {
-        return false;
+fn live_continuation(in lc: Lc) -> u64 {
+    if lc.resume != NONE64 {
+        for i in lc.resume..lc.env.len() {
+            let b = binding(in lc, i);
+            if b.continuation && b.state == Own::Live {
+                return i;
+            }
+        }
     }
-    let target = a.pt(pat);
-    if target.kind != Pat::Bind || find(in lc, n32(value.a)) != lc.resume {
-        return false;
-    }
-    let mut moved = binding(in lc, lc.resume);
-    moved.name = n32(target.a);
-    let _ = lc.env.try_set(lc.resume, moved);
-    true
+    NONE64
 }
 
 // The operator `e` itself can fail once its operands have run.
@@ -1442,12 +1439,41 @@ fn check_operator_resume_abort(inout c: Ctx, inout lc: Lc, e: Ex) {
 }
 
 fn check_resume_abort(inout lc: Lc, e: Ex) {
-    if lc.resume != NONE64 && binding(in lc, lc.resume).state == Own::Live {
-        let mut resume = binding(in lc, lc.resume);
+    let live = live_continuation(in lc);
+    if live != NONE64 {
+        let mut resume = binding(in lc, live);
         resume.s0 = e.s0;
         resume.s1 = e.s1;
         report(inout lc, LinearCode::ResumeAbort, resume);
     }
+}
+
+// Transfer the obligation between lexical bindings. Branch joins and scope
+// exits then check the state of each binding just like any linear owner.
+fn bind_continuation(inout lc: Lc, in a: Ast, value: Ex, pat: u64) -> bool {
+    if lc.dead || lc.resume == NONE64 || value.kind != X_NAME {
+        return false;
+    }
+    let p = a.pt(pat);
+    if p.kind != Pat::Bind {
+        return false;
+    }
+    let source = find(in lc, n32(value.a));
+    if source == NONE64 || !binding(in lc, source).continuation {
+        return false;
+    }
+    let mut alias = binding(in lc, source);
+    if lc.guard_limit != NONE64 {
+        report(inout lc, LinearCode::GuardAccess, alias);
+    } else if alias.state != Own::Live {
+        report(inout lc, LinearCode::Reused, alias);
+    }
+    set_state(inout lc, source, Own::Moved);
+    alias.name = n32(p.a);
+    alias.s0 = p.s0;
+    alias.s1 = p.s1;
+    lc.env.push(alias);
+    true
 }
 
 // Walks expression `id`; `moving` when its value is consumed.
@@ -1457,6 +1483,15 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
     }
     let e = a.ex(id);
     let k = e.kind;
+    if k == X_HANDLE && live_continuation(in lc) != NONE64 {
+        let handler = a.handler(e.a);
+        if transparent_resumption_handler(inout c, inout lc, in a, id, handler) {
+            // Its return clause forwards the body's value. Walk the body
+            // in the outer ownership context, including its early exits.
+            walk(inout c, inout lc, in a, handler.body, moving);
+            return;
+        }
+    }
     // An operator fails after its operands run, so a continuation they
     // resume is no longer live when it does; those are checked afterwards.
     let operator = k == X_BINARY || k == X_UNARY;
@@ -1567,7 +1602,7 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         if target.kind == X_NAME {
             // An assignment gives the binding a new value.
             let i = find(in lc, n32(target.a));
-            if i != NONE64 && i == lc.resume {
+            if i != NONE64 && binding(in lc, i).continuation {
                 report(inout lc, LinearCode::ResumeEscape, binding(in lc, i));
             }
             if i != NONE64 && binding(in lc, i).state != Own::Unknown {
@@ -1595,7 +1630,7 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
             if is_let {
                 let pat = a.x(inc(at));
                 let value_expr = a.ex(value);
-                if rename_resume_alias(inout lc, in a, pat, value_expr) {
+                if bind_continuation(inout lc, in a, value_expr, pat) {
                     continue;
                 }
                 let ty = c.world.expr_type(value_expr.s0, value_expr.s1);
@@ -1841,6 +1876,14 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
     } else if k != X_LITERAL {
         forget(inout c, inout lc, in a, id);
     }
+    // A checked operation can abort after its operands have been evaluated.
+    // An operand may have already resumed the continuation.
+    if !lc.dead
+        && lc.resume != NONE64
+        && (c.world.is_partial(e.s0, e.s1) || c.world.may_overflow(e.s0, e.s1))
+    {
+        check_resume_abort(inout lc, e);
+    }
 }
 
 fn handled_expression(in a: Ast, body: u64) -> Ex {
@@ -2028,6 +2071,37 @@ fn tail_resuming_handler(inout c: Ctx, in a: Ast, handler: Hd) -> bool {
             }
         }
         if !found {
+            return false;
+        }
+    }
+    true
+}
+
+// A stateless handler with an effect-free body cannot run its operation
+// clauses. Check that it forwards normal completion and that no clause
+// captures an enclosing continuation. Free names honor clause patterns,
+// so an inner `return k => k` can shadow the outer continuation `k`.
+fn transparent_resumption_handler(
+    inout c: Ctx,
+    inout lc: Lc,
+    in a: Ast,
+    id: u64,
+    handler: Hd
+) -> bool {
+    if handler.has_state || !tail_resuming_handler(inout c, in a, handler) {
+        return false;
+    }
+    let mut checked = ChunkSeq::new[u32]();
+    if !resumptive_expression(inout c, in a, handler.body, inout checked, 0, NONE32, NONE32) {
+        return false;
+    }
+    let (captures, known) = expression_free_names(in a, in c.names, inout lc.free_names, id);
+    if !known {
+        return false;
+    }
+    for i in 0..captures.len() {
+        let index = find(in lc, u32_at(in captures, i));
+        if index != NONE64 && binding(in lc, index).continuation {
             return false;
         }
     }
@@ -2374,9 +2448,12 @@ fn inherent_function_name(in c: Ctx, in a: Ast, callee: Ex) -> u32 {
 
 fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_call: bool) {
     let callee = a.ex(e.a);
-    if lc.resume != NONE64 && callee.kind == X_NAME && find(in lc, n32(callee.a)) == lc.resume {
-        walk_resume(inout c, inout lc, in a, e);
-        return;
+    if lc.resume != NONE64 && callee.kind == X_NAME {
+        let i = find(in lc, n32(callee.a));
+        if i != NONE64 && binding(in lc, i).continuation {
+            walk_resume(inout c, inout lc, in a, e, i);
+            return;
+        }
     }
     if region_call(inout c, inout lc, in a, e, callee) {
         check_resume_abort(inout lc, e);
@@ -2480,8 +2557,7 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_cal
             }
         }
     }
-    if lc.resume != NONE64
-        && binding(in lc, lc.resume).state == Own::Live
+    if live_continuation(in lc) != NONE64
         && !resumptive_call(inout c, in a, e, callee, name, value_type, constructs)
     {
         check_resume_abort(inout lc, e);
@@ -2534,7 +2610,7 @@ fn generator_body_resumption(inout c: Ctx, in a: Ast, function: u32, operation: 
     false
 }
 
-fn walk_resume(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex) {
+fn walk_resume(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, owner: u64) {
     // Argument evaluation still owns the continuation and can itself abort.
     for i in 0..e.n {
         walk(inout c, inout lc, in a, a.x(inc(add(e.b, wrapping_mul(i, PAIR_WORDS)))), true);
@@ -2542,13 +2618,13 @@ fn walk_resume(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex) {
     if lc.dead {
         return;
     }
-    let resume = binding(in lc, lc.resume);
+    let resume = binding(in lc, owner);
     if lc.guard_limit != NONE64 {
         report(inout lc, LinearCode::GuardAccess, resume);
     } else if resume.state != Own::Live {
         report(inout lc, LinearCode::Reused, resume);
     } else {
-        set_state(inout lc, lc.resume, Own::Moved);
+        set_state(inout lc, owner, Own::Moved);
     }
 }
 
@@ -2565,40 +2641,6 @@ fn verified_generator_step(inout c: Ctx, in a: Ast, decl: FnR, failure: u32, row
     decl.has_body && resumptive_expression(inout c, in a, decl.body, inout checked, 0, failure, row)
 }
 
-fn is_marker_capability(in names: Names, name: u32) -> bool {
-    names.spells(name, in CONST_TIME_CAPABILITY.as_bytes())
-        || names.spells(name, in REALTIME_CAPABILITY.as_bytes())
-        || names.spells(name, in DET_FLOAT_CAPABILITY.as_bytes())
-        || names.spells(name, in CONST_DENORM_CAPABILITY.as_bytes())
-}
-
-// Whether `row` is empty or names only effects with no operations (marker
-// capabilities such as `Realtime`): a call under it performs no operation,
-// so it cannot reach a handler and abandon the continuation.
-fn inert_effect_row(inout c: Ctx, in a: Ast, row: u32) -> bool {
-    if row == c.types.empty_row {
-        return true;
-    }
-    let effects = c.types.row(row);
-    if effects.tail != 0 {
-        return false;
-    }
-    for i in 0..w(effects.n) {
-        let required = c.types.effect_at(add(w(effects.a), i));
-        let index = a.effect_index(required.name);
-        if index == NONE64 {
-            // A capability marker the checker declares itself, so no AST
-            // declaration names it.
-            if !is_marker_capability(in c.names, required.name) {
-                return false;
-            }
-        } else if a.effect_decl(index).op_count != 0 {
-            return false;
-        }
-    }
-    true
-}
-
 fn resumptive_function(
     inout c: Ctx,
     in a: Ast,
@@ -2607,7 +2649,7 @@ fn resumptive_function(
     depth: u64
 ) -> bool {
     if !decl.has_body
-        || !inert_effect_row(inout c, in a, decl.effects)
+        || !capability_only_signature(in c, in a, decl.effects)
         || depth >= RESUMPTIVE_CALL_DEPTH_BUDGET
     {
         return false;
@@ -2619,6 +2661,33 @@ fn resumptive_function(
     // outgoing calls. The scan stops as soon as any of those paths is unsafe.
     checked.push(decl.name);
     resumptive_expression(inout c, in a, decl.body, inout checked, inc(depth), NONE32, NONE32)
+}
+
+// Marker capabilities constrain code generation and have no operations
+// to perform. The body and every named callee still need verification.
+fn capability_only_signature(in c: Ctx, in a: Ast, row: u32) -> bool {
+    if row == c.types.empty_row {
+        return true;
+    }
+    if row == NONE32 {
+        return false;
+    }
+    let effects = c.types.row(row);
+    if effects.tail != 0 {
+        return false;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    for i in 0..w(effects.n) {
+        let effect = c.types.effect_at(add(w(effects.a), i));
+        let decl = a.effect_index(effect.name);
+        if effect.label != 0
+            || (decl != NONE64 && a.effect_decl(decl).op_count != 0)
+            || !is_capability_effect(in c.names, effect.name, inout text)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn names_local_value(in a: Ast, symbol: u32) -> bool {
@@ -3215,11 +3284,11 @@ fn check_linear_handler(
     if !effect.linear {
         return no_fault();
     }
-    // A `region` block is a labelled handler of the builtin Region effect.
-    // Its operations are implemented by the compiler, not by clauses.
+    // Region block syntax installs the built-in handlers for its operations.
+    // Only source-written handler clauses bind resumptions here.
     if handler.eff_name == c.world.k.region
-        && handler.label != 0
         && builtin_region(in a, in c.names, c.world.k.region)
+        && region_block(in c.names, in a, handler, a.clause(handler.return_clause))
     {
         return no_fault();
     }
@@ -3265,6 +3334,7 @@ fn check_linear_handler(
         lc.resume = lc.env.len();
         lc.env.push(Lb {
             name: n32(param.a),
+            continuation: true,
             tracked: true,
             stream: false,
             strict_linear: false,

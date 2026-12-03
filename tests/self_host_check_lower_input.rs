@@ -341,7 +341,7 @@ fn ir_check_from_source_of_a_clean_source() {
 /// (`program_encodable`): `ir_check_from_source` declines any program with
 /// one, over linear and over copy elements alike.
 #[test]
-fn element_view_programs_are_declined() {
+fn element_views_decline_and_shared_scalar_reads_pass() {
     let check = input_package().entry("ir_check_from_source", true);
     let linear = "linear struct Ticket { id: u64 }
 fn id(in t: Ticket) -> u64 { t.id }
@@ -371,4 +371,11 @@ fn main() -> u64 {
         let answer = check.words(source.as_bytes());
         assert_eq!(answer.first(), Some(&DECLINED_ELEMENT_VIEW), "{source}");
     }
+    let shared = "fn head(in s: Slice[u8]) -> u8 {\n\
+                  match s.try_get(0) { Some(x) => x, None => 0 }\n}\n";
+    let parsed = vesper::parser::parse(shared);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    assert!(checked.world.element_views.is_empty());
+    assert_eq!(check.words(shared.as_bytes()), vec![PRODUCED, 0]);
 }

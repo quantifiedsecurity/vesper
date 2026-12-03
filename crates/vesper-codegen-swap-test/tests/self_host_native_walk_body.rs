@@ -146,9 +146,7 @@ fn plan_of(world: &vesper::check::World, program: &Program, optimize: bool) -> P
         // the compile installed.
         let foreign_target = body_target();
         input.extend(foreign_facts::facts(world, program, foreign_target));
-        if optimize {
-            input.extend(aggregate_facts::facts(world, program));
-        }
+        input.extend(aggregate_facts::body_facts(world, program, optimize));
         let names: Vec<&String> = program.functions.keys().collect();
         let words = vesper().plan.words(&input);
         let mut rest = &words[..];
@@ -639,13 +637,17 @@ fn wide_bits_and_match(x: u128, y: u128) -> u64 {
     };
     wrapping_u64(z) ^ widen_u64(c) ^ tag
 }
+fn wide_saturation(a: i128, b: i128, u: u128, v: u128) -> u64 {
+    wrapping_u64((a +| b) -| b) ^ wrapping_u64((u +| v) -| v)
+}
 fn main() -> i64 {
     let a: i128 = widen_i128(rt_step(19));
     let b: i128 = widen_i128(wrapping_i64(ct_mix(13, 29)));
     let w: i128 = wide_arith(a, b);
     let u: u64 = wide_bits_and_match(widen_u128(100), widen_u128(200));
     let f: i64 = saturating_i64(df_add(1.5, 2.5));
-    wrapping_i64(w) ^ wrapping_i64(u) ^ f
+    let sat = wide_saturation(a, b, widen_u128(100), widen_u128(200));
+    wrapping_i64(w) ^ wrapping_i64(u) ^ f ^ wrapping_i64(sat)
 }
 ";
 
@@ -660,7 +662,18 @@ fn vesper_scalar_bodies_part_6d() {
             panic!("the part 6d scalar program does not build: {e}");
         }
         let before = EMITTED.load(Ordering::Relaxed);
+        EMITTED_NAMES.with(|names| names.borrow_mut().clear());
+        EMITTED_OPTIMIZED.with(|names| names.borrow_mut().clear());
         let total = both("scalars_6d", &checked.world, true);
+        let saturation_count = |names: Vec<String>| {
+            names
+                .iter()
+                .filter(|name| *name == "wide_saturation")
+                .count()
+        };
+        let all_saturation = saturation_count(EMITTED_NAMES.with(|names| names.take()));
+        let optimized_saturation = saturation_count(EMITTED_OPTIMIZED.with(|names| names.take()));
+        assert!(optimized_saturation > 0 && all_saturation > optimized_saturation);
         let emitted = EMITTED.load(Ordering::Relaxed) - before;
         eprintln!(
             "scalars_6d: {}; {emitted} functions emitted from Vesper",
@@ -4649,6 +4662,10 @@ fn stage2_shipping_fixture_bodies_match_rust() {
             ("nested_sequence_handles", &["element", "total"][..]),
             ("sequence_last", &["scalar", "chunk_pair", "slice_pair"][..]),
             ("sequence_truncate_drop", &["trim", "trim_rows"][..]),
+            (
+                "sequence_try_set_drop",
+                &["set_number", "set_row", "set_text", "set_view"][..],
+            ),
             ("aggregate_text_equality", &["same", "different"][..]),
         ] {
             let source =
@@ -4663,10 +4680,6 @@ fn stage2_shipping_fixture_bodies_match_rust() {
                 let diff = compare(fixture, &checked.world, "main", hooks(), optimize, false);
                 let names = EMITTED_NAMES.with(|names| names.take());
                 for function in functions {
-                    // The unoptimized nested-handle body still uses the Rust fallback.
-                    if fixture == "nested_sequence_handles" && !optimize {
-                        continue;
-                    }
                     assert!(
                         names.iter().any(|name| name == function),
                         "{function} declined with optimize={optimize}; emitted {names:?}"
@@ -4675,6 +4688,25 @@ fn stage2_shipping_fixture_bodies_match_rust() {
                 assert!(diff.is_clean(), "optimize={optimize}: {}", diff.summary());
             }
         }
+    });
+}
+
+#[test]
+fn c_string_list_body_matches_rust() {
+    big_stack(|| {
+        let fixture = check_harness::repo()
+            .join("crates/vesper-port-harness/tests/stage2_executable/vsys_cstr_list");
+        let vsys = std::fs::read_to_string(fixture.join("lists.vsys")).unwrap();
+        let source = std::fs::read_to_string(fixture.join("src/main.ves")).unwrap();
+        EMITTED_NAMES.with(|names| names.borrow_mut().clear());
+        let (diff, _) = foreign_bodies(&vsys, &source, "C string lists");
+        let names = EMITTED_NAMES.with(|names| names.take());
+        assert_eq!(
+            names.iter().filter(|name| *name == "main").count(),
+            diff.worlds,
+            "emitted {names:?}"
+        );
+        assert!(diff.is_clean(), "{}", diff.summary());
     });
 }
 
@@ -12523,8 +12555,8 @@ fn vesper_inout_enum_words_match() {
 }
 
 /// A `Never` value returned from the tail of an endless `loop` (ignis
-/// `topological_order`): a one-word enum result, a struct result through
-/// the result pointer and a scalar.
+/// `topological_order` and the verifier's `condition`): an enum result
+/// with and without a payload, a struct through the result pointer and a scalar.
 const DEAD_TAILS: &str = "
 copy enum Outcome {
     Ordered,
@@ -12545,6 +12577,26 @@ fn tail(n: u64) -> Outcome {
         k = wrapping_add(k, 1);
     }
     Outcome::Cyclic
+}
+
+fn tail_option(n: u64, limit: u64) -> Option[u64] {
+    if n > 100 {
+        return None;
+    }
+    let mut left = if n < limit {
+        match tail_option(wrapping_add(n, 1), limit) {
+            Some(v) => v,
+            None => return None,
+        }
+    } else {
+        n
+    };
+    loop {
+        if left == 42 { return Some(left); }
+        if left > 43 { return None; }
+        left = wrapping_add(left, 1);
+    }
+    Some(left)
 }
 
 fn tail_pair(n: u64) -> Pair {
@@ -12572,7 +12624,8 @@ fn tail_num(n: u64) -> u64 {
 fn main() -> i64 {
     let c = match tail(3) { Outcome::Ordered => 1, Outcome::Cyclic => 2 };
     let p = tail_pair(2);
-    wrapping_i64(wrapping_add(c, wrapping_add(tail_num(2), wrapping_add(p.a, p.b))))
+    let payload = tail_option(3, 11).unwrap_or(0);
+    wrapping_i64(wrapping_add(payload, wrapping_add(c, wrapping_add(tail_num(2), wrapping_add(p.a, p.b)))))
 }
 ";
 
@@ -12584,7 +12637,13 @@ fn vesper_dead_tail_returns_match() {
         let checked = vesper::check::check(&parsed.module);
         assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
         let before = EMITTED_HERE.with(std::cell::Cell::get);
+        EMITTED_OPTIMIZED.with(|names| names.borrow_mut().clear());
         let total = both("dead_tails", &checked.world, true);
+        let optimized = EMITTED_OPTIMIZED.with(|names| names.take());
+        assert!(
+            optimized.iter().any(|name| name == "tail_option"),
+            "{optimized:?}"
+        );
         let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
         eprintln!(
             "dead_tails: {}; {emitted} functions emitted from Vesper",

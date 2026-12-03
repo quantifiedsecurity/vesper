@@ -262,6 +262,33 @@ impl Tally {
 }
 
 #[test]
+fn static_string_results_reach_post_checks() {
+    let source = r#"
+        fn literal() -> Str { "static" }
+        fn select(x: u64) -> Str {
+            if x == 0 { return literal(); }
+            match x { 1 => { "one" }, _ => if x == 2 { "two" } else { literal() } }
+        }
+    "#;
+    let diagnostics = rust(source).unwrap();
+    assert!(diagnostics.is_empty());
+    assert_eq!(post(source), Ok(hybrid_fields(&diagnostics)));
+    for source in [
+        "fn bad(in s: Str) -> Str { s }",
+        r#"fn bad(in s: Str, choose: bool) -> Str { if choose { return s; } "static" }"#,
+        r#"fn bad(in s: Str, index: u64) -> Str { match index { 0 => "zero", _ => s } }"#,
+    ] {
+        let diagnostics = rust(source).unwrap();
+        assert!(diagnostics.iter().any(|d| d.code == "E1530"), "{source}");
+        assert_eq!(
+            post(source),
+            Err("post-checks Str result".into()),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn small_sources_match_rust() {
     let sources = [
         "fn f(x: u64) -> u64 { x }",

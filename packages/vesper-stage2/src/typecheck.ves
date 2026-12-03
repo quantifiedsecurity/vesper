@@ -3302,6 +3302,23 @@ fn lookup_ctor_callee(in tc: Tc, in a: Ast, e: Ex) -> u32 {
     }
 }
 
+// Combine complementary generic arguments, such as Option[Infer] and
+// Option[Pair], without changing the treatment of incompatible arms.
+fn join_named_arms(inout tc: Tc, left: u32, right: u32) -> u32 {
+    if left != right
+        && tc.types.kind(left) == TyKind::Named
+        && tc.types.kind(right) == TyKind::Named
+        && tc.types.name(left) == tc.types.name(right)
+        && (unresolved(in tc.types, left) || unresolved(in tc.types, right))
+        && compatible(in tc.types, tc.world.k, left, right)
+    {
+        let mut errors: u64 = 0;
+        join_types(inout tc.types, tc.world.k, left, right, inout errors)
+    } else {
+        left
+    }
+}
+
 // Rust's `constrain_literals`: the integer literals of `eid` (through
 // tuples) take their kinds from `target`, the type their context settled.
 pub fn constrain_literals(inout tc: Tc, in a: Ast, eid: u64, target: u32) {
@@ -3309,6 +3326,21 @@ pub fn constrain_literals(inout tc: Tc, in a: Ast, eid: u64, target: u32) {
         Option::Some(v) => v,
         Option::None => return,
     };
+    if !tc.lit_probe
+        && tc.types.kind(target) == TyKind::Named
+        && tc.types.arity(target) != 0
+        && (e.kind == X_NAME || e.kind == X_BLOCK || e.kind == X_IF || e.kind == X_MATCH)
+    {
+        // Record the joined generics on the value and its enclosing
+        // branches as well as on the binding that will hold it.
+        let actual = span_ty(in tc, e.s0, e.s1);
+        if actual != NONE32 && actual != target && unresolved(in tc.types, actual) {
+            let joined = join_named_arms(inout tc, actual, target);
+            if joined != actual {
+                retype_span(inout tc, e.s0, e.s1, joined);
+            }
+        }
+    }
     if e.kind == X_TUPLE && e.n == 0 {
         // `()` against a written `Unit` takes it (`refine_annotation` of
         // the compatible empty tuple).
@@ -4421,9 +4453,14 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             let dt = default_type(inout tc.types, expected);
             let (adt, _vi, _vars) = ctor_info(inout tc, nm, dt);
             if adt != NONE32 {
-                let owner = tc.world.adt(adt).name;
+                let record = tc.world.adt(adt);
+                let owner = record.name;
                 if tc.types.kind(dt) == TyKind::Named && tc.types.name(dt) == owner {
                     dt
+                } else if record.gn != 0 {
+                    tc.scratch1.clear();
+                    tc.scratch1.resize(w(record.gn), tc.infer_ty);
+                    tc.types.named(owner, in tc.scratch1)
                 } else {
                     tc.types.named0(owner)
                 }
@@ -4864,7 +4901,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 let other = if et == tc.never_ty { expected } else { et };
                 lit_join(inout tc, in a, e.b, tt, other)
             } else {
-                tt
+                join_named_arms(inout tc, tt, et)
             };
             constrain_literals(inout tc, in a, e.b, result);
             constrain_literals(inout tc, in a, e.c, result);
@@ -4958,15 +4995,8 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 res = bt;
                 res_lit = false;
                 res_arm = wrapping_sub(bodies.len(), 1);
-            } else if tc.types.kind(res) == TyKind::Named
-                && tc.types.kind(bt) == TyKind::Named
-                && res != bt
-                && tc.types.name(res) == tc.types.name(bt)
-                && (unresolved(in tc.types, res) || unresolved(in tc.types, bt))
-                && compatible(in tc.types, tc.world.k, res, bt)
-            {
-                let mut errors: u64 = 0;
-                res = join_types(inout tc.types, tc.world.k, res, bt, inout errors);
+            } else {
+                res = join_named_arms(inout tc, res, bt);
             }
             pop_scope(inout tc);
         }
@@ -5568,8 +5598,10 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 && e.m == 1
                             {
                                 named1(inout tc, tc.world.k.tiled_seq, n32(u64_at(in a.xs, e.c)))
-                            } else if is_op(in tc, cname, in SWAP_OPERATION) {
-                                // The place primitives (`SeqOp::Swap`, `SeqOp::Replace`).
+                            } else if is_op(in tc, cname, in SWAP_OPERATION)
+                                || is_op(in tc, cname, in CHUNK_SEQ_FINISH_OPERATION)
+                            {
+                                // Both primitives return Unit without an expected type.
                                 tc.unit_ty
                             } else if is_op(in tc, cname, in REPLACE_OPERATION) {
                                 arg0_ty

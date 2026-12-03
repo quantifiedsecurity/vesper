@@ -36,6 +36,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 pub mod codes;
+pub mod value_facts;
 pub mod windows_unwind;
 
 /// The Cranelift crates the shim wraps, for Rust hosts that build the same
@@ -730,6 +731,15 @@ fn ty(code: u32) -> Result<ir::Type, String> {
 fn value(v: u32) -> ir::Value {
     ir::Value::from_u32(v)
 }
+fn builder_value(b: &mut Builder, id: u32) -> Result<ir::Value, String> {
+    if id != INVALID {
+        let val = value(id);
+        if b.fb().func.dfg.value_is_valid(val) {
+            return Ok(val);
+        }
+    }
+    Err(format!("invalid builder value {id}"))
+}
 fn block(v: u32) -> ir::Block {
     ir::Block::from_u32(v)
 }
@@ -839,7 +849,10 @@ const FLAG_SEPARATORS: [char; 2] = [';', '\n'];
 const DEFAULT_MODULE_NAME: &str = "vesper";
 
 /// The ISA for `triple` (empty: the host) with Cranelift `flags`.
-fn isa_for(triple: &str, flags: &str) -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
+fn isa_for<'a>(
+    triple: &str,
+    flags: impl Iterator<Item = &'a str>,
+) -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
     let mut fb = settings::builder();
     let mut isa_builder = if triple.is_empty() {
         host_isa_builder()?
@@ -847,7 +860,7 @@ fn isa_for(triple: &str, flags: &str) -> Result<cranelift_codegen::isa::OwnedTar
         let t: target_lexicon::Triple = triple.parse().map_err(|e| format!("triple: {e}"))?;
         cranelift_codegen::isa::lookup(t).map_err(|e| e.to_string())?
     };
-    for line in flags.split(FLAG_SEPARATORS).map(str::trim).filter(|l| {
+    for line in flags.map(str::trim).filter(|l| {
         !l.is_empty()
             && ![
                 SKIP_DEFINITION_READBACK,
@@ -888,7 +901,7 @@ fn host_isa_builder() -> Result<cranelift_codegen::isa::Builder, String> {
 }
 
 fn new_module(triple: &str, flags: &str, name: &str) -> Result<Module, String> {
-    let isa = isa_for(triple, flags)?;
+    let isa = isa_for(triple, flags.split(FLAG_SEPARATORS))?;
     let name = if name.is_empty() {
         DEFAULT_MODULE_NAME
     } else {
@@ -922,7 +935,10 @@ fn new_module(triple: &str, flags: &str, name: &str) -> Result<Module, String> {
 
 #[cfg(not(target_family = "wasm"))]
 fn new_jit_module(flags: &str, symbols: &str, addrs: &[u64]) -> Result<Module, String> {
-    let isa = isa_for("", flags)?;
+    const EXPLICIT_IMPORTS: &str = "vesper_explicit_jit_imports=true";
+    let parts = flags.split(FLAG_SEPARATORS).map(str::trim);
+    let explicit = parts.clone().any(|part| part == EXPLICIT_IMPORTS);
+    let isa = isa_for("", parts.filter(|part| *part != EXPLICIT_IMPORTS))?;
     let names: Vec<&str> = symbols
         .split('\n')
         .map(str::trim)
@@ -941,9 +957,11 @@ fn new_jit_module(flags: &str, symbols: &str, addrs: &[u64]) -> Result<Module, S
         .map(|(name, &addr)| (name.to_owned(), addr as usize as *const u8))
         .collect();
     born(MODULE);
-    Ok(Module::empty(Backend::Jit(Box::new(Jit::new(
-        isa, imports,
-    )))))
+    let mut jit = Jit::new(isa, imports);
+    if explicit {
+        jit.require_explicit_imports();
+    }
+    Ok(Module::empty(Backend::Jit(Box::new(jit))))
 }
 
 /// The error of the last module constructor that returned null.
@@ -1838,8 +1856,13 @@ pub unsafe extern "C" fn vcl_declare_var(b: *mut Builder, ty_code: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_def_var(b: *mut Builder, var: u32, v: u32) {
     with_builder(b, (), |b| {
-        b.fb().def_var(Variable::from_u32(var), value(v));
-        Ok(())
+        if var == INVALID {
+            return Err("invalid variable number".to_owned());
+        }
+        let val = builder_value(b, v)?;
+        b.fb()
+            .try_def_var(Variable::from_u32(var), val)
+            .map_err(|error| format!("defining variable {var}: {error:?}"))
     });
     crate::note(
         b,
@@ -2412,7 +2435,9 @@ pub unsafe extern "C" fn vcl_store(
     offset: i32,
 ) {
     with_builder(b, (), |b| {
-        let i = store(b.fb(), op, fl, value(x), value(addr), offset)?;
+        let x = builder_value(b, x)?;
+        let addr = builder_value(b, addr)?;
+        let i = store(b.fb(), op, fl, x, addr, offset)?;
         placed(b, i);
         Ok(())
     });
@@ -3112,6 +3137,66 @@ pub unsafe extern "C" fn vcl_function_address(m: *mut Module, func: u32) -> u64 
     })
 }
 
+/// Call a defined, published, nullary scalar entry in the host process. The
+/// expected type must match the declaration. Floating results are returned
+/// as their unmodified bit patterns. On failure the output stays unchanged.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vcl_jit_invoke_scalar(
+    m: *mut Module,
+    func: u32,
+    ty: u32,
+    out: *mut u64,
+    out_len: usize,
+) -> u32 {
+    with_module(m, STATUS_FAILED, |m| {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if out.is_null() || out_len == 0 {
+                return Err("missing JIT result buffer".into());
+            }
+            let id = func_id(m, func)?;
+            let Backend::Jit(jit) = &m.m else {
+                return Err("only a JIT module can invoke an entry".into());
+            };
+            let ty = codes::ty(ty).ok_or("unknown JIT entry result type")?;
+            let signature = &jit.declarations().get_function_decl(id).signature;
+            if signature.call_conv != jit.isa().default_call_conv()
+                || !signature.params.is_empty()
+                || signature.returns.as_slice() != [AbiParam::new(ty)]
+            {
+                return Err("JIT entry signature differs from the requested host ABI".into());
+            }
+            let code = jit.function(id)?;
+            // SAFETY: publication supplies the entry address and keeps the code
+            // alive. We verified its exact signature and host calling convention.
+            let bits = unsafe {
+                match ty {
+                    ir::types::I64 => {
+                        std::mem::transmute::<*const u8, unsafe extern "C" fn() -> u64>(code)()
+                    }
+                    ir::types::F32 => u64::from(
+                        std::mem::transmute::<*const u8, unsafe extern "C" fn() -> f32>(code)()
+                            .to_bits(),
+                    ),
+                    ir::types::F64 => {
+                        std::mem::transmute::<*const u8, unsafe extern "C" fn() -> f64>(code)()
+                            .to_bits()
+                    }
+                    _ => return Err("unsupported scalar JIT result type".into()),
+                }
+            };
+            // SAFETY: the caller supplied a writable nonempty u64 CSlice.
+            unsafe { out.write(bits) };
+            Ok(STATUS_OK)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (m, func, ty, out, out_len);
+            Err("no JIT under Wasm".into())
+        }
+    })
+}
+
 /// How many functions the module has declared (its `declarations()`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_module_function_count(m: *const Module) -> u32 {
@@ -3470,6 +3555,9 @@ pub mod batch {
     pub const TERNARY: u64 = 8; // [head, x, y, z]
     pub const LOAD: u64 = 9; // [head, flags, addr, offset]
     pub const STORE: u64 = 10; // [head, flags, x, addr, offset] (no result)
+    /// Query the original word of a zero-extended I128, or INVALID. This
+    /// record emits no instruction and leaves the last instruction alone.
+    pub const UNSIGNED_LOW_WORD: u64 = 11; // [head, x]
 
     /// The words of each kind's instruction, its head included.
     pub const ICONST_WORDS: usize = 2;
@@ -3482,6 +3570,7 @@ pub mod batch {
     pub const TERNARY_WORDS: usize = 4;
     pub const LOAD_WORDS: usize = 4;
     pub const STORE_WORDS: usize = 5;
+    pub const UNSIGNED_LOW_WORD_WORDS: usize = 2;
 
     /// The kind's bits of an instruction's first word.
     pub const KIND_MASK: u64 = 0xff;
@@ -3498,10 +3587,9 @@ pub mod batch {
     }
 }
 
-/// Emit a batch of word-encoded instructions (see [`batch`]); writes one
-/// entry of `out` per instruction (the result value, or `INVALID` for a
-/// store) and returns how many instructions it emitted, or `INVALID` on
-/// error (the builder's error says which).
+/// Process a batch of word-encoded operations (see [`batch`]); writes one
+/// entry of `out` per record. Stores and unanswered low-word queries write
+/// `INVALID`. Returns the number processed, or `INVALID` on error.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_emit(
     b: *mut Builder,
@@ -3546,19 +3634,28 @@ fn emit(b: &mut Builder, code: &[u64], out: &mut [u32]) -> Result<u32, String> {
             (head >> batch::TYPE_SHIFT) as u32,
         );
         let arg = |k: usize| code.get(pc + k).copied().ok_or_else(short);
-        let val = |k: usize, out: &[u32]| -> Result<ir::Value, String> {
+        let operand = |k: usize, out: &[u32]| -> Result<u32, String> {
             let w = arg(k)?;
             if w & BATCH_RESULT != 0 {
                 let i = (w & BATCH_RESULT_INDEX_MASK) as usize;
                 out.get(..n)
                     .and_then(|done| done.get(i))
-                    .map(|&v| value(v))
+                    .copied()
                     .ok_or_else(|| format!("batch result {i} is not defined yet"))
             } else {
-                Ok(value(w as u32))
+                Ok(w as u32)
             }
         };
+        if kind == batch::UNSIGNED_LOW_WORD {
+            let v = builder_value(b, operand(1, out)?)?;
+            out[n] = value_facts::unsigned_low_word(&b.fb().func.dfg, v)
+                .map_or(INVALID, |word| word.as_u32());
+            n += 1;
+            pc += batch::UNSIGNED_LOW_WORD_WORDS;
+            continue;
+        }
         let fb = b.fb();
+        let val = |k, out: &[u32]| operand(k, out).map(value);
         let (v, width) = match kind {
             batch::ICONST => (Some(iconst(fb, t, arg(1)? as i64)?), batch::ICONST_WORDS),
             batch::BINARY => (
@@ -3716,6 +3813,7 @@ pub fn symbols() -> Vec<(&'static str, *const u8)> {
         vcl_jit_module_new,
         vcl_module_finalize,
         vcl_function_address,
+        vcl_jit_invoke_scalar,
         vcl_module_function_count,
         vcl_module_function_name,
         vcl_module_get_function,

@@ -1,0 +1,116 @@
+// Native, in-process compilation of an entry whose body plans and result
+// ABI are supported. The module owns its executable pages through the call.
+use @vesper/cranelift::{
+    Module, jit_invoke_scalar, jit_module_new, module_error_text, module_finalize, module_free,
+    module_get_function, new_error_text, ty_i64
+};
+use @vesper/check-data::util::{push_decimal, push_signed};
+use @vesper/library-ir::{Status as IrStatus, Walk, library_walk_selected};
+use super::declare::{JitValue, declare_jit, declared_new, exports_new};
+use super::{Reader, define_into, walk_error};
+
+const HOST_FLAGS: Str = "enable_llvm_abi_extensions=true;use_colocated_libcalls=false;is_pic=false;vesper_explicit_jit_imports=true";
+const OPTIMIZED: Str = ";opt_level=speed";
+const SOURCE_LOCATIONS: u64 = 1;
+const HOST_ENTRY: Str = "__vesper_jit_entry";
+
+fn message(in text: Str) -> (bool, ChunkSeq[u8]) {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in text.as_bytes());
+    (false, bytes)
+}
+
+pub fn execute(
+    in calls: Slice[u8],
+    in triple: Slice[u8],
+    in entry: Slice[u8],
+    optimize: bool
+) -> (bool, ChunkSeq[u8]) eff [Ffi[Cranelift]] {
+    let mut flags = ChunkSeq::new[u8]();
+    flags.extend(in HOST_FLAGS.as_bytes());
+    if optimize {
+        flags.extend(in OPTIMIZED.as_bytes());
+    }
+    let no_imports = ChunkSeq::new[u64]();
+    let mut m = match jit_module_new(
+        in flags.as_slice(),
+        in "".as_bytes(),
+        in no_imports.as_slice()
+    ) {
+        Some(m) => m,
+        None => return (false, new_error_text()),
+    };
+    let result = define_and_run(inout m, in calls, in triple, in entry);
+    module_free(sink m);
+    result
+}
+
+fn define_and_run(
+    inout m: Module,
+    in calls: Slice[u8],
+    in triple: Slice[u8],
+    in entry: Slice[u8]
+) -> (bool, ChunkSeq[u8]) eff [Ffi[Cranelift]] {
+    let mut exports = exports_new();
+    exports.push(in entry, in HOST_ENTRY.as_bytes());
+    let mut d = declared_new();
+    d.select_entry = true;
+    let mut result = JitValue::Requested;
+    let error = declare_jit(inout m, in calls, in exports, inout d, inout result);
+    if error.len() != 0 {
+        return (false, error);
+    }
+    let (status, walk, rest) = library_walk_selected(
+        in calls,
+        d.optimize,
+        Walk::All,
+        in d.walk_graphs.as_slice()
+    );
+    if status != IrStatus::Ok {
+        return (false, walk_error(status));
+    }
+    let mut reader = Reader { pos: 0, bad: false };
+    let empty = "".as_bytes();
+    let (ok, error, _clif) = define_into(
+        inout m,
+        in empty,
+        inout reader,
+        in triple,
+        in calls,
+        in exports,
+        in d,
+        in walk.as_slice(),
+        rest,
+        SOURCE_LOCATIONS,
+        true,
+        false,
+        in empty,
+        in empty
+    );
+    if !ok {
+        return (false, error);
+    }
+    // The native linker resolves relocations against explicit bindings.
+    // A missing binding for a referenced runtime operation fails here.
+    if !module_finalize(inout m) {
+        return (false, module_error_text(in m));
+    }
+    let id = match module_get_function(inout m, in HOST_ENTRY.as_bytes()) {
+        Some(id) => id,
+        None => return message(in "missing JIT entry function"),
+    };
+    let value = match jit_invoke_scalar(inout m, id, ty_i64()) {
+        Some(value) => value,
+        None => return (false, module_error_text(in m)),
+    };
+    let mut text = ChunkSeq::new[u8]();
+    if result == JitValue::Bool {
+        let spelling = if value == 0 { "false" } else { "true" };
+        text.extend(in spelling.as_bytes());
+    } else if result == JitValue::Signed {
+        push_signed(inout text, wrapping_i64(value));
+    } else {
+        push_decimal(inout text, value);
+    }
+    (true, text)
+}

@@ -1,25 +1,57 @@
-// `vesper check`, `vesper run` and `vesper emit` in the Rust-free vesper: the
+// `vesper check`, `vesper run`, `vesper jit` and `vesper emit`: the
 // compile commands' front (@vesper/driver-front) over the Vesper host this
 // package's Stage 2 build puts in place of the hybrid's
 // (stage2-override/@vesper/driver-front/host.ves). The front answers
 // `check` and `emit --emit cst|interface` whole; a command it leaves to a
 // backend is not here yet.
-use @vesper/driver::{Options, cmd_emit, cmd_run, is, slot_format};
+use @vesper/driver::{Options, cmd_emit, cmd_jit, cmd_run, is, slot_entry, slot_format, slot_input};
 use @vesper/driver-front::{
     FrontEnd, IrEmit, Opened, delegate, drive_front, emit_hir, emit_ir_lowered, error, open_compile,
-    pass, step_run
+    pass, print, stdout_stream, step_run, value
 };
 use @vesper/driver-front::host::{HostSession, dh_close};
+use @vesper/exe-builder::object::{jit_package};
+use @vesper-std/fs::{is_dir_path};
+use super::build::{host_triple};
 
 // A command the front leaves to a backend.
 const BACKEND_NOT_YET: Str = "this command's backend is not yet in the Rust-free vesper (#2922)";
 
-// A command on a checked input: `emit --emit hir` writes the module's
-// HIR and `emit --emit ir` the program's Place IR; the rest wait for their
-// backends.
-fn checked_command(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+// A command on a checked input, including a JIT entry executed in this process.
+fn checked_command(
+    inout s: HostSession,
+    in o: Options
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver], Ffi[Cranelift]] {
     if o.command == cmd_run() {
         return pass(inout s, step_run());
+    }
+    if o.command == cmd_jit() {
+        if o.include_tests {
+            return error(in "Stage 2 JIT does not support test blocks".as_bytes());
+        }
+        let path = value(in o, slot_input());
+        if !is_dir_path(in path.as_slice()) {
+            return error(in "Stage 2 JIT currently requires a package directory".as_bytes());
+        }
+        let triple = host_triple();
+        if triple.len() == 0 {
+            return error(in "unsupported host target for Stage 2 JIT".as_bytes());
+        }
+        let entry = value(in o, slot_entry());
+        let (ok, text) = jit_package(
+            in path.as_slice(),
+            in triple.as_slice(),
+            in entry.as_slice(),
+            o.ast_optimize,
+            o.optimize
+        );
+        if !ok {
+            return error(in text.as_slice());
+        }
+        let mut line = text;
+        line.extend(in "\n".as_bytes());
+        print(stdout_stream(), in line.as_slice());
+        return 0;
     }
     if o.command == cmd_emit() && is(in o, slot_format(), in "hir") {
         return emit_hir(inout s, in o);
@@ -37,7 +69,7 @@ fn checked_command(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs], 
 }
 
 // The exit code of a compile command, through the front.
-pub fn front_command() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+pub fn front_command() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver], Ffi[Cranelift]] {
     match open_compile() {
         // `main` routes only compile commands here.
         Opened::OpenedCommand(_) => wrapping_u64(delegate()),

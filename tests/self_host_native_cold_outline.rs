@@ -174,6 +174,95 @@ fn kernels_match_native_cold_outline() {
     assert_eq!(bad, 0);
 }
 
+#[test]
+fn descending_cold_region_matches_native_cold_outline() {
+    use cranelift_codegen::ir::{AbiParam, InstBuilder, Signature, UserFuncName, types};
+    use cranelift_codegen::isa::CallConv;
+    use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+
+    let mut sig = Signature::new(CallConv::SystemV);
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(types::I64));
+    let mut func = ir::Function::with_name_signature(UserFuncName::user(0, 0), sig);
+    let mut ctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut func, &mut ctx);
+    let entry = b.create_block();
+    let warm = b.create_block();
+    // Discover blocks across three bitmap words in descending ID order.
+    let mut chain: Vec<_> = (0..=2 * u64::BITS).map(|_| b.create_block()).collect();
+    chain.reverse();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    let input = b.block_params(entry)[0];
+    b.ins().brif(input, chain[0], &[], warm, &[]);
+    b.switch_to_block(warm);
+    b.ins().return_(&[input]);
+    let mut value = input;
+    for (index, &block) in chain.iter().enumerate() {
+        b.switch_to_block(block);
+        value = b.ins().iadd_imm(value, 1);
+        if let Some(&next) = chain.get(index + 1) {
+            // Both edges reach the same block. Enqueue it only once.
+            b.ins().brif(input, next, &[], next, &[]);
+        } else {
+            b.ins().return_(&[value]);
+        }
+    }
+    b.seal_all_blocks();
+    b.finalize();
+    func.layout.set_cold(chain[0]);
+    assert!(compare("descending", &func).unwrap() > 0);
+}
+
+#[test]
+fn asymmetric_region_requires_one_reachable_predecessor() {
+    use cranelift_codegen::ir::{AbiParam, InstBuilder, Signature, TrapCode, UserFuncName, types};
+    use cranelift_codegen::isa::CallConv;
+    use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+
+    for other_reachable in [false, true] {
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        let mut func = ir::Function::with_name_signature(UserFuncName::user(0, 0), sig);
+        let mut ctx = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut func, &mut ctx);
+        let entry = b.create_block();
+        let dispatch = b.create_block();
+        let other = b.create_block();
+        let fast = b.create_block();
+        let slow = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let input = b.block_params(entry)[0];
+        if other_reachable {
+            b.ins().brif(input, dispatch, &[], other, &[]);
+        } else {
+            b.ins().jump(dispatch, &[]);
+        }
+        b.switch_to_block(dispatch);
+        b.ins().brif(input, fast, &[], slow, &[]);
+        b.switch_to_block(other);
+        b.ins().jump(slow, &[]);
+        b.switch_to_block(fast);
+        let fast_value = b.ins().iadd_imm(input, 1);
+        let result = b.ins().imul_imm(fast_value, 2);
+        b.ins().return_(&[result]);
+        b.switch_to_block(slow);
+        let mut value = input;
+        for _ in 0..24 {
+            value = b.ins().iadd_imm(value, 1);
+        }
+        b.ins().trap(TrapCode::unwrap_user(1));
+        b.seal_all_blocks();
+        b.finalize();
+        assert_eq!(
+            compare("predecessors", &func).unwrap(),
+            usize::from(!other_reachable)
+        );
+    }
+}
+
 fn stride() -> usize {
     std::env::var("NATIVE_COLD_OUTLINE_STRIDE")
         .ok()

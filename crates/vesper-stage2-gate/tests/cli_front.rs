@@ -296,12 +296,47 @@ fn show(answer: &Answer) -> String {
 fn check_rewritten_ir(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
     let input = dir.join("rewritten-ir.ves");
     std::fs::write(&input, "fn main() -> i64 { wrapping_add(40, 2) }\n").unwrap();
-    let args = [
+    assert_emitted_ir(cli, exe, repo, &input, &[]);
+
+    // Name resolution qualifies the sibling before the optimizer folds its
+    // body. Both modes must emit the reference IR, and it must change.
+    let package = dir.join("rewritten-package");
+    let src = package.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        package.join("Loom.toml"),
+        "[package]\nname = \"@test/rewrite\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("main.ves"),
+        "use self::numbers::answer;\nfn main() -> i64 { answer() }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("numbers.ves"),
+        "pub fn answer() -> i64 { wrapping_add(40, 2) }\n",
+    )
+    .unwrap();
+    let optimized = assert_emitted_ir(cli, exe, repo, &package, &[]);
+    let original = assert_emitted_ir(cli, exe, repo, &package, &["--no-ast-opt"]);
+    assert_ne!(optimized.stdout, original.stdout, "expected an AST rewrite");
+}
+
+fn assert_emitted_ir(
+    cli: &Compiler,
+    exe: &Path,
+    repo: &Path,
+    input: &Path,
+    flags: &[&str],
+) -> Answer {
+    let mut args = vec![
         String::from("emit"),
         input.to_string_lossy().into_owned(),
         String::from("--emit"),
         String::from("ir"),
     ];
+    args.extend(flags.iter().map(|flag| String::from(*flag)));
     let argv: Vec<_> = std::iter::once(String::from("vesper"))
         .chain(args.iter().cloned())
         .collect();
@@ -317,6 +352,7 @@ fn check_rewritten_ir(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
         show(&ours),
         show(&theirs)
     );
+    ours
 }
 
 /// Declines print only the CLI's refusal. Source diagnostics can contain the

@@ -204,9 +204,7 @@ fn walk_program(
     };
     // The optimize path plans with the small-enum facts, as the hybrid's
     // body hook does (crates/vesper-hybrid/src/swap/codegen_scalar.rs).
-    if optimize {
-        input.extend(aggregate_facts::facts(world, program));
-    }
+    input.extend(aggregate_facts::body_facts(world, program, optimize));
     let names: Vec<&String> = program.functions.keys().collect();
     let words = vesper().plan.words(&input);
     let mut rest = &words[..];

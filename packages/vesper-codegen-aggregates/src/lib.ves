@@ -3324,18 +3324,6 @@ pub fn seq_drop_plan(
             }
         }
     }
-    // A match arm binds through its pattern, not a `let`.
-    for b in 0..g.nb {
-        let blk = p.block(add(g.b0, b));
-        if blk.term == Term::Match {
-            let n = p.op(inc(blk.ta));
-            let mut at = add(blk.ta, 2);
-            for i in 0..n {
-                mark_bound(in p, in syms, inout refused, at);
-                at = inc(pattern_end(in p, at));
-            }
-        }
-    }
     for li in 0..nl {
         if u8_at(in refused, li) != 0 {
             set8(inout plan, li, SD_NONE);
@@ -5691,9 +5679,7 @@ fn rewrite_scalar_enums(
 }
 
 // The harness entry of the rewrite (tests/self_host_codegen_aggregates.rs):
-// the indices of the graphs left to Rust (wide integers), then the program
-// with every other graph rewritten by `rewrite_scalar_enums`, written by
-// `put_program`.
+// the skipped graph count (zero), then the rewritten program.
 pub fn scalar_enum_rewrite(in input: Str) -> ChunkSeq[u64] {
     let bytes = input.as_bytes();
     let mut reader = Reader { pos: 0 };
@@ -5702,26 +5688,18 @@ pub fn scalar_enum_rewrite(in input: Str) -> ChunkSeq[u64] {
     let mut e = read_env(inout reader, in bytes, inout c.names, p.fn_count());
     let mut syms = syms_new();
     let mut sh = shapes_new();
-    let mut wide: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for fi in 0..p.fn_count() {
         let name = p.function(fi).name;
         if (e.fn_bits(name) & FN_FIP) != 0 {
             continue;
         }
         let g = graph_of(in p, inout c, inout syms, fi);
-        if graph_wide(inout e, in c, in g) {
-            wide.push(fi);
-        } else {
-            let plan = scalar_plan(inout e, inout c, in p, in g, in syms, inout sh);
-            rewrite_scalar_enums(inout c, inout p, in g, in syms, in sh, in plan);
-        }
+        let plan = scalar_plan(inout e, inout c, in p, in g, in syms, inout sh);
+        rewrite_scalar_enums(inout c, inout p, in g, in syms, in sh, in plan);
         syms.reset();
     }
     let mut o: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    o.push(wide.len());
-    for i in 0..wide.len() {
-        o.push(u64_at(in wide, i));
-    }
+    o.push(0);
     put_program(in p, in c.types, in c.names, inout o);
     o
 }
@@ -5790,7 +5768,7 @@ impl EnumWords {
 // `scalar_enum_rewrite` in place (`Codegen::ir_graph_at`'s top-level
 // `scalar_enums` on the optimize path): reads the facts that follow the
 // program in `bytes` at `reader`, rewrites every graph that keeps small
-// enums as words (all but `fip` functions and graphs with wide integers)
+// enums as words outside `fip` functions
 // and answers which values it kept and as which words.
 pub fn scalar_enum_words(
     inout c: Ctx,
@@ -5856,12 +5834,8 @@ fn enum_words_of(
         return;
     }
     let g = graph_of(in p, inout c, inout syms, fi);
-    if graph_wide(inout e, in c, in g) {
-        r#out.nv.push(0);
-        r#out.ret.push(0);
-        syms.reset();
-        return;
-    }
+    // enum_shape checks each enum's payload types. Wide values in this
+    // graph may coexist with other enums whose fields each fit in a word.
     let plan = scalar_plan(inout e, inout c, in p, in g, in syms, inout sh);
     if !plan.ok {
         r#out.nv.push(0);
