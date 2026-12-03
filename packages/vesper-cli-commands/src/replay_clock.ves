@@ -1,23 +1,30 @@
-// The clock gates optional runtime evidence only. The verifier and its
-// receipt checker never consult it.
-use @vesper-std/process::monotonic_millis;
-use @vesper/verify-source::replay::{ReplayPlan, Witness, has_replay_work, advance_replay};
+// A deadline covers planning and concrete evaluation of one postcondition.
+// Expiration hands the original obligation to the ordinary proof checker.
+use @vesper-std/process::monotonic_nanos;
+use @vesper/verify-source::replay::{ReplayPlan, Witness, has_replay_work, advance_quantum};
 
-const REPLAY_DEADLINE_MILLIS: u64 = 5;
+const NANOS_PER_MILLISECOND: u64 = 1000000;
+pub const MIN_PREPASS_MS: u64 = 1;
+pub const MAX_PREPASS_MS: u64 = 5;
 
 pub copy struct Deadline {
     start: u64,
+    duration_ns: u64,
     last: u64
 }
 
-pub fn deadline(tick: u64) -> Deadline {
-    Deadline { start: tick, last: tick }
+fn deadline(tick: u64, budget_ms: u64) -> Deadline {
+    Deadline {
+        start: tick,
+        last: tick,
+        duration_ns: wrapping_mul(budget_ms, NANOS_PER_MILLISECOND)
+    }
 }
 
 pub fn within(inout limit: Deadline, tick: Option[u64]) -> bool {
     match tick {
         Option::Some(now) => {
-            if now < limit.last || wrapping_sub(now, limit.start) >= REPLAY_DEADLINE_MILLIS {
+            if now < limit.last || wrapping_sub(now, limit.start) >= limit.duration_ns {
                 return false;
             }
             limit.last = now;
@@ -27,15 +34,32 @@ pub fn within(inout limit: Deadline, tick: Option[u64]) -> bool {
     }
 }
 
-pub fn complete(inout plan: ReplayPlan) -> Option[Witness] eff [Ffi[StdProcess]] {
-    let start = monotonic_millis();
-    let mut limit = deadline(start.unwrap_or(0));
+pub fn start_budget(budget_ms: u64) -> Option[Deadline] eff [Ffi[StdProcess]] {
+    if budget_ms < MIN_PREPASS_MS || budget_ms > MAX_PREPASS_MS {
+        return Option::None;
+    }
+    let start = monotonic_nanos()?;
+    Option::Some(deadline(start, budget_ms))
+}
+
+pub fn complete_with_budget(
+    inout plan: ReplayPlan,
+    budget_ms: u64
+) -> Option[Witness] eff [Ffi[StdProcess]] {
+    let mut limit = start_budget(budget_ms)?;
+    complete_before(inout plan, inout limit)
+}
+
+pub fn complete_before(
+    inout plan: ReplayPlan,
+    inout limit: Deadline
+) -> Option[Witness] eff [Ffi[StdProcess]] {
     while has_replay_work(in plan) {
-        if start != Option::None && !within(inout limit, monotonic_millis()) {
+        if !within(inout limit, monotonic_nanos()) {
             return Option::None;
         }
-        let candidate = advance_replay(inout plan);
-        if start != Option::None && !within(inout limit, monotonic_millis()) {
+        let candidate = advance_quantum(inout plan);
+        if !within(inout limit, monotonic_nanos()) {
             // An in-flight attempt cannot publish a late witness.
             return Option::None;
         }
@@ -48,14 +72,14 @@ pub fn complete(inout plan: ReplayPlan) -> Option[Witness] eff [Ffi[StdProcess]]
 
 test {
     fn test_replay_deadline_allows_work_strictly_before_limit() -> bool {
-        let mut limit = deadline(40);
+        let mut limit = deadline(40, MAX_PREPASS_MS);
         within(inout limit, Option::Some(40))
-            && within(inout limit, Option::Some(44))
-            && !within(inout limit, Option::Some(45))
+            && within(inout limit, Option::Some(5000039))
+            && !within(inout limit, Option::Some(5000040))
     }
 
     fn test_replay_deadline_declines_missing_or_backward_sample() -> bool {
-        let mut limit = deadline(40);
+        let mut limit = deadline(40, MAX_PREPASS_MS);
         within(inout limit, Option::Some(43))
             && !within(inout limit, Option::Some(42))
             && !within(inout limit, Option::None)

@@ -2137,11 +2137,86 @@ fn check_executable_file(
         }
     }
     let marked = self::transparent_call::affected(in lowered, in required);
-    let mut found = proved || (all && has_logic(in p));
+    let mut selected = ChunkSeq::new[u64]();
     for i in 0..contracts.len() {
-        match contracts.try_get(i) {
+        if let Option::Some(c) = contracts.try_get(i) {
+            if all || same_name(in c.name.as_str(), in name) {
+                selected.push(i);
+            }
+        }
+    }
+    let found = selected.len() != 0 || proved || (all && has_logic(in p));
+    if !found {
+        return unlocated(INVALID);
+    }
+    let mut checks = PendingPosts {
+        lowered: lowered,
+        contracts: contracts,
+        selected: selected,
+        marked: marked,
+        required: required,
+        function: 0,
+        clause: 0,
+        entered: false
+    };
+    // The CLI drives the same checked module one obligation at a time, so a
+    // missed prepass resumes at the solver without reparsing or relowering.
+    if batch.replay.prepass_ms != 0 && !emit && !collect && checks.selected.len() != 0 {
+        batch.pending = Option::Some(sink checks);
+        return unlocated(UNKNOWN);
+    }
+    loop {
+        match next_post(inout checks, budget, inout receipts, inout batch) {
+            PostStep::ChecksFinished(report) => {
+                if emit && report.status == VERIFIED {
+                    output.extend(in erased.as_slice());
+                }
+                return report;
+            },
+            PostStep::PostReady => {
+                let report = solve_post(
+                    inout checks,
+                    budget,
+                    inout receipts,
+                    inout capture,
+                    inout evidence,
+                    inout batch
+                );
+                if report.status != VERIFIED {
+                    return report;
+                }
+            },
+        }
+    }
+}
+
+pub struct PendingPosts {
+    lowered: L,
+    contracts: ChunkSeq[Contract],
+    selected: ChunkSeq[u64],
+    marked: ChunkSeq[bool],
+    required: ChunkSeq[self::transparent_call::Requirement],
+    function: u64,
+    clause: u64,
+    entered: bool
+}
+pub copy enum PostStep {
+    PostReady,
+    ChecksFinished(Report)
+}
+
+pub fn next_post(
+    inout checks: PendingPosts,
+    budget: u64,
+    inout receipts: Receipts,
+    inout batch: self::component_cache::Batch
+) -> PostStep {
+    while checks.function < checks.selected.len() {
+        let i = checks.selected.try_get(checks.function).unwrap_or(checks.contracts.len());
+        match checks.contracts.try_get(i) {
+            Option::None => return PostStep::ChecksFinished(unlocated(INVALID)),
             Option::Some(contract) => {
-                if all || same_name(in contract.name.as_str(), in name) {
+                if !checks.entered {
                     self::component_cache::exchange(
                         inout batch,
                         contract.name_start,
@@ -2149,12 +2224,12 @@ fn check_executable_file(
                         inout receipts
                     );
                     let calls = self::transparent_call::check_requirements(
-                        in lowered,
+                        in checks.lowered,
                         in contract.name.as_str(),
                         contract.arity,
                         contract.pre,
-                        in marked,
-                        in required,
+                        in checks.marked,
+                        in checks.required,
                         budget,
                         inout receipts
                     );
@@ -2165,116 +2240,191 @@ fn check_executable_file(
                             false,
                             inout receipts
                         );
-                        return calls;
+                        return PostStep::ChecksFinished(calls);
                     }
-                    let report = check_posts(
-                        in lowered,
-                        in contract,
-                        budget,
-                        inout receipts,
-                        inout capture,
-                        inout evidence,
-                        inout batch.replay
-                    );
-                    self::component_cache::exchange(
-                        inout batch,
-                        contract.name_start,
-                        false,
-                        inout receipts
-                    );
-                    if report.status != VERIFIED {
-                        return report;
-                    }
-                    found = true;
+                    checks.entered = true;
                 }
+                if checks.clause < contract.posts.len() {
+                    return PostStep::PostReady;
+                }
+                self::component_cache::exchange(
+                    inout batch,
+                    contract.name_start,
+                    false,
+                    inout receipts
+                );
             },
-            Option::None => return unlocated(INVALID),
         }
+        checks.entered = false;
+        checks.function = wrapping_add(checks.function, 1);
+        checks.clause = 0;
     }
-    if found && emit {
-        output.extend(in erased.as_slice());
-    }
-    unlocated(if found { VERIFIED } else { INVALID })
+    PostStep::ChecksFinished(unlocated(VERIFIED))
 }
 
-fn check_posts(
+fn plan_for(
     in lowered: L,
     in contract: Contract,
+    post: Postcondition,
+    budget: u64
+) -> Option[self::replay::ReplayPlan] {
+    self::replay::prepare_contract(
+        in lowered,
+        in contract.name.as_str(),
+        contract.name_start,
+        contract.arity,
+        contract.mutable_params,
+        contract.unit_result,
+        contract.pre,
+        post.table,
+        budget
+    )
+}
+
+pub fn prepass_plan(in checks: PendingPosts, budget: u64) -> Option[self::replay::ReplayPlan] {
+    replay_post_plan(in checks, budget, Option::None)
+}
+
+// Annotated loops go to the checker first. Replay a refuted return after the
+// checker has discharged the loop obligations and identified this exact post.
+pub fn replay_post_plan(
+    in checks: PendingPosts,
+    budget: u64,
+    checked: Option[Report]
+) -> Option[self::replay::ReplayPlan] {
+    let i = checks.selected.try_get(checks.function)?;
+    match checks.contracts.try_get(i) {
+        Option::Some(c) => {
+            if c.pre == 0 {
+                return Option::None;
+            }
+            let mut clause = checks.clause;
+            match checked {
+                Option::None => {
+                    if c.loops.len() != 0 {
+                        return Option::None;
+                    }
+                },
+                Option::Some(r) => {
+                    if c.loops.len() == 0 || clause == 0 || r.status != REFUTED {
+                        return Option::None;
+                    }
+                    clause = wrapping_sub(clause, 1);
+                },
+            }
+            let p = c.posts.try_get(clause)?;
+            if let Option::Some(r) = checked {
+                if r.start != p.start || r.end != p.end {
+                    return Option::None;
+                }
+            }
+            plan_for(in checks.lowered, in c, p, budget)
+        },
+        Option::None => Option::None,
+    }
+}
+
+pub fn concrete_failure(
+    in checks: PendingPosts,
+    inout receipts: Receipts,
+    inout batch: self::component_cache::Batch
+) -> Report {
+    let i = checks.selected.try_get(checks.function).unwrap_or(checks.contracts.len());
+    if let Option::Some(c) = checks.contracts.try_get(i) {
+        self::component_cache::exchange(inout batch, c.name_start, false, inout receipts);
+        if let Option::Some(p) = c.posts.try_get(checks.clause) {
+            return Report { status: REFUTED, start: p.start, end: p.end };
+        }
+    }
+    unlocated(INVALID)
+}
+
+pub fn solve_post(
+    inout checks: PendingPosts,
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture,
+    inout evidence: self::premise_core::Premises,
+    inout batch: self::component_cache::Batch
+) -> Report {
+    let i = checks.selected.try_get(checks.function).unwrap_or(checks.contracts.len());
+    if let Option::Some(c) = checks.contracts.try_get(i) {
+        if let Option::Some(post) = c.posts.try_get(checks.clause) {
+            let report = check_post(
+                in checks.lowered,
+                in c,
+                post,
+                budget,
+                inout receipts,
+                inout capture,
+                inout evidence,
+                inout batch.replay
+            );
+            if report.status != VERIFIED {
+                self::component_cache::exchange(inout batch, c.name_start, false, inout receipts);
+            }
+            checks.clause = wrapping_add(checks.clause, 1);
+            return report;
+        }
+    }
+    unlocated(INVALID)
+}
+
+fn check_post(
+    in lowered: L,
+    in contract: Contract,
+    post: Postcondition,
     budget: u64,
     inout receipts: Receipts,
     inout capture: Capture,
     inout evidence: self::premise_core::Premises,
     inout deferred: self::replay::DeferredReplay
 ) -> Report {
-    for j in 0..contract.posts.len() {
-        match contract.posts.try_get(j) {
-            Option::Some(post) => {
-                let mut failure: Option[Failure] = Option::None;
-                let status = verify(
+    let mut failure: Option[Failure] = Option::None;
+    let status = verify(
+        in lowered,
+        in contract,
+        contract.pre,
+        post.table,
+        budget,
+        inout failure,
+        inout receipts
+    );
+    if status != VERIFIED {
+        if status == REFUTED && capture == Capture::Requested {
+            if deferred.enabled {
+                deferred.plan = plan_for(in lowered, in contract, post, budget);
+            } else if deferred.prepass_ms == 0 {
+                if let Option::Some(w) = self::replay::find_contract(
                     in lowered,
-                    in contract,
+                    in contract.name.as_str(),
+                    contract.name_start,
+                    contract.arity,
+                    contract.mutable_params,
+                    contract.unit_result,
                     contract.pre,
                     post.table,
-                    budget,
-                    inout failure,
-                    inout receipts
-                );
-                if status != VERIFIED {
-                    if status == REFUTED && capture == Capture::Requested {
-                        if deferred.enabled {
-                            deferred
-                                .plan = self::replay::prepare(
-                                    in lowered,
-                                    in contract.name.as_str(),
-                                    contract.name_start,
-                                    contract.arity,
-                                    contract.pre,
-                                    post.table,
-                                    budget
-                                );
-                        } else {
-                            match self::replay::find(
-                                in lowered,
-                                in contract.name.as_str(),
-                                contract.arity,
-                                contract.pre,
-                                post.table,
-                                budget
-                            ) {
-                                Option::Some(w) => {
-                                    let mut witness = w;
-                                    witness.name_start = contract.name_start;
-                                    witness
-                                        .name_end = wrapping_add(
-                                            contract.name_start,
-                                            contract.name.len()
-                                        );
-                                    capture = Capture::Recorded(witness);
-                                },
-                                Option::None => {},
-                            }
-                        }
-                    }
-                    match failure {
-                        Option::Some(v) =>
-                            return Report { status: v.status, start: v.start, end: v.end },
-                        Option::None => {},
-                    }
-                    if status == VACUOUS {
-                        self::premise_core::explain(
-                            in contract.requirements,
-                            contract.rows,
-                            budget,
-                            inout evidence
-                        );
-                    }
-                    return Report { status: status, start: post.start, end: post.end };
+                    budget
+                ) {
+                    capture = Capture::Recorded(w);
                 }
-                explain_executable(in lowered, in contract, post.table, budget, inout evidence);
-            },
-            Option::None => return unlocated(INVALID),
+            }
         }
+        match failure {
+            Option::Some(v) => return Report { status: v.status, start: v.start, end: v.end },
+            Option::None => {},
+        }
+        if status == VACUOUS {
+            self::premise_core::explain(
+                in contract.requirements,
+                contract.rows,
+                budget,
+                inout evidence
+            );
+        }
+        return Report { status: status, start: post.start, end: post.end };
     }
+    explain_executable(in lowered, in contract, post.table, budget, inout evidence);
     unlocated(VERIFIED)
 }
 pub fn check(in source: Str, in name: Str, budget: u64) -> u64 {
@@ -2346,6 +2496,7 @@ pub fn file_report_with_batch(
     batch.trust_policy.admitted.clear();
     batch.trust_policy.denied = Option::None;
     batch.replay.plan = Option::None;
+    batch.pending = Option::None;
     match capture {
         Capture::Recorded(_) => capture = Capture::Requested,
         Capture::RecordedWord(_) => capture = Capture::Requested,

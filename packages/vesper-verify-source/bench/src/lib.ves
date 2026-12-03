@@ -1,0 +1,145 @@
+// Each invocation measures many fresh plans in one warm Wasm instance.
+// Source checking and lowering run once, outside the sample loop. The clock
+// brackets the production budget start, preparation and concrete search.
+use @vesper/check-data::util::push_decimal;
+use @vesper-std/process::monotonic_nanos;
+use @vesper/coma::receipt_stream::disabled;
+use @vesper/cli-commands::replay_clock::{start_budget, complete_before};
+use @vesper/verify-source::replay::Capture;
+use @vesper/verify-source::component_cache::empty;
+use @vesper/verify-source::boolean_contract::{
+    PostStep, file_report_with_batch, next_post, prepass_plan
+};
+
+linear effect Clock {
+    fn now_ns() -> u64;
+}
+
+const WARMUPS: u64 = 4;
+const SAMPLES: u64 = 31;
+const CHECK_BUDGET: u64 = 4096;
+const NESTED: u64 = 0;
+const LAST_ROW: u64 = 1;
+const NO_HIT: u64 = 2;
+const CLOSURE: u64 = 3;
+const INTERIOR: u64 = 4;
+const CLOCK_POLLS: u64 = 1000000;
+const NESTED_SOURCE: Str = "fn flip(x:bool)->bool{!x} fn relay(x:bool)->bool{flip(x)} fn target(x:bool)->bool ensures result==x {relay(x)}";
+const LAST_SOURCE: Str = "fn target(a:bool,b:bool,c:bool,d:bool,e:bool)->bool ensures result {!(a && b && c && d && e)}";
+const NO_HIT_SOURCE: Str = "fn target(a:bool,b:bool,c:bool,d:bool,e:bool)->bool ensures result {true}";
+const CLOSURE_SOURCE: Str = "fn apply(in f:fn(bool)->bool,x:bool)->bool {f(x)} fn target(x:bool)->bool ensures result==x {let cap=!x; apply(|in v:bool| cap && v,true)}";
+const INTERIOR_SOURCE: Str = "fn target(a:bool,b:bool,c:bool,d:bool,e:bool)->bool ensures result {!(a && !b && c && !d && e)}";
+const LAST_INPUT: u64 = 31;
+const ALTERNATING_INPUT: u64 = 21;
+const COMMA: u8 = 44;
+const ROW_SEPARATOR: u8 = 59;
+
+fn message(in text: Str) -> String {
+    String::from_utf8(in text.as_bytes()).unwrap_or(String::new())
+}
+
+// Compile as its own entry to exercise the process-only WASI import path.
+pub fn clock_probe() -> bool eff [Ffi[StdProcess]] {
+    let first = match monotonic_nanos() {
+        Option::Some(t) => t,
+        Option::None => return false,
+    };
+    for _ in 0..CLOCK_POLLS {
+        match monotonic_nanos() {
+            Option::Some(t) => {
+                if t < first {
+                    return false;
+                }
+                if t > first {
+                    return true;
+                }
+            },
+            Option::None => return false,
+        }
+    }
+    false
+}
+
+pub fn main(scenario: u64, budget_ms: u64) -> String eff [Clock, Ffi[StdProcess]] {
+    // Both surfaces report the same WASI clock in nanoseconds.
+    let before = Clock::now_ns();
+    let sample = match monotonic_nanos() {
+        Option::Some(t) => t,
+        Option::None => return message(in "missing process clock"),
+    };
+    if sample < before || sample > Clock::now_ns() {
+        return message(in "process clock units disagree with WASI");
+    }
+    let source = if scenario == NESTED {
+        NESTED_SOURCE
+    } else if scenario == LAST_ROW {
+        LAST_SOURCE
+    } else if scenario == CLOSURE {
+        CLOSURE_SOURCE
+    } else if scenario == INTERIOR {
+        INTERIOR_SOURCE
+    } else {
+        NO_HIT_SOURCE
+    };
+    let mut batch = empty();
+    batch.replay.prepass_ms = budget_ms;
+    let mut capture = Capture::Requested;
+    let mut receipts = disabled();
+    let _ = file_report_with_batch(
+        in source,
+        CHECK_BUDGET,
+        inout receipts,
+        inout capture,
+        inout batch
+    );
+    let mut pending = Option::None;
+    swap(inout batch.pending, inout pending);
+    let mut checks = match pending {
+        Option::Some(work) => work,
+        Option::None => return message(in "missing checked obligation"),
+    };
+    match next_post(inout checks, CHECK_BUDGET, inout receipts, inout batch) {
+        PostStep::PostReady => {},
+        PostStep::ChecksFinished(_) => return message(in "no postcondition"),
+    }
+    let mut samples = ChunkSeq::new[u8]();
+    for i in 0..wrapping_add(WARMUPS, SAMPLES) {
+        let begin = Clock::now_ns();
+        let mut deadline = match start_budget(budget_ms) {
+            Option::Some(d) => d,
+            Option::None => return message(in "clock unavailable"),
+        };
+        let mut plan = match prepass_plan(in checks, CHECK_BUDGET) {
+            Option::Some(p) => p,
+            Option::None => return message(in "plan declined"),
+        };
+        let ready = Clock::now_ns();
+        let witness = complete_before(inout plan, inout deadline);
+        let end = Clock::now_ns();
+        if ready < begin || end < ready {
+            return message(in "clock moved backwards");
+        }
+        let found = match witness {
+            Option::Some(w) => {
+                if scenario == NO_HIT
+                    || ((scenario == NESTED || scenario == CLOSURE) && (w.bits != 0 || !w.result))
+                    || (scenario == LAST_ROW && (w.bits != LAST_INPUT || w.result))
+                    || (scenario == INTERIOR && (w.bits != ALTERNATING_INPUT || w.result))
+                {
+                    return message(in "incorrect witness");
+                }
+                1u64
+            },
+            Option::None => 0u64,
+        };
+        if i >= WARMUPS {
+            push_decimal(inout samples, wrapping_sub(ready, begin));
+            samples.push(COMMA);
+            push_decimal(inout samples, wrapping_sub(end, begin));
+            samples.push(COMMA);
+            push_decimal(inout samples, found);
+            samples.push(ROW_SEPARATOR);
+        }
+    }
+    String::from_utf8(in samples.as_slice()).unwrap_or(String::new())
+}

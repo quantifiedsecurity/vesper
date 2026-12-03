@@ -1,0 +1,94 @@
+use @vesper/verify-source::boolean_contract::file_report_with_batch;
+use @vesper/verify-source::component_cache::empty;
+use @vesper/verify-source::replay::{
+    Capture, ReplayPlan, advance_replay, advance_quantum, has_replay_work, deferred
+};
+use @vesper/coma::receipt_stream::disabled;
+use @vesper/coma::contract::REFUTED;
+
+const PROOF_BUDGET: u64 = 4096;
+
+fn plan(in source: Str) -> Option[ReplayPlan] {
+    let mut batch = empty();
+    batch.replay = deferred(true);
+    let mut tape = disabled();
+    let mut capture = Capture::Requested;
+    let report = file_report_with_batch(
+        in source,
+        PROOF_BUDGET,
+        inout tape,
+        inout capture,
+        inout batch
+    );
+    if report.status != REFUTED {
+        return Option::None;
+    }
+    batch.replay.plan
+}
+
+test {
+    fn test_unguided_search_probes_the_other_boundary() -> bool {
+        let edges = ChunkSeq::new[u64]();
+        // Five candidate rows remain, including the all-true assignment.
+        let pending = 248u64;
+        @vesper/verify-source::replay_paths::next(in edges, pending, 1, 8) == Option::Some(7)
+            && @vesper/verify-source::replay_paths::next(in edges, 120u64, 1, 8) == Option::Some(3)
+    }
+
+    // Linear seed order reaches inputs 0, 1, 2 before ever testing c. A
+    // path-directed execution tests 0, 4, then 6 (flipping b under c).
+    fn test_flip_nested_branch_on_third_attempt() -> bool {
+        let source = "fn bad(a:bool,b:bool,c:bool)->bool ensures result {if c {if b {false} else {true}} else {true}}";
+        let mut search = match plan(in source) {
+            Option::Some(p) => p,
+            Option::None => return false,
+        };
+        if let Option::Some(_) = advance_replay(inout search) {
+            return false;
+        }
+        if let Option::Some(_) = advance_replay(inout search) {
+            return false;
+        }
+        match advance_replay(inout search) {
+            Option::Some(w) => w.bits == 6 && !w.result,
+            Option::None => false,
+        }
+    }
+
+    fn test_flip_branch_respects_precondition() -> bool {
+        let source = "fn bad(a:bool,b:bool,c:bool)->bool requires a ensures result {if c {false} else {true}}";
+        let mut search = match plan(in source) {
+            Option::Some(p) => p,
+            Option::None => return false,
+        };
+        if let Option::Some(_) = advance_replay(inout search) {
+            return false;
+        }
+        match advance_replay(inout search) {
+            Option::Some(w) => w.bits == 5 && !w.result,
+            Option::None => false,
+        }
+    }
+    fn test_long_candidate_yields_with_its_last_input_in_flight() -> bool {
+        let source = "fn flip(x:bool)->bool{!x} fn bad(x:bool)->bool requires !x ensures result {flip(flip(flip(flip(x))))}";
+        let mut search = match plan(in source) {
+            Option::Some(p) => p,
+            Option::None => return false,
+        };
+        if let Option::Some(_) = advance_quantum(inout search) {
+            return false;
+        }
+        if let Option::Some(_) = advance_quantum(inout search) {
+            return false;
+        }
+        if !has_replay_work(in search) {
+            return false;
+        }
+        while has_replay_work(in search) {
+            if let Option::Some(w) = advance_quantum(inout search) {
+                return w.bits == 0 && !w.result && !has_replay_work(in search);
+            }
+        }
+        false
+    }
+}

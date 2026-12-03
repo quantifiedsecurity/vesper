@@ -18,7 +18,7 @@ use @vesper/loom-calculus::loader::parse_manifest;
 use @vesper/verify-source::boolean_contract::{Report, has_contract, ordinary_module};
 use super::join;
 use super::fmt::ves_name;
-use super::verification_store::verify_source_with_plan;
+use super::verification_store::verify_source_with_prepass;
 use super::verification_capsule::{ReplayPaths, empty_paths, append_word_witness};
 use super::trusted_report::{TrustAudit, empty_trust_audit, add_audit, print_audit};
 use super::trigger_report::{TriggerReport, empty_triggers, add_triggers, print_triggers};
@@ -36,6 +36,7 @@ use super::proof_audit::{name_valid, forbidden_axiom, audit_args};
 // arguments of MAX_ARG_BYTES bytes in all, each path at most
 // MAX_PATH_BYTES.
 const CHECK_STABILITY: Str = "--check-stability";
+const CONCOLIC_BUDGET_OPTION: Str = "--concolic-ms";
 const ALLOW_TRUSTED: Str = "--allow-trusted";
 const MAX_ARGS: u64 = 300;
 const MAX_ARG_BYTES: u64 = 32768;
@@ -73,7 +74,7 @@ fn print_json_rejection(
 fn print_verify_help() eff [Ffi[StdFs], Fail[PrintFailed]] {
     print(
         stdout_stream(),
-        in "Usage: vesper verify SOURCE_OR_PACKAGE [--json] [--check-stability] [--allow-trusted DIGEST]\n       vesper verify SOURCE --format [--json | --emit-lean] [--lean PATH] [--timeout SECONDS]\n       vesper verify SOURCE --extract-lean [--proofs FILE.lean] [--theorem Name ...] [--contract-proof Function=Theorem --contract-witness Function=Theorem ...] [--allow-axiom Name ...] [--olean-store DIR|default] [--json | --emit-lean] [--lean PATH] [--timeout SECONDS]\n\nThe default mode checks in-source contracts in a file or the active source directory of a Loom package. Every declaration must be supported and verified. --check-stability reruns native proofs with perturbed SAT decision order and polarity. Pass --allow-trusted DIGEST for each audited source axiom. Reports include the digest and span for every admitted or unapproved axiom. Native verification replays checked receipts from ~/.vesper/store/verification-v1 when available.\n--format: Kernel-check a formatter document-algebra comment-conservation model with Lean 4.35.0.\n--extract-lean (alias --extract): Extract a Lean 4 proof model from checked .ves source, compile and replay through the Lean 4.35.0 kernel, and audit axioms (sorryAx is always forbidden). Total fuel companions are noncomputable; original recursive executable definitions and their callers are omitted and listed in JSON.\n--proofs joins an explicit Lean proof script containing theorem proofs for the extracted model.\n--theorem selects theorem names to audit (default: theorems discovered in --proofs, or an internal model-compilation witness).\n--contract-proof binds an emitted function contract to a theorem; when used, every emitted contract must be covered. Each binding requires --contract-witness for the generated existential input precondition. This checks model partial correctness and inhabited input preconditions, not termination or native-code correspondence. Explicit contract admission permits only the three standard Lean axioms.\n--allow-axiom permits named axioms such as propext, Quot.sound, or Classical.choice.\n--olean-store stores audited .olean artifacts and compares cache hits with a fresh compilation in a Loom CAS directory (`default` is ~/.vesper/store).\n--emit-lean prints the generated Lean source only after compilation and kernel replay.\n--timeout bounds each Lean process (1 to 300 seconds; default 30).\nThe selected Lean toolchain and artifact parser remain trusted.\n"
+        in "Usage: vesper verify SOURCE_OR_PACKAGE [--json] [--check-stability | --concolic-ms 1..5] [--allow-trusted DIGEST]\n       vesper verify SOURCE --format [--json | --emit-lean] [--lean PATH] [--timeout SECONDS]\n       vesper verify SOURCE --extract-lean [--proofs FILE.lean] [--theorem Name ...] [--contract-proof Function=Theorem --contract-witness Function=Theorem ...] [--allow-axiom Name ...] [--olean-store DIR|default] [--json | --emit-lean] [--lean PATH] [--timeout SECONDS]\n\nThe default mode checks in-source contracts in a file or the active source directory of a Loom package. Every declaration must be supported and verified. --check-stability reruns native proofs with perturbed SAT decision order and polarity. --concolic-ms sets the per-postcondition concrete search budget in milliseconds (default 5). Pass --allow-trusted DIGEST for each audited source axiom. Reports include the digest and span for every admitted or unapproved axiom. Native verification replays checked receipts from ~/.vesper/store/verification-v1 when available.\n--format: Kernel-check a formatter document-algebra comment-conservation model with Lean 4.35.0.\n--extract-lean (alias --extract): Extract a Lean 4 proof model from checked .ves source, compile and replay through the Lean 4.35.0 kernel, and audit axioms (sorryAx is always forbidden). Total fuel companions are noncomputable; original recursive executable definitions and their callers are omitted and listed in JSON.\n--proofs joins an explicit Lean proof script containing theorem proofs for the extracted model.\n--theorem selects theorem names to audit (default: theorems discovered in --proofs, or an internal model-compilation witness).\n--contract-proof binds an emitted function contract to a theorem; when used, every emitted contract must be covered. Each binding requires --contract-witness for the generated existential input precondition. This checks model partial correctness and inhabited input preconditions, not termination or native-code correspondence. Explicit contract admission permits only the three standard Lean axioms.\n--allow-axiom permits named axioms such as propext, Quot.sound, or Classical.choice.\n--olean-store stores audited .olean artifacts and compares cache hits with a fresh compilation in a Loom CAS directory (`default` is ~/.vesper/store).\n--emit-lean prints the generated Lean source only after compilation and kernel replay.\n--timeout bounds each Lean process (1 to 300 seconds; default 30).\nThe selected Lean toolchain and artifact parser remain trusted.\n"
             .as_bytes()
     );
     print(
@@ -233,6 +234,7 @@ fn source_outcome(
     in text: Str,
     stable: bool,
     inout capture: Capture,
+    prepass_ms: u64,
     inout policy: TrustPolicy
 ) -> Report eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     if stable {
@@ -243,27 +245,22 @@ fn source_outcome(
             inout policy
         )
     } else {
-        let mut replay = @vesper/verify-source::replay::deferred(capture == Capture::Requested);
-        let report = verify_source_with_plan(
+        let mut replay = @vesper/verify-source::replay::deferred(false);
+        replay.prepass_ms = prepass_ms;
+        verify_source_with_prepass(
             in text,
             DEFAULT_SEARCH_BUDGET,
             inout capture,
             inout policy,
             inout replay
-        );
-        if let Option::Some(pending) = replay.plan {
-            let mut plan = pending;
-            if let Option::Some(witness) = super::replay_clock::complete(inout plan) {
-                capture = Capture::Recorded(witness);
-            }
-        }
-        report
+        )
     }
 }
 fn package_check(
     in path: Slice[u8],
     json: bool,
     stable: bool,
+    prepass_ms: u64,
     inout policy: TrustPolicy
 ) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[PrintFailed]] {
     let windows = os() == os_windows();
@@ -403,6 +400,7 @@ fn package_check(
                 in linked.source.as_str(),
                 stable,
                 inout capture,
+                prepass_ms,
                 inout policy
             );
             for j in 0..policy.admitted.len() {
@@ -517,10 +515,11 @@ fn run_native_check(
     in path: Slice[u8],
     json: bool,
     stable: bool,
+    prepass_ms: u64,
     inout policy: TrustPolicy
 ) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[PrintFailed]] {
     if path_kind(in path) == kind_dir() {
-        return package_check(in path, json, stable, inout policy);
+        return package_check(in path, json, stable, prepass_ms, inout policy);
     }
     let source = match regular_text(in path) {
         Option::Some(v) => v,
@@ -528,7 +527,13 @@ fn run_native_check(
             return fail(in "verification requires a bounded regular UTF-8 source file".as_bytes()),
     };
     let mut capture = Capture::Requested;
-    let outcome = source_outcome(in source.as_str(), stable, inout capture, inout policy);
+    let outcome = source_outcome(
+        in source.as_str(),
+        stable,
+        inout capture,
+        prepass_ms,
+        inout policy
+    );
     let mut audit = empty_trust_audit();
     add_audit(inout audit, in policy, in path);
     let mut triggers = empty_triggers();
@@ -732,6 +737,8 @@ pub fn run_verify_with_alias(
     let mut has_disallowed_contract_axiom = false;
     let mut has_allowed_axiom = false;
     let mut has_olean_store = false;
+    let mut prepass_ms = super::replay_clock::MAX_PREPASS_MS;
+    let mut has_prepass_ms = false;
     let mut stable = false;
     let mut json = false;
     let mut emit_lean = false;
@@ -922,6 +929,26 @@ pub fn run_verify_with_alias(
                 i = wrapping_add(i, 1);
                 continue;
             }
+            if eq(in arg_text, in CONCOLIC_BUDGET_OPTION) {
+                i = wrapping_add(i, 1);
+                if has_prepass_ms || i >= n {
+                    return fail(in "expected one --concolic-ms value from 1 to 5".as_bytes());
+                }
+                let value = arg(in args, i);
+                let digit = byte_at(in value.as_slice(), 0);
+                if value.len() != 1 || digit < Ascii::Digit0 {
+                    return fail(in "--concolic-ms requires 1 to 5 milliseconds".as_bytes());
+                }
+                prepass_ms = widen_u64(wrapping_sub(digit, Ascii::Digit0));
+                if prepass_ms < super::replay_clock::MIN_PREPASS_MS
+                    || prepass_ms > super::replay_clock::MAX_PREPASS_MS
+                {
+                    return fail(in "--concolic-ms requires 1 to 5 milliseconds".as_bytes());
+                }
+                has_prepass_ms = true;
+                i = wrapping_add(i, 1);
+                continue;
+            }
             if eq(in arg_text, in CHECK_STABILITY) {
                 if stable {
                     return fail(in "duplicate --check-stability".as_bytes());
@@ -1019,6 +1046,9 @@ pub fn run_verify_with_alias(
     if policy.pins.len() != 0 && (format || extract) {
         return fail(in "--allow-trusted requires native verification".as_bytes());
     }
+    if has_prepass_ms && (format || extract || stable) {
+        return fail(in "--concolic-ms requires ordinary native verification".as_bytes());
+    }
     if format && extract {
         return fail_verify(
             has_json,
@@ -1042,7 +1072,7 @@ pub fn run_verify_with_alias(
             return fail(in "Lean verification options require an explicit Lean mode".as_bytes());
         }
         let path = arg(in args, source_index);
-        return run_native_check(in path.as_slice(), json, stable, inout policy);
+        return run_native_check(in path.as_slice(), json, stable, prepass_ms, inout policy);
     }
     if format
         && (has_proofs || has_theorem || has_contract || has_allowed_axiom || has_olean_store)
@@ -1097,12 +1127,29 @@ fn append_witness(inout text: ChunkSeq[u8], w: Witness, json: bool) {
         }
         put_bool(inout text, bit(w.bits, i));
     }
+    if w.mutable_params != 0 {
+        if json {
+            text.extend(in "],\"post_arguments\":[".as_bytes());
+        } else {
+            text.extend(in "] after [".as_bytes());
+        }
+        for i in 0..w.arity {
+            if i != 0 {
+                text.extend(in ",".as_bytes());
+            }
+            put_bool(inout text, bit(w.post_bits, i));
+        }
+    }
     if json {
         text.extend(in "],\"result\":".as_bytes());
     } else {
         text.extend(in "] returned ".as_bytes());
     }
-    put_bool(inout text, w.result);
+    if w.unit_result {
+        text.extend(in (if json { "null" } else { "()" }).as_bytes());
+    } else {
+        put_bool(inout text, w.result);
+    }
     if json {
         text.extend(in ",\"return_block\":".as_bytes());
         push_decimal(inout text, w.return_block);

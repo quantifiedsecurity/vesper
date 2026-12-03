@@ -164,6 +164,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-verify-inventory/counterexamples/flat-table",
     "packages/vesper-verify-inventory/counterexamples/ordering",
     "packages/vesper-verify-source",
+    "packages/vesper-verify-source/bench",
     "packages/vesper-verify-source/chrono",
     "packages/vesper-verify-source/integration",
     "packages/vesper-vsys",

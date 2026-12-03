@@ -1,0 +1,124 @@
+// Drive the same suspended proof as the CLI without depending on host speed.
+use @vesper/verify-source::boolean_contract::{
+    PostStep, next_post, solve_post, file_report_with_batch, prepass_plan, replay_post_plan,
+    concrete_failure
+};
+use @vesper/verify-source::component_cache::empty;
+use @vesper/verify-source::premise_core::premises;
+use @vesper/verify-source::replay::{Capture, advance_replay};
+use @vesper/coma::contract::{UNKNOWN, VERIFIED, REFUTED};
+use @vesper/coma::receipt_stream::disabled;
+
+const SEARCH: u64 = 4096;
+const TEST_BUDGET_MS: u64 = 3;
+
+test {
+    fn test_annotated_loop_return_replays_after_invariant_checks() -> bool {
+        let source = "fn clear(inout x:bool,y:bool) ensures x { while x invariant y==old(y) decreases if x { 1 } else { 0 } { x=false; }; }";
+        let mut batch = empty();
+        batch.replay.prepass_ms = TEST_BUDGET_MS;
+        let mut receipts = disabled();
+        let mut capture = Capture::Requested;
+        let paused = file_report_with_batch(
+            in source,
+            SEARCH,
+            inout receipts,
+            inout capture,
+            inout batch
+        );
+        let mut slot = Option::None;
+        swap(inout slot, inout batch.pending);
+        let mut checks = match slot {
+            Option::Some(c) => c,
+            Option::None => return false
+        };
+        if paused.status != UNKNOWN
+            || next_post(inout checks, SEARCH, inout receipts, inout batch) != PostStep::PostReady
+        {
+            return false;
+        }
+        if let Option::Some(_) = prepass_plan(in checks, SEARCH) {
+            return false;
+        }
+        let mut evidence = premises(false);
+        let report = solve_post(
+            inout checks,
+            SEARCH,
+            inout receipts,
+            inout capture,
+            inout evidence,
+            inout batch
+        );
+        let mut plan = match replay_post_plan(in checks, SEARCH, Option::Some(report)) {
+            Option::Some(p) => p,
+            Option::None => return false,
+        };
+        match advance_replay(inout plan) {
+            Option::Some(w) =>
+                report.status == REFUTED
+                    && w.unit_result
+                    && w.post_bits == 0
+                    && w.mutable_params == 1,
+            Option::None => false,
+        }
+    }
+
+    fn test_solver_fallback_advances_to_next_function_before_concrete_refutation() -> bool {
+        let source = "fn id(x:bool)->bool ensures result==x {x} fn wrong(x:bool)->bool ensures result {!x}";
+        let mut batch = empty();
+        batch.replay.prepass_ms = TEST_BUDGET_MS;
+        let mut receipts = disabled();
+        let mut capture = Capture::Requested;
+        let paused = file_report_with_batch(
+            in source,
+            SEARCH,
+            inout receipts,
+            inout capture,
+            inout batch
+        );
+        let mut slot = Option::None;
+        swap(inout slot, inout batch.pending);
+        let mut checks = match slot {
+            Option::Some(c) => c,
+            Option::None => return false
+        };
+        if paused.status != UNKNOWN
+            || next_post(inout checks, SEARCH, inout receipts, inout batch) != PostStep::PostReady
+        {
+            return false;
+        }
+        // A missing clock or expiration on id falls through to this proof.
+        let mut evidence = premises(false);
+        if solve_post(
+            inout checks,
+            SEARCH,
+            inout receipts,
+            inout capture,
+            inout evidence,
+            inout batch
+        )
+            .status
+            != VERIFIED
+            || next_post(inout checks, SEARCH, inout receipts, inout batch) != PostStep::PostReady
+        {
+            return false;
+        }
+        let mut plan = match prepass_plan(in checks, SEARCH) {
+            Option::Some(p) => p,
+            Option::None => return false,
+        };
+        if advance_replay(inout plan) != Option::None {
+            return false;
+        }
+        let w = match advance_replay(inout plan) {
+            Option::Some(x) => x,
+            Option::None => return false
+        };
+        let report = concrete_failure(in checks, inout receipts, inout batch);
+        w.bits == 1
+            && !w.result
+            && report.status == REFUTED
+            && source.as_bytes()[w.name_start..w.name_end].eq(in "wrong".as_bytes())
+            && source.as_bytes()[report.start..report.end].eq(in "ensures result".as_bytes())
+    }
+}

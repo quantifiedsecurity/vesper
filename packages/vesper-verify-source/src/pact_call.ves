@@ -355,17 +355,22 @@ pub fn read(
                 Option::None => return bad,
             };
             let rows = shl(1, wrapping_u32(m.arity));
-            let table = match self::pact_law::interpret(
-                in l,
-                in self::pact_contract::BODY,
-                m.arity,
-                rows,
-                m.c.pre,
-                budget,
-                inout receipts
-            ) {
+            let table = match concrete_results(in l, m.arity, m.c.pre, budget) {
                 Option::Some(v) => v,
-                Option::None => return unlocated(UNKNOWN),
+                Option::None =>
+                    match self::pact_law::interpret(
+                        in l,
+                        in self::pact_contract::BODY,
+                        m.arity,
+                        rows,
+                        m.c.pre,
+                        budget,
+                        inout receipts
+                    )
+                {
+                    Option::Some(v) => v,
+                    Option::None => return unlocated(UNKNOWN),
+                }
             };
             let exact = Contract {
                 pre: m.c.pre,
@@ -390,4 +395,48 @@ pub fn read(
         }
     }
     unlocated(VERIFIED)
+}
+
+// Distinguish an insufficient summary from a real postcondition failure by
+// executing the concrete implementation on every admissible Boolean input.
+// This table is diagnostic evidence and cannot establish the caller's proof.
+fn concrete_results(
+    in low: @vesper/place-ir-lower::lower::L,
+    arity: u64,
+    pre: u64,
+    budget: u64
+) -> Option[u64] {
+    if arity > MAX_BOOLEAN_PARAMETERS {
+        return Option::None;
+    }
+    let entry = low.ctx.names.lookup(in self::pact_contract::BODY.as_bytes());
+    let runtime = @vesper/run-input::lowered_replay_input(
+        in low,
+        entry,
+        @vesper/run-input::DEFAULT_REPLAY_FUEL
+    )?;
+    let rows = shl(1, wrapping_u32(arity));
+    let mut remaining = budget;
+    let mut table: u64 = 0;
+    for row in 0..rows {
+        if !self::replay::bit(pre, row) {
+            continue;
+        }
+        if remaining == 0 {
+            return Option::None;
+        }
+        remaining = wrapping_sub(remaining, 1);
+        let mut args = ChunkSeq::new[u64]();
+        for i in 0..arity {
+            args.push(if self::replay::bit(row, i) { 1 } else { 0 });
+        }
+        let (value, block) = @vesper/run-input::run_boolean(
+            in runtime.as_slice(),
+            in args.as_slice()
+        )?;
+        if value {
+            table = table | shl(1, wrapping_u32(row));
+        }
+    }
+    Option::Some(table)
 }

@@ -1,0 +1,99 @@
+use @vesper/coma::contract::{REFUTED, VERIFIED, WEAK_INVARIANT};
+use @vesper/coma::receipt_stream::disabled;
+use @vesper/verify-source::boolean_contract::file_report_with_replay;
+use @vesper/verify-source::replay::Capture;
+use @vesper/verify-source::word_replay::{argument, slice_argument};
+
+const BUDGET: u64 = 4096;
+
+test {
+    fn test_unit_call_observes_the_written_root() -> bool {
+        let src = "fn wrong(inout x:bool) ensures x==old(x) {x=!x;}";
+        let mut c = Capture::Requested;
+        let mut receipts = disabled();
+        let r = file_report_with_replay(in src, BUDGET, inout receipts, inout c);
+        match c {
+            Capture::Recorded(w) =>
+                r.status == REFUTED
+                    && w.unit_result
+                    && w.mutable_params == 1
+                    && w.bits == 0
+                    && w.post_bits == 1
+                    && w.allowed_post == 1,
+            _ => false,
+        }
+    }
+
+    fn test_poststate_and_return_use_distinct_output_bits() -> bool {
+        let src = "fn wrong(inout x:bool,y:bool)->bool requires y ensures x==old(x) && result {x=!x;y}";
+        let mut c = Capture::Requested;
+        let mut receipts = disabled();
+        let r = file_report_with_replay(in src, BUDGET, inout receipts, inout c);
+        match c {
+            Capture::Recorded(w) =>
+                r.status == REFUTED
+                    && !w.unit_result
+                    && w.result
+                    && w.mutable_params == 1
+                    && w.bits == 2
+                    && w.post_bits == 3
+                    && w.allowed_post == 4,
+            _ => false,
+        }
+    }
+
+    fn test_borrowed_chunk_sequence_replays_with_its_checked_type() -> bool {
+        let src = "fn wrong(in xs:ChunkSeq[u64])->u64 eff [] requires xs.len()==3 ensures result==0 {xs.len()}";
+        let mut c = Capture::Requested;
+        let mut receipts = disabled();
+        let r = file_report_with_replay(in src, BUDGET, inout receipts, inout c);
+        match c {
+            Capture::RecordedWord(w) =>
+                r.status == REFUTED
+                    && w.chunk_params == 1
+                    && slice_argument(w, 0)
+                    && argument(w, 0) == 3
+                    && w.result == 3,
+            _ => false,
+        }
+    }
+
+    fn test_borrowed_chunk_sequence_localizes_the_weak_invariant() -> bool {
+        let src = "fn down(in xs:ChunkSeq[u64])->u64 requires xs.len()==3 ensures result==0 {let mut i:u64=xs.len();while i>0 invariant i==i decreases i {if i==5 {return i;};i=wrapping_sub(i,1);};i}";
+        let mut c = Capture::Requested;
+        let mut receipts = disabled();
+        let r = file_report_with_replay(in src, BUDGET, inout receipts, inout c);
+        r.status == WEAK_INVARIANT
+            && src.as_bytes()[r.start..r.end].eq(in "invariant i==i".as_bytes())
+            && c == Capture::Requested
+    }
+
+    fn test_nested_effectful_calls_observe_updated_handler_state() -> bool {
+        let src = "linear effect Feed {fn read()->u64;} fn next()->u64 eff [Feed] {Feed::read()} fn wrong(x:u64)->u64 ensures result==0 {handle Feed state s=3u64 in {let a=next();let b=next();a+%b} with {return (value,final_state)=>value,read(previous,resume)=>resume(previous,7u64),}}";
+        let mut c = Capture::Requested;
+        let mut receipts = disabled();
+        let r = file_report_with_replay(in src, BUDGET, inout receipts, inout c);
+        match c {
+            Capture::RecordedWord(w) => r.status == REFUTED && w.result == 10,
+            _ => false,
+        }
+    }
+
+    fn test_correct_effectful_postcondition_has_no_counterexample() -> bool {
+        let src = "linear effect Feed {fn read()->u64;} fn next()->u64 eff [Feed] {Feed::read()} fn good(x:u64)->u64 ensures result==10 {handle Feed state s=3u64 in {let a=next();let b=next();a+%b} with {return (value,final_state)=>value,read(previous,resume)=>resume(previous,7u64),}}";
+        let mut c = Capture::Requested;
+        let mut receipts = disabled();
+        let r = file_report_with_replay(in src, BUDGET, inout receipts, inout c);
+        r.status == VERIFIED && c == Capture::Requested
+    }
+
+    fn test_weak_invariant_admits_an_unreachable_effectful_return() -> bool {
+        let src = "linear effect Feed {fn read()->u64;} fn down(n:u64)->u64 requires n==3 ensures result==0 {let mut i:u64=n;while i>0 invariant i==i decreases i {if i==5 {return handle Feed in {Feed::read()} with {return y=>y,read(resume)=>resume(5u64),};};i=wrapping_sub(i,1);};i}";
+        let mut c = Capture::Requested;
+        let mut receipts = disabled();
+        let r = file_report_with_replay(in src, BUDGET, inout receipts, inout c);
+        r.status == WEAK_INVARIANT
+            && src.as_bytes()[r.start..r.end].eq(in "invariant i==i".as_bytes())
+            && c == Capture::Requested
+    }
+}

@@ -1,0 +1,130 @@
+// Bit-parallel path conditions for small acyclic Boolean functions. The
+// scheduler uses them only to select inputs for concrete runtime execution.
+use @vesper/place-ir::Term;
+use @vesper/place-ir-lower::lower::L;
+use @vesper/coma::place_dag::branch_guards;
+use @vesper/coma::recipe::{Formula, atom, formula_new};
+use @vesper/coma::{ATOM, NOT, AND, OR, IMPLIES};
+use @vesper/front::util::shl;
+use self::{MAX_BOOLEAN_PARAMETERS, PARAMETER_WORDS};
+
+const MAX_GUIDED_BLOCKS: u64 = 12;
+const MAX_GUIDED_INSTRUCTIONS: u64 = 32;
+const BRANCH_EXITS: u64 = 2;
+
+fn input_column(input: u64, rows: u64) -> u64 {
+    let mut column: u64 = 0;
+    let bit = shl(1, wrapping_u32(input));
+    for row in 0..rows {
+        if row & bit != 0 {
+            column = column | shl(1, wrapping_u32(row));
+        }
+    }
+    column
+}
+
+// Input atoms occupy the first arity nodes. Any other atom in the unrelaxed
+// DAG is internal to a constant tautology and may be assigned false.
+fn tables(in formula: Formula, arity: u64) -> Option[ChunkSeq[u64]] {
+    let rows = shl(1, wrapping_u32(arity));
+    let all = wrapping_sub(shl(1, wrapping_u32(rows)), 1);
+    let mut values = ChunkSeq::new[u64]();
+    for i in 0..formula.tags.len() {
+        let tag = formula.tags.try_get(i)?;
+        let value = if tag == ATOM {
+            if i < arity { input_column(i, rows) } else { 0 }
+        } else {
+            let a = values.try_get(formula.a.try_get(i)?)?;
+            if tag == NOT {
+                a ^ all
+            } else {
+                let b = values.try_get(formula.b.try_get(i)?)?;
+                if tag == AND {
+                    a & b
+                } else if tag == OR {
+                    a | b
+                } else if tag == IMPLIES {
+                    (all ^ a) | b
+                } else {
+                    return Option::None;
+                }
+            }
+        };
+        values.push(value);
+    }
+    Option::Some(values)
+}
+
+pub fn partitions(in lowered: L, function: u64, arity: u64) -> Option[ChunkSeq[u64]] {
+    let f = lowered.program.function(function);
+    if f.bc > MAX_GUIDED_BLOCKS || arity > MAX_BOOLEAN_PARAMETERS {
+        return Option::None;
+    }
+    let mut total: u64 = 0;
+    let mut conditional = false;
+    for i in 0..f.bc {
+        let block = lowered.program.block(wrapping_add(f.b0, i));
+        total = wrapping_add(total, block.ic);
+        conditional = conditional || block.term == Term::Branch;
+    }
+    if !conditional || total > MAX_GUIDED_INSTRUCTIONS {
+        return Option::None;
+    }
+    let mut formula = formula_new();
+    let mut roots = ChunkSeq::new[u64]();
+    let mut nodes = ChunkSeq::new[u64]();
+    for i in 0..arity {
+        let name = wrapping_add(wrapping_add(f.ha, 1), wrapping_mul(i, PARAMETER_WORDS));
+        roots.push(lowered.program.op(name));
+        nodes.push(atom(inout formula)?);
+    }
+    let guards = branch_guards(
+        in lowered.program,
+        function,
+        in lowered.ctx.names,
+        inout formula,
+        in roots,
+        in nodes
+    )?;
+    let values = tables(in formula, arity)?;
+    let mut masks = ChunkSeq::new[u64]();
+    for guard in guards {
+        masks.push(values.try_get(guard)?);
+    }
+    Option::Some(masks)
+}
+
+pub fn next(in edges: ChunkSeq[u64], pending: u64, completed: u64, rows: u64) -> Option[u64] {
+    // Without branch guidance, exercise both uniform Boolean assignments
+    // early. Preconditions and previous attempts are already removed from pending.
+    if edges.len() == 0 && completed != 0 {
+        let all_true = wrapping_sub(rows, 1);
+        if pending & shl(1, wrapping_u32(all_true)) != 0 {
+            return Option::Some(all_true);
+        }
+    }
+    let mut choices = pending;
+    let mut end = edges.len();
+    while end >= BRANCH_EXITS && completed != 0 {
+        end = wrapping_sub(end, BRANCH_EXITS);
+        let yes = edges.try_get(end)?;
+        let no = edges.try_get(wrapping_add(end, 1))?;
+        let sibling = if completed & yes != 0 && completed & no == 0 {
+            no
+        } else if completed & no != 0 && completed & yes == 0 {
+            yes
+        } else {
+            0
+        };
+        if sibling & pending != 0 {
+            choices = sibling & pending;
+            break;
+        }
+    }
+    for row in 0..rows {
+        if choices & shl(1, wrapping_u32(row)) != 0 {
+            return Option::Some(row);
+        }
+    }
+    Option::None
+}

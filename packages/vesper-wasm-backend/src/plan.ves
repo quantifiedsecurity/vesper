@@ -24,7 +24,7 @@ use @vesper/check-data::world::{Adt, Known, Variant, World, set_by_symbol, world
 use @vesper/check-data::input::{Ctx};
 use self::host::{
     HOST_CLOCK, HOST_STDOUT, HOST_TRACE, HOST_ENV, HOST_FS, HOST_PROC, HOST_VCL, HOST_BLAKE3,
-    HOST_HYBRID_COMMANDS
+    HOST_HYBRID_COMMANDS, HOST_PROC_CLOCK, PROC_CLOCK_READ
 };
 use self::err::{
     WErr, E_OPEN_ENTRY_ROW, E_INVALID_HOST_CAPABILITY, E_UNHANDLED_ENTRY_EFFECT,
@@ -745,9 +745,7 @@ pub struct Plan {
     // every dynamic evidence key, in byte order
     keys: ChunkSeq[u32],
     max_arity: u64,
-    // host capabilities, sorted: 0 Stdout, 1 Clock, 2 Trace, 3 the
-    // StdEnv library, 4 the StdFs library, 5 the StdProcess library
-    // (`host::HOST_ENV`, `HOST_FS`, `HOST_PROC`)
+    // Host capabilities and reachable imports, encoded by host::HOST_*.
     host: ChunkSeq[u8],
     handlers: ChunkSeq[Handler],
     clauses: ChunkSeq[HClause],
@@ -1068,11 +1066,9 @@ fn capabilities(inout ctx: Cx, inout r#out: ChunkSeq[u8], entry: u32) eff [Fail[
             continue;
         }
         // The standard I/O libraries become WASI calls (src/host.ves).
-        // StdProcess has no functions on WASI (@vesper-std/process's
-        // src-wasip2 refuses every start itself), so it imports nothing;
-        // nor does HybridCommands (@vesper/driver-engines' src-wasip2
-        // refuses every engine, #1996), nor EbpfSys (@vesper/ebpf-load's
-        // src-wasip2 declines every load, #2833).
+        // StdProcess imports the monotonic clock only when called.
+        // HybridCommands and EbpfSys decline native-only operations in
+        // their WASI libraries (#1996, #2833).
         // Cranelift calls are imports of `vesper:cranelift/vcl` (#2210).
         if effect.name == ctx.syms.ffi_env
             || effect.name == ctx.syms.ffi_fs
@@ -1417,6 +1413,7 @@ pub fn empty_plan() -> Plan {
 
 pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]] {
     let entry = ctx.facts.entry;
+    let proc_clock = ctx.names.lookup(in PROC_CLOCK_READ.as_bytes());
     let mut p_insts = ChunkSeq::new[Inst]();
     let mut p_vkeys = ChunkSeq::new[u32]();
     let mut p_vvals = ChunkSeq::new[u32]();
@@ -1588,6 +1585,12 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
                 if instr.op == Op::Call {
                     let callee = n32(ctx.ir.word(instr.a));
                     if ctx.ir.find(callee) == 0 {
+                        if callee == proc_clock
+                            && has_host(in p_host, HOST_PROC)
+                            && !has_host(in p_host, HOST_PROC_CLOCK)
+                        {
+                            p_host.push(HOST_PROC_CLOCK);
+                        }
                         continue;
                     }
                     // callee, args (n, n x 4), types (n, ...), capability

@@ -1,0 +1,80 @@
+"""Measure the production counterexample prepass inside a warm Wasm component."""
+
+load("./lib/bazel_exec.axl", "executable")
+load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
+
+_PACKAGE = "packages/vesper-verify-source/bench"
+_BUDGETS_MS = [1, 3, 5]
+_SCENARIOS = ["nested-first-row", "five-bools-last-row", "five-bools-no-witness", "captured-closure", "five-bools-interior"]
+_NS_PER_MS = 1000000
+_P95 = 95
+_PERCENT = 100
+
+def _summarize(samples, budget):
+    prepared = []
+    elapsed = []
+    hits = 0
+    for row in samples.rstrip(";").split(";"):
+        fields = row.split(",")
+        if len(fields) != 3:
+            fail("Invalid concolic benchmark result: " + row)
+        setup, total, found = [int(field) for field in fields]
+        if setup > total or found not in [0, 1]:
+            fail("Invalid timing or witness marker: " + row)
+        prepared.append(setup)
+        elapsed.append(total)
+        hits += found
+    elapsed = sorted(elapsed)
+    n = len(elapsed)
+    return {
+        "samples": n,
+        "witnesses": hits,
+        "preparation_median_ns": sorted(prepared)[n // 2],
+        "preparation_over_budget": len([t for t in prepared if t >= budget * _NS_PER_MS]),
+        "median_ns": elapsed[n // 2],
+        "p95_ns": elapsed[(n * _P95 + _PERCENT - 1) // _PERCENT - 1],
+        "maximum_ns": elapsed[-1],
+        "max_overrun_ns": max(0, elapsed[-1] - budget * _NS_PER_MS),
+        "over_budget": len([t for t in elapsed if t > budget * _NS_PER_MS]),
+    }
+
+def _run(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    args = ctx.args.tool_args
+    if len(args) > 1:
+        fail("usage: aspect benchmark concolic -- [STAGE2_COMPILER]")
+    compiler = root_path(ctx.std.env.current_dir(), args[0]) if args else executable(ctx, root, "//:stage2_compiler")
+    aspect = ctx.std.env.current_exe()
+    wasmtime = capture(ctx, aspect, ["bootstrap", "stage2", "--", "which"], root).strip()
+    work = scratch_dir(ctx, "vesper-concolic-bench-")
+    component = work + "/bench.wasm"
+    artifact = work + "/bench.cwasm"
+    run = ["bootstrap", "stage2", "--", "run"]
+    if compiler.endswith(".cwasm"):
+        run.append("--precompiled")
+    probe = work + "/clock.wasm"
+    check(ctx, aspect, run + [compiler, _PACKAGE, probe, "clock_probe"], root)
+    if capture(ctx, wasmtime, ["run", "--invoke", "main()", probe], root).strip() != "true":
+        fail("The process-only WASI monotonic clock did not advance")
+    check(ctx, aspect, run + [compiler, _PACKAGE, component], root)
+    check(ctx, wasmtime, ["compile", component, "-o", artifact], root)
+    rows = []
+    for scenario, name in enumerate(_SCENARIOS):
+        for budget in _BUDGETS_MS:
+            result = capture(ctx, wasmtime, [
+                "run", "--allow-precompiled", "--invoke", "main(%d,%d)" % (scenario, budget), artifact,
+            ], root)
+            row = _summarize(json.decode(result), budget)
+            row["budget_ms"] = budget
+            row["scenario"] = name
+            rows.append(row)
+    ctx.std.io.stdout.write(json.encode({"wasmtime": capture(ctx, wasmtime, ["--version"], root).strip(), "results": rows}) + "\n")
+    return 0
+
+concolic = task(
+    group = ["benchmark"],
+    kind = "concolic",
+    summary = "Measure warm prepass deadlines and witness yield",
+    implementation = _run,
+    args = {"tool_args": args.trailing_var_args(description = "Optional Stage 2 .wasm or .cwasm compiler built from this checkout.")},
+)

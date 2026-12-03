@@ -1,0 +1,256 @@
+// Concrete verifier inputs and resumable execution on the ordinary evaluator.
+use @vesper/check-data::util::{add, inc, w};
+use @vesper/check-data::types::{TyKind, TyPass};
+use self::machine::{
+    M, En, func, param, clear_entry_arguments, drive_entry, begin_entry, entry_step, bool_val,
+    NONE64, T_BOOL, T_TUPLE, Sl, grow, int_kind, int_val, new_seq, new_slice, push_item
+};
+
+use self::arith::{K_U8, K_U16, K_U32, K_U64, fits};
+
+fn unsigned_kind(kind: u8) -> bool {
+    kind == K_U8 || kind == K_U16 || kind == K_U32 || kind == K_U64
+}
+
+// Execute with concrete unsigned arguments using the checked parameter types
+// and the same invoke and step path as an ordinary evaluator entry.
+pub fn drive_unsigned(inout machine: M, in inputs: Slice[u64]) -> Option[u64] {
+    drive_word_args(inout machine, in inputs, 0)
+}
+
+pub const MAX_REPLAY_SLICE_ELEMENTS: u64 = 4096;
+const MAX_REPLAY_ARGUMENT_MASK_BITS: u64 = 64;
+
+// Slice arguments are zero filled; their entries in inputs carry lengths.
+pub fn drive_word_args(inout machine: M, in inputs: Slice[u64], slices: u64) -> Option[u64] {
+    if machine.declined || machine.failed {
+        return Option::None;
+    }
+    let f = func(in machine, machine.entry);
+    if f.param_count != inputs.len()
+        || (slices != 0
+            && (inputs.len() >= MAX_REPLAY_ARGUMENT_MASK_BITS
+                || wrapping_shr_u64(slices, wrapping_u32(inputs.len())) != 0))
+    {
+        return Option::None;
+    }
+    clear_entry_arguments(inout machine);
+    let mut available_elements = MAX_REPLAY_SLICE_ELEMENTS;
+    for i in 0..inputs.len() {
+        let p = param(in machine, add(f.param_start, i));
+        if p.pass != widen_u64(TyPass::In) {
+            return Option::None;
+        }
+        let input = inputs.try_get(i)?;
+        let value = if wrapping_shr_u64(slices, wrapping_u32(i)) & 1 != 0 {
+            let ty = machine.ctx.types.node(p.ty);
+            if ty.kind != TyKind::Named
+                || (ty.name != machine.ctx.world.k.slice
+                    && ty.name != machine.ctx.world.k.chunk_seq)
+                || ty.n != 1
+                || input > available_elements
+            {
+                return Option::None;
+            }
+            let element = machine.ctx.types.arg(p.ty, 0);
+            let kind = int_kind(inout machine, element);
+            if !unsigned_kind(kind) {
+                return Option::None;
+            }
+            available_elements = wrapping_sub(available_elements, input);
+            let seq = new_seq(inout machine);
+            grow(inout machine, seq.payload, input);
+            let zero = int_val(kind, 0);
+            for j in 0..input {
+                push_item(inout machine, seq.payload, zero);
+            }
+            if ty.name == machine.ctx.world.k.chunk_seq {
+                seq
+            } else {
+                new_slice(inout machine, Sl { seq: seq.payload, start: 0, len: input })
+            }
+        } else {
+            let kind = int_kind(inout machine, p.ty);
+            let v = widen_i128(input);
+            if !unsigned_kind(kind) || !fits(kind, v) {
+                return Option::None;
+            }
+            int_val(kind, v)
+        };
+        machine.arg_vals.push(value);
+    }
+    drive_entry(inout machine);
+    if machine.failed || machine.declined || !unsigned_kind(machine.ret_value.tag) {
+        Option::None
+    } else {
+        Option::Some(machine.ret_value.payload)
+    }
+}
+
+// Return the entry's actual result and the local block that returned it.
+// Calls run through the ordinary frames and consume the same fuel as drive().
+pub fn drive_boolean(inout machine: M, in inputs: Slice[u64]) -> Option[(bool, u64)] {
+    let observation = drive_boolean_state(inout machine, in inputs, 0, false)?;
+    Option::Some((observation.result, observation.block))
+}
+
+pub copy struct BooleanReturn {
+    pub result: bool,
+    pub block: u64,
+    pub final_args: u64
+}
+
+// Mutable entry arguments need real caller-owned cells. They survive the
+// entry activation's return, including calls that reborrow a root further.
+pub fn drive_boolean_state(
+    inout machine: M,
+    in inputs: Slice[u64],
+    mutable_params: u64,
+    unit_result: bool
+) -> Option[BooleanReturn] {
+    let first_cell = boolean_inputs(inout machine, in inputs, mutable_params)?;
+    drive_entry(inout machine);
+    boolean_return(in machine, inputs.len(), first_cell, mutable_params, unit_result)
+}
+
+fn boolean_inputs(inout machine: M, in inputs: Slice[u64], mutable_params: u64) -> Option[u64] {
+    if machine.declined
+        || machine.failed
+        || inputs.len() >= MAX_REPLAY_ARGUMENT_MASK_BITS
+        || wrapping_shr_u64(mutable_params, wrapping_u32(inputs.len())) != 0
+    {
+        return Option::None;
+    }
+    let f = func(in machine, machine.entry);
+    if f.param_count != inputs.len() {
+        return Option::None;
+    }
+    clear_entry_arguments(inout machine);
+    let empty_path = if mutable_params != 0 {
+        let segments = ChunkSeq::new[u32]();
+        machine.program.add_path(in segments)
+    } else {
+        0
+    };
+    let first_cell = machine.cells.len();
+    for i in 0..inputs.len() {
+        let p = param(in machine, add(f.param_start, i));
+        let ty = machine.ctx.types.node(p.ty);
+        let value = inputs.try_get(i)?;
+        let mutable = (wrapping_shr_u64(mutable_params, wrapping_u32(i)) & 1) != 0;
+        let pass: u8 = if mutable { TyPass::Inout } else { TyPass::In };
+        if ty.kind != TyKind::Named
+            || ty.name != machine.ctx.world.k.bool_
+            || ty.n != 0
+            || p.pass != widen_u64(pass)
+            || value > 1
+        {
+            return Option::None;
+        }
+        let v = bool_val(value != 0);
+        machine.arg_vals.push(v);
+        if mutable_params != 0 {
+            let cell = machine.cells.len();
+            machine.cells.push(v);
+            machine.env.push(En { name: p.name, cell: cell, seg_start: 0, seg_count: 0 });
+            machine.arg_roots.push(if mutable { inc(w(p.name)) } else { 0 });
+            machine.arg_paths.push(empty_path);
+        }
+    }
+    Option::Some(first_cell)
+}
+
+fn boolean_return(
+    in machine: M,
+    arity: u64,
+    first_cell: u64,
+    mutable_params: u64,
+    unit_result: bool
+) -> Option[BooleanReturn] {
+    let f = func(in machine, machine.entry);
+    let block = wrapping_sub(machine.frame.block, f.first_block);
+    if machine.failed
+        || machine.declined
+        || machine.frame.func_index != machine.entry
+        || block >= machine.program.function(machine.entry).bc
+    {
+        return Option::None;
+    }
+    let result = machine.ret_value;
+    if unit_result {
+        if result.tag != T_TUPLE || result.payload != NONE64 {
+            return Option::None;
+        }
+    } else if result.tag != T_BOOL {
+        return Option::None;
+    }
+    let mut final_args: u64 = 0;
+    if mutable_params != 0 {
+        for i in 0..arity {
+            let v = machine.cells.try_get(add(first_cell, i))?;
+            if v.tag != T_BOOL {
+                return Option::None;
+            }
+            final_args = final_args | wrapping_shl_u64(v.payload, wrapping_u32(i));
+        }
+    }
+    Option::Some(BooleanReturn {
+        result: !unit_result && result.payload != 0,
+        block: block,
+        final_args: final_args
+    })
+}
+
+// Own the actual evaluator stack between clock checks, including heap cells,
+// captured environments and active effect handlers.
+pub struct BooleanExecution {
+    machine: M,
+    arity: u64,
+    first_cell: u64,
+    mutable_params: u64,
+    unit_result: bool
+}
+
+pub copy enum BooleanStep {
+    RunningBoolean,
+    DeclinedBoolean,
+    ReturnedBoolean(BooleanReturn)
+}
+
+pub fn boolean_execution(
+    sink initial: M,
+    in inputs: Slice[u64],
+    mutable_params: u64,
+    unit_result: bool
+) -> Option[BooleanExecution] {
+    let mut machine = initial;
+    let first_cell = boolean_inputs(inout machine, in inputs, mutable_params)?;
+    begin_entry(inout machine);
+    Option::Some(BooleanExecution {
+        machine: machine,
+        arity: inputs.len(),
+        first_cell: first_cell,
+        mutable_params: mutable_params,
+        unit_result: unit_result
+    })
+}
+
+// One quantum consumes at most this many ordinary CEK steps. A result or
+// decline terminates the execution; an exhausted slice can be continued.
+pub fn step_boolean_execution(inout execution: BooleanExecution, steps: u64) -> BooleanStep {
+    for i in 0..steps {
+        if entry_step(inout execution.machine) {
+            return match boolean_return(
+                in execution.machine,
+                execution.arity,
+                execution.first_cell,
+                execution.mutable_params,
+                execution.unit_result
+            ) {
+                Option::Some(observed) => BooleanStep::ReturnedBoolean(observed),
+                Option::None => BooleanStep::DeclinedBoolean,
+            };
+        }
+    }
+    BooleanStep::RunningBoolean
+}

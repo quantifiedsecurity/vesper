@@ -147,10 +147,10 @@ const P_DIV_ZERO: u8 = 2;
 const P_INDEX: u8 = 4;
 
 // Effect-table site kinds (run_words.rs `sites`).
-const SITE_HANDLE: u64 = 1;
-const SITE_EFFECT_CALL: u64 = 2;
+pub const SITE_HANDLE: u64 = 1;
+pub const SITE_EFFECT_CALL: u64 = 2;
 const SITE_TRY: u64 = 3;
-const SITE_CLOSURE: u64 = 4;
+pub const SITE_CLOSURE: u64 = 4;
 const SITE_DYN_CALL: u64 = 5;
 const SITE_STUB_CALL: u64 = 6;
 const SITE_BOX: u64 = 7;
@@ -209,7 +209,7 @@ pub copy struct Fr {
     serial: u64,
 }
 
-copy struct En {
+pub copy struct En {
     name: u32,
     cell: u64,
     seg_start: u64,
@@ -218,7 +218,7 @@ copy struct En {
 
 // A function: its parameters `params[param_start..param_start+param_count]`,
 // its value count, its first block and whether `scan` reached it.
-copy struct Fi {
+pub copy struct Fi {
     name: u32,
     param_start: u64,
     param_count: u64,
@@ -227,7 +227,7 @@ copy struct Fi {
     reached: bool,
 }
 
-copy struct Pm {
+pub copy struct Pm {
     name: u32,
     pass: u64,
     ty: u32,
@@ -688,14 +688,14 @@ const CO_ALIAS_COUNT: u64 = 1;
 const CLOSURE_EVAL_STEPS: u64 = 1;
 // Handle flags: the expression has a type (a `Frame::Coerce`); a state;
 // the state initializer has a type.
-const FLAG_COERCE: u64 = 1;
-const FLAG_STATE: u64 = 2;
-const FLAG_INIT_COERCE: u64 = 4;
+pub const FLAG_COERCE: u64 = 1;
+pub const FLAG_STATE: u64 = 2;
+pub const FLAG_INIT_COERCE: u64 = 4;
 // Pattern words: `_`, or a pattern the machine does not bind; a return
 // pattern may be a pair, whose two patterns follow.
-const PAT_WILD: u64 = 0;
+pub const PAT_WILD: u64 = 0;
 const PAT_OTHER: u64 = 18446744073709551615;
-const PAT_PAIR: u64 = 18446744073709551614;
+pub const PAT_PAIR: u64 = 18446744073709551614;
 // A state handler's `Eval` of its `$handler_init` name and the pop of
 // its `Frame::HandleState`.
 const STATE_INIT_STEPS: u64 = 2;
@@ -1869,7 +1869,7 @@ fn ctor_of(inout machine: M, sym: u32) -> u32 {
 
 // ----- types -------------------------------------------------------------------
 
-fn int_kind(inout machine: M, ty: u32) -> u8 {
+pub fn int_kind(inout machine: M, ty: u32) -> u8 {
     let ty_index = w(ty);
     let cached = u8_at(in machine.type_kinds, ty_index);
     if ty_index < machine.type_kinds.len() && cached != TK_UNSEEN {
@@ -4233,7 +4233,7 @@ fn get(inout machine: M, id: u64) -> Val {
     value
 }
 
-fn func(in machine: M, func_index: u64) -> Fi {
+pub fn func(in machine: M, func_index: u64) -> Fi {
     match machine.fns.try_get(func_index) {
         Option::Some(found) => found,
         Option::None =>
@@ -4248,7 +4248,7 @@ fn func(in machine: M, func_index: u64) -> Fi {
     }
 }
 
-fn param(in machine: M, index: u64) -> Pm {
+pub fn param(in machine: M, index: u64) -> Pm {
     match machine.params.try_get(index) {
         Option::Some(found) => found,
         Option::None => Pm { name: 0, pass: 0, ty: 0 },
@@ -5346,7 +5346,7 @@ fn resume(inout machine: M) -> bool {
 
 // `Runtime::run` of the entry with no arguments: the value's text in
 // `message`, or the error in `message` with `failed`.
-fn clear_entry_arguments(inout machine: M) {
+pub fn clear_entry_arguments(inout machine: M) {
     machine.arg_vals.clear();
     machine.arg_elems.clear();
     machine.arg_roots.clear();
@@ -5360,139 +5360,43 @@ pub fn drive(inout machine: M) {
     drive_entry(inout machine);
 }
 
-fn unsigned_kind(kind: u8) -> bool {
-    kind == K_U8 || kind == K_U16 || kind == K_U32 || kind == K_U64
-}
-
-// Execute with concrete unsigned arguments using the checked parameter types
-// and the same invoke and step path as an ordinary evaluator entry.
-pub fn drive_unsigned(inout machine: M, in inputs: Slice[u64]) -> Option[u64] {
-    drive_word_args(inout machine, in inputs, 0)
-}
-
-pub const MAX_REPLAY_SLICE_ELEMENTS: u64 = 4096;
-const MAX_REPLAY_ARGUMENT_MASK_BITS: u64 = 64;
-
-// Slice arguments are zero filled; their entries in inputs carry lengths.
-pub fn drive_word_args(inout machine: M, in inputs: Slice[u64], slices: u64) -> Option[u64] {
-    if machine.declined || machine.failed {
-        return Option::None;
-    }
-    let f = func(in machine, machine.entry);
-    if f.param_count != inputs.len()
-        || (slices != 0
-            && (inputs.len() >= MAX_REPLAY_ARGUMENT_MASK_BITS
-                || wrapping_shr_u64(slices, wrapping_u32(inputs.len())) != 0))
-    {
-        return Option::None;
-    }
-    clear_entry_arguments(inout machine);
-    let mut available_elements = MAX_REPLAY_SLICE_ELEMENTS;
-    for i in 0..inputs.len() {
-        let p = param(in machine, add(f.param_start, i));
-        if p.pass != widen_u64(TyPass::In) {
-            return Option::None;
-        }
-        let input = inputs.try_get(i)?;
-        let value = if wrapping_shr_u64(slices, wrapping_u32(i)) & 1 != 0 {
-            let ty = machine.ctx.types.node(p.ty);
-            if ty.kind != TyKind::Named
-                || ty.name != machine.ctx.world.k.slice
-                || ty.n != 1
-                || input > available_elements
-            {
-                return Option::None;
-            }
-            let element = machine.ctx.types.arg(p.ty, 0);
-            let kind = int_kind(inout machine, element);
-            if !unsigned_kind(kind) {
-                return Option::None;
-            }
-            available_elements = wrapping_sub(available_elements, input);
-            let seq = new_seq(inout machine);
-            grow(inout machine, seq.payload, input);
-            let zero = int_val(kind, 0);
-            for j in 0..input {
-                push_item(inout machine, seq.payload, zero);
-            }
-            new_slice(inout machine, Sl { seq: seq.payload, start: 0, len: input })
-        } else {
-            let kind = int_kind(inout machine, p.ty);
-            let v = widen_i128(input);
-            if !unsigned_kind(kind) || !fits(kind, v) {
-                return Option::None;
-            }
-            int_val(kind, v)
-        };
-        machine.arg_vals.push(value);
-    }
-    drive_entry(inout machine);
-    if machine.failed || machine.declined || !unsigned_kind(machine.ret_value.tag) {
-        Option::None
-    } else {
-        Option::Some(machine.ret_value.payload)
-    }
-}
-
-// Return the entry's actual result and the local block that returned it.
-// Calls run through the ordinary frames and consume the same fuel as drive().
-pub fn drive_boolean(inout machine: M, in inputs: Slice[u64]) -> Option[(bool, u64)] {
-    if machine.declined || machine.failed {
-        return Option::None;
-    }
-    let f = func(in machine, machine.entry);
-    if f.param_count != inputs.len() {
-        return Option::None;
-    }
-    clear_entry_arguments(inout machine);
-    for i in 0..inputs.len() {
-        let p = param(in machine, add(f.param_start, i));
-        let ty = machine.ctx.types.node(p.ty);
-        let value = inputs.try_get(i)?;
-        if ty.kind != TyKind::Named
-            || ty.name != machine.ctx.world.k.bool_
-            || ty.n != 0
-            || p.pass != widen_u64(TyPass::In)
-            || value > 1
-        {
-            return Option::None;
-        }
-        machine.arg_vals.push(bool_val(value != 0));
-    }
-    drive_entry(inout machine);
-    let block = wrapping_sub(machine.frame.block, f.first_block);
-    if machine.failed
-        || machine.declined
-        || machine.ret_value.tag != T_BOOL
-        || machine.frame.func_index != machine.entry
-        || block >= machine.program.function(machine.entry).bc
-    {
-        Option::None
-    } else {
-        Option::Some((machine.ret_value.payload != 0, block))
-    }
-}
-
-fn drive_entry(inout machine: M) {
+pub fn begin_entry(inout machine: M) {
     machine.frame = fr_zero();
     invoke(inout machine, machine.entry);
     machine.control = C_IR;
+}
+
+// A true result denotes a completed or failed entry. The ordinary driver
+// and optional resumable replay share dispatch, fuel and unwinding.
+pub fn entry_step(inout machine: M) -> bool {
+    if machine.failed || machine.declined {
+        return true;
+    }
+    if machine.fuel == 0 {
+        fail(inout machine, "execution fuel exhausted");
+        return true;
+    }
+    machine.fuel = wrapping_sub(machine.fuel, 1);
+    if machine.control == C_IR {
+        step(inout machine);
+    } else if machine.control == C_INSTALL {
+        install(inout machine);
+    } else {
+        let running = resume(inout machine);
+        return running == false;
+    }
+    false
+}
+
+pub fn drive_entry(inout machine: M) {
+    begin_entry(inout machine);
     loop {
-        if machine.failed || machine.declined {
-            return;
-        }
-        if machine.fuel == 0 {
-            fail(inout machine, "execution fuel exhausted");
-            return;
-        }
-        machine.fuel = wrapping_sub(machine.fuel, 1);
-        if machine.control == C_IR {
-            step(inout machine);
-        } else if machine.control == C_INSTALL {
-            install(inout machine);
-        } else if !resume(inout machine) {
+        if entry_step(inout machine) {
             break;
         }
+    }
+    if machine.failed || machine.declined {
+        return;
     }
     machine.message.clear();
     let value = machine.ret_value;
@@ -5762,7 +5666,7 @@ pub fn new_seq(inout machine: M) -> Val {
     Val { tag: T_SEQ, payload: id }
 }
 
-fn new_slice(inout machine: M, view: Sl) -> Val {
+pub fn new_slice(inout machine: M, view: Sl) -> Val {
     let id = machine.slices.len();
     machine.slices.push(view);
     Val { tag: T_SLICE, payload: id }

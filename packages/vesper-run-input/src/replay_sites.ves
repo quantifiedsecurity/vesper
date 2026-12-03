@@ -1,0 +1,312 @@
+// Site rows consumed by the ordinary evaluator's read_sites. Only closed,
+// declared effect operations are eligible for verifier replay.
+use @vesper/check-data::names::Names;
+use @vesper/check-data::util::{add, inc, n32, w, push_decimal};
+use @vesper/place-ir::{InstRow, Op, Pat};
+use @vesper/place-ir-lower::ast::{Cl, FnR, X_CLOSURE};
+use @vesper/place-ir-lower::lower::L;
+use @vesper/run::machine::{
+    SITE_HANDLE, SITE_EFFECT_CALL, SITE_CLOSURE, FLAG_COERCE, FLAG_STATE, FLAG_INIT_COERCE,
+    PAT_PAIR, PAT_WILD
+};
+
+const MISSING_TYPE: u32 = 4294967295;
+const CLOSURE_BODY: Str = "$closure_";
+const HANDLER_BODY: Str = "$handler_body_";
+const HANDLER_CLAUSE: Str = "$handler_clause_";
+const STATIC_HANDLER_PREFIX: Str = "$static:$cap";
+const REGION_EFFECT: Str = "Region";
+const PAIR_FIELDS: u64 = 2;
+const HANDLE_POOL_OPERAND: u64 = 2;
+const SCOPE_SEPARATOR_BYTES: u64 = 2;
+const COLON_BYTE: u8 = 58;
+const CALL_HEADER: u64 = 2;
+const CALL_ARG_WORDS: u64 = 4;
+
+fn lifted(in low: L, body: u64, in prefix: Str) -> Option[FnR] {
+    for i in 0..low.ast.fns.len() {
+        let f = low.ast.function(i);
+        if f.body == body && low.ctx.names.has_prefix(f.name, in prefix.as_bytes()) {
+            return Option::Some(f);
+        }
+    }
+    Option::None
+}
+
+fn closure_row(in low: L, inst: InstRow, inout row: ChunkSeq[u64]) -> Option[bool] {
+    for i in 0..low.ast.exs.len() {
+        let ex = low.ast.ex(i);
+        if ex.kind == X_CLOSURE
+            && ex.a == low.program.op(inst.a)
+            && ex.s0 == inst.s0
+            && ex.s1 == inst.s1
+        {
+            let body = lifted(in low, ex.c, in CLOSURE_BODY)?;
+            if body.param_count < ex.n {
+                return Option::None;
+            }
+            // prepare_closure puts free variables first, then the explicit
+            // parameters. make_closure resolves each free name through the
+            // aliases captured by this exact instruction.
+            let n = wrapping_sub(body.param_count, ex.n);
+            row.push(SITE_CLOSURE);
+            row.push(
+                if low.ctx.world.expr_type(ex.s0, ex.s1) != MISSING_TYPE {
+                    FLAG_COERCE
+                } else {
+                    0
+                }
+            );
+            row.push(n);
+            for j in 0..n {
+                row.push(w(low.ast.param(add(body.param_start, j)).name));
+            }
+            row.push(inc(w(body.name)));
+            row.push(ex.n);
+            return Option::Some(true);
+        }
+    }
+    Option::None
+}
+
+fn pattern(in low: L, id: u64) -> Option[u64] {
+    let p = low.ast.pt(id);
+    if p.kind == Pat::Bind {
+        Option::Some(inc(p.a))
+    } else if p.kind == Pat::Wild {
+        Option::Some(PAT_WILD)
+    } else {
+        Option::None
+    }
+}
+
+fn add_capture(inout free: ChunkSeq[u64], name: u64) {
+    for found in free {
+        if found == name {
+            return;
+        }
+    }
+    free.push(name);
+}
+
+// The lifted clause prepends captures to the names bound by its patterns.
+// The argument pattern count includes wildcards, which bind no parameter.
+fn clause_row(
+    in low: L,
+    clause: Cl,
+    ret: bool,
+    inout free: ChunkSeq[u64],
+    inout row: ChunkSeq[u64]
+) -> Option[bool] {
+    let f = lifted(in low, clause.body, in HANDLER_CLAUSE)?;
+    let mut bound: u64 = 0;
+    if ret {
+        if clause.pattern_count != 1 {
+            return Option::None;
+        }
+        row.push(inc(w(f.name)));
+        let pat_id = low.ast.x(clause.pattern_start);
+        let p = low.ast.pt(pat_id);
+        if p.kind == Pat::Tuple && p.n == PAIR_FIELDS {
+            row.push(PAT_PAIR);
+            for j in 0..PAIR_FIELDS {
+                let name = pattern(in low, low.ast.px(add(p.b, j)))?;
+                row.push(name);
+                if name != PAT_WILD {
+                    bound = inc(bound);
+                }
+            }
+        } else {
+            let name = pattern(in low, pat_id)?;
+            row.push(name);
+            row.push(0);
+            row.push(0);
+            if name != PAT_WILD {
+                bound = 1;
+            }
+        }
+    } else {
+        row.push(w(clause.name));
+        row.push(inc(w(f.name)));
+        row.push(clause.pattern_count);
+        for j in 0..clause.pattern_count {
+            let name = pattern(in low, low.ast.x(add(clause.pattern_start, j)))?;
+            row.push(name);
+            if name != PAT_WILD {
+                bound = inc(bound);
+            }
+        }
+    }
+    if bound > f.param_count {
+        return Option::None;
+    }
+    for i in 0..wrapping_sub(f.param_count, bound) {
+        add_capture(inout free, w(low.ast.param(add(f.param_start, i)).name));
+    }
+    Option::Some(true)
+}
+
+fn handle_row(
+    in low: L,
+    inst: InstRow,
+    inout names: Names,
+    inout row: ChunkSeq[u64]
+) -> Option[bool] {
+    let pool = low.program.op(add(inst.a, HANDLE_POOL_OPERAND));
+    for h in low.ast.hds {
+        if h.pool != pool {
+            continue;
+        }
+        // Generic effect instances and Region's layout-carrying operations
+        // require additional runtime keys. Never guess their dispatch.
+        if h.arg_ty_count != 0 || low.ctx.names.spells(h.eff_name, in REGION_EFFECT.as_bytes()) {
+            return Option::None;
+        }
+        let body = lifted(in low, h.body, in HANDLER_BODY)?;
+        let mut free = ChunkSeq::new[u64]();
+        let mut clauses = ChunkSeq::new[u64]();
+        clauses.push(inc(w(body.name)));
+        let ok = clause_row(
+            in low,
+            low.ast.clause(h.return_clause),
+            true,
+            inout free,
+            inout clauses
+        )?;
+        clauses.push(h.op_count);
+        for i in 0..h.op_count {
+            let ok = clause_row(
+                in low,
+                low.ast.clause(inc(add(h.return_clause, i))),
+                false,
+                inout free,
+                inout clauses
+            )?;
+        }
+        let mut flags: u64 = if low.ctx.world.expr_type(inst.s0, inst.s1) != MISSING_TYPE {
+            FLAG_COERCE
+        } else {
+            0
+        };
+        if h.has_state {
+            flags = flags | FLAG_STATE;
+        }
+        if low.ctx.world.expr_type(0, 0) != MISSING_TYPE {
+            flags = flags | FLAG_INIT_COERCE;
+        }
+        let mut key = ChunkSeq::new[u8]();
+        key.extend(in STATIC_HANDLER_PREFIX.as_bytes());
+        push_decimal(inout key, inst.s0);
+        row.push(SITE_HANDLE);
+        row.push(w(h.eff_name));
+        row.push(w(h.label));
+        row.push(0);
+        row.push(flags);
+        row.push(w(names.intern(in key.as_slice())));
+        row.push(0);
+        row.push(free.len());
+        row.extend(in free.as_slice());
+        row.extend(in clauses.as_slice());
+        return Option::Some(true);
+    }
+    Option::None
+}
+
+fn operation_row(in low: L, symbol: u32, inst: InstRow, inout row: ChunkSeq[u64]) -> Option[bool] {
+    let count = low.program.op(inc(inst.a));
+    let types = add(add(inst.a, CALL_HEADER), wrapping_mul(count, CALL_ARG_WORDS));
+    if low.program.op(types) != 0 {
+        return Option::None;
+    }
+    let start = low.ctx.names.start(symbol);
+    let end = low.ctx.names.end(symbol);
+    for i in start..wrapping_sub(end, 1) {
+        if low.ctx.names.text.try_get(i) != Option::Some(COLON_BYTE)
+            || low.ctx.names.text.try_get(inc(i)) != Option::Some(COLON_BYTE)
+        {
+            continue;
+        }
+        let effect = low.ctx.names.lookup(in low.ctx.names.text[start..i]);
+        let op = low.ctx.names.lookup(in low.ctx.names.text[add(i, SCOPE_SEPARATOR_BYTES)..end]);
+        let index = low.ast.effect_index(effect);
+        if index >= low.ast.effs.len()
+            || low.ctx.names.spells(effect, in REGION_EFFECT.as_bytes())
+        {
+            return Option::None;
+        }
+        let e = low.ast.effect_decl(index);
+        if e.generic_count != 0 {
+            return Option::None;
+        }
+        for j in 0..e.op_count {
+            if low.ast.eop(add(e.op_start, j)).name == op {
+                row.push(SITE_EFFECT_CALL);
+                row.push(w(effect));
+                row.push(w(op));
+                row.push(0);
+                row.push(low.program.op(inc(types)));
+                row.push(0);
+                row.push(0);
+                return Option::Some(true);
+            }
+        }
+        return Option::None;
+    }
+    Option::None
+}
+
+fn site(
+    in low: L,
+    inst: InstRow,
+    index: u64,
+    inout names: Names,
+    inout rows: ChunkSeq[u64]
+) -> Option[bool] {
+    if inst.op == Op::Try {
+        return Option::None;
+    }
+    if inst.op == Op::Closure {
+        rows.push(index);
+        return closure_row(in low, inst, inout rows);
+    }
+    if inst.op == Op::Handle {
+        rows.push(index);
+        return handle_row(in low, inst, inout names, inout rows);
+    }
+    if inst.op == Op::Call {
+        let callee = n32(low.program.op(inst.a));
+        if super::scoped(in low.ctx.names, callee) && !super::has_function(in low.program, callee) {
+            rows.push(index);
+            return operation_row(in low, callee, inst, inout rows);
+        }
+    }
+    Option::Some(false)
+}
+
+pub fn table(in low: L, inout names: Names) -> Option[ChunkSeq[u64]] {
+    let mut rows = ChunkSeq::new[u64]();
+    let mut count: u64 = 0;
+    let mut index: u64 = 0;
+    // Site IDs index the serialized program, in put_program_section order.
+    for f in low.program.fns {
+        for b in f.b0..add(f.b0, f.bc) {
+            let block = low.program.block(b);
+            for i in block.i0..add(block.i0, block.ic) {
+                let present = site(in low, low.program.inst(i), index, inout names, inout rows)?;
+                if present {
+                    count = inc(count);
+                }
+                index = inc(index);
+            }
+        }
+    }
+    let mut words = ChunkSeq::new[u64]();
+    words.push(inc(w(names.intern(in super::OVERFLOW_KEY.as_bytes()))));
+    words.push(inc(w(names.intern(in super::RUNTIME_ERROR_KEY.as_bytes()))));
+    words.push(count);
+    words.extend(in rows.as_slice());
+    // Default float mode and empty flush list.
+    words.push(0);
+    words.push(0);
+    Option::Some(words)
+}

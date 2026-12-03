@@ -11,7 +11,9 @@ use @vesper/verify-source::boolean_contract::Report;
 use @vesper/front::util::push_decimal;
 
 const SCHEMA: Str = "vesper.verify-replay/1";
+const STATE_SCHEMA: Str = "vesper.verify-state-replay/1";
 const WORD_SCHEMA: Str = "vesper.verify-word-replay/1";
+const BORROWED_SEQUENCE_SCHEMA: Str = "vesper.verify-sequence-length-replay/1";
 const SLICE_LENGTH_SCHEMA: Str = "vesper.verify-slice-length-replay/1";
 const DIVISION_SCHEMA: Str = "vesper.verify-division-replay/1";
 const DIVISION_FAULT_OUTCOME: u64 = 1;
@@ -93,8 +95,10 @@ pub fn encode(in source: Str, in report: Report, witness: Witness) -> Option[Art
         boolean(inout pin, b);
         push_u64_le(inout tape, if b { 1 } else { 0 });
     }
+    let stateful = witness.mutable_params != 0 || witness.unit_result;
+    let schema = if stateful { STATE_SCHEMA } else { SCHEMA };
     let metadata = replay_metadata(
-        in SCHEMA,
+        in schema,
         in source,
         in report,
         witness.name_start,
@@ -116,12 +120,37 @@ pub fn encode(in source: Str, in report: Report, witness: Witness) -> Option[Art
         boolean(inout pin, bit(witness.bits, i));
         pin.extend(in " { return true; }\n".as_bytes());
     }
-    pin.extend(in "        let observed = ".as_bytes());
+    for i in 0..witness.arity {
+        if bit(witness.mutable_params, i) {
+            pin.extend(in "        let mut state".as_bytes());
+            push_decimal(inout pin, i);
+            pin.extend(in " = arg".as_bytes());
+            push_decimal(inout pin, i);
+            pin.extend(in ";\n".as_bytes());
+        }
+    }
+    if witness.unit_result {
+        pin.extend(in "        ".as_bytes());
+    } else {
+        pin.extend(in "        let observed = ".as_bytes());
+    }
     append_name(inout pin, in source.as_bytes(), witness);
     pin.extend(in "(".as_bytes());
-    args(inout pin, witness.arity, false);
+    for i in 0..witness.arity {
+        if i != 0 {
+            pin.extend(in ", ".as_bytes());
+        }
+        if bit(witness.mutable_params, i) {
+            pin.extend(in "inout state".as_bytes());
+        } else {
+            pin.extend(in "arg".as_bytes());
+        }
+        push_decimal(inout pin, i);
+    }
     pin.extend(in ");\n        ".as_bytes());
-    if witness.alternative_allowed {
+    if stateful {
+        append_state_predicate(inout pin, witness);
+    } else if witness.alternative_allowed {
         pin.extend(in "observed == ".as_bytes());
         boolean(inout pin, !witness.result);
     } else {
@@ -131,7 +160,58 @@ pub fn encode(in source: Str, in report: Report, witness: Witness) -> Option[Art
     let mut returned = ChunkSeq::new[u8]();
     push_u64_le(inout returned, witness.return_block);
     push_u64_le(inout returned, if witness.result { 1 } else { 0 });
+    if stateful {
+        push_u64_le(inout returned, witness.mutable_params);
+        push_u64_le(inout returned, witness.post_bits);
+        push_u64_le(inout returned, if witness.unit_result { 1 } else { 0 });
+    }
     seal(in metadata, in tape, in returned, sink key, sink pin)
+}
+
+// Pin the original postcondition on this input. Merely checking that one
+// observed root changes can accept another forbidden final state.
+fn append_state_predicate(inout pin: ChunkSeq[u8], w: Witness) {
+    if w.allowed_post == 0 {
+        pin.extend(in "false".as_bytes());
+        return;
+    }
+    let mut first = true;
+    let mut remaining = w.allowed_post;
+    let mut row: u64 = 0;
+    while remaining != 0 {
+        if (remaining & 1) != 0 {
+            if !first {
+                pin.extend(in " || ".as_bytes());
+            }
+            first = false;
+            pin.extend(in "(".as_bytes());
+            let mut output: u64 = 0;
+            for i in 0..w.arity {
+                if bit(w.mutable_params, i) {
+                    if output != 0 {
+                        pin.extend(in " && ".as_bytes());
+                    }
+                    pin.extend(in "state".as_bytes());
+                    push_decimal(inout pin, i);
+                    pin.extend(in " == ".as_bytes());
+                    boolean(inout pin, bit(row, output));
+                    output = wrapping_add(output, 1);
+                }
+            }
+            if !w.unit_result {
+                if output != 0 {
+                    pin.extend(in " && ".as_bytes());
+                }
+                pin.extend(in "observed == ".as_bytes());
+                boolean(inout pin, bit(row, output));
+            } else if output == 0 {
+                pin.extend(in "true".as_bytes());
+            }
+            pin.extend(in ")".as_bytes());
+        }
+        row = wrapping_add(row, 1);
+        remaining = wrapping_shr_u64(remaining, 1);
+    }
 }
 
 fn seal(
@@ -186,7 +266,15 @@ fn word_args(inout text: ChunkSeq[u8], w: WordWitness, typed: bool) {
             text.extend(in ", ".as_bytes());
         }
         if !typed && slice_argument(w, i) {
-            text.extend(in "in slice".as_bytes());
+            text.extend(
+                in (
+                    if bit(w.chunk_params, i) {
+                        "in values"
+                    } else {
+                        "in slice"
+                    }
+                ).as_bytes()
+            );
         } else {
             text.extend(in "arg".as_bytes());
         }
@@ -198,7 +286,7 @@ fn word_args(inout text: ChunkSeq[u8], w: WordWitness, typed: bool) {
     }
 }
 
-fn zero_slice_pin(inout text: ChunkSeq[u8], index: u64, width: u64) {
+fn zero_slice_pin(inout text: ChunkSeq[u8], index: u64, width: u64, chunk: bool) {
     text.extend(in "        let mut values".as_bytes());
     push_decimal(inout text, index);
     text.extend(in " = ChunkSeq::new[u".as_bytes());
@@ -214,7 +302,11 @@ fn zero_slice_pin(inout text: ChunkSeq[u8], index: u64, width: u64) {
     if width != MAX_REPLAY_INPUT_BITS {
         text.extend(in ")".as_bytes());
     }
-    text.extend(in ", 0);\n        let slice".as_bytes());
+    text.extend(in ", 0);\n".as_bytes());
+    if chunk {
+        return;
+    }
+    text.extend(in "        let slice".as_bytes());
     push_decimal(inout text, index);
     text.extend(in " = values".as_bytes());
     push_decimal(inout text, index);
@@ -232,6 +324,7 @@ pub fn encode_word(in source: Str, in report: Report, w: WordWitness) -> Option[
         || w.arity > MAX_REPLAY_INPUT_BITS
         || wrapping_mul(w.arity, w.width) > MAX_REPLAY_INPUT_BITS
         || wrapping_shr_u64(w.slice_params, wrapping_u32(w.arity)) != 0
+        || (w.chunk_params & w.slice_params) != w.chunk_params
         || (w.slice_params != 0 && w.division_by_zero)
     {
         return Option::None;
@@ -239,6 +332,9 @@ pub fn encode_word(in source: Str, in report: Report, w: WordWitness) -> Option[
     let mut tape = ChunkSeq::new[u8]();
     if w.slice_params != 0 {
         push_u64_le(inout tape, w.slice_params);
+        if w.chunk_params != 0 {
+            push_u64_le(inout tape, w.chunk_params);
+        }
     }
     let mut pin = ChunkSeq::new[u8]();
     let mut remaining_elements = MAX_REPLAY_SLICE_ELEMENTS;
@@ -259,6 +355,8 @@ pub fn encode_word(in source: Str, in report: Report, w: WordWitness) -> Option[
     }
     let schema = if w.division_by_zero {
         DIVISION_SCHEMA
+    } else if w.chunk_params != 0 {
+        BORROWED_SEQUENCE_SCHEMA
     } else if w.slice_params != 0 {
         SLICE_LENGTH_SCHEMA
     } else {
@@ -285,7 +383,7 @@ pub fn encode_word(in source: Str, in report: Report, w: WordWitness) -> Option[
     }
     for i in 0..w.arity {
         if slice_argument(w, i) {
-            zero_slice_pin(inout pin, i, w.width);
+            zero_slice_pin(inout pin, i, w.width, bit(w.chunk_params, i));
         }
     }
     let binding = if w.division_by_zero {
@@ -322,6 +420,31 @@ test {
     use @vesper/chrono-bundle::bundle::{open_bundle, default_limits};
     use @vesper-std/bytes::views::find;
     use @vesper/coma::contract::REFUTED;
+    fn test_state_pin_checks_the_joint_postcondition_after_writeback() -> bool {
+        let source = "fn bad(inout x:bool)->bool ensures x==old(x) && result {x=!x;true}";
+        let report = Report { status: REFUTED, start: 27, end: 54 };
+        let witness = Witness {
+            arity: 1,
+            bits: 0,
+            result: true,
+            return_block: 0,
+            alternative_allowed: false,
+            mutable_params: 1,
+            post_bits: 1,
+            unit_result: false,
+            allowed_post: 4,
+            name_start: 3,
+            name_end: 6
+        };
+        let artifact = match encode(in source, in report, witness) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let pin = artifact.pin.as_slice();
+        find(in pin, in "let mut state0 = arg0;".as_bytes()) != Option::None
+            && find(in pin, in "let observed = bad(inout state0);".as_bytes()) != Option::None
+            && find(in pin, in "(state0 == false && observed == true)".as_bytes()) != Option::None
+    }
     fn test_sealed_slice_replay_rebuilds_the_zero_filled_argument() -> bool {
         let source = "fn bad(in xs:Slice[u64])->u64 ensures result==0 {xs.len()}";
         let report = Report { status: REFUTED, start: 29, end: 46 };
@@ -330,6 +453,7 @@ test {
             width: 64,
             inputs: 3,
             slice_params: 1,
+            chunk_params: 0,
             result: 3,
             division_by_zero: false,
             name_start: 3,
@@ -352,6 +476,7 @@ test {
             width: 8,
             inputs: 19,
             slice_params: 0,
+            chunk_params: 0,
             result: 0,
             division_by_zero: true,
             name_start: 3,
@@ -374,6 +499,7 @@ test {
             width: 8,
             inputs: 787,
             slice_params: 0,
+            chunk_params: 0,
             result: 22,
             division_by_zero: false,
             name_start: 3,
@@ -418,6 +544,10 @@ test {
             result: false,
             return_block: 0,
             alternative_allowed: true,
+            mutable_params: 0,
+            post_bits: 0,
+            unit_result: false,
+            allowed_post: 0,
             name_start: 3,
             name_end: 6
         };
