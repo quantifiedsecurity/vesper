@@ -27,7 +27,7 @@
 // Tables are dense and indexed by value id, block, local or symbol; a
 // Rust map of the decision functions is one of these tables here.
 
-use @vesper/place-ir::codes::{Lit, Op, Pat, Tag, Term};
+use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Tag, Term};
 use @vesper/check-data::pack_text;
 use @vesper/check-data::util::{add, inc, n32, push_decimal, push_signed, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::names::{Names};
@@ -4254,10 +4254,32 @@ fn label_has(in p: Program, in names: Names, pool: u64, in text: Str) -> bool {
     false
 }
 
+// The first access code of a `bounds_hoist` row's label that is a
+// `Hoisted(Wide(w))` (bounds-hoist `seq_class`; the earlier codes are the
+// element accesses), and `Wide::code`'s strides: `total * 12 + write * 6 +
+// width * 2 + big`.
+const HOISTED_WIDE_ACCESS: u64 = 32;
+const WIDE_TOTAL_STEP: u64 = 12;
+const WIDE_WRITE_STEP: u64 = 6;
+
+// Whether a hoisted row's access code is a read `Wide` that is total
+// (`SeqOp::Hoisted(Access::Wide(w))` with `!w.write && w.total`).
+fn hoisted_wide_total_read(access: u64) -> bool {
+    if access < HOISTED_WIDE_ACCESS {
+        return false;
+    }
+    let code = wrapping_sub(access, HOISTED_WIDE_ACCESS);
+    code / WIDE_TOTAL_STEP != 0 && (code % WIDE_TOTAL_STEP) / WIDE_WRITE_STEP == 0
+}
+
 // `seq_option_op`: a `Seq` operation that returns a two-word scalar
 // `Option[T]` (`Pop`, `Last`, a total wide read, a byte scan).
 fn seq_option_op(in p: Program, in names: Names, in sh: Shapes, shape: u64, pool: u64) -> bool {
-    let kind = p.pool_row(pool).kind;
+    let row = p.pool_row(pool);
+    let kind = row.kind;
+    if sh.words(shape) == 2 && kind == PoolKind::Hoisted {
+        return hoisted_wide_total_read(widen_u64(row.label));
+    }
     if sh.words(shape) != 2 || (kind != 0 && kind != 7) {
         return false;
     }
