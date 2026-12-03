@@ -1,0 +1,178 @@
+"""Audit the size and dependencies of the certificate receipt checkers."""
+
+_PACKAGE = "packages/vesper-cert/src"
+_LINE_TARGET = 2000
+
+# Entry points at the compiled obligation boundary. Source-level VC construction,
+# cache framing, semantic lowering and declared-axiom admission are external.
+_ROOTS = {
+    "Boolean and model": ["acceptance::check_cnf"],
+    "Datatype": ["acceptance::check_datatype"],
+    "Exact integer": ["acceptance::check_integer"],
+    "Mixed theory": ["acceptance::check_mixed"],
+}
+_PREPARATION = ["mixed_receipt::derive_arrangements", "aig::renamed", "aig::check_slice", "aig::check_encoding", "bitvec::ground_constant", "bitvec::small_constant", "lib::check_rup"]
+_WRITERS = ["datatype_receipt::encode", "integer_receipt::write_split", "integer_receipt::write_values", "mixed_receipt::encode"]
+_AUDITED_IMPORTS = ["@vesper-std/verify"]
+
+def _qualified(name):
+    path = name.removeprefix("self::")
+    return path if "::" in path else "lib::" + path
+
+def _imports(module, declaration):
+    # All package-internal function imports in the certificate package have
+    # one of these two forms, with an optional alias on each imported name.
+    path = declaration.removeprefix("pub ").removeprefix("use ").removesuffix(";").strip()
+    if not path.startswith("self::"):
+        if path.partition("::")[0] not in _AUDITED_IMPORTS:
+            fail("Audit external certificate dependency: " + path)
+        return
+    prefix, brace, group = path.partition("{")
+    names = group.removesuffix("}").split(",") if brace else [path]
+    for name in names:
+        name = name.strip()
+        if name:
+            original, alias, local = name.partition(" as ")
+            target = _qualified((prefix if brace else "") + original)
+            module[local if alias else original.split("::")[-1]] = target
+
+def _module(text, name):
+    imports, functions = {}, {}
+    lines = text.splitlines()
+    tests, in_test, function, start, declaration = 0, False, "", 0, ""
+    for i, line in enumerate(lines):
+        code = line.partition("//")[0].rstrip()
+        if code == "test {":
+            in_test = True
+        if in_test:
+            tests += 1
+            if code == "}":
+                in_test = False
+            continue
+        if declaration or code.startswith(("use ", "pub use ")):
+            declaration = (declaration + " " + code.strip()).strip()
+            if declaration.endswith(";"):
+                _imports(imports, declaration)
+                declaration = ""
+            continue
+        if not function and code.startswith(("fn ", "pub fn ")):
+            function = code.partition("fn ")[2].partition("(")[0].strip()
+            start = i
+            if function in functions or not function.replace("_", "").isalnum():
+                fail("Unsupported function declaration in %s at line %d" % (name, i + 1))
+        if function and (code == "}" or (i == start and code.endswith("}"))):
+            functions[function] = lines[start:i + 1]
+            function = ""
+    if in_test or function or declaration:
+        fail("Unterminated declaration or test block in " + name)
+    return struct(lines = len(lines), tests = tests, imports = imports, functions = functions)
+
+def _calls(module_name, module, lines):
+    # The checked code is first-order. Resolve direct calls and qualified
+    # package paths. Method calls on built-in containers cross the boundary.
+    words = []
+    for line in lines:
+        code = line.partition("//")[0]
+        for char in ",;{}!=<>+-*/&|?[]".elems():
+            code = code.replace(char, " ")
+        words.extend(code.replace("(", " ( ").replace(")", " ) ").split())
+    targets = {}
+    for i, word in enumerate(words):
+        if word != "(" or i < 1:
+            continue
+        name = words[i - 1]
+        if name.startswith("self::"):
+            targets[_qualified(name)] = True
+        elif name in module.functions:
+            targets[module_name + "::" + name] = True
+        elif name in module.imports:
+            targets[module.imports[name]] = True
+    return targets
+
+def _reachable(graph, roots):
+    reached = {}
+    for name in roots:
+        if name not in graph:
+            fail("Inventory entry point missing: " + name)
+        reached[name] = True
+    frontier = list(reached.keys())
+    for _ in range(len(graph)):
+        following = []
+        for name in frontier:
+            for callee in graph[name]:
+                if callee in graph and callee not in reached:
+                    reached[callee] = True
+                    following.append(callee)
+        if not following:
+            break
+        frontier = following
+    return reached
+
+def _audit(ctx: TaskContext) -> int:
+    args = ctx.args.tool_args
+    if args not in [[], ["--check-limit"], ["--functions"]]:
+        fail("usage: aspect maintenance certificate-inventory -- [--check-limit | --functions]")
+    root = ctx.std.env.aspect_root_dir() + "/" + _PACKAGE
+    modules = {}
+    for entry in ctx.std.fs.read_dir(root):
+        if entry.is_dir:
+            fail("Classify new certificate source directory: " + entry.path)
+        if entry.path.endswith(".ves"):
+            name = entry.path.rsplit("/", 1)[-1].removesuffix(".ves")
+            modules[name] = _module(ctx.std.fs.read_to_string(root + "/" + entry.path), name)
+    graph, lengths = {}, {}
+    for module_name, module in modules.items():
+        for name, lines in module.functions.items():
+            symbol = module_name + "::" + name
+            lengths[symbol] = len(lines)
+            graph[symbol] = _calls(module_name, module, lines)
+    roots = [name for names in _ROOTS.values() for name in names]
+    for name, lines in modules["acceptance"].functions.items():
+        if lines[0].startswith("pub fn ") and "acceptance::" + name not in roots:
+            fail("Classify new public receipt entry point: acceptance::" + name)
+    dispatch = _reachable(graph, roots)
+    reached = _reachable(graph, roots + _PREPARATION)
+    writers = _reachable(graph, _WRITERS)
+    physical, tests, bodies = 0, 0, 0
+    support, other_functions, body_code = 0, 0, 0
+    ctx.std.io.stdout.write("module\tphysical\ttests\tproduction\treached bodies\n")
+    for name in sorted(modules):
+        module = modules[name]
+        hits = sorted([name + "::" + f for f in module.functions if name + "::" + f in reached])
+        count = 0
+        for symbol in hits:
+            count += lengths[symbol]
+        for function, lines in module.functions.items():
+            symbol = name + "::" + function
+            if symbol in reached:
+                body_code += len([line for line in lines if line.partition("//")[0].strip()])
+            elif symbol in writers:
+                support += len(lines)
+            else:
+                other_functions += len(lines)
+        physical += module.lines
+        tests += module.tests
+        bodies += count
+        ctx.std.io.stdout.write("%s\t%d\t%d\t%d\t%d\n" % (name, module.lines, module.tests, module.lines - module.tests, count))
+        if args == ["--functions"]:
+            for symbol in hits:
+                ctx.std.io.stdout.write("  %s\t%d\n" % (symbol, lengths[symbol]))
+    production = physical - tests
+    ctx.std.io.stdout.write("TOTAL\t%d\t%d\t%d\t%d\n" % (physical, tests, production, bodies))
+    dispatch_count = 0
+    for symbol in dispatch:
+        dispatch_count += lengths[symbol]
+    ctx.std.io.stdout.write("Of reached bodies: %d from receipt dispatch, %d additional from checked preparation\n" % (dispatch_count, bodies - dispatch_count))
+    ctx.std.io.stdout.write("Writer-only bodies: %d; other function bodies: %d; types, declarations and surrounding lines: %d\n" % (support, other_functions, production - bodies - support - other_functions))
+    ctx.std.io.stdout.write("Reached bodies excluding blank and comment-only lines: %d\n" % body_code)
+    verdict = "exceeded by reached checker bodies alone" if bodies >= _LINE_TARGET else ("met within this package" if production < _LINE_TARGET else "requires finer attribution")
+    ctx.std.io.stdout.write("Trusted kernel target (< %d physical lines): %s\n" % (_LINE_TARGET, verdict))
+    return 1 if args == ["--check-limit"] and production >= _LINE_TARGET else 0
+
+inventory = task(
+    group = ["maintenance"],
+    kind = "certificate-inventory",
+    summary = "Audit the trusted certificate package and enumerate reachable checker functions",
+    implementation = _audit,
+    args = {"tool_args": args.trailing_var_args(description = "Print --functions or enforce --check-limit.")},
+)

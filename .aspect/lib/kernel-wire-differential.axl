@@ -1,0 +1,120 @@
+"""Compare the native RUP/cache path to the checked Lean replay on identical bytes."""
+
+load("./bazel_exec.axl", "VESPER", "executable")
+load("./binary-fixture.axl", "le", "read_le", "write_bytes")
+load("./process.axl", "capture", "check", "command")
+
+_RAW = 0
+_FRAME = 1
+_WORD_BYTES = 8
+_DIGEST_BYTES = 32
+_TAG_BYTES = 1
+_HEADER = _DIGEST_BYTES + _TAG_BYTES + _WORD_BYTES
+_ADD = 97
+_DELETE = 100
+_BITS_PER_BYTE = 8
+_FIXTURE = "packages/vesper-coma/receipt-replay-fixture"
+_DRIVER = "lean/KernelWireDifferential.lean"
+_CORPUS = "wire-cases.bin"
+
+def _add(cases, kind, name, data, expected = None):
+    cases.append((kind, name, data, expected))
+
+def _variations(cases, kind, name, seed):
+    _add(cases, kind, name, seed, True)
+    for cut in range(len(seed)):
+        _add(cases, kind, "%s truncated at %s" % (name, cut), seed[:cut])
+    for pos in range(len(seed)):
+        for bit in range(_BITS_PER_BYTE):
+            changed = seed[:pos] + bytes([seed[pos] ^ (1 << bit)]) + seed[pos+1:]
+            _add(cases, kind, "%s byte %s bit %s" % (name, pos, bit), changed)
+
+def _cases(frame):
+    cases = []
+    # (x or y), (!x), (!y). Derive y, then the empty clause. The seed
+    # with a sparse ID uses 2^32 for y and 2^32 + 1 for the final clause.
+    derived = bytes([_ADD, 20, 4, 0, 2, 4, 0])
+    finish = bytes([_ADD, 40, 0, 20, 6, 0])
+    sparse = bytes([128, 128, 128, 128, 32])
+    next_id = bytes([130, 128, 128, 128, 32])
+    sparse_proof = bytes([_ADD]) + sparse + bytes([4, 0, 2, 4, 0, _ADD]) + next_id + bytes([0]) + sparse + bytes([6, 0])
+    _variations(cases, _RAW, "two RUP additions", derived + finish)
+    _variations(cases, _RAW, "sparse u64 derivation", sparse_proof)
+    _variations(cases, _RAW, "delete before final addition", derived + bytes([_DELETE, 4, 0]) + finish)
+    _variations(cases, _FRAME, "production goal record", frame)
+    for name, malformed in [
+        ("odd deletion ID", derived + bytes([_DELETE, 3, 0]) + finish),
+        ("premature hint terminator", derived + bytes([_ADD, 40, 0, 20, 0])),
+        ("reference to deleted ID", derived + bytes([_DELETE, 20, 0]) + finish),
+        ("repeated clause ID", derived + bytes([_ADD, 20, 0, 20, 6, 0])),
+        ("overlong zero", derived + finish[:-1] + bytes([128, 0])),
+        ("overlong nonzero", bytes([_ADD, 148, 0]) + derived[2:] + finish),
+        ("negative zero", bytes([_ADD, 20, 1, 0, 2, 4, 0]) + finish),
+        ("tenth payload overflows u64", bytes([_ADD]) + bytes([255] * 9 + [2]) + derived[2:] + finish),
+        ("eleventh u64 digit", bytes([_ADD]) + bytes([128] * 10 + [1]) + derived[2:] + finish),
+        ("unterminated deletion", derived + finish + bytes([_DELETE, 2])),
+    ]:
+        _add(cases, _RAW, name, malformed, False)
+    _add(cases, _RAW, "trailing legal deletion", derived + finish + bytes([_DELETE, 2, 0]), True)
+    _add(cases, _FRAME, "trailing frame garbage", frame + bytes([0]), False)
+    _add(cases, _FRAME, "extra complete record", frame + frame, False)
+    return cases
+
+def check_wire_differential(ctx, root, work, compiler, lean, env, manifest, data):
+    size = read_le(data, _DIGEST_BYTES + _TAG_BYTES, _WORD_BYTES)
+    cases = _cases(data[:_HEADER + size])
+    corpus = []
+    for kind, _, sample, _ in cases:
+        record = bytes([kind]) + le(len(sample), _WORD_BYTES) + sample
+        corpus.extend([record[i] for i in range(len(record))])
+    write_bytes(ctx, work + "/" + _CORPUS, bytes(corpus))
+    run = ["bootstrap", "stage2", "--", "run"]
+    if compiler.endswith(".cwasm"):
+        run.append("--precompiled")
+    checker = work + "/wire-cases.wasm"
+    aspect = ctx.std.env.current_exe()
+    check(ctx, aspect, run + [compiler, _FIXTURE, checker, "check_wire_cases"], root)
+    wasmtime = capture(ctx, aspect, ["bootstrap", "stage2", "--", "which"], root).strip()
+    native = json.decode(capture(ctx, wasmtime, ["run", "--dir", work + "::.", "--invoke", "main()", checker], root))
+    query = json.decode(ctx.std.fs.read_to_string(manifest))["obligations"][0]
+    expected = work + "/wire-goal.json"
+    ctx.std.fs.write(expected, json.encode({"key": [int(query["key"][i:i+2], 16) for i in range(0, len(query["key"]), 2)], "literals": query["literals"], "offsets": query["offsets"]}))
+    replay = capture(ctx, lean, ["--run", _DRIVER, expected, work + "/" + _CORPUS], root, env).strip()
+    if len(cases) != len(native) or len(native) != len(replay):
+        fail("Incomplete decoder differential: %s inputs, %s native, %s checked" % (len(cases), len(native), len(replay)))
+    accepted = 0
+    for i, (_, name, _, want) in enumerate(cases):
+        got = native[i]
+        if got not in ["0", "1"] or got != replay[i] or (want != None and (got == "1") != want):
+            fail("%s: native=%s, checked=%s, expected=%s" % (name, got, replay[i], want))
+        if got == "1":
+            accepted += 1
+    ctx.std.io.stdout.write("Binary receipt differential: %s inputs, %s accepted, %s rejected, 0 discrepancies\n" % (len(cases), accepted, len(cases)-accepted))
+
+_BOUNDS_SOURCE = "packages/vesper-coma/src/receipt_bounds.ves"
+_BOUNDS_MODEL = "ExtractedReceiptBounds"
+_BOUNDS_PROOF = "lean/KernelSourceBounds.lean"
+
+def _extract_bounds(ctx, root, work, vesper, lean, source):
+    emitted = work + "/" + _BOUNDS_MODEL + ".lean"
+    check(ctx, vesper, ["emit", source, "--emit", "lean", "-o", emitted], root)
+    check(ctx, lean, ["-o", _BOUNDS_MODEL + ".olean", _BOUNDS_MODEL + ".lean"], work)
+
+def check_source_bounds(ctx, root, work, lean):
+    # The proof imports the actual emitted CFG rather than a hand-written body.
+    vesper = ctx.std.env.var("VESPER_BIN") or executable(ctx, root, VESPER)
+    env = {"LEAN_PATH": work}
+    _extract_bounds(ctx, root, work, vesper, lean, root + "/" + _BOUNDS_SOURCE)
+    check(ctx, lean, ["-DwarningAsError=true", _BOUNDS_PROOF], root, env)
+    guard = "size > wrapping_sub(length, payload)"
+    source = ctx.std.fs.read_to_string(root + "/" + _BOUNDS_SOURCE)
+    if source.count(guard) != 1:
+        fail("Payload-boundary mutation did not identify a unique guard")
+    changed = work + "/bounds-mutation.ves"
+    ctx.std.fs.write(changed, source.replace(guard, "size >= wrapping_sub(length, payload)"))
+    mutant_dir = work + "/bounds-mutation"
+    ctx.std.fs.create_dir_all(mutant_dir)
+    _extract_bounds(ctx, root, mutant_dir, vesper, lean, changed)
+    result = command(ctx, lean, ["-DwarningAsError=true", _BOUNDS_PROOF], root, {"LEAN_PATH": mutant_dir}).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if result.status.code != 1 or "unsolved goals" not in str(result.stdout):
+        fail("The extracted exact-end mutant must invalidate the production framing theorem")

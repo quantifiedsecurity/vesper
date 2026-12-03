@@ -5,6 +5,8 @@
 use self::check_lrat_rup;
 use self::clause_id::input_clause_id;
 use self::lrat_signed::signed_magnitude;
+use self::varint_digit::append_varint_digit;
+use self::varint_overflow::varint_overflow_bits;
 
 pub const MAX_BYTES: u64 = 16777216;
 const MAX_STEPS: u64 = 1048576;
@@ -24,37 +26,27 @@ fn byte(in input: Slice[u8], pos: u64) -> u8 {
     input.try_get(pos).unwrap_or(0)
 }
 
-fn read_varint(in input: Slice[u8], start: u64) -> Option[Decoded] {
-    let mut pos = start;
-    let mut value: u64 = 0;
-    let mut scale: u64 = 1;
-    let mut count: u64 = 0;
-    while pos < input.len() && count < MAX_VARINT_BYTES {
-        let b = widen_u64(byte(in input, pos));
-        let digit = b % VARINT_RADIX;
-        let contribution = match checked_mul_u64(digit, scale) {
-            Option::Some(v) => v,
-            Option::None => return Option::None
-        };
-        value = match checked_add_u64(value, contribution) {
-            Option::Some(v) => v,
-            Option::None => return Option::None
-        };
-        pos = wrapping_add(pos, 1);
-        count = wrapping_add(count, 1);
-        if b < VARINT_RADIX {
-            // Reject overlong encodings, including noncanonical zero.
-            if count > 1 && digit == 0 {
-                return Option::None;
-            }
-            return Option::Some(Decoded { value: value, next: pos });
-        }
-        scale = match checked_mul_u64(scale, VARINT_RADIX) {
-            Option::Some(v) => v,
-            Option::None => return Option::None
-        };
+// Decode one complete prefix as in KernelReceipt.Decode.word. Each frame
+// consumes one byte and at most ten frames can be live. A nonterminal byte
+// requires a nonzero higher-order part (canonical form) that fits 57 bits.
+fn read_varint_bounded(in input: Slice[u8], start: u64, remaining: u64) -> Option[Decoded] {
+    if remaining == 0 {
+        return Option::None;
     }
-    Option::None
+    let b = widen_u64(input.try_get(start)?);
+    let next = wrapping_add(start, 1);
+    if b < VARINT_RADIX {
+        return Option::Some(Decoded { value: b, next: next });
+    }
+    let high = read_varint_bounded(in input, next, wrapping_sub(remaining, 1))?;
+    if high.value == 0 || varint_overflow_bits(high.value) != 0 {
+        return Option::None;
+    }
+    Option::Some(Decoded { value: append_varint_digit(high.value, b), next: high.next })
+}
+
+fn read_varint(in input: Slice[u8], start: u64) -> Option[Decoded] {
+    read_varint_bounded(in input, start, MAX_VARINT_BYTES)
 }
 
 fn find(in ids: ChunkSeq[u64], target: u64) -> u64 {
@@ -289,6 +281,40 @@ pub fn check_mixed(
 }
 
 test {
+    fn test_large_sparse_binary_id_and_complete_consumption() -> bool {
+        // [x], [!x]. Add the empty clause with ID 2^32 and both original hints.
+        let mut input = ChunkSeq::new[u64]();
+        input.push(2);
+        input.push(3);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(1);
+        offsets.push(2);
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.push(RECORD_ADD);
+        for _ in 0..4 {
+            bytes.push(128);
+        }
+        bytes.push(32);
+        bytes.push(0);
+        bytes.push(2);
+        bytes.push(4);
+        bytes.push(0);
+        let field = match read_varint(in bytes.as_slice(), 1) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if field.value != 8589934592
+            || field.next != 6
+            || !check_rup(in input, in offsets, in bytes.as_slice())
+            || !check_mixed(in input, in offsets, in bytes.as_slice())
+        {
+            return false;
+        }
+        bytes.push(RECORD_DELETE);
+        !check(in input, in offsets, in bytes.as_slice())
+    }
+
     fn test_mixed_binary_pure_rat_after_deletion() -> bool {
         let mut input = ChunkSeq::new[u64]();
         input.push(3);

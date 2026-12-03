@@ -1,0 +1,145 @@
+// Export the requests observed by ordinary whole-file verification. The
+// source and explicit pins are independent inputs; a supplied receipt must
+// replay every record without search, substitution or unused suffix bytes.
+use @vesper-std/fs::{IoError, read_path_limit, write};
+use @vesper-std/hash::blake3::Digest;
+use @vesper/verify-source::replay::Capture;
+use @vesper/verify-source::trusted::{TrustPolicy, empty, parse_pin};
+use @vesper/verify-source::boolean_contract::{file_report_with_trust, file_report_with_batch};
+use @vesper/verify-source::component_cache::{plan, load, named_group};
+use @vesper/coma::receipt_stream::{
+    Receipts, disabled, begin, enable_audit, all_replayed, manifest, MAX_RECEIPT_BYTES
+};
+use @vesper/coma::contract::VERIFIED;
+
+const SOURCE: Str = "input.ves";
+const COMPONENT: Str = "component.txt";
+const PINS: Str = "pins.txt";
+const PRIOR: Str = "prior.bin";
+const REQUESTS: Str = "obligations.json";
+const RECEIPT: Str = "receipt.bin";
+use @vesper/verify-source::{DEFAULT_SEARCH_BUDGET, max_contract_source_bytes};
+const PIN_HEX_BYTES: u64 = 64;
+const LINE_FEED: u8 = 10;
+const MAX_PINS_BYTES: u64 = 1048576;
+
+fn read_pins(in data: Slice[u8], inout policy: TrustPolicy) -> bool {
+    let mut at: u64 = 0;
+    while at < data.len() {
+        let end = wrapping_add(at, PIN_HEX_BYTES);
+        if end >= data.len() || data.try_get(end) != Option::Some(LINE_FEED) {
+            return false;
+        }
+        match parse_pin(in data[at..end]) {
+            Option::Some(digest) => policy.pins.push(digest),
+            Option::None => return false,
+        }
+        at = wrapping_add(end, 1);
+    }
+    true
+}
+
+fn export(reuse: bool, budget: u64) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let src = read_path_limit(in SOURCE.as_bytes(), wrapping_add(max_contract_source_bytes(), 1));
+    if src.len() > max_contract_source_bytes() {
+        return false;
+    }
+    let text = match String::from_utf8(in src.as_slice()) {
+        Option::Some(s) => s,
+        Option::None => return false
+    };
+    let raw_pins = read_path_limit(in PINS.as_bytes(), wrapping_add(MAX_PINS_BYTES, 1));
+    let mut policy = empty();
+    if raw_pins.len() > MAX_PINS_BYTES || !read_pins(in raw_pins.as_slice(), inout policy) {
+        return false;
+    }
+    let prior = if reuse {
+        read_path_limit(in PRIOR.as_bytes(), wrapping_add(MAX_RECEIPT_BYTES, 1))
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    if prior.len() > MAX_RECEIPT_BYTES {
+        return false;
+    }
+    let name = read_path_limit(
+        in COMPONENT.as_bytes(),
+        wrapping_add(max_contract_source_bytes(), 1)
+    );
+    let mut capture = Capture::Disabled;
+    if name.len() == 0 {
+        let mut tape = begin(in text.as_bytes(), sink prior);
+        enable_audit(inout tape);
+        let outcome = file_report_with_trust(
+            in text.as_str(),
+            budget,
+            inout tape,
+            inout capture,
+            inout policy
+        );
+        return outcome.status == VERIFIED && publish_audit(in tape, in policy, reuse);
+    }
+    let mut batch = plan(in text.as_bytes(), budget);
+    let i = match named_group(in batch, in text.as_bytes(), in name.as_slice()) {
+        Option::Some(index) => index,
+        Option::None => return false
+    };
+    load(inout batch, i, sink prior);
+    match batch.groups.try_get_mut(i) {
+        Option::Some(group) => enable_audit(inout group.tape),
+        Option::None => return false,
+    }
+    swap(inout batch.trust_policy, inout policy);
+    let mut tape = disabled();
+    let outcome = file_report_with_batch(
+        in text.as_str(),
+        budget,
+        inout tape,
+        inout capture,
+        inout batch
+    );
+    swap(inout batch.trust_policy, inout policy);
+    if outcome.status != VERIFIED {
+        return false;
+    }
+    match batch.groups.try_get(i) {
+        Option::Some(group) => group.ready && publish_audit(in group.tape, in policy, reuse),
+        Option::None => false,
+    }
+}
+
+fn publish_audit(
+    in tape: Receipts,
+    in policy: TrustPolicy,
+    reuse: bool
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    if policy.denied != Option::None || (reuse && !all_replayed(in tape)) {
+        return false;
+    }
+    let mut pins = ChunkSeq::new[Digest]();
+    for declaration in policy.admitted {
+        pins.push(declaration.digest);
+    }
+    let expected = match manifest(in tape, in pins) {
+        Option::Some(data) => data,
+        Option::None => return false
+    };
+    write(in REQUESTS, in expected.as_slice());
+    write(in RECEIPT, in tape.output.as_slice());
+    true
+}
+
+pub fn main(reuse: bool, budget: u64) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        export(
+            reuse,
+            if budget == 0 {
+                DEFAULT_SEARCH_BUDGET
+            } else {
+                budget
+            }
+        )
+    } with {
+        return result => result,
+        raise(_, _) => false,
+    }
+}

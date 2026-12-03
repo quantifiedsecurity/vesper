@@ -1,0 +1,40 @@
+# Certificate kernel trust inventory
+
+The original target is **strictly fewer than 2,000 physical lines** of trusted kernel implementation. The current Vesper checker exceeds it. At the start of this audit (`7103395e8`), `packages/vesper-cert/src` contained 9,945 lines, including 2,644 lines of tests. Even the smaller set of functions reached during persisted receipt checking occupied 2,364 lines. Removing blank and comment-only lines from those functions left 2,348. This measurement predates the kernel self-verification changes.
+
+With the final receipt dispatcher and the new decoder and LRAT guards, the package has 10,127 physical lines, of which 2,678 are tests and 7,449 are production. Receipt dispatch and its callees contribute 1,929 function-body lines. Checked preparation adds 526 more, for 2,455 lines across both. The remaining production code comprises 189 writer-only lines, 3,819 lines of other function bodies and 986 lines of declarations, types and surrounding text. The live command below reports changes to this snapshot.
+
+## Reproduce the count
+
+Run `aspect maintenance certificate-inventory` for the current checkout. It prints physical, test, production and reached function-body lines for every Vesper source module. Add `-- --functions` to see each counted checker function and its individual line count. Add `-- --check-limit` to enforce the strict package budget. That mode returns a failing status while the production package has 2,000 or more lines. A reported excess in the reached bodies alone rules out meeting the target even after trimming unrelated package code.
+
+The package total counts physical lines including comments and blank lines. Production excludes the entire formatted top-level `test { ... }` blocks. The task reports four disjoint parts of production.
+
+- **Reached checker bodies** are function signatures, contracts and bodies on the first-order package-local call paths below, counted once even when multiple receipt families use them.
+- **Writer-only bodies** are functions reached from datatype/mixed encoders and integer witness writers after excluding functions reached by checkers. An encoder can produce arbitrary bytes, so acceptance must still validate those bytes.
+- **Other function bodies** include additional kernel surfaces such as text LRAT, live RAT replay, pseudo-Boolean, ring and quantified rules, and other projections and helpers outside these persisted entry points. These become trust dependencies for consumers that call them.
+- **Other production lines** include data types, constants, imports, documentation and spacing outside functions. Data representation and constant meanings still need review.
+
+The task follows named direct calls, resolves package-local imports and aliases, and discovers top-level functions in formatted Vesper sources. It flags new public functions in the acceptance module for classification. This source inventory is intentionally narrower than a compiler call graph or an end-to-end TCB size. New entry points outside that module, indirect calls, methods and new lowering paths require a boundary review.
+
+## Receipt entry points
+
+| Caller and receipt | Package code that can change acceptance |
+| --- | --- |
+| Coma Boolean or word refutation | `acceptance::check_cnf`, binary LRAT RUP decoder, clause identifiers, hint replay, propagation and final empty-clause check. The persisted binary path filters unsupported hint forms. |
+| Coma Boolean or word counterexample | The model branch of `acceptance::check_cnf`, assignment-length and value checks, offsets, literal interpretation, and model lookup. This result witnesses satisfiability. |
+| Exact or rounded integer contradiction and integer split | `acceptance::check_integer`, integer evidence decoding, reconstruction of branch inequalities and exact-integer Farkas/rounding rules. |
+| Mixed EUF/integer contradiction | `acceptance::check_mixed`, mixed evidence decoding, arrangement reconstruction, congruence/equality rules, signed integer combination/rounding, then LRAT on the reconstructed clauses. Includes derived arrangements on that preparation path. |
+| Datatype contradiction | `acceptance::check_datatype`, external arena validation, replay of equality, constructor, selector and acyclicity reasoning, reconstructed blocking clauses, then LRAT. |
+| Word query preparation | `@vesper/sundance::word_proof::{constant_status,checked_query}` and `aig::{cone,encode}` invoke checked constant folding, AIG renaming/cone validation, Tseitin encoding checks and RUP for the optional constant unit. Their package-local checker bodies count once across these paths. |
+
+## Dependencies outside the line count
+
+| Boundary | Requirement for soundness |
+| --- | --- |
+| Source verification and Coma | The trusted statement is the original obligation with its admitted axioms. Parsing, typing, contract and effect lowering, instantiation, and VC construction must preserve that meaning. `@vesper/coma::negate_to_cnf` must encode the requested root. The word, mixed, integer and datatype paths must supply the correct external formula, terms, rows, sorts and constructors. [CNF construction](../../packages/vesper-coma/src/lib.ves) · [Word preparation](../../packages/vesper-sundance/src/word_proof.ves) |
+| Admission and cache framing | `@vesper/verify-source::trusted::admit` binds the declaration span, truth tables and arity to its pin. Coma's receipt key, framing and dispatch bind the request and its trust policy to the payload. Passing the correct external obligation to a checker, distinguishing model from refutation and replaying accepted bytes are soundness obligations at this boundary. A matching lookup key only selects candidate bytes. [Declaration admission](../../packages/vesper-verify-source/src/trusted.ves) · [Key construction](../../packages/vesper-coma/src/receipt_key.ves) · [Receipt dispatch](../../packages/vesper-coma/src/receipt_stream.ves) |
+| Primitive semantics | Runtime execution must implement the checker source, checked integer arithmetic, division, shifts, byte order, array bounds, collection indexing and mutation faithfully. Exact-integer rules also depend on `@vesper-std/verify::Int` arithmetic, comparison and division. Pin and identity checks rely on the digest implementation and its collision resistance. [Exact arithmetic](../../packages/vesper-std/verify/src/lib.ves) · [Digest](../../packages/vesper-std/hash/src/blake3.ves) |
+| Proof checking and refinement | The independent checker replays binary LRAT with a soundness proof for ordered RUP propagation, and uses Lean’s `Std.Tactic.BVDecide.LRAT.Checker` for general RAT proofs. The compiled obligation and its declared axiom roots must be supplied independently of the receipt. Lean's kernel, the foundational axioms used by the checked theorem and faithful execution of the independent checker belong to this boundary. Applying its theorem to another executable requires correspondence on the accepted inputs. Source contracts for clause IDs, signed decode, RUP occurrence and model lookup address specific Vesper functions. The inventory counts those functions even after a proof passes. |
+
+Search, heuristic choice, witness production, trace storage and cache transport may propose arbitrary evidence. Their output must cross the checked boundary each time it influences a verdict. Producing the wrong *obligation* is a separate risk from producing a bad proof for a correctly supplied obligation. The inventory therefore counts the package-local validation paths and names the external semantic dependencies separately.

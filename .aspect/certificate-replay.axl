@@ -1,0 +1,164 @@
+"""Independently replay Coma receipt records against caller-supplied obligations."""
+
+load("./lib/bazel_exec.axl", "executable")
+load("./lib/binary-fixture.axl", "le", "read_le", "write_bytes")
+load("./lib/certificate-models.axl", "compile_certificate_models")
+load("./lib/kernel-wire-differential.axl", "check_source_bounds", "check_wire_differential")
+load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
+
+_MAIN = "lean/KernelReceiptMain.lean"
+_FIXTURE = "packages/vesper-coma/receipt-replay-fixture"
+_DIGEST_BYTES = 32
+_LENGTH_BYTES = 8
+_TAG_BYTES = 1
+_HEADER_BYTES = _DIGEST_BYTES + _TAG_BYTES + _LENGTH_BYTES
+# Keep the public wire format in lockstep with the producer across all families.
+_EXPECTED_TAGS = [2, 1, 4, 5, 7, 3, 6, 2, 1]
+_GOAL, _MODEL, _INTEGER, _ROUNDED, _SPLIT, _MIXED, _DATATYPE, _WORD_REFUTATION, _WORD_MODEL = range(len(_EXPECTED_TAGS))
+
+def build_receipt_checker(ctx, root, work):
+    lean = ctx.std.env.var("VESPER_LEAN") or (ctx.std.fs.try_read_to_string(root + "/.ci-lean-path") or "").strip() or "lean"
+    compile_certificate_models(ctx, root, lean, work)
+    return lean, {"LEAN_PATH": work}
+
+def _pin_args(pins):
+    return [arg for pin in pins for arg in ["--allow-trusted", pin]]
+
+def replay_files(ctx, root, manifest, receipt, pins = [], checker = None):
+    lean, env = checker or build_receipt_checker(ctx, root, scratch_dir(ctx, "vesper-certificate-replay-"))
+    check(ctx, lean, ["--run", _MAIN, manifest, receipt] + _pin_args(pins), root, env)
+
+def _run(ctx: TaskContext) -> int:
+    args = ctx.args.tool_args
+    if len(args) < 2 or len(args) % 2 != 0 or any([opt != "--allow-trusted" for opt in args[2::2]]):
+        fail("usage: aspect verify replay-certificate -- OBLIGATIONS.json RECEIPT.bin [--allow-trusted DIGEST ...]")
+    cwd = ctx.std.env.current_dir()
+    replay_files(ctx, ctx.std.env.aspect_root_dir(), root_path(cwd, args[0]), root_path(cwd, args[1]), args[3::2])
+    return 0
+
+replay_certificate = task(
+    kind = "replay-certificate",
+    group = ["verify"],
+    summary = "Check a receipt against independently supplied obligations",
+    implementation = _run,
+    args = {"tool_args": args.trailing_var_args(description = "Expected obligation manifest and raw receipt stream.")},
+)
+
+def _produce(ctx, root, work, compiler):
+    aspect = ctx.std.env.current_exe()
+    wasmtime = capture(ctx, aspect, ["bootstrap", "stage2", "--", "which"], root).strip()
+    build = ["bootstrap", "stage2", "--", "run"]
+    if compiler.endswith(".cwasm"):
+        build.append("--precompiled")
+    out = work + "/fixture.wasm"
+    check(ctx, aspect, build + [compiler, _FIXTURE, out], root)
+    csv = json.decode(capture(ctx, wasmtime, ["run", "--invoke", "main()", out], root))
+    data = bytes([int(n) for n in csv.split(",")])
+    at = 0
+    for want in _EXPECTED_TAGS:
+        if at + _HEADER_BYTES > len(data) or data[at + _DIGEST_BYTES] != want:
+            fail("Producer emitted the wrong record for tag %s" % want)
+        at += _HEADER_BYTES + read_le(data, at + _DIGEST_BYTES + _TAG_BYTES, _LENGTH_BYTES)
+    if at != len(data):
+        fail("Producer emitted a truncated record or trailing data")
+    return data
+
+def _reject(ctx, root, lean, env, manifest, receipt, case):
+    result = command(ctx, lean, ["--run", _MAIN, manifest, receipt], root, env).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if result.status.code != 1 or "receipt rejected against the expected obligations" not in str(result.stderr):
+        fail("Expected semantic rejection of %s, got %s: %s%s" % (case, result.status.code, result.stdout, result.stderr))
+
+def _mutants(ctx, root, work, lean, env, manifest, receipt, data):
+    expected = ctx.std.fs.read_to_string(manifest)
+    path = work + "/mutant.json"
+    for case in ["root", "axioms", "model", "exact", "rounded", "split", "congruence", "constructor", "word-root", "word-gate", "order", "key"]:
+        changed = json.decode(expected)
+        qs = changed["obligations"]
+        if case == "root":
+            qs[_GOAL]["root"] = 0
+        elif case == "axioms":
+            qs[_GOAL]["declared"] = [0]
+        elif case == "model":
+            qs[_MODEL]["literals"][-1] = 2  # Substitute p for !p.
+        elif case == "exact":
+            qs[_INTEGER]["rows"][-1]["bound"] = 0
+        elif case == "rounded":
+            qs[_ROUNDED]["rows"][-1]["bound"] = 0
+        elif case == "split":
+            qs[_SPLIT]["rows"][-1]["bound"] = 0
+        elif case == "congruence":
+            qs[_MIXED]["nodes"][-1]["symbol"] = 13
+        elif case == "constructor":
+            qs[_DATATYPE]["nodes"][2]["constructor"] = False
+            qs[_DATATYPE]["nodes"][3]["constructor"] = False
+        elif case == "word-root":
+            qs[_WORD_REFUTATION]["root"] = qs[_WORD_MODEL]["root"]
+        elif case == "word-gate":
+            qs[_WORD_MODEL]["left"][1] = 3  # !x instead of x.
+        elif case == "order":
+            qs[_MODEL], qs[_GOAL] = qs[_GOAL], qs[_MODEL]
+        elif case == "key":
+            qs[_MODEL]["key"] = qs[_GOAL]["key"]
+        ctx.std.fs.write(path, json.encode(changed))
+        _reject(ctx, root, lean, env, path, receipt, case)
+    corrupt = work + "/mutant.bin"
+    for case, stream in [
+        ("truncated payload", data[:-1]),
+        ("trailing bytes", data + bytes([0])),
+        ("proof substitution", data[:_HEADER_BYTES] + bytes([0]) + data[_HEADER_BYTES + 1:]),
+        ("record kind", data[:_DIGEST_BYTES] + bytes([1]) + data[_DIGEST_BYTES + 1:]),
+        ("oversized length", data[:_DIGEST_BYTES + 1] + bytes([255] * _LENGTH_BYTES) + data[_HEADER_BYTES:]),
+    ]:
+        write_bytes(ctx, corrupt, stream)
+        _reject(ctx, root, lean, env, manifest, corrupt, case)
+    # Admission comes from the independent caller even for an otherwise
+    # valid proof. Selecting a digest in the manifest cannot authorize it.
+    requiring_pin = json.decode(expected)
+    pin = requiring_pin["obligations"][_GOAL]["key"]
+    requiring_pin["sourceAxioms"] = [pin]
+    ctx.std.fs.write(path, json.encode(requiring_pin))
+    _reject(ctx, root, lean, env, path, receipt, "missing caller axiom pin")
+    check(ctx, lean, ["--run", _MAIN, path, receipt] + _pin_args([pin]), root, env)
+    # Older integer proofs may contain leading zeroes. Change a one-byte
+    # weight to "01", adjusting both frames, and then change it to "+1".
+    start = 0
+    for _ in range(_INTEGER):
+        start += _HEADER_BYTES + read_le(data, start + _DIGEST_BYTES + _TAG_BYTES, _LENGTH_BYTES)
+    length_at = start + _DIGEST_BYTES + _TAG_BYTES
+    payload_at = start + _HEADER_BYTES
+    payload_size = read_le(data, length_at, _LENGTH_BYTES)
+    first_length_at = payload_at + _LENGTH_BYTES
+    first_text_at = first_length_at + _LENGTH_BYTES
+    if read_le(data, first_length_at, _LENGTH_BYTES) != 1 or data[first_text_at:first_text_at + 1] != b"1":
+        fail("Expected a single decimal digit in the production weight")
+    padded = data[:length_at] + le(payload_size + 1, _LENGTH_BYTES) + data[payload_at:first_length_at] + le(2, _LENGTH_BYTES)
+    write_bytes(ctx, corrupt, padded + b"0" + data[first_text_at:])
+    check(ctx, lean, ["--run", _MAIN, manifest, corrupt], root, env)
+    write_bytes(ctx, corrupt, padded + b"+" + data[first_text_at:])
+    _reject(ctx, root, lean, env, manifest, corrupt, "malformed integer weight")
+
+def _test(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    args = ctx.args.tool_args
+    if len(args) > 1:
+        fail("usage: aspect ci test-certificate-replay -- [STAGE2_COMPILER]")
+    compiler = root_path(ctx.std.env.current_dir(), args[0]) if args else executable(ctx, root, "//:stage2_compiler")
+    work = scratch_dir(ctx, "vesper-certificate-producer-")
+    data = _produce(ctx, root, work, compiler)
+    receipt = work + "/receipt.bin"
+    write_bytes(ctx, receipt, data)
+    manifest = root + "/" + _FIXTURE + "/expected.json"
+    lean, env = build_receipt_checker(ctx, root, work)
+    check_wire_differential(ctx, root, work, compiler, lean, env, manifest, data)
+    check_source_bounds(ctx, root, work, lean)
+    check(ctx, lean, ["--run", _MAIN, manifest, receipt], root, env)
+    _mutants(ctx, root, work, lean, env, manifest, receipt, data)
+    return 0
+
+test_certificate_replay = task(
+    kind = "test-certificate-replay",
+    group = ["ci"],
+    summary = "Replay every production record kind and reject obligation substitutions",
+    implementation = _test,
+    args = {"tool_args": args.trailing_var_args(description = "Optional Stage 2 compiler built for this checkout.")},
+)

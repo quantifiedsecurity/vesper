@@ -2,18 +2,18 @@
 // order. Each record is independently keyed and replayed on regenerated CNF.
 use @vesper-std/hash::blake3::{Digest, blake3, digest_bytes};
 use @vesper-std/verify::Int;
-use @vesper/cert::{check_model};
+use @vesper/cert::acceptance::{
+    CnfDecision, check_cnf, check_mixed, check_integer, check_datatype as replay_datatype, MODEL,
+    REFUTATION, MIXED_REFUTATION, INTEGER_REFUTATION, ROUNDED_INTEGER_REFUTATION,
+    DATATYPE_REFUTATION, INTEGER_SPLIT_REFUTATION
+};
 use @vesper/cert::arrangement::Link;
 use @vesper/cert::datatype::Arena as DatatypeArena;
 use @vesper/cert::datatype_receipt::{check as check_datatype, encode as encode_datatype};
 use @vesper/cert::datatype_theory::{checked_clauses as datatype_clauses, Receipt as DatatypeProof};
-use @vesper/cert::integer_receipt::{
-    IntegerSplit, check as check_integer, check_split, valid_shape, write_values, write_split
-};
-use @vesper/cert::lrat_binary::check_rup;
+use @vesper/cert::integer_receipt::{IntegerSplit, valid_shape, write_values, write_split};
 use @vesper/cert::mixed_receipt::{
-    Query as MixedQuery, check as check_mixed, database as mixed_database, encode as encode_mixed,
-    derive_arrangements
+    Query as MixedQuery, database as mixed_database, encode as encode_mixed, derive_arrangements
 };
 use @vesper/sundance::lrat::{encode, encode_arrays};
 use @vesper/sundance::combined_search::Witness as MixedProofs;
@@ -42,12 +42,6 @@ const COMPONENT_FORMAT: Str = "vesper-source/component/1";
 const WORD_BYTES: u64 = 8;
 const BYTE_BITS: u32 = 8;
 const DIGEST_BYTES: u64 = 32;
-const MODEL: u8 = 1;
-const REFUTATION: u8 = 2;
-const MIXED_REFUTATION: u8 = 3;
-const INTEGER_REFUTATION: u8 = 4;
-const ROUNDED_INTEGER_REFUTATION: u8 = 5;
-const DATATYPE_REFUTATION: u8 = 6;
 const HEADER_BYTES: u64 = DIGEST_BYTES + 1 + WORD_BYTES;
 
 pub copy struct MixedLimits {
@@ -73,6 +67,10 @@ copy struct Record {
 }
 
 pub struct Receipts {
+    audit_enabled: bool,
+    audit_json: ChunkSeq[u8],
+    audit_records: u64,
+    audit_entries: u64,
     trial: bool,
     seed: u64,
     pub enabled: bool,
@@ -89,6 +87,9 @@ pub struct Receipts {
 }
 
 pub copy struct ReceiptCursor {
+    audit_bytes: u64,
+    audit_records: u64,
+    audit_entries: u64,
     position: u64,
     end: u64,
     hits: u64,
@@ -97,6 +98,9 @@ pub copy struct ReceiptCursor {
 
 pub fn checkpoint(in tape: Receipts) -> ReceiptCursor {
     ReceiptCursor {
+        audit_bytes: tape.audit_json.len(),
+        audit_records: tape.audit_records,
+        audit_entries: tape.audit_entries,
         position: tape.pos,
         end: tape.output.len(),
         hits: tape.hits,
@@ -106,6 +110,9 @@ pub fn checkpoint(in tape: Receipts) -> ReceiptCursor {
 
 // Restore the append-only stream before retrying the same source query.
 pub fn rewind(inout tape: Receipts, cursor: ReceiptCursor) {
+    tape.audit_json.truncate(cursor.audit_bytes);
+    tape.audit_records = cursor.audit_records;
+    tape.audit_entries = cursor.audit_entries;
     tape.pos = cursor.position;
     tape.output.truncate(cursor.end);
     tape.hits = cursor.hits;
@@ -114,6 +121,10 @@ pub fn rewind(inout tape: Receipts, cursor: ReceiptCursor) {
 
 pub fn disabled() -> Receipts {
     Receipts {
+        audit_enabled: false,
+        audit_json: ChunkSeq::new[u8](),
+        audit_records: 0,
+        audit_entries: 0,
         trial: false,
         seed: 0,
         enabled: false,
@@ -127,6 +138,67 @@ pub fn disabled() -> Receipts {
         logic: ChunkSeq::new[u8](),
         trust: ChunkSeq::new[u8](),
         program: ChunkSeq::new[u8]()
+    }
+}
+// Enable on a fresh tape. Export succeeds only when every emitted record
+// (including cache hits) received an independent request from its caller.
+pub fn enable_audit(inout tape: Receipts) {
+    tape.audit_enabled = tape.output.len() == 0;
+}
+pub fn all_replayed(in tape: Receipts) -> bool {
+    tape.hits == tape.audit_records
+        && tape.pos == tape.input.len()
+        && tape.input.as_slice().eq(in tape.output.as_slice())
+}
+
+pub fn manifest(in tape: Receipts, in source_axioms: ChunkSeq[Digest]) -> Option[ChunkSeq[u8]] {
+    if !tape.enabled
+        || !tape.audit_enabled
+        || !tape.complete
+        || tape.audit_records == 0
+        || tape.audit_records != tape.audit_entries
+        || tape.audit_json.len() > self::receipt_manifest::MAX_BYTES
+    {
+        return Option::None;
+    }
+    let mut data = ChunkSeq::new[u8]();
+    data.extend(in self::receipt_manifest::PREFIX.as_bytes());
+    data.extend(in tape.audit_json.as_slice());
+    data.extend(in "],\"sourceAxioms\":[".as_bytes());
+    for j in 0..source_axioms.len() {
+        self::receipt_manifest::comma(inout data, j);
+        let mut hex = String::new();
+        match source_axioms.try_get(j) {
+            Option::Some(d) => @vesper-std/hash::blake3::digest_hex(d, inout hex),
+            Option::None => return Option::None,
+        }
+        data.extend(in "\"".as_bytes());
+        data.extend(in hex.as_bytes());
+        data.extend(in "\"".as_bytes());
+    }
+    data.extend(in self::receipt_manifest::SUFFIX.as_bytes());
+    Option::Some(data)
+}
+
+fn request(inout tape: Receipts, in key: Slice[u8], in kind: Str) -> bool {
+    if !tape.audit_enabled || !tape.complete {
+        return false;
+    }
+    if tape.audit_records != wrapping_add(tape.audit_entries, 1)
+        || tape.audit_json.len() > self::receipt_manifest::MAX_BYTES
+    {
+        tape.complete = false;
+        return false;
+    }
+    self::receipt_manifest::header(inout tape.audit_json, in key, in kind);
+    true
+}
+
+fn finish_request(inout tape: Receipts, ok: bool) {
+    tape.audit_json.extend(in "}".as_bytes());
+    tape.audit_entries = wrapping_add(tape.audit_entries, 1);
+    if !ok || tape.audit_json.len() > self::receipt_manifest::MAX_BYTES {
+        tape.complete = false;
     }
 }
 pub fn seeded_trial(seed: u64) -> Receipts {
@@ -217,14 +289,8 @@ fn record(inout tape: Receipts, in digest: Slice[u8]) -> Option[Record] {
     let tag_at = wrapping_add(start, DIGEST_BYTES);
     let size_at = wrapping_add(tag_at, 1);
     let payload = wrapping_add(start, HEADER_BYTES);
-    if payload > tape.input.len() {
-        return Option::None;
-    }
-    let size = tape.input.as_slice().try_read_u64_le(size_at).unwrap_or(MAX_RECEIPT_BYTES);
-    if size > wrapping_sub(tape.input.len(), payload) {
-        return Option::None;
-    }
-    let end = wrapping_add(payload, size);
+    let size = tape.input.as_slice().try_read_u64_le(size_at)?;
+    let end = self::receipt_bounds::checked_payload_end(tape.input.len(), payload, size)?;
     tape.pos = end;
     for i in 0..DIGEST_BYTES {
         if tape.input.try_get(wrapping_add(start, i)) != digest.try_get(i) {
@@ -244,6 +310,9 @@ fn remaining_output(in tape: Receipts) -> u64 {
 fn record_hit(inout tape: Receipts, entry: Record) {
     tape.hits = wrapping_add(tape.hits, 1);
     if tape.complete && wrapping_sub(entry.end, entry.start) <= remaining_output(in tape) {
+        if tape.audit_enabled {
+            tape.audit_records = wrapping_add(tape.audit_records, 1);
+        }
         for i in entry.start..entry.end {
             let byte = tape.input.try_get(i).unwrap_or(0);
             tape.output.push(byte);
@@ -255,6 +324,9 @@ fn record_hit(inout tape: Receipts, entry: Record) {
 fn store_record(inout tape: Receipts, in token: Slice[u8], tag: u8, in data: Slice[u8]) {
     let size = wrapping_add(HEADER_BYTES, data.len());
     if tape.complete && size <= remaining_output(in tape) {
+        if tape.audit_enabled {
+            tape.audit_records = wrapping_add(tape.audit_records, 1);
+        }
         tape.output.extend(in token);
         tape.output.push(tag);
         word(inout tape.output, data.len());
@@ -289,22 +361,16 @@ fn replay_status(
     in offsets: ChunkSeq[u64]
 ) -> u64 {
     let data = tape.input.as_slice();
-    if entry.tag == MODEL && wrapping_sub(entry.end, entry.payload) == variables {
-        let mut model = ChunkSeq::new[u64]();
-        for i in entry.payload..entry.end {
-            model.push(widen_u64(data.try_get(i).unwrap_or(0)));
-        }
-        if check_model(in literals, in offsets, in model) {
-            COUNTEREXAMPLE
-        } else {
-            UNKNOWN
-        }
-    } else if entry.tag == REFUTATION
-        && check_rup(in literals, in offsets, in data[entry.payload..entry.end])
-    {
-        PROVED
-    } else {
-        UNKNOWN
+    match check_cnf(
+        variables,
+        in literals,
+        in offsets,
+        entry.tag,
+        in data[entry.payload..entry.end]
+    ) {
+        CnfDecision::CnfModel => COUNTEREXAMPLE,
+        CnfDecision::CnfRefuted => PROVED,
+        CnfDecision::CnfDeclined => UNKNOWN,
     }
 }
 pub fn resolve(
@@ -380,15 +446,35 @@ fn resolve_boolean(
         in cnf.literals,
         in cnf.offsets
     );
-    if hit != UNKNOWN {
-        return hit;
+    let mut status = hit;
+    if hit == UNKNOWN {
+        let result = discharge_encoded(in tags, in a, in b, root, in cnf, budget, 0, true);
+        if optional && result.status == UNKNOWN {
+            tape.pos = start;
+            return UNKNOWN;
+        }
+        status = store(
+            inout tape,
+            in token.as_slice(),
+            in cnf.literals,
+            in cnf.offsets,
+            sink result
+        );
     }
-    let result = discharge_encoded(in tags, in a, in b, root, in cnf, budget, 0, true);
-    if optional && result.status == UNKNOWN {
-        tape.pos = start;
-        return UNKNOWN;
+    if tape.audit_enabled && (status == COUNTEREXAMPLE || status == PROVED) {
+        let kind = if status == PROVED { "goal" } else { "model" };
+        if request(inout tape, in token.as_slice(), in kind) {
+            self::receipt_manifest::flat(inout tape.audit_json, in cnf.literals, in cnf.offsets);
+            if status == PROVED {
+                self::receipt_manifest::dag(inout tape.audit_json, in tags, in a, in b, root);
+            } else {
+                tape.audit_json.extend(in ",\"variables\":".as_bytes());
+                self::receipt_manifest::num(inout tape.audit_json, cnf.variables);
+            }
+            finish_request(inout tape, true);
+        }
     }
-    store(inout tape, in token.as_slice(), in cnf.literals, in cnf.offsets, sink result)
+    status
 }
 
 fn store(
@@ -467,32 +553,42 @@ pub fn resolve_word(in g: Builder, root: u64, budget: u64, inout tape: Receipts)
         in query.cnf.literals,
         in query.cnf.offsets
     );
-    if hit == PROVED {
-        return UNSAT;
+    let mut decision = hit;
+    let mut status = if hit == PROVED { UNSAT } else { SAT };
+    if hit == UNKNOWN {
+        let result = solve_query(in query, budget, tape.seed);
+        status = result.status;
+        let packed = Outcome {
+            status: if result.status == UNSAT {
+                PROVED
+            } else if result.status == SAT {
+                COUNTEREXAMPLE
+            } else {
+                UNKNOWN
+            },
+            model: result.model,
+            proof: result.proof
+        };
+        decision = store(
+            inout tape,
+            in token.as_slice(),
+            in query.cnf.literals,
+            in query.cnf.offsets,
+            sink packed
+        );
     }
-    if hit == COUNTEREXAMPLE {
-        return SAT;
-    }
-    let result = solve_query(in query, budget, tape.seed);
-    let status = result.status;
-    let packed = Outcome {
-        status: if status == UNSAT {
-            PROVED
-        } else if status == SAT {
-            COUNTEREXAMPLE
+    if tape.audit_enabled && (decision == COUNTEREXAMPLE || decision == PROVED) {
+        let model = decision == COUNTEREXAMPLE;
+        let kind = if model {
+            "word-model"
         } else {
-            UNKNOWN
-        },
-        model: result.model,
-        proof: result.proof
-    };
-    let saved = store(
-        inout tape,
-        in token.as_slice(),
-        in query.cnf.literals,
-        in query.cnf.offsets,
-        sink packed
-    );
+            "word-refutation"
+        };
+        if request(inout tape, in token.as_slice(), in kind) {
+            self::receipt_manifest_word::emit(inout tape.audit_json, in g, root, in query);
+            finish_request(inout tape, true);
+        }
+    }
     status
 }
 
@@ -633,7 +729,7 @@ pub fn try_resolve_derived_mixed(
 
 fn mixed_hit(in query: MixedQuery, in tape: Receipts, entry: Record) -> bool {
     let input = tape.input.as_slice();
-    entry.tag == MIXED_REFUTATION && check_mixed(in query, in input[entry.payload..entry.end])
+    check_mixed(in query, entry.tag, in input[entry.payload..entry.end])
 }
 
 fn integer_hit(
@@ -645,16 +741,51 @@ fn integer_hit(
     budget: u64
 ) -> bool {
     let data = tape.input.as_slice();
-    replay_integer(
-        entry.tag,
+    check_integer(
         columns,
         in coefficients,
         in bounds,
-        in data[entry.payload..entry.end],
-        budget
+        budget,
+        entry.tag,
+        in data[entry.payload..entry.end]
     )
 }
 
+fn audit_mixed(inout tape: Receipts, in key: Slice[u8], in original: MixedQuery, derived: bool) {
+    if request(inout tape, in key, in "mixed") {
+        let ok = self::receipt_manifest_mixed::emit(inout tape.audit_json, in original, derived);
+        finish_request(inout tape, ok);
+    }
+}
+fn audit_integer(
+    inout tape: Receipts,
+    in key: Slice[u8],
+    columns: u64,
+    in coeffs: ChunkSeq[Int],
+    in bounds: ChunkSeq[Int]
+) {
+    if request(inout tape, in key, in "integer") {
+        let ok = self::receipt_manifest::rows(inout tape.audit_json, columns, in coeffs, in bounds);
+        finish_request(inout tape, ok);
+    }
+}
+fn audit_datatype(
+    inout tape: Receipts,
+    in key: Slice[u8],
+    in literals: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in a: DatatypeArena
+) {
+    if request(inout tape, in key, in "datatype") {
+        let ok = self::receipt_manifest_datatype::emit(
+            inout tape.audit_json,
+            in literals,
+            in offsets,
+            in a
+        );
+        finish_request(inout tape, ok);
+    }
+}
 fn mixed_refutation(
     in query: MixedQuery,
     in original: MixedQuery,
@@ -675,6 +806,12 @@ fn mixed_refutation(
             Option::Some(entry) => {
                 if mixed_hit(in query, in tape, entry) {
                     record_hit(inout tape, entry);
+                    audit_mixed(
+                        inout tape,
+                        in token.as_slice(),
+                        in original,
+                        derivation_budget != 0
+                    );
                     return PROVED;
                 }
             },
@@ -729,6 +866,7 @@ fn mixed_refutation(
                     MIXED_REFUTATION,
                     in bytes.as_slice()
                 );
+                audit_mixed(inout tape, in token.as_slice(), in original, derivation_budget != 0);
             },
             Option::None => {
                 tape.complete = false;
@@ -737,8 +875,6 @@ fn mixed_refutation(
     }
     PROVED
 }
-
-const INTEGER_SPLIT_REFUTATION: u8 = 7;
 
 fn integer_token(
     columns: u64,
@@ -799,22 +935,6 @@ fn store_integer(
     store_record(inout tape, in token, tag, in data.as_slice());
 }
 
-fn replay_integer(
-    tag: u8,
-    columns: u64,
-    in coefficients: ChunkSeq[Int],
-    in bounds: ChunkSeq[Int],
-    in data: Slice[u8],
-    budget: u64
-) -> bool {
-    if tag == INTEGER_SPLIT_REFUTATION {
-        return check_split(columns, in coefficients, in bounds, in data, budget);
-    }
-    let rounded = tag == ROUNDED_INTEGER_REFUTATION;
-    (rounded || tag == INTEGER_REFUTATION)
-        && check_integer(columns, in coefficients, in bounds, rounded, in data, budget)
-}
-
 fn store_integer_split(inout tape: Receipts, in token: Slice[u8], in proof: IntegerSplit) {
     if !tape.enabled || !tape.complete {
         return;
@@ -857,6 +977,13 @@ pub fn resolve_integer(
                             budget
                         ) {
                             record_hit(inout tape, entry);
+                            audit_integer(
+                                inout tape,
+                                in token.as_slice(),
+                                columns,
+                                in coefficients,
+                                in bounds
+                            );
                             return PROVED;
                         }
                     },
@@ -876,6 +1003,7 @@ pub fn resolve_integer(
         budget
     ) {
         store_integer(inout tape, in token.as_slice(), in weights, in ChunkSeq::new[Int]());
+        audit_integer(inout tape, in token.as_slice(), columns, in coefficients, in bounds);
         return PROVED;
     }
     if let Option::Some(proof) = find_integer_conflict(
@@ -887,10 +1015,12 @@ pub fn resolve_integer(
         budget
     ) {
         store_integer(inout tape, in token.as_slice(), in proof.weights, in proof.divisors);
+        audit_integer(inout tape, in token.as_slice(), columns, in coefficients, in bounds);
         return PROVED;
     }
     if let Option::Some(proof) = refute_split(columns, in coefficients, in bounds, budget, budget) {
         store_integer_split(inout tape, in token.as_slice(), in proof);
+        audit_integer(inout tape, in token.as_slice(), columns, in coefficients, in bounds);
         return PROVED;
     }
     tape.complete = false;
@@ -964,7 +1094,7 @@ fn check_datatype_receipt(
     entry: Record
 ) -> bool {
     let data = tape.input.as_slice();
-    check_datatype(in literals, in offsets, in a, in data[entry.payload..entry.end])
+    replay_datatype(in literals, in offsets, in a, entry.tag, in data[entry.payload..entry.end])
 }
 
 // Lowering must supply the original obligation bytes and reconstruct the
@@ -981,10 +1111,9 @@ pub fn resolve_datatype(
     if tape.enabled {
         token = datatype_token(in literals, in offsets, in a, in vc, limits, in tape);
         if let Option::Some(entry) = record(inout tape, in token.as_slice()) {
-            if entry.tag == DATATYPE_REFUTATION
-                && check_datatype_receipt(in literals, in offsets, in a, in tape, entry)
-            {
+            if check_datatype_receipt(in literals, in offsets, in a, in tape, entry) {
                 record_hit(inout tape, entry);
+                audit_datatype(inout tape, in token.as_slice(), in literals, in offsets, in a);
                 return PROVED;
             }
         }
@@ -1005,13 +1134,15 @@ pub fn resolve_datatype(
     };
     if tape.enabled && tape.complete {
         match datatype_bytes(in literals, in offsets, in a, in proof) {
-            Option::Some(data) =>
+            Option::Some(data) => {
                 store_record(
                     inout tape,
                     in token.as_slice(),
                     DATATYPE_REFUTATION,
                     in data.as_slice()
-                ),
+                );
+                audit_datatype(inout tape, in token.as_slice(), in literals, in offsets, in a);
+            },
             Option::None => {
                 tape.complete = false;
             },

@@ -1,0 +1,164 @@
+"""Regenerate and independently check the receipts emitted for a Vesper file."""
+
+load("./certificate-replay.axl", "build_receipt_checker", "replay_files")
+load("./lib/bazel_exec.axl", "executable")
+load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
+
+_MAX_U64 = 18446744073709551615
+_PACKAGE = "packages/vesper-verify-source/kernel-audit"
+_USAGE = "aspect verify source-receipts -- SOURCE [--budget SEARCH_FUEL] [--component FUNCTION] [--receipt FILE] [--out NEW_DIRECTORY] [--allow-trusted DIGEST] [--compiler STAGE2]"
+
+def _build(ctx, root, work, supplied):
+    compiler = supplied or executable(ctx, root, "//:stage2_compiler")
+    aspect = ctx.std.env.current_exe()
+    runtime = capture(ctx, aspect, ["bootstrap", "stage2", "--", "which"], root).strip()
+    args = ["bootstrap", "stage2", "--", "run"]
+    if compiler.endswith(".cwasm"):
+        args.append("--precompiled")
+    wasm = work + "/export.wasm"
+    check(ctx, aspect, args + [compiler, _PACKAGE, wasm], root)
+    cached = work + "/export.cwasm"
+    check(ctx, runtime, ["compile", wasm, "-o", cached], work)
+    return runtime, cached
+
+def _export(ctx, root, work, runtime, binary, warm, budget = 0):
+    args = ["run", "--allow-precompiled", "--dir", work + "::.", "--invoke",
+            "main(%s,%d)" % ("true" if warm else "false", budget), binary]
+    return capture(ctx, runtime, args, root).strip() == "true"
+
+def _run(ctx: TaskContext) -> int:
+    args = ctx.args.tool_args
+    if not args or len(args) % 2 == 0:
+        fail("usage: " + _USAGE)
+    cwd = ctx.std.env.current_dir()
+    root = ctx.std.env.aspect_root_dir()
+    work = scratch_dir(ctx, "vesper-source-receipts-")
+    ctx.std.fs.copy(root_path(cwd, args[0]), work + "/input.ves")
+    compiler = ""
+    prior = ""
+    component = ""
+    pins = []
+    destination = ""
+    budget = 0
+    for i in range(1, len(args), 2):
+        name, value = args[i], args[i + 1]
+        if name == "--compiler" and not compiler:
+            compiler = root_path(cwd, value)
+        elif name == "--receipt" and not prior:
+            prior = root_path(cwd, value)
+        elif name == "--component" and not component and value:
+            component = value
+        elif name == "--budget" and not budget:
+            budget = int(value)
+            if budget < 1 or budget > _MAX_U64:
+                fail("--budget must be a positive u64")
+        elif name == "--out" and not destination:
+            destination = root_path(cwd, value)
+            if ctx.std.fs.exists(destination):
+                fail("Output directory already exists: " + destination)
+        elif name == "--allow-trusted":
+            pins.append(value)
+        else:
+            fail("usage: " + _USAGE)
+    ctx.std.fs.write(work + "/component.txt", component)
+    ctx.std.fs.write(work + "/pins.txt", "".join([p + "\n" for p in pins]))
+    if prior:
+        ctx.std.fs.copy(prior, work + "/prior.bin")
+    runtime, binary = _build(ctx, root, work, compiler)
+    if not _export(ctx, root, work, runtime, binary, bool(prior), budget):
+        fail("Source verification, trust admission or complete receipt generation/replay failed")
+    replay_files(ctx, root, work + "/obligations.json", work + "/receipt.bin", pins)
+    if destination:
+        parent = destination.rpartition("/")[0]
+        stage = ctx.std.fs.mkdtemp(parent = parent, prefix = ".vesper-receipt-")
+        ctx.defer(lambda: ctx.std.fs.remove_dir_all(stage))
+        pending = stage + "/bundle"
+        ctx.std.fs.create_dir(pending)
+        for name in ["obligations.json", "receipt.bin"]:
+            ctx.std.fs.copy(work + "/" + name, pending + "/" + name)
+        ctx.std.fs.rename(pending, destination)
+        ctx.std.io.stdout.write("Wrote verified receipt and obligations to " + destination + "\n")
+    return 0
+
+source_receipts = task(
+    group = ["verify"],
+    kind = "source-receipts",
+    summary = "Replay a source file's actual receipt against independently regenerated obligations",
+    implementation = _run,
+    args = {"tool_args": args.trailing_var_args(description = _USAGE)},
+)
+
+_IDENTITY = "fn id(x:bool)->bool ensures result==x {x}"
+_TRUSTED_SOURCE = "@trusted fn assumed(x:bool) ensures x {} @proof fn use_assumption(x:bool) ensures x {assumed(x);assert(x);}"
+_TRUSTED_PIN = "51191c113c37f50e8758209ae436d5debee3db7584f798904b4272478954390f"
+
+_FAMILY_FIXTURES = [
+    ("fn value(x:u8)->u8 requires x<7 ensures result<8 {x}", 0, ["word-model", "word-refutation"]),
+    ("@proof fn f(x:Int,y:Int) requires 2*x+4*y<=3 ensures 2*x+4*y<=4 ensures 2*x+4*y<=2 {}", 16384, ["integer", "integer"]),
+    ("copy enum Packet { Idle, Data(u64,bool) } @proof fn f(a:u64,b:u64,left:bool,right:bool) requires Packet::Data(a,left)==Packet::Data(b,right) ensures a==b && left==right {}", 0, ["datatype", "datatype"]),
+]
+
+def _test(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    args = ctx.args.tool_args
+    if len(args) > 1:
+        fail("usage: aspect ci verify-source-receipt-export -- [STAGE2_COMPILER]")
+    compiler = root_path(ctx.std.env.current_dir(), args[0]) if args else ""
+    work = scratch_dir(ctx, "vesper-source-receipt-test-")
+    runtime, binary = _build(ctx, root, work, compiler)
+    source, pins = work + "/input.ves", work + "/pins.txt"
+    receipt, manifest = work + "/receipt.bin", work + "/obligations.json"
+    prior = work + "/prior.bin"
+    ctx.std.fs.write(work + "/component.txt", "")
+    ctx.std.fs.write(source, _IDENTITY)
+    ctx.std.fs.write(pins, "")
+    if not _export(ctx, root, work, runtime, binary, False):
+        fail("Source verifier failed to export a cold proof")
+    ctx.std.fs.copy(receipt, prior)
+    fresh = ctx.std.fs.read_to_string(manifest)
+    if not _export(ctx, root, work, runtime, binary, True) or ctx.std.fs.read_to_string(manifest) != fresh:
+        fail("Cached proof disagrees with the regenerated obligation")
+    checker = build_receipt_checker(ctx, root, work)
+    replay_files(ctx, root, manifest, receipt, checker = checker)
+    ctx.std.fs.write(work + "/component.txt", "id")
+    if _export(ctx, root, work, runtime, binary, True):
+        fail("A whole-file stream was admitted for the component cache")
+    if not _export(ctx, root, work, runtime, binary, False):
+        fail("Source verifier failed to export its component obligations")
+    ctx.std.fs.copy(receipt, prior)
+    if not _export(ctx, root, work, runtime, binary, True):
+        fail("Source verifier could not replay the exact component receipt")
+    ctx.std.fs.write(work + "/component.txt", "")
+    ctx.std.fs.write(prior, "truncated")
+    if _export(ctx, root, work, runtime, binary, True):
+        fail("Proof search replaced a malformed receipt during audit")
+    ctx.std.fs.write(source, _TRUSTED_SOURCE)
+    if _export(ctx, root, work, runtime, binary, False):
+        fail("A source axiom was admitted without its independent pin")
+    ctx.std.fs.write(pins, _TRUSTED_PIN + "\n")
+    if not _export(ctx, root, work, runtime, binary, False):
+        fail("The verifier did not export the pinned source proof")
+    if json.decode(ctx.std.fs.read_to_string(manifest)).get("sourceAxioms") != [_TRUSTED_PIN]:
+        fail("The regenerated manifest lost its source declaration dependency")
+    replay_files(ctx, root, manifest, receipt, [_TRUSTED_PIN], checker)
+    ctx.std.fs.write(pins, "")
+    for text, budget, kinds in _FAMILY_FIXTURES:
+        ctx.std.fs.write(source, text)
+        if not _export(ctx, root, work, runtime, binary, False, budget):
+            fail("Failed to emit real source evidence for " + kinds[0])
+        requests = json.decode(ctx.std.fs.read_to_string(manifest))["obligations"]
+        if [q["kind"] for q in requests] != kinds:
+            fail("Source verifier did not emit the expected " + kinds[0] + " obligations")
+        ctx.std.fs.copy(receipt, prior)
+        if not _export(ctx, root, work, runtime, binary, True, budget):
+            fail("Source verifier could not reuse the actual " + kinds[0] + " stream")
+        replay_files(ctx, root, manifest, receipt, checker = checker)
+    return 0
+
+test_source_receipts = task(
+    group = ["ci"],
+    kind = "verify-source-receipt-export",
+    summary = "Check cold, cached and explicitly trusted source proofs through the independent kernel",
+    implementation = _test,
+    args = {"tool_args": args.trailing_var_args(description = "Optional Stage2 compiler from this checkout.")},
+)

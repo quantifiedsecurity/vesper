@@ -1,0 +1,69 @@
+use self::{REPLAY_SOURCE, SEARCH_BUDGET};
+use @vesper-std/fs::{IoError, read_path_limit};
+use @vesper/coma::recipe::{formula_new, atom, assume};
+use @vesper/coma::receipt_stream::{begin, resolve};
+use @vesper/coma::discharge::PROVED;
+use @vesper/cert::lrat_binary::check_rup;
+use @vesper/cert::receipt_words::WORD_BYTES;
+
+const RAW_RUP: u8 = 0;
+const FRAMED_GOAL: u8 = 1;
+const FLAG_YES: u8 = 49;
+const FLAG_NO: u8 = 48;
+const CORPUS_PATH: Str = "wire-cases.bin";
+const CORPUS_LIMIT: u64 = 1048576;
+
+fn framed(in bytes: Slice[u8]) -> bool {
+    let mut input = ChunkSeq::new[u8]();
+    input.extend(in bytes);
+    let mut tape = begin(in REPLAY_SOURCE.as_bytes(), sink input);
+    let mut f = formula_new();
+    let p = atom(inout f).unwrap_or(0);
+    let root = assume(inout f, p, p).unwrap_or(0);
+    let verdict = resolve(in f.tags, in f.a, in f.b, root, SEARCH_BUDGET, inout tape);
+    // A rejected cache record can still be proved afresh. A cache hit counts
+    // only a checked input record, and its output copies exactly those bytes.
+    verdict == PROVED && tape.hits == 1 && tape.complete && tape.output.len() == bytes.len()
+}
+
+pub fn run() -> String eff [Ffi[StdFs]] {
+    let corpus = handle Fail[IoError] in {
+        read_path_limit(in CORPUS_PATH.as_bytes(), CORPUS_LIMIT)
+    } with {
+        return bytes => bytes,
+        raise(_, _) => ChunkSeq::new[u8](),
+    };
+    let mut literals = ChunkSeq::new[u64]();
+    let mut offsets = ChunkSeq::new[u64]();
+    for n in [2u64, 4, 3, 5] {
+        literals.push(n);
+    }
+    for n in [0u64, 2, 3, 4] {
+        offsets.push(n);
+    }
+    let mut answer = ChunkSeq::new[u8]();
+    let mut pos = 0u64;
+    while pos < corpus.len() {
+        let kind = corpus.try_get(pos).unwrap_or(RAW_RUP);
+        pos = wrapping_add(pos, 1);
+        let length = match corpus.as_slice().try_read_u64_le(pos) {
+            Option::Some(n) => n,
+            Option::None => return String::new(),
+        };
+        let start = wrapping_add(pos, WORD_BYTES);
+        if length > wrapping_sub(corpus.len(), start) {
+            return String::new();
+        }
+        pos = wrapping_add(start, length);
+        let data = corpus[start..pos];
+        let ok = if kind == RAW_RUP {
+            check_rup(in literals, in offsets, in data)
+        } else if kind == FRAMED_GOAL {
+            framed(in data)
+        } else {
+            return String::new();
+        };
+        answer.push(if ok { FLAG_YES } else { FLAG_NO });
+    }
+    String::from_utf8(in answer.as_slice()).unwrap_or(String::new())
+}
