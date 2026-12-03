@@ -241,6 +241,94 @@ fn drain(n:u64)->u64 eff [Fail[ArithOverflow], %s]
 }
 """ % _ITERATION_REGION_GRADE
 
+_NESTED_REGION_BUDGET = "Region @ <= 8*n*m"
+_SHORT_NESTED_REGION_BUDGET = "Region @ <= 7*n*m"
+_SYMBOLIC_REGION_ITERATIONS = """fn count(n:u64,m:u64)->u64 eff [%s] ensures result==0 {
+    let mut outer=n;
+    let mut inner=m;
+    while outer>0 invariant outer==outer decreases outer {
+        inner=m;
+        while inner>0 invariant inner==inner decreases inner {
+            let value=region local(8) {let item=local.box(inner);local.get(in item)};
+            inner=wrapping_sub(value,1);
+        };
+        outer=wrapping_sub(outer,1);
+    };
+    outer
+}
+""" % _NESTED_REGION_BUDGET
+
+_LOOP_ARENA_CAPACITY = "region arena(16)"
+_SHORT_LOOP_ARENA_CAPACITY = "region arena(8)"
+_LOOP_ARENA_ALLOCATION = "arena.box(remaining)"
+_LIVE_LOOP_ARENA = """fn retain(n:u64)->u64 requires n>0 ensures result==n {
+    let mut remaining=n;
+    %s {
+        let retained=arena.box(n);
+        while remaining>0 invariant remaining==remaining decreases remaining {
+            let checkpoint=arena.checkpoint();
+            let temporary=%s;
+            let value=arena.get(in temporary);
+            arena.rewind(sink checkpoint);
+            remaining=wrapping_sub(value,1);
+        };
+        arena.get(in retained)
+    }
+}
+""" % (_LOOP_ARENA_CAPACITY, _LOOP_ARENA_ALLOCATION)
+
+_GROWING_ARENA_CAPACITY = "region arena(24)"
+_SHORT_GROWING_ARENA_CAPACITY = "region arena(16)"
+_GROWING_LOOP_ARENA = """fn retain(n:u64)->u64 requires n<=2 ensures result==n {
+    let mut remaining=n;
+    %s {
+        let retained=arena.box(n);
+        while remaining>0 invariant remaining==remaining decreases remaining {
+            let boxed=arena.box(remaining);
+            remaining=wrapping_sub(arena.get(in boxed),1);
+        };
+        arena.get(in retained)
+    }
+}
+""" % _GROWING_ARENA_CAPACITY
+
+_SECOND_HELPER_OPERATION = "Feed::read(first)"
+_TWO_OPERATION_CONTRACT = "requires n==3 ensures result==2"
+_BRANCHING_HANDLER_HELPER = """linear effect Feed {fn read(value:u64)->u64;}
+fn send(value:u64)->u64 eff [Feed] {
+    if value==0 {Feed::read(value)} else {
+        let first=Feed::read(value);
+        %s
+    }
+}
+fn count(n:u64)->u64 %s {
+    handle Feed state count=0u64 in {send(n)} with {
+        return (value,end)=>end,
+        read(payload,previous,resume)=>resume(payload,previous+%%1),
+    }
+}
+""" % (_SECOND_HELPER_OPERATION, _TWO_OPERATION_CONTRACT)
+
+_FLUSH_STATE_UPDATE = "resume(0u64,previous+%2)"
+_DISTINCT_HANDLER_OPERATIONS = """linear effect Feed {
+    fn read(value:u64)->u64;
+    fn flush()->u64;
+}
+fn send(value:u64)->u64 eff [Feed] {
+    if value==0 {Feed::flush()} else {
+        let first=Feed::read(value);
+        Feed::flush()
+    }
+}
+fn count(n:u64)->u64 requires n==3 ensures result==3 {
+    handle Feed state count=0u64 in {send(n)} with {
+        return (value,end)=>end,
+        read(payload,previous,resume)=>resume(payload,previous+%%1),
+        flush(previous,resume)=>%s,
+    }
+}
+""" % _FLUSH_STATE_UPDATE
+
 _WORD_STABILITY = """fn masked(x:u8)->u8
     ensures result==(x & 15)
 {
@@ -452,7 +540,7 @@ def _corpus_outcomes(ctx, root, binary, artifact, directory):
     over_budget = graded.replace(_REGION_GRADE, _EXCEEDED_REGION_GRADE)
     lost_carried_state = _CARRIED_STATE_LOOP.replace(_CARRIED_STATE_UPDATE, "resume(previous-1,previous)")
     cyclic_forwarding = _CARRIED_STATE_LOOP.replace(_CARRIED_STATE_OPERATION, "{step()}")
-    changed_forwarding = _CARRIED_STATE_LOOP.replace(_CARRIED_STATE_FORWARDER, "{read_feed()+%read_feed()}")
+    undeclared_forwarder_failure = _CARRIED_STATE_LOOP.replace(_CARRIED_STATE_FORWARDER, "{read_feed()+1}")
     wrong_payload = _CARRIED_PAYLOAD_LOOP.replace(_CARRIED_PAYLOAD_CALL, "Feed::read(i)")
     missing_payload = _CARRIED_PAYLOAD_LOOP + "fn step()->u64 eff [Feed] {Feed::read()}\n"
     forwarded_payload = _CARRIED_PAYLOAD_LOOP.replace(_CARRIED_PAYLOAD_CALL, "step(i)") + _PAYLOAD_FORWARDERS
@@ -460,6 +548,19 @@ def _corpus_outcomes(ctx, root, binary, artifact, directory):
     wrong_forwarder_result = forwarded_payload.replace(_PAYLOAD_STEP_BODY, "read_feed(value)+%1")
     early_return_over_budget = _GRADED_HANDLER_RETURN.replace(_REGION_GRADE, _EXCEEDED_REGION_GRADE)
     iterations_over_budget = _GRADED_HANDLER_ITERATIONS.replace(_ITERATION_REGION_GRADE, _SHORT_ITERATION_REGION_GRADE)
+    nested_iterations_over_budget = _SYMBOLIC_REGION_ITERATIONS.replace(_NESTED_REGION_BUDGET, _SHORT_NESTED_REGION_BUDGET)
+    overflowing_loop_arena = _LIVE_LOOP_ARENA.replace(_LOOP_ARENA_CAPACITY, _SHORT_LOOP_ARENA_CAPACITY)
+    zero_trip_loop_arena = overflowing_loop_arena.replace("requires n>0", "requires n==0")
+    undersized_growing_arena = _GROWING_LOOP_ARENA.replace(_GROWING_ARENA_CAPACITY, _SHORT_GROWING_ARENA_CAPACITY)
+    missing_helper_operation = _BRANCHING_HANDLER_HELPER.replace(_SECOND_HELPER_OPERATION, "first")
+    single_helper_operation = _BRANCHING_HANDLER_HELPER.replace(_TWO_OPERATION_CONTRACT, "requires n==0 ensures result==1")
+    helper_payload_chain = _BRANCHING_HANDLER_HELPER.replace(
+        _TWO_OPERATION_CONTRACT,
+        "requires n==3 ensures result==5",
+    ).replace("return (value,end)=>end", "return (value,end)=>value").replace("resume(payload,", "resume(payload+%1,")
+    ignored_helper_result = helper_payload_chain.replace(_SECOND_HELPER_OPERATION, "Feed::read(value)")
+    lost_flush_update = _DISTINCT_HANDLER_OPERATIONS.replace(_FLUSH_STATE_UPDATE, "resume(0u64,previous)")
+    repeated_flush_resume = _DISTINCT_HANDLER_OPERATIONS.replace(_FLUSH_STATE_UPDATE, _FLUSH_STATE_UPDATE + "+%resume(0u64,previous)")
     fixtures = [
         ("nested_result.ves", _NESTED_RESULT, [_VERIFIED], "", "", False),
         ("nested_result_mutant.ves", _NESTED_RESULT.replace("Flag::On => true", "Flag::On => false"), [_REFUTED], _POSTCONDITION, "ensures result", False),
@@ -477,7 +578,7 @@ def _corpus_outcomes(ctx, root, binary, artifact, directory):
         ("stateful_handler_carried_state.ves", _CARRIED_STATE_LOOP, [_VERIFIED], "", "", False),
         ("stateful_handler_carried_state_lost_write.ves", lost_carried_state, [_REFUTED], _INVARIANT, _CARRIED_STATE_HEADER, False),
         ("stateful_handler_forwarding_cycle.ves", cyclic_forwarding, [_INVALID], "", "", False),
-        ("stateful_handler_forwarding_computation.ves", changed_forwarding, [_INVALID], "", "", False),
+        ("stateful_handler_forwarding_undeclared_failure.ves", undeclared_forwarder_failure, [_INVALID], "", "", False),
         ("stateful_handler_payload.ves", _CARRIED_PAYLOAD_LOOP, [_VERIFIED], "", "", False),
         ("stateful_handler_wrong_payload.ves", wrong_payload, [_REFUTED], _INVARIANT, _CARRIED_STATE_HEADER, False),
         ("stateful_handler_missing_payload.ves", missing_payload, [_INVALID], "", "", False),
@@ -488,6 +589,21 @@ def _corpus_outcomes(ctx, root, binary, artifact, directory):
         ("stateful_handler_graded_return_over_budget.ves", early_return_over_budget, [_REFUTED], _POSTCONDITION, _EXCEEDED_REGION_GRADE, False),
         ("stateful_handler_graded_iterations.ves", _GRADED_HANDLER_ITERATIONS, [_VERIFIED], "", "", False),
         ("stateful_handler_graded_iterations_over_budget.ves", iterations_over_budget, [_REFUTED], _POSTCONDITION, _SHORT_ITERATION_REGION_GRADE, False),
+        ("symbolic_region_iterations.ves", _SYMBOLIC_REGION_ITERATIONS, [_VERIFIED], "", "", False),
+        ("symbolic_region_iterations_over_budget.ves", nested_iterations_over_budget, [_REFUTED], _POSTCONDITION, "eff [" + _SHORT_NESTED_REGION_BUDGET + "]", False),
+        ("live_loop_arena.ves", _LIVE_LOOP_ARENA, [_VERIFIED], "", "", False),
+        ("live_loop_arena_overflow.ves", overflowing_loop_arena, [_UNKNOWN], "", "", False),
+        ("live_loop_arena_zero_trip.ves", zero_trip_loop_arena, [_VERIFIED], "", "", False),
+        ("growing_loop_arena.ves", _GROWING_LOOP_ARENA, [_VERIFIED], "", "", False),
+        ("growing_loop_arena_overflow.ves", undersized_growing_arena, [_UNKNOWN], "", "", False),
+        ("branching_handler_helper.ves", _BRANCHING_HANDLER_HELPER, [_VERIFIED], "", "", False),
+        ("branching_handler_helper_one_operation.ves", single_helper_operation, [_VERIFIED], "", "", False),
+        ("branching_handler_helper_lost_operation.ves", missing_helper_operation, [_REFUTED], _POSTCONDITION, "ensures result==2", False),
+        ("branching_handler_helper_payload_chain.ves", helper_payload_chain, [_VERIFIED], "", "", False),
+        ("branching_handler_helper_ignored_result.ves", ignored_helper_result, [_REFUTED], _POSTCONDITION, "ensures result==5", False),
+        ("branching_helper_distinct_operations.ves", _DISTINCT_HANDLER_OPERATIONS, [_VERIFIED], "", "", False),
+        ("branching_helper_distinct_operations_lost_write.ves", lost_flush_update, [_REFUTED], _POSTCONDITION, "ensures result==3", False),
+        ("branching_helper_distinct_operations_invalid_resume.ves", repeated_flush_resume, [_INVALID], "", "", False),
         ("masked.ves", _WORD_STABILITY, [_VERIFIED], "", "", True),
         ("finite_map.ves", _FINITE_MAP, [_VERIFIED], "", "", False),
         ("division_fault.ves", _DIVISION_FAULT, [_REFUTED], _POSTCONDITION, "x / y", False),
