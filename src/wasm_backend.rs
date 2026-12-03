@@ -36,6 +36,8 @@ use crate::{ast::Type, check::World};
 use std::fmt;
 
 mod analysis;
+mod streams;
+pub use streams::{check_dynamic_objects, lower_dynamic_streams};
 mod component;
 mod host;
 mod layout;
@@ -373,17 +375,19 @@ fn compile_with_ir(
         .ok_or_else(|| WasmError::Entry(format!("unknown entry function '{entry}'")))?;
     let program =
         crate::ir_opt_policy::prepare(input, options.optimize).map_err(WasmError::Invalid)?;
+    let dynamic = lower_dynamic_streams(world, &program, options.max_functions)?;
+    let (world, program) = dynamic.as_ref().map_or((world, &program), |(w, p)| (w, p));
     let stack_switching = options.effects == EffectLowering::StackSwitching;
     let plan = analysis::plan(
         world,
-        &program,
+        program,
         entry,
         stack_switching,
         options.max_functions,
     )?;
     let mut l = lower::Lowerer::new(
         world,
-        &program,
+        program,
         &plan,
         stack_switching,
         options.max_instructions,

@@ -1017,7 +1017,7 @@ pub(crate) fn check_core_with_ir(
     traits: Option<&dyn TraitCalls>,
     retained: Option<&mut Option<crate::ir::Program>>,
 ) -> (Checked, SourceTable<String>) {
-    check_core_after_desugaring(std::borrow::Cow::Borrowed(module), traits, retained).0
+    check_core_after_desugaring(std::borrow::Cow::Borrowed(module), traits, retained, None).0
 }
 
 /// Keep the desugared module for Pact so call evidence created by a rewrite
@@ -1025,19 +1025,31 @@ pub(crate) fn check_core_with_ir(
 pub(crate) fn check_core_for_pact(
     module: Module,
     traits: &dyn TraitCalls,
+    params: &crate::dyn_trait::DynParams,
 ) -> (Checked, SourceTable<String>, Module) {
-    let ((checked, resolved), lowered) =
-        check_core_after_desugaring(std::borrow::Cow::Owned(module), Some(traits), None);
+    let ((checked, resolved), lowered) = check_core_after_desugaring(
+        std::borrow::Cow::Owned(module),
+        Some(traits),
+        None,
+        Some(params),
+    );
     (checked, resolved, lowered.into_owned())
+}
+
+pub(crate) fn check_elaborated(module: &Module, params: &crate::dyn_trait::DynParams) -> Checked {
+    check_core_after_desugaring(std::borrow::Cow::Borrowed(module), None, None, Some(params))
+        .0
+        .0
 }
 
 fn check_core_after_desugaring<'a>(
     mut module: std::borrow::Cow<'a, Module>,
     traits: Option<&dyn TraitCalls>,
     mut retained: Option<&mut Option<crate::ir::Program>>,
+    params: Option<&crate::dyn_trait::DynParams>,
 ) -> ((Checked, SourceTable<String>), std::borrow::Cow<'a, Module>) {
     loop {
-        match check_core_round(&module, traits, retained.as_deref_mut()) {
+        match check_core_round(&module, traits, retained.as_deref_mut(), params) {
             Round::Done(result) => return (*result, module),
             Round::Again(next) => module = std::borrow::Cow::Owned(next),
         }
@@ -1048,6 +1060,7 @@ fn check_core_round(
     module: &Module,
     traits: Option<&dyn TraitCalls>,
     retained: Option<&mut Option<crate::ir::Program>>,
+    params: Option<&crate::dyn_trait::DynParams>,
 ) -> Round {
     // Module constants (§2.2): every use is a call of the constant.
     let with_consts = crate::arrays::lower_consts(module);
@@ -1056,6 +1069,9 @@ fn check_core_round(
     let ceilings = sugar::Ceilings::new(&module.sugar_origins);
     let (mut world, mut collection_errors) =
         World::collect(views.as_ref().map_or(module, |(view, _)| view));
+    if let Some(params) = params {
+        world.dyn_objects.params.clone_from(params);
+    }
     let mut receiver_modes = BTreeMap::new();
     for function in world.functions.values_mut() {
         extract_receiver_modes(function, &mut receiver_modes);
@@ -3457,8 +3473,12 @@ impl Checker<'_> {
                     // stub call. Its result still uses the box's trait args.
                     let receiver = self.receiver_type(&receiver.expr, env);
                     let mut stub = f.clone();
-                    let trait_args =
-                        crate::pact_frontend::specialize_boxed_stub(&mut stub, &receiver);
+                    let trait_args = crate::pact_frontend::specialize_dyn_stub(
+                        &mut stub,
+                        &receiver,
+                        self.world,
+                        &self.current,
+                    );
                     let key = (span.start, span.end);
                     let result = self.apply(&stub, types, args, None, env, span, expected);
                     if !trait_args.is_empty() {
@@ -3900,8 +3920,11 @@ impl Checker<'_> {
                             match traits.resolve(&call)? {
                                 Ok(name) => {
                                     self.world.functions.get(&name).cloned().map(|mut f| {
-                                        crate::pact_frontend::specialize_boxed_stub(
-                                            &mut f, &base_ty,
+                                        crate::pact_frontend::specialize_dyn_stub(
+                                            &mut f,
+                                            &base_ty,
+                                            self.world,
+                                            &self.current,
                                         );
                                         f
                                     })
@@ -3963,7 +3986,12 @@ impl Checker<'_> {
                 Some(f) => {
                     self.resolved.insert((span.start, span.end), name);
                     let mut f = f.clone();
-                    crate::pact_frontend::specialize_boxed_stub(&mut f, &receiver);
+                    crate::pact_frontend::specialize_dyn_stub(
+                        &mut f,
+                        &receiver,
+                        self.world,
+                        &self.current,
+                    );
                     Some(Some(f))
                 }
                 None => {

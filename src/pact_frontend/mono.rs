@@ -303,11 +303,16 @@ fn closed(t: &Type) -> bool {
     !has_infer(t) && !matches!(t, Type::IntLiteral(_))
 }
 
-/// Binds a vtable stub's trait parameters to the trait arguments of a
-/// boxed receiver `Box[dyn Trait[args]]` (§7.3): the stored vtable was made
-/// for those arguments, so a call through the box may not infer others.
-pub(crate) fn specialize_boxed_stub(f: &mut Function, receiver: &Type) -> BTreeMap<String, Type> {
-    let Some(Type::Named(tr, args)) = crate::dyn_trait::boxed_trait(receiver) else {
+/// A vtable's trait arguments are fixed by the boxed or borrowed receiver.
+pub(crate) fn specialize_dyn_stub(
+    f: &mut Function,
+    receiver: &Type,
+    world: &World,
+    owner: &str,
+) -> BTreeMap<String, Type> {
+    let trait_ty = crate::dyn_trait::boxed_trait(receiver)
+        .or_else(|| world.dyn_objects.params.get(owner)?.get(receiver.name()));
+    let Some(Type::Named(tr, args)) = trait_ty else {
         return BTreeMap::new();
     };
     if args.is_empty()

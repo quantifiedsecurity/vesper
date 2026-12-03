@@ -3825,6 +3825,28 @@ impl<'l, 'a> Emit<'l, 'a> {
                 self.values.insert(inst.dest, old);
             }
             Op::Seq { op, args } => self.sequence(*op, args, &ty, inst.dest)?,
+            Op::Call { callee, args, .. } if callee == super::streams::END_BORROW => {
+                if !args.is_empty() {
+                    return Err(WasmError::Invalid(
+                        "end of stream borrow takes no arguments".into(),
+                    ));
+                }
+                self.abort_check();
+                let unit = self.dest(inst.dest);
+                self.code.extend([I::I64Const(0), I::LocalSet(unit)]);
+            }
+            Op::Call { callee, args, .. } if callee == super::streams::UPDATE_PAYLOAD => {
+                let [object, payload] = args.as_slice() else {
+                    return Err(WasmError::Invalid(
+                        "dynamic stream update needs a receiver and payload".into(),
+                    ));
+                };
+                let object = self.value(object.value)?;
+                let payload = self.value(payload.value)?;
+                self.store(object, layout::ENUM_PAYLOAD_OFFSET, payload);
+                let unit = self.dest(inst.dest);
+                self.code.extend([I::I64Const(0), I::LocalSet(unit)]);
+            }
             Op::Call {
                 callee,
                 args,
@@ -3838,7 +3860,12 @@ impl<'l, 'a> Emit<'l, 'a> {
                         .extend([I::I64Const(address as i64), I::LocalSet(dest)]);
                 } else if self.l.program.functions.contains_key(callee) {
                     let key = self.callee_key(inst.dest)?;
-                    self.direct_call(inst.dest, &key, args)?;
+                    self.direct_call(
+                        inst.dest,
+                        &key,
+                        args,
+                        capability.as_deref() == Some(super::streams::END_BORROW),
+                    )?;
                 } else if let Some((effect, op)) = callee.split_once("::")
                     && self.l.world.effects.contains_key(effect)
                 {
@@ -4169,6 +4196,7 @@ impl<'l, 'a> Emit<'l, 'a> {
         dest: ValueId,
         callee: &str,
         args: &[Argument],
+        defer_abort: bool,
     ) -> Result<(), WasmError> {
         let params = self.params_of(callee);
         let (vals, cells) = self.call_args(args, &params)?;
@@ -4183,7 +4211,7 @@ impl<'l, 'a> Emit<'l, 'a> {
             self.code.extend([I::LocalGet(x), I::GlobalSet(g)]);
         }
         self.writeback(cells)?;
-        if self.l.may_abort && !self.l.non_aborting.contains(callee) {
+        if !defer_abort && self.l.may_abort && !self.l.non_aborting.contains(callee) {
             self.abort_check();
         }
         Ok(())
@@ -4976,6 +5004,11 @@ impl<'l, 'a> Emit<'l, 'a> {
 /// or unresolved generic parts anywhere inside.
 fn evacuable(world: &World, ty: &Type, seen: &mut BTreeSet<String>) -> bool {
     let ty = crate::numeric::default_type(ty);
+    // A polled stream can put a new payload under a wrapper older than
+    // the heap mark. The ordinary copier skips older aggregate subtrees.
+    if ty.name().starts_with(super::streams::STORAGE_PREFIX) {
+        return false;
+    }
     if !seen.insert(ty.to_string()) {
         return true;
     }

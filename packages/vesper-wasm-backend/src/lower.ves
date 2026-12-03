@@ -5,7 +5,7 @@
 // Aborting and tail-resumptive handlers use the same lowering in both
 // effect modes. Non-tail handlers in StackSwitching mode use WasmFX.
 
-use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Term};
+use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, STREAM_END_BORROW, Term};
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u8_at, u32_at, u64_at, w};
 use @vesper/check-data::names::{function_region_name};
 use @vesper/check-data::types::{TyKind, TyPass, Vars, vars_new};
@@ -253,6 +253,12 @@ const INVALID_RANGE_PATTERN: u64 = 642;
 // Callable block slots.
 // Cells and value aggregates use one i64 slot per value.
 const ABI_SLOT_BYTES: u64 = 8;
+// The payload of an exclusively borrowed erased stream follows its variant tag.
+pub const STREAM_UPDATE_PAYLOAD: Str = "$wasm_stream_update";
+const CALL_ARG_WORDS: u64 = 4;
+const STREAM_STORAGE_PREFIX: Str = "$WasmStream";
+const STREAM_UPDATE_ARITY: u64 = 2;
+const STREAM_UPDATE_ARITY_SITE: u64 = 643;
 // The globals after the heap's: the cell stack pointer and limit. Consts do
 // not cross modules: see `CELL_SP_AFTER_HEAP` in src/module.ves.
 const CELL_SP_AFTER_HEAP: u32 = 1;
@@ -2409,6 +2415,13 @@ impl L {
 
     fn evacuable_in(inout self, raw_ty: u32, inout seen: ChunkSeq[u32]) -> bool {
         let ty = self.ctx.default_ty(raw_ty);
+        // The ordinary copier skips old aggregate subtrees. A mutable
+        // stream wrapper can hold a payload allocated after the heap mark.
+        if self.ctx.types.kind(ty) == TyKind::Named
+            && self.has_prefix(self.ctx.types.name(ty), in STREAM_STORAGE_PREFIX)
+        {
+            return false;
+        }
         let key = self.type_key(ty);
         if contains32(in seen, key) {
             return true;
@@ -3936,6 +3949,38 @@ impl L {
         let operands = instr.a;
         let dest_val = widen_u64(instr.dest);
         let callee = n32(self.ctx.ir.word(operands));
+        if self.is_op(callee, in STREAM_END_BORROW) {
+            if self.ctx.ir.word(inc(operands)) != 0 {
+                Fail::raise(werr_syms(
+                    K_INVALID,
+                    0,
+                    STREAM_UPDATE_ARITY_SITE,
+                    self.cur_fn.inst.base,
+                    callee
+                ));
+            }
+            self.abort_check();
+            let unit = self.const_local(0);
+            self.set_value(dest_val, unit);
+            return;
+        }
+        if self.is_op(callee, in STREAM_UPDATE_PAYLOAD) {
+            if self.ctx.ir.word(inc(operands)) != STREAM_UPDATE_ARITY {
+                Fail::raise(werr_syms(
+                    K_INVALID,
+                    0,
+                    STREAM_UPDATE_ARITY_SITE,
+                    self.cur_fn.inst.base,
+                    callee
+                ));
+            }
+            let object = self.seq_val(operands, 0);
+            let payload = self.seq_val(operands, 1);
+            self.store(object, ABI_SLOT_BYTES, payload);
+            let unit = self.const_local(0);
+            self.set_value(dest_val, unit);
+            return;
+        }
         if self.seqs && self.atomic_call(dest_val, callee, operands) {
             return;
         }
@@ -4340,7 +4385,14 @@ impl L {
         }
         self.writeback(in cells);
         if self.may_abort && u8_at(in self.non_aborting, self.plan.find(callee)) == 0 {
-            self.abort_check();
+            let types_at = add(
+                inc(args_at),
+                wrapping_mul(self.ctx.ir.word(args_at), CALL_ARG_WORDS)
+            );
+            let evidence = self.ctx.ir.word(add(inc(types_at), self.ctx.ir.word(types_at)));
+            if evidence == 0 || !self.is_op(n32(wrapping_sub(evidence, 1)), in STREAM_END_BORROW) {
+                self.abort_check();
+            }
         }
     }
 

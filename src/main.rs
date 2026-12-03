@@ -669,7 +669,7 @@ fn cli() -> Result<(), String> {
             if !verifiers.is_empty() || verifier_policy.is_some() || tee_measure {
                 return Err("--verify and --tee apply to native targets only".into());
             }
-            vesper::dyn_trait::refuse(&checked.world, "WebAssembly backend")
+            vesper::wasm_backend::check_dynamic_objects(&checked.world)
                 .map_err(|d| format!("{}: {}", d.code, d.message))?;
             let options = vesper::wasm_backend::WasmOptions {
                 optimize: opt,

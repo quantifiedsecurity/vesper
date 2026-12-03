@@ -37,7 +37,7 @@ pub use mono::{
     MonoAdtInput, MonoBoundInput, MonoCallInput, MonoCheckOutcome, MonoFuncInput, MonoPlanOutcome,
     MonoTypeBoundInput,
 };
-pub(crate) use mono::{each_expr, specialize_boxed_stub};
+pub(crate) use mono::{each_expr, specialize_dyn_stub};
 
 use crate::ast::*;
 use crate::check::{self, Checked, TraitCall, TraitCalls, World};
@@ -343,7 +343,7 @@ fn check_lowered_package(
             return fail(d, bindings);
         }
     };
-    let (mut first, resolved, pass1) = check::check_core_for_pact(pass1, &fe);
+    let (mut first, resolved, pass1) = check::check_core_for_pact(pass1, &fe, &fe.dyn_params);
     fe.spans.drop_stub_errors(&mut first.diagnostics);
     if first.diagnostics.is_empty() {
         first.diagnostics = crate::dyn_trait::check_forwards(&dyn_lowered, &first.world, &resolved);
@@ -370,7 +370,9 @@ fn check_lowered_package(
             return fail(d, bindings);
         }
     };
-    let (mut checked, _) = check::check_core(&pass2, None);
+    let mut params = fe.dyn_params.clone();
+    params.extend(fe.dyn_instance_params.borrow().clone());
+    let mut checked = check::check_elaborated(&pass2, &params);
     check::call_markers::relocate(|span| {
         (!fe.spans.is_builtin(span)).then(|| fe.spans.source_span(span))
     });
@@ -704,7 +706,7 @@ fn prepare_mono_probe(
         return None;
     }
     let pass1 = elab.pass1_module().ok()?;
-    let (mut first, resolved, pass1) = check::check_core_for_pact(pass1, &elab);
+    let (mut first, resolved, pass1) = check::check_core_for_pact(pass1, &elab, &elab.dyn_params);
     elab.spans.drop_stub_errors(&mut first.diagnostics);
     if first.diagnostics.is_empty() {
         first.diagnostics = crate::dyn_trait::check_forwards(&dyn_lowered, &first.world, &resolved);

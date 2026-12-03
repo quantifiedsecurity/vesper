@@ -26,7 +26,7 @@ impl Session {
                 }
                 crate::vesper_hybrid::DRIVER_WASM_FALLBACKS.fetch_add(1, Relaxed);
                 let world = &self.checked()?.world;
-                vesper::dyn_trait::refuse(world, "WebAssembly backend")
+                vesper::wasm_backend::check_dynamic_objects(world)
                     .map_err(|d| format!("{}: {}", d.code, d.message))?;
                 let options = vesper::wasm_backend::WasmOptions {
                     optimize: o.optimize,
@@ -62,7 +62,7 @@ impl Session {
                 // `WasmBuild` (the swap is off, or the world does not
                 // encode).
                 let world = &self.checked()?.world;
-                vesper::dyn_trait::refuse(world, "WebAssembly backend")
+                vesper::wasm_backend::check_dynamic_objects(world)
                     .map_err(|d| format!("{}: {}", d.code, d.message))?;
                 let options = vesper::wasm_backend::WasmOptions {
                     optimize: o.optimize,

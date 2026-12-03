@@ -108,7 +108,12 @@ impl Checker<'_> {
                 .ok()?;
             self.world.functions.get(&name)?.clone()
         };
-        crate::pact_frontend::specialize_boxed_stub(&mut function, receiver);
+        crate::pact_frontend::specialize_dyn_stub(
+            &mut function,
+            receiver,
+            self.world,
+            &self.current,
+        );
         let [param] = function.params.as_slice() else {
             return None;
         };

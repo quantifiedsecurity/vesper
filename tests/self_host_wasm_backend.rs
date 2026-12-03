@@ -1229,6 +1229,121 @@ fn main() -> u64 {
 }
 
 #[test]
+fn dynamic_streams_dispatch_and_write_back_in_both_backends() {
+    let source = r#"
+affine struct Count { left: i64 }
+affine struct Twice { left: i64 }
+trait Stream[T] { fn next(inout self) -> Option[T]; }
+impl Stream[i64] for Count {
+    fn next(inout self) -> Option[i64] {
+        if self.left == 0 { return Option::None; }
+        self.left = wrapping_sub(self.left, 1);
+        Option::Some(self.left)
+    }
+}
+impl Stream[i64] for Twice {
+    fn next(inout self) -> Option[i64] {
+        if self.left == 0 { return Option::None; }
+        self.left = wrapping_sub(self.left, 1);
+        Option::Some(wrapping_mul(2, self.left))
+    }
+}
+fn drain(inout stream: dyn Stream[i64]) -> i64 {
+    let mut sum: i64 = 0;
+    for n in inout stream { sum = wrapping_add(sum, n); }
+    sum
+}
+fn make(twice: bool) -> Box[dyn Stream[i64]] {
+    if twice { Box::new(Twice { left: 4 }) } else { Box::new(Count { left: 4 }) }
+}
+fn partial(inout stream: dyn Stream[i64]) -> i64 eff [Fail[i64]] {
+    for n in inout stream { Fail::raise(n); }
+    0
+}
+fn main() -> i64 {
+    let mut plain = Count { left: 4 };
+    let a = drain(inout plain);
+    let mut first = make(false);
+    let mut first_item: i64 = 0;
+    for n in inout first { first_item = n; break; }
+    let b = wrapping_add(first_item, drain(inout first));
+    let mut second = make(true);
+    let mut c: i64 = 0;
+    for n in inout second { c = wrapping_add(c, n); }
+    for n in make(true) { c = wrapping_add(c, n); }
+    let mut last = Count { left: 4 };
+    let stopped = handle Fail[i64] in { partial(inout last) } with {
+        return value => value, raise(e, k) => e,
+    };
+    wrapping_add(wrapping_add(a, b), wrapping_add(c, wrapping_add(plain.left, wrapping_add(stopped, last.left))))
+}
+"#;
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let expected = "42";
+    assert_eq!(evaluate(&checked.world), expected);
+    let port = package().entry("wasm_backend_compile", true);
+    for options in configs() {
+        let rust = wasm_backend::compile(&checked.world, "main", &options).expect("Rust Wasm");
+        let vesper = compile_with(&checked.world, "main", &options, |input| port.words(input))
+            .expect("Vesper Wasm");
+        let rust_result = run_main(&rust.component, rust.stack_switching);
+        assert!(same_run(&rust_result, expected), "Rust Wasm: {rust_result}");
+        assert_eq!(
+            run_main(&vesper.component, vesper.stack_switching),
+            rust_result
+        );
+    }
+}
+
+#[test]
+fn dynamic_stream_item_types_follow_generic_calls() {
+    let source = r#"
+trait Stream[T] { fn next(inout self) -> Option[T]; }
+struct Number { value: i64 }
+struct Flag { value: bool }
+impl Stream[i64] for Number {
+    fn next(inout self) -> Option[i64] { Option::Some(self.value) }
+}
+impl Stream[bool] for Flag {
+    fn next(inout self) -> Option[bool] { Option::Some(self.value) }
+}
+fn first[T: mod copy](otherwise: T, inout stream: dyn Stream[T]) -> T {
+    for item in inout stream { return item; }
+    otherwise
+}
+fn forward[U: mod copy](otherwise: U, inout stream: dyn Stream[U]) -> U {
+    first[U](otherwise, inout stream)
+}
+fn main() -> i64 {
+    let mut n = Number { value: 42 };
+    let mut flag = Flag { value: true };
+    if forward[bool](false, inout flag) { forward[i64](0, inout n) } else { 0 }
+}
+"#;
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let port = package().entry("wasm_backend_compile", true);
+    for options in configs() {
+        let rust = wasm_backend::compile(&checked.world, "main", &options).expect("Rust Wasm");
+        let vesper = compile_with(&checked.world, "main", &options, |input| port.words(input))
+            .expect("Vesper Wasm");
+        assert!(same_run(
+            &run_main(&rust.component, rust.stack_switching),
+            "42"
+        ));
+        assert!(same_run(
+            &run_main(&vesper.component, vesper.stack_switching),
+            "42"
+        ));
+    }
+}
+
+#[test]
 fn generator_conversion_paths_run_in_both_backends() {
     let source = r#"
 gen fn items(start: i64, base: u32) -> u64 {

@@ -278,6 +278,8 @@ fn wasm_element_views<'a>(w: &World, program: &'a Program) -> Option<Cow<'a, Pro
 }
 
 pub fn wasm_input(w: &World, program: &Program, entry: &str, o: &WasmOptions) -> Option<Vec<u8>> {
+    let dynamic = vesper::wasm_backend::lower_dynamic_streams(w, program, o.max_functions).ok()?;
+    let (w, program) = dynamic.as_ref().map_or((w, program), |(w, p)| (w, p));
     if !ir_words::encodable_untyped(w, program) {
         return None;
     }

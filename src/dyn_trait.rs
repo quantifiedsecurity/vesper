@@ -111,12 +111,14 @@ pub struct DynObjects {
     /// The `dyn` parameters of each function (World name, instances
     /// included): hidden type parameter to its trait `Named(Trait, args)`,
     /// whose arguments may mention the function's other type parameters.
-    pub params: BTreeMap<String, BTreeMap<String, Type>>,
+    pub params: DynParams,
     /// Vtable stub to (trait, method slot).
     pub stubs: BTreeMap<String, (String, usize)>,
     /// Vtables the program needs.
     pub vtables: Vec<VTable>,
 }
+
+pub type DynParams = BTreeMap<String, BTreeMap<String, Type>>;
 
 /// The vtable of one (object type, implementing type) pair.
 #[derive(Debug, Clone, PartialEq)]
@@ -774,7 +776,9 @@ fn escapes(
         ExprKind::Literal(_) | ExprKind::Name(_) => {}
         ExprKind::Call { callee, args, .. } => {
             let callee_desc = match &callee.kind {
-                ExprKind::Field(base, m) if is_live(base) => {
+                ExprKind::Field(base, m) if is_live(base)
+                    || matches!(&base.kind, ExprKind::Unary(marker, receiver)
+                        if Pass::from_receiver_marker(marker).is_some() && is_live(receiver)) => {
                     if closure {
                         rec(base, forwards, errors);
                     }
