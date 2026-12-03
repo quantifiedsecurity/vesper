@@ -18,7 +18,7 @@ use self::error::{
     fail_relocation, fail_section, fail_too_large, fail_unresolved
 };
 use self::obj::{
-    Obj, Sec, Sym, Rel, classify, is_nobits, parse_object, is_relocatable, sec, sym, sym_absolute,
+    Obj, Sec, Rel, classify, is_nobits, parse_object, is_relocatable, sec, sym, sym_absolute,
     sym_global, sym_in_section, sym_is_section, sym_undefined, rel_count, rel_at
 };
 use self::stub::{is_riscv, machine_of};
@@ -114,7 +114,6 @@ pub struct Linker {
     opts: LinkOptions,
     objs: ChunkSeq[Obj],
     secs: ChunkSeq[Sec],
-    syms: ChunkSeq[Sym],
     pieces: ChunkSeq[Piece],
     // Piece of each section row (`secs` index), Absent::Row for none.
     piece_of: ChunkSeq[u64],
@@ -162,7 +161,8 @@ fn obj_at(in objs: ChunkSeq[Obj], i: u64) -> Obj {
                 e_flags: 0,
                 sec_start: 0,
                 sec_count: 0,
-                sym_start: 0,
+                sym_data_at: 0,
+                sym_names: Span { start: 0, len: 0 },
                 sym_count: 0,
                 symtab: 0
             },
@@ -194,7 +194,6 @@ pub fn linker_new(opts: LinkOptions) -> Linker {
         opts: opts,
         objs: ChunkSeq::new[Obj](),
         secs: ChunkSeq::new[Sec](),
-        syms: ChunkSeq::new[Sym](),
         pieces: ChunkSeq::new[Piece](),
         piece_of: ChunkSeq::new[u64](),
         piece_data: ChunkSeq::new[u8](),
@@ -222,15 +221,7 @@ impl Linker {
         inout err: ChunkSeq[u8]
     ) -> bool {
         let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let obj = parse_object(
-            in req,
-            name,
-            base,
-            len,
-            inout self.secs,
-            inout self.syms,
-            inout why
-        );
+        let obj = parse_object(in req, name, base, len, inout self.secs, inout why);
         let obj_name = req[name.start..add(name.start, name.len)];
         if why.len() != 0 {
             let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -399,7 +390,7 @@ impl Linker {
             let obj = obj_at(in self.objs, obj_index);
             let name_span = obj.name;
             for sym_index in 1..obj.sym_count {
-                let symbol = sym(in self.syms, obj, sym_index);
+                let symbol = sym(in req, obj, sym_index);
                 if !sym_in_section(symbol) {
                     continue;
                 }
@@ -545,7 +536,7 @@ impl Linker {
             fail_object_in(inout err, in obj_name, in "invalid symbol index");
             return false;
         }
-        let symbol = sym(in self.syms, obj, rel.sym_index);
+        let symbol = sym(in req, obj, rel.sym_index);
         let name_len = if symbol.name_ok { symbol.name_len } else { 0 };
         let name = req[symbol.name_at..add(symbol.name_at, name_len)];
         let mut target: u64 = 0;
@@ -968,9 +959,8 @@ pub fn compare_code(
     inout err: ChunkSeq[u8]
 ) {
     let mut secs: ChunkSeq[Sec] = ChunkSeq::new[Sec]();
-    let mut syms: ChunkSeq[Sym] = ChunkSeq::new[Sym]();
     let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let obj = parse_object(in req, symbol, base, len, inout secs, inout syms, inout why);
+    let obj = parse_object(in req, symbol, base, len, inout secs, inout why);
     let symbol_name = req[symbol.start..add(symbol.start, symbol.len)];
     if why.len() != 0 {
         fail_object(inout err, in why);
@@ -978,20 +968,20 @@ pub fn compare_code(
     }
     let mut found = Absent::Row;
     for k in 1..obj.sym_count {
-        let sym_entry = sym(in syms, obj, k);
-        if found == Absent::Row
-            && sym_entry.name_ok
+        let sym_entry = sym(in req, obj, k);
+        if sym_entry.name_ok
             && sym_entry.name_len == symbol.len
             && bytes_eq(in req, sym_entry.name_at, in symbol_name, 0, symbol.len)
         {
             found = k;
+            break;
         }
     }
     if found == Absent::Row {
         fail_mismatch(inout err, in symbol_name);
         return;
     }
-    let sym_entry = sym(in syms, obj, found);
+    let sym_entry = sym(in req, obj, found);
     if !sym_in_section(sym_entry) {
         fail_mismatch(inout err, in symbol_name);
         return;

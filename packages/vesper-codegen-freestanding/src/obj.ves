@@ -55,9 +55,8 @@ pub copy struct Sym {
     size: u64,
 }
 
-// One parsed input object: its rows are
-// `secs[sec_start..sec_start + sec_count]` (index 0, the null section,
-// included) and `syms[sym_start..sym_start + sym_count]` (index 0 included).
+// Section rows include the null section. Symbol and string table offsets are
+// absolute in the request so individual symbols can be decoded on demand.
 pub copy struct Obj {
     name: Span,
     base: u64,
@@ -67,7 +66,8 @@ pub copy struct Obj {
     e_flags: u32,
     sec_start: u64,
     sec_count: u64,
-    sym_start: u64,
+    sym_data_at: u64,
+    sym_names: Span,
     sym_count: u64,
     // Index of the symbol table section, 0 for none.
     symtab: u64,
@@ -169,7 +169,6 @@ pub fn parse_object(
     base: u64,
     len: u64,
     inout secs: ChunkSeq[Sec],
-    inout syms: ChunkSeq[Sym],
     inout why: ChunkSeq[u8]
 ) -> Obj {
     let mut obj = Obj {
@@ -181,7 +180,8 @@ pub fn parse_object(
         e_flags: 0,
         sec_start: secs.len(),
         sec_count: 0,
-        sym_start: syms.len(),
+        sym_data_at: 0,
+        sym_names: Span { start: 0, len: 0 },
         sym_count: 0,
         symtab: 0
     };
@@ -299,34 +299,9 @@ pub fn parse_object(
             why.extend(in "invalid ELF string table data".as_bytes());
             return obj;
         }
-        let count = symtab_sec.size / SymEnt::Bytes;
-        for k in 0..count {
-            let entry_at = add(symtab_sec.data_at, wrapping_mul(k, SymEnt::Bytes));
-            let name_off = match rd32(in req, entry_at) {
-                Option::Some(v) => widen_u64(v),
-                Option::None => 0,
-            };
-            let mut sym = Sym {
-                name_at: 0,
-                name_len: 0,
-                name_ok: true,
-                info: rd8(in req, add(entry_at, SymEnt::Info)),
-                shndx: rd16(in req, add(entry_at, SymEnt::Shndx)).unwrap_or(0),
-                value: rd64(in req, add(entry_at, SymEnt::Value)).unwrap_or(0),
-                size: rd64(in req, add(entry_at, SymEnt::Size)).unwrap_or(0)
-            };
-            match c_string(in req, strtab.data_at, strtab.size, name_off) {
-                Option::Some(name_span) => {
-                    sym.name_at = name_span.start;
-                    sym.name_len = name_span.len;
-                }
-                Option::None => {
-                    sym.name_ok = false;
-                }
-            }
-            syms.push(sym);
-        }
-        obj.sym_count = count;
+        obj.sym_data_at = symtab_sec.data_at;
+        obj.sym_names = Span { start: strtab.data_at, len: strtab.size };
+        obj.sym_count = symtab_sec.size / SymEnt::Bytes;
     }
     // Relocation chains (object's `RelocationSections::parse`), built from
     // the last section down so each chain runs in index order.
@@ -391,12 +366,42 @@ pub fn sec(in secs: ChunkSeq[Sec], obj: Obj, i: u64) -> Sec {
 }
 
 // Symbol `i` of `obj`.
-pub fn sym(in syms: ChunkSeq[Sym], obj: Obj, i: u64) -> Sym {
-    match syms.try_get(add(obj.sym_start, i)) {
-        Option::Some(s) => s,
-        Option::None =>
-            Sym { name_at: 0, name_len: 0, name_ok: false, info: 0, shndx: 0, value: 0, size: 0 },
+pub fn sym(in req: Slice[u8], obj: Obj, i: u64) -> Sym {
+    if i >= obj.sym_count {
+        return Sym {
+            name_at: 0,
+            name_len: 0,
+            name_ok: false,
+            info: 0,
+            shndx: 0,
+            value: 0,
+            size: 0
+        };
     }
+    let entry_at = add(obj.sym_data_at, wrapping_mul(i, SymEnt::Bytes));
+    let name_off = match rd32(in req, entry_at) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    };
+    let mut sym = Sym {
+        name_at: 0,
+        name_len: 0,
+        name_ok: true,
+        info: rd8(in req, add(entry_at, SymEnt::Info)),
+        shndx: rd16(in req, add(entry_at, SymEnt::Shndx)).unwrap_or(0),
+        value: rd64(in req, add(entry_at, SymEnt::Value)).unwrap_or(0),
+        size: rd64(in req, add(entry_at, SymEnt::Size)).unwrap_or(0)
+    };
+    match c_string(in req, obj.sym_names.start, obj.sym_names.len, name_off) {
+        Option::Some(name_span) => {
+            sym.name_at = name_span.start;
+            sym.name_len = name_span.len;
+        }
+        Option::None => {
+            sym.name_ok = false;
+        }
+    }
+    sym
 }
 
 pub fn is_relocatable(obj: Obj) -> bool {
