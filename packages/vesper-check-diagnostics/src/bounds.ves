@@ -1,7 +1,5 @@
-// Pact's declaration pass rejects unknown local traits before checking
-// function bodies. With only functions, there are no local traits or
-// conformances to validate. Every reported bound still has to name a
-// non-row type parameter of its owner, as in Frontend::collect_bound.
+// Pact validates function bounds before checking bodies. With only functions,
+// there are no local trait or conformance declarations to validate first.
 use @vesper/ast::{
     Ast, BoundNode, FnNode, GenericNode, ItemNode, TraitRefNode, list_at, list_len, none
 };
@@ -34,22 +32,26 @@ fn prelude_trait(in a: Ast, symbol: u32) -> bool {
         || name_is(in a, symbol, SINK_TRAIT)
 }
 
-fn owns_parameter(in a: Ast, f: FnNode, param: u32) -> bool {
-    for i in 0..list_len(in a, f.generics) {
-        let id = list_at(in a, f.generics, i);
-        match a.generics.get(idx_from_raw[GenericNode](id)) {
-            Option::Some(g) => {
-                if !g.row && g.name == param {
-                    return true;
-                }
-            }
-            Option::None => return false,
-        }
-    }
-    false
+pub copy enum FunctionBoundFailure {
+    UnknownTrait(TraitRefNode),
+    UnknownParameter(BoundNode, TraitRefNode)
 }
 
-pub fn unknown_function_bounds(in source: Str, in a: Ast) -> Option[ChunkSeq[TraitRefNode]] {
+fn owns_parameter(in a: Ast, f: FnNode, param: u32) -> Option[bool] {
+    for i in 0..list_len(in a, f.generics) {
+        let id = list_at(in a, f.generics, i);
+        let g = a.generics.get(idx_from_raw[GenericNode](id))?;
+        if !g.row && g.name == param {
+            return Option::Some(true);
+        }
+    }
+    Option::Some(false)
+}
+
+pub fn function_bound_failures(
+    in source: Str,
+    in a: Ast
+) -> Option[ChunkSeq[FunctionBoundFailure]] {
     if a.m_bounds.len() == 0
         || a.m_uses.len() != 0
         || a.type_aliases.len() != 0
@@ -72,16 +74,20 @@ pub fn unknown_function_bounds(in source: Str, in a: Ast) -> Option[ChunkSeq[Tra
             return Option::None;
         }
     }
-    let mut unknown = ChunkSeq::new[TraitRefNode]();
+    let mut failures = ChunkSeq::new[FunctionBoundFailure]();
     for i in 0..a.m_bounds.len() {
         let b = a.bounds.get(idx_from_raw[BoundNode](word32(in a.m_bounds, i)))?;
         let id = owners.try_get(widen_u64(b.owner))?;
         let f = a.fns.get(idx_from_raw[FnNode](id))?;
         let t = a.trait_refs.get(idx_from_raw[TraitRefNode](b.trait_ref))?;
-        if !owns_parameter(in a, f, b.param) || t.package != none() || prelude_trait(in a, t.name) {
+        if t.package != none() || prelude_trait(in a, t.name) {
             return Option::None;
         }
-        unknown.push(t);
+        if owns_parameter(in a, f, b.param)? {
+            failures.push(FunctionBoundFailure::UnknownTrait(t));
+        } else {
+            failures.push(FunctionBoundFailure::UnknownParameter(b, t));
+        }
     }
-    Option::Some(unknown)
+    Option::Some(failures)
 }

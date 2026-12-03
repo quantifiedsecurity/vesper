@@ -47,7 +47,7 @@ use @vesper/check-data::types::{TyKind, TyMode};
 use @vesper/check-data::util::{push_decimal, u32_at, u64_at};
 use @vesper/check-world::{typing_input_words_of};
 use @vesper-std/arena::{idx_from_raw};
-use self::bounds::{unknown_function_bounds};
+use self::bounds::{FunctionBoundFailure, function_bound_failures};
 use self::declarations::{maybe_declaration_error};
 use self::effects::{effectful_fn_types, isa_profile_nodes, maybe_invalid_rows};
 use self::linear::{
@@ -132,6 +132,7 @@ const COLON: u8 = 58;
 const STMT_LET: u8 = 1;
 
 const UNKNOWN_TRAIT_CODE: Str = "E0601";
+const UNKNOWN_BOUND_PARAMETER_CODE: Str = "E0607";
 
 // Why an input is declined: the first that applies.
 const REASON_FRONTEND: Str = "frontend";
@@ -1074,27 +1075,53 @@ fn checked(in source: Str, inout d: Diags) -> ChunkSeq[u8] {
     checked_of(in source, in a, inout d)
 }
 
+fn report_function_bound(in a: Ast, failure: FunctionBoundFailure, inout d: Diags) {
+    let mut message = ChunkSeq::new[u8]();
+    let (code, start, end) = match failure {
+        FunctionBoundFailure::UnknownTrait(t) => {
+            let name = name_text(in a, t.name);
+            message.extend(in "unknown trait '".as_bytes());
+            message.extend(in name.as_bytes());
+            message.extend(in "'".as_bytes());
+            (UNKNOWN_TRAIT_CODE, t.start, t.end)
+        },
+        FunctionBoundFailure::UnknownParameter(bound, t) => {
+            let param = name_text(in a, bound.param);
+            let trait_name = name_text(in a, t.name);
+            let owner = name_text(in a, bound.owner);
+            message.extend(in "'".as_bytes());
+            message.extend(in param.as_bytes());
+            message.extend(in "' in the bound '".as_bytes());
+            message.extend(in param.as_bytes());
+            message.extend(in ": ".as_bytes());
+            message.extend(in trait_name.as_bytes());
+            message.extend(in "' is not a type parameter of '".as_bytes());
+            message.extend(in owner.as_bytes());
+            message.extend(
+                in "'; where-clauses on functions constrain their own type parameters".as_bytes()
+            );
+            (UNKNOWN_BOUND_PARAMETER_CODE, bound.start, bound.end)
+        },
+    };
+    let row = new_diag(
+        inout d,
+        in code.as_bytes(),
+        in message.as_slice(),
+        widen_u64(start),
+        widen_u64(end)
+    );
+    d.rows.push(row);
+}
+
 // `checked` over the module `a` the caller lowered, `source` being the
 // text its spans index (a package graph's joined sources).
 fn checked_of(in source: Str, in a: Ast, inout d: Diags) -> ChunkSeq[u8] {
     let words = typing_input_words_of(in source, in a);
     if u64_at(in words, 0) != STREAM_BUILT {
-        match unknown_function_bounds(in source, in a) {
-            Option::Some(unknown) => {
-                for t in unknown.as_slice() {
-                    let name = name_text(in a, t.name);
-                    let mut message = ChunkSeq::new[u8]();
-                    message.extend(in "unknown trait '".as_bytes());
-                    message.extend(in name.as_bytes());
-                    message.extend(in "'".as_bytes());
-                    let row = new_diag(
-                        inout d,
-                        in UNKNOWN_TRAIT_CODE.as_bytes(),
-                        in message.as_slice(),
-                        widen_u64(t.start),
-                        widen_u64(t.end)
-                    );
-                    d.rows.push(row);
+        match function_bound_failures(in source, in a) {
+            Option::Some(failures) => {
+                for failure in failures.as_slice() {
+                    report_function_bound(in a, failure, inout d);
                 }
                 return ChunkSeq::new[u8]();
             }
