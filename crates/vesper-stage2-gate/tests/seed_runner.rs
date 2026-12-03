@@ -286,6 +286,120 @@ impl Read for Point {
 }
 
 #[test]
+fn stage2_requires_named_trait_evidence_at_cross_module_calls() {
+    with_large_stack(|| {
+        let dir = fresh("named-trait-dispatch");
+        let compiler = stage_a(&dir);
+        let package = dir.join("wrap");
+        let source = r#"
+use self::records::{Envelope};
+use self::writes::{write_number, write_again, skip_write};
+
+pub fn main() -> u64 {
+    handle Fail[u64] in {
+        let mut dst = ChunkSeq::new[u64]();
+        let value = Envelope { n: 19 };
+        write_again(inout dst, in value);
+        let number: u64 = 23;
+        write_number(inout dst, in number);
+        dst.try_get(0).unwrap_or(0) +% dst.try_get(1).unwrap_or(0)
+    } with {
+        return answer => answer,
+        raise(error, _) => error,
+    }
+}"#;
+        write_probe(&package, &manifest("named-trait-dispatch"), source);
+        for (file, module) in [
+            (
+                "protocol.ves",
+                r#"
+pub trait JsonWrite {
+    fn write_json(in self, inout dst: ChunkSeq[u64]) eff [Fail[u64]];
+}
+
+pub trait OtherWrite {
+    fn write_json(in self, inout dst: ChunkSeq[u64]);
+}
+
+impl JsonWrite for u64 {
+    fn write_json(in self, inout dst: ChunkSeq[u64]) eff [Fail[u64]] {
+        dst.push(self);
+    }
+}"#,
+            ),
+            (
+                "records.ves",
+                r#"
+use self::protocol::{JsonWrite, OtherWrite};
+
+pub copy struct Envelope {
+    pub n: u64
+}
+
+impl JsonWrite for Envelope {
+    fn write_json(in self, inout dst: ChunkSeq[u64]) eff [Fail[u64]] {
+        if self.n == 0 {
+            Fail::raise(3u64);
+        }
+        dst.push(self.n);
+    }
+}
+
+impl OtherWrite for Envelope {
+    fn write_json(in self, inout dst: ChunkSeq[u64]) {
+        dst.push(99u64);
+    }
+}"#,
+            ),
+            (
+                "writes.ves",
+                r#"
+use self::protocol::{JsonWrite as Sink};
+
+pub fn write_number[T: Sink](inout dst: ChunkSeq[u64], in value: T) eff [Fail[u64]] {
+    value.write_json(inout dst);
+}
+
+pub fn write_again[T: self::protocol::JsonWrite](
+    inout dst: ChunkSeq[u64], in value: T
+) eff [Fail[u64]] {
+    write_number(inout dst, in value);
+}
+
+pub fn skip_write[T: Sink](in value: T) {}
+"#,
+            ),
+        ] {
+            std::fs::write(package.join("src").join(file), module).unwrap();
+        }
+        let component = build_compiler_package_probe(&compiler, &dir).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        let failing = source.replace("Envelope { n: 19 }", "Envelope { n: 0 }");
+        std::fs::write(package.join("src/lib.ves"), failing).unwrap();
+        let component = build_compiler_package_probe(&compiler, &dir).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            3
+        );
+
+        let unbound = source.replace(
+            "write_number(inout dst, in number);",
+            "skip_write(in true);",
+        );
+        std::fs::write(package.join("src/lib.ves"), unbound).unwrap();
+        let error = build_compiler_package_probe(&compiler, &dir).unwrap_err();
+        assert!(
+            error.contains("E0608") && error.contains("bool:") && error.contains("JsonWrite"),
+            "{error}"
+        );
+    });
+}
+
+#[test]
 fn stage2_wasm_uses_the_projected_integer_width() {
     with_large_stack(|| {
         let dir = fresh("wasm-associated-type-width");

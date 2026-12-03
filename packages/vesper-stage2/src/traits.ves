@@ -1611,8 +1611,14 @@ fn evidence(
     selected_evidence(in tr, conf, span)
 }
 
-// `Mono::callee_evidence`: the evidence of each bound of `callee` (in
-// `bounds` order) at `cvars`, stopping at the first undischarged one.
+pub copy struct MissingEvidence {
+    callee: u32,
+    trait_name: u32,
+    receiver: u32,
+}
+
+// `Mono::callee_evidence`: the evidence of every bound of `callee` (in
+// `bounds` order) at `cvars`. A partial list cannot justify an instance.
 fn callee_evidence(
     in p: Planner,
     in tr: TraitInfo,
@@ -1621,7 +1627,7 @@ fn callee_evidence(
     callee: u32,
     in cvars: Vars,
     span: u64
-) -> ChunkSeq[Evidence] {
+) -> Result[ChunkSeq[Evidence], MissingEvidence] {
     let mut r#out = ChunkSeq::new[Evidence]();
     for i in 0..tr.bounds.len() {
         let b = match tr.bounds.try_get(i) {
@@ -1662,11 +1668,15 @@ fn callee_evidence(
             }
         };
         if ev.conf == NONE64 {
-            break;
+            return Result::Err(MissingEvidence {
+                callee: callee,
+                trait_name: b.trait_name,
+                receiver: receiver
+            });
         }
         r#out.push(ev);
     }
-    r#out
+    Result::Ok(sink r#out)
 }
 
 fn bound_stream_evidence(
@@ -1833,7 +1843,10 @@ fn stream_callee_evidence(
     span: u64,
     inout search: StreamSearch
 ) -> Option[ChunkSeq[Evidence]] {
-    let evidence = callee_evidence(in p, in tr, inout types, ctx, callee, in vars, span);
+    let evidence = match callee_evidence(in p, in tr, inout types, ctx, callee, in vars, span) {
+        Result::Ok(evs) => evs,
+        Result::Err(_) => return Option::None,
+    };
     let mut selected = ChunkSeq::with_capacity[Evidence](evidence.len());
     for i in 0..tr.bounds.len() {
         if let Option::Some(bound) = tr.bounds.try_get(i) {
@@ -2109,10 +2122,10 @@ fn visit(
     ctx: u32,
     fsym: u32,
     in vars: Vars
-) {
+) -> Result[Unit, MissingEvidence] {
     let f = match fn_of(in a, fsym) {
         Option::Some(v) => v,
-        Option::None => return,
+        Option::None => return Result::Ok(()),
     };
     let mut cur = u32_at(in p.tc_head, w(fsym));
     loop {
@@ -2190,7 +2203,7 @@ fn visit(
                     w(cr.gn),
                     inout hv
                 );
-                let evs = callee_evidence(
+                let evs = match callee_evidence(
                     in p,
                     in tr,
                     inout types,
@@ -2198,7 +2211,10 @@ fn visit(
                     target,
                     in hv,
                     evidence_scope(selected, c.s0)
-                );
+                ) {
+                    Result::Ok(evs) => evs,
+                    Result::Err(missing) => return Result::Err(missing),
+                };
                 let name = instance(
                     inout p,
                     in a,
@@ -2274,7 +2290,10 @@ fn visit(
         if !closed {
             continue;
         }
-        let evs = callee_evidence(in p, in tr, inout types, ctx, g.callee, in args, g.s0);
+        let evs = match callee_evidence(in p, in tr, inout types, ctx, g.callee, in args, g.s0) {
+            Result::Ok(evs) => evs,
+            Result::Err(missing) => return Result::Err(missing),
+        };
         let name = instance(inout p, in a, in tr, inout names, in types, g.callee, in args, in evs);
         push_rename(
             inout p,
@@ -2305,8 +2324,12 @@ fn visit(
         {
             continue;
         }
-        dyn_vtable(inout p, in a, in tr, inout names, inout types, object, ty, co.site);
+        let built = dyn_vtable(inout p, in a, in tr, inout names, inout types, object, ty, co.site);
+        if let Result::Err(missing) = built {
+            return Result::Err(missing);
+        }
     }
+    Result::Ok(())
 }
 
 // `Mono::dyn_vtable`: the vtable of `ty` as `object`, with a slot
@@ -2321,12 +2344,12 @@ fn dyn_vtable(
     object: u32,
     ty: u32,
     site: u64
-) {
+) -> Result[Unit, MissingEvidence] {
     for vi in 0..p.plan.vtabs.len() {
         match p.plan.vtabs.try_get(vi) {
             Option::Some(v) => {
                 if v.object == object && v.self_ty == ty {
-                    return;
+                    return Result::Ok(());
                 }
             },
             Option::None => {},
@@ -2336,7 +2359,7 @@ fn dyn_vtable(
     let trait_name = types.name(inner);
     let ti = trait_index(in tr, trait_name);
     if ti == NONE64 {
-        return;
+        return Result::Ok(());
     }
     mark_boxed(inout p.plan, trait_name);
     let t = trait_at(in tr, ti);
@@ -2350,7 +2373,7 @@ fn dyn_vtable(
             resolve_conf(in tr, inout types, trait_name, m, ty)
         };
         if generated == NONE32 {
-            return;
+            return Result::Ok(());
         }
         let cr = conf_at(in tr, conf);
         let target = if cr.gn > 0 && needs_instance(in tr, generated) {
@@ -2364,7 +2387,10 @@ fn dyn_vtable(
                 w(cr.gn),
                 inout hv
             );
-            let evs = callee_evidence(in p, in tr, inout types, 0, generated, in hv, 0);
+            let evs = match callee_evidence(in p, in tr, inout types, 0, generated, in hv, 0) {
+                Result::Ok(evs) => evs,
+                Result::Err(missing) => return Result::Err(missing),
+            };
             instance(inout p, in a, in tr, inout names, in types, generated, in hv, in evs)
         } else {
             generated
@@ -2393,6 +2419,7 @@ fn dyn_vtable(
     }
     let tn = wrapping_sub(p.plan.thunks.len(), t0);
     p.plan.vtabs.push(VTab { object: object, self_ty: ty, t0: t0, tn: tn });
+    Result::Ok(())
 }
 
 fn sort_renames(inout rs: ChunkSeq[Rename]) {
@@ -2422,6 +2449,11 @@ fn sort_renames(inout rs: ChunkSeq[Rename]) {
     }
 }
 
+pub copy enum MonoFailure {
+    InstanceLimit,
+    MissingBound(MissingEvidence),
+}
+
 // `Elaborator::monomorphize`'s instances and the calls the second pass
 // rewrites, from the first check of `a`.
 pub fn mono_plan(
@@ -2431,7 +2463,7 @@ pub fn mono_plan(
     inout names: Names,
     inout types: Types,
     in world: World
-) -> Option[MonoPlan] {
+) -> Result[MonoPlan, MonoFailure] {
     let mut plan = mono_plan_new();
     plan.active = true;
     let mut p = Planner {
@@ -2493,7 +2525,7 @@ pub fn mono_plan(
         if !f.has_body {
             continue;
         }
-        visit(
+        let visited = visit(
             inout p,
             in a,
             in tr,
@@ -2505,11 +2537,14 @@ pub fn mono_plan(
             f.name,
             in empty
         );
+        if let Result::Err(missing) = visited {
+            return Result::Err(MonoFailure::MissingBound(missing));
+        }
     }
     let mut wi: u64 = 0;
     loop {
         if p.limit_hit {
-            return Option::None;
+            return Result::Err(MonoFailure::InstanceLimit);
         }
         if wi >= p.work.len() {
             break;
@@ -2519,7 +2554,7 @@ pub fn mono_plan(
         wi = wrapping_add(wi, 1);
         let inst = inst_at(in p.plan, wrapping_sub(w(ctx), 1));
         let vars = inst_vars(in p.plan, ctx);
-        visit(
+        let visited = visit(
             inout p,
             in a,
             in tr,
@@ -2531,6 +2566,9 @@ pub fn mono_plan(
             inst.origin,
             in vars
         );
+        if let Result::Err(missing) = visited {
+            return Result::Err(MonoFailure::MissingBound(missing));
+        }
     }
     let Planner {
         plan: done,
@@ -2547,5 +2585,5 @@ pub fn mono_plan(
     } = p;
     let mut result = done;
     sort_renames(inout result.renames);
-    Option::Some(sink result)
+    Result::Ok(sink result)
 }
