@@ -1,0 +1,137 @@
+// Only a checker installed beside the actual executable may certify a receipt.
+// Supply the same immutable manifest and receipt bytes on cold and warm runs.
+use @vesper-std/env::{current_exe_bytes, os, os_windows};
+use @vesper-std/fs::{IoError, canonicalize_path, process_id, write_path};
+use @vesper-std/hash::blake3::{Digest, digest_hex, digest_bytes};
+use @vesper-std/process::{
+    ProcCommand, command_path, arg_bytes, capture_limit, capture, stdio, stdout_stream,
+    stderr_stream, spawn, wait_timeout, kill_tree, release, stdout, stderr, truncated
+};
+use @vesper/proof-audit::audit::{Au, stage_new, stage_drop};
+use super::{join, parent, push_decimal, same};
+
+const CHECKER_TIMEOUT_MILLIS: u64 = 300000;
+
+fn add_size(inout command: ProcCommand, size: u64) eff [Ffi[StdProcess]] {
+    let mut arg = ChunkSeq::new[u8]();
+    push_decimal(inout arg, size);
+    arg_bytes(inout command, in arg.as_slice());
+}
+
+// A change to a staging path must never certify a different in-memory query.
+// Compare the exact, length-framed bytes that the checker actually accepted.
+fn accepted_bytes(
+    sink request: ProcCommand,
+    in manifest: Slice[u8],
+    in receipt: Slice[u8]
+) -> bool eff [Ffi[StdProcess]] {
+    let mut request = request;
+    let total = wrapping_add(manifest.len(), receipt.len());
+    stdio(inout request, stdout_stream(), capture());
+    stdio(inout request, stderr_stream(), capture());
+    capture_limit(inout request, total);
+    let mut child = match spawn(sink request) {
+        Result::Ok(c) => c,
+        Result::Err(_) => return false,
+    };
+    let accepted = match wait_timeout(inout child, CHECKER_TIMEOUT_MILLIS) {
+        Result::Ok(Option::Some(status)) => status.exited && status.code == 0,
+        _ => {
+            let _ = kill_tree(inout child);
+            false
+        },
+    };
+    let output = stdout(in child);
+    let errors: ChunkSeq[u8] = stderr(in child);
+    let clean = !truncated(in child) && errors.len() == 0;
+    release(sink child);
+    if !accepted || !clean || output.len() != total {
+        return false;
+    }
+    let bytes = output.as_slice();
+    same(in manifest, in bytes[0..manifest.len()])
+        && same(in receipt, in bytes[manifest.len()..total])
+}
+
+pub fn certify(
+    in manifest: Slice[u8],
+    in receipt: Slice[u8],
+    in pins: ChunkSeq[Digest]
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut allowed = ChunkSeq::new[u8]();
+    for pin in pins {
+        digest_bytes(pin, inout allowed);
+    }
+    match @vesper-std/process::component_receipt_verdict(
+        in manifest,
+        in receipt,
+        in allowed.as_slice()
+    ) {
+        Option::Some(accepted) => return accepted,
+        Option::None => {},
+    }
+    let windows = os() == os_windows();
+    let exe = handle Fail[IoError] in {
+        let raw = current_exe_bytes();
+        canonicalize_path(in raw.as_slice())
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    };
+    let mut missing = false;
+    let dir = parent(in exe.as_slice(), windows, inout missing);
+    if missing || dir.len() == 0 {
+        return false;
+    }
+    let program = if windows {
+        join(in dir.as_slice(), in "vesper-receipt-runtime.exe".as_bytes(), windows)
+    } else {
+        join(in dir.as_slice(), in "vesper-receipt-runtime".as_bytes(), windows)
+    };
+    let mut state = Au { failed: false, err: ChunkSeq::new[u8]() };
+    let stage = stage_new(inout state, widen_u64(process_id()));
+    if state.failed {
+        return false;
+    }
+    let expected = join(in stage.as_slice(), in "obligations.json".as_bytes(), windows);
+    let records = join(in stage.as_slice(), in "receipt.bin".as_bytes(), windows);
+    let staged = handle Fail[IoError] in {
+        write_path(in expected.as_slice(), in manifest);
+        write_path(in records.as_slice(), in receipt);
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    let mut accepted = false;
+    if staged {
+        let mut command = command_path(in program.as_slice());
+        let checker = join(in dir.as_slice(), in "vesper-receipt-checker.wasm".as_bytes(), windows);
+        let mut preopen = ChunkSeq::new[u8]();
+        preopen.extend(in stage.as_slice());
+        preopen.extend(in "::.".as_bytes());
+        arg_bytes(inout command, in "run".as_bytes());
+        arg_bytes(inout command, in "--dir".as_bytes());
+        arg_bytes(inout command, in preopen.as_slice());
+        arg_bytes(inout command, in checker.as_slice());
+        arg_bytes(inout command, in "--echo-accepted".as_bytes());
+        add_size(inout command, manifest.len());
+        add_size(inout command, receipt.len());
+        arg_bytes(inout command, in "obligations.json".as_bytes());
+        arg_bytes(inout command, in "receipt.bin".as_bytes());
+        for i in 0..pins.len() {
+            match pins.try_get(i) {
+                Option::Some(pin) => {
+                    let mut hex = String::new();
+                    digest_hex(pin, inout hex);
+                    arg_bytes(inout command, in "--allow-trusted".as_bytes());
+                    arg_bytes(inout command, in hex.as_bytes());
+                },
+                Option::None => {},
+            }
+        }
+        accepted = accepted_bytes(sink command, in manifest, in receipt);
+    }
+    stage_drop(in stage.as_slice());
+    accepted
+}

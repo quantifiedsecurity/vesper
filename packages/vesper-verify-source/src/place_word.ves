@@ -373,7 +373,7 @@ pub fn return_paths(
     Option::Some(state.outcomes)
 }
 enum LoopStep {
-    Backedge,
+    Backedge(u64, bool),
     ArbitraryHead(u64, u64)
 }
 
@@ -634,17 +634,22 @@ fn finish_iteration(
     backedge: Option[bool],
     terminal_return: bool
 ) -> Option[Option[RegionIteration]] {
-    let frame = state.loop_frames.try_get(at)?;
-    if !terminal_return
-        && !preserved_region_frame(
-            in state.regions,
-            in frame.live_regions,
-            at,
-            backedge != Option::None
-        )
-    {
-        return Option::None;
-    }
+    let (iteration, spec_index) = match state.loop_frames.try_get(at) {
+        Option::Some(frame) => {
+            if !terminal_return
+                && !preserved_region_frame(
+                    in state.regions,
+                    in frame.live_regions,
+                    at,
+                    backedge != Option::None
+                )
+            {
+                return Option::None;
+            }
+            (frame.region, frame.spec)
+        },
+        Option::None => return Option::None,
+    };
     if let Option::Some(unit_step) = backedge {
         if let Option::Some(scope) = state.regions.try_get(0) {
             if scope.growth == Option::Some(at) {
@@ -662,7 +667,7 @@ fn finish_iteration(
             }
         }
     }
-    let region = match frame.region {
+    let region = match iteration {
         Option::Some(v) => v,
         Option::None => return Option::Some(Option::None),
     };
@@ -670,13 +675,15 @@ fn finish_iteration(
     let mut children = ChunkSeq::new[NestedCharge]();
     let pending = state.region_terms.as_slice();
     children.extend(in pending[region.starting_terms..pending.len()]);
-    let spec = state.loops.try_get(frame.spec)?;
-    let positive = rank_positive(
-        inout g,
-        in frame.initial_rank,
-        frame.rank_negative,
-        state.falsity
-    )?;
+    let (rank_start, rank_end) = match state.loops.try_get(spec_index) {
+        Option::Some(spec) => (spec.rank_start, spec.rank_end),
+        Option::None => return Option::None,
+    };
+    let positive = match state.loop_frames.try_get(at) {
+        Option::Some(frame) =>
+            rank_positive(inout g, in frame.initial_rank, frame.rank_negative, state.falsity)?,
+        Option::None => return Option::None,
+    };
     match state.region_charges.try_get_mut(region.charge) {
         Option::Some(charge) => {
             if let Option::Some(unit_step) = backedge {
@@ -688,8 +695,8 @@ fn finish_iteration(
                 backedge: backedge != Option::None,
                 activation: enabled,
                 positive_rank: positive,
-                start: spec.rank_start,
-                end: spec.rank_end
+                start: rank_start,
+                end: rank_end
             });
         },
         Option::None => return Option::None,
@@ -742,6 +749,13 @@ fn carry_region_estimate(
     Option::Some(region.starting_bytes)
 }
 
+fn region_quotient(value: u64, divisor: u64) -> Option[u64] {
+    if divisor == 0 {
+        return Option::None;
+    }
+    Option::Some(value / divisor)
+}
+
 fn inner_region_debit(
     in state: State,
     inout g: Builder,
@@ -757,7 +771,8 @@ fn inner_region_debit(
         }
         return Option::Some(RankBound::FixedRank(count));
     }
-    for i in 0.. state.first_head / state.width {
+    let parameters = region_quotient(state.first_head, state.width)?;
+    for i in 0..parameters {
         if self::word_region::parameter_rank(in rank, i, state.width) {
             return Option::Some(RankBound::ExactFormalRank(i));
         }
@@ -781,9 +796,10 @@ fn inner_region_debit(
     used.resize(factors.len(), false);
     let mut active = Option::Some(parent);
     while let Option::Some(at) = active {
-        let frame = state.loop_frames.try_get(at)?;
-        let region = frame.region?;
-        let charge = state.region_charges.try_get(region.charge)?;
+        let (region, parent_frame) = match state.loop_frames.try_get(at) {
+            Option::Some(frame) => (frame.region?, frame.parent),
+            Option::None => return Option::None,
+        };
         for i in 0..factors.len() {
             if used.try_get(i)? {
                 continue;
@@ -793,8 +809,11 @@ fn inner_region_debit(
                 Option::Some(RankBound::FixedRank(_)) => false,
                 Option::Some(RankBound::ExactFormalRank(index)) => index == factor,
                 Option::Some(RankBound::BoundedFormalRank(index)) => index == factor,
-                Option::None =>
-                    self::word_region::parameter_rank(in charge.rank, factor, state.width),
+                Option::None => match state.region_charges.try_get(region.charge) {
+                    Option::Some(charge) =>
+                        self::word_region::parameter_rank(in charge.rank, factor, state.width),
+                    Option::None => return Option::None,
+                },
             };
             if matches {
                 if !used.try_set(i, true) {
@@ -803,7 +822,7 @@ fn inner_region_debit(
                 break;
             }
         }
-        active = frame.parent;
+        active = parent_frame;
     }
     let mut index: Option[u64] = Option::None;
     for i in 0..factors.len() {
@@ -960,11 +979,18 @@ fn loop_step(
                         }
                         let charge_exact = match frame.region {
                             Option::Some(region) =>
-                                state.region_charges.try_get(region.charge)?.exact,
+                                match state.region_charges.try_get(region.charge)
+                            {
+                                Option::Some(charge) => charge.exact,
+                                Option::None => return Option::None,
+                            },
                             Option::None => false,
                         };
-                        let exact = (charge_exact
-                            || state.region_growth.try_get(active_frame)?.exact)
+                        let growth_exact = match state.region_growth.try_get(active_frame) {
+                            Option::Some(growth) => growth.exact,
+                            Option::None => return Option::None,
+                        };
+                        let exact = (charge_exact || growth_exact)
                             && unit_descent(
                                 inout g,
                                 in spec,
@@ -973,18 +999,8 @@ fn loop_step(
                                 state.width,
                                 state.falsity
                             )?;
-                        let bytes = state.region_bytes;
-                        let _paid = finish_iteration(
-                            inout state,
-                            inout g,
-                            active_frame,
-                            enabled,
-                            bytes,
-                            Option::Some(exact),
-                            false
-                        )?;
                         // Backedges have no normal return.
-                        return Option::Some(LoopStep::Backedge);
+                        return Option::Some(LoopStep::Backedge(active_frame, exact));
                     }
                 }
             }
@@ -1018,7 +1034,10 @@ fn loop_step(
                 )?;
                 let rank = natural_rank(inout g, sink rank, state.falsity)?;
                 let (nested, depth) = if let Option::Some(parent) = active {
-                    let parent_region = state.loop_frames.try_get(parent)?.region?;
+                    let parent_region = match state.loop_frames.try_get(parent) {
+                        Option::Some(frame) => frame.region?,
+                        Option::None => return Option::None,
+                    };
                     if parent_region.depth >= MAX_CHARGED_LOOP_DEPTH {
                         return Option::None;
                     }
@@ -1155,7 +1174,8 @@ fn loop_step(
                     // With no inner loop, each allocation site executes at most
                     // once per paid iteration. Charge the live prefix separately.
                     let rate = checked_mul_u64(body.live_charge_sites, BOX_BYTES)?;
-                    let limit = checked_sub_u64(scope.capacity, scope.used)? / rate;
+                    let available = checked_sub_u64(scope.capacity, scope.used)?;
+                    let limit = region_quotient(available, rate)?;
                     let entry_rank = self::word_loop::measure(
                         inout g,
                         in spec,
@@ -1257,7 +1277,10 @@ fn record_return(
     let mut bytes = state.region_bytes;
     let mut active = loop_scope;
     while let Option::Some(at) = active {
-        active = state.loop_frames.try_get(at)?.parent;
+        active = match state.loop_frames.try_get(at) {
+            Option::Some(frame) => frame.parent,
+            Option::None => return Option::None,
+        };
         if let Option::Some(region) = finish_iteration(
             inout state,
             inout g,
@@ -1305,14 +1328,18 @@ fn region_usage(
     if !completed_growth(in state, at, active_loop) {
         return Option::None;
     }
-    let growth = state.region_growth.try_get(at)?;
-    // A positive guard runs a unit countdown to zero. Equal growth on each
-    // backedge gives the loop total. Capacity goals bound it and later debits.
-    let rate = self::word_region::constant_word(growth.backedge_bytes?, state.falsity);
-    let fixed = checked_add_u64(growth.prefix, scope.post_growth_bytes)?;
-    let prefix = self::word_region::constant_word(fixed, state.falsity);
-    let added = combine(inout g, in growth.entry_rank, in rate, Operator::WordMultiply)?;
-    combine(inout g, in prefix, in added, Operator::WordAdd)
+    match state.region_growth.try_get(at) {
+        Option::Some(growth) => {
+            // A positive guard runs a unit countdown to zero. Equal growth on each
+            // backedge gives the loop total. Capacity goals bound it and later debits.
+            let rate = self::word_region::constant_word(growth.backedge_bytes?, state.falsity);
+            let fixed = checked_add_u64(growth.prefix, scope.post_growth_bytes)?;
+            let prefix = self::word_region::constant_word(fixed, state.falsity);
+            let added = combine(inout g, in growth.entry_rank, in rate, Operator::WordMultiply)?;
+            combine(inout g, in prefix, in added, Operator::WordAdd)
+        },
+        Option::None => Option::None,
+    }
 }
 
 fn room_after_growth(
@@ -1325,20 +1352,27 @@ fn room_after_growth(
     if !completed_growth(in state, at, active_loop) {
         return Option::None;
     }
-    let growth = state.region_growth.try_get(at)?;
-    let rate = growth.backedge_bytes?;
-    let fixed = checked_add_u64(growth.prefix, scope.post_growth_bytes)?;
-    let with_box = checked_add_u64(fixed, BOX_BYTES)?;
-    let remaining = match checked_sub_u64(scope.capacity, with_box) {
-        Option::Some(v) => v,
-        Option::None => return Option::Some(state.falsity),
-    };
-    if rate == 0 {
-        return Option::Some(opposite(state.falsity));
+    match state.region_growth.try_get(at) {
+        Option::Some(growth) => {
+            let rate = growth.backedge_bytes?;
+            let fixed = checked_add_u64(growth.prefix, scope.post_growth_bytes)?;
+            let with_box = checked_add_u64(fixed, BOX_BYTES)?;
+            let remaining = match checked_sub_u64(scope.capacity, with_box) {
+                Option::Some(v) => v,
+                Option::None => return Option::Some(state.falsity),
+            };
+            if rate == 0 {
+                return Option::Some(opposite(state.falsity));
+            }
+            // Compare the rank directly without building a word product for a bound.
+            let limit = self::word_region::constant_word(
+                region_quotient(remaining, rate)?,
+                state.falsity
+            );
+            Option::Some(opposite(predicate(inout g, in limit, in growth.entry_rank, true)?))
+        },
+        Option::None => Option::None,
     }
-    // Compare the rank directly without building a word product for a bound.
-    let limit = self::word_region::constant_word(remaining / rate, state.falsity);
-    Option::Some(opposite(predicate(inout g, in limit, in growth.entry_rank, true)?))
 }
 
 fn region_call(
@@ -1395,24 +1429,18 @@ fn region_call(
             } else {
                 // Instruction and visit limits bound directly modeled charges.
                 scope.used = wrapping_add(scope.used, BOX_BYTES);
-                if scope.used <= scope.capacity {
-                    opposite(state.falsity)
-                } else {
-                    state.falsity
-                }
+                self::word_region::within_limit(inout g, scope.used, scope.capacity, state.falsity)?
             };
             state.region_bytes = wrapping_add(state.region_bytes, BOX_BYTES);
-            if fits != opposite(state.falsity)
-                && !obligation(
-                    inout g,
-                    inout safety,
-                    enabled,
-                    fits,
-                    source_position(in state, widen_u64(inst.s0)),
-                    source_position(in state, widen_u64(inst.s1)),
-                    if state.inductive { UNKNOWN } else { REFUTED }
-                )
-            {
+            if !obligation(
+                inout g,
+                inout safety,
+                enabled,
+                fits,
+                source_position(in state, widen_u64(inst.s0)),
+                source_position(in state, widen_u64(inst.s1)),
+                if state.inductive { UNKNOWN } else { REFUTED }
+            ) {
                 return Option::None;
             }
             // Keep an opaque box out of word operations and record its brand.
@@ -1800,30 +1828,30 @@ fn path(
     let mut enabled = input_path;
     let mut loop_scope = enclosing_loop;
     while let Option::Some(at) = loop_scope {
-        if let Option::Some(frame) = state.loop_frames.try_get(at) {
-            if frame.exit_block != id {
-                break;
-            }
-            loop_scope = frame.parent;
-            let bytes = state.region_bytes;
-            if let Option::Some(region) = finish_iteration(
-                inout state,
-                inout g,
-                at,
-                enabled,
-                bytes,
-                Option::None,
-                false
-            )? {
-                state
-                    .region_bytes = carry_region_estimate(
-                        inout state.region_loops,
-                        inout state.region_terms,
-                        region
-                    )?;
-            }
-        } else {
-            return Option::None;
+        let (exit_block, parent) = match state.loop_frames.try_get(at) {
+            Option::Some(frame) => (frame.exit_block, frame.parent),
+            Option::None => return Option::None,
+        };
+        if exit_block != id {
+            break;
+        }
+        loop_scope = parent;
+        let bytes = state.region_bytes;
+        if let Option::Some(region) = finish_iteration(
+            inout state,
+            inout g,
+            at,
+            enabled,
+            bytes,
+            Option::None,
+            false
+        )? {
+            state
+                .region_bytes = carry_region_estimate(
+                    inout state.region_loops,
+                    inout state.region_terms,
+                    region
+                )?;
         }
     }
     let f = state.function;
@@ -1886,7 +1914,19 @@ fn path(
                 enabled
             ) {
                 Option::Some(step) => match step {
-                    LoopStep::Backedge => return Option::Some(true),
+                    LoopStep::Backedge(at, exact) => {
+                        let bytes = state.region_bytes;
+                        let _paid = finish_iteration(
+                            inout state,
+                            inout g,
+                            at,
+                            enabled,
+                            bytes,
+                            Option::Some(exact),
+                            false
+                        )?;
+                        return Option::Some(true);
+                    },
                     LoopStep::ArbitraryHead(guard, frame) => {
                         enabled = guard;
                         loop_scope = Option::Some(frame);
@@ -2424,13 +2464,16 @@ fn path(
             if state.regions.len() != 0 {
                 let mut active = loop_scope;
                 while let Option::Some(at) = active {
-                    let frame = state.loop_frames.try_get(at)?;
-                    if (target == frame.header || target == frame.exit_block) && bits.len() != 0 {
+                    let (header, exit_block, parent) = match state.loop_frames.try_get(at) {
+                        Option::Some(frame) => (frame.header, frame.exit_block, frame.parent),
+                        Option::None => return Option::None,
+                    };
+                    if (target == header || target == exit_block) && bits.len() != 0 {
                         // A while boundary carries Unit. A Region handle in
                         // its jump argument would make an iteration's identity observable.
                         return Option::None;
                     }
-                    active = frame.parent;
+                    active = parent;
                 }
             }
             state.keys.push(l.program.op(param));

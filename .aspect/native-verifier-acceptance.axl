@@ -6,6 +6,7 @@ from solver unknowns and successful proofs.
 """
 
 load("./lib/kernel-decoding.axl", "check_decoder_contracts")
+load("./native-verifier-project-proofs.axl", "check_project_contracts")
 load("./lib/verify-comments.axl", "lift_header")
 load("./bounded-stdio.axl", "bounded_run", "utf8")
 load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
@@ -15,11 +16,12 @@ _CLI_TARGET = "//:cli_wasm"
 _CLI_ARTIFACT = "bazel-bin/vesper-cli.wasm"
 _NATIVE_SCHEMA = "vesper.native-verification/1"
 _VERIFIED = "verified"
+_UNCERTIFIED = "uncertified"
 _REFUTED = "refuted"
 _VACUOUS = "vacuous"
 _UNKNOWN = "unknown"
 _INVALID = "invalid"
-_VALID_PROBE_OUTCOMES = [_VERIFIED, _UNKNOWN, _INVALID]
+_VALID_PROBE_OUTCOMES = [_VERIFIED, _UNCERTIFIED, _UNKNOWN, _INVALID]
 _POSTCONDITION = "E0701"
 _INVARIANT = "E0702"
 _DECREASES = "E0703"
@@ -546,7 +548,7 @@ def _outcome(ctx, binary, artifact, directory, name, source, expected, diagnosti
         ctx.std.process.exit(1, "Verifier returned no JSON object for " + name)
     report = decode_object(stdout)
     status = report.get("status")
-    if report.get("schema") != _NATIVE_SCHEMA or status not in expected or (status == _VERIFIED and result.code != 0):
+    if report.get("schema") != _NATIVE_SCHEMA or status not in expected or result.code != (0 if status == _VERIFIED else 1):
         ctx.std.io.stderr.write(utf8(result.stdout))
         ctx.std.process.exit(1, "Expected %s for %s" % (" or ".join(expected), name))
     if diagnostic:
@@ -632,7 +634,7 @@ def _datatype_receipts(ctx, binary, artifact, directory):
     _outcome(ctx, binary, artifact, work, name, mutant, [_REFUTED], _POSTCONDITION, "ensures left!=right")
 
 def _project_outcomes(ctx, root, binary, artifact, directory, probes):
-    counts = {_VERIFIED: 0, _UNKNOWN: 0, _INVALID: 0}
+    counts = {_VERIFIED: 0, _UNCERTIFIED: 0, _UNKNOWN: 0, _INVALID: 0}
     for name, path, signature, contract in probes:
         source = _source_probe(ctx, root, path, signature, contract)
         status = _outcome(ctx, binary, artifact, directory, name, source, _VALID_PROBE_OUTCOMES)
@@ -684,9 +686,11 @@ def _corpus_outcomes(ctx, root, binary, artifact, directory):
     fixtures = [
         ("nested_result.ves", _NESTED_RESULT, [_VERIFIED], "", "", False),
         ("nested_result_mutant.ves", _NESTED_RESULT.replace("Flag::On => true", "Flag::On => false"), [_REFUTED], _POSTCONDITION, "ensures result", False),
-        ("owned_pair.ves", _OWNED_PAIR, [_VERIFIED], "", "", False),
+        # The native semantics of these receipt-free branches are also tested
+        # in verify-source/integration/src/{owned_sequence,binary_search}.
+        ("owned_pair.ves", _OWNED_PAIR, [_UNCERTIFIED], "", "", False),
         ("owned_pair_mutant.ves", _OWNED_PAIR.replace("try_set(0, a)", "try_set(1, a)"), [_REFUTED], _POSTCONDITION, _OWNED_PAIR_POST, False),
-        ("binary_search.ves", _BINARY_SEARCH, [_VERIFIED], "", "", False),
+        ("binary_search.ves", _BINARY_SEARCH, [_UNCERTIFIED], "", "", False),
         ("transfer.ves", _TRANSFER, [_VERIFIED], "", "", False),
         ("transfer_mutant.ves", changed, [_REFUTED], _POSTCONDITION, _TRANSFER_FAILURE, False),
         ("loop_mutant.ves", _LOOP_MUTANT, [_REFUTED], _INVARIANT, "while", False),
@@ -718,7 +722,10 @@ def _corpus_outcomes(ctx, root, binary, artifact, directory):
         ("live_loop_arena_zero_trip.ves", zero_trip_loop_arena, [_VERIFIED], "", "", False),
         ("growing_loop_arena.ves", _GROWING_LOOP_ARENA, [_VERIFIED], "", "", False),
         ("growing_loop_arena_overflow.ves", undersized_growing_arena, [_UNKNOWN], "", "", False),
-        ("early_arena_return.ves", _EARLY_ARENA_RETURN, [_VERIFIED], "", "", False),
+        # Native range reasoning establishes the countdown's remaining<=n
+        # invariant, but has no independent receipt for its induction step.
+        ("early_arena_return.ves", _EARLY_ARENA_RETURN, [_UNCERTIFIED], "", "", False),
+        ("early_arena_return_structural_invariant.ves", _EARLY_ARENA_RETURN.replace("remaining<=n", "remaining==remaining"), [_VERIFIED], "", "", False),
         ("early_arena_return_bad_value.ves", wrong_arena_return, [_REFUTED], _POSTCONDITION, "ensures result==n", False),
         ("exact_arena_occupancy.ves", _EXACT_ARENA_OCCUPANCY, [_VERIFIED], "", "", False),
         ("exact_arena_occupancy_wrong.ves", wrong_arena_occupancy, [_REFUTED], _POSTCONDITION, "ensures result==8", False),
@@ -744,7 +751,7 @@ def _corpus_outcomes(ctx, root, binary, artifact, directory):
         ("vacuous.ves", _VACUOUS_CONTROL, [_VACUOUS], "", "", False),
         ("affine_bound.ves", _AFFINE_BOUND, _VALID_PROBE_OUTCOMES, "", "", False),
     ]
-    counts = {_VERIFIED: 0, _REFUTED: 0, _VACUOUS: 0, _UNKNOWN: 0, _INVALID: 0}
+    counts = {_VERIFIED: 0, _UNCERTIFIED: 0, _REFUTED: 0, _VACUOUS: 0, _UNKNOWN: 0, _INVALID: 0}
     for name, source, expected, diagnostic, marker, stable in fixtures:
         status = _outcome(ctx, binary, artifact, directory, name, source, expected, diagnostic, marker, stable)
         counts[status] += 1
@@ -819,6 +826,7 @@ def _verify_native_source(ctx: TaskContext) -> int:
     packaged = directory + "/vesper-cli.cwasm"
     check(ctx, binary, ["compile", artifact, "-o", packaged], directory)
 
+    check(ctx, ctx.std.env.current_exe(), ["ci", "test-ordinary-certificate", "--", "wasm", binary, packaged], root)
     _proof_comment_format(ctx, binary, packaged, directory)
     check_decoder_contracts(ctx, root, binary, packaged, directory, _kernel_outcomes)
     # A verified first obligation must hand off to the next one on a search miss.
@@ -828,6 +836,7 @@ def _verify_native_source(ctx: TaskContext) -> int:
                  [_REFUTED], _POSTCONDITION, "ensures !result", extra_args = ["--concolic-ms", budget])
     _datatype_receipts(ctx, binary, packaged, directory)
     _corpus_outcomes(ctx, root, binary, packaged, directory)
+    check_project_contracts(ctx, root, binary, packaged)
     lookup, body = _kernel_outcomes(
         ctx, root, binary, packaged, directory, _MODEL_LOOKUP_SOURCE, _MODEL_LOOKUP_READ,
         [_MODEL_LOOKUP_READ_POST, _MODEL_LOOKUP_FALLBACK_POST],

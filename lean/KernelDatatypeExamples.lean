@@ -35,4 +35,18 @@ private def cyclic := [0,2,1,2,0]
 #guard !check (query 1) (payload 0 projection)
 #guard !check (query 3) ((payload 3 cyclic).push 0)
 
+private def modelQuery : Query :=
+  ⟨[[2]], #[⟨4,0,false,[]⟩,⟨5,0,false,[]⟩,⟨2,1,true,[0]⟩,⟨2,1,true,[1]⟩], #[⟨2,3⟩]⟩
+private def declarations : List Signature := [⟨0,0,[]⟩,⟨1,0,[]⟩,⟨2,1,[0]⟩]
+private def modelBytes (ws : List Nat) := ByteArray.mk (ws.flatMap word).toArray
+private def inhabitant := modelBytes [2,0,0,2,1,0,0,0,1,1]
+
+#guard checkWitness modelQuery declarations inhabitant
+#guard !checkWitness {modelQuery with clauses := [[3]]} declarations inhabitant
+#guard !checkWitness modelQuery [⟨0,0,[]⟩,⟨2,1,[1]⟩] inhabitant
+#guard !checkWitness modelQuery declarations (modelBytes [2,0,0,2,1,1,0,0,1,1])
+#guard !checkWitness modelQuery declarations (modelBytes [3,0,0,0,0,2,1,0,0,0,2,2])
+#guard !checkWitness modelQuery declarations (modelBytes [2,0,0,2,1,0,1,1,0,0])
+#guard !checkWitness modelQuery declarations (inhabitant.push 0)
+
 end Vesper.Kernel.Datatype.Examples

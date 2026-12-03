@@ -240,4 +240,98 @@ theorem check_sound {q p} (h : check q p = true) : Valid q := by
   obtain ⟨step,_,rfl⟩ := List.mem_map.mp hc
   exact step.proof
 
+-- Witnesses use indices into a finite, topologically ordered table of ground
+-- constructors. Unique constructor/argument tuples make index equality
+-- structural equality, including for shared and recursively typed subterms.
+structure Signature where
+  symbol : Nat
+  sort : Nat
+  fields : List Nat
+deriving Lean.FromJson
+
+structure GroundNode where
+  symbol : Nat
+  children : List Nat
+deriving DecidableEq
+
+structure Witness where
+  ground : Array GroundNode
+  values : Array Nat
+
+private def maxGroundNodes := 256
+
+private def readWitness (q : Query) (b : ByteArray) : Reader Witness := do
+  let count ← word b
+  guard (count ≤ maxGroundNodes && q.nodes.size ≤ maxTerms)
+  let mut ground := #[]
+  let mut fields := 0
+  for _ in [:count] do
+    let symbol ← word b
+    let arity ← word b
+    fields := fields + arity
+    guard (fields ≤ maxFields)
+    let mut children := #[]
+    for _ in [:arity] do children := children.push (← word b)
+    ground := ground.push ⟨symbol, children.toList⟩
+  let mut values := #[]
+  for _ in [:q.nodes.size] do values := values.push (← word b)
+  guard ((← get) == b.size)
+  return ⟨ground, values⟩
+
+private def signature (decls : List Signature) (k : Nat) :=
+  decls.find? (fun d => d.symbol == k)
+
+private def sortOf (decls : List Signature) (w : Witness) (i : Nat) : Option Nat := do
+  return (← signature decls (← w.ground[i]?).symbol).sort
+
+private def wellTypedGround (decls : List Signature) (w : Witness) (i : Fin w.ground.size) : Bool :=
+  let n := w.ground[i]
+  match signature decls n.symbol with
+  | none => false
+  | some d => n.children.all (· < i.val) &&
+      n.children.map (sortOf decls w) == d.fields.map some
+
+private def interprets (q : Query) (decls : List Signature) (w : Witness) (i : Fin q.nodes.size) : Bool :=
+  let n := q.nodes[i]
+  match w.values[i.val]? with
+  | none => false
+  | some v => sortOf decls w v == some n.sort &&
+    if n.constructor then w.ground[v]? == some ⟨n.symbol, n.children.map (fun j => w.values[j]?.getD w.ground.size)⟩
+    else n.children.isEmpty && (List.finRange q.nodes.size).all fun j =>
+      q.nodes[j].symbol != n.symbol || w.values[i.val]? == w.values[j.val]?
+
+private def holdsLiteral (q : Query) (w : Witness) (lit : Nat) : Bool := Id.run do
+  if lit < 2 then return false
+  let some a := q.atoms[lit / 2 - 1]? | return false
+  let some x := w.values[a.left]? | return false
+  let some y := w.values[a.right]? | return false
+  return (x == y) != (lit % 2 == 1)
+
+/-- A finite assignment inhabits the independently supplied source sorts and
+satisfies all the caller's premise clauses. The declaration table, the term
+graph and the clauses are all outside the witness. -/
+def InhabitedQuery (q : Query) (decls : List Signature) : Prop :=
+  ∃ w : Witness, w.values.size = q.nodes.size ∧ w.ground.toList.Nodup ∧
+    (∀ i, wellTypedGround decls w i = true) ∧ (∀ i, interprets q decls w i = true) ∧
+    ∀ c ∈ q.clauses, ∃ l ∈ c, holdsLiteral q w l = true
+
+def checkWitness (q : Query) (decls : List Signature) (b : ByteArray) : Bool :=
+  shape q && decls.length ≤ maxFields && (decls.map (·.symbol)).Nodup &&
+  match (readWitness q b).run' 0 with
+  | none => false
+  | some w => w.values.size == q.nodes.size && w.ground.toList.Nodup &&
+      (List.finRange w.ground.size).all (wellTypedGround decls w) &&
+      (List.finRange q.nodes.size).all (interprets q decls w) &&
+      q.clauses.all (fun c => c.any (holdsLiteral q w))
+
+theorem checkWitness_sound {q ds b} (h : checkWitness q ds b = true) : InhabitedQuery q ds := by
+  simp only [checkWitness, Bool.and_eq_true] at h
+  have ok := h.2
+  cases hd : (readWitness q b).run' 0 with
+  | none => simp only [hd, Bool.false_eq_true] at ok
+  | some w =>
+    simp only [hd, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.all_eq_true,
+      List.any_eq_true, List.mem_finRange, forall_const] at ok
+    exact ⟨w, ok.1.1.1.1, ok.1.1.1.2, ok.1.1.2, ok.1.2, ok.2⟩
+
 end Vesper.Kernel.Datatype

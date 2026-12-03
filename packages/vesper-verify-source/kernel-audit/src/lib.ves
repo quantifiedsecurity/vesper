@@ -8,7 +8,8 @@ use @vesper/verify-source::trusted::{TrustPolicy, empty, parse_pin};
 use @vesper/verify-source::boolean_contract::{file_report_with_trust, file_report_with_batch};
 use @vesper/verify-source::component_cache::{plan, load, named_group};
 use @vesper/coma::receipt_stream::{
-    Receipts, disabled, begin, enable_audit, all_replayed, manifest, MAX_RECEIPT_BYTES
+    Receipts, disabled, begin, enable_audit, require_coverage, all_replayed, manifest,
+    MAX_RECEIPT_BYTES
 };
 use @vesper/coma::contract::VERIFIED;
 
@@ -39,7 +40,14 @@ fn read_pins(in data: Slice[u8], inout policy: TrustPolicy) -> bool {
     true
 }
 
-fn export(reuse: bool, budget: u64) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+fn audit_mode(inout tape: Receipts, complete: bool) {
+    if complete {
+        require_coverage(inout tape);
+    } else {
+        enable_audit(inout tape);
+    }
+}
+fn export(reuse: bool, budget: u64, complete: bool) -> bool eff [Ffi[StdFs], Fail[IoError]] {
     let src = read_path_limit(in SOURCE.as_bytes(), wrapping_add(max_contract_source_bytes(), 1));
     if src.len() > max_contract_source_bytes() {
         return false;
@@ -68,7 +76,7 @@ fn export(reuse: bool, budget: u64) -> bool eff [Ffi[StdFs], Fail[IoError]] {
     let mut capture = Capture::Disabled;
     if name.len() == 0 {
         let mut tape = begin(in text.as_bytes(), sink prior);
-        enable_audit(inout tape);
+        audit_mode(inout tape, complete);
         let outcome = file_report_with_trust(
             in text.as_str(),
             budget,
@@ -85,11 +93,18 @@ fn export(reuse: bool, budget: u64) -> bool eff [Ffi[StdFs], Fail[IoError]] {
     };
     load(inout batch, i, sink prior);
     match batch.groups.try_get_mut(i) {
-        Option::Some(group) => enable_audit(inout group.tape),
+        Option::Some(group) => audit_mode(inout group.tape, complete),
         Option::None => return false,
     }
     swap(inout batch.trust_policy, inout policy);
-    let mut tape = disabled();
+    let mut tape = if complete {
+        begin(in text.as_bytes(), ChunkSeq::new[u8]())
+    } else {
+        disabled()
+    };
+    if complete {
+        require_coverage(inout tape);
+    }
     let outcome = file_report_with_batch(
         in text.as_str(),
         budget,
@@ -98,7 +113,7 @@ fn export(reuse: bool, budget: u64) -> bool eff [Ffi[StdFs], Fail[IoError]] {
         inout batch
     );
     swap(inout batch.trust_policy, inout policy);
-    if outcome.status != VERIFIED {
+    if outcome.status != VERIFIED || (complete && !tape.complete) {
         return false;
     }
     match batch.groups.try_get(i) {
@@ -128,7 +143,7 @@ fn publish_audit(
     true
 }
 
-pub fn main(reuse: bool, budget: u64) -> bool eff [Ffi[StdFs]] {
+pub fn main(reuse: bool, budget: u64, complete: bool) -> bool eff [Ffi[StdFs]] {
     handle Fail[IoError] in {
         export(
             reuse,
@@ -136,7 +151,8 @@ pub fn main(reuse: bool, budget: u64) -> bool eff [Ffi[StdFs]] {
                 DEFAULT_SEARCH_BUDGET
             } else {
                 budget
-            }
+            },
+            complete
         )
     } with {
         return result => result,

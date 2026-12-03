@@ -5,8 +5,10 @@ use self::record_layout::{
     CancelDecl, Layout, Name, Shape, CANCEL, NO_FIELD, name, append, signature
 };
 use self::affine_state::{
-    Arena, Inequality, new, variable, literal, combine, contradiction, negate, WORD_MAX
+    Arena, Inequality, new, variable, literal, combine, contradiction_with_receipts, negate,
+    WORD_MAX
 };
+use @vesper/coma::receipt_stream::{Receipts, uncovered};
 use self::record_place::{Exit, Outcome};
 use self::scalar_view::{begins_view, take_view};
 use @vesper/front::lex::{token_sym, token_end};
@@ -304,6 +306,31 @@ pub fn verify(
     inout erased: ChunkSeq[u8],
     inout fn_name: ChunkSeq[u8]
 ) -> Report {
+    let mut tape = @vesper/coma::receipt_stream::disabled();
+    verify_with_receipts(
+        inout p,
+        in src,
+        in shapes,
+        cancel_decl,
+        expand_errdefer,
+        budget,
+        inout erased,
+        inout fn_name,
+        inout tape
+    )
+}
+
+pub fn verify_with_receipts(
+    inout p: Parser,
+    in src: Slice[u8],
+    in shapes: ChunkSeq[Shape],
+    cancel_decl: Option[CancelDecl],
+    expand_errdefer: bool,
+    budget: u64,
+    inout erased: ChunkSeq[u8],
+    inout fn_name: ChunkSeq[u8],
+    inout tape: Receipts
+) -> Report {
     let start = w32(in p.tokens.start, p.pos);
     let public = take_word(inout p, in src, in "pub");
     if !take_word(inout p, in src, in "fn") {
@@ -503,7 +530,15 @@ pub fn verify(
         Option::None => return unlocated(INVALID),
     };
     let empty = ChunkSeq::new[Inequality]();
-    let feasible = contradiction(in a, in pre, in empty, Option::None, budget);
+    let feasible = contradiction_with_receipts(
+        in a,
+        in pre,
+        in empty,
+        Option::None,
+        in src[start..body],
+        budget,
+        inout tape
+    );
     if feasible != REFUTED {
         return unlocated(
             if feasible == VERIFIED {
@@ -514,7 +549,7 @@ pub fn verify(
         );
     }
     let mut exits = ChunkSeq::new[Exit]();
-    let checked = self::record_place::check(
+    let checked = self::record_place::check_with_receipts(
         in lowered,
         in src,
         in layout,
@@ -527,7 +562,8 @@ pub fn verify(
         budget,
         base,
         body,
-        inout exits
+        inout exits,
+        inout tape
     );
     if checked.status != VERIFIED {
         if mappings.len() != 0 && checked.start >= body && checked.end > checked.start {
@@ -547,8 +583,14 @@ pub fn verify(
         }
         return checked;
     }
+    let mut proved = ChunkSeq::new[bool]();
+    proved.resize(clauses.len(), false);
     for exit in exits {
-        for clause in clauses {
+        for i in 0..clauses.len() {
+            let clause = match clauses.try_get(i) {
+                Option::Some(v) => v,
+                Option::None => return unlocated(INVALID),
+            };
             if clause.outcome == exit.outcome
                 || (clause.outcome == Outcome::AffineNormal
                     && exit.outcome == Outcome::AffineReturned)
@@ -580,18 +622,30 @@ pub fn verify(
                     return unlocated(INVALID);
                 }
                 for q in goals {
-                    let status = contradiction(
+                    let status = contradiction_with_receipts(
                         in a,
                         in pre,
                         in exit.guard,
                         Option::Some(negate(q)),
-                        budget
+                        in src[clause.start..clause.end],
+                        budget,
+                        inout tape
                     );
                     if status != VERIFIED {
                         return Report { status: status, start: clause.start, end: clause.end };
                     }
                 }
+                if goals.len() == 0 {
+                    uncovered(inout tape);
+                } else {
+                    let marked = proved.try_set(i, true);
+                }
             }
+        }
+    }
+    for seen in proved {
+        if !seen {
+            uncovered(inout tape);
         }
     }
     p.pos = after;

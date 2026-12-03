@@ -22,8 +22,7 @@ use @vesper/front::kinds::{
 use @vesper/front::parse::{precedence, integer_word};
 use @vesper/sundance::bitvec::{Builder, new};
 use @vesper/sundance::word_proof::{
-    Operator, input_bit, combine, predicate, word_predicate, conjunction, opposite,
-    satisfiable_seeded
+    Operator, input_bit, combine, predicate, word_predicate, conjunction, opposite
 };
 use @vesper/sundance::cdcl::{SAT, UNSAT};
 use @vesper/coma::contract::{VERIFIED, VACUOUS, REFUTED, UNKNOWN, INVALID, WEAK_INVARIANT};
@@ -831,7 +830,7 @@ fn scoped_assertions(
     bits: u64,
     signed: bool,
     budget: u64,
-    seed: u64,
+    inout receipts: Receipts,
     inout checked: u64
 ) -> Report {
     loop {
@@ -867,8 +866,15 @@ fn scoped_assertions(
         }
         let result = if budget == 0 {
             UNKNOWN
+        } else if receipts.coverage_required {
+            resolve_word(in local.g, opposite(predicate), budget, inout receipts)
         } else {
-            satisfiable_seeded(in local.g, opposite(predicate), budget, seed)
+            @vesper/sundance::word_proof::satisfiable_seeded(
+                in local.g,
+                opposite(predicate),
+                budget,
+                receipts.seed
+            )
         };
         if budget == 0 || result != UNSAT {
             return Report {
@@ -903,9 +909,19 @@ pub fn check_with_evidence(
     seed: u64,
     inout evidence: Premises
 ) -> (String, Report) {
+    let mut receipts = seeded_trial(seed);
+    check_with_receipts(inout p, in src, width, budget, inout receipts, inout evidence)
+}
+pub fn check_with_receipts(
+    inout p: Parser,
+    in src: Slice[u8],
+    width: u64,
+    budget: u64,
+    inout receipts: Receipts,
+    inout evidence: Premises
+) -> (String, Report) {
     let mut unused = ChunkSeq::new[u8]();
     let declarations = ChunkSeq::new[u8]();
-    let mut receipts = seeded_trial(seed);
     let mut capture = Capture::Disabled;
     verify_with_evidence(
         inout p,
@@ -1133,7 +1149,7 @@ fn verify_with_joins(
                 bits,
                 signed,
                 budget,
-                seed,
+                inout receipts,
                 inout scoped
             );
             if report.status != VERIFIED {
@@ -1423,7 +1439,7 @@ fn verify_with_joins(
             bits,
             signed,
             budget,
-            seed,
+            inout receipts,
             inout scoped
         );
         if outcome.status != VERIFIED {
@@ -1494,90 +1510,108 @@ fn verify_with_joins(
     if inhabited != SAT {
         return (name, unlocated(if inhabited == UNSAT { VACUOUS } else { UNKNOWN }));
     }
-    @vesper/sundance::word_range::derive_bounds(
-        inout w.g,
-        inout requirements,
-        budget,
-        MAX_SOURCE_GATES
-    );
+    if !receipts.coverage_required {
+        @vesper/sundance::word_range::derive_bounds(
+            inout w.g,
+            inout requirements,
+            budget,
+            MAX_SOURCE_GATES
+        );
+    }
+    let before_goals = receipts.audit_proofs;
     for i in 0..goals.len() {
         let goal = match goals.try_get(i) {
             Option::Some(v) => v,
             Option::None => return (name, invalid),
         };
-        if goal.wire == opposite(falsity) || goal.unconditional_wire == opposite(falsity) {
-            continue;
-        }
-        let mut local = ChunkSeq::new[u64]();
-        local.extend(in requirements.as_slice());
-        if goal.activation != opposite(falsity) {
-            @vesper/sundance::word_range::path_premises(
-                in w.g,
-                goal.activation,
-                budget,
-                inout local
-            );
-            if local.len() > requirements.len() {
-                @vesper/sundance::word_range::derive_bounds(
-                    inout w.g,
-                    inout local,
-                    budget,
-                    MAX_SOURCE_GATES
-                );
-            }
-        }
-        let mut given = false;
-        for req in local {
-            if req == goal.unconditional_wire {
-                given = true;
-                break;
-            }
-        }
-        if given {
-            continue;
-        }
-        if @vesper/sundance::word_range::implied(
-            in w.g,
-            in local,
-            goal.unconditional_wire,
-            budget
-        ) {
-            continue;
-        }
-        if pre != source_pre {
-            let unrestricted = match conjunction(inout w.g, source_pre, opposite(goal.wire)) {
+        // Range propagation and case splitting below yield native decisions.
+        // In certified mode discharge the original failure query instead.
+        let bad = if receipts.coverage_required {
+            match conjunction(inout w.g, pre, opposite(goal.wire)) {
                 Option::Some(v) => v,
                 Option::None => return (name, invalid),
-            };
-            let probe = checkpoint(in receipts);
-            let unrestricted_result = resolve_word(in w.g, unrestricted, budget, inout receipts);
-            if unrestricted_result == UNSAT {
+            }
+        } else {
+            if goal.wire == opposite(falsity) || goal.unconditional_wire == opposite(falsity) {
                 continue;
             }
-            if unrestricted_result == UNKNOWN {
-                // This probe can only discharge the goal early. Its
-                // exhausted search must not spoil a later exact receipt.
-                rewind(inout receipts, probe);
+            let mut local = ChunkSeq::new[u64]();
+            local.extend(in requirements.as_slice());
+            if goal.activation != opposite(falsity) {
+                @vesper/sundance::word_range::path_premises(
+                    in w.g,
+                    goal.activation,
+                    budget,
+                    inout local
+                );
+                if local.len() > requirements.len() {
+                    @vesper/sundance::word_range::derive_bounds(
+                        inout w.g,
+                        inout local,
+                        budget,
+                        MAX_SOURCE_GATES
+                    );
+                }
             }
-        }
-        let bad = match conjunction(inout w.g, pre, opposite(goal.wire)) {
-            Option::Some(v) => v,
-            Option::None => return (name, invalid),
+            let mut given = false;
+            for req in local {
+                if req == goal.unconditional_wire {
+                    given = true;
+                    break;
+                }
+            }
+            if given {
+                continue;
+            }
+            if @vesper/sundance::word_range::implied(
+                in w.g,
+                in local,
+                goal.unconditional_wire,
+                budget
+            ) {
+                continue;
+            }
+            if pre != source_pre {
+                let unrestricted = match conjunction(inout w.g, source_pre, opposite(goal.wire)) {
+                    Option::Some(v) => v,
+                    Option::None => return (name, invalid),
+                };
+                let probe = checkpoint(in receipts);
+                let unrestricted_result = resolve_word(
+                    in w.g,
+                    unrestricted,
+                    budget,
+                    inout receipts
+                );
+                if unrestricted_result == UNSAT {
+                    continue;
+                }
+                if unrestricted_result == UNKNOWN {
+                    // This probe can only discharge the goal early. Its
+                    // exhausted search must not spoil a later exact receipt.
+                    rewind(inout receipts, probe);
+                }
+            }
+            let bad = match conjunction(inout w.g, pre, opposite(goal.wire)) {
+                Option::Some(v) => v,
+                Option::None => return (name, invalid),
+            };
+            let mut with_facts = bad;
+            for i in requirements.len()..local.len() {
+                let premise = match local.try_get(i) {
+                    Option::Some(v) => v,
+                    Option::None => return (name, invalid),
+                };
+                with_facts = match conjunction(inout w.g, with_facts, premise) {
+                    Option::Some(v) => v,
+                    Option::None => return (name, invalid),
+                };
+            }
+            if @vesper/sundance::word_cases::refuted(in w.g, with_facts, budget) {
+                continue;
+            }
+            bad
         };
-        let mut with_facts = bad;
-        for i in requirements.len()..local.len() {
-            let premise = match local.try_get(i) {
-                Option::Some(v) => v,
-                Option::None => return (name, invalid),
-            };
-            with_facts = match conjunction(inout w.g, with_facts, premise) {
-                Option::Some(v) => v,
-                Option::None => return (name, invalid),
-            };
-        }
-        if @vesper/sundance::word_cases::refuted(in w.g, with_facts, budget) {
-            continue;
-        }
         let result = resolve_word(in w.g, bad, budget, inout receipts);
         if result != UNSAT {
             let runtime_fault = goal.division_fault
@@ -1655,5 +1689,6 @@ fn verify_with_joins(
             );
         }
     }
+    @vesper/coma::receipt_stream::require_proofs_since(inout receipts, before_goals, goals.len());
     (name, unlocated(VERIFIED))
 }

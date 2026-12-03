@@ -53,6 +53,65 @@ struct Ground {
     children: ChunkSeq[u64]
 }
 
+pub struct Witness {
+    ground: Ground,
+    values: ChunkSeq[u64]
+}
+
+pub fn encode(in witness: Witness) -> ChunkSeq[u64] {
+    let mut data = ChunkSeq::new[u64]();
+    data.push(witness.ground.heads.len());
+    for i in 0..witness.ground.heads.len() {
+        let start = at(in witness.ground.offsets, i);
+        let end = at(in witness.ground.offsets, wrapping_add(i, 1));
+        data.push(at(in witness.ground.heads, i));
+        data.push(wrapping_sub(end, start));
+        for j in start..end {
+            data.push(at(in witness.ground.children, j));
+        }
+    }
+    data.extend(in witness.values.as_slice());
+    data
+}
+
+fn signature(inout data: ChunkSeq[u8], symbol: u64, sort: u64, in fields: ChunkSeq[u64]) {
+    if data.len() > 1 {
+        data.extend(in ",".as_bytes());
+    }
+    data.extend(in "{\"symbol\":".as_bytes());
+    @vesper/coma::receipt_manifest::num(inout data, symbol);
+    data.extend(in ",\"sort\":".as_bytes());
+    @vesper/coma::receipt_manifest::num(inout data, sort);
+    data.extend(in ",\"fields\":".as_bytes());
+    @vesper/coma::receipt_manifest::u64s(inout data, in fields.as_slice());
+    data.extend(in "}".as_bytes());
+}
+
+pub fn signatures(in layouts: ChunkSeq[Layout], in numbers: ChunkSeq[Numeral]) -> ChunkSeq[u8] {
+    let mut data = ChunkSeq::new[u8]();
+    data.extend(in "[".as_bytes());
+    let no_fields = ChunkSeq::new[u64]();
+    signature(inout data, FALSE_HEAD, BOOLEAN_SORT, in no_fields);
+    signature(inout data, TRUE_HEAD, BOOLEAN_SORT, in no_fields);
+    for number in numbers {
+        signature(inout data, number.head, WORD_SORT, in no_fields);
+    }
+    for i in 0..layouts.len() {
+        if let Option::Some(layout) = layouts.try_get(i) {
+            for variant in layout.variants {
+                signature(
+                    inout data,
+                    variant.head,
+                    wrapping_add(i, FIRST_NOMINAL_SORT),
+                    in variant.fields
+                );
+            }
+        }
+    }
+    data.extend(in "]".as_bytes());
+    data
+}
+
 fn empty() -> Ground {
     let mut offsets = ChunkSeq::new[u64]();
     offsets.push(0);
@@ -269,7 +328,7 @@ fn evaluate(
     in a: Arena,
     in projections: ChunkSeq[Projection],
     seed: u64
-) -> Option[ChunkSeq[u64]] {
+) -> Option[Witness] {
     let mut ground = empty();
     let mut remaining = MAX_FIELDS;
     let mut values = ChunkSeq::new[u64]();
@@ -319,7 +378,7 @@ fn evaluate(
         };
         values.push(value);
     }
-    Option::Some(values)
+    Option::Some(Witness { ground: ground, values: values })
 }
 
 fn holds(in a: Arena, in values: ChunkSeq[u64], fact: Condition) -> bool {
@@ -331,7 +390,7 @@ fn holds(in a: Arena, in values: ChunkSeq[u64], fact: Condition) -> bool {
     }
 }
 
-pub fn witnessed(
+pub fn find_witness(
     in layouts: ChunkSeq[Layout],
     in numbers: ChunkSeq[Numeral],
     in a: Arena,
@@ -339,7 +398,7 @@ pub fn witnessed(
     in required: ChunkSeq[Condition],
     extra: Option[Condition],
     budget: u64
-) -> bool {
+) -> Option[Witness] {
     // rounds = min(budget / (sorts + 1), MAX_WITNESS_ROWS), computed without a
     // division so the function carries no Fail effect.
     let row_cost = wrapping_add(a.sorts.len(), 1);
@@ -350,22 +409,37 @@ pub fn witnessed(
     let basis = finite_basis(in layouts, in numbers);
     for row in 0..rounds {
         match evaluate(in basis, in layouts, in numbers, in a, in projections, row) {
-            Option::Some(values) => {
+            Option::Some(witness) => {
                 let mut valid = true;
                 for fact in required {
-                    valid = valid && holds(in a, in values, fact);
+                    valid = valid && holds(in a, in witness.values, fact);
                 }
                 if valid {
                     match extra {
-                        Option::Some(fact) => if holds(in a, in values, fact) {
-                            return true;
+                        Option::Some(fact) => if holds(in a, in witness.values, fact) {
+                            return Option::Some(sink witness);
                         },
-                        Option::None => return true,
+                        Option::None => return Option::Some(sink witness),
                     }
                 }
             },
             Option::None => {},
         }
     }
-    false
+    Option::None
+}
+
+pub fn witnessed(
+    in layouts: ChunkSeq[Layout],
+    in numbers: ChunkSeq[Numeral],
+    in a: Arena,
+    in projections: ChunkSeq[Projection],
+    in required: ChunkSeq[Condition],
+    extra: Option[Condition],
+    budget: u64
+) -> bool {
+    match find_witness(in layouts, in numbers, in a, in projections, in required, extra, budget) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
 }

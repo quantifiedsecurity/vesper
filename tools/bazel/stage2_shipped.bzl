@@ -63,12 +63,17 @@ def _stage2_shipped_impl(ctx):
         resource_set = _stage2_shipped_resources,
         use_default_shell_env = True,
     )
-    return [DefaultInfo(files = depset([ctx.outputs.out]), executable = ctx.outputs.out)]
+    return [DefaultInfo(
+        files = depset([ctx.outputs.out] + ctx.files.receipt_checker),
+        executable = ctx.outputs.out,
+        runfiles = ctx.runfiles(files = ctx.files.receipt_checker),
+    )]
 
 stage2_shipped = rule(
     implementation = _stage2_shipped_impl,
     doc = "packages/vesper-cli built into a native executable by the Stage 2 exe builder and host linker.",
     attrs = {
+        "receipt_checker": attr.label_list(allow_files = True, mandatory = True),
         "out": attr.output(mandatory = True, doc = "The executable (`shipped-stage2/vesper`)."),
         "package": attr.label(providers = [VesperPackageInfo], mandatory = True, doc = "//packages/vesper-cli:package."),
         "cranelift_archive": attr.label(

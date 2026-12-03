@@ -21,6 +21,8 @@ private def integerTag : UInt8 := 4
 private def roundedTag : UInt8 := 5
 private def datatypeTag : UInt8 := 6
 private def splitTag : UInt8 := 7
+private def integerModelTag : UInt8 := 8
+private def datatypeModelTag : UInt8 := 9
 
 private def maxRows := 256
 private def maxColumns := 64
@@ -42,8 +44,10 @@ inductive Claim where
   | refutation (literals offsets : Array UInt64)
   | model (variables : Nat) (literals offsets : Array UInt64)
   | integer (columns : Nat) (rows : List Row)
+  | integerModel (columns : Nat) (rows : List Row)
   | mixed (q : Mixed.Query)
   | datatype (q : Datatype.Query)
+  | datatypeModel (q : Datatype.Query) (signatures : List Datatype.Signature)
   | word (q : WordAIG.Query) (model : Bool)
 
 abbrev Expected := Frame.Request Claim
@@ -53,8 +57,10 @@ def Claim.Valid : Claim → Prop
   | .refutation ls os => ∀ assignment, LRAT.evalFlat ls os assignment = false
   | .model _ ls os => ∃ v, Satisfies v (words ls) (words os)
   | .integer _ rows => ∀ x, ¬ ∀ r ∈ rows, r.Holds x
+  | .integerModel _ rows => ∃ x, ∀ r ∈ rows, r.Holds x
   | .mixed q => Mixed.Valid q
   | .datatype q => Datatype.Valid q
+  | .datatypeModel q ds => Datatype.InhabitedQuery q ds
   | .word q wantsModel => WordAIG.Valid q wantsModel
 
 private def readIntegers (bytes : ByteArray) (pos expected : Nat) : Option (List Int × Nat) := do
@@ -115,8 +121,16 @@ def accepts : Claim → UInt8 → ByteArray → Bool
   | .model variables lits offsets, tag, p =>
     tag == modelTag && acceptModel variables (words lits) (words offsets) (p.data.toList.map UInt8.toNat)
   | .integer columns rows, tag, p => checkIntegerPayload columns rows tag p
+  | .integerModel columns rows, tag, p =>
+    tag == integerModelTag && columns ≤ maxColumns && rows.length ≤ maxRows &&
+    match readIntegers p 0 columns with
+    | none => false
+    | some (values, endPos) =>
+      endPos == p.size && rows.all fun r =>
+        r.coeffs.length == columns && decide (dot r.coeffs (fun i => values[i]?.getD 0) ≤ r.bound)
   | .mixed q, tag, p => tag == mixedTag && Mixed.check q p
   | .datatype q, tag, p => tag == datatypeTag && Datatype.check q p
+  | .datatypeModel q ds, tag, p => tag == datatypeModelTag && Datatype.checkWitness q ds p
   | .word q wantsModel, tag, p =>
     tag == (if wantsModel then modelTag else refutationTag) && WordAIG.check q wantsModel p
 
@@ -130,6 +144,9 @@ theorem accepts_sound (claim : Claim) (tag : UInt8) (p : ByteArray)
   | datatype q =>
     simp only [accepts, Bool.and_eq_true] at h
     exact Datatype.check_sound h.2
+  | datatypeModel q ds =>
+    simp only [accepts, Bool.and_eq_true] at h
+    exact Datatype.checkWitness_sound h.2
   | refutation ls os =>
     simp only [accepts, Bool.and_eq_true] at h
     exact LRAT.accepts_sound h.2
@@ -139,6 +156,15 @@ theorem accepts_sound (claim : Claim) (tag : UInt8) (p : ByteArray)
   | mixed q =>
     simp only [accepts, Bool.and_eq_true] at h
     exact Mixed.check_sound h.2
+  | integerModel columns rows =>
+    simp only [accepts, Bool.and_eq_true] at h
+    have ok := h.2
+    cases hd : readIntegers p 0 columns with
+    | none => simp [hd] at ok
+    | some pair =>
+      obtain ⟨values, endPos⟩ := pair
+      simp only [hd, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at ok
+      exact ⟨fun i => values[i]?.getD 0, fun r hr => (ok.2 r hr).2⟩
   | integer cols rows =>
     simp only [accepts, checkIntegerPayload, Bool.and_eq_true] at h
     have ok := h.2

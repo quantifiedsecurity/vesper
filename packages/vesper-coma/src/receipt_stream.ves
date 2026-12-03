@@ -37,6 +37,8 @@ const WORD_KERNEL_VERSION: Str = "vesper-cert/aig-rup-model/1";
 const MIXED_KERNEL_VERSION: Str = "vesper-cert/euf-lia-rup/1";
 const DERIVED_MIXED_VERSION: Str = "vesper-cert/euf-lia-derived-rup/1";
 const INTEGER_KERNEL_VERSION: Str = "vesper-cert/exact-farkas/1";
+const INTEGER_MODEL: u8 = 8;
+const DATATYPE_MODEL: u8 = 9;
 const DATATYPE_KERNEL_VERSION: Str = "vesper-cert/datatype-rup/1";
 const SOURCE_FORMAT: Str = "vesper-source/boolean-contract/1";
 const COMPONENT_FORMAT: Str = "vesper-source/component/1";
@@ -69,9 +71,11 @@ copy struct Record {
 
 pub struct Receipts {
     audit_enabled: bool,
+    pub coverage_required: bool,
     audit_json: ChunkSeq[u8],
     audit_records: u64,
     audit_entries: u64,
+    pub audit_proofs: u64,
     trial: bool,
     seed: u64,
     pub enabled: bool,
@@ -91,6 +95,7 @@ pub copy struct ReceiptCursor {
     audit_bytes: u64,
     audit_records: u64,
     audit_entries: u64,
+    audit_proofs: u64,
     position: u64,
     end: u64,
     hits: u64,
@@ -102,6 +107,7 @@ pub fn checkpoint(in tape: Receipts) -> ReceiptCursor {
         audit_bytes: tape.audit_json.len(),
         audit_records: tape.audit_records,
         audit_entries: tape.audit_entries,
+        audit_proofs: tape.audit_proofs,
         position: tape.pos,
         end: tape.output.len(),
         hits: tape.hits,
@@ -114,6 +120,7 @@ pub fn rewind(inout tape: Receipts, cursor: ReceiptCursor) {
     tape.audit_json.truncate(cursor.audit_bytes);
     tape.audit_records = cursor.audit_records;
     tape.audit_entries = cursor.audit_entries;
+    tape.audit_proofs = cursor.audit_proofs;
     tape.pos = cursor.position;
     tape.output.truncate(cursor.end);
     tape.hits = cursor.hits;
@@ -123,9 +130,11 @@ pub fn rewind(inout tape: Receipts, cursor: ReceiptCursor) {
 pub fn disabled() -> Receipts {
     Receipts {
         audit_enabled: false,
+        coverage_required: false,
         audit_json: ChunkSeq::new[u8](),
         audit_records: 0,
         audit_entries: 0,
+        audit_proofs: 0,
         trial: false,
         seed: 0,
         enabled: false,
@@ -145,6 +154,25 @@ pub fn disabled() -> Receipts {
 // (including cache hits) received an independent request from its caller.
 pub fn enable_audit(inout tape: Receipts) {
     tape.audit_enabled = tape.output.len() == 0;
+}
+// Certification must account for source obligations even when an optimized
+// native decision would otherwise leave no record in the stream.
+pub fn require_coverage(inout tape: Receipts) {
+    enable_audit(inout tape);
+    tape.coverage_required = true;
+}
+pub fn uncovered(inout tape: Receipts) {
+    if tape.coverage_required {
+        tape.complete = false;
+    }
+}
+// A sibling proof or an inhabited-premise model must never certify this goal.
+pub fn require_proofs_since(inout tape: Receipts, start: u64, count: u64) {
+    if tape.coverage_required
+        && (tape.audit_proofs < start || wrapping_sub(tape.audit_proofs, start) < count)
+    {
+        tape.complete = false;
+    }
 }
 pub fn all_replayed(in tape: Receipts) -> bool {
     tape.hits == tape.audit_records
@@ -195,9 +223,12 @@ fn request(inout tape: Receipts, in key: Slice[u8], in kind: Str) -> bool {
     true
 }
 
-fn finish_request(inout tape: Receipts, ok: bool) {
+fn finish_request(inout tape: Receipts, ok: bool, refutes: bool) {
     tape.audit_json.extend(in "}".as_bytes());
     tape.audit_entries = wrapping_add(tape.audit_entries, 1);
+    if refutes && ok {
+        tape.audit_proofs = wrapping_add(tape.audit_proofs, 1);
+    }
     if !ok || tape.audit_json.len() > self::receipt_manifest::MAX_BYTES {
         tape.complete = false;
     }
@@ -472,7 +503,7 @@ fn resolve_boolean(
                 tape.audit_json.extend(in ",\"variables\":".as_bytes());
                 self::receipt_manifest::num(inout tape.audit_json, cnf.variables);
             }
-            finish_request(inout tape, true);
+            finish_request(inout tape, true, status == PROVED);
         }
     }
     status
@@ -518,9 +549,11 @@ pub fn resolve_word(in g: Builder, root: u64, budget: u64, inout tape: Receipts)
     if !tape.enabled || tape.trial {
         return satisfiable_seeded(in g, root, budget, tape.seed);
     }
-    let constant = constant_status(in g, root, budget);
-    if constant != UNKNOWN {
-        return constant;
+    if !tape.coverage_required {
+        let constant = constant_status(in g, root, budget);
+        if constant != UNKNOWN {
+            return constant;
+        }
     }
     let query = match checked_query(in g, root, budget) {
         Option::Some(v) => v,
@@ -557,7 +590,18 @@ pub fn resolve_word(in g: Builder, root: u64, budget: u64, inout tape: Receipts)
     let mut decision = hit;
     let mut status = if hit == PROVED { UNSAT } else { SAT };
     if hit == UNKNOWN {
-        let result = solve_query(in query, budget, tape.seed);
+        let mut result = solve_query(in query, budget, tape.seed);
+        if tape.coverage_required && result.status == UNKNOWN {
+            if let Option::Some(proof) = @vesper/sundance::cdcl::root_refutation(
+                in query.cnf.literals,
+                in query.cnf.offsets,
+                query.cnf.variables,
+                budget
+            ) {
+                result.status = UNSAT;
+                result.proof = Option::Some(sink proof);
+            }
+        }
         status = result.status;
         let packed = Outcome {
             status: if result.status == UNSAT {
@@ -587,7 +631,7 @@ pub fn resolve_word(in g: Builder, root: u64, budget: u64, inout tape: Receipts)
         };
         if request(inout tape, in token.as_slice(), in kind) {
             self::receipt_manifest_word::emit(inout tape.audit_json, in g, root, in query);
-            finish_request(inout tape, true);
+            finish_request(inout tape, true, !model);
         }
     }
     status
@@ -759,7 +803,7 @@ fn integer_hit(
 fn audit_mixed(inout tape: Receipts, in key: Slice[u8], in original: MixedQuery, derived: bool) {
     if request(inout tape, in key, in "mixed") {
         let ok = self::receipt_manifest_mixed::emit(inout tape.audit_json, in original, derived);
-        finish_request(inout tape, ok);
+        finish_request(inout tape, ok, true);
     }
 }
 fn audit_integer(
@@ -771,7 +815,7 @@ fn audit_integer(
 ) {
     if request(inout tape, in key, in "integer") {
         let ok = self::receipt_manifest::rows(inout tape.audit_json, columns, in coeffs, in bounds);
-        finish_request(inout tape, ok);
+        finish_request(inout tape, ok, true);
     }
 }
 fn audit_datatype(
@@ -788,7 +832,7 @@ fn audit_datatype(
             in offsets,
             in a
         );
-        finish_request(inout tape, ok);
+        finish_request(inout tape, ok, true);
     }
 }
 fn mixed_refutation(
@@ -940,6 +984,59 @@ fn store_integer(
     store_record(inout tape, in token, tag, in data.as_slice());
 }
 
+// The candidate is recomputed by the feasibility search. A warm record may
+// only be copied when its entire payload equals that candidate. The independent
+// checker evaluates every original inequality at the decoded point.
+pub fn record_integer_model(
+    columns: u64,
+    in coefficients: ChunkSeq[Int],
+    in bounds: ChunkSeq[Int],
+    in model: ChunkSeq[Int],
+    in vc: Slice[u8],
+    budget: u64,
+    inout tape: Receipts
+) {
+    if !tape.coverage_required {
+        return;
+    }
+    let token = match integer_token(columns, in coefficients, in bounds, in vc, budget, in tape) {
+        Option::Some(v) => v,
+        Option::None => {
+            tape.complete = false;
+            return;
+        },
+    };
+    let mut data = ChunkSeq::new[u8]();
+    if !write_values(inout data, in model) {
+        tape.complete = false;
+        return;
+    }
+    store_witness(inout tape, in token.as_slice(), INTEGER_MODEL, in data.as_slice());
+    if request(inout tape, in token.as_slice(), in "integer-model") {
+        let ok = self::receipt_manifest::rows(
+            inout tape.audit_json,
+            columns,
+            in coefficients,
+            in bounds
+        );
+        finish_request(inout tape, ok, false);
+    }
+}
+
+fn store_witness(inout tape: Receipts, in token: Slice[u8], tag: u8, in data: Slice[u8]) {
+    if let Option::Some(entry) = record(inout tape, in token) {
+        let same = {
+            let original = tape.input.as_slice();
+            data.eq(in original[entry.payload..entry.end])
+        };
+        if entry.tag == tag && same {
+            record_hit(inout tape, entry);
+            return;
+        }
+    }
+    store_record(inout tape, in token, tag, in data);
+}
+
 fn store_integer_split(inout tape: Receipts, in token: Slice[u8], in proof: IntegerSplit) {
     if !tape.enabled || !tape.complete {
         return;
@@ -1071,6 +1168,35 @@ fn datatype_token(
     let mut token = ChunkSeq::new[u8]();
     digest_bytes(digest, inout token);
     token
+}
+
+pub fn record_datatype_model(
+    in literals: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in a: DatatypeArena,
+    in declarations: Slice[u8],
+    in witness: Slice[u64],
+    in vc: Slice[u8],
+    limits: DatatypeLimits,
+    inout tape: Receipts
+) {
+    let token = datatype_token(in literals, in offsets, in a, in vc, limits, in tape);
+    let mut payload = ChunkSeq::new[u8]();
+    for value in witness {
+        word(inout payload, value);
+    }
+    store_witness(inout tape, in token.as_slice(), DATATYPE_MODEL, in payload.as_slice());
+    if request(inout tape, in token.as_slice(), in "datatype-model") {
+        let ok = self::receipt_manifest_datatype::emit(
+            inout tape.audit_json,
+            in literals,
+            in offsets,
+            in a
+        );
+        tape.audit_json.extend(in ",\"signatures\":".as_bytes());
+        tape.audit_json.extend(in declarations);
+        finish_request(inout tape, ok, false);
+    }
 }
 
 fn datatype_bytes(

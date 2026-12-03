@@ -2,19 +2,20 @@ use @vesper/verify-source::component_cache::{
     Batch, empty as empty_batch, plan, load as load_component
 };
 use @vesper/verify-source::replay::{Capture, DeferredReplay, Witness, deferred};
-use @vesper/coma::receipt_stream::disabled;
 // Native verification's content-addressed objects and source lookup records.
 // The index is a hint. Both the object digest and every proof are checked.
 use @vesper-std/env::{var_bytes, os, os_windows};
 use @vesper-std/fs::{IoError, create_dir_all_path, replace_path, read_nofollow_limit};
 use @vesper-std/hash::blake3::{blake3, Digest, digest_hex, digest_bytes};
-use @vesper/coma::receipt_stream::{Receipts, begin, file_key, MAX_RECEIPT_BYTES};
+use @vesper/coma::receipt_stream::{
+    Receipts, begin, disabled, require_coverage, file_key, manifest, MAX_RECEIPT_BYTES
+};
 use @vesper/verify-source::boolean_contract::{
     PendingPosts, Report, PostStep, next_post, solve_post, replay_post_plan, concrete_failure,
     file_report_with_batch
 };
 use @vesper/verify-source::trusted::{TrustPolicy, empty as empty_trust};
-use @vesper/coma::contract::{VERIFIED, REFUTED};
+use @vesper/coma::contract::{VERIFIED, REFUTED, UNKNOWN, UNCERTIFIED, DEFINITIONS_ONLY};
 use super::join;
 
 const DIGEST_WORD_BYTES: u64 = 8;
@@ -411,6 +412,13 @@ pub fn verify_source_with_prepass(
     inout replay: DeferredReplay
 ) -> Report eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let mut cache = open_default(in source, budget);
+    require_coverage(inout cache.tape);
+    for i in 0..cache.batch.groups.len() {
+        match cache.batch.groups.try_get_mut(i) {
+            Option::Some(group) => require_coverage(inout group.tape),
+            Option::None => return Report { status: UNCERTIFIED, start: 0, end: 0 },
+        }
+    }
     let outcome = timed_batch(
         in source,
         budget,
@@ -419,16 +427,121 @@ pub fn verify_source_with_prepass(
         inout policy,
         inout replay
     );
+    if outcome.status == VERIFIED && !certified(in cache, in policy) {
+        return Report { status: UNCERTIFIED, start: outcome.start, end: outcome.end };
+    }
+    if outcome.status == DEFINITIONS_ONLY {
+        if !cache.tape.complete
+            || cache.tape.output.len() != 0
+            || policy.admitted.len() != 0
+            || policy.denied != Option::None
+        {
+            return Report { status: UNCERTIFIED, start: outcome.start, end: outcome.end };
+        }
+        for group in cache.batch.groups {
+            if !group.tape.complete || group.tape.output.len() != 0 {
+                return Report { status: UNCERTIFIED, start: outcome.start, end: outcome.end };
+            }
+        }
+        return outcome;
+    }
+    if outcome.status == UNKNOWN {
+        let mut retry_capture = if capture == Capture::Disabled {
+            Capture::Disabled
+        } else {
+            Capture::Requested
+        };
+        let retry = native_diagnostic(in source, budget, in policy, inout retry_capture);
+        if retry.status == VERIFIED {
+            return Report { status: UNCERTIFIED, start: retry.start, end: retry.end };
+        }
+        if retry.status == REFUTED {
+            capture = retry_capture;
+            return retry;
+        }
+    }
     let mut hits: u64 = 0;
     finish(in cache, budget, in outcome, inout hits);
     outcome
+}
+
+// A strict proof can exhaust its budget while a native shortcut succeeds.
+// The diagnostic retry may recover a counterexample and its original span.
+// Positive results still require an independent certificate.
+fn native_diagnostic(
+    in source: Str,
+    budget: u64,
+    in policy: TrustPolicy,
+    inout capture: Capture
+) -> Report {
+    let mut scratch = empty_trust();
+    scratch.pins.extend(in policy.pins.as_slice());
+    let mut tape = disabled();
+    @vesper/verify-source::boolean_contract::file_report_with_trust(
+        in source,
+        budget,
+        inout tape,
+        inout capture,
+        inout scratch
+    )
+}
+
+fn certify_tape(
+    in tape: Receipts,
+    in axioms: ChunkSeq[Digest],
+    in pins: ChunkSeq[Digest],
+    inout checked: bool
+) -> bool eff [Ffi[StdProcess], Ffi[StdFs], Ffi[StdEnv]] {
+    if !tape.complete {
+        return false;
+    }
+    if tape.output.len() == 0 {
+        return true;
+    }
+    let requests = match manifest(in tape, in axioms) {
+        Option::Some(data) => data,
+        Option::None => return false,
+    };
+    if !super::kernel_backend::certify(in requests.as_slice(), in tape.output.as_slice(), in pins) {
+        return false;
+    }
+    checked = true;
+    true
+}
+
+fn certified(
+    in cache: Cache,
+    in policy: TrustPolicy
+) -> bool eff [Ffi[StdProcess], Ffi[StdFs], Ffi[StdEnv]] {
+    if policy.denied != Option::None {
+        return false;
+    }
+    let mut axioms = ChunkSeq::new[Digest]();
+    for declaration in policy.admitted {
+        axioms.push(declaration.digest);
+    }
+    let mut checked = false;
+    if !certify_tape(in cache.tape, in axioms, in policy.pins, inout checked) {
+        return false;
+    }
+    for group in cache.batch.groups {
+        if !certify_tape(in group.tape, in axioms, in policy.pins, inout checked) {
+            return false;
+        }
+    }
+    checked
 }
 
 fn open_default(in source: Str, budget: u64) -> Cache eff [Ffi[StdFs], Ffi[StdEnv]] {
     let windows = os() == os_windows();
     match default_store(windows) {
         Option::Some(store) => open_cache(in source, budget, in store.as_slice(), windows),
-        Option::None => Cache { paths: Option::None, tape: disabled(), batch: empty_batch() },
+        Option::None =>
+            Cache {
+                paths: Option::None,
+                tape: begin(in source.as_bytes(), ChunkSeq::new[u8]()),
+                batch: empty_batch()
+            },
     }
 }
 pub fn default_store(windows: bool) -> Option[ChunkSeq[u8]] eff [Ffi[StdEnv]] {

@@ -7,8 +7,8 @@ use self::boolean_contract::{
 use self::enum_proof::declarations_typed;
 use self::datatype_layout::{Application, field_index, lookup, MAX_PAYLOADS, MAX_TYPE_DEPTH};
 use self::datatype_source_model::{
-    Layout, Numeral, Condition, Projection, witnessed, BOOLEAN_SORT, WORD_SORT, FIRST_NOMINAL_SORT,
-    FALSE_HEAD, TRUE_HEAD, FIRST_CONSTRUCTOR_HEAD
+    Layout, Numeral, Condition, Projection, find_witness, BOOLEAN_SORT, WORD_SORT,
+    FIRST_NOMINAL_SORT, FALSE_HEAD, TRUE_HEAD, FIRST_CONSTRUCTOR_HEAD
 };
 use @vesper/cert::datatype::{Arena, at, count, child, head, MAX_TERMS, MAX_ATOMS, MAX_FIELDS};
 use @vesper/cert::theory::Terms;
@@ -995,7 +995,20 @@ fn contradicted(
         offsets.push(literals.len());
     }
     let limits = DatatypeLimits { lemmas: LEMMA_LIMIT, theory: budget, search: budget };
-    resolve_datatype(in literals, in offsets, in q.arena, in vc, limits, inout receipts) == PROVED
+    let before = receipts.audit_proofs;
+    let proved = resolve_datatype(
+        in literals,
+        in offsets,
+        in q.arena,
+        in vc,
+        limits,
+        inout receipts
+    )
+        == PROVED;
+    if proved {
+        @vesper/coma::receipt_stream::require_proofs_since(inout receipts, before, 1);
+    }
+    proved
 }
 
 fn proof(
@@ -1114,7 +1127,7 @@ fn proof(
         }
     }
     required.extend(in q.views.as_slice());
-    if !witnessed(
+    let witness = find_witness(
         in layouts,
         in q.numbers,
         in q.arena,
@@ -1122,7 +1135,31 @@ fn proof(
         in required,
         Option::None,
         budget
-    ) {
+    );
+    if let Option::Some(model) = witness {
+        if receipts.coverage_required {
+            let payload = self::datatype_source_model::encode(in model);
+            let signatures = self::datatype_source_model::signatures(in layouts, in q.numbers);
+            let mut literals = ChunkSeq::new[u64]();
+            let mut offsets = ChunkSeq::new[u64]();
+            offsets.push(0);
+            for fact in required {
+                literals.push(literal(fact, false));
+                offsets.push(literals.len());
+            }
+            let limits = DatatypeLimits { lemmas: LEMMA_LIMIT, theory: budget, search: budget };
+            @vesper/coma::receipt_stream::record_datatype_model(
+                in literals,
+                in offsets,
+                in q.arena,
+                in signatures.as_slice(),
+                in payload.as_slice(),
+                in src[signature_start..p.last_end],
+                limits,
+                inout receipts
+            );
+        }
+    } else {
         return unlocated(
             if contradicted(
                 in q,
@@ -1163,7 +1200,7 @@ fn proof(
                 continue;
             }
             let negated = Condition { atom: goal.fact.atom, equal: !goal.fact.equal };
-            let status = if witnessed(
+            let status = if self::datatype_source_model::witnessed(
                 in layouts,
                 in q.numbers,
                 in q.arena,

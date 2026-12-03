@@ -52,19 +52,23 @@ private def readRequest (j : Json) : Except String Expected := do
     | "word-refutation" | "word-model" => do
       exactFields j ["key", "kind", "inputs", "left", "right", "root", "reducedRoot", "variables", "literals", "offsets"]
       pure (.word (← WordAIG.fromJson j) (kind == "word-model"))
-    | "integer" => do
+    | "integer" | "integer-model" => do
       exactFields j ["key", "kind", "columns", "rows"]
       let js ← j.getObjValAs? (List Json) "rows"
       let rows ← js.mapM fun r => do
         exactFields r ["coefficients", "bound"]
         return Row.mk (← r.getObjValAs? (List Int) "coefficients") (← r.getObjValAs? Int "bound")
-      pure (.integer (← j.getObjValAs? Nat "columns") rows)
+      let columns ← j.getObjValAs? Nat "columns"
+      pure (if kind == "integer-model" then .integerModel columns rows else .integer columns rows)
     | "mixed" => do
       exactFields j ["key", "kind", "nodes", "atoms", "clauses", "columns", "termColumns", "derived"]
       pure (.mixed (← Mixed.fromJson j))
     | "datatype" => do
       exactFields j ["key", "kind", "nodes", "atoms", "clauses"]
       pure (.datatype (← Datatype.fromJson j))
+    | "datatype-model" => do
+      exactFields j ["key", "kind", "nodes", "atoms", "clauses", "signatures"]
+      pure (.datatypeModel (← Datatype.fromJson j) (← j.getObjValAs? (List Datatype.Signature) "signatures"))
     | _ => throw s!"unsupported obligation kind '{kind}'"
   return ⟨key, claim⟩
 
@@ -92,28 +96,74 @@ theorem verify_sound {m : Manifest} {allowed : List (Array UInt8)} {bytes : Byte
   simp only [verify, Bool.and_eq_true_iff, List.all_eq_true] at h
   exact ⟨fun k hk => List.contains_iff_mem.mp (h.1 k hk), check_sound h.2⟩
 
+def pinsFromBytes (pins : ByteArray) : List (Array UInt8) := Id.run do
+  let mut allowed := []
+  for i in [:pins.size / Frame.digestBytes] do
+    let atByte := i * Frame.digestBytes
+    allowed := (pins.extract atByte (atByte + Frame.digestBytes)).data :: allowed
+  return allowed
+
+-- Component entry point. Decode only the pins supplied by the caller.
+@[export vesper_check_receipt]
+def checkBytes (manifest receipt pins : ByteArray) : Bool :=
+  if manifest.size > maxManifestBytes || receipt.size > Frame.maxBytes ||
+      pins.size % Frame.digestBytes != 0 then false
+  else match String.fromUTF8? manifest with
+    | none => false
+    | some text => match parseManifest text with
+      | .error _ => false
+      | .ok input => verify input (pinsFromBytes pins) receipt
+
+theorem checkBytes_sound {manifest receipt pins : ByteArray}
+    (h : checkBytes manifest receipt pins = true) :
+    ∃ text m, String.fromUTF8? manifest = some text ∧ parseManifest text = .ok m ∧
+      (∀ digest ∈ m.sourceAxioms, digest ∈ pinsFromBytes pins) ∧
+      (∀ q ∈ m.obligations, q.claim.Valid) := by
+  unfold checkBytes at h
+  split at h <;> try contradiction
+  split at h <;> try contradiction
+  split at h <;> try contradiction
+  exact ⟨_, _, by assumption, by assumption, verify_sound h⟩
+
 def readPins : List String → Except String (List (Array UInt8))
   | [] => pure []
   | "--allow-trusted" :: digest :: rest => do return (← readKey digest).data :: (← readPins rest)
   | _ => throw "expected --allow-trusted DIGEST"
 
-def run (manifest receipt : System.FilePath) (allowed : List (Array UInt8)) : IO UInt32 := do
+def run (manifest receipt : System.FilePath) (allowed : List (Array UInt8))
+    (echoSizes : Option (Nat × Nat) := none) : IO UInt32 := do
   if (← manifest.metadata).byteSize.toNat > maxManifestBytes ||
       (← receipt.metadata).byteSize.toNat > Frame.maxBytes then
     IO.eprintln "input exceeds certificate checker limit"
     return 1
-  match parseManifest (← IO.FS.readFile manifest) with
+  let expected ← IO.FS.readBinFile manifest
+  let records ← IO.FS.readBinFile receipt
+  if expected.size > maxManifestBytes || records.size > Frame.maxBytes then return 1
+  let some text := String.fromUTF8? expected | return 1
+  match parseManifest text with
   | .error msg => IO.eprintln s!"invalid obligation manifest: {msg}"; return 1
   | .ok m =>
-    if verify m allowed (← IO.FS.readBinFile receipt) then
-      IO.println s!"checked {m.obligations.length} receipt record(s)"
-      return 0
-    IO.eprintln "receipt rejected against the expected obligations"
-    return 1
+    unless verify m allowed records do
+      IO.eprintln "receipt rejected against the expected obligations"
+      return 1
+    match echoSizes with
+    | none => IO.println s!"checked {m.obligations.length} receipt record(s)"
+    | some sizes =>
+      unless (expected.size, records.size) == sizes do return 1
+      let stdout ← IO.getStdout
+      stdout.write expected
+      stdout.write records
+      stdout.flush
+    return 0
 
 end Vesper.Kernel.CLI
 
 def main : List String → IO UInt32
+  | "--echo-accepted" :: manifestSize :: receiptSize :: manifest :: receipt :: args => do
+    let some a := manifestSize.toNat? | return 2
+    let some b := receiptSize.toNat? | return 2
+    let .ok pins := Vesper.Kernel.CLI.readPins args | return 2
+    Vesper.Kernel.CLI.run manifest receipt pins (some (a, b))
   | manifest :: receipt :: args => do
     match Vesper.Kernel.CLI.readPins args with
     | .error msg => IO.eprintln msg; return 2

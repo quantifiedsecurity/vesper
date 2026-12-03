@@ -6,6 +6,8 @@ use self::trusted::{TrustPolicy, empty};
 use self::replay::Capture;
 use @vesper/coma::receipt_stream::seeded_trial;
 use @vesper/coma::contract::UNSTABLE;
+use @vesper-std/hash::blake3::Digest;
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 const BASELINE: u64 = 0;
 const REVERSE_PHASE: u64 = 1;
 const REVERSE_CLAUSES: u64 = 2;
@@ -35,28 +37,48 @@ pub fn check_with_trust_and_replay(
         inout baseline_capture,
         inout policy
     );
+    let trials = compare_trials(in source, budget, base, in policy.pins);
+    if trials.status == UNSTABLE && capture != Capture::Disabled {
+        capture = Capture::Requested;
+    } else {
+        capture = baseline_capture;
+    }
+    trials
+}
+
+// The command's baseline already carries its receipt and diagnostics. Each
+// perturbation needs only that status/span and the caller's original pins.
+pub fn compare_trials(
+    in source: Str,
+    budget: u64,
+    base: Report,
+    in pins: ChunkSeq[Digest]
+) -> Report {
     let mut seeds = ChunkSeq::new[u64]();
     seeds.push(REVERSE_PHASE);
     seeds.push(REVERSE_CLAUSES);
     seeds.push(REVERSE_BOTH);
-    let mut ignored = Capture::Disabled;
     for seed in seeds {
-        let mut trial = seeded_trial(seed);
-        let next = file_report_with_trust(
-            in source,
-            budget,
-            inout trial,
-            inout ignored,
-            inout policy
-        );
-        if next.status != base.status || next.start != base.start || next.end != base.end {
-            let span = if next.end > next.start { next } else { base };
-            if capture != Capture::Disabled {
-                capture = Capture::Requested;
+        let mark = stage2_heap_mark();
+        let next = trial_report(in source, budget, seed, in pins);
+        let status = next.status;
+        let start = next.start;
+        let end = next.end;
+        stage2_heap_reset(mark);
+        if status != base.status || start != base.start || end != base.end {
+            if end > start {
+                return Report { status: UNSTABLE, start: start, end: end };
             }
-            return Report { status: UNSTABLE, start: span.start, end: span.end };
+            return Report { status: UNSTABLE, start: base.start, end: base.end };
         }
     }
-    capture = baseline_capture;
     base
+}
+
+fn trial_report(in source: Str, budget: u64, seed: u64, in pins: ChunkSeq[Digest]) -> Report {
+    let mut trial = seeded_trial(seed);
+    let mut policy = empty();
+    policy.pins.extend(in pins.as_slice());
+    let mut ignored = Capture::Disabled;
+    file_report_with_trust(in source, budget, inout trial, inout ignored, inout policy)
 }

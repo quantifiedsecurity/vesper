@@ -29,6 +29,9 @@ elab "#audit_receipt_theorem " id:ident : command => do
 #audit_receipt_theorem Vesper.Kernel.WordAIG.check_sound
 #audit_receipt_theorem Vesper.Kernel.Mixed.check_sound
 #audit_receipt_theorem Vesper.Kernel.Datatype.check_sound
+#audit_receipt_theorem Vesper.Kernel.Datatype.checkWitness_sound
 #audit_receipt_theorem Vesper.Kernel.Stream.check_sound
 #audit_receipt_theorem Vesper.Kernel.Acceptance.accepted_exact_obligation
 #audit_receipt_theorem Vesper.Kernel.CLI.verify_sound
+
+#audit_receipt_theorem Vesper.Kernel.CLI.checkBytes_sound

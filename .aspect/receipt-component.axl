@@ -1,0 +1,67 @@
+"""Rebuild the packaged, proof-checked receipt kernel from Lean on Linux x86-64."""
+
+load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
+
+_SUPPORT = "tools/receipt-component/"
+_TOOLS = "wasm-tools-1.264.0-x86_64-linux"
+_TOOLS_SHA = "cd8f0476b2cf39b5ea938b1617cfd26b288323049ba623db111b49da718fd4a1"
+_ADAPTER = "wasi_snapshot_preview1.command.wasm"
+_ADAPTER_SHA = "0b4fe490390ecc9c2222f969f65b179e658a3327e005efd4ddc959766132a3c4"
+
+def _fetch(ctx, work, url, name, digest):
+    filename = work + "/" + name
+    check(ctx, "curl", ["-fLsS", "--retry", "3", url, "-o", filename], work)
+    if capture(ctx, "sha256sum", [filename], work).split()[0] != digest:
+        fail("Checksum mismatch for " + name)
+    return filename
+
+def _run(ctx: TaskContext) -> int:
+    args = ctx.args.tool_args
+    if len(args) != 1:
+        fail("usage: aspect verify build-receipt-component -- OUTPUT")
+    root = ctx.std.env.aspect_root_dir()
+    support = root + "/" + _SUPPORT
+    work = scratch_dir(ctx, "vesper-receipt-component-")
+    project = work + "/project"
+    ctx.std.fs.create_dir_all(project)
+    for filename in ["package.json", "package-lock.json"]:
+        ctx.std.fs.copy(support + filename, work + "/" + filename)
+    check(ctx, "npm", ["ci", "--ignore-scripts", "--no-audit", "--no-fund"], work)
+    # Lasm's WASI target supplies the memory64 runtime and single-threaded C
+    # host. Add our canonical-ABI entry point to this isolated compilation.
+    lasm = work + "/node_modules/@lasm/cli"
+    host = lasm + "/src/wasi/lasm_wasi.c"
+    ctx.std.fs.write(host, ctx.std.fs.read_to_string(host) + "\n" + ctx.std.fs.read_to_string(support + "bridge.c"))
+    ctx.std.fs.copy(root + "/lean-toolchain", project + "/lean-toolchain")
+    lake = ["name = \"VesperReceipt\"", "version = \"0.1.0\"", "[[lean_exe]]", "name = \"KernelReceiptMain\"", "root = \"KernelReceiptMain\""]
+    libs = {}
+    for entry in json.decode(ctx.std.fs.read_to_string(root + "/scripts/lean-model-plan.json"))["dependencies"]:
+        if entry.get("certificate"):
+            model = entry["model"]
+            path = model + ".lean"
+            ctx.std.fs.create_dir_all((project + "/" + path).rpartition("/")[0])
+            ctx.std.fs.copy(root + "/lean/" + path, project + "/" + path)
+            libs[model.partition("/")[0]] = True
+    for name in sorted(libs):
+        if name != "KernelReceiptMain":
+            lake.extend(["", "[[lean_lib]]", "name = " + json.encode(name)])
+    ctx.std.fs.write(project + "/lakefile.toml", "\n".join(lake) + "\n")
+    check(ctx, "node", [lasm + "/bin/lasm.mjs", "build", project + "/KernelReceiptMain.lean", "--target", "wasi", "--output", work + "/wasi"], work)
+    archive = _fetch(ctx, work, "https://github.com/bytecodealliance/wasm-tools/releases/download/v1.264.0/" + _TOOLS + ".tar.gz", _TOOLS + ".tar.gz", _TOOLS_SHA)
+    check(ctx, "tar", ["-xzf", archive], work)
+    tools = work + "/" + _TOOLS + "/wasm-tools"
+    adapter = _fetch(ctx, work, "https://github.com/bytecodealliance/wasmtime/releases/download/v50.0.1/" + _ADAPTER, _ADAPTER, _ADAPTER_SHA)
+    core = work + "/kernel.wasm"
+    check(ctx, tools, ["component", "embed", support + "kernel.wit", work + "/wasi/main.wasm", "-o", core], work)
+    out = root_path(ctx.std.env.current_dir(), args[0])
+    check(ctx, tools, ["component", "new", core, "--adapt", "wasi_snapshot_preview1=" + adapter, "-o", out], work)
+    check(ctx, tools, ["validate", out], work)
+    return 0
+
+build = task(
+    kind = "build-receipt-component",
+    group = ["verify"],
+    summary = "Compile the portable receipt kernel using the pinned Lean and WASI toolchains",
+    implementation = _run,
+    args = {"tool_args": args.trailing_var_args(description = "Output component path.")},
+)

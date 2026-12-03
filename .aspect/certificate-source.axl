@@ -1,12 +1,12 @@
 """Regenerate and independently check the receipts emitted for a Vesper file."""
 
-load("./certificate-replay.axl", "build_receipt_checker", "replay_files")
+load("./certificate-replay.axl", "build_receipt_checker", "expect_rejection", "replay_files")
 load("./lib/bazel_exec.axl", "executable")
 load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
 
 _MAX_U64 = 18446744073709551615
 _PACKAGE = "packages/vesper-verify-source/kernel-audit"
-_USAGE = "aspect verify source-receipts -- SOURCE [--budget SEARCH_FUEL] [--component FUNCTION] [--receipt FILE] [--out NEW_DIRECTORY] [--allow-trusted DIGEST] [--compiler STAGE2]"
+_USAGE = "aspect verify source-receipts -- SOURCE [--budget SEARCH_FUEL] [--component FUNCTION] [--receipt FILE] [--out NEW_DIRECTORY] [--coverage recorded|complete] [--allow-trusted DIGEST] [--compiler STAGE2]"
 
 def _build(ctx, root, work, supplied):
     compiler = supplied or executable(ctx, root, "//:stage2_compiler")
@@ -21,9 +21,9 @@ def _build(ctx, root, work, supplied):
     check(ctx, runtime, ["compile", wasm, "-o", cached], work)
     return runtime, cached
 
-def _export(ctx, root, work, runtime, binary, warm, budget = 0):
+def _export(ctx, root, work, runtime, binary, warm, budget = 0, complete = False):
     args = ["run", "--allow-precompiled", "--dir", work + "::.", "--invoke",
-            "main(%s,%d)" % ("true" if warm else "false", budget), binary]
+            "main(%s,%d,%s)" % ("true" if warm else "false", budget, "true" if complete else "false"), binary]
     return capture(ctx, runtime, args, root).strip() == "true"
 
 def _run(ctx: TaskContext) -> int:
@@ -40,6 +40,7 @@ def _run(ctx: TaskContext) -> int:
     pins = []
     destination = ""
     budget = 0
+    coverage = ""
     for i in range(1, len(args), 2):
         name, value = args[i], args[i + 1]
         if name == "--compiler" and not compiler:
@@ -58,6 +59,8 @@ def _run(ctx: TaskContext) -> int:
                 fail("Output directory already exists: " + destination)
         elif name == "--allow-trusted":
             pins.append(value)
+        elif name == "--coverage" and not coverage and value in ["complete", "recorded"]:
+            coverage = value
         else:
             fail("usage: " + _USAGE)
     ctx.std.fs.write(work + "/component.txt", component)
@@ -65,7 +68,7 @@ def _run(ctx: TaskContext) -> int:
     if prior:
         ctx.std.fs.copy(prior, work + "/prior.bin")
     runtime, binary = _build(ctx, root, work, compiler)
-    if not _export(ctx, root, work, runtime, binary, bool(prior), budget):
+    if not _export(ctx, root, work, runtime, binary, bool(prior), budget, coverage == "complete"):
         fail("Source verification, trust admission or complete receipt generation/replay failed")
     replay_files(ctx, root, work + "/obligations.json", work + "/receipt.bin", pins)
     if destination:
@@ -153,6 +156,36 @@ def _test(ctx: TaskContext) -> int:
         if not _export(ctx, root, work, runtime, binary, True, budget):
             fail("Source verifier could not reuse the actual " + kinds[0] + " stream")
         replay_files(ctx, root, manifest, receipt, checker = checker)
+    for text, budget, kinds in [
+        ("@proof fn id(x:u8) ensures x==x ensures x<=x {}", 4096, ["word-model", "word-refutation", "word-refutation"]),
+        ("@proof fn bit(x:u8) {assert((x ^ x)==0) by (bit_vector);}", 4096, ["word-refutation", "word-model"]),
+        (_FAMILY_FIXTURES[1][0], _FAMILY_FIXTURES[1][1], ["integer-model", "integer", "integer"]),
+        ("copy struct Cell { value:u64 } fn keep(inout c:Cell)->Unit ensures c.value==old(c.value) {}", 4096, ["integer-model", "integer", "integer"]),
+        (_FAMILY_FIXTURES[2][0], _FAMILY_FIXTURES[2][1], ["datatype-model", "datatype", "datatype"]),
+    ]:
+        ctx.std.fs.write(source, text)
+        if not _export(ctx, root, work, runtime, binary, False, budget, True):
+            fail("Missing complete source evidence for " + kinds[0])
+        requests = json.decode(ctx.std.fs.read_to_string(manifest))["obligations"]
+        if [q["kind"] for q in requests] != kinds:
+            fail("Complete source audit omitted an obligation: " + str(requests))
+        ctx.std.fs.copy(receipt, prior)
+        if not _export(ctx, root, work, runtime, binary, True, budget, True):
+            fail("Complete source evidence could not be replayed for " + kinds[0])
+        replay_files(ctx, root, manifest, receipt, checker = checker)
+        if kinds[0] in ["integer-model", "datatype-model"]:
+            changed = json.decode(ctx.std.fs.read_to_string(manifest))
+            model = changed["obligations"][0]
+            if kinds[0] == "integer-model":
+                model["rows"][0] = {"coefficients": [0] * model["columns"], "bound": -1}
+            else:
+                model["clauses"][0][0] += 1
+            mutant = work + "/false-premise.json"
+            ctx.std.fs.write(mutant, json.encode(changed))
+            expect_rejection(ctx, root, checker[0], checker[1], mutant, receipt, kinds[0] + " false premise")
+    ctx.std.fs.write(source, "fn id(x:bool)->bool ensures result==x {x} fn f()->u64 eff [Stack @ <= 32] {7}")
+    if _export(ctx, root, work, runtime, binary, False, complete = True):
+        fail("An earlier proof masked the uncovered stack grade")
     return 0
 
 test_source_receipts = task(

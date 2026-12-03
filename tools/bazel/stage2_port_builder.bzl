@@ -171,11 +171,15 @@ def _stage2_port_builder_impl(ctx):
     if len(cranelift) != 1:
         fail("cranelift must provide one .wasm component")
     plug.add("--plug", cranelift[0])
+    plugins = [cranelift[0]]
+    if ctx.file.receipt_checker:
+        plug.add("--plug", ctx.file.receipt_checker)
+        plugins.append(ctx.file.receipt_checker)
     plug.add("-o", out)
     ctx.actions.run(
         executable = ctx.executable._wac,
         arguments = [plug],
-        inputs = [core, cranelift[0]],
+        inputs = [core] + plugins,
         outputs = [out],
         mnemonic = "WacPlug",
         progress_message = "Composing %s with the Cranelift component" % path,
@@ -189,6 +193,7 @@ stage2_port_builder = rule(
     doc = "packages/vesper-port-builder built by Stage 2 and composed with the Cranelift component.",
     attrs = {
         "compiler": attr.label(providers = [Stage2CompilerInfo], mandatory = True),
+        "receipt_checker": attr.label(allow_single_file = [".wasm"], doc = "Checked receipt kernel for the standalone CLI."),
         "package": attr.label(providers = [VesperPackageInfo], mandatory = True),
         "cranelift": attr.label(
             allow_files = True,

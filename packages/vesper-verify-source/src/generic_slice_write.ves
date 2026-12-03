@@ -6,7 +6,10 @@ use self::boolean_contract::{
 };
 use self::pact_contract::symbol;
 use @vesper/check-lower-input::lowered_from_source;
-use @vesper/coma::contract::{INVALID, REFUTED, VERIFIED};
+use @vesper/coma::contract::{check_with_receipts, INVALID, REFUTED, VERIFIED};
+use @vesper/coma::recipe::{Formula, formula_new, atom, assertion, assume, branch};
+use @vesper/coma::receipt_stream::{Receipts, bind_program, uncovered};
+use @vesper/place-ir::dump_program;
 use @vesper/front::kinds::{k_eof, k_int, k_lower, k_upper};
 use @vesper/front::lex::token_end;
 use @vesper/front::util::w32;
@@ -148,13 +151,85 @@ fn post(
         Option::Some(WriteClaim::Frame(observed))
     }
 }
+fn argument_atom(in args: ChunkSeq[u32], symbol: u32) -> Option[u64] {
+    for i in 0..args.len() {
+        if args.try_get(i) == Option::Some(symbol) {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+fn equivalent(inout f: Formula, a: u64, b: u64) -> Option[u64] {
+    let forward = assume(inout f, a, b)?;
+    let backward = assume(inout f, b, a)?;
+    assertion(inout f, forward, backward)
+}
+
+// Observe an arbitrary element through an arbitrary Boolean predicate. Two
+// element values are equal iff all such observations agree. At a probe other
+// than i, try_set preserves both its presence and its old value. The input
+// bound makes updated return Some and enables the write at i; neither
+// operation changes length. All admitted writes are checked against Place IR.
+fn update_obligation(
+    in stores: ChunkSeq[Operation],
+    in args: ChunkSeq[u32],
+    dst: u32,
+    index: u32,
+    wanted: u32,
+    readback: u32,
+    budget: u64,
+    inout receipts: Receipts
+) -> Option[u64] {
+    let mut f = formula_new();
+    for arg in args {
+        let observation = atom(inout f)?;
+    }
+    let in_bounds = atom(inout f)?;
+    let probe_is_index = atom(inout f)?;
+    let old_probe = atom(inout f)?;
+    let hit = assertion(inout f, in_bounds, probe_is_index)?;
+    let mut actual = old_probe;
+    for event in stores {
+        match event {
+            Operation::Write(owner, at, value) => {
+                if owner.sym != dst || at.sym != index {
+                    return Option::None;
+                }
+                let written = argument_atom(in args, value.sym)?;
+                actual = branch(inout f, hit, written, actual)?;
+            },
+            _ => return Option::None,
+        }
+    }
+    let value = argument_atom(in args, wanted)?;
+    let expected = branch(inout f, probe_is_index, value, old_probe)?;
+    let view_equal = equivalent(inout f, actual, expected)?;
+    let read_value = argument_atom(in args, readback)?;
+    let at_index = equivalent(inout f, actual, read_value)?;
+    let read_equal = assume(inout f, probe_is_index, at_index)?;
+    let observations = assertion(inout f, view_equal, read_equal)?;
+    let post = assertion(inout f, in_bounds, observations)?;
+    Option::Some(check_with_receipts(
+        in f.tags,
+        in f.a,
+        in f.b,
+        in_bounds,
+        post,
+        budget,
+        inout receipts
+    ))
+}
+
 pub fn check(
     inout p: Parser,
     in src: Slice[u8],
     in name: Str,
     all: bool,
     emit: bool,
-    inout output: ChunkSeq[u8]
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts
 ) -> Option[Report] {
     let public = take_word(inout p, in src, in "pub");
     if !take_word(inout p, in src, in "fn") {
@@ -382,9 +457,34 @@ pub fn check(
             if !self::sequence_store::agree(in l, in src, in stores) {
                 return Option::Some(unlocated(INVALID));
             }
+            if receipts.enabled {
+                let mut ir = ChunkSeq::new[u8]();
+                dump_program(in l.program, in l.ctx.types, in l.ctx.names, inout ir);
+                bind_program(inout receipts, in ir.as_slice());
+            }
         },
         Option::None => return Option::Some(unlocated(INVALID)),
     }
+    if receipts.enabled && !returns_offset {
+        if let WriteClaim::Updated(wanted, readback) = claim {
+            let status = update_obligation(
+                in stores,
+                in args,
+                dst,
+                index,
+                wanted,
+                readback,
+                budget,
+                inout receipts
+            )
+                .unwrap_or(INVALID);
+            if emit && status == VERIFIED {
+                output.extend(in erased.as_slice());
+            }
+            return Option::Some(Report { status: status, start: first, end: first_end });
+        }
+    }
+    uncovered(inout receipts);
     // Each admitted scalar has at least two values. For a generic argument,
     // instantiate T with bool. A different argument or untouched pre-state
     // element can then disagree with the claim at index zero of a singleton.

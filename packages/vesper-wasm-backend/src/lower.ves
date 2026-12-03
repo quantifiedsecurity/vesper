@@ -28,7 +28,7 @@ use self::fmod::{fmod_code};
 use self::floats::{f32_eq_code};
 use self::host::{
     Host, PROC_CLOCK_READ, declare_effects, host_new, host_fn, meta_param, op_index, returns_handle,
-    takes_handle
+    takes_handle, RECEIPT_CHECK, RECEIPT_INPUTS, COMMAND_STATUS, abi_call, abi_reset_code
 };
 use self::plan::{
     Cx, Handler, Inst, Plan, Shape, TVars, alias_of, captures, closure_operands, cmp_syms,
@@ -3961,6 +3961,61 @@ impl L {
         {
             let dest = self.dest(dest_val);
             self.cur_fn.code.call(self.host.i_clock);
+            self.cur_fn.code.set(dest);
+            return;
+        }
+        if self.host.command_status_global != NONE32
+            && self.host_effect(self.ctx.syms.ffi_proc)
+            && self.ctx.names.spells(callee, in COMMAND_STATUS.as_bytes())
+            && self.ctx.ir.word(inc(operands)) == 1
+        {
+            let mut cells = ChunkSeq::new[Cell]();
+            let values = self.call_args(
+                inc(operands),
+                in ChunkSeq::new[u8](),
+                in ChunkSeq::new[u32](),
+                inout cells
+            );
+            let status = u32_at(in values, 0);
+            self.cur_fn.code.get(status);
+            self.cur_fn.code.global_set(self.host.command_status_global);
+            self.set_value(dest_val, status);
+            return;
+        }
+        if self.host.i_receipt != NONE32
+            && self.host_effect(self.ctx.syms.ffi_proc)
+            && self.ctx.names.spells(callee, in RECEIPT_CHECK.as_bytes())
+            && self.ctx.ir.word(inc(operands)) == RECEIPT_INPUTS
+            && self.ctx.types.name(instr.ty) == self.ctx.known.u64_
+        {
+            let mut cells = ChunkSeq::new[Cell]();
+            let views = self.call_args(
+                inc(operands),
+                in ChunkSeq::new[u8](),
+                in ChunkSeq::new[u32](),
+                inout cells
+            );
+            let wide = self.cur_fn.code.is_wide();
+            if wide {
+                abi_reset_code(inout self.cur_fn.code, in self.host);
+            }
+            for view in views {
+                let base = if wide { self.stage_view(view, 1) } else { view };
+                self.cur_fn.code.get(base);
+                self.cur_fn.code.op(OP_I32_WRAP_I64);
+                self.cur_fn.code.get(view);
+                self.cur_fn.code.i64_const(self.cur_fn.code.view_shift());
+                self.cur_fn.code.op(OP_I64_SHR_U);
+                self.cur_fn.code.op(OP_I32_WRAP_I64);
+            }
+            if wide {
+                let saved = self.local();
+                abi_call(inout self.cur_fn.code, in self.host, self.host.i_receipt, saved);
+            } else {
+                self.cur_fn.code.call(self.host.i_receipt);
+            }
+            self.cur_fn.code.op(OP_I64_EXTEND_I32_U);
+            let dest = self.dest(dest_val);
             self.cur_fn.code.set(dest);
             return;
         }

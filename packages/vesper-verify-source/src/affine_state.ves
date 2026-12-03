@@ -2,6 +2,10 @@
 // refer to entry-state scalar fields. Writes replace a field's term.
 use @vesper-std/verify::{Int, zero, from_u64, from_i64, copy_int, add, subtract, multiply, compare};
 use @vesper/coma::contract::{VERIFIED, REFUTED, UNKNOWN};
+use @vesper/coma::receipt_stream::{
+    Receipts, disabled, record_integer_model, resolve_integer, require_proofs_since
+};
+use @vesper/coma::discharge::PROVED;
 use @vesper/sundance::big_lia::{find_linear_conflict, MAX_ROWS, MAX_COLUMNS};
 pub const WORD_MAX: u64 = 18446744073709551615;
 const MAX_TERMS: u64 = 1024;
@@ -132,28 +136,28 @@ fn model(in s: System, in values: ChunkSeq[u64]) -> bool {
     }
     true
 }
-fn witnessed(in s: System, n: u64) -> bool {
+fn witness(in s: System, n: u64) -> Option[ChunkSeq[u64]] {
     let mut values = ChunkSeq::new[u64]();
     for base in 0..2 {
         values.truncate(0);
         values.resize(n, base);
         if model(in s, in values) {
-            return true;
+            return Option::Some(sink values);
         }
         for i in 0..n {
             let alternate = if base == 0 { 1 } else { 0 };
             let set = values.try_set(i, alternate);
             if model(in s, in values) {
-                return true;
+                return Option::Some(sink values);
             }
             let high = values.try_set(i, WORD_MAX);
             if model(in s, in values) {
-                return true;
+                return Option::Some(sink values);
             }
             let reset = values.try_set(i, base);
         }
     }
-    false
+    Option::None
 }
 // VERIFIED denotes an infeasible conjunction, REFUTED a checked witness.
 pub fn contradiction(
@@ -162,6 +166,19 @@ pub fn contradiction(
     in path: ChunkSeq[Inequality],
     extra: Option[Inequality],
     budget: u64
+) -> u64 {
+    let mut tape = disabled();
+    contradiction_with_receipts(in a, in pre, in path, extra, in "".as_bytes(), budget, inout tape)
+}
+
+pub fn contradiction_with_receipts(
+    in a: Arena,
+    in pre: ChunkSeq[Inequality],
+    in path: ChunkSeq[Inequality],
+    extra: Option[Inequality],
+    in vc: Slice[u8],
+    budget: u64,
+    inout tape: Receipts
 ) -> u64 {
     if budget == 0
         || a.columns == 0
@@ -187,8 +204,31 @@ pub fn contradiction(
         },
         Option::None => {},
     }
-    if witnessed(in s, a.columns) {
+    if let Option::Some(point) = witness(in s, a.columns) {
+        if tape.coverage_required {
+            let mut values = ChunkSeq::new[Int]();
+            for value in point {
+                values.push(from_u64(value));
+            }
+            record_integer_model(
+                a.columns,
+                in s.rows,
+                in s.bounds,
+                in values,
+                in vc,
+                budget,
+                inout tape
+            );
+        }
         return REFUTED;
+    }
+    if tape.coverage_required {
+        let before = tape.audit_proofs;
+        if resolve_integer(a.columns, in s.rows, in s.bounds, in vc, budget, inout tape) != PROVED {
+            return UNKNOWN;
+        }
+        require_proofs_since(inout tape, before, 1);
+        return VERIFIED;
     }
     match find_linear_conflict(a.columns, in s.rows, in s.bounds, budget, budget) {
         Option::Some(proof) => VERIFIED,

@@ -24,12 +24,12 @@ def acceptModel (variables : Nat) (literals offsets model : List Nat) : Bool :=
   model.length == variables && model.all (· ≤ 1) &&
     offsets.head? == some 0 && offsets.getLast? == some literals.length &&
     literals.all (fun w => 2 ≤ w && w / 2 ≤ variables) &&
-    (offsets.zip offsets.tail).all (fun p => checkClause model literals p.1 p.2)
+    (offsets.zipWithTR Prod.mk offsets.tail).all (fun p => checkClause model literals p.1 p.2)
 
 theorem acceptModel_sound {variables : Nat} {literals offsets model : List Nat}
     (h : acceptModel variables literals offsets model = true) :
     Satisfies (valuation model) literals offsets := by
-  simp only [acceptModel, Bool.and_eq_true, List.all_eq_true] at h
+  simp only [acceptModel, ← List.zipWith_eq_zipWithTR, ← List.zip_eq_zipWith, Bool.and_eq_true, List.all_eq_true] at h
   intro lo hi member
   have hc := h.2 (lo, hi) member
   simp only [checkClause, Bool.and_eq_true, List.any_eq_true] at hc

@@ -16,7 +16,8 @@ open Std.Sat
 open Std.Tactic.BVDecide.LRAT (IntAction)
 
 private def ranges (offsets : Array UInt64) : List (UInt64 × UInt64) :=
-  offsets.toList.zip offsets.toList.tail
+  let values := offsets.toList
+  values.zipWithTR Prod.mk values.tail
 
 private def validInput (literals offsets : Array UInt64) : Bool :=
   offsets[0]? == some 0 &&

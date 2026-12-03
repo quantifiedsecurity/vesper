@@ -366,19 +366,23 @@ fn summarize(
             if child.charge <= id || child.charge >= size {
                 return Option::None;
             }
-            let estimate = reverse.try_get(wrapping_sub(wrapping_sub(size, 1), child.charge))?;
-            if !scaled_charge(inout possible, in estimate.upper, child.rank)? {
-                return Option::None;
-            }
-            let exact_rank = match child.rank {
-                RankBound::BoundedFormalRank(_) => false,
-                _ => true,
-            };
-            if trace.exact
-                && iteration.backedge
-                && exact_rank
-                && !scaled_charge(inout guaranteed, in estimate.lower, child.rank)?
-            {
+            let index = wrapping_sub(wrapping_sub(size, 1), child.charge);
+            if let Option::Some(estimate) = reverse.try_get(index) {
+                if !scaled_charge(inout possible, in estimate.upper, child.rank)? {
+                    return Option::None;
+                }
+                let exact_rank = match child.rank {
+                    RankBound::BoundedFormalRank(_) => false,
+                    _ => true,
+                };
+                if trace.exact
+                    && iteration.backedge
+                    && exact_rank
+                    && !scaled_charge(inout guaranteed, in estimate.lower, child.rank)?
+                {
+                    return Option::None;
+                }
+            } else {
                 return Option::None;
             }
         }
@@ -507,9 +511,6 @@ pub fn grade_goals(
         }
     }
     for path in paths {
-        if path.region_bytes == 0 && path.region_loops.len() == 0 {
-            continue;
-        }
         if path.region_loops.len() != 0 {
             let wire = match path_grade(inout g, grade.bound, in path, in loops, width, falsity) {
                 Option::Some(v) => v,
@@ -571,14 +572,7 @@ fn fixed_grade(
 ) -> Option[u64] {
     match bound {
         Bound::NoRegionBound => Option::Some(opposite(falsity)),
-        Bound::ConstantRegionBound(limit) =>
-            Option::Some(
-                if bytes <= limit {
-                    opposite(falsity)
-                } else {
-                    falsity
-                }
-            ),
+        Bound::ConstantRegionBound(limit) => within_limit(inout g, bytes, limit, falsity),
         // k * x >= used iff x >= ceil(used / k), in natural arithmetic.
         Bound::ScaledRegionBound(index, scale) =>
             scaled_wire(inout g, index, scale, bytes, width, falsity),
@@ -610,6 +604,12 @@ fn fixed_grade(
     }
 }
 
+pub fn within_limit(inout g: Builder, used: u64, limit: u64, falsity: u64) -> Option[u64] {
+    let used_bits = constant_word(used, falsity);
+    let limit_bits = constant_word(limit, falsity);
+    Option::Some(opposite(predicate(inout g, in limit_bits, in used_bits, true)?))
+}
+
 // A grade is a natural number, and a u64 coefficient times a u64 argument
 // needs two words. A cost fits in the same size: the instruction and path
 // limits bound the total of all per-iteration coefficients and direct charges
@@ -627,14 +627,17 @@ fn proportional_rate(
 ) -> Option[u64] {
     let mut rate = 0u64;
     for id in path.region_loops {
-        let charge = loops.try_get(id)?;
-        if charge.rate == 0 {
-            continue;
-        }
-        if !parameter_rank(in charge.rank, index, width) {
+        if let Option::Some(charge) = loops.try_get(id) {
+            if charge.rate == 0 {
+                continue;
+            }
+            if !parameter_rank(in charge.rank, index, width) {
+                return Option::None;
+            }
+            rate = checked_add_u64(rate, charge.rate)?;
+        } else {
             return Option::None;
         }
-        rate = checked_add_u64(rate, charge.rate)?;
     }
     Option::Some(rate)
 }
@@ -709,7 +712,12 @@ fn path_grade(
 ) -> Option[u64] {
     let mut symbolic = false;
     for id in path.region_loops {
-        symbolic = symbolic || loops.try_get(id)?.symbolic.len() != 0;
+        if !symbolic {
+            symbolic = match loops.try_get(id) {
+                Option::Some(charge) => charge.symbolic.len() != 0,
+                Option::None => return Option::None,
+            };
+        }
     }
     if let Bound::ProductRegionBound(left, right, scale) = bound {
         if let Option::Some(wire) = factored_grade(
@@ -805,18 +813,21 @@ fn factored_grade(
     let mut base = 0u64;
     let mut terms = ChunkSeq::new[RateTerm]();
     for id in path.region_loops {
-        let charge = loops.try_get(id)?;
-        if charge.rate == 0 && charge.symbolic.len() == 0 {
-            continue;
-        }
-        if !parameter_rank(in charge.rank, outer, width) {
-            return Option::None;
-        }
-        base = checked_add_u64(base, charge.rate)?;
-        for term in charge.symbolic {
-            if update_rate(inout terms, term, false) != Option::Some(true) {
+        if let Option::Some(charge) = loops.try_get(id) {
+            if charge.rate == 0 && charge.symbolic.len() == 0 {
+                continue;
+            }
+            if !parameter_rank(in charge.rank, outer, width) {
                 return Option::None;
             }
+            base = checked_add_u64(base, charge.rate)?;
+            for term in charge.symbolic {
+                if update_rate(inout terms, term, false) != Option::Some(true) {
+                    return Option::None;
+                }
+            }
+        } else {
+            return Option::None;
         }
     }
     let claim = rate_ceiling(inout g, ceiling, base, in terms, width, falsity)?;
@@ -934,20 +945,26 @@ fn path_cost(
         if accounted.try_get(i)? {
             continue;
         }
-        let charge = loops.try_get(path.region_loops.try_get(i)?)?;
-        let mut rate = charge.rate;
-        // Combine equal entry ranks as coefficients before creating a circuit.
-        for j in wrapping_add(i, 1)..path.region_loops.len() {
-            let other = loops.try_get(path.region_loops.try_get(j)?)?;
-            if self::word_memory::same_word(in charge.rank, in other.rank) {
-                rate = checked_add_u64(rate, other.rate)?;
-                if !accounted.try_set(j, true) {
+        if let Option::Some(charge) = loops.try_get(path.region_loops.try_get(i)?) {
+            let mut rate = charge.rate;
+            // Combine equal entry ranks as coefficients before creating a circuit.
+            for j in wrapping_add(i, 1)..path.region_loops.len() {
+                if let Option::Some(other) = loops.try_get(path.region_loops.try_get(j)?) {
+                    if self::word_memory::same_word(in charge.rank, in other.rank) {
+                        rate = checked_add_u64(rate, other.rate)?;
+                        if !accounted.try_set(j, true) {
+                            return Option::None;
+                        }
+                    }
+                } else {
                     return Option::None;
                 }
             }
+            let next = product(inout g, in charge.rank, rate, falsity)?;
+            cost = add_cost(inout g, in cost, in next, falsity)?;
+        } else {
+            return Option::None;
         }
-        let next = product(inout g, in charge.rank, rate, falsity)?;
-        cost = add_cost(inout g, in cost, in next, falsity)?;
     }
     Option::Some(cost)
 }
@@ -1140,6 +1157,9 @@ fn scaled_wire(
     width: u64,
     falsity: u64
 ) -> Option[u64] {
+    if used == 0 {
+        return Option::Some(opposite(falsity));
+    }
     if scale == 0 {
         return Option::Some(falsity);
     }

@@ -96,7 +96,8 @@ def _require_outcome(ctx, directory, wasmtime, artifact, name, source, expected,
         timeout = _CASE_TIMEOUT_SECONDS, stdout_limit = _CASE_OUTPUT_LIMIT,
         stderr_limit = _CASE_OUTPUT_LIMIT, label = name,
     )
-    if result.code not in ([0] if expected == _VERIFIED else [0, 1]) or not utf8(result.stdout).lstrip().startswith("{"):
+    if result.code != (0 if expected == _VERIFIED else 1) or not utf8(result.stdout).lstrip().startswith("{"):
+        ctx.std.io.stderr.write(utf8(result.stdout))
         ctx.std.io.stderr.write(utf8(result.stderr))
         fail("Could not run the verifier for " + name)
     report = decode_object(utf8(result.stdout))
@@ -107,17 +108,9 @@ def _require_outcome(ctx, directory, wasmtime, artifact, name, source, expected,
         if start < 0 or report.get("code") != _POSTCONDITION_FAILURE or report.get("start") != start or report.get("end") != start + len(bytes(postcondition)):
             fail("The mutation did not refute the specified postcondition for " + name)
 
-def _verify(ctx: TaskContext) -> int:
-    root = ctx.std.env.aspect_root_dir()
-    argv = ctx.args.tool_args
-    if len(argv) > 1:
-        fail("usage: aspect ci verify-project-contracts -- [VESPER_CLI_WASM]")
-    cli = root_path(ctx.std.env.current_dir(), argv[0]) if argv else executable(ctx, root, _CLI_TARGET)
-    wasmtime = capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
+def check_project_contracts(ctx, root, wasmtime, artifact):
     directory = scratch_dir(ctx, "vesper-project-contracts-")
     ctx.std.fs.create_dir_all(directory + "/home")
-    artifact = directory + "/vesper-cli.cwasm"
-    check(ctx, wasmtime, ["compile", cli, "-o", artifact], directory)
     cases = []
     for project, path, signature, name, original, replacement in _CONTRACTS:
         source, mutant, post = _source(ctx, root, path, signature, original, replacement)
@@ -126,6 +119,18 @@ def _verify(ctx: TaskContext) -> int:
         _require_outcome(ctx, directory, wasmtime, artifact, name + "_mutant.ves", mutant, _REFUTED, postcondition)
         cases.append({"project": project, "path": path, "contract": name, "postcondition": span, "status": _VERIFIED, "mutant": _REFUTED})
     ctx.std.io.stdout.write(json.encode({"schema": "vesper.native-project-contracts/1", "contracts": cases}) + "\n")
+
+def _verify(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    argv = ctx.args.tool_args
+    if len(argv) > 1:
+        fail("usage: aspect ci verify-project-contracts -- [VESPER_CLI_WASM]")
+    cli = root_path(ctx.std.env.current_dir(), argv[0]) if argv else executable(ctx, root, _CLI_TARGET)
+    wasmtime = capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
+    work = scratch_dir(ctx, "vesper-project-compiler-")
+    artifact = work + "/vesper-cli.cwasm"
+    check(ctx, wasmtime, ["compile", cli, "-o", artifact], work)
+    check_project_contracts(ctx, root, wasmtime, artifact)
     return 0
 
 verify_project_contracts = task(

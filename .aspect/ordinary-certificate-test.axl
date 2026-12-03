@@ -1,0 +1,185 @@
+"""Exercise certification through installed vesper verify file and package commands."""
+
+load("./lib/binary-fixture.axl", "write_bytes")
+load("./lib/process.axl", "command", "exit_code", "root_path", "scratch_dir")
+load("./lib/strict-json.axl", "decode_object")
+
+_SCHEMA = "vesper.native-verification/1"
+_VERIFIED = "verified"
+_UNCERTIFIED = "uncertified"
+_REFUTED = "refuted"
+_INVALID = "invalid"
+_CHECKER = "vesper-receipt-checker.wasm"
+_RUNTIME = "vesper-receipt-runtime"
+_KERNEL_IMPORT = "vesper:certificate/kernel@0.1.0"
+_STABILITY = "--check-stability"
+_IDENTITY = "fn id(x:bool)->bool ensures result==x {x}"
+_LOGIC_ONLY = "@logic(open) pub fn visible()->bool {true}"
+_DIFFERENT = "fn invert(x:bool)->bool ensures result!=x {!x}"
+_INTEGER = "@proof fn f(x:Int,y:Int) requires 2*x+4*y<=3 ensures 2*x+4*y<=4 {}"
+_WORD = "fn value(x:u8)->u8 requires x<7 ensures result<8 {x}"
+_DATATYPE = "copy enum Packet { Idle, Data(u64,bool) } @proof fn f(a:u64,b:u64,left:bool,right:bool) requires Packet::Data(a,left)==Packet::Data(b,right) ensures a==b && left==right {}"
+_MISSING = "fn answer()->u64 eff [Stack @ <= 32] {7}"
+_PARTIAL = "fn answer()->u64 eff [Stack @ <= 32] ensures result==7 {7}"
+_UNREACHED_RECORD_EXIT = "copy struct Cell { value:u64 } copy struct Fault {} fn keep(inout c:Cell)->Unit eff [Fail[Fault]] ensures c.value==old(c.value) try_ensures Fail[Fault](_) => c.value==0 {}"
+_TRUSTED = "@trusted fn assumed(x:bool) ensures x {} @proof fn use_assumption(x:bool) ensures x {assumed(x);assert(x);}"
+_PIN = "51191c113c37f50e8758209ae436d5debee3db7584f798904b4272478954390f"
+_MANIFEST = '[package]\nname = "@test/ordinary"\nversion = "0.1.0"\nedition = "2026"\n'
+_SOURCE = "proof.ves"
+_PACKAGE = "proofs"
+
+def _expect(ctx, runner, path, status, flags = [], plain = False):
+    argv = runner.prefix + ["verify", path] + flags + ([] if plain else ["--json"])
+    result = command(ctx, runner.bin, argv, runner.work, {"HOME": runner.home, "USERPROFILE": runner.home}).stdout("piped").stderr("piped").spawn().wait_with_output()
+    code = exit_code(result.status)
+    if code != (0 if status == _VERIFIED else 1):
+        fail("%s %s: expected %s, got exit %d; stdout %s, stderr %s" % (path, flags, status, code, result.stdout, result.stderr))
+    output = str(result.stdout)
+    if plain:
+        if output.strip() != status:
+            fail("Expected %s as the plain verdict, got %s" % (status, output))
+    else:
+        report = decode_object(output)
+        if report.get("schema") != _SCHEMA or report.get("status") != status:
+            fail("%s %s: expected %s, got %s" % (path, flags, status, output))
+        return report
+
+def _entrypoints(ctx, runner, status):
+    for flags in [[], [_STABILITY]]:
+        for path in [_SOURCE, _PACKAGE]:
+            _expect(ctx, runner, path, status, flags)
+    _expect(ctx, runner, _SOURCE, status, plain = True)
+
+def _files(ctx, directory):
+    return [directory + "/" + e.path.rsplit("/", 1)[-1] for e in ctx.std.fs.try_read_dir(directory) or [] if e.is_file]
+
+def _indexes(ctx, store):
+    return _files(ctx, store + "/inputs") + _files(ctx, store + "/derivations")
+
+def _cache(ctx, runner):
+    store = runner.home + "/.vesper/store/verification-v1"
+    source = runner.work + "/" + _SOURCE
+    indexed = {p: ctx.std.fs.open(p).read() for p in _indexes(ctx, store)}
+    objects = _files(ctx, store + "/objects")
+    if not indexed or not objects:
+        fail("Verified proof did not publish a receipt and its index")
+    for path in objects:
+        original = ctx.std.fs.open(path).read()
+        write_bytes(ctx, path, original[:-1])
+        _expect(ctx, runner, _SOURCE, _VERIFIED)
+        if ctx.std.fs.open(path).read() != original:
+            fail("Truncated receipt was not regenerated")
+        ctx.std.fs.remove_file(path)
+        _expect(ctx, runner, _SOURCE, _VERIFIED)
+        if ctx.std.fs.open(path).read() != original:
+            fail("Missing receipt was not regenerated")
+
+    ctx.std.fs.write(source, _DIFFERENT)
+    _expect(ctx, runner, _SOURCE, _VERIFIED)
+    other = [p for p in _indexes(ctx, store) if p not in indexed]
+    if not other:
+        fail("Different source did not produce a distinct lookup record")
+    foreign = ctx.std.fs.open(other[0]).read()
+    for path, expected in indexed.items():
+        if foreign == expected:
+            fail("Substituted receipt must be a distinct valid CAS object")
+        write_bytes(ctx, path, foreign)
+    ctx.std.fs.write(source, _IDENTITY)
+    _expect(ctx, runner, _SOURCE, _VERIFIED)
+    if any([ctx.std.fs.open(p).read() != expected for p, expected in indexed.items()]):
+        fail("Different source receipt was reused instead of independently certifying the original proof")
+
+def _run(ctx):
+    args = ctx.args.tool_args
+    modes = ["native", "wasm", "wasm-unavailable"]
+    if len(args) not in [2, 3] or args[0] not in modes:
+        fail("usage: aspect ci test-ordinary-certificate -- native INSTALLED_VESPER | wasm|wasm-unavailable WASMTIME CLI_COMPONENT")
+    mode = args[0]
+    native = mode == "native"
+    if len(args) != (2 if native else 3):
+        fail("Wrong artifact count for " + mode)
+    work = scratch_dir(ctx, "ordinary-certificate-")
+    home = work + "/home"
+    cwd = ctx.std.env.current_dir()
+    binary = root_path(cwd, args[1])
+    ctx.std.fs.create_dir_all(home)
+    ctx.std.fs.create_dir_all(work + "/" + _PACKAGE + "/src")
+    ctx.std.fs.write(work + "/" + _SOURCE, _IDENTITY)
+    module = work + "/" + _PACKAGE + "/src/lib.ves"
+    ctx.std.fs.write(module, _IDENTITY)
+    ctx.std.fs.write(work + "/" + _PACKAGE + "/Loom.toml", _MANIFEST)
+    prefix = [] if native else ["run", "--allow-precompiled", "--dir", work + "::.", "--dir", home + "::/home", "--env", "HOME=/home", "--argv0", "vesper", root_path(cwd, args[2])]
+    runner = struct(bin = binary, prefix = prefix, work = work, home = home)
+    if mode == "wasm-unavailable":
+        # The WASI CLI imports its kernel. A package composed with Cranelift
+        # alone fails at instantiation before it can produce any verdict.
+        result = command(ctx, binary, prefix + ["verify", _SOURCE, "--json"], work).stdout("piped").stderr("piped").spawn().wait_with_output()
+        if result.status.success or result.stdout or _KERNEL_IMPORT not in str(result.stderr):
+            fail("Expected missing kernel import, got stdout %s and stderr %s" % (result.stdout, result.stderr))
+        return 0
+    _entrypoints(ctx, runner, _VERIFIED)
+    _cache(ctx, runner)
+    if native:
+        isolated = work + "/installed"
+        ctx.std.fs.create_dir_all(isolated)
+        suffix = ".exe" if binary.endswith(".exe") else ""
+        misplaced = isolated + "/vesper" + suffix
+        ctx.std.fs.copy(binary, misplaced)
+        unavailable = struct(bin = misplaced, prefix = [], work = work, home = home)
+        installed = binary.rpartition("/")[0]
+        runtime = _RUNTIME + suffix
+        # Keep the regular installed runtime and the warm store while omitting
+        # the checked component. Neither package nor stability may bypass it.
+        ctx.std.fs.copy(installed + "/" + runtime, isolated + "/" + runtime)
+        _entrypoints(ctx, unavailable, _UNCERTIFIED)
+        ctx.std.fs.write(isolated + "/" + _CHECKER, "invalid checker component")
+        _entrypoints(ctx, unavailable, _UNCERTIFIED)
+        ctx.std.fs.copy(installed + "/" + _CHECKER, isolated + "/" + _CHECKER)
+        ctx.std.fs.remove_file(isolated + "/" + runtime)
+        _expect(ctx, unavailable, _SOURCE, _UNCERTIFIED)
+        # An exit zero without the exact evidence accepted by the checker
+        # must not authorize even this warm, independently valid proof.
+        empty_success = ctx.std.process.which("true")
+        if empty_success:
+            ctx.std.fs.copy(empty_success, isolated + "/" + runtime)
+            _expect(ctx, unavailable, _SOURCE, _UNCERTIFIED)
+    for text in [_INTEGER, _WORD, _DATATYPE]:
+        ctx.std.fs.write(work + "/" + _SOURCE, text)
+        _expect(ctx, runner, _SOURCE, _VERIFIED)
+    for text in [_MISSING, _PARTIAL, _UNREACHED_RECORD_EXIT]:
+        ctx.std.fs.write(work + "/" + _SOURCE, text)
+        _expect(ctx, runner, _SOURCE, _UNCERTIFIED)
+    declaration = _PACKAGE + "/src/definitions.ves"
+    ctx.std.fs.write(work + "/" + declaration, _LOGIC_ONLY)
+    for flags in [[], [_STABILITY]]:
+        _expect(ctx, runner, declaration, _UNCERTIFIED, flags)
+        _expect(ctx, runner, _PACKAGE, _VERIFIED, flags)
+    partial = work + "/" + _PACKAGE + "/src/second.ves"
+    ctx.std.fs.write(partial, _PARTIAL)
+    for flags in [[], [_STABILITY]]:
+        _expect(ctx, runner, _PACKAGE, _UNCERTIFIED, flags)
+    ctx.std.fs.remove_file(partial)
+    ctx.std.fs.remove_file(module)
+    for flags in [[], [_STABILITY]]:
+        _expect(ctx, runner, _PACKAGE, _UNCERTIFIED, flags)
+    ctx.std.fs.write(work + "/" + _SOURCE, _TRUSTED)
+    for flags, expected, admitted in [
+        (["--allow-trusted", _PIN], _VERIFIED, True),
+        ([], _INVALID, False),
+        (["--allow-trusted", "0" * len(_PIN)], _INVALID, False),
+    ]:
+        report = _expect(ctx, runner, _SOURCE, expected, flags)
+        axioms = [(a["digest"], a["admitted"]) for a in report["trusted_axioms"]]
+        if axioms != [(_PIN, admitted)]:
+            fail("Unexpected source axioms in ordinary verification: %s" % axioms)
+    ctx.std.fs.write(work + "/" + _SOURCE, _IDENTITY.replace("result==x", "result!=x"))
+    _expect(ctx, runner, _SOURCE, _REFUTED)
+    return 0
+
+ordinary_certificate = task(
+    kind = "test-ordinary-certificate",
+    group = ["ci"],
+    summary = "Check ordinary installed verification across receipts, checker failures and packages",
+    implementation = _run,
+    args = {"tool_args": args.trailing_var_args(description = "native INSTALLED_VESPER or wasm|wasm-unavailable WASMTIME CLI_COMPONENT")},
+)
