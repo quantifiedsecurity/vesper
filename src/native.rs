@@ -4629,6 +4629,10 @@ impl<M: Module> Codegen<'_, '_, M> {
                     // A `ChunkSeq` handed on `sink` is its handle word, as
                     // `call_function_into`'s `expr` of the argument gives it.
                     || (p.pass == Pass::Sink && handle_type(&p.ty))
+                    // A `String` handed on `sink` (`lower_core_bytes`) is
+                    // its header's address, as `call_function_into`'s
+                    // `expr` of the argument gives it; the callee owns it.
+                    || (p.pass == Pass::Sink && crate::strings::is_string_type(&p.ty))
             })
         {
             return None;
