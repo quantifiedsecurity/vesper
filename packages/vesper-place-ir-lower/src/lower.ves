@@ -27,7 +27,7 @@ use @vesper/check-data::types::{
     RESULT_NAME, RESULT_ARITY, RESULT_ERROR_ARG, RESULT_OK_CTOR, RESULT_ERROR_CTOR
 };
 use @vesper/check-data::world::{
-    Adt, Variant, bounds_new, constructor, field_step, mode_of, set_by_symbol
+    Adt, Variant, bounds_new, constructor, field_step, mode_of, set_by_symbol, MAX_SCALAR_ARGUMENTS
 };
 use @vesper/check-data::input::{Ctx, ctx_new};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, PoolRow, Program, program_new};
@@ -154,10 +154,9 @@ copy struct ScalarStateUpdate {
     next: u64
 }
 
-copy enum ScalarPayload {
-    NoScalarPayload,
-    IgnoreScalarPayload,
-    BindScalarPayload(u32)
+copy struct ScalarPayload {
+    patterns: u64,
+    count: u64
 }
 
 copy struct ScalarClause {
@@ -277,6 +276,7 @@ pub struct L {
     // Stage 2 stores row IDs in the original functions. Lifted functions
     // and functions from the checked wire store Row type IDs.
     native_effect_row_limit: u64,
+    verification_region_labels: ChunkSeq[u32],
     expand_effect_tries: bool,
     explicit_match_fallthrough: bool,
     scalar_resumes: ChunkSeq[ActiveResume],
@@ -376,6 +376,7 @@ pub fn l_new(sink ctx: Ctx, sink ast: Ast) -> L {
         verification_regions: false,
         native_scalar_handlers: false,
         native_effect_row_limit: 0,
+        verification_region_labels: ChunkSeq::new[u32](),
         expand_effect_tries: false,
         explicit_match_fallthrough: false,
         scalar_resumes: ChunkSeq::new[ActiveResume](),
@@ -1138,7 +1139,7 @@ pub fn expr(inout l: L, id: u64) -> u32 {
     let ex = l.ast.ex(id);
     let kind = ex.kind;
     if l.scalar_resumes.len() != 0 {
-        if kind == X_CLOSURE || kind == X_HANDLE || kind == X_TRY || kind == X_FOR {
+        if kind == X_CLOSURE || kind == X_TRY || kind == X_FOR {
             l.skip = true;
             return unit(inout l, ex.s0, ex.s1);
         }
@@ -1147,7 +1148,8 @@ pub fn expr(inout l: L, id: u64) -> u32 {
         return closure(inout l, ex);
     }
     if kind == X_HANDLE {
-        if l.verification_regions {
+        let nested_scalar = l.scalar_resumes.len() != 0;
+        if l.verification_regions && !nested_scalar {
             if let Option::Some(marker) = region_begin(in l, ex) {
                 return lower_verification_region(inout l, ex, marker);
             }
@@ -1185,6 +1187,10 @@ pub fn expr(inout l: L, id: u64) -> u32 {
                     return lower_scalar_handler(inout l, ex, sink plan, in graph.terms, result);
                 }
             }
+        }
+        if nested_scalar {
+            l.skip = true;
+            return unit(inout l, ex.s0, ex.s1);
         }
         return handler(inout l, ex);
     }
@@ -2204,8 +2210,9 @@ fn call(inout l: L, ex: Ex) -> u32 {
         if callee.kind == X_NAME && !local_alias {
             let target = n32(callee.a);
             if let Option::Some(direct) = scalar_resume_for(in l, target) {
-                if let Option::Some(steps) = scalar_operation_call(in l, ex, target, direct) {
-                    return lower_scalar_call(inout l, ex, direct, sink steps);
+                if !is_fn(in l, target) && scalar_call_shape(in l, ex, direct.payload.count) {
+                    let supplied = lower_scalar_arguments(inout l, ex);
+                    return lower_resumption(inout l, ex, direct, in supplied);
                 }
             } else if l.scalar_resumes.len() == 1 {
                 if let Option::Some(steps) = scalar_operation_call(in l, ex, target, resume) {
@@ -2553,6 +2560,7 @@ fn control(inout l: L, ex: Ex) -> u32 {
         } else {
             expr(inout l, ex.a)
         };
+        close_verification_regions(inout l, ex.s0, ex.s1);
         let ops_start = l.operands.len();
         put(inout l, w(value), Tag::Value);
         put(inout l, w(l.owner), Tag::Name);
@@ -4004,6 +4012,7 @@ fn emit_handler_terms(
     resume: ActiveResume
 ) -> u32 {
     let mut values = ChunkSeq::new[u32]();
+    let no_payload = ChunkSeq::new[u32]();
     for i in 0..terms.len() {
         if let Option::Some(t) = terms.try_get(i) {
             let at = l.ast.ex(t.source);
@@ -4012,7 +4021,7 @@ fn emit_handler_terms(
             } else if t.kind == X_NAME {
                 expr(inout l, t.source)
             } else if t.kind == X_FIELD {
-                lower_resumption(inout l, at, resume, NONE32)
+                lower_resumption(inout l, at, resume, in no_payload)
             } else {
                 let ops = l.operands.len();
                 put(inout l, w(t.symbol), Tag::Name);
@@ -4026,28 +4035,33 @@ fn emit_handler_terms(
     u32_at(in values, result)
 }
 
-fn scalar_clause_term(in l: L, id: u64, first: u32, second: u32, depth: u64, native: bool) -> bool {
+fn scalar_clause_term(
+    in l: L,
+    id: u64,
+    in bindings: ChunkSeq[u32],
+    depth: u64,
+    native: bool
+) -> bool {
     if depth >= MAX_SCALAR_CLAUSE_DEPTH {
         return false;
     }
     let ex = l.ast.ex(id);
     if ex.kind == X_NAME {
-        let name = n32(ex.a);
-        return name == first || name == second;
+        return scalar_binding(in bindings, n32(ex.a));
     }
     if ex.kind == X_BINARY || (native && handler_arithmetic(in l, ex)) {
         let left = if ex.kind == X_BINARY {
             ex.b
         } else {
-            l.ast.x(inc(ex.b))
+            l.ast.x(add(ex.b, CALL_ARG_VALUE_OFFSET))
         };
         let right = if ex.kind == X_BINARY {
             ex.c
         } else {
             l.ast.x(add(ex.b, add(CALL_ARG_WORDS, CALL_ARG_VALUE_OFFSET)))
         };
-        return scalar_clause_term(in l, left, first, second, inc(depth), native)
-            && scalar_clause_term(in l, right, first, second, inc(depth), native);
+        return scalar_clause_term(in l, left, in bindings, inc(depth), native)
+            && scalar_clause_term(in l, right, in bindings, inc(depth), native);
     }
     match scalar_literal(in l, ex) {
         Option::Some(_) => true,
@@ -4055,19 +4069,41 @@ fn scalar_clause_term(in l: L, id: u64, first: u32, second: u32, depth: u64, nat
     }
 }
 
-fn scalar_call_argument(in l: L, call: Ex) -> Option[u64] {
-    let mode = l.ast.x(call.b);
+fn scalar_call_argument(in l: L, call: Ex, index: u64) -> Option[u64] {
+    let start = add(call.b, wrapping_mul(index, CALL_ARG_WORDS));
+    let mode = l.ast.x(start);
     if mode != call_arg_mode_word(TyPass::In, false)
         && mode != call_arg_mode_word(TyPass::In, true)
     {
         return Option::None;
     }
-    Option::Some(l.ast.x(add(call.b, CALL_ARG_VALUE_OFFSET)))
+    Option::Some(l.ast.x(add(start, CALL_ARG_VALUE_OFFSET)))
+}
+
+fn scalar_call_shape(in l: L, call: Ex, arity: u64) -> bool {
+    if call.m != 0 || call.n != arity {
+        return false;
+    }
+    for index in 0..arity {
+        if scalar_call_argument(in l, call, index) == Option::None {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_scalar_effect(in l: L, name: u32) -> bool {
+    for resume in l.scalar_resumes {
+        if resume.effect == name {
+            return true;
+        }
+    }
+    false
 }
 
 fn scalar_helper_signature(in l: L, name: u32, arity: u64, resume: ActiveResume) -> Option[FnR] {
     let index = l.ast.fn_index(name);
-    if index == NONE64 || arity > 1 {
+    if index == NONE64 || arity > MAX_SCALAR_ARGUMENTS {
         return Option::None;
     }
     let function = l.ast.function(index);
@@ -4081,8 +4117,8 @@ fn scalar_helper_signature(in l: L, name: u32, arity: u64, resume: ActiveResume)
     {
         return Option::None;
     }
-    if arity != 0 {
-        let parameter = l.ast.param(function.param_start);
+    for index in 0..arity {
+        let parameter = l.ast.param(add(function.param_start, index));
         if parameter.pass != TyPass::In || parameter.proj_count != 0 || parameter.ty != resume.ty {
             return Option::None;
         }
@@ -4092,25 +4128,23 @@ fn scalar_helper_signature(in l: L, name: u32, arity: u64, resume: ActiveResume)
         return Option::None;
     }
     let row = l.ctx.types.row(effects.r2);
-    if row.n != 1 || row.tail != 0 {
+    if row.n == 0 || row.tail != 0 {
         return Option::None;
     }
-    let effect = l.ctx.types.effect_at(w(row.a));
-    if effect.label != 0 || effect.n != 0 || effect.name != resume.effect {
-        return Option::None;
+    for index in 0..w(row.n) {
+        let effect = l.ctx.types.effect_at(add(w(row.a), index));
+        if effect.label != 0 || effect.n != 0 || !has_scalar_effect(in l, effect.name) {
+            return Option::None;
+        }
     }
     Option::Some(function)
 }
 
-fn scalar_resume_arity(resume: ActiveResume) -> u64 {
-    match resume.payload {
-        ScalarPayload::NoScalarPayload => 0,
-        _ => 1,
-    }
-}
-
 fn scalar_resume_for(in l: L, operation: u32) -> Option[ActiveResume] {
-    for resume in l.scalar_resumes {
+    let mut active = l.scalar_resumes.len();
+    while active > 0 {
+        active = wrapping_sub(active, 1);
+        let resume = l.scalar_resumes.try_get(active)?;
         if resume.operation == operation {
             return Option::Some(resume);
         }
@@ -4118,8 +4152,8 @@ fn scalar_resume_for(in l: L, operation: u32) -> Option[ActiveResume] {
     Option::None
 }
 
-fn helper_binding(in checked: ScalarHelperCheck, name: u32) -> bool {
-    for binding in checked.bindings {
+fn scalar_binding(in bindings: ChunkSeq[u32], name: u32) -> bool {
+    for binding in bindings {
         if binding == name {
             return true;
         }
@@ -4136,21 +4170,26 @@ fn checked_helper_call(
 ) -> bool {
     let callee = l.ast.ex(call.a);
     let target = n32(callee.a);
-    if call.m != 0 || callee.kind != X_NAME || helper_binding(in checked, target) {
+    if call.m != 0 || callee.kind != X_NAME || scalar_binding(in checked.bindings, target) {
         return false;
     }
     if let Option::Some(direct) = scalar_resume_for(in l, target) {
-        if call.n != scalar_resume_arity(direct) || is_fn(in l, target) {
+        if call.n != direct.payload.count || is_fn(in l, target) {
             return false;
         }
     } else if let Option::None = scalar_helper_signature(in l, target, call.n, resume) {
         return false;
     }
     checked.callees.push(target);
-    call.n == 0 || match scalar_call_argument(in l, call) {
-        Option::Some(argument) => checked_helper_expr(in l, argument, resume, depth, inout checked),
-        Option::None => false,
+    for index in 0..call.n {
+        if let Option::Some(argument) = scalar_call_argument(in l, call, index) {
+            if checked_helper_expr(in l, argument, resume, depth, inout checked) {
+                continue;
+            }
+        }
+        return false;
     }
+    true
 }
 
 fn checked_helper_block(
@@ -4201,7 +4240,7 @@ fn checked_helper_expr(
     let expression = l.ast.ex(id);
     let child = inc(depth);
     if expression.kind == X_NAME {
-        return helper_binding(in checked, n32(expression.a));
+        return scalar_binding(in checked.bindings, n32(expression.a));
     }
     if expression.kind == X_BLOCK {
         return checked_helper_block(in l, expression, resume, child, inout checked);
@@ -4301,7 +4340,7 @@ fn scalar_forward_target(
     }
     let argument_start = plan.steps.len();
     if arity != 0 {
-        let mut arg = l.ast.ex(scalar_call_argument(in l, call)?);
+        let mut arg = l.ast.ex(scalar_call_argument(in l, call, 0)?);
         while arg.kind == X_BINARY {
             let literal = scalar_literal(in l, l.ast.ex(arg.c))?;
             let right = ScalarForwardOperand::ForwardedUnsignedWord(literal);
@@ -4336,11 +4375,8 @@ fn scalar_operation_call(
     name: u32,
     resume: ActiveResume
 ) -> Option[ScalarForwardPlan] {
-    let arity = scalar_resume_arity(resume);
-    if call.m != 0 || call.n != arity || is_fn(in l, resume.operation) {
-        return Option::None;
-    }
-    if arity != 0 && scalar_call_argument(in l, call) == Option::None {
+    let arity = resume.payload.count;
+    if arity > 1 || !scalar_call_shape(in l, call, arity) || is_fn(in l, resume.operation) {
         return Option::None;
     }
     // An acyclic chain can visit every source function at most once. A
@@ -4363,7 +4399,7 @@ fn scalar_operation_call(
     }
 }
 
-fn scalar_payload(in l: L, pattern: Pt, param: Pm) -> Option[ScalarPayload] {
+fn scalar_payload_name(in l: L, pattern: Pt, param: Pm) -> Option[u32] {
     if param.pass != TyPass::In
         || param.proj_count != 0
         || !is_named(in l, param.ty, l.ctx.world.k.u64_)
@@ -4372,9 +4408,9 @@ fn scalar_payload(in l: L, pattern: Pt, param: Pm) -> Option[ScalarPayload] {
         return Option::None;
     }
     if pattern.kind == Pat::Bind {
-        Option::Some(ScalarPayload::BindScalarPayload(n32(pattern.a)))
+        Option::Some(n32(pattern.a))
     } else if pattern.kind == Pat::Wild {
-        Option::Some(ScalarPayload::IgnoreScalarPayload)
+        Option::Some(NONE32)
     } else {
         Option::None
     }
@@ -4401,24 +4437,25 @@ fn scalar_clauses_for(in l: L, h: Hd, op: Eop, clause: Cl, native: bool) -> Opti
     if callee.kind != X_NAME || callee.a != continuation.a {
         return Option::None;
     }
-    let payload = if op.param_count == 0 {
-        ScalarPayload::NoScalarPayload
-    } else {
-        scalar_payload(in l, l.ast.pt(l.ast.x(clause.pattern_start)), l.ast.param(op.param_start))?
-    };
-    let payload_name = match payload {
-        ScalarPayload::BindScalarPayload(name) => name,
-        _ => NONE32,
-    };
-    if payload_name == n32(continuation.a) {
-        return Option::None;
+    let payload = ScalarPayload { patterns: clause.pattern_start, count: op.param_count };
+    let mut bindings = ChunkSeq::new[u32]();
+    for index in 0..payload.count {
+        let pattern = l.ast.pt(l.ast.x(add(payload.patterns, index)));
+        let parameter = l.ast.param(add(op.param_start, index));
+        let name = scalar_payload_name(in l, pattern, parameter)?;
+        if name != NONE32 {
+            if name == n32(continuation.a) || scalar_binding(in bindings, name) {
+                return Option::None;
+            }
+            bindings.push(name);
+        }
     }
     let mut qualified = ChunkSeq::new[u8]();
     path_text(in l, h.eff_name, op.name, inout qualified);
     let operation = l.ctx.names.lookup(in qualified.as_slice());
     let value = l.ast.x(add(resume.b, CALL_ARG_VALUE_OFFSET));
     if !h.has_state {
-        if !scalar_clause_term(in l, value, payload_name, NONE32, 0, native) {
+        if !scalar_clause_term(in l, value, in bindings, 0, native) {
             return Option::None;
         }
         return Option::Some(ScalarClause {
@@ -4430,15 +4467,16 @@ fn scalar_clauses_for(in l: L, h: Hd, op: Eop, clause: Cl, native: bool) -> Opti
     }
     let previous = l.ast.pt(l.ast.x(add(clause.pattern_start, op.param_count)));
     if previous.kind != Pat::Bind
-        || n32(previous.a) == payload_name
+        || scalar_binding(in bindings, n32(previous.a))
         || previous.a == continuation.a
     {
         return Option::None;
     }
     let next = l.ast.x(add(add(resume.b, CALL_ARG_WORDS), CALL_ARG_VALUE_OFFSET));
     let previous = n32(previous.a);
-    if !scalar_clause_term(in l, value, previous, payload_name, 0, native)
-        || !scalar_clause_term(in l, next, previous, payload_name, 0, native)
+    bindings.push(previous);
+    if !scalar_clause_term(in l, value, in bindings, 0, native)
+        || !scalar_clause_term(in l, next, in bindings, 0, native)
     {
         return Option::None;
     }
@@ -4490,7 +4528,10 @@ fn scalar_return_state(
     if body_name.kind != Pat::Bind || state_name.kind != Pat::Bind || body_name.a == state_name.a {
         return Option::None;
     }
-    if !scalar_clause_term(in l, ret.body, n32(body_name.a), n32(state_name.a), 0, native) {
+    let mut bindings = ChunkSeq::new[u32]();
+    bindings.push(n32(body_name.a));
+    bindings.push(n32(state_name.a));
+    if !scalar_clause_term(in l, ret.body, in bindings, 0, native) {
         return Option::None;
     }
     if initializer.kind != X_NAME && scalar_literal(in l, initializer) == Option::None {
@@ -4548,7 +4589,10 @@ fn scalar_resume(in l: L, ex: Ex, native: bool) -> Option[ScalarHandler] {
     let mut clauses = ChunkSeq::new[ScalarClause]();
     for i in 0.. effect.op_count {
         let op = l.ast.eop(add(effect.op_start, i));
-        if (native && op.param_count != 0) || op.param_count > 1 || op.result != ty {
+        if (native && op.param_count != 0)
+            || op.param_count > MAX_SCALAR_ARGUMENTS
+            || op.result != ty
+        {
             return Option::None;
         }
         let mut matched: Option[Cl] = Option::None;
@@ -4583,10 +4627,79 @@ fn bind_handler_scalar(inout l: L, at: Ex, slot: u32, value: u32, ty: u32) {
     let bound = emit_at(inout l, Op::Bind, start, at.s0, at.s1, l.ctx.types.unit);
 }
 
+// Check the shape before calling this: each expression may perform effects.
+fn lower_scalar_arguments(inout l: L, at: Ex) -> ChunkSeq[u32] {
+    let mut supplied = ChunkSeq::new[u32]();
+    for index in 0..at.n {
+        let start = add(at.b, wrapping_mul(index, CALL_ARG_WORDS));
+        let arg = l.ast.x(add(start, CALL_ARG_VALUE_OFFSET));
+        let value = argument(inout l, arg, TyPass::In, 0, 0).value;
+        supplied.push(value);
+    }
+    supplied
+}
+
+// A nonzero u64 rank strictly decreases by one. Traversing the recursive
+// arm performs no operations and preserves all other arguments, so the
+// first reachable effectful computation is the base at rank zero.
+fn scalar_recursive_base(in l: L, helper: FnR) -> Option[u64] {
+    let body = l.ast.ex(helper.body);
+    if helper.param_count == 0 || body.kind != X_BLOCK || body.n != 0 || body.b == NONE64 {
+        return Option::None;
+    }
+    let branch = l.ast.ex(body.b);
+    if branch.kind != X_IF || branch.c == NONE64 {
+        return Option::None;
+    }
+    let condition = l.ast.ex(branch.a);
+    if condition.kind != X_BINARY || n32(condition.a) != l.eq_sym {
+        return Option::None;
+    }
+    let rank = l.ast.param(helper.param_start).name;
+    let left = l.ast.ex(condition.b);
+    if left.kind != X_NAME
+        || n32(left.a) != rank
+        || scalar_literal(in l, l.ast.ex(condition.c)) != Option::Some(0)
+    {
+        return Option::None;
+    }
+    let descent = l.ast.ex(branch.c);
+    if descent.kind != X_BLOCK || descent.n != 0 || descent.b == NONE64 {
+        return Option::None;
+    }
+    let recursive = l.ast.ex(descent.b);
+    if recursive.kind != X_CALL || !scalar_call_shape(in l, recursive, helper.param_count) {
+        return Option::None;
+    }
+    let callee = l.ast.ex(recursive.a);
+    if callee.kind != X_NAME || n32(callee.a) != helper.key {
+        return Option::None;
+    }
+    let step = l.ast.ex(scalar_call_argument(in l, recursive, 0)?);
+    if step.kind != X_BINARY
+        || !l.ctx.names.spells(n32(step.a), in WRAPPING_SUB_TOKEN.as_bytes())
+        || scalar_literal(in l, l.ast.ex(step.c)) != Option::Some(1)
+    {
+        return Option::None;
+    }
+    let previous = l.ast.ex(step.b);
+    if previous.kind != X_NAME || n32(previous.a) != rank {
+        return Option::None;
+    }
+    for index in 1..helper.param_count {
+        let argument = l.ast.ex(scalar_call_argument(in l, recursive, index)?);
+        let parameter = l.ast.param(add(helper.param_start, index));
+        if argument.kind != X_NAME || n32(argument.a) != parameter.name {
+            return Option::None;
+        }
+    }
+    Option::Some(branch.b)
+}
+
 fn lower_scalar_helper(inout l: L, at: Ex, helper: FnR, resume: ActiveResume) -> u32 {
     let depth = l.scalar_helpers.len();
     if l.skip
-        || at.m != 0
+        || !scalar_call_shape(in l, at, helper.param_count)
         || depth >= MAX_SCALAR_HELPER_DEPTH
         || l.insts.len() >= MAX_SCALAR_INLINE_INSTRUCTIONS
     {
@@ -4607,29 +4720,16 @@ fn lower_scalar_helper(inout l: L, at: Ex, helper: FnR, resume: ActiveResume) ->
         callees: ChunkSeq::new[u32](),
         visited: 0
     };
-    let parameter = if helper.param_count == 0 {
-        NONE32
-    } else {
-        l.ast.param(helper.param_start).name
-    };
-    if parameter != NONE32 {
-        checked.bindings.push(parameter);
+    for index in 0..helper.param_count {
+        checked.bindings.push(l.ast.param(add(helper.param_start, index)).name);
     }
-    if !checked_helper_expr(in l, helper.body, resume, 0, inout checked) {
+    let recursive_base = scalar_recursive_base(in l, helper);
+    let body = recursive_base.unwrap_or(helper.body);
+    if !checked_helper_expr(in l, body, resume, 0, inout checked) {
         l.skip = true;
         return unit(inout l, at.s0, at.s1);
     }
-    let supplied = if parameter == NONE32 {
-        NONE32
-    } else {
-        match scalar_call_argument(in l, at) {
-            Option::Some(arg) => argument(inout l, arg, TyPass::In, 0, 0).value,
-            Option::None => {
-                l.skip = true;
-                return unit(inout l, at.s0, at.s1);
-            },
-        }
-    };
+    let supplied = lower_scalar_arguments(inout l, at);
     let mark = l.alias_trail.len();
     // Every read is bound within the helper. Its global callees must not
     // resolve to equally named local variables from the caller's scope.
@@ -4638,14 +4738,20 @@ fn lower_scalar_helper(inout l: L, at: Ex, helper: FnR, resume: ActiveResume) ->
             set_alias(inout l, callee, NONE32);
         }
     }
-    if parameter != NONE32 {
+    for index in 0..helper.param_count {
+        let parameter = l.ast.param(add(helper.param_start, index)).name;
         let id = fresh(inout l);
         let slot = slot_name(inout l, "$slot", id, parameter, "");
-        bind_handler_scalar(inout l, at, slot, supplied, resume.ty);
+        let input = if index == 0 && recursive_base != Option::None {
+            emit_scalar(inout l, at, 0, resume.ty)
+        } else {
+            u32_at(in supplied, index)
+        };
+        bind_handler_scalar(inout l, at, slot, input, resume.ty);
         set_alias(inout l, parameter, slot);
     }
     l.scalar_helpers.push(helper.key);
-    let result = expr(inout l, helper.body);
+    let result = expr(inout l, body);
     l.scalar_helpers.truncate(depth);
     restore(inout l, mark);
     result
@@ -4694,13 +4800,8 @@ fn lower_scalar_call(
 ) -> u32 {
     // A payload may perform the very same operation. Evaluate it once in
     // the caller's scope before introducing the clause's parameter aliases.
-    let mut payload = match resume.payload {
-        ScalarPayload::NoScalarPayload => NONE32,
-        _ => {
-            let arg = l.ast.x(add(at.b, CALL_ARG_VALUE_OFFSET));
-            argument(inout l, arg, TyPass::In, 0, 0).value
-        },
-    };
+    let mut supplied = lower_scalar_arguments(inout l, at);
+    let mut payload = supplied.try_get(0).unwrap_or(NONE32);
     let ScalarForwardPlan { hops, steps } = plan;
     let mut inputs = ChunkSeq::new[u32]();
     for hop in hops {
@@ -4716,7 +4817,10 @@ fn lower_scalar_call(
             hop.end
         );
     }
-    let mut value = lower_resumption(inout l, at, resume, payload);
+    if resume.payload.count != 0 {
+        let replaced = supplied.try_set(0, payload);
+    }
+    let mut value = lower_resumption(inout l, at, resume, in supplied);
     let mut returning = hops;
     while let Option::Some(hop) = returning.pop() {
         let input = inputs.pop().unwrap_or(NONE32);
@@ -4734,13 +4838,17 @@ fn lower_scalar_call(
     value
 }
 
-fn lower_resumption(inout l: L, at: Ex, resume: ActiveResume, supplied: u32) -> u32 {
+fn lower_resumption(inout l: L, at: Ex, resume: ActiveResume, in supplied: ChunkSeq[u32]) -> u32 {
     let mark = l.alias_trail.len();
-    if let ScalarPayload::BindScalarPayload(name) = resume.payload {
-        let id = fresh(inout l);
-        let payload = slot_name(inout l, "$slot", id, name, "");
-        bind_handler_scalar(inout l, at, payload, supplied, resume.ty);
-        set_alias(inout l, name, payload);
+    for index in 0..resume.payload.count {
+        let pattern = l.ast.pt(l.ast.x(add(resume.payload.patterns, index)));
+        if pattern.kind == Pat::Bind {
+            let name = n32(pattern.a);
+            let id = fresh(inout l);
+            let payload = slot_name(inout l, "$slot", id, name, "");
+            bind_handler_scalar(inout l, at, payload, u32_at(in supplied, index), resume.ty);
+            set_alias(inout l, name, payload);
+        }
     }
     let (value, update) = match resume.update {
         Option::Some(state) => {
@@ -4877,13 +4985,32 @@ fn region_boundary(inout l: L, marker: u32, label: u32, start: u64, end: u64) {
     let _boundary = emit_at(inout l, Op::Call, at, start, end, l.ctx.types.unit);
 }
 
+fn close_verification_regions(inout l: L, start: u64, end: u64) {
+    let mut depth = l.verification_region_labels.len();
+    if depth == 0 {
+        return;
+    }
+    let marker = l.ctx.names.intern(in VERIFICATION_REGION_END.as_bytes());
+    // The lexical stack stays intact while lowering other control-flow edges.
+    while depth != 0 {
+        depth = wrapping_sub(depth, 1);
+        match l.verification_region_labels.try_get(depth) {
+            Option::Some(label) => region_boundary(inout l, marker, label, start, end),
+            Option::None => l.skip = true,
+        }
+    }
+}
+
 fn lower_verification_region(inout l: L, ex: Ex, marker: u32) -> u32 {
     let h = l.ast.handler(ex.a);
     let label = wrapping_sub(h.label, 1);
     let saved = u32_at(in l.cap_effects, w(label));
     set_by_symbol(inout l.cap_effects, label, wrapping_add(h.eff_name, 1));
     region_boundary(inout l, marker, h.label, ex.s0, ex.s1);
+    let depth = l.verification_region_labels.len();
+    l.verification_region_labels.push(h.label);
     let value = expr(inout l, h.body);
+    l.verification_region_labels.truncate(depth);
     let end = l.ctx.names.intern(in VERIFICATION_REGION_END.as_bytes());
     region_boundary(inout l, end, h.label, ex.s0, ex.s1);
     set_by_symbol(inout l.cap_effects, label, saved);
@@ -5044,6 +5171,7 @@ fn dummy_low() -> L {
         verification_regions: false,
         native_scalar_handlers: false,
         native_effect_row_limit: 0,
+        verification_region_labels: ChunkSeq::new[u32](),
         expand_effect_tries: false,
         explicit_match_fallthrough: false,
         scalar_resumes: ChunkSeq::new[ActiveResume](),
@@ -5122,6 +5250,7 @@ fn rebuild_low(
         verification_regions,
         native_scalar_handlers,
         native_effect_row_limit,
+        verification_region_labels: _verification_region_labels,
         expand_effect_tries,
         explicit_match_fallthrough,
         scalar_resumes: _scalar_resumes,
@@ -5203,6 +5332,7 @@ fn rebuild_low(
         verification_regions: verification_regions,
         native_scalar_handlers: native_scalar_handlers,
         native_effect_row_limit: native_effect_row_limit,
+        verification_region_labels: ChunkSeq::new[u32](),
         expand_effect_tries: expand_effect_tries,
         explicit_match_fallthrough: explicit_match_fallthrough,
         scalar_resumes: ChunkSeq::new[ActiveResume](),

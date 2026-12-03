@@ -12,6 +12,7 @@ use @vesper/front::lex::{token_end, token_sym};
 use @vesper/front::parse::integer_word;
 use @vesper/front::util::{integer_suffix_start, w32};
 use @vesper/check-lower-input::lowered_for_verification;
+use @vesper/check-data::world::MAX_SCALAR_ARGUMENTS;
 
 const PRIMITIVE_ROW: Str = " eff [Fail[ArithOverflow],Fail[RuntimeError]] ";
 pub const REGION: Str = "Region";
@@ -24,7 +25,7 @@ const PUBLIC_DECLARATION: Str = "pub";
 
 copy struct ScalarOperation {
     operation: u32,
-    has_payload: bool
+    arity: u64
 }
 
 copy struct ScalarEffect {
@@ -34,19 +35,30 @@ copy struct ScalarEffect {
 }
 
 copy struct ScalarForwarder {
-    effect: u32,
     function: u32,
+    row_start: u64,
+    row_end: u64,
     edge_start: u64,
     edge_end: u64,
-    has_payload: bool,
+    recursive_tail: Option[u64],
+    arity: u64,
     first: u64,
     after: u64,
     end: u64
 }
 
 copy enum ForwardTarget {
-    ForwardedOperation(u32, bool),
-    ForwardedFunction(u32, bool)
+    ForwardedOperation(u32, u32, u64),
+    ForwardedFunction(u32, u64, u64)
+}
+
+copy struct ForwardCall {
+    name: u32,
+    effect: Option[u32],
+    position: u64,
+    parentheses: u64,
+    braces: u64,
+    arity: u64
 }
 
 copy enum ForwardCheck {
@@ -78,8 +90,11 @@ pub copy enum Bound {
     NoRegionBound,
     ConstantRegionBound(u64),
     ScaledRegionBound(u64, u64),
-    ProductRegionBound(u64, u64, u64)
+    ProductRegionBound(u64, u64, u64),
+    TripleRegionBound(u64, u64, u64, u64)
 }
+
+pub const MAX_REGION_FACTORS: u64 = 3;
 
 pub copy struct Grade {
     bound: Bound,
@@ -129,42 +144,37 @@ fn region_bound(inout p: Parser, in src: Slice[u8], signed: bool) -> Option[Boun
     if !take(inout p, k_at()) || !take(inout p, k_le()) {
         return Option::None;
     }
-    if kind(in p) == k_int() {
-        let literal = match natural_literal(inout p, in src) {
-            Option::Some(v) => v,
-            Option::None => return Option::None,
-        };
+    let mut factors = ChunkSeq::new[u64]();
+    let mut literal: Option[u64] = Option::None;
+    loop {
+        if kind(in p) == k_int() {
+            if literal != Option::None {
+                return Option::None;
+            }
+            literal = Option::Some(natural_literal(inout p, in src)?);
+        } else {
+            if factors.len() >= MAX_REGION_FACTORS {
+                return Option::None;
+            }
+            factors.push(unsigned_parameter(inout p, signed)?);
+        }
         if !take(inout p, k_star()) {
-            return Option::Some(Bound::ConstantRegionBound(literal));
+            break;
         }
-        let index = unsigned_parameter(inout p, signed)?;
-        if take(inout p, k_star()) {
-            let other = unsigned_parameter(inout p, signed)?;
-            return Option::Some(Bound::ProductRegionBound(index, other, literal));
-        }
-        return Option::Some(Bound::ScaledRegionBound(index, literal));
     }
-    let index = match unsigned_parameter(inout p, signed) {
-        Option::Some(v) => v,
-        Option::None => return Option::None,
-    };
-    if !take(inout p, k_star()) {
-        return Option::Some(Bound::ScaledRegionBound(index, 1));
+    let scale = literal.unwrap_or(1);
+    if factors.len() == 0 {
+        return Option::Some(Bound::ConstantRegionBound(scale));
     }
-    if let Option::Some(scale) = natural_literal(inout p, in src) {
-        if take(inout p, k_star()) {
-            let other = unsigned_parameter(inout p, signed)?;
-            return Option::Some(Bound::ProductRegionBound(index, other, scale));
-        }
-        return Option::Some(Bound::ScaledRegionBound(index, scale));
+    let first = factors.try_get(0)?;
+    if factors.len() == 1 {
+        return Option::Some(Bound::ScaledRegionBound(first, scale));
     }
-    let other = unsigned_parameter(inout p, signed)?;
-    let scale = if take(inout p, k_star()) {
-        natural_literal(inout p, in src)?
-    } else {
-        1
-    };
-    Option::Some(Bound::ProductRegionBound(index, other, scale))
+    let second = factors.try_get(1)?;
+    if factors.len() == 2 {
+        return Option::Some(Bound::ProductRegionBound(first, second, scale));
+    }
+    Option::Some(Bound::TripleRegionBound(first, second, factors.try_get(2)?, scale))
 }
 
 pub fn admitted_row(
@@ -243,22 +253,32 @@ pub fn admitted_row(
     Option::Some(grade)
 }
 
-fn scalar_parameters(inout p: Parser, in src: Slice[u8]) -> Option[Option[u32]] {
+fn scalar_parameters(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout formals: ChunkSeq[u32]
+) -> Option[u64] {
     if !take(inout p, k_l_paren()) {
         return Option::None;
     }
-    if take(inout p, k_r_paren()) {
-        return Option::Some(Option::None);
+    let mut arity = 0u64;
+    while kind(in p) != k_r_paren() {
+        if arity == MAX_SCALAR_ARGUMENTS {
+            return Option::None;
+        }
+        let explicit_in = take(inout p, k_in());
+        let parameter = name(inout p, k_lower())?;
+        if !take(inout p, k_colon()) || !take_word(inout p, in src, in SCALAR_TYPE) {
+            return Option::None;
+        }
+        formals.push(parameter.sym);
+        arity = wrapping_add(arity, 1);
+        if kind(in p) != k_r_paren() && !take(inout p, k_comma()) {
+            return Option::None;
+        }
     }
-    let explicit_in = take(inout p, k_in());
-    let parameter = name(inout p, k_lower())?;
-    if !take(inout p, k_colon())
-        || !take_word(inout p, in src, in SCALAR_TYPE)
-        || !take(inout p, k_r_paren())
-    {
-        return Option::None;
-    }
-    Option::Some(Option::Some(parameter.sym))
+    advance(inout p);
+    Option::Some(arity)
 }
 
 fn linear_scalar_operation(inout p: Parser, in src: Slice[u8]) -> Option[ScalarOperation] {
@@ -266,14 +286,15 @@ fn linear_scalar_operation(inout p: Parser, in src: Slice[u8]) -> Option[ScalarO
         return Option::None;
     }
     let operation = name(inout p, k_lower())?;
-    let payload = scalar_parameters(inout p, in src)?;
+    let mut formals = ChunkSeq::new[u32]();
+    let arity = scalar_parameters(inout p, in src, inout formals)?;
     if !take_word(inout p, in src, in "->")
         || !take_word(inout p, in src, in SCALAR_TYPE)
         || !take_word(inout p, in src, in ";")
     {
         return Option::None;
     }
-    Option::Some(ScalarOperation { operation: operation.sym, has_payload: payload != Option::None })
+    Option::Some(ScalarOperation { operation: operation.sym, arity: arity })
 }
 
 fn linear_scalar_declaration(
@@ -319,31 +340,38 @@ fn operation_arity(
     in operations: ChunkSeq[ScalarOperation],
     effect: ScalarEffect,
     name: u32
-) -> Option[bool] {
+) -> Option[u64] {
     for index in effect.operation_start.. effect.operation_end {
         let operation = operations.try_get(index)?;
         if operation.operation == name {
-            return Option::Some(operation.has_payload);
+            return Option::Some(operation.arity);
         }
     }
     Option::None
 }
 
-fn forward_literal(in p: Parser, in src: Slice[u8]) -> bool {
+fn forward_literal(in p: Parser, in src: Slice[u8]) -> Option[u64] {
     let token = kind(in p);
+    if token != k_int() && token != k_suffixed_int() {
+        return Option::None;
+    }
     let start = w32(in p.tokens.start, p.pos);
     let end = token_end(in p.tokens, p.pos);
     let number_end = if token == k_suffixed_int() {
         let suffix = integer_suffix_start(in src, start, end);
         if !src[suffix..end].eq(in SCALAR_TYPE.as_bytes()) {
-            return false;
+            return Option::None;
         }
         suffix
     } else {
         end
     };
-    let (valid, _) = integer_word(in src, start, number_end);
-    valid
+    let (valid, value) = integer_word(in src, start, number_end);
+    if valid {
+        Option::Some(value)
+    } else {
+        Option::None
+    }
 }
 
 fn scalar_body_token(token: u8) -> bool {
@@ -352,8 +380,6 @@ fn scalar_body_token(token: u8) -> bool {
         || token == k_else()
         || token == k_true()
         || token == k_false()
-        || token == k_l_paren()
-        || token == k_r_paren()
         || token == k_in()
         || token == k_colon()
         || token == k_eq()
@@ -376,45 +402,91 @@ fn scalar_body_token(token: u8) -> bool {
 fn forwarder_body(
     inout p: Parser,
     in src: Slice[u8],
-    effect: u32,
     inout edges: ChunkSeq[ForwardTarget]
 ) -> bool {
-    let mut depth = 1u64;
-    while depth != 0 {
+    let mut braces = 1u64;
+    let mut parentheses = 0u64;
+    let mut calls = ChunkSeq::new[ForwardCall]();
+    while braces != 0 {
         let token = kind(in p);
         if token == k_eof() {
             return false;
         }
-        if token == k_upper() {
-            if token_sym(in p.tokens, p.pos) != effect {
-                return false;
-            }
-            advance(inout p);
-            if !take(inout p, k_colon_colon()) || kind(in p) != k_lower() {
-                return false;
-            }
-            let operation = token_sym(in p.tokens, p.pos);
-            advance(inout p);
-            if !take(inout p, k_l_paren()) {
-                return false;
-            }
-            edges.push(ForwardTarget::ForwardedOperation(operation, kind(in p) != k_r_paren()));
-            continue;
-        }
-        if token == k_lower() {
-            let function = token_sym(in p.tokens, p.pos);
+        if token == k_upper() || token == k_lower() {
+            let position = p.pos;
+            let effect = if token == k_upper() {
+                let symbol = token_sym(in p.tokens, p.pos);
+                advance(inout p);
+                if !take(inout p, k_colon_colon()) || kind(in p) != k_lower() {
+                    return false;
+                }
+                Option::Some(symbol)
+            } else {
+                Option::None
+            };
+            let callee = token_sym(in p.tokens, p.pos);
             advance(inout p);
             if take(inout p, k_l_paren()) {
-                edges.push(ForwardTarget::ForwardedFunction(function, kind(in p) != k_r_paren()));
+                parentheses = wrapping_add(parentheses, 1);
+                calls.push(ForwardCall {
+                    name: callee,
+                    effect: effect,
+                    position: position,
+                    parentheses: parentheses,
+                    braces: braces,
+                    arity: if kind(in p) == k_r_paren() { 0 } else { 1 }
+                });
+            } else if effect != Option::None {
+                return false;
             }
             continue;
         }
-        if token == k_l_brace() {
-            depth = wrapping_add(depth, 1);
+        if token == k_comma() {
+            // Only a separator at this call's own nesting level adds an argument.
+            let top = wrapping_sub(calls.len(), 1);
+            let mut call = match calls.try_get(top) {
+                Option::Some(v) if v.parentheses == parentheses && v.braces == braces => v,
+                _ => return false,
+            };
+            advance(inout p);
+            if kind(in p) != k_r_paren() {
+                if call.arity == MAX_SCALAR_ARGUMENTS {
+                    return false;
+                }
+                call.arity = wrapping_add(call.arity, 1);
+                if !calls.try_set(top, call) {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if token == k_l_paren() {
+            parentheses = wrapping_add(parentheses, 1);
+        } else if token == k_r_paren() {
+            if parentheses == 0 {
+                return false;
+            }
+            if let Option::Some(call) = calls.try_get(wrapping_sub(calls.len(), 1)) {
+                if call.parentheses == parentheses {
+                    if call.braces != braces {
+                        return false;
+                    }
+                    let completed = calls.pop();
+                    edges.push(match call.effect {
+                        Option::Some(effect) =>
+                            ForwardTarget::ForwardedOperation(effect, call.name, call.arity),
+                        Option::None =>
+                            ForwardTarget::ForwardedFunction(call.name, call.arity, call.position),
+                    });
+                }
+            }
+            parentheses = wrapping_sub(parentheses, 1);
+        } else if token == k_l_brace() {
+            braces = wrapping_add(braces, 1);
         } else if token == k_r_brace() {
-            depth = wrapping_sub(depth, 1);
+            braces = wrapping_sub(braces, 1);
         } else if token == k_int() || token == k_suffixed_int() {
-            if !forward_literal(in p, in src) {
+            if forward_literal(in p, in src) == Option::None {
                 return false;
             }
         } else if !scalar_body_token(token) {
@@ -422,12 +494,80 @@ fn forwarder_body(
         }
         advance(inout p);
     }
+    parentheses == 0
+}
+
+fn forward_name(inout p: Parser, symbol: u32) -> bool {
+    if kind(in p) != k_lower() || token_sym(in p.tokens, p.pos) != symbol {
+        return false;
+    }
+    advance(inout p);
     true
+}
+
+fn take_forward_literal(inout p: Parser, in src: Slice[u8], value: u64) -> bool {
+    if forward_literal(in p, in src) != Option::Some(value) {
+        return false;
+    }
+    advance(inout p);
+    true
+}
+
+// The nonzero arm may make only the same tail call with its first parameter
+// decremented. Record its token so other self calls still fail cycle checks.
+fn recursive_tail(
+    inout p: Parser,
+    in src: Slice[u8],
+    function: u32,
+    in formals: ChunkSeq[u32]
+) -> Option[u64] {
+    let rank = formals.try_get(0)?;
+    if !take(inout p, k_if())
+        || !forward_name(inout p, rank)
+        || !take(inout p, k_eq_eq())
+        || !take_forward_literal(inout p, in src, 0)
+        || !take(inout p, k_l_brace())
+    {
+        return Option::None;
+    }
+    let mut base_edges = ChunkSeq::new[ForwardTarget]();
+    if !forwarder_body(inout p, in src, inout base_edges)
+        || !take(inout p, k_else())
+        || !take(inout p, k_l_brace())
+    {
+        return Option::None;
+    }
+    let position = p.pos;
+    if !forward_name(inout p, function) || !take(inout p, k_l_paren()) {
+        return Option::None;
+    }
+    let explicit_in = take(inout p, k_in());
+    if !forward_name(inout p, rank)
+        || !take(inout p, k_wrap_sub())
+        || !take_forward_literal(inout p, in src, 1)
+    {
+        return Option::None;
+    }
+    for index in 1..formals.len() {
+        if !take(inout p, k_comma()) {
+            return Option::None;
+        }
+        let explicit_in = take(inout p, k_in());
+        if !forward_name(inout p, formals.try_get(index)?) {
+            return Option::None;
+        }
+    }
+    let trailing = take(inout p, k_comma());
+    if !take(inout p, k_r_paren()) || !take(inout p, k_r_brace()) || kind(in p) != k_r_brace() {
+        return Option::None;
+    }
+    Option::Some(position)
 }
 
 fn forwarding_function(
     inout p: Parser,
     in src: Slice[u8],
+    inout rows: ChunkSeq[u32],
     inout edges: ChunkSeq[ForwardTarget]
 ) -> Option[ScalarForwarder] {
     let first = p.pos;
@@ -437,35 +577,60 @@ fn forwarding_function(
     }
     let function = token_sym(in p.tokens, p.pos);
     advance(inout p);
-    let payload = scalar_parameters(inout p, in src)?;
+    let mut formals = ChunkSeq::new[u32]();
+    let arity = scalar_parameters(inout p, in src, inout formals)?;
     if !take(inout p, k_arrow())
         || !take_word(inout p, in src, in SCALAR_TYPE)
         || !take_word(inout p, in src, in EFFECT_ROW)
         || !take(inout p, k_l_bracket())
-        || kind(in p) != k_upper()
     {
         return Option::None;
     }
-    let effect = token_sym(in p.tokens, p.pos);
-    advance(inout p);
+    let row_start = rows.len();
+    while kind(in p) != k_r_bracket() {
+        let effect = name(inout p, k_upper())?;
+        rows.push(effect.sym);
+        if kind(in p) != k_r_bracket() && !take(inout p, k_comma()) {
+            return Option::None;
+        }
+    }
+    if rows.len() == row_start {
+        return Option::None;
+    }
     if !take(inout p, k_r_bracket()) || !take(inout p, k_l_brace()) {
         return Option::None;
     }
+    let pos = p.pos;
+    let end = p.last_end;
+    let tail = recursive_tail(inout p, in src, function, in formals);
+    p.pos = pos;
+    p.last_end = end;
     let edge_start = edges.len();
-    if !forwarder_body(inout p, in src, effect, inout edges) || edges.len() == edge_start {
+    if !forwarder_body(inout p, in src, inout edges) || edges.len() == edge_start {
         edges.truncate(edge_start);
         return Option::None;
     }
     Option::Some(ScalarForwarder {
-        effect: effect,
         function: function,
+        row_start: row_start,
+        row_end: rows.len(),
         edge_start: edge_start,
         edge_end: edges.len(),
-        has_payload: payload != Option::None,
+        recursive_tail: tail,
+        arity: arity,
         first: first,
         after: p.pos,
         end: p.last_end
     })
+}
+
+fn row_has_effect(in rows: ChunkSeq[u32], forwarder: ScalarForwarder, effect: u32) -> bool {
+    for index in forwarder.row_start..forwarder.row_end {
+        if rows.try_get(index) == Option::Some(effect) {
+            return true;
+        }
+    }
+    false
 }
 
 fn resolve_forwarder(
@@ -474,6 +639,7 @@ fn resolve_forwarder(
     in operations: ChunkSeq[ScalarOperation],
     in functions: ChunkSeq[u64],
     in forwarders: ChunkSeq[ScalarForwarder],
+    in rows: ChunkSeq[u32],
     in edges: ChunkSeq[ForwardTarget],
     inout checks: ChunkSeq[ForwardCheck],
     inout path: ChunkSeq[ForwardVisit]
@@ -500,21 +666,34 @@ fn resolve_forwarder(
             return Option::None;
         }
         match edge {
-            ForwardTarget::ForwardedOperation(operation, payload) => {
-                let effect = effects.try_get(widen_u64(forwarder.effect))?;
-                if operation_arity(in operations, effect, operation) != Option::Some(payload) {
+            ForwardTarget::ForwardedOperation(symbol, operation, arity) => {
+                let effect = effects.try_get(widen_u64(symbol))?;
+                if !row_has_effect(in rows, forwarder, symbol) {
+                    return Option::None;
+                }
+                if operation_arity(in operations, effect, operation) != Option::Some(arity) {
                     return Option::None;
                 }
             },
-            ForwardTarget::ForwardedFunction(function, payload) => {
+            ForwardTarget::ForwardedFunction(function, arity, position) => {
                 let candidate = functions.try_get(widen_u64(function))?;
                 if candidate == 0 {
                     return Option::None;
                 }
                 let index = wrapping_sub(candidate, 1);
                 let callee = forwarders.try_get(index)?;
-                if callee.effect != forwarder.effect || callee.has_payload != payload {
+                if callee.arity != arity {
                     return Option::None;
+                }
+                if index == visit.function_index
+                    && forwarder.recursive_tail == Option::Some(position)
+                {
+                    continue;
+                }
+                for entry in callee.row_start..callee.row_end {
+                    if !row_has_effect(in rows, forwarder, rows.try_get(entry)?) {
+                        return Option::None;
+                    }
                 }
                 match checks.try_get(index)? {
                     ForwardCheck::ForwardAccepted => {},
@@ -543,13 +722,16 @@ fn discover(inout p: Parser, in src: Slice[u8]) -> Option[ScalarProjection] {
     let mut effects = ChunkSeq::new[ScalarEffect]();
     let mut operations = ChunkSeq::new[ScalarOperation]();
     let mut operation_owners = ChunkSeq::new[u64]();
+    let mut row_owners = ChunkSeq::new[u64]();
     let mut functions = ChunkSeq::new[u64]();
     let symbols = wrapping_add(p.tokens.sym_start.len(), 1);
     let missing = ScalarEffect { effect: 0, operation_start: 0, operation_end: 0 };
     effects.resize(symbols, missing);
     operation_owners.resize(symbols, 0);
+    row_owners.resize(symbols, 0);
     functions.resize(symbols, 0);
     let mut candidates = ChunkSeq::new[ScalarForwarder]();
+    let mut rows = ChunkSeq::new[u32]();
     let mut edges = ChunkSeq::new[ForwardTarget]();
     let mut boundary = true;
     let mut depth = 0u64;
@@ -590,16 +772,30 @@ fn discover(inout p: Parser, in src: Slice[u8]) -> Option[ScalarProjection] {
             operations.truncate(operation_start);
             p.pos = first;
             p.last_end = end;
-            if let Option::Some(candidate) = forwarding_function(inout p, in src, inout edges) {
+            let row_start = rows.len();
+            if let Option::Some(candidate) = forwarding_function(
+                inout p,
+                in src,
+                inout rows,
+                inout edges
+            ) {
                 let slot = widen_u64(candidate.function);
-                if functions.try_get(slot) != Option::Some(0)
-                    || !functions.try_set(slot, wrapping_add(candidates.len(), 1))
-                {
+                let owner = wrapping_add(candidates.len(), 1);
+                if functions.try_get(slot) != Option::Some(0) || !functions.try_set(slot, owner) {
                     return Option::None;
+                }
+                for entry in candidate.row_start..candidate.row_end {
+                    let effect = widen_u64(rows.try_get(entry)?);
+                    if row_owners.try_get(effect) == Option::Some(owner)
+                        || !row_owners.try_set(effect, owner)
+                    {
+                        return Option::None;
+                    }
                 }
                 candidates.push(candidate);
                 continue;
             }
+            rows.truncate(row_start);
             p.pos = first;
             p.last_end = end;
         }
@@ -618,7 +814,15 @@ fn discover(inout p: Parser, in src: Slice[u8]) -> Option[ScalarProjection] {
     let mut path = ChunkSeq::new[ForwardVisit]();
     for index in 0..candidates.len() {
         let declaration = candidates.try_get(index)?;
-        if effects.try_get(widen_u64(declaration.effect)).unwrap_or(missing).operation_end == 0 {
+        let mut known = true;
+        for entry in declaration.row_start..declaration.row_end {
+            let effect = widen_u64(rows.try_get(entry)?);
+            if effects.try_get(effect).unwrap_or(missing).operation_end == 0 {
+                known = false;
+                break;
+            }
+        }
+        if !known {
             continue;
         }
         if checks.try_get(index) == Option::Some(ForwardCheck::ForwardUnchecked) {
@@ -628,6 +832,7 @@ fn discover(inout p: Parser, in src: Slice[u8]) -> Option[ScalarProjection] {
                 in operations,
                 in functions,
                 in candidates,
+                in rows,
                 in edges,
                 inout checks,
                 inout path

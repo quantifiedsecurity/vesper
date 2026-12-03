@@ -38,7 +38,7 @@ use self::methods::{
 };
 use self::vectors::{vector_call};
 use self::intrinsics::{place_primitive, rotate_call, shift_amount, wrapping_call};
-use self::report::{bound_error, ctor_word, error, fail, literal_range, mismatch};
+use self::report::{bound_error, ctor_word, error, escape_error, fail, literal_range, mismatch};
 use self::handlers::{handle_expr, mark_unknown, rows_differ, write_rows};
 use self::unhandled::{
     callee_rows_unported, closure_observed, open_row, resolved, undeclared, unhandled
@@ -485,6 +485,7 @@ pub struct Ck {
     // Verification can inline scalar handlers and prove safety obligations
     // for their checked primitive operations.
     verification_scalar_handlers: bool,
+    verification_region_returns: bool,
     // Set while `apply` checks a call of a function value (`value_call`),
     // whose signature has no name.
     value_callee: bool,
@@ -646,6 +647,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         handlers: 0,
         no_return: 0,
         verification_scalar_handlers: false,
+        verification_region_returns: false,
         value_callee: false,
         view_rewrite: false,
         early_try: false,
@@ -4496,8 +4498,7 @@ fn len_of(in text: Str) -> u64 {
 fn return_expr(inout ck: Ck, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     if ck.no_return != 0 {
-        // A `return` out of a clause, a region block or a stateful handled
-        // body: not ported.
+        // Some handled bodies and clauses have no lowered return path.
         ck.skip = true;
         return hole;
     }
@@ -4510,6 +4511,18 @@ fn return_expr(inout ck: Ck, ex: Ex) -> u32 {
     };
     if ck.skip {
         return hole;
+    }
+    if ck.verification_region_returns {
+        for i in 0..ck.handler_caps.len() {
+            if let Option::Some(cap) = ck.handler_caps.try_get(i) {
+                if is_qualified(in ck, cap.name, REGION_EFFECT)
+                    && contains_capability(in ck, actual, cap.label)
+                {
+                    escape_error(inout ck, cap.label, actual, ex.start, ex.end);
+                    return hole;
+                }
+            }
+        }
     }
     if expected != hole {
         expect_type(inout ck, expected, actual, ex.start, ex.end);

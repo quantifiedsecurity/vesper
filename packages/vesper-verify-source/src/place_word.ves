@@ -13,7 +13,8 @@ use @vesper/sundance::word_proof::{
 use self::{PARAMETER_WORDS, PARAM_PASS_OFFSET, PARAM_PROJECTIONS_OFFSET, PARAM_TYPE_OFFSET};
 use self::word_region::{
     Action, Scope, Revoked, CheckpointState, BOX_BYTES, BOX_IDENTITY_WORDS, MARK_IDENTITY_WORDS,
-    NO_CHECKPOINT, REGION_WORD_WIDTH, LoopCharge, PrefixCharge, RateTerm, InnerWitness
+    NO_CHECKPOINT, REGION_WORD_WIDTH, LoopTrace, PrefixCharge, IterationCharge, NestedCharge,
+    RankBound
 };
 use self::word_effects::{Bound, Grade};
 use self::word_contract::{
@@ -51,6 +52,7 @@ const HIGH_WORD: u64 = 2;
 const MAX_BODY_INSTRUCTIONS: u64 = 256;
 const MAX_BLOCK_VISITS: u64 = 64;
 const MAX_NESTED_REGION_RANK: u64 = 64;
+const MAX_CHARGED_LOOP_DEPTH: u64 = 3;
 const EXIT_WORDS: u64 = 2;
 const HEADER_WORDS: u64 = 4;
 const INCOMING_WORDS: u64 = 2;
@@ -67,27 +69,12 @@ copy struct HandlerStateLink {
     root: u64,
     word: u64
 }
-copy struct NestedRegionCredit {
-    rate: u64,
-    debit: RegionDebit
-}
-
-copy enum RegionDebit {
-    Fixed(u64),
-    ExactFormal(u64),
-    BoundedByFormal(u64)
-}
-
-copy struct InnerDebit {
-    term: Option[RateTerm],
-    witness: Option[InnerWitness]
-}
-
 copy struct RegionIteration {
     charge: u64,
     starting_bytes: u64,
     starting_terms: u64,
-    nested: Option[NestedRegionCredit]
+    nested: Option[RankBound],
+    depth: u64
 }
 struct LoopFrame {
     parent: Option[u64],
@@ -101,6 +88,12 @@ struct LoopFrame {
     live_regions: ChunkSeq[Scope],
     region: Option[RegionIteration]
 }
+struct RegionGrowth {
+    entry_rank: ChunkSeq[u64],
+    prefix: u64,
+    backedge_bytes: Option[u64],
+    exact: bool
+}
 struct State {
     function: FnRow,
     regions: ChunkSeq[Scope],
@@ -108,8 +101,8 @@ struct State {
     checkpoints: ChunkSeq[CheckpointState],
     region_bytes: u64,
     region_loops: ChunkSeq[u64],
-    region_terms: ChunkSeq[InnerDebit],
-    region_charges: ChunkSeq[LoopCharge],
+    region_terms: ChunkSeq[NestedCharge],
+    region_charges: ChunkSeq[LoopTrace],
     region_prefixes: ChunkSeq[PrefixCharge],
     region_bound: Bound,
     inductive: bool,
@@ -124,6 +117,7 @@ struct State {
     loops: ChunkSeq[self::word_loop::Spec],
     reached_loops: ChunkSeq[bool],
     loop_frames: ChunkSeq[LoopFrame],
+    region_growth: ChunkSeq[RegionGrowth],
     loop_roots: ChunkSeq[u64],
     outcomes: ChunkSeq[ReturnPath],
     mutable_bindings: ChunkSeq[u64],
@@ -306,8 +300,8 @@ pub fn return_paths(
         checkpoints: ChunkSeq::new[CheckpointState](),
         region_bytes: 0,
         region_loops: ChunkSeq::new[u64](),
-        region_terms: ChunkSeq::new[InnerDebit](),
-        region_charges: ChunkSeq::new[LoopCharge](),
+        region_terms: ChunkSeq::new[NestedCharge](),
+        region_charges: ChunkSeq::new[LoopTrace](),
         region_prefixes: ChunkSeq::new[PrefixCharge](),
         region_bound: grade.bound,
         inductive: false,
@@ -326,6 +320,7 @@ pub fn return_paths(
         loops: loops,
         reached_loops: reached_loops,
         loop_frames: ChunkSeq::new[LoopFrame](),
+        region_growth: ChunkSeq::new[RegionGrowth](),
         loop_roots: ChunkSeq::new[u64](),
         outcomes: ChunkSeq::new[ReturnPath](),
         mutable_bindings: mutable_bindings,
@@ -596,6 +591,22 @@ fn constant_rank(in rank: ChunkSeq[u64], falsity: u64) -> Option[u64] {
     Option::Some(value)
 }
 
+fn natural_rank(
+    inout g: Builder,
+    sink rank: self::word_loop::Rank,
+    falsity: u64
+) -> Option[ChunkSeq[u64]] {
+    if rank.negative == falsity {
+        return Option::Some(rank.bits);
+    }
+    let nonnegative = opposite(rank.negative);
+    let mut result = ChunkSeq::new[u64]();
+    for bit in rank.bits {
+        result.push(conjunction(inout g, nonnegative, bit)?);
+    }
+    Option::Some(result)
+}
+
 fn unit_descent(
     inout g: Builder,
     in spec: self::word_loop::Spec,
@@ -617,112 +628,69 @@ fn unit_descent(
 fn finish_iteration(
     inout state: State,
     inout g: Builder,
-    inout safety: ChunkSeq[Goal],
     at: u64,
     enabled: u64,
     bytes: u64,
-    backedge: Option[bool]
+    backedge: Option[bool],
+    terminal_return: bool
 ) -> Option[Option[RegionIteration]] {
     let frame = state.loop_frames.try_get(at)?;
-    if !preserved_region_frame(
-        in state.regions,
-        in frame.live_regions,
-        at,
-        backedge != Option::None
-    ) {
+    if !terminal_return
+        && !preserved_region_frame(
+            in state.regions,
+            in frame.live_regions,
+            at,
+            backedge != Option::None
+        )
+    {
         return Option::None;
+    }
+    if let Option::Some(unit_step) = backedge {
+        if let Option::Some(scope) = state.regions.try_get(0) {
+            if scope.growth == Option::Some(at) {
+                match state.region_growth.try_get_mut(at) {
+                    Option::Some(growth) => {
+                        let added = checked_sub_u64(scope.used, growth.prefix)?;
+                        match growth.backedge_bytes {
+                            Option::Some(rate) => growth.exact = growth.exact && rate == added,
+                            Option::None => growth.backedge_bytes = Option::Some(added),
+                        }
+                        growth.exact = growth.exact && unit_step;
+                    },
+                    Option::None => return Option::None,
+                }
+            }
+        }
     }
     let region = match frame.region {
         Option::Some(v) => v,
         Option::None => return Option::Some(Option::None),
     };
     let used = checked_sub_u64(bytes, region.starting_bytes)?;
-    if let Option::Some(nested) = region.nested {
-        if used > nested.rate || region.starting_terms != state.region_terms.len() {
-            return Option::None;
-        }
-    }
-    let mut terms = ChunkSeq::new[RateTerm]();
-    let mut witnesses = ChunkSeq::new[InnerWitness]();
-    let mut exact_nested = true;
-    for i in region.starting_terms.. state.region_terms.len() {
-        let debit = state.region_terms.try_get(i)?;
-        if let Option::Some(term) = debit.term {
-            if self::word_region::update_rate(inout terms, term, false) != Option::Some(true) {
-                return Option::None;
-            }
-        }
-        match debit.witness {
-            Option::Some(witness) => witnesses.push(witness),
-            Option::None => exact_nested = false,
-        }
-    }
-    // A paid iteration consumes one unit of positive rank. All backedges
-    // strictly descend, and a final guard or early exit also needs credit
-    // if it charged anything. This bounds the number of paid iterations by
-    // the pre-havoc entry rank.
-    if used != 0 || terms.len() != 0 {
-        let spec = state.loops.try_get(frame.spec)?;
-        let has_credit = rank_positive(
-            inout g,
-            in frame.initial_rank,
-            frame.rank_negative,
-            state.falsity
-        )?;
-        let credit_needed = if used != 0 {
-            opposite(state.falsity)
-        } else {
-            let mut all_zero = opposite(state.falsity);
-            for term in terms {
-                let positive = self::word_region::positive_parameter(
-                    inout g,
-                    term.parameter,
-                    state.width,
-                    state.falsity
-                )?;
-                all_zero = conjunction(inout g, all_zero, opposite(positive))?;
-            }
-            opposite(all_zero)
-        };
-        let charged = conjunction(inout g, enabled, credit_needed)?;
-        if !obligation(
-            inout g,
-            inout safety,
-            charged,
-            has_credit,
-            spec.rank_start,
-            spec.rank_end,
-            UNKNOWN
-        ) {
-            return Option::None;
-        }
-    }
+    let mut children = ChunkSeq::new[NestedCharge]();
+    let pending = state.region_terms.as_slice();
+    children.extend(in pending[region.starting_terms..pending.len()]);
+    let spec = state.loops.try_get(frame.spec)?;
+    let positive = rank_positive(
+        inout g,
+        in frame.initial_rank,
+        frame.rank_negative,
+        state.falsity
+    )?;
     match state.region_charges.try_get_mut(region.charge) {
         Option::Some(charge) => {
-            if used > charge.rate {
-                charge.rate = used;
+            if let Option::Some(unit_step) = backedge {
+                charge.exact = charge.exact && unit_step;
             }
-            match backedge {
-                Option::Some(exact_step) => {
-                    match charge.backedge_rate {
-                        Option::Some(rate) =>
-                            charge.exact = charge.exact
-                                && rate == used
-                                && self::word_region::same_rates(in charge.symbolic, in terms),
-                        Option::None => charge.backedge_rate = Option::Some(used),
-                    }
-                    charge.exact = charge.exact && exact_step && exact_nested;
-                    charge.children.extend(in witnesses.as_slice());
-                },
-                Option::None => charge.exact = charge.exact && used == 0 && terms.len() == 0,
-            }
-            for term in terms {
-                if self::word_region::update_rate(inout charge.symbolic, term, true)
-                    != Option::Some(true)
-                {
-                    return Option::None;
-                }
-            }
+            charge.iterations.push(IterationCharge {
+                bytes: used,
+                children: children,
+                backedge: backedge != Option::None,
+                activation: enabled,
+                positive_rank: positive,
+                start: spec.rank_start,
+                end: spec.rank_end
+            });
         },
         Option::None => return Option::None,
     }
@@ -747,6 +715,7 @@ fn preserved_region_frame(
                     || old.growth != now.growth
                     || (backedge
                         && (old.checkpoint != now.checkpoint
+                            || old.post_growth_bytes != now.post_growth_bytes
                             || (old.growth != Option::Some(frame) && old.used != now.used)))
             {
                 return false;
@@ -761,35 +730,16 @@ fn preserved_region_frame(
 
 fn carry_region_estimate(
     inout loops: ChunkSeq[u64],
-    inout terms: ChunkSeq[InnerDebit],
+    inout terms: ChunkSeq[NestedCharge],
     region: RegionIteration
 ) -> Option[u64] {
     terms.truncate(region.starting_terms);
-    if let Option::Some(nested) = region.nested {
-        match nested.debit {
-            RegionDebit::Fixed(total) => {
-                terms.push(InnerDebit { term: Option::None, witness: Option::None });
-                checked_add_u64(region.starting_bytes, total)
-            },
-            RegionDebit::ExactFormal(index) => {
-                terms.push(InnerDebit {
-                    term: Option::Some(RateTerm { parameter: index, bytes: nested.rate }),
-                    witness: Option::Some(InnerWitness { charge: region.charge, rate: nested.rate })
-                });
-                Option::Some(region.starting_bytes)
-            },
-            RegionDebit::BoundedByFormal(index) => {
-                terms.push(InnerDebit {
-                    term: Option::Some(RateTerm { parameter: index, bytes: nested.rate }),
-                    witness: Option::None
-                });
-                Option::Some(region.starting_bytes)
-            },
-        }
+    if let Option::Some(rank) = region.nested {
+        terms.push(NestedCharge { charge: region.charge, rank: rank });
     } else {
         loops.push(region.charge);
-        Option::Some(region.starting_bytes)
     }
+    Option::Some(region.starting_bytes)
 }
 
 fn inner_region_debit(
@@ -798,35 +748,71 @@ fn inner_region_debit(
     inout safety: ChunkSeq[Goal],
     in spec: self::word_loop::Spec,
     in rank: ChunkSeq[u64],
-    parent: RegionIteration,
-    entry: u64,
-    rate: u64
-) -> Option[RegionDebit] {
+    parent: u64,
+    entry: u64
+) -> Option[RankBound] {
     if let Option::Some(count) = constant_rank(in rank, state.falsity) {
         if count > MAX_NESTED_REGION_RANK {
             return Option::None;
         }
-        return Option::Some(RegionDebit::Fixed(checked_mul_u64(rate, count)?));
+        return Option::Some(RankBound::FixedRank(count));
     }
     for i in 0.. state.first_head / state.width {
         if self::word_region::parameter_rank(in rank, i, state.width) {
-            return Option::Some(RegionDebit::ExactFormal(i));
+            return Option::Some(RankBound::ExactFormalRank(i));
         }
     }
     // A varying inner rank can use a formal bound if the enclosing
     // invariant proves that bound at every abstract outer iteration.
-    let (left, right) = match state.region_bound {
-        Bound::ProductRegionBound(a, b, _) => (a, b),
+    let mut factors = ChunkSeq::new[u64]();
+    match state.region_bound {
+        Bound::ProductRegionBound(a, b, _) => {
+            factors.push(a);
+            factors.push(b);
+        },
+        Bound::TripleRegionBound(a, b, c, _) => {
+            factors.push(a);
+            factors.push(b);
+            factors.push(c);
+        },
         _ => return Option::None,
-    };
-    let outer = state.region_charges.try_get(parent.charge)?;
-    let index = if self::word_region::parameter_rank(in outer.rank, left, state.width) {
-        right
-    } else if self::word_region::parameter_rank(in outer.rank, right, state.width) {
-        left
-    } else {
-        return Option::None;
-    };
+    }
+    let mut used = ChunkSeq::new[bool]();
+    used.resize(factors.len(), false);
+    let mut active = Option::Some(parent);
+    while let Option::Some(at) = active {
+        let frame = state.loop_frames.try_get(at)?;
+        let region = frame.region?;
+        let charge = state.region_charges.try_get(region.charge)?;
+        for i in 0..factors.len() {
+            if used.try_get(i)? {
+                continue;
+            }
+            let factor = factors.try_get(i)?;
+            let matches = match region.nested {
+                Option::Some(RankBound::FixedRank(_)) => false,
+                Option::Some(RankBound::ExactFormalRank(index)) => index == factor,
+                Option::Some(RankBound::BoundedFormalRank(index)) => index == factor,
+                Option::None =>
+                    self::word_region::parameter_rank(in charge.rank, factor, state.width),
+            };
+            if matches {
+                if !used.try_set(i, true) {
+                    return Option::None;
+                }
+                break;
+            }
+        }
+        active = frame.parent;
+    }
+    let mut index: Option[u64] = Option::None;
+    for i in 0..factors.len() {
+        if !used.try_get(i)? {
+            index = factors.try_get(i);
+            break;
+        }
+    }
+    let index = index?;
     let limit = self::word_region::parameter_word(index, state.width);
     let too_large = predicate(inout g, in limit, in rank, true)?;
     if !obligation(
@@ -840,7 +826,7 @@ fn inner_region_debit(
     ) {
         return Option::None;
     }
-    Option::Some(RegionDebit::BoundedByFormal(index))
+    Option::Some(RankBound::BoundedFormalRank(index))
 }
 
 fn loop_step(
@@ -972,28 +958,30 @@ fn loop_step(
                         ) {
                             return Option::None;
                         }
-                        let exact = match frame.region {
+                        let charge_exact = match frame.region {
                             Option::Some(region) =>
-                                state.region_charges.try_get(region.charge)?.exact
-                                    && unit_descent(
-                                        inout g,
-                                        in spec,
-                                        in frame,
-                                        in current,
-                                        state.width,
-                                        state.falsity
-                                    )?,
+                                state.region_charges.try_get(region.charge)?.exact,
                             Option::None => false,
                         };
+                        let exact = (charge_exact
+                            || state.region_growth.try_get(active_frame)?.exact)
+                            && unit_descent(
+                                inout g,
+                                in spec,
+                                in frame,
+                                in current,
+                                state.width,
+                                state.falsity
+                            )?;
                         let bytes = state.region_bytes;
                         let _paid = finish_iteration(
                             inout state,
                             inout g,
-                            inout safety,
                             active_frame,
                             enabled,
                             bytes,
-                            Option::Some(exact)
+                            Option::Some(exact),
+                            false
                         )?;
                         // Backedges have no normal return.
                         return Option::Some(LoopStep::Backedge);
@@ -1028,36 +1016,29 @@ fn loop_step(
                     state.width,
                     state.falsity
                 )?;
-                if rank.negative != state.falsity {
-                    return Option::None;
-                }
-                let nested = if let Option::Some(parent) = active {
+                let rank = natural_rank(inout g, sink rank, state.falsity)?;
+                let (nested, depth) = if let Option::Some(parent) = active {
                     let parent_region = state.loop_frames.try_get(parent)?.region?;
-                    if parent_region.nested != Option::None || body.nested_loop {
+                    if parent_region.depth >= MAX_CHARGED_LOOP_DEPTH {
                         return Option::None;
                     }
-                    let rate = checked_mul_u64(body.charge_sites, BOX_BYTES)?;
                     let debit = inner_region_debit(
                         in state,
                         inout g,
                         inout safety,
                         in spec,
-                        in rank.bits,
-                        parent_region,
-                        entry,
-                        rate
+                        in rank,
+                        parent,
+                        entry
                     )?;
-                    Option::Some(NestedRegionCredit { rate: rate, debit: debit })
+                    (Option::Some(debit), wrapping_add(parent_region.depth, 1))
                 } else {
-                    Option::None
+                    (Option::None, 1)
                 };
                 let charge = state.region_charges.len();
-                state.region_charges.push(LoopCharge {
-                    rank: rank.bits,
-                    rate: 0,
-                    symbolic: ChunkSeq::new[RateTerm](),
-                    backedge_rate: Option::None,
-                    children: ChunkSeq::new[InnerWitness](),
+                state.region_charges.push(LoopTrace {
+                    rank: rank,
+                    iterations: ChunkSeq::new[IterationCharge](),
                     exact: !body.early_exit,
                     concrete_entry: !state.inductive,
                     entry: entry,
@@ -1067,7 +1048,8 @@ fn loop_step(
                     charge: charge,
                     starting_bytes: state.region_bytes,
                     starting_terms: state.region_terms.len(),
-                    nested: nested
+                    nested: nested,
+                    depth: depth
                 })
             } else {
                 Option::None
@@ -1155,6 +1137,12 @@ fn loop_step(
                 }
             }
             let next = state.loop_frames.len();
+            let mut growth = RegionGrowth {
+                entry_rank: ChunkSeq::new[u64](),
+                prefix: 0,
+                backedge_bytes: Option::None,
+                exact: false
+            };
             if let Option::Some(scope) = live {
                 if active == Option::None
                     && body.live_charge_sites != 0
@@ -1209,10 +1197,17 @@ fn loop_step(
                     if !state.regions.try_set(0, growing) {
                         return Option::None;
                     }
+                    growth = RegionGrowth {
+                        entry_rank: entry_rank.bits,
+                        prefix: scope.used,
+                        backedge_bytes: Option::None,
+                        exact: true
+                    };
                 }
             }
             let mut live_regions = ChunkSeq::new[Scope]();
             live_regions.extend(in state.regions.as_slice());
+            state.region_growth.push(sink growth);
             state.loop_frames.push(LoopFrame {
                 parent: active,
                 spec: spec_index,
@@ -1234,7 +1229,6 @@ fn loop_step(
 fn return_value(
     inout state: State,
     inout g: Builder,
-    inout safety: ChunkSeq[Goal],
     enabled: u64,
     key: u64,
     loop_scope: Option[u64]
@@ -1243,13 +1237,12 @@ fn return_value(
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
-    record_return(inout state, inout g, inout safety, enabled, sink value, loop_scope)
+    record_return(inout state, inout g, enabled, sink value, loop_scope)
 }
 
 fn record_return(
     inout state: State,
     inout g: Builder,
-    inout safety: ChunkSeq[Goal],
     enabled: u64,
     sink value: ChunkSeq[u64],
     loop_scope: Option[u64]
@@ -1259,7 +1252,7 @@ fn record_return(
     }
     let mut loops = ChunkSeq::new[u64]();
     loops.extend(in state.region_loops.as_slice());
-    let mut prior_terms = ChunkSeq::new[InnerDebit]();
+    let mut prior_terms = ChunkSeq::new[NestedCharge]();
     prior_terms.extend(in state.region_terms.as_slice());
     let mut bytes = state.region_bytes;
     let mut active = loop_scope;
@@ -1268,11 +1261,11 @@ fn record_return(
         if let Option::Some(region) = finish_iteration(
             inout state,
             inout g,
-            inout safety,
             at,
             enabled,
             bytes,
-            Option::None
+            Option::None,
+            true
         )? {
             bytes = carry_region_estimate(inout loops, inout state.region_terms, region)?;
         }
@@ -1286,6 +1279,66 @@ fn record_return(
         inductive: state.inductive
     });
     Option::Some(true)
+}
+
+fn completed_growth(in state: State, at: u64, active_loop: Option[u64]) -> bool {
+    if active_loop == Option::Some(at) {
+        return false;
+    }
+    match state.region_growth.try_get(at) {
+        Option::Some(growth) => growth.exact && growth.backedge_bytes != Option::None,
+        Option::None => false,
+    }
+}
+
+fn region_usage(
+    in state: State,
+    inout g: Builder,
+    scope: Scope,
+    active_loop: Option[u64]
+) -> Option[ChunkSeq[u64]] {
+    let at = match scope.growth {
+        Option::Some(v) => v,
+        Option::None =>
+            return Option::Some(self::word_region::constant_word(scope.used, state.falsity)),
+    };
+    if !completed_growth(in state, at, active_loop) {
+        return Option::None;
+    }
+    let growth = state.region_growth.try_get(at)?;
+    // A positive guard runs a unit countdown to zero. Equal growth on each
+    // backedge gives the loop total. Capacity goals bound it and later debits.
+    let rate = self::word_region::constant_word(growth.backedge_bytes?, state.falsity);
+    let fixed = checked_add_u64(growth.prefix, scope.post_growth_bytes)?;
+    let prefix = self::word_region::constant_word(fixed, state.falsity);
+    let added = combine(inout g, in growth.entry_rank, in rate, Operator::WordMultiply)?;
+    combine(inout g, in prefix, in added, Operator::WordAdd)
+}
+
+fn room_after_growth(
+    in state: State,
+    inout g: Builder,
+    scope: Scope,
+    active_loop: Option[u64]
+) -> Option[u64] {
+    let at = scope.growth?;
+    if !completed_growth(in state, at, active_loop) {
+        return Option::None;
+    }
+    let growth = state.region_growth.try_get(at)?;
+    let rate = growth.backedge_bytes?;
+    let fixed = checked_add_u64(growth.prefix, scope.post_growth_bytes)?;
+    let with_box = checked_add_u64(fixed, BOX_BYTES)?;
+    let remaining = match checked_sub_u64(scope.capacity, with_box) {
+        Option::Some(v) => v,
+        Option::None => return Option::Some(state.falsity),
+    };
+    if rate == 0 {
+        return Option::Some(opposite(state.falsity));
+    }
+    // Compare the rank directly without building a word product for a bound.
+    let limit = self::word_region::constant_word(remaining / rate, state.falsity);
+    Option::Some(opposite(predicate(inout g, in limit, in growth.entry_rank, true)?))
 }
 
 fn region_call(
@@ -1328,9 +1381,6 @@ fn region_call(
                 Option::None => return Option::None,
             };
             let mut scope = previous;
-            if scope.growth != Option::None && scope.growth != loop_scope {
-                return Option::None;
-            }
             bits = match ssa(in state.keys, in state.words, key) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
@@ -1338,15 +1388,26 @@ fn region_call(
             if bits.len() != state.width {
                 return Option::None;
             }
-            // The instruction and visit limits bound the sum for the whole path.
-            scope.used = wrapping_add(scope.used, BOX_BYTES);
+            let fits = if scope.growth != Option::None && scope.growth != loop_scope {
+                let fits = room_after_growth(in state, inout g, scope, loop_scope)?;
+                scope.post_growth_bytes = checked_add_u64(scope.post_growth_bytes, BOX_BYTES)?;
+                fits
+            } else {
+                // Instruction and visit limits bound directly modeled charges.
+                scope.used = wrapping_add(scope.used, BOX_BYTES);
+                if scope.used <= scope.capacity {
+                    opposite(state.falsity)
+                } else {
+                    state.falsity
+                }
+            };
             state.region_bytes = wrapping_add(state.region_bytes, BOX_BYTES);
-            if scope.used > scope.capacity
+            if fits != opposite(state.falsity)
                 && !obligation(
                     inout g,
                     inout safety,
                     enabled,
-                    state.falsity,
+                    fits,
                     source_position(in state, widen_u64(inst.s0)),
                     source_position(in state, widen_u64(inst.s1)),
                     if state.inductive { UNKNOWN } else { REFUTED }
@@ -1388,30 +1449,21 @@ fn region_call(
             bits.truncate(state.width);
         },
         Action::RegionUsedBytes(cap) => {
-            let mut used = match region_scope(in state, cap) {
-                Option::Some((_, scope)) if scope.growth == Option::None => scope.used,
-                _ => return Option::None,
-            };
-            for _ in 0.. state.width {
-                bits.push(
-                    if (used & 1) == 0 {
-                        state.falsity
-                    } else {
-                        opposite(state.falsity)
-                    }
-                );
-                used = wrapping_shr_u64(used, 1);
-            }
+            let (_, scope) = region_scope(in state, cap)?;
+            bits = region_usage(in state, inout g, scope, loop_scope)?;
         },
         Action::RegionCheckpoint(cap) => {
             let (index, previous) = region_scope(in state, cap)?;
             let mut scope = previous;
-            if scope.growth != Option::None {
-                return Option::None;
+            if let Option::Some(at) = scope.growth {
+                if !completed_growth(in state, at, loop_scope) {
+                    return Option::None;
+                }
             }
             state.checkpoints.push(CheckpointState {
                 previous: scope.checkpoint,
                 saved_bytes: scope.used,
+                saved_post_growth_bytes: scope.post_growth_bytes,
                 first_after_checkpoint: scope.next_box
             });
             scope.checkpoint = state.checkpoints.len();
@@ -1435,6 +1487,7 @@ fn region_call(
             let saved = state.checkpoints.try_get(wrapping_sub(scope.checkpoint, 1))?;
             if rewind {
                 scope.used = saved.saved_bytes;
+                scope.post_growth_bytes = saved.saved_post_growth_bytes;
                 if saved.first_after_checkpoint != scope.next_box {
                     state.revoked.push(Revoked {
                         identity: scope.identity,
@@ -1756,11 +1809,11 @@ fn path(
             if let Option::Some(region) = finish_iteration(
                 inout state,
                 inout g,
-                inout safety,
                 at,
                 enabled,
                 bytes,
-                Option::None
+                Option::None,
+                false
             )? {
                 state
                     .region_bytes = carry_region_estimate(
@@ -1807,14 +1860,7 @@ fn path(
             {
                 return Option::None;
             }
-            return return_value(
-                inout state,
-                inout g,
-                inout safety,
-                enabled,
-                l.program.op(inst.a),
-                loop_scope
-            );
+            return return_value(inout state, inout g, enabled, l.program.op(inst.a), loop_scope);
         }
         if inst.op == Op::Loop {
             at_header = true;
@@ -1895,20 +1941,13 @@ fn path(
             }
             let tag = option.try_get(state.width)?;
             if tag == state.falsity {
-                return record_return(
-                    inout state,
-                    inout g,
-                    inout safety,
-                    enabled,
-                    sink option,
-                    loop_scope
-                );
+                return record_return(inout state, inout g, enabled, sink option, loop_scope);
             }
             if tag != opposite(state.falsity) {
                 let absent = conjunction(inout g, enabled, opposite(tag))?;
                 let mut none = ChunkSeq::new[u64]();
                 none.resize(state.result_width, state.falsity);
-                if record_return(inout state, inout g, inout safety, absent, sink none, loop_scope)
+                if record_return(inout state, inout g, absent, sink none, loop_scope)
                     != Option::Some(true)
                 {
                     return Option::None;
@@ -2353,14 +2392,7 @@ fn path(
         state.words.push(sink bits);
     }
     if block.term == Term::Return && block.tn == 1 && l.program.tag(block.ta) == Tag::Value {
-        return return_value(
-            inout state,
-            inout g,
-            inout safety,
-            enabled,
-            l.program.op(block.ta),
-            loop_scope
-        );
+        return return_value(inout state, inout g, enabled, l.program.op(block.ta), loop_scope);
     }
     if block.term == Term::Jump
         && block.tn >= JUMP_PREFIX
@@ -2435,6 +2467,18 @@ fn path(
     if at_header {
         if let Option::Some(scope_at) = loop_scope {
             if let Option::Some(frame) = state.loop_frames.try_get(scope_at) {
+                match state.region_growth.try_get_mut(scope_at) {
+                    Option::Some(growth) => if growth.exact {
+                        let positive = rank_positive(
+                            inout g,
+                            in frame.initial_rank,
+                            frame.rank_negative,
+                            state.falsity
+                        )?;
+                        growth.exact = condition == positive;
+                    },
+                    Option::None => return Option::None,
+                }
                 if let Option::Some(region) = frame.region {
                     match state.region_charges.try_get_mut(region.charge) {
                         Option::Some(charge) => if charge.exact {
@@ -2541,7 +2585,7 @@ fn path(
     regions.extend(in state.regions.as_slice());
     let region_bytes = state.region_bytes;
     let region_loops = state.region_loops.len();
-    let mut region_terms = ChunkSeq::new[InnerDebit]();
+    let mut region_terms = ChunkSeq::new[NestedCharge]();
     region_terms.extend(in state.region_terms.as_slice());
     let inductive = state.inductive;
     let revoked = state.revoked.len();

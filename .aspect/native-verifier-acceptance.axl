@@ -258,6 +258,28 @@ _SYMBOLIC_REGION_ITERATIONS = """fn count(n:u64,m:u64)->u64 eff [%s] ensures res
 }
 """ % _NESTED_REGION_BUDGET
 
+_TRIPLE_REGION_BUDGET = "Region @ <= 8*n*m*k"
+_SHORT_TRIPLE_REGION_BUDGET = "Region @ <= 7*n*m*k"
+_TRIPLE_REGION_ITERATIONS = """fn count(n:u64,m:u64,k:u64)->u64 eff [%s] ensures result==0 {
+    let mut outer=n;
+    let mut middle=m;
+    let mut inner=k;
+    while outer>0 invariant outer==outer decreases outer {
+        middle=m;
+        while middle>0 invariant middle==middle decreases middle {
+            inner=k;
+            while inner>0 invariant inner==inner decreases inner {
+                let value=region local(8) {let item=local.box(inner);local.get(in item)};
+                inner=wrapping_sub(value,1);
+            };
+            middle=wrapping_sub(middle,1);
+        };
+        outer=wrapping_sub(outer,1);
+    };
+    outer
+}
+""" % _TRIPLE_REGION_BUDGET
+
 _LOOP_ARENA_CAPACITY = "region arena(16)"
 _SHORT_LOOP_ARENA_CAPACITY = "region arena(8)"
 _LOOP_ARENA_ALLOCATION = "arena.box(remaining)"
@@ -292,8 +314,48 @@ _GROWING_LOOP_ARENA = """fn retain(n:u64)->u64 requires n<=2 ensures result==n {
 }
 """ % _GROWING_ARENA_CAPACITY
 
+_ARENA_RETURN_VALUE = "return inner.get(in temporary)"
+_EARLY_ARENA_RETURN = """fn keep(n:u64)->u64 ensures result==n {
+    let mut remaining=n;
+    region outer(8) {
+        let kept=outer.box(n);
+        while remaining>0 invariant remaining<=n decreases remaining {
+            region inner(8) {
+                let temporary=inner.box(outer.get(in kept));
+                if remaining==1 {%s;};
+                remaining=wrapping_sub(remaining,1);
+            };
+        };
+        outer.get(in kept)
+    }
+}
+""" % _ARENA_RETURN_VALUE
+
+_OCCUPANCY_CONTRACT = "ensures result==8+%(n*%8)"
+_EXACT_ARENA_OCCUPANCY = """fn count(n:u64)->u64 requires n<=2 %s {
+    let mut remaining=n;
+    region arena(24) {
+        let retained=arena.box(n);
+        while remaining>0 invariant remaining==remaining decreases remaining {
+            let temporary=arena.box(remaining);
+            remaining=wrapping_sub(remaining,1);
+        };
+        arena.used()
+    }
+}
+""" % _OCCUPANCY_CONTRACT
+
+_POST_GROWTH_ARENA = _EXACT_ARENA_OCCUPANCY.replace(
+    _OCCUPANCY_CONTRACT,
+    "ensures result==16+%(n*%8)",
+).replace("region arena(24)", "region arena(32)").replace("        arena.used()", """        let mark=arena.checkpoint();
+        let scratch=arena.box(0u64);
+        arena.rewind(sink mark);
+        let extra=arena.box(0u64);
+        arena.used()""")
+
 _SECOND_HELPER_OPERATION = "Feed::read(first)"
-_TWO_OPERATION_CONTRACT = "requires n==3 ensures result==2"
+_TWO_OPERATION_CONTRACT = "requires n>0 ensures result==2"
 _BRANCHING_HANDLER_HELPER = """linear effect Feed {fn read(value:u64)->u64;}
 fn send(value:u64)->u64 eff [Feed] {
     if value==0 {Feed::read(value)} else {
@@ -328,6 +390,54 @@ fn count(n:u64)->u64 requires n==3 ensures result==3 {
     }
 }
 """ % _FLUSH_STATE_UPDATE
+
+_SECOND_ACTIVE_EFFECT = "resume(2u64,previous+%8)"
+_MULTIROW_HANDLER_HELPER = """linear effect Feed {fn read(left:u64,right:u64)->u64;}
+linear effect Clock {fn tick()->u64;}
+fn send(left:u64,right:u64)->u64 eff [Feed,Clock] {
+    let first=Feed::read(left,right);
+    first+%%Clock::tick()
+}
+fn count()->u64 ensures result==27 {
+    handle Feed state feed=0u64 in {
+        handle Clock state clock=0u64 in {send(3,4)} with {
+            return (value,total)=>value+%%total,
+            tick(previous,resume)=>%s,
+        }
+    } with {
+        return (value,total)=>value+%%total,
+        read(left,right,previous,resume)=>resume(right-%%left,previous+%%16),
+    }
+}
+""" % _SECOND_ACTIVE_EFFECT
+
+_ORDERED_HELPER_RESULT = "(right-%left)+%previous"
+_ORDERED_HELPER_ARGUMENTS = """linear effect Feed {
+    fn tick()->u64;
+    fn read(a:u64,b:u64)->u64;
+}
+fn combine(a:u64,b:u64)->u64 eff [Feed] {Feed::read(a,b)}
+fn count()->u64 ensures result==4 {
+    handle Feed state count=1u64 in {combine(Feed::tick(),Feed::tick())} with {
+        return (value,total)=>value,
+        tick(previous,resume)=>resume(previous,previous+%%1),
+        read(left,right,previous,resume)=>resume(%s,previous),
+    }
+}
+""" % _ORDERED_HELPER_RESULT
+
+_TAIL_HELPER_STEP = "descend(rank-%1,value)"
+_RECURSIVE_HELPER = """linear effect Feed {fn read(value:u64)->u64;}
+fn descend(rank:u64,value:u64)->u64 eff [Feed] {
+    if rank==0 {Feed::read(value+%%rank)} else {%s}
+}
+fn count(n:u64)->u64 ensures result==7 {
+    handle Feed in {descend(n,7)} with {
+        return value=>value,
+        read(value,resume)=>resume(value),
+    }
+}
+""" % _TAIL_HELPER_STEP
 
 _WORD_STABILITY = """fn masked(x:u8)->u8
     ensures result==(x & 15)
@@ -549,9 +659,16 @@ def _corpus_outcomes(ctx, root, binary, artifact, directory):
     early_return_over_budget = _GRADED_HANDLER_RETURN.replace(_REGION_GRADE, _EXCEEDED_REGION_GRADE)
     iterations_over_budget = _GRADED_HANDLER_ITERATIONS.replace(_ITERATION_REGION_GRADE, _SHORT_ITERATION_REGION_GRADE)
     nested_iterations_over_budget = _SYMBOLIC_REGION_ITERATIONS.replace(_NESTED_REGION_BUDGET, _SHORT_NESTED_REGION_BUDGET)
+    triple_iterations_over_budget = _TRIPLE_REGION_ITERATIONS.replace(_TRIPLE_REGION_BUDGET, _SHORT_TRIPLE_REGION_BUDGET)
     overflowing_loop_arena = _LIVE_LOOP_ARENA.replace(_LOOP_ARENA_CAPACITY, _SHORT_LOOP_ARENA_CAPACITY)
     zero_trip_loop_arena = overflowing_loop_arena.replace("requires n>0", "requires n==0")
     undersized_growing_arena = _GROWING_LOOP_ARENA.replace(_GROWING_ARENA_CAPACITY, _SHORT_GROWING_ARENA_CAPACITY)
+    wrong_arena_return = _EARLY_ARENA_RETURN.replace(_ARENA_RETURN_VALUE, "return 0u64")
+    wrong_arena_occupancy = _EXACT_ARENA_OCCUPANCY.replace(
+        "fn count(n:u64)->u64 requires n<=2 " + _OCCUPANCY_CONTRACT,
+        "fn count()->u64 ensures result==8",
+    ).replace("let mut remaining=n", "let mut remaining=2u64").replace("arena.box(n)", "arena.box(0u64)")
+    stale_post_growth_box = _POST_GROWTH_ARENA.replace("arena.used()", "arena.get(in scratch)")
     missing_helper_operation = _BRANCHING_HANDLER_HELPER.replace(_SECOND_HELPER_OPERATION, "first")
     single_helper_operation = _BRANCHING_HANDLER_HELPER.replace(_TWO_OPERATION_CONTRACT, "requires n==0 ensures result==1")
     helper_payload_chain = _BRANCHING_HANDLER_HELPER.replace(
@@ -561,6 +678,9 @@ def _corpus_outcomes(ctx, root, binary, artifact, directory):
     ignored_helper_result = helper_payload_chain.replace(_SECOND_HELPER_OPERATION, "Feed::read(value)")
     lost_flush_update = _DISTINCT_HANDLER_OPERATIONS.replace(_FLUSH_STATE_UPDATE, "resume(0u64,previous)")
     repeated_flush_resume = _DISTINCT_HANDLER_OPERATIONS.replace(_FLUSH_STATE_UPDATE, _FLUSH_STATE_UPDATE + "+%resume(0u64,previous)")
+    lost_second_effect_update = _MULTIROW_HANDLER_HELPER.replace(_SECOND_ACTIVE_EFFECT, "resume(2u64,previous)")
+    reversed_helper_arguments = _ORDERED_HELPER_ARGUMENTS.replace(_ORDERED_HELPER_RESULT, "(left-%right)+%previous")
+    nondecreasing_helper = _RECURSIVE_HELPER.replace(_TAIL_HELPER_STEP, "descend(rank,value)")
     fixtures = [
         ("nested_result.ves", _NESTED_RESULT, [_VERIFIED], "", "", False),
         ("nested_result_mutant.ves", _NESTED_RESULT.replace("Flag::On => true", "Flag::On => false"), [_REFUTED], _POSTCONDITION, "ensures result", False),
@@ -591,11 +711,19 @@ def _corpus_outcomes(ctx, root, binary, artifact, directory):
         ("stateful_handler_graded_iterations_over_budget.ves", iterations_over_budget, [_REFUTED], _POSTCONDITION, _SHORT_ITERATION_REGION_GRADE, False),
         ("symbolic_region_iterations.ves", _SYMBOLIC_REGION_ITERATIONS, [_VERIFIED], "", "", False),
         ("symbolic_region_iterations_over_budget.ves", nested_iterations_over_budget, [_REFUTED], _POSTCONDITION, "eff [" + _SHORT_NESTED_REGION_BUDGET + "]", False),
+        ("triple_region_iterations.ves", _TRIPLE_REGION_ITERATIONS, [_VERIFIED], "", "", False),
+        ("triple_region_iterations_over_budget.ves", triple_iterations_over_budget, [_REFUTED], _POSTCONDITION, "eff [" + _SHORT_TRIPLE_REGION_BUDGET + "]", False),
         ("live_loop_arena.ves", _LIVE_LOOP_ARENA, [_VERIFIED], "", "", False),
         ("live_loop_arena_overflow.ves", overflowing_loop_arena, [_UNKNOWN], "", "", False),
         ("live_loop_arena_zero_trip.ves", zero_trip_loop_arena, [_VERIFIED], "", "", False),
         ("growing_loop_arena.ves", _GROWING_LOOP_ARENA, [_VERIFIED], "", "", False),
         ("growing_loop_arena_overflow.ves", undersized_growing_arena, [_UNKNOWN], "", "", False),
+        ("early_arena_return.ves", _EARLY_ARENA_RETURN, [_VERIFIED], "", "", False),
+        ("early_arena_return_bad_value.ves", wrong_arena_return, [_REFUTED], _POSTCONDITION, "ensures result==n", False),
+        ("exact_arena_occupancy.ves", _EXACT_ARENA_OCCUPANCY, [_VERIFIED], "", "", False),
+        ("exact_arena_occupancy_wrong.ves", wrong_arena_occupancy, [_REFUTED], _POSTCONDITION, "ensures result==8", False),
+        ("post_growth_arena_rewind.ves", _POST_GROWTH_ARENA, [_VERIFIED], "", "", False),
+        ("post_growth_arena_revoked_box.ves", stale_post_growth_box, [_INVALID], "", "", False),
         ("branching_handler_helper.ves", _BRANCHING_HANDLER_HELPER, [_VERIFIED], "", "", False),
         ("branching_handler_helper_one_operation.ves", single_helper_operation, [_VERIFIED], "", "", False),
         ("branching_handler_helper_lost_operation.ves", missing_helper_operation, [_REFUTED], _POSTCONDITION, "ensures result==2", False),
@@ -604,6 +732,12 @@ def _corpus_outcomes(ctx, root, binary, artifact, directory):
         ("branching_helper_distinct_operations.ves", _DISTINCT_HANDLER_OPERATIONS, [_VERIFIED], "", "", False),
         ("branching_helper_distinct_operations_lost_write.ves", lost_flush_update, [_REFUTED], _POSTCONDITION, "ensures result==3", False),
         ("branching_helper_distinct_operations_invalid_resume.ves", repeated_flush_resume, [_INVALID], "", "", False),
+        ("helper_multiple_active_effects.ves", _MULTIROW_HANDLER_HELPER, [_VERIFIED], "", "", False),
+        ("helper_multiple_active_effects_lost_write.ves", lost_second_effect_update, [_REFUTED], _POSTCONDITION, "ensures result==27", False),
+        ("helper_ordered_arguments.ves", _ORDERED_HELPER_ARGUMENTS, [_VERIFIED], "", "", False),
+        ("helper_ordered_arguments_reversed.ves", reversed_helper_arguments, [_REFUTED], _POSTCONDITION, "ensures result==4", False),
+        ("helper_recursive_countdown.ves", _RECURSIVE_HELPER, [_VERIFIED], "", "", False),
+        ("helper_recursive_without_decrease.ves", nondecreasing_helper, [_INVALID], "", "", False),
         ("masked.ves", _WORD_STABILITY, [_VERIFIED], "", "", True),
         ("finite_map.ves", _FINITE_MAP, [_VERIFIED], "", "", False),
         ("division_fault.ves", _DIVISION_FAULT, [_REFUTED], _POSTCONDITION, "x / y", False),
