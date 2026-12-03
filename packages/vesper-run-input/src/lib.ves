@@ -5,7 +5,7 @@
 // hybrid deletion plan, claim #2921).
 //
 // The chain: @vesper/check-lower-input's typed world and Place IR lowering
-// (`lowered_from_source`), then, as `run_input` writes them, the names, the
+// (`lowered_run_source`), then, as `run_input` writes them, the names, the
 // types, the world, the program section, the fuel, the entry's name and
 // the effect table. M1 (this file) writes the table of a program with no
 // handler, closure, `?` or effect operation call and no float mode, whose
@@ -22,11 +22,15 @@ use @vesper/check-data::input::{Ctx, put_world};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind};
 use @vesper/check-data::util::{put_text_words};
-use @vesper/check-lower-input::{lowered_from_source};
+use @vesper/check-lower-input::{lowered_run_source};
 use @vesper/place-ir::{Program, put_names, put_program_section, put_types};
 use @vesper/place-ir::codes::{Op};
 use @vesper/run::{RUN_DECLINED, run_word_args, run_words, unsigned_division_fault};
 use @vesper/run::{RunOutput, evaluate};
+use @vesper/run::{
+    AT_LOAD, AT_STORE, AT_SWAP, AT_COMPARE_EXCHANGE, AT_FETCH_ADD, AT_FETCH_SUB, AT_FETCH_AND,
+    AT_FETCH_OR, AT_FETCH_XOR
+};
 pub use @vesper/run::{DIVISION_FAULT_NAME, MAX_REPLAY_SLICE_ELEMENTS, run_boolean};
 
 pub const DEFAULT_REPLAY_FUEL: u64 = 4096;
@@ -164,6 +168,50 @@ fn primitive_effect_table(inout words: ChunkSeq[u64], overflow: u64, runtime_err
     words.push(0);
 }
 
+fn atomic_code(in names: Names, name: u32) -> u64 {
+    if names.spells(name, in "Atomic::load".as_bytes()) {
+        AT_LOAD
+    } else if names.spells(name, in "Atomic::store".as_bytes()) {
+        AT_STORE
+    } else if names.spells(name, in "Atomic::swap".as_bytes()) {
+        AT_SWAP
+    } else if names.spells(name, in "Atomic::compare_exchange".as_bytes()) {
+        AT_COMPARE_EXCHANGE
+    } else if names.spells(name, in "Atomic::fetch_add".as_bytes()) {
+        AT_FETCH_ADD
+    } else if names.spells(name, in "Atomic::fetch_sub".as_bytes()) {
+        AT_FETCH_SUB
+    } else if names.spells(name, in "Atomic::fetch_and".as_bytes()) {
+        AT_FETCH_AND
+    } else if names.spells(name, in "Atomic::fetch_or".as_bytes()) {
+        AT_FETCH_OR
+    } else if names.spells(name, in "Atomic::fetch_xor".as_bytes()) {
+        AT_FETCH_XOR
+    } else {
+        0
+    }
+}
+
+// The atomic prelude's bodies stand in for operations the evaluator intercepts.
+// The checker proves the prelude was supplied before these names are interpreted.
+fn put_atomic_table(inout words: ChunkSeq[u64], in names: Names, in program: Program) {
+    let count_at = words.len();
+    words.push(0);
+    let mut count: u64 = 0;
+    for f in 0..program.fn_count() {
+        let name = program.function(f).name;
+        let code = atomic_code(in names, name);
+        if code != 0 {
+            words.push(widen_u64(name));
+            words.push(code);
+            count = wrapping_add(count, 1);
+        }
+    }
+    let ok = words.try_set(count_at, count);
+    // Dynamic object vtables follow the atomic table.
+    words.push(0);
+}
+
 // Prepare the checked verifier program for repeated, effect-free Boolean runs.
 pub fn boolean_replay_input(
     in ctx: Ctx,
@@ -188,14 +236,19 @@ pub fn run_input_words(
     inout why: u64
 ) -> Option[ChunkSeq[u64]] {
     let mut code: u64 = 0;
-    let mut l = match lowered_from_source(in source, inout code) {
+    let mut atomic_prelude = false;
+    let mut l = match lowered_run_source(in source, inout atomic_prelude, inout code) {
         Option::Some(l) => l,
         Option::None => {
             why = WHY_LOWERING;
             return Option::None;
         },
     };
-    checked_words(in source, inout l.ctx, in l.program, in entry, fuel, inout why)
+    let mut words = checked_words(in source, inout l.ctx, in l.program, in entry, fuel, inout why)?;
+    if atomic_prelude {
+        put_atomic_table(inout words, in l.ctx.names, in l.program);
+    }
+    Option::Some(words)
 }
 
 fn checked_words(

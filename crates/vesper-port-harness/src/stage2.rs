@@ -988,6 +988,42 @@ mod link_tests {
     use super::*;
 
     #[test]
+    fn new_requests_discard_link_plans_and_later_phases_keep_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("package");
+        std::fs::create_dir(&package).unwrap();
+        std::fs::write(package.join("Loom.toml"), "[package]\nname = \"example\"\n").unwrap();
+        let object = dir.path().join("out.o");
+        let link = dir.path().join("out.o.link");
+        let request = ExeRequest {
+            builder: &dir.path().join("builder.wasm"),
+            wasmtime: &dir.path().join("missing-runtime"),
+            package: &package,
+            target: "x86_64-unknown-linux-gnu",
+            object: &object,
+            scratch: &dir.path().join("scratch"),
+        };
+        for (phase, keeps_plan) in [
+            (None, false),
+            (Some(EXE_REQUEST_PHASE), false),
+            (Some(EXE_PHASES[0]), true),
+        ] {
+            let previous_plan = "lib prior d\n";
+            std::fs::write(&link, previous_plan).unwrap();
+            let error = run_exe_builder(&request, phase).unwrap_err();
+            assert!(
+                error.starts_with(&format!("{}: ", request.wasmtime.display())),
+                "{error}"
+            );
+            if keeps_plan {
+                assert_eq!(std::fs::read_to_string(&link).unwrap(), previous_plan);
+            } else {
+                assert!(!link.exists());
+            }
+        }
+    }
+
+    #[test]
     fn unix_link_plans_resolve_archives_and_use_platform_library_options() {
         let temp = tempfile::tempdir().unwrap();
         let search = [temp.path().to_owned()];
