@@ -73,13 +73,25 @@ impl FunctionResults {
         }
         let bindings = if explicit.is_empty() {
             let mut bindings = BTreeMap::new();
+            let mut defaults = BTreeMap::new();
             for (parameter, argument) in parameters.iter().zip(args) {
-                bind_constructor_type(
-                    parameter,
-                    &estimate(&argument.expr),
-                    variables,
-                    &mut bindings,
-                );
+                match argument.expr.kind {
+                    ExprKind::Literal(Literal::Int(n)) => bind_constructor_type(
+                        parameter,
+                        &vesper_core::numeric::default_type(&Type::IntLiteral(n)),
+                        variables,
+                        &mut defaults,
+                    ),
+                    _ => bind_constructor_type(
+                        parameter,
+                        &estimate(&argument.expr),
+                        variables,
+                        &mut bindings,
+                    ),
+                }
+            }
+            for (parameter, default) in defaults {
+                bindings.entry(parameter).or_insert(default);
             }
             if bindings.len() != variables.len() {
                 return None;

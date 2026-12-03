@@ -1491,9 +1491,12 @@ linear gen fn twice[U: mod copy](sink value: U) -> U {
     yield from child;
     yield from once[U](value);
 }
+gen fn same[T: mod copy](sink first: T, sink second: T) -> T { yield first; yield second; }
+gen fn inferred(x: u32) -> u32 { yield from same(0, x); }
 fn main() -> u64 {
     let mut total: u64 = 0;
-    for item in twice[u64](21) { total = total +% item; }
+    for item in twice[u64](20) { total = total +% item; }
+    for item in inferred(2) { total = total +% widen_u64(item); }
     total
 }
 "#;
