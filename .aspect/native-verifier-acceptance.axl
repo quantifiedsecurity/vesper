@@ -461,6 +461,74 @@ fn run()->u64 ensures result==30 {
 """ % (_EFFECTFUL_RECURSIVE_STEP, _EFFECTFUL_RECURSIVE_UNWIND)
 
 _AFFINE_RECURSIVE_STATE = "prior+%1"
+_RECURSIVE_ABORT_WRITES = """copy struct Trace {written:u64, unwind:u64, steps:u64}
+effect Cancel {fn check()->Unit;}
+fn staged(inout trace:Trace,rank:u64,payload:u64,fail:u64)->Unit eff [Fail[u64],Cancel]
+    requires trace.steps.view()+rank.view()<=u64::MAX.view()
+    decreases rank
+    ensures trace.written==payload && trace.unwind==payload && trace.steps.view()==old(trace.steps).view()+rank.view()
+    try_ensures Fail[u64](code) => trace.written==payload && code==payload && trace.unwind==old(trace.unwind) && trace.steps.view()==old(trace.steps).view()+rank.view()
+    try_ensures Cancel => trace.written==payload && trace.unwind==old(trace.unwind) && trace.steps.view()==old(trace.steps).view()+rank.view()
+{
+    if 0<rank {
+        trace.steps=trace.steps+1;
+        staged(trace,rank-1,payload,fail);
+        trace.unwind=payload;
+        return;
+    }
+    trace.written=payload;
+    Cancel::check();
+    if 0<fail {Fail::raise(payload);}
+    trace.unwind=payload;
+}
+"""
+_RECURSIVE_CALLER_INVARIANT = """linear effect Tick {fn tick(payload:u64)->u64;}
+fn walk(rank:u64)->u64 eff [Tick] {
+    if rank==0 {rank} else {Tick::tick(rank);walk(rank-%1)}
+}
+fn run(n:u64)->u64 ensures (result&1)==0 {
+    handle Tick state s=2u64 in {walk(n)} with {
+        return (value,end)=>end,tick(payload,previous,resume)=>resume(payload,previous^(payload<<%1)),
+    }
+}
+"""
+_CUT_FRAME_WRITE = "resume(prior,prior+%1)"
+_RECURSIVE_CANCEL_AT_ONE = """effect Cancel {fn check()->Unit;}
+linear effect Trace {fn tick()->u64;fn observe()->u64;fn unwind()->u64;}
+fn walk(rank:u64)->u64 eff [Trace,Cancel] {
+    if rank==0 {Trace::observe()} else {
+        Trace::tick();
+        if rank==1 {Cancel::check();};
+        let child=walk(rank-%1);
+        Trace::unwind();
+        child+%99
+    }
+}
+fn run(n:u64)->u64 ensures result==n+%3 {
+    handle Trace state log=3u64 in {
+        handle Cancel in {walk(n)} with {return value=>value,check(_)=>Trace::observe(),}
+    } with {
+        return (value,end)=>value,
+        tick(prior,resume)=>resume(prior,prior+%1),
+        observe(prior,resume)=>resume(prior,prior),
+        unwind(prior,resume)=>resume(prior,prior+%500),
+    }
+}
+"""
+_NONLINEAR_RECURSIVE_UPDATE = "p*%p+%x"
+_NONLINEAR_COUNTDOWN = """linear effect Trace {fn mark(x:u64)->u64;}
+fn walk(n:u64)->u64 eff [Trace] {
+    if n==0 {n} else {
+        if ((n*%n)^3)>8 {Trace::mark(2u64)} else {Trace::mark(1u64)};
+        walk(n-%1)
+    }
+}
+fn run()->u64 ensures result==2088026 {
+    handle Trace state s=0u64 in {walk(5u64)} with {
+        return (v,s)=>s,mark(x,p,resume)=>resume(x,p*%p+%x),
+    }
+}
+"""
 _AFFINE_RECURSION = """linear effect Tick {fn next()->u64;}
 fn repeat(rank:u64)->u64 eff [Tick] {
     if rank==0 {rank} else {
@@ -709,6 +777,35 @@ def _datatype_receipts(ctx, binary, artifact, directory):
     mutant = _DATATYPE_PROOF.replace("ensures left==right", "ensures left!=right")
     _outcome(ctx, binary, artifact, work, name, mutant, [_REFUTED], _POSTCONDITION, "ensures left!=right")
 
+def _recursive_handler_receipts(ctx, binary, artifact, directory):
+    work = directory + "/recursive-handler-receipts"
+    ctx.std.fs.create_dir_all(work + "/home")
+    store = work + "/home/.vesper/store/verification-v1"
+    inputs = store + "/inputs"
+    name = "caller-invariant.ves"
+    _outcome(ctx, binary, artifact, work, name, _RECURSIVE_CALLER_INVARIANT, [_VERIFIED])
+    original_index = _sole_receipt_file(ctx, inputs)
+    original_receipt = _sole_receipt_file(ctx, store + "/objects")
+    original_bytes = ctx.std.fs.open(original_receipt).read()
+    if not original_bytes:
+        fail("Recursive handler induction published no receipt")
+    _outcome(ctx, binary, artifact, work, name, _RECURSIVE_CALLER_INVARIANT, [_VERIFIED])
+    if ctx.std.fs.open(original_receipt).read() != original_bytes:
+        fail("Warm recursive handler verification changed its receipt")
+
+    changed = _RECURSIVE_CALLER_INVARIANT.replace("payload<<%1", "payload<<%2")
+    _outcome(ctx, binary, artifact, work, name, changed, [_VERIFIED])
+    changed_index = _sole_receipt_file(ctx, inputs, excluding = original_index)
+    expected = ctx.std.fs.open(changed_index).read()
+    if expected == ctx.std.fs.open(original_index).read():
+        fail("Distinct recursive handler transitions published the same receipt")
+    ctx.std.fs.copy(original_index, changed_index)
+    _outcome(ctx, binary, artifact, work, name, changed, [_VERIFIED])
+    if ctx.std.fs.open(changed_index).read() != expected:
+        fail("Recursive handler verification accepted a stale transition receipt")
+    broken = _RECURSIVE_CALLER_INVARIANT.replace("(payload<<%1)", "payload")
+    _outcome(ctx, binary, artifact, work, name, broken, [_UNKNOWN])
+
 def _project_outcomes(ctx, root, binary, artifact, directory, probes):
     counts = {_VERIFIED: 0, _UNCERTIFIED: 0, _UNKNOWN: 0, _INVALID: 0}
     for name, path, signature, contract in probes:
@@ -764,7 +861,8 @@ def _corpus_outcomes(ctx, root, binary, artifact, directory):
         "fn run()->u64 ensures result==30",
         "fn run(n:u64)->u64 requires n<=2 ensures (result & 1)==0",
     ).replace("walk(2u64)", "walk(n)").replace("prior+%prior+%payload", "prior+%1")
-    reachable_recursive_cutoff = _EFFECTFUL_RECURSION.replace("walk(2u64)", "walk(9u64)")
+    deeper_recursive_unwind = _EFFECTFUL_RECURSION.replace("walk(2u64)", "walk(9u64)")
+    reachable_recursive_cutoff = _EFFECTFUL_RECURSION.replace("walk(2u64)", "walk(18446744073709551615u64)")
     stalled_effectful_recursion = _EFFECTFUL_RECURSION.replace(_EFFECTFUL_RECURSIVE_STEP, "walk(rank)")
     changed_affine_recursion = _AFFINE_RECURSION.replace(_AFFINE_RECURSIVE_STATE, "prior+%2")
     missing_unwind_update = _INDUCTIVE_RECURSION.replace(
@@ -839,7 +937,15 @@ def _corpus_outcomes(ctx, root, binary, artifact, directory):
         ("effectful_recursive_unwind.ves", _EFFECTFUL_RECURSION, [_VERIFIED], "", "", False),
         ("effectful_recursive_unwind_mutant.ves", changed_recursive_unwind, [_REFUTED], _POSTCONDITION, "ensures result==30", False),
         ("effectful_recursive_symbolic_bound.ves", bounded_symbolic_recursion, [_VERIFIED], "", "", False),
+        ("effectful_recursive_deeper_unwind.ves", deeper_recursive_unwind, [_REFUTED], _POSTCONDITION, "ensures result==30", False),
         ("effectful_recursive_reachable_cutoff.ves", reachable_recursive_cutoff, [_UNKNOWN], "", "", False),
+        ("effectful_recursive_nonlinear.ves", _NONLINEAR_COUNTDOWN, [_VERIFIED], "", "", False),
+        ("effectful_recursive_nonlinear_lost_payload.ves", _NONLINEAR_COUNTDOWN.replace(_NONLINEAR_RECURSIVE_UPDATE, "p*%p"), [_REFUTED], _POSTCONDITION, "ensures result==2088026", False),
+        ("effectful_recursive_abort_writes.ves", _RECURSIVE_ABORT_WRITES, [_VERIFIED], "", "", False),
+        ("effectful_recursive_abort_lost_write.ves", _RECURSIVE_ABORT_WRITES.replace("trace.steps=trace.steps+1;", ""), [_REFUTED], "", "", False),
+        ("effectful_recursive_mid_descent.ves", _RECURSIVE_CANCEL_AT_ONE, [_VERIFIED], "", "", False),
+        ("effectful_recursive_mid_descent_lost_write.ves", _RECURSIVE_CANCEL_AT_ONE.replace(_CUT_FRAME_WRITE, "resume(prior,prior)"), [_REFUTED], _POSTCONDITION, "ensures result==n+%3", False),
+        ("effectful_recursive_caller_invariant.ves", _RECURSIVE_CALLER_INVARIANT, [_VERIFIED], "", "", False),
         ("effectful_recursive_without_decrease.ves", stalled_effectful_recursion, [_INVALID], "", "", False),
         ("effectful_recursive_affine_state.ves", _AFFINE_RECURSION, [_VERIFIED], "", "", False),
         ("effectful_recursive_affine_mutant.ves", changed_affine_recursion, [_REFUTED], _POSTCONDITION, "ensures result==n+%3", False),
@@ -933,6 +1039,7 @@ def _verify_native_source(ctx: TaskContext) -> int:
         _outcome(ctx, binary, packaged, directory, "prepass_" + budget + ".ves", source,
                  [_REFUTED], _POSTCONDITION, "ensures !result", extra_args = ["--concolic-ms", budget])
     _datatype_receipts(ctx, binary, packaged, directory)
+    _recursive_handler_receipts(ctx, binary, packaged, directory)
     _corpus_outcomes(ctx, root, binary, packaged, directory)
     check_project_contracts(ctx, root, binary, packaged)
     lookup, body = _kernel_outcomes(

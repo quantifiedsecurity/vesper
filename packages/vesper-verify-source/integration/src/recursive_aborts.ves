@@ -1,0 +1,63 @@
+use @vesper/coma::contract::{REFUTED, VERIFIED};
+use @vesper/verify-source::boolean_contract::file_report;
+
+const BUDGET: u64 = 4096;
+const TRACE: Str = "linear effect Trace {fn tick()->u64;fn observe()->u64;fn unwind()->u64;}";
+const WALK: Str = "fn walk(rank:u64)->u64 eff ";
+const FAIL_BASE: Str = "[Trace,Fail[u64]] {if rank==0 {let seen=Trace::observe();Fail::raise(seen)}";
+const CANCEL_BASE: Str = "[Trace,Cancel] {if rank==0 {Cancel::check();rank}";
+const DESCENT: Str = "else {Trace::tick();let child=walk(rank-%1);Trace::unwind();child+%99}}";
+const RUN: Str = "fn run(n:u64)->u64 ensures result==n+%3 {handle Trace state log=3u64 in {";
+const FAIL_CATCH: Str = "handle Fail[u64] in {walk(n)+%99} with {return value=>value,raise(error,_)=>{let written=Trace::observe();if error==written {error} else {0u64}},}";
+const CANCEL_CATCH: Str = "handle Cancel in {walk(n)+%99} with {return value=>value,check(_)=>Trace::observe(),}";
+const TICK: Str = "} with {return (value,end)=>value,tick(prior,resume)=>resume(prior,";
+const UNWIND: Str = "),observe(prior,resume)=>resume(prior,prior),unwind(prior,resume)=>resume(prior,";
+
+fn proof(cancel: bool, in tick: Str, in unwind: Str) -> Option[String] {
+    let mut source = ChunkSeq::new[u8]();
+    if cancel {
+        source.extend(in "effect Cancel {fn check()->Unit;}".as_bytes());
+    }
+    source.extend(in TRACE.as_bytes());
+    source.extend(in WALK.as_bytes());
+    let base = if cancel { CANCEL_BASE } else { FAIL_BASE };
+    source.extend(in base.as_bytes());
+    source.extend(in DESCENT.as_bytes());
+    source.extend(in RUN.as_bytes());
+    let recover = if cancel { CANCEL_CATCH } else { FAIL_CATCH };
+    source.extend(in recover.as_bytes());
+    source.extend(in TICK.as_bytes());
+    source.extend(in tick.as_bytes());
+    source.extend(in UNWIND.as_bytes());
+    source.extend(in unwind.as_bytes());
+    source.extend(in "),}}".as_bytes());
+    String::from_utf8(in source.as_slice())
+}
+
+fn status(cancel: bool, in tick: Str, in unwind: Str, wanted: u64) -> bool {
+    if let Option::Some(source) = proof(cancel, in tick, in unwind) {
+        file_report(in source.as_str(), BUDGET).status == wanted
+    } else {
+        false
+    }
+}
+
+test {
+    fn test_recursive_fail_keeps_descent_writes_and_discards_unwind() -> bool {
+        status(false, in "prior+%1", in "prior+%500", VERIFIED)
+            && status(false, in "prior+%1", in "prior+%900", VERIFIED)
+    }
+
+    fn test_recursive_fail_refutes_a_lost_descent_write() -> bool {
+        status(false, in "prior", in "prior+%500", REFUTED)
+    }
+
+    fn test_recursive_cancel_keeps_descent_writes_and_discards_unwind() -> bool {
+        status(true, in "prior+%1", in "prior+%500", VERIFIED)
+            && status(true, in "prior+%1", in "prior+%900", VERIFIED)
+    }
+
+    fn test_recursive_cancel_refutes_a_lost_descent_write() -> bool {
+        status(true, in "prior", in "prior+%500", REFUTED)
+    }
+}

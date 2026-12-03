@@ -1,0 +1,36 @@
+use @vesper/coma::contract::{INVALID, UNKNOWN, VERIFIED};
+use @vesper/coma::receipt_stream::{begin, require_coverage};
+use @vesper/verify-source::boolean_contract::{file_report, file_report_with_receipts};
+
+const BUDGET: u64 = 4096;
+const PARITY: Str = "linear effect Tick {fn tick(payload:u64)->u64;} fn walk(rank:u64)->u64 eff [Tick] {if rank==0 {rank} else {Tick::tick(rank);walk(rank-%1)}} fn run(n:u64)->u64 ensures (result&1)==0 {handle Tick state s=2u64 in {walk(n)} with {return (value,end)=>end,tick(payload,previous,resume)=>resume(payload,previous^(payload<<%1)),}}";
+const BAD_STEP: Str = "linear effect Tick {fn tick(payload:u64)->u64;} fn walk(rank:u64)->u64 eff [Tick] {if rank==0 {rank} else {Tick::tick(rank);walk(rank-%1)}} fn run(n:u64)->u64 ensures (result&1)==0 {handle Tick state s=2u64 in {walk(n)} with {return (value,end)=>end,tick(payload,previous,resume)=>resume(payload,previous^payload),}}";
+
+test {
+    fn test_unbounded_rank_preserves_a_word_predicate() -> bool {
+        file_report(in PARITY, BUDGET).status == VERIFIED
+    }
+
+    fn test_induction_rejects_a_nonpreserving_transition() -> bool {
+        file_report(in BAD_STEP, BUDGET).status == UNKNOWN
+    }
+
+    fn test_inductive_state_can_depend_on_an_immutable_argument() -> bool {
+        let source = "linear effect Tick {fn tick(payload:u64)->u64;} fn walk(rank:u64,allowed:u64)->u64 eff [Tick] {if rank==0 {rank} else {Tick::tick(allowed);walk(rank-%1,allowed)}} fn run(n:u64,allowed:u64)->u64 ensures (result&1)==(allowed&result&1) {handle Tick state s=0u64 in {walk(n,allowed)} with {return (value,end)=>end,tick(payload,previous,resume)=>resume(payload,previous|payload),}}";
+        file_report(in source, BUDGET).status == VERIFIED
+    }
+
+    fn test_induction_checks_the_erased_original_module() -> bool {
+        let wrong_base = "linear effect Tick {fn tick(payload:u64)->u64;} fn walk(rank:u64)->u64 eff [Tick] {if rank==0 {0u8} else {Tick::tick(rank);walk(rank-%1)}} fn run(n:u64)->u64 ensures (result&1)==0 {handle Tick state s=2u64 in {walk(n)} with {return (value,end)=>end,tick(payload,previous,resume)=>resume(payload,previous^(payload<<%1)),}}";
+        file_report(in wrong_base, BUDGET).status == INVALID
+    }
+
+    fn test_inductive_handler_receipts_cover_both_queries() -> bool {
+        let mut cold = begin(in PARITY.as_bytes(), ChunkSeq::new[u8]());
+        require_coverage(inout cold);
+        file_report_with_receipts(in PARITY, BUDGET, inout cold).status == VERIFIED
+            && cold.complete
+            && cold.audit_proofs >= 2
+            && cold.output.len() != 0
+    }
+}

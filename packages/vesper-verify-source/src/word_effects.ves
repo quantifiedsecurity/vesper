@@ -1,12 +1,15 @@
 // Only the verification copy admits these primitive failures. Each checked
 // IR operation contributes a safety obligation at its original source span.
-use self::boolean_contract::{Parser, advance, erase_span, kind, spells, take, take_word};
-use self::record_layout::{append, name};
+use self::boolean_contract::{
+    Parser, advance, erase_span, kind, spells, take, take_word, token_spells
+};
+use self::record_layout::{CANCEL, append, cancel_declaration, name};
 use @vesper/front::kinds::{
     k_amp, k_and, k_arrow, k_at, k_bang, k_colon, k_colon_colon, k_comma, k_else, k_eof, k_eq,
     k_eq_eq, k_false, k_fn, k_ge, k_gt, k_if, k_in, k_int, k_l_brace, k_l_bracket, k_l_paren, k_le,
     k_let, k_lower, k_lt, k_ne, k_or, k_r_brace, k_r_bracket, k_r_paren, k_semi, k_star,
-    k_suffixed_int, k_true, k_upper, k_wrap_add, k_wrap_sub
+    k_suffixed_int, k_true, k_upper, k_wrap_add, k_wrap_sub, k_wrap_mul, k_wrap_shl, k_wrap_shr,
+    k_pipe, k_caret
 };
 use @vesper/front::lex::{token_end, token_sym};
 use @vesper/front::parse::integer_word;
@@ -18,6 +21,9 @@ const PRIMITIVE_ROW: Str = " eff [Fail[ArithOverflow],Fail[RuntimeError]] ";
 pub const REGION: Str = "Region";
 pub const EFFECT_ROW: Str = "eff";
 const FAIL_EFFECT: Str = "Fail";
+const FAIL_OPERATION: Str = "raise";
+const CANCEL_OPERATION: Str = "check";
+const EFFECT_DECLARATION: Str = "effect";
 const OVERFLOW_TYPE: Str = "ArithOverflow";
 const SCALAR_TYPE: Str = "u64";
 pub const LINEAR_EFFECT: Str = "linear";
@@ -41,6 +47,7 @@ copy struct ScalarForwarder {
     edge_start: u64,
     edge_end: u64,
     recursive_call: Option[u64],
+    guarded_to: Option[u32],
     forwarded_to: Option[u32],
     arity: u64,
     first: u64,
@@ -392,6 +399,11 @@ fn scalar_body_token(token: u8) -> bool {
         || token == k_semi()
         || token == k_wrap_add()
         || token == k_wrap_sub()
+        || token == k_wrap_mul()
+        || token == k_wrap_shl()
+        || token == k_wrap_shr()
+        || token == k_pipe()
+        || token == k_caret()
         || token == k_eq_eq()
         || token == k_ne()
         || token == k_lt()
@@ -681,6 +693,23 @@ fn unchanged_forwarding_target(
     target
 }
 
+fn sole_guarded_target(
+    in edges: ChunkSeq[ForwardTarget],
+    edge_start: u64,
+    recursive_call: Option[u64]
+) -> Option[u32] {
+    let mut target: Option[u32] = Option::None;
+    for i in edge_start..edges.len() {
+        if let ForwardTarget::ForwardedFunction(callee, _, site) = edges.try_get(i)? {
+            if target != Option::None || recursive_call != Option::Some(site.position) {
+                return Option::None;
+            }
+            target = Option::Some(callee);
+        }
+    }
+    target
+}
+
 fn forwarding_function(
     inout p: Parser,
     in src: Slice[u8],
@@ -705,7 +734,15 @@ fn forwarding_function(
     }
     let row_start = rows.len();
     while kind(in p) != k_r_bracket() {
+        let fail = spells(in p, in src, in FAIL_EFFECT);
         let effect = name(inout p, k_upper())?;
+        if fail
+            && (!take(inout p, k_l_bracket())
+                || !take_word(inout p, in src, in SCALAR_TYPE)
+                || !take(inout p, k_r_bracket()))
+        {
+            return Option::None;
+        }
         rows.push(effect.sym);
         if kind(in p) != k_r_bracket() && !take(inout p, k_comma()) {
             return Option::None;
@@ -732,13 +769,22 @@ fn forwarding_function(
     }
     let after = p.pos;
     let body_end = p.last_end;
-    let forwarded_to = unchanged_forwarding_target(
+    let mut forwarded_to = unchanged_forwarding_target(
         inout p,
         in src,
         in formals,
         in edges,
         edge_start
     );
+    if let Option::Some(target) = forwarded_to {
+        formals.push(target);
+        p.pos = pos;
+        p.last_end = end;
+        let mut bridge_edges = ChunkSeq::new[ForwardTarget]();
+        if !forwarder_body(inout p, in src, in formals, inout bridge_edges) {
+            forwarded_to = Option::None;
+        }
+    }
     p.pos = after;
     p.last_end = body_end;
     Option::Some(ScalarForwarder {
@@ -748,6 +794,7 @@ fn forwarding_function(
         edge_start: edge_start,
         edge_end: edges.len(),
         recursive_call: recursive_call,
+        guarded_to: sole_guarded_target(in edges, edge_start, recursive_call),
         forwarded_to: forwarded_to,
         arity: arity,
         first: first,
@@ -761,6 +808,38 @@ fn row_has_effect(in rows: ChunkSeq[u32], forwarder: ScalarForwarder, effect: u3
         if rows.try_get(index) == Option::Some(effect) {
             return true;
         }
+    }
+    false
+}
+
+fn closes_guarded_cycle(
+    guarded: ScalarForwarder,
+    first: ScalarForwarder,
+    in functions: ChunkSeq[u64],
+    in forwarders: ChunkSeq[ScalarForwarder],
+    decreasing: bool
+) -> bool {
+    let mut bridge = first;
+    for _ in 0..forwarders.len() {
+        if bridge.arity != guarded.arity {
+            return false;
+        }
+        let next = if decreasing {
+            bridge.guarded_to
+        } else {
+            bridge.forwarded_to
+        };
+        let Option::Some(target) = next else {
+            return false;
+        };
+        if target == guarded.function {
+            return true;
+        }
+        let index = functions.try_get(widen_u64(target)).unwrap_or(0);
+        let Option::Some(next) = forwarders.try_get(wrapping_sub(index, 1)) else {
+            return false;
+        };
+        bridge = next;
     }
     false
 }
@@ -829,9 +908,19 @@ fn resolve_forwarder(
                 }
                 if index != visit.function_index
                     && forwarder.recursive_call == Option::Some(site.position)
-                    && callee.forwarded_to == Option::Some(forwarder.function)
                 {
-                    continue;
+                    if closes_guarded_cycle(forwarder, callee, in functions, in forwarders, false)
+                        || (forwarder.guarded_to == Option::Some(function)
+                            && closes_guarded_cycle(
+                                forwarder,
+                                callee,
+                                in functions,
+                                in forwarders,
+                                true
+                            ))
+                    {
+                        continue;
+                    }
                 }
                 match checks.try_get(index)? {
                     ForwardCheck::ForwardAccepted => {},
@@ -852,6 +941,39 @@ fn resolve_forwarder(
     Option::Some(())
 }
 
+fn scalar_symbol(in p: Parser, in src: Slice[u8], token: u8, in word: Str) -> Option[u32] {
+    for i in 0..p.tokens.kind.len() {
+        if p.tokens.kind.try_get(i) == Option::Some(token)
+            && token_spells(in p.tokens, i, in src, in word)
+        {
+            return Option::Some(token_sym(in p.tokens, i));
+        }
+    }
+    Option::None
+}
+
+fn register_abortive_operation(
+    inout effects: ChunkSeq[ScalarEffect],
+    inout operations: ChunkSeq[ScalarOperation],
+    effect: u32,
+    operation: u32,
+    arity: u64
+) -> bool {
+    let slot = widen_u64(effect);
+    let Option::Some(previous) = effects.try_get(slot) else {
+        return false;
+    };
+    if previous.operation_end != 0 {
+        return false;
+    }
+    let start = operations.len();
+    operations.push(ScalarOperation { operation: operation, arity: arity });
+    effects.try_set(
+        slot,
+        ScalarEffect { effect: effect, operation_start: start, operation_end: operations.len() }
+    )
+}
+
 // A prepass sees the entire declaration graph before projecting any contract.
 // Only standalone top-level declarations enter the projection. In particular,
 // an attributed function cannot be mistaken for an executable forwarder.
@@ -868,6 +990,13 @@ fn discover(inout p: Parser, in src: Slice[u8]) -> Option[ScalarProjection] {
     operation_owners.resize(symbols, 0);
     row_owners.resize(symbols, 0);
     functions.resize(symbols, 0);
+    if let Option::Some(effect) = scalar_symbol(in p, in src, k_upper(), in FAIL_EFFECT) {
+        if let Option::Some(operation) = scalar_symbol(in p, in src, k_lower(), in FAIL_OPERATION) {
+            if !register_abortive_operation(inout effects, inout operations, effect, operation, 1) {
+                return Option::None;
+            }
+        }
+    }
     let mut candidates = ChunkSeq::new[ScalarForwarder]();
     let mut rows = ChunkSeq::new[u32]();
     let mut edges = ChunkSeq::new[ForwardTarget]();
@@ -877,6 +1006,32 @@ fn discover(inout p: Parser, in src: Slice[u8]) -> Option[ScalarProjection] {
         let first = p.pos;
         if boundary {
             let end = p.last_end;
+            if take_word(inout p, in src, in EFFECT_DECLARATION)
+                && spells(in p, in src, in CANCEL)
+            {
+                let effect = token_sym(in p.tokens, p.pos);
+                if cancel_declaration(inout p, in src) {
+                    let operation = scalar_symbol(in p, in src, k_lower(), in CANCEL_OPERATION)?;
+                    if !register_abortive_operation(
+                        inout effects,
+                        inout operations,
+                        effect,
+                        operation,
+                        0
+                    ) {
+                        return Option::None;
+                    }
+                    append(
+                        inout result.declarations,
+                        in src,
+                        w32(in p.tokens.start, first),
+                        p.last_end
+                    );
+                    continue;
+                }
+            }
+            p.pos = first;
+            p.last_end = end;
             let operation_start = operations.len();
             if let Option::Some(effect) = linear_scalar_declaration(
                 inout p,

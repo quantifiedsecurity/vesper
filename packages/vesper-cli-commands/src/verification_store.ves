@@ -2,6 +2,7 @@ use @vesper/verify-source::component_cache::{
     Batch, empty as empty_batch, plan, load as load_component
 };
 use @vesper/verify-source::replay::{Capture, DeferredReplay, Witness, deferred};
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 // Native verification's content-addressed objects and source lookup records.
 // The index is a hint. Both the object digest and every proof are checked.
 use @vesper-std/env::{var_bytes, os, os_windows};
@@ -411,7 +412,13 @@ pub fn verify_source_with_prepass(
     inout policy: TrustPolicy,
     inout replay: DeferredReplay
 ) -> Report eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let scratch = stage2_heap_mark();
     let mut cache = open_default(in source, budget);
+    let mut checked_capture = capture;
+    let mut checked_policy = empty_trust();
+    checked_policy.pins.extend(in policy.pins.as_slice());
+    let mut checked_replay = deferred(replay.enabled);
+    checked_replay.prepass_ms = replay.prepass_ms;
     require_coverage(inout cache.tape);
     for i in 0..cache.batch.groups.len() {
         match cache.batch.groups.try_get_mut(i) {
@@ -423,10 +430,39 @@ pub fn verify_source_with_prepass(
         in source,
         budget,
         inout cache,
-        inout capture,
-        inout policy,
-        inout replay
+        inout checked_capture,
+        inout checked_policy,
+        inout checked_replay
     );
+    if outcome.status == UNKNOWN
+        && scratch != 0
+        && checked_policy.admitted.len() == 0
+        && checked_policy.denied == Option::None
+        && (checked_capture == Capture::Requested || checked_capture == Capture::Disabled)
+        && empty_replay_plan(in checked_replay)
+    {
+        // Unknown checks publish no receipt. The cache and checked inputs are
+        // local, and this path has no witness, audit result, or replay plan to
+        // retain. Keep only the scalar span before starting the second check.
+        let start = outcome.start;
+        let end = outcome.end;
+        let requested = checked_capture == Capture::Requested;
+        stage2_heap_reset(scratch);
+        capture = if requested {
+            Capture::Requested
+        } else {
+            Capture::Disabled
+        };
+        policy.admitted.clear();
+        policy.denied = Option::None;
+        replay.plan = Option::None;
+        let report = Report { status: UNKNOWN, start, end };
+        return retry_unknown(in source, budget, in policy, inout capture, report);
+    }
+    capture = checked_capture;
+    swap(inout policy.admitted, inout checked_policy.admitted);
+    policy.denied = checked_policy.denied;
+    swap(inout replay, inout checked_replay);
     if outcome.status == VERIFIED && !certified(in cache, in policy) {
         return Report { status: UNCERTIFIED, start: outcome.start, end: outcome.end };
     }
@@ -446,22 +482,40 @@ pub fn verify_source_with_prepass(
         return outcome;
     }
     if outcome.status == UNKNOWN {
-        let mut retry_capture = if capture == Capture::Disabled {
-            Capture::Disabled
-        } else {
-            Capture::Requested
-        };
-        let retry = native_diagnostic(in source, budget, in policy, inout retry_capture);
-        if retry.status == VERIFIED {
-            return Report { status: UNCERTIFIED, start: retry.start, end: retry.end };
-        }
-        if retry.status == REFUTED {
-            capture = retry_capture;
-            return retry;
-        }
+        return retry_unknown(in source, budget, in policy, inout capture, outcome);
     }
     let mut hits: u64 = 0;
     finish(in cache, budget, in outcome, inout hits);
+    outcome
+}
+
+fn empty_replay_plan(in replay: DeferredReplay) -> bool {
+    match replay.plan {
+        Option::None => true,
+        Option::Some(_) => false,
+    }
+}
+
+fn retry_unknown(
+    in source: Str,
+    budget: u64,
+    in policy: TrustPolicy,
+    inout capture: Capture,
+    outcome: Report
+) -> Report {
+    let mut retry_capture = if capture == Capture::Disabled {
+        Capture::Disabled
+    } else {
+        Capture::Requested
+    };
+    let retry = native_diagnostic(in source, budget, in policy, inout retry_capture);
+    if retry.status == VERIFIED {
+        return Report { status: UNCERTIFIED, start: retry.start, end: retry.end };
+    }
+    if retry.status == REFUTED {
+        capture = retry_capture;
+        return retry;
+    }
     outcome
 }
 

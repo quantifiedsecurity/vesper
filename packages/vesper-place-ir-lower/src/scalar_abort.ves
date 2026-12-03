@@ -1,0 +1,256 @@
+// Closed scalar catches expand to proof CFG edges. Keeping the jump in the
+// recursively lowered base also keeps unwinding work on the normal path only.
+use @vesper/check-core-typing::relations::item;
+use @vesper/check-data::types::{EffNode, TyPass};
+use @vesper/check-data::util::{add, inc, n32, w};
+use @vesper/place-ir::codes::Pat;
+use self::ast::{Cl, Ex, CALL_ARG_VALUE_OFFSET, call_arg_mode_word, hd_body_ty, hd_out_ty};
+use self::lower::{
+    L, NONE32, NONE64, after_jump, bind_scalar_parameter, expr, fresh, is_fn, is_named, is_never,
+    jump, new_block, restore, scalar_call_argument, scalar_call_shape, set_param, set_val,
+    span_type, unit
+};
+
+const VERIFY_FAIL_EFFECT: Str = "Fail";
+const VERIFY_FAIL_CLAUSE: Str = "raise";
+const VERIFY_FAIL_OPERATION: Str = "Fail::raise";
+const VERIFY_CANCEL_EFFECT: Str = "Cancel";
+const VERIFY_CANCEL_CLAUSE: Str = "check";
+const VERIFY_CANCEL_OPERATION: Str = "Cancel::check";
+
+pub copy struct ActiveAbort {
+    effect: u32,
+    operation: u32,
+    payload: Option[u32],
+    target: u64,
+    region_depth: u64,
+    loop_depth: u64
+}
+
+pub copy struct AbortPlan {
+    operation: u32,
+    payload: Option[u32],
+    normal: Cl,
+    abort: Cl,
+    body_type: u32,
+    result_type: u32
+}
+
+pub fn scalar_abort_row(in l: L, effect: EffNode) -> bool {
+    for abort in l.scalar_aborts {
+        if abort.effect == effect.name {
+            return match abort.payload {
+                Option::Some(ty) => effect.n == 1 && item(in l.ctx.types, w(effect.a)) == ty,
+                Option::None => effect.n == 0
+            };
+        }
+    }
+    false
+}
+
+pub fn scalar_abort_for(in l: L, operation: u32) -> Option[ActiveAbort] {
+    let mut active = l.scalar_aborts.len();
+    while active > 0 {
+        active = wrapping_sub(active, 1);
+        let abort = l.scalar_aborts.try_get(active)?;
+        if abort.operation == operation {
+            return Option::Some(abort);
+        }
+    }
+    Option::None
+}
+
+pub fn scalar_abort_argument(in l: L, call: Ex) -> Option[u64] {
+    let mode = l.ast.x(call.b);
+    if mode != call_arg_mode_word(TyPass::Sink, false)
+        && mode != call_arg_mode_word(TyPass::Sink, true)
+    {
+        return scalar_call_argument(in l, call, 0);
+    }
+    Option::Some(l.ast.x(add(call.b, CALL_ARG_VALUE_OFFSET)))
+}
+
+pub fn scalar_abort_call_shape(in l: L, call: Ex, abort: ActiveAbort) -> bool {
+    if abort.region_depth != l.verification_region_labels.len()
+        || abort.loop_depth != l.loops.len()
+        || is_fn(in l, abort.operation)
+    {
+        return false;
+    }
+    match abort.payload {
+        Option::None => scalar_call_shape(in l, call, 0),
+        Option::Some(ty) => {
+            if call.m != 0 || call.n != 1 {
+                return false;
+            }
+            let Option::Some(id) = scalar_abort_argument(in l, call) else {
+                return false;
+            };
+            let argument = l.ast.ex(id);
+            let actual = span_type(in l, argument.s0, argument.s1);
+            actual == ty
+        }
+    }
+}
+
+pub fn lower_scalar_abort(inout l: L, call: Ex, abort: ActiveAbort) -> u32 {
+    if !scalar_abort_call_shape(in l, call, abort) {
+        l.skip = true;
+        return unit(inout l, call.s0, call.s1);
+    }
+    let value = match abort.payload {
+        Option::Some(_) => expr(inout l, scalar_abort_argument(in l, call).unwrap_or(NONE64)),
+        Option::None => NONE32
+    };
+    jump(inout l, l.cur_block, abort.target, value);
+    after_jump(inout l, call)
+}
+
+pub fn abortive_scalar_handler(in l: L, ex: Ex) -> Option[AbortPlan] {
+    let h = l.ast.handler(ex.a);
+    if h.label != 0 || h.has_state || h.move_count != 0 || h.op_count != 1 {
+        return Option::None;
+    }
+    let scalar = l.ctx.world.k.u64_;
+    let normal = l.ast.clause(h.return_clause);
+    let abort = l.ast.clause(inc(h.return_clause));
+    let fail = h.eff_name == l.ctx.names.lookup(in VERIFY_FAIL_EFFECT.as_bytes());
+    let (operation, payload) = if fail {
+        let index = l.ast.effect_index(h.eff_name);
+        if h.arg_ty_count != 1
+            || index == NONE64
+            || abort.name != l.ctx.names.lookup(in VERIFY_FAIL_CLAUSE.as_bytes())
+        {
+            return Option::None;
+        }
+        let effect = l.ast.effect_decl(index);
+        let op = l.ast.eop(effect.op_start);
+        if effect.linear || effect.generic_count != 1
+            || effect.op_count != 1
+            || op.param_count != 1
+            || op.name != abort.name
+            || !is_never(in l, op.result)
+            || l.ast.param(op.param_start).pass != TyPass::Sink
+        {
+            return Option::None;
+        }
+        let ty = n32(l.ast.x(h.arg_ty_start));
+        if !is_named(in l, ty, scalar) || l.ctx.types.arity(ty) != 0 {
+            return Option::None;
+        }
+        (l.ctx.names.lookup(in VERIFY_FAIL_OPERATION.as_bytes()), Option::Some(ty))
+    } else {
+        let index = l.ast.effect_index(h.eff_name);
+        if h.eff_name != l.ctx.names.lookup(in VERIFY_CANCEL_EFFECT.as_bytes())
+            || h.arg_ty_count != 0
+            || index == NONE64
+        {
+            return Option::None;
+        }
+        let effect = l.ast.effect_decl(index);
+        let op = l.ast.eop(effect.op_start);
+        if effect.linear || effect.generic_count != 0
+            || effect.op_count != 1
+            || op.param_count != 0
+            || !is_named(in l, op.result, l.ctx.world.k.unit)
+            || op.name != abort.name
+            || op.name != l.ctx.names.lookup(in VERIFY_CANCEL_CLAUSE.as_bytes())
+        {
+            return Option::None;
+        }
+        (l.ctx.names.lookup(in VERIFY_CANCEL_OPERATION.as_bytes()), Option::None)
+    };
+    let continuation = if fail { 1 } else { 0 };
+    if operation == NONE32
+        || normal.pattern_count != 1
+        || abort.pattern_count != inc(continuation)
+        || l.ast.pt(l.ast.x(add(abort.pattern_start, continuation))).kind != Pat::Wild
+    {
+        return Option::None;
+    }
+    let normal_pattern = l.ast.pt(l.ast.x(normal.pattern_start));
+    if normal_pattern.kind != Pat::Bind && normal_pattern.kind != Pat::Wild {
+        return Option::None;
+    }
+    if fail {
+        let pattern = l.ast.pt(l.ast.x(abort.pattern_start));
+        if pattern.kind != Pat::Bind && pattern.kind != Pat::Wild {
+            return Option::None;
+        }
+    }
+    let body = l.ast.ex(h.body);
+    let body_type = if hd_body_ty(h) == NONE32 {
+        span_type(in l, body.s0, body.s1)
+    } else {
+        hd_body_ty(h)
+    };
+    let result_type = if hd_out_ty(h) == NONE32 {
+        span_type(in l, ex.s0, ex.s1)
+    } else {
+        hd_out_ty(h)
+    };
+    if !is_named(in l, body_type, scalar) || !is_named(in l, result_type, scalar) {
+        return Option::None;
+    }
+    Option::Some(AbortPlan {
+        operation: operation,
+        payload: payload,
+        normal: normal,
+        abort: abort,
+        body_type: body_type,
+        result_type: result_type
+    })
+}
+
+fn bind_abort_parameter(inout l: L, at: Ex, clause: Cl, value: u32, ty: u32) {
+    let pattern = l.ast.pt(l.ast.x(clause.pattern_start));
+    if pattern.kind == Pat::Bind {
+        bind_scalar_parameter(inout l, at, n32(pattern.a), ty, value);
+    }
+}
+
+// The discarded continuation cannot execute. Its operation jumps to the
+// lexical handler with the current places, without running the return clause.
+pub fn lower_abortive_scalar_handler(inout l: L, ex: Ex, plan: AbortPlan) -> u32 {
+    let h = l.ast.handler(ex.a);
+    let target = new_block(inout l);
+    let payload = match plan.payload {
+        Option::Some(ty) => {
+            let value = fresh(inout l);
+            set_val(inout l, value, ty);
+            set_param(inout l, target, value);
+            value
+        },
+        Option::None => NONE32
+    };
+    let join = new_block(inout l);
+    let result = fresh(inout l);
+    set_val(inout l, result, plan.result_type);
+    set_param(inout l, join, result);
+    let depth = l.scalar_aborts.len();
+    let mark = l.alias_trail.len();
+    l.scalar_aborts.push(ActiveAbort {
+        effect: h.eff_name,
+        operation: plan.operation,
+        payload: plan.payload,
+        target: target,
+        region_depth: l.verification_region_labels.len(),
+        loop_depth: l.loops.len()
+    });
+    let normal_value = expr(inout l, h.body);
+    l.scalar_aborts.truncate(depth);
+    restore(inout l, mark);
+    bind_abort_parameter(inout l, ex, plan.normal, normal_value, plan.body_type);
+    let normal_result = expr(inout l, plan.normal.body);
+    jump(inout l, l.cur_block, join, normal_result);
+    restore(inout l, mark);
+    l.cur_block = target;
+    if let Option::Some(ty) = plan.payload {
+        bind_abort_parameter(inout l, ex, plan.abort, payload, ty);
+    }
+    let abort_result = expr(inout l, plan.abort.body);
+    jump(inout l, l.cur_block, join, abort_result);
+    restore(inout l, mark);
+    l.cur_block = join;
+    result
+}

@@ -1,0 +1,140 @@
+use @vesper/coma::contract::{REFUTED, VERIFIED};
+use @vesper/verify-source::boolean_contract::file_report;
+
+const BUDGET: u64 = 4096;
+const CANCEL: Str = "effect Cancel {fn check()->Unit;}";
+const TRACE: Str = "linear effect Trace {fn tick()->u64;fn observe()->u64;fn unwind()->u64;fn late()->u64;}";
+const DESCEND: Str = "fn walk(rank:u64)->u64 eff [Trace,Cancel] {if rank==0 {Trace::observe()}else {Trace::tick();if rank==1 {Cancel::check();};let child=walk(rank-%1);Trace::unwind();child+%99}}";
+const LATE_DESCENT: Str = "fn walk(rank:u64)->u64 eff [Trace,Cancel] {if rank==0 {Trace::observe()}else {Trace::tick();if rank==1 {Cancel::check();};Trace::late();let child=walk(rank-%1);Trace::unwind();child+%99}}";
+const EARLY_DESCENT: Str = "fn walk(rank:u64)->u64 eff [Trace,Cancel] {if rank==0 {Trace::observe()}else {Trace::tick();Trace::late();if rank==1 {Cancel::check();};let child=walk(rank-%1);Trace::unwind();child+%99}}";
+const UNWIND: Str = "fn walk(rank:u64)->u64 eff [Trace,Cancel] {if rank==0 {Trace::observe()}else {Trace::tick();let child=walk(rank-%1);Trace::unwind();if rank==1 {Cancel::check();};Trace::late();child+%99}}";
+const DESCENT_RESULT: Str = "fn run(n:u64)->u64 ensures result==n+%3";
+const LATE_RESULT: Str = "fn run(n:u64)->u64 requires 0<n ensures result==(3+%(n-%1))+%n";
+const UNWIND_RESULT: Str = "fn run(n:u64)->u64 requires 0<n ensures result==5";
+const CANCEL_CATCH: Str = "{handle Trace state log=3u64 in {handle Cancel in {walk(n)} with {return value=>value,check(_)=>Trace::observe(),}} with {return (value,end)=>value,tick(prior,resume)=>resume(prior,";
+const OBSERVE: Str = "),observe(prior,resume)=>resume(prior,prior),unwind(prior,resume)=>resume(prior,";
+const LATE: Str = "),late(prior,resume)=>resume(prior,";
+const FAIL_WALK: Str = "fn walk(rank:u64,cut:u64)->u64 eff [Trace,Fail[u64]] {if rank==0 {Trace::observe()}else {Trace::tick();if rank==cut {let seen=Trace::observe();Fail::raise(seen);};let child=walk(rank-%1,cut);Trace::unwind();child+%99}}";
+const FAIL_RUN: Str = "{handle Trace state log=3u64 in {handle Fail[u64] in {walk(n,cut)} with {return value=>value,raise(error,_)=>error,}} with {return (value,end)=>value,tick(prior,resume)=>resume(prior,prior+%1),observe(prior,resume)=>resume(prior,prior),unwind(prior,resume)=>resume(prior,prior+%500),late(prior,resume)=>resume(prior,prior),}}";
+const REACHABLE_FAIL: Str = "fn run(n:u64,cut:u64)->u64 requires 0<cut && cut<=n ensures result==3+%(n-%(cut-%1))";
+const UNREACHABLE_FAIL: Str = "fn run(n:u64,cut:u64)->u64 requires n<cut ensures result==(n+%3)+%(n*%99)";
+
+fn cancel_status(
+    in walk: Str,
+    in signature: Str,
+    in tick: Str,
+    in unwind: Str,
+    in late: Str,
+    expected: u64
+) -> bool {
+    let mut source = ChunkSeq::new[u8]();
+    source.extend(in CANCEL.as_bytes());
+    source.extend(in TRACE.as_bytes());
+    source.extend(in walk.as_bytes());
+    source.extend(in signature.as_bytes());
+    source.extend(in CANCEL_CATCH.as_bytes());
+    source.extend(in tick.as_bytes());
+    source.extend(in OBSERVE.as_bytes());
+    source.extend(in unwind.as_bytes());
+    source.extend(in LATE.as_bytes());
+    source.extend(in late.as_bytes());
+    source.extend(in "),}}".as_bytes());
+    if let Option::Some(text) = String::from_utf8(in source.as_slice()) {
+        file_report(in text.as_str(), BUDGET).status == expected
+    } else {
+        false
+    }
+}
+
+fn fail_verified(in signature: Str) -> bool {
+    let mut source = ChunkSeq::new[u8]();
+    source.extend(in TRACE.as_bytes());
+    source.extend(in FAIL_WALK.as_bytes());
+    source.extend(in signature.as_bytes());
+    source.extend(in FAIL_RUN.as_bytes());
+    if let Option::Some(text) = String::from_utf8(in source.as_slice()) {
+        file_report(in text.as_str(), BUDGET).status == VERIFIED
+    } else {
+        false
+    }
+}
+
+test {
+    fn test_recursive_cancel_stops_during_descent() -> bool {
+        cancel_status(
+            in DESCEND,
+            in DESCENT_RESULT,
+            in "prior+%1",
+            in "prior+%500",
+            in "prior",
+            VERIFIED
+        )
+    }
+
+    fn test_recursive_cancel_refutes_a_write_lost_before_the_cutoff() -> bool {
+        cancel_status(
+            in DESCEND,
+            in DESCENT_RESULT,
+            in "prior",
+            in "prior+%500",
+            in "prior",
+            REFUTED
+        )
+    }
+
+    fn test_recursive_cancel_skips_late_write_in_the_matched_frame() -> bool {
+        cancel_status(
+            in LATE_DESCENT,
+            in LATE_RESULT,
+            in "prior+%1",
+            in "prior+%500",
+            in "prior+%1",
+            VERIFIED
+        )
+    }
+
+    fn test_recursive_cancel_refutes_a_write_moved_above_the_guard() -> bool {
+        cancel_status(
+            in EARLY_DESCENT,
+            in LATE_RESULT,
+            in "prior+%1",
+            in "prior+%500",
+            in "prior+%1",
+            REFUTED
+        )
+    }
+
+    fn test_recursive_fail_can_catch_an_unchanged_parameter_rank() -> bool {
+        fail_verified(in REACHABLE_FAIL)
+    }
+
+    fn test_recursive_fail_returns_normally_below_the_cutoff() -> bool {
+        fail_verified(in UNREACHABLE_FAIL)
+    }
+
+    fn test_recursive_cancel_stops_during_unwind() -> bool {
+        cancel_status(
+            in UNWIND,
+            in UNWIND_RESULT,
+            in "prior",
+            in "prior+%2",
+            in "prior+%500",
+            VERIFIED
+        )
+    }
+
+    fn test_recursive_cancel_refutes_a_lost_unwind_write() -> bool {
+        cancel_status(in UNWIND, in UNWIND_RESULT, in "prior", in "prior", in "prior+%500", REFUTED)
+    }
+
+    fn test_recursive_cancel_skips_writes_after_the_unwind_guard() -> bool {
+        cancel_status(
+            in UNWIND,
+            in UNWIND_RESULT,
+            in "prior",
+            in "prior+%2",
+            in "prior+%900",
+            VERIFIED
+        )
+    }
+}

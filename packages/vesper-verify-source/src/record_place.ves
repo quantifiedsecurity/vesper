@@ -1,5 +1,8 @@
-// Enumerate acyclic typed paths. Exceptional exits retain the state at the call.
-use self::affine_state::{Arena, Inequality, combine, literal, negate, contradiction_with_receipts};
+// Enumerate typed paths, with exceptional exits retaining completed writes.
+use self::affine_state::{
+    Arena, Inequality, combine, contradiction, fresh, instantiate, literal, negate, substitute,
+    contradiction_with_receipts
+};
 use @vesper/coma::receipt_stream::Receipts;
 use self::record_layout::{Layout, Name, NO_FIELD, append};
 use self::boolean_contract::{Report, unlocated};
@@ -9,6 +12,7 @@ use @vesper/place-ir-lower::lower::L;
 use @vesper/place-ir-lower::ast::Pt;
 use @vesper/check-data::types::{TyKind, TyPass};
 const MAX_VISITS: u64 = 64;
+const MAX_RECURSIVE_DEPTH: u64 = 4;
 const RIGHT: u64 = 2;
 const READ_WORDS: u64 = 4;
 const BIND_WORDS: u64 = 5;
@@ -21,6 +25,11 @@ const CALL_WORDS: u64 = 8;
 const CALL_ARG: u64 = 3;
 const CALL_TYPE_COUNT: u64 = 6;
 const CALL_CAPABILITY: u64 = 7;
+const CALL_HEADER_WORDS: u64 = 4;
+const ARGUMENT_WORDS: u64 = 4;
+const ARGUMENT_VALUE: u64 = 1;
+const ARGUMENT_ROOT: u64 = 2;
+const ARGUMENT_PATH: u64 = 3;
 const CHECKPOINT_WORDS: u64 = 4;
 const CHECKPOINT_TYPE_COUNT: u64 = 2;
 const CHECKPOINT_CAPABILITY: u64 = 3;
@@ -54,6 +63,7 @@ copy enum Value {
     ResultWord(u64, bool),
     Guard(Inequality),
     Marker,
+    RecordLoan(u64),
     Unit,
     MissingRecordPlace
 }
@@ -62,6 +72,7 @@ copy struct Local {
     value: Value
 }
 struct Frame {
+    depth: u64,
     locals: ChunkSeq[Local],
     slots: ChunkSeq[u64],
     guard: ChunkSeq[Inequality],
@@ -81,7 +92,24 @@ pub struct Exit {
     pub error: Option[u64],
     result: Value
 }
+pub struct OutcomeContract {
+    pub outcome: Outcome,
+    pub goals: ChunkSeq[Inequality]
+}
+pub struct RecursionContracts {
+    pub template: Arena,
+    pub posts: ChunkSeq[OutcomeContract]
+}
+pub enum Recursion {
+    Concrete,
+    Sample,
+    Induction(RecursionContracts)
+}
 struct Context {
+    root: FnRow,
+    peers: ChunkSeq[u32],
+    recursion: Recursion,
+    writes: ChunkSeq[bool],
     visits: u64,
     budget: u64,
     zero: u64,
@@ -133,7 +161,7 @@ fn fork(in f: Frame) -> Frame {
     regs.extend(in f.regs.as_slice());
     let mut locals = ChunkSeq::new[Local]();
     locals.extend(in f.locals.as_slice());
-    Frame { locals: locals, slots: slots, guard: guard, keys: keys, regs: regs }
+    Frame { depth: f.depth, locals: locals, slots: slots, guard: guard, keys: keys, regs: regs }
 }
 fn named(in l: L, sym: u64, in src: Slice[u8], n: Name) -> bool {
     let mut b = ChunkSeq::new[u8]();
@@ -430,6 +458,102 @@ fn continue_with(in parent: Frame, in exit: Exit) -> Frame {
     state.guard.extend(in exit.guard.as_slice());
     state
 }
+fn recursive_arguments(
+    in l: L,
+    in src: Slice[u8],
+    in layout: Layout,
+    in state: Frame,
+    inst: InstRow
+) -> Option[ChunkSeq[u64]] {
+    let count_at = wrapping_add(inst.a, 1);
+    let count = l.program.op(count_at);
+    if l.program.tag(count_at) != Tag::Raw
+        || count > layout.slots.len()
+        || inst.n != wrapping_add(CALL_HEADER_WORDS, wrapping_mul(count, ARGUMENT_WORDS))
+        || !unit_type(in l, inst.ty)
+    {
+        return Option::None;
+    }
+    let types = wrapping_add(wrapping_add(inst.a, RIGHT), wrapping_mul(count, ARGUMENT_WORDS));
+    let cap = wrapping_add(types, 1);
+    if l.program.tag(types) != Tag::Raw
+        || l.program.op(types) != 0
+        || l.program.tag(cap) != Tag::OptName
+        || l.program.op(cap) != 0
+    {
+        return Option::None;
+    }
+    let mut values = ChunkSeq::new[u64]();
+    let mut parameter = 0u64;
+    let mut previous: Option[u32] = Option::None;
+    let mut scalar = NO_FIELD;
+    for i in 0..layout.slots.len() {
+        let slot = layout.slots.try_get(i)?;
+        if previous != Option::Some(slot.root.sym) {
+            if parameter >= count {
+                return Option::None;
+            }
+            let mode_at = wrapping_add(
+                wrapping_add(inst.a, RIGHT),
+                wrapping_mul(parameter, ARGUMENT_WORDS)
+            );
+            let value_at = wrapping_add(mode_at, ARGUMENT_VALUE);
+            let root_at = wrapping_add(mode_at, ARGUMENT_ROOT);
+            let path_at = wrapping_add(mode_at, ARGUMENT_PATH);
+            if l.program.tag(mode_at) != Tag::Raw
+                || l.program.tag(value_at) != Tag::Value
+                || l.program.tag(root_at) != Tag::OptName
+                || l.program.tag(path_at) != Tag::Path
+            {
+                return Option::None;
+            }
+            let mode = l.program.op(mode_at);
+            let value = register(in state, l.program.op(value_at));
+            if slot.writable {
+                let root = l.program.op(root_at);
+                let path = l.program.op(path_at);
+                if mode != TyPass::Inout
+                    || root == 0
+                    || path >= l.program.path_count()
+                    || l.program.path(path).n != 0
+                    || !named(in l, wrapping_sub(root, 1), in src, slot.root)
+                {
+                    return Option::None;
+                }
+                let expected = if slot.shape == NO_FIELD {
+                    Value::Word(state.slots.try_get(i)?)
+                } else {
+                    Value::RecordLoan(wrapping_sub(root, 1))
+                };
+                if value != expected {
+                    return Option::None;
+                }
+            } else {
+                if mode != TyPass::In || slot.shape != NO_FIELD {
+                    return Option::None;
+                }
+                scalar = match value {
+                    Value::Word(v) => v,
+                    _ => return Option::None,
+                };
+            }
+            parameter = wrapping_add(parameter, 1);
+            previous = Option::Some(slot.root.sym);
+        }
+        values.push(
+            if slot.writable {
+                state.slots.try_get(i)?
+            } else {
+                scalar
+            }
+        );
+    }
+    if parameter == count {
+        Option::Some(values)
+    } else {
+        Option::None
+    }
+}
 fn propagate_exit(inout exits: ChunkSeq[Exit], in exit: Exit) -> bool {
     if exits.len() >= MAX_VISITS {
         return false;
@@ -484,6 +608,311 @@ fn index(in l: L, in t: Layout, in src: Slice[u8], root: u64, path: u64, write: 
     }
     NO_FIELD
 }
+fn call_report(status: u64, in c: Context, inst: InstRow) -> Report {
+    Report {
+        status: status,
+        start: wrapping_add(c.body, wrapping_sub(inst.s0, c.base)),
+        end: wrapping_add(c.body, wrapping_sub(inst.s1, c.base))
+    }
+}
+fn related_call(in c: Context, callee: u64) -> bool {
+    if callee == widen_u64(c.root.name) {
+        return true;
+    }
+    for peer in c.peers {
+        if callee == widen_u64(peer) {
+            return true;
+        }
+    }
+    false
+}
+fn written_slots(in l: L, in src: Slice[u8], in layout: Layout) -> ChunkSeq[bool] {
+    let mut writes = ChunkSeq::new[bool]();
+    writes.resize(layout.slots.len(), false);
+    for i in 0..l.program.fn_count() {
+        let function = l.program.function(i);
+        for j in function.b0..wrapping_add(function.b0, function.bc) {
+            let block = l.program.block(j);
+            for k in block.i0..wrapping_add(block.i0, block.ic) {
+                let inst = l.program.inst(k);
+                if inst.op == Op::Write {
+                    let slot = index(in l, in layout, in src, l.program.op(inst.a), 0, true);
+                    if slot != NO_FIELD {
+                        let found = writes.try_set(slot, true);
+                    }
+                }
+            }
+        }
+    }
+    writes
+}
+fn fresh_word(
+    inout a: Arena,
+    inout guard: ChunkSeq[Inequality],
+    zero: u64,
+    top: u64
+) -> Option[u64] {
+    let word = fresh(inout a)?;
+    guard.push(Inequality { lhs: zero, rhs: word, strict: false });
+    guard.push(Inequality { lhs: word, rhs: top, strict: false });
+    Option::Some(word)
+}
+fn abstract_outcomes(
+    in layout: Layout,
+    inout a: Arena,
+    in c: Context,
+    in state: Frame,
+    in slots: ChunkSeq[u64],
+    in contracts: RecursionContracts,
+    inout outcomes: ChunkSeq[Exit]
+) -> bool {
+    let mut common = ChunkSeq::new[Inequality]();
+    common.extend(in state.guard.as_slice());
+    let mut current = ChunkSeq::new[u64]();
+    for i in 0..slots.len() {
+        let value = if c.writes.try_get(i).unwrap_or(false) {
+            match fresh_word(inout a, inout common, c.zero, c.top) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            }
+        } else {
+            slots.try_get(i).unwrap_or(NO_FIELD)
+        };
+        current.push(value);
+    }
+    let error = if layout.scalar_error {
+        match fresh_word(inout a, inout common, c.zero, c.top) {
+            Option::Some(v) => Option::Some(v),
+            Option::None => return false,
+        }
+    } else {
+        Option::None
+    };
+    let mut arguments = ChunkSeq::new[u64]();
+    arguments.extend(in slots.as_slice());
+    arguments.extend(in current.as_slice());
+    arguments.push(error.unwrap_or(c.zero));
+    let mut kinds = ChunkSeq::new[Outcome]();
+    kinds.push(Outcome::AffineNormal);
+    if layout.marker != Option::None {
+        kinds.push(Outcome::AffineFailed);
+    }
+    if layout.cancel {
+        kinds.push(Outcome::AffineCancelled);
+    }
+    // Each outcome is a separate path, so its symbolic words are independent
+    // of the other alternatives even though they share column numbers.
+    for kind in kinds {
+        let mut guard = ChunkSeq::new[Inequality]();
+        guard.extend(in common.as_slice());
+        let mut written = ChunkSeq::new[u64]();
+        written.extend(in current.as_slice());
+        for contract in contracts.posts {
+            if contract.outcome == kind {
+                for goal in contract.goals {
+                    let (lhs, rhs) = match (
+                        instantiate(in contracts.template, goal.lhs, inout a, in arguments),
+                        instantiate(in contracts.template, goal.rhs, inout a, in arguments)
+                    ) {
+                        (Option::Some(x), Option::Some(y)) => (x, y),
+                        _ => return false,
+                    };
+                    guard.push(Inequality { lhs: lhs, rhs: rhs, strict: goal.strict });
+                }
+            }
+        }
+        outcomes.push(Exit {
+            slots: written,
+            guard: guard,
+            outcome: kind,
+            error: if kind == Outcome::AffineFailed {
+                error
+            } else {
+                Option::None
+            },
+            result: Value::Unit
+        });
+    }
+    true
+}
+fn recursive_call(
+    in l: L,
+    in src: Slice[u8],
+    in layout: Layout,
+    inout a: Arena,
+    in pre: ChunkSeq[Inequality],
+    inout tape: Receipts,
+    inout c: Context,
+    inout exits: ChunkSeq[Exit],
+    in state: Frame,
+    after: Cursor,
+    inst: InstRow
+) -> Report {
+    let rank = match layout.rank {
+        Option::Some(r) => r,
+        Option::None => return call_report(INVALID, in c, inst),
+    };
+    let slots = match recursive_arguments(in l, in src, in layout, in state, inst) {
+        Option::Some(v) => v,
+        Option::None => return call_report(INVALID, in c, inst),
+    };
+    if state.depth >= MAX_RECURSIVE_DEPTH {
+        let status = contradiction_with_receipts(
+            in a,
+            in pre,
+            in state.guard,
+            Option::None,
+            in src[rank.start..rank.end],
+            c.budget,
+            inout tape
+        );
+        if status == VERIFIED {
+            return unlocated(VERIFIED);
+        }
+        return call_report(UNKNOWN, in c, inst);
+    }
+    let current = state.slots.try_get(rank.slot).unwrap_or(NO_FIELD);
+    let next = slots.try_get(rank.slot).unwrap_or(NO_FIELD);
+    let nondecrease = Inequality { lhs: current, rhs: next, strict: false };
+    let decrease = contradiction_with_receipts(
+        in a,
+        in pre,
+        in state.guard,
+        Option::Some(nondecrease),
+        in src[rank.start..rank.end],
+        c.budget,
+        inout tape
+    );
+    if decrease != VERIFIED {
+        return Report { status: decrease, start: rank.start, end: rank.end };
+    }
+    // Word bounds hold for the evaluated, checked operands. Re-establish the
+    // source preconditions with the actual recursive arguments and loans.
+    for i in wrapping_mul(layout.slots.len(), 2)..pre.len() {
+        let goal = match pre.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => return call_report(INVALID, in c, inst),
+        };
+        let (lhs, rhs) = match (
+            substitute(inout a, goal.lhs, in slots),
+            substitute(inout a, goal.rhs, in slots)
+        ) {
+            (Option::Some(x), Option::Some(y)) => (x, y),
+            _ => return call_report(UNKNOWN, in c, inst),
+        };
+        let status = contradiction_with_receipts(
+            in a,
+            in pre,
+            in state.guard,
+            Option::Some(negate(Inequality { lhs: lhs, rhs: rhs, strict: goal.strict })),
+            in src,
+            c.budget,
+            inout tape
+        );
+        if status != VERIFIED {
+            return call_report(status, in c, inst);
+        }
+    }
+    let mut outcomes = ChunkSeq::new[Exit]();
+    match c.recursion {
+        Recursion::Induction(contracts) => {
+            if !abstract_outcomes(
+                in layout,
+                inout a,
+                in c,
+                in state,
+                in slots,
+                in contracts,
+                inout outcomes
+            ) {
+                return call_report(UNKNOWN, in c, inst);
+            }
+        },
+        _ => {
+            let callee = match graph(in l, wrapping_u32(l.program.op(inst.a))) {
+                Option::Some(v) => v,
+                Option::None => return call_report(INVALID, in c, inst),
+            };
+            let mut child = fork(in state);
+            child.depth = wrapping_add(state.depth, 1);
+            child.slots.clear();
+            child.slots.extend(in slots.as_slice());
+            child.keys.clear();
+            child.regs.clear();
+            child.locals.clear();
+            let checked = walk(
+                in l,
+                in src,
+                in layout,
+                inout a,
+                in pre,
+                inout tape,
+                inout c,
+                inout outcomes,
+                sink child,
+                Cursor {
+                    function: callee,
+                    block: 0,
+                    offset: 0,
+                    caught: false,
+                    owner: callee.name,
+                    result: ResultKind::ReturnsUnit
+                }
+            );
+            if checked.status != VERIFIED {
+                // A sibling body is projected at a different offset. Report
+                // its failing concrete path at the calling expression.
+                if callee.name != c.root.name {
+                    return call_report(checked.status, in c, inst);
+                }
+                return checked;
+            }
+        }
+    }
+    for outcome in outcomes {
+        let mut resumed = continue_with(in state, in outcome);
+        for i in 0..layout.slots.len() {
+            if let Option::Some(slot) = layout.slots.try_get(i) {
+                if !slot.writable
+                    && !resumed.slots.try_set(i, state.slots.try_get(i).unwrap_or(NO_FIELD))
+                {
+                    return call_report(INVALID, in c, inst);
+                }
+            }
+        }
+        if outcome.outcome == Outcome::AffineFailed || outcome.outcome == Outcome::AffineCancelled {
+            if exits.len() >= MAX_VISITS {
+                return call_report(UNKNOWN, in c, inst);
+            }
+            exits.push(Exit {
+                slots: resumed.slots,
+                guard: resumed.guard,
+                outcome: outcome.outcome,
+                error: outcome.error,
+                result: Value::Unit
+            });
+            continue;
+        }
+        resumed.keys.push(widen_u64(inst.dest));
+        resumed.regs.push(Value::Unit);
+        let status = walk(
+            in l,
+            in src,
+            in layout,
+            inout a,
+            in pre,
+            inout tape,
+            inout c,
+            inout exits,
+            sink resumed,
+            after
+        );
+        if status.status != VERIFIED {
+            return status;
+        }
+    }
+    unlocated(VERIFIED)
+}
 fn walk(
     in l: L,
     in src: Slice[u8],
@@ -497,6 +926,13 @@ fn walk(
     cursor: Cursor
 ) -> Report {
     let fun = cursor.function;
+    if let Recursion::Sample = c.recursion {
+        // A sampled run only supplies concrete counterexamples. Drop infeasible
+        // branches before they exhaust its shared traversal budget.
+        if contradiction(in a, in pre, in f.guard, Option::None, c.budget) == VERIFIED {
+            return unlocated(VERIFIED);
+        }
+    }
     if c.visits >= MAX_VISITS || cursor.block >= fun.bc {
         return unlocated(UNKNOWN);
     }
@@ -511,6 +947,23 @@ fn walk(
         let root = l.program.op(at);
         if inst.fallible != 0 && inst.op != Op::Binary {
             return unlocated(INVALID);
+        }
+        if inst.op == Op::Call && l.program.tag(at) == Tag::Name && related_call(in c, root) {
+            let mut after = cursor;
+            after.offset = wrapping_add(wrapping_sub(j, block.i0), 1);
+            return recursive_call(
+                in l,
+                in src,
+                in layout,
+                inout a,
+                in pre,
+                inout tape,
+                inout c,
+                inout exits,
+                in state,
+                after,
+                inst
+            );
         }
         if inst.op == Op::Exit {
             if inst.n != EXIT_WORDS
@@ -607,7 +1060,10 @@ fn walk(
             for exit in handled {
                 if exit.outcome == Outcome::AffineCancelled
                     || exit.outcome == Outcome::AffineReturned
+                    || (exit.outcome == Outcome::AffineFailed && exit.error == Option::None)
                 {
+                    // This handler catches only Fail[u64]. A recursive callee
+                    // can also escape with the routine's marker-typed failure.
                     if !propagate_exit(inout exits, in exit) {
                         return unlocated(UNKNOWN);
                     }
@@ -708,6 +1164,28 @@ fn walk(
             && l.program.op(wrapping_add(at, CALL_ARG)) == 0
         {
             let word = self::place_word::typed_width(in l, widen_u64(inst.ty)) == WORD_BITS;
+            let path = l.program.op(first);
+            if !word
+                && layout.rank != Option::None
+                && l.program.op(second) == TyPass::Inout
+                && path < l.program.path_count()
+                && l.program.path(path).n == 0
+            {
+                let mut loan = false;
+                for slot in layout.slots {
+                    if slot.writable
+                        && slot.shape != NO_FIELD
+                        && named(in l, root, in src, slot.root)
+                    {
+                        loan = true;
+                    }
+                }
+                if loan {
+                    state.keys.push(widen_u64(inst.dest));
+                    state.regs.push(Value::RecordLoan(root));
+                    continue;
+                }
+            }
             if !word && !result_type(in l, inst.ty) {
                 return unlocated(INVALID);
             }
@@ -1046,11 +1524,13 @@ pub fn check(
     inout exits: ChunkSeq[Exit]
 ) -> Report {
     let mut tape = @vesper/coma::receipt_stream::disabled();
+    let peers = ChunkSeq::new[Name]();
     check_with_receipts(
         in l,
         in src,
         in layout,
         function,
+        in peers,
         inout a,
         in pre,
         in entry,
@@ -1060,7 +1540,8 @@ pub fn check(
         base,
         body,
         inout exits,
-        inout tape
+        inout tape,
+        Recursion::Concrete
     )
 }
 
@@ -1069,6 +1550,7 @@ pub fn check_with_receipts(
     in src: Slice[u8],
     in layout: Layout,
     function: Name,
+    in peer_names: ChunkSeq[Name],
     inout a: Arena,
     in pre: ChunkSeq[Inequality],
     in entry: ChunkSeq[u64],
@@ -1078,13 +1560,20 @@ pub fn check_with_receipts(
     base: u64,
     body: u64,
     inout exits: ChunkSeq[Exit],
-    inout tape: Receipts
+    inout tape: Receipts,
+    sink recursion: Recursion
 ) -> Report {
     let mut root: Option[FnRow] = Option::None;
+    let mut peers = ChunkSeq::new[u32]();
     for i in 0..l.program.fn_count() {
         let f = l.program.function(i);
         if named(in l, widen_u64(f.name), in src, function) {
             root = Option::Some(f);
+        }
+        for peer in peer_names {
+            if named(in l, widen_u64(f.name), in src, peer) {
+                peers.push(f.name);
+            }
         }
     }
     let fun = match root {
@@ -1093,14 +1582,43 @@ pub fn check_with_receipts(
     };
     let mut slots = ChunkSeq::new[u64]();
     slots.extend(in entry.as_slice());
+    let mut guard = ChunkSeq::new[Inequality]();
+    if let Recursion::Sample = recursion {
+        let rank = match layout.rank {
+            Option::Some(v) => v,
+            Option::None => return unlocated(INVALID),
+        };
+        let word = entry.try_get(rank.slot).unwrap_or(NO_FIELD);
+        // The concrete affine witness search samples 0 and 1. Check both
+        // complete executions even when the general walk reaches its cutoff.
+        let one_call = literal(inout a, 1);
+        guard.push(Inequality { lhs: word, rhs: one_call, strict: false });
+    }
     let f = Frame {
+        depth: 0,
         locals: ChunkSeq::new[Local](),
         slots: slots,
-        guard: ChunkSeq::new[Inequality](),
+        guard: guard,
         keys: ChunkSeq::new[u64](),
         regs: ChunkSeq::new[Value]()
     };
-    let mut c = Context { visits: 0, budget: budget, zero: zero, top: top, base: base, body: body };
+    let writes = if let Recursion::Induction(_) = recursion {
+        written_slots(in l, in src, in layout)
+    } else {
+        ChunkSeq::new[bool]()
+    };
+    let mut c = Context {
+        root: fun,
+        peers: peers,
+        recursion: recursion,
+        writes: writes,
+        visits: 0,
+        budget: budget,
+        zero: zero,
+        top: top,
+        base: base,
+        body: body
+    };
     walk(
         in l,
         in src,

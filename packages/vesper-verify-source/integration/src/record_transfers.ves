@@ -1,5 +1,5 @@
 use @vesper/verify-source::boolean_contract::{file_report, Report};
-use @vesper/coma::contract::{VERIFIED, REFUTED, INVALID};
+use @vesper/coma::contract::{VERIFIED, REFUTED, INVALID, UNKNOWN};
 const SEARCH_BUDGET: u64 = 4096;
 const DECLS: Str = "copy struct Account {balance:u64,id:u64} copy struct InsufficientFunds {} ";
 const SIGNATURE: Str = "pub fn transfer_checked(inout src:Account,inout dst:Account,amount:u64)->Unit eff [Fail[InsufficientFunds]] ";
@@ -17,6 +17,30 @@ const CATCH_FORWARDED_PAYLOAD: Str = "fn recover(inout cell:u64,inout observed:u
 // of std/core errdefer. Cancel may abort inside cleanup before re-raising.
 const CLEANUP_HEAD: Str = "effect Cancel {fn check()->Unit;} fn staged(inout cell:u64,inout trace:u64,payload:u64,limit:u64)->Unit eff [Fail[u64],Cancel] requires 0<payload ensures cell==payload && trace==limit try_ensures Fail[u64](code) => cell==payload && trace==payload && code==payload try_ensures Cancel => cell==payload && trace==payload {trace=0;let outcome:Result[u64,u64]=handle Fail[u64] in {cell=payload;if payload<limit {Fail::raise(payload);} limit} with {return value=>Result::Ok(value),raise(error,_)=>Result::Err(error),};match outcome {Result::Ok(committed)=>{trace=committed;},Result::Err(reason)=>{";
 const CLEANUP_TAIL: Str = "Fail::raise(reason);},};}";
+const RECURSIVE_TRANSFER: Str = "copy struct Trace {written:u64,unwind:u64,steps:u64} effect Cancel {fn check()->Unit;} fn staged(inout trace:Trace,rank:u64,payload:u64,fail:u64)->Unit eff [Fail[u64],Cancel] requires 0<payload requires trace.steps.view()+rank.view()<=u64::MAX.view() ";
+const RECURSIVE_CONTRACTS: Str = "decreases rank ensures trace.written==payload && trace.unwind==payload && trace.steps.view()==old(trace.steps).view()+rank.view() try_ensures Fail[u64](code) => trace.written==payload && code==payload && trace.unwind==old(trace.unwind) && trace.steps.view()==old(trace.steps).view()+rank.view() try_ensures Cancel => trace.written==payload && trace.unwind==old(trace.unwind) && trace.steps.view()==old(trace.steps).view()+rank.view() ";
+const RECURSIVE_BOUND: Str = "requires rank<3 ";
+const MUTATION_BOUND: Str = "requires rank<2 ";
+const RECURSIVE_DESCENT: Str = "trace.steps=trace.steps+1;staged(trace,rank-1,payload,fail);";
+const RECURSIVE_BASE: Str = "trace.written=payload;Cancel::check();";
+
+fn recursive_transfer(in bound: Str, in descend: Str, in body: Str, in error: Str) -> Report {
+    let mut source = ChunkSeq::new[u8]();
+    source.extend(in RECURSIVE_TRANSFER.as_bytes());
+    source.extend(in bound.as_bytes());
+    source.extend(in RECURSIVE_CONTRACTS.as_bytes());
+    source.extend(in "{if 0<rank {".as_bytes());
+    source.extend(in descend.as_bytes());
+    source.extend(in "trace.unwind=payload;return;}".as_bytes());
+    source.extend(in body.as_bytes());
+    source.extend(in "if 0<fail {Fail::raise(".as_bytes());
+    source.extend(in error.as_bytes());
+    source.extend(in ");} trace.unwind=payload;}".as_bytes());
+    match String::from_utf8(in source.as_slice()) {
+        Option::Some(value) => file_report(in value.as_str(), SEARCH_BUDGET),
+        Option::None => Report { status: INVALID, start: 0, end: 0 },
+    }
+}
 fn cleanup(in statements: Str) -> Report {
     let mut source = ChunkSeq::new[u8]();
     source.extend(in CLEANUP_HEAD.as_bytes());
@@ -60,6 +84,93 @@ fn transfer(in pres: Str, in exceptional: Str, in before_raise: Str, in updates:
     }
 }
 test {
+    fn test_recursive_abort_preserves_writes_and_skips_unwind() -> bool {
+        recursive_transfer(
+            in RECURSIVE_BOUND,
+            in RECURSIVE_DESCENT,
+            in RECURSIVE_BASE,
+            in "payload"
+        )
+            .status
+            == VERIFIED
+    }
+    fn test_recursive_cancel_refutes_checkpoint_moved_before_write() -> bool {
+        recursive_transfer(
+            in MUTATION_BOUND,
+            in RECURSIVE_DESCENT,
+            in "Cancel::check();trace.written=payload;",
+            in "payload"
+        )
+            .status
+            == REFUTED
+    }
+    fn test_recursive_abort_refutes_lost_descent_write() -> bool {
+        recursive_transfer(
+            in MUTATION_BOUND,
+            in "staged(trace,rank-1,payload,fail);trace.steps=trace.steps+1;",
+            in RECURSIVE_BASE,
+            in "payload"
+        )
+            .status
+            == REFUTED
+    }
+    fn test_recursive_abort_refutes_write_before_unwind() -> bool {
+        recursive_transfer(
+            in MUTATION_BOUND,
+            in "trace.steps=trace.steps+1;trace.unwind=payload;staged(trace,rank-1,payload,fail);",
+            in RECURSIVE_BASE,
+            in "payload"
+        )
+            .status
+            == REFUTED
+    }
+    fn test_recursive_fail_refutes_wrong_payload() -> bool {
+        recursive_transfer(in MUTATION_BOUND, in RECURSIVE_DESCENT, in RECURSIVE_BASE, in "0u64")
+            .status
+            == REFUTED
+    }
+    fn test_recursive_call_refutes_unsatisfied_precondition() -> bool {
+        recursive_transfer(
+            in MUTATION_BOUND,
+            in "trace.steps=trace.steps+1;staged(trace,rank-1,0u64,fail);",
+            in RECURSIVE_BASE,
+            in "payload"
+        )
+            .status
+            == REFUTED
+    }
+    fn test_recursive_decrease_refutes_same_rank() -> bool {
+        recursive_transfer(
+            in RECURSIVE_BOUND,
+            in "staged(trace,rank,payload,fail);",
+            in RECURSIVE_BASE,
+            in "payload"
+        )
+            .status
+            == REFUTED
+    }
+    fn test_recursive_abort_induction_preserves_writes_at_arbitrary_rank() -> bool {
+        recursive_transfer(in "", in RECURSIVE_DESCENT, in RECURSIVE_BASE, in "payload").status
+            == VERIFIED
+    }
+    fn test_recursive_abort_induction_replays_a_concrete_lost_write() -> bool {
+        recursive_transfer(
+            in "",
+            in "staged(trace,rank-1,payload,fail);trace.steps=trace.steps+1;",
+            in RECURSIVE_BASE,
+            in "payload"
+        )
+            .status
+            == REFUTED
+    }
+    fn test_recursive_induction_preserves_an_unwritten_loan_field() -> bool {
+        let source = "copy struct Trace {token:u64,written:u64} fn staged(inout trace:Trace,rank:u64,payload:u64)->Unit requires trace.token==payload decreases rank ensures trace.written==payload {if 0<rank {staged(trace,rank-1,payload);trace.written=trace.token;return;}trace.written=payload;}";
+        file_report(in source, SEARCH_BUDGET).status == VERIFIED
+    }
+    fn test_recursive_induction_keeps_a_mutated_field_abstract_without_its_contract() -> bool {
+        let source = "copy struct Trace {written:u64,flag:u64} fn staged(inout trace:Trace,rank:u64,payload:u64)->Unit requires 0<payload decreases rank ensures trace.written==payload {if 0<rank {staged(trace,rank-1,payload);if trace.flag<1 {trace.written=0;};return;}trace.flag=1;trace.written=payload;}";
+        file_report(in source, SEARCH_BUDGET).status == UNKNOWN
+    }
     fn test_caught_raise_preserves_writes_and_continues() -> bool {
         handled(
             in "ensures value==payload && after==payload ",

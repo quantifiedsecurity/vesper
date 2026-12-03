@@ -769,7 +769,7 @@ fn observed_postcondition(
     witness: WordWitness
 ) -> Option[bool] {
     let bits = wrapping_mul(witness.arity, witness.width);
-    let mut graph = fresh_graph(witness.width, bits, false)?;
+    let mut graph = fresh_graph(witness.width, bits, false, p.induction_query)?;
     graph.allow_result = true;
     for i in 0..witness.width {
         let bit = wrapping_shr_u64(witness.result, wrapping_u32(i)) & 1;
@@ -795,8 +795,13 @@ fn observed_postcondition(
     self::word_replay::evaluate_predicate(witness, in graph.g, root?)
 }
 
-fn fresh_graph(width: u64, bits: u64, signed: bool) -> Option[WordGraph] {
-    if bits > MAX_WORD_INPUT_BITS {
+fn fresh_graph(width: u64, bits: u64, signed: bool, induction: bool) -> Option[WordGraph] {
+    let capacity = if induction {
+        MAX_WORD_INDUCTION_INPUT_BITS
+    } else {
+        MAX_WORD_INPUT_BITS
+    };
+    if bits > capacity {
         return Option::None;
     }
     // The constant wire x & !x requires a wire even when there are no parameters.
@@ -841,7 +846,7 @@ fn scoped_assertions(
         if !take(inout p, k_l_paren()) || checked >= MAX_CLAUSES {
             return unlocated(INVALID);
         }
-        let mut local = match fresh_graph(width, bits, signed) {
+        let mut local = match fresh_graph(width, bits, signed, p.induction_query) {
             Option::Some(v) => v,
             Option::None => return unlocated(INVALID),
         };
@@ -999,6 +1004,31 @@ pub fn verify_with_evidence(
         inout evidence
     );
     if report.status != UNKNOWN || slice_joins != SliceJoins::UsedSliceJoin || budget == 0 {
+        if !proof
+            && budget != 0
+            && name.len() != 0
+            && (report.status == INVALID || report.status == UNKNOWN)
+        {
+            if let Option::Some(induction) = self::recursive_handler_invariant::verify(
+                inout p,
+                in src,
+                declaration_token,
+                budget,
+                cursor,
+                inout receipts
+            ) {
+                if induction.status == VERIFIED {
+                    p.pos = induction.after;
+                    p.last_end = induction.end;
+                    self::boolean_contract::erase_span(
+                        inout erased,
+                        induction.clause_start,
+                        induction.clause_end
+                    );
+                }
+                return (name, unlocated(induction.status));
+            }
+        }
         return (name, report);
     }
     // Unfold once if the factored VC exhausts proof search. The second
@@ -1081,7 +1111,7 @@ fn verify_with_joins(
     if signed && p.option_result {
         return (name, invalid);
     }
-    let mut w = match fresh_graph(width, bits, signed) {
+    let mut w = match fresh_graph(width, bits, signed, p.induction_query) {
         Option::Some(v) => v,
         Option::None => return (name, invalid),
     };
@@ -1563,12 +1593,17 @@ fn verify_with_joins(
             if given {
                 continue;
             }
+            // A fixed input may make this outcome unreachable even when
+            // the postcondition on its provisional result is false.
             if @vesper/sundance::word_range::implied(
                 in w.g,
                 in local,
                 goal.unconditional_wire,
                 budget
-            ) {
+            )
+                || (goal.activation != opposite(falsity)
+                    && @vesper/sundance::word_range::implied(in w.g, in local, goal.wire, budget))
+            {
                 continue;
             }
             if pre != source_pre {

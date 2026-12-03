@@ -389,6 +389,108 @@ pub fn false_wire(inputs: u64, in left: ChunkSeq[u64], in right: ChunkSeq[u64]) 
     Option::Some(wrapping_mul(wrapping_add(inputs, 1), self::quantified::LITERAL_RADIX))
 }
 
+fn word_from_literals(in bits: ChunkSeq[u64], zero: u64) -> Option[u64] {
+    if bits.len() == 0 || bits.len() > MAX_WIDTH {
+        return Option::None;
+    }
+    let mut value = 0u64;
+    for i in 0..bits.len() {
+        let wire = bits.try_get(i)?;
+        if wire == negate(zero) {
+            value = value | wrapping_shl_u64(1, wrapping_u32(i));
+        } else if wire != zero {
+            return Option::None;
+        }
+    }
+    Option::Some(value)
+}
+
+pub fn literal_arithmetic(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    multiply: bool
+) -> Option[ChunkSeq[u64]] {
+    let zero = false_wire(inputs, in left, in right)?;
+    let x = word_from_literals(in a, zero)?;
+    let y = word_from_literals(in b, zero)?;
+    let mut value = if multiply {
+        wrapping_mul(x, y)
+    } else {
+        wrapping_add(x, y)
+    };
+    if !valid_words(inputs, in left, in right, in a, in b, in a) {
+        return Option::None;
+    }
+    let mut bits = ChunkSeq::new[u64]();
+    for _ in 0..a.len() {
+        bits.push(if value & 1 == 0 { zero } else { negate(zero) });
+        value = value >>% 1;
+    }
+    Option::Some(bits)
+}
+
+// Zero is the additive identity. Doubling an identical word shifts its bits
+// one position, discarding its old most significant bit at this width.
+pub fn simple_sum(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64]
+) -> Option[ChunkSeq[u64]] {
+    let zero = false_wire(inputs, in left, in right)?;
+    let mut a_zero = true;
+    let mut b_zero = true;
+    let mut same = true;
+    if a.len() == 0 || a.len() > MAX_WIDTH || a.len() != b.len() {
+        return Option::None;
+    }
+    for i in 0..a.len() {
+        let x = at(in a, i);
+        let y = at(in b, i);
+        a_zero = a_zero && x == zero;
+        b_zero = b_zero && y == zero;
+        same = same && x == y;
+        if !a_zero && !b_zero && !same {
+            return Option::None;
+        }
+    }
+    if !valid_words(inputs, in left, in right, in a, in b, in a) {
+        return Option::None;
+    }
+    let mut result = ChunkSeq::new[u64]();
+    if a_zero {
+        result.extend(in b.as_slice());
+    } else if b_zero {
+        result.extend(in a.as_slice());
+    } else {
+        result.push(zero);
+        result.extend(in a[0..wrapping_sub(a.len(), 1)]);
+    }
+    Option::Some(result)
+}
+
+pub fn literal_predicate(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    less: bool
+) -> Option[u64] {
+    let zero = false_wire(inputs, in left, in right)?;
+    let x = word_from_literals(in a, zero)?;
+    let y = word_from_literals(in b, zero)?;
+    if !valid_words(inputs, in left, in right, in a, in b, in a) {
+        return Option::None;
+    }
+    let holds = if less { x < y } else { x == y };
+    Option::Some(if holds { negate(zero) } else { zero })
+}
+
 fn known_value(in values: ChunkSeq[Option[bool]], inputs: u64, wire: u64) -> Option[bool] {
     let variable = wire / self::quantified::LITERAL_RADIX;
     let first_gate = checked_add_u64(inputs, 1)?;
@@ -1050,6 +1152,45 @@ pub fn rewrite_bitwise(
 }
 
 test {
+    fn test_literal_arithmetic_and_symbolic_doubling() -> bool {
+        let mut left = ChunkSeq::new[u64]();
+        let mut right = ChunkSeq::new[u64]();
+        left.push(2);
+        right.push(3);
+        let mut three = ChunkSeq::new[u64]();
+        three.resize(2, 5u64);
+        let mut two = ChunkSeq::new[u64]();
+        two.push(4);
+        two.push(5);
+        let product = literal_arithmetic(1, in left, in right, in three, in three, true);
+        let sum = literal_arithmetic(1, in left, in right, in three, in three, false);
+        let Option::Some(product) = product else {
+            return false;
+        };
+        let Option::Some(sum) = sum else {
+            return false;
+        };
+        if product.try_get(0) != Option::Some(5u64)
+            || product.try_get(1) != Option::Some(4u64)
+            || sum.try_get(0) != Option::Some(4u64)
+            || sum.try_get(1) != Option::Some(5u64)
+            || literal_predicate(1, in left, in right, in two, in three, true) != Option::Some(5u64)
+        {
+            return false;
+        }
+        let changed = two.try_set(0, 2);
+        let Option::Some(double) = simple_sum(1, in left, in right, in two, in two) else {
+            return false;
+        };
+        if let Option::Some(_) = literal_arithmetic(1, in left, in right, in two, in three, true) {
+            return false;
+        }
+        changed
+            && double.try_get(0) == Option::Some(4u64)
+            && double.try_get(1) == Option::Some(2u64)
+            && literal_predicate(1, in left, in right, in two, in three, true) == Option::None
+    }
+
     fn test_ground_constant_checked_gate_order() -> bool {
         let mut left = ChunkSeq::new[u64]();
         let mut right = ChunkSeq::new[u64]();

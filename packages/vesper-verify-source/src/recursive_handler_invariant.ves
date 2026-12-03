@@ -1,0 +1,679 @@
+// Prove a caller postcondition inductive across a cycle of scalar tail calls.
+// The seed and each phase's transition use the ordinary checked proof paths.
+use @vesper/front::kinds::{k_eof, k_lower, k_upper, k_int, k_suffixed_int};
+use @vesper/front::lex::{token_sym, token_end, trivia_kind};
+use @vesper/front::util::{w32, push_decimal};
+use @vesper/check-collect::checked_collects_clean;
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper/coma::contract::{VERIFIED, VACUOUS, UNKNOWN, INVALID};
+use @vesper/coma::receipt_stream::{Receipts, ReceiptCursor, rewind};
+use self::boolean_contract::{
+    Parser, advance, kind, spells, take_word, erase_span, file_report_with_receipts
+};
+
+const WORD: Str = "u64";
+const PRE: Str = "requires";
+const POST: Str = "ensures";
+const RESULT: Str = "result";
+const RANK: Str = "vesper_induction_rank";
+const STATE: Str = "vesper_induction_state";
+const PHASE: Str = "vesper_induction_phase";
+
+copy struct Span {
+    start: u64,
+    end: u64
+}
+struct Parameters {
+    names: ChunkSeq[u32],
+    end: u64
+}
+struct Caller {
+    name: u32,
+    start: u64,
+    end: u64,
+    after: u64,
+    signature_end: u64,
+    parameters_end: u64,
+    effect: u32,
+    helper: u32,
+    entry: Span,
+    call_end: u64,
+    arity: u64,
+    rank_argument: Span,
+    seed: Span,
+    clauses: Span,
+    assumed: ChunkSeq[u8],
+    handle_start: u64
+}
+copy struct Helper {
+    name: u32,
+    spelling: Span,
+    next: u32,
+    header: Span,
+    prefix: Span
+}
+struct Induction {
+    caller: Caller,
+    base: String,
+    effect: Span,
+    phases: ChunkSeq[Helper]
+}
+pub copy struct Outcome {
+    pub status: u64,
+    pub after: u64,
+    pub end: u64,
+    pub clause_start: u64,
+    pub clause_end: u64
+}
+
+fn start(in p: Parser) -> u64 {
+    w32(in p.tokens.start, p.pos)
+}
+
+fn identifier(inout p: Parser, expected: u8) -> Option[u32] {
+    if kind(in p) != expected {
+        return Option::None;
+    }
+    let id = token_sym(in p.tokens, p.pos);
+    advance(inout p);
+    Option::Some(id)
+}
+
+fn take_name(inout p: Parser, expected: u32, tag: u8) -> bool {
+    identifier(inout p, tag) == Option::Some(expected)
+}
+
+fn contains(in names: ChunkSeq[u32], id: u32) -> bool {
+    for known in names {
+        if known == id {
+            return true;
+        }
+    }
+    false
+}
+
+fn parameters(inout p: Parser, in src: Slice[u8]) -> Option[Parameters] {
+    if !take_word(inout p, in src, in "(") {
+        return Option::None;
+    }
+    let mut names = ChunkSeq::new[u32]();
+    let mut end = p.last_end;
+    loop {
+        if take_word(inout p, in src, in ")") {
+            break;
+        }
+        let explicit_in = take_word(inout p, in src, in "in");
+        let name = identifier(inout p, k_lower())?;
+        if contains(in names, name)
+            || !take_word(inout p, in src, in ":")
+            || !take_word(inout p, in src, in WORD)
+        {
+            return Option::None;
+        }
+        names.push(name);
+        end = p.last_end;
+        if !take_word(inout p, in src, in ",") {
+            if !take_word(inout p, in src, in ")") {
+                return Option::None;
+            }
+            break;
+        }
+    }
+    Option::Some(Parameters { names: names, end: end })
+}
+
+fn close(inout p: Parser, in src: Slice[u8]) -> bool {
+    let mut depth = 1u64;
+    while kind(in p) != k_eof() {
+        if take_word(inout p, in src, in "{") {
+            depth = wrapping_add(depth, 1);
+        } else if take_word(inout p, in src, in "}") {
+            depth = wrapping_sub(depth, 1);
+            if depth == 0 {
+                return true;
+            }
+        } else {
+            advance(inout p);
+        }
+    }
+    false
+}
+
+fn caller(inout p: Parser, in src: Slice[u8]) -> Option[Caller] {
+    let first = start(in p);
+    let public = take_word(inout p, in src, in "pub");
+    if !take_word(inout p, in src, in "fn") {
+        return Option::None;
+    }
+    let name = identifier(inout p, k_lower())?;
+    let params = parameters(inout p, in src)?;
+    if !take_word(inout p, in src, in "->") || !take_word(inout p, in src, in WORD) {
+        return Option::None;
+    }
+    let signature_end = p.last_end;
+    let clause_start = start(in p);
+    let mut assumed = ChunkSeq::new[u8]();
+    while spells(in p, in src, in PRE) || spells(in p, in src, in POST) {
+        let post = spells(in p, in src, in POST);
+        advance(inout p);
+        if post {
+            assumed.extend(in " requires ".as_bytes());
+        }
+        while kind(in p) != k_eof()
+            && !spells(in p, in src, in "{")
+            && !spells(in p, in src, in PRE)
+            && !spells(in p, in src, in POST)
+        {
+            if post && (spells(in p, in src, in "forall") || spells(in p, in src, in "exists")) {
+                return Option::None;
+            }
+            let at = start(in p);
+            let result = spells(in p, in src, in RESULT);
+            advance(inout p);
+            if post {
+                if result {
+                    assumed.extend(in STATE.as_bytes());
+                } else {
+                    assumed.extend(in src[at..p.last_end]);
+                }
+                // Preserve adjacent tokens, including the `==>` spelling.
+                assumed.extend(in src[p.last_end..start(in p)]);
+            }
+        }
+    }
+    let clause_end = start(in p);
+    if assumed.len() == 0 || !take_word(inout p, in src, in "{") {
+        return Option::None;
+    }
+    let handle_start = start(in p);
+    if !take_word(inout p, in src, in "handle") {
+        return Option::None;
+    }
+    let effect = identifier(inout p, k_upper())?;
+    if !take_word(inout p, in src, in "state") {
+        return Option::None;
+    }
+    identifier(inout p, k_lower())?;
+    if !take_word(inout p, in src, in "=") {
+        return Option::None;
+    }
+    let seed_start = start(in p);
+    while kind(in p) != k_eof() && !spells(in p, in src, in "in") {
+        if spells(in p, in src, in "{") || spells(in p, in src, in "}") {
+            return Option::None;
+        }
+        advance(inout p);
+    }
+    let seed_end = p.last_end;
+    if seed_end <= seed_start
+        || !take_word(inout p, in src, in "in")
+        || !take_word(inout p, in src, in "{")
+    {
+        return Option::None;
+    }
+    let entry_start = start(in p);
+    let helper = identifier(inout p, k_lower())?;
+    let entry = Span { start: entry_start, end: p.last_end };
+    if !take_word(inout p, in src, in "(") {
+        return Option::None;
+    }
+    let mut arity = 0u64;
+    let mut rank_argument = Span { start: 0, end: 0 };
+    loop {
+        if take_word(inout p, in src, in ")") {
+            break;
+        }
+        let explicit_in = take_word(inout p, in src, in "in");
+        let at = start(in p);
+        let name = identifier(inout p, k_lower())?;
+        if !contains(in params.names, name) {
+            return Option::None;
+        }
+        if arity == 0 {
+            rank_argument = Span { start: at, end: p.last_end };
+        }
+        arity = wrapping_add(arity, 1);
+        if !take_word(inout p, in src, in ",") {
+            if !take_word(inout p, in src, in ")") {
+                return Option::None;
+            }
+            break;
+        }
+    }
+    let call_end = p.last_end;
+    if arity == 0
+        || !take_word(inout p, in src, in "}")
+        || !take_word(inout p, in src, in "with")
+        || !take_word(inout p, in src, in "{")
+        || !take_word(inout p, in src, in "return")
+        || !take_word(inout p, in src, in "(")
+    {
+        return Option::None;
+    }
+    let ignored = identifier(inout p, k_lower())?;
+    if !take_word(inout p, in src, in ",") {
+        return Option::None;
+    }
+    let final_state = identifier(inout p, k_lower())?;
+    if ignored == final_state
+        || !take_word(inout p, in src, in ")")
+        || !take_word(inout p, in src, in "=>")
+        || !take_name(inout p, final_state, k_lower())
+        || !take_word(inout p, in src, in ",")
+        || !close(inout p, in src)
+        || !take_word(inout p, in src, in "}")
+    {
+        return Option::None;
+    }
+    Option::Some(Caller {
+        name: name,
+        start: first,
+        end: p.last_end,
+        after: p.pos,
+        signature_end: signature_end,
+        parameters_end: params.end,
+        effect: effect,
+        helper: helper,
+        entry: entry,
+        call_end: call_end,
+        arity: arity,
+        rank_argument: rank_argument,
+        seed: Span { start: seed_start, end: seed_end },
+        clauses: Span { start: clause_start, end: clause_end },
+        assumed: assumed,
+        handle_start: handle_start
+    })
+}
+
+fn tail_prefix(inout p: Parser, in src: Slice[u8], in names: ChunkSeq[u32]) -> Option[Span] {
+    let begin = start(in p);
+    let mut boundary = true;
+    let mut depth = 0u64;
+    while kind(in p) != k_eof() {
+        if boundary && depth == 0 && kind(in p) == k_lower() {
+            let pos = p.pos;
+            let last = p.last_end;
+            advance(inout p);
+            let call = spells(in p, in src, in "(");
+            p.pos = pos;
+            p.last_end = last;
+            if call {
+                return Option::Some(Span { start: begin, end: start(in p) });
+            }
+        }
+        if spells(in p, in src, in "return")
+            || spells(in p, in src, in "break")
+            || spells(in p, in src, in "continue")
+            || spells(in p, in src, in "while")
+            || spells(in p, in src, in "loop")
+            || spells(in p, in src, in "for")
+            || spells(in p, in src, in "match")
+            || spells(in p, in src, in "handle")
+        {
+            return Option::None;
+        }
+        if take_word(inout p, in src, in "let") {
+            let name = identifier(inout p, k_lower())?;
+            if contains(in names, name)
+                || spells(in p, in src, in "mut")
+                || (!spells(in p, in src, in "=") && !spells(in p, in src, in ":"))
+            {
+                return Option::None;
+            }
+            boundary = false;
+            continue;
+        }
+        if spells(in p, in src, in "{") {
+            depth = wrapping_add(depth, 1);
+        }
+        if spells(in p, in src, in "}") {
+            depth = checked_sub_u64(depth, 1)?;
+        }
+        boundary = spells(in p, in src, in ";");
+        advance(inout p);
+    }
+    Option::None
+}
+
+fn helper(inout p: Parser, in src: Slice[u8], in outer: Caller) -> Option[Helper] {
+    let begin = start(in p);
+    let public = take_word(inout p, in src, in "pub");
+    if !take_word(inout p, in src, in "fn") {
+        return Option::None;
+    }
+    let name_start = start(in p);
+    let name = identifier(inout p, k_lower())?;
+    let spelling = Span { start: name_start, end: p.last_end };
+    let params = parameters(inout p, in src)?;
+    let rank = params.names.try_get(0)?;
+    if params.names.len() != outer.arity
+        || !take_word(inout p, in src, in "->")
+        || !take_word(inout p, in src, in WORD)
+        || !take_word(inout p, in src, in "eff")
+        || !take_word(inout p, in src, in "[")
+        || !take_name(inout p, outer.effect, k_upper())
+        || !take_word(inout p, in src, in "]")
+        || !take_word(inout p, in src, in "{")
+    {
+        return Option::None;
+    }
+    let header = Span { start: begin, end: p.last_end };
+    if !take_word(inout p, in src, in "if")
+        || !take_name(inout p, rank, k_lower())
+        || !take_word(inout p, in src, in "==")
+        || !take_word(inout p, in src, in "0")
+        || !take_word(inout p, in src, in "{")
+        || (kind(in p) != k_int()
+            && kind(in p) != k_suffixed_int()
+            && !(kind(in p) == k_lower()
+                && contains(in params.names, token_sym(in p.tokens, p.pos))))
+    {
+        return Option::None;
+    }
+    advance(inout p);
+    if !take_word(inout p, in src, in "}")
+        || !take_word(inout p, in src, in "else")
+        || !take_word(inout p, in src, in "{")
+    {
+        return Option::None;
+    }
+    let prefix = tail_prefix(inout p, in src, in params.names)?;
+    let next = identifier(inout p, k_lower())?;
+    if contains(in params.names, next) || !take_word(inout p, in src, in "(") {
+        return Option::None;
+    }
+    for i in 0..params.names.len() {
+        if i != 0 && !take_word(inout p, in src, in ",") {
+            return Option::None;
+        }
+        let explicit_in = take_word(inout p, in src, in "in");
+        if !take_name(inout p, params.names.try_get(i)?, k_lower()) {
+            return Option::None;
+        }
+        if i == 0 && (!take_word(inout p, in src, in "-%") || !take_word(inout p, in src, in "1")) {
+            return Option::None;
+        }
+    }
+    let comma = take_word(inout p, in src, in ",");
+    if !take_word(inout p, in src, in ")")
+        || !take_word(inout p, in src, in "}")
+        || !take_word(inout p, in src, in "}")
+    {
+        return Option::None;
+    }
+    Option::Some(Helper {
+        name: name,
+        spelling: spelling,
+        next: next,
+        header: header,
+        prefix: prefix
+    })
+}
+
+fn closed_cycle(in outer: Caller, in phases: ChunkSeq[Helper]) -> bool {
+    let mut seen = ChunkSeq::new[u32]();
+    let mut target = outer.helper;
+    for i in 0..phases.len() {
+        if contains(in seen, target) {
+            return false;
+        }
+        seen.push(target);
+        let mut found = false;
+        for phase in phases {
+            if phase.name == target {
+                target = phase.next;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    phases.len() != 0 && target == outer.helper
+}
+
+// A phase name used as a value, shadowed locally, or called away from the
+// checked tail edge would be given a different meaning by the step program.
+fn mentions_function(in p: Parser, in names: ChunkSeq[u32], span: Span) -> bool {
+    for i in 0..p.tokens.kind.len() {
+        let at = w32(in p.tokens.start, i);
+        if at >= span.end {
+            break;
+        }
+        if at >= span.start
+            && p.tokens.kind.try_get(i).unwrap_or(k_eof()) == k_lower()
+            && contains(in names, token_sym(in p.tokens, i))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn induction_sources(inout p: Parser, in src: Slice[u8], declaration: u64) -> Option[Induction] {
+    p.pos = declaration;
+    let outer = caller(inout p, in src)?;
+    for i in 0..p.tokens.kind.len() {
+        let mut first = w32(in p.tokens.start, i);
+        let end = token_end(in p.tokens, i);
+        let raw_end = wrapping_add(first, 2);
+        if end >= raw_end && src[first..raw_end].eq(in "r#".as_bytes()) {
+            first = raw_end;
+        }
+        if end >= first
+            && (src[first..end].eq(in RANK.as_bytes())
+                || src[first..end].eq(in STATE.as_bytes())
+                || src[first..end].eq(in PHASE.as_bytes()))
+        {
+            return Option::None;
+        }
+    }
+    p.pos = 0;
+    while trivia_kind(kind(in p)) {
+        advance(inout p);
+    }
+    let mut effect: Option[Span] = Option::None;
+    let mut phases = ChunkSeq::new[Helper]();
+    let mut functions = ChunkSeq::new[u32]();
+    functions.push(outer.name);
+    while kind(in p) != k_eof() {
+        let first = start(in p);
+        if p.pos == declaration {
+            p.pos = outer.after;
+            p.last_end = outer.end;
+        } else if take_word(inout p, in src, in "linear") {
+            if effect != Option::None
+                || !take_word(inout p, in src, in "effect")
+                || !take_name(inout p, outer.effect, k_upper())
+                || !take_word(inout p, in src, in "{")
+                || !close(inout p, in src)
+            {
+                return Option::None;
+            }
+            effect = Option::Some(Span { start: first, end: p.last_end });
+        } else {
+            let phase = helper(inout p, in src, in outer)?;
+            if contains(in functions, phase.name) {
+                return Option::None;
+            }
+            functions.push(phase.name);
+            phases.push(phase);
+        }
+    }
+    let effect = effect?;
+    let before = Span { start: outer.signature_end, end: outer.entry.start };
+    let after = Span { start: outer.entry.end, end: outer.end };
+    if !closed_cycle(in outer, in phases)
+        || mentions_function(in p, in functions, before)
+        || mentions_function(in p, in functions, after)
+    {
+        return Option::None;
+    }
+    for phase in phases {
+        if mentions_function(in p, in functions, phase.prefix) {
+            return Option::None;
+        }
+    }
+    // Deleting the recursive edge must not mask an ill-typed base, call,
+    // effect row, or ownership obligation in the original program.
+    let mut original = ChunkSeq::new[u8]();
+    original.extend(in src);
+    erase_span(inout original, outer.signature_end, outer.clauses.end);
+    let executable = String::from_utf8(in original.as_slice())?;
+    if !checked_original(in executable.as_str()) {
+        return Option::None;
+    }
+    let mut base = ChunkSeq::new[u8]();
+    base.extend(in src[outer.start..outer.clauses.end]);
+    base.extend(in " { ".as_bytes());
+    base.extend(in src[outer.seed.start..outer.seed.end]);
+    base.extend(in " }".as_bytes());
+    Option::Some(Induction {
+        caller: outer,
+        base: String::from_utf8(in base.as_slice())?,
+        effect: effect,
+        phases: phases
+    })
+}
+
+fn step_source(
+    in src: Slice[u8],
+    in outer: Caller,
+    effect: Span,
+    in phases: ChunkSeq[Helper]
+) -> Option[String] {
+    let mut step = ChunkSeq::new[u8]();
+    step.extend(in src[effect.start.. effect.end]);
+    step.extend(in "\n".as_bytes());
+    for phase in phases {
+        step.extend(in src[phase.header.start..phase.header.end]);
+        step.extend(in src[phase.prefix.start..phase.prefix.end]);
+        step.extend(in " 0u64 }\n".as_bytes());
+    }
+    step.extend(in src[outer.start..outer.parameters_end]);
+    step.extend(in ", ".as_bytes());
+    if phases.len() > 1 {
+        step.extend(in PHASE.as_bytes());
+        step.extend(in ":u64, ".as_bytes());
+    }
+    step.extend(in RANK.as_bytes());
+    step.extend(in ":u64, ".as_bytes());
+    step.extend(in STATE.as_bytes());
+    step.extend(in ":u64)->u64 ".as_bytes());
+    step.extend(in src[outer.clauses.start..outer.clauses.end]);
+    step.extend(in outer.assumed.as_slice());
+    step.extend(in " requires ".as_bytes());
+    step.extend(in RANK.as_bytes());
+    step.extend(in " > 0 && ".as_bytes());
+    step.extend(in RANK.as_bytes());
+    step.extend(in " <= ".as_bytes());
+    step.extend(in src[outer.rank_argument.start..outer.rank_argument.end]);
+    step.extend(in " { ".as_bytes());
+    step.extend(in src[outer.handle_start..outer.seed.start]);
+    step.extend(in STATE.as_bytes());
+    step.extend(in src[outer.seed.end..outer.entry.start]);
+    // Universally quantify the phase to check the entire cycle in a single
+    // preservation query. No value of the selector omits a possible phase.
+    let mut index = 0u64;
+    for phase in phases {
+        let another = wrapping_add(index, 1) < phases.len();
+        if another {
+            step.extend(in "if ".as_bytes());
+            step.extend(in PHASE.as_bytes());
+            step.extend(in " == ".as_bytes());
+            push_decimal(inout step, index);
+            step.extend(in " { ".as_bytes());
+        } else if index != 0 {
+            step.extend(in " { ".as_bytes());
+        }
+        step.extend(in src[phase.spelling.start..phase.spelling.end]);
+        step.extend(in src[outer.entry.end..outer.rank_argument.start]);
+        step.extend(in RANK.as_bytes());
+        step.extend(in src[outer.rank_argument.end..outer.call_end]);
+        if another {
+            step.extend(in " } else ".as_bytes());
+        } else if index != 0 {
+            step.extend(in " } ".as_bytes());
+        }
+        index = wrapping_add(index, 1);
+    }
+    step.extend(in src[outer.call_end..outer.end]);
+    String::from_utf8(in step.as_slice())
+}
+
+fn checked_original(in executable: Str) -> bool {
+    // Only the verdict escapes these checks, so their arenas need not stay
+    // live while the two induction obligations are built and checked.
+    let scratch = stage2_heap_mark();
+    let valid = checked_collects_clean(in executable)
+        && self::ghost_linear::ordinary_checked(in executable);
+    if scratch != 0 {
+        stage2_heap_reset(scratch);
+    }
+    valid
+}
+
+pub fn verify(
+    inout p: Parser,
+    in src: Slice[u8],
+    declaration: u64,
+    budget: u64,
+    cursor: ReceiptCursor,
+    inout receipts: Receipts
+) -> Option[Outcome] {
+    let pos = p.pos;
+    let end = p.last_end;
+    let sources = induction_sources(inout p, in src, declaration);
+    p.pos = pos;
+    p.last_end = end;
+    let proof = sources?;
+    rewind(inout receipts, cursor);
+    let initial = file_report_with_receipts(in proof.base.as_str(), budget, inout receipts);
+    let mut status = initial.status;
+    if status == VERIFIED {
+        if let Option::Some(step) = step_source(
+            in src,
+            in proof.caller,
+            proof.effect,
+            in proof.phases
+        ) {
+            let mut capture = self::replay::Capture::Disabled;
+            let mut batch = self::component_cache::empty();
+            batch.induction_query = true;
+            let preserved = self::boolean_contract::file_report_with_batch(
+                in step.as_str(),
+                budget,
+                inout receipts,
+                inout capture,
+                inout batch
+            )
+                .status;
+            if preserved != VERIFIED && preserved != VACUOUS {
+                status = if preserved == INVALID {
+                    INVALID
+                } else {
+                    UNKNOWN
+                };
+            }
+        } else {
+            status = INVALID;
+        }
+    } else if status != INVALID {
+        status = UNKNOWN;
+    }
+    if status != VERIFIED {
+        rewind(inout receipts, cursor);
+        receipts.complete = false;
+    }
+    if status == INVALID {
+        return Option::None;
+    }
+    Option::Some(Outcome {
+        status: status,
+        after: proof.caller.after,
+        end: proof.caller.end,
+        clause_start: proof.caller.signature_end,
+        clause_end: proof.caller.clauses.end
+    })
+}

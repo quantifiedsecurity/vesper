@@ -2,14 +2,14 @@ use self::boolean_contract::{
     Parser, Report, advance, kind, take_word, spells, unlocated, erase_span
 };
 use self::record_layout::{
-    CancelDecl, Layout, Name, Shape, CANCEL, NO_FIELD, name, append, signature
+    CancelDecl, Layout, Name, Rank, Shape, CANCEL, NO_FIELD, name, append, signature
 };
 use self::affine_state::{
     Arena, Inequality, new, variable, literal, combine, contradiction_with_receipts, negate,
     WORD_MAX
 };
-use @vesper/coma::receipt_stream::{Receipts, uncovered};
-use self::record_place::{Exit, Outcome};
+use @vesper/coma::receipt_stream::{Receipts, checkpoint, rewind, uncovered};
+use self::record_place::{Exit, Outcome, OutcomeContract, Recursion, RecursionContracts};
 use self::scalar_view::{begins_view, take_view};
 use @vesper/front::lex::{token_sym, token_end};
 use @vesper/front::kinds::{k_lower, k_upper, k_eof, k_int, k_suffixed_int};
@@ -296,6 +296,214 @@ copy struct Clause {
     outcome: Outcome,
     binder: Option[u32]
 }
+copy struct PeerRoutine {
+    name: Name,
+    body: u64,
+    end: u64
+}
+// A shared induction template requires identical signatures and contracts.
+// The file verifier checks each matching routine independently as the root.
+fn header_matches(in p: Parser, in src: Slice[u8], first: u64, end: u64, candidate: u64) -> bool {
+    for i in first..end {
+        let other = wrapping_add(candidate, wrapping_sub(i, first));
+        if other >= p.tokens.start.len() || token_end(in p.tokens, other) == 0 {
+            return false;
+        }
+        let left = w32(in p.tokens.start, i);
+        let right = w32(in p.tokens.start, other);
+        if !src[left..token_end(in p.tokens, i)].eq(in src[right..token_end(in p.tokens, other)]) {
+            return false;
+        }
+    }
+    true
+}
+fn compatible_peers(
+    inout p: Parser,
+    in src: Slice[u8],
+    root: Name,
+    first: u64,
+    end: u64
+) -> ChunkSeq[PeerRoutine] {
+    let saved = p.pos;
+    let saved_end = p.last_end;
+    let mut peers = ChunkSeq::new[PeerRoutine]();
+    let mut depth = 0u64;
+    let mut pending: Option[Name] = Option::None;
+    let mut body = 0u64;
+    p.pos = 0;
+    while kind(in p) != k_eof() {
+        if depth == 0 && take_word(inout p, in src, in "fn") {
+            if let Option::Some(peer) = name(inout p, k_lower()) {
+                if peer.sym != root.sym && header_matches(in p, in src, first, end, p.pos) {
+                    let before = p.pos;
+                    p.pos = wrapping_add(p.pos, wrapping_sub(end, first));
+                    if spells(in p, in src, in "{") {
+                        pending = Option::Some(peer);
+                        body = w32(in p.tokens.start, p.pos);
+                    } else {
+                        p.pos = before;
+                    }
+                }
+            }
+        } else if take_word(inout p, in src, in "{") {
+            depth = wrapping_add(depth, 1);
+        } else if take_word(inout p, in src, in "}") {
+            if depth == 0 {
+                break;
+            }
+            depth = wrapping_sub(depth, 1);
+            if depth == 0 {
+                if let Option::Some(peer) = pending {
+                    peers.push(PeerRoutine { name: peer, body: body, end: p.last_end });
+                    pending = Option::None;
+                }
+            }
+        } else {
+            advance(inout p);
+        }
+    }
+    p.pos = saved;
+    p.last_end = saved_end;
+    peers
+}
+fn projected_effects(in layout: Layout, in src: Slice[u8], inout typed: ChunkSeq[u8]) {
+    typed.extend(in " eff [Fail[ArithOverflow]".as_bytes());
+    if let Option::Some(marker) = layout.marker {
+        typed.extend(in ",Fail[".as_bytes());
+        append(inout typed, in src, marker.start, marker.end);
+        typed.extend(in "]".as_bytes());
+    }
+    if layout.cancel {
+        typed.extend(in ",".as_bytes());
+        typed.extend(in CANCEL.as_bytes());
+    }
+    typed.extend(in "] ".as_bytes());
+}
+fn recursion_contracts(
+    inout p: Parser,
+    in src: Slice[u8],
+    in layout: Layout,
+    in clauses: ChunkSeq[Clause]
+) -> Option[RecursionContracts] {
+    let slots = layout.slots.len();
+    let error_column = wrapping_add(slots, slots);
+    let mut template = new(wrapping_add(error_column, 1));
+    let mut old = ChunkSeq::new[u64]();
+    let mut current = ChunkSeq::new[u64]();
+    for i in 0..slots {
+        old.push(variable(inout template, i)?);
+        current.push(variable(inout template, wrapping_add(i, slots))?);
+    }
+    let error = variable(inout template, error_column)?;
+    let top = literal(inout template, WORD_MAX);
+    let mut posts = ChunkSeq::new[OutcomeContract]();
+    for clause in clauses {
+        p.pos = clause.pos;
+        let mut goals = ChunkSeq::new[Inequality]();
+        let binder = match clause.binder {
+            Option::Some(symbol) => Option::Some(ErrorBinding { symbol: symbol, value: error }),
+            Option::None => Option::None,
+        };
+        if !formula(
+            inout p,
+            in src,
+            in layout,
+            in old,
+            in current,
+            true,
+            binder,
+            top,
+            inout template,
+            inout goals
+        )
+            || p.pos != clause.end_pos
+        {
+            return Option::None;
+        }
+        posts.push(OutcomeContract { outcome: clause.outcome, goals: goals });
+    }
+    Option::Some(RecursionContracts { template: template, posts: posts })
+}
+fn verify_exits(
+    inout p: Parser,
+    in src: Slice[u8],
+    in layout: Layout,
+    in entry: ChunkSeq[u64],
+    in pre: ChunkSeq[Inequality],
+    in clauses: ChunkSeq[Clause],
+    in exits: ChunkSeq[Exit],
+    inout a: Arena,
+    top: u64,
+    budget: u64,
+    inout tape: Receipts
+) -> Report {
+    let mut proved = ChunkSeq::new[bool]();
+    proved.resize(clauses.len(), false);
+    for exit in exits {
+        for i in 0..clauses.len() {
+            let clause = match clauses.try_get(i) {
+                Option::Some(v) => v,
+                Option::None => return unlocated(INVALID),
+            };
+            if clause.outcome == exit.outcome
+                || (clause.outcome == Outcome::AffineNormal
+                    && exit.outcome == Outcome::AffineReturned)
+            {
+                p.pos = clause.pos;
+                let mut goals = ChunkSeq::new[Inequality]();
+                let error = match clause.binder {
+                    Option::Some(symbol) => match exit.error {
+                        Option::Some(value) =>
+                            Option::Some(ErrorBinding { symbol: symbol, value: value }),
+                        Option::None => return unlocated(INVALID),
+                    },
+                    Option::None => Option::None,
+                };
+                if !formula(
+                    inout p,
+                    in src,
+                    in layout,
+                    in entry,
+                    in exit.slots,
+                    true,
+                    error,
+                    top,
+                    inout a,
+                    inout goals
+                )
+                    || p.pos != clause.end_pos
+                {
+                    return unlocated(INVALID);
+                }
+                for q in goals {
+                    let status = contradiction_with_receipts(
+                        in a,
+                        in pre,
+                        in exit.guard,
+                        Option::Some(negate(q)),
+                        in src[clause.start..clause.end],
+                        budget,
+                        inout tape
+                    );
+                    if status != VERIFIED {
+                        return Report { status: status, start: clause.start, end: clause.end };
+                    }
+                }
+                if goals.len() == 0 {
+                    uncovered(inout tape);
+                } else {
+                    let marked = proved.try_set(i, true);
+                }
+            }
+        }
+    }
+    for seen in proved {
+        if !seen {
+            uncovered(inout tape);
+        }
+    }
+    unlocated(VERIFIED)
+}
 pub fn verify(
     inout p: Parser,
     in src: Slice[u8],
@@ -347,7 +555,8 @@ pub fn verify_with_receipts(
     }
     p.declared.push(n.sym);
     append(inout fn_name, in src, n.start, n.end);
-    let layout = match signature(inout p, in src, in shapes) {
+    let header = p.pos;
+    let mut layout = match signature(inout p, in src, in shapes) {
         Option::Some(v) => v,
         Option::None => return unlocated(INVALID),
     };
@@ -372,6 +581,29 @@ pub fn verify_with_receipts(
             break;
         }
         let at = w32(in p.tokens.start, p.pos);
+        if take_word(inout p, in src, in "decreases") {
+            if layout.rank != Option::None {
+                return unlocated(INVALID);
+            }
+            let rank = match name(inout p, k_lower()) {
+                Option::Some(v) => v,
+                Option::None => return unlocated(INVALID),
+            };
+            if take_word(inout p, in src, in ".") && !take_view(inout p, in src) {
+                return unlocated(INVALID);
+            }
+            for i in 0..layout.slots.len() {
+                if let Option::Some(slot) = layout.slots.try_get(i) {
+                    if slot.root.sym == rank.sym && slot.shape == NO_FIELD && !slot.writable {
+                        layout.rank = Option::Some(Rank { slot: i, start: at, end: p.last_end });
+                    }
+                }
+            }
+            if layout.rank == Option::None {
+                return unlocated(INVALID);
+            }
+            continue;
+        }
         let req = take_word(inout p, in src, in "requires");
         let raised = !req && take_word(inout p, in src, in "try_ensures");
         let mut outcome = Outcome::AffineNormal;
@@ -462,6 +694,7 @@ pub fn verify_with_receipts(
     if clauses.len() == 0 {
         return unlocated(INVALID);
     }
+    let body_token = p.pos;
     let body = w32(in p.tokens.start, p.pos);
     let mut depth = 0u64;
     loop {
@@ -495,23 +728,21 @@ pub fn verify_with_receipts(
         typed.extend(in "\n".as_bytes());
     }
     append(inout typed, in src, start, layout.signature_end);
-    typed.extend(in " eff [Fail[ArithOverflow]".as_bytes());
-    match layout.marker {
-        Option::Some(marker) => {
-            typed.extend(in ",Fail[".as_bytes());
-            append(inout typed, in src, marker.start, marker.end);
-            typed.extend(in "]".as_bytes());
-        },
-        Option::None => {},
-    }
-    if layout.cancel {
-        typed.extend(in ",".as_bytes());
-        typed.extend(in CANCEL.as_bytes());
-    }
-    typed.extend(in "] ".as_bytes());
+    projected_effects(in layout, in src, inout typed);
     let base = typed.len();
     append(inout typed, in src, body, end);
     let typed_end = typed.len();
+    let mut peers = ChunkSeq::new[Name]();
+    if layout.rank != Option::None {
+        for peer in compatible_peers(inout p, in src, n, header, body_token) {
+            typed.extend(in "\nfn ".as_bytes());
+            append(inout typed, in src, peer.name.start, peer.name.end);
+            append(inout typed, in src, n.end, layout.signature_end);
+            projected_effects(in layout, in src, inout typed);
+            append(inout typed, in src, peer.body, peer.end);
+            peers.push(peer.name);
+        }
+    }
     let (executable, mappings) = if expand_errdefer {
         match self::errdefer_source::expand(in typed) {
             Option::Some(v) => (v.source, v.mappings),
@@ -549,11 +780,13 @@ pub fn verify_with_receipts(
         );
     }
     let mut exits = ChunkSeq::new[Exit]();
-    let checked = self::record_place::check_with_receipts(
+    let before_walk = checkpoint(in tape);
+    let mut checked = self::record_place::check_with_receipts(
         in lowered,
         in src,
         in layout,
         n,
+        in peers,
         inout a,
         in pre,
         in entry,
@@ -563,8 +796,85 @@ pub fn verify_with_receipts(
         base,
         body,
         inout exits,
-        inout tape
+        inout tape,
+        Recursion::Concrete
     );
+    let mut inductive = false;
+    if checked.status == UNKNOWN && layout.rank != Option::None {
+        if let Option::Some(contracts) = recursion_contracts(
+            inout p,
+            in src,
+            in layout,
+            in clauses
+        ) {
+            rewind(inout tape, before_walk);
+            exits.clear();
+            let sampled = self::record_place::check_with_receipts(
+                in lowered,
+                in src,
+                in layout,
+                n,
+                in peers,
+                inout a,
+                in pre,
+                in entry,
+                zero,
+                top,
+                budget,
+                base,
+                body,
+                inout exits,
+                inout tape,
+                Recursion::Sample
+            );
+            let sample = if sampled.status == VERIFIED {
+                verify_exits(
+                    inout p,
+                    in src,
+                    in layout,
+                    in entry,
+                    in pre,
+                    in clauses,
+                    in exits,
+                    inout a,
+                    top,
+                    budget,
+                    inout tape
+                )
+            } else {
+                sampled
+            };
+            if sample.status == REFUTED {
+                checked = sample;
+            } else {
+                rewind(inout tape, before_walk);
+                exits.clear();
+                inductive = true;
+                checked = self::record_place::check_with_receipts(
+                    in lowered,
+                    in src,
+                    in layout,
+                    n,
+                    in peers,
+                    inout a,
+                    in pre,
+                    in entry,
+                    zero,
+                    top,
+                    budget,
+                    base,
+                    body,
+                    inout exits,
+                    inout tape,
+                    Recursion::Induction(sink contracts)
+                );
+            }
+        }
+    }
+    if inductive && checked.status == REFUTED {
+        rewind(inout tape, before_walk);
+        checked.status = UNKNOWN;
+    }
     if checked.status != VERIFIED {
         if mappings.len() != 0 && checked.start >= body && checked.end > checked.start {
             let (original_start, original_end) = original_span_words(
@@ -583,70 +893,25 @@ pub fn verify_with_receipts(
         }
         return checked;
     }
-    let mut proved = ChunkSeq::new[bool]();
-    proved.resize(clauses.len(), false);
-    for exit in exits {
-        for i in 0..clauses.len() {
-            let clause = match clauses.try_get(i) {
-                Option::Some(v) => v,
-                Option::None => return unlocated(INVALID),
-            };
-            if clause.outcome == exit.outcome
-                || (clause.outcome == Outcome::AffineNormal
-                    && exit.outcome == Outcome::AffineReturned)
-            {
-                p.pos = clause.pos;
-                let mut goals = ChunkSeq::new[Inequality]();
-                let error = match clause.binder {
-                    Option::Some(symbol) => match exit.error {
-                        Option::Some(value) =>
-                            Option::Some(ErrorBinding { symbol: symbol, value: value }),
-                        Option::None => return unlocated(INVALID),
-                    },
-                    Option::None => Option::None,
-                };
-                if !formula(
-                    inout p,
-                    in src,
-                    in layout,
-                    in entry,
-                    in exit.slots,
-                    true,
-                    error,
-                    top,
-                    inout a,
-                    inout goals
-                )
-                    || p.pos != clause.end_pos
-                {
-                    return unlocated(INVALID);
-                }
-                for q in goals {
-                    let status = contradiction_with_receipts(
-                        in a,
-                        in pre,
-                        in exit.guard,
-                        Option::Some(negate(q)),
-                        in src[clause.start..clause.end],
-                        budget,
-                        inout tape
-                    );
-                    if status != VERIFIED {
-                        return Report { status: status, start: clause.start, end: clause.end };
-                    }
-                }
-                if goals.len() == 0 {
-                    uncovered(inout tape);
-                } else {
-                    let marked = proved.try_set(i, true);
-                }
-            }
+    let posts = verify_exits(
+        inout p,
+        in src,
+        in layout,
+        in entry,
+        in pre,
+        in clauses,
+        in exits,
+        inout a,
+        top,
+        budget,
+        inout tape
+    );
+    if posts.status != VERIFIED {
+        if inductive && posts.status == REFUTED {
+            rewind(inout tape, before_walk);
+            return Report { status: UNKNOWN, start: posts.start, end: posts.end };
         }
-    }
-    for seen in proved {
-        if !seen {
-            uncovered(inout tape);
-        }
+        return posts;
     }
     p.pos = after;
     p.last_end = end;

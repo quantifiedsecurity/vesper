@@ -5,7 +5,8 @@ use @vesper/place-ir::{BlockRow, FnRow, InstRow, Op, Lit, Pat, Tag, Term};
 use @vesper/check-data::types::{TyKind, TyPass};
 use @vesper/place-ir-lower::lower::{
     L, MAX_SCALAR_RECURSIVE_STEPS, VERIFICATION_RECURSION_BOUND, VERIFICATION_RECURSIVE_CUTOFF,
-    verification_handler_state
+    SCALAR_RECURSION_STATE_SAMPLES, VERIFICATION_RECURSION_PERIODIC_STATE,
+    verification_handler_state, BOOLEAN_NOT_OPERATOR
 };
 use @vesper/sundance::bitvec::{Builder, select_word};
 use @vesper/cert::bitvec::check_select;
@@ -162,6 +163,187 @@ fn recursion_marker(in l: L, inst: InstRow, in marker: Str, arity: u64) -> bool 
         && l.program.op(capability) == 0
 }
 
+fn scalar_recursion_word(
+    in l: L,
+    in state: State,
+    inst: InstRow,
+    index: u64
+) -> Option[ChunkSeq[u64]] {
+    let offset = wrapping_mul(index, CALL_ARGUMENT_WORDS);
+    let mode = wrapping_add(inst.a, wrapping_add(CALL_ARGUMENT_MODE, offset));
+    let value = wrapping_add(inst.a, wrapping_add(CALL_ARGUMENT_VALUE, offset));
+    let root = wrapping_add(inst.a, wrapping_add(CALL_ARGUMENT_ROOT, offset));
+    let path = wrapping_add(inst.a, wrapping_add(CALL_ARGUMENT_PATH, offset));
+    if l.program.tag(mode) != Tag::Raw
+        || l.program.op(mode) != TyPass::In
+        || l.program.tag(value) != Tag::Value
+        || l.program.tag(root) != Tag::OptName
+        || l.program.op(root) != 0
+        || l.program.tag(path) != Tag::Path
+        || l.program.op(path) != 0
+    {
+        return Option::None;
+    }
+    let bits = ssa(in state.keys, in state.words, l.program.op(value))?;
+    if bits.len() != state.width {
+        return Option::None;
+    }
+    Option::Some(bits)
+}
+
+fn same_state_sample(in samples: ChunkSeq[u64], width: u64, first: u64, second: u64) -> bool {
+    let left = wrapping_mul(first, width);
+    let right = wrapping_mul(second, width);
+    for bit in 0..width {
+        if samples.try_get(wrapping_add(left, bit)) != samples.try_get(wrapping_add(right, bit)) {
+            return false;
+        }
+    }
+    true
+}
+
+copy struct RepeatedState {
+    entry: u64,
+    repeat: u64
+}
+
+fn repeated_state(in samples: ChunkSeq[u64], width: u64) -> Option[RepeatedState] {
+    for repeat in 1..SCALAR_RECURSION_STATE_SAMPLES {
+        for entry in 0..repeat {
+            if same_state_sample(in samples, width, entry, repeat) {
+                return Option::Some(RepeatedState { entry, repeat });
+            }
+        }
+    }
+    Option::None
+}
+
+fn cycle_residue(value: u64, period: u64) -> Option[u64] {
+    handle Fail[RuntimeError] in {
+        value % period
+    } with {
+        return remainder => Option::Some(remainder),
+        raise(_, _) => Option::None,
+    }
+}
+
+fn select_repeated_state(
+    inout g: Builder,
+    in rank: ChunkSeq[u64],
+    in samples: ChunkSeq[u64],
+    cycle: RepeatedState,
+    width: u64,
+    falsity: u64
+) -> Option[ChunkSeq[u64]] {
+    // By determinism, a repeated state gives the same remainder of the
+    // execution from either sample. For a known rank, reduce it directly.
+    let period = wrapping_sub(cycle.repeat, cycle.entry);
+    if let Option::Some(n) = constant_rank(in rank, falsity) {
+        let index = if n < cycle.entry {
+            n
+        } else {
+            wrapping_add(cycle.entry, cycle_residue(wrapping_sub(n, cycle.entry), period)?)
+        };
+        return head_word(in samples, index, width);
+    }
+
+    let mut selected = head_word(in samples, cycle.entry, width)?;
+    if period > 1 {
+        let divisor = self::word_region::constant_word(period, falsity);
+        let remainder = combine(inout g, in rank, in divisor, Operator::WordRemainder)?;
+        for index in wrapping_add(cycle.entry, 1)..cycle.repeat {
+            let residue = self::word_region::constant_word(cycle_residue(index, period)?, falsity);
+            let phase = predicate(inout g, in remainder, in residue, false)?;
+            let sample = head_word(in samples, index, width)?;
+            selected = checked_word_selection(inout g, phase, in sample, in selected)?;
+        }
+    }
+    for index in 0..cycle.entry {
+        let count = self::word_region::constant_word(index, falsity);
+        let equals = predicate(inout g, in rank, in count, false)?;
+        let sample = head_word(in samples, index, width)?;
+        selected = checked_word_selection(inout g, equals, in sample, in selected)?;
+    }
+    Option::Some(selected)
+}
+
+fn prove_periodic_state(
+    in l: L,
+    inout state: State,
+    inout g: Builder,
+    inout safety: ChunkSeq[Goal],
+    inst: InstRow,
+    enabled: u64
+) -> Option[bool] {
+    if state.signed || !matches_word(in l, widen_u64(inst.ty), state.width, false) {
+        return Option::None;
+    }
+    let rank = scalar_recursion_word(in l, in state, inst, 0)?;
+    let mut samples = ChunkSeq::new[u64]();
+    for index in 0..SCALAR_RECURSION_STATE_SAMPLES {
+        let sample = scalar_recursion_word(in l, in state, inst, wrapping_add(index, 1))?;
+        samples.extend(in sample.as_slice());
+    }
+    if let Option::Some(cycle) = repeated_state(in samples, state.width) {
+        let selected = select_repeated_state(
+            inout g,
+            in rank,
+            in samples,
+            cycle,
+            state.width,
+            state.falsity
+        )?;
+        state.keys.push(widen_u64(inst.dest));
+        state.words.push(sink selected);
+        return Option::Some(true);
+    }
+    let last = MAX_SCALAR_RECURSIVE_STEPS;
+    let prior = wrapping_sub(last, 1);
+    let limit = self::word_region::constant_word(last, state.falsity);
+    let exceeds = predicate(inout g, in limit, in rank, true)?;
+    let third = head_word(in samples, prior, state.width)?;
+    let fourth = head_word(in samples, last, state.width)?;
+    let fifth = head_word(in samples, wrapping_add(last, 1), state.width)?;
+    let periodic = predicate(inout g, in third, in fifth, false)?;
+    let need_induction = conjunction(inout g, enabled, exceeds)?;
+    let (start, end) = recursion_source_span(in state, inst);
+    if !obligation(inout g, inout safety, need_induction, periodic, start, end, UNKNOWN) {
+        return Option::None;
+    }
+
+    // The samples are true execution prefixes. Applying the same pure step
+    // to equal states preserves equality, so the last pair repeats.
+    let odd = rank.try_get(0)?;
+    let last_parity = if (last & 1) == 0 { opposite(odd) } else { odd };
+    let mut selected = checked_word_selection(inout g, last_parity, in fourth, in third)?;
+    for index in 0..prior {
+        let sample = head_word(in samples, index, state.width)?;
+        let phase = if (index & 1) == (last & 1) {
+            last
+        } else {
+            prior
+        };
+        if same_state_sample(in samples, state.width, index, phase) {
+            continue;
+        }
+        let count = self::word_region::constant_word(index, state.falsity);
+        let same_rank = predicate(inout g, in rank, in count, false)?;
+        selected = checked_word_selection(inout g, same_rank, in sample, in selected)?;
+    }
+    state.keys.push(widen_u64(inst.dest));
+    state.words.push(sink selected);
+    Option::Some(true)
+}
+
+fn recursion_source_span(in state: State, inst: InstRow) -> (u64, u64) {
+    let origin = widen_u64(inst.s0);
+    if origin >= state.projected_body {
+        (source_position(in state, origin), source_position(in state, widen_u64(inst.s1)))
+    } else {
+        (state.body_offset, state.body_offset)
+    }
+}
+
 fn check_recursion_bound(
     in l: L,
     inout state: State,
@@ -170,30 +352,13 @@ fn check_recursion_bound(
     inst: InstRow,
     enabled: u64
 ) -> Option[bool] {
-    let mode = wrapping_add(inst.a, CALL_ARGUMENT_MODE);
-    let value = wrapping_add(inst.a, CALL_ARGUMENT_VALUE);
-    let root = wrapping_add(inst.a, CALL_ARGUMENT_ROOT);
-    let path = wrapping_add(inst.a, CALL_ARGUMENT_PATH);
-    if l.program.tag(mode) != Tag::Raw
-        || l.program.op(mode) != TyPass::In
-        || l.program.tag(value) != Tag::Value
-        || l.program.tag(root) != Tag::OptName
-        || l.program.op(root) != 0
-        || l.program.tag(path) != Tag::Path
-        || l.program.op(path) != 0
-        || !matches_word(in l, widen_u64(inst.ty), state.width, state.signed)
-    {
+    if !matches_word(in l, widen_u64(inst.ty), state.width, state.signed) {
         return Option::None;
     }
-    let rank = ssa(in state.keys, in state.words, l.program.op(value))?;
+    let rank = scalar_recursion_word(in l, in state, inst, 0)?;
     let limit = self::word_region::constant_word(MAX_SCALAR_RECURSIVE_STEPS, state.falsity);
     let exceeds = predicate(inout g, in limit, in rank, true)?;
-    let origin = widen_u64(inst.s0);
-    let (start, end) = if origin >= state.projected_body {
-        (source_position(in state, origin), source_position(in state, widen_u64(inst.s1)))
-    } else {
-        (state.body_offset, state.body_offset)
-    };
+    let (start, end) = recursion_source_span(in state, inst);
     if !obligation(inout g, inout safety, enabled, opposite(exceeds), start, end, UNKNOWN) {
         return Option::None;
     }
@@ -1932,6 +2097,19 @@ fn path(
     for i in block.i0..wrapping_add(block.i0, block.ic) {
         let inst = l.program.inst(i);
         if inst.op == Op::Call {
+            if recursion_marker(
+                in l,
+                inst,
+                in VERIFICATION_RECURSION_PERIODIC_STATE,
+                wrapping_add(SCALAR_RECURSION_STATE_SAMPLES, 1)
+            ) {
+                if prove_periodic_state(in l, inout state, inout g, inout safety, inst, enabled)
+                    != Option::Some(true)
+                {
+                    return Option::None;
+                }
+                continue;
+            }
             if recursion_marker(in l, inst, in VERIFICATION_RECURSION_BOUND, 1) {
                 if check_recursion_bound(in l, inout state, inout g, inout safety, inst, enabled)
                     != Option::Some(true)
@@ -2346,6 +2524,25 @@ fn path(
             } else {
                 bits = length;
             }
+        } else if inst.op == Op::Const && l.program.op(at) == Lit::Bool {
+            let ty = l.ctx.types.node(inst.ty);
+            let value = l.program.op(first);
+            if inst.n != LITERAL_WORDS
+                || ty.kind != TyKind::Named
+                || ty.name != l.ctx.world.k.bool_
+                || ty.n != 0
+                || value > 1
+                || l.program.op(wrapping_add(at, HIGH_WORD)) != 0
+            {
+                return Option::None;
+            }
+            bits.push(
+                if value == 0 {
+                    state.falsity
+                } else {
+                    opposite(state.falsity)
+                }
+            );
         } else if inst.op == Op::Const {
             let mut value = l.program.op(first);
             let high = l.program.op(wrapping_add(at, HIGH_WORD));
@@ -2373,6 +2570,22 @@ fn path(
             if value != 0 {
                 return Option::None;
             }
+        } else if inst.op == Op::Unary
+            && inst.n == UNARY_WORDS
+            && l.program.tag(at) == Tag::Name
+            && l.program.tag(first) == Tag::Value
+            && l.ctx.names.spells(symbol, in BOOLEAN_NOT_OPERATOR.as_bytes())
+        {
+            let ty = l.ctx.types.node(inst.ty);
+            let input = ssa(in state.keys, in state.words, l.program.op(first))?;
+            if ty.kind != TyKind::Named
+                || ty.name != l.ctx.world.k.bool_
+                || ty.n != 0
+                || input.len() != 1
+            {
+                return Option::None;
+            }
+            bits.push(opposite(input.try_get(0)?));
         } else if inst.op == Op::Unary
             && state.signed
             && inst.n == UNARY_WORDS
@@ -2512,7 +2725,14 @@ fn path(
             return Option::None;
         }
         if bits.len() != state.width {
-            return Option::None;
+            let ty = l.ctx.types.node(inst.ty);
+            if bits.len() != 1
+                || ty.kind != TyKind::Named
+                || ty.name != l.ctx.world.k.bool_
+                || ty.n != 0
+            {
+                return Option::None;
+            }
         }
         state.keys.push(widen_u64(inst.dest));
         state.words.push(sink bits);
@@ -2589,6 +2809,20 @@ fn path(
         },
         Option::None => return Option::None,
     };
+    if !at_header && (condition == state.falsity || condition == opposite(state.falsity)) {
+        let target = if condition == state.falsity { no } else { yes };
+        return path(
+            in l,
+            inout state,
+            inout g,
+            inout memory,
+            inout safety,
+            target,
+            enabled,
+            loop_scope,
+            stop
+        );
+    }
     let yes_path = match conjunction(inout g, enabled, condition) {
         Option::Some(v) => v,
         Option::None => return Option::None,
