@@ -36,6 +36,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 pub mod codes;
+pub mod windows_unwind;
 
 /// The Cranelift crates the shim wraps, for Rust hosts that build the same
 /// IR directly (the comparison tests).
@@ -194,6 +195,8 @@ pub fn install_object_writer(factory: ObjectFactory) -> Result<(), ObjectFactory
 /// a Rust host lends for one call ([`lend`]).
 pub struct Module {
     m: Backend,
+    /// Owned Windows x64 COFF definitions whose prologues need table entries.
+    windows_unwind: Option<Vec<windows_unwind::Unwound>>,
     sigs: Vec<Signature>,
     funcs: Vec<FuncId>,
     datas: Vec<DataId>,
@@ -312,9 +315,20 @@ impl Module {
         (m, ctx)
     }
     fn empty(m: Backend) -> Module {
+        let windows_unwind = match &m {
+            Backend::Object(object) => {
+                let triple = object.isa().triple();
+                (triple.architecture == target_lexicon::Architecture::X86_64
+                    && triple.operating_system == target_lexicon::OperatingSystem::Windows
+                    && triple.environment == target_lexicon::Environment::Msvc)
+                    .then(Vec::new)
+            }
+            _ => None,
+        };
         Module {
             jit: is_jit(&m),
             m,
+            windows_unwind,
             sigs: Vec::new(),
             funcs: Vec::new(),
             datas: Vec::new(),
@@ -1188,6 +1202,8 @@ pub unsafe extern "C" fn vcl_define_function(m: *mut Module, func: u32, b: *mut 
         let keep_clif = m.keep_clif;
         let jit = m.jit;
         let readback = m.definition_readback;
+        let collect_unwind = m.windows_unwind.is_some();
+        let mut unwind = None;
         let (module, ctx) = m.parts();
         ctx.func = f;
         if jit {
@@ -1196,6 +1212,7 @@ pub unsafe extern "C" fn vcl_define_function(m: *mut Module, func: u32, b: *mut 
         let clif = keep_clif.then(|| ctx.func.display().to_string());
         let r = if readback == DefinitionReadback::None
             && !jit
+            && !collect_unwind
             && let Some(define) = OBJECT_DEFINITION.get()
             && let Some(result) = define(module, id, ctx)
         {
@@ -1204,14 +1221,29 @@ pub unsafe extern "C" fn vcl_define_function(m: *mut Module, func: u32, b: *mut 
                 ..Default::default()
             })
         } else {
-            let result = module.define_function(id, ctx);
-            finished(module.isa(), ctx, result, readback)
+            let mut result = module.define_function(id, ctx);
+            if collect_unwind && result.is_ok() {
+                let name = module.declarations().get_function_decl(id).linkage_name(id);
+                match windows_unwind::Unwound::from_context(
+                    id,
+                    name.into_owned(),
+                    ctx,
+                    module.isa(),
+                ) {
+                    Ok(record) => unwind = Some(record),
+                    Err(error) => result = Err(error.into()),
+                }
+            }
+            finished(module.isa(), ctx, result, readback, unwind.as_ref())
         };
         module.clear_context(ctx);
         if let Some(clif) = &clif {
             m.clif.push_str(clif);
         }
         let done = r?;
+        if let (Some(records), Some(record)) = (&mut m.windows_unwind, unwind) {
+            records.push(record);
+        }
         m.code_bytes += done.code_size;
         m.keep_last(done, clif);
         Ok(STATUS_OK)
@@ -1270,6 +1302,7 @@ fn finished(
     ctx: &Context,
     r: Result<(), cranelift_module::ModuleError>,
     readback: DefinitionReadback,
+    recorded: Option<&windows_unwind::Unwound>,
 ) -> Result<Finished, String> {
     match r {
         Ok(()) => {
@@ -1297,7 +1330,9 @@ fn finished(
                 });
             }
             let mut unwind = Vec::new();
-            if isa.triple().operating_system == target_lexicon::OperatingSystem::Windows
+            if let Some(recorded) = recorded {
+                unwind = recorded.info.clone().unwrap_or_default();
+            } else if isa.triple().operating_system == target_lexicon::OperatingSystem::Windows
                 && let Ok(Some(cranelift_codegen::isa::unwind::UnwindInfo::WindowsX64(info))) =
                     c.create_unwind_info(isa)
             {
@@ -1428,7 +1463,14 @@ pub unsafe extern "C" fn vcl_module_finish(m: *mut Module) -> *mut Object {
         return std::ptr::null_mut();
     }
     let made = catch_unwind(AssertUnwindSafe(move || match m.m {
-        Backend::Object(object) => object.finish().emit().map_err(|e| e.to_string()),
+        Backend::Object(object) => {
+            let mut product = object.finish();
+            if let Some(records) = m.windows_unwind {
+                windows_unwind::write_unwind_tables(&mut product, &records)
+                    .map_err(|error| format!("{}: {}", error.function, error.reason))?;
+            }
+            product.emit().map_err(|e| e.to_string())
+        }
         Backend::HostObject(object) => object.emit(),
         _ => unreachable!("only object modules reach here"),
     }))
@@ -3188,7 +3230,7 @@ pub unsafe extern "C" fn vcl_compile(m: *mut Module, b: *mut Builder) -> u64 {
             )
             .map(|_| ())
             .map_err(|e| cranelift_module::ModuleError::Compilation(e.inner));
-        let r = finished(isa, ctx, r, DefinitionReadback::Full);
+        let r = finished(isa, ctx, r, DefinitionReadback::Full, None);
         module.clear_context(ctx);
         let done = r?;
         m.keep_last(done, clif);

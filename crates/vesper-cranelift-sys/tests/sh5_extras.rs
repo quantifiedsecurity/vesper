@@ -28,6 +28,8 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 const TRIPLES: [&str; 2] = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"];
 const FLAGS: &str = "is_pic=true";
 const TRAP_DEFINITION_READBACK: &str = "vesper_definition_readback=traps";
+const SKIP_DEFINITION_READBACK: &str = "vesper_definition_readback=false";
+const MSVC_TARGET: &str = "x86_64-pc-windows-msvc";
 const NAME: &str = "sh5";
 
 fn rust_module(triple: &str) -> ObjectModule {
@@ -634,6 +636,61 @@ fn read_back_equals_what_cranelift_reports_to_a_rust_host() {
         assert!(shim.4 >= 32, "{triple}: frame of {}", shim.4);
         assert!(shim.5.contains("ss0 = explicit_slot 32"), "{}", shim.5);
     }
+}
+
+#[test]
+fn windows_coff_keeps_unwind_tables_without_definition_readback() {
+    use object::{Object as _, ObjectSection as _};
+    use vesper_cranelift_sys::windows_unwind::RUNTIME_FUNCTION_SIZE;
+
+    let _serial = serial();
+    let m = shim_module_with_flags(MSVC_TARGET, &format!("{FLAGS};{SKIP_DEFINITION_READBACK}"));
+    // SAFETY: the stub, caller, and builder belong to this live module.
+    let bytes = unsafe {
+        let sig = vcl_sig_new(m, 0);
+        let callee = decl(m, "callee", Linkage::Import, sig);
+        let caller = decl(m, "caller", Linkage::Export, sig);
+        let leaf = decl(m, "raw_leaf", Linkage::Export, sig);
+        let ret = [0xc3];
+        assert_eq!(
+            vcl_define_function_bytes(m, leaf, 1, ret.as_ptr(), ret.len(), std::ptr::null(), 0),
+            0
+        );
+        let b = vcl_builder_new(m, sig);
+        let reference = vcl_import_function(b, m, callee);
+        let entry = vcl_create_block(b);
+        vcl_switch_to_block(b, entry);
+        vcl_call(b, reference, std::ptr::null(), 0);
+        vcl_return(b, std::ptr::null(), 0);
+        vcl_seal_all_blocks(b);
+        assert_eq!(vcl_define_function(m, caller, b), 0, "{}", module_error(m));
+        assert_eq!(vcl_module_last_unwind(m, std::ptr::null_mut(), 0), 0);
+        finish(m)
+    };
+    let coff = object::File::parse(bytes.as_slice()).unwrap();
+    assert!(
+        !coff
+            .section_by_name(".xdata")
+            .unwrap()
+            .data()
+            .unwrap()
+            .is_empty()
+    );
+    let table = coff.section_by_name(".pdata").unwrap();
+    assert_eq!(table.size(), RUNTIME_FUNCTION_SIZE as u64);
+    let relocations: Vec<_> = table
+        .relocations()
+        .map(|(_, relocation)| relocation.flags())
+        .collect();
+    assert_eq!(
+        relocations,
+        vec![
+            object::RelocationFlags::Coff {
+                typ: object::pe::IMAGE_REL_AMD64_ADDR32NB,
+            };
+            RUNTIME_FUNCTION_SIZE / std::mem::size_of::<u32>()
+        ]
+    );
 }
 
 #[test]

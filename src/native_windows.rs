@@ -21,23 +21,12 @@
 //! running need a Windows host or an `lld-link` with the MSVC libraries.
 
 use super::{CodegenOptions, EmittedFunction, Instrument};
-use cranelift_codegen::{
-    CodegenError, Context,
-    control::ControlPlane,
-    ir,
-    isa::{TargetIsa, unwind::UnwindInfo},
-};
+use cranelift_codegen::{CodegenError, Context, control::ControlPlane, ir, isa::TargetIsa};
 use cranelift_module::{
     DataDescription, DataId, FuncId, Linkage, Module, ModuleDeclarations, ModuleError, ModuleReloc,
     ModuleResult,
 };
-use cranelift_object::{
-    ObjectBuilder, ObjectModule, ObjectProduct,
-    object::{
-        self, SectionKind,
-        write::{Relocation, SymbolSection},
-    },
-};
+use cranelift_object::{ObjectBuilder, ObjectModule, object};
 use std::{
     ffi::OsString,
     fmt,
@@ -45,6 +34,8 @@ use std::{
     process::Command,
     sync::Arc,
 };
+pub use vesper_cranelift_sys::windows_unwind::RUNTIME_FUNCTION_SIZE;
+use vesper_cranelift_sys::windows_unwind::{Unwound, write_unwind_tables};
 
 /// The only Windows target this backend emits.
 pub const MSVC_TARGET: &str = "x86_64-pc-windows-msvc";
@@ -152,13 +143,6 @@ pub fn check_target(triple: &target_lexicon::Triple) -> Result<(), WindowsNative
     }
 }
 
-/// One defined function's code range and unwind information.
-struct Unwound {
-    id: FuncId,
-    name: String,
-    info: Option<Vec<u8>>,
-}
-
 /// An [`ObjectModule`] that keeps the Windows x64 unwind information of every
 /// function it compiles. Every other call is forwarded unchanged, so the
 /// emitted code is exactly what [`super::object_instrumented`] produces for
@@ -235,29 +219,8 @@ impl Module for UnwindModule {
         }
         self.function_cache
             .define(&mut self.inner, func, ctx, ctrl_plane)?;
-        let compiled = ctx.compiled_code().ok_or_else(|| {
-            ModuleError::Compilation(CodegenError::Unsupported(format!(
-                "{name}: no compiled code after definition"
-            )))
-        })?;
-        let info = match compiled.create_unwind_info(self.inner.isa())? {
-            Some(UnwindInfo::WindowsX64(info)) => {
-                let mut bytes = vec![0; info.emit_size()];
-                info.emit(&mut bytes);
-                Some(bytes)
-            }
-            None => None,
-            Some(_) => {
-                return Err(ModuleError::Compilation(CodegenError::Unsupported(
-                    format!("{name}: Cranelift produced non-Windows unwind information"),
-                )));
-            }
-        };
-        self.functions.push(Unwound {
-            id: func,
-            name,
-            info,
-        });
+        self.functions
+            .push(Unwound::from_context(func, name, ctx, self.inner.isa())?);
         Ok(())
     }
     fn define_function_bytes(
@@ -289,83 +252,6 @@ impl Module for UnwindModule {
     fn define_data(&mut self, data_id: DataId, data: &DataDescription) -> ModuleResult<()> {
         self.inner.define_data(data_id, data)
     }
-}
-
-/// Size in bytes of one `RUNTIME_FUNCTION` (`BeginAddress`, `EndAddress`,
-/// `UnwindData`, each an image-relative `u32`).
-pub const RUNTIME_FUNCTION_SIZE: usize = 12;
-
-/// Write `.xdata` (one `UNWIND_INFO` per function) and `.pdata` (one
-/// `RUNTIME_FUNCTION` per function, sorted by address) into `product`.
-fn write_unwind_tables(
-    product: &mut ObjectProduct,
-    functions: &[Unwound],
-) -> Result<usize, WindowsNativeError> {
-    let mut rows = Vec::new();
-    for f in functions {
-        let Some((symbol, true)) = product.functions[f.id] else {
-            return Err(WindowsNativeError::Unwind {
-                function: f.name.clone(),
-                reason: "function symbol is not defined in the object".into(),
-            });
-        };
-        let sym = product.object.symbol(symbol);
-        let SymbolSection::Section(section) = sym.section else {
-            return Err(WindowsNativeError::Unwind {
-                function: f.name.clone(),
-                reason: "function symbol has no section".into(),
-            });
-        };
-        let (start, size) = (sym.value, sym.size);
-        if size == 0 || size > u64::from(u32::MAX) {
-            return Err(WindowsNativeError::Unwind {
-                function: f.name.clone(),
-                reason: format!("invalid code size {size}"),
-            });
-        }
-        match &f.info {
-            Some(info) => rows.push((section, start, symbol, size, info, f.name.as_str())),
-            // Cranelift only omits unwind information for frameless leaf
-            // functions, which Windows unwinds without a table entry.
-            None => continue,
-        }
-    }
-    if rows.is_empty() {
-        return Ok(0);
-    }
-    rows.sort_by_key(|r| (r.0, r.1));
-    let obj = &mut product.object;
-    let xdata = obj.add_section(Vec::new(), b".xdata".to_vec(), SectionKind::ReadOnlyData);
-    let pdata = obj.add_section(Vec::new(), b".pdata".to_vec(), SectionKind::ReadOnlyData);
-    let xdata_symbol = obj.section_symbol(xdata);
-    let addr32nb = object::RelocationFlags::Coff {
-        typ: object::pe::IMAGE_REL_AMD64_ADDR32NB,
-    };
-    for (_, _, symbol, size, info, name) in &rows {
-        let unwind_offset = obj.append_section_data(xdata, info, 4);
-        let row = obj.append_section_data(pdata, &[0; RUNTIME_FUNCTION_SIZE], 4);
-        let relocations = [
-            (row, *symbol, 0),
-            (row + 4, *symbol, *size as i64),
-            (row + 8, xdata_symbol, unwind_offset as i64),
-        ];
-        for (offset, symbol, addend) in relocations {
-            obj.add_relocation(
-                pdata,
-                Relocation {
-                    offset,
-                    symbol,
-                    addend,
-                    flags: addr32nb,
-                },
-            )
-            .map_err(|e| WindowsNativeError::Unwind {
-                function: (*name).to_string(),
-                reason: e.to_string(),
-            })?;
-        }
-    }
-    Ok(rows.len())
 }
 
 /// Compile `entry` to a Windows x64 COFF object with unwind tables. `isa`
@@ -410,7 +296,10 @@ pub(super) fn emit_with(
         inner, functions, ..
     } = m;
     let mut product = inner.finish();
-    write_unwind_tables(&mut product, &functions)?;
+    write_unwind_tables(&mut product, &functions).map_err(|e| WindowsNativeError::Unwind {
+        function: e.function,
+        reason: e.reason,
+    })?;
     let bytes = product.emit().map_err(|e| e.to_string())?;
     Ok((bytes, clif))
 }
