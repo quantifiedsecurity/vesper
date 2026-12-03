@@ -7,6 +7,38 @@
 /// `fail_only` functions with their failure records (#2425).
 pub const LIBRARIES: &[(&str, &str)] = &[
     (
+        "some_bind",
+        "pub copy struct E { pk0: u32, pk1: u32, pk2: u32, resource: u32, sync_before: u32, sync_after: u32, access_before: u32, access_after: u32 }
+pub copy struct Placement { pk0: u32, pk1: u32, pk2: u32 }
+pub struct Pl { buf: ChunkSeq[E] }
+fn sync_union(a: u32, b: u32) -> u32 {
+    if a == 0 { b } else if b == 0 { a } else { a | b }
+}
+fn no_access() -> u32 { 0x80000000 }
+fn access_union(a: u32, b: u32) -> u32 {
+    if a == no_access() { b } else if b == no_access() { a } else { a | b }
+}
+pub fn merge(inout pl: Pl, resource: u32, at: Placement, sync_before: u32, access_before: u32, sync_after: u32, access_after: u32) -> bool {
+    for i in 0..pl.buf.len() {
+        match pl.buf.try_get(i) {
+            Option::Some(e) => {
+                if e.pk0 == at.pk0 && e.pk1 == at.pk1 && e.pk2 == at.pk2 && e.resource == resource {
+                    let mut m = e;
+                    m.sync_before = sync_union(e.sync_before, sync_before);
+                    m.sync_after = sync_union(e.sync_after, sync_after);
+                    m.access_before = access_union(e.access_before, access_before);
+                    m.access_after = access_union(e.access_after, access_after);
+                    pl.buf.try_set(i, m);
+                    return true;
+                }
+            },
+            Option::None => (),
+        }
+    }
+    false
+}",
+    ),
+    (
         "generics",
         "fn grow(k: i64) -> i64 { if k > 100 { k } else { grow(wrapping_mul(k, 3)) } }
 fn tagged[T: mod copy](x: T, k: i64) -> i64 { let y: T = x; grow(k) }
