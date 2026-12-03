@@ -67,6 +67,51 @@ fn at[T: mod copy](in s: Slice[T], i: u64, fallback: T) -> T {
     }
 }
 
+// One iteration of a row scan. An absent slot ends the search at the count;
+// None means the occupied slot did not meet the bound and the scan continues.
+fn row_probe[K: mod copy](
+    in keys: ChunkSeq[K],
+    base: u64,
+    count: u64,
+    i: u64,
+    stop: fn(in K) -> bool
+) -> Option[u64] {
+    if i >= count {
+        Option::Some(count)
+    } else {
+        match keys.try_get(wrapping_add(base, i)) {
+            Option::Some(x) => if stop(in x) {
+                Option::Some(i)
+            } else {
+                Option::None
+            },
+            Option::None => Option::Some(count),
+        }
+    }
+}
+
+fn leaf_probe[K: mod copy](
+    in keys: ChunkSeq[K],
+    base: u64,
+    n: u64,
+    i: u64,
+    key: K,
+    less: fn(in K, in K) -> bool
+) -> Option[u64] {
+    row_probe(in keys, base, n, i, |in x| !less(in x, in key))
+}
+
+fn child_probe[K: mod copy](
+    in keys: ChunkSeq[K],
+    base: u64,
+    n: u64,
+    i: u64,
+    key: K,
+    less: fn(in K, in K) -> bool
+) -> Option[u64] {
+    row_probe(in keys, base, n, i, |in x| less(in key, in x))
+}
+
 // An empty ordered map.
 pub fn btree_new[K: mod copy + Ord, V: mod affine]() -> CacheBTree[K, V] {
     CacheBTree {
@@ -139,23 +184,14 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
         let base = wrapping_mul(node, 16);
         let mut i: u64 = 0;
         loop {
-            if i >= n {
-                break n;
-            }
-            match self.ikeys.try_get(wrapping_add(base, i)) {
-                Option::Some(sep) => {
-                    match k.cmp(sep) {
-                        Less => {
-                            break i;
-                        },
-                        _ => {},
-                    }
+            match child_probe(in self.ikeys, base, n, i, k, |in a, in b| a.cmp(b) == Less) {
+                Option::Some(bound) => {
+                    break bound;
                 },
                 Option::None => {
-                    break n;
+                    i = wrapping_add(i, 1);
                 },
             }
-            i = wrapping_add(i, 1);
         }
     }
 
@@ -165,23 +201,14 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
         let base = wrapping_mul(leaf, 16);
         let mut i: u64 = 0;
         loop {
-            if i >= n {
-                break n;
-            }
-            match self.lkeys.try_get(wrapping_add(base, i)) {
-                Option::Some(x) => {
-                    match x.cmp(k) {
-                        Less => {},
-                        _ => {
-                            break i;
-                        },
-                    }
+            match leaf_probe(in self.lkeys, base, n, i, k, |in a, in b| a.cmp(b) == Less) {
+                Option::Some(bound) => {
+                    break bound;
                 },
                 Option::None => {
-                    break n;
+                    i = wrapping_add(i, 1);
                 },
             }
-            i = wrapping_add(i, 1);
         }
     }
 

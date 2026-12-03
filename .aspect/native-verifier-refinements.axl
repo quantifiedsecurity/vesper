@@ -1,6 +1,10 @@
 """Replay supporting theorems against declarations taken directly from the package blobs."""
 
-load("./bounded-stdio.axl", "utf8")
+load("./btree-insert-flow.axl", "check_btree_insert_flow")
+load("./btree-search-flow.axl", "check_btree_search_flow")
+load("./bounded-stdio.axl", "bounded_run", "utf8")
+load("./flat-table-insert-flow.axl", "check_flat_table_insert_flow")
+load("./collection-readback.axl", "COLLECTION_MUTATIONS", "mutate_collection")
 load("./lib/bazel_exec.axl", "VESPER", "executable")
 load("./lib/process.axl", "capture", "command")
 
@@ -13,24 +17,29 @@ _SORT = "packages/vesper-std/sort/src/"
 _VERIFY_TIMEOUT_SECONDS = 180
 _AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
 _MODELS = [
+    ("BTreeInsertion", ["dense_insert_readback", "find_value_after_insert", "split_entries_implement_edit", "leaf_separator_routes_lookup", "promote_under_ancestors", "leaf_slot_is_leaf_pos", "child_slot_selects_route"]),
     ("CompilerDeclarationTraversal", ["CheckerInput.check_normal_return"]),
     ("SortRunComposition", ["StableExecution.contract", "insertion_frame", "merge_frame"]),
     ("IntrosortPartition", ["partition", "partition_terminates", "quick_correct", "Heap.heapsort", "Heap.range", "Heap.child_words", "Heap.offset_word"]),
-    ("FlatTableDenseEdits", ["physical_placement", "physical_removal", "physical_rebuild"]),
+    ("FlatTableDenseEdits", ["physical_placement", "physical_removal", "physical_rebuild", "raw_insert_readback", "raw_rebuild_positions", "raw_growth_insert_readback", "raw_insert_complete", "lawful_key_probe"]),
 ]
+_FLOW_CHECKS = [".aspect/lib/collection-flow.axl", ".aspect/btree-insert-flow.axl", ".aspect/btree-search-flow.axl", ".aspect/flat-table-insert-flow.axl"]
 _LINKED_MEMBERS = [
+    (_BTREE, "insert", "Vesper.BTreeInsertion.dense_insert_readback", "btree_replace::equal_arm_replaces_and_returns_the_matching_binding"),
+    (_FLAT, "insert", "Vesper.FlatTableDenseEdits.raw_insert_complete", "flat_steps::flat_table_probe_and_rebuild_steps"),
     (_SORT + "stable.ves", "stable_sort", "Vesper.SortRunComposition.StableExecution.contract", "stable_merge_refines_the_left_biased_merge_step"),
     (_SORT + "unstable.ves", "sort", "Vesper.IntrosortPartition.quick_correct", "unstable_partition_refines_the_scan_and_exchange_steps"),
     (_COMPILER + "check_driver.ves", "c_check", "Vesper.CompilerDeclarationTraversal.CheckerInput.check_normal_return", "validator_trace::steps::declaration_steps_refine_the_traversal_model"),
 ]
 _TYPED_PACKAGES = {
-    "owning_collections": ["packages/vesper-std/collections"],
+    "owning_collections": ["packages/vesper-std/collections", "packages/vesper-std/arena"],
     "self_host_check": ["packages/vesper-compiler"],
     "self_host_parse": ["packages/vesper-compiler"],
     "std_sort": ["packages/vesper-std/sort"],
 }
 _TYPED_CHECKS = [
     ("owning_collections", [
+        "owning_values_agree_with_the_model_and_do_not_leak",
         "btree_replace::equal_arm_replaces_and_returns_the_matching_binding",
         "flat_steps::flat_table_probe_and_rebuild_steps",
     ], ["tests/fixtures/collections/btree_replace.rs", "tests/fixtures/collections/flat_steps.rs"]),
@@ -70,6 +79,12 @@ _TYPED_CHECKS = [
 # Each group is a self-contained extraction unit. Keep dependency order
 # explicit, including the package constants and effects used by its functions.
 _CASES = [
+    (_PROOFS + "btree_search.proofs.lean", ["BTreeSearch.first_selected", "BTreeSearch.leaf_slot", "BTreeSearch.child_slot"], [
+        (_COLLECTIONS + "btree.ves", "fn", ["row_probe", "leaf_probe", "child_probe"]),
+    ]),
+    (_PROOFS + "flat_table_insert.proofs.lean", ["FlatTableInsert.insert_readback"], [
+        (_FLAT, "fn", ["replace_binding"]),
+    ]),
     (_PROOFS + "flat_table_capacity.proofs.lean", ["Vesper.rebuild_leaves_room"], [
         (_FLAT, "const", ["KEEP_INDEX"]), (_FLAT, "fn", ["rebuild_capacity"]),
     ]),
@@ -79,7 +94,22 @@ _CASES = [
     (_PROOFS + "flat_table_values.proofs.lean", ["Vesper.replace_binding_exact", "Vesper.remove_binding_exact"], [
         (_FLAT, "fn", ["replace_binding", "remove_binding"]),
     ]),
-    (_PROOFS + "btree_arenas.proofs.lean", ["BTreeArenas.append_binding", "BTreeArenas.write_entry", "BTreeArenas.replace_entry", "BTreeArenas.replace_found", "BTreeArenas.split_links"], [
+    (_PROOFS + "btree_parent_row.proofs.lean", ["BTreeParentTraversal.visit_columns", "BTreeParentRow.splice_row", "BTreeParentRow.physical_splice"], [
+        (_BTREE, "fn", ["at", "append_parent_entries", "append_parent_row"]),
+    ]),
+    (_PROOFS + "btree_internal_rows.proofs.lean", ["BTreeInternalRows.copy_buffer", "BTreeInternalRows.write_row"], [
+        (_BTREE, "const", ["INTERNAL_KEY_WIDTH", "INTERNAL_CHILD_WIDTH"]),
+        (_BTREE, "fn", ["at", "copy_parent_range", "write_internal_row"]),
+    ]),
+    (_PROOFS + "btree_allocation.proofs.lean", ["BTreeAllocation.pad_row", "BTreeAllocation.allocate_leaf_frame", "BTreeAllocation.allocate_internal_frame"], [
+        (_BTREE, "const", ["LEAF_WIDTH", "INTERNAL_KEY_WIDTH", "INTERNAL_CHILD_WIDTH"]),
+        (_BTREE, "fn", ["none_id", "pad_node_row", "allocate_leaf", "allocate_internal"]),
+    ]),
+    (_PROOFS + "btree_rows.proofs.lean", ["BTreeRows.copy_range", "BTreeRows.copy_entries", "BTreeRows.insert_entries", "BTreeRows.insert_row", "BTreeRows.split_rows"], [
+        (_BTREE, "const", ["LEAF_WIDTH", "LEAF_SPLIT_AT"]),
+        (_BTREE, "fn", ["none_id", "at", "write_leaf_entry", "copy_leaf_range", "copy_leaf_entries", "insert_leaf_entries", "insert_leaf_row", "split_leaf_rows"]),
+    ]),
+    (_PROOFS + "btree_arenas.proofs.lean", ["BTreeArenas.insert_readback", "BTreeArenas.append_binding", "BTreeArenas.write_entry", "BTreeArenas.replace_entry", "BTreeArenas.replace_found", "BTreeArenas.split_links"], [
         (_BTREE, "fn", ["none_id", "at", "write_leaf_entry", "push_value", "replace_value", "link_leaf_after"]),
     ]),
     (_PROOFS + "stable_run_end.proofs.lean", ["Vesper.run_end_exact", "Vesper.run_end_progress"], [
@@ -106,6 +136,57 @@ _CASES = [
         (_COMPILER + "syntax_tree.ves", "fn", ["syntax_token_budget"]),
     ]),
 ]
+
+_READBACK_MUTANTS = {
+    "BTreeArenas.insert_readback": "btree",
+    "FlatTableInsert.insert_readback": "flat-table",
+}
+_LEAN_DIAGNOSTIC_LIMIT = 128 * 1024
+
+def _check_readback_mutant(ctx, root, work, vesper, lean, source, proof, theorem):
+    name = _READBACK_MUTANTS[theorem]
+    path = work + "/" + name + "-mutant.ves"
+    ctx.std.fs.write(path, mutate_collection(source, name))
+    # A malformed edit or an extraction error must fail this gate. Verify the
+    # mutated model by itself before checking the original theorem against it.
+    argv = ["verify", path, "--extract", "--emit-lean", "--lean", lean, "--timeout", str(_VERIFY_TIMEOUT_SECONDS)]
+    for axiom in _AXIOMS:
+        argv.extend(["--allow-axiom", axiom])
+    model = capture(ctx, vesper, argv, root)
+    script = ctx.std.fs.read_to_string(root + "/" + proof)
+    lines = script.splitlines()
+    declaration = "theorem " + theorem.split(".")[-1] + " "
+    starts = [i for i, line in enumerate(lines) if line.startswith(declaration)]
+    if len(starts) != 1:
+        fail("Missing or ambiguous theorem: " + theorem)
+    start = starts[0]
+    end = len(lines)
+    for i in range(start + 1, len(lines)):
+        if lines[i] and not lines[i].startswith(" "):
+            end = i
+            break
+    prefix = model + "\n"
+    offset = len(prefix.split("\n"))
+    combined = work + "/" + name + "-mutant.lean"
+    ctx.std.fs.write(combined, prefix + script)
+    run = bounded_run(ctx, root, work, lean, ["--json", combined], timeout = _VERIFY_TIMEOUT_SECONDS, stdout_limit = _LEAN_DIAGNOSTIC_LIMIT, stderr_limit = _LEAN_DIAGNOSTIC_LIMIT, label = name + "-extract")
+    if run.code != 1:
+        fail("The mutant did not fail Lean proof checking: " + theorem)
+    for line in utf8(run.stdout).splitlines():
+        diagnostic = json.decode(line)
+        location = diagnostic.get("pos", {}).get("line", 0)
+        if diagnostic.get("severity") == "error" and start + offset <= location and location < end + offset:
+            module, original, replacement = COLLECTION_MUTATIONS[name]
+            return dict(
+                collection = name,
+                source = _COLLECTIONS + module,
+                mutation = dict(original = original, replacement = replacement),
+                mutated_unit_blob = capture(ctx, "git", ["hash-object", "--", path], root).strip(),
+                theorem = theorem,
+                status = "rejected",
+                proof_line = location - offset + 1,
+            )
+    fail("Lean did not reject the mutated " + theorem + " proof: " + utf8(run.stdout))
 
 def _run_audit(ctx, vesper, argv, root, lean, theorems):
     argv = argv + ["--lean", lean, "--timeout", str(_VERIFY_TIMEOUT_SECONDS), "--json"]
@@ -148,13 +229,15 @@ def replay_refinements(ctx, root, work, wasmtime, artifact):
                 fragments.append(utf8(source[declaration["start"]:declaration["end"]]))
                 declarations.append(declaration)
         unit = work + "/refinement.ves"
-        ctx.std.fs.write(unit, "\n\n".join(fragments) + "\n")
+        source = "\n\n".join(fragments) + "\n"
+        ctx.std.fs.write(unit, source)
         result = _run_audit(ctx, vesper, ["verify", unit, "--extract", "--proofs", root + "/" + proof], root, lean, theorems)
         if result["status"] != "kernel_checked":
             fail("Extraction proof rejected: " + proof)
         blobs[proof] = capture(ctx, "git", ["hash-object", "--", proof], root).strip()
         cases.append(dict(
             proofs = proof,
+            mutations = [_check_readback_mutant(ctx, root, work, vesper, lean, source, proof, name) for name in theorems if name in _READBACK_MUTANTS],
             declarations = declarations,
             status = result["status"],
             theorems = _theorems(result["audit"], theorems),
@@ -197,22 +280,37 @@ def replay_refinements(ctx, root, work, wasmtime, artifact):
         typed_checks.append(dict(target = target, tests = tests, fixtures = fixtures, package_sources = package_sources, status = "passed"))
     audited_names = [t["name"] for model in checked_models for t in model["theorems"]]
     executed_tests = [name for check in typed_checks for name in check["tests"]]
+    insert_flow = check_btree_insert_flow(ctx, root, vesper)
+    search_flow = check_btree_search_flow(ctx, root, vesper)
+    flat_flow = check_flat_table_insert_flow(ctx, root, vesper)
+    for checker in _FLOW_CHECKS:
+        blobs[checker] = capture(ctx, "git", ["hash-object", "--", checker], root).strip()
     linked_members = []
     for path, name, theorem, test in _LINKED_MEMBERS:
         if theorem not in audited_names or test not in executed_tests or path not in blobs:
             fail("Incomplete source refinement for " + name)
         size = len(bytes(ctx.std.fs.read_to_string(root + "/" + path)))
-        linked_members.append(dict(
+        linked = dict(
             declaration = _declaration(ctx, root, wasmtime, artifact, path, "fn", name, size),
             theorem = theorem,
             typed_source_check = test,
-        ))
+        )
+        if path == _FLAT and name == "insert":
+            linked["generic_hir_checks"] = ["flat_table_insert_flow"]
+            linked["typed_source_instantiation"] = "FlatTable[u64, u64]"
+        if path == _BTREE and name == "insert":
+            linked["generic_hir_checks"] = ["btree_insert_flow", "btree_search_flow"]
+            linked["typed_source_instantiation"] = "CacheBTree[u64, u64]"
+        linked_members.append(linked)
     return dict(
-        schema = "vesper.native-project-refinements/2",
+        schema = "vesper.native-project-refinements/3",
         span_units = "Zero-based UTF-8 byte offsets, end exclusive.",
         source_blobs = blobs,
         cases = cases,
         checked_lean_models = checked_models,
         typed_source_checks = typed_checks,
         linked_members = linked_members,
+        btree_insert_flow = insert_flow,
+        btree_search_flow = search_flow,
+        flat_table_insert_flow = flat_flow,
     )

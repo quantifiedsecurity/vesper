@@ -1,6 +1,6 @@
-// Straight-line writes to one borrowed slice at one in-bounds index. Each
-// store preserves the slice length and every other element. The final
-// value comes from the last store; the result is an offset from the index.
+// Straight-line Slice and ChunkSeq stores preserve length and untouched elements.
+// Contracts describe either the fully updated view or the Option returned by
+// try_get at an arbitrary probe. A function may also return an index offset.
 use self::boolean_contract::{
     Parser, Report, advance, erase_span, kind, spells, take_word, unlocated, words
 };
@@ -10,12 +10,12 @@ use @vesper/coma::contract::{INVALID, REFUTED, VERIFIED};
 use @vesper/front::kinds::{k_eof, k_int, k_lower, k_upper};
 use @vesper/front::lex::token_end;
 use @vesper/front::util::w32;
-use @vesper/place-ir::{Op, PoolKind, Tag};
+use self::record_layout::Name;
+use self::sequence_store::Operation;
 use @vesper/front::parse::integer_word;
 
 pub const UPDATED: Str = "updated";
 const INTRINSIC: Str = "wrapping_add";
-const STORE_OPERATION: Str = "TrySet";
 
 fn ident(inout p: Parser, in src: Slice[u8]) -> Option[u32] {
     let text = src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)];
@@ -27,6 +27,12 @@ fn ident(inout p: Parser, in src: Slice[u8]) -> Option[u32] {
         return Option::None;
     }
     symbol(inout p, k_lower())
+}
+fn placed(inout p: Parser, in src: Slice[u8]) -> Option[Name] {
+    let start = w32(in p.tokens.start, p.pos);
+    let end = token_end(in p.tokens, p.pos);
+    let sym = ident(inout p, in src)?;
+    Option::Some(Name { start: start, end: end, sym: sym })
 }
 fn same(inout p: Parser, in src: Slice[u8], id: u32) -> bool {
     ident(inout p, in src) == Option::Some(id)
@@ -71,6 +77,77 @@ fn offset(inout p: Parser, in src: Slice[u8], index: u32) -> Option[u64] {
     }
 }
 
+copy enum WriteClaim {
+    Updated(u32, u32),
+    Frame(u32)
+}
+fn post(
+    inout p: Parser,
+    in src: Slice[u8],
+    dst: u32,
+    index: u32,
+    generic: bool,
+    constrained: bool,
+    in args: ChunkSeq[u32],
+    in indices: ChunkSeq[u32]
+) -> Option[WriteClaim] {
+    if spells(in p, in src, in "Option") {
+        // The full-view counterexample below uses unrestricted scalar values.
+        if constrained {
+            return Option::None;
+        }
+        if !words(inout p, in src, in "Option :: Some (")
+            || !same(inout p, in src, dst)
+            || !words(inout p, in src, in ". view ( ) ) = ~ = old (")
+            || !same(inout p, in src, dst)
+            || !words(inout p, in src, in ". view ( ) ) . updated (")
+            || !same(inout p, in src, index)
+            || !take_word(inout p, in src, in ",")
+        {
+            return Option::None;
+        }
+        let wanted = ident(inout p, in src)?;
+        if !has(in args, wanted) || !take_word(inout p, in src, in ")") {
+            return Option::None;
+        }
+        let mut readback = wanted;
+        if take_word(inout p, in src, in "&&") {
+            if !same(inout p, in src, dst)
+                || !words(inout p, in src, in ". view ( ) [")
+                || !same(inout p, in src, index)
+                || !take_word(inout p, in src, in "]")
+            {
+                return Option::None;
+            }
+            // words can consume a matching prefix before it fails. Select the
+            // operator before consuming it, so malformed mixtures cannot parse.
+            let scalar_equality = !generic && take_word(inout p, in src, in "==");
+            if !scalar_equality && !words(inout p, in src, in "= ~ =") {
+                return Option::None;
+            }
+            readback = ident(inout p, in src)?;
+            if !has(in args, readback) {
+                return Option::None;
+            }
+        }
+        Option::Some(WriteClaim::Updated(wanted, readback))
+    } else {
+        if !same(inout p, in src, dst) || !words(inout p, in src, in ". try_get (") {
+            return Option::None;
+        }
+        let observed = ident(inout p, in src)?;
+        if !has(in indices, observed)
+            || !words(inout p, in src, in ") = ~ = old (")
+            || !same(inout p, in src, dst)
+            || !words(inout p, in src, in ". try_get (")
+            || !same(inout p, in src, observed)
+            || !words(inout p, in src, in ") )")
+        {
+            return Option::None;
+        }
+        Option::Some(WriteClaim::Frame(observed))
+    }
+}
 pub fn check(
     inout p: Parser,
     in src: Slice[u8],
@@ -85,21 +162,46 @@ pub fn check(
     }
     let fn_name = src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)];
     let function = ident(inout p, in src)?;
-    if !take_word(inout p, in src, in "[")
-        || spells(in p, in src, in "Slice")
-        || spells(in p, in src, in "Option")
-    {
-        return Option::None;
+    let generic = take_word(inout p, in src, in "[");
+    let mut ty: u32 = 0;
+    if generic {
+        if spells(in p, in src, in "Slice")
+            || spells(in p, in src, in "ChunkSeq")
+            || spells(in p, in src, in "Option")
+        {
+            return Option::None;
+        }
+        ty = symbol(inout p, k_upper())?;
+        if !words(inout p, in src, in ": mod copy ]") {
+            return Option::None;
+        }
     }
-    let ty = symbol(inout p, k_upper())?;
-    if !words(inout p, in src, in ": mod copy ] ( inout") {
+    if !words(inout p, in src, in "( inout") {
         return Option::None;
     }
     let dst = ident(inout p, in src)?;
-    if !words(inout p, in src, in ": Slice [")
-        || symbol(inout p, k_upper()) != Option::Some(ty)
-        || !words(inout p, in src, in "] ,")
+    if !take_word(inout p, in src, in ":")
+        || !(take_word(inout p, in src, in "Slice") || take_word(inout p, in src, in "ChunkSeq"))
+        || !take_word(inout p, in src, in "[")
     {
+        return Option::None;
+    }
+    if generic {
+        if symbol(inout p, k_upper()) != Option::Some(ty) {
+            return Option::None;
+        }
+    } else {
+        if !(spells(in p, in src, in "bool")
+            || spells(in p, in src, in "u8")
+            || spells(in p, in src, in "u16")
+            || spells(in p, in src, in "u32")
+            || spells(in p, in src, in "u64"))
+        {
+            return Option::None;
+        }
+        ty = symbol(inout p, k_lower())?;
+    }
+    if !words(inout p, in src, in "] ,") {
         return Option::None;
     }
     let index = ident(inout p, in src)?;
@@ -107,19 +209,38 @@ pub fn check(
         return Option::None;
     }
     let mut args = ChunkSeq::new[u32]();
+    let mut indices = ChunkSeq::new[u32]();
+    indices.push(index);
     while take_word(inout p, in src, in ",") {
         let arg = ident(inout p, in src)?;
         if arg == dst
             || arg == index
             || has(in args, arg)
+            || has(in indices, arg)
             || !take_word(inout p, in src, in ":")
-            || symbol(inout p, k_upper()) != Option::Some(ty)
         {
             return Option::None;
         }
-        args.push(arg);
+        let is_index = spells(in p, in src, in "u64");
+        let scalar = if kind(in p) == k_upper() {
+            symbol(inout p, k_upper())?
+        } else {
+            symbol(inout p, k_lower())?
+        };
+        if scalar == ty {
+            args.push(arg);
+        }
+        if is_index {
+            indices.push(arg);
+        } else if scalar != ty {
+            return Option::None;
+        }
     }
-    if !words(inout p, in src, in ") -> u64") {
+    if !take_word(inout p, in src, in ")") {
+        return Option::None;
+    }
+    let returns_offset = take_word(inout p, in src, in "->");
+    if returns_offset && !take_word(inout p, in src, in "u64") {
         return Option::None;
     }
     let start = w32(in p.tokens.start, p.pos);
@@ -131,49 +252,120 @@ pub fn check(
     {
         return Option::None;
     }
+    let mut separate: Option[u32] = Option::None;
+    let mut outside: Option[u32] = Option::None;
+    if take_word(inout p, in src, in "&&") {
+        let left = ident(inout p, in src)?;
+        if !has(in indices, left) {
+            return Option::None;
+        }
+        if take_word(inout p, in src, in "!=") {
+            let right = ident(inout p, in src)?;
+            if !has(in indices, right) || left == right {
+                return Option::None;
+            }
+            if left == index {
+                separate = Option::Some(right);
+            } else if right == index {
+                separate = Option::Some(left);
+            } else {
+                return Option::None;
+            }
+        } else {
+            if left == index
+                || !take_word(inout p, in src, in ">=")
+                || !same(inout p, in src, dst)
+                || !words(inout p, in src, in ". len ( )")
+            {
+                return Option::None;
+            }
+            separate = Option::Some(left);
+            outside = Option::Some(left);
+        }
+    }
     let first = w32(in p.tokens.start, p.pos);
-    if !words(inout p, in src, in "ensures Option :: Some (")
-        || !same(inout p, in src, dst)
-        || !words(inout p, in src, in ". view ( ) ) = ~ = old (")
-        || !same(inout p, in src, dst)
-        || !words(inout p, in src, in ". view ( ) ) . updated (")
-        || !same(inout p, in src, index)
-        || !take_word(inout p, in src, in ",")
-    {
+    if !take_word(inout p, in src, in "ensures") {
         return Option::None;
     }
-    let wanted = ident(inout p, in src)?;
-    if !has(in args, wanted) || !take_word(inout p, in src, in ")") {
-        return Option::None;
-    }
+    let claim = post(
+        inout p,
+        in src,
+        dst,
+        index,
+        generic,
+        separate != Option::None,
+        in args,
+        in indices
+    )?;
     let first_end = p.last_end;
     let second = w32(in p.tokens.start, p.pos);
-    if !words(inout p, in src, in "ensures result ==") {
-        return Option::None;
+    let mut expected_offset: u64 = 0;
+    if returns_offset {
+        if !words(inout p, in src, in "ensures result ==") {
+            return Option::None;
+        }
+        expected_offset = offset(inout p, in src, index)?;
     }
-    let expected_offset = offset(inout p, in src, index)?;
     let end = p.last_end;
     if !take_word(inout p, in src, in "{") {
         return Option::None;
     }
     let mut stored: Option[u32] = Option::None;
-    let mut stores: u64 = 0;
-    while @vesper/front::lex::token_sym(in p.tokens, p.pos) == dst && kind(in p) == k_lower() {
-        if !same(inout p, in src, dst)
-            || !words(inout p, in src, in ". try_set (")
-            || !same(inout p, in src, index)
-            || !take_word(inout p, in src, in ",")
-        {
+    let mut stores = ChunkSeq::new[Operation]();
+    let mut frame_violation = false;
+    while spells(in p, in src, in "let")
+        || (@vesper/front::lex::token_sym(in p.tokens, p.pos) == dst && kind(in p) == k_lower())
+    {
+        if take_word(inout p, in src, in "let") {
+            let local = ident(inout p, in src)?;
+            if local == dst
+                || local == index
+                || has(in args, local)
+                || has(in indices, local)
+                || !take_word(inout p, in src, in "=")
+            {
+                return Option::None;
+            }
+        }
+        let receiver = placed(inout p, in src)?;
+        if receiver.sym != dst || !words(inout p, in src, in ". try_set (") {
             return Option::None;
         }
-        let value = ident(inout p, in src)?;
-        if !has(in args, value) || !words(inout p, in src, in ") ;") {
+        let at = placed(inout p, in src)?;
+        if !has(in indices, at.sym) || !take_word(inout p, in src, in ",") {
             return Option::None;
         }
-        stored = Option::Some(value);
-        stores = wrapping_add(stores, 1);
+        let value = placed(inout p, in src)?;
+        if !has(in args, value.sym) || !words(inout p, in src, in ") ;") {
+            return Option::None;
+        }
+        match claim {
+            WriteClaim::Frame(observed) => {
+                // Failed stores do nothing. For a successful store only its
+                // own index changes. With no disequality the two indices may
+                // coincide; take two elements and an opposing pre-state value.
+                let disjoint = (observed == index && separate == Option::Some(at.sym))
+                    || (at.sym == index && separate == Option::Some(observed));
+                if !disjoint
+                    && outside != Option::Some(observed)
+                    && outside != Option::Some(at.sym)
+                {
+                    frame_violation = true;
+                }
+            },
+            WriteClaim::Updated(_, _) => {
+                if at.sym != index {
+                    return Option::None;
+                }
+                stored = Option::Some(value.sym);
+            },
+        }
+        stores.push(Operation::Write(receiver, at, value));
     }
-    let actual_offset = offset(inout p, in src, index)?;
+    let mut actual_offset: u64 = 0;
+    if returns_offset {
+        actual_offset = offset(inout p, in src, index)?;
+    }
     if !take_word(inout p, in src, in "}") || kind(in p) != k_eof() {
         return Option::None;
     }
@@ -187,34 +379,21 @@ pub fn check(
     let mut decline: u64 = 0;
     match lowered_from_source(in executable.as_str(), inout decline) {
         Option::Some(l) => {
-            if l.program.fn_count() != 1 {
-                return Option::Some(unlocated(INVALID));
-            }
-            let mut writes: u64 = 0;
-            for i in 0..l.program.insts.len() {
-                let ins = l.program.inst(i);
-                if ins.op == Op::Seq {
-                    if ins.n == 0 || l.program.tag(ins.a) != Tag::Pool {
-                        return Option::Some(unlocated(INVALID));
-                    }
-                    let op = l.program.pool_row(l.program.op(ins.a));
-                    if op.kind != PoolKind::MakeSeq
-                        || !l.ctx.names.spells(op.label, in STORE_OPERATION.as_bytes())
-                    {
-                        return Option::Some(unlocated(INVALID));
-                    }
-                    writes = wrapping_add(writes, 1);
-                }
-            }
-            if writes != stores {
+            if !self::sequence_store::agree(in l, in src, in stores) {
                 return Option::Some(unlocated(INVALID));
             }
         },
         Option::None => return Option::Some(unlocated(INVALID)),
     }
-    // For a missing/different value choose T=bool and an opposite pre-state
-    // value or argument. For unequal offsets choose index zero and length one.
-    if stored != Option::Some(wanted) {
+    // Each admitted scalar has at least two values. For a generic argument,
+    // instantiate T with bool. A different argument or untouched pre-state
+    // element can then disagree with the claim at index zero of a singleton.
+    let violated = match claim {
+        WriteClaim::Frame(_) => frame_violation,
+        WriteClaim::Updated(wanted, readback) =>
+            stored != Option::Some(wanted) || stored != Option::Some(readback),
+    };
+    if violated {
         return Option::Some(Report { status: REFUTED, start: first, end: first_end });
     }
     if actual_offset != expected_offset {

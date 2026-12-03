@@ -1,0 +1,61 @@
+use @vesper/coma::contract::{REFUTED, VERIFIED};
+use @vesper/verify-source::boolean_contract::{file_report, erase_checked, ordinary_module};
+
+const BUDGET: u64 = 1024;
+const FRESH: Str = "fn pair[T:mod copy](a:T,b:T)->ChunkSeq[T] ensures result.view() =~= seq_new[T]().appended(a).appended(b) ";
+const GROW: Str = "fn grow[T:mod copy](inout xs:ChunkSeq[T],inout ys:ChunkSeq[T],a:T,b:T) ensures xs.view() =~= old(xs.view()).appended(b) ";
+fn check(in signature: Str, in body: Str) -> u64 {
+    let mut src = String::new();
+    src.push_str(in signature);
+    src.push_str(in body);
+    file_report(in src.as_str(), BUDGET).status
+}
+test {
+    fn test_allocated_sequence_supports_literal_updates_and_failed_stores() -> bool {
+        let good = "{let mut x=ChunkSeq::new[T]();x.try_set(0,b);x.push(b);x.push(b);x.try_set(0,a);x.try_set(2,a);x}";
+        let wrong = "{let mut x=ChunkSeq::new[T]();x.push(b);x.push(b);x.try_set(1,a);x}";
+        let wrong_root = "{let mut x=ChunkSeq::new[T]();let mut y=ChunkSeq::new[T]();x.push(b);x.push(b);y.push(b);y.try_set(0,a);x}";
+        check(in FRESH, in good) == VERIFIED
+            && check(in FRESH, in wrong) == REFUTED
+            && check(in FRESH, in wrong_root) == REFUTED
+    }
+    fn test_owned_root_mutability_and_return_ownership() -> bool {
+        let immutable = "fn f[T:mod copy](a:T)->ChunkSeq[T] ensures result.view() =~= seq_new[T]().appended(a) {let x=ChunkSeq::new[T]();x.push(a);x}";
+        let borrowed = "fn f[T:mod copy](inout xs:ChunkSeq[T])->ChunkSeq[T] ensures result.view() =~= old(xs.view()) {xs}";
+        let shadow = "fn seq_new[T:mod copy](a:T)->ChunkSeq[T] ensures result.view() =~= seq_new[T]().appended(a) {let mut x=ChunkSeq::new[T]();x.push(a);x}";
+        file_report(in immutable, BUDGET).status != VERIFIED
+            && file_report(in borrowed, BUDGET).status != VERIFIED
+            && file_report(in shadow, BUDGET).status != VERIFIED
+    }
+    fn test_fresh_allocations_have_independent_views() -> bool {
+        check(
+            in FRESH,
+            in "{let mut x=ChunkSeq::new[T]();let mut y=ChunkSeq::new[T]();x.push(a);y.push(b);x.push(b);x}"
+        )
+            == VERIFIED
+            && check(
+                in FRESH,
+                in "{let mut x=ChunkSeq::new[T]();let mut y=ChunkSeq::new[T]();x.push(a);y.push(b);x.push(b);y}"
+            )
+                == REFUTED
+            && check(in FRESH, in "{let mut x=ChunkSeq::new[T]();x.push(b);x.push(a);x}") == REFUTED
+    }
+    fn test_append_keeps_entry_prefix_and_other_roots() -> bool {
+        check(in GROW, in "{ys.push(a);xs.push(b);}") == VERIFIED
+            && check(in GROW, in "{xs.push(a);ys.push(b);}") == REFUTED
+            && check(in GROW, in "{ys.push(b);}") == REFUTED
+            && check(in GROW, in "{xs.push(b);xs.clear();}") != VERIFIED
+    }
+    fn test_allocating_empty_sequence_erases_contract() -> bool {
+        let src = "fn empty[T:mod copy]()->ChunkSeq[T] ensures result.view() =~= seq_new[T]() {let x=ChunkSeq::new[T]();x}";
+        match erase_checked(in src, BUDGET) {
+            Option::Some(v) => ordinary_module(in v.as_str()),
+            Option::None => false,
+        }
+    }
+    fn test_mutating_another_owned_root_preserves_the_full_view() -> bool {
+        let frame = "fn frame[T:mod copy](inout left:ChunkSeq[T],inout right:ChunkSeq[T],value:T) ensures left.view() =~= old(left.view()) ";
+        check(in frame, in "{right.push(value);}") == VERIFIED
+            && check(in frame, in "{left.push(value);}") == REFUTED
+    }
+}

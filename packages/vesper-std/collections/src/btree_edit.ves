@@ -2,6 +2,11 @@
 // `CacheBTree[K, V]` (the layout is described in `btree.ves`).
 use self::btree::CacheBTree;
 
+const LEAF_WIDTH: u64 = 16;
+const LEAF_SPLIT_AT: u64 = 8;
+const INTERNAL_KEY_WIDTH: u64 = 16;
+const INTERNAL_CHILD_WIDTH: u64 = 17;
+
 fn none_id() -> u64 {
     18446744073709551615
 }
@@ -23,6 +28,90 @@ fn write_leaf_entry[K: mod copy](
 ) {
     keys.try_set(slot, key);
     ids.try_set(slot, value_id);
+}
+
+// Both leaf shifts and sibling copies move toward higher addresses. Copy the
+// high end first so an overlapping insertion keeps its lower source intact.
+// An occupied row bounds recursion by the BTree fanout.
+fn copy_leaf_range[T: mod copy](
+    inout arena: ChunkSeq[T],
+    source: u64,
+    destination: u64,
+    count: u64,
+    fallback: T
+) {
+    if count != 0 {
+        let last = wrapping_sub(count, 1);
+        let value = at(in arena.as_slice(), wrapping_add(source, last), fallback);
+        arena.try_set(wrapping_add(destination, last), value);
+        copy_leaf_range(inout arena, source, destination, last, fallback);
+    }
+}
+
+fn copy_leaf_entries[K: mod copy](
+    inout keys: ChunkSeq[K],
+    inout ids: ChunkSeq[u64],
+    source: u64,
+    destination: u64,
+    count: u64,
+    key_fallback: K,
+    id_fallback: u64
+) {
+    copy_leaf_range(inout keys, source, destination, count, key_fallback);
+    copy_leaf_range(inout ids, source, destination, count, id_fallback);
+}
+
+fn insert_leaf_entries[K: mod copy](
+    inout keys: ChunkSeq[K],
+    inout ids: ChunkSeq[u64],
+    slot: u64,
+    count: u64,
+    k: K,
+    v: u64
+) {
+    copy_leaf_entries(inout keys, inout ids, slot, wrapping_add(slot, 1), count, k, v);
+    write_leaf_entry(inout keys, inout ids, slot, k, v);
+}
+
+// Insert an entry into a leaf with room, advancing its occupied count.
+fn insert_leaf_row[K: mod copy](
+    inout keys: ChunkSeq[K],
+    inout ids: ChunkSeq[u64],
+    inout counts: ChunkSeq[u64],
+    leaf: u64,
+    pos: u64,
+    k: K,
+    v: u64
+) {
+    let base = wrapping_mul(leaf, LEAF_WIDTH);
+    let n = at(in counts.as_slice(), leaf, 0);
+    let shifted = if pos < n { wrapping_sub(n, pos) } else { 0 };
+    insert_leaf_entries(inout keys, inout ids, wrapping_add(base, pos), shifted, k, v);
+    counts.try_set(leaf, wrapping_add(n, 1));
+}
+
+// Move the upper half to a newly allocated leaf and expose both occupied rows.
+fn split_leaf_rows[K: mod copy](
+    inout keys: ChunkSeq[K],
+    inout ids: ChunkSeq[u64],
+    inout counts: ChunkSeq[u64],
+    leaf: u64,
+    right: u64,
+    k: K
+) {
+    let base = wrapping_mul(leaf, LEAF_WIDTH);
+    let rbase = wrapping_mul(right, LEAF_WIDTH);
+    copy_leaf_entries(
+        inout keys,
+        inout ids,
+        wrapping_add(base, LEAF_SPLIT_AT),
+        rbase,
+        LEAF_SPLIT_AT,
+        k,
+        none_id()
+    );
+    counts.try_set(leaf, LEAF_SPLIT_AT);
+    counts.try_set(right, LEAF_SPLIT_AT);
 }
 
 // Append the owned value and its reverse key at the same dense index.
@@ -62,62 +151,182 @@ fn link_leaf_after(
     forward.try_set(leaf, right);
 }
 
+// Extend the scratch rows by one column of the parent, inserting the
+// propagated separator before the old key and its child after the old child.
+fn append_parent_entries[K: mod copy](
+    inout keys: ChunkSeq[K],
+    inout kids: ChunkSeq[u64],
+    in source_keys: Slice[K],
+    in source_kids: Slice[u64],
+    key_base: u64,
+    child_base: u64,
+    i: u64,
+    count: u64,
+    slot: u64,
+    sep: K,
+    child: u64
+) {
+    if i == slot {
+        keys.push(sep);
+    }
+    if i < count {
+        keys.push(at(in source_keys, wrapping_add(key_base, i), sep));
+    }
+    kids.push(at(in source_kids, wrapping_add(child_base, i), child));
+    if i == slot {
+        kids.push(child);
+    }
+}
+
+// Visit all occupied columns, including the last child. An internal row
+// contains at most one more child than the separator fanout.
+fn append_parent_row[K: mod copy](
+    inout keys: ChunkSeq[K],
+    inout kids: ChunkSeq[u64],
+    in source_keys: Slice[K],
+    in source_kids: Slice[u64],
+    key_base: u64,
+    child_base: u64,
+    i: u64,
+    count: u64,
+    slot: u64,
+    sep: K,
+    child: u64
+) {
+    append_parent_entries(
+        inout keys,
+        inout kids,
+        in source_keys,
+        in source_kids,
+        key_base,
+        child_base,
+        i,
+        count,
+        slot,
+        sep,
+        child
+    );
+    if i < count {
+        append_parent_row(
+            inout keys,
+            inout kids,
+            in source_keys,
+            in source_kids,
+            key_base,
+            child_base,
+            wrapping_add(i, 1),
+            count,
+            slot,
+            sep,
+            child
+        );
+    }
+}
+
+// Copy occupied columns from the temporary split row to their arena slots.
+// The temporary keys and children are independent of the destination arenas.
+fn copy_parent_range[T: mod copy](
+    inout target: ChunkSeq[T],
+    in buffer: Slice[T],
+    source: u64,
+    destination: u64,
+    count: u64,
+    fallback: T
+) {
+    if count != 0 {
+        let last = wrapping_sub(count, 1);
+        let v = at(in buffer, wrapping_add(source, last), fallback);
+        target.try_set(wrapping_add(destination, last), v);
+        copy_parent_range(inout target, in buffer, source, destination, last, fallback);
+    }
+}
+
+fn write_internal_row[K: mod copy](
+    inout keys: ChunkSeq[K],
+    inout kids: ChunkSeq[u64],
+    inout counts: ChunkSeq[u64],
+    in source_keys: Slice[K],
+    in source_kids: Slice[u64],
+    node: u64,
+    from: u64,
+    count: u64,
+    kfill: K,
+    cfill: u64
+) {
+    copy_parent_range(
+        inout keys,
+        in source_keys,
+        from,
+        wrapping_mul(node, INTERNAL_KEY_WIDTH),
+        count,
+        kfill
+    );
+    copy_parent_range(
+        inout kids,
+        in source_kids,
+        from,
+        wrapping_mul(node, INTERNAL_CHILD_WIDTH),
+        wrapping_add(count, 1),
+        cfill
+    );
+    counts.try_set(node, count);
+}
+
+// Append a fixed number of padding slots. Both callers bound the count by
+// the node fanout; earlier rows keep their arena indices.
+fn pad_node_row[T: mod copy](inout arena: ChunkSeq[T], count: u64, value: T) {
+    if count != 0 {
+        arena.push(value);
+        pad_node_row(inout arena, wrapping_sub(count, 1), value);
+    }
+}
+
+fn allocate_leaf[K: mod copy](
+    inout keys: ChunkSeq[K],
+    inout ids: ChunkSeq[u64],
+    inout counts: ChunkSeq[u64],
+    inout next: ChunkSeq[u64],
+    inout prev: ChunkSeq[u64],
+    key: K
+) -> u64 {
+    let leaf = counts.len();
+    pad_node_row(inout keys, LEAF_WIDTH, key);
+    pad_node_row(inout ids, LEAF_WIDTH, none_id());
+    counts.push(0);
+    next.push(none_id());
+    prev.push(none_id());
+    leaf
+}
+
+fn allocate_internal[K: mod copy](
+    inout keys: ChunkSeq[K],
+    inout kids: ChunkSeq[u64],
+    inout counts: ChunkSeq[u64],
+    key: K
+) -> u64 {
+    let node = counts.len();
+    pad_node_row(inout keys, INTERNAL_KEY_WIDTH, key);
+    pad_node_row(inout kids, INTERNAL_CHILD_WIDTH, none_id());
+    counts.push(0);
+    node
+}
+
 impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
     // A new empty leaf, padded with `k`.
     fn new_leaf(inout self, k: K) -> u64 {
-        let id = self.lcount.len();
-        let mut i: u64 = 0;
-        loop {
-            if i >= 16 {
-                break;
-            }
-            self.lkeys.push(k);
-            self.lvids.push(none_id());
-            i = wrapping_add(i, 1);
-        }
-        self.lcount.push(0);
-        self.lnext.push(none_id());
-        self.lprev.push(none_id());
-        id
+        allocate_leaf(
+            inout self.lkeys,
+            inout self.lvids,
+            inout self.lcount,
+            inout self.lnext,
+            inout self.lprev,
+            k
+        )
     }
 
     // A new empty internal node, padded with `k`.
     fn new_internal(inout self, k: K) -> u64 {
-        let id = self.icount.len();
-        let mut i: u64 = 0;
-        loop {
-            if i >= 16 {
-                break;
-            }
-            self.ikeys.push(k);
-            self.ikids.push(none_id());
-            i = wrapping_add(i, 1);
-        }
-        self.ikids.push(none_id());
-        self.icount.push(0);
-        id
-    }
-
-    // Insert `k` with value position `v` at position `pos` of a leaf with
-    // room for it.
-    fn leaf_insert_at(inout self, leaf: u64, pos: u64, k: K, v: u64) {
-        let base = wrapping_mul(leaf, 16);
-        let n = at(in self.lcount.as_slice(), leaf, 0);
-        let mut i = n;
-        loop {
-            if i <= pos {
-                break;
-            }
-            let from = wrapping_add(base, wrapping_sub(i, 1));
-            let to = wrapping_add(base, i);
-            let moved = at(in self.lkeys.as_slice(), from, k);
-            self.lkeys.try_set(to, moved);
-            let moved = at(in self.lvids.as_slice(), from, v);
-            self.lvids.try_set(to, moved);
-            i = wrapping_sub(i, 1);
-        }
-        write_leaf_entry(inout self.lkeys, inout self.lvids, wrapping_add(base, pos), k, v);
-        self.lcount.try_set(leaf, wrapping_add(n, 1));
+        allocate_internal(inout self.ikeys, inout self.ikids, inout self.icount, k)
     }
 
     // Insert or replace; the previous value for `k`, if any. The value is
@@ -143,7 +352,7 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
         if self.root == none_id() {
             let leaf = self.new_leaf(k);
             let id = push_value(inout self.vals, inout self.vkeys, k, sink v);
-            self.leaf_insert_at(leaf, 0, k, id);
+            insert_leaf_row(inout self.lkeys, inout self.lvids, inout self.lcount, leaf, 0, k, id);
             self.root = leaf;
             self.height = 0;
             self.len = 1;
@@ -166,7 +375,7 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
         let leaf = node;
         let n = self.leaf_count(leaf);
         let pos = self.leaf_pos(leaf, k);
-        let base = wrapping_mul(leaf, 16);
+        let base = wrapping_mul(leaf, LEAF_WIDTH);
         if pos < n {
             let found = at(in self.lkeys.as_slice(), wrapping_add(base, pos), k);
             match found.cmp(k) {
@@ -179,38 +388,44 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
         }
         self.len = wrapping_add(self.len, 1);
         let id = push_value(inout self.vals, inout self.vkeys, k, sink v);
-        if n < 16 {
-            self.leaf_insert_at(leaf, pos, k, id);
+        if n < LEAF_WIDTH {
+            insert_leaf_row(
+                inout self.lkeys,
+                inout self.lvids,
+                inout self.lcount,
+                leaf,
+                pos,
+                k,
+                id
+            );
             return Option::None;
         }
         // Split the full leaf: entries 8..16 move to a new right sibling.
         let right = self.new_leaf(k);
-        let rbase = wrapping_mul(right, 16);
-        let mut i: u64 = 0;
-        loop {
-            if i >= 8 {
-                break;
-            }
-            let from = wrapping_add(base, wrapping_add(8, i));
-            let key = at(in self.lkeys.as_slice(), from, k);
-            let value_id = at(in self.lvids.as_slice(), from, none_id());
-            write_leaf_entry(
-                inout self.lkeys,
-                inout self.lvids,
-                wrapping_add(rbase, i),
-                key,
-                value_id
-            );
-            i = wrapping_add(i, 1);
-        }
-        self.lcount.try_set(leaf, 8);
-        self.lcount.try_set(right, 8);
+        let rbase = wrapping_mul(right, LEAF_WIDTH);
+        split_leaf_rows(inout self.lkeys, inout self.lvids, inout self.lcount, leaf, right, k);
         let next = self.leaf_next(leaf);
         link_leaf_after(inout self.lnext, inout self.lprev, leaf, right, next);
-        if pos <= 8 {
-            self.leaf_insert_at(leaf, pos, k, id);
+        if pos <= LEAF_SPLIT_AT {
+            insert_leaf_row(
+                inout self.lkeys,
+                inout self.lvids,
+                inout self.lcount,
+                leaf,
+                pos,
+                k,
+                id
+            );
         } else {
-            self.leaf_insert_at(right, wrapping_sub(pos, 8), k, id);
+            insert_leaf_row(
+                inout self.lkeys,
+                inout self.lvids,
+                inout self.lcount,
+                right,
+                wrapping_sub(pos, LEAF_SPLIT_AT),
+                k,
+                id
+            );
         }
         let sep = at(in self.lkeys.as_slice(), rbase, k);
         self.insert_parent(sep, right);
@@ -226,11 +441,11 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
         loop {
             if depth == 0 {
                 let top = self.new_internal(sep);
-                let tbase = wrapping_mul(top, 17);
+                let tbase = wrapping_mul(top, INTERNAL_CHILD_WIDTH);
                 let old = self.root;
                 self.ikids.try_set(tbase, old);
                 self.ikids.try_set(wrapping_add(tbase, 1), child);
-                self.ikeys.try_set(wrapping_mul(top, 16), sep);
+                self.ikeys.try_set(wrapping_mul(top, INTERNAL_KEY_WIDTH), sep);
                 self.icount.try_set(top, 1);
                 self.root = top;
                 self.height = wrapping_add(self.height, 1);
@@ -240,30 +455,26 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
             let node = at(in self.path.as_slice(), depth, 0);
             let slot = at(in self.slots.as_slice(), depth, 0);
             let n = at(in self.icount.as_slice(), node, 0);
-            let kbase = wrapping_mul(node, 16);
-            let cbase = wrapping_mul(node, 17);
+            let kbase = wrapping_mul(node, INTERNAL_KEY_WIDTH);
+            let cbase = wrapping_mul(node, INTERNAL_CHILD_WIDTH);
             // The node's separators and children with the new pair spliced
             // in at `slot`: `n + 1` separators and `n + 2` children.
             self.split_keys.clear();
             self.split_kids.clear();
-            let mut i: u64 = 0;
-            loop {
-                if i > n {
-                    break;
-                }
-                if i == slot {
-                    self.split_keys.push(sep);
-                }
-                if i < n {
-                    self.split_keys.push(at(in self.ikeys.as_slice(), wrapping_add(kbase, i), sep));
-                }
-                self.split_kids.push(at(in self.ikids.as_slice(), wrapping_add(cbase, i), child));
-                if i == slot {
-                    self.split_kids.push(child);
-                }
-                i = wrapping_add(i, 1);
-            }
-            if n < 16 {
+            append_parent_row(
+                inout self.split_keys,
+                inout self.split_kids,
+                in self.ikeys.as_slice(),
+                in self.ikids.as_slice(),
+                kbase,
+                cbase,
+                0,
+                n,
+                slot,
+                sep,
+                child
+            );
+            if n < INTERNAL_KEY_WIDTH {
                 self.write_internal(node, 0, wrapping_add(n, 1), sep, child);
                 break;
             }
@@ -280,22 +491,18 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
     // Fill `node` with `count` separators from `split_keys[from..]` and
     // `count + 1` children from `split_kids[from..]`.
     fn write_internal(inout self, node: u64, from: u64, count: u64, kfill: K, cfill: u64) {
-        let kbase = wrapping_mul(node, 16);
-        let cbase = wrapping_mul(node, 17);
-        let mut i: u64 = 0;
-        loop {
-            if i > count {
-                break;
-            }
-            if i < count {
-                let k = at(in self.split_keys.as_slice(), wrapping_add(from, i), kfill);
-                self.ikeys.try_set(wrapping_add(kbase, i), k);
-            }
-            let c = at(in self.split_kids.as_slice(), wrapping_add(from, i), cfill);
-            self.ikids.try_set(wrapping_add(cbase, i), c);
-            i = wrapping_add(i, 1);
-        }
-        self.icount.try_set(node, count);
+        write_internal_row(
+            inout self.ikeys,
+            inout self.ikids,
+            inout self.icount,
+            in self.split_keys.as_slice(),
+            in self.split_kids.as_slice(),
+            node,
+            from,
+            count,
+            kfill,
+            cfill
+        );
     }
 
     // Move the value at position `id` (of key `k`) out. The last value
@@ -309,7 +516,7 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
         if id != last {
             let lk = at(in self.vkeys.as_slice(), last, k);
             let leaf = self.find_leaf(lk);
-            let i = wrapping_add(wrapping_mul(leaf, 16), self.leaf_pos(leaf, lk));
+            let i = wrapping_add(wrapping_mul(leaf, LEAF_WIDTH), self.leaf_pos(leaf, lk));
             self.lvids.try_set(i, id);
             self.vkeys.try_set(id, lk);
         }
@@ -337,7 +544,7 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
         if pos >= n {
             return Option::None;
         }
-        let base = wrapping_mul(leaf, 16);
+        let base = wrapping_mul(leaf, LEAF_WIDTH);
         let found = at(in self.lkeys.as_slice(), wrapping_add(base, pos), k);
         match found.cmp(k) {
             Equal => {},

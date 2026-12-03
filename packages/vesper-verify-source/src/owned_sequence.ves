@@ -1,0 +1,308 @@
+// Each owned sequence starts with its entry-state view, or the empty view for
+// a fresh allocation. A push appends exactly one symbolic argument and leaves
+// every other owned root unaffected. No equality law on element types is needed.
+use self::boolean_contract::{Parser, Report, erase_span, kind, spells, take_word, unlocated, words};
+use self::pact_contract::symbol;
+use @vesper/check-lower-input::lowered_from_source;
+use @vesper/coma::contract::{INVALID, REFUTED, VERIFIED};
+use @vesper/front::kinds::{k_eof, k_lower, k_upper};
+use @vesper/front::lex::token_end;
+use @vesper/front::util::w32;
+use self::record_layout::Name;
+use self::sequence_store::Operation;
+use @vesper/front::parse::integer_word;
+
+const EMPTY_VIEW: Str = "seq_new";
+const APPENDED: Str = "appended";
+
+struct Root {
+    name: u32,
+    writable: bool,
+    suffix: ChunkSeq[u32]
+}
+fn ident(inout p: Parser, in src: Slice[u8]) -> Option[u32] {
+    let text = src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)];
+    if @vesper-std/bytes::views::starts_with(in text, in "r#".as_bytes())
+        || spells(in p, in src, in "_")
+        || spells(in p, in src, in "result")
+        || spells(in p, in src, in EMPTY_VIEW)
+        || spells(in p, in src, in "old")
+    {
+        return Option::None;
+    }
+    symbol(inout p, k_lower())
+}
+fn placed(inout p: Parser, in src: Slice[u8]) -> Option[Name] {
+    let start = w32(in p.tokens.start, p.pos);
+    let end = token_end(in p.tokens, p.pos);
+    let sym = ident(inout p, in src)?;
+    Option::Some(Name { sym: sym, start: start, end: end })
+}
+fn has(in values: ChunkSeq[u32], id: u32) -> bool {
+    for v in values {
+        if v == id {
+            return true;
+        }
+    }
+    false
+}
+fn index(in roots: ChunkSeq[Root], name: u32) -> Option[u64] {
+    for i in 0..roots.len() {
+        if let Option::Some(r) = roots.try_get(i) {
+            if r.name == name {
+                return Option::Some(i);
+            }
+        }
+    }
+    Option::None
+}
+fn type_arg(inout p: Parser, in src: Slice[u8], ty: u32) -> bool {
+    take_word(inout p, in src, in "[")
+        && symbol(inout p, k_upper()) == Option::Some(ty)
+        && take_word(inout p, in src, in "]")
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8]
+) -> Option[Report] {
+    let public = take_word(inout p, in src, in "pub");
+    if !take_word(inout p, in src, in "fn") {
+        return Option::None;
+    }
+    let fn_name = src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)];
+    let function = ident(inout p, in src)?;
+    if !take_word(inout p, in src, in "[")
+        || spells(in p, in src, in self::slice_word::CHUNK_SEQ)
+        || spells(in p, in src, in "Unit")
+    {
+        return Option::None;
+    }
+    let ty = symbol(inout p, k_upper())?;
+    if !words(inout p, in src, in ": mod copy ] (") {
+        return Option::None;
+    }
+    let mut values = ChunkSeq::new[u32]();
+    let mut roots = ChunkSeq::new[Root]();
+    while kind(in p) != @vesper/front::kinds::k_r_paren() {
+        let owner = take_word(inout p, in src, in "inout");
+        let id = ident(inout p, in src)?;
+        if has(in values, id)
+            || index(in roots, id) != Option::None
+            || !take_word(inout p, in src, in ":")
+        {
+            return Option::None;
+        }
+        if owner {
+            if !take_word(inout p, in src, in self::slice_word::CHUNK_SEQ)
+                || !type_arg(inout p, in src, ty)
+            {
+                return Option::None;
+            }
+            roots.push(Root { name: id, writable: true, suffix: ChunkSeq::new[u32]() });
+        } else {
+            if symbol(inout p, k_upper()) != Option::Some(ty) {
+                return Option::None;
+            }
+            values.push(id);
+        }
+        if !take_word(inout p, in src, in ",") {
+            break;
+        }
+    }
+    if !take_word(inout p, in src, in ")") {
+        return Option::None;
+    }
+    let entry_count = roots.len();
+    let mut returns = false;
+    if take_word(inout p, in src, in "->") {
+        if take_word(inout p, in src, in self::slice_word::CHUNK_SEQ) {
+            if !type_arg(inout p, in src, ty) {
+                return Option::None;
+            }
+            returns = true;
+        } else if !take_word(inout p, in src, in "Unit") {
+            return Option::None;
+        }
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    if !take_word(inout p, in src, in "ensures") {
+        return Option::None;
+    }
+    let mut target: Option[u64] = Option::None;
+    if !take_word(inout p, in src, in "result") {
+        let id = ident(inout p, in src)?;
+        target = Option::Some(index(in roots, id)?);
+    } else if !returns {
+        return Option::None;
+    }
+    if !words(inout p, in src, in ". view ( ) = ~ =") {
+        return Option::None;
+    }
+    let mut prefix: Option[u64] = Option::None;
+    if take_word(inout p, in src, in EMPTY_VIEW) {
+        if !type_arg(inout p, in src, ty) || !words(inout p, in src, in "( )") {
+            return Option::None;
+        }
+    } else {
+        if !words(inout p, in src, in "old (") {
+            return Option::None;
+        }
+        let id = ident(inout p, in src)?;
+        prefix = Option::Some(index(in roots, id)?);
+        if !words(inout p, in src, in ". view ( ) )") {
+            return Option::None;
+        }
+    }
+    let mut expected = ChunkSeq::new[u32]();
+    while take_word(inout p, in src, in ".") {
+        if !take_word(inout p, in src, in APPENDED) || !take_word(inout p, in src, in "(") {
+            return Option::None;
+        }
+        let value = ident(inout p, in src)?;
+        if !has(in values, value) || !take_word(inout p, in src, in ")") {
+            return Option::None;
+        }
+        expected.push(value);
+    }
+    let end = p.last_end;
+    if !take_word(inout p, in src, in "{") {
+        return Option::None;
+    }
+    let mut events = ChunkSeq::new[Operation]();
+    let mut returned: Option[u64] = Option::None;
+    while kind(in p) != @vesper/front::kinds::k_r_brace() {
+        if take_word(inout p, in src, in "let") {
+            let mutable = take_word(inout p, in src, in "mut");
+            let slot = placed(inout p, in src)?;
+            let id = slot.sym;
+            if index(in roots, id) != Option::None
+                || has(in values, id)
+                || !words(inout p, in src, in "= ChunkSeq :: new")
+                || !type_arg(inout p, in src, ty)
+                || !words(inout p, in src, in "( ) ;")
+            {
+                return Option::None;
+            }
+            roots.push(Root { name: id, writable: mutable, suffix: ChunkSeq::new[u32]() });
+            events.push(Operation::Allocate(slot));
+        } else {
+            let receiver = placed(inout p, in src)?;
+            let owner = index(in roots, receiver.sym)?;
+            if spells(in p, in src, in "}") {
+                // An inout parameter is borrowed. Moving it out would leave
+                // the caller's root uninitialized at function exit.
+                if owner < entry_count {
+                    return Option::Some(unlocated(INVALID));
+                }
+                returned = Option::Some(owner);
+                break;
+            }
+            if !take_word(inout p, in src, in ".") {
+                return Option::None;
+            }
+            let mut at: Option[u64] = Option::None;
+            if take_word(inout p, in src, in "try_set") {
+                // A fresh root has a completely known length at each store.
+                if owner < entry_count
+                    || !take_word(inout p, in src, in "(")
+                    || kind(in p) != @vesper/front::kinds::k_int()
+                {
+                    return Option::None;
+                }
+                let (ok, word) = integer_word(
+                    in src,
+                    w32(in p.tokens.start, p.pos),
+                    token_end(in p.tokens, p.pos)
+                );
+                if !ok {
+                    return Option::None;
+                }
+                self::boolean_contract::advance(inout p);
+                if !take_word(inout p, in src, in ",") {
+                    return Option::None;
+                }
+                at = Option::Some(word);
+            } else if !words(inout p, in src, in "push (") {
+                return Option::None;
+            }
+            let value = placed(inout p, in src)?;
+            if !has(in values, value.sym) || !words(inout p, in src, in ") ;") {
+                return Option::None;
+            }
+            match roots.try_get_mut(owner) {
+                Option::Some(r) => {
+                    if !r.writable {
+                        return Option::Some(unlocated(INVALID));
+                    }
+                    match at {
+                        Option::Some(i) => {
+                            let written = r.suffix.try_set(i, value.sym);
+                            events.push(Operation::WriteLiteral(receiver, i, value));
+                        },
+                        Option::None => {
+                            r.suffix.push(value.sym);
+                            events.push(Operation::Append(receiver, value));
+                        },
+                    }
+                },
+                Option::None => return Option::None,
+            }
+        }
+    }
+    if !take_word(inout p, in src, in "}")
+        || kind(in p) != k_eof()
+        || returns != (returned != Option::None)
+    {
+        return Option::None;
+    }
+    if !all && !fn_name.eq(in name.as_bytes()) {
+        return Option::Some(unlocated(INVALID));
+    }
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    let executable = String::from_utf8(in erased.as_slice())?;
+    let mut decline: u64 = 0;
+    let l = match lowered_from_source(in executable.as_str(), inout decline) {
+        Option::Some(ir) => ir,
+        Option::None => return Option::Some(unlocated(INVALID)),
+    };
+    if !self::sequence_store::agree(in l, in src, in events) {
+        return Option::Some(unlocated(INVALID));
+    }
+    let selected = match target {
+        Option::Some(i) => i,
+        Option::None => returned?
+    };
+    let base = if selected < entry_count {
+        Option::Some(selected)
+    } else {
+        Option::None
+    };
+    let equal = match roots.try_get(selected) {
+        Option::Some(actual) => {
+            let mut same = base == prefix && actual.suffix.len() == expected.len();
+            for j in 0..expected.len() {
+                if actual.suffix.try_get(j) != expected.try_get(j) {
+                    same = false;
+                }
+            }
+            same
+        },
+        Option::None => return Option::None,
+    };
+    // Distinct entry roots may have different lengths. For equal prefixes,
+    // different lengths or unequal generic arguments witness inequality.
+    if !equal {
+        return Option::Some(Report { status: REFUTED, start: start, end: end });
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}

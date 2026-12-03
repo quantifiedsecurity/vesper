@@ -1,0 +1,193 @@
+// Match source mutations to typed sequence operations. Place IR gives fresh
+// local bindings unique slot names; an allocation records the slot receiving
+// its result so subsequent operations resolve to that same owned root.
+use self::record_layout::Name;
+use @vesper/check-data::types::TyPass;
+use @vesper/place-ir-lower::lower::L;
+use @vesper/place-ir::{InstRow, Lit, Op, Pat, PoolKind, Tag};
+const NEW: Str = "New";
+const PUSH: Str = "Push";
+const TRY_SET: Str = "TrySet";
+const ARGUMENT_HEADER: u64 = 2;
+const ARGUMENT_WORDS: u64 = 4;
+const ARGUMENT_ROOT: u64 = 2;
+const ARGUMENT_PATH: u64 = 3;
+const STORE_ARGUMENTS: u64 = 3;
+const PUSH_ARGUMENTS: u64 = 2;
+const VALUE_ARGUMENT: u64 = 2;
+const BIND_WORDS: u64 = 5;
+const BIND_START: u64 = 2;
+const BIND_END: u64 = 3;
+const BIND_NAME: u64 = 4;
+const LITERAL_WORDS: u64 = 3;
+const LITERAL_HIGH: u64 = 2;
+const READ_WORDS: u64 = 4;
+const READ_PASS: u64 = 2;
+const READ_PROJECTIONS: u64 = 3;
+
+pub copy enum Operation {
+    Allocate(Name),
+    Append(Name, Name),
+    Write(Name, Name, Name),
+    WriteLiteral(Name, u64, Name)
+}
+copy struct Slot {
+    source: u32,
+    ir: u64
+}
+fn arg_at(base: u64, parameter: u64) -> u64 {
+    wrapping_add(wrapping_add(base, ARGUMENT_HEADER), wrapping_mul(parameter, ARGUMENT_WORDS))
+}
+fn producer(in l: L, before: u64, register: u64) -> Option[InstRow] {
+    let mut pos = before;
+    while pos > 0 {
+        pos = wrapping_sub(pos, 1);
+        let ins = l.program.inst(pos);
+        if widen_u64(ins.dest) == register {
+            return Option::Some(ins);
+        }
+    }
+    Option::None
+}
+fn argument(
+    in l: L,
+    in src: Slice[u8],
+    in slots: ChunkSeq[Slot],
+    pos: u64,
+    base: u64,
+    parameter: u64,
+    name: Name,
+    pass: u8
+) -> bool {
+    let at = arg_at(base, parameter);
+    let root = wrapping_add(at, ARGUMENT_ROOT);
+    let path = wrapping_add(at, ARGUMENT_PATH);
+    let encoded = l.program.op(root);
+    if l.program.tag(at) != Tag::Raw
+        || l.program.op(at) != widen_u64(pass)
+        || l.program.tag(wrapping_add(at, 1)) != Tag::Value
+        || l.program.tag(root) != Tag::OptName
+        || encoded == 0
+        || l.program.tag(path) != Tag::Path
+        || l.program.op(path) >= l.program.path_count()
+        || l.program.path(l.program.op(path)).n != 0
+    {
+        return false;
+    }
+    let symbol = wrapping_sub(encoded, 1);
+    let read = match producer(in l, pos, l.program.op(wrapping_add(at, 1))) {
+        Option::Some(ins) => ins,
+        Option::None => return false,
+    };
+    if read.op != Op::Read
+        || read.n != READ_WORDS
+        || l.program.op(read.a) != symbol
+        || l.program.op(wrapping_add(read.a, 1)) != l.program.op(path)
+        || l.program.op(wrapping_add(read.a, READ_PASS)) != widen_u64(pass)
+        || l.program.op(wrapping_add(read.a, READ_PROJECTIONS)) != 0
+    {
+        return false;
+    }
+    for slot in slots {
+        if slot.source == name.sym {
+            return slot.ir == symbol;
+        }
+    }
+    l.ctx.names.spells(wrapping_u32(symbol), in src[name.start..name.end])
+}
+fn operation(in l: L, ins: InstRow, count: u64, in label: Str) -> bool {
+    if ins.n != wrapping_add(ARGUMENT_HEADER, wrapping_mul(count, ARGUMENT_WORDS))
+        || l.program.tag(ins.a) != Tag::Pool
+        || l.program.op(ins.a) >= l.program.pool.len()
+        || l.program.op(wrapping_add(ins.a, 1)) != count
+    {
+        return false;
+    }
+    let row = l.program.pool_row(l.program.op(ins.a));
+    row.kind == PoolKind::MakeSeq && l.ctx.names.spells(row.label, in label.as_bytes())
+}
+fn allocated_slot(in l: L, pos: u64, ins: InstRow, source: Name) -> Option[Slot] {
+    if !operation(in l, ins, 0, in NEW) || wrapping_add(pos, 1) >= l.program.insts.len() {
+        return Option::None;
+    }
+    let bind = l.program.inst(wrapping_add(pos, 1));
+    let name = wrapping_add(bind.a, BIND_NAME);
+    if bind.op != Op::Bind
+        || bind.n != BIND_WORDS
+        || l.program.tag(bind.a) != Tag::Value
+        || l.program.op(bind.a) != widen_u64(ins.dest)
+        || l.program.op(wrapping_add(bind.a, 1)) != Pat::Bind
+        || l.program.op(wrapping_add(bind.a, BIND_START)) != source.start
+        || l.program.op(wrapping_add(bind.a, BIND_END)) != source.end
+        || l.program.tag(name) != Tag::Name
+    {
+        return Option::None;
+    }
+    Option::Some(Slot { source: source.sym, ir: l.program.op(name) })
+}
+fn literal(in l: L, pos: u64, base: u64, expected: u64) -> bool {
+    let at = arg_at(base, 1);
+    if l.program.tag(at) != Tag::Raw
+        || l.program.op(at) != TyPass::Sink
+        || l.program.tag(wrapping_add(at, 1)) != Tag::Value
+        || l.program.op(wrapping_add(at, ARGUMENT_ROOT)) != 0
+    {
+        return false;
+    }
+    let register = l.program.op(wrapping_add(at, 1));
+    let ins = match producer(in l, pos, register) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let tag = l.program.op(ins.a);
+    ins.op == Op::Const
+        && ins.n == LITERAL_WORDS
+        && (tag == Lit::Int || tag == Lit::WideInt)
+        && l.program.op(wrapping_add(ins.a, 1)) == expected
+        && l.program.op(wrapping_add(ins.a, LITERAL_HIGH)) == 0
+}
+pub fn agree(in l: L, in src: Slice[u8], in events: ChunkSeq[Operation]) -> bool {
+    if l.program.fn_count() != 1 {
+        return false;
+    }
+    let mut slots = ChunkSeq::new[Slot]();
+    let mut count: u64 = 0;
+    for i in 0..l.program.insts.len() {
+        let ins = l.program.inst(i);
+        if ins.op != Op::Seq {
+            continue;
+        }
+        let event = match events.try_get(count) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let valid = match event {
+            Operation::Allocate(name) => match allocated_slot(in l, i, ins, name) {
+                Option::Some(slot) => {
+                    slots.push(slot);
+                    true
+                },
+                Option::None => false,
+            },
+            Operation::Append(owner, v) =>
+                operation(in l, ins, PUSH_ARGUMENTS, in PUSH)
+                    && argument(in l, in src, in slots, i, ins.a, 0, owner, TyPass::Inout)
+                    && argument(in l, in src, in slots, i, ins.a, 1, v, TyPass::Sink),
+            Operation::Write(owner, idx, v) =>
+                operation(in l, ins, STORE_ARGUMENTS, in TRY_SET)
+                    && argument(in l, in src, in slots, i, ins.a, 0, owner, TyPass::Inout)
+                    && argument(in l, in src, in slots, i, ins.a, 1, idx, TyPass::Sink)
+                    && argument(in l, in src, in slots, i, ins.a, VALUE_ARGUMENT, v, TyPass::Sink),
+            Operation::WriteLiteral(owner, idx, v) =>
+                operation(in l, ins, STORE_ARGUMENTS, in TRY_SET)
+                    && argument(in l, in src, in slots, i, ins.a, 0, owner, TyPass::Inout)
+                    && literal(in l, i, ins.a, idx)
+                    && argument(in l, in src, in slots, i, ins.a, VALUE_ARGUMENT, v, TyPass::Sink),
+        };
+        if !valid {
+            return false;
+        }
+        count = wrapping_add(count, 1);
+    }
+    count == events.len()
+}

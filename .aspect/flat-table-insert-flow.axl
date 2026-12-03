@@ -1,0 +1,148 @@
+"""Check generic FlatTable lookup and insertion against the physical probe model."""
+
+load("./lib/collection-flow.axl", "event", "read_collection_hir", "replay_method")
+load("./lib/process.axl", "capture")
+
+_PACKAGE = "packages/vesper-std/collections"
+_PREFIX = "vesper_2std__collections__flat_1table__"
+_NONE = "Option::None"
+_SOME = "Option::Some"
+_KEEP = 0
+_EMPTY = 0
+_TOMB = (1 << 64) - 1
+
+def _named(name):
+    return {"Named": [name, []]}
+
+def _slice(field):
+    return ("slice", "self." + field)
+
+def _sentinel():
+    return event("none_id", result = "sentinel")
+
+def _branch(op, a, b, take):
+    return event("branch", [(op, a, b)], take)
+
+def _find():
+    return [
+        event(".hash", ["key"], "raw hash"),
+        event("mix", ["raw hash"], "hash"),
+        event(".find_slot", ["self", "key", "hash"], "slot"),
+        _sentinel(),
+    ]
+
+def _insert():
+    word = event("at", [_slice("slots"), "slot", 1], "word")
+    old = event("replace_binding", [("Inout", "self.vals"), ("-", "word", 1), ("Sink", "value")], "previous")
+    paths = {"replace": _find() + [_branch("!=", "slot", "sentinel", True), word, old, event("return", ["previous"])]}
+    for grow in (True, False):
+        prefix = _find() + [
+            _branch("!=", "slot", "sentinel", False),
+            event(".len", ["self.keys"], "size"),
+            event("rebuild_capacity", [("+", "self.mask", 1), "size", "self.tombs"], "capacity"),
+            _branch("!=", "capacity", _KEEP, grow),
+        ]
+        if grow:
+            prefix.append(event(".rebuild", ["self", "capacity"]))
+        paths["grow" if grow else "retain"] = prefix + [
+            event(".len", ["self.keys"], "next"),
+            event(".push", ["self.keys", "key"]), event(".push", ["self.vals", ("Sink", "value")]),
+            event(".push", ["self.hashes", "hash"]), event(".place", ["self", "hash", "next"]),
+            event("return", [_NONE]),
+        ]
+    return paths
+
+def _probe():
+    # Generalize the live slot at loop entry, then account for every exit
+    # and successor at that arbitrary slot.
+    head = [event("loop head", result = [(("&", "hash", "self.mask"), "i")]),
+            event("at", [_slice("slots"), "i", _EMPTY], "word")]
+    back = event("continue loop", [("&", ("+", "i", 1), "self.mask")])
+    live = head + [_branch("==", "word", _EMPTY, False), _sentinel()]
+    index = ("-", "word", 1)
+    occupied = live + [_branch("!=", "word", "sentinel", True), event("at", [_slice("hashes"), index, 0], "cached")]
+    same_hash = occupied + [_branch("==", "cached", "hash", True), event(".try_get", ["self.keys", index], "entry")]
+    some = same_hash + [event("match", ["entry"], (_SOME, "candidate")), event(".eq", ["candidate", "key"], "equal")]
+    return {
+        "empty": head + [_branch("==", "word", _EMPTY, True), _sentinel(), event("exit loop", ["i"]), event("return", ["sentinel"])],
+        "tombstone": live + [_branch("!=", "word", "sentinel", False), back],
+        "hash mismatch": occupied + [_branch("==", "cached", "hash", False), back],
+        "missing dense key": same_hash + [event("match", ["entry"], _NONE), back],
+        "unequal key": some + [event("branch", ["equal"], False), back],
+        "equal key": some + [event("branch", ["equal"], True), event("exit loop", ["i"]), event("return", ["i"])],
+    }
+
+def _cases():
+    k = (_named("K"), "In", "key")
+    v = (_named("V"), "Sink", "value")
+    u = _named("u64")
+    r = ("Infer", "In", "self")
+    return {
+        "insert": ([("Infer", "Inout", "self"), k, v], {"Named": ["Option", [_named("V")]]}, _insert()),
+        "find_slot": ([r, k, (u, "In", "hash")], u, _probe()),
+        "position": ([r, k], u, {
+            "absent": _find() + [_branch("==", "slot", "sentinel", True), _sentinel(), event("return", ["sentinel"])],
+            "present": _find() + [_branch("==", "slot", "sentinel", False), event("at", [_slice("slots"), "slot", 1], "word"), event("return", [("-", "word", 1)])],
+        }),
+    }
+
+def _verify(hir):
+    ty = {"Named": [_PREFIX + "FlatTable", [_named("K"), _named("V")]]}
+    generics = [{"name": "K", "bound": "Copy", "row": False}, {"name": "V", "bound": "Affine", "row": False}]
+    cases = _cases()
+    methods = [f for item in hir["items"] if "Impl" in item and item["Impl"]["ty"] == ty and
+               item["Impl"]["generics"] == generics for f in item["Impl"]["methods"] if f["name"] in cases]
+    if sorted([f["name"] for f in methods]) != sorted(cases.keys()):
+        fail("Missing or ambiguous generic FlatTable driver")
+    constants = {_PREFIX + "const$KEEP_1INDEX": _KEEP, _PREFIX + "none_1id": _TOMB}
+    seen = []
+    for item in hir["items"]:
+        f = item.get("Function")
+        if f != None and f["name"] in constants:
+            body = f["body"]["kind"]["Block"]
+            if f["params"] or body["statements"] or body["tail"]["kind"] != {"Literal": {"Int": constants[f["name"]]}}:
+                fail("Unexpected FlatTable sentinel: " + f["name"])
+            seen.append(f["name"])
+    if sorted(seen) != sorted(constants.keys()):
+        fail("Missing or ambiguous FlatTable sentinel")
+    checked = []
+    for f in methods:
+        name = f["name"]
+        params, result, paths = cases[name]
+        if f["result"] != result:
+            fail("Unexpected result type for FlatTable." + name)
+        for path, trace in paths.items():
+            mismatch = replay_method(f, params, trace, {"KEEP_INDEX": _KEEP}, _PREFIX)
+            if mismatch:
+                return checked, name, path, mismatch
+            checked.append(name + ": " + path)
+    return checked, "", "", ""
+
+def check_flat_table_insert_flow(ctx, root, vesper):
+    package = root + "/" + _PACKAGE
+    checked, name, path, mismatch = _verify(read_collection_hir(ctx, root, vesper, package))
+    if mismatch:
+        fail("FlatTable %s / %s: %s" % (name, path, mismatch))
+    work = ctx.std.fs.mkdtemp()
+    ctx.defer(lambda: ctx.std.fs.remove_dir_all(work))
+    ctx.std.fs.create_dir_all(work + "/src")
+    ctx.std.fs.copy(package + "/Loom.toml", work + "/Loom.toml")
+    for entry in ctx.std.fs.read_dir(package + "/src"):
+        if entry.is_file and entry.path.endswith(".ves"):
+            ctx.std.fs.copy(package + "/src/" + entry.path, work + "/src/" + entry.path)
+    source = _PACKAGE + "/src/flat_table.ves"
+    live = ctx.std.fs.read_to_string(root + "/" + source)
+    mutations = []
+    for old, new, target in [
+        ("self.place(h, e);\n        Option::None", "self.place(e, h);\n        Option::None", "insert"),
+        ("if x.eq(k)", "if k.eq(k)", "find_slot"),
+    ]:
+        if len(live.split(old)) != 2:
+            fail("Expected a unique FlatTable mutation site: " + old)
+        ctx.std.fs.write(work + "/src/flat_table.ves", live.replace(old, new))
+        _, name, path, mismatch = _verify(read_collection_hir(ctx, root, vesper, work))
+        if not mismatch or name != target:
+            fail("Generic FlatTable wiring admitted mutation: " + new)
+        mutations.append(dict(method = name, path = path, mismatch = mismatch, original = old, replacement = new))
+    return dict(source = source, source_blob = capture(ctx, "git", ["hash-object", "--", source], root).strip(),
+                representation = "type-checked generic package HIR before optimization", paths = checked, mutations = mutations)

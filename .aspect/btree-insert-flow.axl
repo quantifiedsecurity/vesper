@@ -1,0 +1,234 @@
+"""Replay one arbitrary traversal or promotion step in the checked generic BTree drivers."""
+
+load("./lib/collection-flow.axl", "event", "read_collection_hir", "replay_method")
+load("./lib/process.axl", "capture")
+
+_PACKAGE = "packages/vesper-std/collections"
+_EDIT = "vesper_2std__collections__btree_1edit__"
+_TREE = "vesper_2std__collections__btree__CacheBTree"
+_NONE = "Option::None"
+_UNIT = "()"
+_MISSING_NODE = (1 << 64) - 1
+_LEAF_WIDTH = 16
+_SPLIT = 8
+_CHILD_WIDTH = _LEAF_WIDTH + 1
+_CONSTANTS = {"LEAF_WIDTH": _LEAF_WIDTH, "LEAF_SPLIT_AT": _SPLIT, "INTERNAL_KEY_WIDTH": _LEAF_WIDTH, "INTERNAL_CHILD_WIDTH": _CHILD_WIDTH}
+
+def _named(n):
+    return {"Named": [n, []]}
+
+def _inout(place):
+    return ("Inout", "self." + place)
+
+def _slice(field):
+    return ("slice", "self." + field)
+
+def _leaf_write(leaf, pos):
+    return event("insert_leaf_row", [_inout("lkeys"), _inout("lvids"), _inout("lcount"), leaf, pos, "key", "id"])
+
+def _push_value():
+    return event("push_value", [_inout("vals"), _inout("vkeys"), "key", ("Sink", "value")], "id")
+
+def _branch(op, a, b, decision):
+    return event("branch", [(op, a, b)], decision)
+
+def _write(field, value):
+    return event("write field", ["self." + field, value])
+
+def _returns(value):
+    return event("return", [value])
+
+def _empty(is_empty):
+    return [event("none_id", result = "missing"), _branch("==", "self.root", "missing", is_empty)]
+
+def _descent():
+    return _empty(False) + [
+        event(".clear", ["self.path"]), event(".clear", ["self.slots"]),
+        event("loop head", result = [("self.root", "node"), ("self.height", "height")]),
+    ]
+
+def _leaf(equal, order):
+    # Stop at an arbitrary leaf, with all traversed ancestors on the two stacks.
+    path = _descent() + [
+        _branch("==", "height", 0, True), event("exit loop", ["node", "height"]),
+        event(".leaf_count", ["self", "node"], "count"), event(".leaf_pos", ["self", "node", "key"], "pos"),
+        _branch("<", "pos", "count", equal),
+    ]
+    if equal:
+        slot = ("+", ("*", "node", _LEAF_WIDTH), "pos")
+        path += [
+            event("at", [_slice("lkeys"), slot, "key"], "found"), event(".cmp", ["found", "key"], "ordering"),
+            event("match", ["ordering"], order),
+        ]
+    return path
+
+def _insert_cases():
+    cases = {
+        "empty root": _empty(True) + [
+            event(".new_leaf", ["self", "key"], "leaf"), _push_value(), _leaf_write("leaf", 0),
+            _write("root", "leaf"), _write("height", 0), _write("len", 1), _returns(_NONE),
+        ],
+        "descend one level": _descent() + [
+            _branch("==", "height", 0, False), event(".child_slot", ["self", "node", "key"], "slot"),
+            event(".push", ["self.path", "node"]), event(".push", ["self.slots", "slot"]),
+            event(".kid", ["self", "node", "slot"], "child"), event("continue loop", ["child", ("-", "height", 1)]),
+        ],
+        "replace equal key": _leaf(True, "Equal") + [
+            event("none_id", result = "missing"),
+            event("at", [_slice("lvids"), ("+", ("*", "node", _LEAF_WIDTH), "pos"), "missing"], "id"),
+            event("replace_value", [_inout("vals"), "id", ("Sink", "value")], "previous"), _returns("previous"),
+        ],
+    }
+    for order in ("PastEnd", "Less", "Greater"):
+        start = _leaf(order != "PastEnd", order) + [_write("len", ("+", "self.len", 1)), _push_value()]
+        cases[order + " with room"] = start + [_branch("<", "count", _LEAF_WIDTH, True), _leaf_write("node", "pos"), _returns(_NONE)]
+        for left in (True, False):
+            dest = "node" if left else "right"
+            pos = "pos" if left else ("-", "pos", _SPLIT)
+            cases[order + " split " + dest] = start + [
+                _branch("<", "count", _LEAF_WIDTH, False), event(".new_leaf", ["self", "key"], "right"),
+                event("split_leaf_rows", [_inout("lkeys"), _inout("lvids"), _inout("lcount"), "node", "right", "key"]),
+                event(".leaf_next", ["self", "node"], "next"),
+                event("link_leaf_after", [_inout("lnext"), _inout("lprev"), "node", "right", "next"]),
+                _branch("<=", "pos", _SPLIT, left), _leaf_write(dest, pos),
+                event("at", [_slice("lkeys"), ("*", "right", _LEAF_WIDTH), "key"], "separator"),
+                event(".insert_parent", ["self", "separator", "right"]), _returns(_NONE),
+            ]
+    return cases
+
+def _parent_cases():
+    sep, child, depth = "separator", "child", "depth"
+    initial = [event(".len", ["self.path"], "path length"),
+               event("loop head", result = [("first key", sep), ("first child", child), ("path length", depth)])]
+    prev = ("-", depth, 1)
+    cbase = ("*", "new root", _CHILD_WIDTH)
+    prefix = initial + [
+        _branch("==", depth, 0, False),
+        event("at", [_slice("path"), prev, 0], "parent"), event("at", [_slice("slots"), prev, 0], "slot"),
+        event("at", [_slice("icount"), "parent", 0], "count"),
+        event(".clear", ["self.split_keys"]), event(".clear", ["self.split_kids"]),
+        event("append_parent_row", [_inout("split_keys"), _inout("split_kids"), _slice("ikeys"), _slice("ikids"),
+            ("*", "parent", _LEAF_WIDTH), ("*", "parent", _CHILD_WIDTH), 0, "count", "slot", sep, child]),
+    ]
+    return {
+        "create root": initial + [
+            _branch("==", depth, 0, True), event(".new_internal", ["self", sep], "new root"),
+            event(".try_set", ["self.ikids", cbase, "self.root"]), event(".try_set", ["self.ikids", ("+", cbase, 1), child]),
+            event(".try_set", ["self.ikeys", ("*", "new root", _LEAF_WIDTH), sep]), event(".try_set", ["self.icount", "new root", 1]),
+            _write("root", "new root"), _write("height", ("+", "self.height", 1)), event("exit loop", [sep, child, depth]), _returns(_UNIT),
+        ],
+        "splice into nonfull parent": prefix + [
+            _branch("<", "count", _LEAF_WIDTH, True), event(".write_internal", ["self", "parent", 0, ("+", "count", 1), sep, child]),
+            event("exit loop", [sep, child, prev]), _returns(_UNIT),
+        ],
+        "propagate full parent": prefix + [
+            _branch("<", "count", _LEAF_WIDTH, False), event("at", [_slice("split_keys"), _SPLIT, sep], "promoted"),
+            event(".new_internal", ["self", sep], "right"),
+            event(".write_internal", ["self", "parent", 0, _SPLIT, sep, child]),
+            event(".write_internal", ["self", "right", _SPLIT + 1, _SPLIT, sep, child]),
+            event("continue loop", ["promoted", "right", prev]),
+        ],
+    }
+
+def _methods(hir):
+    instances = [i["Impl"] for i in hir["items"] if "Impl" in i and
+                 i["Impl"]["ty"] == {"Named": [_TREE, [_named("K"), _named("V")]]} and
+                 i["Impl"]["generics"] == [{"name": "K", "bound": "Copy", "row": False},
+                                           {"name": "V", "bound": "Affine", "row": False}]]
+    wanted = ["insert", "insert_parent", "write_internal", "new_leaf", "new_internal"]
+    functions = [f for impl in instances for f in impl["methods"] if f["name"] in wanted]
+    if sorted([f["name"] for f in functions]) != sorted(wanted):
+        fail("Missing or ambiguous generic BTree insertion driver")
+    return {f["name"]: f for f in functions}
+
+def _constants(hir):
+    values = {}
+    sentinel = [i["Function"] for i in hir["items"] if "Function" in i and i["Function"]["name"] == _EDIT + "none_1id"]
+    if len(sentinel) != 1:
+        fail("Missing BTree insertion sentinel")
+    f = sentinel[0]
+    block = f["body"]["kind"]["Block"]
+    if f["params"] or block["statements"] or block["tail"]["kind"] != {"Literal": {"Int": _MISSING_NODE}}:
+        fail("BTree insertion and search disagree on the missing node")
+    for item in hir["items"]:
+        f = item.get("Function")
+        if f == None or not f["name"].startswith(_EDIT + "const$"):
+            continue
+        name = f["name"].removeprefix(_EDIT + "const$").replace("_1", "_")
+        if name not in _CONSTANTS:
+            continue
+        body = f["body"]["kind"]["Block"]
+        if body["statements"] or f["params"] or name in values:
+            fail("Ambiguous BTree row width: " + name)
+        values[name] = body["tail"]["kind"]["Literal"]["Int"]
+    if values != _CONSTANTS:
+        fail("Production BTree widths disagree with the checked row and split theorems")
+    return values
+
+def _cases():
+    receiver = ("Infer", "Inout", "self")
+    k = _named("K")
+    u = _named("u64")
+    unit = {"Tuple": []}
+    return {
+        "insert": ([receiver, (k, "In", "key"), (_named("V"), "Sink", "value")], {"Named": ["Option", [_named("V")]]}, _insert_cases()),
+        "insert_parent": ([receiver, (k, "In", "first key"), (u, "In", "first child")], unit, _parent_cases()),
+        "new_leaf": ([receiver, (k, "In", "key")], u, {"new leaf arenas": [
+            event("allocate_leaf", [_inout("lkeys"), _inout("lvids"), _inout("lcount"), _inout("lnext"), _inout("lprev"), "key"], "fresh"),
+            _returns("fresh"),
+        ]}),
+        "new_internal": ([receiver, (k, "In", "key")], u, {"new internal arenas": [
+            event("allocate_internal", [_inout("ikeys"), _inout("ikids"), _inout("icount"), "key"], "fresh"),
+            _returns("fresh"),
+        ]}),
+        "write_internal": ([receiver, (u, "In", "node"), (u, "In", "from"), (u, "In", "count"), (k, "In", "key"), (u, "In", "child")], unit, {"write scratch to internal arenas": [
+            event("write_internal_row", [_inout("ikeys"), _inout("ikids"), _inout("icount"), _slice("split_keys"), _slice("split_kids"),
+                "node", "from", "count", "key", "child"]), _returns(_UNIT),
+        ]}),
+    }
+
+def _verify(hir):
+    methods = _methods(hir)
+    constants = _constants(hir)
+    checked = []
+    for name, (params, result, cases) in _cases().items():
+        if methods[name]["result"] != result:
+            fail("Unexpected result type for " + name)
+        for path, trace in cases.items():
+            mismatch = replay_method(methods[name], params, trace, constants, _EDIT)
+            if mismatch:
+                return checked, name, path, mismatch
+            checked.append(name + ": " + path)
+    return checked, "", "", ""
+
+def check_btree_insert_flow(ctx, root, vesper):
+    """Check all loop exits/backedges, helper places and public return values."""
+    package = root + "/" + _PACKAGE
+    hir = read_collection_hir(ctx, root, vesper, package)
+    checked, method, path, mismatch = _verify(hir)
+    if mismatch:
+        fail("BTree %s / %s: %s" % (method, path, mismatch))
+    work = ctx.std.fs.mkdtemp()
+    ctx.defer(lambda: ctx.std.fs.remove_dir_all(work))
+    ctx.std.fs.create_dir_all(work + "/src")
+    ctx.std.fs.copy(package + "/Loom.toml", work + "/Loom.toml")
+    for entry in ctx.std.fs.read_dir(package + "/src"):
+        if entry.is_file and entry.path.endswith(".ves"):
+            ctx.std.fs.copy(package + "/src/" + entry.path, work + "/src/" + entry.path)
+    source = _PACKAGE + "/src/btree_edit.ves"
+    live = ctx.std.fs.read_to_string(root + "/" + source)
+    controls = []
+    for original, replacement, expected_method in [
+        ("self.kid(node, slot)", "self.kid(slot, node)", "insert"),
+        ("if n < INTERNAL_KEY_WIDTH", "if n <= INTERNAL_KEY_WIDTH", "insert_parent"),
+    ]:
+        if len(live.split(original)) != 2:
+            fail("Expected one BTree mutation site: " + original)
+        ctx.std.fs.write(work + "/src/btree_edit.ves", live.replace(original, replacement))
+        _, found, path, mismatch = _verify(read_collection_hir(ctx, root, vesper, work))
+        if found != expected_method or not mismatch:
+            fail("BTree flow admitted mutation: " + replacement)
+        controls.append(dict(method = found, path = path, original = original, replacement = replacement, mismatch = mismatch))
+    return dict(source = source, source_blob = capture(ctx, "git", ["hash-object", "--", source], root).strip(),
+                representation = "type-checked generic package HIR before optimization", paths = checked,
+                mutations = controls)

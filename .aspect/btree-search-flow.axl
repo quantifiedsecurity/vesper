@@ -1,0 +1,105 @@
+"""Check generic search wiring against the physical row and descent theorems."""
+
+load("./lib/collection-flow.axl", "event", "read_collection_hir", "replay_method")
+
+_PACKAGE = "packages/vesper-std/collections"
+_MODULE = "vesper_2std__collections__btree__"
+_WORD = {"Named": ["u64", []]}
+_KEY = {"Named": ["K", []]}
+_VALUE = {"Named": ["V", []]}
+_SELF = ("Infer", "In", "self")
+_QUERY = (_KEY, "In", "key")
+_WIDTH = 16
+_COMP = ("cmp", 0, 1, "==", "Less")
+_MISSING = event("none_id", result = "missing")
+
+def _at(arena, index, default, result):
+    return event("at", [("slice", "self." + arena), index, default], result)
+
+def _ret(value):
+    return event("return", [value])
+
+def _position_paths():
+    paths = {"empty root": [_MISSING, event("branch", [("==", "self.root", "missing")], True), _MISSING, _ret("missing")]}
+    leaf = [
+        _MISSING, event("branch", [("==", "self.root", "missing")], False),
+        event(".find_leaf", ["self", "key"], "leaf"),
+        event(".leaf_count", ["self", "leaf"], "count"),
+        event(".leaf_pos", ["self", "leaf", "key"], "pos"),
+    ]
+    paths["past end"] = leaf + [event("branch", [(">=", "pos", "count")], True), _MISSING, _ret("missing")]
+    offset = ("+", ("*", "leaf", _WIDTH), "pos")
+    candidate = leaf + [event("branch", [(">=", "pos", "count")], False), event(".try_get", ["self.lkeys", offset], "candidate")]
+    paths["absent arena slot"] = candidate + [event("match", ["candidate"], "Option::None"), _MISSING, _ret("missing")]
+    present = candidate + [event("match", ["candidate"], ("Option::Some", "found")), event(".cmp", ["found", "key"], "ordering")]
+    for order in ["Less", "Greater", "Equal"]:
+        tail = [_at("lvids", offset, "missing", "id"), _ret("id")] if order == "Equal" else [_ret("missing")]
+        paths["candidate " + order] = present + [event("match", ["ordering"], order), _MISSING] + tail
+    return paths
+
+def _probe_paths(leaf):
+    field = "self.lkeys" if leaf else "self.ikeys"
+    step = "leaf_probe" if leaf else "child_probe"
+    count = event(".leaf_count", ["self", "node"], "count") if leaf else _at("icount", "node", 0, "count")
+    head = [
+        count, event("loop head", result = [(0, "index")]),
+        event(step, [field, ("*", "node", _WIDTH), "count", "index", "key", _COMP], "step"),
+    ]
+    return {
+        "selected bound": head + [event("match", ["step"], ("Option::Some", "bound")), event("exit loop", ["index"]), _ret("bound")],
+        "advance": head + [event("match", ["step"], "Option::None"), event("continue loop", [("+", "index", 1)])],
+    }
+
+def _cases():
+    head = [event("loop head", result = [("self.root", "node"), ("self.height", "height")])]
+    slot = (_WORD, "In", "slot")
+    node = (_WORD, "In", "node")
+    return {
+        "kid": ([_SELF, node, slot], _WORD, {"child arena": [
+            _MISSING, _at("ikids", ("+", ("*", "node", _WIDTH + 1), "slot"), "missing", "child"), _ret("child"),
+        ]}),
+        "leaf_count": ([_SELF, node], _WORD, {"leaf count arena": [_at("lcount", "node", 0, "count"), _ret("count")]}),
+        "child_slot": ([_SELF, node, _QUERY], _WORD, _probe_paths(False)),
+        "leaf_pos": ([_SELF, node, _QUERY], _WORD, _probe_paths(True)),
+        "find_leaf": ([_SELF, _QUERY], _WORD, {
+            "at leaf": head + [event("branch", [("==", "height", 0)], True), event("exit loop", ["node", "height"]), _ret("node")],
+            "descend": head + [
+                event("branch", [("==", "height", 0)], False),
+                event(".child_slot", ["self", "node", "key"], "slot"),
+                event(".kid", ["self", "node", "slot"], "child"),
+                event("continue loop", ["child", ("-", "height", 1)]),
+            ],
+        }),
+        "position": ([_SELF, _QUERY], _WORD, _position_paths()),
+        "get": ([_SELF, _QUERY], {"Named": ["Option", [_VALUE]]}, {"lookup value": [
+            event(".position", ["self", "key"], "id"), event(".try_get", ["self.vals", "id"], "binding"), _ret("binding"),
+        ]}),
+    }
+
+def check_btree_search_flow(ctx, root, vesper):
+    package = root + "/" + _PACKAGE
+    hir = read_collection_hir(ctx, root, vesper, package)
+    cases = _cases()
+    methods = {}
+    for item in hir["items"]:
+        impl = item.get("Impl")
+        if not impl or impl["ty"] != {"Named": [_MODULE + "CacheBTree", [_KEY, _VALUE]]}:
+            continue
+        for method in impl["methods"]:
+            name = method["name"]
+            if name not in cases:
+                continue
+            bounds = [{"name": "K", "bound": "Copy", "row": False}, {"name": "V", "bound": "Copy" if name == "get" else "Affine", "row": False}]
+            if impl["generics"] != bounds or name in methods:
+                fail("Ambiguous BTree search method: " + name)
+            methods[name] = method
+    checked = []
+    for name, (params, ty, paths) in cases.items():
+        if name not in methods or methods[name]["result"] != ty:
+            fail("Missing BTree search signature: " + name)
+        for path, trace in paths.items():
+            mismatch = replay_method(methods[name], params, trace, {}, _MODULE)
+            if mismatch:
+                fail("BTree %s / %s: %s" % (name, path, mismatch))
+            checked.append(name + ": " + path)
+    return dict(source = _PACKAGE + "/src/btree.ves", representation = "type-checked generic search HIR", paths = checked)

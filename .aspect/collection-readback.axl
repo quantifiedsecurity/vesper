@@ -1,0 +1,63 @@
+"""Check insert/search on bounded traces against the live collection package and a mutant."""
+
+load("./bounded-stdio.axl", "bounded_run", "utf8")
+load("./lib/process.axl", "capture", "check")
+
+_PACKAGE = "packages/vesper-std/collections"
+_CONTEXTS = "packages/vesper-verify-inventory/contexts/"
+_REPLAY_SECONDS = 30
+_OUTPUT_LIMIT = 64 * 1024
+_PASSED = "0"
+_READBACK_MISMATCH = "2"
+
+# Both the compiled production trace and the extracted theorem use this exact edit.
+COLLECTION_MUTATIONS = {
+    "flat-table": ("flat_table.ves", "    match values.try_get_mut(e) {", "    let wrong = wrapping_add(e, 1);\n    match values.try_get_mut(wrong) {"),
+    "btree": ("btree_edit.ves", "ids.try_set(slot, value_id);", "ids.try_set(slot, slot);"),
+}
+
+def mutate_collection(source, name):
+    module, original, replacement = COLLECTION_MUTATIONS[name]
+    if len(source.split(original)) != 2:
+        fail("Expected one mutation site in " + module)
+    return source.replace(original, replacement)
+
+def _run(ctx, root, work, wasmtime, stage2, package, case, expected):
+    artifact = work + "/" + case + ".wasm"
+    check(ctx, ctx.std.env.current_exe(), stage2 + [package.removeprefix(root + "/"), artifact, "main"], root)
+    result = bounded_run(ctx, root, work, wasmtime, ["run", "--invoke", "main()", artifact], timeout = _REPLAY_SECONDS, stdout_limit = _OUTPUT_LIMIT, stderr_limit = _OUTPUT_LIMIT, label = case)
+    if result.code or utf8(result.stdout).strip() != expected:
+        fail("Expected %s from %s, got %s (exit %s): %s" % (expected, case, utf8(result.stdout), result.code, utf8(result.stderr)))
+
+def bounded_collection_checks(ctx, root, work, wasmtime, stage2):
+    source = root + "/" + _PACKAGE
+    evidence = []
+    for name, (module, original, replacement) in COLLECTION_MUTATIONS.items():
+        harness = _CONTEXTS + name + "-readback.ves"
+        package = ctx.std.fs.mkdtemp(parent = root, prefix = ".vesper-readback-")
+        ctx.defer(lambda package = package: ctx.std.fs.remove_dir_all(package))
+        ctx.std.fs.create_dir_all(package + "/src")
+        ctx.std.fs.copy(source + "/Loom.toml", package + "/Loom.toml")
+        for entry in ctx.std.fs.read_dir(source + "/src"):
+            if entry.is_file and entry.path.endswith(".ves"):
+                ctx.std.fs.copy(source + "/src/" + entry.path, package + "/src/" + entry.path)
+        entry = package + "/src/lib.ves"
+        ctx.std.fs.write(entry, ctx.std.fs.read_to_string(entry) + "\n" + ctx.std.fs.read_to_string(root + "/" + harness))
+        _run(ctx, root, work, wasmtime, stage2, package, name + "-live", _PASSED)
+        path = package + "/src/" + module
+        live = ctx.std.fs.read_to_string(path)
+        ctx.std.fs.write(path, mutate_collection(live, name))
+        _run(ctx, root, work, wasmtime, stage2, package, name + "-mutant", _READBACK_MISMATCH)
+        live_path = _PACKAGE + "/src/" + module
+        evidence.append(dict(
+            collection = name,
+            harness = harness,
+            harness_blob = capture(ctx, "git", ["hash-object", "--", harness], root).strip(),
+            source = live_path,
+            source_blob = capture(ctx, "git", ["hash-object", "--", live_path], root).strip(),
+            property = "bounded insert/search readback and frame",
+            mutation = dict(original = original, replacement = replacement),
+            live = "passed",
+            mutant = "readback mismatch",
+        ))
+    return evidence

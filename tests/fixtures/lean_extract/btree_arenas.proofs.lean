@@ -67,5 +67,35 @@ theorem split_links (forward backward : Array UInt64) (leaf right next : UInt64)
         let prev := backward.setIfInBounds right.toNat leaf
         if next = none_id then prev else prev.setIfInBounds next.toNat right) := by
   by_cases last : next = none_id <;> simp [link_leaf_after, last, Id.run, pure]
+-- Reading a leaf follows its dense identifier, exactly the last two
+-- accesses in position/get once the comparison at the leaf succeeds.
+def bindingAt (keys : Array K) (ids : Array UInt64) (vals : Array V) (i : Nat) :
+    Option (K × V) := do
+  let key ← keys[i]?
+  let id ← ids[i]?
+  let val ← vals[id.toNat]?
+  pure (key, val)
+
+-- The fresh binding installed by the two production arena operations can
+-- be read through its leaf, and every other occupied leaf retains its value.
+theorem insert_readback (keys : Array K) (ids : Array UInt64) (vals : Array V)
+    (vkeys : Array K) (slot : UInt64) (key : K) (val : V)
+    (valid : slot.toNat < keys.size) (leafAligned : ids.size = keys.size)
+    (denseAligned : vkeys.size = vals.size) (room : vals.size < UInt64.size) :
+    let (id, vals', _) := push_value vals vkeys key val
+    let (_, keys', ids') := write_leaf_entry keys ids slot key id
+    bindingAt keys' ids' vals' slot.toNat = some (key, val) ∧
+    ∀ j oldId, j ≠ slot.toNat → ids[j]? = some oldId → oldId.toNat < vals.size →
+      bindingAt keys' ids' vals' j = bindingAt keys ids vals j := by
+  have idEq : vals.size.toUInt64.toNat = vals.size := Nat.mod_eq_of_lt room
+  have validId : slot.toNat < ids.size := leafAligned ▸ valid
+  dsimp only [push_value, write_leaf_entry]
+  constructor
+  · simp [bindingAt, Array.getElem?_setIfInBounds_self_of_lt valid,
+      Array.getElem?_setIfInBounds_self_of_lt validId, idEq]
+  · intro j oldId different found allocated
+    have valueUnchanged : (vals.push val)[oldId.toNat]? = vals[oldId.toNat]? := by
+      simp [Array.getElem?_push, Nat.ne_of_lt allocated]
+    simp [bindingAt, Array.getElem?_setIfInBounds_ne (Ne.symm different), found, valueUnchanged]
 
 end BTreeArenas

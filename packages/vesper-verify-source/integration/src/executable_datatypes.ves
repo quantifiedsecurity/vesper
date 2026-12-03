@@ -1,0 +1,103 @@
+use @vesper/verify-source::boolean_contract::{file_report, erase_checked, ordinary_module};
+use @vesper/coma::contract::{INVALID, REFUTED, VERIFIED};
+use @vesper/verify-source::boolean_contract::file_report_with_receipts;
+use @vesper/coma::receipt_stream::begin;
+
+const BUDGET: u64 = 32768;
+
+test {
+    fn test_word_return_from_a_match_arm_block() -> bool {
+        file_report(
+            in "copy enum Slot { Empty, Full(u64) } fn read(x:Slot)->u64 requires x==Slot::Empty ensures result==0u64 {match x {Slot::Empty=>{0u64},Slot::Full(n)=>{n}}}",
+            BUDGET
+        )
+            .status
+            == VERIFIED
+    }
+    fn test_executable_context_after_function_and_receipt_body_mutation() -> bool {
+        let source = "fn get(in p:Pair)->u64 ensures result==p.left {p.left} copy struct Pair {left:u64,right:u64}";
+        let mutation = "fn get(in p:Pair)->u64 ensures result==p.left {p.right} copy struct Pair {left:u64,right:u64}";
+        let mut cold = begin(in source.as_bytes(), ChunkSeq::new[u8]());
+        if file_report_with_receipts(in source, BUDGET, inout cold).status != VERIFIED
+            || cold.output.len() == 0
+        {
+            return false;
+        }
+        let mut warm = begin(in source.as_bytes(), sink cold.output);
+        if file_report_with_receipts(in source, BUDGET, inout warm).status != VERIFIED
+            || warm.hits == 0
+        {
+            return false;
+        }
+        let mut stale = begin(in source.as_bytes(), sink warm.output);
+        file_report_with_receipts(in mutation, BUDGET, inout stale).status == REFUTED
+            && stale.hits == 0
+    }
+    fn test_executable_record_accessor_and_wrong_field() -> bool {
+        file_report(
+            in "copy struct Pair { left:u64,right:u64 } pub fn read(in p:Pair)->u64 ensures result==p.left { p.left }",
+            BUDGET
+        )
+            .status
+            == VERIFIED
+            && file_report(
+                in "copy struct Pair { left:u64,right:u64 } pub fn read(in p:Pair)->u64 ensures result==p.left { p.right }",
+                BUDGET
+            )
+                .status
+                == REFUTED
+    }
+
+    fn test_returned_generic_constructor_and_mutation() -> bool {
+        file_report(
+            in "copy enum Slot[T] { Empty, Full(T) } pub fn put[T: mod copy](x:T)->Slot[T] ensures result=~=Slot::Full(x) { Slot::Full(x) }",
+            BUDGET
+        )
+            .status
+            == VERIFIED
+            && file_report(
+                in "copy enum Slot[T] { Empty, Full(T) } pub fn put[T: mod copy](x:T)->Slot[T] ensures result=~=Slot::Full(x) { Slot::Empty }",
+                BUDGET
+            )
+                .status
+                == REFUTED
+    }
+
+    fn test_checked_nested_match_uses_actual_return_leaf() -> bool {
+        file_report(
+            in "copy enum Bit { Off, On } copy enum Outer { Empty, Full(Bit) } pub fn read(x:Outer)->bool requires x==Outer::Full(Bit::On) ensures result { match x { Outer::Empty => false, Outer::Full(bit) => match bit { Bit::Off => false, Bit::On => true } } }",
+            BUDGET
+        )
+            .status
+            == VERIFIED
+            && file_report(
+                in "copy enum Bit { Off, On } copy enum Outer { Empty, Full(Bit) } pub fn read(x:Outer)->bool requires x==Outer::Full(Bit::On) ensures result { match x { Outer::Empty => false, Outer::Full(bit) => match bit { Bit::Off => false, Bit::On => false } } }",
+                BUDGET
+            )
+                .status
+                == REFUTED
+    }
+
+    fn test_wrong_return_type_rejected() -> bool {
+        file_report(
+            in "copy struct Pair { left:u64,right:bool } pub fn read(in p:Pair)->u64 ensures result==p.left { p.right }",
+            BUDGET
+        )
+            .status
+            == INVALID
+    }
+
+    fn test_erase_executable_preserves_body() -> bool {
+        match erase_checked(
+            in "copy struct Pair { left:u64,right:u64 } pub fn read(in p:Pair)->u64 ensures result==p.left { p.left }",
+            BUDGET
+        ) {
+            Option::Some(text) => {
+                let actual: Str = text.as_str();
+                let expected = "copy struct Pair { left:u64,right:u64 } pub fn read(in p:Pair)->u64                        { p.left }";
+                ordinary_module(in actual) && actual.as_bytes().eq(in expected.as_bytes())
+            },
+            Option::None => false,
+        }
+    }
+}

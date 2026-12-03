@@ -12,15 +12,22 @@ const BOOLEAN_VALUES: u64 = 2;
 const SAMPLES_PER_VARIANT: u64 = 4;
 const MAX_WITNESS_ROWS: u64 = 512;
 const MAX_GROUND_NODES: u64 = 256;
+const MAX_SAMPLE_DEPTH: u64 = 24;
 
 pub struct Variant {
     pub name: u32,
     pub head: u64,
+    pub infers_arguments: bool,
+    pub labels: ChunkSeq[u32],
     pub fields: ChunkSeq[u64]
 }
 
 pub struct Layout {
     pub name: u32,
+    pub arguments: ChunkSeq[u64],
+    pub boxed: bool,
+    pub rigid: bool,
+    pub record: bool,
     pub variants: ChunkSeq[Variant]
 }
 
@@ -32,6 +39,12 @@ pub copy struct Numeral {
 pub copy struct Condition {
     pub atom: u64,
     pub equal: bool
+}
+
+pub copy struct Projection {
+    pub record: u64,
+    pub index: u64,
+    pub node: u64
 }
 
 struct Ground {
@@ -71,48 +84,172 @@ fn intern(inout g: Ground, head: u64, in fields: ChunkSeq[u64]) -> Option[u64] {
     Option::Some(node)
 }
 
-fn sample_count(in layouts: ChunkSeq[Layout], in numbers: ChunkSeq[Numeral], sort: u64) -> u64 {
+fn sample_count(in basis: ChunkSeq[Basis], in numbers: ChunkSeq[Numeral], sort: u64) -> u64 {
     if sort == BOOLEAN_SORT {
         return BOOLEAN_VALUES;
     }
     if sort == WORD_SORT {
         return numbers.len();
     }
-    match layouts.try_get(wrapping_sub(sort, FIRST_NOMINAL_SORT)) {
-        Option::Some(layout) => wrapping_mul(layout.variants.len(), SAMPLES_PER_VARIANT),
+    match basis.try_get(wrapping_sub(sort, FIRST_NOMINAL_SORT)) {
+        Option::Some(entry) => entry.samples,
         Option::None => 0,
     }
 }
 
+// A zero-height sort has no known finite inhabitant. Find a smallest
+// constructor bottom-up so seed zero terminates even for mutually recursive
+// layouts where the first variant recurses. Keep its declaration index.
+copy struct Basis {
+    height: u64,
+    variant: u64,
+    samples: u64
+}
+
+fn height(in basis: ChunkSeq[Basis], sort: u64) -> u64 {
+    if sort < FIRST_NOMINAL_SORT {
+        return 1;
+    }
+    match basis.try_get(wrapping_sub(sort, FIRST_NOMINAL_SORT)) {
+        Option::Some(entry) => entry.height,
+        Option::None => 0
+    }
+}
+
+fn finite_basis(in layouts: ChunkSeq[Layout], in numbers: ChunkSeq[Numeral]) -> ChunkSeq[Basis] {
+    let mut basis = ChunkSeq::new[Basis]();
+    for layout in layouts {
+        basis.push(Basis {
+            height: if layout.rigid { 1 } else { 0 },
+            variant: 0,
+            samples: if layout.rigid {
+                BOOLEAN_VALUES
+            } else {
+                wrapping_mul(layout.variants.len(), SAMPLES_PER_VARIANT)
+            }
+        });
+    }
+    for round in 0..layouts.len() {
+        let mut changed = false;
+        for i in 0..layouts.len() {
+            if let Option::Some(layout) = layouts.try_get(i) {
+                if layout.rigid {
+                    continue;
+                }
+                let mut largest = 0u64;
+                for j in 0..layout.variants.len() {
+                    if let Option::Some(variant) = layout.variants.try_get(j) {
+                        // Narrow the radix for a finite variant with few values.
+                        // Overestimating it for a singleton wrapper needlessly
+                        // starves later fields in mixed-radix enumeration.
+                        let mut width = 1u64;
+                        for sort in variant.fields {
+                            let cardinality = sample_count(in basis, in numbers, sort);
+                            width = wrapping_mul(width, cardinality);
+                            if width >= SAMPLES_PER_VARIANT {
+                                width = SAMPLES_PER_VARIANT;
+                                break;
+                            }
+                        }
+                        if width > largest {
+                            largest = width;
+                        }
+                        let mut candidate = 1u64;
+                        for sort in variant.fields {
+                            let field = height(in basis, sort);
+                            if field == 0 {
+                                candidate = 0;
+                                break;
+                            }
+                            if field >= candidate {
+                                candidate = wrapping_add(field, 1);
+                            }
+                        }
+                        if let Option::Some(entry) = basis.try_get_mut(i) {
+                            if candidate != 0 && (entry.height == 0 || candidate < entry.height) {
+                                entry.height = candidate;
+                                entry.variant = j;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                let samples = wrapping_mul(layout.variants.len(), largest);
+                if let Option::Some(entry) = basis.try_get_mut(i) {
+                    if entry.samples != samples {
+                        entry.samples = samples;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    basis
+}
+
 fn sample(
+    in basis: ChunkSeq[Basis],
+    inout remaining: u64,
     inout g: Ground,
     in layouts: ChunkSeq[Layout],
     in numbers: ChunkSeq[Numeral],
     sort: u64,
-    seed: u64
+    seed: u64,
+    depth: u64
 ) -> Option[u64] {
+    if depth >= MAX_SAMPLE_DEPTH || remaining == 0 {
+        return Option::None;
+    }
+    remaining = wrapping_sub(remaining, 1);
     let mut fields = ChunkSeq::new[u64]();
     let head = if sort == BOOLEAN_SORT {
         if seed == 0 { FALSE_HEAD } else { TRUE_HEAD }
     } else if sort == WORD_SORT {
         numbers.try_get(seed)?.head
     } else if let Option::Some(layout) = layouts.try_get(wrapping_sub(sort, FIRST_NOMINAL_SORT)) {
+        if layout.rigid {
+            // A generic counterexample may instantiate an unconstrained binder
+            // with bool. The proof terms themselves keep its sort abstract.
+            return intern(inout g, if seed == 0 { FALSE_HEAD } else { TRUE_HEAD }, in fields);
+        }
         let alternatives = layout.variants.len();
         if alternatives == 0 {
             return Option::None;
         }
-        if let Option::Some(variant) = layout.variants.try_get(seed % alternatives) {
+        let entry = basis.try_get(wrapping_sub(sort, FIRST_NOMINAL_SORT))?;
+        if entry.height == 0 {
+            return Option::None;
+        }
+        let choice = seed % alternatives;
+        let index = if choice == 0 {
+            entry.variant
+        } else if choice == entry.variant {
+            0
+        } else {
+            choice
+        };
+        if let Option::Some(variant) = layout.variants.try_get(index) {
             let mut payload = seed / alternatives;
             for field_sort in variant.fields {
-                // The source lane admits only payload types declared earlier.
-                if field_sort >= sort {
-                    return Option::None;
-                }
-                let radix = sample_count(in layouts, in numbers, field_sort);
+                let radix = sample_count(in basis, in numbers, field_sort);
                 if radix == 0 {
                     return Option::None;
                 }
-                fields.push(sample(inout g, in layouts, in numbers, field_sort, payload % radix)?);
+                fields.push(
+                    sample(
+                        in basis,
+                        inout remaining,
+                        inout g,
+                        in layouts,
+                        in numbers,
+                        field_sort,
+                        payload % radix,
+                        wrapping_add(depth, 1)
+                    )?
+                );
                 payload = payload / radix;
             }
             variant.head
@@ -126,15 +263,35 @@ fn sample(
 }
 
 fn evaluate(
+    in basis: ChunkSeq[Basis],
     in layouts: ChunkSeq[Layout],
     in numbers: ChunkSeq[Numeral],
     in a: Arena,
+    in projections: ChunkSeq[Projection],
     seed: u64
 ) -> Option[ChunkSeq[u64]] {
     let mut ground = empty();
+    let mut remaining = MAX_FIELDS;
     let mut values = ChunkSeq::new[u64]();
     let mut assignment = seed;
     for i in 0..a.sorts.len() {
+        let mut projected: Option[u64] = Option::None;
+        for field in projections {
+            if field.node == i {
+                let record = values.try_get(field.record)?;
+                let start = ground.offsets.try_get(record)?;
+                let end = ground.offsets.try_get(wrapping_add(record, 1))?;
+                if field.index >= wrapping_sub(end, start) {
+                    return Option::None;
+                }
+                projected = ground.children.try_get(wrapping_add(start, field.index));
+                break;
+            }
+        }
+        if let Option::Some(value) = projected {
+            values.push(value);
+            continue;
+        }
         let value = if constructor(in a, i) {
             let mut args = ChunkSeq::new[u64]();
             for j in 0..count(in a, i) {
@@ -143,11 +300,20 @@ fn evaluate(
             intern(inout ground, head(in a, i), in args)?
         } else {
             let sort = at(in a.sorts, i);
-            let radix = sample_count(in layouts, in numbers, sort);
+            let radix = sample_count(in basis, in numbers, sort);
             if radix == 0 {
                 return Option::None;
             }
-            let value = sample(inout ground, in layouts, in numbers, sort, assignment % radix)?;
+            let value = sample(
+                in basis,
+                inout remaining,
+                inout ground,
+                in layouts,
+                in numbers,
+                sort,
+                assignment % radix,
+                0
+            )?;
             assignment = assignment / radix;
             value
         };
@@ -169,6 +335,7 @@ pub fn witnessed(
     in layouts: ChunkSeq[Layout],
     in numbers: ChunkSeq[Numeral],
     in a: Arena,
+    in projections: ChunkSeq[Projection],
     in required: ChunkSeq[Condition],
     extra: Option[Condition],
     budget: u64
@@ -180,8 +347,9 @@ pub fn witnessed(
     while rounds < MAX_WITNESS_ROWS && wrapping_mul(wrapping_add(rounds, 1), row_cost) <= budget {
         rounds = wrapping_add(rounds, 1);
     }
+    let basis = finite_basis(in layouts, in numbers);
     for row in 0..rounds {
-        match evaluate(in layouts, in numbers, in a, row) {
+        match evaluate(in basis, in layouts, in numbers, in a, in projections, row) {
             Option::Some(values) => {
                 let mut valid = true;
                 for fact in required {

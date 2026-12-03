@@ -8,6 +8,7 @@ Pass --corpus-only to reproduce the current corpus. The v1 baseline is archived.
 
 load("./lib/verify-comments.axl", "adjacent_clauses")
 load("./native-verifier-refinements.axl", "replay_refinements")
+load("./collection-readback.axl", "bounded_collection_checks")
 load("./bounded-stdio.axl", "bounded_run", "utf8")
 load("./compiler-corpus-witness.axl", "COMPILER_INPUT", "parser_witness", "witness_reproduced")
 load("./lib/bazel_exec.axl", "executable")
@@ -29,6 +30,7 @@ _REFINEMENTS = "--refinements"
 _COLLECTIONS = "packages/vesper-std/collections/src/"
 _SORT = "packages/vesper-std/sort/src/"
 _COMPILER = "packages/vesper-compiler/src/"
+_CLIF = "packages/vesper-clif"
 _FLAT_TABLE = _COLLECTIONS + "flat_table.ves"
 _BTREE_EDIT = _COLLECTIONS + "btree_edit.ves"
 _V3_WITNESS = "replayed_v3_counterexample"
@@ -100,6 +102,7 @@ _MEMBERS = [
 ]
 
 _SUPPORT = [
+    ("ChunkSeq", _CLIF + "/src/lib.ves", "set_u64", "requires i < s.len()\nensures Option::Some(s.view()) =~= old(s.view()).updated(i, x) && s.view()[i] == x"),
     ("sort", _SORT + "stable.ves", "write_next", "requires index < dst.len()\nensures Option::Some(dst.view()) =~= old(dst.view()).updated(index, value)\nensures result == wrapping_add(index, 1)"),
 ]
 
@@ -170,6 +173,8 @@ def _corpus(ctx, root, work, wasmtime, artifact, scans, evidence):
         fail("The versioned corpus selection differs from the baseline")
     for area, path, name, expected in _MEMBERS + _SUPPORT:
         scan = scans["compiler" if path.startswith(_COMPILER) else "stdlib"]
+        if path.startswith(_CLIF + "/"):
+            scan = scans["clif"]
         if any([s["path"] == path for s in scan["scan_failures"]]):
             fail("Corpus source scan failed for " + path)
         row, body = _member(ctx, root, work, wasmtime, artifact, path, name, expected, scan)
@@ -222,8 +227,8 @@ def _corpus(ctx, root, work, wasmtime, artifact, scans, evidence):
         else:
             supporting.append(row)
     return {
-        "schema": "vesper.native-project-corpus/6",
-        "scope": "Selected production functions. ChunkSeq is represented by its graph construction helpers.",
+        "schema": "vesper.native-project-corpus/7",
+        "scope": "Selected production functions. ChunkSeq covers graph construction and CLIF instruction stream updates.",
         "span_units": "Zero-based UTF-8 byte offsets, end exclusive, relative to the named Git blob.",
         "summary": {
             "selected_functions": len(members),
@@ -304,8 +309,9 @@ def _scan(ctx: TaskContext) -> int:
         ctx.std.io.stdout.write(json.encode(replay_refinements(ctx, root, work, wasmtime, compiled)) + "\n")
         return 0
     report = {
-        "schema": "vesper.native-verification-inventory/6",
+        "schema": "vesper.native-verification-inventory/7",
         "stdlib": _inventory(ctx, root, work, wasmtime, artifact, "packages/vesper-std"),
+        "clif": _inventory(ctx, root, work, wasmtime, artifact, _CLIF),
         "compiler": _inventory(ctx, root, work, wasmtime, artifact, "packages/vesper-compiler"),
     }
     evidence = _package_witnesses(ctx, root, work, wasmtime, run + [compiler])
@@ -313,6 +319,7 @@ def _scan(ctx: TaskContext) -> int:
     if parser:
         evidence[(_COMPILER + "parse_driver.ves", "parse_build")] = {_V3_WITNESS: parser}
     corpus = _corpus(ctx, root, work, wasmtime, compiled, report, evidence)
+    corpus["bounded_collection_checks"] = bounded_collection_checks(ctx, root, work, wasmtime, run + [compiler])
     report["corpus"] = corpus
     ctx.std.io.stdout.write(json.encode(corpus if corpus_only else report) + "\n")
     if require_complete and corpus["summary"]["verified"] != len(corpus["members"]):

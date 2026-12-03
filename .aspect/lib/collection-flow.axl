@@ -1,0 +1,253 @@
+"""Replay a symbolic path in type-checked generic collection HIR."""
+
+load("./process.axl", "capture")
+
+_NONE = "Option::None"
+_UNIT = "()"
+_ARITH = {"wrapping_add": "+", "wrapping_sub": "-", "wrapping_mul": "*"}
+
+# Symbolic values come from the independent path description, never from
+# a helper's body. Calls and state writes have to consume an expected event.
+def event(name, args = (), result = _UNIT):
+    return (name, tuple(args), result)
+
+def _observe(st, name, args = ()):
+    if st["error"]:
+        return _UNIT
+    i = st["pc"]
+    if i >= len(st["trace"]) or st["trace"][i][:2] != (name, tuple(args)):
+        st["error"] = "event %d: expected %s, got %s" % (i, st["trace"][i:i+1], (name, tuple(args)))
+        return _UNIT
+    st["pc"] = i + 1
+    return st["trace"][i][2]
+
+def _unsupported(st, what):
+    st["error"] = "unsupported " + what
+    return _UNIT
+
+def _field(st, base, name):
+    if base != "self":
+        return _unsupported(st, "field access on " + str(base))
+    field = "self." + name
+    return st["fields"].get(field, field)
+
+def _comparison_closure(st, closure):
+    # A row-search predicate receives the selected generic Ord dictionary.
+    # Retain argument order, the comparison operator and the ordering tested.
+    params = closure["params"]
+    if len(params) != 2 or any([p["pass"] != "In" or p["projections"] for p in params]) or closure["effects"] != {"instances": [], "tail": None}:
+        return _unsupported(st, "comparator parameters")
+    binary = closure["body"]["kind"].get("Binary")
+    if not binary or binary[0] not in ("==", "!="):
+        return _unsupported(st, "comparator expression")
+    call = binary[1]["kind"].get("Call")
+    ordering = binary[2]["kind"].get("Name")
+    if not call or call["types"] or len(call["args"]) != 1 or ordering not in ("Less", "Equal", "Greater"):
+        return _unsupported(st, "comparator call")
+    receiver = call["callee"]["kind"].get("Field")
+    arg = call["args"][0]
+    if not receiver or receiver[1] != "cmp" or arg["pass"] != "In":
+        return _unsupported(st, "comparator receiver")
+    names = [p["name"] for p in params]
+    left = receiver[0]["kind"].get("Name")
+    right = arg["expr"]["kind"].get("Name")
+    if left not in names or right not in names:
+        return _unsupported(st, "captured comparison operand")
+    return ("cmp", names.index(left), names.index(right), binary[0], ordering)
+
+def _expr(st, env, node):
+    if st["error"]:
+        return _UNIT
+    term = node["kind"]
+    if "Closure" in term:
+        return _comparison_closure(st, term["Closure"])
+    if "Name" in term:
+        name = term["Name"]
+        if name in env:
+            return env[name]
+        return name if name == _NONE else _unsupported(st, "free variable " + name)
+    if "Literal" in term and "Int" in term["Literal"]:
+        return term["Literal"]["Int"]
+    if "Binary" in term:
+        op, left, right = term["Binary"]
+        return (op, _expr(st, env, left), _expr(st, env, right))
+    if "Field" in term:
+        obj, name = term["Field"]
+        return _field(st, _expr(st, env, obj), name)
+    if "Call" not in term:
+        return _unsupported(st, "expression " + str(term.keys()))
+    call = term["Call"]
+    callee = call["callee"]["kind"]
+    if call["types"]:
+        return _unsupported(st, "explicit type arguments")
+    receiver = None
+    if "Field" in callee:
+        obj, name = callee["Field"]
+        receiver = _expr(st, env, obj)
+    elif "Name" in callee:
+        name = callee["Name"]
+        if name.startswith(st["namespace"]):
+            name = name.removeprefix(st["namespace"]).replace("_1", "_")
+        elif name not in _ARITH or name in env:
+            return _unsupported(st, "callee " + name)
+    else:
+        return _unsupported(st, "indirect call")
+    argv = []
+    for arg in call["args"]:
+        v = _expr(st, env, arg["expr"])
+        if arg["pass"] != "In":
+            v = (arg["pass"], v)
+        argv.append(v)
+    if receiver == None:
+        if name in _ARITH and len(argv) == 2:
+            return (_ARITH[name], argv[0], argv[1])
+        if name.startswith("const$") and not argv:
+            return st["constants"][name.removeprefix("const$")]
+        return _observe(st, name, argv)
+    if name == "as_slice" and not argv:
+        return ("slice", receiver)
+    return _observe(st, "." + name, [receiver] + argv)
+
+def _locals_at_head(st, env, mutable):
+    bindings = _observe(st, "loop head")
+    if st["error"]:
+        return []
+    names = []
+    for initial, arbitrary in bindings:
+        found = [n for n in env if n in mutable and env[n] == initial]
+        if len(found) != 1:
+            _unsupported(st, "loop-carried binding for " + str(initial))
+            return []
+        names.append(found[0])
+        env[found[0]] = arbitrary
+    if sorted(names) != sorted(mutable.keys()):
+        _unsupported(st, "additional loop-carried variable")
+    return names
+
+def _block(st, env, mutable, node):
+    code = node["kind"]["Block"]
+    scope = dict(env)
+    active = dict(mutable)
+    control, result = None, _UNIT
+    for stmt in code["statements"]:
+        if st["error"]:
+            break
+        if "Let" in stmt:
+            let = stmt["Let"]
+            name = let["pat"]["kind"].get("Bind")
+            if not name or name in scope:
+                _unsupported(st, "shadowing or destructuring")
+                break
+            scope[name] = _expr(st, scope, let["value"])
+            if let.get("mutable", False):
+                active[name] = True
+        elif "Expr" in stmt:
+            control, value = _exec(st, scope, active, stmt["Expr"])
+            if control != None:
+                result = value
+                break
+        else:
+            _unsupported(st, "statement " + str(stmt.keys()))
+    if control == None and code["tail"] != None and not st["error"]:
+        control, result = _exec(st, scope, active, code["tail"])
+    # Block-local binders expire. Writes to outer mutable slots survive.
+    for n in mutable:
+        env[n] = scope[n]
+    return control, result
+
+def _exec(st, env, mutable, node):
+    term = node["kind"]
+    if "Block" in term:
+        return _block(st, env, mutable, node)
+    if "If" in term:
+        cond = term["If"]
+        value = _observe(st, "branch", [_expr(st, env, cond["condition"])])
+        branch = cond["then"] if value else cond["otherwise"]
+        return _exec(st, env, mutable, branch) if branch != None else (None, _UNIT)
+    if "Loop" in term:
+        names = _locals_at_head(st, env, mutable)
+        if st["error"]:
+            return "invalid", _UNIT
+        control, result = _exec(st, env, mutable, term["Loop"])
+        values = [env[n] for n in names]
+        if control == "break":
+            _observe(st, "exit loop", values)
+            return None, result
+        if control == None:
+            _observe(st, "continue loop", values)
+            # This iteration has reached the induction hypothesis.
+            return "continue", _UNIT
+        return control, result
+    if "Break" in term:
+        return "break", _expr(st, env, term["Break"]) if term["Break"] != None else _UNIT
+    if "Return" in term:
+        result = _expr(st, env, term["Return"])
+        _observe(st, "return", [result])
+        return "return", result
+    if "Match" in term:
+        match = term["Match"]
+        choice = _observe(st, "match", [_expr(st, env, match["value"])])
+        tag = choice[0] if type(choice) == "tuple" else choice
+        for pattern, arm in match["arms"]:
+            kind = pattern["kind"]
+            if kind == "Wild":
+                return _exec(st, env, mutable, arm)
+            ctor = kind.get("Constructor") if type(kind) == "dict" else None
+            if ctor == None or ctor["named"]:
+                return "invalid", _unsupported(st, "pattern")
+            if ctor["name"] == tag:
+                if not ctor["fields"] and type(choice) != "tuple":
+                    return _exec(st, env, mutable, arm)
+                if len(ctor["fields"]) != 1 or type(choice) != "tuple" or len(choice) != 2:
+                    return "invalid", _unsupported(st, "constructor payload")
+                field, pattern = ctor["fields"][0]
+                name = pattern["kind"].get("Bind")
+                if field != "0" or not name or name in env:
+                    return "invalid", _unsupported(st, "constructor binding")
+                scope = dict(env)
+                scope[name] = choice[1]
+                control, result = _exec(st, scope, mutable, arm)
+                for outer in mutable:
+                    env[outer] = scope[outer]
+                return control, result
+        return "invalid", _unsupported(st, "missing match arm")
+    if "Assign" in term:
+        op, place, rhs = term["Assign"]
+        if op != "=":
+            return "invalid", _unsupported(st, "assignment " + op)
+        value = _expr(st, env, rhs)
+        loc = place["kind"]
+        if "Name" in loc and loc["Name"] in mutable:
+            env[loc["Name"]] = value
+        elif "Field" in loc and _expr(st, env, loc["Field"][0]) == "self":
+            field = "self." + loc["Field"][1]
+            _observe(st, "write field", [field, value])
+            st["fields"][field] = value
+        else:
+            return "invalid", _unsupported(st, "assignment place")
+        return None, _UNIT
+    return None, _expr(st, env, node)
+
+def replay_method(method, params, trace, constants, namespace):
+    if method["generics"] or method["effects"] != {"instances": [], "tail": None}:
+        return "unexpected generic or effect parameters"
+    if len(method["params"]) != len(params):
+        return "wrong number of parameters"
+    env = {}
+    for param, (ty, mode, value) in zip(method["params"], params):
+        if param["pass"] != mode or param["ty"] != ty or param["projections"]:
+            return "wrong parameter type or mode"
+        env[param["name"]] = value
+    st = dict(trace = trace, pc = 0, constants = constants, namespace = namespace, fields = {}, error = "")
+    control, result = _block(st, env, {}, method["body"])
+    if control == None:
+        _observe(st, "return", [result])
+    if st["error"]:
+        return st["error"]
+    if st["pc"] != len(trace) or control not in (None, "return", "continue"):
+        return "premature end of trace at %d" % st["pc"]
+    return ""
+
+def read_collection_hir(ctx, root, vesper, package):
+    capture(ctx, vesper, ["check", package, "--json"], root)
+    return json.decode(capture(ctx, vesper, ["emit", package, "--no-opt", "--emit", "hir", "--json"], root))

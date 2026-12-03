@@ -12,6 +12,36 @@ fn source(in body: Str) -> String {
 }
 
 test {
+    fn test_unmodified_probe_and_wrong_index_write() -> bool {
+        let good = "fn set[T:mod copy](inout dst:ChunkSeq[T],i:u64,j:u64,x:T) requires i<dst.len() && j!=i ensures dst.try_get(j) =~= old(dst.try_get(j)) {dst.try_set(i,x);}";
+        let wrong = "fn set[T:mod copy](inout dst:ChunkSeq[T],i:u64,j:u64,x:T) requires i<dst.len() && j!=i ensures dst.try_get(j) =~= old(dst.try_get(j)) {dst.try_set(j,x);dst.try_set(i,x);}";
+        let alias = "fn set(inout dst:Slice[u64],i:u64,j:u64,x:u64) requires i<dst.len() ensures dst.try_get(j) =~= old(dst.try_get(j)) {dst.try_set(i,x);}";
+        file_report(in good, BUDGET).status == VERIFIED
+            && file_report(in wrong, BUDGET).status == REFUTED
+            && file_report(in alias, BUDGET).status == REFUTED
+    }
+    fn test_out_of_range_reads_and_failed_stores_preserve_probe() -> bool {
+        let probe = "fn set(inout dst:ChunkSeq[bool],i:u64,j:u64,x:bool) requires i<dst.len() && j>=dst.len() ensures dst.try_get(j) =~= old(dst.try_get(j)) {dst.try_set(j,x);dst.try_set(i,x);}";
+        let miss = "fn set(inout dst:ChunkSeq[bool],i:u64,j:u64,x:bool) requires i<dst.len() && j>=dst.len() ensures dst.try_get(i) =~= old(dst.try_get(i)) {dst.try_set(j,x);}";
+        file_report(in probe, BUDGET).status == VERIFIED
+            && file_report(in miss, BUDGET).status == VERIFIED
+    }
+    fn test_owned_readback_rejects_malformed_equality() -> bool {
+        let text = "fn store(inout s:ChunkSeq[bool],i:u64,v:bool) requires i<s.len() ensures Option::Some(s.view()) =~= old(s.view()).updated(i,v) && s.view()[i] = == v {s.try_set(i,v);}";
+        file_report(in text, BUDGET).status != VERIFIED
+    }
+    fn test_owned_update_checks_readback_independently_of_the_frame() -> bool {
+        let good = "fn store[T:mod copy](inout s:ChunkSeq[T],i:u64,a:T,b:T) requires i<s.len() ensures Option::Some(s.view()) =~= old(s.view()).updated(i,b) && s.view()[i] =~= b {s.try_set(i,a);s.try_set(i,b);}";
+        let wrong = "fn store[T:mod copy](inout s:ChunkSeq[T],i:u64,a:T,b:T) requires i<s.len() ensures Option::Some(s.view()) =~= old(s.view()).updated(i,b) && s.view()[i] =~= a {s.try_set(i,a);s.try_set(i,b);}";
+        file_report(in good, BUDGET).status == VERIFIED
+            && file_report(in wrong, BUDGET).status == REFUTED
+    }
+
+    fn test_owned_write_result_cannot_shadow_the_stored_argument() -> bool {
+        let text = "fn store(inout s:ChunkSeq[bool],i:u64,a:bool) requires i<s.len() ensures Option::Some(s.view()) =~= old(s.view()).updated(i,a) {let a=s.try_set(i,a);s.try_set(i,a);}";
+        file_report(in text, BUDGET).status != VERIFIED
+    }
+
     fn test_last_write_controls_the_full_view() -> bool {
         let text = source(in "{xs.try_set(i,a); xs.try_set(i,b); wrapping_add(i,1)}");
         match erase_checked(in text.as_str(), BUDGET) {
