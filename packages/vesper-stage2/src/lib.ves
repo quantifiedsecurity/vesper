@@ -1,6 +1,8 @@
 // @vesper/stage2: pure-Vesper Stage 2 compiler driver (#1397).
 
-use @vesper/ast::{Ast, ast_clone_in_heap};
+use @vesper/ast::{Ast, ast_clone_in_heap, ast_new};
+use @vesper/ast::generators::{GeneratorOracle, generator_shells, lower_deferred_generators};
+use self::generator_probe::{empty_oracle, modules_have_shells, module_oracle};
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::names::{GENERATED_PRELUDE_FILE, Names, names_new};
 use @vesper/check-data::types::{TyKind, TyPass, Types, types_new};
@@ -1161,10 +1163,17 @@ fn lower_assembled_dir(
         },
     };
     profile_heap(profile, in "collect_and_elaborate_traits");
+    let mut mods = mods;
     let prepared = match declarations {
         Option::Some(p) =>
             plain_traits_front(sink p, in mods, inout foreign, in "", profile, inout err),
-        Option::None =>
+        Option::None => {
+            // A library with deferred generator shells is lowered type-aware
+            // first. A front with precomputed declarations was collected
+            // before the rewrite and keeps its shells as ordinary functions.
+            if !lower_deferred_shells(inout mods, Option::None, inout err) {
+                return (Option::None, err);
+            }
             front_with_traits(
                 in mods,
                 inout foreign,
@@ -1173,7 +1182,8 @@ fn lower_assembled_dir(
                 Option::None,
                 profile,
                 inout err
-            ),
+            )
+        },
     };
     let (ir_ast0, names_seed, types_seed, world0, dyn_out) = match prepared {
         Option::Some(front) => front,
@@ -1336,6 +1346,70 @@ fn rows_of_nested(inout low: L, top_fns: u64) {
             Option::None => {},
         }
     }
+}
+
+// Lowers the deferred generator shells of `mods` (`@vesper/ast::generators`).
+// The package is collected and type-checked once with its shells as ordinary
+// functions; the types of their expressions then drive the generator lowering,
+// which rewrites each shell's module in place. A package without shells skips
+// all of this. The probe's own diagnostics are not reported: the callers of a
+// shell see the wrong result type there, and the real pipeline checks the
+// rewritten modules.
+fn lower_deferred_shells(
+    inout mods: ChunkSeq[AssembledModule],
+    prelude: Option[u32],
+    inout err: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    if !modules_have_shells(in mods) {
+        return true;
+    }
+    let mut foreign = foreign_none();
+    let mut probe_err = ChunkSeq::new[u8]();
+    let mut oracles = ChunkSeq::new[GeneratorOracle]();
+    match front_with_traits(in mods, inout foreign, in "", false, prelude, false, inout probe_err) {
+        Option::Some((ir, names, types, world, _objects)) => {
+            let mut tc_err = ChunkSeq::new[u8]();
+            let (names, types, world, _rows, _pairs, _bad) = typecheck_ast(
+                in ir,
+                sink names,
+                sink types,
+                sink world,
+                sink empty_inputs(),
+                inout tc_err
+            );
+            for i in 0..mods.len() {
+                if let Option::Some(module) = mods.try_get(i) {
+                    oracles.push(sink module_oracle(in module.ast, in world, in types, in names));
+                }
+            }
+        },
+        Option::None => {
+            for i in 0..mods.len() {
+                oracles.push(sink empty_oracle());
+            }
+        },
+    }
+    for i in 0..mods.len() {
+        let has_shells = match mods.try_get(i) {
+            Option::Some(module) => generator_shells(in module.ast).len() != 0,
+            Option::None => false,
+        };
+        if !has_shells {
+            continue;
+        }
+        if let Option::Some(module) = mods.try_get_mut(i) {
+            if let Option::Some(oracle) = oracles.try_get(i) {
+                let ast = replace(inout module.ast, sink ast_new());
+                let (lowered, failure) = lower_deferred_generators(sink ast, in oracle);
+                module.ast = lowered;
+                if failure.len() != 0 {
+                    err.extend(in failure.as_slice());
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 // Collects and lowers `mods` through the trait frontend (traits.ves): a
@@ -1675,6 +1749,11 @@ fn stage2_lower_entry_impl(
     };
     write_stage(want_syms, in out_wasm, in "collect_program", inout stage_log);
     let mut detail = ChunkSeq::new[u8]();
+    if !lower_deferred_shells(inout mods, prelude, inout detail) {
+        write_err_header(in out_wasm, in "typecheck", in detail.as_slice());
+        fault = (FRONTEND_FAILED, detail.len());
+        return Option::None;
+    }
     let mut foreign = foreign_none();
     let (ir_ast0, names_seed, types_seed, world0_in, objects) = match front_with_traits(
         in mods,

@@ -159,6 +159,9 @@ pub struct L {
     capture_scope: Option[u64],
     captures: ChunkSeq[ValueBinding],
     generator_children: ChunkSeq[GeneratorChild],
+    // Per pattern id, the surface type of a binding found by the probe pass
+    // (`none()` otherwise): what lets a suspending match bind names.
+    generator_pattern_types: ChunkSeq[u32],
     generator_sources: ChunkSeq[GeneratorSource],
     // Scratch stack the lists are built on.
     stk: ChunkSeq[u32],
@@ -180,6 +183,8 @@ pub struct L {
     // Test blocks are parsed (`include_tests`), as in the template-scopes
     // profile.
     tests: bool,
+    // The first position past the source: synthetic nodes number from here.
+    span_base: u64,
     constant_lowering: ConstantLowering
 }
 
@@ -584,7 +589,7 @@ pub fn mkp(inout l: L, kind: u8, start: u64, end: u64, a: u32, b: u32, c: u32) -
     i.raw()
 }
 
-fn mkt(inout l: L, kind: u8, a: u32, b: u32, c: u32, d: u32) -> u32 {
+pub fn mkt(inout l: L, kind: u8, a: u32, b: u32, c: u32, d: u32) -> u32 {
     let i = l.ast.types.alloc(TypeNode { kind: kind, a: a, b: b, c: c, d: d });
     i.raw()
 }
@@ -6168,6 +6173,7 @@ fn lower_permanent(
         capture_scope: Option::None,
         captures: ChunkSeq::new[ValueBinding](),
         generator_children: ChunkSeq::new[GeneratorChild](),
+        generator_pattern_types: ChunkSeq::new[u32](),
         generator_sources: ChunkSeq::new[GeneratorSource](),
         stk: ChunkSeq::new[u32](),
         pending: ChunkSeq::new[u32](),
@@ -6181,6 +6187,7 @@ fn lower_permanent(
         buf: String::new(),
         s: out_s,
         tests: false,
+        span_base: raw.span_base,
         constant_lowering: constant_lowering
     };
     let ast_after = stage2_heap_mark();
@@ -6279,6 +6286,7 @@ fn lower_core_bytes(
     };
     let mut a = ast_for_parse(in p);
     let s = syms_new(inout a);
+    let span_base = p.src.len();
     let mut l = L {
         p: p,
         text: retained,
@@ -6295,6 +6303,7 @@ fn lower_core_bytes(
         capture_scope: Option::None,
         captures: ChunkSeq::new[ValueBinding](),
         generator_children: ChunkSeq::new[GeneratorChild](),
+        generator_pattern_types: ChunkSeq::new[u32](),
         generator_sources: ChunkSeq::new[GeneratorSource](),
         stk: ChunkSeq::new[u32](),
         pending: ChunkSeq::new[u32](),
@@ -6308,6 +6317,7 @@ fn lower_core_bytes(
         buf: String::new(),
         s: s,
         tests: include_tests,
+        span_base: span_base,
         constant_lowering: constant_lowering
     };
     if oversized || l.p.halted || l.p.t.limited {
@@ -6382,6 +6392,7 @@ fn ast_for_parse(in p: P) -> Ast {
 fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
     let mut a = ast_for_parse(in p);
     let s = syms_new(inout a);
+    let span_base = p.src.len();
     let mut text = String::new();
     let oversized = p.t.rejected;
     if !oversized {
@@ -6403,6 +6414,7 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         capture_scope: Option::None,
         captures: ChunkSeq::new[ValueBinding](),
         generator_children: ChunkSeq::new[GeneratorChild](),
+        generator_pattern_types: ChunkSeq::new[u32](),
         generator_sources: ChunkSeq::new[GeneratorSource](),
         stk: ChunkSeq::new[u32](),
         pending: ChunkSeq::new[u32](),
@@ -6416,6 +6428,7 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         buf: String::new(),
         s: s,
         tests: include_tests,
+        span_base: span_base,
         constant_lowering: ConstantLowering::Standalone
     };
     if oversized || l.p.halted || l.p.t.limited {
@@ -6423,6 +6436,60 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
     }
     run(inout l);
     l
+}
+
+// A lowering state around an already assembled `ast`, with an empty parse:
+// the generator lowering of a deferred shell reads and writes only the AST,
+// so it runs without tokens. Synthetic nodes number past the AST's last span.
+pub fn l_for_assembled(sink ast: Ast) -> L {
+    let mut a = ast;
+    let mut span_base: u64 = 0;
+    for i in 0..a.exprs.len() {
+        let x = a.exprs.get_or(
+            idx_from_raw[ExprNode](n32(i)),
+            ExprNode { kind: 0, start: 0, end: 0, a: 0, b: 0, c: 0, d: 0, e: 0 }
+        );
+        if w(x.end) > span_base {
+            span_base = w(x.end);
+        }
+    }
+    let mut ed = diags_new();
+    let et = lex(in "".as_bytes(), inout ed);
+    let p = parse_tokens(in "".as_bytes(), sink et, sink ed, max_diagnostics(), hard_depth());
+    let s = syms_new(inout a);
+    L {
+        p: p,
+        text: String::new(),
+        ast: a,
+        symmap: ChunkSeq::new[u32](),
+        pos: 0,
+        last: 0,
+        no_struct: false,
+        inline_blocked: false,
+        conditional_pattern: false,
+        conditional_bindings: ChunkSeq::new[ConditionalBinding](),
+        vals: ChunkSeq::new[u32](),
+        vals_trail: ChunkSeq::new[ValueBinding](),
+        capture_scope: Option::None,
+        captures: ChunkSeq::new[ValueBinding](),
+        generator_children: ChunkSeq::new[GeneratorChild](),
+        generator_pattern_types: ChunkSeq::new[u32](),
+        generator_sources: ChunkSeq::new[GeneratorSource](),
+        stk: ChunkSeq::new[u32](),
+        pending: ChunkSeq::new[u32](),
+        aliases: ChunkSeq::new[EffectAlias](),
+        extra: ChunkSeq::new[u32](),
+        evpos: ChunkSeq::new[u32](),
+        evc: 0,
+        desync: 0,
+        allow_or_pattern: false,
+        decl_public: false,
+        buf: String::new(),
+        s: s,
+        tests: false,
+        span_base: span_base,
+        constant_lowering: ConstantLowering::Standalone
+    }
 }
 
 fn run(inout l: L) {

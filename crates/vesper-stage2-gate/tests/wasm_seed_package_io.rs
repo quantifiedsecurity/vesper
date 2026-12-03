@@ -1742,6 +1742,119 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_lowers_generators_with_types_from_the_checker() {
+    // No local is annotated and the item type is omitted: both come from the
+    // probe pass of type-aware generator lowering (issue #5442).
+    const SOURCE: &str = r#"
+gen fn count(first: u64) {
+    let second = wrapping_add(first, 1);
+    let third = wrapping_add(second, 1);
+    yield first;
+    yield second;
+    yield third;
+}
+
+gen fn branching(limit: u64) {
+    let mut index = 0;
+    let bound = wrapping_add(limit, 0);
+    while index < bound {
+        let doubled = wrapping_add(index, index);
+        if doubled == 2 { yield doubled; }
+        index = wrapping_add(index, 1);
+    }
+}
+
+pub fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in count(10) { total = wrapping_add(total, item); }
+    for item in branching(4) { total = wrapping_add(total, item); }
+    if total == 35 { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("checker-typed-generators", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the checker-typed Stage 2 generators"),
+            PROBE_OK
+        );
+    });
+}
+
+#[test]
+fn stage2_binds_pattern_names_across_generator_suspension() {
+    // `value` is bound by a pattern of a match that suspends: its type comes
+    // from the probe pass (issue #5442).
+    const SOURCE: &str = r#"
+fn maybe(index: u64) -> Option[u64] {
+    if index < 3 { Option::Some(index) } else { Option::None }
+}
+
+gen fn walk(limit: u64) -> u64 {
+    let mut index: u64 = 0;
+    while index < limit {
+        match maybe(index) {
+            Option::Some(value) => {
+                yield wrapping_add(value, 10);
+                yield value;
+            },
+            Option::None => { yield 100; },
+        }
+        index = wrapping_add(index, 1);
+    }
+}
+
+pub fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in walk(5) { total = wrapping_add(total, item); }
+    if total == 236 { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("pattern-bindings-across-suspension", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the pattern-binding Stage 2 generator"),
+            PROBE_OK
+        );
+    });
+}
+
+#[test]
+fn stage2_suspends_inside_range_for_loops() {
+    // A `for` over a range that yields: the loop variable's type comes from
+    // the probe pass (issue #5442).
+    const SOURCE: &str = r#"
+gen fn skipping(limit: u64) -> u64 {
+    for index in 0..limit {
+        if index == 2 { continue; }
+        yield wrapping_add(index, 1);
+    }
+}
+
+gen fn nested(rows: u64) -> u64 {
+    for row in 0..rows {
+        for column in 0..row {
+            yield wrapping_add(wrapping_mul(row, 10), column);
+        }
+    }
+}
+
+pub fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in skipping(5) { total = wrapping_add(total, item); }
+    for item in nested(4) { total = wrapping_add(total, item); }
+    if total == 12 + (10 + 20 + 21 + 30 + 31 + 32) { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("range-for-across-suspension", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the range-for Stage 2 generators"),
+            PROBE_OK
+        );
+    });
+}
+
+#[test]
 fn stage2_resumes_inline_generators_with_copy_captures() {
     const SOURCE: &str = r#"
 fn gen() -> u64 { 3 }

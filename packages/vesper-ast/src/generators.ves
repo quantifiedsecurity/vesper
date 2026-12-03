@@ -1,16 +1,17 @@
 // Lower the standalone generator subset to ordinary constructors and stream frames.
 use self::{
-    Ast, ExprNode, StmtNode, ArgNode, ParamNode, GenericNode, FieldNode, VariantNode, AdtNode,
-    FnNode, ImplNode, TraitRefNode, ConfNode, TypeNode, EffectsNode, none, list_len, list_at,
-    pat_at, type_at, lit_at, LIT_INT, LIT_BOOL, TYPE_NAMED, TYPE_ROW, EX_LITERAL, EX_NAME, EX_BLOCK,
-    EX_CALL, EX_TUPLE, EX_IF, EX_FIELD, EX_UNARY, PAT_CONSTRUCTOR, EXPLICIT_PASS_BASE
+    Ast, ast_new, expr_at, ExprNode, StmtNode, ArgNode, ParamNode, GenericNode, FieldNode,
+    VariantNode, AdtNode, FnNode, ImplNode, TraitRefNode, ConfNode, TypeNode, EffectsNode, none,
+    list_len, list_at, pat_at, type_at, lit_at, LIT_INT, LIT_BOOL, TYPE_NAMED, TYPE_TUPLE, TYPE_ROW,
+    EX_LITERAL, EX_NAME, EX_BLOCK, EX_CALL, EX_TUPLE, EX_IF, EX_FIELD, EX_UNARY, EX_BINARY,
+    PAT_CONSTRUCTOR, EXPLICIT_PASS_BASE
 };
 use self::lower::{
     L, ValueBinding, GeneratorChild, inc, n32, w, u32_at, kind, cur_start, bump, eat, intern_buf,
-    push_name, push_decimal, mark, push, list_from, lit, mk, mkp, named, infer, unit, effects_node,
-    ex, fn_at, item_node, mode, receiver_marker, function_with_result, ty, effects, block, let_stmt,
-    expr_stmt, expr, ends_value, option_payload_patterns, option_arms, node_ahead, at_text,
-    begin_inline_captures
+    push_name, push_decimal, mark, push, list_from, lit, mk, mkp, mkt, named, infer, unit,
+    effects_node, ex, fn_at, item_node, mode, receiver_marker, function_with_result, ty, effects,
+    block, let_stmt, expr_stmt, expr, ends_value, option_payload_patterns, option_arms, node_ahead,
+    at_text, begin_inline_captures, l_for_assembled
 };
 use self::generator_types::{
     same_generator_type, generator_copy_generics, generator_copy_capture, generator_owned_capture,
@@ -37,6 +38,10 @@ const GENERATOR_YIELD: Str = "$generator_yield";
 const GENERATOR_DELEGATE: Str = "$generator_yield_from";
 const GENERATOR_BORROW_DELEGATE: Str = "$generator_yield_from_borrowed";
 const GENERATOR_DELEGATE_BINDING: Str = "$generator_delegate";
+// The binding that marks a deferred generator shell: the first statement of
+// its body, bound to `(written mode, first expression, end expression)`.
+pub const GENERATOR_SHELL: Str = "$generator_shell";
+const GENERATOR_SHELL_FIELDS: u64 = 3;
 const GENERATOR_NEXT: Str = "next";
 const GENERATOR_DRAIN: Str = "drain";
 const GENERATOR_DRAIN_CURSOR: Str = "$generator_drain_cursor";
@@ -44,6 +49,12 @@ const GENERATOR_FRAME_PREFIX: Str = "_generator_frame_";
 const GENERATOR_METHOD_FRAME_PREFIX: Str = "_generator_frame_method_";
 const INLINE_GENERATOR_PREFIX: Str = "$inline_generator_";
 const GENERATOR_LOCAL_PREFIX: Str = "$generator_local_";
+const GENERATOR_FOR_INDEX_PREFIX: Str = "$generator_for_index_";
+const GENERATOR_FOR_END_PREFIX: Str = "$generator_for_end_";
+const GENERATOR_STEP_METHOD: Str = "wrapping_add";
+const GENERATOR_RANGE_DONE: Str = ">=";
+const GENERATOR_ASSIGN: Str = "=";
+const GENERATOR_RANGE_INCLUSIVE: u32 = 1;
 const GENERATOR_LOCAL_UNSHADOWED: u64 = 18446744073709551615;
 const AFFINE_AST_MODE: u8 = 1;
 const LINEAR_AST_MODE: u8 = 2;
@@ -57,6 +68,8 @@ const EX_STRUCT: u8 = 4;
 const EX_ASSIGN: u8 = 12;
 const EX_MATCH: u8 = 14;
 const EX_LOOP: u8 = 17;
+const EX_FOR: u8 = 18;
+const EX_RANGE: u8 = 19;
 const EX_BREAK: u8 = 20;
 const EX_RETURN: u8 = 21;
 const EX_CONTINUE: u8 = 22;
@@ -76,7 +89,23 @@ pub const INFERRED_TYPE: u8 = 5;
 
 copy struct GeneratorBody {
     first: u64,
+    // One past the body's last expression.
+    end: u64,
+    // Expressions a deferred shell's desugaring added after the arena's other
+    // functions: `extra_first..extra_end`, empty at parse time.
+    extra_first: u64,
+    extra_end: u64,
     children: u64
+}
+
+fn closed_body(in l: L, body: GeneratorBody) -> GeneratorBody {
+    GeneratorBody {
+        first: body.first,
+        end: l.ast.exprs.len(),
+        extra_first: 0,
+        extra_end: 0,
+        children: body.children
+    }
 }
 
 struct GeneratorStep {
@@ -163,7 +192,15 @@ pub fn generator_function(inout l: L, start: u64) -> u32 {
     let mut constructor = fn_at(in l, id);
     constructor.start = n32(start);
     let item = item_node(inout l, FN_ITEM, id);
-    lower_generator(inout l, id, constructor, body_range, written_mode, false);
+    lower_generator(
+        inout l,
+        id,
+        constructor,
+        closed_body(in l, body_range),
+        written_mode,
+        false,
+        true
+    );
     l.generator_children.truncate(body_range.children);
     item
 }
@@ -201,7 +238,15 @@ pub fn generator_method(inout l: L, start: u64, receiver_ty: u32, generic_impl: 
             }
         }
     }
-    lower_generator(inout l, id, constructor, body_range, written_mode, true);
+    lower_generator(
+        inout l,
+        id,
+        constructor,
+        closed_body(in l, body_range),
+        written_mode,
+        true,
+        true
+    );
     l.generator_children.truncate(body_range.children);
     id
 }
@@ -210,6 +255,9 @@ fn parse_generator_function(inout l: L) -> (u32, GeneratorBody, u8) {
     let written_mode = mode(inout l);
     let body_range = GeneratorBody {
         first: l.ast.exprs.len(),
+        end: 0,
+        extra_first: 0,
+        extra_end: 0,
         children: l.generator_children.len()
     };
     bump(inout l);
@@ -229,6 +277,9 @@ pub fn inline_generator(inout l: L) -> u32 {
     let effects = effects(inout l);
     let body_range = GeneratorBody {
         first: l.ast.exprs.len(),
+        end: 0,
+        extra_first: 0,
+        extra_end: 0,
         children: l.generator_children.len()
     };
     if l.inline_blocked {
@@ -287,7 +338,15 @@ pub fn inline_generator(inout l: L) -> u32 {
     };
     let id = l.ast.fns.alloc(constructor).raw();
     let extra = l.extra.len();
-    if lower_generator(inout l, id, constructor, body_range, written_mode, false) {
+    if lower_generator(
+        inout l,
+        id,
+        constructor,
+        closed_body(in l, body_range),
+        written_mode,
+        false,
+        true
+    ) {
         let item = item_node(inout l, FN_ITEM, id);
         l.ast.m_items.push(item);
         for i in extra..l.extra.len() {
@@ -368,7 +427,8 @@ fn lower_generator(
     constructor: FnNode,
     body_range: GeneratorBody,
     written_mode: u8,
-    method: bool
+    method: bool,
+    defer: bool
 ) -> bool {
     let mut constructor = constructor;
     let start = w(constructor.start);
@@ -385,6 +445,14 @@ fn lower_generator(
             || written_mode == AFFINE_AST_MODE
             || (linear && constructor.generics == 0
                 && generator_pure(in l.ast, constructor.effects)));
+    // Only the shapes whose missing piece is a type the checker can supply
+    // wait for the probe pass: nongeneric affine functions with no nested
+    // inline body and capturable parameters.
+    let mut deferrable = defer
+        && supported
+        && !linear && !method
+        && constructor.generics == 0
+        && body_range.children == l.generator_children.len();
     for i in 0..list_len(in l.ast, constructor.params) {
         let param = l.ast
             .params
@@ -400,11 +468,20 @@ fn lower_generator(
                         generator_param_capture(in l.ast, constructor.generics, param)
                     }
                 );
+            deferrable = deferrable && supported;
         }
     }
     let mut i = body_range.first;
     let mut child_index = body_range.children;
-    while i < l.ast.exprs.len() {
+    let mut limit = body_range.end;
+    let mut extra = body_range.extra_end > body_range.extra_first;
+    while i < limit || extra {
+        if i >= limit {
+            i = body_range.extra_first;
+            limit = body_range.extra_end;
+            extra = false;
+            continue;
+        }
         // A nested inline body has its own yield and return targets. Its
         // constructor call is the sole expression used by this generator.
         if let Option::Some(child) = l.generator_children.try_get(child_index) {
@@ -470,6 +547,10 @@ fn lower_generator(
             }
         }
     }
+    if !supported && deferrable {
+        defer_generator(inout l, id, constructor, body_range, written_mode);
+        return false;
+    }
     if !supported {
         diag_push_limit(
             inout l.p.d,
@@ -496,6 +577,10 @@ fn lower_generator(
                 in locals,
                 structured
             );
+        if constructor.result == none() && deferrable {
+            defer_generator(inout l, id, constructor, body_range, written_mode);
+            return false;
+        }
         if constructor.result == none() {
             diag_push_limit(
                 inout l.p.d,
@@ -538,6 +623,54 @@ fn lower_generator(
             .push(GeneratorSource { name: constructor.name, frame, item: constructor.result });
     }
     true
+}
+
+// Keep a generator the planner cannot yet lower as an ordinary function whose
+// suspensions are still `$generator_yield*` nodes. The probe pass of Stage 2
+// types it, and `lower_deferred_generator` lowers it with those types. The
+// body gains a marker binding so no side table has to survive assembly.
+fn defer_generator(
+    inout l: L,
+    id: u32,
+    constructor: FnNode,
+    body_range: GeneratorBody,
+    written_mode: u8
+) {
+    let start = w(constructor.start);
+    let end = l.ast.exprs.len();
+    let name = l.ast.names.intern(in GENERATOR_SHELL).id();
+    let pat = mkp(inout l, PAT_BIND, start, start, name, none(), none());
+    let tuple_mark = mark(in l);
+    for i in 0..GENERATOR_SHELL_FIELDS {
+        let field = if i == 0 {
+            w(widen_u32(written_mode))
+        } else if i == 1 {
+            body_range.first
+        } else {
+            end
+        };
+        let value = generator_number(inout l, start, false, field);
+        push(inout l, value);
+    }
+    let elements = list_from(inout l, tuple_mark);
+    let tuple = mk(inout l, EX_TUPLE, start, generator_at(in l), elements, none(), none());
+    let annotation = infer(inout l);
+    let marker = let_stmt(inout l, pat, annotation, tuple, false);
+    let block_mark = mark(in l);
+    push(inout l, marker);
+    let statements = list_from(inout l, block_mark);
+    let body = mk(
+        inout l,
+        EX_BLOCK,
+        start,
+        generator_at(in l),
+        statements,
+        constructor.body,
+        none()
+    );
+    let mut shell = constructor;
+    shell.body = body;
+    l.ast.fns.set(idx_from_raw[FnNode](id), shell);
 }
 
 fn generator_pure(in ast: Ast, effects: u32) -> bool {
@@ -1024,8 +1157,45 @@ fn plan_generator_value(
             let pattern = index *% GENERATOR_MATCH_ARM_WORDS;
             let pat = list_at(in l.ast, node.b, pattern);
             let body = list_at(in l.ast, node.b, inc(pattern));
-            let pc = open_generator_step(inout flow, live);
-            let next = generator_number(inout l, start, false, pc);
+            let mut bound = ChunkSeq::new[u32]();
+            collect_pattern_bindings(in l.ast, pat, inout bound);
+            // Each name the arm binds gets a frame slot, visible to the arm's step.
+            let mut chain = live;
+            let mut slots = ChunkSeq::new[u64]();
+            for b in 0..bound.len() {
+                let binding = u32_at(in bound, b);
+                let ty = generator_binding_type(in l, binding);
+                if ty == none() || !generator_copy_capture(in l.ast, flow.generics, ty) {
+                    flow.supported = false;
+                    return;
+                }
+                let slot = flow.locals.len();
+                let local = generator_local(
+                    inout l,
+                    ty,
+                    false,
+                    pat_at(in l.ast, binding).a,
+                    slot,
+                    chain
+                );
+                flow.locals.push(local);
+                slots.push(slot);
+                chain = inc(slot);
+            }
+            let pc = open_generator_step(inout flow, chain);
+            let mut next = generator_number(inout l, start, false, pc);
+            if slots.len() != 0 {
+                // `(pc, slot + 1, ...)`: the select step saves these slots in the arm.
+                let carried = mark(in l);
+                push(inout l, next);
+                for b in 0..slots.len() {
+                    let slot_index = slots.try_get(b).unwrap_or(0);
+                    let slot_number = generator_number(inout l, start, false, inc(slot_index));
+                    push(inout l, slot_number);
+                }
+                let carried = list_from(inout l, carried);
+                next = mk(inout l, EX_TUPLE, start, generator_at(in l), carried, none(), none());
+            }
             push(inout l, pat);
             push(inout l, next);
             let body = mk(inout l, EX_BLOCK, start, generator_at(in l), 0, body, none());
@@ -1194,7 +1364,7 @@ fn plan_generator_borrow_delegate(
 fn generator_match_flow(in l: L, in flow: GeneratorFlow, node: ExprNode) -> bool {
     // Ordinary matches stay in one step and keep their value typing.
     node.kind == EX_MATCH
-        && generator_patterns_without_bindings(in l.ast, node.b)
+        && generator_patterns_bindable(in l, node.b)
         && generator_contains_control(in l, in flow, node)
 }
 
@@ -1208,40 +1378,48 @@ fn generator_contains_control(in l: L, in flow: GeneratorFlow, node: ExprNode) -
     false
 }
 
-fn generator_patterns_without_bindings(in ast: Ast, arms: u32) -> bool {
-    for index in 0..(list_len(in ast, arms) / GENERATOR_MATCH_ARM_WORDS) {
-        let pat = list_at(in ast, arms, index *% GENERATOR_MATCH_ARM_WORDS);
-        if generator_pattern_binds(in ast, pat) {
-            return false;
+// Whether every name the arms' patterns bind has a type from the probe pass.
+// At parse time there is none, so only binding-free patterns pass there.
+fn generator_patterns_bindable(in l: L, arms: u32) -> bool {
+    for index in 0..(list_len(in l.ast, arms) / GENERATOR_MATCH_ARM_WORDS) {
+        let pat = list_at(in l.ast, arms, index *% GENERATOR_MATCH_ARM_WORDS);
+        let mut bound = ChunkSeq::new[u32]();
+        collect_pattern_bindings(in l.ast, pat, inout bound);
+        for i in 0..bound.len() {
+            if generator_binding_type(in l, u32_at(in bound, i)) == none() {
+                return false;
+            }
         }
     }
     true
 }
 
-fn generator_pattern_binds(in ast: Ast, id: u32) -> bool {
+fn generator_binding_type(in l: L, pat: u32) -> u32 {
+    match l.generator_pattern_types.try_get(w(pat)) {
+        Option::Some(ty) => ty,
+        Option::None => none(),
+    }
+}
+
+// The pattern ids of the names `id` binds, outermost first.
+fn collect_pattern_bindings(in ast: Ast, id: u32, inout bound: ChunkSeq[u32]) {
     let pat = pat_at(in ast, id);
     if pat.kind == PAT_BIND {
-        return true;
-    }
-    if pat.kind == PAT_TUPLE {
+        bound.push(id);
+    } else if pat.kind == PAT_TUPLE {
         for index in 0..list_len(in ast, pat.a) {
-            if generator_pattern_binds(in ast, list_at(in ast, pat.a, index)) {
-                return true;
-            }
+            collect_pattern_bindings(in ast, list_at(in ast, pat.a, index), inout bound);
         }
     } else if pat.kind == PAT_CONSTRUCTOR {
         for index in 0..(list_len(in ast, pat.b) / NAMED_PATTERN_FIELD_WORDS) {
             let child = inc(index *% NAMED_PATTERN_FIELD_WORDS);
-            if generator_pattern_binds(in ast, list_at(in ast, pat.b, child)) {
-                return true;
-            }
+            collect_pattern_bindings(in ast, list_at(in ast, pat.b, child), inout bound);
         }
     }
-    false
 }
 
 fn generator_at(in l: L) -> u64 {
-    l.p.src.len() +% inc(l.ast.exprs.len())
+    l.span_base +% inc(l.ast.exprs.len())
 }
 
 fn generator_name(inout l: L, start: u64, name: u32) -> u32 {
@@ -1561,6 +1739,7 @@ fn generator_flow_action(
             }
         },
         GeneratorAction::SelectGenerator(choose) => {
+            let choose = generator_save_arm_bindings(inout l, frame, in locals, choose);
             let bind = generator_binding(inout l, frame.start, temporary, frame.pc_type, choose);
             push(inout l, bind);
             generator_flow_scope(inout l, frame, in locals, step.save, true);
@@ -1572,6 +1751,60 @@ fn generator_flow_action(
     let pc = generator_name(inout l, frame.start, pc_name);
     let assign = l.ast.names.intern(in "=").id();
     mk(inout l, EX_ASSIGN, frame.start, generator_at(in l), assign, pc, next)
+}
+
+// A match arm that binds names carries `(pc, slot + 1, ...)`: rebuild it as a
+// block that saves each bound slot where the name is still in scope, then
+// yields the pc.
+fn generator_save_arm_bindings(
+    inout l: L,
+    frame: GeneratorFrame,
+    in locals: ChunkSeq[GeneratorLocal],
+    choose: u32
+) -> u32 {
+    let node = ex(in l, choose);
+    if node.kind != EX_MATCH {
+        return choose;
+    }
+    let arms = mark(in l);
+    let mut changed = false;
+    for index in 0..(list_len(in l.ast, node.b) / GENERATOR_MATCH_ARM_WORDS) {
+        let at = index *% GENERATOR_MATCH_ARM_WORDS;
+        let pat = list_at(in l.ast, node.b, at);
+        let value = list_at(in l.ast, node.b, inc(at));
+        let carried = ex(in l, value);
+        if carried.kind != EX_TUPLE || list_len(in l.ast, carried.a) == 0 {
+            push(inout l, pat);
+            push(inout l, value);
+            continue;
+        }
+        changed = true;
+        let saves = mark(in l);
+        for k in 1..list_len(in l.ast, carried.a) {
+            let slot = lit_at(in l.ast, ex(in l, list_at(in l.ast, carried.a, k)).a).bits;
+            if let Option::Some(local) = locals.try_get(wrapping_sub(slot, 1)) {
+                generator_save(inout l, frame, local, local.name);
+            }
+        }
+        let statements = list_from(inout l, saves);
+        let target = list_at(in l.ast, carried.a, 0);
+        let block = mk(
+            inout l,
+            EX_BLOCK,
+            frame.start,
+            generator_at(in l),
+            statements,
+            target,
+            none()
+        );
+        push(inout l, pat);
+        push(inout l, block);
+    }
+    let arms = list_from(inout l, arms);
+    if !changed {
+        return choose;
+    }
+    mk(inout l, EX_MATCH, w(node.start), generator_at(in l), node.a, arms, none())
 }
 
 fn generator_delegate_poll(
@@ -2098,4 +2331,427 @@ fn generator_frame(
         );
     l.ast.fns.set(idx_from_raw[FnNode](id), original);
     state_ty
+}
+
+// ---------------------------------------------------------------- deferred shells
+
+const GENERATOR_UNSUPPORTED_MESSAGE: Str = "E0002 this standalone generator requires supported affine suspension points";
+const GENERATOR_INFER_MESSAGE: Str = "E0200 cannot infer a common generator item type; add a result type to the generator";
+const SHELL_MODE_FIELD: u64 = 0;
+const SHELL_FIRST_FIELD: u64 = 1;
+const SHELL_END_FIELD: u64 = 2;
+
+// The tags of a type the Stage 2 probe pass hands back.
+pub const ORACLE_NAMED: u32 = 1;
+pub const ORACLE_TUPLE: u32 = 2;
+
+// What the probe pass learned about one module's deferred shells: per
+// expression id the offset in `words` of its type, or `none()`. A named type
+// is `ORACLE_NAMED, name, argument count, arguments...` with `name` an index
+// into `names`, a tuple `ORACLE_TUPLE, count, elements...`.
+pub struct GeneratorOracle {
+    pub exprs: ChunkSeq[u32],
+    // The same by pattern id, for the bindings of patterns.
+    pub pats: ChunkSeq[u32],
+    pub words: ChunkSeq[u32],
+    pub names: ChunkSeq[String]
+}
+
+pub copy struct GeneratorShell {
+    pub id: u32,
+    pub mode: u8,
+    pub first: u64,
+    pub end: u64,
+    pub body: u32
+}
+
+fn shell_statement(in ast: Ast, id: u32) -> StmtNode {
+    ast.stmts.get_or(
+        idx_from_raw[StmtNode](id),
+        StmtNode { kind: 0, pat: none(), ty: none(), value: none(), mutable: false }
+    )
+}
+
+// The shell marker of function `id`, when it has one.
+pub fn generator_shell(in ast: Ast, id: u32) -> Option[GeneratorShell] {
+    let f = match ast.fns.get(idx_from_raw[FnNode](id)) {
+        Option::Some(f) => f,
+        Option::None => return Option::None,
+    };
+    if f.body == none() {
+        return Option::None;
+    }
+    let block = expr_at(in ast, f.body);
+    if block.kind != EX_BLOCK || list_len(in ast, block.a) == 0 {
+        return Option::None;
+    }
+    let marker = shell_statement(in ast, list_at(in ast, block.a, 0));
+    if marker.kind != STMT_LET || marker.value == none() {
+        return Option::None;
+    }
+    let pattern = pat_at(in ast, marker.pat);
+    if pattern.kind != PAT_BIND
+        || !ast.names.symbol_eq(symbol_from_id(pattern.a), in GENERATOR_SHELL)
+    {
+        return Option::None;
+    }
+    let fields = expr_at(in ast, marker.value);
+    if fields.kind != EX_TUPLE || list_len(in ast, fields.a) != GENERATOR_SHELL_FIELDS {
+        return Option::None;
+    }
+    let mode = lit_at(in ast, expr_at(in ast, list_at(in ast, fields.a, SHELL_MODE_FIELD)).a).bits;
+    let first = lit_at(in ast, expr_at(in ast, list_at(in ast, fields.a, SHELL_FIRST_FIELD)).a)
+        .bits;
+    let end = lit_at(in ast, expr_at(in ast, list_at(in ast, fields.a, SHELL_END_FIELD)).a).bits;
+    Option::Some(GeneratorShell { id, mode: wrapping_u8(mode), first, end, body: block.b })
+}
+
+// Every deferred shell of `ast`, in declaration order.
+pub fn generator_shells(in ast: Ast) -> ChunkSeq[GeneratorShell] {
+    let mut shells = ChunkSeq::new[GeneratorShell]();
+    for i in 0..ast.fns.len() {
+        if let Option::Some(shell) = generator_shell(in ast, n32(i)) {
+            shells.push(shell);
+        }
+    }
+    shells
+}
+
+fn oracle_type(inout l: L, in oracle: GeneratorOracle, offset: u32) -> (u32, u32) {
+    let tag = u32_at(in oracle.words, w(offset));
+    let count_at = if tag == ORACLE_NAMED {
+        wrapping_add(offset, 2)
+    } else {
+        wrapping_add(offset, 1)
+    };
+    let count = u32_at(in oracle.words, w(count_at));
+    let mut next = wrapping_add(count_at, 1);
+    let mark_children = mark(in l);
+    for i in 0..count {
+        let (child, after) = oracle_type(inout l, in oracle, next);
+        push(inout l, child);
+        next = after;
+    }
+    let children = list_from(inout l, mark_children);
+    if tag == ORACLE_NAMED {
+        let symbol = match oracle
+            .names
+            .try_get(w(u32_at(in oracle.words, w(wrapping_add(offset, 1)))))
+        {
+            Option::Some(name) => l.ast.names.intern(in name.as_str()).id(),
+            Option::None => return (none(), next),
+        };
+        (named(inout l, symbol, children), next)
+    } else {
+        (mkt_tuple(inout l, children), next)
+    }
+}
+
+// The surface type for expression `x` that the probe pass found, or `none()`.
+fn oracle_expr_type(inout l: L, in oracle: GeneratorOracle, x: u32) -> u32 {
+    let offset = match oracle.exprs.try_get(w(x)) {
+        Option::Some(offset) => offset,
+        Option::None => return none(),
+    };
+    if offset == none() {
+        return none();
+    }
+    let (ty, _) = oracle_type(inout l, in oracle, offset);
+    ty
+}
+
+// Lower every deferred shell of `ast` with the types the probe pass found.
+// The failure text is empty when every shell lowered.
+pub fn lower_deferred_generators(sink ast: Ast, in oracle: GeneratorOracle) -> (Ast, ChunkSeq[u8]) {
+    let shells = generator_shells(in ast);
+    let mut l = l_for_assembled(sink ast);
+    let mut failure = ChunkSeq::new[u8]();
+    let yield_symbol = l.ast.names.intern(in GENERATOR_YIELD).id();
+    for i in 0..l.ast.pats.len() {
+        let offset = match oracle.pats.try_get(i) {
+            Option::Some(offset) => offset,
+            Option::None => none(),
+        };
+        let ty = if offset == none() {
+            none()
+        } else {
+            let (ty, _) = oracle_type(inout l, in oracle, offset);
+            ty
+        };
+        l.generator_pattern_types.push(ty);
+    }
+    for i in 0..shells.len() {
+        let shell = match shells.try_get(i) {
+            Option::Some(shell) => shell,
+            Option::None => continue,
+        };
+        let mut constructor = fn_at(in l, shell.id);
+        constructor.body = shell.body;
+        l.ast.fns.set(idx_from_raw[FnNode](shell.id), constructor);
+        let added = l.ast.exprs.len();
+        desugar_range_loops(inout l, in oracle, shell, yield_symbol);
+        annotate_shell(inout l, in oracle, shell, yield_symbol, inout constructor);
+        // The desugaring's new nodes sit after the module's other functions:
+        // the planner counts their jumps with the body's.
+        let range = GeneratorBody {
+            first: shell.first,
+            end: shell.end,
+            extra_first: added,
+            extra_end: l.ast.exprs.len(),
+            children: l.generator_children.len()
+        };
+        let diagnostics = l.p.d.code.len();
+        if !lower_generator(inout l, shell.id, constructor, range, shell.mode, false, false) {
+            let infer = l.p.d.code.len() > diagnostics
+                && match l.p.d.code.try_get(wrapping_sub(l.p.d.code.len(), 1))
+            {
+                Option::Some(code) => code == GENERATOR_INFER_CODE,
+                Option::None => false,
+            };
+            failure.extend(
+                in (
+                    if infer {
+                        GENERATOR_INFER_MESSAGE
+                    } else {
+                        GENERATOR_UNSUPPORTED_MESSAGE
+                    }
+                ).as_bytes()
+            );
+            break;
+        }
+        // The state type, `next` and the conformances join the module's items.
+        for j in 0..l.extra.len() {
+            l.ast.m_items.push(u32_at(in l.extra, j));
+        }
+        l.extra.truncate(0);
+    }
+    let lowered = replace(inout l.ast, sink ast_new());
+    (lowered, failure)
+}
+
+// Give the shell's unannotated `let`s and omitted item type the types the
+// probe pass found, so the ordinary planner sees what source would have said.
+fn annotate_shell(
+    inout l: L,
+    in oracle: GeneratorOracle,
+    shell: GeneratorShell,
+    yield_symbol: u32,
+    inout constructor: FnNode
+) {
+    let mut item = none();
+    let mut consistent = true;
+    let mut typed_yields: u64 = 0;
+    let mut literal_yields: u64 = 0;
+    for i in shell.first..shell.end {
+        let x = ex(in l, n32(i));
+        if x.kind == EX_BLOCK {
+            for j in 0..list_len(in l.ast, x.a) {
+                let id = list_at(in l.ast, x.a, j);
+                let mut statement = shell_statement(in l.ast, id);
+                if statement.kind == STMT_LET
+                    && statement.value != none()
+                    && type_at(in l.ast, statement.ty).kind == INFERRED_TYPE
+                {
+                    let ty = oracle_expr_type(inout l, in oracle, statement.value);
+                    if ty != none() {
+                        statement.ty = ty;
+                        l.ast.stmts.set(idx_from_raw[StmtNode](id), statement);
+                    }
+                }
+            }
+        }
+        if x.kind == EX_UNARY && x.a == yield_symbol {
+            if ex(in l, x.b).kind == EX_LITERAL {
+                literal_yields = inc(literal_yields);
+                continue;
+            }
+            let ty = oracle_expr_type(inout l, in oracle, x.b);
+            if ty == none() || (item != none() && !same_generator_type(in l.ast, item, ty)) {
+                consistent = false;
+            } else {
+                item = ty;
+                typed_yields = inc(typed_yields);
+            }
+        }
+    }
+    if consistent
+        && item != none()
+        && literal_yields == 0
+        && type_at(in l.ast, constructor.result).kind == INFERRED_TYPE
+    {
+        constructor.result = item;
+        l.ast.fns.set(idx_from_raw[FnNode](shell.id), constructor);
+    }
+}
+
+fn mkt_tuple(inout l: L, children: u32) -> u32 {
+    mkt(inout l, TYPE_TUPLE, children, 0, 0, 0)
+}
+
+fn named_marker(inout l: L, in prefix: Str, id: u64) -> u32 {
+    l.buf.clear();
+    l.buf.push_str(in prefix);
+    push_decimal(inout l.buf, id);
+    intern_buf(inout l)
+}
+
+fn generator_call2(inout l: L, start: u64, callee: u32, first: u32, second: u32) -> u32 {
+    let name = generator_name(inout l, start, callee);
+    let args = mark(in l);
+    let a = l.ast
+        .args
+        .alloc(ArgNode { pass: TyPass::In, explicit: false, expr: first, projections: 0 });
+    push(inout l, a.raw());
+    let b = l.ast
+        .args
+        .alloc(ArgNode { pass: TyPass::In, explicit: false, expr: second, projections: 0 });
+    push(inout l, b.raw());
+    let arguments = list_from(inout l, args);
+    mk(inout l, EX_CALL, start, generator_at(in l), name, 0, arguments)
+}
+
+// Whether a suspension lies inside expression `x` (by span).
+fn shell_suspends_in(in l: L, shell: GeneratorShell, yield_symbol: u32, x: ExprNode) -> bool {
+    for i in shell.first..shell.end {
+        let inner = ex(in l, n32(i));
+        if inner.kind == EX_UNARY
+            && (inner.a == yield_symbol
+                || l.ast.names.symbol_eq(symbol_from_id(inner.a), in GENERATOR_DELEGATE)
+                || l.ast.names.symbol_eq(symbol_from_id(inner.a), in GENERATOR_BORROW_DELEGATE))
+            && x.start <= inner.start
+            && inner.end <= x.end
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// `for p in lo..hi { body }` that suspends becomes
+// `{ let mut i: T = lo; let end: T = hi; loop { if i >= end { break; } let p: T = i;
+// i = wrapping_add(i, 1); body } }`, with `T` the type the probe pass found for
+// `lo`. The step precedes the body so `continue` needs no special case. Other
+// `for` loops that suspend stay refused.
+fn desugar_range_loops(
+    inout l: L,
+    in oracle: GeneratorOracle,
+    shell: GeneratorShell,
+    yield_symbol: u32
+) {
+    for id in shell.first..shell.end {
+        let x = ex(in l, n32(id));
+        if x.kind != EX_FOR {
+            continue;
+        }
+        let iter = ex(in l, x.b);
+        let pattern = pat_at(in l.ast, x.a);
+        if iter.kind != EX_RANGE
+            || iter.c == GENERATOR_RANGE_INCLUSIVE
+            || (pattern.kind != PAT_BIND && pattern.kind != PAT_WILD)
+            || !shell_suspends_in(in l, shell, yield_symbol, x)
+        {
+            continue;
+        }
+        // An unsuffixed literal bound takes its kind from the other bound, so
+        // read the type from a bound that is not a literal first.
+        let start_literal = ex(in l, iter.a).kind == EX_LITERAL;
+        let mut ty = oracle_expr_type(
+            inout l,
+            in oracle,
+            if start_literal { iter.b } else { iter.a }
+        );
+        if ty == none() {
+            ty = oracle_expr_type(inout l, in oracle, if start_literal { iter.a } else { iter.b });
+        }
+        if ty == none() {
+            continue;
+        }
+        let start = w(x.start);
+        let index = named_marker(inout l, GENERATOR_FOR_INDEX_PREFIX, id);
+        let limit = named_marker(inout l, GENERATOR_FOR_END_PREFIX, id);
+        let index_pat = mkp(inout l, PAT_BIND, start, start, index, none(), none());
+        let limit_pat = mkp(inout l, PAT_BIND, start, start, limit, none(), none());
+        let make_index = let_stmt(inout l, index_pat, ty, iter.a, true);
+        let make_limit = let_stmt(inout l, limit_pat, ty, iter.b, false);
+        let current = generator_name(inout l, generator_at(in l), index);
+        let bound = generator_name(inout l, generator_at(in l), limit);
+        let done_op = l.ast.names.intern(in GENERATOR_RANGE_DONE).id();
+        let done = mk(
+            inout l,
+            EX_BINARY,
+            generator_at(in l),
+            generator_at(in l),
+            done_op,
+            current,
+            bound
+        );
+        let leave = mk(
+            inout l,
+            EX_BREAK,
+            generator_at(in l),
+            generator_at(in l),
+            none(),
+            none(),
+            none()
+        );
+        let leave_stmt = expr_stmt(inout l, leave);
+        let leave_mark = mark(in l);
+        push(inout l, leave_stmt);
+        let leave_list = list_from(inout l, leave_mark);
+        let leave_block = mk(
+            inout l,
+            EX_BLOCK,
+            start,
+            generator_at(in l),
+            leave_list,
+            none(),
+            none()
+        );
+        let check = mk(inout l, EX_IF, start, generator_at(in l), done, leave_block, none());
+        let check_stmt = expr_stmt(inout l, check);
+        let body_mark = mark(in l);
+        push(inout l, check_stmt);
+        if pattern.kind == PAT_BIND {
+            let value = generator_name(inout l, generator_at(in l), index);
+            let bind = let_stmt(inout l, x.a, ty, value, false);
+            push(inout l, bind);
+        }
+        let step_name = l.ast.names.intern(in GENERATOR_STEP_METHOD).id();
+        let one = generator_number(inout l, generator_at(in l), false, 1);
+        let from = generator_name(inout l, generator_at(in l), index);
+        let next = generator_call2(inout l, generator_at(in l), step_name, from, one);
+        let place = generator_name(inout l, generator_at(in l), index);
+        let assign_op = l.ast.names.intern(in GENERATOR_ASSIGN).id();
+        let advance = mk(
+            inout l,
+            EX_ASSIGN,
+            generator_at(in l),
+            generator_at(in l),
+            assign_op,
+            place,
+            next
+        );
+        let advance_stmt = expr_stmt(inout l, advance);
+        push(inout l, advance_stmt);
+        let body_stmt = expr_stmt(inout l, x.c);
+        push(inout l, body_stmt);
+        let loop_body = list_from(inout l, body_mark);
+        let body = mk(inout l, EX_BLOCK, start, generator_at(in l), loop_body, none(), none());
+        let looping = mk(inout l, EX_LOOP, start, generator_at(in l), body, none(), none());
+        let outer_mark = mark(in l);
+        push(inout l, make_index);
+        push(inout l, make_limit);
+        let outer = list_from(inout l, outer_mark);
+        let replacement = ExprNode {
+            kind: EX_BLOCK,
+            start: x.start,
+            end: x.end,
+            a: outer,
+            b: looping,
+            c: none(),
+            d: none(),
+            e: none()
+        };
+        l.ast.exprs.set(idx_from_raw[ExprNode](n32(id)), replacement);
+    }
 }
