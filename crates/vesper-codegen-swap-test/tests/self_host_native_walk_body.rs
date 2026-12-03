@@ -4323,6 +4323,68 @@ fn vesper_inout_sequence_params_to_fail_only_callees_match() {
 /// `relay` at both optimizer settings, once per comparison.
 const MIN_SEQ_PARAM_FAIL_EMITTED: u64 = 2;
 
+/// A callee whose row names `Isa[Avx2]` beside `Fail`: `fail_only` refuses
+/// it (the `Isa` instance has an argument), so `plain_call` has no callee
+/// word and the Rust walk expands it inline (`call_function_into`'s
+/// `specialized_function` branch, #5108). Resonance's `ramp_tick` calls
+/// `v_ramp8` like this.
+const INLINE_ISA_SOURCE: &str = "
+enum Oops {
+    Big,
+}
+fn stepped(p: u64) -> u64 eff [Isa[Avx2], Fail[Oops]] {
+    if p > 100 {
+        Fail::raise(Oops::Big);
+    }
+    wrapping_add(p, 1)
+}
+fn relay(p: u64) -> u64 eff [Isa[Avx2], Fail[Oops]] {
+    wrapping_add(stepped(p), stepped(wrapping_add(p, 1)))
+}
+fn main() -> u64 {
+    handle Fail[Oops] in {
+        if Isa::supported[Avx2]() {
+            wrapping_add(relay(3), relay(200))
+        } else {
+            0
+        }
+    } with {
+        return value => value,
+        raise(error, resume) => 1000,
+    }
+}
+";
+
+#[test]
+fn vesper_inline_isa_callees_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(INLINE_ISA_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("inline_isa", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "inline_isa: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            emitted >= MIN_INLINE_ISA_EMITTED,
+            "only {emitted} inline_isa functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// Nothing is emitted from Vesper yet: `plain_call` has no word for the
+/// `[Isa[Avx2], Fail[Oops]]` callee, so the body hook declines `relay` (emit
+/// check 9). Raise this to 2 (`relay` at both optimizer settings, once per
+/// comparison) when the inline arm lands (#5108).
+const MIN_INLINE_ISA_EMITTED: u64 = 0;
+
 /// Foreign (`.vsys`) calls in plain bodies (#2751): `Ffi[Lib]` rows are
 /// passive for the frame, and a foreign operation is a direct call of its
 /// import symbol.
