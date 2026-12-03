@@ -6,6 +6,7 @@ use self::codes::{
 };
 use self::util::{add, sub, max64, grow, push16, push32, push64, put_str, rd8, rd16, rd32, rd64};
 use self::obj::{section_header};
+use self::link::{Piece};
 
 pub fn pf_rx() -> u32 {
     Pf::R | Pf::X
@@ -30,13 +31,10 @@ pub fn section_name(out_index: u64) -> Str {
     }
 }
 
-// One output section (`OutSection`): its data is `data[data_at..data_at +
-// data_len]` (nothing when `nobits`).
+// One output section. NOBITS sections occupy memory only.
 pub copy struct OutSec {
     name: u64,
     address: u64,
-    data_at: u64,
-    data_len: u64,
     mem_bytes: u64,
     nobits: bool,
     writable: bool,
@@ -78,8 +76,6 @@ fn s_at(in secs: ChunkSeq[OutSec], i: u64) -> OutSec {
             OutSec {
                 name: 0,
                 address: 0,
-                data_at: 0,
-                data_len: 0,
                 mem_bytes: 0,
                 nobits: true,
                 writable: false,
@@ -111,6 +107,14 @@ fn place(inout r#out: ChunkSeq[u8], in data: ChunkSeq[u8], align: u64) -> u64 {
     at
 }
 
+// Freestanding images have one executable and one writable load segment.
+const LOAD_SEGMENT_COUNT: u64 = 2;
+
+gen fn load_segments(section_count: u64) -> OutSeg {
+    yield OutSeg { first: Out::Text, end: Out::Data, flags: pf_rx() };
+    yield OutSeg { first: Out::Data, end: section_count, flags: pf_rw() };
+}
+
 // `elf::write_executable`. Returns the bytes; `placements` gets one row per
 // segment.
 pub fn write_executable(
@@ -118,22 +122,18 @@ pub fn write_executable(
     e_flags: u32,
     entry: u64,
     in secs: ChunkSeq[OutSec],
-    in data: ChunkSeq[u8],
-    in segs: ChunkSeq[OutSeg],
+    in pieces: ChunkSeq[Piece],
+    in piece_data: ChunkSeq[u8],
     in names: ChunkSeq[u8],
     in syms: ChunkSeq[OutSym],
     inout placements: ChunkSeq[Placement]
 ) -> ChunkSeq[u8] {
-    let phnum = segs.len();
+    let phnum = LOAD_SEGMENT_COUNT;
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     r#out.resize(add(Ehdr::Bytes, wrapping_mul(phnum, Phdr::Bytes)), 0);
     let mut file_offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
     file_offsets.resize(secs.len(), 0);
-    for k in 0..phnum {
-        let seg = match segs.try_get(k) {
-            Option::Some(v) => v,
-            Option::None => OutSeg { first: 0, end: 0, flags: 0 },
-        };
+    for seg in load_segments(secs.len()) {
         let first = s_at(in secs, seg.first);
         let mut off = r#out.len();
         let page_offset = first.address % Page::Bytes;
@@ -149,9 +149,8 @@ pub fn write_executable(
             let at = add(off, sub(out_sec.address, seg_base));
             let ok = file_offsets.try_set(i, at);
             if !out_sec.nobits {
-                r#out.resize(at, 0);
-                r#out.extend(in data[out_sec.data_at..add(out_sec.data_at, out_sec.data_len)]);
-                file_end = add(at, out_sec.data_len);
+                file_end = add(at, out_sec.mem_bytes);
+                r#out.resize(file_end, 0);
             }
             mem_end = max64(mem_end, add(out_sec.address, out_sec.mem_bytes));
         }
@@ -161,6 +160,19 @@ pub fn write_executable(
             file_bytes: sub(file_end, off),
             mem_bytes: sub(mem_end, seg_base)
         });
+    }
+    // Copy from the relocation buffer to each piece's final file offset.
+    // The zero-filled space between pieces provides the section alignment.
+    for piece in pieces {
+        if piece.data_len == 0 {
+            continue;
+        }
+        let section = widen_u64(piece.out_index);
+        let start = file_offsets.try_get(section).unwrap_or(0);
+        let address = s_at(in secs, section).address;
+        let dest = add(start, sub(piece.address, address));
+        let ok = r#out
+            .try_copy_from(dest, in piece_data[piece.data_at..add(piece.data_at, piece.data_len)]);
     }
     // String tables and symbols.
     let mut shstrtab: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -336,11 +348,8 @@ pub fn write_executable(
     push16(inout header, wrapping_u16(shnum));
     push16(inout header, wrapping_u16(sub(shnum, 1)));
     let ok = r#out.try_copy_from(0, in header.as_slice());
-    for k in 0..phnum {
-        let seg = match segs.try_get(k) {
-            Option::Some(v) => v,
-            Option::None => OutSeg { first: 0, end: 0, flags: 0 },
-        };
+    let mut k: u64 = 0;
+    for seg in load_segments(secs.len()) {
         let placement = match placements.try_get(k) {
             Option::Some(v) => v,
             Option::None => Placement { vaddr: 0, offset: 0, file_bytes: 0, mem_bytes: 0 },
@@ -354,10 +363,9 @@ pub fn write_executable(
         push64(inout phdr, placement.file_bytes);
         push64(inout phdr, placement.mem_bytes);
         push64(inout phdr, Page::Bytes);
-        let ok2 = r#out.try_copy_from(
-            add(Ehdr::Bytes, wrapping_mul(k, Phdr::Bytes)),
-            in phdr.as_slice()
-        );
+        let ok2 = r#out
+            .try_copy_from(add(Ehdr::Bytes, wrapping_mul(k, Phdr::Bytes)), in phdr.as_slice());
+        k = add(k, 1);
     }
     r#out
 }

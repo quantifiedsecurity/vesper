@@ -2,10 +2,10 @@
 //! element and code sections in the order the binary format requires.
 use std::{borrow::Cow, collections::BTreeMap};
 use wasm_encoder::{
-    CodeSection, ConstExpr, ContType, DataSection, ElementSection, Elements, EntityType,
-    ExportKind, ExportSection, Function, FunctionSection, GlobalSection, GlobalType, ImportSection,
-    MemoryType, Module, RefType, TableSection, TableType, TagKind, TagSection, TagType,
-    TypeSection, ValType,
+    ConstExpr, ContType, ElementSection, Elements, Encode, EntityType, ExportKind, ExportSection,
+    Function, FunctionSection, GlobalSection, GlobalType, ImportSection, MemoryType, Module,
+    RefType, SectionId, TableSection, TableType, TagKind, TagSection, TagType, TypeSection,
+    ValType,
 };
 
 /// First byte of static data (string literals); the heap follows it.
@@ -277,7 +277,12 @@ impl Builder {
         if !elements.is_empty() {
             module.section(&elements);
         }
-        let mut code = CodeSection::new();
+        // Size the code section from metadata, then encode each owned body
+        // straight into the final module and release it.
+        let mut bytes = module.finish();
+        let mut prefix = Vec::new();
+        self.funcs.len().encode(&mut prefix);
+        let mut code_len = prefix.len();
         for (i, f) in self.funcs.iter().enumerate() {
             let body = f.body.as_ref().ok_or_else(|| {
                 format!(
@@ -285,19 +290,30 @@ impl Builder {
                     self.func_names[i]
                 )
             })?;
-            code.function(body);
+            prefix.clear();
+            body.byte_len().encode(&mut prefix);
+            code_len += prefix.len() + body.byte_len();
         }
-        module.section(&code);
+        bytes.push(SectionId::Code.into());
+        code_len.encode(&mut bytes);
+        bytes.reserve(code_len);
+        self.funcs.len().encode(&mut bytes);
+        for body in self.funcs.into_iter().filter_map(|func| func.body) {
+            body.encode(&mut bytes);
+        }
         if !self.data.is_empty() {
-            let mut data = DataSection::new();
-            data.active(
-                0,
-                &ConstExpr::i32_const(DATA_START as i32),
-                self.data.iter().copied(),
-            );
-            module.section(&data);
+            const ACTIVE_DEFAULT_MEMORY: u8 = 0;
+            prefix.clear();
+            1u32.encode(&mut prefix);
+            prefix.push(ACTIVE_DEFAULT_MEMORY);
+            ConstExpr::i32_const(DATA_START as i32).encode(&mut prefix);
+            self.data.len().encode(&mut prefix);
+            bytes.push(SectionId::Data.into());
+            (prefix.len() + self.data.len()).encode(&mut bytes);
+            bytes.extend_from_slice(&prefix);
+            bytes.extend_from_slice(&self.data);
         }
-        Ok(module.finish())
+        Ok(bytes)
     }
 }
 

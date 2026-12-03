@@ -171,13 +171,6 @@ fn same_val(lhs: ValTy, rhs: ValTy) -> bool {
     lhs.kind == rhs.kind && lhs.index == rhs.index
 }
 
-fn byte_at(in bytes: ChunkSeq[u8], i: u64) -> u8 {
-    match bytes.try_get(i) {
-        Option::Some(byte_val) => byte_val,
-        Option::None => 0,
-    }
-}
-
 fn copy_range(inout r#out: ChunkSeq[u8], in src: ChunkSeq[u8], start: u64, n: u64) {
     if n == 0 {
         return;
@@ -186,26 +179,17 @@ fn copy_range(inout r#out: ChunkSeq[u8], in src: ChunkSeq[u8], start: u64, n: u6
         r#out.extend(in src.as_slice());
         return;
     }
-    for i in 0..n {
-        r#out.push(byte_at(in src, wrapping_add(start, i)));
-    }
+    r#out.extend(in src[start..wrapping_add(start, n)]);
 }
 
-// An active data segment of memory 0 at `addr`: `src[start..start+n]`.
-fn data_segment(
-    inout body: ChunkSeq[u8],
-    wide: bool,
-    addr: u64,
-    in src: ChunkSeq[u8],
-    start: u64,
-    n: u64
-) {
+// Header of an active data segment of memory 0. Keep it separate so the
+// section size can be written before any payload bytes are copied.
+fn data_segment_header(inout body: ChunkSeq[u8], wide: bool, addr: u64, n: u64) {
     body.push(DATA_ACTIVE_DEFAULT_MEMORY);
     body.push(if wide { OP_I64_CONST } else { OP_I32_CONST });
     sleb(inout body, wrapping_i64(addr));
     body.push(OP_END);
     uleb(inout body, n);
-    copy_range(inout body, in src, start, n);
 }
 
 // A section: its id, its size and its bytes.
@@ -703,29 +687,54 @@ impl Builder {
             section(inout r#out, S_ELEMENT, in elem_body);
         }
         body.clear();
-        uleb(inout body, self.funcs.len());
+        // Only row metadata is needed to size the section. Walk it again
+        // to stream each encoded function directly into the final module.
+        let mut code_len = uleb_size(self.funcs.len());
         for i in 0..self.funcs.len() {
             let row = self.func_row(i);
             if !row.defined {
                 Fail::raise(werr(K_INVALID, 0, 3));
             }
-            uleb(inout body, row.body_len);
-            copy_range(inout body, in self.bodies, row.body_start, row.body_len);
+            code_len = wrapping_add(code_len, wrapping_add(uleb_size(row.body_len), row.body_len));
         }
-        section(inout r#out, S_CODE, in body);
+        r#out.push(S_CODE);
+        uleb(inout r#out, code_len);
+        uleb(inout r#out, self.funcs.len());
+        for i in 0..self.funcs.len() {
+            let row = self.func_row(i);
+            uleb(inout r#out, row.body_len);
+            copy_range(inout r#out, in self.bodies, row.body_start, row.body_len);
+        }
         if self.data.len() != 0 {
-            body.clear();
-            if self.gap == 0 {
-                uleb(inout body, 1);
-                data_segment(inout body, wide, DATA_START, in self.data, 0, self.data.len());
+            let first_len = if self.gap == 0 {
+                self.data.len()
             } else {
-                uleb(inout body, DATA_SEGMENTS_WITH_GAP);
-                data_segment(inout body, wide, DATA_START, in self.data, 0, self.gap_at);
+                self.gap_at
+            };
+            uleb(
+                inout body,
+                if self.gap == 0 {
+                    1
+                } else {
+                    DATA_SEGMENTS_WITH_GAP
+                }
+            );
+            data_segment_header(inout body, wide, DATA_START, first_len);
+            let mut second = ChunkSeq::new[u8]();
+            let rest = wrapping_sub(self.data.len(), first_len);
+            if self.gap != 0 {
                 let after = wrapping_add(wrapping_add(DATA_START, self.gap_at), self.gap);
-                let rest = wrapping_sub(self.data.len(), self.gap_at);
-                data_segment(inout body, wide, after, in self.data, self.gap_at, rest);
+                data_segment_header(inout second, wide, after, rest);
             }
-            section(inout r#out, S_DATA, in body);
+            r#out.push(S_DATA);
+            uleb(
+                inout r#out,
+                wrapping_add(self.data.len(), wrapping_add(body.len(), second.len()))
+            );
+            append(inout r#out, in body);
+            copy_range(inout r#out, in self.data, 0, first_len);
+            append(inout r#out, in second);
+            copy_range(inout r#out, in self.data, first_len, rest);
         }
         r#out
     }

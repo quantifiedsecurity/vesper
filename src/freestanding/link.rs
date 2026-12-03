@@ -16,7 +16,7 @@
 //! typed [`FreestandingError::UnsupportedRelocation`]. Undefined symbols are
 //! [`FreestandingError::UnresolvedSymbol`]: nothing is left for a loader.
 
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use object::{
     self, Object, ObjectSection, ObjectSymbol, RelocationFlags, RelocationTarget, SectionKind,
@@ -130,13 +130,13 @@ enum Out {
 
 const OUT_NAMES: [&str; 4] = [".text", ".rodata", ".data", ".bss"];
 
-struct Piece {
+struct Piece<'a> {
     object: usize,
     section: object::SectionIndex,
     out: Out,
     boot: bool,
     align: u64,
-    data: Vec<u8>,
+    data: Cow<'a, [u8]>,
     size: u64,
     address: u64,
 }
@@ -214,17 +214,14 @@ pub fn link(
     let mut pieces = Vec::new();
     for (oi, file) in files.iter().enumerate() {
         for section in file.sections() {
-            let name = section
-                .name()
-                .map_err(|e| bad(&objects[oi].0, e))?
-                .to_string();
-            let Some(out) = classify(&name, &section, &objects[oi].0)? else {
+            let name = section.name().map_err(|e| bad(&objects[oi].0, e))?;
+            let Some(out) = classify(name, &section, &objects[oi].0)? else {
                 continue;
             };
             let data = if out == Out::Bss {
-                Vec::new()
+                &[][..]
             } else {
-                section.data().map_err(|e| bad(&objects[oi].0, e))?.to_vec()
+                section.data().map_err(|e| bad(&objects[oi].0, e))?
             };
             pieces.push(Piece {
                 object: oi,
@@ -232,7 +229,7 @@ pub fn link(
                 out,
                 boot: name == BOOT_SECTION,
                 align: section.align().max(1),
-                data,
+                data: Cow::Borrowed(data),
                 size: section.size(),
                 address: 0,
             });
@@ -244,8 +241,6 @@ pub fn link(
         ));
     }
     // Layout: boot first, then input order within each output section.
-    let mut order: Vec<usize> = (0..pieces.len()).collect();
-    order.sort_by_key(|&i| (pieces[i].out, !pieces[i].boot, i));
     let mut cursor = options.image_base;
     let mut out_ranges = [(0u64, 0u64); OUT_NAMES.len()];
     for (k, range) in out_ranges.iter_mut().enumerate() {
@@ -258,16 +253,15 @@ pub fn link(
             },
         );
         let start = cursor;
-        let members: Vec<usize> = order
-            .iter()
-            .copied()
-            .filter(|&i| pieces[i].out as usize == k)
-            .collect();
-        for i in members {
-            let p = &mut pieces[i];
-            cursor = align_up(cursor, p.align);
-            p.address = cursor;
-            cursor += p.size;
+        for boot in [true, false] {
+            for p in pieces
+                .iter_mut()
+                .filter(|p| p.out as usize == k && p.boot == boot)
+            {
+                cursor = align_up(cursor, p.align);
+                p.address = cursor;
+                cursor += p.size;
+            }
         }
         if k == Out::Bss as usize {
             // The stub clears .bss eight bytes at a time.
@@ -402,7 +396,7 @@ pub fn link(
                     symbol: sym_name.clone(),
                     r_type,
                 };
-                let data = &mut pieces[pi].data;
+                let data = pieces[pi].data.to_mut();
                 apply(
                     options.machine,
                     r_type,

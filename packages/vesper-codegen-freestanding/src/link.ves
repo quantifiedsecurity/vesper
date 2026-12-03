@@ -23,7 +23,7 @@ use self::obj::{
 };
 use self::stub::{is_riscv, machine_of};
 use self::script::{triple};
-use self::elf::{OutSec, OutSeg, OutSym, Placement, pf_rw, pf_rx, write_executable};
+use self::elf::{OutSec, OutSym, Placement, pf_rw, pf_rx, write_executable};
 
 // The four sections contributed by input objects precede the stack.
 const OUTS: u64 = Out::Stack;
@@ -651,33 +651,15 @@ impl Linker {
 
     // The output sections, symbols and the executable.
     fn write(inout self, in req: Slice[u8]) {
-        let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
         let mut secs: ChunkSeq[OutSec] = ChunkSeq::new[OutSec]();
         for out_index in 0..OUTS {
             let start = w_at(in self.out_ranges, wrapping_mul(out_index, 2));
             let end = w_at(in self.out_ranges, add(wrapping_mul(out_index, 2), 1));
-            let data_at = data.len();
-            let bss = out_index == widen_u64(Out::Bss);
-            if !bss {
-                data.resize(add(data_at, sub(end, start)), 0);
-                for i in 0..self.pieces.len() {
-                    let piece = piece_at(in self.pieces, i);
-                    if widen_u64(piece.out_index) == out_index {
-                        let dest_at = add(data_at, sub(piece.address, start));
-                        let ok = data.try_copy_from(
-                            dest_at,
-                            in self.piece_data[piece.data_at..add(piece.data_at, piece.data_len)]
-                        );
-                    }
-                }
-            }
             secs.push(OutSec {
                 name: out_index,
                 address: start,
-                data_at: data_at,
-                data_len: if bss { 0 } else { sub(end, start) },
                 mem_bytes: sub(end, start),
-                nobits: bss,
+                nobits: out_index == widen_u64(Out::Bss),
                 writable: out_index >= widen_u64(Out::Data),
                 executable: out_index == widen_u64(Out::Text)
             });
@@ -685,16 +667,11 @@ impl Linker {
         secs.push(OutSec {
             name: Out::Stack,
             address: self.stack_bottom,
-            data_at: data.len(),
-            data_len: 0,
             mem_bytes: sub(self.stack_top, self.stack_bottom),
             nobits: true,
             writable: true,
             executable: false
         });
-        let mut segs: ChunkSeq[OutSeg] = ChunkSeq::new[OutSeg]();
-        segs.push(OutSeg { first: Out::Text, end: Out::Data, flags: pf_rx() });
-        segs.push(OutSeg { first: Out::Data, end: secs.len(), flags: pf_rw() });
         let mut out_syms: ChunkSeq[OutSym] = ChunkSeq::new[OutSym]();
         for i in 0..self.linked.len() {
             let linked_sym = linked_at(in self.linked, i);
@@ -739,12 +716,14 @@ impl Linker {
             self.e_flags,
             self.entry,
             in secs,
-            in data,
-            in segs,
+            in self.pieces,
+            in self.piece_data,
             in self.names,
             in out_syms,
             inout self.placements
         );
+        // Trap patching and result serialization now read from the ELF.
+        self.piece_data = ChunkSeq::new[u8]();
     }
 
     // `resolve_traps` and `patch_trap_table`: the PC of each entry, written
@@ -879,7 +858,12 @@ impl Linker {
     }
 
     // The result words of a successful link (lib.ves `freestanding_link`).
-    pub fn put_result(in self, in req: Slice[u8], in pcs: ChunkSeq[u64], inout r#out: ChunkSeq[u8]) {
+    pub fn put_result(
+        in self,
+        in req: Slice[u8],
+        in pcs: ChunkSeq[u64],
+        inout r#out: ChunkSeq[u8]
+    ) {
         push64(inout r#out, self.entry);
         for k in 0..OUTS {
             let start = w_at(in self.out_ranges, wrapping_mul(k, 2));
@@ -937,8 +921,6 @@ fn section_of(in secs: ChunkSeq[OutSec], addr: u64) -> u64 {
                 OutSec {
                     name: 0,
                     address: 0,
-                    data_at: 0,
-                    data_len: 0,
                     mem_bytes: 0,
                     nobits: true,
                     writable: false,
