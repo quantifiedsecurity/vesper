@@ -111,6 +111,8 @@ pub unsafe extern "C" fn vcl_function_words(
                 NO_POINTER_TYPE => None,
                 code => Some(codes::ty(code).ok_or_else(|| format!("unknown type {code}"))?),
             };
+            // Release the previous encoding before the encoder allocates its scratch.
+            *words = Words::default();
             words.bytes = clif_words::encode_with(func, flags & WORDS_SIMD != 0, ptr);
             if flags & WORDS_SHAPES != 0 {
                 words.bytes.extend(clif_words::shapes(func));
@@ -129,7 +131,8 @@ pub unsafe extern "C" fn vcl_apply_edits(b: *mut Builder, edits: *const u64, len
     // SAFETY: the `.vsys` CSlice contract.
     let edits = unsafe { slice(edits, len) };
     with_function(b, STATUS_FAILED, |func, words| {
-        words.key = None;
+        // Optimized builders can stay parked until every definition is lowered.
+        *words = Words::default();
         clif_words::apply(func, edits).map(|()| STATUS_OK)
     })
 }
@@ -173,7 +176,7 @@ pub unsafe extern "C" fn vcl_outline_cold(
     };
     let mut helpers = Vec::new();
     let n = with_function(b, crate::INVALID, |func, words| {
-        words.key = None;
+        *words = Words::default();
         let made = crate::clif_outline::apply_outline(m.get_mut(), OUTLINE_KEY, func, edits)?;
         for (id, key, helper) in made {
             helpers.push((crate::func_index(m, id), key, helper));
@@ -262,4 +265,39 @@ pub unsafe extern "C" fn vcl_define_with_cold_helpers(
         }
     }
     STATUS_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edited_builders_release_the_cached_wire_bytes() {
+        let mut builder = Builder::finalized(Function::new(), 0);
+        let script = [clif_words::E_END];
+        let encoding_len = |builder: &mut Builder| {
+            // SAFETY: the finalized builder is live. A zero-length output queries the length.
+            unsafe {
+                vcl_function_words(
+                    builder,
+                    WORDS_SIMD,
+                    NO_POINTER_TYPE,
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            }
+        };
+        let n = encoding_len(&mut builder);
+        assert!(n > 0);
+        assert_eq!(builder.words.bytes.len() as u64, n);
+        // SAFETY: the edit script and builder are live for the call.
+        assert_eq!(
+            unsafe { vcl_apply_edits(&mut *builder, script.as_ptr(), script.len()) },
+            STATUS_OK
+        );
+        assert_eq!(builder.words.bytes.capacity(), 0);
+        assert_eq!(builder.words.key, None);
+        assert_eq!(encoding_len(&mut builder), n);
+    }
 }
