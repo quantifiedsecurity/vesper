@@ -258,6 +258,30 @@ pub fn write_executable(
     segments: &[OutSegment],
     symbols: &[OutSymbol],
 ) -> Result<(Vec<u8>, Vec<SegmentPlacement>), String> {
+    write_executable_with(
+        machine,
+        e_flags,
+        entry,
+        sections,
+        segments,
+        symbols,
+        |out, section| {
+            out.extend_from_slice(&sections[section].data);
+        },
+    )
+}
+
+/// Append each file-backed section at its final offset, including any
+/// zero-filled space between its input pieces.
+pub(super) fn write_executable_with(
+    machine: u16,
+    e_flags: u32,
+    entry: u64,
+    sections: &[OutSection],
+    segments: &[OutSegment],
+    symbols: &[OutSymbol],
+    mut append_section: impl FnMut(&mut Vec<u8>, usize),
+) -> Result<(Vec<u8>, Vec<SegmentPlacement>), String> {
     let ehsize = u64::from(EHDR_BYTES);
     let phnum = segments.len() as u64;
     let mut out = vec![0u8; (ehsize + phnum * u64::from(PHDR_BYTES)) as usize];
@@ -281,8 +305,8 @@ pub fn write_executable(
             file_offsets[i] = at;
             if !s.nobits {
                 out.resize(at as usize, 0);
-                out.extend_from_slice(&s.data);
-                file_end = at + s.data.len() as u64;
+                append_section(&mut out, i);
+                file_end = out.len() as u64;
             }
             mem_end = mem_end.max(s.address + s.mem_bytes);
         }

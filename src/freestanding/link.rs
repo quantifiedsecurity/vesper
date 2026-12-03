@@ -413,18 +413,10 @@ pub fn link(
     // Output sections.
     let mut out_sections = Vec::new();
     for (k, (start, end)) in out_ranges.iter().enumerate() {
-        let mut data = Vec::new();
-        if k != Out::Bss as usize {
-            data.resize((end - start) as usize, 0);
-            for p in pieces.iter().filter(|p| p.out as usize == k) {
-                let o = (p.address - start) as usize;
-                data[o..o + p.data.len()].copy_from_slice(&p.data);
-            }
-        }
         out_sections.push(OutSection {
             name: OUT_NAMES[k],
             address: *start,
-            data,
+            data: Vec::new(),
             mem_bytes: end - start,
             nobits: k == Out::Bss as usize,
             writable: k >= Out::Data as usize,
@@ -483,13 +475,22 @@ pub fn link(
             global: true,
         });
     }
-    let (bytes, seg_info) = elf::write_executable(
+    let (bytes, seg_info) = elf::write_executable_with(
         machine,
         e_flags.unwrap_or(0),
         entry,
         &out_sections,
         &segments,
         &out_symbols,
+        |out, index| {
+            let section = &out_sections[index];
+            let start = out.len();
+            out.resize(start + section.mem_bytes as usize, 0);
+            for piece in pieces.iter().filter(|piece| piece.out as usize == index) {
+                let offset = start + (piece.address - section.address) as usize;
+                out[offset..offset + piece.data.len()].copy_from_slice(&piece.data);
+            }
+        },
     )
     .map_err(FreestandingError::Object)?;
     let layout = Layout {
