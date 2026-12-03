@@ -327,35 +327,39 @@ pub(super) fn write_executable_with(
     let symtab_name = name_of(".symtab", &mut shstrtab);
     let strtab_name = name_of(".strtab", &mut shstrtab);
     let shstrtab_name = name_of(".shstrtab", &mut shstrtab);
-    let mut strtab = vec![0u8];
-    let mut symtab = vec![0u8; usize::from(SYM_BYTES)];
-    let mut ordered: Vec<&OutSymbol> = symbols.iter().filter(|s| !s.global).collect();
-    let first_global = 1 + ordered.len();
-    ordered.extend(symbols.iter().filter(|s| s.global));
-    for s in ordered {
-        let name = name_of(&s.name, &mut strtab);
-        symtab.extend_from_slice(&name.to_le_bytes());
+    let symtab_off = (out.len() as u64).next_multiple_of(ELF64_TABLE_ALIGN);
+    out.resize(symtab_off as usize + usize::from(SYM_BYTES), 0);
+    let ordered = symbols
+        .iter()
+        .filter(|s| !s.global)
+        .chain(symbols.iter().filter(|s| s.global));
+    let mut first_global = 1;
+    let mut strtab_size = 1u64;
+    for s in ordered.clone() {
+        first_global += usize::from(!s.global);
+        let name = strtab_size as u32;
+        strtab_size += s.name.len() as u64 + 1;
+        out.extend_from_slice(&name.to_le_bytes());
         let bind = if s.global { STB_GLOBAL } else { STB_LOCAL };
         let kind = if s.function { STT_FUNC } else { STT_NOTYPE };
-        symtab.push(bind << ST_BIND_SHIFT | kind);
-        symtab.push(STV_DEFAULT);
+        out.push(bind << ST_BIND_SHIFT | kind);
+        out.push(STV_DEFAULT);
         let shndx: u16 = match s.section {
             Some(i) => u16::try_from(i + 1).map_err(|_| "too many sections")?,
             None => SHN_ABS,
         };
-        symtab.extend_from_slice(&shndx.to_le_bytes());
-        symtab.extend_from_slice(&s.value.to_le_bytes());
-        symtab.extend_from_slice(&s.size.to_le_bytes());
+        out.extend_from_slice(&shndx.to_le_bytes());
+        out.extend_from_slice(&s.value.to_le_bytes());
+        out.extend_from_slice(&s.size.to_le_bytes());
     }
-    let place = |data: &[u8], align: u64, out: &mut Vec<u8>| {
-        let at = (out.len() as u64).div_ceil(align) * align;
-        out.resize(at as usize, 0);
-        out.extend_from_slice(data);
-        at
-    };
-    let symtab_off = place(&symtab, ELF64_TABLE_ALIGN, &mut out);
-    let strtab_off = place(&strtab, 1, &mut out);
-    let shstrtab_off = place(&shstrtab, 1, &mut out);
+    let strtab_off = out.len() as u64;
+    out.push(0);
+    for s in ordered {
+        out.extend_from_slice(s.name.as_bytes());
+        out.push(0);
+    }
+    let shstrtab_off = out.len() as u64;
+    out.extend_from_slice(&shstrtab);
     let shoff = (out.len() as u64).div_ceil(ELF64_TABLE_ALIGN) * ELF64_TABLE_ALIGN;
     out.resize(shoff as usize, 0);
     let shnum = sections.len() + 4;
@@ -413,7 +417,7 @@ pub(super) fn write_executable_with(
         0,
         0,
         symtab_off,
-        symtab.len() as u64,
+        strtab_off - symtab_off,
         strtab_index,
         first_global as u32,
         ELF64_TABLE_ALIGN,
@@ -426,7 +430,7 @@ pub(super) fn write_executable_with(
         0,
         0,
         strtab_off,
-        strtab.len() as u64,
+        strtab_size,
         0,
         0,
         1,
