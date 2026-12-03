@@ -46,6 +46,8 @@ inductive Op where
   | readSaved
   | readLocal (slot : Nat)
   | writeLocal (slot value : Nat)
+  | assignLocal (slot value : Nat)
+  | loopHeader
   | writeResume (value : Nat)
   | writeSaved (value : Nat)
   | requireLabel (operand : Nat) (label : Int)
@@ -110,8 +112,9 @@ private def evalOp (m : Machine) : Op → Option (Value × Machine)
   | .readPayload payload => some (.payload (.captured payload), m)
   | .readSaved => some (.item m.frame.saved, m)
   | .readLocal slot => (m.locals slot).map (fun value => (value, m))
-  | .writeLocal slot operand => (m.values operand).map (fun value =>
+  | .writeLocal slot operand | .assignLocal slot operand => (m.values operand).map (fun value =>
       (.unit, { m with locals := set m.locals slot value }))
+  | .loopHeader => some (.unit, m)
   | .writeResume operand => do
     let .label resume ← m.values operand | none
     pure (.unit, { m with frame := { m.frame with resume } })
