@@ -8034,6 +8034,245 @@ fn main() -> u64 {
 }
 ";
 
+/// A handled body that makes and matches small enums kept as words (an
+/// `Option` from a call), as an inlined callee leaves in the body.
+const HANDLED_KEPT_ENUMS: &str = "
+copy enum Bad {
+    Zero,
+    Odd(u64)
+}
+fn half(x: u64) -> Option[u64] {
+    if x == 0 {
+        Option::None
+    } else {
+        Option::Some(x / 2)
+    }
+}
+fn quarter(x: u64) -> u64 eff [Fail[Bad]] {
+    let h = match half(x) {
+        Option::Some(h) => h,
+        Option::None => Fail::raise(Bad::Zero),
+    };
+    match half(h) {
+        Option::Some(q) => q,
+        Option::None => Fail::raise(Bad::Odd(h)),
+    }
+}
+fn steps(x: u64) -> u64 {
+    handle Fail[Bad] in {
+        let a = match half(x) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        let b = match half(a) {
+            Option::Some(v) => v,
+            Option::None => 1,
+        };
+        wrapping_add(quarter(x), wrapping_add(a, b))
+    } with {
+        return v => v,
+        raise(_e, _) => 77,
+    }
+}
+fn main() -> u64 {
+    wrapping_add(steps(0), wrapping_add(steps(1), steps(40)))
+}
+";
+
+/// The handled bodies' functions at both optimizer settings.
+const MIN_HANDLED_KEPT_ENUMS_EMITTED: u64 = 4;
+
+#[test]
+fn vesper_handled_kept_enums_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(HANDLED_KEPT_ENUMS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("handled_kept_enums", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "handled_kept_enums: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_HANDLED_KEPT_ENUMS_EMITTED / 2
+        } else {
+            MIN_HANDLED_KEPT_ENUMS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} handled-body functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// Temporary sequences whose elements are plain data that is not a
+/// register scalar (a struct, an enum): dropped after their last use by
+/// releasing the header alone.
+const PLAIN_ELEMENT_TEMPS: &str = "
+copy struct Cell {
+    lo: u64,
+    hi: u8
+}
+copy enum Tag {
+    Plain,
+    Wide(u32)
+}
+fn cells(n: u64) -> ChunkSeq[Cell] {
+    // Recursive, so the optimizer keeps the calls to it.
+    if n > 1000 {
+        return cells(wrapping_sub(n, 1000));
+    }
+    let mut s: ChunkSeq[Cell] = ChunkSeq::new[Cell]();
+    s.push(Cell { lo: n, hi: 1 });
+    s.push(Cell { lo: wrapping_add(n, 1), hi: 2 });
+    s
+}
+fn tags(n: u64) -> ChunkSeq[Tag] {
+    if n > 1000 {
+        return tags(wrapping_sub(n, 1000));
+    }
+    let mut s: ChunkSeq[Tag] = ChunkSeq::new[Tag]();
+    s.push(Tag::Plain);
+    s.push(Tag::Wide(7));
+    s
+}
+fn count_cells(in s: ChunkSeq[Cell]) -> u64 {
+    s.len()
+}
+fn count_tags(in s: ChunkSeq[Tag]) -> u64 {
+    s.len()
+}
+fn temp_cells(n: u64) -> u64 {
+    count_cells(in cells(n))
+}
+fn temp_tags(n: u64) -> u64 {
+    wrapping_add(count_tags(in tags(n)), count_tags(in tags(wrapping_add(n, 1))))
+}
+fn discarded_cells(n: u64) -> u64 {
+    cells(n);
+    wrapping_add(n, 1)
+}
+fn main() -> u64 {
+    wrapping_add(wrapping_add(temp_cells(3), temp_tags(4)), discarded_cells(5))
+}
+";
+
+/// The temporaries' functions at both optimizer settings.
+const MIN_PLAIN_ELEMENT_TEMPS_EMITTED: u64 = 6;
+
+#[test]
+fn vesper_plain_element_temporaries_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(PLAIN_ELEMENT_TEMPS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("plain_element_temps", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "plain_element_temps: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_PLAIN_ELEMENT_TEMPS_EMITTED / 2
+        } else {
+            MIN_PLAIN_ELEMENT_TEMPS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} plain-element temporary functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// A call of a `Never` function that stands in a struct-typed match arm
+/// (the eBPF decoder's `bad`): the callee returns a word, not result
+/// storage, and the arm's value is that word.
+const NEVER_CALL_PRODUCT: &str = "
+copy enum DecodeError {
+    InvalidOpcode { pc: u64, code: u8 },
+    Reserved { pc: u64 }
+}
+copy struct Slot {
+    code: u8,
+    wide: u64
+}
+fn bad(pc: u64, code: u8) -> Never eff [Fail[DecodeError]] {
+    Fail::raise(DecodeError::InvalidOpcode { pc: pc, code: code })
+}
+fn decode(pc: u64, code: u8) -> Slot eff [Fail[DecodeError]] {
+    match code {
+        1 => Slot { code: code, wide: 0 },
+        2 => Slot { code: code, wide: pc },
+        _ => bad(pc, code),
+    }
+}
+copy enum Alu {
+    Add,
+    Neg,
+    MovSx(u8)
+}
+fn alu_of(code: u8) -> Option[Alu] {
+    if code == 1 {
+        Option::Some(Alu::Add)
+    } else if code == 2 {
+        Option::Some(Alu::MovSx(code))
+    } else {
+        Option::None
+    }
+}
+fn pick(pc: u64, code: u8) -> Alu eff [Fail[DecodeError]] {
+    match alu_of(code) {
+        Option::Some(o) => o,
+        Option::None => if code < 9 {
+            bad(pc, code)
+        } else {
+            bad(pc, 1)
+        },
+    }
+}
+fn main() -> u64 {
+    0
+}
+";
+
+/// `decode` and `pick` at both optimizer settings.
+const MIN_NEVER_CALL_PRODUCT_EMITTED: u64 = 4;
+
+#[test]
+fn vesper_never_call_in_struct_results_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(NEVER_CALL_PRODUCT);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("never_call_product", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "never_call_product: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            emitted >= MIN_NEVER_CALL_PRODUCT_EMITTED,
+            "only {emitted} never-call functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// `core_new` and `empty_head` at both optimizer settings.
 const MIN_RAISE_PRODUCT_EMITTED: u64 = 4;
 

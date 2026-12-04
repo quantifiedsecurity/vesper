@@ -41,6 +41,7 @@ STAGE2_OBJECTS = [
     "hybrid_codegen_drops",
     "hybrid_codegen_export",
     "hybrid_codegen_numeric",
+    "hybrid_codegen_scalar",
     "hybrid_codegen_seq",
     "hybrid_codegen_walk",
     "hybrid_ebpf_backend",
