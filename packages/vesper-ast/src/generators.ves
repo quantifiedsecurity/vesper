@@ -110,6 +110,8 @@ const RESULT_FAILURE_BARE: Str = "Err";
 const PAYLOAD_FIELD: Str = "0";
 const GENERATOR_UNSUPPORTED_CODE: u8 = 2;
 const GENERATOR_INFER_CODE: u8 = 200;
+const GENERATOR_RETURN_VALUE_CODE: u8 = 220;
+const GENERATOR_RETURN_VALUE_MESSAGE: Str = "a generator can only return without a value. Use `yield` to produce an item.";
 const GENERATOR_MAX_DEFAULT_I64: u64 = 9223372036854775807;
 const RESULT_TYPE_ARGUMENTS: u64 = 2;
 pub const INFERRED_TYPE: u8 = 5;
@@ -238,6 +240,10 @@ pub fn generator_function(inout l: L, start: u64) -> u32 {
     let mut constructor = fn_at(in l, id);
     constructor.start = n32(start);
     let item = item_node(inout l, FN_ITEM, id);
+    if l.p.surface {
+        generator_surface_function(inout l, id, constructor, body_range);
+        return item;
+    }
     lower_generator(
         inout l,
         id,
@@ -284,6 +290,10 @@ pub fn generator_method(inout l: L, start: u64, receiver_ty: u32, generic_impl: 
             }
         }
     }
+    if l.p.surface {
+        generator_surface_function(inout l, id, constructor, body_range);
+        return id;
+    }
     lower_generator(
         inout l,
         id,
@@ -295,6 +305,40 @@ pub fn generator_method(inout l: L, start: u64, receiver_ty: u32, generic_impl: 
     );
     l.generator_children.truncate(body_range.children);
     id
+}
+
+// The surface profile keeps a generator as the function the user wrote, its
+// body still holding the `yield` markers and its written effects dropped, as
+// the Rust parser's `lower_generator` returns it under `Parser::surface`.
+fn generator_surface_function(inout l: L, id: u32, constructor: FnNode, body_range: GeneratorBody) {
+    let mut surface = constructor;
+    surface.effects = effects_node(inout l, 0, none());
+    l.ast.fns.set(idx_from_raw[FnNode](id), surface);
+    // A generator returns without a value: each `return` carries `None`.
+    let absent = l.ast.names.intern(in OPTION_ABSENT).id();
+    let end = l.ast.exprs.len();
+    for i in body_range.first..end {
+        let node = n32(i);
+        let x = ex(in l, node);
+        if x.kind == EX_RETURN {
+            if x.a != none() {
+                let written = ex(in l, x.a);
+                diag_push_limit(
+                    inout l.p.d,
+                    GENERATOR_RETURN_VALUE_CODE,
+                    w(written.start),
+                    w(written.end),
+                    in GENERATOR_RETURN_VALUE_MESSAGE.as_bytes(),
+                    l.p.max_diag
+                );
+            }
+            let value = mk(inout l, EX_NAME, w(x.start), w(x.start), absent, none(), none());
+            let mut returning = x;
+            returning.a = value;
+            l.ast.exprs.set(idx_from_raw[ExprNode](node), returning);
+        }
+    }
+    l.generator_children.truncate(body_range.children);
 }
 
 fn parse_generator_function(inout l: L) -> (u32, GeneratorBody, u8) {
@@ -321,6 +365,28 @@ pub fn inline_generator(inout l: L) -> u32 {
         infer(inout l)
     };
     let effects = effects(inout l);
+    if l.p.surface {
+        // The surface profile keeps `gen -> T { .. }` as a closure with no
+        // parameters whose body still holds the `yield` markers.
+        let body = block(inout l);
+        let end = l.last;
+        let closure_mode = if written_mode == NO_AST_MODE {
+            AFFINE_AST_MODE
+        } else {
+            written_mode
+        };
+        return mk5(
+            inout l,
+            EX_CLOSURE,
+            start,
+            end,
+            0,
+            widen_u32(closure_mode),
+            result,
+            effects,
+            body
+        );
+    }
     let body_range = GeneratorBody {
         first: l.ast.exprs.len(),
         end: 0,

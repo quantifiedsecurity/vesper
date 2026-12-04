@@ -5944,3 +5944,31 @@ pub fn main() -> u64 {
         );
     });
 }
+
+#[test]
+fn stage2_runs_effect_polymorphic_generators_over_copy_callbacks() {
+    // A generator generic in an effect row holds its `copy fn` argument in the
+    // frame (the Logos replay fixtures): the closure keeps the value it
+    // captured and each poll runs under the handler around that poll.
+    for (name, source) in [
+        (
+            "generator-residual-callback",
+            include_str!("../../../tests/fixtures/lean_extract/generator_residual_callback.ves"),
+        ),
+        (
+            "generator-captured-callback",
+            include_str!("../../../tests/fixtures/lean_extract/generator_captured_callback.ves"),
+        ),
+    ] {
+        // The fixtures' `main` returns i64; the harness runs a u64 entry.
+        let source = source.replace("fn main() -> i64 {", "fn answer() -> i64 {")
+            + "\npub fn main() -> u64 { if answer() == 42 { 42 } else { 0 } }\n";
+        with_large_stack(move || {
+            let component = build_std(name, &[], &source);
+            assert_eq!(
+                run(&component, &Ctx::default()).expect("run the callback generators"),
+                PROBE_OK
+            );
+        });
+    }
+}
