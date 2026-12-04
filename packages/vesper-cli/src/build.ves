@@ -17,9 +17,13 @@
 // object from @vesper/native-lib's library mode, as `vesper build --lib`
 // writes them, with its summary line.
 //
-// Everything else `build` takes says it is not here yet: a single
-// source file, `--target bpf` and `wasm32-wasip2`, Windows targets with
-// `.vsys` libraries,
+// A single source file is built as a one-module package (single.ves,
+// `build_single`): the compile commands' front checks it and answers the
+// Rust CLI's entry errors, then the package is built as above and removed.
+//
+// Everything else `build` takes says it is not here yet: `--lib` of a
+// single source file, `--target bpf` and `wasm32-wasip2`, Windows targets
+// with `.vsys` libraries,
 // `--no-opt` and the split optimizer flags, `--target-features`, the
 // verifier flags, `--tee`, `--codegen` and `--link-search`.
 use @vesper/driver::{
@@ -45,6 +49,7 @@ use @vesper/exe-builder::object::{
 };
 use @vesper-std/env::{os_name, var_bytes};
 use self::msvc::find_msvc_if;
+use self::single::{package_new, package_remove};
 use @vesper-std/fs::{
     IoError, arch_name, error_text, is_file_path, read_path, remove_file, write_stderr, write_stdout
 };
@@ -790,7 +795,7 @@ fn not_invoked(in linker: Slice[u8], e: IoError) -> u64 eff [Ffi[StdFs], Fail[Io
 }
 
 // What `build` does not take here yet, or empty.
-fn declined(in o: Options) -> ChunkSeq[u8] {
+pub fn declined(in o: Options) -> ChunkSeq[u8] {
     if exclusive(in o) {
         return str_bytes(in NOT_YET_EXCLUSIVE);
     }
@@ -843,8 +848,58 @@ pub fn run_build(
         if unreadable != EXIT_OK {
             return unreadable;
         }
+        // A readable source file never gets here from `main`: it is
+        // `is_single_file_build`, which the front checks before
+        // `build_single` builds it.
         return not_yet_str(in NOT_YET_FILE);
     }
+    build_executable(in o, in input.as_slice(), has_schema_steps(in input.as_slice()))
+}
+
+// Whether `args` are a `vesper build` of one readable source file (not a
+// package, not `--lib`), which the compile commands' front checks before
+// `build_single` builds it. Anything else, errors and help included, is
+// `run_build`'s.
+pub fn is_single_file_build(in args: Args) -> bool eff [Ffi[StdFs]] {
+    let parsed = parse(in args);
+    if parsed.status != parsed_ok() {
+        return false;
+    }
+    let o = parsed.options;
+    if o.command != cmd_build() || lib_mode(in o) {
+        return false;
+    }
+    let input = value(in o, slot_input());
+    !is_package(in input.as_slice()) && is_file_path(in input.as_slice())
+}
+
+// `vesper build` of the checked source file `source`, as the package of that
+// one module (single.ves).
+pub fn build_single(
+    in o: Options,
+    in source: Slice[u8],
+    in scratch: Slice[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Cranelift], Fail[IoError]] {
+    let what = declined(in o);
+    if what.len() != 0 {
+        return not_yet(in what.as_slice());
+    }
+    let root = match package_new(in scratch, in source) {
+        Option::Some(r) => r,
+        Option::None => return not_yet_str(in NOT_YET_FILE),
+    };
+    let status = build_executable(in o, in root.as_slice(), false);
+    package_remove(in root.as_slice());
+    status
+}
+
+// The executable of the package at `root` for the parsed options `o`
+// (`schema`: it has schema codegen steps). The exit status.
+fn build_executable(
+    in o: Options,
+    in root: Slice[u8],
+    schema: bool
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Cranelift], Fail[IoError]] {
     let entry = value(in o, slot_entry());
     if !eq(in entry.as_slice(), in ENTRY) {
         return error(in ENTRY_REQUIRED.as_bytes());
@@ -866,10 +921,10 @@ pub fn run_build(
     let windows_host = eq(in host.as_bytes(), in OS_WINDOWS);
     let object = with_extension(in path.as_slice(), in OBJECT_EXTENSION, windows_host);
     let linker = value(in o, slot_linker());
-    let reason = if has_schema_steps(in input.as_slice()) {
-        park_schema_request(in input.as_slice(), in triple.as_slice(), in object.as_slice())
+    let reason = if schema {
+        park_schema_request(in root, in triple.as_slice(), in object.as_slice())
     } else {
-        park_request(in input.as_slice(), in triple.as_slice(), in object.as_slice())
+        park_request(in root, in triple.as_slice(), in object.as_slice())
     };
     if reason == STEP_IO {
         let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();

@@ -510,6 +510,9 @@ fn stage2_builds_the_rust_free_vesper() {
 const STAGE2_CLI_ENV: &str = "VESPER_STAGE2_CLI";
 /// Where the scratch directory is preopened in the guest.
 const GUEST_ROOT: &str = "/w";
+/// Where the Rust-free `vesper` writes the package of a single source file
+/// (its `TMPDIR`), under the scratch directory, since only that is preopened.
+const GUEST_TEMP: &str = "tmp";
 /// What the Rust-free `vesper build` says under WASI, which starts no
 /// process: the object is written, and the link is the host's. The
 /// wasmtime CLI exits 0 whatever `main` returns (`wasi:cli/run` carries no
@@ -556,6 +559,8 @@ fn stage2_cli(
         .arg("run")
         .arg("--dir")
         .arg(format!("{}::{GUEST_ROOT}", scratch.display()))
+        .arg("--env")
+        .arg(format!("TMPDIR={GUEST_ROOT}/{GUEST_TEMP}"))
         .args(["--argv0", "vesper"])
         .arg(cli)
         .args(args))
@@ -933,6 +938,216 @@ fn rust_free_vesper_build_matches_rust() {
             Ok(actual) => failures.push(format!("{name}: unexpected outcome {actual:?}")),
             Err(error) => failures.push(format!("{name}: {error}")),
         }
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+    assert!(
+        failures.is_empty(),
+        "{} differences:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Single source files under tests/stage2_executable/single that the Rust-free
+/// `vesper build` builds (#5726), and whether their exit status is defined
+/// (a Unit `main` leaves the return register as it is, so only its object is
+/// compared).
+const SINGLE_FILES: &[(&str, bool)] = &[
+    ("fibonacci", true),
+    ("enum_payloads", true),
+    ("recursion", true),
+    ("unit_main", false),
+];
+/// Single source files both `vesper`s refuse with the same message and
+/// status (no `main`, a `main` with a parameter).
+const SINGLE_FILE_ERRORS: &[&str] = &["no_main", "main_with_argument"];
+/// How a program the Rust-free `vesper`'s checker cannot decide yet is
+/// declined: its answer contains this, and no object is left behind.
+const SINGLE_FILE_DECLINE: &str = "not yet in the Rust-free vesper";
+/// The package a single source file is built as is written under `TMPDIR`
+/// and removed again.
+const SINGLE_PACKAGE_PREFIX: &str = "vesper-single-";
+
+/// Copies the single source fixture `name` into the scratch directory and
+/// returns its guest path and its host path.
+fn single_input(name: &str, scratch: &Path) -> Result<(String, PathBuf), String> {
+    let source = fixtures().join("single").join(format!("{name}.ves"));
+    let dir = scratch.join(name);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let host = dir.join("input.ves");
+    std::fs::copy(&source, &host).map_err(|e| format!("{}: {e}", source.display()))?;
+    Ok((format!("{GUEST_ROOT}/{name}/input.ves"), host))
+}
+
+/// Builds the single source fixture `name` with the Rust-free `vesper build`
+/// and compares its object and executable with the Rust compiler's, or
+/// accepts a decline.
+fn cli_single_compare(
+    wasmtime: &Path,
+    cli: &Path,
+    compiler: &Path,
+    (name, defined_status): (&str, bool),
+    scratch: &Path,
+) -> Result<(), String> {
+    let (guest, host) = single_input(name, scratch)?;
+    let dir = scratch.join(name);
+    let out = format!("{GUEST_ROOT}/{name}/stage2");
+    let built = stage2_cli(
+        wasmtime,
+        cli,
+        scratch,
+        &["build", &guest, "-o", &out, "--target", TRIPLE],
+    )?;
+    let stderr = String::from_utf8_lossy(&built.stderr);
+    if !built.stdout.is_empty() || !stderr.starts_with(NO_LINKER) {
+        return Err(format!(
+            "vesper build answered: {}{stderr}",
+            String::from_utf8_lossy(&built.stdout)
+        ));
+    }
+    let object = dir.join(format!("stage2.{OBJECT_EXTENSION}"));
+    let rust_object = dir.join("rust.o");
+    checked(
+        Command::new(compiler)
+            .args(["emit", "--emit", "object", "--target", TRIPLE])
+            .arg(&host)
+            .arg("-o")
+            .arg(&rust_object),
+    )?;
+    let ours = std::fs::read(&object).map_err(|e| format!("{}: {e}", object.display()))?;
+    let theirs =
+        std::fs::read(&rust_object).map_err(|e| format!("{}: {e}", rust_object.display()))?;
+    if ours != theirs {
+        return Err(format!(
+            "objects differ ({} bytes from the Rust-free vesper, {} from Rust)",
+            ours.len(),
+            theirs.len()
+        ));
+    }
+    let stage2_exe = dir.join("stage2");
+    checked(
+        Command::new(LINKER)
+            .arg(&object)
+            .arg("-o")
+            .arg(&stage2_exe)
+            .arg("-lm"),
+    )?;
+    let rust_exe = dir.join("rust");
+    checked(
+        Command::new(compiler)
+            .args(["build", "--target", TRIPLE])
+            .arg(&host)
+            .arg("-o")
+            .arg(&rust_exe),
+    )?;
+    let (ours, theirs) = (outcome(&stage2_exe)?, outcome(&rust_exe)?);
+    if (defined_status && ours.0 != theirs.0) || ours.1 != theirs.1 {
+        return Err(format!(
+            "executables differ: ours exits {:?} printing {:?}, Rust's exits {:?} printing {:?}",
+            ours.0,
+            String::from_utf8_lossy(&ours.1),
+            theirs.0,
+            String::from_utf8_lossy(&theirs.1)
+        ));
+    }
+    Ok(())
+}
+
+/// A single source file both `vesper`s refuse: the same message and status,
+/// and no object left behind.
+fn cli_single_error(
+    wasmtime: &Path,
+    cli: &Path,
+    compiler: &Path,
+    name: &str,
+    scratch: &Path,
+) -> Result<(), String> {
+    let (guest, host) = single_input(name, scratch)?;
+    let out = format!("{GUEST_ROOT}/{name}/stage2");
+    let ours = stage2_cli(
+        wasmtime,
+        cli,
+        scratch,
+        &["build", &guest, "-o", &out, "--target", TRIPLE],
+    )?;
+    let theirs = run(Command::new(compiler)
+        .args(["build", "--target", TRIPLE])
+        .arg(&host)
+        .arg("-o")
+        .arg(scratch.join(name).join("rust")))?;
+    if String::from_utf8_lossy(&ours.stderr).contains(SINGLE_FILE_DECLINE) {
+        return Ok(());
+    }
+    if (&ours.stdout, &ours.stderr, ours.status.code())
+        != (&theirs.stdout, &theirs.stderr, theirs.status.code())
+    {
+        return Err(format!(
+            "ours {:?} {:?}, Rust's {:?} {:?}",
+            ours.status.code(),
+            String::from_utf8_lossy(&ours.stderr),
+            theirs.status.code(),
+            String::from_utf8_lossy(&theirs.stderr)
+        ));
+    }
+    let object = scratch
+        .join(name)
+        .join(format!("stage2.{OBJECT_EXTENSION}"));
+    if object.exists() {
+        return Err(format!("{} was left behind", object.display()));
+    }
+    Ok(())
+}
+
+#[test]
+fn rust_free_vesper_builds_single_files_like_rust() {
+    let (Some(cli), Some(compiler)) = (
+        env_path(STAGE2_CLI_ENV),
+        env_path(vesper_port_harness::COMPILER_ENV),
+    ) else {
+        assert!(
+            !bazel(),
+            "{STAGE2_CLI_ENV} and {} must be set under Bazel",
+            vesper_port_harness::COMPILER_ENV
+        );
+        eprintln!(
+            "skipped: set {STAGE2_CLI_ENV} (//:vesper-cli.wasm) and {} (the Rust compiler)",
+            vesper_port_harness::COMPILER_ENV
+        );
+        return;
+    };
+    let wasmtime = stage2::wasmtime();
+    let scratch =
+        std::env::temp_dir().join(format!("vesper-stage2-cli-single-{}", std::process::id()));
+    std::fs::create_dir_all(scratch.join(GUEST_TEMP)).unwrap();
+    let scratch = std::fs::canonicalize(&scratch).unwrap();
+    let mut failures = Vec::new();
+    for &single in SINGLE_FILES {
+        match cli_single_compare(&wasmtime, &cli, &compiler, single, &scratch) {
+            Ok(()) => eprintln!("{}: identical", single.0),
+            Err(e) => failures.push(format!("{}: {e}", single.0)),
+        }
+    }
+    for name in SINGLE_FILE_ERRORS {
+        if let Err(e) = cli_single_error(&wasmtime, &cli, &compiler, name, &scratch) {
+            failures.push(format!("{name}: {e}"));
+        }
+    }
+    // The one-module package of each build is removed again.
+    let leftovers: Vec<_> = std::fs::read_dir(scratch.join(GUEST_TEMP))
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(SINGLE_PACKAGE_PREFIX)
+                })
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !leftovers.is_empty() {
+        failures.push(format!("scratch packages left behind: {leftovers:?}"));
     }
     let _ = std::fs::remove_dir_all(&scratch);
     assert!(

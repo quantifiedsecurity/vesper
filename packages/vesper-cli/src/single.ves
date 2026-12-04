@@ -1,0 +1,119 @@
+// A one-file program as a one-module package (hybrid deletion, #5726).
+//
+// Stage 2's front end loads packages: a directory with a `Loom.toml` and a
+// root module. `vesper build <file.ves>` of a single source file writes the
+// source as the root module of a package under the scratch directory,
+// builds that package as `vesper build <package>` does, and removes it.
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, create_dir_all, process_id, remove_dir, remove_file, write_path};
+
+// The package's directory name under the scratch directory, then the
+// process id, so that two builds at once do not share one.
+const PACKAGE_DIRECTORY: Str = "vesper-single-";
+const SOURCE_DIRECTORY: Str = "src";
+const SOURCE_FILE: Str = "src/main.ves";
+const MANIFEST_FILE: Str = "Loom.toml";
+const MANIFEST: Str = "[package]\nname = \"@single/program\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+
+// Where the package is written: the first of these variables that is set,
+// else the default.
+const SCRATCH_VARIABLE: Str = "TMPDIR";
+const SCRATCH_VARIABLE_WINDOWS: Str = "TEMP";
+const SCRATCH_DEFAULT: Str = "/tmp";
+
+const PATH_SEPARATOR: u8 = 47;
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u64 = 48;
+
+// The scratch directory: `TMPDIR`, else `TEMP`, else `/tmp`.
+pub fn scratch_directory() -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    let mut dir: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match var(in SCRATCH_VARIABLE) {
+        Option::Some(v) => dir.extend(in v.as_str().as_bytes()),
+        Option::None => match var(in SCRATCH_VARIABLE_WINDOWS) {
+            Option::Some(v) => dir.extend(in v.as_str().as_bytes()),
+            Option::None => dir.extend(in SCRATCH_DEFAULT.as_bytes()),
+        },
+    }
+    dir
+}
+
+fn push_decimal(inout r#out: ChunkSeq[u8], n: u64) {
+    if n >= DECIMAL_BASE {
+        push_decimal(inout r#out, n / DECIMAL_BASE);
+    }
+    r#out.push(wrapping_u8(wrapping_add(n % DECIMAL_BASE, DIGIT_ZERO)));
+}
+
+fn child(in dir: Slice[u8], in name: Str) -> ChunkSeq[u8] {
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    path.extend(in dir);
+    path.push(PATH_SEPARATOR);
+    path.extend(in name.as_bytes());
+    path
+}
+
+// Remove `path` (a directory when `directory`), whether or not it is there.
+fn remove_quietly(in path: Slice[u8], directory: bool) eff [Ffi[StdFs]] {
+    let text = match String::from_utf8(in path) {
+        Option::Some(t) => t,
+        Option::None => return,
+    };
+    handle Fail[IoError] in {
+        if directory {
+            remove_dir(in text.as_str());
+        } else {
+            remove_file(in text.as_str());
+        }
+    } with {
+        return v => v,
+        raise(_e, _k) => (),
+    }
+}
+
+// Write the package of `source` under `scratch`: its directory, or None when
+// it cannot be written. The caller removes it with `package_remove`.
+pub fn package_new(
+    in scratch: Slice[u8],
+    in source: Slice[u8]
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    name.extend(in PACKAGE_DIRECTORY.as_bytes());
+    push_decimal(inout name, widen_u64(process_id()));
+    let mut root: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    root.extend(in scratch);
+    root.push(PATH_SEPARATOR);
+    root.extend(in name.as_slice());
+    let sources = child(in root.as_slice(), in SOURCE_DIRECTORY);
+    let manifest = child(in root.as_slice(), in MANIFEST_FILE);
+    let program = child(in root.as_slice(), in SOURCE_FILE);
+    let sources_text = match String::from_utf8(in sources.as_slice()) {
+        Option::Some(path) => path,
+        Option::None => return Option::None,
+    };
+    let written = handle Fail[IoError] in {
+        create_dir_all(in sources_text.as_str());
+        write_path(in manifest.as_slice(), in MANIFEST.as_bytes());
+        write_path(in program.as_slice(), in source);
+        true
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    };
+    if written {
+        return Option::Some(root);
+    }
+    package_remove(in root.as_slice());
+    Option::None
+}
+
+// Remove the package `package_new` wrote at `root`.
+pub fn package_remove(in root: Slice[u8]) eff [Ffi[StdFs]] {
+    let sources = child(in root, in SOURCE_DIRECTORY);
+    let manifest = child(in root, in MANIFEST_FILE);
+    let program = child(in root, in SOURCE_FILE);
+    remove_quietly(in program.as_slice(), false);
+    remove_quietly(in manifest.as_slice(), false);
+    remove_quietly(in sources.as_slice(), true);
+    remove_quietly(in root, true);
+}

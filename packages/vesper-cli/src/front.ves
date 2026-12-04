@@ -1,27 +1,85 @@
-// `vesper check`, `vesper run`, `vesper jit` and `vesper emit`: the
-// compile commands' front (@vesper/driver-front) over the Vesper host this
-// package's Stage 2 build puts in place of the hybrid's
-// (stage2-override/@vesper/driver-front/host.ves). The front answers
-// `check` and `emit --emit cst|interface` whole; a command it leaves to a
-// backend is not here yet.
-use @vesper/driver::{Options, cmd_emit, cmd_jit, cmd_run, is, slot_entry, slot_format, slot_input};
-use @vesper/driver-front::{
-    FrontEnd, IrEmit, Opened, delegate, drive_front, emit_hir, emit_ir_lowered, error, open_compile,
-    pass, print, stdout_stream, step_run, value
+// `vesper check`, `vesper run`, `vesper jit`, `vesper emit` and `vesper
+// build` of a single source file: the compile commands' front
+// (@vesper/driver-front) over the Vesper host this package's Stage 2 build
+// puts in place of the hybrid's (stage2-override/@vesper/driver-front/
+// host.ves). The front answers `check` and `emit --emit cst|interface`
+// whole; `build` of a source file the front finds clean goes on to
+// build.ves (`build_single`); a command it leaves to a backend is not here
+// yet.
+use @vesper/driver::{
+    Options, cmd_build, cmd_emit, cmd_jit, cmd_run, is, slot_entry, slot_format, slot_input
 };
+use @vesper/driver-front::{
+    FrontEnd, IrEmit, Opened, delegate, drive_front, emit_hir, emit_ir_lowered, error, is_failure,
+    open_compile, pass, pass_failed, print, stdout_stream, step_run, text, value, world_decls
+};
+use @vesper/driver-front::world::{function, is_none, main_result, param_count, world_of};
 use @vesper/driver-front::host::{HostSession, dh_close};
 use @vesper/exe-builder::object::{jit_package};
-use @vesper-std/fs::{is_dir_path};
-use super::build::{host_triple};
+use @vesper-std/fs::{IoError, is_dir_path};
+use super::build::{build_single, host_triple};
+use super::single::{scratch_directory};
+
+// The entry `vesper build` requires, and the Rust CLI's messages for a
+// source without one.
+const BUILD_ENTRY: Str = "main";
+const ENTRY_REQUIRED: Str = "build currently requires entry 'main'";
+const MAIN_MISSING: Str = "missing main function";
+const MAIN_INVALID: Str = "executable main must take no arguments and return an integer or Unit";
+
+// The status of a build whose output could not be written (a panicking
+// `main` of the Rust CLI).
+const BUILD_IO_FAILED: u64 = 101;
 
 // A command the front leaves to a backend.
 const BACKEND_NOT_YET: Str = "this command's backend is not yet in the Rust-free vesper (#2922)";
 
+// `vesper build` of the checked source file `source` (`held`: the driver
+// holds its parse): its `main` as the driver's `build` pass checks it, over
+// the declarations of the checked world, then the exit status of its
+// executable's build (build.ves). An I/O failure of the build ends the
+// process as the Rust CLI's panicking `print!` does.
+fn build_checked(
+    inout s: HostSession,
+    in o: Options,
+    in source: Slice[u8],
+    held: bool
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridDriver], Ffi[Cranelift]] {
+    if !is(in o, slot_entry(), in BUILD_ENTRY) {
+        return error(in ENTRY_REQUIRED.as_bytes());
+    }
+    let r = world_decls(inout s, in source, held);
+    if is_failure(r) {
+        return pass_failed(in s, r);
+    }
+    let world = world_of(text(in s));
+    let main = function(in world, in BUILD_ENTRY.as_bytes());
+    if is_none(main) {
+        return error(in MAIN_MISSING.as_bytes());
+    }
+    if param_count(in world, main) != 0 || !main_result(in world, main) {
+        return error(in MAIN_INVALID.as_bytes());
+    }
+    let scratch = scratch_directory();
+    let status = handle Fail[IoError] in {
+        build_single(in o, in source, in scratch.as_slice())
+    } with {
+        return v => v,
+        raise(_e, _k) => BUILD_IO_FAILED,
+    };
+    wrapping_i64(status)
+}
+
 // A command on a checked input, including a JIT entry executed in this process.
 fn checked_command(
     inout s: HostSession,
-    in o: Options
-) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver], Ffi[Cranelift]] {
+    in o: Options,
+    in source: Slice[u8],
+    held: bool
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridDriver], Ffi[Cranelift]] {
+    if o.command == cmd_build() {
+        return build_checked(inout s, in o, in source, held);
+    }
     if o.command == cmd_run() {
         return pass(inout s, step_run());
     }
@@ -69,7 +127,8 @@ fn checked_command(
 }
 
 // The exit code of a compile command, through the front.
-pub fn front_command() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver], Ffi[Cranelift]] {
+pub fn front_command()
+    -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridDriver], Ffi[Cranelift]] {
     match open_compile() {
         // `main` routes only compile commands here.
         Opened::OpenedCommand(_) => wrapping_u64(delegate()),
@@ -80,7 +139,8 @@ pub fn front_command() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver], F
                 FrontEnd::FrontDone(c) => c,
                 FrontEnd::FrontBpf => error(in BACKEND_NOT_YET.as_bytes()),
                 FrontEnd::FrontLib(_) => error(in BACKEND_NOT_YET.as_bytes()),
-                FrontEnd::FrontChecked(_, _) => checked_command(inout s, in o),
+                FrontEnd::FrontChecked(source, held) =>
+                    checked_command(inout s, in o, in source.as_slice(), held),
             };
             dh_close(inout s);
             wrapping_u64(code)
