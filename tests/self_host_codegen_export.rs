@@ -515,17 +515,16 @@ fn record_plan_case(
     Some(Err(vec![]))
 }
 
+/// A `plan` hook of `CodegenHooks`.
+type PlanHook = fn(
+    &vesper::check::World,
+    &std::collections::BTreeSet<String>,
+    &str,
+    &vesper::native::export::Directives,
+) -> Option<Result<LibraryInterface, Vec<vesper::native::export::ExportError>>>;
+
 /// Runs `compile_source_with` under a `plan` hook for `source` as `library`.
-fn run_plan_hook(
-    source: &str,
-    library: &str,
-    hook: fn(
-        &vesper::check::World,
-        &std::collections::BTreeSet<String>,
-        &str,
-        &vesper::native::export::Directives,
-    ) -> Option<Result<LibraryInterface, Vec<vesper::native::export::ExportError>>>,
-) -> Result<(), String> {
+fn run_plan_hook(source: &str, library: &str, hook: PlanHook) -> Result<(), String> {
     let options = vesper::native::export::LibraryOptions {
         library,
         target: None,
