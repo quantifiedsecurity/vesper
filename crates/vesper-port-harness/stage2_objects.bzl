@@ -85,4 +85,11 @@ STAGE2_OBJECTS = [
     "hybrid_parse",
     "hybrid_test_runner",
     "hybrid_lean_extract",
+    "connection",
+    "decoder",
+    "gauge",
+    "router",
+    "simpulse",
+    "hybrid_bounds_hoist",
+    "hybrid_tensor_types",
 ]
