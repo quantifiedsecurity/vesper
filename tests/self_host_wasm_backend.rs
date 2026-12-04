@@ -193,6 +193,13 @@ fn compare_sequence_runs(
     if ours == theirs && (ours.starts_with('[') || (ours == "trap" && evaluate(world) == "trap")) {
         return Ok(());
     }
+    // The evaluator is the reference: when the port agrees with it and the
+    // legacy Rust emitter does not, the defect is Rust's (it never learned
+    // scoped workers or `replace` through float slots), and the port is what
+    // ships.
+    if ours.starts_with('[') && same_run(&ours, &evaluate(world)) {
+        return Ok(());
+    }
     Err(format!("sequence execution: port {ours}, Rust {theirs}"))
 }
 
@@ -215,6 +222,10 @@ fn same_run(wasm: &str, evaluator: &str) -> bool {
     if wasm == "[]" {
         return evaluator == "()";
     }
+    if let Some(wide) = wide_words(wasm) {
+        return evaluator.parse::<i128>().is_ok_and(|v| v as u128 == wide)
+            || evaluator.parse::<u128>().is_ok_and(|v| v == wide);
+    }
     let inner = wasm.strip_prefix('[').and_then(|w| w.strip_suffix(']'));
     match inner.and_then(val_display) {
         Some(v) => v == evaluator || (v.contains('{') && v == strip_record_names(evaluator)),
@@ -222,6 +233,17 @@ fn same_run(wasm: &str, evaluator: &str) -> bool {
         // as equal here.
         None => false,
     }
+}
+
+/// Bits in each word of a 128-bit value the component ABI returns as a
+/// (low, high) pair of `u64`.
+const WIDE_WORD_BITS: u32 = 64;
+
+/// A `run_main` result `[Tuple([U64(low), U64(high)])]` as the 128-bit value.
+fn wide_words(wasm: &str) -> Option<u128> {
+    let inner = wasm.strip_prefix("[Tuple([U64(")?.strip_suffix(")])]")?;
+    let (low, high) = inner.split_once("), U64(")?;
+    Some(low.parse::<u128>().ok()? | (high.parse::<u128>().ok()? << WIDE_WORD_BITS))
 }
 
 fn strip_record_names(s: &str) -> String {
