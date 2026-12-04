@@ -65,6 +65,16 @@ const CASES: &[(&str, &str)] = &[
         r#"{"source":"fn main() -> i64 { true }","mode":"run"}"#,
         r#"{"ok":false,"output":"1:20  E0200  expected i64, found bool\n1:18  E0200  expected i64, found bool\n","diagnostics":[{"code":"E0200","message":"expected i64, found bool","start":19,"end":23},{"code":"E0200","message":"expected i64, found bool","start":17,"end":25}]}"#,
     ),
+    // A `sugar` source: the expansion, and its value.
+    (
+        "{\"source\":\"sugar plus_wrap: infix(`.+`, additive, left) {\\n    rule ($a:expr .+ $b:expr) => { wrapping_add($a, $b) }\\n}\\n\\nfn main() -> i64 {\\n    41 .+ 1\\n}\\n\",\"mode\":\"expand\"}",
+        "{\"ok\":true,\"output\":\" \\n\\nfn main() -> i64 {\\n    ( wrapping_add((41), (1)) \\n)\\n}\\n\"}",
+    ),
+    // A `sugar` source: the expansion, and its value.
+    (
+        "{\"source\":\"sugar plus_wrap: infix(`.+`, additive, left) {\\n    rule ($a:expr .+ $b:expr) => { wrapping_add($a, $b) }\\n}\\n\\nfn main() -> i64 {\\n    41 .+ 1\\n}\\n\",\"mode\":\"macro\"}",
+        "{\"ok\":true,\"output\":\"42\"}",
+    ),
 ];
 
 /// The tour module, instantiated: `call` runs one request.
