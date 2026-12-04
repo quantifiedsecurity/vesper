@@ -497,13 +497,18 @@ pub(super) fn fixtures() -> Vec<PathBuf> {
     // sources (`FRONT_END`) use early exits and stay.
     // Nor are const items (`const NAME: T = v;`, #2204) or value enums
     // (`enum Word: _ { Int = 0, .. }`, claim #1159): the Stage 1 parser has
-    // no const item, so it stops at the first one.
+    // no const item, so it stops at the first one. Nor are `use` imports
+    // (#880) or `pub` items, which the Stage 1 parser reads with a different
+    // tree: the directories above list the packages that had them, and this
+    // keeps new ones out until packages/vesper-compiler parses them.
     out.retain(|path| {
         std::fs::read_to_string(path).map_or(true, |source| {
             let module = vesper::parser::parse(&source).module;
             let own = FRONT_END.iter().any(|own| path.ends_with(own));
             (own || !vesper::loops::uses_loop_syntax(&module))
                 && !module.items.iter().any(is_const_item)
+                && module.uses.is_empty()
+                && module.public_items.is_empty()
         })
     });
     out.sort();
