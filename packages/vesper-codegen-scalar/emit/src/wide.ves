@@ -14,75 +14,239 @@ use @vesper/cranelift::{
     ty_i64, ty_i8, unsigned_low_words, vals2
 };
 use super::body::{
-    CK_ADD, CK_DIV, CK_MUL, CK_SUB, BIT_OP_CLZ, BIT_OP_CTZ, BIT_OP_POPCNT, BIT_OP_WRAPPING_NEG,
-    DIGIT_BASE, DIGIT_BITS, DIGIT_MASK, KIND_WIDE_U128, WBIN_BAND, WBIN_BOR, WBIN_BXOR, WBIN_EQ,
-    WBIN_IADD, WBIN_IMUL, WBIN_ISUB, WBIN_NE, WBIN_SDIV, WBIN_SGE, WBIN_SGT, WBIN_SHL, WBIN_SHL_BY,
-    WBIN_SLE, WBIN_SLT, WBIN_SREM, WBIN_SSHR, WBIN_SSHR_BY, WBIN_USHR_BY, WBIN_UDIV, WBIN_UGE,
-    WBIN_UGT, WBIN_ULE, WBIN_ULT, WBIN_UREM, WBIN_USHR, WBIN_WRAP_SHL, WBIN_WRAP_USHR,
-    WBIN_WRAP_SSHR, WBIN_SAT_ADD, WBIN_SAT_SUB, WBIN_SAT_MUL, WORD_BITS, WORD_TOP_BIT, WUN_BIT,
-    WUN_BNOT, WUN_CONVERT, WUN_INEG, is_wide_kind, wide_const
+    KIND_I16, KIND_I32, KIND_I8, KIND_U16, KIND_U32, KIND_U8, CK_ADD, CK_DIV, CK_MUL, CK_SUB,
+    BIT_OP_CLZ, BIT_OP_CTZ, BIT_OP_POPCNT, BIT_OP_WRAPPING_NEG, DIGIT_BASE, DIGIT_BITS, DIGIT_MASK,
+    KIND_WIDE_U128, WBIN_BAND, WBIN_BOR, WBIN_BXOR, WBIN_EQ, WBIN_IADD, WBIN_IMUL, WBIN_ISUB,
+    WBIN_NE, WBIN_SDIV, WBIN_SGE, WBIN_SGT, WBIN_SHL, WBIN_SHL_BY, WBIN_SLE, WBIN_SLT, WBIN_SREM,
+    WBIN_SSHR, WBIN_SSHR_BY, WBIN_USHR_BY, WBIN_UDIV, WBIN_UGE, WBIN_UGT, WBIN_ULE, WBIN_ULT,
+    WBIN_UREM, WBIN_USHR, WBIN_WRAP_SHL, WBIN_WRAP_USHR, WBIN_WRAP_SSHR, WBIN_SAT_ADD, WBIN_SAT_SUB,
+    WBIN_SAT_MUL, WORD_BITS, WORD_TOP_BIT, WUN_BIT, WUN_BNOT, WUN_CONVERT, WUN_INEG, is_wide_kind,
+    wide_const
 };
 use super::{coerce, kind_min_imm, kind_max_imm, kind_unsigned};
 
 const WIDE_SHIFT_MASK: i64 = 127;
+// The bits of a 128-bit kind.
+const WIDE_BITS: u64 = 128;
 const ALL_WORD_BITS: u64 = 18446744073709551615;
 const SIGNED_MIN_HIGH: u64 = 9223372036854775808;
 const SIGNED_MAX_HIGH: u64 = 9223372036854775807;
 
-// Compare extended values with the target bounds before truncating them.
-pub fn integer_range_cast(
-    inout b: Builder,
-    src: Value,
-    from: u64,
-    to: u64,
-    checked: bool
-) -> (Value, Value) eff [Ffi[Cranelift]] {
-    let from_unsigned = from == KIND_WIDE_U128 || kind_unsigned(from);
-    let to_unsigned = to == KIND_WIDE_U128 || kind_unsigned(to);
-    let wide = if is_wide_kind(from) {
-        src
-    } else if from_unsigned {
-        ins_uextend(inout b, ty_i128(), src)
+// The bits of an integer kind (`IntegerKind::bits`).
+fn integer_bits(kind: u64) -> u64 {
+    if is_wide_kind(kind) {
+        WIDE_BITS
+    } else if kind == KIND_U8 || kind == KIND_I8 {
+        8
+    } else if kind == KIND_U16 || kind == KIND_I16 {
+        16
+    } else if kind == KIND_U32 || kind == KIND_I32 {
+        32
     } else {
-        ins_sextend(inout b, ty_i128(), src)
-    };
-    let min = if to_unsigned {
+        WORD_BITS
+    }
+}
+
+// Whether an integer kind has no sign bit (u128 included).
+fn integer_unsigned(kind: u64) -> bool {
+    kind == KIND_WIDE_U128 || kind_unsigned(kind)
+}
+
+// `2^this - 1` is the kind's maximum: its bits less the sign bit.
+fn magnitude_bits(kind: u64) -> u64 {
+    if integer_unsigned(kind) {
+        integer_bits(kind)
+    } else {
+        wrapping_sub(integer_bits(kind), 1)
+    }
+}
+
+// Whether `to` holds a smaller maximum than `from` (`to.max() < from.max()`).
+fn max_narrows(from: u64, to: u64) -> bool {
+    magnitude_bits(to) < magnitude_bits(from)
+}
+
+// Whether `to` holds a larger minimum than `from` (`to.min() > from.min()`):
+// only a signed source has a minimum below zero, and a signed target of
+// fewer bits has a higher one.
+fn min_narrows(from: u64, to: u64) -> bool {
+    if integer_unsigned(from) {
+        return false;
+    }
+    integer_unsigned(to) || integer_bits(to) < integer_bits(from)
+}
+
+// `to`'s minimum as a 128-bit constant (`Codegen::wide_const(to.min())`).
+fn wide_min(inout b: Builder, to: u64) -> Value eff [Ffi[Cranelift]] {
+    if integer_unsigned(to) {
         wide_const(inout b, 0, 0)
     } else if is_wide_kind(to) {
         wide_const(inout b, 0, SIGNED_MIN_HIGH)
     } else {
         wide_const(inout b, wrapping_u64(kind_min_imm(to)), ALL_WORD_BITS)
-    };
-    let max = if to == KIND_WIDE_U128 {
+    }
+}
+
+// `to`'s maximum as a 128-bit constant (`Codegen::wide_const(to.max())`).
+fn wide_max(inout b: Builder, to: u64) -> Value eff [Ffi[Cranelift]] {
+    if to == KIND_WIDE_U128 {
         wide_const(inout b, ALL_WORD_BITS, ALL_WORD_BITS)
     } else if is_wide_kind(to) {
         wide_const(inout b, ALL_WORD_BITS, SIGNED_MAX_HIGH)
     } else {
         wide_const(inout b, wrapping_u64(kind_max_imm(to)), 0)
-    };
-    let no = ins_iconst(inout b, ty_i8(), 0);
-    let below = if from_unsigned {
-        no
-    } else {
-        ins_icmp(inout b, cc_slt(), wide, min)
-    };
-    let above = if to == KIND_WIDE_U128 {
-        no
-    } else {
-        let cmp = if from_unsigned { cc_ugt() } else { cc_sgt() };
-        ins_icmp(inout b, cmp, wide, max)
-    };
-    let (result, overflow) = if checked {
-        (wide, ins_bor(inout b, below, above))
-    } else {
-        let floor = wide_select(inout b, below, min, wide);
-        (wide_select(inout b, above, max, floor), no)
-    };
-    if is_wide_kind(to) {
-        (result, overflow)
-    } else {
-        (ins_ireduce(inout b, ty_i64(), result), overflow)
     }
+}
+
+// The kind `Codegen::coerce` canonicalizes a `to` result to: the narrow
+// kinds only (0: none).
+pub fn narrow_result_kind(to: u64) -> u64 {
+    if to == KIND_U8
+        || to == KIND_U16
+        || to == KIND_U32
+        || to == KIND_I8
+        || to == KIND_I16
+        || to == KIND_I32
+    {
+        to
+    } else {
+        0
+    }
+}
+
+// `src` extended to 128 bits as its kind sign or zero extends.
+fn extend_wide(inout b: Builder, src: Value, from: u64) -> Value eff [Ffi[Cranelift]] {
+    if is_wide_kind(from) {
+        src
+    } else if integer_unsigned(from) {
+        ins_uextend(inout b, ty_i128(), src)
+    } else {
+        ins_sextend(inout b, ty_i128(), src)
+    }
+}
+
+// `Codegen::convert`'s checked `narrow_k` of one-word kinds: the value
+// itself, and a flag built from the target's bounds as immediates (invalid
+// when no bound can be crossed).
+fn narrow_checked_word(
+    inout b: Builder,
+    src: Value,
+    from: u64,
+    to: u64
+) -> (Value, Value) eff [Ffi[Cranelift]] {
+    let mut below = Value { id: invalid() };
+    let mut above = Value { id: invalid() };
+    if integer_unsigned(from) {
+        if max_narrows(from, to) {
+            above = ins_icmp_imm(inout b, cc_ugt(), src, kind_max_imm(to));
+        }
+    } else {
+        if min_narrows(from, to) {
+            below = ins_icmp_imm(inout b, cc_slt(), src, kind_min_imm(to));
+        }
+        if max_narrows(from, to) {
+            above = ins_icmp_imm(inout b, cc_sgt(), src, kind_max_imm(to));
+        }
+    }
+    let overflow = if is_invalid(below) {
+        above
+    } else if is_invalid(above) {
+        below
+    } else {
+        ins_bor(inout b, below, above)
+    };
+    (src, overflow)
+}
+
+// `Codegen::wide_convert`'s checked `narrow_k` where a kind is 128 bits:
+// the extended value and the flag, from the bounds as 128-bit constants.
+fn narrow_checked_wide(
+    inout b: Builder,
+    src: Value,
+    from: u64,
+    to: u64,
+    optimize: bool
+) -> (Value, Value) eff [Ffi[Cranelift]] {
+    let wide = extend_wide(inout b, src, from);
+    let overflow = if is_wide_kind(to) {
+        // Below zero for `i* -> u128`, above `i128::MAX` for `u128 -> i128`:
+        // both read the top bit.
+        wide_negative(inout b, wide)
+    } else if integer_unsigned(from) {
+        let max = wide_max(inout b, to);
+        ins_icmp(inout b, cc_ugt(), wide, max)
+    } else {
+        let min = wide_min(inout b, to);
+        let max = wide_max(inout b, to);
+        let low = ins_icmp(inout b, cc_slt(), wide, min);
+        let high = ins_icmp(inout b, cc_sgt(), wide, max);
+        ins_bor(inout b, low, high)
+    };
+    (wide_result(inout b, wide, to, optimize), overflow)
+}
+
+// A 128-bit value as the `to` kind's lane: itself for a 128-bit kind, else
+// its low word canonicalized (`ireduce`, then `coerce`).
+fn wide_result(
+    inout b: Builder,
+    wide: Value,
+    to: u64,
+    optimize: bool
+) -> Value eff [Ffi[Cranelift]] {
+    if is_wide_kind(to) {
+        return wide;
+    }
+    let low = ins_ireduce(inout b, ty_i64(), wide);
+    coerce(inout b, low, narrow_result_kind(to), optimize)
+}
+
+// `Codegen::saturating_convert`: the extended value clamped to the target's
+// bounds where it is narrower (one select per bound it can cross).
+fn saturate(
+    inout b: Builder,
+    src: Value,
+    from: u64,
+    to: u64,
+    optimize: bool
+) -> Value eff [Ffi[Cranelift]] {
+    let wide = extend_wide(inout b, src, from);
+    let mut result = wide;
+    if min_narrows(from, to) {
+        let limit = wide_min(inout b, to);
+        let below = ins_icmp(inout b, cc_slt(), wide, limit);
+        result = wide_select(inout b, below, limit, result);
+    }
+    if max_narrows(from, to) {
+        let limit = wide_max(inout b, to);
+        let compare = if integer_unsigned(from) {
+            cc_ugt()
+        } else {
+            cc_sgt()
+        };
+        let above = ins_icmp(inout b, compare, wide, limit);
+        result = wide_select(inout b, above, limit, result);
+    }
+    wide_result(inout b, result, to, optimize)
+}
+
+// The `narrow_k` and `saturating_k` conversions between integer kinds, as
+// the Rust walk emits them: the result and, when `checked`, the overflow
+// flag (invalid for a saturating cast, or when no bound can be crossed).
+pub fn integer_range_cast(
+    inout b: Builder,
+    src: Value,
+    from: u64,
+    to: u64,
+    checked: bool,
+    optimize: bool
+) -> (Value, Value) eff [Ffi[Cranelift]] {
+    if !checked {
+        return (saturate(inout b, src, from, to, optimize), Value { id: invalid() });
+    }
+    if is_wide_kind(from) || is_wide_kind(to) {
+        return narrow_checked_wide(inout b, src, from, to, optimize);
+    }
+    narrow_checked_word(inout b, src, from, to)
 }
 
 // Cranelift can rewrite a wide select as an unsupported wide min/max.

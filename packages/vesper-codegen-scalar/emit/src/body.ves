@@ -89,8 +89,9 @@ use @vesper/codegen-seq-emit::drops::{
     emit_drop_elements_tree_words, emit_drop_tree_words, skip_drop_tree_words
 };
 use super::wide::{
-    emit_wide_binary, emit_wide_shift_by, emit_wide_surface_recorded,
-    emit_wide_unary, integer_range_cast, wide_checked_test, wide_negation_overflow, wide_shift_by
+    emit_wide_binary, emit_wide_shift_by, emit_wide_surface_recorded, emit_wide_unary,
+    integer_range_cast, narrow_result_kind, wide_checked_test, wide_negation_overflow,
+    wide_shift_by
 };
 use super::{
     BODY_ERROR, DECLINED, HANDLED, coerce, emit_overflow_test, kind_max_imm, kind_min_imm,
@@ -828,12 +829,12 @@ const NO_LOCATION: u64 = 18446744073709551615;
 
 // Numeric constants.
 pub const WORD_BITS: u64 = 64;
-const KIND_U8: u64 = 1;
-const KIND_U16: u64 = 2;
-const KIND_U32: u64 = 3;
-const KIND_I8: u64 = 6;
-const KIND_I16: u64 = 7;
-const KIND_I32: u64 = 8;
+pub const KIND_U8: u64 = 1;
+pub const KIND_U16: u64 = 2;
+pub const KIND_U32: u64 = 3;
+pub const KIND_I8: u64 = 6;
+pub const KIND_I16: u64 = 7;
+pub const KIND_I32: u64 = 8;
 const F32_HALF_BITS: u32 = 1056964608;
 const F32_ONE_BITS: u32 = 1065353216;
 const F64_HALF_BITS: u64 = 4602678819172646912;
@@ -3538,7 +3539,7 @@ impl Body {
             };
             (emit_float_unary(inout b, FUN_SAT_TO_INT, to, src), overflow)
         } else {
-            integer_range_cast(inout b, src, from, to, checked)
+            integer_range_cast(inout b, src, from, to, checked, self.optimize)
         };
         if checked {
             let index = w.next();
@@ -3547,6 +3548,13 @@ impl Body {
             if !self.raising(inout b, inout m, inout w, overflow, true, index, size, tag) {
                 return Value { id: invalid() };
             }
+        }
+        // The call's result type canonicalizes an integer conversion's
+        // value once more, after the bounds test has passed (a one-word
+        // `narrow_k` returns its operand as it is, so this is its only
+        // canonicalization).
+        if from != 0 && !is_wide_kind(to) {
+            return coerce(inout b, result, narrow_result_kind(to), self.optimize);
         }
         result
     }
@@ -4883,6 +4891,15 @@ impl Body {
         let l = w.next();
         if tag == SWAP_VIEW {
             return self.narrow_replace(inout b, in m, l, w.next(), value);
+        }
+        // A struct replacement is the argument's own read: a copy in storage
+        // of its own, made before the place is addressed (the walk reads
+        // the argument's name, which copies an aggregate).
+        let mut value = value;
+        if size != 0 {
+            let copy = self.storage(inout b, in m, size);
+            self.copy_words(inout b, value, copy, size);
+            value = copy;
         }
         let mut local = NO_SWAP_LOCAL;
         let pa = if tag == SWAP_LOCAL {
