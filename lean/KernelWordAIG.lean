@@ -324,10 +324,16 @@ private theorem rootBound_sound (q : Query) (v : Assignment) (ok : consistent q 
     apply allInputs_sound q v ok (fun _ => none) _ _ (Bool.and_eq_true_iff.mp h).2
     intro i b hb; contradiction
 
-private def modelAssignment (q : Query) (bytes : ByteArray) : Assignment :=
-  let input := fun i => bytes[i]? == some 1
-  let computed := table q (fun i => some (input i))
-  fun i => if i < q.inputs then input i else computed[i-q.inputs]?.join == some true
+private def modelInput (bytes : ByteArray) (i : Nat) : Bool := bytes[i]? == some 1
+
+private def modelTable (q : Query) (bytes : ByteArray) : Table :=
+  table q (fun i => some (modelInput bytes i))
+
+/-- Takes the wire table as an argument so that it is computed once. The
+compiler turns a definition that returns a closure into one more parameter,
+so a table built inside the body would be rebuilt on every wire read. -/
+private def tableAssignment (q : Query) (bytes : ByteArray) (computed : Table) : Assignment :=
+  fun i => if i < q.inputs then modelInput bytes i else computed[i-q.inputs]?.join == some true
 
 private def consistentCheck (q : Query) (v : Assignment) : Bool :=
   (List.range q.gates.size).all fun i =>
@@ -342,7 +348,7 @@ encoding, whose satisfaction by every original root model is proved below. -/
 def check (q : Query) (model : Bool) (bytes : ByteArray) : Bool :=
   valid q && bound q (kept q) && rootBound q &&
     if model then
-      let v := modelAssignment q bytes
+      let v := tableAssignment q bytes (modelTable q bytes)
       Vesper.ReceiptModel.acceptModel q.variables (q.literals.toList.map UInt64.toNat)
         (q.offsets.toList.map UInt64.toNat) (bytes.data.toList.map UInt8.toNat) &&
       consistentCheck q v && value v q.root
@@ -353,7 +359,7 @@ theorem check_sound {q : Query} {model : Bool} {p : ByteArray} (h : check q mode
   cases model with
   | true =>
     simp only [check, ite_true, Bool.and_eq_true] at h
-    let v := modelAssignment q p
+    let v := tableAssignment q p (modelTable q p)
     have good := h.1.1.1
     have rootLt : q.root.1 < q.inputs+q.gates.size := by
       simp only [valid, Bool.and_eq_true, decide_eq_true_eq] at good

@@ -5,13 +5,19 @@ use @vesper/cert::{check_model, check_refutation};
 use self::dpll::{valid_formula, LITERAL_RADIX, FIRST_LITERAL};
 use self::enumerate::Proof;
 use self::cdcl_watch::Watches;
-use self::trail::{Trail, new, level, value, decide, backtrack};
+use self::trail::{Trail, level, value, decide, backtrack};
 use self::conflict::{analyze, rup_hints};
 
 pub const UNKNOWN: u64 = 0;
 pub const SAT: u64 = 1;
 pub const UNSAT: u64 = 2;
 pub const INVALID: u64 = 3;
+// A root refutation makes no decisions, so its cost is one propagation pass
+// and one hint chain. It admits wider circuits than search does: a 64-bit
+// product by a dense constant has tens of thousands of gate variables.
+const ROOT_REFUTATION_VARIABLES: u64 = 131072;
+// Marks a variable whose root unit has not been derived yet.
+const NO_UNIT: u64 = 18446744073709551615;
 
 pub struct Result {
     pub status: u64,
@@ -64,12 +70,19 @@ pub fn begin(
     in input_offsets: ChunkSeq[u64],
     variables: u64
 ) -> Option[Session] {
-    if variables > self::trail::MAX_WATCHED_VARIABLES
-        || !valid_formula(in input, in input_offsets, variables)
-    {
+    begin_bounded(in input, in input_offsets, variables, self::trail::MAX_WATCHED_VARIABLES)
+}
+
+fn begin_bounded(
+    in input: ChunkSeq[u64],
+    in input_offsets: ChunkSeq[u64],
+    variables: u64,
+    limit: u64
+) -> Option[Session] {
+    if variables > limit || !valid_formula(in input, in input_offsets, variables) {
         return Option::None;
     }
-    let mut trail = match new(variables) {
+    let mut trail = match self::trail::new_bounded(variables, limit) {
         Option::Some(t) => t,
         Option::None => return Option::None,
     };
@@ -225,16 +238,15 @@ pub fn search_seeded(
 // its entire proof is a single empty-clause addition. Bound propagation by
 // the input occurrence count and the RUP hint chain by the caller's budget.
 // No decisions, restarts, learned clauses or backtracking are needed.
+// A formula wider than the budget is refuted one root unit at a time, so each
+// step is checked against only its own reason clause.
 pub fn root_refutation(
     in literals: ChunkSeq[u64],
     in offsets: ChunkSeq[u64],
     variables: u64,
     budget: u64
 ) -> Option[Proof] {
-    if variables >= budget {
-        return Option::None;
-    }
-    let mut session = begin(in literals, in offsets, variables)?;
+    let mut session = begin_bounded(in literals, in offsets, variables, ROOT_REFUTATION_VARIABLES)?;
     let mut visits = literals.len();
     let conflict = match session.pending {
         Option::Some(id) => id,
@@ -248,11 +260,78 @@ pub fn root_refutation(
             )
                 .conflict?,
     };
+    if variables >= budget {
+        return unit_refutation(inout session, conflict);
+    }
     let empty_clause = ChunkSeq::new[u64]();
     let mut remaining = budget;
     let hints = root_hints(in session, conflict, in empty_clause, inout remaining)?;
     add_step(inout session.proof, in empty_clause, in hints);
     replay(in session)
+}
+
+// Derive each root assignment as a unit clause from its reason and the units
+// of that reason's falsified literals, then the empty clause from the
+// conflict. Every step's hints are as short as one clause, so checking the
+// whole refutation is linear in the trail rather than quadratic.
+fn unit_refutation(inout session: Session, conflict: u64) -> Option[Proof] {
+    let mut units = ChunkSeq::new[u64]();
+    units.resize(wrapping_add(session.variables, 1), NO_UNIT);
+    for i in 0..self::trail::len(in session.trail) {
+        let lit = self::trail::literal(in session.trail, i)?;
+        let reason = self::trail::reason(in session.trail, i)?;
+        let mut hints = falsified_units(in session, in units, reason, lit)?;
+        let id = if hints.len() == 0 {
+            reason
+        } else {
+            hints.push(reason);
+            let mut clause = ChunkSeq::new[u64]();
+            clause.push(lit);
+            derive(inout session, in clause, in hints)
+        };
+        if !units.try_set(lit / LITERAL_RADIX, id) {
+            return Option::None;
+        }
+    }
+    let mut hints = falsified_units(in session, in units, conflict, 0)?;
+    hints.push(conflict);
+    let empty_clause = ChunkSeq::new[u64]();
+    add_step(inout session.proof, in empty_clause, in hints);
+    replay(in session)
+}
+
+// The unit clause of each literal in the clause other than `kept`, which must
+// all be falsified by earlier units.
+fn falsified_units(
+    in session: Session,
+    in units: ChunkSeq[u64],
+    clause: u64,
+    kept: u64
+) -> Option[ChunkSeq[u64]] {
+    let start = session.offsets.try_get(clause)?;
+    let end = session.offsets.try_get(wrapping_add(clause, 1))?;
+    let mut hints = ChunkSeq::new[u64]();
+    for j in start..end {
+        let lit = session.literals.try_get(j)?;
+        if lit != kept {
+            let unit = units.try_get(lit / LITERAL_RADIX)?;
+            if unit == NO_UNIT {
+                return Option::None;
+            }
+            hints.push(unit);
+        }
+    }
+    Option::Some(hints)
+}
+
+// Record a checked-later RUP step as a database row and return its index.
+fn derive(inout session: Session, in clause: ChunkSeq[u64], in hints: ChunkSeq[u64]) -> u64 {
+    session.derived.push(true);
+    session.ordinals.push(wrapping_sub(session.proof.offsets.len(), 1));
+    add_step(inout session.proof, in clause, in hints);
+    session.literals.extend(in clause.as_slice());
+    session.offsets.push(session.literals.len());
+    wrapping_sub(session.offsets.len(), 2)
 }
 
 // Only a SAT session can be continued, by adding another assumption.
