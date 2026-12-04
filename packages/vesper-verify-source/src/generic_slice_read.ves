@@ -2,6 +2,11 @@
 // as either a parameter or the payload of the selected element. Extensional
 // equality compares those values in the ghost model without calling an Eq
 // implementation. Check the ordinary function before applying this rule.
+//
+// A read of a concrete scalar slice, such as `Slice[u64]` or `Slice[bool]`,
+// may also compare with runtime `==`, return a literal fallback, and use
+// `unwrap_or` in place of the match. Runtime equality on these types is value
+// identity, and distinct literals are distinct values.
 use self::boolean_contract::{
     Parser, Report, advance, erase_span, kind, spells, take_word, unlocated, words
 };
@@ -13,19 +18,113 @@ use @vesper/coma::recipe::{formula_new, atom, branch, assertion, assume};
 use @vesper/coma::receipt_stream::{Receipts, bind_program};
 use @vesper/check-lower-input::lowered_from_source;
 use @vesper/place-ir::{PoolKind, dump_program};
-use @vesper/front::kinds::{k_eof, k_lower, k_upper};
-use @vesper/front::lex::{token_end};
+use @vesper/front::kinds::{k_eof, k_int, k_lower, k_upper};
+use @vesper/front::lex::{token_end, token_sym};
 use @vesper/front::util::{w32};
+use @vesper/front::parse::integer_word;
 
 pub const TRY_GET: Str = "try_get";
+const UNWRAP_OR: Str = "unwrap_or";
 const PRE: Str = "requires";
 const POST: Str = "ensures";
 const OPTION: Str = "Option";
 const LOWERED_TRY_GET: Str = "TryGet";
+const BOOL_TYPE: Str = "bool";
+const FALSE: Str = "false";
+const TRUE: Str = "true";
+const FALSE_VALUE: u64 = 0;
+const TRUE_VALUE: u64 = 1;
 
 copy enum Origin {
     Argument(u32),
-    Element
+    Element,
+    // A literal of the element type, by value.
+    Constant(u64)
+}
+
+// The element type of a read: a copy type parameter, or a concrete scalar.
+copy struct Element {
+    symbol: u32,
+    concrete: bool,
+    boolean: bool
+}
+
+// Slice element types whose runtime equality is value identity.
+fn scalar(in p: Parser, in src: Slice[u8]) -> bool {
+    spells(in p, in src, in BOOL_TYPE)
+        || spells(in p, in src, in "u8")
+        || spells(in p, in src, in "u16")
+        || spells(in p, in src, in "u32")
+        || spells(in p, in src, in "u64")
+        || spells(in p, in src, in "i8")
+        || spells(in p, in src, in "i16")
+        || spells(in p, in src, in "i32")
+        || spells(in p, in src, in "i64")
+}
+
+fn element_type(inout p: Parser, in ty: Element) -> bool {
+    symbol(inout p, if ty.concrete { k_lower() } else { k_upper() }) == Option::Some(ty.symbol)
+}
+
+// A decimal literal without a suffix, or a Boolean literal for `bool`.
+fn literal(inout p: Parser, in src: Slice[u8], in ty: Element) -> Option[u64] {
+    if !ty.concrete {
+        return Option::None;
+    }
+    if ty.boolean {
+        if take_word(inout p, in src, in FALSE) {
+            return Option::Some(FALSE_VALUE);
+        }
+        if take_word(inout p, in src, in TRUE) {
+            return Option::Some(TRUE_VALUE);
+        }
+        return Option::None;
+    }
+    if kind(in p) != k_int() {
+        return Option::None;
+    }
+    let (ok, value) = integer_word(
+        in src,
+        w32(in p.tokens.start, p.pos),
+        token_end(in p.tokens, p.pos)
+    );
+    if !ok {
+        return Option::None;
+    }
+    advance(inout p);
+    Option::Some(value)
+}
+
+// Whether the next token is the given lower-case name.
+fn names(in p: Parser, name: u32) -> bool {
+    kind(in p) == k_lower() && token_sym(in p.tokens, p.pos) == name
+}
+
+// `.try_get(index)` after the slice.
+fn read_call(inout p: Parser, in src: Slice[u8], index: u32) -> bool {
+    take_word(inout p, in src, in ".")
+        && take_word(inout p, in src, in TRY_GET)
+        && take_word(inout p, in src, in "(")
+        && value_name(inout p, in src) == Option::Some(index)
+        && take_word(inout p, in src, in ")")
+}
+
+// A value argument or a literal returned by a body or named by a claim.
+fn value_origin(
+    inout p: Parser,
+    in src: Slice[u8],
+    in values: ChunkSeq[u32],
+    in ty: Element
+) -> Option[Origin] {
+    if let Option::Some(v) = literal(inout p, in src, in ty) {
+        return Option::Some(Origin::Constant(v));
+    }
+    let name = value_name(inout p, in src)?;
+    if contains(in values, name) {
+        Option::Some(Origin::Argument(name))
+    } else {
+        Option::None
+    }
 }
 
 fn value_name(inout p: Parser, in src: Slice[u8]) -> Option[u32] {
@@ -75,7 +174,8 @@ fn read_claim(
     index: u32,
     slice: u32,
     in values: ChunkSeq[u32],
-    pre: Option[bool]
+    pre: Option[bool],
+    in ty: Element
 ) -> Option[ReadClaim] {
     let start = w32(in p.tokens.start, p.pos);
     if !take_word(inout p, in src, in POST) {
@@ -94,8 +194,33 @@ fn read_claim(
             bound
         },
     };
-    if !take_word(inout p, in src, in RESULT_NAME) || !words(inout p, in src, in "= ~ =") {
+    // `!result` claims the Boolean value false.
+    if ty.boolean && take_word(inout p, in src, in "!") {
+        if !take_word(inout p, in src, in RESULT_NAME) {
+            return Option::None;
+        }
+        let expected = Origin::Constant(FALSE_VALUE);
+        return Option::Some(ReadClaim {
+            in_bounds: inside,
+            expected: expected,
+            start: start,
+            end: p.last_end
+        });
+    }
+    if !take_word(inout p, in src, in RESULT_NAME)
+        || !(words(inout p, in src, in "= ~ =")
+            || (ty.concrete && take_word(inout p, in src, in "==")))
+    {
         return Option::None;
+    }
+    if let Option::Some(v) = literal(inout p, in src, in ty) {
+        let expected = Origin::Constant(v);
+        return Option::Some(ReadClaim {
+            in_bounds: inside,
+            expected: expected,
+            start: start,
+            end: p.last_end
+        });
     }
     let selected = value_name(inout p, in src)?;
     let expected = if selected == slice && inside {
@@ -114,7 +239,12 @@ fn read_claim(
     Option::Some(ReadClaim { in_bounds: inside, expected: expected, start: start, end: p.last_end })
 }
 
-fn arms(inout p: Parser, in src: Slice[u8], in values: ChunkSeq[u32]) -> Option[(Origin, Origin)] {
+fn arms(
+    inout p: Parser,
+    in src: Slice[u8],
+    in values: ChunkSeq[u32],
+    in ty: Element
+) -> Option[(Origin, Origin)] {
     let mut hit: Option[Origin] = Option::None;
     let mut miss: Option[Origin] = Option::None;
     while constructor(inout p, in src) {
@@ -137,13 +267,14 @@ fn arms(inout p: Parser, in src: Slice[u8], in values: ChunkSeq[u32]) -> Option[
         if !take_word(inout p, in src, in "=>") {
             return Option::None;
         }
-        let ret = value_name(inout p, in src)?;
-        let origin = if payload == Option::Some(ret) {
+        let saved = p.pos;
+        let saved_end = p.last_end;
+        let origin = if payload != Option::None && value_name(inout p, in src) == payload {
             Origin::Element
-        } else if contains(in values, ret) {
-            Origin::Argument(ret)
         } else {
-            return Option::None;
+            p.pos = saved;
+            p.last_end = saved_end;
+            value_origin(inout p, in src, in values, in ty)?
         };
         if some {
             hit = Option::Some(origin);
@@ -219,20 +350,22 @@ pub fn check(
     let fn_start = w32(in p.tokens.start, p.pos);
     let fn_end = token_end(in p.tokens, p.pos);
     advance(inout p);
-    if !take_word(inout p, in src, in "[")
-        || spells(in p, in src, in SLICE)
-        || spells(in p, in src, in OPTION)
-    {
-        return Option::None;
+    let generic = take_word(inout p, in src, in "[");
+    let mut ty = Element { symbol: 0, concrete: !generic, boolean: false };
+    if generic {
+        if spells(in p, in src, in SLICE) || spells(in p, in src, in OPTION) {
+            return Option::None;
+        }
+        ty.symbol = symbol(inout p, k_upper())?;
+        if !(take_word(inout p, in src, in ":")
+            && take_word(inout p, in src, in "mod")
+            && take_word(inout p, in src, in "copy")
+            && take_word(inout p, in src, in "]"))
+        {
+            return Option::None;
+        }
     }
-    let ty = symbol(inout p, k_upper())?;
-    if !(take_word(inout p, in src, in ":")
-        && take_word(inout p, in src, in "mod")
-        && take_word(inout p, in src, in "copy")
-        && take_word(inout p, in src, in "]")
-        && take_word(inout p, in src, in "(")
-        && take_word(inout p, in src, in "in"))
-    {
+    if !take_word(inout p, in src, in "(") || !take_word(inout p, in src, in "in") {
         return Option::None;
     }
     let slice = value_name(inout p, in src)?;
@@ -242,10 +375,16 @@ pub fn check(
     {
         return Option::None;
     }
-    if symbol(inout p, k_upper()) != Option::Some(ty)
-        || !take_word(inout p, in src, in "]")
-        || !take_word(inout p, in src, in ",")
-    {
+    if ty.concrete {
+        if !scalar(in p, in src) {
+            return Option::None;
+        }
+        ty.boolean = spells(in p, in src, in BOOL_TYPE);
+        ty.symbol = symbol(inout p, k_lower())?;
+    } else if !element_type(inout p, in ty) {
+        return Option::None;
+    }
+    if !take_word(inout p, in src, in "]") || !take_word(inout p, in src, in ",") {
         return Option::None;
     }
     let index = value_name(inout p, in src)?;
@@ -262,7 +401,7 @@ pub fn check(
             || value == slice
             || contains(in values, value)
             || !take_word(inout p, in src, in ":")
-            || symbol(inout p, k_upper()) != Option::Some(ty)
+            || !element_type(inout p, in ty)
         {
             return Option::None;
         }
@@ -270,7 +409,7 @@ pub fn check(
     }
     if !take_word(inout p, in src, in ")")
         || !take_word(inout p, in src, in "->")
-        || symbol(inout p, k_upper()) != Option::Some(ty)
+        || !element_type(inout p, in ty)
     {
         return Option::None;
     }
@@ -282,33 +421,52 @@ pub fn check(
     };
     let mut claims = ChunkSeq::new[ReadClaim]();
     while spells(in p, in src, in POST) {
-        claims.push(read_claim(inout p, in src, index, slice, in values, pre)?);
+        claims.push(read_claim(inout p, in src, index, slice, in values, pre, in ty)?);
     }
     let end = p.last_end;
-    if claims.len() == 0
-        || !take_word(inout p, in src, in "{")
-        || !take_word(inout p, in src, in "match")
-        || value_name(inout p, in src) != Option::Some(slice)
-    {
+    if claims.len() == 0 || !take_word(inout p, in src, in "{") {
         return Option::None;
     }
-    if !take_word(inout p, in src, in ".")
-        || !take_word(inout p, in src, in TRY_GET)
-        || !take_word(inout p, in src, in "(")
-    {
+    // The body reads the slice by a match or by `unwrap_or`, or a concrete
+    // body returns one value without reading it.
+    let matched = take_word(inout p, in src, in "match");
+    let mut unwrapped = false;
+    let (hit, miss, reading) = if matched {
+        if value_name(inout p, in src) != Option::Some(slice)
+            || !read_call(inout p, in src, index)
+        {
+            return Option::None;
+        }
+        if !take_word(inout p, in src, in "{") {
+            return Option::None;
+        }
+        let (hit, miss) = arms(inout p, in src, in values, in ty)?;
+        if !take_word(inout p, in src, in "}") {
+            return Option::None;
+        }
+        (hit, miss, true)
+    } else if ty.concrete && names(in p, slice) {
+        advance(inout p);
+        if !read_call(inout p, in src, index)
+            || !take_word(inout p, in src, in ".")
+            || !take_word(inout p, in src, in UNWRAP_OR)
+            || !take_word(inout p, in src, in "(")
+        {
+            return Option::None;
+        }
+        let miss = value_origin(inout p, in src, in values, in ty)?;
+        if !take_word(inout p, in src, in ")") {
+            return Option::None;
+        }
+        unwrapped = true;
+        (Origin::Element, miss, true)
+    } else if ty.concrete {
+        let only = value_origin(inout p, in src, in values, in ty)?;
+        (only, only, false)
+    } else {
         return Option::None;
-    }
-    if value_name(inout p, in src) != Option::Some(index)
-        || !take_word(inout p, in src, in ")")
-        || !take_word(inout p, in src, in "{")
-    {
-        return Option::None;
-    }
-    let (hit, miss) = arms(inout p, in src, in values)?;
-    if !take_word(inout p, in src, in "}")
-        || !take_word(inout p, in src, in "}")
-        || kind(in p) != k_eof()
-    {
+    };
+    if !take_word(inout p, in src, in "}") || kind(in p) != k_eof() {
         return Option::None;
     }
     if !all && !src[fn_start..fn_end].eq(in name.as_bytes()) {
@@ -321,14 +479,29 @@ pub fn check(
     let mut decline: u64 = 0;
     match lowered_from_source(in executable.as_str(), inout decline) {
         Option::Some(l) => {
-            if l.program.fn_count() != 1 || l.program.pool.len() != 1 {
-                return Option::Some(unlocated(INVALID));
+            // `unwrap_or` brings the standard library's Option methods into the
+            // lowered program. The declared function must still be the only one
+            // of its name.
+            let declared = src[fn_start..fn_end];
+            let mut copies = 0;
+            for i in 0..l.program.fn_count() {
+                if l.ctx.names.spells(l.program.function(i).name, in declared) {
+                    copies = wrapping_add(copies, 1);
+                }
             }
-            let op = l.program.pool_row(0);
-            if op.kind != PoolKind::MakeSeq
-                || !l.ctx.names.spells(op.label, in LOWERED_TRY_GET.as_bytes())
+            if copies != 1
+                || (!unwrapped && l.program.fn_count() != 1)
+                || l.program.pool.len() != (if reading { 1 } else { 0 })
             {
                 return Option::Some(unlocated(INVALID));
+            }
+            if reading {
+                let op = l.program.pool_row(0);
+                if op.kind != PoolKind::MakeSeq
+                    || !l.ctx.names.spells(op.label, in LOWERED_TRY_GET.as_bytes())
+                {
+                    return Option::Some(unlocated(INVALID));
+                }
             }
             if receipts.enabled {
                 let mut ir = ChunkSeq::new[u8]();

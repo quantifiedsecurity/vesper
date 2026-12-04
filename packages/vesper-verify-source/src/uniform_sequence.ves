@@ -7,9 +7,11 @@ use self::slice_word::CHUNK_SEQ;
 use @vesper/front::lex::{token_end, token_sym};
 use @vesper/front::util::w32;
 use @vesper/front::kinds::{k_eof, k_lower};
-use @vesper/coma::contract::{INVALID, REFUTED, VERIFIED};
+use @vesper/coma::contract::{check_with_receipts, INVALID, REFUTED, VERIFIED};
+use @vesper/coma::recipe::{formula_new, atom, assertion, assume};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
 use @vesper/check-lower-input::lowered_from_source;
-use @vesper/place-ir::PoolKind;
+use @vesper/place-ir::{PoolKind, dump_program};
 
 const ENSURES: Str = "ensures";
 const WORD_ELEMENT: Str = "u32";
@@ -194,6 +196,44 @@ fn body(
     Option::Some(Uniform { parameter_length: uses_length, parameter_value: uses_fill })
 }
 
+// The resize premise gives length L and, under the index guard, value V.
+// A claim shares a premise atom only when the body passed that parameter,
+// so a literal length or fill leaves an atom free and the claim is refuted.
+fn fill_obligation(
+    parameter_length: bool,
+    parameter_value: bool,
+    budget: u64,
+    inout receipts: Receipts
+) -> Option[u64] {
+    let mut f = formula_new();
+    let resized = atom(inout f)?;
+    let in_range = atom(inout f)?;
+    let filled = atom(inout f)?;
+    let claimed_length = if parameter_length {
+        resized
+    } else {
+        atom(inout f)?
+    };
+    let claimed_fill = if parameter_value {
+        filled
+    } else {
+        atom(inout f)?
+    };
+    let each_filled = assume(inout f, in_range, filled)?;
+    let premise = assertion(inout f, resized, each_filled)?;
+    let each_claimed = assume(inout f, in_range, claimed_fill)?;
+    let claim = assertion(inout f, claimed_length, each_claimed)?;
+    Option::Some(check_with_receipts(
+        in f.tags,
+        in f.a,
+        in f.b,
+        premise,
+        claim,
+        budget,
+        inout receipts
+    ))
+}
+
 // Only a single complete function may enter this rule. In particular no
 // surrounding declaration can replace the builtin type or its methods.
 pub fn check(
@@ -202,7 +242,9 @@ pub fn check(
     in name: Str,
     all: bool,
     emit: bool,
-    inout output: ChunkSeq[u8]
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts
 ) -> Option[Report] {
     let visible = take_word(inout p, in src, in "pub");
     if !take_word(inout p, in src, in "fn") || kind(in p) != k_lower() {
@@ -290,9 +332,31 @@ pub fn check(
             {
                 return Option::Some(unlocated(INVALID));
             }
+            if receipts.enabled {
+                let mut ir = ChunkSeq::new[u8]();
+                dump_program(in l.program, in l.ctx.types, in l.ctx.names, inout ir);
+                bind_program(inout receipts, in ir.as_slice());
+            }
         },
         Option::None =>
             return Option::Some(Report { status: INVALID, start: fn_start, end: fn_end }),
+    }
+    if receipts.enabled {
+        let status = fill_obligation(
+            state.parameter_length,
+            state.parameter_value,
+            budget,
+            inout receipts
+        )
+            .unwrap_or(INVALID);
+        if status != VERIFIED {
+            let length_wrong = status == REFUTED && !state.parameter_length;
+            return Option::Some(Report {
+                status: status,
+                start: if length_wrong { start } else { start_fill },
+                end: if length_wrong { end_length } else { end_fill }
+            });
+        }
     }
     // With no preconditions, n=1 witnesses a wrong constant length; n=1
     // and a different element witness a wrong constant fill at index zero.

@@ -10,7 +10,9 @@ use self::boolean_contract::{
 };
 use self::pact_contract::symbol;
 use @vesper/check-collect::checked_collects_clean;
-use @vesper/coma::contract::VERIFIED;
+use @vesper/coma::contract::{check_with_receipts, INVALID, VERIFIED};
+use @vesper/coma::recipe::{Formula, formula_new, atom, assume, branch};
+use @vesper/coma::receipt_stream::Receipts;
 use @vesper/front::kinds::{
     k_lower, k_upper, k_dot, k_l_paren, k_r_paren, k_and, k_or, k_eq_eq, k_eof, k_l_brace
 };
@@ -126,13 +128,49 @@ fn guard(
     true
 }
 
+fn either(inout f: Formula, left: u64, right: u64, always: u64) -> Option[u64] {
+    branch(inout f, left, always, right)
+}
+
+// One case per evaluation edge of the lookup. EOF returns the sentinel. A hit
+// instantiates the existential at the cursor, whose substituted guard is the
+// tested guard. A tail call returns the recursive result, which satisfies the
+// claim by the induction hypothesis.
+fn lookup_obligation(budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut f = formula_new();
+    let at_end = atom(inout f)?;
+    let hit = atom(inout f)?;
+    let sentinel = atom(inout f)?;
+    let witnessed = atom(inout f)?;
+    let hypothesis = atom(inout f)?;
+    let always = assume(inout f, at_end, at_end)?;
+    let end_claim = either(inout f, sentinel, witnessed, always)?;
+    let end_case = assume(inout f, sentinel, end_claim)?;
+    let hit_claim = either(inout f, sentinel, hit, always)?;
+    let hit_case = assume(inout f, hit, hit_claim)?;
+    let tail_case = assume(inout f, hypothesis, hypothesis)?;
+    let search = branch(inout f, hit, hit_case, tail_case)?;
+    let correctness = branch(inout f, at_end, end_case, search)?;
+    Option::Some(check_with_receipts(
+        in f.tags,
+        in f.a,
+        in f.b,
+        always,
+        correctness,
+        budget,
+        inout receipts
+    ))
+}
+
 pub fn check(
     inout p: Parser,
     in src: Slice[u8],
     in name: Str,
     all: bool,
     emit: bool,
-    inout output: ChunkSeq[u8]
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts
 ) -> Option[Report] {
     take_word(inout p, in src, in "pub");
     if !take_word(inout p, in src, in "fn") || (!all && !spells(in p, in src, in name)) {
@@ -264,6 +302,12 @@ pub fn check(
         || !self::ghost_linear::ordinary_checked(in executable.as_str())
     {
         return Option::None;
+    }
+    if receipts.enabled {
+        let status = lookup_obligation(budget, inout receipts).unwrap_or(INVALID);
+        if status != VERIFIED {
+            return Option::Some(Report { status: status, start: start, end: end });
+        }
     }
     if emit {
         output.extend(in erased.as_slice());

@@ -9,7 +9,7 @@
 // from every clause.
 use self::boolean_contract::{
     Parser, Report, signature_head, unlocated, advance, kind, take, take_word, token_spells,
-    REQUIRES, ENSURES, BOOL_TYPE, UNIT_TYPE
+    REQUIRES, ENSURES, RESULT, BOOL_TYPE, UNIT_TYPE
 };
 use self::integer_contract::{INT_TYPE, MAX_NESTING, MAX_LITERAL_DIGITS};
 use self::linear_integer::{Row, copy_row, contradiction};
@@ -36,6 +36,18 @@ const BORROWED: Str = "in";
 const MAX_CASES: u64 = 1024;
 // Bound the refinement tree of one obligation.
 const MAX_BRANCHES: u64 = 4096;
+// The machine words an executable classifier may take, with their ranges.
+const U8_TYPE: Str = "u8";
+const U16_TYPE: Str = "u16";
+const U32_TYPE: Str = "u32";
+const U64_TYPE: Str = "u64";
+const I64_TYPE: Str = "i64";
+const U8_MAX: Str = "255";
+const U16_MAX: Str = "65535";
+const U32_MAX: Str = "4294967295";
+const U64_MAX: Str = "18446744073709551615";
+const I64_MAX: Str = "9223372036854775807";
+const I64_MIN_MAGNITUDE: Str = "9223372036854775808";
 
 struct Conjunct {
     rows: ChunkSeq[Row]
@@ -63,9 +75,23 @@ struct Value {
     fails: Cases
 }
 
+// Executable checking also resolves zero-argument helpers to their literal
+// values, admits only literals within the parameter type, and reads result
+// as the last column inside a postcondition.
 struct Scope {
     columns: u64,
-    booleans: ChunkSeq[bool]
+    booleans: ChunkSeq[bool],
+    helpers: ChunkSeq[u32],
+    helper_values: ChunkSeq[Int],
+    bounded: bool,
+    low: Int,
+    high: Int,
+    result: bool
+}
+
+struct Bounds {
+    low: Int,
+    high: Int
 }
 
 struct Goal {
@@ -521,15 +547,35 @@ fn comparison(inout p: Parser, in src: Slice[u8], in scope: Scope, depth: u64) -
     }
     advance(inout p);
     let right = sum(inout p, in src, in scope, depth)?;
-    // Comparisons do not chain, and compare only integers.
-    if left.proposition
-        || right.proposition
-        || (comparison_kind(kind(in p)) && !arrow_at(in p, p.pos))
-    {
+    // Comparisons do not chain. Two propositions compare only for equality.
+    if comparison_kind(kind(in p)) && !arrow_at(in p, p.pos) {
+        return Option::None;
+    }
+    if left.proposition && right.proposition && (op == k_eq_eq() || op == k_ne()) {
+        return Option::Some(equivalence(scope.columns, op == k_eq_eq(), in left, in right));
+    }
+    if left.proposition || right.proposition {
         return Option::None;
     }
     let d = combine(in left.linear, in right.linear, in from_i64(-1))?;
     compared(scope.columns, op, in d)
+}
+
+// Where two propositions agree, or differ when not equal.
+fn equivalence(columns: u64, equal: bool, in left: Value, in right: Value) -> Value {
+    let same = either(
+        in both(in left.holds, in right.holds),
+        in both(in left.fails, in right.fails)
+    );
+    let differ = either(
+        in both(in left.holds, in right.fails),
+        in both(in left.fails, in right.holds)
+    );
+    if equal {
+        proposition(columns, sink same, sink differ)
+    } else {
+        proposition(columns, sink differ, sink same)
+    }
 }
 
 fn sum(inout p: Parser, in src: Slice[u8], in scope: Scope, depth: u64) -> Option[Value] {
@@ -577,6 +623,14 @@ fn prefix(inout p: Parser, in src: Slice[u8], in scope: Scope, depth: u64) -> Op
     primary(inout p, in src, in scope, depth)
 }
 
+// A bool column is true at least 1 and false at most 0.
+fn flag(columns: u64, column: u64) -> Option[Value] {
+    let unit = variable(columns, column);
+    let holds = one_row(row(in unit, true, true)?);
+    let fails = one_row(row(in unit, false, false)?);
+    Option::Some(proposition(columns, sink holds, sink fails))
+}
+
 fn primary(inout p: Parser, in src: Slice[u8], in scope: Scope, depth: u64) -> Option[Value] {
     let k = kind(in p);
     if k == k_true() || k == k_false() {
@@ -590,7 +644,10 @@ fn primary(inout p: Parser, in src: Slice[u8], in scope: Scope, depth: u64) -> O
             return Option::None;
         }
         let value = from_decimal(in src[start..end])?;
-        if limb_count(in value) > MAX_INPUT_LIMBS {
+        if limb_count(in value) > MAX_INPUT_LIMBS
+            || (scope.bounded
+                && (compare(in value, in scope.low) < 0 || compare(in value, in scope.high) > 0))
+        {
             return Option::None;
         }
         advance(inout p);
@@ -598,17 +655,36 @@ fn primary(inout p: Parser, in src: Slice[u8], in scope: Scope, depth: u64) -> O
     }
     if k == k_lower() {
         let symbol = token_sym(in p.tokens, p.pos);
+        if scope.result && spells_at(in p, p.pos, in src, in RESULT) {
+            advance(inout p);
+            return flag(scope.columns, wrapping_sub(scope.columns, 1));
+        }
+        let call = next(in p, p.pos);
+        if kind_at(in p, call) == k_l_paren() {
+            if kind_at(in p, next(in p, call)) != k_r_paren() {
+                return Option::None;
+            }
+            for h in 0..scope.helpers.len() {
+                if scope.helpers.try_get(h) == Option::Some(symbol) {
+                    let value = match scope.helper_values.try_get(h) {
+                        Option::Some(v) => copy_int(in v),
+                        Option::None => return Option::None,
+                    };
+                    advance(inout p);
+                    advance(inout p);
+                    advance(inout p);
+                    return Option::Some(term(constant(scope.columns, sink value)));
+                }
+            }
+            return Option::None;
+        }
         for column in 0..p.params.len() {
             if p.params.try_get(column) == Option::Some(symbol) {
                 advance(inout p);
-                let unit = variable(scope.columns, column);
                 if !scope.booleans.try_get(column).unwrap_or(false) {
-                    return Option::Some(term(sink unit));
+                    return Option::Some(term(variable(scope.columns, column)));
                 }
-                // True is the column at least 1 and false at most 0.
-                let holds = one_row(row(in unit, true, true)?);
-                let fails = one_row(row(in unit, false, false)?);
-                return Option::Some(proposition(scope.columns, sink holds, sink fails));
+                return flag(scope.columns, column);
             }
         }
         return Option::None;
@@ -1057,6 +1133,433 @@ fn decide(
     refine(inout search, inout rows, in alternatives, in vc, inout receipts)
 }
 
+fn word_range(in spelling: Slice[u8]) -> Option[Bounds] {
+    let high = if spelling.eq(in U8_TYPE.as_bytes()) {
+        U8_MAX
+    } else if spelling.eq(in U16_TYPE.as_bytes()) {
+        U16_MAX
+    } else if spelling.eq(in U32_TYPE.as_bytes()) {
+        U32_MAX
+    } else if spelling.eq(in U64_TYPE.as_bytes()) {
+        U64_MAX
+    } else if spelling.eq(in I64_TYPE.as_bytes()) {
+        I64_MAX
+    } else {
+        return Option::None;
+    };
+    let low = if spelling.eq(in I64_TYPE.as_bytes()) {
+        subtract(in zero(), in from_decimal(in I64_MIN_MAGNITUDE.as_bytes())?)
+    } else {
+        zero()
+    };
+    Option::Some(Bounds { low: low, high: from_decimal(in high.as_bytes())? })
+}
+
+fn span(in p: Parser, at: u64) -> (u64, u64) {
+    (w32(in p.tokens.start, at), token_end(in p.tokens, at))
+}
+
+// A token an executable classifier's clauses or body may hold: a parameter,
+// result inside a postcondition, a call of a zero-argument function, an
+// integer or bool literal, a comparison, a connective or a parenthesis.
+fn executable_token(
+    in p: Parser,
+    in src: Slice[u8],
+    at: u64,
+    in params: ChunkSeq[u32],
+    post: bool
+) -> bool {
+    let k = kind_at(in p, at);
+    if k == k_lower() {
+        if post && spells_at(in p, at, in src, in RESULT) {
+            return true;
+        }
+        let symbol = token_sym(in p.tokens, at);
+        for param in params {
+            if param == symbol {
+                return true;
+            }
+        }
+        let open = next(in p, at);
+        return kind_at(in p, open) == k_l_paren() && kind_at(in p, next(in p, open)) == k_r_paren();
+    }
+    k == k_int()
+        || comparison_kind(k)
+        || k == k_and()
+        || k == k_or()
+        || k == k_bang()
+        || k == k_true()
+        || k == k_false()
+        || k == k_l_paren()
+        || k == k_r_paren()
+}
+
+// Claim a function from machine-word parameters to bool whose body and
+// clauses compare those words with literals and zero-argument constants
+// and join the comparisons with connectives. No arithmetic can overflow.
+pub fn executable_detected(in p: Parser, in src: Slice[u8]) -> bool {
+    let mut i = p.pos;
+    if spells_at(in p, i, in src, in PUBLIC) {
+        i = next(in p, i);
+    }
+    if kind_at(in p, i) != k_fn() {
+        return false;
+    }
+    i = next(in p, i);
+    if kind_at(in p, i) != k_lower() {
+        return false;
+    }
+    i = next(in p, i);
+    if kind_at(in p, i) != k_l_paren() {
+        return false;
+    }
+    i = next(in p, i);
+    let mut params = ChunkSeq::new[u32]();
+    loop {
+        if kind_at(in p, i) != k_lower() || spells_at(in p, i, in src, in RESULT) {
+            return false;
+        }
+        params.push(token_sym(in p.tokens, i));
+        i = next(in p, i);
+        if kind_at(in p, i) != k_colon() {
+            return false;
+        }
+        i = next(in p, i);
+        let (from, to) = span(in p, i);
+        match word_range(in src[from..to]) {
+            Option::Some(_) => {},
+            Option::None => return false,
+        }
+        i = next(in p, i);
+        if kind_at(in p, i) != k_comma() {
+            break;
+        }
+        i = next(in p, i);
+    }
+    if kind_at(in p, i) != k_r_paren() {
+        return false;
+    }
+    i = next(in p, i);
+    if kind_at(in p, i) != k_arrow() {
+        return false;
+    }
+    i = next(in p, i);
+    if !spells_at(in p, i, in src, in BOOL_TYPE) {
+        return false;
+    }
+    i = next(in p, i);
+    let mut post = false;
+    let mut clauses = 0;
+    let mut goals = 0;
+    while kind_at(in p, i) != k_l_brace() {
+        if spells_at(in p, i, in src, in ENSURES) {
+            post = true;
+            clauses = wrapping_add(clauses, 1);
+            goals = wrapping_add(goals, 1);
+        } else if spells_at(in p, i, in src, in REQUIRES) {
+            post = false;
+            clauses = wrapping_add(clauses, 1);
+        } else if clauses == 0 || !executable_token(in p, in src, i, in params, post) {
+            return false;
+        }
+        i = next(in p, i);
+    }
+    if goals == 0 {
+        return false;
+    }
+    i = next(in p, i);
+    while kind_at(in p, i) != k_r_brace() {
+        if arrow_at(in p, i) || !executable_token(in p, in src, i, in params, false) {
+            return false;
+        }
+        i = next(in p, i);
+    }
+    true
+}
+
+// The top-level functions spelled fn name() -> word { literal }, with the
+// literal within the word's range. A name declared twice, or shadowed by a
+// parameter, is not resolved.
+fn constants(
+    in p: Parser,
+    in src: Slice[u8],
+    in word: Slice[u8],
+    in bounds: Bounds,
+    inout names: ChunkSeq[u32],
+    inout values: ChunkSeq[Int]
+) -> bool {
+    let mut depth: u64 = 0;
+    for i in 0..p.tokens.kind.len() {
+        let k = kind_at(in p, i);
+        if k == k_l_brace() {
+            depth = wrapping_add(depth, 1);
+        } else if k == k_r_brace() {
+            depth = wrapping_sub(depth, 1);
+        }
+        if depth != 0 || k != k_fn() {
+            continue;
+        }
+        let named = next(in p, i);
+        let open = next(in p, named);
+        let close = next(in p, open);
+        let arrow = next(in p, close);
+        let ty = next(in p, arrow);
+        let brace = next(in p, ty);
+        let literal = next(in p, brace);
+        let end = next(in p, literal);
+        if kind_at(in p, named) != k_lower()
+            || kind_at(in p, open) != k_l_paren()
+            || kind_at(in p, close) != k_r_paren()
+            || kind_at(in p, arrow) != k_arrow()
+            || kind_at(in p, brace) != k_l_brace()
+            || kind_at(in p, literal) != k_int()
+            || kind_at(in p, end) != k_r_brace()
+        {
+            continue;
+        }
+        let (from, to) = span(in p, ty);
+        if !src[from..to].eq(in word) {
+            continue;
+        }
+        let symbol = token_sym(in p.tokens, named);
+        for param in p.params {
+            if param == symbol {
+                return false;
+            }
+        }
+        for name in names {
+            if name == symbol {
+                return false;
+            }
+        }
+        let (from, to) = span(in p, literal);
+        if wrapping_sub(to, from) > MAX_LITERAL_DIGITS {
+            return false;
+        }
+        let value = match from_decimal(in src[from..to]) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if compare(in value, in bounds.low) < 0 || compare(in value, in bounds.high) > 0 {
+            return false;
+        }
+        names.push(symbol);
+        values.push(sink value);
+    }
+    true
+}
+
+// Check a claimed classifier. The result is a bool column tied to the body,
+// and each parameter column ranges over its word type.
+pub fn check_executable(
+    inout p: Parser,
+    in src: Slice[u8],
+    budget: u64,
+    inout erased: ChunkSeq[u8],
+    inout receipts: Receipts
+) -> (String, Report) {
+    let invalid = unlocated(INVALID);
+    let signature_start = w32(in p.tokens.start, p.pos);
+    let name = match signature_head(inout p, in src) {
+        Option::Some(value) => value,
+        Option::None => return (String::new(), invalid),
+    };
+    if !take(inout p, k_l_paren()) {
+        return (name, invalid);
+    }
+    let (word_start, word_end) = span(in p, next(in p, next(in p, p.pos)));
+    loop {
+        if kind(in p) != k_lower() || wrapping_add(p.params.len(), 1) >= MAX_COLUMNS {
+            return (name, invalid);
+        }
+        let symbol = token_sym(in p.tokens, p.pos);
+        for param in p.params {
+            if param == symbol {
+                return (name, invalid);
+            }
+        }
+        p.params.push(symbol);
+        advance(inout p);
+        if !take(inout p, k_colon()) {
+            return (name, invalid);
+        }
+        let (from, to) = span(in p, p.pos);
+        if !src[from..to].eq(in src[word_start..word_end]) {
+            return (name, invalid);
+        }
+        advance(inout p);
+        if !take(inout p, k_comma()) {
+            break;
+        }
+    }
+    if !take(inout p, k_r_paren())
+        || !take(inout p, k_arrow())
+        || !take_word(inout p, in src, in BOOL_TYPE)
+    {
+        return (name, invalid);
+    }
+    let word = src[word_start..word_end];
+    let bounds = match word_range(in word) {
+        Option::Some(v) => v,
+        Option::None => return (name, invalid),
+    };
+    let parameters = p.params.len();
+    let columns = wrapping_add(parameters, 1);
+    let mut booleans = ChunkSeq::new[bool]();
+    let mut domain = ChunkSeq::new[Row]();
+    for column in 0..parameters {
+        booleans.push(false);
+        let unit = variable(columns, column);
+        let above = match combine(
+            in unit,
+            in constant(columns, copy_int(in bounds.low)),
+            in from_i64(-1)
+        ) {
+            Option::Some(v) => v,
+            Option::None => return (name, invalid),
+        };
+        let below = match combine(
+            in unit,
+            in constant(columns, copy_int(in bounds.high)),
+            in from_i64(-1)
+        ) {
+            Option::Some(v) => v,
+            Option::None => return (name, invalid),
+        };
+        match row(in above, true, false) {
+            Option::Some(r) => domain.push(sink r),
+            Option::None => return (name, invalid),
+        }
+        match row(in below, false, false) {
+            Option::Some(r) => domain.push(sink r),
+            Option::None => return (name, invalid),
+        }
+    }
+    booleans.push(true);
+    domain.push(unit_row(columns, parameters, -1, 0));
+    domain.push(unit_row(columns, parameters, 1, 1));
+    let mut helpers = ChunkSeq::new[u32]();
+    let mut helper_values = ChunkSeq::new[Int]();
+    if !constants(in p, in src, in word, in bounds, inout helpers, inout helper_values) {
+        return (name, invalid);
+    }
+    let mut scope = Scope {
+        columns: columns,
+        booleans: booleans,
+        helpers: helpers,
+        helper_values: helper_values,
+        bounded: true,
+        low: copy_int(in bounds.low),
+        high: copy_int(in bounds.high),
+        result: false
+    };
+    let clauses_start = w32(in p.tokens.start, p.pos);
+    let mut clauses = ChunkSeq::new[Cases]();
+    let mut goals = ChunkSeq::new[Goal]();
+    loop {
+        let start = w32(in p.tokens.start, p.pos);
+        let post = take_word(inout p, in src, in ENSURES);
+        if !post && !take_word(inout p, in src, in REQUIRES) {
+            break;
+        }
+        scope.result = post;
+        let value = match implication(inout p, in src, in scope, 0) {
+            Option::Some(v) => v,
+            Option::None => return (name, invalid),
+        };
+        if !value.proposition {
+            return (name, invalid);
+        }
+        if post {
+            goals.push(Goal { fails: copy_cases(in value.fails), start: start, end: p.last_end });
+        } else {
+            clauses.push(copy_cases(in value.holds));
+        }
+    }
+    let body_byte = w32(in p.tokens.start, p.pos);
+    if goals.len() == 0 || !take(inout p, k_l_brace()) {
+        return (name, invalid);
+    }
+    scope.result = false;
+    let body = match implication(inout p, in src, in scope, 0) {
+        Option::Some(v) => v,
+        Option::None => return (name, invalid),
+    };
+    if !body.proposition || !take(inout p, k_r_brace()) {
+        return (name, invalid);
+    }
+    let answer = match flag(columns, parameters) {
+        Option::Some(v) => v,
+        Option::None => return (name, invalid),
+    };
+    let tied = equivalence(columns, true, in answer, in body);
+    clauses.push(copy_cases(in tied.holds));
+    let contract = src[signature_start..p.last_end];
+    let report = conclude(
+        columns,
+        in domain,
+        in clauses,
+        in goals,
+        in src,
+        in contract,
+        budget,
+        inout receipts
+    );
+    if report.status == VERIFIED {
+        self::boolean_contract::erase_span(inout erased, clauses_start, body_byte);
+    }
+    (name, report)
+}
+
+// Report vacuous when the hypotheses contradict, and otherwise each
+// postcondition in turn.
+fn conclude(
+    columns: u64,
+    in domain: ChunkSeq[Row],
+    in clauses: ChunkSeq[Cases],
+    in goals: ChunkSeq[Goal],
+    in src: Slice[u8],
+    in contract: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
+) -> Report {
+    for cases in clauses {
+        if cases.overflow {
+            return unlocated(UNKNOWN);
+        }
+    }
+    let status = decide(columns, in domain, in clauses, in contract, budget, inout receipts);
+    if status == VERIFIED {
+        return unlocated(VACUOUS);
+    }
+    if status != REFUTED {
+        return unlocated(UNKNOWN);
+    }
+    for goal in goals {
+        let status = if goal.fails.overflow {
+            UNKNOWN
+        } else {
+            let mut obligation = ChunkSeq::new[Cases]();
+            for cases in clauses {
+                obligation.push(copy_cases(in cases));
+            }
+            obligation.push(copy_cases(in goal.fails));
+            decide(
+                columns,
+                in domain,
+                in obligation,
+                in src[goal.start..goal.end],
+                budget,
+                inout receipts
+            )
+        };
+        if status != VERIFIED {
+            return Report { status: status, start: goal.start, end: goal.end };
+        }
+    }
+    unlocated(VERIFIED)
+}
+
 pub fn check_with_receipts(
     inout p: Parser,
     in src: Slice[u8],
@@ -1075,7 +1578,16 @@ pub fn check_with_receipts(
     } else {
         booleans.len()
     };
-    let scope = Scope { columns: columns, booleans: booleans };
+    let scope = Scope {
+        columns: columns,
+        booleans: booleans,
+        helpers: ChunkSeq::new[u32](),
+        helper_values: ChunkSeq::new[Int](),
+        bounded: false,
+        low: zero(),
+        high: zero(),
+        result: false
+    };
     // A bool column ranges over exactly 0 and 1.
     let mut domain = ChunkSeq::new[Row]();
     for column in 0..scope.booleans.len() {
@@ -1108,40 +1620,16 @@ pub fn check_with_receipts(
     if goals.len() == 0 || !take(inout p, k_l_brace()) || !take(inout p, k_r_brace()) {
         return (name, invalid);
     }
-    for cases in clauses {
-        if cases.overflow {
-            return (name, unlocated(UNKNOWN));
-        }
-    }
     let contract = src[signature_start..p.last_end];
-    let status = decide(columns, in domain, in clauses, in contract, budget, inout receipts);
-    if status == VERIFIED {
-        return (name, unlocated(VACUOUS));
-    }
-    if status != REFUTED {
-        return (name, unlocated(UNKNOWN));
-    }
-    for goal in goals {
-        let status = if goal.fails.overflow {
-            UNKNOWN
-        } else {
-            let mut obligation = ChunkSeq::new[Cases]();
-            for cases in clauses {
-                obligation.push(copy_cases(in cases));
-            }
-            obligation.push(copy_cases(in goal.fails));
-            decide(
-                columns,
-                in domain,
-                in obligation,
-                in src[goal.start..goal.end],
-                budget,
-                inout receipts
-            )
-        };
-        if status != VERIFIED {
-            return (name, Report { status: status, start: goal.start, end: goal.end });
-        }
-    }
-    (name, unlocated(VERIFIED))
+    let report = conclude(
+        columns,
+        in domain,
+        in clauses,
+        in goals,
+        in src,
+        in contract,
+        budget,
+        inout receipts
+    );
+    (name, report)
 }

@@ -16,6 +16,9 @@ use @vesper/front::util::w32;
 use self::record_layout::Name;
 use self::sequence_store::Operation;
 use @vesper/front::parse::integer_word;
+use self::linear_integer::{Row, contradiction};
+use @vesper/sundance::difference::Edge;
+use @vesper-std/verify::{Int, from_i64, from_u64, subtract};
 
 pub const UPDATED: Str = "updated";
 const INTRINSIC: Str = "wrapping_add";
@@ -219,6 +222,35 @@ fn update_obligation(
         budget,
         inout receipts
     ))
+}
+
+// One side of a nonzero difference between the two steps: no index makes
+// 0 * index <= bound when the bound is negative.
+fn constant_side(sink bound: Int, in vc: Slice[u8], budget: u64, inout receipts: Receipts) -> u64 {
+    let mut coefficients = ChunkSeq::new[Int]();
+    coefficients.push(from_i64(0));
+    let mut rows = ChunkSeq::new[Row]();
+    rows.push(Row { coefficients: coefficients, bound: bound });
+    let none = ChunkSeq::new[Edge]();
+    contradiction(1, in none, in rows, in Option::None, in vc, budget, inout receipts)
+}
+
+// Both returned indices add a step to the same index, so they agree when the
+// integer sums do. Each side of a nonzero difference must be contradictory.
+fn offset_obligation(
+    actual: u64,
+    expected: u64,
+    in vc: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
+) -> u64 {
+    let difference = subtract(in from_u64(actual), in from_u64(expected));
+    let below = subtract(in from_i64(-1), in difference);
+    let status = constant_side(sink below, in vc, budget, inout receipts);
+    if status != VERIFIED {
+        return status;
+    }
+    constant_side(subtract(in difference, in from_i64(1)), in vc, budget, inout receipts)
 }
 
 pub fn check(
@@ -465,7 +497,7 @@ pub fn check(
         },
         Option::None => return Option::Some(unlocated(INVALID)),
     }
-    if receipts.enabled && !returns_offset {
+    if receipts.enabled && actual_offset == expected_offset {
         if let WriteClaim::Updated(wanted, readback) = claim {
             let status = update_obligation(
                 in stores,
@@ -478,10 +510,25 @@ pub fn check(
                 inout receipts
             )
                 .unwrap_or(INVALID);
-            if emit && status == VERIFIED {
+            if status != VERIFIED {
+                return Option::Some(Report { status: status, start: first, end: first_end });
+            }
+            if returns_offset {
+                let status = offset_obligation(
+                    actual_offset,
+                    expected_offset,
+                    in src[second..end],
+                    budget,
+                    inout receipts
+                );
+                if status != VERIFIED {
+                    return Option::Some(Report { status: status, start: second, end: end });
+                }
+            }
+            if emit {
                 output.extend(in erased.as_slice());
             }
-            return Option::Some(Report { status: status, start: first, end: first_end });
+            return Option::Some(Report { status: VERIFIED, start: first, end: first_end });
         }
     }
     uncovered(inout receipts);
