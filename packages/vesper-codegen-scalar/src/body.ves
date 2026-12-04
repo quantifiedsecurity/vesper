@@ -4436,7 +4436,6 @@ impl Gen {
             // function even when the handler has a different result type.
             if self.nested_depth == 0
                 || n32(self.program.op(inc(i.a))) != self.exit_owner
-                || self.body_lane(self.exit_result) != LANE_I64
                 || !self.body_operand(in h, i.a, inout ops)
             {
                 return false;
@@ -4444,11 +4443,36 @@ impl Gen {
             let v = u64_at(in ops, 0);
             let vty = n32(u64_at(in h.vty, v));
             let default_lane = self.body_default(vty, self.exit_result);
-            if default_lane == 0 && self.body_lane(vty) != LANE_I64 {
-                return false;
+            if self.body_lane(self.exit_result) == LANE_PRODUCT {
+                // A struct result of the enclosing function, copied to its
+                // result pointer as a function's own `return` does
+                // (`INST_EXIT_SRET`); a small enum returned as words, or a
+                // value built elsewhere, is refused.
+                if self.exit_returned != 0
+                    || default_lane != 0
+                    || self.body_lane(vty) != LANE_PRODUCT
+                    || self.body_fused_at(v) != NONE64
+                {
+                    return false;
+                }
+                kind = INST_EXIT_SRET;
+                extra.push(self.body_product_size(self.exit_result));
+                let mut shape: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                if self.body_enum_shape(self.exit_result, inout shape) {
+                    extra.push(inc(shape.len()));
+                    extra.extend(in shape.as_slice());
+                } else {
+                    extra.push(0);
+                }
+            } else {
+                if self.body_lane(self.exit_result) != LANE_I64
+                    || (default_lane == 0 && self.body_lane(vty) != LANE_I64)
+                {
+                    return false;
+                }
+                kind = INST_EXIT;
+                extra.push(default_lane);
             }
-            kind = INST_EXIT;
-            extra.push(default_lane);
         } else if i.op == Op::Exit {
             if !self.body_operand(in h, i.a, inout ops) {
                 return false;
@@ -8869,6 +8893,7 @@ impl Gen {
         let h = self.body_header(f);
         self.exit_owner = f.name;
         self.exit_result = h.result;
+        self.exit_returned = self.enums.returns(fi);
         if !h.plain
             || h.captures != 0
             || f.bc == 0
