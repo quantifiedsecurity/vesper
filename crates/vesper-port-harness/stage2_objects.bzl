@@ -59,6 +59,7 @@ STAGE2_OBJECTS = [
     "hybrid_place_ir",
     "hybrid_stack_bound",
     "highlight",
+    "ignis",
     "silicon",
     "kinetic",
     "kit",
