@@ -17,6 +17,9 @@ unsafe extern "C" {
     fn vesper_fusion_fusion_check_handle(owner: i64, expected_owner: i64, index: i64, len: i64) -> i64;
     fn vesper_fusion_fusion_check_witness(words: *mut u64) -> i64;
     fn vesper_fusion_fusion_count_live_non_inputs(seen: *mut u64, is_input: *mut u64) -> i64;
+    fn vesper_fusion_fusion_dsp_biquad_check(b0: i64, b1: i64, b2: i64, a1: i64, a2: i64) -> i64;
+    fn vesper_fusion_fusion_dsp_in_range(p: i64, factors: *mut u64) -> i64;
+    fn vesper_fusion_fusion_dsp_run_chain(left: *mut u64, right: *mut u64, stages: *mut u64, params: *mut u64, out_left: *mut u64, out_right: *mut u64) -> i64;
     fn vesper_fusion_fusion_has_capacity(len: i64, max_len: i64) -> i64;
     fn vesper_fusion_fusion_parse_rewrites(text: *mut u64, mode: i64) -> i64;
     fn vesper_fusion_fusion_reachable(c0: *mut u64, c1: *mut u64, root: i64, seen: *mut u64) -> i64;
@@ -81,6 +84,33 @@ pub fn fusion_count_live_non_inputs(seen: &[u8], is_input: &[u8]) -> u64 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(seen, |view_seen| vesper_port_abi::with_slice(is_input, |view_is_input| unsafe { vesper_fusion_fusion_count_live_non_inputs(view_seen, view_is_input) }));
+    raw as u64
+}
+
+/// Calls `fusion_dsp_biquad_check` of the Vesper library `fusion` (`vesper_fusion_fusion_dsp_biquad_check`).
+pub fn fusion_dsp_biquad_check(b0: u32, b1: u32, b2: u32, a1: u32, a2: u32) -> u64 {
+    // SAFETY: `vesper_fusion_fusion_dsp_biquad_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_fusion_fusion_dsp_biquad_check(b0 as i64, b1 as i64, b2 as i64, a1 as i64, a2 as i64) };
+    raw as u64
+}
+
+/// Calls `fusion_dsp_in_range` of the Vesper library `fusion` (`vesper_fusion_fusion_dsp_in_range`).
+pub fn fusion_dsp_in_range(p: u32, factors: &[u32]) -> bool {
+    // SAFETY: `vesper_fusion_fusion_dsp_in_range` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(factors, |view_factors| unsafe { vesper_fusion_fusion_dsp_in_range(p as i64, view_factors) });
+    raw != 0
+}
+
+/// Calls `fusion_dsp_run_chain` of the Vesper library `fusion` (`vesper_fusion_fusion_dsp_run_chain`).
+pub fn fusion_dsp_run_chain(left: &[u32], right: &[u32], stages: &[u64], params: &[u32], out_left: &mut [u32], out_right: &mut [u32]) -> u64 {
+    // SAFETY: `vesper_fusion_fusion_dsp_run_chain` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(left, |view_left| vesper_port_abi::with_slice(right, |view_right| vesper_port_abi::with_slice(stages, |view_stages| vesper_port_abi::with_slice(params, |view_params| vesper_port_abi::with_slice_mut(out_left, |view_out_left| vesper_port_abi::with_slice_mut(out_right, |view_out_right| unsafe { vesper_fusion_fusion_dsp_run_chain(view_left, view_right, view_stages, view_params, view_out_left, view_out_right) }))))));
     raw as u64
 }
 

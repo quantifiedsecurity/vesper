@@ -1,0 +1,210 @@
+// Module dsp of @vesper/fusion (see lib.ves): the per-block kernel of the
+// fused DSP evaluator (`run_chain` of src/dsp.rs), the biquad stability
+// check (`Biquad::new`) and the normal-range test (`in_range`). An f32
+// crosses the boundary, and is stored in slices, as its bit pattern.
+//
+// The arithmetic keeps Rust's operation order, one rounded operation at a
+// time: `y = b0 x + s1; s1 = b1 x - a1 y + s2; s2 = b2 x - a2 y`.
+
+// Binary32 sign bit, exponent field in place, and trailing significand.
+const F32_ABS_MASK: u32 = 2147483647;
+const F32_EXP_MASK: u32 = 2139095040;
+const F32_MANT_BITS: u32 = 23;
+const F32_EXP_FIELD: u32 = 255;
+// Binary32 1.0 and the biquad's pole-radius bound.
+const F32_ONE_BITS: u32 = 1065353216;
+
+// The stage kinds of the stage words (`kind`, `a`, `b` per stage).
+// `Gains`: `a` left multipliers then `b` right multipliers, each applied in
+// order. `Cascade`: `a` biquad sections of `SECTION_WORDS` coefficient
+// words each: `b0 b1 b2 a1 a2`.
+const STAGE_GAINS: u64 = 0;
+const STAGE_CASCADE: u64 = 1;
+const STAGE_WORDS: u64 = 3;
+const SECTION_WORDS: u64 = 5;
+
+// `fusion_dsp_run_chain`'s answers.
+const CHAIN_OK: u64 = 0;
+const CHAIN_NON_FINITE: u64 = 1;
+const CHAIN_MALFORMED: u64 = 2;
+
+// `fusion_dsp_biquad_check`'s answers.
+const BIQUAD_OK: u64 = 0;
+const BIQUAD_NON_FINITE: u64 = 1;
+const BIQUAD_POLES: u64 = 2;
+
+fn word(in s: Slice[u32], i: u64) -> u32 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn word64(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn param(in s: Slice[u32], i: u64) -> f32 {
+    from_bits_f32(word(in s, i))
+}
+
+fn finite_bits(b: u32) -> bool {
+    (b & F32_EXP_MASK) != F32_EXP_MASK
+}
+
+fn is_finite(v: f32) -> bool {
+    finite_bits(to_bits_f32(v))
+}
+
+fn abs(v: f32) -> f32 {
+    from_bits_f32(to_bits_f32(v) & F32_ABS_MASK)
+}
+
+// A normal binary32: an exponent field that is neither 0 nor all ones.
+fn normal_bits(b: u32) -> bool {
+    let e: u32 = (b >> F32_MANT_BITS) & F32_EXP_FIELD;
+    e != 0 && e != F32_EXP_FIELD
+}
+
+// `in_range(p, factors)`: a product of nonzero factors is usable when it is
+// finite and normal (a zero factor gives an exact zero).
+pub fn dsp_in_range(p: u32, in factors: Slice[u32]) -> bool {
+    if !finite_bits(p) {
+        return false;
+    }
+    if normal_bits(p) {
+        return true;
+    }
+    if from_bits_f32(p) != 0.0 {
+        return false;
+    }
+    for i in 0..factors.len() {
+        if from_bits_f32(word(in factors, i)) == 0.0 {
+            return true;
+        }
+    }
+    false
+}
+
+// `Biquad::new`'s validation: every coefficient finite, then the stability
+// triangle `|a2| < 1`, `|a1| < 1 + a2`.
+pub fn dsp_biquad_check(b0: u32, b1: u32, b2: u32, a1: u32, a2: u32) -> u64 {
+    if !finite_bits(b0) || !finite_bits(b1) || !finite_bits(b2) {
+        return BIQUAD_NON_FINITE;
+    }
+    if !finite_bits(a1) || !finite_bits(a2) {
+        return BIQUAD_NON_FINITE;
+    }
+    let one: f32 = from_bits_f32(F32_ONE_BITS);
+    let p1: f32 = from_bits_f32(a1);
+    let p2: f32 = from_bits_f32(a2);
+    if abs(p2) < one && abs(p1) < one + p2 {
+        return BIQUAD_OK;
+    }
+    BIQUAD_POLES
+}
+
+// One loop over the block `left`, `right`: each sample passes through every
+// stage before the next sample is read (`run_chain`). `out_left` and
+// `out_right` take the results. Answers `CHAIN_NON_FINITE` at the first
+// sample a stage turns non-finite, and `CHAIN_MALFORMED` for stage words or
+// parameters that do not fit their lists (the Rust caller builds them, so
+// that is a bug, not an input).
+pub fn dsp_run_chain(
+    in left: Slice[u32],
+    in right: Slice[u32],
+    in stages: Slice[u64],
+    in params: Slice[u32],
+    inout out_left: Slice[u32],
+    inout out_right: Slice[u32]
+) -> u64 {
+    let n: u64 = left.len();
+    if right.len() != n || out_left.len() != n || out_right.len() != n {
+        return CHAIN_MALFORMED;
+    }
+    let stage_count: u64 = stages.len() / STAGE_WORDS;
+    // The sections of every stage, and the parameter words the stages read.
+    let mut needed: u64 = 0;
+    for k in 0..stage_count {
+        let base: u64 = wrapping_mul(k, STAGE_WORDS);
+        let kind: u64 = word64(in stages, base);
+        let a: u64 = word64(in stages, wrapping_add(base, 1));
+        let b: u64 = word64(in stages, wrapping_add(base, 2));
+        if kind == STAGE_GAINS {
+            needed = wrapping_add(needed, wrapping_add(a, b));
+        } else if kind == STAGE_CASCADE {
+            needed = wrapping_add(needed, wrapping_mul(a, SECTION_WORDS));
+        } else {
+            return CHAIN_MALFORMED;
+        }
+    }
+    if needed > params.len() {
+        return CHAIN_MALFORMED;
+    }
+    let zero: f32 = 0.0;
+    let _l = out_left.try_copy_from(0, in left);
+    let _r = out_right.try_copy_from(0, in right);
+    // Stage by stage over the whole block. Each sample sees the same
+    // operations in the same order as in a sample-by-sample loop (a
+    // section's state depends only on its own inputs, in time order), and
+    // the finiteness check after each stage covers every sample.
+    let mut at: u64 = 0;
+    for k in 0..stage_count {
+        let base: u64 = wrapping_mul(k, STAGE_WORDS);
+        let kind: u64 = word64(in stages, base);
+        let a: u64 = word64(in stages, wrapping_add(base, 1));
+        let b: u64 = word64(in stages, wrapping_add(base, 2));
+        if kind == STAGE_GAINS {
+            for i in 0..a {
+                let g: f32 = param(in params, wrapping_add(at, i));
+                for t in 0..n {
+                    out_left
+                        .try_fill(t, wrapping_add(t, 1), to_bits_f32(param(in out_left, t) * g));
+                }
+            }
+            at = wrapping_add(at, a);
+            for i in 0..b {
+                let g: f32 = param(in params, wrapping_add(at, i));
+                for t in 0..n {
+                    out_right
+                        .try_fill(t, wrapping_add(t, 1), to_bits_f32(param(in out_right, t) * g));
+                }
+            }
+            at = wrapping_add(at, b);
+        } else {
+            for _i in 0..a {
+                let b0: f32 = param(in params, at);
+                let b1: f32 = param(in params, wrapping_add(at, 1));
+                let b2: f32 = param(in params, wrapping_add(at, 2));
+                let a1: f32 = param(in params, wrapping_add(at, 3));
+                let a2: f32 = param(in params, wrapping_add(at, 4));
+                let mut s1l: f32 = zero;
+                let mut s2l: f32 = zero;
+                let mut s1r: f32 = zero;
+                let mut s2r: f32 = zero;
+                for t in 0..n {
+                    let xl: f32 = param(in out_left, t);
+                    let yl: f32 = b0 * xl + s1l;
+                    s1l = b1 * xl - a1 * yl + s2l;
+                    s2l = b2 * xl - a2 * yl;
+                    out_left.try_fill(t, wrapping_add(t, 1), to_bits_f32(yl));
+                    let xr: f32 = param(in out_right, t);
+                    let yr: f32 = b0 * xr + s1r;
+                    s1r = b1 * xr - a1 * yr + s2r;
+                    s2r = b2 * xr - a2 * yr;
+                    out_right.try_fill(t, wrapping_add(t, 1), to_bits_f32(yr));
+                }
+                at = wrapping_add(at, SECTION_WORDS);
+            }
+        }
+        for t in 0..n {
+            if !(is_finite(param(in out_left, t)) && is_finite(param(in out_right, t))) {
+                return CHAIN_NON_FINITE;
+            }
+        }
+    }
+    CHAIN_OK
+}

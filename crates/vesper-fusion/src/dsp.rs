@@ -94,6 +94,18 @@ const NODE_PREFIX: &str = "s";
 /// Relative tolerance of [`filter_tolerance`].
 const FILTER_TOLERANCE: f32 = 1e-4;
 
+/// `fusion_dsp_biquad_check`'s answers (dsp.ves).
+const BIQUAD_NON_FINITE: u64 = 1;
+const BIQUAD_OK: u64 = 0;
+
+/// `fusion_dsp_run_chain`'s answers and the stage encoding of its words
+/// (dsp.ves): `(kind, a, b)` per stage; a `Gains` stage's `a` left then `b`
+/// right multipliers, a `Cascade` stage's `a` sections of `b0 b1 b2 a1 a2`.
+const CHAIN_OK: u64 = 0;
+const CHAIN_NON_FINITE: u64 = 1;
+const STAGE_GAINS: u64 = 0;
+const STAGE_CASCADE: u64 = 1;
+
 /// Names of the rewrites of [`RULES`], in order (each has a lemma in
 /// [`crate::RULE_LEMMAS`]).
 pub const REWRITE_NAMES: &[&str] = &[
@@ -131,34 +143,23 @@ impl Biquad {
     /// Validates finiteness and the stability triangle
     /// `|a2| < 1`, `|a1| < 1 + a2` (both poles strictly inside the unit circle).
     pub fn new(b: [f32; 3], a: [f32; 2]) -> Result<Self, Error> {
-        if b.iter().chain(&a).any(|v| !v.is_finite()) {
-            return Err(Error::NonFinite);
+        match crate::binding::fusion_dsp_biquad_check(
+            b[0].to_bits(),
+            b[1].to_bits(),
+            b[2].to_bits(),
+            a[0].to_bits(),
+            a[1].to_bits(),
+        ) {
+            BIQUAD_OK => Ok(Self { b, a }),
+            BIQUAD_NON_FINITE => Err(Error::NonFinite),
+            _ => Err(Error::Parameter("biquad poles outside the unit circle")),
         }
-        if !(a[1].abs() < 1.0 && a[0].abs() < 1.0 + a[1]) {
-            return Err(Error::Parameter("biquad poles outside the unit circle"));
-        }
-        Ok(Self { b, a })
     }
     fn scaled(self, g: f32) -> Self {
         Self {
             b: [self.b[0] * g, self.b[1] * g, self.b[2] * g],
             a: self.a,
         }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct Section {
-    s1: f32,
-    s2: f32,
-}
-
-impl Section {
-    fn tick(&mut self, c: &Biquad, x: f32) -> f32 {
-        let y = c.b[0] * x + self.s1;
-        self.s1 = c.b[1] * x - c.a[0] * y + self.s2;
-        self.s2 = c.b[2] * x - c.a[1] * y;
-        y
     }
 }
 
@@ -418,8 +419,7 @@ impl DspGraph {
                 }
                 Op::Biquad(p, s) => {
                     let c = self.params.sections[*p];
-                    let (mut left, mut right) = (Section::default(), Section::default());
-                    map(get(*s), |l, r| (left.tick(&c, l), right.tick(&c, r)))?
+                    run_chain(get(*s), &[Stage::Cascade(vec![c])])?
                 }
                 Op::Mix(a, b) => {
                     let (a, b) = (get(*a), get(*b));
@@ -814,48 +814,51 @@ impl FusedDsp {
 /// A product of nonzero factors is usable when it is finite and normal (a
 /// zero factor gives an exact zero).
 fn in_range(p: f32, factors: &[f32]) -> bool {
-    p.is_finite() && (p.is_normal() || (p == 0.0 && factors.contains(&0.0)))
+    let bits: Vec<u32> = factors.iter().map(|f| f.to_bits()).collect();
+    crate::binding::fusion_dsp_in_range(p.to_bits(), &bits)
 }
 
 /// One loop over the block; each sample passes through every stage before
 /// the next sample is read.
 fn run_chain(input: &Stereo, stages: &[Stage]) -> Result<Stereo, Error> {
-    let mut state: Vec<Vec<(Section, Section)>> = stages
-        .iter()
-        .map(|s| match s {
-            Stage::Cascade(cs) => vec![(Section::default(), Section::default()); cs.len()],
-            Stage::Gains(..) => Vec::new(),
-        })
-        .collect();
-    let n = input.left.len();
-    let (mut left, mut right) = (Vec::with_capacity(n), Vec::with_capacity(n));
-    for t in 0..n {
-        let (mut l, mut r) = (input.left[t], input.right[t]);
-        for (stage, state) in stages.iter().zip(&mut state) {
-            match stage {
-                Stage::Gains(gl, gr) => {
-                    for g in gl {
-                        l *= g;
-                    }
-                    for g in gr {
-                        r *= g;
-                    }
-                }
-                Stage::Cascade(cs) => {
-                    for (c, (sl, sr)) in cs.iter().zip(state.iter_mut()) {
-                        l = sl.tick(c, l);
-                        r = sr.tick(c, r);
-                    }
-                }
+    let mut words: Vec<u64> = Vec::new();
+    let mut params: Vec<u32> = Vec::new();
+    for stage in stages {
+        match stage {
+            Stage::Gains(gl, gr) => {
+                words.extend([STAGE_GAINS, gl.len() as u64, gr.len() as u64]);
+                params.extend(gl.iter().chain(gr).map(|g| g.to_bits()));
             }
-            if !(l.is_finite() && r.is_finite()) {
-                return Err(Error::NonFinite);
+            Stage::Cascade(cs) => {
+                words.extend([STAGE_CASCADE, cs.len() as u64, 0]);
+                for c in cs {
+                    params.extend(c.b.iter().chain(&c.a).map(|v| v.to_bits()));
+                }
             }
         }
-        left.push(l);
-        right.push(r);
     }
-    Ok(Stereo { left, right })
+    let bits = |s: &[f32]| s.iter().map(|v| v.to_bits()).collect::<Vec<u32>>();
+    let (left_in, right_in) = (bits(&input.left), bits(&input.right));
+    let n = input.left.len();
+    let (mut left_out, mut right_out) = (vec![0u32; n], vec![0u32; n]);
+    let status = crate::binding::fusion_dsp_run_chain(
+        &left_in,
+        &right_in,
+        &words,
+        &params,
+        &mut left_out,
+        &mut right_out,
+    );
+    match status {
+        CHAIN_OK => {}
+        CHAIN_NON_FINITE => return Err(Error::NonFinite),
+        other => panic!("fusion_dsp_run_chain: malformed chain ({other})"),
+    }
+    let floats = |s: Vec<u32>| s.into_iter().map(f32::from_bits).collect::<Vec<f32>>();
+    Ok(Stereo {
+        left: floats(left_out),
+        right: floats(right_out),
+    })
 }
 
 /// Tolerance for chains of gain, pan and mix stages only: with `k` rounded
@@ -874,4 +877,277 @@ pub fn gain_tolerance(k: usize, magnitude: f32) -> f32 {
 /// most 4096 samples, the regime the tests exercise, not derived in general.
 pub fn filter_tolerance(peak: f32) -> f32 {
     FILTER_TOLERANCE * peak.max(1.0)
+}
+
+/// The Rust evaluator `run_chain` replaced, as the differential reference
+/// and the ABBA baseline of `fusion_dsp_run_chain`.
+#[cfg(test)]
+mod port_differential {
+    use super::*;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    #[derive(Clone, Copy, Debug, Default)]
+    struct RefSection {
+        s1: f32,
+        s2: f32,
+    }
+
+    impl RefSection {
+        fn tick(&mut self, c: &Biquad, x: f32) -> f32 {
+            let y = c.b[0] * x + self.s1;
+            self.s1 = c.b[1] * x - c.a[0] * y + self.s2;
+            self.s2 = c.b[2] * x - c.a[1] * y;
+            y
+        }
+    }
+
+    fn reference_run_chain(input: &Stereo, stages: &[Stage]) -> Result<Stereo, Error> {
+        let mut state: Vec<Vec<(RefSection, RefSection)>> = stages
+            .iter()
+            .map(|s| match s {
+                Stage::Cascade(cs) => {
+                    vec![(RefSection::default(), RefSection::default()); cs.len()]
+                }
+                Stage::Gains(..) => Vec::new(),
+            })
+            .collect();
+        let n = input.left.len();
+        let (mut left, mut right) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        for t in 0..n {
+            let (mut l, mut r) = (input.left[t], input.right[t]);
+            for (stage, state) in stages.iter().zip(&mut state) {
+                match stage {
+                    Stage::Gains(gl, gr) => {
+                        for g in gl {
+                            l *= g;
+                        }
+                        for g in gr {
+                            r *= g;
+                        }
+                    }
+                    Stage::Cascade(cs) => {
+                        for (c, (sl, sr)) in cs.iter().zip(state.iter_mut()) {
+                            l = sl.tick(c, l);
+                            r = sr.tick(c, r);
+                        }
+                    }
+                }
+                if !(l.is_finite() && r.is_finite()) {
+                    return Err(Error::NonFinite);
+                }
+            }
+            left.push(l);
+            right.push(r);
+        }
+        Ok(Stereo { left, right })
+    }
+
+    fn reference_in_range(p: f32, factors: &[f32]) -> bool {
+        p.is_finite() && (p.is_normal() || (p == 0.0 && factors.contains(&0.0)))
+    }
+
+    fn reference_biquad(b: [f32; 3], a: [f32; 2]) -> Result<(), Error> {
+        if b.iter().chain(&a).any(|v| !v.is_finite()) {
+            return Err(Error::NonFinite);
+        }
+        if !(a[1].abs() < 1.0 && a[0].abs() < 1.0 + a[1]) {
+            return Err(Error::Parameter("biquad poles outside the unit circle"));
+        }
+        Ok(())
+    }
+
+    /// A deterministic generator (xorshift64*), so a failing case replays.
+    struct Rng(u64);
+    const RNG_MUL: u64 = 0x2545_F491_4F6C_DD1D;
+    const RNG_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(RNG_MUL)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        /// An f32 from the interesting classes: ordinary, tiny, huge,
+        /// zero, subnormal, infinite and NaN values.
+        fn float(&mut self) -> f32 {
+            match self.below(FLOAT_CLASSES) {
+                0 => 0.0,
+                1 => -0.0,
+                2 => f32::from_bits(self.next() as u32 & SUBNORMAL_MASK),
+                3 => f32::MAX / (1 + self.below(4)) as f32,
+                4 => f32::INFINITY,
+                5 => f32::NAN,
+                6 => f32::MIN_POSITIVE * (1 + self.below(8)) as f32,
+                _ => (self.next() as i32 as f32) / (i32::MAX as f32),
+            }
+        }
+    }
+    const FLOAT_CLASSES: u64 = 12;
+    const SUBNORMAL_MASK: u32 = 0x807F_FFFF;
+    const MAX_BLOCK: u64 = 40;
+    const MAX_STAGES: u64 = 5;
+    const MAX_FACTORS: u64 = 3;
+    const MAX_SECTIONS: u64 = 3;
+    const CASES: usize = 20_000;
+
+    fn random_stages(rng: &mut Rng) -> Vec<Stage> {
+        (0..=rng.below(MAX_STAGES))
+            .map(|_| {
+                if rng.below(2) == 0 {
+                    let gl = (0..rng.below(MAX_FACTORS + 1))
+                        .map(|_| rng.float())
+                        .collect();
+                    let gr = (0..rng.below(MAX_FACTORS + 1))
+                        .map(|_| rng.float())
+                        .collect();
+                    Stage::Gains(gl, gr)
+                } else {
+                    let sections = (0..rng.below(MAX_SECTIONS + 1))
+                        .map(|_| {
+                            // Stable-ish coefficients, with the occasional wild one.
+                            let wild = rng.below(8) == 0;
+                            let a2 = if wild {
+                                rng.float()
+                            } else {
+                                rng.float().clamp(-0.9, 0.9)
+                            };
+                            let a1 = if wild {
+                                rng.float()
+                            } else {
+                                rng.float().clamp(-0.9, 0.9) * (1.0 + a2).abs()
+                            };
+                            Biquad {
+                                b: [rng.float(), rng.float(), rng.float()],
+                                a: [a1, a2],
+                            }
+                        })
+                        .collect();
+                    Stage::Cascade(sections)
+                }
+            })
+            .collect()
+    }
+
+    fn same_bits(a: &Stereo, b: &Stereo) -> bool {
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        bits(&a.left) == bits(&b.left) && bits(&a.right) == bits(&b.right)
+    }
+
+    #[test]
+    fn run_chain_matches_the_rust_evaluator_bit_for_bit() {
+        let mut rng = Rng(RNG_SEED);
+        let mut errors = 0usize;
+        for case in 0..CASES {
+            let n = rng.below(MAX_BLOCK + 1) as usize;
+            let input = Stereo {
+                left: (0..n).map(|_| rng.float()).collect(),
+                right: (0..n).map(|_| rng.float()).collect(),
+            };
+            let stages = random_stages(&mut rng);
+            let want = reference_run_chain(&input, &stages);
+            let got = run_chain(&input, &stages);
+            match (&want, &got) {
+                (Ok(w), Ok(g)) => assert!(same_bits(w, g), "case {case}: {stages:?}"),
+                (Err(w), Err(g)) => {
+                    errors += 1;
+                    assert_eq!(w, g, "case {case}");
+                }
+                _ => panic!("case {case}: rust {want:?}, vesper {got:?}, {stages:?}"),
+            }
+        }
+        assert!(errors > 0 && errors < CASES, "{errors} errors of {CASES}");
+        println!("flip-gate differential differences=0 cases={CASES}");
+    }
+
+    #[test]
+    fn biquad_and_in_range_match_the_rust_checks() {
+        let mut rng = Rng(RNG_SEED ^ 1);
+        for case in 0..CASES {
+            let b = [rng.float(), rng.float(), rng.float()];
+            let a = [rng.float(), rng.float()];
+            let want = reference_biquad(b, a);
+            let got = Biquad::new(b, a).map(|_| ());
+            assert_eq!(want, got, "case {case}: {b:?} {a:?}");
+            let factors: Vec<f32> = (0..rng.below(MAX_FACTORS + 1))
+                .map(|_| rng.float())
+                .collect();
+            let p = if factors.is_empty() || rng.below(2) == 0 {
+                rng.float()
+            } else {
+                factors.iter().product()
+            };
+            assert_eq!(
+                reference_in_range(p, &factors),
+                in_range(p, &factors),
+                "case {case}: {p:?} {factors:?}"
+            );
+        }
+    }
+
+    const ABBA_WARMUP_EPOCHS: usize = 2;
+    const ABBA_EPOCHS: usize = 30;
+    const ABBA_OPS: usize = 8;
+    const ABBA_BLOCK: usize = 4096;
+    const ABBA_SECTIONS: usize = 4;
+
+    #[test]
+    #[ignore = "benchmark; run in release with --ignored --nocapture"]
+    fn abba_run_chain() {
+        let mut rng = Rng(RNG_SEED ^ 2);
+        let wave = |rng: &mut Rng| -> Vec<f32> {
+            (0..ABBA_BLOCK)
+                .map(|_| (rng.next() as i32 as f32) / (i32::MAX as f32))
+                .collect()
+        };
+        let input = Stereo {
+            left: wave(&mut rng),
+            right: wave(&mut rng),
+        };
+        let section = Biquad {
+            b: [0.2, 0.4, 0.2],
+            a: [-0.3, 0.1],
+        };
+        let stages = vec![
+            Stage::Gains(vec![0.5], vec![0.25]),
+            Stage::Cascade(vec![section; ABBA_SECTIONS]),
+            Stage::Gains(vec![0.9], vec![0.9]),
+        ];
+        let rust = || {
+            for _ in 0..ABBA_OPS {
+                black_box(reference_run_chain(black_box(&input), black_box(&stages)).unwrap());
+            }
+        };
+        let vesper = || {
+            for _ in 0..ABBA_OPS {
+                black_box(run_chain(black_box(&input), black_box(&stages)).unwrap());
+            }
+        };
+        for _ in 0..ABBA_WARMUP_EPOCHS {
+            rust();
+            vesper();
+            vesper();
+            rust();
+        }
+        let mut pairs = Vec::with_capacity(ABBA_EPOCHS);
+        for _ in 0..ABBA_EPOCHS {
+            let t0 = Instant::now();
+            rust();
+            let a1 = t0.elapsed().as_nanos().max(1);
+            let t1 = Instant::now();
+            vesper();
+            let b1 = t1.elapsed().as_nanos().max(1);
+            let t2 = Instant::now();
+            vesper();
+            let b2 = t2.elapsed().as_nanos().max(1);
+            let t3 = Instant::now();
+            rust();
+            let a2 = t3.elapsed().as_nanos().max(1);
+            pairs.push(format!("{}:{}", a1 + a2, b1 + b2));
+        }
+        println!("flip-gate pairs dsp_run_chain {}", pairs.join(" "));
+    }
 }
