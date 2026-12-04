@@ -1441,7 +1441,7 @@ pub fn expr(inout l: L, id: u64) -> u32 {
         let value = expr(inout l, ex.a);
         if ex.b != 0 {
             let result = n32(wrapping_sub(ex.b, 1));
-            return lower_try(inout l, ex, value, result, true);
+            return lower_early_try(inout l, ex, value, result);
         }
         let result = val_ty(in l, value);
         if l.expand_effect_tries
@@ -1645,6 +1645,87 @@ fn lower_conditional(
 }
 
 // Only the Some or Ok arm continues. None exits without an error payload.
+// An early-returning `?` as Rust's checker desugars it, `match value { Ok(p)
+// => p, Err(e) => return Err(e) }` (src/loops/try_option.rs `desugar`): a
+// join block taking the value, the two arms (the success arm jumps to the
+// join, the failure arm returns), and the dead block `return` leaves behind
+// that jumps to the join with unit. The inliner's cost counts blocks and
+// instructions, so a different shape moves its thresholds.
+fn lower_early_try(inout l: L, ex: Ex, value: u32, result: u32) -> u32 {
+    let option = intern(inout l.ctx, "Option");
+    let has_error = l.ctx.types.name(result) != option;
+    // Only `Option` is rewritten by the checker to a match; a `Result` `?` has
+    // the tighter shape of `lower_try`, as Rust lowers it.
+    if has_error {
+        return lower_try(inout l, ex, value, result, true);
+    }
+    let ok = if has_error {
+        intern(inout l.ctx, RESULT_OK_CTOR)
+    } else {
+        intern(inout l.ctx, "Option::Some")
+    };
+    let err = if has_error {
+        intern(inout l.ctx, RESULT_ERROR_CTOR)
+    } else {
+        intern(inout l.ctx, "Option::None")
+    };
+    let field = intern(inout l.ctx, "0");
+    let join = new_block(inout l);
+    let joined = fresh(inout l);
+    let out_ty = type_at(inout l, ex.s0, ex.s1);
+    set_val(inout l, joined, out_ty);
+    set_param(inout l, join, joined);
+    let ok_block = new_block(inout l);
+    let err_block = new_block(inout l);
+    let ops_start = l.operands.len();
+    put(inout l, w(value), Tag::Value);
+    put(inout l, 2, Tag::Raw);
+    try_pattern(inout l, ex, ok, field, NONE32);
+    put(inout l, ok_block, Tag::Block);
+    try_pattern(inout l, ex, err, if has_error { field } else { NONE32 }, NONE32);
+    put(inout l, err_block, Tag::Block);
+    set_term(inout l, l.cur_block, Term::Match, ops_start);
+
+    let mark = l.alias_trail.len();
+    l.cur_block = ok_block;
+    restore(inout l, mark);
+    let ok_value = bind_try_payload(inout l, ex, value, ok, field, out_ty);
+    jump(inout l, l.cur_block, join, ok_value);
+
+    l.cur_block = err_block;
+    restore(inout l, mark);
+    let payload = if has_error {
+        let err_ty = l.ctx.types.arg(result, RESULT_ERROR_ARG);
+        bind_try_payload(inout l, ex, value, err, field, err_ty)
+    } else {
+        let bind_at = l.operands.len();
+        put(inout l, w(value), Tag::Value);
+        try_pattern(inout l, ex, err, NONE32, NONE32);
+        let _bound = emit_at(inout l, Op::Bind, bind_at, ex.s0, ex.s1, l.ctx.types.unit);
+        NONE32
+    };
+    let never = l.ctx.types.named0(l.ctx.world.k.never);
+    let data_at = l.operands.len();
+    put(inout l, w(err), Tag::Name);
+    put(inout l, if has_error { 1 } else { 0 }, Tag::Raw);
+    if has_error {
+        put(inout l, w(field), Tag::Name);
+        put(inout l, w(payload), Tag::Value);
+    }
+    let wrapped = emit_at(inout l, Op::Data, data_at, ex.s0, ex.s1, result);
+    let exit_at = l.operands.len();
+    put(inout l, w(wrapped), Tag::Value);
+    put(inout l, w(l.owner), Tag::Name);
+    let _exit = emit_at(inout l, Op::Exit, exit_at, ex.s0, ex.s1, never);
+    set_term(inout l, l.cur_block, Term::Unreachable, l.operands.len());
+    let dead_value = after_jump(inout l, ex);
+    jump(inout l, l.cur_block, join, dead_value);
+
+    l.cur_block = join;
+    restore(inout l, mark);
+    joined
+}
+
 fn lower_try(inout l: L, ex: Ex, value: u32, result: u32, early_return: bool) -> u32 {
     let option = intern(inout l.ctx, "Option");
     let has_error = l.ctx.types.name(result) != option;
@@ -2993,12 +3074,25 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
         jump(inout l, l.cur_block, latch, NONE32);
         l.cur_block = latch;
     } else if source == ForSource::Array {
+        // The range loop the Rust checker rewrites an array loop to
+        // (`for $i in 0..N { let pat = a[$i]; body; }`): the index is bound
+        // to the loop variable and read again by the element read, the body
+        // block ends in the block's unit, and the step follows in a latch.
+        let loop_id = fresh(inout l);
+        let loop_index = slot_name(inout l, "$slot", loop_id, NONE32, "_$for_i");
+        set_local(inout l, loop_index, index_ty);
+        bind_slot(inout l, loop_index, at, pos, pos, unit_ty);
         let base = read_slot(inout l, seq_slot, pos, iter_ty);
+        let at_again = read_slot(inout l, loop_index, pos, index_ty);
         let ops_start = l.operands.len();
         put(inout l, w(base), Tag::Value);
-        put(inout l, w(at), Tag::Value);
+        put(inout l, w(at_again), Tag::Value);
         let element = emit_at(inout l, Op::Index, ops_start, pos, pos, elem_ty);
         for_body(inout l, ex, element, elem_ty, exit);
+        let _tail = unit(inout l, ex.s0, ex.s1);
+        let latch = new_block(inout l);
+        jump(inout l, l.cur_block, latch, NONE32);
+        l.cur_block = latch;
     } else {
         // In bounds: the index is under the length read before the loop,
         // and the body cannot change the sequence (E0301).
@@ -3025,6 +3119,14 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
     let write_inst = emit_at(inout l, Op::Write, write_start, pos, pos, unit_ty);
     jump(inout l, l.cur_block, header, NONE32);
     l.cur_block = exit;
+    if source == ForSource::Array {
+        // A temporary array is bound by `{ let $for0 = [..]; for .. {} }`,
+        // whose last statement leaves the block's unit.
+        let mut temp_path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        if place(inout l, ex.b, inout temp_path, false) == NONE32 {
+            let _wrapper = unit(inout l, ex.s0, ex.s1);
+        }
+    }
     unit(inout l, ex.s0, ex.s1)
 }
 
