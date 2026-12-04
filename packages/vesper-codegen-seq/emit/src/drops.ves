@@ -6,10 +6,12 @@ use @vesper/cranelift::{
     cc_ne, cc_ult, create_block, declare_function, declare_var, def_var, define_function,
     import_function, import_signature, ins_brif0, ins_call, ins_call_indirect, ins_iadd,
     ins_iadd_imm, ins_icmp, ins_icmp_imm, ins_iconst, ins_imul_imm, ins_jump, ins_jump0, ins_load,
-    ins_return, ins_store, linkage_local, linkage_preemptible, mem_readonly, mem_trusted,
-    module_get_function, module_jit, module_kind, seal_all_blocks, seal_block, sig_new, sig_param,
-    switch_to_block, ty_i64, ty_i8, ty_of_word, use_var, vals1, vals2, value_of_word, var_of_word
+    ins_return, ins_store, linkage_import, linkage_local, linkage_preemptible, mem_readonly,
+    mem_trusted, module_get_function, module_jit, module_kind, seal_all_blocks, seal_block, sig_new,
+    sig_param, switch_to_block, ty_i64, ty_i8, ty_of_word, use_var, vals1, vals2, value_of_word,
+    var_of_word
 };
+use @vesper/codegen-numeric::boxes::{define_box_runtime};
 use self::common::{
     DATA, LEN, PLAIN, alloc, copy_bytes, runtime_call, seq_elem_addr, seq_set_word, seq_view_cached,
     zero
@@ -29,6 +31,12 @@ const NODE_STR: u64 = 2;
 const NODE_DYN: u64 = 3;
 const NODE_PRODUCT: u64 = 4;
 const NODE_ENUM: u64 = 5;
+// A `Box[dyn T]` element or value: dropped through its vtable, then freed.
+pub const NODE_BOX: u64 = 6;
+// The header of a boxed object's block: the vtable's address, ahead of the
+// value (`dyn_trait::BOXED_HEADER`).
+const BOX_HEADER: i64 = 8;
+const BOX_FREE_SYMBOL: Str = "vesper_box_free";
 
 pub fn emit_fused_try_get(call: u64, inout b: Builder) eff [Ffi[Cranelift]] {
     let checked = call_arg(call, 0) != 0;
@@ -143,6 +151,61 @@ fn emit_drop_object(inout b: Builder, inout m: Module, pair: Value) eff [Ffi[Cra
     ins_call_indirect(inout b, sref, drop, in dargs.as_slice());
     ins_jump0(inout b, done);
     switch_to_block(inout b, done);
+}
+
+// `dyn_native::emit_drop_boxed`: a live block's vtable drop on the value
+// after the header, when it has one, then the block freed.
+fn emit_drop_boxed(inout b: Builder, inout m: Module, block: Value) eff [Ffi[Cranelift]] {
+    let free_fn = box_free_function(inout m);
+    let live = ins_icmp_imm(inout b, cc_ne(), block, 0);
+    let load_drop = create_block(inout b);
+    let call_blk = create_block(inout b);
+    let free_blk = create_block(inout b);
+    let done = create_block(inout b);
+    ins_brif0(inout b, live, load_drop, done);
+    switch_to_block(inout b, load_drop);
+    let table = ins_load(inout b, ty_i64(), mem_trusted(), block, 0);
+    let drop = ins_load(inout b, ty_i64(), mem_trusted() | mem_readonly(), table, 0);
+    let has_drop = ins_icmp_imm(inout b, cc_ne(), drop, 0);
+    ins_brif0(inout b, has_drop, call_blk, free_blk);
+    switch_to_block(inout b, call_blk);
+    let data = ins_iadd_imm(inout b, block, BOX_HEADER);
+    let mut sig = sig_new(inout m, call_conv_default());
+    sig_param(inout m, sig, ty_i64());
+    let sref = import_signature(inout b, in m, sig);
+    let dargs = vals1(data);
+    ins_call_indirect(inout b, sref, drop, in dargs.as_slice());
+    ins_jump0(inout b, free_blk);
+    switch_to_block(inout b, free_blk);
+    match free_fn {
+        Some(id) => {
+            let fref = import_function(inout b, inout m, id);
+            let fargs = vals1(block);
+            ins_call(inout b, fref, in fargs.as_slice());
+        },
+        None => {},
+    }
+    ins_jump0(inout b, done);
+    switch_to_block(inout b, done);
+}
+
+// `vesper_box_free`: imported in a JIT, defined in an object on its first
+// use (`fip_box_free_id`).
+fn box_free_function(inout m: Module) -> Option[FuncId] eff [Ffi[Cranelift]] {
+    if module_kind(in m) == module_jit() {
+        let mut sig = sig_new(inout m, call_conv_default());
+        sig_param(inout m, sig, ty_i64());
+        return Option::Some(declare_function(
+            inout m,
+            in BOX_FREE_SYMBOL.as_bytes(),
+            linkage_import(),
+            sig
+        ));
+    }
+    if !define_box_runtime(inout m, false, true) {
+        return Option::None;
+    }
+    module_get_function(inout m, in BOX_FREE_SYMBOL.as_bytes())
 }
 
 fn glue_runtime_call(
@@ -305,6 +368,8 @@ pub fn emit_drop_tree_words(
         glue_runtime_call(inout b, inout m, in "vesper_str_release", in vargs.as_slice());
     } else if tag == NODE_DYN {
         emit_drop_object(inout b, inout m, value);
+    } else if tag == NODE_BOX {
+        emit_drop_boxed(inout b, inout m, value);
     } else if tag == NODE_PRODUCT {
         let count = word_at(in words, pos);
         pos = wrapping_add(pos, 1);

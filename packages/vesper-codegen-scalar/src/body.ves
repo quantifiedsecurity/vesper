@@ -165,6 +165,9 @@ const RECORD_OPERANDS: u64 = 4;
 const RECORD_OPERANDS_AT: u64 = 5;
 // The emitter's `REPLAYED`: set on every instruction planned again.
 const REPLAYED: u64 = 4398046511104;
+// The emitter's `ABORT_DROP`: set on a replayed checked `Get` of a
+// `Box[dyn]` element, which the walk still owns where the `Get` raises.
+const ABORT_DROP: u64 = 35184372088832;
 // An explicit `Fail::raise` of a value (#2657): through the failure record,
 // or to the handler in scope.
 pub const INST_RAISE: u64 = 44;
@@ -5477,7 +5480,9 @@ impl Gen {
         } else {
             ops_s.seq_slice_get
         };
-        let unchecked = if hoisted { SEQ_HOISTED } else { 0 };
+        // The walk reads a vtable receiver's element again as the checked
+        // `Index` of its place, which `bounds_hoist` has no facts for.
+        let unchecked = if hoisted && !self.replay_checked { SEQ_HOISTED } else { 0 };
         let store = label == ops_s.seq_try_set
             || label == ops_s.seq_set
             || label == ops_s.seq_slice_set;
@@ -6143,7 +6148,7 @@ impl Gen {
             extra.push(add(unchecked, if chunk { SEQ_CHUNK_GET } else { SEQ_GET }));
             extra.push(stride);
             extra.push(lane);
-            if hoisted {
+            if unchecked != 0 {
                 return true;
             }
             return self.body_raise(
@@ -7115,7 +7120,7 @@ impl Gen {
             // freeing one frees no elements.
             let seq = default_type(inout self.ctx.types, t);
             let elem = self.ctx.types.arg(seq, 0);
-            if !self.body_register(elem) && type_needs_drop(inout self.ctx, elem) {
+            if self.body_seq_owns_elements(t) {
                 // Its elements are freed by the slot's drop tree
                 // (`body_seq_slot_tree`); one that tree cannot name stays
                 // with the walk.
@@ -8689,6 +8694,7 @@ impl Gen {
                 }
                 for r in 0..replay.len() {
                     let record_at = block_words.len();
+                    self.replay_checked = r == 1;
                     if !self.body_emit(
                         in h,
                         f,
@@ -8701,9 +8707,15 @@ impl Gen {
                     ) {
                         return false;
                     }
+                    self.replay_checked = false;
                     let word = at(in block_words, record_at);
                     let marked = if r == 1 { word | NO_READ } else { word };
-                    set(inout block_words, record_at, marked | REPLAYED);
+                    let owned = if r == 1 && self.body_replay_owns_box(u64_at(in replay, r)) {
+                        ABORT_DROP
+                    } else {
+                        0
+                    };
+                    set(inout block_words, record_at, marked | REPLAYED | owned);
                     replayed = inc(replayed);
                 }
                 for k in 0..call_words.len() {
@@ -8820,6 +8832,17 @@ impl Gen {
         n
     }
 
+    // Whether the replayed `Get` `x` reads a `Box[dyn]` the walk owns: a
+    // plain element read is lent (`fip::block_drops`), but a hoisted one
+    // (`seq_hoisted_get`) is counted owned at the instruction, so a failure
+    // there drops it (`ABORT_DROP`).
+    fn body_replay_owns_box(inout self, x: u64) -> bool {
+        let get = self.program.inst(x);
+        let row = self.program.pool_row(self.program.op(get.a));
+        let label = seq_pool_label(inout self.ctx.names, row.kind, row.label);
+        label == self.ops.seq_hoisted_get && self.body_box_dyn(get.ty)
+    }
+
     // The instructions to plan again before instruction `x`: for a vtable
     // call whose `inout` receiver is `place[index]` read by a checked `Get`
     // (no place of its own), the call lends the element in place, so the
@@ -8864,7 +8887,7 @@ impl Gen {
         }
         declined.push(NONE64);
         let base = add(get.a, CALL_ARGS);
-        if label != ops_s.seq_get
+        if (label != ops_s.seq_get && label != ops_s.seq_hoisted_get)
             || self.program.op(inc(get.a)) != 2
             || self.program.op(add(base, CALL_ARG_ROOT_OFFSET)) == 0
             || self.body_use_count(f, value) != 1

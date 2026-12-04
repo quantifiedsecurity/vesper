@@ -17,6 +17,8 @@ const NODE_SEQ: u64 = 1;
 pub const NODE_STR: u64 = 2;
 const NODE_PRODUCT: u64 = 4;
 const NODE_ENUM: u64 = 5;
+// A `Box[dyn T]` element: dropped through its vtable, then freed.
+const NODE_BOX: u64 = 6;
 // `codegen_swap::ty_code(types::I64)`: a sequence handle's word.
 const TY_CODE_HANDLE: u64 = 4;
 // A `NODE_SEQ`'s flags: its elements need a drop, they are aggregates, and
@@ -140,7 +142,16 @@ impl Gen {
     fn body_seq_owns_elements(inout self, t: u32) -> bool {
         let seq = default_type(inout self.ctx.types, t);
         let elem = self.ctx.types.arg(seq, 0);
-        !self.body_register(elem) && type_needs_drop(inout self.ctx, elem)
+        self.body_box_dyn(elem)
+            || (!self.body_register(elem) && type_needs_drop(inout self.ctx, elem))
+    }
+
+    // Whether `t`, defaulted, is a `Box[dyn T]`: `fip::elem_needs_drop`
+    // drops its object through the vtable and frees the block, though
+    // `type_needs_drop` does not name it.
+    fn body_box_dyn(inout self, t: u32) -> bool {
+        let d = default_type(inout self.ctx.types, t);
+        self.is_box(d) && self.body_is_object(self.ctx.types.arg(d, 0))
     }
 
     // The drop tree of a sequence local whose elements need a drop
@@ -175,10 +186,11 @@ impl Gen {
     // A sequence node's element description and recursive drop tree.
     fn body_seq_elements(inout self, seq: u32, inout r#out: ChunkSeq[u64]) -> bool {
         let elem = default_type(inout self.ctx.types, self.ctx.types.arg(seq, 0));
-        if contains_box(inout self.ctx, elem) {
+        let boxed = self.body_box_dyn(elem);
+        if !boxed && contains_box(inout self.ctx, elem) {
             return false;
         }
-        let needs = type_needs_drop(inout self.ctx, elem);
+        let needs = boxed || type_needs_drop(inout self.ctx, elem);
         let mark = self.layouts.mark();
         let el = layout_of(
             inout self.layouts,
@@ -190,7 +202,11 @@ impl Gen {
         let mut stride: u64 = 0;
         let mut aggregate = false;
         let mut scalar_ty: u64 = NO_SCALAR_TYPE;
-        if el != NONE32 {
+        if boxed {
+            // A box is a handle word like a sequence.
+            stride = SEQ_HANDLE_STRIDE;
+            scalar_ty = TY_CODE_HANDLE;
+        } else if el != NONE32 {
             if self.layouts.aggregate(el) {
                 stride = widen_u64(self.layouts.node(el).size);
                 aggregate = true;
@@ -222,6 +238,10 @@ impl Gen {
         let d = default_type(inout self.ctx.types, t);
         if self.body_seq_type(d) {
             return self.body_seq_node(d, inout r#out);
+        }
+        if self.body_box_dyn(d) {
+            r#out.push(NODE_BOX);
+            return true;
         }
         if self.body_string_type(d) {
             r#out.push(NODE_STR);

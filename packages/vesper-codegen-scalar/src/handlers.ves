@@ -18,7 +18,11 @@ use @vesper/check-data::input::{Reader};
 use @vesper/check-data::types::{TyKind, default_type};
 use @vesper/place-ir::{FnRow, InstRow, Program};
 use @vesper/place-ir::codes::{Op, Term};
+use @vesper/bounds-hoist::hoists::{
+    HOIST_NONE, PREHEADER_VIEW, VIEW_STEPS_MASK, VIEW_STEPS_SHIFT, view_tail_words
+};
 use super::{Gen};
+use super::views::{graph_views};
 use super::body::{
     FIELDS_SLOT, Header, LANE_I64, LANE_PRODUCT, NO_LOCAL, OWNED_SLOT_SIZE, STRING_HEADER_BYTES,
     STRING_SLOT_TREE_WORDS, grow_set
@@ -57,6 +61,8 @@ pub const HANDLER_HOME: u64 = 131072;
 const HANDLE_POOL: u64 = 2;
 const HANDLE_ALIASES: u64 = 3;
 const PAIR_WORDS: u64 = 2;
+// A view row's words before its reads: the parameter word and read count.
+const VIEW_ROW_HEADER_WORDS: u64 = 2;
 // A capture keeps its scalar kind in the low word and its copy size above it.
 const CAPTURE_SIZE_SHIFT: u32 = 32;
 
@@ -396,30 +402,45 @@ fn has(in names: ChunkSeq[u32], a: u64, n: u64, name: u64) -> bool {
     false
 }
 
-impl Gen {
+impl HandlerFacts {
     // The facts row of the `k`-th handler of function `fi`, or NONE64.
-    fn handler_row(in self, fi: u64, k: u64) -> u64 {
-        if !self.handlers.present || fi >= self.handlers.fn_n.len() {
+    fn row_of(in self, fi: u64, k: u64) -> u64 {
+        if !self.present || fi >= self.fn_n.len() {
             return NONE64;
         }
-        if k >= u64_at(in self.handlers.fn_n, fi) {
+        if k >= u64_at(in self.fn_n, fi) {
             return NONE64;
         }
-        add(u64_at(in self.handlers.fn_a, fi), k)
+        add(u64_at(in self.fn_a, fi), k)
     }
 
-    fn handler(in self, r: u64) -> HandlerRow {
-        match self.handlers.rows.try_get(r) {
+    fn row_at(in self, r: u64) -> HandlerRow {
+        match self.rows.try_get(r) {
             Option::Some(x) => x,
             Option::None => handler_row_none(),
         }
     }
 
-    fn handler_op(in self, i: u64) -> HandlerOp {
-        match self.handlers.ops.try_get(i) {
+    fn op_at(in self, i: u64) -> HandlerOp {
+        match self.ops.try_get(i) {
             Option::Some(x) => x,
             Option::None => HandlerOp { name: 0, pat_a: 0, pat_n: 0, graph: NO_GRAPH },
         }
+    }
+}
+
+impl Gen {
+    // The facts row of the `k`-th handler of function `fi`, or NONE64.
+    fn handler_row(in self, fi: u64, k: u64) -> u64 {
+        self.handlers.row_of(fi, k)
+    }
+
+    fn handler(in self, r: u64) -> HandlerRow {
+        self.handlers.row_at(r)
+    }
+
+    fn handler_op(in self, i: u64) -> HandlerOp {
+        self.handlers.op_at(i)
     }
 
     // The number of calls the request lists for graph `fi`: its own, and
@@ -455,65 +476,6 @@ impl Gen {
             }
         }
         n
-    }
-
-    // The program instructions of nested graph `fi`'s calls, in the
-    // request's order (`native::graph_calls`): each `Op::Call`, and at each
-    // handler its nested graphs' calls, in instruction order.
-    fn graph_call_insts(in self, fi: u64, inout r#out: ChunkSeq[u64]) {
-        if fi == NO_GRAPH || fi >= self.program.fn_count() {
-            return;
-        }
-        let f = self.program.function(fi);
-        let mut hk: u64 = 0;
-        for bi in 0..f.bc {
-            let row = self.program.block(add(f.b0, bi));
-            for ii in 0..row.ic {
-                let x = add(row.i0, ii);
-                let op = self.program.inst(x).op;
-                if op == Op::Call {
-                    r#out.push(x);
-                } else if op == Op::Handle {
-                    let r = self.handler_row(fi, hk);
-                    hk = inc(hk);
-                    self.handle_call_insts(r, inout r#out);
-                }
-            }
-        }
-    }
-
-    // `native::handle_calls`: the calls of handler row `r`'s handled body,
-    // `return` clause and operation clauses, in that order.
-    fn handle_call_insts(in self, r: u64, inout r#out: ChunkSeq[u64]) {
-        if r == NONE64 {
-            return;
-        }
-        let h = self.handler(r);
-        self.graph_call_insts(h.body, inout r#out);
-        self.graph_call_insts(h.ret_graph, inout r#out);
-        for j in 0..h.op_n {
-            self.graph_call_insts(self.handler_op(add(h.op_a, j)).graph, inout r#out);
-        }
-    }
-
-    // The program instructions of function body `fi`'s nested calls
-    // (`native::nested_calls`, which the request lists after the body's
-    // own calls): its handlers' nested graphs' calls, handler by handler.
-    pub fn nested_call_insts(in self, fi: u64) -> ChunkSeq[u64] {
-        let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let f = self.program.function(fi);
-        let mut hk: u64 = 0;
-        for bi in 0..f.bc {
-            let row = self.program.block(add(f.b0, bi));
-            for ii in 0..row.ic {
-                if self.program.inst(add(row.i0, ii)).op == Op::Handle {
-                    let r = self.handler_row(fi, hk);
-                    hk = inc(hk);
-                    self.handle_call_insts(r, inout r#out);
-                }
-            }
-        }
-        r#out
     }
 
     // The call slots of nested graph `fi` whose first call is the
@@ -743,6 +705,9 @@ impl Gen {
             return false;
         }
         o.push(rl);
+        if !self.body_nested_views(fi, inout o) {
+            return false;
+        }
         o.push(f.bc);
         if !self.body_field_homes(f, in h, inout o) {
             return false;
@@ -827,6 +792,43 @@ impl Gen {
         if !blocks_ok {
             return false;
         }
+        true
+    }
+
+    // The loop-preheader header views of nested graph `fi` (`entry_views`
+    // of the graph being lowered): the sequences and slices its loops read
+    // once before they start, as `[count, then each view's words]` in
+    // `graph_views`' layout. The walk drops a nested graph's entry hoists
+    // (`header_hoists` is filtered by `return_to`), so only the preheader
+    // views are kept; a graph with an entry hoist through a struct field, or
+    // any hoist `graph_views` refuses, stays with the walk.
+    fn body_nested_views(inout self, fi: u64, inout o: ChunkSeq[u64]) -> bool {
+        let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let hoist = graph_views(inout self.ctx, in self.program, fi, inout rows);
+        if hoist != HOIST_NONE {
+            return false;
+        }
+        let mut kept: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut count: u64 = 0;
+        let mut k: u64 = 1;
+        for _ in 0..u64_at(in rows, 0) {
+            let word = u64_at(in rows, k);
+            let end = add(
+                add(k, VIEW_ROW_HEADER_WORDS),
+                add(u64_at(in rows, inc(k)), view_tail_words(word))
+            );
+            if (word & PREHEADER_VIEW) != 0 {
+                kept.extend(in rows[k..end]);
+                count = inc(count);
+            } else if ((word >> VIEW_STEPS_SHIFT) & VIEW_STEPS_MASK) != 0 {
+                // An entry hoist through a struct field: the walk keeps it
+                // only for an invariant root, which this plan does not model.
+                return false;
+            }
+            k = end;
+        }
+        o.push(count);
+        o.extend(in kept.as_slice());
         true
     }
 
@@ -1006,4 +1008,81 @@ impl Gen {
         }
         true
     }
+}
+
+// The program instructions of nested graph `fi`'s calls, in the request's
+// order (`native::graph_calls`): each `Op::Call`, and at each handler its
+// nested graphs' calls, in instruction order.
+fn graph_call_insts(
+    in program: Program,
+    in handlers: HandlerFacts,
+    fi: u64,
+    inout r#out: ChunkSeq[u64]
+) {
+    if fi == NO_GRAPH || fi >= program.fn_count() {
+        return;
+    }
+    let f = program.function(fi);
+    let mut hk: u64 = 0;
+    for bi in 0..f.bc {
+        let row = program.block(add(f.b0, bi));
+        for ii in 0..row.ic {
+            let x = add(row.i0, ii);
+            let op = program.inst(x).op;
+            if op == Op::Call {
+                r#out.push(x);
+            } else if op == Op::Handle {
+                let r = handlers.row_of(fi, hk);
+                hk = inc(hk);
+                handle_call_insts(in program, in handlers, r, inout r#out);
+            }
+        }
+    }
+}
+
+// `native::handle_calls`: the calls of handler row `r`'s handled body,
+// `return` clause and operation clauses, in that order.
+fn handle_call_insts(
+    in program: Program,
+    in handlers: HandlerFacts,
+    r: u64,
+    inout r#out: ChunkSeq[u64]
+) {
+    if r == NONE64 {
+        return;
+    }
+    let h = handlers.row_at(r);
+    graph_call_insts(in program, in handlers, h.body, inout r#out);
+    graph_call_insts(in program, in handlers, h.ret_graph, inout r#out);
+    for j in 0..h.op_n {
+        graph_call_insts(
+            in program,
+            in handlers,
+            handlers.op_at(add(h.op_a, j)).graph,
+            inout r#out
+        );
+    }
+}
+
+// The program instructions of function body `fi`'s nested calls
+// (`native::nested_calls`, which the request lists after the body's own
+// calls): its handlers' nested graphs' calls, handler by handler. Listed
+// over the program as read: `scalar_enum_words` rewrites the graphs that
+// keep small enums as words, and the calls input names the instructions
+// of the program as read.
+pub fn nested_call_insts(in program: Program, in handlers: HandlerFacts, fi: u64) -> ChunkSeq[u64] {
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let f = program.function(fi);
+    let mut hk: u64 = 0;
+    for bi in 0..f.bc {
+        let row = program.block(add(f.b0, bi));
+        for ii in 0..row.ic {
+            if program.inst(add(row.i0, ii)).op == Op::Handle {
+                let r = handlers.row_of(fi, hk);
+                hk = inc(hk);
+                handle_call_insts(in program, in handlers, r, inout r#out);
+            }
+        }
+    }
+    r#out
 }

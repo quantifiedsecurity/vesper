@@ -86,7 +86,7 @@ use @vesper/codegen-seq-emit::common::{
     zero
 };
 use @vesper/codegen-seq-emit::drops::{
-    emit_drop_elements_tree_words, emit_drop_tree_words, skip_drop_tree_words
+    NODE_BOX, emit_drop_elements_tree_words, emit_drop_tree_words, skip_drop_tree_words
 };
 use super::wide::{
     emit_wide_binary, emit_wide_shift_by, emit_wide_surface_recorded, emit_wide_unary,
@@ -232,6 +232,10 @@ const REFRESH_ONLY: u64 = 8796093022208;
 // The planner's `REPLAYED`: an instruction planned again at a vtable call
 // builds its value for the call only; its register keeps the first value.
 const REPLAYED: u64 = 4398046511104;
+// The planner's `ABORT_DROP`: the `Box[dyn]` an instruction reads is still
+// owned where the instruction raises (`fip::Elaboration::at_abort`), so a
+// failure exit drops it before the function's drop slots.
+const ABORT_DROP: u64 = 35184372088832;
 const STATUS_CALL: u64 = 8589934592;
 // `codegen_swap::body::WORDS_CALL` (#2581): the callee returns its small
 // enum result as words in registers.
@@ -1545,6 +1549,9 @@ pub struct Body {
     // returns (#2425)
     record: Value,
     fail_lane: u64,
+    // The `Box[dyn]` a failure exit inside the current instruction drops
+    // (`ABORT_DROP`), an invalid value otherwise.
+    abort_drop: Value,
     // The result pointer (invalid when the result is a scalar), the values
     // built in it, and the words returned from it when it is a register
     // result's buffer (0 for a caller's result pointer).
@@ -1596,6 +1603,10 @@ pub struct Body {
     // preheader block, its read and field counts, its reads and its
     // fields' offsets.
     pre_views: ChunkSeq[u64],
+    // The rows of the nested graph about to be emitted, in `pre_views`'
+    // layout (its own views, `nested`); `graph` takes them for the graph's
+    // duration.
+    pending_pre: ChunkSeq[u64],
     // The header words those preheaders read (`Codegen::header_words`),
     // `HEADER_WORD_WORDS` each: what `seq_word` reuses instead of a load.
     header_words: ChunkSeq[u64],
@@ -3304,6 +3315,7 @@ impl Body {
             ins_store(inout b, PLAIN, word, payload, wrapping_i32(offset));
             offset = wrapping_add(offset, widen_u64(WORD_BYTES));
         }
+        self.abort_drops(inout b, inout m);
         self.drop_all(inout b, inout m);
         self.fail_return(inout b, tag)
     }
@@ -3322,8 +3334,21 @@ impl Body {
         let payload = ins_iadd_imm(inout b, self.record, RECORD_PAYLOAD);
         let value = coerce(inout b, error, kind, self.optimize);
         ins_store(inout b, PLAIN, value, payload, 0);
+        self.abort_drops(inout b, inout m);
         self.drop_all(inout b, inout m);
         self.fail_return(inout b, tag)
+    }
+
+    // `Codegen::box_drop_abort`: the `Box[dyn]` the raising instruction
+    // reads, dropped through its vtable and freed (`emit_drop_boxed`).
+    fn abort_drops(inout self, inout b: Builder, inout m: Module) eff [Ffi[Cranelift]] {
+        if is_invalid(self.abort_drop) {
+            return;
+        }
+        let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        tree.push(NODE_BOX);
+        let mut pos: u64 = 0;
+        emit_drop_tree_words(in tree.as_slice(), inout pos, inout b, inout m, self.abort_drop);
     }
 
     // The tag of instance `index`, stored in the record unless the status
@@ -5746,6 +5771,9 @@ impl Body {
             self.cur_loc = location;
         }
         let none = Value { id: invalid() };
+        if (kind_word & ABORT_DROP) != 0 && self.join == invalid() {
+            self.abort_drop = self.value(dest);
+        }
         let x = if n >= 1 {
             self.value(at64(in ops, 0))
         } else {
@@ -7744,8 +7772,9 @@ impl Body {
                 if !self.inst(inout b, inout m, inout w) {
                     return false;
                 }
+                self.abort_drop = Value { id: invalid() };
             }
-            if self.join == invalid() && !self.preheader_views(inout b, bi) {
+            if !self.preheader_views(inout b, bi) {
                 return false;
             }
             if !self.terminator(inout b, inout m, inout w) {
@@ -7928,6 +7957,7 @@ impl Body {
         let len = w.next();
         let end = wrapping_add(w.at, len);
         let lane = w.next();
+        self.pending_pre = read_nested_pre_views(inout w);
         let join = create_block(inout b);
         let p = append_block_param(inout b, join, lane_type(lane));
         if !self.graph(inout b, inout m, inout w, join) || w.at != end {
@@ -7951,6 +7981,12 @@ impl Body {
         join: Block
     ) -> bool eff [Ffi[Cranelift]] {
         let saved_loc = self.cur_loc;
+        // The nested graph's own preheader views stand for the function's
+        // while it is emitted.
+        let mut pre_views: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        swap(inout pre_views, inout self.pending_pre);
+        swap(inout pre_views, inout self.pre_views);
+        let mut local_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut blocks: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut locals: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut kinds: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -8038,6 +8074,7 @@ impl Body {
         let nl = w.next();
         for k in 0..nl {
             let name = w.next();
+            local_names.push(name);
             let lane = w.next();
             let kind_word = w.next();
             // A drop slot's storage size and tree follow its kind.
@@ -8087,7 +8124,9 @@ impl Body {
                 }
             }
         }
+        name_pre_views(inout self.pre_views, in local_names);
         let ok = self.graph_rest(inout b, inout m, inout w, nb);
+        swap(inout pre_views, inout self.pre_views);
         self.drops.truncate(saved_drops);
         self.fn_locals.truncate(saved_locals);
         self.fn_addresses.truncate(saved_locals);
@@ -9001,6 +9040,7 @@ fn emit_body_words_why_divs(
         vtables: vtable_words,
         record: record,
         fail_lane: fail_lane,
+        abort_drop: Value { id: invalid() },
         sret: sret,
         homes: homes,
         result_words: result_words,
@@ -9022,6 +9062,7 @@ fn emit_body_words_why_divs(
         views: ChunkSeq::new[u64](),
         nviews: 0,
         pre_views: ChunkSeq::new[u64](),
+        pending_pre: ChunkSeq::new[u64](),
         header_words: ChunkSeq::new[u64](),
         join: invalid(),
         cur_loc: NO_LOCATION,
@@ -9143,6 +9184,31 @@ fn emit_body_words_why_divs(
         wide_divs.push(at64(in s.wide_divs, k));
     }
     HANDLED
+}
+
+// A nested graph's preheader views at `w`: their count, then each one's
+// word, read count, reads, field offsets and block, as `PRE_VIEW_*` rows
+// (the layout of the function's own, whose root is named, not numbered).
+fn read_nested_pre_views(inout w: Words) -> ChunkSeq[u64] {
+    let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for _ in 0..w.next() {
+        let word = w.next();
+        let nr = w.next();
+        let steps = (word >> VIEW_STEPS_SHIFT) & VIEW_STEPS_MASK;
+        let mut rest: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for _ in 0..wrapping_add(nr, steps) {
+            rest.push(w.next());
+        }
+        rows.push((word & VIEW_PARAM_MASK) | (word & PREHEADER_NAMED));
+        rows.push(if (word & PREHEADER_SLICE) != 0 { 1 } else { 0 });
+        rows.push(w.next());
+        rows.push(nr);
+        rows.push(steps);
+        for j in 0..rest.len() {
+            rows.push(at64(in rest, j));
+        }
+    }
+    rows
 }
 
 // The locals of the `pre_views` rows that name their root (`PREHEADER_NAMED`)
