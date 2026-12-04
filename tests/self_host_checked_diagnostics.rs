@@ -1222,6 +1222,36 @@ fn function_value_requirements_certify_or_decline() {
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
 
+/// Programs that keep a handler clause's continuation in a binding or a
+/// tuple and call it from there, as Rust accepts them: the chain follows the
+/// function value to a clean answer (`post-checks`).
+const CONTINUATION_ALIASES: &[&str] = &[
+    "fn main() -> i64 { handle Fail[ArithOverflow] in { handle Fail[RuntimeError] in { let a = -9223372036854775807 - 1; let b = -1; a / b } with { return v => v, raise(e, r) => { let j = r; -2 }, } } with { return v => v, raise(e, r) => -1, } }",
+    "fn main() -> i64 { handle Fail[ArithOverflow] in { handle Fail[RuntimeError] in { let a = -9223372036854775807 - 1; let b = -1; a / b } with { return v => v, raise(e, r) => { let t = (r, 1); -2 }, } } with { return v => v, raise(e, r) => -1, } }",
+    "linear effect Ask { fn ask() -> i64; } fn main() -> i64 { handle Ask in { Ask::ask() } with { return x => x, ask(k) => { let j = k; j(7) }, } }",
+    "linear effect Ask { fn ask() -> i64; } fn main() -> i64 { handle Ask in { Ask::ask() } with { return x => x, ask(k) => { let j = k; let m = j; m(7) }, } }",
+    "linear effect Ask { fn ask() -> i64; } fn main() -> i64 { handle Ask in { Ask::ask() } with { return x => x, ask(k) => { let t = (k, 1); let (a, b) = t; a(7) }, } }",
+];
+
+#[test]
+fn continuation_aliases_certify() {
+    let mut tally = Tally::default();
+    for (i, source) in CONTINUATION_ALIASES.iter().enumerate() {
+        let name = format!("continuation alias {i}");
+        tally.compare(&name, source);
+        let rows = rust(source).expect(source);
+        assert!(rows.is_empty(), "{name}: {rows:?}");
+        assert_eq!(
+            vesper(source),
+            Answer::Declined(CERTIFIED.into()),
+            "{name}: {source}"
+        );
+    }
+    tally.report("continuation alias sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
 /// The marker of a source that declares a generator.
 const GENERATOR_KEYWORD: &str = "gen fn";
 /// A suspension, whose item the mutant replaces.
