@@ -974,15 +974,15 @@ impl<'a> vesper__check_2pact__decl__DeclsRef<'a> {
 /// Owned handle of a Vesper `vesper__check_2pact__session_1tables__Tables` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_hybrid_pact_vesper__check_2pact__session_1tables__Tables_drop`.
 pub struct vesper__check_2pact__session_1tables__Tables {
-    words: [u64; 48],
+    words: [u64; 51],
 }
 
 impl vesper__check_2pact__session_1tables__Tables {
     /// # Safety
     /// `words` must hold a `vesper__check_2pact__session_1tables__Tables` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 48];
-        owned.copy_from_slice(&words[..48]);
+        let mut owned = [0u64; 51];
+        owned.copy_from_slice(&words[..51]);
         Self { words: owned }
     }
 
@@ -1138,92 +1138,104 @@ impl<'a> vesper__check_2pact__session_1tables__TablesRef<'a> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[29]) }
     }
-    pub fn tr_decl_idx(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+    pub fn source_effect_count(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[30]) }
+        <u64 as Abi>::get(&w[30..])
     }
-    pub fn tr_name(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+    pub fn slot_labels(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[31]) }
     }
-    pub fn tr_span_start(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+    pub fn slot_effects(&self) -> vesper_port_abi::SeqRef<'a, u64> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[32]) }
     }
-    pub fn tr_span_end(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+    pub fn tr_decl_idx(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[33]) }
     }
-    pub fn tr_param_start(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+    pub fn tr_name(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[34]) }
     }
-    pub fn tr_param_count(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+    pub fn tr_span_start(&self) -> vesper_port_abi::SeqRef<'a, u64> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[35]) }
     }
-    pub fn tr_param_kinds(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+    pub fn tr_span_end(&self) -> vesper_port_abi::SeqRef<'a, u64> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[36]) }
     }
-    pub fn tr_assoc_start(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+    pub fn tr_param_start(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[37]) }
     }
-    pub fn tr_assoc_count(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+    pub fn tr_param_count(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[38]) }
     }
-    pub fn tr_assoc_names(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+    pub fn tr_param_kinds(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[39]) }
     }
-    pub fn im_acc_idx(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+    pub fn tr_assoc_start(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[40]) }
     }
-    pub fn im_name(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+    pub fn tr_assoc_count(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[41]) }
     }
-    pub fn im_span_start(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+    pub fn tr_assoc_names(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[42]) }
     }
-    pub fn im_span_end(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+    pub fn im_acc_idx(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[43]) }
     }
-    pub fn mo_acc_idx(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+    pub fn im_name(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[44]) }
     }
-    pub fn mo_name(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+    pub fn im_span_start(&self) -> vesper_port_abi::SeqRef<'a, u64> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[45]) }
     }
-    pub fn mo_span_start(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+    pub fn im_span_end(&self) -> vesper_port_abi::SeqRef<'a, u64> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[46]) }
     }
-    pub fn mo_span_end(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+    pub fn mo_acc_idx(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[47]) }
+    }
+    pub fn mo_name(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[48]) }
+    }
+    pub fn mo_span_start(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[49]) }
+    }
+    pub fn mo_span_end(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[50]) }
     }
 }
 
 /// Owned handle of a Vesper `vesper__check_2pact__session__PactSession` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_hybrid_pact_vesper__check_2pact__session__PactSession_drop`.
 pub struct vesper__check_2pact__session__PactSession {
-    words: [u64; 268],
+    words: [u64; 271],
 }
 
 impl vesper__check_2pact__session__PactSession {
     /// # Safety
     /// `words` must hold a `vesper__check_2pact__session__PactSession` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 268];
-        owned.copy_from_slice(&words[..268]);
+        let mut owned = [0u64; 271];
+        owned.copy_from_slice(&words[..271]);
         Self { words: owned }
     }
 
@@ -1277,27 +1289,27 @@ impl<'a> vesper__check_2pact__session__PactSessionRef<'a> {
     }
     pub fn tables(&self) -> vesper__check_2pact__session_1tables__TablesRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__check_2pact__session_1tables__TablesRef { words: &w[99..147] }
+        vesper__check_2pact__session_1tables__TablesRef { words: &w[99..150] }
     }
     pub fn im_conf_idx(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[147]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[150]) }
     }
     pub fn mo_conf_idx(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[148]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[151]) }
     }
     pub fn out(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[149]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[152]) }
     }
     pub fn revision(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[150]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[153]) }
     }
     pub fn solver(&self) -> vesper__pact__SRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__pact__SRef { words: &w[151..268] }
+        vesper__pact__SRef { words: &w[154..271] }
     }
 }
 
@@ -2221,6 +2233,9 @@ pub struct vesper__check_2pact__session_1tables__TablesTree {
     pub ef_param_names: Vec<u32>,
     pub ef_param_kinds: Vec<u8>,
     pub ef_param_bounds: Vec<u8>,
+    pub source_effect_count: u64,
+    pub slot_labels: Vec<u32>,
+    pub slot_effects: Vec<u64>,
     pub tr_decl_idx: Vec<u32>,
     pub tr_name: Vec<u32>,
     pub tr_span_start: Vec<u64>,
@@ -2275,6 +2290,9 @@ impl vesper__check_2pact__session_1tables__TablesRef<'_> {
             ef_param_names: self.ef_param_names().to_vec(),
             ef_param_kinds: self.ef_param_kinds().to_vec(),
             ef_param_bounds: self.ef_param_bounds().to_vec(),
+            source_effect_count: self.source_effect_count(),
+            slot_labels: self.slot_labels().to_vec(),
+            slot_effects: self.slot_effects().to_vec(),
             tr_decl_idx: self.tr_decl_idx().to_vec(),
             tr_name: self.tr_name().to_vec(),
             tr_span_start: self.tr_span_start().to_vec(),
@@ -2301,7 +2319,7 @@ impl vesper__check_2pact__session_1tables__Tables {
     /// Builds the Vesper value of `tree` once, in this library's allocations
     /// (export ABI v4). Dropping the handle frees them.
     pub fn encode(tree: &vesper__check_2pact__session_1tables__TablesTree) -> Self {
-        let mut words = [0u64; 48];
+        let mut words = [0u64; 51];
         // SAFETY: `words` is the value's size, and every allocation the
         // encoder makes belongs to this library and passes to the value.
         unsafe { encode_vesper__check_2pact__session_1tables___tables(tree, &mut words) };
@@ -2315,7 +2333,7 @@ impl vesper__check_2pact__session_1tables__Tables {
 }
 
 /// # Safety
-/// `w` holds 48 zeroed words; the value written there owns what it allocates.
+/// `w` holds 51 zeroed words; the value written there owns what it allocates.
 unsafe fn encode_vesper__check_2pact__session_1tables___tables(tree: &vesper__check_2pact__session_1tables__TablesTree, w: &mut [u64]) {
     Abi::put(&tree.builtin_pkg, &mut w[0..]);
     Abi::put(&tree.local_pkg, &mut w[1..]);
@@ -2347,24 +2365,27 @@ unsafe fn encode_vesper__check_2pact__session_1tables___tables(tree: &vesper__ch
     w[27] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.ef_param_names) };
     w[28] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.ef_param_kinds) };
     w[29] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.ef_param_bounds) };
-    w[30] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.tr_decl_idx) };
-    w[31] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.tr_name) };
-    w[32] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.tr_span_start) };
-    w[33] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.tr_span_end) };
-    w[34] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.tr_param_start) };
-    w[35] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.tr_param_count) };
-    w[36] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.tr_param_kinds) };
-    w[37] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.tr_assoc_start) };
-    w[38] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.tr_assoc_count) };
-    w[39] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.tr_assoc_names) };
-    w[40] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.im_acc_idx) };
-    w[41] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.im_name) };
-    w[42] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.im_span_start) };
-    w[43] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.im_span_end) };
-    w[44] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.mo_acc_idx) };
-    w[45] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.mo_name) };
-    w[46] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.mo_span_start) };
-    w[47] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.mo_span_end) };
+    Abi::put(&tree.source_effect_count, &mut w[30..]);
+    w[31] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.slot_labels) };
+    w[32] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.slot_effects) };
+    w[33] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.tr_decl_idx) };
+    w[34] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.tr_name) };
+    w[35] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.tr_span_start) };
+    w[36] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.tr_span_end) };
+    w[37] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.tr_param_start) };
+    w[38] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.tr_param_count) };
+    w[39] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.tr_param_kinds) };
+    w[40] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.tr_assoc_start) };
+    w[41] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.tr_assoc_count) };
+    w[42] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.tr_assoc_names) };
+    w[43] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.im_acc_idx) };
+    w[44] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.im_name) };
+    w[45] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.im_span_start) };
+    w[46] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.im_span_end) };
+    w[47] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.mo_acc_idx) };
+    w[48] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.mo_name) };
+    w[49] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.mo_span_start) };
+    w[50] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.mo_span_end) };
 }
 
 /// An owned Rust tree of a Vesper `vesper__check_2pact__session__PactSession` value (export ABI v4): `vesper__check_2pact__session__PactSession::encode`
@@ -2405,7 +2426,7 @@ impl vesper__check_2pact__session__PactSession {
     /// Builds the Vesper value of `tree` once, in this library's allocations
     /// (export ABI v4). Dropping the handle frees them.
     pub fn encode(tree: &vesper__check_2pact__session__PactSessionTree) -> Self {
-        let mut words = [0u64; 268];
+        let mut words = [0u64; 271];
         // SAFETY: `words` is the value's size, and every allocation the
         // encoder makes belongs to this library and passes to the value.
         unsafe { encode_vesper__check_2pact__session___pact_session(tree, &mut words) };
@@ -2419,18 +2440,18 @@ impl vesper__check_2pact__session__PactSession {
 }
 
 /// # Safety
-/// `w` holds 268 zeroed words; the value written there owns what it allocates.
+/// `w` holds 271 zeroed words; the value written there owns what it allocates.
 unsafe fn encode_vesper__check_2pact__session___pact_session(tree: &vesper__check_2pact__session__PactSessionTree, w: &mut [u64]) {
     Abi::put(&tree.ok, &mut w[0..]);
     unsafe { encode_vesper__check_2data__input___ctx(&tree.ctx, &mut w[1..77]) };
     unsafe { encode_vesper__check_2pact__decl___decls(&tree.decls, &mut w[77..92]) };
     Abi::put(&tree.syms, &mut w[92..]);
-    unsafe { encode_vesper__check_2pact__session_1tables___tables(&tree.tables, &mut w[99..147]) };
-    w[147] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.im_conf_idx) };
-    w[148] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.mo_conf_idx) };
-    w[149] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.out) };
-    w[150] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.revision) };
-    unsafe { encode_vesper__pact___s(&tree.solver, &mut w[151..268]) };
+    unsafe { encode_vesper__check_2pact__session_1tables___tables(&tree.tables, &mut w[99..150]) };
+    w[150] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.im_conf_idx) };
+    w[151] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.mo_conf_idx) };
+    w[152] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.out) };
+    w[153] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.revision) };
+    unsafe { encode_vesper__pact___s(&tree.solver, &mut w[154..271]) };
 }
 
 /// An owned Rust tree of a Vesper `vesper__pact__S` value (export ABI v4): `vesper__pact__S::encode`
@@ -4144,7 +4165,7 @@ pub fn pact_session_mono_plan(s: &mut vesper__check_2pact__session__PactSession,
 
 /// Calls `pact_session_open` of the Vesper library `hybrid_pact` (`vesper_hybrid_pact_pact_session_open`).
 pub fn pact_session_open(input: &[u8]) -> vesper__check_2pact__session__PactSession {
-    let mut result = [0u64; 268];
+    let mut result = [0u64; 271];
     // SAFETY: `vesper_hybrid_pact_pact_session_open` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
