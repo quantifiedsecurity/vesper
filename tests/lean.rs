@@ -524,7 +524,7 @@ fn continuation_effects_with_mutable_arguments() {
         "53026",
     );
     agrees(
-        "linear effect Ask { fn ask() -> i64; } fn resume[T](sink k: fn@linear(sink i64) -> T) -> T { k(20) } fn main() -> i64 { handle Ask in { wrapping_add(Ask::ask(), 1) } with { return x => x, ask(k) => wrapping_mul(resume(k), 2), } }",
+        "linear effect Ask { fn ask() -> i64; } fn resume[T](sink k: fn@linear(sink i64) -> T) -> T { k(20) } fn main() -> i64 { handle Ask in { wrapping_add(Ask::ask(), 1) } with { return x => x, ask(k) => wrapping_mul(resume(sink k), 2), } }",
         "42",
     );
 }
@@ -648,13 +648,13 @@ example {S O A B : Type} {m : Type → Type} [Monad m]
 
 #[test]
 fn implicit_mutable_modes_and_handlers_inside_closures() {
-    // Omitted argument modes still resolve to the operation's `inout`.
+    // Operation and closure arguments name their `inout` mode explicitly.
     agrees(
-        "linear effect Inc { fn inc(inout x: i64); } fn main() -> i64 { let mut x = 40; handle Inc in { Inc::inc(x); } with { return v => v, inc(n, k) => { n = wrapping_add(n, 2); k(()) }, }; x }",
+        "linear effect Inc { fn inc(inout x: i64); } fn main() -> i64 { let mut x = 40; handle Inc in { Inc::inc(inout x); } with { return v => v, inc(n, k) => { n = wrapping_add(n, 2); k(()) }, }; x }",
         "42",
     );
     agrees(
-        "fn inc(inout x: i64) { x = wrapping_add(x, 2); } fn main() -> i64 { let mut x = 40; let f = |inout y: i64| { y = wrapping_add(y, 1); }; handle Fail[RuntimeError] in { inc(x); f(x); } with { return v => v, raise(e, k) => (), }; x }",
+        "fn inc(inout x: i64) { x = wrapping_add(x, 2); } fn main() -> i64 { let mut x = 40; let f = |inout y: i64| { y = wrapping_add(y, 1); }; handle Fail[RuntimeError] in { inc(inout x); f(inout x); } with { return v => v, raise(e, k) => (), }; x }",
         "43",
     );
     // A handler installed inside a closure still passes frame lenses.
@@ -667,7 +667,7 @@ fn implicit_mutable_modes_and_handlers_inside_closures() {
 #[test]
 fn handlers_preserve_implicit_method_argument_mutations() {
     agrees(
-        "copy struct Actor { value: i64 } impl Actor { fn bump(in self, inout x: i64) { x = wrapping_add(x, 2); } } fn main() -> i64 { let a = Actor { value: 0 }; let mut x = 40; handle Fail[RuntimeError] in { a.bump(x); } with { return v => v, raise(e, k) => (), }; x }",
+        "copy struct Actor { value: i64 } impl Actor { fn bump(in self, inout x: i64) { x = wrapping_add(x, 2); } } fn main() -> i64 { let a = Actor { value: 0 }; let mut x = 40; handle Fail[RuntimeError] in { a.bump(inout x); } with { return v => v, raise(e, k) => (), }; x }",
         "42",
     );
 }
@@ -675,7 +675,7 @@ fn handlers_preserve_implicit_method_argument_mutations() {
 #[test]
 fn handler_frames_merge_selectors_with_different_arities() {
     agrees(
-        "linear effect A { fn change(in n: i64); } linear effect B { fn change(in n: i64, inout x: i64); } fn main() -> i64 { let mut x = 40; handle a: A in { handle b: B in { b.change(0, x); } with { return v => v, change(n, x, k) => { x = wrapping_add(x, 2); k(()) }, }; } with { return v => v, change(n, k) => k(()), }; x }",
+        "linear effect A { fn change(in n: i64); } linear effect B { fn change(in n: i64, inout x: i64); } fn main() -> i64 { let mut x = 40; handle a: A in { handle b: B in { b.change(0, inout x); } with { return v => v, change(n, x, k) => { x = wrapping_add(x, 2); k(()) }, }; } with { return v => v, change(n, k) => k(()), }; x }",
         "42",
     );
 }

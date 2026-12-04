@@ -168,7 +168,7 @@ fn unbounded_generic_callees_inline() {
 #[test]
 fn generic_callees_that_need_span_types_stay_calls() {
     let source = "fn id[T](sink x: T) -> T { x } \
-        fn wrap[T](sink x: T) -> T { id(x) } \
+        fn wrap[T](sink x: T) -> T { id(sink x) } \
         fn main() -> i64 { wrapping_add(wrap(40), wrap(2)) }";
     agree(source, "42");
     let (report, program) = inlined(source);

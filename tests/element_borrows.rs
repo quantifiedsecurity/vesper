@@ -144,7 +144,7 @@ fn main() -> u64 {{
     let mut s = fresh(0);
     s.slots.push(4);
     s.slots.push(5);
-    states.push(s);
+    states.push(sink s);
     wrapping_add(wrapping_mul(empty, 100), first_len(in states))
 }}
 "
@@ -290,7 +290,7 @@ fn checked_indices_respect_element_ownership() {
 fn swap_and_replace_exchange_elements() {
     let source = handled(&format!(
         "{STATE}fn put[T: mod affine](inout xs: ChunkSeq[T], i: u64, sink v: T) -> T eff [Fail[RuntimeError]] {{
-    replace(inout xs[i], v)
+    replace(inout xs[i], sink v)
 }}
 fn lend[T: mod affine](inout xs: ChunkSeq[T], inout y: T) eff [Fail[RuntimeError]] {{
     swap(inout xs[0], inout y)
@@ -338,7 +338,7 @@ fn body() -> u64 eff [Fail[RuntimeError]] {{
 fn narrow_elements_are_viewed_at_their_width() {
     let source = handled(
         "fn bump[T: mod affine](inout xs: ChunkSeq[T], sink v: T) -> bool {
-    match xs.try_get_mut(1) { Some(x) => { let old = replace(inout x, v); true }, None => false }
+    match xs.try_get_mut(1) { Some(x) => { let old = replace(inout x, sink v); true }, None => false }
 }
 fn inc(inout x: u32) { x = wrapping_add(x, 100); }
 fn body() -> u64 eff [Fail[RuntimeError]] {

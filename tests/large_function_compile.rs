@@ -108,20 +108,20 @@ pub fn compress(in cv: Slice[u32], in m: Slice[u32], counter: u64, block_len: u3
             );
             if spill && gi % 4 == 3 {
                 for k in 0..16 {
-                    s += &format!("    out.try_set({k}, s{k});\n");
+                    s += &format!("    r#out.try_set({k}, s{k});\n");
                 }
                 for k in 0..16 {
-                    s += &format!("    s{k} = word(in out, {k});\n");
+                    s += &format!("    s{k} = word(in r#out, {k});\n");
                 }
             }
         }
         order = PERM.iter().map(|&p| order[p]).collect();
     }
     for i in 0..8 {
-        s += &format!("    out.try_set({i}, s{i} ^ s{});\n", i + 8);
+        s += &format!("    r#out.try_set({i}, s{i} ^ s{});\n", i + 8);
     }
     for i in 0..8 {
-        s += &format!("    out.try_set({}, s{} ^ c{i});\n", i + 8, i + 8);
+        s += &format!("    r#out.try_set({}, s{} ^ c{i});\n", i + 8, i + 8);
     }
     s += "}\n";
     s + &blake3_main(iters)

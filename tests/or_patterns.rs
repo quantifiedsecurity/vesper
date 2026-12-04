@@ -94,7 +94,7 @@ fn main() -> u64 {
     s.push(2);
     let mut u: ChunkSeq[u64] = ChunkSeq::new();
     u.push(3);
-    wrapping_add(wrapping_mul(pick(K::B, s), 100), pick(K::C, u))
+    wrapping_add(wrapping_mul(pick(K::B, sink s), 100), pick(K::C, sink u))
 }
 "#;
     assert_eq!(agree("or_pattern_moves", source), 1201);

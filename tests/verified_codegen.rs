@@ -513,7 +513,7 @@ fn constructs_outside_the_subset_are_typed_errors() {
         Unsupported::Float,
     );
     rejects(
-        "fn main() -> i64 { region r { let m = r.checkpoint(); r.commit(m); 1 } }",
+        "fn main() -> i64 { region r { let m = r.checkpoint(); r.commit(sink m); 1 } }",
         Unsupported::Effect,
     );
     // Nothing supplies the entry's region capabilities.

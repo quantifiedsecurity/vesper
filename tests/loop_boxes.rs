@@ -165,7 +165,7 @@ fn return_and_break_with_live_boxes() {
     let mut b = plain(1);
     let mut i: i64 = 0;
     loop {{
-        if b.step(10) > limit {{ return take(b); }}
+        if b.step(10) > limit {{ return take(sink b); }}
         i = wrapping_add(i, 1);
         b = plain(i);
         if i > 100 {{ return keep.step(0); }}
@@ -202,7 +202,7 @@ fn moves_on_leaving_paths() {
     let mut t: i64 = 0;
     for i in 0..n {{
         if i == stop {{
-            t = wrapping_add(t, take(b));
+            t = wrapping_add(t, take(sink b));
             break;
         }}
         t = wrapping_add(t, 1);

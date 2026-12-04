@@ -94,7 +94,7 @@ pub fn pool_views(blocks: u64, rounds: u64) -> u64 {
                 None => ChunkSeq::new[u32](),
             };
             match states.try_get_mut(b) {
-                Some(s) => { let _old = replace(inout s.rows, next); },
+                Some(s) => { let _old = replace(inout s.rows, sink next); },
                 None => {},
             }
             b = wrapping_add(b, 1);

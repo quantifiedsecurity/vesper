@@ -181,7 +181,7 @@ fn main() -> u64 {
     o.push_str("abc");
     let s = o;
     let n = { let v = s.as_bytes(); v.len() };
-    wrapping_add(n, consume(s))
+    wrapping_add(n, consume(sink s))
 }
 "#;
     assert_eq!(differential("after", source), 6);

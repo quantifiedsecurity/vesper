@@ -179,7 +179,7 @@ pub fn running() -> u64 eff [Ffi[Crypto]] {
     let snap = match hasher_clone(in h) {
         Option::Some(s) => s,
         Option::None => {
-            hasher_free(h);
+            hasher_free(sink h);
             return 2;
         },
     };
@@ -194,8 +194,8 @@ pub fn running() -> u64 eff [Ffi[Crypto]] {
         return v => v,
         raise(e, _) => status_of(e),
     };
-    hasher_free(snap);
-    hasher_free(h);
+    hasher_free(sink snap);
+    hasher_free(sink h);
     if r != 0 {
         return r;
     }
@@ -322,7 +322,7 @@ pub fn chacha_poly() -> u64 eff [Ffi[Crypto]] {
         return v => v,
         raise(e, _) => status_of(e),
     };
-    aead_free(a);
+    aead_free(sink a);
     r
 }
 
@@ -333,7 +333,7 @@ pub fn gcm() -> u64 eff [Ffi[Crypto]] {
     let nonce = zeros(12);
     match aead_new(2, in key.as_slice()) {
         Option::Some(w) => {
-            aead_free(w);
+            aead_free(sink w);
             return 4;
         },
         Option::None => {},
@@ -350,7 +350,7 @@ pub fn gcm() -> u64 eff [Ffi[Crypto]] {
         return v => v,
         raise(e, _) => status_of(e),
     };
-    aead_free(a);
+    aead_free(sink a);
     r
 }
 
@@ -364,7 +364,7 @@ pub fn blocks() -> u64 eff [Ffi[Crypto]] {
     let b2 = match aes_new(in k256.as_slice()) {
         Option::Some(b) => b,
         Option::None => {
-            aes_free(b1);
+            aes_free(sink b1);
             return 2;
         },
     };
@@ -392,8 +392,8 @@ pub fn blocks() -> u64 eff [Ffi[Crypto]] {
         return v => v,
         raise(e, _) => status_of(e),
     };
-    aes_free(b2);
-    aes_free(b1);
+    aes_free(sink b2);
+    aes_free(sink b1);
     r
 }
 

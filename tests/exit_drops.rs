@@ -214,7 +214,7 @@ fn g(c: bool) -> u64 {
     r.found.push(1);
     r.scope.push(2);
     r.scope.push(3);
-    let n = if c { eat(r.found) } else { 9 };
+    let n = if c { eat(sink r.found) } else { 9 };
     wrapping_add(n, r.scope.len())
 }
 fn main() -> u64 { wrapping_add(wrapping_mul(g(true), 100), g(false)) }
@@ -231,7 +231,7 @@ fn main() -> u64 {
     let mut r = R { found: String::with_capacity(4), scope: String::with_capacity(4) };
     r.found.push_str(\"ab\");
     r.scope.push_str(\"cde\");
-    pick(r).len()
+    pick(sink r).len()
 }
 ";
     assert_eq!(execute(src), "2");

@@ -217,7 +217,7 @@ fn main() -> u64 {
     outer.push(ChunkSeq::new[u64]());
     let mut c: ChunkSeq[u64] = ChunkSeq::new[u64]();
     c.push(11);
-    outer.push(c);
+    outer.push(sink c);
     outer.push(ChunkSeq::with_capacity[u64](0));
     for i in u(0)..u(4) {
         total = match outer.pop() {
@@ -256,7 +256,7 @@ fn logs() -> u64 eff [Log] { wrapping_add(Log::log(3), Log::log(4)) }
 fn main() -> u64 {
     let got = handle Log state s = ChunkSeq::new[u64]() in { logs() } with {
         return (x, s) => wrapping_add(x, sum(in s)),
-        log(v, s, k) => { let mut t = s; t.push(v); k(v, t) },
+        log(v, s, k) => { let mut t = s; t.push(v); k(v, sink t) },
     };
     got & 255
 }

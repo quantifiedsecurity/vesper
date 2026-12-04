@@ -194,7 +194,7 @@ fn unsupported_source_shapes_are_rejected_before_code_exists() {
     shape(
         &read_only(
             "fn read(sink t: Ticket) -> Io;",
-            "let t = Ticket { id: 1 }; match Pulse::read(t) { Got(n) => n, IoFailed(c) => c, IoCancelled => 0, }",
+            "let t = Ticket { id: 1 }; match Pulse::read(sink t) { Got(n) => n, IoFailed(c) => c, IoCancelled => 0, }",
         ),
         &pulse(vec![read()]),
         "its buffer is not passed inout",

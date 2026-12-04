@@ -69,7 +69,7 @@ fn inputs() -> Vec<String> {
 #[test]
 fn dispatched_kernel_matches_the_host_encoder() {
     for text in inputs() {
-        let literal = serde_json::to_string(&text).unwrap();
+        let literal = parser::quote_string_literal(&text);
         let (interpreted, jit) = run(&format!(
             "fn main() -> u64 {{ json_string_size({literal}) }}"
         ));
@@ -82,7 +82,7 @@ fn dispatched_kernel_matches_the_host_encoder() {
 #[test]
 fn baseline_kernel_matches_the_host_encoder() {
     for text in inputs() {
-        let literal = serde_json::to_string(&text).unwrap();
+        let literal = parser::quote_string_literal(&text);
         let (interpreted, jit) = run(&format!(
             "fn main() -> u64 {{ if Isa::supported[Baseline128]() {{ wrapping_add(cost_from16({literal}, 0, 0), 2) }} else {{ 0 }} }}"
         ));

@@ -540,7 +540,13 @@ fn actual_checked_world_carrier_routing_mutants_refuse_aliasing() {
                 "second",
                 "first",
             ),
-            mutant("routing", "close(right)", "close(".len(), "right", "left"),
+            mutant(
+                "routing",
+                "close(sink right)",
+                "close(sink ".len(),
+                "right",
+                "left",
+            ),
         ] {
             let (result, report) = execute(
                 &world,
@@ -629,8 +635,8 @@ fn actual_returned_carriers_are_validated_without_claiming_exhaustion() {
         ),
         (
             "dead_return",
-            "close(first);\n    second",
-            "close(first);\n    ".len(),
+            "close(sink first);\n    second",
+            "close(sink first);\n    ".len(),
             "second",
             "first",
             Failure::AlreadyConsumed,

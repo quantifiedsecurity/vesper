@@ -580,7 +580,7 @@ pub fn main() -> u64 {{
     let mut evs_rev: ChunkSeq[FlightEvent] = ChunkSeq::new();
     loop {{
         match evs.pop() {{
-            Option::Some(ev) => evs_rev.push(ev),
+            Option::Some(ev) => evs_rev.push(sink ev),
             Option::None => break,
         }}
     }}
@@ -588,7 +588,7 @@ pub fn main() -> u64 {{
     let mut snaps_rev: ChunkSeq[SnapshotImage] = ChunkSeq::new();
     loop {{
         match snaps.pop() {{
-            Option::Some(sn) => snaps_rev.push(sn),
+            Option::Some(sn) => snaps_rev.push(sink sn),
             Option::None => break,
         }}
     }}
@@ -1159,7 +1159,7 @@ pub fn main() -> u64 {{
     let mut rev: ChunkSeq[@vesper/chrono::ring::FlightEvent] = ChunkSeq::new();
     loop {{
         match rec_evs.pop() {{
-            Option::Some(e) => rev.push(e),
+            Option::Some(e) => rev.push(sink e),
             Option::None => break,
         }}
     }}
@@ -1274,7 +1274,7 @@ pub fn main() -> u64 {{
         snapshots: snapshots(in rec),
         redactions: ChunkSeq::new(),
     }};
-    let mut sess = match from_bundle(bundle) {{
+    let mut sess = match from_bundle(sink bundle) {{
         Result::Ok(s) => s,
         Result::Err(_) => return 1,
     }};
@@ -2026,7 +2026,7 @@ fn mix_all(h_in: u64, inout seq: ChunkSeq[EteElementAt]) -> u64 {{
     let mut rev: ChunkSeq[EteElementAt] = ChunkSeq::new();
     loop {{
         match seq.pop() {{
-            Option::Some(x) => rev.push(x),
+            Option::Some(x) => rev.push(sink x),
             Option::None => break,
         }}
     }}
@@ -2337,7 +2337,7 @@ fn mix_all(h_in: u64, inout seq: ChunkSeq[PtPacketAt]) -> u64 {{
     let mut rev: ChunkSeq[PtPacketAt] = ChunkSeq::new();
     loop {{
         match seq.pop() {{
-            Option::Some(x) => rev.push(x),
+            Option::Some(x) => rev.push(sink x),
             Option::None => break,
         }}
     }}
@@ -2691,7 +2691,7 @@ pub fn main() -> u64 {{
     let mut rev: ChunkSeq[Branch] = ChunkSeq::new();
     loop {{
         match trace.branches.pop() {{
-            Option::Some(b) => rev.push(b),
+            Option::Some(b) => rev.push(sink b),
             Option::None => break,
         }}
     }}
@@ -2893,7 +2893,7 @@ pub fn main() -> u64 {
         snapshots: snaps,
         redactions: reds,
     };
-    let mut session = match from_bundle(rb) {
+    let mut session = match from_bundle(sink rb) {
         Result::Ok(s) => s,
         Result::Err(_) => return 5,
     };

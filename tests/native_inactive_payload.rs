@@ -294,7 +294,7 @@ fn main() -> u64 {
         replace(inout held, k);
         total = wrapping_add(total, weigh(make(k)));
     }
-    wrapping_add(total, weigh(held))
+    wrapping_add(total, weigh(sink held))
 }
 "#;
     let got = differential("drops", source);

@@ -236,7 +236,7 @@ fn main() -> u64 {{
     let c = seq_param(inout xs);
     let mut ws: ChunkSeq[u64] = ChunkSeq::new();
     ws.push(11);
-    let d = sink_param(ws);
+    let d = sink_param(sink ws);
     let e = slice_param(inout xs.as_slice_mut());
     let mut text = String::new();
     text.push_str(in \"xyz\");

@@ -65,7 +65,7 @@ fn actual_source_linear_temporary_abort_has_real_unicode_definition_cause() {
         && other.span == d.span
         && other.related == d.related));
 }
-const DOUBLE: &str = "// 😀\nlinear struct Tx{} fn drop(sink tx:Tx){let Tx{}=tx;} fn f(sink first:Tx,sink second:Tx){drop(first);drop(second);}";
+const DOUBLE: &str = "// 😀\nlinear struct Tx{} fn drop(sink tx:Tx){let Tx{}=tx;} fn f(sink first:Tx,sink second:Tx){drop(sink first);drop(sink second);}";
 fn double_consume() -> (Checked, Program, ValueId, Span, Span, Span) {
     let (checked, mut program) = lower(DOUBLE);
     let f = program.functions.get_mut("f").unwrap();
@@ -297,7 +297,8 @@ fn joins_attach_only_static_declarations_without_cross_branch_consume_guesses() 
 }
 #[test]
 fn loop_revisits_converge_without_propagating_diagnostic_provenance_in_state() {
-    let source = "linear struct Tx{} fn drop(sink tx:Tx){let Tx{}=tx;} fn f(sink tx:Tx){drop(tx);}";
+    let source =
+        "linear struct Tx{} fn drop(sink tx:Tx){let Tx{}=tx;} fn f(sink tx:Tx){drop(sink tx);}";
     let (checked, mut program) = lower(source);
     let f = program.functions.get_mut("f").unwrap();
     f.blocks[0].terminator = Terminator::Jump {

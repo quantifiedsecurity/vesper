@@ -944,18 +944,10 @@ fn lean_and_wasm_refuse_with_typed_errors() {
         let error = lean::extract(&c.world).unwrap_err();
         assert!(error.contains("float intrinsic"), "{source}: {error}");
     }
+    // Both Wasm backends compile binary32 values now.
     let c = accepted("fn main() -> f32 { 1.5 }");
-    let error = vesper::wasm_backend::compile(&c.world, "main", &Default::default()).unwrap_err();
-    assert!(
-        matches!(
-            error,
-            vesper::wasm_backend::WasmError::Unsupported {
-                construct: vesper::wasm_backend::Unsupported::Float32,
-                ..
-            }
-        ),
-        "{error:?}"
-    );
+    vesper::wasm_backend::compile(&c.world, "main", &Default::default())
+        .unwrap_or_else(|error| panic!("{error:?}"));
 }
 
 /// An AOT executable computes the same corpus and transcendental hashes as

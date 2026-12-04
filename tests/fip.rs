@@ -220,7 +220,7 @@ impl Wrap {
     // Formatting idempotence preserves `@fip`.
     let fmt1 = vesper_fmt::format_source(SECTION_12_4_RB_TREE, vesper_fmt::Limits::default())
         .expect("format pass 1");
-    assert!(fmt1.output.contains("@fip fn balance_left"));
+    assert!(fmt1.output.contains("@fip\nfn balance_left"));
     let fmt2 = vesper_fmt::format_source(&fmt1.output, vesper_fmt::Limits::default())
         .expect("format pass 2");
     assert_eq!(fmt1.output, fmt2.output);
@@ -466,7 +466,7 @@ fn stage4_ir_opt_pairs_all_slots_in_balance_left_and_forwarded_tail_calls() {
     sink left: Option[Box[RbNode[K, V]]],
     sink right: Option[Box[RbNode[K, V]]],
 ) -> Box[RbNode[K, V]] eff [] {{
-    balance_left[K, V](color, key, val, left, right)
+    balance_left[K, V](color, key, sink val, sink left, sink right)
 }}
 
 @fip fn rotate_local(
@@ -475,7 +475,7 @@ fn stage4_ir_opt_pairs_all_slots_in_balance_left_and_forwarded_tail_calls() {
     sink right: Option[Box[RbNode[i64, i64]]],
 ) -> (RbNode[i64, i64], Box[RbNode[i64, i64]]) eff [] {{
     let Box(s) = spare;
-    let rot = balance_left[i64, i64](Color::Black, 30, 300, Some(boxed_left), right);
+    let rot = balance_left[i64, i64](Color::Black, 30, 300, Some(boxed_left), sink right);
     (s, rot)
 }}
 "#
@@ -561,7 +561,7 @@ fn check_rotation() -> u64 {{
     let ll = Box::new(RbNode {{ color: Color::Red, key: 10, val: 100, left: Some(a), right: Some(b) }});
     let l = Box::new(RbNode {{ color: Color::Red, key: 20, val: 200, left: Some(ll), right: Some(c) }});
 
-    let Box(root) = fip_driver(l, r);
+    let Box(root) = fip_driver(sink l, sink r);
     // Expected after Red-Red left-left rotation:
     // root: Red (key=20, val=200)
     // root.left: Black (key=10, val=100, left=5, right=15)
@@ -569,14 +569,14 @@ fn check_rotation() -> u64 {{
     let root_ok = match root.color {{ Color::Red => root.key == 20 && root.val == 200, Color::Black => false }};
     let left_ok = match root.left {{
         Some(Box(nl)) => match nl.color {{
-            Color::Black => nl.key == 10 && nl.val == 100 && node_score(nl.left, 1) == 57 && node_score(nl.right, 1) == 167,
+            Color::Black => nl.key == 10 && nl.val == 100 && node_score(sink nl.left, 1) == 57 && node_score(sink nl.right, 1) == 167,
             Color::Red => false,
         }},
         None => false,
     }};
     let right_ok = match root.right {{
         Some(Box(nr)) => match nr.color {{
-            Color::Black => nr.key == 40 && nr.val == 4 && node_score(nr.left, 1) == 277 && node_score(nr.right, 1) == 552,
+            Color::Black => nr.key == 40 && nr.val == 4 && node_score(sink nr.left, 1) == 277 && node_score(sink nr.right, 1) == 552,
             Color::Red => false,
         }},
         None => false,
@@ -586,7 +586,7 @@ fn check_rotation() -> u64 {{
     let bl = Box::new(RbNode {{ color: Color::Black, key: 7, val: 70, left: None, right: None }});
     let Box(fb) = balance_left[i64, i64](Color::Black, 99, 9, Some(bl), None);
     let fb_ok = match fb.color {{
-        Color::Black => fb.key == 99 && fb.val == 9 && node_score(fb.left, 1) == 79,
+        Color::Black => fb.key == 99 && fb.val == 9 && node_score(sink fb.left, 1) == 79,
         Color::Red => false,
     }};
 
@@ -930,7 +930,7 @@ fn opt_none() -> Option[Box[i64]] {
 }
 
 fn cons(h: i64, sink t: List) -> List {
-    List::Cons { head: h, tail: Box::new(t) }
+    List::Cons { head: h, tail: Box::new(sink t) }
 }
 
 fn check_nan() -> bool {

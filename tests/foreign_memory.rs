@@ -321,10 +321,10 @@ fn foreign_memory_never_moves_while_c_may_hold_it() {
         "fn f(inout r: Ring, inout s: ChunkSeq[u8]) { swap(inout r.data, inout s); }",
         // Through a field path, a match binding, a `let` and a generic.
         "linear struct Pair { r: Ring, n: u64 }\nfn f(inout p: Pair) { p.r.data.push(1); }",
-        "fn f(sink o: Option[Ring]) -> u64 eff [Ffi[Xsk]] { match o { Some(r) => { let mut r2 = r; r2.data.push(1); Xsk::xsk_ring_unmap(r2); 1 }, None => 0 } }",
+        "fn f(sink o: Option[Ring]) -> u64 eff [Ffi[Xsk]] { match o { Some(r) => { let mut r2 = r; r2.data.push(1); Xsk::xsk_ring_unmap(sink r2); 1 }, None => 0 } }",
         "fn g[T](inout p: Pinned[T], inout s: ChunkSeq[T]) { swap(inout p.data, inout s); }",
         // Through a handler's return clause and an operation clause.
-        "effect Ask { fn ask() -> u64; }\nfn f(sink r: Ring) -> u64 eff [Ffi[Xsk]] { handle Ask in { r } with { return m => { let mut m2 = m; m2.data.push(1); Xsk::xsk_ring_unmap(m2); 1 }, ask(resume) => resume(0), } }",
+        "effect Ask { fn ask() -> u64; }\nfn f(sink r: Ring) -> u64 eff [Ffi[Xsk]] { handle Ask in { r } with { return m => { let mut m2 = m; m2.data.push(1); Xsk::xsk_ring_unmap(sink m2); 1 }, ask(resume) => resume(0), } }",
         // A view held across a foreign call, which may write the memory:
         // bound, directly or through a function that calls into C, or lent
         // to such a function.
@@ -333,15 +333,15 @@ fn foreign_memory_never_moves_while_c_may_hold_it() {
         "fn pump(inout s: Socket) -> u32 eff [Ffi[Xsk]] { Xsk::xsk_kernel_rx(inout s, 1) }\nfn f(inout s: Socket, in r: Ring) -> u64 eff [Ffi[Xsk]] { let v = r.data.as_slice(); let n = v.len(); pump(inout s); n }",
         "fn pump(inout s: Socket, in v: Slice[u8]) -> u64 eff [Ffi[Xsk]] { Xsk::xsk_kernel_rx(inout s, 1); v.len() }\nfn f(inout s: Socket, in r: Ring) -> u64 eff [Ffi[Xsk]] { pump(inout s, in r.data[0..8]) }",
         "fn pump(inout s: Socket, in v: Slice[u8]) -> u64 eff [Ffi[Xsk]] { Xsk::xsk_kernel_rx(inout s, 1); v.len() }\nfn f(inout s: Socket, in p: Pinned[u8]) -> u64 eff [Ffi[Xsk]] { pump(inout s, in p.data.as_slice()) }",
-        "effect Give { fn give(sink r: Ring) -> u64; }\nfn f(sink r: Ring) -> u64 eff [Ffi[Xsk]] { handle Give in { Give::give(r) } with { return v => v, give(m, resume) => { let mut m2 = m; m2.data.push(1); Xsk::xsk_ring_unmap(m2); resume(1) }, } }",
+        "effect Give { fn give(sink r: Ring) -> u64; }\nfn f(sink r: Ring) -> u64 eff [Ffi[Xsk]] { handle Give in { Give::give(sink r) } with { return v => v, give(m, resume) => { let mut m2 = m; m2.data.push(1); Xsk::xsk_ring_unmap(sink m2); resume(1) }, } }",
     ] {
         let e = refused(body);
         assert_eq!(e.kind, FfiErrorKind::BufferMisuse, "{body}: {e}");
     }
     // Moving it out is refused, by the checker or by the buffer rule.
     for body in [
-        "fn f(sink p: Pinned[u8]) -> ChunkSeq[u8] { let s = p.data; release(p); s }",
-        "fn f(sink r: Ring) -> u64 eff [Ffi[Xsk]] { let s = r.data; Xsk::xsk_ring_unmap(r); s.len() }",
+        "fn f(sink p: Pinned[u8]) -> ChunkSeq[u8] { let s = p.data; release(sink p); s }",
+        "fn f(sink r: Ring) -> u64 eff [Ffi[Xsk]] { let s = r.data; Xsk::xsk_ring_unmap(sink r); s.len() }",
     ] {
         let e = refused(body);
         assert!(
@@ -399,7 +399,7 @@ fn foreign_memory_never_moves_while_c_may_hold_it() {
                 v.len()
             }};
             u.data.try_write_u32_le(0, 1);
-            release(u);
+            release(sink u);
             n
         }}"
     );
@@ -408,36 +408,36 @@ fn foreign_memory_never_moves_while_c_may_hold_it() {
 
 #[test]
 fn mappings_and_pinned_buffers_are_linear_and_views_cannot_escape() {
-    let ring = "match Xsk::xsk_ring_map(in s, 192) { Some(r) => r, None => { Xsk::xsk_socket_free(s); release(u); return 0; } }";
-    let socket = "let mut u = umem(); let s = match Xsk::xsk_socket_new(inout u, 2048) { Some(s) => s, None => { release(u); return 0; } };";
+    let ring = "match Xsk::xsk_ring_map(in s, 192) { Some(r) => r, None => { Xsk::xsk_socket_free(sink s); release(sink u); return 0; } }";
+    let socket = "let mut u = umem(); let s = match Xsk::xsk_socket_new(inout u, 2048) { Some(s) => s, None => { release(sink u); return 0; } };";
     let cases = [
         // Never released.
         (
-            format!("pub fn f() -> u64 eff [Ffi[Xsk]] {{ {socket} let r = {ring}; Xsk::xsk_socket_free(s); release(u); 1 }}"),
+            format!("pub fn f() -> u64 eff [Ffi[Xsk]] {{ {socket} let r = {ring}; Xsk::xsk_socket_free(sink s); release(sink u); 1 }}"),
             "E0302",
         ),
         ("pub fn f() -> u64 { let u = umem(); 1 }".to_owned(), "E0302"),
         // Used after its release.
         (
-            format!("pub fn f() -> u64 eff [Ffi[Xsk]] {{ {socket} let r = {ring}; Xsk::xsk_ring_unmap(r); let n = r.data.len(); Xsk::xsk_socket_free(s); release(u); n }}"),
+            format!("pub fn f() -> u64 eff [Ffi[Xsk]] {{ {socket} let r = {ring}; Xsk::xsk_ring_unmap(sink r); let n = r.data.len(); Xsk::xsk_socket_free(sink s); release(sink u); n }}"),
             "E0303",
         ),
         (
-            "pub fn f() -> u64 { let u = umem(); release(u); u.data.len() }".to_owned(),
+            "pub fn f() -> u64 { let u = umem(); release(sink u); u.data.len() }".to_owned(),
             "E0303",
         ),
         // Released twice.
         (
-            format!("pub fn f() -> u64 eff [Ffi[Xsk]] {{ {socket} let r = {ring}; Xsk::xsk_ring_unmap(r); Xsk::xsk_ring_unmap(r); Xsk::xsk_socket_free(s); release(u); 1 }}"),
+            format!("pub fn f() -> u64 eff [Ffi[Xsk]] {{ {socket} let r = {ring}; Xsk::xsk_ring_unmap(sink r); Xsk::xsk_ring_unmap(sink r); Xsk::xsk_socket_free(sink s); release(sink u); 1 }}"),
             "E0303",
         ),
         // A bound view keeps its mapping or buffer from being released.
         (
-            format!("pub fn f() -> u64 eff [Ffi[Xsk]] {{ {socket} let r = {ring}; let v = r.data.as_slice(); Xsk::xsk_ring_unmap(r); Xsk::xsk_socket_free(s); release(u); v.len() }}"),
+            format!("pub fn f() -> u64 eff [Ffi[Xsk]] {{ {socket} let r = {ring}; let v = r.data.as_slice(); Xsk::xsk_ring_unmap(sink r); Xsk::xsk_socket_free(sink s); release(sink u); v.len() }}"),
             "E1531",
         ),
         (
-            "pub fn f() -> u64 { let u = umem(); let v = u.data.as_slice(); release(u); v.len() }"
+            "pub fn f() -> u64 { let u = umem(); let v = u.data.as_slice(); release(sink u); v.len() }"
                 .to_owned(),
             "E1531",
         ),
@@ -451,23 +451,23 @@ fn mappings_and_pinned_buffers_are_linear_and_views_cannot_escape() {
         // A bound view of a `let mut` mapping freezes it while in scope:
         // no release and no write through it.
         (
-            format!("pub fn f() -> u64 eff [Ffi[Xsk]] {{ {socket} let mut r = {ring}; let v = r.data.as_slice(); let n = v.len(); Xsk::xsk_ring_unmap(r); Xsk::xsk_socket_free(s); release(u); n }}"),
+            format!("pub fn f() -> u64 eff [Ffi[Xsk]] {{ {socket} let mut r = {ring}; let v = r.data.as_slice(); let n = v.len(); Xsk::xsk_ring_unmap(sink r); Xsk::xsk_socket_free(sink s); release(sink u); n }}"),
             "E1531",
         ),
         (
-            "pub fn f() -> u64 { let mut u = umem(); let v = u.data.as_slice(); u.data.try_write_u32_le(0, 1); let n = v.len(); release(u); n }"
+            "pub fn f() -> u64 { let mut u = umem(); let v = u.data.as_slice(); u.data.try_write_u32_le(0, 1); let n = v.len(); release(sink u); n }"
                 .to_owned(),
             "E1531",
         ),
         // A mutable binding of a view stays refused.
         (
-            "pub fn f() -> u64 { let u = umem(); let mut v = u.data.as_slice(); let n = v.len(); release(u); n }"
+            "pub fn f() -> u64 { let u = umem(); let mut v = u.data.as_slice(); let n = v.len(); release(sink u); n }"
                 .to_owned(),
             "E1521",
         ),
         // A live mapping may not cross an abortable effect.
         (
-            format!("copy struct E {{ c: u32 }}\npub fn f() -> u64 eff [Ffi[Xsk], Fail[E]] {{ {socket} let r = {ring}; Fail::raise(E {{ c: 1 }}); Xsk::xsk_ring_unmap(r); Xsk::xsk_socket_free(s); release(u); 1 }}"),
+            format!("copy struct E {{ c: u32 }}\npub fn f() -> u64 eff [Ffi[Xsk], Fail[E]] {{ {socket} let r = {ring}; Fail::raise(E {{ c: 1 }}); Xsk::xsk_ring_unmap(sink r); Xsk::xsk_socket_free(sink s); release(sink u); 1 }}"),
             "E0402",
         ),
     ];
@@ -775,7 +775,7 @@ pub fn spin_and_ack() -> u64 eff [Ffi[RingAtom]] {
     };
     let bad_store = r.data.try_atomic_store_u32(2, 99, MemoryOrder::Release);
     if mis != 0 || oob != 0 || bad_store {
-        RingAtom::ring_free(r);
+        RingAtom::ring_free(sink r);
         return 0;
     }
     // Spin on offset 0 (no foreign call in loop) until host thread releases payload.
@@ -787,7 +787,7 @@ pub fn spin_and_ack() -> u64 eff [Ffi[RingAtom]] {
                 }
             }
             None => {
-                RingAtom::ring_free(r);
+                RingAtom::ring_free(sink r);
                 return 0;
             }
         }
@@ -797,7 +797,7 @@ pub fn spin_and_ack() -> u64 eff [Ffi[RingAtom]] {
         None => 0,
     };
     r.data.try_atomic_store_u32(4, 2, MemoryOrder::Release);
-    RingAtom::ring_free(r);
+    RingAtom::ring_free(sink r);
     payload
 }
 
@@ -921,9 +921,9 @@ fn checked_aliasing_rule_runtime_traps_and_reuse_after_release() {
             "overlap_mappings" => format!(
                 "pub fn run() -> u64 eff [Ffi[Alias]] {{
                     let m1 = match Alias::map_fixed({base}, 8) {{ Some(m) => m, None => return 1 }};
-                    let m2 = match Alias::map_fixed({}, 4) {{ Some(m) => m, None => {{ Alias::unmap_fixed(m1); return 2 }} }};
-                    Alias::unmap_fixed(m2);
-                    Alias::unmap_fixed(m1);
+                    let m2 = match Alias::map_fixed({}, 4) {{ Some(m) => m, None => {{ Alias::unmap_fixed(sink m1); return 2 }} }};
+                    Alias::unmap_fixed(sink m2);
+                    Alias::unmap_fixed(sink m1);
                     0
                 }}",
                 base + 8
@@ -937,7 +937,7 @@ fn checked_aliasing_rule_runtime_traps_and_reuse_after_release() {
                     Some(m) => m,
                     None => { let Pinned { data } = p; return 1 }
                 };
-                Alias::unmap_fixed(m);
+                Alias::unmap_fixed(sink m);
                 let Pinned { data } = p;
                 0
             }"
@@ -954,7 +954,7 @@ fn checked_aliasing_rule_runtime_traps_and_reuse_after_release() {
                     Some(m) => m,
                     None => { let Pinned { data } = p; return 1 }
                 };
-                Alias::unmap_fixed(m);
+                Alias::unmap_fixed(sink m);
                 let Pinned { data } = p;
                 42
             }"
@@ -962,7 +962,7 @@ fn checked_aliasing_rule_runtime_traps_and_reuse_after_release() {
             "misaligned_mapping" => format!(
                 "pub fn run() -> u64 eff [Ffi[Alias]] {{
                     let m = match Alias::map_fixed({}, 4) {{ Some(m) => m, None => return 1 }};
-                    Alias::unmap_fixed(m);
+                    Alias::unmap_fixed(sink m);
                     0
                 }}",
                 base + 2
@@ -970,16 +970,16 @@ fn checked_aliasing_rule_runtime_traps_and_reuse_after_release() {
             "reuse_after_release" => format!(
                 "pub fn run() -> u64 eff [Ffi[Alias]] {{
                     let m1 = match Alias::map_fixed({base}, 8) {{ Some(m) => m, None => return 1 }};
-                    Alias::unmap_fixed(m1);
+                    Alias::unmap_fixed(sink m1);
                     let m2 = match Alias::map_fixed({base}, 8) {{ Some(m) => m, None => return 2 }};
-                    Alias::unmap_fixed(m2);
+                    Alias::unmap_fixed(sink m2);
                     let mut b = ChunkSeq::with_capacity[u32](8);
                     b.resize(8, 5);
                     let p = Pinned {{ data: b }};
                     let addr = p.address();
                     let Pinned {{ data }} = p;
                     let m3 = match Alias::map_fixed(addr, 4) {{ Some(m) => m, None => return 3 }};
-                    Alias::unmap_fixed(m3);
+                    Alias::unmap_fixed(sink m3);
                     42
                 }}"
             ),

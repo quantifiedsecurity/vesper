@@ -179,17 +179,18 @@ fn host_rejects_out_of_vocabulary_operations_with_typed_errors() {
         host::run_traced(&c, "main", vec![], TraceConfig::default())
     };
     assert_eq!(
-        run("let s = Trace::start_span(9, \"x\"); Trace::emit_ok(s, 0); 0").unwrap_err(),
+        run("let s = Trace::start_span(9, \"x\"); Trace::emit_ok(sink s, 0); 0").unwrap_err(),
         TraceRunError::UnknownSchema(9)
     );
     assert_eq!(
-        run("let s = Trace::start_span(0, \"x\"); Trace::emit_err(s, 8, \"m\"); 0").unwrap_err(),
+        run("let s = Trace::start_span(0, \"x\"); Trace::emit_err(sink s, 8, \"m\"); 0")
+            .unwrap_err(),
         TraceRunError::UnknownErrorCode(8)
     );
     let bad_parent = "let p = SpanContext { trace_id_hi: 0, trace_id_lo: 0, span_id: 5, flags: 0 }; \
-        let s = Trace::start_child(p, 0, \"x\"); Trace::emit_ok(s, 0); 0";
+        let s = Trace::start_child(p, 0, \"x\"); Trace::emit_ok(sink s, 0); 0";
     assert_eq!(run(bad_parent).unwrap_err(), TraceRunError::InvalidContext);
-    assert!(run("let s = Trace::start_span(0, \"x\"); Trace::emit_ok(s, 0); 0").is_ok());
+    assert!(run("let s = Trace::start_span(0, \"x\"); Trace::emit_ok(sink s, 0); 0").is_ok());
 }
 
 #[test]
@@ -201,7 +202,7 @@ fn a_finished_span_cannot_be_finished_again_through_a_handler() {
         let parent = Trace::current_ctx();
         handle Trace in {
             let s = Trace::start_span(0, \"a\");
-            Trace::emit_ok(s, 1);
+            Trace::emit_ok(sink s, 1);
             0
         } with {
             return v => v,
@@ -214,8 +215,8 @@ fn a_finished_span_cannot_be_finished_again_through_a_handler() {
                 Trace::emit_ok(ActiveSpan { ctx: ctx, parent_span_id: parent_span_id, start_mono_ns: start_mono_ns, schema_id: schema_id }, attr);
                 resume(())
             },
-            emit_err(span, code, msg, resume) => { Trace::emit_err(span, code, msg); resume(()) },
-            emit_attr(span, attr, resume) => { Trace::emit_attr(span, attr); resume(()) },
+            emit_err(span, code, msg, resume) => { Trace::emit_err(sink span, code, msg); resume(()) },
+            emit_attr(span, attr, resume) => { Trace::emit_attr(sink span, attr); resume(()) },
         }
     }
     fn main() -> u64 eff [Trace] { twice() }";
@@ -281,7 +282,7 @@ fn telemetrable_without_beacon_declarations_gets_the_trait() {
          fn main() -> u64 eff [Trace] {
              let p = P { x: 3 };
              let s = Trace::start_span(2, \"p\");
-             Trace::emit_attr(s, p.telemetry_attr());
+             Trace::emit_attr(sink s, p.telemetry_attr());
              0
          }",
     );
@@ -294,7 +295,7 @@ fn telemetrable_without_beacon_declarations_gets_the_trait() {
 fn generic_and_blanket_escapes_are_rejected() {
     let c = checked(
         "fn id[T](sink x: T) -> T { x }
-         fn main() -> u64 eff [Trace] { let s = id(Trace::start_span(0, \"a\")); Trace::emit_ok(s, 0); 0 }",
+         fn main() -> u64 eff [Trace] { let s = id(Trace::start_span(0, \"a\")); Trace::emit_ok(sink s, 0); 0 }",
     );
     assert!(codes(&c).contains(&"E0750"), "{:?}", c.diagnostics);
     let c = checked(
@@ -345,7 +346,7 @@ fn a_handler_that_swallows_a_host_span_is_reported_unclosed() {
         let parent = Trace::current_ctx();
         handle Trace in {
             let s = Trace::start_span(0, \"a\");
-            Trace::emit_ok(s, 1);
+            Trace::emit_ok(sink s, 1);
             0
         } with {
             return v => v,
@@ -356,8 +357,8 @@ fn a_handler_that_swallows_a_host_span_is_reported_unclosed() {
                 let ActiveSpan { ctx, parent_span_id, start_mono_ns, schema_id } = span;
                 resume(())
             },
-            emit_err(span, code, msg, resume) => { Trace::emit_err(span, code, msg); resume(()) },
-            emit_attr(span, attr, resume) => { Trace::emit_attr(span, attr); resume(()) },
+            emit_err(span, code, msg, resume) => { Trace::emit_err(sink span, code, msg); resume(()) },
+            emit_attr(span, attr, resume) => { Trace::emit_attr(sink span, attr); resume(()) },
         }
     }
     fn main() -> u64 eff [Trace] { swallow() }";
@@ -373,19 +374,19 @@ fn a_handler_that_swallows_a_host_span_is_reported_unclosed() {
 fn review_cases_spans_through_places_labels_closures_and_return_patterns() {
     // Assigning through a span's nested field forges its context.
     let c = checked(
-        "fn main() -> u64 eff [Trace] { let mut s = Trace::start_span(0, \"a\"); s.ctx.span_id = 99; Trace::emit_ok(s, 0); 0 }",
+        "fn main() -> u64 eff [Trace] { let mut s = Trace::start_span(0, \"a\"); s.ctx.span_id = 99; Trace::emit_ok(sink s, 0); 0 }",
     );
     assert!(codes(&c).contains(&"E0751"), "{:?}", c.diagnostics);
     // Labeled Trace capabilities start spans like `Trace::`.
     let c = checked(
-        "fn main() -> u64 eff [t: Trace] { let s = t.start_span(0, \"a\"); t.emit_ok(s, 0); 0 }",
+        "fn main() -> u64 eff [t: Trace] { let s = t.start_span(0, \"a\"); t.emit_ok(sink s, 0); 0 }",
     );
     assert!(c.diagnostics.is_empty(), "{:?}", c.diagnostics);
     // A closure that captures a span carries it out of the function.
     let c = checked(
         "fn main() -> i64 eff [Trace] {
             let s = Trace::start_span(0, \"a\");
-            let f = ||@linear { Trace::emit_ok(s, 0); 0 };
+            let f = ||@linear { Trace::emit_ok(sink s, 0); 0 };
             f()
         }",
     );
@@ -496,7 +497,7 @@ fn native_traced_redacts_secrets_and_supports_recursion() {
         } else {
             let s = Trace::start_span(0, \"step\");
             let v = walk(wrapping_sub(n, 1));
-            Trace::emit_ok(s, n);
+            Trace::emit_ok(sink s, n);
             wrapping_add(v, n)
         }
     }
@@ -531,15 +532,16 @@ fn native_traced_reports_host_errors_without_crashing() {
         run_traced_native(&c, "main", TraceConfig::default())
     };
     assert_eq!(
-        run("let s = Trace::start_span(9, \"x\"); Trace::emit_ok(s, 0); 0").unwrap_err(),
+        run("let s = Trace::start_span(9, \"x\"); Trace::emit_ok(sink s, 0); 0").unwrap_err(),
         TraceRunError::UnknownSchema(9)
     );
     assert_eq!(
-        run("let s = Trace::start_span(0, \"x\"); Trace::emit_err(s, 8, \"m\"); 0").unwrap_err(),
+        run("let s = Trace::start_span(0, \"x\"); Trace::emit_err(sink s, 8, \"m\"); 0")
+            .unwrap_err(),
         TraceRunError::UnknownErrorCode(8)
     );
     let bad_parent = "let p = SpanContext { trace_id_hi: 0, trace_id_lo: 0, span_id: 5, flags: 0 }; \
-        let s = Trace::start_child(p, 0, \"x\"); Trace::emit_ok(s, 0); 0";
+        let s = Trace::start_child(p, 0, \"x\"); Trace::emit_ok(sink s, 0); 0";
     assert_eq!(run(bad_parent).unwrap_err(), TraceRunError::InvalidContext);
 
     // Non-Beacon `Trace` and entries without `eff [Trace]` are rejected.
@@ -578,7 +580,7 @@ fn review_findings_abi_abort_and_panic_unwind() {
          }
          fn main() -> u64 eff [Trace] {
              let s = Trace::start_span(0, \"spoof\");
-             Trace::emit_ok(s, 0);
+             Trace::emit_ok(sink s, 0);
              0
          }",
     );
@@ -622,7 +624,7 @@ fn review_findings_abi_abort_and_panic_unwind() {
         "fn spin(n: u64) -> u64 { spin(n) }
          fn main() -> u64 eff [Trace] {
              let s = Trace::start_span(9, \"x\");
-             Trace::emit_ok(s, 0);
+             Trace::emit_ok(sink s, 0);
              spin(0)
          }",
     );
@@ -641,7 +643,7 @@ fn review_findings_abi_abort_and_panic_unwind() {
          fn walk(n: u64) -> u64 eff [Trace] {
              if n == 0 {
                  let s = Trace::start_span(9, \"x\");
-                 Trace::emit_ok(s, 0);
+                 Trace::emit_ok(sink s, 0);
                  spin(0)
              } else {
                  let v = walk(wrapping_sub(n, 1));

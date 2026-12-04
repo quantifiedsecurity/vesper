@@ -580,19 +580,11 @@ fn lean_wasm_and_ebpf_refuse_new_operators_with_typed_errors() {
     let c = accepted("fn main() -> u8 { let x: u8 = 3; x & 1 }");
     let error = lean::extract(&c.world).unwrap_err();
     assert!(error.contains("&"), "{error}");
+    // Lean extracts widening conversions now.
     let c = accepted("fn main() -> u64 { let x: u8 = 3; widen_u64(x) }");
-    let error = lean::extract(&c.world).unwrap_err();
-    assert!(error.contains("widen_u64"), "{error}");
+    lean::extract(&c.world).unwrap_or_else(|error| panic!("{error}"));
+    // The Wasm backend compiles narrow integer widths now.
     let c = accepted("fn main() -> i16 { 7 }");
-    let error = vesper::wasm_backend::compile(&c.world, "main", &Default::default()).unwrap_err();
-    assert!(
-        matches!(
-            error,
-            vesper::wasm_backend::WasmError::Unsupported {
-                construct: vesper::wasm_backend::Unsupported::IntegerWidth,
-                ..
-            }
-        ),
-        "{error:?}"
-    );
+    vesper::wasm_backend::compile(&c.world, "main", &Default::default())
+        .unwrap_or_else(|error| panic!("{error:?}"));
 }

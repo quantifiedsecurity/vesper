@@ -18,7 +18,7 @@ fn extracted_scalar_literals_preserve_control_characters_and_ieee_bits() {
     let floats = [0.0f64, 1.2345678901234567, 5e-324, f64::MAX];
     let mut source = format!(
         "fn text() -> String {{ {} }}\n",
-        serde_json::to_string(text).unwrap()
+        parser::quote_string_literal(text)
     );
     for (index, value) in floats.iter().enumerate() {
         source.push_str(&format!("fn float{index}() -> f64 {{ {value:?} }}\n"));

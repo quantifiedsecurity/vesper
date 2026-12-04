@@ -391,7 +391,7 @@ fn native_non_tail_continuation_frames() {
         "linear effect Ask { fn ask() -> i64; } fn main() -> i64 { handle Ask in { if true { wrapping_add(Ask::ask(), 1) } else { 3 } } with { return x => wrapping_mul(x, 2), ask(k) => if false { wrapping_add(k(1), 1) } else { wrapping_add(k(20), 2) }, } }",
     );
     differential(
-        "linear effect Ask { fn ask() -> i64; } fn resume[T](sink k: fn@linear(sink i64) -> T) -> T { k(20) } fn main() -> i64 { handle Ask in { wrapping_add(Ask::ask(), 1) } with { return x => x, ask(k) => wrapping_mul(resume(k), 2), } }",
+        "linear effect Ask { fn ask() -> i64; } fn resume[T](sink k: fn@linear(sink i64) -> T) -> T { k(20) } fn main() -> i64 { handle Ask in { wrapping_add(Ask::ask(), 1) } with { return x => x, ask(k) => wrapping_mul(resume(sink k), 2), } }",
     );
 }
 
@@ -405,7 +405,7 @@ fn native_non_tail_conditional_entry() {
 #[test]
 fn native_nested_non_tail_and_linear_state() {
     differential(
-        "linear struct Ticket { id: i64 } linear effect Ask { fn ask() -> i64; } fn main() -> i64 { handle Ask state ticket = Ticket { id: 20 } in { wrapping_add(Ask::ask(), 1) } with { return (x, ticket) => { let Ticket { id } = ticket; wrapping_add(x, id) }, ask(ticket, k) => wrapping_add(k(1, ticket), 20), } }",
+        "linear struct Ticket { id: i64 } linear effect Ask { fn ask() -> i64; } fn main() -> i64 { handle Ask state ticket = Ticket { id: 20 } in { wrapping_add(Ask::ask(), 1) } with { return (x, ticket) => { let Ticket { id } = ticket; wrapping_add(x, id) }, ask(ticket, k) => wrapping_add(k(1, sink ticket), 20), } }",
     );
     differential(
         "linear effect Outer { fn ask() -> i64; } linear effect Inner { fn get() -> i64; } fn main() -> i64 { handle Outer in { handle Inner in { wrapping_add(Inner::get(), 1) } with { return x => x, get(k) => { let value = Outer::ask(); wrapping_add(k(value), 1) }, } } with { return x => x, ask(k) => wrapping_mul(k(20), 2), } }",

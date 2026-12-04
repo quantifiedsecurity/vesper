@@ -612,7 +612,7 @@ fn rust_single_pointers_annotations_and_aliasing() {
     let spec = synth::sys_spec(&m, &opts()).unwrap();
     for line in [
         "wire struct Pair { lo: u32, hi: u32 }",
-        "fn raw_out(nocapture out out: Pair) -> ForeignVal[Unit];",
+        "fn raw_out(nocapture out out_: Pair) -> ForeignVal[Unit];",
         "fn raw_in(nocapture in key: u64) -> ForeignVal[u64];",
         "fn by_ref(nocapture inout p: Pair, nocapture in n: u32) -> ForeignVal[Unit];",
     ] {

@@ -231,7 +231,7 @@ fn rust_nullable_annotation_and_struct_slices() {
     .unwrap();
     let spec = synth::sys_spec(&m, &opts()).unwrap();
     for line in [
-        "fn maybe_out(nocapture out out: Option[u32]) -> ForeignVal[i32];",
+        "fn maybe_out(nocapture out out_: Option[u32]) -> ForeignVal[i32];",
         "fn pairs(nocapture in pairs: CSlice[Pair]) -> ForeignVal[u64];",
         "fn maybe_bytes(nocapture in data: Option[CSlice[u8]]) -> ForeignVal[u32];",
         "wire struct Pair { lo: u32, hi: u32 }",

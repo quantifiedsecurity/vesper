@@ -188,9 +188,9 @@ fn grow_box(size: u64, seed: u64) -> Expr {
             let a = grow_box(left, lcg(x));
             let b = grow_box(wrapping_sub(rest, left), lcg(lcg(x)));
             if k == 2 {
-                Expr::Mul(Box::new(a), Box::new(b))
+                Expr::Mul(Box::new(sink a), Box::new(sink b))
             } else {
-                Expr::Add(Box::new(a), Box::new(b))
+                Expr::Add(Box::new(sink a), Box::new(sink b))
             }
         }
     }
@@ -200,16 +200,16 @@ fn eval_box(sink e: Expr) -> u64 {
     match e {
         Expr::Lit(v) => v,
         Expr::Neg(x) => match x {
-            Box(a) => wrapping_sub(0, eval_box(a)),
+            Box(a) => wrapping_sub(0, eval_box(sink a)),
         },
         Expr::Add(l, r) => match l {
             Box(a) => match r {
-                Box(b) => wrapping_add(eval_box(a), eval_box(b)),
+                Box(b) => wrapping_add(eval_box(sink a), eval_box(sink b)),
             },
         },
         Expr::Mul(l, r) => match l {
             Box(a) => match r {
-                Box(b) => wrapping_mul(eval_box(a), eval_box(b)),
+                Box(b) => wrapping_mul(eval_box(sink a), eval_box(sink b)),
             },
         },
     }
@@ -307,7 +307,7 @@ fn eval_forward(in ar: Arena[Node]) -> u64 {
 
 pub fn tree_box() -> u64 {
     let e = grow_box(SIZE, 12345);
-    eval_box(e)
+    eval_box(sink e)
 }
 
 pub fn tree_arena() -> u64 {

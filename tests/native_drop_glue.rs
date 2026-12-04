@@ -225,7 +225,7 @@ pub fn three_levels() -> u64 {
     for i in u(0)..u(3) {
         let mut plane: ChunkSeq[ChunkSeq[u64]] = ChunkSeq::new[ChunkSeq[u64]]();
         for j in u(0)..i { plane.push(row(j)); }
-        cube.push(plane);
+        cube.push(sink plane);
     }
     cube.len()
 }
@@ -263,7 +263,7 @@ pub fn set_clear_truncate() -> u64 {
 pub fn sink_seq_of_seqs() -> u64 {
     let mut outer: ChunkSeq[ChunkSeq[u64]] = ChunkSeq::new[ChunkSeq[u64]]();
     outer.push(row(4));
-    take_rows(outer)
+    take_rows(sink outer)
 }
 fn take_rows(sink rows: ChunkSeq[ChunkSeq[u64]]) -> u64 { rows.len() }
 "#;
@@ -321,7 +321,7 @@ pub fn field_replaced() -> u64 {
     reset(inout h);
     replace_whole(inout h);
     let n = h.s.len();
-    let back = open(h);
+    let back = open(sink h);
     wrapping_add(n, back.len())
 }
 pub fn nested_field_replaced() -> u64 {
@@ -330,11 +330,11 @@ pub fn nested_field_replaced() -> u64 {
     let mut o = Outer { h: H { s: row(4), tag: 7 }, names: names };
     reset_deep(inout o);
     let Outer { h, names } = o;
-    take(h)
+    take(sink h)
 }
 pub fn sink_handle_dropped() -> u64 {
     let h = H { s: row(6), tag: 2 };
-    take(h)
+    take(sink h)
 }
 "#;
 

@@ -291,6 +291,12 @@ fn libc_symbols() -> Vec<(&'static str, *const u8)> {
         fn sigismember(set: *const c_void, sig: i32) -> i32;
         fn sigpending(set: *mut c_void) -> i32;
         fn pthread_sigmask(how: i32, set: *const c_void, previous: *mut c_void) -> i32;
+        fn socketpair(domain: i32, kind: i32, protocol: i32, fds: *mut i32) -> i32;
+        fn send(fd: i32, buf: *const c_void, n: usize, flags: i32) -> isize;
+        #[cfg(target_os = "linux")]
+        fn sched_getaffinity(pid: i32, size: usize, mask: *mut c_void) -> i32;
+        #[cfg(target_os = "linux")]
+        fn sched_setaffinity(pid: i32, size: usize, mask: *const c_void) -> i32;
         fn posix_spawn(
             pid: *mut i32,
             path: *const c_char,
@@ -395,6 +401,8 @@ fn libc_symbols() -> Vec<(&'static str, *const u8)> {
         ("sigismember", sigismember as *const u8),
         ("sigpending", sigpending as *const u8),
         ("pthread_sigmask", pthread_sigmask as *const u8),
+        ("socketpair", socketpair as *const u8),
+        ("send", send as *const u8),
         ("posix_spawn", posix_spawn as *const u8),
         ("posix_spawnp", posix_spawnp as *const u8),
         (
@@ -445,6 +453,8 @@ fn libc_symbols() -> Vec<(&'static str, *const u8)> {
         syms.push(("epoll_ctl", epoll_ctl as *const u8));
         syms.push(("epoll_wait", epoll_wait as *const u8));
         syms.push(("eventfd", eventfd as *const u8));
+        syms.push(("sched_getaffinity", sched_getaffinity as *const u8));
+        syms.push(("sched_setaffinity", sched_setaffinity as *const u8));
     }
     #[cfg(target_os = "macos")]
     {

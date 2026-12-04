@@ -53,7 +53,7 @@ pub fn shell() -> u64 eff [Ffi[StdProcess]] {
         arg(inout c, in "first argument");
         env(inout c, in "VESPER_STD_X", in "x value");
         cwd(inout c, in "@DIR@");
-        let r#out = output(c);
+        let r#out = output(sink c);
         mix(mix(status_word(r#out.status), hash(in r#out.stdout.as_slice())), hash(in r#out.stderr.as_slice()))
     } with {
         return v => v,
@@ -69,13 +69,13 @@ pub fn environment() -> u64 eff [Ffi[StdProcess]] {
         arg(inout c, in "printf '%s%s' \"${HOME-unset}\" \"$Y\"");
         env_clear(inout c);
         env(inout c, in "Y", in "1");
-        let a = output(c);
+        let a = output(sink c);
         let mut d = command(in "/bin/sh");
         arg(inout d, in "-c");
         arg(inout d, in "printf '%s' \"${VESPER_STD_KEEP-gone}\"");
         env(inout d, in "VESPER_STD_KEEP", in "kept");
         env_remove(inout d, in "VESPER_STD_KEEP");
-        let b = output(d);
+        let b = output(sink d);
         mix(hash(in a.stdout.as_slice()), hash(in b.stdout.as_slice()))
     } with {
         return v => v,
@@ -87,16 +87,16 @@ pub fn environment() -> u64 eff [Ffi[StdProcess]] {
 // raises it.
 pub fn missing() -> u64 eff [Ffi[StdProcess]] {
     let c = command(in "/nonexistent/vesper-std-no-such-program");
-    let a = match spawn(c) {
+    let a = match spawn(sink c) {
         Result::Ok(ch) => {
-            release(ch);
+            release(sink ch);
             0
         },
         Result::Err(e) => code(e),
     };
     let b = handle Fail[IoError] in {
         let d = command(in "vesper-std-no-such-program-on-path");
-        let r#out = output(d);
+        let r#out = output(sink d);
         status_word(r#out.status)
     } with {
         return v => v,
@@ -112,7 +112,7 @@ pub fn lifecycle() -> u64 eff [Ffi[StdProcess]] {
     arg(inout c, in "-c");
     arg(inout c, in "printf 'out'; exit 0");
     stdio(inout c, stdout_stream(), capture());
-    let mut ch = match spawn(c) {
+    let mut ch = match spawn(sink c) {
         Result::Ok(ch) => ch,
         Result::Err(e) => return code(e),
     };
@@ -125,15 +125,15 @@ pub fn lifecycle() -> u64 eff [Ffi[StdProcess]] {
         Result::Err(e) => code(e),
     };
     let text = stdout(in ch);
-    release(ch);
+    release(sink ch);
     let unused = command(in "/bin/sh");
-    discard(unused);
+    discard(sink unused);
     let mut s = command(in "/bin/sh");
     arg(inout s, in "-c");
     arg(inout s, in "sleep 30");
-    let killed: u64 = match spawn(s) {
+    let killed: u64 = match spawn(sink s) {
         Result::Ok(ch) => {
-            release(ch);
+            release(sink ch);
             1
         },
         Result::Err(e) => code(e),
@@ -149,12 +149,12 @@ pub fn path_search() -> u64 eff [Ffi[StdProcess]] {
         let mut c = command(in "vesper-std-prog");
         env(inout c, in "PATH", in "bin");
         cwd(inout c, in "@DIR@");
-        let a = output(c);
+        let a = output(sink c);
         let mut d = command(in "sh");
         arg(inout d, in "-c");
         arg(inout d, in "printf ok");
         env(inout d, in "PATH", in "@DIR@/first:/bin:/usr/bin");
-        let b = output(d);
+        let b = output(sink d);
         mix(hash(in a.stdout.as_slice()), hash(in b.stdout.as_slice()))
     } with {
         return v => v,
@@ -184,7 +184,7 @@ pub fn overdue() -> u64 eff [Ffi[StdProcess]] {
     arg(inout c, in "-c");
     arg(inout c, in "sleep 30");
     process_group(inout c);
-    let mut ch = match spawn(c) {
+    let mut ch = match spawn(sink c) {
         Result::Ok(ch) => ch,
         Result::Err(e) => return code(e),
     };
@@ -194,7 +194,7 @@ pub fn overdue() -> u64 eff [Ffi[StdProcess]] {
     let again = timed(wait_timeout(inout ch, 10));
     let twice = killed(kill_tree(inout ch));
     let gone: u64 = if child_id(in ch) == 0 { 1 } else { 0 };
-    release(ch);
+    release(sink ch);
     mix(mix(mix(mix(mix(early, late), k), again), twice), gone)
 }
 
@@ -207,7 +207,7 @@ pub fn tree() -> u64 eff [Ffi[StdProcess]] {
     arg(inout c, in "sleep 30 & echo $! >> '@DIR@/grandchildren'; echo ready; wait");
     process_group(inout c);
     stdio(inout c, stdout_stream(), capture());
-    let mut ch = match spawn(c) {
+    let mut ch = match spawn(sink c) {
         Result::Ok(ch) => ch,
         Result::Err(e) => return code(e),
     };
@@ -229,7 +229,7 @@ pub fn tree() -> u64 eff [Ffi[StdProcess]] {
     }
     let k = killed(kill_tree(inout ch));
     let text = stdout(in ch);
-    release(ch);
+    release(sink ch);
     mix(mix(ready, k), hash(in text.as_slice()))
 }
 
@@ -241,7 +241,7 @@ pub fn in_time() -> u64 eff [Ffi[StdProcess]] {
     arg(inout c, in "printf out; printf err >&2; exit 4");
     stdio(inout c, stdout_stream(), capture());
     stdio(inout c, stderr_stream(), capture());
-    let mut ch = match spawn(c) {
+    let mut ch = match spawn(sink c) {
         Result::Ok(ch) => ch,
         Result::Err(e) => return code(e),
     };
@@ -253,7 +253,7 @@ pub fn in_time() -> u64 eff [Ffi[StdProcess]] {
     let o = stdout(in ch);
     let e = stderr(in ch);
     let cut: u64 = if truncated(in ch) { 1 } else { 0 };
-    release(ch);
+    release(sink ch);
     mix(mix(mix(mix(s, again), hash(in o.as_slice())), hash(in e.as_slice())), cut)
 }
 
@@ -264,7 +264,7 @@ pub fn zero_checks() -> u64 eff [Ffi[StdProcess]] {
     arg(inout c, in "-c");
     arg(inout c, in "head -c 100000 /dev/zero; exit 5");
     stdio(inout c, stdout_stream(), capture());
-    let mut ch = match spawn(c) {
+    let mut ch = match spawn(sink c) {
         Result::Ok(ch) => ch,
         Result::Err(e) => return code(e),
     };
@@ -278,7 +278,7 @@ pub fn zero_checks() -> u64 eff [Ffi[StdProcess]] {
         s = timed(wait_timeout(inout ch, 0));
     }
     let o = stdout(in ch);
-    release(ch);
+    release(sink ch);
     mix(s, o.len())
 }
 
@@ -295,7 +295,7 @@ pub fn limited() -> u64 eff [Ffi[StdProcess]] {
         stdio(inout c, stderr_stream(), capture());
         capture_limit(inout c, 1000);
         process_group(inout c);
-        let mut ch = match spawn(c) {
+        let mut ch = match spawn(sink c) {
             Result::Ok(ch) => ch,
             Result::Err(e) => return code(e),
         };
@@ -310,7 +310,7 @@ pub fn limited() -> u64 eff [Ffi[StdProcess]] {
         let o = stdout(in ch);
         let e = stderr(in ch);
         let cut: u64 = if truncated(in ch) { 1 } else { 0 };
-        release(ch);
+        release(sink ch);
         total = mix(total, mix(mix(mix(mix(s, o.len()), hash(in o.as_slice())), hash(in e.as_slice())), cut));
     }
     total
@@ -324,11 +324,11 @@ fn bench(rounds: u64) -> u64 eff [Ffi[StdProcess]] {
         let r = handle Fail[IoError] in {
             let mut c = command(in "/bin/echo");
             arg(inout c, in "benchmark output");
-            let a = output(c);
+            let a = output(sink c);
             let mut d = command(in "echo");
             arg(inout d, in "x");
             env(inout d, in "VESPER_STD_BENCH", in "1");
-            let b = output(d);
+            let b = output(sink d);
             wrapping_add(a.stdout.len(), b.stdout.len())
         } with {
             return v => v,
@@ -654,7 +654,7 @@ pub fn win_shell() -> u64 eff [Ffi[StdProcess]] {
         arg(inout c, in "echo %VESPER_STD_X% & cd & exit /b 3");
         env(inout c, in "VESPER_STD_X", in "xvalue");
         cwd(inout c, in "@DIR@");
-        let r#out = output(c);
+        let r#out = output(sink c);
         mix(status_word(r#out.status), hash(in r#out.stdout.as_slice()))
     } with {
         return v => v,
@@ -664,9 +664,9 @@ pub fn win_shell() -> u64 eff [Ffi[StdProcess]] {
 
 pub fn win_missing_and_lifecycle() -> u64 eff [Ffi[StdProcess]] {
     let c = command(in "C:\\nonexistent\\vesper-std-no-such-program.exe");
-    let a = match spawn(c) {
+    let a = match spawn(sink c) {
         Result::Ok(ch) => {
-            release(ch);
+            release(sink ch);
             0
         },
         Result::Err(e) => code(e),
@@ -675,7 +675,7 @@ pub fn win_missing_and_lifecycle() -> u64 eff [Ffi[StdProcess]] {
     arg(inout d, in "/C");
     arg(inout d, in "echo ok");
     stdio(inout d, stdout_stream(), capture());
-    let mut ch = match spawn(d) {
+    let mut ch = match spawn(sink d) {
         Result::Ok(ch) => ch,
         Result::Err(e) => return code(e),
     };
@@ -688,9 +688,9 @@ pub fn win_missing_and_lifecycle() -> u64 eff [Ffi[StdProcess]] {
         Result::Err(e) => code(e),
     };
     let text = stdout(in ch);
-    release(ch);
+    release(sink ch);
     let unused = command(in "cmd.exe");
-    discard(unused);
+    discard(sink unused);
     let me: u64 = if id() > 0 { 1 } else { 0 };
     mix(mix(mix(mix(a, first), again), hash(in text.as_slice())), me)
 }
@@ -775,7 +775,7 @@ pub fn win_overdue() -> u64 eff [Ffi[StdProcess]] {
     arg(inout c, in "/C");
     arg(inout c, in "ping -n 30 127.0.0.1 >NUL");
     process_group(inout c);
-    let mut ch = match spawn(c) {
+    let mut ch = match spawn(sink c) {
         Result::Ok(ch) => ch,
         Result::Err(e) => return code(e),
     };
@@ -785,7 +785,7 @@ pub fn win_overdue() -> u64 eff [Ffi[StdProcess]] {
     let again = timed(wait_timeout(inout ch, 10));
     let twice = killed(kill_tree(inout ch));
     let gone: u64 = if child_id(in ch) == 0 { 1 } else { 0 };
-    release(ch);
+    release(sink ch);
     mix(mix(mix(mix(mix(early, late), k), again), twice), gone)
 }
 
@@ -829,7 +829,7 @@ pub fn win_tree() -> u64 eff [Ffi[StdProcess]] {
     arg(inout c, in "$p = Start-Process -FilePath ping.exe -ArgumentList '-n','30','127.0.0.1' -NoNewWindow -PassThru; Add-Content -Path '@DIR@/grandchildren' -Value $p.Id; [Console]::Out.WriteLine('ready'); [Console]::Out.Flush(); Start-Sleep -Seconds 30");
     process_group(inout c);
     stdio(inout c, stdout_stream(), capture());
-    let mut ch = match spawn(c) {
+    let mut ch = match spawn(sink c) {
         Result::Ok(ch) => ch,
         Result::Err(e) => return code(e),
     };
@@ -850,7 +850,7 @@ pub fn win_tree() -> u64 eff [Ffi[StdProcess]] {
         };
     }
     let k = killed(kill_tree(inout ch));
-    release(ch);
+    release(sink ch);
     mix(ready, k)
 }
 
@@ -860,7 +860,7 @@ pub fn win_in_time() -> u64 eff [Ffi[StdProcess]] {
     arg(inout c, in "echo out& echo err 1>&2& exit /b 4");
     stdio(inout c, stdout_stream(), capture());
     stdio(inout c, stderr_stream(), capture());
-    let mut ch = match spawn(c) {
+    let mut ch = match spawn(sink c) {
         Result::Ok(ch) => ch,
         Result::Err(e) => return code(e),
     };
@@ -872,7 +872,7 @@ pub fn win_in_time() -> u64 eff [Ffi[StdProcess]] {
     let o = stdout(in ch);
     let e = stderr(in ch);
     let cut: u64 = if truncated(in ch) { 1 } else { 0 };
-    release(ch);
+    release(sink ch);
     mix(mix(mix(mix(s, again), hash(in o.as_slice())), hash(in e.as_slice())), cut)
 }
 
@@ -885,7 +885,7 @@ pub fn win_limited() -> u64 eff [Ffi[StdProcess]] {
         stdio(inout c, stdout_stream(), capture());
         capture_limit(inout c, 1000);
         process_group(inout c);
-        let mut ch = match spawn(c) {
+        let mut ch = match spawn(sink c) {
             Result::Ok(ch) => ch,
             Result::Err(e) => return code(e),
         };
@@ -899,7 +899,7 @@ pub fn win_limited() -> u64 eff [Ffi[StdProcess]] {
         };
         let o = stdout(in ch);
         let cut: u64 = if truncated(in ch) { 1 } else { 0 };
-        release(ch);
+        release(sink ch);
         total = mix(total, mix(mix(mix(s, o.len()), hash(in o.as_slice())), cut));
     }
     total

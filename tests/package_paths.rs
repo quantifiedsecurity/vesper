@@ -602,7 +602,7 @@ fn imported_sugar_composes_with_expression_macro_declarations() {
             ),
             (
                 "src/main.ves",
-                "use self::rules::keep;\nmacro answer()->expr{quote{42}}\nfn main()->i64{keep answer!() {}}",
+                "use self::rules::keep;\nsugar answer: call { rule (answer!()) => { 42 } }\nfn main()->i64{keep answer!() {}}",
             ),
         ],
     );
@@ -689,7 +689,7 @@ fn imported_rule_calls_its_private_helper_alongside_an_independent_macro() {
             ),
             (
                 "src/main.ves",
-                "use self::rules::emit; macro forty()->expr{quote{40}} fn macro_value()->i64{forty!()} fn main()->i64{wrapping_add(macro_value(),emit {})}",
+                "use self::rules::emit; sugar forty: call { rule (forty!()) => { 40 } } fn macro_value()->i64{forty!()} fn main()->i64{wrapping_add(macro_value(),emit {})}",
             ),
         ],
     );
@@ -716,7 +716,7 @@ fn a_package_alias_cannot_replace_a_builtin_after_forge_audits_it() {
             ),
             (
                 "src/main.ves",
-                "use self::rules::{replacement as wrapping_add, keep}; macro computed()->expr{quote{wrapping_add(1,2)}} fn main()->i64{keep { computed!() }}",
+                "use self::rules::{replacement as wrapping_add, keep}; sugar computed: call { rule (computed!()) => { wrapping_add(1,2) } } fn main()->i64{keep { computed!() }}",
             ),
         ],
     );

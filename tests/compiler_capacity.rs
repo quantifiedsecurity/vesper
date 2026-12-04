@@ -89,7 +89,7 @@ fn polymorphic_recursion_reports_its_cycle() {
         "fn grow[T](sink x: T, n: u64) -> T {\n\
              if n == 0 { x } else { let (y, b) = hop((x, true), wrapping_sub(n, 1)); y }\n\
          }\n\
-         fn hop[T](sink x: T, n: u64) -> T { grow(x, n) }\n\
+         fn hop[T](sink x: T, n: u64) -> T { grow(sink x, n) }\n\
          fn main() -> u64 { let s: u64 = 7; grow(s, 3) }\n",
     );
     let error = native::jit_with_options(&c.world, "main", false).unwrap_err();

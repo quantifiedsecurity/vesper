@@ -1854,7 +1854,7 @@ fn instance_wrappers(
             let (declared, passed) = match p.pass {
                 Pass::In => ("in ", "in "),
                 Pass::Inout => ("inout ", "inout "),
-                Pass::Sink => ("sink ", ""),
+                Pass::Sink => ("sink ", "sink "),
             };
             params.push(format!("{declared}{}: {ty}", p.name));
             args.push(format!("{passed}{}", p.name));

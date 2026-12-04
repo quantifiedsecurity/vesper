@@ -176,7 +176,7 @@ fn reserved_keyword_gives_one_diagnostic() {
     for (source, word) in [
         ("fn main() -> u64 { let in = 1; 2 }", "in"),
         ("fn main() -> u64 { let fn = 1; 2 }", "fn"),
-        ("fn main() -> u64 { let (a, mod) = (1, 2); a }", "mod"),
+        ("fn main() -> u64 { let (a, return) = (1, 2); a }", "return"),
         ("fn f(match: u64) -> u64 { 1 }", "match"),
     ] {
         let p = parser::parse(source);

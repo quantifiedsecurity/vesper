@@ -80,7 +80,7 @@ fn region_dereference_requires_a_copy_payload() {
              region r(cap = 64) {
                  let ticket = r.box(Ticket { id: 42 });
                  let Ticket { id } = *ticket;
-                 let Ticket { id: _ } = r.take(ticket);
+                 let Ticket { id: _ } = r.take(sink ticket);
                  id
              }
          }",
@@ -124,11 +124,11 @@ fn rewind_reclaims_and_commit_keeps() {
         r.box(2);
         r.box(3);
         let grown = r.used();
-        r.rewind(m);
+        r.rewind(sink m);
         let after = r.used();
         let c = r.checkpoint();
         let kept = r.box(4);
-        r.commit(c);
+        r.commit(sink c);
         grown > before && after == before && r.get(kept) == 4 && r.get(keep) == 1
     }
 }";
@@ -200,7 +200,7 @@ fn linear_payloads_are_moved_out_with_take() {
     // Aggregate payloads run natively too (wave eight): a linear struct is
     // stored as its native layout and moved out word by word.
     let source = "linear struct Token { v: i64 }
-fn main() -> i64 { region r { let t = r.box(Token { v: 5 }); let Token { v } = r.take(t); v } }";
+fn main() -> i64 { region r { let t = r.box(Token { v: 5 }); let Token { v } = r.take(sink t); v } }";
     assert_eq!(both(source), "5");
 }
 
@@ -326,7 +326,7 @@ fn boxes_belong_to_their_region() {
     );
     assert!(d.iter().any(|d| d.message.contains("belongs to")));
     rejects(
-        "fn main() -> i64 { region a { region b { let m = a.checkpoint(); b.rewind(m); 0 } } }",
+        "fn main() -> i64 { region a { region b { let m = a.checkpoint(); b.rewind(sink m); 0 } } }",
         "E0792",
     );
 }
@@ -351,7 +351,7 @@ fn get_and_set_need_copy_payloads_and_take_needs_unique_ones() {
         "E0793",
     );
     rejects(
-        "fn main() -> i64 { region r { let b = r.box(1); r.take(b) } }",
+        "fn main() -> i64 { region r { let b = r.box(1); r.take(sink b) } }",
         "E0794",
     );
 }
@@ -359,7 +359,7 @@ fn get_and_set_need_copy_payloads_and_take_needs_unique_ones() {
 #[test]
 fn affine_boxes_are_unique() {
     rejects(
-        "affine struct A { v: i64 } fn main() -> i64 { region r { let b = r.box(A { v: 1 }); let c = b; let A { v } = r.take(b); v } }",
+        "affine struct A { v: i64 } fn main() -> i64 { region r { let b = r.box(A { v: 1 }); let c = b; let A { v } = r.take(sink b); v } }",
         "E0303",
     );
 }
@@ -375,7 +375,7 @@ fn a_linear_payload_must_be_taken_before_the_region_ends() {
 #[test]
 fn rewind_is_rejected_while_a_linear_payload_is_live() {
     rejects(
-        "linear struct T { v: i64 } fn main() -> i64 { region r { let b = r.box(T { v: 1 }); let m = r.checkpoint(); r.rewind(m); let T { v } = r.take(b); v } }",
+        "linear struct T { v: i64 } fn main() -> i64 { region r { let b = r.box(T { v: 1 }); let m = r.checkpoint(); r.rewind(sink m); let T { v } = r.take(sink b); v } }",
         "E0795",
     );
 }
@@ -387,7 +387,7 @@ fn watermarks_are_linear() {
         "E0302",
     );
     rejects(
-        "fn main() -> i64 { region r { let m = r.checkpoint(); r.rewind(m); r.rewind(m); 1 } }",
+        "fn main() -> i64 { region r { let m = r.checkpoint(); r.rewind(sink m); r.rewind(sink m); 1 } }",
         "E0303",
     );
 }
@@ -395,14 +395,14 @@ fn watermarks_are_linear() {
 #[test]
 fn a_box_is_dead_after_a_rewind_past_its_allocation() {
     let d = rejects(
-        "fn main() -> i64 { region r { let m = r.checkpoint(); let t = r.box(7); r.rewind(m); r.get(t) } }",
+        "fn main() -> i64 { region r { let m = r.checkpoint(); let t = r.box(7); r.rewind(sink m); r.get(t) } }",
         "E0796",
     );
     assert!(d.iter().any(|d| !d.related.is_empty()));
     // A box allocated before the checkpoint survives the rewind.
     assert_eq!(
         both(
-            "fn main() -> i64 { region r { let k = r.box(7); let m = r.checkpoint(); let t = r.box(1); r.rewind(m); r.get(k) } }"
+            "fn main() -> i64 { region r { let k = r.box(7); let m = r.checkpoint(); let t = r.box(1); r.rewind(sink m); r.get(k) } }"
         ),
         "7"
     );
@@ -476,7 +476,7 @@ fn both_allowing_aborts(source: &str) -> String {
 fn an_alias_of_a_box_from_before_the_checkpoint_survives_rewind() {
     assert_eq!(
         both(
-            "fn main() -> i64 { region r { let a = r.box(7); let m = r.checkpoint(); let b = a; r.rewind(m); r.get(b) } }"
+            "fn main() -> i64 { region r { let a = r.box(7); let m = r.checkpoint(); let b = a; r.rewind(sink m); r.get(b) } }"
         ),
         "7"
     );
@@ -485,7 +485,7 @@ fn an_alias_of_a_box_from_before_the_checkpoint_survives_rewind() {
 #[test]
 fn an_alias_of_a_box_from_after_the_checkpoint_dies_with_it() {
     rejects(
-        "fn main() -> i64 { region r { let m = r.checkpoint(); let a = r.box(7); let b = a; r.rewind(m); r.get(b) } }",
+        "fn main() -> i64 { region r { let m = r.checkpoint(); let a = r.box(7); let b = a; r.rewind(sink m); r.get(b) } }",
         "E0796",
     );
 }
