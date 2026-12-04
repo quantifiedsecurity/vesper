@@ -564,6 +564,7 @@ fn vesper_library_objects_match_vesper_build_lib() {
     let mut drop_glue = 0;
     let mut result_homes = 0;
     let mut changed_by_passes = 0;
+    let mut refused = 0;
     let mut failures = vec![];
     for (library, source) in LIBRARIES {
         if let Ok((off, _)) = rust_build_passes_off(library, source)
@@ -574,6 +575,10 @@ fn vesper_library_objects_match_vesper_build_lib() {
         let (rust, record) = match rust_build_passes_on(library, source) {
             Ok(built) => built,
             Err(why) => {
+                if DROP_SLOT_REFUSED.contains(library) && why.ends_with(": frees drop slots") {
+                    refused += 1;
+                    continue;
+                }
                 failures.push(format!("{library}: not a plain library: {why}"));
                 continue;
             }
@@ -613,7 +618,7 @@ fn vesper_library_objects_match_vesper_build_lib() {
         "native-lib: {same} of {} library objects identical \
          ({wide_entries} 128-bit entries, {v2_libraries} v2 libraries, \
          {drop_glue} drop functions, {result_homes} values built in a result); \
-         the CLIF passes change {changed_by_passes}",
+         the CLIF passes change {changed_by_passes}; {refused} left to the walk",
         LIBRARIES.len()
     );
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
@@ -703,6 +708,13 @@ const CRANELIFT_NATIVE: &str = "packages/vesper-cranelift-native";
 /// (`generic_get_or`'s `probe` locals, #4336), so only the object
 /// comparison covers them.
 const CLIF_REPLAY_SKIPPED: &[&str] = &["generic_get_or"];
+
+/// Libraries the driver cannot be asked for: the body hook now plans struct
+/// drop slots (#4985), whose sequence runtime words @vesper/native-lib does
+/// not take, so the recording hook refuses `generic_get_or`'s `probe` locals
+/// (a local `Store[T]` holding a `ChunkSeq`). The library stays with the
+/// walk; its generic instance is covered by the walk differentials.
+const DROP_SLOT_REFUSED: &[&str] = &["generic_get_or"];
 
 /// Libraries whose replayed function matches the shim's except for the
 /// printed alias list: the replay finishes some trivial block parameters of
