@@ -60,6 +60,9 @@ use self::recursive_summary::{
 pub const NONE32: u32 = 4294967295;
 pub const NONE64: u64 = 18446744073709551615;
 const LOW32: u64 = 4294967295;
+const AS_SLICE_LABEL: Str = "AsSlice";
+// The pass of an `Arg` that is not a whole view (no real pass has this value).
+const NO_VIEW_PASS: u8 = 255;
 const TRY_GET_METHOD: Str = "try_get";
 const TRY_GET_MUT_METHOD: Str = "try_get_mut";
 
@@ -2709,9 +2712,46 @@ fn call(inout l: L, ex: Ex, id: u64) -> u32 {
 fn param_argument(inout l: L, id: u64, param_start: u64, param_count: u64, i: u64) -> Arg {
     if i < param_count {
         let param = l.ast.param(add(param_start, i));
+        if param.pass == TyPass::In && param.proj_count == 0 && is_slice_type(in l.ctx, param.ty) {
+            let view = whole_view_argument(inout l, id);
+            if view.pass != NO_VIEW_PASS {
+                return view;
+            }
+        }
         return argument(inout l, id, param.pass, param.proj_start, param.proj_count);
     }
     argument(inout l, id, TyPass::In, 0, 0)
+}
+
+// A `ChunkSeq` place passed to a shared `Slice` operand is lent as its whole
+// view: Rust rewrites the argument to `place.as_slice()`
+// (`Checker::view_args`). The result carries `NO_VIEW_PASS` when `id` is not
+// such a place.
+fn whole_view_argument(inout l: L, id: u64) -> Arg {
+    let none = Arg { pass: NO_VIEW_PASS, value: 0, root: 0, path: 0 };
+    let ex = l.ast.ex(id);
+    let ty = span_type(in l, ex.s0, ex.s1);
+    if !is_seq_type(in l.ctx, ty) {
+        return none;
+    }
+    let mut probe: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    if place(inout l, id, inout probe, false) == NONE32 {
+        return none;
+    }
+    let base = argument(inout l, id, TyPass::In, 0, 0);
+    let mut args: ChunkSeq[Arg] = ChunkSeq::new[Arg]();
+    args.push(base);
+    let label = intern(inout l.ctx, AS_SLICE_LABEL);
+    let pool_id = pool_entry(inout l, PoolKind::MakeSeq, label);
+    let ops_start = l.operands.len();
+    put(inout l, pool_id, Tag::Pool);
+    put_args(inout l, in args);
+    let mut elems: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    elems.push(l.ctx.types.arg(ty, 0));
+    let slice_sym = l.ctx.world.k.slice;
+    let slice_ty = l.ctx.types.named(slice_sym, in elems);
+    let value = push_inst(inout l, Op::Seq, ops_start, ex.s0, ex.s1, slice_ty, false);
+    Arg { pass: TyPass::In, value: value, root: 0, path: 0 }
 }
 
 fn indirect(inout l: L, ex: Ex, callee: Ex) -> u32 {
