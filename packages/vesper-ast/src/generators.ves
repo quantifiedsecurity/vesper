@@ -40,7 +40,7 @@ const GENERATOR_SEQUENCE_NEW: Str = "ChunkSeq::new";
 const GENERATOR_TARGET: Str = "$generator_target";
 pub const GENERATOR_YIELD: Str = "$generator_yield";
 pub const GENERATOR_DELEGATE: Str = "$generator_yield_from";
-const GENERATOR_BORROW_DELEGATE: Str = "$generator_yield_from_borrowed";
+pub const GENERATOR_BORROW_DELEGATE: Str = "$generator_yield_from_borrowed";
 const GENERATOR_DELEGATE_BINDING: Str = "$generator_delegate";
 // The binding that marks a deferred generator shell: the first statement of
 // its body, bound to `(written mode, first expression, end expression)`.
@@ -239,6 +239,8 @@ pub fn generator_function(inout l: L, start: u64) -> u32 {
     let (id, body_range, written_mode) = parse_generator_function(inout l);
     let mut constructor = fn_at(in l, id);
     constructor.start = n32(start);
+    // A generator the lowering refuses stays as written, from its first modifier.
+    l.ast.fns.set(idx_from_raw[FnNode](id), constructor);
     let item = item_node(inout l, FN_ITEM, id);
     if l.p.surface {
         generator_surface_function(inout l, id, constructor, body_range);
@@ -273,6 +275,7 @@ pub fn generator_method(inout l: L, start: u64, receiver_ty: u32, generic_impl: 
     }
     let mut constructor = fn_at(in l, id);
     constructor.start = n32(start);
+    l.ast.fns.set(idx_from_raw[FnNode](id), constructor);
     if list_len(in l.ast, constructor.params) != 0 {
         let param_id = idx_from_raw[ParamNode](list_at(in l.ast, constructor.params, 0));
         if let Option::Some(receiver) = l.ast.params.get(param_id) {
@@ -307,6 +310,19 @@ pub fn generator_method(inout l: L, start: u64, receiver_ty: u32, generic_impl: 
     id
 }
 
+// E0220 at the value of a generator's `return value;`.
+fn generator_return_value_diagnostic(inout l: L, returning: ExprNode) {
+    let written = ex(in l, returning.a);
+    diag_push_limit(
+        inout l.p.d,
+        GENERATOR_RETURN_VALUE_CODE,
+        w(written.start),
+        w(written.end),
+        in GENERATOR_RETURN_VALUE_MESSAGE.as_bytes(),
+        l.p.max_diag
+    );
+}
+
 // The surface profile keeps a generator as the function the user wrote, its
 // body still holding the `yield` markers and its written effects dropped, as
 // the Rust parser's `lower_generator` returns it under `Parser::surface`.
@@ -322,15 +338,7 @@ fn generator_surface_function(inout l: L, id: u32, constructor: FnNode, body_ran
         let x = ex(in l, node);
         if x.kind == EX_RETURN {
             if x.a != none() {
-                let written = ex(in l, x.a);
-                diag_push_limit(
-                    inout l.p.d,
-                    GENERATOR_RETURN_VALUE_CODE,
-                    w(written.start),
-                    w(written.end),
-                    in GENERATOR_RETURN_VALUE_MESSAGE.as_bytes(),
-                    l.p.max_diag
-                );
+                generator_return_value_diagnostic(inout l, x);
             }
             let value = mk(inout l, EX_NAME, w(x.start), w(x.start), absent, none(), none());
             let mut returning = x;
@@ -651,7 +659,10 @@ fn lower_generator(
         if x.kind == EX_RETURN {
             returns = inc(returns);
             if x.a != none() {
-                supported = false;
+                generator_return_value_diagnostic(inout l, x);
+                let mut valueless = x;
+                valueless.a = none();
+                l.ast.exprs.set(idx_from_raw[ExprNode](node), valueless);
             }
         }
         if x.kind == EX_RETURN || x.kind == EX_BREAK || x.kind == EX_CONTINUE {

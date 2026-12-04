@@ -745,6 +745,141 @@ fn vesper_dump(source: &str) -> (String, u64) {
     unpack(&take_words(call(&ast().dump, source)))
 }
 
+/// Quoted prefixes of the names the generator lowering invents for frames,
+/// frame methods and inline generators.
+const GENERATED_NAME_PREFIXES: [&str; 2] = ["\"_generator_", "\"$inline_generator_"];
+
+/// Items of a dump start at this indentation or less.
+const ITEM_INDENT: usize = 1;
+
+/// The declarations kinds a generator's frame is made of.
+const FRAME_DECLARATIONS: [&str; 3] = ["adt", "impl", "conformance"];
+
+fn mentions_generated(line: &str) -> bool {
+    GENERATED_NAME_PREFIXES
+        .iter()
+        .any(|prefix| line.contains(prefix))
+}
+
+/// A dump with the lowered form of every generator reduced to what the two
+/// lowerings agree on. A generator's frame, its methods and its conformances
+/// are left out, and its constructor keeps its name, parameters and span;
+/// generated names are numbered by first appearance and references to them
+/// lose their spans. The lowerings agree on what a generator means but not on
+/// the frame's layout, what they call it, when they lower it, or the span keys
+/// they give generated nodes, which only need to be distinct. The run
+/// differentials compare behaviour.
+/// Whether the function a dump line `fn "name" fip=0 @start..end` describes
+/// was written `gen fn`: its source up to the parameter list says so.
+fn written_as_generator(header: &str, source: &str) -> bool {
+    let Some(span) = header.rsplit(" @").next() else {
+        return false;
+    };
+    let Some((start, end)) = span.split_once("..") else {
+        return false;
+    };
+    let (Ok(start), Ok(end)) = (start.parse::<usize>(), end.parse::<usize>()) else {
+        return false;
+    };
+    let Some(text) = source.get(start..end.min(source.len())) else {
+        return false;
+    };
+    let head = text.split(['(', '{']).next().unwrap_or("");
+    head.contains("gen fn ")
+}
+
+fn canonical_generated(dump: &str, source: &str) -> String {
+    fn indent(line: &str) -> usize {
+        line.len() - line.trim_start().len()
+    }
+    fn without_spans(line: &str) -> String {
+        let mut out = String::new();
+        let mut rest = line;
+        while let Some(at) = rest.find(" @") {
+            out.push_str(&rest[..at]);
+            let tail = &rest[at + 2..];
+            let digits = |text: &str| text.bytes().take_while(u8::is_ascii_digit).count();
+            let first = digits(tail);
+            if first != 0 && tail[first..].starts_with("..") {
+                let second = digits(&tail[first + 2..]);
+                if second != 0 {
+                    rest = &tail[first + 2 + second..];
+                    continue;
+                }
+            }
+            out.push_str(" @");
+            rest = tail;
+        }
+        out.push_str(rest);
+        out
+    }
+    let mut blocks: Vec<Vec<&str>> = vec![];
+    for line in dump.lines() {
+        if indent(line) <= ITEM_INDENT || blocks.is_empty() {
+            blocks.push(vec![]);
+        }
+        blocks.last_mut().unwrap().push(line);
+    }
+    let mut names: Vec<String> = vec![];
+    let mut renamed = |line: &str| -> String {
+        let mut out = String::new();
+        let mut rest = line;
+        while let Some(at) = GENERATED_NAME_PREFIXES
+            .iter()
+            .filter_map(|prefix| rest.find(prefix))
+            .min()
+        {
+            out.push_str(&rest[..at]);
+            let tail = &rest[at + 1..];
+            let Some(close) = tail.find('"') else { break };
+            let name = tail[..close].to_string();
+            let index = names
+                .iter()
+                .position(|seen| *seen == name)
+                .unwrap_or_else(|| {
+                    names.push(name);
+                    names.len() - 1
+                });
+            out.push_str(&format!("\"<generated {index}>\""));
+            rest = &tail[close + 1..];
+        }
+        out.push_str(rest);
+        out
+    };
+    let mut ordinary = String::new();
+    for block in blocks {
+        let header = block[0];
+        let kind = header.split_whitespace().next().unwrap_or("");
+        let frame = mentions_generated(header)
+            || (FRAME_DECLARATIONS.contains(&kind) && block.iter().any(|l| mentions_generated(l)));
+        if frame {
+            continue;
+        }
+        // A generator's constructor keeps its name, parameters and span; what
+        // follows (result, effects, the frame it builds, or the body the
+        // Vesper lowering has not lowered yet) is the lowering's business.
+        // A generator's constructor keeps its name, parameters and span; what
+        // follows (result, effects, the frame it builds, or the body the
+        // Vesper lowering has not lowered) is the lowering's business.
+        let constructor = kind == "fn" && written_as_generator(header, source);
+        for line in block {
+            if constructor && line.trim() == "result" {
+                ordinary.push_str("  <generator constructor>\n");
+                break;
+            }
+            // A reference to a generated name carries a span key of its own.
+            let line = if mentions_generated(line) {
+                without_spans(line)
+            } else {
+                line.to_string()
+            };
+            ordinary.push_str(&renamed(&line));
+            ordinary.push('\n');
+        }
+    }
+    ordinary
+}
+
 /// The first differing line of two dumps, with context.
 fn first_difference(rust: &str, vesper: &str) -> String {
     let r: Vec<&str> = rust.lines().collect();
@@ -766,8 +901,9 @@ fn first_difference(rust: &str, vesper: &str) -> String {
 
 /// Compares one source; returns the difference, if any.
 fn compare(source: &str) -> Option<String> {
-    let rust = rust_dump(source);
+    let rust = canonical_generated(&rust_dump(source), source);
     let (vesper, desync) = vesper_dump(source);
+    let vesper = canonical_generated(&vesper, source);
     if rust != vesper {
         return Some(first_difference(&rust, &vesper));
     }
@@ -1593,6 +1729,10 @@ fn crossed_dump(m: &Module) -> String {
 fn compare_crossed(m: &Module) -> Option<String> {
     let rust = dump_module(m);
     let vesper = crossed_dump(m);
+    let (rust, vesper) = (
+        canonical_generated(&rust, ""),
+        canonical_generated(&vesper, ""),
+    );
     (rust != vesper).then(|| first_difference(&rust, &vesper))
 }
 

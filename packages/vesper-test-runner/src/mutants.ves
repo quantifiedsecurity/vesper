@@ -11,7 +11,11 @@ use @vesper/ast::{
     ArgNode, Ast, ClauseNode, ConfNode, FnNode, ImplNode, ItemNode, StmtNode, expr_at, list_at,
     list_len, lit_at, none
 };
+use @vesper/ast::generators::{GENERATOR_BORROW_DELEGATE, GENERATOR_DELEGATE, GENERATOR_YIELD};
 use @vesper/ast::lower::{lower_source};
+
+// The frame method the Rust parser moves a generator body into.
+const GENERATOR_BODY_METHOD: Str = "next";
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 use @vesper/front::kinds::{k_block_comment, k_comment, k_whitespace};
@@ -508,6 +512,33 @@ fn u8_at_slice(in bytes: Slice[u8], i: u64) -> u8 {
     bytes.try_get(i).unwrap_or(0)
 }
 
+// The start of every generator marker expression of `ast`.
+fn generator_markers(inout ast: Ast, in ops: Ops) -> ChunkSeq[u64] {
+    let yield_symbol = ast.names.intern(in GENERATOR_YIELD).id();
+    let delegate = ast.names.intern(in GENERATOR_DELEGATE).id();
+    let borrowed = ast.names.intern(in GENERATOR_BORROW_DELEGATE).id();
+    let mut starts = ChunkSeq::new[u64]();
+    for i in 0..ast.exprs.len() {
+        let expr = expr_at(in ast, wrapping_u32(i));
+        if expr.kind == EXPR_UNARY
+            && (expr.a == yield_symbol || expr.a == delegate || expr.a == borrowed)
+        {
+            starts.push(widen_u64(expr.start));
+        }
+    }
+    starts
+}
+
+fn holds_generator_body(in markers: ChunkSeq[u64], func: FnNode) -> bool {
+    for i in 0..markers.len() {
+        let at = u64_at(in markers, i);
+        if at >= widen_u64(func.start) && at < widen_u64(func.end) {
+            return true;
+        }
+    }
+    false
+}
+
 // `rust_collect` over the input words.
 pub fn collect(in input: Slice[u8]) -> ChunkSeq[u64] {
     let mut reader = Reader { pos: 0 };
@@ -526,6 +557,11 @@ pub fn collect(in input: Slice[u8]) -> ChunkSeq[u64] {
     };
     let mut lowered = lower_source(in text.as_str());
     let ops = ops_new(inout lowered.ast);
+    // A generator the Vesper lowering has not turned into a frame yet (it waits
+    // for its types, or was refused) keeps its body in the constructor; the
+    // Rust parser has already moved that body into the frame's `next`.
+    let markers = generator_markers(inout lowered.ast, in ops);
+    let body_method = lowered.ast.names.intern(in GENERATOR_BODY_METHOD).id();
     let tokens = toks(in src);
     let attrs = extract_test_attrs(in src, in tokens.kind, in tokens.start, in tokens.end);
     let mut r#out = Sites { words: ChunkSeq::new[u64]() };
@@ -539,7 +575,21 @@ pub fn collect(in input: Slice[u8]) -> ChunkSeq[u64] {
             .ast
             .items
             .get_or(idx_from_raw[ItemNode](item_id), ItemNode { kind: 0, node: 0 });
-        if item.kind == ITEM_FUNCTION {
+        if item.kind == ITEM_FUNCTION
+            && holds_generator_body(in markers, fn_at(in lowered.ast, item.node))
+        {
+            let mut body = fn_at(in lowered.ast, item.node);
+            body.name = body_method;
+            collect_in_fn(
+                in src,
+                in tokens,
+                in lowered.ast,
+                in ops,
+                in body,
+                inout stack,
+                inout r#out
+            );
+        } else if item.kind == ITEM_FUNCTION {
             let func = fn_at(in lowered.ast, item.node);
             name.clear();
             let ok = lowered.ast.names.resolve_into(symbol_from_id(func.name), inout name);
@@ -583,7 +633,10 @@ pub fn collect(in input: Slice[u8]) -> ChunkSeq[u64] {
             );
             let method_count = list_len(in lowered.ast, impl_node.methods);
             for q in 0..method_count {
-                let func = fn_at(in lowered.ast, list_at(in lowered.ast, impl_node.methods, q));
+                let mut func = fn_at(in lowered.ast, list_at(in lowered.ast, impl_node.methods, q));
+                if holds_generator_body(in markers, func) {
+                    func.name = body_method;
+                }
                 collect_in_fn(
                     in src,
                     in tokens,
