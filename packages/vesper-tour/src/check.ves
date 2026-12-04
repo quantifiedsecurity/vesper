@@ -209,60 +209,63 @@ fn render(in source: Slice[u8], count: u64, in fields: Slice[u8]) -> ChunkSeq[u8
     r#out
 }
 
-fn fields_response(in source: Str, count: u64, in bytes: ChunkSeq[u8]) -> ChunkSeq[u8] {
+// What the Vesper checker finds in a source.
+pub enum Check {
+    // Its chain does not compute the source (see `check_outcome`).
+    Skipped,
+    // No diagnostics.
+    Passed,
+    // The diagnostics, as the whole `check` response.
+    Failed(ChunkSeq[u8])
+}
+
+fn fields_check(in source: Str, count: u64, in bytes: ChunkSeq[u8]) -> Check {
     if count == 0 {
-        response(true, in SUCCESS_TEXT.as_bytes())
+        Check::Passed
     } else {
-        render(in source.as_bytes(), count, in bytes.as_slice())
+        Check::Failed(render(in source.as_bytes(), count, in bytes.as_slice()))
     }
 }
 
-// Whether the Vesper checker computes `source`'s diagnostics and finds
-// some: `Some(true)`; `Some(false)` when it finds none; `None` when it
-// declines (see `check_response`).
-pub fn has_diagnostics(in source: Str, parses: bool) -> Option[bool] {
+// What the Vesper checker finds in `source`.
+// `parses` says the formatter's parser accepts the source: the Vesper
+// checker repairs a syntax error silently where the Rust tour reports it,
+// so a source with one is declined.
+// A front end with no diagnostics hands over to the post checks
+// (`check::check_core`'s later rules), as @vesper/cli's front end does.
+pub fn check_outcome(in source: Str, parses: bool) -> Check {
     if !parses || mentions_sugar(in source.as_bytes()) {
-        return Option::None;
+        return Check::Skipped;
     }
     match checked_fields(in source) {
-        CheckedFields::Fields(count, _bytes) => Option::Some(count != 0),
+        CheckedFields::Fields(count, bytes) => fields_check(in source, count, in bytes),
         CheckedFields::Declined(reason) => {
             if !is_clean_decline(in reason.as_slice()) {
-                return Option::None;
+                return Check::Skipped;
             }
             match post_checks_from_source(in source) {
-                CheckedFields::Fields(count, _bytes) => Option::Some(count != 0),
-                CheckedFields::Declined(_why) => Option::None,
+                CheckedFields::Fields(count, bytes) => fields_check(in source, count, in bytes),
+                CheckedFields::Declined(_why) => Check::Skipped,
             }
         },
     }
 }
 
 // What `check` answers for `source`: `Some(response)`, or `None` when the
-// Vesper checker declines the source (its chain does not compute it).
-// `parses` says the formatter's parser accepts the source: the Vesper
-// checker repairs a syntax error silently where the Rust tour reports it,
-// so a source with one is declined.
-// A front end with no diagnostics hands over to the post checks
-// (`check::check_core`'s later rules), as @vesper/cli's front end does.
+// checker declines it.
 pub fn check_response(in source: Str, parses: bool) -> Option[ChunkSeq[u8]] {
-    if !parses || mentions_sugar(in source.as_bytes()) {
-        return Option::None;
+    match check_outcome(in source, parses) {
+        Check::Skipped => Option::None,
+        Check::Passed => Option::Some(response(true, in SUCCESS_TEXT.as_bytes())),
+        Check::Failed(r) => Option::Some(r),
     }
-    match checked_fields(in source) {
-        CheckedFields::Fields(count, bytes) => {
-            Option::Some(fields_response(in source, count, in bytes))
-        },
-        CheckedFields::Declined(reason) => {
-            if !is_clean_decline(in reason.as_slice()) {
-                return Option::None;
-            }
-            match post_checks_from_source(in source) {
-                CheckedFields::Fields(count, bytes) => {
-                    Option::Some(fields_response(in source, count, in bytes))
-                },
-                CheckedFields::Declined(_why) => Option::None,
-            }
-        },
+}
+
+// Whether `source` has diagnostics: `None` when the checker declines it.
+pub fn has_diagnostics(in source: Str, parses: bool) -> Option[bool] {
+    match check_outcome(in source, parses) {
+        Check::Skipped => Option::None,
+        Check::Passed => Option::Some(false),
+        Check::Failed(_r) => Option::Some(true),
     }
 }

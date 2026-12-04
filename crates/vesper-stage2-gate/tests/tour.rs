@@ -55,6 +55,16 @@ const CASES: &[(&str, &str)] = &[
         r#"{"source":"fn main() -> i64 { 42 }","mode":"highlight"}"#,
         r#"{"ok":false,"output":"The 'highlight' mode is not available in this build of the tour yet."}"#,
     ),
+    // A program the Place IR evaluator runs.
+    (
+        r#"{"source":"fn main() -> i64 { 6 * 7 }","mode":"run"}"#,
+        r#"{"ok":true,"output":"42"}"#,
+    ),
+    // A source with diagnostics answers them, as in check.
+    (
+        r#"{"source":"fn main() -> i64 { true }","mode":"run"}"#,
+        r#"{"ok":false,"output":"1:20  E0200  expected i64, found bool\n1:18  E0200  expected i64, found bool\n","diagnostics":[{"code":"E0200","message":"expected i64, found bool","start":19,"end":23},{"code":"E0200","message":"expected i64, found bool","start":17,"end":25}]}"#,
+    ),
 ];
 
 /// The tour module, instantiated: `call` runs one request.
@@ -124,8 +134,9 @@ fn tour_core_module_answers_requests() {
         if let Some(copy) = std::env::var_os("VESPER_TOUR_WASM_OUT") {
             std::fs::write(&copy, &bytes).expect("copy the tour module");
         }
-        let mut tour = Tour::new(&bytes);
         for (request, want) in CASES {
+            // A fresh instance per request: the Stage 2 heap only grows.
+            let mut tour = Tour::new(&bytes);
             assert_eq!(tour.call(request), *want, "request {request}");
         }
     });

@@ -19,7 +19,7 @@ const MODES = ['run', 'check', 'test', 'test-case', 'check-tests', 'macro', 'exp
 const PORTED_MODES = new Set(['format']);
 // Modes @vesper/tour serves for some sources and declines for the rest
 // ("not available"): a decline is counted apart, any other difference fails.
-const PARTIAL_MODES = new Set(['check', 'highlight']);
+const PARTIAL_MODES = new Set(['check', 'highlight', 'run']);
 const DECLINED_TEXT = 'is not available in this build';
 const SHOWN_DIFFERENCES = 5;
 const SHOWN_SOURCE_CHARS = 80;

@@ -1,0 +1,104 @@
+// The tour's `run` mode (src/browser_tour.rs `Mode::Run`, `evaluate_entry`):
+// @vesper/run-input's `run_source`, the Place IR evaluator over the Vesper
+// lowering, with the tour's fuel.
+//
+// A source with diagnostics answers them as `check` does (the Rust tour
+// reports the checker's diagnostics before it runs). A source whose
+// program the evaluator declines (labelled function types, vectors,
+// float modes, closures and handlers it has no site rows for, ...) stays
+// not available: the Rust tour's evaluator has no Vesper twin for it yet.
+use @vesper/run-input::{run_source};
+use @vesper/run::{RUN_OK, RUN_ERROR};
+use self::json::{response};
+
+// `browser_tour::FUEL`.
+const FUEL: u64 = 100000;
+const ENTRY: Str = "main";
+// The entry's signature `evaluate_entry` accepts: no parameters and no
+// effect row.
+const ENTRY_HEAD: Str = "fn main()";
+const EFFECT_KEYWORD: Str = "eff";
+const OPEN_BRACE: u8 = 123;
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+// `run_words`: the status word, then the text's byte length and words.
+const TEXT_LENGTH_AT: u64 = 1;
+const TEXT_WORDS_AT: u64 = 2;
+
+fn matches_at(in text: Slice[u8], at: u64, in word: Slice[u8]) -> bool {
+    for k in 0..word.len() {
+        if text.try_get(wrapping_add(at, k)).unwrap_or(0) != word.try_get(k).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// The position after the first `fn main()` of `text` (`None` if there is
+// none).
+fn after_entry_head(in text: Slice[u8]) -> Option[u64] {
+    let head = ENTRY_HEAD.as_bytes();
+    if text.len() < head.len() {
+        return Option::None;
+    }
+    for i in 0..wrapping_add(wrapping_sub(text.len(), head.len()), 1) {
+        if matches_at(in text, i, in head) {
+            return Option::Some(wrapping_add(i, head.len()));
+        }
+    }
+    Option::None
+}
+
+// Whether the source has `fn main()` whose header (up to its `{`) names no
+// effect row, the entry `evaluate_entry` runs.
+fn has_plain_entry(in source: Slice[u8]) -> bool {
+    let from = match after_entry_head(in source) {
+        Option::Some(at) => at,
+        Option::None => return false,
+    };
+    let word = EFFECT_KEYWORD.as_bytes();
+    let mut at = from;
+    loop {
+        if at >= source.len() {
+            return false;
+        }
+        if source.try_get(at).unwrap_or(0) == OPEN_BRACE {
+            return true;
+        }
+        if matches_at(in source, at, in word) {
+            return false;
+        }
+        at = wrapping_add(at, 1);
+    }
+}
+
+// The text of a `run_words` answer.
+fn answer_text(in words: ChunkSeq[u64]) -> ChunkSeq[u8] {
+    let len = words.try_get(TEXT_LENGTH_AT).unwrap_or(0);
+    let mut r#out = ChunkSeq::new[u8]();
+    for i in 0..len {
+        let word = words.try_get(wrapping_add(TEXT_WORDS_AT, i / WORD_BYTES)).unwrap_or(0);
+        let shift = wrapping_mul(i % WORD_BYTES, BYTE_BITS);
+        r#out.push(wrapping_u8((word >> shift) & BYTE_MASK));
+    }
+    r#out
+}
+
+// What `run` answers for a source without diagnostics: `None` when the
+// evaluator declines it.
+pub fn run_response(in source: Str) -> Option[ChunkSeq[u8]] {
+    if !has_plain_entry(in source.as_bytes()) {
+        return Option::None;
+    }
+    let words = run_source(in source, in ENTRY, FUEL);
+    let status = words.try_get(0).unwrap_or(0);
+    let text = answer_text(in words);
+    if status == RUN_OK {
+        Option::Some(response(true, in text.as_slice()))
+    } else if status == RUN_ERROR {
+        Option::Some(response(false, in text.as_slice()))
+    } else {
+        Option::None
+    }
+}
