@@ -25,15 +25,28 @@ use self::ast_kinds::{
     CLOSURE_INFER_SHIFT, CLOSURE_MODE_MASK, EXPR_ASSIGN, EXPR_BINARY, EXPR_BLOCK, EXPR_BREAK,
     EXPR_CALL, EXPR_CLOSURE, EXPR_FIELD, EXPR_FOR, EXPR_HANDLE, EXPR_IF, EXPR_INDEX, EXPR_LITERAL,
     EXPR_LOOP, EXPR_MATCH, EXPR_NAME, EXPR_RANGE, EXPR_RETURN, EXPR_STRUCT, EXPR_TRY, EXPR_TUPLE,
-    EXPR_UNARY, ITEM_FUNCTION, ITEM_IMPL, LIT_BOOL, LIT_FLOAT, LIT_INT, LIT_WIDE_INT, MODE_COPY,
-    MODE_LINEAR, MODE_NONE, PASS_IN, PASS_INOUT, PAT_BIND, PAT_LITERAL, PAT_TUPLE, PAT_WILD,
-    STMT_LET, TYPE_FUNCTION, TYPE_NAMED, TYPE_ROW, TYPE_TUPLE
+    EXPR_UNARY, ITEM_FUNCTION, ITEM_IMPL, LIT_BOOL, LIT_BYTE_STRING, LIT_FLOAT, LIT_INT,
+    LIT_WIDE_INT, MODE_COPY, MODE_LINEAR, MODE_NONE, PASS_IN, PASS_INOUT, PAT_BIND, PAT_LITERAL,
+    PAT_TUPLE, PAT_WILD, STMT_LET, TYPE_FUNCTION, TYPE_NAMED, TYPE_ROW, TYPE_TUPLE
 };
 use self::util::{BYTE_BITS, PAIR_WORDS, Reader, STATUS_OK, WORD_BITS, is_text, put_text, u8_at};
 
 // The domain prefix of a function's canonical bytes, and a digest's length.
 const FN_HASH_DOMAIN: Str = "vesper.anvil.fn_blake3.v1";
 const DIGEST_BYTES: u64 = 32;
+// `hash_params` marks a parameter whose projections carry passing modes.
+const PROJECTION_PASSES_TAG: Str = "projection-passes";
+
+// A byte string's symbol holds one scalar per byte, each below 256: one
+// UTF-8 byte below `UTF8_CONTINUATION_TAG`, else a two-byte lead (its low
+// `UTF8_LEAD_PAYLOAD_MASK` bits) and a continuation (its low
+// `UTF8_PAYLOAD_MASK` bits, `UTF8_PAYLOAD_SCALE` = 2^6 apart).
+const UTF8_CONTINUATION_TAG: u8 = 128;
+const UTF8_CONTINUATION_MASK: u8 = 192;
+const UTF8_LEAD_PAYLOAD_MASK: u8 = 31;
+const UTF8_PAYLOAD_MASK: u8 = 63;
+const UTF8_PAYLOAD_SCALE: u8 = 64;
+const UTF8_PAIR_BYTES: u64 = 2;
 
 // The tags of the canonical bytes (src/anvil_hash.rs): an `Option`'s
 // presence, then the variant of a type, literal, pattern, statement and
@@ -50,6 +63,7 @@ const HASH_LIT_FLOAT: u8 = 1;
 const HASH_LIT_BOOL: u8 = 2;
 const HASH_LIT_STRING: u8 = 3;
 const HASH_LIT_WIDE_INT: u8 = 4;
+const HASH_LIT_BYTE_STRING: u8 = 5;
 const HASH_PAT_WILD: u8 = 0;
 const HASH_PAT_BIND: u8 = 1;
 const HASH_PAT_LITERAL: u8 = 2;
@@ -174,6 +188,34 @@ fn put_u64(inout buf: ChunkSeq[u8], value: u64) {
 fn put_bytes(inout buf: ChunkSeq[u8], in bytes: Slice[u8]) {
     put_u64(inout buf, bytes.len());
     buf.extend(in bytes);
+}
+
+// The `Literal::ByteString` bytes of a byte string symbol's text `text`:
+// their count, then the bytes.
+fn put_byte_string(inout buf: ChunkSeq[u8], in text: Slice[u8]) {
+    let mut count: u64 = 0;
+    for i in 0..text.len() {
+        if text.try_get(i).unwrap_or(0) & UTF8_CONTINUATION_MASK != UTF8_CONTINUATION_TAG {
+            count = wrapping_add(count, 1);
+        }
+    }
+    put_u64(inout buf, count);
+    let mut i: u64 = 0;
+    loop {
+        if i >= text.len() {
+            break;
+        }
+        let lead = text.try_get(i).unwrap_or(0);
+        if lead < UTF8_CONTINUATION_TAG {
+            buf.push(lead);
+            i = wrapping_add(i, 1);
+        } else {
+            let next = text.try_get(wrapping_add(i, 1)).unwrap_or(0);
+            let high = wrapping_mul(lead & UTF8_LEAD_PAYLOAD_MASK, UTF8_PAYLOAD_SCALE);
+            buf.push(high | (next & UTF8_PAYLOAD_MASK));
+            i = wrapping_add(i, UTF8_PAIR_BYTES);
+        }
+    }
 }
 
 // `hash_str` of a symbol's text.
@@ -335,6 +377,11 @@ fn put_lit(inout buf: ChunkSeq[u8], in ast: Ast, lit_id: u32, inout scratch: Str
     } else if lit.kind == LIT_WIDE_INT {
         put_u8(inout buf, HASH_LIT_WIDE_INT);
         put_u128(inout buf, lit.bits, lit.hi);
+    } else if lit.kind == LIT_BYTE_STRING {
+        put_u8(inout buf, HASH_LIT_BYTE_STRING);
+        scratch.clear();
+        let ok = ast.names.resolve_into(symbol_from_id(wrapping_u32(lit.bits)), inout scratch);
+        put_byte_string(inout buf, in scratch.as_bytes());
     } else {
         put_u8(inout buf, HASH_LIT_STRING);
         put_sym(inout buf, in ast, wrapping_u32(lit.bits), inout scratch);
@@ -392,6 +439,17 @@ fn put_params(inout buf: ChunkSeq[u8], in ast: Ast, params: u32, inout scratch: 
             put_u64(inout buf, sym_count);
             for k in 0..sym_count {
                 put_sym(inout buf, in ast, list_at(in ast, proj, k), inout scratch);
+            }
+        }
+        if param.projection_passes != 0 {
+            put_bytes(inout buf, in PROJECTION_PASSES_TAG.as_bytes());
+            let pass_count = list_len(in ast, param.projection_passes);
+            put_u64(inout buf, pass_count);
+            for j in 0..pass_count {
+                put_u8(
+                    inout buf,
+                    wrapping_u8(widen_u64(list_at(in ast, param.projection_passes, j)))
+                );
             }
         }
         put_type(inout buf, in ast, param.ty, inout scratch);
@@ -934,6 +992,12 @@ fn grow(inout seq: ChunkSeq[u8], len: u64) {
     }
 }
 
+// Whether entry `i` is the last entry of its key (`last_entry` by key symbol).
+fn is_last_entry(in last_entry: ChunkSeq[u32], in keys: ChunkSeq[u32], i: u64) -> bool {
+    let key_sym = keys.try_get(i).unwrap_or(0);
+    last_entry.try_get(widen_u64(key_sym)).unwrap_or(none()) == wrapping_u32(i)
+}
+
 fn grow_u32(inout seq: ChunkSeq[u32], len: u64) {
     loop {
         if seq.len() >= len {
@@ -1038,13 +1102,30 @@ pub fn graph(in input: Slice[u8]) -> ChunkSeq[u64] {
         call_graph.method_next.push(head);
         let ok = call_graph.method_head.try_set(widen_u64(name), wrapping_u32(q));
     }
+    // A later function of the same key replaces an earlier one, as in
+    // `from_module`'s map: only each key's last entry is a node of the graph.
+    let mut last_entry: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    grow_u32(inout last_entry, sym_count);
+    for i in 0..entry_count {
+        let key_sym = keys.try_get(i).unwrap_or(0);
+        let ok = last_entry.try_set(widen_u64(key_sym), wrapping_u32(i));
+    }
+    let mut kept: u64 = 0;
+    for i in 0..entry_count {
+        if is_last_entry(in last_entry, in keys, i) {
+            kept = wrapping_add(kept, 1);
+        }
+    }
     let mut res: ChunkSeq[u64] = ChunkSeq::new[u64]();
     res.push(STATUS_OK);
-    res.push(entry_count);
+    res.push(kept);
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut hex = String::new();
     for i in 0..entry_count {
         let key_sym = keys.try_get(i).unwrap_or(0);
+        if !is_last_entry(in last_entry, in keys, i) {
+            continue;
+        }
         let fn_id = fns.try_get(i).unwrap_or(0);
         let func = fn_at(in lowered.ast, fn_id);
         key.clear();
