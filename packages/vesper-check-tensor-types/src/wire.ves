@@ -1,0 +1,247 @@
+// The wire layout check of `src/tensor_types/wire.rs` for `@vesper/check-tensor-types`
+// (#5781). Rust runs the Bridge layout checker (`vesper_ffi::Registry`) on every
+// `wire struct`. This port answers only the layouts that checker accepts with no
+// diagnostic and without alignment: copy, non-generic structs whose fields are
+// explicit-endian integers (byte aligned), `ByteArray[N]` and `ZeroPad[N]`, with
+// distinct struct and field names. Any other wire struct is declined: its
+// diagnostic (or its native alignment rules) stays Rust's.
+
+use @vesper/ast::{Ast, list_len, list_at, type_at};
+use @vesper/check-data::util::{add, inc, u32_at};
+use self::state::{St, put, is_digits};
+use self::kinds::{Cx, adtn, fieldn, item_at, is_block, is_wire_integer, nm, set32, variantn};
+use self::codes::{
+    DIGIT_ZERO, ITEM_ADT, MODE_COPY, TYPE_NAMED, WIRE_QUANTIZED, WIRE_MISMATCH, DECIMAL
+};
+
+// `wire::MAX_WIRE_BYTES`: the largest byte array or padding field.
+const MAX_WIRE_BYTES: u64 = 1048576;
+// `vesper_ffi::LAYOUT_FIELD_BUDGET`: the most fields one layout check visits.
+const LAYOUT_FIELD_BUDGET: u64 = 65536;
+// The scale of a quantized block, and its weight bytes in the two formats
+// (`vesper_tensor::quant::Q4_0_BYTES` and `Q8_0_BYTES` less the scale).
+const SCALE_BYTES: u64 = 2;
+const Q4_0_WEIGHT_BYTES: u64 = 16;
+const Q8_0_WEIGHT_BYTES: u64 = 32;
+// The fields of a quantized block: the scale, then the weights.
+const BLOCK_FIELDS: u64 = 2;
+const SCALE_FIELD: u64 = 0;
+const WEIGHTS_FIELD: u64 = 1;
+// The arguments of `ByteArray[N]` and `ZeroPad[N]`.
+const LENGTH_ARGS: u64 = 1;
+// The names the quantized scale is spelled with.
+const SCALE_TYPE: Str = "u16le";
+
+// The field kinds of a supported layout.
+const FIELD_INTEGER: u8 = 0;
+const FIELD_BYTES: u8 = 1;
+const FIELD_PADDING: u8 = 2;
+
+// What a wire field type is: `kind` and, for a byte array or padding, its length;
+// `ok` is false for a type this port does not lay out.
+copy struct WireField {
+    ok: bool,
+    kind: u8,
+    // The size in bytes.
+    size: u64,
+    // Whether it is the `u16le` of a quantized scale.
+    scale: bool
+}
+
+fn bad_field() -> WireField {
+    WireField { ok: false, kind: FIELD_INTEGER, size: 0, scale: false }
+}
+
+// The width in bytes of the explicit-endian integer `name`: `u16le` is 2.
+fn integer_bytes(in state: St, name: u32) -> u64 {
+    // `[ui](16|32|64)(le|be)`: the first digit tells the width.
+    let first = state.names.byte(name, WIDTH_AT);
+    if first == DIGIT_ONE {
+        return WIDTH_16_BYTES;
+    }
+    if first == DIGIT_THREE {
+        return WIDTH_32_BYTES;
+    }
+    WIDTH_64_BYTES
+}
+
+// Where the width starts in a wire integer name, its first digit and the
+// byte widths of the three widths.
+const WIDTH_AT: u64 = 1;
+const DIGIT_ONE: u8 = 49;
+const DIGIT_THREE: u8 = 51;
+const WIDTH_16_BYTES: u64 = 2;
+const WIDTH_32_BYTES: u64 = 4;
+const WIDTH_64_BYTES: u64 = 8;
+
+// The decimal length written as the one argument of a `ByteArray` or `ZeroPad`
+// type, or 0 when it is not a decimal in `1..=MAX_WIRE_BYTES`.
+fn length_arg(in state: St, in ast: Ast, ty: u32) -> u64 {
+    let node = type_at(in ast, ty);
+    if list_len(in ast, node.b) != LENGTH_ARGS {
+        return 0;
+    }
+    let arg = type_at(in ast, list_at(in ast, node.b, 0));
+    if arg.kind != TYPE_NAMED || list_len(in ast, arg.b) != 0 {
+        return 0;
+    }
+    let digits = nm(in state, arg.a);
+    if !is_digits(in state, digits) {
+        return 0;
+    }
+    let mut value: u64 = 0;
+    for i in 0.. state.names.size(digits) {
+        let digit = widen_u64(wrapping_sub(state.names.byte(digits, i), DIGIT_ZERO));
+        value = add(wrapping_mul(value, DECIMAL), digit);
+        if value > MAX_WIRE_BYTES {
+            return 0;
+        }
+    }
+    value
+}
+
+fn field_layout(in state: St, in ast: Ast, ty: u32) -> WireField {
+    let node = type_at(in ast, ty);
+    if node.kind != TYPE_NAMED {
+        return bad_field();
+    }
+    let name = nm(in state, node.a);
+    if list_len(in ast, node.b) == 0 && is_wire_integer(in state, name) {
+        // Explicit-endian integers are byte aligned.
+        return WireField {
+            ok: true,
+            kind: FIELD_INTEGER,
+            size: integer_bytes(in state, name),
+            scale: state.names.spells(name, in SCALE_TYPE.as_bytes())
+        };
+    }
+    if name == state.byte_array_name || name == state.zero_pad_name {
+        let size = length_arg(in state, in ast, ty);
+        if size == 0 {
+            return bad_field();
+        }
+        let kind = if name == state.byte_array_name {
+            FIELD_BYTES
+        } else {
+            FIELD_PADDING
+        };
+        return WireField { ok: true, kind: kind, size: size, scale: false };
+    }
+    bad_field()
+}
+
+// The message `wire::format_mismatch` writes for a struct of `size` bytes.
+fn put_mismatch(in state: St, name: u32, size: u64, inout r#out: ChunkSeq[u8]) {
+    put(inout r#out, in "wire struct '");
+    state.names.write(name, inout r#out);
+    put(inout r#out, in "' (");
+    push_size(inout r#out, size);
+    put(
+        inout r#out,
+        in " bytes) is not a quantized block layout: expected `scale: u16le` then `ByteArray[16]` (Q4_0, 18 bytes) or `ByteArray[32]` (Q8_0, 34 bytes)"
+    );
+}
+
+fn push_size(inout r#out: ChunkSeq[u8], value: u64) {
+    let mut digits = ChunkSeq::new[u8]();
+    let mut rest = value;
+    loop {
+        digits.push(wrapping_add(wrapping_u8(rest % DECIMAL), DIGIT_ZERO));
+        rest = rest / DECIMAL;
+        if rest == 0 {
+            break;
+        }
+    }
+    let mut i = digits.len();
+    while i > 0 {
+        i = wrapping_sub(i, 1);
+        r#out.push(digits.try_get(i).unwrap_or(DIGIT_ZERO));
+    }
+}
+
+fn seen_name(in names: ChunkSeq[u32], name: u32) -> bool {
+    for i in 0..names.len() {
+        if u32_at(in names, i) == name {
+            return true;
+        }
+    }
+    false
+}
+
+// `wire::check` for the layouts this port supports: fills `ctx.wire_status`
+// (`WIRE_QUANTIZED`, or `WIRE_MISMATCH` plus the row of the mismatch message) for
+// every wire struct and answers true. False when a wire struct is one Rust's
+// checker could reject or lay out with alignment (the caller declines).
+pub fn check_wires(inout state: St, inout ctx: Cx, in ast: Ast) -> bool {
+    let mut declared = ChunkSeq::new[u32]();
+    let mut budget: u64 = LAYOUT_FIELD_BUDGET;
+    for i in 0..ast.m_items.len() {
+        let item = item_at(in ast, i);
+        if item.kind != ITEM_ADT {
+            continue;
+        }
+        let adt = adtn(in ast, item.node);
+        let name = nm(in state, adt.name);
+        if !is_block(in ctx, name) {
+            continue;
+        }
+        if adt.mode != MODE_COPY || list_len(in ast, adt.generics) != 0 {
+            return false;
+        }
+        if seen_name(in declared, name) {
+            return false;
+        }
+        declared.push(name);
+        let mut field_names = ChunkSeq::new[u32]();
+        let mut count: u64 = 0;
+        let mut size: u64 = 0;
+        let mut scale_first = false;
+        let mut weights_bytes = false;
+        let mut weights_size: u64 = 0;
+        for v in 0..list_len(in ast, adt.variants) {
+            let variant = variantn(in ast, list_at(in ast, adt.variants, v));
+            for k in 0..list_len(in ast, variant.fields) {
+                let field = fieldn(in ast, list_at(in ast, variant.fields, k));
+                if budget == 0 {
+                    return false;
+                }
+                budget = wrapping_sub(budget, 1);
+                let field_name = nm(in state, field.name);
+                if seen_name(in field_names, field_name) {
+                    return false;
+                }
+                field_names.push(field_name);
+                let layout = field_layout(in state, in ast, field.ty);
+                if !layout.ok {
+                    return false;
+                }
+                if count == SCALE_FIELD {
+                    scale_first = layout.kind == FIELD_INTEGER && layout.scale;
+                }
+                if count == WEIGHTS_FIELD {
+                    weights_bytes = layout.kind == FIELD_BYTES;
+                    weights_size = layout.size;
+                }
+                size = add(size, layout.size);
+                count = inc(count);
+            }
+        }
+        let quantized = count == BLOCK_FIELDS
+            && scale_first
+            && weights_bytes
+            && (weights_size == Q4_0_WEIGHT_BYTES || weights_size == Q8_0_WEIGHT_BYTES)
+            && add(weights_size, SCALE_BYTES) == size;
+        if quantized {
+            set32(inout ctx.wire_status, name, WIRE_QUANTIZED);
+        } else {
+            let mut message = ChunkSeq::new[u8]();
+            put_mismatch(in state, name, size, inout message);
+            let row = wrapping_u32(ctx.wire_msg_starts.len());
+            ctx.wire_msg_starts.push(ctx.wire_text.len());
+            ctx.wire_text.extend(in message.as_slice());
+            ctx.wire_msg_ends.push(ctx.wire_text.len());
+            set32(inout ctx.wire_status, name, wrapping_add(row, WIRE_MISMATCH));
+        }
+    }
+    true
+}

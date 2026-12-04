@@ -26,6 +26,9 @@ its generics, parameters, result, KV pool and obligations.
 | `src/infer.ves` | `infer.rs` signatures, bodies, tensor and pool ops, `analyze` | the same arms in the same order |
 | `src/lib.ves` | | input decoder and report writer |
 | `src/codes.ves` | `codes`, `dim::MAX_DIM` | the named values the modules share (kinds, tags, codes, ASCII bytes) |
+| `src/elaborate.ves` | `elaborate.rs` | the lowering printed as text, for the differential |
+| `src/elaborate_ast.ves` | `elaborate.rs` | the lowering as an `Ast`, behind the tensor prelude |
+| `src/wire.ves` | `wire.rs` | the layout check for explicit-endian structs and the quantized block formats |
 
 ## Tests
 
@@ -39,5 +42,19 @@ package with more than 1,024 monomorphized functions. This package plus
 `@vesper/ast` lowering came to 1,054, so small one-line helpers are written
 inline at their call sites (999 functions). #1231 raised the limit to 4,096.
 
-Elaboration (`elaborate.rs`) is not ported yet: its map is private to the
-Rust module, so it needs a swap point in `src/tensor_types` first.
+## Lowering and the checker chain (#5781)
+
+`src/elaborate_ast.ves` lowers a module that passed the shape pass to core
+syntax as an `Ast` (`elaborate.rs`): tensor types erased, tensor-only generics
+dropped, a hidden `$dim_N: u64` parameter per dimension, the dimensions passed at
+each call, and the tensor prelude's declarations first. `elaborate.ves` prints the
+same lowering as text for the differential. `src/wire.ves` is the part of
+`wire::check` the chain needs: structs of explicit-endian integers, `ByteArray[N]`
+and `ZeroPad[N]`, whose layout has no padding.
+
+`elaborate_module` answers `TensorStage`: `NoTensors` for a module that does not use
+tensor types, `TensorRefused` when it has a shape diagnostic, another wire layout or
+an item other than types and functions (Rust keeps those), else
+`TensorLowered`. `@vesper/check-diagnostics` types the lowered module and points
+its diagnostics at the source through `Elaborated`'s synthetic-span map, and
+`@vesper/check-lower-input` runs the post-checks on it.

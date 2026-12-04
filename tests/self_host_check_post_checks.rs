@@ -394,3 +394,36 @@ fn post_checks_match_rust() {
         );
     }
 }
+
+/// The valid tensor programs: the chain lowers each like `tensor_types` does and
+/// runs the post-checks on the result, which Rust finds clean.
+const TENSOR_FIXTURES: &str = "tests/fixtures/tensor_types";
+
+/// Every valid tensor fixture is computed.
+const MIN_TENSOR_MATCHED: usize = 7;
+
+#[test]
+fn tensor_programs_reach_clean_post_checks() {
+    let _quiet = quiet_panics();
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(repo().join(TENSOR_FIXTURES))
+        .expect("fixture directory")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "ves"))
+        .collect();
+    paths.sort();
+    let mut tally = Tally::default();
+    for p in &paths {
+        let name = p.strip_prefix(repo()).unwrap_or(p).display().to_string();
+        tally.compare(&name, &std::fs::read_to_string(p).expect("fixture"));
+    }
+    tally.report("tensor fixtures");
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= MIN_TENSOR_MATCHED,
+        "{} match: {:?}, {} left out",
+        tally.matched,
+        tally.declined,
+        tally.left_out
+    );
+}

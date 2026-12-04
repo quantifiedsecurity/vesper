@@ -1434,6 +1434,91 @@ fn unused_trait_declarations_match_rust_or_decline() {
     assert!(computed >= MIN_UNUSED_TRAIT_COMPUTED, "{computed} computed");
 }
 
+/// The fixtures a tensor module must check clean, and the rejected ones: the
+/// chain lowers a tensor module like `tensor_types` does and types the result.
+const TENSOR_FIXTURES: &str = "tests/fixtures/tensor_types";
+
+/// The tensor programs the chain computes (the clean ones decline only at the
+/// post-checks): every valid fixture.
+const MIN_TENSOR_COMPUTED: usize = 7;
+
+fn ves_files(dir: &str) -> Vec<(String, String)> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(repo().join(dir))
+        .expect("fixture directory")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "ves"))
+        .collect();
+    paths.sort();
+    paths
+        .into_iter()
+        .map(|p| {
+            let name = p.strip_prefix(repo()).unwrap_or(&p).display().to_string();
+            (name, std::fs::read_to_string(&p).expect("fixture"))
+        })
+        .collect()
+}
+
+#[test]
+fn tensor_programs_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut valid = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (name, source) in ves_files(TENSOR_FIXTURES) {
+        valid.compare(&name, &source);
+    }
+    valid.report("tensor fixtures");
+    let mut rejected = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (name, source) in ves_files(&format!("{TENSOR_FIXTURES}/reject")) {
+        rejected.compare(&name, &source);
+    }
+    rejected.report("rejected tensor fixtures");
+    assert_eq!(valid.unparsed + rejected.unparsed, 0);
+    assert!(valid.differ.is_empty(), "{:#?}", valid.differ);
+    assert!(rejected.differ.is_empty(), "{:#?}", rejected.differ);
+    let computed = valid.matched + valid.declined.get(CERTIFIED).copied().unwrap_or(0);
+    assert!(
+        computed >= MIN_TENSOR_COMPUTED,
+        "{computed} computed: {:?}",
+        valid.declined
+    );
+}
+
+/// Tensor programs with an error the core checker finds in the lowered module
+/// (the shape pass has none): its diagnostics match Rust's or the chain declines.
+const TENSOR_SOURCES: &[&str] = &[
+    "fn id[M: dim](x: Tensor[F32, [M]]) -> Tensor[F32, [M]] { x }",
+    "fn wrong(x: Tensor[F32, [2]]) -> u64 { true }",
+    "fn wrong[M: dim](x: Tensor[F32, [M]]) -> u64 { true }",
+    "fn wrong[M: dim](x: Tensor[F32, [M]]) -> u64 { missing }",
+    "fn g[M: dim](x: Tensor[F32, [M]]) -> u64 { 0 } fn h(x: Tensor[F32, [3]]) -> u64 { g(x) }",
+    "fn g[M: dim](x: Tensor[F32, [M]]) -> u64 { 0 } fn h(x: Tensor[F32, [3]]) -> u64 { g(x, x) }",
+    "fn g[M: dim](x: Tensor[F32, [M]]) -> u64 { 0 } fn h(x: Tensor[F32, [3]]) -> bool { g(x) }",
+    "fn r(x: Tensor[F32, [2, 3]]) -> Tensor[F32, [3, 2]] eff [Tensor] { Tensor::transpose(x) } fn s() -> u64 { false }",
+    "fn r(x: Tensor[F32, [6]]) -> Tensor[F32, [2, 3]] eff [Tensor] { Tensor::reshape(x) }",
+    "struct Pair[T, N: dim] { a: T, b: u64 } fn first[N: dim](p: Pair[u64, N]) -> bool { p.a }",
+    "fn twice[M: dim](x: Tensor[F32, [M]]) -> (Tensor[F32, [M]], Tensor[F32, [M]]) { (x, x) } fn bad() -> u64 { twice }",
+];
+
+#[test]
+fn tensor_sources_with_core_errors_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in TENSOR_SOURCES.iter().enumerate() {
+        tally.compare(&format!("tensor source {i}"), source);
+    }
+    tally.report("tensor sources");
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
 /// The sources of [`PLAIN_CONFORMANCE_SOURCES`] the chain computes: no error
 /// of their own to skip, and every trait call resolved to one conformance.
 const MIN_PLAIN_CONFORMANCE_COMPUTED: usize = 6;

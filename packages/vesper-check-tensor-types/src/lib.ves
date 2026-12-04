@@ -28,6 +28,7 @@ use self::kinds::{
     Ob,
     cx_new,
     active,
+    mark_blocks,
     set32,
     at32,
 };
@@ -36,6 +37,8 @@ use self::infer::{
 };
 use self::ast_input::{read_ast};
 use self::elaborate::{elaborate_report};
+use self::elaborate_ast::{Elaborated, elaborate_ast};
+use self::wire::{check_wires};
 
 use self::codes::{
     NONE, KD_DIM, KD_DTYPE, OB_EVEN, WIRE_QUANTIZED, WIRE_MISMATCH, PASS_IN, PASS_INOUT, NEWLINE,
@@ -374,4 +377,49 @@ pub fn check_tensor_types_diags_bytes(in names: Str, in bytes: Slice[u8]) -> Chu
         r#out.extend(in packed.as_slice());
     }
     r#out
+}
+
+// What `elaborate_module` makes of a module.
+pub enum TensorStage {
+    // The module uses no tensor type: it is checked as it is.
+    NoTensors,
+    // It uses them, but this port does not carry it through (a diagnostic of the
+    // shape pass, a wire struct or item it does not lay out): Rust elaborates it.
+    TensorRefused,
+    // The lowered module Rust's `check_core` runs on, and where its synthetic
+    // spans point.
+    TensorLowered(Elaborated)
+}
+
+// `tensor_types::check` as far as the Vesper chain follows it: the module `a`
+// when it uses tensor types and the shape pass has no diagnostic, lowered to core
+// syntax. Diagnostics are Rust's: a module with any is declined.
+pub fn elaborate_module(in a: Ast) -> TensorStage {
+    let mut state = st_new();
+    map_names(inout state, in a);
+    let mut ctx = cx_new(inout state);
+    if !active(inout state, in a) {
+        return TensorStage::NoTensors;
+    }
+    if a.m_model_uses.len() != 0
+        || a.m_bounds.len() != 0
+        || a.m_uses.len() != 0
+        || a.type_aliases.len() != 0
+        || a.constants.len() != 0
+    {
+        return TensorStage::TensorRefused;
+    }
+    mark_blocks(in state, inout ctx, in a);
+    if !check_wires(inout state, inout ctx, in a) {
+        return TensorStage::TensorRefused;
+    }
+    analyze(inout state, inout ctx, in a);
+    if state.diag_codes.len() != 0 {
+        return TensorStage::TensorRefused;
+    }
+    let lowered = elaborate_ast(in a, in state, in ctx);
+    if lowered.unsupported {
+        return TensorStage::TensorRefused;
+    }
+    TensorStage::TensorLowered(lowered)
 }

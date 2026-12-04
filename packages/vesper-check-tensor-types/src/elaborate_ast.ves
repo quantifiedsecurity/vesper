@@ -1,0 +1,1101 @@
+// Lowering a checked tensor module to core syntax as an `Ast` (the `Elaborated`
+// module of src/tensor_types/elaborate.rs) for `@vesper/check-tensor-types`
+// (#5781). `elaborate.ves` prints the same lowering as text for the differential;
+// this builds the module the Vesper checker types in place of Rust's `check_core`
+// input: tensor types erased, tensor-only generics dropped, one hidden `$dim_N`
+// parameter per dimension and the dimensions passed at each call, behind the
+// tensor prelude's declarations.
+//
+// The copy follows `ast_merge` (@vesper/ast): every node is copied afresh into a
+// new `Ast`, its names interned as they are met. Spans stay what they were. The
+// nodes the lowering makes get synthetic spans past the module (`Elaborated`
+// answers the span each stands for), and the prelude's own spans move past those.
+// Only modules of type and function items are lowered; the caller declines the
+// rest.
+
+use @vesper/ast::{
+    Ast, ast_new, none, ListRef, ExprNode, PatNode, TypeNode, Lit, StmtNode, ArgNode, ClauseNode,
+    ParamNode, EffectsNode, EffectNode, GenericNode, FieldNode, VariantNode, AdtNode, FnNode,
+    EffectDeclNode, ItemNode, list_len, list_at, expr_at, pat_at, type_at, lit_at, LIT_BYTE_STRING,
+    FUNCTION_PARAM_WORDS, FUNCTION_PARAM_TYPE, PROJECTION_BRANCH_WORDS, PROJECTION_BRANCH_PATH
+};
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-data::util::{add, u32_at, u64_at, u8_at, w};
+use @vesper-std/intern::{symbol_from_id};
+use @vesper/preludes::{tensor_source};
+use self::state::{St, dim_exp_at, dim_node, dim_var_at, put};
+use self::kinds::{
+    Cx, at32, nm, paramn, fnn, adtn, variantn, fieldn, genericn, effectsn, effectn, stmtn, argn,
+    clausen, effdecln, item_at, is_wire_integer, elab_find
+};
+use self::codes::{
+    NONE, NONE64, MAX_RANK, KD_DIM, KD_TYPE, ELAB_REMOVED, ELAB_DIMS, ELAB_SHAPE, ITEM_ADT, ITEM_FN,
+    ITEM_EFFECT, EX_LITERAL, EX_NAME, EX_TUPLE, EX_STRUCT, EX_BLOCK, EX_CALL, EX_FIELD, EX_INDEX,
+    EX_TRY, EX_UNARY, EX_BINARY, EX_ASSIGN, EX_IF, EX_MATCH, EX_CLOSURE, EX_HANDLE, EX_LOOP, EX_FOR,
+    EX_RANGE, EX_BREAK, EX_RETURN, PAT_BIND, PAT_TUPLE, PAT_CONSTRUCTOR, TYPE_NAMED, TYPE_TUPLE,
+    TYPE_FUNCTION, TYPE_ROW, TYPE_INT_LITERAL, LIT_INT, STMT_LET, PASS_IN, PAIR
+};
+
+// Synthetic spans start this far past the module's last span (`1 << 20` in
+// elaborate.rs), each taking `SPAN_STRIDE` offsets and being `SPAN_WIDTH` long.
+const SYNTHETIC_BASE_OFFSET: u64 = 1048576;
+const SPAN_STRIDE: u64 = 2;
+const SPAN_WIDTH: u64 = 1;
+// How many offsets the synthetic spans may take before the prelude's spans
+// begin: more would make them ambiguous, so the lowering declines.
+const SYNTHETIC_SPAN_LIMIT: u64 = 524288;
+// The largest span a node can hold.
+const MAX_SPAN: u64 = 4294967295;
+
+// The literal kind whose `bits` is the symbol of a decoded string value
+// (`LIT_BYTE_STRING` is the other).
+const LIT_STRING: u8 = 4;
+// Pattern kinds `ast_merge` names.
+const PAT_LITERAL: u8 = 3;
+const PAT_RANGE: u8 = 6;
+// Statement kinds: a `let`, and an expression.
+const STMT_EXPR: u8 = 2;
+// The kind of a statement-free `continue`, which has no fields.
+const EX_CONTINUE: u8 = 22;
+
+// The names the lowering writes.
+const DIM_PARAM_PREFIX: Str = "$dim_";
+const DIM_TYPE: Str = "u64";
+const MUL_FUNCTION: Str = "wrapping_mul";
+const DIMS_STRUCT: Str = "Dims";
+const DIMS_RANK: Str = "rank";
+const DIMS_FIELD_0: Str = "d0";
+const DIMS_FIELD_1: Str = "d1";
+const DIMS_FIELD_2: Str = "d2";
+const DIMS_FIELD_3: Str = "d3";
+
+// What lowering a module made: the module and where its synthetic spans point.
+pub struct Elaborated {
+    ast: Ast,
+    // The first synthetic span, and the first span of the prelude.
+    base: u64,
+    prelude_base: u64,
+    // Synthetic span starts (increasing) and the source span each stands for.
+    syn_starts: ChunkSeq[u64],
+    orig_starts: ChunkSeq[u64],
+    orig_ends: ChunkSeq[u64],
+    // Set when the module held something this copy does not carry over.
+    unsupported: bool
+}
+
+impl Elaborated {
+    // `Elaborated::remap`: the source span a diagnostic about the lowered module
+    // points at. A span before the first synthetic one, or one of the prelude's,
+    // stays.
+    pub fn remap_start(in self, start: u64, end: u64) -> u64 {
+        let at = self.synthetic_at(start);
+        if at == NONE64 {
+            start
+        } else {
+            u64_at(in self.orig_starts, at)
+        }
+    }
+
+    pub fn remap_end(in self, start: u64, end: u64) -> u64 {
+        let at = self.synthetic_at(start);
+        if at == NONE64 {
+            end
+        } else {
+            u64_at(in self.orig_ends, at)
+        }
+    }
+
+    // The row of the last synthetic span starting at or before `start`.
+    fn synthetic_at(in self, start: u64) -> u64 {
+        if start < self.base || start >= self.prelude_base {
+            return NONE64;
+        }
+        let mut found = NONE64;
+        for i in 0..self.syn_starts.len() {
+            if u64_at(in self.syn_starts, i) <= start {
+                found = i;
+            } else {
+                break;
+            }
+        }
+        found
+    }
+}
+
+// The copy in progress: the new module, the symbol of the new name table for
+// each symbol of the module being copied (`NONE` for one not met yet), and the
+// synthetic spans handed out.
+struct Copier {
+    ast: Ast,
+    names: ChunkSeq[u32],
+    // Whether tensor types are erased (the module; not the prelude).
+    erase: bool,
+    // Added to every span copied (the prelude's move).
+    shift: u32,
+    next: u64,
+    syn_starts: ChunkSeq[u64],
+    orig_starts: ChunkSeq[u64],
+    orig_ends: ChunkSeq[u64],
+    unsupported: bool
+}
+
+fn begin_module(inout c: Copier, in src: Ast) {
+    c.names.clear();
+    c.names.resize(src.names.len(), NONE);
+}
+
+fn name(inout c: Copier, in src: Ast, sym: u32) -> u32 {
+    if sym == NONE {
+        return NONE;
+    }
+    let seen = c.names.try_get(widen_u64(sym)).unwrap_or(NONE);
+    if seen != NONE {
+        return seen;
+    }
+    let (from, to) = src.names.span(symbol_from_id(sym));
+    let id = c.ast.names.intern(in src.names.text[from..to]).id();
+    let ok = c.names.try_set(widen_u64(sym), id);
+    id
+}
+
+fn intern_text(inout c: Copier, in text: Str) -> u32 {
+    c.ast.names.intern(in text).id()
+}
+
+fn sp(in c: Copier, span: u32) -> u32 {
+    wrapping_add(span, c.shift)
+}
+
+fn make_list(inout c: Copier, in ids: ChunkSeq[u32]) -> u32 {
+    let n = ids.len();
+    if n == 0 {
+        return 0;
+    }
+    let first = wrapping_u32(c.ast.pool.len());
+    c.ast.pool.extend(in ids.as_slice());
+    c.ast.lists.alloc(ListRef { first: first, len: wrapping_u32(n) }).raw()
+}
+
+// The next synthetic span, standing for `orig_start..orig_end`.
+fn syn_span(inout c: Copier, orig_start: u64, orig_end: u64) -> u32 {
+    let start = c.next;
+    c.next = add(start, SPAN_STRIDE);
+    c.syn_starts.push(start);
+    c.orig_starts.push(orig_start);
+    c.orig_ends.push(orig_end);
+    wrapping_u32(start)
+}
+
+fn empty_expr() -> ExprNode {
+    ExprNode { kind: 0, start: 0, end: 0, a: 0, b: 0, c: 0, d: 0, e: 0 }
+}
+
+// ---------------------------------------------------------------- erasure
+
+// `types::erase` of an argument of ADT `adt` (a name of the tensor tables):
+// whether its position is a dimension or dtype parameter.
+fn erased_position(in cx: Cx, adt: u32, idx: u64) -> bool {
+    let row = at32(in cx.adt_kind_rows, adt);
+    if row == NONE {
+        return false;
+    }
+    let kinds_start = w(u32_at(in cx.adt_kind_starts, w(row)));
+    let kind_count = w(u32_at(in cx.adt_kind_counts, w(row)));
+    if idx < kind_count {
+        return u8_at(in cx.adt_kind_values, add(kinds_start, idx)) != KD_TYPE;
+    }
+    false
+}
+
+fn copy_lit(inout c: Copier, in src: Ast, li: u32) -> u32 {
+    let v = lit_at(in src, li);
+    let mut bits = v.bits;
+    if v.kind == LIT_STRING || v.kind == LIT_BYTE_STRING {
+        bits = widen_u64(name(inout c, in src, wrapping_u32(v.bits)));
+    }
+    c.ast.lits.alloc(Lit { kind: v.kind, neg: v.neg, bits: bits, hi: v.hi }).raw()
+}
+
+fn copy_types(inout c: Copier, in src: Ast, in st: St, in cx: Cx, list: u32) -> u32 {
+    let mut ids = ChunkSeq::new[u32]();
+    for i in 0..list_len(in src, list) {
+        ids.push(copy_type(inout c, in src, in st, in cx, list_at(in src, list, i)));
+    }
+    make_list(inout c, in ids)
+}
+
+fn named_type(inout c: Copier, sym: u32, args: u32) -> u32 {
+    c.ast.types.alloc(TypeNode { kind: TYPE_NAMED, a: sym, b: args, c: 0, d: 0 }).raw()
+}
+
+// `types::erase`: tensor, lease and sequence types lose their arguments,
+// tensor-only ADT arguments are dropped and wire field types become their value
+// carriers. Without `erase` this is a plain copy.
+fn copy_type(inout c: Copier, in src: Ast, in st: St, in cx: Cx, t: u32) -> u32 {
+    let n = type_at(in src, t);
+    if n.kind == TYPE_NAMED {
+        let key = nm(in st, n.a);
+        let arg_count = list_len(in src, n.b);
+        if c.erase {
+            if key == st.tensor_name || key == st.lease_name || key == st.seq_name {
+                let sym = name(inout c, in src, n.a);
+                return named_type(inout c, sym, 0);
+            }
+            if arg_count == 0 && is_wire_integer(in st, key) {
+                let sym = intern_text(inout c, in DIM_TYPE);
+                return named_type(inout c, sym, 0);
+            }
+            if key == st.byte_array_name || key == st.zero_pad_name {
+                return c.ast
+                    .types
+                    .alloc(TypeNode { kind: TYPE_TUPLE, a: 0, b: 0, c: 0, d: 0 })
+                    .raw();
+            }
+            let sym = name(inout c, in src, n.a);
+            let mut ids = ChunkSeq::new[u32]();
+            for i in 0..arg_count {
+                if erased_position(in cx, key, i) {
+                    continue;
+                }
+                ids.push(copy_type(inout c, in src, in st, in cx, list_at(in src, n.b, i)));
+            }
+            let args = make_list(inout c, in ids);
+            return named_type(inout c, sym, args);
+        }
+        let sym = name(inout c, in src, n.a);
+        let args = copy_types(inout c, in src, in st, in cx, n.b);
+        return named_type(inout c, sym, args);
+    }
+    let mut row = TypeNode { kind: n.kind, a: 0, b: 0, c: 0, d: 0 };
+    if n.kind == TYPE_TUPLE {
+        row.a = copy_types(inout c, in src, in st, in cx, n.a);
+    } else if n.kind == TYPE_FUNCTION {
+        let mut words = ChunkSeq::new[u32]();
+        let pairs = list_len(in src, n.a) / FUNCTION_PARAM_WORDS;
+        for i in 0..pairs {
+            let first = wrapping_mul(i, FUNCTION_PARAM_WORDS);
+            words.push(list_at(in src, n.a, first));
+            let ty = copy_type(
+                inout c,
+                in src,
+                in st,
+                in cx,
+                list_at(in src, n.a, wrapping_add(first, FUNCTION_PARAM_TYPE))
+            );
+            words.push(ty);
+        }
+        row.a = make_list(inout c, in words);
+        row.b = copy_type(inout c, in src, in st, in cx, n.b);
+        row.c = copy_effects(inout c, in src, in st, in cx, n.c);
+        row.d = n.d;
+    } else if n.kind == TYPE_ROW {
+        row.a = copy_effects(inout c, in src, in st, in cx, n.a);
+    } else if n.kind == TYPE_INT_LITERAL {
+        row.a = copy_lit(inout c, in src, n.a);
+    }
+    c.ast.types.alloc(row).raw()
+}
+
+// `types::erase_row`'s instance: `KvCachePool` loses its arguments.
+fn copy_effect(inout c: Copier, in src: Ast, in st: St, in cx: Cx, e: u32) -> u32 {
+    let n = effectn(in src, e);
+    let label = name(inout c, in src, n.label);
+    let sym = name(inout c, in src, n.name);
+    let args = if c.erase && nm(in st, n.name) == st.kv_pool_name {
+        0
+    } else {
+        copy_types(inout c, in src, in st, in cx, n.args)
+    };
+    c.ast.effect_nodes.alloc(EffectNode { label: label, name: sym, args: args }).raw()
+}
+
+fn copy_effects(inout c: Copier, in src: Ast, in st: St, in cx: Cx, e: u32) -> u32 {
+    let n = effectsn(in src, e);
+    let mut ids = ChunkSeq::new[u32]();
+    for i in 0..list_len(in src, n.instances) {
+        ids.push(copy_effect(inout c, in src, in st, in cx, list_at(in src, n.instances, i)));
+    }
+    let instances = make_list(inout c, in ids);
+    let tail = name(inout c, in src, n.tail);
+    c.ast.effects.alloc(EffectsNode { instances: instances, tail: tail }).raw()
+}
+
+// ---------------------------------------------------------------- patterns
+
+fn copy_pats(inout c: Copier, in src: Ast, list: u32) -> u32 {
+    let mut ids = ChunkSeq::new[u32]();
+    for i in 0..list_len(in src, list) {
+        ids.push(copy_pat(inout c, in src, list_at(in src, list, i)));
+    }
+    make_list(inout c, in ids)
+}
+
+fn copy_pat(inout c: Copier, in src: Ast, p: u32) -> u32 {
+    let n = pat_at(in src, p);
+    let mut row = PatNode {
+        kind: n.kind,
+        start: sp(in c, n.start),
+        end: sp(in c, n.end),
+        a: 0,
+        b: 0,
+        c: 0
+    };
+    if n.kind == PAT_BIND {
+        row.a = name(inout c, in src, n.a);
+    } else if n.kind == PAT_LITERAL {
+        row.a = copy_lit(inout c, in src, n.a);
+        row.b = name(inout c, in src, n.b);
+    } else if n.kind == PAT_TUPLE {
+        row.a = copy_pats(inout c, in src, n.a);
+    } else if n.kind == PAT_RANGE {
+        row.a = copy_pat(inout c, in src, n.a);
+        row.b = copy_pat(inout c, in src, n.b);
+    } else if n.kind == PAT_CONSTRUCTOR {
+        row.a = name(inout c, in src, n.a);
+        let mut words = ChunkSeq::new[u32]();
+        for i in 0..(list_len(in src, n.b) / PAIR) {
+            let first = wrapping_mul(i, PAIR);
+            let field = name(inout c, in src, list_at(in src, n.b, first));
+            words.push(field);
+            let inner = copy_pat(inout c, in src, list_at(in src, n.b, wrapping_add(first, 1)));
+            words.push(inner);
+        }
+        row.b = make_list(inout c, in words);
+        row.c = n.c;
+    }
+    c.ast.pats.alloc(row).raw()
+}
+
+// ---------------------------------------------------------------- expressions
+
+fn copy_projection_path(inout c: Copier, in src: Ast, path: u32) -> u32 {
+    let mut ids = ChunkSeq::new[u32]();
+    for i in 0..list_len(in src, path) {
+        ids.push(name(inout c, in src, list_at(in src, path, i)));
+    }
+    make_list(inout c, in ids)
+}
+
+// A parameter. A closure's drops its projection passes, as elaborate.rs does.
+fn copy_param(
+    inout c: Copier,
+    in src: Ast,
+    in st: St,
+    in cx: Cx,
+    p: u32,
+    keep_passes: bool
+) -> u32 {
+    let n = paramn(in src, p);
+    let sym = name(inout c, in src, n.name);
+    let mut paths = ChunkSeq::new[u32]();
+    for i in 0..list_len(in src, n.projections) {
+        let path = copy_projection_path(inout c, in src, list_at(in src, n.projections, i));
+        paths.push(path);
+    }
+    let projections = make_list(inout c, in paths);
+    let mut passes = ChunkSeq::new[u32]();
+    if keep_passes {
+        for i in 0..list_len(in src, n.projection_passes) {
+            passes.push(list_at(in src, n.projection_passes, i));
+        }
+    }
+    let projection_passes = make_list(inout c, in passes);
+    let ty = copy_type(inout c, in src, in st, in cx, n.ty);
+    c.ast
+        .params
+        .alloc(ParamNode {
+            name: sym,
+            pass: n.pass,
+            projections: projections,
+            projection_passes: projection_passes,
+            ty: ty,
+            start: sp(in c, n.start),
+            end: sp(in c, n.end)
+        })
+        .raw()
+}
+
+fn copy_clause(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u32 {
+    let n = clausen(in src, id);
+    let sym = name(inout c, in src, n.name);
+    let pats = copy_pats(inout c, in src, n.pats);
+    let body = copy_expr(inout c, in src, in st, in cx, n.body);
+    c.ast.clauses.alloc(ClauseNode { name: sym, pats: pats, body: body }).raw()
+}
+
+fn copy_stmt(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u32 {
+    let n = stmtn(in src, id);
+    if n.kind == STMT_LET {
+        let pat = copy_pat(inout c, in src, n.pat);
+        let ty = copy_type(inout c, in src, in st, in cx, n.ty);
+        let value = copy_expr(inout c, in src, in st, in cx, n.value);
+        return c.ast
+            .stmts
+            .alloc(StmtNode { kind: n.kind, pat: pat, ty: ty, value: value, mutable: n.mutable })
+            .raw();
+    }
+    let value = copy_expr(inout c, in src, in st, in cx, n.value);
+    c.ast
+        .stmts
+        .alloc(StmtNode { kind: n.kind, pat: NONE, ty: NONE, value: value, mutable: false })
+        .raw()
+}
+
+fn copy_exprs(inout c: Copier, in src: Ast, in st: St, in cx: Cx, list: u32) -> u32 {
+    let mut ids = ChunkSeq::new[u32]();
+    for i in 0..list_len(in src, list) {
+        ids.push(copy_expr(inout c, in src, in st, in cx, list_at(in src, list, i)));
+    }
+    make_list(inout c, in ids)
+}
+
+// An argument passed by value: what a hidden dimension is.
+fn plain_arg(inout c: Copier, expr: u32) -> u32 {
+    c.ast.args.alloc(ArgNode { pass: PASS_IN, explicit: false, expr: expr, projections: 0 }).raw()
+}
+
+// The argument `arg` of the module being copied.
+fn copy_arg(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u32 {
+    let arg = argn(in src, id);
+    let expr = copy_expr(inout c, in src, in st, in cx, arg.expr);
+    let mut projections: u32 = 0;
+    if arg.projections != 0 {
+        let mut branches = ChunkSeq::new[u32]();
+        for j in 0..(list_len(in src, arg.projections) / PROJECTION_BRANCH_WORDS) {
+            let at = wrapping_mul(j, PROJECTION_BRANCH_WORDS);
+            let pass = list_at(in src, arg.projections, at);
+            let path = list_at(in src, arg.projections, wrapping_add(at, PROJECTION_BRANCH_PATH));
+            branches.push(pass);
+            let copied = copy_projection_path(inout c, in src, path);
+            branches.push(copied);
+        }
+        projections = make_list(inout c, in branches);
+    }
+    c.ast
+        .args
+        .alloc(ArgNode {
+            pass: arg.pass,
+            explicit: arg.explicit,
+            expr: expr,
+            projections: projections
+        })
+        .raw()
+}
+
+fn syn_expr(inout c: Copier, kind: u8, span: u32, a: u32, b: u32, third: u32) -> u32 {
+    c.ast
+        .exprs
+        .alloc(ExprNode {
+            kind: kind,
+            start: span,
+            end: wrapping_add(span, wrapping_u32(SPAN_WIDTH)),
+            a: a,
+            b: b,
+            c: third,
+            d: 0,
+            e: 0
+        })
+        .raw()
+}
+
+fn int_literal(inout c: Copier, value: u64, orig_start: u64, orig_end: u64) -> u32 {
+    let span = syn_span(inout c, orig_start, orig_end);
+    let lit = c.ast.lits.alloc(Lit { kind: LIT_INT, neg: false, bits: value, hi: 0 }).raw();
+    syn_expr(inout c, EX_LITERAL, span, lit, 0, 0)
+}
+
+// The hidden parameter `$dim_<var>`.
+fn dim_param_name(inout c: Copier, in st: St, var: u32) -> u32 {
+    let mut text = ChunkSeq::new[u8]();
+    put(inout text, in DIM_PARAM_PREFIX);
+    st.names.write(var, inout text);
+    let spelled = match String::from_utf8(in text.as_slice()) {
+        Option::Some(s) => s,
+        Option::None => String::new(),
+    };
+    c.ast.names.intern(in spelled.as_str()).id()
+}
+
+// `Lower::dim`: a constant times the product of its factors, as
+// `wrapping_mul` calls from the left.
+fn dim_expr(inout c: Copier, in st: St, dim: u32, orig_start: u64, orig_end: u64) -> u32 {
+    let node = dim_node(in st, dim);
+    let var_count = widen_u64(node.factor_count);
+    let mut factors = ChunkSeq::new[u32]();
+    if node.coeff != 1 || var_count == 0 {
+        factors.push(int_literal(inout c, node.coeff, orig_start, orig_end));
+    }
+    for i in 0..var_count {
+        let var = dim_var_at(in st, dim, i);
+        let exp = widen_u64(dim_exp_at(in st, dim, i));
+        for _ in 0..exp {
+            let span = syn_span(inout c, orig_start, orig_end);
+            let sym = dim_param_name(inout c, in st, var);
+            factors.push(syn_expr(inout c, EX_NAME, span, sym, 0, 0));
+        }
+    }
+    let mut acc = u32_at(in factors, 0);
+    for i in 1..factors.len() {
+        let callee_span = syn_span(inout c, orig_start, orig_end);
+        let call_span = syn_span(inout c, orig_start, orig_end);
+        let mul = intern_text(inout c, in MUL_FUNCTION);
+        let callee = syn_expr(inout c, EX_NAME, callee_span, mul, 0, 0);
+        let mut args = ChunkSeq::new[u32]();
+        args.push(plain_arg(inout c, acc));
+        args.push(plain_arg(inout c, u32_at(in factors, i)));
+        let arg_list = make_list(inout c, in args);
+        acc = syn_expr(inout c, EX_CALL, call_span, callee, 0, arg_list);
+    }
+    acc
+}
+
+// The name of the `i`-th dimension field of `Dims`.
+fn dims_field(i: u64) -> Str {
+    if i == 0 {
+        DIMS_FIELD_0
+    } else if i == 1 {
+        DIMS_FIELD_1
+    } else if i == 2 {
+        DIMS_FIELD_2
+    } else {
+        DIMS_FIELD_3
+    }
+}
+
+// `Lower::dims_value`: the `Dims` struct of a reshape or fill target.
+fn dims_value(
+    inout c: Copier,
+    in st: St,
+    in cx: Cx,
+    dims_start: u64,
+    dims_len: u64,
+    orig_start: u64,
+    orig_end: u64
+) -> u32 {
+    let mut words = ChunkSeq::new[u32]();
+    let rank_span = syn_span(inout c, orig_start, orig_end);
+    let rank_lit = c.ast.lits.alloc(Lit { kind: LIT_INT, neg: false, bits: dims_len, hi: 0 }).raw();
+    let rank = syn_expr(inout c, EX_LITERAL, rank_span, rank_lit, 0, 0);
+    words.push(intern_text(inout c, in DIMS_RANK));
+    words.push(rank);
+    for i in 0..MAX_RANK {
+        let value = if i < dims_len {
+            let dim = u32_at(in cx.elab_dims, add(dims_start, i));
+            dim_expr(inout c, in st, dim, orig_start, orig_end)
+        } else {
+            int_literal(inout c, 1, orig_start, orig_end)
+        };
+        let field_text = dims_field(i);
+        words.push(intern_text(inout c, in field_text));
+        words.push(value);
+    }
+    let span = syn_span(inout c, orig_start, orig_end);
+    let struct_name = intern_text(inout c, in DIMS_STRUCT);
+    let fields = make_list(inout c, in words);
+    syn_expr(inout c, EX_STRUCT, span, struct_name, fields, 0)
+}
+
+// The call `n` (at `elab_idx` of the call elaborations, or none).
+fn copy_call(
+    inout c: Copier,
+    in src: Ast,
+    in st: St,
+    in cx: Cx,
+    n: ExprNode,
+    base: ExprNode
+) -> ExprNode {
+    let mut row = base;
+    let start = widen_u64(n.start);
+    let end = widen_u64(n.end);
+    let idx = if c.erase {
+        elab_find(in cx, start, end)
+    } else {
+        NONE64
+    };
+    let kind = if idx == NONE64 {
+        ELAB_REMOVED
+    } else {
+        u8_at(in cx.elab_kinds, idx)
+    };
+    let mut types = ChunkSeq::new[u32]();
+    let mut args = ChunkSeq::new[u32]();
+    let type_count = list_len(in src, n.b);
+    if kind == ELAB_DIMS {
+        let dims_start = w(u32_at(in cx.elab_dims_starts, idx));
+        let dims_len = w(u32_at(in cx.elab_dims_lens, idx));
+        for i in 0..dims_len {
+            let dim = u32_at(in cx.elab_dims, add(dims_start, i));
+            let value = dim_expr(inout c, in st, dim, start, end);
+            args.push(plain_arg(inout c, value));
+        }
+        // A call that spells all its type arguments keeps those of type kind.
+        let callee = expr_at(in src, n.a);
+        let mut filtered = false;
+        if callee.kind == EX_NAME {
+            let sig = at32(in cx.sig_rows, nm(in st, callee.a));
+            if sig != NONE && type_count == w(u32_at(in cx.sig_generic_counts, w(sig))) {
+                let generics_start = w(u32_at(in cx.sig_generic_starts, w(sig)));
+                for i in 0..type_count {
+                    if u8_at(in cx.sig_generic_kinds, add(generics_start, i)) == KD_TYPE {
+                        types.push(copy_type(
+                            inout c,
+                            in src,
+                            in st,
+                            in cx,
+                            list_at(in src, n.b, i)
+                        ));
+                    }
+                }
+                filtered = true;
+            }
+        }
+        if !filtered {
+            for i in 0..type_count {
+                types.push(copy_type(inout c, in src, in st, in cx, list_at(in src, n.b, i)));
+            }
+        }
+        for i in 0..list_len(in src, n.c) {
+            args.push(copy_arg(inout c, in src, in st, in cx, list_at(in src, n.c, i)));
+        }
+    } else if kind == ELAB_SHAPE {
+        for i in 0..list_len(in src, n.c) {
+            args.push(copy_arg(inout c, in src, in st, in cx, list_at(in src, n.c, i)));
+        }
+        let dims_start = w(u32_at(in cx.elab_dims_starts, idx));
+        let dims_len = w(u32_at(in cx.elab_dims_lens, idx));
+        let value = dims_value(inout c, in st, in cx, dims_start, dims_len, start, end);
+        args.push(plain_arg(inout c, value));
+    } else {
+        for i in 0..type_count {
+            types.push(copy_type(inout c, in src, in st, in cx, list_at(in src, n.b, i)));
+        }
+        for i in 0..list_len(in src, n.c) {
+            args.push(copy_arg(inout c, in src, in st, in cx, list_at(in src, n.c, i)));
+        }
+    }
+    row.a = copy_expr(inout c, in src, in st, in cx, n.a);
+    row.b = make_list(inout c, in types);
+    row.c = make_list(inout c, in args);
+    row
+}
+
+// An expression, or `none()` for an absent optional one.
+fn copy_expr(inout c: Copier, in src: Ast, in st: St, in cx: Cx, e: u32) -> u32 {
+    if e == NONE {
+        return NONE;
+    }
+    let n = expr_at(in src, e);
+    let mut row = ExprNode {
+        kind: n.kind,
+        start: sp(in c, n.start),
+        end: sp(in c, n.end),
+        a: 0,
+        b: 0,
+        c: 0,
+        d: 0,
+        e: 0
+    };
+    if n.kind == EX_LITERAL {
+        row.a = copy_lit(inout c, in src, n.a);
+    } else if n.kind == EX_NAME {
+        row.a = name(inout c, in src, n.a);
+    } else if n.kind == EX_TUPLE {
+        row.a = copy_exprs(inout c, in src, in st, in cx, n.a);
+    } else if n.kind == EX_STRUCT {
+        row.a = name(inout c, in src, n.a);
+        let mut words = ChunkSeq::new[u32]();
+        for i in 0..(list_len(in src, n.b) / PAIR) {
+            let first = wrapping_mul(i, PAIR);
+            let field = name(inout c, in src, list_at(in src, n.b, first));
+            words.push(field);
+            let value = copy_expr(
+                inout c,
+                in src,
+                in st,
+                in cx,
+                list_at(in src, n.b, wrapping_add(first, 1))
+            );
+            words.push(value);
+        }
+        row.b = make_list(inout c, in words);
+    } else if n.kind == EX_BLOCK {
+        let mut ids = ChunkSeq::new[u32]();
+        for i in 0..list_len(in src, n.a) {
+            ids.push(copy_stmt(inout c, in src, in st, in cx, list_at(in src, n.a, i)));
+        }
+        row.a = make_list(inout c, in ids);
+        row.b = copy_expr(inout c, in src, in st, in cx, n.b);
+        // The borrowed places of a push generator expansion are not carried over.
+        if n.d != 0 && n.d != NONE {
+            c.unsupported = true;
+        }
+    } else if n.kind == EX_CALL {
+        row = copy_call(inout c, in src, in st, in cx, n, row);
+    } else if n.kind == EX_FIELD {
+        row.a = copy_expr(inout c, in src, in st, in cx, n.a);
+        row.b = name(inout c, in src, n.b);
+        row.c = n.c;
+    } else if n.kind == EX_INDEX {
+        row.a = copy_expr(inout c, in src, in st, in cx, n.a);
+        row.b = copy_expr(inout c, in src, in st, in cx, n.b);
+    } else if n.kind == EX_TRY {
+        row.a = copy_expr(inout c, in src, in st, in cx, n.a);
+    } else if n.kind == EX_UNARY {
+        row.a = name(inout c, in src, n.a);
+        row.b = copy_expr(inout c, in src, in st, in cx, n.b);
+    } else if n.kind == EX_BINARY || n.kind == EX_ASSIGN {
+        row.a = name(inout c, in src, n.a);
+        row.b = copy_expr(inout c, in src, in st, in cx, n.b);
+        row.c = copy_expr(inout c, in src, in st, in cx, n.c);
+    } else if n.kind == EX_IF {
+        row.a = copy_expr(inout c, in src, in st, in cx, n.a);
+        row.b = copy_expr(inout c, in src, in st, in cx, n.b);
+        row.c = copy_expr(inout c, in src, in st, in cx, n.c);
+    } else if n.kind == EX_MATCH {
+        row.a = copy_expr(inout c, in src, in st, in cx, n.a);
+        let mut words = ChunkSeq::new[u32]();
+        for i in 0..(list_len(in src, n.b) / PAIR) {
+            let first = wrapping_mul(i, PAIR);
+            let pat = copy_pat(inout c, in src, list_at(in src, n.b, first));
+            words.push(pat);
+            let arm = copy_expr(
+                inout c,
+                in src,
+                in st,
+                in cx,
+                list_at(in src, n.b, wrapping_add(first, 1))
+            );
+            words.push(arm);
+        }
+        row.b = make_list(inout c, in words);
+    } else if n.kind == EX_CLOSURE {
+        let mut params = ChunkSeq::new[u32]();
+        for i in 0..list_len(in src, n.a) {
+            params.push(copy_param(inout c, in src, in st, in cx, list_at(in src, n.a, i), false));
+        }
+        row.a = make_list(inout c, in params);
+        row.b = n.b;
+        row.c = copy_type(inout c, in src, in st, in cx, n.c);
+        row.d = copy_effects(inout c, in src, in st, in cx, n.d);
+        row.e = copy_expr(inout c, in src, in st, in cx, n.e);
+    } else if n.kind == EX_HANDLE {
+        row.a = copy_effect(inout c, in src, in st, in cx, n.a);
+        if n.b == NONE {
+            row.b = NONE;
+            row.c = NONE;
+        } else {
+            row.b = copy_pat(inout c, in src, n.b);
+            row.c = copy_expr(inout c, in src, in st, in cx, n.c);
+        }
+        row.d = copy_expr(inout c, in src, in st, in cx, n.d);
+        let mut ids = ChunkSeq::new[u32]();
+        for i in 0..list_len(in src, n.e) {
+            ids.push(copy_clause(inout c, in src, in st, in cx, list_at(in src, n.e, i)));
+        }
+        row.e = make_list(inout c, in ids);
+    } else if n.kind == EX_LOOP {
+        row.a = copy_expr(inout c, in src, in st, in cx, n.a);
+    } else if n.kind == EX_FOR {
+        row.a = copy_pat(inout c, in src, n.a);
+        row.b = copy_expr(inout c, in src, in st, in cx, n.b);
+        row.c = copy_expr(inout c, in src, in st, in cx, n.c);
+    } else if n.kind == EX_RANGE {
+        row.a = copy_expr(inout c, in src, in st, in cx, n.a);
+        row.b = copy_expr(inout c, in src, in st, in cx, n.b);
+        row.c = n.c;
+    } else if n.kind == EX_BREAK || n.kind == EX_RETURN {
+        row.a = copy_expr(inout c, in src, in st, in cx, n.a);
+    } else if n.kind != EX_CONTINUE {
+        // A kind this copy does not know.
+        c.unsupported = true;
+    }
+    c.ast.exprs.alloc(row).raw()
+}
+
+// ---------------------------------------------------------------- items
+
+fn copy_generic(inout c: Copier, in src: Ast, id: u32) -> u32 {
+    let g = genericn(in src, id);
+    let sym = name(inout c, in src, g.name);
+    c.ast.generics.alloc(GenericNode { name: sym, bound: g.bound, row: g.row }).raw()
+}
+
+// `Lower::adt`: its tensor-only generics are dropped, its field types erased.
+fn copy_adt(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u32 {
+    let n = adtn(in src, id);
+    let key = nm(in st, n.name);
+    let sym = name(inout c, in src, n.name);
+    let mut generics = ChunkSeq::new[u32]();
+    for i in 0..list_len(in src, n.generics) {
+        if c.erase && erased_position(in cx, key, i) {
+            continue;
+        }
+        generics.push(copy_generic(inout c, in src, list_at(in src, n.generics, i)));
+    }
+    let generic_list = make_list(inout c, in generics);
+    let mut variants = ChunkSeq::new[u32]();
+    for v in 0..list_len(in src, n.variants) {
+        let variant = variantn(in src, list_at(in src, n.variants, v));
+        let variant_name = name(inout c, in src, variant.name);
+        let mut fields = ChunkSeq::new[u32]();
+        for k in 0..list_len(in src, variant.fields) {
+            let field = fieldn(in src, list_at(in src, variant.fields, k));
+            let field_name = name(inout c, in src, field.name);
+            let ty = copy_type(inout c, in src, in st, in cx, field.ty);
+            fields.push(
+                c.ast
+                    .fields
+                    .alloc(FieldNode {
+                        name: field_name,
+                        ty: ty,
+                        modality: field.modality,
+                        temperature: field.temperature
+                    })
+                    .raw()
+            );
+        }
+        let field_list = make_list(inout c, in fields);
+        variants.push(
+            c.ast
+                .variants
+                .alloc(VariantNode { name: variant_name, fields: field_list, named: variant.named })
+                .raw()
+        );
+    }
+    let variant_list = make_list(inout c, in variants);
+    c.ast
+        .adts
+        .alloc(AdtNode {
+            name: sym,
+            mode: n.mode,
+            generics: generic_list,
+            variants: variant_list,
+            is_enum: n.is_enum,
+            tiled: n.tiled,
+            tile_width: n.tile_width,
+            start: sp(in c, n.start),
+            end: sp(in c, n.end)
+        })
+        .raw()
+}
+
+// `Lower::function`: tensor-only generics dropped, a leading `$dim_N: u64` per
+// dimension generic, erased types and body. A function with no signature is
+// copied as it is.
+fn copy_function(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u32 {
+    let n = fnn(in src, id);
+    let row = if c.erase {
+        at32(in cx.sig_rows, nm(in st, n.name))
+    } else {
+        NONE
+    };
+    let kept_erase = c.erase;
+    if row == NONE {
+        c.erase = false;
+    }
+    let sym = name(inout c, in src, n.name);
+    let mut generics = ChunkSeq::new[u32]();
+    let mut params = ChunkSeq::new[u32]();
+    if row != NONE {
+        let generics_start = w(u32_at(in cx.sig_generic_starts, w(row)));
+        let generic_count = w(u32_at(in cx.sig_generic_counts, w(row)));
+        for i in 0..list_len(in src, n.generics) {
+            let generic = genericn(in src, list_at(in src, n.generics, i));
+            let mut keep = generic.row;
+            if !keep {
+                let mut generic_kind = KD_TYPE;
+                for k in 0..generic_count {
+                    if u32_at(in cx.sig_generic_names, add(generics_start, k))
+                        == nm(in st, generic.name)
+                    {
+                        generic_kind = u8_at(in cx.sig_generic_kinds, add(generics_start, k));
+                        break;
+                    }
+                }
+                keep = generic_kind == KD_TYPE;
+            }
+            if keep {
+                generics.push(copy_generic(inout c, in src, list_at(in src, n.generics, i)));
+            }
+        }
+        for k in 0..generic_count {
+            if u8_at(in cx.sig_generic_kinds, add(generics_start, k)) != KD_DIM {
+                continue;
+            }
+            let span = syn_span(inout c, widen_u64(n.start), widen_u64(n.end));
+            let param_name = dim_param_name(
+                inout c,
+                in st,
+                u32_at(in cx.sig_generic_names, add(generics_start, k))
+            );
+            let ty_name = intern_text(inout c, in DIM_TYPE);
+            let ty = named_type(inout c, ty_name, 0);
+            params.push(
+                c.ast
+                    .params
+                    .alloc(ParamNode {
+                        name: param_name,
+                        pass: PASS_IN,
+                        projections: 0,
+                        projection_passes: 0,
+                        ty: ty,
+                        start: span,
+                        end: wrapping_add(span, wrapping_u32(SPAN_WIDTH))
+                    })
+                    .raw()
+            );
+        }
+    } else {
+        for i in 0..list_len(in src, n.generics) {
+            generics.push(copy_generic(inout c, in src, list_at(in src, n.generics, i)));
+        }
+    }
+    for i in 0..list_len(in src, n.params) {
+        params.push(copy_param(inout c, in src, in st, in cx, list_at(in src, n.params, i), true));
+    }
+    let generic_list = make_list(inout c, in generics);
+    let param_list = make_list(inout c, in params);
+    let result = copy_type(inout c, in src, in st, in cx, n.result);
+    let effects = copy_effects(inout c, in src, in st, in cx, n.effects);
+    let body = copy_expr(inout c, in src, in st, in cx, n.body);
+    c.erase = kept_erase;
+    c.ast
+        .fns
+        .alloc(FnNode {
+            name: sym,
+            fip: n.fip,
+            generics: generic_list,
+            params: param_list,
+            result: result,
+            effects: effects,
+            body: body,
+            start: sp(in c, n.start),
+            end: sp(in c, n.end)
+        })
+        .raw()
+}
+
+// An effect declaration of the prelude, copied as it is.
+fn copy_effect_decl(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u32 {
+    let n = effdecln(in src, id);
+    let sym = name(inout c, in src, n.name);
+    let mut generics = ChunkSeq::new[u32]();
+    for i in 0..list_len(in src, n.generics) {
+        generics.push(copy_generic(inout c, in src, list_at(in src, n.generics, i)));
+    }
+    let generic_list = make_list(inout c, in generics);
+    let mut ops = ChunkSeq::new[u32]();
+    for i in 0..list_len(in src, n.ops) {
+        ops.push(copy_function(inout c, in src, in st, in cx, list_at(in src, n.ops, i)));
+    }
+    let op_list = make_list(inout c, in ops);
+    c.ast
+        .effect_decls
+        .alloc(EffectDeclNode {
+            name: sym,
+            linear: n.linear,
+            generics: generic_list,
+            ops: op_list,
+            start: sp(in c, n.start),
+            end: sp(in c, n.end)
+        })
+        .raw()
+}
+
+// The items of `src` after those copied so far. Items other than types,
+// functions and effect declarations are not carried over.
+fn copy_items(inout c: Copier, in src: Ast, in st: St, in cx: Cx) {
+    begin_module(inout c, in src);
+    for i in 0..src.m_items.len() {
+        let item = item_at(in src, i);
+        let node = if item.kind == ITEM_ADT {
+            copy_adt(inout c, in src, in st, in cx, item.node)
+        } else if item.kind == ITEM_FN {
+            copy_function(inout c, in src, in st, in cx, item.node)
+        } else if item.kind == ITEM_EFFECT {
+            copy_effect_decl(inout c, in src, in st, in cx, item.node)
+        } else {
+            c.unsupported = true;
+            item.node
+        };
+        let id = c.ast.items.alloc(ItemNode { kind: item.kind, node: node }).raw();
+        c.ast.m_items.push(id);
+    }
+}
+
+// The end of the last item of `src`.
+fn max_end(in src: Ast) -> u64 {
+    let mut latest: u64 = 0;
+    for i in 0..src.m_items.len() {
+        let item = item_at(in src, i);
+        let mut end: u64 = 0;
+        if item.kind == ITEM_ADT {
+            end = widen_u64(adtn(in src, item.node).end);
+        } else if item.kind == ITEM_FN {
+            end = widen_u64(fnn(in src, item.node).end);
+        } else if item.kind == ITEM_EFFECT {
+            end = widen_u64(effdecln(in src, item.node).end);
+        }
+        if end > latest {
+            latest = end;
+        }
+    }
+    latest
+}
+
+// The module `src` lowered to core syntax, behind the tensor prelude (as
+// `elaborate::elaborate`): `st` and `cx` hold the finished tensor analysis of
+// `src`, which had no diagnostic.
+pub fn elaborate_ast(in src: Ast, in st: St, in cx: Cx) -> Elaborated {
+    let base = add(max_end(in src), SYNTHETIC_BASE_OFFSET);
+    let prelude_base = add(base, SYNTHETIC_SPAN_LIMIT);
+    let mut c = Copier {
+        ast: ast_new(),
+        names: ChunkSeq::new[u32](),
+        erase: false,
+        shift: 0,
+        next: base,
+        syn_starts: ChunkSeq::new[u64](),
+        orig_starts: ChunkSeq::new[u64](),
+        orig_ends: ChunkSeq::new[u64](),
+        unsupported: false
+    };
+    // The prelude's declarations come first, their spans moved past the module's.
+    let prelude_text = tensor_source();
+    let prelude = lower_source(in prelude_text).ast;
+    c.shift = wrapping_u32(prelude_base);
+    copy_items(inout c, in prelude, in st, in cx);
+    c.shift = 0;
+    c.erase = true;
+    copy_items(inout c, in src, in st, in cx);
+    // The module's public names.
+    begin_module(inout c, in src);
+    for i in 0..src.m_public.len() {
+        let sym = name(inout c, in src, u32_at(in src.m_public, i));
+        c.ast.m_public.push(sym);
+    }
+    if c.next > prelude_base || prelude_base > MAX_SPAN {
+        c.unsupported = true;
+    }
+    let unsupported = c.unsupported;
+    let Copier {
+        ast: ast,
+        names: _,
+        erase: _,
+        shift: _,
+        next: _,
+        syn_starts: syn_starts,
+        orig_starts: orig_starts,
+        orig_ends: orig_ends,
+        unsupported: _
+    } = c;
+    Elaborated {
+        ast: ast,
+        base: base,
+        prelude_base: prelude_base,
+        syn_starts: syn_starts,
+        orig_starts: orig_starts,
+        orig_ends: orig_ends,
+        unsupported: unsupported
+    }
+}

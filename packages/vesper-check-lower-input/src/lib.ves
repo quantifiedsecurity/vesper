@@ -68,6 +68,8 @@ use @vesper/check-loops-atomics::{check_atomics_bytes, check_atomics_split_bytes
 use @vesper/check-regions-seqs::{
     post_world_bytes, regions_seqs_isa_bytes, regions_seqs_world_bytes
 };
+use @vesper/check-tensor-types::{TensorStage, elaborate_module};
+use @vesper/check-tensor-types::elaborate_ast::{Elaborated};
 use @vesper/check-world::{
     typing_input_words, typing_input_words_of, verification_typing_input_words
 };
@@ -909,6 +911,8 @@ const VECTOR_WORDS: Str = " Vec Mask Isa Baseline128 Avx2 Avx512 Sve2 Rvv1 ";
 // `strings::check_world`'s rule for a function whose result is `Str`
 // reads its body.
 const REASON_STR_RESULT: Str = "post-checks Str result";
+// A lowered tensor module whose post-checks report a diagnostic.
+const REASON_TENSOR: Str = "post-checks tensor";
 
 // Whether the walk found no tree for a function body it was given.
 fn isa_lacks_body(in text: Slice[u8]) -> bool {
@@ -982,8 +986,27 @@ fn packed_bytes(in words: ChunkSeq[u64], from: u64) -> ChunkSeq[u8] {
 // no diagnostics (`checked_fields`' "post-checks" decline).
 pub fn post_checks_from_source(in source: Str) -> CheckedFields {
     match lowered_standalone(in source) {
-        ShellLowering::Lowered(a) => post_checks_of(in source, in a),
+        ShellLowering::Lowered(a) => match elaborate_module(in a) {
+            TensorStage::TensorLowered(lowered) => lowered_post_checks(in source, in lowered),
+            TensorStage::NoTensors => post_checks_of(in source, in a),
+            TensorStage::TensorRefused => post_checks_of(in source, in a),
+        },
         ShellLowering::Refused(_) => post_declined_code(DECLINED_WORLD),
+    }
+}
+
+// The post-checks of a tensor module are `check_core`'s on the module
+// `tensor_types` lowers it to, their diagnostics pointed back at the source.
+// Only a clean answer is carried over here: a diagnostic is Rust's to report.
+fn lowered_post_checks(in source: Str, in lowered: Elaborated) -> CheckedFields {
+    match post_checks_of(in source, in lowered.ast) {
+        CheckedFields::Fields(count, bytes) => {
+            if count != 0 {
+                return post_declined(REASON_TENSOR);
+            }
+            CheckedFields::Fields(count, bytes)
+        },
+        CheckedFields::Declined(reason) => CheckedFields::Declined(reason),
     }
 }
 
