@@ -41,7 +41,8 @@ use self::intrinsics::{place_primitive, rotate_call, shift_amount, wrapping_call
 use self::report::{bound_error, ctor_word, error, escape_error, fail, literal_range, mismatch};
 use self::handlers::{handle_expr, mark_unknown, rows_differ, write_rows};
 use self::unhandled::{
-    callee_rows_unported, closure_observed, open_row, resolved, undeclared, unhandled
+    callee_rows_unported, closure_observed, open_row, resolved, undeclared, unhandled,
+    unported_argument
 };
 use self::moves::{Moves, closure_moves, moves_clear, moves_new};
 use self::opfacts::{
@@ -5047,10 +5048,11 @@ fn value_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let result = apply(inout ck, sig, ex, NONE32, expected);
     ck.value_callee = false;
     ck.params.truncate(param_start);
-    if (ck.frames.len() != 0 || handler_observing(in ck)) && !ck.skip {
+    if !ck.skip {
         // The value's row (`apply` of a `<closure>` function).
         let row = ck.ctx.types.row(node.r2);
-        if row.tail != 0 {
+        let followed = ck.frames.len() != 0 || handler_observing(in ck);
+        if row.tail != 0 && followed {
             if ck.frames.len() != 0 {
                 ck.skip = true;
                 return hole;
@@ -5058,6 +5060,12 @@ fn value_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             // A row variable's instances leave the handler's effects
             // unknown.
             mark_unknown(inout ck);
+        }
+        // Outside a closure and a handler the result's latent labels are
+        // renamed to the capabilities the effects resolve to
+        // (`rename_capabilities`), which the result's later uses compare.
+        if !followed && has_effectful_fn(in ck, node.r) {
+            unported_argument(inout ck);
         }
         for i in 0..w(row.n) {
             let eff = ck.ctx.types.effect_at(add(w(row.a), i));
@@ -5071,10 +5079,164 @@ fn value_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                 arg_start: start,
                 arg_count: eff.n
             };
-            require_effect(inout ck, request);
+            if followed {
+                require_effect(inout ck, request);
+            } else {
+                require_value_effect(inout ck, request);
+            }
         }
     }
     result
+}
+
+// `Checker::require_effect` of a function value's effect outside a closure
+// and a handler: a capability of the checked function's row (or of an
+// enclosing handler) resolves it, found by its name and arguments whatever
+// the value's latent label; otherwise Rust's E0401 (the function's row
+// declares no capability of the effect), which `unhandled` leaves to the
+// caller.
+fn require_value_effect(inout ck: Ck, request: Inst) {
+    if is_capability_effect(in ck, request.name) {
+        return;
+    }
+    let found = active_cap(inout ck, request);
+    if ck.skip {
+        return;
+    }
+    if found != NONE64 {
+        resolved(inout ck, request, found);
+    } else {
+        unhandled(inout ck, request);
+    }
+}
+
+// The scoped capability labels (`$fncap:` and `$cap`) of the effect rows of
+// `ty` (`bound_capabilities`), each once.
+fn bound_capabilities(inout ck: Ck, ty: u32, inout caps: ChunkSeq[u32]) {
+    let node = ck.ctx.types.node(ty);
+    if node.kind == TyKind::Row || node.kind == TyKind::Fn {
+        let row = ck.ctx.types.row(node.r2);
+        for i in 0..w(row.n) {
+            let eff = ck.ctx.types.effect_at(add(w(row.a), i));
+            if scoped_label(inout ck, eff.label) && !has_label(in caps, eff.label) {
+                caps.push(eff.label);
+            }
+            for j in 0..w(eff.n) {
+                bound_capabilities(inout ck, item(in ck.ctx.types, add(w(eff.a), j)), inout caps);
+            }
+        }
+        if node.kind == TyKind::Fn {
+            bound_capabilities(inout ck, node.r, inout caps);
+        }
+    }
+    if node.kind == TyKind::Named || node.kind == TyKind::Tuple || node.kind == TyKind::Fn {
+        for i in 0..w(node.n) {
+            bound_capabilities(inout ck, item(in ck.ctx.types, add(w(node.a), i)), inout caps);
+        }
+    }
+}
+
+fn has_label(in labels: ChunkSeq[u32], label: u32) -> bool {
+    for i in 0..labels.len() {
+        if u32_at(in labels, i) == label {
+            return true;
+        }
+    }
+    false
+}
+
+// `is_scoped_capability`: a label (symbol + 1) of a function's or a
+// handler's capability.
+fn scoped_label(inout ck: Ck, label: u32) -> bool {
+    if label == 0 {
+        return false;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    ck.ctx.names.write(wrapping_sub(label, 1), inout text);
+    starts_with(in text, FNCAP_PREFIX) || starts_with(in text, HANDLER_CAP_PREFIX)
+}
+
+// `apply_args`' E0401 for a function argument: an effect of the argument's
+// function type that the closed row of the parameter's function type does
+// not permit (by effect, and by label unless the parameter's has none).
+fn unpermitted_effect(inout ck: Ck, target: u32, actual: u32) -> bool {
+    let want_node = ck.ctx.types.node(target);
+    let have_node = ck.ctx.types.node(actual);
+    if want_node.kind != TyKind::Fn || have_node.kind != TyKind::Fn {
+        return false;
+    }
+    let want = ck.ctx.types.row(want_node.r2);
+    if want.tail != 0 {
+        return false;
+    }
+    let have = ck.ctx.types.row(have_node.r2);
+    for i in 0..w(have.n) {
+        let eff = ck.ctx.types.effect_at(add(w(have.a), i));
+        let mut permitted = false;
+        for k in 0..w(want.n) {
+            let x = ck.ctx.types.effect_at(add(w(want.a), k));
+            if x.name == eff.name && (x.label == 0 || x.label == eff.label) {
+                permitted = true;
+            }
+        }
+        if !permitted {
+            return true;
+        }
+    }
+    false
+}
+
+// `apply_args`' E0403 for an argument: the scoped capabilities of its type
+// that the parameter's type (its own labels, and the caller's capability
+// for each effect of the callee's row) does not hold.
+fn erased_capability(inout ck: Ck, sig: FnSig, param_ty: u32, actual: u32) -> bool {
+    let mut held: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    bound_capabilities(inout ck, actual, inout held);
+    if held.len() == 0 {
+        return false;
+    }
+    let typed = bind_capabilities(inout ck, param_ty, sig);
+    let mut found: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    bound_capabilities(inout ck, typed, inout found);
+    let mut allowed: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for k in 0..found.len() {
+        let label = u32_at(in found, k);
+        let mut own = false;
+        for i in 0..w(sig.inst_count) {
+            if function_capability(inout ck, sig.name, i) == label {
+                own = true;
+            }
+        }
+        if !own {
+            allowed.push(label);
+        }
+    }
+    for i in 0..w(sig.inst_count) {
+        let inst = ck.inst(add(w(sig.inst_start), i));
+        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for j in 0..w(inst.arg_count) {
+            args.push(u32_at(in ck.inst_args, add(w(inst.arg_start), j)));
+        }
+        let request = Inst {
+            name: inst.name,
+            label: inst.label,
+            arg_start: 0,
+            arg_count: inst.arg_count
+        };
+        let label = resolve_label(inout ck, request, in args);
+        if ck.skip {
+            return false;
+        }
+        if label != 0 {
+            allowed.push(label);
+        }
+    }
+    for k in 0..held.len() {
+        if !has_label(in allowed, u32_at(in held, k)) {
+            return true;
+        }
+    }
+    false
 }
 
 // `arrays::table_function`: the index of the constant function a
@@ -5965,6 +6127,9 @@ fn apply_args(
             );
         }
         expect_type(inout ck, want, actual, arg_ex.start, arg_ex.end);
+        if unpermitted_effect(inout ck, target, actual) {
+            unported_argument(inout ck);
+        }
     }
     for i in 0..vars.vals.len() {
         let defaulted = default_type(inout ck.ctx.types, u32_at(in vars.vals, i));
@@ -5986,6 +6151,12 @@ fn apply_args(
             return hole;
         }
         expect_type(inout ck, target, u32_at(in actuals, i), arg_ex.start, arg_ex.end);
+        if erased_capability(inout ck, sig, substituted, u32_at(in actuals, i)) {
+            unported_argument(inout ck);
+        }
+        if ck.skip {
+            return hole;
+        }
         constrain_literals(inout ck, arg.expr, target);
     }
     record_call(inout ck, ex.start, ex.end, in vars);

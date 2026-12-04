@@ -1105,3 +1105,107 @@ fn continuation_uses_match_or_decline() {
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
+
+/// What the chain answers for a clean world, up to the post-checks.
+const CERTIFIED: &str = "post-checks";
+
+/// Programs that call function values, join them, and pass them on, each with
+/// whether Rust accepts it: the accepted ones the chain must certify (their
+/// requirements are followed to a clean answer), and the rejected ones it
+/// must not certify: the function value rules of `Checker::apply` (E0401 on
+/// the value's effects and on a parameter's closed row, E0403 on a captured
+/// capability) decline, and the rest answer Rust's diagnostics.
+const FUNCTION_VALUE_SOURCES: &[(&str, bool)] = &[
+    // Calling a parameter whose row the function declares.
+    (
+        "fn run(sink f: fn() -> i64 eff [Fail[i64]]) -> i64 eff [Fail[i64]] { f() }",
+        true,
+    ),
+    (
+        "fn run(sink f: fn() -> i64 eff [Fail[i64]]) -> i64 { f() }",
+        false,
+    ),
+    // A named function and a closure called under a handler.
+    (
+        "fn e() -> i64 eff [Fail[i64]] { 1 } fn main() -> i64 { handle Fail[i64] in { let h = e; h() } with { return v => v, raise(x, k) => x, } }",
+        true,
+    ),
+    (
+        "fn e() -> i64 eff [Fail[i64]] { 1 } fn main() -> i64 { let h = e; h() }",
+        false,
+    ),
+    (
+        "fn main() -> i64 { let c = |x: i64| -> i64 eff [Fail[i64]] { x }; c(1) }",
+        false,
+    ),
+    // A function value returned and then called.
+    (
+        "fn e() -> i64 eff [Fail[i64]] { 1 } fn pick() -> fn() -> i64 eff [Fail[i64]] { e } fn main() -> i64 { handle Fail[i64] in { let g = pick(); g() } with { return v => v, raise(x, k) => x, } }",
+        true,
+    ),
+    (
+        "fn e() -> i64 eff [Fail[i64]] { 1 } fn pick() -> fn() -> i64 eff [Fail[i64]] { e } fn main() -> i64 { let g = pick(); g() }",
+        false,
+    ),
+    // Joins of function values with different rows.
+    (
+        "fn e() eff [Fail[i64]] {} fn p() {} fn good(b: bool) eff [Fail[i64]] { let h = if b { p } else { e }; h(); }",
+        true,
+    ),
+    (
+        "fn e() eff [Fail[i64]] {} fn p() {} fn bad(b: bool) { let h = if b { p } else { e }; h(); }",
+        false,
+    ),
+    (
+        "fn e() eff [Fail[i64]] {} fn p() {} fn bad(b: bool) { let h = if b { e } else { p }; h(); }",
+        false,
+    ),
+    // Arguments against a parameter's closed row.
+    (
+        "fn p() {} fn accept(sink f: fn() eff [Fail[i64]]) {} fn main() { accept(p); }",
+        true,
+    ),
+    (
+        "fn e() eff [Fail[i64]] {} fn accept(sink f: fn()) {} fn main() { accept(e); }",
+        false,
+    ),
+    (
+        "fn e() eff [Fail[i64]] {} fn accept(sink f: fn() eff [Fail[bool]]) {} fn main() { accept(e); }",
+        false,
+    ),
+    // A captured capability passed to a callee that does or does not take it.
+    (
+        "fn accept(sink f: fn() eff [Fail[i64]]) eff [Fail[i64]] { f() } fn good(sink f: fn() eff [Fail[i64]]) eff [Fail[i64]] { accept(sink f); }",
+        true,
+    ),
+    (
+        "fn accept(sink f: fn() eff [Fail[i64]]) {} fn bad(sink f: fn() eff [Fail[i64]]) eff [Fail[i64]] { accept(sink f); }",
+        false,
+    ),
+    // Closures passed on and composed.
+    (
+        "fn apply(sink f: fn(i64) -> i64 eff [Fail[ArithOverflow]], x: i64) -> i64 eff [Fail[ArithOverflow]] { f(x) } fn main() -> i64 { handle Fail[ArithOverflow] in { apply(|v| v + 1, 2) } with { return v => v, raise(e, k) => 0, } }",
+        true,
+    ),
+    (
+        "fn apply(sink f: fn(i64) -> i64 eff [Fail[ArithOverflow]], x: i64) -> i64 { 0 } fn main() -> i64 { apply(|v| v + 1, 2) }",
+        true,
+    ),
+];
+
+#[test]
+fn function_value_requirements_certify_or_decline() {
+    let mut tally = Tally::default();
+    for (i, (source, accepted)) in FUNCTION_VALUE_SOURCES.iter().enumerate() {
+        let name = format!("function value {i}");
+        tally.compare(&name, source);
+        let rows = rust(source).expect(source);
+        assert_eq!(rows.is_empty(), *accepted, "{name}: {rows:?}");
+        let answer = vesper(source);
+        let certified = answer == Answer::Declined(CERTIFIED.into());
+        assert_eq!(certified, *accepted, "{name}: {source}: {answer:?}");
+    }
+    tally.report("function value sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
