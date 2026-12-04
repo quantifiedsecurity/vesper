@@ -208,10 +208,10 @@ theorem Runs.one {width : Nat} {xs out : List α}
     have nt := List.length_eq_zero_iff.mp noTail
     simpa [nr, nt] using r
 
-private noncomputable def insertRun (xs : List α) : List α :=
+noncomputable def insertRun (xs : List α) : List α :=
   xs.foldl (fun buf x => shiftInsert cmp x buf.reverse) []
 
-private theorem insert_run_spec (laws : Lawful cmp) (xs : List α) :
+theorem insert_run_spec (laws : Lawful cmp) (xs : List α) :
     Run cmp xs (insertRun cmp xs) := by
   simpa [insertRun] using insertion_run cmp laws xs (Run.empty (cmp := cmp))
 
@@ -428,5 +428,215 @@ theorem stable_contract (laws : Lawful cmp) {xs out : List α} (run : Run cmp xs
 theorem StableExecution.contract (laws : Lawful cmp) {width : Nat} {xs out : List α}
     (exec : StableExecution cmp width xs out) : StableResult cmp xs out :=
   stable_contract cmp laws (exec.refines cmp laws)
+
+-- Deterministic buffer operations for the public stable-sort scheduler. Each
+-- call consumes the actual next interval; no execution derivation or choice
+-- of run boundaries is required of callers of stableSort_contract.
+noncomputable def initialBuffer (width : Nat) (positive : 0 < width)
+    (xs : List α) : List α :=
+  if xs.length ≤ width then insertRun cmp xs
+  else insertRun cmp (xs.take width) ++ initialBuffer width positive (xs.drop width)
+termination_by xs.length
+decreasing_by simp; omega
+
+
+-- Execute the extracted source interval and cursor update. Decline malformed
+-- schedules so a skipped element or a stalled cursor cannot supply a run.
+noncomputable def runInsertions (step : Nat → Nat → Option (Nat × Nat × Nat)) (n lo : Nat)
+    (xs : List α) : Option (List α) :=
+  match step lo n with
+  | none => if lo = n then some xs else none
+  | some (start, hi, next) =>
+    if _h : start = lo ∧ hi = next ∧ lo < next ∧ next ≤ n then
+      (runInsertions step n next (xs.drop (next - lo))).map
+        (fun tail => insertRun cmp (xs.take (hi - lo)) ++ tail)
+    else none
+termination_by n - lo
+decreasing_by omega
+
+theorem runInsertions_eq (width : Nat) (positive : 0 < width)
+    (step : Nat → Nat → Option (Nat × Nat × Nat))
+    (interval : ∀ lo n, step lo n = if lo < n then
+      let hi := lo + min width (n - lo)
+      some (lo, hi, hi) else none)
+    (n lo : Nat) (inRange : lo ≤ n) (xs : List α) (size : xs.length = n - lo) :
+    runInsertions cmp step n lo xs = some (initialBuffer cmp width positive xs) := by
+  rw [runInsertions, interval]
+  by_cases more : lo < n
+  · let count := min width (n - lo)
+    have advances : lo < lo + count := by dsimp [count]; omega
+    have fits : lo + count ≤ n := by dsimp [count]; omega
+    have smaller : (xs.drop count).length = n - (lo + count) := by simp [size]; omega
+    have tail := runInsertions_eq width positive step interval n (lo + count) fits _ smaller
+    simp only [ite_eq_left more, Nat.add_sub_cancel_left, show min width (n - lo) = count from rfl, advances, fits, and_self, dite_true]
+    change Option.map _ (runInsertions cmp step n (lo + count) (xs.drop count)) = _
+    rw [tail]
+    simp only [Option.map_some, Option.some.injEq]
+    conv => rhs; rw [initialBuffer]
+    split
+    · rename_i short
+      have allCount : count = xs.length := by dsimp [count]; omega
+      simp [allCount, initialBuffer, insertRun]
+    · rename_i long
+      have full : count = width := by dsimp [count]; omega
+      simp [full]
+  · have endPos : lo = n := by omega
+    have empty : xs = [] := List.length_eq_zero_iff.mp (by omega)
+    simp [endPos, empty, initialBuffer, insertRun]
+termination_by n - lo
+decreasing_by omega
+
+private theorem initialBuffer_steps (width : Nat) (positive : 0 < width) (xs : List α) :
+    InitialRuns cmp width xs (initialBuffer cmp width positive xs) := by
+  rw [initialBuffer]
+  split
+  · exact .last ‹_›
+  · have full : (xs.take width).length = width := by simp; omega
+    simpa using InitialRuns.next full (initialBuffer_steps width positive (xs.drop width))
+termination_by xs.length
+decreasing_by simp; omega
+
+-- Each merge starts at the first unwritten destination cell. merge_frame
+-- establishes that the following destination interval survives its writes.
+private noncomputable def passBuffer (width : Nat) (positive : 0 < width)
+    (src dst : List α) : List α :=
+  if src.length = 0 then []
+  else
+    let left := src.take width
+    let tail := src.drop width
+    let right := tail.take width
+    let count := left.length + right.length
+    mergeInto cmp (dst.take count) 0 left right ++
+      passBuffer width positive (tail.drop width) (dst.drop count)
+termination_by src.length
+decreasing_by simp_wf; omega
+
+private theorem passBuffer_empty {width : Nat} (positive : 0 < width) (dst : List α) :
+    passBuffer cmp width positive [] dst = [] := by rw [passBuffer]; simp
+
+private theorem passBuffer_pair {width : Nat} (positive : 0 < width)
+    (left right tail dst : List α) (hleft : left.length = width)
+    (hright : right.length = width ∨ right.length ≤ width ∧ tail = [])
+    (size : dst.length = (left ++ right ++ tail).length) :
+    passBuffer cmp width positive (left ++ right ++ tail) dst =
+    List.merge left right (leftFirst cmp) ++
+      passBuffer cmp width positive tail (dst.drop (left.length + right.length)) := by
+  have nonempty : (left ++ right ++ tail).length ≠ 0 := by intro h; simp_all
+  have first : (left ++ (right ++ tail)).take width = left := by simp [← hleft]
+  have rem : (left ++ (right ++ tail)).drop width = right ++ tail := by simp [← hleft]
+  have second : (right ++ tail).take width = right ∧ (right ++ tail).drop width = tail := by
+    rcases hright with h | ⟨short, rfl⟩
+    · simp [← h]
+    · simp [List.take_of_length_le short, List.drop_eq_nil_of_le short]
+  have fits : left.length + right.length ≤ dst.length := by simp_all
+  have frame := merge_frame cmp left right [] (dst.take (left.length + right.length)) []
+    (by simp [Nat.min_eq_left fits])
+  simp only [List.nil_append, List.append_nil, List.length_nil] at frame
+  rw [passBuffer, ite_eq_right nonempty]
+  simp only [List.append_assoc, first, rem, second.1, second.2, frame]
+
+private theorem passBuffer_steps {width : Nat} (positive : 0 < width)
+    {xs src : List α} (runs : Runs cmp width xs src) (dst : List α)
+    (size : dst.length = src.length) :
+    ScheduledPass cmp width xs src (passBuffer cmp width positive src dst) := by
+  match runs with
+  | .last fits run =>
+    have short : src.length ≤ width := (run.size cmp) ▸ fits
+    by_cases empty : src = []
+    · subst src
+      rw [passBuffer_empty]
+      exact .tail fits run
+    · have frame := merge_frame cmp src [] [] dst [] (by simp [size])
+      simp at frame
+      rw [passBuffer, ite_eq_right (by simpa using empty)]
+      simp only [List.take_of_length_le short, List.drop_eq_nil_of_le short]
+      simp [passBuffer_empty, List.take_of_length_le (Nat.le_of_eq size), frame]
+      exact .tail fits run
+  | .next full l (.last fits r) =>
+    rename_i a b left right
+    have lsize := (l.size cmp).trans full
+    have rsize := Nat.le_trans (Nat.le_of_eq (r.size cmp)) fits
+    have eqn := passBuffer_pair cmp positive left right [] dst lsize (.inr ⟨rsize, rfl⟩)
+      (by simpa using size)
+    simp only [List.append_nil, passBuffer_empty] at eqn
+    rw [eqn]
+    exact .finalPair full fits l r
+  | .next full l (.next full' r rest) =>
+    rename_i a left b c right remaining
+    have lsize := (l.size cmp).trans full
+    have rsize := (r.size cmp).trans full'
+    have eqn := passBuffer_pair cmp positive left right remaining dst lsize (.inl rsize)
+      (by simpa [List.append_assoc] using size)
+    have tailSize : (dst.drop (left.length + right.length)).length = remaining.length := by
+      simp_all; omega
+    have ih := passBuffer_steps positive rest _ tailSize
+    rw [List.append_assoc] at eqn
+    rw [eqn]
+    simpa [List.append_assoc] using ScheduledPass.pair full full' l r ih
+termination_by xs.length
+decreasing_by simp_all; omega
+
+-- Swapping live and stale is the two branches of in_scratch. Its final
+-- value chooses an already-live slice or a whole-scratch copy into it.
+noncomputable def mergeBuffers (n width : Nat) (positive : 0 < width)
+    (live stale : List α) : List α :=
+  if h : width < n then
+    mergeBuffers n (min (2 * width) n) (by omega)
+      (passBuffer cmp width positive live stale) live
+  else live
+termination_by n - width
+decreasing_by omega
+
+private theorem mergeBuffers_steps {xs live : List α} {width : Nat} (positive : 0 < width)
+    (runs : Runs cmp width xs live) (stale : List α) (size : stale.length = live.length) :
+    MergeRuns cmp xs width live (mergeBuffers cmp xs.length width positive live stale) := by
+  rw [mergeBuffers]
+  split
+  · rename_i narrow
+    have pass := passBuffer_steps cmp positive runs stale size
+    have nextRuns := pass.refines cmp
+    have nextSize := nextRuns.size cmp
+    have currentSize := runs.size cmp
+    have bounded : Runs cmp (min (2 * width) xs.length) xs
+        (passBuffer cmp width positive live stale) := by
+      by_cases fits : 2 * width ≤ xs.length
+      · simpa [Nat.min_eq_left fits] using nextRuns
+      · rw [Nat.min_eq_right (by omega)]
+        exact .last (Nat.le_refl _) (nextRuns.one cmp (by omega))
+    exact .step positive narrow pass
+      (mergeBuffers_steps (by omega) bounded live (currentSize.trans nextSize.symm))
+  · exact .done (by omega)
+termination_by xs.length - width
+decreasing_by omega
+
+noncomputable def stableSort (width : Nat) (positive : 0 < width) (xs : List α) : List α :=
+  if xs.length < 2 then xs
+  else
+    let initial := initialBuffer cmp width positive xs
+    if xs.length ≤ width then initial
+    else match initial.head? with
+      | none => initial
+      | some first => mergeBuffers cmp xs.length width positive initial
+          (List.replicate xs.length first)
+
+-- This theorem consumes just a lawful comparator and the input payloads.
+-- In particular the pass schedule, scratch contents and permutation witness
+-- are all derived, including the early returns in the public entry point.
+theorem stableSort_contract (laws : Lawful cmp) (width : Nat) (positive : 0 < width)
+    (xs : List α) : StableResult cmp xs (stableSort cmp width positive xs) := by
+  apply StableExecution.contract cmp laws (width := width)
+  rw [stableSort]
+  split
+  · exact .trivial ‹_›
+  · have initial := initialBuffer_steps cmp width positive xs
+    have runs := initial.refines cmp laws
+    have size := runs.size cmp
+    split
+    · exact .small ‹_› initial
+    · dsimp only; split
+      · rename_i empty
+        have := List.head?_eq_none_iff.mp empty
+        simp_all; omega
+      · exact .large (by omega) initial (mergeBuffers_steps cmp positive runs _ (by simp [size]))
 
 end Vesper.SortRunComposition

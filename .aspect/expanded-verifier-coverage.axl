@@ -1,0 +1,119 @@
+"""Measure source verification on production functions beyond the v7 selection."""
+
+load("./bounded-stdio.axl", "utf8")
+load("./lib/process.axl", "capture")
+load("./lib/strict-json.axl", "decode_object")
+load("./lib/verify-comments.axl", "adjacent_clauses", "lift_header")
+load("./lib/verify-coverage.axl", "coverage_summary", "run_shipped_contract")
+
+_CERT = "packages/vesper-cert/src"
+_CHECK_BLOCKS = "packages/vesper-compiler/src/check_blocks.ves"
+_BASELINE = "docs/maintenance/native-verifier-corpus-v7.json"
+_FUNCTION = "fn "
+_PUBLIC = "pub "
+_ENSURES = ("ensures ", "try_ensures ")
+_PRECONDITION = "requires "
+_MISSING = "missing-contract"
+_PRECONDITION_ONLY = "missing-postcondition"
+_VERIFIED = "verified"
+_LEXER = "packages/vesper-compiler/src/lexer.ves"
+_GRAPH = "packages/vesper-std/graph/src/util.ves"
+_LEXER_HELPERS = {
+    "is_digit": ["zero_byte", "colon_byte"],
+    "is_upper": ["upper_a_byte", "upper_z_byte"],
+    "is_lower_start": ["lower_a_byte", "lower_z_byte", "underscore_byte"],
+}
+_MUTATIONS = {
+    "packages/vesper-std/collections/src/flat_table.ves": {"at": "match s.try_get(i) { Option::Some(x) => fallback, Option::None => fallback, }"},
+    _GRAPH: {"get32": "0", "get64": "0", "get_bool": "false"},
+    _LEXER: {name: "false" for name in _LEXER_HELPERS},
+    "packages/vesper-clif/src/lib.ves": {"set_u64": ""},
+}
+
+def _locate(ctx, root, wasmtime, inventory, path, name):
+    located = capture(ctx, wasmtime, ["run", "--allow-precompiled", "--dir", root + "::.", inventory, "--locate", path, name], root)
+    return [int(offset) for offset in located.split()]
+
+def _outcome(ctx, root, work, wasmtime, inventory, cli, path, name, source, expected_start):
+    start, body, end = _locate(ctx, root, wasmtime, inventory, path, name)
+    if start != expected_start or body <= start or end <= body or end > len(source):
+        fail("Function does not match lexer span for %s in %s" % (name, path))
+    before, _, indent = utf8(source[:start]).rpartition("\n")
+    preceding = adjacent_clauses(before, indent)
+    header = lift_header(utf8(source[start:body]))
+    clauses = [clause["text"] for clause in preceding]
+    written = clauses + [line.strip() for line in header.splitlines()]
+    postconditions = len([line for line in written if line.startswith(_ENSURES)])
+    if not postconditions:
+        if any([line.startswith(_PRECONDITION) for line in written]):
+            return dict(status = _PRECONDITION_ONLY, postconditions = 0)
+        return dict(status = _MISSING, postconditions = 0)
+    signature = header + "\n" + "\n".join(clauses) + "\n"
+    context = ""
+    if path == _LEXER:
+        for helper in _LEXER_HELPERS.get(name, []):
+            lo, _, hi = _locate(ctx, root, wasmtime, inventory, path, helper)
+            context += "\n" + utf8(source[lo:hi])
+    unit = signature + utf8(source[body:end]) + context
+    report = run_shipped_contract(ctx, work, wasmtime, cli, unit, name + ".ves")
+    result = dict(status = report["status"], postconditions = postconditions)
+    if report["status"] == _VERIFIED:
+        result["receipt_queries"] = report["receipt_queries"]
+        mutant = _MUTATIONS.get(path, {}).get(name)
+        if mutant != None:
+            modified = signature + "{ " + mutant + " }" + context
+            rejected = run_shipped_contract(ctx, work, wasmtime, cli, modified, name + "_mutant.ves")
+            if rejected["status"] != "refuted" or rejected.get("code") != "E0701":
+                fail("Expected a postcondition counterexample for " + name)
+            result["mutation"] = rejected["status"]
+    return result
+
+def _declarations(module, public_only):
+    """Select declarations outside formatted top-level test blocks."""
+    result = []
+    start = 0
+    in_test = False
+    for line in module.split("\n"):
+        if line.startswith("test ") and line.rstrip().endswith("{"):
+            in_test = True
+        if not in_test:
+            code = line.lstrip().removeprefix(_PUBLIC)
+            if code.startswith(_FUNCTION) and (not public_only or line.startswith(_PUBLIC + _FUNCTION)):
+                name = code[len(_FUNCTION):].partition("(")[0].partition("[")[0].strip()
+                indent = line[:len(line) - len(line.lstrip())]
+                result.append((name, start + len(bytes(indent))))
+        elif line.rstrip() == "}":
+            in_test = False
+        start += len(bytes(line)) + 1
+    if in_test:
+        fail("Unexpected unterminated top-level test block")
+    return result
+
+def expanded_coverage(ctx, root, work, wasmtime, inventory_cwasm, runtime):
+    """Enumerate the fixed source scope before inspecting its proof outcomes."""
+    original = decode_object(ctx.std.fs.read_to_string(root + "/" + _BASELINE))
+    excluded = {(row["path"], row["function"]): True for row in original["members"]}
+    modules = sorted({row["path"]: True for row in original["members"] + original["supporting_members"]}.keys())
+    scope = modules + [_CHECK_BLOCKS, _CERT]
+    files = capture(ctx, "git", ["ls-files", "-z", "--"] + scope, root).split("\x00")
+    members = []
+    blobs = {}
+    for path in sorted([entry for entry in files if entry.endswith(".ves")]):
+        module = ctx.std.fs.read_to_string(root + "/" + path)
+        source = bytes(module)
+        blobs[path] = capture(ctx, "git", ["hash-object", "--", path], root).strip()
+        for name, start in _declarations(module, path.startswith(_CERT + "/")):
+            if (path, name) in excluded:
+                continue
+            row = _outcome(ctx, root, work, wasmtime, inventory_cwasm, runtime, path, name, source, start)
+            row.update(path = path, function = name)
+            members.append(row)
+    if not members:
+        fail("Expanded corpus selection is empty")
+    return {
+        "scope": scope,
+        "selection": "Production functions and methods in v7 modules and check_blocks. Also includes top-level public functions in vesper-cert/src. Excludes the original 18 and test blocks.",
+        "members": members,
+        "source_blobs": blobs,
+        "summary": coverage_summary(members),
+    }

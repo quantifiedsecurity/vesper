@@ -316,6 +316,53 @@ theorem source_position_refines (c : RawChecked laws slots keys hashes capacity 
       (hashes i).getD 0 = hash q := by simp [cache_consistent c i q hq]
   exact raw_position_refines laws keys slots (fun j => (hashes j).getD 0) k _ cached
 
+-- The slot_of loop in remove reads only raw words. In particular it must
+-- continue across the tombstone written by the preceding try_set.
+noncomputable def slotOfWord (slots : Nat → UInt64) (wanted : UInt64) : List Nat → Option Nat
+  | [] => none
+  | a :: rest =>
+    if slots a = wanted ∨ slots a = 0 then some a else slotOfWord slots wanted rest
+
+private theorem slotOfWord_encoding {K : Type} (s : Slots K) (id : Nat)
+    (fits : id + 1 < UInt64.size - 1)
+    (bounds : ∀ a k i, s a = .occupied k i → i + 1 < UInt64.size - 1)
+    (walk : List Nat) :
+    slotOfWord (fun a => encodeSlot (s a)) (UInt64.ofNat (id + 1)) walk =
+      slotOfId s id walk := by
+  have target : (UInt64.ofNat (id + 1)).toNat = id + 1 :=
+    UInt64.toNat_ofNat_of_lt' (by omega)
+  have notTomb : tombstoneWord ≠ UInt64.ofNat (id + 1) := by
+    intro h
+    rw [← h, tombstoneWord, UInt64.toNat_ofNat_of_lt' (by decide : UInt64.size - 1 < UInt64.size)] at target
+    omega
+  induction walk with
+  | nil => rfl
+  | cons a rest ih =>
+    cases hs : s a with
+    | empty => simp [slotOfWord, slotOfId, hs, encodeSlot]
+    | tombstone =>
+      have nonzero : tombstoneWord ≠ 0 := by decide
+      rw [slotOfWord, slotOfId, hs, ih]
+      change (if tombstoneWord = UInt64.ofNat (id + 1) ∨ tombstoneWord = 0 then _ else _) = _
+      simp only [notTomb, nonzero, or_self, ite_false]
+    | occupied k i =>
+      have bounded := bounds a k i hs
+      have word : (UInt64.ofNat (i + 1)).toNat = i + 1 := UInt64.toNat_ofNat_of_lt' (by omega)
+      have nonzero : UInt64.ofNat (i + 1) ≠ 0 := by
+        intro h
+        rw [h, UInt64.toNat_zero] at word
+        omega
+      have same : UInt64.ofNat (i + 1) = UInt64.ofNat (id + 1) ↔ i = id := by
+        rw [← UInt64.toNat_inj, word, target]
+        omega
+      rw [slotOfWord, slotOfId, hs, ih]
+      change (if UInt64.ofNat (i + 1) = UInt64.ofNat (id + 1) ∨ UInt64.ofNat (i + 1) = 0 then _ else _) = _
+      simp only [same, nonzero, or_false]
+
+def removalWords (slots : Nat → UInt64) (removed tail hole last a : Nat) : UInt64 :=
+  let cleared := if a = removed then tombstoneWord else slots a
+  if hole = last then cleared else if a = tail then UInt64.ofNat (hole + 1) else cleared
+
 -- Compose the physical index proof with actual key equivalence, cache
 -- values, the old lookup, and the post-edit UInt64 encoding.
 theorem source_remove_contract {V : Type} (c : RawChecked laws slots keys hashes capacity size tombs)
@@ -326,11 +373,12 @@ theorem source_remove_contract {V : Type} (c : RawChecked laws slots keys hashes
     | some removed =>
       let hole := denseIndex (slots removed)
       let last := size - 1
-      let s := fun a => decodeSlot laws keys (slots a)
       ∃ tail moved,
+        (hashes last).getD 0 = classHash laws moved ∧
         (hole ≠ last →
-          slotOfId (store s removed .tombstone) last (rawPath laws capacity moved) = some tail) ∧
-        let next := fun a => encodeSlot (removeAt s removed tail moved hole last a)
+          slotOfWord (fun a => if a = removed then tombstoneWord else slots a)
+            (UInt64.ofNat (last + 1)) (rawPath laws capacity moved) = some tail) ∧
+        let next := removalWords slots removed tail hole last
         let newKeys := swapPop keys hole last
         let newHashes := swapPop hashes hole last
         RawChecked laws next newKeys newHashes capacity last (tombs + 1) ∧
@@ -389,15 +437,46 @@ theorem source_remove_contract {V : Type} (c : RawChecked laws slots keys hashes
         · intro x i hx
           exact (newChecked.decoded a x i hx).2
       rw [source_position_refines newRaw, decode]
-    refine ⟨tail, moved, ?_, newRaw, ?_, ?_, ?_⟩
+    have written : removalWords slots removed tail hole last = fun a => encodeSlot (next a) := by
+      funext a
+      have oldWord : encodeSlot (s a) = slots a := encode_checked_slots c a
+      by_cases isLast : hole = last
+      · simp only [removalWords, next, removeAt, isLast, ite_true, encode_store, oldWord]
+        rfl
+      · simp only [removalWords, next, removeAt, isLast, ite_false, encode_store, oldWord]
+        rfl
+    refine ⟨tail, moved, ?_, ?_, written ▸ newRaw, ?_, ?_, ?_⟩
+    · have klass := (checked.decoded tail moved last atTail).2
+      obtain ⟨q, hq, hh, _⟩ := c.dense last (checked.decoded tail moved last atTail).1
+      have same : keyClass laws q = moved := by simpa [rawKey, hq] using klass
+      change (hashes last).getD 0 = FlatTableSlotOf.classHash laws moved
+      rw [← same, hh]
+      rfl
     · intro different
-      exact slot_of_moved_tail s (rawPath laws capacity) (keyClass laws k) moved
-        removed tail hole last bijection.1 bijection.2.1 atRemoved atTail different
-    · exact (reflect k).trans removedKey
+      let cleared := store s removed .tombstone
+      have rawCleared : (fun a => if a = removed then tombstoneWord else slots a) =
+          fun a => encodeSlot (cleared a) := by
+        funext a
+        rw [encode_store]
+        rw [show encodeSlot (s a) = slots a from encode_checked_slots c a]
+        rfl
+      rw [rawCleared, slotOfWord_encoding]
+      · exact slot_of_moved_tail s (rawPath laws capacity) (keyClass laws k) moved
+          removed tail hole last bijection.1 bijection.2.1 atRemoved atTail different
+      · have h := (checked.decoded tail moved last atTail).1
+        omega
+      · intro a q i hs
+        by_cases same : a = removed
+        · simp [cleared, store, same] at hs
+        · have h := (checked.decoded a q i (by simpa [cleared, store, same] using hs)).1
+          omega
+    · rw [written]
+      exact (reflect k).trans removedKey
     · change values hole = (rawPosition laws slots keys hashes capacity k).bind values
       rw [oldPosition]
       rfl
     · intro q hq
+      rw [written]
       have equal := other (keyClass laws q) (unequal_query laws q k hq)
       change (rawPosition laws (fun a => encodeSlot (next a)) newKeys newHashes capacity q).bind
         (removeKey values hole last) = (rawPosition laws slots keys hashes capacity q).bind values

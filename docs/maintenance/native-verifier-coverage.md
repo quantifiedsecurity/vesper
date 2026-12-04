@@ -1,0 +1,35 @@
+# Production proof coverage
+
+Run `aspect ci measure-verifier-coverage` with Lean 4.35.0 and the pinned Wasmtime. The task builds the Stage 2 inventory, the packaged CLI and the source receipt exporter. To use local builds, pass `-- STAGE2_COMPILER PACKAGED_CLI`. The JSON records a Git blob ID for each input artifact and each measured source file.
+
+## Measured results
+
+In the standard library, compiler and CLIF samples, ordinary verification certified **8 of 27 annotated functions (29.6%)**. Those functions account for **9 of 49 written postconditions (18.4%)** and 18 independently checked model or refutation queries. The remaining 576 functions in these samples have no postcondition. These figures leave the plan's greater-than-90% VC goal unestablished. [Versioned results](native-verifier-coverage-v1.json)
+
+| Population | Functions | With postconditions | Verified | Postconditions in verified functions / written | Checked queries |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Standard library | 125 | 17 | 5 | 6 / 34 | 12 |
+| Compiler | 377 | 9 | 2 | 2 / 14 | 4 |
+| CLIF | 101 | 1 | 1 | 1 / 1 | 2 |
+| Certificate package | 152 | 9 | 9 | 11 / 11 | 25 |
+| **All** | **755** | **36** | **17** | **20 / 60** | **43** |
+
+On the original 18 functions, the ordinary CLI returned 6 verified, 5 uncertified and 7 invalid. BTree's out-of-bounds fallback read now has a checked model and goal. FlatTable's total read has a checked model and goal for each arm and rejects a changed in-bounds result. All six newly specified graph and lexer helpers returned `invalid`. Across all 755 functions the report records 17 verified, 6 uncertified, 13 invalid and 719 missing contracts.
+
+## Sampling frame
+
+The original 18 functions remain a fixed cohort. The expansion includes private functions, public functions and methods in every source module named by the v7 corpus or its supporting set. It also includes the compiler's `check_blocks.ves`, which implements lexical scopes and ownership environments, and the top-level public functions throughout `vesper-cert/src`. Each declaration appears once. This selection includes functions with no written contract and the zero-argument functions the compiler uses as named constants. The two v7 supporting functions belong to the expansion. [v7 corpus](native-verifier-corpus-v7.json)
+
+The task enumerates formatted function headers outside top-level test blocks. For every selected header, it checks the name and starting byte against the Vesper lexer's declaration range. It lifts the production postconditions and submits the executable body to ordinary `vesper verify --json`. A certified CLIF `set_u64` must return a postcondition counterexample when its store is removed.
+
+This sample adds contracts for all three graph default-read helpers (`get32`, `get64`, `get_bool`) and the lexer's three primitive identifier classifiers (`is_digit`, `is_upper`, `is_lower_start`). Each read specifies both the in-bounds value and the out-of-bounds fallback. The classifiers specify the digit, uppercase, and lowercase-or-underscore character sets. Their verification units include the production byte-boundary helpers. Each newly certified read or classifier must also reject a constant-return replacement with a postcondition counterexample.
+
+## Reading the measures
+
+- **Function coverage** divides verified functions by every function selected, including functions missing a postcondition. Contract acceptance among annotated functions uses the smaller `with_postcondition` denominator.
+- **Postcondition coverage** divides the number of written `ensures` and `try_ensures` clauses in verified functions by all such clauses. A clause can generate several obligations. A function that stops during lowering or proof search receives no credit for individually unchecked clauses.
+- **Receipt queries** count the records in a regenerated complete manifest for each accepted function. The task independently replays each stream against that manifest in Lean. Kinds reported separately include satisfiable-model checks and refutations. A failed lowering can prevent the remaining obligations from being generated. Until the compiler enumerates those obligations even on failure, the total number of intended VCs and the percentage solved across the whole sample are unknown.
+
+The phase 3 target concerns VCs from the standard library and compiler passes. Certificate-package rows are a separate comparison cohort. The JSON preserves paths, individual verdicts and query kinds so those populations can be reported separately. [Receipt acceptance](certificate-replay.md)
+
+A separate measurement enumerates 306 generated verification conditions from 33 scanner and recovery functions. Lean checked all 306. The packaged verifier certified one and returned `invalid` for 305. The scanner measurement gives a VC denominator for this part of the compiler. [Results and reproduction](native-scanner-vcs.md)

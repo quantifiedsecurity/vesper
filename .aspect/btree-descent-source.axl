@@ -1,0 +1,128 @@
+"""Extract the public insertion driver's typed descent loop into Lean."""
+
+load("./lib/process.axl", "capture", "check")
+
+_MODULE = "BTreeInsertSource"
+_NAMESPACE = "Vesper." + _MODULE
+_METHOD = {"kid": "child", "child_slot": "selectSlot"}
+_TEST = {"==": "==", "!=": "!="}
+_STACK = {"path": "path", "slots": "slots"}
+
+def _value(code, env):
+    term = code["kind"]
+    if "Name" in term:
+        return env[term["Name"]]
+    if "Literal" in term:
+        return str(term["Literal"]["Int"])
+    if "Binary" in term:
+        op, a, b = term["Binary"]
+        return "(%s %s %s)" % (_value(a, env), _TEST[op], _value(b, env))
+    call = term["Call"]
+    if call["types"] or any([a["pass"] != "In" for a in call["args"]]):
+        fail("Unsupported arguments in BTree descent")
+    args = [_value(a["expr"], env) for a in call["args"]]
+    target = call["callee"]["kind"]
+    if "Name" in target:
+        if target["Name"] != "wrapping_sub" or len(args) != 2 or target["Name"] in env:
+            fail("Unsupported arithmetic in BTree descent")
+        return "(%s - %s)" % tuple(args)
+    receiver, method = target["Field"]
+    if _value(receiver, env) != "self":
+        fail("Unexpected BTree descent method receiver")
+    return "(" + " ".join([_METHOD[method]] + args) + ")"
+
+def _lower(method):
+    stmts = method["body"]["kind"]["Block"]["statements"]
+    loops = [s["Expr"]["kind"]["Loop"]["kind"]["Block"] for s in stmts if "Loop" in s.get("Expr", {}).get("kind", {})]
+    if len(loops) != 1:
+        fail("Expected a single loop in BTree insert")
+    loop = loops[0]
+    branch = loop["statements"][0]["Expr"]["kind"]["If"]
+    stop = branch["then"]["kind"]["Block"]
+    if (loop["tail"] != None or branch["otherwise"] != None or stop["tail"] != None or
+        len(stop["statements"]) != 1 or stop["statements"][0]["Expr"]["kind"] != {"Break": None}):
+        fail("Unsupported control flow at the BTree descent loop head")
+    receiver = method["params"][0]["name"]
+    env = {receiver: "self", method["params"][1]["name"]: "key"}
+    bindings = {}
+    for stmt in stmts:
+        if "Loop" in stmt.get("Expr", {}).get("kind", {}):
+            break
+        binding = stmt.get("Let")
+        if binding != None:
+            obj, field = binding["value"]["kind"]["Field"]
+            if not binding.get("mutable") or obj["kind"] != {"Name": receiver} or field not in ["root", "height"] or field in bindings:
+                fail("Unsupported BTree descent initializer")
+            name = binding["pat"]["kind"]["Bind"]
+            bindings[field] = name
+            env[name] = "node" if field == "root" else "height"
+    guard = _value(branch["condition"], env)
+    stacks = dict(_STACK)
+    for stmt in loop["statements"][1:]:
+        if "Let" in stmt:
+            binding = stmt["Let"]
+            name = binding["pat"]["kind"]["Bind"]
+            if name in env or binding.get("mutable"):
+                fail("Unsupported BTree descent local")
+            env[name] = _value(binding["value"], env)
+            continue
+        action = stmt["Expr"]["kind"]
+        if "Assign" in action:
+            op, place, rhs = action["Assign"]
+            name = place["kind"]["Name"]
+            if op != "=" or name not in bindings.values():
+                fail("Unsupported BTree loop assignment")
+            env[name] = _value(rhs, env)
+            continue
+        call = action["Call"]
+        obj, method_name = call["callee"]["kind"]["Field"]
+        base, field = obj["kind"]["Field"]
+        if (base["kind"] != {"Name": receiver} or method_name != "push" or call["types"] or
+            len(call["args"]) != 1 or call["args"][0]["pass"] != "In"):
+            fail("Unsupported BTree path update")
+        stacks[field] = "(%s :: %s)" % (_value(call["args"][0]["expr"], env), stacks[field])
+    return "if %s then .done node else .next %s %s %s %s" % (
+        guard, env[bindings["root"]], env[bindings["height"]], stacks["path"], stacks["slots"],
+    )
+
+def check_descent_source(ctx, root, work, lean, method, swapped_method):
+    generated = []
+    for name, source in [("step", method), ("swapped", swapped_method)]:
+        generated.append("""
+def %s {K : Type} (selectSlot : Nat → K → Nat) (child : Nat → Nat → Nat) (key : K)
+    (node : Nat) (height : UInt64) (path slots : List Nat) : LoopStep :=
+  %s
+""" % (name, _lower(source)))
+    code = """import BTreeArenaPath
+namespace %s
+open BTreeArenaPath
+""" % _NAMESPACE + "\n".join(generated) + """
+theorem descent_refines {K : Type} : @step K = @descentStep K := rfl
+
+theorem physical_backedge (arena : BTreeDescent.Arena (K := K) (V := Nat))
+    (cmp : K → K → Ordering) (key : K) (node : Nat) (height : UInt64) (stack : List (Nat × Nat)) :
+    match step (fun n => BTreeDescent.childSlot cmp (arena.seps n)) arena.kid key node height
+        (stack.map Prod.fst) (stack.map Prod.snd) with
+    | .done leaf => pushPath arena cmp key node height.toNat stack = (leaf, stack)
+    | .next child remaining path slots =>
+      remaining.toNat < height.toNat ∧ path.length = slots.length ∧
+      pushPath arena cmp key node height.toNat stack =
+        pushPath arena cmp key child remaining.toNat (path.zip slots) :=
+  descent_step_stack arena cmp key node height stack
+
+-- A lookup that observes both arguments distinguishes the swapped operands.
+theorem swapped_child_rejected : @swapped Unit ≠ @descentStep Unit := by
+  intro same
+  have result := congrFun (congrFun (congrFun (congrFun (congrFun (congrFun (congrFun same
+    (fun _ _ => 0)) (fun n _ => n)) ()) 1) 1) []) []
+  contradiction
+end %s
+""" % _NAMESPACE
+    file = work + "/" + _MODULE + ".lean"
+    ctx.std.fs.write(file, code)
+    check(ctx, lean, ["--root=" + work, "-DwarningAsError=true", "-o", work + "/" + _MODULE + ".olean", file], root, {"LEAN_PATH": work})
+    return dict(
+        module = _MODULE,
+        generated_lean_blob = capture(ctx, "git", ["hash-object", "--", file], root).strip(),
+        theorems = [_NAMESPACE + "." + name for name in ["descent_refines", "physical_backedge", "swapped_child_rejected"]],
+    )

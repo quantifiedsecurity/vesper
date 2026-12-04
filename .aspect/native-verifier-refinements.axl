@@ -3,28 +3,53 @@
 load("./btree-insert-flow.axl", "check_btree_insert_flow")
 load("./btree-search-flow.axl", "check_btree_search_flow")
 load("./bounded-stdio.axl", "bounded_run", "utf8")
+load("./checker-driver-flow.axl", "check_checker_driver_flow")
 load("./flat-table-insert-flow.axl", "check_flat_table_insert_flow")
-load("./collection-readback.axl", "COLLECTION_MUTATIONS", "mutate_collection")
+load("./flat-table-source.axl", "compile_flat_dense_source")
+load("./sort-driver-flow.axl", "check_sort_driver_flow")
+load("./collection-readback.axl", "COLLECTION_MUTATIONS")
 load("./lib/bazel_exec.axl", "VESPER", "executable")
 load("./lib/process.axl", "capture", "command")
+load("./lib/verify-comments.axl", "adjacent_clauses")
+load("./parser-driver-flow.axl", "lower_parser_driver")
 
 _COLLECTIONS = "packages/vesper-std/collections/src/"
 _COMPILER = "packages/vesper-compiler/src/"
+_PARSER_ATTACHMENT = "tests/fixtures/self_host/parser_attach.lean"
+_PARSER_POSTSTATE = "tests/fixtures/self_host/parser_build.lean"
+# The extracted memory model already imports Std. Compile these modules
+# alongside it so the final theorem can use both its definitions and the
+# lexer/grammar proofs in the same kernel replay.
+_PARSER_PROOF_PARTS = [
+    (_PARSER_ATTACHMENT, ""),
+    ("tests/fixtures/self_host/parser_sparse.lean", ""),
+    ("lean/ParserEof.lean", "import Std\n"),
+    ("lean/ParserOwnership.lean", "import Init\n"),
+    ("lean/ParserBuild.lean", "import ParserEof\nimport ParserOwnership\n"),
+    ("lean/ParserDriverExecution.lean", "import ParserBuild\n"),
+    (_PARSER_POSTSTATE, ""),
+]
 _PROOFS = "tests/fixtures/lean_extract/"
 _FLAT = _COLLECTIONS + "flat_table.ves"
 _BTREE = _COLLECTIONS + "btree_edit.ves"
 _SORT = "packages/vesper-std/sort/src/"
 _VERIFY_TIMEOUT_SECONDS = 180
+_PUBLIC_CONTRACTS = "docs/maintenance/native-verifier-corpus-v7.json"
 _AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
 _MODELS = [
     ("BTreeInsertion", ["dense_insert_readback", "find_value_after_insert", "split_entries_implement_edit", "leaf_separator_routes_lookup", "promote_under_ancestors", "leaf_slot_is_leaf_pos", "child_slot_selects_route", "leaf_split_preserves_bindings"]),
-    ("CompilerDeclarationTraversal", ["CheckerInput.check_normal_return"]),
-    ("SortRunComposition", ["StableExecution.contract", "insertion_frame", "merge_frame"]),
-    ("IntrosortPartition", ["partition", "partition_terminates", "quick_correct", "Heap.heapsort", "Heap.range", "Heap.child_words", "Heap.offset_word"]),
+    ("CompilerDeclarationTraversal", ["CheckerInput.check_normal_return", "CheckerInput.driver_normal_return", "CheckerInput.source_driver_contract"]),
+    ("CheckerCalleeExecution", ["run_returns", "contract_of_run"]),
+    ("SortRunComposition", ["StableExecution.contract", "stableSort_contract", "insertion_frame", "merge_frame"]),
+    ("IntrosortPartition", ["partition", "partition_terminates", "quick_correct", "sort_contract", "Heap.heapsort", "Heap.range", "Heap.child_words", "Heap.offset_word"]),
+    ("SortPartitionSource", ["partition_refines", "quick_refines"]),
     ("FlatTableDenseEdits", ["physical_placement", "physical_removal", "physical_rebuild", "raw_insert_readback", "raw_rebuild_positions", "raw_growth_insert_readback", "raw_insert_complete", "lawful_key_probe"]),
     ("FlatTableSlotOf", ["counted_increment", "encoded_entry", "mask_check", "masked_home", "masked_step", "slot_of_moved_tail", "raw_position_refines"]),
     ("FlatTableIndex", ["checked_bijection", "insert_index", "remove_index", "rebuild_index", "insert_contract", "remove_contract"]),
     ("FlatTableSourceIndex", ["source_index_refines", "encoded_index_accepts", "resize_word_premises", "source_insert_contract", "source_remove_contract"]),
+    ("FlatTableMutation", ["remove_contract"]),
+    ("FlatTableIndexDecision", ["physical_path_eq", "physical_search_stops", "physical_position_eq", "index_valid_iff", "physical_check_iff"]),
+    ("FlatTableGrowth", ["insert_contract"]),
     ("BTreeDescent", ["physical_search", "physical_search_sound", "ordered_across_children", "arena_offset", "leaf_splice_physical", "ordered_leaf_insertion"]),
     ("BTreeArenaWords", ["allocated_offset", "fresh_row", "fresh_internal", "write_allocated_cell", "append_padding"]),
     ("BTreePropagation", ["parent_propagation", "cursor_chain_split", "cursor_split_entries", "cursor_traversal", "balanced_parent_propagation"]),
@@ -36,21 +61,25 @@ _MODELS = [
     ("BTreeRouting", ["split_insert_routes", "written_row_search", "insert_parent_routed", "split_parent_routed", "full_parent_split_widths"]),
     ("BTreeArenaValidity", ["empty_arena_insert_return", "replace_arena_insert_return", "unsplit_arena_insert_return", "split_arena_insert_return", "split_backward"]),
     ("BTreeArenaRoutes", ["logical_edits", "physical_edits", "addressed_routes", "split_layout"]),
-    ("BTreeArenaPath", ["physical_insert_path"]),
+    ("BTreeArenaPath", ["physical_insert_path", "selected_stack", "descent_step_stack"]),
     ("BTreeArenaFences", ["selected_bounds", "selected_siblings", "selected_reads", "fenced_after_leaf_edit"]),
     ("BTreeArenaFenceUpdate", ["grow_fenced", "selected_trail", "split_fenced"]),
-    ("BTreeArenaContract", ["classify_insert", "normal_insert_contract", "insert_observations_agree", "root_cursor_agrees", "growth_limits"]),
+    ("BTreeArenaContract", ["execute_insert_contract", "classify_insert", "normal_insert_contract", "insert_observations_agree", "root_cursor_agrees", "growth_limits"]),
     ("ParserEof", ["parser_eof_offset"]),
     ("ParserOwnership", ["accepted_nontrivia_owners"]),
+    ("ParserBuild", ["normal_parse_build"]),
+    ("ParserDriverExecution", ["items_of_execution", "handler_refines"]),
 ]
-_FLOW_CHECKS = [".aspect/lib/collection-flow.axl", ".aspect/btree-insert-flow.axl", ".aspect/btree-search-flow.axl", ".aspect/flat-table-insert-flow.axl"]
+_FLOW_CHECKS = [".aspect/btree-descent-source.axl", ".aspect/lib/collection-flow.axl", ".aspect/btree-insert-flow.axl", ".aspect/btree-search-flow.axl", ".aspect/flat-table-insert-flow.axl", ".aspect/flat-table-source.axl", ".aspect/flat-table-invariant-source.axl", ".aspect/sort-driver-flow.axl", ".aspect/sort-driver-source.axl", ".aspect/sort-partition-source.axl"]
 _LINKED_MEMBERS = [
+    (_COMPILER + "parse_driver.ves", "parse_build", "ParserAttachment.parse_build_poststate", "parser_ownership::grammar_preserves_cursor_ownership_and_balances_nodes"),
     (_BTREE, "insert", "Vesper.BTreeInsertion.dense_insert_readback", "btree_replace::equal_arm_replaces_and_returns_the_matching_binding"),
-    (_FLAT, "insert", "Vesper.FlatTableDenseEdits.raw_insert_complete", "flat_steps::flat_table_probe_and_rebuild_steps"),
-    (_SORT + "stable.ves", "stable_sort", "Vesper.SortRunComposition.StableExecution.contract", "stable_merge_refines_the_left_biased_merge_step"),
-    (_SORT + "unstable.ves", "sort", "Vesper.IntrosortPartition.quick_correct", "unstable_partition_refines_the_scan_and_exchange_steps"),
-    (_COMPILER + "check_driver.ves", "c_check", "Vesper.CompilerDeclarationTraversal.CheckerInput.check_normal_return", "validator_trace::steps::declaration_steps_refine_the_traversal_model"),
-    (_BTREE, "insert", "Vesper.BTreeArenaContract.normal_insert_contract", "btree_replace::propagation::every_parent_row_refines_propagation"),
+    (_FLAT, "insert", "Vesper.FlatTableDriverSource.public_insert", "flat_steps::flat_table_probe_and_rebuild_steps"),
+    (_FLAT, "remove", "Vesper.FlatTableDriverSource.public_remove", "flat_steps::flat_table_probe_and_rebuild_steps"),
+    (_SORT + "stable.ves", "stable_sort", "Vesper.SortDriverSource.stable_normal_return", "stable_merge_refines_the_left_biased_merge_step"),
+    (_SORT + "unstable.ves", "sort", "Vesper.SortDriverSource.quick_normal_return", "unstable_partition_refines_the_scan_and_exchange_steps"),
+    (_COMPILER + "check_driver.ves", "c_check", "Vesper.CheckerDriverSource.public_normal_return", "validator_trace::steps::declaration_steps_refine_the_traversal_model"),
+    (_BTREE, "insert", "Vesper.BTreeArenaContract.execute_insert_contract", "btree_replace::propagation::every_parent_row_refines_propagation"),
 ]
 
 # Source-level obligations can span several declarations and require both
@@ -64,6 +93,7 @@ _OBLIGATIONS = [
         "Vesper.FlatTableSlotOf.slot_of_moved_tail",
     ], ["flat_steps::flat_table_probe_and_rebuild_steps"]),
     ("FlatTable concrete index preservation", [(_FLAT, ["index_valid", "insert", "remove", "rebuild", "position"])], [
+        "Vesper.FlatTableInvariantSource.public_index_iff",
         "Vesper.FlatTableSourceIndex.source_insert_contract",
         "Vesper.FlatTableSourceIndex.source_remove_contract",
         "Vesper.FlatTableIndex.checked_bijection",
@@ -128,6 +158,15 @@ _OBLIGATIONS = [
         "Vesper.BTreeArenaValidity.unsplit_arena_insert_return",
         "Vesper.BTreeArenaValidity.split_arena_insert_return",
         "Vesper.BTreeArenaPath.physical_insert_path",
+        "Vesper.BTreeArenaPath.selected_stack",
+        "BTreeRows.insert_arena_splice",
+        "BTreeRows.split_arena_rows",
+        "BTreeRows.insert_split_leaf_rows",
+        "Vesper.BTreeInsertSource.physical_backedge",
+        "Vesper.BTreePublicHeap.empty_public_contract",
+        "Vesper.BTreePublicHeap.found_public_contract",
+        "Vesper.BTreePublicHeap.selected_split_links",
+        "Vesper.BTreeArenaContract.execute_insert_contract",
         "Vesper.BTreeArenaRoutes.split_layout",
         "Vesper.BTreeArenaContract.normal_insert_contract",
         "Vesper.BTreeArenaFenceUpdate.split_fenced",
@@ -149,6 +188,15 @@ _OBLIGATIONS = [
         "parser_token_frame::eof::scanner_bounds_and_eof_follow_from_the_typed_package",
         "parser_token_frame::eof::changing_punctuation_to_overrun_the_source_is_rejected",
         "parser_token_frame::parser_preserves_the_lexed_token_columns",
+    ]),
+    ("Parser normal return", [
+        (_COMPILER + "syntax_tree.ves", ["syntax_lex_step", "syntax_lex_steps", "syntax_lex", "syntax_attach", "syntax_close"]),
+        (_COMPILER + "parse_driver.ves", ["parse_items", "parse_build"]),
+        (_COMPILER + "driver.ves", ["encode"]),
+    ], ["ParserAttachment.parse_build_poststate", "ParserAttachment.syntax_run_handler", "ParserAttachment.early_return_counterexample", "ParserAttachment.discarded_write_counterexample", "ParserAttachment.recovery_is_negative"], [
+        "parser_token_frame::eof::scanner_bounds_and_eof_follow_from_the_typed_package",
+        "parser_token_frame::parser_preserves_the_lexed_token_columns",
+        "parser_ownership::grammar_preserves_cursor_ownership_and_balances_nodes",
     ]),
     ("Parser ownership on successful return", [
         (_COMPILER + "parse_driver.ves", ["parse_items", "parse_build"]),
@@ -247,7 +295,7 @@ _CASES = [
         (_BTREE, "const", ["LEAF_WIDTH", "INTERNAL_KEY_WIDTH", "INTERNAL_CHILD_WIDTH"]),
         (_BTREE, "fn", ["none_id", "pad_node_row", "allocate_leaf", "allocate_internal"]),
     ]),
-    (_PROOFS + "btree_rows.proofs.lean", ["BTreeRows.copy_range", "BTreeRows.copy_entries", "BTreeRows.insert_entries", "BTreeRows.insert_row", "BTreeRows.split_rows"], [
+    (_PROOFS + "btree_rows.proofs.lean", ["BTreeRows.copy_range", "BTreeRows.copy_entries", "BTreeRows.insert_entries", "BTreeRows.insert_row", "BTreeRows.insert_arena_splice", "BTreeRows.split_rows", "BTreeRows.split_arena_rows", "BTreeRows.insert_split_leaf_rows"], [
         (_BTREE, "const", ["LEAF_WIDTH", "LEAF_SPLIT_AT"]),
         (_BTREE, "fn", ["none_id", "at", "write_leaf_entry", "copy_leaf_range", "copy_leaf_entries", "insert_leaf_entries", "insert_leaf_row", "split_leaf_rows"]),
     ]),
@@ -257,13 +305,14 @@ _CASES = [
     (_PROOFS + "stable_run_end.proofs.lean", ["Vesper.run_end_exact", "Vesper.run_end_progress"], [
         ("packages/vesper-std/sort/src/stable.ves", "fn", ["min_u64", "run_end"]),
     ]),
-    ("tests/fixtures/self_host/parser_attach.lean", ["ParserAttachment.attach_range"], [
+    (_PARSER_ATTACHMENT, ["ParserAttachment.attach_range", "ParserAttachment.close_module_frame", "ParserAttachment.parse_build_final_writes", "ParserAttachment.parse_build_token_frame", "ParserAttachment.parse_build_poststate", "ParserAttachment.syntax_run_handler", "ParserAttachment.early_return_counterexample", "ParserAttachment.discarded_write_counterexample"], [
         (_COMPILER + "lexer.ves", "enum", ["Diag"]),
-        (_COMPILER + "lexer.ves", "fn", ["fail_i"]),
-        (_COMPILER + "syntax_buffer.ves", "fn", ["syntax_buffer_cells"]),
+        (_COMPILER + "lexer.ves", "fn", ["fail_i", "max_tokens"]),
+        (_COMPILER + "syntax_buffer.ves", "struct", ["SyntaxSlots"]),
+        (_COMPILER + "syntax_buffer.ves", "fn", ["syntax_buffer_cells", "syntax_level_1_slot_cells", "syntax_level_2_slot_cells", "syntax_level_3_slot_cells", "syntax_level_4_slot_cells", "syntax_slot"]),
         (_COMPILER + "syntax_buffer.ves", "effect", ["SyntaxMemory"]),
         (_COMPILER + "syntax_buffer.ves", "fn", ["syntax_cell", "syntax_put"]),
-        (_COMPILER + "syntax_tree.ves", "fn", ["syntax_open_node_cell", "syntax_token_base", "syntax_token_cells", "syntax_parent_field", "syntax_token_budget", "syntax_attach"]),
+        (_COMPILER + "syntax_tree.ves", "fn", ["syntax_open_node_cell", "syntax_token_count_cell", "syntax_token_base", "syntax_token_cells", "syntax_parent_field", "syntax_token_budget", "syntax_node_base", "syntax_node_cells", "syntax_start_field", "syntax_end_field", "syntax_attach", "syntax_close"]),
     ]),
     ("tests/fixtures/self_host/parser_recovery.lean", ["ParserAttachment.recovery_is_negative"], [
         (_COMPILER + "driver.ves", "fn", ["result_code_scale", "encode"]),
@@ -282,13 +331,19 @@ _CASES = [
 _READBACK_MUTANTS = {
     "BTreeArenas.insert_readback": "btree",
     "FlatTableInsert.insert_readback": "flat-table",
+    "ParserAttachment.close_module_frame": "parser",
 }
+_PARSER_CLOSE_MUTATION = ("syntax_tree.ves", "syntax_put(base + syntax_end_field(), end);", "syntax_put(syntax_token_count_cell(), end);")
 _LEAN_DIAGNOSTIC_LIMIT = 128 * 1024
 
 def _check_readback_mutant(ctx, root, work, vesper, lean, source, proof, theorem):
     name = _READBACK_MUTANTS[theorem]
     path = work + "/" + name + "-mutant.ves"
-    ctx.std.fs.write(path, mutate_collection(source, name))
+    is_parser = name == "parser"
+    module, original, replacement = _PARSER_CLOSE_MUTATION if is_parser else COLLECTION_MUTATIONS[name]
+    if len(source.split(original)) != 2:
+        fail("Expected one mutation site in " + module)
+    ctx.std.fs.write(path, source.replace(original, replacement))
     # A malformed edit or an extraction error must fail this gate. Verify the
     # mutated model by itself before checking the original theorem against it.
     argv = ["verify", path, "--extract", "--emit-lean", "--lean", lean, "--timeout", str(_VERIFY_TIMEOUT_SECONDS)]
@@ -318,16 +373,16 @@ def _check_readback_mutant(ctx, root, work, vesper, lean, source, proof, theorem
         diagnostic = json.decode(line)
         location = diagnostic.get("pos", {}).get("line", 0)
         if diagnostic.get("severity") == "error" and start + offset <= location and location < end + offset:
-            module, original, replacement = COLLECTION_MUTATIONS[name]
-            return dict(
-                collection = name,
-                source = _COLLECTIONS + module,
+            result = dict(
+                source = (_COMPILER if is_parser else _COLLECTIONS) + module,
                 mutation = dict(original = original, replacement = replacement),
                 mutated_unit_blob = capture(ctx, "git", ["hash-object", "--", path], root).strip(),
                 theorem = theorem,
                 status = "rejected",
                 proof_line = location - offset + 1,
             )
+            result["area" if is_parser else "collection"] = name
+            return result
     fail("Lean did not reject the mutated " + theorem + " proof: " + utf8(run.stdout))
 
 def _run_audit(ctx, vesper, argv, root, lean, theorems):
@@ -352,13 +407,28 @@ def _declaration(ctx, root, wasmtime, artifact, path, kind, name, size):
     start, body, end = [int(n) for n in offsets.split()]
     if not (0 <= start and start < body and body < end and end <= size):
         fail("Invalid source span for " + name)
-    return dict(path = path, kind = kind, name = name, start = start, end = end)
+    return dict(path = path, kind = kind, name = name, start = start, body = body, end = end)
+
+def _public_clauses(source, declaration, expected, scan):
+    before, _, indent = utf8(source[:declaration["start"]]).rpartition("\n")
+    actual = adjacent_clauses(before, indent)
+    markers = {s["start"]: s["end"] for s in scan["adjacent_candidates"]}
+    header = [s for s in scan["candidates"] + scan["adjacent_candidates"] if declaration["start"] <= s["start"] and s["start"] < declaration["body"]]
+    if scan["status"] != "scanned" or header or any([markers.get(c["start"]) != c["end"] for c in actual]):
+        fail("Public contract contains unaccounted clauses in " + declaration["name"])
+    if not actual or [c["text"] for c in actual] != [c["text"] for c in expected]:
+        fail("Review the changed public contract before reusing its refinements: %s in %s" % (declaration["name"], declaration["path"]))
+    return actual
 
 def replay_refinements(ctx, root, work, wasmtime, artifact):
     vesper = ctx.std.env.var("VESPER_BIN") or executable(ctx, root, VESPER)
     lean = ctx.std.env.var("VESPER_LEAN") or (ctx.std.fs.try_read_to_string(root + "/.ci-lean-path") or "").strip() or "lean"
     blobs = {}
+    parser_flow = lower_parser_driver(ctx, root, work, vesper)
+    for path in parser_flow["input_paths"]:
+        blobs[path] = capture(ctx, "git", ["hash-object", "--", path], root).strip()
     cases = []
+    flat_dense_units = {}
     for proof, theorems, sources in _CASES:
         declarations = []
         fragments = []
@@ -372,13 +442,32 @@ def replay_refinements(ctx, root, work, wasmtime, artifact):
                 declarations.append(declaration)
         unit = work + "/refinement.ves"
         source = "\n\n".join(fragments) + "\n"
+        if proof in [_PROOFS + "flat_table_keys.proofs.lean", _PROOFS + "flat_table_values.proofs.lean"]:
+            flat_dense_units[proof] = source
         ctx.std.fs.write(unit, source)
-        result = _run_audit(ctx, vesper, ["verify", unit, "--extract", "--proofs", root + "/" + proof], root, lean, theorems)
+        proof_path = root + "/" + proof
+        inputs = [proof]
+        if proof == _PARSER_ATTACHMENT:
+            inputs = []
+            parts = []
+            for path, imports in _PARSER_PROOF_PARTS:
+                if path == _PARSER_POSTSTATE:
+                    parts.append(ctx.std.fs.read_to_string(work + "/" + parser_flow["source_file"]))
+                body = ctx.std.fs.read_to_string(root + "/" + path)
+                if not body.startswith(imports):
+                    fail("Parser proof imports changed in " + path)
+                parts.append(body[len(imports):])
+                inputs.append(path)
+            proof_path = work + "/parser-build.lean"
+            ctx.std.fs.write(proof_path, "\n".join(parts))
+        result = _run_audit(ctx, vesper, ["verify", unit, "--extract", "--proofs", proof_path], root, lean, theorems)
         if result["status"] != "kernel_checked":
             fail("Extraction proof rejected: " + proof)
-        blobs[proof] = capture(ctx, "git", ["hash-object", "--", proof], root).strip()
+        for path in inputs:
+            blobs[path] = capture(ctx, "git", ["hash-object", "--", path], root).strip()
         cases.append(dict(
             proofs = proof,
+            proof_inputs = inputs,
             mutations = [_check_readback_mutant(ctx, root, work, vesper, lean, source, proof, name) for name in theorems if name in _READBACK_MUTANTS],
             declarations = declarations,
             status = result["status"],
@@ -388,6 +477,7 @@ def replay_refinements(ctx, root, work, wasmtime, artifact):
             totality = result["totality"],
             omitted_executable_definitions = result["omitted_executable_definitions"],
         ))
+    dense_model = compile_flat_dense_source(ctx, root, work, vesper, lean, flat_dense_units)
     checked_models = []
     for module, names in _MODELS:
         model = "lean/" + module + ".lean"
@@ -435,30 +525,60 @@ def replay_refinements(ctx, root, work, wasmtime, artifact):
                 discharged_conditions = len(conditions),
             ))
     audited_names = [t["name"] for model in checked_models for t in model["theorems"]]
+    audited_names += [t["name"] for case in cases for t in case["theorems"]]
     executed_tests = [name for check in typed_checks for name in check["tests"]]
-    insert_flow = check_btree_insert_flow(ctx, root, vesper)
+    driver_flow = check_checker_driver_flow(ctx, root, work, vesper, lean)
+    for path in driver_flow["source_dependencies"]:
+        if path not in blobs:
+            blobs[path] = capture(ctx, "git", ["hash-object", "--", path], root).strip()
+    insert_flow = check_btree_insert_flow(ctx, root, work, vesper, lean, cases)
     search_flow = check_btree_search_flow(ctx, root, vesper)
-    flat_flow = check_flat_table_insert_flow(ctx, root, vesper)
+    flat_flow = check_flat_table_insert_flow(ctx, root, work, vesper, lean)
+    flat_flow["extracted_dense_helpers_blob"] = dense_model
+    for path in flat_flow["extracted"]["proof_inputs"]:
+        blobs[path] = capture(ctx, "git", ["hash-object", "--", path], root).strip()
+    sort_flow = check_sort_driver_flow(ctx, root, work, vesper, lean)
+    for path in insert_flow["heap"]["source_dependencies"]:
+        if path not in blobs:
+            blobs[path] = capture(ctx, "git", ["hash-object", "--", path], root).strip()
+    for generated in [driver_flow, insert_flow["descent"], insert_flow["heap"], flat_flow["invariant"], flat_flow["extracted"], sort_flow["extracted"]]:
+        names = generated["theorems"]
+        audit = _run_audit(ctx, vesper, ["proof-audit", generated["module"], "--root", work], root, lean, names)
+        generated["audit"] = _theorems(audit, names)
+        audited_names.extend(names)
     for checker in _FLOW_CHECKS:
         blobs[checker] = capture(ctx, "git", ["hash-object", "--", checker], root).strip()
     linked_members = []
+    contracts = {(row["path"], row["function"]): row["clauses"] for row in json.decode(ctx.std.fs.read_to_string(root + "/" + _PUBLIC_CONTRACTS))["members"]}
+    paths = sorted({row[0]: True for row in _LINKED_MEMBERS}.keys())
+    scans = capture(ctx, wasmtime, ["run", "--allow-precompiled", "--dir", root + "::.", artifact] + paths, root).splitlines()
+    if len(scans) != len(paths):
+        fail("Incomplete public contract source scan")
+    scans_by_path = {path: json.decode(line) for path, line in zip(paths, scans)}
     for path, name, theorem, test in _LINKED_MEMBERS:
         if theorem not in audited_names or test not in executed_tests or path not in blobs:
             fail("Incomplete source refinement for " + name)
-        size = len(bytes(ctx.std.fs.read_to_string(root + "/" + path)))
+        source = bytes(ctx.std.fs.read_to_string(root + "/" + path))
+        declaration = _declaration(ctx, root, wasmtime, artifact, path, "fn", name, len(source))
         linked = dict(
-            declaration = _declaration(ctx, root, wasmtime, artifact, path, "fn", name, size),
+            declaration = declaration,
+            clauses = _public_clauses(source, declaration, contracts[(path, name)], scans_by_path[path]),
             theorem = theorem,
             typed_source_check = test,
         )
-        if path == _FLAT and name == "insert":
+        if path == _FLAT and name in ["insert", "remove"]:
             linked["generic_hir_checks"] = ["flat_table_insert_flow"]
             linked["typed_source_instantiation"] = "FlatTable[u64, u64]"
         if path == _BTREE and name == "insert":
             linked["generic_hir_checks"] = ["btree_insert_flow", "btree_search_flow"]
             linked["typed_source_instantiation"] = "CacheBTree[u64, u64]"
+        if path == _COMPILER + "check_driver.ves" and name == "c_check":
+            linked["source_driver"] = driver_flow["generated_lean_blob"]
+        if path == _COMPILER + "parse_driver.ves" and name == "parse_build":
+            linked["source_driver"] = parser_flow["generated_lean_blob"]
+        if path.startswith(_SORT):
+            linked["generic_hir_checks"] = ["sort_driver_flow"]
         linked_members.append(linked)
-    audited_names += [t["name"] for case in cases for t in case["theorems"]]
     obligations = []
     for name, sources, proofs, tests in _OBLIGATIONS:
         if any([p not in audited_names for p in proofs]) or any([t not in executed_tests for t in tests]):
@@ -471,7 +591,7 @@ def replay_refinements(ctx, root, work, wasmtime, artifact):
             declarations.extend([_declaration(ctx, root, wasmtime, artifact, path, "fn", member, size) for member in members])
         obligations.append(dict(name = name, status = "replayed", declarations = declarations, theorems = proofs, typed_source_checks = tests))
     return dict(
-        schema = "vesper.native-project-refinements/4",
+        schema = "vesper.native-project-refinements/5",
         span_units = "Zero-based UTF-8 byte offsets, end exclusive.",
         source_blobs = blobs,
         cases = cases,
@@ -480,7 +600,10 @@ def replay_refinements(ctx, root, work, wasmtime, artifact):
         linked_members = linked_members,
         obligations = obligations,
         generated_certificates = generated_certificates,
+        checker_driver_flow = driver_flow,
+        parser_driver_flow = parser_flow,
         btree_insert_flow = insert_flow,
         btree_search_flow = search_flow,
         flat_table_insert_flow = flat_flow,
+        sort_driver_flow = sort_flow,
     )

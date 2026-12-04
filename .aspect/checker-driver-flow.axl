@@ -1,0 +1,139 @@
+"""Lower the c_check driver's two branches to the Lean traversal instruction semantics."""
+
+load("./compiler-corpus-witness.axl", "COMPILER_INPUT")
+load("./checker-callee-flow.axl", "first_callee_mismatch")
+load("./checker-live-source.axl", "CHECKER_LIVE_FIXTURE", "checker_live_cases")
+load("./lib/process.axl", "capture", "check")
+
+_DRIVER = "packages/vesper-compiler/src/check_driver.ves"
+_MODULES = ["lexer", "cursor", "types_items", "expressions", "driver", "ast_core", "resolve_core", "check_modes", "check_adt", "check_expr", "check_blocks", "check_driver"]
+_LIVE_MODEL = "tests/fixtures/self_host/checker_live.lean"
+_CHECKER_SOURCE = "packages/vesper-compiler/src/"
+_SKIP_VALIDATOR = "let functions = c_functions("
+_REPEAT_VALIDATOR = "let functions = c_validate_adts("
+_ADVANCE_DECL = "c_validate_decls(d.end)"
+_SKIP_DECLS = "c_validate_decls(source_len())"
+_INITIAL = ("Tok", (("kind", ("eof_kind", ())), ("start", 0), ("end", 0)))
+_STEPS = {
+    ("c_budget", (0, 0, 0, 0)): ".budget",
+    ("c_validate_decls", (0,)): ".declarations",
+    ("c_validate_adts", (_INITIAL,)): ".adts",
+    ("c_functions", (_INITIAL,)): ".functions",
+    ("parse_digest", ()): ".digest",
+}
+_CHECKED = "checkerSource"
+_MUTATED = "checkerMutant"
+
+def _expr(node):
+    kind = node["kind"]
+    if "Literal" in kind:
+        return kind["Literal"]["Int"]
+    if "Name" in kind:
+        return kind["Name"]
+    if "Struct" in kind:
+        record = kind["Struct"]
+        return (record["name"], tuple([(k, _expr(v)) for k, v in record["fields"]]))
+    if "Binary" in kind:
+        op, x, y = kind["Binary"]
+        return (op, _expr(x), _expr(y))
+    if "Try" in kind:
+        return ("?", _expr(kind["Try"]))
+    call = kind["Call"]
+    if call["types"] or any([arg["pass"] != "In" for arg in call["args"]]):
+        fail("Unsupported checker expression")
+    return (call["callee"]["kind"]["Name"], tuple([_expr(arg["expr"]) for arg in call["args"]]))
+
+def _lower(methods):
+    # c_limit's Err followed by ? raises Fail; its continuation requires Never.
+    limit = methods["c_limit"]
+    at = limit["params"][0]["name"]
+    limit_body = limit["body"]["kind"]["Block"]
+    if len(limit_body["statements"]) != 1:
+        fail("Unexpected c_limit prelude")
+    binding = limit_body["statements"][0]
+    error = binding["Let"]
+    if _expr(error["value"]) != ("Err", (("CheckError::Limit", (at,)),)) or _expr(limit_body["tail"]) != ("?", error["pat"]["kind"]["Bind"]):
+        fail("c_limit no longer propagates Err")
+    body = methods["c_check"]["body"]["kind"]["Block"]
+    if body["statements"] or methods["c_check"]["params"]:
+        fail("Unexpected c_check prelude")
+    branch = body["tail"]["kind"]["If"]
+    if _expr(branch["condition"]) != (">", ("source_len", ()), ("c_max_source_len", ())):
+        fail("Unsupported c_check budget guard")
+    oversized = branch["then"]["kind"]["Block"]
+    if oversized["statements"] or _expr(oversized["tail"]) != ("c_limit", (0,)):
+        fail("Unsupported c_check over-budget branch")
+    ordinary = branch["otherwise"]["kind"]["Block"]
+    steps = []
+    for stmt in ordinary["statements"]:
+        binding = stmt["Let"]
+        name = binding["pat"]["kind"]["Bind"]
+        call = _expr(binding["value"])
+        # Locals are discarded. A shadowed function name could resolve to an
+        # indirect call, so decline it even if it has the expected spelling.
+        if name in [c[0] for c in _STEPS] + ["eof_kind", "Tok"] or call not in _STEPS:
+            fail("Unsupported checker validation statement %s = %s" % (name, call))
+        steps.append(_STEPS[call])
+    result = _expr(ordinary["tail"])
+    if type(result) != "int":
+        fail("Unsupported checker return value")
+    return "⟨[.limit], [%s], %s⟩" % (", ".join(steps), result)
+
+def _methods(ctx, root, work, vesper, source, label):
+    unit = work + "/" + label + ".ves"
+    hir = work + "/" + label + ".json"
+    ctx.std.fs.write(unit, source)
+    capture(ctx, vesper, ["check", unit, "--json"], root)
+    check(ctx, vesper, ["emit", unit, "--emit", "hir", "--no-opt", "-o", hir], root)
+    return {i["Function"]["name"]: i["Function"] for i in json.decode(ctx.std.fs.read_to_string(hir))["items"] if "Function" in i}
+
+def check_checker_driver_flow(ctx, root, work, vesper, lean):
+    paths = [_CHECKER_SOURCE + m + ".ves" for m in _MODULES]
+    compiler = "\n".join([ctx.std.fs.read_to_string(root + "/" + p) for p in paths])
+    source = compiler + "\n" + ctx.std.fs.read_to_string(root + "/" + COMPILER_INPUT)
+    if source.count(_SKIP_VALIDATOR) != 1 or source.count(_ADVANCE_DECL) != 1:
+        fail("Ambiguous c_check mutation")
+    methods = _methods(ctx, root, work, vesper, source, _CHECKED)
+    mismatch = first_callee_mismatch(methods)
+    if mismatch:
+        fail("Traversal equation does not match typed HIR in " + mismatch)
+    normal = _lower(methods)
+    mutant = _lower(_methods(ctx, root, work, vesper, source.replace(_SKIP_VALIDATOR, _REPEAT_VALIDATOR), _MUTATED))
+    changed = _methods(ctx, root, work, vesper, source.replace(_ADVANCE_DECL, _SKIP_DECLS), "checkerSkipDeclarations")
+    if first_callee_mismatch(changed) != "c_validate_decls":
+        fail("A recursive declaration skip must fail the reservation equation")
+    concrete, observations = checker_live_cases(ctx, root, work, vesper, compiler, compiler.replace(_SKIP_VALIDATOR, _REPEAT_VALIDATOR))
+    module = "CheckerDriverSource"
+    code = """import CheckerCalleeExecution
+%s
+namespace Vesper.CheckerDriverSource
+open CompilerDeclarationTraversal CompilerDeclarationTraversal.CheckerInput
+
+def production : Driver := %s
+def missingFunctionPass : Driver := %s
+theorem public_driver : production = checkedDriver := by decide
+theorem missing_pass_rejected : missingFunctionPass ≠ checkedDriver := by decide
+theorem empty_input_counterexample {D : Type} (s : CheckerInput D) (empty : s.read 0 = some none) :
+    ∃ result trace, Driver.Returns s missingFunctionPass false result trace ∧ ¬ s.Contract result trace :=
+  s.skipped_function_counterexample empty (by decide)
+theorem public_normal_return {D : Type} (fields : CheckerInput (Int × D)) (scanner : SourceScanner D)
+    (ok : CheckerCalleeExecution.Leaves (Int × D)) {fuel over result trace}
+    (h : CheckerCalleeExecution.run (sourceInput fields scanner.decoder) ok fuel production over = some (result, trace)) :
+    (sourceInput fields scanner.decoder).Contract result trace :=
+  CheckerCalleeExecution.contract_of_run fields scanner.decoder ok public_driver h
+%s
+end Vesper.CheckerDriverSource
+""" % (ctx.std.fs.read_to_string(root + "/" + _LIVE_MODEL), normal, mutant, concrete)
+    file = work + "/" + module + ".lean"
+    ctx.std.fs.write(file, code)
+    check(ctx, lean, ["--root=" + work, "-DwarningAsError=true", "-o", work + "/" + module + ".olean", file], root, {"LEAN_PATH": work})
+    return dict(
+        module = module,
+        declaration = _DRIVER,
+        source_dependencies = paths + [COMPILER_INPUT, CHECKER_LIVE_FIXTURE, _LIVE_MODEL, ".aspect/checker-live-source.axl", ".aspect/checker-driver-flow.axl", ".aspect/checker-callee-flow.axl", "lean/CompilerDeclarationTraversal.lean", "lean/CheckerCalleeExecution.lean"],
+        live_inputs = observations,
+        generated_lean_blob = capture(ctx, "git", ["hash-object", "--", file], root).strip(),
+        mutation = dict(original = _SKIP_VALIDATOR, replacement = _REPEAT_VALIDATOR),
+        recursive_mutation = dict(function = "c_validate_decls", original = _ADVANCE_DECL, replacement = _SKIP_DECLS, status = "rejected"),
+        theorems = ["Vesper.CheckerDriverSource." + n for n in ["public_driver", "missing_pass_rejected", "empty_input_counterexample", "public_normal_return", "live_normal_trace", "live_ill_typed", "live_skipped_function"]],
+    )

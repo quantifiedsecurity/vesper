@@ -68,6 +68,10 @@ def _expr(st, env, node):
         return name if name == _NONE else _unsupported(st, "free variable " + name)
     if "Literal" in term and "Int" in term["Literal"]:
         return term["Literal"]["Int"]
+    if "Literal" in term and "Bool" in term["Literal"]:
+        return term["Literal"]["Bool"]
+    if "Unary" in term and term["Unary"][0] == "!":
+        return ("!", _expr(st, env, term["Unary"][1]))
     if "Binary" in term:
         op, left, right = term["Binary"]
         return (op, _expr(st, env, left), _expr(st, env, right))
@@ -78,7 +82,8 @@ def _expr(st, env, node):
         return _unsupported(st, "expression " + str(term.keys()))
     call = term["Call"]
     callee = call["callee"]["kind"]
-    if call["types"]:
+    builtin = "Name" in callee and callee["Name"] in st["builtins"]
+    if call["types"] != (st["builtins"][callee["Name"]] if builtin else []):
         return _unsupported(st, "explicit type arguments")
     receiver = None
     if "Field" in callee:
@@ -88,7 +93,7 @@ def _expr(st, env, node):
         name = callee["Name"]
         if name.startswith(st["namespace"]):
             name = name.removeprefix(st["namespace"]).replace("_1", "_")
-        elif name not in _ARITH or name in env:
+        elif (name not in _ARITH and not builtin) or name in env:
             return _unsupported(st, "callee " + name)
     else:
         return _unsupported(st, "indirect call")
@@ -138,7 +143,11 @@ def _block(st, env, mutable, node):
             if not name or name in scope:
                 _unsupported(st, "shadowing or destructuring")
                 break
-            scope[name] = _expr(st, scope, let["value"])
+            control, value = _exec(st, scope, active, let["value"])
+            if control != None:
+                result = value
+                break
+            scope[name] = value
             if let.get("mutable", False):
                 active[name] = True
         elif "Expr" in stmt:
@@ -181,7 +190,7 @@ def _exec(st, env, mutable, node):
     if "Break" in term:
         return "break", _expr(st, env, term["Break"]) if term["Break"] != None else _UNIT
     if "Return" in term:
-        result = _expr(st, env, term["Return"])
+        result = _expr(st, env, term["Return"]) if term["Return"] != None else _UNIT
         _observe(st, "return", [result])
         return "return", result
     if "Match" in term:
@@ -228,8 +237,8 @@ def _exec(st, env, mutable, node):
         return None, _UNIT
     return None, _expr(st, env, node)
 
-def replay_method(method, params, trace, constants, namespace):
-    if method["generics"] or method["effects"] != {"instances": [], "tail": None}:
+def replay_method(method, params, trace, constants, namespace, generics = [], builtins = {}):
+    if method["generics"] != generics or method["effects"] != {"instances": [], "tail": None}:
         return "unexpected generic or effect parameters"
     if len(method["params"]) != len(params):
         return "wrong number of parameters"
@@ -238,7 +247,7 @@ def replay_method(method, params, trace, constants, namespace):
         if param["pass"] != mode or param["ty"] != ty or param["projections"]:
             return "wrong parameter type or mode"
         env[param["name"]] = value
-    st = dict(trace = trace, pc = 0, constants = constants, namespace = namespace, fields = {}, error = "")
+    st = dict(trace = trace, pc = 0, constants = constants, namespace = namespace, fields = {}, error = "", builtins = builtins)
     control, result = _block(st, env, {}, method["body"])
     if control == None:
         _observe(st, "return", [result])

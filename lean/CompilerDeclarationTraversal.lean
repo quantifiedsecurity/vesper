@@ -873,6 +873,82 @@ structure Decoder (D : Type) where
   outside : ∀ i t, i < bias → lex i = some t → t.eof = true
   significant : ∀ i t, head i = some t ↔ Significant lex i t
 
+private theorem significant_unique {lex : Nat → Option Token}
+    (a : Significant lex i t) (b : Significant lex i u) : t = u := by
+  induction a with
+  | here one ordinary =>
+    cases b with
+    | here other _ => exact Option.some.inj (one.symm.trans other)
+    | skip other trivia _ => cases Option.some.inj (one.symm.trans other); simp_all
+  | skip one trivia _ ih =>
+    cases b with
+    | here other ordinary => cases Option.some.inj (one.symm.trans other); simp_all
+    | skip other _ rest => cases Option.some.inj (one.symm.trans other); exact ih rest
+
+-- The graph of next_sig is functional even if scanning can fail or loop.
+-- Only a finite chain of trivia ending in a significant token returns.
+private noncomputable def firstSignificant (lex : Nat → Option Token) (i : Nat) : Option Token := by
+  classical
+  exact if h : ∃ t, Significant lex i t then some h.choose else none
+
+private theorem first_significant_iff (lex : Nat → Option Token) (i : Nat) (t : Token) :
+    firstSignificant lex i = some t ↔ Significant lex i t := by
+  classical
+  unfold firstSignificant
+  split
+  next h =>
+    constructor
+    · intro same
+      exact Option.some.inj same ▸ h.choose_spec
+    · intro run
+      exact congrArg some (significant_unique h.choose_spec run)
+  next h =>
+    constructor
+    · intro bad; cases bad
+    · intro run; exact False.elim (h ⟨t, run⟩)
+
+-- lex_at builds every normal token with the current cursor as its start;
+-- an out-of-bounds byte (-1) produces EOF at that cursor. The package IR
+-- checks these two return shapes. Scanning and c_decl then need only the
+-- possibly-failing token payload and declaration builder supplied here.
+structure TokenPayload where
+  kind : Int
+  stop : Nat
+  trivia : Bool
+  eof : Bool
+
+structure SourceScanner (D : Type) where
+  bias : Nat
+  eofKind : Int
+  scan : Nat → Option TokenPayload
+  build : Token → Option D
+  fallback : D
+
+private def SourceScanner.token (s : SourceScanner D) (i : Nat) : Option Token :=
+  if i < s.bias then some ⟨s.eofKind, i, i, false, true⟩
+  else (s.scan i).map (fun t => ⟨t.kind, i, t.stop, t.trivia, t.eof⟩)
+
+noncomputable def SourceScanner.decoder (s : SourceScanner D) : Decoder D where
+  lex := s.token
+  head := firstSignificant s.token
+  build := s.build
+  bias := s.bias
+  fallback := s.fallback
+  lexStart := by
+    intro i t h
+    unfold token at h
+    split at h
+    · cases Option.some.inj h; rfl
+    · cases hs : s.scan i with
+      | none => simp [hs] at h
+      | some payload => simp [hs] at h; cases h; rfl
+  outside := by
+    intro i t neg hit
+    simp [token, neg] at hit
+    cases hit
+    rfl
+  significant := first_significant_iff s.token
+
 private def Decoder.inspect (p : Decoder D) (i : Int) : Option (Option D) := do
   let t ← p.head (i + p.bias).toNat
   if t.eof then return none else return some (← p.build t)
@@ -907,6 +983,107 @@ theorem check_normal_return (p : Decoder D) {result trace} (run : s.Check result
         constructor
         · omega
         · simp [decodeIR, Decoder.declaration, Decoder.inspect, offset, again, hb, live]
+
+-- Instructions for the two arms of c_check. Each step records only completed
+-- validation calls. Unobserved calls may fail, in which case the sequence
+-- has no normal return. The over-budget c_limit raises Fail with result Never.
+inductive DriverCall where
+  | budget | declarations | adts | functions | digest | limit
+  deriving DecidableEq
+
+inductive CallReturns : DriverCall → List (Completion D) → Prop where
+  | budget : CallReturns .budget []
+  | declarations : s.Reserve 0 ds → CallReturns .declarations
+      (ds.map (fun d => .call (.reserved d)) ++ [.declPass])
+  | adts : s.Visit (fun d => s.ns d == 1) none ds → CallReturns .adts
+      (ds.map (fun d => .call (adtEvent s.kind s.afterBody d)) ++ [.adtPass])
+  | functions : s.Visit (fun d => s.ns d == 0) none ds → CallReturns .functions
+      (ds.map (fun d => .call (.function d)) ++ [.fnPass])
+  | digest : CallReturns .digest []
+
+inductive SequenceReturns : List DriverCall → List (Completion D) → Prop where
+  | done : SequenceReturns [] []
+  | step : s.CallReturns op h → SequenceReturns ops t → SequenceReturns (op :: ops) (h ++ t)
+
+structure Driver where
+  oversized : List DriverCall
+  ordinary : List DriverCall
+  result : Int
+  deriving DecidableEq
+
+def Driver.Returns (body : Driver) (overBudget : Bool) (result : Int) (trace : List (Completion D)) :=
+  s.SequenceReturns (if overBudget then body.oversized else body.ordinary) trace ∧ result = body.result
+
+def checkedDriver : Driver := ⟨[.limit], [.budget, .declarations, .adts, .functions, .digest], 0⟩
+
+theorem driver_normal_return (p : Decoder D) {body over result trace}
+    (lowered : body = checkedDriver) (run : Driver.Returns s body over result trace)
+    (readIR : s.read = p.inspect) (decodeIR : s.decode = p.declaration)
+    (startIR : ∀ t d, p.build t = some d → s.start d = (t.start : Int) - p.bias) :
+    s.Contract result trace := by
+  subst body
+  obtain ⟨steps, rfl⟩ := run
+  apply s.check_normal_return p _ readIR decodeIR startIR
+  cases over
+  · cases steps with | step budgetRun rest =>
+    cases budgetRun
+    cases rest with | step declarations rest =>
+    cases declarations with | declarations reserve =>
+    cases rest with | step adts rest =>
+    cases adts with | adts visitAdts =>
+    cases rest with | step functions rest =>
+    cases functions with | functions visitFns =>
+    cases rest with | step digestRun rest =>
+    cases digestRun
+    cases rest
+    simpa only [checkedDriver, List.nil_append, List.append_nil, List.append_assoc] using
+      (Check.normal reserve visitAdts visitFns)
+  · cases steps with | step limit _ => cases limit
+
+-- c_decl takes the declaration start from head.start before decoding the
+-- remaining fields. Keep that coordinate even when replay starts in leading
+-- trivia. The input's read and decode operations use this same decoder.
+def Decoder.withStart (p : Decoder D) : Decoder (Int × D) where
+  lex := p.lex
+  head := p.head
+  build t := (p.build t).map (fun d => ((t.start : Int) - p.bias, d))
+  bias := p.bias
+  fallback := (0, p.fallback)
+  lexStart := p.lexStart
+  outside := p.outside
+  significant := p.significant
+
+def sourceInput (fields : CheckerInput (Int × D)) (p : Decoder D) : CheckerInput (Int × D) :=
+  {fields with read := p.withStart.inspect, start := Prod.fst, decode := p.withStart.declaration}
+
+theorem source_driver_contract (fields : CheckerInput (Int × D)) (p : Decoder D)
+    {body over result trace} (lowered : body = checkedDriver)
+    (run : Driver.Returns (sourceInput fields p) body over result trace) :
+    (sourceInput fields p).Contract result trace := by
+  apply (sourceInput fields p).driver_normal_return p.withStart lowered run rfl rfl
+  intro t d h
+  cases hb : p.build t with
+  | none => simp [Decoder.withStart, hb] at h
+  | some a =>
+    simp [Decoder.withStart, hb] at h
+    cases h
+    rfl
+
+-- Empty input still completes every top-level pass. A driver that repeats
+-- ADT validation and skips function validation returns normally on it, but
+-- its trace violates the public ordering clause.
+theorem skipped_function_counterexample (empty : s.read 0 = some none)
+    {body : Driver}
+    (lowered : body = ⟨[.limit], [.budget, .declarations, .adts, .adts, .digest], 0⟩) :
+    ∃ result trace, Driver.Returns s body false result trace ∧ ¬ s.Contract result trace := by
+  subst body
+  have noAdts : s.Visit (fun d => s.ns d == 1) none [] :=
+    .stop (.eof empty) (by decide)
+  have normal : s.SequenceReturns [.budget, .declarations, .adts, .adts, .digest]
+      [.declPass, .adtPass, .adtPass] :=
+    .step .budget (.step (.declarations (.eof empty)) (.step (.adts noAdts)
+      (.step (.adts noAdts) (.step .digest .done))))
+  exact ⟨0, _, ⟨normal, rfl⟩, fun h => by cases h.2.1⟩
 
 end CheckerInput
 end

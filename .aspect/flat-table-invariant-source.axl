@@ -1,0 +1,262 @@
+"""Translate the two bounded loops in the generic FlatTable validity predicate."""
+
+load("./lib/process.axl", "capture", "check")
+load("./lib/collection-flow.axl", "event", "replay_method")
+
+_PREFIX = "vesper_2std__collections__flat_1table__"
+_MODULE = "FlatTableInvariantSource"
+_BOOL = {"Named": ["bool", []]}
+_WORD = {"Named": ["u64", []]}
+_PURE = {"instances": [], "tail": None}
+_OPS = {"!=": "!=", "==": "==", ">": ">", "||": "||", "&": "&&&", "^": "^^^", ">>": ">>>"}
+_WRAPPING = {"wrapping_add": "+", "wrapping_sub": "-", "wrapping_mul": "*"}
+_FIELDS = ["slots", "keys", "hashes", "vals", "mask", "tombs"]
+
+def _expr(node, env):
+    term = node["kind"]
+    if "Literal" in term:
+        lit = term["Literal"]
+        return "(%s : UInt64)" % lit["Int"] if "Int" in lit else ("true" if lit["Bool"] else "false")
+    if "Name" in term:
+        return env[term["Name"]]
+    if "Field" in term:
+        recv, field = term["Field"]
+        if _expr(recv, env) != "t" or field not in _FIELDS:
+            fail("Unsupported index_valid field")
+        return "t." + field
+    if "Binary" in term:
+        op, a, b = term["Binary"]
+        return "(%s %s %s)" % (_expr(a, env), _OPS[op], _expr(b, env))
+    if "Unary" in term and term["Unary"][0] == "!":
+        return "(!%s)" % _expr(term["Unary"][1], env)
+    call = term["Call"]
+    if call["types"] or any([arg["pass"] != "In" for arg in call["args"]]):
+        fail("Unsupported index_valid call arguments")
+    args = [_expr(arg["expr"], env) for arg in call["args"]]
+    callee = call["callee"]["kind"]
+    if "Name" in callee:
+        name = callee["Name"]
+        if name not in env:
+            if name in _WRAPPING and len(args) == 2:
+                return "(%s %s %s)" % (args[0], _WRAPPING[name], args[1])
+            if name == _PREFIX + "none_1id" and not args:
+                return "tombstoneWord"
+            if name == _PREFIX + "at" and len(args) == 3:
+                return "(%s[%s.toNat]?).getD %s" % tuple(args)
+            if name == _PREFIX + "mix" and len(args) == 1:
+                return "(sourceMix %s)" % args[0]
+            if name == "Option::Some" and len(args) == 1:
+                return "(some %s)" % args[0]
+    else:
+        recv, name = callee["Field"]
+        obj = _expr(recv, env)
+        if name == "as_slice" and not args:
+            return obj
+        if name == "len" and not args:
+            return "(UInt64.ofNat %s.size)" % obj
+        if name == "hash" and not args:
+            return "(rawHash %s)" % obj
+        if name == "try_get" and len(args) == 1:
+            return "(%s[%s.toNat]?)" % (obj, args[0])
+        if name == "position" and obj == "t" and len(args) == 1:
+            return "(physicalPosition t eq (fun k => sourceMix (rawHash k)) %s)" % args[0]
+    fail("Unsupported index_valid expression " + str(callee))
+
+def _bind(node, env, as_name = None, mutable = False):
+    binding = node["Let"]
+    key = binding["pat"]["kind"]["Bind"]
+    if key in env or bool(binding.get("mutable")) != mutable:
+        fail("Unsupported shadowing or mutation in index_valid")
+    value = _expr(binding["value"], env)
+    env[key] = as_name or value
+    return key, value
+
+def _return_false(node):
+    term = node["kind"]
+    if "Block" in term:
+        block = term["Block"]
+        if block["tail"] != None or len(block["statements"]) != 1:
+            fail("Expected a single early return")
+        term = block["statements"][0]["Expr"]["kind"]
+    return "Return" in term and term["Return"]["kind"] == {"Literal": {"Bool": False}}
+
+def _guard(node, env):
+    branch = node["kind"]["If"]
+    if branch["otherwise"] != None or not _return_false(branch["then"]):
+        fail("Expected a rejecting index_valid guard")
+    return _expr(branch["condition"], env)
+
+def _range(node, env):
+    loop = node["Expr"]["kind"]["For"]
+    bounds = loop["iter"]["kind"]["Range"]
+    if bounds["inclusive"] or bounds["start"]["kind"] != {"Literal": {"Int": 0}}:
+        fail("Expected a half-open range from zero in index_valid")
+    local = dict(env)
+    index = loop["pat"]["kind"]["Bind"]
+    if index in local:
+        fail("Shadowed index_valid loop variable")
+    local[index] = "(UInt64.ofNat i)"
+    return _expr(bounds["end"], env), local, loop["body"]["kind"]["Block"]
+
+def _slot_branch(node, env, states):
+    term = node["kind"]
+    if "If" in term:
+        branch = term["If"]
+        return "(if %s then %s else %s)" % (_expr(branch["condition"], env), _slot_branch(branch["then"], env, states), _slot_branch(branch["otherwise"], env, states))
+    block = term["Block"]
+    if len(block["statements"]) != 1 or block["tail"] != None:
+        fail("Expected one slot-loop update or return")
+    action = block["statements"][0]["Expr"]["kind"]
+    if "Return" in action:
+        return _expr(action["Return"], env)
+    op, target, rhs = action["Assign"]
+    name = target["kind"]["Name"]
+    if op != "=" or name not in states:
+        fail("Unsupported index_valid loop assignment")
+    following = [_expr(rhs, env) if key == name else env[key] for key in states]
+    return "(sourceSlots t size rest %s)" % " ".join(following)
+
+def _lower(hir):
+    ty = {"Named": [_PREFIX + "FlatTable", [{"Named": [name, []]} for name in ["K", "V"]]]}
+    generics = [{"name": "K", "bound": "Copy", "row": False}, {"name": "V", "bound": "Affine", "row": False}]
+    methods = [m for item in hir["items"] if "Impl" in item and item["Impl"]["ty"] == ty and
+               item["Impl"]["generics"] == generics for m in item["Impl"]["methods"] if m["name"] == "index_valid"]
+    if len(methods) != 1:
+        fail("Expected one generic FlatTable.index_valid")
+    method = methods[0]
+    if method["effects"] != _PURE or method["generics"] or len(method["params"]) != 1:
+        fail("Expected one index_valid receiver")
+    receiver = method["params"][0]
+    if method["result"] != _BOOL or receiver["ty"] != "Infer" or receiver["pass"] != "In" or receiver["projections"]:
+        fail("Unexpected index_valid receiver")
+    env = {receiver["name"]: "t"}
+    block = method["body"]["kind"]["Block"]
+    cap, size, reject, empty, live, dead, slots, totals, dense = block["statements"]
+    if _expr(block["tail"], env) != "true":
+        fail("Expected index_valid success at normal exit")
+    _bind(cap, env)
+    _, size_value = _bind(size, env)
+    header = _guard(reject["Expr"], env)
+    initial, states = [], []
+    for binding, label in [(empty, "empty"), (live, "live"), (dead, "dead")]:
+        name, value = _bind(binding, env, label, mutable = True)
+        initial.append(value)
+        states.append(name)
+    bound, local, scan = _range(slots, env)
+    binding = scan["statements"]
+    if len(binding) != 1:
+        fail("Expected one slot read")
+    _bind(binding[0], local)
+    # The recursive worker takes size separately; preserve the source's
+    # live length expression in the enclosing call.
+    local[size["Let"]["pat"]["kind"]["Bind"]] = "size"
+    step = _slot_branch(scan["tail"], local, states)
+    local = dict(env)
+    local[size["Let"]["pat"]["kind"]["Bind"]] = "size"
+    finished = _guard(totals["Expr"], local)
+    count, local, scan = _range(dense, env)
+    if scan["statements"]:
+        fail("Unexpected dense loop prelude")
+    match = scan["tail"]["kind"]["Match"]
+    present, absent = match["arms"]
+    some = present[0]["kind"]["Constructor"]
+    none = absent[0]["kind"]["Constructor"]
+    if some["name"] != "Option::Some" or some["named"] or len(some["fields"]) != 1 or some["fields"][0][0] != "0" or none != {"name": "Option::None", "named": False, "fields": []} or not _return_false(absent[1]):
+        fail("Unsupported dense key match")
+    scrutinee = _expr(match["value"], local)
+    key = some["fields"][0][1]["kind"]["Bind"]
+    branch = present[1]["kind"]["Block"]
+    if key in local or branch["statements"]:
+        fail("Unsupported dense key binding")
+    local[key] = "key"
+    dense_row = _guard(branch["tail"], local)
+    mix = [item["Function"] for item in hir["items"] if item.get("Function", {}).get("name") == _PREFIX + "mix"]
+    if len(mix) != 1 or mix[0]["effects"] != _PURE or mix[0]["generics"] or mix[0]["result"] != _WORD or len(mix[0]["params"]) != 1:
+        fail("Missing production hash mixer")
+    param = mix[0]["params"][0]
+    if param["ty"] != _WORD or param["pass"] != "In" or param["projections"]:
+        fail("Unexpected hash mixer argument")
+    mixer = mix[0]["body"]["kind"]["Block"]
+    bindings = {param["name"]: "h"}
+    for stmt in mixer["statements"]:
+        _bind(stmt, bindings)
+    return (_expr(mixer["tail"], bindings), finished, step, scrutinee, dense_row, header, size_value, bound, " ".join(initial), count)
+
+def _check_reads(hir):
+    functions = {item["Function"]["name"]: item["Function"] for item in hir["items"] if "Function" in item}
+    accessor = functions[_PREFIX + "at"]
+    payload = {"Named": ["T", []]}
+    params = [({"Named": ["Slice", [payload]]}, "In", "slice"), (_WORD, "In", "index"), (payload, "In", "fallback")]
+    generic = [{"name": "T", "bound": "Copy", "row": False}]
+    if accessor["result"] != payload:
+        fail("Unexpected FlatTable slot reader result")
+    for arm, result in [(("Option::Some", "present"), "present"), ("Option::None", "fallback")]:
+        trace = [event(".try_get", ["slice", "index"], "option"), event("match", ["option"], arm), event("return", [result])]
+        diagnostic = replay_method(accessor, params, trace, {}, _PREFIX, generic)
+        if diagnostic:
+            fail("FlatTable slot reader failed replay: " + diagnostic)
+
+_DEFINITIONS = """def sourceMix (h : UInt64) : UInt64 := %s
+noncomputable def sourceSlots (t : Table K V) (size : UInt64) : List Nat → Bool → UInt64 → UInt64 → Bool
+  | [], empty, live, dead => !%s
+  | i :: rest, empty, live, dead => %s
+noncomputable def sourceRow (t : Table K V) (eq : K → K → Bool) (rawHash : K → UInt64) (i : Nat) : Bool :=
+  match %s with
+  | some key => !%s
+  | none => false
+noncomputable def publicIndex (t : Table K V) (eq : K → K → Bool) (rawHash : K → UInt64) : Bool :=
+  !%s && sourceSlots t %s (List.range %s.toNat) %s &&
+    (List.range %s.toNat).all (sourceRow t eq rawHash)
+"""
+
+def check_flat_invariant(ctx, root, work, lean, hir, invariant_mutant = None):
+    _check_reads(hir)
+    code = """import FlatTableIndexDecision
+namespace Vesper.FlatTableInvariantSource
+open FlatTableSlotOf FlatTableSourceIndex FlatTableMutation FlatTableIndexDecision
+variable {K V : Type} {eq : K → K → Bool}
+""" + _DEFINITIONS % _lower(hir) + """
+private theorem source_slots (t : Table K V) (size : UInt64) (xs : List Nat)
+    (fit : ∀ i ∈ xs, i < UInt64.size) (e : Bool) (l d : UInt64) :
+    sourceSlots t size xs e l d = slotLoop (words t.slots) size t.tombs xs e l d := by
+  induction xs generalizing e l d with
+  | nil => simp [sourceSlots, slotLoop, bne]
+  | cons i xs ih =>
+    have cast := UInt64.toNat_ofNat_of_lt' (fit i List.mem_cons_self)
+    have tail (j : Nat) (hj : j ∈ xs) := fit j (List.mem_cons_of_mem _ hj)
+    simp only [sourceSlots, slotLoop, cast, words, ih tail]
+    rfl
+
+theorem public_index_iff (rawHash : K → UInt64) (laws : LawfulKeys eq (fun k => sourceMix (rawHash k)))
+    (t : Table K V) (cap : t.slots.size < UInt64.size) (keys : t.keys.size < UInt64.size)
+    (vals : t.vals.size < UInt64.size) (hashes : t.hashes.size < UInt64.size) :
+    publicIndex t eq rawHash = true ↔ Valid laws t := by
+  rw [← physical_check_iff laws t cap keys vals hashes]
+  have slotsFit (i : Nat) (hi : i ∈ List.range (UInt64.ofNat t.slots.size).toNat) : i < UInt64.size :=
+    Nat.lt_trans (List.mem_range.mp hi) (UInt64.ofNat t.slots.size).toNat_lt
+  simp only [publicIndex, physicalCheck, header, source_slots _ _ _ slotsFit]
+  have rowsEq : (List.range (UInt64.ofNat t.keys.size).toNat).all (sourceRow t eq rawHash) =
+      (List.range (UInt64.ofNat t.keys.size).toNat).all (physicalDenseOK t eq (fun k => sourceMix (rawHash k))) := by
+    apply Bool.eq_iff_iff.mpr
+    simp only [List.all_eq_true, List.mem_range]
+    apply forall_congr'; intro i
+    apply forall_congr'; intro hi
+    have cast := UInt64.toNat_ofNat_of_lt' (Nat.lt_trans hi (UInt64.ofNat t.keys.size).toNat_lt)
+    simp only [sourceRow, physicalDenseOK, cast]
+    cases t.keys[i]? <;> simp
+  rw [rowsEq]
+"""
+    names = ["public_index_iff"]
+    if invariant_mutant != None:
+        code += "namespace ChangedCount\n" + _DEFINITIONS % _lower(invariant_mutant) + """end ChangedCount
+private def witness : Table Bool Nat := ⟨#[], #[], #[], #[0], 0, 0⟩
+theorem occupied_mutation_rejected :
+    publicIndex witness (· == ·) (fun _ => 0) = true ∧
+      ChangedCount.publicIndex witness (· == ·) (fun _ => 0) = false := by decide
+"""
+        names.append("occupied_mutation_rejected")
+    code += "end Vesper.FlatTableInvariantSource\n"
+    source = work + "/" + _MODULE + ".lean"
+    ctx.std.fs.write(source, code)
+    check(ctx, lean, ["--root=" + work, "-DwarningAsError=true", "-o", work + "/" + _MODULE + ".olean", source], root, {"LEAN_PATH": work})
+    return dict(module = _MODULE, generated_lean_blob = capture(ctx, "git", ["hash-object", "--", source], root).strip(), theorems = ["Vesper." + _MODULE + "." + name for name in names])

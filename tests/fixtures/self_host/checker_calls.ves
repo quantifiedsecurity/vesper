@@ -1,0 +1,117 @@
+// Evaluate each opaque call used by the replay on the same immutable source.
+copy enum CheckerProbe {
+    Budget,
+    Digest,
+    Reserve(CDecl),
+    Visit(CDecl),
+    AtEof(i64)
+}
+
+fn live_call(probe: CheckerProbe) -> i64 eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    match probe {
+        CheckerProbe::Budget => c_budget(0, 0, 0, 0),
+        CheckerProbe::Digest => parse_digest(),
+        CheckerProbe::Reserve(d) => c_reserved_decl(d),
+        CheckerProbe::Visit(d) => if d.kind == fn_kind() {
+            c_function(d)
+        } else if d.kind == struct_kind() {
+            c_validate_fields(c_next(d.body), true, d)
+        } else {
+            c_validate_variants(c_next(d.body), d)
+        },
+        CheckerProbe::AtEof(at) => if c_kind(at) == eof_kind() {
+            0
+        } else {
+            c_limit(at)
+        },
+    }
+}
+
+fn live_completed(probe: CheckerProbe) -> i64 {
+    handle Fail[CheckError] in {
+        handle Fail[Diag] in {
+            handle Fail[ArithOverflow] in {
+                let result = live_call(probe);
+                1
+            } with {
+                return value => value,
+                raise(e, k) => 0,
+            }
+        } with {
+            return value => value,
+            raise(e, k) => 0,
+        }
+    } with {
+        return value => value,
+        raise(e, k) => 0,
+    }
+}
+
+copy enum LiveRow {
+    Observed(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64),
+    Missing,
+}
+fn live_row(at: i64) -> LiveRow {
+    handle Fail[CheckError] in {
+        handle Fail[Diag] in {
+            handle Fail[ArithOverflow] in {
+                let d = c_decl(at);
+                LiveRow::Observed(
+                    d.start,
+                    d.end,
+                    d.body,
+                    c_next(d.body),
+                    d.name.start,
+                    d.name.end,
+                    d.mode,
+                    d.name.kind,
+                    d.kind,
+                    live_completed(CheckerProbe::Reserve(d)),
+                    live_completed(CheckerProbe::Visit(d))
+                )
+            } with {
+                return value => value,
+                raise(e, k) => LiveRow::Missing,
+            }
+        } with {
+            return value => value,
+            raise(e, k) => LiveRow::Missing,
+        }
+    } with {
+        return value => value,
+        raise(e, k) => LiveRow::Missing,
+    }
+}
+fn live_bounds(row: LiveRow) -> (i64, i64) {
+    match row {
+        LiveRow::Observed(start, stop, _, _, _, _, _, _, _, _, _) => (start, stop),
+        LiveRow::Missing => (-1, -1),
+    }
+}
+// Decode from the predecessor's end and from the saved declaration start.
+fn live_observations()
+    -> (
+        (LiveRow, LiveRow),
+        (LiveRow, LiveRow),
+        (LiveRow, LiveRow),
+        (i64, i64, i64),
+        (i64, i64, i64)
+    ) {
+    let a = live_row(0);
+    let (ao, ae) = live_bounds(a);
+    let b = live_row(ae);
+    let (bo, be) = live_bounds(b);
+    let c = live_row(be);
+    let (co, ce) = live_bounds(c);
+    (
+        (a, live_row(ao)),
+        (b, live_row(bo)),
+        (c, live_row(co)),
+        (fn_kind(), struct_kind(), enum_kind()),
+        (
+            live_completed(CheckerProbe::Budget),
+            live_completed(CheckerProbe::Digest),
+            live_completed(CheckerProbe::AtEof(ce))
+        )
+    )
+}

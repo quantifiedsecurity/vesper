@@ -1,0 +1,75 @@
+"""Run one production declaration through ordinary packaged receipt verification."""
+
+load("../bounded-stdio.axl", "bounded_run", "utf8")
+load("./process.axl", "capture")
+load("./strict-json.axl", "decode_object")
+
+_SCHEMA = "vesper.native-verification/1"
+_VERIFIED = "verified"
+_STATUSES = [_VERIFIED, "uncertified", "refuted", "invalid", "unknown", "unstable", "vacuous", "weak-callee-contract", "weak-loop-invariant"]
+_TIMEOUT_SECONDS = 120
+_OUTPUT_LIMIT = 64 * 1024
+
+def coverage_summary(members):
+    outcomes = {}
+    queries = {}
+    written = 0
+    postconditions = 0
+    proved = 0
+    for row in members:
+        status = row["status"]
+        outcomes[status] = outcomes.get(status, 0) + 1
+        n = row["postconditions"]
+        if n:
+            written += 1
+            postconditions += n
+        if status == _VERIFIED:
+            proved += n
+            for kind, count in row["receipt_queries"].items():
+                queries[kind] = queries.get(kind, 0) + count
+    return dict(
+        selected = len(members), with_postcondition = written, verified = outcomes.get(_VERIFIED, 0),
+        outcomes = outcomes, postconditions = postconditions, postconditions_in_verified_functions = proved,
+        receipt_queries = queries,
+    )
+
+def lift_corpus_declaration(source_bytes, start, body, end, clauses):
+    if not (0 <= start and start < body and body < end and end <= len(source_bytes)) or not clauses:
+        fail("Expected a complete annotated declaration")
+    return utf8(source_bytes[start:body]) + "\n" + "\n".join([c["text"] for c in clauses]) + "\n" + utf8(source_bytes[body:end])
+
+def run_shipped_verdict(ctx, work, wasmtime, cli, source, name):
+    ctx.std.fs.write(work + "/" + name, source)
+    result = bounded_run(
+        ctx, work, work, wasmtime,
+        ["run", "--allow-precompiled", "--dir", work + "::.", "--dir", work + "/home::/proof-home", "--env", "HOME=/proof-home", "--argv0", "vesper", cli, "verify", name, "--json"],
+        timeout = _TIMEOUT_SECONDS, stdout_limit = _OUTPUT_LIMIT, stderr_limit = _OUTPUT_LIMIT, label = name,
+    )
+    if result.code not in [0, 1] or not utf8(result.stdout).lstrip().startswith("{"):
+        fail("Could not measure %s: %s %s" % (name, utf8(result.stdout), utf8(result.stderr)))
+    report = decode_object(utf8(result.stdout))
+    status = report.get("status")
+    if report.get("schema") != _SCHEMA or status not in _STATUSES or result.code != (0 if status == _VERIFIED else 1):
+        fail("Unexpected verifier response for %s: %s" % (name, utf8(result.stdout)))
+    return report
+
+def run_shipped_contract(ctx, work, wasmtime, runtime, source, name = "coverage.ves"):
+    report = run_shipped_verdict(ctx, work, wasmtime, runtime.cli, source, name)
+    if report["status"] == _VERIFIED:
+        # Regenerate the complete query stream for this exact lifted source. Count
+        # records only after the independent Lean checker accepts the whole stream.
+        ctx.std.fs.write(work + "/input.ves", source)
+        exported = capture(ctx, wasmtime, ["run", "--allow-precompiled", "--dir", work + "::.", "--invoke", "main(false,0,true)", runtime.exporter], work).strip()
+        if exported != "true":
+            fail("Cannot regenerate complete receipt manifest for " + name)
+        manifest = work + "/obligations.json"
+        lean, env = runtime.checker
+        capture(ctx, lean, ["--run", "lean/KernelReceiptMain.lean", manifest, work + "/receipt.bin"], runtime.root, env)
+        counts = {}
+        for row in decode_object(ctx.std.fs.read_to_string(manifest))["obligations"]:
+            kind = row["kind"]
+            counts[kind] = counts.get(kind, 0) + 1
+        if not counts:
+            fail("Empty manifest for " + name)
+        report["receipt_queries"] = counts
+    return report

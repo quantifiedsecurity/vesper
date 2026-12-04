@@ -42,6 +42,8 @@ In complete coverage mode, guarded record and `errdefer` contracts record an int
 
 Some source checks still use a native decision without independent evidence. These include structural collection patterns outside the checked update/readback lowering, stack ceilings, ghost ownership, Boolean loop annotations, ring calculations, and integer feasibility involving products or sequence observations. They mark the affected stream incomplete. An unconstrained generic sort needs a declared inhabitant for the ground datatype model to check.
 
+The generic slice fallback used by BTree `at` emits a receipt. Its lowering checks the typed `try_get` operation and both match arms. It assigns an arbitrary Boolean observation to each distinct value origin, including the selected element, and uses the stated index bound to select an arm. The checker replays a model for the bound and a proof that the returned origin agrees with the claimed argument for every observation. Returning a different argument on that arm refutes the postcondition at the Boolean instantiation.
+
 The lowering code determines which source obligations exist. Each checked Boolean or integer postcondition and each datatype branch claim requires a new refutation record. Word verification requires a refutation for every lowered failure condition and records successful allocation bounds as well as failures. Model records and records from earlier clauses do not satisfy these coverage checks. Recognizing a source construct, constructing its obligations and relating the resulting formulas to the source semantics remain trusted.
 
 ```text

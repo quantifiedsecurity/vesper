@@ -1,4 +1,4 @@
-import Init
+import SortRunComposition
 
 namespace Vesper.IntrosortPartition
 
@@ -96,7 +96,7 @@ inductive RightScan (view : Nat → α) (pivot : α) (lo : Nat) : Nat → Nat �
   | next : lo < j → le pivot (view j) →
       RightScan view pivot lo j k → RightScan view pivot lo (j + 1) k
 
-private theorem left_facts {view : Nat → α} {pivot : α} {last i a : Nat}
+theorem left_facts {view : Nat → α} {pivot : α} {last i a : Nat}
     (scan : LeftScan le view pivot last i a) :
     i < a ∧ a ≤ last ∧ (a < last → le pivot (view a)) ∧
     ∀ k, i < k → k < a → le (view k) pivot := by
@@ -110,7 +110,7 @@ private theorem left_facts {view : Nat → α} {pivot : α} {last i a : Nat}
     · simpa [eq] using hv
     · exact ih.2.2.2 k (by omega) hka
 
-private theorem right_facts {view : Nat → α} {pivot : α} {lo j b : Nat}
+theorem right_facts {view : Nat → α} {pivot : α} {lo j b : Nat}
     (scan : RightScan le view pivot lo j b) :
     lo ≤ b ∧ b < j ∧ le (view b) pivot ∧
     ∀ k, b < k → k < j → le pivot (view k) := by
@@ -623,5 +623,89 @@ theorem range {lo hi : Nat} {view out : Nat → α}
       exact frame k (by omega)
 
 end Heap
+
+-- A slice view is only read on [lo, hi). Tracking the unchanged frame
+-- lets both recursive orders compose their edits on one backing buffer.
+private def readRange (lo hi : Nat) (view : Nat → α) : List α :=
+  List.ofFn (fun i : Fin (hi - lo) => view (lo + i.val))
+
+def InsertionReturn (cmp : α → α → Ordering) (lo hi : Nat) (before after : Nat → α) : Prop :=
+  readRange lo hi after = SortRunComposition.insertRun cmp (readRange lo hi before) ∧
+  ∀ k, k < lo ∨ hi ≤ k → after k = before k
+
+private theorem insertion_return_correct (cmp : α → α → Ordering)
+    (laws : SortRunComposition.Lawful cmp) {lo hi : Nat} {before after : Nat → α}
+    (step : InsertionReturn cmp lo hi before after) :
+    Ordered (fun a b => cmp a b ≠ .gt) lo hi after ∧ Permutes lo hi before after := by
+  obtain ⟨result, frame⟩ := step
+  have spec := SortRunComposition.stable_contract cmp laws
+    (SortRunComposition.insert_run_spec cmp laws (readRange lo hi before))
+  rw [← result] at spec
+  obtain ⟨sorted, p, plen, _, distinct, payload, _⟩ := spec
+  simp only [readRange, List.length_ofFn] at plen
+  let index (i : Nat) := if h : i < p.length then p[i] else i
+  have bounds (i : Nat) (h : i < hi - lo) : index i < hi - lo := by
+    have hp : i < p.length := by omega
+    simpa [index, hp, readRange] using (payload i hp).choose
+  apply Heap.range _ _ _ frame
+  · intro i j _ less bound
+    simpa [readRange] using sorted i j (by simp [readRange]; omega)
+      (by simpa [readRange] using bound) less
+  · refine ⟨index, ?_, fun i _ h => ⟨Nat.zero_le _, bounds i h⟩, ?_, ?_⟩
+    · intro i j eq
+      by_cases a : i < p.length <;> by_cases b : j < p.length
+      · exact distinct.getElem_inj.mp (by simpa [index, a, b] using eq)
+      · have := bounds i (by omega)
+        rw [show index j = j by simp [index, b]] at eq
+        omega
+      · have := bounds j (by omega)
+        rw [show index i = i by simp [index, a]] at eq
+        omega
+      · simpa [index, a, b] using eq
+    · intro k outside
+      simp [index, show ¬ k < p.length by omega]
+    · intro i
+      by_cases h : i < p.length
+      · obtain ⟨_, v⟩ := payload i h
+        simpa [readRange, index, h] using v
+      · simpa [index, h] using frame (lo + i) (Or.inr (by omega))
+
+-- The heap branch now consumes its two concrete loop traces. It cannot
+-- assume the sortedness or permutation postcondition as a callback.
+def HeapReturn (lo hi : Nat) (before after : Nat → α) : Prop :=
+  let n := hi - lo
+  (∃ built, Heap.BuildRun le n (n / 2) (fun i => before (lo + i)) built ∧
+    Heap.DrainRun le n built (fun i => after (lo + i))) ∧
+  ∀ k, k < lo ∨ hi ≤ k → after k = before k
+
+-- The public body's n < 2 return leaves s unchanged. The other branch
+-- invokes quick over exactly [0,n) with the concrete fallback actions.
+inductive SortReturn (cmp : α → α → Ordering) : Nat → (Nat → α) → (Nat → α) → Prop
+  | trivial : n < 2 → SortReturn cmp n view view
+  | quick : 2 ≤ n → QuickReturns (fun a b => cmp a b ≠ .gt)
+      (InsertionReturn cmp) (HeapReturn (fun a b => cmp a b ≠ .gt)) 0 n view out →
+      SortReturn cmp n view out
+
+theorem sort_contract (cmp : α → α → Ordering) (laws : SortRunComposition.Lawful cmp)
+    {n : Nat} {before after : Nat → α} (run : SortReturn cmp n before after) :
+    Ordered (fun a b => cmp a b ≠ .gt) 0 n after ∧
+    ∃ p : List Nat, p.length = n ∧ p.Nodup ∧
+      ∀ i (h : i < p.length), p[i] < n ∧ after i = before p[i] := by
+  have correct : Ordered (fun a b => cmp a b ≠ .gt) 0 n after ∧ Permutes 0 n before after := by
+    cases run with
+    | trivial short => exact ⟨fun i j _ ij hj => by omega, Heap.Permutes.refl _ _ _⟩
+    | quick _ q =>
+      apply quick_correct _ laws.trans (fun _ _ _ _ => insertion_return_correct cmp laws) _ q
+      intro lo hi view out h
+      obtain ⟨⟨heap, built, drain⟩, frame⟩ := h
+      obtain ⟨sorted, perm⟩ := Heap.heapsort _ (fun a => by simp [laws.refl a]) laws.trans built drain
+      exact Heap.range _ sorted perm frame
+  obtain ⟨sorted, map, injective, inside, _, payload⟩ := correct
+  refine ⟨sorted, List.ofFn (fun i : Fin n => map i.val), by simp, ?_, ?_⟩
+  · rw [List.nodup_iff_pairwise_ne, List.pairwise_iff_getElem]
+    intro i j hi hj less eq
+    exact Nat.ne_of_lt less (injective (by simpa using eq))
+  · intro i h
+    simpa using And.intro (inside i (Nat.zero_le _) (by simpa using h)).2 (payload i)
 
 end Vesper.IntrosortPartition

@@ -1,0 +1,74 @@
+"""Compare concrete Vesper checker returns with the traversal replay."""
+
+load("./lib/process.axl", "capture")
+
+CHECKER_LIVE_FIXTURE = "tests/fixtures/self_host/checker_calls.ves"
+_SUBJECT = " fn z() -> bool { true } copy struct B {} copy enum A { K }"
+_GOOD_BODY = "{ true }"
+_BAD_BODY = "{ 1 }"
+_EVALUATOR_FUEL = 100000000
+_ROWS = ["function", "structureDecl", "enumeration"]
+_FIELDS = ["start", "stop", "body", "after_body", "name_start", "name_end", "mode", "name_kind", "kind", "reserved", "validated"]
+
+def _provider(body):
+    raw = bytes(body)
+    cells = [raw[i] for i in range(len(raw))]
+    arms = ["%d => %d," % (i, value) for i, value in enumerate(cells)]
+    return cells, "fn source_len() -> i64 { %d }\nfn source_byte(i: i64) -> i64 { match i { %s _ => -1, } }\n" % (len(cells), " ".join(arms))
+
+def _case(ctx, root, work, vesper, compiler, fixture, label, body):
+    data, provider = _provider(body)
+    unit = work + "/" + label + ".ves"
+    ctx.std.fs.write(unit, compiler + "\n" + provider + fixture)
+    verdict = int(capture(ctx, vesper, ["jit", unit, "--entry", "check_main", "--no-opt"], root).strip())
+    observation = capture(ctx, vesper, ["run", unit, "--entry", "live_observations", "--no-opt", "--fuel", str(_EVALUATOR_FUEL)], root).strip()
+    fn, adt, enum, kinds, completed = json.decode(observation.replace("Observed(", "(").replace("(", "[").replace(")", "]"))
+    budget, digest, eof = completed
+    if completed != [1, 1, 1] or len({k: True for k in kinds}) != len(_ROWS):
+        fail("The native checker did not reach the expected EOF, budget, or parser return")
+    rows = []
+    terms = []
+    for index, (cursor, origin) in enumerate([fn, adt, enum]):
+        if cursor != origin or len(cursor) != len(_FIELDS) or any([type(v) != "int" or v < 0 for v in cursor]):
+            fail("Could not reproduce the declaration at its saved source origin")
+        row = dict(zip(_FIELDS, cursor))
+        if row["kind"] != kinds[index] or row["name_start"] >= row["name_end"] or row["name_end"] > len(data):
+            fail("Unexpected declaration kind or name span")
+        if row["reserved"] != 1 or row["validated"] not in [0, 1]:
+            fail("Unexpected validation result")
+        rows.append(row)
+        args = [str(row[field]) for field in _FIELDS[:-3]]
+        args.extend(["." + _ROWS[index], "true", "true" if row["validated"] else "false"])
+        terms.append("⟨" + ", ".join(args) + "⟩")
+    table = "⟨%s, %s, [%s], true, true⟩" % (data, terms[0], ", ".join(terms[1:]))
+    return table, dict(input = body, declarations = rows, check_main = verdict, budget_completed = budget, digest_completed = digest, eof = eof)
+
+def checker_live_cases(ctx, root, work, vesper, compiler, skipped_function):
+    fixture = ctx.std.fs.read_to_string(root + "/" + CHECKER_LIVE_FIXTURE)
+    bad = _SUBJECT.replace(_GOOD_BODY, _BAD_BODY)
+    good, accepted = _case(ctx, root, work, vesper, compiler, fixture, "checkerValid", _SUBJECT)
+    ill, rejected = _case(ctx, root, work, vesper, compiler, fixture, "checkerIllTyped", bad)
+    mutant, missed = _case(ctx, root, work, vesper, skipped_function, fixture, "checkerUnchecked", bad)
+    if accepted["check_main"] != 0 or rejected["check_main"] >= 0 or missed["check_main"] != 0 or ill != mutant:
+        fail("The native checker and its function-validation mutant did not distinguish the bad body")
+    # The successful source contains function z, then struct B, then enum A.
+    # Reservation uses source order and ADT validation uses bytewise name order.
+    code = """open CheckerLiveTrace
+private def good : Subject := %s
+private def illTyped : Subject := %s
+theorem live_normal_trace :
+    good.observed production = some (0, [
+      .reserved good.first, .reserved good.rest[0], .reserved good.rest[1], .declPass,
+      .variants good.rest[1].afterBody good.rest[1],
+      .fields good.rest[0].afterBody true good.rest[0], .adtPass,
+      .function good.first, .fnPass]) := by decide
+theorem live_ill_typed : illTyped.observed production = none := by decide
+theorem live_skipped_function :
+    illTyped.observed missingFunctionPass = some (0, [
+      .reserved illTyped.first, .reserved illTyped.rest[0], .reserved illTyped.rest[1], .declPass,
+      .variants illTyped.rest[1].afterBody illTyped.rest[1],
+      .fields illTyped.rest[0].afterBody true illTyped.rest[0], .adtPass,
+      .variants illTyped.rest[1].afterBody illTyped.rest[1],
+      .fields illTyped.rest[0].afterBody true illTyped.rest[0], .adtPass]) := by decide
+""" % (good, ill)
+    return code, [accepted, rejected, missed]

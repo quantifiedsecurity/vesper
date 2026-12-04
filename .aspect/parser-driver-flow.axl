@@ -1,0 +1,216 @@
+"""Translate the checked parser loop and its installed memory handler for Lean replay."""
+
+load("./compiler-corpus-witness.axl", "parser_source_paths")
+load("./lib/process.axl", "capture", "check")
+
+_COMPILER = "packages/vesper-compiler/src/"
+_EOF_TEST = "if parse_at(p, eof_kind()) {\n        p\n"
+_EARLY_RETURN = "if !parse_at(p, eof_kind()) {\n        p\n"
+_STORE = "syntax_write_4(root, i, value);"
+_ZERO_STORE = "syntax_write_4(root, i, 0);"
+_REGION_PREFIX = "$region:"
+_HIR = "parser-driver"
+_FRAGMENT = "parser-driver-source.lean"
+_MEMORY = {"name": "SyntaxMemory", "label": None, "args": []}
+_REGION = {"name": "Region", "label": "r", "args": []}
+_RESETS = ["syntax_token_count_cell", "syntax_node_count_cell", "syntax_diag_count_cell",
+           "syntax_name_count_cell", "syntax_open_node_cell", "syntax_legacy_code_cell", "syntax_bound_count_cell"]
+
+def _call(name, *args):
+    return ("call", name, tuple(args))
+
+def _field(name, field):
+    return ("field", name, field)
+
+def _expr(node):
+    k = node["kind"]
+    if "Name" in k:
+        return k["Name"]
+    if "Literal" in k:
+        v = k["Literal"]
+        return v["Int"] if "Int" in v else v["Bool"]
+    if "Tuple" in k and not k["Tuple"]:
+        return ("unit",)
+    if "Field" in k:
+        v, member = k["Field"]
+        return _field(_expr(v), member)
+    if "Struct" in k:
+        s = k["Struct"]
+        return (s["name"], tuple([(name, _expr(expr)) for name, expr in s["fields"]]))
+    if "Unary" in k:
+        operator, value = k["Unary"]
+        return (operator, _expr(value))
+    if "Binary" in k:
+        op, a, b = k["Binary"]
+        return (op, _expr(a), _expr(b))
+    call = k["Call"]
+    if call["types"] or any([a["pass"] != "In" for a in call["args"]]):
+        fail("Unsupported typed parser call")
+    return _call(call["callee"]["kind"]["Name"], *[_expr(a["expr"]) for a in call["args"]])
+
+def _only(node):
+    body = node["kind"]["Block"]
+    if body["statements"]:
+        fail("Unexpected parser statement before return")
+    return body["tail"]
+
+def _binding(stmt):
+    binding = stmt["Let"]
+    return binding["pat"]["kind"]["Bind"], binding["value"]
+
+def _sequence(expr, cursor):
+    if expr == cursor:
+        return []
+    op, name, args = expr
+    if op != "call":
+        fail("Unsupported cursor expression")
+    if name == "parse_open" and args[1:] == (_call("item_node"),):
+        action = ".openItem"
+    elif name == "syntax_issue" and args[1:] == (_call("expected_declaration_message"),):
+        action = ".issue"
+    elif name in ("parse_item", "parse_close", "parse_bump") and len(args) == 1:
+        action = {"parse_item": ".parseItem", "parse_close": ".closeItem", "parse_bump": ".bump"}[name]
+    else:
+        fail("Unsupported parser loop call " + name)
+    return _sequence(args[0], cursor) + [action]
+
+def _recursion(block, cursor):
+    op, name, args = _expr(_only(block))
+    if op != "call" or name != "parse_items" or len(args) != 1:
+        fail("Unsupported parse_items tail")
+    return _sequence(args[0], cursor)
+
+def _loop(f):
+    p = f["params"][0]["name"]
+    branch = _only(f["body"])["kind"]["If"]
+    cond = _expr(branch["condition"])
+    eof = _call("parse_at", p, _call("eof_kind"))
+    if cond not in (eof, ("!", eof)) or _expr(_only(branch["then"])) != p:
+        fail("Unsupported parse_items EOF guard")
+    block = branch["otherwise"]["kind"]["Block"]
+    (bound,) = block["statements"]
+    q, value = _binding(bound)
+    if q in (p, "parse_items", "syntax_issue", "parse_bump"):
+        fail("Unsupported parse_items shadowing")
+    item = _sequence(_expr(value), p)
+    retry = block["tail"]["kind"]["If"]
+    if _expr(retry["condition"]) != ("==", _field(q, "pos"), _field(p, "pos")):
+        fail("Unsupported parse_items progress check")
+    phases = [item, _recursion(retry["then"], q), _recursion(retry["otherwise"], q)]
+    return "⟨%s, %s⟩" % ("false" if cond == eof else "true", ", ".join(["[" + ", ".join(p) + "]" for p in phases]))
+
+def _identity(handler):
+    ret = handler["ret"]
+    return ret["name"] == "return" and len(ret["pats"]) == 1 and _expr(ret["body"]) == ret["pats"][0]["kind"]["Bind"]
+
+def _installed(f):
+    (consume,) = f["params"]
+    if f["effects"]["tail"] != None or consume["pass"] != "Sink" or consume["ty"]["Function"]["params"]:
+        fail("Unsupported syntax_run callback")
+    region = _only(f["body"])["kind"]["Handle"]
+    # The HIR encodes a lexical region as a labeled Region handler with no
+    # operation arms and a compiler-generated identity return binder.
+    if region["effect"] != _REGION or region["state"] != None or region["ops"] or not _identity(region) or not region["ret"]["pats"][0]["kind"]["Bind"].startswith(_REGION_PREFIX):
+        fail("Unsupported parser region scope")
+    body = region["body"]["kind"]["Block"]
+    (allocation,) = body["statements"]
+    root, init = _binding(allocation)
+    if root == consume["name"] or _expr(init) != _call("syntax_directory"):
+        fail("The syntax handler must allocate its directory inside the region")
+    handler = body["tail"]["kind"]["Handle"]
+    if handler["effect"] != _MEMORY or handler["state"] != None or not _identity(handler) or _expr(_only(handler["body"])) != _call(consume["name"]):
+        fail("The syntax handler must run the original callback")
+    arms = {op["name"]: op for op in handler["ops"]}
+    if len(handler["ops"]) != 2 or sorted(arms.keys()) != ["read", "write"]:
+        fail("Unexpected syntax handler arm")
+    read, write = arms["read"], arms["write"]
+    index, resume = [p["kind"]["Bind"] for p in read["pats"]]
+    if len({n: True for n in [index, resume, root, "syntax_read_4"]}) != 4 or _expr(read["body"]) != _call(resume, _call("syntax_read_4", root, index)):
+        fail("Unsupported syntax read continuation")
+    index, value, resume = [p["kind"]["Bind"] for p in write["pats"]]
+    if len({n: True for n in [index, value, resume, root, "syntax_write_4"]}) != 5:
+        fail("Ambiguous syntax write continuation")
+    write_body = write["body"]["kind"]["Block"]
+    (store,) = write_body["statements"]
+    put = _expr(store["Expr"])
+    if _expr(write_body["tail"]) != _call(resume, ("unit",)) or put not in (_call("syntax_write_4", root, index, value), _call("syntax_write_4", root, index, 0)):
+        fail("Unsupported syntax write arguments or resume")
+    word = "value" if put[2][-1] == value else "0"
+    return "⟨fun root i => ParserSparse.read storeDepth root i.val, fun root i value => ParserSparse.write storeDepth root i.val %s⟩" % word
+
+def _public(methods):
+    # Preserve complete call operands in the launcher, metadata reset,
+    # lex/grammar handoff, trailing writes, and both result branches.
+    launch = _only(methods["parse_tree_main"]["body"])
+    for name in ["ArithOverflow", "Diag"]:
+        h = launch["kind"]["Handle"]
+        if h["effect"] != {"name": "Fail", "label": None, "args": [{"Named": [name, []]}]} or h["state"] != None or not _identity(h):
+            fail("Unexpected parser entry handler")
+        (arm,) = h["ops"]
+        err, resume = [p["kind"]["Bind"] for p in arm["pats"]]
+        wanted = _call("overflow_result") if name == "ArithOverflow" else _call("diag_code", err)
+        if arm["name"] != "raise" or err == resume or _expr(arm["body"]) != wanted:
+            fail("Unexpected parser failure continuation")
+        launch = _only(h["body"])
+    if _expr(launch) != _call("syntax_run", "parse_build"):
+        fail("Production parser entry no longer installs syntax_run around parse_build")
+    body = methods["parse_build"]["body"]["kind"]["Block"]
+    statements = body["statements"]
+    if len(statements) != len(_RESETS) + 4 or [_expr(s["Expr"]) for s in statements[:len(_RESETS)]] != [_call("syntax_put", _call(cell), 0) for cell in _RESETS]:
+        fail("Unexpected parse_build initialization")
+    ignored, lex = _binding(statements[-4])
+    p, items = _binding(statements[-3])
+    sig = _call("syntax_sig", 0)
+    cursor = ("ParseCursor", (("pos", 0), ("cur", _call("syntax_tok", sig)), ("h", _call("offset_basis")),
+                              ("nostruct", False), ("rows", False), ("bounds", False), ("depth", 0),
+                              ("index", sig), ("token_pos", 0), ("row_head", 0), ("value_head", 0)))
+    if ignored == p or _expr(lex) != _call("syntax_lex") or _expr(items) != _call("parse_items", _call("parse_open", cursor, _call("module_node"))):
+        fail("Unsupported lexer-to-grammar handoff")
+    end = _call("source_len")
+    count = _call("syntax_cell", _call("syntax_token_count_cell"))
+    if _expr(statements[-2]["Expr"]) != _call("syntax_attach", _field(p, "token_pos"), ("-", count, 1)) or _expr(statements[-1]["Expr"]) != _call("syntax_close", end):
+        fail("Unsupported parse_build final writes")
+    ret = body["tail"]["kind"]["If"]
+    diag = _call("syntax_cell", _call("syntax_diag_count_cell"))
+    err = _call("encode", _call("syntax_cell", _call("syntax_legacy_code_cell")), _call("syntax_cell", ("+", _call("syntax_diag_base"), _call("syntax_diag_start_field"))))
+    digest = _call("digest", _call("mix", _call("mix", _field(p, "h"), _call("cst_close_tag")), end))
+    if _expr(ret["condition"]) != (">", diag, 0) or _expr(_only(ret["then"])) != err or _expr(_only(ret["otherwise"])) != digest:
+        fail("Unsupported parse_build return")
+
+def _methods(ctx, root, work, vesper, source):
+    unit, hir = [work + "/" + _HIR + ext for ext in [".ves", ".json"]]
+    ctx.std.fs.write(unit, source)
+    capture(ctx, vesper, ["check", unit, "--json"], root)
+    check(ctx, vesper, ["emit", unit, "--emit", "hir", "--no-opt", "-o", hir], root)
+    wanted = ["parse_tree_main", "parse_build", "parse_items", "syntax_run"]
+    return {i["Function"]["name"]: i["Function"] for i in json.decode(ctx.std.fs.read_to_string(hir))["items"]
+            if "Function" in i and i["Function"]["name"] in wanted}
+
+def lower_parser_driver(ctx, root, work, vesper):
+    paths = parser_source_paths(ctx, root)
+    source = "\n".join([ctx.std.fs.read_to_string(root + "/" + p) for p in paths])
+    if source.count(_EOF_TEST) != 1 or source.count(_STORE) != 1:
+        fail("Ambiguous parser mutation")
+    methods = _methods(ctx, root, work, vesper, source)
+    _public(methods)
+    actual = _loop(methods["parse_items"])
+    handler = _installed(methods["syntax_run"])
+    # Mutations affect disjoint functions; both are typechecked in this unit.
+    changed = _methods(ctx, root, work, vesper, source.replace(_EOF_TEST, _EARLY_RETURN).replace(_STORE, _ZERO_STORE))
+    bad_loop = _loop(changed["parse_items"])
+    bad_write = _installed(changed["syntax_run"])
+    code = """namespace ParserSource
+open Vesper Vesper.ParserDriverExecution
+abbrev storeDepth := 4
+abbrev Addr := Fin syntax_buffer_cells.toInt.toNat
+noncomputable def handler : Handler (ParserSparse.Page storeDepth) Addr := %s
+noncomputable def wrongWrite : Handler (ParserSparse.Page storeDepth) Addr := %s
+def items : Driver := %s
+def earlyReturn : Driver := %s
+end ParserSource
+""" % (handler, bad_write, actual, bad_loop)
+    file = work + "/" + _FRAGMENT
+    ctx.std.fs.write(file, code)
+    return dict(input_paths = paths + [".aspect/parser-driver-flow.axl", ".aspect/compiler-corpus-witness.axl"],
+                source_file = _FRAGMENT, generated_lean_blob = capture(ctx, "git", ["hash-object", "--", file], root).strip(),
+                mutations = [dict(old = _EOF_TEST.strip(), replacement = _EARLY_RETURN.strip()), dict(old = _STORE, replacement = _ZERO_STORE)])

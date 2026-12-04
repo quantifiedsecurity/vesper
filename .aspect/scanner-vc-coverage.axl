@@ -1,0 +1,149 @@
+"""Measure the packaged verifier on the production scanner's generated Lean propositions."""
+
+load("./lib/bazel_exec.axl", "executable")
+load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
+load("./lib/strict-json.axl", "decode_object")
+load("./lib/verify-coverage.axl", "run_shipped_verdict")
+
+_COMPILER = "packages/vesper-compiler/src/"
+_GENERATOR = "tests/fixtures/self_host/parser_eof.rs"
+_GENERATOR_TEST = "parser_token_frame::eof::scanner_bounds_and_eof_follow_from_the_typed_package"
+_GENERATED_NAMESPACE = "Vesper.ParserEof.Source"
+_EXPORTER = "lean/ScannerVCExport.lean"
+_EXPECTED_CONDITIONS = 306
+_EXPECTED_FUNCTIONS = 33
+_DECLARATION = "private theorem "
+_UNSUPPORTED = "unsupported-translation"
+_VERIFIED = "verified"
+
+# Check binder order, precedence, integer subtraction and negation, hypotheses,
+# and a rejected type against independently written expected source.
+_TRANSLATION_CHECK = """import ScannerVCExport
+set_option linter.unusedVariables false
+private theorem bounds (x y : Int) (base : x ≥ -1) (step : y = x - 1) : y < x := by omega
+private theorem branches (n p : Int) (b : Prop) (h : n > p ∧ ¬b) :
+    (b → p ≠ -1) ∧ p + 1 ≤ n := by
+  constructor
+  · exact fun hb => False.elim (h.2 hb)
+  · omega
+private theorem constants : 15 ≠ 70 := by decide
+private theorem unsupported (x : Nat) : x = x := rfl
+private theorem unsupportedPremise (x : Int) (_ : x * x = 0) : x = x := rfl
+#export_scanner_vc bounds
+#export_scanner_vc branches
+#export_scanner_vc constants
+#export_scanner_vc unsupported
+#export_scanner_vc unsupportedPremise
+"""
+
+def _unit(row):
+    clauses = ["requires " + text for text in row["requires"]] + ["ensures " + row["ensures"]]
+    return "@proof fn %s(%s)\n%s\n{}\n" % (row["name"], ", ".join(row["parameters"]), "\n".join(clauses))
+
+def _emit(ctx, root, work, lean, name, code):
+    file = work + "/" + name + ".lean"
+    ctx.std.fs.write(file, code)
+    lines = capture(ctx, lean, ["--root=" + work, "-DwarningAsError=true", file], root, {"LEAN_PATH": work})
+    return [decode_object(line) for line in lines.splitlines() if line.strip()]
+
+def _test(ctx, root, work, wasmtime, cli, lean):
+    bounds, branches, constants, unsupported, premise = _emit(ctx, root, work, lean, "Controls", _TRANSLATION_CHECK)
+    if (bounds != dict(name = "bounds", parameters = ["x0:Int", "x1:Int"], requires = ["x0 >= -1", "x1 == x0 - 1"], ensures = "x1 < x0") or
+        branches != dict(name = "branches", parameters = ["x0:Int", "x1:Int", "x2:bool"], requires = ["x0 > x1 && !x2"], ensures = "(x2 ==> x1 != -1) && x1 + 1 <= x0") or
+        constants != dict(name = "constants", parameters = [], requires = [], ensures = "15 != 70") or
+        unsupported != dict(name = "unsupported", unsupported = "unsupported parameter type") or
+        premise != dict(name = "unsupportedPremise", unsupported = "unsupported constant HMul.hMul")):
+        fail("Unexpected translation of scanner coverage controls: " + str((bounds, branches, constants, unsupported, premise)))
+    control = _unit(bounds)
+    if run_shipped_verdict(ctx, work, wasmtime, cli, control, "control.ves")["status"] != _VERIFIED:
+        fail("The packaged verifier did not certify the integer control")
+    wrong = control.replace("ensures x1 < x0", "ensures x1 >= x0")
+    refuted = run_shipped_verdict(ctx, work, wasmtime, cli, wrong, "control.ves")
+    if refuted["status"] != "refuted" or refuted.get("code") != "E0701":
+        fail("The packaged verifier did not refute the reversed postcondition")
+
+def _condition_rows(ctx, root, work, lean, binary):
+    certificate = work + "/scan.lean"
+    env = {"VESPER_EOF_CERTIFICATE": certificate}
+    if binary:
+        result = capture(ctx, binary, ["--exact", _GENERATOR_TEST], root, env)
+    else:
+        result = capture(ctx, "cargo", ["test", "--locked", "-p", "vesper", "--test", "self_host_parse", "--", "--exact", _GENERATOR_TEST], root, env)
+    if "test " + _GENERATOR_TEST + " ... ok" not in result.splitlines():
+        fail("The production scanner generator did not run")
+    source = ctx.std.fs.read_to_string(certificate)
+    names = [line.removeprefix(_DECLARATION).partition(" ")[0] for line in source.splitlines() if line.startswith(_DECLARATION)]
+    if len(names) != _EXPECTED_CONDITIONS or len({n: True for n in names}) != len(names):
+        fail("Scanner VC count or identifiers changed; version the measurement denominator")
+    end = "end " + _GENERATED_NAMESPACE
+    if not source.endswith(end + "\n") or not source.startswith("import Std\n"):
+        fail("Unexpected scanner certificate structure")
+    # Elaborate and recheck the actual declarations, then visit their types
+    # in the namespace in which the generator declared them private.
+    code = "import ScannerVCExport\n" + source.removesuffix(end + "\n")
+    code += "\n".join(["#export_scanner_vc " + n for n in names] + [end, ""])
+    rows = _emit(ctx, root, work, lean, "ScanAndExport", code)
+    if [r["name"] for r in rows] != names:
+        fail("Exported VCs differ from the original generated declarations")
+    return rows, certificate
+
+def _measure(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    args = [root_path(ctx.std.env.current_dir(), p) for p in ctx.args.tool_args]
+    if len(args) > 2:
+        fail("Expected an optional packaged CLI and optional matching scanner test binary")
+    cli = args[0] if args else executable(ctx, root, "//:cli_wasm")
+    lean = ctx.std.env.var("VESPER_LEAN") or (ctx.std.fs.try_read_to_string(root + "/.ci-lean-path") or "").strip() or "lean"
+    version = ctx.std.fs.read_to_string(root + "/lean-toolchain").strip().rpartition(":v")[2]
+    if not version or capture(ctx, lean, ["--version"], root).partition("version ")[2].partition(",")[0] != version:
+        fail("Use the pinned Lean toolchain for the scanner export")
+    wasmtime = capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
+    work = scratch_dir(ctx, "scanner-vc-coverage-")
+    ctx.std.fs.create_dir_all(work + "/home")
+    cli_blob = capture(ctx, "git", ["hash-object", "--no-filters", "--", cli], root).strip()
+    if not cli.endswith(".cwasm"):
+        compiled = work + "/cli.cwasm"
+        check(ctx, wasmtime, ["compile", cli, "-o", compiled], root)
+        cli = compiled
+    check(ctx, lean, ["--root=lean", "-DwarningAsError=true", "-o", work + "/ScannerVCExport.olean", _EXPORTER], root)
+    _test(ctx, root, work, wasmtime, cli, lean)
+    rows, certificate = _condition_rows(ctx, root, work, lean, args[1] if len(args) == 2 else None)
+    outcomes = {}
+    functions = {}
+    reasons = {}
+    for row in rows:
+        name = row["name"]
+        function, _, number = name.rpartition("_")
+        statuses = functions.setdefault(function, [])
+        if int(number) != len(statuses):
+            fail("Nonconsecutive path number: " + name)
+        if "unsupported" in row:
+            status = _UNSUPPORTED
+            reasons[name] = row["unsupported"]
+        else:
+            report = run_shipped_verdict(ctx, work, wasmtime, cli, _unit(row), "condition.ves")
+            status = report["status"]
+        outcomes[status] = outcomes.get(status, 0) + 1
+        statuses.append(status)
+    if len(functions) != _EXPECTED_FUNCTIONS:
+        fail("Scanner function count changed; version the measurement denominator")
+    sources = capture(ctx, "git", ["ls-files", "--"] + [
+        _COMPILER + s + ".ves" for s in ["lexer", "cursor", "types_items", "expressions", "driver", "parse_*", "syntax_*"]
+    ], root).splitlines()
+    sources.extend([_GENERATOR, "tests/fixtures/self_host/driver.rs", "tests/fixtures/self_host/parser_token_frame.rs",
+                    "tests/self_host_parse.rs", _EXPORTER, ".aspect/scanner-vc-coverage.axl", ".aspect/lib/verify-coverage.axl"])
+    ctx.std.io.stdout.write(json.encode(dict(
+        schema = "vesper.production-scanner-vcs/1", functions = functions, outcomes = outcomes,
+        denominator = len(rows), verified = outcomes.get(_VERIFIED, 0), unsupported_reasons = reasons,
+        certificate_blob = capture(ctx, "git", ["hash-object", "--", certificate], root).strip(), cli_blob = cli_blob,
+        generator_binary_blob = capture(ctx, "git", ["hash-object", "--no-filters", "--", args[1]], root).strip() if len(args) == 2 else None,
+        source_blobs = {p: capture(ctx, "git", ["hash-object", "--", p], root).strip() for p in sources},
+    )) + "\n")
+    return 0
+
+measure_scanner_vcs = task(
+    kind = "measure-scanner-vcs", group = ["ci"],
+    summary = "Measure certified native coverage of generated production scanner VCs",
+    implementation = _measure,
+    args = {"tool_args": args.trailing_var_args(description = "Optional packaged CLI and matching self_host_parse test binary.")},
+)

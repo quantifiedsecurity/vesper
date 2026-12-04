@@ -3,14 +3,16 @@
 // equality compares those values in the ghost model without calling an Eq
 // implementation. Check the ordinary function before applying this rule.
 use self::boolean_contract::{
-    Parser, Report, advance, erase_span, kind, spells, take_word, unlocated
+    Parser, Report, advance, erase_span, kind, spells, take_word, unlocated, words
 };
 use self::pact_contract::symbol;
 use self::slice_word::SLICE;
 use self::word_contract::RESULT_NAME;
-use @vesper/coma::contract::{INVALID, REFUTED, VERIFIED};
+use @vesper/coma::contract::{check_with_receipts, INVALID, REFUTED, VERIFIED};
+use @vesper/coma::recipe::{formula_new, atom, branch, assertion, assume};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
 use @vesper/check-lower-input::lowered_from_source;
-use @vesper/place-ir::PoolKind;
+use @vesper/place-ir::{PoolKind, dump_program};
 use @vesper/front::kinds::{k_eof, k_lower, k_upper};
 use @vesper/front::lex::{token_end};
 use @vesper/front::util::{w32};
@@ -46,12 +48,73 @@ fn constructor(inout p: Parser, in src: Slice[u8]) -> bool {
     take_word(inout p, in src, in OPTION) && take_word(inout p, in src, in "::")
 }
 
-fn arms(
+copy struct ReadClaim {
+    in_bounds: bool,
+    expected: Origin,
+    start: u64,
+    end: u64
+}
+
+fn index_bound(inout p: Parser, in src: Slice[u8], index: u32, slice: u32) -> Option[bool] {
+    if value_name(inout p, in src) != Option::Some(index) {
+        return Option::None;
+    }
+    let inside = take_word(inout p, in src, in "<");
+    if (!inside && !take_word(inout p, in src, in ">="))
+        || value_name(inout p, in src) != Option::Some(slice)
+        || !words(inout p, in src, in ". len ( )")
+    {
+        return Option::None;
+    }
+    Option::Some(inside)
+}
+
+fn read_claim(
     inout p: Parser,
     in src: Slice[u8],
+    index: u32,
+    slice: u32,
     in values: ChunkSeq[u32],
-    in_bounds: bool
-) -> Option[Origin] {
+    pre: Option[bool]
+) -> Option[ReadClaim] {
+    let start = w32(in p.tokens.start, p.pos);
+    if !take_word(inout p, in src, in POST) {
+        return Option::None;
+    }
+    let inside = match pre {
+        Option::Some(bound) => bound,
+        Option::None => {
+            if !take_word(inout p, in src, in "(") {
+                return Option::None;
+            }
+            let bound = index_bound(inout p, in src, index, slice)?;
+            if !words(inout p, in src, in ") == >") {
+                return Option::None;
+            }
+            bound
+        },
+    };
+    if !take_word(inout p, in src, in RESULT_NAME) || !words(inout p, in src, in "= ~ =") {
+        return Option::None;
+    }
+    let selected = value_name(inout p, in src)?;
+    let expected = if selected == slice && inside {
+        if !take_word(inout p, in src, in "[")
+            || value_name(inout p, in src) != Option::Some(index)
+            || !take_word(inout p, in src, in "]")
+        {
+            return Option::None;
+        }
+        Origin::Element
+    } else if contains(in values, selected) {
+        Origin::Argument(selected)
+    } else {
+        return Option::None;
+    };
+    Option::Some(ReadClaim { in_bounds: inside, expected: expected, start: start, end: p.last_end })
+}
+
+fn arms(inout p: Parser, in src: Slice[u8], in values: ChunkSeq[u32]) -> Option[(Origin, Origin)] {
     let mut hit: Option[Origin] = Option::None;
     let mut miss: Option[Origin] = Option::None;
     while constructor(inout p, in src) {
@@ -91,10 +154,52 @@ fn arms(
             break;
         }
     }
-    if hit == Option::None || miss == Option::None {
-        return Option::None;
-    }
-    if in_bounds { hit } else { miss }
+    Option::Some((hit?, miss?))
+}
+
+// Observe each distinct value origin through the same arbitrary Boolean
+// predicate. Under the stated bound the match selects its corresponding
+// arm. Equal observations for all predicates give ghost value equality.
+fn read_obligation(
+    hit: Origin,
+    miss: Origin,
+    wanted: Origin,
+    in_bounds: bool,
+    budget: u64,
+    inout receipts: Receipts
+) -> Option[u64] {
+    let mut f = formula_new();
+    let guard = atom(inout f)?;
+    let expected = atom(inout f)?;
+    let found = if hit == wanted {
+        expected
+    } else {
+        atom(inout f)?
+    };
+    let absent = if miss == wanted {
+        expected
+    } else if miss == hit {
+        found
+    } else {
+        atom(inout f)?
+    };
+    let actual = if in_bounds {
+        branch(inout f, guard, found, absent)?
+    } else {
+        branch(inout f, guard, absent, found)?
+    };
+    let forward = assume(inout f, actual, expected)?;
+    let backward = assume(inout f, expected, actual)?;
+    let equal = assertion(inout f, forward, backward)?;
+    Option::Some(check_with_receipts(
+        in f.tags,
+        in f.a,
+        in f.b,
+        guard,
+        equal,
+        budget,
+        inout receipts
+    ))
 }
 
 pub fn check(
@@ -103,7 +208,9 @@ pub fn check(
     in name: Str,
     all: bool,
     emit: bool,
-    inout output: ChunkSeq[u8]
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts
 ) -> Option[Report] {
     let public = take_word(inout p, in src, in "pub");
     if !take_word(inout p, in src, in "fn") || kind(in p) != k_lower() {
@@ -168,35 +275,17 @@ pub fn check(
         return Option::None;
     }
     let start = w32(in p.tokens.start, p.pos);
-    if !take_word(inout p, in src, in PRE) || value_name(inout p, in src) != Option::Some(index) {
-        return Option::None;
+    let pre = if take_word(inout p, in src, in PRE) {
+        Option::Some(index_bound(inout p, in src, index, slice)?)
+    } else {
+        Option::None
+    };
+    let mut claims = ChunkSeq::new[ReadClaim]();
+    while spells(in p, in src, in POST) {
+        claims.push(read_claim(inout p, in src, index, slice, in values, pre)?);
     }
-    let in_bounds = take_word(inout p, in src, in "<");
-    if (!in_bounds && !take_word(inout p, in src, in ">="))
-        || value_name(inout p, in src) != Option::Some(slice)
-    {
-        return Option::None;
-    }
-    if !(take_word(inout p, in src, in ".")
-        && take_word(inout p, in src, in "len")
-        && take_word(inout p, in src, in "(")
-        && take_word(inout p, in src, in ")"))
-    {
-        return Option::None;
-    }
-    let post = w32(in p.tokens.start, p.pos);
-    if !take_word(inout p, in src, in POST) || !take_word(inout p, in src, in RESULT_NAME) {
-        return Option::None;
-    }
-    if !(take_word(inout p, in src, in "=")
-        && take_word(inout p, in src, in "~")
-        && take_word(inout p, in src, in "="))
-    {
-        return Option::None;
-    }
-    let wanted = value_name(inout p, in src)?;
     let end = p.last_end;
-    if !contains(in values, wanted)
+    if claims.len() == 0
         || !take_word(inout p, in src, in "{")
         || !take_word(inout p, in src, in "match")
         || value_name(inout p, in src) != Option::Some(slice)
@@ -215,7 +304,7 @@ pub fn check(
     {
         return Option::None;
     }
-    let returned = arms(inout p, in src, in values, in_bounds)?;
+    let (hit, miss) = arms(inout p, in src, in values)?;
     if !take_word(inout p, in src, in "}")
         || !take_word(inout p, in src, in "}")
         || kind(in p) != k_eof()
@@ -241,13 +330,29 @@ pub fn check(
             {
                 return Option::Some(unlocated(INVALID));
             }
+            if receipts.enabled {
+                let mut ir = ChunkSeq::new[u8]();
+                dump_program(in l.program, in l.ctx.types, in l.ctx.names, inout ir);
+                bind_program(inout receipts, in ir.as_slice());
+            }
         },
         Option::None => return Option::Some(unlocated(INVALID)),
     }
     // Both guards are inhabited (i=0, length 1 or 0). Independent value
     // origins can differ at T=bool, including the Some payload vs an argument.
-    if returned != Origin::Argument(wanted) {
-        return Option::Some(Report { status: REFUTED, start: post, end: end });
+    for claim in claims {
+        let returned = if claim.in_bounds { hit } else { miss };
+        let status = if receipts.enabled {
+            read_obligation(hit, miss, claim.expected, claim.in_bounds, budget, inout receipts)
+                .unwrap_or(INVALID)
+        } else if returned == claim.expected {
+            VERIFIED
+        } else {
+            REFUTED
+        };
+        if status != VERIFIED {
+            return Option::Some(Report { status: status, start: claim.start, end: claim.end });
+        }
     }
     if emit {
         output.extend(in erased.as_slice());

@@ -733,30 +733,71 @@ theorem normal_insert_counts {cmp : K → K → Ordering} (laws : Laws cmp)
       rfl
     simp [insertCascade, Appended, absent]
 
--- A valid logical arena selects one of the four clauses of the modeled
--- execution. This classification is independent of allocator availability.
-theorem classify_insert {cmp : K → K → Ordering} (laws : Laws cmp)
+-- At the leaf the production driver reads the key and value ID from the
+-- same occupied slot. Use the row selected by this descent, including the
+-- past-end and unequal-key cases, before choosing replacement or growth.
+noncomputable def occupiedSlot (cmp : K → K → Ordering) (s : ArenaState K V)
+    (leaf : Leaf) (key : K) : Option Slot :=
+  let a := physical s.kids s.seps s.data.leaves.row
+  let pos := insertSlot cmp s leaf key
+  match (a.keys leaf)[pos]? with
+  | some stored => if cmp stored key = .eq then some (a.values leaf pos) else none
+  | none => none
+
+-- Run all four branches on the arena representation. An absent route is
+-- possible on malformed inputs, so the dispatcher returns an outer Option.
+noncomputable def executeInsert (cmp : K → K → Ordering) (s : ArenaState K V)
+    (key : K) (value : V) : Option (ArenaState K V × Option V) :=
+  match s.tree with
+  | none => some (freshRoot s key value, none)
+  | some t => do
+    let (fs, leaf) ← BTreeArenaPath.route cmp s.seps key s.height t
+    match occupiedSlot cmp s leaf key with
+    | some slot => return ({ s with data := { s.data with vals := s.data.vals.setIfInBounds slot value } },
+        s.data.vals[slot]?)
+    | none =>
+      if (s.data.leaves.row leaf).length < BTreePropagation.rowCapacity then
+        return (insertLeaf cmp s t key value, none)
+      else
+        return (insertCascade cmp s fs leaf key value, none)
+
+theorem execute_insert_return {cmp : K → K → Ordering} (laws : Laws cmp)
     (before : ArenaState K V) (key : K) (value : V) (was : WellFormed cmp before) :
-    ∃ after returned, InsertReturn cmp before key value after returned := by
+    ∃ after returned, executeInsert cmp before key value = some (after, returned) ∧
+      InsertReturn cmp before key value after returned := by
   cases top : before.tree with
-  | none => exact ⟨_, _, .empty top⟩
+  | none => exact ⟨_, _, by simp [executeInsert, top], .empty top⟩
   | some t =>
     have old : AllocatedRoot cmp before.data before.kids before.seps before.height t
         before.leafLimit before.branchLimit := by simpa [WellFormed, top] using was
+    obtain ⟨fs, leaf, routed, path⟩ := BTreeArenaPath.descend_for_insert laws old.valid.layout key
+    have picked : pickedLeaf cmp before t key = leaf :=
+      (BTreeComposition.path_matches_descent cmp
+        (BTreeArenaPath.selected_descent path old.valid.layout old.valid.physical.1.exactRows)).1
+    have position : occupiedSlot cmp before leaf key = foundSlot cmp before t key := by
+      rw [← picked]
+      rfl
     cases query : foundSlot cmp before t key with
-    | some slot => exact ⟨_, _, .found top query⟩
+    | some slot =>
+      exact ⟨_, _, by simp [executeInsert, top, routed, position, query], .found top query⟩
     | none =>
-      by_cases room : (before.data.leaves.row (pickedLeaf cmp before t key)).length <
-          BTreePropagation.rowCapacity
-      · exact ⟨_, _, .short top query room⟩
+      by_cases room : (before.data.leaves.row leaf).length < BTreePropagation.rowCapacity
+      · exact ⟨_, _, by simp [executeInsert, top, routed, position, query, room],
+          .short top query (picked.symm ▸ room)⟩
       · have located : pickedLeaf cmp before t key ∈ leaves t :=
           (unsplit_layout laws old.valid.physical.1 old.valid.layout (pickedLeaf cmp before t key)
             (key, before.data.vals.size) 0 rfl).1
         have cap := old.valid.physical.2.reachableLeaves.fits _ located
         have full : (before.data.leaves.row (pickedLeaf cmp before t key)).length =
-            BTreePropagation.rowCapacity := by omega
-        obtain ⟨fs, leaf, path⟩ := BTreeArenaPath.select_path laws old.valid.layout key
-        exact ⟨_, _, .full top query full path⟩
+            BTreePropagation.rowCapacity := by rw [picked] at cap ⊢; omega
+        exact ⟨_, _, by simp [executeInsert, top, routed, position, query, room],
+          .full top query full path⟩
+
+theorem classify_insert {cmp : K → K → Ordering} (laws : Laws cmp)
+    (before : ArenaState K V) (key : K) (value : V) (was : WellFormed cmp before) :
+    ∃ after returned, InsertReturn cmp before key value after returned := by
+  obtain ⟨after, returned, _, run⟩ := execute_insert_return laws before key value was
+  exact ⟨after, returned, run⟩
 
 theorem insert_observations_agree {cmp : K → K → Ordering} (laws : Laws cmp)
     {before a b : ArenaState K V} {key : K} {value : V} {x y : Option V}
@@ -782,5 +823,39 @@ theorem normal_insert_contract {cmp : K → K → Ordering} (laws : Laws cmp)
     after.data.vkeys.size = before.data.vkeys.size + inserted := by
   obtain ⟨valid, previous, all⟩ := normal_insert_return laws was run
   exact ⟨valid, previous, all, normal_insert_counts laws was run⟩
+
+-- The public clauses observe keys by walking from cursor_first to the end.
+def CursorEntries (s : ArenaState K V) (observed : List (Pair K)) : Prop :=
+  match s.tree with
+  | none => observed = []
+  | some t =>
+    let first := BTreeArenaCursor.firstLeaf (physical s.kids s.seps s.data.leaves.row).kid
+      (nodeId (root t)) s.height
+    ∃ cursor, BTreeArenaCursor.Settle s.data.leaves.row s.data.leaves.forward (some first) 0 cursor ∧
+      BTreeArenaCursor.Walk s.data.leaves.row s.data.leaves.forward cursor observed
+
+theorem execute_insert_contract {cmp : K → K → Ordering} (laws : Laws cmp)
+    (before : ArenaState K V) (key : K) (value : V) (was : WellFormed cmp before) :
+    ∃ after returned, executeInsert cmp before key value = some (after, returned) ∧
+      WellFormed cmp after ∧ returned = get cmp before key ∧
+      (∀ q, get cmp after q = if cmp key q = .eq then some value else get cmp before q) ∧
+      (∃ observed, CursorEntries after observed) ∧
+      ∀ observed, CursorEntries after observed → BTreeComposition.Ordered cmp observed := by
+  obtain ⟨after, returned, exec, run⟩ := execute_insert_return laws before key value was
+  obtain ⟨valid, previous, bindings, _⟩ := normal_insert_contract laws was run
+  refine ⟨after, returned, exec, valid, previous, bindings, ?_⟩
+  cases top : after.tree with
+  | none => simp [CursorEntries, top, BTreeComposition.Ordered]
+  | some t =>
+    have ready : AllocatedRoot cmp after.data after.kids after.seps after.height t
+        after.leafLimit after.branchLimit := by simpa [WellFormed, top] using valid
+    obtain ⟨cursor, settled, walk, unique⟩ := root_cursor_agrees ready.valid
+    simp only [CursorEntries, top]
+    refine ⟨⟨_, cursor, settled, walk⟩, ?_⟩
+    intro observed ⟨start, first, walks⟩
+    have same := BTreeArenaCursor.settle_unique first settled
+    subst start
+    rw [unique observed walks]
+    exact ready.valid.physical.2.reachableLeaves.ordered
 
 end Vesper.BTreeArenaContract

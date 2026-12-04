@@ -120,4 +120,134 @@ theorem attach_range (first count : Nat) (cells : Cells)
           exact ⟨i,by omega,by omega,c⟩
       simp only [attached, same, openNode, header, next, ite_eq_right head]
 
+
+
+-- Closing the module changes only its end offset and the open-node
+-- header. In particular this last write cannot change a token owner.
+theorem close_module_frame (cells : Cells) (last : Int64)
+    (openModule : cells syntax_open_node_cell = 1)
+    (noParent : cells (syntax_node_base + syntax_parent_field) = 0)
+    (validEnd : 0 ≤ last) :
+    syntax_close (m := Memory) last cells = some ((), fun j =>
+      if j = syntax_open_node_cell then 0
+      else if j = syntax_node_base + syntax_end_field then last else cells j) := by
+  have valueOK := Int64.not_lt.mpr validEnd
+  have headRead : syntax_cell (m := Memory) syntax_open_node_cell cells = some (1, cells) := by
+    change some (cells syntax_open_node_cell, cells) = _
+    rw [openModule]
+  simp only [syntax_close, Bind.bind, StateT.bind]
+  rw [headRead]
+  dsimp
+  have writeEnd : syntax_put (m := Memory) (syntax_node_base + syntax_end_field) last cells =
+      some ((), fun j => if j = syntax_node_base + syntax_end_field then last else cells j) := by
+    simp (config := { decide := true }) [syntax_put, Effect_SyntaxMemory.write, valueOK,
+      StateT.bind, Bind.bind]
+    rfl
+  change (syntax_put (m := Memory) (syntax_node_base + syntax_end_field) last cells).bind _ = _
+  rw [writeEnd]
+  dsimp
+  change (syntax_put (m := Memory) syntax_open_node_cell (cells (syntax_node_base + syntax_parent_field)) _).bind _ = _
+  rw [noParent]
+  rfl
+
+def tokenCell (i field : Nat) : Int64 :=
+  syntax_token_base + Int64.ofNat i * syntax_token_cells + Int64.ofNat field
+
+private theorem token_address {i field : Nat} (row : i < syntax_token_budget.toInt.toNat)
+    (column : field < syntax_token_cells.toInt.toNat) :
+    (tokenCell i field).toInt = 16 + (i : Int) * 4 + field := by
+  change i < 65537 at row
+  change field < 4 at column
+  have val := Int64.toInt_ofNat_of_lt (n := 16 + i * 4 + field) (by omega)
+  simp only [Int64.ofNat_add, Int64.ofNat_mul] at val
+  exact_mod_cast val
+
+private theorem owner_address {i : Nat} (hi : i < syntax_token_budget.toInt.toNat) :
+    (ownerCell i).toInt = 16 + (i : Int) * 4 + 3 :=
+  token_address (field := syntax_parent_field.toInt.toNat) hi (by decide)
+
+-- This is the exact successful poststate of the final attachment followed
+-- by syntax_close in parse_build. A change to either write is visible here.
+noncomputable def finish (first count : Nat) (cells : Cells) (last : Int64) : Option (Unit × Cells) := do
+  let (_, mid) ← «syntax_attach$fuel» (m := Memory) (count+1)
+    (Int64.ofNat first) (Int64.ofNat (first+count)) cells
+  syntax_close (m := Memory) last mid
+
+theorem parse_build_final_writes (first count : Nat) (cells : Cells) (last : Int64)
+    (bound : first + count ≤ syntax_token_budget.toInt.toNat)
+    (openModule : cells syntax_open_node_cell = 1)
+    (noParent : cells (syntax_node_base + syntax_parent_field) = 0) (validEnd : 0 ≤ last) :
+    finish first count cells last =
+    some ((), fun j => if j = syntax_open_node_cell then 0
+      else if j = syntax_node_base + syntax_end_field then last
+      else attached first count cells j) := by
+  rw [finish, attach_range first count cells bound (by rw [openModule]; decide)]
+  change syntax_close (m := Memory) last (attached first count cells) = _
+  apply close_module_frame _ _ _ _ validEnd
+  · have miss : ¬ ∃ i, first ≤ i ∧ i < first + count ∧ syntax_open_node_cell = ownerCell i := by
+      rintro ⟨i, _, hi, eq⟩
+      exact owner_not_header i (Nat.lt_of_lt_of_le hi bound) eq
+    simpa only [attached, ite_eq_right miss] using openModule
+  · have miss : ¬ ∃ i, first ≤ i ∧ i < first + count ∧
+          syntax_node_base + syntax_parent_field = ownerCell i := by
+      rintro ⟨i, _, hi, eq⟩
+      have upper := Nat.lt_of_lt_of_le hi bound
+      have address := owner_address upper
+      have high := congrArg Int64.toInt eq
+      change (270003 : Int) = _ at high
+      change i < 65537 at upper
+      omega
+    simpa only [attached, ite_eq_right miss] using noParent
+
+-- The abstract trailing-attachment observation used by normal_parse_build
+-- is the physical owner column. The count and all three token data columns
+-- retain their contents, including in the final EOF row.
+theorem parse_build_token_frame (first count : Nat) (cells final : Cells) (last : Int64)
+    (bound : first + count ≤ syntax_token_budget.toInt.toNat)
+    (openModule : cells syntax_open_node_cell = 1)
+    (noParent : cells (syntax_node_base + syntax_parent_field) = 0) (validEnd : 0 ≤ last)
+    (returned : finish first count cells last = some ((), final)) :
+    final syntax_token_count_cell = cells syntax_token_count_cell ∧
+    ∀ i field, i < syntax_token_budget.toInt.toNat → field < syntax_token_cells.toInt.toNat →
+      final (tokenCell i field) =
+        if first ≤ i ∧ i < first+count ∧ field = syntax_parent_field.toInt.toNat
+        then 1 else cells (tokenCell i field) := by
+  rw [parse_build_final_writes first count cells last bound openModule noParent validEnd] at returned
+  have replacement := congrArg Prod.snd (Option.some.inj returned)
+  dsimp only at replacement
+  rw [← replacement]
+  constructor
+  · have misses : ¬ ∃ i, first ≤ i ∧ i < first+count ∧ syntax_token_count_cell = ownerCell i := by
+      rintro ⟨i, _, hi, atCount⟩
+      have address := owner_address (Nat.lt_of_lt_of_le hi bound)
+      have equal := congrArg Int64.toInt atCount
+      change (0 : Int) = _ at equal
+      omega
+    simp (config := { decide := true }) [attached, misses]
+  · intro i field row column
+    have loc := token_address row column
+    have rowLimit : i < 65537 := row
+    have colLimit : field < 4 := column
+    have header : tokenCell i field ≠ syntax_open_node_cell := by
+      intro eq
+      have atHeader := congrArg Int64.toInt eq
+      change _ = (4 : Int) at atHeader
+      omega
+    have nodeEnd : tokenCell i field ≠ syntax_node_base + syntax_end_field := by
+      intro eq
+      have atEnd := congrArg Int64.toInt eq
+      change _ = (270002 : Int) at atEnd
+      omega
+    have same : (∃ k, first ≤ k ∧ k < first+count ∧ tokenCell i field = ownerCell k) ↔
+        first ≤ i ∧ i < first+count ∧ field = syntax_parent_field.toInt.toNat := by
+      constructor
+      · rintro ⟨k, lo, hi, equal⟩
+        have location := owner_address (Nat.lt_of_lt_of_le hi bound)
+        have matchCell := congrArg Int64.toInt equal
+        change first ≤ i ∧ i < first+count ∧ field = 3
+        omega
+      · rintro ⟨lo, hi, rfl⟩
+        exact ⟨i, lo, hi, rfl⟩
+    simp [attached, header, nodeEnd, same, openModule]
+
 end ParserAttachment

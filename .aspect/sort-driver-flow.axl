@@ -1,0 +1,199 @@
+"""Replay both public generic sort entries and the stable two-buffer scheduler."""
+
+load("./sort-driver-source.axl", "check_sort_source")
+load("./lib/collection-flow.axl", "event", "read_collection_hir", "replay_method")
+load("./lib/process.axl", "capture", "scratch_dir")
+
+_PACKAGE = "packages/vesper-std/sort"
+_NAMESPACE = "vesper_2std__sort__"
+_UNIT = {"Tuple": []}
+_WORD = {"Named": ["u64", []]}
+_ITEM = {"Named": ["T", []]}
+_SLICE = {"Named": ["Slice", [_ITEM]]}
+_COPY = [{"name": "T", "row": False, "bound": "Copy"}]
+_SORT_PARAM = (_SLICE, "Inout", "s")
+_RUN = "stable__const$RUN"
+_ALLOCATE = "ChunkSeq::with_capacity"
+_MIN_SORT_LENGTH = 2
+_INSERTION_CUTOFF = 16
+_RETURN = event("return", ["()"])
+_MUTATIONS = [
+    ("unstable", "quick(inout s, 0, n, depth_limit(n));", "quick(inout s, 1, n, depth_limit(n));", "unstable__sort"),
+    ("stable", "lo = hi;\n    };\n    if n <= RUN", "lo = n;\n    };\n    if n <= RUN", "stable__stable_sort"),
+    ("stable", "if in_scratch {\n        s.try_copy_from", "if !in_scratch {\n        s.try_copy_from", "stable__merge_runs"),
+    ("unstable", "hi = p;\n", "hi = after;\n", "unstable__quick"),
+]
+
+def _branch(expr, choice):
+    return event("branch", [expr], choice)
+
+def _inout(place):
+    return ("Inout", place)
+
+def _quick_paths():
+    head = [event("loop head", result = [("start", "lo"), ("end", "hi"), ("budget", "limit")])]
+    size = ("-", "hi", "lo")
+    short = ("<=", size, _INSERTION_CUTOFF)
+    limits = ["lo", "hi", "limit"]
+    frame = [_inout("s"), "lo", "hi"]
+    cases = {"short": head + [_branch(short, True), event("unstable__insertion", frame), event("exit loop", limits), _RETURN]}
+    large = head + [_branch(short, False)]
+    empty = ("==", "limit", 0)
+    cases["depth exhausted"] = large + [_branch(empty, True), event("unstable__heapsort", frame), event("exit loop", limits), _RETURN]
+    mid = ("+", "lo", (">>", size, 1))
+    start = large + [
+        _branch(empty, False), event("unstable__median3", [_inout("s"), "lo", mid, ("-", "hi", 1)]),
+        event("unstable__swap_at", [_inout("s"), "lo", mid]), event(".try_get", ["s", "lo"], "head"),
+    ]
+    remaining = ("-", "limit", 1)
+    for present in (True, False):
+        pivot = "split" if present else "lo"
+        after = ("+", pivot, 1)
+        prepare = [event("match", ["head"], ("Option::Some", "value") if present else "Option::None")]
+        if present:
+            prepare.append(event("unstable__partition_at", frame + ["value"], pivot))
+        for left in (True, False):
+            recurse = ["lo", pivot] if left else [after, "hi"]
+            resume = [after, "hi"] if left else ["lo", pivot]
+            label = ("pivot" if present else "missing read") + (" / left first" if left else " / right first")
+            cases[label] = start + prepare + [
+                _branch(("<", ("-", pivot, "lo"), ("-", "hi", after)), left),
+                event("unstable__quick", [_inout("s")] + recurse + [remaining]),
+                event("continue loop", resume + [remaining]),
+            ]
+    return cases
+
+def _cases():
+    length = event(".len", ["s"], "n")
+    quick = {}
+    for large in (False, True):
+        events = [length, _branch((">=", "n", _MIN_SORT_LENGTH), large)]
+        if large:
+            events += [event("unstable__depth_limit", ["n"], "limit"),
+                       event("unstable__quick", [_inout("s"), 0, "n", "limit"])]
+        quick["quick" if large else "trivial"] = events + [_RETURN]
+    stable = {"trivial": [length, _branch(("<", "n", _MIN_SORT_LENGTH), True), _RETURN]}
+    entry = [length, _branch(("<", "n", _MIN_SORT_LENGTH), False), event("loop head", result = [(0, "lo")])]
+    run = event(_RUN, result = "RUN")
+    stable["insert next run"] = entry + [
+        _branch(("<", "lo", "n"), True), run, event("stable__run_end", ["lo", "RUN", "n"], "hi"),
+        event("unstable__insertion", [_inout("s"), "lo", "hi"]), event("continue loop", ["hi"]),
+    ]
+    done = entry + [_branch(("<", "lo", "n"), False), event("exit loop", ["lo"]), run]
+    stable["one run"] = done + [_branch(("<=", "n", "RUN"), True), _RETURN]
+    large = done + [_branch(("<=", "n", "RUN"), False), event(".try_get", ["s", 0], "head")]
+    stable["scratch initializer"] = large + [
+        event("match", ["head"], ("Option::Some", "first")), run,
+        event("stable__merge_runs", [_inout("s"), "n", "RUN", "first"]), _RETURN,
+    ]
+    stable["missing head"] = large + [event("match", ["head"], "Option::None"), _RETURN]
+
+    pass_head = [event("loop head", result = [(0, "lo")])]
+    passes = {
+        "pair and advance": pass_head + [
+            _branch(("<", "lo", "n"), True),
+            event("stable__run_end", ["lo", "width", "n"], "mid"),
+            event("stable__run_end", ["mid", "width", "n"], "hi"),
+            event("stable__merge", ["src", _inout("dst"), "lo", "mid", "hi"]),
+            event("continue loop", ["hi"]),
+        ],
+        "complete": pass_head + [_branch(("<", "lo", "n"), False), event("exit loop", ["lo"]), _RETURN],
+    }
+
+    merge = {}
+    head = [
+        event(_ALLOCATE, ["n"], "new sequence"), event(".resize", ["new sequence", "n", "first"]),
+        event("loop head", result = [("new sequence", "scratch"), ("run", "width"), (False, "in scratch")]),
+    ]
+    for in_scratch in (False, True):
+        pass_args = [("slice", "scratch"), _inout("s")] if in_scratch else ["s", _inout("scratch view")]
+        inner = [_branch(("<", "width", "n"), True), _branch("in scratch", in_scratch)]
+        if not in_scratch:
+            inner.append(event(".as_slice_mut", ["scratch"], "scratch view"))
+        merge["pass to slice" if in_scratch else "pass to scratch"] = head + inner + [
+            event("stable__pass", pass_args + ["n", "width"]),
+            event("stable__run_end", ["width", "width", "n"], "next width"),
+            event("continue loop", ["scratch", "next width", ("!", "in scratch")]),
+        ]
+        done = head + [_branch(("<", "width", "n"), False),
+                       event("exit loop", ["scratch", "width", "in scratch"]), _branch("in scratch", in_scratch)]
+        if in_scratch:
+            done.append(event(".try_copy_from", ["s", 0, ("slice", "scratch")]))
+        merge["copy back" if in_scratch else "already in slice"] = done + [_RETURN]
+    return {
+        "unstable__sort": ([_SORT_PARAM], quick),
+        "unstable__quick": ([_SORT_PARAM] + [(_WORD, "In", name) for name in ["start", "end", "budget"]], _quick_paths()),
+        "stable__stable_sort": ([_SORT_PARAM], stable),
+        "stable__pass": ([(_SLICE, "In", "src"), (_SLICE, "Inout", "dst"), (_WORD, "In", "n"), (_WORD, "In", "width")], passes),
+        "stable__merge_runs": ([_SORT_PARAM, (_WORD, "In", "n"), (_WORD, "In", "run"), (_ITEM, "In", "first")], merge),
+    }
+
+def _replay(hir):
+    functions = {item["Function"]["name"]: item["Function"] for item in hir["items"] if "Function" in item}
+    run = functions[_NAMESPACE + _RUN]
+    # stableSort_contract is parametric in every positive initial width.
+    body = run["body"]["kind"]["Block"]
+    width = body["tail"]["kind"]["Literal"]["Int"]
+    if width <= 0 or run["params"] or run["generics"] or run["result"] != _WORD or body["statements"] or run["effects"] != {"instances": [], "tail": None}:
+        fail("Expected a positive, constant u64 initial run width")
+    checked = []
+    for name, (params, paths) in _cases().items():
+        module, local = name.split("__")
+        fq = _NAMESPACE + module + "__" + local.replace("_", "_1")
+        f = functions[fq]
+        bounds = [b for b in hir["trait_bounds"] if b["owner"] == fq]
+        if len(bounds) != 1 or bounds[0]["param"] != "T" or bounds[0]["trait_ref"]["name"] != "Ord" or bounds[0]["trait_ref"]["package"] != None or bounds[0]["trait_ref"]["args"] or f["result"] != _UNIT:
+            fail("Unexpected generic sort signature for " + name)
+        if name in ["unstable__sort", "stable__stable_sort"] and fq not in hir["public_items"]:
+            fail("Missing public sort entry: " + name)
+        for path, events in paths.items():
+            mismatch = replay_method(f, params, events, {}, _NAMESPACE, generics = _COPY, builtins = {_ALLOCATE: [_ITEM]})
+            if mismatch:
+                return checked, name, path, mismatch
+            checked.append(name + ": " + path)
+    return checked, "", "", ""
+
+def check_sort_driver_flow(ctx, root, compiled_models, vesper, lean):
+    package = root + "/" + _PACKAGE
+    hir = read_collection_hir(ctx, root, vesper, package)
+    checked, method, path, mismatch = _replay(hir)
+    if mismatch:
+        fail("Sort driver %s / %s: %s" % (method, path, mismatch))
+    work = scratch_dir(ctx, "sort-driver-")
+    check_dir = work + "/sort"
+    ctx.std.fs.create_dir_all(check_dir + "/src")
+    # Keep the temporary package's imports bound to the same production dependencies.
+    manifest = ctx.std.fs.read_to_string(package + "/Loom.toml")
+    ctx.std.fs.write(check_dir + "/Loom.toml", manifest.replace('path = "../', 'path = "' + root + '/packages/vesper-std/'))
+    for entry in ctx.std.fs.read_dir(package + "/src"):
+        if entry.is_file and entry.path.endswith(".ves"):
+            ctx.std.fs.copy(package + "/src/" + entry.path, check_dir + "/src/" + entry.path)
+    controls = []
+    mutants = {}
+    for module, old, new, expected in _MUTATIONS:
+        path = "/src/" + module + ".ves"
+        live = ctx.std.fs.read_to_string(package + path)
+        if len(live.split(old)) != 2:
+            fail("Expected a unique sort mutation site: " + old)
+        ctx.std.fs.write(check_dir + path, live.replace(old, new))
+        mutant = read_collection_hir(ctx, root, vesper, check_dir)
+        _, name, branch, mismatch = _replay(mutant)
+        if not mismatch or name != expected:
+            fail("Sort driver admitted mutation: " + new)
+        mutants[name] = mutant
+        controls.append(dict(method = name, path = branch, mismatch = mismatch, original = old, replacement = new))
+        ctx.std.fs.write(check_dir + path, live)
+    paths = [_PACKAGE + "/src/" + module + ".ves" for module in ("stable", "unstable")]
+    old, new = "s.try_set(j, xi);", "s.try_set(j, xj);"
+    path = "/src/unstable.ves"
+    live = ctx.std.fs.read_to_string(package + path)
+    if len(live.split(old)) != 2:
+        fail("Expected a unique partition exchange")
+    ctx.std.fs.write(check_dir + path, live.replace(old, new))
+    partition_mutant = read_collection_hir(ctx, root, vesper, check_dir)
+    controls.append(dict(method = "unstable__partition_at", theorem = "Vesper.SortDriverSource.duplicated_payload_rejected",
+                         original = old, replacement = new))
+    source = check_sort_source(ctx, root, compiled_models, lean, hir, mutants["unstable__sort"], mutants["stable__stable_sort"], partition_mutant)
+    return dict(paths = checked, mutations = controls, extracted = source,
+                source_blobs = {p: capture(ctx, "git", ["hash-object", "--", p], root).strip() for p in paths},
+                representation = "type-checked generic package HIR before optimization")

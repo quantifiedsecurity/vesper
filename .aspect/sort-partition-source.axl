@@ -1,0 +1,183 @@
+"""Lower the two scans and the caller's actual writes in generic partition_at."""
+
+_NAMESPACE = "vesper_2std__sort__unstable__"
+_LT = _NAMESPACE + "lt"
+_T = {"Named": ["T", []]}
+_WORD = {"Named": ["u64", []]}
+_SLICE = {"Named": ["Slice", [_T]]}
+_GENERICS = [{"name": "T", "bound": "Copy", "row": False}]
+_LEAN_ORDER = {"Less": ".lt", "Equal": ".eq", "Greater": ".gt"}
+
+def _method(hir, local, types, out):
+    owner = _NAMESPACE + local.replace("_", "_1")
+    (method,) = [i["Function"] for i in hir["items"] if i.get("Function", {}).get("name") == owner]
+    bounds = [b for b in hir["trait_bounds"] if b["owner"] == owner]
+    if (method["generics"] != _GENERICS or method["result"] != out or method["effects"] != {"instances": [], "tail": None} or
+        [(p["pass"], p["ty"]) for p in method["params"]] != types or any([p["projections"] for p in method["params"]]) or
+        len(bounds) != 1 or bounds[0]["param"] != "T" or bounds[0]["trait_ref"]["name"] != "Ord" or
+        bounds[0]["trait_ref"]["package"] != None or bounds[0]["trait_ref"]["args"]):
+        fail("Unexpected signature in generic " + local)
+    return method
+
+def _call(term):
+    call = term["Call"]
+    if call["types"] or any([a["pass"] != "In" for a in call["args"]]):
+        fail("Unexpected mode or type arguments in partition")
+    return call["callee"]["kind"], [a["expr"]["kind"] for a in call["args"]]
+
+def _expr(term, env):
+    if "Name" in term:
+        return env[term["Name"]]
+    if "Literal" in term:
+        if "Bool" in term["Literal"]:
+            return "true" if term["Literal"]["Bool"] else "false"
+        return str(term["Literal"]["Int"])
+    if "Unary" in term:
+        op, x = term["Unary"]
+        if op != "!":
+            fail("Unknown unary partition expression")
+        return "(!%s)" % _expr(x["kind"], env)
+    if "Binary" in term:
+        op, a, b = term["Binary"]
+        return "(%s %s %s)" % (_expr(a["kind"], env), {">=": "≥", "<": "<", ">": ">", "<=": "≤"}[op], _expr(b["kind"], env))
+    target, args = _call(term)
+    values = [_expr(x, env) for x in args]
+    if "Name" in target:
+        name = target["Name"]
+        if name in env:
+            fail("Indirect partition call")
+        if name == _LT and len(values) == 2:
+            return "(selectedLess cmp %s %s)" % tuple(values)
+        if len(values) == 2 and values[1] == "1":
+            return "(%s %s)" % ({"wrapping_add": "successor", "wrapping_sub": "predecessor"}[name], values[0])
+        fail("Unsupported direct partition call")
+    base, name = target["Field"]
+    receiver = _expr(base["kind"], env)
+    if name == "try_get" and receiver == "s" and len(values) == 1:
+        return "(get %s)" % values[0]
+    if name == "unwrap_or" and len(values) == 1:
+        return "(%s.getD %s)" % (receiver, values[0])
+    if name == "cmp" and len(values) == 1:
+        return "(cmp %s %s)" % (receiver, values[0])
+    fail("Unsupported partition projection: " + name)
+
+def _lt(hir):
+    f = _method(hir, "lt", [("In", _T)] * 2, {"Named": ["bool", []]})
+    body = f["body"]["kind"]["Block"]
+    match = body["tail"]["kind"]["Match"]
+    if body["statements"] or len(match["arms"]) != 2:
+        fail("Expected Boolean comparison over the selected Ord")
+    env = {p["name"]: n for p, n in zip(f["params"], ["a", "b"])}
+    patterns = []
+    for pattern, value in match["arms"]:
+        kind = pattern["kind"]
+        if kind == "Wild":
+            arm = "_"
+        else:
+            ctor = kind["Constructor"]
+            if ctor["fields"] or ctor["named"]:
+                fail("Unexpected ordering payload")
+            arm = _LEAN_ORDER[ctor["name"]]
+        patterns.append("| %s => %s" % (arm, _expr(value["kind"], env)))
+    return "match %s with %s" % (_expr(match["value"]["kind"], env), " ".join(patterns))
+
+def _exprs(block):
+    return [s["Expr"]["kind"] for s in block["statements"]] + ([block["tail"]["kind"]] if block["tail"] != None else [])
+
+def _break_guard(term, env):
+    branch = term["If"]
+    if branch["otherwise"] != None or _exprs(branch["then"]["kind"]["Block"]) != [{"Break": None}]:
+        fail("Expected a conditional exit from a partition loop")
+    return _expr(branch["condition"]["kind"], env)
+
+def _scan(terms, env, index, cached):
+    if not terms:
+        return ".more %s %s" % (env[index], env[cached])
+    node = terms[0]
+    if "Assign" in node:
+        op, place, rhs = node["Assign"]
+        name = place["kind"]["Name"]
+        if op != "=" or name not in [index, cached]:
+            fail("Unexpected partition scan write")
+        env[name] = _expr(rhs["kind"], env)
+        return _scan(terms[1:], env, index, cached)
+    cond = _break_guard(node, env)
+    head = ".stop %s %s" % (env[index], env[cached])
+    return "if %s then %s else %s" % (cond, head, _scan(terms[1:], env, index, cached))
+
+def _writes(terms, env):
+    view = "view"
+    for term in terms:
+        target, args = _call(term)
+        receiver, method = target["Field"]
+        if method != "try_set" or _expr(receiver["kind"], env) != "s" or len(args) != 2:
+            fail("Expected a write to the input slice")
+        view = "(write n %s %s %s)" % (view, _expr(args[0], env), _expr(args[1], env))
+    return view
+
+def _blocks(hir):
+    f = _method(hir, "partition_at", [("Inout", _SLICE), ("In", _WORD), ("In", _WORD), ("In", _T)], _WORD)
+    body = f["body"]["kind"]["Block"]
+    env = {p["name"]: n for p, n in zip(f["params"], ["s", "lo", "hi", "pivot"])}
+    code = body["statements"]
+    names = []
+    for index, stmt in enumerate(code[:5]):
+        binding = stmt["Let"]
+        name = binding["pat"]["kind"]["Bind"]
+        if name in env or binding.get("mutable", False) != (index != 0):
+            fail("Unsupported partition register binding")
+        names.append(name)
+        env[name] = _expr(binding["value"]["kind"], env)
+    initial = "(" + ", ".join([env[name] for name in names]) + ")"
+    last, i, j, xi, xj = names
+    elems = _exprs(code[5]["Expr"]["kind"]["Loop"]["kind"]["Block"])
+    env.update({last: "last", i: "i", j: "j", xi: "xi", xj: "xj"})
+    left = _scan(_exprs(elems[0]["Loop"]["kind"]["Block"]), dict(env), i, xi)
+    right = _scan(_exprs(elems[1]["Loop"]["kind"]["Block"]), dict(env), j, xj)
+    cross = _break_guard(elems[2], env)
+    resume = _writes(elems[3:], env)
+    finish = _writes([s["Expr"]["kind"] for s in code[6:]], env)
+    pivot_slot = _expr(body["tail"]["kind"], env)
+    return initial, left, right, "if %s then .done %s %s else .more %s" % (cross, finish, pivot_slot, resume)
+
+def partition_source(hir, mutant):
+    initial, left, right, update = _blocks(hir)
+    _, _, _, bad = _blocks(mutant)
+    return """
+open SortPartitionSource
+def selectedLess (cmp : α → α → Ordering) (a b : α) : Bool := %s
+theorem comparator_dictionary (cmp : α → α → Ordering) : selectedLess cmp = SortPartitionSource.lt cmp := by
+  funext a b
+  cases h : cmp a b <;> simp [selectedLess, SortPartitionSource.lt, h]
+
+def registers (lo hi : Nat) (pivot : α) : Nat × Nat × Nat × α × α := %s
+def ops (cmp : α → α → Ordering) : Ops α := {
+  left := fun get pivot last i xi => %s
+  right := fun get pivot j _xj => %s
+  update := fun n view lo i j pivot xi xj => %s
+}
+theorem partition_blocks (cmp : α → α → Ordering) : ops cmp = reference cmp := by
+  simp only [ops, comparator_dictionary]
+  rfl
+theorem partition_registers (lo hi : Nat) (pivot : α) :
+    registers lo hi pivot = (predecessor hi, lo, hi, pivot, pivot) := rfl
+def PartitionReturn (cmp : α → α → Ordering) (n lo hi : Nat) (view out : Nat → α) (p : Nat) :=
+  let (last, i, j, xi, xj) := registers lo hi (view lo)
+  SortPartitionSource.Returns (ops cmp) n lo last (view lo) view i j xi xj out p
+
+theorem partition_normal_return {cmp : α → α → Ordering} (laws : Lawful cmp)
+    {n lo hi p : Nat} {view out : Nat → α} (active : lo + 1 < hi)
+    (fits : hi ≤ n) (word : n < UInt64.size) (h : PartitionReturn cmp n lo hi view out p) :
+    lo ≤ p ∧ p < hi ∧ out p = view lo ∧ Permutes lo hi view out ∧
+      (∀ k, lo ≤ k → k < p → cmp (out k) (view lo) ≠ .gt) ∧
+      (∀ k, p < k → k < hi → cmp (view lo) (out k) ≠ .gt) := by
+  simp only [PartitionReturn, partition_registers, partition_blocks,
+    predecessor_in_range (by omega : 0 < hi) (by omega : hi < UInt64.size)] at h
+  exact partition _ (partition_refines laws h rfl (Nat.le_refl _) (by omega) (by omega)
+    (Nat.le_refl _) fits word) (Nat.le_refl _) (Nat.le_refl _) rfl (by intros; omega) (by intros; omega)
+
+def duplicatedWrite (n : Nat) (view : Nat → Nat) (lo i j : Nat) (pivot _xi xj : Nat) : Commit Nat := %s
+theorem duplicated_payload_rejected :
+    (match duplicatedWrite 3 id 0 1 2 0 1 2 with | .more v => v 2 | .done _ _ => 0) ≠
+    (match (ops compare).update 3 id 0 1 2 0 1 2 with | .more v => v 2 | .done _ _ => 0) := by decide
+""" % (_lt(hir), initial, left, right, update, bad)

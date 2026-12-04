@@ -1,0 +1,99 @@
+"""The control and argument equations replayed by CheckerCalleeExecution."""
+
+# Keep sequencing as well as dataflow. An eagerly evaluated binding can
+# abort even if the caller discards its value.
+def _term(node):
+    k = node["kind"]
+    if "Block" in k:
+        b = k["Block"]
+        t = _term(b["tail"])
+        for statement in reversed(b["statements"]):
+            local = statement["Let"]
+            t = ("let", local["pat"]["kind"]["Bind"], _term(local["value"]), t)
+        return t
+    if "If" in k:
+        cond = k["If"]
+        return ("if", _term(cond["condition"]), _term(cond["then"]), _term(cond["otherwise"]))
+    if "Binary" in k:
+        op, x, y = k["Binary"]
+        return (op, _term(x), _term(y))
+    if "Field" in k:
+        obj, field = k["Field"]
+        return (".", _term(obj), field)
+    if "Literal" in k:
+        lit = k["Literal"]
+        return lit["Int"] if "Int" in lit else ("bool", lit["Bool"])
+    if "Name" in k:
+        return k["Name"]
+    call = k["Call"]
+    if call["types"] or any([a["pass"] != "In" for a in call["args"]]):
+        fail("Unsupported generic or mutated argument in checker traversal")
+    return (call["callee"]["kind"]["Name"],) + tuple([_term(a["expr"]) for a in call["args"]])
+
+def _bindings(values, tail):
+    for name, value in reversed(values):
+        tail = ("let", name, value, tail)
+    return tail
+
+def _eqs():
+    t, f = ("bool", True), ("bool", False)
+    abyte, bbyte = ("source_byte", "a"), ("source_byte", "b")
+    a1, b1 = ("+", "a", 1), ("+", "b", 1)
+    a0, aend = (".", "a", "start"), (".", "a", "end")
+    b0, bend = (".", "b", "start"), (".", "b", "end")
+    alen, blen = ("-", aend, a0), ("-", bend, b0)
+    eof = ("==", ("c_kind", "at"), ("eof_kind",))
+    decl = ("c_decl", "at")
+    kind, name = (".", "d", "kind"), (".", "d", "name")
+    end, start = (".", "d", "end"), (".", "d", "start")
+    struct = ("==", kind, ("struct_kind",))
+    adt = ("||", struct, ("==", kind, ("enum_kind",)))
+    eligible = ("||", ("==", kind, "kind"), ("&&", ("==", "kind", ("c_any_adt_kind",)), adt))
+    query = ("if", adt, ("c_any_adt_kind",), kind)
+    later = ("||", ("==", (".", "last", "kind"), ("eof_kind",)), ("c_less", "last", name))
+    better = ("if", ("<", "best", 0), t, ("c_less", name, (".", ("c_decl", "best"), "name")))
+    nextBest = ("if", ("&&", ("&&", "eligible", "later"), "better"), start, "best")
+    report = ("c_error", ("c_e_reserved_type",), (".", "other", "start"), (".", "other", "end"))
+    duplicate = _bindings([("other", ("c_decl", "duplicate"))], report)
+    find = ("if", ("&&", eligible, ("c_name", name, "name")), start, ("c_find", "name", "kind", end))
+    choose = _bindings([
+        ("d", decl), ("eligible", eligible), ("later", later), ("better", better),
+    ], ("c_next_decl", "last", "kind", end, nextBest))
+    reserve = _bindings([
+        ("d", decl),
+        ("reserved", ("c_reserved_decl", "d")),
+        ("duplicate", ("c_find", name, query, end)),
+        ("valid", ("if", (">=", "duplicate", 0), duplicate, 0)),
+    ], ("c_validate_decls", end))
+    compare_equal = ("if", ("!=", abyte, bbyte), f, ("c_equal_bytes", a1, b1, ("-", "n", 1)))
+    compare_less = ("if", ("==", abyte, bbyte), ("c_less_bytes", a1, "ae", b1, "be"), ("<", abyte, bbyte))
+    eqs = {
+        "next_sig": (("i",), _bindings([("t", ("lex_at", "i"))],
+            ("if", ("is_trivia", (".", "t", "kind")), ("next_sig", (".", "t", "end")), "t"))),
+        "c_token": (("at",), ("next_sig", "at")),
+        "c_kind": (("at",), (".", ("c_token", "at"), "kind")),
+        "c_next": (("at",), (".", ("c_token", "at"), "end")),
+        "c_equal_bytes": (("a", "b", "n"), ("if", ("==", "n", 0), t, compare_equal)),
+        "c_less_bytes": (("a", "ae", "b", "be"), ("if", ("==", "a", "ae"), ("!=", "b", "be"), ("if", ("==", "b", "be"), f, compare_less))),
+        "c_name": (("a", "b"), ("&&", ("==", alen, blen), ("c_equal_bytes", a0, b0, alen))),
+        "c_less": (("a", "b"), ("c_less_bytes", a0, aend, b0, bend)),
+        "c_find": (("name", "kind", "at"), ("if", eof, -1, _bindings([("d", decl)], find))),
+        "c_next_decl": (("last", "kind", "at", "best"), ("if", eof, "best", choose)),
+        "c_validate_decls": (("at",), ("if", eof, 0, reserve)),
+    }
+    after = ("c_next", (".", "d", "body"))
+    for fn, selector, validator in [
+        ("c_validate_adts", "c_any_adt_kind", ("if", struct, ("c_validate_fields", after, t, "d"), ("c_validate_variants", after, "d"))),
+        ("c_functions", "fn_kind", ("c_function", "d")),
+    ]:
+        chosen = ("c_next_decl", "last", (selector,), 0, -1)
+        next = _bindings([("d", decl), ("valid", validator)], (fn, name))
+        eqs[fn] = (("last",), _bindings([("at", chosen)], ("if", ("<", "at", 0), 0, next)))
+    return eqs
+
+def first_callee_mismatch(methods):
+    for name, (params, equation) in _eqs().items():
+        method = methods[name]
+        if tuple([arg["name"] for arg in method["params"]]) != params or _term(method["body"]) != equation:
+            return name
+    return None

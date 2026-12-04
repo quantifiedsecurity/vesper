@@ -34,7 +34,7 @@ structure Memory where
   owner : Nat → Nat
   diagnostics : Nat
 
-private def attach (m : Memory) (lo hi id : Nat) : Memory :=
+def attach (m : Memory) (lo hi id : Nat) : Memory :=
   { m with owner := fun k => if lo ≤ k ∧ k < hi then id else m.owner k }
 
 private def claim (m : Memory) (k : Nat) : Prop := m.diagnostics > 0 ∨ m.owner k > 1
@@ -141,6 +141,17 @@ private theorem bounded_cursors {t e s u eof} (run : Run t e s u) (last : e eof 
         have ne := mt (congrArg e) (show e _ ≠ e eof by rw [live,last]; decide)
         omega
       · exact bounds _ old
+
+theorem cursor_start_bounded {t e owners diags first out c eof}
+    (last : e eof = true) (nontrivia : t eof = false) (initial : Significant t 0 first)
+    (grammar : Run t e ⟨⟨owners, diags⟩, [⟨0, first⟩], [], 0⟩ out)
+    (returnedCursor : c ∈ out.cursors) : c.first ≤ eof := by
+  have inv : invariant t ⟨⟨owners, diags⟩, [⟨0, first⟩], [], 0⟩ :=
+    ⟨by simpa [certified] using initial, by simp, by simp⟩
+  have sig := ((run_preserves grammar inv).1 c returnedCursor).1
+  have index := bounded_cursors grammar last nontrivia
+    (by simpa using significant_bounded initial (Nat.zero_le eof) nontrivia) c returnedCursor
+  exact Nat.le_trans (skipped sig).1 index
 
 -- A nonnegative parse_build return took the no-diagnostics branch. Its
 -- last attachment, done under the module root, covers trailing trivia only.

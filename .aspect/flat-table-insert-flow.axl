@@ -1,6 +1,7 @@
-"""Check generic FlatTable lookup and insertion against the physical probe model."""
+"""Check generic FlatTable mutation and lookup against the physical probe model."""
 
 load("./lib/collection-flow.axl", "event", "read_collection_hir", "replay_method")
+load("./flat-table-source.axl", "check_flat_source")
 load("./lib/process.axl", "capture")
 
 _PACKAGE = "packages/vesper-std/collections"
@@ -72,6 +73,79 @@ def _probe():
         "equal key": some + [event("branch", ["equal"], True), event("exit loop", ["i"]), event("return", ["i"])],
     }
 
+def _remove():
+    hole = ("-", "word", 1)
+    last = ("-", "size", 1)
+    paths = {"miss": _find() + [_branch("==", "slot", "sentinel", True), event("return", [_NONE])]}
+    hit = _find() + [
+        _branch("==", "slot", "sentinel", False),
+        event("at", [_slice("slots"), "slot", 1], "word"),
+        _sentinel(), event(".try_set", ["self.slots", "slot", "sentinel"]),
+        event("write field", ["self.tombs", ("+", "self.tombs", 1)]),
+        event(".len", ["self.keys"], "size"),
+    ]
+    for move in (True, False):
+        steps = hit + [_branch("!=", hole, last, move)]
+        if move:
+            steps.extend([
+                event("at", [_slice("hashes"), last, 0], "tail hash"),
+                event(".slot_of", ["self", "tail hash", ("+", last, 1)], "tail slot"),
+                event(".try_set", ["self.slots", "tail slot", ("+", hole, 1)]),
+                event(".try_set", ["self.hashes", hole, "tail hash"]),
+            ])
+        paths["move tail" if move else "pop tail"] = steps + [
+            event("move_last_key", [("Inout", "self.keys"), hole, last]),
+            event(".pop", ["self.hashes"]),
+            event("remove_binding", [("Inout", "self.vals"), hole, last], "previous"),
+            event("return", ["previous"]),
+        ]
+    return paths
+
+def _slot_of():
+    head = [event("loop head", result = [(("&", "hash", "self.mask"), "i")]),
+            event("at", [_slice("slots"), "i", _EMPTY], "word")]
+    stop = ("||", ("==", "word", "wanted"), ("==", "word", _EMPTY))
+    return {
+        "found or empty": head + [event("branch", [stop], True), event("exit loop", ["i"]), event("return", ["i"])],
+        "next slot": head + [event("branch", [stop], False), event("continue loop", [("&", ("+", "i", 1), "self.mask")])],
+    }
+
+def _place():
+    head = [event("loop head", result = [(("&", "hash", "self.mask"), "i")]),
+            event("at", [_slice("slots"), "i", _EMPTY], "word"), _sentinel()]
+    free = ("||", ("==", "word", _EMPTY), ("==", "word", "sentinel"))
+    paths = {"occupied": head + [event("branch", [free], False), event("continue loop", [("&", ("+", "i", 1), "self.mask")])]}
+    for tomb in (True, False):
+        steps = head + [event("branch", [free], True), _sentinel(), _branch("==", "word", "sentinel", tomb)]
+        if tomb:
+            steps.append(event("write field", ["self.tombs", ("-", "self.tombs", 1)]))
+        paths["tombstone" if tomb else "empty"] = steps + [
+            event(".try_set", ["self.slots", "i", ("+", "entry", 1)]),
+            event("exit loop", ["i"]), event("return", ["()"]),
+        ]
+    return paths
+
+def _rebuild():
+    fill = [event(".clear", ["self.slots"]), event("loop head", result = [(0, "slot")])]
+    paths = {"fill empty slot": fill + [
+        _branch(">=", "slot", "capacity", False), event(".push", ["self.slots", _EMPTY]),
+        event("continue loop", [("+", "slot", 1)]),
+    ]}
+    reindex = fill + [
+        _branch(">=", "slot", "capacity", True), event("exit loop", ["slot"]),
+        event("write field", ["self.mask", ("-", "capacity", 1)]), event("write field", ["self.tombs", 0]),
+        event(".len", ["self.keys"], "size"),
+        event("loop head", result = [("slot", "filled"), (0, "entry")]),
+    ]
+    paths["reindex entry"] = reindex + [
+        _branch(">=", "entry", "size", False), event("at", [_slice("hashes"), "entry", 0], "cached"),
+        event(".place", ["self", "cached", "entry"]), event("continue loop", ["filled", ("+", "entry", 1)]),
+    ]
+    paths["complete"] = reindex + [
+        _branch(">=", "entry", "size", True), event("exit loop", ["filled", "entry"]), event("return", ["()"]),
+    ]
+    return paths
+
 def _cases():
     k = (_named("K"), "In", "key")
     v = (_named("V"), "Sink", "value")
@@ -79,10 +153,19 @@ def _cases():
     r = ("Infer", "In", "self")
     return {
         "insert": ([("Infer", "Inout", "self"), k, v], {"Named": ["Option", [_named("V")]]}, _insert()),
+        "remove": ([("Infer", "Inout", "self"), k], {"Named": ["Option", [_named("V")]]}, _remove()),
+        "place": ([("Infer", "Inout", "self"), (u, "In", "hash"), (u, "In", "entry")], {"Tuple": []}, _place()),
+        "rebuild": ([("Infer", "Inout", "self"), (u, "In", "capacity")], {"Tuple": []}, _rebuild()),
+        "slot_of": ([r, (u, "In", "hash"), (u, "In", "wanted")], u, _slot_of()),
         "find_slot": ([r, k, (u, "In", "hash")], u, _probe()),
         "position": ([r, k], u, {
             "absent": _find() + [_branch("==", "slot", "sentinel", True), _sentinel(), event("return", ["sentinel"])],
             "present": _find() + [_branch("==", "slot", "sentinel", False), event("at", [_slice("slots"), "slot", 1], "word"), event("return", [("-", "word", 1)])],
+        }),
+        "contains_key": ([r, k], _named("bool"), {
+            "lookup": [event(".hash", ["key"], "raw hash"), event("mix", ["raw hash"], "hash"),
+                       event(".find_slot", ["self", "key", "hash"], "slot"), _sentinel(),
+                       event("return", [("!=", "slot", "sentinel")])],
         }),
     }
 
@@ -118,31 +201,55 @@ def _verify(hir):
             checked.append(name + ": " + path)
     return checked, "", "", ""
 
-def check_flat_table_insert_flow(ctx, root, vesper):
+def check_flat_table_insert_flow(ctx, root, work, vesper, lean):
     package = root + "/" + _PACKAGE
-    checked, name, path, mismatch = _verify(read_collection_hir(ctx, root, vesper, package))
+    hir = read_collection_hir(ctx, root, vesper, package)
+    checked, name, path, mismatch = _verify(hir)
     if mismatch:
         fail("FlatTable %s / %s: %s" % (name, path, mismatch))
-    work = ctx.std.fs.mkdtemp()
-    ctx.defer(lambda: ctx.std.fs.remove_dir_all(work))
-    ctx.std.fs.create_dir_all(work + "/src")
-    ctx.std.fs.copy(package + "/Loom.toml", work + "/Loom.toml")
+    mutant_package = ctx.std.fs.mkdtemp()
+    ctx.defer(lambda: ctx.std.fs.remove_dir_all(mutant_package))
+    ctx.std.fs.create_dir_all(mutant_package + "/src")
+    ctx.std.fs.copy(package + "/Loom.toml", mutant_package + "/Loom.toml")
     for entry in ctx.std.fs.read_dir(package + "/src"):
         if entry.is_file and entry.path.endswith(".ves"):
-            ctx.std.fs.copy(package + "/src/" + entry.path, work + "/src/" + entry.path)
+            ctx.std.fs.copy(package + "/src/" + entry.path, mutant_package + "/src/" + entry.path)
     source = _PACKAGE + "/src/flat_table.ves"
     live = ctx.std.fs.read_to_string(root + "/" + source)
     mutations = []
+    insert_mutant = None
+    remove_mutant = None
     for old, new, target in [
         ("self.place(h, e);\n        Option::None", "self.place(e, h);\n        Option::None", "insert"),
         ("if x.eq(k)", "if k.eq(k)", "find_slot"),
+        ("self.slots.try_set(ls, wrapping_add(e, 1))", "self.slots.try_set(s, wrapping_add(e, 1))", "remove"),
+        ("if s == value || s == 0", "if s == value || s == none_id()", "slot_of"),
+        ("self.tombs = wrapping_sub(self.tombs, 1)", "self.tombs = wrapping_add(self.tombs, 1)", "place"),
+        ("self.place(h, e);\n            e =", "self.place(e, h);\n            e =", "rebuild"),
     ]:
         if len(live.split(old)) != 2:
             fail("Expected a unique FlatTable mutation site: " + old)
-        ctx.std.fs.write(work + "/src/flat_table.ves", live.replace(old, new))
-        _, name, path, mismatch = _verify(read_collection_hir(ctx, root, vesper, work))
+        ctx.std.fs.write(mutant_package + "/src/flat_table.ves", live.replace(old, new))
+        mutant = read_collection_hir(ctx, root, vesper, mutant_package)
+        _, name, path, mismatch = _verify(mutant)
         if not mismatch or name != target:
             fail("Generic FlatTable wiring admitted mutation: " + new)
         mutations.append(dict(method = name, path = path, mismatch = mismatch, original = old, replacement = new))
+        if target == "remove":
+            remove_mutant = mutant
+        if target == "insert":
+            insert_mutant = mutant
+    threshold = " > wrapping_mul(capacity, occupied_parts)"
+    if live.count(threshold) != 1:
+        fail("Expected a unique resize threshold in FlatTable")
+    ctx.std.fs.write(mutant_package + "/src/flat_table.ves", live.replace(threshold, threshold.replace(">", ">=")))
+    resize_mutant = read_collection_hir(ctx, root, vesper, mutant_package)
+    count_guard = "occupied != size"
+    if live.count(count_guard) != 1:
+        fail("Expected a unique occupied-count check in FlatTable.index_valid")
+    ctx.std.fs.write(mutant_package + "/src/flat_table.ves", live.replace(count_guard, "occupied == size"))
+    invariant_mutant = read_collection_hir(ctx, root, vesper, mutant_package)
+    extracted = check_flat_source(ctx, root, work, lean, hir, insert_mutant, remove_mutant, resize_mutant, invariant_mutant)
     return dict(source = source, source_blob = capture(ctx, "git", ["hash-object", "--", source], root).strip(),
-                representation = "type-checked generic package HIR before optimization", paths = checked, mutations = mutations)
+                representation = "type-checked generic package HIR before optimization", paths = checked, mutations = mutations,
+                invariant = extracted.pop("invariant"), extracted = extracted)

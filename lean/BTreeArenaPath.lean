@@ -23,10 +23,26 @@ inductive Selected (cmp : K → K → Ordering) (seps : Nat → List K) (key : K
       (inside : Selected cmp seps key h child inner leafId) :
       Selected cmp seps key (h+1) (BTreeArenaReach.enclose f.physical child) (inner ++ [f]) leafId
 
-theorem select_path (laws : Laws cmp) {h : Nat} {tree : Tree} (layout : Layout cmp seps row h tree)
-    (key : K) : ∃ fs leaf, Selected cmp seps key h tree fs leaf := by
+-- Interpret the descent loop against the represented tree. The stack is in
+-- pop order, matching insert_parent reading path and slots from their ends.
+noncomputable def route (cmp : K → K → Ordering) (seps : Nat → List K) (key : K) :
+    Nat → Tree → Option (List (KeyFrame K) × Nat)
+  | 0, .leaf id => some ([], id)
+  | h+1, .branch id cs => do
+    let separators := seps id
+    let i := childSlot cmp separators key
+    let child ← cs[i]?
+    let (fs, leaf) ← route cmp seps key h child
+    let frame : KeyFrame K := ⟨id, (cs.take i).zip (separators.take i),
+      (separators.drop i).zip (cs.drop (i+1))⟩
+    return (fs ++ [frame], leaf)
+  | _, _ => none
+
+theorem descend_for_insert (laws : Laws cmp) {h : Nat} {tree : Tree} (layout : Layout cmp seps row h tree)
+    (key : K) : ∃ fs leaf, route cmp seps key h tree = some (fs, leaf) ∧
+      Selected cmp seps key h tree fs leaf := by
   induction h generalizing tree with
-  | zero => cases layout; exact ⟨[], _, .leaf⟩
+  | zero => cases layout; exact ⟨[], _, rfl, .leaf⟩
   | succ h ih =>
     cases layout with
     | @branch cs id _ arity ordered ranges sub =>
@@ -45,9 +61,15 @@ theorem select_path (laws : Laws cmp) {h : Nat} {tree : Tree} (layout : Layout c
       have shape : BTreeArenaReach.enclose f.physical cs[i] = .branch id cs := by
         simp [BTreeArenaReach.enclose, KeyFrame.physical, before, after, ← List.drop_eq_getElem_cons inside]
         rfl
-      obtain ⟨fs,leaf,selected⟩ := ih (sub i inside)
-      refine ⟨fs ++ [f], leaf, shape ▸ Selected.step (f := f) ?_ num.symm selected⟩
-      rw [sepsLeft, sepsRight, List.take_append_drop]
+      obtain ⟨fs,leaf,found,selected⟩ := ih (sub i inside)
+      refine ⟨fs ++ [f], leaf, ?_, shape ▸ Selected.step (f := f) ?_ num.symm selected⟩
+      · simp [route, i, inside, f, found]
+      · rw [sepsLeft, sepsRight, List.take_append_drop]
+
+theorem select_path (laws : Laws cmp) {h : Nat} {tree : Tree} (layout : Layout cmp seps row h tree)
+    (key : K) : ∃ fs leaf, Selected cmp seps key h tree fs leaf := by
+  obtain ⟨fs, leaf, _, selected⟩ := descend_for_insert laws layout key
+  exact ⟨fs, leaf, selected⟩
 
 private theorem plug_snoc (fs : List BTreeArenaReach.Frame) (f : BTreeArenaReach.Frame) (t : Tree) :
     BTreeArenaReach.plug (fs ++ [f]) t = BTreeArenaReach.enclose f (BTreeArenaReach.plug fs t) := by
@@ -168,6 +190,77 @@ theorem selected_descent {kids : BTreeArenaReach.Arena} {h t fs l}
     simpa only [List.map_append,List.map_cons,List.map_nil,BTreeArenaReach.enclose,
       BTreeArenaReach.root,BTreeArenaRoutes.KeyFrame.physical,nodeId] using
       branch_path f separators slot layout exactRows (ih childLayout childExact)
+
+-- Record exactly the two words pushed by an iteration of the public
+-- driver. A pair is prepended because propagation pops the deepest first.
+noncomputable def pushPath (arena : BTreeDescent.Arena (K := K) (V := Nat))
+    (cmp : K → K → Ordering) (key : K) (node : Nat) :
+    Nat → List (Nat × Nat) → Nat × List (Nat × Nat)
+  | 0, stack => (node, stack)
+  | h+1, stack =>
+    let i := childSlot cmp (arena.seps node) key
+    pushPath arena cmp key (arena.kid node i) h ((node, i) :: stack)
+
+-- Source-level height subtraction is word arithmetic. The two ChunkSeq
+-- stacks are observed in pop order, so pushing a word prepends to its list.
+inductive LoopStep where
+  | done (leaf : Nat)
+  | next (node : Nat) (height : UInt64) (path slots : List Nat)
+deriving DecidableEq
+
+def descentStep {K : Type} (slot : Nat → K → Nat) (kid : Nat → Nat → Nat) (key : K)
+    (node : Nat) (height : UInt64) (path slots : List Nat) : LoopStep :=
+  if height == 0 then .done node else
+    let i := slot node key
+    .next (kid node i) (height - 1) (node :: path) (i :: slots)
+
+-- A successful height test makes the wrapping decrement exact. Thus each
+-- actual backedge advances the two stacks and the physical descent together.
+theorem descent_step_stack (arena : BTreeDescent.Arena (K := K) (V := Nat))
+    (cmp : K → K → Ordering) (key : K) (node : Nat) (height : UInt64)
+    (stack : List (Nat × Nat)) :
+    match descentStep (fun n => childSlot cmp (arena.seps n)) arena.kid key node height
+        (stack.map Prod.fst) (stack.map Prod.snd) with
+    | .done leaf => pushPath arena cmp key node height.toNat stack = (leaf, stack)
+    | .next child remaining path slots =>
+      remaining.toNat < height.toNat ∧ path.length = slots.length ∧
+      pushPath arena cmp key node height.toNat stack =
+        pushPath arena cmp key child remaining.toNat (path.zip slots) := by
+  by_cases stop : height = 0
+  · simp [descentStep, stop, pushPath]
+  · have word : height.toNat = (height - 1).toNat + 1 := by
+      have nz : height.toNat ≠ 0 := fun zero => stop (UInt64.toNat_inj.mp zero)
+      rw [UInt64.toNat_sub_of_le height 1 (by rw [UInt64.le_iff_toNat_le]; simp; omega)]
+      simp; omega
+    simp only [descentStep, beq_iff_eq, stop, ↓reduceIte]
+    refine ⟨by omega, by simp, ?_⟩
+    conv => lhs; rw [word]
+    rw [pushPath, List.zip_cons_cons, ← List.unzip_fst, ← List.unzip_snd, List.zip_unzip]
+
+theorem selected_stack {kids : BTreeArenaReach.Arena} {h t fs l}
+    (p : Selected cmp seps key h t fs l)
+    (layout : Layout cmp seps row h t) (exactRows : BTreeArenaLookup.Exact kids t)
+    (stack : List (Nat × Nat)) :
+    pushPath (physical kids seps row) cmp key (nodeId (BTreeArenaReach.root t)) h stack =
+      (l, fs.map (fun f => (f.id, f.before.length)) ++ stack) := by
+  induction p generalizing stack with
+  | leaf => rfl
+  | @step h child inner leafId f _ slot sub ih =>
+    let cs := f.before.map Prod.fst ++ child :: f.after.map Prod.snd
+    change Layout cmp seps row (h+1) (.branch f.id cs) at layout
+    change BTreeArenaLookup.Exact kids (.branch f.id cs) at exactRows
+    have mid : f.before.length < cs.length := by simp [cs]
+    have here : cs[f.before.length] = child := by simp [cs, List.getElem_append_right]
+    have read := BTreeArenaLookup.reads_child seps row exactRows _ mid
+    have exactChild := BTreeArenaLookup.sub_exact exactRows _ mid
+    rw [here] at read exactChild
+    have childLayout : Layout cmp seps row h child := by
+      cases layout with
+      | branch _ _ _ below => exact here ▸ below _ mid
+    change pushPath (physical kids seps row) cmp key f.id (h+1) stack = _
+    simp only [pushPath, show (physical kids seps row).seps = seps from rfl, slot, read,
+      List.map_append, List.map_cons, List.map_nil, List.append_assoc, List.cons_append, List.nil_append]
+    exact ih childLayout exactChild _
 
 private theorem forest_leaves (ts : List Tree) :
     BTreeArenaReach.leafIds (BTreeArenaReach.forestRecords ts) = ts.flatMap BTreeArenaReach.leaves := by

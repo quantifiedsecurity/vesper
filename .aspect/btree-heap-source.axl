@@ -1,0 +1,204 @@
+"""Project public insertion branches onto their concrete inout places before extraction."""
+
+load("./bounded-stdio.axl", "utf8")
+load("./lib/process.axl", "capture", "check")
+
+_EDIT = "vesper_2std__collections__btree_1edit__"
+_SOURCE = "packages/vesper-std/collections/src/btree_edit.ves"
+_FIXTURE = "tests/fixtures/lean_extract/"
+_PROOFS = [_FIXTURE + n + ".proofs.lean" for n in ["btree_allocation", "btree_rows", "btree_arenas"]]
+_HEAP = _FIXTURE + "btree_public_heap.proofs.lean"
+_HELPERS = "BTreeHeapHelpers"
+_MODULE = "BTreePublicHeap"
+_FIELDS = {"lkeys": "ChunkSeq[K]", "lvids": "ChunkSeq[u64]", "lcount": "ChunkSeq[u64]",
+           "lnext": "ChunkSeq[u64]", "lprev": "ChunkSeq[u64]", "vals": "ChunkSeq[V]",
+           "vkeys": "ChunkSeq[K]", "root": "u64", "height": "u64", "len": "u64"}
+_INTERNAL_FIELDS = {"ikeys": "ChunkSeq[K]", "ikids": "ChunkSeq[u64]", "icount": "ChunkSeq[u64]",
+                    "root": "u64", "height": "u64"}
+_WIDTHS = {_EDIT + "const$" + name.replace("_", "_1"): name for name in ["LEAF_WIDTH", "INTERNAL_CHILD_WIDTH", "INTERNAL_KEY_WIDTH"]}
+_CALLS = {_EDIT + name.replace("_", "_1"): name for name in ["allocate_leaf", "allocate_internal", "push_value", "insert_leaf_row", "at", "none_id", "replace_value"]}
+_MODE = {"In": "", "Inout": "inout ", "Sink": "sink "}
+
+def _value(code, env, allocator = None):
+    term = code["kind"]
+    if "Literal" in term:
+        return str(term["Literal"]["Int"])
+    if "Name" in term:
+        name = term["Name"]
+        return name if name == "Option::None" else env[name]
+    if "Field" in term:
+        receiver, field = term["Field"]
+        if _value(receiver, env) != "self" or (field not in _FIELDS and field not in _INTERNAL_FIELDS):
+            fail("Unsupported BTree place in public heap projection")
+        return field
+    call = term["Call"]
+    target = call["callee"]["kind"]
+    if call["types"]:
+        fail("Explicit type arguments in BTree heap projection")
+    args = [_MODE[a["pass"]] + _value(a["expr"], env) for a in call["args"]]
+    if "Name" in target:
+        name = target["Name"]
+        if name in _WIDTHS and not args:
+            return _WIDTHS[name]
+        fn = name if name in ["wrapping_mul", "wrapping_add"] and name not in env else _CALLS[name]
+        return fn + "(" + ", ".join(args) + ")"
+    receiver, name = target["Field"]
+    if name == "as_slice" and not args:
+        return _value(receiver, env) + ".as_slice()"
+    if name == "try_set" and len(args) == 2:
+        return "%s.try_set(%s)" % (_value(receiver, env), ", ".join(args))
+    if _value(receiver, env) != "self" or allocator == None or name != allocator["name"] or len(args) != 1:
+        fail("Unexpected method in projected public BTree branch")
+    # Inline the typed wrapper, retaining each of its mutable field projections.
+    block = allocator["body"]["kind"]["Block"]
+    if block["statements"]:
+        fail("BTree allocator wrapper is no longer a tail call")
+    receiver, key = allocator["params"]
+    return _value(block["tail"], {receiver["name"]: "self", key["name"]: args[0]})
+
+def _empty_branch(methods):
+    insert = methods["insert"]
+    receiver, key, value = insert["params"]
+    env = {receiver["name"]: "self", key["name"]: "key", value["name"]: "value"}
+    branch = insert["body"]["kind"]["Block"]["statements"][0]["Expr"]["kind"]["If"]
+    guard = branch["condition"]["kind"]["Binary"]
+    missing = guard[2]["kind"]["Call"]
+    if (guard[0] != "==" or _value(guard[1], env) != "root" or missing["types"] or missing["args"]
+        or missing["callee"]["kind"] != {"Name": _EDIT + "none_1id"} or branch["otherwise"] != None):
+        fail("Public BTree branch does not start at the missing-root sentinel")
+    body = _returning_block(branch["then"]["kind"]["Block"], env, methods["new_leaf"], "Return")
+    places = ["inout %s: %s" % (name, ty) for name, ty in _FIELDS.items()]
+    return "fn empty_branch[K: mod copy, V: mod affine](%s, key: K, sink value: V) -> Option[V] {\n%s\n}" % (
+        ", ".join(places), body,
+    )
+
+def _returning_block(block, env, allocator, exit_kind):
+    body = []
+    returned = False
+    for s in block["statements"]:
+        if returned:
+            fail("Unreachable statement in BTree heap projection")
+        if "Let" in s:
+            binding = s["Let"]
+            name = binding["pat"]["kind"]["Bind"]
+            if name in env or binding.get("mutable"):
+                fail("Unexpected binder in BTree heap projection")
+            local = "local" + str(len(body))
+            body.append("let %s = %s;" % (local, _value(binding["value"], env, allocator)))
+            env[name] = local
+            continue
+        expr = s["Expr"]["kind"]
+        if exit_kind in expr:
+            if exit_kind == "Return":
+                body.append(_value(expr["Return"], env))
+            elif expr[exit_kind] != None:
+                fail("Unexpected valued BTree break")
+            returned = True
+        elif "Assign" in expr:
+            op, dest, rhs = expr["Assign"]
+            if op != "=":
+                fail("Unexpected BTree assignment")
+            body.append("%s = %s;" % (_value(dest, env), _value(rhs, env)))
+        else:
+            body.append(_value(s["Expr"], env) + ";")
+    if block["tail"] != None or not returned:
+        fail("Missing BTree branch exit")
+    return "\n".join(body)
+
+def _root_branch(methods):
+    parent = methods["insert_parent"]
+    receiver, _, _ = parent["params"]
+    driver = parent["body"]["kind"]["Block"]
+    sep, child, depth = [s["Let"]["pat"]["kind"]["Bind"] for s in driver["statements"]]
+    env = {receiver["name"]: "self", sep: "sep", child: "child", depth: "depth"}
+    branch = driver["tail"]["kind"]["Loop"]["kind"]["Block"]["statements"][0]["Expr"]["kind"]["If"]
+    op, a, b = branch["condition"]["kind"]["Binary"]
+    if (op, _value(a, env), _value(b, env)) != ("==", "depth", "0") or branch["otherwise"] != None:
+        fail("Expected root creation when the BTree parent stack is empty")
+    body = _returning_block(branch["then"]["kind"]["Block"], env, methods["new_internal"], "Break")
+    places = ["inout %s: %s" % (name, ty) for name, ty in _INTERNAL_FIELDS.items()]
+    return "fn root_branch[K: mod copy](%s, sep: K, child: u64) {\n%s\n}" % (", ".join(places), body)
+
+def _found_branch(insert):
+    # Project the real non-empty probe to a tagged return: false continues
+    # insertion, true returns the payload. The comparator parameter models
+    # the equality outcome of the selected Ord dictionary.
+    stmts = insert["body"]["kind"]["Block"]["statements"]
+    starts = [i for i, s in enumerate(stmts) if "Loop" in s.get("Expr", {}).get("kind", {})]
+    if len(starts) != 1:
+        fail("Cannot locate BTree insertion descent")
+    after = stmts[starts[0]+1:]
+    bindings = [s["Let"] for s in after[:4]]
+    leaf, count, pos, base = [b["pat"]["kind"]["Bind"] for b in bindings]
+    receiver, k, v = insert["params"]
+    env = {receiver["name"]: "self", k["name"]: "key", v["name"]: "value", leaf: "leaf", count: "count", pos: "pos"}
+    offset = _value(bindings[-1]["value"], env)
+    env[base] = "base"
+    guard = after[len(bindings)]["Expr"]["kind"]["If"]
+    op, left, right = guard["condition"]["kind"]["Binary"]
+    if op not in ["<", "<="] or guard["otherwise"] != None:
+        fail("Unsupported leaf count guard")
+    body = guard["then"]["kind"]["Block"]
+    if len(body["statements"]) != 1:
+        fail("Unsupported prelude to leaf key comparison")
+    candidate = body["statements"][0]["Let"]
+    found = _value(candidate["value"], env)
+    env[candidate["pat"]["kind"]["Bind"]] = "candidate"
+    match = body["tail"]["kind"]["Match"]
+    compare = match["value"]["kind"]["Call"]
+    name, method = compare["callee"]["kind"]["Field"]
+    if method != "cmp" or compare["types"] or len(compare["args"]) != 1 or compare["args"][0]["pass"] != "In":
+        fail("Unrecognized Ord call in BTree insertion")
+    equal = "equal(%s, %s)" % (_value(name, env), _value(compare["args"][0]["expr"], env))
+    hit, miss = match["arms"]
+    if hit[0]["kind"] != {"Constructor": {"name": "Equal", "fields": [], "named": False}} or miss[0]["kind"] != "Wild":
+        fail("Unsupported BTree comparison arms")
+    otherwise = miss[1]["kind"]["Block"]
+    success = hit[1]["kind"]["Block"]
+    if otherwise["statements"] or otherwise["tail"] != None or len(success["statements"]) != 2 or success["tail"] != None:
+        fail("Unsupported BTree replacement arm")
+    slot = success["statements"][0]["Let"]
+    read = _value(slot["value"], env)
+    env[slot["pat"]["kind"]["Bind"]] = "slot"
+    result = _value(success["statements"][1]["Expr"]["kind"]["Return"], env)
+    return """fn found_branch[K: mod copy, V: mod affine](
+    in lkeys: ChunkSeq[K], in lvids: ChunkSeq[u64], inout vals: ChunkSeq[V], leaf: u64, pos: u64,
+    count: u64, key: K, sink value: V, equal: fn(in K, in K) -> bool
+) -> (bool, Option[V]) {
+    let base = %s;
+    if %s %s %s {
+        let candidate = %s;
+        if %s { let slot = %s; (true, %s) } else { (false, Option::None) }
+    } else { (false, Option::None) }
+}""" % (offset, _value(left, env), op, _value(right, env), found, equal, read, result)
+
+def check_btree_heap_source(ctx, root, work, vesper, lean, methods, cases):
+    spans = {}
+    for case in cases:
+        if case["proofs"] in _PROOFS:
+            for decl in case["declarations"]:
+                if decl["path"] != _SOURCE:
+                    fail("Unexpected module in BTree helper extraction")
+                spans[decl["start"]] = decl["end"]
+    if not spans:
+        fail("Missing BTree helper declarations")
+    source = bytes(ctx.std.fs.read_to_string(root + "/" + _SOURCE))
+    unit = work + "/btree-heap.ves"
+    fragments = [utf8(source[start:spans[start]]) for start in sorted(spans.keys())]
+    ctx.std.fs.write(unit, "\n\n".join(fragments + [_empty_branch(methods), _found_branch(methods["insert"]), _root_branch(methods)]) + "\n")
+    model = capture(ctx, vesper, ["verify", unit, "--extract", "--emit-lean", "--lean", lean], root)
+    generated = work + "/" + _HELPERS + ".lean"
+    ctx.std.fs.write(generated, model + "\n" + "\n".join([ctx.std.fs.read_to_string(root + "/" + p) for p in _PROOFS]))
+    env = {"LEAN_PATH": work}
+    check(ctx, lean, ["--root=" + work, "-DwarningAsError=true", "-o", work + "/" + _HELPERS + ".olean", generated], root, env)
+    proof = work + "/" + _MODULE + ".lean"
+    ctx.std.fs.copy(root + "/" + _HEAP, proof)
+    check(ctx, lean, ["--root=" + work, "-DwarningAsError=true", "-o", work + "/" + _MODULE + ".olean", proof], root, env)
+    return dict(
+        module = _MODULE,
+        source_dependencies = [_SOURCE, ".aspect/btree-heap-source.axl", _HEAP] + _PROOFS,
+        projected_vesper_blob = capture(ctx, "git", ["hash-object", "--", unit], root).strip(),
+        extracted_lean_blob = capture(ctx, "git", ["hash-object", "--", generated], root).strip(),
+        theorems = ["Vesper." + _MODULE + "." + name for name in ["empty_public_contract", "found_public_contract", "selected_split_links"]] +
+                   ["Vesper.BTreeParentHeap.root_public_contract"],
+    )

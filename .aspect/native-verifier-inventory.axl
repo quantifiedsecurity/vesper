@@ -8,6 +8,9 @@ Pass --corpus-only to reproduce the current corpus. The v1 baseline is archived.
 
 load("./lib/verify-comments.axl", "adjacent_clauses")
 load("./native-verifier-refinements.axl", "replay_refinements")
+load("./certificate-replay.axl", "build_receipt_checker")
+load("./expanded-verifier-coverage.axl", "expanded_coverage")
+load("./lib/verify-coverage.axl", "coverage_summary", "lift_corpus_declaration", "run_shipped_contract")
 load("./collection-readback.axl", "bounded_collection_checks")
 load("./bounded-stdio.axl", "bounded_run", "utf8")
 load("./compiler-corpus-witness.axl", "COMPILER_INPUT", "parser_witness", "witness_reproduced")
@@ -251,7 +254,7 @@ def _inventory(ctx, root, work, wasmtime, artifact, project):
     if not paths:
         fail("No tracked Vesper sources under " + project)
     result = bounded_run(
-        ctx, root, work, wasmtime, ["run", "--dir", root + "::.", artifact] + paths,
+        ctx, root, work, wasmtime, ["run"] + (["--allow-precompiled"] if artifact.endswith(".cwasm") else []) + ["--dir", root + "::.", artifact] + paths,
         timeout = _SCAN_TIMEOUT_SECONDS, stdout_limit = _SCAN_OUTPUT_LIMIT,
         stderr_limit = _SCAN_STDERR_LIMIT, label = project,
     )
@@ -285,6 +288,14 @@ def _inventory(ctx, root, work, wasmtime, artifact, project):
         "scan_failures": failures,
     }
 
+def _build_inventory(ctx, root, work, wasmtime, compiler):
+    run = ["bootstrap", "stage2", "--", "run"] + (["--precompiled"] if compiler.endswith(".cwasm") else [])
+    artifact = work + "/inventory.wasm"
+    compiled = work + "/inventory.cwasm"
+    check(ctx, ctx.std.env.current_exe(), run + [compiler, _PACKAGE, artifact], root)
+    check(ctx, wasmtime, ["compile", artifact, "-o", compiled], root)
+    return artifact, compiled, run
+
 def _scan(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     argv = ctx.args.tool_args
@@ -298,13 +309,7 @@ def _scan(ctx: TaskContext) -> int:
     aspect = ctx.std.env.current_exe()
     wasmtime = capture(ctx, aspect, ["bootstrap", "stage2", "--", "which"], root).strip()
     work = scratch_dir(ctx, "vesper-contract-inventory-")
-    artifact = work + "/inventory.wasm"
-    run = ["bootstrap", "stage2", "--", "run"]
-    if compiler.endswith(".cwasm"):
-        run.append("--precompiled")
-    check(ctx, aspect, run + [compiler, _PACKAGE, artifact], root)
-    compiled = work + "/inventory.cwasm"
-    check(ctx, wasmtime, ["compile", artifact, "-o", compiled], root)
+    artifact, compiled, run = _build_inventory(ctx, root, work, wasmtime, compiler)
     if refinements:
         ctx.std.io.stdout.write(json.encode(replay_refinements(ctx, root, work, wasmtime, compiled)) + "\n")
         return 0
@@ -333,4 +338,76 @@ inventory_native_contracts = task(
     summary = "Inventory written clauses and verify the selected project corpus",
     implementation = _scan,
     args = {"tool_args": args.trailing_var_args(description = "--corpus-only selects the corpus report. --require-complete fails if any proof is outstanding. --refinements replays the supporting Lean proofs and typed-source checks. An optional path selects the Stage 2 compiler.")},
+)
+
+def _selected_coverage(ctx, root, work, wasmtime, inventory, runtime):
+    members = []
+    blobs = {}
+    projects = ["packages/vesper-compiler", "packages/vesper-std"]
+    scans = {project: _inventory(ctx, root, work, wasmtime, inventory, project) for project in projects}
+    for area, path, name, expected in _MEMBERS:
+        project = "/".join(path.split("/")[:2])
+        scan = scans[project]
+        if any([s["path"] == path for s in scan["scan_failures"]]):
+            fail("Cannot measure selected source " + path)
+        row, body = _member(ctx, root, work, wasmtime, inventory, path, name, expected, scan)
+        source = bytes(ctx.std.fs.read_to_string(root + "/" + path))
+        deps = _PROOF_CONTEXT.get((path, name), [])
+        for file in [path] + deps:
+            if file not in blobs:
+                blobs[file] = capture(ctx, "git", ["hash-object", "--", file], root).strip()
+        postconditions = len([c for c in row["clauses"] if c["kind"] in ["ensures", "try_ensures"]])
+        status = "missing-postcondition" if row["clauses"] else "missing-contract"
+        result = {}
+        if postconditions:
+            start, end = row["start"], row["end"]
+            unit = lift_corpus_declaration(source, start, body, end, row["clauses"])
+            if deps:
+                unit += "\n" + utf8(source[:start]) + utf8(source[end:]) + "\n" + "\n".join([ctx.std.fs.read_to_string(root + "/" + dep) for dep in deps])
+            result = run_shipped_contract(ctx, work, wasmtime, runtime, unit, name + ".ves")
+            status = result["status"]
+        member = dict(area = area, path = path, function = name, status = status, postconditions = postconditions)
+        if "receipt_queries" in result:
+            member["receipt_queries"] = result["receipt_queries"]
+        members.append(member)
+    return dict(members = members, source_blobs = blobs, summary = coverage_summary(members))
+
+def _measure_coverage(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    paths = [root_path(ctx.std.env.current_dir(), value) for value in ctx.args.tool_args]
+    if paths and len(paths) != 2:
+        fail("Pass both a Stage 2 compiler and a packaged Vesper CLI, or neither")
+    compiler, cli = paths if paths else [executable(ctx, root, _STAGE2), executable(ctx, root, "//:cli_wasm")]
+    aspect = ctx.std.env.current_exe()
+    wasmtime = capture(ctx, aspect, ["bootstrap", "stage2", "--", "which"], root).strip()
+    work = scratch_dir(ctx, "vesper-shipped-coverage-")
+    ctx.std.fs.create_dir_all(work + "/home")
+    _, compiled, args = _build_inventory(ctx, root, work, wasmtime, compiler)
+    inputs = {name: capture(ctx, "git", ["hash-object", "--no-filters", "--", path], root).strip() for name, path in [("stage2", compiler), ("cli", cli)]}
+    exporter = work + "/export.wasm"
+    check(ctx, aspect, args + [compiler, "packages/vesper-verify-source/kernel-audit", exporter], root)
+    cached_exporter = work + "/export.cwasm"
+    check(ctx, wasmtime, ["compile", exporter, "-o", cached_exporter], root)
+    ctx.std.fs.write(work + "/component.txt", "")
+    ctx.std.fs.write(work + "/pins.txt", "")
+    if not cli.endswith(".cwasm"):
+        precompiled = work + "/cli.cwasm"
+        check(ctx, wasmtime, ["compile", cli, "-o", precompiled], root)
+        cli = precompiled
+    runtime = struct(cli = cli, root = root, exporter = cached_exporter, checker = build_receipt_checker(ctx, root, work))
+    selected = _selected_coverage(ctx, root, work, wasmtime, compiled, runtime)
+    expansion = expanded_coverage(ctx, root, work, wasmtime, compiled, runtime)
+    ctx.std.io.stdout.write(json.encode(dict(
+        schema = "vesper.shipped-verifier-coverage/1", artifacts = inputs,
+        selected = selected, expansion = expansion,
+        summary = coverage_summary(selected["members"] + expansion["members"]),
+    )) + "\n")
+    return 0
+
+measure_verifier_coverage = task(
+    kind = "measure-verifier-coverage",
+    group = ["ci"],
+    summary = "Measure whole-function coverage with the packaged verify command",
+    implementation = _measure_coverage,
+    args = {"tool_args": args.trailing_var_args(description = "Optional Stage 2 compiler and packaged CLI paths (.wasm or .cwasm).")},
 )

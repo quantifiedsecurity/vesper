@@ -1,5 +1,7 @@
 """Replay one arbitrary traversal or promotion step in the checked generic BTree drivers."""
 
+load("./btree-heap-source.axl", "check_btree_heap_source")
+load("./btree-descent-source.axl", "check_descent_source")
 load("./lib/collection-flow.axl", "event", "read_collection_hir", "replay_method")
 load("./lib/process.axl", "capture")
 
@@ -201,7 +203,7 @@ def _verify(hir):
             checked.append(name + ": " + path)
     return checked, "", "", ""
 
-def check_btree_insert_flow(ctx, root, vesper):
+def check_btree_insert_flow(ctx, root, compiled_models, vesper, lean, cases):
     """Check all loop exits/backedges, helper places and public return values."""
     package = root + "/" + _PACKAGE
     hir = read_collection_hir(ctx, root, vesper, package)
@@ -218,6 +220,7 @@ def check_btree_insert_flow(ctx, root, vesper):
     source = _PACKAGE + "/src/btree_edit.ves"
     live = ctx.std.fs.read_to_string(root + "/" + source)
     controls = []
+    descent = None
     for original, replacement, expected_method in [
         ("self.kid(node, slot)", "self.kid(slot, node)", "insert"),
         ("if n < INTERNAL_KEY_WIDTH", "if n <= INTERNAL_KEY_WIDTH", "insert_parent"),
@@ -225,10 +228,14 @@ def check_btree_insert_flow(ctx, root, vesper):
         if len(live.split(original)) != 2:
             fail("Expected one BTree mutation site: " + original)
         ctx.std.fs.write(work + "/src/btree_edit.ves", live.replace(original, replacement))
-        _, found, path, mismatch = _verify(read_collection_hir(ctx, root, vesper, work))
+        mutated = read_collection_hir(ctx, root, vesper, work)
+        _, found, path, mismatch = _verify(mutated)
+        if expected_method == "insert":
+            descent = check_descent_source(ctx, root, compiled_models, lean, _methods(hir)["insert"], _methods(mutated)["insert"])
         if found != expected_method or not mismatch:
             fail("BTree flow admitted mutation: " + replacement)
         controls.append(dict(method = found, path = path, original = original, replacement = replacement, mismatch = mismatch))
     return dict(source = source, source_blob = capture(ctx, "git", ["hash-object", "--", source], root).strip(),
                 representation = "type-checked generic package HIR before optimization", paths = checked,
+                descent = descent, heap = check_btree_heap_source(ctx, root, compiled_models, vesper, lean, _methods(hir), cases),
                 mutations = controls)

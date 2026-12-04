@@ -1,0 +1,403 @@
+"""Lower the growth decision and raw removal writes from the generic FlatTable HIR."""
+
+load("./lib/process.axl", "capture", "check")
+load("./flat-table-invariant-source.axl", "check_flat_invariant")
+
+_MODULE = "FlatTableDriverSource"
+_DRIVER_PROOF = "tests/fixtures/lean_extract/flat_table_driver.proofs.lean"
+_PREFIX = "vesper_2std__collections__flat_1table__"
+_WORD = {"Named": ["u64", []]}
+_DENSE_MODULE = "FlatTableDenseSource"
+_EXTRACTION_SECONDS = 180
+_BINARY = {">": ">", "!=": "≠", "==": "=", "<": "<", "<=": "≤", ">=": "≥", "^": "^^^", ">>": ">>>"}
+_ARITHMETIC = {"wrapping_add": "+", "wrapping_sub": "-", "wrapping_mul": "*"}
+
+def _args(call):
+    if call["types"] or any([a["pass"] != "In" for a in call["args"]]):
+        fail("Unsupported arguments in FlatTable word calculation")
+    return [a["expr"] for a in call["args"]]
+
+def _expr(node, env, constants, word_literals = False):
+    term = node["kind"]
+    if "Name" in term:
+        return env[term["Name"]]
+    if "Literal" in term:
+        n = str(term["Literal"]["Int"])
+        return "(%s : UInt64)" % n if word_literals else n
+    if "Binary" in term:
+        op, a, b = term["Binary"]
+        return "(%s %s %s)" % (_expr(a, env, constants, word_literals), _BINARY[op], _expr(b, env, constants, word_literals))
+    if "If" in term:
+        cond = term["If"]
+        return "(if %s then %s else %s)" % tuple([_expr(cond[key], env, constants, word_literals) for key in ["condition", "then", "otherwise"]])
+    if "Block" in term:
+        block = term["Block"]
+        local = dict(env)
+        for stmt in block["statements"]:
+            binding = stmt["Let"]
+            name = binding["pat"]["kind"]["Bind"]
+            if name in local or binding.get("mutable"):
+                fail("Unexpected mutable or shadowed FlatTable arithmetic binding")
+            local[name] = _expr(binding["value"], local, constants, word_literals)
+        return _expr(block["tail"], local, constants, word_literals)
+    call = term["Call"]
+    name = call["callee"]["kind"]["Name"]
+    args = _args(call)
+    if name in constants and not args and name not in env:
+        return str(constants[name])
+    if name not in env and name in _ARITHMETIC and len(args) == 2:
+        return "(%s %s %s)" % (_expr(args[0], env, constants, word_literals), _ARITHMETIC[name], _expr(args[1], env, constants, word_literals))
+    fail("Unsupported FlatTable word operation " + name)
+
+def _field(node, receiver):
+    obj, field = node["kind"]["Field"]
+    if obj["kind"] != {"Name": receiver}:
+        fail("Expected a FlatTable field")
+    return field
+
+def _slot_write(stmt, receiver, env, constants):
+    call = stmt["Expr"]["kind"]["Call"]
+    obj, name = call["callee"]["kind"]["Field"]
+    args = _args(call)
+    if name != "try_set" or _field(obj, receiver) != "slots" or len(args) != 2:
+        fail("Expected a slot write")
+    return [_expr(a, env, constants) for a in args]
+
+def _remove(method, constants):
+    receiver = method["params"][0]["name"]
+    statements = method["body"]["kind"]["Block"]["statements"]
+    # The full path checker validates each of these bindings, including the
+    # find_slot search and index decoding. Generate the array edits using
+    # their actual source operands and the actual move-tail condition.
+    env = {statements[i]["Let"]["pat"]["kind"]["Bind"]: name for i, name in [(1, "removed"), (3, "hole"), (6, "last")]}
+    markIndex, markWord = _slot_write(statements[4], receiver, env, constants)
+    branch = statements[7]["Expr"]["kind"]["If"]
+    condition = _expr(branch["condition"], env, constants)
+    move = branch["then"]["kind"]["Block"]["statements"]
+    cached = move[0]["Let"]
+    read = cached["value"]["kind"]["Call"]
+    if read["callee"]["kind"] != {"Name": _PREFIX + "at"}:
+        fail("Expected a cached-hash read in FlatTable.remove")
+    array, index, fallback = _args(read)
+    slice_call = array["kind"]["Call"]
+    obj, name = slice_call["callee"]["kind"]["Field"]
+    if name != "as_slice" or _args(slice_call) or _field(obj, receiver) != "hashes":
+        fail("Expected the dense hash cache")
+    env[cached["pat"]["kind"]["Bind"]] = "((t.hashes[%s]?).getD %s)" % (_expr(index, env, constants), _expr(fallback, env, constants))
+    tail = move[1]["Let"]
+    search = tail["value"]["kind"]["Call"]
+    obj, name = search["callee"]["kind"]["Field"]
+    if obj["kind"] != {"Name": receiver} or name != "slot_of":
+        fail("Expected a physical tail-slot search")
+    h, word = [_expr(a, env, constants) for a in _args(search)]
+    env[tail["pat"]["kind"]["Bind"]] = "_tail"
+    updateIndex, updateWord = _slot_write(move[2], receiver, env, constants)
+    raw_slots = """do
+  let marked := t.slots.setIfInBounds %s %s
+  if %s then
+    let _tail ← slotOfWord (words marked) (UInt64.ofNat %s) (walk t.slots.size %s)
+    pure (marked.setIfInBounds %s (UInt64.ofNat %s))
+  else pure marked""" % (markIndex, markWord, condition, word, h, updateIndex, updateWord)
+    hash_set = move[3]["Expr"]["kind"]["Call"]
+    obj, name = hash_set["callee"]["kind"]["Field"]
+    if name != "try_set" or _field(obj, receiver) != "hashes":
+        fail("Expected a moved dense hash write")
+    dest, value = [_expr(a, env, constants) for a in _args(hash_set)]
+    return raw_slots, "if %s then (t.hashes.setIfInBounds %s %s).pop else t.hashes.pop" % (condition, dest, value)
+
+def _constant(function):
+    if function["params"] or function["result"] != _WORD:
+        fail("Expected a closed FlatTable word constant")
+    return _expr(function["body"], {}, {})
+
+def _value(node, env, constants):
+    term = node["kind"]
+    if "Name" in term:
+        return env[term["Name"]]
+    if "Literal" in term:
+        return str(term["Literal"]["Int"])
+    if "Binary" in term:
+        op, a, b = term["Binary"]
+        return "(%s %s %s)" % (_value(a, env, constants), _BINARY[op], _value(b, env, constants))
+    if "Field" in term:
+        obj, name = term["Field"]
+        if _value(obj, env, constants) != "t" or name not in ("keys", "vals", "hashes", "slots", "mask", "tombs"):
+            fail("Unsupported FlatTable driver field")
+        return "t." + name
+    call = term["Call"]
+    target = call["callee"]["kind"]
+    args = [_value(a, env, constants) for a in _args(call)]
+    if "Name" in target:
+        name = target["Name"]
+        if name in constants and not args:
+            return str(constants[name])
+        if name in _ARITHMETIC:
+            return "(%s %s %s)" % (args[0], _ARITHMETIC[name], args[1])
+        name = name.removeprefix(_PREFIX)
+        if name == "at":
+            return "((%s[(%s).toNat]?).getD %s)" % tuple(args)
+        return "(" + " ".join([{"mix": "mixWord", "rebuild_1capacity": "choose"}[name]] + args) + ")"
+    obj, name = target["Field"]
+    value = _value(obj, env, constants)
+    if name == "as_slice" and not args:
+        return value
+    if name == "len" and not args:
+        return "(UInt64.ofNat %s.size)" % value
+    if name == "hash" and not args:
+        return "(rawHash %s)" % value
+    if value == "t" and name == "find_slot":
+        return "(physicalFind t eq %s %s)" % tuple(args)
+    fail("Unsupported FlatTable driver call " + name)
+
+def _local(stmt, env, constants, name, lines):
+    let = stmt["Let"]
+    if let.get("mutable") or let["pat"]["kind"]["Bind"] in env:
+        fail("Unsupported mutable or shadowed FlatTable driver binding")
+    lines.append("let %s := %s" % (name, _value(let["value"], env, constants)))
+    env[let["pat"]["kind"]["Bind"]] = name
+
+def _driver(method, constants, insertion):
+    env = {p["name"]: n for p, n in zip(method["params"], ["t", "k", "v"])}
+    block = method["body"]["kind"]["Block"]
+    stmts = block["statements"]
+    code = []
+    _local(stmts[0], env, constants, "h", code)
+    _local(stmts[1], env, constants, "slot", code)
+    branch = stmts[2]["Expr"]["kind"]["If"]
+    code.append("if %s then" % _value(branch["condition"], env, constants))
+    if insertion:
+        hit = branch["then"]["kind"]["Block"]["statements"]
+        locals_ = dict(env)
+        nested = []
+        _local(hit[0], locals_, constants, "entry", nested)
+        call = hit[1]["Expr"]["kind"]["Return"]["kind"]["Call"]
+        if call["callee"]["kind"] != {"Name": _PREFIX + "replace_1binding"} or [a["pass"] for a in call["args"]] != ["Inout", "In", "Sink"]:
+            fail("Unsupported hit return from FlatTable.insert")
+        arr, e, value = [_value(a["expr"], locals_, constants) for a in call["args"]]
+        nested.append("let (prior, values) := replace_binding %s %s %s" % (arr, e, value))
+        nested.append("pure ({ t with vals := values }, prior)")
+        code.extend(["  " + l for l in nested])
+        code.append("else")
+        body = []
+        _local(stmts[3], env, constants, "capacity", body)
+        _local(stmts[4], env, constants, "grown", body)
+        growth = stmts[5]["Expr"]["kind"]["If"]
+        call = growth["then"]["kind"]["Block"]["statements"][0]["Expr"]["kind"]["Call"]
+        target = _value(_args(call)[0], env, constants)
+        body.append("let (slots, tombs, mask) ← prepare t (if %s then %s.toNat else 0)" % (_value(growth["condition"], env, constants), target))
+        _local(stmts[6], env, constants, "entry", body)
+        fields = {}
+        for stmt in stmts[7:10]:
+            call = stmt["Expr"]["kind"]["Call"]
+            obj, name = call["callee"]["kind"]["Field"]
+            field = _value(obj, env, constants)
+            if name != "push" or field in fields:
+                fail("Expected a single push per dense field in FlatTable.insert")
+            fields[field] = "%s.push %s" % (field, _value(call["args"][0]["expr"], env, constants))
+        call = stmts[10]["Expr"]["kind"]["Call"]
+        h, e = [_value(a, env, constants) for a in _args(call)]
+        body.append("let (out, used) ← placeWord slots %s %s.toNat" % (h, e))
+        if block["tail"]["kind"] != {"Name": "Option::None"}:
+            fail("Unexpected fresh insertion result")
+        body.append("pure (⟨%s, %s, %s, out, mask, if used then tombs - 1 else tombs⟩, none)" %
+                    (fields["t.keys"], fields["t.vals"], fields["t.hashes"]))
+    else:
+        if branch["then"]["kind"]["Block"]["statements"][0]["Expr"]["kind"]["Return"]["kind"] != {"Name": "Option::None"}:
+            fail("Unexpected missing-key return from FlatTable.remove")
+        code.extend(["  pure (t, none)", "else"])
+        body = []
+        _local(stmts[3], env, constants, "entry", body)
+        _local(stmts[6], env, constants, "last", body)
+        body.append("let out ← publicEdits t slot.toNat entry.toNat last.toNat")
+        assigned = stmts[5]["Expr"]["kind"]["Assign"][2]
+        count = _value(assigned, env, constants)
+        move = stmts[8]["Expr"]["kind"]["Call"]["args"]
+        vals = block["tail"]["kind"]["Call"]["args"]
+        args = [_value(a["expr"], env, constants) for a in move + vals]
+        keys, hole, last, values, removed, end = args
+        body.append("let (_, keys) := move_last_key %s %s %s" % (keys, hole, last))
+        body.append("let (prior, values) := remove_binding %s %s %s" % (values, removed, end))
+        body.append("pure (⟨keys, values, publicHashes t entry.toNat last.toNat, out, t.mask, %s⟩, prior)" % count)
+    code.extend(["  " + l for l in body])
+    return "do\n  " + "\n  ".join(code)
+
+def _observer(method, constants, position):
+    env = {p["name"]: n for p, n in zip(method["params"], ["t", "k"])}
+    block = method["body"]["kind"]["Block"]
+    body = block["statements"]
+    lines = []
+    _local(body[0], env, constants, "h", lines)
+    if position:
+        _local(body[1], env, constants, "slot", lines)
+        branch = body[2]["Expr"]["kind"]["If"]
+        early = branch["then"]["kind"]["Block"]["statements"][0]["Expr"]["kind"]["Return"]
+        lines.append("if %s then %s else" % (_value(branch["condition"], env, constants), _value(early, env, constants)))
+    lines.append(_value(block["tail"], env, constants))
+    return "\n  " + "\n  ".join(lines)
+
+def _lower(hir):
+    functions = {f["name"]: f for i in hir["items"] for f in [i.get("Function")] if f != None}
+    constants = {name: _constant(functions[name]) for name in [
+        _PREFIX + "const$KEEP_1INDEX", _PREFIX + "const$MAX_1LOAD_1TEST_1CAPACITY", _PREFIX + "none_1id",
+    ]}
+    capacity = functions[_PREFIX + "rebuild_1capacity"]
+    if [p["ty"] for p in capacity["params"]] != [_WORD] * 3 or capacity["result"] != _WORD:
+        fail("Unsupported rebuild_capacity signature")
+    decision = _expr(capacity["body"], {p["name"]: a for p, a in zip(capacity["params"], ["cap", "size", "tombs"])}, constants)
+    methods = [m for i in hir["items"] if "Impl" in i and i["Impl"]["ty"].get("Named", [""])[0] == _PREFIX + "FlatTable"
+               for m in i["Impl"]["methods"] if m["name"] in ["insert", "remove", "position", "contains_key"]]
+    if sorted([m["name"] for m in methods]) != ["contains_key", "insert", "position", "remove"]:
+        fail("Missing or ambiguous generic FlatTable mutation driver")
+    by_name = {m["name"]: m for m in methods}
+    mix = functions[_PREFIX + "mix"]
+    bits = _expr(mix["body"], {mix["params"][0]["name"]: "h"}, constants, word_literals = True)
+    slots, hashes = _remove(by_name["remove"], constants)
+    return struct(limit = constants[_PREFIX + "const$MAX_1LOAD_1TEST_1CAPACITY"], decision = decision,
+                  slots = slots, hashes = hashes, mix = bits, insert = _driver(by_name["insert"], constants, True),
+                  remove = _driver(by_name["remove"], constants, False), position = _observer(by_name["position"], constants, True),
+                  contains = _observer(by_name["contains_key"], constants, False))
+
+def compile_flat_dense_source(ctx, root, work, vesper, lean, units):
+    # These units have already been located by the compiler lexer in the
+    # production package. Reuse the extracted arrays and affine payload
+    # operations in the generic public body, including their return values.
+    unit = work + "/flat-table-dense.ves"
+    proofs = ["tests/fixtures/lean_extract/" + name for name in ["flat_table_keys.proofs.lean", "flat_table_values.proofs.lean"]]
+    ctx.std.fs.write(unit, "\n".join([units[p] for p in proofs]))
+    model = capture(ctx, vesper, ["verify", unit, "--extract", "--emit-lean", "--lean", lean, "--timeout", str(_EXTRACTION_SECONDS)], root)
+    file = work + "/" + _DENSE_MODULE + ".lean"
+    ctx.std.fs.write(file, model + "\n" + "\n".join([ctx.std.fs.read_to_string(root + "/" + proof) for proof in proofs]))
+    check(ctx, lean, ["--root=" + work, "-DwarningAsError=true", "-o", work + "/" + _DENSE_MODULE + ".olean", file], root)
+    return capture(ctx, "git", ["hash-object", "--", file], root).strip()
+
+def check_flat_source(ctx, root, work, lean, hir, insert_mutant, remove_mutant, resize_mutant, invariant_mutant):
+    live = _lower(hir)
+    badRemove = _lower(remove_mutant)
+    badInsert = _lower(insert_mutant).insert
+    badDecision = _lower(resize_mutant).decision
+    invariant = check_flat_invariant(ctx, root, work, lean, hir, invariant_mutant)
+    code = """import FlatTableGrowth
+import FlatTableDenseSource
+import FlatTableInvariantSource
+namespace Vesper.FlatTableDriverSource
+open FlatTableSlotOf FlatTableSourceIndex FlatTableMutation FlatTableGrowth FlatTableInvariantSource
+variable {K V : Type} {eq : K → K → Bool} {hash : K → UInt64}
+
+def capacityLimit : Nat := %s
+def choose (cap size tombs : UInt64) : UInt64 := %s
+def changedCapacity (cap size tombs : UInt64) : UInt64 := %s
+theorem threshold_mutation_rejected : choose 8 6 0 ≠ changedCapacity 8 6 0 := by decide
+def chooseNat (c s t : Nat) := (choose (UInt64.ofNat c) (UInt64.ofNat s) (UInt64.ofNat t)).toNat
+
+theorem capacity_exact (c s t : Nat) (limit : c ≤ capacityLimit) (room : s + t < c) :
+    chooseNat c s t = targetCapacity c s t := by
+  change c ≤ 1152921504606846976 at limit
+  have fit (i : Nat) (h : i ≤ c) : (UInt64.ofNat i).toNat = i :=
+    UInt64.toNat_ofNat_of_lt' (show i < 18446744073709551616 by omega)
+  unfold chooseNat choose targetCapacity loadParts occupiedParts growthFactor
+  split <;> (try split) <;>
+    simp only [UInt64.lt_iff_toNat_lt, UInt64.toNat_add, UInt64.toNat_mul,
+      fit c (by omega), fit s (by omega), fit t (by omega),
+      UInt64.toNat_ofNat, Nat.reducePow, Nat.reduceMod] at * <;>
+    (try simp (disch := omega) only [Nat.mod_eq_of_lt] at *) <;> (try split) <;> (try split) <;> omega
+
+noncomputable def publicEdits (t : Table K V) (removed hole last : Nat) :
+    Option (Array UInt64) := %s
+noncomputable def changedEdits (t : Table K V) (removed hole last : Nat) :
+    Option (Array UInt64) := %s
+
+-- Two dense bindings, each at its home address. The moved tail's slot
+-- must name dense index zero after removing the first binding.
+private def pair : Table Bool Nat := ⟨#[false, true], #[10, 20], #[0, 1], #[1, 2, 0, 0], 3, 0⟩
+theorem removal_mutation_rejected :
+    (publicEdits pair 0 0 1).map (fun xs => words xs 1) = some 1 ∧
+    (changedEdits pair 0 0 1).map (fun xs => words xs 1) = some 2 := by decide
+
+theorem public_edits (t : Table K V) (removed hole last : Nat) :
+    publicEdits t removed hole last = editedSlots t removed hole last := by
+  by_cases same : hole = last <;> simp [publicEdits, editedSlots, same, words, tombstoneWord]
+
+theorem insert_with_capacity (laws : LawfulKeys eq hash) (t : Table K V) (k : K) (v : V)
+    (valid : Valid laws t) (limit : t.slots.size ≤ capacityLimit) :
+    ∃ next result, insertWith chooseNat laws t k v = some (next, result) ∧ Valid laws next ∧
+      lookup laws next k = some v ∧ result = lookup laws t k := by
+  have cap : (t.mask + 1).toNat = t.slots.size := by
+    rw [valid.mask, UInt64.sub_add_cancel, UInt64.toNat_ofNat_of_lt' valid.representable]
+  have agree : insertWith chooseNat laws t k v = insert laws t k v := by
+    simp only [FlatTableGrowth.insert, insertWith, cap, capacity_exact _ _ _ limit (space_before_insert valid.raw)]
+  rw [agree]
+  exact insert_contract laws t k v valid limit
+
+theorem remove_with_edits (laws : LawfulKeys eq hash) (t : Table K V) (k : K) (valid : Valid laws t) :
+    ∃ next result, removeWith publicEdits laws t k = some (next, result) ∧ Valid laws next ∧
+      position laws next k = none ∧ result = lookup laws t k ∧
+      ∀ q, eq q k = false → lookup laws next q = lookup laws t q := by
+  have agree : @publicEdits K V = editedSlots := by funext t r h l; apply public_edits
+  rw [agree]
+  exact remove_contract laws t k valid
+
+def mixWord (h : UInt64) : UInt64 := %s
+def mixed (rawHash : K → UInt64) (k : K) := mixWord (rawHash k)
+theorem mixedLaws {rawHash : K → UInt64} (laws : LawfulKeys eq rawHash) : LawfulKeys eq (mixed rawHash) :=
+  { laws with compatible := fun h => congrArg mixWord (laws.compatible h) }
+
+noncomputable def physicalFind (t : Table K V) (eq : K → K → Bool) (k : K) (h : UInt64) :=
+  ((findRawSlot eq h k (words t.slots) (rows t.keys) (words t.hashes)
+    (FlatTableIndexDecision.physicalPath t h)).map UInt64.ofNat).getD tombstoneWord
+
+private theorem source_find {rawHash : K → UInt64} (laws : LawfulKeys eq rawHash)
+    (t : Table K V) (k : K) (valid : Valid (mixedLaws laws) t) :
+    physicalFind t eq k (mixWord (rawHash k)) = findWord t eq k (mixWord (rawHash k)) := by
+  unfold physicalFind findWord
+  have path := FlatTableIndexDecision.physical_path_eq (mixedLaws laws) t k valid.representable valid.power valid.mask
+  change FlatTableIndexDecision.physicalPath t (mixWord (rawHash k)) = walk t.slots.size (mixWord (rawHash k)) at path
+  rw [path]
+
+noncomputable def runInsert (eq : K → K → Bool) (rawHash : K → UInt64) (t : Table K V) (k : K) (v : V) :
+    Option (Table K V × Option V) := %s
+
+def publicHashes (t : Table K V) (hole last : Nat) := %s
+theorem moved_hashes (t : Table K V) (hole last : Nat) (inside : last < t.hashes.size) :
+    publicHashes t hole last = editRows t.hashes hole last := by
+  by_cases same : hole = last <;> simp [publicHashes, editRows, inside, same]
+
+private theorem extracted_keys (xs : Array α) (hole last : UInt64)
+    (count : xs.size = last.toNat + 1) (bound : hole.toNat ≤ last.toNat) :
+    (move_last_key xs hole last).2 = editRows xs hole.toNat last.toNat := by
+  apply Array.ext_getElem?
+  intro i
+  exact (moved_keys_at xs hole last count.symm bound i).trans
+    (congrFun (dense_edits xs _ _ bound count).2.2.1 i).symm
+
+private theorem extracted_values (xs : Array α) (hole last : UInt64)
+    (count : xs.size = last.toNat + 1) (bound : hole.toNat ≤ last.toNat) :
+    remove_binding xs hole last = (xs[hole.toNat]?, editValues xs hole.toNat last.toNat) := by
+  obtain ⟨previous, after⟩ := remove_binding_exact xs hole last count.symm bound
+  apply Prod.ext previous (Array.ext_getElem? ?_)
+  intro i
+  exact (after i).trans (congrFun (dense_edits xs _ _ bound count).2.2.2 i).symm
+
+noncomputable def runRemove (eq : K → K → Bool) (rawHash : K → UInt64) (t : Table K V) (k : K) :
+    Option (Table K V × Option V) := %s
+
+noncomputable def publicPosition (eq : K → K → Bool) (rawHash : K → UInt64) (t : Table K V) (k : K) : UInt64 := %s
+noncomputable def publicContains (eq : K → K → Bool) (rawHash : K → UInt64) (t : Table K V) (k : K) : Bool := %s
+noncomputable def publicLookup (eq : K → K → Bool) (rawHash : K → UInt64) (t : Table K V) (k : K) :=
+  t.vals[(publicPosition eq rawHash t k).toNat]?
+
+noncomputable def changedInsert (eq : K → K → Bool) (rawHash : K → UInt64) (t : Table K V) (k : K) (v : V) :
+    Option (Table K V × Option V) := %s
+noncomputable def changedRemove (eq : K → K → Bool) (rawHash : K → UInt64) (t : Table K V) (k : K) :
+    Option (Table K V × Option V) := %s
+
+""" % (live.limit, live.decision, badDecision, live.slots, badRemove.slots, live.mix, live.insert, live.hashes,
+       live.remove, live.position, live.contains, badInsert, badRemove.remove.replace("publicEdits", "changedEdits"))
+    source = work + "/" + _MODULE + ".lean"
+    ctx.std.fs.write(source, code + ctx.std.fs.read_to_string(root + "/" + _DRIVER_PROOF))
+    check(ctx, lean, ["--root=" + work, "-DwarningAsError=true", "-o", work + "/" + _MODULE + ".olean", source],
+          root, {"LEAN_PATH": work})
+    return dict(module = _MODULE, proof_inputs = [_DRIVER_PROOF], invariant = invariant, generated_lean_blob = capture(ctx, "git", ["hash-object", "--", source], root).strip(),
+                theorems = ["Vesper." + _MODULE + "." + t for t in [
+                    "capacity_exact", "public_edits", "public_insert", "public_remove",
+                    "removal_mutation_rejected", "threshold_mutation_rejected", "insert_readback_mutation", "remove_frame_mutation",
+                ]])
