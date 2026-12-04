@@ -274,7 +274,7 @@ pub(crate) use run::driver_run;
 
 /// The Vesper driver's checked-world declarations (#2024) through the
 /// world swap.
-pub(crate) use world::{driver_world, driver_world_begin};
+pub(crate) use world::driver_world;
 
 // The Vesper driver's wasm and eBPF builds (#1895) take those swaps' input
 // words.

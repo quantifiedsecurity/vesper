@@ -349,10 +349,15 @@ enum Step {
     // (`EbpfBuild`) to the Vesper eBPF driver (#1895). The Vesper front
     // end calls Forge directly with its expansion for 4 (`Parse`).
     // Numbers are never reused.
+    //
+    // 9 (`Check`) is gone too: the Vesper driver sequences the check's
+    // parts itself (#1900) and never asked for the whole pass. 81
+    // (`WorldBegin`) is gone: the Vesper driver always collects a
+    // standalone source's declarations itself (`VESPER_HYBRID_WORLD=0`
+    // no longer exists).
     Load = 2,
     PackageVsys = 7,
     VsysRun = 8,
-    Check = 9,
     LibBuild = 10,
     Optimize = 12,
     Run = 13,
@@ -382,17 +387,13 @@ enum Step {
     Graph = 75,
     /// The checked world's declarations, for the Vesper driver to hold.
     WorldDecls = 80,
-    /// 1 when the Vesper driver collects the declarations itself (the
-    /// world swap, #2024 slice 2c), else 0.
-    WorldBegin = 81,
     HirInput = 82,
 }
 
-const STEPS: [Step; 29] = [
+const STEPS: [Step; 27] = [
     Step::Load,
     Step::PackageVsys,
     Step::VsysRun,
-    Step::Check,
     Step::LibBuild,
     Step::Optimize,
     Step::Run,
@@ -417,7 +418,6 @@ const STEPS: [Step; 29] = [
     Step::LoadBegin,
     Step::Graph,
     Step::WorldDecls,
-    Step::WorldBegin,
 ];
 
 /// A pass failed; its message is the session's text.
@@ -535,8 +535,7 @@ impl Session {
                 })?;
                 Ok(0)
             }
-            Step::Check
-            | Step::CheckUntyped
+            Step::CheckUntyped
             | Step::CheckTensor
             | Step::CheckFrontend
             | Step::CheckUses
@@ -556,7 +555,7 @@ impl Session {
                 self.backends_step(step, arg)
             }
             Step::LoadBegin | Step::Graph => self.load_step(step, arg),
-            Step::WorldDecls | Step::WorldBegin => self.world_step(step, arg),
+            Step::WorldDecls => self.world_step(step, arg),
         }
     }
 }

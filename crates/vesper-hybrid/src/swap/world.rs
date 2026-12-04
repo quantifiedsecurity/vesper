@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use super::{Registry, Swap, env_off, on, pass, stats};
+use super::{Registry, Swap, pass, stats};
 
 /// Worlds whose declarations the Vesper collector answered.
 static WORLD_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -24,12 +24,6 @@ pub(super) fn report() {
         WORLD_CALLS.load(Relaxed),
     );
     COST.report();
-}
-
-/// Whether the Vesper driver collects a standalone source's declarations
-/// itself (`VESPER_HYBRID_WORLD=0` turns it off).
-pub(crate) fn driver_world_begin() -> bool {
-    on("world") && !env_off("VESPER_HYBRID_WORLD")
 }
 
 /// The Vesper driver's `decls` stream for `world`; at stats level 2 the

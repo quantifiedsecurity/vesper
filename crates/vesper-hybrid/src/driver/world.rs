@@ -22,7 +22,6 @@ impl Session {
                 };
                 Ok(0)
             }
-            Step::WorldBegin => Ok(i64::from(crate::vesper_hybrid::driver_world_begin())),
             _ => Err(format!("driver: step {} is not a world step", step as u32)),
         }
     }

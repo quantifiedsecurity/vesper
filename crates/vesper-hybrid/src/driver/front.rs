@@ -219,11 +219,6 @@ fn encode_package_diagnostics_json_stream(
 impl Session {
     pub(super) fn front_step(&mut self, step: Step, _arg: &[u8]) -> Result<i64, String> {
         match step {
-            Step::Check => {
-                let checked = check::check(&self.parsed()?.module);
-                self.checked = Some(checked);
-                self.report_check()
-            }
             // `check::check`'s parts, sequenced by `check` in
             // packages/vesper-driver-passes/src/lib.ves (#1900).
             Step::CheckUntyped => {
