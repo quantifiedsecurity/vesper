@@ -11,7 +11,7 @@
 #![allow(dead_code)]
 
 use super::ir_words::{Tables, encodable_with};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use vesper::check::World;
 use vesper::ir::Program;
 
@@ -522,24 +522,9 @@ fn sites(world: &World, program: &Program, t: &mut Tables) -> Vec<u64> {
         out.extend(vtab);
     }
     // The functions whose effect slots a scoped capability fills, which the
-    // callee names by the binder's label, or that carry a scoped label of
-    // their own (`$fncap:` or `$cap`), which the runtime keys by `$static:`.
-    let mut labelled: BTreeMap<&str, BTreeMap<usize, &str>> = BTreeMap::new();
+    // callee names by the binder's label.
+    out.push(world.formal_slot_labels.len() as u64);
     for (name, slots) in &world.formal_slot_labels {
-        let entry = labelled.entry(name).or_default();
-        for (index, label) in slots {
-            entry.insert(*index, label);
-        }
-    }
-    for (name, function) in &world.functions {
-        for (index, effect) in function.effects.instances.iter().enumerate() {
-            if let Some(label) = effect.label.as_deref().filter(|l| is_scoped_label(l)) {
-                labelled.entry(name).or_default().insert(index, label);
-            }
-        }
-    }
-    out.push(labelled.len() as u64);
-    for (name, slots) in &labelled {
         out.extend([t.enc.name(name), slots.len() as u64]);
         for (index, label) in slots {
             out.extend([*index as u64, t.enc.name(label)]);
@@ -936,13 +921,4 @@ fn vector_site(op: &vesper::vector::VectorOp) -> Option<Vec<u64>> {
     ];
     words.extend(constants.iter().map(|c| u64::from(*c)));
     Some(words)
-}
-
-/// The label prefixes of a scoped capability (`is_scoped_capability` in
-/// `src/check.rs`): a function slot's and a handler's.
-const FUNCTION_CAPABILITY_PREFIX: &str = "$fncap:";
-const HANDLER_CAPABILITY_PREFIX: &str = "$cap";
-
-fn is_scoped_label(label: &str) -> bool {
-    label.starts_with(FUNCTION_CAPABILITY_PREFIX) || label.starts_with(HANDLER_CAPABILITY_PREFIX)
 }

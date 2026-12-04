@@ -225,6 +225,8 @@ pub copy struct Fi {
     value_count: u64,
     first_block: u64,
     reached: bool,
+    // The effects row type (`Row`), or 0 when it has none.
+    effects: u32,
 }
 
 pub copy struct Pm {
@@ -249,6 +251,11 @@ copy struct Ev {
     serial: u64,
     site: u64,
     effect: u32,
+    // The `$static:` key + 1 this entry also answers to, or 0: a callee names
+    // its own scoped slot `$fncap:<fn>:<index>` (`find_static`).
+    alias: u64,
+    // The `$label:` key (label + 1) this entry also answers to, or 0.
+    label_alias: u64,
 }
 const EV_ALL_KEYS: u32 = 4294967295;
 
@@ -928,9 +935,6 @@ pub fn read_sites(inout machine: M, inout reader: Reader, in bytes: Slice[u8]) {
             machine.slot_labels.push(slot);
             machine.slot_labels.push(label);
         }
-    }
-    if machine.slot_labels.len() != 0 {
-        decline(inout machine, "effect slots named by their binder's label", NONE32);
     }
 }
 
@@ -2524,6 +2528,7 @@ pub fn load(inout machine: M, entry_index: u64) {
             machine.params.push(Pm { name: name, pass: pass, ty: param_ty });
         }
         // result, effects
+        let result_effects = n32(machine.program.op(inc(cursor)));
         cursor = add(cursor, 2);
         let bound_count = machine.program.op(cursor);
         cursor = add(inc(cursor), wrapping_mul(bound_count, 2));
@@ -2566,7 +2571,8 @@ pub fn load(inout machine: M, entry_index: u64) {
             param_count: param_count,
             value_count: value_count,
             first_block: fn_row.b0,
-            reached: false
+            reached: false,
+            effects: result_effects
         });
         if w(fn_row.name) >= machine.fn_of.len() {
             machine.fn_of.resize(inc(w(fn_row.name)), 0);
@@ -4262,7 +4268,8 @@ pub fn func(in machine: M, func_index: u64) -> Fi {
                 param_count: 0,
                 value_count: 0,
                 first_block: 0,
-                reached: false
+                reached: false,
+                effects: 0
             },
     }
 }
@@ -5151,6 +5158,7 @@ fn step(inout machine: M) {
         if dyn_site != NONE64 {
             machine.dyn_site = inc(dyn_site);
         }
+        push_callee_evidence(inout machine, callee_index);
         invoke(inout machine, callee_index);
         return;
     } else if op == Op::Handle {
@@ -6574,8 +6582,9 @@ pub fn find_labelled(inout machine: M, label: u64) -> u64 {
         } else if frame.kind == FR_EVIDENCE {
             for j in frame.block..add(frame.block, frame.ip) {
                 let ev = ev_at(in machine, j);
-                if ev.effect == EV_ALL_KEYS
-                    && site_word(in machine, add(ev.site, HS_LABEL)) == label
+                if (ev.effect == EV_ALL_KEYS
+                    && site_word(in machine, add(ev.site, HS_LABEL)) == label)
+                    || ev.label_alias == label
                 {
                     let found = live_handler(in machine, ev.serial);
                     if found == NONE64 {
@@ -6591,7 +6600,7 @@ pub fn find_labelled(inout machine: M, label: u64) -> u64 {
 fn ev_at(in machine: M, index: u64) -> Ev {
     match machine.evs.try_get(index) {
         Option::Some(found) => found,
-        Option::None => Ev { serial: 0, site: 0, effect: 0 },
+        Option::None => Ev { serial: 0, site: 0, effect: 0, alias: 0, label_alias: 0 },
     }
 }
 
@@ -6607,9 +6616,13 @@ fn push_evidence(inout machine: M) {
         i = wrapping_sub(i, 1);
         let frame = stack_at(in machine, i);
         if frame.kind == FR_HANDLER {
-            machine
-                .evs
-                .push(Ev { serial: frame.serial, site: frame.func_index, effect: EV_ALL_KEYS });
+            machine.evs.push(Ev {
+                serial: frame.serial,
+                site: frame.func_index,
+                effect: EV_ALL_KEYS,
+                alias: 0,
+                label_alias: 0
+            });
         } else if frame.kind == FR_EVIDENCE {
             for j in frame.block..add(frame.block, frame.ip) {
                 let ev = ev_at(in machine, j);
@@ -6661,7 +6674,9 @@ fn find_static(inout machine: M, key: u32) -> u64 {
         } else if frame.kind == FR_EVIDENCE {
             for j in frame.block..add(frame.block, frame.ip) {
                 let ev = ev_at(in machine, j);
-                if site_word(in machine, add(ev.site, HS_STATIC)) == w(key) {
+                if site_word(in machine, add(ev.site, HS_STATIC)) == w(key)
+                    || ev.alias == inc(w(key))
+                {
                     let found = live_handler(in machine, ev.serial);
                     if found == NONE64 {
                         decline(inout machine, "evidence of a handler no longer installed", NONE32);
@@ -6701,13 +6716,104 @@ fn push_bound(inout machine: M, ty: u32, ambient: bool) {
             machine.evs.push(Ev {
                 serial: handler.serial,
                 site: handler.func_index,
-                effect: effect_node.name
+                effect: effect_node.name,
+                alias: 0,
+                label_alias: 0
             });
         }
     }
     if ambient && row.tail != 0 {
         push_evidence(inout machine);
     }
+}
+
+// The `$static:` key + 1 of function `name`'s own scoped slot
+// `$fncap:<name>:<index>` (the key a callee's nested calls name it by), or 0
+// when no label spells it.
+fn slot_alias(in machine: M, name: u32, index: u64) -> u64 {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout text, "$static:$fncap:");
+    put_sym(inout text, machine.ctx.names, name);
+    put(inout text, ":");
+    push_decimal(inout text, index);
+    let key = machine.ctx.names.lookup(in text[0..text.len()]);
+    if key == NONE32 { 0 } else { inc(w(key)) }
+}
+
+// The label + 1 that function `func_index`'s slot `slot` is named by in its
+// body (`formal_slot_labels`), or 0.
+fn formal_label(in machine: M, func_index: u64, slot: u64) -> u64 {
+    let mut at = 0;
+    loop {
+        if at >= machine.slot_labels.len() {
+            return 0;
+        }
+        if u64_at(in machine.slot_labels, at) == func_index
+            && u64_at(in machine.slot_labels, inc(at)) == slot
+        {
+            return inc(u64_at(in machine.slot_labels, add(at, 2)));
+        }
+        at = add(at, 3);
+    }
+}
+
+// What a named call binds for the callee's labelled effect slots
+// (`Runtime::call`): per slot, the caller's handler for the slot's label
+// (`$static:<label>` for a `$cap`/`$fncap:` one, else `$label:<label>`), as an
+// evidence frame under the callee. The entry answers to the slot's own label,
+// its `$fncap:<fn>:<index>` key and the binder's label the callee names it by.
+fn push_callee_evidence(inout machine: M, func_index: u64) {
+    let info = func(in machine, func_index);
+    if info.effects == 0 {
+        return;
+    }
+    let node = machine.ctx.types.node(info.effects);
+    if node.kind != TyKind::Row {
+        return;
+    }
+    let row = machine.ctx.types.row(node.r2);
+    let start = machine.evs.len();
+    for i in 0..w(row.n) {
+        let effect_node = machine.ctx.types.effect_at(add(w(row.a), i));
+        if effect_node.label == 0 {
+            continue;
+        }
+        let label = wrapping_sub(effect_node.label, 1);
+        let scoped = bound_label(in machine, label);
+        let mut found = NONE64;
+        if scoped {
+            let key = static_key(in machine, label);
+            if key != NONE32 {
+                found = find_static(inout machine, key);
+            }
+        } else {
+            found = find_labelled(inout machine, w(effect_node.label));
+        }
+        if found == NONE64 {
+            continue;
+        }
+        let handler = stack_at(in machine, found);
+        let alias = slot_alias(in machine, info.name, i);
+        let formal = formal_label(in machine, func_index, i);
+        machine.evs.push(Ev {
+            serial: handler.serial,
+            site: handler.func_index,
+            effect: effect_node.name,
+            alias: alias,
+            label_alias: w(effect_node.label)
+        });
+        if formal != 0 && formal != w(effect_node.label) {
+            machine.evs.push(Ev {
+                serial: handler.serial,
+                site: handler.func_index,
+                effect: effect_node.name,
+                alias: 0,
+                label_alias: formal
+            });
+        }
+    }
+    let count = wrapping_sub(machine.evs.len(), start);
+    push_evidence_frame(inout machine, start, count);
 }
 
 // `qualify_value` of a callable at function type `ty`: its evidence from
