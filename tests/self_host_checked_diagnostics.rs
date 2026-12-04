@@ -1577,7 +1577,7 @@ fn plain_conformances_match_rust_or_decline() {
 
 /// Row-generic functions (`fn apply[e: eff]`): the source, whether Rust
 /// accepts it, and whether the Vesper chain certifies it. A valid program may
-/// still decline (a row bound to an effect), a failing one must not certify.
+/// still decline, a failing one must not certify.
 const ROW_GENERIC_SOURCES: &[(&str, bool, bool)] = &[
     (
         "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn main() -> u64 { apply(|x: u64| x, 1) }",
@@ -1592,6 +1592,36 @@ const ROW_GENERIC_SOURCES: &[(&str, bool, bool)] = &[
     (
         "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn good() -> u64 eff [Fail[u64]] { apply(|x: u64| -> u64 eff [Fail[u64]] { Fail::raise(x) }, 1) }",
         true,
+        true,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn good() -> u64 eff [Fail[u64]] { let f = |x: u64| -> u64 eff [Fail[u64]] { Fail::raise(x) }; apply(f, 1) }",
+        true,
+        true,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn good() -> u64 eff [Fail[i64]] { apply(|x: u64| -> u64 eff [Fail[i64]] { Fail::raise(1) }, 1) }",
+        true,
+        true,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn good() -> u64 eff [Fail[u64], Fail[i64]] { apply(|x: u64| -> u64 eff [Fail[u64]] { Fail::raise(x) }, 1) }",
+        true,
+        true,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn good() -> u64 eff [Fail[i64], Fail[u64]] { apply(|x: u64| -> u64 eff [Fail[i64]] { Fail::raise(1) }, 1) }",
+        true,
+        true,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn bad() -> u64 { apply(|x: u64| -> u64 eff [Fail[u64]] { Fail::raise(x) }, 1) }",
+        false,
+        false,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn bad() -> u64 eff [Fail[i64]] { apply(|x: u64| -> u64 eff [Fail[u64]] { Fail::raise(x) }, 1) }",
+        false,
         false,
     ),
     (
@@ -1607,6 +1637,31 @@ const ROW_GENERIC_SOURCES: &[(&str, bool, bool)] = &[
     (
         "fn bad[a: eff, b: eff](sink f: fn(u64) -> u64 eff [a], sink g: fn(u64) -> u64 eff [b], x: u64) -> u64 eff [a] { g(x) }",
         false,
+        false,
+    ),
+    (
+        "fn relay[r: eff](value: i64) -> i64 eff [r] { value } fn pure() -> i64 { relay[eff []](1) } fn open[r: eff](value: i64) -> i64 eff [r] { relay[eff [r]](value) }",
+        true,
+        true,
+    ),
+    (
+        "effect Offset { fn offset() -> i64; } fn relay[r: eff](value: i64) -> i64 eff [r] { value } fn good() -> i64 eff [Offset] { relay[eff [Offset]](1) }",
+        true,
+        true,
+    ),
+    (
+        "effect Offset { fn offset() -> i64; } fn relay[r: eff](value: i64) -> i64 eff [r] { value } fn bad() -> i64 { relay[eff [Offset]](1) }",
+        false,
+        false,
+    ),
+    (
+        "linear effect Read { fn read() -> i64; } fn relay[r: eff](value: i64) -> i64 eff [r] { value } gen fn readings[r: eff]() -> i64 eff [Read | r] { yield relay[eff [r]](Read::read()); yield Read::read(); } gen fn single[r: eff](value: i64) -> i64 eff [r] { yield relay[eff [r]](value); } fn main() -> i64 { let mut source = readings[eff []](); let mut plain = single[eff []](2); let initial = plain.next(); let base = initial.unwrap_or(0); let observed = handle Read in { let a = source.next(); let b = source.next(); wrapping_add(a.unwrap_or(0), b.unwrap_or(0)) } with { return value => value, read(k) => k(20), }; wrapping_add(base, observed) }",
+        true,
+        true,
+    ),
+    (
+        "linear effect Read { fn adjust(value: i64) -> i64; } linear effect Offset { fn offset() -> i64; } fn supplied() -> i64 eff [Offset] { Offset::offset() } gen fn readings[r: eff](source: copy fn() -> i64 eff [r]) -> i64 eff [Read | r] { yield Read::adjust(source()); } fn main() -> i64 { let mut cursor = readings[eff [Offset]](supplied); let first = handle Read in { handle Offset in { cursor.next() } with { return value => value, offset(k) => k(10), } } with { return value => value, adjust(value, k) => k(value), }; first.unwrap_or(0) }",
+        true,
         false,
     ),
 ];

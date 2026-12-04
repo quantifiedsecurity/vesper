@@ -187,8 +187,9 @@ pub fn callee_rows_unported(inout ck: Ck, sig: FnSig, in capability: ChunkSeq[u8
 // caller like the callee's own, an unlabeled one (or a latent one, which
 // resolves by its effect) judged by `accepted`. A row variable that no
 // argument binds, a bound row with a tail of its own, and an instance
-// labeled with a capability are Rust's E0406 or a capability this chain does
-// not follow: the `U` row.
+// labeled with an alias this chain does not know are Rust's E0406 or a
+// capability it does not follow: the `U` row. An instance labeled with a
+// capability of the checked function is provided by its declaration.
 fn bound_row_unported(inout ck: Ck, sig: FnSig, in vars: Vars) {
     let bound = vars.get(wrapping_sub(sig.row_tail, 1));
     if bound == NO_NAME || ck.ctx.types.node(bound).kind != TyKind::Row {
@@ -196,7 +197,9 @@ fn bound_row_unported(inout ck: Ck, sig: FnSig, in vars: Vars) {
         return;
     }
     let row = ck.ctx.types.row(ck.ctx.types.node(bound).r2);
-    if row.tail != 0 {
+    // A tail of the bound row is the checked function's own row variable
+    // (a row argument written `eff [r]` inside it), which its row holds.
+    if row.tail != 0 && row.tail != ck.fsig(ck.current).row_tail {
         open_row(inout ck, sig);
         return;
     }
@@ -205,9 +208,10 @@ fn bound_row_unported(inout ck: Ck, sig: FnSig, in vars: Vars) {
         if is_capability_effect(in ck, eff.name) {
             continue;
         }
+        let mut label = 0;
         if eff.label != 0 {
-            let label = request_label(inout ck, eff.label);
-            if ck.skip || label != 0 {
+            label = request_label(inout ck, eff.label);
+            if ck.skip {
                 open_row(inout ck, sig);
                 return;
             }
@@ -216,11 +220,36 @@ fn bound_row_unported(inout ck: Ck, sig: FnSig, in vars: Vars) {
         for j in 0..w(eff.n) {
             ck.inst_args.push(u32_at(in ck.ctx.types.items, add(w(eff.a), j)));
         }
-        let request = Inst { name: eff.name, label: 0, arg_start: start, arg_count: eff.n };
-        if !accepted(inout ck, request) {
+        let request = Inst { name: eff.name, label: label, arg_start: start, arg_count: eff.n };
+        // An instance labeled with a capability requests that capability:
+        // the checked function's row provides it only by declaring it.
+        let provided = if label != 0 {
+            own_capability(inout ck, request)
+        } else {
+            accepted(inout ck, request)
+        };
+        if !provided {
             put_row(inout ck, request.name);
         }
     }
+}
+
+// Whether the capability `request` is labeled with is one of the checked
+// function's own row (its `function_capability`) and has the request's
+// effect and arguments (`active_effect` finds it by label, E0400 when its
+// arguments differ).
+fn own_capability(inout ck: Ck, request: Inst) -> bool {
+    let sig = ck.fsig(ck.current);
+    for i in 0..w(sig.inst_count) {
+        let d = ck.inst(add(w(sig.inst_start), i));
+        if d.name == request.name
+            && function_capability(inout ck, sig.name, i) == request.label
+            && same_inst_args(in ck, d, request)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 // Whether the checked function's row provides the unlabeled `request` the

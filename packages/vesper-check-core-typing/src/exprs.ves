@@ -1432,8 +1432,22 @@ pub fn static_str_results(in ck: Ck) -> bool {
 fn foreign(in ck: Ck, ty: u32) -> bool {
     let node = ck.ctx.types.node(ty);
     if node.kind == TyKind::Row {
-        // Only a region argument (`eff [label: Region]`) is typed here.
-        return row_label(in ck, ty) == 0;
+        // A region argument (`eff [label: Region]`) is typed here, and so is
+        // a row of effects whose arguments are (a written row argument of a
+        // row generic).
+        if row_label(in ck, ty) != 0 {
+            return false;
+        }
+        let row = ck.ctx.types.row(node.r2);
+        for i in 0..w(row.n) {
+            let eff = ck.ctx.types.effect_at(add(w(row.a), i));
+            for j in 0..w(eff.n) {
+                if foreign(in ck, item(in ck.ctx.types, add(w(eff.a), j))) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
     if node.kind == TyKind::Fn {
         if foreign(in ck, node.r) {
@@ -3938,17 +3952,37 @@ fn require_named(inout ck: Ck, in name: Str, in args: ChunkSeq[u32]) {
     require_effect(inout ck, request);
 }
 
+// The row a call binds the callee's row variable to, when it has no tail:
+// `Checker::apply` requires its instances of the caller after the callee's
+// own. NONE32 when the call binds none (the handler's effects stay unknown).
+fn plain_bound_row(in ck: Ck, sig: FnSig, in vars: Vars) -> u32 {
+    let bound = vars.get(wrapping_sub(sig.row_tail, 1));
+    if bound == NONE32 || ck.ctx.types.node(bound).kind != TyKind::Row {
+        return NONE32;
+    }
+    let row = ck.ctx.types.row(ck.ctx.types.node(bound).r2);
+    if row.tail != 0 {
+        return NONE32;
+    }
+    bound
+}
+
 // `apply`'s requirement of the callee's row, its arguments substituted.
 fn callee_effects(inout ck: Ck, sig: FnSig, in vars: Vars) {
+    let mut bound = NONE32;
     if sig.row_tail != 0 {
-        // A row variable's instances (`vars[row]`): not ported; outside a
-        // closure they only leave the handler's effects unknown.
+        // A row variable's instances (`vars[row]`): followed only for a
+        // plain bound row; otherwise outside a closure they only leave the
+        // handler's effects unknown.
         if ck.frames.len() != 0 {
             ck.skip = true;
             return;
         }
-        mark_unknown(inout ck);
-        open_row(inout ck, sig);
+        bound = plain_bound_row(in ck, sig, in vars);
+        if bound == NONE32 {
+            mark_unknown(inout ck);
+            open_row(inout ck, sig);
+        }
     }
     for i in 0..w(sig.inst_count) {
         let inst = ck.inst(add(w(sig.inst_start), i));
@@ -3965,6 +3999,25 @@ fn callee_effects(inout ck: Ck, sig: FnSig, in vars: Vars) {
             arg_count: inst.arg_count
         };
         require_effect(inout ck, request);
+    }
+    if bound != NONE32 {
+        let row = ck.ctx.types.row(ck.ctx.types.node(bound).r2);
+        for i in 0..w(row.n) {
+            let eff = ck.ctx.types.effect_at(add(w(row.a), i));
+            let start = n32(ck.inst_args.len());
+            for j in 0..w(eff.n) {
+                ck.inst_args.push(u32_at(in ck.ctx.types.items, add(w(eff.a), j)));
+            }
+            let mut label = 0;
+            if eff.label != 0 {
+                label = request_label(inout ck, eff.label);
+                if ck.skip {
+                    return;
+                }
+            }
+            let request = Inst { name: eff.name, label: label, arg_start: start, arg_count: eff.n };
+            require_effect(inout ck, request);
+        }
     }
 }
 
@@ -5988,12 +6041,13 @@ fn apply_args(
             break;
         }
         let generic = ck.gen(add(w(sig.generic_start), i));
-        if generic.row {
+        let targ = u32_at(in types, explicit);
+        explicit = inc(explicit);
+        if generic.row && ck.ctx.types.node(targ).kind != TyKind::Row {
+            // A row generic's written argument that is no row: not ported.
             ck.skip = true;
             return hole;
         }
-        let targ = u32_at(in types, explicit);
-        explicit = inc(explicit);
         note(inout ck, targ);
         vars.set(generic.name, targ);
     }
