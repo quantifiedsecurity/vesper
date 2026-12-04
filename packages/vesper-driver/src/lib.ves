@@ -18,7 +18,10 @@ enum Ascii: _ {
     Dot = 46,
     Slash = 47,
     Colon = 58,
+    Equals = 61,
+    LeftBracket = 91,
     Backslash = 92,
+    RightBracket = 93,
     Underscore = 95,
 }
 
@@ -61,6 +64,11 @@ pub fn parsed_error() -> u32 {
 // `--help` among the options: print the CLI's help and succeed.
 pub fn parsed_help() -> u32 {
     2
+}
+
+// `--help` among a script's launcher options: print `SCRIPT_HELP` alone.
+pub fn parsed_script_help() -> u32 {
+    3
 }
 
 // Option slots: each is one span of `Options::text`, or absent.
@@ -498,6 +506,38 @@ fn space_before(in s: Slice[u8], j: u64) -> u64 {
     0
 }
 
+// The start of `s[a..b]` after its leading `White_Space` (`str::trim`).
+fn trim_start(in s: Slice[u8], a: u64, b: u64) -> u64 {
+    let mut a = a;
+    loop {
+        if a >= b {
+            break;
+        }
+        let k = space_at(in s[0..b], a);
+        if k == 0 {
+            break;
+        }
+        a = wrapping_add(a, k);
+    }
+    a
+}
+
+// The end of `s[a..b]` before its trailing `White_Space` (`str::trim`).
+fn trim_end(in s: Slice[u8], a: u64, b: u64) -> u64 {
+    let mut b = b;
+    loop {
+        if b <= a {
+            break;
+        }
+        let k = space_before(in s[a..b], wrapping_sub(b, a));
+        if k == 0 {
+            break;
+        }
+        b = wrapping_sub(b, k);
+    }
+    b
+}
+
 // `--verify=<list>`: comma-separated names or `all`, each trimmed.
 // Returns the bits, or appends the error message to `err` and returns 0
 // with `err` non-empty.
@@ -512,28 +552,8 @@ fn verifier_list(in list: Slice[u8], inout err: ChunkSeq[u8]) -> u64 {
             continue;
         }
         // One item: list[start..i], trimmed.
-        let mut a = start;
-        let mut b = i;
-        loop {
-            if a >= b {
-                break;
-            }
-            let k = space_at(in list[0..b], a);
-            if k == 0 {
-                break;
-            }
-            a = wrapping_add(a, k);
-        }
-        loop {
-            if b <= a {
-                break;
-            }
-            let k = space_before(in list[a..b], wrapping_sub(b, a));
-            if k == 0 {
-                break;
-            }
-            b = wrapping_sub(b, k);
-        }
+        let a = trim_start(in list, start, i);
+        let b = trim_end(in list, a, i);
         let item = list[a..b];
         if eq(in item, in "all") {
             bits = bits | verify_all();
@@ -686,6 +706,9 @@ fn lib_what(k: u64) -> Str {
 pub fn parse(in args: Args) -> Parsed {
     let n = args_count(in args);
     let command = command_code(in args.bytes[0..arg_end(in args, 0)]);
+    if (command == cmd_run() || command == cmd_jit()) && script_launch(in args) {
+        return parse_script(in args, command);
+    }
     let mut o = options_new(command);
     let mut input_seen = false;
     let mut i: u64 = 1;
@@ -821,6 +844,251 @@ pub fn parse(in args: Args) -> Parsed {
         set(inout o, slot_input(), in a);
     }
     validate(sink o)
+}
+
+// ---------------------------------------------------------------------------
+// Scripts: `vesper run` and `jit` with a `--` or a launcher flag go to the
+// script launcher (`uses_script_entry` and `execute` in
+// src/script_commands.rs) instead of the compile path. A source that
+// selects a script by its contents needs the file and stays with the host.
+
+// The script launcher's messages (src/script_commands.rs).
+const CEILING_REPEATED: Str = "empty or repeated capability in --capability-ceiling";
+const CEILING_UNBALANCED: Str = "unbalanced capability ceiling";
+const SCRIPT_TIERS: Str = "choose one of --aot, --jit or --sandbox";
+const SCRIPT_PATHS: Str = "expected a single script path, followed by script arguments after --";
+const SCRIPT_MISSING: Str = "missing script file";
+const SCRIPT_FUEL: Str = "--fuel requires a positive integer";
+
+// The end of an option's name: its first `=`, or its length.
+fn flag_name_end(in a: Slice[u8]) -> u64 {
+    for i in 0..a.len() {
+        if at(in a, i) == Ascii::Equals {
+            return i;
+        }
+    }
+    a.len()
+}
+
+// `script_tier`: `--aot`, `--jit` or `--sandbox`.
+fn script_tier(in name: Slice[u8]) -> bool {
+    eq(in name, in "--aot") || eq(in name, in "--jit") || eq(in name, in "--sandbox")
+}
+
+// A sandbox grant with a value: `--allow-read`, `--allow-write` or
+// `--allow-env`.
+fn script_grant(in name: Slice[u8]) -> bool {
+    eq(in name, in "--allow-read")
+        || eq(in name, in "--allow-write")
+        || eq(in name, in "--allow-env")
+}
+
+// `is_script_flag`: a tier, a grant, the ceiling or `--locked`, with or
+// without `=value`.
+fn is_script_flag(in a: Slice[u8]) -> bool {
+    let name = a[0..flag_name_end(in a)];
+    script_tier(in name)
+        || script_grant(in name)
+        || eq(in name, in "--capability-ceiling")
+        || eq(in name, in "--locked")
+}
+
+// The index of the first `--` argument, or the argument count.
+fn dashdash(in args: Args) -> u64 {
+    let n = args_count(in args);
+    let mut i: u64 = 1;
+    loop {
+        if i >= n || eq(in args.bytes[arg_start(in args, i)..arg_end(in args, i)], in "--") {
+            return i;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// Whether `run` or `jit` arguments go to the script launcher: a `--`, or
+// a launcher flag before it.
+fn script_launch(in args: Args) -> bool {
+    let end = dashdash(in args);
+    if end < args_count(in args) {
+        return true;
+    }
+    for i in 1..end {
+        if is_script_flag(in args.bytes[arg_start(in args, i)..arg_end(in args, i)]) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `s` and `t` hold the same bytes.
+fn same(in s: Slice[u8], in t: Slice[u8]) -> bool {
+    if s.len() != t.len() {
+        return false;
+    }
+    for i in 0..s.len() {
+        if at(in s, i) != at(in t, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// `parse_ceiling`'s error for a `--capability-ceiling` list, or "": names
+// split at top-level commas, each trimmed, none empty or repeated, and
+// brackets balanced.
+fn ceiling_error(in text: Slice[u8]) -> Str {
+    let n = text.len();
+    if n == 0 {
+        return "";
+    }
+    // Each name seen so far: its start and end in `text`.
+    let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut start: u64 = 0;
+    let mut brackets: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        let last = i >= n;
+        let c = at(in text, i);
+        if !last && c == Ascii::LeftBracket {
+            brackets = wrapping_add(brackets, 1);
+        } else if !last && c == Ascii::RightBracket {
+            if brackets == 0 {
+                return CEILING_UNBALANCED;
+            }
+            brackets = wrapping_sub(brackets, 1);
+        } else if (last || c == Ascii::Comma) && brackets == 0 {
+            let a = trim_start(in text, start, i);
+            let b = trim_end(in text, a, i);
+            if a == b {
+                return CEILING_REPEATED;
+            }
+            let mut k: u64 = 0;
+            loop {
+                if k >= names.len() {
+                    break;
+                }
+                let s0 = word(in names.as_slice(), k);
+                let s1 = word(in names.as_slice(), wrapping_add(k, 1));
+                if same(in text[s0..s1], in text[a..b]) {
+                    return CEILING_REPEATED;
+                }
+                k = wrapping_add(k, 2);
+            }
+            names.push(a);
+            names.push(b);
+            start = wrapping_add(i, 1);
+        }
+        if last {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    if brackets != 0 {
+        return CEILING_UNBALANCED;
+    }
+    ""
+}
+
+// The script launcher's arguments (`execute` with `Options::parse`): help
+// first, then each launcher argument before `--` in turn. The record
+// carries the command and the script path.
+fn parse_script(in args: Args, command: u32) -> Parsed {
+    let o = options_new(command);
+    let end = dashdash(in args);
+    for i in 1..end {
+        let a = args.bytes[arg_start(in args, i)..arg_end(in args, i)];
+        if eq(in a, in "--help") || eq(in a, in "-h") {
+            return Parsed {
+                status: parsed_script_help(),
+                message: ChunkSeq::new[u8](),
+                options: o,
+            };
+        }
+    }
+    let mut o = o;
+    let mut tier = command == cmd_jit();
+    let mut path_seen = false;
+    let mut i: u64 = 1;
+    loop {
+        if i >= end {
+            break;
+        }
+        let a0 = arg_start(in args, i);
+        let a1 = arg_end(in args, i);
+        let a = args.bytes[a0..a1];
+        i = wrapping_add(i, 1);
+        if a.len() == 0 || at(in a, 0) != Ascii::Dash {
+            if path_seen {
+                return fail_str(sink o, in SCRIPT_PATHS);
+            }
+            path_seen = true;
+            set(inout o, slot_input(), in a);
+            continue;
+        }
+        let name_end = flag_name_end(in a);
+        let name = a[0..name_end];
+        let inline = name_end < a.len();
+        if !inline && script_tier(in name) {
+            if tier {
+                return fail_str(sink o, in SCRIPT_TIERS);
+            }
+            tier = true;
+            continue;
+        }
+        if !inline && eq(in name, in "--locked") {
+            continue;
+        }
+        let fuel = eq(in name, in "--fuel");
+        let ceiling = eq(in name, in "--capability-ceiling");
+        if !fuel && !ceiling && !script_grant(in name) {
+            let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            m.extend(in "unknown script option '".as_bytes());
+            m.extend(in a);
+            m.extend(in "'".as_bytes());
+            return failed(sink o, in m.as_slice());
+        }
+        let mut v0 = wrapping_add(a0, wrapping_add(name_end, 1));
+        let mut v1 = a1;
+        if !inline {
+            if i >= end {
+                let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                m.extend(in name);
+                m.extend(in " requires a value".as_bytes());
+                return failed(sink o, in m.as_slice());
+            }
+            v0 = arg_start(in args, i);
+            v1 = arg_end(in args, i);
+            i = wrapping_add(i, 1);
+        }
+        let v = args.bytes[v0..v1];
+        if fuel {
+            match parse_fuel(in v) {
+                Option::Some(f) => {
+                    if f == 0 {
+                        return fail_str(sink o, in SCRIPT_FUEL);
+                    }
+                    o.fuel = f;
+                },
+                Option::None => {
+                    return fail_str(sink o, in SCRIPT_FUEL);
+                },
+            }
+        }
+        if ceiling {
+            let e = ceiling_error(in v);
+            if e.len() != 0 {
+                return fail_str(sink o, in e);
+            }
+        }
+    }
+    if !path_seen {
+        return fail_str(sink o, in SCRIPT_MISSING);
+    }
+    Parsed {
+        status: parsed_ok(),
+        message: ChunkSeq::new[u8](),
+        options: o,
+    }
 }
 
 // The checks after the argument loop, in the Rust CLI's order.

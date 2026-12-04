@@ -57,6 +57,10 @@ struct Parsed {
 const OK: u64 = 0;
 const ERROR: u64 = 1;
 const HELP: u64 = 2;
+/// The script launcher's help (`SCRIPT_HELP`): the end of the CLI's help.
+const SCRIPT_HELP: u64 = 3;
+/// Where `SCRIPT_HELP` starts in the CLI's help.
+const SCRIPT_HELP_START: &str = "\nScripts:\n";
 
 fn parse(args: &[&str]) -> Parsed {
     let input = args.join("\0");
@@ -277,6 +281,12 @@ fn compare(dir: &Path, args: &[&str], help: &str) -> Result<(), String> {
         }
         HELP => {
             if code != 0 || stdout != help || !stderr.is_empty() {
+                return Err(shown);
+            }
+        }
+        SCRIPT_HELP => {
+            let script = help.find(SCRIPT_HELP_START).map(|at| &help[at..]);
+            if code != 0 || script != Some(stdout.as_str()) || !stderr.is_empty() {
                 return Err(shown);
             }
         }
