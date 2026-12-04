@@ -5,7 +5,9 @@
 use @vesper/bounds-hoist::hoists::{HOIST_NONE, PREHEADER_VIEW, VIEW_STEPS_MASK, VIEW_STEPS_SHIFT};
 use @vesper/bounds-hoist::pass::{entry_views};
 use @vesper/check-data::input::{Ctx};
-use @vesper/check-data::types::{default_type};
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper/check-data::types::{Types, default_type};
+use @vesper/check-data::names::{Names};
 use @vesper/check-layout::{L_PRODUCT, layout_of, layouts_new};
 use @vesper/place-ir::{Program};
 use @vesper/place-ir::codes::{Op};
@@ -66,6 +68,36 @@ fn has_sequence(in p: Program, fi: u64) -> bool {
     false
 }
 
+// `entry_views`, with the heap it used freed again: each call decodes the
+// whole graph (a compiler-sized program's views held 6 GiB of dead decodings
+// at the object step's peak, #5462). Nothing it did survives but the rows,
+// unless it added a type: the table's records then sit above the mark.
+fn entry_views_kept(in p: Program, inout t: Types, in names: Names, fi: u64) -> ChunkSeq[u64] {
+    let from = stage2_heap_mark();
+    let before = t.growth_mark();
+    let rows = entry_views(in p, inout t, in names, fi);
+    if t.growth_mark() != before {
+        return rows;
+    }
+    let top = stage2_heap_mark();
+    let high = copy_words(in rows);
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if from == NO_HEAP_MARK || top < from || need > wrapping_sub(top, from) {
+        return high;
+    }
+    stage2_heap_reset(from);
+    copy_words(in high)
+}
+
+fn copy_words(in seq: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::with_capacity[u64](seq.len());
+    r#out.extend(in seq.as_slice());
+    r#out
+}
+
+// `stage2_heap_mark` where Stage 2's heap is not in use.
+const NO_HEAP_MARK: u64 = 0;
+
 // `entry_views` of graph `fi` (@vesper/bounds-hoist) appended to `out`
 // as the request words that `NativeCodegen::entry_views` makes: the view
 // count, then per view its parameter word (the index, with the field count
@@ -79,7 +111,7 @@ pub fn graph_views(inout c: Ctx, in p: Program, fi: u64, inout r#out: ChunkSeq[u
         r#out.push(0);
         return HOIST_NONE;
     }
-    let rows = entry_views(in p, inout c.types, in c.names, fi);
+    let rows = entry_views_kept(in p, inout c.types, in c.names, fi);
     if at64(in rows, 0) != SET {
         return at64(in rows, VIEWS_WHY_AT);
     }
