@@ -1433,3 +1433,59 @@ fn unused_trait_declarations_match_rust_or_decline() {
     let computed = tally.matched + tally.declined.get("post-checks").copied().unwrap_or(0);
     assert!(computed >= MIN_UNUSED_TRAIT_COMPUTED, "{computed} computed");
 }
+
+/// Row-generic functions (`fn apply[e: eff]`): the source, whether Rust
+/// accepts it, and whether the Vesper chain certifies it. A valid program may
+/// still decline (a row bound to an effect), a failing one must not certify.
+const ROW_GENERIC_SOURCES: &[(&str, bool, bool)] = &[
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn main() -> u64 { apply(|x: u64| x, 1) }",
+        true,
+        true,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn pure(x: u64) -> u64 { x } fn good() -> u64 { apply(pure, 1) }",
+        true,
+        true,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn good() -> u64 eff [Fail[u64]] { apply(|x: u64| -> u64 eff [Fail[u64]] { Fail::raise(x) }, 1) }",
+        true,
+        false,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn bad() -> u64 { apply(|x: u64| -> u64 eff [Fail[u64]] { Fail::raise(x) }, 1) }",
+        false,
+        false,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn eff1(x: u64) -> u64 eff [Fail[u64]] { x } fn bad() -> u64 { apply(eff1, 1) }",
+        false,
+        false,
+    ),
+    (
+        "fn bad[a: eff, b: eff](sink f: fn(u64) -> u64 eff [a], sink g: fn(u64) -> u64 eff [b], x: u64) -> u64 eff [a] { g(x) }",
+        false,
+        false,
+    ),
+];
+
+#[test]
+fn row_generic_calls_certify_or_decline() {
+    let mut tally = Tally::default();
+    for (i, (source, accepted, certified)) in ROW_GENERIC_SOURCES.iter().enumerate() {
+        let name = format!("row generic {i}");
+        tally.compare(&name, source);
+        let rows = rust(source).expect(source);
+        assert_eq!(rows.is_empty(), *accepted, "{name}: {rows:?}");
+        let answer = vesper(source);
+        assert_eq!(
+            answer == Answer::Declined(CERTIFIED.into()),
+            *certified,
+            "{name}: {source}: {answer:?}"
+        );
+    }
+    tally.report("row generic sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}

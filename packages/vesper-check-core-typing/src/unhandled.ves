@@ -5,8 +5,11 @@
 // `F` row, so a consumer of its diagnostics knows they may be incomplete.
 
 use @vesper/check-data::util::{add, n32, u32_at, u64_at, u8_at, w};
-use @vesper/check-data::types::{TyKind};
-use self::exprs::{Ck, FnSig, Inst, cap_at, function_capability, open_type, same_inst_args};
+use @vesper/check-data::types::{TyKind, Vars};
+use self::exprs::{
+    Ck, FnSig, Inst, cap_at, function_capability, is_capability_effect, open_type, request_label,
+    same_inst_args
+};
 use self::relations::{compatible};
 
 const ROW_UNHANDLED: Str = "U ";
@@ -150,9 +153,9 @@ pub fn open_row(inout ck: Ck, sig: FnSig) {
 // generic never matches, so it is written too), and for an open row
 // (E0406). `capability` marks the built-in capability effects, which
 // constrain callees and are never requested from the caller.
-pub fn callee_rows_unported(inout ck: Ck, sig: FnSig, in capability: ChunkSeq[u8]) {
+pub fn callee_rows_unported(inout ck: Ck, sig: FnSig, in capability: ChunkSeq[u8], in vars: Vars) {
     if sig.row_tail != 0 {
-        open_row(inout ck, sig);
+        bound_row_unported(inout ck, sig, in vars);
     }
     for i in 0..w(sig.inst_count) {
         if u8_at(in capability, i) != 0 {
@@ -175,6 +178,47 @@ pub fn callee_rows_unported(inout ck: Ck, sig: FnSig, in capability: ChunkSeq[u8
             }
         } else if !declared(inout ck, written) || ambiguous_by_mode(in ck, written) {
             put_row(inout ck, written.name);
+        }
+    }
+}
+
+// The row a call of an open-row callee binds its row variable to (inferred
+// from the arguments' function types): its instances are required of the
+// caller like the callee's own, an unlabeled one (or a latent one, which
+// resolves by its effect) judged by `accepted`. A row variable that no
+// argument binds, a bound row with a tail of its own, and an instance
+// labeled with a capability are Rust's E0406 or a capability this chain does
+// not follow: the `U` row.
+fn bound_row_unported(inout ck: Ck, sig: FnSig, in vars: Vars) {
+    let bound = vars.get(wrapping_sub(sig.row_tail, 1));
+    if bound == NO_NAME || ck.ctx.types.node(bound).kind != TyKind::Row {
+        open_row(inout ck, sig);
+        return;
+    }
+    let row = ck.ctx.types.row(ck.ctx.types.node(bound).r2);
+    if row.tail != 0 {
+        open_row(inout ck, sig);
+        return;
+    }
+    for i in 0..w(row.n) {
+        let eff = ck.ctx.types.effect_at(add(w(row.a), i));
+        if is_capability_effect(in ck, eff.name) {
+            continue;
+        }
+        if eff.label != 0 {
+            let label = request_label(inout ck, eff.label);
+            if ck.skip || label != 0 {
+                open_row(inout ck, sig);
+                return;
+            }
+        }
+        let start = n32(ck.inst_args.len());
+        for j in 0..w(eff.n) {
+            ck.inst_args.push(u32_at(in ck.ctx.types.items, add(w(eff.a), j)));
+        }
+        let request = Inst { name: eff.name, label: 0, arg_start: start, arg_count: eff.n };
+        if !accepted(inout ck, request) {
+            put_row(inout ck, request.name);
         }
     }
 }
