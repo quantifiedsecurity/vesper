@@ -99,7 +99,11 @@ pub fn substitute(inout a: Arena, term: u64, in arguments: ChunkSeq[u64]) -> Opt
     if id >= MAX_TERMS {
         return Option::None;
     }
-    let form = instantiated(in a, in a.terms.try_get(term)?, in arguments)?;
+    // Matching lends the stored form; `?` would move it out of `a`.
+    let form = match a.terms.try_get(term) {
+        Option::Some(source) => instantiated(in a, in source, in arguments)?,
+        Option::None => return Option::None,
+    };
     a.terms.push(sink form);
     Option::Some(id)
 }
@@ -113,7 +117,10 @@ pub fn instantiate(
     if id >= MAX_TERMS {
         return Option::None;
     }
-    let form = instantiated(in a, in template.terms.try_get(term)?, in arguments)?;
+    let form = match template.terms.try_get(term) {
+        Option::Some(source) => instantiated(in a, in source, in arguments)?,
+        Option::None => return Option::None,
+    };
     a.terms.push(sink form);
     Option::Some(id)
 }
@@ -128,16 +135,33 @@ fn instantiated(in a: Arena, in source: Form, in arguments: ChunkSeq[u64]) -> Op
     let mut constant = copy_int(in source.constant);
     let none = zero();
     for i in 0..source.weights.len() {
-        let coefficient = source.weights.try_get(i)?;
-        if compare(in coefficient, in none) == 0 {
+        let skip = match source.weights.try_get(i) {
+            Option::Some(coefficient) => compare(in coefficient, in none) == 0,
+            Option::None => return Option::None,
+        };
+        if skip {
             continue;
         }
-        let argument = a.terms.try_get(arguments.try_get(i)?)?;
-        constant = add(in constant, in multiply(in coefficient, in argument.constant));
-        for j in 0..a.columns {
-            let contribution = multiply(in coefficient, in argument.weights.try_get(j)?);
-            let updated = add(in weights.try_get(j)?, in contribution);
-            let stored = weights.try_set(j, sink updated);
+        let index = arguments.try_get(i)?;
+        match source.weights.try_get(i) {
+            Option::Some(coefficient) => match a.terms.try_get(index) {
+                Option::Some(argument) => {
+                    constant = add(in constant, in multiply(in coefficient, in argument.constant));
+                    for j in 0..a.columns {
+                        let contribution = match argument.weights.try_get(j) {
+                            Option::Some(term_weight) => multiply(in coefficient, in term_weight),
+                            Option::None => return Option::None,
+                        };
+                        let updated = match weights.try_get(j) {
+                            Option::Some(current) => add(in current, in contribution),
+                            Option::None => return Option::None,
+                        };
+                        let stored = weights.try_set(j, sink updated);
+                    }
+                },
+                Option::None => return Option::None,
+            },
+            Option::None => return Option::None,
         }
     }
     Option::Some(Form { weights: weights, constant: constant })

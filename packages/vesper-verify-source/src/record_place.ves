@@ -105,6 +105,21 @@ pub enum Recursion {
     Sample,
     Induction(RecursionContracts)
 }
+// Reading the mode through a borrow keeps the owned `recursion` usable.
+fn is_sample(in r: Recursion) -> bool {
+    if let Recursion::Sample = r {
+        true
+    } else {
+        false
+    }
+}
+fn is_induction(in r: Recursion) -> bool {
+    if let Recursion::Induction(_) = r {
+        true
+    } else {
+        false
+    }
+}
 struct Context {
     root: FnRow,
     peers: ChunkSeq[u32],
@@ -814,7 +829,8 @@ fn recursive_call(
         }
     }
     let mut outcomes = ChunkSeq::new[Exit]();
-    match c.recursion {
+    // The match ends before the walk below lends `c` mutably.
+    let induction = match c.recursion {
         Recursion::Induction(contracts) => {
             if !abstract_outcomes(
                 in layout,
@@ -827,46 +843,48 @@ fn recursive_call(
             ) {
                 return call_report(UNKNOWN, in c, inst);
             }
+            true
         },
-        _ => {
-            let callee = match graph(in l, wrapping_u32(l.program.op(inst.a))) {
-                Option::Some(v) => v,
-                Option::None => return call_report(INVALID, in c, inst),
-            };
-            let mut child = fork(in state);
-            child.depth = wrapping_add(state.depth, 1);
-            child.slots.clear();
-            child.slots.extend(in slots.as_slice());
-            child.keys.clear();
-            child.regs.clear();
-            child.locals.clear();
-            let checked = walk(
-                in l,
-                in src,
-                in layout,
-                inout a,
-                in pre,
-                inout tape,
-                inout c,
-                inout outcomes,
-                sink child,
-                Cursor {
-                    function: callee,
-                    block: 0,
-                    offset: 0,
-                    caught: false,
-                    owner: callee.name,
-                    result: ResultKind::ReturnsUnit
-                }
-            );
-            if checked.status != VERIFIED {
-                // A sibling body is projected at a different offset. Report
-                // its failing concrete path at the calling expression.
-                if callee.name != c.root.name {
-                    return call_report(checked.status, in c, inst);
-                }
-                return checked;
+        _ => false,
+    };
+    if !induction {
+        let callee = match graph(in l, wrapping_u32(l.program.op(inst.a))) {
+            Option::Some(v) => v,
+            Option::None => return call_report(INVALID, in c, inst),
+        };
+        let mut child = fork(in state);
+        child.depth = wrapping_add(state.depth, 1);
+        child.slots.clear();
+        child.slots.extend(in slots.as_slice());
+        child.keys.clear();
+        child.regs.clear();
+        child.locals.clear();
+        let checked = walk(
+            in l,
+            in src,
+            in layout,
+            inout a,
+            in pre,
+            inout tape,
+            inout c,
+            inout outcomes,
+            sink child,
+            Cursor {
+                function: callee,
+                block: 0,
+                offset: 0,
+                caught: false,
+                owner: callee.name,
+                result: ResultKind::ReturnsUnit
             }
+        );
+        if checked.status != VERIFIED {
+            // A sibling body is projected at a different offset. Report
+            // its failing concrete path at the calling expression.
+            if callee.name != c.root.name {
+                return call_report(checked.status, in c, inst);
+            }
+            return checked;
         }
     }
     for outcome in outcomes {
@@ -1583,7 +1601,9 @@ pub fn check_with_receipts(
     let mut slots = ChunkSeq::new[u64]();
     slots.extend(in entry.as_slice());
     let mut guard = ChunkSeq::new[Inequality]();
-    if let Recursion::Sample = recursion {
+    let sampled = is_sample(in recursion);
+    let induction = is_induction(in recursion);
+    if sampled {
         let rank = match layout.rank {
             Option::Some(v) => v,
             Option::None => return unlocated(INVALID),
@@ -1602,7 +1622,7 @@ pub fn check_with_receipts(
         keys: ChunkSeq::new[u64](),
         regs: ChunkSeq::new[Value]()
     };
-    let writes = if let Recursion::Induction(_) = recursion {
+    let writes = if induction {
         written_slots(in l, in src, in layout)
     } else {
         ChunkSeq::new[bool]()
