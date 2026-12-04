@@ -13,8 +13,8 @@ use self::host::{
 };
 use self::err::{WErr, E_INDEX_NON_TUPLE, werr, werr_syms};
 use self::enc::{
-    Code, OP_ELSE, OP_END, OP_I32_AND, OP_I32_EQ, OP_I32_OR, OP_I64_ADD, OP_I64_AND,
-    OP_I64_EXTEND_I32_U, OP_I64_GE_U, OP_I64_GT_U, OP_I64_LE_U, OP_I64_LT_U, OP_I64_NE, OP_I64_OR,
+    Code, OP_BLOCK, OP_ELSE, OP_END, OP_I32_AND, OP_I32_EQ, OP_I32_OR, OP_I64_ADD, OP_I64_AND,
+    OP_I64_EQZ, OP_I64_EXTEND_I32_U, OP_I64_GE_U, OP_I64_GT_U, OP_I64_LE_U, OP_I64_LT_U, OP_I64_NE, OP_I64_OR,
     OP_I64_SHL, OP_I64_SHR_U, OP_I64_SUB, OP_IF, OP_LOOP, OP_RETURN, OP_SELECT, OP_I64_EQ,
     OP_UNREACHABLE, code_for
 };
@@ -565,6 +565,180 @@ pub fn alloc_code(heap: u32, wide: bool) -> Code {
     code
 }
 
+// The heap profiler (#5694), built into a module only when Stage 2 compiles
+// it with `VESPER_STAGE2_HEAP_PROFILE`. The heap is a bump region that
+// resets reclaim, so what owns the live bytes is a question about
+// addresses. Every `PROFILE_SAMPLE_BYTES` boundary of the address space
+// gets a record `(boundary, site)` when an allocation first covers it, in
+// address order; an allocation first drops the records at or above its
+// cursor (resets lowered it), so the log always describes the live heap. A
+// copy of the log is kept whenever it is longer than ever (the peak).
+// `site` is the wasm index of the function that last started or returned to
+// a call, so runtime helpers are charged to their caller.
+pub const PROFILE_SAMPLE_BYTES: u64 = 1048576;
+pub const PROFILE_RECORD_SHIFT: i64 = 4;
+const PROFILE_TABLE_SHIFT: u64 = 4;
+pub const PROFILE_MAX_RECORDS: u64 = 65536;
+const PROFILE_SITE_OFFSET: u64 = 8;
+// A record is two 8-byte words.
+const PROFILE_WORD_SHIFT: i64 = 3;
+
+// The zeroed log (or peak copy): `PROFILE_MAX_RECORDS` 16-byte records.
+pub fn profile_table() -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let size = wrapping_shl_u64(PROFILE_MAX_RECORDS, PROFILE_TABLE_SHIFT);
+    bytes.reserve(size);
+    for _ in 0..size {
+        bytes.push(0);
+    }
+    bytes
+}
+
+// `alloc_code` that also keeps the log. Locals: 0 size, 1 old cursor, 2 new
+// cursor, 3 log length, 4 next boundary.
+pub fn alloc_code_profiled(
+    heap: u32,
+    wide: bool,
+    site: u32,
+    count: u32,
+    peak_count: u32,
+    log: u64,
+    peak: u64
+) -> Code {
+    let mut code = code_for(wide);
+    code.global_get(heap);
+    code.tee(1);
+    code.get(0);
+    code.i64_const(7);
+    code.op(OP_I64_ADD);
+    code.i64_const(-8);
+    code.op(OP_I64_AND);
+    code.op(OP_I64_ADD);
+    code.tee(2);
+    code.memory_size();
+    pages_to_i64(inout code);
+    code.i64_const(16);
+    code.op(OP_I64_SHL);
+    code.op(OP_I64_GT_U);
+    code.open(OP_IF);
+    code.get(2);
+    code.memory_size();
+    pages_to_i64(inout code);
+    code.i64_const(16);
+    code.op(OP_I64_SHL);
+    code.op(OP_I64_SUB);
+    code.i64_const(65535);
+    code.op(OP_I64_ADD);
+    code.i64_const(16);
+    code.op(OP_I64_SHR_U);
+    code.addr();
+    code.memory_grow();
+    if wide {
+        code.i64_const(-1);
+        code.op(OP_I64_EQ);
+    } else {
+        code.i32_const(-1);
+        code.op(OP_I32_EQ);
+    }
+    code.open(OP_IF);
+    code.op(OP_UNREACHABLE);
+    code.op(OP_END);
+    code.op(OP_END);
+    code.get(2);
+    code.global_set(heap);
+    // Drop the records a reset left at or above the old cursor.
+    code.open(OP_BLOCK);
+    code.open(OP_LOOP);
+    code.global_get(count);
+    code.set(3);
+    code.get(3);
+    code.op(OP_I64_EQZ);
+    code.br_if(1);
+    code.get(3);
+    code.i64_const(1);
+    code.op(OP_I64_SUB);
+    code.i64_const(PROFILE_RECORD_SHIFT);
+    code.op(OP_I64_SHL);
+    code.u64_const(log);
+    code.op(OP_I64_ADD);
+    code.addr();
+    code.load(0);
+    code.get(1);
+    code.op(OP_I64_LT_U);
+    code.br_if(1);
+    code.get(3);
+    code.i64_const(1);
+    code.op(OP_I64_SUB);
+    code.global_set(count);
+    code.br(0);
+    code.op(OP_END);
+    code.op(OP_END);
+    // Record each boundary the block covers.
+    code.get(1);
+    code.u64_const(wrapping_sub(PROFILE_SAMPLE_BYTES, 1));
+    code.op(OP_I64_ADD);
+    code.i64_const(wrapping_i64(wrapping_sub(0, PROFILE_SAMPLE_BYTES)));
+    code.op(OP_I64_AND);
+    code.set(4);
+    code.open(OP_BLOCK);
+    code.open(OP_LOOP);
+    code.get(4);
+    code.get(2);
+    code.op(OP_I64_GE_U);
+    code.br_if(1);
+    code.global_get(count);
+    code.u64_const(PROFILE_MAX_RECORDS);
+    code.op(OP_I64_GE_U);
+    code.br_if(1);
+    code.global_get(count);
+    code.i64_const(PROFILE_RECORD_SHIFT);
+    code.op(OP_I64_SHL);
+    code.u64_const(log);
+    code.op(OP_I64_ADD);
+    code.addr();
+    code.get(4);
+    code.store(0);
+    code.global_get(count);
+    code.i64_const(PROFILE_RECORD_SHIFT);
+    code.op(OP_I64_SHL);
+    code.u64_const(log);
+    code.op(OP_I64_ADD);
+    code.addr();
+    code.global_get(site);
+    code.store(PROFILE_SITE_OFFSET);
+    code.global_get(count);
+    code.i64_const(1);
+    code.op(OP_I64_ADD);
+    code.global_set(count);
+    code.get(4);
+    code.u64_const(PROFILE_SAMPLE_BYTES);
+    code.op(OP_I64_ADD);
+    code.set(4);
+    code.br(0);
+    code.op(OP_END);
+    code.op(OP_END);
+    // A log longer than ever is the new peak.
+    code.global_get(count);
+    code.global_get(peak_count);
+    code.op(OP_I64_GT_U);
+    code.open(OP_IF);
+    code.u64_const(peak);
+    code.addr();
+    code.u64_const(log);
+    code.addr();
+    code.global_get(count);
+    code.i64_const(PROFILE_RECORD_SHIFT);
+    code.op(OP_I64_SHL);
+    code.addr();
+    code.memory_copy();
+    code.global_get(count);
+    code.global_set(peak_count);
+    code.op(OP_END);
+    code.get(1);
+    code.op(OP_END);
+    code
+}
+
 // Widens `memory.size`'s page count to i64 on a 32-bit heap.
 fn pages_to_i64(inout code: Code) {
     if !code.is_wide() {
@@ -769,6 +943,37 @@ impl L {
             self.cur_fn.code.set(dest);
             return true;
         }
+        if sym_ends_with(in self.ctx.names, callee, in "stage2_1heap_1profile_1word".as_bytes())
+            || sym_ends_with(in self.ctx.names, callee, in "stage2_heap_profile_word".as_bytes())
+        {
+            // Word `i` of the heap profile's peak snapshot: word 0 is the
+            // record count, then each record's boundary and site (#5694).
+            let index = self.value(self.ctx.ir.word(add(op_pos, 3)));
+            let dest = self.dest(dest_val);
+            if self.prof_site == NONE32 {
+                self.cur_fn.code.i64_const(0);
+                self.cur_fn.code.set(dest);
+                return true;
+            }
+            self.cur_fn.code.get(index);
+            self.cur_fn.code.op(OP_I64_EQZ);
+            self.cur_fn.code.open(OP_IF);
+            self.cur_fn.code.global_get(self.prof_peak_n);
+            self.cur_fn.code.set(dest);
+            self.cur_fn.code.op(OP_ELSE);
+            self.cur_fn.code.u64_const(self.prof_peak);
+            self.cur_fn.code.get(index);
+            self.cur_fn.code.i64_const(1);
+            self.cur_fn.code.op(OP_I64_SUB);
+            self.cur_fn.code.i64_const(PROFILE_WORD_SHIFT);
+            self.cur_fn.code.op(OP_I64_SHL);
+            self.cur_fn.code.op(OP_I64_ADD);
+            self.cur_fn.code.addr();
+            self.cur_fn.code.load(0);
+            self.cur_fn.code.set(dest);
+            self.cur_fn.code.op(OP_END);
+            return true;
+        }
         if sym_ends_with(in self.ctx.names, callee, in "stage2_1heap_1limit".as_bytes())
             || sym_ends_with(in self.ctx.names, callee, in "stage2_heap_limit".as_bytes())
         {
@@ -917,6 +1122,11 @@ pub fn rebuild_l(sink old_lowerer: L, d_mark: u64, d_perm: u64) -> (L, u64) {
         builder,
         funcs,
         heap,
+        prof_site,
+        prof_n,
+        prof_peak_n,
+        prof_log,
+        prof_peak,
         abort,
         may_abort,
         non_aborting,
@@ -1015,6 +1225,11 @@ pub fn rebuild_l(sink old_lowerer: L, d_mark: u64, d_perm: u64) -> (L, u64) {
         builder: fresh_builder,
         funcs: funcs,
         heap: heap,
+        prof_site: prof_site,
+        prof_n: prof_n,
+        prof_peak_n: prof_peak_n,
+        prof_log: prof_log,
+        prof_peak: prof_peak,
         abort: abort,
         may_abort: may_abort,
         non_aborting: non_aborting,

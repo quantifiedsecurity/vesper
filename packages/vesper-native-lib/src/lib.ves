@@ -77,7 +77,7 @@ use self::declare::{
     Declared, Exports, NEWLINE, PARAM_VALUE, RESULT_BUFFER, RESULT_SRET, RESULT_WORDS,
     copy_declared, declare_executable, declare_library, declared_new, exports_new, param_load_ty
 };
-use @vesper/check-data::util::{le_word_at, stage2_heap_mark, stage2_heap_reset};
+use @vesper/check-data::util::{heap_profile_text, le_word_at, stage2_heap_mark, stage2_heap_reset};
 use self::generic::{
     HOMES_ENTRY, HOME_HEADER_WORDS, INSTANCE_ALL, INSTANCE_FACTS, INSTANCE_GIVEN, InstancePlans,
     NO_INSTANCE_PLAN, graph_index, graph_rows_by_name, instance_plans, main_file, main_plan_index,
@@ -1351,6 +1351,32 @@ pub fn executable_object_batched(
     serialized(ok, in bytes, in clif)
 }
 
+// The object-batched phase's reads and plans, then the heap profile at its
+// peak as the error text (#5694): what holds Stage 2's heap before the
+// definitions start. Fails with that text, or with the error that stopped it.
+pub fn executable_plans_probe(
+    in req: Slice[u8],
+    in walk: Slice[u8],
+    in main: Slice[u8],
+    in batches: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
+    if batches.len() == 0 {
+        return failed(in MALFORMED_BATCHES.as_bytes());
+    }
+    let (ok, bytes, clif) = object_of_with_batches(
+        in req,
+        true,
+        true,
+        false,
+        PHASE_PROBE,
+        in walk,
+        in main,
+        false,
+        in batches
+    );
+    serialized(ok, in bytes, in clif)
+}
+
 pub fn executable_instance_batch(in walk: Slice[u8], start: u64) -> ChunkSeq[u8] {
     let from = wrapping_mul(WALK_FILE_WORDS, WORD_BYTES);
     if walk.len() < from {
@@ -1467,6 +1493,9 @@ pub fn walk_error(status: u64) -> ChunkSeq[u8] {
 const PHASE_ALL: u64 = 0;
 const PHASE_WALK: u64 = 1;
 const PHASE_DEFINE: u64 = 2;
+// `executable_plans_probe`: `PHASE_DEFINE` that stops after the plans and
+// call words, answering the heap profile (#5694).
+const PHASE_PROBE: u64 = 14;
 const PHASE_FACTS: u64 = 3;
 // No walk file (`PHASE_ALL`, `PHASE_WALK`).
 const NO_WALK: Str = "";
@@ -1717,7 +1746,7 @@ fn object_of_with_batches(
     // The declarations' own read of the program is dead now, and a
     // compiler-sized program's is more than a GiB (#2931).
     let d = keep_declared(sink d, declare_from);
-    if phase == PHASE_DEFINE || phase == PHASE_FACTS {
+    if phase == PHASE_DEFINE || phase == PHASE_FACTS || phase == PHASE_PROBE {
         if walk_in.len() < wrapping_mul(WALK_FILE_WORDS, WORD_BYTES) {
             module_free(sink m);
             let mut message = ChunkSeq::new[u8]();
@@ -1776,7 +1805,8 @@ fn object_of_with_batches(
             keep,
             in main_in,
             publish,
-            in batches
+            in batches,
+            phase == PHASE_PROBE
         );
     }
     if phase == PHASE_WALK {
@@ -1817,7 +1847,8 @@ fn object_of_with_batches(
         keep,
         in NO_WALK.as_bytes(),
         publish,
-        in NO_WALK.as_bytes()
+        in NO_WALK.as_bytes(),
+        false
     )
 }
 
@@ -1840,8 +1871,14 @@ fn define_walked(
     keep: bool,
     in main: Slice[u8],
     publish: bool,
-    in batches: Slice[u8]
+    in batches: Slice[u8],
+    probe: bool
 ) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[Cranelift]] {
+    if probe {
+        let text = plans_probe(in walk, in calls, rest, in d, executable, in main, in batches);
+        module_free(sink m);
+        return failure(sink text);
+    }
     let (ok, error, clif) = define_into(
         inout m,
         in req,
@@ -1878,6 +1915,44 @@ fn define_walked(
             failure(sink message)
         }
     }
+}
+
+// `define_into`'s plans and call words, then the heap profile at its peak,
+// or the error that stopped them (#5694).
+fn plans_probe(
+    in walk: Slice[u8],
+    in calls: Slice[u8],
+    rest: u64,
+    in d: Declared,
+    executable: bool,
+    in main: Slice[u8],
+    in batches: Slice[u8]
+) -> ChunkSeq[u8] {
+    let from = if rest > calls.len() {
+        calls.len()
+    } else {
+        rest
+    };
+    let plans_from = stage2_heap_mark();
+    let all_plans = match plans_of(
+        in walk,
+        in calls[from..calls.len()],
+        in d,
+        executable,
+        in main,
+        in batches
+    ) {
+        Option::Some(plans) => plans,
+        Option::None => {
+            return malformed_batches();
+        },
+    };
+    let plans = keep_plans(in all_plans, plans_from);
+    let callees_from = stage2_heap_mark();
+    let all_callees = call_words_of(in walk, in plans.nested.as_slice(), d.ids.len());
+    let callees = keep_call_words(in all_callees, callees_from);
+    let _ = callees;
+    heap_profile_text()
 }
 
 pub fn define_into(

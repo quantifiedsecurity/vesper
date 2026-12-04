@@ -120,6 +120,75 @@ pub fn stage2_heap_limit() -> u64 {
     0
 }
 
+// Word `i` of Stage 2's heap profile snapshot at its peak (word 0: the number
+// of records, then each record's address and site), or 0 where the module was
+// built without `VESPER_STAGE2_HEAP_PROFILE` (#5694).
+pub fn stage2_heap_profile_word(i: u64) -> u64 {
+    let _ = i;
+    0
+}
+
+// The heap profile's peak (`stage2_heap_profile_word`) as text: a header
+// line with the sampled MiB, then the `HEAP_PROFILE_TOP_SITES` sites that own
+// most of them, `site=<wasm function index> mib=<n>` each. Each record is one
+// `HEAP_PROFILE_SAMPLE_MIB` MiB sample. Empty without the profiler.
+const HEAP_PROFILE_SAMPLE_MIB: u64 = 1;
+const HEAP_PROFILE_TOP_SITES: u64 = 40;
+const HEAP_PROFILE_RECORD_WORDS: u64 = 2;
+const HEAP_PROFILE_SITE_WORD: u64 = 2;
+
+pub fn heap_profile_text() -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    let records = stage2_heap_profile_word(0);
+    if records == 0 {
+        return text;
+    }
+    let mut sites = ChunkSeq::new[u64]();
+    let mut counts = ChunkSeq::new[u64]();
+    for i in 0..records {
+        let site = stage2_heap_profile_word(wrapping_add(
+            wrapping_mul(i, HEAP_PROFILE_RECORD_WORDS),
+            HEAP_PROFILE_SITE_WORD
+        ));
+        let mut found = false;
+        for k in 0..sites.len() {
+            if sites.try_get(k).unwrap_or(0) == site {
+                let _ = counts.try_set(k, wrapping_add(counts.try_get(k).unwrap_or(0), 1));
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            sites.push(site);
+            counts.push(1);
+        }
+    }
+    text.extend(in "peak_mib=".as_bytes());
+    push_decimal(inout text, wrapping_mul(records, HEAP_PROFILE_SAMPLE_MIB));
+    text.push(10);
+    for _ in 0..HEAP_PROFILE_TOP_SITES {
+        let mut best: u64 = 0;
+        let mut best_count: u64 = 0;
+        for k in 0..sites.len() {
+            let count = counts.try_get(k).unwrap_or(0);
+            if count > best_count {
+                best_count = count;
+                best = k;
+            }
+        }
+        if best_count == 0 {
+            break;
+        }
+        text.extend(in "site=".as_bytes());
+        push_decimal(inout text, sites.try_get(best).unwrap_or(0));
+        text.extend(in " mib=".as_bytes());
+        push_decimal(inout text, wrapping_mul(best_count, HEAP_PROFILE_SAMPLE_MIB));
+        text.push(10);
+        let _ = counts.try_set(best, 0);
+    }
+    text
+}
+
 const PACKED_WORD_BYTES: u64 = 8;
 
 // Includes the length prefix and any partially filled final word.

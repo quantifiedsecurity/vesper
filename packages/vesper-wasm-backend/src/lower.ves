@@ -34,7 +34,7 @@ use self::plan::{
     Cx, Handler, Inst, Plan, Shape, TVars, alias_of, captures, closure_operands, cmp_syms,
     contains32, formal_slot, instance_key, instance_name, prefixed_key, tvars_new
 };
-use self::tables::{alloc_code, stage2_heap_mark, stage2_heap_reset};
+use self::tables::{alloc_code, alloc_code_profiled, profile_table, stage2_heap_mark, stage2_heap_reset};
 use self::seq_runtime::{check_sequence_capacity};
 
 const VT_I32: u8 = 127;
@@ -434,6 +434,11 @@ pub copy struct Cell {
     orig: u32,
 }
 
+// `__alloc`'s locals past its size parameter: the old and new cursors, and
+// the heap profiler's log length and next boundary (`alloc_code_profiled`).
+const ALLOC_LOCALS: u64 = 2;
+const PROFILED_ALLOC_LOCALS: u64 = 4;
+
 pub struct L {
     ctx: Cx,
     plan: Plan,
@@ -441,6 +446,13 @@ pub struct L {
     // instance key -> function index + 1
     funcs: ChunkSeq[u32],
     heap: u32,
+    // The heap profiler's globals and tables (`tables::alloc_code_profiled`),
+    // `NONE32` and 0 when the module is built without it (#5694).
+    prof_site: u32,
+    prof_n: u32,
+    prof_peak_n: u32,
+    prof_log: u64,
+    prof_peak: u64,
     abort: u32,
     may_abort: bool,
     non_aborting: ChunkSeq[u8],
@@ -635,6 +647,19 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         env_keys.push(u32_at(in plan.keys, i));
         env_globals.push(builder.global(0));
     }
+    let mut prof_site = NONE32;
+    let mut prof_n = NONE32;
+    let mut prof_peak_n = NONE32;
+    let mut prof_log: u64 = 0;
+    let mut prof_peak: u64 = 0;
+    if ctx.facts.heap_profile {
+        prof_site = builder.global(0);
+        prof_n = builder.global(0);
+        prof_peak_n = builder.global(0);
+        let table = profile_table();
+        prof_log = builder.data(in table);
+        prof_peak = builder.data(in table);
+    }
     let alloc = builder.declare(in i64s(1), in i64s(1));
     let arity = plan.max_arity;
     let dispatch_ty = builder.func_type(in i64s(add(2, arity)), in i64s(1));
@@ -655,6 +680,11 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         builder: builder,
         funcs: ChunkSeq::new[u32](),
         heap: heap,
+        prof_site: prof_site,
+        prof_n: prof_n,
+        prof_peak_n: prof_peak_n,
+        prof_log: prof_log,
+        prof_peak: prof_peak,
         abort: abort,
         may_abort: may_abort,
         non_aborting: non_aborting,
@@ -792,6 +822,16 @@ impl L {
 
     pub fn func_of(in self, key: u32) -> u32 {
         wrapping_sub(get32(in self.funcs, key), 1)
+    }
+
+    // The heap profiler's current site: the wasm index of function `key`,
+    // set when it starts and again after each call returns to it.
+    fn set_site(inout self, key: u32) {
+        if self.prof_site == NONE32 {
+            return;
+        }
+        self.cur_fn.code.u64_const(widen_u64(self.func_of(key)));
+        self.cur_fn.code.global_set(self.prof_site);
     }
 
     fn has_func(in self, key: u32) -> bool {
@@ -941,8 +981,25 @@ impl L {
     }
 
     pub fn define_init(inout self) {
-        let alloc_body = alloc_code(self.heap, self.heap_wide());
-        self.builder.define(self.alloc, in body_n(2, in alloc_body));
+        let alloc_body = if self.prof_site == NONE32 {
+            alloc_code(self.heap, self.heap_wide())
+        } else {
+            alloc_code_profiled(
+                self.heap,
+                self.heap_wide(),
+                self.prof_site,
+                self.prof_n,
+                self.prof_peak_n,
+                self.prof_log,
+                self.prof_peak
+            )
+        };
+        let locals = if self.prof_site == NONE32 {
+            ALLOC_LOCALS
+        } else {
+            PROFILED_ALLOC_LOCALS
+        };
+        self.builder.define(self.alloc, in body_n(locals, in alloc_body));
     }
 
     pub fn define_finish(inout self) eff [Fail[WErr]] {
@@ -1657,6 +1714,7 @@ impl L {
             self.cur_fn.code.global_set(self.tail_mark);
             self.cur_fn.heap_mark = mark;
         }
+        self.set_site(inst.key);
         for i in 0..info.local_count {
             let name = self.ctx.ir.local(add(info.local_start, i)).name;
             if self.slot_index(name) == NONE64 && name != self.cur_fn.resume {
@@ -4376,6 +4434,7 @@ impl L {
         let dest = self.dest(dest_val);
         self.cur_fn.code.call(self.func_of(callee));
         self.cur_fn.code.set(dest);
+        self.set_site(self.cur_fn.inst.key);
         // saved: (global, local) pairs
         let mut k: u64 = 0;
         loop {
@@ -4687,6 +4746,7 @@ impl L {
         }
         self.cur_fn.code.call(self.func_of(handler_row.body));
         self.cur_fn.code.set(body_result);
+        self.set_site(self.cur_fn.inst.key);
         if handler_row.region_identity != NONE32 {
             self.close_region(frame);
         }
@@ -4778,6 +4838,7 @@ impl L {
             self.cur_fn.code.get(resumed);
             self.cur_fn.code.call(self.hfn(handler_id).run);
             self.cur_fn.code.set(dest);
+            self.set_site(self.cur_fn.inst.key);
             self.abort_check();
         }
     }
