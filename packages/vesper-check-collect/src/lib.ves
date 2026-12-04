@@ -22,9 +22,9 @@
 
 use @vesper/ast::{
     Ast, AdtNode, EffectDeclNode, EffectNode, EffectsNode, FieldNode, FnNode, GenericNode, ImplNode,
-    ConfNode, ItemNode, ParamNode, TraitRefNode, TypeNode, VariantNode, EX_BLOCK, EX_LITERAL,
-    EX_NAME, LIT_INT, ast_clone_in_heap, expr_at, list_at, list_len, lit_at, none, type_at,
-    type_name
+    ConfNode, ItemNode, ParamNode, TraitNode, TraitRefNode, TypeNode, VariantNode, EX_BLOCK,
+    EX_FIELD, EX_LITERAL, EX_NAME, LIT_INT, ast_clone_in_heap, expr_at, list_at, list_len, lit_at,
+    none, type_at, type_name
 };
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-data::{pack_text};
@@ -46,10 +46,10 @@ use self::trace::{asks_telemetrable, trace_prelude};
 use self::widths::{reserved_width_name, width_source};
 use self::codes::{
     APOSTROPHE, CLOSE_BRACE, CLOSE_BRACKET, CLOSE_PAREN, COLON, COMMA, DECIMAL, DIGIT_NINE,
-    DIGIT_ZERO, DOT, I_ADT, I_CONFORMANCE, I_EFFECT, I_FN, I_IMPL, I_TRAIT, MINUS, MODE_AFFINE,
-    MODE_COPY, MODE_LINEAR, MODE_NONE, NEWLINE, NO_MODALITY, OPEN_BRACE, OPEN_BRACKET, OPEN_PAREN,
-    PAIR, PIPE, SPACE, T_FN, T_INFER, T_NAMED, T_ROW, T_TUPLE, U32_BITS, U64_BITS, U8_BITS,
-    UNDERSCORE
+    DIGIT_ZERO, DOT, EX_STRUCT, I_ADT, I_CONFORMANCE, I_EFFECT, I_FN, I_IMPL, I_TRAIT, MINUS,
+    MODE_AFFINE, MODE_COPY, MODE_LINEAR, MODE_NONE, NEWLINE, NO_MODALITY, OPEN_BRACE, OPEN_BRACKET,
+    OPEN_PAREN, PAIR, PIPE, SPACE, T_FN, T_INFER, T_NAMED, T_ROW, T_TUPLE, U32_BITS, U64_BITS,
+    U8_BITS, UNDERSCORE
 };
 
 // The builtin declarations every world starts from (`World::collect`'s
@@ -2092,26 +2092,138 @@ fn has_text(in hay: Slice[u8], in needle: Str) -> bool {
 // it, so that its world is not `World::collect`'s. Conservative: any name,
 // type or item that could start an elaboration declines.
 pub fn declined(in source: Str, in a: Ast) -> bool {
-    a.m_bounds.len() > 0 || needs_frontend_without_bounds(in source, in a)
+    a.m_bounds.len() > 0 || frontend_syntax(in source, in a, false)
+}
+
+// `declined` for the core typing input only: unused trait declarations do not
+// stop it. The checked world's own tables (`decls_words`) still carry the
+// elaboration's trait metadata that this chain does not write.
+pub fn typing_declined(in source: Str, in a: Ast) -> bool {
+    a.m_bounds.len() > 0 || frontend_syntax(in source, in a, true)
 }
 
 // The diagnostic pass can report a failed Pact bound lookup before core
 // typing once it has ruled out the other elaborating frontends.
 pub fn needs_frontend_without_bounds(in source: Str, in a: Ast) -> bool {
+    frontend_syntax(in source, in a, false)
+}
+
+// `unused_traits_ok`: a module whose only frontend syntax is trait
+// declarations nothing names is the module `check::check` checks with those
+// declarations removed (`pact_frontend::base_module`): its Pact session has
+// no conformance to resolve and no call to rewrite, so the rest is plain core
+// typing. Its declaration diagnostics are the caller's (`declaration_diagnostics`).
+fn frontend_syntax(in source: Str, in a: Ast, unused_traits_ok: bool) -> bool {
     if a.m_model_uses.len() > 0 {
         return true;
     }
+    let mut traits = false;
     for i in 0..a.m_items.len() {
         let it = item_node(in a, word32(in a.m_items, i));
-        // Traits and conformances, but for the stream conformances that
-        // lowering a generator generates.
-        if it.kind == I_TRAIT
-            || (it.kind == I_CONFORMANCE && !generator_stream_conformance(in a, it.node))
-        {
+        // Conformances, but for the stream conformances that lowering a
+        // generator generates.
+        if it.kind == I_CONFORMANCE && !generator_stream_conformance(in a, it.node) {
+            return true;
+        }
+        if it.kind == I_TRAIT {
+            traits = true;
+        }
+    }
+    if traits && !(unused_traits_ok && traits_unused(in a)) {
+        return true;
+    }
+    needs_other_frontend(in source, in a)
+}
+
+// Whether a name is `head` or a path under it (`head::...`).
+fn names_path_under(in a: Ast, sym: u32, head: u32) -> bool {
+    if sym == none() || head == none() {
+        return false;
+    }
+    let text = name_text(in a, sym);
+    let prefix = name_text(in a, head);
+    let t = text.as_bytes();
+    let p = prefix.as_bytes();
+    if t.len() < p.len() {
+        return false;
+    }
+    for i in 0..p.len() {
+        if t.try_get(i) != p.try_get(i) {
+            return false;
+        }
+    }
+    t.len() == p.len()
+        || (t.len() > wrapping_add(p.len(), 1)
+            && t.try_get(p.len()) == Option::Some(COLON)
+            && t.try_get(wrapping_add(p.len(), 1)) == Option::Some(COLON))
+}
+
+// Whether every trait declaration of `a` is a bare set of method signatures
+// that no expression or type of the module names: no associated types, no
+// default bodies, no trait reference anywhere (bounds, supertraits,
+// conformances), and no use of the trait's name or of its method names.
+fn traits_unused(in a: Ast) -> bool {
+    if a.trait_refs.len() != 0 {
+        return false;
+    }
+    let mut heads = ChunkSeq::new[u32]();
+    let mut methods = ChunkSeq::new[u32]();
+    for i in 0..a.m_items.len() {
+        let it = item_node(in a, word32(in a.m_items, i));
+        if it.kind != I_TRAIT {
+            continue;
+        }
+        let t = match a.traits.get(idx_from_raw[TraitNode](it.node)) {
+            Option::Some(t) => t,
+            Option::None => return false,
+        };
+        if list_len(in a, t.assoc) != 0 {
+            return false;
+        }
+        heads.push(t.name);
+        for j in 0..list_len(in a, t.methods) {
+            let f = fn_node(in a, list_at(in a, t.methods, j));
+            if f.body != none() {
+                return false;
+            }
+            methods.push(f.name);
+        }
+    }
+    for k in 0..a.exprs.len() {
+        let e = expr_at(in a, wrapping_u32(k));
+        if e.kind == EX_NAME || e.kind == EX_STRUCT {
+            if sym_listed(in methods, e.a) {
+                return false;
+            }
+            for h in 0..heads.len() {
+                if names_path_under(in a, e.a, word32(in heads, h)) {
+                    return false;
+                }
+            }
+        } else if e.kind == EX_FIELD && sym_listed(in methods, e.b) {
+            return false;
+        }
+    }
+    for k in 0..a.types.len() {
+        let n = type_at(in a, wrapping_u32(k));
+        if n.kind == T_NAMED {
+            for h in 0..heads.len() {
+                if names_path_under(in a, n.a, word32(in heads, h)) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn sym_listed(in syms: ChunkSeq[u32], sym: u32) -> bool {
+    for i in 0..syms.len() {
+        if word32(in syms, i) == sym {
             return true;
         }
     }
-    needs_other_frontend(in source, in a)
+    false
 }
 
 // Whether conformance `id` is one that lowering a generator generated: its

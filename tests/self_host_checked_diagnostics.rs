@@ -1301,3 +1301,41 @@ fn generator_sources_match_or_decline() {
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
     assert!(mutants.differ.is_empty(), "{:#?}", mutants.differ);
 }
+
+/// The sources of [`UNUSED_TRAIT_SOURCES`] that name no trait and have no error
+/// of their own to skip: the chain computes them.
+const MIN_UNUSED_TRAIT_COMPUTED: usize = 4;
+
+/// Trait declarations nothing names: `check::check` checks the module
+/// without them, so the chain certifies it. Every use of a trait, and a
+/// declaration the pass rejects, matches Rust or declines.
+const UNUSED_TRAIT_SOURCES: &[&str] = &[
+    "trait Score { fn score(in self) -> i64; } fn main() -> i64 { 42 }",
+    "trait Score { fn score(in self) -> i64; } fn main() -> i64 { true }",
+    "trait Score { fn score(in self) -> i64; } trait Other[T] { fn other(in self, x: T) -> T; } fn main() -> i64 { let a = 1; a }",
+    "trait Score { fn score(in self) -> i64; } fn main() -> i64 { let a = 1; a.score() }",
+    "trait Score { fn score(in self) -> i64; } fn main() -> i64 { Score::score(1) }",
+    "trait Score { fn score(in self) -> i64; } fn score(x: i64) -> i64 { x } fn main() -> i64 { score(1) }",
+    "trait Score { fn score(in self) -> i64; } fn f[T: Score](x: T) -> i64 { 0 } fn main() -> i64 { 0 }",
+    "trait Score { fn score(in self) -> i64; } impl Score for i64 { fn score(in self) -> i64 { self } } fn main() -> i64 { 0 }",
+    "trait Pair[A, B] { fn first(in self) -> A; fn second(in self) -> B; } fn main() -> i64 { let a = 1; a }",
+    "trait Score { fn score(in self) -> Missing; } fn main() -> i64 { 0 }",
+    "trait Score { fn score(in self) -> i64; } trait Score { fn score(in self) -> i64; } fn main() -> i64 { 0 }",
+    "trait Score { type Out; fn score(in self) -> i64; } fn main() -> i64 { 0 }",
+    "trait Score { fn score(in self) -> i64; } fn main() -> i64 { let x: Score = 1; 0 }",
+];
+
+#[test]
+fn unused_trait_declarations_match_rust_or_decline() {
+    let mut tally = Tally::default();
+    for (i, source) in UNUSED_TRAIT_SOURCES.iter().enumerate() {
+        tally.compare(&format!("unused trait {i}"), source);
+    }
+    tally.report("unused trait sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    // The first three and the generic trait have no use of a trait: the chain
+    // computes them (the clean ones decline only at the post-checks).
+    let computed = tally.matched + tally.declined.get("post-checks").copied().unwrap_or(0);
+    assert!(computed >= MIN_UNUSED_TRAIT_COMPUTED, "{computed} computed");
+}

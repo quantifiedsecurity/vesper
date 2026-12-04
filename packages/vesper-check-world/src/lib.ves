@@ -10,7 +10,7 @@
 // the ADTs and effects, no expression types), the function table with the
 // declared results, the effect operations and the bodies of the checked
 // functions. A module the checker elaborates before collecting is declined
-// (`declined` of @vesper/check-collect).
+// (`typing_declined` of @vesper/check-collect).
 //
 // - closures.ves: the names a closure body may capture (`free_names`).
 //
@@ -28,9 +28,9 @@ use @vesper/ast::{
 use @vesper/ast::generators::{GENERATOR_BORROW_DELEGATE, GENERATOR_DELEGATE, GENERATOR_YIELD};
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-collect::{
-    Collected, Entry, Norm, Srcs, checked_collected_of, collected_of, declined, entry_at, key_text,
-    label_index, name_is, name_text, norm_of, region_active, shift_of, sorted_keys, source_name,
-    word32
+    Collected, Entry, Norm, Srcs, checked_collected_of, collected_of, typing_declined, entry_at,
+    key_text, label_index, name_is, name_text, norm_of, region_active, shift_of, sorted_keys,
+    source_name, word32
 };
 use @vesper/check-collect::codes::{I_ADT, I_CONFORMANCE, I_EFFECT, I_TRAIT};
 use @vesper/check-data::util::{put_text_words};
@@ -1590,7 +1590,7 @@ fn has_name_suffix(in name: Slice[u8], in suffix: Str) -> bool {
 }
 
 // The function table, the effect operations, the trait method names
-// (none: traits are declined) and the checked functions' bodies: those
+// (declared by the module's traits) and the checked functions' bodies: those
 // with a body and a non-empty span no other function shares.
 fn tail_section(inout e: Enc, in w: Collected, inout r#out: ChunkSeq[u64]) {
     let functions = sorted_keys(in w.c.functions);
@@ -1614,7 +1614,11 @@ fn tail_section(inout e: Enc, in w: Collected, inout r#out: ChunkSeq[u64]) {
         let key = key_text(in w.c.effects, id);
         effect_entry(inout e, in w.s, entry_at(in w.c.effects, id), in key, inout r#out);
     }
-    r#out.push(0);
+    let methods = trait_method_symbols(in w.s.module);
+    r#out.push(methods.len());
+    for i in 0..methods.len() {
+        r#out.push(ast_name(inout e, in w.s.module, word32(in methods, i)));
+    }
     let mut checked = ChunkSeq::new[u64]();
     for i in 0..functions.len() {
         let s = u64_of(in starts, i);
@@ -1644,6 +1648,75 @@ fn tail_section(inout e: Enc, in w: Collected, inout r#out: ChunkSeq[u64]) {
         r#out.push(u64_of(in ends, i));
         body_entry(inout e, in w.s, entry_at(in w.c.functions, id), fip, inout r#out);
     }
+}
+
+// Every method name a trait of the module declares, once each, in byte
+// order of the names (the BTreeSet the Rust encoder walks). Core typing
+// takes a method call of such a name for a trait call.
+fn trait_method_symbols(in a: Ast) -> ChunkSeq[u32] {
+    let mut names = ChunkSeq::new[u32]();
+    for id in a.m_items.as_slice() {
+        let item = match a.items.get(idx_from_raw[ItemNode](id)) {
+            Option::Some(item) => item,
+            Option::None => continue,
+        };
+        if item.kind != I_TRAIT {
+            continue;
+        }
+        let t = match a.traits.get(idx_from_raw[TraitNode](item.node)) {
+            Option::Some(t) => t,
+            Option::None => continue,
+        };
+        for j in 0..list_len(in a, t.methods) {
+            let sym = fn_node(in a, list_at(in a, t.methods, j)).name;
+            let mut seen = false;
+            for k in 0..names.len() {
+                if word32(in names, k) == sym {
+                    seen = true;
+                }
+            }
+            if seen {
+                continue;
+            }
+            // Insert in byte order.
+            let mut at = names.len();
+            names.push(sym);
+            loop {
+                if at == 0 {
+                    break;
+                }
+                let prev = word32(in names, wrapping_sub(at, 1));
+                if !symbol_before(in a, sym, prev) {
+                    break;
+                }
+                let ok = names.try_set(at, prev);
+                at = wrapping_sub(at, 1);
+            }
+            let ok = names.try_set(at, sym);
+        }
+    }
+    names
+}
+
+// Whether the name `x` sorts before `y` byte by byte.
+fn symbol_before(in a: Ast, x: u32, y: u32) -> bool {
+    let tx = name_text(in a, x);
+    let ty = name_text(in a, y);
+    let bx = tx.as_bytes();
+    let by = ty.as_bytes();
+    let n = if bx.len() < by.len() {
+        bx.len()
+    } else {
+        by.len()
+    };
+    for i in 0..n {
+        let cx = bx.try_get(i).unwrap_or(0);
+        let cy = by.try_get(i).unwrap_or(0);
+        if cx != cy {
+            return cx < cy;
+        }
+    }
+    bx.len() < by.len()
 }
 
 fn u64_of(in s: ChunkSeq[u64], i: u64) -> u64 {
@@ -1702,7 +1775,7 @@ fn typing_words_of(
     probe: bool
 ) -> ChunkSeq[u64] {
     let mut r#out = ChunkSeq::new[u64]();
-    if declined(in source, in module) {
+    if typing_declined(in source, in module) {
         r#out.push(0);
         return r#out;
     }
