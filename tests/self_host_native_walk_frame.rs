@@ -520,22 +520,22 @@ fn trace_worlds() -> Vec<(String, World)> {
             } else {
                 let s = Trace::start_span(0, \"step\");
                 let v = walk(wrapping_sub(n, 1));
-                Trace::emit_ok(s, n);
+                Trace::emit_ok(sink s, n);
                 wrapping_add(v, n)
             }
         }
         fn main() -> u64 eff [Trace] { walk(3) }",
         "fn twice() -> u64 eff [Trace] {
             let a = Trace::start_span(0, \"a\");
-            Trace::emit_ok(a, 1);
+            Trace::emit_ok(sink a, 1);
             let b = Trace::start_span(0, \"b\");
-            Trace::emit_ok(b, 2);
+            Trace::emit_ok(sink b, 2);
             2
         }
         fn pair(x: u64, inout y: u64) -> (u64, u64) eff [Trace] {
             let s = Trace::start_span(0, \"pair\");
             y = wrapping_add(y, x);
-            Trace::emit_ok(s, x);
+            Trace::emit_ok(sink s, x);
             (x, y)
         }
         fn main() -> u64 eff [Trace] {
