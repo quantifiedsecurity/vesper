@@ -708,6 +708,9 @@ struct ModEntry {
     segs: ChunkSeq[ChunkSeq[u8]],
     file: u64,
     text: ChunkSeq[u8],
+    // Bytes of derived conformances appended to `text` (Rust never adds them
+    // to the file's text, so its span numbers do not count them).
+    derived: u64,
 }
 
 // Generated source with the trusted effect headers from the owning build plan.
@@ -835,7 +838,7 @@ fn add_generated_modules(
         files.push(sink FileEntry { display: display, base: base });
         base = wrapping_add(base, wrapping_add(source.len(), 1));
         indices.push(mods.len());
-        mods.push(sink ModEntry { pkg: 0, segs: segs, file: file, text: source });
+        mods.push(sink ModEntry { pkg: 0, segs: segs, file: file, text: source, derived: 0 });
     }
     true
 }
@@ -1333,7 +1336,7 @@ fn collect_mod_files(
             Option::None => {},
         }
     }
-    mods.push(sink ModEntry { pkg: pkg_idx, segs: seg_copy, file: fidx, text: text });
+    mods.push(sink ModEntry { pkg: pkg_idx, segs: seg_copy, file: fidx, text: text, derived: 0 });
     for i in 0..sub_names.len() {
         match sub_names.try_get(i) {
             Option::Some(sub) => {
@@ -3656,6 +3659,7 @@ fn add_derived_conformances(
                 if extra.len() > 0 {
                     m.text.push(10);
                     m.text.extend(in extra.as_slice());
+                    m.derived = wrapping_add(extra.len(), 1);
                 }
                 let _ = lens.try_set(m.file, m.text.len());
             },
@@ -3876,6 +3880,192 @@ fn worth_inspecting(near: bool, in source: ChunkSeq[u8]) -> bool {
 // Headroom for package paths, file rows and source mappings beyond the
 // module text. An encoded graph exceeding the reserve keeps its scratch.
 const SUGAR_GRAPH_RESERVE_SLACK_BYTES: u64 = 16777216;
+
+// Rust numbers every span from one running base: package files in the
+// order `walk` finds them (names sorted, `lib.ves` in its place among them),
+// the root package first and each dependency after its dependent, and the
+// generated files last, each file's text followed by one byte
+// (src/packages.rs `add_file`). A nested `$closure_`, `$handler_body_` or
+// `$handler_clause_` function is named by its body's span, and the names
+// decide inlining order, so Stage 2 numbers its spans the same way
+// whatever order it loaded the files in.
+const NO_RELATIVE_PATH: u64 = 18446744073709551615;
+const PATH_SEPARATOR: u8 = 47;
+const SOURCE_DIR_PREFIX: Str = "src";
+
+// The end of the path component that starts at `start`.
+fn component_end(in path: Slice[u8], start: u64) -> u64 {
+    let mut end = start;
+    loop {
+        if end >= path.len() || byte_at(in path, end) == PATH_SEPARATOR {
+            break;
+        }
+        end = wrapping_add(end, 1);
+    }
+    end
+}
+
+// Whether the path `a` from `start_a` sorts before `b` from `start_b`,
+// component by component as `walk` sorts the entries of each directory.
+fn path_sorts_before(in a: Slice[u8], start_a: u64, in b: Slice[u8], start_b: u64) -> bool {
+    let mut at_a = start_a;
+    let mut at_b = start_b;
+    loop {
+        if at_a >= a.len() || at_b >= b.len() {
+            return at_a >= a.len() && at_b < b.len();
+        }
+        let end_a = component_end(in a, at_a);
+        let end_b = component_end(in b, at_b);
+        let mut i: u64 = 0;
+        loop {
+            let left = wrapping_add(at_a, i);
+            let right = wrapping_add(at_b, i);
+            if left >= end_a || right >= end_b {
+                break;
+            }
+            let x = byte_at(in a, left);
+            let y = byte_at(in b, right);
+            if x != y {
+                return x < y;
+            }
+            i = wrapping_add(i, 1);
+        }
+        let len_a = wrapping_sub(end_a, at_a);
+        let len_b = wrapping_sub(end_b, at_b);
+        if len_a != len_b {
+            return len_a < len_b;
+        }
+        at_a = wrapping_add(end_a, 1);
+        at_b = wrapping_add(end_b, 1);
+    }
+}
+
+// Where the path of a package's file under its source directory starts in
+// `display`, or `NO_RELATIVE_PATH` for a file outside it (a generated
+// module or an override).
+fn relative_path_start(in display: Slice[u8], in pkg_dir: Slice[u8]) -> u64 {
+    let mut at: u64 = 0;
+    let bare = pkg_dir.len() == 0 || (pkg_dir.len() == 1 && byte_at(in pkg_dir, 0) == 46);
+    if !bare {
+        if !starts_with(in display, in pkg_dir) {
+            return NO_RELATIVE_PATH;
+        }
+        at = pkg_dir.len();
+        if byte_at(in display, at) == PATH_SEPARATOR {
+            at = wrapping_add(at, 1);
+        }
+    }
+    let rest = display[at..display.len()];
+    if !starts_with(in rest, in SOURCE_DIR_PREFIX.as_bytes()) {
+        return NO_RELATIVE_PATH;
+    }
+    let dir_end = component_end(in display, at);
+    if dir_end >= display.len() {
+        return NO_RELATIVE_PATH;
+    }
+    wrapping_add(dir_end, 1)
+}
+
+// Whether file `a` comes before file `b` in Rust's order.
+fn file_sorts_before(
+    in files: ChunkSeq[FileEntry],
+    in owners: ChunkSeq[u64],
+    in starts: ChunkSeq[u64],
+    a: u64,
+    b: u64
+) -> bool {
+    let start_a = starts.try_get(a).unwrap_or(NO_RELATIVE_PATH);
+    let start_b = starts.try_get(b).unwrap_or(NO_RELATIVE_PATH);
+    if start_a == NO_RELATIVE_PATH || start_b == NO_RELATIVE_PATH {
+        if start_a == NO_RELATIVE_PATH && start_b == NO_RELATIVE_PATH {
+            return a < b;
+        }
+        return start_b == NO_RELATIVE_PATH;
+    }
+    let owner_a = owners.try_get(a).unwrap_or(0);
+    let owner_b = owners.try_get(b).unwrap_or(0);
+    if owner_a != owner_b {
+        return owner_a < owner_b;
+    }
+    match files.try_get(a) {
+        Option::Some(file_a) => match files.try_get(b) {
+            Option::Some(file_b) =>
+                path_sorts_before(
+                    in file_a.display.as_slice(),
+                    start_a,
+                    in file_b.display.as_slice(),
+                    start_b
+                ),
+            Option::None => false,
+        },
+        Option::None => false,
+    }
+}
+
+// Gives every file the base Rust gives it (see above). A file's length is
+// its executable text without the derived conformances Stage 2 appends.
+fn rebase_files_like_rust(
+    in pkgs: ChunkSeq[PkgNode],
+    inout files: ChunkSeq[FileEntry],
+    in mods: ChunkSeq[ModEntry]
+) {
+    let count = files.len();
+    let mut owners = ChunkSeq::new[u64]();
+    let mut starts = ChunkSeq::new[u64]();
+    let mut lens = ChunkSeq::new[u64]();
+    for _i in 0..count {
+        owners.push(0);
+        starts.push(NO_RELATIVE_PATH);
+        lens.push(0);
+    }
+    for mi in 0..mods.len() {
+        match mods.try_get(mi) {
+            Option::Some(m) => {
+                let _ = owners.try_set(m.file, m.pkg);
+                let _ = lens.try_set(m.file, wrapping_sub(m.text.len(), m.derived));
+                match pkgs.try_get(m.pkg) {
+                    Option::Some(p) => match files.try_get(m.file) {
+                        Option::Some(f) => {
+                            let _ = starts.try_set(
+                                m.file,
+                                relative_path_start(in f.display.as_slice(), in p.dir.as_slice())
+                            );
+                        },
+                        Option::None => {},
+                    },
+                    Option::None => {},
+                }
+            },
+            Option::None => {},
+        }
+    }
+    let mut order = ChunkSeq::new[u64]();
+    for i in 0..count {
+        let mut j = order.len();
+        order.push(i);
+        loop {
+            if j == 0 {
+                break;
+            }
+            let before = order.try_get(wrapping_sub(j, 1)).unwrap_or(0);
+            if !file_sorts_before(in files, in owners, in starts, i, before) {
+                break;
+            }
+            let _ = order.try_set(j, before);
+            j = wrapping_sub(j, 1);
+        }
+        let _ = order.try_set(j, i);
+    }
+    let mut next_base: u64 = 0;
+    for k in 0..count {
+        let index = order.try_get(k).unwrap_or(0);
+        match files.try_get_mut(index) {
+            Option::Some(file) => file.base = next_base,
+            Option::None => {},
+        }
+        next_base = wrapping_add(next_base, wrapping_add(lens.try_get(index).unwrap_or(0), 1));
+    }
+}
 
 fn prepare_sugar_graph(
     in pkgs: ChunkSeq[PkgNode],
@@ -4273,6 +4463,7 @@ fn prepare_sugar_graph_in_scratch(
             }
         }
     }
+    rebase_files_like_rust(in pkgs, inout files, in mods);
     Option::Some(encode_package_graph(
         in pkgs,
         in files,
@@ -4511,13 +4702,15 @@ test {
             pkg: 0,
             file: 0,
             segs: ChunkSeq::new[ChunkSeq[u8]](),
-            text: fixture_bytes(in caller_text)
+            text: fixture_bytes(in caller_text),
+            derived: 0
         });
         mods.push(sink ModEntry {
             pkg: 1,
             file: 1,
             segs: ChunkSeq::new[ChunkSeq[u8]](),
-            text: fixture_bytes(in declaration)
+            text: fixture_bytes(in declaration),
+            derived: 0
         });
         prepare_sugar_graph(in pkgs, inout files, inout mods)
     }
@@ -4795,7 +4988,8 @@ test {
             pkg: 0,
             file: 0,
             segs: ChunkSeq::new[ChunkSeq[u8]](),
-            text: fixture_bytes(in text)
+            text: fixture_bytes(in text),
+            derived: 0
         }
     }
 
