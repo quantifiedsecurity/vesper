@@ -32,4 +32,4 @@ This sample adds contracts for all three graph default-read helpers (`get32`, `g
 
 The phase 3 target concerns VCs from the standard library and compiler passes. Certificate-package rows are a separate comparison cohort. The JSON preserves paths, individual verdicts and query kinds so those populations can be reported separately. [Receipt acceptance](certificate-replay.md)
 
-A separate measurement enumerates 306 generated verification conditions from 33 scanner and recovery functions. Lean checked all 306. The packaged verifier certified one and returned `invalid` for 305. The scanner measurement gives a VC denominator for this part of the compiler. [Results and reproduction](native-scanner-vcs.md)
+A separate measurement enumerates 306 generated verification conditions from 33 scanner and recovery functions. Lean checked all 306. The packaged verifier certified 261 as `verified` and returned `vacuous` for 45 whose hypotheses contradict each other. The scanner measurement gives a VC denominator for this part of the compiler. [Results and reproduction](native-scanner-vcs.md)

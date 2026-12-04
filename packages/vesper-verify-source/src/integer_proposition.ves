@@ -1,0 +1,1147 @@
+// Decide propositions over Int and bool parameters built from linear
+// comparisons and the classical connectives !, &&, || and ==>. A bool
+// parameter is an Int column ranging over exactly 0 (false) and 1 (true).
+// Each clause denotes a finite union of conjunctions of exact integer rows.
+// The search refines a branch only on a clause that the branch's current
+// model fails, splitting over that clause's alternatives, so the branches
+// cover every input. A closed branch rests on a checked integer
+// contradiction, and a counterexample on a checked model of one alternative
+// from every clause.
+use self::boolean_contract::{
+    Parser, Report, signature_head, unlocated, advance, kind, take, take_word, token_spells,
+    REQUIRES, ENSURES, BOOL_TYPE, UNIT_TYPE
+};
+use self::integer_contract::{INT_TYPE, MAX_NESTING, MAX_LITERAL_DIGITS};
+use self::linear_integer::{Row, copy_row, contradiction};
+use @vesper/front::lex::{token_sym, token_end, trivia_kind};
+use @vesper/front::util::w32;
+use @vesper/front::kinds::{
+    k_eof, k_fn, k_lower, k_int, k_true, k_false, k_l_paren, k_r_paren, k_l_brace, k_r_brace,
+    k_colon, k_comma, k_arrow, k_plus, k_minus, k_lt, k_le, k_gt, k_ge, k_eq_eq, k_ne, k_and, k_or,
+    k_bang
+};
+use @vesper/coma::contract::{VERIFIED, REFUTED, VACUOUS, UNKNOWN, INVALID};
+use @vesper/coma::receipt_stream::{Receipts, record_integer_model};
+use @vesper/sundance::big_lia::{MAX_COLUMNS, MAX_ROWS, MAX_INPUT_LIMBS};
+use @vesper/sundance::simplex::find_integer_model;
+use @vesper/sundance::difference::{Edge, Answer, solve};
+use @vesper-std/verify::{
+    Int, zero, from_i64, from_decimal, copy_int, subtract, multiply, compare, limb_count,
+    add as add_int
+};
+
+const PUBLIC: Str = "pub";
+const BORROWED: Str = "in";
+// Bound the alternatives of one clause before they multiply.
+const MAX_CASES: u64 = 1024;
+// Bound the refinement tree of one obligation.
+const MAX_BRANCHES: u64 = 4096;
+
+struct Conjunct {
+    rows: ChunkSeq[Row]
+}
+
+// A finite union of conjunctions. Overflow means the union was too large
+// to build, not that it is empty.
+struct Cases {
+    items: ChunkSeq[Conjunct],
+    overflow: bool
+}
+
+// The integer value of sum(coefficients[i] * column i) + constant.
+struct Linear {
+    coefficients: ChunkSeq[Int],
+    constant: Int
+}
+
+// A proposition carries the rows on which it holds and on which it fails.
+// A linear term carries only its value.
+struct Value {
+    proposition: bool,
+    linear: Linear,
+    holds: Cases,
+    fails: Cases
+}
+
+struct Scope {
+    columns: u64,
+    booleans: ChunkSeq[bool]
+}
+
+struct Goal {
+    fails: Cases,
+    start: u64,
+    end: u64
+}
+
+struct Search {
+    columns: u64,
+    budget: u64,
+    branches: u64
+}
+
+fn kind_at(in p: Parser, at: u64) -> u8 {
+    p.tokens.kind.try_get(at).unwrap_or(k_eof())
+}
+
+fn next(in p: Parser, at: u64) -> u64 {
+    let mut i = wrapping_add(at, 1);
+    while trivia_kind(kind_at(in p, i)) {
+        i = wrapping_add(i, 1);
+    }
+    i
+}
+
+fn spells_at(in p: Parser, at: u64, in src: Slice[u8], in word: Str) -> bool {
+    token_spells(in p.tokens, at, in src, in word)
+}
+
+// The lexer splits ==> into == and an adjacent >.
+fn arrow_at(in p: Parser, at: u64) -> bool {
+    kind_at(in p, at) == k_eq_eq() && kind_at(in p, wrapping_add(at, 1)) == k_gt()
+}
+
+fn comparison_kind(k: u8) -> bool {
+    k == k_lt() || k == k_le() || k == k_gt() || k == k_ge() || k == k_eq_eq() || k == k_ne()
+}
+
+// Claim the empty-bodied proofs whose clauses need a connective or a bool
+// parameter that the conjunctive integer checker does not accept.
+pub fn detected(in p: Parser, in src: Slice[u8]) -> bool {
+    let mut i = p.pos;
+    if spells_at(in p, i, in src, in PUBLIC) {
+        i = next(in p, i);
+    }
+    if kind_at(in p, i) != k_fn() {
+        return false;
+    }
+    i = next(in p, i);
+    if kind_at(in p, i) != k_lower() {
+        return false;
+    }
+    i = next(in p, i);
+    if kind_at(in p, i) != k_l_paren() {
+        return false;
+    }
+    i = next(in p, i);
+    let mut params = ChunkSeq::new[u32]();
+    let mut integers = 0;
+    let mut booleans = 0;
+    if kind_at(in p, i) != k_r_paren() {
+        loop {
+            if spells_at(in p, i, in src, in BORROWED) {
+                i = next(in p, i);
+            }
+            if kind_at(in p, i) != k_lower() {
+                return false;
+            }
+            params.push(token_sym(in p.tokens, i));
+            i = next(in p, i);
+            if kind_at(in p, i) != k_colon() {
+                return false;
+            }
+            i = next(in p, i);
+            if spells_at(in p, i, in src, in INT_TYPE) {
+                integers = wrapping_add(integers, 1);
+            } else if spells_at(in p, i, in src, in BOOL_TYPE) {
+                booleans = wrapping_add(booleans, 1);
+            } else {
+                return false;
+            }
+            i = next(in p, i);
+            if kind_at(in p, i) != k_comma() {
+                break;
+            }
+            i = next(in p, i);
+        }
+    }
+    if kind_at(in p, i) != k_r_paren() {
+        return false;
+    }
+    i = next(in p, i);
+    if kind_at(in p, i) == k_arrow() {
+        i = next(in p, i);
+        if !spells_at(in p, i, in src, in UNIT_TYPE) {
+            return false;
+        }
+        i = next(in p, i);
+    }
+    let mut extended = booleans != 0;
+    let mut compares = false;
+    let mut clauses = 0;
+    loop {
+        let k = kind_at(in p, i);
+        if k == k_l_brace() {
+            break;
+        }
+        if spells_at(in p, i, in src, in REQUIRES) || spells_at(in p, i, in src, in ENSURES) {
+            clauses = wrapping_add(clauses, 1);
+        } else if clauses == 0 {
+            return false;
+        } else if k == k_lower() {
+            let symbol = token_sym(in p.tokens, i);
+            let mut known = false;
+            for param in params {
+                known = known || param == symbol;
+            }
+            if !known {
+                return false;
+            }
+        } else if arrow_at(in p, i)
+            || k == k_or()
+            || k == k_bang()
+            || k == k_true()
+            || k == k_false()
+        {
+            extended = true;
+        } else if comparison_kind(k) {
+            compares = true;
+            extended = extended || k == k_ne();
+        } else if !(k == k_int()
+            || k == k_plus()
+            || k == k_minus()
+            || k == k_and()
+            || k == k_l_paren()
+            || k == k_r_paren())
+        {
+            return false;
+        }
+        i = next(in p, i);
+    }
+    clauses != 0
+        && kind_at(in p, next(in p, i)) == k_r_brace()
+        && extended
+        && (integers != 0 || (booleans == 0 && compares))
+}
+
+fn signature(inout p: Parser, in src: Slice[u8], inout booleans: ChunkSeq[bool]) -> Option[String] {
+    let name = match signature_head(inout p, in src) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !take(inout p, k_l_paren()) {
+        return Option::None;
+    }
+    if kind(in p) != k_r_paren() {
+        loop {
+            let borrowed = take_word(inout p, in src, in BORROWED);
+            if kind(in p) != k_lower() || p.params.len() >= MAX_COLUMNS {
+                return Option::None;
+            }
+            let symbol = token_sym(in p.tokens, p.pos);
+            for param in p.params {
+                if param == symbol {
+                    return Option::None;
+                }
+            }
+            p.params.push(symbol);
+            advance(inout p);
+            if !take(inout p, k_colon()) {
+                return Option::None;
+            }
+            if take_word(inout p, in src, in INT_TYPE) {
+                booleans.push(false);
+            } else if take_word(inout p, in src, in BOOL_TYPE) {
+                booleans.push(true);
+            } else {
+                return Option::None;
+            }
+            if !take(inout p, k_comma()) {
+                break;
+            }
+        }
+    }
+    if !take(inout p, k_r_paren()) {
+        return Option::None;
+    }
+    if take(inout p, k_arrow()) && !take_word(inout p, in src, in UNIT_TYPE) {
+        return Option::None;
+    }
+    Option::Some(name)
+}
+
+fn zeros(columns: u64) -> ChunkSeq[Int] {
+    let mut coefficients = ChunkSeq::new[Int]();
+    for column in 0..columns {
+        coefficients.push(zero());
+    }
+    coefficients
+}
+
+fn constant(columns: u64, sink value: Int) -> Linear {
+    Linear { coefficients: zeros(columns), constant: value }
+}
+
+fn variable(columns: u64, column: u64) -> Linear {
+    let mut coefficients = zeros(columns);
+    let ok = coefficients.try_set(column, from_i64(1));
+    Linear { coefficients: coefficients, constant: zero() }
+}
+
+fn copy_linear(in value: Linear) -> Linear {
+    let mut coefficients = ChunkSeq::new[Int]();
+    for c in value.coefficients {
+        coefficients.push(copy_int(in c));
+    }
+    Linear { coefficients: coefficients, constant: copy_int(in value.constant) }
+}
+
+// left + sign * right, or None past the solver's input size.
+fn combine(in left: Linear, in right: Linear, in sign: Int) -> Option[Linear] {
+    let mut coefficients = ChunkSeq::new[Int]();
+    for column in 0..left.coefficients.len() {
+        match left.coefficients.try_get(column) {
+            Option::Some(a) => match right.coefficients.try_get(column) {
+                Option::Some(b) => {
+                    let total = add_int(in a, in multiply(in sign, in b));
+                    if limb_count(in total) > MAX_INPUT_LIMBS {
+                        return Option::None;
+                    }
+                    coefficients.push(sink total);
+                },
+                Option::None => return Option::None,
+            },
+            Option::None => return Option::None,
+        }
+    }
+    let value = add_int(in left.constant, in multiply(in sign, in right.constant));
+    if limb_count(in value) > MAX_INPUT_LIMBS {
+        return Option::None;
+    }
+    Option::Some(Linear { coefficients: coefficients, constant: value })
+}
+
+fn copy_conjunct(in conjunct: Conjunct) -> Conjunct {
+    let mut rows = ChunkSeq::new[Row]();
+    for row in conjunct.rows {
+        rows.push(copy_row(in row));
+    }
+    Conjunct { rows: rows }
+}
+
+fn copy_cases(in cases: Cases) -> Cases {
+    let mut items = ChunkSeq::new[Conjunct]();
+    for conjunct in cases.items {
+        items.push(copy_conjunct(in conjunct));
+    }
+    Cases { items: items, overflow: cases.overflow }
+}
+
+fn single(sink rows: ChunkSeq[Row]) -> Cases {
+    let mut items = ChunkSeq::new[Conjunct]();
+    items.push(Conjunct { rows: rows });
+    Cases { items: items, overflow: false }
+}
+
+fn one_row(sink r: Row) -> Cases {
+    let mut rows = ChunkSeq::new[Row]();
+    rows.push(sink r);
+    single(sink rows)
+}
+
+// coefficient * column <= bound.
+fn unit_row(columns: u64, column: u64, coefficient: i64, bound: i64) -> Row {
+    let mut coefficients = zeros(columns);
+    let ok = coefficients.try_set(column, from_i64(coefficient));
+    Row { coefficients: coefficients, bound: from_i64(bound) }
+}
+
+fn overflowed() -> Cases {
+    Cases { items: ChunkSeq::new[Conjunct](), overflow: true }
+}
+
+// The union of two unions.
+fn either(in a: Cases, in b: Cases) -> Cases {
+    if a.overflow || b.overflow || wrapping_add(a.items.len(), b.items.len()) > MAX_CASES {
+        return overflowed();
+    }
+    let mut items = ChunkSeq::new[Conjunct]();
+    for conjunct in a.items {
+        items.push(copy_conjunct(in conjunct));
+    }
+    for conjunct in b.items {
+        items.push(copy_conjunct(in conjunct));
+    }
+    Cases { items: items, overflow: false }
+}
+
+// The intersection of two unions, distributed into a union.
+fn both(in a: Cases, in b: Cases) -> Cases {
+    if a.overflow
+        || b.overflow
+        || (a.items.len() != 0 && b.items.len() > MAX_CASES / a.items.len())
+    {
+        return overflowed();
+    }
+    let mut items = ChunkSeq::new[Conjunct]();
+    for x in a.items {
+        for y in b.items {
+            let mut joined = copy_conjunct(in x);
+            for row in y.rows {
+                joined.rows.push(copy_row(in row));
+            }
+            items.push(sink joined);
+        }
+    }
+    Cases { items: items, overflow: false }
+}
+
+// value <= 0, or -value <= 0 when negated; strictly when strict.
+fn row(in value: Linear, negate: bool, strict: bool) -> Option[Row] {
+    let mut coefficients = ChunkSeq::new[Int]();
+    for c in value.coefficients {
+        coefficients.push(
+            if negate {
+                subtract(in zero(), in c)
+            } else {
+                copy_int(in c)
+            }
+        );
+    }
+    // An integer below an integer bound is at most its predecessor.
+    let shift = from_i64(if strict { 1 } else { 0 });
+    let bound = if negate {
+        subtract(in value.constant, in shift)
+    } else {
+        subtract(in subtract(in zero(), in value.constant), in shift)
+    };
+    if limb_count(in bound) > MAX_INPUT_LIMBS {
+        return Option::None;
+    }
+    Option::Some(Row { coefficients: coefficients, bound: bound })
+}
+
+// 0 <= -1, which no input satisfies.
+fn falsity(columns: u64) -> Row {
+    Row { coefficients: zeros(columns), bound: from_i64(-1) }
+}
+
+fn proposition(columns: u64, sink holds: Cases, sink fails: Cases) -> Value {
+    Value { proposition: true, linear: constant(columns, zero()), holds: holds, fails: fails }
+}
+
+fn term(sink linear: Linear) -> Value {
+    Value { proposition: false, linear: linear, holds: overflowed(), fails: overflowed() }
+}
+
+fn truth(columns: u64, value: bool) -> Value {
+    let satisfied = single(ChunkSeq::new[Row]());
+    let violated = one_row(falsity(columns));
+    if value {
+        proposition(columns, sink satisfied, sink violated)
+    } else {
+        proposition(columns, sink violated, sink satisfied)
+    }
+}
+
+// Where left <op> right holds and fails, for d = left - right.
+fn compared(columns: u64, op: u8, in d: Linear) -> Option[Value] {
+    if op == k_eq_eq() || op == k_ne() {
+        let mut equal = ChunkSeq::new[Row]();
+        equal.push(row(in d, false, false)?);
+        equal.push(row(in d, true, false)?);
+        let mut unequal = one_row(row(in d, false, true)?);
+        let mut above = ChunkSeq::new[Row]();
+        above.push(row(in d, true, true)?);
+        unequal.items.push(Conjunct { rows: above });
+        return Option::Some(
+            if op == k_eq_eq() {
+                proposition(columns, sink single(sink equal), sink unequal)
+            } else {
+                proposition(columns, sink unequal, sink single(sink equal))
+            }
+        );
+    }
+    let (holds, fails) = if op == k_le() {
+        (row(in d, false, false)?, row(in d, true, true)?)
+    } else if op == k_lt() {
+        (row(in d, false, true)?, row(in d, true, false)?)
+    } else if op == k_ge() {
+        (row(in d, true, false)?, row(in d, false, true)?)
+    } else if op == k_gt() {
+        (row(in d, true, true)?, row(in d, false, false)?)
+    } else {
+        return Option::None;
+    };
+    Option::Some(proposition(columns, sink one_row(sink holds), sink one_row(sink fails)))
+}
+
+fn implication(inout p: Parser, in src: Slice[u8], in scope: Scope, depth: u64) -> Option[Value] {
+    if depth > MAX_NESTING {
+        return Option::None;
+    }
+    let left = disjunction(inout p, in src, in scope, depth)?;
+    if !arrow_at(in p, p.pos) {
+        return Option::Some(left);
+    }
+    advance(inout p);
+    advance(inout p);
+    let right = implication(inout p, in src, in scope, wrapping_add(depth, 1))?;
+    if !left.proposition || !right.proposition {
+        return Option::None;
+    }
+    let holds = either(in left.fails, in right.holds);
+    let fails = both(in left.holds, in right.fails);
+    Option::Some(proposition(scope.columns, sink holds, sink fails))
+}
+
+fn disjunction(inout p: Parser, in src: Slice[u8], in scope: Scope, depth: u64) -> Option[Value] {
+    let mut left = conjunction(inout p, in src, in scope, depth)?;
+    while take(inout p, k_or()) {
+        let right = conjunction(inout p, in src, in scope, depth)?;
+        if !left.proposition || !right.proposition {
+            return Option::None;
+        }
+        let holds = either(in left.holds, in right.holds);
+        let fails = both(in left.fails, in right.fails);
+        left = proposition(scope.columns, sink holds, sink fails);
+    }
+    Option::Some(left)
+}
+
+fn conjunction(inout p: Parser, in src: Slice[u8], in scope: Scope, depth: u64) -> Option[Value] {
+    let mut left = comparison(inout p, in src, in scope, depth)?;
+    while take(inout p, k_and()) {
+        let right = comparison(inout p, in src, in scope, depth)?;
+        if !left.proposition || !right.proposition {
+            return Option::None;
+        }
+        let holds = both(in left.holds, in right.holds);
+        let fails = either(in left.fails, in right.fails);
+        left = proposition(scope.columns, sink holds, sink fails);
+    }
+    Option::Some(left)
+}
+
+fn comparison(inout p: Parser, in src: Slice[u8], in scope: Scope, depth: u64) -> Option[Value] {
+    let left = sum(inout p, in src, in scope, depth)?;
+    let op = kind(in p);
+    if !comparison_kind(op) || arrow_at(in p, p.pos) {
+        return Option::Some(left);
+    }
+    advance(inout p);
+    let right = sum(inout p, in src, in scope, depth)?;
+    // Comparisons do not chain, and compare only integers.
+    if left.proposition
+        || right.proposition
+        || (comparison_kind(kind(in p)) && !arrow_at(in p, p.pos))
+    {
+        return Option::None;
+    }
+    let d = combine(in left.linear, in right.linear, in from_i64(-1))?;
+    compared(scope.columns, op, in d)
+}
+
+fn sum(inout p: Parser, in src: Slice[u8], in scope: Scope, depth: u64) -> Option[Value] {
+    let mut left = prefix(inout p, in src, in scope, depth)?;
+    loop {
+        let sign = if take(inout p, k_plus()) {
+            from_i64(1)
+        } else if take(inout p, k_minus()) {
+            from_i64(-1)
+        } else {
+            break;
+        };
+        let right = prefix(inout p, in src, in scope, depth)?;
+        if left.proposition || right.proposition {
+            return Option::None;
+        }
+        left = term(combine(in left.linear, in right.linear, in sign)?);
+    }
+    Option::Some(left)
+}
+
+fn prefix(inout p: Parser, in src: Slice[u8], in scope: Scope, depth: u64) -> Option[Value] {
+    if depth > MAX_NESTING {
+        return Option::None;
+    }
+    if take(inout p, k_bang()) {
+        let operand = prefix(inout p, in src, in scope, wrapping_add(depth, 1))?;
+        if !operand.proposition {
+            return Option::None;
+        }
+        return Option::Some(proposition(
+            scope.columns,
+            sink copy_cases(in operand.fails),
+            sink copy_cases(in operand.holds)
+        ));
+    }
+    if take(inout p, k_minus()) {
+        let operand = prefix(inout p, in src, in scope, wrapping_add(depth, 1))?;
+        if operand.proposition {
+            return Option::None;
+        }
+        let none = constant(scope.columns, zero());
+        return Option::Some(term(combine(in none, in operand.linear, in from_i64(-1))?));
+    }
+    primary(inout p, in src, in scope, depth)
+}
+
+fn primary(inout p: Parser, in src: Slice[u8], in scope: Scope, depth: u64) -> Option[Value] {
+    let k = kind(in p);
+    if k == k_true() || k == k_false() {
+        advance(inout p);
+        return Option::Some(truth(scope.columns, k == k_true()));
+    }
+    if k == k_int() {
+        let start = w32(in p.tokens.start, p.pos);
+        let end = token_end(in p.tokens, p.pos);
+        if wrapping_sub(end, start) > MAX_LITERAL_DIGITS {
+            return Option::None;
+        }
+        let value = from_decimal(in src[start..end])?;
+        if limb_count(in value) > MAX_INPUT_LIMBS {
+            return Option::None;
+        }
+        advance(inout p);
+        return Option::Some(term(constant(scope.columns, sink value)));
+    }
+    if k == k_lower() {
+        let symbol = token_sym(in p.tokens, p.pos);
+        for column in 0..p.params.len() {
+            if p.params.try_get(column) == Option::Some(symbol) {
+                advance(inout p);
+                let unit = variable(scope.columns, column);
+                if !scope.booleans.try_get(column).unwrap_or(false) {
+                    return Option::Some(term(sink unit));
+                }
+                // True is the column at least 1 and false at most 0.
+                let holds = one_row(row(in unit, true, true)?);
+                let fails = one_row(row(in unit, false, false)?);
+                return Option::Some(proposition(scope.columns, sink holds, sink fails));
+            }
+        }
+        return Option::None;
+    }
+    if take(inout p, k_l_paren()) {
+        let inner = implication(inout p, in src, in scope, wrapping_add(depth, 1))?;
+        if !take(inout p, k_r_paren()) {
+            return Option::None;
+        }
+        return Option::Some(inner);
+    }
+    Option::None
+}
+
+fn satisfied(in r: Row, in point: ChunkSeq[Int]) -> bool {
+    let mut total = zero();
+    for column in 0..r.coefficients.len() {
+        match r.coefficients.try_get(column) {
+            Option::Some(c) => match point.try_get(column) {
+                Option::Some(x) => total = add_int(in total, in multiply(in c, in x)),
+                Option::None => return false,
+            },
+            Option::None => return false,
+        }
+    }
+    compare(in total, in r.bound) <= 0
+}
+
+fn satisfying(in cases: Cases, in point: ChunkSeq[Int]) -> Option[u64] {
+    for i in 0..cases.items.len() {
+        match cases.items.try_get(i) {
+            Option::Some(conjunct) => {
+                let mut all = true;
+                for r in conjunct.rows {
+                    all = all && satisfied(in r, in point);
+                }
+                if all {
+                    return Option::Some(i);
+                }
+            },
+            Option::None => return Option::None,
+        }
+    }
+    Option::None
+}
+
+fn system(
+    columns: u64,
+    in rows: ChunkSeq[Row],
+    inout coefficients: ChunkSeq[Int],
+    inout bounds: ChunkSeq[Int]
+) {
+    for r in rows {
+        for column in 0..columns {
+            match r.coefficients.try_get(column) {
+                Option::Some(c) => coefficients.push(copy_int(in c)),
+                Option::None => coefficients.push(zero()),
+            }
+        }
+        bounds.push(copy_int(in r.bound));
+    }
+}
+
+// What the difference solver found for a system of difference rows.
+enum Differences {
+    // An integer point checked against every row.
+    Model(ChunkSeq[Int]),
+    // The rows of a negative cycle, a small system with no model.
+    Core(ChunkSeq[Row]),
+    // Some row is not a difference, or the solver gave no answer.
+    Neither
+}
+
+// A row with at most one +1 and one -1 coefficient is a difference edge
+// against an origin node. Bellman-Ford finds a model, or the few rows of a
+// negative cycle, in one pass, where the simplex search may run out of
+// budget on the whole system.
+fn differences(columns: u64, in rows: ChunkSeq[Row], budget: u64) -> Differences {
+    let origin = columns;
+    let one = from_i64(1);
+    let minus_one = from_i64(-1);
+    let z = zero();
+    let mut edges = ChunkSeq::new[Edge]();
+    let mut sources = ChunkSeq::new[u64]();
+    for i in 0..rows.len() {
+        let r = match rows.try_get(i) {
+            Option::Some(v) => copy_row(in v),
+            Option::None => return Differences::Neither,
+        };
+        let mut lhs = origin;
+        let mut rhs = origin;
+        for column in 0..r.coefficients.len() {
+            match r.coefficients.try_get(column) {
+                Option::Some(c) => if compare(in c, in z) == 0 {} else if compare(in c, in one) == 0
+                    && lhs == origin
+                {
+                    lhs = column;
+                } else if compare(in c, in minus_one) == 0 && rhs == origin {
+                    rhs = column;
+                } else {
+                    return Differences::Neither;
+                },
+                Option::None => return Differences::Neither,
+            }
+        }
+        if lhs == origin && rhs == origin {
+            if compare(in z, in r.bound) > 0 {
+                let mut core = ChunkSeq::new[Row]();
+                core.push(sink r);
+                return Differences::Core(core);
+            }
+            continue;
+        }
+        edges.push(Edge { lhs: lhs, rhs: rhs, bound: copy_int(in r.bound) });
+        sources.push(i);
+    }
+    let values = match solve(wrapping_add(columns, 1), in edges, budget) {
+        Answer::Feasible(v) => v,
+        Answer::Inconsistent(weights) => {
+            let mut core = ChunkSeq::new[Row]();
+            for j in 0..weights.len() {
+                let w = match weights.try_get(j) {
+                    Option::Some(v) => copy_int(in v),
+                    Option::None => return Differences::Neither,
+                };
+                if compare(in w, in z) == 0 {
+                    continue;
+                }
+                let i = sources.try_get(j).unwrap_or(rows.len());
+                match rows.try_get(i) {
+                    Option::Some(r) => core.push(copy_row(in r)),
+                    Option::None => return Differences::Neither,
+                }
+            }
+            return Differences::Core(core);
+        },
+        Answer::Unresolved => return Differences::Neither,
+    };
+    let base = match values.try_get(origin) {
+        Option::Some(v) => copy_int(in v),
+        Option::None => return Differences::Neither,
+    };
+    let mut point = ChunkSeq::new[Int]();
+    for column in 0..columns {
+        match values.try_get(column) {
+            Option::Some(v) => point.push(subtract(in v, in base)),
+            Option::None => return Differences::Neither,
+        }
+    }
+    for r in rows {
+        if !satisfied(in r, in point) {
+            return Differences::Neither;
+        }
+    }
+    Differences::Model(point)
+}
+
+// The rows over only the columns some row uses, so the simplex tableau and
+// its budget scale with the obligation, not with the signature. A
+// contradiction of the projection is a contradiction of the rows.
+fn projected(columns: u64, in rows: ChunkSeq[Row]) -> (u64, ChunkSeq[Row]) {
+    let z = zero();
+    let mut used = ChunkSeq::new[u64]();
+    for column in 0..columns {
+        let mut seen = false;
+        for r in rows {
+            match r.coefficients.try_get(column) {
+                Option::Some(c) => seen = seen || compare(in c, in z) != 0,
+                Option::None => {},
+            }
+        }
+        if seen {
+            used.push(column);
+        }
+    }
+    let mut kept = ChunkSeq::new[Row]();
+    for r in rows {
+        let mut coefficients = ChunkSeq::new[Int]();
+        for column in used {
+            match r.coefficients.try_get(column) {
+                Option::Some(c) => coefficients.push(copy_int(in c)),
+                Option::None => coefficients.push(zero()),
+            }
+        }
+        if used.len() == 0 {
+            coefficients.push(zero());
+        }
+        kept.push(Row { coefficients: coefficients, bound: copy_int(in r.bound) });
+    }
+    (if used.len() == 0 { 1 } else { used.len() }, kept)
+}
+
+// A model of the used columns, with zero for every other column.
+fn integer_model(columns: u64, in rows: ChunkSeq[Row], budget: u64) -> Option[ChunkSeq[Int]] {
+    if rows.len() == 0 {
+        return Option::Some(zeros(columns));
+    }
+    let (width, small) = projected(columns, in rows);
+    let mut coefficients = ChunkSeq::new[Int]();
+    let mut bounds = ChunkSeq::new[Int]();
+    system(width, in small, inout coefficients, inout bounds);
+    let found = find_integer_model(width, inout coefficients, inout bounds, budget)?;
+    let z = zero();
+    let mut point = zeros(columns);
+    let mut next = 0;
+    for column in 0..columns {
+        let mut seen = false;
+        for r in rows {
+            match r.coefficients.try_get(column) {
+                Option::Some(c) => seen = seen || compare(in c, in z) != 0,
+                Option::None => {},
+            }
+        }
+        if seen {
+            match found.try_get(next) {
+                Option::Some(v) => {
+                    let ok = point.try_set(column, copy_int(in v));
+                },
+                Option::None => return Option::None,
+            }
+            next = wrapping_add(next, 1);
+        }
+    }
+    for r in rows {
+        if !satisfied(in r, in point) {
+            return Option::None;
+        }
+    }
+    Option::Some(point)
+}
+
+// Record a point already checked against every row as their model.
+fn witness(
+    columns: u64,
+    in rows: ChunkSeq[Row],
+    in point: ChunkSeq[Int],
+    in vc: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
+) {
+    let mut coefficients = ChunkSeq::new[Int]();
+    let mut bounds = ChunkSeq::new[Int]();
+    system(columns, in rows, inout coefficients, inout bounds);
+    record_integer_model(
+        columns,
+        in coefficients,
+        in bounds,
+        in point,
+        in vc,
+        budget,
+        inout receipts
+    );
+}
+
+// VERIFIED with a checked contradiction of the rows over their used columns.
+fn closed(
+    columns: u64,
+    in rows: ChunkSeq[Row],
+    in vc: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
+) -> u64 {
+    let none = ChunkSeq::new[Edge]();
+    let (narrow, small) = projected(columns, in rows);
+    let status = contradiction(
+        narrow,
+        in none,
+        in small,
+        in Option::None,
+        in vc,
+        budget,
+        inout receipts
+    );
+    if status == VERIFIED {
+        VERIFIED
+    } else {
+        UNKNOWN
+    }
+}
+
+// VERIFIED when every branch closes, REFUTED with a checked model of one
+// alternative of every clause, and UNKNOWN past a budget.
+fn refine(
+    inout s: Search,
+    inout rows: ChunkSeq[Row],
+    in clauses: ChunkSeq[Cases],
+    in vc: Slice[u8],
+    inout receipts: Receipts
+) -> u64 {
+    s.branches = wrapping_add(s.branches, 1);
+    if s.branches > MAX_BRANCHES || rows.len() > MAX_ROWS {
+        return UNKNOWN;
+    }
+    let point = match differences(s.columns, in rows, s.budget) {
+        Differences::Model(v) => v,
+        Differences::Core(core) => {
+            if closed(s.columns, in core, in vc, s.budget, inout receipts) == VERIFIED {
+                return VERIFIED;
+            }
+            return closed(s.columns, in rows, in vc, s.budget, inout receipts);
+        },
+        Differences::Neither => match integer_model(s.columns, in rows, s.budget) {
+            Option::Some(v) => v,
+            Option::None => return closed(s.columns, in rows, in vc, s.budget, inout receipts),
+        },
+    };
+    // Split the failed clause with the fewest alternatives.
+    let mut chosen = clauses.len();
+    let mut width = 0;
+    for i in 0..clauses.len() {
+        match clauses.try_get(i) {
+            Option::Some(cases) =>
+                if satisfying(in cases, in point) == Option::None
+                    && (chosen == clauses.len() || cases.items.len() < width)
+            {
+                chosen = i;
+                width = cases.items.len();
+            },
+            Option::None => return UNKNOWN,
+        }
+    }
+    let mark = rows.len();
+    if chosen == clauses.len() {
+        for cases in clauses {
+            let i = match satisfying(in cases, in point) {
+                Option::Some(v) => v,
+                Option::None => return UNKNOWN,
+            };
+            match cases.items.try_get(i) {
+                Option::Some(conjunct) => for r in conjunct.rows {
+                    rows.push(copy_row(in r));
+                },
+                Option::None => return UNKNOWN,
+            }
+        }
+        // The point satisfies the branch rows and the chosen alternatives.
+        if rows.len() > MAX_ROWS {
+            rows.truncate(mark);
+            return UNKNOWN;
+        }
+        witness(s.columns, in rows, in point, in vc, s.budget, inout receipts);
+        rows.truncate(mark);
+        return REFUTED;
+    }
+    match clauses.try_get(chosen) {
+        Option::Some(cases) => for conjunct in cases.items {
+            for r in conjunct.rows {
+                rows.push(copy_row(in r));
+            }
+            let status = refine(inout s, inout rows, in clauses, in vc, inout receipts);
+            rows.truncate(mark);
+            if status != VERIFIED {
+                return status;
+            }
+        },
+        Option::None => return UNKNOWN,
+    }
+    VERIFIED
+}
+
+// Whether a row without variables holds, or None when it has a variable.
+fn constant_truth(in r: Row) -> Option[bool] {
+    let z = zero();
+    for c in r.coefficients {
+        if compare(in c, in z) != 0 {
+            return Option::None;
+        }
+    }
+    Option::Some(compare(in z, in r.bound) <= 0)
+}
+
+// The alternatives that some input may satisfy, without the rows that every
+// input satisfies. None when an alternative holds for every input.
+fn simplified(in cases: Cases) -> Option[Cases] {
+    let mut items = ChunkSeq::new[Conjunct]();
+    for conjunct in cases.items {
+        let mut rows = ChunkSeq::new[Row]();
+        let mut possible = true;
+        for r in conjunct.rows {
+            match constant_truth(in r) {
+                Option::Some(holds) => possible = possible && holds,
+                Option::None => rows.push(copy_row(in r)),
+            }
+        }
+        if possible {
+            if rows.len() == 0 {
+                return Option::None;
+            }
+            items.push(Conjunct { rows: rows });
+        }
+    }
+    Option::Some(Cases { items: items, overflow: cases.overflow })
+}
+
+// Clauses with one alternative join the shared rows. A clause that no input
+// satisfies decides the obligation on its own.
+fn decide(
+    columns: u64,
+    in domain: ChunkSeq[Row],
+    in clauses: ChunkSeq[Cases],
+    in vc: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
+) -> u64 {
+    let mut rows = ChunkSeq::new[Row]();
+    for r in domain {
+        rows.push(copy_row(in r));
+    }
+    let none = ChunkSeq::new[Edge]();
+    let mut alternatives = ChunkSeq::new[Cases]();
+    for cases in clauses {
+        let kept = match simplified(in cases) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        if kept.items.len() == 0 {
+            let mut falsehood = ChunkSeq::new[Row]();
+            falsehood.push(falsity(columns));
+            let status = contradiction(
+                columns,
+                in none,
+                in falsehood,
+                in Option::None,
+                in vc,
+                budget,
+                inout receipts
+            );
+            return if status == VERIFIED {
+                VERIFIED
+            } else {
+                UNKNOWN
+            };
+        }
+        if kept.items.len() == 1 {
+            match kept.items.try_get(0) {
+                Option::Some(conjunct) => for r in conjunct.rows {
+                    rows.push(copy_row(in r));
+                },
+                Option::None => return UNKNOWN,
+            }
+        } else {
+            alternatives.push(sink kept);
+        }
+    }
+    let mut search = Search { columns: columns, budget: budget, branches: 0 };
+    refine(inout search, inout rows, in alternatives, in vc, inout receipts)
+}
+
+pub fn check_with_receipts(
+    inout p: Parser,
+    in src: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
+) -> (String, Report) {
+    let invalid = unlocated(INVALID);
+    let signature_start = w32(in p.tokens.start, p.pos);
+    let mut booleans = ChunkSeq::new[bool]();
+    let name = match signature(inout p, in src, inout booleans) {
+        Option::Some(v) => v,
+        Option::None => return (String::new(), invalid),
+    };
+    let columns = if booleans.len() == 0 {
+        1
+    } else {
+        booleans.len()
+    };
+    let scope = Scope { columns: columns, booleans: booleans };
+    // A bool column ranges over exactly 0 and 1.
+    let mut domain = ChunkSeq::new[Row]();
+    for column in 0..scope.booleans.len() {
+        if scope.booleans.try_get(column).unwrap_or(false) {
+            domain.push(unit_row(columns, column, -1, 0));
+            domain.push(unit_row(columns, column, 1, 1));
+        }
+    }
+    let mut clauses = ChunkSeq::new[Cases]();
+    let mut goals = ChunkSeq::new[Goal]();
+    loop {
+        let start = w32(in p.tokens.start, p.pos);
+        let post = take_word(inout p, in src, in ENSURES);
+        if !post && !take_word(inout p, in src, in REQUIRES) {
+            break;
+        }
+        let value = match implication(inout p, in src, in scope, 0) {
+            Option::Some(v) => v,
+            Option::None => return (name, invalid),
+        };
+        if !value.proposition {
+            return (name, invalid);
+        }
+        if post {
+            goals.push(Goal { fails: copy_cases(in value.fails), start: start, end: p.last_end });
+        } else {
+            clauses.push(copy_cases(in value.holds));
+        }
+    }
+    if goals.len() == 0 || !take(inout p, k_l_brace()) || !take(inout p, k_r_brace()) {
+        return (name, invalid);
+    }
+    for cases in clauses {
+        if cases.overflow {
+            return (name, unlocated(UNKNOWN));
+        }
+    }
+    let contract = src[signature_start..p.last_end];
+    let status = decide(columns, in domain, in clauses, in contract, budget, inout receipts);
+    if status == VERIFIED {
+        return (name, unlocated(VACUOUS));
+    }
+    if status != REFUTED {
+        return (name, unlocated(UNKNOWN));
+    }
+    for goal in goals {
+        let status = if goal.fails.overflow {
+            UNKNOWN
+        } else {
+            let mut obligation = ChunkSeq::new[Cases]();
+            for cases in clauses {
+                obligation.push(copy_cases(in cases));
+            }
+            obligation.push(copy_cases(in goal.fails));
+            decide(
+                columns,
+                in domain,
+                in obligation,
+                in src[goal.start..goal.end],
+                budget,
+                inout receipts
+            )
+        };
+        if status != VERIFIED {
+            return (name, Report { status: status, start: goal.start, end: goal.end });
+        }
+    }
+    (name, unlocated(VERIFIED))
+}
