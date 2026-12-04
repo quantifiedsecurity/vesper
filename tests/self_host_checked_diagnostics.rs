@@ -1434,6 +1434,62 @@ fn unused_trait_declarations_match_rust_or_decline() {
     assert!(computed >= MIN_UNUSED_TRAIT_COMPUTED, "{computed} computed");
 }
 
+/// The sources of [`PLAIN_CONFORMANCE_SOURCES`] the chain computes: no error
+/// of their own to skip, and every trait call resolved to one conformance.
+const MIN_PLAIN_CONFORMANCE_COMPUTED: usize = 6;
+
+/// `impl Trait for T` of a trait of bare signatures to an ADT, both without
+/// type parameters: the chain checks the conformances as `impl` blocks. Every
+/// way a call or declaration could stop meaning that matches Rust or declines.
+const PLAIN_CONFORMANCE_SOURCES: &[&str] = &[
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn main() -> i64 { let c = Circle { r: 3 }; c.area() }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn main() -> i64 { let c = Circle { r: 3 }; let a = c.area(); c.area() }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { true } } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn main() -> i64 { let c = Circle { r: 3 }; let a: bool = c.area(); 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; fn scaled(in self, k: i64) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } fn scaled(in self, k: i64) -> i64 { self.area() } } fn main() -> i64 { let c = Circle { r: 3 }; c.scaled(2) }",
+    "struct Circle { r: i64 } struct Square { s: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } impl Shape for Square { fn area(in self) -> i64 { self.s } } fn main() -> i64 { let c = Circle { r: 3 }; let s = Square { s: 4 }; let a = c.area(); s.area() }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } trait Named { fn id(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } impl Named for Circle { fn id(in self) -> i64 { 7 } } fn main() -> i64 { let c = Circle { r: 3 }; let a = c.area(); c.id() }",
+    "enum Color { Red, Green } trait Code { fn code(in self) -> i64; } impl Code for Color { fn code(in self) -> i64 { match self { Color::Red => 1, Color::Green => 2 } } } fn main() -> i64 { let c = Color::Green; c.code() }",
+    "struct Counter { n: i64 } trait Bump { fn bump(inout self) -> i64; } impl Bump for Counter { fn bump(inout self) -> i64 { self.n = 5; self.n } } fn main() -> i64 { let mut c = Counter { n: 0 }; c.bump(); c.bump() }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn main() -> i64 { let c = Circle { r: 3 }; c.perimeter() }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn main() -> i64 { let x = 5; x.area() }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn main() -> i64 { let c = Circle { r: 3 }; Shape::area(c) }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn main() -> i64 { let c = Circle { r: 3 }; Circle::area(c) }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } fn extra(in self) -> i64 { 0 } } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> bool { true } } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Missing { fn area(in self) -> i64 { 0 } } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } impl Shape for Circle { fn area(in self) -> i64 { 0 } } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Circle { fn area(in self) -> i64 { 1 } } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn main() -> i64 { let c = Circle { r: 3 }; c.area() }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } trait Sized2 { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { 1 } } impl Sized2 for Circle { fn area(in self) -> i64 { 2 } } fn main() -> i64 { let c = Circle { r: 3 }; c.area() }",
+    "struct Pair[A] { a: A } trait Show { fn show(in self) -> i64; } impl Show for Pair[i64] { fn show(in self) -> i64 { self.a } } fn main() -> i64 { let p = Pair { a: 1 }; p.show() }",
+    "trait Show { fn show(in self) -> i64; } impl Show for i64 { fn show(in self) -> i64 { self } } fn main() -> i64 { let x = 5; x.show() }",
+    "struct Circle { r: i64 } trait Shape { fn make() -> Self; } impl Shape for Circle { fn make() -> Circle { Circle { r: 1 } } } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T](x: T) -> i64 { x.area() } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn make() -> Circle { Circle { r: 2 } } fn main() -> i64 { make().area() }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn main() -> i64 { let c = Circle { r: 3 }; let moved = c; c.area() }",
+];
+
+#[test]
+fn plain_conformances_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in PLAIN_CONFORMANCE_SOURCES.iter().enumerate() {
+        tally.compare(&format!("plain conformance {i}"), source);
+    }
+    tally.report("plain conformance sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    let computed = tally.matched + tally.declined.get("post-checks").copied().unwrap_or(0);
+    assert!(
+        computed >= MIN_PLAIN_CONFORMANCE_COMPUTED,
+        "{computed} computed"
+    );
+}
+
 /// Row-generic functions (`fn apply[e: eff]`): the source, whether Rust
 /// accepts it, and whether the Vesper chain certifies it. A valid program may
 /// still decline (a row bound to an effect), a failing one must not certify.
