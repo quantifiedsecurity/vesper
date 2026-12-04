@@ -3,7 +3,9 @@
 // argument bounds, capability entries), which core typing does not write:
 // whether a declared row of the checked world may hold one of them.
 
-use @vesper/check-core-typing::exprs::{Ck, Inst, effect_decl, fn_index, mode};
+use @vesper/check-core-typing::exprs::{
+    Ck, HANDLER_CONTINUATION, HANDLER_ROW_CARRIER, Inst, effect_decl, fn_index, mode
+};
 use @vesper/check-core-typing::methods::{is_qualified};
 use @vesper/check-data::types::{TyKind, TyMode};
 use @vesper/check-data::util::{u32_at, u8_at};
@@ -250,9 +252,14 @@ fn byte_of(in s: Slice[u8], i: u64) -> u8 {
 // joins (`$latent` rows, E0401) and into parameters that would erase a
 // captured capability (E0403).
 pub fn effectful_fn_types(inout ck: Ck, count: u64) -> bool {
+    let mut continuations = false;
     for t in 0..count {
         let node = ck.ctx.types.node(wrapping_u32(t));
-        if node.kind != TyKind::Fn {
+        if node.kind != TyKind::Fn || node.name == HANDLER_ROW_CARRIER {
+            continue;
+        }
+        if node.name == HANDLER_CONTINUATION {
+            continuations = true;
             continue;
         }
         let row = ck.ctx.types.row(node.r2);
@@ -266,6 +273,43 @@ pub fn effectful_fn_types(inout ck: Ck, count: u64) -> bool {
             if !names_text(inout ck, eff.name, ISA_EFFECT) {
                 return true;
             }
+        }
+    }
+    continuation_escapes(inout ck, continuations)
+}
+
+// Whether a handler clause's continuation is used other than as the callee
+// of a call: passed on, stored, or joined with another function value, where
+// the requirements core typing does not follow apply. Calling `resume` is the
+// rule `Checker::handle` itself checks.
+fn continuation_escapes(inout ck: Ck, any: bool) -> bool {
+    if !any {
+        return false;
+    }
+    let mut callees: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for e in 0..ck.exs.len() {
+        let ex = ck.ex(wrapping_u32(e));
+        if ex.kind == EX_CALL {
+            callees.push(ex.x);
+        }
+    }
+    for e in 0..ck.exs.len() {
+        let ty = u32_at(in ck.ex_types, e);
+        if ty == NONE32 {
+            continue;
+        }
+        let node = ck.ctx.types.node(ty);
+        if node.kind != TyKind::Fn || node.name != HANDLER_CONTINUATION {
+            continue;
+        }
+        let mut called = false;
+        for i in 0..callees.len() {
+            if widen_u64(u32_at(in callees, i)) == e {
+                called = true;
+            }
+        }
+        if !called {
+            return true;
         }
     }
     false

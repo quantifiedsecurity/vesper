@@ -1079,3 +1079,29 @@ fn diagnostics_match_rust() {
         );
     }
 }
+
+/// Programs around a handler clause's continuation, whose effectful function
+/// type core typing makes itself: calling it (the rule `Checker::handle`
+/// checks) must match Rust, and every other use must match Rust or decline.
+const CONTINUATION_SOURCES: &[&str] = &[
+    "fn main() -> i64 { handle Fail[ArithOverflow] in { handle Fail[RuntimeError] in { let a = -9223372036854775807 - 1; let b = -1; a / b } with { return v => v, raise(e, _) => -2, } } with { return v => v, raise(e, _) => -1, } }",
+    "fn main() -> i64 { handle Fail[ArithOverflow] in { handle Fail[RuntimeError] in { let a = -9223372036854775807 - 1; let b = -1; a / b } with { return v => v, raise(e, r) => -2, } } with { return v => v, raise(e, r) => -1, } }",
+    "fn main() -> i64 { handle Fail[ArithOverflow] in { handle Fail[RuntimeError] in { let a = -9223372036854775807 - 1; let b = -1; a / b } with { return v => v, raise(e, r) => { let j = r; -2 }, } } with { return v => v, raise(e, r) => -1, } }",
+    "fn main() -> i64 { handle Fail[ArithOverflow] in { handle Fail[RuntimeError] in { let a = -9223372036854775807 - 1; let b = -1; a / b } with { return v => v, raise(e, r) => { let t = (r, 1); -2 }, } } with { return v => v, raise(e, r) => -1, } }",
+    "fn take(f: fn(i64) -> i64) -> i64 { 0 } fn main() -> i64 { handle Fail[ArithOverflow] in { handle Fail[RuntimeError] in { let a = -9223372036854775807 - 1; let b = -1; a / b } with { return v => v, raise(e, r) => take(r), } } with { return v => v, raise(e, r) => -1, } }",
+    "fn main() -> i64 { handle Fail[ArithOverflow] in { handle Fail[RuntimeError] in { let a = -9223372036854775807 - 1; let b = -1; a / b } with { return v => v, raise(e, r) => { let c = |n: i64| r(n); -2 }, } } with { return v => v, raise(e, r) => -1, } }",
+    "fn main() -> i64 { handle Fail[ArithOverflow] in { handle Fail[RuntimeError] in { let a = -9223372036854775807 - 1; let b = -1; a / b } with { return v => v, raise(e, r) => { let f = if true { r } else { r }; -2 }, } } with { return v => v, raise(e, r) => -1, } }",
+    "fn main() -> i64 { handle Fail[ArithOverflow] in { handle Fail[RuntimeError] in { let a = -9223372036854775807 - 1; let b = -1; a / b } with { return v => v, raise(e, r) => r(1), } } with { return v => v, raise(e, r) => -1, } }",
+    "fn main() -> i64 { handle Fail[ArithOverflow] in { handle Fail[RuntimeError] in { let a = -9223372036854775807 - 1; let b = -1; a / b } with { return v => v, raise(e, r) => { let j = r; j(1) }, } } with { return v => v, raise(e, r) => -1, } }",
+];
+
+#[test]
+fn continuation_uses_match_or_decline() {
+    let mut tally = Tally::default();
+    for (i, source) in CONTINUATION_SOURCES.iter().enumerate() {
+        tally.compare(&format!("continuation {i}"), source);
+    }
+    tally.report("continuation sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}

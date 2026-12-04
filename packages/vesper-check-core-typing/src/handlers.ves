@@ -4,12 +4,12 @@
 // point with the function results.
 
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
-use @vesper/check-data::types::{EffNode, debug_type, substitute, vars_new, TyKind, TyMode, TyPass};
-use @vesper/check-data::world::MAX_SCALAR_ARGUMENTS;
+use @vesper/check-data::types::{EffNode, debug_type, substitute, vars_new, TyKind, TyMode};
 use self::exprs::{
-    Bind, Ck, EffDecl, Ex, HandlerObs, Inst, bind_mode, cap_label, clause_at, constrain_literals,
-    effect_decl, expect_type, expr, expr_expected, handler_label, handler_observing, holds_wide,
-    inc32w, is_named, join, note, observe_handled, put, put_u64, region_block, same_inst_args
+    Bind, Ck, EffDecl, Ex, HANDLER_CONTINUATION, HANDLER_ROW_CARRIER, HandlerObs, Inst, bind_mode,
+    cap_label, clause_at, constrain_literals, effect_decl, expect_type, expr, expr_expected,
+    handler_label, handler_observing, holds_wide, inc32w, is_named, join, note, observe_handled,
+    put, put_u64, region_block, same_inst_args
 };
 use self::report::{error, escape_error, fail, help};
 use self::relations::{item, unresolved};
@@ -101,7 +101,7 @@ fn inferred_row(inout ck: Ck, ex: Ex) -> u32 {
 fn row_type(inout ck: Ck, row: u32) -> u32 {
     let no_params: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let unit = ck.ctx.types.unit;
-    ck.ctx.types.mk(TyKind::Fn, TyMode::Copy, 0, in no_params, unit, row, 0)
+    ck.ctx.types.mk(TyKind::Fn, TyMode::Copy, HANDLER_ROW_CARRIER, in no_params, unit, row, 0)
 }
 
 // `Checker::handler_effects.insert`: the handler's outgoing effects this
@@ -253,10 +253,11 @@ fn row_inst(inout ck: Ck, eff: EffNode) -> Inst {
 
 // The continuation's row (`resume_effects`): the effects the body (less
 // the handler's own capability) and the return clause observed, in order,
-// joined with the inferred ones. Ordinary checking waits on the inferred
-// row. Scalar verification can seed it with newly observed body effects
-// so a tail resume does not stop the round before those effects are recorded.
-fn resume_row(inout ck: Ck, inferred: u32, seed_with_observed: bool) -> u32 {
+// joined with the inferred ones, as `Checker::handle` unions its previous
+// round's `handler_effects` into the outgoing effects: the row does not wait
+// for the inferred row to reach the observed effects, because a clause that
+// resumes would skip until it does and so never record the row it waits on.
+fn resume_row(inout ck: Ck, inferred: u32) -> u32 {
     if inferred == NONE32 {
         return NONE32;
     }
@@ -292,9 +293,6 @@ fn resume_row(inout ck: Ck, inferred: u32, seed_with_observed: bool) -> u32 {
             order.push(inst);
         }
     }
-    if order.len() != w(row.n) && !seed_with_observed {
-        return NONE32;
-    }
     let mut effs: ChunkSeq[EffNode] = ChunkSeq::new[EffNode]();
     let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for i in 0..order.len() {
@@ -313,40 +311,6 @@ fn resume_row(inout ck: Ck, inferred: u32, seed_with_observed: bool) -> u32 {
 
 fn scalar_word(in ck: Ck, ty: u32) -> bool {
     is_named(in ck, ty, ck.ctx.world.k.u64_) && ck.ctx.types.arity(ty) == 0
-}
-
-fn scalar_verification_handler(in ck: Ck, decl: EffDecl, ex: Ex, state: u32) -> bool {
-    if !ck.verification_scalar_handlers
-        || decl.generic_count != 0
-        || decl.op_count == 0
-        || ex.m != 0
-        || handler_label(in ck, ex) != 0
-        || (ex.z != NONE32 && !scalar_word(in ck, state))
-    {
-        return false;
-    }
-    let index = ck.ctx.world.effect_index(decl.name);
-    if index == NONE32 || !ck.ctx.world.effect_row(index).linear {
-        return false;
-    }
-    for i in 0..w(decl.op_count) {
-        let operation = ck.fsig(n32(add(w(decl.op_start), i)));
-        if !scalar_word(in ck, operation.result)
-            || w(operation.param_count) > MAX_SCALAR_ARGUMENTS
-        {
-            return false;
-        }
-        for j in 0..w(operation.param_count) {
-            let payload = ck.param(add(w(operation.param_start), j));
-            if payload.pass != TyPass::In
-                || payload.projections != 0
-                || !scalar_word(in ck, payload.ty)
-            {
-                return false;
-            }
-        }
-    }
-    true
 }
 
 // Drops the handler's own capability from its body's observed effects.
@@ -499,8 +463,7 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     // The continuation's row; a clause that uses one still unknown skips
     // at the use.
     let inferred = inferred_row(inout ck, ex);
-    let seed_with_observed = scalar_verification_handler(in ck, decl, ex, state_ty);
-    let resume_effects = resume_row(inout ck, inferred, seed_with_observed);
+    let resume_effects = resume_row(inout ck, inferred);
     let mut r#out = if is_named(in ck, returned, known.never) && expected != hole {
         expected
     } else {
@@ -564,7 +527,7 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         let mut resume: ChunkSeq[u32] = ChunkSeq::new[u32]();
         resume.push(substitute(inout ck.ctx.types, sig.result, in vars));
         let continuation = if resume_effects == NONE32 {
-            ck.ctx.types.mk(TyKind::Fn, 0, 0, in resume, r#out, 0, 0)
+            ck.ctx.types.mk(TyKind::Fn, 0, HANDLER_CONTINUATION, in resume, r#out, 0, 0)
         } else {
             let mut resume_passes: ChunkSeq[u8] = ChunkSeq::new[u8]();
             resume_passes.push(P_SINK);
@@ -581,7 +544,7 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             ck.ctx.types.mk_with(
                 TyKind::Fn,
                 resume_mode,
-                0,
+                HANDLER_CONTINUATION,
                 in resume,
                 in resume_passes,
                 r#out,
