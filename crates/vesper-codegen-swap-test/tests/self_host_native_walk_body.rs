@@ -11942,7 +11942,7 @@ fn leaves(n: u64) -> u64 eff [Fail[RuntimeError]] {
 }
 fn main() -> u64 {
     let a = guarded(3);
-    let b = guarded(4000000000);
+    let b = guarded(4000000);
     let c = handle Fail[RuntimeError] in { leaves(2) } with { return v => v, raise(_, _) => 7 };
     wrapping_add(wrapping_add(a, b), c)
 }
