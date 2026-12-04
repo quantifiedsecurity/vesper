@@ -15,8 +15,8 @@
 // effect, every `?` and every failing operation (core typing's `P` and
 // `O` rows) is an abortable checkpoint.
 
-use @vesper/check-core-typing::exprs::{Ck, Ex, checked_mode_at, fn_index};
-use @vesper/check-data::types::{TyKind, TyMode, TyPass, substitute};
+use @vesper/check-core-typing::exprs::{Ck, Ex, checked_mode_at, effect_decl, fn_index};
+use @vesper/check-data::types::{TyKind, TyMode, TyPass, substitute, vars_new};
 use @vesper/check-data::util::{u32_at, u64_at, u8_at};
 use @vesper/check-data::world::{constructor};
 
@@ -634,7 +634,7 @@ fn part_move(inout ck: Ck, inout st: Proof, e: u32) {
 }
 
 // The pass of parameter `i` of `fns[f]`, or NONE8.
-fn param_pass_of(in ck: Ck, f: u32, i: u64) -> u8 {
+pub fn param_pass_of(in ck: Ck, f: u32, i: u64) -> u8 {
     let sig = ck.fsig(f);
     if i >= widen_u64(sig.param_count) {
         return NONE8;
@@ -643,7 +643,7 @@ fn param_pass_of(in ck: Ck, f: u32, i: u64) -> u8 {
 }
 
 // The one method `<receiver type>::method` (a `fns` index), or NONE32.
-fn method_fn(inout ck: Ck, receiver: u32, method: u32) -> u32 {
+pub fn method_fn(inout ck: Ck, receiver: u32, method: u32) -> u32 {
     if receiver == NONE32 || builtin_receiver(inout ck, receiver) {
         return NONE32;
     }
@@ -1149,9 +1149,28 @@ fn clause_pass(inout ck: Ck, ex: Ex, op: u32, i: u64) -> (u8, u32, bool) {
             return (P_SINK, NONE32, !abortable_effect(in ck, ex.y));
         }
         let p = ck.param(wrapping_add(widen_u64(sig.param_start), i));
-        return (p.pass, p.ty, true);
+        return (p.pass, handled_type(inout ck, ex, p.ty), true);
     }
     (NONE8, NONE32, true)
+}
+
+// `ty`, a type of the handled effect's declaration, with the handler's type
+// arguments in place of the effect's generics (`handle_checked`).
+fn handled_type(inout ck: Ck, ex: Ex, ty: u32) -> u32 {
+    let decl = effect_decl(in ck, ex.y);
+    if decl.name == NONE32 {
+        return ty;
+    }
+    let mut vars = vars_new();
+    let mut count = widen_u64(decl.generic_count);
+    if widen_u64(ex.m) < count {
+        count = widen_u64(ex.m);
+    }
+    for i in 0..count {
+        let generic = ck.gen(wrapping_add(widen_u64(decl.generic_start), i));
+        vars.set(generic.name, u32_at(in ck.targs, wrapping_add(widen_u64(ex.b), i)));
+    }
+    substitute(inout ck.ctx.types, ty, in vars)
 }
 
 // Whether the pattern `pat` binds `name`.
@@ -1440,12 +1459,22 @@ pub fn linear_proof(
     hi: u64,
     inout unwinds: ChunkSeq[FailUnwind]
 ) -> bool {
-    // The body: the last expression read inside the span.
+    // The body: the one core typing checked for this span, else the last
+    // expression read inside it.
     let mut body = NONE32;
-    for i in 0..ck.exs.len() {
-        let ex = ck.ex(wrapping_u32(i));
-        if ex.start >= lo && ex.end <= hi {
-            body = wrapping_u32(i);
+    for i in 0..ck.checked_functions.len() {
+        if let Option::Some(f) = ck.checked_functions.try_get(i) {
+            if f.start == lo && f.end == hi {
+                body = f.body;
+            }
+        }
+    }
+    if body == NONE32 {
+        for i in 0..ck.exs.len() {
+            let ex = ck.ex(wrapping_u32(i));
+            if ex.start >= lo && ex.end <= hi {
+                body = wrapping_u32(i);
+            }
         }
     }
     if body == NONE32 {

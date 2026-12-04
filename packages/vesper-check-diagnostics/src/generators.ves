@@ -1,0 +1,394 @@
+// The deferred generator shells of a module (issue #5756). `lower_source`
+// lowers the generators whose types it can read from the source; the rest
+// (`gen fn ... eff [Fail[..]]`, inferred item types, pattern bindings,
+// sequence elements) stay ordinary functions with `$generator_yield*`
+// suspensions until `lower_deferred_generators` has the types of their
+// expressions.
+//
+// Core typing types the shells in place (`probe_typing_input_words_of` of
+// @vesper/check-world encodes a suspension as an expression of type `()`
+// whose operand is typed with no expectation), and this file reads the
+// types it recorded back as a `GeneratorOracle`, the way Stage 2's
+// `generator_probe.ves` does from its typechecker. The checker's own
+// diagnostics of the probe are dropped: a shell keeps the item type as its
+// result, so its callers see the wrong type there, and the lowered module is
+// the one that is checked.
+
+use @vesper/ast::{Ast, FnNode, EX_FIELD, EX_UNARY, expr_at, none as ast_none, pat_at};
+use @vesper/ast::lower::{lower_source};
+use @vesper/ast::generators::{
+    GeneratorOracle, GeneratorShell, ORACLE_NAMED, ORACLE_TUPLE, drop_push_shells, generator_shells,
+    lower_deferred_generators
+};
+use @vesper/check-core-typing::exprs::{Ck, check_exprs, ck_new};
+use @vesper/check-data::input::{Reader, read_ctx};
+use @vesper/check-collect::{name_text};
+use @vesper/check-data::names::{
+    Names, RECEIVER_IN_MARKER, RECEIVER_INOUT_MARKER, RECEIVER_MARKER_PREFIX, RECEIVER_SINK_MARKER
+};
+use @vesper/check-data::types::{TyKind, TyPass, Types};
+use @vesper/check-data::util::{n32, u32_at, u64_at, w};
+use @vesper/check-world::{probe_typing_input_words_of};
+use @vesper-std/arena::{idx_from_raw};
+use self::linear::{ex_type, method_fn, param_pass_of};
+
+// The status word of the typing input: 1 when it built the stream.
+const STREAM_BUILT: u64 = 1;
+const STREAM_PAYLOAD_WORD: u64 = 1;
+const NONE32: u32 = 4294967295;
+// The pass of an operator that is no receiver marker.
+const NO_PASS: u8 = 255;
+// Core typing's expression kind of a field access (`E_FIELD` in exprs.ves).
+const E_FIELD: u8 = 10;
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+const WORD_BYTES: u64 = 8;
+
+// Why a module with shells is declined: the probe has no world to type (the
+// elaborating front ends), or the lowering refused a shell.
+pub copy enum ShellRefusal {
+    Frontend,
+    Lowering
+}
+
+const REASON_SHELL_FRONTEND: Str = "frontend";
+const REASON_SHELL_LOWERING: Str = "generator";
+
+impl ShellRefusal {
+    // The decline reason the checker answers.
+    pub fn reason(self) -> Str {
+        match self {
+            ShellRefusal::Frontend => REASON_SHELL_FRONTEND,
+            ShellRefusal::Lowering => REASON_SHELL_LOWERING,
+        }
+    }
+}
+
+// What `lower_shells` answers.
+pub enum ShellLowering {
+    // The module with every shell lowered (the module itself when it had
+    // none).
+    Lowered(Ast),
+    // Why the shells cannot be lowered here.
+    Refused(ShellRefusal)
+}
+
+// The expression and pattern spans a probe typing recorded, with the types
+// core typing gave them.
+struct Typed {
+    starts: ChunkSeq[u64],
+    ends: ChunkSeq[u64],
+    types: ChunkSeq[u32]
+}
+
+fn typed_new() -> Typed {
+    Typed { starts: ChunkSeq::new[u64](), ends: ChunkSeq::new[u64](), types: ChunkSeq::new[u32]() }
+}
+
+impl Typed {
+    fn add(inout self, start: u64, end: u64, ty: u32) {
+        self.starts.push(start);
+        self.ends.push(end);
+        self.types.push(ty);
+    }
+
+    // The type recorded at exactly this span, or `NO_TYPE`.
+    fn at(in self, start: u64, end: u64) -> u32 {
+        for i in 0..self.starts.len() {
+            if u64_at(in self.starts, i) == start && u64_at(in self.ends, i) == end {
+                return u32_at(in self.types, i);
+            }
+        }
+        NO_TYPE
+    }
+
+    // Whether `[start, end]` lies inside one of the spans.
+    fn covers(in self, start: u64, end: u64) -> bool {
+        for i in 0..self.starts.len() {
+            if u64_at(in self.starts, i) <= start && end <= u64_at(in self.ends, i) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+// Answered when no span row matches.
+const NO_TYPE: u32 = 4294967295;
+
+fn stream_bytes(in words: ChunkSeq[u64], first: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    for i in first..words.len() {
+        let mut word = u64_at(in words, i);
+        for j in 0..WORD_BYTES {
+            bytes.push(wrapping_u8(word & BYTE_MASK));
+            word = word >> BYTE_BITS;
+        }
+    }
+    bytes
+}
+
+fn empty_oracle() -> GeneratorOracle {
+    GeneratorOracle {
+        exprs: ChunkSeq::new[u32](),
+        pats: ChunkSeq::new[u32](),
+        sequence_sources: ChunkSeq::new[u32](),
+        words: ChunkSeq::new[u32](),
+        names: ChunkSeq::new[String]()
+    }
+}
+
+// Append the encoding of `ty` to `oracle.words`. A type the lowering cannot
+// name (an inference variable, a function, a row, a literal type) is not
+// encoded, and the caller drops the partial words.
+fn encode_type(in types: Types, in names: Names, ty: u32, inout oracle: GeneratorOracle) -> bool {
+    let kind = types.kind(ty);
+    if kind == TyKind::Tuple {
+        oracle.words.push(ORACLE_TUPLE);
+        let count = types.arity(ty);
+        oracle.words.push(n32(count));
+        for i in 0..count {
+            if !encode_type(in types, in names, types.arg(ty, i), inout oracle) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if kind != TyKind::Named {
+        return false;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    names.write(types.name(ty), inout text);
+    let name = match String::from_utf8(in text.as_slice()) {
+        Option::Some(name) => name,
+        Option::None => return false,
+    };
+    oracle.words.push(ORACLE_NAMED);
+    oracle.words.push(n32(oracle.names.len()));
+    oracle.names.push(sink name);
+    let count = types.arity(ty);
+    oracle.words.push(n32(count));
+    for i in 0..count {
+        if !encode_type(in types, in names, types.arg(ty, i), inout oracle) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the function `shell` was typed (core typing did not skip it).
+fn shell_typed(in ast: Ast, in ck: Ck, shell: GeneratorShell) -> bool {
+    let f = match ast.fns.get(idx_from_raw[FnNode](shell.id)) {
+        Option::Some(f) => f,
+        Option::None => return false,
+    };
+    for i in 0..ck.checked_functions.len() {
+        if let Option::Some(checked) = ck.checked_functions.try_get(i) {
+            if checked.start == w(f.start) && checked.end == w(f.end) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The types core typing gave the expressions and patterns of the shells that
+// it typed, by span.
+fn shell_types(
+    in ast: Ast,
+    in ck: Ck,
+    in shells: ChunkSeq[GeneratorShell],
+    inout exprs: Typed,
+    inout pats: Typed
+) {
+    let mut spans = typed_new();
+    for s in 0..shells.len() {
+        if let Option::Some(shell) = shells.try_get(s) {
+            if shell_typed(in ast, in ck, shell) {
+                if let Option::Some(f) = ast.fns.get(idx_from_raw[FnNode](shell.id)) {
+                    spans.add(w(f.start), w(f.end), 0);
+                }
+            }
+        }
+    }
+    for e in 0..ck.exs.len() {
+        let ty = u32_at(in ck.ex_types, e);
+        if ty == NO_TYPE {
+            continue;
+        }
+        let ex = ck.ex(n32(e));
+        if spans.covers(ex.start, ex.end) {
+            exprs.add(ex.start, ex.end, ty);
+        }
+    }
+    for p in 0..ck.pat_extras.len() {
+        let recorded = u32_at(in ck.facts.pat_types, p);
+        if recorded == 0 {
+            continue;
+        }
+        if let Option::Some(extra) = ck.pat_extras.try_get(p) {
+            if spans.covers(extra.start, extra.end) {
+                // `note_pattern` records the type plus one.
+                pats.add(extra.start, extra.end, wrapping_sub(recorded, 1));
+            }
+        }
+    }
+}
+
+// The oracle for the shells of `ast`, from the types core typing recorded.
+fn probe_oracle(in ast: Ast, in ck: Ck, in shells: ChunkSeq[GeneratorShell]) -> GeneratorOracle {
+    let mut exprs = typed_new();
+    let mut pats = typed_new();
+    shell_types(in ast, in ck, in shells, inout exprs, inout pats);
+    let mut oracle = empty_oracle();
+    for i in 0..ast.exprs.len() {
+        oracle.exprs.push(ast_none());
+    }
+    for id in 0..ast.pats.len() {
+        let pattern = pat_at(in ast, n32(id));
+        let ty = pats.at(w(pattern.start), w(pattern.end));
+        let offset = oracle.words.len();
+        if ty != NO_TYPE && encode_type(in ck.ctx.types, in ck.ctx.names, ty, inout oracle) {
+            oracle.pats.push(n32(offset));
+        } else {
+            oracle.words.truncate(offset);
+            oracle.pats.push(ast_none());
+        }
+    }
+    for s in 0..shells.len() {
+        let shell = match shells.try_get(s) {
+            Option::Some(shell) => shell,
+            Option::None => continue,
+        };
+        for id in shell.first..shell.end {
+            let x = expr_at(in ast, n32(id));
+            let ty = exprs.at(w(x.start), w(x.end));
+            if ty == NO_TYPE {
+                continue;
+            }
+            let offset = oracle.words.len();
+            if encode_type(in ck.ctx.types, in ck.ctx.names, ty, inout oracle) {
+                let _ = oracle.exprs.try_set(id, n32(offset));
+            } else {
+                oracle.words.truncate(offset);
+            }
+        }
+    }
+    oracle
+}
+
+// The module `ast` with its deferred generator shells lowered, as Stage 2
+// lowers them (`lower_deferred_shells`), or why not. `source` is the text
+// the module's spans index.
+pub fn lower_shells(in source: Str, sink ast: Ast) -> ShellLowering {
+    let shells = generator_shells(in ast);
+    if shells.len() == 0 {
+        return ShellLowering::Lowered(ast);
+    }
+    let words = probe_typing_input_words_of(in source, in ast);
+    if u64_at(in words, 0) != STREAM_BUILT {
+        return ShellLowering::Refused(ShellRefusal::Frontend);
+    }
+    let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
+    let mut reader = Reader { pos: 0 };
+    let ctx = read_ctx(inout reader, in bytes.as_slice());
+    let mut ck = ck_new(sink ctx);
+    check_exprs(inout reader, in bytes.as_slice(), inout ck);
+    let oracle = probe_oracle(in ast, in ck, in shells);
+    let (rewritten, failure) = lower_deferred_generators(sink ast, in oracle);
+    if failure.len() != 0 {
+        return ShellLowering::Refused(ShellRefusal::Lowering);
+    }
+    let mut lowered = rewritten;
+    drop_push_shells(inout lowered);
+    let remaining = generator_shells(in lowered);
+    if remaining.len() != 0 {
+        return ShellLowering::Refused(ShellRefusal::Lowering);
+    }
+    ShellLowering::Lowered(lowered)
+}
+
+// `lower_source`, then `lower_shells`: the module a standalone source's
+// checks run over.
+pub fn lowered_standalone(in source: Str) -> ShellLowering {
+    let ast = lower_source(in source).ast;
+    lower_shells(in source, sink ast)
+}
+
+fn starts_with(in text: Slice[u8], in prefix: Str) -> bool {
+    let bytes = prefix.as_bytes();
+    if text.len() < bytes.len() {
+        return false;
+    }
+    for i in 0..bytes.len() {
+        if text.try_get(i).unwrap_or(0) != bytes.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// The pass a receiver marker writes, or `NO_PASS` for another name.
+fn marker_pass(in a: Ast, op: u32) -> u8 {
+    let name = name_text(in a, op);
+    if name == RECEIVER_IN_MARKER {
+        TyPass::In
+    } else if name == RECEIVER_INOUT_MARKER {
+        TyPass::Inout
+    } else if name == RECEIVER_SINK_MARKER {
+        TyPass::Sink
+    } else {
+        NO_PASS
+    }
+}
+
+// The core typing expression of kind `E_FIELD` spanning `x` of `ast`, or
+// `NONE32`.
+fn field_at(in ast: Ast, in ck: Ck, x: u32) -> u32 {
+    let node = expr_at(in ast, x);
+    for e in 0..ck.exs.len() {
+        let ex = ck.ex(n32(e));
+        if ex.kind == E_FIELD && ex.start == w(node.start) && ex.end == w(node.end) {
+            return n32(e);
+        }
+    }
+    NONE32
+}
+
+// Whether every receiver written with a pass (`(inout source).next()`,
+// which the typing input reads as `source.next()`) agrees with the pass of
+// the method's receiver. `lower_source`'s generators write them on the frame
+// calls they generate. A mark on a call core typing read that it cannot resolve
+// to a method, or one that disagrees, is declined: Rust reports it.
+pub fn marked_receivers_supported(in ast: Ast, inout ck: Ck) -> bool {
+    for id in 0..ast.exprs.len() {
+        let n = expr_at(in ast, n32(id));
+        if n.kind != EX_FIELD {
+            continue;
+        }
+        let receiver = expr_at(in ast, n.a);
+        if receiver.kind != EX_UNARY {
+            continue;
+        }
+        let name = name_text(in ast, receiver.a);
+        if !starts_with(in name.as_bytes(), RECEIVER_MARKER_PREFIX) {
+            continue;
+        }
+        let written = marker_pass(in ast, receiver.a);
+        if written == NO_PASS {
+            return false;
+        }
+        // The arena also holds nodes lowering replaced, which core typing
+        // never read.
+        let field = field_at(in ast, in ck, n32(id));
+        if field == NONE32 {
+            continue;
+        }
+        let call = ck.ex(field);
+        let method = method_fn(inout ck, ex_type(in ck, call.x), call.y);
+        if method == NONE32 || param_pass_of(in ck, method, 0) != written {
+            return false;
+        }
+    }
+    true
+}

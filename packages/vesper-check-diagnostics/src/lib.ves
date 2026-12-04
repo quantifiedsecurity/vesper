@@ -22,6 +22,11 @@
 // that run even after an error (atomics and workers, `Str` and `Slice`
 // placement, constants).
 //
+// A module with deferred generator shells (generators.ves) is lowered
+// first: core typing types the shells in place, `lower_deferred_generators`
+// lowers them, and the lowered module is what the chain checks. A shell the
+// lowering refuses is declined.
+//
 // Each diagnostic carries Rust's message, related labels and help: core
 // typing writes them (report.ves there), check-collect writes its own, and
 // an input with a core typing diagnostic whose message is not ported yet
@@ -33,7 +38,6 @@
 // `check::check(...).diagnostics` (every field, in order).
 
 use @vesper/ast::{Ast, ParamNode, PatNode, StmtNode, UseNode, none};
-use @vesper/ast::lower::{lower_source};
 use @vesper/check-collect::{collected_of, name_text, word32};
 use @vesper/check-collect::boxes::{needs_atomics};
 use @vesper/check-collect::prelude::{needs_workers, uses_of};
@@ -52,6 +56,7 @@ use @vesper/check-world::{
 use @vesper-std/arena::{idx_from_raw};
 use self::bounds::{FunctionBoundFailure, function_bound_failures, has_local_pact_declarations};
 use self::declarations::{maybe_declaration_error};
+use self::generators::{ShellLowering, lowered_standalone, marked_receivers_supported};
 use self::effects::{effectful_fn_types, isa_profile_nodes, maybe_invalid_rows};
 use self::linear::{
     FailUnwind, op_index, push_span, span_count, span_end, span_start, wrapping_intrinsic
@@ -141,6 +146,9 @@ const UNKNOWN_BOUND_PARAMETER_CODE: Str = "E0607";
 // Why an input is declined: the first that applies.
 const REASON_FRONTEND: Str = "frontend";
 const REASON_SKIPPED: Str = "skipped-function";
+// A receiver written with a pass that the checker cannot vouch for
+// (`generators.ves`).
+const REASON_RECEIVER: Str = "receiver-pass";
 const REASON_OPTION_TRY: Str = "option-try";
 const REASON_ELEMENT_PATH: Str = "element-path";
 // A `ChunkSeq` place passed to a shared `Slice` operand: Rust checks the
@@ -1074,8 +1082,10 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
 // `check::check(source).diagnostics` into `d`, or the reason the chain
 // declines the source (empty when it computed them).
 fn checked(in source: Str, inout d: Diags) -> ChunkSeq[u8] {
-    let a = lower_source(in source).ast;
-    checked_of(in source, in a, true, inout d)
+    match lowered_standalone(in source) {
+        ShellLowering::Lowered(a) => checked_of(in source, in a, true, inout d),
+        ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
+    }
 }
 
 // Pact reports declaration failures before resolving calls and checking any
@@ -1175,6 +1185,9 @@ fn checked_of(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> Ch
     let input_types = ctx.types.nodes.len();
     let mut ck = ck_new(sink ctx);
     check_exprs(inout reader, in bytes.as_slice(), inout ck);
+    if !marked_receivers_supported(in a, inout ck) {
+        return reason_text(in REASON_RECEIVER);
+    }
     // `World::collect`'s diagnostics come first: they seed the checker's.
     let world = collected_of(in a);
     collect_rows(in world.c.diags.as_slice(), inout d);
@@ -1347,8 +1360,11 @@ fn put_len_bytes(inout r#out: ChunkSeq[u8], in text: Slice[u8], a: u64, b: u64) 
 // `check::check(source).diagnostics` in `push_diag_fields`' layout, for
 // the Rust-free front end to hand to @vesper/driver's renderer.
 pub fn checked_fields(in source: Str) -> CheckedFields {
-    let a = lower_source(in source).ast;
-    checked_fields_in(in source, in a, true)
+    match lowered_standalone(in source) {
+        ShellLowering::Lowered(a) => checked_fields_in(in source, in a, true),
+        ShellLowering::Refused(refusal) =>
+            CheckedFields::Declined(reason_text(in refusal.reason())),
+    }
 }
 
 // `checked_fields` over the module `a` the caller lowered (a package

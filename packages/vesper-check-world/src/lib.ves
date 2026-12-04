@@ -25,6 +25,7 @@ use @vesper/ast::{
     WhereNode, expr_at, list_at, list_len, lit_at, none, pat_at, type_at,
     LIT_BYTE_STRING as AST_BYTE_STRING
 };
+use @vesper/ast::generators::{GENERATOR_BORROW_DELEGATE, GENERATOR_DELEGATE, GENERATOR_YIELD};
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-collect::{
     Collected, Entry, Norm, Srcs, checked_collected_of, collected_of, declined, entry_at, key_text,
@@ -33,7 +34,9 @@ use @vesper/check-collect::{
 };
 use @vesper/check-collect::codes::{I_ADT, I_CONFORMANCE, I_EFFECT, I_TRAIT};
 use @vesper/check-data::util::{put_text_words};
-use @vesper/check-data::names::{REGION_DEREF_WORD};
+use @vesper/check-data::names::{
+    GENERATOR_FRAME_PREFIX, GENERATOR_STEP_SUFFIX, RECEIVER_MARKER_PREFIX, REGION_DEREF_WORD
+};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
 use @vesper-std/intern::{Interner, interner_new, symbol_from_id};
@@ -179,6 +182,9 @@ const OP_NOT: u64 = 1;
 const OP_NEGATE: u64 = 2;
 const OP_COMPLEMENT: u64 = 3;
 const OP_CONVERT: u64 = 4;
+// A generator suspension (`$generator_yield`, `yield from`): core typing
+// types its operand and resumes with `()`.
+const OP_SUSPEND: u64 = 5;
 const OP_ADD: u64 = 1;
 const OP_SUB: u64 = 2;
 const OP_MUL: u64 = 3;
@@ -226,15 +232,19 @@ copy struct TypeRow {
 
 struct Enc {
     verification: bool,
+    // Whether the deferred generator shells are being typed in place (the
+    // generator probe): their suspension markers encode as `OP_SUSPEND`.
+    probe: bool,
     names: Interner,
     type_heads: FlatTable[u64, u64],
     type_rows: ChunkSeq[TypeRow],
     type_words: ChunkSeq[u64]
 }
 
-fn enc_new(verification: bool) -> Enc {
+fn enc_new(verification: bool, probe: bool) -> Enc {
     Enc {
         verification: verification,
+        probe: probe,
         names: interner_new(),
         type_heads: flat_table_new[u64, u64](),
         type_rows: ChunkSeq::new[TypeRow](),
@@ -1059,8 +1069,17 @@ fn has_name_prefix(in name: Slice[u8], in prefix: Str) -> bool {
     true
 }
 
-fn unary_code(in a: Ast, op: u32, verification: bool) -> u64 {
-    if name_is(in a, op, "!") {
+// The operators of the suspension nodes a deferred generator shell keeps.
+fn suspension_operator(in a: Ast, op: u32) -> bool {
+    name_is(in a, op, GENERATOR_YIELD)
+        || name_is(in a, op, GENERATOR_DELEGATE)
+        || name_is(in a, op, GENERATOR_BORROW_DELEGATE)
+}
+
+fn unary_code(in a: Ast, op: u32, verification: bool, probe: bool) -> u64 {
+    if probe && suspension_operator(in a, op) {
+        OP_SUSPEND
+    } else if name_is(in a, op, "!") {
         OP_NOT
     } else if name_is(in a, op, "-") {
         OP_NEGATE
@@ -1080,6 +1099,20 @@ fn unary_code(in a: Ast, op: u32, verification: bool) -> u64 {
         } else {
             OP_NONE
         }
+    }
+}
+
+// The operand of a receiver written with a pass (`(inout x)`), or `x` itself.
+fn marked_receiver(in a: Ast, x: u32) -> u32 {
+    let n = expr_at(in a, x);
+    if n.kind != X_UNARY {
+        return x;
+    }
+    let name = name_text(in a, n.a);
+    if has_name_prefix(in name.as_bytes(), in RECEIVER_MARKER_PREFIX) {
+        n.b
+    } else {
+        x
     }
 }
 
@@ -1288,10 +1321,13 @@ fn expr(inout e: Enc, in a: Ast, x: u32, shift: u32, fip: bool, inout r#out: Chu
     } else if n.kind == X_FIELD {
         head(E_FIELD, s, t, inout r#out);
         r#out.push(ast_name(inout e, in a, n.b));
-        expr(inout e, in a, n.a, shift, fip, inout r#out);
-    } else if n.kind == X_UNARY && unary_code(in a, n.a, e.verification) != OP_NONE {
+        // A written receiver pass (`(inout source).next()`) is read as its
+        // operand; @vesper/check-diagnostics declines a mark it cannot vouch
+        // for.
+        expr(inout e, in a, marked_receiver(in a, n.a), shift, fip, inout r#out);
+    } else if n.kind == X_UNARY && unary_code(in a, n.a, e.verification, e.probe) != OP_NONE {
         head(E_UNARY, s, t, inout r#out);
-        let op = unary_code(in a, n.a, e.verification);
+        let op = unary_code(in a, n.a, e.verification, e.probe);
         r#out.push(op);
         if op == OP_CONVERT {
             r#out.push(ast_name(inout e, in a, n.a));
@@ -1530,6 +1566,29 @@ fn body_entry(inout e: Enc, in s: Srcs, x: Entry, fip: bool, inout r#out: ChunkS
     }
 }
 
+// Whether `key` names the `next` of a lowered generator's frame, which holds the
+// generator's body (the constructor and the stream conformances keep its span
+// too, but nothing of the program is in them).
+fn generator_step(in key: String) -> bool {
+    let bytes = key.as_bytes();
+    has_name_prefix(in bytes, in GENERATOR_FRAME_PREFIX)
+        && has_name_suffix(in bytes, in GENERATOR_STEP_SUFFIX)
+}
+
+fn has_name_suffix(in name: Slice[u8], in suffix: Str) -> bool {
+    let tail = suffix.as_bytes();
+    if name.len() < tail.len() {
+        return false;
+    }
+    let from = wrapping_sub(name.len(), tail.len());
+    for i in 0..tail.len() {
+        if name.try_get(wrapping_add(from, i)).unwrap_or(0) != tail.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
 // The function table, the effect operations, the trait method names
 // (none: traits are declined) and the checked functions' bodies: those
 // with a body and a non-empty span no other function shares.
@@ -1570,7 +1629,7 @@ fn tail_section(inout e: Enc, in w: Collected, inout r#out: ChunkSeq[u64]) {
                 break;
             }
         }
-        if !shared {
+        if !shared || generator_step(in key_text(in w.c.functions, word32(in functions, i))) {
             checked.push(i);
         }
     }
@@ -1618,16 +1677,30 @@ pub fn typing_input_words(in source: Str) -> ChunkSeq[u64] {
 
 pub fn verification_typing_input_words(in source: Str) -> ChunkSeq[u64] {
     let probe = lower_source(in source).ast;
-    typing_words_of(in source, in probe, true)
+    typing_words_of(in source, in probe, true, false)
 }
 
 // `typing_input_words` of the module `module` the caller lowered (a
 // package graph's merged module), `source` being the text its spans index.
 pub fn typing_input_words_of(in source: Str, in module: Ast) -> ChunkSeq[u64] {
-    typing_words_of(in source, in module, false)
+    typing_words_of(in source, in module, false, false)
 }
 
-fn typing_words_of(in source: Str, in module: Ast, verification: bool) -> ChunkSeq[u64] {
+// `typing_input_words_of` with the suspension markers of the module's deferred
+// generator shells encoded as typed expressions, so core typing types the shell
+// bodies in place (the generator probe, #5756). Its diagnostics are not the
+// module's: a shell keeps the item type as its result, so only the types of
+// its expressions mean anything.
+pub fn probe_typing_input_words_of(in source: Str, in module: Ast) -> ChunkSeq[u64] {
+    typing_words_of(in source, in module, false, true)
+}
+
+fn typing_words_of(
+    in source: Str,
+    in module: Ast,
+    verification: bool,
+    probe: bool
+) -> ChunkSeq[u64] {
     let mut r#out = ChunkSeq::new[u64]();
     if declined(in source, in module) {
         r#out.push(0);
@@ -1635,7 +1708,7 @@ fn typing_words_of(in source: Str, in module: Ast, verification: bool) -> ChunkS
     }
     r#out.push(1);
     let w = checked_collected_of(in module);
-    let mut e = enc_new(verification);
+    let mut e = enc_new(verification, probe);
     let mut world = ChunkSeq::new[u64]();
     world_section(inout e, in w, inout world);
     let mut tail = ChunkSeq::new[u64]();
@@ -1844,7 +1917,7 @@ fn declaration_tail(inout e: Enc, in a: Ast, inout words: ChunkSeq[u64]) -> Opti
 // check function bodies or prove trait dispatch.
 pub fn pact_declaration_input_words_of(in module: Ast, in identity: Str) -> Option[ChunkSeq[u64]] {
     let w = collected_of(in module);
-    let mut e = enc_new(false);
+    let mut e = enc_new(false, false);
     let mut world = ChunkSeq::new[u64]();
     world_section(inout e, in w, inout world);
     let mut declarations = ChunkSeq::new[u64]();

@@ -257,6 +257,9 @@ const MUTANTS: &[&str] = &[
 
 #[derive(Default)]
 struct Tally {
+    /// Whether a decline that calls the world clean (`CERTIFIED`) while Rust
+    /// reports diagnostics counts as a difference.
+    clean_means_clean: bool,
     matched: usize,
     rows: usize,
     with_help: usize,
@@ -274,6 +277,15 @@ impl Tally {
         };
         let v = std::panic::catch_unwind(|| (vesper(source), vesper_fields(source)));
         let rows = rows_of(&r);
+        if self.clean_means_clean
+            && !rows.is_empty()
+            && matches!(&v, Ok((Answer::Declined(reason), _)) if reason == CERTIFIED)
+        {
+            self.differ.push(format!(
+                "{name}: the chain calls the world clean, rust reports {rows:?}"
+            ));
+            return;
+        }
         match v {
             Ok((Answer::Declined(reason), Err(fields_reason))) if reason == fields_reason => {
                 *self.declined.entry(reason).or_default() += 1
@@ -1208,4 +1220,54 @@ fn function_value_requirements_certify_or_decline() {
     tally.report("function value sources");
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+/// The marker of a source that declares a generator.
+const GENERATOR_KEYWORD: &str = "gen fn";
+/// A suspension, whose item the mutant replaces.
+const GENERATOR_YIELD: &str = "yield ";
+/// Limits the generator test to the files whose path contains this text.
+const GENERATOR_ONLY: &str = "GENERATOR_SOURCES_ONLY";
+
+/// Programs that declare generators, clean or failing: the Vesper chain
+/// types the deferred shells, lowers them and checks the lowered module
+/// (#5756), or declines the program.
+#[test]
+fn generator_sources_match_or_decline() {
+    let _quiet = quiet_panics();
+    let only = std::env::var(GENERATOR_ONLY).unwrap_or_default();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut mutants = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (name, source) in single_files() {
+        if !source.contains(GENERATOR_KEYWORD) || !name.contains(&only) {
+            continue;
+        }
+        let answer = std::panic::catch_unwind(|| vesper(&source));
+        eprintln!("{name}: {answer:?}");
+        tally.compare(&name, &source);
+        // Erroneous functions appended, and a wrong item type yielded.
+        for mutant in MUTANTS {
+            mutants.compare(
+                &format!("{name} + {mutant}"),
+                &format!("{source}\n{mutant}\n"),
+            );
+        }
+        if let Some(at) = source.find(GENERATOR_YIELD) {
+            let rest = &source[at + GENERATOR_YIELD.len()..];
+            if let Some(end) = rest.find(';') {
+                let mutated = format!("{}{}false{}", &source[..at], GENERATOR_YIELD, &rest[end..]);
+                mutants.compare(&format!("{name} with a wrong yield"), &mutated);
+            }
+        }
+    }
+    tally.report("generator sources");
+    mutants.report("generator sources with an erroneous function");
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(mutants.differ.is_empty(), "{:#?}", mutants.differ);
 }
