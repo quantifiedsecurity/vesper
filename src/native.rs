@@ -4807,6 +4807,30 @@ impl<M: Module> Codegen<'_, '_, M> {
         if !self.seq_body_plain(body) {
             return Ok(false);
         }
+        // The handler graphs inside `f` (`ir::nested_name` spans): the
+        // unoptimized path's plan carries no temporaries for them, so one that
+        // drops a value that frees memory stays with the walk.
+        if !self.operands_only && self.drops_enabled() {
+            let inside = |name: &String| {
+                let mut parts = name.rsplit('_');
+                let (Some(end), Some(start)) = (parts.next(), parts.next()) else {
+                    return false;
+                };
+                matches!((start.parse::<usize>(), end.parse::<usize>()),
+                    (Ok(a), Ok(b)) if a >= f.span.start && b <= f.span.end)
+            };
+            for (name, g) in &self.program.functions {
+                if name.starts_with('$')
+                    && inside(name)
+                    && crate::fip::temporary_drops(self.world, g)
+                        .values()
+                        .flatten()
+                        .any(|v| self.needs_drop(g.values.get(v).unwrap_or(&Type::Infer)))
+                {
+                    return Ok(false);
+                }
+            }
+        }
         let mut args = vec![
             u64::from(self.own_abi.status),
             u64::from(self.source_locations),
