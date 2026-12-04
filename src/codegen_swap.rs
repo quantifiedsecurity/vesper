@@ -1440,6 +1440,13 @@ pub mod body {
     /// fresh storage the caller passes is zeroed (`Codegen::alloc`).
     pub const ZEROED_CALL: u64 = 1 << 36;
 
+    /// A callee word's flag for a callee the Rust walk expands in its
+    /// caller (`specialized_function`, #5108) whose row is `Fail` beside
+    /// capability effects with arguments (`Isa[Avx2]`). The word carries no
+    /// function id; the callee is named by its call instruction. A body
+    /// hook that cannot inline it declines the body.
+    pub const INLINE_CALL: u64 = 1 << 44;
+
     /// [`FUNCTION`]'s leading flags, `status` and `locations`: the words
     /// before the parameter count.
     pub const FLAGS: usize = 2;

@@ -53,6 +53,7 @@ const CALL_FLAGS: u64 = codegen_swap::body::FAIL_CALL
     | codegen_swap::body::WORDS_CALL
     | codegen_swap::body::SRET_CALL
     | codegen_swap::body::ZEROED_CALL
+    | codegen_swap::body::INLINE_CALL
     | codegen_swap::body::DYN_CALL;
 /// The target the library objects are built for.
 const TRIPLE: &str = "x86_64-unknown-linux-gnu";
@@ -446,6 +447,49 @@ fn vesper_call_words_sink_seqs() {
     big_stack(|| {
         let t = library("sink_seqs", SINK_SEQS);
         eprintln!("sink seqs: {}", t.summary());
+        assert!(t.diffs.is_empty(), "{}", t.diffs.join("\n"));
+    });
+}
+
+/// A callee with `Fail` beside `Isa[Avx2]` (#5108): the walk expands it in
+/// its caller, so both sides answer the `INLINE_CALL` word for `stepped`.
+const INLINE_ISA: &str = "
+enum Oops {
+    Big,
+}
+fn stepped(p: u64) -> u64 eff [Isa[Avx2], Fail[Oops]] {
+    if p > 100 {
+        Fail::raise(Oops::Big);
+    }
+    wrapping_add(p, 1)
+}
+fn relay(p: u64) -> u64 eff [Isa[Avx2], Fail[Oops]] {
+    wrapping_add(stepped(p), stepped(wrapping_add(p, 1)))
+}
+fn main() -> u64 {
+    handle Fail[Oops] in {
+        if Isa::supported[Avx2]() {
+            wrapping_add(relay(3), relay(200))
+        } else {
+            0
+        }
+    } with {
+        return value => value,
+        raise(error, resume) => 1000,
+    }
+}
+";
+
+/// The package's callee words match the Rust walk's for `INLINE_ISA`.
+#[test]
+fn vesper_call_words_inline_isa() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(INLINE_ISA);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let t = entry("inline_isa", &checked.world);
+        eprintln!("inline isa: {}", t.summary());
         assert!(t.diffs.is_empty(), "{}", t.diffs.join("\n"));
     });
 }

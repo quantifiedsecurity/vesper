@@ -732,6 +732,28 @@ fn fail_only(world: &World, f: &Function) -> bool {
         && !contains_function(world, &f.result)
         && !f.params.iter().any(|p| contains_function(world, &p.ty))
 }
+/// Whether `f`'s row is `Fail` beside capability effects that take
+/// arguments (`Isa[Avx2]`): [`fail_only`] refuses it (its capability
+/// instances must have none), so the Rust walk inlines the callee
+/// ([`specialized_function`], `call_function_into`) and the body hook has a
+/// callee word of its own for it
+/// ([`crate::codegen_swap::body::INLINE_CALL`], #5108).
+fn inline_fail_row(world: &World, f: &Function) -> bool {
+    f.effects.tail.is_none()
+        && f.effects.instances.iter().any(|e| e.name == "Fail")
+        && f.effects
+            .instances
+            .iter()
+            .any(|e| crate::capability_effects::is_capability_effect(&e.name) && !e.args.is_empty())
+        && f.effects.instances.iter().all(|e| {
+            (e.name == "Fail" && e.label.is_none() && e.args.len() == 1)
+                || ((crate::capability_effects::is_capability_effect(&e.name)
+                    || crate::ffi_lowering::is_foreign_effect(&e.name))
+                    && e.label.is_none())
+        })
+        && !contains_function(world, &f.result)
+        && !f.params.iter().any(|p| contains_function(world, &p.ty))
+}
 /// The `Fail` instances of a `fail_only` row, in row order: failure-record
 /// tag `k + 1` is the `k`-th of them.
 fn fail_instances(f: &Function) -> impl Iterator<Item = &Effect> {
@@ -4423,6 +4445,46 @@ impl<M: Module> Codegen<'_, '_, M> {
             PatternKind::Literal(_) | PatternKind::Range { .. } => Ok(()),
         }
     }
+    /// The word of a call to a callee with an [`inline_fail_row`]: the
+    /// Rust walk expands it in the caller (`call_function_into`'s
+    /// `specialized_function` branch), so the word is only
+    /// [`crate::codegen_swap::body::INLINE_CALL`], and the callee is found by
+    /// its name in the call instruction. Only the first shape has one: a
+    /// generic-free callee of scalar `in` parameters and a scalar result.
+    /// `None` for any other call, which leaves the body to the Rust walk.
+    fn inline_call_word(
+        &self,
+        callee: &str,
+        source: &Function,
+        span: &crate::ast::Span,
+    ) -> Option<u64> {
+        if self.world.dyn_objects.stubs.contains_key(callee)
+            || self.world.dyn_objects.params.contains_key(callee)
+            || !source.generics.is_empty()
+        {
+            return None;
+        }
+        let site = Expr {
+            kind: ExprKind::Tuple(vec![]),
+            span: span.clone(),
+        };
+        let vars = call_vars(self.world, &site, &self.generic_vars);
+        let f = concrete(self.world, callee, &vars).ok()?;
+        let scalar_type = |t: &Type| {
+            !crate::seq::is_seq_type(t)
+                && !crate::seq::is_slice_type(t)
+                && !matches!(t, Type::Function { .. })
+                && !contains_function(self.world, t)
+                && Layout::of(self.world, t).is_ok_and(|l| !l.aggregate())
+                && scalar(t, &[]).is_ok()
+        };
+        (specialized_function(self.world, &f)
+            && scalar_type(&f.result)
+            && f.params
+                .iter()
+                .all(|p| p.pass == Pass::In && scalar_type(&p.ty)))
+        .then_some(crate::codegen_swap::body::INLINE_CALL)
+    }
     /// The callee of an `Op::Call` that `call_function_into` lowers to one
     /// `call` of an imported function and nothing else (part 6b of the
     /// body hook, #2094): a compiled-once function (a generic one at its
@@ -4449,8 +4511,9 @@ impl<M: Module> Codegen<'_, '_, M> {
             return self.dyn_call_word(callee, *slot, args, capability, span);
         }
         let fails = fail_only(self.world, source);
+        let inline_row = inline_fail_row(self.world, source);
         if capability.is_some()
-            || (!capability_only(source) && !fails)
+            || (!capability_only(source) && !fails && !inline_row)
             || source.effects.tail.is_some()
             || callee == crate::ffi_lowering::types::PINNED_ADDRESS
             || callee == crate::integer_widths::MUL_WIDE
@@ -4462,6 +4525,9 @@ impl<M: Module> Codegen<'_, '_, M> {
             || args.len() != source.params.len()
         {
             return None;
+        }
+        if inline_row {
+            return self.inline_call_word(callee, source, span);
         }
         // The callee may borrow scalar locals `inout` (#2563): each such
         // argument is a whole local, passed by its address (a scratch word

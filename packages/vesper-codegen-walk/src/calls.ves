@@ -32,7 +32,8 @@ use @vesper/place-ir::codes::{Op};
 use @vesper/codegen-calls::data::{Calls, FnInfo, ParamInfo, VarsRow, read_calls};
 use @vesper/codegen-calls::instances::{
     Conc, boxed_object, is_object, vtable, Found, IVars, Syms, capability_only, concrete,
-    contains_function, discover_roots, fail_only, function_value_instance, instance_key, is_root,
+    contains_function, discover_roots, fail_only, function_value_instance, inline_fail_row,
+    instance_key, is_root,
     ivars_new, program_facts, specialized, syms_new
 };
 use @vesper/codegen-calls::abi::{
@@ -51,6 +52,9 @@ pub const FAIL_CALL: u64 = 4294967296;
 pub const STATUS_CALL: u64 = 8589934592;
 pub const WORDS_CALL: u64 = 17179869184;
 pub const SRET_CALL: u64 = 34359738368;
+// `codegen_swap::body::INLINE_CALL` (#5108): a callee the Rust walk expands
+// in its caller, named by its call instruction.
+pub const INLINE_CALL: u64 = 17592186044416;
 // `codegen_swap::body::ZEROED_CALL`: with `SRET_CALL`, a result that is not
 // plain data, whose fresh storage is zeroed (#2962).
 pub const ZEROED_CALL: u64 = 68719476736;
@@ -496,6 +500,37 @@ fn lent_type(
     l.ok && l.aggregate
 }
 
+// `Codegen::inline_call_word`: the word of a call to a callee with an
+// `inline_fail_row`. Only a generic-free callee of scalar `in` parameters
+// and a scalar result has one.
+fn inline_call_word(
+    inout ls: Layouts,
+    inout t: Types,
+    inout names: Names,
+    in wd: World,
+    in d: Calls,
+    k: Syms,
+    b: Builtins,
+    in f: Conc,
+    info: FnInfo
+) -> u64 {
+    if w(info.generic_count) != 0 || !specialized(inout t, in names, in wd, k, in f) {
+        return NO_CALLEE;
+    }
+    if !scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, f.result) {
+        return NO_CALLEE;
+    }
+    for j in 0..f.params.len() {
+        let param = f.param(j);
+        if widen_u64(param.pass) != PASS_IN
+            || !scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, param.ty)
+        {
+            return NO_CALLEE;
+        }
+    }
+    INLINE_CALL
+}
+
 // `plain_call` of the call at instruction operands `a`: the callee's word,
 // or NO_CALLEE.
 fn plain_call(
@@ -562,14 +597,19 @@ fn plain_call(
             callee
         );
     }
+    let inline_row = inline_fail_row(inout t, in names, in wd, k, in f);
     if capability != 0
-        || (!capability_only(in t, in names, k, info.row) && !fails)
+        || (!capability_only(in t, in names, k, info.row) && !fails && !inline_row)
         || row.tail != 0
         || intercepted(in names, k, b, callee)
         || d.is_stub(callee)
         || nargs != w(info.param_count)
     {
         return NO_CALLEE;
+    }
+    // A callee the Rust walk expands in its caller (`inline_call_word`).
+    if inline_row {
+        return inline_call_word(inout ls, inout t, inout names, in wd, in d, k, b, in f, info);
     }
     // The callee may borrow scalar locals `inout` (#2563): each such
     // argument is a whole local, passed by its address and loaded back
