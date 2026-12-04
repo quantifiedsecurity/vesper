@@ -6,7 +6,8 @@
 
 use @vesper/check-data::util::{add, n32, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::types::{TyKind};
-use self::exprs::{Ck, FnSig, Inst, cap_at, function_capability, same_inst_args};
+use self::exprs::{Ck, FnSig, Inst, cap_at, function_capability, open_type, same_inst_args};
+use self::relations::{compatible};
 
 const ROW_UNHANDLED: Str = "U ";
 // The effect a requirement of a function argument names in its `U` row: the
@@ -161,20 +162,63 @@ pub fn callee_rows_unported(inout ck: Ck, sig: FnSig, in capability: ChunkSeq[u8
         // A callee's label names its own capability: the caller's row
         // provides it by effect and arguments, which one capability of
         // that effect settles.
-        let request = if same_name_count(in ck, written.name) == 1 {
-            Inst {
+        let unlabeled = written.label == 0 || same_name_count(in ck, written.name) == 1;
+        if unlabeled {
+            let request = Inst {
                 name: written.name,
                 label: 0,
                 arg_start: written.arg_start,
                 arg_count: written.arg_count
+            };
+            if !accepted(inout ck, request) {
+                put_row(inout ck, request.name);
             }
-        } else {
-            written
-        };
-        if !declared(inout ck, request) || ambiguous_by_mode(in ck, request) {
-            put_row(inout ck, request.name);
+        } else if !declared(inout ck, written) || ambiguous_by_mode(in ck, written) {
+            put_row(inout ck, written.name);
         }
     }
+}
+
+// Whether the checked function's row provides the unlabeled `request` the
+// way `Checker::resolve_effect` and `require_effect` do: the innermost
+// capability of its effect, preferring (when its arguments are all closed:
+// no function, row or inferred type in them) the innermost with exactly
+// those arguments; accepted unless the capability's arguments are not
+// compatible with the request's (E0400), or no capability has the effect
+// (E0401).
+fn accepted(inout ck: Ck, request: Inst) -> bool {
+    let sig = ck.fsig(ck.current);
+    let mut closed = true;
+    for j in 0..w(request.arg_count) {
+        if open_type(in ck, u32_at(in ck.inst_args, add(w(request.arg_start), j))) {
+            closed = false;
+        }
+    }
+    let mut found = false;
+    let mut innermost = Inst { name: NO_NAME, label: 0, arg_start: 0, arg_count: 0 };
+    for i in 0..w(sig.inst_count) {
+        let d = ck.inst(add(w(sig.inst_start), i));
+        if d.name != request.name {
+            continue;
+        }
+        innermost = d;
+        found = true;
+        if closed && request.arg_count != 0 && same_inst_args(in ck, d, request) {
+            return true;
+        }
+    }
+    if !found || innermost.arg_count != request.arg_count {
+        return false;
+    }
+    let known = ck.ctx.world.k;
+    for j in 0..w(request.arg_count) {
+        let have = u32_at(in ck.inst_args, add(w(innermost.arg_start), j));
+        let want = u32_at(in ck.inst_args, add(w(request.arg_start), j));
+        if !compatible(in ck.ctx.types, known, have, want) {
+            return false;
+        }
+    }
+    true
 }
 
 // Whether the function's row declares `Fail[error]`.

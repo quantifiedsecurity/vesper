@@ -1302,6 +1302,77 @@ fn generator_sources_match_or_decline() {
     assert!(mutants.differ.is_empty(), "{:#?}", mutants.differ);
 }
 
+/// Calls whose callee row has an effect with arguments the caller's row
+/// declares differently, each with whether Rust accepts it. A request with
+/// function-typed arguments resolves to the innermost capability of its
+/// effect, whose arguments must be compatible with the request's (a `copy`
+/// function where a `linear` one is declared, not the reverse); a request
+/// with closed arguments prefers the innermost capability with exactly them.
+/// The accepted ones the chain must certify, and the rejected ones (E0400)
+/// it must not.
+const EFFECT_ARGUMENT_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn effectful() eff [Fail[fn @copy()]] {} fn main() eff [Fail[fn @linear()]] { effectful(); }",
+        true,
+    ),
+    (
+        "fn effectful() eff [Fail[fn @copy()]] {} fn main() eff [Fail[fn @copy()], Fail[fn @linear()]] { effectful(); }",
+        true,
+    ),
+    (
+        "fn effectful() eff [Fail[fn @linear()]] {} fn main() eff [Fail[fn @copy()]] { effectful(); }",
+        false,
+    ),
+    (
+        "fn effectful() eff [Fail[fn @linear()]] {} fn main() eff [Fail[fn @linear()], Fail[fn @copy()]] { effectful(); }",
+        false,
+    ),
+    (
+        "fn effectful() eff [Fail[fn @linear()]] {} fn main() eff [Fail[fn @linear()], Fail[i64]] { effectful(); }",
+        false,
+    ),
+    (
+        "fn callee() eff [Fail[u64]] {} fn main() eff [Fail[i64]] { callee(); }",
+        false,
+    ),
+    (
+        "fn callee() eff [Fail[i64]] {} fn main() eff [Fail[u64], Fail[i64]] { callee(); }",
+        true,
+    ),
+    (
+        "fn callee() eff [Fail[i64]] {} fn main() eff [Fail[i64], Fail[u64]] { callee(); }",
+        true,
+    ),
+    (
+        "fn callee() eff [Fail[fn() -> i64]] {} fn main() eff [Fail[fn() -> i64], Fail[i64]] { callee(); }",
+        false,
+    ),
+    (
+        "fn callee() eff [Fail[fn() -> i64]] {} fn main() eff [Fail[i64], Fail[fn() -> i64]] { callee(); }",
+        true,
+    ),
+    (
+        "fn callee() eff [Fail[fn() -> i64]] {} fn main() eff [Fail[fn() -> u64]] { callee(); }",
+        false,
+    ),
+];
+
+#[test]
+fn effect_argument_resolution_certifies_or_declines() {
+    let mut tally = Tally::default();
+    for (i, (source, accepted)) in EFFECT_ARGUMENT_SOURCES.iter().enumerate() {
+        let name = format!("effect argument {i}");
+        tally.compare(&name, source);
+        let rows = rust(source).expect(source);
+        assert_eq!(rows.is_empty(), *accepted, "{name}: {rows:?}");
+        let certified = vesper(source) == Answer::Declined(CERTIFIED.into());
+        assert_eq!(certified, *accepted, "{name}: {source}");
+    }
+    tally.report("effect argument sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
 /// The sources of [`UNUSED_TRAIT_SOURCES`] that name no trait and have no error
 /// of their own to skip: the chain computes them.
 const MIN_UNUSED_TRAIT_COMPUTED: usize = 4;
