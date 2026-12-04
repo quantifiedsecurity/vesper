@@ -712,11 +712,27 @@ pub fn rebuild(words: &[u64]) -> Result<Function, String> {
             ));
         }
     }
-    for (v, &(kind, a, _, _)) in vals.iter().enumerate() {
-        if kind == V_ALIAS {
-            func.dfg.remove_block_param(value(v as u32));
-            func.dfg.change_to_alias(value(v as u32), value(a as u32));
+    // `change_to_alias` resolves its source when it runs, and the builder
+    // made each alias while its target was still a live value: apply an
+    // alias before the alias it points at, so each keeps the target the
+    // words name.
+    let alias_depth = |mut v: usize| {
+        let mut depth = 0;
+        while let Some(&(V_ALIAS, a, _, _)) = vals.get(v) {
+            depth += 1;
+            v = a as usize;
+            if depth > vals.len() {
+                break;
+            }
         }
+        depth
+    };
+    let mut aliases: Vec<usize> = (0..vals.len()).filter(|&v| vals[v].0 == V_ALIAS).collect();
+    aliases.sort_by_key(|&v| std::cmp::Reverse(alias_depth(v)));
+    for v in aliases {
+        func.dfg.remove_block_param(value(v as u32));
+        func.dfg
+            .change_to_alias(value(v as u32), value(vals[v].1 as u32));
     }
     let nlayout = r.n()?;
     for _ in 0..nlayout {

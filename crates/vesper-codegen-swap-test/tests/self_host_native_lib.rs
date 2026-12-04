@@ -703,41 +703,12 @@ fn malformed_requests_are_refused() {
 /// #2216).
 const CRANELIFT_NATIVE: &str = "packages/vesper-cranelift-native";
 
-/// Libraries whose objects match but whose local struct of a sequence
-/// aliases a stack address through another value in the replayed builder
-/// (`generic_get_or`'s `probe` locals, #4336), so only the object
-/// comparison covers them.
-const CLIF_REPLAY_SKIPPED: &[&str] = &["generic_get_or"];
-
 /// Libraries the driver cannot be asked for: the body hook now plans struct
 /// drop slots (#4985), whose sequence runtime words @vesper/native-lib does
 /// not take, so the recording hook refuses `generic_get_or`'s `probe` locals
 /// (a local `Store[T]` holding a `ChunkSeq`). The library stays with the
 /// walk; its generic instance is covered by the walk differentials.
 const DROP_SLOT_REFUSED: &[&str] = &["generic_get_or"];
-
-/// Libraries whose replayed function matches the shim's except for the
-/// printed alias list: the replay finishes some trivial block parameters of
-/// one block in a different order than Cranelift's SSABuilder, so a few
-/// aliases point at the first alias instead of at its target
-/// (`some_bind`'s `v644 -> v643` against `v644 -> v195`, #5684). An alias
-/// resolves to the same value either way, so these compare with the alias
-/// lines removed; the Stage 2 object comparison covers the machine code.
-const CLIF_REPLAY_ALIAS_LINES_IGNORED: &[&str] = &["some_bind"];
-
-/// `clif` without its value alias lines (`    v644 -> v643`).
-fn without_alias_lines(clif: &str) -> String {
-    clif.lines()
-        .filter(|line| {
-            let mut words = line.split_whitespace();
-            !matches!(
-                (words.next(), words.next(), words.next(), words.next()),
-                (Some(a), Some("->"), Some(b), None) if a.starts_with('v') && b.starts_with('v')
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
 
 /// Every function the driver built through the shim, replayed through
 /// @vesper/cranelift-native's builder from the shim's record of the calls:
@@ -749,9 +720,6 @@ fn cranelift_native_builds_the_same_functions() {
     let mut functions = 0;
     let mut failures = vec![];
     for (library, source) in LIBRARIES {
-        if CLIF_REPLAY_SKIPPED.contains(library) {
-            continue;
-        }
         let Ok((_, record)) = rust_build_passes_on(library, source) else {
             continue;
         };
@@ -793,12 +761,7 @@ fn cranelift_native_builds_the_same_functions() {
             match cranelift_native::rebuild(&words[1..]) {
                 Ok(func) => {
                     let vesper = func.display().to_string();
-                    let (shim, vesper) = if CLIF_REPLAY_ALIAS_LINES_IGNORED.contains(library) {
-                        (without_alias_lines(&t.clif), without_alias_lines(&vesper))
-                    } else {
-                        (t.clif.clone(), vesper)
-                    };
-                    if let Some(d) = check_harness::first_difference(&shim, &vesper) {
+                    if let Some(d) = check_harness::first_difference(&t.clif, &vesper) {
                         failures.push(fail(d));
                     }
                 }
