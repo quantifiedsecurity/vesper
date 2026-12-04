@@ -28,9 +28,9 @@ use @vesper/ast::{
 use @vesper/ast::generators::{GENERATOR_BORROW_DELEGATE, GENERATOR_DELEGATE, GENERATOR_YIELD};
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-collect::{
-    Collected, Entry, Norm, Srcs, checked_collected_of, collected_of, typing_declined, entry_at,
-    key_text, label_index, name_is, name_text, norm_of, region_active, shift_of, sorted_keys,
-    source_name, word32
+    Collected, Entry, Norm, Srcs, checked_collected_of, collected_of, typing_declined,
+    typing_declined_with_lowered_generators, entry_at, key_text, label_index, name_is, name_text,
+    norm_of, region_active, shift_of, sorted_keys, source_name, word32
 };
 use @vesper/check-collect::codes::{I_ADT, I_CONFORMANCE, I_EFFECT, I_TRAIT};
 use @vesper/check-data::util::{put_text_words};
@@ -235,16 +235,21 @@ struct Enc {
     // Whether the deferred generator shells are being typed in place (the
     // generator probe): their suspension markers encode as `OP_SUSPEND`.
     probe: bool,
+    // Whether the module's generators were lowered for the diagnostics:
+    // receiver marks are read through and the lowered `next` bodies are
+    // checked (the other inputs decline such a module).
+    generators: bool,
     names: Interner,
     type_heads: FlatTable[u64, u64],
     type_rows: ChunkSeq[TypeRow],
     type_words: ChunkSeq[u64]
 }
 
-fn enc_new(verification: bool, probe: bool) -> Enc {
+fn enc_new(verification: bool, probe: bool, generators: bool) -> Enc {
     Enc {
         verification: verification,
         probe: probe,
+        generators: generators,
         names: interner_new(),
         type_heads: flat_table_new[u64, u64](),
         type_rows: ChunkSeq::new[TypeRow](),
@@ -1324,7 +1329,12 @@ fn expr(inout e: Enc, in a: Ast, x: u32, shift: u32, fip: bool, inout r#out: Chu
         // A written receiver pass (`(inout source).next()`) is read as its
         // operand; @vesper/check-diagnostics declines a mark it cannot vouch
         // for.
-        expr(inout e, in a, marked_receiver(in a, n.a), shift, fip, inout r#out);
+        let receiver = if e.generators {
+            marked_receiver(in a, n.a)
+        } else {
+            n.a
+        };
+        expr(inout e, in a, receiver, shift, fip, inout r#out);
     } else if n.kind == X_UNARY && unary_code(in a, n.a, e.verification, e.probe) != OP_NONE {
         head(E_UNARY, s, t, inout r#out);
         let op = unary_code(in a, n.a, e.verification, e.probe);
@@ -1633,7 +1643,10 @@ fn tail_section(inout e: Enc, in w: Collected, inout r#out: ChunkSeq[u64]) {
                 break;
             }
         }
-        if !shared || generator_step(in key_text(in w.c.functions, word32(in functions, i))) {
+        if !shared
+            || (e.generators
+                && generator_step(in key_text(in w.c.functions, word32(in functions, i))))
+        {
             checked.push(i);
         }
     }
@@ -1750,13 +1763,20 @@ pub fn typing_input_words(in source: Str) -> ChunkSeq[u64] {
 
 pub fn verification_typing_input_words(in source: Str) -> ChunkSeq[u64] {
     let probe = lower_source(in source).ast;
-    typing_words_of(in source, in probe, true, false)
+    typing_words_of(in source, in probe, true, false, false)
 }
 
 // `typing_input_words` of the module `module` the caller lowered (a
 // package graph's merged module), `source` being the text its spans index.
 pub fn typing_input_words_of(in source: Str, in module: Ast) -> ChunkSeq[u64] {
-    typing_words_of(in source, in module, false, false)
+    typing_words_of(in source, in module, false, false, false)
+}
+
+// `typing_input_words_of` for the diagnostics of a module whose generators were
+// lowered (#5756): its stream conformances are not declined and the lowered
+// `next` bodies are checked. The other inputs keep declining such a module.
+pub fn checked_typing_input_words_of(in source: Str, in module: Ast) -> ChunkSeq[u64] {
+    typing_words_of(in source, in module, false, false, true)
 }
 
 // `typing_input_words_of` with the suspension markers of the module's deferred
@@ -1765,23 +1785,29 @@ pub fn typing_input_words_of(in source: Str, in module: Ast) -> ChunkSeq[u64] {
 // module's: a shell keeps the item type as its result, so only the types of
 // its expressions mean anything.
 pub fn probe_typing_input_words_of(in source: Str, in module: Ast) -> ChunkSeq[u64] {
-    typing_words_of(in source, in module, false, true)
+    typing_words_of(in source, in module, false, true, true)
 }
 
 fn typing_words_of(
     in source: Str,
     in module: Ast,
     verification: bool,
-    probe: bool
+    probe: bool,
+    generators: bool
 ) -> ChunkSeq[u64] {
     let mut r#out = ChunkSeq::new[u64]();
-    if typing_declined(in source, in module) {
+    let elaborated = if generators {
+        typing_declined_with_lowered_generators(in source, in module)
+    } else {
+        typing_declined(in source, in module)
+    };
+    if elaborated {
         r#out.push(0);
         return r#out;
     }
     r#out.push(1);
     let w = checked_collected_of(in module);
-    let mut e = enc_new(verification, probe);
+    let mut e = enc_new(verification, probe, generators);
     let mut world = ChunkSeq::new[u64]();
     world_section(inout e, in w, inout world);
     let mut tail = ChunkSeq::new[u64]();
@@ -1990,7 +2016,7 @@ fn declaration_tail(inout e: Enc, in a: Ast, inout words: ChunkSeq[u64]) -> Opti
 // check function bodies or prove trait dispatch.
 pub fn pact_declaration_input_words_of(in module: Ast, in identity: Str) -> Option[ChunkSeq[u64]] {
     let w = collected_of(in module);
-    let mut e = enc_new(false, false);
+    let mut e = enc_new(false, false, false);
     let mut world = ChunkSeq::new[u64]();
     world_section(inout e, in w, inout world);
     let mut declarations = ChunkSeq::new[u64]();
