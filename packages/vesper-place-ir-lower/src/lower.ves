@@ -1782,6 +1782,83 @@ fn guard_match_bind(inout l: L, pat: u64, value: u32, ty: u32, span: Ex, reuse: 
     let _bind = emit(inout l, Op::Bind, ops, span.s0, span.s1);
 }
 
+// Words of one earlier unguarded row: its pattern and the block it selects.
+const EARLIER_ROW_WORDS: u64 = 2;
+// The most variants a covering check tracks in its seen mask.
+const COVER_MASK_VARIANTS: u64 = 64;
+const ALL_VARIANTS_MASK: u64 = 18446744073709551615;
+
+fn irrefutable_row(in l: L, pattern_id: u64) -> bool {
+    let kind = l.ast.pt(pattern_id).kind;
+    kind == Pat::Wild || kind == Pat::Bind
+}
+
+// Whether the rows `start..end` of `ex` alone cover the scrutinee of type
+// `ty`, as far as `check::matrix_covered` decides it for one column: a
+// wildcard or binding row, or a row of every variant of an enum whose
+// fields are all wildcards or bindings.
+fn group_covers(inout l: L, ex: Ex, start: u64, end: u64, ty: u32) -> bool {
+    for i in start..end {
+        if irrefutable_row(in l, l.ast.match_pattern(ex, i)) {
+            return true;
+        }
+    }
+    if l.ctx.types.kind(ty) != TyKind::Named {
+        return false;
+    }
+    let adt_index = l.ctx.world.lookup(l.ctx.types.name(ty));
+    if adt_index == NONE32 {
+        return false;
+    }
+    let adt = l.ctx.world.adt(adt_index);
+    let count = w(adt.vn);
+    if count == 0 || count > COVER_MASK_VARIANTS {
+        return false;
+    }
+    let mut seen: u64 = 0;
+    for i in start..end {
+        let pat = l.ast.pt(l.ast.match_pattern(ex, i));
+        if pat.kind != Pat::Constructor {
+            continue;
+        }
+        let ctor = ctor_of(inout l, n32(pat.a));
+        if ctor == NONE64 {
+            continue;
+        }
+        let mut plain = true;
+        for f in 0..pat.n {
+            if !irrefutable_row(in l, l.ast.px(add(pat.b, inc(wrapping_mul(f, 2))))) {
+                plain = false;
+            }
+        }
+        let offset = wrapping_sub(ctor & LOW32, w(adt.va));
+        if plain && offset < count {
+            seen = seen | wrapping_shl_u64(1, n32(offset));
+        }
+    }
+    let all = if count == COVER_MASK_VARIANTS {
+        ALL_VARIANTS_MASK
+    } else {
+        wrapping_sub(wrapping_shl_u64(1, n32(count)), 1)
+    };
+    seen == all
+}
+
+// Record the rows of an unguarded group with the blocks they select.
+fn unguarded_rows(
+    inout l: L,
+    ex: Ex,
+    start: u64,
+    end: u64,
+    first_arm: u64,
+    inout unguarded: ChunkSeq[u64]
+) {
+    for i in start..end {
+        unguarded.push(l.ast.match_pattern(ex, i));
+        unguarded.push(add(first_arm, wrapping_sub(i, start)));
+    }
+}
+
 // Dispatch a contiguous group of pattern rows sharing the same source body.
 fn match_group_dispatch(
     inout l: L,
@@ -1789,7 +1866,8 @@ fn match_group_dispatch(
     start: u64,
     end: u64,
     value: u32,
-    fallback: u64
+    fallback: u64,
+    in earlier: ChunkSeq[u64]
 ) -> u64 {
     let first = l.blocks.len();
     for i in start..end {
@@ -1798,7 +1876,23 @@ fn match_group_dispatch(
     let ops = l.operands.len();
     put(inout l, w(value), Tag::Value);
     let rows = wrapping_sub(end, start);
-    put(inout l, if fallback == NONE64 { rows } else { inc(rows) }, Tag::Raw);
+    let earlier_rows = earlier.len() / EARLIER_ROW_WORDS;
+    let total = add(rows, earlier_rows);
+    put(
+        inout l,
+        if fallback == NONE64 {
+            total
+        } else {
+            inc(total)
+        },
+        Tag::Raw
+    );
+    // The group alone does not cover the scrutinee: the earlier unguarded
+    // rows go first, to their own blocks (`Lowering::dispatch_match_group`).
+    for k in 0..earlier_rows {
+        pattern(inout l, u64_at(in earlier, wrapping_mul(k, EARLIER_ROW_WORDS)), 0, false);
+        put(inout l, u64_at(in earlier, inc(wrapping_mul(k, EARLIER_ROW_WORDS))), Tag::Block);
+    }
     for i in start..end {
         pattern(inout l, l.ast.match_pattern(ex, i), 0, false);
         put(inout l, add(first, wrapping_sub(i, start)), Tag::Block);
@@ -1845,10 +1939,14 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
     let mut path = ChunkSeq::new[u32]();
     let root = place(inout l, ex.a, inout path, false);
     let param = permission(in l, root);
-    let borrowed = (param != NONE64 && l.ast.param(param).pass != TyPass::Sink)
-        || guarded_element_view(inout l, source);
+    let lent = param != NONE64 && l.ast.param(param).pass != TyPass::Sink;
+    let view = guarded_element_view(inout l, source);
     let value = expr(inout l, ex.a);
     let value_ty = val_ty(in l, value);
+    // Matching a place of a borrowed binding borrows it only when its type
+    // is not copy (`Checker::borrowed_scrutinee`); a copy scrutinee is bound
+    // to an owned match slot.
+    let borrowed = (lent && !copy_type(inout l, value_ty)) || view;
     let slot = if borrowed {
         NONE32
     } else {
@@ -1867,6 +1965,9 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
     set_val(inout l, result, out_ty);
     set_param(inout l, join, result);
     let mark = l.alias_trail.len();
+    // The unguarded rows so far: (pattern, block) pairs.
+    let mut unguarded = ChunkSeq::new[u64]();
+    let none_earlier = ChunkSeq::new[u64]();
 
     let mut start: u64 = 0;
     while start < ex.n {
@@ -1884,14 +1985,28 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
             && l.ast.pt(l.ast.match_pattern(ex, start)).kind == Pat::Wild;
         // The standalone native backend lowers each terminator independently.
         // Keep the unreachable destination for a partial final match group.
-        let needs_fallthrough = l.explicit_match_fallthrough && !wildcard_group;
+        // A partial final group is completed by the earlier unguarded rows
+        // (`Lowering::dispatch_match_group`), which leaves nothing to keep
+        // as a fallthrough.
+        // The standalone native backend lowers each terminator on its own, so
+        // it keeps the old shape: a fallthrough and no earlier rows.
+        let standalone = l.explicit_match_fallthrough;
+        let covered = !standalone
+            && last_group
+            && group_covers(inout l, ex, start, end, value_ty);
+        let completed = !standalone && last_group && unguarded.len() != 0 && !covered;
+        let needs_fallthrough = standalone && !wildcard_group;
         let next_group = if last_group && !needs_fallthrough {
             NONE64
         } else {
             new_block(inout l)
         };
         let probe = guard_match_read(inout l, slot, value, TyPass::In, source);
-        let mut first_arm = match_group_dispatch(inout l, ex, start, end, probe, next_group);
+        let mut first_arm = if completed {
+            match_group_dispatch(inout l, ex, start, end, probe, next_group, in unguarded)
+        } else {
+            match_group_dispatch(inout l, ex, start, end, probe, next_group, in none_earlier)
+        };
         let body = if guarded {
             let guard = new_block(inout l);
             let arm = l.ast.ex(body);
@@ -1915,9 +2030,18 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
             restore(inout l, mark);
             // The guard leaves the scrutinee unchanged. Select the same row
             // before transferring ownership of its bindings.
-            first_arm = match_group_dispatch(inout l, ex, start, end, probe, next_group);
+            first_arm = match_group_dispatch(
+                inout l,
+                ex,
+                start,
+                end,
+                probe,
+                next_group,
+                in none_earlier
+            );
             arm.b
         } else {
+            unguarded_rows(inout l, ex, start, end, first_arm, inout unguarded);
             body
         };
         let body_block = new_block(inout l);
