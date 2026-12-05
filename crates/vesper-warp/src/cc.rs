@@ -550,7 +550,7 @@ impl TcpBbr {
     }
 
     fn clock(&mut self, now_ns: u64) -> u64 {
-        self.now_ns = self.now_ns.max(now_ns);
+        self.now_ns = crate::ported::binding::cc_clock_advance(self.now_ns, now_ns);
         self.now_ns
     }
 
@@ -562,6 +562,19 @@ impl TcpBbr {
     }
 
     fn find(&self, pn: u64) -> Option<usize> {
+        let mut pns = [0u64; 1024];
+        let n = self.snapshots.len();
+        if n <= pns.len() {
+            for (k, s) in self.snapshots.iter().enumerate() {
+                pns[k] = s.pn;
+            }
+            let i = crate::ported::binding::warp_find_pn(&pns[..n], pn);
+            return if i == u64::MAX {
+                None
+            } else {
+                Some(i as usize)
+            };
+        }
         let i = self.snapshots.partition_point(|s| s.pn < pn);
         (self.snapshots.get(i)?.pn == pn).then_some(i)
     }
@@ -612,7 +625,13 @@ impl tcp::CongestionController for TcpBbr {
                     return;
                 };
                 let snap = self.snapshots[i];
-                let bytes = packet.bytes.min(snap.remaining);
+                let mut step = [0u32; 2];
+                let remove = crate::ported::binding::cc_tcp_ack_step(
+                    packet.bytes,
+                    snap.remaining,
+                    &mut step,
+                );
+                let bytes = step[0];
                 let delivered = bbr::Delivered {
                     packet: bbr::AckedPacket {
                         pn: packet.pn,
@@ -626,8 +645,8 @@ impl tcp::CongestionController for TcpBbr {
                 let rtt = self.rtt.take();
                 let r = self.bbr.on_ack(now, &[delivered], rtt);
                 self.note(r);
-                let remaining = snap.remaining - bytes;
-                if remaining == 0 {
+                let remaining = step[1];
+                if remove {
                     self.snapshots.remove(i);
                 } else {
                     self.snapshots[i].remaining = remaining;
