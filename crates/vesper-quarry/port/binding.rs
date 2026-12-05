@@ -815,7 +815,9 @@ unsafe extern "C" {
     fn vesper_quarry_page_validate(b: *mut u64, seen: *mut u64) -> i64;
     fn vesper_quarry_pool_can_evict(shared_count: i64, has_exclusive: i64) -> i64;
     fn vesper_quarry_pool_fix_check(is_exclusive: i64, shared_count: i64, has_exclusive: i64, pins: i64, max_pins: i64, next_serial: i64, next_out: *mut u64) -> i64;
+    fn vesper_quarry_pool_install_check(duplicate: i64, free_slot_found: i64, slot_gen: i64, new_gen: *mut u64) -> i64;
     fn vesper_quarry_pool_limits_validate(frames: i64, pins: i64) -> i64;
+    fn vesper_quarry_pool_release_check(has_pin: i64, pins: i64, remaining: *mut u64) -> i64;
     fn vesper_quarry_pool_unpin_dirty_check(wal_lsn: i64, page_lsn: i64, is_modified: i64, pins: i64, has_dirty_lsn: i64, dirty_lsn: i64, first_lsn: *mut u64) -> i64;
     fn vesper_quarry_pool_validate_pin_key(key_pool: i64, pool_owner: i64, key_slot: i64, slot_count: i64, key_gen: i64, slot_gen: i64, frame_present: i64, key_page_id: i64, frame_page_id: i64) -> i64;
     fn vesper_quarry_prepare(result: *mut u64, tabs: *mut u64, cols: *mut u64, meta: *mut u64, text: *mut u64, sql: *mut u64, limits: *mut u64) -> i64;
@@ -1377,6 +1379,15 @@ pub fn pool_fix_check(is_exclusive: bool, shared_count: u64, has_exclusive: bool
     raw as u64
 }
 
+/// Calls `pool_install_check` of the Vesper library `quarry` (`vesper_quarry_pool_install_check`).
+pub fn pool_install_check(duplicate: bool, free_slot_found: bool, slot_gen: u64, new_gen: &mut [u64]) -> u64 {
+    // SAFETY: `vesper_quarry_pool_install_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(new_gen, |view_new_gen| unsafe { vesper_quarry_pool_install_check(duplicate as i64, free_slot_found as i64, slot_gen as i64, view_new_gen) });
+    raw as u64
+}
+
 /// Calls `pool_limits_validate` of the Vesper library `quarry` (`vesper_quarry_pool_limits_validate`).
 pub fn pool_limits_validate(frames: u64, pins: u64) -> bool {
     // SAFETY: `vesper_quarry_pool_limits_validate` has exactly this signature in the export ABI; every
@@ -1384,6 +1395,15 @@ pub fn pool_limits_validate(frames: u64, pins: u64) -> bool {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_quarry_pool_limits_validate(frames as i64, pins as i64) };
     raw != 0
+}
+
+/// Calls `pool_release_check` of the Vesper library `quarry` (`vesper_quarry_pool_release_check`).
+pub fn pool_release_check(has_pin: bool, pins: u64, remaining: &mut [u64]) -> u64 {
+    // SAFETY: `vesper_quarry_pool_release_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(remaining, |view_remaining| unsafe { vesper_quarry_pool_release_check(has_pin as i64, pins as i64, view_remaining) });
+    raw as u64
 }
 
 /// Calls `pool_unpin_dirty_check` of the Vesper library `quarry` (`vesper_quarry_pool_unpin_dirty_check`).

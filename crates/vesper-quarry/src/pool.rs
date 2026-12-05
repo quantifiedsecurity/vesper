@@ -210,15 +210,10 @@ impl BufferPool {
     /// Borrowed image survives all failures. There is no automatic eviction.
     pub fn install(&mut self, image: &PageImage) -> Result<(), PoolError> {
         let id = image.page.header().page_id;
-        if self.find(id).is_ok() {
-            return Err(PoolError::DuplicatePage);
-        }
-        let slot = self
-            .slots
-            .iter_mut()
-            .find(|slot| slot.frame.is_none())
-            .ok_or(PoolError::Full)?;
-        let generation = slot.generation.checked_add(1).ok_or(PoolError::Overflow)?;
+        let duplicate = self.find(id).is_ok();
+        let free_slot = self.slots.iter().position(|slot| slot.frame.is_none());
+        let (slot_idx, generation) = self.install_prepare(duplicate, free_slot)?;
+        let slot = &mut self.slots[slot_idx];
         slot.frame = Some(Frame {
             image: image.clone(),
             shared: BTreeSet::new(),
@@ -226,6 +221,46 @@ impl BufferPool {
         });
         slot.generation = generation;
         Ok(())
+    }
+    fn install_prepare(
+        &self,
+        duplicate: bool,
+        free_slot: Option<usize>,
+    ) -> Result<(usize, u64), PoolError> {
+        const POOL_INSTALL_OK: u64 = 0;
+        const POOL_INSTALL_DUPLICATE: u64 = 1;
+        const POOL_INSTALL_FULL: u64 = 2;
+        const GEN_WORDS: usize = 1;
+        let slot_idx = free_slot.unwrap_or(0);
+        let slot_gen = free_slot.map_or(0, |idx| self.slots[idx].generation);
+        let mut new_gen = [0u64; GEN_WORDS];
+        match crate::port::binding::pool_install_check(
+            duplicate,
+            free_slot.is_some(),
+            slot_gen,
+            &mut new_gen,
+        ) {
+            POOL_INSTALL_OK => Ok((slot_idx, new_gen[0])),
+            POOL_INSTALL_DUPLICATE => Err(PoolError::DuplicatePage),
+            POOL_INSTALL_FULL => Err(PoolError::Full),
+            _ => Err(PoolError::Overflow),
+        }
+    }
+    #[cfg(test)]
+    fn install_prepare_reference(
+        &self,
+        duplicate: bool,
+        free_slot: Option<usize>,
+    ) -> Result<(usize, u64), PoolError> {
+        if duplicate {
+            return Err(PoolError::DuplicatePage);
+        }
+        let slot_idx = free_slot.ok_or(PoolError::Full)?;
+        let generation = self.slots[slot_idx]
+            .generation
+            .checked_add(1)
+            .ok_or(PoolError::Overflow)?;
+        Ok((slot_idx, generation))
     }
     /// Returns dirty metadata with the actual owned page; pinned frames cannot
     /// be evicted. This operation neither writes nor acknowledges persistence.
@@ -361,10 +396,7 @@ impl BufferPool {
         Ok(pin.staged.update(slot, record)?)
     }
     pub fn unpin_clean(&mut self, pin: SharedPin) -> Result<(), ReleaseError<SharedPin>> {
-        let preflight = self
-            .shared_frame(&pin)
-            .and_then(|_| self.pins.checked_sub(1).ok_or(PoolError::Overflow));
-        let remaining = match preflight {
+        let remaining = match self.release_prepare(pin.key, false) {
             Ok(n) => n,
             Err(error) => return Err(ReleaseError { error, pin }),
         };
@@ -449,10 +481,7 @@ impl BufferPool {
         Ok((remaining, frame.image.dirty_lsn.unwrap_or(wal_lsn)))
     }
     pub fn unpin_aborted(&mut self, pin: ExclusivePin) -> Result<(), ReleaseError<ExclusivePin>> {
-        let preflight = self
-            .exclusive_frame(&pin)
-            .and_then(|_| self.pins.checked_sub(1).ok_or(PoolError::Overflow));
-        let remaining = match preflight {
+        let remaining = match self.release_prepare(pin.key, true) {
             Ok(n) => n,
             Err(error) => return Err(ReleaseError { error, pin }),
         };
@@ -463,6 +492,40 @@ impl BufferPool {
             .exclusive = None;
         self.pins = remaining;
         Ok(())
+    }
+    fn release_prepare(&self, key: PinKey, is_exclusive: bool) -> Result<usize, PoolError> {
+        const POOL_RELEASE_OK: u64 = 0;
+        const POOL_RELEASE_STALE: u64 = 1;
+        const REM_WORDS: usize = 1;
+        let frame = self.frame(key)?;
+        let has_pin = if is_exclusive {
+            frame.exclusive == Some(key.serial)
+        } else {
+            frame.shared.contains(&key.serial)
+        };
+        let mut remaining = [0u64; REM_WORDS];
+        match crate::port::binding::pool_release_check(has_pin, self.pins as u64, &mut remaining) {
+            POOL_RELEASE_OK => Ok(remaining[0] as usize),
+            POOL_RELEASE_STALE => Err(PoolError::StalePin),
+            _ => Err(PoolError::Overflow),
+        }
+    }
+    #[cfg(test)]
+    fn release_prepare_reference(
+        &self,
+        key: PinKey,
+        is_exclusive: bool,
+    ) -> Result<usize, PoolError> {
+        let frame = self.frame(key)?;
+        let has_pin = if is_exclusive {
+            frame.exclusive == Some(key.serial)
+        } else {
+            frame.shared.contains(&key.serial)
+        };
+        if !has_pin {
+            return Err(PoolError::StalePin);
+        }
+        self.pins.checked_sub(1).ok_or(PoolError::Overflow)
     }
     fn find(&self, page_id: u64) -> Result<usize, PoolError> {
         self.slots
@@ -867,5 +930,90 @@ mod tests {
             ratios[0],
             ratios[EPOCHS - 1]
         );
+    }
+
+    #[test]
+    fn vesper_pool_install_and_release_match_reference() {
+        let mut p = BufferPool::new(PoolLimits { frames: 2, pins: 4 }).unwrap();
+        assert_eq!(
+            p.install_prepare(false, Some(0)),
+            p.install_prepare_reference(false, Some(0))
+        );
+        assert_eq!(
+            p.install_prepare(true, Some(0)),
+            p.install_prepare_reference(true, Some(0))
+        );
+        assert_eq!(
+            p.install_prepare(false, None),
+            p.install_prepare_reference(false, None)
+        );
+
+        p.install(&PageImage::clean(SlottedPage::new(21, 0)))
+            .unwrap();
+        let s = p.fix_shared(21).unwrap();
+        assert_eq!(
+            p.release_prepare(s.key, false),
+            p.release_prepare_reference(s.key, false)
+        );
+        assert_eq!(
+            p.release_prepare(s.key, true),
+            p.release_prepare_reference(s.key, true)
+        );
+        p.unpin_clean(s).unwrap();
+
+        let ex = p.fix_exclusive(21).unwrap();
+        assert_eq!(
+            p.release_prepare(ex.key, true),
+            p.release_prepare_reference(ex.key, true)
+        );
+        assert_eq!(
+            p.release_prepare(ex.key, false),
+            p.release_prepare_reference(ex.key, false)
+        );
+        p.unpin_aborted(ex).unwrap();
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_pool_install_and_release() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 10_000;
+        const EPOCHS: usize = 7;
+        let mut p = BufferPool::new(PoolLimits { frames: 2, pins: 4 }).unwrap();
+        p.install(&PageImage::clean(SlottedPage::new(21, 0)))
+            .unwrap();
+        let s = p.fix_shared(21).unwrap();
+        let key = s.key;
+        let time = |f: &dyn Fn()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box(p.install_prepare(false, Some(1)));
+            let _ = std::hint::black_box(p.release_prepare(key, false));
+        };
+        let rust = || {
+            let _ = std::hint::black_box(p.install_prepare_reference(false, Some(1)));
+            let _ = std::hint::black_box(p.release_prepare_reference(key, false));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "pool::install_and_release port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+        p.unpin_clean(s).unwrap();
     }
 }
