@@ -143,14 +143,9 @@ pub struct VsockHeader {
 }
 impl VsockHeader {
     pub fn encode(&self) -> [u8; HEADER_BYTES] {
-        #[cfg(feature = "vesper-port")]
-        {
-            let mut b = [0u8; HEADER_BYTES];
-            crate::binding::vsock_encode_hdr(*self, &mut b);
-            b
-        }
-        #[cfg(not(feature = "vesper-port"))]
-        self.encode_reference()
+        let mut b = [0u8; HEADER_BYTES];
+        crate::binding::vsock_encode_hdr(*self, &mut b);
+        b
     }
     #[doc(hidden)]
     pub fn encode_reference(&self) -> [u8; HEADER_BYTES] {
@@ -168,10 +163,7 @@ impl VsockHeader {
         b
     }
     pub fn decode(b: &[u8]) -> Option<Self> {
-        #[cfg(feature = "vesper-port")]
-        return crate::binding::vsock_decode_hdr(b);
-        #[cfg(not(feature = "vesper-port"))]
-        Self::decode_reference(b)
+        crate::binding::vsock_decode_hdr(b)
     }
     #[doc(hidden)]
     pub fn decode_reference(b: &[u8]) -> Option<Self> {

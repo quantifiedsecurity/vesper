@@ -72,10 +72,7 @@ pub struct VmGenIdDevice {
 
 impl VmGenIdDevice {
     pub fn new(gpa: u64, interrupt: u32) -> Result<Self, VmGenIdError> {
-        #[cfg(feature = "vesper-port")]
         let valid = crate::binding::vmgenid_valid_addr(gpa);
-        #[cfg(not(feature = "vesper-port"))]
-        let valid = Self::valid_addr_reference(gpa);
         if !valid {
             return Err(VmGenIdError::BadAddress);
         }
@@ -96,14 +93,9 @@ impl VmGenIdDevice {
         gpa.is_multiple_of(VMGENID_ALIGN) && end_in_page <= PAGE_SIZE_4K
     }
     pub fn encode(id: VmGenId) -> [u8; VMGENID_LEN] {
-        #[cfg(feature = "vesper-port")]
-        {
-            let mut b = [0u8; VMGENID_LEN];
-            crate::binding::vmgenid_encode(id.lo, id.hi, &mut b);
-            b
-        }
-        #[cfg(not(feature = "vesper-port"))]
-        Self::encode_reference(id)
+        let mut b = [0u8; VMGENID_LEN];
+        crate::binding::vmgenid_encode(id.lo, id.hi, &mut b);
+        b
     }
     #[doc(hidden)]
     pub fn encode_reference(id: VmGenId) -> [u8; VMGENID_LEN] {
