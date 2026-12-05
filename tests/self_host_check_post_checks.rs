@@ -427,3 +427,53 @@ fn tensor_programs_reach_clean_post_checks() {
         tally.left_out
     );
 }
+
+/// `Trace` programs for the Beacon rules (E0750-E0754) the chain follows once
+/// the front end is clean (`trace_effects::rules`): each is computed with
+/// Rust's diagnostics, or declined, and never differs.
+const TRACE_SOURCES: &[&str] = &[
+    // Plain span discipline: clean.
+    "fn finish(sink s: ActiveSpan) -> u64 eff [Trace] { Trace::emit_ok(sink s, 1); 1 } fn main() -> u64 eff [Trace] { let s = Trace::start_span(1, \"a\"); finish(sink s) }",
+    // E0753: a discarded context, one bound to `_`, an unused binding and
+    // an unused parameter.
+    "fn main() -> u64 eff [Trace] { Trace::current_ctx(); 0 }",
+    "fn main() -> u64 eff [Trace] { let _ = Trace::current_ctx(); 0 }",
+    "fn main() -> u64 eff [Trace] { let c = Trace::current_ctx(); 0 }",
+    "fn helper(ctx: SpanContext) -> u64 eff [Trace] { 0 } fn main() -> u64 eff [Trace] { let c = Trace::current_ctx(); helper(c) }",
+    "fn main() -> u64 eff [Trace] { let c: SpanContext = Trace::current_ctx(); let s = Trace::start_child(c, 1, \"a\"); Trace::emit_ok(sink s, 1); 0 }",
+    // E0750: a result that leaves the function, and the call that returns it.
+    "fn make() -> ActiveSpan eff [Trace] { Trace::start_span(1, \"a\") } fn main() -> u64 eff [Trace] { let s = make(); Trace::emit_ok(sink s, 1); 0 }",
+    // E0751 and E0752 outside a handler clause.
+    "fn main() -> u64 eff [Trace] { let c = Trace::current_ctx(); let s = ActiveSpan { ctx: c, parent_span_id: 0, start_mono_ns: 0, schema_id: 1 }; Trace::emit_ok(sink s, 1); 0 }",
+    "fn main() -> u64 eff [Trace] { let s = Trace::start_span(1, \"a\"); let ActiveSpan { ctx, parent_span_id, start_mono_ns, schema_id } = s; 0 }",
+    // E0750: a span wrapped in a value.
+    "fn main() -> u64 eff [Trace] { let s = Trace::start_span(1, \"a\"); let w = Option::Some(s); 0 }",
+    // A handler beside the same rules: a nested handler that propagates and
+    // one that does not (E0754).
+    "fn inner() -> u64 eff [Trace] { let s = Trace::start_span(1, \"a\"); Trace::emit_ok(sink s, 1); 1 } fn outer(sink p: SpanContext) -> u64 eff [Trace] { handle Trace in { inner() } with { return v => v, current_ctx(resume) => resume(p), start_span(schema, name, resume) => resume(Trace::start_child(p, schema, name)), start_child(q, schema, name, resume) => resume(Trace::start_child(q, schema, name)), emit_ok(span, attr, resume) => { Trace::emit_ok(sink span, attr); resume(()) }, emit_err(span, code, msg, resume) => { Trace::emit_err(sink span, code, msg); resume(()) }, emit_attr(span, attr, resume) => { Trace::emit_attr(sink span, attr); resume(()) }, } } fn main() -> u64 eff [Trace] { let c = Trace::current_ctx(); outer(c) }",
+];
+
+#[test]
+fn trace_rules_match_rust_after_the_front_end() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, source) in TRACE_SOURCES.iter().enumerate() {
+        tally.compare(&format!("trace source {i}"), source);
+    }
+    for dir in ["accept", "reject"] {
+        let root = repo().join("tests/fixtures/trace_effects").join(dir);
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(root)
+            .expect("fixture directory")
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        paths.sort();
+        for p in paths {
+            let name = p.strip_prefix(repo()).unwrap_or(&p).display().to_string();
+            tally.compare(&name, &std::fs::read_to_string(&p).expect("fixture"));
+        }
+    }
+    tally.report("trace sources and fixtures");
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(tally.declined.is_empty(), "{:?}", tally.declined);
+}

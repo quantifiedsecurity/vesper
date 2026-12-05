@@ -1,39 +1,46 @@
 // The `Trace` rules E0750-E0754 (src/trace_effects/rules.rs), which core
-// typing does not write: whether a checked module that runs under the
-// built-in Beacon prelude may hold one. This is a decline test, not a port
-// of the diagnostics: it answers true for every construct a rule keys on
-// that is not plainly the span discipline of `let span = Trace::start_span`
-// and `Trace::emit_*(sink span, ..)`, so a clean answer certifies the
-// module and every other one stays declined.
+// typing does not write: a walk of the typed expression stream that records
+// the rules' diagnostics, or declines when it cannot follow a construct a
+// rule keys on exactly.
 //
-// What is plain, and so never fires a rule:
-// - an expression of type exactly `ActiveSpan` that is a call of
-//   `Trace::start_span` or a read of a binding (the rules fire on other
-//   producers: E0750 on a call returning a span started elsewhere, E0751 on
-//   a literal);
-// - a user parameter of type exactly `ActiveSpan` (a `sink` parameter that
-//   finishes the span elsewhere).
-// Everything else that mentions `ActiveSpan` or `SpanContext` (wrapping,
-// fields, results, contexts and their E0753 uses, closures beside a span,
-// assignments beside a span, patterns, a `handle Trace`) answers true.
+// The walk answers `None` (the caller declines) for what it does not follow:
+// - a `Trace` instance with a label (`eff [t: Trace]`);
+// - an ADT whose field type mentions `ActiveSpan` (E0750 at the item's span,
+//   which the world does not carry);
+// - a closure, or an assignment into a place that is not a name, in a module
+//   that holds a span anywhere (the capture and place rules);
+// - a module with `trace_prelude` other than the Beacon prelude alone.
+// Everything else is the walker of rules.rs: the rows come back sorted by
+// (start, end, code) and without repeats, as `BeaconModule::check` leaves
+// them. Rust adds them only to an otherwise clean check result, so the
+// caller asks only once every other check passed.
 
-use @vesper/ast::{Ast};
-use @vesper/check-core-typing::exprs::{Ck};
-use @vesper/check-data::types::{TyKind};
+use @vesper/check-core-typing::exprs::{Ck, Ex};
+use @vesper/check-core-typing::opfacts::{children};
+use @vesper/check-data::diag::{Diags, diags_new};
+use @vesper/check-data::types::{TyKind, display};
 use @vesper/check-data::util::{u32_at, u8_at};
 use self::linear::{ex_type};
 
 const NONE32: u32 = 4294967295;
+const NONE64: u64 = 18446744073709551615;
 
 // Expression kinds of the stream (`E_*` of check-core-typing's exprs.ves).
 const E_NAME: u8 = 5;
+const E_STRUCT: u8 = 7;
+const E_BLOCK: u8 = 8;
 const E_CALL: u8 = 9;
 const E_ASSIGN: u8 = 16;
+const E_FOR: u8 = 17;
+const E_MATCH: u8 = 14;
 const E_HANDLE: u8 = 22;
 const E_CLOSURE: u8 = 24;
 const E_ARRAY_WRITE: u8 = 25;
 
-// Pattern kind of a constructor (`P_CTOR` of check-core-typing's exprs.ves).
+// Pattern kinds (`P_*` of check-core-typing's patterns.ves).
+const P_WILD: u8 = 0;
+const P_BIND: u8 = 1;
+const P_TUPLE: u8 = 5;
 const P_CTOR: u8 = 6;
 
 // The Beacon names (`trace_effects`).
@@ -41,6 +48,19 @@ const TRACE: Str = "Trace";
 const ACTIVE_SPAN: Str = "ActiveSpan";
 const SPAN_CONTEXT: Str = "SpanContext";
 const START_SPAN: Str = "Trace::start_span";
+const START_CHILD: Str = "Trace::start_child";
+const CURRENT_CTX: Str = "Trace::current_ctx";
+const EMIT_OK: Str = "Trace::emit_ok";
+const EMIT_ERR: Str = "Trace::emit_err";
+const EMIT_ATTR: Str = "Trace::emit_attr";
+
+// The operation clauses `trace_handler` reads: `start_child` takes the
+// parent `SpanContext` as its first parameter; a nested handler must
+// propagate in `current_ctx` and `start_span`.
+const OP_START_CHILD: Str = "start_child";
+const OP_CURRENT_CTX: Str = "current_ctx";
+const OP_START_SPAN: Str = "start_span";
+const PARENT_PARAM: u64 = 0;
 
 // What `trace_prelude` answers for a module that asks for the Beacon
 // declarations alone (no `Telemetrable`).
@@ -49,12 +69,76 @@ pub const TRACE_BEACON_ONLY: u8 = 1;
 // The recursion bound of `mentions` (types nest less than this).
 const MENTION_DEPTH: u64 = 64;
 
+// The handler's clause 0 is its return clause.
+const RETURN_CLAUSE: u64 = 0;
+// A handler state pattern sits in the low half of the expression's `mag`.
+const STATE_PATTERN_MASK: u64 = 4294967295;
+
+// The diagnostics' codes (index into `code_text`).
+const C_SPAN_LEAVES: u8 = 0;
+const C_SPAN_FORGED: u8 = 1;
+const C_SPAN_DESTRUCTURED: u8 = 2;
+const C_CONTEXT_DROPPED: u8 = 3;
+const C_HANDLER_DROPS: u8 = 4;
+
+// The diagnostics' messages (index into `help_text` too).
+const K_RESULT: u8 = 0;
+const K_PARAM: u8 = 1;
+const K_WRAPPED: u8 = 2;
+const K_CALL: u8 = 3;
+const K_LITERAL: u8 = 4;
+const K_DESTRUCTURE: u8 = 5;
+const K_DROPPED: u8 = 6;
+const K_DISCARDED: u8 = 7;
+const K_WILD: u8 = 8;
+const K_HANDLER: u8 = 9;
+
+const CODE_LEAVES: Str = "E0750";
+const CODE_FORGED: Str = "E0751";
+const CODE_DESTRUCTURED: Str = "E0752";
+const CODE_DROPPED: Str = "E0753";
+const CODE_HANDLER: Str = "E0754";
+
+const MSG_RESULT_TAIL: Str = " returns an ActiveSpan; a span cannot leave the function that started it";
+const MSG_PARAM_HEAD: Str = "parameter '";
+const MSG_PARAM_MID: Str = "' of '";
+const MSG_PARAM_TAIL: Str = "' wraps an ActiveSpan";
+const MSG_QUOTE: Str = "'";
+const MSG_WRAPPED_HEAD: Str = "this '";
+const MSG_WRAPPED_TAIL: Str = "' value wraps an ActiveSpan; spans cannot be stored or wrapped";
+const MSG_CALL: Str = "this call returns an ActiveSpan started elsewhere; a span cannot leave the function that started it";
+const MSG_LITERAL: Str = "an ActiveSpan literal forges a span; only Trace::start_span and Trace::start_child create one";
+const MSG_DESTRUCTURE: Str = "destructuring an ActiveSpan discards it without finishing it";
+const MSG_DROPPED_HEAD: Str = "trace context '";
+const MSG_DROPPED_TAIL: Str = "' is dropped: it is never propagated";
+const MSG_DISCARDED: Str = "this trace context is discarded";
+const MSG_WILD: Str = "this trace context is bound to `_` and dropped";
+const MSG_HANDLER_HEAD: Str = "this nested Trace handler's '";
+const MSG_HANDLER_TAIL: Str = "' clause drops the enclosing trace context";
+const WILD_NAME: Str = "_";
+
+const HELP_RESULT: Str = "finish the span in this function, or take it as a `sink` parameter and finish it there";
+const HELP_PARAM: Str = "pass the span itself as a `sink` parameter";
+const HELP_WRAPPED: Str = "keep the span in its own binding and finish it in this function";
+const HELP_CALL: Str = "start the span with Trace::start_span or Trace::start_child in the function that finishes it";
+const HELP_LITERAL: Str = "start the span through the Trace effect";
+const HELP_DESTRUCTURE: Str = "finish the span with Trace::emit_ok, emit_err or emit_attr";
+const HELP_DROPPED: Str = "pass the context to Trace::start_child or a callee, or do not request it";
+const HELP_DISCARDED: Str = "propagate the context (for example to Trace::start_child) or do not request it";
+const HELP_WILD: Str = "propagate the context or do not request it";
+const HELP_HANDLER: Str = "read a context from the enclosing scope (a parent SpanContext) or forward to the outer Trace::start_child";
+
 // The symbols the rules compare against, or none.
 struct Beacon {
     trace: u32,
     span: u32,
     context: u32,
-    start_span: u32
+    start_span: u32,
+    start_child: u32,
+    current_ctx: u32,
+    emit_ok: u32,
+    emit_err: u32,
+    emit_attr: u32
 }
 
 fn beacon_of(in ck: Ck) -> Beacon {
@@ -62,21 +146,60 @@ fn beacon_of(in ck: Ck) -> Beacon {
         trace: ck.ctx.names.lookup(in TRACE.as_bytes()),
         span: ck.ctx.names.lookup(in ACTIVE_SPAN.as_bytes()),
         context: ck.ctx.names.lookup(in SPAN_CONTEXT.as_bytes()),
-        start_span: ck.ctx.names.lookup(in START_SPAN.as_bytes())
+        start_span: ck.ctx.names.lookup(in START_SPAN.as_bytes()),
+        start_child: ck.ctx.names.lookup(in START_CHILD.as_bytes()),
+        current_ctx: ck.ctx.names.lookup(in CURRENT_CTX.as_bytes()),
+        emit_ok: ck.ctx.names.lookup(in EMIT_OK.as_bytes()),
+        emit_err: ck.ctx.names.lookup(in EMIT_ERR.as_bytes()),
+        emit_attr: ck.ctx.names.lookup(in EMIT_ATTR.as_bytes())
     }
 }
 
-// `rules::mentions`: whether the type `ty` is, or contains, the named type
-// `name`.
+// One diagnostic of the walk: where, which code and message, and the names
+// or type the message prints (`a`, `b`: symbols, or a type for K_WRAPPED).
+copy struct Row {
+    start: u64,
+    end: u64,
+    code: u8,
+    kind: u8,
+    a: u32,
+    b: u32
+}
+
+struct Walk {
+    b: Beacon,
+    rows: ChunkSeq[Row],
+    // A span is held somewhere in the module (the capture and place rules
+    // the walk does not follow apply).
+    has_span: bool,
+    // The walk met a construct it does not follow.
+    declined: bool
+}
+
+fn row_at(in rows: ChunkSeq[Row], i: u64) -> Row {
+    match rows.try_get(i) {
+        Option::Some(r) => r,
+        Option::None => Row { start: 0, end: 0, code: 0, kind: 0, a: 0, b: 0 },
+    }
+}
+
+impl Walk {
+    fn add(inout self, start: u64, end: u64, code: u8, kind: u8, a: u32, b: u32) {
+        self.rows.push(Row { start: start, end: end, code: code, kind: kind, a: a, b: b });
+    }
+}
+
+// `rules::mentions` (`trace_effects::mentions`): whether the type `ty` is,
+// or holds as an argument or tuple element, the named type `name`.
 fn mentions(in ck: Ck, ty: u32, name: u32, depth: u64) -> bool {
-    if ty == NONE32 || depth > MENTION_DEPTH {
+    if ty == NONE32 || name == NONE32 || depth > MENTION_DEPTH {
         return false;
     }
     let node = ck.ctx.types.node(ty);
     if node.kind == TyKind::Named && node.name == name {
         return true;
     }
-    if node.kind == TyKind::Named || node.kind == TyKind::Tuple || node.kind == TyKind::Fn {
+    if node.kind == TyKind::Named || node.kind == TyKind::Tuple {
         for i in 0..widen_u64(node.n) {
             if mentions(
                 in ck,
@@ -88,124 +211,642 @@ fn mentions(in ck: Ck, ty: u32, name: u32, depth: u64) -> bool {
             }
         }
     }
-    if node.kind == TyKind::Fn {
-        return mentions(in ck, node.r, name, wrapping_add(depth, 1));
+    false
+}
+
+// `trace_effects::is_named`: the type is `name` itself, with no arguments.
+fn is_exactly(in ck: Ck, ty: u32, name: u32) -> bool {
+    if ty == NONE32 || name == NONE32 {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    node.kind == TyKind::Named && node.name == name && node.n == 0
+}
+
+// Whether `sym` names a `Trace` operation (`Trace::op`).
+fn is_trace_op(in b: Beacon, sym: u32) -> bool {
+    sym != NONE32
+        && (sym == b.start_span
+            || sym == b.start_child
+            || sym == b.current_ctx
+            || sym == b.emit_ok
+            || sym == b.emit_err
+            || sym == b.emit_attr)
+}
+
+fn makes_span(in b: Beacon, sym: u32) -> bool {
+    sym != NONE32 && (sym == b.start_span || sym == b.start_child)
+}
+
+fn contains(in names: ChunkSeq[u32], name: u32) -> bool {
+    for i in 0..names.len() {
+        if u32_at(in names, i) == name {
+            return true;
+        }
     }
     false
 }
 
-// `rules::is_named`: the type is `name` itself (arguments aside).
-fn is_exactly(in ck: Ck, ty: u32, name: u32) -> bool {
-    if ty == NONE32 {
+fn kid_of(in ck: Ck, parent: u32, i: u64) -> u32 {
+    ck.pats.kid(wrapping_add(widen_u64(parent), i))
+}
+
+// `uses_name`: whether `name` is read anywhere in the expression `e`.
+fn uses_name(in ck: Ck, e: u32, name: u32) -> bool {
+    if e == NONE32 {
         return false;
     }
-    let node = ck.ctx.types.node(ty);
-    node.kind == TyKind::Named && node.name == name
-}
-
-// Whether the call `ex` is `Trace::start_span(..)`.
-fn starts_span(in ck: Ck, b: Beacon, callee: u32) -> bool {
-    let c = ck.ex(callee);
-    c.kind == E_NAME && c.x == b.start_span
-}
-
-// Whether the module (already known to run under the Beacon prelude alone)
-// may hold a `Trace` rule's diagnostic.
-pub fn trace_rules_may_fire(in ck: Ck, in user: ChunkSeq[u8]) -> bool {
-    let b = beacon_of(in ck);
-    if b.trace == NONE32 || b.span == NONE32 || b.context == NONE32 || b.start_span == NONE32 {
+    let ex = ck.ex(e);
+    if ex.kind == E_NAME && ex.x == name {
         return true;
     }
-    // A user ADT whose field mentions a span or a context (E0750).
+    let mut kids = ChunkSeq::new[u32]();
+    children(in ck, ex, inout kids);
+    for i in 0..kids.len() {
+        if uses_name(in ck, u32_at(in kids, i), name) {
+            return true;
+        }
+    }
+    false
+}
+
+// `bindings`: the names the pattern binds.
+fn pattern_names(in ck: Ck, pat: u32, inout r#out: ChunkSeq[u32]) {
+    let p = ck.pats.pat(pat);
+    if p.kind == P_BIND {
+        match ck.pat_extras.try_get(widen_u64(pat)) {
+            Option::Some(x) => r#out.push(x.name),
+            Option::None => {},
+        }
+    } else if p.kind == P_TUPLE || p.kind == P_CTOR {
+        for j in 0..widen_u64(p.kid_count) {
+            pattern_names(in ck, ck.pats.kid(wrapping_add(widen_u64(p.kid_start), j)), inout r#out);
+        }
+    }
+}
+
+fn clause_pattern(in ck: Ck, cl: ClauseRef, i: u64) -> u32 {
+    u32_at(in ck.clause_pats, wrapping_add(widen_u64(cl.pat_start), i))
+}
+
+// A handler clause as the walk reads it.
+copy struct ClauseRef {
+    name: u32,
+    pat_start: u32,
+    pat_count: u32,
+    body: u32
+}
+
+fn clause_of(in ck: Ck, handle: Ex, c: u64) -> ClauseRef {
+    match ck.clauses.try_get(wrapping_add(widen_u64(handle.a), c)) {
+        Option::Some(x) =>
+            ClauseRef {
+                name: x.name,
+                pat_start: x.pat_start,
+                pat_count: x.pat_count,
+                body: x.body
+            },
+        Option::None => ClauseRef { name: NONE32, pat_start: 0, pat_count: 0, body: NONE32 },
+    }
+}
+
+// `local_bindings`: the names bound anywhere inside `e`.
+fn local_names(in ck: Ck, e: u32, inout r#out: ChunkSeq[u32]) {
+    if e == NONE32 {
+        return;
+    }
+    let ex = ck.ex(e);
+    if ex.kind == E_BLOCK {
+        for i in 0..widen_u64(ex.n) {
+            match ck.stmts.try_get(wrapping_add(widen_u64(ex.a), i)) {
+                Option::Some(s) => {
+                    if s.is_let {
+                        pattern_names(in ck, s.pat, inout r#out);
+                    }
+                },
+                Option::None => {},
+            }
+        }
+    } else if ex.kind == E_MATCH {
+        for i in 0..widen_u64(ex.n) {
+            match ck.arms.try_get(wrapping_add(widen_u64(ex.a), i)) {
+                Option::Some(arm) => pattern_names(in ck, arm.pat, inout r#out),
+                Option::None => {},
+            }
+        }
+    } else if ex.kind == E_CLOSURE {
+        let sig = ck.fsig(ex.a);
+        for j in 0..widen_u64(sig.param_count) {
+            r#out.push(ck.param(wrapping_add(widen_u64(sig.param_start), j)).name);
+        }
+    } else if ex.kind == E_HANDLE {
+        for c in 0..widen_u64(ex.n) {
+            let cl = clause_of(in ck, ex, c);
+            for j in 0..widen_u64(cl.pat_count) {
+                pattern_names(in ck, clause_pattern(in ck, cl, j), inout r#out);
+            }
+        }
+        if ex.z != NONE32 {
+            pattern_names(in ck, wrapping_u32(ex.mag & STATE_PATTERN_MASK), inout r#out);
+        }
+    } else if ex.kind == E_FOR {
+        pattern_names(in ck, ex.y, inout r#out);
+    }
+    let mut kids = ChunkSeq::new[u32]();
+    children(in ck, ex, inout kids);
+    for i in 0..kids.len() {
+        local_names(in ck, u32_at(in kids, i), inout r#out);
+    }
+}
+
+// `Walker::propagates` over `e`: a `Trace` operation is performed, or a
+// context bound outside the handler is read.
+fn propagates_in(in ck: Ck, in w: Walk, e: u32, in local: ChunkSeq[u32]) -> bool {
+    if e == NONE32 {
+        return false;
+    }
+    let ex = ck.ex(e);
+    if ex.kind == E_CALL {
+        let callee = ck.ex(ex.x);
+        if callee.kind == E_NAME && is_trace_op(in w.b, callee.x) {
+            return true;
+        }
+    }
+    if ex.kind == E_NAME
+        && !contains(in local, ex.x)
+        && is_exactly(in ck, ex_type(in ck, e), w.b.context)
+    {
+        return true;
+    }
+    let mut kids = ChunkSeq::new[u32]();
+    children(in ck, ex, inout kids);
+    for i in 0..kids.len() {
+        if propagates_in(in ck, in w, u32_at(in kids, i), in local) {
+            return true;
+        }
+    }
+    false
+}
+
+fn propagates(in ck: Ck, in w: Walk, handle: Ex, cl: ClauseRef) -> bool {
+    let mut local = ChunkSeq::new[u32]();
+    for j in 0..widen_u64(cl.pat_count) {
+        pattern_names(in ck, clause_pattern(in ck, cl, j), inout local);
+    }
+    local_names(in ck, cl.body, inout local);
+    propagates_in(in ck, in w, cl.body, in local)
+}
+
+fn row_has_trace(in ck: Ck, in b: Beacon, sig: u32) -> bool {
+    let s = ck.fsig(sig);
+    for i in 0..widen_u64(s.inst_count) {
+        if ck.inst(wrapping_add(widen_u64(s.inst_start), i)).name == b.trace {
+            return true;
+        }
+    }
+    false
+}
+
+// `Walker::pattern`.
+fn walk_pattern(in ck: Ck, inout w: Walk, pat: u32, clause: bool) {
+    let p = ck.pats.pat(pat);
+    if p.kind == P_CTOR && p.name == w.b.span && !clause {
+        match ck.pat_extras.try_get(widen_u64(pat)) {
+            Option::Some(x) => w.add(x.start, x.end, C_SPAN_DESTRUCTURED, K_DESTRUCTURE, 0, 0),
+            Option::None => {},
+        }
+    }
+    if p.kind == P_TUPLE || p.kind == P_CTOR {
+        for j in 0..widen_u64(p.kid_count) {
+            walk_pattern(in ck, inout w, kid_of(in ck, p.kid_start, j), clause);
+        }
+    }
+}
+
+// `dropped_context` for the binding pattern `pat` of a context: a name that
+// `used` does not read, or a wildcard.
+fn context_pattern(in ck: Ck, inout w: Walk, pat: u32, used: bool, wild_kind: u8) {
+    let p = ck.pats.pat(pat);
+    let x = match ck.pat_extras.try_get(widen_u64(pat)) {
+        Option::Some(x) => x,
+        Option::None => return,
+    };
+    if p.kind == P_WILD {
+        w.add(x.start, x.end, C_CONTEXT_DROPPED, wild_kind, NONE32, 0);
+    } else if p.kind == P_BIND && !used {
+        w.add(x.start, x.end, C_CONTEXT_DROPPED, K_DROPPED, x.name, 0);
+    }
+}
+
+// `Walker::block`.
+fn walk_block(in ck: Ck, inout w: Walk, ex: Ex, trace: bool, clause: bool) {
+    for i in 0..widen_u64(ex.n) {
+        let s = match ck.stmts.try_get(wrapping_add(widen_u64(ex.a), i)) {
+            Option::Some(s) => s,
+            Option::None => continue,
+        };
+        if s.value == NONE32 {
+            continue;
+        }
+        let value = ck.ex(s.value);
+        let value_is_context = is_exactly(in ck, ex_type(in ck, s.value), w.b.context);
+        if !s.is_let {
+            if value_is_context {
+                w.add(value.start, value.end, C_CONTEXT_DROPPED, K_DISCARDED, 0, 0);
+            }
+            walk(in ck, inout w, s.value, trace, clause);
+            continue;
+        }
+        let declared = s.ty != NONE32 && is_exactly(in ck, s.ty, w.b.context);
+        if declared || value_is_context {
+            let p = ck.pats.pat(s.pat);
+            if p.kind == P_BIND {
+                let mut used = uses_name(in ck, ex.x, ctx_name(in ck, s.pat));
+                for j in wrapping_add(i, 1)..widen_u64(ex.n) {
+                    match ck.stmts.try_get(wrapping_add(widen_u64(ex.a), j)) {
+                        Option::Some(later) => {
+                            if uses_name(in ck, later.value, ctx_name(in ck, s.pat)) {
+                                used = true;
+                            }
+                        },
+                        Option::None => {},
+                    }
+                }
+                context_pattern(in ck, inout w, s.pat, used, K_WILD);
+            } else {
+                context_pattern(in ck, inout w, s.pat, true, K_WILD);
+            }
+        }
+        walk_pattern(in ck, inout w, s.pat, clause);
+        walk(in ck, inout w, s.value, trace, clause);
+    }
+    walk(in ck, inout w, ex.x, trace, clause);
+}
+
+fn ctx_name(in ck: Ck, pat: u32) -> u32 {
+    match ck.pat_extras.try_get(widen_u64(pat)) {
+        Option::Some(x) => x.name,
+        Option::None => NONE32,
+    }
+}
+
+// `Walker::trace_handler`: E0753 for a `start_child` clause that drops its
+// parent, then E0754 for a nested handler's `current_ctx` or `start_span`
+// clause that does not propagate.
+fn trace_handler(in ck: Ck, inout w: Walk, handle: Ex, nested: bool) {
+    for c in 1..widen_u64(handle.n) {
+        let cl = clause_of(in ck, handle, c);
+        if cl.name == NONE32 {
+            continue;
+        }
+        if ck.ctx.names.spells(cl.name, in OP_START_CHILD.as_bytes()) && cl.pat_count != 0 {
+            let pat = clause_pattern(in ck, cl, PARENT_PARAM);
+            let used = uses_name(in ck, cl.body, ctx_name(in ck, pat));
+            context_pattern(in ck, inout w, pat, used, K_DROPPED);
+        }
+        if nested
+            && (ck.ctx.names.spells(cl.name, in OP_CURRENT_CTX.as_bytes())
+                || ck.ctx.names.spells(cl.name, in OP_START_SPAN.as_bytes()))
+            && !propagates(in ck, in w, handle, cl)
+        {
+            w.add(handle.start, handle.end, C_HANDLER_DROPS, K_HANDLER, cl.name, 0);
+        }
+    }
+}
+
+// `Walker::expr`, with the scope's `trace` (`Trace` is available) and
+// `clause` (inside an operation clause of a `handle Trace`) flags.
+fn walk(in ck: Ck, inout w: Walk, e: u32, trace: bool, clause: bool) {
+    if e == NONE32 || w.declined {
+        return;
+    }
+    let ex = ck.ex(e);
+    let ty = ex_type(in ck, e);
+    if ty != NONE32
+        && mentions(in ck, ty, w.b.span, 0)
+        && !is_exactly(in ck, ty, w.b.span)
+        && ex.kind != E_CLOSURE
+    {
+        w.add(ex.start, ex.end, C_SPAN_LEAVES, K_WRAPPED, ty, 0);
+    }
+    if ex.kind == E_BLOCK {
+        walk_block(in ck, inout w, ex, trace, clause);
+        return;
+    }
+    if ex.kind == E_STRUCT && ex.x == w.b.span && !clause {
+        w.add(ex.start, ex.end, C_SPAN_FORGED, K_LITERAL, 0, 0);
+    }
+    if ex.kind == E_CALL && is_exactly(in ck, ty, w.b.span) && !clause {
+        let callee = ck.ex(ex.x);
+        if !(callee.kind == E_NAME && makes_span(in w.b, callee.x)) {
+            w.add(ex.start, ex.end, C_SPAN_LEAVES, K_CALL, 0, 0);
+        }
+    }
+    if (ex.kind == E_ASSIGN || ex.kind == E_ARRAY_WRITE) && w.has_span && !clause {
+        // `place_in_span` follows the binding's type through projections.
+        if ck.ex(ex.x).kind != E_NAME || ex.kind == E_ARRAY_WRITE {
+            w.declined = true;
+            return;
+        }
+    }
+    if ex.kind == E_FOR {
+        walk_pattern(in ck, inout w, ex.y, clause);
+    }
+    if ex.kind == E_MATCH {
+        for i in 0..widen_u64(ex.n) {
+            match ck.arms.try_get(wrapping_add(widen_u64(ex.a), i)) {
+                Option::Some(arm) => walk_pattern(in ck, inout w, arm.pat, clause),
+                Option::None => {},
+            }
+        }
+    }
+    if ex.kind == E_CLOSURE {
+        walk_closure(in ck, inout w, ex);
+        return;
+    }
+    if ex.kind == E_HANDLE {
+        walk_handle(in ck, inout w, ex, trace, clause);
+        return;
+    }
+    let mut kids = ChunkSeq::new[u32]();
+    children(in ck, ex, inout kids);
+    for i in 0..kids.len() {
+        walk(in ck, inout w, u32_at(in kids, i), trace, clause);
+    }
+}
+
+// A closure: its context parameters must be read; its body is a scope of
+// its own row. A module holding a span declines (captures and results).
+fn walk_closure(in ck: Ck, inout w: Walk, ex: Ex) {
+    if w.has_span {
+        w.declined = true;
+        return;
+    }
+    let sig = ck.fsig(ex.a);
+    for j in 0..widen_u64(sig.param_count) {
+        let p = ck.param(wrapping_add(widen_u64(sig.param_start), j));
+        if is_exactly(in ck, p.ty, w.b.context) && !uses_name(in ck, ex.x, p.name) {
+            w.add(p.start, p.end, C_CONTEXT_DROPPED, K_DROPPED, p.name, 0);
+        }
+    }
+    walk(in ck, inout w, ex.x, row_has_trace(in ck, in w.b, ex.a), false);
+}
+
+// A `handle`: a `Trace` handler checks its clauses and scopes the body and
+// clauses as `Walker::expr` does; any other handler walks everything in the
+// enclosing scope.
+fn walk_handle(in ck: Ck, inout w: Walk, ex: Ex, trace: bool, clause: bool) {
+    if ex.z != NONE32 {
+        walk_pattern(in ck, inout w, wrapping_u32(ex.mag & STATE_PATTERN_MASK), clause);
+        walk(in ck, inout w, ex.z, trace, clause);
+    }
+    let ret = clause_of(in ck, ex, RETURN_CLAUSE);
+    for j in 0..widen_u64(ret.pat_count) {
+        walk_pattern(in ck, inout w, clause_pattern(in ck, ret, j), clause);
+    }
+    if ex.y != w.b.trace {
+        walk(in ck, inout w, ex.x, trace, clause);
+        walk(in ck, inout w, ret.body, trace, clause);
+        for c in 1..widen_u64(ex.n) {
+            let cl = clause_of(in ck, ex, c);
+            for j in 0..widen_u64(cl.pat_count) {
+                walk_pattern(in ck, inout w, clause_pattern(in ck, cl, j), clause);
+            }
+            walk(in ck, inout w, cl.body, trace, clause);
+        }
+        return;
+    }
+    trace_handler(in ck, inout w, ex, trace);
+    walk(in ck, inout w, ex.x, true, false);
+    walk(in ck, inout w, ret.body, trace, clause);
+    for c in 1..widen_u64(ex.n) {
+        walk(in ck, inout w, clause_of(in ck, ex, c).body, trace, true);
+    }
+}
+
+// ----- rendering -------------------------------------------------------------
+
+fn code_text(code: u8) -> Str {
+    if code == C_SPAN_LEAVES {
+        CODE_LEAVES
+    } else if code == C_SPAN_FORGED {
+        CODE_FORGED
+    } else if code == C_SPAN_DESTRUCTURED {
+        CODE_DESTRUCTURED
+    } else if code == C_CONTEXT_DROPPED {
+        CODE_DROPPED
+    } else {
+        CODE_HANDLER
+    }
+}
+
+fn help_text(kind: u8) -> Str {
+    if kind == K_RESULT {
+        HELP_RESULT
+    } else if kind == K_PARAM {
+        HELP_PARAM
+    } else if kind == K_WRAPPED {
+        HELP_WRAPPED
+    } else if kind == K_CALL {
+        HELP_CALL
+    } else if kind == K_LITERAL {
+        HELP_LITERAL
+    } else if kind == K_DESTRUCTURE {
+        HELP_DESTRUCTURE
+    } else if kind == K_DROPPED {
+        HELP_DROPPED
+    } else if kind == K_DISCARDED {
+        HELP_DISCARDED
+    } else if kind == K_WILD {
+        HELP_WILD
+    } else {
+        HELP_HANDLER
+    }
+}
+
+fn put_name(in ck: Ck, inout d: Diags, sym: u32) {
+    if sym == NONE32 {
+        d.text.extend(in WILD_NAME.as_bytes());
+    } else {
+        ck.ctx.names.write(sym, inout d.text);
+    }
+}
+
+fn put_message(in ck: Ck, inout d: Diags, r: Row) {
+    if r.kind == K_RESULT {
+        d.text.extend(in MSG_QUOTE.as_bytes());
+        put_name(in ck, inout d, r.a);
+        d.text.extend(in MSG_QUOTE.as_bytes());
+        d.text.extend(in MSG_RESULT_TAIL.as_bytes());
+    } else if r.kind == K_PARAM {
+        d.text.extend(in MSG_PARAM_HEAD.as_bytes());
+        put_name(in ck, inout d, r.a);
+        d.text.extend(in MSG_PARAM_MID.as_bytes());
+        put_name(in ck, inout d, r.b);
+        d.text.extend(in MSG_PARAM_TAIL.as_bytes());
+    } else if r.kind == K_WRAPPED {
+        d.text.extend(in MSG_WRAPPED_HEAD.as_bytes());
+        display(in ck.ctx.types, in ck.ctx.names, r.a, inout d.text);
+        d.text.extend(in MSG_WRAPPED_TAIL.as_bytes());
+    } else if r.kind == K_CALL {
+        d.text.extend(in MSG_CALL.as_bytes());
+    } else if r.kind == K_LITERAL {
+        d.text.extend(in MSG_LITERAL.as_bytes());
+    } else if r.kind == K_DESTRUCTURE {
+        d.text.extend(in MSG_DESTRUCTURE.as_bytes());
+    } else if r.kind == K_DROPPED {
+        d.text.extend(in MSG_DROPPED_HEAD.as_bytes());
+        put_name(in ck, inout d, r.a);
+        d.text.extend(in MSG_DROPPED_TAIL.as_bytes());
+    } else if r.kind == K_DISCARDED {
+        d.text.extend(in MSG_DISCARDED.as_bytes());
+    } else if r.kind == K_WILD {
+        d.text.extend(in MSG_WILD.as_bytes());
+    } else {
+        d.text.extend(in MSG_HANDLER_HEAD.as_bytes());
+        put_name(in ck, inout d, r.a);
+        d.text.extend(in MSG_HANDLER_TAIL.as_bytes());
+    }
+}
+
+fn same(a: Row, b: Row) -> bool {
+    a.start == b.start
+        && a.end == b.end
+        && a.code == b.code
+        && a.kind == b.kind
+        && a.a == b.a
+        && a.b == b.b
+}
+
+// Whether row `i` sorts before row `j`: (start, end, code), then insertion
+// order.
+fn before(in rows: ChunkSeq[Row], i: u64, j: u64) -> bool {
+    let a = row_at(in rows, i);
+    let b = row_at(in rows, j);
+    if a.start != b.start {
+        return a.start < b.start;
+    }
+    if a.end != b.end {
+        return a.end < b.end;
+    }
+    if a.code != b.code {
+        return a.code < b.code;
+    }
+    i < j
+}
+
+fn render(in ck: Ck, in rows: ChunkSeq[Row]) -> Diags {
+    let mut d = diags_new();
+    let mut previous = Row { start: 0, end: 0, code: 0, kind: NO_KIND, a: 0, b: 0 };
+    let mut prev_index = NONE64;
+    loop {
+        let mut best = NONE64;
+        for i in 0..rows.len() {
+            if prev_index != NONE64 && !before(in rows, prev_index, i) {
+                continue;
+            }
+            if best == NONE64 || before(in rows, i, best) {
+                best = i;
+            }
+        }
+        if best == NONE64 {
+            break;
+        }
+        prev_index = best;
+        let r = row_at(in rows, best);
+        if previous.kind != NO_KIND && same(previous, r) {
+            continue;
+        }
+        previous = r;
+        let code_start = d.open(in code_text(r.code));
+        let msg_start = d.text.len();
+        put_message(in ck, inout d, r);
+        d.close(code_start, msg_start, in help_text(r.kind), r.start, r.end);
+    }
+    d
+}
+
+// A row kind no diagnostic has (the start of the dedup).
+const NO_KIND: u8 = 255;
+
+// The rows of the module's `Trace` rules, or none when the walk declines.
+// `user` marks the checker parameters that are the source's.
+pub fn trace_rows(in ck: Ck, in user: ChunkSeq[u8]) -> Option[Diags] {
+    let b = beacon_of(in ck);
+    if b.trace == NONE32 || b.span == NONE32 || b.context == NONE32 || b.start_span == NONE32 {
+        return Option::None;
+    }
+    // A labeled instance names its operations `t::op` or `t.op`.
+    for i in 0..ck.insts.len() {
+        let inst = ck.inst(i);
+        if inst.name == b.trace && inst.label != 0 {
+            return Option::None;
+        }
+    }
+    // An ADT field that stores a span is E0750 at the item's span.
     for i in 0..ck.ctx.world.adts.len() {
         let adt = ck.ctx.world.adt(wrapping_u32(i));
-        if adt.name == b.span || adt.name == b.context {
+        if adt.name == b.span {
             continue;
         }
         for v in 0..widen_u64(adt.vn) {
             let variant = ck.ctx.world.variant(wrapping_add(widen_u64(adt.va), v));
             for f in 0..widen_u64(variant.fc) {
                 let field = ck.ctx.world.field(wrapping_add(widen_u64(variant.fa), f));
-                if mentions(in ck, field.ty, b.span, 0) || mentions(in ck, field.ty, b.context, 0) {
-                    return true;
+                if mentions(in ck, field.ty, b.span, 0) {
+                    return Option::None;
                 }
-            }
-        }
-    }
-    // User parameters: a span only as a parameter of exactly its type; a
-    // context never (E0753 when it is not read).
-    for i in 0..ck.params.len() {
-        if i >= user.len() || u8_at(in user, i) == 0 {
-            continue;
-        }
-        let p = ck.param(i);
-        if mentions(in ck, p.ty, b.context, 0) {
-            return true;
-        }
-        if mentions(in ck, p.ty, b.span, 0) && !is_exactly(in ck, p.ty, b.span) {
-            return true;
-        }
-    }
-    // Declared results of the checked functions (E0750).
-    for i in 0..ck.checked_functions.len() {
-        if let Option::Some(f) = ck.checked_functions.try_get(i) {
-            let sig = ck.fsig(f.signature);
-            if mentions(in ck, sig.result, b.span, 0) || mentions(in ck, sig.result, b.context, 0) {
-                return true;
             }
         }
     }
     let mut has_span = false;
     for i in 0..ck.exs.len() {
-        let ty = ex_type(in ck, wrapping_u32(i));
-        if is_exactly(in ck, ty, b.span) {
+        if is_exactly(in ck, ex_type(in ck, wrapping_u32(i)), b.span) {
             has_span = true;
         }
     }
-    for i in 0..ck.exs.len() {
-        let ex = ck.ex(wrapping_u32(i));
-        let ty = ex_type(in ck, wrapping_u32(i));
-        if ex.kind == E_HANDLE && ex.y == b.trace {
-            // E0754 and the clause rules of a `handle Trace`.
-            return true;
+    for i in 0..ck.params.len() {
+        if i < user.len() && u8_at(in user, i) != 0 && mentions(in ck, ck.param(i).ty, b.span, 0) {
+            has_span = true;
         }
-        if ex.kind == E_HANDLE && has_span {
-            // A handler beside a span: its clauses may finish or wrap it.
-            return true;
+    }
+    let mut w = Walk { b: b, rows: ChunkSeq::new[Row](), has_span: has_span, declined: false };
+    for i in 0..ck.checked_functions.len() {
+        let f = match ck.checked_functions.try_get(i) {
+            Option::Some(f) => f,
+            Option::None => continue,
+        };
+        let sig = ck.fsig(f.signature);
+        if mentions(in ck, sig.result, w.b.span, 0) {
+            w.add(f.start, f.end, C_SPAN_LEAVES, K_RESULT, sig.name, 0);
         }
-        if ex.kind == E_CLOSURE && has_span {
-            // A closure that captures or returns a span (E0750).
-            return true;
-        }
-        if (ex.kind == E_ASSIGN || ex.kind == E_ARRAY_WRITE) && has_span {
-            // An assignment into a span (E0751).
-            let place = ck.ex(ex.x);
-            if place.kind != E_NAME {
-                return true;
+        for j in 0..widen_u64(sig.param_count) {
+            let at = wrapping_add(widen_u64(sig.param_start), j);
+            if at >= user.len() || u8_at(in user, at) == 0 {
+                continue;
+            }
+            let p = ck.param(at);
+            if mentions(in ck, p.ty, w.b.span, 0) && !is_exactly(in ck, p.ty, w.b.span) {
+                w.add(p.start, p.end, C_SPAN_LEAVES, K_PARAM, p.name, sig.name);
             }
         }
-        if ty == NONE32 {
+        if f.body == NONE32 {
             continue;
         }
-        if mentions(in ck, ty, b.context, 0) {
-            return true;
-        }
-        if is_exactly(in ck, ty, b.span) {
-            let plain = ex.kind == E_NAME || (ex.kind == E_CALL && starts_span(in ck, b, ex.x));
-            if !plain {
-                return true;
+        for j in 0..widen_u64(sig.param_count) {
+            let at = wrapping_add(widen_u64(sig.param_start), j);
+            if at >= user.len() || u8_at(in user, at) == 0 {
+                continue;
             }
-        } else if mentions(in ck, ty, b.span, 0) {
-            // A value wrapping a span (E0750).
-            return true;
+            let p = ck.param(at);
+            if is_exactly(in ck, p.ty, w.b.context) && !uses_name(in ck, f.body, p.name) {
+                w.add(p.start, p.end, C_CONTEXT_DROPPED, K_DROPPED, p.name, 0);
+            }
         }
+        walk(in ck, inout w, f.body, row_has_trace(in ck, in w.b, f.signature), false);
     }
-    // A pattern naming `ActiveSpan` destructures one (E0752).
-    for i in 0..ck.pats.pats.len() {
-        let pat = ck.pats.pat(wrapping_u32(i));
-        if pat.kind == P_CTOR && pat.name == b.span {
-            return true;
-        }
+    if w.declined {
+        return Option::None;
     }
-    false
+    Option::Some(render(in ck, in w.rows))
 }

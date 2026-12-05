@@ -2594,27 +2594,40 @@ fn ownership_programs_certify() {
     }
 }
 
-/// `Trace` programs: the source and whether the Vesper chain certifies it. The
-/// chain answers a module that names `Trace` only when none of the trace rules
-/// (E0750-E0754) can fire; the rest stay declined, so a failing program never
-/// certifies.
+/// `Trace` programs: the source and whether the front end follows it. The
+/// chain answers a module that names `Trace` with `post-checks` when the walk
+/// of the Beacon rules (E0750-E0754) follows every construct: the rules'
+/// diagnostics then join the world's in `post_checks_from_source`
+/// (tests/self_host_check_post_checks.rs compares those with Rust). A module
+/// the walk cannot follow stays declined as `trace`.
 const TRACE_SOURCES: &[(&str, bool)] = &[
     (
         "fn finish(sink s: ActiveSpan) -> u64 eff [Trace] { Trace::emit_ok(sink s, 1); 1 } fn main() -> u64 eff [Trace] { let s = Trace::start_span(1, \"a\"); finish(sink s) }",
         true,
     ),
+    // The wrapped span is never finished: the ownership walk declines first.
     (
         "fn main() -> u64 eff [Trace] { let s = Trace::start_span(1, \"a\"); let w = Option::Some(s); 0 }",
         false,
     ),
     (
         "fn main() -> u64 eff [Trace] { let c = Trace::current_ctx(); 0 }",
+        true,
+    ),
+    // A span stored in an ADT is E0750 at the item's span: not followed.
+    (
+        "linear struct Hold { s: ActiveSpan } fn main() -> u64 eff [Trace] { 0 }",
+        false,
+    ),
+    // A closure beside a span: its captures and result are not followed.
+    (
+        "fn main() -> u64 eff [Trace] { let s = Trace::start_span(1, \"a\"); let f = |x: u64| x; Trace::emit_ok(sink s, f(1)); 0 }",
         false,
     ),
 ];
 
 #[test]
-fn trace_programs_certify_only_when_no_rule_can_fire() {
+fn trace_programs_reach_post_checks_only_when_the_rules_are_followed() {
     let mut tally = Tally::default();
     for (i, (source, certified)) in TRACE_SOURCES.iter().enumerate() {
         let name = format!("trace {i}");
@@ -2635,13 +2648,10 @@ fn trace_programs_certify_only_when_no_rule_can_fire() {
             let source = std::fs::read_to_string(&path).unwrap();
             let answer = vesper(&source);
             let certified = answer == Answer::Declined(CERTIFIED.into());
-            // Only the rejecting fixtures are failing programs.
-            assert!(
-                dir == "accept" || !certified,
-                "{}: certified a failing program",
-                path.display()
-            );
-            if path.file_name().is_some_and(|n| n == "nested_calls.ves") {
+            if path
+                .file_name()
+                .is_some_and(|n| n == "nested_calls.ves" || n == "with_parent.ves")
+            {
                 assert!(certified, "{}: {answer:?}", path.display());
             }
         }
