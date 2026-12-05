@@ -3006,6 +3006,48 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_suspends_inside_try_operands() {
+    // A suspension inside the operand of `?`: the operand's value waits in
+    // the frame, `?` runs when the generator resumes, and an error fuses it
+    // (the probe pass types the saved operand).
+    const FIXTURE: &str = include_str!("../../../tests/fixtures/lean_extract/generator_try.ves");
+    const PROBE_ENTRY: &str = "fn main() -> u64 {";
+    const PROBE_TOTAL: u64 = 20 + 21 + 20 + 1;
+    let source = FIXTURE.replace(PROBE_ENTRY, "fn total() -> u64 {")
+        + &format!(
+            "\npub fn main() -> u64 {{ if total() == {PROBE_TOTAL} {{ 42 }} else {{ 0 }} }}\n"
+        );
+    with_large_stack(move || {
+        let component = build_std("try-operand-across-suspension", &[], &source);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the try-operand generator"),
+            PROBE_OK
+        );
+    });
+}
+
+#[test]
+fn stage2_runs_generators_over_labeled_rows() {
+    // Labeled effect rows on a generator (`left: Read`, `flag: Fail[bool]`):
+    // each handler answers the operation the frame resumes under its label.
+    const FIXTURE: &str =
+        include_str!("../../../tests/fixtures/lean_extract/generator_labeled_row.ves");
+    const PROBE_ENTRY: &str = "fn main() -> i64 {";
+    const PROBE_TOTAL: i64 = 42;
+    let source = FIXTURE.replace(PROBE_ENTRY, "fn total() -> i64 {")
+        + &format!(
+            "\npub fn main() -> u64 {{ if total() == {PROBE_TOTAL} {{ 42 }} else {{ 0 }} }}\n"
+        );
+    with_large_stack(move || {
+        let component = build_std("labeled-row-generators", &[], &source);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the labeled-row generators"),
+            PROBE_OK
+        );
+    });
+}
+
+#[test]
 fn stage2_inlines_generators_with_borrowed_parameters() {
     // A generator that borrows a sequence keeps no frame: its consumer's
     // `for` loop runs the generator's body with each `yield` as the loop body

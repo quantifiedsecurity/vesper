@@ -1,6 +1,6 @@
 use self::{
-    Ast, AdtNode, FieldNode, GenericNode, VariantNode, list_len, list_at, type_at, TYPE_NAMED,
-    TYPE_TUPLE, TYPE_FUNCTION
+    Ast, AdtNode, TypeNode, FieldNode, GenericNode, VariantNode, list_len, list_at, type_at,
+    TYPE_NAMED, TYPE_TUPLE, TYPE_FUNCTION
 };
 use self::generators::{AFFINE_AST_MODE, LINEAR_AST_MODE, NO_AST_MODE};
 use self::lower::{integer_fold_bounds};
@@ -8,6 +8,10 @@ use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 
 const COPY_AST_MODE: u8 = 0;
+// The `copy` types the prelude declares, which a module does not redeclare
+// (check-collect `PRELUDE`).
+const PRELUDE_ERROR_TYPE: Str = "RuntimeError";
+const PRELUDE_OVERFLOW_TYPE: Str = "ArithOverflow";
 // The `mode` word of a function type: 0 for `copy fn`.
 const COPY_FUNCTION_MODE: u32 = 0;
 const CHUNK_SEQ_TYPE: Str = "ChunkSeq";
@@ -238,6 +242,10 @@ fn copy_capture_type(in ast: Ast, generics: u32, id: u32, records: bool) -> bool
     if t.kind == TYPE_FUNCTION {
         return t.d == COPY_FUNCTION_MODE;
     }
+    // `Option` and `Result` of copy captures are copy (prelude `copy enum`s).
+    if records && t.kind == TYPE_NAMED && t.b != 0 {
+        return copy_sum_type(in ast, generics, t);
+    }
     if t.kind != TYPE_NAMED || t.b != 0 {
         return false;
     }
@@ -260,7 +268,21 @@ fn copy_capture_type(in ast: Ast, generics: u32, id: u32, records: bool) -> bool
             || text == "i128"
             || text == "u128"
             || integer_fold_bounds(in text).is_some());
-    scalar || (records && local_copy_adt(in ast, t.a))
+    let prelude = ok
+        && (text == PRELUDE_ERROR_TYPE || text == PRELUDE_OVERFLOW_TYPE)
+        && !declared_adt(in ast, t.a);
+    scalar || prelude || (records && local_copy_adt(in ast, t.a))
+}
+
+fn declared_adt(in ast: Ast, name: u32) -> bool {
+    for i in 0..ast.adts.len() {
+        if let Option::Some(decl) = ast.adts.get(idx_from_raw[AdtNode](wrapping_u32(i))) {
+            if decl.name == name {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn local_copy_adt(in ast: Ast, name: u32) -> bool {
@@ -302,6 +324,27 @@ fn copy_variants(in ast: Ast, variants: u32, generics: u32) -> bool {
             {
                 return false;
             }
+        }
+    }
+    true
+}
+
+const OPTION_SUM_TYPE: Str = "Option";
+const RESULT_SUM_TYPE: Str = "Result";
+
+// An `Option` or `Result` whose arguments are copy captures: the generic copy
+// types a frame holds (both are prelude `copy enum`s when their arguments are
+// copy), as a local or the saved operand of a `?` that follows a suspension.
+fn copy_sum_type(in ast: Ast, generics: u32, t: TypeNode) -> bool {
+    let mut name = String::new();
+    let ok = ast.names.resolve_into(symbol_from_id(t.a), inout name);
+    let text = name.as_str();
+    if !ok || !(text == OPTION_SUM_TYPE || text == RESULT_SUM_TYPE) {
+        return false;
+    }
+    for i in 0..list_len(in ast, t.b) {
+        if !copy_capture_type(in ast, generics, list_at(in ast, t.b, i), true) {
+            return false;
         }
     }
     true
