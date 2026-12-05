@@ -21,7 +21,7 @@
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{EffNode, TyKind, Types};
 use @vesper/check-data::util::{inc32, n32, u64_at, w};
-use @vesper/check-data::world::{Adt, EffectRow, Field, Variant, World, set_by_symbol};
+use @vesper/check-data::world::{Adt, EffectRow, Field, Generic, Variant, World, set_by_symbol};
 use @vesper/ffi-lowering::{
     BODY_CALL_DIRECT, BODY_CALL_INDIRECT, BODY_CALL_OTHER, BODY_CALL_SHARED, S, Sh, Sp, body_apple,
     body_call, body_signature, body_os_error, find_ge, find_gh, find_gs, generate, read_library,
@@ -41,6 +41,7 @@ const NONE64: u64 = 18446744073709551615;
 const X_LITERAL: u8 = 1;
 const X_NAME: u8 = 2;
 const X_CALL: u8 = 11;
+const X_FIELD: u8 = 5;
 
 // @vesper/ffi-lowering's type node kinds (`TK_*`).
 const TK_NAMED: u8 = 0;
@@ -70,6 +71,18 @@ const INVALID_FIELD: Str = "raw";
 // (`types::const_function_name`): `const$FfiConst$Lib$NAME`.
 const CONST_FUNCTION_PREFIX: Str = "const$FfiConst$";
 const CONST_FUNCTION_SEPARATOR: u8 = 36;
+// The generated `Pinned[T] { data: ChunkSeq[T] }` and its `address` method
+// (`ffi_lowering::types`), and the receiver every method names.
+const PINNED_TYPE: Str = "Pinned";
+const PINNED_GENERIC: Str = "T";
+const PINNED_FIELD: Str = "data";
+const PINNED_ADDRESS_METHOD: Str = "address";
+const CHUNK_SEQ_TYPE: Str = "ChunkSeq";
+const SELF_PARAM: Str = "self";
+// `ParamInfo.pass` of an `in` parameter.
+const PASS_IN: u8 = 0;
+// A method call receiver's pass when none is written (`field_receiver`).
+const RECEIVER_PASS_UNWRITTEN: u64 = 0;
 // A collected function without a source body (`ast_none()`).
 const NO_BODY: u32 = 4294967295;
 const SLICE_TYPE: Str = "Slice";
@@ -335,6 +348,9 @@ pub fn add_foreign_decls(inout cp: CollectedProgram, inout f: Foreign) {
         draft_field(inout d, handle_field, word);
         push_adt(inout cp.world, name, mode, false, in d);
     }
+    if f.st.pinned {
+        add_pinned(inout cp);
+    }
     // `ForeignInvalid { raw: u64 }`, when a result is validated.
     if f.st.invalid {
         let name = cp.names.intern(in INVALID_TYPE.as_bytes());
@@ -402,7 +418,85 @@ pub fn add_foreign_decls(inout cp: CollectedProgram, inout f: Foreign) {
         cp.world.effects.push(EffectRow { name: ename, linear: true });
         set_by_symbol(inout cp.world.effect_by_name, ename, inc32(eidx));
     }
+    if f.st.pinned {
+        add_pinned_address(inout cp);
+    }
     add_const_functions(inout cp, in f);
+}
+
+// `linear struct Pinned[T: linear] { data: ChunkSeq[T] }`
+// (`types::Generated::append`), a buffer pinned for a call.
+fn add_pinned(inout cp: CollectedProgram) {
+    let name = cp.names.intern(in PINNED_TYPE.as_bytes());
+    let t_gen = cp.names.intern(in PINNED_GENERIC.as_bytes());
+    let seq_sym = cp.names.intern(in CHUNK_SEQ_TYPE.as_bytes());
+    let element = cp.types.named0(t_gen);
+    let mut args = ChunkSeq::new[u32]();
+    args.push(element);
+    let seq = cp.types.named(seq_sym, in args);
+    let data = cp.names.intern(in PINNED_FIELD.as_bytes());
+    let ga = n32(cp.world.generics.len());
+    cp.world.generics.push(Generic { name: t_gen, bound: MODE_LINEAR, row: false });
+    let fa = n32(cp.world.fields.len());
+    cp.world.fields.push(Field { name: data, ty: seq, modality: FIELD_INHERITS_MODE });
+    let va = n32(cp.world.variants.len());
+    cp.world.variants.push(Variant { name: name, fa: fa, fc: 1, named: true });
+    let idx = n32(cp.world.adts.len());
+    cp.world.adts.push(Adt {
+        name: name,
+        mode: MODE_LINEAR,
+        ga: ga,
+        gn: 1,
+        va: va,
+        vn: 1,
+        is_enum: false,
+        tile: 0,
+        span_zero: true
+    });
+    set_by_symbol(inout cp.world.by_name, name, inc32(idx));
+}
+
+// `impl[T: linear] Pinned[T] { fn address(in self) -> u64 }`: the call
+// lowers to the buffer's address (`PINNED_ADDRESS`), so it has no body.
+fn add_pinned_address(inout cp: CollectedProgram) {
+    let adt = cp.names.intern(in PINNED_TYPE.as_bytes());
+    let t_gen = cp.names.intern(in PINNED_GENERIC.as_bytes());
+    let method = cp.names.intern(in PINNED_ADDRESS_METHOD.as_bytes());
+    let name = join_path(inout cp.names, adt, method);
+    let mut args = ChunkSeq::new[u32]();
+    args.push(cp.types.named0(t_gen));
+    let pinned_ty = cp.types.named(adt, in args);
+    let ga = n32(cp.fn_generics.len());
+    cp.fn_generics.push(Generic { name: t_gen, bound: MODE_LINEAR, row: false });
+    let pa = n32(cp.params.len());
+    cp.params.push(ParamInfo {
+        name: cp.names.intern(in SELF_PARAM.as_bytes()),
+        pass: PASS_IN,
+        ty: pinned_ty,
+        surface_index: NONE32,
+        start: 0,
+        end: 0
+    });
+    let result = cp.types.named0(cp.names.intern(in HANDLE_WORD.as_bytes()));
+    let es = ChunkSeq::new[EffNode]();
+    let no_args = ChunkSeq::new[u32]();
+    let effects = cp.types.mk_row(in es, in no_args, 0);
+    cp.fns.push(FnInfo {
+        name: name,
+        fip: false,
+        ga: ga,
+        gn: 1,
+        pa: pa,
+        pn: 1,
+        result: result,
+        effects: effects,
+        mod_idx: 0,
+        body: NO_BODY,
+        start: 0,
+        end: 0,
+        inst: 0,
+        thunk: 0
+    });
 }
 
 // The function of each `.vsys` constant, after the effects
@@ -564,6 +658,9 @@ pub fn define_foreign_consts(inout a: Ast, inout names: Names, in f: Foreign) {
             Ex { kind: X_CALL, s0: e.s0, s1: e.s1, a: callee, b: 0, c: 0, n: 0, m: 0, x: 0 }
         );
     }
+    if f.st.pinned {
+        define_pinned_address(inout a, inout names, inout next_span);
+    }
     for k in 0..f.order.len() {
         let lib = f.st.lib(u64_at(in f.order, k));
         let rows = sorted_consts(in f.st, lib.const_start, lib.const_count);
@@ -602,6 +699,64 @@ pub fn define_foreign_consts(inout a: Ast, inout names: Names, in f: Foreign) {
                 a.fns.try_set(fi, fr);
             }
         }
+    }
+}
+
+// `fn address(in self) -> u64 { self.address() }` of the generated
+// `Pinned[T]` (`types::pinned_impl`): the call lowers to the buffer's
+// address (`PINNED_ADDRESS`), so the body only has to type. Its expressions
+// take the next spans past every source span.
+fn define_pinned_address(inout a: Ast, inout names: Names, inout next_span: u64) {
+    let adt = names.intern(in PINNED_TYPE.as_bytes());
+    let method = names.intern(in PINNED_ADDRESS_METHOD.as_bytes());
+    let name = join_path(inout names, adt, method);
+    for fi in 0..a.fns.len() {
+        let mut fr = a.function(fi);
+        if fr.name != name || fr.has_body {
+            continue;
+        }
+        let receiver = a.exs.len();
+        a.exs.push(Ex {
+            kind: X_NAME,
+            s0: next_span,
+            s1: next_span,
+            a: w(names.intern(in SELF_PARAM.as_bytes())),
+            b: 0,
+            c: 0,
+            n: 0,
+            m: 0,
+            x: 0
+        });
+        next_span = wrapping_add(next_span, 1);
+        let callee = a.exs.len();
+        a.exs.push(Ex {
+            kind: X_FIELD,
+            s0: next_span,
+            s1: next_span,
+            a: receiver,
+            b: w(method),
+            c: RECEIVER_PASS_UNWRITTEN,
+            n: 0,
+            m: 0,
+            x: 0
+        });
+        next_span = wrapping_add(next_span, 1);
+        let body = a.exs.len();
+        a.exs.push(Ex {
+            kind: X_CALL,
+            s0: next_span,
+            s1: next_span,
+            a: callee,
+            b: 0,
+            c: 0,
+            n: 0,
+            m: 0,
+            x: 0
+        });
+        next_span = wrapping_add(next_span, 1);
+        fr.has_body = true;
+        fr.body = body;
+        a.fns.try_set(fi, fr);
     }
 }
 

@@ -1,0 +1,456 @@
+// The foreign range registry of pinned buffers (#5959), defined into the
+// module where the walk defines it (`ffi_lowering::native::Codegen::
+// foreign_range_helpers`): a lock, the head of a linked list of
+// `(start, end, next)` nodes, and the two functions that keep the list,
+// `__vesper_foreign_register(addr, bytes, align)` and
+// `__vesper_foreign_unregister(addr, bytes)`. A `Pinned[T]` registers its
+// buffer's range when it is built and unregisters it when it is taken
+// apart (`data_into`, `bind_ir`), so a range that overlaps a live one
+// traps.
+
+use @vesper/cranelift::{
+    Builder, DataId, FuncId, FuncRef, Module, SigId, Value, append_block_param, arch_riscv64, cc_ne,
+    append_block_params_for_function_params, block_param, builder_new, call_conv_default, cc_eq,
+    cc_ult, create_block, data_align, data_define, data_new, declare_data, declare_function,
+    define_data, define_function, import_data, import_data_colocated, import_function,
+    import_function_colocated, ins_atomic_cas, ins_atomic_store, ins_band, ins_brif0, ins_call,
+    ins_global_value, ins_iadd, ins_iadd_imm, ins_icmp, ins_icmp_imm, ins_iconst, ins_imul,
+    ins_imul_imm, ins_jump, ins_jump0, ins_load, ins_return, ins_store, ins_trap, ins_trapnz,
+    ins_trapz, ins_uadd_overflow, ins_umul_overflow, ins_umulhi, inst_result, isa_triple_arch,
+    linkage_import, linkage_local, linkage_preemptible, mem_trusted, module_get_function,
+    module_jit, module_kind, module_pointer_type, seal_all_blocks, sig_new, sig_param, sig_return,
+    switch_to_block, trap_user, ty_i64, vals1, vals2
+};
+
+const LOCK_SYMBOL: Str = "__vesper_foreign_lock";
+const HEAD_SYMBOL: Str = "__vesper_foreign_head";
+const REGISTER_SYMBOL: Str = "__vesper_foreign_register";
+const UNREGISTER_SYMBOL: Str = "__vesper_foreign_unregister";
+const MALLOC_SYMBOL: Str = "malloc";
+const FREE_SYMBOL: Str = "free";
+// `ffi::MAPPING_ALLOC_TRAP`: the user trap an overlap, an allocation
+// failure or a misaligned or wrapping range takes.
+const RANGE_TRAP: u32 = 8;
+// A node: its start, its end and the next node's address.
+const RANGE_START: i32 = 0;
+const RANGE_END: i32 = 8;
+const RANGE_NEXT: i32 = 16;
+const RANGE_NODE_BYTES: i64 = 24;
+// `RANGE_NEXT` as the immediate of `iadd_imm`.
+const RANGE_NEXT_OFFSET: i64 = 16;
+// The lock and the head are one word each, word aligned.
+const WORD_BYTES: u64 = 8;
+// `register`'s parameters (address, bytes, alignment) and `unregister`'s.
+const REGISTER_PARAMS: u32 = 3;
+const UNREGISTER_PARAMS: u32 = 2;
+// The lock word: free, then held.
+const LOCK_FREE: i64 = 0;
+const LOCK_HELD: i64 = 1;
+
+pub copy struct RangeHelpers {
+    pub register: u32,
+    pub unregister: u32,
+}
+
+// What `foreign_range_helpers` answers: the two functions, or none when a
+// definition failed (the module's error says why).
+pub copy struct RangeAnswer {
+    pub ok: bool,
+    pub helpers: RangeHelpers,
+}
+
+fn range_none() -> RangeAnswer {
+    RangeAnswer { ok: false, helpers: RangeHelpers { register: 0, unregister: 0 } }
+}
+
+fn range_sig(inout m: Module, params: u32) -> SigId eff [Ffi[Cranelift]] {
+    let sig = sig_new(inout m, call_conv_default());
+    for _ in 0..params {
+        sig_param(inout m, sig, ty_i64());
+    }
+    sig
+}
+
+fn range_libc(inout m: Module, in name: Slice[u8], returns: bool) -> FuncId eff [Ffi[Cranelift]] {
+    let sig = sig_new(inout m, call_conv_default());
+    sig_param(inout m, sig, ty_i64());
+    if returns {
+        sig_return(inout m, sig, ty_i64());
+    }
+    declare_function(inout m, in name, linkage_import(), sig)
+}
+
+// A data object of one zeroed word.
+fn range_word(
+    inout m: Module,
+    in name: Slice[u8],
+    linkage: u32
+) -> Option[DataId] eff [Ffi[Cranelift]] {
+    let id = declare_data(inout m, in name, linkage, true);
+    let mut d = match data_new() {
+        Some(d) => d,
+        None => return None,
+    };
+    let mut zeros: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    zeros.resize(WORD_BYTES, 0);
+    data_align(inout d, WORD_BYTES);
+    data_define(inout d, in zeros.as_slice());
+    if !define_data(inout m, id, sink d) {
+        return None;
+    }
+    Some(id)
+}
+
+// The data object `id` in `b`: colocated unless the module is a JIT's.
+fn range_data(inout b: Builder, in m: Module, id: DataId, jit: bool) -> Value eff [Ffi[Cranelift]] {
+    let gv = if jit {
+        import_data_colocated(inout b, in m, id, false)
+    } else {
+        import_data(inout b, in m, id)
+    };
+    ins_global_value(inout b, module_pointer_type(in m), gv)
+}
+
+fn range_import(
+    inout b: Builder,
+    inout m: Module,
+    id: FuncId,
+    jit: bool
+) -> FuncRef eff [Ffi[Cranelift]] {
+    if jit {
+        import_function_colocated(inout b, inout m, id, false)
+    } else {
+        import_function(inout b, inout m, id)
+    }
+}
+
+// Spin on the lock: `atomic_cas(lock, 0, 1)` until it reads 0. Leaves the
+// builder in the `locked` block.
+fn range_lock(inout b: Builder, lock: Value) eff [Ffi[Cranelift]] {
+    let spin = create_block(inout b);
+    let locked = create_block(inout b);
+    ins_jump0(inout b, spin);
+    switch_to_block(inout b, spin);
+    let zero = ins_iconst(inout b, ty_i64(), LOCK_FREE);
+    let one = ins_iconst(inout b, ty_i64(), LOCK_HELD);
+    let old = ins_atomic_cas(inout b, mem_trusted(), lock, zero, one);
+    ins_brif0(inout b, old, spin, locked);
+    switch_to_block(inout b, locked);
+}
+
+fn range_unlock(inout b: Builder, lock: Value) eff [Ffi[Cranelift]] {
+    let zero = ins_iconst(inout b, ty_i64(), LOCK_FREE);
+    ins_atomic_store(inout b, mem_trusted(), zero, lock);
+}
+
+// `foreign_range_helpers`: the two helpers declared in the module, defined
+// at the first use. `register` and `unregister` are found when both are
+// declared already.
+pub fn foreign_range_helpers(inout m: Module) -> RangeAnswer eff [Ffi[Cranelift]] {
+    let found_register = module_get_function(inout m, in REGISTER_SYMBOL.as_bytes());
+    let found_unregister = module_get_function(inout m, in UNREGISTER_SYMBOL.as_bytes());
+    match found_register {
+        Some(r) => match found_unregister {
+            Some(u) =>
+                return RangeAnswer {
+                    ok: true,
+                    helpers: RangeHelpers { register: r.id, unregister: u.id }
+                },
+            None => {}
+        },
+        None => {}
+    }
+    let jit = module_kind(in m) == module_jit();
+    let linkage = if jit {
+        linkage_preemptible()
+    } else {
+        linkage_local()
+    };
+    let malloc_id = range_libc(inout m, in MALLOC_SYMBOL.as_bytes(), true);
+    let free_id = range_libc(inout m, in FREE_SYMBOL.as_bytes(), false);
+    let lock_id = match range_word(inout m, in LOCK_SYMBOL.as_bytes(), linkage) {
+        Some(id) => id,
+        None => return range_none(),
+    };
+    let head_id = match range_word(inout m, in HEAD_SYMBOL.as_bytes(), linkage) {
+        Some(id) => id,
+        None => return range_none(),
+    };
+    let register_sig = range_sig(inout m, REGISTER_PARAMS);
+    let register_id = declare_function(
+        inout m,
+        in REGISTER_SYMBOL.as_bytes(),
+        linkage,
+        register_sig
+    );
+    let unregister_sig = range_sig(inout m, UNREGISTER_PARAMS);
+    let unregister_id = declare_function(
+        inout m,
+        in UNREGISTER_SYMBOL.as_bytes(),
+        linkage,
+        unregister_sig
+    );
+    if !define_register(inout m, register_sig, register_id, malloc_id, lock_id, head_id, jit)
+        || !define_unregister(
+            inout m,
+            unregister_sig,
+            unregister_id,
+            free_id,
+            lock_id,
+            head_id,
+            jit
+        )
+    {
+        return range_none();
+    }
+    RangeAnswer {
+        ok: true,
+        helpers: RangeHelpers { register: register_id.id, unregister: unregister_id.id }
+    }
+}
+
+// `__vesper_foreign_register(addr, bytes, align)`.
+fn define_register(
+    inout m: Module,
+    sig: SigId,
+    id: FuncId,
+    malloc_id: FuncId,
+    lock_id: DataId,
+    head_id: DataId,
+    jit: bool
+) -> bool eff [Ffi[Cranelift]] {
+    let mut b = match builder_new(in m, sig) {
+        Some(b) => b,
+        None => return false,
+    };
+    let trap = trap_user(RANGE_TRAP);
+    let entry = create_block(inout b);
+    append_block_params_for_function_params(inout b, entry);
+    switch_to_block(inout b, entry);
+    let addr = block_param(inout b, entry, 0);
+    let bytes = block_param(inout b, entry, 1);
+    let align = block_param(inout b, entry, 2);
+    let done_empty = create_block(inout b);
+    let check_bounds = create_block(inout b);
+    let is_zero = ins_icmp_imm(inout b, cc_eq(), bytes, 0);
+    ins_brif0(inout b, is_zero, done_empty, check_bounds);
+    switch_to_block(inout b, done_empty);
+    let nothing: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    ins_return(inout b, in nothing.as_slice());
+    switch_to_block(inout b, check_bounds);
+    ins_trapz(inout b, addr, trap);
+    let mask = ins_iadd_imm(inout b, align, -1);
+    let misalign = ins_band(inout b, addr, mask);
+    ins_trapnz(inout b, misalign, trap);
+    let end = ins_uadd_overflow(inout b, addr, bytes);
+    let wrap = inst_result(inout b, 1);
+    ins_trapnz(inout b, wrap, trap);
+    let lock = range_data(inout b, in m, lock_id, jit);
+    let head = range_data(inout b, in m, head_id, jit);
+    range_lock(inout b, lock);
+    let first = ins_load(inout b, ty_i64(), mem_trusted(), head, 0);
+    let walk = create_block(inout b);
+    append_block_param(inout b, walk, ty_i64());
+    let check_node = create_block(inout b);
+    let overlap_fail = create_block(inout b);
+    let next_node = create_block(inout b);
+    let insert = create_block(inout b);
+    let first_args = vals1(first);
+    ins_jump(inout b, walk, in first_args.as_slice());
+    switch_to_block(inout b, walk);
+    let cur = block_param(inout b, walk, 0);
+    ins_brif0(inout b, cur, check_node, insert);
+    switch_to_block(inout b, check_node);
+    let node_start = ins_load(inout b, ty_i64(), mem_trusted(), cur, RANGE_START);
+    let node_end = ins_load(inout b, ty_i64(), mem_trusted(), cur, RANGE_END);
+    let c1 = ins_icmp(inout b, cc_ult(), addr, node_end);
+    let c2 = ins_icmp(inout b, cc_ult(), node_start, end);
+    let hit = ins_band(inout b, c1, c2);
+    ins_brif0(inout b, hit, overlap_fail, next_node);
+    switch_to_block(inout b, overlap_fail);
+    range_unlock(inout b, lock);
+    ins_trap(inout b, trap);
+    switch_to_block(inout b, next_node);
+    let next = ins_load(inout b, ty_i64(), mem_trusted(), cur, RANGE_NEXT);
+    let next_args = vals1(next);
+    ins_jump(inout b, walk, in next_args.as_slice());
+    switch_to_block(inout b, insert);
+    let malloc_fn = range_import(inout b, inout m, malloc_id, jit);
+    let size = ins_iconst(inout b, ty_i64(), RANGE_NODE_BYTES);
+    let size_args = vals1(size);
+    ins_call(inout b, malloc_fn, in size_args.as_slice());
+    let node = inst_result(inout b, 0);
+    let node_zero = ins_icmp_imm(inout b, cc_eq(), node, 0);
+    let alloc_ok = create_block(inout b);
+    let alloc_fail = create_block(inout b);
+    ins_brif0(inout b, node_zero, alloc_fail, alloc_ok);
+    switch_to_block(inout b, alloc_fail);
+    range_unlock(inout b, lock);
+    ins_trap(inout b, trap);
+    switch_to_block(inout b, alloc_ok);
+    let current_head = ins_load(inout b, ty_i64(), mem_trusted(), head, 0);
+    ins_store(inout b, mem_trusted(), addr, node, RANGE_START);
+    ins_store(inout b, mem_trusted(), end, node, RANGE_END);
+    ins_store(inout b, mem_trusted(), current_head, node, RANGE_NEXT);
+    ins_store(inout b, mem_trusted(), node, head, 0);
+    range_unlock(inout b, lock);
+    ins_return(inout b, in nothing.as_slice());
+    seal_all_blocks(inout b);
+    define_function(inout m, id, sink b)
+}
+
+// `__vesper_foreign_unregister(addr, bytes)`.
+fn define_unregister(
+    inout m: Module,
+    sig: SigId,
+    id: FuncId,
+    free_id: FuncId,
+    lock_id: DataId,
+    head_id: DataId,
+    jit: bool
+) -> bool eff [Ffi[Cranelift]] {
+    let mut b = match builder_new(in m, sig) {
+        Some(b) => b,
+        None => return false,
+    };
+    let entry = create_block(inout b);
+    append_block_params_for_function_params(inout b, entry);
+    switch_to_block(inout b, entry);
+    let addr = block_param(inout b, entry, 0);
+    let bytes = block_param(inout b, entry, 1);
+    let done_empty = create_block(inout b);
+    let work = create_block(inout b);
+    let is_zero = ins_icmp_imm(inout b, cc_eq(), bytes, 0);
+    ins_brif0(inout b, is_zero, done_empty, work);
+    switch_to_block(inout b, done_empty);
+    let nothing: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    ins_return(inout b, in nothing.as_slice());
+    switch_to_block(inout b, work);
+    let end = ins_iadd(inout b, addr, bytes);
+    let lock = range_data(inout b, in m, lock_id, jit);
+    let head = range_data(inout b, in m, head_id, jit);
+    range_lock(inout b, lock);
+    let first = ins_load(inout b, ty_i64(), mem_trusted(), head, 0);
+    let walk = create_block(inout b);
+    append_block_param(inout b, walk, ty_i64());
+    append_block_param(inout b, walk, ty_i64());
+    let check_node = create_block(inout b);
+    let remove_node = create_block(inout b);
+    let next_node = create_block(inout b);
+    let not_found = create_block(inout b);
+    let first_args = vals2(head, first);
+    ins_jump(inout b, walk, in first_args.as_slice());
+    switch_to_block(inout b, walk);
+    let prev = block_param(inout b, walk, 0);
+    let cur = block_param(inout b, walk, 1);
+    ins_brif0(inout b, cur, check_node, not_found);
+    switch_to_block(inout b, check_node);
+    let node_start = ins_load(inout b, ty_i64(), mem_trusted(), cur, RANGE_START);
+    let node_end = ins_load(inout b, ty_i64(), mem_trusted(), cur, RANGE_END);
+    let next = ins_load(inout b, ty_i64(), mem_trusted(), cur, RANGE_NEXT);
+    let same_start = ins_icmp(inout b, cc_eq(), node_start, addr);
+    let same_end = ins_icmp(inout b, cc_eq(), node_end, end);
+    let same = ins_band(inout b, same_start, same_end);
+    ins_brif0(inout b, same, remove_node, next_node);
+    switch_to_block(inout b, remove_node);
+    ins_store(inout b, mem_trusted(), next, prev, 0);
+    range_unlock(inout b, lock);
+    let free_fn = range_import(inout b, inout m, free_id, jit);
+    let free_args = vals1(cur);
+    ins_call(inout b, free_fn, in free_args.as_slice());
+    ins_return(inout b, in nothing.as_slice());
+    switch_to_block(inout b, next_node);
+    let prev_next = ins_iadd_imm(inout b, cur, RANGE_NEXT_OFFSET);
+    let walk_args = vals2(prev_next, next);
+    ins_jump(inout b, walk, in walk_args.as_slice());
+    switch_to_block(inout b, not_found);
+    range_unlock(inout b, lock);
+    ins_return(inout b, in nothing.as_slice());
+    seal_all_blocks(inout b);
+    define_function(inout m, id, sink b)
+}
+
+// `foreign_range_register`: `bytes` is `len * stride` (trapping when the
+// product wraps), then `__vesper_foreign_register(addr, bytes, align)` of
+// the buffer's range. False when the helpers cannot be defined.
+pub fn range_register(
+    inout b: Builder,
+    inout m: Module,
+    addr: Value,
+    len: Value,
+    stride: u64
+) -> bool eff [Ffi[Cranelift]] {
+    let bytes = if stride > 1 {
+        let factor = ins_iconst(inout b, ty_i64(), wrapping_i64(stride));
+        let (product, overflow) = unsigned_product(inout b, in m, len, factor);
+        ins_trapnz(inout b, overflow, trap_user(RANGE_TRAP));
+        product
+    } else {
+        len
+    };
+    let helpers = foreign_range_helpers(inout m);
+    if !helpers.ok {
+        return false;
+    }
+    let register = import_function(inout b, inout m, FuncId { id: helpers.helpers.register });
+    let align = ins_iconst(inout b, ty_i64(), wrapping_i64(range_align(stride)));
+    let mut args: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](widen_u64(REGISTER_PARAMS));
+    args.push(addr.id);
+    args.push(bytes.id);
+    args.push(align.id);
+    ins_call(inout b, register, in args.as_slice());
+    true
+}
+
+// `foreign_range_unregister`: `len * stride` bytes, then
+// `__vesper_foreign_unregister(addr, bytes)`.
+pub fn range_unregister(
+    inout b: Builder,
+    inout m: Module,
+    addr: Value,
+    len: Value,
+    stride: u64
+) -> bool eff [Ffi[Cranelift]] {
+    let bytes = if stride > 1 {
+        ins_imul_imm(inout b, len, wrapping_i64(stride))
+    } else {
+        len
+    };
+    let helpers = foreign_range_helpers(inout m);
+    if !helpers.ok {
+        return false;
+    }
+    let unregister = import_function(inout b, inout m, FuncId { id: helpers.helpers.unregister });
+    let args = vals2(addr, bytes);
+    ins_call(inout b, unregister, in args.as_slice());
+    true
+}
+
+// The alignment `data_into` registers a buffer with: its element's bytes,
+// at most a word's.
+fn range_align(stride: u64) -> u64 {
+    if stride > WORD_BYTES {
+        WORD_BYTES
+    } else {
+        stride
+    }
+}
+
+// `native::umul_overflow`: the product and its overflow flag. RISC-V has
+// no overflowing multiply, so the flag is whether the high word is nonzero.
+fn unsigned_product(
+    inout b: Builder,
+    in m: Module,
+    x: Value,
+    y: Value
+) -> (Value, Value) eff [Ffi[Cranelift]] {
+    if isa_triple_arch(in m) == arch_riscv64() {
+        let product = ins_imul(inout b, x, y);
+        let high = ins_umulhi(inout b, x, y);
+        let overflow = ins_icmp_imm(inout b, cc_ne(), high, 0);
+        (product, overflow)
+    } else {
+        let product = ins_umul_overflow(inout b, x, y);
+        (product, inst_result(inout b, 1))
+    }
+}

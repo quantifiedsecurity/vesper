@@ -78,6 +78,7 @@ const FOREIGN_FIXTURES: &[(&str, bool)] = &[
     ("vsys_wide_result", true),
     ("vsys_cstr_list", true),
     ("vsys_cwstr", true),
+    ("vsys_pinned", true),
     ("vsys_wire_enum", true),
     ("vsys_stdout", true),
 ];

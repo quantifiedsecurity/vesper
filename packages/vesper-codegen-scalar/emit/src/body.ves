@@ -99,6 +99,7 @@ use super::{
     kind_unsigned, narrow_type, operand, planned, temp
 };
 use super::homes::{FIELD_HOME_WORDS};
+use super::ranges::{range_register, range_unregister};
 
 // The plan's lane codes (@vesper/codegen-scalar's `body.ves`).
 // An entry view's parameter word (`codegen_swap::body::VIEW_STEPS_SHIFT`,
@@ -598,6 +599,10 @@ const INST_ICONST: u64 = 16;
 const INST_F64CONST: u64 = 17;
 const INST_ISA_SUPPORTED: u64 = 18;
 const INST_DATA: u64 = 32;
+// `Pinned::address` and a `Pinned { data }` built (@vesper/codegen-scalar's
+// `INST_PINNED_ADDRESS` and `INST_PINNED_DATA`, #5959).
+const INST_PINNED_ADDRESS: u64 = 144;
+const INST_PINNED_DATA: u64 = 145;
 const INST_PROJECT: u64 = 33;
 const INST_READ_FIELD: u64 = 34;
 const INST_READ_COPY: u64 = 35;
@@ -775,6 +780,9 @@ const PNODE_FIELDS: u64 = 3;
 const PNODE_TAG: u64 = 4;
 const PNODE_SPLIT: u64 = 5;
 const PNODE_BOX: u64 = 6;
+// The generated `Pinned[T]` destructured (#5959): the buffer's element
+// bytes, then the struct's fields.
+const PNODE_PINNED: u64 = 7;
 
 // Sub-operations of `INST_WIDE_UNARY`.
 pub const WUN_BNOT: u64 = 1;
@@ -924,6 +932,8 @@ const FOREIGN_SOURCE_SPLIT: u64 = 12;
 const FOREIGN_PARAM_SCALAR_POINTER: u64 = 6;
 const FOREIGN_PARAM_PACKED_U32: u64 = 9;
 const FOREIGN_PARAM_ENUM: u64 = 10;
+// A pinned buffer: its sequence's `(data, len)`.
+const FOREIGN_PARAM_PINNED: u64 = 11;
 
 copy struct PackedU32Argument {
     native: Value,
@@ -2285,6 +2295,18 @@ impl Body {
             self.load_leaves(inout b, inout w, v);
             return true;
         }
+        if node == PNODE_PINNED {
+            // `bind_ir` of the generated `Pinned[T]` unregisters the
+            // buffer's range before it binds the fields.
+            let stride = w.next();
+            let handle = ins_load(inout b, ty_i64(), mem_trusted(), v, 0);
+            let len = ins_load(inout b, ty_i64(), mem_trusted(), handle, HEADER_LEN);
+            let addr = ins_load(inout b, ty_i64(), mem_trusted(), handle, HEADER_DATA);
+            if !range_unregister(inout b, inout m, addr, len, stride) {
+                return false;
+            }
+            return self.bind_node(inout b, inout m, inout w, v);
+        }
         if node != PNODE_FIELDS {
             return false;
         }
@@ -2770,6 +2792,15 @@ impl Body {
                     args.push(view.id);
                     args.push(len.id);
                 }
+            } else if form == FOREIGN_PARAM_PINNED {
+                // `foreign_buffer` of the sequence header the `Pinned`
+                // struct holds: its data, then its length.
+                let data = ins_load(inout b, ty_i64(), PLAIN, value, HEADER_DATA);
+                let len = ins_load(inout b, ty_i64(), PLAIN, value, HEADER_LEN);
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                sig_param_ext(inout m, sig, ty_i64(), ext_none());
+                args.push(data.id);
+                args.push(len.id);
             } else if form == FOREIGN_PARAM_HANDLE && indirect && k == 0 {
                 pointer = value;
             } else if form == FOREIGN_PARAM_SCALAR_POINTER {
@@ -7327,7 +7358,7 @@ impl Body {
                 return false;
             }
             body_coerce(inout b, raw, rk, self.optimize)
-        } else if kind == INST_DATA {
+        } else if kind == INST_DATA || kind == INST_PINNED_DATA {
             // `Codegen::data_into` of a struct or tuple (#2411): every
             // field's value in a temporary, then its storage (the result
             // pointer when this is the result's home, else a fresh slot,
@@ -7411,6 +7442,18 @@ impl Body {
                     ins_store(inout b, PLAIN, stored, field, 0);
                 }
             }
+            if kind == INST_PINNED_DATA {
+                // `data_into` registers the pinned buffer's range once the
+                // struct is built: its sequence's header at word 0, then
+                // the header's length and data.
+                let stride = w.next();
+                let handle = ins_load(inout b, ty_i64(), mem_trusted(), ptr, 0);
+                let len = ins_load(inout b, ty_i64(), mem_trusted(), handle, HEADER_LEN);
+                let addr = ins_load(inout b, ty_i64(), mem_trusted(), handle, HEADER_DATA);
+                if !range_register(inout b, inout m, addr, len, stride) {
+                    return false;
+                }
+            }
             ptr
         } else if kind == INST_BOX_NEW {
             // `Codegen::fip_op` of `Box::new` (#3987): the value, the
@@ -7440,6 +7483,18 @@ impl Body {
                 ins_store(inout b, PLAIN, stored, ptr, 0);
             }
             ptr
+        } else if kind == INST_PINNED_ADDRESS {
+            // `call_function_into`'s intercept of `Pinned::address`: the
+            // receiver's `ir_temp` copied as `expr` copies a struct, then
+            // its sequence's data address.
+            let receiver_size = w.next();
+            let receiver_read = w.next();
+            let t = temp(inout b, self.value(at64(in ops, 0)));
+            let receiver = self.storage(inout b, in m, receiver_size);
+            let receiver_value = body_operand(inout b, t, receiver_read, self.optimize);
+            self.copy_words(inout b, receiver_value, receiver, receiver_size);
+            let handle = ins_load(inout b, ty_i64(), mem_trusted(), receiver, 0);
+            ins_load(inout b, ty_i64(), mem_trusted(), handle, HEADER_DATA)
         } else if kind == INST_DYN_BOX_NEW {
             // `Codegen::dyn_box_new` (#3987): the block (header and value),
             // the vtable's address stored at its start, then `store` of the

@@ -5226,6 +5226,76 @@ fn vesper_bodies_with_foreign_calls_match() {
     });
 }
 
+/// Pinned buffers (#5959): imports taking a `Pinned[u8]` pass its
+/// sequence's `(data, len)`.
+const PINNED_VSYS: &str = r#"sys library Pin (
+    target = "@TARGET@", abi = "@ABI@",
+    link = "static", name = "pin", artifact = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+) {
+    fn pin_syscall(nr: i64, cmd: i64, inout attr: Pinned[u8]) -> ForeignVal[i64] errno;
+    fn pin_read(in buf: Pinned[u8], n: u64) -> ForeignVal[u64];
+    fn pin_keep(inout buf: Pinned[u8]) -> ForeignVal[u32];
+}
+"#;
+
+/// The functions of `PINNED_SOURCE` that come from Vesper: `bpf`, `keep`,
+/// `address_and_read` and `main`, with the runtime's own functions.
+const MIN_PINNED_BODIES: u64 = 4;
+
+const PINNED_SOURCE: &str = "
+fn bpf(cmd: i64, sink a: ChunkSeq[u8]) -> i64 eff [Ffi[Pin]] {
+    let mut pinned = Pinned { data: a };
+    let (r, errno) = Pin::pin_syscall(321, cmd, inout pinned);
+    let Pinned { data: _attr } = pinned;
+    if r < 0 {
+        wrapping_sub(0, widen_i64(errno))
+    } else {
+        r
+    }
+}
+fn keep(sink a: ChunkSeq[u8]) -> u32 eff [Ffi[Pin]] {
+    let mut pinned = Pinned { data: a };
+    let n = Pin::pin_keep(inout pinned);
+    let Pinned { data: _kept } = pinned;
+    n
+}
+fn address_and_read(sink a: ChunkSeq[u8]) -> u64 eff [Ffi[Pin]] {
+    let pinned = Pinned { data: a };
+    let at = pinned.address();
+    let n = Pin::pin_read(in pinned, 4);
+    let Pinned { data: _d } = pinned;
+    wrapping_add(at, n)
+}
+fn main() -> u64 eff [Ffi[Pin]] {
+    let mut a: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](16);
+    a.resize(16, 0);
+    let r = bpf(5, sink a);
+    let mut b: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](16);
+    b.resize(16, 0);
+    let k = keep(sink b);
+    let mut c: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](16);
+    c.resize(16, 0);
+    wrapping_add(wrapping_add(wrapping_u64(r), widen_u64(k)), address_and_read(sink c))
+}
+";
+
+#[test]
+fn vesper_bodies_taking_pinned_buffers_match() {
+    big_stack(|| {
+        let (total, emitted) = foreign_bodies(PINNED_VSYS, PINNED_SOURCE, "pinned");
+        eprintln!(
+            "pinned bodies: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert_eq!(total.worlds, 2, "{}", total.summary());
+        assert!(
+            emitted >= MIN_PINNED_BODIES,
+            "only {emitted} pinned bodies came from Vesper (expected >= {MIN_PINNED_BODIES})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// The port pilot's callback-handle library (`fnptrs.ves`, #1502): its
 /// `.vsys` block and its functions, with an entry that calls each.
 #[test]

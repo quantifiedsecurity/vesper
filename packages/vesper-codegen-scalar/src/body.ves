@@ -682,6 +682,14 @@ const INLINE_CALL_SLOT: u64 = 4611686018427387904;
 // `numeric::VECTOR` request's intrinsic, element, lane count and constants
 // (vectors.ves), the operands being the instruction's values.
 pub const INST_VECTOR: u64 = 138;
+// `Pinned::address` of the generated `Pinned[T]` (#5959): the receiver is
+// read as `expr` reads a struct (its words copied into fresh storage), then
+// two loads, the sequence header and its data. The words are the receiver's
+// size and its read kind.
+pub const INST_PINNED_ADDRESS: u64 = 144;
+// A `Pinned { data: s }` (#5959): `INST_DATA`'s words, then the buffer's
+// element bytes. The range is registered once the struct is built.
+pub const INST_PINNED_DATA: u64 = 145;
 // The arguments of an atomic call: the receiver, the values (none for a
 // load, two for a compare_exchange, else one) and the memory orders.
 const ATOMIC_RECEIVER_ARGS: u64 = 1;
@@ -894,6 +902,10 @@ pub const PNODE_SPLIT: u64 = 5;
 // A `Box(x)` pattern (#3987): bytes to copy an aggregate binding, the inner
 // lane, then the inner node.
 pub const PNODE_BOX: u64 = 6;
+// The generated `Pinned[T]` destructured (#5959): the buffer's element
+// bytes, then the struct's `PNODE_FIELDS`. `bind_ir` unregisters the
+// buffer's range from the foreign range registry first.
+pub const PNODE_PINNED: u64 = 7;
 
 // Sub-operations of `INST_WIDE_UNARY`.
 const WUN_BNOT: u64 = 1;
@@ -3758,6 +3770,17 @@ impl Gen {
                 self.layouts.reset(mark);
                 return NONE64;
             }
+            if !tuple && self.body_is_pinned(t) {
+                // `bind_ir` of the generated `Pinned[T]` unregisters the
+                // buffer's range first; a condition never destructures one.
+                let stride = self.body_pinned_stride(t);
+                if !bind || stride == 0 {
+                    self.layouts.reset(mark);
+                    return NONE64;
+                }
+                o.push(PNODE_PINNED);
+                o.push(stride);
+            }
             o.push(PNODE_FIELDS);
         }
         o.push(n);
@@ -4208,6 +4231,67 @@ impl Gen {
         } else {
             0
         }
+    }
+
+    // Whether `t`, defaulted, is the generated `Pinned[T]` (#5959):
+    // `ffi_lowering::types::is_generated_pinned`, a type of that name whose
+    // declaration has no source span.
+    fn body_is_pinned(inout self, t: u32) -> bool {
+        let d = default_type(inout self.ctx.types, t);
+        let n = self.ctx.types.node(d);
+        if n.kind != TyKind::Named || n.n != 1 || n.name != self.ops.pinned {
+            return false;
+        }
+        let adt = self.ctx.world.lookup(n.name);
+        adt != NONE32 && self.ctx.world.adt(adt).span_zero
+    }
+
+    // The element bytes of a `Pinned[T]` (`seq::elem_bytes`): a one-word
+    // or narrower integer's, 0 for any other element.
+    fn body_pinned_stride(inout self, t: u32) -> u64 {
+        let d = default_type(inout self.ctx.types, t);
+        let (stride, lane) = self.body_elem(d);
+        if lane != LANE_I64 {
+            return 0;
+        }
+        stride
+    }
+
+    // `Pinned::address` (`call_function_into`'s intercept): one `in`
+    // argument, the receiver, read as `ir_temp` reads it and copied as
+    // `expr` copies a struct. The words are the receiver's size and read kind.
+    fn body_pinned_address(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        inout ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64]
+    ) -> bool {
+        let nargs = self.program.op(inc(i.a));
+        let after = add(add(i.a, CALL_ARGS), wrapping_mul(nargs, CALL_ARG_WORDS));
+        let ntypes = self.program.op(after);
+        if nargs != 1
+            || ntypes != 0
+            || self.program.op(add(inc(after), ntypes)) != 0
+            || self.program.op(add(i.a, CALL_ARGS)) != PASS_IN
+            || !self.body_operand(in h, add(i.a, add(CALL_ARGS, 1)), inout ops)
+        {
+            return false;
+        }
+        let receiver = n32(u64_at(in h.vty, u64_at(in ops, 0)));
+        let size = self.body_product_size(receiver);
+        let receiver_ty = default_type(inout self.ctx.types, receiver);
+        let read = self.body_kind(receiver_ty);
+        if !self.body_is_pinned(receiver)
+            || self.body_lane(receiver) != LANE_PRODUCT
+            || size != WORD_BYTES
+            || read == NONE64
+        {
+            return false;
+        }
+        extra.push(size);
+        extra.push(read);
+        true
     }
 
     fn body_call_builtin(
@@ -5139,6 +5223,14 @@ impl Gen {
                 extra.push(named.len());
                 extra.extend(in named.as_slice());
                 let vt = n32(u64_at(in h.vty, u64_at(in ops, 0)));
+                // A `match` over a borrowed `Pinned` binds `in` borrows and
+                // unregisters nothing (`borrowed_scrutinees`); only a plain
+                // `let` destructure is planned.
+                if self.body_is_pinned(vt)
+                    && self.body_scrutinee(self.program.function(self.fi), self.program.op(i.a))
+                {
+                    return false;
+                }
                 if self.body_pattern(in h, inc(i.a), vt, true, inout extra) == NONE64 {
                     return false;
                 }
@@ -5158,6 +5250,16 @@ impl Gen {
             kind = INST_DATA;
             if !self.body_data(in h, i, inout ops, inout extra) {
                 return false;
+            }
+            if self.body_is_pinned(i.ty) {
+                // The buffer is registered with the foreign range registry
+                // once built (`data_into`).
+                let stride = self.body_pinned_stride(i.ty);
+                if stride == 0 {
+                    return false;
+                }
+                kind = INST_PINNED_DATA;
+                extra.push(stride);
             }
         } else if i.op == Op::Fip {
             kind = INST_BOX_NEW;
@@ -5262,6 +5364,13 @@ impl Gen {
             kind = INST_ATOMIC;
             let code = get(in self.tables.atomic_ops, n32(self.program.op(i.a)));
             if !self.body_atomic(in h, i, code, inout ops, inout extra) {
+                return false;
+            }
+            // Emitted with no callee word, as a builtin is.
+            builtin_calls.push(call);
+        } else if i.op == Op::Call && n32(self.program.op(i.a)) == self.ops.pinned_address {
+            kind = INST_PINNED_ADDRESS;
+            if !self.body_pinned_address(in h, i, inout ops, inout extra) {
                 return false;
             }
             // Emitted with no callee word, as a builtin is.
@@ -5516,6 +5625,7 @@ impl Gen {
         // A sequence operation reads its view and may make one
         // (`body_seq`).
         if kind != INST_DATA
+            && kind != INST_PINNED_DATA
             && kind != INST_BOX_NEW
             && kind != INST_DYN_BOX_NEW
             && kind != INST_PROJECT_COPY
@@ -5567,6 +5677,7 @@ impl Gen {
                 && kind != INST_INOUT_CALL
                 && kind != INST_INLINE_CALL
                 && kind != INST_ATOMIC
+                && kind != INST_PINNED_ADDRESS
                 && kind != INST_FOREIGN
                 && kind != INST_RAISE
                 && kind != INST_WRITE_FIELD

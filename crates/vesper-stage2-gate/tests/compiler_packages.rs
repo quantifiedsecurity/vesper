@@ -380,6 +380,57 @@ fn stage2_compiles_compiler_packages() {
     });
 }
 
+/// A `.vsys` import taking a `Pinned[u8]` (#5959): Stage 2 declares the
+/// generated `Pinned[T]` and its `address` method as Rust's `ffi_lowering`
+/// does, so a program that builds, reads and releases one checks and lowers.
+const PINNED_VSYS: &str = r#"sys library Pin (
+    target = "@TARGET@", abi = "@ABI@", link = "static", name = "pin",
+    artifact = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+) {
+    fn pin_fill(inout buf: Pinned[u8], byte: u8) -> ForeignVal[u64];
+}
+"#;
+/// The stage that refuses the program, and the effect it names.
+const WASM_BACKEND_STAGE: &str = "stage=wasm_backend";
+const PINNED_FOREIGN_EFFECT: &str = "sym=Ffi$Pin";
+const PINNED_SOURCE: &str = "\
+pub fn main() -> u64 eff [Ffi[Pin]] {
+    let mut data: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](16);
+    data.resize(16, 0);
+    let mut pinned = Pinned { data: data };
+    let at = pinned.address();
+    let filled = match Pin::pin_fill(inout pinned, 7) {
+        Result::Ok(n) => n,
+        Result::Err(_) => 0,
+    };
+    let Pinned { data: released } = pinned;
+    wrapping_add(wrapping_add(at, filled), released.len())
+}
+";
+
+#[test]
+fn stage2_declares_pinned_buffers() {
+    with_large_stack(|| {
+        let dir = fresh("pinned-buffers");
+        let a = stage_a(&dir);
+        let manifest = format!("{}vsys = [\"pin.vsys\"]\n", smoke_manifest("stage2-pinned"));
+        let wrap = dir.join("wrap");
+        write_probe(&wrap, &manifest, PINNED_SOURCE);
+        std::fs::write(wrap.join("pin.vsys"), PINNED_VSYS).unwrap();
+        // The wasm backend has no host for a `.vsys` library of its own: the
+        // refusal of `main`'s `Ffi[Pin]` effect, after the front end and
+        // lowering accepted the program, is the answer (any earlier stage
+        // means `Pinned` was not declared).
+        let err = build_compiler_package_probe(&a, &dir)
+            .expect_err("the wasm backend refuses a foreign library");
+        assert!(
+            err.contains(WASM_BACKEND_STAGE) && err.contains(PINNED_FOREIGN_EFFECT),
+            "expected the wasm backend's refusal of the foreign effect, got:\n{err}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    });
+}
+
 #[test]
 fn stage2_fixed_point_lists_every_package() {
     let mut listed: Vec<String> = COMPILER_PACKAGES

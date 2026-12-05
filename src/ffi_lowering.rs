@@ -2080,6 +2080,8 @@ pub mod plan_probe {
                 ParameterType::Slice { element, .. } => {
                     words.extend([BODY_PARAM_SLICE, element.size() as u64])
                 }
+                // A pinned buffer passes its sequence's `(data, len)`.
+                ParameterType::Pinned { .. } => words.extend([BODY_PARAM_PINNED, 0]),
                 ParameterType::CStr => words.extend([BODY_PARAM_CSTR, 0]),
                 ParameterType::CWStr => words.extend([BODY_PARAM_CWSTR, 0]),
                 ParameterType::CStrList => words.extend([BODY_PARAM_CSTR_LIST, 0]),
@@ -2206,7 +2208,9 @@ pub mod plan_probe {
             match *form {
                 BODY_PARAM_SCALAR | BODY_PARAM_ENUM => key.push(carrier(*word)),
                 BODY_PARAM_BOOL => key.push(SIGNATURE_BOOL),
-                BODY_PARAM_SLICE => key.extend([SIGNATURE_WORD, SIGNATURE_WORD]),
+                BODY_PARAM_SLICE | BODY_PARAM_PINNED => {
+                    key.extend([SIGNATURE_WORD, SIGNATURE_WORD])
+                }
                 BODY_PARAM_HANDLE
                 | BODY_PARAM_CSTR
                 | BODY_PARAM_CSTR_LIST
@@ -2256,6 +2260,9 @@ pub mod plan_probe {
     pub const BODY_PARAM_PACKED_U32: u64 = 9;
     /// A wire enum's scalar carrier and ordinal-to-discriminant table.
     pub const BODY_PARAM_ENUM: u64 = 10;
+    /// A pinned buffer (`Pinned[T]`): its sequence's `(data, len)`, C's to
+    /// keep after the call.
+    pub const BODY_PARAM_PINNED: u64 = 11;
     pub const BODY_RESULT_UNIT: u64 = 0;
     pub const BODY_RESULT_SCALAR: u64 = 1;
     pub const BODY_RESULT_OPTION_HANDLE: u64 = 2;
