@@ -99,9 +99,9 @@ const DECLINES: &[&str] = &[
 /// Rust's calls input holds 115 functions here, not 117: since #3628 a
 /// scalar constant whose value folds to a literal lowers as that literal and
 /// emits no callable `const$` function, so `REGS` and `KIND` are no longer
-/// functions (#5908). The two that differ are `literals::sum_arr` and
-/// `array_set::first`, the array-literal typing gap of #2691.
-const MIN_SAME_FUNCTIONS: usize = 113;
+/// functions (#5908). All 115 match since an annotated array literal's
+/// elements take the annotated kind in Rust too (#2691).
+const MIN_SAME_FUNCTIONS: usize = 115;
 
 /// The port functions Stage 2 must lower as Rust does today (main's 18872
 /// plus the trait frontend's instances, then stddriver once Stage 2
@@ -116,8 +116,8 @@ const MIN_SAME_FUNCTIONS: usize = 113;
 /// Lowered from 21966 (#5908): since #3628 a scalar constant whose value
 /// folds to a literal emits no callable `const$` function, so the port
 /// libraries' module constants (and their dependencies' constants) left
-/// Rust's calls inputs. 17491 functions remain, 77 of them differing.
-const MIN_SAME_PORT_FUNCTIONS: usize = 17414;
+/// Rust's calls inputs. 17495 functions remain, 76 of them differing.
+const MIN_SAME_PORT_FUNCTIONS: usize = 17419;
 
 /// Set to print the Rust and Stage 2 bodies of each function that differs.
 const SHOW_DIFFS: &str = "VESPER_STAGE2_CALLS_DIFFS";
