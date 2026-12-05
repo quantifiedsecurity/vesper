@@ -671,3 +671,29 @@ fn vesper_call_words_match_plain_call() {
         );
     });
 }
+
+/// A closure literal passed to a function that calls it: the Rust request
+/// lists the closure's inline call word, and `calls.ves` must name the
+/// closure its own static target to list the same (#5717, #5919).
+const CLOSURE_CALL_SOURCE: &str = "
+fn apply(f: fn(u64) -> u64, x: u64) -> u64 {
+    f(x)
+}
+fn main() -> u64 {
+    let k: u64 = 5;
+    apply(|x: u64| wrapping_mul(x, k), 3)
+}
+";
+
+#[test]
+fn vesper_closure_call_words_match_plain_call() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(CLOSURE_CALL_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let total = entry("closure_call", &checked.world);
+        assert!(total.direct > 0, "the closure source made no direct call");
+        assert!(total.diffs.is_empty(), "{}", total.diffs.join("\n"));
+    });
+}
