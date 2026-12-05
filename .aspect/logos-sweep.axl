@@ -2,6 +2,7 @@
 
 load("@std//time.axl", "monotonic_ns", "sleep_iter")
 load("./lib/flip-statistics.axl", "natural")
+load("./lib/kernel-wire-differential.axl", "BOUNDS_MODEL", "BOUNDS_SOURCE")
 load("./lib/process.axl", "capture", "exit_code", "root_path", "scratch_dir")
 
 _MAX_DECLINES = 8
@@ -114,6 +115,7 @@ def _extract(ctx, repository, compiler, destination):
     fixtures = repository + "/tests/fixtures/lean_extract"
     package = destination + "/VesperExtracted"
     ctx.std.fs.create_dir_all(package)
+    # `read_dir` yields bare file names, so every read goes through `path`.
     for entry in sorted([entry.path for entry in ctx.std.fs.read_dir(fixtures) if entry.path.endswith(".ves")]):
         name = entry.rsplit("/", 1)[-1][:-4]
         path = fixtures + "/" + name
@@ -129,12 +131,16 @@ def _extract(ctx, repository, compiler, destination):
             parts = [
                 "import Lean\nimport GeneratorSource\nimport GeneratorEffectTrace",
                 extracted,
-                "namespace Vesper.OwnedEffectProof\ndef ownedInput : String := " + json.encode(ctx.std.fs.read_to_string(entry)) + "\nend Vesper.OwnedEffectProof",
+                "namespace Vesper.OwnedEffectProof\ndef ownedInput : String := " + json.encode(ctx.std.fs.read_to_string(path + ".ves")) + "\nend Vesper.OwnedEffectProof",
             ]
         parts.append(ctx.std.fs.read_to_string(proofs))
         if name == _TICKET_FIXTURE:
             parts.append(ctx.std.fs.read_to_string(fixtures + "/owned_effect_abort.proofs.lean"))
         ctx.std.fs.write(package + "/" + module + ".lean", "\n".join(parts))
+    # `lean/KernelSourceBounds.lean` imports the model extracted from the
+    # production receipt bounds source, so it sits at the root of the tree.
+    bounds = _run(ctx, repository, [compiler, "emit", repository + "/" + BOUNDS_SOURCE, "--emit", "lean"])
+    ctx.std.fs.write(destination + "/" + BOUNDS_MODEL + ".lean", bounds)
     return _modules(ctx, destination)
 
 def _compile(ctx, repository, lean, work, env, jobs, extracted):
@@ -435,6 +441,27 @@ def _test_error(call, fragment, *argv):
     error, _ = catch(call, *argv)
     _require(error != None and fragment in str(error), "expected error containing " + fragment)
 
+# `_extract` reads the ticket sources by their full path: `read_dir` yields
+# bare file names, which would resolve against the task's own directory.
+def _test_extract(ctx):
+    repository = scratch_dir(ctx, "logos-extract-test-")
+    fixtures = repository + "/tests/fixtures/lean_extract"
+    ctx.std.fs.create_dir_all(fixtures)
+    source = "fn main() -> i64 { 7 }\n"
+    ctx.std.fs.write(fixtures + "/" + _TICKET_FIXTURE + ".ves", source)
+    ctx.std.fs.write(fixtures + "/" + _TICKET_FIXTURE + ".proofs.lean", "-- proofs\n")
+    ctx.std.fs.write(fixtures + "/owned_effect_abort.proofs.lean", "-- abort proofs\n")
+    # A fixture without proofs is skipped before the compiler runs.
+    ctx.std.fs.write(fixtures + "/unproved.ves", source)
+    # `echo` stands in for the compiler: its Lean output is its arguments.
+    modules = _extract(ctx, repository, "/bin/echo", repository + "/extracted")
+    _require(sorted(modules.keys()) == [BOUNDS_MODEL, "VesperExtracted.OwnedEffectTrace"], "only proved fixtures and the bounds model are extracted")
+    bounds = ctx.std.fs.read_to_string(repository + "/extracted/" + BOUNDS_MODEL + ".lean")
+    _require(repository + "/" + BOUNDS_SOURCE in bounds, "the bounds model comes from the production source")
+    module = ctx.std.fs.read_to_string(repository + "/extracted/VesperExtracted/OwnedEffectTrace.lean")
+    for fragment in ["def ownedInput : String := " + json.encode(source), "-- proofs", "-- abort proofs"]:
+        _require(fragment in module, "ticket module is missing " + fragment)
+
 def _test(ctx):
     graph = {
         "A": struct(imports = ["B", "external"]),
@@ -494,6 +521,7 @@ def _test(ctx):
     _require(not coverage.problems and coverage.batches[0]["attempts"] == 2, "expected decline remains explicit in the report")
     _require(len(_coverage(ctx, replay, [["A"]], ["A"], {}).problems) == 1, "unexpected decline prevents complete status")
     _require(len(_coverage(ctx, replay, [["A"]], ["A"], dict(expected, Other = "old")).problems) == 1, "stale decline prevents complete status")
+    _test_extract(ctx)
     ctx.std.io.stdout.write("Passed Logos ordering, retry, coverage control and receipt fixtures\n")
     return 0
 
