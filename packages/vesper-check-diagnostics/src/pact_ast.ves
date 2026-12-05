@@ -104,6 +104,11 @@ pub const STUB_SELF: Str = "$Self";
 pub const SELF_PARAM: Str = "self";
 pub const STUB_PREFIX: Str = "bound$";
 pub const GENERATED_PREFIX: Str = "impl$";
+
+// The segments of an impl key around a type's arguments (`key_segment`).
+const KEY_ARGS_OPEN: Str = "-0-";
+const KEY_ARGS_SEPARATOR: Str = "-1-";
+const KEY_ARGS_CLOSE: Str = "-2";
 pub const MODEL_PREFIX: Str = "model$";
 const ASSOCIATED_TYPE_PROJECTION: Str = "$projection";
 // The trait of a projection written `T::A`, without one.
@@ -977,16 +982,16 @@ fn push_key_segment(in a: Ast, t: u32, inout r#out: String) -> bool {
         if list_len(in a, n.b) == 0 {
             return true;
         }
-        r#out.push_str(in "-0-");
+        r#out.push_str(in KEY_ARGS_OPEN);
         for i in 0..list_len(in a, n.b) {
             if i != 0 {
-                r#out.push_str(in "-1-");
+                r#out.push_str(in KEY_ARGS_SEPARATOR);
             }
             if !push_key_segment(in a, list_at(in a, n.b, i), inout r#out) {
                 return false;
             }
         }
-        r#out.push_str(in "-2");
+        r#out.push_str(in KEY_ARGS_CLOSE);
         return true;
     }
     if n.kind == TYPE_TUPLE {
@@ -997,13 +1002,13 @@ fn push_key_segment(in a: Ast, t: u32, inout r#out: String) -> bool {
         r#out.push_str(in "3-0-");
         for i in 0..list_len(in a, n.a) {
             if i != 0 {
-                r#out.push_str(in "-1-");
+                r#out.push_str(in KEY_ARGS_SEPARATOR);
             }
             if !push_key_segment(in a, list_at(in a, n.a, i), inout r#out) {
                 return false;
             }
         }
-        r#out.push_str(in "-2");
+        r#out.push_str(in KEY_ARGS_CLOSE);
         return true;
     }
     false
@@ -1014,6 +1019,7 @@ fn push_key_segment(in a: Ast, t: u32, inout r#out: String) -> bool {
 pub fn generated_function_name(
     in a: Ast,
     trait_name: u32,
+    trait_args: u32,
     self_ty: u32,
     method: u32
 ) -> Option[String] {
@@ -1021,6 +1027,19 @@ pub fn generated_function_name(
     text.push_str(in GENERATED_PREFIX);
     let trait_text = text_of(in a, trait_name);
     text.push_str(in trait_text.as_str());
+    // `impl_key`: a trait with arguments is keyed as the named type it spells.
+    if list_len(in a, trait_args) != 0 {
+        text.push_str(in KEY_ARGS_OPEN);
+        for i in 0..list_len(in a, trait_args) {
+            if i != 0 {
+                text.push_str(in KEY_ARGS_SEPARATOR);
+            }
+            if !push_key_segment(in a, list_at(in a, trait_args, i), inout text) {
+                return Option::None;
+            }
+        }
+        text.push_str(in KEY_ARGS_CLOSE);
+    }
     text.push_str(in ".");
     if !push_key_segment(in a, self_ty, inout text) {
         return Option::None;
@@ -1040,7 +1059,8 @@ pub fn conformance_function_name(
     method: u32
 ) -> Option[String] {
     if c.model == none() {
-        return generated_function_name(in a, trait_name, c.self_ty, method);
+        let r = trait_ref_node_at(in a, c.trait_ref);
+        return generated_function_name(in a, trait_name, r.args, c.self_ty, method);
     }
     let mut text = String::new();
     text.push_str(in MODEL_PREFIX);
@@ -1487,7 +1507,7 @@ pub fn pact_pass1_ast(in source: Str, in a: Ast, builtin_from: u64) -> Option[As
         );
         if item.kind == ITEM_TRAIT {
             let t = trait_at(in a, item.node);
-            if list_len(in a, t.generics) != 0 || !assoc_declared_once(in a, t) {
+            if !type_generics_only(in a, t.generics) || !assoc_declared_once(in a, t) {
                 return Option::None;
             }
             if list_len(in a, t.assoc) != 0 {
@@ -1559,10 +1579,15 @@ pub fn pact_pass1_ast(in source: Str, in a: Ast, builtin_from: u64) -> Option[As
             idx_from_raw[TraitRefNode](b.trait_ref),
             TraitRefNode { package: none(), name: none(), args: 0, start: 0, end: 0 }
         );
-        if r.package != none() || list_len(in a, r.args) != 0 {
+        if r.package != none() || (on_adt && list_len(in a, r.args) != 0) {
             return Option::None;
         }
-        if find_trait(in a, in traits, r.name) == none() {
+        let bound_trait = find_trait(in a, in traits, r.name);
+        if bound_trait == none() {
+            return Option::None;
+        }
+        // A trait with parameters is named with as many arguments.
+        if list_len(in a, r.args) != list_len(in a, trait_at(in a, bound_trait).generics) {
             return Option::None;
         }
         if !on_adt {
@@ -1630,17 +1655,22 @@ pub fn pact_pass1_ast(in source: Str, in a: Ast, builtin_from: u64) -> Option[As
     let self_type = b.types
         .alloc(TypeNode { kind: TYPE_NAMED, a: stub_self, b: 0, c: 0, d: 0 })
         .raw();
-    let mut stub_generics = ChunkSeq::new[u32]();
-    stub_generics.push(
-        b.generics.alloc(GenericNode { name: stub_self, bound: MODE_LINEAR, row: false }).raw()
-    );
-    let generics = list_new(inout b, in stub_generics);
+    let stub_self_generic = b.generics
+        .alloc(GenericNode { name: stub_self, bound: MODE_LINEAR, row: false })
+        .raw();
     let mut next = wrapping_add(largest_end(in a), SPAN_REGION_GAP);
     for i in 0..bound_traits.len() {
         let tr = trait_at(in a, find_trait(in a, in traits, u32_at(in bound_traits, i)));
         for j in 0..list_len(in a, tr.methods) {
             let m = list_at(in a, tr.methods, j);
             let method = fn_at(in a, m);
+            // The stub's parameters: `Self`, then the trait's own.
+            let mut stub_generics = ChunkSeq::new[u32]();
+            stub_generics.push(stub_self_generic);
+            for k in 0..list_len(in a, tr.generics) {
+                stub_generics.push(list_at(in a, tr.generics, k));
+            }
+            let generics = list_new(inout b, in stub_generics);
             let name = stub_function_name(in a, tr.name, method.name);
             let symbol = b.names.intern(in name.as_str()).id();
             let mut copy = cloner_new();
@@ -1845,6 +1875,16 @@ fn bounded_conformance(in a: Ast, in traits: ChunkSeq[u32], id: u32) -> bool {
     conformance_functions_plain(in a, in traits, id)
 }
 
+// Whether every generic of `list` is a type parameter (no effect row).
+fn type_generics_only(in a: Ast, list: u32) -> bool {
+    for i in 0..list_len(in a, list) {
+        if generic_node_at(in a, list_at(in a, list, i)).row {
+            return false;
+        }
+    }
+    true
+}
+
 fn where_at(in a: Ast, id: u32) -> WhereNode {
     a.wheres.get_or(
         idx_from_raw[WhereNode](id),
@@ -1873,7 +1913,7 @@ fn conformance_functions_plain(in a: Ast, in traits: ChunkSeq[u32], id: u32) -> 
         idx_from_raw[TraitRefNode](c.trait_ref),
         TraitRefNode { package: none(), name: none(), args: 0, start: 0, end: 0 }
     );
-    if r.package != none() || list_len(in a, r.args) != 0 {
+    if r.package != none() {
         return false;
     }
     let t = find_trait(in a, in traits, r.name);
@@ -1881,6 +1921,16 @@ fn conformance_functions_plain(in a: Ast, in traits: ChunkSeq[u32], id: u32) -> 
         return false;
     }
     let tr = trait_at(in a, t);
+    // As many arguments as the trait has parameters, each with a key.
+    if list_len(in a, r.args) != list_len(in a, tr.generics) {
+        return false;
+    }
+    let mut arg_key = String::new();
+    for i in 0..list_len(in a, r.args) {
+        if !push_key_segment(in a, list_at(in a, r.args, i), inout arg_key) {
+            return false;
+        }
+    }
     if !assoc_bindings_match(in a, tr, c) {
         return false;
     }

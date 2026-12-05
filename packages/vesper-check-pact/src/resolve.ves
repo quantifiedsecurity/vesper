@@ -1995,10 +1995,47 @@ pub struct EnvGeneric {
     pub row: bool,
 }
 
-// A trait bound `generic: Trait` of that scope (a trait without arguments).
+// One node of a trait argument's type, written in post-order: a named type or
+// a tuple, whose `children` argument types are the nodes just before it.
+pub struct EnvArg {
+    pub tuple: bool,
+    pub name: String,
+    pub children: u64,
+}
+
+// A trait bound `generic: Trait[args]` of that scope: `args` holds the
+// argument types in post-order, one tree per trait parameter.
 pub struct EnvBound {
     pub generic: u64,
     pub trait_name: String,
+    pub args: ChunkSeq[EnvArg],
+}
+
+// The types the post-order `nodes` spell, in the session's tables: one per
+// tree.
+fn env_arg_types(inout sess: PactSession, in nodes: ChunkSeq[EnvArg]) -> ChunkSeq[u32] {
+    let mut stack = ChunkSeq::new[u32]();
+    for node in nodes.as_slice() {
+        let keep = wrapping_sub(stack.len(), node.children);
+        let mut children = ChunkSeq::new[u32]();
+        let mut rest = ChunkSeq::new[u32]();
+        for i in 0..stack.len() {
+            if i < keep {
+                rest.push(u32_at(in stack, i));
+            } else {
+                children.push(u32_at(in stack, i));
+            }
+        }
+        let ty = if node.tuple {
+            sess.ctx.types.tuple(in children)
+        } else {
+            let name = sess.ctx.names.intern(in node.name.as_bytes());
+            sess.ctx.types.named(name, in children)
+        };
+        rest.push(ty);
+        stack = rest;
+    }
+    stack
 }
 
 // The models one `use model` scope names (`scopes_at` pushes `vec![model]`).
@@ -2066,12 +2103,14 @@ pub fn resolve_trait_call(
     let mut bound_traits = ChunkSeq::new[u32]();
     let mut bound_arg_start = ChunkSeq::new[u32]();
     let mut bound_arg_count = ChunkSeq::new[u32]();
-    let no_arg_tys: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut bound_arg_tys = ChunkSeq::new[u32]();
     for b in env.bounds.as_slice() {
         bound_gen_idx.push(n32(b.generic));
         bound_traits.push(sess.ctx.names.intern(in b.trait_name.as_bytes()));
-        bound_arg_start.push(0);
-        bound_arg_count.push(0);
+        bound_arg_start.push(n32(bound_arg_tys.len()));
+        let types = env_arg_types(inout sess, in b.args);
+        bound_arg_count.push(n32(types.len()));
+        bound_arg_tys.extend(in types.as_slice());
     }
     let mut assumptions = ChunkSeq::new[QGoal]();
     let mut args = ChunkSeq::new[QArg]();
@@ -2083,7 +2122,7 @@ pub fn resolve_trait_call(
         in bound_traits,
         in bound_arg_start,
         in bound_arg_count,
-        in no_arg_tys,
+        in bound_arg_tys,
         inout assumptions,
         inout args
     );

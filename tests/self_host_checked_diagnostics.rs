@@ -3710,3 +3710,98 @@ fn callee_findings_match_rust_or_decline() {
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
+
+/// The sources of [`GENERIC_TRAIT_SOURCES`] the chain computes (rows or a clean
+/// world).
+const MIN_GENERIC_TRAIT_COMPUTED: usize = 16;
+
+/// Traits with type parameters (#5978): conformances that name their
+/// arguments, bounds `T: Trait[Arg]` on functions, calls that pick the
+/// conformance by the argument, and the declarations Rust rejects. Each matches
+/// Rust or declines; none may be called clean when Rust reports an error.
+const GENERIC_TRAIT_SOURCES: &[&str] = &[
+    "trait Like[U] { fn like(in self, in u: U) -> bool; }
+     impl Like[i64] for i64 { fn like(in self, in u: i64) -> bool { self == u } }
+     fn alike[T: mod copy + Like[T]](a: T, b: T) -> bool { a.like(b) }
+     fn main() -> i64 { if alike(3, 3) { 1 } else { 0 } }",
+    "trait Like[U] { fn like(in self, in u: U) -> bool; }
+     impl Like[i64] for i64 { fn like(in self, in u: i64) -> bool { self == u } }
+     fn main() -> i64 { if 3.like(3) { 1 } else { 0 } }",
+    "trait Like[U] { fn like(in self, in u: U) -> bool; }
+     impl Like[i64] for i64 { fn like(in self, in u: i64) -> bool { self == u } }
+     impl Like[bool] for i64 { fn like(in self, in u: bool) -> bool { u } }
+     fn main() -> i64 { if 3.like(true) { 1 } else { 0 } }",
+    "trait Like[U] { fn like(in self, in u: U) -> bool; }
+     impl Like[i64] for i64 { fn like(in self, in u: i64) -> bool { self == u } }
+     fn alike[T: mod copy + Like[T]](a: T, b: T) -> bool { a.like(b) }
+     fn main() -> i64 { if alike(true, true) { 1 } else { 0 } }",
+    "trait Like[U] { fn like(in self, in u: U) -> bool; }
+     impl Like[i64] for i64 { fn like(in self, in u: i64) -> bool { self == u } }
+     fn main() -> i64 { if 3.like(true) { 1 } else { 0 } }",
+    "trait Like[U] { fn like(in self, in u: U) -> bool; }
+     impl Like[i64] for i64 { fn like(in self, in u: i64) -> bool { self == u } }
+     fn f[T: mod copy + Like[i64]](a: T) -> bool { a.like(3) }
+     fn main() -> i64 { if f(3) { 1 } else { 0 } }",
+    "trait Conv[A, B] { fn conv(in self, in a: A, in b: B) -> i64; }
+     impl Conv[i64, bool] for i64 { fn conv(in self, in a: i64, in b: bool) -> i64 { if b { a } else { 0 } } }
+     fn g[T: mod copy + Conv[i64, bool]](x: T) -> i64 { x.conv(1, true) }
+     fn main() -> i64 { g(5) }",
+    "copy struct P { v: i64 }
+     trait Like[U] { fn like(in self, in u: U) -> bool; }
+     impl Like[P] for P { fn like(in self, in u: P) -> bool { self.v == u.v } }
+     fn same[T: mod copy + Like[T]](a: T, b: T) -> bool { a.like(b) }
+     fn main() -> i64 { if same(P { v: 1 }, P { v: 1 }) { 1 } else { 0 } }",
+    "trait Like[U] { fn like(in self, in u: U) -> bool; }
+     impl Like[i64] for i64 { fn like(in self, in u: i64) -> bool { self == u } }
+     fn main() -> i64 { if Like::like(3, 3) { 1 } else { 0 } }",
+    "trait Like[U] { fn like(in self, in u: U) -> bool; }
+     impl Like[Missing] for i64 { fn like(in self, in u: i64) -> bool { true } }
+     fn main() -> i64 { 0 }",
+    "trait Like[U] { fn like(in self, in u: U) -> bool; }
+     fn f[T: mod copy + Like[Missing]](a: T) -> bool { true }
+     fn main() -> i64 { 0 }",
+    "trait Like[U] { fn like(in self, in u: U) -> bool; }
+     fn f[T: mod copy + Like](a: T) -> bool { true }
+     fn main() -> i64 { 0 }",
+    "trait Like[U] { fn like(in self, in u: U) -> bool; }
+     impl Like for i64 { fn like(in self, in u: i64) -> bool { true } }
+     fn main() -> i64 { 0 }",
+    "trait Like[U] { fn like(in self, in u: U) -> bool; }
+     impl Like[i64] for i64 { fn like(in self, in u: bool) -> bool { true } }
+     fn main() -> i64 { 0 }",
+    "trait Like[U] { fn like(in self, in u: U) -> bool; }
+     impl Like[i64] for i64 { fn like(in self, in u: i64) -> bool { true } }
+     impl Like[i64] for i64 { fn like(in self, in u: i64) -> bool { false } }
+     fn main() -> i64 { 0 }",
+    "trait Keep[T: mod copy] { fn keep(in self, in t: T) -> i64; }
+     impl Keep[i64] for bool { fn keep(in self, in t: i64) -> i64 { t } }
+     fn main() -> i64 { true.keep(4) }",
+    "trait Like[U] { fn like(in self, in u: U) -> bool; }
+     impl Like[i64] for i64 { fn like(in self, in u: i64) -> bool { self == u } }
+     fn alike[T: mod copy + Like[T]](a: T, b: T) -> bool { a.like(b) }
+     fn twice[T: mod copy + Like[T]](a: T) -> bool { alike(a, a) }
+     fn main() -> i64 { if twice(3) { 1 } else { 0 } }",
+    "trait Like[U] { fn like(in self, in u: U) -> bool; }
+     impl Like[i64] for i64 { fn like(in self, in u: i64) -> bool { self == u } }
+     fn alike[T: mod copy + Like[T]](a: T, b: T) -> bool { a.like(b) }
+     fn main() -> i64 { if alike(3, true) { 1 } else { 0 } }",
+];
+
+#[test]
+fn generic_trait_sources_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in GENERIC_TRAIT_SOURCES.iter().enumerate() {
+        tally.compare(&format!("generic trait source {i}"), source);
+    }
+    tally.report("generic trait sources");
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    let computed = tally.matched + tally.declined.get(CERTIFIED).copied().unwrap_or(0);
+    assert!(
+        computed >= MIN_GENERIC_TRAIT_COMPUTED,
+        "{computed} computed: {:?}",
+        tally.declined
+    );
+}

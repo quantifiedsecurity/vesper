@@ -138,6 +138,51 @@ fn enc_type(inout e: Enc, in types: Types, in names: Names, ty: u32) -> u64 {
     at
 }
 
+// The type `t` of `a` (a trait argument), written as a type of the plan input:
+// named types and tuples; anything else fails the input.
+fn enc_ast_type(inout e: Enc, in a: Ast, t: u32) -> u64 {
+    let n = type_at(in a, t);
+    let mut args = ChunkSeq::new[u64]();
+    let mut words = ChunkSeq::new[u64]();
+    if n.kind == TYPE_NAMED {
+        for i in 0..list_len(in a, n.b) {
+            let arg = enc_ast_type(inout e, in a, list_at(in a, n.b, i));
+            args.push(arg);
+        }
+        words.push(TYPE_WORD_NAMED);
+        let text = name_text(in a, n.a);
+        let name = enc_name(inout e, text.as_bytes());
+        words.push(name);
+    } else if n.kind == TYPE_TUPLE {
+        for i in 0..list_len(in a, n.a) {
+            let arg = enc_ast_type(inout e, in a, list_at(in a, n.a, i));
+            args.push(arg);
+        }
+        words.push(TYPE_WORD_TUPLE);
+    } else {
+        e.failed = true;
+        return 0;
+    }
+    words.push(args.len());
+    words.extend(in args.as_slice());
+    let at = e.type_count;
+    e.type_count = add(at, 1);
+    e.types.extend(in words.as_slice());
+    at
+}
+
+// The arguments of trait reference `tr`: their count, then their types.
+fn enc_trait_args(inout e: Enc, in a: Ast, tr: TraitRefNode, inout body: ChunkSeq[u64]) {
+    let count = list_len(in a, tr.args);
+    let mut written = ChunkSeq::new[u64]();
+    for i in 0..count {
+        let arg = enc_ast_type(inout e, in a, list_at(in a, tr.args, i));
+        written.push(arg);
+    }
+    body.push(count);
+    body.extend(in written.as_slice());
+}
+
 fn literal_magnitude(value: i64) -> u64 {
     if value < 0 {
         wrapping_u64(wrapping_neg_i64(value))
@@ -657,13 +702,10 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast, input_types: u64) -> Optio
             body.push(mine.len());
             for k in 0..mine.len() {
                 let tr = trait_ref_at(in original, u32_at(in mine, k));
-                if list_len(in original, tr.args) != 0 {
-                    return Option::None;
-                }
                 let trait_name = name_text(in original, tr.name);
                 let trait_word = enc_name(inout e, trait_name.as_bytes());
                 body.push(trait_word);
-                body.push(0);
+                enc_trait_args(inout e, in original, tr, inout body);
             }
         }
         // Every bound must be on a generic of its function.
@@ -699,7 +741,7 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast, input_types: u64) -> Optio
             e.types.push(0);
             e.type_count = add(at, 1);
             body.push(at);
-            body.push(0);
+            enc_trait_args(inout e, in original, tr, inout body);
         }
         // The calls: by start, outer before inner at one start (pre-order).
         let mut found = ChunkSeq::new[u64]();

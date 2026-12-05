@@ -9,7 +9,7 @@ use @vesper/ast::{
 };
 use @vesper/check-collect::{name_text};
 use @vesper/check-data::util::{u32_at, u8_at};
-use @vesper/check-pact::{EnvBound, EnvGeneric, ResolveEnv, env_empty};
+use @vesper/check-pact::{EnvArg, EnvBound, EnvGeneric, ResolveEnv, env_empty};
 use @vesper-std/arena::{idx_from_raw};
 use self::pact_ast::{bounded_conformance_of};
 
@@ -27,6 +27,39 @@ fn spelled(in a: Ast, sym: u32, in text: ChunkSeq[u8]) -> bool {
         }
     }
     true
+}
+
+// `TypeNode::kind` of a named type and a tuple.
+const TYPE_NAMED: u8 = 1;
+const TYPE_TUPLE: u8 = 2;
+
+// Appends the post-order nodes of type `t`; false for a type the scope cannot
+// spell (anything but named types and tuples).
+fn push_env_arg(in a: Ast, t: u32, inout args: ChunkSeq[EnvArg]) -> bool {
+    let n = type_at(in a, t);
+    if n.kind == TYPE_NAMED {
+        for i in 0..list_len(in a, n.b) {
+            if !push_env_arg(in a, list_at(in a, n.b, i), inout args) {
+                return false;
+            }
+        }
+        args.push(EnvArg {
+            tuple: false,
+            name: name_text(in a, n.a),
+            children: list_len(in a, n.b)
+        });
+        return true;
+    }
+    if n.kind == TYPE_TUPLE {
+        for i in 0..list_len(in a, n.a) {
+            if !push_env_arg(in a, list_at(in a, n.a, i), inout args) {
+                return false;
+            }
+        }
+        args.push(EnvArg { tuple: true, name: String::new(), children: list_len(in a, n.a) });
+        return true;
+    }
+    false
 }
 
 // `ItemNode::kind` of a function.
@@ -89,7 +122,19 @@ pub fn trait_scope(in a: Ast, in function: ChunkSeq[u8]) -> ResolveEnv {
             );
             for g in 0..names.len() {
                 if u32_at(in names, g) == b.param {
-                    env.bounds.push(EnvBound { generic: g, trait_name: name_text(in a, r.name) });
+                    let mut args = ChunkSeq::new[EnvArg]();
+                    for k in 0..list_len(in a, r.args) {
+                        if !push_env_arg(in a, list_at(in a, r.args, k), inout args) {
+                            // An argument the scope cannot spell: the function
+                            // has no scope, which leaves its calls queried.
+                            return env_empty();
+                        }
+                    }
+                    env.bounds.push(EnvBound {
+                        generic: g,
+                        trait_name: name_text(in a, r.name),
+                        args: args
+                    });
                 }
             }
         }
@@ -149,7 +194,11 @@ fn conformance_scope(in a: Ast, id: u32) -> ResolveEnv {
         let t = type_at(in a, wh.ty);
         for g in 0..names.len() {
             if u32_at(in names, g) == t.a {
-                env.bounds.push(EnvBound { generic: g, trait_name: name_text(in a, r.name) });
+                env.bounds.push(EnvBound {
+                    generic: g,
+                    trait_name: name_text(in a, r.name),
+                    args: ChunkSeq::new[EnvArg]()
+                });
             }
         }
     }
