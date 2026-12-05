@@ -8,7 +8,9 @@
 // enclosing match borrows. A function that holds a linear value must pass
 // `linear_proof` (linear.ves), which also follows its moves.
 
-use @vesper/check-core-typing::exprs::{Arg, Ck, Ex, ex_site, fn_index};
+use @vesper/check-core-typing::exprs::{
+    Arg, Ck, Ex, answered_diagnostic, answered_function, ex_site, fn_index
+};
 use @vesper/check-core-typing::methods::{
     is_method, is_seq_or_slice, is_text, seq_elem, sequence_view_pass
 };
@@ -122,11 +124,22 @@ fn arg_pass(inout ck: Ck, ex: Ex, i: u64, arg: Arg) -> u8 {
         return arg.pass;
     }
     let callee = ck.ex(ex.x);
+    // A trait call the driver answered with a generated function.
+    let answered = answered_function(in ck, ex.start, ex.end);
+    if answered != NONE32 && callee.kind == E_FIELD {
+        return param_pass(in ck, answered, wrapping_add(i, 1));
+    }
+    if answered_diagnostic(in ck, ex.start, ex.end) {
+        return P_IN;
+    }
     if callee.kind == E_FIELD {
         return method_pass(inout ck, callee.y, wrapping_add(i, 1));
     }
     if callee.kind == E_NAME {
-        let f = fn_index(in ck, callee.x);
+        let mut f = fn_index(in ck, callee.x);
+        if f == NONE32 {
+            f = answered;
+        }
         if f != NONE32 {
             return param_pass(in ck, f, i);
         }
@@ -587,7 +600,14 @@ fn call_conflicts(
     let mut lo = ex.start;
     let mut hi = ex.end;
     if callee.kind == E_FIELD {
-        let mut pass = method_pass(inout ck, callee.y, 0);
+        let answered = answered_function(in ck, ex.start, ex.end);
+        let mut pass = if answered != NONE32 {
+            param_pass(in ck, answered, 0)
+        } else if answered_diagnostic(in ck, ex.start, ex.end) {
+            P_IN
+        } else {
+            method_pass(inout ck, callee.y, 0)
+        };
         let ty = ex_type(in ck, callee.x);
         if ck.shared_view_args.try_get(widen_u64(e)).unwrap_or(false)
             || shared_builtin_read(inout ck, ty, callee.y, ex)
@@ -868,12 +888,15 @@ fn element_view_call(inout ck: Ck, call: Ex) -> bool {
 }
 
 // Whether a checked body may hold an ownership error core typing does
-// not write. `user[i]` marks `params[i]` as a parameter of the source.
+// not write. `user[i]` marks `params[i]` as a parameter of the source. A
+// function from `generated` on is a generated stub (a bound stub of the
+// first-pass module, whose diagnostics Rust drops), not checked here.
 pub fn maybe_ownership_error(
     inout ck: Ck,
     in user: ChunkSeq[u8],
     inout unwinds: ChunkSeq[FailUnwind],
-    in proj: Projections
+    in proj: Projections,
+    generated: u64
 ) -> Str {
     let count = ck.exs.len();
     let mut borrowed: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -897,6 +920,9 @@ pub fn maybe_ownership_error(
     for k in 0..span_count(in spans) {
         let lo = span_start(in spans, k);
         let hi = span_end(in spans, k);
+        if lo >= generated {
+            continue;
+        }
         if linear_function(inout ck, lo, hi)
             && !linear_proof(inout ck, in user, lo, hi, inout unwinds)
         {

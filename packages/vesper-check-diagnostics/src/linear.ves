@@ -16,7 +16,8 @@
 // `O` rows) is an abortable checkpoint.
 
 use @vesper/check-core-typing::exprs::{
-    Ck, Ex, checked_mode_at, effect_decl, fn_index, region_call_at
+    Ck, Ex, answered_diagnostic, answered_function, checked_mode_at, effect_decl, fn_index,
+    region_call_at
 };
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, substitute, vars_new};
 use @vesper/check-data::util::{u32_at, u64_at, u8_at};
@@ -790,18 +791,28 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
     let mut by_value = false;
     let mut first: u64 = 0;
     let mut effectful = true;
+    // A trait call answered with a diagnostic: core typing never checked its
+    // operands, so none is consumed.
+    let reported = answered_diagnostic(in ck, ex.start, ex.end);
     st.args = wrapping_add(st.args, 1);
     if callee.kind == E_FIELD {
         let receiver_ty = ex_type(in ck, callee.x);
         f = method_fn(inout ck, receiver_ty, callee.y);
+        if f == NONE32 {
+            // A trait method the driver answered with a generated function
+            // (a bound stub or a conformance method).
+            f = answered_function(in ck, ex.start, ex.end);
+        }
         first = 1;
         let lent = lent_seq_method(inout ck, receiver_ty, callee.y);
         let pass = if lent {
             P_IN
-        } else if f == NONE32 {
-            NONE8
-        } else {
+        } else if f != NONE32 {
             param_pass_of(in ck, f, 0)
+        } else if reported {
+            P_IN
+        } else {
+            NONE8
         };
         if pass == NONE8 {
             // A receiver whose pass is not known: a lent place of a binding
@@ -843,6 +854,10 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
             fn_ty = ex_type(in ck, ex.x);
         } else {
             f = fn_index(in ck, callee.x);
+            if f == NONE32 {
+                // A trait path call (`Trait::method(x)`) the driver answered.
+                f = answered_function(in ck, ex.start, ex.end);
+            }
             if f != NONE32 {
                 effectful = abortable_call(in ck, f);
             } else {
@@ -879,6 +894,8 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
             pass = P_SINK;
         } else if f != NONE32 {
             pass = param_pass_of(in ck, f, wrapping_add(i, first));
+        } else if reported {
+            pass = P_IN;
         } else if fn_ty != NONE32 {
             let node = ck.ctx.types.node(fn_ty);
             if node.kind == TyKind::Fn && i < widen_u64(node.n) {

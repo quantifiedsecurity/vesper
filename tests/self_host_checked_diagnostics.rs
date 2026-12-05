@@ -39,6 +39,9 @@ fn fields_entry() -> &'static Entry {
 
 /// The answer's first line when the chain computed the diagnostics.
 const ANSWER_OK: &str = "ok";
+/// Set to print each declined source's reason beside Rust's rows.
+const HARNESS_VERBOSE: &str = "CHECK_HARNESS_VERBOSE";
+
 /// The prefix of the answer's first line when it declined.
 const ANSWER_DECLINED: &str = "declined ";
 /// The prefixes of a diagnostic's related-label and help lines.
@@ -288,6 +291,9 @@ impl Tally {
         }
         match v {
             Ok((Answer::Declined(reason), Err(fields_reason))) if reason == fields_reason => {
+                if std::env::var(HARNESS_VERBOSE).is_ok() {
+                    eprintln!("{name}: declined {reason}; rust reports {rows:?}");
+                }
                 *self.declined.entry(reason).or_default() += 1
             }
             Ok((Answer::Rows(v), Ok(fields))) if v == rows && fields == hybrid_fields(&r) => {
@@ -1616,7 +1622,7 @@ fn bounded_functions_match_rust_or_decline() {
     );
 }
 
-const MIN_BOUNDED_MATCHED: usize = 1;
+const MIN_BOUNDED_MATCHED: usize = 5;
 
 #[test]
 fn resolved_conformances_match_rust_or_decline() {
@@ -1637,7 +1643,7 @@ fn resolved_conformances_match_rust_or_decline() {
     );
 }
 
-const MIN_RESOLVED_CONFORMANCE_COMPUTED: usize = 14;
+const MIN_RESOLVED_CONFORMANCE_COMPUTED: usize = 17;
 
 #[test]
 fn plain_conformances_match_rust_or_decline() {
