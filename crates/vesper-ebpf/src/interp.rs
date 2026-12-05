@@ -370,6 +370,26 @@ pub const TASK_COMM_LEN: usize = 16;
 impl Task {
     /// A task named `comm` (truncated to 15 bytes).
     pub fn named(comm: &str, pid: u32, tgid: u32) -> Task {
+        #[cfg(vesper_port)]
+        {
+            let mut c = [0u8; TASK_COMM_LEN];
+            crate::port_binding::interp_task_comm(comm.as_bytes(), &mut c);
+            Task {
+                pid,
+                tgid,
+                uid: 0,
+                gid: 0,
+                comm: c,
+            }
+        }
+        #[cfg(not(vesper_port))]
+        {
+            Self::named_reference(comm, pid, tgid)
+        }
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    pub fn named_reference(comm: &str, pid: u32, tgid: u32) -> Task {
         let mut c = [0u8; TASK_COMM_LEN];
         for (d, s) in c.iter_mut().zip(comm.bytes().take(TASK_COMM_LEN - 1)) {
             *d = s;
@@ -1815,6 +1835,75 @@ mod port {
             ctx: bytes[plen..plen + clen].to_vec(),
             tail_calls: w[run_word::TAIL_CALLS] as u32,
         })
+    }
+}
+
+#[cfg(test)]
+mod task_named_differential {
+    use super::*;
+
+    #[test]
+    fn vesper_task_named_matches_reference() {
+        for comm in [
+            "",
+            "a",
+            "vesper",
+            "exactly_fifteen",
+            "sixteen_bytes_16",
+            "very_long_task_name_exceeding_limit",
+        ] {
+            assert_eq!(
+                Task::named(comm, 123, 456),
+                Task::named_reference(comm, 123, 456),
+                "comm={comm}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn abba_task_named() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 20_000;
+        const EPOCHS: usize = 7;
+        let comms = [
+            "",
+            "vesper",
+            "sixteen_bytes_16",
+            "very_long_task_name_exceeding_limit",
+        ];
+        let time = |f: &dyn Fn()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            for c in comms {
+                let _ = std::hint::black_box(Task::named(c, 1000, 1000));
+            }
+        };
+        let rust = || {
+            for c in comms {
+                let _ = std::hint::black_box(Task::named_reference(c, 1000, 1000));
+            }
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "interp::Task::named port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
     }
 }
 

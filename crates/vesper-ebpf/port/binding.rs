@@ -1227,6 +1227,7 @@ unsafe extern "C" {
     fn vesper_ebpf_interp_run(slots: *mut u64, kf: *mut u64, ptype: i64, input: i64, pkt: *mut u64, ctx: *mut u64, cfg: *mut u64, maps: *mut u64, nmain: i64, tails: *mut u64, tslots: *mut u64, taux: *mut u64, reuse: i64, m: *mut u64) -> i64;
     fn vesper_ebpf_interp_skb_test_run_class(packet: *mut u64) -> i64;
     fn vesper_ebpf_interp_skb_to_ctx(fields: *mut u64, ctx: *mut u64) -> i64;
+    fn vesper_ebpf_interp_task_comm(comm: *mut u64, out: *mut u64) -> i64;
     fn vesper_ebpf_mitigator_reference_decision(result: *mut u64, packet: *mut u64, prior_count: *mut u64, threshold: i64) -> i64;
     fn vesper_ebpf_program_has_packet(p: *mut u64) -> i64;
     fn vesper_ebpf_program_is_tracing(p: *mut u64) -> i64;
@@ -2031,6 +2032,15 @@ pub fn interp_skb_to_ctx(fields: &[u64], ctx: &mut [u8]) -> () {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(fields, |view_fields| vesper_port_abi::with_slice_mut(ctx, |view_ctx| unsafe { vesper_ebpf_interp_skb_to_ctx(view_fields, view_ctx) }));
+    { let _ = raw; }
+}
+
+/// Calls `interp_task_comm` of the Vesper library `ebpf` (`vesper_ebpf_interp_task_comm`).
+pub fn interp_task_comm(comm: &[u8], out: &mut [u8]) -> () {
+    // SAFETY: `vesper_ebpf_interp_task_comm` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(comm, |view_comm| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_ebpf_interp_task_comm(view_comm, view_out) }));
     { let _ = raw; }
 }
 
