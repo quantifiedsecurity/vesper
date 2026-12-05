@@ -173,7 +173,7 @@ pub fn decode_for(source: &str, words: &[u64], include_tests: bool) -> Parse {
 /// Whether the module carries a generator the Vesper parser lowered or left
 /// as a deferred shell. Only the Vesper checker finishes and certifies those;
 /// the Rust checker needs the parse-time lowering.
-fn uses_vesper_generator_lowering(module: &Module) -> bool {
+pub(crate) fn uses_vesper_generator_lowering(module: &Module) -> bool {
     module.items.iter().any(|item| match item {
         Item::Adt(adt) => adt.name.starts_with(GENERATOR_FRAME_PREFIX),
         Item::Function(f) => is_generator_shell(f),

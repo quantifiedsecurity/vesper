@@ -207,6 +207,13 @@ fn assembled_from(
         });
     }
     assert_eq!(r.at, words.len(), "vesper-hybrid: trailing assembled words");
+    // Only the Vesper checker finishes a generator the Vesper lowering left
+    // as a shell (a `gen fn` in a test block under `--include-tests`); the
+    // Rust checker needs Rust's own load.
+    if parse_words::uses_vesper_generator_lowering(&module) {
+        PARSE_FALLBACKS.fetch_add(1, Relaxed);
+        return rust();
+    }
     let assembled = finish(module, qualified, diagnostics);
     timer.lap(&COST.decode);
     COST.call(false, rust, |rust| {
