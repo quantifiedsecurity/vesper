@@ -30,6 +30,25 @@ use vesper::ast::{Effects, Mode, Pass, Type};
 use vesper::check::World;
 use vesper::{check, ffi_lowering, native, packages};
 
+/// The name prefix of the items the Rust parser lowers a generator to (its
+/// frame, continuation and their methods: `FRAME_PREFIX` of
+/// crates/vesper-syntax/src/parser/generators.rs).
+pub const GENERATOR_FRAME_PREFIX: &str = "_generator_";
+
+/// Whether the Rust parser lowered a generator of `m` to a frame. The Rust
+/// and Vesper lowerings agree on what a generator means but not on its
+/// frame's layout, names or spans, so the declaration differentials leave
+/// such a module to the AST differential, which compares generators up to
+/// their generated names and frames (#5748), and to the run differentials,
+/// which compare behaviour.
+pub fn has_generator_frames(m: &vesper::ast::Module) -> bool {
+    m.items.iter().any(|item| match item {
+        vesper::ast::Item::Adt(a) => a.name.starts_with(GENERATOR_FRAME_PREFIX),
+        vesper::ast::Item::Function(f) => f.name.starts_with(GENERATOR_FRAME_PREFIX),
+        _ => false,
+    })
+}
+
 pub fn repo() -> PathBuf {
     // The root package's tests, or a workspace crate's that includes this
     // file by path (crates/vesper-codegen-swap-test, #1275): the nearest

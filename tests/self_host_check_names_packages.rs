@@ -1062,6 +1062,10 @@ fn corpus_packages_assemble_like_rust() {
     let mut failures = vec![];
     for dir in &dirs {
         let Some(l) = load(dir) else { continue };
+        // Generator frames are the AST differential's (#5748).
+        if check_harness::has_generator_frames(&l.assembled.module) {
+            continue;
+        }
         compared += 1;
         diagnostics += l.assembled.diagnostics.len();
         if let Some(d) = compare(&l) {

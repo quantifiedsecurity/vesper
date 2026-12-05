@@ -19,7 +19,8 @@ use @vesper/ast::{
     pat_at, type_at, PAT_RANGE
 };
 use @vesper/check-collect::{
-    Collected, Entry, entry_at, key_text, name_is, name_text, shift_of, sorted_keys, word32
+    Collected, Entry, Norm, entry_at, key_text, label_index, name_is, name_text, norm_of,
+    region_active, shift_of, sorted_keys, source_name, word32
 };
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::types::{EffNode, TyKind};
@@ -53,6 +54,21 @@ const X_CONTINUE: u64 = 19;
 const X_RETURN: u64 = 20;
 const X_CLOSURE: u64 = 21;
 const X_HANDLE: u64 = 22;
+
+// `regions::BOX_TYPE`, `regions::WATERMARK_TYPE`, `tiled::TILED_SEQ_TYPE`
+// and `regions::REGION_EFFECT`.
+const BOX_TYPE: Str = "RegionBox";
+const WATERMARK_TYPE: Str = "Watermark";
+const TILED_SEQ_TYPE: Str = "TiledSeq";
+const REGION_EFFECT: Str = "Region";
+// A `TiledSeq[T, r]`'s arity and the index of its region argument.
+const TILED_SEQ_ARITY: u64 = 2;
+const TILED_SEQ_REGION_ARG: u64 = 1;
+// `check::function_capability`'s label: `$fncap:<function>:<index>`.
+const FNCAP_PREFIX: Str = "$fncap:";
+const COLON: u8 = 58;
+const DIGIT_ZERO: u8 = 48;
+const DECIMAL: u64 = 10;
 
 // @vesper/ast argument pass of `sink`.
 const PASS_SINK: u8 = 2;
@@ -249,6 +265,9 @@ pub struct Lw {
     element_views: bool,
     // The functions with a body.
     bodies: u64,
+    // The world's `Region` effect is the built-in one: signatures name
+    // their region labels as capability rows (`regions::normalize`).
+    regions: bool,
     facts: Facts
 }
 
@@ -263,6 +282,7 @@ fn lw_new(sink facts: Facts) -> Lw {
         floats: false,
         element_views: false,
         bodies: 0,
+        regions: false,
         facts: facts
     }
 }
@@ -465,6 +485,98 @@ pub fn ty(inout ctx: Ctx, in a: Ast, t: u32) -> u32 {
     } else {
         ctx.types.infer
     }
+}
+
+// `ty` of a signature type with the function's region labels as its own
+// capability rows (`regions::normalize` in `World::collect` when the
+// built-in `Region` is active): the region argument of `RegionBox[r, T]`,
+// `Watermark[r]` and `TiledSeq[T, r]` naming one of the function's
+// `r: Region` labels becomes `eff [$fncap:<function>:<i>: Region]`.
+fn signature_ty(inout ctx: Ctx, in a: Ast, t: u32, in nm: Norm) -> u32 {
+    if !nm.active || t == none() {
+        return ty(inout ctx, in a, t);
+    }
+    let n = type_at(in a, t);
+    if n.kind == T_NAMED {
+        let count = list_len(in a, n.b);
+        let at = if name_is(in a, n.a, BOX_TYPE) || name_is(in a, n.a, WATERMARK_TYPE) {
+            0
+        } else if name_is(in a, n.a, TILED_SEQ_TYPE) && count == TILED_SEQ_ARITY {
+            TILED_SEQ_REGION_ARG
+        } else {
+            count
+        };
+        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for i in 0..count {
+            let arg = list_at(in a, n.b, i);
+            let index = if i == at {
+                label_index(in a, in nm, source_name(in a, arg))
+            } else {
+                none()
+            };
+            if index != none() {
+                args.push(capability_row(inout ctx, in nm, index));
+            } else {
+                args.push(signature_ty(inout ctx, in a, arg, in nm));
+            }
+        }
+        let s = sym(inout ctx, in a, n.a);
+        ctx.types.named(s, in args)
+    } else if n.kind == T_TUPLE {
+        let count = list_len(in a, n.a);
+        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for i in 0..count {
+            args.push(signature_ty(inout ctx, in a, list_at(in a, n.a, i), in nm));
+        }
+        ctx.types.tuple(in args)
+    } else if n.kind == T_FN {
+        let pairs = list_len(in a, n.a) / FN_TYPE_PARAM_WIDTH;
+        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut passes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for i in 0..pairs {
+            passes.push(wrapping_u8(record_at(
+                in a,
+                n.a,
+                i,
+                FN_TYPE_PARAM_WIDTH,
+                FN_TYPE_PARAM_PASS
+            )));
+            args.push(signature_ty(
+                inout ctx,
+                in a,
+                record_at(in a, n.a, i, FN_TYPE_PARAM_WIDTH, FN_TYPE_PARAM_TYPE),
+                in nm
+            ));
+        }
+        let result = signature_ty(inout ctx, in a, n.b, in nm);
+        let row = row_of(inout ctx, in a, n.c);
+        ctx.types.mk_with(TyKind::Fn, wrapping_u8(n.d), 0, in args, in passes, result, row, 0)
+    } else {
+        ty(inout ctx, in a, t)
+    }
+}
+
+// `regions::region_row(function_capability(key, index))` as a type id.
+fn capability_row(inout ctx: Ctx, in nm: Norm, index: u32) -> u32 {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in FNCAP_PREFIX.as_bytes());
+    text.extend(in nm.key.as_bytes());
+    text.push(COLON);
+    put_decimal(inout text, widen_u64(index));
+    let label = wrapping_add(ctx.names.intern(in text.as_slice()), 1);
+    let region = name_str(inout ctx, in REGION_EFFECT);
+    let mut effs: ChunkSeq[EffNode] = ChunkSeq::new[EffNode]();
+    let args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    effs.push(EffNode { label: label, name: region, a: 0, n: 0 });
+    let row = ctx.types.mk_row(in effs, in args, 0);
+    ctx.types.row_type(row)
+}
+
+fn put_decimal(inout text: ChunkSeq[u8], v: u64) {
+    if v >= DECIMAL {
+        put_decimal(inout text, v / DECIMAL);
+    }
+    text.push(wrapping_add(DIGIT_ZERO, wrapping_u8(v % DECIMAL)));
 }
 
 // ---------------------------------------------------------------- rows
@@ -1048,12 +1160,27 @@ fn handler(
 
 // A parameter: name, pass, projections, type, span (`Lw::param`). An
 // `impl` method's `self` without a type has the block's type.
+// A closure's or effect operation's parameter: no region normalization.
 fn param(
     inout ctx: Ctx,
     in a: Ast,
     p: ParamNode,
     self_ty: u32,
     shift: u32,
+    inout r#out: ChunkSeq[u64]
+) {
+    let off = norm_of(in a, none(), in String::new(), false);
+    signature_param(inout ctx, in a, p, self_ty, shift, in off, inout r#out);
+}
+
+// A function's parameter, its type normalized by `nm`.
+fn signature_param(
+    inout ctx: Ctx,
+    in a: Ast,
+    p: ParamNode,
+    self_ty: u32,
+    shift: u32,
+    in nm: Norm,
     inout r#out: ChunkSeq[u64]
 ) {
     r#out.push(name(inout ctx, in a, p.name));
@@ -1070,9 +1197,9 @@ fn param(
     }
     let infer = p.ty == none() || type_at(in a, p.ty).kind == T_INFER;
     if self_ty != none() && infer && name_is(in a, p.name, "self") {
-        r#out.push(widen_u64(ty(inout ctx, in a, self_ty)));
+        r#out.push(widen_u64(signature_ty(inout ctx, in a, self_ty, in nm)));
     } else {
-        r#out.push(widen_u64(ty(inout ctx, in a, p.ty)));
+        r#out.push(widen_u64(signature_ty(inout ctx, in a, p.ty, in nm)));
     }
     r#out.push(widen_u64(wrapping_add(p.start, shift)));
     r#out.push(widen_u64(wrapping_add(p.end, shift)));
@@ -1118,19 +1245,21 @@ fn fn_words(
         self_ty = b.ty;
         gcount = wrapping_add(gcount, list_len(in a, b.generics));
     }
+    let nm = norm_of(in a, x.node, in key, lw.regions);
     let k = list_len(in a, n.params);
     r#out.push(k);
     for i in 0..k {
-        param(
+        signature_param(
             inout ctx,
             in a,
             param_node(in a, list_at(in a, n.params, i)),
             self_ty,
             shift,
+            in nm,
             inout r#out
         );
     }
-    r#out.push(widen_u64(ty(inout ctx, in a, n.result)));
+    r#out.push(widen_u64(signature_ty(inout ctx, in a, n.result, in nm)));
     let row = row_of(inout ctx, in a, n.effects);
     r#out.push(widen_u64(ctx.types.row_type(row)));
     r#out.push(gcount);
@@ -1265,6 +1394,7 @@ pub struct Section {
 
 pub fn lowering_section(inout ctx: Ctx, in w: Collected, sink facts: Facts) -> Section {
     let mut lw = lw_new(sink facts);
+    lw.regions = region_active(in w.c, in w.s);
     let functions = sorted_keys(in w.c.functions);
     let mut fns = ChunkSeq::new[u64]();
     fns.push(functions.len());

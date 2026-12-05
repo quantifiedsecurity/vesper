@@ -299,9 +299,23 @@ fn vesper_lowering_matches_rust() {
             "{}: lowered count",
             c.name
         );
+        // Rust leaves a copy constant table's initializer out of the
+        // program (it is read-only data) and lowers it only on demand
+        // (`ir::include_wasm_table_initializers`); the port lowers every
+        // initializer, so those compare against that on-demand lowering.
+        let with_tables = program
+            .functions
+            .keys()
+            .any(|name| !c.program.functions.contains_key(name))
+            .then(|| {
+                let mut reference = c.program.clone();
+                vesper::ir::include_wasm_table_initializers(c.world, &mut reference);
+                reference
+            });
+        let reference = with_tables.as_ref().unwrap_or(&c.program);
         let mut compared = Program::default();
         for (name, f) in &program.functions {
-            let Some(r) = c.program.functions.get(name) else {
+            let Some(r) = reference.functions.get(name) else {
                 bad += 1;
                 eprintln!("{}: Vesper lowered {name}, which Rust did not", c.name);
                 continue;

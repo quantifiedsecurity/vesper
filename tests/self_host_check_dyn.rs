@@ -169,7 +169,15 @@ impl Dump {
         match &p.kind {
             PatternKind::Wild => self.line(d, &format!("P _{s}")),
             PatternKind::Bind(n) => self.line(d, &format!("P bind {}{s}", q(n))),
-            PatternKind::Literal(l) => self.line(d, &format!("P lit {}{s}", lit(l))),
+            PatternKind::Literal(l) => {
+                // A suffixed literal pattern's kind, as @vesper/ast's dump
+                // writes it.
+                let ty = p
+                    .literal_kind_name()
+                    .map(|k| format!(" type={}", q(k)))
+                    .unwrap_or_default();
+                self.line(d, &format!("P lit {}{ty}{s}", lit(l)))
+            }
             PatternKind::Range { first, last } => {
                 self.line(d, &format!("P range{s}"));
                 self.pat(first, d + 1);
@@ -283,6 +291,16 @@ impl Dump {
                         d + 1,
                         &format!("arg pass={} explicit={}", pass(a.pass), b(a.explicit)),
                     );
+                    // A projected argument's branches (`x.{a, inout b}`), as
+                    // @vesper/ast's dump writes them.
+                    for (path, mode) in &a.projections {
+                        let fields = path
+                            .iter()
+                            .map(|field| q(field))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        self.line(d + 2, &format!("proj pass={} {fields}", pass(*mode)));
+                    }
                     self.expr(&a.expr, d + 2);
                 }
             }
@@ -1000,6 +1018,9 @@ fn dyn_passes_match_rust_on_the_repository_sources() {
         let Ok(source) = std::fs::read_to_string(path) else {
             continue;
         };
+        if check_harness::has_generator_frames(&vesper::parser::parse(&source).module) {
+            continue;
+        }
         for force in [false, true] {
             if let Some(d) = compare(&source, force) {
                 failures.push(format!(

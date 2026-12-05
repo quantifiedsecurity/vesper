@@ -374,12 +374,16 @@ fn collect_matches_rust() {
             ));
         }
     }
-    let (mut matched, mut skipped) = (0usize, 0usize);
+    let (mut matched, mut skipped, mut generators) = (0usize, 0usize, 0usize);
     let mut differ = vec![];
     for (name, source) in &sources {
         let parsed = vesper::parser::parse(source);
         if !parsed.diagnostics.is_empty() {
             skipped += 1;
+            continue;
+        }
+        if check_harness::has_generator_frames(&parsed.module) {
+            generators += 1;
             continue;
         }
         let v = vesper_text(source);
@@ -395,7 +399,8 @@ fn collect_matches_rust() {
         eprintln!("  {d}");
     }
     eprintln!(
-        "collect: {} sources, {matched} match, {skipped} skipped (parse errors), {} differ",
+        "collect: {} sources, {matched} match, {skipped} skipped (parse errors), \
+         {generators} with generator frames, {} differ",
         sources.len(),
         differ.len()
     );
@@ -673,11 +678,16 @@ fn decls_match_rust() {
         }
     }
     let (mut matched, mut declined, mut skipped) = (0usize, 0usize, 0usize);
+    let mut generators = 0usize;
     let mut differ = vec![];
     for (name, source) in &sources {
         let parsed = vesper::parser::parse(source);
         if !parsed.diagnostics.is_empty() {
             skipped += 1;
+            continue;
+        }
+        if check_harness::has_generator_frames(&parsed.module) {
+            generators += 1;
             continue;
         }
         let checked = vesper::check::check(&parsed.module);
@@ -714,7 +724,7 @@ fn decls_match_rust() {
         eprintln!("  {d}");
     }
     eprintln!(
-        "decls: {} sources, {matched} match, {declined} declined, {skipped} skipped (parse or check errors), {} differ",
+        "decls: {} sources, {matched} match, {declined} declined, {skipped} skipped (parse or check errors), {generators} with generator frames, {} differ",
         sources.len(),
         differ.len()
     );

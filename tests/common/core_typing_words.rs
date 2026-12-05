@@ -249,6 +249,12 @@ fn lowered_len(w: &World, span: &vesper::ast::Span) -> bool {
 struct Src<'a> {
     world: &'a World,
     lens: BTreeMap<(usize, usize), &'a Expr>,
+    /// The constant uses `arrays::lower_world` folded to their literals,
+    /// by span: the checker typed each as a call of its constant.
+    folded: BTreeMap<(usize, usize), Vec<&'a Expr>>,
+    /// The checked initializer of each folded constant, whose body
+    /// `arrays::lower_world` replaced by its literal.
+    const_bodies: BTreeMap<&'a str, &'a Expr>,
     /// Whether closures are encoded (see [`encode_expr`]).
     closures: bool,
 }
@@ -263,6 +269,7 @@ impl std::ops::Deref for Src<'_> {
 impl<'a> Src<'a> {
     fn new(world: &'a World, module: &'a Module, closures: bool) -> Self {
         let mut lens = BTreeMap::new();
+        let mut folded = BTreeMap::new();
         let mut visit = |body: &'a Expr| {
             vesper::lean::visit_exprs(body, &mut |x: &'a Expr| {
                 if let ExprKind::Call { callee, args, .. } = &x.kind
@@ -271,8 +278,32 @@ impl<'a> Src<'a> {
                 {
                     lens.insert((x.span.start, x.span.end), x);
                 }
+                if let ExprKind::Call {
+                    callee,
+                    args,
+                    types,
+                } = &x.kind
+                    && args.is_empty()
+                    && types.is_empty()
+                    && let ExprKind::Name(n) = &callee.kind
+                    && folded_constant(world, n)
+                {
+                    folded
+                        .entry((x.span.start, x.span.end))
+                        .or_insert_with(Vec::new)
+                        .push(x);
+                }
             });
         };
+        let mut const_bodies = BTreeMap::new();
+        for item in &module.items {
+            if let Item::Function(f) = item
+                && let Some(body) = &f.body
+                && folded_constant(world, &f.name)
+            {
+                const_bodies.insert(f.name.as_str(), body);
+            }
+        }
         for item in &module.items {
             match item {
                 Item::Function(f) => f.body.iter().for_each(&mut visit),
@@ -285,6 +316,8 @@ impl<'a> Src<'a> {
         Src {
             world,
             lens,
+            folded,
+            const_bodies,
             closures,
         }
     }
@@ -296,6 +329,40 @@ impl<'a> Src<'a> {
         }
         self.lens.get(&(span.start, span.end)).copied()
     }
+
+    /// The constant call a folded literal `x` replaced: a call at its span
+    /// of a constant whose literal it is (synthetic calls can share an
+    /// empty span).
+    fn folded(&self, x: &Expr) -> Option<&'a Expr> {
+        let ExprKind::Literal(literal) = &x.kind else {
+            return None;
+        };
+        let calls = self.folded.get(&(x.span.start, x.span.end))?;
+        calls.iter().copied().find(|call| {
+            let ExprKind::Call { callee, .. } = &call.kind else {
+                return false;
+            };
+            let ExprKind::Name(name) = &callee.kind else {
+                return false;
+            };
+            self.world
+                .functions
+                .get(name)
+                .and_then(|f| f.body.as_ref())
+                .is_some_and(|body| matches!(&body.kind, ExprKind::Literal(l) if l == literal))
+        })
+    }
+}
+
+/// Whether `name` is a scalar constant `arrays::lower_world` folded: its
+/// uses became its literal, and its body is that literal.
+fn folded_constant(world: &World, name: &str) -> bool {
+    vesper::arrays::is_const_function(name)
+        && world
+            .functions
+            .get(name)
+            .and_then(|f| f.body.as_ref())
+            .is_some_and(|body| matches!(body.kind, ExprKind::Literal(_)))
 }
 
 /// The array method `arrays::lower_world` rewrites to a constant.
@@ -306,6 +373,9 @@ const ARRAY_LEN: &str = "len";
 fn encode_expr(w: &Src, e: &mut Enc, x: &Expr, out: &mut Vec<u64>) {
     let (s, t) = (x.span.start as u64, x.span.end as u64);
     match &x.kind {
+        ExprKind::Literal(_) if let Some(call) = w.folded(x) => {
+            encode_expr(w, e, call, out);
+        }
         ExprKind::Literal(Literal::Int(_)) if let Some(call) = w.lowered(&x.span) => {
             encode_expr(w, e, call, out);
         }
@@ -699,7 +769,13 @@ fn exprs_input_with(w: &World, module: &Module, closures: bool) -> Vec<u8> {
         for f in fs {
             tail.push(e.name(&f.name));
             tail.extend([f.span.start as u64, f.span.end as u64]);
-            encode_expr(&src, e, f.body.as_ref().unwrap(), tail);
+            let body = src.const_bodies.get(f.name.as_str()).copied();
+            encode_expr(
+                &src,
+                e,
+                body.unwrap_or_else(|| f.body.as_ref().unwrap()),
+                tail,
+            );
         }
     })
 }
