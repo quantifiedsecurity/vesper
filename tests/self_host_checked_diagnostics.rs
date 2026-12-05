@@ -594,6 +594,21 @@ fn scalar_handler_state_preserves_linear_obligations() {
     assert_eq!(vesper_fields(linear_state), Err("ownership-linear".into()));
 }
 
+/// A Rust-rejected source: Vesper declines with `reason` or answers with
+/// Rust's diagnostics exactly (never `post-checks`).
+fn assert_rejected_exactly_or_declined(source: &str, reason: &str) {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    tally.compare("rejected source", source);
+    assert_eq!(tally.unparsed, 0, "{source}");
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    if let Err(declined) = vesper_fields(source) {
+        assert_eq!(declined, reason, "{source}");
+    }
+}
+
 #[test]
 fn ownership_respects_each_checked_functions_mode_bounds() {
     let option_methods = "fn read(values: Option[u8]) -> u8 {
@@ -623,7 +638,7 @@ fn ownership_respects_each_checked_functions_mode_bounds() {
             rust(&source).unwrap().iter().any(|d| d.code == code),
             "{source}"
         );
-        assert_eq!(vesper_fields(&source), Err(reason.into()), "{source}");
+        assert_rejected_exactly_or_declined(&source, reason);
     }
 }
 
@@ -925,7 +940,7 @@ fn ownership_follows_disjoint_sink_arguments_in_returned_calls() {
 
     let prior_move = source.replace("for i", "consume(sink value);\n            for i");
     assert!(rust(&prior_move).unwrap().iter().any(|d| d.code == "E0303"));
-    assert_eq!(vesper_fields(&prior_move), Err("ownership-move".into()));
+    assert_rejected_exactly_or_declined(&prior_move, "ownership-move");
 
     for (params, args) in [
         ("sink first: Args, in second: Args", "sink value, in value"),
@@ -937,7 +952,7 @@ fn ownership_follows_disjoint_sink_arguments_in_returned_calls() {
              fn choose(sink value: Args) {{ return consume({args}); }}"
         );
         assert!(rust(&bad).unwrap().iter().any(|d| d.code == "E0301"));
-        assert_eq!(vesper_fields(&bad), Err("ownership-move".into()), "{bad}");
+        assert_rejected_exactly_or_declined(&bad, "ownership-move");
     }
 }
 
@@ -967,7 +982,7 @@ fn ownership_follows_unique_affine_fields_in_returned_records() {
         (&incomplete, "E0204"),
     ] {
         assert!(rust(bad).unwrap().iter().any(|d| d.code == code), "{bad}");
-        assert_eq!(vesper_fields(bad), Err("ownership-move".into()), "{bad}");
+        assert_rejected_exactly_or_declined(bad, "ownership-move");
     }
 }
 
@@ -2756,6 +2771,163 @@ fn ownership_findings_match_rust_or_decline() {
         }
     }
     tally.report("ownership finding sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+const TOKEN_PRELUDE: &str = "struct Token { id: i64 }
+         fn take(sink token: Token) {}
+         fn peek(in token: Token) {}
+         fn make() -> Token {
+             Token { id: 1 }
+         }
+         fn call(sink f: fn() -> i64) -> i64 {
+             f()
+         }
+         fn main() {}
+         ";
+
+/// Rust-rejected affine programs: the flag says whether Vesper must answer
+/// with Rust's diagnostics (E0303 with labels) instead of declining.
+const AFFINE_FINDING_SOURCES: &[(&str, bool)] = &[
+    // A binding moved twice.
+    (
+        "fn twice(sink token: Token) {
+             take(sink token);
+             take(sink token);
+         }",
+        true,
+    ),
+    // A local moved twice.
+    (
+        "fn local_twice() {
+             let token = make();
+             take(sink token);
+             take(sink token);
+         }",
+        true,
+    ),
+    // Moved, then borrowed.
+    (
+        "fn moved_then_peeked(sink token: Token) {
+             take(sink token);
+             peek(in token);
+         }",
+        true,
+    ),
+    // Borrowed, then moved twice.
+    (
+        "fn peeked_then_twice(sink token: Token) {
+             peek(in token);
+             take(sink token);
+             take(sink token);
+         }",
+        true,
+    ),
+    // Moved three times: both later uses name the first move.
+    (
+        "fn thrice(sink token: Token) {
+             take(sink token);
+             take(sink token);
+             take(sink token);
+         }",
+        true,
+    ),
+    // Two bindings, reports interleaved in source order.
+    (
+        "fn pair(sink a: Token, sink b: Token) {
+             take(sink a);
+             take(sink b);
+             take(sink b);
+             take(sink a);
+         }",
+        true,
+    ),
+    // A function value called twice.
+    (
+        "fn bad(sink f: fn() -> i64) {
+             let first = f();
+             let second = f();
+         }",
+        true,
+    ),
+    // A moved binding read through a field.
+    (
+        "fn field(sink token: Token) -> i64 {
+             take(sink token);
+             token.id
+         }",
+        false,
+    ),
+    // Moved in one branch, used after the branches.
+    (
+        "fn branch(sink token: Token, flag: bool) {
+             if flag {
+                 take(sink token);
+             }
+             peek(in token);
+         }",
+        false,
+    ),
+    // Moved inside a loop.
+    (
+        "fn looped(sink token: Token) {
+             for i in 0..2 {
+                 take(sink token);
+             }
+         }",
+        false,
+    ),
+    // The same binding as two arguments of one call (E0301 first).
+    (
+        "fn both(sink first: Token, sink second: Token) {}
+         fn overlap(sink token: Token) {
+             both(sink token, sink token);
+         }",
+        false,
+    ),
+    // A move and a borrow in one call.
+    (
+        "fn mixed(sink first: Token, in second: Token) {}
+         fn overlap(sink token: Token) {
+             mixed(sink token, in token);
+         }",
+        false,
+    ),
+    // Moved twice in one function and again in another.
+    (
+        "fn first(sink token: Token) {
+             take(sink token);
+             take(sink token);
+         }
+         fn second(sink token: Token) {
+             take(sink token);
+             peek(in token);
+         }",
+        true,
+    ),
+];
+
+#[test]
+fn affine_findings_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, (body, answered)) in AFFINE_FINDING_SOURCES.iter().enumerate() {
+        let source = format!("{TOKEN_PRELUDE}{body}");
+        let name = format!("affine finding {i}");
+        tally.compare(&name, &source);
+        let rows = rust(&source).expect(&source);
+        assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+        let answer = vesper(&source);
+        if *answered {
+            assert_eq!(answer, Answer::Rows(rows_of(&rows)), "{name}: {source}");
+        } else {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        }
+    }
+    tally.report("affine finding sources");
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }

@@ -24,8 +24,9 @@ use self::projections::{
     projections_sound
 };
 use self::linear::{
-    FailUnwind, builtin_receiver, copy_slice_iter, ex_type, linear_function, linear_proof, marked,
-    mode_at, names_inside, names_method, place_root, row_spans, span_count, span_end, span_start
+    FINDING_MOVED, FailUnwind, builtin_receiver, copy_slice_iter, ex_type, linear_function,
+    linear_proof, marked, mode_at, names_inside, names_method, place_root, row_spans, span_count,
+    span_end, span_start
 };
 
 const NONE32: u32 = 4294967295;
@@ -860,6 +861,15 @@ fn move_conflicts(
     if !terminal && names_binding(in ck, root, site, moved.end, end, moved) {
         return true;
     }
+    move_blocked(inout ck, e, root, terminal)
+}
+
+// The conflicts of a move other than a later access of the binding: an
+// earlier access in a call around it, or a loop or closure the binding is
+// not bound in.
+fn move_blocked(inout ck: Ck, e: u32, root: u32, terminal: bool) -> bool {
+    let moved = ck.ex(e);
+    let site = root_site(in ck, e);
     for i in 0..ck.exs.len() {
         let around = ck.ex(wrapping_u32(i));
         if around.start > moved.start || around.end < moved.end || wrapping_u32(i) == e {
@@ -879,6 +889,208 @@ fn move_conflicts(
         }
     }
     false
+}
+
+// Whether `e` is a control construct that merges or repeats executions.
+fn branching(ex: Ex) -> bool {
+    ex.kind == E_IF
+        || ex.kind == E_MATCH
+        || ex.kind == E_LOOP
+        || ex.kind == E_FOR
+        || ex.kind == E_CLOSURE
+        || ex.kind == E_HANDLE
+}
+
+// The span of the binder that starts at `site` (`NONE64` start when none).
+fn binder_span(in ck: Ck, root: u32, site: u64) -> (u64, u64) {
+    for i in 0..ck.pat_extras.len() {
+        match ck.pat_extras.try_get(i) {
+            Option::Some(x) => {
+                if x.start == site && x.name == root && x.end > x.start {
+                    return (x.start, x.end);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    for i in 0..ck.params.len() {
+        let p = ck.param(i);
+        if p.start == site && p.name == root {
+            return (p.start, p.end);
+        }
+    }
+    (NONE64, NONE64)
+}
+
+// Whether some expression uses `e` as the base of a projection or as the
+// target of an assignment (a use of a place other than the whole binding).
+fn place_operand(in ck: Ck, e: u32) -> bool {
+    for i in 0..ck.exs.len() {
+        let ex = ck.ex(wrapping_u32(i));
+        if ex.x == e
+            && (ex.kind == E_FIELD
+                || ex.kind == E_INDEX
+                || ex.kind == E_ASSIGN
+                || ex.kind == E_ARRAY_WRITE)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// The straight-line use after a move (E0303), when that is all the move
+// conflicts with: the first move of the binding at `e`'s site, then every
+// later use of it, in one run of the function (no branch, loop, closure or
+// handler separates them). Pushes one finding per later use, ordered by
+// position, and answers whether it did (or already had for this site).
+fn affine_findings(
+    inout ck: Ck,
+    in user: ChunkSeq[u8],
+    in spans: ChunkSeq[u64],
+    e: u32,
+    root: u32,
+    in scrutinees: ChunkSeq[u8],
+    in callees: ChunkSeq[u8],
+    in borrowed: ChunkSeq[u8],
+    inout found: ChunkSeq[FailUnwind],
+    inout reported: ChunkSeq[u64]
+) -> bool {
+    let site = root_site(in ck, e);
+    if site == NONE64 || root == NONE32 || ck.ex(e).kind != E_NAME {
+        return false;
+    }
+    for i in 0..reported.len() {
+        match reported.try_get(i) {
+            Option::Some(x) => {
+                if x == site {
+                    return true;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    // The uses of the binding, in source order.
+    let mut uses: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..ck.exs.len() {
+        let ex = ck.ex(wrapping_u32(i));
+        if ex.kind == E_NAME
+            && ex.y == 0
+            && ex.x == root
+            && ex_site(in ck, wrapping_u32(i)) == site
+        {
+            uses.push(wrapping_u32(i));
+        }
+    }
+    let mut ordered: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for _ in 0..uses.len() {
+        let mut best = NONE32;
+        for k in 0..uses.len() {
+            let u = match uses.try_get(k) {
+                Option::Some(x) => x,
+                Option::None => continue,
+            };
+            let mut taken = false;
+            for j in 0..ordered.len() {
+                match ordered.try_get(j) {
+                    Option::Some(x) => {
+                        if x == u {
+                            taken = true;
+                        }
+                    },
+                    Option::None => {},
+                }
+            }
+            if !taken && (best == NONE32 || ck.ex(u).start < ck.ex(best).start) {
+                best = u;
+            }
+        }
+        if best == NONE32 {
+            break;
+        }
+        ordered.push(best);
+    }
+    // The first move: a use not borrowed, or the call of a function value.
+    let mut first = NONE32;
+    for k in 0..ordered.len() {
+        let u = match ordered.try_get(k) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        if marked(in scrutinees, u) || place_operand(in ck, u) {
+            return false;
+        }
+        if first != NONE32 || marked(in borrowed, u) {
+            continue;
+        }
+        if mode_at(inout ck, ex_type(in ck, u), ck.ex(u).start) == TyMode::Copy {
+            return false;
+        }
+        if marked(in callees, u) && lent_param(inout ck, in user, in spans, ck.ex(u).start, root) {
+            return false;
+        }
+        first = u;
+    }
+    if first == NONE32 {
+        return false;
+    }
+    let moved = ck.ex(first);
+    if borrowed_param(inout ck, in user, in spans, moved.start, root, true, false)
+        || move_blocked(inout ck, first, root, false)
+    {
+        return false;
+    }
+    let (binding_start, binding_end) = binder_span(in ck, root, site);
+    if binding_start == NONE64 {
+        return false;
+    }
+    let mut later: ChunkSeq[FailUnwind] = ChunkSeq::new[FailUnwind]();
+    for k in 0..ordered.len() {
+        let u = match ordered.try_get(k) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        let use_ex = ck.ex(u);
+        if use_ex.start < moved.end {
+            continue;
+        }
+        if exclusive(in ck, moved, use_ex) {
+            return false;
+        }
+        for i in 0..ck.exs.len() {
+            let around = ck.ex(wrapping_u32(i));
+            // Two arguments of one call overlap (E0301 comes first).
+            if around.kind == E_CALL && within(moved, around) && within(use_ex, around) {
+                return false;
+            }
+            if !branching(around) {
+                continue;
+            }
+            // A construct around one of the two but not the other.
+            if within(moved, around) != within(use_ex, around) {
+                return false;
+            }
+            if within(moved, around) && around.kind != E_IF && around.kind != E_MATCH {
+                return false;
+            }
+        }
+        later.push(FailUnwind {
+            kind: FINDING_MOVED,
+            start: use_ex.start,
+            end: use_ex.end,
+            name: root,
+            binding_start: binding_start,
+            binding_end: binding_end,
+            use_start: moved.start,
+            use_end: moved.end
+        });
+    }
+    if later.len() == 0 {
+        return false;
+    }
+    found.extend(in later.as_slice());
+    reported.push(site);
+    true
 }
 
 // Whether the call `call` of a method on a place is an element view of a
@@ -949,6 +1161,11 @@ pub fn maybe_ownership_error(
         }
     }
     let mut writes: ChunkSeq[Write] = ChunkSeq::new[Write]();
+    // Moves of affine values that conflict with a later use: reported as
+    // E0303 once every borrow and callee is marked.
+    let mut deferred: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut found: ChunkSeq[FailUnwind] = ChunkSeq::new[FailUnwind]();
+    let mut reported: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 0..count {
         let ex = ck.ex(wrapping_u32(i));
         if ex.kind == E_CALL {
@@ -963,7 +1180,7 @@ pub fn maybe_ownership_error(
                 && !lent_param(inout ck, in user, in spans, callee.start, callee.x)
                 && move_conflicts(inout ck, in user, in spans, ex.x, callee.x, false, false)
             {
-                return OWNERSHIP_CALL;
+                deferred.push(ex.x);
             }
             mark(inout callees, ex.x);
             if call_conflicts(
@@ -1028,6 +1245,27 @@ pub fn maybe_ownership_error(
             mark_return_operands(in ck, inout returns, ex.x);
         }
     }
+    for i in 0..deferred.len() {
+        let e = match deferred.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        let root = ck.ex(e).x;
+        if !affine_findings(
+            inout ck,
+            in user,
+            in spans,
+            e,
+            root,
+            in scrutinees,
+            in callees,
+            in borrowed,
+            inout found,
+            inout reported
+        ) {
+            return OWNERSHIP_CALL;
+        }
+    }
     for i in 0..count {
         let e = wrapping_u32(i);
         let ex = ck.ex(e);
@@ -1060,7 +1298,20 @@ pub fn maybe_ownership_error(
             root,
             matched,
             marked(in returns, e)
-        ) {
+        )
+            && !affine_findings(
+                inout ck,
+                in user,
+                in spans,
+                e,
+                root,
+                in scrutinees,
+                in callees,
+                in borrowed,
+                inout found,
+                inout reported
+            )
+        {
             return OWNERSHIP_MOVE;
         }
         if !matched {
@@ -1105,5 +1356,55 @@ pub fn maybe_ownership_error(
             }
         }
     }
+    if found.len() != 0 {
+        // Findings of the linear proof come per function; one order for both
+        // kinds is not modelled.
+        if unwinds.len() != 0 {
+            return OWNERSHIP_MOVE;
+        }
+        let ordered = sorted_by_start(in found);
+        unwinds.extend(in ordered.as_slice());
+    }
     ""
+}
+
+// `found` ordered by the start of each finding (evaluation order within the
+// straight-line runs `affine_findings` accepts).
+fn sorted_by_start(in found: ChunkSeq[FailUnwind]) -> ChunkSeq[FailUnwind] {
+    let mut r#out: ChunkSeq[FailUnwind] = ChunkSeq::new[FailUnwind]();
+    for _ in 0..found.len() {
+        let mut best = NONE64;
+        for k in 0..found.len() {
+            let candidate = match found.try_get(k) {
+                Option::Some(x) => x,
+                Option::None => continue,
+            };
+            let mut taken = false;
+            for j in 0..r#out.len() {
+                match r#out.try_get(j) {
+                    Option::Some(x) => {
+                        if x.start == candidate.start && x.use_start == candidate.use_start {
+                            taken = true;
+                        }
+                    },
+                    Option::None => {},
+                }
+            }
+            if taken {
+                continue;
+            }
+            let better = match found.try_get(best) {
+                Option::Some(b) => candidate.start < b.start,
+                Option::None => true,
+            };
+            if better {
+                best = k;
+            }
+        }
+        match found.try_get(best) {
+            Option::Some(x) => r#out.push(x),
+            Option::None => break,
+        }
+    }
+    r#out
 }
