@@ -10,7 +10,9 @@
 //!
 //! `VESPER_DRIVER_PACKAGES_STRIDE=n` checks every nth package (Bazel);
 //! Cargo checks them all. `DRIVER_PACKAGES_SPEED=1` runs the ignored ABBA
-//! timing of the load against the Rust assembler.
+//! timing of the load against the Rust assembler. Both print the lines
+//! `aspect ci flip-gate -- driver-load` reads (`flip-gate differential ...`,
+//! `flip-gate pairs package-load ...`).
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
@@ -223,6 +225,7 @@ fn package_load_matches_the_default_compiler() {
         .max(1);
     let packages: Vec<PathBuf> = corpus_packages(&root).into_iter().step_by(stride).collect();
     let mut mismatches = vec![];
+    let mut cases: usize = 0;
     let (mut vesper, mut rust) = (0, 0);
     let (mut read_vesper, mut read_back) = (0, 0);
     let (mut d_time, mut h_time) = (Duration::ZERO, Duration::ZERO);
@@ -244,6 +247,7 @@ fn package_load_matches_the_default_compiler() {
             }
             let mut argv = args.to_vec();
             argv.push(&shown);
+            cases += 1;
             let t = Instant::now();
             let d = run(&default, &root, &argv, None);
             d_time += t.elapsed();
@@ -302,6 +306,10 @@ fn package_load_matches_the_default_compiler() {
         d_time.as_secs_f64(),
         h_time.as_secs_f64(),
         h_time.as_secs_f64() / d_time.as_secs_f64().max(1e-9),
+        mismatches.len()
+    );
+    println!(
+        "flip-gate differential differences={} cases={cases}",
         mismatches.len()
     );
     assert!(
@@ -382,6 +390,8 @@ fn package_load_speed() {
     };
     let _ = (time(true), time(false));
     let (mut ratios, mut on_ms, mut off_ms) = (vec![], 0.0, 0.0);
+    // The round's Rust and Vesper load times in nanoseconds, for the flip gate.
+    let mut pairs = vec![];
     for _ in 0..rounds {
         let a1 = time(true);
         let b1 = time(false);
@@ -390,7 +400,13 @@ fn package_load_speed() {
         on_ms += a1 + a2;
         off_ms += b1 + b2;
         ratios.push((a1 + a2) / (b1 + b2));
+        pairs.push(format!(
+            "{}:{}",
+            ((b1 + b2) * NANOS_PER_MILLI) as u64,
+            ((a1 + a2) * NANOS_PER_MILLI) as u64
+        ));
     }
+    println!("flip-gate pairs package-load {}", pairs.join(" "));
     let n = ratios.len() as f64;
     let mean = ratios.iter().sum::<f64>() / n;
     let var = ratios.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (n - 1.0);
@@ -414,6 +430,9 @@ fn package_load_speed() {
         mean + half
     );
 }
+
+/// The load times are read in milliseconds; the flip gate takes nanoseconds.
+const NANOS_PER_MILLI: f64 = 1_000_000.0;
 
 /// A package source with one function, so a dependency has a root module.
 const LIB_SOURCE: &str = "pub fn one() -> i32 {\n    1\n}\n";
