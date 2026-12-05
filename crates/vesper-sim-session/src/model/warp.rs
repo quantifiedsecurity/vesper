@@ -66,13 +66,16 @@ const LINK_PARAMS_PROBABILITY: u8 = 1;
 
 /// Salt (`"WARP"` in ASCII) mixed into the scenario seed for flow generators.
 const FLOW_SEED_SALT: u64 = 0x5741_5250;
-/// First byte of an emitted short header: fixed bit set, 4-byte packet number.
-const SHORT_HEADER_FIRST_BYTE: u8 = 0x43;
 /// Packet kind codes returned by `sim_warp_burst_packet`.
 const PACKET_KIND_VALID: u8 = 0;
 const PACKET_KIND_UNKNOWN_CID: u8 = 1;
 const PACKET_KIND_TRUNCATED: u8 = 2;
 const PACKET_KIND_LONG_HEADER: u8 = 3;
+/// Action codes returned by `warp_peer_on_recv`.
+const PEER_ACTION_NONE: u8 = 0;
+const PEER_ACTION_SEND_ACK: u8 = 1;
+const PEER_ACTION_ARM_DELAY: u8 = 2;
+const PEER_ACTION_DELAY_OVERFLOW: u8 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -439,17 +442,19 @@ pub(crate) struct NicState {
     pub waiters: VecDeque<u64>,
 }
 /// A flow's peer on the datagram ACK path.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct PeerState {
-    /// Received reply packet numbers as inclusive ranges, largest first.
-    pub ranges: Vec<(u64, u64)>,
-    /// Ack-eliciting packets since the last ACK.
-    pub unacked: u32,
-    /// When the oldest unacknowledged one arrived.
-    pub first_unacked_ns: u64,
-    /// The `max_ack_delay` timer generation, when armed.
-    pub armed: Option<u64>,
-    pub generation: u64,
+#[derive(Debug)]
+pub(crate) struct PeerState(crate::port::WarpPeerState);
+
+impl Default for PeerState {
+    fn default() -> Self {
+        Self(crate::port::warp_peer_new())
+    }
+}
+
+impl Clone for PeerState {
+    fn clone(&self) -> Self {
+        Self(crate::port::warp_peer_clone(&self.0))
+    }
 }
 #[derive(Debug, Clone)]
 pub(crate) struct FlowState {
@@ -733,18 +738,6 @@ pub fn ack_datagram_len(ranges: u32) -> u32 {
     crate::port::ack_datagram_len(ranges)
 }
 
-/// Add `pn` to inclusive ranges kept largest first, merging neighbours, and
-/// keep at most `max` ranges (the oldest are forgotten).
-fn record_pn(ranges: &mut Vec<(u64, u64)>, pn: u64, max: usize) {
-    let words: Vec<u64> = ranges.iter().flat_map(|&(lo, hi)| [lo, hi]).collect();
-    *ranges = crate::port::record_pn(&words, pn, max as u64)
-        .as_chunks::<{ super::PAIR_WORDS }>()
-        .0
-        .iter()
-        .map(|&[lo, hi]| (lo, hi))
-        .collect();
-}
-
 impl WarpState {
     pub fn new(spec: &WarpSpec, process_index: &BTreeMap<String, usize>, seed: u64) -> Self {
         Self {
@@ -982,11 +975,6 @@ impl WarpState {
             .expect("ACKs imply an ACK path")
             .link
             .clone();
-        let peer = &mut self.peers[flow];
-        peer.unacked = 0;
-        peer.armed = None;
-        let ranges = peer.ranges.clone();
-        let delay = now_ns.saturating_sub(peer.first_unacked_ns);
         let state = &mut self.flows[flow];
         let pkt_num = state.next_pn;
         if pkt_num > umem::MAX_PACKET_NUMBER {
@@ -997,8 +985,15 @@ impl WarpState {
         }
         state.next_pn += 1;
         let src = state.src;
-        let mut head = umem::short_header(SHORT_HEADER_FIRST_BYTE, f.cid, pkt_num);
-        head.extend(umem::ack_frame_bytes(&ranges, delay));
+        let peer = &mut self.peers[flow];
+        let (range_words, head) =
+            crate::port::warp_peer_begin_ack(&mut peer.0, f.cid, pkt_num, now_ns);
+        let ranges = range_words
+            .as_chunks::<{ super::PAIR_WORDS }>()
+            .0
+            .iter()
+            .map(|&[lo, hi]| (lo, hi))
+            .collect();
         let len = head.len() as u32;
         let packet = self.next_packet;
         self.next_packet += 1;
@@ -1229,36 +1224,45 @@ impl WarpState {
                     .clone()
                     .expect("peer timers imply an ACK path");
                 let peer = &mut self.peers[*flow];
-                record_pn(&mut peer.ranges, *pkt_num, ack.max_ranges as usize);
-                if peer.unacked == 0 {
-                    peer.first_unacked_ns = now_ns;
-                }
-                peer.unacked += 1;
+                let (action, generation, at) = crate::port::warp_peer_on_recv(
+                    &mut peer.0,
+                    *pkt_num,
+                    now_ns,
+                    u64::from(ack.max_ranges),
+                    ack.ack_every,
+                    ack.max_ack_delay_ns,
+                );
                 events.push(WarpEvent::PeerReceived {
                     flow: f.name.clone(),
                     pkt_num: *pkt_num,
                     at_ns: now_ns,
                 });
-                if peer.unacked >= ack.ack_every {
-                    self.send_ack(spec, *flow, now_ns, &mut events, &mut effects)?;
-                } else if peer.armed.is_none() {
-                    peer.generation += 1;
-                    peer.armed = Some(peer.generation);
-                    let at = now_ns.checked_add(ack.max_ack_delay_ns).ok_or_else(|| {
-                        WarpError::Budget(format!("{}: ACK delay overflows", f.name))
-                    })?;
-                    effects.push(WarpEffect::Spawn(
-                        WarpTimer::AckDelay {
-                            flow: *flow,
-                            generation: peer.generation,
-                        },
-                        at,
-                    ));
+                match action {
+                    PEER_ACTION_SEND_ACK => {
+                        self.send_ack(spec, *flow, now_ns, &mut events, &mut effects)?;
+                    }
+                    PEER_ACTION_ARM_DELAY => {
+                        effects.push(WarpEffect::Spawn(
+                            WarpTimer::AckDelay {
+                                flow: *flow,
+                                generation,
+                            },
+                            at,
+                        ));
+                    }
+                    PEER_ACTION_DELAY_OVERFLOW => {
+                        return Err(WarpError::Budget(format!(
+                            "{}: ACK delay overflows",
+                            f.name
+                        )));
+                    }
+                    PEER_ACTION_NONE => {}
+                    other => panic!("unexpected peer recv action {other}"),
                 }
             }
             WarpTimer::AckDelay { flow, generation } => {
                 let peer = &self.peers[*flow];
-                if peer.armed == Some(*generation) && peer.unacked > 0 {
+                if crate::port::warp_peer_delay_due(&peer.0, *generation) {
                     self.send_ack(spec, *flow, now_ns, &mut events, &mut effects)?;
                 }
             }
@@ -1565,8 +1569,172 @@ mod port_differential {
     use std::time::Instant;
 
     const DIFF_CASES: usize = 5_000;
+    const SHORT_HEADER_FIRST_BYTE: u8 = 0x43;
     const LONG_HEADER_FIRST_BYTE: u8 = 0xc3;
     const TRUNCATED_DATAGRAM_BYTES: u32 = 7;
+
+    #[derive(Default, Clone)]
+    struct RustPeerState {
+        ranges: Vec<(u64, u64)>,
+        unacked: u32,
+        first_unacked_ns: u64,
+        armed: Option<u64>,
+        generation: u64,
+    }
+
+    fn rust_peer_on_recv(
+        peer: &mut RustPeerState,
+        pkt_num: u64,
+        now_ns: u64,
+        max_ranges: u64,
+        ack_every: u32,
+        max_ack_delay_ns: u64,
+    ) -> (u8, u64, u64) {
+        let words: Vec<u64> = peer.ranges.iter().flat_map(|&(lo, hi)| [lo, hi]).collect();
+        peer.ranges = crate::port::record_pn(&words, pkt_num, max_ranges)
+            .as_chunks::<{ super::super::PAIR_WORDS }>()
+            .0
+            .iter()
+            .map(|&[lo, hi]| (lo, hi))
+            .collect();
+        if peer.unacked == 0 {
+            peer.first_unacked_ns = now_ns;
+        }
+        peer.unacked += 1;
+        if peer.unacked >= ack_every {
+            (PEER_ACTION_SEND_ACK, 0, 0)
+        } else if peer.armed.is_none() {
+            peer.generation += 1;
+            peer.armed = Some(peer.generation);
+            match now_ns.checked_add(max_ack_delay_ns) {
+                Some(at) => (PEER_ACTION_ARM_DELAY, peer.generation, at),
+                None => (PEER_ACTION_DELAY_OVERFLOW, 0, 0),
+            }
+        } else {
+            (PEER_ACTION_NONE, 0, 0)
+        }
+    }
+
+    fn rust_peer_begin_ack(
+        peer: &mut RustPeerState,
+        cid: u64,
+        pkt_num: u64,
+        now_ns: u64,
+    ) -> (Vec<u64>, Vec<u8>) {
+        peer.unacked = 0;
+        peer.armed = None;
+        let ranges = peer.ranges.clone();
+        let delay = now_ns.saturating_sub(peer.first_unacked_ns);
+        let mut head = umem::short_header(SHORT_HEADER_FIRST_BYTE, cid, pkt_num);
+        head.extend(umem::ack_frame_bytes(&ranges, delay));
+        let words = ranges.into_iter().flat_map(|(lo, hi)| [lo, hi]).collect();
+        (words, head)
+    }
+
+    #[test]
+    fn peer_state_matches_rust_reference() {
+        let mut rng = SplitMix64::new(0x9e37_79b9_7f4a_7c15);
+        let mut rust_peer = RustPeerState::default();
+        let mut port_peer = crate::port::warp_peer_new();
+        let mut now_ns = 1_000_u64;
+        for i in 0..DIFF_CASES {
+            now_ns = now_ns.saturating_add((rng.next_u64() % 500) + 1);
+            let pn = rng.next_u64() % 64;
+            let ack_every = ((i % 5) + 1) as u32;
+            let max_ranges = 8_u64;
+            let max_ack_delay_ns = 2_000_u64;
+
+            let r_act = rust_peer_on_recv(
+                &mut rust_peer,
+                pn,
+                now_ns,
+                max_ranges,
+                ack_every,
+                max_ack_delay_ns,
+            );
+            let p_act = crate::port::warp_peer_on_recv(
+                &mut port_peer,
+                pn,
+                now_ns,
+                max_ranges,
+                ack_every,
+                max_ack_delay_ns,
+            );
+            assert_eq!(p_act, r_act, "step {i} action");
+
+            let check_gen = (i as u64 % 5) + 1;
+            assert_eq!(
+                crate::port::warp_peer_delay_due(&port_peer, check_gen),
+                rust_peer.armed == Some(check_gen) && rust_peer.unacked > 0,
+                "step {i} delay_due"
+            );
+
+            if p_act.0 == PEER_ACTION_SEND_ACK || i % 7 == 0 {
+                let r_ack = rust_peer_begin_ack(&mut rust_peer, 0x1234_5678, i as u64, now_ns + 50);
+                let p_ack = crate::port::warp_peer_begin_ack(
+                    &mut port_peer,
+                    0x1234_5678,
+                    i as u64,
+                    now_ns + 50,
+                );
+                assert_eq!(p_ack, r_ack, "step {i} begin_ack");
+            }
+        }
+        // Check overflow case explicitly.
+        let mut r_ov = RustPeerState::default();
+        let mut p_ov = crate::port::warp_peer_new();
+        assert_eq!(
+            crate::port::warp_peer_on_recv(&mut p_ov, 1, u64::MAX - 5, 4, 4, 10),
+            rust_peer_on_recv(&mut r_ov, 1, u64::MAX - 5, 4, 4, 10)
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn abba_warp_peer_state() {
+        const ROUNDS: usize = 40;
+        const ITERS: usize = 1_000;
+        let (med, lo, hi) = measure_abba(
+            ROUNDS,
+            || {
+                let mut peer = crate::port::warp_peer_new();
+                for i in 0..ITERS {
+                    let act = crate::port::warp_peer_on_recv(
+                        &mut peer,
+                        (i as u64) * 2,
+                        (i as u64) * 100,
+                        8,
+                        4,
+                        2_000,
+                    );
+                    if act.0 == PEER_ACTION_SEND_ACK {
+                        black_box(crate::port::warp_peer_begin_ack(
+                            &mut peer,
+                            0x1234,
+                            i as u64,
+                            (i as u64) * 100 + 10,
+                        ));
+                    }
+                }
+            },
+            || {
+                let mut peer = RustPeerState::default();
+                for i in 0..ITERS {
+                    let act =
+                        rust_peer_on_recv(&mut peer, (i as u64) * 2, (i as u64) * 100, 8, 4, 2_000);
+                    if act.0 == PEER_ACTION_SEND_ACK {
+                        black_box(rust_peer_begin_ack(
+                            &mut peer,
+                            0x1234,
+                            i as u64,
+                            (i as u64) * 100 + 10,
+                        ));
+                    }
+                }
+            },
+        );
+        eprintln!("warp_peer_state port/rust median {med:.3}x [{lo:.3}, {hi:.3}]");
+    }
 
     fn rust_hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()

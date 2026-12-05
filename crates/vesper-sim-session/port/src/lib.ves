@@ -1722,3 +1722,98 @@ pub fn sim_warp_burst_packet(
     };
     (kind, len, head)
 }
+
+// ---------------------------------------------------------------------------
+// Part 8: Warp peer ACK range and delay-timer state machine.
+
+const PEER_ACTION_NONE: u8 = 0;
+const PEER_ACTION_SEND_ACK: u8 = 1;
+const PEER_ACTION_ARM_DELAY: u8 = 2;
+const PEER_ACTION_DELAY_OVERFLOW: u8 = 3;
+
+struct WarpPeerState {
+    ranges: ChunkSeq[u64],
+    unacked: u32,
+    first_unacked_ns: u64,
+    has_armed: bool,
+    armed: u64,
+    generation: u64
+}
+
+pub fn warp_peer_new() -> WarpPeerState {
+    WarpPeerState {
+        ranges: ChunkSeq::new[u64](),
+        unacked: 0,
+        first_unacked_ns: 0,
+        has_armed: false,
+        armed: 0,
+        generation: 0
+    }
+}
+
+pub fn warp_peer_clone(in p: WarpPeerState) -> WarpPeerState {
+    let mut ranges: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](p.ranges.len());
+    ranges.extend(in p.ranges.as_slice());
+    WarpPeerState {
+        ranges: ranges,
+        unacked: p.unacked,
+        first_unacked_ns: p.first_unacked_ns,
+        has_armed: p.has_armed,
+        armed: p.armed,
+        generation: p.generation
+    }
+}
+
+pub fn warp_peer_on_recv(
+    inout p: WarpPeerState,
+    pkt_num: u64,
+    now_ns: u64,
+    max_ranges: u64,
+    ack_every: u32,
+    max_ack_delay_ns: u64
+) -> (u8, u64, u64) {
+    p.ranges = record_pn(in p.ranges.as_slice(), pkt_num, max_ranges);
+    if p.unacked == 0 {
+        p.first_unacked_ns = now_ns;
+    }
+    p.unacked = wrapping_add(p.unacked, 1);
+    if p.unacked >= ack_every {
+        (PEER_ACTION_SEND_ACK, 0, 0)
+    } else if !p.has_armed {
+        p.generation = wrapping_add(p.generation, 1);
+        p.has_armed = true;
+        p.armed = p.generation;
+        match add(now_ns, max_ack_delay_ns) {
+            Option::Some(at) => (PEER_ACTION_ARM_DELAY, p.generation, at),
+            Option::None => (PEER_ACTION_DELAY_OVERFLOW, 0, 0),
+        }
+    } else {
+        (PEER_ACTION_NONE, 0, 0)
+    }
+}
+
+pub fn warp_peer_delay_due(in p: WarpPeerState, generation: u64) -> bool {
+    p.has_armed && p.armed == generation && p.unacked > 0
+}
+
+pub fn warp_peer_begin_ack(
+    inout p: WarpPeerState,
+    cid: u64,
+    pkt_num: u64,
+    now_ns: u64
+) -> (ChunkSeq[u64], ChunkSeq[u8]) {
+    p.unacked = 0;
+    p.has_armed = false;
+    p.armed = 0;
+    let delay = if now_ns >= p.first_unacked_ns {
+        wrapping_sub(now_ns, p.first_unacked_ns)
+    } else {
+        0
+    };
+    let mut ranges: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](p.ranges.len());
+    ranges.extend(in p.ranges.as_slice());
+    let mut head = short_header(SHORT_HEADER_FIRST_BYTE, cid, pkt_num);
+    let ack = ack_frame_bytes(in p.ranges.as_slice(), delay);
+    head.extend(in ack.as_slice());
+    (ranges, head)
+}

@@ -515,6 +515,79 @@ impl<'a> WalStateRef<'a> {
     }
 }
 
+/// Owned handle of a Vesper `WarpPeerState` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_sim_WarpPeerState_drop`.
+pub struct WarpPeerState {
+    words: [u64; 6],
+}
+
+impl WarpPeerState {
+    /// # Safety
+    /// `words` must hold a `WarpPeerState` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 6];
+        owned.copy_from_slice(&words[..6]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> WarpPeerStateRef<'_> {
+        WarpPeerStateRef { words: &self.words }
+    }
+}
+
+impl Drop for WarpPeerState {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_sim_WarpPeerState_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for WarpPeerState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("WarpPeerState { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for WarpPeerState {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for WarpPeerState {}
+
+/// A borrowed view of a Vesper `WarpPeerState` value, read in place.
+#[derive(Clone, Copy)]
+pub struct WarpPeerStateRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> WarpPeerStateRef<'a> {
+    pub fn ranges(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[0]) }
+    }
+    pub fn unacked(&self) -> u32 {
+        let w: &'a [u64] = self.words;
+        <u32 as Abi>::get(&w[1..])
+    }
+    pub fn first_unacked_ns(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[2..])
+    }
+    pub fn has_armed(&self) -> bool {
+        let w: &'a [u64] = self.words;
+        <bool as Abi>::get(&w[3..])
+    }
+    pub fn armed(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[4..])
+    }
+    pub fn generation(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[5..])
+    }
+}
+
 /// Owned handle of a Vesper `vesper__sim_2session__failure__FailureTable` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_sim_vesper__sim_2session__failure__FailureTable_drop`.
 pub struct vesper__sim_2session__failure__FailureTable {
@@ -735,6 +808,7 @@ unsafe extern "C" {
     fn vesper_sim_NetState_drop(value: *mut u64) -> i64;
     fn vesper_sim_WalRecovery_drop(value: *mut u64) -> i64;
     fn vesper_sim_WalState_drop(value: *mut u64) -> i64;
+    fn vesper_sim_WarpPeerState_drop(value: *mut u64) -> i64;
     fn vesper_sim_vesper__sim_2session__failure__FailureTable_drop(value: *mut u64) -> i64;
     fn vesper_sim_vesper__sim_2session__process__ProcessTable_drop(value: *mut u64) -> i64;
     fn vesper_sim_vesper__sim_2session__wal__ScanResult_drop(value: *mut u64) -> i64;
@@ -829,6 +903,11 @@ unsafe extern "C" {
     fn vesper_sim_wal_state_view_lsn(w: *mut u64, index: i64) -> i64;
     fn vesper_sim_wal_state_view_lsns(w: *mut u64) -> i64;
     fn vesper_sim_wal_state_volatile_lsns(w: *mut u64) -> i64;
+    fn vesper_sim_warp_peer_begin_ack(result: *mut u64, p: *mut u64, cid: i64, pkt_num: i64, now_ns: i64) -> i64;
+    fn vesper_sim_warp_peer_clone(result: *mut u64, p: *mut u64) -> i64;
+    fn vesper_sim_warp_peer_delay_due(p: *mut u64, generation: i64) -> i64;
+    fn vesper_sim_warp_peer_new(result: *mut u64) -> i64;
+    fn vesper_sim_warp_peer_on_recv(result: *mut u64, p: *mut u64, pkt_num: i64, now_ns: i64, max_ranges: i64, ack_every: i64, max_ack_delay_ns: i64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `sim`.
@@ -1748,6 +1827,57 @@ pub fn wal_state_volatile_lsns(w: &WalState) -> Vec<u64> {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_sim_wal_state_volatile_lsns(arg_w.as_mut_ptr()) };
     unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
+}
+
+/// Calls `warp_peer_begin_ack` of the Vesper library `sim` (`vesper_sim_warp_peer_begin_ack`).
+pub fn warp_peer_begin_ack(p: &mut WarpPeerState, cid: u64, pkt_num: u64, now_ns: u64) -> (Vec<u64>, Vec<u8>) {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_sim_warp_peer_begin_ack` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_sim_warp_peer_begin_ack(result.as_mut_ptr(), p.words.as_mut_ptr(), cid as i64, pkt_num as i64, now_ns as i64) };
+    (unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, result[0]) }, unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, result[1]) })
+}
+
+/// Calls `warp_peer_clone` of the Vesper library `sim` (`vesper_sim_warp_peer_clone`).
+pub fn warp_peer_clone(p: &WarpPeerState) -> WarpPeerState {
+    let mut result = [0u64; 6];
+    let mut arg_p = p.words;
+    // SAFETY: `vesper_sim_warp_peer_clone` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_sim_warp_peer_clone(result.as_mut_ptr(), arg_p.as_mut_ptr()) };
+    unsafe { WarpPeerState::from_words(&result[0..]) }
+}
+
+/// Calls `warp_peer_delay_due` of the Vesper library `sim` (`vesper_sim_warp_peer_delay_due`).
+pub fn warp_peer_delay_due(p: &WarpPeerState, generation: u64) -> bool {
+    let mut arg_p = p.words;
+    // SAFETY: `vesper_sim_warp_peer_delay_due` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_sim_warp_peer_delay_due(arg_p.as_mut_ptr(), generation as i64) };
+    raw != 0
+}
+
+/// Calls `warp_peer_new` of the Vesper library `sim` (`vesper_sim_warp_peer_new`).
+pub fn warp_peer_new() -> WarpPeerState {
+    let mut result = [0u64; 6];
+    // SAFETY: `vesper_sim_warp_peer_new` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_sim_warp_peer_new(result.as_mut_ptr()) };
+    unsafe { WarpPeerState::from_words(&result[0..]) }
+}
+
+/// Calls `warp_peer_on_recv` of the Vesper library `sim` (`vesper_sim_warp_peer_on_recv`).
+pub fn warp_peer_on_recv(p: &mut WarpPeerState, pkt_num: u64, now_ns: u64, max_ranges: u64, ack_every: u32, max_ack_delay_ns: u64) -> (u8, u64, u64) {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_sim_warp_peer_on_recv` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_sim_warp_peer_on_recv(result.as_mut_ptr(), p.words.as_mut_ptr(), pkt_num as i64, now_ns as i64, max_ranges as i64, ack_every as i64, max_ack_delay_ns as i64) };
+    <(u8, u64, u64) as Abi>::get(&result[0..])
 }
 
 impl LinkState {
