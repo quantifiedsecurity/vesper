@@ -82,6 +82,11 @@ const LINK_LIBM: Str = "-lm";
 // `vsys_commands::link_executable` signs an executable linked on an AArch64
 // macOS host with no `--target`; an unsigned arm64 binary does not run there.
 const LINK_ADHOC_CODESIGN: Str = "-Wl,-adhoc_codesign";
+// How `link` treats the host: a static library links as `-l<name>` on macOS,
+// and a native AArch64 macOS link is signed.
+const LINK_MODE_UNIX: u64 = 0;
+const LINK_MODE_MACOS: u64 = 1;
+const LINK_MODE_MACOS_SIGNED: u64 = 2;
 // The link plan of a program with `.vsys` operations (@vesper/exe-builder
 // `LINK_SUFFIX`): `lib <name> <s|d>` and `obj <path>` lines.
 const PLAN_LIB: Str = "lib ";
@@ -473,15 +478,17 @@ fn assembler_not_invoked(in linker: Slice[u8], e: IoError) -> u64 eff [Ffi[StdFs
 // `<linker> <object> <package objects> -o <path> <libraries> -lm` as
 // `vsys_commands::link_executable` links, with the CLI's standard
 // streams: the package objects in the plan are compiled first, and a
-// program with libraries also takes `-lpthread -ldl`. `macos` says a static
+// program with libraries also takes `-lpthread -ldl`. `mode` says a static
 // library links as `-l<name>` there.
 fn link(
     in linker: Slice[u8],
     in object: Slice[u8],
     in path: Slice[u8],
     in plan: Slice[u8],
-    macos: bool
+    mode: u64
 ) -> u64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let macos = mode != LINK_MODE_UNIX;
+    let sign = mode == LINK_MODE_MACOS_SIGNED;
     let mut package_objects: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
     let mut compiled: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
     let mut at: u64 = 0;
@@ -960,6 +967,16 @@ fn build_executable(
     let os = target_os(in triple.as_slice());
     let macos = eq(in os.as_slice(), in OS_MACOS_NAME);
     let windows_target = is_windows(in triple.as_slice());
+    // Only a native AArch64 macOS build is signed here (see LINK_ADHOC_CODESIGN).
+    let mut mode = LINK_MODE_UNIX;
+    if macos {
+        mode = LINK_MODE_MACOS;
+        if !has(in o, slot_target()) {
+            if eq(in triple.as_slice(), in MACOS_AARCH64) {
+                mode = LINK_MODE_MACOS_SIGNED;
+            }
+        }
+    }
     if windows_target && plan_needs_more(in plan.as_slice()) {
         remove_quietly(in object.as_slice());
         remove_quietly(in plan_path.as_slice());
@@ -979,8 +996,7 @@ fn build_executable(
             in object.as_slice(),
             in path.as_slice(),
             in plan.as_slice(),
-            macos,
-            macos && !has(in o, slot_target()) && eq(in triple.as_slice(), in MACOS_AARCH64)
+            mode
         )
     };
     remove_quietly(in plan_path.as_slice());
