@@ -5,7 +5,9 @@
 
 use svd_parser::svd::{Access, ModifiedWriteValues, ReadAction};
 
-use super::{FieldAccess, FieldModel, RegisterClass, SvdError};
+use super::{
+    DeviceModel, FieldAccess, FieldModel, PeripheralModel, RegisterClass, RegisterModel, SvdError,
+};
 use crate::binding;
 
 /// `Access` codes, as svd.ves numbers them. `ACCESS_NONE` is any code past
@@ -132,4 +134,142 @@ pub(super) fn classify(
 pub(super) fn class(fields: &[FieldModel]) -> RegisterClass {
     let accesses: Vec<u64> = fields.iter().map(|f| f.access as u64).collect();
     REGISTER_CLASS[binding::svd_register_class(&accesses) as usize]
+}
+
+const STATUS_OK: u64 = 0;
+const STATUS_ERR_PARSE: u64 = 1;
+const STATUS_ERR_UNSUPPORTED_ACCESS: u64 = 2;
+const STATUS_ERR_MISSING_SIZE: u64 = 3;
+const STATUS_ERR_UNSUPPORTED_SIZE: u64 = 4;
+const STATUS_ERR_FIELD_OUT_OF_RANGE: u64 = 5;
+const STATUS_ERR_FIELD_OVERLAP: u64 = 6;
+const STATUS_ERR_DUPLICATE_REGISTER: u64 = 7;
+const STATUS_ERR_ADDRESS_OVERFLOW: u64 = 8;
+
+const STR_SYNTH_BIT: u64 = 1 << 63;
+
+fn read_str(xml: &[u8], synth: &[u8], off: u64, len: u64) -> String {
+    let slice = if (off & STR_SYNTH_BIT) != 0 {
+        let start = (off & !STR_SYNTH_BIT) as usize;
+        &synth[start..start + len as usize]
+    } else {
+        let start = off as usize;
+        &xml[start..start + len as usize]
+    };
+    String::from_utf8_lossy(slice).into_owned()
+}
+
+pub(super) fn from_svd(xml: &str) -> Result<DeviceModel, SvdError> {
+    let xml_bytes = xml.as_bytes();
+    let parsed = binding::svd_parse_model(xml_bytes);
+    let view = parsed.as_ref();
+    let words = view.words();
+    let w = words.as_slice();
+    let bytes = view.bytes();
+    let b = bytes.as_slice();
+
+    match w[0] {
+        STATUS_OK => {}
+        STATUS_ERR_PARSE => return Err(SvdError::Parse(read_str(xml_bytes, b, w[1], w[2]))),
+        STATUS_ERR_UNSUPPORTED_ACCESS => {
+            let register = read_str(xml_bytes, b, w[1], w[2]);
+            let field = read_str(xml_bytes, b, w[3], w[4]);
+            let detail = format!(
+                "classify_code={}, access={}, extra_off={}",
+                w[5], w[6], w[7]
+            );
+            return Err(SvdError::UnsupportedAccess {
+                register,
+                field,
+                detail,
+            });
+        }
+        STATUS_ERR_MISSING_SIZE => {
+            return Err(SvdError::MissingSize {
+                register: read_str(xml_bytes, b, w[1], w[2]),
+            });
+        }
+        STATUS_ERR_UNSUPPORTED_SIZE => {
+            return Err(SvdError::UnsupportedSize {
+                register: read_str(xml_bytes, b, w[1], w[2]),
+                bits: w[3] as u32,
+            });
+        }
+        STATUS_ERR_FIELD_OUT_OF_RANGE => {
+            return Err(SvdError::FieldOutOfRange {
+                register: read_str(xml_bytes, b, w[1], w[2]),
+                field: read_str(xml_bytes, b, w[3], w[4]),
+            });
+        }
+        STATUS_ERR_FIELD_OVERLAP => {
+            return Err(SvdError::FieldOverlap {
+                register: read_str(xml_bytes, b, w[1], w[2]),
+                field: read_str(xml_bytes, b, w[5], w[6]),
+            });
+        }
+        STATUS_ERR_DUPLICATE_REGISTER => {
+            return Err(SvdError::DuplicateRegister {
+                path: read_str(xml_bytes, b, w[1], w[2]),
+            });
+        }
+        STATUS_ERR_ADDRESS_OVERFLOW => {
+            return Err(SvdError::AddressOverflow {
+                register: read_str(xml_bytes, b, w[1], w[2]),
+            });
+        }
+        other => {
+            return Err(SvdError::Parse(format!("unknown svd status {other}")));
+        }
+    }
+
+    let name = read_str(xml_bytes, b, w[1], w[2]);
+    let num_periphs = w[3] as usize;
+    let mut idx = 4usize;
+    let mut peripherals = Vec::with_capacity(num_periphs);
+    for _ in 0..num_periphs {
+        let pname = read_str(xml_bytes, b, w[idx], w[idx + 1]);
+        let base_address = w[idx + 2];
+        let num_regs = w[idx + 3] as usize;
+        idx += 4;
+        let mut registers = Vec::with_capacity(num_regs);
+        for _ in 0..num_regs {
+            let rpath = read_str(xml_bytes, b, w[idx], w[idx + 1]);
+            let rname = read_str(xml_bytes, b, w[idx + 2], w[idx + 3]);
+            let offset = w[idx + 4] as u32;
+            let address = w[idx + 5];
+            let size_bits = w[idx + 6] as u32;
+            let reset_value = w[idx + 7];
+            let num_fields = w[idx + 8] as usize;
+            idx += 9;
+            let mut fields = Vec::with_capacity(num_fields);
+            for _ in 0..num_fields {
+                let fname = read_str(xml_bytes, b, w[idx], w[idx + 1]);
+                let foffset = w[idx + 2] as u32;
+                let fwidth = w[idx + 3] as u32;
+                let faccess = FIELD_ACCESS[w[idx + 4] as usize];
+                idx += 5;
+                fields.push(FieldModel {
+                    name: fname,
+                    offset: foffset,
+                    width: fwidth,
+                    access: faccess,
+                });
+            }
+            registers.push(RegisterModel {
+                path: rpath,
+                name: rname,
+                offset,
+                address,
+                size_bits,
+                reset_value,
+                fields,
+            });
+        }
+        peripherals.push(PeripheralModel {
+            name: pname,
+            base_address,
+            registers,
+        });
+    }
+    Ok(DeviceModel { name, peripherals })
 }

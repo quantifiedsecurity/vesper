@@ -854,6 +854,63 @@ impl<'a> ImsicRef<'a> {
     }
 }
 
+/// Owned handle of a Vesper `SvdParsed` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_silicon_SvdParsed_drop`.
+pub struct SvdParsed {
+    words: [u64; 2],
+}
+
+impl SvdParsed {
+    /// # Safety
+    /// `words` must hold a `SvdParsed` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 2];
+        owned.copy_from_slice(&words[..2]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> SvdParsedRef<'_> {
+        SvdParsedRef { words: &self.words }
+    }
+}
+
+impl Drop for SvdParsed {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_silicon_SvdParsed_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for SvdParsed {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SvdParsed { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for SvdParsed {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for SvdParsed {}
+
+/// A borrowed view of a Vesper `SvdParsed` value, read in place.
+#[derive(Clone, Copy)]
+pub struct SvdParsedRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> SvdParsedRef<'a> {
+    pub fn words(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[0]) }
+    }
+    pub fn bytes(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[1]) }
+    }
+}
+
 /// `#[repr(C)]` mirrors of the library's copy structs in the Vesper word
 /// layout (export ABI v3): `in`/`inout` parameters and slices of them are
 /// lent to Vesper in place.
@@ -1414,6 +1471,7 @@ unsafe extern "C" {
     fn vesper_silicon_Fabric_drop(value: *mut u64) -> i64;
     fn vesper_silicon_Fdt_drop(value: *mut u64) -> i64;
     fn vesper_silicon_Imsic_drop(value: *mut u64) -> i64;
+    fn vesper_silicon_SvdParsed_drop(value: *mut u64) -> i64;
     fn vesper_silicon_aplic_claimi(a: *mut u64, idc: i64) -> i64;
     fn vesper_silicon_aplic_clone(result: *mut u64, a: *mut u64) -> i64;
     fn vesper_silicon_aplic_contains(a: *mut u64, addr: i64) -> i64;
@@ -1504,6 +1562,7 @@ unsafe extern "C" {
     fn vesper_silicon_prologue_aarch64(result: *mut u64, code: *mut u64) -> i64;
     fn vesper_silicon_prologue_x86_64(result: *mut u64, code: *mut u64) -> i64;
     fn vesper_silicon_svd_classify(access: i64, mwv: i64, read_action: i64) -> i64;
+    fn vesper_silicon_svd_parse_model(result: *mut u64, xml: *mut u64) -> i64;
     fn vesper_silicon_svd_register_class(accesses: *mut u64) -> i64;
 }
 
@@ -2452,6 +2511,16 @@ pub fn svd_classify(access: u64, mwv: u64, read_action: u64) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_silicon_svd_classify(access as i64, mwv as i64, read_action as i64) };
     raw as u64
+}
+
+/// Calls `svd_parse_model` of the Vesper library `silicon` (`vesper_silicon_svd_parse_model`).
+pub fn svd_parse_model(xml: &[u8]) -> SvdParsed {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_silicon_svd_parse_model` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(xml, |view_xml| unsafe { vesper_silicon_svd_parse_model(result.as_mut_ptr(), view_xml) });
+    unsafe { SvdParsed::from_words(&result[0..]) }
 }
 
 /// Calls `svd_register_class` of the Vesper library `silicon` (`vesper_silicon_svd_register_class`).

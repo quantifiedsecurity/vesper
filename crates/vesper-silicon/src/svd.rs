@@ -253,7 +253,18 @@ impl std::error::Error for SvdError {}
 
 impl DeviceModel {
     /// Parses CMSIS-SVD XML and builds the register model.
+    #[cfg(vesper_port)]
     pub fn from_svd(xml: &str) -> Result<Self, SvdError> {
+        port::from_svd(xml)
+    }
+
+    #[cfg(not(vesper_port))]
+    pub fn from_svd(xml: &str) -> Result<Self, SvdError> {
+        Self::from_svd_rust(xml)
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    pub fn from_svd_rust(xml: &str) -> Result<Self, SvdError> {
         let config = svd_parser::Config::default()
             .expand(true)
             .expand_properties(true);
@@ -641,5 +652,77 @@ mod port_differential {
         walk(&mut current, &mut cases, &KINDS, 0);
         // 1 + 10 + 100 + 1000 + 10000 field sequences.
         assert_eq!(cases, 11_111);
+    }
+
+    #[test]
+    fn from_svd_matches_the_rust_reference() {
+        let vsim = include_str!("../fixtures/vsim32.svd");
+        assert_eq!(
+            DeviceModel::from_svd(vsim).unwrap(),
+            DeviceModel::from_svd_rust(vsim).unwrap()
+        );
+
+        let rp2040 = include_str!("../fixtures/rp2040/RP2040.svd");
+        assert_eq!(
+            DeviceModel::from_svd(rp2040).unwrap(),
+            DeviceModel::from_svd_rust(rp2040).unwrap()
+        );
+
+        let cluster_dim = r#"
+<device>
+  <name>CLUSTER_DIM</name>
+  <size>32</size>
+  <peripherals>
+    <peripheral>
+      <name>DMA</name>
+      <baseAddress>0x40000000</baseAddress>
+      <registers>
+        <cluster>
+          <name>CH%s</name>
+          <addressOffset>0x10</addressOffset>
+          <dim>2</dim>
+          <dimIncrement>0x20</dimIncrement>
+          <register>
+            <name>CTRL</name>
+            <addressOffset>0x0</addressOffset>
+            <fields>
+              <field>
+                <name>EN</name>
+                <bitRange>[0:0]</bitRange>
+              </field>
+              <field>
+                <name>ERR</name>
+                <bitOffset>1</bitOffset>
+                <bitWidth>1</bitWidth>
+                <modifiedWriteValues>oneToClear</modifiedWriteValues>
+              </field>
+            </fields>
+          </register>
+        </cluster>
+      </registers>
+    </peripheral>
+  </peripherals>
+</device>
+"#;
+        assert_eq!(
+            DeviceModel::from_svd(cluster_dim).unwrap(),
+            DeviceModel::from_svd_rust(cluster_dim).unwrap()
+        );
+
+        // Error parity checks.
+        for bad in [
+            "",
+            "<device>",
+            "<device><name>X</name><peripherals><peripheral><name>P</name><baseAddress>0x0</baseAddress><registers><register><name>R</name><addressOffset>0x0</addressOffset><size>32</size><fields><field><name>F</name><bitRange>[0:0]</bitRange><readAction>set</readAction></field></fields></register></registers></peripheral></peripherals></device>",
+        ] {
+            assert!(
+                DeviceModel::from_svd(bad).is_err(),
+                "expected err for {bad}"
+            );
+            assert!(
+                DeviceModel::from_svd_rust(bad).is_err(),
+                "expected rust err for {bad}"
+            );
+        }
     }
 }

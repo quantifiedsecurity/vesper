@@ -1,0 +1,2232 @@
+// Module svd_xml of @vesper/silicon (see lib.ves): CMSIS-SVD XML parser and
+// DeviceModel builder for `DeviceModel::from_svd` in src/svd.rs.
+use self::svd::{m_classify};
+use self::SvdParsed;
+
+// Result status codes in `words[0]`.
+const STATUS_OK: u64 = 0;
+const STATUS_ERR_PARSE: u64 = 1;
+const STATUS_ERR_UNSUPPORTED_ACCESS: u64 = 2;
+const STATUS_ERR_MISSING_SIZE: u64 = 3;
+const STATUS_ERR_UNSUPPORTED_SIZE: u64 = 4;
+const STATUS_ERR_FIELD_OUT_OF_RANGE: u64 = 5;
+const STATUS_ERR_FIELD_OVERLAP: u64 = 6;
+const STATUS_ERR_DUPLICATE_REGISTER: u64 = 7;
+const STATUS_ERR_ADDRESS_OVERFLOW: u64 = 8;
+
+// High bit on `StrRef.off` indicating the string lives in `bytes` rather than `xml`.
+const STR_SYNTH_BIT: u64 = 9223372036854775808;
+const STR_OFF_MASK: u64 = 9223372036854775807;
+
+// Sentinel index for "none".
+const NONE_IDX: u64 = 18446744073709551615;
+
+// ItemRef kinds inside `<registers>` / `<cluster>`.
+const ITEM_REG: u64 = 0;
+const ITEM_CLUSTER: u64 = 1;
+
+// `Access` codes (matching svd.ves), plus ACCESS_UNSET.
+const ACCESS_READ_ONLY: u64 = 0;
+const ACCESS_WRITE_ONLY: u64 = 1;
+const ACCESS_READ_WRITE: u64 = 2;
+const ACCESS_WRITE_ONCE: u64 = 3;
+const ACCESS_READ_WRITE_ONCE: u64 = 4;
+const ACCESS_UNSET: u64 = 255;
+
+// `ModifiedWriteValues` codes (matching svd.ves).
+const MWV_NONE: u64 = 0;
+const MWV_ONE_TO_CLEAR: u64 = 1;
+const MWV_ONE_TO_SET: u64 = 2;
+const MWV_ONE_TO_TOGGLE: u64 = 3;
+const MWV_ZERO_TO_CLEAR: u64 = 4;
+const MWV_MODIFY: u64 = 5;
+const MWV_OTHER: u64 = 6;
+
+// `ReadAction` codes (matching svd.ves).
+const READ_ACTION_NONE: u64 = 0;
+const READ_ACTION_CLEAR: u64 = 1;
+const READ_ACTION_MODIFY: u64 = 2;
+const READ_ACTION_OTHER: u64 = 3;
+
+const CLASSIFY_ERR_MIN: u64 = 100;
+
+// Limits & register widths.
+const U32_MAX: u64 = 4294967295;
+const U64_MAX: u64 = 18446744073709551615;
+const WIDTH_8: u64 = 8;
+const WIDTH_16: u64 = 16;
+const WIDTH_32: u64 = 32;
+const WIDTH_64: u64 = 64;
+const DEFAULT_WIDTH_1: u64 = 1;
+
+// ASCII byte constants.
+const CH_TAB: u64 = 9;
+const CH_LF: u64 = 10;
+const CH_CR: u64 = 13;
+const CH_SPACE: u64 = 32;
+const CH_BANG: u64 = 33;
+const CH_DQUOTE: u64 = 34;
+const CH_HASH: u64 = 35;
+const CH_PCT: u64 = 37;
+const CH_AMP: u64 = 38;
+const CH_SQUOTE: u64 = 39;
+const CH_COMMA: u64 = 44;
+const CH_DASH: u64 = 45;
+const CH_DOT: u64 = 46;
+const CH_UNDERSCORE: u64 = 95;
+const CH_SLASH: u64 = 47;
+const CH_0: u64 = 48;
+const CH_1: u64 = 49;
+const CH_9: u64 = 57;
+const CH_COLON: u64 = 58;
+const CH_SEMI: u64 = 59;
+const CH_LT: u64 = 60;
+const CH_EQ: u64 = 61;
+const CH_GT: u64 = 62;
+const CH_QUESTION: u64 = 63;
+const CH_UPPER_A: u64 = 65;
+const CH_UPPER_B: u64 = 66;
+const CH_UPPER_F: u64 = 70;
+const CH_UPPER_X: u64 = 88;
+const CH_LBRACKET: u64 = 91;
+const CH_RBRACKET: u64 = 93;
+const CH_LOWER_A: u64 = 97;
+const CH_LOWER_B: u64 = 98;
+const CH_LOWER_F: u64 = 102;
+const CH_LOWER_S: u64 = 115;
+const CH_LOWER_X: u64 = 120;
+
+const UTF8_BOM_0: u64 = 239;
+const UTF8_BOM_1: u64 = 187;
+const UTF8_BOM_2: u64 = 191;
+
+const RADIX_2: u64 = 2;
+const RADIX_10: u64 = 10;
+const RADIX_16: u64 = 16;
+
+copy struct StrRef {
+    off: u64,
+    len: u64
+}
+
+copy struct TagOpen {
+    name: StrRef,
+    derived: StrRef,
+    self_closing: bool
+}
+
+copy struct ItemRef {
+    kind: u64,
+    idx: u64
+}
+
+copy struct FieldRec {
+    name: StrRef,
+    offset: u64,
+    width: u64,
+    has_offset: bool,
+    has_width: bool,
+    lsb: u64,
+    msb: u64,
+    has_lsb: bool,
+    has_msb: bool,
+    access: u64,
+    mwv: u64,
+    mwv_str: StrRef,
+    has_mwv: bool,
+    ra: u64,
+    ra_str: StrRef,
+    has_ra: bool,
+    dim: u64,
+    dim_inc: u64,
+    dim_idx: StrRef,
+    derived: StrRef
+}
+
+copy struct RegRec {
+    name: StrRef,
+    offset: u64,
+    has_offset: bool,
+    size: u64,
+    has_size: bool,
+    access: u64,
+    reset_val: u64,
+    has_reset_val: bool,
+    mwv: u64,
+    mwv_str: StrRef,
+    has_mwv: bool,
+    ra: u64,
+    ra_str: StrRef,
+    has_ra: bool,
+    fields_start: u64,
+    fields_len: u64,
+    dim: u64,
+    dim_inc: u64,
+    dim_idx: StrRef,
+    derived: StrRef
+}
+
+copy struct ClusterRec {
+    name: StrRef,
+    offset: u64,
+    has_offset: bool,
+    size: u64,
+    has_size: bool,
+    access: u64,
+    reset_val: u64,
+    has_reset_val: bool,
+    items_start: u64,
+    items_len: u64,
+    dim: u64,
+    dim_inc: u64,
+    dim_idx: StrRef,
+    derived: StrRef
+}
+
+copy struct PeriphRec {
+    name: StrRef,
+    base_addr: u64,
+    has_base_addr: bool,
+    size: u64,
+    has_size: bool,
+    access: u64,
+    reset_val: u64,
+    has_reset_val: bool,
+    items_start: u64,
+    items_len: u64,
+    dim: u64,
+    dim_inc: u64,
+    dim_idx: StrRef,
+    derived: StrRef
+}
+
+copy struct ResolvedField {
+    name: StrRef,
+    offset: u64,
+    width: u64,
+    access: u64
+}
+
+struct Parser {
+    pos: u64,
+    len: u64,
+    err: u64,
+    err_w1: u64,
+    err_w2: u64,
+    err_w3: u64,
+    err_w4: u64,
+    err_w5: u64,
+    err_w6: u64,
+    err_w7: u64,
+    dev_name: StrRef,
+    dev_size: u64,
+    dev_has_size: bool,
+    dev_access: u64,
+    dev_reset_val: u64,
+    dev_has_reset_val: bool,
+    periphs: ChunkSeq[PeriphRec],
+    clusters: ChunkSeq[ClusterRec],
+    regs: ChunkSeq[RegRec],
+    fields: ChunkSeq[FieldRec],
+    items: ChunkSeq[ItemRef],
+    bytes: ChunkSeq[u8]
+}
+
+fn empty_str() -> StrRef {
+    StrRef { off: 0, len: 0 }
+}
+
+fn byte_at(in s: Slice[u8], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    }
+}
+
+fn str_byte(in xml: Slice[u8], in bytes: ChunkSeq[u8], s: StrRef, i: u64) -> u64 {
+    if (s.off & STR_SYNTH_BIT) != 0 {
+        let idx = wrapping_add(s.off & STR_OFF_MASK, i);
+        match bytes.try_get(idx) {
+            Option::Some(v) => widen_u64(v),
+            Option::None => 0,
+        }
+    } else {
+        byte_at(in xml, wrapping_add(s.off, i))
+    }
+}
+
+fn is_ws(c: u64) -> bool {
+    c == CH_SPACE || c == CH_TAB || c == CH_LF || c == CH_CR
+}
+
+fn str_eq_lit(in xml: Slice[u8], in bytes: ChunkSeq[u8], s: StrRef, in lit: Slice[u8]) -> bool {
+    if s.len != lit.len() {
+        return false;
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= s.len {
+            return true;
+        }
+        if str_byte(in xml, in bytes, s, i) != byte_at(in lit, i) {
+            return false;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn str_eq(in xml: Slice[u8], in bytes: ChunkSeq[u8], a: StrRef, b: StrRef) -> bool {
+    if a.len != b.len {
+        return false;
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= a.len {
+            return true;
+        }
+        if str_byte(in xml, in bytes, a, i) != str_byte(in xml, in bytes, b, i) {
+            return false;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn push_byte(inout bytes: ChunkSeq[u8], b: u64) {
+    let v: u8 = handle Fail[ArithOverflow] in {
+        narrow_u8(b & 255)
+    } with {
+        return x => x,
+        raise(e, k) => 0
+    };
+    bytes.push(v);
+}
+
+fn push_str(in xml: Slice[u8], inout bytes: ChunkSeq[u8], s: StrRef) {
+    let mut i: u64 = 0;
+    loop {
+        if i >= s.len {
+            break;
+        }
+        let b = str_byte(in xml, in bytes, s, i);
+        push_byte(inout bytes, b);
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn push_lit(inout bytes: ChunkSeq[u8], in lit: Slice[u8]) -> StrRef {
+    let start = bytes.len();
+    bytes.extend(in lit);
+    StrRef { off: start | STR_SYNTH_BIT, len: lit.len() }
+}
+
+fn fail_parse(inout p: Parser, in msg: Slice[u8]) {
+    if p.err != STATUS_OK {
+        return;
+    }
+    let s = push_lit(inout p.bytes, in msg);
+    p.err = STATUS_ERR_PARSE;
+    p.err_w1 = s.off;
+    p.err_w2 = s.len;
+}
+
+fn skip_ws(in xml: Slice[u8], inout p: Parser) {
+    loop {
+        if p.pos >= p.len {
+            break;
+        }
+        if !is_ws(byte_at(in xml, p.pos)) {
+            break;
+        }
+        p.pos = wrapping_add(p.pos, 1);
+    }
+}
+
+fn starts_with_at(in xml: Slice[u8], pos: u64, len: u64, in lit: Slice[u8]) -> bool {
+    let n = lit.len();
+    if pos > len || wrapping_sub(len, pos) < n {
+        return false;
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            return true;
+        }
+        if byte_at(in xml, wrapping_add(pos, i)) != byte_at(in lit, i) {
+            return false;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn skip_until(in xml: Slice[u8], inout p: Parser, in end_lit: Slice[u8]) -> bool {
+    let n = end_lit.len();
+    loop {
+        if p.pos > p.len || wrapping_sub(p.len, p.pos) < n {
+            return false;
+        }
+        if starts_with_at(in xml, p.pos, p.len, in end_lit) {
+            p.pos = wrapping_add(p.pos, n);
+            return true;
+        }
+        p.pos = wrapping_add(p.pos, 1);
+    }
+}
+
+fn skip_misc(in xml: Slice[u8], inout p: Parser) {
+    loop {
+        skip_ws(in xml, inout p);
+        if p.pos >= p.len {
+            break;
+        }
+        if starts_with_at(in xml, p.pos, p.len, in "<!--".as_bytes()) {
+            p.pos = wrapping_add(p.pos, 4);
+            if !skip_until(in xml, inout p, in "-->".as_bytes()) {
+                fail_parse(inout p, in "unterminated XML comment".as_bytes());
+                return;
+            }
+        } else if starts_with_at(in xml, p.pos, p.len, in "<?".as_bytes()) {
+            p.pos = wrapping_add(p.pos, 2);
+            if !skip_until(in xml, inout p, in "?>".as_bytes()) {
+                fail_parse(inout p, in "unterminated processing instruction".as_bytes());
+                return;
+            }
+        } else if starts_with_at(in xml, p.pos, p.len, in "<!".as_bytes())
+            && !starts_with_at(in xml, p.pos, p.len, in "<![CDATA[".as_bytes())
+        {
+            p.pos = wrapping_add(p.pos, 2);
+            if !skip_until(in xml, inout p, in ">".as_bytes()) {
+                fail_parse(inout p, in "unterminated XML declaration".as_bytes());
+                return;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+// Unescape `xml[start..end]` into `bytes` when `&` is present, or return direct slice.
+fn make_str(in xml: Slice[u8], inout bytes: ChunkSeq[u8], start: u64, end: u64) -> StrRef {
+    let mut has_amp = false;
+    let mut i = start;
+    loop {
+        if i >= end {
+            break;
+        }
+        if byte_at(in xml, i) == CH_AMP {
+            has_amp = true;
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    if !has_amp {
+        return StrRef { off: start, len: wrapping_sub(end, start) };
+    }
+    let out_start = bytes.len();
+    let mut j = start;
+    loop {
+        if j >= end {
+            break;
+        }
+        let c = byte_at(in xml, j);
+        if c == CH_AMP {
+            if starts_with_at(in xml, j, end, in "&lt;".as_bytes()) {
+                push_byte(inout bytes, CH_LT);
+                j = wrapping_add(j, 4);
+            } else if starts_with_at(in xml, j, end, in "&gt;".as_bytes()) {
+                push_byte(inout bytes, CH_GT);
+                j = wrapping_add(j, 4);
+            } else if starts_with_at(in xml, j, end, in "&amp;".as_bytes()) {
+                push_byte(inout bytes, CH_AMP);
+                j = wrapping_add(j, 5);
+            } else if starts_with_at(in xml, j, end, in "&quot;".as_bytes()) {
+                push_byte(inout bytes, CH_DQUOTE);
+                j = wrapping_add(j, 6);
+            } else if starts_with_at(in xml, j, end, in "&apos;".as_bytes()) {
+                push_byte(inout bytes, CH_SQUOTE);
+                j = wrapping_add(j, 6);
+            } else {
+                push_byte(inout bytes, c);
+                j = wrapping_add(j, 1);
+            }
+        } else {
+            push_byte(inout bytes, c);
+            j = wrapping_add(j, 1);
+        }
+    }
+    StrRef { off: out_start | STR_SYNTH_BIT, len: wrapping_sub(bytes.len(), out_start) }
+}
+
+fn trim_bounds(in xml: Slice[u8], start: u64, end: u64) -> StrRef {
+    let mut lo = start;
+    let mut hi = end;
+    loop {
+        if lo >= hi || !is_ws(byte_at(in xml, lo)) {
+            break;
+        }
+        lo = wrapping_add(lo, 1);
+    }
+    loop {
+        if hi <= lo || !is_ws(byte_at(in xml, wrapping_sub(hi, 1))) {
+            break;
+        }
+        hi = wrapping_sub(hi, 1);
+    }
+    StrRef { off: lo, len: wrapping_sub(hi, lo) }
+}
+
+fn is_name_char(c: u64) -> bool {
+    !is_ws(c) && c != CH_GT && c != CH_SLASH && c != CH_EQ && c != CH_QUESTION
+}
+
+// Parse an opening tag `<name ...>` or `<name .../>`. Assumes `skip_misc` just ran.
+fn read_open_tag(in xml: Slice[u8], inout p: Parser) -> TagOpen {
+    let empty = TagOpen { name: empty_str(), derived: empty_str(), self_closing: false };
+    if p.err != STATUS_OK {
+        return empty;
+    }
+    if p.pos >= p.len || byte_at(in xml, p.pos) != CH_LT {
+        fail_parse(inout p, in "expected '<'".as_bytes());
+        return empty;
+    }
+    if starts_with_at(in xml, p.pos, p.len, in "</".as_bytes()) {
+        fail_parse(inout p, in "unexpected closing tag".as_bytes());
+        return empty;
+    }
+    p.pos = wrapping_add(p.pos, 1);
+    let name_start = p.pos;
+    loop {
+        if p.pos >= p.len || !is_name_char(byte_at(in xml, p.pos)) {
+            break;
+        }
+        p.pos = wrapping_add(p.pos, 1);
+    }
+    if p.pos == name_start {
+        fail_parse(inout p, in "empty tag name".as_bytes());
+        return empty;
+    }
+    let tag_name = StrRef { off: name_start, len: wrapping_sub(p.pos, name_start) };
+    let mut derived = empty_str();
+    loop {
+        skip_ws(in xml, inout p);
+        if p.pos >= p.len {
+            fail_parse(inout p, in "unterminated start tag".as_bytes());
+            return empty;
+        }
+        let c = byte_at(in xml, p.pos);
+        if c == CH_GT {
+            p.pos = wrapping_add(p.pos, 1);
+            return TagOpen { name: tag_name, derived: derived, self_closing: false };
+        }
+        if c == CH_SLASH {
+            p.pos = wrapping_add(p.pos, 1);
+            if p.pos >= p.len || byte_at(in xml, p.pos) != CH_GT {
+                fail_parse(inout p, in "expected '>' after '/'".as_bytes());
+                return empty;
+            }
+            p.pos = wrapping_add(p.pos, 1);
+            return TagOpen { name: tag_name, derived: derived, self_closing: true };
+        }
+        // Attribute name.
+        let attr_start = p.pos;
+        loop {
+            if p.pos >= p.len || !is_name_char(byte_at(in xml, p.pos)) {
+                break;
+            }
+            p.pos = wrapping_add(p.pos, 1);
+        }
+        let attr_name = StrRef { off: attr_start, len: wrapping_sub(p.pos, attr_start) };
+        skip_ws(in xml, inout p);
+        if p.pos >= p.len || byte_at(in xml, p.pos) != CH_EQ {
+            fail_parse(inout p, in "expected '=' in attribute".as_bytes());
+            return empty;
+        }
+        p.pos = wrapping_add(p.pos, 1);
+        skip_ws(in xml, inout p);
+        if p.pos >= p.len {
+            fail_parse(inout p, in "expected attribute quote".as_bytes());
+            return empty;
+        }
+        let q = byte_at(in xml, p.pos);
+        if q != CH_DQUOTE && q != CH_SQUOTE {
+            fail_parse(inout p, in "expected quoted attribute value".as_bytes());
+            return empty;
+        }
+        p.pos = wrapping_add(p.pos, 1);
+        let val_start = p.pos;
+        loop {
+            if p.pos >= p.len {
+                fail_parse(inout p, in "unterminated attribute value".as_bytes());
+                return empty;
+            }
+            if byte_at(in xml, p.pos) == q {
+                break;
+            }
+            p.pos = wrapping_add(p.pos, 1);
+        }
+        let val_end = p.pos;
+        p.pos = wrapping_add(p.pos, 1);
+        if str_eq_lit(in xml, in p.bytes, attr_name, in "derivedFrom".as_bytes()) {
+            derived = make_str(in xml, inout p.bytes, val_start, val_end);
+        }
+    }
+}
+
+fn at_close_tag(in xml: Slice[u8], inout p: Parser, expected: StrRef) -> bool {
+    skip_misc(in xml, inout p);
+    if p.err != STATUS_OK {
+        return false;
+    }
+    if !starts_with_at(in xml, p.pos, p.len, in "</".as_bytes()) {
+        return false;
+    }
+    p.pos = wrapping_add(p.pos, 2);
+    let name_start = p.pos;
+    loop {
+        if p.pos >= p.len || !is_name_char(byte_at(in xml, p.pos)) {
+            break;
+        }
+        p.pos = wrapping_add(p.pos, 1);
+    }
+    let got = StrRef { off: name_start, len: wrapping_sub(p.pos, name_start) };
+    if !str_eq(in xml, in p.bytes, got, expected) {
+        fail_parse(inout p, in "mismatched closing tag".as_bytes());
+        return true;
+    }
+    skip_ws(in xml, inout p);
+    if p.pos >= p.len || byte_at(in xml, p.pos) != CH_GT {
+        fail_parse(inout p, in "expected '>' in closing tag".as_bytes());
+        return true;
+    }
+    p.pos = wrapping_add(p.pos, 1);
+    true
+}
+
+fn read_text_elem(in xml: Slice[u8], inout p: Parser, tag: TagOpen) -> StrRef {
+    if tag.self_closing {
+        return empty_str();
+    }
+    let text_start = p.pos;
+    let mut text_end = p.pos;
+    loop {
+        if p.pos >= p.len {
+            fail_parse(inout p, in "unterminated text element".as_bytes());
+            return empty_str();
+        }
+        if byte_at(in xml, p.pos) == CH_LT {
+            if starts_with_at(in xml, p.pos, p.len, in "<!--".as_bytes()) {
+                p.pos = wrapping_add(p.pos, 4);
+                if !skip_until(in xml, inout p, in "-->".as_bytes()) {
+                    fail_parse(inout p, in "unterminated XML comment".as_bytes());
+                    return empty_str();
+                }
+            } else if starts_with_at(in xml, p.pos, p.len, in "</".as_bytes()) {
+                text_end = p.pos;
+                break;
+            } else {
+                fail_parse(inout p, in "unexpected child tag in text element".as_bytes());
+                return empty_str();
+            }
+        } else {
+            p.pos = wrapping_add(p.pos, 1);
+        }
+    }
+    if !at_close_tag(in xml, inout p, tag.name) {
+        fail_parse(inout p, in "expected closing tag".as_bytes());
+        return empty_str();
+    }
+    let trimmed = trim_bounds(in xml, text_start, text_end);
+    make_str(in xml, inout p.bytes, trimmed.off, wrapping_add(trimmed.off, trimmed.len))
+}
+
+fn skip_subtree(in xml: Slice[u8], inout p: Parser, tag: TagOpen) {
+    if tag.self_closing {
+        return;
+    }
+    let mut depth: u64 = 1;
+    loop {
+        if p.err != STATUS_OK || depth == 0 {
+            return;
+        }
+        if p.pos >= p.len {
+            fail_parse(inout p, in "unexpected EOF inside element".as_bytes());
+            return;
+        }
+        if byte_at(in xml, p.pos) != CH_LT {
+            p.pos = wrapping_add(p.pos, 1);
+        } else if starts_with_at(in xml, p.pos, p.len, in "<!--".as_bytes()) {
+            p.pos = wrapping_add(p.pos, 4);
+            if !skip_until(in xml, inout p, in "-->".as_bytes()) {
+                fail_parse(inout p, in "unterminated XML comment".as_bytes());
+                return;
+            }
+        } else if starts_with_at(in xml, p.pos, p.len, in "<?".as_bytes()) {
+            p.pos = wrapping_add(p.pos, 2);
+            if !skip_until(in xml, inout p, in "?>".as_bytes()) {
+                fail_parse(inout p, in "unterminated PI".as_bytes());
+                return;
+            }
+        } else if starts_with_at(in xml, p.pos, p.len, in "<![CDATA[".as_bytes()) {
+            p.pos = wrapping_add(p.pos, 9);
+            if !skip_until(in xml, inout p, in "]]>".as_bytes()) {
+                fail_parse(inout p, in "unterminated CDATA".as_bytes());
+                return;
+            }
+        } else if starts_with_at(in xml, p.pos, p.len, in "</".as_bytes()) {
+            p.pos = wrapping_add(p.pos, 2);
+            if !skip_until(in xml, inout p, in ">".as_bytes()) {
+                fail_parse(inout p, in "unterminated closing tag".as_bytes());
+                return;
+            }
+            depth = wrapping_sub(depth, 1);
+        } else {
+            let child = read_open_tag(in xml, inout p);
+            if p.err != STATUS_OK {
+                return;
+            }
+            if !child.self_closing {
+                depth = wrapping_add(depth, 1);
+            }
+        }
+    }
+}
+
+fn parse_u64(in xml: Slice[u8], inout p: Parser, s: StrRef) -> u64 {
+    if s.len == 0 {
+        fail_parse(inout p, in "empty integer".as_bytes());
+        return 0;
+    }
+    let mut i: u64 = 0;
+    let mut radix = RADIX_10;
+    let b0 = str_byte(in xml, in p.bytes, s, 0);
+    if b0 == CH_HASH {
+        radix = RADIX_2;
+        i = 1;
+    } else if b0 == CH_0 && s.len >= 2 {
+        let b1 = str_byte(in xml, in p.bytes, s, 1);
+        if b1 == CH_LOWER_X || b1 == CH_UPPER_X {
+            radix = RADIX_16;
+            i = 2;
+        } else if b1 == CH_LOWER_B || b1 == CH_UPPER_B {
+            radix = RADIX_2;
+            i = 2;
+        }
+    }
+    if i >= s.len {
+        fail_parse(inout p, in "invalid integer".as_bytes());
+        return 0;
+    }
+    let mut acc: u64 = 0;
+    loop {
+        if i >= s.len {
+            return acc;
+        }
+        let c = str_byte(in xml, in p.bytes, s, i);
+        let mut d: u64 = 255;
+        if c >= CH_0 && c <= CH_9 {
+            d = wrapping_sub(c, CH_0);
+        } else if c >= CH_LOWER_A && c <= CH_LOWER_F {
+            d = wrapping_add(wrapping_sub(c, CH_LOWER_A), 10);
+        } else if c >= CH_UPPER_A && c <= CH_UPPER_F {
+            d = wrapping_add(wrapping_sub(c, CH_UPPER_A), 10);
+        }
+        if d >= radix {
+            fail_parse(inout p, in "invalid digit in integer".as_bytes());
+            return 0;
+        }
+        let limit = wrapping_sub(U64_MAX, d) / radix;
+        if acc > limit {
+            fail_parse(inout p, in "integer overflow".as_bytes());
+            return 0;
+        }
+        acc = wrapping_add(wrapping_mul(acc, radix), d);
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn parse_access(in xml: Slice[u8], inout p: Parser, s: StrRef) -> u64 {
+    if str_eq_lit(in xml, in p.bytes, s, in "read-only".as_bytes()) {
+        ACCESS_READ_ONLY
+    } else if str_eq_lit(in xml, in p.bytes, s, in "write-only".as_bytes()) {
+        ACCESS_WRITE_ONLY
+    } else if str_eq_lit(in xml, in p.bytes, s, in "read-write".as_bytes()) {
+        ACCESS_READ_WRITE
+    } else if str_eq_lit(in xml, in p.bytes, s, in "writeOnce".as_bytes()) {
+        ACCESS_WRITE_ONCE
+    } else if str_eq_lit(in xml, in p.bytes, s, in "read-writeOnce".as_bytes()) {
+        ACCESS_READ_WRITE_ONCE
+    } else {
+        fail_parse(inout p, in "invalid access".as_bytes());
+        ACCESS_READ_WRITE
+    }
+}
+
+fn parse_mwv(in xml: Slice[u8], inout p: Parser, s: StrRef) -> u64 {
+    if str_eq_lit(in xml, in p.bytes, s, in "oneToClear".as_bytes()) {
+        MWV_ONE_TO_CLEAR
+    } else if str_eq_lit(in xml, in p.bytes, s, in "oneToSet".as_bytes()) {
+        MWV_ONE_TO_SET
+    } else if str_eq_lit(in xml, in p.bytes, s, in "oneToToggle".as_bytes()) {
+        MWV_ONE_TO_TOGGLE
+    } else if str_eq_lit(in xml, in p.bytes, s, in "zeroToClear".as_bytes()) {
+        MWV_ZERO_TO_CLEAR
+    } else if str_eq_lit(in xml, in p.bytes, s, in "modify".as_bytes()) {
+        MWV_MODIFY
+    } else if str_eq_lit(in xml, in p.bytes, s, in "zeroToSet".as_bytes())
+        || str_eq_lit(in xml, in p.bytes, s, in "zeroToToggle".as_bytes())
+        || str_eq_lit(in xml, in p.bytes, s, in "clear".as_bytes())
+        || str_eq_lit(in xml, in p.bytes, s, in "set".as_bytes())
+    {
+        MWV_OTHER
+    } else {
+        fail_parse(inout p, in "invalid modifiedWriteValues".as_bytes());
+        MWV_NONE
+    }
+}
+
+fn parse_read_action(in xml: Slice[u8], inout p: Parser, s: StrRef) -> u64 {
+    if str_eq_lit(in xml, in p.bytes, s, in "clear".as_bytes()) {
+        READ_ACTION_CLEAR
+    } else if str_eq_lit(in xml, in p.bytes, s, in "modify".as_bytes()) {
+        READ_ACTION_MODIFY
+    } else if str_eq_lit(in xml, in p.bytes, s, in "set".as_bytes())
+        || str_eq_lit(in xml, in p.bytes, s, in "modifyExternal".as_bytes())
+    {
+        READ_ACTION_OTHER
+    } else {
+        fail_parse(inout p, in "invalid readAction".as_bytes());
+        READ_ACTION_NONE
+    }
+}
+
+fn parse_bit_range(in xml: Slice[u8], inout p: Parser, s: StrRef, inout f: FieldRec) {
+    if s.len < 5
+        || str_byte(in xml, in p.bytes, s, 0) != CH_LBRACKET
+        || str_byte(in xml, in p.bytes, s, wrapping_sub(s.len, 1)) != CH_RBRACKET
+    {
+        fail_parse(inout p, in "invalid bitRange".as_bytes());
+        return;
+    }
+    let mut colon = NONE_IDX;
+    let mut i: u64 = 1;
+    let end = wrapping_sub(s.len, 1);
+    loop {
+        if i >= end {
+            break;
+        }
+        if str_byte(in xml, in p.bytes, s, i) == CH_COLON {
+            colon = i;
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    if colon == NONE_IDX || colon <= 1 || wrapping_add(colon, 1) >= end {
+        fail_parse(inout p, in "invalid bitRange".as_bytes());
+        return;
+    }
+    let msb_s = StrRef { off: wrapping_add(s.off, 1), len: wrapping_sub(colon, 1) };
+    let lsb_s = StrRef {
+        off: wrapping_add(s.off, wrapping_add(colon, 1)),
+        len: wrapping_sub(end, wrapping_add(colon, 1))
+    };
+    let msb = parse_u64(in xml, inout p, msb_s);
+    let lsb = parse_u64(in xml, inout p, lsb_s);
+    if p.err != STATUS_OK {
+        return;
+    }
+    if msb < lsb {
+        fail_parse(inout p, in "bitRange msb < lsb".as_bytes());
+        return;
+    }
+    f.offset = lsb;
+    f.width = wrapping_add(wrapping_sub(msb, lsb), 1);
+    f.has_offset = true;
+    f.has_width = true;
+}
+
+fn parse_field(in xml: Slice[u8], inout p: Parser, tag: TagOpen) -> u64 {
+    let mut f = FieldRec {
+        name: empty_str(),
+        offset: 0,
+        width: DEFAULT_WIDTH_1,
+        has_offset: false,
+        has_width: false,
+        lsb: 0,
+        msb: 0,
+        has_lsb: false,
+        has_msb: false,
+        access: ACCESS_UNSET,
+        mwv: MWV_NONE,
+        mwv_str: empty_str(),
+        has_mwv: false,
+        ra: READ_ACTION_NONE,
+        ra_str: empty_str(),
+        has_ra: false,
+        dim: 0,
+        dim_inc: 0,
+        dim_idx: empty_str(),
+        derived: tag.derived
+    };
+    if !tag.self_closing {
+        loop {
+            if at_close_tag(in xml, inout p, tag.name) || p.err != STATUS_OK {
+                break;
+            }
+            let child = read_open_tag(in xml, inout p);
+            if p.err != STATUS_OK {
+                break;
+            }
+            if str_eq_lit(in xml, in p.bytes, child.name, in "name".as_bytes()) {
+                f.name = read_text_elem(in xml, inout p, child);
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "bitRange".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    parse_bit_range(in xml, inout p, s, inout f);
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "bitOffset".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    f.offset = parse_u64(in xml, inout p, s);
+                    f.has_offset = true;
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "bitWidth".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    f.width = parse_u64(in xml, inout p, s);
+                    f.has_width = true;
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "lsb".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    f.lsb = parse_u64(in xml, inout p, s);
+                    f.has_lsb = true;
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "msb".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    f.msb = parse_u64(in xml, inout p, s);
+                    f.has_msb = true;
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "access".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    f.access = parse_access(in xml, inout p, s);
+                }
+            } else if str_eq_lit(
+                in xml,
+                in p.bytes,
+                child.name,
+                in "modifiedWriteValues".as_bytes()
+            ) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    f.mwv = parse_mwv(in xml, inout p, s);
+                    f.mwv_str = s;
+                    f.has_mwv = true;
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "readAction".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    f.ra = parse_read_action(in xml, inout p, s);
+                    f.ra_str = s;
+                    f.has_ra = true;
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "dim".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    f.dim = parse_u64(in xml, inout p, s);
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "dimIncrement".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    f.dim_inc = parse_u64(in xml, inout p, s);
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "dimIndex".as_bytes()) {
+                f.dim_idx = read_text_elem(in xml, inout p, child);
+            } else {
+                skip_subtree(in xml, inout p, child);
+            }
+        }
+    }
+    if p.err != STATUS_OK {
+        return NONE_IDX;
+    }
+    if f.has_lsb && f.has_msb && !f.has_offset {
+        if f.msb < f.lsb {
+            fail_parse(inout p, in "field msb < lsb".as_bytes());
+            return NONE_IDX;
+        }
+        f.offset = f.lsb;
+        f.width = wrapping_add(wrapping_sub(f.msb, f.lsb), 1);
+        f.has_offset = true;
+        f.has_width = true;
+    }
+    if f.name.len == 0 {
+        fail_parse(inout p, in "field missing name".as_bytes());
+        return NONE_IDX;
+    }
+    let idx = p.fields.len();
+    p.fields.push(f);
+    idx
+}
+
+fn parse_fields(in xml: Slice[u8], inout p: Parser, tag: TagOpen, inout r: RegRec) {
+    if tag.self_closing {
+        return;
+    }
+    let mut local: ChunkSeq[FieldRec] = ChunkSeq::new();
+    loop {
+        if at_close_tag(in xml, inout p, tag.name) || p.err != STATUS_OK {
+            break;
+        }
+        let child = read_open_tag(in xml, inout p);
+        if p.err != STATUS_OK {
+            break;
+        }
+        if str_eq_lit(in xml, in p.bytes, child.name, in "field".as_bytes()) {
+            let fidx = parse_field(in xml, inout p, child);
+            if p.err != STATUS_OK {
+                break;
+            }
+            match p.fields.try_get(fidx) {
+                Option::Some(f) => {
+                    local.push(f);
+                },
+                Option::None => {},
+            }
+        } else {
+            skip_subtree(in xml, inout p, child);
+        }
+    }
+    if p.err != STATUS_OK {
+        return;
+    }
+    // Truncate temporary pushes and append contiguous slice to `p.fields`.
+    let base = wrapping_sub(p.fields.len(), local.len());
+    p.fields.truncate(base);
+    r.fields_start = base;
+    r.fields_len = local.len();
+    p.fields.extend(in local.as_slice());
+}
+
+fn parse_register(in xml: Slice[u8], inout p: Parser, tag: TagOpen) -> u64 {
+    let mut r = RegRec {
+        name: empty_str(),
+        offset: 0,
+        has_offset: false,
+        size: 0,
+        has_size: false,
+        access: ACCESS_UNSET,
+        reset_val: 0,
+        has_reset_val: false,
+        mwv: MWV_NONE,
+        mwv_str: empty_str(),
+        has_mwv: false,
+        ra: READ_ACTION_NONE,
+        ra_str: empty_str(),
+        has_ra: false,
+        fields_start: 0,
+        fields_len: 0,
+        dim: 0,
+        dim_inc: 0,
+        dim_idx: empty_str(),
+        derived: tag.derived
+    };
+    if !tag.self_closing {
+        loop {
+            if at_close_tag(in xml, inout p, tag.name) || p.err != STATUS_OK {
+                break;
+            }
+            let child = read_open_tag(in xml, inout p);
+            if p.err != STATUS_OK {
+                break;
+            }
+            if str_eq_lit(in xml, in p.bytes, child.name, in "name".as_bytes()) {
+                r.name = read_text_elem(in xml, inout p, child);
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "addressOffset".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    r.offset = parse_u64(in xml, inout p, s);
+                    r.has_offset = true;
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "size".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    r.size = parse_u64(in xml, inout p, s);
+                    r.has_size = true;
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "access".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    r.access = parse_access(in xml, inout p, s);
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "resetValue".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    r.reset_val = parse_u64(in xml, inout p, s);
+                    r.has_reset_val = true;
+                }
+            } else if str_eq_lit(
+                in xml,
+                in p.bytes,
+                child.name,
+                in "modifiedWriteValues".as_bytes()
+            ) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    r.mwv = parse_mwv(in xml, inout p, s);
+                    r.mwv_str = s;
+                    r.has_mwv = true;
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "readAction".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    r.ra = parse_read_action(in xml, inout p, s);
+                    r.ra_str = s;
+                    r.has_ra = true;
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "fields".as_bytes()) {
+                parse_fields(in xml, inout p, child, inout r);
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "dim".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    r.dim = parse_u64(in xml, inout p, s);
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "dimIncrement".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    r.dim_inc = parse_u64(in xml, inout p, s);
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "dimIndex".as_bytes()) {
+                r.dim_idx = read_text_elem(in xml, inout p, child);
+            } else {
+                skip_subtree(in xml, inout p, child);
+            }
+        }
+    }
+    if p.err != STATUS_OK {
+        return NONE_IDX;
+    }
+    if r.name.len == 0 {
+        fail_parse(inout p, in "register missing name".as_bytes());
+        return NONE_IDX;
+    }
+    let idx = p.regs.len();
+    p.regs.push(r);
+    idx
+}
+
+fn parse_cluster(in xml: Slice[u8], inout p: Parser, tag: TagOpen) -> u64 {
+    let mut c = ClusterRec {
+        name: empty_str(),
+        offset: 0,
+        has_offset: false,
+        size: 0,
+        has_size: false,
+        access: ACCESS_UNSET,
+        reset_val: 0,
+        has_reset_val: false,
+        items_start: 0,
+        items_len: 0,
+        dim: 0,
+        dim_inc: 0,
+        dim_idx: empty_str(),
+        derived: tag.derived
+    };
+    let mut local: ChunkSeq[ItemRef] = ChunkSeq::new();
+    if !tag.self_closing {
+        loop {
+            if at_close_tag(in xml, inout p, tag.name) || p.err != STATUS_OK {
+                break;
+            }
+            let child = read_open_tag(in xml, inout p);
+            if p.err != STATUS_OK {
+                break;
+            }
+            if str_eq_lit(in xml, in p.bytes, child.name, in "name".as_bytes()) {
+                c.name = read_text_elem(in xml, inout p, child);
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "addressOffset".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    c.offset = parse_u64(in xml, inout p, s);
+                    c.has_offset = true;
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "size".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    c.size = parse_u64(in xml, inout p, s);
+                    c.has_size = true;
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "access".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    c.access = parse_access(in xml, inout p, s);
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "resetValue".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    c.reset_val = parse_u64(in xml, inout p, s);
+                    c.has_reset_val = true;
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "register".as_bytes()) {
+                let ridx = parse_register(in xml, inout p, child);
+                if p.err != STATUS_OK {
+                    break;
+                }
+                local.push(ItemRef { kind: ITEM_REG, idx: ridx });
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "cluster".as_bytes()) {
+                let cidx = parse_cluster(in xml, inout p, child);
+                if p.err != STATUS_OK {
+                    break;
+                }
+                local.push(ItemRef { kind: ITEM_CLUSTER, idx: cidx });
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "dim".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    c.dim = parse_u64(in xml, inout p, s);
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "dimIncrement".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    c.dim_inc = parse_u64(in xml, inout p, s);
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "dimIndex".as_bytes()) {
+                c.dim_idx = read_text_elem(in xml, inout p, child);
+            } else {
+                skip_subtree(in xml, inout p, child);
+            }
+        }
+    }
+    if p.err != STATUS_OK {
+        return NONE_IDX;
+    }
+    if c.name.len == 0 {
+        fail_parse(inout p, in "cluster missing name".as_bytes());
+        return NONE_IDX;
+    }
+    c.items_start = p.items.len();
+    c.items_len = local.len();
+    p.items.extend(in local.as_slice());
+    let idx = p.clusters.len();
+    p.clusters.push(c);
+    idx
+}
+
+fn parse_registers(in xml: Slice[u8], inout p: Parser, tag: TagOpen, inout periph: PeriphRec) {
+    if tag.self_closing {
+        return;
+    }
+    let mut local: ChunkSeq[ItemRef] = ChunkSeq::new();
+    loop {
+        if at_close_tag(in xml, inout p, tag.name) || p.err != STATUS_OK {
+            break;
+        }
+        let child = read_open_tag(in xml, inout p);
+        if p.err != STATUS_OK {
+            break;
+        }
+        if str_eq_lit(in xml, in p.bytes, child.name, in "register".as_bytes()) {
+            let ridx = parse_register(in xml, inout p, child);
+            if p.err != STATUS_OK {
+                break;
+            }
+            local.push(ItemRef { kind: ITEM_REG, idx: ridx });
+        } else if str_eq_lit(in xml, in p.bytes, child.name, in "cluster".as_bytes()) {
+            let cidx = parse_cluster(in xml, inout p, child);
+            if p.err != STATUS_OK {
+                break;
+            }
+            local.push(ItemRef { kind: ITEM_CLUSTER, idx: cidx });
+        } else {
+            skip_subtree(in xml, inout p, child);
+        }
+    }
+    if p.err != STATUS_OK {
+        return;
+    }
+    periph.items_start = p.items.len();
+    periph.items_len = local.len();
+    p.items.extend(in local.as_slice());
+}
+
+fn parse_peripheral(in xml: Slice[u8], inout p: Parser, tag: TagOpen) {
+    let mut periph = PeriphRec {
+        name: empty_str(),
+        base_addr: 0,
+        has_base_addr: false,
+        size: 0,
+        has_size: false,
+        access: ACCESS_UNSET,
+        reset_val: 0,
+        has_reset_val: false,
+        items_start: 0,
+        items_len: 0,
+        dim: 0,
+        dim_inc: 0,
+        dim_idx: empty_str(),
+        derived: tag.derived
+    };
+    if !tag.self_closing {
+        loop {
+            if at_close_tag(in xml, inout p, tag.name) || p.err != STATUS_OK {
+                break;
+            }
+            let child = read_open_tag(in xml, inout p);
+            if p.err != STATUS_OK {
+                break;
+            }
+            if str_eq_lit(in xml, in p.bytes, child.name, in "name".as_bytes()) {
+                periph.name = read_text_elem(in xml, inout p, child);
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "baseAddress".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    periph.base_addr = parse_u64(in xml, inout p, s);
+                    periph.has_base_addr = true;
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "size".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    periph.size = parse_u64(in xml, inout p, s);
+                    periph.has_size = true;
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "access".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    periph.access = parse_access(in xml, inout p, s);
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "resetValue".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    periph.reset_val = parse_u64(in xml, inout p, s);
+                    periph.has_reset_val = true;
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "registers".as_bytes()) {
+                parse_registers(in xml, inout p, child, inout periph);
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "dim".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    periph.dim = parse_u64(in xml, inout p, s);
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "dimIncrement".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    periph.dim_inc = parse_u64(in xml, inout p, s);
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "dimIndex".as_bytes()) {
+                periph.dim_idx = read_text_elem(in xml, inout p, child);
+            } else {
+                skip_subtree(in xml, inout p, child);
+            }
+        }
+    }
+    if p.err != STATUS_OK {
+        return;
+    }
+    if periph.name.len == 0 {
+        fail_parse(inout p, in "peripheral missing name".as_bytes());
+        return;
+    }
+    p.periphs.push(periph);
+}
+
+fn parse_peripherals(in xml: Slice[u8], inout p: Parser, tag: TagOpen) {
+    if tag.self_closing {
+        return;
+    }
+    loop {
+        if at_close_tag(in xml, inout p, tag.name) || p.err != STATUS_OK {
+            break;
+        }
+        let child = read_open_tag(in xml, inout p);
+        if p.err != STATUS_OK {
+            break;
+        }
+        if str_eq_lit(in xml, in p.bytes, child.name, in "peripheral".as_bytes()) {
+            parse_peripheral(in xml, inout p, child);
+        } else {
+            skip_subtree(in xml, inout p, child);
+        }
+    }
+}
+
+fn parse_device(in xml: Slice[u8], inout p: Parser) {
+    skip_misc(in xml, inout p);
+    if p.err != STATUS_OK {
+        return;
+    }
+    if p.pos >= p.len {
+        fail_parse(inout p, in "empty SVD document".as_bytes());
+        return;
+    }
+    let root = read_open_tag(in xml, inout p);
+    if p.err != STATUS_OK {
+        return;
+    }
+    if !str_eq_lit(in xml, in p.bytes, root.name, in "device".as_bytes()) {
+        fail_parse(inout p, in "expected <device> root element".as_bytes());
+        return;
+    }
+    if !root.self_closing {
+        loop {
+            if at_close_tag(in xml, inout p, root.name) || p.err != STATUS_OK {
+                break;
+            }
+            let child = read_open_tag(in xml, inout p);
+            if p.err != STATUS_OK {
+                break;
+            }
+            if str_eq_lit(in xml, in p.bytes, child.name, in "name".as_bytes()) {
+                p.dev_name = read_text_elem(in xml, inout p, child);
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "size".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    p.dev_size = parse_u64(in xml, inout p, s);
+                    p.dev_has_size = true;
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "access".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    p.dev_access = parse_access(in xml, inout p, s);
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "resetValue".as_bytes()) {
+                let s = read_text_elem(in xml, inout p, child);
+                if p.err == STATUS_OK {
+                    p.dev_reset_val = parse_u64(in xml, inout p, s);
+                    p.dev_has_reset_val = true;
+                }
+            } else if str_eq_lit(in xml, in p.bytes, child.name, in "peripherals".as_bytes()) {
+                parse_peripherals(in xml, inout p, child);
+            } else {
+                skip_subtree(in xml, inout p, child);
+            }
+        }
+    }
+    if p.err == STATUS_OK && p.dev_name.len == 0 {
+        fail_parse(inout p, in "device missing <name>".as_bytes());
+    }
+}
+
+fn push_u64_dec(inout bytes: ChunkSeq[u8], n: u64) -> StrRef {
+    let start = bytes.len();
+    if n == 0 {
+        push_byte(inout bytes, CH_0);
+        return StrRef { off: start | STR_SYNTH_BIT, len: 1 };
+    }
+    let mut digits: ChunkSeq[u8] = ChunkSeq::new();
+    let mut v = n;
+    loop {
+        if v == 0 {
+            break;
+        }
+        let d = v % RADIX_10;
+        push_byte(inout digits, wrapping_add(CH_0, d));
+        v = v / RADIX_10;
+    }
+    let mut k = digits.len();
+    loop {
+        if k == 0 {
+            break;
+        }
+        k = wrapping_sub(k, 1);
+        match digits.try_get(k) {
+            Option::Some(b) => bytes.push(b),
+            Option::None => {},
+        }
+    }
+    StrRef { off: start | STR_SYNTH_BIT, len: wrapping_sub(bytes.len(), start) }
+}
+
+fn dim_index_at(in xml: Slice[u8], inout bytes: ChunkSeq[u8], dim_idx: StrRef, i: u64) -> StrRef {
+    if dim_idx.len == 0 {
+        return push_u64_dec(inout bytes, i);
+    }
+    // Check for comma-separated list first, then range `A-B` / `0-3`.
+    let mut cur: u64 = 0;
+    let mut tok_start: u64 = 0;
+    let mut j: u64 = 0;
+    let mut has_comma = false;
+    loop {
+        if j >= dim_idx.len {
+            break;
+        }
+        if str_byte(in xml, in bytes, dim_idx, j) == CH_COMMA {
+            has_comma = true;
+            if cur == i {
+                let out_start = bytes.len();
+                let mut k = tok_start;
+                loop {
+                    if k >= j {
+                        break;
+                    }
+                    let ch = str_byte(in xml, in bytes, dim_idx, k);
+                    if !is_ws(ch) {
+                        push_byte(inout bytes, ch);
+                    }
+                    k = wrapping_add(k, 1);
+                }
+                return StrRef {
+                    off: out_start | STR_SYNTH_BIT,
+                    len: wrapping_sub(bytes.len(), out_start)
+                };
+            }
+            cur = wrapping_add(cur, 1);
+            tok_start = wrapping_add(j, 1);
+        }
+        j = wrapping_add(j, 1);
+    }
+    if has_comma && cur == i {
+        let out_start = bytes.len();
+        let mut k = tok_start;
+        loop {
+            if k >= dim_idx.len {
+                break;
+            }
+            let ch = str_byte(in xml, in bytes, dim_idx, k);
+            if !is_ws(ch) {
+                push_byte(inout bytes, ch);
+            }
+            k = wrapping_add(k, 1);
+        }
+        return StrRef { off: out_start | STR_SYNTH_BIT, len: wrapping_sub(bytes.len(), out_start) };
+    }
+    // Range `lo-hi`.
+    let mut dash = NONE_IDX;
+    let mut dpos: u64 = 0;
+    loop {
+        if dpos >= dim_idx.len {
+            break;
+        }
+        if str_byte(in xml, in bytes, dim_idx, dpos) == CH_DASH {
+            dash = dpos;
+            break;
+        }
+        dpos = wrapping_add(dpos, 1);
+    }
+    if dash != NONE_IDX && dash == 1 && dim_idx.len == 3 {
+        let lo = str_byte(in xml, in bytes, dim_idx, 0);
+        if (lo >= CH_UPPER_A && lo <= 90) || (lo >= CH_LOWER_A && lo <= 122) {
+            let out_start = bytes.len();
+            push_byte(inout bytes, wrapping_add(lo, i));
+            return StrRef { off: out_start | STR_SYNTH_BIT, len: 1 };
+        }
+    }
+    push_u64_dec(inout bytes, i)
+}
+
+fn expand_dim_name(
+    in xml: Slice[u8],
+    inout bytes: ChunkSeq[u8],
+    tmpl: StrRef,
+    dim_idx: StrRef,
+    i: u64
+) -> StrRef {
+    let idx_s = dim_index_at(in xml, inout bytes, dim_idx, i);
+    let out_start = bytes.len();
+    let mut j: u64 = 0;
+    let mut replaced = false;
+    loop {
+        if j >= tmpl.len {
+            break;
+        }
+        if !replaced
+            && wrapping_add(j, 1) < tmpl.len
+            && str_byte(in xml, in bytes, tmpl, j) == CH_PCT
+            && str_byte(in xml, in bytes, tmpl, wrapping_add(j, 1)) == CH_LOWER_S
+        {
+            push_str(in xml, inout bytes, idx_s);
+            replaced = true;
+            j = wrapping_add(j, 2);
+        } else {
+            push_byte(inout bytes, str_byte(in xml, in bytes, tmpl, j));
+            j = wrapping_add(j, 1);
+        }
+    }
+    StrRef { off: out_start | STR_SYNTH_BIT, len: wrapping_sub(bytes.len(), out_start) }
+}
+
+fn join_dot(in xml: Slice[u8], inout bytes: ChunkSeq[u8], a: StrRef, b: StrRef) -> StrRef {
+    let start = bytes.len();
+    push_str(in xml, inout bytes, a);
+    push_byte(inout bytes, CH_DOT);
+    push_str(in xml, inout bytes, b);
+    StrRef { off: start | STR_SYNTH_BIT, len: wrapping_sub(bytes.len(), start) }
+}
+
+fn join_underscore(in xml: Slice[u8], inout bytes: ChunkSeq[u8], a: StrRef, b: StrRef) -> StrRef {
+    let start = bytes.len();
+    push_str(in xml, inout bytes, a);
+    push_byte(inout bytes, CH_UNDERSCORE);
+    push_str(in xml, inout bytes, b);
+    StrRef { off: start | STR_SYNTH_BIT, len: wrapping_sub(bytes.len(), start) }
+}
+
+fn find_periph(in xml: Slice[u8], in p: Parser, name: StrRef, limit: u64) -> u64 {
+    let mut i: u64 = 0;
+    loop {
+        if i >= limit {
+            return NONE_IDX;
+        }
+        match p.periphs.try_get(i) {
+            Option::Some(pr) => {
+                if str_eq(in xml, in p.bytes, pr.name, name) {
+                    return i;
+                }
+            },
+            Option::None => {},
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn seen_contains(in seen: ChunkSeq[u64], v: u64) -> bool {
+    let n = seen.len();
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            return false;
+        }
+        match seen.try_get(i) {
+            Option::Some(x) => {
+                if x == v {
+                    return true;
+                }
+            },
+            Option::None => {},
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn sort_fields(inout fs: ChunkSeq[ResolvedField]) {
+    let n = fs.len();
+    let mut i: u64 = 1;
+    loop {
+        if i >= n {
+            break;
+        }
+        let key = match fs.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => break,
+        };
+        let mut j = i;
+        loop {
+            if j == 0 {
+                break;
+            }
+            let prev = match fs.try_get(wrapping_sub(j, 1)) {
+                Option::Some(v) => v,
+                Option::None => break,
+            };
+            if prev.offset <= key.offset {
+                break;
+            }
+            let _ = fs.try_set(j, prev);
+            j = wrapping_sub(j, 1);
+        }
+        let _ = fs.try_set(j, key);
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn set_err_unsupported_access(
+    inout p: Parser,
+    path: StrRef,
+    field: StrRef,
+    classify_code: u64,
+    access: u64,
+    mwv_str: StrRef,
+    ra_str: StrRef
+) {
+    if p.err != STATUS_OK {
+        return;
+    }
+    p.err = STATUS_ERR_UNSUPPORTED_ACCESS;
+    p.err_w1 = path.off;
+    p.err_w2 = path.len;
+    p.err_w3 = field.off;
+    p.err_w4 = field.len;
+    // Pack classify_code and access into err_w5, and store mwv/ra strings in bytes if needed.
+    p.err_w5 = classify_code;
+    p.err_w6 = access;
+    if mwv_str.len > 0 {
+        p.err_w7 = mwv_str.off;
+    } else {
+        p.err_w7 = ra_str.off;
+    }
+}
+
+fn find_reg_in_items(
+    in xml: Slice[u8],
+    in p: Parser,
+    items_start: u64,
+    items_len: u64,
+    name: StrRef
+) -> u64 {
+    let mut i: u64 = 0;
+    loop {
+        if i >= items_len {
+            return NONE_IDX;
+        }
+        match p.items.try_get(wrapping_add(items_start, i)) {
+            Option::Some(it) => {
+                if it.kind == ITEM_REG {
+                    match p.regs.try_get(it.idx) {
+                        Option::Some(r) => {
+                            if str_eq(in xml, in p.bytes, r.name, name) {
+                                return it.idx;
+                            }
+                        },
+                        Option::None => {},
+                    }
+                }
+            },
+            Option::None => {},
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn collect_register(
+    in xml: Slice[u8],
+    inout p: Parser,
+    periph_name: StrRef,
+    cluster_prefix: StrRef,
+    base_addr: u64,
+    base_offset: u64,
+    inh_size: u64,
+    inh_has_size: bool,
+    inh_access: u64,
+    inh_reset: u64,
+    inh_has_reset: bool,
+    periph_items_start: u64,
+    periph_items_len: u64,
+    r: RegRec,
+    inout seen: ChunkSeq[u64],
+    inout reg_words: ChunkSeq[u64],
+    inout reg_count: u64
+) {
+    if p.err != STATUS_OK {
+        return;
+    }
+    let mut reg = r;
+    if reg.derived.len > 0 {
+        let bidx = find_reg_in_items(
+            in xml,
+            in p,
+            periph_items_start,
+            periph_items_len,
+            reg.derived
+        );
+        if bidx != NONE_IDX {
+            match p.regs.try_get(bidx) {
+                Option::Some(base_r) => {
+                    if !reg.has_offset && base_r.has_offset {
+                        reg.offset = base_r.offset;
+                        reg.has_offset = true;
+                    }
+                    if !reg.has_size && base_r.has_size {
+                        reg.size = base_r.size;
+                        reg.has_size = true;
+                    }
+                    if reg.access == ACCESS_UNSET {
+                        reg.access = base_r.access;
+                    }
+                    if !reg.has_reset_val && base_r.has_reset_val {
+                        reg.reset_val = base_r.reset_val;
+                        reg.has_reset_val = true;
+                    }
+                    if !reg.has_mwv && base_r.has_mwv {
+                        reg.mwv = base_r.mwv;
+                        reg.mwv_str = base_r.mwv_str;
+                        reg.has_mwv = true;
+                    }
+                    if !reg.has_ra && base_r.has_ra {
+                        reg.ra = base_r.ra;
+                        reg.ra_str = base_r.ra_str;
+                        reg.has_ra = true;
+                    }
+                    if reg.fields_len == 0 && base_r.fields_len > 0 {
+                        reg.fields_start = base_r.fields_start;
+                        reg.fields_len = base_r.fields_len;
+                    }
+                },
+                Option::None => {},
+            }
+        }
+    }
+    if !reg.has_offset {
+        fail_parse(inout p, in "register missing addressOffset".as_bytes());
+        return;
+    }
+    let count = if reg.dim > 0 { reg.dim } else { 1 };
+    let mut di: u64 = 0;
+    loop {
+        if di >= count || p.err != STATUS_OK {
+            break;
+        }
+        let raw_rname = if reg.dim > 0 {
+            expand_dim_name(in xml, inout p.bytes, reg.name, reg.dim_idx, di)
+        } else {
+            reg.name
+        };
+        let rname = if cluster_prefix.len > 0 {
+            join_underscore(in xml, inout p.bytes, cluster_prefix, raw_rname)
+        } else {
+            raw_rname
+        };
+        let path = join_dot(in xml, inout p.bytes, periph_name, rname);
+        let size_bits = if reg.has_size {
+            reg.size
+        } else if inh_has_size {
+            inh_size
+        } else {
+            p.err = STATUS_ERR_MISSING_SIZE;
+            p.err_w1 = path.off;
+            p.err_w2 = path.len;
+            return;
+        };
+        if size_bits != WIDTH_8
+            && size_bits != WIDTH_16
+            && size_bits != WIDTH_32
+            && size_bits != WIDTH_64
+        {
+            p.err = STATUS_ERR_UNSUPPORTED_SIZE;
+            p.err_w1 = path.off;
+            p.err_w2 = path.len;
+            p.err_w3 = size_bits;
+            return;
+        }
+        let step = wrapping_mul(di, reg.dim_inc);
+        let off64 = wrapping_add(base_offset, wrapping_add(reg.offset, step));
+        if off64 > U32_MAX || base_addr > wrapping_sub(U64_MAX, off64) {
+            p.err = STATUS_ERR_ADDRESS_OVERFLOW;
+            p.err_w1 = path.off;
+            p.err_w2 = path.len;
+            return;
+        }
+        let address = wrapping_add(base_addr, off64);
+        if seen_contains(in seen, off64) {
+            p.err = STATUS_ERR_DUPLICATE_REGISTER;
+            p.err_w1 = path.off;
+            p.err_w2 = path.len;
+            p.err_w3 = off64;
+            return;
+        }
+        seen.push(off64);
+        let eff_access = if reg.access != ACCESS_UNSET {
+            reg.access
+        } else {
+            inh_access
+        };
+        let eff_reset = if reg.has_reset_val {
+            reg.reset_val
+        } else if inh_has_reset {
+            inh_reset
+        } else {
+            0
+        };
+        let mut rfields: ChunkSeq[ResolvedField] = ChunkSeq::new();
+        if reg.fields_len == 0 {
+            let code = m_classify(eff_access, reg.mwv, reg.ra);
+            if code >= CLASSIFY_ERR_MIN {
+                set_err_unsupported_access(
+                    inout p,
+                    path,
+                    rname,
+                    code,
+                    eff_access,
+                    reg.mwv_str,
+                    reg.ra_str
+                );
+                return;
+            }
+            rfields.push(ResolvedField { name: rname, offset: 0, width: size_bits, access: code });
+        } else {
+            let mut fi: u64 = 0;
+            loop {
+                if fi >= reg.fields_len || p.err != STATUS_OK {
+                    break;
+                }
+                let f = match p.fields.try_get(wrapping_add(reg.fields_start, fi)) {
+                    Option::Some(v) => v,
+                    Option::None => break,
+                };
+                if !f.has_offset {
+                    fail_parse(inout p, in "field missing bit position".as_bytes());
+                    return;
+                }
+                let fcount = if f.dim > 0 { f.dim } else { 1 };
+                let mut fdi: u64 = 0;
+                loop {
+                    if fdi >= fcount {
+                        break;
+                    }
+                    let fname = if f.dim > 0 {
+                        expand_dim_name(in xml, inout p.bytes, f.name, f.dim_idx, fdi)
+                    } else {
+                        f.name
+                    };
+                    let foff = wrapping_add(f.offset, wrapping_mul(fdi, f.dim_inc));
+                    if f.width == 0 || foff > size_bits || wrapping_add(foff, f.width) > size_bits {
+                        p.err = STATUS_ERR_FIELD_OUT_OF_RANGE;
+                        p.err_w1 = path.off;
+                        p.err_w2 = path.len;
+                        p.err_w3 = fname.off;
+                        p.err_w4 = fname.len;
+                        p.err_w5 = foff;
+                        p.err_w6 = f.width;
+                        p.err_w7 = size_bits;
+                        return;
+                    }
+                    let fa = if f.access != ACCESS_UNSET {
+                        f.access
+                    } else {
+                        eff_access
+                    };
+                    let fmwv = if f.has_mwv { f.mwv } else { reg.mwv };
+                    let fmwv_s = if f.has_mwv { f.mwv_str } else { reg.mwv_str };
+                    let fra = if f.has_ra { f.ra } else { reg.ra };
+                    let fra_s = if f.has_ra { f.ra_str } else { reg.ra_str };
+                    let code = m_classify(fa, fmwv, fra);
+                    if code >= CLASSIFY_ERR_MIN {
+                        set_err_unsupported_access(inout p, path, fname, code, fa, fmwv_s, fra_s);
+                        return;
+                    }
+                    rfields.push(ResolvedField {
+                        name: fname,
+                        offset: foff,
+                        width: f.width,
+                        access: code
+                    });
+                    fdi = wrapping_add(fdi, 1);
+                }
+                fi = wrapping_add(fi, 1);
+            }
+            sort_fields(inout rfields);
+            let mut k: u64 = 1;
+            loop {
+                if k >= rfields.len() {
+                    break;
+                }
+                let prev = match rfields.try_get(wrapping_sub(k, 1)) {
+                    Option::Some(v) => v,
+                    Option::None => break,
+                };
+                let cur = match rfields.try_get(k) {
+                    Option::Some(v) => v,
+                    Option::None => break,
+                };
+                if wrapping_add(prev.offset, prev.width) > cur.offset {
+                    p.err = STATUS_ERR_FIELD_OVERLAP;
+                    p.err_w1 = path.off;
+                    p.err_w2 = path.len;
+                    p.err_w3 = prev.name.off;
+                    p.err_w4 = prev.name.len;
+                    p.err_w5 = cur.name.off;
+                    p.err_w6 = cur.name.len;
+                    return;
+                }
+                k = wrapping_add(k, 1);
+            }
+        }
+        reg_words.push(path.off);
+        reg_words.push(path.len);
+        reg_words.push(rname.off);
+        reg_words.push(rname.len);
+        reg_words.push(off64);
+        reg_words.push(address);
+        reg_words.push(size_bits);
+        reg_words.push(eff_reset);
+        reg_words.push(rfields.len());
+        let mut rfi: u64 = 0;
+        loop {
+            if rfi >= rfields.len() {
+                break;
+            }
+            match rfields.try_get(rfi) {
+                Option::Some(rf) => {
+                    reg_words.push(rf.name.off);
+                    reg_words.push(rf.name.len);
+                    reg_words.push(rf.offset);
+                    reg_words.push(rf.width);
+                    reg_words.push(rf.access);
+                },
+                Option::None => {},
+            }
+            rfi = wrapping_add(rfi, 1);
+        }
+        reg_count = wrapping_add(reg_count, 1);
+        di = wrapping_add(di, 1);
+    }
+}
+
+fn collect_items(
+    in xml: Slice[u8],
+    inout p: Parser,
+    periph_name: StrRef,
+    cluster_prefix: StrRef,
+    base_addr: u64,
+    base_offset: u64,
+    inh_size: u64,
+    inh_has_size: bool,
+    inh_access: u64,
+    inh_reset: u64,
+    inh_has_reset: bool,
+    items_start: u64,
+    items_len: u64,
+    periph_items_start: u64,
+    periph_items_len: u64,
+    inout seen: ChunkSeq[u64],
+    inout reg_words: ChunkSeq[u64],
+    inout reg_count: u64
+) {
+    let mut i: u64 = 0;
+    loop {
+        if i >= items_len || p.err != STATUS_OK {
+            break;
+        }
+        let it = match p.items.try_get(wrapping_add(items_start, i)) {
+            Option::Some(v) => v,
+            Option::None => break,
+        };
+        if it.kind == ITEM_REG {
+            let r = match p.regs.try_get(it.idx) {
+                Option::Some(v) => v,
+                Option::None => break,
+            };
+            collect_register(
+                in xml,
+                inout p,
+                periph_name,
+                cluster_prefix,
+                base_addr,
+                base_offset,
+                inh_size,
+                inh_has_size,
+                inh_access,
+                inh_reset,
+                inh_has_reset,
+                periph_items_start,
+                periph_items_len,
+                r,
+                inout seen,
+                inout reg_words,
+                inout reg_count
+            );
+        } else {
+            let c = match p.clusters.try_get(it.idx) {
+                Option::Some(v) => v,
+                Option::None => break,
+            };
+            if !c.has_offset {
+                fail_parse(inout p, in "cluster missing addressOffset".as_bytes());
+                return;
+            }
+            let ccount = if c.dim > 0 { c.dim } else { 1 };
+            let mut cdi: u64 = 0;
+            loop {
+                if cdi >= ccount || p.err != STATUS_OK {
+                    break;
+                }
+                let cname = if c.dim > 0 {
+                    expand_dim_name(in xml, inout p.bytes, c.name, c.dim_idx, cdi)
+                } else {
+                    c.name
+                };
+                let cprefix = if cluster_prefix.len > 0 {
+                    join_underscore(in xml, inout p.bytes, cluster_prefix, cname)
+                } else {
+                    cname
+                };
+                let coff = wrapping_add(
+                    base_offset,
+                    wrapping_add(c.offset, wrapping_mul(cdi, c.dim_inc))
+                );
+                let csize = if c.has_size { c.size } else { inh_size };
+                let chas_size = c.has_size || inh_has_size;
+                let caccess = if c.access != ACCESS_UNSET {
+                    c.access
+                } else {
+                    inh_access
+                };
+                let creset = if c.has_reset_val {
+                    c.reset_val
+                } else {
+                    inh_reset
+                };
+                let chas_reset = c.has_reset_val || inh_has_reset;
+                collect_items(
+                    in xml,
+                    inout p,
+                    periph_name,
+                    cprefix,
+                    base_addr,
+                    coff,
+                    csize,
+                    chas_size,
+                    caccess,
+                    creset,
+                    chas_reset,
+                    c.items_start,
+                    c.items_len,
+                    periph_items_start,
+                    periph_items_len,
+                    inout seen,
+                    inout reg_words,
+                    inout reg_count
+                );
+                cdi = wrapping_add(cdi, 1);
+            }
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+pub fn m_parse_svd(in xml: Slice[u8]) -> SvdParsed {
+    let mut start_pos: u64 = 0;
+    if xml.len() >= 3
+        && byte_at(in xml, 0) == UTF8_BOM_0
+        && byte_at(in xml, 1) == UTF8_BOM_1
+        && byte_at(in xml, 2) == UTF8_BOM_2
+    {
+        start_pos = 3;
+    }
+    let mut p = Parser {
+        pos: start_pos,
+        len: xml.len(),
+        err: STATUS_OK,
+        err_w1: 0,
+        err_w2: 0,
+        err_w3: 0,
+        err_w4: 0,
+        err_w5: 0,
+        err_w6: 0,
+        err_w7: 0,
+        dev_name: empty_str(),
+        dev_size: 0,
+        dev_has_size: false,
+        dev_access: ACCESS_UNSET,
+        dev_reset_val: 0,
+        dev_has_reset_val: false,
+        periphs: ChunkSeq::new(),
+        clusters: ChunkSeq::new(),
+        regs: ChunkSeq::new(),
+        fields: ChunkSeq::new(),
+        items: ChunkSeq::new(),
+        bytes: ChunkSeq::new()
+    };
+    parse_device(in xml, inout p);
+    let mut words: ChunkSeq[u64] = ChunkSeq::new();
+    if p.err == STATUS_OK {
+        // Resolve peripheral `derivedFrom` and collect registers.
+        let np = p.periphs.len();
+        let mut pwords: ChunkSeq[u64] = ChunkSeq::new();
+        let mut pi: u64 = 0;
+        loop {
+            if pi >= np || p.err != STATUS_OK {
+                break;
+            }
+            let mut pr = match p.periphs.try_get(pi) {
+                Option::Some(v) => v,
+                Option::None => break,
+            };
+            if pr.derived.len > 0 {
+                let bidx = find_periph(in xml, in p, pr.derived, pi);
+                if bidx == NONE_IDX {
+                    fail_parse(inout p, in "peripheral derivedFrom not found".as_bytes());
+                    break;
+                }
+                match p.periphs.try_get(bidx) {
+                    Option::Some(base_p) => {
+                        if !pr.has_base_addr && base_p.has_base_addr {
+                            pr.base_addr = base_p.base_addr;
+                            pr.has_base_addr = true;
+                        }
+                        if !pr.has_size && base_p.has_size {
+                            pr.size = base_p.size;
+                            pr.has_size = true;
+                        }
+                        if pr.access == ACCESS_UNSET {
+                            pr.access = base_p.access;
+                        }
+                        if !pr.has_reset_val && base_p.has_reset_val {
+                            pr.reset_val = base_p.reset_val;
+                            pr.has_reset_val = true;
+                        }
+                        if pr.items_len == 0 {
+                            pr.items_start = base_p.items_start;
+                            pr.items_len = base_p.items_len;
+                        }
+                    },
+                    Option::None => {},
+                }
+                let _ = p.periphs.try_set(pi, pr);
+            }
+            if !pr.has_base_addr {
+                fail_parse(inout p, in "peripheral missing baseAddress".as_bytes());
+                break;
+            }
+            let psize = if pr.has_size { pr.size } else { p.dev_size };
+            let phas_size = pr.has_size || p.dev_has_size;
+            let paccess = if pr.access != ACCESS_UNSET {
+                pr.access
+            } else {
+                p.dev_access
+            };
+            let preset = if pr.has_reset_val {
+                pr.reset_val
+            } else {
+                p.dev_reset_val
+            };
+            let phas_reset = pr.has_reset_val || p.dev_has_reset_val;
+            let mut seen: ChunkSeq[u64] = ChunkSeq::new();
+            let mut reg_words: ChunkSeq[u64] = ChunkSeq::new();
+            let mut reg_count: u64 = 0;
+            collect_items(
+                in xml,
+                inout p,
+                pr.name,
+                empty_str(),
+                pr.base_addr,
+                0,
+                psize,
+                phas_size,
+                paccess,
+                preset,
+                phas_reset,
+                pr.items_start,
+                pr.items_len,
+                pr.items_start,
+                pr.items_len,
+                inout seen,
+                inout reg_words,
+                inout reg_count
+            );
+            if p.err != STATUS_OK {
+                break;
+            }
+            pwords.push(pr.name.off);
+            pwords.push(pr.name.len);
+            pwords.push(pr.base_addr);
+            pwords.push(reg_count);
+            pwords.extend(in reg_words.as_slice());
+            pi = wrapping_add(pi, 1);
+        }
+        if p.err == STATUS_OK {
+            words.push(STATUS_OK);
+            words.push(p.dev_name.off);
+            words.push(p.dev_name.len);
+            words.push(np);
+            words.extend(in pwords.as_slice());
+            return SvdParsed { words: words, bytes: p.bytes };
+        }
+    }
+    words.push(p.err);
+    words.push(p.err_w1);
+    words.push(p.err_w2);
+    words.push(p.err_w3);
+    words.push(p.err_w4);
+    words.push(p.err_w5);
+    words.push(p.err_w6);
+    words.push(p.err_w7);
+    SvdParsed { words: words, bytes: p.bytes }
+}
