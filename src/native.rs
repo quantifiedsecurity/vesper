@@ -914,8 +914,31 @@ fn graph_calls<'a>(
                     vars: vars.clone(),
                 },
             );
+            let closure = site
+                .target
+                .as_deref()
+                .filter(|t| t.starts_with(CLOSURE_GRAPH_PREFIX))
+                .and_then(|t| program.functions.get(t));
             out.push(site);
             inline_calls(world, program, f, inst, depth, env, vars, out, owners);
+            // An indirect call of a closure literal expands the closure's
+            // graph, which binds none of this graph's functions
+            // (`closure_call_word`'s graph).
+            if let Some(g) = closure
+                && depth < MAX_INLINE_DEPTH
+            {
+                graph_calls(
+                    world,
+                    program,
+                    g,
+                    depth + 1,
+                    true,
+                    &FunctionEnv::new(),
+                    vars,
+                    out,
+                    owners,
+                );
+            }
         } else {
             handle_calls(world, program, inst, depth, env, vars, out, owners);
         }

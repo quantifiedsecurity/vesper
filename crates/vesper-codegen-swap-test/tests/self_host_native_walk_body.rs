@@ -14020,6 +14020,40 @@ fn vesper_closure_callees_match() {
     });
 }
 
+/// A closure whose body calls a function: the request lists the call after
+/// the closure's own indirect call, in the closure's graph.
+const CLOSURE_BODY_CALL_SOURCE: &str = "
+fn bump(x: u64) -> u64 {
+    wrapping_add(x, 1)
+}
+fn apply(f: fn(u64) -> u64, x: u64) -> u64 {
+    f(x)
+}
+fn main() -> u64 {
+    let k: u64 = 5;
+    apply(|x: u64| wrapping_mul(bump(x), k), 3)
+}
+";
+
+#[test]
+fn vesper_closure_body_calls_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(CLOSURE_BODY_CALL_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("closure_body_calls", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.borrow().clone());
+        eprintln!("closure_body_calls: {}; emitted {names:?}", total.summary());
+        assert!(
+            names.iter().any(|n| n == CLOSURE_ENTRY),
+            "{CLOSURE_ENTRY} should come from Vesper: {names:?}"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// A `Never` local, as the `guard` sugar binds (`let rejected: Never`, lowered
 /// by Stage 2 since #5844), is a register: `first` is planned from Vesper.
 const GUARD_NEVER_SOURCE: &str = "
