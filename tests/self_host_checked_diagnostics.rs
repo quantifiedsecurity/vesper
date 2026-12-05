@@ -1556,6 +1556,45 @@ const PLAIN_CONFORMANCE_SOURCES: &[&str] = &[
     "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn main() -> i64 { let c = Circle { r: 3 }; let moved = c; c.area() }",
 ];
 
+/// Conformances the plain rewrite declines (to a primitive type, or beside an
+/// inherent method of the same name) whose trait calls Pact resolves through
+/// the answer loop (#5785): single calls, chains that need one run per link,
+/// and calls Pact reports on, which stay with Rust.
+const RESOLVED_CONFORMANCE_SOURCES: &[&str] = &[
+    "trait Show { fn show(in self) -> i64; } impl Show for i64 { fn show(in self) -> i64 { self } } fn main() -> i64 { let x = 5; x.show() }",
+    "trait Show { fn show(in self) -> i64; } impl Show for i64 { fn show(in self) -> i64 { self } } fn main() -> i64 { let x: i64 = 5; x.show() }",
+    "trait Show { fn show(in self) -> i64; } impl Show for i64 { fn show(in self) -> i64 { true } } fn main() -> i64 { 0 }",
+    "trait Show { fn show(in self) -> i64; } impl Show for i64 { fn show(in self) -> i64 { self } } fn main() -> i64 { let x: i64 = 5; let y: bool = x.show(); 0 }",
+    "trait Double { fn double(in self) -> i64; } trait Show { fn show(in self) -> i64; } impl Double for i64 { fn double(in self) -> i64 { self } } impl Show for i64 { fn show(in self) -> i64 { self.double() } } fn main() -> i64 { let x: i64 = 5; x.double().show() }",
+    "trait Show { fn show(in self) -> i64; } impl Show for bool { fn show(in self) -> i64 { 1 } } fn main() -> i64 { let b = true; b.show() }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Circle { fn area(in self) -> i64 { 1 } } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn main() -> i64 { let c = Circle { r: 3 }; c.area() }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } trait Sized2 { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { 1 } } impl Sized2 for Circle { fn area(in self) -> i64 { 2 } } fn main() -> i64 { let c = Circle { r: 3 }; c.area() }",
+    "trait Show { fn show(in self) -> i64; } impl Show for i64 { fn show(in self) -> i64 { self } } fn main() -> i64 { let b = true; b.show() }",
+    "trait Show { fn show(in self) -> i64; } impl Show for i64 { fn show(in self) -> i64 { self } } fn total[T](x: T) -> i64 { x.show() } fn main() -> i64 { 0 }",
+    "trait Show { fn show(in self) -> i64; } impl Show for i64 { fn show(in self) -> i64 { self } } fn make() -> i64 { 2 } fn main() -> i64 { make().show() }",
+];
+
+#[test]
+fn resolved_conformances_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in RESOLVED_CONFORMANCE_SOURCES.iter().enumerate() {
+        tally.compare(&format!("resolved conformance {i}"), source);
+    }
+    tally.report("resolved conformance sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    let computed = tally.matched + tally.declined.get("post-checks").copied().unwrap_or(0);
+    assert!(
+        computed >= MIN_RESOLVED_CONFORMANCE_COMPUTED,
+        "{computed} computed"
+    );
+}
+
+const MIN_RESOLVED_CONFORMANCE_COMPUTED: usize = 8;
+
 #[test]
 fn plain_conformances_match_rust_or_decline() {
     let mut tally = Tally {

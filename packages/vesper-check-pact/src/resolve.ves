@@ -6,7 +6,8 @@ use @vesper/check-data::input::{Reader};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::types::{
-    EffNode, RowNode, TyKind, TypeNode, Types, default_type, display, substitute, vars_new
+    EffNode, RowNode, TyKind, TypeNode, Types, copy_type, default_type, display, substitute,
+    vars_new
 };
 
 const K_FN: u8 = TyKind::Fn;
@@ -31,9 +32,9 @@ const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
 const INFERRED_TRAIT_ARG_PREFIX: Str = "_arg";
 
-const ST_NONE: u8 = 0;
-const ST_OK: u8 = 1;
-const ST_ERR: u8 = 2;
+pub const ST_NONE: u8 = 0;
+pub const ST_OK: u8 = 1;
+pub const ST_ERR: u8 = 2;
 
 pub struct ResolveOutcome {
     pub status: u8,
@@ -1985,6 +1986,45 @@ fn normalize_row_rec(
         });
     }
     (true, sess.ctx.types.mk_row(in effs, in eff_args, row.tail), none_outcome())
+}
+
+// `resolve_call_one` for a call the caller typed in its own tables, outside
+// any generic scope: the receiver type and the names are copied into the
+// session's. `ST_NONE` when the receiver has function, row or inference
+// parts (the caller declines); otherwise the outcome as `resolve_words`
+// answers it (the generated function's name, or `CODE START END MESSAGE`).
+pub fn resolve_trait_call(
+    inout sess: PactSession,
+    in src_types: Types,
+    in src_names: Names,
+    fn_name: u32,
+    callee: u32,
+    is_path: bool,
+    receiver: u32,
+    span_start: u64,
+    span_end: u64
+) -> ResolveOutcome {
+    let ty = copy_type(
+        in src_types,
+        in src_names,
+        inout sess.ctx.types,
+        inout sess.ctx.names,
+        receiver
+    );
+    if ty == NONE32 {
+        return none_outcome();
+    }
+    let fn_sym = sess.ctx.names.intern_from(in src_names, fn_name);
+    let callee_sym = sess.ctx.names.intern_from(in src_names, callee);
+    let context = CxHeader {
+        env_params: ChunkSeq::new[Gen](),
+        assumptions: ChunkSeq::new[QGoal](),
+        args: ChunkSeq::new[QArg](),
+        scope_at: ChunkSeq::new[u32](),
+        scope_len: ChunkSeq::new[u32](),
+        scope_models: ChunkSeq::new[u32]()
+    };
+    resolve_call_one(inout sess, in context, fn_sym, callee_sym, is_path, ty, span_start, span_end)
 }
 
 // Entrypoint for `check_pact_resolve` (`[session_input][n_queries, queries...]`).

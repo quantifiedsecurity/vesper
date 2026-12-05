@@ -2040,6 +2040,116 @@ pub fn pact_declaration_input_words_of(in module: Ast, in identity: Str) -> Opti
     Option::Some(r#out)
 }
 
+// `Frontend`'s session limits (`SolverConfig::default`) and the package
+// identity's parts, as `pact_words::session_input` passes them.
+const SESSION_MAX_DEPTH: u64 = 64;
+const SESSION_MAX_STEPS: u64 = 4096;
+const SESSION_MAX_FIXPOINT: u64 = 64;
+const STANDALONE_PACT_PACKAGE: Str = "@local/main";
+const STANDALONE_PACT_VERSION: Str = "0.0.0";
+// No declaration fingerprint: it only names the session's revision.
+const NO_FINGERPRINT: Str = "";
+
+// One effect's generics as the session metadata lists them: the count, then
+// each generic.
+fn effect_generics_words(inout e: Enc, in a: Ast, node: u32, inout r#out: ChunkSeq[u64]) {
+    let generics_list = effect_decl_node(in a, node).generics;
+    r#out.push(list_len(in a, generics_list));
+    generics(inout e, in a, generics_list, inout r#out);
+}
+
+fn entry_effect_generics_words(inout e: Enc, in s: Srcs, x: Entry, inout r#out: ChunkSeq[u64]) {
+    if x.src == SRC_BASE {
+        effect_generics_words(inout e, in s.base, x.node, inout r#out);
+    } else if x.src == SRC_MODULE {
+        effect_generics_words(inout e, in s.module, x.node, inout r#out);
+    } else if x.src == SRC_STRINGS {
+        effect_generics_words(inout e, in s.strings, x.node, inout r#out);
+    } else if x.src == SRC_WIDTH {
+        effect_generics_words(inout e, in s.width, x.node, inout r#out);
+    } else if x.src == SRC_ATOMICS {
+        effect_generics_words(inout e, in s.atomics, x.node, inout r#out);
+    } else if x.src == SRC_FLOATS {
+        effect_generics_words(inout e, in s.floats, x.node, inout r#out);
+    } else if x.src == SRC_SECRET {
+        effect_generics_words(inout e, in s.secret, x.node, inout r#out);
+    } else if x.src == SRC_REGION {
+        effect_generics_words(inout e, in s.region, x.node, inout r#out);
+    } else {
+        effect_generics_words(inout e, in s.option, x.node, inout r#out);
+    }
+}
+
+// `encode_session_meta`: the package, the limits, the prelude's ADTs and the
+// effects (the prelude's, then the module's own), after the declarations.
+fn session_meta_words(
+    inout e: Enc,
+    in w: Collected,
+    in prelude: Collected,
+    inout r#out: ChunkSeq[u64]
+) {
+    r#out.push(name_of(inout e, in STANDALONE_PACT_PACKAGE));
+    r#out.push(name_of(inout e, in STANDALONE_PACT_VERSION));
+    r#out.push(SESSION_MAX_DEPTH);
+    r#out.push(SESSION_MAX_STEPS);
+    r#out.push(SESSION_MAX_FIXPOINT);
+    r#out.push(name_of(inout e, in NO_FINGERPRINT));
+    let adts = sorted_keys(in prelude.c.adts);
+    r#out.push(adts.len());
+    for i in 0..adts.len() {
+        let key = key_text(in prelude.c.adts, word32(in adts, i));
+        r#out.push(name_of(inout e, in key.as_str()));
+    }
+    let prelude_effects = sorted_keys(in prelude.c.effects);
+    let mut local_effects = ChunkSeq::new[u32]();
+    let own = sorted_keys(in w.c.effects);
+    for i in 0..own.len() {
+        let id = word32(in own, i);
+        if entry_at(in w.c.effects, id).src == SRC_MODULE {
+            local_effects.push(id);
+        }
+    }
+    r#out.push(wrapping_add(prelude_effects.len(), local_effects.len()));
+    for i in 0..prelude_effects.len() {
+        let id = word32(in prelude_effects, i);
+        r#out.push(0);
+        let key = key_text(in prelude.c.effects, id);
+        r#out.push(name_of(inout e, in key.as_str()));
+        entry_effect_generics_words(
+            inout e,
+            in prelude.s,
+            entry_at(in prelude.c.effects, id),
+            inout r#out
+        );
+    }
+    for i in 0..local_effects.len() {
+        let id = word32(in local_effects, i);
+        r#out.push(1);
+        let key = key_text(in w.c.effects, id);
+        r#out.push(name_of(inout e, in key.as_str()));
+        entry_effect_generics_words(inout e, in w.s, entry_at(in w.c.effects, id), inout r#out);
+    }
+}
+
+// The input of a Pact session over `module` (`pact_words::session_input`):
+// the declaration section of `pact_declaration_input_words_of` followed by
+// the session metadata. `None` outside what the declaration encoder reads.
+pub fn pact_session_input_words_of(in module: Ast) -> Option[ChunkSeq[u64]] {
+    let w = collected_of(in module);
+    let prelude = collected_of(in lower_source(in "").ast);
+    let mut e = enc_new(false, false, false);
+    let mut world = ChunkSeq::new[u64]();
+    world_section(inout e, in w, inout world);
+    let mut declarations = ChunkSeq::new[u64]();
+    declarations.push(name_of(inout e, in STANDALONE_PACT_IDENTITY));
+    declaration_functions(inout e, in w, inout declarations);
+    declaration_tail(inout e, in module, inout declarations)?;
+    session_meta_words(inout e, in w, in prelude, inout declarations);
+    let mut r#out = ChunkSeq::new[u64]();
+    finish(in e, in world, in declarations, inout r#out);
+    Option::Some(r#out)
+}
+
 // Standalone counterpart for a source whose traits are already explicit.
 pub fn pact_declaration_input_words(in source: Str) -> ChunkSeq[u64] {
     let a = lower_source(in source).ast;

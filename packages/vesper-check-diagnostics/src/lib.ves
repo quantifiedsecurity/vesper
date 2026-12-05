@@ -43,18 +43,21 @@ use @vesper/check-collect::boxes::{needs_atomics};
 use @vesper/check-collect::prelude::{needs_workers, uses_of};
 use @vesper/check-core-typing::regions::{row_label};
 use @vesper/check-core-typing::exprs::{
-    Arg, Ck, Ex, check_exprs, ck_new, fn_index, frozen_fact, FROZEN_MUTABLE_PLACE,
+    ANSWER_WIDTH, Arg, Ck, Ex, QUERY_ENCLOSING, QUERY_END, QUERY_METHOD, QUERY_RECEIVER,
+    QUERY_START, QUERY_WIDTH, check_exprs, ck_new, fn_index, frozen_fact, FROZEN_MUTABLE_PLACE,
     FROZEN_OWNED_CALLEE
 };
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-data::types::{TyKind, TyMode};
-use @vesper/check-data::util::{push_decimal, u32_at, u64_at};
-use @vesper/check-pact::{declaration_diagnostics};
+use @vesper/check-data::util::{add, n32, push_decimal, u32_at, u64_at, w};
+use @vesper/check-pact::{
+    ST_OK, declaration_diagnostics, resolve_trait_call, session_is_ok, session_open
+};
 use @vesper/check-tensor-types::{TensorStage, elaborate_module};
 use @vesper/check-tensor-types::elaborate_ast::{Elaborated};
 use @vesper/check-world::{
-    checked_typing_input_words_of, pact_declaration_input_words_of,
+    checked_typing_input_words_of, pact_declaration_input_words_of, pact_session_input_words_of,
     plain_conformance_input_words_of, STANDALONE_PACT_IDENTITY
 };
 use @vesper-std/arena::{idx_from_raw};
@@ -1267,16 +1270,102 @@ fn checked_core(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> 
     // Plain conformances are `impl` blocks of their types for core typing.
     if standalone {
         match plain_conformance_module(in source, in a) {
-            Option::Some(plain) => return checked_typed(in source, in plain, true, inout d),
+            Option::Some(plain) =>
+                return checked_typed(in source, in plain, true, in a, false, inout d),
             Option::None => (),
         }
     }
-    checked_typed(in source, in a, false, inout d)
+    // The first pass over the trait frontend's module, its trait calls
+    // resolved by Pact (the resolver hook, #5785). Bounds stay with Rust.
+    if standalone && a.m_bounds.len() == 0 {
+        match pact_pass1_ast(in source, in a) {
+            Option::Some(first) =>
+                return checked_typed(in source, in first, true, in a, true, inout d),
+            Option::None => (),
+        }
+    }
+    checked_typed(in source, in a, false, in a, false, inout d)
+}
+
+// The most core typing runs the resolver loop makes: a chained trait call's
+// receiver type needs the answers of the calls before it, one run each.
+const MAX_RESOLVE_RUNS: u64 = 8;
+
+// One run of core typing over the stream `bytes`, with `answers` for its
+// trait calls, and the number of types the input held.
+fn typed_run(in bytes: ChunkSeq[u8], in answers: ChunkSeq[u64]) -> (Ck, u64) {
+    let mut reader = Reader { pos: 0 };
+    let ctx = read_ctx(inout reader, in bytes.as_slice());
+    let input_types = ctx.types.nodes.len();
+    let mut ck = ck_new(sink ctx);
+    ck.answers.extend(in answers.as_slice());
+    check_exprs(inout reader, in bytes.as_slice(), inout ck);
+    (ck, input_types)
+}
+
+// Answers the trait calls `ck` queried that Pact resolves (`resolve_call_one`
+// over a session of the module `original`), appending them to `answers`.
+// Calls in generic functions and calls Pact reports on stay queried, which
+// declines the function. Whether any call was answered.
+fn answer_queries(in ck: Ck, in original: Ast, inout answers: ChunkSeq[u64]) -> bool {
+    let words = match pact_session_input_words_of(in original) {
+        Option::Some(words) => words,
+        Option::None => return false,
+    };
+    let session_bytes = stream_bytes(in words, 0);
+    let mut session = session_open(in session_bytes.as_slice());
+    if !session_is_ok(in session) {
+        return false;
+    }
+    let mut grown = false;
+    for q in 0..ck.queries.len() / QUERY_WIDTH {
+        let row = wrapping_mul(q, QUERY_WIDTH);
+        let start = u64_at(in ck.queries, add(row, QUERY_START));
+        let end = u64_at(in ck.queries, add(row, QUERY_END));
+        let method = n32(u64_at(in ck.queries, add(row, QUERY_METHOD)));
+        let receiver = n32(u64_at(in ck.queries, add(row, QUERY_RECEIVER)));
+        let enclosing = ck.fsig(n32(u64_at(in ck.queries, add(row, QUERY_ENCLOSING))));
+        if enclosing.generic_count != 0 {
+            continue;
+        }
+        let outcome = resolve_trait_call(
+            inout session,
+            in ck.ctx.types,
+            in ck.ctx.names,
+            enclosing.name,
+            method,
+            false,
+            receiver,
+            start,
+            end
+        );
+        if outcome.status != ST_OK {
+            continue;
+        }
+        let function = ck.ctx.names.lookup(in outcome.text.as_slice());
+        if function == NONE32 || fn_index(in ck, function) == NONE32 {
+            continue;
+        }
+        answers.push(start);
+        answers.push(end);
+        answers.push(w(function));
+        grown = true;
+    }
+    grown
 }
 
 // `checked_of` once the Pact declarations passed. `plain`: `a` is a
 // `plain_conformance_module`, whose frontend syntax is already accounted for.
-fn checked_typed(in source: Str, in a: Ast, plain: bool, inout d: Diags) -> ChunkSeq[u8] {
+// `original`, with `resolving`, is the module whose declarations the Pact
+// session answers the trait calls of `a` from.
+fn checked_typed(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool,
+    inout d: Diags
+) -> ChunkSeq[u8] {
     let words = if plain {
         plain_conformance_input_words_of(in source, in a)
     } else {
@@ -1295,11 +1384,18 @@ fn checked_typed(in source: Str, in a: Ast, plain: bool, inout d: Diags) -> Chun
         return reason_text(in REASON_FRONTEND);
     }
     let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
-    let mut reader = Reader { pos: 0 };
-    let ctx = read_ctx(inout reader, in bytes.as_slice());
-    let input_types = ctx.types.nodes.len();
-    let mut ck = ck_new(sink ctx);
-    check_exprs(inout reader, in bytes.as_slice(), inout ck);
+    let mut answers = ChunkSeq::new[u64]();
+    let (first, input_types) = typed_run(in bytes, in answers);
+    let mut ck = first;
+    if resolving {
+        for _ in 0..MAX_RESOLVE_RUNS {
+            if ck.queries.len() == 0 || !answer_queries(in ck, in original, inout answers) {
+                break;
+            }
+            let (next, _) = typed_run(in bytes, in answers);
+            ck = next;
+        }
+    }
     if !marked_receivers_supported(in a, inout ck) {
         return reason_text(in REASON_RECEIVER);
     }
