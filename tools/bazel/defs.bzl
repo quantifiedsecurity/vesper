@@ -77,7 +77,11 @@ _SELF_HOST_CODEGEN = (
 # BuildBuddy runs as "Self-host differentials 2" (tag `self_host_part2`): on
 # one runner, three at a time, all of them neared the one-hour limit (#1882).
 # The rest stay in "Self-host differentials". To rebalance, move prefixes
-# here using the per-target times the two checks print.
+# here using the per-target times the two checks print. Moving `stage2_`,
+# `proof_lens` and `verify_format` here on 2026-12-04 (balancing the summed
+# times, 3800 s and 3900 s) made this check outrun the hour on #5813:
+# self_host_check_pact shard 1 ran over 1880 s, against 633 s at most on main.
+# They stay in "Self-host differentials".
 _SELF_HOST_PART2 = (
     "backend_checks",
     "check",

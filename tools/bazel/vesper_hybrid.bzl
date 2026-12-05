@@ -20,6 +20,10 @@ workflow runs the Cargo divergence check.
 load("//tools/bazel:defs.bzl", "vesper_crate")
 load("//tools/bazel:vesper_port.bzl", "VESPER_TARGET", "vesper_port_object")
 
+# Modules whose Rust compile outgrows a remote executor (tools/bazel/
+# vesper_port.bzl, HEAVY_COMPILE_MEMORY_MIB).
+_HEAVY_LIBRARIES = ["hybrid_driver"]
+
 def vesper_hybrid(divergent = {}, **kwargs):
     """The hybrid compiler crate in this package.
 
@@ -44,6 +48,7 @@ def vesper_hybrid(divergent = {}, **kwargs):
     for library in modules:
         vesper_port_object(
             name = library + "_vesper",
+            heavy = library in _HEAVY_LIBRARIES,
             library = library,
             package = ":" + library + "_package",
             target = VESPER_TARGET,
@@ -64,6 +69,7 @@ def vesper_hybrid(divergent = {}, **kwargs):
                 name = library + "_vesper_divergent",
                 edit_src = divergent[library]["edit_src"],
                 edits = divergent[library]["edits"],
+                heavy = library in _HEAVY_LIBRARIES,
                 library = library,
                 package = ":" + library + "_package",
                 target = VESPER_TARGET,

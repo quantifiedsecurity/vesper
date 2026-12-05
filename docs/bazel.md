@@ -239,7 +239,7 @@ GitHub Actions disk cache otherwise, for example on pull requests from forks.
 | `rbe_build` | remote builds and audited tests, other Rust tests local |
 | `ci_tests` | resource-based local test scheduling for the 8 CPU / 28GB workflow; `Self-host codegen differentials` raises its memory budget to 20,480 MiB on its 25GB VM |
 | `cloud` | resource-based local scheduling and mirrored GitHub archives for 4 CPU / 15.7 GiB cloud sessions (see "Testing in a cloud session") |
-| `ci_opt` | optimized Rust builds with debug assertions and overflow checks on, for `Test all targets`, the three `Self-host ...` checks and the executables `Native and acceptance scripts` runs |
+| `ci_opt` | optimized Rust builds with debug assertions and overflow checks on, for `Test all targets`, the three `Self-host ...` checks, `Stage 2 builder differentials` and the executables `Native and acceptance scripts` runs |
 
 The `buildbuddy` config also writes remote RPC diagnostics to
 `bazel-remote-grpc.log` and compact execution diagnostics to

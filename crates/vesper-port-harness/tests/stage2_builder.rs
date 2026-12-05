@@ -30,10 +30,23 @@
 //! Bazel) under a key of the compiler binary, every file under `packages/`,
 //! the input and the build flags, so a rerun only builds with the Stage 2
 //! builder.
+//!
+//! Under Bazel the test runs in shards (`TEST_SHARD_INDEX` of
+//! `TEST_TOTAL_SHARDS`): library `i` of the list belongs to shard
+//! `i % total`, so the large hybrid modules spread over the shards. A shard
+//! checks every library it owns exactly as the unsharded run does. The
+//! counts that span the whole list ([`MIN_EXPORTS`], [`MIN_OBJECTS`]) are
+//! checked per shard as a share of the misses they allow; `MIN_OBJECTS` is
+//! also the size of stage2_objects.bzl, so the listed-library check of each
+//! shard covers it exactly.
+#[allow(dead_code)]
+#[path = "../../../tests/common/corpus_shard.rs"]
+mod corpus_shard;
 #[allow(dead_code)]
 #[path = "../../../tests/self_host_codegen_export/ports.rs"]
 mod ports;
 
+use corpus_shard::Shard;
 use ports::{PORTS, Port, port_input};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -359,7 +372,13 @@ fn stage2_port_builder_matches_rust() {
         hasher
     });
     let all = all_ports(&repo);
-    let ports: Vec<&Port> = all.iter().filter(|p| selected(p.1)).collect();
+    let shard = Shard::from_environment();
+    let ports: Vec<&Port> = all
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| selected(p.1) && i % shard.total == shard.index)
+        .map(|(_, p)| p)
+        .collect();
     // Each declined object's first error line, so each refusal can go to
     // the lane that owns it.
     let mut refusals: Vec<(&'static str, String)> = Vec::new();
@@ -524,6 +543,18 @@ fn stage2_port_builder_matches_rust() {
             object.same >= MIN_OBJECTS,
             "only {} objects identical",
             object.same
+        );
+    } else if shard.total > 1 {
+        // One shard sees only its libraries, so it can only hold itself to
+        // the misses the whole list allows: more of them in one shard than
+        // in the whole run fails the same run unsharded.
+        let export_misses = ports.len() - interface.same.min(binding.same);
+        assert!(
+            export_misses <= all.len().saturating_sub(MIN_EXPORTS),
+            "{export_misses} of this shard's {} libraries lack an identical interface or binding; \
+             the whole list allows {}",
+            ports.len(),
+            all.len().saturating_sub(MIN_EXPORTS)
         );
     }
 }

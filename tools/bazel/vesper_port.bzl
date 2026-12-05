@@ -169,6 +169,19 @@ a port object's dependencies never reaches the builder.""",
 def _package_dir(manifest):
     return manifest.dirname
 
+# A `heavy` library's compile peaks near 11.2 GB resident (hybrid_driver, 12
+# minutes on one core), more than a BuildBuddy executor gives an action: the
+# remote runs were killed after 12 to 40 minutes, after up to 12 minutes in the
+# executor queue, in four checks at once. It runs in the check's own VM
+# instead (28 GB), and Bazel reserves this much of the VM's local budget for it
+# so the tests beside it keep their share.
+HEAVY_COMPILE_MEMORY_MIB = 12288
+HEAVY_COMPILE_CPUS = 1
+NO_REMOTE_EXEC = "no-remote-exec"
+
+def _heavy_compile_resources(_os_name, _inputs_size):
+    return {"cpu": HEAVY_COMPILE_CPUS, "memory": HEAVY_COMPILE_MEMORY_MIB}
+
 def _vesper_port_object_impl(ctx):
     if (ctx.attr.src == None) == (ctx.attr.package == None):
         fail("set exactly one of src and package")
@@ -252,6 +265,8 @@ def _vesper_port_object_impl(ctx):
             arguments = [args],
             inputs = inputs,
             outputs = [out, interface, binding],
+            execution_requirements = {NO_REMOTE_EXEC: "1"} if ctx.attr.heavy else {},
+            resource_set = _heavy_compile_resources if ctx.attr.heavy else None,
             mnemonic = "VesperLib",
             progress_message = "Compiling Vesper library %s" % ctx.attr.library,
         )
@@ -269,6 +284,9 @@ vesper_port_object = rule(
             doc = "With `package` and `edits`: the file of the package closure the edits apply to.",
         ),
         "edits": attr.string_dict(doc = "Exact text replacements applied to the source first."),
+        "heavy": attr.bool(
+            doc = "The Rust compile needs more memory than a remote executor has: run it locally with a memory reservation (HEAVY_COMPILE_MEMORY_MIB).",
+        ),
         "library": attr.string(mandatory = True, doc = "Symbol prefix (`vesper_<library>_<fn>`)."),
         "package": attr.label(providers = [VesperPackageInfo], doc = "A `vesper_package`."),
         "rust_types": attr.string(doc = "`--rust-types` for the generated binding (for example `crate`)."),
