@@ -232,7 +232,10 @@ impl BufferPool {
     pub fn evict(&mut self, page_id: u64) -> Result<PageImage, PoolError> {
         let i = self.find(page_id)?;
         let frame = self.slots[i].frame.as_ref().ok_or(PoolError::UnknownPage)?;
-        if !frame.shared.is_empty() || frame.exclusive.is_some() {
+        if !crate::port::binding::pool_can_evict(
+            frame.shared.len() as u64,
+            frame.exclusive.is_some(),
+        ) {
             return Err(PoolError::Pinned);
         }
         Ok(self.slots[i]
@@ -255,17 +258,8 @@ impl BufferPool {
     }
     pub fn fix_shared(&mut self, page_id: u64) -> Result<SharedPin, PoolError> {
         let i = self.find(page_id)?;
-        if self.slots[i]
-            .frame
-            .as_ref()
-            .ok_or(PoolError::UnknownPage)?
-            .exclusive
-            .is_some()
-        {
-            return Err(PoolError::Conflict);
-        }
-        let key = self.next_key(i, page_id)?;
-        let pins = self.pins.checked_add(1).ok_or(PoolError::Overflow)?;
+        let frame = self.slots[i].frame.as_ref().ok_or(PoolError::UnknownPage)?;
+        let (key, pins) = self.fix_prepare(i, page_id, false, frame)?;
         self.slots[i]
             .frame
             .as_mut()
@@ -279,11 +273,7 @@ impl BufferPool {
     pub fn fix_exclusive(&mut self, page_id: u64) -> Result<ExclusivePin, PoolError> {
         let i = self.find(page_id)?;
         let frame = self.slots[i].frame.as_ref().ok_or(PoolError::UnknownPage)?;
-        if !frame.shared.is_empty() || frame.exclusive.is_some() {
-            return Err(PoolError::Conflict);
-        }
-        let key = self.next_key(i, page_id)?;
-        let pins = self.pins.checked_add(1).ok_or(PoolError::Overflow)?;
+        let (key, pins) = self.fix_prepare(i, page_id, true, frame)?;
         let staged = frame.image.page.clone();
         self.slots[i]
             .frame
@@ -293,6 +283,62 @@ impl BufferPool {
         self.next_serial = key.serial;
         self.pins = pins;
         Ok(ExclusivePin { key, staged })
+    }
+    fn fix_prepare(
+        &self,
+        i: usize,
+        page_id: u64,
+        is_exclusive: bool,
+        frame: &Frame,
+    ) -> Result<(PinKey, usize), PoolError> {
+        const POOL_FIX_OK: u64 = 0;
+        const POOL_FIX_CONFLICT: u64 = 1;
+        const POOL_FIX_LIMIT: u64 = 2;
+        const NEXT_OUT_WORDS: usize = 2;
+        let mut next_out = [0u64; NEXT_OUT_WORDS];
+        match crate::port::binding::pool_fix_check(
+            is_exclusive,
+            frame.shared.len() as u64,
+            frame.exclusive.is_some(),
+            self.pins as u64,
+            self.limits.pins as u64,
+            self.next_serial,
+            &mut next_out,
+        ) {
+            POOL_FIX_OK => Ok((
+                PinKey {
+                    pool: self.owner,
+                    slot: i,
+                    generation: self.slots[i].generation,
+                    serial: next_out[0],
+                    page_id,
+                },
+                next_out[1] as usize,
+            )),
+            POOL_FIX_CONFLICT => Err(PoolError::Conflict),
+            POOL_FIX_LIMIT => Err(PoolError::Limit),
+            _ => Err(PoolError::Overflow),
+        }
+    }
+    #[cfg(test)]
+    fn fix_prepare_reference(
+        &self,
+        i: usize,
+        page_id: u64,
+        is_exclusive: bool,
+        frame: &Frame,
+    ) -> Result<(PinKey, usize), PoolError> {
+        let conflict = if is_exclusive {
+            !frame.shared.is_empty() || frame.exclusive.is_some()
+        } else {
+            frame.exclusive.is_some()
+        };
+        if conflict {
+            return Err(PoolError::Conflict);
+        }
+        let key = self.next_key(i, page_id)?;
+        let pins = self.pins.checked_add(1).ok_or(PoolError::Overflow)?;
+        Ok((key, pins))
     }
     pub fn view_shared(&self, pin: &SharedPin) -> Result<&SlottedPage, PoolError> {
         Ok(&self.shared_frame(pin)?.image.page)
@@ -428,6 +474,7 @@ impl BufferPool {
             })
             .ok_or(PoolError::UnknownPage)
     }
+    #[cfg(test)]
     fn next_key(&self, i: usize, page_id: u64) -> Result<PinKey, PoolError> {
         if self.pins >= self.limits.pins {
             return Err(PoolError::Limit);
@@ -718,5 +765,107 @@ mod tests {
             ratios[EPOCHS - 1]
         );
         p.unpin_aborted(excl).unwrap();
+    }
+
+    #[test]
+    fn vesper_pool_fix_and_evict_match_reference() {
+        let norm = |r: Result<(PinKey, usize), PoolError>| {
+            r.map(|(k, pins)| (k.pool, k.slot, k.generation, k.serial, k.page_id, pins))
+        };
+        let mut p = BufferPool::new(PoolLimits { frames: 2, pins: 2 }).unwrap();
+        p.install(&PageImage::clean(SlottedPage::new(11, 0)))
+            .unwrap();
+        let frame = p.slots[0].frame.as_ref().unwrap();
+        assert!(crate::port::binding::pool_can_evict(
+            frame.shared.len() as u64,
+            frame.exclusive.is_some()
+        ));
+        assert_eq!(
+            norm(p.fix_prepare(0, 11, false, frame)),
+            norm(p.fix_prepare_reference(0, 11, false, frame))
+        );
+        assert_eq!(
+            norm(p.fix_prepare(0, 11, true, frame)),
+            norm(p.fix_prepare_reference(0, 11, true, frame))
+        );
+
+        let s1 = p.fix_shared(11).unwrap();
+        let frame = p.slots[0].frame.as_ref().unwrap();
+        assert!(!crate::port::binding::pool_can_evict(
+            frame.shared.len() as u64,
+            frame.exclusive.is_some()
+        ));
+        assert_eq!(
+            norm(p.fix_prepare(0, 11, true, frame)),
+            norm(p.fix_prepare_reference(0, 11, true, frame))
+        );
+        assert_eq!(
+            norm(p.fix_prepare(0, 11, false, frame)),
+            norm(p.fix_prepare_reference(0, 11, false, frame))
+        );
+
+        let s2 = p.fix_shared(11).unwrap();
+        let frame = p.slots[0].frame.as_ref().unwrap();
+        assert_eq!(
+            norm(p.fix_prepare(0, 11, false, frame)),
+            norm(p.fix_prepare_reference(0, 11, false, frame))
+        );
+
+        p.unpin_clean(s1).unwrap();
+        p.unpin_clean(s2).unwrap();
+        let ex = p.fix_exclusive(11).unwrap();
+        let frame = p.slots[0].frame.as_ref().unwrap();
+        assert!(!crate::port::binding::pool_can_evict(
+            frame.shared.len() as u64,
+            frame.exclusive.is_some()
+        ));
+        assert_eq!(
+            norm(p.fix_prepare(0, 11, false, frame)),
+            norm(p.fix_prepare_reference(0, 11, false, frame))
+        );
+        p.unpin_aborted(ex).unwrap();
+        assert!(p.evict(11).is_ok());
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_pool_fix_and_evict() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 10_000;
+        const EPOCHS: usize = 7;
+        let mut p = BufferPool::new(PoolLimits { frames: 2, pins: 8 }).unwrap();
+        p.install(&PageImage::clean(SlottedPage::new(11, 0)))
+            .unwrap();
+        let frame = p.slots[0].frame.as_ref().unwrap();
+        let time = |f: &dyn Fn()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box(p.fix_prepare(0, 11, false, frame));
+            let _ = std::hint::black_box(crate::port::binding::pool_can_evict(0, false));
+        };
+        let rust = || {
+            let _ = std::hint::black_box(p.fix_prepare_reference(0, 11, false, frame));
+            let _ = std::hint::black_box(frame.shared.is_empty() && frame.exclusive.is_none());
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "pool::fix_and_evict port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
     }
 }

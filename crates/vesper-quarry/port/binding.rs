@@ -813,6 +813,8 @@ unsafe extern "C" {
     fn vesper_quarry_page_update(b: *mut u64, slot: i64, record: *mut u64, scratch: *mut u64) -> i64;
     fn vesper_quarry_page_used_bytes(b: *mut u64) -> i64;
     fn vesper_quarry_page_validate(b: *mut u64, seen: *mut u64) -> i64;
+    fn vesper_quarry_pool_can_evict(shared_count: i64, has_exclusive: i64) -> i64;
+    fn vesper_quarry_pool_fix_check(is_exclusive: i64, shared_count: i64, has_exclusive: i64, pins: i64, max_pins: i64, next_serial: i64, next_out: *mut u64) -> i64;
     fn vesper_quarry_pool_limits_validate(frames: i64, pins: i64) -> i64;
     fn vesper_quarry_pool_unpin_dirty_check(wal_lsn: i64, page_lsn: i64, is_modified: i64, pins: i64, has_dirty_lsn: i64, dirty_lsn: i64, first_lsn: *mut u64) -> i64;
     fn vesper_quarry_pool_validate_pin_key(key_pool: i64, pool_owner: i64, key_slot: i64, slot_count: i64, key_gen: i64, slot_gen: i64, frame_present: i64, key_page_id: i64, frame_page_id: i64) -> i64;
@@ -1351,6 +1353,24 @@ pub fn page_validate(b: &[u8], seen: &mut [u64]) -> u64 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(b, |view_b| vesper_port_abi::with_slice_mut(seen, |view_seen| unsafe { vesper_quarry_page_validate(view_b, view_seen) }));
+    raw as u64
+}
+
+/// Calls `pool_can_evict` of the Vesper library `quarry` (`vesper_quarry_pool_can_evict`).
+pub fn pool_can_evict(shared_count: u64, has_exclusive: bool) -> bool {
+    // SAFETY: `vesper_quarry_pool_can_evict` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_quarry_pool_can_evict(shared_count as i64, has_exclusive as i64) };
+    raw != 0
+}
+
+/// Calls `pool_fix_check` of the Vesper library `quarry` (`vesper_quarry_pool_fix_check`).
+pub fn pool_fix_check(is_exclusive: bool, shared_count: u64, has_exclusive: bool, pins: u64, max_pins: u64, next_serial: u64, next_out: &mut [u64]) -> u64 {
+    // SAFETY: `vesper_quarry_pool_fix_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(next_out, |view_next_out| unsafe { vesper_quarry_pool_fix_check(is_exclusive as i64, shared_count as i64, has_exclusive as i64, pins as i64, max_pins as i64, next_serial as i64, view_next_out) });
     raw as u64
 }
 
