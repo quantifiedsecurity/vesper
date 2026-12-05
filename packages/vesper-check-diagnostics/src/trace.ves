@@ -1,0 +1,211 @@
+// The `Trace` rules E0750-E0754 (src/trace_effects/rules.rs), which core
+// typing does not write: whether a checked module that runs under the
+// built-in Beacon prelude may hold one. This is a decline test, not a port
+// of the diagnostics: it answers true for every construct a rule keys on
+// that is not plainly the span discipline of `let span = Trace::start_span`
+// and `Trace::emit_*(sink span, ..)`, so a clean answer certifies the
+// module and every other one stays declined.
+//
+// What is plain, and so never fires a rule:
+// - an expression of type exactly `ActiveSpan` that is a call of
+//   `Trace::start_span` or a read of a binding (the rules fire on other
+//   producers: E0750 on a call returning a span started elsewhere, E0751 on
+//   a literal);
+// - a user parameter of type exactly `ActiveSpan` (a `sink` parameter that
+//   finishes the span elsewhere).
+// Everything else that mentions `ActiveSpan` or `SpanContext` (wrapping,
+// fields, results, contexts and their E0753 uses, closures beside a span,
+// assignments beside a span, patterns, a `handle Trace`) answers true.
+
+use @vesper/ast::{Ast};
+use @vesper/check-core-typing::exprs::{Ck};
+use @vesper/check-data::types::{TyKind};
+use @vesper/check-data::util::{u32_at, u8_at};
+use self::linear::{ex_type};
+
+const NONE32: u32 = 4294967295;
+
+// Expression kinds of the stream (`E_*` of check-core-typing's exprs.ves).
+const E_NAME: u8 = 5;
+const E_CALL: u8 = 9;
+const E_ASSIGN: u8 = 16;
+const E_HANDLE: u8 = 22;
+const E_CLOSURE: u8 = 24;
+const E_ARRAY_WRITE: u8 = 25;
+
+// Pattern kind of a constructor (`P_CTOR` of check-core-typing's exprs.ves).
+const P_CTOR: u8 = 6;
+
+// The Beacon names (`trace_effects`).
+const TRACE: Str = "Trace";
+const ACTIVE_SPAN: Str = "ActiveSpan";
+const SPAN_CONTEXT: Str = "SpanContext";
+const START_SPAN: Str = "Trace::start_span";
+
+// What `trace_prelude` answers for a module that asks for the Beacon
+// declarations alone (no `Telemetrable`).
+pub const TRACE_BEACON_ONLY: u8 = 1;
+
+// The recursion bound of `mentions` (types nest less than this).
+const MENTION_DEPTH: u64 = 64;
+
+// The symbols the rules compare against, or none.
+struct Beacon {
+    trace: u32,
+    span: u32,
+    context: u32,
+    start_span: u32
+}
+
+fn beacon_of(in ck: Ck) -> Beacon {
+    Beacon {
+        trace: ck.ctx.names.lookup(in TRACE.as_bytes()),
+        span: ck.ctx.names.lookup(in ACTIVE_SPAN.as_bytes()),
+        context: ck.ctx.names.lookup(in SPAN_CONTEXT.as_bytes()),
+        start_span: ck.ctx.names.lookup(in START_SPAN.as_bytes())
+    }
+}
+
+// `rules::mentions`: whether the type `ty` is, or contains, the named type
+// `name`.
+fn mentions(in ck: Ck, ty: u32, name: u32, depth: u64) -> bool {
+    if ty == NONE32 || depth > MENTION_DEPTH {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    if node.kind == TyKind::Named && node.name == name {
+        return true;
+    }
+    if node.kind == TyKind::Named || node.kind == TyKind::Tuple || node.kind == TyKind::Fn {
+        for i in 0..widen_u64(node.n) {
+            if mentions(
+                in ck,
+                u32_at(in ck.ctx.types.items, wrapping_add(widen_u64(node.a), i)),
+                name,
+                wrapping_add(depth, 1)
+            ) {
+                return true;
+            }
+        }
+    }
+    if node.kind == TyKind::Fn {
+        return mentions(in ck, node.r, name, wrapping_add(depth, 1));
+    }
+    false
+}
+
+// `rules::is_named`: the type is `name` itself (arguments aside).
+fn is_exactly(in ck: Ck, ty: u32, name: u32) -> bool {
+    if ty == NONE32 {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    node.kind == TyKind::Named && node.name == name
+}
+
+// Whether the call `ex` is `Trace::start_span(..)`.
+fn starts_span(in ck: Ck, b: Beacon, callee: u32) -> bool {
+    let c = ck.ex(callee);
+    c.kind == E_NAME && c.x == b.start_span
+}
+
+// Whether the module (already known to run under the Beacon prelude alone)
+// may hold a `Trace` rule's diagnostic.
+pub fn trace_rules_may_fire(in ck: Ck, in user: ChunkSeq[u8]) -> bool {
+    let b = beacon_of(in ck);
+    if b.trace == NONE32 || b.span == NONE32 || b.context == NONE32 || b.start_span == NONE32 {
+        return true;
+    }
+    // A user ADT whose field mentions a span or a context (E0750).
+    for i in 0..ck.ctx.world.adts.len() {
+        let adt = ck.ctx.world.adt(wrapping_u32(i));
+        if adt.name == b.span || adt.name == b.context {
+            continue;
+        }
+        for v in 0..widen_u64(adt.vn) {
+            let variant = ck.ctx.world.variant(wrapping_add(widen_u64(adt.va), v));
+            for f in 0..widen_u64(variant.fc) {
+                let field = ck.ctx.world.field(wrapping_add(widen_u64(variant.fa), f));
+                if mentions(in ck, field.ty, b.span, 0) || mentions(in ck, field.ty, b.context, 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    // User parameters: a span only as a parameter of exactly its type; a
+    // context never (E0753 when it is not read).
+    for i in 0..ck.params.len() {
+        if i >= user.len() || u8_at(in user, i) == 0 {
+            continue;
+        }
+        let p = ck.param(i);
+        if mentions(in ck, p.ty, b.context, 0) {
+            return true;
+        }
+        if mentions(in ck, p.ty, b.span, 0) && !is_exactly(in ck, p.ty, b.span) {
+            return true;
+        }
+    }
+    // Declared results of the checked functions (E0750).
+    for i in 0..ck.checked_functions.len() {
+        if let Option::Some(f) = ck.checked_functions.try_get(i) {
+            let sig = ck.fsig(f.signature);
+            if mentions(in ck, sig.result, b.span, 0) || mentions(in ck, sig.result, b.context, 0) {
+                return true;
+            }
+        }
+    }
+    let mut has_span = false;
+    for i in 0..ck.exs.len() {
+        let ty = ex_type(in ck, wrapping_u32(i));
+        if is_exactly(in ck, ty, b.span) {
+            has_span = true;
+        }
+    }
+    for i in 0..ck.exs.len() {
+        let ex = ck.ex(wrapping_u32(i));
+        let ty = ex_type(in ck, wrapping_u32(i));
+        if ex.kind == E_HANDLE && ex.y == b.trace {
+            // E0754 and the clause rules of a `handle Trace`.
+            return true;
+        }
+        if ex.kind == E_HANDLE && has_span {
+            // A handler beside a span: its clauses may finish or wrap it.
+            return true;
+        }
+        if ex.kind == E_CLOSURE && has_span {
+            // A closure that captures or returns a span (E0750).
+            return true;
+        }
+        if (ex.kind == E_ASSIGN || ex.kind == E_ARRAY_WRITE) && has_span {
+            // An assignment into a span (E0751).
+            let place = ck.ex(ex.x);
+            if place.kind != E_NAME {
+                return true;
+            }
+        }
+        if ty == NONE32 {
+            continue;
+        }
+        if mentions(in ck, ty, b.context, 0) {
+            return true;
+        }
+        if is_exactly(in ck, ty, b.span) {
+            let plain = ex.kind == E_NAME || (ex.kind == E_CALL && starts_span(in ck, b, ex.x));
+            if !plain {
+                return true;
+            }
+        } else if mentions(in ck, ty, b.span, 0) {
+            // A value wrapping a span (E0750).
+            return true;
+        }
+    }
+    // A pattern naming `ActiveSpan` destructures one (E0752).
+    for i in 0..ck.pats.pats.len() {
+        let pat = ck.pats.pat(wrapping_u32(i));
+        if pat.kind == P_CTOR && pat.name == b.span {
+            return true;
+        }
+    }
+    false
+}

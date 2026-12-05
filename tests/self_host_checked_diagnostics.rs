@@ -1753,6 +1753,21 @@ const ROW_GENERIC_SOURCES: &[(&str, bool, bool)] = &[
         true,
         false,
     ),
+    (
+        "linear effect Read[T: mod copy] { fn read() -> T; } fn read_value[T: mod copy]() -> T eff [Read[T]] { Read::read() } fn good() -> i64 eff [Read[i64]] { read_value[i64]() } fn inferred() -> i64 eff [Read[i64]] { let x: i64 = read_value(); x }",
+        true,
+        true,
+    ),
+    (
+        "linear effect Read[T: mod copy] { fn read() -> T; } fn read_value[T: mod copy]() -> T eff [Read[T]] { Read::read() } fn bad() -> i64 { read_value[i64]() }",
+        false,
+        false,
+    ),
+    (
+        "linear effect Read[T: mod copy] { fn read() -> T; } fn read_value[T: mod copy]() -> T eff [Read[T]] { Read::read() } fn bad() -> i64 eff [Read[u64]] { read_value[i64]() }",
+        false,
+        false,
+    ),
 ];
 
 #[test]
@@ -2404,4 +2419,60 @@ fn ownership_programs_certify() {
             "{wanted}"
         );
     }
+}
+
+/// `Trace` programs: the source and whether the Vesper chain certifies it. The
+/// chain answers a module that names `Trace` only when none of the trace rules
+/// (E0750-E0754) can fire; the rest stay declined, so a failing program never
+/// certifies.
+const TRACE_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn finish(sink s: ActiveSpan) -> u64 eff [Trace] { Trace::emit_ok(sink s, 1); 1 } fn main() -> u64 eff [Trace] { let s = Trace::start_span(1, \"a\"); finish(sink s) }",
+        true,
+    ),
+    (
+        "fn main() -> u64 eff [Trace] { let s = Trace::start_span(1, \"a\"); let w = Option::Some(s); 0 }",
+        false,
+    ),
+    (
+        "fn main() -> u64 eff [Trace] { let c = Trace::current_ctx(); 0 }",
+        false,
+    ),
+];
+
+#[test]
+fn trace_programs_certify_only_when_no_rule_can_fire() {
+    let mut tally = Tally::default();
+    for (i, (source, certified)) in TRACE_SOURCES.iter().enumerate() {
+        let name = format!("trace {i}");
+        tally.compare(&name, source);
+        let answer = vesper(source);
+        assert_eq!(
+            answer == Answer::Declined(CERTIFIED.into()),
+            *certified,
+            "{name}: {source}: {answer:?}"
+        );
+    }
+    for dir in ["accept", "reject"] {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/trace_effects")
+            .join(dir);
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            let source = std::fs::read_to_string(&path).unwrap();
+            let answer = vesper(&source);
+            let certified = answer == Answer::Declined(CERTIFIED.into());
+            // Only the rejecting fixtures are failing programs.
+            assert!(
+                dir == "accept" || !certified,
+                "{}: certified a failing program",
+                path.display()
+            );
+            if path.file_name().is_some_and(|n| n == "nested_calls.ves") {
+                assert!(certified, "{}: {answer:?}", path.display());
+            }
+        }
+    }
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
