@@ -249,6 +249,10 @@ The serial Stage 2 chain (`Stage2Self`, `Stage2SelfB`, `WasmtimePrecompile`,
 (`.bazelrc`), not on the executors: six remote hops in a row each queued for 400
 to 940 s on 2026-12-05 and took every check that builds a Stage 2 port object
 past the hour (#5847). The per-port `VesperLibStage2` actions stay remote.
+Cargo build scripts (`CargoBuildScriptRun`) run there too: one build script sat
+unscheduled behind the executor queue for over 1000 s while nothing else was
+left, and the cap killed Native (#5893). They link and compare a prebuilt
+object, so they take seconds.
 Draft pull requests don't start the BuildBuddy checks (`skip_drafts`); marking
 one ready does.
 
