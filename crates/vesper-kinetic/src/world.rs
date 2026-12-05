@@ -958,25 +958,50 @@ impl World {
     /// L2 distance covered by the substeps' ballistic motion; constraint
     /// corrections are not included).
     fn sweep_of(&self, i: usize) -> f32 {
-        if self.bodies.inv_mass(i) == 0.0 {
-            return 0.0;
+        #[cfg(vesper_port)]
+        {
+            let v = self.bodies.vel(i);
+            let g = self.config.gravity;
+            f32::from_bits(crate::port::world_sweep_of(
+                self.bodies.inv_mass(i).to_bits(),
+                v[0].to_bits(),
+                v[1].to_bits(),
+                v[2].to_bits(),
+                g[0].to_bits(),
+                g[1].to_bits(),
+                g[2].to_bits(),
+                self.config.dt.to_bits(),
+            ))
         }
-        let v = self.bodies.vel(i);
-        let g = self.config.gravity;
-        let dt = self.config.dt;
-        let speed = det::add(det::add(v[0].abs(), v[1].abs()), v[2].abs());
-        let accel = det::add(det::add(g[0].abs(), g[1].abs()), g[2].abs());
-        det::add(det::mul(speed, dt), det::mul(det::mul(accel, dt), dt))
+        #[cfg(not(vesper_port))]
+        {
+            if self.bodies.inv_mass(i) == 0.0 {
+                return 0.0;
+            }
+            let v = self.bodies.vel(i);
+            let g = self.config.gravity;
+            let dt = self.config.dt;
+            let speed = det::add(det::add(v[0].abs(), v[1].abs()), v[2].abs());
+            let accel = det::add(det::add(g[0].abs(), g[1].abs()), g[2].abs());
+            det::add(det::mul(speed, dt), det::mul(det::mul(accel, dt), dt))
+        }
     }
 
     /// Whether bodies `i < j` are a contact this tick (exact narrowphase).
     fn pair_in_reach(&self, i: usize, j: usize) -> bool {
         let wi = self.bodies.inv_mass(i);
         let wj = self.bodies.inv_mass(j);
-        if wi == 0.0 && wj == 0.0 {
-            return false;
-        }
-        if self.bodies.layer_mask(i) & self.bodies.layer_mask(j) == 0 {
+        #[cfg(vesper_port)]
+        let can_collide = crate::port::world_pair_can_collide(
+            wi.to_bits(),
+            wj.to_bits(),
+            self.bodies.layer_mask(i),
+            self.bodies.layer_mask(j),
+        );
+        #[cfg(not(vesper_port))]
+        let can_collide = !(wi == 0.0 && wj == 0.0)
+            && (self.bodies.layer_mask(i) & self.bodies.layer_mask(j) != 0);
+        if !can_collide {
             return false;
         }
         let pi = self.bodies.pos(i);
@@ -1001,9 +1026,23 @@ impl World {
             Some(ground) => {
                 let wi = self.bodies.inv_mass(i);
                 let pi = self.bodies.pos(i);
-                wi > 0.0
-                    && det::sub(det::sub(pi[1], self.radius(i)), ground)
-                        < det::add(self.config.contact_margin, self.sweep[i])
+                #[cfg(vesper_port)]
+                {
+                    crate::port::world_ground_in_reach(
+                        wi.to_bits(),
+                        pi[1].to_bits(),
+                        self.radius(i).to_bits(),
+                        ground.to_bits(),
+                        self.config.contact_margin.to_bits(),
+                        self.sweep[i].to_bits(),
+                    )
+                }
+                #[cfg(not(vesper_port))]
+                {
+                    wi > 0.0
+                        && det::sub(det::sub(pi[1], self.radius(i)), ground)
+                            < det::add(self.config.contact_margin, self.sweep[i])
+                }
             }
             None => false,
         }

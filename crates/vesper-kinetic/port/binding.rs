@@ -204,9 +204,12 @@ unsafe extern "C" {
     fn vesper_kinetic_soft_substeps(substeps: i64, particles: *mut u64, prev: *mut u64, constraints: *mut u64, layer_off: *mut u64, layer_idx: *mut u64, params: *mut u64) -> i64;
     fn vesper_kinetic_tile_count_for_bodies(len: i64) -> i64;
     fn vesper_kinetic_tile_in_bounds(index: i64, len: i64) -> i64;
+    fn vesper_kinetic_world_ground_in_reach(wi: i64, py: i64, radius: i64, ground_y: i64, margin: i64, sweep: i64) -> i64;
+    fn vesper_kinetic_world_pair_can_collide(wi: i64, wj: i64, mask_i: i64, mask_j: i64) -> i64;
     fn vesper_kinetic_world_scratch_bytes(bodies: i64, contacts: i64) -> i64;
     fn vesper_kinetic_world_solver_threads_ok(threads: i64) -> i64;
     fn vesper_kinetic_world_substeps(substeps: i64, bodies: *mut u64, jf: *mut u64, ju: *mut u64, contacts: *mut u64, layer_off: *mut u64, layer_idx: *mut u64, params: *mut u64, state: *mut u64, prev: *mut u64) -> i64;
+    fn vesper_kinetic_world_sweep_of(inv_mass: i64, vx: i64, vy: i64, vz: i64, gx: i64, gy: i64, gz: i64, dt: i64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `kinetic`.
@@ -786,6 +789,24 @@ pub fn tile_in_bounds(index: u64, len: u64) -> bool {
     raw != 0
 }
 
+/// Calls `world_ground_in_reach` of the Vesper library `kinetic` (`vesper_kinetic_world_ground_in_reach`).
+pub fn world_ground_in_reach(wi: u32, py: u32, radius: u32, ground_y: u32, margin: u32, sweep: u32) -> bool {
+    // SAFETY: `vesper_kinetic_world_ground_in_reach` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_world_ground_in_reach(wi as i64, py as i64, radius as i64, ground_y as i64, margin as i64, sweep as i64) };
+    raw != 0
+}
+
+/// Calls `world_pair_can_collide` of the Vesper library `kinetic` (`vesper_kinetic_world_pair_can_collide`).
+pub fn world_pair_can_collide(wi: u32, wj: u32, mask_i: u32, mask_j: u32) -> bool {
+    // SAFETY: `vesper_kinetic_world_pair_can_collide` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_world_pair_can_collide(wi as i64, wj as i64, mask_i as i64, mask_j as i64) };
+    raw != 0
+}
+
 /// Calls `world_scratch_bytes` of the Vesper library `kinetic` (`vesper_kinetic_world_scratch_bytes`).
 pub fn world_scratch_bytes(bodies: u64, contacts: u64) -> u64 {
     // SAFETY: `vesper_kinetic_world_scratch_bytes` has exactly this signature in the export ABI; every
@@ -811,4 +832,13 @@ pub fn world_substeps(substeps: u32, bodies: &mut [u64], jf: &[u64], ju: &[u64],
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(bodies, |view_bodies| vesper_port_abi::with_slice(jf, |view_jf| vesper_port_abi::with_slice(ju, |view_ju| vesper_port_abi::with_slice(contacts, |view_contacts| vesper_port_abi::with_slice(layer_off, |view_layer_off| vesper_port_abi::with_slice(layer_idx, |view_layer_idx| vesper_port_abi::with_slice(params, |view_params| vesper_port_abi::with_slice_mut(state, |view_state| vesper_port_abi::with_slice_mut(prev, |view_prev| unsafe { vesper_kinetic_world_substeps(substeps as i64, view_bodies, view_jf, view_ju, view_contacts, view_layer_off, view_layer_idx, view_params, view_state, view_prev) })))))))));
     { let _ = raw; }
+}
+
+/// Calls `world_sweep_of` of the Vesper library `kinetic` (`vesper_kinetic_world_sweep_of`).
+pub fn world_sweep_of(inv_mass: u32, vx: u32, vy: u32, vz: u32, gx: u32, gy: u32, gz: u32, dt: u32) -> u32 {
+    // SAFETY: `vesper_kinetic_world_sweep_of` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_world_sweep_of(inv_mass as i64, vx as i64, vy as i64, vz as i64, gx as i64, gy as i64, gz as i64, dt as i64) };
+    raw as u32
 }
