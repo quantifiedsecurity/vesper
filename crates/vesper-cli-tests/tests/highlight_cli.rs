@@ -229,13 +229,13 @@ fn tier1_respects_block_scopes_and_destructuring() {
 
 #[test]
 fn implicit_arguments_take_the_callee_parameter_mode() {
-    // `bump(c.hits)` passes `c.hits` to an `inout` parameter without a mode
-    // keyword; the leaf is still a write.
+    // `bump(inout c.hits)` marks the write; the field leaf `hits` is a write
+    // and the untouched sibling `total` stays a read.
     let path = fixture("implicit_inout.ves");
     let src = std::fs::read_to_string(root().join(&path)).unwrap();
     let (doc, _) = json(&["highlight", "--json", &path]);
     assert_eq!(doc["tier"], 1);
-    let call = src.find("bump(c.hits)").unwrap();
+    let call = src.find("bump(inout c.hits)").unwrap();
     let (mut offset, mut leaves) = (0, vec![]);
     for t in tokens(&doc, &src) {
         if offset > call && (t.text == "hits" || t.text == "total") {

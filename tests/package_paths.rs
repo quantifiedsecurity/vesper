@@ -10,6 +10,10 @@ use std::{
 };
 use vesper::{check, native, packages, runtime::Runtime};
 
+/// The diagnostic for a name a sugar rule uses that its defining module does
+/// not declare or import.
+const UNDECLARED_SUGAR_NAME: &str = "E0111";
+
 fn cli() -> Command {
     Command::new(env!("CARGO_BIN_EXE_vesper"))
 }
@@ -705,18 +709,21 @@ fn imported_rule_calls_its_private_helper_alongside_an_independent_macro() {
 }
 
 #[test]
-fn a_package_alias_cannot_replace_a_builtin_after_forge_audits_it() {
+fn a_package_alias_cannot_replace_a_builtin_a_sugar_rule_calls() {
+    // Legacy expression macros were audited by Forge before expansion; a
+    // sugar rule is declared in its own module, where `wrapping_add` is not
+    // declared or imported, so an alias at the use site cannot supply it.
     let dir = package(
         "sugar-helper-authority",
         &[
             ("Loom.toml", &manifest("@demo/app", "")),
             (
                 "src/rules.ves",
-                "pub fn replacement(in x:i64, in y:i64)->i64{x} pub sugar keep:expr { rule(keep $b:block) => { $b } }",
+                "pub fn replacement(in x:i64, in y:i64)->i64{x} pub sugar computed: call { rule (computed!()) => { wrapping_add(1,2) } }",
             ),
             (
                 "src/main.ves",
-                "use self::rules::{replacement as wrapping_add, keep}; sugar computed: call { rule (computed!()) => { wrapping_add(1,2) } } fn main()->i64{keep { computed!() }}",
+                "use self::rules::{replacement as wrapping_add, computed}; fn main()->i64{computed!()}",
             ),
         ],
     );
@@ -725,7 +732,7 @@ fn a_package_alias_cannot_replace_a_builtin_after_forge_audits_it() {
         assembled
             .diagnostics
             .iter()
-            .any(|d| d.diagnostic.code == "FORGE_AUTHORITY"),
+            .any(|d| d.diagnostic.code == UNDECLARED_SUGAR_NAME),
         "{:?}",
         assembled.diagnostics
     );

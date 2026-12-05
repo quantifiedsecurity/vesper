@@ -18,6 +18,9 @@ use vesper_test::{
     TestSignature, classify,
 };
 
+/// The prefix of every generated wrapper function's name.
+pub const CASE_WRAPPER_PREFIX: &str = "__vesper_test_case_";
+
 /// One named `@case` row: the test it names and the wrapper
 /// function appended to the source that calls the target with its
 /// arguments.
@@ -224,7 +227,7 @@ pub fn rust_case_rows(source: &str, module: &Module) -> Result<CaseRows, String>
                 ));
             }
             let entry = loop {
-                let name = format!("__vesper_test_case_{next_entry}");
+                let name = format!("{CASE_WRAPPER_PREFIX}{next_entry}");
                 next_entry += 1;
                 if !names.contains(name.as_str()) {
                     break name;
@@ -281,6 +284,29 @@ pub fn finish_case_wrappers(
         wrapper.effects = target.effects.clone();
     }
     Ok(())
+}
+
+/// Copy the result type and effect row [`finish_case_wrappers`] gave each
+/// `@case` wrapper of `from` onto the same-named wrapper of `to`, for a
+/// module that was parsed again after the wrappers were finished (the sugar
+/// expansion of a package module reparses its expanded text).
+pub fn carry_case_wrapper_signatures(from: &Module, to: &mut Module) {
+    for item in &mut to.items {
+        let Item::Function(wrapper) = item else {
+            continue;
+        };
+        if !wrapper.name.starts_with(CASE_WRAPPER_PREFIX) {
+            continue;
+        }
+        let finished = from.items.iter().find_map(|item| match item {
+            Item::Function(f) if f.name == wrapper.name => Some(f),
+            _ => None,
+        });
+        if let Some(finished) = finished {
+            wrapper.result = finished.result.clone();
+            wrapper.effects = finished.effects.clone();
+        }
+    }
 }
 
 /// Whether a function's body is the single direct call a `@case` wrapper

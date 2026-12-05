@@ -129,7 +129,10 @@ impl PoolFlags {
             if !reserve_allowed(n, self.started.load(SeqCst)) {
                 return false;
             }
-            match self.live.compare_exchange(n, n + 1, SeqCst, SeqCst) {
+            match self
+                .live
+                .compare_exchange(n, n.wrapping_add(1), SeqCst, SeqCst)
+            {
                 Ok(_) => return true,
                 Err(now) => n = now,
             }

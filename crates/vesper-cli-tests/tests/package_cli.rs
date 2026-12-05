@@ -98,7 +98,7 @@ fn unsupported_and_malformed_interfaces_never_certify() {
     let f = Fixture::new();
     f.write(
         "generic.ves",
-        "fn invoke[T](sink f: fn(sink T) -> T, sink value: T) -> T { f(value) }",
+        "fn invoke[T](sink f: fn(sink T) -> T, sink value: T) -> T { f(sink value) }",
     );
     f.export("generic.ves", "generic.vhir");
     let unknown = f.run(&["semver", "generic.vhir", "generic.vhir", "--json"]);

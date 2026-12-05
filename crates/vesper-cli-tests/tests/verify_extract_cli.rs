@@ -15,6 +15,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The schema of the default (native contract) verification report.
+const NATIVE_VERIFICATION_SCHEMA: &str = "vesper.native-verification/1";
+
 const STRUCTS: &str = include_str!("../../../tests/fixtures/lean_extract/structs.ves");
 const STRUCTS_PROOFS: &str =
     include_str!("../../../tests/fixtures/lean_extract/structs.proofs.lean");
@@ -211,13 +214,14 @@ fn extract_rejects_invalid_flags_and_forbidden_axiom_policies() {
     fs::write(&proofs, STRUCTS_PROOFS).unwrap();
     let store = f.root.join("cas");
 
-    // Bare `vesper verify SOURCE --json` must remain rejected (requires --format or --extract).
+    // Bare `vesper verify SOURCE --json` is the native contract verifier (the
+    // default mode), not a formatter-proof or extraction request; it is not
+    // certified here, and its report has its own schema.
     let bare = f.verify(&["--json"]);
     assert_eq!(bare.status.code(), Some(1));
     let bare_json: Value = serde_json::from_slice(&bare.stdout).unwrap();
-    assert_eq!(bare_json["schema"], "vesper.format-proof/1");
-    assert_eq!(bare_json["status"], "rejected");
-    assert_eq!(bare_json["stage"], "config");
+    assert_eq!(bare_json["schema"], NATIVE_VERIFICATION_SCHEMA);
+    assert_ne!(bare_json["status"], "verified");
 
     let cases: &[&[&str]] = &[
         &["--format", "--extract", "--json"],

@@ -83,7 +83,7 @@ pub fn bump(inout c: Counter, step: Step) -> u64 eff [Ffi[Probe]] {
 }
 
 pub fn close(sink c: Counter) -> u64 eff [Ffi[Probe]] {
-    Probe::probe_close(c)
+    Probe::probe_close(sink c)
 }
 ";
 
@@ -103,7 +103,7 @@ pub fn main() -> u64 eff [Ffi[Probe]] {
         Option::Some(c) => {
             let mut c = c;
             twice(inout c);
-            close(c)
+            close(sink c)
         },
         Option::None => 0,
     }
@@ -201,7 +201,7 @@ fn a_library_build_imports_a_type() {
          fn ten(inout c: Counter) -> u64 eff [Ffi[Probe]] {\n    bump(inout c, Step::Ten)\n}\n\n\
          pub fn go(start: u64) -> u64 eff [Ffi[Probe]] {\n    \
          match open(start) {\n        Option::Some(c) => {\n            let mut c = c;\n            \
-         ten(inout c);\n            close(c)\n        },\n        Option::None => 0,\n    }\n}\n",
+         ten(inout c);\n            close(sink c)\n        },\n        Option::None => 0,\n    }\n}\n",
     );
     let binding = t.0.join("binding.rs");
     run(vesper()

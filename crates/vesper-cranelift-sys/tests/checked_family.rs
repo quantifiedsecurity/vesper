@@ -228,6 +228,23 @@ fn rust_family(triple: &str, opt: &str) -> Vec<u8> {
     m.finish().emit().unwrap()
 }
 
+/// The target whose COFF objects carry unwind tables.
+const WINDOWS_TRIPLE: &str = "x86_64-pc-windows-msvc";
+
+/// The COFF section holding the code.
+const CODE_SECTION: &str = ".text";
+
+/// The COFF sections of Windows x64 unwind information.
+const UNWIND_SECTIONS: [&str; 2] = [".xdata", ".pdata"];
+
+/// The bytes of the named section of an object file, empty when it has none.
+fn section(object: &[u8], name: &str) -> Vec<u8> {
+    use vesper_cranelift_sys::cranelift_object::object::{Object, ObjectSection};
+    let file = vesper_cranelift_sys::cranelift_object::object::File::parse(object).unwrap();
+    file.section_by_name(name)
+        .map_or_else(Vec::new, |s| s.data().unwrap().to_vec())
+}
+
 fn vesper_family(stage2: &'static stage2::Stage2, entry: &str) -> Vec<u8> {
     let id = stage2.answer(&fixture("checked.ves"), entry);
     assert_ne!(id, 0, "{entry}: the Vesper lowering failed");
@@ -252,11 +269,32 @@ fn vesper_and_rust_lowerings_emit_identical_objects() {
             "speed",
         ),
         ("checked_aarch64_macos", "aarch64-apple-darwin", "speed"),
-        ("checked_x64_windows", "x86_64-pc-windows-msvc", "speed"),
+        ("checked_x64_windows", WINDOWS_TRIPLE, "speed"),
     ] {
         let vesper = vesper_family(stage2, entry);
         let rust = rust_family(triple, opt);
         assert!(rust.len() > 1000, "{entry}: {} bytes", rust.len());
+        if triple == WINDOWS_TRIPLE {
+            // The shim writes the Windows x64 unwind tables a plain
+            // `ObjectModule` leaves out (windows_unwind.rs), so the whole
+            // objects differ by exactly those sections.
+            assert_eq!(
+                section(&vesper, CODE_SECTION),
+                section(&rust, CODE_SECTION),
+                "{entry}: the code differs"
+            );
+            for unwind in UNWIND_SECTIONS {
+                assert!(
+                    !section(&vesper, unwind).is_empty(),
+                    "{entry}: the Vesper object has no {unwind} section"
+                );
+                assert!(
+                    section(&rust, unwind).is_empty(),
+                    "{entry}: the Rust object has a {unwind} section"
+                );
+            }
+            continue;
+        }
         assert!(
             vesper == rust,
             "{entry}: the objects differ ({} vs {} bytes)",

@@ -383,8 +383,10 @@ fn invalid_unsupported_oversized_and_failed_tool_inputs_publish_no_certificate()
     ]);
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
+    // Without `--format` the command is the native verifier, whose reports use
+    // their own schema (`vesper.native-verification/1`), so only the
+    // formatter-proof flag errors are checked here.
     for flags in [
-        &["--json"][..],
         &["--format", "--json", "--emit-lean"][..],
         &["--format", "--json", "--timeout", "0"][..],
         &["--format", "--json", "--timeout", "301"][..],

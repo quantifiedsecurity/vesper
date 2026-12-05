@@ -2,10 +2,15 @@ mod support;
 
 use serde_json::Value;
 
+/// The evaluator fuel of one test. The collections tests run on the evaluator
+/// (their native batch holds aggregate values) and `internal_split` needs more
+/// than the default 1,000,000 steps.
+const TEST_FUEL: &str = "4000000";
+
 fn run_suites(suites: &[(&str, u64)]) {
     for &(path, count) in suites {
         let output = support::vesper()
-            .args(["test", path, "--no-cache", "--json"])
+            .args(["test", path, "--no-cache", "--json", "--fuel", TEST_FUEL])
             .output()
             .unwrap();
         let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
@@ -23,7 +28,7 @@ fn run_suites(suites: &[(&str, u64)]) {
 #[test]
 fn standard_library_packages() {
     run_suites(&[
-        ("packages/vesper-std/collections", 65),
+        ("packages/vesper-std/collections", 71),
         ("packages/vesper-std/fmt", 90),
         ("packages/vesper-std/graph", 80),
         ("packages/vesper-std/hash", 45),

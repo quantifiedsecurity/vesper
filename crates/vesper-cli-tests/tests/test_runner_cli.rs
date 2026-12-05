@@ -770,11 +770,11 @@ fn standard_library_core_and_byte_source_unit_tests_pass() {
 fn standard_library_collection_source_unit_tests_pass() {
     check_source_unit_tests(&[
         ("packages/vesper-std/arena/src/lib.ves", 23),
-        ("packages/vesper-std/collections/src/flat_table.ves", 15),
+        ("packages/vesper-std/collections/src/flat_table.ves", 18),
         ("packages/vesper-std/collections/src/radix_seq.ves", 16),
         ("packages/vesper-std/graph/src/util.ves", 9),
         ("packages/vesper-std/hash/src/fast.ves", 23),
-        ("packages/vesper-std/intern/src/lib.ves", 36),
+        ("packages/vesper-std/intern/src/lib.ves", 38),
         ("packages/vesper-std/sort/src/unstable.ves", 28),
     ]);
 }
@@ -782,7 +782,7 @@ fn standard_library_collection_source_unit_tests_pass() {
 #[test]
 fn frontend_source_unit_tests_pass() {
     check_source_unit_tests(&[
-        ("packages/vesper-ast/src/text.ves", 63),
+        ("packages/vesper-ast/src/text.ves", 64),
         ("packages/vesper-front/src/util.ves", 36),
     ]);
 }

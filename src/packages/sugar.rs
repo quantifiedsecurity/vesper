@@ -346,7 +346,14 @@ impl Loader<'_> {
                     if !m.parsed.sugar_origins.is_empty() {
                         // Test discovery may parse the prepared source before
                         // its sugar-origin table is attached.
+                        let finished = prepared.module;
                         prepared = parser::parse_expanded_package(&file.text, m.sugar.tests);
+                        // The reparse drops the result and effects that
+                        // test discovery gave each `@case` wrapper.
+                        crate::test_discovery::carry_case_wrapper_signatures(
+                            &finished,
+                            &mut prepared.module,
+                        );
                     }
                     if m.sugar.surface && prepared.module.uses.is_empty() {
                         prepared.module.uses = std::mem::take(&mut m.parsed.uses);
