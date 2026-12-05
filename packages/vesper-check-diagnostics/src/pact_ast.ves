@@ -15,14 +15,16 @@
 // module answers `None`, which declines it as before.
 
 use @vesper/ast::{
-    Ast, ArgNode, BoundNode, ClauseNode, ConfNode, EffectNode, EffectsNode, ExprNode, FnNode,
-    GenericNode, ItemNode, ListRef, ParamNode, PatNode, StmtNode, TraitNode, TraitRefNode, TypeNode,
-    ast_clone_in_heap, expr_at, list_at, list_len, none, pat_at, type_at
+    Ast, ArgNode, AssocBindNode, AssocDeclNode, BoundNode, ClauseNode, ConfNode, EffectNode,
+    EffectsNode, ExprNode, FnNode, GenericNode, ItemNode, ListRef, ParamNode, PatNode, StmtNode,
+    TraitNode, TraitRefNode, TypeNode, ast_clone_in_heap, expr_at, list_at, list_len, none, pat_at,
+    type_at
 };
 use @vesper/ast::dump::{dump_ast};
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-collect::{
-    name_is, name_text, needs_other_frontend, needs_other_frontend_with_builtins
+    name_is, name_text, needs_other_frontend, needs_other_frontend_with_builtins,
+    needs_other_frontend_with_projections
 };
 use @vesper/check-data::names::{RECEIVER_IN_MARKER, RECEIVER_INOUT_MARKER, RECEIVER_SINK_MARKER};
 use @vesper/check-data::pack_text;
@@ -104,6 +106,13 @@ pub const STUB_PREFIX: Str = "bound$";
 pub const GENERATED_PREFIX: Str = "impl$";
 pub const MODEL_PREFIX: Str = "model$";
 const ASSOCIATED_TYPE_PROJECTION: Str = "$projection";
+// The trait of a projection written `T::A`, without one.
+const ANY_TRAIT: Str = "$any";
+// A projection type's arguments: the self type, the trait and the associated
+// type's name.
+const PROJECTION_SELF: u64 = 0;
+const PROJECTION_TRAIT: u64 = 1;
+const PROJECTION_ASSOC: u64 = 2;
 
 // A deep copy of functions inside one `Ast`.
 pub struct AstCloner {
@@ -123,6 +132,25 @@ pub struct AstCloner {
     // method call can name: the receiver moves into the arguments with it.
     pass_names: ChunkSeq[u32],
     pass_values: ChunkSeq[u8],
+    // Associated type projections are replaced by the types they name
+    // (`Frontend::normalize`): the `Self`, `$any` and `$projection` symbols,
+    // the conformances' bindings (trait, spelling of the self type, associated
+    // type, bound type), the associated types each trait declares (trait,
+    // name), and the bindings of the conformance being copied, which answer
+    // its own `Self::A`.
+    project: bool,
+    self_sym: u32,
+    any_sym: u32,
+    projection_sym: u32,
+    env_trait: ChunkSeq[u32],
+    env_key: ChunkSeq[u32],
+    env_assoc: ChunkSeq[u32],
+    env_ty: ChunkSeq[u32],
+    decl_trait: ChunkSeq[u32],
+    decl_assoc: ChunkSeq[u32],
+    own_trait: u32,
+    own_assoc: ChunkSeq[u32],
+    own_ty: ChunkSeq[u32],
     // Set when the copy met a construct it does not copy.
     refused: bool
 }
@@ -139,6 +167,19 @@ pub fn cloner_new() -> AstCloner {
         rewrite_name: ChunkSeq::new[u32](),
         pass_names: ChunkSeq::new[u32](),
         pass_values: ChunkSeq::new[u8](),
+        project: false,
+        self_sym: 0,
+        any_sym: 0,
+        projection_sym: 0,
+        env_trait: ChunkSeq::new[u32](),
+        env_key: ChunkSeq::new[u32](),
+        env_assoc: ChunkSeq::new[u32](),
+        env_ty: ChunkSeq::new[u32](),
+        decl_trait: ChunkSeq::new[u32](),
+        decl_assoc: ChunkSeq::new[u32](),
+        own_trait: 0,
+        own_assoc: ChunkSeq::new[u32](),
+        own_ty: ChunkSeq::new[u32](),
         refused: false
     }
 }
@@ -147,6 +188,47 @@ impl AstCloner {
     pub fn substitute(inout self, name: u32, ty: u32) {
         self.from.push(name);
         self.to.push(ty);
+    }
+
+    pub fn project_with(inout self, self_sym: u32, any_sym: u32, projection_sym: u32) {
+        self.project = true;
+        self.self_sym = self_sym;
+        self.any_sym = any_sym;
+        self.projection_sym = projection_sym;
+        self.own_trait = none();
+    }
+
+    // Trait `tr` declares associated type `assoc`.
+    pub fn declare(inout self, tr: u32, assoc: u32) {
+        self.decl_trait.push(tr);
+        self.decl_assoc.push(assoc);
+    }
+
+    // The canonical conformance of `tr` to the type spelled `key` binds
+    // `assoc` to the type node `ty`.
+    pub fn bind(inout self, tr: u32, key: u32, assoc: u32, ty: u32) {
+        self.env_trait.push(tr);
+        self.env_key.push(key);
+        self.env_assoc.push(assoc);
+        self.env_ty.push(ty);
+    }
+
+    // The conformance of `tr` being copied binds `assoc` to `ty`.
+    pub fn own(inout self, tr: u32, assoc: u32, ty: u32) {
+        self.own_trait = tr;
+        self.own_assoc.push(assoc);
+        self.own_ty.push(ty);
+    }
+
+    // The projection tables of `other`.
+    pub fn adopt_projections(inout self, in other: AstCloner) {
+        self.project_with(other.self_sym, other.any_sym, other.projection_sym);
+        self.env_trait.extend(in other.env_trait.as_slice());
+        self.env_key.extend(in other.env_key.as_slice());
+        self.env_assoc.extend(in other.env_assoc.as_slice());
+        self.env_ty.extend(in other.env_ty.as_slice());
+        self.decl_trait.extend(in other.decl_trait.as_slice());
+        self.decl_assoc.extend(in other.decl_assoc.as_slice());
     }
 
     pub fn rewrite(inout self, start: u32, end: u32, name: u32) {
@@ -205,6 +287,52 @@ impl AstCloner {
         TyPass::In
     }
 
+    // Whether `tr` declares the associated type `assoc`.
+    fn declares(in self, tr: u32, assoc: u32) -> bool {
+        for i in 0..self.decl_trait.len() {
+            if u32_at(in self.decl_trait, i) == tr && u32_at(in self.decl_assoc, i) == assoc {
+                return true;
+            }
+        }
+        false
+    }
+
+    // The only trait declaring `assoc`, or `none()`.
+    fn declaring(in self, assoc: u32) -> u32 {
+        let mut found = none();
+        let mut count: u64 = 0;
+        for i in 0..self.decl_assoc.len() {
+            if u32_at(in self.decl_assoc, i) == assoc {
+                found = u32_at(in self.decl_trait, i);
+                count = wrapping_add(count, 1);
+            }
+        }
+        if count == 1 { found } else { none() }
+    }
+
+    // The row of the binding of `assoc` by the conformance of `tr` to `key`.
+    fn env_at(in self, tr: u32, key: u32, assoc: u32) -> u64 {
+        for i in 0..self.env_trait.len() {
+            if u32_at(in self.env_trait, i) == tr
+                && u32_at(in self.env_key, i) == key
+                && u32_at(in self.env_assoc, i) == assoc
+            {
+                return i;
+            }
+        }
+        NO_REWRITE
+    }
+
+    // The row of the binding of `assoc` by the conformance being copied.
+    fn own_at(in self, assoc: u32) -> u64 {
+        for i in 0..self.own_assoc.len() {
+            if u32_at(in self.own_assoc, i) == assoc {
+                return i;
+            }
+        }
+        NO_REWRITE
+    }
+
     fn rewrite_at(in self, start: u32, end: u32) -> u64 {
         for i in 0..self.rewrite_start.len() {
             if u32_at(in self.rewrite_start, i) == start && u32_at(in self.rewrite_end, i) == end {
@@ -239,11 +367,71 @@ fn clone_type_list(inout a: Ast, inout cl: AstCloner, list: u32) -> u32 {
     list_new(inout a, in items)
 }
 
+// The type the projection `t` (`n`) names: the conformance's own binding for
+// its `Self::A`, else the binding of the canonical conformance of the trait to
+// the (normalized) self type. A projection that is neither is left in place
+// and refuses the copy.
+fn resolve_projection(inout a: Ast, inout cl: AstCloner, t: u32, n: TypeNode) -> u32 {
+    let self_node = list_at(in a, n.b, PROJECTION_SELF);
+    let trait_node = type_at(in a, list_at(in a, n.b, PROJECTION_TRAIT));
+    let assoc = type_at(in a, list_at(in a, n.b, PROJECTION_ASSOC)).a;
+    if list_len(in a, trait_node.b) != 0 {
+        cl.refused = true;
+        return t;
+    }
+    let head = type_at(in a, self_node);
+    if cl.own_trait != none()
+        && head.kind == TYPE_NAMED
+        && head.a == cl.self_sym
+        && list_len(in a, head.b) == 0
+        && (trait_node.a == cl.any_sym || trait_node.a == cl.own_trait)
+        && cl.declares(cl.own_trait, assoc)
+    {
+        let at = cl.own_at(assoc);
+        if at == NO_REWRITE {
+            cl.refused = true;
+            return t;
+        }
+        return clone_type(inout a, inout cl, u32_at(in cl.own_ty, at));
+    }
+    let mut trait_name = trait_node.a;
+    if trait_name == cl.any_sym {
+        trait_name = cl.declaring(assoc);
+        if trait_name == none() {
+            cl.refused = true;
+            return t;
+        }
+    } else if !cl.declares(trait_name, assoc) {
+        cl.refused = true;
+        return t;
+    }
+    let self_ty = clone_type(inout a, inout cl, self_node);
+    let mut key = String::new();
+    if !push_key_segment(in a, self_ty, inout key) {
+        cl.refused = true;
+        return t;
+    }
+    let key_sym = a.names.intern(in key.as_str()).id();
+    let at = cl.env_at(trait_name, key_sym, assoc);
+    if at == NO_REWRITE {
+        cl.refused = true;
+        return t;
+    }
+    u32_at(in cl.env_ty, at)
+}
+
 pub fn clone_type(inout a: Ast, inout cl: AstCloner, t: u32) -> u32 {
-    if t == none() || cl.from.len() == 0 {
+    if t == none() || (cl.from.len() == 0 && !cl.project) {
         return t;
     }
     let n = type_at(in a, t);
+    if cl.project
+        && n.kind == TYPE_NAMED
+        && n.a == cl.projection_sym
+        && list_len(in a, n.b) == wrapping_add(PROJECTION_ASSOC, 1)
+    {
+        return resolve_projection(inout a, inout cl, t, n);
+    }
     if n.kind == TYPE_NAMED {
         if list_len(in a, n.b) == 0 {
             let at = cl.replacement(n.a);
@@ -286,7 +474,7 @@ pub fn clone_type(inout a: Ast, inout cl: AstCloner, t: u32) -> u32 {
 }
 
 fn clone_effects(inout a: Ast, inout cl: AstCloner, e: u32) -> u32 {
-    if e == none() || cl.from.len() == 0 {
+    if e == none() || (cl.from.len() == 0 && !cl.project) {
         return e;
     }
     let n = a.effects
@@ -306,7 +494,7 @@ fn clone_effects(inout a: Ast, inout cl: AstCloner, e: u32) -> u32 {
 }
 
 fn clone_effect(inout a: Ast, inout cl: AstCloner, e: u32) -> u32 {
-    if e == none() || cl.from.len() == 0 {
+    if e == none() || (cl.from.len() == 0 && !cl.project) {
         return e;
     }
     let n = a.effect_nodes
@@ -881,32 +1069,220 @@ fn is_projection_type(in a: Ast, t: u32) -> bool {
     n.kind == TYPE_NAMED && name_is(in a, n.a, ASSOCIATED_TYPE_PROJECTION)
 }
 
-// Whether the signature of `f` is plain: no method generics and no
-// associated type projection.
+// Whether the signature of `f` is plain: no method generics. Associated type
+// projections are the copy's to resolve.
 fn plain_signature(in a: Ast, f: u32) -> bool {
-    let n = fn_at(in a, f);
-    if list_len(in a, n.generics) != 0 {
-        return false;
+    list_len(in a, fn_at(in a, f).generics) == 0
+}
+
+// Whether the arena holds an associated type projection.
+fn has_projection_type(in a: Ast) -> bool {
+    for i in 0..a.types.len() {
+        if is_projection_type(in a, wrapping_u32(i)) {
+            return true;
+        }
     }
-    if is_projection_type(in a, n.result) {
-        return false;
-    }
-    for i in 0..list_len(in a, n.params) {
-        let p = a.params.get_or(
-            idx_from_raw[ParamNode](list_at(in a, n.params, i)),
-            ParamNode {
-                name: none(),
-                pass: 0,
-                projections: 0,
-                projection_passes: 0,
-                ty: none(),
-                start: 0,
-                end: 0
+    false
+}
+
+// Whether type `t` is or holds a projection; a function or row type counts,
+// as the copy does not resolve what a field of one names.
+fn type_holds_projection(in a: Ast, t: u32) -> bool {
+    let n = type_at(in a, t);
+    if n.kind == TYPE_NAMED {
+        if is_projection_type(in a, t) {
+            return true;
+        }
+        for i in 0..list_len(in a, n.b) {
+            if type_holds_projection(in a, list_at(in a, n.b, i)) {
+                return true;
             }
-        );
-        if is_projection_type(in a, p.ty) {
+        }
+        return false;
+    }
+    if n.kind == TYPE_TUPLE {
+        for i in 0..list_len(in a, n.a) {
+            if type_holds_projection(in a, list_at(in a, n.a, i)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    n.kind == TYPE_FUNCTION || n.kind == TYPE_ROW
+}
+
+// Whether `t` is a type of plain names and tuples that names neither `Self`
+// nor a projection: what a conformance may bind an associated type to.
+fn closed_type(in a: Ast, t: u32) -> bool {
+    let n = type_at(in a, t);
+    if n.kind == TYPE_NAMED {
+        if name_is(in a, n.a, ASSOCIATED_TYPE_PROJECTION) || name_is(in a, n.a, SELF_TYPE) {
             return false;
         }
+        for i in 0..list_len(in a, n.b) {
+            if !closed_type(in a, list_at(in a, n.b, i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if n.kind == TYPE_TUPLE {
+        for i in 0..list_len(in a, n.a) {
+            if !closed_type(in a, list_at(in a, n.a, i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn assoc_decl_at(in a: Ast, id: u32) -> AssocDeclNode {
+    a.assoc_decls.get_or(
+        idx_from_raw[AssocDeclNode](id),
+        AssocDeclNode { name: none(), bound: 0, start: 0, end: 0 }
+    )
+}
+
+fn assoc_bind_at(in a: Ast, id: u32) -> AssocBindNode {
+    a.assoc_binds.get_or(
+        idx_from_raw[AssocBindNode](id),
+        AssocBindNode { name: none(), ty: none(), start: 0, end: 0 }
+    )
+}
+
+// Whether the associated types of trait `tr` are declared once each.
+fn assoc_declared_once(in a: Ast, tr: TraitNode) -> bool {
+    for i in 0..list_len(in a, tr.assoc) {
+        let name = assoc_decl_at(in a, list_at(in a, tr.assoc, i)).name;
+        for j in 0..i {
+            if assoc_decl_at(in a, list_at(in a, tr.assoc, j)).name == name {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Whether conformance `c` of trait `tr` binds each associated type the trait
+// declares, once, to a closed type, and nothing else.
+fn assoc_bindings_match(in a: Ast, tr: TraitNode, c: ConfNode) -> bool {
+    if list_len(in a, c.assoc) != list_len(in a, tr.assoc) {
+        return false;
+    }
+    for i in 0..list_len(in a, c.assoc) {
+        let bind = assoc_bind_at(in a, list_at(in a, c.assoc, i));
+        if !closed_type(in a, bind.ty) {
+            return false;
+        }
+        let mut declared = false;
+        for j in 0..list_len(in a, tr.assoc) {
+            if assoc_decl_at(in a, list_at(in a, tr.assoc, j)).name == bind.name {
+                declared = true;
+            }
+        }
+        if !declared {
+            return false;
+        }
+        for j in 0..i {
+            if assoc_bind_at(in a, list_at(in a, c.assoc, j)).name == bind.name {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Whether a module with associated types is one whose projections the copy
+// resolves everywhere they can be written: no inherent `impl`, effect,
+// constant, type alias or bound, and no field type that holds one.
+fn projections_supported(in a: Ast) -> bool {
+    if a.impls.len() != 0
+        || a.effect_decls.len() != 0
+        || a.constants.len() != 0
+        || a.type_aliases.len() != 0
+        || a.m_bounds.len() != 0
+    {
+        return false;
+    }
+    for i in 0..a.fields.len() {
+        match a.fields.at(i) {
+            Option::Some(f) => {
+                if type_holds_projection(in a, f.ty) {
+                    return false;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    true
+}
+
+// The bindings of the conformances `conformances` (by item node), entered in
+// `env` for the canonical ones. `false` when a spelling is unsupported, a
+// trait has two canonical conformances to one type, or a model binds a type
+// the canonical conformance does not: a projection could then name either.
+fn collect_bindings(
+    inout b: Ast,
+    in a: Ast,
+    in conformances: ChunkSeq[u32],
+    inout env: AstCloner
+) -> bool {
+    let mut r_trait = ChunkSeq::new[u32]();
+    let mut r_key = ChunkSeq::new[u32]();
+    let mut r_assoc = ChunkSeq::new[u32]();
+    let mut r_ty = ChunkSeq::new[u32]();
+    let mut r_ty_key = ChunkSeq::new[u32]();
+    let mut r_canonical = ChunkSeq::new[bool]();
+    for i in 0..conformances.len() {
+        let c = conf_at(in a, u32_at(in conformances, i));
+        let r = a.trait_refs.get_or(
+            idx_from_raw[TraitRefNode](c.trait_ref),
+            TraitRefNode { package: none(), name: none(), args: 0, start: 0, end: 0 }
+        );
+        let mut key = String::new();
+        if !push_key_segment(in a, c.self_ty, inout key) {
+            return false;
+        }
+        let key_sym = b.names.intern(in key.as_str()).id();
+        for j in 0..list_len(in a, c.assoc) {
+            let bind = assoc_bind_at(in a, list_at(in a, c.assoc, j));
+            let mut ty_key = String::new();
+            if !push_key_segment(in a, bind.ty, inout ty_key) {
+                return false;
+            }
+            r_trait.push(r.name);
+            r_key.push(key_sym);
+            r_assoc.push(bind.name);
+            r_ty.push(bind.ty);
+            r_ty_key.push(b.names.intern(in ty_key.as_str()).id());
+            r_canonical.push(c.model == none());
+        }
+    }
+    for i in 0..r_trait.len() {
+        if !r_canonical.try_get(i).unwrap_or(false) {
+            continue;
+        }
+        for j in 0..r_trait.len() {
+            if i == j
+                || u32_at(in r_trait, i) != u32_at(in r_trait, j)
+                || u32_at(in r_key, i) != u32_at(in r_key, j)
+                || u32_at(in r_assoc, i) != u32_at(in r_assoc, j)
+            {
+                continue;
+            }
+            if r_canonical.try_get(j).unwrap_or(false)
+                || u32_at(in r_ty_key, i) != u32_at(in r_ty_key, j)
+            {
+                return false;
+            }
+        }
+        env.bind(
+            u32_at(in r_trait, i),
+            u32_at(in r_key, i),
+            u32_at(in r_assoc, i),
+            u32_at(in r_ty, i)
+        );
     }
     true
 }
@@ -1063,10 +1439,11 @@ fn largest_end(in a: Ast) -> u32 {
 pub fn pact_pass1_ast(in source: Str, in a: Ast, builtin_from: u64) -> Option[Ast] {
     let builtins = builtin_from != NO_BUILTINS;
     if (builtins && needs_other_frontend_with_builtins(in source, in a))
-        || (!builtins && needs_other_frontend(in source, in a))
+        || (!builtins && needs_other_frontend_with_projections(in source, in a))
     {
         return Option::None;
     }
+    let mut assoc_mode = false;
     let mut traits = ChunkSeq::new[u32]();
     let mut conformances = ChunkSeq::new[u32]();
     let mut conformance_at = ChunkSeq::new[u64]();
@@ -1078,8 +1455,11 @@ pub fn pact_pass1_ast(in source: Str, in a: Ast, builtin_from: u64) -> Option[As
         );
         if item.kind == ITEM_TRAIT {
             let t = trait_at(in a, item.node);
-            if list_len(in a, t.generics) != 0 || list_len(in a, t.assoc) != 0 {
+            if list_len(in a, t.generics) != 0 || !assoc_declared_once(in a, t) {
                 return Option::None;
+            }
+            if list_len(in a, t.assoc) != 0 {
+                assoc_mode = true;
             }
             for j in 0..list_len(in a, t.methods) {
                 if !plain_signature(in a, list_at(in a, t.methods, j)) {
@@ -1095,6 +1475,15 @@ pub fn pact_pass1_ast(in source: Str, in a: Ast, builtin_from: u64) -> Option[As
         }
     }
     if traits.len() == 0 && conformances.len() == 0 && a.m_bounds.len() == 0 {
+        return Option::None;
+    }
+    // A projection is resolved by the copy of the function it is in, which
+    // only a module with associated types has the table for.
+    if assoc_mode {
+        if !projections_supported(in a) {
+            return Option::None;
+        }
+    } else if has_projection_type(in a) {
         return Option::None;
     }
     // A builtin conformance with parameters or a where clause (the tuples', a
@@ -1136,6 +1525,21 @@ pub fn pact_pass1_ast(in source: Str, in a: Ast, builtin_from: u64) -> Option[As
     let mut b = ast_clone_in_heap(in a, inout scratch);
     let mut cl = cloner_new();
     let self_name = b.names.intern(in SELF_TYPE).id();
+    let mut env = cloner_new();
+    if assoc_mode {
+        let any_name = b.names.intern(in ANY_TRAIT).id();
+        let projection_name = b.names.intern(in ASSOCIATED_TYPE_PROJECTION).id();
+        env.project_with(self_name, any_name, projection_name);
+        for i in 0..traits.len() {
+            let t = trait_at(in a, u32_at(in traits, i));
+            for j in 0..list_len(in a, t.assoc) {
+                env.declare(t.name, assoc_decl_at(in a, list_at(in a, t.assoc, j)).name);
+            }
+        }
+        if !collect_bindings(inout b, in a, in conformances, inout env) {
+            return Option::None;
+        }
+    }
     let mut added = ChunkSeq::new[u32]();
     for i in 0..conformances.len() {
         let c = conf_at(in a, u32_at(in conformances, i));
@@ -1152,6 +1556,13 @@ pub fn pact_pass1_ast(in source: Str, in a: Ast, builtin_from: u64) -> Option[As
             };
             let symbol = b.names.intern(in name.as_str()).id();
             let mut copy = cloner_new();
+            if assoc_mode {
+                copy.adopt_projections(in env);
+                for k in 0..list_len(in a, c.assoc) {
+                    let bind = assoc_bind_at(in a, list_at(in a, c.assoc, k));
+                    copy.own(r.name, bind.name, bind.ty);
+                }
+            }
             copy.substitute(self_name, c.self_ty);
             let f = clone_function(inout b, inout copy, m, symbol, c.generics, c.self_ty);
             if copy.refused() {
@@ -1195,7 +1606,16 @@ pub fn pact_pass1_ast(in source: Str, in a: Ast, builtin_from: u64) -> Option[As
     for i in 0..a.m_items.len() {
         let id = u32_at(in a.m_items, i);
         let item = a.items.get_or(idx_from_raw[ItemNode](id), ItemNode { kind: 0, node: 0 });
-        if item.kind != ITEM_CONFORMANCE {
+        if item.kind == ITEM_FN && assoc_mode {
+            let f = fn_at(in a, item.node);
+            let mut copy = cloner_new();
+            copy.adopt_projections(in env);
+            let g = clone_function(inout b, inout copy, item.node, f.name, f.generics, none());
+            if copy.refused() {
+                return Option::None;
+            }
+            items.push(push_function_item(inout b, g));
+        } else if item.kind != ITEM_CONFORMANCE {
             items.push(id);
         }
     }
@@ -1311,10 +1731,7 @@ fn insert_by_name(in a: Ast, inout names: ChunkSeq[u32], name: u32) {
 // methods the trait declares.
 fn plain_conformance(in a: Ast, in traits: ChunkSeq[u32], id: u32) -> bool {
     let c = conf_at(in a, id);
-    if list_len(in a, c.generics) != 0
-        || list_len(in a, c.wheres) != 0
-        || list_len(in a, c.assoc) != 0
-    {
+    if list_len(in a, c.generics) != 0 || list_len(in a, c.wheres) != 0 {
         return false;
     }
     let r = a.trait_refs.get_or(
@@ -1329,6 +1746,9 @@ fn plain_conformance(in a: Ast, in traits: ChunkSeq[u32], id: u32) -> bool {
         return false;
     }
     let tr = trait_at(in a, t);
+    if !assoc_bindings_match(in a, tr, c) {
+        return false;
+    }
     let mut key = String::new();
     if !push_key_segment(in a, c.self_ty, inout key) {
         return false;

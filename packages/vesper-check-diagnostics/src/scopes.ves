@@ -11,7 +11,7 @@ use @vesper/ast::{
 use @vesper/check-core-typing::exprs::{Ck};
 use @vesper/check-core-typing::regions::{region_active};
 use @vesper-std/arena::{idx_from_raw};
-use @vesper/check-collect::{name_text};
+use @vesper/check-collect::{name_is, name_text};
 
 const NONE32: u32 = 4294967295;
 
@@ -25,6 +25,11 @@ const ITEM_CONFORMANCE: u8 = 6;
 // `Type::Named` and `Type::Row` of the AST.
 const TYPE_NAMED: u8 = 1;
 const TYPE_ROW: u8 = 4;
+// An associated type projection's type node, and where its trait and
+// associated type's names sit among its arguments (`ast::projection_type`).
+const PROJECTION_TYPE: Str = "$projection";
+const PROJECTION_TRAIT: u64 = 1;
+const PROJECTION_ASSOC: u64 = 2;
 // `ExprKind::Name`, `ExprKind::Call` and `ExprKind::Handle` of the AST.
 const EXPR_NAME: u8 = 2;
 const EXPR_CALL: u8 = 6;
@@ -317,6 +322,7 @@ fn same_bytes(in s: Slice[u8], at: u64, in word: Slice[u8]) -> bool {
 // where no declaration declares `name`.
 fn used_outside(
     in a: Ast,
+    in items: Ast,
     in source: Slice[u8],
     in word: Slice[u8],
     name: u32,
@@ -366,7 +372,7 @@ fn used_outside(
             at = wrapping_add(k, 1);
         }
         if wrapping_sub(at, from) == word.len() && same_bytes(in source, from, in word) {
-            if !declared_at(in a, from, name, receiver)
+            if !declared_at(in items, from, name, receiver)
                 && !(label && label_scoped(in a, from, name))
             {
                 return true;
@@ -396,14 +402,37 @@ fn contains32(in s: ChunkSeq[u32], v: u32) -> bool {
 // `scan_len`: how much of `source` is the module's own text (the builtin traits
 // appended after it declare their generics in items the first pass module
 // does not list).
-pub fn unscoped_generic(inout ck: Ck, in source: Str, scan_len: u64, in a: Ast) -> bool {
+// `items`: the module whose items declare the generics (the one with its
+// conformances, when the first pass module dropped them).
+pub fn unscoped_generic(
+    inout ck: Ck,
+    in source: Str,
+    scan_len: u64,
+    in a: Ast,
+    in items: Ast
+) -> bool {
     let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    // The nodes naming a projection's trait and associated type are not types
+    // the source spells.
+    let mut projected: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..a.types.len() {
+        let t = type_at(in a, wrapping_u32(i));
+        if t.kind == TYPE_NAMED && name_is(in a, t.a, PROJECTION_TYPE) {
+            projected.push(list_at(in a, t.b, PROJECTION_TRAIT));
+            projected.push(list_at(in a, t.b, PROJECTION_ASSOC));
+        }
+    }
     for i in 0..a.types.len() {
         let t = a.types.get_or(
             idx_from_raw[TypeNode](wrapping_u32(i)),
             TypeNode { kind: 0, a: 0, b: 0, c: 0, d: 0 }
         );
-        if t.kind == TYPE_NAMED && t.a != none() && !contains32(in names, t.a) {
+        if t.kind == TYPE_NAMED
+            && t.a != none()
+            && !contains32(in names, t.a)
+            && !contains32(in projected, wrapping_u32(i))
+            && !name_is(in a, t.a, PROJECTION_TYPE)
+        {
             names.push(t.a);
         }
     }
@@ -437,7 +466,9 @@ pub fn unscoped_generic(inout ck: Ck, in source: Str, scan_len: u64, in a: Ast) 
     for i in 0..names.len() {
         match names.try_get(i) {
             Option::Some(name) => {
-                if !contains32(in traits, name) && unscoped(inout ck, in a, in b, name, false) {
+                if !contains32(in traits, name)
+                    && unscoped(inout ck, in a, in items, in b, name, false)
+                {
                     return true;
                 }
             },
@@ -447,7 +478,7 @@ pub fn unscoped_generic(inout ck: Ck, in source: Str, scan_len: u64, in a: Ast) 
     for i in 0..tails.len() {
         match tails.try_get(i) {
             Option::Some(name) => {
-                if unscoped(inout ck, in a, in b, name, true) {
+                if unscoped(inout ck, in a, in items, in b, name, true) {
                     return true;
                 }
             },
@@ -462,7 +493,7 @@ pub fn unscoped_generic(inout ck: Ck, in source: Str, scan_len: u64, in a: Ast) 
             Option::Some(name) => {
                 let text = name_text(in a, name);
                 let word = text.as_bytes();
-                if used_outside(in a, in b, in word, name, false, true) {
+                if used_outside(in a, in items, in b, in word, name, false, true) {
                     return true;
                 }
             },
@@ -474,7 +505,14 @@ pub fn unscoped_generic(inout ck: Ck, in source: Str, scan_len: u64, in a: Ast) 
 
 // Whether the type name (or row tail) `name` occurs outside each
 // declaration of it, unless it names an ADT or a builtin type.
-fn unscoped(inout ck: Ck, in a: Ast, in b: Slice[u8], name: u32, tail: bool) -> bool {
+fn unscoped(
+    inout ck: Ck,
+    in a: Ast,
+    in items: Ast,
+    in b: Slice[u8],
+    name: u32,
+    tail: bool
+) -> bool {
     let k = ck.ctx.world.k;
     let text = name_text(in a, name);
     let word = text.as_bytes();
@@ -507,7 +545,7 @@ fn unscoped(inout ck: Ck, in a: Ast, in b: Slice[u8], name: u32, tail: bool) -> 
     }
     let self_word = SELF_TYPE.as_bytes();
     let receiver = !tail && word.len() == self_word.len() && same_bytes(in word, 0, in self_word);
-    used_outside(in a, in b, in word, name, receiver, false)
+    used_outside(in a, in items, in b, in word, name, receiver, false)
 }
 
 fn effect_node(in a: Ast, i: u32) -> EffectNode {

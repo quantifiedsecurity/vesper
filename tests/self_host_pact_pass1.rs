@@ -18,7 +18,7 @@ use vesper::pact_frontend;
 const DECLINED_DUMP: &str = "declined";
 
 /// The fewest sources the Vesper side builds and that Rust also types.
-const MIN_BUILT: usize = 12;
+const MIN_BUILT: usize = 15;
 
 /// The fewest sources Rust instantiates and the Vesper pass 2 reproduces.
 const MIN_MONOMORPHIZED: usize = 6;
@@ -213,6 +213,36 @@ const SOURCES: &[&str] = &[
     "struct A { n: i64 }
      trait Src { type Item: mod copy; fn get(in self) -> Self::Item; }
      impl Src for A { type Item = i64; fn get(in self) -> i64 { self.n } }
+     fn main() -> i64 { 0 }",
+    // Associated types: `Self::A` in an implementation, the shorthand and the
+    // qualified projection in functions and `let` types, a model, two traits.
+    "struct A { n: i64 }
+     trait Src { type Item: mod copy; fn get(in self) -> Self::Item; }
+     impl Src for A { type Item = i64; fn get(in self) -> Self::Item { self.n } }
+     fn first(in a: A) -> A::Item { a.get() }
+     fn main() -> i64 { let a = A { n: 1 }; let x: [A as Src]::Item = first(a); x }",
+    "struct A { n: i64 }
+     trait Src { type Item: mod copy; type Other: mod copy; fn get(in self) -> Self::Item; fn other(in self) -> Self::Other; }
+     impl Src for A {
+         type Item = i64;
+         type Other = (i64, bool);
+         fn get(in self) -> i64 { self.n }
+         fn other(in self) -> Self::Other { (self.n, true) }
+     }
+     model Loud: Src for A {
+         type Item = i64;
+         type Other = (i64, bool);
+         fn get(in self) -> Self::Item { 0 }
+         fn other(in self) -> (i64, bool) { (0, false) }
+     }
+     fn pair(in a: A) -> A::Other { a.other() }
+     fn main() -> i64 { let a = A { n: 1 }; let p = pair(a); 1 }",
+    "struct A { n: i64 }
+     trait Src { type Item: mod copy; fn get(in self) -> Self::Item; }
+     trait Dst { type Sink: mod copy; fn put(in self) -> Self::Sink; }
+     impl Src for A { type Item = i64; fn get(in self) -> i64 { self.n } }
+     impl Dst for A { type Sink = bool; fn put(in self) -> Self::Sink { true } }
+     fn both(in a: A) -> (A::Item, A::Sink) { (a.get(), a.put()) }
      fn main() -> i64 { 0 }",
     "fn same[T: mod copy](a: T, b: T) -> bool where T: Eq { a.eq(b) }
      fn main() -> i64 { 0 }",

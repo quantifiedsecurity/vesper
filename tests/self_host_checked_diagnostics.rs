@@ -279,6 +279,9 @@ impl Tally {
     fn compare(&mut self, name: &str, source: &str) {
         let r = std::panic::catch_unwind(|| rust(source));
         let Ok(Some(r)) = r else {
+            if std::env::var(HARNESS_VERBOSE).is_ok() {
+                eprintln!("{name}: left out");
+            }
             self.unparsed += 1;
             return;
         };
@@ -1720,6 +1723,58 @@ const MODEL_SOURCES: &[&str] = &[
     "copy struct Secret[T] { v: T } trait Show { fn show(in self) -> i64; } model Hidden: Show for Secret[i64] { fn show(in self) -> i64 { 0 } } fn main() -> i64 { let s = Secret { v: 9 }; use model Hidden; s.show() }",
     "struct Point { x: i64, y: i64 } trait Score { fn score(in self) -> i64; } impl Score for Point { fn score(in self) -> i64 { self.x } } model ByY: Score for Point { fn score(in self) -> i64 { self.y } } fn main() -> i64 { let p = Point { x: 1, y: 2 }; let a = { use model ByY; 1 }; p.score() }",
 ];
+
+/// Traits with associated types (D2b of #5897): the conformances bind them, the
+/// first pass replaces `Self::A`, `T::A` and `[T as Trait]::A` on concrete types
+/// by the bound type, and every projection it cannot resolve (an unknown trait or
+/// name, an ambiguous shorthand, a type parameter, a model that binds another
+/// type) stays with Rust.
+const ASSOC_SOURCES: &[&str] = &[
+    include_str!("../examples/traits/shapes.ves"),
+    "struct A { n: i64 } trait Src { type Item: mod copy; fn get(in self) -> Self::Item; } impl Src for A { type Item = i64; fn get(in self) -> i64 { self.n } } fn main() -> i64 { let a = A { n: 1 }; a.get() }",
+    "struct A { n: i64 } trait Src { type Item: mod copy; fn get(in self) -> Self::Item; } impl Src for A { type Item = i64; fn get(in self) -> Self::Item { self.n } } fn main() -> i64 { let a = A { n: 1 }; a.get() }",
+    "struct A { n: i64 } trait Src { type Item: mod copy; fn get(in self) -> Self::Item; } impl Src for A { type Item = i64; fn get(in self) -> i64 { self.n } } fn first(in a: A) -> A::Item { a.get() } fn main() -> i64 { let a = A { n: 1 }; first(a) }",
+    "struct A { n: i64 } trait Src { type Item: mod copy; fn get(in self) -> Self::Item; } impl Src for A { type Item = i64; fn get(in self) -> i64 { self.n } } fn first(in a: A) -> [A as Src]::Item { a.get() } fn main() -> i64 { let a = A { n: 1 }; let x: [A as Src]::Item = first(a); x }",
+    "struct A { n: i64 } trait Src { type Item: mod copy; type Other: mod copy; fn get(in self) -> Self::Item; fn other(in self) -> Self::Other; } impl Src for A { type Item = i64; type Other = bool; fn get(in self) -> i64 { self.n } fn other(in self) -> Self::Other { true } } fn main() -> i64 { let a = A { n: 1 }; let b: A::Other = a.other(); a.get() }",
+    "struct A { n: i64 } trait Src { type Item: mod copy; fn get(in self) -> Self::Item; } impl Src for A { fn get(in self) -> i64 { self.n } } fn main() -> i64 { 0 }",
+    "struct A { n: i64 } trait Src { type Item: mod copy; fn get(in self) -> Self::Item; } impl Src for A { type Item = i64; type Extra = bool; fn get(in self) -> i64 { self.n } } fn main() -> i64 { 0 }",
+    "struct A { n: i64 } trait Src { type Item: mod copy; fn get(in self) -> Self::Item; } impl Src for A { type Item = bool; fn get(in self) -> i64 { self.n } } fn main() -> i64 { 0 }",
+    "struct A { n: i64 } trait Src { type Item: mod copy; fn get(in self) -> Self::Item; } impl Src for A { type Item = i64; fn get(in self) -> Self::Item { true } } fn main() -> i64 { 0 }",
+    "linear struct L {} struct A { n: i64 } trait Src { type Item: mod copy; fn get(in self) -> i64; } impl Src for A { type Item = L; fn get(in self) -> i64 { self.n } } fn main() -> i64 { 0 }",
+    "struct A { n: i64 } trait Src { type Item: mod copy; fn get(in self) -> Self::Item; } impl Src for A { type Item = i64; fn get(in self) -> i64 { self.n } } fn bad(in a: A) -> A::Nope { 0 } fn main() -> i64 { 0 }",
+    "struct A { n: i64 } trait Src { type Item: mod copy; fn get(in self) -> Self::Item; } impl Src for A { type Item = i64; fn get(in self) -> i64 { self.n } } fn bad(in a: A) -> [A as Missing]::Item { 0 } fn main() -> i64 { 0 }",
+    "struct A { n: i64 } struct B { n: i64 } trait Src { type Item: mod copy; fn get(in self) -> Self::Item; } impl Src for A { type Item = i64; fn get(in self) -> i64 { self.n } } fn bad(in b: B) -> B::Item { 0 } fn main() -> i64 { 0 }",
+    "struct A { n: i64 } trait Src { type Item: mod copy; fn get(in self) -> Self::Item; } trait Other { type Item: mod copy; fn put(in self) -> Self::Item; } impl Src for A { type Item = i64; fn get(in self) -> i64 { self.n } } impl Other for A { type Item = i64; fn put(in self) -> i64 { self.n } } fn bad(in a: A) -> A::Item { 0 } fn good(in a: A) -> [A as Src]::Item { 0 } fn main() -> i64 { 0 }",
+    "struct A { n: i64 } trait Src { type Item: mod copy; fn get(in self) -> Self::Item; } impl Src for A { type Item = i64; fn get(in self) -> i64 { self.n } } fn bad[T: Src](in x: T) -> T::Item { x.get() } fn main() -> i64 { 0 }",
+    "trait Src { type Item: mod copy; type Item: mod copy; fn get(in self) -> i64; } fn main() -> i64 { 0 }",
+    "struct A { n: i64 } trait Src { type Item: mod copy; fn get(in self) -> Self::Item; } impl Src for A { type Item = i64; fn get(in self) -> i64 { self.n } } model Loud: Src for A { type Item = bool; fn get(in self) -> bool { true } } fn pick(in a: A) -> A::Item { 0 } fn main() -> i64 { 0 }",
+    "struct A { n: i64 } trait Src { type Item: mod copy; fn get(in self) -> Self::Item; } model Loud: Src for A { type Item = i64; fn get(in self) -> i64 { 1 } } fn pick(in a: A) -> A::Item { 0 } fn main() -> i64 { 0 }",
+    "struct A { n: i64 } trait Src { type Left: mod copy; type Right: mod copy; fn get(in self) -> i64; } impl Src for A { type Left = Self::Right; type Right = Self::Left; fn get(in self) -> i64 { self.n } } fn main() -> i64 { 0 }",
+    "struct A { n: i64 } trait Src { type Item: mod copy; fn get(in self) -> Self::Item; } impl Src for A { type Item = i64; fn get(in self) -> i64 { self.n } } fn bad(in a: A) -> [A as Src]::Item { true } fn main() -> i64 { 0 }",
+    "struct A { n: i64 } trait Src { type Item: mod copy; fn get(in self) -> Self::Item; } impl Src for A { type Item = i64; fn get(in self) -> i64 { self.n } } struct W { v: A::Item } fn main() -> i64 { let w = W { v: 1 }; w.v }",
+    "struct A { n: i64 } trait Src { type Item: mod copy; fn get(in self) -> Self::Item; } impl Src for A { type Item = i64; fn get(in self) -> i64 { self.n } } fn main() -> i64 { let a = A { n: 1 }; let f = |x: A::Item| -> A::Item { x }; f(a.get()) }",
+    "struct A { n: i64 } trait Src { type Item: mod copy; fn get(in self) -> Self::Item; } impl Src for A { type Item = i64; fn get(in self) -> i64 { self.n } } fn main() -> i64 { let a = A { n: 1 }; let t: (A::Item, bool) = (a.get(), true); 1 }",
+    "struct A { n: i64 } trait Src { type Item: mod copy; type Other: mod copy; fn get(in self) -> Self::Item; fn other(in self) -> Self::Other; } impl Src for A { type Item = i64; type Other = (i64, bool); fn get(in self) -> i64 { self.n } fn other(in self) -> Self::Other { (self.n, true) } } model Loud: Src for A { type Item = i64; type Other = (i64, bool); fn get(in self) -> Self::Item { 0 } fn other(in self) -> (i64, bool) { (0, false) } } fn pair(in a: A) -> A::Other { a.other() } fn main() -> i64 { let a = A { n: 1 }; let p = pair(a); 1 }",
+];
+
+/// The associated type sources the chain computes.
+const MIN_ASSOC_COMPUTED: usize = 8;
+
+#[test]
+fn associated_types_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in ASSOC_SOURCES.iter().enumerate() {
+        tally.compare(&format!("assoc {i}"), source);
+    }
+    tally.report("associated type sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    let computed = tally.matched + tally.declined.get(CERTIFIED).copied().unwrap_or(0);
+    assert!(computed >= MIN_ASSOC_COMPUTED, "{computed} computed");
+}
 
 /// `Telemetrable` programs (D2 of #5843): the prelude trait is appended to the
 /// module like the builtin items, the instances resolve through Pact, and the
