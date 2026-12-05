@@ -61,7 +61,11 @@ impl ChromaTokenSpanWire {
 
     pub fn to_span(&self) -> Result<HighlightSpan, ChromaError> {
         let class = VesperTokenClass::from_u16(self.token_class)?;
-        if self.semantic_flags & !flags::KNOWN != 0 {
+        #[cfg(vesper_port)]
+        let flags_ok = crate::port::wire_flags_valid(self.semantic_flags, flags::KNOWN);
+        #[cfg(not(vesper_port))]
+        let flags_ok = (self.semantic_flags & !flags::KNOWN) == 0;
+        if !flags_ok {
             return Err(ChromaError::UnknownSemanticFlags {
                 raw: self.semantic_flags,
             });

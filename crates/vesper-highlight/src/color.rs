@@ -91,7 +91,17 @@ pub fn relative_luminance(hex: u32) -> f64 {
 /// WCAG 2.x contrast ratio of two colours (1..=21).
 pub fn contrast_ratio(a: u32, b: u32) -> f64 {
     let (la, lb) = (relative_luminance(a), relative_luminance(b));
-    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    #[cfg(vesper_port)]
+    {
+        f64::from_bits(crate::port::color_contrast_ratio_from_lums(
+            la.to_bits(),
+            lb.to_bits(),
+        ))
+    }
+    #[cfg(not(vesper_port))]
+    {
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
 }
 
 /// APCA-W3 0.0.98G-4g lightness contrast Lc of `text` on `background`:
