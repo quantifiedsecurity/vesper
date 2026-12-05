@@ -275,6 +275,39 @@ pub fn library_walk_selected(
     library_walk_segment_holed(in input, optimize, segment, factor, in selected)
 }
 
+// `Walk::Optimize` of a library's calls input for a phase of its own (a
+// compiler-sized request's object step runs its pipeline as phases): the
+// compaction hole is the staged walk's (`OPTIMIZE_STAGE_HOLE_FACTOR` times the
+// input), not `library_walk_selected`'s, which a compiler-sized input leaves
+// no room for beside the request.
+pub fn library_walk_optimized(
+    in input: Slice[u8],
+    optimize: bool,
+    in selected: Slice[u8]
+) -> (u64, ChunkSeq[u8], u64) {
+    library_walk_segment_holed(
+        in input,
+        optimize,
+        Walk::Optimize,
+        OPTIMIZE_STAGE_HOLE_FACTOR,
+        in selected
+    )
+}
+
+// `Walk::Hoist` of a calls input that its caller read from the heap mark
+// `floor` on and does not use again: a compiler-sized program's hoisting has
+// no room to keep the file beside its state (`library_hoist_kept`).
+pub fn library_hoist_released(
+    in input: Slice[u8],
+    optimize: bool,
+    floor: u64
+) -> (u64, ChunkSeq[u8], u64) {
+    if optimize && stage2_heap_mark() != NO_HEAP_MARK {
+        return library_hoist_kept(in input, floor);
+    }
+    library_walk_segment(in input, optimize, Walk::Hoist)
+}
+
 // `library_walk_segment` with the hole `factor` times the input (and the
 // slack): the staged walk's first segment keeps only its own state there.
 fn library_walk_segment_holed(
@@ -287,7 +320,7 @@ fn library_walk_segment_holed(
     // The hoisting segment of a compiler-sized program has no room for a
     // hole: its state is kept by copies instead (`library_hoist_kept`).
     if segment == Walk::Hoist && optimize && stage2_heap_mark() != NO_HEAP_MARK {
-        return library_hoist_kept(in input);
+        return library_hoist_kept(in input, NO_HEAP_MARK);
     }
     let size = wrapping_add(wrapping_mul(input.len(), factor), HOLE_SLACK_BYTES);
     let mut reserved: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -580,7 +613,7 @@ pub fn library_inline_apply_words(
 // `Walk::Hoist` of an optimized, non-`Box` program in Stage 2's heap:
 // token threading, then bounds hoisting, function by function, with the
 // state compacted by `keep_state` whenever the heap passes the limit.
-fn library_hoist_kept(in input: Slice[u8]) -> (u64, ChunkSeq[u8], u64) {
+fn library_hoist_kept(in input: Slice[u8], floor: u64) -> (u64, ChunkSeq[u8], u64) {
     let base = stage2_heap_mark();
     let mut r = Reader { pos: 0 };
     let c0 = read_ctx(inout r, in input);
@@ -596,8 +629,24 @@ fn library_hoist_kept(in input: Slice[u8]) -> (u64, ChunkSeq[u8], u64) {
     let mut c = c0;
     let mut p = p0;
     let mut calls = calls0;
-    let mut reserve = wrapping_mul(input.len(), ENCODE_RESERVE_FACTOR);
+    let mut reserve = encode_reserve(in p);
     let mut limit = apply_limit(base, reserve);
+    // A caller that read `input` itself, from the heap mark `floor` on, lets
+    // the state take the room of `input` too: it is read back from `floor` by
+    // a first compaction, and `input` is not read again.
+    let reset_to = if floor != NO_HEAP_MARK && floor < base {
+        floor
+    } else {
+        base
+    };
+    if reset_to != base && keep_fits(reset_to, read_bytes) {
+        let (kc, kp, kcalls, encoding) = keep_state(in c, in p, in calls, reset_to);
+        c = kc;
+        p = kp;
+        calls = kcalls;
+        reserve = wrapping_add(encoding, encoding / HOIST_RESERVE_SLACK_SHARE);
+        limit = apply_limit(reset_to, reserve);
+    }
     let n = p.fn_count();
     // Token threading, then (from `threaded` on) bounds hoisting.
     let mut next: u64 = 0;
@@ -619,16 +668,16 @@ fn library_hoist_kept(in input: Slice[u8]) -> (u64, ChunkSeq[u8], u64) {
         if limit == 0 || stage2_heap_mark() < limit {
             continue;
         }
-        if !keep_fits(base, read_bytes) {
+        if !keep_fits(reset_to, read_bytes) {
             limit = 0;
             continue;
         }
-        let (kc, kp, kcalls, encoding) = keep_state(in c, in p, in calls, base);
+        let (kc, kp, kcalls, encoding) = keep_state(in c, in p, in calls, reset_to);
         c = kc;
         p = kp;
         calls = kcalls;
-        reserve = wrapping_add(encoding, encoding / RESERVE_SLACK_SHARE);
-        limit = apply_limit(base, reserve);
+        reserve = wrapping_add(encoding, encoding / HOIST_RESERVE_SLACK_SHARE);
+        limit = apply_limit(reset_to, reserve);
     }
     (Status::Ok, calls_input_bytes_sized(in c, in p, in calls, calls_input_hint(in p)), rest)
 }
@@ -660,12 +709,23 @@ fn keep_state(in c: Ctx, in p: Program, in calls: Calls, base: u64) -> (Ctx, Pro
 // A compaction's encoding is guessed at this many times its input's bytes
 // before one is measured (the words, their bytes and the counting).
 const ENCODE_RESERVE_FACTOR: u64 = 5;
+// The room a compaction's encoding takes before one is measured: the words of
+// the state's calls input, and then their bytes. `ENCODE_RESERVE_FACTOR` times
+// the input's bytes is more than a compiler-sized walk file leaves.
+fn encode_reserve(in p: Program) -> u64 {
+    wrapping_mul(wrapping_mul(calls_input_hint(in p), WORD_BYTES), ENCODE_COPIES)
+}
+const ENCODE_COPIES: u64 = 2;
 // The read back is the first read's size and this share of it again.
 const READ_SLACK_SHARE: u64 = 4;
 
 // A measured encoding's reserve adds this share of it again (a half:
 // the state, and so its encoding, grows between compactions).
 const RESERVE_SLACK_SHARE: u64 = 2;
+// The hoisting's state grows little between compactions: a measured encoding's
+// reserve adds only this share of it again (an eighth), so a compiler-sized
+// program's compaction still fits a step of garbage that a read back needs.
+const HOIST_RESERVE_SLACK_SHARE: u64 = 8;
 // Less room than this past the reserve stops compacting.
 const MIN_APPLY_STEP_BYTES: u64 = 67108864;
 // The most the heap grows between compactions, so a 64-bit heap (#3008)

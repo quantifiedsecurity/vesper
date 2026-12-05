@@ -12,7 +12,10 @@
 // 2. `request_step` reads that back and parks @vesper/native-lib's
 //    request (@vesper/export-build `native_request`).
 // 3. `object_step` reads the request back and writes the object, or
-//    native-lib's error, over it.
+//    native-lib's error, over it. A request of `PHASED_REQUEST_BYTES` or
+//    more runs native-lib's library IR pipeline as phases, each answer
+//    parked in a file beside the object and the heap reset between them.
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset, u64_at};
 use @vesper/export-build::{
     DECLINE_NONE, ExportReuse, LibraryFront, Lowered, PackageGraph,
     export_selected_files_discovered, optimize_library_front, stage2_lower_library_front
@@ -20,8 +23,11 @@ use @vesper/export-build::{
 use @vesper/export-build::native_request::{
     native_front_end_error, write_native_request_lowered, write_native_request_with_discovery
 };
-use @vesper/native-lib::{library_object_bytes};
-use @vesper-std/fs::{IoError, read_path, write_path};
+use @vesper/native-lib::{
+    executable_inline_checkpoint, executable_inline_input, executable_inline_words,
+    library_object_bytes, library_object_walked, library_walk, library_walk_hoist
+};
+use @vesper-std/fs::{IoError, append_path, read_path, remove_staged, rename_path, write_path};
 
 // The object was written.
 pub const OBJECT_BUILT: u64 = 0;
@@ -232,10 +238,311 @@ fn request_step_lowered(
 // over it: `OBJECT_BUILT`, or `OBJECT_FAILED` with native-lib's error
 // written there instead, or `EXPORT_IO`.
 pub fn object_step(in object: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
+    if request_needs_phases(in object) {
+        return object_step_phased(in object);
+    }
     handle Fail[IoError] in {
         let req = read_path(in object);
         // A refused object's path holds native-lib's error instead.
         let (built, bytes) = library_object_bytes(in req.as_slice());
+        write_path(in object, in bytes.as_slice());
+        if built { OBJECT_BUILT } else { OBJECT_FAILED }
+    } with {
+        return v => v,
+        raise(_e, _k) => EXPORT_IO,
+    }
+}
+
+// ----- phases (#5546) -------------------------------------------------------------------
+//
+// A compiler-sized library's request (hybrid_driver's is 363 MB) does not
+// leave Stage 2's 6 GiB room for the whole pipeline in one go: the inliner's
+// state, its words and the program they make (2.5 times the request's) are
+// live together. So `object_step` runs what a host runs in processes of their
+// own (as @vesper/exe-builder's phases do for an executable), each reading the
+// files the phase before it parked beside the object and the heap reset after
+// it, so a phase starts with nothing but its own input:
+// - `walk`: the pipeline's first segment over the request, at `<object>.walk`;
+// - `inline input`: the inliner's input for that, at `<object>.inline`;
+// - `inline words`: the inliner's words, at `<object>.words`;
+// - `inline apply`: the walk file with the words applied, over `<object>.walk`;
+// - `hoist`: the last segment over the walk file, there too;
+// - `object`: the object from the request and the walk file.
+// Smaller requests keep the one run, so the listed libraries are unchanged.
+
+// A request of at least this many bytes (128 MiB) runs as phases.
+const PHASED_REQUEST_BYTES: u64 = 134217728;
+
+// A phase went through.
+const PHASE_DONE: u64 = 0;
+
+// `stage2_heap_mark` outside Stage 2's self-built heap.
+const NO_HEAP_MARK: u64 = 0;
+
+const WALK_SUFFIX: Str = ".walk";
+const INLINE_SUFFIX: Str = ".inline";
+const WORDS_SUFFIX: Str = ".words";
+const PENDING_SUFFIX: Str = ".pending";
+
+// A native-lib answer's words before its bytes: the status and their length.
+const ANSWER_HEADER_BYTES: u64 = 16;
+const ANSWER_LENGTH_AT: u64 = 8;
+const ANSWER_OK: u64 = 0;
+const ANSWER_FAILED: u64 = 1;
+
+// The words of a walk file written at a time (one MiB of bytes).
+const CHECKPOINT_CHUNK_WORDS: u64 = 131072;
+
+// `object` with `suffix` appended: a phase's file beside the object.
+fn beside(in object: Slice[u8], in suffix: Str) -> ChunkSeq[u8] {
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    path.extend(in object);
+    path.extend(in suffix.as_bytes());
+    path
+}
+
+// Whether the request parked at `object` is big enough to run as phases, in
+// Stage 2's own heap. The read of it is released again.
+fn request_needs_phases(in object: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mark = stage2_heap_mark();
+    let big = handle Fail[IoError] in {
+        let req = read_path(in object);
+        req.len() >= PHASED_REQUEST_BYTES
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    };
+    stage2_heap_reset(mark);
+    big && mark != NO_HEAP_MARK
+}
+
+// Whether native-lib built an answer, and where its bytes (the file, or the
+// error text) are.
+fn answer_span(in answer: ChunkSeq[u8]) -> (bool, u64, u64) {
+    let status = answer.as_slice().try_read_u64_le(0).unwrap_or(ANSWER_FAILED);
+    let len = answer.as_slice().try_read_u64_le(ANSWER_LENGTH_AT).unwrap_or(0);
+    let end = wrapping_add(ANSWER_HEADER_BYTES, len);
+    if end < ANSWER_HEADER_BYTES || end > answer.len() {
+        return (false, ANSWER_HEADER_BYTES, ANSWER_HEADER_BYTES);
+    }
+    (status == ANSWER_OK, ANSWER_HEADER_BYTES, end)
+}
+
+fn object_step_phased(in object: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
+    let walk_path = beside(in object, in WALK_SUFFIX);
+    let inline_path = beside(in object, in INLINE_SUFFIX);
+    let words_path = beside(in object, in WORDS_SUFFIX);
+    let mark = stage2_heap_mark();
+    let walked = phase_walk(in object, in walk_path.as_slice());
+    stage2_heap_reset(mark);
+    let status = if walked != PHASE_DONE {
+        walked
+    } else {
+        let input = phase_inline_input(
+            in object,
+            in walk_path.as_slice(),
+            in inline_path.as_slice()
+        );
+        stage2_heap_reset(mark);
+        if input != PHASE_DONE {
+            input
+        } else {
+            let words = phase_inline_words(
+                in object,
+                in inline_path.as_slice(),
+                in words_path.as_slice()
+            );
+            stage2_heap_reset(mark);
+            if words != PHASE_DONE {
+                words
+            } else {
+                let applied = phase_inline_apply(
+                    in object,
+                    in walk_path.as_slice(),
+                    in words_path.as_slice()
+                );
+                stage2_heap_reset(mark);
+                if applied != PHASE_DONE {
+                    applied
+                } else {
+                    let hoisted = phase_hoist(in object, in walk_path.as_slice());
+                    stage2_heap_reset(mark);
+                    if hoisted != PHASE_DONE {
+                        hoisted
+                    } else {
+                        phase_object(in object, in walk_path.as_slice())
+                    }
+                }
+            }
+        }
+    };
+    let pending = beside(in walk_path.as_slice(), in PENDING_SUFFIX);
+    remove_staged(in pending.as_slice());
+    remove_staged(in walk_path.as_slice());
+    remove_staged(in inline_path.as_slice());
+    remove_staged(in words_path.as_slice());
+    status
+}
+
+// A phase that parks `answer`'s file at `path`, or answers why not at
+// `object` (`OBJECT_FAILED`).
+fn park_answer(
+    in object: Slice[u8],
+    in path: Slice[u8],
+    in answer: ChunkSeq[u8]
+) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    let (built, start, end) = answer_span(in answer);
+    if built {
+        write_path(in path, in answer[start..end]);
+        PHASE_DONE
+    } else {
+        write_path(in object, in answer[start..end]);
+        OBJECT_FAILED
+    }
+}
+
+fn phase_walk(
+    in object: Slice[u8],
+    in walk_path: Slice[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
+    handle Fail[IoError] in {
+        let req = read_path(in object);
+        let (built, header, payload) = library_walk(in req.as_slice());
+        if !built {
+            write_path(in object, in payload.as_slice());
+            return OBJECT_FAILED;
+        }
+        write_path(in walk_path, in header.as_slice());
+        append_path(in walk_path, in payload.as_slice());
+        PHASE_DONE
+    } with {
+        return v => v,
+        raise(_e, _k) => EXPORT_IO,
+    }
+}
+
+fn phase_inline_input(
+    in object: Slice[u8],
+    in walk_path: Slice[u8],
+    in inline_path: Slice[u8]
+) -> u64 eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let walk = read_path(in walk_path);
+        let answer = executable_inline_input(in walk.as_slice());
+        park_answer(in object, in inline_path, in answer)
+    } with {
+        return v => v,
+        raise(_e, _k) => EXPORT_IO,
+    }
+}
+
+fn phase_inline_words(
+    in object: Slice[u8],
+    in inline_path: Slice[u8],
+    in words_path: Slice[u8]
+) -> u64 eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let input = read_path(in inline_path);
+        let answer = executable_inline_words(in input.as_slice());
+        park_answer(in object, in words_path, in answer)
+    } with {
+        return v => v,
+        raise(_e, _k) => EXPORT_IO,
+    }
+}
+
+// `words` as bytes appended to `path`, a MiB at a time: the program the
+// inliner made is hundreds of MiB, and its bytes beside its words would
+// double it.
+fn append_words(in path: Slice[u8], in words: ChunkSeq[u64]) eff [Ffi[StdFs], Fail[IoError]] {
+    let chunk_words = if words.len() < CHECKPOINT_CHUNK_WORDS {
+        words.len()
+    } else {
+        CHECKPOINT_CHUNK_WORDS
+    };
+    let mut bytes = ChunkSeq::with_capacity[u8](wrapping_mul(chunk_words, WORD_BYTES));
+    let mut first: u64 = 0;
+    while first < words.len() {
+        let left = wrapping_sub(words.len(), first);
+        let count = if left < chunk_words {
+            left
+        } else {
+            chunk_words
+        };
+        bytes.resize(wrapping_mul(count, WORD_BYTES), 0);
+        for i in 0..count {
+            let _ok = bytes.try_write_u64_le(
+                wrapping_mul(i, WORD_BYTES),
+                u64_at(in words, wrapping_add(first, i))
+            );
+        }
+        append_path(in path, in bytes.as_slice());
+        first = wrapping_add(first, count);
+    }
+}
+
+fn phase_inline_apply(
+    in object: Slice[u8],
+    in walk_path: Slice[u8],
+    in words_path: Slice[u8]
+) -> u64 eff [Ffi[StdFs]] {
+    let pending = beside(in walk_path, in PENDING_SUFFIX);
+    handle Fail[IoError] in {
+        let walk = read_path(in walk_path);
+        let words = read_path(in words_path);
+        let (built, header, payload) = executable_inline_checkpoint(
+            in walk.as_slice(),
+            in words.as_slice()
+        );
+        if !built {
+            write_path(in object, in header.as_slice());
+            return OBJECT_FAILED;
+        }
+        write_path(in pending.as_slice(), in header.as_slice());
+        if payload.len() == 0 {
+            // Nothing was inlined: the walk file as it is.
+            append_path(in pending.as_slice(), in walk[header.len()..walk.len()]);
+        } else {
+            append_words(in pending.as_slice(), in payload);
+        }
+        rename_path(in pending.as_slice(), in walk_path);
+        PHASE_DONE
+    } with {
+        return v => v,
+        raise(_e, _k) => EXPORT_IO,
+    }
+}
+
+fn phase_hoist(in object: Slice[u8], in walk_path: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    let pending = beside(in walk_path, in PENDING_SUFFIX);
+    handle Fail[IoError] in {
+        // The hoisting reads the file into its state, and takes the room of
+        // the file for it: the file is not used after.
+        let floor = stage2_heap_mark();
+        let walk = read_path(in walk_path);
+        let (built, header, payload) = library_walk_hoist(in walk.as_slice(), floor);
+        if !built {
+            write_path(in object, in payload.as_slice());
+            return OBJECT_FAILED;
+        }
+        write_path(in pending.as_slice(), in header.as_slice());
+        append_path(in pending.as_slice(), in payload.as_slice());
+        rename_path(in pending.as_slice(), in walk_path);
+        PHASE_DONE
+    } with {
+        return v => v,
+        raise(_e, _k) => EXPORT_IO,
+    }
+}
+
+fn phase_object(
+    in object: Slice[u8],
+    in walk_path: Slice[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
+    handle Fail[IoError] in {
+        let req = read_path(in object);
+        let walk = read_path(in walk_path);
+        let (built, bytes) = library_object_walked(in req.as_slice(), in walk.as_slice());
         write_path(in object, in bytes.as_slice());
         if built { OBJECT_BUILT } else { OBJECT_FAILED }
     } with {

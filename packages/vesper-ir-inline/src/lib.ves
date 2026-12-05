@@ -22,8 +22,8 @@
 // - `inline_dump`: the inlined program as the canonical text `dump` writes.
 
 use @vesper/check-data::util::{
-    add, inc, inc32, n32, push_decimal, stage2_heap_mark, stage2_heap_reset, u32_at, u64_at, u8_at,
-    w
+    add, inc, inc32, n32, push_decimal, stage2_heap_limit, stage2_heap_mark, stage2_heap_reset,
+    u32_at, u64_at, u8_at, w
 };
 use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::input::{Reader};
@@ -4245,8 +4245,25 @@ pub fn inline(sink prog0: Prog, base: u64) -> (Prog, Report) {
 
 const NO_HEAP_MARK: u64 = 0;
 const KEEP_GROWTH_BYTES: u64 = 536870912;
-// Stage 2's linear memory: 4 GiB.
+// The most the heap grows between two checks, which a copy waits for the room
+// to come within (1.5 GiB).
+const KEEP_AHEAD_BYTES: u64 = 1610612736;
+// A copy may take this share (a half) more than the last, and this much extra.
+const KEEP_GROWTH_SHARE: u64 = 2;
+const KEEP_SLACK_BYTES: u64 = 134217728;
+// Stage 2's linear memory where its heap limit is unknown: 4 GiB.
 const STAGE2_MEMORY_BYTES: u64 = 4294967296;
+
+// The bytes Stage 2's heap may grow to: its memory's maximum, which a 64-bit
+// heap (`VESPER_STAGE2_HEAP_PAGES`, #3008) takes past 4 GiB. Measured against
+// 4 GiB, a top past it wrapped and made every copy look as if it fit.
+fn stage2_memory_bytes() -> u64 {
+    let limit = stage2_heap_limit();
+    if limit == 0 {
+        return STAGE2_MEMORY_BYTES;
+    }
+    limit
+}
 
 // A scalar sequence's copy: one bulk copy.
 fn dup[T: mod copy](in seq: ChunkSeq[T]) -> ChunkSeq[T] {
@@ -4431,16 +4448,23 @@ copy struct Kept {
 }
 
 // Whether `keep_live` is due: the heap has grown past the last copy by
-// KEEP_GROWTH_BYTES, and a copy of the live state (at most what was kept
-// plus everything since) fits above the heap's top.
+// KEEP_GROWTH_BYTES, a copy of the live state (at most what was kept plus
+// everything since) fits above the heap's top, and it would stop fitting
+// within KEEP_AHEAD_BYTES more. A copy costs about the live state's size,
+// and the garbage between copies costs nothing until the heap is full, so a
+// copy waits until the room left is about to run short: a compiler-sized
+// program takes hundreds of copies at every KEEP_GROWTH_BYTES.
 fn keep_due(base: u64, kept: Kept) -> bool {
     if base == NO_HEAP_MARK {
         return false;
     }
     let top = stage2_heap_mark();
     let grown = wrapping_sub(top, kept.end);
-    let bound = add(kept.need, grown);
-    grown >= KEEP_GROWTH_BYTES && wrapping_sub(STAGE2_MEMORY_BYTES, top) >= bound
+    // The next copy takes about the last one's size, and some more as the
+    // program grows.
+    let want = add(add(kept.need, kept.need / KEEP_GROWTH_SHARE), KEEP_SLACK_BYTES);
+    let room = wrapping_sub(stage2_memory_bytes(), top);
+    grown >= KEEP_GROWTH_BYTES && room >= want && room < add(want, KEEP_AHEAD_BYTES)
 }
 
 // The live state copied to the heap's top and, when there is room below

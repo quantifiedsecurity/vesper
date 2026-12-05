@@ -71,7 +71,8 @@ use @vesper/native-walk::{native_walk_call_words_nested_bytes};
 use @vesper/native-walk::frame::{graph_plain};
 use @vesper/library-ir::{
     Status as IrStatus, Walk, library_inline_apply, library_inline_apply_words,
-    library_inline_input, library_inline_words, library_walk_segment, library_walk_selected
+    library_hoist_released, library_inline_input, library_inline_words, library_walk_optimized,
+    library_walk_segment, library_walk_selected
 };
 use self::declare::{
     Declared, Exports, NEWLINE, PARAM_VALUE, RESULT_BUFFER, RESULT_SRET, RESULT_WORDS,
@@ -1075,6 +1076,49 @@ pub fn library_object_bytes(in req: Slice[u8]) -> (bool, ChunkSeq[u8]) eff [Ffi[
     (ok, bytes)
 }
 
+// `library_object_bytes` in phases, for a request too big for the whole
+// pipeline in one heap: `library_walk` runs the library IR pipeline's first
+// segment and answers the walk file's header and then its program, which a
+// copy into one buffer would double (or `FAILED`'s error text); the inliner's runs
+// (`executable_inline_input` and on) and `executable_walk_hoist` take the
+// walk file on from there, and `library_object_walked` defines the object
+// from the last walk file.
+pub fn library_walk(in req: Slice[u8]) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[Cranelift]] {
+    let (ok, bytes, header) = object_of(
+        in req,
+        false,
+        false,
+        true,
+        PHASE_LIBRARY_WALK,
+        in NO_WALK.as_bytes(),
+        in NO_WALK.as_bytes(),
+        false
+    );
+    if ok {
+        (true, header, bytes)
+    } else {
+        (false, ChunkSeq::new[u8](), bytes)
+    }
+}
+
+// `library_object_bytes`' answer, from the walk file the phases ended with.
+pub fn library_object_walked(
+    in req: Slice[u8],
+    in walk: Slice[u8]
+) -> (bool, ChunkSeq[u8]) eff [Ffi[Cranelift]] {
+    let (ok, bytes, _) = object_of(
+        in req,
+        false,
+        false,
+        true,
+        PHASE_DEFINE,
+        in walk,
+        in NO_WALK.as_bytes(),
+        false
+    );
+    (ok, bytes)
+}
+
 pub fn executable_object(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     serialized_object(in req, true)
 }
@@ -1310,6 +1354,27 @@ pub fn executable_walk_hoist(in walk: Slice[u8]) -> (bool, ChunkSeq[u8], ChunkSe
     (true, header, r#out)
 }
 
+// `executable_walk_hoist` for a walk file that the caller read from the heap
+// mark `floor` on and does not use again, which the state may take the room of.
+pub fn library_walk_hoist(in walk: Slice[u8], floor: u64) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) {
+    if walk.len() < wrapping_mul(WALK_FILE_WORDS, WORD_BYTES) {
+        let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        error.extend(in MALFORMED_WALK.as_bytes());
+        return (false, ChunkSeq::new[u8](), error);
+    }
+    let rest = walk.try_read_u64_le(0).unwrap_or(0);
+    let optimize = walk.try_read_u64_le(WORD_BYTES).unwrap_or(0) != 0;
+    let from = wrapping_mul(WALK_FILE_WORDS, WORD_BYTES);
+    let to = walk.len();
+    let (status, r#out, _rest) = library_hoist_released(in walk[from..to], optimize, floor);
+    if status != IrStatus::Ok {
+        return (false, ChunkSeq::new[u8](), walk_error(status));
+    }
+    let mut header: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_walk_header(inout header, rest, optimize);
+    (true, header, r#out)
+}
+
 pub fn executable_object_walked(
     in req: Slice[u8],
     in walk: Slice[u8],
@@ -1492,6 +1557,10 @@ pub fn walk_error(status: u64) -> ChunkSeq[u8] {
 // object from a walk file.
 const PHASE_ALL: u64 = 0;
 const PHASE_WALK: u64 = 1;
+// `PHASE_WALK` for a library: the first segment with the staged walk's
+// compaction hole, answering the walk file's header in the third value
+// instead of copying the program behind it (`library_walk`).
+const PHASE_LIBRARY_WALK: u64 = 15;
 const PHASE_DEFINE: u64 = 2;
 // `executable_plans_probe`: `PHASE_DEFINE` that stops after the plans and
 // call words, answering the heap profile (#5694).
@@ -1808,6 +1877,20 @@ fn object_of_with_batches(
             in batches,
             phase == PHASE_PROBE
         );
+    }
+    if phase == PHASE_LIBRARY_WALK {
+        module_free(sink m);
+        let (status, walk, rest) = library_walk_optimized(
+            in req[calls_start..calls_end],
+            d.optimize,
+            in d.walk_graphs.as_slice()
+        );
+        if status != IrStatus::Ok {
+            return failure(walk_error(status));
+        }
+        let mut header: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_walk_header(inout header, rest, d.optimize);
+        return (true, walk, header);
     }
     if phase == PHASE_WALK {
         module_free(sink m);
