@@ -79,23 +79,54 @@ impl ChromaTokenSpanWire {
 
     pub fn to_bytes(&self) -> [u8; RECORD_BYTES] {
         let mut b = [0u8; RECORD_BYTES];
-        b[OFFSET_BYTE_START..4].copy_from_slice(&self.byte_start.to_le_bytes());
-        b[OFFSET_BYTE_LEN..8].copy_from_slice(&self.byte_len.to_le_bytes());
-        b[OFFSET_TOKEN_CLASS..10].copy_from_slice(&self.token_class.to_le_bytes());
-        b[OFFSET_SEMANTIC_FLAGS..12].copy_from_slice(&self.semantic_flags.to_le_bytes());
-        b[OFFSET_HOVER_SYM_ID..16].copy_from_slice(&self.hover_sym_id.to_le_bytes());
+        #[cfg(vesper_port)]
+        {
+            let ok = crate::port::wire_encode(
+                self.byte_start,
+                self.byte_len,
+                self.token_class,
+                self.semantic_flags,
+                self.hover_sym_id,
+                &mut b,
+            );
+            debug_assert!(ok);
+        }
+        #[cfg(not(vesper_port))]
+        {
+            b[OFFSET_BYTE_START..4].copy_from_slice(&self.byte_start.to_le_bytes());
+            b[OFFSET_BYTE_LEN..8].copy_from_slice(&self.byte_len.to_le_bytes());
+            b[OFFSET_TOKEN_CLASS..10].copy_from_slice(&self.token_class.to_le_bytes());
+            b[OFFSET_SEMANTIC_FLAGS..12].copy_from_slice(&self.semantic_flags.to_le_bytes());
+            b[OFFSET_HOVER_SYM_ID..16].copy_from_slice(&self.hover_sym_id.to_le_bytes());
+        }
         b
     }
 
     pub fn from_bytes(b: &[u8; RECORD_BYTES]) -> Self {
-        let u32_at = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
-        let u16_at = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
-        Self {
-            byte_start: u32_at(OFFSET_BYTE_START),
-            byte_len: u32_at(OFFSET_BYTE_LEN),
-            token_class: u16_at(OFFSET_TOKEN_CLASS),
-            semantic_flags: u16_at(OFFSET_SEMANTIC_FLAGS),
-            hover_sym_id: u32_at(OFFSET_HOVER_SYM_ID),
+        #[cfg(vesper_port)]
+        {
+            let mut u32s = [0u32; 5];
+            let ok = crate::port::wire_decode(b, &mut u32s);
+            debug_assert!(ok);
+            Self {
+                byte_start: u32s[0],
+                byte_len: u32s[1],
+                token_class: u32s[2] as u16,
+                semantic_flags: u32s[3] as u16,
+                hover_sym_id: u32s[4],
+            }
+        }
+        #[cfg(not(vesper_port))]
+        {
+            let u32_at = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+            let u16_at = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+            Self {
+                byte_start: u32_at(OFFSET_BYTE_START),
+                byte_len: u32_at(OFFSET_BYTE_LEN),
+                token_class: u16_at(OFFSET_TOKEN_CLASS),
+                semantic_flags: u16_at(OFFSET_SEMANTIC_FLAGS),
+                hover_sym_id: u32_at(OFFSET_HOVER_SYM_ID),
+            }
         }
     }
 }

@@ -14,7 +14,14 @@ pub fn hex_channels(hex: u32) -> [u8; 3] {
 
 /// Joins 8-bit channels into `0xRRGGBB`.
 pub fn channels_hex(c: [u8; 3]) -> u32 {
-    (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2])
+    #[cfg(vesper_port)]
+    {
+        crate::port::color_channels_hex(c[0], c[1], c[2])
+    }
+    #[cfg(not(vesper_port))]
+    {
+        (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2])
+    }
 }
 
 /// sRGB transfer function: encoded `0..=1` to linear light.
