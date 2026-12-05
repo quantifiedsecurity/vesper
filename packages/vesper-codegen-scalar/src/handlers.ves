@@ -28,6 +28,13 @@ use super::body::{
     OWNED_SLOT_SIZE, STRING_HEADER_BYTES, STRING_SLOT_TREE_WORDS, grow_set, inline_site_in
 };
 use super::fields::{NODE_STR};
+use super::refusals::{
+    HANDLE_ALIAS, HANDLE_BODY_GRAPH, HANDLE_CAPTURE, HANDLE_CLAUSE, HANDLE_MOVE, HANDLE_NO_ROW,
+    HANDLE_NESTED_BLOCKS, HANDLE_NESTED_GRAPH, HANDLE_NESTED_HOMES, HANDLE_NESTED_LAYOUT,
+    HANDLE_NESTED_LOCAL, HANDLE_NESTED_RESULT, HANDLE_NESTED_SHAPE, HANDLE_NESTED_VALUE,
+    HANDLE_NESTED_VIEWS, HANDLE_RAISE_GRAPH, HANDLE_RESULT, HANDLE_RETURN_GRAPH, HANDLE_SHAPE,
+    HANDLE_SHARED, WHY_HANDLE, WHY_NONE, why_of
+};
 use super::splits::{splits_new};
 
 // The first word of the facts: "HANDLERS" in ASCII (`HANDLER_FACTS`).
@@ -659,7 +666,7 @@ impl Gen {
         inout o: ChunkSeq[u64]
     ) -> bool {
         if fi == NO_GRAPH || fi >= self.program.fn_count() {
-            return false;
+            return self.handle_refused(HANDLE_NESTED_GRAPH);
         }
         let saved_fi = self.fi;
         self.fi = fi;
@@ -699,11 +706,11 @@ impl Gen {
         let f = self.program.function(fi);
         let mut h = self.body_header(f);
         if !h.plain || f.bc == 0 || !self.body_no_trailer(f) {
-            return false;
+            return self.handle_refused(HANDLE_NESTED_SHAPE);
         }
         let rl = self.body_lane(h.result);
         if rl == 0 || self.body_never(h.result) {
-            return false;
+            return self.handle_refused(HANDLE_NESTED_RESULT);
         }
         // A raise goes to a handler in scope or the function's own exits.
         let mut fails: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -739,11 +746,11 @@ impl Gen {
         }
         o.push(rl);
         if !self.body_nested_views(fi, inout o) {
-            return false;
+            return self.handle_refused(HANDLE_NESTED_VIEWS);
         }
         o.push(f.bc);
         if !self.body_field_homes(f, in h, inout o) {
-            return false;
+            return self.handle_refused(HANDLE_NESTED_HOMES);
         }
         o.push(h.lname.len());
         let homed = self.body_homed(f);
@@ -758,7 +765,7 @@ impl Gen {
             // level (the `raise` clause's bound error, a struct the handled
             // body binds, #2829).
             if lane == 0 {
-                return false;
+                return self.handle_refused(HANDLE_NESTED_LOCAL);
             }
             o.push(name);
             o.push(lane);
@@ -812,18 +819,18 @@ impl Gen {
             // its storage's address as at the top level.
             let lane = self.body_lane(n32(u64_at(in h.vty, k)));
             if lane == 0 {
-                return false;
+                return self.handle_refused(HANDLE_NESTED_VALUE);
             }
             o.push(lane);
         }
         if !self.body_layout(in h, f, inout o) {
-            return false;
+            return self.handle_refused(HANDLE_NESTED_LAYOUT);
         }
         let slots = self.call_slots(fi, base);
         let blocks_ok = self.body_blocks(in h, f, in slots, inout builtin_calls, inout o);
         swap(inout merged, inout self.drops);
         if !blocks_ok {
-            return false;
+            return self.handle_refused(HANDLE_NESTED_BLOCKS);
         }
         true
     }
@@ -833,14 +840,22 @@ impl Gen {
     // once before they start, as `[count, then each view's words]` in
     // `graph_views`' layout. The walk drops a nested graph's entry hoists
     // (`header_hoists` is filtered by `return_to`), so only the preheader
-    // views are kept; a graph with an entry hoist through a struct field, or
-    // any hoist `graph_views` refuses, stays with the walk.
+    // views are kept; a graph other than a handler's with an entry hoist
+    // through a struct field, or any hoist `graph_views` refuses, stays with
+    // the walk.
     fn body_nested_views(inout self, fi: u64, inout o: ChunkSeq[u64]) -> bool {
         let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let hoist = graph_views(inout self.ctx, in self.program, fi, inout rows);
         if hoist != HOIST_NONE {
             return false;
         }
+        // A handler's graph belongs to a function that handles effects, and
+        // the walk marks no invariant root (`invariant_roots`) in such a
+        // function: it drops every entry hoist of the graph, the field ones
+        // too (`header_hoists`' retain under `return_to`).
+        let handler_graph = self.ctx
+            .names
+            .has_prefix(self.program.function(fi).name, in HANDLER_GRAPH_PREFIX.as_bytes());
         let mut kept: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut count: u64 = 0;
         let mut k: u64 = 1;
@@ -853,7 +868,7 @@ impl Gen {
             if (word & PREHEADER_VIEW) != 0 {
                 kept.extend(in rows[k..end]);
                 count = inc(count);
-            } else if ((word >> VIEW_STEPS_SHIFT) & VIEW_STEPS_MASK) != 0 {
+            } else if ((word >> VIEW_STEPS_SHIFT) & VIEW_STEPS_MASK) != 0 && !handler_graph {
                 // An entry hoist through a struct field: the walk keeps it
                 // only for an invariant root, which this plan does not model.
                 return false;
@@ -894,7 +909,7 @@ impl Gen {
         inout extra: ChunkSeq[u64]
     ) -> bool {
         if row == 0 {
-            return false;
+            return self.handle_refused(HANDLE_NO_ROW);
         }
         let r = self.handler(wrapping_sub(row, 1));
         let ops_s = self.ops;
@@ -909,14 +924,14 @@ impl Gen {
             || (r.ret_kind != PATTERN_WILD && r.ret_kind != PATTERN_BIND)
             || r.op_n != SLICE_OPS
         {
-            return false;
+            return self.handle_refused(HANDLE_SHAPE);
         }
         let op = self.handler_op(r.op_a);
         if !self.ctx.names.spells(op.name, in "raise".as_bytes())
             || op.pat_n != RAISE_PATTERNS
             || op.graph == NO_GRAPH
         {
-            return false;
+            return self.handle_refused(HANDLE_CLAUSE);
         }
         let err_kind = u64_at(in self.handlers.pats, op.pat_a);
         let err_name = u64_at(in self.handlers.pats, add(op.pat_a, RAISE_ERR_NAME));
@@ -925,12 +940,12 @@ impl Gen {
         if (err_kind != PATTERN_WILD && err_kind != PATTERN_BIND)
             || (cont_kind != PATTERN_WILD && cont_kind != PATTERN_BIND)
         {
-            return false;
+            return self.handle_refused(HANDLE_CLAUSE);
         }
         // The body shares the storage of a whole sequence moved into it.
         // The enclosing graph excludes that sequence from its drop slots.
         if self.program.op(i.a) != 0 {
-            return false;
+            return self.handle_refused(HANDLE_SHARED);
         }
         let na = self.program.op(add(i.a, HANDLE_ALIASES));
         let moves = self.handler_moves_at(i);
@@ -941,12 +956,12 @@ impl Gen {
                 || self.program.path(self.program.op(inc(at))).n != 0
                 || !self.body_seq_type(self.body_local_type(in h, local))
             {
-                return false;
+                return self.handle_refused(HANDLE_MOVE);
             }
         }
         let lane = self.body_lane(i.ty);
         if lane == 0 {
-            return false;
+            return self.handle_refused(HANDLE_RESULT);
         }
         extra.push(lane);
         extra.push(self.body_kind(i.ty));
@@ -961,7 +976,7 @@ impl Gen {
             let outer_name = self.program.op(inc(at));
             let local = self.body_local(in h, outer_name);
             if local == NONE64 {
-                return false;
+                return self.handle_refused(HANDLE_ALIAS);
             }
             extra.push(name);
             extra.push(local);
@@ -981,7 +996,7 @@ impl Gen {
                     let t = self.body_local_type(in h, u64_at(in alias_locals, j));
                     let l = self.body_lane(t);
                     if l == 0 {
-                        return false;
+                        return self.handle_refused(HANDLE_CAPTURE);
                     }
                     let size = if l == LANE_PRODUCT {
                         self.body_product_size(t)
@@ -989,7 +1004,7 @@ impl Gen {
                         0
                     };
                     if l == LANE_PRODUCT && size == 0 {
-                        return false;
+                        return self.handle_refused(HANDLE_CAPTURE);
                     }
                     captures.push(name);
                     captures.push(self.body_kind(t) | wrapping_shl_u64(size, CAPTURE_SIZE_SHIFT));
@@ -1019,7 +1034,7 @@ impl Gen {
         let ok = self.body_nested(op.graph, op_base, in h, inout builtin_calls, inout extra);
         self.bound_cont = outer_cont;
         if !ok {
-            return false;
+            return self.handle_refused(HANDLE_RAISE_GRAPH);
         }
         // The handled body, with this handler in scope.
         let handled = self.handled_type(r);
@@ -1033,13 +1048,22 @@ impl Gen {
         swap(inout body_drops, inout self.drops);
         let popped = self.hstack.pop();
         if !ok {
-            return false;
+            return self.handle_refused(HANDLE_BODY_GRAPH);
         }
         // The `return` clause.
         if !self.body_nested(r.ret_graph, ret_base, in h, inout builtin_calls, inout extra) {
-            return false;
+            return self.handle_refused(HANDLE_RETURN_GRAPH);
         }
         true
+    }
+
+    // Refuses the `Handle` instruction for `detail` (a `HANDLE_*` reason)
+    // unless a nested graph already named a more specific one: false.
+    fn handle_refused(inout self, detail: u64) -> bool {
+        if self.why == WHY_NONE {
+            self.why = why_of(WHY_HANDLE, detail);
+        }
+        false
     }
 }
 

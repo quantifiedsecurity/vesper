@@ -36,9 +36,13 @@ use @vesper/codegen-aggregates::homes::{
     FIELD_HOME_WORDS, PLACE_HOME_WORDS, SPLIT_LEAF_WORDS, SPLIT_LOCAL_WORDS
 };
 use super::{Gen};
+use super::refusals::{
+    SPLIT_CALL_CALLEE, SPLIT_CALL_INOUT, SPLIT_CALL_SINK, SPLIT_LEAF_LANE, SPLIT_LEAF_PATH,
+    SPLIT_NO_LOCAL, SPLIT_ORDER, WHY_SPLIT_LOCAL, why_of
+};
 use super::body::{
     CALL_ARGS, CALL_ARG_ROOT_OFFSET, CALL_ARG_WORDS, Header, INST_ICONST, LANE_F32, LANE_F64,
-    LANE_I128, LANE_I64, LANE_PRODUCT, PASS_IN, PASS_INOUT, READ_PASS, WORD_BYTES
+    LANE_I128, LANE_I64, LANE_PRODUCT, PASS_IN, PASS_INOUT, PASS_SINK, READ_PASS, WORD_BYTES
 };
 
 const NONE64: u64 = 18446744073709551615;
@@ -109,8 +113,14 @@ fn has(in list: ChunkSeq[u64], x: u64) -> bool {
 }
 
 impl Gen {
-    // The current function's split locals into `self.sp`; false when the
-    // plan cannot model them.
+    // Refuses the split locals for `detail` (a `SPLIT_*` reason): false.
+    fn split_refused(inout self, detail: u64) -> bool {
+        self.why = why_of(WHY_SPLIT_LOCAL, detail);
+        false
+    }
+
+    // The current function's split locals into `self.sp`; false, with the
+    // reason in `self.why`, when the plan cannot model them.
     fn body_splits(inout self, f: FnRow, in h: Header) -> bool {
         self.sp = splits_new();
         for _ in 0..h.lname.len() {
@@ -128,8 +138,11 @@ impl Gen {
             let leaves = u64_at(in self.splits, inc(at));
             at = add(at, SPLIT_LOCAL_WORDS);
             // Leaves are numbered in the locals' (name) order.
-            if k == NONE64 || (s != 0 && k <= last) {
-                return false;
+            if k == NONE64 {
+                return self.split_refused(SPLIT_NO_LOCAL);
+            }
+            if s != 0 && k <= last {
+                return self.split_refused(SPLIT_ORDER);
             }
             last = k;
             let ok = self.sp.slot.try_set(k, s);
@@ -148,11 +161,11 @@ impl Gen {
                 let mut offs: ChunkSeq[u64] = ChunkSeq::new[u64]();
                 let ty = self.body_field_offsets(local_ty, in path, inout offs);
                 if ty == NONE32 {
-                    return false;
+                    return self.split_refused(SPLIT_LEAF_PATH);
                 }
                 let lane = self.body_lane(ty);
                 if lane != LANE_I64 && lane != LANE_F32 && lane != LANE_F64 && lane != LANE_I128 {
-                    return false;
+                    return self.split_refused(SPLIT_LEAF_LANE);
                 }
                 let mut off: u64 = 0;
                 for j in 0..offs.len() {
@@ -181,7 +194,13 @@ impl Gen {
         for j in 0..wrapping_mul(np, PLACE_HOME_WORDS) {
             self.sp.placed.push(u64_at(in self.splits, add(inc(at), j)));
         }
-        n == 0 || self.body_split_uses_ok(f, in h)
+        if n != 0 {
+            let refused = self.body_split_uses_ok(f, in h);
+            if refused != 0 {
+                return self.split_refused(refused);
+            }
+        }
+        true
     }
 
     // The field homes into the plan's header `o`: their count, then each
@@ -290,8 +309,9 @@ impl Gen {
     // Whether the walk lowers every use of the split locals as the plan
     // models it: a call takes one only by value (`plain_call` and
     // `call_function_into` read an `in` place argument's value; any other
-    // callee reads its place).
-    fn body_split_uses_ok(inout self, f: FnRow, in h: Header) -> bool {
+    // callee reads its place; a direct one also takes a `sink` argument). 0
+    // when it does, else the `SPLIT_*` reason.
+    fn body_split_uses_ok(inout self, f: FnRow, in h: Header) -> u64 {
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
@@ -308,15 +328,27 @@ impl Gen {
                         let root = self.program.op(add(base, CALL_ARG_ROOT_OFFSET));
                         if root != 0
                             && self.split_of(self.body_local(in h, wrapping_sub(root, 1))) != NONE64
-                            && (!(direct || foreign) || self.program.op(base) != PASS_IN)
                         {
-                            return false;
+                            if !(direct || foreign) {
+                                return SPLIT_CALL_CALLEE;
+                            }
+                            let pass = self.program.op(base);
+                            if pass == PASS_INOUT {
+                                return SPLIT_CALL_INOUT;
+                            }
+                            // A direct callee takes the local's words from the
+                            // read's fresh storage by `sink` as by `in`
+                            // (`Op::Read` takes `split_read` for both); a
+                            // foreign call reads only an `in` word field.
+                            if pass != PASS_IN && (foreign || pass != PASS_SINK) {
+                                return SPLIT_CALL_SINK;
+                            }
                         }
                     }
                 }
             }
         }
-        true
+        0
     }
 
     // The leaves of split `s` under field path `fields` (contiguous, in
