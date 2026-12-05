@@ -488,7 +488,7 @@ fn regression_bp_bounds_match_exact_u128_division() {
             let up = candidate >= baseline;
             let magnitude = u128::from(candidate.abs_diff(baseline)) * BP_SCALE_CHECK;
             let q = magnitude / u128::from(baseline);
-            let exact = magnitude % u128::from(baseline) == 0;
+            let exact = magnitude.is_multiple_of(u128::from(baseline));
             let down = q as i128;
             let away = if exact { down } else { down + 1 };
             let expected = if up {

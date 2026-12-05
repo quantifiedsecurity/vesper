@@ -802,6 +802,8 @@ impl<'s> Model<'s> {
             w: vv(b.w),
         };
         let bodies64: Vec<Body<f64>> = bodies.iter().map(val).collect();
+        // `i` also names the body to `dynamic` and the scene.
+        #[allow(clippy::needless_range_loop)]
         for i in 0..n {
             if !self.dynamic(i) {
                 continue;

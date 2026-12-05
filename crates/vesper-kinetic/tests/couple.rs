@@ -2,6 +2,8 @@
 //! box supported by a jelly, momentum conservation in free flight,
 //! determinism across thread counts and typed errors.
 
+#![allow(clippy::needless_range_loop)]
+
 use vesper_kinetic::rigid::{
     ColliderShape, RigidBody, RigidCollider, RigidConfig, RigidMaterial, RigidWorld,
     box_inv_inertia,

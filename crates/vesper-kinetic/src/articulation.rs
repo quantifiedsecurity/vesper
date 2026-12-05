@@ -656,7 +656,10 @@ impl Articulation {
             if !ic.iter().all(|r| finite_v(*r)) {
                 return Err(bad("inertia must be finite"));
             }
+            // `a` and `b` index the matrix and its transpose.
+            #[allow(clippy::needless_range_loop)]
             for a in 0..3 {
+                #[allow(clippy::needless_range_loop)]
                 for b in 0..3 {
                     if ic[a][b] != ic[b][a] {
                         return Err(bad("inertia must be symmetric"));
@@ -911,6 +914,8 @@ impl Articulation {
                 let add_pa = sc.x.force_back(pa);
                 let ps = &mut self.scratch[p];
                 for r in 0..6 {
+                    // `c` indexes both 6x6 matrices.
+                    #[allow(clippy::needless_range_loop)]
                     for c in 0..6 {
                         ps.ia[r][c] += add_ia[r][c];
                     }

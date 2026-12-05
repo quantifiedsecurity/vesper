@@ -4444,8 +4444,12 @@ fn vesper_inline_isa_callees_match() {
         );
         let ran = if cross() { 0 } else { 2 };
         assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        // The floor is 0 until the inline arm lands (#5108); the check
+        // stays so that raising the constant enforces it.
+        #[allow(clippy::absurd_extreme_comparisons)]
+        let enough = emitted >= MIN_INLINE_ISA_EMITTED;
         assert!(
-            emitted >= MIN_INLINE_ISA_EMITTED,
+            enough,
             "only {emitted} inline_isa functions came from Vesper"
         );
         assert!(total.is_clean(), "{}", total.summary());
