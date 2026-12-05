@@ -21,13 +21,11 @@
 // count and the call words (an instance without a lowered graph has no
 // calls); or `REFUSED` where the Rust compile stops before the walk.
 
-use @vesper/check-data::util::{
-    add, inc, n32, stage2_heap_mark, stage2_heap_reset, stage2_heap_swap, u32_at, u64_at, w
-};
+use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, Types, default_type, substitute};
 use @vesper/check-data::world::{World};
-use @vesper/check-data::input::{Ctx, Reader, read_ctx};
+use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-layout::{L_PRODUCT, L_SCALAR, Layouts, layout_of, layouts_new};
 use @vesper/place-ir::{FnRow, Program, read_program_sized};
 use @vesper/place-ir::codes::{Op};
@@ -1561,41 +1559,14 @@ pub fn call_words_nested_bytes(in bytes: Slice[u8], in nested: Slice[u64]) -> Ch
             continue;
         }
         o.push(task.found.insts.len());
-        // Stage 2's heap frees nothing on its own: an instance's call words
-        // are set past a mark, and the heap is reset to it when the instance
-        // left nothing behind but words in `o`'s reserved room (its scratch
-        // was 0.4 MB for each of a compiler-sized program's 16445 instances).
-        // The records the pass writes are first moved into a hole reserved
-        // here, whose halves alternate so that a move never overwrites the
-        // records it reads (`respine_calls`).
-        let mut freeing = stage2_heap_mark() != 0;
-        let mut o_room: u64 = 0;
-        let mut hole: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let mut hole_end: u64 = 0;
-        let mut half: u64 = 0;
-        if freeing {
-            o.reserve(CALL_WORDS_RESERVE);
-            o_room = add(o.len(), CALL_WORDS_RESERVE);
-            hole.reserve(wrapping_mul(CALL_HOLE_HALF_BYTES, CALL_HOLE_HALVES));
-            hole_end = stage2_heap_mark();
-        }
         for i in 0..task.found.insts.len() {
             let x = task.found.inst(i);
-            if freeing && add(o.len(), CALL_WORDS_AHEAD) > o_room {
-                o.reserve(CALL_WORDS_RESERVE);
-                o_room = add(o.len(), CALL_WORDS_RESERVE);
-            }
             o.push(i);
             let g = u64_at(in graph_of, w(x.name));
             if g == 0 {
                 o.push(0);
                 continue;
             }
-            let names_before = c.names.len();
-            let types_before = c.types.size();
-            let rows_before = ls.rows();
-            let peak_before = ls.peak();
-            let mark = stage2_heap_mark();
             let vars = task.found.vars_of(x);
             let own_nested = nested_of(in nested, in nested_at, wrapping_sub(g, 1));
             graph_calls(
@@ -1613,48 +1584,9 @@ pub fn call_words_nested_bytes(in bytes: Slice[u8], in nested: Slice[u64]) -> Ch
                 in own_nested.as_slice(),
                 inout o
             );
-            if freeing
-                && o.len() <= o_room
-                && c.names.len() == names_before
-                && c.types.size() == types_before
-                && ls.rows() == rows_before
-                && ls.peak() == peak_before
-            {
-                let at = wrapping_sub(
-                    hole_end,
-                    wrapping_mul(wrapping_sub(CALL_HOLE_HALVES, half), CALL_HOLE_HALF_BYTES)
-                );
-                let outside = stage2_heap_swap(at);
-                respine_calls(inout c, inout ls);
-                let rebuilt = stage2_heap_swap(outside);
-                freeing = rebuilt <= add(at, CALL_HOLE_HALF_BYTES);
-                stage2_heap_reset(mark);
-                half = wrapping_sub(1, half);
-            }
         }
     }
     o
-}
-
-// Room kept ahead in the call words, so that the heap an instance allocated
-// can be freed after it: the words a pass adds between top-ups.
-const CALL_WORDS_RESERVE: u64 = 1048576;
-const CALL_WORDS_AHEAD: u64 = 65536;
-// The hole the records are moved into: two halves, each big enough for them.
-const CALL_HOLE_HALF_BYTES: u64 = 65536;
-const CALL_HOLE_HALVES: u64 = 2;
-
-// Moves the records every instance writes (the context and the layouts) to
-// where the heap is now: Stage 2 copies a record on every write to one of
-// its fields, so after an instance they lie past its mark even when no table
-// grew.
-fn respine_calls(inout c: Ctx, inout ls: Layouts) {
-    let mut tmap: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    swap(inout tmap, inout c.tmap);
-    swap(inout tmap, inout c.tmap);
-    c.names.respine();
-    c.types.respine();
-    ls.respine();
 }
 
 // `codegen_swap::body::VTABLE_WORDS_SHIFT`, `VTABLE_SITE` and
