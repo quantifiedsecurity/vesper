@@ -208,7 +208,10 @@ differentials (also tagged `self_host_codegen`, by the name prefixes in
 `_SELF_HOST_CODEGEN`) run as the `Self-host codegen differentials` check,
 those tagged `self_host_part2` (by the prefixes in `_SELF_HOST_PART2`) as
 `Self-host differentials 2` (#1882), and the rest as `Self-host
-differentials`, each on its own runner. The self-host checks print every
+differentials`, each on its own runner. The tests of `crates/vesper-hybrid` and
+`crates/vesper-cli-tests` (tag `hybrid_tests`) run as `Hybrid driver tests`: they
+wait for the `hybrid_driver` compile and were the tail that took `Test all
+targets` past the hour (#5809). The self-host checks print every
 target's time (`--test_summary=short`); rebalance the two non-codegen checks
 by moving prefixes in `_SELF_HOST_PART2`. The Stage 2 port builder
 differential (`test/stage2_builder`, tagged `stage2_builder`) alone ran past 50

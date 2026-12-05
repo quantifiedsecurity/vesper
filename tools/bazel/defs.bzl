@@ -187,7 +187,8 @@ def vesper_crate(
         copy_test_cwd = [],
         test_size = "medium",
         test_target_compatible_with = {},
-        test_timeouts = {}):
+        test_timeouts = {},
+        all_test_tags = []):
     """Declares the Cargo targets of the workspace member in this package.
 
     Args:
@@ -235,6 +236,8 @@ def vesper_crate(
         `target_compatible_with`, to skip one test on some platforms.
       test_timeouts: map from test target name to a Bazel timeout, such as
         "long". Unlisted tests keep the default determined by their size.
+      all_test_tags: tags for every test of the crate except the `self_host_*`
+        ones, which have check tags of their own.
     """
     pkg = native.package_name()
     if pkg not in PACKAGES:
@@ -351,7 +354,7 @@ def vesper_crate(
         # differentials".
         test_name = label.split("/")[-1]
         self_host = ["self_host"] if test_name.startswith("self_host_") else []
-        label_tags = test_tags.get(label, [])
+        label_tags = test_tags.get(label, []) + ([] if self_host else all_test_tags)
         if self_host and test_name[len("self_host_"):].startswith(_SELF_HOST_CODEGEN):
             self_host.append("self_host_codegen")
         elif self_host and test_name[len("self_host_"):].startswith(_SELF_HOST_PART2):
