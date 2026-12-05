@@ -278,6 +278,19 @@ fn check_case(path: &Path, package: bool, entry: Option<&str>) -> Option<Case> {
     })
 }
 
+/// The corpus file at repository-relative `name` as [`corpus`] holds it,
+/// or loaded from its file when `CHECK_HARNESS_STRIDE` sampled it out, so
+/// a sampled run still compares the few worlds a test pins for an op that
+/// most worlds never reach. `None` when it does not parse and check.
+#[allow(dead_code)]
+pub fn pinned_case(name: &str) -> Option<&'static Case> {
+    if let Some(case) = corpus().iter().find(|c| c.name == name) {
+        return Some(case);
+    }
+    let case = check_case(&repo().join(name), false, None)?;
+    Some(Box::leak(Box::new(case)))
+}
+
 /// Every corpus program that parses and checks with no diagnostics, loaded
 /// once per test binary. Under Bazel the corpus is what the test's data
 /// declares (the root package's files), so its size differs from Cargo's.

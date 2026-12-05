@@ -112,7 +112,21 @@ fn big_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 
 /// Corpus worlds compared at every `step()`: each reaches an op that few
 /// worlds do (`qualify_tag`), so a sampled run still answers every op.
+/// `CHECK_HARNESS_STRIDE` samples the corpus before [`worlds`] sees it, so
+/// [`unsampled_pinned`] loads the ones it dropped.
 const PINNED: [&str; 1] = ["tests/fixtures/native_handlers/widened_function_value.ves"];
+
+/// The pinned worlds the corpus sample left out.
+fn unsampled_pinned() -> Vec<&'static check_harness::Case> {
+    let corpus = check_harness::corpus();
+    PINNED
+        .iter()
+        .filter(|name| !corpus.iter().any(|c| c.name == **name))
+        .map(|name| {
+            check_harness::pinned_case(name).unwrap_or_else(|| panic!("{name} does not check"))
+        })
+        .collect()
+}
 
 /// The corpus worlds with a `main`, every `step()`-th, and the pinned ones.
 fn worlds() -> Vec<&'static check_harness::Case> {
@@ -123,6 +137,7 @@ fn worlds() -> Vec<&'static check_harness::Case> {
         .enumerate()
         .filter(|(i, c)| i % step == 0 || PINNED.contains(&c.name.as_str()))
         .map(|(_, c)| c)
+        .chain(unsampled_pinned())
         .collect()
 }
 

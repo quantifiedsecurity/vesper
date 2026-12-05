@@ -82,10 +82,15 @@ fn big_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 fn worlds() -> &'static [&'static check_harness::Case] {
     static W: OnceLock<Vec<&'static check_harness::Case>> = OnceLock::new();
     W.get_or_init(|| {
+        let pinned = PINNED
+            .iter()
+            .filter_map(|name| check_harness::pinned_case(name));
         check_harness::corpus()
             .iter()
             .filter(|c| c.world.functions.contains_key("main"))
+            .filter(|c| !PINNED.contains(&c.name.as_str()))
             .step_by(step())
+            .chain(pinned)
             // Cheap first: a world whose signatures and bodies never name
             // a sequence or string type cannot need the runtime.
             .filter(|c| {
@@ -107,6 +112,12 @@ fn worlds() -> &'static [&'static check_harness::Case] {
             .collect()
     })
 }
+
+/// Corpus worlds whose objects define the sequence runtime, compared at
+/// every `step()` and even when `CHECK_HARNESS_STRIDE` sampled them out of
+/// the corpus: few worlds do, and the Windows and macOS jobs keep every
+/// fourth file.
+const PINNED: [&str; 1] = ["tests/fixtures/seq/linear_elements.ves"];
 
 fn under_bazel() -> bool {
     std::env::var_os("TEST_SRCDIR").is_some()
