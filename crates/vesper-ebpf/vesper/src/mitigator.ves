@@ -6,6 +6,9 @@
 // after the same length check (a frame shorter than the struct passes).
 
 // `XdpAction` codes (src/wire.rs).
+use self::insn::{AluOp, CallTarget, Endian, Imm64, Insn, JmpOp, Operand, RawInsn, Size, encode};
+use self::program::{MapKind, map_validate};
+
 const XDP_DROP: u64 = 1;
 const XDP_PASS: u64 = 2;
 
@@ -75,4 +78,264 @@ pub fn reference_decision(
         XDP_DROP
     };
     Decision { action: action, counted: true, count: count }
+}
+
+const REG_R0: u8 = 0;
+const REG_R1: u8 = 1;
+const REG_R2: u8 = 2;
+const REG_R3: u8 = 3;
+const REG_R4: u8 = 4;
+const REG_R5: u8 = 5;
+const REG_R6: u8 = 6;
+const REG_R7: u8 = 7;
+const REG_R8: u8 = 8;
+const REG_R9: u8 = 9;
+const REG_R10: u8 = 10;
+
+const COUNTS_MAP_IDX: u64 = 0;
+const ALERTS_MAP_IDX: u64 = 1;
+const COUNT_KEY_SZ: u32 = 4;
+const COUNT_VAL_SZ: u32 = 8;
+const ALERT_SIZE_I32: i32 = 16;
+const KEY_SLOT: i16 = -4;
+const KEY_SLOT_I32: i32 = -4;
+const VALUE_SLOT: i16 = -16;
+const VALUE_SLOT_I32: i32 = -16;
+const BE16_BITS: u8 = 16;
+
+const OFF_XDP_DATA: i16 = 0;
+const OFF_XDP_DATA_END: i16 = 4;
+const OFF_ETH_TYPE: i16 = 12;
+const OFF_VER_IHL: i16 = 14;
+const OFF_VER_IHL_I32: i32 = 14;
+const OFF_PROTO: i16 = 23;
+const OFF_SRC_IPV4: i16 = 26;
+const OFF_TCP_DST_PORT: i16 = 2;
+const OFF_TCP_FLAGS: i16 = 12;
+const OFF_ALERT_SRC_IPV4: i16 = 0;
+const OFF_ALERT_DST_PORT: i16 = 4;
+const OFF_ALERT_TCP_FLAGS: i16 = 6;
+const OFF_ALERT_OBS_PPS: i16 = 8;
+
+const IHL_WORD_SHIFT_I32: i32 = 2;
+const HELPER_MAP_LOOKUP: i32 = 1;
+const HELPER_MAP_UPDATE: i32 = 2;
+const HELPER_RINGBUF_RESERVE: i32 = 131;
+const HELPER_RINGBUF_SUBMIT: i32 = 132;
+const BPF_ANY_I32: i32 = 0;
+const RINGBUF_ADAPTIVE_I32: i32 = 0;
+
+const BUILD_OK: u64 = 0;
+const BUILD_ERR_COUNTS_MAP: u64 = 1;
+const BUILD_ERR_ALERTS_MAP: u64 = 2;
+
+fn emit_insn(inout slots: ChunkSeq[RawInsn], i: Insn) {
+    let enc = encode(i);
+    slots.push(enc.lo);
+    if enc.n > 1 {
+        slots.push(enc.hi);
+    }
+}
+
+fn emit_mov64_reg(inout slots: ChunkSeq[RawInsn], dst: u8, src: u8) {
+    emit_insn(
+        inout slots,
+        Insn::Alu { wide: true, op: AluOp::Mov, dst: dst, src: Operand::Reg(src) }
+    );
+}
+
+fn emit_mov64_imm(inout slots: ChunkSeq[RawInsn], dst: u8, imm: i32) {
+    emit_insn(
+        inout slots,
+        Insn::Alu { wide: true, op: AluOp::Mov, dst: dst, src: Operand::Imm(imm) }
+    );
+}
+
+fn emit_alu64_imm(inout slots: ChunkSeq[RawInsn], op: AluOp, dst: u8, imm: i32) {
+    emit_insn(inout slots, Insn::Alu { wide: true, op: op, dst: dst, src: Operand::Imm(imm) });
+}
+
+fn emit_ldx(inout slots: ChunkSeq[RawInsn], sz: Size, dst: u8, src: u8, off: i16) {
+    emit_insn(
+        inout slots,
+        Insn::Ldx { size: sz, dst: dst, src: src, off: off, sign_extend: false }
+    );
+}
+
+fn emit_stx(inout slots: ChunkSeq[RawInsn], sz: Size, dst: u8, off: i16, src: u8) {
+    emit_insn(inout slots, Insn::Stx { size: sz, dst: dst, src: src, off: off });
+}
+
+fn emit_jcond_reg(inout slots: ChunkSeq[RawInsn], op: JmpOp, dst: u8, src: u8) -> u64 {
+    let at = slots.len();
+    emit_insn(
+        inout slots,
+        Insn::Jcond { wide: true, op: op, dst: dst, src: Operand::Reg(src), off: 0 }
+    );
+    at
+}
+
+fn emit_jcond_imm(inout slots: ChunkSeq[RawInsn], op: JmpOp, dst: u8, imm: i32) -> u64 {
+    let at = slots.len();
+    emit_insn(
+        inout slots,
+        Insn::Jcond { wide: true, op: op, dst: dst, src: Operand::Imm(imm), off: 0 }
+    );
+    at
+}
+
+fn patch_off(inout slots: ChunkSeq[RawInsn], at: u64, target: u64) {
+    let cur = match slots.try_get(at) {
+        Option::Some(r) => r,
+        Option::None => RawInsn { code: 0, dst: 0, src: 0, off: 0, imm: 0 },
+    };
+    let rel = wrapping_sub(target, wrapping_add(at, 1));
+    slots.try_set(
+        at,
+        RawInsn {
+            code: cur.code,
+            dst: cur.dst,
+            src: cur.src,
+            off: wrapping_i16(wrapping_u16(rel)),
+            imm: cur.imm,
+        }
+    );
+}
+
+pub fn build_mitigator(
+    pps_threshold: u64,
+    max_sources: u32,
+    ring_bytes: u32,
+    inout relocs_out: Slice[u64],
+    inout err_code: u64
+) -> ChunkSeq[RawInsn] {
+    let mut slots: ChunkSeq[RawInsn] = ChunkSeq::new[RawInsn]();
+    let v1 = map_validate(
+        "syn_counts",
+        MapKind::PerCpuHash,
+        COUNT_KEY_SZ,
+        COUNT_VAL_SZ,
+        max_sources
+    );
+    if v1 != 0 {
+        err_code = v1;
+        return slots;
+    }
+    let v2 = map_validate("syn_alerts", MapKind::RingBuf, 0, 0, ring_bytes);
+    if v2 != 0 {
+        err_code = wrapping_add(10, v2);
+        return slots;
+    }
+    err_code = BUILD_OK;
+
+    // r2 = data, r3 = data_end
+    emit_ldx(inout slots, Size::W, REG_R2, REG_R1, OFF_XDP_DATA);
+    emit_ldx(inout slots, Size::W, REG_R3, REG_R1, OFF_XDP_DATA_END);
+    emit_mov64_reg(inout slots, REG_R4, REG_R2);
+    emit_alu64_imm(inout slots, AluOp::Add, REG_R4, 54);
+    let p1 = emit_jcond_reg(inout slots, JmpOp::Gt, REG_R4, REG_R3);
+
+    emit_ldx(inout slots, Size::H, REG_R5, REG_R2, OFF_ETH_TYPE);
+    emit_insn(inout slots, Insn::Endian { kind: Endian::ToBe, bits: BE16_BITS, dst: REG_R5 });
+    let p2 = emit_jcond_imm(inout slots, JmpOp::Ne, REG_R5, 2048);
+
+    emit_ldx(inout slots, Size::B, REG_R5, REG_R2, OFF_PROTO);
+    let p3 = emit_jcond_imm(inout slots, JmpOp::Ne, REG_R5, 6);
+
+    emit_ldx(inout slots, Size::B, REG_R5, REG_R2, OFF_VER_IHL);
+    emit_alu64_imm(inout slots, AluOp::And, REG_R5, 15);
+    let p4 = emit_jcond_imm(inout slots, JmpOp::Lt, REG_R5, 5);
+    emit_alu64_imm(inout slots, AluOp::Lsh, REG_R5, IHL_WORD_SHIFT_I32);
+
+    emit_mov64_reg(inout slots, REG_R4, REG_R2);
+    emit_insn(
+        inout slots,
+        Insn::Alu { wide: true, op: AluOp::Add, dst: REG_R4, src: Operand::Reg(REG_R5) }
+    );
+    emit_alu64_imm(inout slots, AluOp::Add, REG_R4, OFF_VER_IHL_I32);
+    emit_mov64_reg(inout slots, REG_R5, REG_R4);
+    emit_alu64_imm(inout slots, AluOp::Add, REG_R5, 20);
+    let p5 = emit_jcond_reg(inout slots, JmpOp::Gt, REG_R5, REG_R3);
+
+    emit_ldx(inout slots, Size::H, REG_R7, REG_R4, OFF_TCP_FLAGS);
+    emit_insn(inout slots, Insn::Endian { kind: Endian::ToBe, bits: BE16_BITS, dst: REG_R7 });
+    emit_alu64_imm(inout slots, AluOp::And, REG_R7, 63);
+    emit_mov64_reg(inout slots, REG_R5, REG_R7);
+    emit_alu64_imm(inout slots, AluOp::And, REG_R5, 18);
+    let p6 = emit_jcond_imm(inout slots, JmpOp::Ne, REG_R5, 2);
+
+    emit_ldx(inout slots, Size::W, REG_R6, REG_R2, OFF_SRC_IPV4);
+    emit_ldx(inout slots, Size::H, REG_R8, REG_R4, OFF_TCP_DST_PORT);
+    emit_stx(inout slots, Size::W, REG_R10, KEY_SLOT, REG_R6);
+
+    let r0_at = slots.len();
+    emit_insn(inout slots, Insn::LdImm64 { dst: REG_R1, imm: Imm64::MapFd(0) });
+    emit_mov64_reg(inout slots, REG_R2, REG_R10);
+    emit_alu64_imm(inout slots, AluOp::Add, REG_R2, KEY_SLOT_I32);
+    emit_insn(inout slots, Insn::Call(CallTarget::Helper(HELPER_MAP_LOOKUP)));
+    let m1 = emit_jcond_imm(inout slots, JmpOp::Eq, REG_R0, 0);
+
+    emit_ldx(inout slots, Size::DW, REG_R9, REG_R0, 0);
+    emit_alu64_imm(inout slots, AluOp::Add, REG_R9, 1);
+    emit_stx(inout slots, Size::DW, REG_R0, 0, REG_R9);
+    let j_have = slots.len();
+    emit_insn(inout slots, Insn::Ja { off: 0 });
+
+    let missing_at = slots.len();
+    patch_off(inout slots, m1, missing_at);
+    emit_mov64_imm(inout slots, REG_R9, 1);
+    emit_stx(inout slots, Size::DW, REG_R10, VALUE_SLOT, REG_R9);
+    let r1_at = slots.len();
+    emit_insn(inout slots, Insn::LdImm64 { dst: REG_R1, imm: Imm64::MapFd(0) });
+    emit_mov64_reg(inout slots, REG_R2, REG_R10);
+    emit_alu64_imm(inout slots, AluOp::Add, REG_R2, KEY_SLOT_I32);
+    emit_mov64_reg(inout slots, REG_R3, REG_R10);
+    emit_alu64_imm(inout slots, AluOp::Add, REG_R3, VALUE_SLOT_I32);
+    emit_mov64_imm(inout slots, REG_R4, BPF_ANY_I32);
+    emit_insn(inout slots, Insn::Call(CallTarget::Helper(HELPER_MAP_UPDATE)));
+
+    let have_at = slots.len();
+    patch_off(inout slots, j_have, have_at);
+    emit_insn(inout slots, Insn::LdImm64 { dst: REG_R1, imm: Imm64::Value(pps_threshold) });
+    let p7 = emit_jcond_reg(inout slots, JmpOp::Le, REG_R9, REG_R1);
+
+    let r2_at = slots.len();
+    emit_insn(inout slots, Insn::LdImm64 { dst: REG_R1, imm: Imm64::MapFd(1) });
+    emit_mov64_imm(inout slots, REG_R2, ALERT_SIZE_I32);
+    emit_mov64_imm(inout slots, REG_R3, 0);
+    emit_insn(inout slots, Insn::Call(CallTarget::Helper(HELPER_RINGBUF_RESERVE)));
+    let ring_null = emit_jcond_imm(inout slots, JmpOp::Eq, REG_R0, 0);
+
+    emit_stx(inout slots, Size::W, REG_R0, OFF_ALERT_SRC_IPV4, REG_R6);
+    emit_stx(inout slots, Size::H, REG_R0, OFF_ALERT_DST_PORT, REG_R8);
+    emit_insn(inout slots, Insn::Endian { kind: Endian::ToBe, bits: BE16_BITS, dst: REG_R7 });
+    emit_stx(inout slots, Size::H, REG_R0, OFF_ALERT_TCP_FLAGS, REG_R7);
+    emit_stx(inout slots, Size::DW, REG_R0, OFF_ALERT_OBS_PPS, REG_R9);
+    emit_mov64_reg(inout slots, REG_R1, REG_R0);
+    emit_mov64_imm(inout slots, REG_R2, RINGBUF_ADAPTIVE_I32);
+    emit_insn(inout slots, Insn::Call(CallTarget::Helper(HELPER_RINGBUF_SUBMIT)));
+
+    let ring_end = slots.len();
+    patch_off(inout slots, ring_null, ring_end);
+    emit_mov64_imm(inout slots, REG_R0, wrapping_i32(wrapping_u32(XDP_DROP)));
+    emit_insn(inout slots, Insn::Exit);
+
+    let pass_at = slots.len();
+    patch_off(inout slots, p1, pass_at);
+    patch_off(inout slots, p2, pass_at);
+    patch_off(inout slots, p3, pass_at);
+    patch_off(inout slots, p4, pass_at);
+    patch_off(inout slots, p5, pass_at);
+    patch_off(inout slots, p6, pass_at);
+    patch_off(inout slots, p7, pass_at);
+    emit_mov64_imm(inout slots, REG_R0, wrapping_i32(wrapping_u32(XDP_PASS)));
+    emit_insn(inout slots, Insn::Exit);
+
+    relocs_out.try_set(0, r0_at);
+    relocs_out.try_set(1, COUNTS_MAP_IDX);
+    relocs_out.try_set(2, r1_at);
+    relocs_out.try_set(3, COUNTS_MAP_IDX);
+    relocs_out.try_set(4, r2_at);
+    relocs_out.try_set(5, ALERTS_MAP_IDX);
+    slots
 }

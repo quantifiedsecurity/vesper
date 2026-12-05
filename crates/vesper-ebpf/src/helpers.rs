@@ -94,6 +94,7 @@ pub const SOCK_TUPLE_IPV6: u32 = 36;
 pub const CURRENT_NETNS: u64 = u64::MAX;
 
 /// `bpf_map_update_elem` flags: create or update, create only, update only.
+#[cfg(any(test, not(vesper_port)))]
 pub(crate) const BPF_ANY: u64 = 0;
 pub(crate) const BPF_NOEXIST: u64 = 1;
 pub(crate) const BPF_EXIST: u64 = 2;

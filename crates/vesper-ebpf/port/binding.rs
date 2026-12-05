@@ -1228,6 +1228,7 @@ unsafe extern "C" {
     fn vesper_ebpf_interp_skb_test_run_class(packet: *mut u64) -> i64;
     fn vesper_ebpf_interp_skb_to_ctx(fields: *mut u64, ctx: *mut u64) -> i64;
     fn vesper_ebpf_interp_task_comm(comm: *mut u64, out: *mut u64) -> i64;
+    fn vesper_ebpf_mitigator_build(pps_threshold: i64, max_sources: i64, ring_bytes: i64, relocs_out: *mut u64, err_code: *mut u64) -> i64;
     fn vesper_ebpf_mitigator_reference_decision(result: *mut u64, packet: *mut u64, prior_count: *mut u64, threshold: i64) -> i64;
     fn vesper_ebpf_program_has_packet(p: *mut u64) -> i64;
     fn vesper_ebpf_program_is_tracing(p: *mut u64) -> i64;
@@ -2043,6 +2044,18 @@ pub fn interp_task_comm(comm: &[u8], out: &mut [u8]) -> () {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(comm, |view_comm| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_ebpf_interp_task_comm(view_comm, view_out) }));
     { let _ = raw; }
+}
+
+/// Calls `mitigator_build` of the Vesper library `ebpf` (`vesper_ebpf_mitigator_build`).
+pub fn mitigator_build(pps_threshold: u64, max_sources: u32, ring_bytes: u32, relocs_out: &mut [u64], err_code: &mut u64) -> Vec<crate::port::vesper__ebpf__insn__RawInsn> {
+    let mut arg_err_code = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*err_code, &mut arg_err_code);
+    // SAFETY: `vesper_ebpf_mitigator_build` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(relocs_out, |view_relocs_out| unsafe { vesper_ebpf_mitigator_build(pps_threshold as i64, max_sources as i64, ring_bytes as i64, view_relocs_out, arg_err_code.as_mut_ptr()) });
+    *err_code = <u64 as Abi>::get(&arg_err_code);
+    unsafe { vesper_port_abi::seq_take::<crate::port::vesper__ebpf__insn__RawInsn>(RUNTIME, raw as u64) }
 }
 
 /// Calls `mitigator_reference_decision` of the Vesper library `ebpf` (`vesper_ebpf_mitigator_reference_decision`).
