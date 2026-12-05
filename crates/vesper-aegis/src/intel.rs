@@ -1173,10 +1173,6 @@ pub fn parse_pck_extensions(cert_der: &[u8]) -> Result<PckExtensions, AttestErro
 
 // ---------------------------------------------------------- evaluation --
 
-pub(crate) fn all_ge(have: &[u8], need: &[u8]) -> bool {
-    crate::port_binding::intel_all_ge(have, need)
-}
-
 fn masked_eq(a: &[u8], b: &[u8], mask: &[u8]) -> bool {
     crate::port_binding::intel_masked_eq(a, b, mask)
 }

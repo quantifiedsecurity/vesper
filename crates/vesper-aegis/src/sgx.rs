@@ -32,9 +32,8 @@ use crate::claims::ct_eq;
 use crate::error::{AttestError, ParseError};
 use crate::intel::{
     ADV_SPAN_WORDS, PckExtensions, QeIdentity, SGX_QE_IDENTITY_ID, SGX_TCB_INFO_ID,
-    TCB_INFO_VERSION, TCB_TYPE, TcbStatus, TdxCollateral, TdxTcbEvaluation, all_ge,
-    check_embedded_root, check_window, collateral, date, evaluate_qe, parse_pck_extensions,
-    push_unique, verify_signed,
+    TCB_INFO_VERSION, TCB_TYPE, TcbStatus, TdxCollateral, TdxTcbEvaluation, check_embedded_root,
+    check_window, collateral, date, evaluate_qe, parse_pck_extensions, push_unique, verify_signed,
 };
 use crate::tdx::{QeReportBody, TdxQuote};
 
@@ -443,7 +442,14 @@ pub fn evaluate_sgx_tcb(
     let level = tcb_info
         .levels
         .iter()
-        .find(|l| all_ge(&pck.sgx_components, &l.sgx_components) && pck.pce_svn >= l.pce_svn)
+        .find(|l| {
+            crate::port_binding::sgx_platform_level_matches(
+                &pck.sgx_components,
+                &l.sgx_components,
+                u64::from(pck.pce_svn),
+                u64::from(l.pce_svn),
+            )
+        })
         .ok_or(AttestError::TcbLevelNotFound {
             what: "SGX platform TCB level",
         })?;
@@ -610,43 +616,109 @@ pub struct SgxEnclavePolicy {
 impl SgxEnclavePolicy {
     /// Judge the enclave report body of a verified quote.
     pub fn check(&self, body: &SgxReportBody) -> Result<(), AttestError> {
+        const POLICY_OK: u64 = 0;
+        const POLICY_NOT_INITTED: u64 = 1;
+        const POLICY_DEBUG_DISALLOWED: u64 = 2;
+        const POLICY_MR_ENCLAVE_MISMATCH: u64 = 3;
+        const POLICY_MR_SIGNER_MISMATCH: u64 = 4;
+        const POLICY_ISV_PROD_ID_MISMATCH: u64 = 5;
+        const POLICY_ISV_SVN_TOO_LOW: u64 = 6;
+        const POLICY_REPORT_DATA_MISMATCH: u64 = 7;
+
+        let code = crate::port_binding::sgx_check_enclave_policy(
+            u64::from(body.attributes[0]),
+            self.allow_debug,
+            self.mr_enclave.is_some(),
+            self.mr_enclave.as_ref().map_or(&[], <[u8; 32]>::as_slice),
+            &body.mr_enclave,
+            self.mr_signer.is_some(),
+            self.mr_signer.as_ref().map_or(&[], <[u8; 32]>::as_slice),
+            &body.mr_signer,
+            self.isv_prod_id.is_some(),
+            u64::from(self.isv_prod_id.unwrap_or(0)),
+            u64::from(body.isv_prod_id),
+            u64::from(self.min_isv_svn),
+            u64::from(body.isv_svn),
+            self.report_data.is_some(),
+            self.report_data.as_ref().map_or(&[], <[u8; 64]>::as_slice),
+            &body.report_data,
+        );
+        match code {
+            POLICY_OK => Ok(()),
+            POLICY_NOT_INITTED => Err(AttestError::BindingMismatch {
+                what: "SGX enclave is not initialized (ATTRIBUTES.INIT clear)",
+            }),
+            POLICY_DEBUG_DISALLOWED => Err(AttestError::BindingMismatch {
+                what: "SGX enclave is a debug enclave",
+            }),
+            POLICY_MR_ENCLAVE_MISMATCH => Err(AttestError::BindingMismatch {
+                what: "SGX MRENCLAVE",
+            }),
+            POLICY_MR_SIGNER_MISMATCH => Err(AttestError::BindingMismatch {
+                what: "SGX MRSIGNER",
+            }),
+            POLICY_ISV_PROD_ID_MISMATCH => Err(AttestError::BindingMismatch {
+                what: "SGX ISVPRODID",
+            }),
+            POLICY_ISV_SVN_TOO_LOW => Err(AttestError::BindingMismatch {
+                what: "SGX ISVSVN below the policy minimum",
+            }),
+            POLICY_REPORT_DATA_MISMATCH => Err(AttestError::BindingMismatch {
+                what: "SGX report data",
+            }),
+            _ => unreachable!("unexpected sgx_check_enclave_policy status {code}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod port_differential {
+    use super::*;
+    use crate::claims::ct_eq;
+    use std::hint::black_box;
+    use vesper_bench::{BenchCase, Invocation, RunConfig, analyze_pairs, run_abba};
+
+    fn rust_check_policy(
+        policy: &SgxEnclavePolicy,
+        body: &SgxReportBody,
+    ) -> Result<(), AttestError> {
         if body.attributes[0] & SGX_FLAGS_INITTED == 0 {
             return Err(AttestError::BindingMismatch {
                 what: "SGX enclave is not initialized (ATTRIBUTES.INIT clear)",
             });
         }
-        if body.is_debug() && !self.allow_debug {
+        if body.is_debug() && !policy.allow_debug {
             return Err(AttestError::BindingMismatch {
                 what: "SGX enclave is a debug enclave",
             });
         }
-        if let Some(m) = &self.mr_enclave
+        if let Some(m) = &policy.mr_enclave
             && !ct_eq(m, &body.mr_enclave)
         {
             return Err(AttestError::BindingMismatch {
                 what: "SGX MRENCLAVE",
             });
         }
-        if let Some(m) = &self.mr_signer
+        if let Some(m) = &policy.mr_signer
             && !ct_eq(m, &body.mr_signer)
         {
             return Err(AttestError::BindingMismatch {
                 what: "SGX MRSIGNER",
             });
         }
-        if let Some(p) = self.isv_prod_id
+        if let Some(p) = policy.isv_prod_id
             && p != body.isv_prod_id
         {
             return Err(AttestError::BindingMismatch {
                 what: "SGX ISVPRODID",
             });
         }
-        if body.isv_svn < self.min_isv_svn {
+        if body.isv_svn < policy.min_isv_svn {
             return Err(AttestError::BindingMismatch {
                 what: "SGX ISVSVN below the policy minimum",
             });
         }
-        if let Some(d) = &self.report_data
+        if let Some(d) = &policy.report_data
             && !ct_eq(d, &body.report_data)
         {
             return Err(AttestError::BindingMismatch {
@@ -654,5 +726,196 @@ impl SgxEnclavePolicy {
             });
         }
         Ok(())
+    }
+
+    fn base_body() -> SgxReportBody {
+        SgxReportBody {
+            cpu_svn: [0u8; 16],
+            misc_select: 0,
+            isv_ext_prod_id: [0u8; 16],
+            attributes: [
+                SGX_FLAGS_INITTED,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+            mr_enclave: [0x11u8; 32],
+            mr_signer: [0x22u8; 32],
+            config_id: [0u8; 64],
+            isv_prod_id: 7,
+            isv_svn: 5,
+            config_svn: 0,
+            isv_family_id: [0u8; 16],
+            report_data: [0x33u8; 64],
+        }
+    }
+
+    #[test]
+    fn sgx_policy_matches_rust_reference() {
+        let pck = [5u8; 16];
+        for idx in 0..16usize {
+            for delta in [0i8, 1] {
+                let mut lvl = [5u8; 16];
+                if delta > 0 {
+                    lvl[idx] = 6;
+                }
+                for (pck_pce, lvl_pce) in [(10u16, 10u16), (9, 10), (11, 10)] {
+                    let rust_ok = pck.iter().zip(lvl).all(|(h, n)| *h >= n) && pck_pce >= lvl_pce;
+                    assert_eq!(
+                        crate::port_binding::sgx_platform_level_matches(
+                            &pck,
+                            &lvl,
+                            u64::from(pck_pce),
+                            u64::from(lvl_pce),
+                        ),
+                        rust_ok
+                    );
+                }
+            }
+        }
+
+        let base_policy = SgxEnclavePolicy {
+            mr_enclave: Some([0x11u8; 32]),
+            mr_signer: Some([0x22u8; 32]),
+            isv_prod_id: Some(7),
+            min_isv_svn: 5,
+            allow_debug: false,
+            report_data: Some([0x33u8; 64]),
+        };
+
+        let mut bodies = vec![base_body()];
+        let mut not_initted = base_body();
+        not_initted.attributes[0] = 0;
+        bodies.push(not_initted);
+
+        let mut debug_body = base_body();
+        debug_body.attributes[0] = SGX_FLAGS_INITTED | SGX_FLAGS_DEBUG;
+        bodies.push(debug_body);
+
+        let mut bad_mr_enclave = base_body();
+        bad_mr_enclave.mr_enclave[31] ^= 1;
+        bodies.push(bad_mr_enclave);
+
+        let mut bad_mr_signer = base_body();
+        bad_mr_signer.mr_signer[0] ^= 1;
+        bodies.push(bad_mr_signer);
+
+        let mut bad_prod = base_body();
+        bad_prod.isv_prod_id = 8;
+        bodies.push(bad_prod);
+
+        let mut low_svn = base_body();
+        low_svn.isv_svn = 4;
+        bodies.push(low_svn);
+
+        let mut bad_report = base_body();
+        bad_report.report_data[63] ^= 1;
+        bodies.push(bad_report);
+
+        for allow_debug in [false, true] {
+            for clear_opts in [false, true] {
+                let mut policy = base_policy.clone();
+                policy.allow_debug = allow_debug;
+                if clear_opts {
+                    policy.mr_enclave = None;
+                    policy.mr_signer = None;
+                    policy.isv_prod_id = None;
+                    policy.report_data = None;
+                }
+                for body in &bodies {
+                    assert_eq!(policy.check(body), rust_check_policy(&policy, body));
+                }
+            }
+        }
+    }
+
+    struct Arm<F: FnMut() -> u64>(F);
+
+    impl<F: FnMut() -> u64> BenchCase for Arm<F> {
+        type Input = ();
+        type Output = u64;
+        type Error = ();
+        fn setup(&mut self, _: Invocation) -> Result<(), ()> {
+            Ok(())
+        }
+        fn run(&mut self, (): ()) -> Result<u64, ()> {
+            Ok((self.0)())
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark; run in release with --ignored --nocapture"]
+    fn abba_sgx_policy() {
+        let rounds = 1_000u64;
+        let body = base_body();
+        let policy = SgxEnclavePolicy {
+            mr_enclave: Some([0x11u8; 32]),
+            mr_signer: Some([0x22u8; 32]),
+            isv_prod_id: Some(7),
+            min_isv_svn: 5,
+            allow_debug: false,
+            report_data: Some([0x33u8; 64]),
+        };
+        let pck = [5u8; 16];
+        let lvl = [4u8; 16];
+
+        let rust_cycle = || {
+            let mut acc = 0u64;
+            for i in 0..rounds {
+                acc ^= u64::from(rust_check_policy(&policy, &body).is_ok());
+                acc ^= u64::from(pck.iter().zip(lvl).all(|(h, n)| *h >= n) && (i % 12) >= 4);
+            }
+            acc
+        };
+        let port_cycle = || {
+            let mut acc = 0u64;
+            for i in 0..rounds {
+                acc ^= u64::from(policy.check(&body).is_ok());
+                acc ^= u64::from(crate::port_binding::sgx_platform_level_matches(
+                    &pck,
+                    &lvl,
+                    i % 12,
+                    4,
+                ));
+            }
+            acc
+        };
+        assert_eq!(rust_cycle(), port_cycle());
+        let run = RunConfig {
+            epochs: 30,
+            warmup_epochs: 2,
+            operations_per_window: 8,
+            max_total_calls: 100_000,
+            max_elapsed_nanos: 600_000_000_000,
+            layout_seed: 1,
+        };
+        let report = run_abba(
+            run,
+            &mut Arm(|| black_box(rust_cycle())),
+            &mut Arm(|| black_box(port_cycle())),
+        )
+        .expect("ABBA run");
+        let pairs = report.pairs();
+        let analysis = analyze_pairs(pairs, 5_000).expect("analysis");
+        if let Some(i) = analysis.interval {
+            println!(
+                "sgx_policy: 95% median interval of Vesper/Rust [{:.3}, {:.3}], {:?}",
+                i.lower.candidate_total() as f64 / i.lower.baseline_total() as f64,
+                i.upper.candidate_total() as f64 / i.upper.baseline_total() as f64,
+                analysis.decision
+            );
+        }
     }
 }

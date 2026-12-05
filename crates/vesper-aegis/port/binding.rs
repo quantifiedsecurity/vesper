@@ -157,7 +157,9 @@ unsafe extern "C" {
     fn vesper_aegis_parse_spki_ec_key(spki: *mut u64, out: *mut u64) -> i64;
     fn vesper_aegis_parse_spki_key_bits(spki: *mut u64, out: *mut u64) -> i64;
     fn vesper_aegis_parse_tdx_tcb_info(b: *mut u64, out: *mut u64, bytes_out: *mut u64, levels_out: *mut u64, comps_out: *mut u64, mods_out: *mut u64, mod_bytes_out: *mut u64, mod_lvls_out: *mut u64, adv_out: *mut u64) -> i64;
+    fn vesper_aegis_sgx_check_enclave_policy(attr0: i64, allow_debug: i64, check_mr_enclave: i64, expected_mr_enclave: *mut u64, body_mr_enclave: *mut u64, check_mr_signer: i64, expected_mr_signer: *mut u64, body_mr_signer: *mut u64, check_isv_prod_id: i64, expected_isv_prod_id: i64, body_isv_prod_id: i64, min_isv_svn: i64, body_isv_svn: i64, check_report_data: i64, expected_report_data: *mut u64, body_report_data: *mut u64) -> i64;
     fn vesper_aegis_sgx_parse(b: *mut u64, mode: i64, w: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_aegis_sgx_platform_level_matches(pck_sgx: *mut u64, lvl_sgx: *mut u64, pck_pce_svn: i64, lvl_pce_svn: i64) -> i64;
     fn vesper_aegis_snp_etcb_parse(b: *mut u64, w: *mut u64, fail: *mut u64) -> i64;
     fn vesper_aegis_snp_parse(b: *mut u64, w: *mut u64, d: *mut u64, fail: *mut u64) -> i64;
     fn vesper_aegis_tdx_parse(b: *mut u64, mode: i64, w: *mut u64, fail: *mut u64) -> i64;
@@ -704,6 +706,15 @@ pub fn parse_tdx_tcb_info(b: &[u8], out: &mut [u64], bytes_out: &mut [u8], level
     raw as u64
 }
 
+/// Calls `sgx_check_enclave_policy` of the Vesper library `aegis` (`vesper_aegis_sgx_check_enclave_policy`).
+pub fn sgx_check_enclave_policy(attr0: u64, allow_debug: bool, check_mr_enclave: bool, expected_mr_enclave: &[u8], body_mr_enclave: &[u8], check_mr_signer: bool, expected_mr_signer: &[u8], body_mr_signer: &[u8], check_isv_prod_id: bool, expected_isv_prod_id: u64, body_isv_prod_id: u64, min_isv_svn: u64, body_isv_svn: u64, check_report_data: bool, expected_report_data: &[u8], body_report_data: &[u8]) -> u64 {
+    // SAFETY: `vesper_aegis_sgx_check_enclave_policy` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(expected_mr_enclave, |view_expected_mr_enclave| vesper_port_abi::with_slice(body_mr_enclave, |view_body_mr_enclave| vesper_port_abi::with_slice(expected_mr_signer, |view_expected_mr_signer| vesper_port_abi::with_slice(body_mr_signer, |view_body_mr_signer| vesper_port_abi::with_slice(expected_report_data, |view_expected_report_data| vesper_port_abi::with_slice(body_report_data, |view_body_report_data| unsafe { vesper_aegis_sgx_check_enclave_policy(attr0 as i64, allow_debug as i64, check_mr_enclave as i64, view_expected_mr_enclave, view_body_mr_enclave, check_mr_signer as i64, view_expected_mr_signer, view_body_mr_signer, check_isv_prod_id as i64, expected_isv_prod_id as i64, body_isv_prod_id as i64, min_isv_svn as i64, body_isv_svn as i64, check_report_data as i64, view_expected_report_data, view_body_report_data) }))))));
+    raw as u64
+}
+
 /// Calls `sgx_parse` of the Vesper library `aegis` (`vesper_aegis_sgx_parse`).
 pub fn sgx_parse(b: &[u8], mode: u64, w: &mut [u64]) -> Result<u64, AErr> {
     let mut fail = [0u64; 6];
@@ -716,6 +727,15 @@ pub fn sgx_parse(b: &[u8], mode: u64, w: &mut [u64]) -> Result<u64, AErr> {
         1 => Err(<AErr as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_aegis_sgx_parse"),
     }
+}
+
+/// Calls `sgx_platform_level_matches` of the Vesper library `aegis` (`vesper_aegis_sgx_platform_level_matches`).
+pub fn sgx_platform_level_matches(pck_sgx: &[u8], lvl_sgx: &[u8], pck_pce_svn: u64, lvl_pce_svn: u64) -> bool {
+    // SAFETY: `vesper_aegis_sgx_platform_level_matches` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(pck_sgx, |view_pck_sgx| vesper_port_abi::with_slice(lvl_sgx, |view_lvl_sgx| unsafe { vesper_aegis_sgx_platform_level_matches(view_pck_sgx, view_lvl_sgx, pck_pce_svn as i64, lvl_pce_svn as i64) }));
+    raw != 0
 }
 
 /// Calls `snp_etcb_parse` of the Vesper library `aegis` (`vesper_aegis_snp_etcb_parse`).
