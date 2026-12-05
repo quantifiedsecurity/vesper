@@ -262,14 +262,16 @@ pub const ANSWER_DIAGNOSTIC: u64 = 1;
 // `trait_call_index`: the call's diagnostic is reported (or, for a receiver
 // type, known); its type is unknown and the function is not skipped.
 pub const TRAIT_REPORTED: u32 = 4294967294;
-// `Ck::queries` rows: the trait call's span, the method symbol, the
-// receiver type and the enclosing function's index.
+// `Ck::queries` rows: the trait call's span, the method symbol (the whole
+// path of a path call), the receiver type, the enclosing function's index
+// and whether the call is a path call (`Trait::method(receiver, ..)`).
 pub const QUERY_START: u64 = 0;
 pub const QUERY_END: u64 = 1;
 pub const QUERY_METHOD: u64 = 2;
 pub const QUERY_RECEIVER: u64 = 3;
 pub const QUERY_ENCLOSING: u64 = 4;
-pub const QUERY_WIDTH: u64 = 5;
+pub const QUERY_PATH: u64 = 5;
+pub const QUERY_WIDTH: u64 = 6;
 // A call row (`Ck::calls`): start, end, variable count.
 const CALL_ROW_COUNT: u64 = 2;
 const CALL_ROW_WIDTH: u64 = 3;
@@ -5571,13 +5573,49 @@ fn call_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         if op != NONE32 {
             return op_call(inout ck, ex, ck.fsig(op));
         }
-        // Other intrinsics, effect operations and trait calls: not ported
-        // yet.
+        if ex.n != 0 && is_path_name(in ck, callee.x) {
+            // `Trait::method(receiver, ..)` or `Model::method(..)`: a trait
+            // call on the first argument's type.
+            let receiver_ty = receiver_type(inout ck, actual_arg(in ck, ex, 0).expr);
+            if !ck.skip && receiver_ty != hole {
+                let index = trait_call_index(
+                    inout ck,
+                    receiver_ty,
+                    callee.x,
+                    ex.start,
+                    ex.end,
+                    true,
+                    true
+                );
+                if index == TRAIT_REPORTED {
+                    return hole;
+                }
+                if index != NONE32 {
+                    return apply(inout ck, ck.fsig(index), ex, NONE32, expected);
+                }
+            }
+        }
+        // Other intrinsics, effect operations and unanswered trait calls.
         ck.skip = true;
         return hole;
     }
     let sig = ck.fsig(callee_index);
     apply(inout ck, sig, ex, NONE32, expected)
+}
+
+// Whether the symbol `name` is a path (`Trait::method`): two colons in a row.
+fn is_path_name(in ck: Ck, name: u32) -> bool {
+    let mut text = ChunkSeq::new[u8]();
+    ck.ctx.names.write(name, inout text);
+    let mut previous_colon = false;
+    for i in 0..text.len() {
+        let colon = u8_at(in text, i) == COLON;
+        if colon && previous_colon {
+            return true;
+        }
+        previous_colon = colon;
+    }
+    false
 }
 
 // Whether the special call `ex` is the fip prelude's `Box::new` or
@@ -5773,7 +5811,7 @@ fn method_call(inout ck: Ck, ex: Ex, callee: Ex, expected: u32) -> u32 {
         inherent
     };
     let method_index = if method_index == NONE32 {
-        trait_call_index(inout ck, receiver_ty, callee.y, ex.start, ex.end, true)
+        trait_call_index(inout ck, receiver_ty, callee.y, ex.start, ex.end, true, false)
     } else {
         method_index
     };
@@ -5789,6 +5827,22 @@ fn method_call(inout ck: Ck, ex: Ex, callee: Ex, expected: u32) -> u32 {
     apply(inout ck, sig, ex, callee.x, expected)
 }
 
+// The world function answering the trait call at `start..end`, or NONE32
+// (no answer, or a diagnostic).
+pub fn answered_function(in ck: Ck, start: u64, end: u64) -> u32 {
+    let answers = ck.answers.len() / ANSWER_WIDTH;
+    for a in 0..answers {
+        let row = wrapping_mul(a, ANSWER_WIDTH);
+        if u64_at(in ck.answers, add(row, ANSWER_START)) == start
+            && u64_at(in ck.answers, add(row, ANSWER_END)) == end
+            && u64_at(in ck.answers, add(row, ANSWER_KIND)) == ANSWER_FUNCTION
+        {
+            return fn_index(in ck, n32(u64_at(in ck.answers, add(row, ANSWER_A))));
+        }
+    }
+    NONE32
+}
+
 // The world function the driver answered the trait call at `start..end`
 // with, or `TRAIT_REPORTED` when the answer is a diagnostic (written at the
 // call when `report`, the call's own typing; a receiver type only learns
@@ -5801,7 +5855,8 @@ pub fn trait_call_index(
     method: u32,
     start: u64,
     end: u64,
-    report: bool
+    report: bool,
+    path: bool
 ) -> u32 {
     let answers = ck.answers.len() / ANSWER_WIDTH;
     for a in 0..answers {
@@ -5824,7 +5879,7 @@ pub fn trait_call_index(
             return TRAIT_REPORTED;
         }
     }
-    if !trait_method(in ck, method) {
+    if !path && !trait_method(in ck, method) {
         return NONE32;
     }
     let queried = ck.queries.len() / QUERY_WIDTH;
@@ -5841,6 +5896,7 @@ pub fn trait_call_index(
     ck.queries.push(w(method));
     ck.queries.push(w(receiver_ty));
     ck.queries.push(w(ck.current));
+    ck.queries.push(if path { 1 } else { 0 });
     NONE32
 }
 
