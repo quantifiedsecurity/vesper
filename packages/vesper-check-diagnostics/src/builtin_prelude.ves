@@ -1,0 +1,1163 @@
+// The builtin `Eq`, `Ord` and `Hash` traits of `pact_frontend::check_lowered_package`
+// (`builtin_traits.rs`), for the Vesper checker (D of #5785, #5843).
+//
+// Rust injects the traits, the scalar, unit and tuple conformances and the
+// derived conformance of every struct that asks for one (`impl Ord for Point {}`
+// or `@derive(Ord)`) into a module that names one of them and declares none of
+// the builtin names (`wanted`), before the declaration pass. Here the same
+// items are text: the fixed prelude is one file of @vesper/preludes, a derived
+// conformance is written from the struct, and both are appended to the
+// module's source so the module is lowered again with its spans in place.
+//
+// `builtins_of` answers one of: the module needs none of it (`NotInjected`,
+// the other gates decide), a derive request fails (`Rejected`, exactly the
+// E0616 rows Rust returns, in its order), or the module and the text of the
+// source it is checked as (`Injected`).
+
+use @vesper/ast::{
+    Ast, AdtNode, BoundNode, ConfNode, EffectDeclNode, FieldNode, GenericNode, ItemNode, TraitNode,
+    TraitRefNode, VariantNode, WhereNode, list_at, list_len, none, type_at
+};
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-collect::{
+    builtin_traits_prelude, may_name_builtins, name_is, name_text,
+    needs_other_frontend_with_builtins, word32
+};
+use @vesper/check-collect::codes::{I_ADT, I_CONFORMANCE, I_EFFECT, I_TRAIT, T_NAMED, T_TUPLE};
+use @vesper-std/arena::{idx_from_raw};
+
+// The traits (`builtin_traits::TRAITS`), by `trait_index`.
+const TRAIT_EQ: u64 = 0;
+const TRAIT_ORD: u64 = 1;
+const TRAIT_HASH: u64 = 2;
+const NO_TRAIT: u64 = 3;
+
+// `GenericNode::bound`.
+const MODE_COPY: u8 = 0;
+const MODE_AFFINE: u8 = 1;
+
+// The shortest and longest tuple with builtin conformances.
+const MIN_TUPLE: u64 = 2;
+const MAX_TUPLE: u64 = 4;
+
+// FNV-1a's offset basis and the helper `Hash` conformances fold with
+// (`builtin_traits::OFFSET`, `HASH_MIX`).
+const HASH_OFFSET: Str = "14695981039346656037";
+const HASH_MIX: Str = "vesper_builtin_hash_mix";
+
+// The struct's `memo_state`: unvisited, not conforming (also while the struct
+// is on the path), conforming.
+const MEMO_NEW: u8 = 0;
+const MEMO_NO: u8 = 1;
+const MEMO_YES: u8 = 2;
+
+const DERIVE_ERROR_CODE: Str = "E0616";
+
+// The failed derive requests, the rows Rust reports: each one's span and its
+// message, a range of `text` ending at `cuts[i]`.
+pub struct DeriveErrors {
+    starts: ChunkSeq[u64],
+    ends: ChunkSeq[u64],
+    cuts: ChunkSeq[u64],
+    text: ChunkSeq[u8]
+}
+
+fn errors_new() -> DeriveErrors {
+    DeriveErrors {
+        starts: ChunkSeq::new[u64](),
+        ends: ChunkSeq::new[u64](),
+        cuts: ChunkSeq::new[u64](),
+        text: ChunkSeq::new[u8]()
+    }
+}
+
+fn add_error(inout e: DeriveErrors, start: u32, end: u32, in message: String) {
+    e.starts.push(widen_u64(start));
+    e.ends.push(widen_u64(end));
+    let bytes = message.as_bytes();
+    e.text.extend(in bytes);
+    e.cuts.push(e.text.len());
+}
+
+// A derived conformance: the span of the request it answers, the struct and
+// the trait.
+copy struct Derived {
+    start: u32,
+    end: u32,
+    adt: u32,
+    which: u64
+}
+
+pub struct Injection {
+    // The module's source with the builtin items after it.
+    text: String,
+    // The request span of each derived conformance, in the order their text
+    // follows the fixed prelude (`start`, `end` pairs).
+    spans: ChunkSeq[u32],
+    // The length of the module's own source: spans from here are builtin.
+    user_len: u64
+}
+
+pub enum Builtins {
+    NotInjected,
+    Rejected(DeriveErrors),
+    Injected(Injection)
+}
+
+// ---------------------------------------------------------------- nodes
+
+fn adt_at(in a: Ast, id: u32) -> AdtNode {
+    a.adts.get_or(
+        idx_from_raw[AdtNode](id),
+        AdtNode {
+            name: none(),
+            mode: 0,
+            generics: none(),
+            variants: none(),
+            is_enum: false,
+            tiled: false,
+            tile_width: 0,
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn conf_at(in a: Ast, id: u32) -> ConfNode {
+    a.confs.get_or(
+        idx_from_raw[ConfNode](id),
+        ConfNode {
+            model: none(),
+            public: false,
+            generics: 0,
+            trait_ref: none(),
+            self_ty: none(),
+            wheres: 0,
+            assoc: 0,
+            methods: 0,
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn item_at(in a: Ast, i: u64) -> ItemNode {
+    a.items.get_or(
+        idx_from_raw[ItemNode](word32(in a.m_items, i)),
+        ItemNode { kind: 0, node: none() }
+    )
+}
+
+fn generic_at(in a: Ast, id: u32) -> GenericNode {
+    a.generics.get_or(
+        idx_from_raw[GenericNode](id),
+        GenericNode { name: none(), bound: MODE_COPY, row: false }
+    )
+}
+
+fn variant_at(in a: Ast, id: u32) -> VariantNode {
+    a.variants.get_or(
+        idx_from_raw[VariantNode](id),
+        VariantNode { name: none(), fields: none(), named: false }
+    )
+}
+
+fn field_at(in a: Ast, id: u32) -> FieldNode {
+    a.fields.get_or(
+        idx_from_raw[FieldNode](id),
+        FieldNode { name: none(), ty: none(), modality: 3, temperature: 0 }
+    )
+}
+
+fn trait_ref_at(in a: Ast, id: u32) -> TraitRefNode {
+    a.trait_refs.get_or(
+        idx_from_raw[TraitRefNode](id),
+        TraitRefNode { package: none(), name: none(), args: 0, start: 0, end: 0 }
+    )
+}
+
+fn where_at(in a: Ast, id: u32) -> WhereNode {
+    a.wheres.get_or(
+        idx_from_raw[WhereNode](id),
+        WhereNode { ty: none(), trait_ref: none(), start: 0, end: 0 }
+    )
+}
+
+// The trait a name spells (`TRAITS`), or `NO_TRAIT`.
+fn trait_index(in a: Ast, sym: u32) -> u64 {
+    if name_is(in a, sym, "Eq") {
+        TRAIT_EQ
+    } else if name_is(in a, sym, "Ord") {
+        TRAIT_ORD
+    } else if name_is(in a, sym, "Hash") {
+        TRAIT_HASH
+    } else {
+        NO_TRAIT
+    }
+}
+
+fn trait_text(which: u64) -> Str {
+    if which == TRAIT_EQ {
+        "Eq"
+    } else if which == TRAIT_ORD {
+        "Ord"
+    } else {
+        "Hash"
+    }
+}
+
+// `BUILTIN_NAMES`: the traits and `Ordering`.
+fn builtin_name(in a: Ast, sym: u32) -> bool {
+    trait_index(in a, sym) != NO_TRAIT || name_is(in a, sym, "Ordering")
+}
+
+// A trait reference with no package that names a builtin trait.
+fn names_builtin_trait(in a: Ast, id: u32) -> bool {
+    let r = trait_ref_at(in a, id);
+    r.package == none() && trait_index(in a, r.name) != NO_TRAIT
+}
+
+// ---------------------------------------------------------------- wanted
+
+// A name `builtin_traits::wanted`'s text scan would find in the items: the
+// type `Ordering`, or a path under one of the traits (`Ord::cmp`). Names and
+// decoded string literals are interned alike, as the scan reads both.
+fn names_hold_builtin(in a: Ast) -> bool {
+    for i in 0..a.names.len() {
+        let sym = wrapping_u32(i);
+        if name_is(in a, sym, "Ordering") {
+            return true;
+        }
+        let text = name_text(in a, sym);
+        let b = text.as_bytes();
+        if starts_with_text(in b, "Eq::")
+            || starts_with_text(in b, "Ord::")
+            || starts_with_text(in b, "Hash::")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn starts_with_text(in hay: Slice[u8], in prefix: Str) -> bool {
+    let p = prefix.as_bytes();
+    if hay.len() < p.len() {
+        return false;
+    }
+    for i in 0..p.len() {
+        if hay.try_get(i) != p.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the module declares a builtin name itself.
+fn declares_builtin(in a: Ast) -> bool {
+    for i in 0..a.m_items.len() {
+        let it = item_at(in a, i);
+        if it.kind == I_ADT && builtin_name(in a, adt_at(in a, it.node).name) {
+            return true;
+        }
+        if it.kind == I_TRAIT {
+            let t = a.traits.get_or(
+                idx_from_raw[TraitNode](it.node),
+                TraitNode {
+                    name: none(),
+                    public: false,
+                    generics: 0,
+                    assoc: 0,
+                    methods: 0,
+                    start: 0,
+                    end: 0
+                }
+            );
+            if builtin_name(in a, t.name) {
+                return true;
+            }
+        }
+        if it.kind == I_EFFECT {
+            let e = a.effect_decls.get_or(
+                idx_from_raw[EffectDeclNode](it.node),
+                EffectDeclNode {
+                    name: none(),
+                    linear: false,
+                    generics: 0,
+                    ops: 0,
+                    start: 0,
+                    end: 0
+                }
+            );
+            if builtin_name(in a, e.name) {
+                return true;
+            }
+        }
+        if it.kind == I_CONFORMANCE {
+            let c = conf_at(in a, it.node);
+            if c.model != none() && builtin_name(in a, c.model) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// `builtin_traits::wanted` over the module the parser produced: the builtin
+// items are injected when it names a builtin trait in a bound or a
+// conformance, or holds a needle, and declares no builtin name.
+fn wanted(in a: Ast) -> bool {
+    if declares_builtin(in a) {
+        return false;
+    }
+    for i in 0..a.m_bounds.len() {
+        let b = a.bounds.get_or(
+            idx_from_raw[BoundNode](word32(in a.m_bounds, i)),
+            BoundNode { param: none(), trait_ref: none(), start: 0, end: 0, owner: none() }
+        );
+        if names_builtin_trait(in a, b.trait_ref) {
+            return true;
+        }
+    }
+    for i in 0..a.m_items.len() {
+        let it = item_at(in a, i);
+        if it.kind != I_CONFORMANCE {
+            continue;
+        }
+        let c = conf_at(in a, it.node);
+        if names_builtin_trait(in a, c.trait_ref) {
+            return true;
+        }
+        for j in 0..list_len(in a, c.wheres) {
+            if names_builtin_trait(in a, where_at(in a, list_at(in a, c.wheres, j)).trait_ref) {
+                return true;
+            }
+        }
+    }
+    names_hold_builtin(in a)
+}
+
+// ---------------------------------------------------------------- types
+
+// Whether `t` is a named or tuple type all the way down: the only types
+// the derive rules (and their messages) are ported for.
+fn plain_type(in a: Ast, t: u32) -> bool {
+    if t == none() {
+        return false;
+    }
+    let n = type_at(in a, t);
+    if n.kind == T_NAMED {
+        for i in 0..list_len(in a, n.b) {
+            if !plain_type(in a, list_at(in a, n.b, i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if n.kind == T_TUPLE {
+        for i in 0..list_len(in a, n.a) {
+            if !plain_type(in a, list_at(in a, n.a, i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn same_type_list(in a: Ast, x: u32, y: u32) -> bool {
+    if list_len(in a, x) != list_len(in a, y) {
+        return false;
+    }
+    for i in 0..list_len(in a, x) {
+        if !same_type(in a, list_at(in a, x, i), list_at(in a, y, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+// Structural equality of two plain types.
+fn same_type(in a: Ast, x: u32, y: u32) -> bool {
+    let p = type_at(in a, x);
+    let q = type_at(in a, y);
+    if p.kind != q.kind {
+        return false;
+    }
+    if p.kind == T_NAMED {
+        return p.a == q.a && same_type_list(in a, p.b, q.b);
+    }
+    if p.kind == T_TUPLE {
+        return same_type_list(in a, p.a, q.a);
+    }
+    false
+}
+
+fn put_type_list(inout text: String, in a: Ast, list: u32) {
+    for i in 0..list_len(in a, list) {
+        if i != 0 {
+            text.push_str(in ", ");
+        }
+        put_type(inout text, in a, list_at(in a, list, i));
+    }
+}
+
+// `Type`'s `Display`.
+fn put_type(inout text: String, in a: Ast, t: u32) {
+    let n = type_at(in a, t);
+    if n.kind == T_NAMED {
+        let name = name_text(in a, n.a);
+        text.push_str(in name.as_str());
+        if list_len(in a, n.b) != 0 {
+            text.push_str(in "[");
+            put_type_list(inout text, in a, n.b);
+            text.push_str(in "]");
+        }
+    } else {
+        text.push_str(in "(");
+        put_type_list(inout text, in a, n.a);
+        text.push_str(in ")");
+    }
+}
+
+// `mentions_name`: whether `t` names `name`.
+fn mentions_name(in a: Ast, t: u32, name: u32) -> bool {
+    let n = type_at(in a, t);
+    if n.kind == T_NAMED {
+        if n.a == name {
+            return true;
+        }
+        for i in 0..list_len(in a, n.b) {
+            if mentions_name(in a, list_at(in a, n.b, i), name) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if n.kind == T_TUPLE {
+        for i in 0..list_len(in a, n.a) {
+            if mentions_name(in a, list_at(in a, n.a, i), name) {
+                return true;
+            }
+        }
+        return false;
+    }
+    true
+}
+
+// ---------------------------------------------------------------- the structs
+
+fn is_scalar(in a: Ast, sym: u32) -> bool {
+    name_is(in a, sym, "u8")
+        || name_is(in a, sym, "u32")
+        || name_is(in a, sym, "u64")
+        || name_is(in a, sym, "i64")
+        || name_is(in a, sym, "bool")
+}
+
+// An empty canonical impl of a builtin trait (`is_request`).
+fn is_request(in a: Ast, c: ConfNode) -> bool {
+    if c.model != none() || list_len(in a, c.methods) != 0 || list_len(in a, c.assoc) != 0 {
+        return false;
+    }
+    let r = trait_ref_at(in a, c.trait_ref);
+    r.package == none() && trait_index(in a, r.name) != NO_TRAIT && list_len(in a, r.args) == 0
+}
+
+// The first variant's fields of a struct.
+fn struct_fields(in a: Ast, adt: AdtNode) -> u32 {
+    variant_at(in a, list_at(in a, adt.variants, 0)).fields
+}
+
+fn has_row_generic(in a: Ast, adt: AdtNode) -> bool {
+    for i in 0..list_len(in a, adt.generics) {
+        if generic_at(in a, list_at(in a, adt.generics, i)).row {
+            return true;
+        }
+    }
+    false
+}
+
+// The derive rules' view of the module: the structs (non-enum, no row
+// generics, by item order), the canonical conformances written with a body,
+// and the requests made so far.
+struct Rules {
+    // `AdtNode` ids of the structs.
+    structs: ChunkSeq[u32],
+    // `ConfNode` ids of the canonical conformances with a body.
+    user: ChunkSeq[u32],
+    // The request per trait and struct that passed the shape check.
+    asked_trait: ChunkSeq[u64],
+    asked_adt: ChunkSeq[u32]
+}
+
+// The index in `rules.structs` of the struct named `name`, or the count.
+fn struct_named(in a: Ast, in rules: Rules, name: u32) -> u64 {
+    for i in 0..rules.structs.len() {
+        if adt_at(in a, word32(in rules.structs, i)).name == name {
+            return i;
+        }
+    }
+    rules.structs.len()
+}
+
+fn asked(in rules: Rules, which: u64, adt: u32) -> bool {
+    for i in 0..rules.asked_trait.len() {
+        if rules.asked_trait.try_get(i) == Option::Some(which)
+            && word32(in rules.asked_adt, i) == adt
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn generic_named(in a: Ast, list: u32, name: u32) -> Option[GenericNode] {
+    for i in 0..list_len(in a, list) {
+        let g = generic_at(in a, list_at(in a, list, i));
+        if g.name == name {
+            return Option::Some(g);
+        }
+    }
+    Option::None
+}
+
+// `user_impl`: whether a canonical impl of trait `which` written with a body
+// covers `ty` (an exact head with the impl's own parameters as arguments, or
+// the same type).
+fn user_impl(in a: Ast, in rules: Rules, which: u64, ty: u32) -> bool {
+    let want = type_at(in a, ty);
+    for i in 0..rules.user.len() {
+        let c = conf_at(in a, word32(in rules.user, i));
+        if trait_index(in a, trait_ref_at(in a, c.trait_ref).name) != which {
+            continue;
+        }
+        let have = type_at(in a, c.self_ty);
+        if have.kind == T_NAMED && want.kind == T_NAMED && have.a == want.a {
+            let mut own = true;
+            for j in 0..list_len(in a, have.b) {
+                let arg = type_at(in a, list_at(in a, have.b, j));
+                let is_param = arg.kind == T_NAMED
+                    && list_len(in a, arg.b) == 0
+                    && match generic_named(in a, c.generics, arg.a)
+                {
+                    Option::Some(_) => true,
+                    Option::None => false,
+                };
+                if !is_param {
+                    own = false;
+                }
+            }
+            if own || same_type(in a, c.self_ty, ty) {
+                return true;
+            }
+        } else if same_type(in a, c.self_ty, ty) {
+            return true;
+        }
+    }
+    false
+}
+
+// `copy_type`: whether `ty` is certainly copy (the tuple conformances bound
+// their elements by `mod copy`), within the generics `generics`.
+fn copy_type(in a: Ast, in rules: Rules, ty: u32, generics: u32) -> bool {
+    let n = type_at(in a, ty);
+    if n.kind == T_NAMED {
+        if list_len(in a, n.b) == 0 {
+            match generic_named(in a, generics, n.a) {
+                Option::Some(g) => return g.bound == MODE_COPY,
+                Option::None => (),
+            }
+        }
+        if is_scalar(in a, n.a) {
+            return true;
+        }
+        let at = struct_named(in a, rules, n.a);
+        if at == rules.structs.len() {
+            return false;
+        }
+        return adt_at(in a, word32(in rules.structs, at)).mode == MODE_COPY;
+    }
+    if n.kind == T_TUPLE {
+        for i in 0..list_len(in a, n.a) {
+            if !copy_type(in a, in rules, list_at(in a, n.a, i), generics) {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn struct_conforms(
+    in a: Ast,
+    in rules: Rules,
+    which: u64,
+    at: u64,
+    inout memo: ChunkSeq[u8]
+) -> bool {
+    if memo.try_get(at) != Option::Some(MEMO_NEW) {
+        return memo.try_get(at) == Option::Some(MEMO_YES);
+    }
+    let _ = memo.try_set(at, MEMO_NO);
+    let adt = adt_at(in a, word32(in rules.structs, at));
+    let fields = struct_fields(in a, adt);
+    let mut ok = true;
+    for i in 0..list_len(in a, fields) {
+        if ok
+            && !type_conforms(
+                in a,
+                in rules,
+                which,
+                field_at(in a, list_at(in a, fields, i)).ty,
+                adt.generics,
+                inout memo
+            )
+        {
+            ok = false;
+        }
+    }
+    let _ = memo.try_set(at, if ok { MEMO_YES } else { MEMO_NO });
+    ok
+}
+
+// `type_conforms`: whether `ty`, written in a declaration with `generics`,
+// conforms to trait `which`.
+fn type_conforms(
+    in a: Ast,
+    in rules: Rules,
+    which: u64,
+    ty: u32,
+    generics: u32,
+    inout memo: ChunkSeq[u8]
+) -> bool {
+    let n = type_at(in a, ty);
+    if n.kind == T_TUPLE {
+        let count = list_len(in a, n.a);
+        if count != 0 && (count < MIN_TUPLE || count > MAX_TUPLE) {
+            return false;
+        }
+        for i in 0..count {
+            let e = list_at(in a, n.a, i);
+            if !copy_type(in a, in rules, e, generics)
+                || !type_conforms(in a, in rules, which, e, generics, inout memo)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    if n.kind != T_NAMED {
+        return false;
+    }
+    if list_len(in a, n.b) == 0 {
+        match generic_named(in a, generics, n.a) {
+            Option::Some(_) => return true,
+            Option::None => (),
+        }
+        if is_scalar(in a, n.a) {
+            return true;
+        }
+    }
+    if user_impl(in a, in rules, which, ty) {
+        return true;
+    }
+    let at = struct_named(in a, rules, n.a);
+    if at == rules.structs.len() {
+        return false;
+    }
+    let adt_id = word32(in rules.structs, at);
+    if !asked(in rules, which, adt_id) {
+        return false;
+    }
+    if !struct_conforms(in a, in rules, which, at, inout memo) {
+        return false;
+    }
+    // A generic struct conforms at these arguments when each argument for a
+    // parameter a field mentions conforms.
+    let adt = adt_at(in a, adt_id);
+    let fields = struct_fields(in a, adt);
+    for i in 0..list_len(in a, adt.generics) {
+        if i >= list_len(in a, n.b) {
+            continue;
+        }
+        let g = generic_at(in a, list_at(in a, adt.generics, i));
+        let mut mentioned = false;
+        for j in 0..list_len(in a, fields) {
+            if mentions_name(in a, field_at(in a, list_at(in a, fields, j)).ty, g.name) {
+                mentioned = true;
+            }
+        }
+        if mentioned
+            && !type_conforms(in a, in rules, which, list_at(in a, n.b, i), generics, inout memo)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------- derivable
+
+// Whether the shape check of a request holds: its type is a struct of the
+// module written with all its parameters in order, and no where clause.
+fn request_target(in a: Ast, in rules: Rules, c: ConfNode) -> u64 {
+    let n = type_at(in a, c.self_ty);
+    if n.kind != T_NAMED || list_len(in a, c.wheres) != 0 {
+        return rules.structs.len();
+    }
+    let at = struct_named(in a, rules, n.a);
+    if at == rules.structs.len() {
+        return at;
+    }
+    let adt = adt_at(in a, word32(in rules.structs, at));
+    let count = list_len(in a, adt.generics);
+    if list_len(in a, n.b) != count || list_len(in a, c.generics) != count {
+        return rules.structs.len();
+    }
+    for i in 0..count {
+        let arg = type_at(in a, list_at(in a, n.b, i));
+        let g = generic_at(in a, list_at(in a, c.generics, i));
+        if arg.kind != T_NAMED || list_len(in a, arg.b) != 0 || arg.a != g.name {
+            return rules.structs.len();
+        }
+    }
+    at
+}
+
+// The result of `derivable`: the errors, else the conformances to derive in
+// `BTreeMap` order (struct name, then request order).
+struct Derivation {
+    errors: DeriveErrors,
+    derived: ChunkSeq[Derived],
+    // The module has something the port does not follow.
+    unsupported: bool
+}
+
+fn no_derived() -> Derived {
+    Derived { start: 0, end: 0, adt: 0, which: 0 }
+}
+
+fn name_before(in a: Ast, x: u32, y: u32) -> bool {
+    let p = name_text(in a, x);
+    let q = name_text(in a, y);
+    let s = p.as_bytes();
+    let t = q.as_bytes();
+    let n = if s.len() < t.len() { s.len() } else { t.len() };
+    for i in 0..n {
+        let u = s.try_get(i).unwrap_or(0);
+        let v = t.try_get(i).unwrap_or(0);
+        if u != v {
+            return u < v;
+        }
+    }
+    s.len() < t.len()
+}
+
+fn derivable(in a: Ast) -> Derivation {
+    let mut rules = Rules {
+        structs: ChunkSeq::new[u32](),
+        user: ChunkSeq::new[u32](),
+        asked_trait: ChunkSeq::new[u64](),
+        asked_adt: ChunkSeq::new[u32]()
+    };
+    let mut result = Derivation {
+        errors: errors_new(),
+        derived: ChunkSeq::new[Derived](),
+        unsupported: false
+    };
+    let mut requests = ChunkSeq::new[u32]();
+    for i in 0..a.m_items.len() {
+        let it = item_at(in a, i);
+        if it.kind == I_ADT {
+            let adt = adt_at(in a, it.node);
+            if !adt.is_enum && !has_row_generic(in a, adt) {
+                if struct_named(in a, in rules, adt.name) != rules.structs.len() {
+                    // A name declared twice: Rust keeps the last.
+                    result.unsupported = true;
+                }
+                rules.structs.push(it.node);
+                let fields = struct_fields(in a, adt);
+                for j in 0..list_len(in a, fields) {
+                    if !plain_type(in a, field_at(in a, list_at(in a, fields, j)).ty) {
+                        result.unsupported = true;
+                    }
+                }
+            }
+        } else if it.kind == I_CONFORMANCE {
+            let c = conf_at(in a, it.node);
+            if c.model != none() {
+                continue;
+            }
+            if !plain_type(in a, c.self_ty) {
+                result.unsupported = true;
+            }
+            let r = trait_ref_at(in a, c.trait_ref);
+            if r.package != none() {
+                continue;
+            }
+            if is_request(in a, c) {
+                requests.push(it.node);
+            } else {
+                rules.user.push(it.node);
+            }
+        }
+    }
+    // The shape of every request first.
+    let mut accepted = ChunkSeq::new[u32]();
+    let mut targets = ChunkSeq::new[u64]();
+    for i in 0..requests.len() {
+        let c = conf_at(in a, word32(in requests, i));
+        let which = trait_index(in a, trait_ref_at(in a, c.trait_ref).name);
+        let at = request_target(in a, in rules, c);
+        if at == rules.structs.len() {
+            let mut message = String::new();
+            let t = trait_text(which);
+            message.push_str(in "an empty `impl ");
+            message.push_str(in t);
+            message.push_str(in " for ");
+            put_type(inout message, in a, c.self_ty);
+            message.push_str(in "` derives ");
+            message.push_str(in t);
+            message.push_str(
+                in ", which needs a struct of this package with all its parameters in order and no where clause (for example `impl[T] "
+            );
+            message.push_str(in t);
+            message.push_str(in " for Pair[T] {}`); write the methods of ");
+            message.push_str(in t);
+            message.push_str(in " otherwise");
+            add_error(inout result.errors, c.start, c.end, in message);
+        } else {
+            accepted.push(word32(in requests, i));
+            targets.push(at);
+            rules.asked_trait.push(which);
+            rules.asked_adt.push(word32(in rules.structs, at));
+        }
+    }
+    // Then every field of every accepted request.
+    let mut passed = ChunkSeq::new[Derived]();
+    for i in 0..accepted.len() {
+        let c = conf_at(in a, word32(in accepted, i));
+        let which = trait_index(in a, trait_ref_at(in a, c.trait_ref).name);
+        let adt_id = word32(in rules.structs, targets.try_get(i).unwrap_or(0));
+        let adt = adt_at(in a, adt_id);
+        let fields = struct_fields(in a, adt);
+        let mut memo = ChunkSeq::new[u8]();
+        memo.resize(rules.structs.len(), MEMO_NEW);
+        let mut bad = list_len(in a, fields);
+        for j in 0..list_len(in a, fields) {
+            if bad == list_len(in a, fields)
+                && !type_conforms(
+                    in a,
+                    in rules,
+                    which,
+                    field_at(in a, list_at(in a, fields, j)).ty,
+                    adt.generics,
+                    inout memo
+                )
+            {
+                bad = j;
+            }
+        }
+        if bad != list_len(in a, fields) {
+            let f = field_at(in a, list_at(in a, fields, bad));
+            let t = trait_text(which);
+            let mut message = String::new();
+            message.push_str(in "cannot derive ");
+            message.push_str(in t);
+            message.push_str(in " for '");
+            let adt_name = name_text(in a, adt.name);
+            message.push_str(in adt_name.as_str());
+            message.push_str(in "': field '");
+            let field_name = name_text(in a, f.name);
+            message.push_str(in field_name.as_str());
+            message.push_str(in "' of type ");
+            put_type(inout message, in a, f.ty);
+            message.push_str(in " does not conform to ");
+            message.push_str(in t);
+            message.push_str(in " (derive or write ");
+            message.push_str(in t);
+            message.push_str(in " for it first)");
+            add_error(inout result.errors, c.start, c.end, in message);
+        } else {
+            passed.push(Derived { start: c.start, end: c.end, adt: adt_id, which: which });
+        }
+    }
+    // `BTreeMap<name, Vec<(trait, span)>>`: by struct name, requests in order.
+    let mut taken = ChunkSeq::new[u8]();
+    taken.resize(passed.len(), 0);
+    for _ in 0..passed.len() {
+        let mut best = passed.len();
+        for i in 0..passed.len() {
+            if taken.try_get(i) != Option::Some(0) {
+                continue;
+            }
+            let here = passed.try_get(i).unwrap_or(no_derived());
+            if best == passed.len() {
+                best = i;
+            } else {
+                let there = passed.try_get(best).unwrap_or(here);
+                let here_name = adt_at(in a, here.adt).name;
+                let there_name = adt_at(in a, there.adt).name;
+                if name_before(in a, here_name, there_name) {
+                    best = i;
+                }
+            }
+        }
+        if best != passed.len() {
+            let _ = taken.try_set(best, 1);
+            let pick = passed.try_get(best).unwrap_or(no_derived());
+            result.derived.push(pick);
+        }
+    }
+    result
+}
+
+// ---------------------------------------------------------------- derived text
+
+fn put_name(inout text: String, in a: Ast, sym: u32) {
+    let name = name_text(in a, sym);
+    text.push_str(in name.as_str());
+}
+
+// `Name` or `Name[T, U]`.
+fn put_struct_type(inout text: String, in a: Ast, adt: AdtNode) {
+    put_name(inout text, in a, adt.name);
+    if list_len(in a, adt.generics) != 0 {
+        text.push_str(in "[");
+        for i in 0..list_len(in a, adt.generics) {
+            if i != 0 {
+                text.push_str(in ", ");
+            }
+            put_name(inout text, in a, generic_at(in a, list_at(in a, adt.generics, i)).name);
+        }
+        text.push_str(in "]");
+    }
+}
+
+// `[T: mod copy, U]`, the parameters of a conformance with the struct's.
+fn put_generics(inout text: String, in a: Ast, adt: AdtNode) {
+    if list_len(in a, adt.generics) == 0 {
+        return;
+    }
+    text.push_str(in "[");
+    for i in 0..list_len(in a, adt.generics) {
+        if i != 0 {
+            text.push_str(in ", ");
+        }
+        let g = generic_at(in a, list_at(in a, adt.generics, i));
+        put_name(inout text, in a, g.name);
+        if g.bound == MODE_AFFINE {
+            text.push_str(in ": mod affine");
+        } else if g.bound == MODE_COPY {
+            text.push_str(in ": mod copy");
+        }
+    }
+    text.push_str(in "]");
+}
+
+// `where P: Trait, ...` over the parameters some field mentions.
+fn put_wheres(inout text: String, in a: Ast, adt: AdtNode, which: u64) {
+    let fields = struct_fields(in a, adt);
+    let mut first = true;
+    for i in 0..list_len(in a, adt.generics) {
+        let g = generic_at(in a, list_at(in a, adt.generics, i));
+        let mut mentioned = false;
+        for j in 0..list_len(in a, fields) {
+            if mentions_name(in a, field_at(in a, list_at(in a, fields, j)).ty, g.name) {
+                mentioned = true;
+            }
+        }
+        if !mentioned {
+            continue;
+        }
+        if first {
+            text.push_str(in " where ");
+        } else {
+            text.push_str(in ", ");
+        }
+        first = false;
+        put_name(inout text, in a, g.name);
+        text.push_str(in ": ");
+        text.push_str(in trait_text(which));
+    }
+}
+
+// `self.f` or `other.f`.
+fn put_access(inout text: String, in a: Ast, receiver: Str, field: u32) {
+    text.push_str(in receiver);
+    text.push_str(in ".");
+    put_name(inout text, in a, field);
+}
+
+// The source of one derived conformance (`builtin_traits::conformance` with
+// `Access::Fields`), a line of its own.
+fn put_derived(inout text: String, in a: Ast, d: Derived) {
+    let adt = adt_at(in a, d.adt);
+    let fields = struct_fields(in a, adt);
+    let count = list_len(in a, fields);
+    text.push_str(in "impl");
+    put_generics(inout text, in a, adt);
+    text.push_str(in " ");
+    text.push_str(in trait_text(d.which));
+    text.push_str(in " for ");
+    put_struct_type(inout text, in a, adt);
+    put_wheres(inout text, in a, adt, d.which);
+    text.push_str(in " { ");
+    if d.which == TRAIT_EQ {
+        text.push_str(in "fn eq(in self, in other: ");
+        put_struct_type(inout text, in a, adt);
+        text.push_str(in ") -> bool { ");
+        // `if Eq::eq(l, r) { <rest> } else { false }`, first field outermost.
+        for i in 0..count {
+            text.push_str(in "if Eq::eq(");
+            put_access(inout text, in a, "self", field_at(in a, list_at(in a, fields, i)).name);
+            text.push_str(in ", ");
+            put_access(inout text, in a, "other", field_at(in a, list_at(in a, fields, i)).name);
+            text.push_str(in ") { ");
+        }
+        text.push_str(in "true");
+        for _ in 0..count {
+            text.push_str(in " } else { false }");
+        }
+        text.push_str(in " }");
+    } else if d.which == TRAIT_ORD {
+        text.push_str(in "fn cmp(in self, in other: ");
+        put_struct_type(inout text, in a, adt);
+        text.push_str(in ") -> Ordering { ");
+        // `match Ord::cmp(l, r) { Equal => <rest>, unequal => unequal }`, the
+        // last field alone.
+        if count == 0 {
+            text.push_str(in "Equal");
+        }
+        for i in 0..count {
+            let f = field_at(in a, list_at(in a, fields, i)).name;
+            if wrapping_add(i, 1) != count {
+                text.push_str(in "match ");
+            }
+            text.push_str(in "Ord::cmp(");
+            put_access(inout text, in a, "self", f);
+            text.push_str(in ", ");
+            put_access(inout text, in a, "other", f);
+            text.push_str(in ")");
+            if wrapping_add(i, 1) != count {
+                text.push_str(in " { Equal => ");
+            }
+        }
+        for _ in 1..count {
+            text.push_str(in ", unequal => unequal }");
+        }
+        text.push_str(in " }");
+    } else {
+        text.push_str(in "fn hash(in self) -> u64 { ");
+        for _ in 0..count {
+            text.push_str(in HASH_MIX);
+            text.push_str(in "(");
+        }
+        text.push_str(in HASH_OFFSET);
+        for i in 0..count {
+            text.push_str(in ", Hash::hash(");
+            put_access(inout text, in a, "self", field_at(in a, list_at(in a, fields, i)).name);
+            text.push_str(in "))");
+        }
+        text.push_str(in " }");
+    }
+    text.push_str(in " }\n");
+}
+
+// ---------------------------------------------------------------- the entry
+
+// What the builtin prelude means for the module `source`: injected, rejected
+// by a derive request, or not asked for (or outside what is ported).
+pub fn builtins_of(in source: Str) -> Builtins {
+    if !may_name_builtins(in source) {
+        return Builtins::NotInjected;
+    }
+    let a = lower_source(in source).ast;
+    if !wanted(in a) || needs_other_frontend_with_builtins(in source, in a) {
+        return Builtins::NotInjected;
+    }
+    let derivation = derivable(in a);
+    if derivation.errors.starts.len() != 0 {
+        return Builtins::Rejected(derivation.errors);
+    }
+    if derivation.unsupported
+        || a.m_bounds.len() != 0
+        || a.m_model_uses.len() != 0
+        || a.m_uses.len() != 0
+        || a.type_aliases.len() != 0
+        || a.constants.len() != 0
+    {
+        return Builtins::NotInjected;
+    }
+    let mut text = String::new();
+    text.push_str(in source);
+    text.push_str(in "\n");
+    text.push_str(in builtin_traits_prelude());
+    let mut spans = ChunkSeq::new[u32]();
+    for i in 0..derivation.derived.len() {
+        let d = derivation.derived.try_get(i).unwrap_or(no_derived());
+        put_derived(inout text, in a, d);
+        spans.push(d.start);
+        spans.push(d.end);
+    }
+    Builtins::Injected(Injection { text: text, spans: spans, user_len: source.len() })
+}
+
+// ---------------------------------------------------------------- lowering
+
+// `builtin_from` of an injection with no `Ordering` item (never, once the
+// fixed prelude is appended).
+const NO_ITEM: u64 = 18446744073709551615;
+
+// The injected module as lowered: the derive requests removed
+// (`builtin_traits::prelude` strips them) and each derived conformance written
+// at the span of the request it answers. The second answer is the index of the
+// first builtin item among the module's items.
+pub fn lowered_injection(sink lowered: Ast, in spans: ChunkSeq[u32]) -> (Ast, u64) {
+    let mut a = lowered;
+    let mut items = ChunkSeq::new[u32]();
+    let mut builtin_from = NO_ITEM;
+    for i in 0..a.m_items.len() {
+        let id = word32(in a.m_items, i);
+        let it = a.items.get_or(idx_from_raw[ItemNode](id), ItemNode { kind: 0, node: none() });
+        if it.kind == I_CONFORMANCE && is_request(in a, conf_at(in a, it.node)) {
+            continue;
+        }
+        if it.kind == I_ADT
+            && builtin_from == NO_ITEM
+            && name_is(in a, adt_at(in a, it.node).name, "Ordering")
+        {
+            builtin_from = items.len();
+        }
+        items.push(id);
+    }
+    // The derived conformances are the last items, in the order of `spans`.
+    let derived = spans.len() / 2;
+    let first = wrapping_sub(items.len(), derived);
+    for j in 0..derived {
+        let it = a.items.get_or(
+            idx_from_raw[ItemNode](word32(in items, wrapping_add(first, j))),
+            ItemNode { kind: 0, node: none() }
+        );
+        if it.kind != I_CONFORMANCE {
+            continue;
+        }
+        let c = conf_at(in a, it.node);
+        let patched = ConfNode {
+            model: c.model,
+            public: c.public,
+            generics: c.generics,
+            trait_ref: c.trait_ref,
+            self_ty: c.self_ty,
+            wheres: c.wheres,
+            assoc: c.assoc,
+            methods: c.methods,
+            start: word32(in spans, wrapping_mul(j, 2)),
+            end: word32(in spans, wrapping_add(wrapping_mul(j, 2), 1))
+        };
+        let _ = a.confs.set(idx_from_raw[ConfNode](it.node), patched);
+    }
+    a.m_items = items;
+    (a, builtin_from)
+}

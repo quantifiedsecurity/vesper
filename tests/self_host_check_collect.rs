@@ -846,7 +846,7 @@ fn preludes_package_embeds_the_checkers_preludes() {
         }
         files += 1;
     }
-    assert_eq!(files, 9, "one function per prelude file");
+    assert_eq!(files, 10, "one function per prelude file");
     let loaded = vesper::packages::load(&dir).unwrap();
     assert!(loaded.ok(), "{:?}", loaded.diagnostics);
 }

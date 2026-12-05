@@ -154,7 +154,10 @@ pub(super) type Prelude = (Module, Vec<Item>, Vec<Option<Span>>);
 /// Derived conformances: struct name to (trait, request span).
 type Derived = BTreeMap<String, Vec<(&'static str, Span)>>;
 
-fn items(module: &Module, derived: &Derived) -> (Vec<Item>, Vec<Option<Span>>) {
+/// The source of the fixed prelude: `Ordering`, the three traits, the hash
+/// helpers and the scalar, unit and tuple conformances. The Vesper checker
+/// reads the same text from `packages/vesper-preludes`.
+pub(super) fn fixed_source() -> String {
     let mut src = String::new();
     src.push_str("copy enum Ordering { Less, Equal, Greater }\n");
     src.push_str("trait Eq { fn eq(in self, in other: Self) -> bool; }\n");
@@ -223,6 +226,11 @@ fn items(module: &Module, derived: &Derived) -> (Vec<Item>, Vec<Option<Span>>) {
             src.push_str(&conformance(t, &generics, &wheres, &ty, &Access::Tuple(n)));
         }
     }
+    src
+}
+
+fn items(module: &Module, derived: &Derived) -> (Vec<Item>, Vec<Option<Span>>) {
+    let mut src = fixed_source();
     let fixed = crate::parser::parse(&src).module.items.len();
     let mut owners: Vec<Option<Span>> = vec![None; fixed];
     for (adt, traits) in derived {
@@ -610,5 +618,17 @@ fn copy_type(ty: &Type, params: &BTreeMap<&str, Mode>, structs: &BTreeMap<&str, 
             .get(n.as_str())
             .is_some_and(|a| a.mode == Mode::Copy),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The Vesper checker reads the fixed prelude from this file (`@vesper/preludes`).
+    const PRELUDE_FILE: &str =
+        include_str!("../../packages/vesper-preludes/preludes/builtin_traits.ves");
+
+    #[test]
+    fn fixed_prelude_file_matches_the_generated_source() {
+        assert_eq!(super::fixed_source(), PRELUDE_FILE);
     }
 }

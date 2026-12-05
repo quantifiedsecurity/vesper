@@ -3089,3 +3089,113 @@ fn loan_findings_match_rust_or_decline() {
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
+
+/// The sources of [`BUILTIN_TRAIT_SOURCES`] the chain computes (rows or a clean
+/// world): a derive request that fails, an error of its own, or a call every
+/// builtin conformance of which is concrete.
+const MIN_BUILTIN_COMPUTED: usize = 32;
+
+/// Programs that name the builtin `Eq`/`Ord`/`Hash`/`Ordering` (D of #5785):
+/// derive requests that pass and fail, calls on scalars and derived structs,
+/// user conformances beside the builtin ones, and user declarations of the
+/// builtin names. Each matches Rust or declines; none may be called clean when
+/// Rust reports an error.
+const BUILTIN_TRAIT_SOURCES: &[&str] = &[
+    "copy struct Point { x: i64, y: i64 } impl Ord for Point {} fn main() -> i64 { let a = Point { x: 1, y: 2 }; let b = Point { x: 1, y: 3 }; match Ord::cmp(a, b) { Less => 1, _ => 0 } }",
+    "copy struct Point { x: i64, y: i64 } impl Ord for Point {} fn main() -> i64 { let a = Point { x: 1, y: 2 }; let b = Point { x: 1, y: 3 }; match a.cmp(b) { Less => 1, _ => 0 } }",
+    "copy struct Point { x: i64, y: i64 } impl Eq for Point {} fn main() -> bool { let a = Point { x: 1, y: 2 }; a.eq(a) }",
+    "copy struct Point { x: i64, y: i64 } impl Eq for Point {} impl Hash for Point {} fn main() -> u64 { let a = Point { x: 1, y: 2 }; if a.eq(a) { a.hash() } else { 0 } }",
+    "copy struct Point { x: i64, y: i64 } impl Ord for Point {} fn main() -> i64 { let a = Point { x: 1, y: 2 }; Ord::cmp(a, 3) }",
+    "copy struct Point { x: i64, y: i64 } fn main() -> i64 { let a = Point { x: 1, y: 2 }; match Ord::cmp(a, a) { Less => 1, _ => 0 } }",
+    "fn main() -> i64 { let x: u64 = 3; match Ord::cmp(x, true) { Less => 1, _ => 0 } }",
+    "fn main() -> bool { let x: u64 = 3; Eq::eq(x, 4) }",
+    "fn main() -> u64 { Hash::hash(true) }",
+    "fn main() -> u64 { let x: u8 = 3; Hash::hash(x) }",
+    "fn main() -> u64 { let x: i64 = 0 - 3; Hash::hash(x) }",
+    "fn main() -> bool { Eq::eq((), ()) }",
+    "fn f() -> Ordering { Equal } fn main() -> i64 { match f() { Less => 1, _ => 0 } }",
+    "fn f() -> Ordering { Equal } fn main() -> i64 { match f() { Less => 1 } }",
+    "fn main() -> bool { let x: u64 = 3; Eq::eq(x, 4) } fn bad() -> u64 { true }",
+    "copy struct Inner { v: i64 } impl Eq for Inner {} copy struct Outer { inner: Inner } impl Eq for Outer {} fn main() -> bool { let o = Outer { inner: Inner { v: 1 } }; o.eq(o) }",
+    "copy struct Inner { v: i64 } copy struct Outer { inner: Inner } impl Eq for Outer {} fn main() -> bool { true }",
+    "copy struct Reading { at: i64, value: f64 } impl Ord for Reading {} fn main() -> i64 { 0 }",
+    "copy struct P { a: i64 } impl Ord for P {} impl Ord for P {} fn main() -> i64 { 0 }",
+    "copy struct P { a: i64 } impl Ord for P {} impl Ord for P { fn cmp(in self, in other: P) -> Ordering { Equal } } fn main() -> i64 { 0 }",
+    "copy struct P { a: i64 } impl Ord for P { fn cmp(in self, in other: P) -> Ordering { Equal } } fn main() -> i64 { let p = P { a: 1 }; match Ord::cmp(p, p) { Equal => 1, _ => 0 } }",
+    "copy struct P { a: i64 } impl Ord for P { fn cmp(in self, in other: P) -> Ordering { true } } fn main() -> i64 { 0 }",
+    "@derive(Eq, Ord, Hash) copy struct P { a: i64, b: bool } fn main() -> bool { let p = P { a: 1, b: true }; Eq::eq(p, p) }",
+    "@derive(Ord) copy struct P { a: i64, b: f64 } fn main() -> i64 { 0 }",
+    "copy struct Pair[T: mod copy] { a: T, b: T } impl Eq for Pair[i64] {} fn main() -> i64 { 0 }",
+    "copy struct Pair[T: mod copy] { a: T, b: T } impl[T: mod copy] Eq for Pair[T] where T: Eq {} fn main() -> i64 { 0 }",
+    "copy struct Pair[T: mod copy] { a: T, b: T } impl[T: mod copy] Eq for Pair[T] {} fn main() -> i64 { 0 }",
+    "copy struct Pair[T: mod copy, U: mod copy] { a: T, b: U } impl[U: mod copy, T: mod copy] Eq for Pair[T, U] {} fn main() -> i64 { 0 }",
+    "impl Eq for i64 {} fn main() -> i64 { 0 }",
+    "impl Eq for (u8, u8) {} fn main() -> i64 { 0 }",
+    "copy struct A { v: u8 } copy struct B { a: A, w: (u8, u32) } impl Eq for A {} impl Eq for B {} fn main() -> i64 { 0 }",
+    "copy struct A { v: u8 } copy struct B { a: A, w: (u8, u32) } impl Eq for A {} impl Eq for B {} fn main() -> bool { let b = B { a: A { v: 1 }, w: (1, 2) }; Eq::eq(b, b) }",
+    "copy struct A { v: u8 } copy struct B { a: A, w: (u8, u32) } impl Eq for A {} impl Eq for B {} fn main() -> bool { let b = B { a: A { v: 1 }, w: (1, 2) }; b.eq(b) } fn bad() -> u64 { true }",
+    "copy struct A { v: u8 } impl Hash for A {} fn main() -> u64 { let a = A { v: 9 }; a.hash() }",
+    "copy struct E0 { } impl Eq for E0 {} impl Ord for E0 {} impl Hash for E0 {} fn main() -> i64 { 0 }",
+    "copy struct A { v: u8 } impl Eq for A {} fn main() -> bool { let a = A { v: 9 }; let b = a; a.eq(b) }",
+    "struct A { v: String } impl Eq for A { fn eq(in self, in other: A) -> bool { true } } fn main() -> i64 { 0 }",
+    "trait Ord { fn cmp(in self, in other: Self) -> bool; } impl Ord for u64 { fn cmp(in self, in other: u64) -> bool { true } } fn main() -> bool { let x: u64 = 3; x.cmp(4) }",
+    "enum Ordering { Less, More } fn main() -> i64 { 0 }",
+    "copy struct P { a: i64 } impl Ord for P {} fn same(in p: P, in q: P) -> bool { match Ord::cmp(p, q) { Equal => true, _ => false } } fn main() -> bool { let p = P { a: 1 }; same(p, p) }",
+    "fn main() -> i64 { let s = \"Ord::cmp\"; 0 }",
+    "fn main() -> i64 { 0 }",
+];
+
+#[test]
+fn builtin_trait_programs_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in BUILTIN_TRAIT_SOURCES.iter().enumerate() {
+        tally.compare(&format!("builtin source {i}"), source);
+    }
+    tally.report("builtin trait sources");
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    let computed = tally.matched + tally.declined.get(CERTIFIED).copied().unwrap_or(0);
+    assert!(
+        computed >= MIN_BUILTIN_COMPUTED,
+        "{computed} computed: {:?}",
+        tally.declined
+    );
+}
+
+/// The fixtures that use the builtin traits: the derive rejections match Rust
+/// exactly; the rest decline until bounded generics and monomorphization land.
+#[test]
+fn builtin_trait_fixtures_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut valid = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (name, source) in ves_files("tests/fixtures/bounded_generics") {
+        valid.compare(&name, &source);
+    }
+    valid.report("bounded generics fixtures");
+    let mut rejected = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (name, source) in ves_files("tests/fixtures/bounded_generics/reject") {
+        rejected.compare(&name, &source);
+    }
+    rejected.report("rejected bounded generics fixtures");
+    assert_eq!(valid.unparsed + rejected.unparsed, 0);
+    assert!(valid.differ.is_empty(), "{:#?}", valid.differ);
+    assert!(rejected.differ.is_empty(), "{:#?}", rejected.differ);
+    assert!(
+        rejected.matched >= MIN_DERIVE_REJECTS_MATCHED,
+        "{} matched: {:?}",
+        rejected.matched,
+        rejected.declined
+    );
+}
+
+/// `derive_field`, `derive_nested` and `derive_shape`.
+const MIN_DERIVE_REJECTS_MATCHED: usize = 3;

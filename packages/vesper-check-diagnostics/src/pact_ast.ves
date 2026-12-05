@@ -21,11 +21,13 @@ use @vesper/ast::{
 };
 use @vesper/ast::dump::{dump_ast};
 use @vesper/ast::lower::{lower_source};
-use @vesper/check-collect::{name_is, name_text, needs_other_frontend};
+use @vesper/check-collect::{
+    name_is, name_text, needs_other_frontend, needs_other_frontend_with_builtins
+};
 use @vesper/check-data::names::{RECEIVER_IN_MARKER, RECEIVER_INOUT_MARKER, RECEIVER_SINK_MARKER};
 use @vesper/check-data::pack_text;
 use @vesper/check-data::types::TyPass;
-use @vesper/check-data::util::{n32, u32_at, u8_at, w};
+use @vesper/check-data::util::{n32, u32_at, u64_at, u8_at, w};
 use @vesper-std/arena::{idx_from_raw};
 
 // `ItemNode::kind`.
@@ -83,6 +85,8 @@ const PAIR_VALUE: u64 = 1;
 const MODE_LINEAR: u8 = 2;
 // No rewrite of the call at a span.
 const NO_REWRITE: u64 = 18446744073709551615;
+// `pact_pass1_ast`'s `builtin_from` of a module with no builtin prelude.
+pub const NO_BUILTINS: u64 = 18446744073709551615;
 // The module's span end is padded this far before stubs are placed.
 // What `pact_pass1_dump` answers outside the subset.
 const DECLINED_DUMP: Str = "declined";
@@ -1034,12 +1038,17 @@ fn largest_end(in a: Ast) -> u32 {
 // top-level functions, no models, `dyn`, builtin traits or tensors. The
 // traits stay in the module so the typing input still names their methods.
 // `None` outside the subset.
-pub fn pact_pass1_ast(in source: Str, in a: Ast) -> Option[Ast] {
-    if a.m_model_uses.len() != 0 || needs_other_frontend(in source, in a) {
+pub fn pact_pass1_ast(in source: Str, in a: Ast, builtin_from: u64) -> Option[Ast] {
+    let builtins = builtin_from != NO_BUILTINS;
+    if a.m_model_uses.len() != 0
+        || (builtins && needs_other_frontend_with_builtins(in source, in a))
+        || (!builtins && needs_other_frontend(in source, in a))
+    {
         return Option::None;
     }
     let mut traits = ChunkSeq::new[u32]();
     let mut conformances = ChunkSeq::new[u32]();
+    let mut conformance_at = ChunkSeq::new[u64]();
     let mut functions = ChunkSeq::new[u32]();
     for i in 0..a.m_items.len() {
         let item = a.items.get_or(
@@ -1059,6 +1068,7 @@ pub fn pact_pass1_ast(in source: Str, in a: Ast) -> Option[Ast] {
             traits.push(item.node);
         } else if item.kind == ITEM_CONFORMANCE {
             conformances.push(item.node);
+            conformance_at.push(i);
         } else if item.kind == ITEM_FN {
             functions.push(item.node);
         }
@@ -1066,11 +1076,19 @@ pub fn pact_pass1_ast(in source: Str, in a: Ast) -> Option[Ast] {
     if traits.len() == 0 && conformances.len() == 0 && a.m_bounds.len() == 0 {
         return Option::None;
     }
+    // A builtin conformance with parameters or a where clause (the tuples', a
+    // generic struct's) has no generated function here: a call that resolves to
+    // one is left unanswered, which declines the function it is in.
+    let mut kept = ChunkSeq::new[u32]();
     for i in 0..conformances.len() {
-        if !plain_conformance(in a, in traits, u32_at(in conformances, i)) {
+        let id = u32_at(in conformances, i);
+        if plain_conformance(in a, in traits, id) {
+            kept.push(id);
+        } else if !builtins || u64_at(in conformance_at, i) < builtin_from {
             return Option::None;
         }
     }
+    let conformances = kept;
     // The traits bounds name, once each, in name order (`Elaborator::stubs`).
     let mut bound_traits = ChunkSeq::new[u32]();
     for i in 0..a.m_bounds.len() {
@@ -1320,7 +1338,7 @@ fn plain_conformance(in a: Ast, in traits: ChunkSeq[u32], id: u32) -> bool {
 pub fn pact_pass1_text(in source: Str) -> ChunkSeq[u64] {
     let a = lower_source(in source).ast;
     let mut text = ChunkSeq::new[u8]();
-    match pact_pass1_ast(in source, in a) {
+    match pact_pass1_ast(in source, in a, NO_BUILTINS) {
         Option::Some(b) => dump_ast(in without_traits(sink b), inout text),
         Option::None => text.extend(in DECLINED_DUMP.as_bytes()),
     }
@@ -1775,7 +1793,7 @@ pub fn plan_from_comments(inout a: Ast, in source: Str) -> InstancePlan {
 // under the plan the source's comments write, or `declined`.
 pub fn pact_mono_text(in source: Str) -> ChunkSeq[u64] {
     let a = lower_source(in source).ast;
-    match pact_pass1_ast(in source, in a) {
+    match pact_pass1_ast(in source, in a, NO_BUILTINS) {
         Option::Some(b) => {
             let mut b = b;
             let plan = plan_from_comments(inout b, in source);
