@@ -123,11 +123,20 @@ pub fn tier0_fallback(src: &str, reason: FallbackReason) -> Result<Highlight, Ch
 }
 
 fn check_range(src: &str, r: &Range<usize>) -> Result<(), ChromaError> {
-    if r.start > r.end
+    #[cfg(vesper_port)]
+    let ok = crate::port::facts_check_range(
+        r.start as u64,
+        r.end as u64,
+        src.len() as u64,
+        r.start <= src.len() && src.is_char_boundary(r.start),
+        r.end <= src.len() && src.is_char_boundary(r.end),
+    );
+    #[cfg(not(vesper_port))]
+    let ok = !(r.start > r.end
         || r.end > src.len()
         || !src.is_char_boundary(r.start)
-        || !src.is_char_boundary(r.end)
-    {
+        || !src.is_char_boundary(r.end));
+    if !ok {
         return Err(ChromaError::InvalidFact {
             start: r.start,
             end: r.end,
@@ -138,6 +147,19 @@ fn check_range(src: &str, r: &Range<usize>) -> Result<(), ChromaError> {
 
 /// Index of the span that exactly covers `r`, if one does.
 fn exact(spans: &[HighlightSpan], r: &Range<usize>) -> Option<usize> {
+    #[cfg(vesper_port)]
+    {
+        if let (Ok(rs), Ok(re)) = (u32::try_from(r.start), u32::try_from(r.end)) {
+            let starts: Vec<u32> = spans.iter().map(|s| s.start as u32).collect();
+            let ends: Vec<u32> = spans.iter().map(|s| s.end as u32).collect();
+            let idx = crate::port::facts_exact_span(&starts, &ends, rs, re);
+            return if idx == u64::MAX {
+                None
+            } else {
+                Some(idx as usize)
+            };
+        }
+    }
     let i = spans.partition_point(|s| s.start < r.start);
     spans
         .get(i)
@@ -147,6 +169,17 @@ fn exact(spans: &[HighlightSpan], r: &Range<usize>) -> Option<usize> {
 
 /// Indices of the spans lying inside `r`.
 fn inside(spans: &[HighlightSpan], r: &Range<usize>) -> Range<usize> {
+    #[cfg(vesper_port)]
+    {
+        if let (Ok(rs), Ok(re)) = (u32::try_from(r.start), u32::try_from(r.end)) {
+            let starts: Vec<u32> = spans.iter().map(|s| s.start as u32).collect();
+            let ends: Vec<u32> = spans.iter().map(|s| s.end as u32).collect();
+            let mut bounds = [0u64; 2];
+            let ok = crate::port::facts_inside_range(&starts, &ends, rs, re, &mut bounds);
+            debug_assert!(ok);
+            return (bounds[0] as usize)..(bounds[1] as usize);
+        }
+    }
     let a = spans.partition_point(|s| s.start < r.start);
     let b = spans.partition_point(|s| s.end <= r.end);
     a..b.max(a)

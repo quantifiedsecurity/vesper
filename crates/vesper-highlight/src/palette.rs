@@ -44,9 +44,16 @@ impl ThemeSwatch {
     /// colour and the sRGB fallback.
     pub fn fallback_step_error(&self) -> u8 {
         let (computed, _) = self.oklch_srgb();
-        let a = crate::color::hex_channels(computed);
-        let b = crate::color::hex_channels(self.srgb_hex);
-        (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0)
+        #[cfg(vesper_port)]
+        {
+            crate::port::palette_max_channel_diff(computed, self.srgb_hex)
+        }
+        #[cfg(not(vesper_port))]
+        {
+            let a = crate::color::hex_channels(computed);
+            let b = crate::color::hex_channels(self.srgb_hex);
+            (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0)
+        }
     }
 }
 
