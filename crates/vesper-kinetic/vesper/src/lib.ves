@@ -1308,3 +1308,90 @@ pub fn simd_ground_portable(
     }
     active_mask
 }
+
+fn simd_sqrt32(x: f32) -> f32 {
+    nearest_f32(sqrt(widen_f64(x)))
+}
+
+pub fn simd_pair_portable(
+    in pa: Slice[u32],
+    in pb: Slice[u32],
+    in wa: Slice[u32],
+    in wb: Slice[u32],
+    in target: Slice[u32],
+    in alpha: Slice[u32],
+    inequality: u16,
+    inv_h2: u32,
+    inout out_na: Slice[u32],
+    inout out_nb: Slice[u32],
+    inout out_normal: Slice[u32],
+    inout out_sa: Slice[u32],
+    inout out_sb: Slice[u32],
+    inout out_w: Slice[u32],
+) -> u16 {
+    let zero = from_bits_f32(0);
+    let one = from_bits_f32(0x3f800000);
+    let eps = from_bits_f32(SIMD_EPS_BITS);
+    let inv_h2_f = from_bits_f32(inv_h2);
+    let mut active_mask: u16 = 0;
+    let mut bit: u16 = 1;
+    let mut l: u64 = 0;
+    loop {
+        if l >= SIMD_LANES {
+            break;
+        }
+        let i0 = l;
+        let i1 = wrapping_add(16, l);
+        let i2 = wrapping_add(32, l);
+        let pa0 = from_bits_f32(simd_g32(in pa, i0));
+        let pa1 = from_bits_f32(simd_g32(in pa, i1));
+        let pa2 = from_bits_f32(simd_g32(in pa, i2));
+        let pb0 = from_bits_f32(simd_g32(in pb, i0));
+        let pb1 = from_bits_f32(simd_g32(in pb, i1));
+        let pb2 = from_bits_f32(simd_g32(in pb, i2));
+        let mut d0 = pa0 - pb0;
+        let mut d1 = pa1 - pb1;
+        let mut d2 = pa2 - pb2;
+        let mut len = simd_sqrt32(((d0 * d0) + (d1 * d1)) + (d2 * d2));
+        if len <= eps {
+            len = zero;
+            d0 = zero;
+            d1 = one;
+            d2 = zero;
+        }
+        let c = len - from_bits_f32(simd_g32(in target, l));
+        let wa_f = from_bits_f32(simd_g32(in wa, l));
+        let wb_f = from_bits_f32(simd_g32(in wb, l));
+        let w = wa_f + wb_f;
+        let ineq = (inequality & bit) != 0;
+        let active = !(ineq && c >= zero) && w != zero;
+        let alpha_tilde = from_bits_f32(simd_g32(in alpha, l)) * inv_h2_f;
+        let sum = w + alpha_tilde;
+        let denom = if sum > eps { sum } else { eps };
+        let d_lambda = (-c) / denom;
+        let inv_len = if len == zero { one } else { one / len };
+        let sa = wa_f * d_lambda;
+        let sb = wb_f * d_lambda;
+        let n0 = d0 * inv_len;
+        let n1 = d1 * inv_len;
+        let n2 = d2 * inv_len;
+        out_normal.try_set(i0, to_bits_f32(n0));
+        out_normal.try_set(i1, to_bits_f32(n1));
+        out_normal.try_set(i2, to_bits_f32(n2));
+        out_na.try_set(i0, to_bits_f32(pa0 + (sa * n0)));
+        out_na.try_set(i1, to_bits_f32(pa1 + (sa * n1)));
+        out_na.try_set(i2, to_bits_f32(pa2 + (sa * n2)));
+        out_nb.try_set(i0, to_bits_f32(pb0 - (sb * n0)));
+        out_nb.try_set(i1, to_bits_f32(pb1 - (sb * n1)));
+        out_nb.try_set(i2, to_bits_f32(pb2 - (sb * n2)));
+        out_sa.try_set(l, to_bits_f32(sa));
+        out_sb.try_set(l, to_bits_f32(sb));
+        out_w.try_set(l, to_bits_f32(w));
+        if active {
+            active_mask = active_mask | bit;
+        }
+        bit = wrapping_u16(widen_u64(bit) << 1);
+        l = wrapping_add(l, 1);
+    }
+    active_mask
+}

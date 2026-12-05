@@ -21,6 +21,7 @@
 // `!(x > y)` is deliberate: it is also true when `x` is NaN.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
+#[cfg(not(vesper_port))]
 use crate::world::det;
 
 /// Lanes in one constraint batch (one AoSoA tile).
@@ -208,6 +209,57 @@ pub fn solve_ground(
 
 /// The scalar reference: each lane is the scalar `project` sequence.
 fn pair_portable(i: &PairLanes, inv_h2: f32, o: &mut PairSolved) {
+    #[cfg(vesper_port)]
+    {
+        let mut pa = [0u32; 3 * LANES];
+        let mut pb = [0u32; 3 * LANES];
+        for k in 0..3 {
+            for l in 0..LANES {
+                pa[k * LANES + l] = i.pa[k][l].to_bits();
+                pb[k * LANES + l] = i.pb[k][l].to_bits();
+            }
+        }
+        let wa: [u32; LANES] = i.wa.map(f32::to_bits);
+        let wb: [u32; LANES] = i.wb.map(f32::to_bits);
+        let target: [u32; LANES] = i.target.map(f32::to_bits);
+        let alpha: [u32; LANES] = i.alpha.map(f32::to_bits);
+        let mut out_na = [0u32; 3 * LANES];
+        let mut out_nb = [0u32; 3 * LANES];
+        let mut out_normal = [0u32; 3 * LANES];
+        let mut out_sa = [0u32; LANES];
+        let mut out_sb = [0u32; LANES];
+        let mut out_w = [0u32; LANES];
+        o.active = crate::port::simd_pair_portable(
+            &pa,
+            &pb,
+            &wa,
+            &wb,
+            &target,
+            &alpha,
+            i.inequality,
+            inv_h2.to_bits(),
+            &mut out_na,
+            &mut out_nb,
+            &mut out_normal,
+            &mut out_sa,
+            &mut out_sb,
+            &mut out_w,
+        );
+        for k in 0..3 {
+            for l in 0..LANES {
+                let idx = k * LANES + l;
+                o.na[k][l] = f32::from_bits(out_na[idx]);
+                o.nb[k][l] = f32::from_bits(out_nb[idx]);
+                o.normal[k][l] = f32::from_bits(out_normal[idx]);
+            }
+        }
+        for l in 0..LANES {
+            o.sa[l] = f32::from_bits(out_sa[l]);
+            o.sb[l] = f32::from_bits(out_sb[l]);
+            o.w[l] = f32::from_bits(out_w[l]);
+        }
+    }
+    #[cfg(not(vesper_port))]
     for l in 0..LANES {
         let mut d = [
             det::sub(i.pa[0][l], i.pb[0][l]),
