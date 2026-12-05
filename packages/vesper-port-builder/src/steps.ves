@@ -15,7 +15,9 @@
 //    native-lib's error, over it. A request of `PHASED_REQUEST_BYTES` or
 //    more runs native-lib's library IR pipeline as phases, each answer
 //    parked in a file beside the object and the heap reset between them.
-use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset, u64_at};
+use @vesper/check-data::util::{
+    stage2_heap_limit, stage2_heap_mark, stage2_heap_reset, stage2_heap_swap, u64_at
+};
 use @vesper/export-build::{
     DECLINE_NONE, ExportReuse, LibraryFront, Lowered, PackageGraph,
     export_selected_files_discovered, optimize_library_front, stage2_lower_library_front
@@ -305,6 +307,8 @@ const BATCH_VIEW_WORDS_WORD: u64 = 4;
 const NO_TOTAL: u64 = 18446744073709551615;
 const INVALID_BATCH: Str = "invalid generic specialization batch";
 const INVALID_FACTS: Str = "invalid facts answer";
+// What a read of a file takes besides its bytes (its records, the read's garbage).
+const HIGH_READ_SLACK_BYTES: u64 = 16777216;
 // The walk file's header words: where the calls input's foreign facts start and
 // the optimize flag; its program follows.
 const WALK_FILE_WORDS: u64 = 2;
@@ -434,12 +438,21 @@ fn phases_plan(
     in files: PhaseFiles,
     mark: u64
 ) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
-    let facts = phase_facts(in object, in files.walk.as_slice(), in files.facts.as_slice());
+    let (facts, facts_len) = phase_facts(
+        in object,
+        in files.walk.as_slice(),
+        in files.facts.as_slice()
+    );
     stage2_heap_reset(mark);
     if facts != PHASE_DONE {
         return facts;
     }
-    let main = phase_main(in object, in files.facts.as_slice(), in files.main.as_slice());
+    let main = phase_main(
+        in object,
+        in files.facts.as_slice(),
+        in files.main.as_slice(),
+        facts_len
+    );
     stage2_heap_reset(mark);
     if main != PHASE_DONE {
         return main;
@@ -619,40 +632,45 @@ fn phase_facts(
     in object: Slice[u8],
     in walk_path: Slice[u8],
     in facts_path: Slice[u8]
-) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
+) -> (u64, u64) eff [Ffi[StdFs], Ffi[Cranelift]] {
     handle Fail[IoError] in {
         let req = read_path(in object);
         let walk = read_path(in walk_path);
         let (built, head, closing) = library_facts(in req.as_slice(), in walk.as_slice());
         if !built {
             write_path(in object, in closing.as_slice());
-            return OBJECT_FAILED;
+            return (OBJECT_FAILED, 0);
         }
         let program_end = closing.as_slice().try_read_u64_le(0).unwrap_or(0);
         let program_start = wrapping_mul(WALK_FILE_WORDS, WORD_BYTES);
         let program_stop = wrapping_add(program_start, program_end);
         if program_stop < program_start || program_stop > walk.len() {
             write_path(in object, in INVALID_FACTS.as_bytes());
-            return OBJECT_FAILED;
+            return (OBJECT_FAILED, 0);
         }
         write_path(in facts_path, in head.as_slice());
         append_path(in facts_path, in walk[program_start..program_stop]);
         let words_from = WORD_BYTES;
         append_path(in facts_path, in closing[words_from..closing.len()]);
-        PHASE_DONE
+        let facts_len = wrapping_add(
+            head.len(),
+            wrapping_add(program_end, wrapping_sub(closing.len(), WORD_BYTES))
+        );
+        (PHASE_DONE, facts_len)
     } with {
         return v => v,
-        raise(_e, _k) => EXPORT_IO,
+        raise(_e, _k) => (EXPORT_IO, 0),
     }
 }
 
 fn phase_main(
     in object: Slice[u8],
     in facts_path: Slice[u8],
-    in main_path: Slice[u8]
+    in main_path: Slice[u8],
+    facts_len: u64
 ) -> u64 eff [Ffi[StdFs]] {
     handle Fail[IoError] in {
-        let facts = read_path(in facts_path);
+        let facts = read_high(in facts_path, facts_len);
         let answer = executable_main(in facts.as_slice());
         park_answer(in object, in main_path, in answer)
     } with {
@@ -785,4 +803,23 @@ fn phase_object(
         return v => v,
         raise(_e, _k) => EXPORT_IO,
     }
+}
+
+// The facts file's `len` bytes, read into the top of Stage 2's heap: the
+// planner (`executable_main`) parses the program from them into tables that
+// grow up from the heap's low end, and is done with the bytes before those
+// reach the top, so the room they held is the planner's own again, which a
+// read at the low end (under all of its tables) never gives back. Read where
+// the heap's cursor is when the heap is not Stage 2's, or the file would not
+// fit above it.
+fn read_high(in path: Slice[u8], len: u64) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+    let limit = stage2_heap_limit();
+    let size = wrapping_add(len, HIGH_READ_SLACK_BYTES);
+    if limit == 0 || size > limit || wrapping_sub(limit, size) <= stage2_heap_mark() {
+        return read_path(in path);
+    }
+    let outside = stage2_heap_swap(wrapping_sub(limit, size));
+    let bytes = read_path(in path);
+    let _end = stage2_heap_swap(outside);
+    bytes
 }

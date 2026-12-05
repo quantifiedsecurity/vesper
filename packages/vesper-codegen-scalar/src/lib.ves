@@ -2009,6 +2009,16 @@ const VALUE_TYPES_RESERVE: u64 = 65536;
 const HSTACK_RESERVE: u64 = 1024;
 const LAYOUT_ROWS_RESERVE: u64 = 65536;
 
+// How many words a function's body may add to the bodies' words before its
+// heap stops being scratch: the room is topped up ahead of a function (below
+// its heap mark) when less than this is left, so a function that stays within
+// it can be freed. A function that outgrows it keeps its heap, as before.
+const BODY_WORDS_AHEAD: u64 = 262144;
+// On Stage 2 the bodies' words are reserved at once, at about this many per
+// function (a compiler-sized program's average is 2700): a buffer that doubles
+// leaves each smaller one behind in the bump heap.
+const BODY_WORDS_PER_FUNCTION: u64 = 3072;
+
 // What a function's plan or body may leave behind in `Gen`: when these
 // are unchanged (or the plan and value types stay in their reserve), the
 // heap the function allocated is scratch.
@@ -2115,9 +2125,23 @@ fn body_plans_why(sink codegen: Gen, inout whys: ChunkSeq[u64]) -> ChunkSeq[u64]
         layout_rows = keep_layout_room(inout codegen, layout_rows);
         codegen.plan_to.push(codegen.plan.len());
     }
-    r#out.reserve(BODY_WORDS_RESERVE);
-    let mut out_room = BODY_WORDS_RESERVE;
+    let body_room = if freeing {
+        let estimate = wrapping_mul(count, BODY_WORDS_PER_FUNCTION);
+        if estimate > BODY_WORDS_RESERVE {
+            estimate
+        } else {
+            BODY_WORDS_RESERVE
+        }
+    } else {
+        BODY_WORDS_RESERVE
+    };
+    r#out.reserve(body_room);
+    let mut out_room = body_room;
     for func_index in 0..count {
+        if freeing && add(r#out.len(), BODY_WORDS_AHEAD) > out_room {
+            r#out.reserve(BODY_WORDS_RESERVE);
+            out_room = add(r#out.len(), BODY_WORDS_RESERVE);
+        }
         let from = u64_at(in codegen.plan_from, func_index);
         codegen.why = WHY_NONE;
         let before = footprint(in codegen);
