@@ -198,6 +198,74 @@ pub fn stream_receiver_vars(in a: Ast, inout types: Types, method: FnR, ty: u32)
     Option::Some(vars)
 }
 
+// A row-valued type argument is a set of effect instances: the receiver
+// rebuilt from an impl lists its explicit effects before the bound remainder,
+// while the loop source keeps its written order. Compare rows as sets and
+// everything else structurally.
+fn same_stream_receiver(in types: Types, left: u32, right: u32) -> bool {
+    if left == right {
+        return true;
+    }
+    let kind = types.kind(left);
+    if kind != types.kind(right) {
+        return false;
+    }
+    if kind == TyKind::Row {
+        let left_row = types.node(left).r2;
+        let right_row = types.node(right).r2;
+        return types.row(left_row).tail == types.row(right_row).tail
+            && stream_row_covers(in types, left_row, right_row)
+            && stream_row_covers(in types, right_row, left_row);
+    }
+    if (kind != TyKind::Named && kind != TyKind::Tuple)
+        || types.arity(left) != types.arity(right)
+        || (kind == TyKind::Named && types.name(left) != types.name(right))
+    {
+        return false;
+    }
+    for i in 0..types.arity(left) {
+        if !same_stream_receiver(in types, types.arg(left, i), types.arg(right, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether every effect instance of `row_id` is also in `other`.
+fn stream_row_covers(in types: Types, row_id: u32, other: u32) -> bool {
+    let row = types.row(row_id);
+    let candidates = types.row(other);
+    for i in 0..w(row.n) {
+        let effect = types.effect_at(add(w(row.a), i));
+        let mut found = false;
+        for j in 0..w(candidates.n) {
+            let candidate = types.effect_at(add(w(candidates.a), j));
+            if effect.name == candidate.name
+                && effect.label == candidate.label
+                && effect.n == candidate.n
+            {
+                let mut same = true;
+                for k in 0..w(effect.n) {
+                    same = same
+                        && same_stream_receiver(
+                            in types,
+                            u32_at(in types.items, add(w(effect.a), k)),
+                            u32_at(in types.items, add(w(candidate.a), k))
+                        );
+                }
+                if same {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn stream_method(
     in a: Ast,
     in names: Names,
@@ -251,7 +319,9 @@ pub fn stream_method(
         return Option::None;
     }
     if method.generic_count == 0 {
-        return if receiver.ty == ty && types.row(method.effects).tail == 0 {
+        return if same_stream_receiver(in types, receiver.ty, ty)
+            && types.row(method.effects).tail == 0
+        {
             Option::Some(method)
         } else {
             Option::None
@@ -262,7 +332,8 @@ pub fn stream_method(
             Option::Some(vars) => vars,
             Option::None => return Option::None,
         };
-        if substitute(inout types, receiver.ty, in vars) != ty {
+        let rebuilt = substitute(inout types, receiver.ty, in vars);
+        if !same_stream_receiver(in types, rebuilt, ty) {
             return Option::None;
         }
         if target.bound_stub {

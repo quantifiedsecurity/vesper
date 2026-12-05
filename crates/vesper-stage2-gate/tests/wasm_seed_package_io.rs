@@ -4894,6 +4894,99 @@ pub fn main() -> u64 {
     });
 }
 
+// An impl's receiver lists its explicit effects before the bound remainder,
+// while a loop source keeps the row order it was written in. A row-valued type
+// argument is a set, so a loop directly over a concrete adapter whose row is
+// written in another order still lowers its poll (#5895).
+#[test]
+fn stage2_lowers_owned_loops_over_rows_in_any_order() {
+    const PRELUDE: &str = r#"
+effect Audit[T] { fn track(value: T) -> (); }
+effect Pulse { fn tick() -> (); }
+affine struct One[row: eff, T: mod copy, S: mod affine] { source: S }
+affine struct Pulsed[row: eff, S: mod affine] { source: S }
+affine struct Cursor { pending: Option[u64] }
+
+impl EffStream[u64, eff [Emit[u64]]] for Cursor {
+    fn next(inout self) -> Option[u64] eff [Emit[u64]] {
+        let item = replace(inout self.pending, sink Option::None);
+        if item.is_some() { Emit::emit(4); }
+        item
+    }
+}
+
+impl [r: eff, T: mod copy, S: mod affine + EffStream[T, eff r]]
+    EffStream[T, eff [Audit[T] | r]] for One[eff [Audit[T] | r], T, S] {
+    fn next(inout self) -> Option[T] eff [Audit[T] | r] {
+        let item = self.source.next();
+        match item {
+            Option::Some(value) => { Audit::track(value); Option::Some(value) },
+            Option::None => Option::None,
+        }
+    }
+}
+
+impl [r: eff, S: mod affine + EffStream[u64, eff r]]
+    EffStream[u64, eff [Pulse | r]] for Pulsed[eff [Pulse | r], S] {
+    fn next(inout self) -> Option[u64] eff [Pulse | r] {
+        let item = self.source.next();
+        if item.is_some() { Pulse::tick(); }
+        item
+    }
+}
+
+pub fn main() -> u64 {
+    handle Pulse state pulses = 0u64 in {
+        handle Audit[u64] state audit = 0u64 in {
+            handle Emit[u64] state emits = 0u64 in {
+                BODY
+            } with {
+                return (value, tally) => wrapping_add(value, tally),
+                emit(item, tally, resume) => resume((), wrapping_add(tally, item)),
+            }
+        } with {
+            return (value, tally) => wrapping_add(value, tally),
+            track(item, tally, resume) => resume((), wrapping_add(tally, item)),
+        }
+    } with {
+        return (value, tally) => wrapping_add(value, tally),
+        tick(tally, resume) => resume((), wrapping_add(tally, 14)),
+    }
+}
+"#;
+    const SOURCE_ROWS: &[(&str, &str, u64)] = &[
+        (
+            "generator-row-order-explicit-last",
+            "let s: One[eff [Emit[u64], Audit[u64]], u64, Cursor] = One { source: Cursor { pending: Option::Some(12) } };",
+            28,
+        ),
+        (
+            "generator-row-order-pulse-last",
+            "let s: Pulsed[eff [Emit[u64], Pulse], Cursor] = Pulsed { source: Cursor { pending: Option::Some(12) } };",
+            30,
+        ),
+        (
+            "generator-row-order-nested",
+            "let inner: One[eff [Emit[u64], Audit[u64]], u64, Cursor] = One { source: Cursor { pending: Option::Some(12) } }; \
+             let s: Pulsed[eff [Emit[u64], Audit[u64], Pulse], One[eff [Emit[u64], Audit[u64]], u64, Cursor]] = Pulsed { source: inner };",
+            PROBE_OK,
+        ),
+    ];
+    with_large_stack(|| {
+        for (stem, binding, expected) in SOURCE_ROWS {
+            let body = format!(
+                "{binding} let mut sum: u64 = 0; for item in s {{ sum = wrapping_add(sum, item); }} sum"
+            );
+            let component = build_std(stem, &[], &PRELUDE.replace("BODY", &body));
+            assert_eq!(
+                run(&component, &Ctx::default()).unwrap(),
+                *expected,
+                "{stem}"
+            );
+        }
+    });
+}
+
 #[test]
 fn stage2_preserves_open_tails_when_inferring_effect_row_remainders() {
     const SOURCE: &str = r#"
