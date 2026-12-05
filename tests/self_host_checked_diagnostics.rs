@@ -86,6 +86,10 @@ enum Answer {
     Declined(String),
 }
 
+/// A newline inside a message travels as this character, since a row ends at
+/// the first newline.
+const WIRE_NEWLINE: char = '\u{1}';
+
 fn number(s: &str) -> usize {
     s.parse().unwrap_or_else(|_| panic!("not a number: {s:?}"))
 }
@@ -116,7 +120,7 @@ fn vesper(source: &str) -> Answer {
             let code = parts.next().unwrap_or_default().to_string();
             let start = number(parts.next().unwrap_or_default());
             let end = number(parts.next().unwrap_or_default());
-            let message = parts.next().unwrap_or_default().to_string();
+            let message = parts.next().unwrap_or_default().replace(WIRE_NEWLINE, "\n");
             rows.push(Diag {
                 code,
                 message,
@@ -1686,6 +1690,49 @@ fn resolved_conformances_match_rust_or_decline() {
 }
 
 const MIN_RESOLVED_CONFORMANCE_COMPUTED: usize = 17;
+
+/// Named models and `use model` scopes of a trait of bare signatures (D2 of
+/// #5843): Pact resolves each trait call under the models in scope at the call
+/// (the generated `model$Name$method` answers it), and reports the brand and
+/// ambiguity errors itself. Calls the first pass cannot resolve stay with Rust.
+const MODEL_SOURCES: &[&str] = &[
+    "struct Point { x: i64, y: i64 } trait Score { fn score(in self) -> i64; } impl Score for Point { fn score(in self) -> i64 { self.x } } model ByY: Score for Point { fn score(in self) -> i64 { self.y } } fn main() -> i64 { let p = Point { x: 1, y: 2 }; let canonical = p.score(); let chosen = { use model ByY; p.score() }; canonical + chosen }",
+    "struct Point { x: i64, y: i64 } trait Score { fn score(in self) -> i64; } impl Score for Point { fn score(in self) -> i64 { self.x } } model ByX: Score for Point { fn score(in self) -> i64 { self.x } } model ByY: Score for Point { fn score(in self) -> i64 { self.y } } fn main() -> i64 { let p = Point { x: 1, y: 2 }; let a = { use model ByX; let inner = { use model ByY; p.score() }; inner + p.score() }; a + p.score() }",
+    "struct Point { x: i64, y: i64 } trait Score { fn score(in self) -> i64; } impl Score for Point { fn score(in self) -> i64 { self.x } } model ByY: Score for Point { fn score(in self) -> i64 { self.y } } fn main() -> i64 { let p = Point { x: 1, y: 2 }; ByY::score(p) }",
+    "struct Point { x: i64, y: i64 } trait Score { fn score(in self) -> i64; } model ByY: Score for Point { fn score(in self) -> i64 { self.y } } fn main() -> i64 { let p = Point { x: 1, y: 2 }; use model ByY; p.score() }",
+    "struct Point { x: i64, y: i64 } trait Score { fn score(in self) -> i64; } model ByY: Score for Point { fn score(in self) -> i64 { true } } fn main() -> i64 { 0 }",
+    "struct Point { x: i64, y: i64 } trait Score { fn score(in self) -> i64; } impl Score for Point { fn score(in self) -> i64 { self.x } } fn main() -> i64 { let p = Point { x: 1, y: 2 }; use model Missing; p.score() }",
+    "struct Point { x: i64, y: i64 } trait Score { fn score(in self) -> i64; } trait Rank { fn rank(in self) -> i64; } impl Score for Point { fn score(in self) -> i64 { self.x } } model ByY: Rank for Point { fn rank(in self) -> i64 { self.y } } fn main() -> i64 { let p = Point { x: 1, y: 2 }; ByY::score(p) }",
+    "struct Point { x: i64, y: i64 } trait Score { fn score(in self) -> i64; } model ByX: Score for Point { fn score(in self) -> i64 { self.x } } model ByY: Score for Point { fn score(in self) -> i64 { self.y } } fn main() -> i64 { let p = Point { x: 1, y: 2 }; p.score() }",
+    "struct Point { x: i64, y: i64 } struct Other { z: i64 } trait Score { fn score(in self) -> i64; } model ByY: Score for Point { fn score(in self) -> i64 { self.y } } fn main() -> i64 { let o = Other { z: 1 }; ByY::score(o) }",
+    "trait Show { fn show(in self) -> i64; } model Loud: Show for i64 { fn show(in self) -> i64 { self } } fn main() -> i64 { let x: i64 = 5; use model Loud; x.show() }",
+    "trait Show { fn show(in self) -> i64; } model Loud: Show for i64 { fn show(in self) -> i64 { self } } fn main() -> i64 { let x: i64 = 5; x.show() }",
+    "struct Point { x: i64, y: i64 } trait Score { fn score(in self) -> i64; } impl Score for Point { fn score(in self) -> i64 { self.x } } model ByY: Score for Point { fn score(in self) -> i64 { self.y } } model ByY: Score for Point { fn score(in self) -> i64 { self.x } } fn main() -> i64 { 0 }",
+    "struct Point { x: i64, y: i64 } trait Score { fn score(in self) -> i64; } impl Score for Point { fn score(in self) -> i64 { self.x } } model ByY: Score for Point { fn score(in self) -> bool { true } } fn main() -> i64 { 0 }",
+    "struct Point { x: i64, y: i64 } trait Score { fn score(in self) -> i64; } impl Score for Point { fn score(in self) -> i64 { self.x } } model ByY: Score for Point { fn score(in self) -> i64 { self.y } } fn total[T: Score](v: T) -> i64 { v.score() } fn main() -> i64 { let p = Point { x: 1, y: 2 }; use model ByY; total(p) }",
+    "copy struct Secret[T] { v: T } trait Show { fn show(in self) -> i64; } model Hidden: Show for Secret[i64] { fn show(in self) -> i64 { 0 } } fn main() -> i64 { let s = Secret { v: 9 }; use model Hidden; s.show() }",
+    "struct Point { x: i64, y: i64 } trait Score { fn score(in self) -> i64; } impl Score for Point { fn score(in self) -> i64 { self.x } } model ByY: Score for Point { fn score(in self) -> i64 { self.y } } fn main() -> i64 { let p = Point { x: 1, y: 2 }; let a = { use model ByY; 1 }; p.score() }",
+];
+
+/// The model sources the chain computes: no error of Rust's it skips, and every
+/// trait call resolved under the models in scope.
+const MIN_MODEL_COMPUTED: usize = 12;
+
+#[test]
+fn models_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in MODEL_SOURCES.iter().enumerate() {
+        tally.compare(&format!("model {i}"), source);
+    }
+    tally.report("model sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    let computed = tally.matched + tally.declined.get(CERTIFIED).copied().unwrap_or(0);
+    assert!(computed >= MIN_MODEL_COMPUTED, "{computed} computed");
+}
 
 #[test]
 fn plain_conformances_match_rust_or_decline() {

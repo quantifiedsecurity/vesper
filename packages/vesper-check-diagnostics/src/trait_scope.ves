@@ -4,7 +4,8 @@
 // (the first-pass module has no bounds).
 
 use @vesper/ast::{
-    Ast, BoundNode, FnNode, GenericNode, ItemNode, TraitRefNode, list_at, list_len, none
+    Ast, BoundNode, FnNode, GenericNode, ItemNode, ModelUseNode, TraitRefNode, list_at, list_len,
+    none
 };
 use @vesper/check-collect::{name_text};
 use @vesper/check-data::util::{u32_at, u8_at};
@@ -94,4 +95,53 @@ pub fn trait_scope(in a: Ast, in function: ChunkSeq[u8]) -> ResolveEnv {
         return env;
     }
     env
+}
+
+fn model_use_at(in a: Ast, id: u32) -> ModelUseNode {
+    a.model_uses.get_or(
+        idx_from_raw[ModelUseNode](id),
+        ModelUseNode { model: none(), start: 0, end: 0, scope_start: 0, scope_end: 0 }
+    )
+}
+
+// Whether the `use model` `x` sorts before `y` among the scopes of a call
+// (`scopes_at`: by scope start, then the larger scope first, then where the
+// `use` starts).
+fn scope_before(x: ModelUseNode, y: ModelUseNode) -> bool {
+    if x.scope_start != y.scope_start {
+        return x.scope_start < y.scope_start;
+    }
+    if x.scope_end != y.scope_end {
+        return x.scope_end > y.scope_end;
+    }
+    x.start < y.start
+}
+
+// The models of the `use model` scopes in effect at `at` (a call's start),
+// outermost first (`scopes_at`).
+pub fn model_scopes_at(in a: Ast, at: u64) -> ChunkSeq[String] {
+    let mut ids = ChunkSeq::new[u32]();
+    for i in 0..a.m_model_uses.len() {
+        let id = u32_at(in a.m_model_uses, i);
+        let u = model_use_at(in a, id);
+        if widen_u64(u.scope_start) <= at && at < widen_u64(u.scope_end) && widen_u64(u.end) <= at {
+            // Insertion sort into `ids`, in scope order.
+            let mut place = ids.len();
+            ids.push(id);
+            while place != 0 {
+                let previous = u32_at(in ids, wrapping_sub(place, 1));
+                if !scope_before(u, model_use_at(in a, previous)) {
+                    break;
+                }
+                let ok = ids.try_set(place, previous);
+                place = wrapping_sub(place, 1);
+            }
+            let ok = ids.try_set(place, id);
+        }
+    }
+    let mut names = ChunkSeq::new[String]();
+    for i in 0..ids.len() {
+        names.push(name_text(in a, model_use_at(in a, u32_at(in ids, i)).model));
+    }
+    names
 }

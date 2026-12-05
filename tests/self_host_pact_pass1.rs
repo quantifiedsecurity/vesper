@@ -18,7 +18,7 @@ use vesper::pact_frontend;
 const DECLINED_DUMP: &str = "declined";
 
 /// The fewest sources the Vesper side builds and that Rust also types.
-const MIN_BUILT: usize = 8;
+const MIN_BUILT: usize = 12;
 
 /// The fewest sources Rust instantiates and the Vesper pass 2 reproduces.
 const MIN_MONOMORPHIZED: usize = 6;
@@ -185,7 +185,26 @@ const SOURCES: &[&str] = &[
      impl Get for A { fn get(in self) -> i64 { self.n } }
      fn read[T](in v: T) -> i64 where T: Get { v.get() }
      fn main() -> i64 { read(A { n: 1 }) }",
-    // Outside the subset: a generic trait, an associated type, a model, a
+    // Models: named conformances beside a canonical one, a model alone, a
+    // model of a primitive and of an instantiated generic type.
+    "struct Point { x: i64, y: i64 }
+     trait Score { fn score(in self) -> i64; }
+     impl Score for Point { fn score(in self) -> i64 { self.x } }
+     model ByY: Score for Point { fn score(in self) -> i64 { self.y } }
+     fn main() -> i64 { let p = Point { x: 1, y: 2 }; use model ByY; p.score() }",
+    "struct Point { x: i64, y: i64 }
+     trait Score { fn score(in self) -> i64; }
+     model ByX: Score for Point { fn score(in self) -> i64 { self.x } }
+     model ByY: Score for Point { fn score(in self) -> i64 { self.y } }
+     fn main() -> i64 { let p = Point { x: 1, y: 2 }; ByX::score(p) + ByY::score(p) }",
+    "trait Show { fn show(in self) -> i64; }
+     model Loud: Show for i64 { fn show(in self) -> i64 { self } }
+     fn main() -> i64 { let x: i64 = 5; use model Loud; x.show() }",
+    "copy struct Secret[T: mod copy] { v: T }
+     trait Show { fn show(in self) -> i64; }
+     model Hidden: Show for Secret[i64] { fn show(in self) -> i64 { 0 } }
+     fn main() -> i64 { 0 }",
+    // Outside the subset: a generic trait, an associated type, a
     // builtin trait bound, a generic conformance.
     "struct A { n: i64 }
      trait Keep[T: mod copy] { fn keep(in self) -> i64; }

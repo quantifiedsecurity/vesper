@@ -84,7 +84,7 @@ use self::pact_mono::{STAGE_NOT_OK, STAGE_PASS1, STAGE_TYPING, mono_plan_for, mo
 use self::projections::{projections_of};
 use self::scopes::{stray_numeric_type, unscoped_generic};
 use self::trace::{TRACE_BEACON_ONLY, trace_rows};
-use self::trait_scope::{trait_scope};
+use self::trait_scope::{model_scopes_at, trait_scope};
 
 const NONE32: u32 = 4294967295;
 // The type arguments of the region handles (`regions::validate_type`).
@@ -93,6 +93,9 @@ const WATERMARK_ARGS: u32 = 1;
 const BYTE_BITS: u64 = 8;
 const BYTE_MASK: u64 = 255;
 const WORD_BYTES: u64 = 8;
+// A newline inside a message travels as this byte on a row of text (`err_diag`
+// of check-pact, the dump below), since a row ends at the first newline.
+const WIRE_NEWLINE: u8 = 1;
 const NEWLINE: u8 = 10;
 const SPACE: u8 = 32;
 const DIGIT_ZERO: u8 = 48;
@@ -344,7 +347,12 @@ fn new_diag(
     end: u64
 ) -> Diag {
     let (code_a, code_b) = add_text(inout d, in code);
-    let (msg_a, msg_b) = add_text(inout d, in message);
+    let msg_a = d.text.len();
+    for i in 0..message.len() {
+        let byte = message.try_get(i).unwrap_or(0);
+        d.text.push(if byte == WIRE_NEWLINE { NEWLINE } else { byte });
+    }
+    let msg_b = d.text.len();
     Diag {
         code_a: code_a,
         code_b: code_b,
@@ -1896,7 +1904,8 @@ fn answer_queries(
         let enclosing = ck.fsig(n32(u64_at(in ck.queries, add(row, QUERY_ENCLOSING))));
         let mut function = ChunkSeq::new[u8]();
         ck.ctx.names.write(enclosing.name, inout function);
-        let env = trait_scope(in original, in function);
+        let mut env = trait_scope(in original, in function);
+        env.models = model_scopes_at(in original, start);
         if enclosing.generic_count != 0 && env.generics.len() == 0 {
             // A generic function the module does not declare (an instance
             // or a stub): its scope is not the source's.
@@ -2132,6 +2141,14 @@ fn put_range(inout r#out: ChunkSeq[u8], in text: Slice[u8], a: u64, b: u64) {
     r#out.extend(in text[a..b]);
 }
 
+// `put_range` for a row of text: a newline inside becomes `WIRE_NEWLINE`.
+fn put_line_range(inout r#out: ChunkSeq[u8], in text: Slice[u8], a: u64, b: u64) {
+    for i in a..b {
+        let byte = text.try_get(i).unwrap_or(0);
+        r#out.push(if byte == NEWLINE { WIRE_NEWLINE } else { byte });
+    }
+}
+
 // `check::check(source).diagnostics` as text: `ok`, then per diagnostic
 // a `code start end message` line, a `  related start end label` line per
 // related label and a `  help text` line when it has help; or
@@ -2160,7 +2177,7 @@ fn diagnostics_answer(in reason: ChunkSeq[u8], in d: Diags) -> ChunkSeq[u64] {
         r#out.push(SPACE);
         push_decimal(inout r#out, row.end);
         r#out.push(SPACE);
-        put_range(inout r#out, in text, row.msg_a, row.msg_b);
+        put_line_range(inout r#out, in text, row.msg_a, row.msg_b);
         r#out.push(NEWLINE);
         for j in 0..row.rel_n {
             let rel = rel_at(in d, wrapping_add(row.rel_a, j));
@@ -2169,12 +2186,12 @@ fn diagnostics_answer(in reason: ChunkSeq[u8], in d: Diags) -> ChunkSeq[u64] {
             r#out.push(SPACE);
             push_decimal(inout r#out, rel.end);
             r#out.push(SPACE);
-            put_range(inout r#out, in text, rel.a, rel.b);
+            put_line_range(inout r#out, in text, rel.a, rel.b);
             r#out.push(NEWLINE);
         }
         if row.has_help {
             r#out.extend(in LINE_HELP.as_bytes());
-            put_range(inout r#out, in text, row.help_a, row.help_b);
+            put_line_range(inout r#out, in text, row.help_a, row.help_b);
             r#out.push(NEWLINE);
         }
     }
