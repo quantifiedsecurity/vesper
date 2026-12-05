@@ -327,3 +327,45 @@ fn monomorphized_modules_match_rust() {
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
     assert!(built >= MIN_MONOMORPHIZED, "only {built} sources matched");
 }
+
+/// The fewest valid sources whose second pass the Vesper checker answers clean.
+const MIN_PASS2_CLEAN: usize = 6;
+
+fn pass2_entry() -> &'static Entry {
+    static ENTRY: OnceLock<Entry> = OnceLock::new();
+    ENTRY.get_or_init(|| diagnostics_package().entry("pact_pass2_diagnostics", true))
+}
+
+/// Pass 2 of the Vesper checker, under the plan Rust made, against Rust's
+/// answer for the whole module: a module Rust accepts must come back clean
+/// (the clean claim is the `post-checks` decline), and one Rust rejects must
+/// never be claimed clean.
+#[test]
+fn second_pass_matches_rust_or_declines() {
+    let mut clean = 0;
+    let mut failures = vec![];
+    for source in SOURCES.iter().chain(MONO_SOURCES) {
+        let Some((text, _)) = with_plan(source) else {
+            continue;
+        };
+        let parsed = vesper::parser::parse(source);
+        let rust = vesper::check::check(&parsed.module).diagnostics;
+        let answer = pass2_entry().text(text.as_bytes());
+        let claimed_clean = answer.trim() == "declined post-checks";
+        if rust.is_empty() && claimed_clean {
+            clean += 1;
+        } else if !rust.is_empty() && (claimed_clean || answer.starts_with("ok")) {
+            failures.push(format!(
+                "claimed {answer:?} where Rust reports {rust:?}\n{text}"
+            ));
+        } else {
+            eprintln!("pass 2 {answer:?} (Rust: {} diagnostics)", rust.len());
+        }
+    }
+    eprintln!("pass 2 clean {clean}");
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    assert!(
+        clean >= MIN_PASS2_CLEAN,
+        "only {clean} sources came back clean"
+    );
+}

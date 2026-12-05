@@ -37,7 +37,7 @@
 // tests/self_host_checked_diagnostics.rs compares both with Rust's
 // `check::check(...).diagnostics` (every field, in order).
 
-use @vesper/ast::{Ast, ParamNode, PatNode, StmtNode, UseNode, none};
+use @vesper/ast::{Ast, ParamNode, PatNode, StmtNode, UseNode, ast_clone_in_heap, none};
 use @vesper/check-collect::{collected_of, name_text, plain_conformance_module, word32};
 use @vesper/check-collect::boxes::{needs_atomics};
 use @vesper/check-collect::prelude::{needs_workers, uses_of};
@@ -72,7 +72,10 @@ use self::linear::{
     FailUnwind, op_index, push_span, span_count, span_end, span_start, wrapping_intrinsic
 };
 use self::ownership::{maybe_ownership_error};
-use self::pact_ast::{pact_mono_text, pact_pass1_ast, pact_pass1_text};
+use self::pact_ast::{
+    InstancePlan, Instantiated, instantiate_ast, pact_mono_text, pact_pass1_ast, pact_pass1_text,
+    plan_from_comments
+};
 use self::projections::{projections_of};
 use self::scopes::{stray_numeric_type, unscoped_generic};
 use self::trace::{TRACE_BEACON_ONLY, trace_rules_may_fire};
@@ -1299,7 +1302,7 @@ fn checked_core(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> 
     if standalone {
         match plain_conformance_module(in source, in a) {
             Option::Some(plain) =>
-                return checked_typed(in source, in plain, true, in a, false, inout d),
+                return checked_typed(in source, in plain, true, in a, false, false, inout d),
             Option::None => (),
         }
     }
@@ -1308,11 +1311,100 @@ fn checked_core(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> 
     if standalone {
         match pact_pass1_ast(in source, in a) {
             Option::Some(first) =>
-                return checked_typed(in source, in first, true, in a, true, inout d),
+                return checked_typed(in source, in first, true, in a, true, false, inout d),
             Option::None => (),
         }
     }
-    checked_typed(in source, in a, false, in a, false, inout d)
+    checked_typed(in source, in a, false, in a, false, false, inout d)
+}
+
+// The plan monomorphization makes for the first pass module `b` (a copy of
+// it, with room to allocate the type arguments), from core typing's calls.
+// The `mono_plan` encoder is the monomorphization lane's (#5807); until it
+// lands no plan is made and the module declines.
+fn mono_plan_of(inout ck: Ck, inout b: Ast) -> Option[InstancePlan] {
+    Option::None
+}
+
+// The text the second pass's spans index: the source, then each instance's
+// copy of its origin's text at its relocated range (`SpanMap`), gaps blank.
+fn pass2_text(in source: Str, in inst: Instantiated) -> Option[String] {
+    let original = source.as_bytes();
+    // The source's tail past the first region (blank space and comments, no
+    // node's span) makes way for the instances.
+    let mut keep = original.len();
+    for i in 0..inst.region_base.len() {
+        let base = widen_u64(u32_at(in inst.region_base, i));
+        if base < keep {
+            keep = base;
+        }
+    }
+    let mut text = ChunkSeq::new[u8]();
+    for k in 0..keep {
+        text.push(original.try_get(k).unwrap_or(SPACE));
+    }
+    for i in 0..inst.region_base.len() {
+        let lo = widen_u64(u32_at(in inst.region_lo, i));
+        let base = widen_u64(u32_at(in inst.region_base, i));
+        let length = widen_u64(u32_at(in inst.region_len, i));
+        if text.len() > base {
+            return Option::None;
+        }
+        while text.len() < base {
+            text.push(SPACE);
+        }
+        for k in 0..length {
+            text.push(original.try_get(wrapping_add(lo, k)).unwrap_or(SPACE));
+        }
+    }
+    String::from_utf8(in text.as_slice())
+}
+
+// Pass 2 of `check_lowered_package`: the first pass module `first`, typed
+// clean, becomes the module its instances replace (`instantiate_ast` under
+// `plan`), and that module is checked as ordinary functions. Only a clean
+// answer is certified: a diagnostic of the instances needs relocating to the
+// source first, so it declines.
+fn checked_pass2(
+    in source: Str,
+    sink b: Ast,
+    in plan: InstancePlan,
+    inout d: Diags
+) -> ChunkSeq[u8] {
+    if !plan.ok {
+        return reason_text(in REASON_MONOMORPHIZE);
+    }
+    let inst = match instantiate_ast(sink b, in plan) {
+        Option::Some(inst) => inst,
+        Option::None => return reason_text(in REASON_MONOMORPHIZE),
+    };
+    let text = match pass2_text(in source, in inst) {
+        Option::Some(text) => text,
+        Option::None => return reason_text(in REASON_MONOMORPHIZE),
+    };
+    let reason = checked_typed(
+        in text.as_str(),
+        in inst.ast,
+        true,
+        in inst.ast,
+        false,
+        true,
+        inout d
+    );
+    if reason.len() == 0 && d.rows.len() != 0 {
+        return reason_text(in REASON_MONOMORPHIZE);
+    }
+    reason
+}
+
+// Pass 2 for the module `first` that `ck` typed clean.
+fn pass2_reason(in source: Str, in first: Ast, inout ck: Ck, inout d: Diags) -> ChunkSeq[u8] {
+    let mut scratch = String::new();
+    let mut b = ast_clone_in_heap(in first, inout scratch);
+    match mono_plan_of(inout ck, inout b) {
+        Option::Some(plan) => checked_pass2(in source, sink b, in plan, inout d),
+        Option::None => reason_text(in REASON_MONOMORPHIZE),
+    }
 }
 
 // Whether a diagnostic is past the end of the source: in a bound stub, whose
@@ -1431,6 +1523,8 @@ fn checked_typed(
     plain: bool,
     in original: Ast,
     resolving: bool,
+    // The module is pass 2's: instances in place of bounded functions.
+    second: bool,
     inout d: Diags
 ) -> ChunkSeq[u8] {
     let words = if plain {
@@ -1478,7 +1572,10 @@ fn checked_typed(
     if resolving && original.m_bounds.len() != 0 {
         // The first pass's diagnostics are the module's (`fail` before pass
         // 2) when they are at the source; a clean first pass leaves pass 2.
-        if d.rows.len() == 0 || diagnostic_past_source(in d, source.len()) {
+        if d.rows.len() == 0 {
+            return pass2_reason(in source, in a, inout ck, inout d);
+        }
+        if diagnostic_past_source(in d, source.len()) {
             return reason_text(in REASON_MONOMORPHIZE);
         }
     }
@@ -1495,7 +1592,10 @@ fn checked_typed(
     if maybe_exceeds_bounds(inout ck, input_types, in generic_names(in ck)) {
         return reason_text(in REASON_UNKNOWN_TYPE);
     }
-    if unscoped_generic(inout ck, in source, in a) {
+    // Pass 1 checked every generic name's scope in the functions the
+    // instances copy; the module's type arena still holds the dropped
+    // functions' generic names.
+    if !second && unscoped_generic(inout ck, in source, in a) {
         return reason_text(in REASON_UNKNOWN_TYPE);
     }
     if d.unhandled || maybe_invalid_rows(inout ck, input_types) {
@@ -1591,6 +1691,10 @@ fn put_range(inout r#out: ChunkSeq[u8], in text: Slice[u8], a: u64, b: u64) {
 pub fn checked_diagnostics(in source: Str) -> ChunkSeq[u64] {
     let mut d = diags_new();
     let reason = checked(in source, inout d);
+    diagnostics_answer(in reason, in d)
+}
+
+fn diagnostics_answer(in reason: ChunkSeq[u8], in d: Diags) -> ChunkSeq[u64] {
     let mut r#out = ChunkSeq::new[u8]();
     if reason.len() != 0 {
         r#out.extend(in ANSWER_DECLINED.as_bytes());
@@ -1713,6 +1817,25 @@ fn checked_fields_in(in source: Str, in a: Ast, standalone: bool) -> CheckedFiel
 // `pact_pass1_text` (pact_ast.ves), as an entry of the package.
 pub fn pact_pass1_dump(in source: Str) -> ChunkSeq[u64] {
     pact_pass1_text(in source)
+}
+
+// `checked_diagnostics` of the second pass module under the plan the
+// source's `//$ ` comment lines write (the monomorphization plan Rust makes),
+// for the differential until the plan is encoded from core typing.
+pub fn pact_pass2_diagnostics(in source: Str) -> ChunkSeq[u64] {
+    let mut d = diags_new();
+    let reason = match lowered_standalone(in source) {
+        ShellLowering::Lowered(a) => match pact_pass1_ast(in source, in a) {
+            Option::Some(first) => {
+                let mut b = first;
+                let plan = plan_from_comments(inout b, in source);
+                checked_pass2(in source, sink b, in plan, inout d)
+            },
+            Option::None => reason_text(in REASON_MONOMORPHIZE),
+        },
+        ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
+    };
+    diagnostics_answer(in reason, in d)
 }
 
 // `pact_mono_text` (pact_ast.ves), as an entry of the package.
