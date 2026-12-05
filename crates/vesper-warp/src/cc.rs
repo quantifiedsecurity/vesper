@@ -263,12 +263,20 @@ impl QuicBbr {
     /// current rate instead, so packets keep flowing and BBR keeps getting
     /// samples.
     pub fn schedule_edt_ns(&mut self, bytes: u32, now_ns: u64) -> u64 {
-        if self.bbr.next_edt_ns() > now_ns.saturating_add(self.max_lead_ns) {
+        if crate::ported::binding::cc_bbr_lead_exceeded(
+            self.bbr.next_edt_ns(),
+            now_ns,
+            self.max_lead_ns,
+        ) {
             let delay = bbr::pacing_delay_ns(bytes, self.bbr.pacing_rate_bytes_per_sec());
             let (launch, next) = bbr::edt_step(self.local_edt_ns.unwrap_or(now_ns), now_ns, delay);
             // The adapter's schedule is itself held within `max_lead_ns`,
             // so a rate that collapses further cannot stall it the same way.
-            self.local_edt_ns = Some(next.min(now_ns.saturating_add(self.max_lead_ns)));
+            self.local_edt_ns = Some(crate::ported::binding::cc_bbr_clamp_edt(
+                next,
+                now_ns,
+                self.max_lead_ns,
+            ));
             return launch;
         }
         self.local_edt_ns = None;

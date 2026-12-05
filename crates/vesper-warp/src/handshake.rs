@@ -216,8 +216,12 @@ pub(crate) struct Amplification {
 impl Amplification {
     /// Whether `bytes` more may be sent.
     pub fn allows(&self, bytes: u64) -> bool {
-        self.validated
-            || self.sent.saturating_add(bytes) <= self.received.saturating_mul(AMPLIFICATION_FACTOR)
+        crate::ported::binding::handshake_amp_allows(
+            self.validated,
+            self.sent,
+            self.received,
+            bytes,
+        )
     }
 }
 

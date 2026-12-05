@@ -2046,6 +2046,8 @@ unsafe extern "C" {
     fn vesper_warp_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_warp_seq_free(seq: i64) -> i64;
     fn vesper_warp_live_allocations() -> i64;
+    fn vesper_warp_cc_bbr_clamp_edt(next: i64, now_ns: i64, max_lead_ns: i64) -> i64;
+    fn vesper_warp_cc_bbr_lead_exceeded(next_edt_ns: i64, now_ns: i64, max_lead_ns: i64) -> i64;
     fn vesper_warp_frame_allowed(frame_type: i64, packet_type: *mut u64) -> i64;
     fn vesper_warp_frame_check_ranges(ranges: *mut u64, ack_delay: i64, fail: *mut u64) -> i64;
     fn vesper_warp_frame_crypto_header_len(offset: i64, len: i64) -> i64;
@@ -2058,6 +2060,7 @@ unsafe extern "C" {
     fn vesper_warp_frame_stream_header_len(stream_id: i64, offset: i64, len: i64) -> i64;
     fn vesper_warp_frame_type(kind: i64, bits: i64) -> i64;
     fn vesper_warp_frame_wire_next(result: *mut u64, pairs: *mut u64, at: i64, prev_smallest: i64) -> i64;
+    fn vesper_warp_handshake_amp_allows(validated: i64, sent: i64, received: i64, bytes: i64) -> i64;
     fn vesper_warp_header_check_reserved_bits(first_byte: i64, short: i64, fail: *mut u64) -> i64;
     fn vesper_warp_header_first_byte_mask(long: i64) -> i64;
     fn vesper_warp_header_parse(result: *mut u64, datagram: *mut u64, dcid_len: i64, fail: *mut u64) -> i64;
@@ -2128,6 +2131,24 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_warp_live_allocations() }
+}
+
+/// Calls `cc_bbr_clamp_edt` of the Vesper library `warp` (`vesper_warp_cc_bbr_clamp_edt`).
+pub fn cc_bbr_clamp_edt(next: u64, now_ns: u64, max_lead_ns: u64) -> u64 {
+    // SAFETY: `vesper_warp_cc_bbr_clamp_edt` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_cc_bbr_clamp_edt(next as i64, now_ns as i64, max_lead_ns as i64) };
+    raw as u64
+}
+
+/// Calls `cc_bbr_lead_exceeded` of the Vesper library `warp` (`vesper_warp_cc_bbr_lead_exceeded`).
+pub fn cc_bbr_lead_exceeded(next_edt_ns: u64, now_ns: u64, max_lead_ns: u64) -> bool {
+    // SAFETY: `vesper_warp_cc_bbr_lead_exceeded` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_cc_bbr_lead_exceeded(next_edt_ns as i64, now_ns as i64, max_lead_ns as i64) };
+    raw != 0
 }
 
 /// Calls `frame_allowed` of the Vesper library `warp` (`vesper_warp_frame_allowed`).
@@ -2269,6 +2290,15 @@ pub fn frame_wire_next(pairs: &[u8], at: u64, prev_smallest: u64) -> Option<Wire
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(pairs, |view_pairs| unsafe { vesper_warp_frame_wire_next(result.as_mut_ptr(), view_pairs, at as i64, prev_smallest as i64) });
     <Option<WireStep> as Abi>::get(&result[0..])
+}
+
+/// Calls `handshake_amp_allows` of the Vesper library `warp` (`vesper_warp_handshake_amp_allows`).
+pub fn handshake_amp_allows(validated: bool, sent: u64, received: u64, bytes: u64) -> bool {
+    // SAFETY: `vesper_warp_handshake_amp_allows` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_handshake_amp_allows(validated as i64, sent as i64, received as i64, bytes as i64) };
+    raw != 0
 }
 
 /// Calls `header_check_reserved_bits` of the Vesper library `warp` (`vesper_warp_header_check_reserved_bits`).
