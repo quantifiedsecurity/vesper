@@ -334,7 +334,17 @@ fn record(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
         // The slice parameters read once at entry, which @vesper/native-lib
         // finds itself (#2653): their words after the view count.
         let views = codegen_swap::body::entry_views(args).map_or(0, <[u64]>::len);
-        debug_assert_eq!(args.len(), 6 + np + callees.len() + homes + views);
+        // Every object body's request ends with the sequence runtime's words
+        // (#5834).
+        let runtime = if codegen_swap::body::defines_runtime(args) {
+            codegen_swap::seq::runtime_args(false).len()
+        } else {
+            0
+        };
+        debug_assert_eq!(
+            args.len(),
+            6 + np + callees.len() + homes + views + runtime
+        );
         r.defined.push(Defined {
             func,
             key: function,
