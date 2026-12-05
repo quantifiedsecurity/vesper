@@ -375,7 +375,14 @@ fn missing_traits_on_function_bounds_match_rust() {
     }
     for name in injected_traits {
         let source = format!("fn f[T: {name}](x: T) -> u64 {{ 0 }}");
-        assert_eq!(vesper_fields(&source), Err("frontend".to_owned()), "{name}");
+        // `Telemetrable` is appended to the text like the builtin items, so the
+        // bounded module reaches the trace gate, which declines it.
+        let expected = if name == "Telemetrable" {
+            "trace"
+        } else {
+            "frontend"
+        };
+        assert_eq!(vesper_fields(&source), Err(expected.to_owned()), "{name}");
     }
     // A clean bounded module certifies once pass 2 (monomorphization, under
     // the plan encoded from core typing) is clean too.
@@ -1713,6 +1720,48 @@ const MODEL_SOURCES: &[&str] = &[
     "copy struct Secret[T] { v: T } trait Show { fn show(in self) -> i64; } model Hidden: Show for Secret[i64] { fn show(in self) -> i64 { 0 } } fn main() -> i64 { let s = Secret { v: 9 }; use model Hidden; s.show() }",
     "struct Point { x: i64, y: i64 } trait Score { fn score(in self) -> i64; } impl Score for Point { fn score(in self) -> i64 { self.x } } model ByY: Score for Point { fn score(in self) -> i64 { self.y } } fn main() -> i64 { let p = Point { x: 1, y: 2 }; let a = { use model ByY; 1 }; p.score() }",
 ];
+
+/// `Telemetrable` programs (D2 of #5843): the prelude trait is appended to the
+/// module like the builtin items, the instances resolve through Pact, and the
+/// rules E0756 to E0758 decline a module whose rows the front end would not
+/// carry.
+const TELEMETRY_SOURCES: &[&str] = &[
+    include_str!("fixtures/trace_effects/accept/telemetry.ves"),
+    include_str!("fixtures/trace_effects/reject/telemetry_duplicate.ves"),
+    include_str!("fixtures/trace_effects/reject/telemetry_reads_secret.ves"),
+    include_str!("fixtures/trace_effects/reject/telemetry_secret_impl.ves"),
+    "struct Order { id: u64 } impl Telemetrable for Order { fn telemetry_attr(in self) -> TelemetryAttr { TelemetryAttr::Count(self.id) } } fn main() -> u64 { 0 }",
+    "struct Order { id: u64 } impl Telemetrable for Order { fn telemetry_attr(in self) -> TelemetryAttr { TelemetryAttr::NoAttr } } fn main() -> u64 { let o = Order { id: 3 }; let a = o.telemetry_attr(); 1 }",
+    "struct Order { id: u64 } struct Item { qty: u64 } impl Telemetrable for Order { fn telemetry_attr(in self) -> TelemetryAttr { TelemetryAttr::Count(self.id) } } impl Telemetrable for Item { fn telemetry_attr(in self) -> TelemetryAttr { TelemetryAttr::Bytes(self.qty) } } fn main() -> u64 { 0 }",
+    "struct Order { id: u64 } model Hidden: Telemetrable for Order { fn telemetry_attr(in self) -> TelemetryAttr { TelemetryAttr::Redacted } } fn main() -> u64 { let o = Order { id: 3 }; use model Hidden; let a = o.telemetry_attr(); 1 }",
+    "copy struct Secret[T] { value: T } struct Login { user_id: u64, password: Secret[u64] } impl Telemetrable for Login { fn telemetry_attr(in self) -> TelemetryAttr { let s = self.password; TelemetryAttr::NoAttr } } fn main() -> u64 { 0 }",
+    "copy struct Secret[T] { value: T } struct Login { user_id: u64, password: Secret[u64] } impl Telemetrable for Login { fn telemetry_attr(in self) -> TelemetryAttr { TelemetryAttr::Count(self.password.value) } } fn main() -> u64 { 0 }",
+    "struct Order { id: u64 } model ByTotal: Telemetrable for Order { fn telemetry_attr(in self) -> TelemetryAttr { TelemetryAttr::Count(self.id) } } model ByCount: Telemetrable for Order { fn telemetry_attr(in self) -> TelemetryAttr { TelemetryAttr::NoAttr } } fn main() -> u64 { 0 }",
+    "struct Order { id: u64 } trait Telemetrable { fn telemetry_attr(in self) -> i64; } impl Telemetrable for Order { fn telemetry_attr(in self) -> i64 { 1 } } fn main() -> u64 { 0 }",
+    "struct Order { id: u64 } impl Telemetrable for Order { fn telemetry_attr(in self) -> bool { true } } fn main() -> u64 { 0 }",
+    "struct Order { id: u64 } fn emit[T: Telemetrable](x: T) -> u64 { 0 } fn main() -> u64 { 0 }",
+    "fn main() -> u64 eff [Trace] { let s = Trace::start_span(0, \"x\"); Trace::emit_ok(sink s, 1); 1 }",
+];
+
+/// The `Telemetrable` sources the chain computes (valid ones certify; a row of
+/// the rules stays declined).
+const MIN_TELEMETRY_COMPUTED: usize = 5;
+
+#[test]
+fn telemetrable_programs_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in TELEMETRY_SOURCES.iter().enumerate() {
+        tally.compare(&format!("telemetry {i}"), source);
+    }
+    tally.report("telemetrable sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    let computed = tally.matched + tally.declined.get(CERTIFIED).copied().unwrap_or(0);
+    assert!(computed >= MIN_TELEMETRY_COMPUTED, "{computed} computed");
+}
 
 /// The model sources the chain computes: no error of Rust's it skips, and every
 /// trait call resolved under the models in scope.

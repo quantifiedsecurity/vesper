@@ -38,7 +38,9 @@
 // `check::check(...).diagnostics` (every field, in order).
 
 use @vesper/ast::{Ast, ParamNode, PatNode, StmtNode, UseNode, ast_clone_in_heap, none};
-use @vesper/check-collect::{collected_of, name_text, plain_conformance_module, word32};
+use @vesper/check-collect::{
+    collected_of, name_text, plain_conformance_module, telemetrable_injected, word32
+};
 use @vesper/check-collect::boxes::{needs_atomics};
 use @vesper/check-collect::prelude::{needs_workers, uses_of};
 use @vesper/check-collect::trace::{trace_prelude};
@@ -84,7 +86,8 @@ use self::pact_ast::{
 use self::pact_mono::{STAGE_NOT_OK, STAGE_PASS1, STAGE_TYPING, mono_plan_for, mono_plan_traced};
 use self::projections::{projections_of};
 use self::scopes::{stray_numeric_type, unscoped_generic};
-use self::trace::{TRACE_BEACON_ONLY, trace_rows};
+use self::telemetry::{telemetry_clean};
+use self::trace::{TRACE_BEACON_ONLY, TRACE_BEACON_TELEMETRABLE, trace_rows};
 use self::trait_scope::{model_scopes_at, trait_scope};
 
 const NONE32: u32 = 4294967295;
@@ -243,6 +246,8 @@ const REASON_BUILTIN_SPAN: Str = "builtin-span";
 // The code of a derive request that fails (`builtin_traits::derivable`).
 const DERIVE_ERROR_CODE: Str = "E0616";
 const TRACE_EFFECT: Str = "Trace";
+const ACTIVE_SPAN_TYPE: Str = "ActiveSpan";
+const SPAN_CONTEXT_TYPE: Str = "SpanContext";
 
 // The text answer's first line, and its related and help lines.
 const ANSWER_OK: Str = "ok\n";
@@ -1607,6 +1612,15 @@ fn builtin_rows(in d: Diags, user_len: u64) -> bool {
     false
 }
 
+// Whether the text names a type or the effect of the Beacon prelude other than
+// `TelemetryAttr` and `Telemetrable`.
+fn names_beacon_types(in source: Str) -> bool {
+    let text = source.as_bytes();
+    has_word(in text, TRACE_EFFECT)
+        || has_word(in text, ACTIVE_SPAN_TYPE)
+        || has_word(in text, SPAN_CONTEXT_TYPE)
+}
+
 // `checked` of a module the builtin `Eq`/`Ord`/`Hash` prelude was appended to
 // (D of #5785): the module is checked as `check_lowered_package` types it, the
 // builtin items after the module's own.
@@ -2140,12 +2154,32 @@ fn checked_typed(
         // `post_checks_of`): the walk must follow the module until then.
         let beacon = trace_prelude(in a);
         if beacon != 0 || has_word(in source.as_bytes(), TRACE_EFFECT) {
-            if beacon != TRACE_BEACON_ONLY {
+            // A module the builtin or `Telemetrable` items were appended to
+            // does not reach the post-checks that add the rules' rows, so a
+            // row of theirs declines it.
+            let injected = scan_len < source.len();
+            let telemetrable = injected
+                && beacon == TRACE_BEACON_TELEMETRABLE
+                && telemetrable_injected(in source, in a);
+            if beacon != TRACE_BEACON_ONLY && !telemetrable {
                 return reason_text(in REASON_TRACE);
             }
             match trace_rows(in ck, in user) {
-                Option::Some(rows) => {},
-                Option::None => return reason_text(in REASON_TRACE),
+                Option::Some(rows) => {
+                    if injected && rows.rows.len() != 0 {
+                        return reason_text(in REASON_TRACE);
+                    }
+                },
+                // The walk needs the `Trace` operations in the module; one that
+                // never names a Beacon type has no span for the rules to follow.
+                Option::None => {
+                    if !telemetrable || names_beacon_types(in source) {
+                        return reason_text(in REASON_TRACE);
+                    }
+                },
+            }
+            if telemetrable && !telemetry_clean(in ck, in original) {
+                return reason_text(in REASON_TRACE);
             }
         }
         if a.m_uses.len() != 0 {

@@ -1,0 +1,348 @@
+// The `Telemetrable` coherence and redaction rules, E0756 to E0758
+// (src/trace_effects/telemetry.rs), as a test of whether any of them would
+// report: `telemetry_clean` answers false when a row might be produced, and the
+// module then stays declined. The rows themselves are not written here.
+//
+// - E0756: two `Telemetrable` instances (a canonical impl or a named model)
+//   whose heads might overlap. Instance heads of the same name, a bare type
+//   parameter, or two tuples count as overlapping; Rust's `overlaps` also
+//   compares the arguments, so this answers false for a superset.
+// - E0757: a canonical instance for a secret type or a bare type parameter.
+// - E0707 (a secret's payload read, from the post-checks): a field read off a
+//   value of a secret type.
+// - E0758: an expression of a generated `Telemetrable` function whose type holds
+//   a secret type and that is not the base of a field projection.
+
+use @vesper/ast::{
+    Ast, ConfNode, FnNode, GenericNode, ItemNode, TraitRefNode, list_at, list_len, none, type_at
+};
+use @vesper/check-collect::{name_is, name_text, word32};
+use @vesper/check-collect::codes::{I_CONFORMANCE, T_NAMED, T_TUPLE};
+use @vesper/check-core-typing::exprs::{Ck, Ex};
+use @vesper/check-core-typing::opfacts::{children};
+use @vesper/check-data::types::{TyKind};
+use @vesper/check-data::util::{u32_at};
+use @vesper-std/arena::{idx_from_raw};
+use self::linear::{ex_type};
+use self::pact_ast::{conformance_function_name, fn_at};
+
+const NONE32: u32 = 4294967295;
+const E_FIELD: u8 = 10;
+const E_CALL: u8 = 9;
+// The depth `secret_bearing` follows type arguments and fields to, which also
+// ends a cycle of ADTs holding each other.
+const SECRET_DEPTH: u64 = 64;
+const TELEMETRABLE: Str = "Telemetrable";
+// `capability_effects::SECRET_TYPES`, by index.
+const SECRET_COUNT: u64 = 5;
+
+fn secret_name(i: u64) -> Str {
+    if i == 0 {
+        "Secret"
+    } else if i == 1 {
+        "SecU8"
+    } else if i == 2 {
+        "SecU32"
+    } else if i == 3 {
+        "SecU64"
+    } else {
+        "SecMask64"
+    }
+}
+
+fn conf_at(in a: Ast, id: u32) -> ConfNode {
+    a.confs.get_or(
+        idx_from_raw[ConfNode](id),
+        ConfNode {
+            model: none(),
+            public: false,
+            generics: 0,
+            trait_ref: none(),
+            self_ty: none(),
+            wheres: 0,
+            assoc: 0,
+            methods: 0,
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+// The conformance items of `a` to `Telemetrable`, as `ConfNode`s.
+fn telemetrable_conformances(in a: Ast) -> ChunkSeq[ConfNode] {
+    let mut found = ChunkSeq::new[ConfNode]();
+    for i in 0..a.m_items.len() {
+        let it = a.items.get_or(
+            idx_from_raw[ItemNode](word32(in a.m_items, i)),
+            ItemNode { kind: 0, node: none() }
+        );
+        if it.kind != I_CONFORMANCE {
+            continue;
+        }
+        let c = conf_at(in a, it.node);
+        match a.trait_refs.get(idx_from_raw[TraitRefNode](c.trait_ref)) {
+            Option::Some(r) => {
+                if r.package == none() && name_is(in a, r.name, TELEMETRABLE) {
+                    found.push(c);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    found
+}
+
+// Whether the self type of `c` is one of its own type parameters, bare.
+fn bare_parameter(in a: Ast, c: ConfNode) -> bool {
+    let t = type_at(in a, c.self_ty);
+    if t.kind != T_NAMED || list_len(in a, t.b) != 0 {
+        return false;
+    }
+    for i in 0..list_len(in a, c.generics) {
+        let g = a.generics.get_or(
+            idx_from_raw[GenericNode](list_at(in a, c.generics, i)),
+            GenericNode { name: none(), bound: 0, row: false }
+        );
+        if g.name == t.a {
+            return true;
+        }
+    }
+    false
+}
+
+fn secret_head(in a: Ast, c: ConfNode) -> bool {
+    let t = type_at(in a, c.self_ty);
+    if t.kind != T_NAMED {
+        return false;
+    }
+    for i in 0..SECRET_COUNT {
+        if name_is(in a, t.a, secret_name(i)) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether two instance heads of `a` might overlap (`telemetry::overlaps`'
+// superset).
+fn heads_overlap(in a: Ast, x: ConfNode, y: ConfNode) -> bool {
+    if bare_parameter(in a, x) || bare_parameter(in a, y) {
+        return true;
+    }
+    let tx = type_at(in a, x.self_ty);
+    let ty = type_at(in a, y.self_ty);
+    if tx.kind == T_TUPLE && ty.kind == T_TUPLE {
+        return true;
+    }
+    tx.kind == T_NAMED && ty.kind == T_NAMED && tx.a == ty.a
+}
+
+// A declared ADT named `sym`.
+fn has_adt(in ck: Ck, sym: u32) -> bool {
+    for i in 0..ck.ctx.world.adts.len() {
+        if ck.ctx.world.adt(wrapping_u32(i)).name == sym {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_secret(in ck: Ck, in secrets: ChunkSeq[u32], name: u32) -> bool {
+    for i in 0..secrets.len() {
+        if u32_at(in secrets, i) == name {
+            return has_adt(in ck, name);
+        }
+    }
+    false
+}
+
+// `telemetry::secret_bearing`: the type holds a declared secret type through
+// its arguments, tuple elements or the fields of its ADT.
+fn secret_bearing(in ck: Ck, in secrets: ChunkSeq[u32], ty: u32, depth: u64) -> bool {
+    if ty == NONE32 || depth > SECRET_DEPTH {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    if node.kind != TyKind::Named && node.kind != TyKind::Tuple {
+        return false;
+    }
+    if node.kind == TyKind::Named && is_secret(in ck, in secrets, node.name) {
+        return true;
+    }
+    for i in 0..widen_u64(node.n) {
+        let arg = u32_at(in ck.ctx.types.items, wrapping_add(widen_u64(node.a), i));
+        if secret_bearing(in ck, in secrets, arg, wrapping_add(depth, 1)) {
+            return true;
+        }
+    }
+    if node.kind != TyKind::Named {
+        return false;
+    }
+    for i in 0..ck.ctx.world.adts.len() {
+        let adt = ck.ctx.world.adt(wrapping_u32(i));
+        if adt.name != node.name {
+            continue;
+        }
+        for v in 0..widen_u64(adt.vn) {
+            let variant = ck.ctx.world.variant(wrapping_add(widen_u64(adt.va), v));
+            for f in 0..widen_u64(variant.fc) {
+                let field = ck.ctx.world.field(wrapping_add(widen_u64(variant.fa), f));
+                if secret_bearing(in ck, in secrets, field.ty, wrapping_add(depth, 1)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// `Redaction::expr`: whether the expression `e` reads secret data.
+// `projected`: `e` is the base of a field projection.
+fn reads_secret(in ck: Ck, in secrets: ChunkSeq[u32], e: u32, projected: bool) -> bool {
+    if e == NONE32 {
+        return false;
+    }
+    let ex = ck.ex(e);
+    if !projected && secret_bearing(in ck, in secrets, ex_type(in ck, e), 0) {
+        return true;
+    }
+    if ex.kind == E_FIELD {
+        return reads_secret(in ck, in secrets, ex.x, true);
+    }
+    let mut kids = ChunkSeq::new[u32]();
+    children(in ck, ex, inout kids);
+    for i in 0..kids.len() {
+        if reads_secret(in ck, in secrets, u32_at(in kids, i), false) {
+            return true;
+        }
+    }
+    false
+}
+
+// A field read off a value of a declared secret type (its payload): E0707
+// outside `eff [ConstTime]`, which the post-checks report and an injected
+// module does not reach, so it is a row the front end must not certify past.
+// The type of a place used as a base is not recorded, so the rule answers for a
+// superset: any field read, other than a method callee, named like a field of a
+// declared secret ADT.
+fn reads_payload(in ck: Ck, in secrets: ChunkSeq[u32]) -> bool {
+    let mut payload = ChunkSeq::new[u32]();
+    for i in 0..ck.ctx.world.adts.len() {
+        let adt = ck.ctx.world.adt(wrapping_u32(i));
+        if !is_secret(in ck, in secrets, adt.name) {
+            continue;
+        }
+        for v in 0..widen_u64(adt.vn) {
+            let variant = ck.ctx.world.variant(wrapping_add(widen_u64(adt.va), v));
+            for f in 0..widen_u64(variant.fc) {
+                payload.push(ck.ctx.world.field(wrapping_add(widen_u64(variant.fa), f)).name);
+            }
+        }
+    }
+    if payload.len() == 0 {
+        return false;
+    }
+    // A method call's callee is a field of its receiver, not a payload read.
+    let mut callee = ChunkSeq::new[bool]();
+    for i in 0..ck.exs.len() {
+        callee.push(false);
+    }
+    for i in 0..ck.exs.len() {
+        let ex = ck.ex(wrapping_u32(i));
+        if ex.kind == E_CALL {
+            let _ = callee.try_set(widen_u64(ex.x), true);
+        }
+    }
+    for i in 0..ck.exs.len() {
+        let ex = ck.ex(wrapping_u32(i));
+        if ex.kind != E_FIELD || callee.try_get(i).unwrap_or(false) {
+            continue;
+        }
+        for k in 0..payload.len() {
+            if u32_at(in payload, k) == ex.y {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The body of the checked function named `name`, or none.
+fn body_of(in ck: Ck, name: u32) -> u32 {
+    for i in 0..ck.checked_functions.len() {
+        let f = match ck.checked_functions.try_get(i) {
+            Option::Some(f) => f,
+            Option::None => continue,
+        };
+        if ck.fsig(f.signature).name == name {
+            return f.body;
+        }
+    }
+    NONE32
+}
+
+// Whether none of E0756 to E0758 can report for the module `a` (with the
+// instances' generated functions in `ck`).
+pub fn telemetry_clean(in ck: Ck, in a: Ast) -> bool {
+    let confs = telemetrable_conformances(in a);
+    let mut secrets = ChunkSeq::new[u32]();
+    for i in 0..SECRET_COUNT {
+        secrets.push(ck.ctx.names.lookup(in secret_name(i).as_bytes()));
+    }
+    if reads_payload(in ck, in secrets) {
+        return false;
+    }
+    for i in 0..confs.len() {
+        let c = match confs.try_get(i) {
+            Option::Some(c) => c,
+            Option::None => continue,
+        };
+        for j in 0..i {
+            match confs.try_get(j) {
+                Option::Some(earlier) => {
+                    if heads_overlap(in a, earlier, c) {
+                        return false;
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        if c.model == none() && (bare_parameter(in a, c) || secret_head(in a, c)) {
+            return false;
+        }
+        let trait_name = match a.trait_refs.get(idx_from_raw[TraitRefNode](c.trait_ref)) {
+            Option::Some(r) => r.name,
+            Option::None => return false,
+        };
+        for k in 0..list_len(in a, c.methods) {
+            let method: FnNode = fn_at(in a, list_at(in a, c.methods, k));
+            let text = match conformance_function_name(in a, c, trait_name, method.name) {
+                Option::Some(text) => text,
+                Option::None => return false,
+            };
+            let mut sym = ck.ctx.names.lookup(in text.as_bytes());
+            if sym == NONE32 {
+                // A plain conformance is an inherent `impl` for core typing:
+                // its method is `Type::method`.
+                let head = type_at(in a, c.self_ty);
+                if head.kind != T_NAMED {
+                    return false;
+                }
+                let mut inherent = String::new();
+                let type_text = name_text(in a, head.a);
+                inherent.push_str(in type_text.as_str());
+                inherent.push_str(in "::");
+                let method_text = name_text(in a, method.name);
+                inherent.push_str(in method_text.as_str());
+                sym = ck.ctx.names.lookup(in inherent.as_bytes());
+            }
+            if sym == NONE32 {
+                return false;
+            }
+            if reads_secret(in ck, in secrets, body_of(in ck, sym), false) {
+                return false;
+            }
+        }
+    }
+    true
+}
