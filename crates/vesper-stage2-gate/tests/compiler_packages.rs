@@ -399,10 +399,7 @@ pub fn main() -> u64 eff [Ffi[Pin]] {
     data.resize(16, 0);
     let mut pinned = Pinned { data: data };
     let at = pinned.address();
-    let filled = match Pin::pin_fill(inout pinned, 7) {
-        Result::Ok(n) => n,
-        Result::Err(_) => 0,
-    };
+    let filled = Pin::pin_fill(inout pinned, 7);
     let Pinned { data: released } = pinned;
     wrapping_add(wrapping_add(at, filled), released.len())
 }

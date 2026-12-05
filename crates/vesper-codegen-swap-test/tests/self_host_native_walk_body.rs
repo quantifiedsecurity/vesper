@@ -5279,6 +5279,28 @@ fn main() -> u64 eff [Ffi[Pin]] {
 }
 ";
 
+/// The `stage2_executable` fixture `vsys_pinned` (#5959): its `main` builds,
+/// lends, reads and releases a `Pinned[u8]` through `match`es over the
+/// foreign results, and the exe builder takes every definition from Vesper.
+#[test]
+fn vesper_plans_the_pinned_executable_fixture() {
+    big_stack(|| {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../vesper-port-harness/tests/stage2_executable/vsys_pinned");
+        let vsys = std::fs::read_to_string(fixture.join("pinned.vsys")).expect("read the .vsys");
+        let source = std::fs::read_to_string(fixture.join("src/main.ves")).expect("read main");
+        let (total, emitted) = foreign_bodies(&vsys, &source, "pinned-fixture");
+        assert!(total.is_clean(), "{}", total.summary());
+        assert!(
+            emitted >= PINNED_FIXTURE_BODIES,
+            "only {emitted} fixture bodies came from Vesper (expected >= {PINNED_FIXTURE_BODIES})"
+        );
+    });
+}
+
+/// `main` of the `vsys_pinned` fixture, once on each optimizer path.
+const PINNED_FIXTURE_BODIES: u64 = 2;
+
 #[test]
 fn vesper_bodies_taking_pinned_buffers_match() {
     big_stack(|| {
