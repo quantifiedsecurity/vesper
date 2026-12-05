@@ -568,9 +568,9 @@ fn bound_args(in d: Calls, in p: Program, f: FnRow, in locals: Locals, a: u64) -
 }
 
 // `Codegen::inline_call_word`: the word of a call to a callee with an
-// `inline_fail_row`. Only a generic-free callee of a scalar result whose
-// parameters are scalars taken `in` or slices taken `in` or lent `inout` (from a whole
-// local, or a view with no place) has one.
+// `inline_fail_row`. Only a callee (a generic one at its instance, `f`) of a
+// scalar result whose parameters are scalars taken `in` or slices taken `in`
+// or lent `inout` (from a whole local, or a view with no place) has one.
 fn inline_call_word(
     inout ls: Layouts,
     inout t: Types,
@@ -586,7 +586,7 @@ fn inline_call_word(
     in locals: Locals,
     bound: u64
 ) -> u64 {
-    if w(info.generic_count) != 0 || !specialized(inout t, in names, in wd, k, in f) {
+    if !specialized(inout t, in names, in wd, k, in f) {
         return NO_CALLEE;
     }
     if !scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, f.result) {
@@ -1118,6 +1118,9 @@ fn graph_calls(
         let ii = nested.try_get(at).unwrap_or(0);
         let inst = p.inst(ii);
         let own_locals = with_graph_locals(in p, in nested_locals, ii);
+        // A call in an inlined generic callee's graph is resolved under that
+        // callee's instance (`call_function_into`'s `generic_vars`).
+        let site_vars = site_instance_vars(inout t, in names, in d, in p, in nested, j, in vars);
         o.push(plain_call(
             inout ls,
             inout t,
@@ -1129,7 +1132,7 @@ fn graph_calls(
             in p,
             in task,
             in own_locals,
-            in vars,
+            in site_vars,
             inst.s0,
             inst.s1,
             inst.a,
@@ -1193,10 +1196,77 @@ const NESTED_HEADER_WORDS: u64 = 2;
 // A function `nested` lists no calls for.
 const NO_NESTED: u64 = 18446744073709551615;
 // A nested call's words: its instruction, its target (the function an
-// indirect call calls, name + 1, else `NO_TARGET`) and the mask of its
-// arguments that statically are functions (#5717).
-const NESTED_SITE_WORDS: u64 = 3;
+// indirect call calls, name + 1, else `NO_TARGET`), the mask of its
+// arguments that statically are functions and its parent (#5717): the call
+// that inlines the graph it sits in, 0 for none, else the position + 1 of a
+// listed call or the instruction of a call of the body itself with
+// `NESTED_PARENT_OWN` set (@vesper/codegen-scalar `NESTED_SITE_WORDS`).
+const NESTED_SITE_WORDS: u64 = 4;
 const NESTED_SITE_BOUND: u64 = 2;
+const NESTED_SITE_PARENT: u64 = 3;
+const NESTED_PARENT_OWN: u64 = 9223372036854775808;
+
+// The type arguments the graph that inlines the call at instruction `x`
+// names its callee under, `outer` being the type arguments of the graph `x`
+// sits in (`native::inline_instance_vars`): none for a generic-free callee,
+// else the call's, as `plain_call` resolves a callee's.
+fn inline_instance_vars(
+    inout t: Types,
+    in names: Names,
+    in d: Calls,
+    in p: Program,
+    x: u64,
+    in outer: IVars
+) -> IVars {
+    let inst = p.inst(x);
+    let source = d.function(n32(p.op(inst.a)));
+    let mut r#out = ivars_new();
+    if source == NONE32 || w(d.fn_info(source).generic_count) == 0 {
+        return r#out;
+    }
+    let subst = outer.vars();
+    let site = d.call_row(inst.s0, inst.s1);
+    for j in 0..w(site.pair_count) {
+        let at = add(w(site.pair_start), j);
+        let ty = substitute(inout t, d.pair_ty(at), in subst);
+        r#out.insert(in names, d.pair_key(at), ty);
+    }
+    r#out
+}
+
+// The type arguments the call at nested site `j` of `nested` resolves under:
+// its parent's instance (`inline_instance_vars`), under the parent's own
+// type arguments, outward to `vars`, the body's.
+fn site_instance_vars(
+    inout t: Types,
+    in names: Names,
+    in d: Calls,
+    in p: Program,
+    in nested: Slice[u64],
+    j: u64,
+    in vars: IVars
+) -> IVars {
+    let parent = nested
+        .try_get(add(wrapping_mul(j, NESTED_SITE_WORDS), NESTED_SITE_PARENT))
+        .unwrap_or(0);
+    if parent == 0 {
+        return vars.copy_of();
+    }
+    if parent >= NESTED_PARENT_OWN {
+        return inline_instance_vars(
+            inout t,
+            in names,
+            in d,
+            in p,
+            wrapping_sub(parent, NESTED_PARENT_OWN),
+            in vars
+        );
+    }
+    let at = wrapping_sub(parent, 1);
+    let outer = site_instance_vars(inout t, in names, in d, in p, in nested, at, in vars);
+    let x = nested.try_get(wrapping_mul(at, NESTED_SITE_WORDS)).unwrap_or(0);
+    inline_instance_vars(inout t, in names, in d, in p, x, in outer)
+}
 
 // The number of calls `nested` lists.
 fn nested_sites(in nested: Slice[u64]) -> u64 {

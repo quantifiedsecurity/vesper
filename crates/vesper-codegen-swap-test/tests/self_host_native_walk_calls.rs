@@ -577,6 +577,43 @@ fn vesper_call_words_fn_value() {
     });
 }
 
+/// Generic callees the walk expands in its caller (#5717): `run` and `twice`
+/// each list at an instance, and the call in the graph `twice` inlines lists
+/// under that instance's type arguments.
+const GENERIC_INLINE: &str = "
+fn seven() -> u64 {
+    7
+}
+fn flag() -> bool {
+    true
+}
+fn run[T: mod copy](f: fn() -> T) -> T {
+    f()
+}
+fn twice[T: mod copy](f: fn() -> T) -> T {
+    run(f)
+}
+fn main() -> u64 {
+    let b: bool = run(flag);
+    let extra: u64 = if b { 1 } else { 0 };
+    wrapping_add(wrapping_add(run(seven), twice(seven)), extra)
+}
+";
+
+/// The package's callee words match the Rust walk's for `GENERIC_INLINE`.
+#[test]
+fn vesper_call_words_generic_inline() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(GENERIC_INLINE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let t = entry("generic_inline", &checked.world);
+        eprintln!("generic inline: {}", t.summary());
+        assert!(t.diffs.is_empty(), "{}", t.diffs.join("\n"));
+    });
+}
+
 /// The native-walk body differential, whose test sources call plain,
 /// `fail_only`, struct-result and small-enum functions.
 const BODY_TESTS: &[&str] =

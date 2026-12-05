@@ -509,7 +509,9 @@ pub fn hook(family: Family) -> Option<Hook> {
 /// A generic function's instance (#2715) is lent under its instance key
 /// (`site.function`) with the program as it is. The graph to plan is the
 /// instance's own, with every type substituted: a hook that plans the
-/// body reads it with [`body_graph`].
+/// body reads it with [`body_graph`]. A function whose graph inlines a
+/// generic callee (#5717) is lent the same way, from `inline_program`: its
+/// own program, holding the callee's instances.
 #[allow(clippy::too_many_arguments)]
 pub fn body_request(
     builder: &mut FunctionBuilder<'_>,
@@ -519,6 +521,7 @@ pub fn body_request(
     key: &str,
     function: &str,
     generics: &BTreeMap<String, Type>,
+    inline_program: Option<Instance>,
     args: &[u64],
     wide_divisions: &mut Vec<u64>,
 ) -> Result<bool, String> {
@@ -528,7 +531,9 @@ pub fn body_request(
     let Some(hook) = installed().body else {
         return Ok(false);
     };
-    let instance = if generics.is_empty() {
+    let instance = if inline_program.is_some() {
+        inline_program
+    } else if generics.is_empty() {
         None
     } else {
         match instance_program(program, function, generics) {

@@ -1075,9 +1075,15 @@ const HDR_PARAM_FIXED: u64 = 6;
 const HDR_RESULT_WORDS: u64 = 2;
 const HDR_PAIR_WORDS: u64 = 2;
 // A nested call's words in `nested_entries_of`: its instruction, its target
-// (the function an indirect call calls, name + 1, else 0) and the mask of its
-// arguments that statically are functions (#5717).
-pub const NESTED_SITE_WORDS: u64 = 3;
+// (the function an indirect call calls, name + 1, else 0), the mask of its
+// arguments that statically are functions and its parent (#5717): the call
+// that inlines the graph it sits in, which names the type arguments its
+// callee is called under. A call in the body's own handler graphs has no
+// parent (0). A parent that is a listed nested call is its position + 1; one
+// that is a call of the body itself is its instruction with
+// `NESTED_PARENT_OWN` set.
+pub const NESTED_SITE_WORDS: u64 = 4;
+pub const NESTED_PARENT_OWN: u64 = 9223372036854775808;
 // The arguments a `bound` mask can name (one bit each).
 const BOUND_BITS: u64 = 63;
 // A function-value parameter bound by an inlined call: its name, then the
@@ -1260,6 +1266,7 @@ fn graph_call_insts(
     fi: u64,
     depth: u64,
     in env: ChunkSeq[u64],
+    parent: u64,
     inout r#out: ChunkSeq[u64]
 ) {
     if fi == NO_GRAPH || fi >= program.fn_count() {
@@ -1273,9 +1280,11 @@ fn graph_call_insts(
             let x = add(row.i0, ii);
             let op = program.inst(x).op;
             if is_site(in program, fi, in env, x) {
+                let at = r#out.len() / NESTED_SITE_WORDS;
                 r#out.push(x);
                 r#out.push(site_target(in program, fi, in env, x));
                 r#out.push(site_bound(in program, fi, in env, x));
+                r#out.push(parent);
                 inline_call_insts(
                     in program,
                     in handlers,
@@ -1284,6 +1293,7 @@ fn graph_call_insts(
                     x,
                     depth,
                     in env,
+                    inc(at),
                     inout r#out
                 );
             } else if op == Op::Handle {
@@ -1296,6 +1306,7 @@ fn graph_call_insts(
                     r,
                     depth,
                     in env,
+                    parent,
                     inout r#out
                 );
             }
@@ -1314,6 +1325,7 @@ fn inline_call_insts(
     x: u64,
     depth: u64,
     in env: ChunkSeq[u64],
+    site: u64,
     inout r#out: ChunkSeq[u64]
 ) {
     let callee = inline_site_in(in program, in inline, x);
@@ -1321,7 +1333,16 @@ fn inline_call_insts(
         return;
     }
     let inner = inner_env(in program, fi, in env, x, callee);
-    graph_call_insts(in program, in handlers, in inline, callee, inc(depth), in inner, inout r#out);
+    graph_call_insts(
+        in program,
+        in handlers,
+        in inline,
+        callee,
+        inc(depth),
+        in inner,
+        site,
+        inout r#out
+    );
 }
 
 // `native::handle_calls`: the calls of handler row `r`'s handled body,
@@ -1333,14 +1354,33 @@ fn handle_call_insts(
     r: u64,
     depth: u64,
     in env: ChunkSeq[u64],
+    parent: u64,
     inout r#out: ChunkSeq[u64]
 ) {
     if r == NONE64 {
         return;
     }
     let h = handlers.row_at(r);
-    graph_call_insts(in program, in handlers, in inline, h.body, depth, in env, inout r#out);
-    graph_call_insts(in program, in handlers, in inline, h.ret_graph, depth, in env, inout r#out);
+    graph_call_insts(
+        in program,
+        in handlers,
+        in inline,
+        h.body,
+        depth,
+        in env,
+        parent,
+        inout r#out
+    );
+    graph_call_insts(
+        in program,
+        in handlers,
+        in inline,
+        h.ret_graph,
+        depth,
+        in env,
+        parent,
+        inout r#out
+    );
     for j in 0..h.op_n {
         graph_call_insts(
             in program,
@@ -1349,6 +1389,7 @@ fn handle_call_insts(
             handlers.op_at(add(h.op_a, j)).graph,
             depth,
             in env,
+            parent,
             inout r#out
         );
     }
@@ -1378,7 +1419,16 @@ pub fn nested_call_insts(
             if op == Op::Handle {
                 let r = handlers.row_of(fi, hk);
                 hk = inc(hk);
-                handle_call_insts(in program, in handlers, in inline, r, 0, in none, inout r#out);
+                handle_call_insts(
+                    in program,
+                    in handlers,
+                    in inline,
+                    r,
+                    0,
+                    in none,
+                    0,
+                    inout r#out
+                );
             } else if op == Op::Call {
                 inline_call_insts(
                     in program,
@@ -1388,6 +1438,7 @@ pub fn nested_call_insts(
                     x,
                     0,
                     in none,
+                    NESTED_PARENT_OWN | x,
                     inout r#out
                 );
             }

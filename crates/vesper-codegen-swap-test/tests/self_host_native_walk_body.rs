@@ -13871,6 +13871,51 @@ fn vesper_fn_value_callees_match() {
     });
 }
 
+/// A generic callee the walk expands in its caller (#5717): `run` takes a
+/// function value, so `main` inlines its instances at `u64` and `bool`, and
+/// `twice`'s at `u64`, whose graph inlines `run` at `u64` again.
+const GENERIC_INLINE_SOURCE: &str = "
+fn seven() -> u64 {
+    7
+}
+fn flag() -> bool {
+    true
+}
+fn run[T: mod copy](f: fn() -> T) -> T {
+    f()
+}
+fn twice[T: mod copy](f: fn() -> T) -> T {
+    run(f)
+}
+fn main() -> u64 {
+    let b: bool = run(flag);
+    let extra: u64 = if b { 1 } else { 0 };
+    wrapping_add(wrapping_add(run(seven), twice(seven)), extra)
+}
+";
+
+/// The function of `GENERIC_INLINE_SOURCE` that inlines a generic callee.
+const GENERIC_INLINE_ENTRY: &str = "main";
+
+#[test]
+fn vesper_generic_inline_callees_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(GENERIC_INLINE_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("generic_inline", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.borrow().clone());
+        eprintln!("generic_inline: {}; emitted {names:?}", total.summary());
+        assert!(
+            names.iter().any(|n| n == GENERIC_INLINE_ENTRY),
+            "{GENERIC_INLINE_ENTRY} should come from Vesper: {names:?}"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// A `Never` local, as the `guard` sugar binds (`let rejected: Never`, lowered
 /// by Stage 2 since #5844), is a register: `first` is planned from Vesper.
 const GUARD_NEVER_SOURCE: &str = "

@@ -401,7 +401,7 @@ pub fn cyclic_blocks(f: &crate::ir::FunctionIr) -> BTreeSet<usize> {
 /// `locals` with the locals the nested graph of a call declares itself.
 fn nested_locals_of(
     locals: &BTreeMap<String, Type>,
-    own: Option<&&BTreeMap<String, Type>>,
+    own: Option<&BTreeMap<String, Type>>,
 ) -> BTreeMap<String, Type> {
     let mut all = locals.clone();
     for (name, ty) in own.into_iter().flat_map(|own| own.iter()) {
@@ -413,9 +413,22 @@ fn nested_locals_of(
 /// (`call_function_into`), and the body hook's call listing follows them.
 const MAX_INLINE_DEPTH: usize = 64;
 /// The locals of the nested graph each of its calls sits in, by instruction,
-/// and whether that graph is an inlined callee's (its calls see only its own
-/// locals and no generic substitution, not the enclosing body's).
-type NestedOwners<'a> = BTreeMap<*const crate::ir::Instruction, (&'a BTreeMap<String, Type>, bool)>;
+/// whether that graph is an inlined callee's (its calls see only its own
+/// locals, not the enclosing body's) and the type arguments they resolve
+/// under (an inlined callee's own, `call_function_into`'s `generic_vars`).
+type NestedOwners<'a> = BTreeMap<*const crate::ir::Instruction, NestedOwner<'a>>;
+/// The type arguments a nested graph's calls are named under: the enclosing
+/// function instance's, or an inlined generic callee's (#5717).
+type TypeVars = Rc<BTreeMap<String, Type>>;
+/// The graph a call of the request sits in.
+struct NestedOwner<'a> {
+    /// The graph's locals.
+    locals: &'a BTreeMap<String, Type>,
+    /// Whether it is an inlined callee's.
+    inlined: bool,
+    /// The type arguments its calls resolve under.
+    vars: TypeVars,
+}
 /// The function-value parameters of an inlined callee bound to top-level
 /// functions by the call that inlines it, `param -> function` (#5717).
 type FunctionEnv = BTreeMap<String, String>;
@@ -500,23 +513,27 @@ fn nested_calls<'a>(
     world: &World,
     program: &'a crate::ir::Program,
     f: &'a crate::ir::FunctionIr,
+    vars: &TypeVars,
     out: &mut Vec<CallSite<'a>>,
     owners: &mut NestedOwners<'a>,
 ) {
     let env = FunctionEnv::new();
     for inst in f.blocks.iter().flat_map(|b| &b.instructions) {
-        handle_calls(world, program, inst, 0, &env, out, owners);
-        inline_calls(world, program, f, inst, 0, &env, out, owners);
+        handle_calls(world, program, inst, 0, &env, vars, out, owners);
+        inline_calls(world, program, f, inst, 0, &env, vars, out, owners);
     }
 }
 /// The IR graph of the callee of `inst` when the body hook plans it inline
-/// (#5717): a generic-free callee the Rust walk expands in its caller
-/// (`call_function_into`), an [`inline_expanded`] one.
+/// (#5717): a callee the Rust walk expands in its caller
+/// (`call_function_into`), an [`inline_expanded`] one, and the type arguments
+/// its graph is walked under (a generic callee's instance at the call site's,
+/// under the caller's `vars`; empty for a generic-free one).
 fn inlined_graph<'a>(
     world: &World,
     program: &'a crate::ir::Program,
     inst: &crate::ir::Instruction,
-) -> Option<&'a crate::ir::FunctionIr> {
+    vars: &TypeVars,
+) -> Option<(&'a crate::ir::FunctionIr, TypeVars)> {
     let crate::ir::Op::Call {
         callee,
         capability: None,
@@ -526,8 +543,246 @@ fn inlined_graph<'a>(
         return None;
     };
     let source = world.functions.get(callee)?;
-    (source.generics.is_empty() && inline_expanded(world, source))
-        .then(|| program.functions.get(callee))?
+    if !inline_expanded(world, source) {
+        return None;
+    }
+    let inner = inline_instance_vars(world, source, &inst.span, vars)?;
+    Some((program.functions.get(callee)?, inner))
+}
+/// The type arguments a call of `source` at `span` instantiates it at, under
+/// the caller's `vars` (`call_function_into`'s `call_vars`): empty for a
+/// generic-free callee, `None` when the call names fewer arguments than the
+/// callee has parameters (a call the walk does not inline in a shape the hook
+/// plans).
+fn inline_instance_vars(
+    world: &World,
+    source: &Function,
+    span: &crate::ast::Span,
+    vars: &TypeVars,
+) -> Option<TypeVars> {
+    if source.generics.is_empty() {
+        return Some(Rc::new(BTreeMap::new()));
+    }
+    let site = Expr {
+        kind: ExprKind::Tuple(vec![]),
+        span: span.clone(),
+    };
+    let inner = call_vars(world, &site, vars);
+    (inner.len() == source.generics.len()).then(|| Rc::new(inner))
+}
+/// Whether `graph` inlines a generic callee, directly or through the graph
+/// of a generic-free one or a handler's nested graph ([`inline_expanded`]).
+fn reaches_generic_inline(
+    world: &World,
+    program: &crate::ir::Program,
+    graph: &crate::ir::FunctionIr,
+    depth: usize,
+) -> bool {
+    if depth >= MAX_INLINE_DEPTH {
+        return false;
+    }
+    graph
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .any(|inst| match &inst.op {
+            crate::ir::Op::Call {
+                callee,
+                capability: None,
+                ..
+            } => world
+                .functions
+                .get(callee)
+                .filter(|f| inline_expanded(world, f))
+                .is_some_and(|f| {
+                    !f.generics.is_empty()
+                        || program
+                            .functions
+                            .get(callee)
+                            .is_some_and(|g| reaches_generic_inline(world, program, g, depth + 1))
+                }),
+            crate::ir::Op::Handle { expr, .. } => {
+                let ExprKind::Handle { body, ret, ops, .. } = &expr.kind else {
+                    return false;
+                };
+                std::iter::once(crate::ir::nested_name("handler_body", &body.span))
+                    .chain(std::iter::once(crate::ir::nested_name(
+                        "handler_clause",
+                        &ret.body.span,
+                    )))
+                    .chain(
+                        ops.iter()
+                            .map(|c| crate::ir::nested_name("handler_clause", &c.body.span)),
+                    )
+                    .filter_map(|n| program.functions.get(&n))
+                    .any(|g| reaches_generic_inline(world, program, g, depth))
+            }
+            _ => false,
+        })
+}
+/// The program the body hook plans `function` (at `vars`) in when a graph it
+/// inlines holds a generic callee (#5717), and the function's name in it:
+/// each generic callee the Rust walk expands in its caller
+/// ([`inline_expanded`]) becomes its instance at the call's type arguments
+/// (`call_function_into` walks the graph under them), named by
+/// `mono::instance_name` and called by that name, so the planner reads a
+/// generic-free graph with every type substituted. `Ok(None)` when no
+/// inlined graph holds one (the lent program plans as it is), `Err` when one
+/// does but cannot be instantiated here (a handler in it): the body stays on
+/// the Rust walk.
+pub(crate) fn inline_instance_program(
+    world: &World,
+    program: &crate::ir::Program,
+    function: &str,
+    vars: &BTreeMap<String, Type>,
+) -> Result<Option<crate::codegen_swap::Instance>, String> {
+    let Some(source) = program.functions.get(function) else {
+        return Ok(None);
+    };
+    let name = crate::verified_codegen::mono::instance_name(function, vars);
+    let mut graph = crate::verified_codegen::mono::instantiate(source, name.clone(), vars);
+    graph.bounds.clear();
+    let mut out = BTreeMap::new();
+    let mut changed = false;
+    let vars: TypeVars = Rc::new(vars.clone());
+    rewrite_inline_calls(world, program, &mut graph, &vars, 0, &mut out, &mut changed)?;
+    if !changed {
+        return Ok(None);
+    }
+    // The direct callees of each graph, as `codegen_swap::instance_program`
+    // lends them, and the functions it names as values (the planner finds a
+    // function value's target among the program's functions).
+    let callees = std::iter::once(&graph)
+        .chain(out.values())
+        .flat_map(|g| g.blocks.iter().map(move |b| (g, b)))
+        .flat_map(|(g, b)| b.instructions.iter().map(move |i| (g, i)))
+        .filter_map(|(g, i)| match &i.op {
+            crate::ir::Op::Call { callee, .. } => Some(callee.clone()),
+            crate::ir::Op::Read { root, .. }
+                if world.functions.contains_key(root) && !g.locals.contains_key(root) =>
+            {
+                Some(root.clone())
+            }
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    for callee in callees {
+        if let Some(g) = program.functions.get(&callee) {
+            out.entry(callee).or_insert_with(|| g.clone());
+        }
+    }
+    out.insert(name.clone(), graph);
+    Ok(Some((Rc::new(crate::ir::Program { functions: out }), name)))
+}
+/// Rewrites the calls of `graph` (under `vars`) to the generic callees the
+/// walk expands in its caller into calls of their instances, adding each
+/// instance's graph, and each inlined generic-free callee's own rewritten
+/// graph, to `out` ([`inline_instance_program`]).
+fn rewrite_inline_calls(
+    world: &World,
+    program: &crate::ir::Program,
+    graph: &mut crate::ir::FunctionIr,
+    vars: &TypeVars,
+    depth: usize,
+    out: &mut BTreeMap<String, crate::ir::FunctionIr>,
+    changed: &mut bool,
+) -> Result<(), String> {
+    if depth >= MAX_INLINE_DEPTH {
+        return Ok(());
+    }
+    for inst in graph.blocks.iter_mut().flat_map(|b| &mut b.instructions) {
+        match &inst.op {
+            crate::ir::Op::Handle { expr, .. } => {
+                let ExprKind::Handle { body, ret, ops, .. } = &expr.kind else {
+                    continue;
+                };
+                // A handler's nested graphs see the function's own type
+                // arguments, which only a generic-free function has none of.
+                let nested = std::iter::once(crate::ir::nested_name("handler_body", &body.span))
+                    .chain(std::iter::once(crate::ir::nested_name(
+                        "handler_clause",
+                        &ret.body.span,
+                    )))
+                    .chain(
+                        ops.iter()
+                            .map(|c| crate::ir::nested_name("handler_clause", &c.body.span)),
+                    )
+                    .collect::<Vec<_>>();
+                for nested in nested {
+                    let Some(g) = program.functions.get(&nested) else {
+                        continue;
+                    };
+                    let mut g = g.clone();
+                    let before = *changed;
+                    rewrite_inline_calls(world, program, &mut g, vars, depth, out, changed)?;
+                    if *changed && !before && !vars.is_empty() {
+                        return Err(
+                            "a handler of a generic function inlines a generic callee".into()
+                        );
+                    }
+                    out.insert(nested, g);
+                }
+            }
+            crate::ir::Op::Call {
+                callee,
+                capability: None,
+                ..
+            } => {
+                let Some(callee_fn) = world.functions.get(callee) else {
+                    continue;
+                };
+                let Some(callee_graph) = program.functions.get(callee) else {
+                    continue;
+                };
+                if !inline_expanded(world, callee_fn) {
+                    continue;
+                }
+                let generic = !callee_fn.generics.is_empty();
+                let inner = inline_instance_vars(world, callee_fn, &inst.span, vars)
+                    .ok_or("a generic callee's type arguments are not at the call")?;
+                let instance = if generic {
+                    crate::verified_codegen::mono::instance_name(callee, &inner)
+                } else {
+                    callee.clone()
+                };
+                if !out.contains_key(&instance) {
+                    if generic
+                        && callee_graph
+                            .blocks
+                            .iter()
+                            .flat_map(|b| &b.instructions)
+                            .any(|i| matches!(i.op, crate::ir::Op::Handle { .. }))
+                    {
+                        return Err("a generic callee with a handler is inlined".into());
+                    }
+                    let mut g = if generic {
+                        crate::verified_codegen::mono::instantiate(
+                            callee_graph,
+                            instance.clone(),
+                            &inner,
+                        )
+                    } else {
+                        callee_graph.clone()
+                    };
+                    g.bounds.clear();
+                    // Keeps a recursive callee from instantiating itself again.
+                    out.insert(instance.clone(), g.clone());
+                    let before = *changed;
+                    rewrite_inline_calls(world, program, &mut g, &inner, depth + 1, out, changed)?;
+                    if generic || *changed != before {
+                        *changed = true;
+                    }
+                    out.insert(instance.clone(), g);
+                }
+                if generic && let crate::ir::Op::Call { callee, .. } = &mut inst.op {
+                    *callee = instance;
+                    *changed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 /// The calls of the graph `inst` of `f` inlines, when it is a call the body
 /// hook plans inline: its graph's calls (`graph_calls`), under the function
@@ -540,11 +795,12 @@ fn inline_calls<'a>(
     inst: &'a crate::ir::Instruction,
     depth: usize,
     env: &FunctionEnv,
+    vars: &TypeVars,
     out: &mut Vec<CallSite<'a>>,
     owners: &mut NestedOwners<'a>,
 ) {
     if depth < MAX_INLINE_DEPTH
-        && let Some(g) = inlined_graph(world, program, inst)
+        && let Some((g, inner_vars)) = inlined_graph(world, program, inst, vars)
         && let crate::ir::Op::Call { callee, args, .. } = &inst.op
         && let Some(source) = world.functions.get(callee)
     {
@@ -556,19 +812,31 @@ fn inline_calls<'a>(
                 inner.insert(p.name.clone(), function);
             }
         }
-        graph_calls(world, program, g, depth + 1, true, &inner, out, owners);
+        graph_calls(
+            world,
+            program,
+            g,
+            depth + 1,
+            true,
+            &inner,
+            &inner_vars,
+            out,
+            owners,
+        );
     }
 }
 /// The calls of the nested graphs of `op` when it is an `Op::Handle`: its
 /// handled body, its `return` clause and its operation clauses, in that
 /// order (the nested graphs the walk emits there, `ir::nested_name`), each
 /// graph's calls as `graph_calls` lists them.
+#[allow(clippy::too_many_arguments)]
 fn handle_calls<'a>(
     world: &World,
     program: &'a crate::ir::Program,
     inst: &'a crate::ir::Instruction,
     depth: usize,
     env: &FunctionEnv,
+    vars: &TypeVars,
     out: &mut Vec<CallSite<'a>>,
     owners: &mut NestedOwners<'a>,
 ) {
@@ -586,7 +854,7 @@ fn handle_calls<'a>(
             );
         for name in nested {
             if let Some(g) = program.functions.get(&name) {
-                graph_calls(world, program, g, depth, false, env, out, owners);
+                graph_calls(world, program, g, depth, false, env, vars, out, owners);
             }
         }
     }
@@ -620,16 +888,24 @@ fn graph_calls<'a>(
     depth: usize,
     inlined: bool,
     env: &FunctionEnv,
+    vars: &TypeVars,
     out: &mut Vec<CallSite<'a>>,
     owners: &mut NestedOwners<'a>,
 ) {
     for inst in f.blocks.iter().flat_map(|b| &b.instructions) {
         if let Some(site) = call_site(world, f, env, inst) {
-            owners.insert(std::ptr::from_ref(inst), (&f.locals, inlined));
+            owners.insert(
+                std::ptr::from_ref(inst),
+                NestedOwner {
+                    locals: &f.locals,
+                    inlined,
+                    vars: vars.clone(),
+                },
+            );
             out.push(site);
-            inline_calls(world, program, f, inst, depth, env, out, owners);
+            inline_calls(world, program, f, inst, depth, env, vars, out, owners);
         } else {
-            handle_calls(world, program, inst, depth, env, out, owners);
+            handle_calls(world, program, inst, depth, env, vars, out, owners);
         }
     }
 }
@@ -920,14 +1196,14 @@ fn inline_fail_row(world: &World, f: &Function) -> bool {
         && !contains_function(world, &f.result)
         && !f.params.iter().any(|p| contains_function(world, &p.ty))
 }
-/// Whether `f` is a function with no effects that takes a function value:
+/// Whether `f` is a function with no effects that takes a function value (a
+/// generic one at its instance, `inline_instance_vars`):
 /// [`specialized_function`] expands a call to it in its caller, binding the
 /// parameter to a tag, so the body hook lists its calls as it does an
 /// [`inline_fail_row`] callee's (#5717).
 fn inline_function_param(world: &World, f: &Function) -> bool {
     f.effects.instances.is_empty()
         && f.effects.tail.is_none()
-        && f.generics.is_empty()
         && f.params
             .iter()
             .any(|p| matches!(p.ty, Type::Function { .. }))
@@ -4651,15 +4927,18 @@ impl<M: Module> Codegen<'_, '_, M> {
     ) -> Option<u64> {
         if self.world.dyn_objects.stubs.contains_key(callee)
             || self.world.dyn_objects.params.contains_key(callee)
-            || !source.generics.is_empty()
         {
             return None;
         }
-        let site = Expr {
-            kind: ExprKind::Tuple(vec![]),
-            span: span.clone(),
-        };
-        let vars = call_vars(self.world, &site, &self.generic_vars);
+        // A generic callee is its instance at the call site's type arguments
+        // under the caller's own substitution, as `call_function_into`
+        // inlines it.
+        let vars = inline_instance_vars(
+            self.world,
+            source,
+            span,
+            &Rc::new(self.generic_vars.clone()),
+        )?;
         let f = concrete(self.world, callee, &vars).ok()?;
         let scalar_type = |t: &Type| {
             !crate::seq::is_seq_type(t)
@@ -5053,6 +5332,17 @@ impl<M: Module> Codegen<'_, '_, M> {
                 }
             }
         }
+        // A graph that inlines a generic callee is planned in a program that
+        // holds the callee's instance (#5717); one that cannot be stays with
+        // the walk.
+        let inline_program = if reaches_generic_inline(self.world, self.program, body, 0) {
+            match inline_instance_program(self.world, self.program, name, &self.generic_vars) {
+                Ok(program) => program,
+                Err(_) => return Ok(false),
+            }
+        } else {
+            None
+        };
         let mut args = vec![
             u64::from(self.own_abi.status),
             u64::from(self.source_locations),
@@ -5089,7 +5379,15 @@ impl<M: Module> Codegen<'_, '_, M> {
             .collect::<Vec<_>>();
         let own = graph_ops.len();
         let mut owners = NestedOwners::new();
-        nested_calls(self.world, self.program, body, &mut graph_ops, &mut owners);
+        let own_vars: TypeVars = Rc::new(self.generic_vars.clone());
+        nested_calls(
+            self.world,
+            self.program,
+            body,
+            &own_vars,
+            &mut graph_ops,
+            &mut owners,
+        );
         let nested = graph_ops.len() - own;
         // A handler's nested graph names the body's locals by the aliases
         // of its `Op::Handle` (`$slotN_x` for `x`), so a call there lends
@@ -5123,16 +5421,20 @@ impl<M: Module> Codegen<'_, '_, M> {
             };
             let owner = owners.get(&std::ptr::from_ref(inst));
             // A call in an inlined callee's graph sees that graph's locals
-            // alone, under no generic substitution (the callee has none).
-            let inlined = owner.is_some_and(|(_, inlined)| *inlined);
+            // alone, under the type arguments of the callee's instance
+            // (none for a generic-free callee).
+            let inlined = owner.is_some_and(|o| o.inlined);
             let merged = (is_nested(inst) && !inlined)
-                .then(|| nested_locals_of(&nested_locals, owner.map(|(locals, _)| locals)));
+                .then(|| nested_locals_of(&nested_locals, owner.map(|o| o.locals)));
             let locals = match (&merged, owner) {
                 (Some(merged), _) => merged,
-                (None, Some((locals, true))) => *locals,
+                (None, Some(o)) if o.inlined => o.locals,
                 (None, _) => &body.locals,
             };
-            let generic_vars = inlined.then(|| std::mem::take(&mut self.generic_vars));
+            let generic_vars = inlined.then(|| {
+                let inner = owner.map(|o| (*o.vars).clone()).unwrap_or_default();
+                std::mem::replace(&mut self.generic_vars, inner)
+            });
             let word = self.plain_call(callee, args, capability, &inst.span, locals, &site.bound);
             if let Some(vars) = generic_vars {
                 self.generic_vars = vars;
@@ -5276,6 +5578,7 @@ impl<M: Module> Codegen<'_, '_, M> {
             key,
             name,
             &self.generic_vars,
+            inline_program,
             &args,
             &mut raw_wide_divs,
         )?;
