@@ -2774,6 +2774,53 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_generators_hold_owned_strings_in_their_frames() {
+    // A `String` capture and a `String` local move through the frame by
+    // exchange with an empty string, like a `ChunkSeq`.
+    const SOURCE: &str = r#"
+gen fn lengths(sink text: String) -> u64 {
+    yield text.len();
+    yield wrapping_add(text.len(), 100);
+}
+
+gen fn growing(sink seed: String, count: u64) -> u64 {
+    let mut buffer = String::new();
+    buffer.push_str("ab");
+    let mut index: u64 = 0;
+    while index < count {
+        buffer.push_str("cd");
+        yield wrapping_add(buffer.len(), seed.len());
+        index = wrapping_add(index, 1);
+    }
+    yield wrapping_add(1000, seed.len());
+}
+
+pub fn main() -> u64 {
+    let mut owned = String::new();
+    owned.push_str("abcd");
+    let mut total: u64 = 0;
+    let mut cursor = lengths(sink owned);
+    for n in inout cursor { total = wrapping_add(total, n); }
+    if total != 108 { return 0; }
+    let mut seed = String::new();
+    seed.push_str("xyz");
+    let mut grown: u64 = 0;
+    let mut stream = growing(sink seed, 3);
+    for n in inout stream { grown = wrapping_add(grown, n); }
+    if grown != 1030 { return 0; }
+    42
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("generator-owned-strings", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the Stage 2 string generators"),
+            PROBE_OK
+        );
+    });
+}
+
+#[test]
 fn stage2_types_suspending_matches_in_copy_bounded_generic_generators() {
     // The match binds a payload of the type parameter, which only the
     // checker's probe pass can type; each instantiation gets its own frame.
