@@ -208,6 +208,7 @@ unsafe extern "C" {
     fn vesper_kinetic_tile_count_for_bodies(len: i64) -> i64;
     fn vesper_kinetic_tile_in_bounds(index: i64, len: i64) -> i64;
     fn vesper_kinetic_world_apply_velocity_change(body: i64, body_count: i64, inv_mass: i64, vx: i64, vy: i64, vz: i64, dvx: i64, dvy: i64, dvz: i64, out_vel: *mut u64) -> i64;
+    fn vesper_kinetic_world_config_check(dt: i64, substeps: i64, gravity: *mut u64, grid_origin: *mut u64, has_ground_y: i64, ground_y: i64, cell_size: i64, contact_margin: i64, body_count: i64, radii: *mut u64) -> i64;
     fn vesper_kinetic_world_contact_material_check(static_f: i64, dynamic_f: i64, restitution: i64) -> i64;
     fn vesper_kinetic_world_ground_in_reach(wi: i64, py: i64, radius: i64, ground_y: i64, margin: i64, sweep: i64) -> i64;
     fn vesper_kinetic_world_max_candidate_pairs(max_contacts: i64, body_count: i64) -> i64;
@@ -820,6 +821,15 @@ pub fn world_apply_velocity_change(body: u64, body_count: u64, inv_mass: u32, vx
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(out_vel, |view_out_vel| unsafe { vesper_kinetic_world_apply_velocity_change(body as i64, body_count as i64, inv_mass as i64, vx as i64, vy as i64, vz as i64, dvx as i64, dvy as i64, dvz as i64, view_out_vel) });
+    raw as u8
+}
+
+/// Calls `world_config_check` of the Vesper library `kinetic` (`vesper_kinetic_world_config_check`).
+pub fn world_config_check(dt: u32, substeps: u32, gravity: &[u32], grid_origin: &[u32], has_ground_y: bool, ground_y: u32, cell_size: u32, contact_margin: u32, body_count: u64, radii: &[u32]) -> u8 {
+    // SAFETY: `vesper_kinetic_world_config_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(gravity, |view_gravity| vesper_port_abi::with_slice(grid_origin, |view_grid_origin| vesper_port_abi::with_slice(radii, |view_radii| unsafe { vesper_kinetic_world_config_check(dt as i64, substeps as i64, view_gravity, view_grid_origin, has_ground_y as i64, ground_y as i64, cell_size as i64, contact_margin as i64, body_count as i64, view_radii) })));
     raw as u8
 }
 

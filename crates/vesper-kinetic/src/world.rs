@@ -587,38 +587,75 @@ impl World {
         colliders: &[SphereCollider],
         joints: &[DistanceConstraint],
     ) -> Result<Self, StepError> {
-        if !(finite(config.dt) && config.dt > 0.0) {
-            return Err(StepError::InvalidConfig("dt must be finite and positive"));
-        }
-        if config.substeps == 0 || config.substeps > 64 {
-            return Err(StepError::InvalidConfig("substeps must be in 1..=64"));
-        }
-        if !(config.gravity.iter().all(|g| finite(*g))
-            && config.grid_origin.iter().all(|g| finite(*g))
-            && config.ground_y.is_none_or(finite))
+        #[cfg(vesper_port)]
         {
-            return Err(StepError::InvalidConfig("non-finite vector"));
-        }
-        if !(finite(config.cell_size) && config.cell_size > 0.0) {
-            return Err(StepError::InvalidConfig("cell_size must be positive"));
-        }
-        if !(finite(config.contact_margin) && config.contact_margin >= 0.0) {
-            return Err(StepError::InvalidConfig("contact_margin must be >= 0"));
-        }
-        if bodies.len() > u32::MAX as usize / 2 {
-            return Err(StepError::InvalidConfig("too many bodies"));
-        }
-        let mut max_diameter = 0.0f32;
-        for c in colliders {
-            if !(finite(c.radius) && c.radius > 0.0) {
-                return Err(StepError::InvalidConfig("collider radius must be positive"));
+            let gravity = config.gravity.map(f32::to_bits);
+            let grid_origin = config.grid_origin.map(f32::to_bits);
+            let radii: Vec<u32> = colliders.iter().map(|c| c.radius.to_bits()).collect();
+            match crate::port::world_config_check(
+                config.dt.to_bits(),
+                config.substeps,
+                &gravity,
+                &grid_origin,
+                config.ground_y.is_some(),
+                config.ground_y.unwrap_or(0.0).to_bits(),
+                config.cell_size.to_bits(),
+                config.contact_margin.to_bits(),
+                bodies.len() as u64,
+                &radii,
+            ) {
+                0 => {}
+                1 => return Err(StepError::InvalidConfig("dt must be finite and positive")),
+                2 => return Err(StepError::InvalidConfig("substeps must be in 1..=64")),
+                3 => return Err(StepError::InvalidConfig("non-finite vector")),
+                4 => return Err(StepError::InvalidConfig("cell_size must be positive")),
+                5 => return Err(StepError::InvalidConfig("contact_margin must be >= 0")),
+                6 => return Err(StepError::InvalidConfig("too many bodies")),
+                7 => {
+                    return Err(StepError::InvalidConfig("collider radius must be positive"));
+                }
+                _ => {
+                    return Err(StepError::InvalidConfig(
+                        "cell_size smaller than largest collider diameter plus margin",
+                    ));
+                }
             }
-            max_diameter = det::max(det::add(c.radius, c.radius), max_diameter);
         }
-        if det::add(max_diameter, config.contact_margin) > config.cell_size {
-            return Err(StepError::InvalidConfig(
-                "cell_size smaller than largest collider diameter plus margin",
-            ));
+        #[cfg(not(vesper_port))]
+        {
+            if !(finite(config.dt) && config.dt > 0.0) {
+                return Err(StepError::InvalidConfig("dt must be finite and positive"));
+            }
+            if config.substeps == 0 || config.substeps > 64 {
+                return Err(StepError::InvalidConfig("substeps must be in 1..=64"));
+            }
+            if !(config.gravity.iter().all(|g| finite(*g))
+                && config.grid_origin.iter().all(|g| finite(*g))
+                && config.ground_y.is_none_or(finite))
+            {
+                return Err(StepError::InvalidConfig("non-finite vector"));
+            }
+            if !(finite(config.cell_size) && config.cell_size > 0.0) {
+                return Err(StepError::InvalidConfig("cell_size must be positive"));
+            }
+            if !(finite(config.contact_margin) && config.contact_margin >= 0.0) {
+                return Err(StepError::InvalidConfig("contact_margin must be >= 0"));
+            }
+            if bodies.len() > u32::MAX as usize / 2 {
+                return Err(StepError::InvalidConfig("too many bodies"));
+            }
+            let mut max_diameter = 0.0f32;
+            for c in colliders {
+                if !(finite(c.radius) && c.radius > 0.0) {
+                    return Err(StepError::InvalidConfig("collider radius must be positive"));
+                }
+                max_diameter = det::max(det::add(c.radius, c.radius), max_diameter);
+            }
+            if det::add(max_diameter, config.contact_margin) > config.cell_size {
+                return Err(StepError::InvalidConfig(
+                    "cell_size smaller than largest collider diameter plus margin",
+                ));
+            }
         }
         for (i, b) in bodies.iter().enumerate() {
             if !b.pos.iter().chain(&b.vel).all(|v| finite(*v)) {
