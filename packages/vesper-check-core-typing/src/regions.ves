@@ -9,8 +9,8 @@
 use @vesper/check-data::util::{add, n32, u32_at, w};
 use @vesper/check-data::types::{EffNode, Types, default_type, TyKind, TyMode};
 use self::exprs::{
-    Ck, Ex, Inst, actual_arg, cap_at, cap_label, effect_decl, expect_type, expr, expr_expected,
-    lookup_alias, mode, named, require_effect, total_caps
+    Ck, Ex, FROZEN_OWNED_CALLEE, Inst, actual_arg, cap_at, cap_label, effect_decl, expect_type,
+    expr, expr_expected, lookup_alias, mode, named, require_effect, total_caps
 };
 use self::report::{error};
 use self::relations::{item, refine_annotation, unresolved};
@@ -19,6 +19,7 @@ const NONE32: u32 = 4294967295;
 
 // Argument passing (keep equal to exprs.ves).
 const P_INOUT: u8 = 1;
+const P_SINK: u8 = 2;
 
 // `regions::REGION_EFFECT`, `regions::BOX_TYPE` and
 // `regions::WATERMARK_TYPE`.
@@ -368,8 +369,15 @@ pub fn region_op(inout ck: Ck, cap: u32, op: u32, ex: Ex, expected: u32) -> u32 
         rest_exprs(inout ck, ex, 0);
         return hole;
     }
+    // The operands are values unless one is written with an explicit pass
+    // other than `sink`: such a call does not lend them (E0313 of a frozen
+    // binding is the checker's for calls that do).
+    let mut owns_operands = true;
     for i in 0..w(ex.n) {
         let arg = actual_arg(in ck, ex, i);
+        if arg.explicit && arg.pass != P_SINK {
+            owns_operands = false;
+        }
         if arg.explicit && arg.pass == P_INOUT {
             let arg_ex = ck.ex(arg.expr);
             error(
@@ -379,6 +387,9 @@ pub fn region_op(inout ck: Ck, cap: u32, op: u32, ex: Ex, expected: u32) -> u32 
                 arg_ex.end
             );
         }
+    }
+    if owns_operands {
+        let set = ck.frozen_facts.try_set(w(ex.x), FROZEN_OWNED_CALLEE);
     }
     let mut result = hole;
     if is_op(in ck, op, OP_BOX) {

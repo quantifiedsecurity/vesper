@@ -1,0 +1,307 @@
+// Parameter projections (`inout broker.{index, metrics}: Broker`), which
+// core typing does not check: `Checker::check_fn` rejects a projection that is
+// not a field of the parameter (E0300) and projections that overlap (E0301),
+// `Checker::check_place` rejects a use of the parameter outside its declared
+// paths (E0304), and a call lends the argument's place through the callee's
+// projection paths only. The paths are in the AST, not in core typing's
+// parameter rows, so `projections_of` reads them by parameter span.
+
+use @vesper/ast::{Ast, ArgNode, ParamNode, list_at, list_len, none};
+use @vesper/check-collect::{name_text};
+use @vesper/check-core-typing::exprs::{Ck, ex_site, field_path, fn_index};
+use @vesper/check-data::util::{u32_at};
+use @vesper-std/arena::{idx_from_raw};
+
+const NONE32: u32 = 4294967295;
+const NONE64: u64 = 18446744073709551615;
+
+// Expression kinds of the stream (`E_*` of check-core-typing's exprs.ves).
+const E_NAME: u8 = 5;
+const E_CALL: u8 = 9;
+const E_FIELD: u8 = 10;
+
+// A parameter with projections: its span and its paths, `count` records of
+// `Projections.paths` from `first`.
+pub copy struct ProjParam {
+    start: u64,
+    end: u64,
+    first: u64,
+    count: u64
+}
+
+// One declared path: `len` field symbols of `Projections.syms` from `at`.
+pub copy struct ProjPath {
+    at: u64,
+    len: u64
+}
+
+pub struct Projections {
+    params: ChunkSeq[ProjParam],
+    paths: ChunkSeq[ProjPath],
+    syms: ChunkSeq[u32],
+    // Some argument writes projections (`f(inout x.{a})`): the arguments'
+    // paths and modes must match the parameter's (E0308), which is not
+    // followed.
+    arg_projections: bool,
+    // A parameter's projection has a passing mode other than the parameter's.
+    mixed_modes: bool
+}
+
+// The projections the source declares on its parameters.
+pub fn projections_of(inout ck: Ck, in a: Ast) -> Projections {
+    let mut params: ChunkSeq[ProjParam] = ChunkSeq::new[ProjParam]();
+    let mut paths: ChunkSeq[ProjPath] = ChunkSeq::new[ProjPath]();
+    let mut syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut mixed_modes = false;
+    for i in 0..a.params.len() {
+        let p = a.params.get_or(
+            idx_from_raw[ParamNode](wrapping_u32(i)),
+            ParamNode {
+                name: none(),
+                pass: 0,
+                projections: 0,
+                projection_passes: 0,
+                ty: none(),
+                start: 0,
+                end: 0
+            }
+        );
+        let count = list_len(in a, p.projections);
+        if count == 0 {
+            continue;
+        }
+        let modes = list_len(in a, p.projection_passes);
+        // No per-branch modes: every projection takes the parameter's.
+        if modes != 0 && modes != count {
+            mixed_modes = true;
+        }
+        for j in 0..modes {
+            if widen_u64(list_at(in a, p.projection_passes, j)) != widen_u64(p.pass) {
+                mixed_modes = true;
+            }
+        }
+        params.push(ProjParam {
+            start: widen_u64(p.start),
+            end: widen_u64(p.end),
+            first: paths.len(),
+            count: count
+        });
+        for j in 0..count {
+            let path = list_at(in a, p.projections, j);
+            let len = list_len(in a, path);
+            paths.push(ProjPath { at: syms.len(), len: len });
+            for k in 0..len {
+                let text = name_text(in a, list_at(in a, path, k));
+                syms.push(ck.ctx.names.intern(in text.as_bytes()));
+            }
+        }
+    }
+    let mut arg_projections = false;
+    for i in 0..a.args.len() {
+        let arg = a.args.get_or(
+            idx_from_raw[ArgNode](wrapping_u32(i)),
+            ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 }
+        );
+        if list_len(in a, arg.projections) != 0 {
+            arg_projections = true;
+        }
+    }
+    Projections {
+        params: params,
+        paths: paths,
+        syms: syms,
+        arg_projections: arg_projections,
+        mixed_modes: mixed_modes
+    }
+}
+
+// The index in `proj.params` of the parameter spanning `start..end`, or
+// NONE64.
+pub fn projected_at(in proj: Projections, start: u64, end: u64) -> u64 {
+    for i in 0..proj.params.len() {
+        match proj.params.try_get(i) {
+            Option::Some(p) => {
+                if p.start == start && p.end == end {
+                    return i;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    NONE64
+}
+
+fn proj_param(in proj: Projections, i: u64) -> ProjParam {
+    match proj.params.try_get(i) {
+        Option::Some(p) => p,
+        Option::None => ProjParam { start: 0, end: 0, first: 0, count: 0 },
+    }
+}
+
+// How many paths the projected parameter `i` of `proj.params` declares.
+pub fn path_count(in proj: Projections, i: u64) -> u64 {
+    proj_param(in proj, i).count
+}
+
+// The field symbols of declared path `k` of the projected parameter `i`.
+pub fn declared_path(in proj: Projections, i: u64, k: u64) -> ChunkSeq[u32] {
+    let first = proj_param(in proj, i).first;
+    let path = match proj.paths.try_get(wrapping_add(first, k)) {
+        Option::Some(p) => p,
+        Option::None => ProjPath { at: 0, len: 0 },
+    };
+    let mut symbols: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for j in 0..path.len {
+        symbols.push(u32_at(in proj.syms, wrapping_add(path.at, j)));
+    }
+    symbols
+}
+
+// Whether one of the paths is a prefix of the other (equal paths overlap).
+pub fn overlaps(in a: ChunkSeq[u32], in b: ChunkSeq[u32]) -> bool {
+    let shared = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..shared {
+        if u32_at(in a, i) != u32_at(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The field names of the field-access chain `e` (`x.a.b`: a, b), outermost
+// last, and the id of its root name; NONE32 when `e` is not a chain rooted at
+// a local binding.
+pub fn field_chain(in ck: Ck, e: u32, inout chain: ChunkSeq[u32]) -> u32 {
+    let mut outward: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut at = e;
+    for guard in 0..ck.exs.len() {
+        if widen_u64(at) >= ck.exs.len() {
+            return NONE32;
+        }
+        let ex = ck.ex(at);
+        if ex.kind == E_NAME {
+            if ex.y != 0 || ex_site(in ck, at) == NONE64 {
+                return NONE32;
+            }
+            let mut k = outward.len();
+            for step in 0..outward.len() {
+                k = wrapping_sub(k, 1);
+                chain.push(u32_at(in outward, k));
+            }
+            return at;
+        }
+        if ex.kind != E_FIELD {
+            return NONE32;
+        }
+        outward.push(ex.y);
+        at = ex.x;
+    }
+    NONE32
+}
+
+// The projections of the parameter an argument `i` of the call `call` binds,
+// as an index of `proj.params`, or NONE64 for an unknown or unprojected one.
+// Only a call of a function by name is followed.
+pub fn argument_projection(in ck: Ck, in proj: Projections, call: u32, i: u64) -> u64 {
+    let ex = ck.ex(call);
+    let callee = ck.ex(ex.x);
+    if callee.kind != E_NAME {
+        return NONE64;
+    }
+    let f = fn_index(in ck, callee.x);
+    if f == NONE32 {
+        return NONE64;
+    }
+    let sig = ck.fsig(f);
+    if i >= widen_u64(sig.param_count) {
+        return NONE64;
+    }
+    let p = ck.param(wrapping_add(widen_u64(sig.param_start), i));
+    projected_at(in proj, p.start, p.end)
+}
+
+// For each expression, the field access whose base it is (not a method
+// callee), or NONE32.
+fn field_parents(in ck: Ck) -> ChunkSeq[u32] {
+    let mut callees: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut parents: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..ck.exs.len() {
+        callees.push(0);
+        parents.push(NONE32);
+    }
+    for i in 0..ck.exs.len() {
+        let ex = ck.ex(wrapping_u32(i));
+        if ex.kind == E_CALL && widen_u64(ex.x) < ck.exs.len() {
+            let ok = callees.try_set(widen_u64(ex.x), 1);
+        }
+    }
+    for i in 0..ck.exs.len() {
+        let ex = ck.ex(wrapping_u32(i));
+        if ex.kind == E_FIELD
+            && widen_u64(ex.x) < ck.exs.len()
+            && callees.try_get(i).unwrap_or(0) == 0
+        {
+            let ok = parents.try_set(widen_u64(ex.x), wrapping_u32(i));
+        }
+    }
+    parents
+}
+
+// Whether the projected parameter `p` of the checker (parameter `pi` of
+// `proj.params`) declares valid, disjoint paths and every use of it in the
+// source extends one of them.
+pub fn projections_sound(inout ck: Ck, in proj: Projections, p: u32) -> bool {
+    let param = ck.param(widen_u64(p));
+    let pi = projected_at(in proj, param.start, param.end);
+    if pi == NONE64 || proj.arg_projections || proj.mixed_modes {
+        return false;
+    }
+    let count = path_count(in proj, pi);
+    for k in 0..count {
+        let path = declared_path(in proj, pi, k);
+        // E0300: the projection is a field path of the parameter's type.
+        if path.len() == 0 || field_path(inout ck, param.ty, in path) == NONE32 {
+            return false;
+        }
+        // E0301: no two projections overlap.
+        for j in 0..k {
+            let earlier = declared_path(in proj, pi, j);
+            if overlaps(in path, in earlier) {
+                return false;
+            }
+        }
+    }
+    // E0304: each use of the parameter reaches into a declared path.
+    let parents = field_parents(in ck);
+    for id in 0..ck.exs.len() {
+        let ex = ck.ex(wrapping_u32(id));
+        if ex.kind != E_NAME || ex.x != param.name || ex.y != 0 {
+            continue;
+        }
+        let site = ex_site(in ck, wrapping_u32(id));
+        if site != NONE64 && site != param.start {
+            continue;
+        }
+        let mut chain: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut at = wrapping_u32(id);
+        for guard in 0..ck.exs.len() {
+            let parent = parents.try_get(widen_u64(at)).unwrap_or(NONE32);
+            if parent == NONE32 {
+                break;
+            }
+            chain.push(ck.ex(parent).y);
+            at = parent;
+        }
+        let mut within = false;
+        for k in 0..count {
+            let path = declared_path(in proj, pi, k);
+            if path.len() <= chain.len() && overlaps(in path, in chain) {
+                within = true;
+            }
+        }
+        if !within {
+            return false;
+        }
+    }
+    true
+}
