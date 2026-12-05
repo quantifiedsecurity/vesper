@@ -302,8 +302,14 @@ fn record(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
             return;
         }
         // @vesper/native-lib gives no sequence runtime words, so a body
-        // that frees drop slots stays with the walk (#2653).
-        if codegen_swap::body::defines_runtime(args) {
+        // that frees drop slots stays with the walk (#2653). Every object
+        // body's request carries the words now (#5834), so the drop plan of
+        // the function's own graph says what frees.
+        let frees = program
+            .functions
+            .get(&function)
+            .is_some_and(|f| !vesper::fip::seq_drop_plan(world, f).is_empty());
+        if frees && codegen_swap::body::defines_runtime(args) {
             r.refused = Some(format!("{function}: frees drop slots"));
             return;
         }
