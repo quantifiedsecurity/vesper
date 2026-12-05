@@ -450,6 +450,11 @@ fn checked_arithmetic_boundaries() {
                 "fn op(a: {k}, b: {k}) -> {k} {{ {op}(a, b) }}\nfn main() -> {k} {{ op({m}, 3) }}"
             ));
         }
+        for op in ["&", "|", "^"] {
+            cases.push(format!(
+                "fn op(a: {k}, b: {k}) -> ({k}, {k}) {{ (a {op} b, b {op} 6) }}\nfn main() -> ({k}, {k}) {{ op({m}, 5) }}"
+            ));
+        }
         for cmp in ["<", "<=", ">", ">=", "==", "!="] {
             cases.push(format!(
                 "fn c(a: {k}, b: {k}) -> (bool, bool, bool) {{ (a {cmp} b, b {cmp} a, a {cmp} a) }}\nfn main() -> (bool, bool, bool) {{ c({m}, 1) }}"
@@ -466,6 +471,12 @@ fn checked_arithmetic_boundaries() {
         ("7", "%", "-2"),
         ("-3037000500", "*", "3037000500"),
         ("3037000499", "*", "3037000499"),
+        // Bitwise operations on negative operands use their
+        // two's-complement words.
+        ("-9223372036854775808", "&", "-1"),
+        ("-6", "|", "5"),
+        ("-6", "^", "-1"),
+        ("-6", "&", "7"),
     ] {
         cases.push(format!(
             "fn op(a: i64, b: i64) -> i64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {{ a {op} b }}\nfn main() -> i64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {{ op({a}, {b}) }}"

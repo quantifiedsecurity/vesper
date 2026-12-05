@@ -82,6 +82,8 @@ inductive ArithOp | add | sub | mul | div | rem
   deriving DecidableEq, Repr
 inductive WrapOp | add | sub | mul
   deriving DecidableEq, Repr
+inductive BitOp | and | or | xor
+  deriving DecidableEq, Repr
 inductive FloatOp | add | sub | mul | div
   deriving DecidableEq, Repr
 inductive Cond | eq | ne | lt | le | gt | ge
@@ -99,6 +101,8 @@ inductive Lir
   | move (d a : Nat)
   | arith (op : ArithOp) (k : Kind) (d a b : Nat)
   | wrapping (op : WrapOp) (k : Kind) (d a b : Nat)
+  -- `&`, `|`, `^` on the operands' two's-complement words.
+  | bitwise (op : BitOp) (k : Kind) (d a b : Nat)
   | neg (k : Kind) (d a : Nat)
   | not (d a : Nat)
   | compare (c : Cond) (k : Kind) (d a b : Nat)
@@ -163,6 +167,22 @@ def wrapInto (k : Kind) (r : Int) : Int :=
   | .i64 => toS (r % W)
   | _ => r % k.modulus
 
+/-- Bitwise operations on machine words (as natural numbers below `2^64`). -/
+def bitOp : BitOp → Nat → Nat → Nat
+  | .and, x, y => x &&& y
+  | .or, x, y => x ||| y
+  | .xor, x, y => x ^^^ y
+
+/-- `&`, `|`, `^` on two values of kind `k`: the operation on their
+two's-complement words, read back signed for `i64`. For in-range unsigned
+operands the word is the value itself, so this is the operation on the
+naturals; the result of in-range operands is again in range. -/
+def bitwise (op : BitOp) (k : Kind) (x y : Int) : Int :=
+  let r := Int.ofNat (bitOp op (enc x).toNat (enc y).toNat)
+  match k with
+  | .i64 => toS r
+  | _ => r
+
 def checkedArith (op : ArithOp) (k : Kind) (x y : Int) : Res Int :=
   match op with
   | .add => if fits k (x + y) then .ok (x + y) else .abort .overflow
@@ -217,6 +237,8 @@ def lirStep (r : Lir) (s : Store) : Res Store :=
       (checkedArith op k (s (.slot a)) (s (.slot b))).bind fun v => .ok (upd s (.slot d) v)
   | .wrapping op k d a b =>
       .ok (upd s (.slot d) (wrapInto k (wrapOp op (s (.slot a)) (s (.slot b)))))
+  | .bitwise op k d a b =>
+      .ok (upd s (.slot d) (bitwise op k (s (.slot a)) (s (.slot b))))
   | .neg k d a =>
       if fits k (-(s (.slot a))) then .ok (upd s (.slot d) (-(s (.slot a))))
       else .abort .overflow
@@ -254,6 +276,7 @@ inductive M
   | mulchk (sg : Sign)
   | wrap (op : WrapOp)
   | andr2
+  | bit (op : BitOp)
   | trapgtu
   | trapzero
   | trapdivovf
@@ -322,6 +345,7 @@ def Mach.step (i : M) (m : Mach) : Res Mach :=
       if p / W ≠ 0 then .abort .overflow else .ok (setReg (setReg m .r0 (p % W)) .r2 0)
   | .wrap op => .ok (setReg m .r0 (wrapOp op a b % W))
   | .andr2 => .ok (setReg m .r0 (andMask a c))
+  | .bit op => .ok (setReg m .r0 (Int.ofNat (bitOp op a.toNat b.toNat)))
   | .trapgtu => if a > c then .abort .overflow else .ok m
   | .trapzero => if b = 0 then .abort .divZero else .ok m
   | .trapdivovf =>
@@ -400,6 +424,7 @@ def select : Lir → List M
         | some mask => [.wrap op, .imm .r2 mask, .andr2]
         | none => [.wrap op]
       binary a b body d
+  | .bitwise op _ d a b => binary a b [.bit op] d
   | .neg k d a => [.ld .r0 (.slot a), .negchk k.sign, .st (.slot d) .r0]
   | .not d a => [.ld .r0 (.slot a), .xorone, .st (.slot d) .r0]
   | .compare c k d a b => binary a b [.cmp c k.sign] d
@@ -437,6 +462,7 @@ here): integer operands lie in their kind's range, booleans are 0 or 1. -/
 def Typed : Lir → Store → Prop
   | .arith _ k _ a b, s => k ≠ .bool ∧ InRange k (s (.slot a)) ∧ InRange k (s (.slot b))
   | .wrapping _ k _ a b, s => k ≠ .bool ∧ InRange k (s (.slot a)) ∧ InRange k (s (.slot b))
+  | .bitwise _ k _ a b, s => k ≠ .bool ∧ InRange k (s (.slot a)) ∧ InRange k (s (.slot b))
   | .neg k _ a, s => k ≠ .bool ∧ InRange k (s (.slot a))
   | .not _ a, s => InRange .bool (s (.slot a))
   | .compare _ k _ a b, s => InRange k (s (.slot a)) ∧ InRange k (s (.slot b))
@@ -516,6 +542,22 @@ theorem fword_enc (f : Float) : fword f = enc (fword f) := by
 
 theorem fbits_enc (x : Int) : fbits (enc x) = fbits x := by
   simp only [fbits, enc_idem]
+
+theorem bitOp_lt (n : Nat) (op : BitOp) (x y : Nat) (hx : x < 2 ^ n) (hy : y < 2 ^ n) :
+    bitOp op x y < 2 ^ n := by
+  cases op
+  · exact Nat.and_lt_two_pow x hy
+  · exact Nat.or_lt_two_pow hx hy
+  · exact Nat.xor_lt_two_pow hx hy
+
+theorem enc_toNat_lt (v : Int) : (enc v).toNat < 2 ^ 64 := by
+  unfold enc W; omega
+
+/-- A bitwise result is the encoding of the slot IR value. -/
+theorem enc_bitwise (k : Kind) (n : Nat) (h : n < 2 ^ 64) :
+    enc (match k with | .i64 => toS (Int.ofNat n) | _ => Int.ofNat n) = Int.ofNat n := by
+  cases k <;> simp only [enc, toS, W, H, Int.ofNat_eq_natCast] <;>
+    first | omega | (by_cases hn : (n : Int) < 9223372036854775808 <;> simp [hn] <;> omega)
 
 /-! ### Row theorems -/
 
@@ -650,6 +692,13 @@ theorem sim_wrapping (op : WrapOp) (k : Kind) (d a b : Nat)
     | (simp only [Sim]; exact rel_st s m hR _ _ _ _ (by simp only [enc, W] <;> omega))
     | (simp only [Sim]; done)
 
+theorem sim_bitwise (op : BitOp) (k : Kind) (d a b : Nat) :
+    Sim (lirStep (.bitwise op k d a b) s) (run (select (.bitwise op k d a b)) m) := by
+  simp only [lirStep, select, binary, run, List.cons_append, List.nil_append]
+  simp [Mach.step, setReg, hR (.slot a), hR (.slot b), Sim]
+  have hn := bitOp_lt 64 op _ _ (enc_toNat_lt (s (.slot a))) (enc_toNat_lt (s (.slot b)))
+  exact rel_st s m hR _ _ _ _ (enc_bitwise k _ hn).symm
+
 theorem sim_neg (k : Kind) (d a : Nat) (ht : Typed (.neg k d a) s) :
     Sim (lirStep (.neg k d a) s) (run (select (.neg k d a)) m) := by
   obtain ⟨hk, ha⟩ := ht
@@ -728,6 +777,7 @@ theorem select_simulates (r : Lir) (s : Store) (m : Mach) (hR : Rel s m) (hd : D
   | move d a => exact sim_move s m hR d a
   | arith op k d a b => exact sim_arith s m hR op k d a b ht
   | wrapping op k d a b => exact sim_wrapping s m hR op k d a b ht
+  | bitwise op k d a b => exact sim_bitwise s m hR op k d a b
   | neg k d a => exact sim_neg s m hR k d a ht
   | not d a => exact sim_not s m hR d a ht
   | compare c k d a b => exact sim_compare s m hR c k d a b ht
@@ -776,6 +826,8 @@ def ArithOp.render : ArithOp → String
   | .add => "add" | .sub => "sub" | .mul => "mul" | .div => "div" | .rem => "rem"
 def WrapOp.render : WrapOp → String
   | .add => "add" | .sub => "sub" | .mul => "mul"
+def BitOp.render : BitOp → String
+  | .and => "and" | .or => "or" | .xor => "xor"
 def FloatOp.render : FloatOp → String
   | .add => "add" | .sub => "sub" | .mul => "mul" | .div => "div"
 def Cond.render : Cond → String
@@ -799,6 +851,7 @@ def M.render : M → String
   | .mulchk sg => s!"mulchk {sg.render}"
   | .wrap op => s!"wrap {op.render}"
   | .andr2 => "andr2"
+  | .bit op => s!"bit {op.render}"
   | .trapgtu => "trapgtu"
   | .trapzero => "trapzero"
   | .trapdivovf => "trapdivovf"
@@ -831,6 +884,8 @@ def tableRows : List (String × Lir) :=
     (s!"arith {op.render} {k.render}", .arith op k 0 1 2)) ++
   ([WrapOp.add, .sub, .mul].flatMap fun op => integerKinds.map fun k =>
     (s!"wrapping {op.render} {k.render}", .wrapping op k 0 1 2)) ++
+  ([BitOp.and, .or, .xor].flatMap fun op => integerKinds.map fun k =>
+    (s!"bitwise {op.render} {k.render}", .bitwise op k 0 1 2)) ++
   (integerKinds.map fun k => (s!"neg {k.render}", .neg k 0 1)) ++
   [("not", .not 0 1)] ++
   ([Cond.eq, .ne, .lt, .le, .gt, .ge].flatMap fun c =>
@@ -881,6 +936,10 @@ def listing : String :=
 #print axioms Vesper.VerifiedCodegen.rel_st
 #print axioms Vesper.VerifiedCodegen.sim_arith
 #print axioms Vesper.VerifiedCodegen.sim_wrapping
+#print axioms Vesper.VerifiedCodegen.sim_bitwise
+#print axioms Vesper.VerifiedCodegen.bitOp_lt
+#print axioms Vesper.VerifiedCodegen.enc_toNat_lt
+#print axioms Vesper.VerifiedCodegen.enc_bitwise
 #print axioms Vesper.VerifiedCodegen.sim_neg
 #print axioms Vesper.VerifiedCodegen.sim_not
 #print axioms Vesper.VerifiedCodegen.sim_compare

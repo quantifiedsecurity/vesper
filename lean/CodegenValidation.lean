@@ -33,7 +33,7 @@ def constantKind (value : Int) : Option Kind :=
   if fits .i64 value then some .i64 else none
 
 def checkRow (facts : Facts) : Lir → Bool
-  | .arith _ kind _ a b | .wrapping _ kind _ a b =>
+  | .arith _ kind _ a b | .wrapping _ kind _ a b | .bitwise _ kind _ a b =>
       kind != .bool && supports facts (.slot a) kind && supports facts (.slot b) kind
   | .neg kind _ a => kind != .bool && supports facts (.slot a) kind
   | .not _ a => supports facts (.slot a) .bool
@@ -48,7 +48,8 @@ def forgetHeap (facts : Facts) : Facts
 def transfer (facts : Facts) : Lir → Facts
   | .const d value => put facts (.slot d) (constantKind value)
   | .move d a => put facts (.slot d) (facts (.slot a))
-  | .arith _ kind d _ _ | .wrapping _ kind d _ _ | .neg kind d _ => put facts (.slot d) (some kind)
+  | .arith _ kind d _ _ | .wrapping _ kind d _ _ | .bitwise _ kind d _ _ | .neg kind d _ =>
+      put facts (.slot d) (some kind)
   | .not d _ | .compare _ _ d _ _ | .fcompare _ d _ _ => put facts (.slot d) (some .bool)
   -- A binary64 bit pattern has no integer-kind fact.
   | .farith _ d _ _ | .fneg d _ => put facts (.slot d) none
@@ -111,6 +112,8 @@ theorem check_row_sound {facts : Facts} {store : Store} (holds : Holds facts sto
     exact ⟨supports_sound holds accepted.1.2, supports_sound holds accepted.2⟩
   case wrapping op k d a b =>
     exact ⟨supports_sound holds accepted.1.2, supports_sound holds accepted.2⟩
+  case bitwise op k d a b =>
+    exact ⟨supports_sound holds accepted.1.2, supports_sound holds accepted.2⟩
   case neg k d a => exact supports_sound holds accepted.2
   case not d a => exact supports_sound holds accepted
   case compare c k d a b => exact ⟨supports_sound holds accepted.1, supports_sound holds accepted.2⟩
@@ -147,6 +150,40 @@ theorem wrapping_result_range (kind : Kind) (value : Int) (integer : kind ≠ .b
     InRange kind (wrapInto kind value) := by
   cases kind <;> simp_all [InRange, Kind.lo, Kind.hi, wrapInto, Kind.modulus, toS, W, H]
   all_goals omega
+
+/-- `&`, `|`, `^` of in-range operands are in range: an unsigned operand's
+word is the value itself, below `2^bits`, and so is the result. -/
+theorem bitwise_result_range (op : BitOp) (kind : Kind) (a b : Int) (integer : kind ≠ .bool)
+    (left : InRange kind a) (right : InRange kind b) : InRange kind (bitwise op kind a b) := by
+  cases kind
+  case bool => contradiction
+  case i64 =>
+    have := bitOp_lt 64 op _ _ (enc_toNat_lt a) (enc_toNat_lt b)
+    simp only [bitwise, InRange, Kind.lo, Kind.hi, toS, H, W, Int.ofNat_eq_natCast]
+    by_cases small : ((bitOp op (enc a).toNat (enc b).toNat : Nat) : Int) < 9223372036854775808
+    · simp only [small, ite_true]; omega
+    · simp only [small, ite_false]; omega
+  case u8 =>
+    simp only [InRange, Kind.lo, Kind.hi] at left right
+    have ha : (enc a).toNat < 2 ^ 8 := by simp only [enc, W]; omega
+    have hb : (enc b).toNat < 2 ^ 8 := by simp only [enc, W]; omega
+    have := bitOp_lt 8 op _ _ ha hb
+    simp only [bitwise, InRange, Kind.lo, Kind.hi, Int.ofNat_eq_natCast]
+    omega
+  case u32 =>
+    simp only [InRange, Kind.lo, Kind.hi] at left right
+    have ha : (enc a).toNat < 2 ^ 32 := by simp only [enc, W]; omega
+    have hb : (enc b).toNat < 2 ^ 32 := by simp only [enc, W]; omega
+    have := bitOp_lt 32 op _ _ ha hb
+    simp only [bitwise, InRange, Kind.lo, Kind.hi, Int.ofNat_eq_natCast]
+    omega
+  case u64 =>
+    simp only [InRange, Kind.lo, Kind.hi] at left right
+    have ha : (enc a).toNat < 2 ^ 64 := by simp only [enc, W]; omega
+    have hb : (enc b).toNat < 2 ^ 64 := by simp only [enc, W]; omega
+    have := bitOp_lt 64 op _ _ ha hb
+    simp only [bitwise, InRange, Kind.lo, Kind.hi, Int.ofNat_eq_natCast]
+    omega
 
 theorem transfer_sound {facts : Facts} {store next : Store} (holds : Holds facts store)
     {row : Lir} (accepted : checkRow facts row = true) (result : lirStep row store = .ok next) :
@@ -194,6 +231,13 @@ theorem transfer_sound {facts : Facts} {store next : Store} (holds : Holds facts
     intro k' same
     cases same
     exact wrapping_result_range k _ typed.1
+  | bitwise op k d a b =>
+    simp only [lirStep, Res.ok.injEq] at result
+    subst next
+    apply put_sound holds
+    intro k' same
+    cases same
+    exact bitwise_result_range op k _ _ typed.1 typed.2.1 typed.2.2
   | neg k d a =>
     simp only [lirStep] at result
     split at result
@@ -344,6 +388,7 @@ end Vesper.CodegenValidation
 #print axioms Vesper.CodegenValidation.remainder_result_range
 #print axioms Vesper.CodegenValidation.checked_result_range
 #print axioms Vesper.CodegenValidation.wrapping_result_range
+#print axioms Vesper.CodegenValidation.bitwise_result_range
 #print axioms Vesper.CodegenValidation.transfer_sound
 #print axioms Vesper.CodegenValidation.validation_sound
 #print axioms Vesper.CodegenValidation.validated_program_simulates

@@ -115,6 +115,8 @@ theorem node_operands {labels : Labels} {certificate : Certificate} {pc : Nat} {
     exact ⟨supports_sound facts accepted.1.1.2, supports_sound facts accepted.1.2⟩
   case wrapping op k d a b =>
     exact ⟨supports_sound facts accepted.1.1.2, supports_sound facts accepted.1.2⟩
+  case bitwise op k d a b =>
+    exact ⟨supports_sound facts accepted.1.1.2, supports_sound facts accepted.1.2⟩
   case neg k d a => exact supports_sound facts accepted.1.2
   case not d a => exact supports_sound facts accepted.1
   case compare c k d a b =>

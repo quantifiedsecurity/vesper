@@ -51,7 +51,7 @@ namespace Vesper.VerifiedCodegen.X64
 /-! ## The instruction subset -/
 
 /-- `op r/m64, r64` with a register `r/m` (`MR` encoding). -/
-inductive Alu | add | sub | and | cmp | test | mov
+inductive Alu | add | sub | and | or | xor | cmp | test | mov
   deriving DecidableEq, Repr
 /-- The `F7 /digit` group on a register. -/
 inductive G3 | mul | neg | div | idiv
@@ -133,7 +133,8 @@ inductive Inst
 /-! ## The specification: the Intel SDM encodings -/
 
 def Alu.code : Alu → Nat
-  | .add => 0x01 | .sub => 0x29 | .and => 0x21 | .cmp => 0x39 | .test => 0x85 | .mov => 0x89
+  | .add => 0x01 | .sub => 0x29 | .and => 0x21 | .or => 0x09 | .xor => 0x31 | .cmp => 0x39
+  | .test => 0x85 | .mov => 0x89
 def G3.digit : G3 → Nat
   | .mul => 4 | .neg => 3 | .div => 6 | .idiv => 7
 def G1.digit : G1 → Nat
@@ -145,7 +146,8 @@ def Sse.code : Sse → Nat
 `MOV`; with a memory operand it is the store). -/
 def aluOf (o : Nat) : Option Alu :=
   if o = 0x01 then some .add else if o = 0x29 then some .sub
-  else if o = 0x21 then some .and else if o = 0x39 then some .cmp
+  else if o = 0x21 then some .and else if o = 0x09 then some .or
+  else if o = 0x31 then some .xor else if o = 0x39 then some .cmp
   else if o = 0x85 then some .test else if o = 0x89 then some .mov else none
 def g3Of (d : Nat) : Option G3 :=
   if d = 4 then some .mul else if d = 3 then some .neg
@@ -738,6 +740,9 @@ def emit (win : Bool) (frame : Nat) : M → List Item
   | .wrap .sub => [.ins (.alu .sub 0 1)]
   | .wrap .mul => [.ins (.imul 0 1)]
   | .andr2 => [.ins (.alu .and 0 2)]
+  | .bit .and => [.ins (.alu .and 0 1)]
+  | .bit .or => [.ins (.alu .or 0 1)]
+  | .bit .xor => [.ins (.alu .xor 0 1)]
   | .trapgtu => [.ins (.alu .cmp 0 2), .br (.jcc JA) ovf]
   | .trapzero => [.ins (.alu .test 1 1), .br (.jcc JE) (trapLabel .divZero)]
   | .trapdivovf => [.ins (.movabs 2 (2 ^ 63)), .ins (.alu .cmp 0 2), .ins (.jcc8 JNE 10),
@@ -896,6 +901,7 @@ theorem emit_ok (win : Bool) (frame : Nat) (m : M) (hm : mBounded frame m) :
       rcases hit with rfl | rfl | rfl <;> simp only [Item.Ok, Inst.Wf, rsp, rbp] <;> omega
   | addchk sg | subchk sg | mulchk sg | div sg | rem sg | negchk sg =>
     cases sg <;> simp [emit, Item.Ok, Br.Ok, Inst.Wf, toXmm, JO, JB, JAE, JE, JNE, JBE, JA, JP, JL, JGE, JLE, JG, ovf, trapLabel, intCC, sseOfOp]
+  | bit op => cases op <;> simp [emit, Item.Ok, Br.Ok, Inst.Wf, toXmm, JO, JB, JAE, JE, JNE, JBE, JA, JP, JL, JGE, JLE, JG, ovf, trapLabel, intCC, sseOfOp]
   | wrap op | fop op => cases op <;> simp [emit, Item.Ok, Br.Ok, Inst.Wf, toXmm, JO, JB, JAE, JE, JNE, JBE, JA, JP, JL, JGE, JLE, JG, ovf, trapLabel, intCC, sseOfOp]
   | cmp c sg => cases c <;> cases sg <;> simp [emit, Item.Ok, Br.Ok, Inst.Wf, toXmm, JO, JB, JAE, JE, JNE, JBE, JA, JP, JL, JGE, JLE, JG, ovf, trapLabel, intCC, sseOfOp]
   | fcmp c => cases c <;> simp [emit, Item.Ok, Br.Ok, Inst.Wf, toXmm, JO, JB, JAE, JE, JNE, JBE, JA, JP, JL, JGE, JLE, JG, ovf, trapLabel, intCC, sseOfOp]
@@ -941,7 +947,7 @@ def samples : List M :=
   [.ld .r0 (.slot 1), .ld .r1 (.slot 300), .st (.out 2) .r0, .ld .r2 (.inn 3),
    .st (.inn 400) .r1, .imm .r0 0x0123456789abcdef, .imm .r2 18446744073709551615] ++
   ([Sign.s, .u].flatMap fun sg => [.addchk sg, .subchk sg, .mulchk sg]) ++
-  [.wrap .add, .wrap .sub, .wrap .mul, .andr2, .trapgtu, .trapzero, .trapdivovf,
+  [.wrap .add, .wrap .sub, .wrap .mul, .andr2, .bit .and, .bit .or, .bit .xor, .trapgtu, .trapzero, .trapdivovf,
    .div .s, .div .u, .rem .s, .rem .u, .negchk .s, .negchk .u, .xorone] ++
   ([Cond.eq, .ne, .lt, .le, .gt, .ge].flatMap fun c => [.cmp c .s, .cmp c .u]) ++
   [.fop .add, .fop .sub, .fop .mul, .fop .div, .fneg] ++

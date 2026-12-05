@@ -260,7 +260,11 @@ fn encoding_models_reserve_exactly_the_rust_abort_labels() {
 #[test]
 fn rust_x64_listing_covers_every_instruction_kind() {
     let listing = vesper::verified_codegen::x64_encoding_listing();
-    assert_eq!(listing.lines().count(), 79);
+    assert_eq!(listing.lines().count(), 82);
+    // and/or/xor rax, rcx
+    assert!(listing.contains("bit and: 48 21 c8\n"));
+    assert!(listing.contains("bit or: 48 09 c8\n"));
+    assert!(listing.contains("bit xor: 48 31 c8\n"));
     // Zero and the last signed-byte frame word use disp8. The next word
     // needs disp32 because the byte 0x80 would sign-extend to a negative offset.
     for encoded in [
@@ -300,7 +304,11 @@ fn rust_x64_listing_covers_every_instruction_kind() {
 #[test]
 fn rust_rv64_listing_covers_every_instruction_kind() {
     let listing = vesper::verified_codegen::rv64_encoding_listing();
-    assert_eq!(listing.lines().count(), 69);
+    assert_eq!(listing.lines().count(), 72);
+    // and/or/xor a0, a0, a1
+    assert!(listing.contains("bit and: 00b57533\n"));
+    assert!(listing.contains("bit or: 00b56533\n"));
+    assert!(listing.contains("bit xor: 00b54533\n"));
     assert!(listing.contains("li r0 18446744073709549568: 80000513\n"));
     assert!(listing.contains("li r1 2047: 7ff00593\n"));
     // Milestone 8: t0 := 1 << 28; t1 := a1 << 3; t0 += t1; ld a0, 24(t0).
@@ -313,7 +321,11 @@ fn rust_rv64_listing_covers_every_instruction_kind() {
 #[test]
 fn rust_a64_listing_covers_every_instruction_kind() {
     let listing = vesper::verified_codegen::a64_encoding_listing();
-    assert_eq!(listing.lines().count(), 70);
+    assert_eq!(listing.lines().count(), 73);
+    // and/orr/eor x0, x0, x1
+    assert!(listing.contains("bit and: 8a010000\n"));
+    assert!(listing.contains("bit or: aa010000\n"));
+    assert!(listing.contains("bit xor: ca010000\n"));
     assert!(listing.contains("li r0 0: d2800000\n"));
     assert!(listing.contains("li r1 65535: d29fffe1\n"));
     assert!(listing.contains("li r2 1311673391471656961: d2800022 f2e24682\n"));
@@ -330,7 +342,8 @@ fn rust_a64_listing_covers_every_instruction_kind() {
 #[test]
 fn rust_table_covers_every_row_kind() {
     let listing = vesper::verified_codegen::table_listing();
-    assert_eq!(listing.lines().count(), 97);
+    assert_eq!(listing.lines().count(), 109);
+    assert!(listing.contains("bitwise xor i64: ld r0 s1; ld r1 s2; bit xor; st s0 r0\n"));
     assert!(listing.contains("loadptr: ld r1 s1; ldh 3; st s0 r0\n"));
     assert!(listing.contains("storeptr: ld r1 s1; ld r0 s2; sth 3\n"));
     assert!(listing.contains("trap region: trap region\n"));

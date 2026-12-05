@@ -155,6 +155,23 @@ impl WrapOp {
         }
     }
 }
+/// Bitwise operations on the two's-complement words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BitOp {
+    And,
+    Or,
+    Xor,
+}
+impl BitOp {
+    pub const ALL: [BitOp; 3] = [Self::And, Self::Or, Self::Xor];
+    fn name(self) -> &'static str {
+        match self {
+            Self::And => "and",
+            Self::Or => "or",
+            Self::Xor => "xor",
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Cond {
     Eq,
@@ -315,6 +332,15 @@ pub enum Lir {
         ovf: Label,
         div0: Label,
     },
+    /// `&`, `|`, `^` on the operands' two's-complement words. The result
+    /// of in-range operands is in range, so nothing is checked.
+    Bitwise {
+        op: BitOp,
+        kind: Kind,
+        dst: Slot,
+        a: Slot,
+        b: Slot,
+    },
 }
 
 impl Lir {
@@ -428,6 +454,8 @@ pub enum M {
     /// Emits no code: sets the labels later `Overflow` and `DivisionByZero`
     /// aborts jump to (see [`Lir::Scope`]).
     Scope(Label, Label),
+    /// `R0 := R0 op R1` bitwise.
+    Bit(BitOp),
 }
 impl fmt::Display for M {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -440,6 +468,7 @@ impl fmt::Display for M {
             Self::MulChk(s) => write!(f, "mulchk {}", s.name()),
             Self::Wrap(op) => write!(f, "wrap {}", op.name()),
             Self::AndR2 => write!(f, "andr2"),
+            Self::Bit(op) => write!(f, "bit {}", op.name()),
             Self::TrapGtU => write!(f, "trapgtu"),
             Self::TrapZero => write!(f, "trapzero"),
             Self::TrapDivOvf => write!(f, "trapdivovf"),
@@ -517,6 +546,7 @@ pub fn select(row: &Lir) -> Vec<M> {
             }
             binary(a, b, &body, dst)
         }
+        Lir::Bitwise { op, dst, a, b, .. } => binary(a, b, &[Bit(op)], dst),
         Lir::Neg { kind, dst, a } => vec![
             Ld(R0, Loc::Slot(a)),
             NegChk(kind.sign()),
@@ -581,6 +611,20 @@ pub fn table_rows() -> Vec<(String, Lir)> {
             rows.push((
                 format!("wrapping {} {}", op.name(), kind.name()),
                 Lir::Wrapping {
+                    op,
+                    kind,
+                    dst,
+                    a,
+                    b,
+                },
+            ));
+        }
+    }
+    for op in BitOp::ALL {
+        for kind in Kind::INTEGERS {
+            rows.push((
+                format!("bitwise {} {}", op.name(), kind.name()),
+                Lir::Bitwise {
                     op,
                     kind,
                     dst,

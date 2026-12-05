@@ -45,7 +45,7 @@ namespace Vesper.VerifiedCodegen.A64
 
 /-- Shifted-register data processing: `ADD`, `ADDS`, `SUB`, `SUBS` and the
 logical `AND`, 64-bit (`sf = 1`). -/
-inductive SOp | add | adds | sub | subs | and
+inductive SOp | add | adds | sub | subs | and | orr | eor
   deriving DecidableEq, Repr
 /-- The shift applied to `Rm` (`shift` field: `LSL = 00`, `ASR = 10`). -/
 inductive Shift | lsl | asr
@@ -112,7 +112,8 @@ def sext (n : Nat) (x : Nat) : Int :=
 /-- Bits 31:24 (`sf op S 01011` or `sf opc 01010`) of the shifted-register
 forms. -/
 def SOp.code : SOp → Nat
-  | .add => 0x8b | .adds => 0xab | .sub => 0xcb | .subs => 0xeb | .and => 0x8a
+  | .add => 0x8b | .adds => 0xab | .sub => 0xcb | .subs => 0xeb | .and => 0x8a | .orr => 0xaa
+  | .eor => 0xca
 def Shift.code : Shift → Nat
   | .lsl => 0 | .asr => 2
 /-- `op31` (bits 23:21) and `o0` (bit 15). -/
@@ -186,10 +187,13 @@ def decode (w : Nat) : Option Inst :=
   | 0x24 => match fld w 23 3 with
     | 2 => some (.aimm .add (rd w) (rn w) (fld w 10 12) (fld w 22 1))
     | _ => none
-  -- ADDS (shifted register); STP (pre-index) and LDP (post-index), opc = 10.
+  -- ADDS and ORR (shifted register); STP (pre-index) and LDP (post-index),
+  -- opc = 10.
   | 0x2a => match fld w 22 4 with
     | 12 => sregD .adds .lsl w
     | 14 => sregD .adds .asr w
+    | 8 => sregD .orr .lsl w
+    | 10 => sregD .orr .asr w
     | 6 => some (.stpPre (rd w) (fld w 10 5) (rn w) (sext 6 (fld w 15 7)))
     | 3 => some (.ldpPost (rd w) (fld w 10 5) (rn w) (sext 6 (fld w 15 7)))
     | _ => none
@@ -197,10 +201,12 @@ def decode (w : Nat) : Option Inst :=
   | 0x2c => match fld w 23 3 with
     | 2 => some (.aimm .adds (rd w) (rn w) (fld w 10 12) (fld w 22 1))
     | _ => none
-  -- SUB and SUBS (shifted register).
+  -- SUB, EOR and SUBS (shifted register).
   | 0x32 => match fld w 22 4 with
     | 12 => sregD .sub .lsl w
     | 14 => sregD .sub .asr w
+    | 8 => sregD .eor .lsl w
+    | 10 => sregD .eor .asr w
     | _ => none
   | 0x3a => match fld w 22 4 with
     | 12 => sregD .subs .lsl w
@@ -525,6 +531,42 @@ theorem decode_encode (i : Inst) (h : i.Wf) :
       have e4 : rn (encode (.sreg .and .asr d n m amt)) = n := by fields
       have e5 : rm (encode (.sreg .and .asr d n m amt)) = m := by fields
       have e6 : fld (encode (.sreg .and .asr d n m amt)) 10 6 = amt := by fields
+      unfold decode; rw [e0, e1]; unfold sregD; rw [e2, e3, e4, e5, e6]; rfl
+    · refine ⟨by fields, ?_⟩
+      have e0 : fld (encode (.sreg .orr .lsl d n m amt)) 26 6 = 0x2a := by fields
+      have e1 : fld (encode (.sreg .orr .lsl d n m amt)) 22 4 = 8 := by fields
+      have e2 : fld (encode (.sreg .orr .lsl d n m amt)) 21 1 = 0 := by fields
+      have e3 : rd (encode (.sreg .orr .lsl d n m amt)) = d := by fields
+      have e4 : rn (encode (.sreg .orr .lsl d n m amt)) = n := by fields
+      have e5 : rm (encode (.sreg .orr .lsl d n m amt)) = m := by fields
+      have e6 : fld (encode (.sreg .orr .lsl d n m amt)) 10 6 = amt := by fields
+      unfold decode; rw [e0, e1]; unfold sregD; rw [e2, e3, e4, e5, e6]; rfl
+    · refine ⟨by fields, ?_⟩
+      have e0 : fld (encode (.sreg .orr .asr d n m amt)) 26 6 = 0x2a := by fields
+      have e1 : fld (encode (.sreg .orr .asr d n m amt)) 22 4 = 10 := by fields
+      have e2 : fld (encode (.sreg .orr .asr d n m amt)) 21 1 = 0 := by fields
+      have e3 : rd (encode (.sreg .orr .asr d n m amt)) = d := by fields
+      have e4 : rn (encode (.sreg .orr .asr d n m amt)) = n := by fields
+      have e5 : rm (encode (.sreg .orr .asr d n m amt)) = m := by fields
+      have e6 : fld (encode (.sreg .orr .asr d n m amt)) 10 6 = amt := by fields
+      unfold decode; rw [e0, e1]; unfold sregD; rw [e2, e3, e4, e5, e6]; rfl
+    · refine ⟨by fields, ?_⟩
+      have e0 : fld (encode (.sreg .eor .lsl d n m amt)) 26 6 = 0x32 := by fields
+      have e1 : fld (encode (.sreg .eor .lsl d n m amt)) 22 4 = 8 := by fields
+      have e2 : fld (encode (.sreg .eor .lsl d n m amt)) 21 1 = 0 := by fields
+      have e3 : rd (encode (.sreg .eor .lsl d n m amt)) = d := by fields
+      have e4 : rn (encode (.sreg .eor .lsl d n m amt)) = n := by fields
+      have e5 : rm (encode (.sreg .eor .lsl d n m amt)) = m := by fields
+      have e6 : fld (encode (.sreg .eor .lsl d n m amt)) 10 6 = amt := by fields
+      unfold decode; rw [e0, e1]; unfold sregD; rw [e2, e3, e4, e5, e6]; rfl
+    · refine ⟨by fields, ?_⟩
+      have e0 : fld (encode (.sreg .eor .asr d n m amt)) 26 6 = 0x32 := by fields
+      have e1 : fld (encode (.sreg .eor .asr d n m amt)) 22 4 = 10 := by fields
+      have e2 : fld (encode (.sreg .eor .asr d n m amt)) 21 1 = 0 := by fields
+      have e3 : rd (encode (.sreg .eor .asr d n m amt)) = d := by fields
+      have e4 : rn (encode (.sreg .eor .asr d n m amt)) = n := by fields
+      have e5 : rm (encode (.sreg .eor .asr d n m amt)) = m := by fields
+      have e6 : fld (encode (.sreg .eor .asr d n m amt)) 10 6 = amt := by fields
       unfold decode; rw [e0, e1]; unfold sregD; rw [e2, e3, e4, e5, e6]; rfl
   | dp3 op d n m a =>
     obtain ⟨h1, h2, h3, h4, h5⟩ := h
@@ -868,6 +910,9 @@ def emit : M → List Item
   | .wrap .sub => [.ins (.sreg .sub .lsl 0 0 1 0)]
   | .wrap .mul => [.ins (.dp3 .madd 0 0 1 31)]
   | .andr2 => [.ins (.sreg .and .lsl 0 0 2 0)]
+  | .bit .and => [.ins (.sreg .and .lsl 0 0 1 0)]
+  | .bit .or => [.ins (.sreg .orr .lsl 0 0 1 0)]
+  | .bit .xor => [.ins (.sreg .eor .lsl 0 0 1 0)]
   | .trapgtu => [cmpR 0 2, .br (.bcond HI) ovf]
   | .trapzero => [.br (.cbz 1) (trapLabel .divZero)]
   | .trapdivovf => [.ins (.movz 2 3 0x8000), cmpR 0 2, .ins (.bcond NE 3),
@@ -1004,6 +1049,7 @@ theorem emit_ok (m : M) (hm : mBounded m) : ∀ it ∈ emit m, it.Ok := by
   | addchk sg | subchk sg | mulchk sg | div sg | rem sg | negchk sg =>
     cases sg <;> decide
   | wrap op | fop op => cases op <;> decide
+  | bit op => cases op <;> decide
   | cmp c sg => cases c <;> cases sg <;> decide
   | fcmp c => cases c <;> decide
   | trap f => cases f <;> decide
@@ -1027,6 +1073,7 @@ theorem emit_length (m : M) : (emit m).length ≤ 8 := by
   | addchk sg | subchk sg | mulchk sg | div sg | rem sg | negchk sg =>
     cases sg <;> decide
   | wrap op | fop op => cases op <;> decide
+  | bit op => cases op <;> decide
   | cmp c sg => cases c <;> cases sg <;> decide
   | fcmp c => cases c <;> decide
   | trap f => cases f <;> decide
@@ -1051,7 +1098,7 @@ def samples : List M :=
   [.ld .r0 (.slot 1), .ld .r1 (.slot 300), .st (.out 2) .r0, .ld .r2 (.inn 3),
    .st (.inn 400) .r1, .imm .r0 0x0123456789abcdef, .imm .r2 18446744073709551615] ++
   ([Sign.s, .u].flatMap fun sg => [.addchk sg, .subchk sg, .mulchk sg]) ++
-  [.wrap .add, .wrap .sub, .wrap .mul, .andr2, .trapgtu, .trapzero, .trapdivovf,
+  [.wrap .add, .wrap .sub, .wrap .mul, .andr2, .bit .and, .bit .or, .bit .xor, .trapgtu, .trapzero, .trapdivovf,
    .div .s, .div .u, .rem .s, .rem .u, .negchk .s, .negchk .u, .xorone] ++
   ([Cond.eq, .ne, .lt, .le, .gt, .ge].flatMap fun c => [.cmp c .s, .cmp c .u]) ++
   [.fop .add, .fop .sub, .fop .mul, .fop .div, .fneg] ++

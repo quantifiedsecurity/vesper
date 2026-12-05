@@ -108,6 +108,13 @@ fn encode_row(row: &Lir, out: &mut Vec<u64>) {
         Lir::Enter { words } => [head(20, 0, 0), w(words), 0, 0],
         Lir::Return => [head(21, 0, 0), 0, 0, 0],
         Lir::Trap(k) => [head(22, k as u64, 0), 0, 0, 0],
+        Lir::Bitwise {
+            op,
+            kind: k,
+            dst,
+            a,
+            b,
+        } => [head(24, op as u64, kind(k)), w(dst), w(a), w(b)],
         Lir::Scope { ovf, div0 } => [head(23, 0, 0), w(ovf), w(div0), 0],
     };
     out.extend(words);
@@ -180,7 +187,7 @@ fn corpus_rows() -> (usize, Vec<Lir>) {
 
 /// Deterministic random rows over the whole range of every field.
 fn random_rows(n: usize) -> Vec<Lir> {
-    use verified::{ArithOp, Cond, FloatOp, Kind, TrapKind, WrapOp};
+    use verified::{ArithOp, BitOp, Cond, FloatOp, Kind, TrapKind, WrapOp};
     let mut s: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut next = move || {
         s ^= s << 13;
@@ -199,7 +206,7 @@ fn random_rows(n: usize) -> Vec<Lir> {
         let cmp_kinds = [Kind::U8, Kind::U32, Kind::U64, Kind::I64, Kind::Bool];
         let ck = cmp_kinds[(r >> 8) as usize % cmp_kinds.len()];
         let cond = Cond::ALL[(r >> 16) as usize % Cond::ALL.len()];
-        let row = match r % 24 {
+        let row = match r % 25 {
             0 => Lir::Const {
                 dst: x,
                 word: next(),
@@ -266,6 +273,13 @@ fn random_rows(n: usize) -> Vec<Lir> {
             20 => Lir::Enter { words: x },
             21 => Lir::Return,
             22 => Lir::Trap(TrapKind::ALL[(r >> 16) as usize % TrapKind::ALL.len()]),
+            23 => Lir::Bitwise {
+                op: BitOp::ALL[(r >> 16) as usize % BitOp::ALL.len()],
+                kind: k,
+                dst: x,
+                a: y,
+                b: z,
+            },
             _ => Lir::Scope { ovf: x, div0: y },
         };
         rows.push(row);

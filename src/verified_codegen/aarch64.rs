@@ -7,7 +7,7 @@
 //! Lean model of `emit` against the A64 encoding diagrams; its listing must
 //! equal [`encoding_listing`] (`tests/verified_codegen_lean.rs`).
 use super::asm::{Asm, Fix};
-use super::machine::{Cond, FloatOp, Label, Loc, M, Reg, Sign, TrapKind, WrapOp};
+use super::machine::{BitOp, Cond, FloatOp, Label, Loc, M, Reg, Sign, TrapKind, WrapOp};
 use super::{Os, ResultProtocol, VerifiedError};
 
 const SP: u32 = 31;
@@ -136,6 +136,8 @@ const ADDS: u32 = 0xab00_0000;
 const SUB: u32 = 0xcb00_0000;
 const SUBS: u32 = 0xeb00_0000;
 const AND: u32 = 0x8a00_0000;
+const ORR: u32 = 0xaa00_0000;
+const EOR: u32 = 0xca00_0000;
 /// `madd xd, xn, xm, xzr` = `mul`.
 const MUL: u32 = 0x9b00_7c00;
 const SMULH: u32 = 0x9b40_7c00;
@@ -247,6 +249,9 @@ pub fn emit(a: &mut Asm, m: &M) -> Result<(), VerifiedError> {
         M::Wrap(WrapOp::Sub) => rrr(a, SUB, X0, X0, X1),
         M::Wrap(WrapOp::Mul) => rrr(a, MUL, X0, X0, X1),
         M::AndR2 => rrr(a, AND, X0, X0, X2),
+        M::Bit(BitOp::And) => rrr(a, AND, X0, X0, X1),
+        M::Bit(BitOp::Or) => rrr(a, ORR, X0, X0, X1),
+        M::Bit(BitOp::Xor) => rrr(a, EOR, X0, X0, X1),
         // cmp x0, x2; b.hi
         M::TrapGtU => {
             rrr(a, SUBS, XZR, X0, X2);

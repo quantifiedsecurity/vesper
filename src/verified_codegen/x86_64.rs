@@ -8,7 +8,7 @@
 //! back); its printed bytes for sample instructions must equal
 //! [`encoding_listing`] (`tests/verified_codegen_lean.rs`).
 use super::asm::{Asm, Fix};
-use super::machine::{Cond, FloatOp, Label, Loc, M, Reg, Sign, TrapKind, WrapOp};
+use super::machine::{BitOp, Cond, FloatOp, Label, Loc, M, Reg, Sign, TrapKind, WrapOp};
 use super::{Os, ResultProtocol, VerifiedError};
 
 // Register numbers.
@@ -84,6 +84,12 @@ const SUB_RAX_RCX: [u8; 3] = [0x48, 0x29, 0xc8];
 const IMUL_RAX_RCX: [u8; 4] = [0x48, 0x0f, 0xaf, 0xc1];
 /// `mul rcx` (`rdx:rax := rax * rcx`).
 const MUL_RCX: [u8; 3] = [0x48, 0xf7, 0xe1];
+/// `and rax, rcx`.
+const AND_RAX_RCX: [u8; 3] = [0x48, 0x21, 0xc8];
+/// `or rax, rcx`.
+const OR_RAX_RCX: [u8; 3] = [0x48, 0x09, 0xc8];
+/// `xor rax, rcx`.
+const XOR_RAX_RCX: [u8; 3] = [0x48, 0x31, 0xc8];
 /// `and rax, rdx`.
 const AND_RAX_RDX: [u8; 3] = [0x48, 0x21, 0xd0];
 /// `cmp rax, rdx`.
@@ -275,6 +281,9 @@ pub fn emit(a: &mut Asm, m: &M) -> Result<(), VerifiedError> {
         M::Wrap(WrapOp::Mul) => a.bytes(&IMUL_RAX_RCX),
         // and rax, rdx
         M::AndR2 => a.bytes(&AND_RAX_RDX),
+        M::Bit(BitOp::And) => a.bytes(&AND_RAX_RCX),
+        M::Bit(BitOp::Or) => a.bytes(&OR_RAX_RCX),
+        M::Bit(BitOp::Xor) => a.bytes(&XOR_RAX_RCX),
         // cmp rax, rdx; ja
         M::TrapGtU => {
             a.bytes(&CMP_RAX_RDX);

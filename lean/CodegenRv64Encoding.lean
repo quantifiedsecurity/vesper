@@ -41,7 +41,7 @@ namespace Vesper.VerifiedCodegen.Rv64
 /-! ## The instruction subset -/
 
 /-- Register-register operations (major opcode `OP`). -/
-inductive ROp | add | sub | slt | sltu | and | mul | mulh | mulhu | div | divu | rem | remu
+inductive ROp | add | sub | slt | sltu | and | or | xor | mul | mulh | mulhu | div | divu | rem | remu
   deriving DecidableEq, Repr
 /-- Register-immediate operations (major opcode `OP-IMM`) with a 12-bit
 signed immediate. -/
@@ -78,6 +78,7 @@ inductive Inst
 /-- `funct7`, `funct3` of each `OP` instruction (opcode `0110011`). -/
 def ROp.code : ROp → Nat × Nat
   | .add => (0, 0) | .sub => (32, 0) | .slt => (0, 2) | .sltu => (0, 3) | .and => (0, 7)
+  | .or => (0, 6) | .xor => (0, 4)
   | .mul => (1, 0) | .mulh => (1, 1) | .mulhu => (1, 3) | .div => (1, 4) | .divu => (1, 5)
   | .rem => (1, 6) | .remu => (1, 7)
 /-- `funct3` of each `OP-IMM` instruction (opcode `0010011`). -/
@@ -93,7 +94,7 @@ def FOp.code : FOp → Nat × Nat
   | .fsgnjnD => (17, 1) | .feqD => (81, 2) | .fltD => (81, 1) | .fleD => (81, 0)
 
 def ROp.all : List ROp :=
-  [.add, .sub, .slt, .sltu, .and, .mul, .mulh, .mulhu, .div, .divu, .rem, .remu]
+  [.add, .sub, .slt, .sltu, .and, .or, .xor, .mul, .mulh, .mulhu, .div, .divu, .rem, .remu]
 def IOp.all : List IOp := [.addi, .sltiu, .xori, .ori]
 def BOp.all : List BOp := [.beq, .bne, .bltu, .bgeu]
 def FOp.all : List FOp := [.faddD, .fsubD, .fmulD, .fdivD, .fsgnjnD, .feqD, .fltD, .fleD]
@@ -570,6 +571,9 @@ def emit : M → List Item
   | .wrap .sub => [.ins (.r .sub a0 a0 a1)]
   | .wrap .mul => [.ins (.r .mul a0 a0 a1)]
   | .andr2 => [.ins (.r .and a0 a0 a2)]
+  | .bit .and => [.ins (.r .and a0 a0 a1)]
+  | .bit .or => [.ins (.r .or a0 a0 a1)]
+  | .bit .xor => [.ins (.r .xor a0 a0 a1)]
   | .trapgtu => branchTo .bgeu a2 a0 ovf
   | .trapzero => branchTo .bne a1 zero (trapLabel .divZero)
   | .trapdivovf => intMin a2 ++ [.ins (.branch .bne a0 a2 16), addi t0 zero (-1),
@@ -755,6 +759,7 @@ theorem emit_ok (m : M) (hm : mBounded m) : ∀ it ∈ emit m, it.Ok := by
   | addchk sg | subchk sg | mulchk sg | div sg | rem sg | negchk sg =>
     cases sg <;> decide
   | wrap op | fop op => cases op <;> decide
+  | bit op => cases op <;> decide
   | cmp c sg => cases c <;> cases sg <;> decide
   | fcmp c => cases c <;> decide
   | trap f => cases f <;> decide
@@ -773,6 +778,7 @@ theorem emit_length (m : M) : (emit m).length ≤ 24 := by
   | addchk sg | subchk sg | mulchk sg | div sg | rem sg | negchk sg =>
     cases sg <;> decide
   | wrap op | fop op => cases op <;> decide
+  | bit op => cases op <;> decide
   | cmp c sg => cases c <;> cases sg <;> decide
   | fcmp c => cases c <;> decide
   | trap f => cases f <;> decide
@@ -798,7 +804,7 @@ def samples : List M :=
   [.ld .r0 (.slot 1), .ld .r1 (.slot 300), .st (.out 2) .r0, .ld .r2 (.inn 3),
    .st (.inn 400) .r1, .imm .r0 0x0123456789abcdef, .imm .r2 18446744073709551615] ++
   ([Sign.s, .u].flatMap fun sg => [.addchk sg, .subchk sg, .mulchk sg]) ++
-  [.wrap .add, .wrap .sub, .wrap .mul, .andr2, .trapgtu, .trapzero, .trapdivovf,
+  [.wrap .add, .wrap .sub, .wrap .mul, .andr2, .bit .and, .bit .or, .bit .xor, .trapgtu, .trapzero, .trapdivovf,
    .div .s, .div .u, .rem .s, .rem .u, .negchk .s, .negchk .u, .xorone] ++
   ([Cond.eq, .ne, .lt, .le, .gt, .ge].flatMap fun c => [.cmp c .s, .cmp c .u]) ++
   [.fop .add, .fop .sub, .fop .mul, .fop .div, .fneg] ++

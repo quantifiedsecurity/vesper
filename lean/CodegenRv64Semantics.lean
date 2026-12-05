@@ -106,6 +106,8 @@ def rop (op : ROp) (a b : Int) : Int :=
   | .slt => if toS a < toS b then 1 else 0
   | .sltu => if a < b then 1 else 0
   | .and => band a b
+  | .or => bor a b
+  | .xor => bxor a b
   | .mul => a * b
   | .mulh => toS a * toS b / W
   | .mulhu => a * b / W
@@ -525,6 +527,19 @@ theorem bxor_one (a : Int) (h : 0 ≤ a ∧ a < 18446744073709551616) :
   unfold bxor; rw [e]
   simp only [Int.toNat_one, xor_one, Int.ofNat_eq_natCast]
   split <;> split <;> omega
+
+/-- The `OP` instruction of a bitwise operation. -/
+def bitR : BitOp → ROp
+  | .and => .and
+  | .or => .or
+  | .xor => .xor
+
+theorem bit_mod (op : BitOp) (a b : Int) (ha : 0 ≤ a ∧ a < 18446744073709551616)
+    (hb : 0 ≤ b ∧ b < 18446744073709551616) :
+    rop (bitR op) a b % 18446744073709551616 = Int.ofNat (bitOp op a.toNat b.toNat) := by
+  have := bitOp_lt 64 op a.toNat b.toNat (by omega) (by omega)
+  cases op <;> simp only [bitR, rop, band, bor, bxor, bitOp, Int.ofNat_eq_natCast] at this ⊢ <;>
+    omega
 
 theorem band_mod (a c : Int) (h : 0 ≤ a ∧ a < 18446744073709551616) :
     band a c % 18446744073709551616 = andMask a c := by
@@ -1127,6 +1142,20 @@ theorem sim_xorone :
   rv 0 [hp, h0, h1]
   rv_fin hc [hp, h0, h1, hx]
 
+theorem sim_bit (op : BitOp) :
+    RSim fr base lab (flag (.bit op) k) (code lab (emit (.bit op))) s
+      (Mach.step (.bit op) m) := by
+  have ha := hc.word 10; have hb := hc.word 11; have hc2 := hc.word 12
+  have h0 := hc.r0; have h1 := hc.r1
+  rw [h0] at ha; rw [h1] at hb
+  unfold Word W at ha hb hc2
+  simp only [Mach.step]
+  have hx := bit_mod op _ _ ha hb
+  cases op <;> simp only [bitR, rop] at hx <;>
+  · rv_unfold
+    rv 0 [hp, h0, h1]
+    rv_fin hc [hp, h0, h1, hx]
+
 theorem sim_andr2 (h2 : k = true) :
     RSim fr base lab (flag .andr2 k) (code lab (emit .andr2)) s (Mach.step .andr2 m) := by
   have ha := hc.word 10; have hb := hc.word 11; have hc2 := hc.word 12
@@ -1406,6 +1435,7 @@ theorem emit_sim (i : M) (hok : fr.Ok) (hn : FNegFlips) (hd : DataM i) (hf : Fit
   | mulchk sg => cases sg; exact sim_mulchk_s _ _ _ _ _ _ hc hp hl; exact sim_mulchk_u _ _ _ _ _ _ hc hp hl
   | wrap op => exact sim_wrap _ _ _ _ _ _ hc hp hl op
   | andr2 => exact sim_andr2 _ _ _ _ _ _ hc hp hl (h2 rfl)
+  | bit op => exact sim_bit _ _ _ _ _ _ hc hp hl op
   | trapgtu => exact sim_trapgtu _ _ _ _ _ _ hc hp hl (h2 rfl)
   | trapzero => exact sim_trapzero _ _ _ _ _ _ hc hp hl
   | trapdivovf => exact sim_trapdivovf _ _ _ _ _ _ hc hp hl
@@ -1672,6 +1702,8 @@ end Vesper.VerifiedCodegen.Rv64.Sem
 #print axioms Vesper.VerifiedCodegen.Rv64.Sem.xor_one
 #print axioms Vesper.VerifiedCodegen.Rv64.Sem.bxor_one
 #print axioms Vesper.VerifiedCodegen.Rv64.Sem.band_mod
+#print axioms Vesper.VerifiedCodegen.Rv64.Sem.bit_mod
+#print axioms Vesper.VerifiedCodegen.Rv64.Sem.sim_bit
 #print axioms Vesper.VerifiedCodegen.Rv64.Sem.ite_bool_not
 #print axioms Vesper.VerifiedCodegen.Rv64.Sem.fword_mod
 #print axioms Vesper.VerifiedCodegen.Rv64.Sem.fbits_mod

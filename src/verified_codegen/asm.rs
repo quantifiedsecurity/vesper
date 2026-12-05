@@ -1,6 +1,8 @@
 //! A tiny label-resolving assembler buffer shared by the encoders.
 use super::VerifiedError;
-use super::machine::{Cond, FIRST_FREE_LABEL, FloatOp, Label, Loc, M, Reg, Sign, TrapKind, WrapOp};
+use super::machine::{
+    BitOp, Cond, FIRST_FREE_LABEL, FloatOp, Label, Loc, M, Reg, Sign, TrapKind, WrapOp,
+};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,6 +198,9 @@ pub fn encoding_samples() -> Vec<M> {
         M::Wrap(WrapOp::Sub),
         M::Wrap(WrapOp::Mul),
         M::AndR2,
+        M::Bit(BitOp::And),
+        M::Bit(BitOp::Or),
+        M::Bit(BitOp::Xor),
         M::TrapGtU,
         M::TrapZero,
         M::TrapDivOvf,

@@ -23,12 +23,12 @@
 //   with more than 63 failure types is answered `not ported`.
 
 use self::machine::{
-    C_EQ, C_GE, C_GT, C_LE, C_LT, C_NE, K_BOOL, K_F64, K_I64, K_U32, K_U64, K_U8, LIR_ARITH,
-    LIR_BRANCH_ZERO, LIR_CALL, LIR_COMPARE, LIR_CONST, LIR_ENTER, LIR_FARITH, LIR_FCOMPARE,
-    LIR_FNEG, LIR_JUMP, LIR_LABEL, LIR_LOAD_IN, LIR_LOAD_OUT, LIR_LOAD_PTR, LIR_MOVE, LIR_NEG,
-    LIR_NOT, LIR_RETURN, LIR_SCOPE, LIR_STORE_IN, LIR_STORE_OUT, LIR_STORE_PTR, LIR_TRAP,
-    LIR_WRAPPING, Lir, Lowered, lowered_new, OP_ADD, OP_DIV, OP_MUL, OP_REM, OP_SUB, T_DIV0,
-    T_OVERFLOW, T_REGION, T_UNREACHABLE, catchable_traps
+    BIT_AND, BIT_OR, BIT_XOR, C_EQ, C_GE, C_GT, C_LE, C_LT, C_NE, K_BOOL, K_F64, K_I64, K_U32,
+    K_U64, K_U8, LIR_ARITH, LIR_BITWISE, LIR_BRANCH_ZERO, LIR_CALL, LIR_COMPARE, LIR_CONST,
+    LIR_ENTER, LIR_FARITH, LIR_FCOMPARE, LIR_FNEG, LIR_JUMP, LIR_LABEL, LIR_LOAD_IN, LIR_LOAD_OUT,
+    LIR_LOAD_PTR, LIR_MOVE, LIR_NEG, LIR_NOT, LIR_RETURN, LIR_SCOPE, LIR_STORE_IN, LIR_STORE_OUT,
+    LIR_STORE_PTR, LIR_TRAP, LIR_WRAPPING, Lir, Lowered, lowered_new, OP_ADD, OP_DIV, OP_MUL,
+    OP_REM, OP_SUB, T_DIV0, T_OVERFLOW, T_REGION, T_UNREACHABLE, catchable_traps
 };
 use self::certificate::{put_debug};
 use self::evidence::{Sites, less, sites_new};
@@ -285,6 +285,9 @@ pub copy struct Sy {
     ge: u32,
     bang: u32,
     assign: u32,
+    amp: u32,
+    pipe: u32,
+    caret: u32,
 }
 
 fn sy_new(inout n: Names) -> Sy {
@@ -338,6 +341,9 @@ fn sy_new(inout n: Names) -> Sy {
         ge: n.intern(in ">=".as_bytes()),
         bang: n.intern(in "!".as_bytes()),
         assign: n.intern(in "=".as_bytes()),
+        amp: n.intern(in "&".as_bytes()),
+        pipe: n.intern(in "|".as_bytes()),
+        caret: n.intern(in "^".as_bytes()),
     }
 }
 
@@ -2704,6 +2710,19 @@ fn cond(sy: Sy, op: u32) -> u8 {
     }
 }
 
+// The `BitOp` of `&`, `|` or `^`; 255 for any other operator.
+fn bit_op(sy: Sy, op: u32) -> u8 {
+    if op == sy.amp {
+        BIT_AND
+    } else if op == sy.pipe {
+        BIT_OR
+    } else if op == sy.caret {
+        BIT_XOR
+    } else {
+        255
+    }
+}
+
 fn float_op(in fl: Fl, op: u8) -> u8 eff [Fail[VErr]] {
     if op == OP_REM {
         Fail::raise(ufail(in fl, U_FLOAT, tx("f64 remainder")));
@@ -3787,7 +3806,9 @@ fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fai
         }
         Fail::raise(ufail(in fl, U_OPERATION, tx("an IR operation this backend does not know")));
     }
-    if op == Op::Unit {
+    // A loop header's marker is a unit value: the back edge is the body's
+    // `Jump` terminator.
+    if op == Op::Unit || op == Op::Loop {
         let u = unit_ty(inout lw);
         let x = value_of(inout lw, inout fl, dest, u);
         return;
@@ -3815,7 +3836,8 @@ fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fai
         let ty = typed(in fl, v);
         let u = unit_ty(inout lw);
         let x = value_of(inout lw, inout fl, dest, u);
-        let tested = u64_at(in fl.arm, fl.block) == v && fl.block < fl.arm.len();
+        let tested = fl.block < fl.arm.len()
+            && same_value(in lw, fl.f, u64_at(in fl.arm, fl.block), v);
         bind(inout lw, inout fl, inc(a), src, ty, tested);
         return;
     }
@@ -3950,6 +3972,12 @@ fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fai
             push(inout fl, lir(LIR_WRAPPING, wop, k2, dst, x, y));
             return;
         }
+        let bop = bit_op(sy, o);
+        if bop != 255 {
+            let k2 = integer(in lw, in fl, k, o);
+            push(inout fl, lir(LIR_BITWISE, bop, k2, dst, x, y));
+            return;
+        }
         let c = cond(sy, o);
         if c == 255 {
             let mut d = tx("operator ");
@@ -4078,6 +4106,13 @@ fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fai
     }
     if op == Op::Handle {
         handle_fail(inout lw, inout fl, in plan, ins);
+        return;
+    }
+    // An early `return` of this function (not of an enclosing one, which a
+    // handler body's owner names) leaves as its `Return` terminator does;
+    // the block's `Unreachable` terminator follows.
+    if op == Op::Exit && n32(lw.op(inc(a))) == fl.f.name {
+        return_value(inout lw, inout fl, in plan, lw.op(a));
         return;
     }
     Fail::raise(ufail(in fl, U_OPERATION, tx("an IR operation this backend does not know")));
@@ -4355,7 +4390,6 @@ fn lower_body(inout lw: Lw, inout fl: Fl, in plan: Plan) eff [Fail[VErr]] {
     let f = fl.f;
     let me = fl.me;
     let sy = lw.sy;
-    let nres = me.result.n;
     // Every block parameter and instruction result gets its words first.
     for k in 0..f.bc {
         let (pa, pn) = block_params(in lw, f, k);
@@ -4370,7 +4404,11 @@ fn lower_body(inout lw: Lw, inout fl: Fl, in plan: Plan) eff [Fail[VErr]] {
         let b = lw.p.block(add(f.b0, k));
         for j in 0..b.ic {
             let ins = lw.p.inst(add(b.i0, j));
-            let ty = if ins.op == Op::Bind || ins.op == Op::Write || ins.op == Op::Unit {
+            let ty = if ins.op == Op::Bind
+                || ins.op == Op::Write
+                || ins.op == Op::Unit
+                || ins.op == Op::Loop
+            {
                 unit_ty(inout lw)
             } else {
                 ins.ty
@@ -4464,10 +4502,21 @@ fn lower_body(inout lw: Lw, inout fl: Fl, in plan: Plan) eff [Fail[VErr]] {
             }
         }
     }
+    let reached = reached_blocks(in lw, f);
     for k in 0..f.bc {
         fl.block = k;
         if k > 0 {
             push(inout fl, lir(LIR_LABEL, 0, 0, u64_at(in fl.block_labels, k), 0, 0));
+        }
+        // No terminator jumps here (the code after a `return` or an endless
+        // `loop`): its values may not fit the function's result.
+        let live = match reached.try_get(k) {
+            Option::Some(r) => r,
+            Option::None => true,
+        };
+        if !live {
+            push(inout fl, lir(LIR_TRAP, T_UNREACHABLE, 0, 0, 0, 0));
+            continue;
         }
         let tail = tail_self_call(in lw, in fl, in plan, k);
         let b = lw.p.block(add(f.b0, k));
@@ -4502,7 +4551,7 @@ fn lower_body(inout lw: Lw, inout fl: Fl, in plan: Plan) eff [Fail[VErr]] {
         if tail {
             continue;
         }
-        terminator(inout lw, inout fl, in plan, k, nres);
+        terminator(inout lw, inout fl, in plan, k);
     }
     if fl.stubs.len() > 0 {
         for i in 0..fl.stubs.len() {
@@ -4550,7 +4599,90 @@ fn lower_body(inout lw: Lw, inout fl: Fl, in plan: Plan) eff [Fail[VErr]] {
     }
 }
 
-fn terminator(inout lw: Lw, inout fl: Fl, in plan: Plan, k: u64, nres: u64) eff [Fail[VErr]] {
+// `return_value`: stores `v` as the function's result (after a zero status
+// word when the function has one), writes `inout` parameters back and
+// returns.
+fn return_value(inout lw: Lw, inout fl: Fl, in plan: Plan, v: u64) eff [Fail[VErr]] {
+    let f = fl.f;
+    let me = fl.me;
+    let nres = me.result.n;
+    let (src, s) = value(in lw, in fl, v);
+    if s.n != nres {
+        let mut d = tx("return shape of '");
+        lw.put_sym(f.name, inout d);
+        ap(inout d, "'");
+        Fail::raise(err(E_INVALID, sink d));
+    }
+    let base = result_base(me);
+    if me.status {
+        let zero = alloc(in lw, inout fl, 1);
+        push(inout fl, lir(LIR_CONST, 0, 0, zero, 0, 0));
+        push(inout fl, lir(LIR_STORE_IN, 0, 0, 0, zero, 0));
+    }
+    for q in 0..nres {
+        push(inout fl, lir(LIR_STORE_IN, 0, 0, add(base, q), add(src, q), 0));
+    }
+    write_back_inout(inout lw, inout fl, in plan);
+    push(inout fl, lir(LIR_RETURN, 0, 0, 0, 0, 0));
+}
+
+// The root of a whole-local `Read` that defines value `v` in `f`, or
+// `NONE` when another instruction (or none) defines it.
+fn read_root(in lw: Lw, f: Fn, v: u64) -> u64 {
+    for k in 0..f.bc {
+        let b = lw.p.block(add(f.b0, k));
+        for j in 0..b.ic {
+            let ins = lw.p.inst(add(b.i0, j));
+            if w(ins.dest) == v {
+                if ins.op == Op::Read && lw.p.path(lw.op(inc(ins.a))).n == 0 {
+                    return lw.op(ins.a);
+                }
+                return NONE;
+            }
+        }
+    }
+    NONE
+}
+
+// Whether `a` and `b` are one value, or two reads of the same whole local:
+// a guarded or or-pattern match dispatches on one read of its scrutinee
+// slot and binds another (`ir::guarded_match`).
+fn same_value(in lw: Lw, f: Fn, a: u64, b: u64) -> bool {
+    if a == b {
+        return true;
+    }
+    let x = read_root(in lw, f, a);
+    x != NONE && x == read_root(in lw, f, b)
+}
+
+// Which blocks the entry block or a terminator reaches by index.
+fn reached_blocks(in lw: Lw, f: Fn) -> ChunkSeq[bool] {
+    let mut reached = ChunkSeq::new[bool]();
+    for k in 0..f.bc {
+        reached.push(k == 0);
+    }
+    for k in 0..f.bc {
+        let b = lw.p.block(add(f.b0, k));
+        let t = b.term;
+        if t == Term::Jump {
+            let ok = reached.try_set(lw.op(b.ta), true);
+        } else if t == Term::Branch {
+            let yes = reached.try_set(lw.op(inc(b.ta)), true);
+            let no = reached.try_set(lw.op(add(b.ta, 2)), true);
+        } else if t == Term::Match {
+            let n = lw.op(inc(b.ta));
+            let mut at = add(b.ta, 2);
+            for i in 0..n {
+                at = pattern_end(in lw.p.ops, at, 0);
+                let ok = reached.try_set(lw.op(at), true);
+                at = inc(at);
+            }
+        }
+    }
+    reached
+}
+
+fn terminator(inout lw: Lw, inout fl: Fl, in plan: Plan, k: u64) eff [Fail[VErr]] {
     let f = fl.f;
     let me = fl.me;
     let b = lw.p.block(add(f.b0, k));
@@ -4561,24 +4693,7 @@ fn terminator(inout lw: Lw, inout fl: Fl, in plan: Plan, k: u64, nres: u64) eff 
             push(inout fl, lir(LIR_TRAP, T_UNREACHABLE, 0, 0, 0, 0));
             return;
         }
-        let (src, s) = value(in lw, in fl, v);
-        if s.n != nres {
-            let mut d = tx("return shape of '");
-            lw.put_sym(f.name, inout d);
-            ap(inout d, "'");
-            Fail::raise(err(E_INVALID, sink d));
-        }
-        let base = result_base(me);
-        if me.status {
-            let zero = alloc(in lw, inout fl, 1);
-            push(inout fl, lir(LIR_CONST, 0, 0, zero, 0, 0));
-            push(inout fl, lir(LIR_STORE_IN, 0, 0, 0, zero, 0));
-        }
-        for q in 0..nres {
-            push(inout fl, lir(LIR_STORE_IN, 0, 0, add(base, q), add(src, q), 0));
-        }
-        write_back_inout(inout lw, inout fl, in plan);
-        push(inout fl, lir(LIR_RETURN, 0, 0, 0, 0, 0));
+        return_value(inout lw, inout fl, in plan, v);
         return;
     }
     if t == Term::Jump {
@@ -4673,6 +4788,7 @@ fn slot_fields(r: Lir) -> (u8, u8) {
     }
     if t == LIR_ARITH
         || t == LIR_WRAPPING
+        || t == LIR_BITWISE
         || t == LIR_COMPARE
         || t == LIR_FARITH
         || t == LIR_FCOMPARE

@@ -15,7 +15,7 @@
 //! decode back to that instruction, and prints the words of sample
 //! instructions that the tests compare with [`encoding_listing`].
 use super::asm::{Asm, Fix};
-use super::machine::{Cond, FloatOp, Label, Loc, M, Reg, Sign, TrapKind, WrapOp};
+use super::machine::{BitOp, Cond, FloatOp, Label, Loc, M, Reg, Sign, TrapKind, WrapOp};
 use super::{ResultProtocol, VerifiedError};
 
 const ZERO: u32 = 0;
@@ -125,6 +125,8 @@ const SRA_IMM: u32 = 0x400;
 // OP `funct3`s and `funct7`s.
 const SLT: u32 = 2;
 const SLTU: u32 = 3;
+const XOR: u32 = 4;
+const OR: u32 = 6;
 const AND: u32 = 7;
 const FUNCT7_SUB: u32 = 0x20;
 /// The M extension.
@@ -355,6 +357,9 @@ pub fn emit(a: &mut Asm, m: &M) -> Result<(), VerifiedError> {
         M::Wrap(WrapOp::Sub) => sub(a, A0, A0, A1),
         M::Wrap(WrapOp::Mul) => muldiv(a, MUL, A0, A0, A1),
         M::AndR2 => r(a, 0, AND, A0, A0, A2),
+        M::Bit(BitOp::And) => r(a, 0, AND, A0, A0, A1),
+        M::Bit(BitOp::Or) => r(a, 0, OR, A0, A0, A1),
+        M::Bit(BitOp::Xor) => r(a, 0, XOR, A0, A0, A1),
         M::TrapGtU => branch_to(a, BLTU, A2, A0, ovf),
         M::TrapZero => {
             let l = a.trap_label(TrapKind::DivisionByZero);

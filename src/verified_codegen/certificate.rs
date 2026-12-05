@@ -214,7 +214,9 @@ fn put(facts: &mut Facts, location: Loc, kind: Option<Kind>) {
 pub fn check_row(facts: &Facts, row: &Lir) -> bool {
     use Loc::Slot;
     match *row {
-        Lir::Arith { kind, a, b, .. } | Lir::Wrapping { kind, a, b, .. } => {
+        Lir::Arith { kind, a, b, .. }
+        | Lir::Wrapping { kind, a, b, .. }
+        | Lir::Bitwise { kind, a, b, .. } => {
             kind != Kind::Bool && supports(facts, Slot(a), kind) && supports(facts, Slot(b), kind)
         }
         Lir::Neg { kind, a, .. } => kind != Kind::Bool && supports(facts, Slot(a), kind),
@@ -258,6 +260,7 @@ pub fn transfer(facts: &Facts, row: &Lir, signed: bool) -> Facts {
         Lir::Move { dst, src } => put(&mut next, Slot(dst), facts.get(&Slot(src)).copied()),
         Lir::Arith { kind, dst, .. }
         | Lir::Wrapping { kind, dst, .. }
+        | Lir::Bitwise { kind, dst, .. }
         | Lir::Neg { kind, dst, .. } => put(&mut next, Slot(dst), Some(kind)),
         Lir::Not { dst, .. } | Lir::Compare { dst, .. } | Lir::FCompare { dst, .. } => {
             put(&mut next, Slot(dst), Some(Kind::Bool))
@@ -690,6 +693,7 @@ fn required(row: &Lir) -> Vec<(Loc, Kind)> {
     match *row {
         Lir::Arith { kind, a, b, .. }
         | Lir::Wrapping { kind, a, b, .. }
+        | Lir::Bitwise { kind, a, b, .. }
         | Lir::Compare { kind, a, b, .. } => vec![(Slot(a), kind), (Slot(b), kind)],
         Lir::Neg { kind, a, .. } => vec![(Slot(a), kind)],
         Lir::Not { a, .. } => vec![(Slot(a), Kind::Bool)],
@@ -971,6 +975,7 @@ fn destination(row: &Lir) -> Option<u32> {
     match *row {
         Lir::Arith { dst, .. }
         | Lir::Wrapping { dst, .. }
+        | Lir::Bitwise { dst, .. }
         | Lir::Neg { dst, .. }
         | Lir::Not { dst, .. }
         | Lir::Compare { dst, .. }

@@ -4,7 +4,7 @@
 use super::evidence::Sites;
 use super::fail::{self, Fails, Handler};
 use super::machine::{
-    ArithOp, Cond, FIRST_FREE_LABEL, FloatOp, Kind, Label, Lir, Slot, TrapKind, WrapOp,
+    ArithOp, BitOp, Cond, FIRST_FREE_LABEL, FloatOp, Kind, Label, Lir, Slot, TrapKind, WrapOp,
 };
 use super::{Unsupported, VerifiedError};
 use crate::ast::{Literal, Pass, Pattern, PatternKind, Type, substitute};
@@ -421,6 +421,50 @@ fn row_cap_aliases(world: &World, f: &FunctionIr) -> BTreeMap<String, String> {
             Some((label, crate::check::function_capability(source, index)))
         })
         .collect()
+}
+
+/// Whether `a` and `b` are one value, or two reads of the same whole local:
+/// a guarded or or-pattern match dispatches on one read of its scrutinee
+/// slot and binds another (`ir::guarded_match`).
+fn same_value(f: &FunctionIr, a: ValueId, b: ValueId) -> bool {
+    if a == b {
+        return true;
+    }
+    let read = |v: ValueId| {
+        f.blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .find(|i| i.dest == v)
+            .and_then(|i| match &i.op {
+                Op::Read { root, path, .. } if path.is_empty() => Some(root),
+                _ => None,
+            })
+    };
+    matches!((read(a), read(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// Which blocks the entry block or a terminator reaches by index.
+fn reached_blocks(f: &FunctionIr) -> Vec<bool> {
+    let mut reached = vec![false; f.blocks.len()];
+    if let Some(entry) = reached.first_mut() {
+        *entry = true;
+    }
+    for block in &f.blocks {
+        match &block.terminator {
+            Terminator::Jump { block, .. } => reached[*block] = true,
+            Terminator::Branch { yes, no, .. } => {
+                reached[*yes] = true;
+                reached[*no] = true;
+            }
+            Terminator::Match { arms, .. } => {
+                for (_, target) in arms {
+                    reached[*target] = true;
+                }
+            }
+            Terminator::Return(_) | Terminator::Unreachable => {}
+        }
+    }
+    reached
 }
 
 /// The region block an instruction opens: its label, capacity in bytes and
@@ -1260,6 +1304,37 @@ impl FnLower<'_> {
         }
     }
 
+    /// Stores `v` as the function's result (after a zero status word when
+    /// the function has one), writes `inout` parameters back and returns.
+    fn return_value(&mut self, v: ValueId) -> Result<(), VerifiedError> {
+        let nres = self.me.result.len();
+        let (src, s) = self.value(v)?;
+        if s.len() != nres {
+            return Err(VerifiedError::Invalid(format!(
+                "return shape of '{}'",
+                self.f.name
+            )));
+        }
+        let base = self.me.result_base();
+        if self.me.status {
+            let zero = self.alloc(1)?;
+            self.push(Lir::Const { dst: zero, word: 0 })?;
+            self.push(Lir::StoreIn {
+                index: 0,
+                src: zero,
+            })?;
+        }
+        for w in 0..nres {
+            self.push(Lir::StoreIn {
+                index: base + w,
+                src: src + w,
+            })?;
+        }
+        // `inout` parameters are written back on return.
+        self.write_back_inout()?;
+        self.push(Lir::Return)
+    }
+
     fn instruction(&mut self, i: &Instruction) -> Result<(), VerifiedError> {
         match &i.op {
             Op::Constant(Literal::Int(n)) => {
@@ -1303,7 +1378,9 @@ impl FnLower<'_> {
             Op::Constant(Literal::ByteString(_)) => {
                 Err(self.err(Unsupported::String, "byte string literal"))
             }
-            Op::Unit => {
+            // A loop header's marker is a unit value: the back edge is the
+            // body's `Jump` terminator.
+            Op::Unit | Op::Loop => {
                 self.value_of(i.dest, &Type::unit())?;
                 Ok(())
             }
@@ -1327,7 +1404,10 @@ impl FnLower<'_> {
                     .cloned()
                     .ok_or_else(|| VerifiedError::Invalid(format!("untyped value %{value}")))?;
                 self.value_of(i.dest, &Type::unit())?;
-                let tested = self.arm_values.get(&self.block) == Some(value);
+                let tested = self
+                    .arm_values
+                    .get(&self.block)
+                    .is_some_and(|tested| same_value(self.f, *tested, *value));
                 self.bind(pattern, src, &ty, tested)
             }
             Op::Write { place, op, value } => {
@@ -1437,6 +1517,22 @@ impl FnLower<'_> {
                     };
                     return self.push(Lir::Wrapping {
                         op,
+                        kind,
+                        dst,
+                        a,
+                        b,
+                    });
+                }
+                let bit = match op.as_str() {
+                    "&" => Some(BitOp::And),
+                    "|" => Some(BitOp::Or),
+                    "^" => Some(BitOp::Xor),
+                    _ => None,
+                };
+                if let Some(bit) = bit {
+                    let kind = self.integer(kind, op)?;
+                    return self.push(Lir::Bitwise {
+                        op: bit,
                         kind,
                         dst,
                         a,
@@ -1610,6 +1706,10 @@ impl FnLower<'_> {
                 }
                 self.handle(expr, aliases, i)
             }
+            // An early `return` of this function (not of an enclosing one,
+            // which a handler body's owner names) leaves as its `Return`
+            // terminator does; the block's `Unreachable` terminator follows.
+            Op::Exit { value, owner } if *owner == self.f.name => self.return_value(*value),
             #[allow(unreachable_patterns)]
             _ => Err(self.err(
                 Unsupported::Operation,
@@ -2459,7 +2559,6 @@ impl FnLower<'_> {
     }
 
     fn function(mut self) -> Result<Lowered, VerifiedError> {
-        let nres = self.me.result.len();
         // Give every block parameter and instruction result its words up
         // front, so the block order does not matter.
         for block in &self.f.blocks {
@@ -2471,7 +2570,10 @@ impl FnLower<'_> {
                 self.tolerate(r)?;
             }
             for i in &block.instructions {
-                let ty = if matches!(i.op, Op::Bind { .. } | Op::Write { .. } | Op::Unit) {
+                let ty = if matches!(
+                    i.op,
+                    Op::Bind { .. } | Op::Write { .. } | Op::Unit | Op::Loop
+                ) {
                     Type::unit()
                 } else {
                     i.ty.clone()
@@ -2550,10 +2652,17 @@ impl FnLower<'_> {
                 }
             }
         }
+        let reached = reached_blocks(self.f);
         for (b, block) in self.f.blocks.iter().enumerate() {
             self.block = b;
             if b > 0 {
                 self.push(Lir::Label(self.block_labels[b]))?;
+            }
+            // No terminator jumps here (the code after a `return` or an
+            // endless `loop`): its values may not fit the function's result.
+            if !reached[b] {
+                self.push(Lir::Trap(TrapKind::Unreachable))?;
+                continue;
             }
             let tail = self.tail_self_call(block);
             let count = block.instructions.len();
@@ -2597,33 +2706,7 @@ impl FnLower<'_> {
                 Terminator::Jump { args, .. } if args.iter().any(|v| self.is_never(*v)) => {
                     self.push(Lir::Trap(TrapKind::Unreachable))?
                 }
-                Terminator::Return(v) => {
-                    let (src, s) = self.value(*v)?;
-                    if s.len() != nres {
-                        return Err(VerifiedError::Invalid(format!(
-                            "return shape of '{}'",
-                            self.f.name
-                        )));
-                    }
-                    let base = self.me.result_base();
-                    if self.me.status {
-                        let zero = self.alloc(1)?;
-                        self.push(Lir::Const { dst: zero, word: 0 })?;
-                        self.push(Lir::StoreIn {
-                            index: 0,
-                            src: zero,
-                        })?;
-                    }
-                    for w in 0..nres {
-                        self.push(Lir::StoreIn {
-                            index: base + w,
-                            src: src + w,
-                        })?;
-                    }
-                    // `inout` parameters are written back on return.
-                    self.write_back_inout()?;
-                    self.push(Lir::Return)?;
-                }
+                Terminator::Return(v) => self.return_value(*v)?,
                 Terminator::Jump { block, args } => {
                     let target = &self.f.blocks[*block];
                     if target.params.len() != args.len() {
@@ -2751,6 +2834,7 @@ fn visit_slots(row: &mut Lir, mut visit: impl FnMut(&mut Slot, SlotAccess)) {
         }
         Lir::Arith { dst, a, b, .. }
         | Lir::Wrapping { dst, a, b, .. }
+        | Lir::Bitwise { dst, a, b, .. }
         | Lir::Compare { dst, a, b, .. }
         | Lir::FArith { dst, a, b, .. }
         | Lir::FCompare { dst, a, b, .. } => {
