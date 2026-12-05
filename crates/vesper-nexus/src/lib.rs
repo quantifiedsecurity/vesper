@@ -20,7 +20,12 @@
 //! Linear obligations here are host-library discipline (non-Clone,
 //! `#[must_use]` owners with counted leaks), not an implementation of the
 //! Vesper source typing rules for `Mode::Linear`.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+
+#[rustfmt::skip]
+#[allow(unsafe_code, missing_docs, dead_code)]
+#[path = "../port/binding.rs"]
+mod binding;
 
 pub mod fuel;
 pub mod guests;

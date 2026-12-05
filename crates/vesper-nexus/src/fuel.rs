@@ -57,8 +57,33 @@ impl FuelAccountant {
     }
     /// Charge `cost`. An over-budget charge drains the meter and fails, so a
     /// guest cannot retry with smaller charges to squeeze in extra work.
+    #[cfg(vesper_port)]
     #[inline]
     pub fn charge(&mut self, cost: u64) -> Result<(), FuelError> {
+        let r = crate::binding::fuel_charge(self.remaining, self.consumed, cost);
+        self.remaining = r.remaining;
+        self.consumed = r.consumed;
+        if r.ok.get() {
+            Ok(())
+        } else {
+            Err(FuelError::FuelExhausted {
+                requested: cost,
+                remaining: r.exhausted_remaining,
+            })
+        }
+    }
+
+    /// Charge `cost`. An over-budget charge drains the meter and fails, so a
+    /// guest cannot retry with smaller charges to squeeze in extra work.
+    #[cfg(not(vesper_port))]
+    #[inline]
+    pub fn charge(&mut self, cost: u64) -> Result<(), FuelError> {
+        self.charge_rust(cost)
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    #[inline]
+    fn charge_rust(&mut self, cost: u64) -> Result<(), FuelError> {
         if cost > self.remaining {
             let remaining = self.remaining;
             self.consumed += remaining;
@@ -164,6 +189,89 @@ mod tests {
         assert_eq!((f.remaining(), f.consumed()), (0, 10));
         assert!(f.charge(1).is_err());
         f.charge(0).unwrap();
+    }
+
+    #[test]
+    fn charge_matches_rust() {
+        let cases: &[(u64, &[u64])] = &[
+            (0, &[0, 1, u64::MAX]),
+            (10, &[0, 4, 6, 1]),
+            (10, &[4, 7, 0, 1]),
+            (100, &[10, 25, 65, 1]),
+            (100, &[100, 0, 1]),
+            (1_000_000, &[500_000, 500_001, 0]),
+        ];
+        for &(budget, costs) in cases {
+            let mut port = FuelAccountant::new(budget);
+            let mut rust = FuelAccountant::new(budget);
+            for &cost in costs {
+                let port_res = port.charge(cost);
+                let rust_res = rust.charge_rust(cost);
+                assert_eq!(port_res, rust_res, "budget={budget}, cost={cost}");
+                assert_eq!(port.remaining(), rust.remaining());
+                assert_eq!(port.consumed(), rust.consumed());
+            }
+        }
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
+    #[ignore = "ABBA speed benchmark; run with --ignored --nocapture"]
+    fn abba_fuel_charge() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const WARMUP_ITERS: usize = 1_000;
+        const BENCH_ITERS: usize = 500_000;
+        const ROUNDS: usize = 5;
+        const INITIAL_BUDGET: u64 = 1_000_000_000;
+        const STEP_COST: u64 = 7;
+
+        let run_port = |iters: usize| -> u64 {
+            let mut f = FuelAccountant::new(INITIAL_BUDGET);
+            for _ in 0..iters {
+                let _ = black_box(f.charge(black_box(STEP_COST)));
+            }
+            f.remaining()
+        };
+        let run_rust = |iters: usize| -> u64 {
+            let mut f = FuelAccountant::new(INITIAL_BUDGET);
+            for _ in 0..iters {
+                let _ = black_box(f.charge_rust(black_box(STEP_COST)));
+            }
+            f.remaining()
+        };
+
+        black_box(run_port(WARMUP_ITERS));
+        black_box(run_rust(WARMUP_ITERS));
+
+        let mut ratios = Vec::with_capacity(ROUNDS);
+        for _ in 0..ROUNDS {
+            let t0 = Instant::now();
+            black_box(run_port(BENCH_ITERS));
+            let a1 = t0.elapsed().as_nanos() as f64;
+
+            let t1 = Instant::now();
+            black_box(run_rust(BENCH_ITERS));
+            let b1 = t1.elapsed().as_nanos() as f64;
+
+            let t2 = Instant::now();
+            black_box(run_rust(BENCH_ITERS));
+            let b2 = t2.elapsed().as_nanos() as f64;
+
+            let t3 = Instant::now();
+            black_box(run_port(BENCH_ITERS));
+            let a2 = t3.elapsed().as_nanos() as f64;
+
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|x, y| x.total_cmp(y));
+        let median = ratios[ROUNDS / 2];
+        println!(
+            "abba_fuel_charge: median={median:.3}x [{:.3}, {:.3}]",
+            ratios[0],
+            ratios[ROUNDS - 1]
+        );
     }
 
     #[test]
