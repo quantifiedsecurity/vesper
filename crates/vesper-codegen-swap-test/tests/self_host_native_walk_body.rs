@@ -13812,3 +13812,39 @@ fn vesper_sha_compress_matches() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// A `Never` local, as the `guard` sugar binds (`let rejected: Never`, lowered
+/// by Stage 2 since #5844), is a register: `first` is planned from Vesper.
+const GUARD_NEVER_SOURCE: &str = "
+fn first(o: Option[u64]) -> u64 {
+    match o {
+        Option::Some(x) => x,
+        Option::None => {
+            let rejected: Never = return 0;
+            rejected
+        },
+    }
+}
+fn main() -> u64 {
+    first(Option::Some(5))
+}
+";
+
+#[test]
+fn vesper_guard_never_local_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(GUARD_NEVER_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("guard_never", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.borrow().clone());
+        eprintln!("guard_never: {}; emitted {names:?}", total.summary());
+        assert!(
+            names.iter().any(|n| n == "first"),
+            "`first` should come from Vesper: {names:?}"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
