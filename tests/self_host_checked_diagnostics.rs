@@ -2749,11 +2749,96 @@ const OWNERSHIP_FINDING_SOURCES: &[(&str, bool)] = &[
          }",
         true,
     ),
-    // Consumed on one branch only (E0309, not modelled: declines).
+    // Consumed on the then-branch only (E0309).
     (
         "fn one_branch(sink ticket: Ticket, flag: bool) {
              if flag {
                  consume(sink ticket);
+             }
+         }",
+        true,
+    ),
+    // Consumed on the else-branch only.
+    (
+        "fn else_branch(sink ticket: Ticket, flag: bool) {
+             if flag {
+             } else {
+                 consume(sink ticket);
+             }
+         }",
+        true,
+    ),
+    // Consumed on one branch, then used again (E0309, then E0303).
+    (
+        "fn used_after(sink ticket: Ticket, flag: bool) {
+             if flag {
+                 consume(sink ticket);
+             }
+             consume(sink ticket);
+         }",
+        true,
+    ),
+    // Two bindings disagreeing at one `if` report in name order.
+    (
+        "fn two(sink zed: Ticket, sink alpha: Ticket, flag: bool) {
+             if flag {
+                 consume(sink zed);
+                 consume(sink alpha);
+             }
+         }",
+        true,
+    ),
+    // Both branches consume, then a use: the earlier causes are two (declines).
+    (
+        "fn both_then_use(sink ticket: Ticket, flag: bool) {
+             if flag {
+                 consume(sink ticket);
+             } else {
+                 consume(sink ticket);
+             }
+             consume(sink ticket);
+         }",
+        false,
+    ),
+    // A moved binding used again inside a branch (declines).
+    (
+        "fn inside(sink ticket: Ticket, flag: bool) {
+             consume(sink ticket);
+             if flag {
+                 consume(sink ticket);
+             }
+         }",
+        false,
+    ),
+    // A nested `if`.
+    (
+        "fn nested(sink ticket: Ticket, a: bool, b: bool) {
+             if a {
+                 if b {
+                     consume(sink ticket);
+                 }
+             } else {
+                 consume(sink ticket);
+             }
+         }",
+        true,
+    ),
+    // A local consumed on one branch.
+    (
+        "fn local(flag: bool) {
+             let t = make();
+             if flag {
+                 consume(sink t);
+             }
+         }",
+        true,
+    ),
+    // Consumed on some arms of a `match` only (not modelled: declines).
+    (
+        "fn arms(sink ticket: Ticket, n: u64) {
+             match n {
+                 0 => consume(sink ticket),
+                 _ => {},
              }
          }",
         false,

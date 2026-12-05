@@ -69,8 +69,8 @@ use self::generators::{ShellLowering, lowered_standalone, marked_receivers_suppo
 use self::effects::{isa_profile_nodes, maybe_invalid_rows};
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic};
 use self::linear::{
-    FINDING_LOAN, FINDING_MOVED, FINDING_UNCONSUMED, FailUnwind, op_index, push_span, span_count,
-    span_end, span_start, wrapping_intrinsic
+    FINDING_BRANCH, FINDING_LOAN, FINDING_MOVED, FINDING_UNCONSUMED, FailUnwind, op_index,
+    push_span, span_count, span_end, span_start, wrapping_intrinsic
 };
 use self::ownership::{maybe_ownership_error};
 use @vesper/ast::lower::{lower_source};
@@ -150,6 +150,10 @@ const UNCONSUMED_MESSAGE_START: Str = "linear value '";
 const UNCONSUMED_MESSAGE_END: Str = "' must be consumed exactly once; destructure it or pass it to a sink parameter";
 const UNCONSUMED_BINDING: Str = "linear binding introduced here";
 const UNCONSUMED_HELP: Str = "Every owned linear binding must be consumed exactly once on every returning path.";
+const BRANCH_CODE: Str = "E0309";
+const BRANCH_MESSAGE_END: Str = "' is consumed on only some control-flow paths";
+const BRANCH_CAUSE: Str = "ownership-taking use on one control-flow path";
+const BRANCH_HELP: Str = "Returning control-flow paths must agree on linear ownership state; borrowed parameters do not transfer ownership.";
 const LOAN_CODE: Str = "E0301";
 const LOAN_OVERLAP_START: Str = "overlapping arguments '";
 const LOAN_OVERLAP_MIDDLE: Str = "' and '";
@@ -1232,28 +1236,34 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
         report_loan(inout d, in ck, unwind);
         return;
     }
-    let mut message = ChunkSeq::new[u8]();
-    let code = if unwind.kind == FINDING_MOVED {
+    let kind = unwind.kind;
+    let code = if kind == FINDING_MOVED {
         MOVED_CODE
-    } else if unwind.kind == FINDING_UNCONSUMED {
+    } else if kind == FINDING_UNCONSUMED {
         UNCONSUMED_CODE
+    } else if kind == FINDING_BRANCH {
+        BRANCH_CODE
     } else {
         ABORT_CODE
     };
-    let text = if unwind.kind == FINDING_MOVED {
+    let text = if kind == FINDING_MOVED {
         MOVED_MESSAGE
-    } else if unwind.kind == FINDING_UNCONSUMED {
+    } else if kind == FINDING_UNCONSUMED || kind == FINDING_BRANCH {
         UNCONSUMED_MESSAGE_START
     } else {
         FAIL_UNWIND_MESSAGE
     };
+    let ending = if kind == FINDING_UNCONSUMED {
+        UNCONSUMED_MESSAGE_END
+    } else if kind == FINDING_BRANCH {
+        BRANCH_MESSAGE_END
+    } else {
+        NAME_QUOTE
+    };
+    let mut message = ChunkSeq::new[u8]();
     message.extend(in text.as_bytes());
     ck.ctx.names.write(unwind.name, inout message);
-    if unwind.kind == FINDING_UNCONSUMED {
-        message.extend(in UNCONSUMED_MESSAGE_END.as_bytes());
-    } else {
-        message.extend(in NAME_QUOTE.as_bytes());
-    }
+    message.extend(in ending.as_bytes());
     let mut row = new_diag(
         inout d,
         in code.as_bytes(),
@@ -1261,9 +1271,9 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
         unwind.start,
         unwind.end
     );
-    let binding_label = if unwind.kind == FINDING_MOVED {
+    let binding_label = if kind == FINDING_MOVED {
         MOVED_BINDING
-    } else if unwind.kind == FINDING_UNCONSUMED {
+    } else if kind == FINDING_UNCONSUMED || kind == FINDING_BRANCH {
         UNCONSUMED_BINDING
     } else {
         LIVE_BINDING
@@ -1271,15 +1281,22 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     let (a, b) = add_text(inout d, in binding_label.as_bytes());
     d.rels.push(Rel { start: unwind.binding_start, end: unwind.binding_end, a: a, b: b });
     row.rel_n = 1;
-    if unwind.kind == FINDING_MOVED {
-        let (cause_a, cause_b) = add_text(inout d, in MOVED_CAUSE.as_bytes());
+    if kind == FINDING_MOVED || kind == FINDING_BRANCH {
+        let cause = if kind == FINDING_MOVED {
+            MOVED_CAUSE
+        } else {
+            BRANCH_CAUSE
+        };
+        let (cause_a, cause_b) = add_text(inout d, in cause.as_bytes());
         d.rels.push(Rel { start: unwind.use_start, end: unwind.use_end, a: cause_a, b: cause_b });
         row.rel_n = 2;
     }
-    let help = if unwind.kind == FINDING_MOVED {
+    let help = if kind == FINDING_MOVED {
         MOVED_HELP
-    } else if unwind.kind == FINDING_UNCONSUMED {
+    } else if kind == FINDING_UNCONSUMED {
         UNCONSUMED_HELP
+    } else if kind == FINDING_BRANCH {
+        BRANCH_HELP
     } else {
         ABORT_HELP
     };
