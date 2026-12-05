@@ -21,7 +21,9 @@
 // 2's calls input instead (`POOL_HANDLER_FACTS` after the foreign-call
 // facts, #2831).
 
-use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
+use @vesper/check-data::util::{
+    add, inc, n32, stage2_heap_mark, stage2_heap_reset, u32_at, u64_at, w
+};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, Types, Vars, default_type, substitute, substitute_row};
 use @vesper/check-data::input::{Ctx, put_view_spans};
@@ -268,7 +270,28 @@ pub fn put_facts(
             o.push(0);
         }
     }
+    // The last loop's words, laid out first and set in place: its scratch
+    // (the types it substitutes and looks up) is released after each graph
+    // when it interned nothing, and nothing the loop allocates may be freed
+    // with it.
+    let mut total_calls: u64 = 0;
     for q in 0..rows.len() {
+        let f = p.function(u64_at(in rows, q));
+        for bi in f.b0..add(f.b0, f.bc) {
+            let block = p.block(bi);
+            for ii in block.i0..add(block.i0, block.ic) {
+                if p.inst(ii).op == Op::Call {
+                    total_calls = add(total_calls, 1);
+                }
+            }
+        }
+    }
+    let mut pos = o.len();
+    o.resize(add(pos, add(wrapping_mul(FACT_GRAPH_HEADER_WORDS, rows.len()), total_calls)), 0);
+    for q in 0..rows.len() {
+        let names_before = c.names.len();
+        let types_before = c.types.size();
+        let mark = stage2_heap_mark();
         let fi = u64_at(in rows, q);
         let f = p.function(fi);
         let on = q == instance;
@@ -276,9 +299,9 @@ pub fn put_facts(
         let result = subst_if(inout c.types, graph_result(in p, fi), on, in vars);
         let words = abis.of(key);
         let shape = enum_shape_words(inout c, result);
-        o.push(if words != 0 && words == shape { 1 } else { 0 });
-        let at = o.len();
-        o.push(0);
+        let ok = o.try_set(pos, if words != 0 && words == shape { 1 } else { 0 });
+        let at = add(pos, 1);
+        pos = add(pos, FACT_GRAPH_HEADER_WORDS);
         let mut n: u64 = 0;
         for bi in f.b0..add(f.b0, f.bc) {
             let block = p.block(bi);
@@ -306,13 +329,21 @@ pub fn put_facts(
                         on,
                         in vars
                     );
-                o.push(if yes { 1 } else { 0 });
+                let ok = o.try_set(pos, if yes { 1 } else { 0 });
+                pos = add(pos, 1);
                 n = add(n, 1);
             }
         }
         let ok = o.try_set(at, n);
+        if c.names.len() == names_before && c.types.size() == types_before {
+            stage2_heap_reset(mark);
+        }
     }
 }
+
+// A graph's words before its calls' in the facts: whether its result is a
+// small enum the callee's instance returns, and its call count.
+const FACT_GRAPH_HEADER_WORDS: u64 = 2;
 
 // A graph header's words (place-ir `header`): per parameter its name,
 // pass and projection count, the projections, then its type and span;

@@ -78,11 +78,14 @@ use self::declare::{
     Declared, Exports, NEWLINE, PARAM_VALUE, RESULT_BUFFER, RESULT_SRET, RESULT_WORDS,
     copy_declared, declare_executable, declare_library, declared_new, exports_new, param_load_ty
 };
-use @vesper/check-data::util::{heap_profile_text, le_word_at, stage2_heap_mark, stage2_heap_reset};
+use @vesper/check-data::util::{
+    heap_profile_text, le_word_at, stage2_heap_mark, stage2_heap_reset, u64_at
+};
 use self::generic::{
-    HOMES_ENTRY, HOME_HEADER_WORDS, INSTANCE_ALL, INSTANCE_FACTS, INSTANCE_GIVEN, InstancePlans,
-    NO_INSTANCE_PLAN, graph_index, graph_rows_by_name, instance_plans, main_file, main_plan_index,
-    main_plan_word, instance_batch, read_instance_batches
+    HOMES_ENTRY, HOME_HEADER_WORDS, INSTANCE_ALL, INSTANCE_FACTS, INSTANCE_FACTS_PARTS,
+    INSTANCE_GIVEN, InstancePlans, NO_INSTANCE_PLAN, graph_index, graph_rows_by_name,
+    instance_plans, main_file, main_plan_index, main_plan_word, instance_batch,
+    read_instance_batches
 };
 use @vesper/codegen-scalar::views::{graph_views};
 use self::clif_log::{ClifLog, clif_log_definition, clif_log_new, clif_log_text, clif_mark};
@@ -1081,8 +1084,9 @@ pub fn library_object_bytes(in req: Slice[u8]) -> (bool, ChunkSeq[u8]) eff [Ffi[
 // segment and answers the walk file's header and then its program, which a
 // copy into one buffer would double (or `FAILED`'s error text); the inliner's runs
 // (`executable_inline_input` and on) and `executable_walk_hoist` take the
-// walk file on from there, and `library_object_walked` defines the object
-// from the last walk file.
+// walk file on from there, `library_facts` and `executable_main` plan the
+// whole program, `library_instance_batch` its generic instances, and
+// `library_object_batched` defines the object from the last walk file.
 pub fn library_walk(in req: Slice[u8]) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[Cranelift]] {
     let (ok, bytes, header) = object_of(
         in req,
@@ -1101,22 +1105,58 @@ pub fn library_walk(in req: Slice[u8]) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff
     }
 }
 
-// `library_object_bytes`' answer, from the walk file the phases ended with.
-pub fn library_object_walked(
+// The library's object from the last walk file, the main file (`executable_main` from
+// `library_facts`) and the instance batches the host gathered from
+// `library_instance_batch`, so the body plans are not made in this run.
+// Answers whether it built, and the object (or the error text).
+pub fn library_object_batched(
     in req: Slice[u8],
-    in walk: Slice[u8]
+    in walk: Slice[u8],
+    in main: Slice[u8],
+    in batches: Slice[u8]
 ) -> (bool, ChunkSeq[u8]) eff [Ffi[Cranelift]] {
-    let (ok, bytes, _) = object_of(
+    if batches.len() == 0 {
+        return (false, malformed_batches());
+    }
+    let (ok, bytes, _) = object_of_with_batches(
         in req,
         false,
         false,
         true,
         PHASE_DEFINE,
         in walk,
+        in main,
+        false,
+        in batches
+    );
+    (ok, bytes)
+}
+
+// `executable_facts` for a library, in parts: the facts file is the head
+// (the first value), then the first `program` bytes after the walk file's
+// header (which the host copies from the walk file it holds, a compiler-sized
+// program being too big for a second copy here), then the tail. Answers
+// whether it built, the head, and the tail's bytes after the program's
+// length (one word); or `false`, an empty value and the error text.
+pub fn library_facts(
+    in req: Slice[u8],
+    in walk: Slice[u8]
+) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[Cranelift]] {
+    let (ok, head, closing) = object_of(
+        in req,
+        false,
+        false,
+        false,
+        PHASE_LIBRARY_FACTS,
+        in walk,
         in NO_WALK.as_bytes(),
         false
     );
-    (ok, bytes)
+    if ok {
+        (true, head, closing)
+    } else {
+        (false, ChunkSeq::new[u8](), head)
+    }
 }
 
 pub fn executable_object(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
@@ -1443,12 +1483,22 @@ pub fn executable_plans_probe(
 }
 
 pub fn executable_instance_batch(in walk: Slice[u8], start: u64) -> ChunkSeq[u8] {
+    instance_batch_of(in walk, true, start)
+}
+
+// `executable_instance_batch` for a library's instances (its roots are the
+// library task's, not an executable's entry).
+pub fn library_instance_batch(in walk: Slice[u8], start: u64) -> ChunkSeq[u8] {
+    instance_batch_of(in walk, false, start)
+}
+
+fn instance_batch_of(in walk: Slice[u8], executable: bool, start: u64) -> ChunkSeq[u8] {
     let from = wrapping_mul(WALK_FILE_WORDS, WORD_BYTES);
     if walk.len() < from {
         return failed(in MALFORMED_WALK.as_bytes());
     }
     let optimize = walk.try_read_u64_le(WORD_BYTES).unwrap_or(0) != 0;
-    let (ok, bytes) = instance_batch(in walk[from..walk.len()], optimize, start);
+    let (ok, bytes) = instance_batch(in walk[from..walk.len()], optimize, executable, start);
     if !ok {
         return failed(in MALFORMED_BATCHES.as_bytes());
     }
@@ -1566,6 +1616,8 @@ const PHASE_DEFINE: u64 = 2;
 // call words, answering the heap profile (#5694).
 const PHASE_PROBE: u64 = 14;
 const PHASE_FACTS: u64 = 3;
+// `PHASE_FACTS` in parts (`library_facts`).
+const PHASE_LIBRARY_FACTS: u64 = 16;
 // No walk file (`PHASE_ALL`, `PHASE_WALK`).
 const NO_WALK: Str = "";
 const MALFORMED_WALK: Str = "malformed walk file";
@@ -1815,7 +1867,11 @@ fn object_of_with_batches(
     // The declarations' own read of the program is dead now, and a
     // compiler-sized program's is more than a GiB (#2931).
     let d = keep_declared(sink d, declare_from);
-    if phase == PHASE_DEFINE || phase == PHASE_FACTS || phase == PHASE_PROBE {
+    if phase == PHASE_DEFINE
+        || phase == PHASE_FACTS
+        || phase == PHASE_LIBRARY_FACTS
+        || phase == PHASE_PROBE
+    {
         if walk_in.len() < wrapping_mul(WALK_FILE_WORDS, WORD_BYTES) {
             module_free(sink m);
             let mut message = ChunkSeq::new[u8]();
@@ -1858,6 +1914,50 @@ fn object_of_with_batches(
                 return (true, main_answer(in answer), ChunkSeq::new[u8]());
             }
             return (true, answer, ChunkSeq::new[u8]());
+        }
+        if phase == PHASE_LIBRARY_FACTS {
+            module_free(sink m);
+            let calls_len = wrapping_sub(calls_end, calls_start);
+            let from = if rest_in > calls_len {
+                calls_len
+            } else {
+                rest_in
+            };
+            let all = instance_plans(
+                in walk_in[walk_start..walk_end],
+                in req[wrapping_add(calls_start, from)..calls_end],
+                d.name_at.len(),
+                d.optimize,
+                executable,
+                INSTANCE_FACTS_PARTS
+            );
+            let InstancePlans {
+                main: _main,
+                main_why: _main_why,
+                use_main_file: _use_main_file,
+                next: program_end,
+                words: o,
+                at: _at,
+                generic: _generic,
+                why: _why,
+                views: _views,
+                view_at: _view_at,
+                facts: head
+            } = all;
+            let mut closing: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if head.len() == 0 {
+                // The program is not planned as a whole.
+                let mut none: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                push64(inout none, MAIN_NONE_WORD);
+                push64(inout closing, 0);
+                return (true, none, closing);
+            }
+            closing.reserve(wrapping_add(WORD_BYTES, wrapping_mul(o.len(), WORD_BYTES)));
+            push64(inout closing, program_end);
+            for i in 0..o.len() {
+                push64(inout closing, u64_at(in o, i));
+            }
+            return (true, head, closing);
         }
         return define_walked(
             sink m,

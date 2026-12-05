@@ -126,6 +126,11 @@ pub struct InstancePlans {
 pub const INSTANCE_ALL: u64 = 0;
 pub const INSTANCE_FACTS: u64 = 1;
 pub const INSTANCE_GIVEN: u64 = 2;
+// `INSTANCE_FACTS` in parts, for a program too big to copy into the answer
+// (a library's, #5546): `facts` holds the facts file's head (`put_facts_head`)
+// or is empty (`MAIN_NONE`); `words` the facts words `o`; `next` the length of
+// the walk's program, which the host puts between them.
+pub const INSTANCE_FACTS_PARTS: u64 = 4;
 const INSTANCE_BATCH: u64 = 3;
 const INSTANCE_BATCH_JOBS: u64 = 1024;
 const INSTANCE_BATCH_HEAP_BYTES: u64 = 512 * 1024 * 1024;
@@ -158,14 +163,19 @@ fn facts_answer(
     ));
     put_word(inout r#out, OK);
     put_word(inout r#out, file_len);
+    put_facts_head(inout r#out, in can, in foreign);
+    r#out.extend(in prefix);
+    put_words_raw(inout r#out, in o);
+    r#out
+}
+
+// The facts file's bytes before the planner input.
+fn put_facts_head(inout r#out: ChunkSeq[u8], in can: Slice[u8], in foreign: Slice[u8]) {
     put_word(inout r#out, MAIN_PLANNED);
     put_word(inout r#out, can.len());
     r#out.extend(in can);
     put_word(inout r#out, foreign.len());
     r#out.extend(in foreign);
-    r#out.extend(in prefix);
-    put_words_raw(inout r#out, in o);
-    r#out
 }
 
 // An answer's words before its bytes: the status and their length.
@@ -370,12 +380,22 @@ fn instance_plans_from(
     }
     let mut ls = layouts_new();
     let abis = instance_abis(inout ls, inout c, in calls, k, in found, in roots, optimize);
-    if optimize && mode == INSTANCE_FACTS {
+    let facts_mode = mode == INSTANCE_FACTS || mode == INSTANCE_FACTS_PARTS;
+    if optimize && facts_mode {
         let (o, can) = main_facts(inout c, in p, in calls, k, in abis);
-        r#out.facts = facts_answer(in can.as_slice(), in foreign, in walk[0..program_end], in o);
+        if mode == INSTANCE_FACTS_PARTS {
+            let mut head: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_facts_head(inout head, in can.as_slice(), in foreign);
+            r#out.facts = head;
+            r#out.words = o;
+            r#out.next = program_end;
+        } else {
+            r#out
+                .facts = facts_answer(in can.as_slice(), in foreign, in walk[0..program_end], in o);
+        }
         return r#out;
     }
-    if mode == INSTANCE_FACTS {
+    if facts_mode {
         return r#out;
     }
     if optimize && (mode == INSTANCE_GIVEN || batch) {
@@ -569,13 +589,18 @@ fn instance_plans_from(
 // A batch is total, first, next, plan words, view words, followed by
 // one index row per instance and the two payloads. Every offset is local
 // to the batch. The host concatenates the records in discovery order.
-pub fn instance_batch(in walk: Slice[u8], optimize: bool, start: u64) -> (bool, ChunkSeq[u8]) {
+pub fn instance_batch(
+    in walk: Slice[u8],
+    optimize: bool,
+    executable: bool,
+    start: u64
+) -> (bool, ChunkSeq[u8]) {
     let batch = instance_plans_from(
         in walk,
         in "".as_bytes(),
         0,
         optimize,
-        true,
+        executable,
         INSTANCE_BATCH,
         start
     );

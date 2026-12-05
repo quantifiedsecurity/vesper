@@ -24,8 +24,9 @@ use @vesper/export-build::native_request::{
     native_front_end_error, write_native_request_lowered, write_native_request_with_discovery
 };
 use @vesper/native-lib::{
-    executable_inline_checkpoint, executable_inline_input, executable_inline_words,
-    library_object_bytes, library_object_walked, library_walk, library_walk_hoist
+    executable_inline_checkpoint, executable_inline_input, executable_inline_words, executable_main,
+    library_facts, library_instance_batch, library_object_batched, library_object_bytes,
+    library_walk, library_walk_hoist
 };
 use @vesper-std/fs::{IoError, append_path, read_path, remove_staged, rename_path, write_path};
 
@@ -267,7 +268,12 @@ pub fn object_step(in object: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]]
 // - `inline words`: the inliner's words, at `<object>.words`;
 // - `inline apply`: the walk file with the words applied, over `<object>.walk`;
 // - `hoist`: the last segment over the walk file, there too;
-// - `object`: the object from the request and the walk file.
+// - `facts`, `main`: the body planning of the whole program (@vesper/native-lib
+//   `library_facts`, `executable_main`), at `<object>.facts` and `.main`;
+// - `generics`: the instance batches, one run each from where the batch before
+//   it ended (as the host of an executable's phases loops), at `<object>.instances`;
+// - `object`: the object from the request, the walk file, the main file and
+//   the batches.
 // Smaller requests keep the one run, so the listed libraries are unchanged.
 
 // A request of at least this many bytes (128 MiB) runs as phases.
@@ -283,6 +289,25 @@ const WALK_SUFFIX: Str = ".walk";
 const INLINE_SUFFIX: Str = ".inline";
 const WORDS_SUFFIX: Str = ".words";
 const PENDING_SUFFIX: Str = ".pending";
+const FACTS_SUFFIX: Str = ".facts";
+const MAIN_SUFFIX: Str = ".main";
+const INSTANCES_SUFFIX: Str = ".instances";
+
+// A generic specialization batch (@vesper/native-lib generic.ves
+// `instance_batch`) is total, first, next, plan words and view words, then
+// four words per instance and the two payloads.
+const INSTANCE_BATCH_HEADER_WORDS: u64 = 5;
+const INSTANCE_BATCH_ROW_WORDS: u64 = 4;
+const BATCH_NEXT_WORD: u64 = 2;
+const BATCH_PLAN_WORDS_WORD: u64 = 3;
+const BATCH_VIEW_WORDS_WORD: u64 = 4;
+// The instance count no batch has given yet.
+const NO_TOTAL: u64 = 18446744073709551615;
+const INVALID_BATCH: Str = "invalid generic specialization batch";
+const INVALID_FACTS: Str = "invalid facts answer";
+// The walk file's header words: where the calls input's foreign facts start and
+// the optimize flag; its program follows.
+const WALK_FILE_WORDS: u64 = 2;
 
 // A native-lib answer's words before its bytes: the status and their length.
 const ANSWER_HEADER_BYTES: u64 = 16;
@@ -329,59 +354,112 @@ fn answer_span(in answer: ChunkSeq[u8]) -> (bool, u64, u64) {
 }
 
 fn object_step_phased(in object: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
-    let walk_path = beside(in object, in WALK_SUFFIX);
-    let inline_path = beside(in object, in INLINE_SUFFIX);
-    let words_path = beside(in object, in WORDS_SUFFIX);
-    let mark = stage2_heap_mark();
-    let walked = phase_walk(in object, in walk_path.as_slice());
-    stage2_heap_reset(mark);
-    let status = if walked != PHASE_DONE {
-        walked
-    } else {
-        let input = phase_inline_input(
-            in object,
-            in walk_path.as_slice(),
-            in inline_path.as_slice()
-        );
-        stage2_heap_reset(mark);
-        if input != PHASE_DONE {
-            input
-        } else {
-            let words = phase_inline_words(
-                in object,
-                in inline_path.as_slice(),
-                in words_path.as_slice()
-            );
-            stage2_heap_reset(mark);
-            if words != PHASE_DONE {
-                words
-            } else {
-                let applied = phase_inline_apply(
-                    in object,
-                    in walk_path.as_slice(),
-                    in words_path.as_slice()
-                );
-                stage2_heap_reset(mark);
-                if applied != PHASE_DONE {
-                    applied
-                } else {
-                    let hoisted = phase_hoist(in object, in walk_path.as_slice());
-                    stage2_heap_reset(mark);
-                    if hoisted != PHASE_DONE {
-                        hoisted
-                    } else {
-                        phase_object(in object, in walk_path.as_slice())
-                    }
-                }
-            }
-        }
+    let files = PhaseFiles {
+        walk: beside(in object, in WALK_SUFFIX),
+        inline: beside(in object, in INLINE_SUFFIX),
+        words: beside(in object, in WORDS_SUFFIX),
+        facts: beside(in object, in FACTS_SUFFIX),
+        main: beside(in object, in MAIN_SUFFIX),
+        instances: beside(in object, in INSTANCES_SUFFIX),
     };
-    let pending = beside(in walk_path.as_slice(), in PENDING_SUFFIX);
+    let mark = stage2_heap_mark();
+    let status = phases_run(in object, in files, mark);
+    let pending = beside(in files.walk.as_slice(), in PENDING_SUFFIX);
     remove_staged(in pending.as_slice());
-    remove_staged(in walk_path.as_slice());
-    remove_staged(in inline_path.as_slice());
-    remove_staged(in words_path.as_slice());
+    remove_staged(in files.walk.as_slice());
+    remove_staged(in files.inline.as_slice());
+    remove_staged(in files.words.as_slice());
+    remove_staged(in files.facts.as_slice());
+    remove_staged(in files.main.as_slice());
+    remove_staged(in files.instances.as_slice());
     status
+}
+
+// The files the phases park beside the object.
+struct PhaseFiles {
+    walk: ChunkSeq[u8],
+    inline: ChunkSeq[u8],
+    words: ChunkSeq[u8],
+    facts: ChunkSeq[u8],
+    main: ChunkSeq[u8],
+    instances: ChunkSeq[u8],
+}
+
+// The pipeline's phases in turn, the heap reset to `mark` after each: the
+// first that did not go through ends the run with its status.
+fn phases_run(
+    in object: Slice[u8],
+    in files: PhaseFiles,
+    mark: u64
+) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
+    let walked = phase_walk(in object, in files.walk.as_slice());
+    stage2_heap_reset(mark);
+    if walked != PHASE_DONE {
+        return walked;
+    }
+    let input = phase_inline_input(in object, in files.walk.as_slice(), in files.inline.as_slice());
+    stage2_heap_reset(mark);
+    if input != PHASE_DONE {
+        return input;
+    }
+    let words = phase_inline_words(
+        in object,
+        in files.inline.as_slice(),
+        in files.words.as_slice()
+    );
+    stage2_heap_reset(mark);
+    if words != PHASE_DONE {
+        return words;
+    }
+    let applied = phase_inline_apply(
+        in object,
+        in files.walk.as_slice(),
+        in files.words.as_slice()
+    );
+    stage2_heap_reset(mark);
+    if applied != PHASE_DONE {
+        return applied;
+    }
+    let hoisted = phase_hoist(in object, in files.walk.as_slice());
+    stage2_heap_reset(mark);
+    if hoisted != PHASE_DONE {
+        return hoisted;
+    }
+    phases_plan(in object, in files, mark)
+}
+
+// The body planning and the object, from the walk file the hoisting left.
+fn phases_plan(
+    in object: Slice[u8],
+    in files: PhaseFiles,
+    mark: u64
+) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
+    let facts = phase_facts(in object, in files.walk.as_slice(), in files.facts.as_slice());
+    stage2_heap_reset(mark);
+    if facts != PHASE_DONE {
+        return facts;
+    }
+    let main = phase_main(in object, in files.facts.as_slice(), in files.main.as_slice());
+    stage2_heap_reset(mark);
+    if main != PHASE_DONE {
+        return main;
+    }
+    let generics = phase_generics(
+        in object,
+        in files.walk.as_slice(),
+        in files.instances.as_slice(),
+        mark
+    );
+    stage2_heap_reset(mark);
+    if generics != PHASE_DONE {
+        return generics;
+    }
+    phase_object(
+        in object,
+        in files.walk.as_slice(),
+        in files.main.as_slice(),
+        in files.instances.as_slice()
+    )
 }
 
 // A phase that parks `answer`'s file at `path`, or answers why not at
@@ -535,14 +613,172 @@ fn phase_hoist(in object: Slice[u8], in walk_path: Slice[u8]) -> u64 eff [Ffi[St
     }
 }
 
-fn phase_object(
+// The facts file (`library_facts`'s head, the walk file's program, then its
+// closing words), written in pieces: the program is not copied a second time.
+fn phase_facts(
     in object: Slice[u8],
-    in walk_path: Slice[u8]
+    in walk_path: Slice[u8],
+    in facts_path: Slice[u8]
 ) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
     handle Fail[IoError] in {
         let req = read_path(in object);
         let walk = read_path(in walk_path);
-        let (built, bytes) = library_object_walked(in req.as_slice(), in walk.as_slice());
+        let (built, head, closing) = library_facts(in req.as_slice(), in walk.as_slice());
+        if !built {
+            write_path(in object, in closing.as_slice());
+            return OBJECT_FAILED;
+        }
+        let program_end = closing.as_slice().try_read_u64_le(0).unwrap_or(0);
+        let program_start = wrapping_mul(WALK_FILE_WORDS, WORD_BYTES);
+        let program_stop = wrapping_add(program_start, program_end);
+        if program_stop < program_start || program_stop > walk.len() {
+            write_path(in object, in INVALID_FACTS.as_bytes());
+            return OBJECT_FAILED;
+        }
+        write_path(in facts_path, in head.as_slice());
+        append_path(in facts_path, in walk[program_start..program_stop]);
+        let words_from = WORD_BYTES;
+        append_path(in facts_path, in closing[words_from..closing.len()]);
+        PHASE_DONE
+    } with {
+        return v => v,
+        raise(_e, _k) => EXPORT_IO,
+    }
+}
+
+fn phase_main(
+    in object: Slice[u8],
+    in facts_path: Slice[u8],
+    in main_path: Slice[u8]
+) -> u64 eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let facts = read_path(in facts_path);
+        let answer = executable_main(in facts.as_slice());
+        park_answer(in object, in main_path, in answer)
+    } with {
+        return v => v,
+        raise(_e, _k) => EXPORT_IO,
+    }
+}
+
+// The instance batches, in discovery order, at `instances_path`: each batch
+// is planned from the walk file by a run of its own, from where the batch
+// before it ended (the host loop of `run_exe_instance_batches`, in this
+// process with the heap reset to `mark` after each).
+fn phase_generics(
+    in object: Slice[u8],
+    in walk_path: Slice[u8],
+    in instances_path: Slice[u8],
+    mark: u64
+) -> u64 eff [Ffi[StdFs]] {
+    let started = handle Fail[IoError] in {
+        write_path(in instances_path, in ChunkSeq::new[u8]().as_slice());
+        PHASE_DONE
+    } with {
+        return v => v,
+        raise(_e, _k) => EXPORT_IO,
+    };
+    if started != PHASE_DONE {
+        return started;
+    }
+    let mut first: u64 = 0;
+    let mut expected_total: u64 = NO_TOTAL;
+    loop {
+        let (status, total, next) = phase_instance_batch(
+            in object,
+            in walk_path,
+            in instances_path,
+            first,
+            expected_total
+        );
+        stage2_heap_reset(mark);
+        if status != PHASE_DONE {
+            return status;
+        }
+        if next == total {
+            return PHASE_DONE;
+        }
+        expected_total = total;
+        first = next;
+    }
+}
+
+// One batch from `first`: its status, the instance count and where it ended.
+fn phase_instance_batch(
+    in object: Slice[u8],
+    in walk_path: Slice[u8],
+    in instances_path: Slice[u8],
+    first: u64,
+    expected_total: u64
+) -> (u64, u64, u64) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let walk = read_path(in walk_path);
+        let answer = library_instance_batch(in walk.as_slice(), first);
+        let (built, start, end) = answer_span(in answer);
+        if !built {
+            write_path(in object, in answer[start..end]);
+            return (OBJECT_FAILED, 0, 0);
+        }
+        let batch = answer[start..end];
+        let words = batch.len() / WORD_BYTES;
+        let total = batch.try_read_u64_le(0).unwrap_or(0);
+        let from = batch.try_read_u64_le(WORD_BYTES).unwrap_or(0);
+        let next = batch.try_read_u64_le(wrapping_mul(WORD_BYTES, BATCH_NEXT_WORD)).unwrap_or(0);
+        let plan_words = batch
+            .try_read_u64_le(wrapping_mul(WORD_BYTES, BATCH_PLAN_WORDS_WORD))
+            .unwrap_or(0);
+        let view_words = batch
+            .try_read_u64_le(wrapping_mul(WORD_BYTES, BATCH_VIEW_WORDS_WORD))
+            .unwrap_or(0);
+        let rows = wrapping_sub(next, from);
+        // Each count is bounded by the batch's own words before they are
+        // summed, so none of the sums wraps.
+        let valid = words >= INSTANCE_BATCH_HEADER_WORDS
+            && from == first
+            && next >= from
+            && next <= total
+            && (next != from || next == total)
+            && (expected_total == NO_TOTAL || expected_total == total)
+            && rows <= words
+            && plan_words <= words
+            && view_words <= words
+            && wrapping_add(
+                INSTANCE_BATCH_HEADER_WORDS,
+                wrapping_add(
+                    wrapping_mul(rows, INSTANCE_BATCH_ROW_WORDS),
+                    wrapping_add(plan_words, view_words)
+                )
+            )
+                == words;
+        if !valid {
+            write_path(in object, in INVALID_BATCH.as_bytes());
+            return (OBJECT_FAILED, 0, 0);
+        }
+        append_path(in instances_path, in batch);
+        (PHASE_DONE, total, next)
+    } with {
+        return v => v,
+        raise(_e, _k) => (EXPORT_IO, 0, 0),
+    }
+}
+
+fn phase_object(
+    in object: Slice[u8],
+    in walk_path: Slice[u8],
+    in main_path: Slice[u8],
+    in instances_path: Slice[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
+    handle Fail[IoError] in {
+        let req = read_path(in object);
+        let walk = read_path(in walk_path);
+        let main = read_path(in main_path);
+        let instances = read_path(in instances_path);
+        let (built, bytes) = library_object_batched(
+            in req.as_slice(),
+            in walk.as_slice(),
+            in main.as_slice(),
+            in instances.as_slice()
+        );
         write_path(in object, in bytes.as_slice());
         if built { OBJECT_BUILT } else { OBJECT_FAILED }
     } with {
