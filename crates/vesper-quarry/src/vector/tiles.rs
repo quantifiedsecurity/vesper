@@ -60,6 +60,22 @@ enum Cell<'a> {
 /// The cell of a value triple of the port's output (`[tag, a, b]`, text
 /// and bytes as a range of `text`).
 fn word_cell<'a>(w: &[u64], text: &'a [u8]) -> Cell<'a> {
+    const CELL_WORD: u64 = 1;
+    const CELL_BYTES: u64 = 2;
+    const CELL_OUT_WORDS: usize = 2;
+    let mut cell_out = [0u64; CELL_OUT_WORDS];
+    match crate::port::binding::vector_tile_word_cell(w, text.len() as u64, &mut cell_out) {
+        CELL_BYTES => {
+            let (off, len) = (cell_out[0] as usize, cell_out[1] as usize);
+            Cell::Bytes(&text[off..off + len])
+        }
+        CELL_WORD => Cell::Word(cell_out[0]),
+        _ => Cell::Null,
+    }
+}
+
+#[cfg(test)]
+fn word_cell_reference<'a>(w: &[u64], text: &'a [u8]) -> Cell<'a> {
     match w {
         [port::VAL_NULL, ..] => Cell::Null,
         [port::VAL_TEXT | port::VAL_BYTES, off, len] => {
@@ -113,6 +129,30 @@ impl TileSet {
     }
     /// Index among hot columns of output column `c`, if it is fixed-width.
     pub fn hot_index(&self, c: usize) -> Option<usize> {
+        const PLACE_HOT: u64 = 0;
+        const PLACE_COLD: u64 = 1;
+        const IDX_OUT_WORDS: usize = 1;
+        let (kind, idx) = match self.places.get(c) {
+            Some(Place::Hot(k)) => (PLACE_HOT, *k as u64),
+            Some(Place::Cold(k)) => (PLACE_COLD, *k as u64),
+            None => (PLACE_COLD, 0),
+        };
+        let mut idx_out = [0u64; IDX_OUT_WORDS];
+        if crate::port::binding::vector_tile_hot_index(
+            c as u64,
+            self.places.len() as u64,
+            kind,
+            idx,
+            &mut idx_out,
+        ) {
+            Some(idx_out[0] as usize)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    fn hot_index_reference(&self, c: usize) -> Option<usize> {
         match self.places.get(c) {
             Some(Place::Hot(k)) => Some(*k),
             _ => None,
@@ -646,6 +686,106 @@ mod tile_push_differential {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "vector::TileSet::push port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+}
+
+#[cfg(test)]
+mod tile_hot_word_differential {
+    use super::*;
+
+    fn col(name: &str, ty: ScalarType) -> ColumnDef {
+        ColumnDef {
+            name: name.to_string(),
+            ty,
+            nullable: true,
+        }
+    }
+
+    fn cell_eq(a: Cell<'_>, b: Cell<'_>) -> bool {
+        match (a, b) {
+            (Cell::Null, Cell::Null) => true,
+            (Cell::Word(x), Cell::Word(y)) => x == y,
+            (Cell::Bytes(x), Cell::Bytes(y)) => x == y,
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn vesper_tile_hot_word_matches_reference() {
+        let mut set = TileSet::new();
+        set.reset(&[
+            col("u", ScalarType::U64),
+            col("t", ScalarType::Text),
+            col("i", ScalarType::I64),
+        ]);
+        for c in 0..=4 {
+            assert_eq!(set.hot_index(c), set.hot_index_reference(c), "col {c}");
+        }
+
+        const VAL_U64: u64 = 1;
+        let text = b"abcdef";
+        let words = [
+            vec![],
+            vec![port::VAL_NULL, 1, 2],
+            vec![VAL_U64, 42, 0],
+            vec![port::VAL_TEXT, 1, 3],
+            vec![port::VAL_BYTES, 4, 2],
+            vec![port::VAL_TEXT, 10, 2],
+            vec![port::VAL_BYTES, 4, 10],
+        ];
+        for w in &words {
+            assert!(cell_eq(word_cell(w, text), word_cell_reference(w, text)));
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn abba_tile_hot_word() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 10_000;
+        const EPOCHS: usize = 7;
+        let mut set = TileSet::new();
+        set.reset(&[col("u", ScalarType::U64), col("t", ScalarType::Text)]);
+        let text = b"abcdef";
+        let w = [port::VAL_TEXT, 1, 3];
+        let time = |f: &dyn Fn()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box(set.hot_index(0));
+            let _ = std::hint::black_box(match word_cell(&w, text) {
+                Cell::Bytes(b) => b.len(),
+                Cell::Word(x) => x as usize,
+                Cell::Null => 0,
+            });
+        };
+        let rust = || {
+            let _ = std::hint::black_box(set.hot_index_reference(0));
+            let _ = std::hint::black_box(match word_cell_reference(&w, text) {
+                Cell::Bytes(b) => b.len(),
+                Cell::Word(x) => x as usize,
+                Cell::Null => 0,
+            });
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "vector::TileSet::hot_word port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
