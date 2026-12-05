@@ -54,15 +54,16 @@ use check_harness::*;
 const PACKAGE: &str = "packages/vesper-ffi-lowering";
 
 /// The targets a `@TARGET@` placeholder takes, with their `abi`.
-const TARGETS: [(&str, &str); 4] = [
+const TARGETS: [(&str, &str); 5] = [
     ("x86_64-unknown-linux-gnu", "sysv64"),
     ("aarch64-unknown-linux-gnu", "aapcs64"),
     ("aarch64-apple-darwin", "darwin64"),
     ("x86_64-pc-windows-msvc", "win64"),
+    ("riscv64gc-unknown-linux-gnu", "lp64d"),
 ];
 
 /// Object targets the target and plan probes ask about (the `.vsys`
-/// targets and three others).
+/// targets and two others).
 const PROBE_TARGETS: [&str; 7] = [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",

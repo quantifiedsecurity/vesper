@@ -699,7 +699,10 @@ impl Parser {
             let (condition, matches) = match key.as_str() {
                 "os" => {
                     let matches = match value.as_str() {
-                        "linux" => matches!(target, Target::LinuxX86_64 | Target::LinuxAarch64),
+                        "linux" => matches!(
+                            target,
+                            Target::LinuxX86_64 | Target::LinuxAarch64 | Target::LinuxRiscv64
+                        ),
                         "macos" => target == Target::DarwinAarch64,
                         "windows" => target == Target::WindowsX86_64,
                         _ => {
@@ -714,6 +717,7 @@ impl Parser {
                     let matches = match value.as_str() {
                         "x86_64" => matches!(target, Target::LinuxX86_64 | Target::WindowsX86_64),
                         "aarch64" => matches!(target, Target::LinuxAarch64 | Target::DarwinAarch64),
+                        "riscv64" => target == Target::LinuxRiscv64,
                         _ => return Err(self.error(ErrorKind::Target, "unknown @cfg architecture")),
                     };
                     (&mut arch, matches)
@@ -1503,6 +1507,7 @@ pub(super) fn parse(source: &str, limits: Limits) -> Result<LibraryDescriptor, E
         TRIPLE_LINUX_AARCH64 => Target::LinuxAarch64,
         TRIPLE_DARWIN_AARCH64 => Target::DarwinAarch64,
         TRIPLE_WINDOWS_X86_64 => Target::WindowsX86_64,
+        TRIPLE_LINUX_RISCV64 => Target::LinuxRiscv64,
         _ => return Err(p.error(ErrorKind::Target, "unsupported explicit target triple")),
     };
     if option(&options, "abi")? != target.convention().name() {
@@ -1904,6 +1909,25 @@ pub(super) fn parse(source: &str, limits: Limits) -> Result<LibraryDescriptor, E
                 format!(
                     "`{}` takes both a CStr and a `sink` handle: a refused C string would skip the finalizer",
                     f.symbol
+                ),
+            ));
+        }
+        // LP64D spills a ninth float argument into an integer register, where
+        // Cranelift puts it on the stack: the two disagree, so refuse it.
+        if target.convention() == CallingConvention::Lp64d
+            && parameters
+                .iter()
+                .filter(|p| matches!(p.ty, ParameterType::Value(ValueType::Float(_))))
+                .count()
+                > LP64D_FLOAT_ARGUMENT_REGISTERS
+        {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                0..0,
+                format!(
+                    "`{}` takes more than {LP64D_FLOAT_ARGUMENT_REGISTERS} floating-point arguments, which the {} calling convention passes differently from the native backend",
+                    f.symbol,
+                    CallingConvention::Lp64d.name()
                 ),
             ));
         }

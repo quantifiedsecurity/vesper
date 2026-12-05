@@ -278,7 +278,7 @@ pub fn define<M: Module>(m: &mut M) -> Result<(), String> {
         let data = b.ins().load(types::I64, MemFlags::new(), header, 16);
         // new_cap = max(needed, max(4, cap * 2)), saturating.
         let two = b.ins().iconst(types::I64, 2);
-        let (doubled, wrapped) = b.ins().umul_overflow(cap, two);
+        let (doubled, wrapped) = crate::native::umul_overflow(b, m, cap, two);
         let max = b.ins().iconst(types::I64, -1);
         let doubled = b.ins().select(wrapped, max, doubled);
         let four = b.ins().iconst(types::I64, 4);
@@ -437,7 +437,7 @@ fn checked_bytes<M: Module>(
 ) -> ir::Value {
     let one = b.ins().iconst(types::I64, 1);
     let stride = b.ins().umax(stride, one);
-    let (bytes, overflow) = b.ins().umul_overflow(cap, stride);
+    let (bytes, overflow) = crate::native::umul_overflow(b, m, cap, stride);
     let huge = b
         .ins()
         .icmp_imm(IntCC::UnsignedGreaterThan, bytes, i64::MAX);

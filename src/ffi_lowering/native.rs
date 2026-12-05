@@ -7,7 +7,8 @@ use super::*;
 use crate::ffi_lowering::{self as ffi, Handler};
 use cranelift_module::DataDescription;
 use vesper_ffi::sys::{
-    AbiType, Access, Float, ParameterType, Pointee, PointerAccess, Scalar, ValueType,
+    AbiType, Access, CallingConvention, Float, ParameterType, Pointee, PointerAccess, Scalar,
+    ValueType,
 };
 use vesper_ffi::{Endian, FieldKind, WireLayout};
 
@@ -93,7 +94,10 @@ fn float_type(f: Float) -> ir::Type {
         Float::F64 => types::F64,
     }
 }
-fn abi_param(t: AbiType, pointer: ir::Type) -> AbiParam {
+/// The bit width RISC-V keeps sign-extended in a 64-bit register whatever the
+/// sign of its type (an `unsigned int` argument or result included).
+const LP64D_SIGN_EXTENDED_BITS: u8 = 32;
+fn abi_param(t: AbiType, pointer: ir::Type, convention: CallingConvention) -> AbiParam {
     match t {
         AbiType::Pointer => AbiParam::new(pointer),
         AbiType::Float(f) => AbiParam::new(float_type(f)),
@@ -101,7 +105,9 @@ fn abi_param(t: AbiType, pointer: ir::Type) -> AbiParam {
             let p = AbiParam::new(c_type(s.bits()));
             if s.bits() == 64 {
                 p
-            } else if s.signed() {
+            } else if s.signed()
+                || (convention == CallingConvention::Lp64d && s.bits() == LP64D_SIGN_EXTENDED_BITS)
+            {
                 p.sext()
             } else {
                 p.uext()
@@ -221,10 +227,10 @@ impl<M: Module> Codegen<'_, '_, M> {
         let pointer = self.m.target_config().pointer_type();
         let mut c_sig = self.m.make_signature();
         for t in &abi.parameters {
-            c_sig.params.push(abi_param(*t, pointer));
+            c_sig.params.push(abi_param(*t, pointer, abi.convention));
         }
         if let Some(t) = abi.result {
-            c_sig.returns.push(abi_param(t, pointer));
+            c_sig.returns.push(abi_param(t, pointer, abi.convention));
         }
         let trampoline = self
             .m
@@ -487,10 +493,10 @@ impl<M: Module> Codegen<'_, '_, M> {
         }
         let mut sig = self.m.make_signature();
         for t in &abi.parameters {
-            sig.params.push(abi_param(*t, pointer));
+            sig.params.push(abi_param(*t, pointer, abi.convention));
         }
         if let Some(t) = abi.result {
-            sig.returns.push(abi_param(t, pointer));
+            sig.returns.push(abi_param(t, pointer, abi.convention));
         }
         // A callback type's call goes through the pointer in its first
         // argument (the handle word); a `@vesper-std/cpu` instruction (by
@@ -732,7 +738,7 @@ impl<M: Module> Codegen<'_, '_, M> {
     ) -> Result<(), String> {
         let bytes = if stride > 1 {
             let s = self.b.ins().iconst(types::I64, stride as i64);
-            let (prod, overflow) = self.b.ins().umul_overflow(len, s);
+            let (prod, overflow) = crate::native::umul_overflow(&mut self.b, &*self.m, len, s);
             self.b
                 .ins()
                 .trapnz(overflow, ir::TrapCode::unwrap_user(ffi::MAPPING_ALLOC_TRAP));
@@ -2340,10 +2346,10 @@ impl<M: Module> Codegen<'_, '_, M> {
         let pointer = self.m.target_config().pointer_type();
         let mut sig = self.m.make_signature();
         for t in &abi.parameters {
-            sig.params.push(abi_param(*t, pointer));
+            sig.params.push(abi_param(*t, pointer, abi.convention));
         }
         if let Some(t) = abi.result {
-            sig.returns.push(abi_param(t, pointer));
+            sig.returns.push(abi_param(t, pointer, abi.convention));
         }
         let descriptors = plan.function.parameters();
         let handler = match plan.handler {

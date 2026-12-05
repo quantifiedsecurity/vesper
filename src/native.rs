@@ -18,6 +18,28 @@ use cranelift_module::{FuncId, Linkage, Module};
 use std::collections::{BTreeMap, BTreeSet};
 use std::{cell::RefCell, rc::Rc};
 
+/// `x * y` as unsigned 64-bit words, with the flag that it overflowed.
+/// Cranelift's RISC-V backend has no lowering for `umul_overflow`, so there
+/// the product and its high word are taken apart; every other target keeps
+/// the one instruction.
+pub(crate) fn umul_overflow<M: Module>(
+    b: &mut FunctionBuilder,
+    m: &M,
+    x: ir::Value,
+    y: ir::Value,
+) -> (ir::Value, ir::Value) {
+    if matches!(
+        m.isa().triple().architecture,
+        target_lexicon::Architecture::Riscv64(_)
+    ) {
+        let product = b.ins().imul(x, y);
+        let high = b.ins().umulhi(x, y);
+        (product, b.ins().icmp_imm(IntCC::NotEqual, high, 0))
+    } else {
+        b.ins().umul_overflow(x, y)
+    }
+}
+
 /// The aggregate decisions as text, for the SH4 lane 8 differential.
 #[doc(hidden)]
 #[path = "native_aggregate_decisions.rs"]
@@ -3010,9 +3032,11 @@ fn isa_with_flags(
             target.parse().map_err(|e| format!("invalid target: {e}"))?;
         if !matches!(
             triple.architecture,
-            target_lexicon::Architecture::X86_64 | target_lexicon::Architecture::Aarch64(_)
+            target_lexicon::Architecture::X86_64
+                | target_lexicon::Architecture::Aarch64(_)
+                | target_lexicon::Architecture::Riscv64(_)
         ) {
-            return Err("native targets must be x86_64 or AArch64".into());
+            return Err("native targets must be x86_64, AArch64 or RISC-V 64".into());
         }
         let mut builder = cranelift_codegen::isa::lookup(triple).map_err(|e| e.to_string())?;
         for feature in TARGET_FEATURES.read().map_err(|e| e.to_string())?.iter() {

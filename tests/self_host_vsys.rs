@@ -9,11 +9,12 @@ use check_harness::*;
 use std::path::{Path, PathBuf};
 use vesper_ffi::sys::{self, Limits};
 
-const TARGETS: [(&str, &str); 4] = [
+const TARGETS: [(&str, &str); 5] = [
     ("x86_64-unknown-linux-gnu", "sysv64"),
     ("aarch64-unknown-linux-gnu", "aapcs64"),
     ("aarch64-apple-darwin", "darwin64"),
     ("x86_64-pc-windows-msvc", "win64"),
+    ("riscv64gc-unknown-linux-gnu", "lp64d"),
 ];
 
 fn walk_vsys(dir: &Path, out: &mut Vec<PathBuf>) {

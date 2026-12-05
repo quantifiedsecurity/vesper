@@ -97,3 +97,65 @@ fn float_names_are_reserved() {
         assert!(linux(body).is_err(), "{body}");
     }
 }
+
+/// The most floating-point arguments RISC-V LP64D passes in `fa0`-`fa7`.
+const LP64D_FLOAT_REGISTERS: usize = 8;
+
+fn riscv(body: &str) -> Result<LibraryDescriptor, Error> {
+    parse(
+        &source("riscv64gc-unknown-linux-gnu", "lp64d", body),
+        Limits::default(),
+    )
+}
+
+fn float_arguments(count: usize) -> String {
+    let parameters: Vec<String> = (0..count).map(|i| format!("x{i}: f64")).collect();
+    format!("fn many({}) -> ForeignVal[f64];", parameters.join(", "))
+}
+
+#[test]
+fn riscv_libraries_use_the_lp64d_convention() {
+    let lib = riscv("fn ldexp(x: f64, exp: i32) -> ForeignVal[f64];").unwrap();
+    assert_eq!(lib.target(), Target::LinuxRiscv64);
+    assert_eq!(lib.target().triple(), "riscv64gc-unknown-linux-gnu");
+    assert_eq!(lib.target().convention(), CallingConvention::Lp64d);
+    assert_eq!(
+        lib.function("ldexp").unwrap().abi().convention.name(),
+        "lp64d"
+    );
+    // The calling convention must match the target.
+    let wrong = parse(
+        &source(
+            "riscv64gc-unknown-linux-gnu",
+            "sysv64",
+            "fn f() -> ForeignVal[u64];",
+        ),
+        Limits::default(),
+    )
+    .unwrap_err();
+    assert_eq!(wrong.kind, ErrorKind::Target);
+}
+
+#[test]
+fn riscv_cfg_attributes_name_the_architecture() {
+    let lib = riscv(
+        "@cfg(os = \"linux\", arch = \"riscv64\") fn here() -> ForeignVal[u64];\n\
+         @cfg(arch = \"aarch64\") fn there() -> ForeignVal[u64];",
+    )
+    .unwrap();
+    assert!(lib.function("here").is_some());
+    assert!(lib.function("there").is_none());
+}
+
+#[test]
+fn lp64d_refuses_a_ninth_float_argument() {
+    assert!(riscv(&float_arguments(LP64D_FLOAT_REGISTERS)).is_ok());
+    let error = riscv(&float_arguments(LP64D_FLOAT_REGISTERS + 1)).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert!(
+        error.message.contains("floating-point arguments"),
+        "{error}"
+    );
+    // Other targets pass the extra floats on the stack and keep them.
+    assert!(linux(&float_arguments(LP64D_FLOAT_REGISTERS + 1)).is_ok());
+}

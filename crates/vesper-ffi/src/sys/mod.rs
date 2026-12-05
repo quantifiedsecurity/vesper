@@ -36,6 +36,7 @@ const TRIPLE_LINUX_X86_64: &str = "x86_64-unknown-linux-gnu";
 const TRIPLE_LINUX_AARCH64: &str = "aarch64-unknown-linux-gnu";
 const TRIPLE_DARWIN_AARCH64: &str = "aarch64-apple-darwin";
 const TRIPLE_WINDOWS_X86_64: &str = "x86_64-pc-windows-msvc";
+const TRIPLE_LINUX_RISCV64: &str = "riscv64gc-unknown-linux-gnu";
 
 /// Work/allocation limits. Limits may be lowered, never raised above defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +134,7 @@ pub enum Target {
     LinuxAarch64,
     DarwinAarch64,
     WindowsX86_64,
+    LinuxRiscv64,
 }
 impl Target {
     pub fn triple(self) -> &'static str {
@@ -141,6 +143,7 @@ impl Target {
             Self::LinuxAarch64 => TRIPLE_LINUX_AARCH64,
             Self::DarwinAarch64 => TRIPLE_DARWIN_AARCH64,
             Self::WindowsX86_64 => TRIPLE_WINDOWS_X86_64,
+            Self::LinuxRiscv64 => TRIPLE_LINUX_RISCV64,
         }
     }
     pub fn convention(self) -> CallingConvention {
@@ -149,6 +152,7 @@ impl Target {
             Self::LinuxAarch64 => CallingConvention::Aapcs64,
             Self::DarwinAarch64 => CallingConvention::Darwin64,
             Self::WindowsX86_64 => CallingConvention::Win64,
+            Self::LinuxRiscv64 => CallingConvention::Lp64d,
         }
     }
     pub fn pointer_bits(self) -> u8 {
@@ -180,6 +184,11 @@ impl Target {
                 target_arch = "x86_64",
                 target_env = "msvc"
             )),
+            Self::LinuxRiscv64 => cfg!(all(
+                target_os = "linux",
+                target_arch = "riscv64",
+                target_env = "gnu"
+            )),
         }
     }
 }
@@ -189,6 +198,7 @@ pub enum CallingConvention {
     Aapcs64,
     Darwin64,
     Win64,
+    Lp64d,
 }
 impl CallingConvention {
     pub fn name(self) -> &'static str {
@@ -197,6 +207,7 @@ impl CallingConvention {
             Self::Aapcs64 => "aapcs64",
             Self::Darwin64 => "darwin64",
             Self::Win64 => "win64",
+            Self::Lp64d => "lp64d",
         }
     }
 }
@@ -713,7 +724,7 @@ pub struct AbiSignature {
 }
 /// The variadic tail of a C call (`fn f(a: i32, ..., b: i64)`).
 ///
-/// Linux (SysV, AAPCS64) and Win64 pass variadic arguments exactly like
+/// Linux (SysV, AAPCS64, LP64D) and Win64 pass variadic arguments exactly like
 /// fixed ones. Apple arm64 passes every variadic argument on the stack, in
 /// 8-byte slots, so a fixed signature that puts them in registers is wrong
 /// there: `padding` zero words fill the eight integer argument registers
@@ -729,6 +740,9 @@ pub struct Variadic {
 }
 /// Integer argument registers of the AAPCS64 (`x0`-`x7`).
 const ARM64_INTEGER_ARGUMENT_REGISTERS: usize = 8;
+/// Floating-point argument registers of the RISC-V LP64D convention
+/// (`fa0`-`fa7`).
+const LP64D_FLOAT_ARGUMENT_REGISTERS: usize = 8;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionDescriptor {
     symbol: String,
@@ -821,7 +835,8 @@ impl FunctionDescriptor {
                     }
                     CallingConvention::SysV64
                     | CallingConvention::Aapcs64
-                    | CallingConvention::Win64 => 0,
+                    | CallingConvention::Win64
+                    | CallingConvention::Lp64d => 0,
                 };
                 parameters.extend(std::iter::repeat_n(AbiType::Integer(Scalar::U64), padding));
                 variadic = Some(Variadic {

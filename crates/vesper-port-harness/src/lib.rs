@@ -408,11 +408,12 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
 
 /// The `.vsys` targets (`@TARGET@`, `@OS@`, `@ARCH@` in a per-target
 /// manifest path, as in `vesper::packages::VSYS_TARGETS`).
-const TARGETS: [(&str, &str, &str); 4] = [
+const TARGETS: [(&str, &str, &str); 5] = [
     ("x86_64-unknown-linux-gnu", "linux", "x86_64"),
     ("aarch64-unknown-linux-gnu", "linux", "aarch64"),
     ("aarch64-apple-darwin", "macos", "aarch64"),
     ("x86_64-pc-windows-msvc", "windows", "x86_64"),
+    ("riscv64gc-unknown-linux-gnu", "linux", "riscv64"),
 ];
 
 /// The `.vsys` target of a Rust target triple, by architecture and
@@ -432,6 +433,7 @@ fn vsys_target(target: &str) -> Option<(&'static str, &'static str, &'static str
     let arch = match arch {
         "x86_64" => "x86_64",
         "aarch64" | "arm64" => "aarch64",
+        "riscv64gc" | "riscv64" => "riscv64",
         _ => return None,
     };
     TARGETS.iter().copied().find(|t| t.1 == os && t.2 == arch)
@@ -1043,7 +1045,11 @@ mod tests {
             ("aarch64-apple-darwin", Some("aarch64-apple-darwin")),
             ("x86_64-pc-windows-msvc", Some("x86_64-pc-windows-msvc")),
             ("x86_64-apple-darwin", None),
-            ("riscv64gc-unknown-linux-gnu", None),
+            (
+                "riscv64gc-unknown-linux-gnu",
+                Some("riscv64gc-unknown-linux-gnu"),
+            ),
+            ("riscv64gc-unknown-none-elf", None),
         ] {
             assert_eq!(vsys_target(rust).map(|t| t.0), vsys, "{rust}");
         }

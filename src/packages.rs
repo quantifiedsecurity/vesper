@@ -424,7 +424,7 @@ pub struct VsysTarget {
 }
 
 /// Every target `.vsys` libraries support, in a fixed order.
-pub const VSYS_TARGETS: [VsysTarget; 4] = [
+pub const VSYS_TARGETS: [VsysTarget; 5] = [
     VsysTarget {
         triple: "x86_64-unknown-linux-gnu",
         abi: "sysv64",
@@ -448,6 +448,12 @@ pub const VSYS_TARGETS: [VsysTarget; 4] = [
         abi: "win64",
         os: "windows",
         arch: "x86_64",
+    },
+    VsysTarget {
+        triple: "riscv64gc-unknown-linux-gnu",
+        abi: "lp64d",
+        os: "linux",
+        arch: "riscv64",
     },
 ];
 
@@ -485,6 +491,7 @@ pub fn vsys_target(target: Option<&str>) -> Result<(&'static str, &'static str),
         (A::Aarch64(_), O::Linux) => 1,
         (A::Aarch64(_), O::Darwin(_) | O::MacOSX(_)) => 2,
         (A::X86_64, O::Windows) => 3,
+        (A::Riscv64(_), O::Linux) => 4,
         _ => return Err(format!(".vsys libraries have no target for {triple}")),
     };
     Ok((VSYS_TARGETS[index].triple, VSYS_TARGETS[index].abi))

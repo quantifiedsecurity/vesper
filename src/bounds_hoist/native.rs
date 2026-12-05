@@ -293,7 +293,7 @@ impl<M: Module> Codegen<'_, '_, M> {
         let (mut outer_add, mut outer_sub) = (None, None);
         if let Some(sc) = scale {
             let mut mul = |this: &mut Self, x: ir::Value| {
-                let (p, o) = this.b.ins().umul_overflow(x, sc.scale);
+                let (p, o) = crate::native::umul_overflow(&mut this.b, &*this.m, x, sc.scale);
                 overflow = this.b.ins().bor(overflow, o);
                 p
             };
