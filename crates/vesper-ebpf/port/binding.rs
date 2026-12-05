@@ -1225,6 +1225,7 @@ unsafe extern "C" {
     fn vesper_ebpf_interp_ringbuf_next_record(data: *mut u64, consumer: *mut u64, producer: i64, status: *mut u64) -> i64;
     fn vesper_ebpf_interp_ringbuf_reader_check(data_len: i64, consumer: i64, producer: i64) -> i64;
     fn vesper_ebpf_interp_run(slots: *mut u64, kf: *mut u64, ptype: i64, input: i64, pkt: *mut u64, ctx: *mut u64, cfg: *mut u64, maps: *mut u64, nmain: i64, tails: *mut u64, tslots: *mut u64, taux: *mut u64, reuse: i64, m: *mut u64) -> i64;
+    fn vesper_ebpf_interp_skb_test_run_class(packet: *mut u64) -> i64;
     fn vesper_ebpf_mitigator_reference_decision(result: *mut u64, packet: *mut u64, prior_count: *mut u64, threshold: i64) -> i64;
     fn vesper_ebpf_program_has_packet(p: *mut u64) -> i64;
     fn vesper_ebpf_program_is_tracing(p: *mut u64) -> i64;
@@ -2012,6 +2013,15 @@ pub fn interp_run(slots: &[crate::port::vesper__ebpf__insn__RawInsn], kf: &[u64]
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(slots, |view_slots| vesper_port_abi::with_slice(kf, |view_kf| vesper_port_abi::with_slice(pkt, |view_pkt| vesper_port_abi::with_slice(ctx, |view_ctx| vesper_port_abi::with_slice(cfg, |view_cfg| vesper_port_abi::with_slice(maps, |view_maps| vesper_port_abi::with_slice(tails, |view_tails| vesper_port_abi::with_slice(tslots, |view_tslots| vesper_port_abi::with_slice(taux, |view_taux| unsafe { vesper_ebpf_interp_run(view_slots, view_kf, ptype as i64, input as i64, view_pkt, view_ctx, view_cfg, view_maps, nmain as i64, view_tails, view_tslots, view_taux, reuse as i64, m.words.as_mut_ptr()) })))))))));
     { let _ = raw; }
+}
+
+/// Calls `interp_skb_test_run_class` of the Vesper library `ebpf` (`vesper_ebpf_interp_skb_test_run_class`).
+pub fn interp_skb_test_run_class(packet: &[u8]) -> u64 {
+    // SAFETY: `vesper_ebpf_interp_skb_test_run_class` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(packet, |view_packet| unsafe { vesper_ebpf_interp_skb_test_run_class(view_packet) });
+    raw as u64
 }
 
 /// Calls `mitigator_reference_decision` of the Vesper library `ebpf` (`vesper_ebpf_mitigator_reference_decision`).

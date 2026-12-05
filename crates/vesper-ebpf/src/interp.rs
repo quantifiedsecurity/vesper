@@ -446,6 +446,27 @@ impl SkbMeta {
     /// `ETH_P_802_3` or `ETH_P_802_2`), `ifindex` of lo, everything else
     /// zero. `ctx_in` fields (mark, priority, cb) are set by the caller.
     pub fn test_run(packet: &[u8]) -> SkbMeta {
+        #[cfg(vesper_port)]
+        {
+            const CLASS_PROTOCOL_SHIFT: u32 = 8;
+            const CLASS_PKT_TYPE_MASK: u64 = 0xff;
+            let mut m = SkbMeta {
+                ifindex: LOOPBACK_IFINDEX,
+                ..SkbMeta::default()
+            };
+            let class = crate::port_binding::interp_skb_test_run_class(packet);
+            m.pkt_type = (class & CLASS_PKT_TYPE_MASK) as u32;
+            m.protocol = (class >> CLASS_PROTOCOL_SHIFT) as u16;
+            m
+        }
+        #[cfg(not(vesper_port))]
+        {
+            Self::test_run_reference(packet)
+        }
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    pub fn test_run_reference(packet: &[u8]) -> SkbMeta {
         let mut m = SkbMeta {
             ifindex: LOOPBACK_IFINDEX,
             ..SkbMeta::default()
@@ -1760,6 +1781,84 @@ mod port {
             ctx: bytes[plen..plen + clen].to_vec(),
             tail_calls: w[run_word::TAIL_CALLS] as u32,
         })
+    }
+}
+
+#[cfg(test)]
+mod skb_test_run_differential {
+    use super::*;
+
+    fn frame(dst0: u8, dst_rest: u8, ty: [u8; 2], payload: &[u8]) -> Vec<u8> {
+        let mut p = vec![dst_rest; ETH_ALEN];
+        p[0] = dst0;
+        p.extend_from_slice(&[0u8; ETH_ALEN]);
+        p.extend_from_slice(&ty);
+        p.extend_from_slice(payload);
+        p
+    }
+
+    fn cases() -> Vec<Vec<u8>> {
+        vec![
+            vec![],
+            vec![0u8; ETH_HLEN - 1],
+            frame(0, 0, [0x08, 0x00], &[]),
+            frame(0, 1, [0x08, 0x00], &[]),
+            frame(1, 0, [0x86, 0xdd], &[]),
+            frame(0xff, 0xff, [0x08, 0x06], &[]),
+            frame(0, 0, [0x00, 0x2e], &RAW_802_3_MARK),
+            frame(0, 0, [0x00, 0x2e], &[0xaa, 0xaa]),
+            frame(0, 0, [0x05, 0xff], &[]),
+            frame(0, 0, [0x06, 0x00], &[]),
+            frame(2, 0, [0x00, 0x10], &[0xff]),
+        ]
+    }
+
+    #[test]
+    fn vesper_skb_test_run_matches_reference() {
+        for p in cases() {
+            assert_eq!(SkbMeta::test_run(&p), SkbMeta::test_run_reference(&p));
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn abba_skb_test_run() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 20_000;
+        const EPOCHS: usize = 7;
+        let all = cases();
+        let time = |f: &dyn Fn()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            for p in &all {
+                let _ = std::hint::black_box(SkbMeta::test_run(p));
+            }
+        };
+        let rust = || {
+            for p in &all {
+                let _ = std::hint::black_box(SkbMeta::test_run_reference(p));
+            }
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "interp::SkbMeta::test_run port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
     }
 }
 
