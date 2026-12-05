@@ -211,7 +211,10 @@ those tagged `self_host_part2` (by the prefixes in `_SELF_HOST_PART2`) as
 differentials`, each on its own runner. The tests of `crates/vesper-hybrid` and
 `crates/vesper-cli-tests` (tag `hybrid_tests`) run as `Hybrid driver tests`: they
 wait for the `hybrid_driver` compile and were the tail that took `Test all
-targets` past the hour (#5809). The self-host checks print every
+targets` past the hour (#5809). `crates/vesper-aura-gtk` runs as `Aura GTK
+tests`: Bazel builds GTK 4 from source for it, which was 25 minutes of tail
+after every other test of `Test all targets` had finished, so that check leaves
+the crate out. The self-host checks print every
 target's time (`--test_summary=short`); rebalance the two non-codegen checks
 by moving prefixes in `_SELF_HOST_PART2`. The Stage 2 port builder
 differential (`test/stage2_builder`, tagged `stage2_builder`) alone ran past 50
