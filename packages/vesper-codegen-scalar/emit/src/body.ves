@@ -68,6 +68,7 @@ use @vesper/cranelift::{
     linkage_preemptible, seal_all_blocks
 };
 use @vesper/codegen-numeric::boxes::{define_box_runtime};
+use @vesper/codegen-numeric::vector::{vector_lane_op};
 use @vesper/codegen-numeric::atomic_ops::{AO_CAS, AtomicOperands, atomic_emit};
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
 use @vesper/ffi-emit::{
@@ -248,6 +249,12 @@ const INST_SEQ: u64 = 80;
 // An arm's `Bind` of a fused `try_get` (`seq_fused_bind`).
 const INST_BIND_FUSED: u64 = 81;
 const INST_BIND_VIEW: u64 = 137;
+// `Codegen::vector_op` of a lanes operation (#5108), as `numeric::VECTOR`.
+const INST_VECTOR: u64 = 138;
+// The request words the plan holds before the constants: the intrinsic, the
+// element, the lane count and the constant count.
+const VECTOR_HEADER_WORDS: u64 = 4;
+const VECTOR_CONSTANT_COUNT: u64 = 3;
 // A constant table read and an array element (#2789, tables.ves): a table
 // every use only reads is its read-only data itself; a bounds check that
 // does not raise traps with `index_check`'s code.
@@ -5875,6 +5882,25 @@ impl Body {
                 }
             }
             ins_iconst(inout b, ty_i64(), 0)
+        } else if kind == INST_VECTOR {
+            // `numeric::VECTOR`'s request: the intrinsic, element, lane count
+            // and constants from the plan, then the operands' values.
+            let mut request: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            for _ in 0..VECTOR_HEADER_WORDS {
+                request.push(w.next());
+            }
+            let nconstants = at64(in request, VECTOR_CONSTANT_COUNT);
+            for _ in 0..nconstants {
+                request.push(w.next());
+            }
+            for k in 0..n {
+                request.push(widen_u64(self.value(at64(in ops, k)).id));
+            }
+            let lanes_op = vector_lane_op(in request.as_slice(), inout b, in m);
+            if is_invalid(lanes_op) {
+                return false;
+            }
+            lanes_op
         } else if kind == INST_BIND_VIEW {
             // `seq_bind_view` of an eight-byte element (`bind_alias`): the
             // element loaded into `x`, whose home is then the element's

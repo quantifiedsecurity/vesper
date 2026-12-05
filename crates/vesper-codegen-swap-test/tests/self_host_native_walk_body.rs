@@ -4458,6 +4458,143 @@ fn vesper_inline_isa_callees_match() {
 /// comparison) when the inline arm lands (#5108).
 const MIN_INLINE_ISA_EMITTED: u64 = 0;
 
+/// Source vector lane operations (`Op::Vector`, §14.3) in plain bodies
+/// (#5108): functions whose row is only `Isa[P]` are compiled once, so the
+/// hook plans them whole. Each operation is `numeric::VECTOR`'s request;
+/// every shape (one, two and four 128-bit chunks) and every family of
+/// intrinsics appears.
+const VECTOR_LANES: &str = "
+fn lane_sum(a: u32, b: u32) -> u32 eff [Isa[Baseline128]] {
+    let x = Vec::splat[u32, 4](a);
+    let y = Vec::splat[u32, 4](b);
+    Vec::reduce_add(Vec::add(Vec::mul(x, y), x))
+}
+fn pick(a: u32, b: u32) -> u32 eff [Isa[Baseline128]] {
+    let x = Vec::splat[u32, 4](a);
+    let y = Vec::splat[u32, 4](b);
+    let m = Vec::lt(x, y);
+    Vec::reduce_add(Vec::select(m, x, y))
+}
+fn floats(a: f32, b: f32) -> f32 eff [Isa[Baseline128]] {
+    let x = Vec::splat[f32, 4](a);
+    let y = Vec::splat[f32, 4](b);
+    let z = Vec::sub(Vec::mul(x, y), Vec::from_bits(Vec::to_bits(x)));
+    Vec::reduce_add(z)
+}
+fn words(a: u64, b: u64) -> u64 eff [Isa[Baseline128]] {
+    let x = Vec::splat[u64, 2](a);
+    let y = Vec::from[u64, 2](b, wrapping_add(b, 1));
+    let lo = Vec::min(x, y);
+    let hi = Vec::max(x, y);
+    let mixed = Vec::xor(Vec::or(lo, hi), Vec::and(x, y));
+    let shifted = Vec::shr(Vec::shl(mixed, 3), 1);
+    wrapping_add(Vec::reduce_add(shifted), Vec::extract(Vec::not(shifted), 1))
+}
+fn bytes(a: u8) -> u64 eff [Isa[Baseline128]] {
+    let x = Vec::splat[u8, 16](a);
+    let y = Vec::saturating_add(x, Vec::splat[u8, 16](200));
+    let z = Vec::saturating_sub(y, Vec::splat[u8, 16](30));
+    let m = Mask::and(Vec::gt(z, x), Mask::not(Vec::eq(z, y)));
+    let n = Mask::or(m, Mask::active[u8, 16](2, 9));
+    let o = Mask::xor(n, Vec::ne(x, y));
+    wrapping_add(
+        wrapping_add(Mask::bitmask(o), Mask::count(n)),
+        wrapping_add(
+            if Mask::any(m) { 1 } else { 0 },
+            if Mask::all(Vec::le(x, y)) { 2 } else { 0 }
+        )
+    )
+}
+fn signed(a: i64) -> u64 eff [Isa[Baseline128]] {
+    let x = Vec::from[i64, 2](a, wrapping_sub(0, a));
+    let y = Vec::shr(x, 2);
+    wrapping_add(Mask::bitmask(Vec::ge(y, x)), wrapping_u64(Vec::extract(y, 1)))
+}
+fn lanes(a: f32) -> f32 eff [Isa[Baseline128]] {
+    let x = Vec::from[f32, 4](a, 2.0, 3.0, 4.0);
+    let y = Vec::mul_add(Vec::sqrt(x), Vec::abs(Vec::neg(x)), x);
+    let z = Vec::shuffle(Vec::replace(y, 2, a), 3, 2, 1, 0);
+    Vec::extract(z, 0) + Vec::reduce_add(Vec::div(z, x))
+}
+fn doubles(a: f64) -> f64 eff [Isa[Baseline128]] {
+    let x = Vec::splat[f64, 2](a);
+    let y = Vec::add(Vec::mul(x, x), Vec::splat[f64, 2](0.5));
+    Vec::reduce_add(Vec::max(y, x))
+}
+fn wide8(a: u32) -> u32 eff [Isa[Avx2]] {
+    let x = Vec::splat[u32, 8](a);
+    let y = Vec::add(x, Vec::from[u32, 8](1, 2, 3, 4, 5, 6, 7, 8));
+    Vec::reduce_add(Vec::select(Vec::gt(y, x), y, x))
+}
+fn wide16(a: f32) -> f32 eff [Isa[Avx512]] {
+    let x = Vec::splat[f32, 16](a);
+    Vec::reduce_add(Vec::mul(x, x))
+}
+fn bytes64(a: u8) -> u64 eff [Isa[Avx512]] {
+    Mask::count(Vec::eq(Vec::splat[u8, 64](a), Vec::splat[u8, 64](7)))
+}
+fn converted(a: f32) -> f32 eff [Isa[Avx2]] {
+    let x = Vec::from[f32, 4](a, 1.5, 2.5, 3.5);
+    let d = Vec::widen_f64(x);
+    Vec::reduce_add(Vec::nearest_f32(Vec::add(d, d)))
+}
+fn text(a: u64) -> u64 eff [Isa[Baseline128]] {
+    let v = Vec::load_masked[u8, 16](\"needle in a haystack\", a);
+    let n = Mask::count(Mask::in_bounds[u8, 16](\"abc\", a));
+    wrapping_add(n, widen_u64(Vec::extract(v, 1)))
+}
+fn main() -> u64 {
+    if Isa::supported[Baseline128]() {
+        let mut r: u64 = wrapping_add(
+            wrapping_add(widen_u64(lane_sum(3, 5)), widen_u64(pick(7, 2))),
+            widen_u64(to_bits_f32(floats(1.5, 2.5)))
+        );
+        r = wrapping_add(r, words(5, 9));
+        r = wrapping_add(r, bytes(40));
+        r = wrapping_add(r, signed(-12));
+        r = wrapping_add(r, widen_u64(to_bits_f32(lanes(3.0))));
+        r = wrapping_add(r, to_bits_f64(doubles(1.25)));
+        r = wrapping_add(r, text(2));
+        if Isa::supported[Avx2]() {
+            r = wrapping_add(r, widen_u64(to_bits_f32(converted(2.5))));
+            r = wrapping_add(r, widen_u64(wide8(4)));
+        }
+        if Isa::supported[Avx512]() {
+            r = wrapping_add(r, widen_u64(to_bits_f32(wide16(1.5))));
+            r = wrapping_add(r, bytes64(7));
+        }
+        r
+    } else {
+        0
+    }
+}
+";
+
+#[test]
+fn vesper_vector_lanes_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(VECTOR_LANES);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("vector_lanes", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "vector_lanes: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert!(
+            emitted >= MIN_VECTOR_LANES_EMITTED,
+            "only {emitted} vector_lanes functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// The 14 functions of `VECTOR_LANES` at both optimizer settings.
+const MIN_VECTOR_LANES_EMITTED: u64 = 28;
+
 /// Foreign (`.vsys`) calls in plain bodies (#2751): `Ffi[Lib]` rows are
 /// passive for the frame, and a foreign operation is a direct call of its
 /// import symbol.
