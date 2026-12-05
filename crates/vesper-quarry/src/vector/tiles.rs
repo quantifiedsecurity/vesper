@@ -224,6 +224,72 @@ impl TileSet {
     }
     /// Value of output column `c` in row `row`.
     pub fn value(&self, row: usize, c: usize) -> Option<Value> {
+        const COORD_WORDS: usize = 2;
+        const PLACE_HOT: u64 = 0;
+        const PLACE_COLD: u64 = 1;
+        const COL_TAG_U64: u64 = 0;
+        const COL_TAG_I64: u64 = 1;
+        const COL_TAG_F64: u64 = 2;
+        const COL_TAG_BOOL: u64 = 3;
+        const COL_TAG_TEXT: u64 = 4;
+        const COL_TAG_BYTES: u64 = 5;
+        const VAL_NULL: u64 = 0;
+        const VAL_U64: u64 = 1;
+        const VAL_I64: u64 = 2;
+        const VAL_F64: u64 = 3;
+        const VAL_BOOL: u64 = 4;
+        const VAL_TEXT: u64 = 5;
+        let mut coords = [0u64; COORD_WORDS];
+        if crate::port::binding::vector_tile_cell_coords(
+            row as u64,
+            self.len as u64,
+            c as u64,
+            self.columns.len() as u64,
+            &mut coords,
+        ) == 0
+        {
+            return None;
+        }
+        let tile = &self.tiles[coords[0] as usize];
+        let lane = coords[1] as usize;
+        let (place_kind, place_idx) = match self.places[c] {
+            Place::Hot(k) => (PLACE_HOT, k),
+            Place::Cold(k) => (PLACE_COLD, k),
+        };
+        let col_tag = match self.columns[c].ty {
+            ScalarType::U64 => COL_TAG_U64,
+            ScalarType::I64 => COL_TAG_I64,
+            ScalarType::F64 => COL_TAG_F64,
+            ScalarType::Bool => COL_TAG_BOOL,
+            ScalarType::Text => COL_TAG_TEXT,
+            ScalarType::Bytes => COL_TAG_BYTES,
+        };
+        let kind = crate::port::binding::vector_tile_cell_kind(
+            tile.nulls[c] as u64,
+            lane as u64,
+            place_kind,
+            col_tag,
+        );
+        Some(match kind {
+            VAL_NULL => Value::Null,
+            VAL_U64 => Value::U64(tile.hot[place_idx][lane]),
+            VAL_I64 => Value::I64(tile.hot[place_idx][lane] as i64),
+            VAL_F64 => Value::F64(f64::from_bits(tile.hot[place_idx][lane])),
+            VAL_BOOL => Value::Bool(tile.hot[place_idx][lane] == 1),
+            val_kind => {
+                let (off, len) = tile.cold[place_idx][lane];
+                let bytes = &self.arena[off as usize..(off + len) as usize];
+                if val_kind == VAL_TEXT {
+                    Value::Text(String::from_utf8(bytes.to_vec()).expect("text stored as UTF-8"))
+                } else {
+                    Value::Bytes(bytes.to_vec())
+                }
+            }
+        })
+    }
+
+    #[cfg(test)]
+    fn value_reference(&self, row: usize, c: usize) -> Option<Value> {
         if row >= self.len || c >= self.columns.len() {
             return None;
         }
@@ -367,6 +433,113 @@ mod tile_shape_differential {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "vector::TileSet::shape port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+}
+
+#[cfg(test)]
+mod tile_value_differential {
+    use super::*;
+
+    fn col(name: &str, ty: ScalarType) -> ColumnDef {
+        ColumnDef {
+            name: name.to_string(),
+            ty,
+            nullable: true,
+        }
+    }
+
+    fn sample_set() -> TileSet {
+        let cols = vec![
+            col("u", ScalarType::U64),
+            col("i", ScalarType::I64),
+            col("f", ScalarType::F64),
+            col("b", ScalarType::Bool),
+            col("t", ScalarType::Text),
+            col("x", ScalarType::Bytes),
+        ];
+        let mut set = TileSet::new();
+        set.reset(&cols);
+        for r in 0..20usize {
+            let text = format!("row-{r}");
+            let blob = vec![r as u8, (r * 3) as u8];
+            set.push(&|c| match c {
+                0 => {
+                    if r % 5 == 0 {
+                        Cell::Null
+                    } else {
+                        Cell::Word(r as u64 * 10)
+                    }
+                }
+                1 => Cell::Word((-(r as i64)) as u64),
+                2 => Cell::Word((r as f64 * 1.5).to_bits()),
+                3 => Cell::Word(u64::from(r % 2 == 0)),
+                4 => {
+                    if r % 7 == 0 {
+                        Cell::Null
+                    } else {
+                        Cell::Bytes(text.as_bytes())
+                    }
+                }
+                _ => Cell::Bytes(&blob),
+            })
+            .expect("push succeeds");
+        }
+        set
+    }
+
+    #[test]
+    fn vesper_tile_value_matches_reference() {
+        let set = sample_set();
+        for r in 0..=21 {
+            for c in 0..=6 {
+                assert_eq!(set.value(r, c), set.value_reference(r, c), "({r}, {c})");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn abba_tile_value() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 5_000;
+        const EPOCHS: usize = 7;
+        let set = sample_set();
+        let time = |f: &dyn Fn()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            for r in 0..20 {
+                for c in 0..6 {
+                    let _ = std::hint::black_box(set.value(r, c));
+                }
+            }
+        };
+        let rust = || {
+            for r in 0..20 {
+                for c in 0..6 {
+                    let _ = std::hint::black_box(set.value_reference(r, c));
+                }
+            }
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "vector::TileSet::value port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
