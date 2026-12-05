@@ -25,7 +25,8 @@ use @vesper/check-data::world::{
 use @vesper/check-data::input::{Ctx, Reader};
 use self::ints::{Lit, above_i128, default_fits, default_of, fits, lit_max, small_lit};
 use self::relations::{
-    compatible, infer, item, join_types, lit_of, mk_lit, refine_annotation, unresolved
+    compatible, effects_include, infer, item, join_types, lit_of, mk_lit, refine_annotation,
+    row_buf, unresolved
 };
 use self::patterns::{Pat, Pats, arms_cover, irrefutable, pats_new};
 use self::floats::{float_call, float_widen_expr, retype_float_literal, to_bits_method};
@@ -6293,6 +6294,30 @@ fn actual_at(in actuals: ChunkSeq[Arg], i: u64) -> Arg {
 }
 
 // `Checker::apply_args` for an effect-free function without projections.
+// After an argument is inferred, a written row generic goes back to its
+// written row; arguments whose effects exceed it, or leave an open tail it
+// does not have, are Rust's E0406 (not ported: the program may be invalid).
+fn restore_fixed_row(inout ck: Ck, known: Known, name: u32, fixed: u32, inout vars: Vars) {
+    let inferred = vars.get(name);
+    if inferred != NONE32 && ck.ctx.types.node(inferred).kind == TyKind::Row {
+        let fixed_row = ck.ctx.types.node(fixed).r2;
+        let inferred_row = ck.ctx.types.node(inferred).r2;
+        let mut closed = row_buf(in ck.ctx.types, fixed_row);
+        closed.tail = 0;
+        let mut seen = row_buf(in ck.ctx.types, inferred_row);
+        let open_tail = seen.tail;
+        seen.tail = 0;
+        let closed_row = closed.finish(inout ck.ctx.types);
+        let seen_row = seen.finish(inout ck.ctx.types);
+        if !effects_include(in ck.ctx.types, known, closed_row, seen_row)
+            || (open_tail != 0 && open_tail != ck.ctx.types.row(fixed_row).tail)
+        {
+            unported_argument(inout ck);
+        }
+    }
+    vars.set(name, fixed);
+}
+
 fn apply_args(
     inout ck: Ck,
     sig: FnSig,
@@ -6308,6 +6333,10 @@ fn apply_args(
     let known = ck.ctx.world.k;
     let generics = fn_generics(in ck, sig);
     let mut explicit: u64 = 0;
+    // `fixed_rows`: the row generics the call writes out keep their written
+    // rows whatever the arguments infer (the arguments only have to fit).
+    let mut fixed_names: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut fixed_rows: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for i in 0..w(sig.generic_count) {
         if explicit >= types.len() {
             break;
@@ -6322,6 +6351,10 @@ fn apply_args(
         }
         note(inout ck, targ);
         vars.set(generic.name, targ);
+        if generic.row {
+            fixed_names.push(generic.name);
+            fixed_rows.push(targ);
+        }
     }
     if explicit < types.len() {
         error(inout ck, "E0205 too many type arguments", ex.start, ex.end);
@@ -6459,6 +6492,15 @@ fn apply_args(
             );
         }
         infer(inout ck.ctx.types, known, param.ty, actual, in generics, inout vars);
+        for fi in 0..fixed_names.len() {
+            restore_fixed_row(
+                inout ck,
+                known,
+                u32_at(in fixed_names, fi),
+                u32_at(in fixed_rows, fi),
+                inout vars
+            );
+        }
         actuals.push(actual);
         let want = if has_row_type(in ck, param.ty) {
             capability_target(inout ck, sig, param.ty, in vars)
