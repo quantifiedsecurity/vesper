@@ -14,11 +14,37 @@ pub const FLOOR_ERR_QE_EVAL_NUM: u64 = 2;
 pub const FLOOR_ERR_TCB_ISSUE_DATE: u64 = 3;
 pub const FLOOR_ERR_QE_ISSUE_DATE: u64 = 4;
 
+const QE_OK: u64 = 0;
+const QE_ERR_MRSIGNER: u64 = 1;
+const QE_ERR_ISVPRODID: u64 = 2;
+const QE_ERR_MISCSELECT: u64 = 3;
+const QE_ERR_ATTRIBUTES: u64 = 4;
+const QE_ERR_LEVEL_NOT_FOUND: u64 = 5;
+
+const HEX_OK: u64 = 0;
+const HEX_ERR_LEN: u64 = 1;
+const HEX_ERR_DIGIT: u64 = 2;
+const HEX_DIGITS_PER_BYTE: u64 = 2;
+const NIBBLE_BITS: u64 = 4;
+const ASCII_ZERO: u64 = 48;
+const ASCII_NINE: u64 = 57;
+const ASCII_LOWER_A: u64 = 97;
+const ASCII_LOWER_F: u64 = 102;
+const ASCII_UPPER_A: u64 = 65;
+const ASCII_UPPER_F: u64 = 70;
+const HEX_ALPHA_BASE: u64 = 10;
+const INVALID_NIBBLE: u64 = 255;
+
 pub copy struct TdxFloor {
     pub tcb_eval: u64,
     pub qe_eval: u64,
     pub tcb_issue: u64,
     pub qe_issue: u64,
+}
+
+pub copy struct QeEvalResult {
+    pub status: u64,
+    pub level_idx: u64,
 }
 
 fn max_u64(a: u64, b: u64) -> u64 {
@@ -190,5 +216,91 @@ pub fn intel_tcb_acceptance_allows(status: u64, in accepted: Slice[u64]) -> bool
     } with {
         return x => x,
         raise(e, k) => false,
+    }
+}
+
+fn slices_equal(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let n = a.len();
+    handle Fail[RuntimeError] in {
+        for i in 0..n {
+            if a[i] != b[i] {
+                return false;
+            }
+        }
+        true
+    } with {
+        return x => x,
+        raise(e, k) => false,
+    }
+}
+
+pub fn intel_evaluate_qe(
+    in qe_mrsigner: Slice[u8],
+    in id_mrsigner: Slice[u8],
+    qe_isv_prod_id: u64,
+    id_isv_prod_id: u64,
+    qe_misc_select: u64,
+    id_misc_select: u64,
+    id_misc_select_mask: u64,
+    in qe_attributes: Slice[u8],
+    in id_attributes: Slice[u8],
+    in id_attributes_mask: Slice[u8],
+    in level_svns: Slice[u64],
+    qe_isv_svn: u64,
+) -> QeEvalResult {
+    if !slices_equal(in qe_mrsigner, in id_mrsigner) {
+        return QeEvalResult { status: QE_ERR_MRSIGNER, level_idx: 0 };
+    }
+    if qe_isv_prod_id != id_isv_prod_id {
+        return QeEvalResult { status: QE_ERR_ISVPRODID, level_idx: 0 };
+    }
+    if (qe_misc_select & id_misc_select_mask) != (id_misc_select & id_misc_select_mask) {
+        return QeEvalResult { status: QE_ERR_MISCSELECT, level_idx: 0 };
+    }
+    if !intel_masked_eq(in qe_attributes, in id_attributes, in id_attributes_mask) {
+        return QeEvalResult { status: QE_ERR_ATTRIBUTES, level_idx: 0 };
+    }
+    let idx = intel_isv_level_match(in level_svns, qe_isv_svn);
+    if idx >= level_svns.len() {
+        return QeEvalResult { status: QE_ERR_LEVEL_NOT_FOUND, level_idx: 0 };
+    }
+    QeEvalResult { status: QE_OK, level_idx: idx }
+}
+
+fn hex_nibble(c: u64) -> u64 {
+    if c >= ASCII_ZERO && c <= ASCII_NINE {
+        return wrapping_sub(c, ASCII_ZERO);
+    }
+    if c >= ASCII_LOWER_A && c <= ASCII_LOWER_F {
+        return wrapping_add(wrapping_sub(c, ASCII_LOWER_A), HEX_ALPHA_BASE);
+    }
+    if c >= ASCII_UPPER_A && c <= ASCII_UPPER_F {
+        return wrapping_add(wrapping_sub(c, ASCII_UPPER_A), HEX_ALPHA_BASE);
+    }
+    INVALID_NIBBLE
+}
+
+pub fn intel_hex_decode(in src: Slice[u8], inout dst: Slice[u8]) -> u64 {
+    let n = dst.len();
+    if src.len() != wrapping_mul(HEX_DIGITS_PER_BYTE, n) {
+        return HEX_ERR_LEN;
+    }
+    handle Fail[RuntimeError] in {
+        for i in 0..n {
+            let base = wrapping_mul(HEX_DIGITS_PER_BYTE, i);
+            let hi = hex_nibble(widen_u64(src[base]));
+            let lo = hex_nibble(widen_u64(src[wrapping_add(base, 1)]));
+            if hi == INVALID_NIBBLE || lo == INVALID_NIBBLE {
+                return HEX_ERR_DIGIT;
+            }
+            dst.try_set(i, wrapping_u8((hi << NIBBLE_BITS) | lo));
+        }
+        HEX_OK
+    } with {
+        return x => x,
+        raise(e, k) => HEX_ERR_DIGIT,
     }
 }
