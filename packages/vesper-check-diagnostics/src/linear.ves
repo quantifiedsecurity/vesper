@@ -15,7 +15,9 @@
 // effect, every `?` and every failing operation (core typing's `P` and
 // `O` rows) is an abortable checkpoint.
 
-use @vesper/check-core-typing::exprs::{Ck, Ex, checked_mode_at, effect_decl, fn_index};
+use @vesper/check-core-typing::exprs::{
+    Ck, Ex, checked_mode_at, effect_decl, fn_index, region_call_at
+};
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, substitute, vars_new};
 use @vesper/check-data::util::{u32_at, u64_at, u8_at};
 use @vesper/check-data::world::{constructor};
@@ -62,6 +64,7 @@ const PAT_TUPLE: u8 = 5;
 const PAT_CTOR: u8 = 6;
 
 // Passes.
+const P_IN: u8 = 0;
 const P_SINK: u8 = 2;
 
 // Whether a binding holds a linear value: no, yes, or not known yet (a
@@ -98,6 +101,20 @@ const SPAN_END: u64 = 1;
 const WRAPPING_ADD: Str = "wrapping_add";
 const WRAPPING_SUB: Str = "wrapping_sub";
 const WRAPPING_MUL: Str = "wrapping_mul";
+
+// Region operations whose first operand is only read (`Checker::region_op`
+// evaluates it as a shared borrow); every other operand is moved.
+const REGION_GET: Str = "get";
+const REGION_SET: Str = "set";
+// Builtin sequence methods that lend their receiver and take the operand by
+// value.
+const SEQ_PUSH: Str = "push";
+const SEQ_POP: Str = "pop";
+const SEQ_TRY_GET: Str = "try_get";
+const SEQ_LEN: Str = "len";
+// Builtin sequence constructors, which cannot abort.
+const SEQ_NEW: Str = "ChunkSeq::new";
+const SEQ_WITH_CAPACITY: Str = "ChunkSeq::with_capacity";
 
 // A binding in scope: its name, whether it is linear, whether the
 // function owns it (a `sink` parameter or a binding of an owned value),
@@ -726,8 +743,47 @@ fn walk_kids(inout ck: Ck, inout st: Proof, ex: Ex) {
 
 // A call (`Checker::call` and `apply`): the callee, the arguments by their
 // passes in order, then the callee's effects.
+// Whether the call `ex` is a region operation: its operands are values the
+// region takes, and the region effect is not abortable.
+fn region_call(inout ck: Ck, inout st: Proof, ex: Ex, callee: Ex) {
+    st.args = wrapping_add(st.args, 1);
+    walk(inout ck, inout st, callee.x, false);
+    let reads_first = name_is(inout ck, callee.y, REGION_GET)
+        || name_is(inout ck, callee.y, REGION_SET);
+    for i in 0..widen_u64(ex.n) {
+        let arg = match ck.args.try_get(wrapping_add(widen_u64(ex.a), i)) {
+            Option::Some(a) => a,
+            Option::None => {
+                st.ok = false;
+                return;
+            },
+        };
+        walk(inout ck, inout st, arg.expr, i != 0 || !reads_first);
+    }
+    st.args = wrapping_sub(st.args, 1);
+}
+
+// Whether `method` of a `ChunkSeq` receiver lends it and cannot abort by
+// itself (a failing push is a `P` row of its own).
+fn lent_seq_method(inout ck: Ck, receiver: u32, method: u32) -> bool {
+    if receiver == NONE32 {
+        return false;
+    }
+    let node = ck.ctx.types.node(receiver);
+    node.kind == TyKind::Named
+        && node.name == ck.ctx.world.k.chunk_seq
+        && (name_is(inout ck, method, SEQ_PUSH)
+            || name_is(inout ck, method, SEQ_POP)
+            || name_is(inout ck, method, SEQ_TRY_GET)
+            || name_is(inout ck, method, SEQ_LEN))
+}
+
 fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
     let callee = ck.ex(ex.x);
+    if callee.kind == E_FIELD && region_call_at(in ck, ex.start, ex.end) {
+        region_call(inout ck, inout st, ex, callee);
+        return;
+    }
     // The callee's `fns` index, or a function type's, for the passes.
     let mut f = NONE32;
     let mut fn_ty = NONE32;
@@ -739,7 +795,10 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
         let receiver_ty = ex_type(in ck, callee.x);
         f = method_fn(inout ck, receiver_ty, callee.y);
         first = 1;
-        let pass = if f == NONE32 {
+        let lent = lent_seq_method(inout ck, receiver_ty, callee.y);
+        let pass = if lent {
+            P_IN
+        } else if f == NONE32 {
             NONE8
         } else {
             param_pass_of(in ck, f, 0)
@@ -768,6 +827,10 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
         if f != NONE32 {
             effectful = abortable_call(in ck, f);
         }
+        if lent {
+            by_value = true;
+            effectful = false;
+        }
     } else if callee.kind == E_NAME {
         let local = if callee.y == 0 {
             find(in st, callee.x)
@@ -789,7 +852,10 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
                 } else if constructor(in ck.ctx.world, NONE32, callee.z) != NONE64 {
                     by_value = true;
                     effectful = false;
-                } else if wrapping_intrinsic(inout ck, callee.x) {
+                } else if wrapping_intrinsic(inout ck, callee.x)
+                    || name_is(inout ck, callee.x, SEQ_NEW)
+                    || name_is(inout ck, callee.x, SEQ_WITH_CAPACITY)
+                {
                     effectful = false;
                 }
             }

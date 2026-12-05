@@ -2156,6 +2156,160 @@ const OWNERSHIP_RULE_SOURCES: &[(&str, bool)] = &[
          }",
         true,
     ),
+    // A watermark is consumed by rewind.
+    (
+        "         fn main() -> i64 {
+             region r(64) {
+                 let m = r.checkpoint();
+                 let b = r.box(2);
+                 r.rewind(sink m);
+                 7
+             }
+         }",
+        true,
+    ),
+    // A linear payload moved into a box and taken back out.
+    (
+        "linear struct Cell {
+             v: i64
+         }
+         fn main() -> i64 {
+             region r(64) {
+                 let b = r.box(Cell { v: 4 });
+                 let Cell { v } = r.take(sink b);
+                 v
+             }
+         }",
+        true,
+    ),
+    // A watermark that is never consumed.
+    (
+        "         fn main() -> i64 {
+             region r(64) {
+                 let m = r.checkpoint();
+                 7
+             }
+         }",
+        false,
+    ),
+    // A watermark consumed twice.
+    (
+        "         fn main() -> i64 {
+             region r(64) {
+                 let m = r.checkpoint();
+                 r.rewind(sink m);
+                 r.commit(sink m);
+                 7
+             }
+         }",
+        false,
+    ),
+    // A linear payload moved into two boxes.
+    (
+        "linear struct Cell {
+             v: i64
+         }
+         fn main() -> i64 {
+             region r(64) {
+                 let c = Cell { v: 4 };
+                 let a = r.box(c);
+                 let b = r.box(c);
+                 let Cell { v } = r.take(sink a);
+                 let Cell { v: w } = r.take(sink b);
+                 wrapping_add(v, w)
+             }
+         }",
+        false,
+    ),
+    // A taken linear payload that is dropped.
+    (
+        "linear struct Cell {
+             v: i64
+         }
+         fn main() -> i64 {
+             region r(64) {
+                 let a = r.box(Cell { v: 4 });
+                 r.take(sink a);
+                 7
+             }
+         }",
+        false,
+    ),
+    // A sequence of linear elements, drained.
+    (
+        "linear struct Ticket {
+             id: u64
+         }
+         fn redeem(sink t: Ticket) -> u64 {
+             let Ticket { id } = t;
+             id
+         }
+         fn run() -> u64 eff [Fail[RuntimeError]] {
+             let mut s: ChunkSeq[Ticket] = ChunkSeq::new[Ticket]();
+             s.push(Ticket { id: 3 });
+             let mut spare: ChunkSeq[u64] = ChunkSeq::new[u64]();
+             spare.push(1);
+             let n = match s.pop() {
+                 Option::Some(t) => redeem(sink t),
+                 Option::None => 0,
+             };
+             ChunkSeq::finish(sink s);
+             wrapping_add(n, spare.len())
+         }
+         fn main() -> u64 {
+             handle Fail[RuntimeError] in {
+                 run()
+             } with {
+                 return x => x,
+                 raise(e, k) => 0,
+             }
+         }",
+        true,
+    ),
+    // A sequence of linear elements that is dropped.
+    (
+        "linear struct Ticket {
+             id: u64
+         }
+         fn main() -> u64 {
+             let mut s: ChunkSeq[Ticket] = ChunkSeq::new[Ticket]();
+             s.push(Ticket { id: 3 });
+             0
+         }",
+        false,
+    ),
+    // A popped linear element that is dropped.
+    (
+        "linear struct Ticket {
+             id: u64
+         }
+         fn main() -> u64 {
+             let mut s: ChunkSeq[Ticket] = ChunkSeq::new[Ticket]();
+             s.push(Ticket { id: 3 });
+             let n = match s.pop() {
+                 Option::Some(t) => 1,
+                 Option::None => 0,
+             };
+             ChunkSeq::finish(sink s);
+             n
+         }",
+        false,
+    ),
+    // A linear element pushed twice.
+    (
+        "linear struct Ticket {
+             id: u64
+         }
+         fn main() -> u64 {
+             let mut s: ChunkSeq[Ticket] = ChunkSeq::new[Ticket]();
+             let t = Ticket { id: 3 };
+             s.push(t);
+             s.push(t);
+             ChunkSeq::finish(sink s);
+             0
+         }",
+        false,
+    ),
 ];
 
 #[test]
@@ -2178,8 +2332,13 @@ fn ownership_rules_certify_or_decline() {
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
 
-/// Corpus programs with `inout` projections that Rust accepts certify.
-const PROJECTION_PROGRAMS: &[&str] = &[
+/// Corpus programs with `inout` projections, linear region handles or linear
+/// sequence elements that Rust accepts certify.
+const OWNERSHIP_PROGRAMS: &[&str] = &[
+    "tests/fixtures/regions/commit_reclaim.ves",
+    "tests/fixtures/regions/fault_stale.ves",
+    "tests/fixtures/regions/linear_take.ves",
+    "tests/fixtures/seq/linear_elements.ves",
     "examples/projections.ves",
     "tests/fixtures/highlight/abort_across_inout.ves",
     "tests/fixtures/highlight/wal_txn.ves",
@@ -2187,9 +2346,9 @@ const PROJECTION_PROGRAMS: &[&str] = &[
 ];
 
 #[test]
-fn projection_programs_certify() {
+fn ownership_programs_certify() {
     let files = single_files();
-    for wanted in PROJECTION_PROGRAMS {
+    for wanted in OWNERSHIP_PROGRAMS {
         let (_, source) = files
             .iter()
             .find(|(name, _)| name.ends_with(wanted))
