@@ -334,21 +334,41 @@ impl std::error::Error for ChromaError {}
 /// `src_len`. `lean/ChromaHighlightSafety.lean` proves the arithmetic fact
 /// this establishes (the span lengths sum to `src_len`) for the same model.
 pub fn verify_lossless_spans(src_len: usize, spans: &[HighlightSpan]) -> Result<(), ChromaError> {
-    let mut cursor = 0usize;
-    for sp in spans {
-        if sp.start != cursor || sp.end < sp.start {
-            return Err(ChromaError::DiscontiguousTokenSpan {
-                expected_offset: cursor,
-                actual_start: sp.start,
+    #[cfg(vesper_port)]
+    {
+        let starts: Vec<u64> = spans.iter().map(|s| s.start as u64).collect();
+        let ends: Vec<u64> = spans.iter().map(|s| s.end as u64).collect();
+        let mut out_err = [0u64; 2];
+        match port::verify_lossless_spans(src_len as u64, &starts, &ends, &mut out_err) {
+            0 => Ok(()),
+            1 => Err(ChromaError::DiscontiguousTokenSpan {
+                expected_offset: out_err[0] as usize,
+                actual_start: out_err[1] as usize,
+            }),
+            _ => Err(ChromaError::IncompleteSourceCoverage {
+                covered_end: out_err[0] as usize,
+                src_len,
+            }),
+        }
+    }
+    #[cfg(not(vesper_port))]
+    {
+        let mut cursor = 0usize;
+        for sp in spans {
+            if sp.start != cursor || sp.end < sp.start {
+                return Err(ChromaError::DiscontiguousTokenSpan {
+                    expected_offset: cursor,
+                    actual_start: sp.start,
+                });
+            }
+            cursor = sp.end;
+        }
+        if cursor != src_len {
+            return Err(ChromaError::IncompleteSourceCoverage {
+                covered_end: cursor,
+                src_len,
             });
         }
-        cursor = sp.end;
+        Ok(())
     }
-    if cursor != src_len {
-        return Err(ChromaError::IncompleteSourceCoverage {
-            covered_end: cursor,
-            src_len,
-        });
-    }
-    Ok(())
 }

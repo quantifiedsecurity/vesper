@@ -29,18 +29,29 @@ pub fn render(src: &str, h: &Highlight, palette: &ChromaPalette) -> String {
 
 /// Removes the SGR sequences [`render`] writes (`ESC [ ... m`).
 pub fn strip(ansi: &str) -> String {
-    let mut out = String::with_capacity(ansi.len());
-    let mut chars = ansi.chars();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            for d in chars.by_ref() {
-                if d == 'm' {
-                    break;
-                }
-            }
-        } else {
-            out.push(c);
-        }
+    #[cfg(vesper_port)]
+    {
+        let src = ansi.as_bytes();
+        let mut dst = vec![0u8; src.len()];
+        let n = crate::port::ansi_strip(src, &mut dst) as usize;
+        dst.truncate(n);
+        String::from_utf8(dst).expect("valid utf-8 after stripping ASCII SGR")
     }
-    out
+    #[cfg(not(vesper_port))]
+    {
+        let mut out = String::with_capacity(ansi.len());
+        let mut chars = ansi.chars();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                for d in chars.by_ref() {
+                    if d == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
 }
