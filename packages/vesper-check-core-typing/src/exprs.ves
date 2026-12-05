@@ -242,6 +242,20 @@ const EXTRA_ROW_START: u64 = 0;
 const EXTRA_ROW_END: u64 = 1;
 const EXTRA_ROW_TYPE: u64 = 2;
 const EXTRA_ROW_WIDTH: u64 = 3;
+// `Ck::answers` rows: the trait call's span and the symbol of the world
+// function (generated conformance, bound or vtable stub) that answers it.
+pub const ANSWER_START: u64 = 0;
+pub const ANSWER_END: u64 = 1;
+pub const ANSWER_FN: u64 = 2;
+pub const ANSWER_WIDTH: u64 = 3;
+// `Ck::queries` rows: the trait call's span, the method symbol, the
+// receiver type and the enclosing function's index.
+pub const QUERY_START: u64 = 0;
+pub const QUERY_END: u64 = 1;
+pub const QUERY_METHOD: u64 = 2;
+pub const QUERY_RECEIVER: u64 = 3;
+pub const QUERY_ENCLOSING: u64 = 4;
+pub const QUERY_WIDTH: u64 = 5;
 // A call row (`Ck::calls`): start, end, variable count.
 const CALL_ROW_COUNT: u64 = 2;
 const CALL_ROW_WIDTH: u64 = 3;
@@ -594,6 +608,12 @@ pub struct Ck {
     // Every method name a trait in scope declares (`traits.resolve` finds
     // no trait for any other name).
     pub trait_methods: ChunkSeq[u32],
+    // The resolver hook (`TraitCalls::resolve`) as a table: the driver puts
+    // the answered trait calls here before `check_exprs`, `ANSWER_*` rows
+    // keyed by call span, and reads the unanswered ones from `queries`
+    // (`QUERY_*` rows) afterwards.
+    pub answers: ChunkSeq[u64],
+    pub queries: ChunkSeq[u64],
     // The failing operations' facts (opfacts.ves).
     facts: OpFacts,
 }
@@ -707,6 +727,8 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         extra_rows: ChunkSeq::new[u64](),
         range_sym: 0,
         trait_methods: ChunkSeq::new[u32](),
+        answers: ChunkSeq::new[u64](),
+        queries: ChunkSeq::new[u64](),
         facts: facts_new(),
     };
     let pats = pats_new(inout ck.ctx.names);
@@ -5682,13 +5704,51 @@ fn method_call(inout ck: Ck, ex: Ex, callee: Ex, expected: u32) -> u32 {
     } else {
         inherent
     };
+    let method_index = if method_index == NONE32 {
+        trait_call_index(inout ck, receiver_ty, callee.y, ex.start, ex.end)
+    } else {
+        method_index
+    };
     if method_index == NONE32 {
-        // Another trait method (`trait_call`): not ported yet.
+        // An unanswered trait method (`trait_call`): queried, not typed.
         ck.skip = true;
         return hole;
     }
     let sig = ck.fsig(method_index);
     apply(inout ck, sig, ex, callee.x, expected)
+}
+
+// The world function the driver answered the trait call at `start..end`
+// with, or NONE32. With no answer the call is queried (once per span) when
+// some trait declares `method`, and the caller skips the function.
+pub fn trait_call_index(inout ck: Ck, receiver_ty: u32, method: u32, start: u64, end: u64) -> u32 {
+    let answers = ck.answers.len() / ANSWER_WIDTH;
+    for a in 0..answers {
+        let row = wrapping_mul(a, ANSWER_WIDTH);
+        if u64_at(in ck.answers, add(row, ANSWER_START)) == start
+            && u64_at(in ck.answers, add(row, ANSWER_END)) == end
+        {
+            return fn_index(in ck, n32(u64_at(in ck.answers, add(row, ANSWER_FN))));
+        }
+    }
+    if !trait_method(in ck, method) {
+        return NONE32;
+    }
+    let queried = ck.queries.len() / QUERY_WIDTH;
+    for q in 0..queried {
+        let row = wrapping_mul(q, QUERY_WIDTH);
+        if u64_at(in ck.queries, add(row, QUERY_START)) == start
+            && u64_at(in ck.queries, add(row, QUERY_END)) == end
+        {
+            return NONE32;
+        }
+    }
+    ck.queries.push(start);
+    ck.queries.push(end);
+    ck.queries.push(w(method));
+    ck.queries.push(w(receiver_ty));
+    ck.queries.push(w(ck.current));
+    NONE32
 }
 
 // Whether `callee` is `len` on an array (`arrays::element`: a non-empty
