@@ -22,8 +22,10 @@ use @vesper/ast::{
 use @vesper/ast::dump::{dump_ast};
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-collect::{name_is, name_text, needs_other_frontend};
+use @vesper/check-data::names::{RECEIVER_IN_MARKER, RECEIVER_INOUT_MARKER, RECEIVER_SINK_MARKER};
 use @vesper/check-data::pack_text;
-use @vesper/check-data::util::{n32, u32_at};
+use @vesper/check-data::types::TyPass;
+use @vesper/check-data::util::{n32, u32_at, u8_at, w};
 use @vesper-std/arena::{idx_from_raw};
 
 // `ItemNode::kind`.
@@ -88,6 +90,9 @@ const DECLINED_DUMP: Str = "declined";
 // `SpanMap` leaves one position between a region and the next.
 const SPAN_REGION_GAP: u32 = 1;
 
+// `marker_pass` of a name that is no receiver marker.
+const NO_PASS: u8 = 255;
+
 pub const SELF_TYPE: Str = "Self";
 pub const STUB_SELF: Str = "$Self";
 pub const SELF_PARAM: Str = "self";
@@ -109,6 +114,10 @@ pub struct AstCloner {
     rewrite_start: ChunkSeq[u32],
     rewrite_end: ChunkSeq[u32],
     rewrite_name: ChunkSeq[u32],
+    // The passing mode of the first parameter of each function a rewritten
+    // method call can name: the receiver moves into the arguments with it.
+    pass_names: ChunkSeq[u32],
+    pass_values: ChunkSeq[u8],
     // Set when the copy met a construct it does not copy.
     refused: bool
 }
@@ -123,6 +132,8 @@ pub fn cloner_new() -> AstCloner {
         rewrite_start: ChunkSeq::new[u32](),
         rewrite_end: ChunkSeq::new[u32](),
         rewrite_name: ChunkSeq::new[u32](),
+        pass_names: ChunkSeq::new[u32](),
+        pass_values: ChunkSeq::new[u8](),
         refused: false
     }
 }
@@ -137,6 +148,17 @@ impl AstCloner {
         self.rewrite_start.push(start);
         self.rewrite_end.push(end);
         self.rewrite_name.push(name);
+    }
+
+    pub fn first_pass(inout self, name: u32, pass: u8) {
+        self.pass_names.push(name);
+        self.pass_values.push(pass);
+    }
+
+    // The pass table of `other`.
+    pub fn copy_passes(inout self, in other: AstCloner) {
+        self.pass_names.extend(in other.pass_names.as_slice());
+        self.pass_values.extend(in other.pass_values.as_slice());
     }
 
     pub fn relocated(inout self, lo: u32, base: u32) {
@@ -166,6 +188,16 @@ impl AstCloner {
             }
         }
         NO_REWRITE
+    }
+
+    // The first parameter's pass of `name` (`In` for an unknown function).
+    fn pass_of(in self, name: u32) -> u8 {
+        for i in 0..self.pass_names.len() {
+            if u32_at(in self.pass_names, i) == name {
+                return u8_at(in self.pass_values, i);
+            }
+        }
+        TyPass::In
     }
 
     fn rewrite_at(in self, start: u32, end: u32) -> u64 {
@@ -485,32 +517,65 @@ fn clone_call(inout a: Ast, inout cl: AstCloner, n: ExprNode, start: u32, end: u
     }
     // The call names the instance or the selected function: a plain call
     // of it, without the explicit type arguments of the generic call. A
-    // method call (`x.m()`) would need its receiver moved into the
-    // arguments, which this copy does not do.
+    // method call (`x.m()`) moves its receiver into the arguments, with the
+    // pass it was marked with or the callee's first parameter's.
     let old = expr_at(in a, n.a);
-    if old.kind != EX_NAME {
+    let name = u32_at(in cl.rewrite_name, rewritten);
+    let mut args = ChunkSeq::new[u32]();
+    if old.kind == EX_FIELD {
+        let base = expr_at(in a, old.a);
+        let mut pass = cl.pass_of(name);
+        let mut explicit = false;
+        let mut operand = old.a;
+        if base.kind == EX_UNARY {
+            let marker = marker_pass(in a, base.a);
+            if marker != NO_PASS {
+                pass = marker;
+                explicit = true;
+                operand = base.b;
+            }
+        }
+        let receiver = clone_expr(inout a, inout cl, operand);
+        args.push(
+            a.args
+                .alloc(ArgNode { pass: pass, explicit: explicit, expr: receiver, projections: 0 })
+                .raw()
+        );
+    } else if old.kind != EX_NAME {
         cl.refused = true;
         return mk_expr(inout a, n.kind, start, end, n.a, n.b, n.c, n.d, n.e);
     }
-    let name = u32_at(in cl.rewrite_name, rewritten);
     let callee = mk_expr(
         inout a,
         EX_NAME,
         cl.pos(old.start),
         cl.pos(old.end),
         name,
-        old.b,
-        old.c,
-        old.d,
-        old.e
+        none(),
+        none(),
+        none(),
+        none()
     );
-    let mut args = ChunkSeq::new[u32]();
     for i in 0..list_len(in a, n.c) {
         let arg = clone_arg(inout a, inout cl, list_at(in a, n.c, i));
         args.push(arg);
     }
     let list = list_new(inout a, in args);
     mk_expr(inout a, n.kind, start, end, callee, 0, list, n.d, n.e)
+}
+
+// The pass a receiver marker writes, or `NO_PASS` for another name.
+fn marker_pass(in a: Ast, op: u32) -> u8 {
+    let name = name_text(in a, op);
+    if name == RECEIVER_IN_MARKER {
+        TyPass::In
+    } else if name == RECEIVER_INOUT_MARKER {
+        TyPass::Inout
+    } else if name == RECEIVER_SINK_MARKER {
+        TyPass::Sink
+    } else {
+        NO_PASS
+    }
 }
 
 pub fn clone_expr(inout a: Ast, inout cl: AstCloner, e: u32) -> u32 {
@@ -1276,4 +1341,455 @@ fn without_traits(sink b: Ast) -> Ast {
     }
     c.m_items = items;
     c
+}
+
+// ---------------------------------------------------------------- the second pass module
+
+// What monomorphization decided, in the terms `Mono` records it (names are
+// symbols of the module's interner, call spans are the origin's).
+pub struct InstancePlan {
+    // The functions the second module drops: bounded functions and stubs.
+    pub bounded: ChunkSeq[u32],
+    // The instances, in creation order: origin, name, and the type
+    // arguments (`var_name` and `var_type` rows from `clone_var_start`).
+    pub clone_origin: ChunkSeq[u32],
+    pub clone_name: ChunkSeq[u32],
+    pub clone_var_start: ChunkSeq[u32],
+    pub clone_var_count: ChunkSeq[u32],
+    pub var_name: ChunkSeq[u32],
+    pub var_type: ChunkSeq[u32],
+    // The calls rewritten to name an instance or a generated function, by
+    // the function they are in.
+    pub rewrite_caller: ChunkSeq[u32],
+    pub rewrite_start: ChunkSeq[u32],
+    pub rewrite_end: ChunkSeq[u32],
+    pub rewrite_target: ChunkSeq[u32],
+    // False when the plan names a symbol the module does not have.
+    pub ok: bool
+}
+
+pub fn instance_plan_new() -> InstancePlan {
+    InstancePlan {
+        bounded: ChunkSeq::new[u32](),
+        clone_origin: ChunkSeq::new[u32](),
+        clone_name: ChunkSeq::new[u32](),
+        clone_var_start: ChunkSeq::new[u32](),
+        clone_var_count: ChunkSeq::new[u32](),
+        var_name: ChunkSeq::new[u32](),
+        var_type: ChunkSeq::new[u32](),
+        rewrite_caller: ChunkSeq::new[u32](),
+        rewrite_start: ChunkSeq::new[u32](),
+        rewrite_end: ChunkSeq::new[u32](),
+        rewrite_target: ChunkSeq::new[u32](),
+        ok: true
+    }
+}
+
+fn contains_sym(in seq: ChunkSeq[u32], sym: u32) -> bool {
+    for i in 0..seq.len() {
+        if u32_at(in seq, i) == sym {
+            return true;
+        }
+    }
+    false
+}
+
+// The item of the top-level function named `name`, or `none()`.
+fn function_item_named(in a: Ast, name: u32) -> u32 {
+    for i in 0..a.m_items.len() {
+        let id = u32_at(in a.m_items, i);
+        let item = a.items.get_or(idx_from_raw[ItemNode](id), ItemNode { kind: 0, node: 0 });
+        if item.kind == ITEM_FN && fn_at(in a, item.node).name == name {
+            return id;
+        }
+    }
+    none()
+}
+
+fn first_param_pass(in a: Ast, f: FnNode) -> u8 {
+    if list_len(in a, f.params) == 0 {
+        return TyPass::In;
+    }
+    let p = list_at(in a, f.params, 0);
+    a.params
+        .get_or(
+            idx_from_raw[ParamNode](p),
+            ParamNode {
+                name: none(),
+                pass: TyPass::In,
+                projections: 0,
+                projection_passes: 0,
+                ty: none(),
+                start: 0,
+                end: 0
+            }
+        )
+        .pass
+}
+
+fn add_rewrites(in plan: InstancePlan, caller: u32, inout cl: AstCloner) -> bool {
+    let mut any = false;
+    for i in 0..plan.rewrite_caller.len() {
+        if u32_at(in plan.rewrite_caller, i) == caller {
+            cl.rewrite(
+                u32_at(in plan.rewrite_start, i),
+                u32_at(in plan.rewrite_end, i),
+                u32_at(in plan.rewrite_target, i)
+            );
+            any = true;
+        }
+    }
+    any
+}
+
+// The second pass module and where its instances went: instance `i` copied
+// the origin's span range starting at `region_lo[i]` (`region_len[i]` long)
+// to `region_base[i]`, so a diagnostic at `p` in that range is at
+// `p - region_base[i] + region_lo[i]` of the source (`SpanMap::relocate`).
+pub struct Instantiated {
+    pub ast: Ast,
+    pub region_lo: ChunkSeq[u32],
+    pub region_base: ChunkSeq[u32],
+    pub region_len: ChunkSeq[u32]
+}
+
+// The module `Elaborator::monomorphize` returns for the first pass module
+// `b` (conformance functions and stubs included) under `plan`: functions
+// that call an instance are copied with the calls rewritten, bounded
+// functions are dropped, and the instances follow in their own span
+// ranges. `None` when a function holds a construct the copy refuses.
+pub fn instantiate_ast(sink b: Ast, in plan: InstancePlan) -> Option[Instantiated] {
+    let mut a = b;
+    // The pass of the callee's first parameter, for method calls rewritten
+    // to plain calls: by function, and by instance (its origin's).
+    let mut passes = cloner_new();
+    for i in 0..a.m_items.len() {
+        let id = u32_at(in a.m_items, i);
+        let item = a.items.get_or(idx_from_raw[ItemNode](id), ItemNode { kind: 0, node: 0 });
+        if item.kind == ITEM_FN {
+            let f = fn_at(in a, item.node);
+            passes.first_pass(f.name, first_param_pass(in a, f));
+        }
+    }
+    for i in 0..plan.clone_name.len() {
+        let origin = function_item_named(in a, u32_at(in plan.clone_origin, i));
+        if origin == none() {
+            return Option::None;
+        }
+        let f = fn_at(in a, item_node(in a, origin));
+        passes.first_pass(u32_at(in plan.clone_name, i), first_param_pass(in a, f));
+    }
+    let mut items = ChunkSeq::new[u32]();
+    let count = a.m_items.len();
+    for i in 0..count {
+        let id = u32_at(in a.m_items, i);
+        let item = a.items.get_or(idx_from_raw[ItemNode](id), ItemNode { kind: 0, node: 0 });
+        if item.kind != ITEM_FN {
+            items.push(id);
+            continue;
+        }
+        let f = fn_at(in a, item.node);
+        if contains_sym(in plan.bounded, f.name) {
+            continue;
+        }
+        let mut cl = cloner_new();
+        if !add_rewrites(in plan, f.name, inout cl) {
+            items.push(id);
+            continue;
+        }
+        cl.copy_passes(in passes);
+        let copy = clone_function(inout a, inout cl, item.node, f.name, f.generics, none());
+        if cl.refused() {
+            return Option::None;
+        }
+        items.push(push_function_item(inout a, copy));
+    }
+    let mut next = wrapping_add(largest_end(in a), SPAN_REGION_GAP);
+    let mut region_lo = ChunkSeq::new[u32]();
+    let mut region_base = ChunkSeq::new[u32]();
+    let mut region_len = ChunkSeq::new[u32]();
+    for i in 0..plan.clone_name.len() {
+        let item = item_node(in a, function_item_named(in a, u32_at(in plan.clone_origin, i)));
+        let f = fn_at(in a, item);
+        let mut cl = cloner_new();
+        let mut kept = ChunkSeq::new[u32]();
+        let first = w(u32_at(in plan.clone_var_start, i));
+        let vars = w(u32_at(in plan.clone_var_count, i));
+        for v in 0..vars {
+            cl.substitute(
+                u32_at(in plan.var_name, wrapping_add(first, v)),
+                u32_at(in plan.var_type, wrapping_add(first, v))
+            );
+        }
+        for g in 0..list_len(in a, f.generics) {
+            let id = list_at(in a, f.generics, g);
+            let node = a.generics.get_or(
+                idx_from_raw[GenericNode](id),
+                GenericNode { name: none(), bound: 0, row: false }
+            );
+            let mut replaced = false;
+            for v in 0..vars {
+                if u32_at(in plan.var_name, wrapping_add(first, v)) == node.name {
+                    replaced = true;
+                }
+            }
+            if !replaced {
+                kept.push(id);
+            }
+        }
+        add_rewrites(in plan, u32_at(in plan.clone_name, i), inout cl);
+        cl.copy_passes(in passes);
+        cl.relocated(f.start, next);
+        let generics = list_new(inout a, in kept);
+        let copy = clone_function(
+            inout a,
+            inout cl,
+            item,
+            u32_at(in plan.clone_name, i),
+            generics,
+            none()
+        );
+        if cl.refused() {
+            return Option::None;
+        }
+        region_lo.push(f.start);
+        region_base.push(next);
+        region_len.push(wrapping_sub(f.end, f.start));
+        next = wrapping_add(next, wrapping_add(wrapping_sub(f.end, f.start), SPAN_REGION_GAP));
+        items.push(push_function_item(inout a, copy));
+    }
+    a.m_items = items;
+    Option::Some(Instantiated {
+        ast: a,
+        region_lo: region_lo,
+        region_base: region_base,
+        region_len: region_len
+    })
+}
+
+fn item_node(in a: Ast, id: u32) -> u32 {
+    a.items.get_or(idx_from_raw[ItemNode](id), ItemNode { kind: 0, node: 0 }).node
+}
+
+// ---------------------------------------------------------------- the plan as source comments
+
+// A plan written as comment lines at the end of a source (the differential
+// test's way to hand Rust's plan over; comments change no span):
+//   //$ bounded NAME
+//   //$ clone ORIGIN GENERIC=TYPE ...   (the name is `instance_name`)
+//   //$ rewrite CALLER START END TARGET   (`#N`: the N-th clone)
+// A TYPE is a plain type name.
+const INSTANCE_INFIX: Str = "$mono$";
+const INSTANCE_SEPARATOR: Str = ".";
+const PLAN_PREFIX: Str = "//$ ";
+const PLAN_BOUNDED: Str = "bounded";
+const PLAN_CLONE: Str = "clone";
+const PLAN_REWRITE: Str = "rewrite";
+const BYTE_NEWLINE: u8 = 10;
+const BYTE_SPACE: u8 = 32;
+const BYTE_EQUALS: u8 = 61;
+const BYTE_HASH: u8 = 35;
+const BYTE_ZERO: u8 = 48;
+const BYTE_NINE: u8 = 57;
+const DECIMAL: u32 = 10;
+
+fn bytes_start_with(in text: Slice[u8], at: u64, in prefix: Str) -> bool {
+    let p = prefix.as_bytes();
+    if wrapping_add(at, p.len()) > text.len() {
+        return false;
+    }
+    for i in 0..p.len() {
+        if text.try_get(wrapping_add(at, i)).unwrap_or(0) != p.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+// The end of the word at `at`: the next space, `=` or newline.
+fn word_end(in text: Slice[u8], at: u64) -> u64 {
+    let mut i = at;
+    while i < text.len() {
+        let c = text.try_get(i).unwrap_or(BYTE_NEWLINE);
+        if c == BYTE_SPACE || c == BYTE_NEWLINE || c == BYTE_EQUALS {
+            return i;
+        }
+        i = wrapping_add(i, 1);
+    }
+    i
+}
+
+fn number_word(in text: Slice[u8], at: u64, end: u64) -> u32 {
+    let mut v: u32 = 0;
+    let mut i = at;
+    while i < end {
+        let c = text.try_get(i).unwrap_or(BYTE_ZERO);
+        if c >= BYTE_ZERO && c <= BYTE_NINE {
+            v = wrapping_add(
+                wrapping_mul(v, DECIMAL),
+                n32(wrapping_sub(wrapping_u64(c), wrapping_u64(BYTE_ZERO)))
+            );
+        }
+        i = wrapping_add(i, 1);
+    }
+    v
+}
+
+// The symbol of a name the module already has.
+fn plan_symbol(in a: Ast, inout plan: InstancePlan, in text: Slice[u8], at: u64, end: u64) -> u32 {
+    match a.names.lookup_view(in text[at..end]) {
+        Option::Some(sym) => sym.id(),
+        Option::None => {
+            plan.ok = false;
+            none()
+        },
+    }
+}
+
+// The symbol of the function a plan line names: `#N` is the N-th instance.
+fn plan_function(
+    in a: Ast,
+    inout plan: InstancePlan,
+    in text: Slice[u8],
+    at: u64,
+    end: u64
+) -> u32 {
+    if text.try_get(at).unwrap_or(0) == BYTE_HASH {
+        let n = w(number_word(in text, wrapping_add(at, 1), end));
+        return u32_at(in plan.clone_name, n);
+    }
+    plan_symbol(in a, inout plan, in text, at, end)
+}
+
+fn plan_type(inout a: Ast, name: u32) -> u32 {
+    a.types.alloc(TypeNode { kind: TYPE_NAMED, a: name, b: 0, c: 0, d: 0 }).raw()
+}
+
+// The name of the instance of `origin` for the type arguments `vars` (a
+// slice of `plan.var_*` rows): `origin$mono$` and the key segments of the
+// types in the origin's generic order, joined by dots.
+pub fn instance_name(
+    inout a: Ast,
+    origin: u32,
+    in plan: InstancePlan,
+    first: u64,
+    count: u64
+) -> u32 {
+    let item = function_item_named(in a, origin);
+    let mut text = name_text(in a, origin);
+    text.push_str(in INSTANCE_INFIX);
+    if item == none() {
+        return none();
+    }
+    let f = fn_at(in a, item_node(in a, item));
+    let mut written = false;
+    for g in 0..list_len(in a, f.generics) {
+        let id = list_at(in a, f.generics, g);
+        let node = a.generics.get_or(
+            idx_from_raw[GenericNode](id),
+            GenericNode { name: none(), bound: 0, row: false }
+        );
+        for v in 0..count {
+            let at = wrapping_add(first, v);
+            if u32_at(in plan.var_name, at) == node.name {
+                if written {
+                    text.push_str(in INSTANCE_SEPARATOR);
+                }
+                if !push_key_segment(in a, u32_at(in plan.var_type, at), inout text) {
+                    return none();
+                }
+                written = true;
+            }
+        }
+    }
+    a.names.intern(in text.as_str()).id()
+}
+
+// The plan the comment lines of `source` write, with its types allocated in
+// `a`.
+pub fn plan_from_comments(inout a: Ast, in source: Str) -> InstancePlan {
+    let text = source.as_bytes();
+    let mut plan = instance_plan_new();
+    let mut line: u64 = 0;
+    while line < text.len() {
+        let mut end = line;
+        while end < text.len() && text.try_get(end).unwrap_or(BYTE_NEWLINE) != BYTE_NEWLINE {
+            end = wrapping_add(end, 1);
+        }
+        if bytes_start_with(in text, line, in PLAN_PREFIX) {
+            let kind_at = wrapping_add(line, PLAN_PREFIX.len());
+            let kind_end = word_end(in text, kind_at);
+            let mut at = wrapping_add(kind_end, 1);
+            if bytes_start_with(in text, kind_at, in PLAN_BOUNDED) {
+                let word_stop = word_end(in text, at);
+                let sym = plan_symbol(in a, inout plan, in text, at, word_stop);
+                plan.bounded.push(sym);
+            } else if bytes_start_with(in text, kind_at, in PLAN_CLONE) {
+                let origin_end = word_end(in text, at);
+                let origin = plan_symbol(in a, inout plan, in text, at, origin_end);
+                plan.clone_origin.push(origin);
+                at = wrapping_add(origin_end, 1);
+                let first = plan.var_name.len();
+                plan.clone_var_start.push(n32(first));
+                let mut vars: u64 = 0;
+                while at < end {
+                    let generic_end = word_end(in text, at);
+                    let generic = plan_symbol(in a, inout plan, in text, at, generic_end);
+                    plan.var_name.push(generic);
+                    let type_at = wrapping_add(generic_end, 1);
+                    let type_end = word_end(in text, type_at);
+                    let ty = plan_symbol(in a, inout plan, in text, type_at, type_end);
+                    let node = plan_type(inout a, ty);
+                    plan.var_type.push(node);
+                    vars = wrapping_add(vars, 1);
+                    at = wrapping_add(type_end, 1);
+                }
+                plan.clone_var_count.push(n32(vars));
+                let name = instance_name(inout a, origin, in plan, first, vars);
+                if name == none() {
+                    plan.ok = false;
+                }
+                plan.clone_name.push(name);
+            } else if bytes_start_with(in text, kind_at, in PLAN_REWRITE) {
+                let caller_end = word_end(in text, at);
+                let caller = plan_function(in a, inout plan, in text, at, caller_end);
+                plan.rewrite_caller.push(caller);
+                at = wrapping_add(caller_end, 1);
+                let start_end = word_end(in text, at);
+                plan.rewrite_start.push(number_word(in text, at, start_end));
+                at = wrapping_add(start_end, 1);
+                let stop_end = word_end(in text, at);
+                plan.rewrite_end.push(number_word(in text, at, stop_end));
+                at = wrapping_add(stop_end, 1);
+                let target_end = word_end(in text, at);
+                let target = plan_function(in a, inout plan, in text, at, target_end);
+                plan.rewrite_target.push(target);
+            }
+        }
+        line = wrapping_add(end, 1);
+    }
+    plan
+}
+
+// (`pact_mono_dump`, lib.ves) The canonical dump of the second pass module
+// under the plan the source's comments write, or `declined`.
+pub fn pact_mono_text(in source: Str) -> ChunkSeq[u64] {
+    let a = lower_source(in source).ast;
+    let mut text = ChunkSeq::new[u8]();
+    match pact_pass1_ast(in source, in a) {
+        Option::Some(b) => {
+            let mut b = b;
+            let plan = plan_from_comments(inout b, in source);
+            if !plan.ok {
+                text.extend(in DECLINED_DUMP.as_bytes());
+                return pack_text(in text);
+            }
+            match instantiate_ast(sink b, in plan) {
+                Option::Some(c) => dump_ast(in without_traits(sink c.ast), inout text),
+                Option::None => text.extend(in DECLINED_DUMP.as_bytes()),
+            }
+        },
+        Option::None => text.extend(in DECLINED_DUMP.as_bytes()),
+    }
+    pack_text(in text)
 }

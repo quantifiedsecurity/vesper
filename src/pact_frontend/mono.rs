@@ -386,6 +386,9 @@ struct Mono<'a> {
     errors: Vec<Diagnostic>,
     record_rewrites: bool,
     rewrites: Vec<(String, usize, usize, String)>,
+    /// The type arguments of each instance, in creation order (recorded
+    /// with the rewrites, for the differential probes).
+    instance_vars: Vec<(String, Vec<(String, Type)>)>,
 }
 
 fn collect_mono_funcs(module: &Module) -> BTreeMap<String, Function> {
@@ -476,6 +479,8 @@ pub struct MonoPlanOutcome {
     pub check: MonoCheckOutcome,
     pub clones: Vec<(String, String)>,
     pub rewrites: Vec<(String, usize, usize, String)>,
+    /// `(instance name, type arguments)` in creation order.
+    pub instance_vars: Vec<(String, Vec<(String, Type)>)>,
     pub errors: Vec<Diagnostic>,
 }
 
@@ -630,6 +635,7 @@ impl Elaborator {
             errors: vec![],
             record_rewrites: false,
             rewrites: vec![],
+            instance_vars: vec![],
         };
         let mut outcome = m.proof_input();
         m.close_bounded();
@@ -821,6 +827,7 @@ impl Elaborator {
             errors: vec![],
             record_rewrites: true,
             rewrites: vec![],
+            instance_vars: vec![],
         };
         m.close_bounded();
         m.check_obligations();
@@ -854,6 +861,7 @@ impl Elaborator {
             check,
             clones,
             rewrites: m.rewrites,
+            instance_vars: m.instance_vars,
             errors: m.errors,
         }
     }
@@ -886,6 +894,7 @@ impl Elaborator {
             errors: vec![],
             record_rewrites: false,
             rewrites: vec![],
+            instance_vars: vec![],
         };
         let vesper_bounded = if let SessionBackend::Vesper(vs) = &self.session {
             let input = m.proof_input();
@@ -1581,6 +1590,12 @@ impl Mono<'_> {
                 .dyn_instance_params
                 .borrow_mut()
                 .insert(name.clone(), params);
+        }
+        if self.record_rewrites {
+            self.instance_vars.push((
+                name.clone(),
+                vars.iter().map(|(g, t)| (g.clone(), t.clone())).collect(),
+            ));
         }
         let mut clone = f;
         substitute_function(&mut clone, &vars);

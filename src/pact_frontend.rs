@@ -772,6 +772,23 @@ pub fn builtin_traits_wanted(module: &Module) -> bool {
     builtin_traits::wanted(module)
 }
 
+/// Differential reference oracle for the module monomorphization returns
+/// (bounded functions replaced by instances, calls rewritten, instances in
+/// fresh span ranges), with the plan that produced it.
+#[doc(hidden)]
+pub fn probe_mono_module(
+    module: &Module,
+    identity: &PackageIdentity,
+) -> Option<(MonoPlanOutcome, Module)> {
+    let (elab, pass2, world) = prepare_mono_probe(module, identity)?;
+    let plan = elab.probe_mono_plan_step(&pass2, &world);
+    if !plan.errors.is_empty() {
+        return None;
+    }
+    let out = elab.monomorphize(pass2, &world).ok()?;
+    Some((plan, out))
+}
+
 /// Differential reference oracle for `Mono::evidence`, `Mono::instance`, and
 /// `Mono::instantiate_body` over a dependency-free module (`#1668`).
 #[doc(hidden)]
