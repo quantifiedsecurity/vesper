@@ -932,32 +932,82 @@ impl World {
     /// Add `dv` to the velocity of a dynamic body (a rollback "input").
     /// Rejects unknown bodies, static bodies and non-finite deltas.
     pub fn apply_velocity_change(&mut self, body: usize, dv: [f32; 3]) -> Result<(), StepError> {
-        if body >= self.bodies.len() || !dv.iter().all(|v| finite(*v)) {
-            return Err(StepError::InvalidBody {
-                body,
-                field: "velocity change",
-            });
+        #[cfg(vesper_port)]
+        {
+            if body >= self.bodies.len() {
+                return Err(StepError::InvalidBody {
+                    body,
+                    field: "velocity change",
+                });
+            }
+            let v = self.bodies.vel(body);
+            let mut out_vel = [0u32; 3];
+            match crate::port::world_apply_velocity_change(
+                body as u64,
+                self.bodies.len() as u64,
+                self.bodies.inv_mass(body).to_bits(),
+                v[0].to_bits(),
+                v[1].to_bits(),
+                v[2].to_bits(),
+                dv[0].to_bits(),
+                dv[1].to_bits(),
+                dv[2].to_bits(),
+                &mut out_vel,
+            ) {
+                0 => {
+                    self.bodies.set_vel(
+                        body,
+                        [
+                            f32::from_bits(out_vel[0]),
+                            f32::from_bits(out_vel[1]),
+                            f32::from_bits(out_vel[2]),
+                        ],
+                    );
+                    Ok(())
+                }
+                1 => Err(StepError::InvalidBody {
+                    body,
+                    field: "velocity change",
+                }),
+                2 => Err(StepError::InvalidBody {
+                    body,
+                    field: "velocity change on a static body",
+                }),
+                _ => Err(StepError::InvalidBody {
+                    body,
+                    field: "velocity change overflows",
+                }),
+            }
         }
-        if self.bodies.inv_mass(body) == 0.0 {
-            return Err(StepError::InvalidBody {
-                body,
-                field: "velocity change on a static body",
-            });
+        #[cfg(not(vesper_port))]
+        {
+            if body >= self.bodies.len() || !dv.iter().all(|v| finite(*v)) {
+                return Err(StepError::InvalidBody {
+                    body,
+                    field: "velocity change",
+                });
+            }
+            if self.bodies.inv_mass(body) == 0.0 {
+                return Err(StepError::InvalidBody {
+                    body,
+                    field: "velocity change on a static body",
+                });
+            }
+            let v = self.bodies.vel(body);
+            let next = [
+                det::add(v[0], dv[0]),
+                det::add(v[1], dv[1]),
+                det::add(v[2], dv[2]),
+            ];
+            if !next.iter().all(|x| finite(*x)) {
+                return Err(StepError::InvalidBody {
+                    body,
+                    field: "velocity change overflows",
+                });
+            }
+            self.bodies.set_vel(body, next);
+            Ok(())
         }
-        let v = self.bodies.vel(body);
-        let next = [
-            det::add(v[0], dv[0]),
-            det::add(v[1], dv[1]),
-            det::add(v[2], dv[2]),
-        ];
-        if !next.iter().all(|x| finite(*x)) {
-            return Err(StepError::InvalidBody {
-                body,
-                field: "velocity change overflows",
-            });
-        }
-        self.bodies.set_vel(body, next);
-        Ok(())
     }
 
     fn radius(&self, body: usize) -> f32 {

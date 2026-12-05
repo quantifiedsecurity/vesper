@@ -246,6 +246,30 @@ fn pair_portable(i: &PairLanes, inv_h2: f32, o: &mut PairSolved) {
 }
 
 fn ground_portable(i: &GroundLanes, ground: f32, inv_h2: f32, o: &mut GroundSolved) {
+    #[cfg(vesper_port)]
+    {
+        let py: [u32; LANES] = i.py.map(f32::to_bits);
+        let radius: [u32; LANES] = i.radius.map(f32::to_bits);
+        let wa: [u32; LANES] = i.wa.map(f32::to_bits);
+        let alpha: [u32; LANES] = i.alpha.map(f32::to_bits);
+        let mut out_y = [0u32; LANES];
+        let mut out_corr = [0u32; LANES];
+        o.active = crate::port::simd_ground_portable(
+            &py,
+            &radius,
+            &wa,
+            &alpha,
+            ground.to_bits(),
+            inv_h2.to_bits(),
+            &mut out_y,
+            &mut out_corr,
+        );
+        for l in 0..LANES {
+            o.y[l] = f32::from_bits(out_y[l]);
+            o.corr[l] = f32::from_bits(out_corr[l]);
+        }
+    }
+    #[cfg(not(vesper_port))]
     for l in 0..LANES {
         let c = det::sub(det::sub(i.py[l], i.radius[l]), ground);
         let active = !(c >= 0.0 || i.wa[l] == 0.0);

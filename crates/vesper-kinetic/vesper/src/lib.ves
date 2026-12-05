@@ -1213,3 +1213,98 @@ pub fn world_pair_dist_in_reach(
         + (from_bits_f32(si) + from_bits_f32(sj));
     d2 < (reach * reach)
 }
+
+// 0 = ok, 1 = bad body/dv, 2 = static body, 3 = velocity overflow.
+pub fn world_apply_velocity_change(
+    body: u64,
+    body_count: u64,
+    inv_mass: u32,
+    vx: u32,
+    vy: u32,
+    vz: u32,
+    dvx: u32,
+    dvy: u32,
+    dvz: u32,
+    inout out_vel: Slice[u32],
+) -> u8 {
+    if body >= body_count
+        || !world_f32_finite(dvx)
+        || !world_f32_finite(dvy)
+        || !world_f32_finite(dvz)
+    {
+        return 1;
+    }
+    let zero = from_bits_f32(0);
+    if from_bits_f32(inv_mass) == zero {
+        return 2;
+    }
+    if out_vel.len() < 3 {
+        return 1;
+    }
+    let nx = to_bits_f32(from_bits_f32(vx) + from_bits_f32(dvx));
+    let ny = to_bits_f32(from_bits_f32(vy) + from_bits_f32(dvy));
+    let nz = to_bits_f32(from_bits_f32(vz) + from_bits_f32(dvz));
+    if !world_f32_finite(nx) || !world_f32_finite(ny) || !world_f32_finite(nz) {
+        return 3;
+    }
+    out_vel.try_set(0, nx);
+    out_vel.try_set(1, ny);
+    out_vel.try_set(2, nz);
+    0
+}
+
+// ---------------------------------------------------------------------------
+// simd.rs `ground_portable`: 16-lane XPBD ground contact batch kernel.
+
+const SIMD_EPS_BITS: u32 = 814313567;
+const SIMD_LANES: u64 = 16;
+
+fn simd_g32(in s: Slice[u32], i: u64) -> u32 {
+    match s.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => 0,
+    }
+}
+
+pub fn simd_ground_portable(
+    in py: Slice[u32],
+    in radius: Slice[u32],
+    in wa: Slice[u32],
+    in alpha: Slice[u32],
+    ground: u32,
+    inv_h2: u32,
+    inout out_y: Slice[u32],
+    inout out_corr: Slice[u32],
+) -> u16 {
+    let zero = from_bits_f32(0);
+    let eps = from_bits_f32(SIMD_EPS_BITS);
+    let ground_f = from_bits_f32(ground);
+    let inv_h2_f = from_bits_f32(inv_h2);
+    let mut active_mask: u16 = 0;
+    let mut bit: u16 = 1;
+    let mut l: u64 = 0;
+    loop {
+        if l >= SIMD_LANES {
+            break;
+        }
+        let py_f = from_bits_f32(simd_g32(in py, l));
+        let rad_f = from_bits_f32(simd_g32(in radius, l));
+        let wa_f = from_bits_f32(simd_g32(in wa, l));
+        let alpha_f = from_bits_f32(simd_g32(in alpha, l));
+        let c = (py_f - rad_f) - ground_f;
+        let active = !(c >= zero || wa_f == zero);
+        let alpha_tilde = alpha_f * inv_h2_f;
+        let sum = wa_f + alpha_tilde;
+        let denom = if sum > eps { sum } else { eps };
+        let d_lambda = (-c) / denom;
+        let corr = wa_f * d_lambda;
+        out_y.try_set(l, to_bits_f32(py_f + corr));
+        out_corr.try_set(l, to_bits_f32(corr));
+        if active {
+            active_mask = active_mask | bit;
+        }
+        bit = wrapping_u16(widen_u64(bit) << 1);
+        l = wrapping_add(l, 1);
+    }
+    active_mask
+}

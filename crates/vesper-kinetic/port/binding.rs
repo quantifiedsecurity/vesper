@@ -136,6 +136,7 @@ const _: () = assert!(<crate::port::GjkError as Abi>::WORDS == 1);
 const _: () = assert!(<crate::port::LbvhError as Abi>::WORDS == 3);
 const _: () = assert!(<crate::port::SapError as Abi>::WORDS == 3);
 const _: () = assert!(<f64 as Abi>::WORDS == 1);
+const _: () = assert!(<u16 as Abi>::WORDS == 1);
 const _: () = assert!(<u32 as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
 const _: () = assert!(<u8 as Abi>::WORDS == 1);
@@ -198,12 +199,14 @@ unsafe extern "C" {
     fn vesper_kinetic_sap_pair_total(smin: *mut u64, smax: *mut u64, axis: i64, counts: *mut u64) -> i64;
     fn vesper_kinetic_sap_sortable(bits: i64) -> i64;
     fn vesper_kinetic_sap_write_pairs(order: *mut u64, smin: *mut u64, smax: *mut u64, axis: i64, counts: *mut u64, out: *mut u64, tk: *mut u64, novals: *mut u64, tv: *mut u64, hist: *mut u64) -> i64;
+    fn vesper_kinetic_simd_ground_portable(py: *mut u64, radius: *mut u64, wa: *mut u64, alpha: *mut u64, ground: i64, inv_h2: i64, out_y: *mut u64, out_corr: *mut u64) -> i64;
     fn vesper_kinetic_snapshot_body_record_encode(words: *mut u64, dst: *mut u64) -> i64;
     fn vesper_kinetic_snapshot_header_decode(bytes: *mut u64, meta: *mut u64, hash: *mut u64) -> i64;
     fn vesper_kinetic_snapshot_header_encode(tick: i64, active_bodies: i64, manifolds: i64, hash: *mut u64, dst: *mut u64) -> i64;
     fn vesper_kinetic_soft_substeps(substeps: i64, particles: *mut u64, prev: *mut u64, constraints: *mut u64, layer_off: *mut u64, layer_idx: *mut u64, params: *mut u64) -> i64;
     fn vesper_kinetic_tile_count_for_bodies(len: i64) -> i64;
     fn vesper_kinetic_tile_in_bounds(index: i64, len: i64) -> i64;
+    fn vesper_kinetic_world_apply_velocity_change(body: i64, body_count: i64, inv_mass: i64, vx: i64, vy: i64, vz: i64, dvx: i64, dvy: i64, dvz: i64, out_vel: *mut u64) -> i64;
     fn vesper_kinetic_world_contact_material_check(static_f: i64, dynamic_f: i64, restitution: i64) -> i64;
     fn vesper_kinetic_world_ground_in_reach(wi: i64, py: i64, radius: i64, ground_y: i64, margin: i64, sweep: i64) -> i64;
     fn vesper_kinetic_world_max_candidate_pairs(max_contacts: i64, body_count: i64) -> i64;
@@ -738,6 +741,15 @@ pub fn sap_write_pairs(order: &[u32], smin: &[u32], smax: &[u32], axis: u64, cou
     { let _ = raw; }
 }
 
+/// Calls `simd_ground_portable` of the Vesper library `kinetic` (`vesper_kinetic_simd_ground_portable`).
+pub fn simd_ground_portable(py: &[u32], radius: &[u32], wa: &[u32], alpha: &[u32], ground: u32, inv_h2: u32, out_y: &mut [u32], out_corr: &mut [u32]) -> u16 {
+    // SAFETY: `vesper_kinetic_simd_ground_portable` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(py, |view_py| vesper_port_abi::with_slice(radius, |view_radius| vesper_port_abi::with_slice(wa, |view_wa| vesper_port_abi::with_slice(alpha, |view_alpha| vesper_port_abi::with_slice_mut(out_y, |view_out_y| vesper_port_abi::with_slice_mut(out_corr, |view_out_corr| unsafe { vesper_kinetic_simd_ground_portable(view_py, view_radius, view_wa, view_alpha, ground as i64, inv_h2 as i64, view_out_y, view_out_corr) }))))));
+    raw as u16
+}
+
 /// Calls `snapshot_body_record_encode` of the Vesper library `kinetic` (`vesper_kinetic_snapshot_body_record_encode`).
 pub fn snapshot_body_record_encode(words: &[u32], dst: &mut [u8]) -> bool {
     // SAFETY: `vesper_kinetic_snapshot_body_record_encode` has exactly this signature in the export ABI; every
@@ -790,6 +802,15 @@ pub fn tile_in_bounds(index: u64, len: u64) -> bool {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_kinetic_tile_in_bounds(index as i64, len as i64) };
     raw != 0
+}
+
+/// Calls `world_apply_velocity_change` of the Vesper library `kinetic` (`vesper_kinetic_world_apply_velocity_change`).
+pub fn world_apply_velocity_change(body: u64, body_count: u64, inv_mass: u32, vx: u32, vy: u32, vz: u32, dvx: u32, dvy: u32, dvz: u32, out_vel: &mut [u32]) -> u8 {
+    // SAFETY: `vesper_kinetic_world_apply_velocity_change` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(out_vel, |view_out_vel| unsafe { vesper_kinetic_world_apply_velocity_change(body as i64, body_count as i64, inv_mass as i64, vx as i64, vy as i64, vz as i64, dvx as i64, dvy as i64, dvz as i64, view_out_vel) });
+    raw as u8
 }
 
 /// Calls `world_contact_material_check` of the Vesper library `kinetic` (`vesper_kinetic_world_contact_material_check`).
