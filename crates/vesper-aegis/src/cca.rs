@@ -312,27 +312,15 @@ fn cbor_text(out: &mut Vec<u8>, s: &str) {
 /// whose padding is all zero is cut to the digest length, so both
 /// encodings of one RIM normalize alike. Other values are returned whole.
 fn unpadded_measurement(m: &[u8], algo: RegisterHash) -> &[u8] {
-    let n = algo.len();
-    if m.len() == CCA_MAX_MEASUREMENT_LEN && n < m.len() && m[n..].iter().all(|&b| b == 0) {
-        &m[..n]
-    } else {
-        m
-    }
+    let n = crate::port_binding::cca_unpadded_measurement_len(m, algo.len() as u64) as usize;
+    &m[..n]
 }
 
 /// Compare a reported measurement with an expected digest. A register in
 /// the 64-byte encoding matches when it is the digest followed by zero
 /// padding; any nonzero padding byte is a mismatch.
 pub(crate) fn measurement_eq(reported: &[u8], expected: &[u8]) -> bool {
-    if reported.len() == expected.len() {
-        return ct_eq(reported, expected);
-    }
-    if reported.len() != CCA_MAX_MEASUREMENT_LEN || expected.len() > reported.len() {
-        return false;
-    }
-    let (digest, padding) = reported.split_at(expected.len());
-    let zeros = vec![0u8; padding.len()];
-    ct_eq(digest, expected) & ct_eq(padding, &zeros)
+    crate::port_binding::cca_measurement_eq(reported, expected)
 }
 
 /// The platform token profile (claim 265).
@@ -788,4 +776,158 @@ pub fn build_sign1(curve: Curve, payload: Vec<u8>, sign: impl FnOnce(&[u8]) -> V
     cbor_bytes(&mut out, &payload);
     cbor_bytes(&mut out, &sig);
     out
+}
+
+#[cfg(test)]
+mod port_differential {
+    use super::*;
+    use std::hint::black_box;
+    use vesper_bench::{BenchCase, Invocation, RunConfig, analyze_pairs, run_abba};
+
+    fn rust_unpadded_measurement(m: &[u8], algo: RegisterHash) -> &[u8] {
+        let n = algo.len();
+        if m.len() == CCA_MAX_MEASUREMENT_LEN && n < m.len() && m[n..].iter().all(|&b| b == 0) {
+            &m[..n]
+        } else {
+            m
+        }
+    }
+
+    fn rust_measurement_eq(reported: &[u8], expected: &[u8]) -> bool {
+        if reported.len() == expected.len() {
+            return ct_eq(reported, expected);
+        }
+        if reported.len() != CCA_MAX_MEASUREMENT_LEN || expected.len() > reported.len() {
+            return false;
+        }
+        let (digest, padding) = reported.split_at(expected.len());
+        let zeros = vec![0u8; padding.len()];
+        ct_eq(digest, expected) & ct_eq(padding, &zeros)
+    }
+
+    #[test]
+    fn cca_policy_matches_rust_reference() {
+        let algos = [
+            RegisterHash::Sha256,
+            RegisterHash::Sha384,
+            RegisterHash::Sha512,
+        ];
+        let mut padded_32 = [0u8; CCA_MAX_MEASUREMENT_LEN];
+        padded_32[..32].fill(0xAB);
+        let mut dirty_32 = padded_32;
+        dirty_32[63] = 1;
+        let short = [0xABu8; 32];
+        let full = [0xCDu8; CCA_MAX_MEASUREMENT_LEN];
+
+        for &algo in &algos {
+            for sample in [
+                &padded_32[..],
+                &dirty_32[..],
+                &short[..],
+                &full[..],
+                &[][..],
+            ] {
+                assert_eq!(
+                    unpadded_measurement(sample, algo),
+                    rust_unpadded_measurement(sample, algo)
+                );
+            }
+        }
+
+        let expected_32 = [0xABu8; 32];
+        let expected_48 = [0xABu8; 48];
+        let mut padded_48 = [0u8; CCA_MAX_MEASUREMENT_LEN];
+        padded_48[..48].fill(0xAB);
+        let mut bad_digest = padded_32;
+        bad_digest[0] ^= 1;
+
+        for rep in [
+            &padded_32[..],
+            &dirty_32[..],
+            &bad_digest[..],
+            &padded_48[..],
+            &short[..],
+            &full[..],
+            &[][..],
+        ] {
+            for exp in [&expected_32[..], &expected_48[..], &full[..], &[][..]] {
+                assert_eq!(measurement_eq(rep, exp), rust_measurement_eq(rep, exp));
+            }
+        }
+    }
+
+    struct Arm<F: FnMut() -> u64>(F);
+
+    impl<F: FnMut() -> u64> BenchCase for Arm<F> {
+        type Input = ();
+        type Output = u64;
+        type Error = ();
+        fn setup(&mut self, _: Invocation) -> Result<(), ()> {
+            Ok(())
+        }
+        fn run(&mut self, (): ()) -> Result<u64, ()> {
+            Ok((self.0)())
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark; run in release with --ignored --nocapture"]
+    fn abba_cca_policy() {
+        let rounds = 1_000u64;
+        let mut padded_32 = [0u8; CCA_MAX_MEASUREMENT_LEN];
+        padded_32[..32].fill(0xAB);
+        let expected_32 = [0xABu8; 32];
+
+        let rust_cycle = || {
+            let mut acc = 0u64;
+            for i in 0..rounds {
+                let algo = match i % 3 {
+                    0 => RegisterHash::Sha256,
+                    1 => RegisterHash::Sha384,
+                    _ => RegisterHash::Sha512,
+                };
+                acc ^= rust_unpadded_measurement(&padded_32, algo).len() as u64;
+                acc ^= u64::from(rust_measurement_eq(&padded_32, &expected_32));
+            }
+            acc
+        };
+        let port_cycle = || {
+            let mut acc = 0u64;
+            for i in 0..rounds {
+                let algo = match i % 3 {
+                    0 => RegisterHash::Sha256,
+                    1 => RegisterHash::Sha384,
+                    _ => RegisterHash::Sha512,
+                };
+                acc ^= unpadded_measurement(&padded_32, algo).len() as u64;
+                acc ^= u64::from(measurement_eq(&padded_32, &expected_32));
+            }
+            acc
+        };
+        assert_eq!(rust_cycle(), port_cycle());
+        let run = RunConfig {
+            epochs: 30,
+            warmup_epochs: 2,
+            operations_per_window: 8,
+            max_total_calls: 100_000,
+            max_elapsed_nanos: 600_000_000_000,
+            layout_seed: 1,
+        };
+        let bench = run_abba(
+            run,
+            &mut Arm(|| black_box(rust_cycle())),
+            &mut Arm(|| black_box(port_cycle())),
+        )
+        .expect("ABBA run");
+        let pairs = bench.pairs();
+        let analysis = analyze_pairs(pairs, 5_000).expect("analysis");
+        if let Some(i) = analysis.interval {
+            println!(
+                "cca_policy: 95% median interval of Vesper/Rust [{:.3}, {:.3}], {:?}",
+                i.lower.candidate_total() as f64 / i.lower.baseline_total() as f64,
+                i.upper.candidate_total() as f64 / i.upper.baseline_total() as f64,
+                analysis.decision
+            );
+        }
+    }
 }

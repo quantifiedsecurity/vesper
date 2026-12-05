@@ -117,11 +117,13 @@ unsafe extern "C" {
     fn vesper_aegis_amd_tcb_to_raw(is_turin: i64, fmc: i64, bootloader: i64, tee: i64, snp: i64, microcode: i64) -> i64;
     fn vesper_aegis_cbor_decode(b: *mut u64, w: *mut u64, st: *mut u64, fail: *mut u64) -> i64;
     fn vesper_aegis_cca_appraise(w: *mut u64, b: *mut u64, w_out: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_aegis_cca_measurement_eq(reported: *mut u64, expected: *mut u64) -> i64;
     fn vesper_aegis_cca_platform_claims(b: *mut u64, n: *mut u64, st: *mut u64, w: *mut u64, fail: *mut u64) -> i64;
     fn vesper_aegis_cca_platform_profile(b: *mut u64, n: *mut u64, st: *mut u64, fail: *mut u64) -> i64;
     fn vesper_aegis_cca_realm_claims(b: *mut u64, n: *mut u64, st: *mut u64, w: *mut u64, fail: *mut u64) -> i64;
     fn vesper_aegis_cca_realm_profile(b: *mut u64, n: *mut u64, st: *mut u64, fail: *mut u64) -> i64;
     fn vesper_aegis_cca_token_parse(b: *mut u64, s: *mut u64, n: *mut u64, st: *mut u64, w: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_aegis_cca_unpadded_measurement_len(m: *mut u64, algo_len: i64) -> i64;
     fn vesper_aegis_claims_wire_decode(b: *mut u64, w: *mut u64, fail: *mut u64) -> i64;
     fn vesper_aegis_corim_meta_parse(b: *mut u64, n: *mut u64, st: *mut u64, w: *mut u64, fail: *mut u64) -> i64;
     fn vesper_aegis_corim_parse(b: *mut u64, s: *mut u64, n: *mut u64, st: *mut u64, w: *mut u64, fail: *mut u64) -> i64;
@@ -292,6 +294,15 @@ pub fn cca_appraise(w: &[u64], b: &[u8], w_out: &mut [u64]) -> Result<(), AtErr>
     }
 }
 
+/// Calls `cca_measurement_eq` of the Vesper library `aegis` (`vesper_aegis_cca_measurement_eq`).
+pub fn cca_measurement_eq(reported: &[u8], expected: &[u8]) -> bool {
+    // SAFETY: `vesper_aegis_cca_measurement_eq` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(reported, |view_reported| vesper_port_abi::with_slice(expected, |view_expected| unsafe { vesper_aegis_cca_measurement_eq(view_reported, view_expected) }));
+    raw != 0
+}
+
 /// Calls `cca_platform_claims` of the Vesper library `aegis` (`vesper_aegis_cca_platform_claims`).
 pub fn cca_platform_claims(b: &[u8], n: &mut [u64], st: &mut [u64], w: &mut [u64]) -> Result<(), AErr> {
     let mut fail = [0u64; 6];
@@ -360,6 +371,15 @@ pub fn cca_token_parse(b: &[u8], s: &mut [u8], n: &mut [u64], st: &mut [u64], w:
         1 => Err(<AErr as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_aegis_cca_token_parse"),
     }
+}
+
+/// Calls `cca_unpadded_measurement_len` of the Vesper library `aegis` (`vesper_aegis_cca_unpadded_measurement_len`).
+pub fn cca_unpadded_measurement_len(m: &[u8], algo_len: u64) -> u64 {
+    // SAFETY: `vesper_aegis_cca_unpadded_measurement_len` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(m, |view_m| unsafe { vesper_aegis_cca_unpadded_measurement_len(view_m, algo_len as i64) });
+    raw as u64
 }
 
 /// Calls `claims_wire_decode` of the Vesper library `aegis` (`vesper_aegis_claims_wire_decode`).
