@@ -17,8 +17,8 @@
 use @vesper/ast::{
     Ast, ArgNode, AssocBindNode, AssocDeclNode, BoundNode, ClauseNode, ConfNode, EffectNode,
     EffectsNode, ExprNode, FnNode, GenericNode, ItemNode, ListRef, ParamNode, PatNode, StmtNode,
-    TraitNode, TraitRefNode, TypeNode, ast_clone_in_heap, expr_at, list_at, list_len, none, pat_at,
-    type_at
+    TraitNode, TraitRefNode, TypeNode, WhereNode, ast_clone_in_heap, expr_at, list_at, list_len,
+    none, pat_at, type_at
 };
 use @vesper/ast::dump::{dump_ast};
 use @vesper/ast::lower::{lower_source};
@@ -1052,6 +1052,38 @@ pub fn conformance_function_name(
     Option::Some(text)
 }
 
+// The conformance of `a` with parameters whose generated function is named
+// `function`, or `none()` (a scope or a plan reads its generics and where
+// clauses; a plain conformance's function has none).
+pub fn bounded_conformance_of(in a: Ast, in function: String) -> u32 {
+    for i in 0..a.m_items.len() {
+        let item = a.items.get_or(
+            idx_from_raw[ItemNode](u32_at(in a.m_items, i)),
+            ItemNode { kind: 0, node: 0 }
+        );
+        if item.kind != ITEM_CONFORMANCE {
+            continue;
+        }
+        let c = conf_at(in a, item.node);
+        if list_len(in a, c.generics) == 0 {
+            continue;
+        }
+        let r = trait_ref_node_at(in a, c.trait_ref);
+        for j in 0..list_len(in a, c.methods) {
+            let method = fn_at(in a, list_at(in a, c.methods, j));
+            match conformance_function_name(in a, c, r.name, method.name) {
+                Option::Some(text) => {
+                    if text == function {
+                        return item.node;
+                    }
+                },
+                Option::None => {},
+            }
+        }
+    }
+    none()
+}
+
 // The name of the stub of `method` of `trait_name` (`stub_name`).
 pub fn stub_function_name(in a: Ast, trait_name: u32, method: u32) -> String {
     let mut text = String::new();
@@ -1490,10 +1522,21 @@ pub fn pact_pass1_ast(in source: Str, in a: Ast, builtin_from: u64) -> Option[As
     // generic struct's) has no generated function here: a call that resolves to
     // one is left unanswered, which declines the function it is in.
     let mut kept = ChunkSeq::new[u32]();
+    let mut bounded_kept = ChunkSeq::new[u32]();
     for i in 0..conformances.len() {
         let id = u32_at(in conformances, i);
         if plain_conformance(in a, in traits, id) {
             kept.push(id);
+        } else if builtins
+            && u64_at(in conformance_at, i) >= builtin_from
+            && a.m_bounds.len() != 0
+            && bounded_conformance(in a, in traits, id)
+        {
+            // A bounded function of the module: its where clauses are bounds
+            // (the plan reads them from the conformance), and the traits they
+            // name get stubs.
+            kept.push(id);
+            bounded_kept.push(id);
         } else if !builtins || u64_at(in conformance_at, i) < builtin_from {
             return Option::None;
         }
@@ -1520,6 +1563,13 @@ pub fn pact_pass1_ast(in source: Str, in a: Ast, builtin_from: u64) -> Option[As
             return Option::None;
         }
         insert_by_name(in a, inout bound_traits, r.name);
+    }
+    for i in 0..bounded_kept.len() {
+        let c = conf_at(in a, u32_at(in bounded_kept, i));
+        for j in 0..list_len(in a, c.wheres) {
+            let wh = where_at(in a, list_at(in a, c.wheres, j));
+            insert_by_name(in a, inout bound_traits, trait_ref_node_at(in a, wh.trait_ref).name);
+        }
     }
     let mut scratch = String::new();
     let mut b = ast_clone_in_heap(in a, inout scratch);
@@ -1734,6 +1784,65 @@ fn plain_conformance(in a: Ast, in traits: ChunkSeq[u32], id: u32) -> bool {
     if list_len(in a, c.generics) != 0 || list_len(in a, c.wheres) != 0 {
         return false;
     }
+    conformance_functions_plain(in a, in traits, id)
+}
+
+// Whether `id` is a conformance with parameters the first pass module can
+// generate: each where clause bounds one of its parameters by a trait of the
+// module (no arguments), and its methods are as `plain_conformance`'s.
+fn bounded_conformance(in a: Ast, in traits: ChunkSeq[u32], id: u32) -> bool {
+    let c = conf_at(in a, id);
+    if list_len(in a, c.generics) == 0 {
+        return false;
+    }
+    for i in 0..list_len(in a, c.wheres) {
+        let wh = where_at(in a, list_at(in a, c.wheres, i));
+        let t = type_at(in a, wh.ty);
+        if t.kind != TYPE_NAMED || list_len(in a, t.b) != 0 {
+            return false;
+        }
+        let mut is_param = false;
+        for g in 0..list_len(in a, c.generics) {
+            if generic_node_at(in a, list_at(in a, c.generics, g)).name == t.a {
+                is_param = true;
+            }
+        }
+        let r = trait_ref_node_at(in a, wh.trait_ref);
+        if !is_param
+            || r.package != none()
+            || list_len(in a, r.args) != 0
+            || find_trait(in a, in traits, r.name) == none()
+        {
+            return false;
+        }
+    }
+    conformance_functions_plain(in a, in traits, id)
+}
+
+fn where_at(in a: Ast, id: u32) -> WhereNode {
+    a.wheres.get_or(
+        idx_from_raw[WhereNode](id),
+        WhereNode { ty: none(), trait_ref: none(), start: 0, end: 0 }
+    )
+}
+
+fn generic_node_at(in a: Ast, id: u32) -> GenericNode {
+    a.generics
+        .get_or(idx_from_raw[GenericNode](id), GenericNode { name: none(), bound: 0, row: false })
+}
+
+fn trait_ref_node_at(in a: Ast, id: u32) -> TraitRefNode {
+    a.trait_refs.get_or(
+        idx_from_raw[TraitRefNode](id),
+        TraitRefNode { package: none(), name: none(), args: 0, start: 0, end: 0 }
+    )
+}
+
+// The shared tail of `plain_conformance` and `bounded_conformance`: the trait
+// is local and non-generic, its bindings match, the self type has a key, and
+// each method has a body, no method generics, and is declared by the trait.
+fn conformance_functions_plain(in a: Ast, in traits: ChunkSeq[u32], id: u32) -> bool {
+    let c = conf_at(in a, id);
     let r = a.trait_refs.get_or(
         idx_from_raw[TraitRefNode](c.trait_ref),
         TraitRefNode { package: none(), name: none(), args: 0, start: 0, end: 0 }

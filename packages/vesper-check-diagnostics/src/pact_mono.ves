@@ -12,8 +12,8 @@
 // other module answers `None`, which declines it as before.
 
 use @vesper/ast::{
-    Ast, ListRef, BoundNode, ExprNode, GenericNode, ItemNode, TraitRefNode, TypeNode, expr_at,
-    list_at, list_len, none
+    Ast, ListRef, BoundNode, ConfNode, ExprNode, GenericNode, ItemNode, TraitRefNode, TypeNode,
+    WhereNode, expr_at, list_at, list_len, none, type_at
 };
 use @vesper/check-collect::{name_text};
 use @vesper/check-core-typing::exprs::{
@@ -26,7 +26,7 @@ use @vesper/check-data::util::{add, n32, put_text_words, u32_at, u64_at, w};
 use @vesper/check-pact::{MonoPlan, session_is_ok, session_mono_plan, session_open};
 use @vesper/check-world::{pact_session_input_words_of};
 use @vesper-std/arena::{idx_from_raw};
-use self::pact_ast::{InstancePlan, fn_at, instance_plan_new};
+use self::pact_ast::{InstancePlan, bounded_conformance_of, fn_at, instance_plan_new};
 
 // `ItemNode::kind`.
 const ITEM_FN: u8 = 2;
@@ -324,18 +324,54 @@ fn function_value_used(in a: Ast, in fns: ChunkSeq[u32]) -> bool {
     false
 }
 
-// A bound of `original` owned by the function named `owner`: `NONE32` for
-// none; `found` receives the number of bounds seen so far.
-fn owner_bounds(in original: Ast, in owner: String) -> ChunkSeq[u32] {
-    let mut ids = ChunkSeq::new[u32]();
+// A bound on a type parameter of a function: the parameter's name and the
+// trait reference of `original` that bounds it.
+copy struct OwnedBound {
+    param: u32,
+    trait_ref: u32
+}
+
+// The bounds of the function named `owner`: its `trait_bounds` in `original`,
+// or, for a function generated from a conformance with parameters, the where
+// clauses that bound a parameter (`fe.bounds` of the generated name).
+fn owner_bounds(in original: Ast, in owner: String) -> ChunkSeq[OwnedBound] {
+    let mut found = ChunkSeq::new[OwnedBound]();
     for i in 0..original.m_bounds.len() {
         let id = u32_at(in original.m_bounds, i);
         let b = bound_at(in original, id);
         if name_text(in original, b.owner) == owner {
-            ids.push(id);
+            found.push(OwnedBound { param: b.param, trait_ref: b.trait_ref });
         }
     }
-    ids
+    let conformance = bounded_conformance_of(in original, owner);
+    if conformance != none() {
+        let c = original.confs.get_or(
+            idx_from_raw[ConfNode](conformance),
+            ConfNode {
+                model: none(),
+                public: false,
+                generics: 0,
+                trait_ref: none(),
+                self_ty: none(),
+                wheres: 0,
+                assoc: 0,
+                methods: 0,
+                start: 0,
+                end: 0
+            }
+        );
+        for k in 0..list_len(in original, c.wheres) {
+            let wh = original.wheres.get_or(
+                idx_from_raw[WhereNode](list_at(in original, c.wheres, k)),
+                WhereNode { ty: none(), trait_ref: none(), start: 0, end: 0 }
+            );
+            found.push(OwnedBound {
+                param: type_at(in original, wh.ty).a,
+                trait_ref: wh.trait_ref
+            });
+        }
+    }
+    found
 }
 
 // ---------------------------------------------------------------- the plan
@@ -376,7 +412,7 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast) -> Option[ChunkSeq[u8]] {
             body.push(if generic.row { 1 } else { 0 });
             let mut mine = ChunkSeq::new[u32]();
             for k in 0..owned.len() {
-                let b = bound_at(in original, u32_at(in owned, k));
+                let b = owned.try_get(k).unwrap_or(OwnedBound { param: none(), trait_ref: none() });
                 if name_text(in original, b.param) == generic_name {
                     mine.push(b.trait_ref);
                 }
@@ -395,7 +431,7 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast) -> Option[ChunkSeq[u8]] {
         }
         // Every bound must be on a generic of its function.
         for k in 0..owned.len() {
-            let b = bound_at(in original, u32_at(in owned, k));
+            let b = owned.try_get(k).unwrap_or(OwnedBound { param: none(), trait_ref: none() });
             let mut on_generic = false;
             for g in 0..count {
                 let generic = generic_at(in a, list_at(in a, f.generics, g));
@@ -412,7 +448,7 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast) -> Option[ChunkSeq[u8]] {
         // The non-`dyn` bounds, in declaration order: trait, bounded type.
         body.push(owned.len());
         for k in 0..owned.len() {
-            let b = bound_at(in original, u32_at(in owned, k));
+            let b = owned.try_get(k).unwrap_or(OwnedBound { param: none(), trait_ref: none() });
             let tr = trait_ref_at(in original, b.trait_ref);
             let trait_name = name_text(in original, tr.name);
             let trait_word = enc_name(inout e, trait_name.as_bytes());

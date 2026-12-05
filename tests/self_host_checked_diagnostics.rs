@@ -3414,6 +3414,14 @@ const BUILTIN_TRAIT_SOURCES: &[&str] = &[
     "trait Ord { fn cmp(in self, in other: Self) -> bool; } impl Ord for u64 { fn cmp(in self, in other: u64) -> bool { true } } fn main() -> bool { let x: u64 = 3; x.cmp(4) }",
     "enum Ordering { Less, More } fn main() -> i64 { 0 }",
     "copy struct P { a: i64 } impl Ord for P {} fn same(in p: P, in q: P) -> bool { match Ord::cmp(p, q) { Equal => true, _ => false } } fn main() -> bool { let p = P { a: 1 }; same(p, p) }",
+    "fn same[T: mod copy](in a: T, in b: T) -> bool where T: Eq { a.eq(b) } fn main() -> bool { same((1, 2), (1, 2)) }",
+    "fn lt[T: mod copy](in a: T, in b: T) -> bool where T: Ord { match a.cmp(b) { Less => true, _ => false } } fn main() -> bool { lt((1, true, 3), (1, true, 4)) }",
+    "fn lt[T: mod copy](in a: T, in b: T) -> bool where T: Ord { match a.cmp(b) { Less => true, _ => false } } fn main() -> bool { lt((1, 2.0), (1, 3.0)) }",
+    "fn digest[T: mod copy](in x: T) -> u64 where T: Hash { x.hash() } fn main() -> u64 { digest(((1, 2), 3)) }",
+    "fn digest[T: mod copy](in x: T) -> u64 where T: Hash { x.hash() } fn main() -> u64 { digest((1, 2, 3, 4)) } fn bad() -> u64 { true }",
+    "copy struct P { a: i64 } impl Ord for P {} fn lt[T: mod copy](in a: T, in b: T) -> bool where T: Ord { match a.cmp(b) { Less => true, _ => false } } fn main() -> bool { lt((P { a: 1 }, 2), (P { a: 1 }, 3)) }",
+    "fn digest[T: mod copy](in x: T) -> u64 where T: Hash { x.hash() } fn main() -> u64 { let t = (1, 2); wrapping_add(digest(7), t.hash()) }",
+    "fn same[T: mod copy](in a: T, in b: T) -> bool where T: Eq { a.eq(b) } fn main() -> bool { same((1, 2), (1, true)) }",
     "fn main() -> i64 { let s = \"Ord::cmp\"; 0 }",
     "fn main() -> i64 { 0 }",
 ];
@@ -3476,8 +3484,9 @@ fn builtin_trait_fixtures_match_rust_or_decline() {
     );
 }
 
-/// `max` and `sorted`: bounds over the builtin `Ord` and a derived conformance.
-const MIN_BOUNDED_FIXTURES_CERTIFIED: usize = 2;
+/// `max`, `sorted` and `hash`: bounds over the builtin traits, a derived
+/// conformance, and the tuples' generic conformances.
+const MIN_BOUNDED_FIXTURES_CERTIFIED: usize = 3;
 
 /// `derive_field`, `derive_nested` and `derive_shape`.
 const MIN_DERIVE_REJECTS_MATCHED: usize = 3;
