@@ -262,6 +262,9 @@ built once, in the exec configuration, and forwarded by `vesper_exec_object`
 it there, and the binary and tests need it in the target configuration, so
 before #5901 "Test all targets" compiled it twice, one after the other: the
 18 GiB local budget fits one 12 GiB action at a time.
+The divergent `hybrid_driver` object, a second such compile that no test reads, is
+tagged `hybrid_tests` and built by `//crates/vesper-hybrid:divergent_objects_build`
+in "Hybrid driver tests", so "Test all targets" does not build it (#5905).
 
 The Lean/Logos replay tests include `lean4lean_*42`, `logos42_acceptance`,
 `oracle42_acceptance`, `resource_oracle42` (those three in
