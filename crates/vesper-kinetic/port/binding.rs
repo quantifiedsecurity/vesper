@@ -204,8 +204,11 @@ unsafe extern "C" {
     fn vesper_kinetic_soft_substeps(substeps: i64, particles: *mut u64, prev: *mut u64, constraints: *mut u64, layer_off: *mut u64, layer_idx: *mut u64, params: *mut u64) -> i64;
     fn vesper_kinetic_tile_count_for_bodies(len: i64) -> i64;
     fn vesper_kinetic_tile_in_bounds(index: i64, len: i64) -> i64;
+    fn vesper_kinetic_world_contact_material_check(static_f: i64, dynamic_f: i64, restitution: i64) -> i64;
     fn vesper_kinetic_world_ground_in_reach(wi: i64, py: i64, radius: i64, ground_y: i64, margin: i64, sweep: i64) -> i64;
+    fn vesper_kinetic_world_max_candidate_pairs(max_contacts: i64, body_count: i64) -> i64;
     fn vesper_kinetic_world_pair_can_collide(wi: i64, wj: i64, mask_i: i64, mask_j: i64) -> i64;
+    fn vesper_kinetic_world_pair_dist_in_reach(pix: i64, piy: i64, piz: i64, pjx: i64, pjy: i64, pjz: i64, ri: i64, rj: i64, margin: i64, si: i64, sj: i64) -> i64;
     fn vesper_kinetic_world_scratch_bytes(bodies: i64, contacts: i64) -> i64;
     fn vesper_kinetic_world_solver_threads_ok(threads: i64) -> i64;
     fn vesper_kinetic_world_substeps(substeps: i64, bodies: *mut u64, jf: *mut u64, ju: *mut u64, contacts: *mut u64, layer_off: *mut u64, layer_idx: *mut u64, params: *mut u64, state: *mut u64, prev: *mut u64) -> i64;
@@ -789,6 +792,15 @@ pub fn tile_in_bounds(index: u64, len: u64) -> bool {
     raw != 0
 }
 
+/// Calls `world_contact_material_check` of the Vesper library `kinetic` (`vesper_kinetic_world_contact_material_check`).
+pub fn world_contact_material_check(static_f: u32, dynamic_f: u32, restitution: u32) -> u8 {
+    // SAFETY: `vesper_kinetic_world_contact_material_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_world_contact_material_check(static_f as i64, dynamic_f as i64, restitution as i64) };
+    raw as u8
+}
+
 /// Calls `world_ground_in_reach` of the Vesper library `kinetic` (`vesper_kinetic_world_ground_in_reach`).
 pub fn world_ground_in_reach(wi: u32, py: u32, radius: u32, ground_y: u32, margin: u32, sweep: u32) -> bool {
     // SAFETY: `vesper_kinetic_world_ground_in_reach` has exactly this signature in the export ABI; every
@@ -798,12 +810,30 @@ pub fn world_ground_in_reach(wi: u32, py: u32, radius: u32, ground_y: u32, margi
     raw != 0
 }
 
+/// Calls `world_max_candidate_pairs` of the Vesper library `kinetic` (`vesper_kinetic_world_max_candidate_pairs`).
+pub fn world_max_candidate_pairs(max_contacts: u64, body_count: u64) -> u64 {
+    // SAFETY: `vesper_kinetic_world_max_candidate_pairs` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_world_max_candidate_pairs(max_contacts as i64, body_count as i64) };
+    raw as u64
+}
+
 /// Calls `world_pair_can_collide` of the Vesper library `kinetic` (`vesper_kinetic_world_pair_can_collide`).
 pub fn world_pair_can_collide(wi: u32, wj: u32, mask_i: u32, mask_j: u32) -> bool {
     // SAFETY: `vesper_kinetic_world_pair_can_collide` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_kinetic_world_pair_can_collide(wi as i64, wj as i64, mask_i as i64, mask_j as i64) };
+    raw != 0
+}
+
+/// Calls `world_pair_dist_in_reach` of the Vesper library `kinetic` (`vesper_kinetic_world_pair_dist_in_reach`).
+pub fn world_pair_dist_in_reach(pix: u32, piy: u32, piz: u32, pjx: u32, pjy: u32, pjz: u32, ri: u32, rj: u32, margin: u32, si: u32, sj: u32) -> bool {
+    // SAFETY: `vesper_kinetic_world_pair_dist_in_reach` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_world_pair_dist_in_reach(pix as i64, piy as i64, piz as i64, pjx as i64, pjy as i64, pjz as i64, ri as i64, rj as i64, margin as i64, si as i64, sj as i64) };
     raw != 0
 }
 

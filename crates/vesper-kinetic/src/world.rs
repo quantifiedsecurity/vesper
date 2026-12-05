@@ -873,6 +873,15 @@ impl World {
     /// The most candidate pairs a step's AABB broadphase may report (`4 ·
     /// max_contacts + bodies`), for sizing a [`PairBackend`].
     pub fn max_candidate_pairs(&self) -> usize {
+        #[cfg(vesper_port)]
+        {
+            usize::try_from(crate::port::world_max_candidate_pairs(
+                self.config.max_contacts as u64,
+                self.bodies.len() as u64,
+            ))
+            .unwrap_or(usize::MAX)
+        }
+        #[cfg(not(vesper_port))]
         self.config
             .max_contacts
             .saturating_mul(4)
@@ -886,19 +895,35 @@ impl World {
 
     /// Set friction and restitution for every contact.
     pub fn set_contact_material(&mut self, material: ContactMaterial) -> Result<(), StepError> {
-        let ContactMaterial {
-            static_friction,
-            dynamic_friction,
-            restitution,
-        } = material;
-        if !(finite(static_friction) && static_friction >= 0.0) {
-            return Err(StepError::InvalidMaterial("static_friction must be >= 0"));
+        #[cfg(vesper_port)]
+        {
+            match crate::port::world_contact_material_check(
+                material.static_friction.to_bits(),
+                material.dynamic_friction.to_bits(),
+                material.restitution.to_bits(),
+            ) {
+                0 => {}
+                1 => return Err(StepError::InvalidMaterial("static_friction must be >= 0")),
+                2 => return Err(StepError::InvalidMaterial("dynamic_friction must be >= 0")),
+                _ => return Err(StepError::InvalidMaterial("restitution must be in [0, 1]")),
+            }
         }
-        if !(finite(dynamic_friction) && dynamic_friction >= 0.0) {
-            return Err(StepError::InvalidMaterial("dynamic_friction must be >= 0"));
-        }
-        if !(finite(restitution) && (0.0..=1.0).contains(&restitution)) {
-            return Err(StepError::InvalidMaterial("restitution must be in [0, 1]"));
+        #[cfg(not(vesper_port))]
+        {
+            let ContactMaterial {
+                static_friction,
+                dynamic_friction,
+                restitution,
+            } = material;
+            if !(finite(static_friction) && static_friction >= 0.0) {
+                return Err(StepError::InvalidMaterial("static_friction must be >= 0"));
+            }
+            if !(finite(dynamic_friction) && dynamic_friction >= 0.0) {
+                return Err(StepError::InvalidMaterial("dynamic_friction must be >= 0"));
+            }
+            if !(finite(restitution) && (0.0..=1.0).contains(&restitution)) {
+                return Err(StepError::InvalidMaterial("restitution must be in [0, 1]"));
+            }
         }
         self.material = material;
         Ok(())
@@ -1006,19 +1031,38 @@ impl World {
         }
         let pi = self.bodies.pos(i);
         let pj = self.bodies.pos(j);
-        let d = [
-            det::sub(pi[0], pj[0]),
-            det::sub(pi[1], pj[1]),
-            det::sub(pi[2], pj[2]),
-        ];
-        let reach = det::add(
-            det::add(
-                det::add(self.radius(i), self.radius(j)),
-                self.config.contact_margin,
-            ),
-            det::add(self.sweep[i], self.sweep[j]),
-        );
-        det::dot(d, d) < det::mul(reach, reach)
+        #[cfg(vesper_port)]
+        {
+            crate::port::world_pair_dist_in_reach(
+                pi[0].to_bits(),
+                pi[1].to_bits(),
+                pi[2].to_bits(),
+                pj[0].to_bits(),
+                pj[1].to_bits(),
+                pj[2].to_bits(),
+                self.radius(i).to_bits(),
+                self.radius(j).to_bits(),
+                self.config.contact_margin.to_bits(),
+                self.sweep[i].to_bits(),
+                self.sweep[j].to_bits(),
+            )
+        }
+        #[cfg(not(vesper_port))]
+        {
+            let d = [
+                det::sub(pi[0], pj[0]),
+                det::sub(pi[1], pj[1]),
+                det::sub(pi[2], pj[2]),
+            ];
+            let reach = det::add(
+                det::add(
+                    det::add(self.radius(i), self.radius(j)),
+                    self.config.contact_margin,
+                ),
+                det::add(self.sweep[i], self.sweep[j]),
+            );
+            det::dot(d, d) < det::mul(reach, reach)
+        }
     }
 
     fn ground_in_reach(&self, i: usize) -> bool {
