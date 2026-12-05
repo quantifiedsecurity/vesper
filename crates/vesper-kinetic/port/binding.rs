@@ -208,9 +208,11 @@ unsafe extern "C" {
     fn vesper_kinetic_tile_count_for_bodies(len: i64) -> i64;
     fn vesper_kinetic_tile_in_bounds(index: i64, len: i64) -> i64;
     fn vesper_kinetic_world_apply_velocity_change(body: i64, body_count: i64, inv_mass: i64, vx: i64, vy: i64, vz: i64, dvx: i64, dvy: i64, dvz: i64, out_vel: *mut u64) -> i64;
+    fn vesper_kinetic_world_body_check(pv: *mut u64, inv_mass: i64, compliance_alpha: i64, collider_id: i64, collider_count: i64) -> i64;
     fn vesper_kinetic_world_config_check(dt: i64, substeps: i64, gravity: *mut u64, grid_origin: *mut u64, has_ground_y: i64, ground_y: i64, cell_size: i64, contact_margin: i64, body_count: i64, radii: *mut u64) -> i64;
     fn vesper_kinetic_world_contact_material_check(static_f: i64, dynamic_f: i64, restitution: i64) -> i64;
     fn vesper_kinetic_world_ground_in_reach(wi: i64, py: i64, radius: i64, ground_y: i64, margin: i64, sweep: i64) -> i64;
+    fn vesper_kinetic_world_joint_check(a: i64, b: i64, rest_length: i64, compliance: i64, body_count: i64) -> i64;
     fn vesper_kinetic_world_max_candidate_pairs(max_contacts: i64, body_count: i64) -> i64;
     fn vesper_kinetic_world_pair_can_collide(wi: i64, wj: i64, mask_i: i64, mask_j: i64) -> i64;
     fn vesper_kinetic_world_pair_dist_in_reach(pix: i64, piy: i64, piz: i64, pjx: i64, pjy: i64, pjz: i64, ri: i64, rj: i64, margin: i64, si: i64, sj: i64) -> i64;
@@ -824,6 +826,15 @@ pub fn world_apply_velocity_change(body: u64, body_count: u64, inv_mass: u32, vx
     raw as u8
 }
 
+/// Calls `world_body_check` of the Vesper library `kinetic` (`vesper_kinetic_world_body_check`).
+pub fn world_body_check(pv: &[u32], inv_mass: u32, compliance_alpha: u32, collider_id: u32, collider_count: u64) -> u8 {
+    // SAFETY: `vesper_kinetic_world_body_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(pv, |view_pv| unsafe { vesper_kinetic_world_body_check(view_pv, inv_mass as i64, compliance_alpha as i64, collider_id as i64, collider_count as i64) });
+    raw as u8
+}
+
 /// Calls `world_config_check` of the Vesper library `kinetic` (`vesper_kinetic_world_config_check`).
 pub fn world_config_check(dt: u32, substeps: u32, gravity: &[u32], grid_origin: &[u32], has_ground_y: bool, ground_y: u32, cell_size: u32, contact_margin: u32, body_count: u64, radii: &[u32]) -> u8 {
     // SAFETY: `vesper_kinetic_world_config_check` has exactly this signature in the export ABI; every
@@ -849,6 +860,15 @@ pub fn world_ground_in_reach(wi: u32, py: u32, radius: u32, ground_y: u32, margi
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_kinetic_world_ground_in_reach(wi as i64, py as i64, radius as i64, ground_y as i64, margin as i64, sweep as i64) };
     raw != 0
+}
+
+/// Calls `world_joint_check` of the Vesper library `kinetic` (`vesper_kinetic_world_joint_check`).
+pub fn world_joint_check(a: u32, b: u32, rest_length: u32, compliance: u32, body_count: u64) -> u8 {
+    // SAFETY: `vesper_kinetic_world_joint_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_world_joint_check(a as i64, b as i64, rest_length as i64, compliance as i64, body_count as i64) };
+    raw as u8
 }
 
 /// Calls `world_max_candidate_pairs` of the Vesper library `kinetic` (`vesper_kinetic_world_max_candidate_pairs`).

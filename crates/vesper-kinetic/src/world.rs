@@ -554,6 +554,7 @@ struct LbvhScratch {
     max_pairs: usize,
 }
 
+#[cfg(not(vesper_port))]
 fn finite(v: f32) -> bool {
     v.is_finite()
 }
@@ -658,53 +659,133 @@ impl World {
             }
         }
         for (i, b) in bodies.iter().enumerate() {
-            if !b.pos.iter().chain(&b.vel).all(|v| finite(*v)) {
-                return Err(StepError::InvalidBody {
-                    body: i,
-                    field: "position or velocity",
-                });
+            #[cfg(vesper_port)]
+            {
+                let pv = [
+                    b.pos[0].to_bits(),
+                    b.pos[1].to_bits(),
+                    b.pos[2].to_bits(),
+                    b.vel[0].to_bits(),
+                    b.vel[1].to_bits(),
+                    b.vel[2].to_bits(),
+                ];
+                match crate::port::world_body_check(
+                    &pv,
+                    b.inv_mass.to_bits(),
+                    b.compliance_alpha.to_bits(),
+                    b.collider_asset_id,
+                    colliders.len() as u64,
+                ) {
+                    0 => {}
+                    1 => {
+                        return Err(StepError::InvalidBody {
+                            body: i,
+                            field: "position or velocity",
+                        });
+                    }
+                    2 => {
+                        return Err(StepError::InvalidBody {
+                            body: i,
+                            field: "inv_mass",
+                        });
+                    }
+                    3 => {
+                        return Err(StepError::InvalidBody {
+                            body: i,
+                            field: "compliance_alpha",
+                        });
+                    }
+                    _ => {
+                        return Err(StepError::UnknownCollider {
+                            body: i,
+                            collider: b.collider_asset_id,
+                        });
+                    }
+                }
             }
-            if !(finite(b.inv_mass) && b.inv_mass >= 0.0) {
-                return Err(StepError::InvalidBody {
-                    body: i,
-                    field: "inv_mass",
-                });
-            }
-            if !(finite(b.compliance_alpha) && b.compliance_alpha >= 0.0) {
-                return Err(StepError::InvalidBody {
-                    body: i,
-                    field: "compliance_alpha",
-                });
-            }
-            if b.collider_asset_id as usize >= colliders.len() {
-                return Err(StepError::UnknownCollider {
-                    body: i,
-                    collider: b.collider_asset_id,
-                });
+            #[cfg(not(vesper_port))]
+            {
+                if !b.pos.iter().chain(&b.vel).all(|v| finite(*v)) {
+                    return Err(StepError::InvalidBody {
+                        body: i,
+                        field: "position or velocity",
+                    });
+                }
+                if !(finite(b.inv_mass) && b.inv_mass >= 0.0) {
+                    return Err(StepError::InvalidBody {
+                        body: i,
+                        field: "inv_mass",
+                    });
+                }
+                if !(finite(b.compliance_alpha) && b.compliance_alpha >= 0.0) {
+                    return Err(StepError::InvalidBody {
+                        body: i,
+                        field: "compliance_alpha",
+                    });
+                }
+                if b.collider_asset_id as usize >= colliders.len() {
+                    return Err(StepError::UnknownCollider {
+                        body: i,
+                        collider: b.collider_asset_id,
+                    });
+                }
             }
         }
         for (j, joint) in joints.iter().enumerate() {
-            if joint.a as usize >= bodies.len() || joint.b as usize >= bodies.len() {
-                return Err(StepError::InvalidJoint {
-                    joint: j,
-                    reason: "unknown body",
-                });
-            }
-            if joint.a == joint.b {
-                return Err(StepError::InvalidJoint {
-                    joint: j,
-                    reason: "links a body to itself",
-                });
-            }
-            if !(finite(joint.rest_length)
-                && joint.rest_length >= 0.0
-                && finite(joint.compliance)
-                && joint.compliance >= 0.0)
+            #[cfg(vesper_port)]
             {
-                return Err(StepError::InvalidJoint {
-                    joint: j,
-                    reason: "rest length and compliance must be finite and >= 0",
-                });
+                match crate::port::world_joint_check(
+                    joint.a,
+                    joint.b,
+                    joint.rest_length.to_bits(),
+                    joint.compliance.to_bits(),
+                    bodies.len() as u64,
+                ) {
+                    0 => {}
+                    1 => {
+                        return Err(StepError::InvalidJoint {
+                            joint: j,
+                            reason: "unknown body",
+                        });
+                    }
+                    2 => {
+                        return Err(StepError::InvalidJoint {
+                            joint: j,
+                            reason: "links a body to itself",
+                        });
+                    }
+                    _ => {
+                        return Err(StepError::InvalidJoint {
+                            joint: j,
+                            reason: "rest length and compliance must be finite and >= 0",
+                        });
+                    }
+                }
+            }
+            #[cfg(not(vesper_port))]
+            {
+                if joint.a as usize >= bodies.len() || joint.b as usize >= bodies.len() {
+                    return Err(StepError::InvalidJoint {
+                        joint: j,
+                        reason: "unknown body",
+                    });
+                }
+                if joint.a == joint.b {
+                    return Err(StepError::InvalidJoint {
+                        joint: j,
+                        reason: "links a body to itself",
+                    });
+                }
+                if !(finite(joint.rest_length)
+                    && joint.rest_length >= 0.0
+                    && finite(joint.compliance)
+                    && joint.compliance >= 0.0)
+                {
+                    return Err(StepError::InvalidJoint {
+                        joint: j,
+                        reason: "rest length and compliance must be finite and >= 0",
+                    });
+                }
             }
         }
         let constraint_capacity = joints
