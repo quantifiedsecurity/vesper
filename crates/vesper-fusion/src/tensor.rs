@@ -190,6 +190,10 @@ const T_HEAD_OTHER: u64 = 18;
 const T_LEN_OK: u64 = 0;
 const T_LEN_ERR_SHAPE: u64 = 2;
 const T_LEN_ERR_NOT_TENSOR: u64 = 4;
+const T_RMS_OK: u64 = 0;
+const T_RMS_ERR_SHAPE: u64 = 1;
+const T_RMS_STATUS_SHIFT: u64 = 32;
+const T_RMS_BITS_MASK: u64 = 0xFFFF_FFFF;
 
 /// A vector value.
 #[derive(Clone, Debug, PartialEq)]
@@ -1224,10 +1228,9 @@ impl<'a> FusedEval<'a> {
                 // extraction because `QView` is cheaper).
                 self.row.resize(m.cols(), 0.0);
                 m.dequantize_row(i, &mut self.row)?;
-                let mut sum = 0.0f32;
-                for (w, x) in self.row.iter().zip(x.f32()?) {
-                    sum += w * x;
-                }
+                let row_bits = f32_bits_vec(&self.row);
+                let x_bits = f32_bits_vec(x.f32()?);
+                let sum = f32::from_bits(crate::binding::fusion_tensor_dot_f32(&row_bits, &x_bits));
                 lane_f(sum)
             }
             ctor::E_ACT => {
@@ -1262,28 +1265,28 @@ fn rms_matvec(
     eps: f32,
     row: &mut Vec<f32>,
 ) -> Result<Vec<f32>, Error> {
-    if x.is_empty() || x.len() != w.len() || x.len() != m.cols() {
+    if x.len() != m.cols() {
         return Err(Error::Shape("rms_matvec lengths"));
     }
-    if !(eps.is_finite() && eps > 0.0) {
-        return Err(Error::Parameter("rms_norm epsilon"));
+    let xb = f32_bits_vec(x);
+    let wb = f32_bits_vec(w);
+    let mut wx_bits = vec![0u32; x.len()];
+    let packed = crate::binding::fusion_tensor_rms_prepare(&xb, &wb, eps.to_bits(), &mut wx_bits);
+    let status = packed >> T_RMS_STATUS_SHIFT;
+    if status != T_RMS_OK {
+        return Err(if status == T_RMS_ERR_SHAPE {
+            Error::Shape("rms_matvec lengths")
+        } else {
+            Error::Parameter("rms_norm epsilon")
+        });
     }
-    let mut ss = 0.0f32;
-    for v in x {
-        ss += v * v;
-    }
-    ss /= x.len() as f32;
-    ss += eps;
-    let inv = 1.0 / ss.sqrt();
-    let wx: Vec<f32> = w.iter().zip(x).map(|(w, x)| w * x).collect();
+    let inv = f32::from_bits((packed & T_RMS_BITS_MASK) as u32);
     row.resize(m.cols(), 0.0);
     let mut out = Vec::with_capacity(m.rows());
     for r in 0..m.rows() {
         m.dequantize_row(r, row)?;
-        let mut sum = 0.0f32;
-        for (a, b) in row.iter().zip(&wx) {
-            sum += a * b;
-        }
+        let row_bits = f32_bits_vec(row);
+        let sum = f32::from_bits(crate::binding::fusion_tensor_dot_f32(&row_bits, &wx_bits));
         out.push(inv * sum);
     }
     Ok(out)
@@ -1573,5 +1576,122 @@ mod port_differential {
             pairs.push(format!("{}:{}", a1 + a2, b1 + b2));
         }
         println!("flip-gate pairs tensor_binary_f32 {}", pairs.join(" "));
+    }
+
+    fn reference_rms_prepare(x: &[f32], w: &[f32], eps: f32) -> Result<(f32, Vec<f32>), Error> {
+        if x.is_empty() || x.len() != w.len() {
+            return Err(Error::Shape("rms_matvec lengths"));
+        }
+        if !(eps.is_finite() && eps > 0.0) {
+            return Err(Error::Parameter("rms_norm epsilon"));
+        }
+        let mut ss = 0.0f32;
+        for v in x {
+            ss += v * v;
+        }
+        ss /= x.len() as f32;
+        ss += eps;
+        let inv = 1.0 / ss.sqrt();
+        let wx = w.iter().zip(x).map(|(w, x)| w * x).collect();
+        Ok((inv, wx))
+    }
+
+    fn reference_dot_f32(a: &[f32], b: &[f32]) -> f32 {
+        let mut sum = 0.0f32;
+        for (x, y) in a.iter().zip(b) {
+            sum += x * y;
+        }
+        sum
+    }
+
+    fn same_f32(a: f32, b: f32) -> bool {
+        (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits()
+    }
+
+    #[test]
+    fn rms_prepare_and_dot_match_rust_bit_for_bit() {
+        let mut rng = Rng(RNG_SEED ^ 7);
+        for case in 0..CASES {
+            let len = (rng.next() % (MAX_LEN as u64 + 1)) as usize;
+            let x: Vec<f32> = (0..len).map(|_| rng.float()).collect();
+            let w: Vec<f32> = (0..len).map(|_| rng.float()).collect();
+            let eps = if case % 16 == 0 {
+                rng.float()
+            } else {
+                1e-5 + (case % 7) as f32 * 1e-4
+            };
+            let want = reference_rms_prepare(&x, &w, eps);
+            let xb = f32_bits_vec(&x);
+            let wb = f32_bits_vec(&w);
+            let mut wx_bits = vec![0u32; len];
+            let packed =
+                crate::binding::fusion_tensor_rms_prepare(&xb, &wb, eps.to_bits(), &mut wx_bits);
+            let status = packed >> T_RMS_STATUS_SHIFT;
+            match want {
+                Ok((want_inv, want_wx)) => {
+                    assert_eq!(status, T_RMS_OK, "case {case}");
+                    let got_inv = f32::from_bits((packed & T_RMS_BITS_MASK) as u32);
+                    assert!(same_f32(want_inv, got_inv), "inv case {case}");
+                    assert!(
+                        want_wx
+                            .iter()
+                            .zip(&wx_bits)
+                            .all(|(&a, &b)| same_f32(a, f32::from_bits(b))),
+                        "wx case {case}"
+                    );
+                }
+                Err(Error::Shape(_)) => assert_eq!(status, T_RMS_ERR_SHAPE, "case {case}"),
+                Err(Error::Parameter(_)) => assert_ne!(status, T_RMS_OK, "case {case}"),
+                Err(other) => panic!("unexpected err {other:?}"),
+            }
+            let want_dot = reference_dot_f32(&x, &w);
+            let got_dot = f32::from_bits(crate::binding::fusion_tensor_dot_f32(&xb, &wb));
+            assert!(same_f32(want_dot, got_dot), "dot case {case}");
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark; run in release with --ignored --nocapture"]
+    fn abba_tensor_dot_f32() {
+        let a: Vec<f32> = (0..ABBA_LEN).map(|i| (i as f32) * 0.001).collect();
+        let b: Vec<f32> = (0..ABBA_LEN).map(|i| (i as f32) * 0.002 + 1.0).collect();
+        let ab = f32_bits_vec(&a);
+        let bb = f32_bits_vec(&b);
+        let rust = || {
+            for _ in 0..ABBA_OPS {
+                black_box(reference_dot_f32(black_box(&a), black_box(&b)));
+            }
+        };
+        let vesper = || {
+            for _ in 0..ABBA_OPS {
+                black_box(crate::binding::fusion_tensor_dot_f32(
+                    black_box(&ab),
+                    black_box(&bb),
+                ));
+            }
+        };
+        for _ in 0..ABBA_WARMUP {
+            rust();
+            vesper();
+            vesper();
+            rust();
+        }
+        let mut pairs = Vec::with_capacity(ABBA_EPOCHS);
+        for _ in 0..ABBA_EPOCHS {
+            let t0 = Instant::now();
+            rust();
+            let a1 = t0.elapsed().as_nanos().max(1);
+            let t1 = Instant::now();
+            vesper();
+            let b1 = t1.elapsed().as_nanos().max(1);
+            let t2 = Instant::now();
+            vesper();
+            let b2 = t2.elapsed().as_nanos().max(1);
+            let t3 = Instant::now();
+            rust();
+            let a2 = t3.elapsed().as_nanos().max(1);
+            pairs.push(format!("{}:{}", a1 + a2, b1 + b2));
+        }
+        println!("flip-gate pairs tensor_dot_f32 {}", pairs.join(" "));
     }
 }

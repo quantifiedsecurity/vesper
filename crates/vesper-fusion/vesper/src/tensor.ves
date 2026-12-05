@@ -480,3 +480,51 @@ pub fn tensor_lengths(in nodes: Slice[u64], in kids: Slice[u64], root: u64) -> C
     r#out.extend(in lens.as_slice());
     r#out
 }
+
+const RMS_OK: u64 = 0;
+const RMS_ERR_SHAPE: u64 = 1;
+const RMS_ERR_EPS: u64 = 2;
+const RMS_STATUS_SHIFT: u64 = 32;
+const F32_ONE_BITS: u32 = 1065353216;
+
+// Validates `rms_matvec` inputs, writes `wx[i] = w[i] * x[i]`, and returns
+// `(status << 32) | to_bits_f32(inv)`.
+pub fn tensor_rms_prepare(
+    in x: Slice[u32],
+    in w: Slice[u32],
+    eps_bits: u32,
+    inout wx: Slice[u32]
+) -> u64 {
+    let n: u64 = x.len();
+    if n == 0 || w.len() != n || wx.len() != n {
+        return RMS_ERR_SHAPE << RMS_STATUS_SHIFT;
+    }
+    let eps: f32 = from_bits_f32(eps_bits);
+    let zero: f32 = 0.0;
+    if !(is_finite(eps) && eps > zero) {
+        return RMS_ERR_EPS << RMS_STATUS_SHIFT;
+    }
+    let mut ss: f32 = zero;
+    for i in 0..n {
+        let v: f32 = from_bits_f32(word_u32(in x, i));
+        ss = ss + v * v;
+        let wi: f32 = from_bits_f32(word_u32(in w, i));
+        wx.try_fill(i, wrapping_add(i, 1), to_bits_f32(wi * v));
+    }
+    ss = ss / nearest_f32(n);
+    ss = ss + eps;
+    let inv: f32 = from_bits_f32(F32_ONE_BITS) / sqrt(ss);
+    (RMS_OK << RMS_STATUS_SHIFT) | widen_u64(to_bits_f32(inv))
+}
+
+// Recursive FP32 dot product `sum_i a[i] * b[i]`.
+pub fn tensor_dot_f32(in a: Slice[u32], in b: Slice[u32]) -> u32 {
+    let n: u64 = a.len();
+    let mut sum: f32 = 0.0;
+    for i in 0..n {
+        let va: f32 = from_bits_f32(word_u32(in a, i));
+        let vb: f32 = from_bits_f32(word_u32(in b, i));
+        sum = sum + va * vb;
+    }
+    to_bits_f32(sum)
+}
