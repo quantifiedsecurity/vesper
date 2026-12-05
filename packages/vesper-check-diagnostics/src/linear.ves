@@ -159,6 +159,8 @@ const MOVED_SEVERAL: u64 = 18446744073709551615;
 // and span, and for a moved place the span of the use that moved it.
 pub copy struct FailUnwind {
     kind: u8,
+    // The abortable effect's name (E0402), or NONE32 for `Fail`.
+    effect: u32,
     start: u64,
     end: u64,
     name: u32,
@@ -365,6 +367,20 @@ fn never_of(in ck: Ck, e: u32) -> bool {
             return never_of(in ck, ex.x);
         }
     }
+    if ex.kind == E_CALL {
+        // A call declared to return `Never` (`Fail::raise`), whatever type
+        // the surrounding expression unified it with.
+        let callee = ck.ex(ex.x);
+        if callee.kind == E_NAME {
+            let mut f = fn_index(in ck, callee.x);
+            if f == NONE32 {
+                f = op_index(in ck, callee.x);
+            }
+            if f != NONE32 && is_never(in ck, ck.fsig(f).result) {
+                return true;
+            }
+        }
+    }
     is_never(in ck, ex_type(in ck, e))
 }
 
@@ -455,6 +471,7 @@ fn exhaust_report(inout ck: Ck, inout st: Proof, from: u64, start: u64, end: u64
         let mut b = bound_at(in st, found);
         st.unwinds.push(FailUnwind {
             kind: FINDING_UNCONSUMED,
+            effect: NONE32,
             start: start,
             end: end,
             name: b.name,
@@ -489,13 +506,12 @@ fn name_before(in ck: Ck, a: u32, b: u32) -> bool {
     an < bn
 }
 
-// An outward Result `?` raises Fail after evaluating and moving its operand.
-// Early returns and Option rewrites are excluded by checked_of. An intervening
-// handler can preserve its outer bindings, so retain the conservative check there.
-fn try_checkpoint(inout ck: Ck, inout st: Proof, ex: Ex) {
-    let ty = ex_type(in ck, ex.x);
-    let node = ck.ctx.types.node(ty);
-    if st.in_handler || node.kind != TyKind::Named || !name_is(inout ck, node.name, RESULT_TYPE) {
+// An abortable checkpoint of `effect` (NONE32: `Fail`) spanning `start..end`:
+// every live owned linear binding is reported (E0402) in lexical name order.
+// An intervening handler can preserve its outer bindings, so retain the
+// conservative check there.
+fn abort_report(inout ck: Ck, inout st: Proof, start: u64, end: u64, effect: u32) {
+    if st.in_handler {
         checkpoint(inout st);
         return;
     }
@@ -524,16 +540,29 @@ fn try_checkpoint(inout ck: Ck, inout st: Proof, ex: Ex) {
         let b = bound_at(in st, found);
         st.unwinds.push(FailUnwind {
             kind: FINDING_ABORT,
+            effect: effect,
             use_start: 0,
             use_end: 0,
-            start: ex.start,
-            end: ex.end,
+            start: start,
+            end: end,
             name: b.name,
             binding_start: b.start,
             binding_end: b.end
         });
         previous = b.name;
     }
+}
+
+// An outward Result `?` raises Fail after evaluating and moving its operand.
+// Early returns and Option rewrites are excluded by checked_of.
+fn try_checkpoint(inout ck: Ck, inout st: Proof, ex: Ex) {
+    let ty = ex_type(in ck, ex.x);
+    let node = ck.ctx.types.node(ty);
+    if node.kind != TyKind::Named || !name_is(inout ck, node.name, RESULT_TYPE) {
+        checkpoint(inout st);
+        return;
+    }
+    abort_report(inout ck, inout st, ex.start, ex.end, NONE32);
 }
 
 // `merge` of two environments of one shape (E0309 when they disagree on a
@@ -634,6 +663,7 @@ fn join(
         };
         st.unwinds.push(FailUnwind {
             kind: FINDING_BRANCH,
+            effect: NONE32,
             start: start,
             end: end,
             name: joined.name,
@@ -800,6 +830,7 @@ fn use_name(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         }
         st.unwinds.push(FailUnwind {
             kind: FINDING_MOVED,
+            effect: NONE32,
             start: ex.start,
             end: ex.end,
             name: b.name,
@@ -818,6 +849,7 @@ fn use_name(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         // but without a cause a later use cannot be named, so it declines.
         st.unwinds.push(FailUnwind {
             kind: FINDING_BORROWED_MOVE,
+            effect: NONE32,
             start: ex.start,
             end: ex.end,
             name: b.name,
@@ -951,6 +983,37 @@ fn abortable_call(in ck: Ck, f: u32) -> bool {
     false
 }
 
+// The name of the one abortable effect calling `fns[f]` (or the operation
+// `f`) runs, or NONE32 when there are none, several, or an open row.
+fn abort_effect(in ck: Ck, f: u32, is_op: bool) -> u32 {
+    if f == NONE32 {
+        return NONE32;
+    }
+    let sig = ck.fsig(f);
+    if is_op {
+        return if abortable_effect(in ck, sig.effect) {
+            sig.effect
+        } else {
+            NONE32
+        };
+    }
+    if sig.row_tail != 0 {
+        return NONE32;
+    }
+    let mut found = NONE32;
+    for i in 0..widen_u64(sig.inst_count) {
+        let name = ck.inst(wrapping_add(widen_u64(sig.inst_start), i)).name;
+        if !abortable_effect(in ck, name) {
+            continue;
+        }
+        if found != NONE32 {
+            return NONE32;
+        }
+        found = name;
+    }
+    found
+}
+
 fn walk_kids(inout ck: Ck, inout st: Proof, ex: Ex) {
     for i in 0..widen_u64(ex.n) {
         walk(inout ck, inout st, u32_at(in ck.kids, wrapping_add(widen_u64(ex.a), i)), true);
@@ -1006,6 +1069,7 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
     let mut by_value = false;
     let mut first: u64 = 0;
     let mut effectful = true;
+    let mut is_op = false;
     // A trait call answered with a diagnostic: core typing never checked its
     // operands, so none is consumed.
     let reported = answered_diagnostic(in ck, ex.start, ex.end);
@@ -1078,6 +1142,7 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
             } else {
                 f = op_index(in ck, callee.x);
                 if f != NONE32 {
+                    is_op = true;
                     effectful = abortable_effect(in ck, ck.fsig(f).effect);
                 } else if constructor(in ck.ctx.world, NONE32, callee.z) != NONE64 {
                     by_value = true;
@@ -1129,7 +1194,13 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
     }
     st.args = wrapping_sub(st.args, 1);
     if effectful {
-        checkpoint(inout st);
+        // The one abortable effect of the callee names the checkpoint.
+        let effect = abort_effect(in ck, f, is_op);
+        if effect == NONE32 {
+            checkpoint(inout st);
+        } else {
+            abort_report(inout ck, inout st, ex.start, ex.end, effect);
+        }
     }
 }
 
@@ -1724,7 +1795,7 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         st.ok = false;
     }
     if failing_op(in st, ex) {
-        checkpoint(inout st);
+        abort_report(inout ck, inout st, ex.start, ex.end, NONE32);
     }
 }
 

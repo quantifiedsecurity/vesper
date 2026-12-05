@@ -3463,3 +3463,127 @@ fn param_findings_match_rust_or_decline() {
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
+
+const ABORT_PRELUDE: &str = "linear struct Ticket {}
+         fn consume(sink ticket: Ticket) {
+             let Ticket {} = ticket;
+         }
+         fn make() -> Ticket {
+             Ticket {}
+         }
+         effect Log {
+             fn log(n: u64);
+         }
+         fn effectful() eff [Fail[i64]] {}
+         fn may(n: u64) -> u64 eff [Fail[u32]] {
+             if n == 0 { Fail::raise(7) } else { n }
+         }
+         fn both() eff [Fail[i64], Log] {}
+         fn main() {}
+         ";
+
+/// Rust-rejected programs with an abortable checkpoint over a live linear
+/// value (E0402): the flag says whether Vesper must answer with Rust's rows.
+const ABORT_FINDING_SOURCES: &[(&str, bool)] = &[
+    // A call that may fail while a parameter is live.
+    (
+        "fn bad(sink ticket: Ticket) eff [Fail[i64]] {
+             effectful();
+             consume(sink ticket);
+         }",
+        true,
+    ),
+    // Two live bindings report in name order.
+    (
+        "fn two(sink zed: Ticket, sink alpha: Ticket) eff [Fail[i64]] {
+             effectful();
+             consume(sink zed);
+             consume(sink alpha);
+         }",
+        true,
+    ),
+    // A local, and a call whose result is used.
+    (
+        "fn local() -> u64 eff [Fail[u32]] {
+             let t = make();
+             let n = may(1);
+             consume(sink t);
+             n
+         }",
+        true,
+    ),
+    // Two checkpoints over one live binding.
+    (
+        "fn twice(sink ticket: Ticket) eff [Fail[i64]] {
+             effectful();
+             effectful();
+             consume(sink ticket);
+         }",
+        true,
+    ),
+    // The raise operation itself.
+    (
+        "fn raise(sink ticket: Ticket) -> u64 eff [Fail[u32]] {
+             let n = Fail::raise(1);
+             consume(sink ticket);
+             n
+         }",
+        true,
+    ),
+    // No checkpoint while the binding is live: accepted shape next to a bad one.
+    (
+        "fn fine(sink ticket: Ticket) eff [Fail[i64]] {
+             consume(sink ticket);
+             effectful();
+         }
+         fn bad(sink ticket: Ticket) eff [Fail[i64]] {
+             effectful();
+             consume(sink ticket);
+         }",
+        true,
+    ),
+    // A branch that raises (type `Never`) does not disagree with the other.
+    (
+        "fn branch(sink ticket: Ticket, flag: bool) -> u64 eff [Fail[u32]] {
+             if flag {
+                 Fail::raise(0)
+             } else {
+                 consume(sink ticket);
+                 1
+             }
+         }",
+        true,
+    ),
+    // A callee with two abortable effects (declines).
+    (
+        "fn two_effects(sink ticket: Ticket) eff [Fail[i64], Log] {
+             both();
+             consume(sink ticket);
+         }",
+        false,
+    ),
+];
+
+#[test]
+fn abort_findings_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, (body, answered)) in ABORT_FINDING_SOURCES.iter().enumerate() {
+        let source = format!("{ABORT_PRELUDE}{body}");
+        let name = format!("abort finding {i}");
+        tally.compare(&name, &source);
+        let rows = rust(&source).expect(&source);
+        assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+        let answer = vesper(&source);
+        if *answered {
+            assert_eq!(answer, Answer::Rows(rows_of(&rows)), "{name}: {source}");
+        } else {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        }
+    }
+    tally.report("abort finding sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
