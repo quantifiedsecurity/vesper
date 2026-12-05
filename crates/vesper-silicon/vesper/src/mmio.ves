@@ -1,0 +1,84 @@
+// Module mmio of @vesper/silicon (see lib.ves): register field semantics for
+// `SimBus::cpu_read` and `SimBus::cpu_write` in src/mmio.rs.
+use self::MmioReadResult;
+
+const FA_READ_WRITE: u64 = 0;
+const FA_READ_ONLY: u64 = 1;
+const FA_WRITE_ONLY: u64 = 2;
+const FA_WRITE_1_TO_CLEAR: u64 = 3;
+const FA_READ_TO_CLEAR: u64 = 4;
+const FA_WRITE_1_TO_SET: u64 = 5;
+const FA_WRITE_1_TO_TOGGLE: u64 = 6;
+const FA_WRITE_0_TO_CLEAR: u64 = 7;
+const FA_READ_SIDE_EFFECT: u64 = 8;
+const FA_READ_SIDE_EFFECT_WRITE: u64 = 9;
+
+const FIELD_STRIDE: u64 = 2;
+
+fn slice_u64(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn is_readable(access: u64) -> bool {
+    access == FA_READ_WRITE
+        || access == FA_READ_ONLY
+        || access == FA_READ_TO_CLEAR
+        || access == FA_WRITE_1_TO_CLEAR
+        || access == FA_WRITE_1_TO_SET
+        || access == FA_WRITE_1_TO_TOGGLE
+        || access == FA_WRITE_0_TO_CLEAR
+        || access == FA_READ_SIDE_EFFECT
+        || access == FA_READ_SIDE_EFFECT_WRITE
+}
+
+pub fn m_mmio_cpu_read(cur: u64, in fields: Slice[u64]) -> MmioReadResult {
+    let n = fields.len();
+    let mut read_mask: u64 = 0;
+    let mut rtc_mask: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if wrapping_add(i, 1) >= n {
+            break;
+        }
+        let m = slice_u64(in fields, i);
+        let a = slice_u64(in fields, wrapping_add(i, 1));
+        if is_readable(a) {
+            read_mask = read_mask | m;
+        }
+        if a == FA_READ_TO_CLEAR {
+            rtc_mask = rtc_mask | m;
+        }
+        i = wrapping_add(i, FIELD_STRIDE);
+    }
+    MmioReadResult { read_val: cur & read_mask, next_val: cur & ~rtc_mask }
+}
+
+pub fn m_mmio_cpu_write(cur: u64, w: u64, in fields: Slice[u64]) -> u64 {
+    let n = fields.len();
+    let mut v = cur;
+    let mut i: u64 = 0;
+    loop {
+        if wrapping_add(i, 1) >= n {
+            break;
+        }
+        let m = slice_u64(in fields, i);
+        let a = slice_u64(in fields, wrapping_add(i, 1));
+        let wf = w & m;
+        if a == FA_READ_WRITE || a == FA_WRITE_ONLY || a == FA_READ_SIDE_EFFECT_WRITE {
+            v = (v & ~m) | wf;
+        } else if a == FA_WRITE_1_TO_CLEAR {
+            v = v & ~wf;
+        } else if a == FA_WRITE_1_TO_SET {
+            v = v | wf;
+        } else if a == FA_WRITE_1_TO_TOGGLE {
+            v = v ^ wf;
+        } else if a == FA_WRITE_0_TO_CLEAR {
+            v = v & ~(m & ~wf);
+        }
+        i = wrapping_add(i, FIELD_STRIDE);
+    }
+    v
+}

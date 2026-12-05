@@ -366,6 +366,20 @@ impl Abi for Located {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MmioReadResult { pub read_val: u64, pub next_val: u64 }
+
+impl Abi for MmioReadResult {
+    const WORDS: usize = 2;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.read_val, &mut out[0..]);
+        Abi::put(&self.next_val, &mut out[1..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        MmioReadResult { read_val: Abi::get(&words[0..]), next_val: Abi::get(&words[1..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Msi { pub addr: u64, pub data: u64 }
 
 impl Abi for Msi {
@@ -1013,6 +1027,14 @@ pub mod repr {
         pub off: u64,
     }
 
+    /// Mirror of the Vesper copy struct `MmioReadResult` (2 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct MmioReadResult {
+        pub read_val: u64,
+        pub next_val: u64,
+    }
+
     /// Mirror of the Vesper copy struct `Msi` (2 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1318,6 +1340,34 @@ impl repr::Located {
     }
 }
 
+// The mirror of `MmioReadResult` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::MmioReadResult>() == 2 * 8);
+    assert!(core::mem::align_of::<repr::MmioReadResult>() == 8);
+    assert!(core::mem::offset_of!(repr::MmioReadResult, read_val) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::MmioReadResult, next_val) == 1 * 8);
+};
+
+// SAFETY: `repr::MmioReadResult` is `#[repr(C)]`, 2 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::MmioReadResult {
+    const WORDS: usize = 2;
+}
+
+impl repr::MmioReadResult {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &MmioReadResult) -> Self {
+        let mut words = [0u64; 2];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> MmioReadResult {
+        <MmioReadResult as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
 // The mirror of `Msi` has exactly the Vesper layout.
 const _: () = {
     assert!(core::mem::size_of::<repr::Msi>() == 2 * 8);
@@ -1455,6 +1505,7 @@ const _: () = assert!(<ImsicHdr as Abi>::WORDS == 6);
 const _: () = assert!(<ImsicSlot as Abi>::WORDS == 2);
 const _: () = assert!(<IntcFault as Abi>::WORDS == 4);
 const _: () = assert!(<Located as Abi>::WORDS == 3);
+const _: () = assert!(<MmioReadResult as Abi>::WORDS == 2);
 const _: () = assert!(<Msi as Abi>::WORDS == 2);
 const _: () = assert!(<MsiCfg as Abi>::WORDS == 8);
 const _: () = assert!(<Option<u64> as Abi>::WORDS == 2);
@@ -1558,6 +1609,8 @@ unsafe extern "C" {
     fn vesper_silicon_imsic_seteipnum(f: *mut u64, id: i64) -> i64;
     fn vesper_silicon_imsic_top(f: *mut u64) -> i64;
     fn vesper_silicon_imsic_topei(f: *mut u64) -> i64;
+    fn vesper_silicon_mmio_cpu_read(result: *mut u64, cur: i64, fields: *mut u64) -> i64;
+    fn vesper_silicon_mmio_cpu_write(cur: i64, w: i64, fields: *mut u64) -> i64;
     fn vesper_silicon_msi_address(c: *mut u64, supervisor: i64, hart: i64, guest: i64) -> i64;
     fn vesper_silicon_pac_generate_rust(words: *mut u64, bytes: *mut u64) -> i64;
     fn vesper_silicon_pac_ident(raw: *mut u64, upper: i64) -> i64;
@@ -2475,6 +2528,25 @@ pub fn imsic_topei(f: &Imsic) -> u64 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_silicon_imsic_topei(f.words.as_ptr().cast_mut()) };
+    raw as u64
+}
+
+/// Calls `mmio_cpu_read` of the Vesper library `silicon` (`vesper_silicon_mmio_cpu_read`).
+pub fn mmio_cpu_read(cur: u64, fields: &[u64]) -> repr::MmioReadResult {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_silicon_mmio_cpu_read` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(fields, |view_fields| unsafe { vesper_silicon_mmio_cpu_read(result.as_mut_ptr(), cur as i64, view_fields) });
+    vesper_port_abi::mirror_from_words::<repr::MmioReadResult>(&result[0..])
+}
+
+/// Calls `mmio_cpu_write` of the Vesper library `silicon` (`vesper_silicon_mmio_cpu_write`).
+pub fn mmio_cpu_write(cur: u64, w: u64, fields: &[u64]) -> u64 {
+    // SAFETY: `vesper_silicon_mmio_cpu_write` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(fields, |view_fields| unsafe { vesper_silicon_mmio_cpu_write(cur as i64, w as i64, view_fields) });
     raw as u64
 }
 

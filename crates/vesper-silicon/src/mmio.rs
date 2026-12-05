@@ -150,7 +150,23 @@ impl SimBus {
         &self.log
     }
 
+    #[cfg(vesper_port)]
     fn cpu_read(&mut self, addr: u64) -> u64 {
+        let c = self.cells.get_mut(&addr).expect("bound register exists");
+        let fields = pack_fields(&c.model);
+        let res = crate::binding::mmio_cpu_read(c.value, &fields);
+        c.value = res.next_val;
+        self.log.push((addr, res.read_val, false));
+        res.read_val
+    }
+
+    #[cfg(not(vesper_port))]
+    fn cpu_read(&mut self, addr: u64) -> u64 {
+        self.cpu_read_rust(addr)
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    fn cpu_read_rust(&mut self, addr: u64) -> u64 {
         let c = self.cells.get_mut(&addr).expect("bound register exists");
         let v = c.value & c.model.mask_where(FieldAccess::readable);
         c.value &= !c.model.mask_where(|a| a == FieldAccess::ReadToClear);
@@ -158,7 +174,21 @@ impl SimBus {
         v
     }
 
+    #[cfg(vesper_port)]
     fn cpu_write(&mut self, addr: u64, w: u64) {
+        let c = self.cells.get_mut(&addr).expect("bound register exists");
+        let fields = pack_fields(&c.model);
+        c.value = crate::binding::mmio_cpu_write(c.value, w, &fields);
+        self.log.push((addr, w, true));
+    }
+
+    #[cfg(not(vesper_port))]
+    fn cpu_write(&mut self, addr: u64, w: u64) {
+        self.cpu_write_rust(addr, w);
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    fn cpu_write_rust(&mut self, addr: u64, w: u64) {
         let c = self.cells.get_mut(&addr).expect("bound register exists");
         let mut v = c.value;
         for f in &c.model.fields {
@@ -178,6 +208,16 @@ impl SimBus {
         c.value = v;
         self.log.push((addr, w, true));
     }
+}
+
+#[cfg(vesper_port)]
+fn pack_fields(model: &RegisterModel) -> Vec<u64> {
+    let mut out = Vec::with_capacity(model.fields.len() * 2);
+    for f in &model.fields {
+        out.push(f.mask());
+        out.push(f.access as u64);
+    }
+    out
 }
 
 mod sealed {
@@ -483,5 +523,75 @@ impl<S> Spi<S> {
             regs: self.regs,
             _s: PhantomData,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::svd::FieldModel;
+
+    #[test]
+    fn cpu_read_and_write_match_rust() {
+        let all_kinds = [
+            FieldAccess::ReadWrite,
+            FieldAccess::ReadOnly,
+            FieldAccess::WriteOnly,
+            FieldAccess::Write1ToClear,
+            FieldAccess::ReadToClear,
+            FieldAccess::Write1ToSet,
+            FieldAccess::Write1ToToggle,
+            FieldAccess::Write0ToClear,
+            FieldAccess::ReadSideEffect,
+            FieldAccess::ReadSideEffectWrite,
+        ];
+        let mut fields = Vec::new();
+        for (i, &acc) in all_kinds.iter().enumerate() {
+            fields.push(FieldModel {
+                name: format!("F{i}"),
+                offset: (i * 3) as u32,
+                width: 3,
+                access: acc,
+            });
+        }
+        let model = DeviceModel {
+            name: "TEST".into(),
+            peripherals: vec![crate::svd::PeripheralModel {
+                name: "P".into(),
+                base_address: 0x1000,
+                registers: vec![RegisterModel {
+                    path: "P.R".into(),
+                    name: "R".into(),
+                    offset: 0,
+                    address: 0x1000,
+                    size_bits: 32,
+                    reset_value: 0xA5A5_5A5A,
+                    fields,
+                }],
+            }],
+        };
+        let bus_port = SimBus::new(&model);
+        let bus_rust = SimBus::new(&model);
+        let patterns = [
+            0u64,
+            u64::MAX,
+            0xFFFF_FFFF,
+            0x1234_5678,
+            0xDEAD_BEEF,
+            0x5555_5555,
+        ];
+        for &w in &patterns {
+            bus_port.borrow_mut().cpu_write(0x1000, w);
+            bus_rust.borrow_mut().cpu_write_rust(0x1000, w);
+            assert_eq!(
+                bus_port.borrow_mut().cpu_read(0x1000),
+                bus_rust.borrow_mut().cpu_read_rust(0x1000)
+            );
+            assert_eq!(
+                bus_port.borrow_mut().peek("P.R").unwrap(),
+                bus_rust.borrow_mut().peek("P.R").unwrap()
+            );
+        }
+        assert_eq!(bus_port.borrow().log(), bus_rust.borrow().log());
     }
 }
