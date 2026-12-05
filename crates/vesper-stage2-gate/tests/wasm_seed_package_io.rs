@@ -2774,6 +2774,60 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_types_suspending_matches_in_copy_bounded_generic_generators() {
+    // The match binds a payload of the type parameter, which only the
+    // checker's probe pass can type; each instantiation gets its own frame.
+    const SOURCE: &str = r#"
+gen fn items[T: mod copy](sink wire: ChunkSeq[T]) -> T {
+    let mut index: u64 = 0;
+    while index < wire.len() {
+        match wire.try_get(index) {
+            Option::Some(found) => { yield found; },
+            Option::None => {},
+        }
+        index = wrapping_add(index, 1);
+    }
+}
+
+gen fn first_or[T: mod copy](sink wire: ChunkSeq[T], fallback: T) -> T {
+    match wire.try_get(0) {
+        Option::Some(found) => { yield found; },
+        Option::None => { yield fallback; },
+    }
+}
+
+pub fn main() -> u64 {
+    let mut wide = ChunkSeq::new[u64]();
+    wide.push(4);
+    wide.push(9);
+    let mut narrow = ChunkSeq::new[u8]();
+    narrow.push(1);
+    narrow.push(2);
+    narrow.push(3);
+    let mut total: u64 = 0;
+    let mut cursor = items[u64](sink wide);
+    for word in inout cursor { total = wrapping_add(total, word); }
+    let mut other = items[u8](sink narrow);
+    for byte in inout other { total = wrapping_add(total, wrapping_mul(1000, widen_u64(byte))); }
+    if total != 6013 { return 0; }
+    let mut empty = ChunkSeq::new[u64]();
+    let mut seen: u64 = 0;
+    let mut fallback = first_or[u64](sink empty, 29);
+    for word in inout fallback { seen = wrapping_add(seen, word); }
+    if seen != 29 { return 0; }
+    42
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("generator-generic-probe", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the generic Stage 2 generators"),
+            PROBE_OK
+        );
+    });
+}
+
+#[test]
 fn stage2_resumes_generators_inside_branches_and_loops() {
     const SOURCE: &str = r#"
 gen fn items(start: u64) {
