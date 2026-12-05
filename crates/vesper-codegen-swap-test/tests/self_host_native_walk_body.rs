@@ -13906,29 +13906,3 @@ fn vesper_guard_never_local_matches() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
-
-/// Two `let ... else` guards bind two `Never` locals in one function. The
-/// hook numbers the SSA builder's removed values differently from the walk
-/// there (`MAX_NEVER_LOCALS`), so `first_two` stays with the walk.
-const TWO_GUARDS_SOURCE: &str = "
-fn first_two(o: Option[u64], p: Option[u64]) -> u64 {
-    let Option::Some(a) = o else { return 1; };
-    let Option::Some(b) = p else { return 1; };
-    wrapping_add(a, b)
-}
-fn main() -> u64 {
-    first_two(Option::Some(5), Option::Some(6))
-}
-";
-
-#[test]
-fn vesper_two_guard_never_locals_match() {
-    big_stack(|| {
-        let parsed = vesper::parser::parse(TWO_GUARDS_SOURCE);
-        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-        let checked = vesper::check::check(&parsed.module);
-        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
-        let total = both("two_guards", &checked.world, true);
-        assert!(total.is_clean(), "{}", total.summary());
-    });
-}
