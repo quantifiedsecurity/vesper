@@ -1,0 +1,97 @@
+// The generic scope a trait call is resolved in (`TraitCall::generics` of
+// `pact_frontend`'s resolver hook): the type parameters of the function the
+// call is in and the trait bounds on them, read from the module as written
+// (the first-pass module has no bounds).
+
+use @vesper/ast::{
+    Ast, BoundNode, FnNode, GenericNode, ItemNode, TraitRefNode, list_at, list_len, none
+};
+use @vesper/check-collect::{name_text};
+use @vesper/check-data::util::{u32_at, u8_at};
+use @vesper/check-pact::{EnvBound, EnvGeneric, ResolveEnv, env_empty};
+use @vesper-std/arena::{idx_from_raw};
+
+// Whether the name `sym` is spelled `text`.
+fn spelled(in a: Ast, sym: u32, in text: ChunkSeq[u8]) -> bool {
+    let name = name_text(in a, sym);
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in name.as_bytes());
+    if bytes.len() != text.len() {
+        return false;
+    }
+    for i in 0..text.len() {
+        if u8_at(in bytes, i) != u8_at(in text, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// `ItemNode::kind` of a function.
+const ITEM_FN: u8 = 2;
+
+// The scope of the function spelled `function`: empty when the
+// module has no such top-level function, as for a generated conformance
+// function or a bound stub.
+pub fn trait_scope(in a: Ast, in function: ChunkSeq[u8]) -> ResolveEnv {
+    let mut env = env_empty();
+    for i in 0..a.m_items.len() {
+        let item = a.items.get_or(
+            idx_from_raw[ItemNode](u32_at(in a.m_items, i)),
+            ItemNode { kind: 0, node: 0 }
+        );
+        if item.kind != ITEM_FN {
+            continue;
+        }
+        let f = a.fns.get_or(
+            idx_from_raw[FnNode](item.node),
+            FnNode {
+                name: none(),
+                fip: false,
+                generics: 0,
+                params: 0,
+                result: none(),
+                effects: none(),
+                body: none(),
+                start: 0,
+                end: 0
+            }
+        );
+        if !spelled(in a, f.name, in function) {
+            continue;
+        }
+        let mut names = ChunkSeq::new[u32]();
+        for g in 0..list_len(in a, f.generics) {
+            let node = a.generics.get_or(
+                idx_from_raw[GenericNode](list_at(in a, f.generics, g)),
+                GenericNode { name: none(), bound: 0, row: false }
+            );
+            names.push(node.name);
+            env.generics.push(EnvGeneric {
+                name: name_text(in a, node.name),
+                bound: node.bound,
+                row: node.row
+            });
+        }
+        for k in 0..a.m_bounds.len() {
+            let b = a.bounds.get_or(
+                idx_from_raw[BoundNode](u32_at(in a.m_bounds, k)),
+                BoundNode { param: none(), trait_ref: none(), start: 0, end: 0, owner: none() }
+            );
+            if b.owner != f.name {
+                continue;
+            }
+            let r = a.trait_refs.get_or(
+                idx_from_raw[TraitRefNode](b.trait_ref),
+                TraitRefNode { package: none(), name: none(), args: 0, start: 0, end: 0 }
+            );
+            for g in 0..names.len() {
+                if u32_at(in names, g) == b.param {
+                    env.bounds.push(EnvBound { generic: g, trait_name: name_text(in a, r.name) });
+                }
+            }
+        }
+        return env;
+    }
+    env
+}

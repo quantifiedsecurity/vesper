@@ -1988,15 +1988,41 @@ fn normalize_row_rec(
     (true, sess.ctx.types.mk_row(in effs, in eff_args, row.tail), none_outcome())
 }
 
-// `resolve_call_one` for a call the caller typed in its own tables, outside
-// any generic scope: the receiver type and the names are copied into the
-// session's. `ST_NONE` when the receiver has function, row or inference
-// parts (the caller declines); otherwise the outcome as `resolve_words`
-// answers it (the generated function's name, or `CODE START END MESSAGE`).
+// One type parameter of the scope a trait call is made in.
+pub struct EnvGeneric {
+    pub name: String,
+    pub bound: u8,
+    pub row: bool,
+}
+
+// A trait bound `generic: Trait` of that scope (a trait without arguments).
+pub struct EnvBound {
+    pub generic: u64,
+    pub trait_name: String,
+}
+
+// The generic scope a trait call is made in, by spelling: the enclosing
+// function's type parameters and the bounds on them (`CxHeader`'s
+// `env_params` and the assumptions `add_gen_bounds` derives).
+pub struct ResolveEnv {
+    pub generics: ChunkSeq[EnvGeneric],
+    pub bounds: ChunkSeq[EnvBound],
+}
+
+pub fn env_empty() -> ResolveEnv {
+    ResolveEnv { generics: ChunkSeq::new[EnvGeneric](), bounds: ChunkSeq::new[EnvBound]() }
+}
+
+// `resolve_call_one` for a call the caller typed in its own tables, in the
+// scope `env`: the receiver type and the names are copied into the session's.
+// `ST_NONE` when the receiver has function, row or inference parts (the
+// caller declines); otherwise the outcome as `resolve_words` answers it (the
+// generated function's or the bound stub's name, or `CODE START END MESSAGE`).
 pub fn resolve_trait_call(
     inout sess: PactSession,
     in src_types: Types,
     in src_names: Names,
+    in env: ResolveEnv,
     fn_name: u32,
     callee: u32,
     is_path: bool,
@@ -2016,10 +2042,44 @@ pub fn resolve_trait_call(
     }
     let fn_sym = sess.ctx.names.intern_from(in src_names, fn_name);
     let callee_sym = sess.ctx.names.intern_from(in src_names, callee);
+    let mut env_params = ChunkSeq::new[Gen]();
+    let mut gen_names = ChunkSeq::new[u32]();
+    let mut gen_rows = ChunkSeq::new[bool]();
+    for g in env.generics.as_slice() {
+        let name = sess.ctx.names.intern(in g.name.as_bytes());
+        env_params.push(Gen { name: name, bound: g.bound, row: g.row });
+        gen_names.push(name);
+        gen_rows.push(g.row);
+    }
+    let mut bound_gen_idx = ChunkSeq::new[u32]();
+    let mut bound_traits = ChunkSeq::new[u32]();
+    let mut bound_arg_start = ChunkSeq::new[u32]();
+    let mut bound_arg_count = ChunkSeq::new[u32]();
+    let no_arg_tys: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for b in env.bounds.as_slice() {
+        bound_gen_idx.push(n32(b.generic));
+        bound_traits.push(sess.ctx.names.intern(in b.trait_name.as_bytes()));
+        bound_arg_start.push(0);
+        bound_arg_count.push(0);
+    }
+    let mut assumptions = ChunkSeq::new[QGoal]();
+    let mut args = ChunkSeq::new[QArg]();
+    add_gen_bounds(
+        inout sess,
+        in gen_names,
+        in gen_rows,
+        in bound_gen_idx,
+        in bound_traits,
+        in bound_arg_start,
+        in bound_arg_count,
+        in no_arg_tys,
+        inout assumptions,
+        inout args
+    );
     let context = CxHeader {
-        env_params: ChunkSeq::new[Gen](),
-        assumptions: ChunkSeq::new[QGoal](),
-        args: ChunkSeq::new[QArg](),
+        env_params: env_params,
+        assumptions: assumptions,
+        args: args,
         scope_at: ChunkSeq::new[u32](),
         scope_len: ChunkSeq::new[u32](),
         scope_models: ChunkSeq::new[u32]()

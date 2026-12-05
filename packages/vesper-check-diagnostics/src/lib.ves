@@ -73,6 +73,7 @@ use self::ownership::{maybe_ownership_error};
 use self::pact_ast::{pact_pass1_ast, pact_pass1_text};
 use self::projections::{projections_of};
 use self::scopes::{stray_numeric_type, unscoped_generic};
+use self::trait_scope::{trait_scope};
 
 const NONE32: u32 = 4294967295;
 // The type arguments of the region handles (`regions::validate_type`).
@@ -178,6 +179,9 @@ const REASON_STR_SLICE: Str = "str-slice";
 const REASON_CONSTANTS: Str = "constants";
 const REASON_MESSAGE: Str = "message";
 const REASON_EFFECTS: Str = "effects";
+// A module with bounds is monomorphized and checked again after the first
+// pass (`check_lowered_package`'s pass 2), which only Rust runs yet.
+const REASON_MONOMORPHIZE: Str = "pact-monomorphization";
 // A clean world with `use` imports: `check::check` adds their E0110 after
 // the post-checks, which this chain leaves to its caller.
 const REASON_USE: Str = "use-outside-package";
@@ -1281,8 +1285,8 @@ fn checked_core(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> 
         }
     }
     // The first pass over the trait frontend's module, its trait calls
-    // resolved by Pact (the resolver hook, #5785). Bounds stay with Rust.
-    if standalone && a.m_bounds.len() == 0 {
+    // resolved by Pact (the resolver hook, #5785).
+    if standalone {
         match pact_pass1_ast(in source, in a) {
             Option::Some(first) =>
                 return checked_typed(in source, in first, true, in a, true, inout d),
@@ -1290,6 +1294,17 @@ fn checked_core(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> 
         }
     }
     checked_typed(in source, in a, false, in a, false, inout d)
+}
+
+// Whether a diagnostic is past the end of the source: in a bound stub, whose
+// errors Rust drops, or another generated function.
+fn diagnostic_past_source(in d: Diags, length: u64) -> bool {
+    for i in 0..d.rows.len() {
+        if diag_at(in d.rows, i).end > length {
+            return true;
+        }
+    }
+    false
 }
 
 // The most core typing runs the resolver loop makes: a chained trait call's
@@ -1340,13 +1355,19 @@ fn answer_queries(
         let method = n32(u64_at(in ck.queries, add(row, QUERY_METHOD)));
         let receiver = n32(u64_at(in ck.queries, add(row, QUERY_RECEIVER)));
         let enclosing = ck.fsig(n32(u64_at(in ck.queries, add(row, QUERY_ENCLOSING))));
-        if enclosing.generic_count != 0 {
+        let mut function = ChunkSeq::new[u8]();
+        ck.ctx.names.write(enclosing.name, inout function);
+        let env = trait_scope(in original, in function);
+        if enclosing.generic_count != 0 && env.generics.len() == 0 {
+            // A generic function the module does not declare (an instance
+            // or a stub): its scope is not the source's.
             continue;
         }
         let outcome = resolve_trait_call(
             inout session,
             in ck.ctx.types,
             in ck.ctx.names,
+            in env,
             enclosing.name,
             method,
             u64_at(in ck.queries, add(row, QUERY_PATH)) != 0,
@@ -1434,6 +1455,13 @@ fn checked_typed(
     collect_rows(in world.c.diags.as_slice(), inout d);
     if typing_rows(in ck.r#out.as_slice(), inout d) {
         return reason_text(in REASON_SKIPPED);
+    }
+    if resolving && original.m_bounds.len() != 0 {
+        // The first pass's diagnostics are the module's (`fail` before pass
+        // 2) when they are at the source; a clean first pass leaves pass 2.
+        if d.rows.len() == 0 || diagnostic_past_source(in d, source.len()) {
+            return reason_text(in REASON_MONOMORPHIZE);
+        }
     }
     let rewrite = rewrite_reason(inout ck);
     if rewrite.len() != 0 {

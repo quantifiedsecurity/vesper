@@ -1580,6 +1580,44 @@ const RESOLVED_CONFORMANCE_SOURCES: &[&str] = &[
     "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Circle { fn area(in self) -> i64 { 1 } } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn main() -> i64 { let c = Circle { r: 3 }; Shape::area(c) }",
 ];
 
+/// Bounded and generic functions whose trait calls Pact resolves in their
+/// scope (#5785): a bound stub answers a call on a bounded parameter, an
+/// unbounded one is E0607. Pass 2 (monomorphization) is Rust's yet, so a
+/// module whose first pass is clean stays declined; the first pass's
+/// diagnostics are certified.
+const BOUNDED_SOURCES: &[&str] = &[
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T: Shape](x: T) -> i64 { x.area() } fn main() -> i64 { let c = Circle { r: 3 }; total(c) }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T: Shape](x: T) -> i64 { true } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T: Shape](x: T) -> i64 { let a: bool = x.area(); 0 } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T](x: T) -> i64 { x.area() } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T: Shape](x: T) -> i64 { Shape::area(x) } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T: Shape](x: T) -> i64 { x.area() } fn main() -> i64 { true }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T: Shape](x: T) -> i64 { Shape::missing(x) } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } trait Named { fn id(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T: Shape](x: T) -> i64 { x.id() } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T: Shape](x: T) -> i64 { x.area() } fn main() -> i64 { let c = Circle { r: 3 }; total(5) }",
+];
+
+#[test]
+fn bounded_functions_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in BOUNDED_SOURCES.iter().enumerate() {
+        tally.compare(&format!("bounded {i}"), source);
+    }
+    tally.report("bounded sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= MIN_BOUNDED_MATCHED,
+        "{} matched",
+        tally.matched
+    );
+}
+
+const MIN_BOUNDED_MATCHED: usize = 1;
+
 #[test]
 fn resolved_conformances_match_rust_or_decline() {
     let mut tally = Tally {
