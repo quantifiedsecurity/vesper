@@ -78,6 +78,7 @@ pub fn marker_for(class: RegisterClass) -> &'static str {
     }
 }
 
+#[cfg(any(not(vesper_port), test))]
 const KEYWORDS: &[&str] = &[
     "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
     "false", "fn", "for", "gen", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut",
@@ -86,7 +87,22 @@ const KEYWORDS: &[&str] = &[
     "priv", "try", "typeof", "unsized", "virtual", "yield",
 ];
 
+#[cfg(vesper_port)]
 fn ident(raw: &str, upper: bool) -> Result<String, PacError> {
+    let bytes = crate::binding::pac_ident(raw.as_bytes(), upper);
+    if bytes.is_empty() {
+        return Err(PacError::EmptyIdentifier(raw.to_string()));
+    }
+    Ok(String::from_utf8(bytes).expect("pac_ident produces ASCII"))
+}
+
+#[cfg(not(vesper_port))]
+fn ident(raw: &str, upper: bool) -> Result<String, PacError> {
+    ident_rust(raw, upper)
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn ident_rust(raw: &str, upper: bool) -> Result<String, PacError> {
     let mut s: String = raw
         .chars()
         .map(|c| {
@@ -113,8 +129,23 @@ fn ident(raw: &str, upper: bool) -> Result<String, PacError> {
     Ok(s)
 }
 
+#[cfg(vesper_port)]
 fn type_name(raw: &str) -> Result<String, PacError> {
-    let snake = ident(raw, false)?;
+    let bytes = crate::binding::pac_type_name(raw.as_bytes());
+    if bytes.is_empty() {
+        return Err(PacError::EmptyIdentifier(raw.to_string()));
+    }
+    Ok(String::from_utf8(bytes).expect("pac_type_name produces ASCII"))
+}
+
+#[cfg(not(vesper_port))]
+fn type_name(raw: &str) -> Result<String, PacError> {
+    type_name_rust(raw)
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn type_name_rust(raw: &str) -> Result<String, PacError> {
+    let snake = ident_rust(raw, false)?;
     let mut out = String::new();
     let mut up = true;
     for c in snake.chars() {
@@ -341,5 +372,40 @@ mod tests {
             generate_rust(&device(vec![]), &PacOptions::default()),
             Err(PacError::NoRegisters("P".into()))
         );
+    }
+
+    #[test]
+    fn ident_and_type_name_match_rust() {
+        let mut samples: Vec<String> = vec![
+            "".into(),
+            "___".into(),
+            "[]".into(),
+            "self".into(),
+            "Self".into(),
+            "0CTRL".into(),
+            "A[3]".into(),
+            "USB_DEVICE_DPRAM".into(),
+            "aéb".into(),
+            "é".into(),
+            "9_9".into(),
+        ];
+        for kw in KEYWORDS {
+            samples.push((*kw).to_string());
+        }
+        let rp2040 = DeviceModel::from_svd(include_str!("../fixtures/rp2040/RP2040.svd")).unwrap();
+        for p in &rp2040.peripherals {
+            samples.push(p.name.clone());
+            for r in &p.registers {
+                samples.push(r.name.clone());
+                for f in &r.fields {
+                    samples.push(f.name.clone());
+                }
+            }
+        }
+        for s in &samples {
+            assert_eq!(ident(s, false), ident_rust(s, false), "lower {s:?}");
+            assert_eq!(ident(s, true), ident_rust(s, true), "upper {s:?}");
+            assert_eq!(type_name(s), type_name_rust(s), "type_name {s:?}");
+        }
     }
 }

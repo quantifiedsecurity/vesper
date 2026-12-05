@@ -1559,6 +1559,8 @@ unsafe extern "C" {
     fn vesper_silicon_imsic_top(f: *mut u64) -> i64;
     fn vesper_silicon_imsic_topei(f: *mut u64) -> i64;
     fn vesper_silicon_msi_address(c: *mut u64, supervisor: i64, hart: i64, guest: i64) -> i64;
+    fn vesper_silicon_pac_ident(raw: *mut u64, upper: i64) -> i64;
+    fn vesper_silicon_pac_type_name(raw: *mut u64) -> i64;
     fn vesper_silicon_prologue_aarch64(result: *mut u64, code: *mut u64) -> i64;
     fn vesper_silicon_prologue_x86_64(result: *mut u64, code: *mut u64) -> i64;
     fn vesper_silicon_svd_classify(access: i64, mwv: i64, read_action: i64) -> i64;
@@ -2482,6 +2484,24 @@ pub fn msi_address(c: &repr::MsiCfg, supervisor: bool, hart: u64, guest: u64) ->
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_silicon_msi_address((c as *const repr::MsiCfg).cast_mut().cast::<u64>(), supervisor as i64, hart as i64, guest as i64) };
     raw as u64
+}
+
+/// Calls `pac_ident` of the Vesper library `silicon` (`vesper_silicon_pac_ident`).
+pub fn pac_ident(raw: &[u8], upper: bool) -> Vec<u8> {
+    // SAFETY: `vesper_silicon_pac_ident` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw_ = vesper_port_abi::with_slice(raw, |view_raw| unsafe { vesper_silicon_pac_ident(view_raw, upper as i64) });
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw_ as u64) }
+}
+
+/// Calls `pac_type_name` of the Vesper library `silicon` (`vesper_silicon_pac_type_name`).
+pub fn pac_type_name(raw: &[u8]) -> Vec<u8> {
+    // SAFETY: `vesper_silicon_pac_type_name` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw_ = vesper_port_abi::with_slice(raw, |view_raw| unsafe { vesper_silicon_pac_type_name(view_raw) });
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw_ as u64) }
 }
 
 /// Calls `prologue_aarch64` of the Vesper library `silicon` (`vesper_silicon_prologue_aarch64`).
