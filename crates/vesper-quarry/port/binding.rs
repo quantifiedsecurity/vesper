@@ -844,8 +844,11 @@ unsafe extern "C" {
     fn vesper_quarry_store_pages_tag_type(tag: i64) -> i64;
     fn vesper_quarry_store_pages_type_tag(scalar_type: i64) -> i64;
     fn vesper_quarry_vaggregate_rows(result: *mut u64, prog: *mut u64, text: *mut u64) -> i64;
+    fn vesper_quarry_vector_tile_arena_alloc(arena_len: i64) -> i64;
     fn vesper_quarry_vector_tile_cell_coords(row: i64, len: i64, col: i64, col_count: i64, coords: *mut u64) -> i64;
     fn vesper_quarry_vector_tile_cell_kind(null_mask: i64, lane: i64, place_kind: i64, col_tag: i64) -> i64;
+    fn vesper_quarry_vector_tile_push_slot(len: i64, used: i64, tile_count: i64, slot_out: *mut u64) -> i64;
+    fn vesper_quarry_vector_tile_set_null(null_mask: i64, lane: i64) -> i64;
     fn vesper_quarry_vector_tile_shape(col_tags: *mut u64, places_out: *mut u64, counts_out: *mut u64) -> i64;
     fn vesper_quarry_vexecute(result: *mut u64, prog: *mut u64, text: *mut u64, extra: *mut u64) -> i64;
     fn vesper_quarry_wal_check_reserve(used: i64, reserved: i64, need: i64, reserve: i64, max_bytes: i64) -> i64;
@@ -1638,6 +1641,15 @@ pub fn vaggregate_rows(prog: &[u64], text: &[u8]) -> Q {
     unsafe { Q::from_words(&result[0..]) }
 }
 
+/// Calls `vector_tile_arena_alloc` of the Vesper library `quarry` (`vesper_quarry_vector_tile_arena_alloc`).
+pub fn vector_tile_arena_alloc(arena_len: u64) -> bool {
+    // SAFETY: `vesper_quarry_vector_tile_arena_alloc` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_quarry_vector_tile_arena_alloc(arena_len as i64) };
+    raw != 0
+}
+
 /// Calls `vector_tile_cell_coords` of the Vesper library `quarry` (`vesper_quarry_vector_tile_cell_coords`).
 pub fn vector_tile_cell_coords(row: u64, len: u64, col: u64, col_count: u64, coords: &mut [u64]) -> u64 {
     // SAFETY: `vesper_quarry_vector_tile_cell_coords` has exactly this signature in the export ABI; every
@@ -1653,6 +1665,24 @@ pub fn vector_tile_cell_kind(null_mask: u64, lane: u64, place_kind: u64, col_tag
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_quarry_vector_tile_cell_kind(null_mask as i64, lane as i64, place_kind as i64, col_tag as i64) };
+    raw as u64
+}
+
+/// Calls `vector_tile_push_slot` of the Vesper library `quarry` (`vesper_quarry_vector_tile_push_slot`).
+pub fn vector_tile_push_slot(len: u64, used: u64, tile_count: u64, slot_out: &mut [u64]) -> () {
+    // SAFETY: `vesper_quarry_vector_tile_push_slot` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(slot_out, |view_slot_out| unsafe { vesper_quarry_vector_tile_push_slot(len as i64, used as i64, tile_count as i64, view_slot_out) });
+    { let _ = raw; }
+}
+
+/// Calls `vector_tile_set_null` of the Vesper library `quarry` (`vesper_quarry_vector_tile_set_null`).
+pub fn vector_tile_set_null(null_mask: u64, lane: u64) -> u64 {
+    // SAFETY: `vesper_quarry_vector_tile_set_null` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_quarry_vector_tile_set_null(null_mask as i64, lane as i64) };
     raw as u64
 }
 

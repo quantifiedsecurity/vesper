@@ -188,30 +188,46 @@ impl TileSet {
         self.arena.clear();
     }
     fn push<'c>(&mut self, cell: &dyn Fn(usize) -> Cell<'c>) -> Result<()> {
-        let lane = self.len % TILE_LANES;
-        if lane == 0 {
-            if self.used == self.tiles.len() {
-                let (_, hot, cold) = Self::shape(&self.columns);
-                self.tiles.push(Tile::new(hot, cold, self.columns.len()));
-            }
+        const PUSH_SLOT_WORDS: usize = 4;
+        let mut slot_out = [0u64; PUSH_SLOT_WORDS];
+        crate::port::binding::vector_tile_push_slot(
+            self.len as u64,
+            self.used as u64,
+            self.tiles.len() as u64,
+            &mut slot_out,
+        );
+        let lane = slot_out[0] as usize;
+        if slot_out[1] != 0 {
+            let (_, hot, cold) = Self::shape(&self.columns);
+            self.tiles.push(Tile::new(hot, cold, self.columns.len()));
+        }
+        if slot_out[2] != 0 {
             self.tiles[self.used].reset();
-            self.used += 1;
+            self.used = slot_out[3] as usize;
         }
         let tile = &mut self.tiles[self.used - 1];
         for (c, place) in self.places.iter().enumerate() {
             match (place, cell(c)) {
                 (Place::Hot(k), Cell::Null) => {
-                    tile.nulls[c] |= 1 << lane;
+                    tile.nulls[c] = crate::port::binding::vector_tile_set_null(
+                        tile.nulls[c] as u64,
+                        lane as u64,
+                    ) as u16;
                     tile.hot[*k][lane] = 0;
                 }
                 (Place::Cold(k), Cell::Null) => {
-                    tile.nulls[c] |= 1 << lane;
+                    tile.nulls[c] = crate::port::binding::vector_tile_set_null(
+                        tile.nulls[c] as u64,
+                        lane as u64,
+                    ) as u16;
                     tile.cold[*k][lane] = (0, 0);
                 }
                 (Place::Hot(k), Cell::Word(w)) => tile.hot[*k][lane] = w,
                 (Place::Cold(k), Cell::Bytes(bytes)) => {
-                    let off = u32::try_from(self.arena.len())
-                        .map_err(|_| Error::new(ErrorKind::Limit, "tile arena limit"))?;
+                    if !crate::port::binding::vector_tile_arena_alloc(self.arena.len() as u64) {
+                        return Err(Error::new(ErrorKind::Limit, "tile arena limit"));
+                    }
+                    let off = self.arena.len() as u32;
                     self.arena.extend_from_slice(bytes);
                     tile.cold[*k][lane] = (off, bytes.len() as u32);
                 }
@@ -540,6 +556,96 @@ mod tile_value_differential {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "vector::TileSet::value port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+}
+
+#[cfg(test)]
+mod tile_push_differential {
+    fn push_slot_reference(len: usize, used: usize, tile_count: usize) -> [u64; 4] {
+        let lane = len % super::TILE_LANES;
+        let need_reset = u64::from(lane == 0);
+        let need_alloc = u64::from(lane == 0 && used == tile_count);
+        let new_used = if lane == 0 { used + 1 } else { used };
+        [lane as u64, need_alloc, need_reset, new_used as u64]
+    }
+
+    #[test]
+    fn vesper_tile_push_matches_reference() {
+        for len in 0..=40 {
+            for used in 0..=4 {
+                for tile_count in used..=4 {
+                    let mut v_out = [0u64; 4];
+                    crate::port::binding::vector_tile_push_slot(
+                        len as u64,
+                        used as u64,
+                        tile_count as u64,
+                        &mut v_out,
+                    );
+                    assert_eq!(
+                        v_out,
+                        push_slot_reference(len, used, tile_count),
+                        "({len}, {used}, {tile_count})"
+                    );
+                }
+            }
+        }
+        for lane in 0..16 {
+            for mask in [0u16, 0x00ff, 0xa5a5, 0xffff] {
+                assert_eq!(
+                    crate::port::binding::vector_tile_set_null(mask as u64, lane as u64),
+                    (mask | (1u16 << lane)) as u64
+                );
+            }
+        }
+        for arena_len in [0u64, 1024, u32::MAX as u64, u32::MAX as u64 + 1] {
+            assert_eq!(
+                crate::port::binding::vector_tile_arena_alloc(arena_len),
+                u32::try_from(arena_len).is_ok()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn abba_tile_push() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 20_000;
+        const EPOCHS: usize = 7;
+        let time = |f: &dyn Fn()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let mut out = [0u64; 4];
+            crate::port::binding::vector_tile_push_slot(16, 1, 1, &mut out);
+            let _ = std::hint::black_box(out);
+            let _ = std::hint::black_box(crate::port::binding::vector_tile_set_null(3, 4));
+            let _ = std::hint::black_box(crate::port::binding::vector_tile_arena_alloc(1024));
+        };
+        let rust = || {
+            let out = push_slot_reference(16, 1, 1);
+            let _ = std::hint::black_box(out);
+            let _ = std::hint::black_box(3u16 | (1u16 << 4));
+            let _ = std::hint::black_box(u32::try_from(1024u64).is_ok());
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "vector::TileSet::push port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
