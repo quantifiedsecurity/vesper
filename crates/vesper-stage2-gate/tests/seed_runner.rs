@@ -1103,7 +1103,9 @@ fn main() -> u64 {
             ("argument-abort", "resume(outer.stop())", "E0301"),
         ] {
             let negative = source.replace("CLAUSE", clause);
-            let error = build(&compiler, &dir, name, &negative).unwrap_err();
+            let Err(error) = build(&compiler, &dir, name, &negative) else {
+                panic!("{name}: built, expected {diagnostic}");
+            };
             assert!(error.contains(diagnostic), "{name}: {error}");
         }
 
@@ -1713,6 +1715,10 @@ fn main() -> u64 {
     });
 }
 
+/// How the front ends refuse a region capacity outside 1 byte to 1 GiB.
+const REGION_CAPACITY_REFUSAL: &str =
+    "E0002 35..36 region capacity must be between 1 byte and 1 GiB";
+
 #[test]
 fn stage2_dereferences_region_boxes() {
     with_large_stack(|| {
@@ -1755,14 +1761,15 @@ fn main() -> u64 {
             support::run(&component, &support::Ctx::default()).unwrap(),
             42
         );
+        // Like the Rust front end, Stage 2 refuses an empty region.
         let zero = build(
             &compiler,
             &dir,
             "zero-capacity-region",
             "fn main() -> u64 { region r(cap = 0) { r.used() } }",
         )
-        .unwrap();
-        assert_eq!(support::run(&zero, &support::Ctx::default()).unwrap(), 0);
+        .unwrap_err();
+        assert!(zero.contains(REGION_CAPACITY_REFUSAL), "{zero}");
         let wrong = build(
             &compiler,
             &dir,

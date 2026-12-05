@@ -202,12 +202,12 @@ fn main() -> u64 {
     });
 }
 
-/// How the backend refuses a reachable mutable index view (`Invalid`, a
-/// WErr of kind 3 at lower.ves site 211).
-const VIEW_REFUSAL: &str = "WErr failed at site=211";
+/// What `views-reached` answers: `by_index` writes the one element in
+/// place, so the sequence keeps its length.
+const VIEW_REACHED_ANSWER: &str = "1";
 
 #[test]
-fn mutable_element_views_are_refused_only_when_reached() {
+fn mutable_element_views_build_when_reached() {
     with_large_stack(|| {
         let prefix = r#"fn set(inout x: u64) { x = 3; }
 fn by_index(inout s: ChunkSeq[u64]) eff [Fail[RuntimeError]] { set(inout s[0]); }
@@ -217,13 +217,7 @@ fn by_index(inout s: ChunkSeq[u64]) eff [Fail[RuntimeError]] { set(inout s[0]); 
         let source = format!(
             "{prefix}fn main() -> u64 {{ let mut s = ChunkSeq::new[u64](); s.push(1); handle Fail[RuntimeError] in {{ by_index(inout s); }} with {{ return v => v, raise(e, k) => (), }}; s.len() }}"
         );
-        let error = build(
-            "views-reached",
-            &manifest("views-reached", &[], &[]),
-            &source,
-        )
-        .expect_err("stage A built a reachable mutable index view: by_index");
-        assert!(error.contains(VIEW_REFUSAL), "{error}");
+        check_answers("views-reached", &[&source], &[VIEW_REACHED_ANSWER], &[]);
     });
 }
 
@@ -600,7 +594,7 @@ fn root_package_overrides_a_dependency_module() {
         .unwrap();
         std::fs::write(
             dep.join("src/lib.ves"),
-            "pub mod host;\npub mod sibling;\nuse self::host::value;\nuse self::sibling::zero;\npub fn answer() -> u64 { wrapping_add(value(), zero()) }\n",
+            "use self::host::value;\nuse self::sibling::zero;\npub fn answer() -> u64 { wrapping_add(value(), zero()) }\n",
         )
         .unwrap();
         std::fs::write(

@@ -17,39 +17,6 @@ pub struct Answer {
     pub stderr: Vec<u8>,
 }
 
-/// The import of the Cranelift component that `build` calls.
-const CRANELIFT_IMPORT: &str = "vesper:cranelift/";
-
-/// Defines every function of the component's Cranelift import as a trap.
-fn stub_cranelift(
-    engine: &wasmtime::Engine,
-    component: &wasmtime::component::Component,
-    linker: &mut wasmtime::component::Linker<WasiHost>,
-) -> Result<(), String> {
-    use wasmtime::component::types::ComponentItem;
-    let ty = component.component_type();
-    for (name, item) in ty.imports(engine) {
-        let ComponentItem::ComponentInstance(instance) = item.ty else {
-            continue;
-        };
-        if !name.starts_with(CRANELIFT_IMPORT) {
-            continue;
-        }
-        let mut scope = linker.instance(name).map_err(|e| format!("{e:?}"))?;
-        for (export, export_item) in instance.exports(engine) {
-            if let ComponentItem::ComponentFunc(_) = export_item.ty {
-                let what = format!("{name}#{export} is not composed in");
-                scope
-                    .func_new(export, move |_, _, _, _| {
-                        Err(wasmtime::Error::msg(what.clone()))
-                    })
-                    .map_err(|e| format!("{e:?}"))?;
-            }
-        }
-    }
-    Ok(())
-}
-
 impl PreparedComponent {
     /// Runs `main` with `args` (the program name first), `cwd` preopened as
     /// `.` and `/` preopened as itself, so relative and absolute paths both
@@ -77,11 +44,11 @@ impl PreparedComponent {
         );
         store.limiter(|h| &mut h.limiter);
         store.set_fuel(COMMAND_FUEL).unwrap();
-        // The Cranelift component (`vesper:cranelift/vcl`, which only
-        // `build` reaches) is not composed in: its imports trap.
+        // The components `stub_uncomposed_imports` names are not composed
+        // in: their imports trap.
         let mut linker = wasmtime::component::Linker::<WasiHost>::new(&self.engine);
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker).map_err(|e| format!("{e:?}"))?;
-        stub_cranelift(&self.engine, &self.component, &mut linker)?;
+        super::stub_uncomposed_imports(&self.engine, &self.component, &mut linker)?;
         let instance = linker
             .instantiate(&mut store, &self.component)
             .map_err(|e| format!("instantiate: {e:?}"))?;

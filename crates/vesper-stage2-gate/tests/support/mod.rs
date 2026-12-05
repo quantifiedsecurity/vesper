@@ -367,6 +367,43 @@ pub fn run_stage2_wasmtime_cli(
 }
 
 /// Precompiled Wasmtime component + WASI linker reused across repeated calls.
+/// Imports of components the gate does not compose in: the Cranelift
+/// component (`vesper:cranelift/vcl`, which only `build` reaches) and the
+/// receipt checker (`vesper:certificate/kernel`, which only `verify`
+/// reaches). Each function of them is defined as a trap.
+const UNCOMPOSED_IMPORTS: &[&str] = &["vesper:cranelift/", "vesper:certificate/"];
+
+/// Defines every function of the component's [`UNCOMPOSED_IMPORTS`] as a
+/// trap, so a component that imports them still instantiates.
+pub fn stub_uncomposed_imports(
+    engine: &wasmtime::Engine,
+    component: &wasmtime::component::Component,
+    linker: &mut wasmtime::component::Linker<WasiHost>,
+) -> Result<(), String> {
+    use wasmtime::component::types::ComponentItem;
+    let ty = component.component_type();
+    for (name, item) in ty.imports(engine) {
+        let ComponentItem::ComponentInstance(instance) = item.ty else {
+            continue;
+        };
+        if !UNCOMPOSED_IMPORTS.iter().any(|p| name.starts_with(p)) {
+            continue;
+        }
+        let mut scope = linker.instance(name).map_err(|e| format!("{e:?}"))?;
+        for (export, export_item) in instance.exports(engine) {
+            if let ComponentItem::ComponentFunc(_) = export_item.ty {
+                let what = format!("{name}#{export} is not composed in");
+                scope
+                    .func_new(export, move |_, _, _, _| {
+                        Err(wasmtime::Error::msg(what.clone()))
+                    })
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub struct PreparedComponent {
     engine: wasmtime::Engine,
     component: wasmtime::component::Component,
@@ -384,6 +421,7 @@ impl PreparedComponent {
         let component = Component::new(&engine, component).map_err(|e| format!("load: {e:?}"))?;
         let mut linker = Linker::<WasiHost>::new(&engine);
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker).map_err(|e| format!("{e:?}"))?;
+        stub_uncomposed_imports(&engine, &component, &mut linker)?;
         Ok(Self {
             engine,
             component,

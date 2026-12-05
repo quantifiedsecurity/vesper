@@ -613,6 +613,98 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "vesper-std",
         "standard library packages, built as dependencies of the probes",
     ),
+    (
+        "vesper-cert",
+        "@vesper/cert's checked reverse unit propagation steps, built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES",
+    ),
+    (
+        "vesper-coma",
+        "@vesper/coma's Boolean formula DAG and Tseitin encoding, built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES",
+    ),
+    (
+        "vesper-json-doc",
+        "the JSON document reader and writer of @vesper/lsp-proof-run, built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES",
+    ),
+    (
+        "vesper-run-input",
+        "@vesper/run's input built from the source, built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES",
+    ),
+    (
+        "vesper-sundance",
+        "@vesper/sundance's bounded propositional model search, built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES",
+    ),
+    (
+        "vesper-verify-source",
+        "the source-to-IR proof bridge, built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES",
+    ),
+    (
+        "vesper-schema-contract",
+        "@vesper-codegen/schema-contract, built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES",
+    ),
+    (
+        "vesper-schema-build",
+        "@vesper-codegen/build, built under Stage 2 as a dependency of the Rust-free `vesper` (vesper-cli above)",
+    ),
+    (
+        "vesper-schema-json-provenance",
+        "@vesper-codegen/json-provenance, built under Stage 2 as a dependency of the Rust-free `vesper` (vesper-cli above)",
+    ),
+    (
+        "vesper-schema-locked-request",
+        "@vesper-codegen/locked-request, built under Stage 2 as a dependency of the Rust-free `vesper` (vesper-cli above)",
+    ),
+    (
+        "vesper-schema-outputs",
+        "@vesper-codegen/outputs, built under Stage 2 as a dependency of the Rust-free `vesper` (vesper-cli above)",
+    ),
+    (
+        "vesper-schema-planning",
+        "@vesper-codegen/planning, built under Stage 2 as a dependency of the Rust-free `vesper` (vesper-cli above)",
+    ),
+    (
+        "vesper-schema-protobuf-contract",
+        "@vesper-codegen/protobuf-contract, built under Stage 2 as a dependency of the Rust-free `vesper` (vesper-cli above)",
+    ),
+    (
+        "vesper-schema-scheduler",
+        "@vesper-codegen/scheduler, built under Stage 2 as a dependency of the Rust-free `vesper` (vesper-cli above)",
+    ),
+    (
+        "vesper-schema-stage2",
+        "@vesper-codegen/stage2, built under Stage 2 as a dependency of the Rust-free `vesper` (vesper-cli above)",
+    ),
+    (
+        "vesper-schema-protobuf",
+        "@vesper-codegen/protobuf, built by Stage 2 and run through Loom by `aspect ci test-loom-protocol-codegen` (.aspect/loom-protocol-acceptance.axl)",
+    ),
+    (
+        "vesper-schema-openapi",
+        "@vesper-codegen/openapi, built by Stage 2 and run through Loom by `aspect ci test-loom-protocol-codegen` (.aspect/loom-protocol-acceptance.axl)",
+    ),
+    (
+        "vesper-schema-asyncapi",
+        "@vesper-codegen/asyncapi, built by Stage 2 and run through Loom by `aspect ci test-loom-protocol-codegen` (.aspect/loom-protocol-acceptance.axl)",
+    ),
+    (
+        "vesper-schema-codegen",
+        "@vesper-codegen/core, built by Stage 2 and run through Loom by `aspect ci test-loom-protocol-codegen` (.aspect/loom-protocol-acceptance.axl) as a dependency of the protobuf guest",
+    ),
+    (
+        "vesper-schema-manifest",
+        "@vesper-codegen/manifest, built by Stage 2 and run through Loom by `aspect ci test-loom-protocol-codegen` (.aspect/loom-protocol-acceptance.axl) as a dependency of the protobuf guest",
+    ),
+    (
+        "vesper-schema-json",
+        "@vesper-codegen/schema-json, built by Stage 2 and run through Loom by `aspect ci test-loom-protocol-codegen` (.aspect/loom-protocol-acceptance.axl) as a dependency of those guests",
+    ),
+    (
+        "vesper-schema-json-guest",
+        "@vesper-codegen/json-guest, built by Stage 2 and run through Loom by `aspect ci test-loom-protocol-codegen` (.aspect/loom-protocol-acceptance.axl) as a dependency of those guests",
+    ),
+    (
+        "vesper-verify-inventory",
+        "@vesper/verify-inventory, built by //:stage2_compiler and run by `aspect ci inventory-native-contracts` (.aspect/native-verifier-inventory.axl)",
+    ),
 ];
 
 pub fn compiler_package_probe(
