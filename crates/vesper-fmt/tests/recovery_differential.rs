@@ -336,3 +336,27 @@ fn limit_sweeps_fail_at_the_same_point() {
     }
     report(&failures);
 }
+
+/// A raw prefix that starts no raw identifier or raw string (#5961): `r`
+/// and two or more `#` with no quote is one invalid token from the `r`,
+/// while `r#` before anything else is `r` and an invalid `#`.
+#[test]
+fn raw_prefix_errors_match() {
+    let mut failures = vec![];
+    for body in [
+        "r##out",
+        "r###x",
+        "r##",
+        "r#1",
+        "r# x",
+        "r#Out",
+        "r#out",
+        "r##\"s\"##",
+    ] {
+        let source = format!("fn f() -> u64 {{\n    {body}\n}}\n");
+        if let Some(d) = compare(&source, Limits::default()) {
+            failures.push(format!("{body:?}: {d}"));
+        }
+    }
+    report(&failures);
+}

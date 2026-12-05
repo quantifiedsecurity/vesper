@@ -341,10 +341,7 @@ fn record(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
         } else {
             0
         };
-        debug_assert_eq!(
-            args.len(),
-            6 + np + callees.len() + homes + views + runtime
-        );
+        debug_assert_eq!(args.len(), 6 + np + callees.len() + homes + views + runtime);
         r.defined.push(Defined {
             func,
             key: function,
