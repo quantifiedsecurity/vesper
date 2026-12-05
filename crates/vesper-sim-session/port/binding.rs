@@ -787,6 +787,7 @@ unsafe extern "C" {
     fn vesper_sim_sim_process_table_len(t: *mut u64) -> i64;
     fn vesper_sim_sim_process_table_new(result: *mut u64, n: i64, max_epochs: i64) -> i64;
     fn vesper_sim_sim_process_table_restart(result: *mut u64, t: *mut u64, p: i64) -> i64;
+    fn vesper_sim_sim_umem_hex(bytes: *mut u64) -> i64;
     fn vesper_sim_sim_validate_log_bounds(max_records: i64, max_bytes: i64, max_record_bytes: i64) -> i64;
     fn vesper_sim_sim_validate_model_bounds(max_events: i64, max_epochs: i64, max_instances: i64, n_processes: i64, n_logs: i64, n_networks: i64, n_faults: i64, n_failures: i64) -> i64;
     fn vesper_sim_sim_validate_network_bounds(max_in_flight: i64, max_inbox: i64, max_message_bytes: i64, timeout_code: i64, unreachable_code: i64) -> i64;
@@ -794,6 +795,7 @@ unsafe extern "C" {
     fn vesper_sim_sim_validate_warp_bounds(max_in_flight: i64, max_leases: i64, n_nics: i64, n_links: i64, n_flows: i64, n_events: i64) -> i64;
     fn vesper_sim_sim_validate_warp_link_params(loss_ppm: i64, dup_ppm: i64, reorder_ppm: i64, ge_g2b: i64, ge_b2g: i64, ge_lg: i64, ge_lb: i64, buffer_packets: i64, rate_bps: i64) -> i64;
     fn vesper_sim_sim_warp_admit_allows(in_flight: i64, egress_in_flight: i64, max_in_flight: i64) -> i64;
+    fn vesper_sim_sim_warp_burst_packet(result: *mut u64, rng: *mut u64, cid: i64, pkt_num: i64, malformed_ppm: i64, unknown_cid_ppm: i64, payload_bytes: i64) -> i64;
     fn vesper_sim_splitmix_chance(state: *mut u64, ppm: i64) -> i64;
     fn vesper_sim_splitmix_next(state: *mut u64) -> i64;
     fn vesper_sim_stationary_bad_ppm(good_to_bad_ppm: i64, bad_to_good_ppm: i64) -> i64;
@@ -1326,6 +1328,15 @@ pub fn sim_process_table_restart(t: &mut vesper__sim_2session__process__ProcessT
     <(u8, u64) as Abi>::get(&result[0..])
 }
 
+/// Calls `sim_umem_hex` of the Vesper library `sim` (`vesper_sim_sim_umem_hex`).
+pub fn sim_umem_hex(bytes: &[u8]) -> Vec<u8> {
+    // SAFETY: `vesper_sim_sim_umem_hex` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_sim_sim_umem_hex(view_bytes) });
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
 /// Calls `sim_validate_log_bounds` of the Vesper library `sim` (`vesper_sim_sim_validate_log_bounds`).
 pub fn sim_validate_log_bounds(max_records: u64, max_bytes: u64, max_record_bytes: u64) -> bool {
     // SAFETY: `vesper_sim_sim_validate_log_bounds` has exactly this signature in the export ABI; every
@@ -1388,6 +1399,19 @@ pub fn sim_warp_admit_allows(in_flight: u64, egress_in_flight: u64, max_in_fligh
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_sim_sim_warp_admit_allows(in_flight as i64, egress_in_flight as i64, max_in_flight as i64) };
     raw != 0
+}
+
+/// Calls `sim_warp_burst_packet` of the Vesper library `sim` (`vesper_sim_sim_warp_burst_packet`).
+pub fn sim_warp_burst_packet(rng: &mut u64, cid: u64, pkt_num: u64, malformed_ppm: u32, unknown_cid_ppm: u32, payload_bytes: u32) -> (u8, u32, Vec<u8>) {
+    let mut result = [0u64; 3];
+    let mut arg_rng = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*rng, &mut arg_rng);
+    // SAFETY: `vesper_sim_sim_warp_burst_packet` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_sim_sim_warp_burst_packet(result.as_mut_ptr(), arg_rng.as_mut_ptr(), cid as i64, pkt_num as i64, malformed_ppm as i64, unknown_cid_ppm as i64, payload_bytes as i64) };
+    *rng = <u64 as Abi>::get(&arg_rng);
+    (<u8 as Abi>::get(&result[0..]), <u32 as Abi>::get(&result[1..]), unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, result[2]) })
 }
 
 /// Calls `splitmix_chance` of the Vesper library `sim` (`vesper_sim_splitmix_chance`).

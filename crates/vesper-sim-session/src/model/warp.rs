@@ -68,10 +68,11 @@ const LINK_PARAMS_PROBABILITY: u8 = 1;
 const FLOW_SEED_SALT: u64 = 0x5741_5250;
 /// First byte of an emitted short header: fixed bit set, 4-byte packet number.
 const SHORT_HEADER_FIRST_BYTE: u8 = 0x43;
-/// [`SHORT_HEADER_FIRST_BYTE`] with the long-header form bit set.
-const LONG_HEADER_FIRST_BYTE: u8 = 0xc3;
-/// Bytes kept of a deliberately truncated datagram, short of a full header.
-const TRUNCATED_DATAGRAM_BYTES: u32 = 7;
+/// Packet kind codes returned by `sim_warp_burst_packet`.
+const PACKET_KIND_VALID: u8 = 0;
+const PACKET_KIND_UNKNOWN_CID: u8 = 1;
+const PACKET_KIND_TRUNCATED: u8 = 2;
+const PACKET_KIND_LONG_HEADER: u8 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1037,30 +1038,20 @@ impl WarpState {
                     let state = &mut self.flows[*flow];
                     let pkt_num = state.next_pn;
                     state.next_pn += 1;
-                    let malformed = state.rng.chance(f.malformed_ppm);
-                    let which = state.rng.next_u64();
-                    let unknown = state.rng.chance(f.unknown_cid_ppm);
-                    let (kind, first, dcid) = if malformed {
-                        if which.is_multiple_of(2) {
-                            (PacketKind::Truncated, SHORT_HEADER_FIRST_BYTE, f.cid)
-                        } else {
-                            (PacketKind::LongHeader, LONG_HEADER_FIRST_BYTE, f.cid)
-                        }
-                    } else if unknown {
-                        let mut other = which;
-                        if other == f.cid {
-                            other ^= 1;
-                        }
-                        (PacketKind::UnknownCid, SHORT_HEADER_FIRST_BYTE, other)
-                    } else {
-                        (PacketKind::Valid, SHORT_HEADER_FIRST_BYTE, f.cid)
-                    };
-                    let mut head = umem::short_header(first, dcid, pkt_num);
-                    let len = if kind == PacketKind::Truncated {
-                        head.truncate(TRUNCATED_DATAGRAM_BYTES as usize);
-                        TRUNCATED_DATAGRAM_BYTES
-                    } else {
-                        f.payload_bytes + umem::SHORT_HEADER_BYTES
+                    let (kind_code, len, head) = crate::port::sim_warp_burst_packet(
+                        state.rng.state_mut(),
+                        f.cid,
+                        pkt_num,
+                        f.malformed_ppm,
+                        f.unknown_cid_ppm,
+                        f.payload_bytes,
+                    );
+                    let kind = match kind_code {
+                        PACKET_KIND_VALID => PacketKind::Valid,
+                        PACKET_KIND_UNKNOWN_CID => PacketKind::UnknownCid,
+                        PACKET_KIND_TRUNCATED => PacketKind::Truncated,
+                        PACKET_KIND_LONG_HEADER => PacketKind::LongHeader,
+                        other => panic!("unexpected packet kind code {other}"),
                     };
                     let packet = self.next_packet;
                     self.next_packet += 1;
@@ -1564,5 +1555,194 @@ impl WarpState {
             response,
             park,
         })
+    }
+}
+
+#[cfg(test)]
+mod port_differential {
+    use super::*;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    const DIFF_CASES: usize = 5_000;
+    const LONG_HEADER_FIRST_BYTE: u8 = 0xc3;
+    const TRUNCATED_DATAGRAM_BYTES: u32 = 7;
+
+    fn rust_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn rust_burst_packet(
+        rng: &mut SplitMix64,
+        cid: u64,
+        pkt_num: u64,
+        malformed_ppm: u32,
+        unknown_cid_ppm: u32,
+        payload_bytes: u32,
+    ) -> (PacketKind, u32, Vec<u8>) {
+        let malformed = rng.chance(malformed_ppm);
+        let which = rng.next_u64();
+        let unknown = rng.chance(unknown_cid_ppm);
+        let (kind, first, dcid) = if malformed {
+            if which.is_multiple_of(2) {
+                (PacketKind::Truncated, SHORT_HEADER_FIRST_BYTE, cid)
+            } else {
+                (PacketKind::LongHeader, LONG_HEADER_FIRST_BYTE, cid)
+            }
+        } else if unknown {
+            let mut other = which;
+            if other == cid {
+                other ^= 1;
+            }
+            (PacketKind::UnknownCid, SHORT_HEADER_FIRST_BYTE, other)
+        } else {
+            (PacketKind::Valid, SHORT_HEADER_FIRST_BYTE, cid)
+        };
+        let mut head = umem::short_header(first, dcid, pkt_num);
+        let len = if kind == PacketKind::Truncated {
+            head.truncate(TRUNCATED_DATAGRAM_BYTES as usize);
+            TRUNCATED_DATAGRAM_BYTES
+        } else {
+            payload_bytes + umem::SHORT_HEADER_BYTES
+        };
+        (kind, len, head)
+    }
+
+    #[test]
+    fn burst_packet_and_hex_match_rust_reference() {
+        let mut driver = SplitMix64::new(0x5eed_cafe_1234_5678);
+        let ppm_choices = [0_u32, 100_000, 500_000, 1_000_000];
+        for i in 0..DIFF_CASES {
+            let seed = driver.next_u64();
+            let cid = driver.next_u64();
+            let pkt_num = driver.next_u64() & umem::MAX_PACKET_NUMBER;
+            let malformed_ppm = ppm_choices[i % ppm_choices.len()];
+            let unknown_cid_ppm = ppm_choices[(i / ppm_choices.len()) % ppm_choices.len()];
+            let payload_bytes = ((driver.next_u64() % 1200) + 16) as u32;
+
+            let mut rust_rng = SplitMix64::new(seed);
+            let (r_kind, r_len, r_head) = rust_burst_packet(
+                &mut rust_rng,
+                cid,
+                pkt_num,
+                malformed_ppm,
+                unknown_cid_ppm,
+                payload_bytes,
+            );
+
+            let mut port_state = seed;
+            let (p_kind_code, p_len, p_head) = crate::port::sim_warp_burst_packet(
+                &mut port_state,
+                cid,
+                pkt_num,
+                malformed_ppm,
+                unknown_cid_ppm,
+                payload_bytes,
+            );
+            let p_kind = match p_kind_code {
+                PACKET_KIND_VALID => PacketKind::Valid,
+                PACKET_KIND_UNKNOWN_CID => PacketKind::UnknownCid,
+                PACKET_KIND_TRUNCATED => PacketKind::Truncated,
+                PACKET_KIND_LONG_HEADER => PacketKind::LongHeader,
+                other => panic!("unexpected packet kind code {other}"),
+            };
+
+            assert_eq!(p_kind, r_kind, "case {i} kind");
+            assert_eq!(p_len, r_len, "case {i} len");
+            assert_eq!(p_head, r_head, "case {i} head");
+            assert_eq!(port_state, *rust_rng.state_mut(), "case {i} rng state");
+            assert_eq!(umem::hex(&p_head), rust_hex(&r_head), "case {i} hex");
+        }
+        assert_eq!(umem::hex(&[]), rust_hex(&[]));
+        assert_eq!(umem::hex(&[0x00, 0x0f, 0xa5, 0xff]), "000fa5ff");
+    }
+
+    fn measure_abba(
+        rounds: usize,
+        mut port_fn: impl FnMut(),
+        mut rust_fn: impl FnMut(),
+    ) -> (f64, f64, f64) {
+        let mut ratios = Vec::with_capacity(rounds * 2);
+        for _ in 0..rounds {
+            let t0 = Instant::now();
+            port_fn();
+            let a1 = t0.elapsed().as_nanos().max(1) as f64;
+            let t1 = Instant::now();
+            rust_fn();
+            let b1 = t1.elapsed().as_nanos().max(1) as f64;
+            ratios.push(a1 / b1);
+
+            let t2 = Instant::now();
+            rust_fn();
+            let b2 = t2.elapsed().as_nanos().max(1) as f64;
+            let t3 = Instant::now();
+            port_fn();
+            let a2 = t3.elapsed().as_nanos().max(1) as f64;
+            ratios.push(a2 / b2);
+        }
+        ratios.sort_by(f64::total_cmp);
+        let n = ratios.len();
+        let med = ratios[n / 2];
+        let lo = ratios[(n * 25) / 1000];
+        let hi = ratios[(n * 975) / 1000];
+        (med, lo, hi)
+    }
+
+    #[test]
+    #[ignore]
+    fn abba_burst_packet_and_hex() {
+        const ROUNDS: usize = 40;
+        const ITERS: usize = 2000;
+        let sample = [
+            0x43u8, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 1, 2, 3, 4,
+        ];
+
+        let (hex_med, hex_lo, hex_hi) = measure_abba(
+            ROUNDS,
+            || {
+                for _ in 0..ITERS {
+                    black_box(umem::hex(black_box(&sample)));
+                }
+            },
+            || {
+                for _ in 0..ITERS {
+                    black_box(rust_hex(black_box(&sample)));
+                }
+            },
+        );
+        eprintln!("umem_hex port/rust median {hex_med:.3}x [{hex_lo:.3}, {hex_hi:.3}]");
+
+        let (burst_med, burst_lo, burst_hi) = measure_abba(
+            ROUNDS,
+            || {
+                let mut state = 0x1234_5678_9abc_def0_u64;
+                for i in 0..ITERS {
+                    black_box(crate::port::sim_warp_burst_packet(
+                        &mut state,
+                        0xfeed_face_cafe_babe,
+                        i as u64,
+                        100_000,
+                        100_000,
+                        1200,
+                    ));
+                }
+            },
+            || {
+                let mut rng = SplitMix64::new(0x1234_5678_9abc_def0_u64);
+                for i in 0..ITERS {
+                    black_box(rust_burst_packet(
+                        &mut rng,
+                        0xfeed_face_cafe_babe,
+                        i as u64,
+                        100_000,
+                        100_000,
+                        1200,
+                    ));
+                }
+            },
+        );
+        eprintln!(
+            "warp_burst_packet port/rust median {burst_med:.3}x [{burst_lo:.3}, {burst_hi:.3}]"
+        );
     }
 }

@@ -52,6 +52,9 @@ impl SplitMix64 {
     pub fn chance(&mut self, ppm: u32) -> bool {
         port::splitmix_chance(&mut self.0, ppm)
     }
+    pub(crate) fn state_mut(&mut self) -> &mut u64 {
+        &mut self.0
+    }
 }
 
 /// FNV-1a of a name, used to derive per-link and per-flow seeds.

@@ -1647,3 +1647,78 @@ pub fn sim_validate_warp_link_params(
 pub fn sim_warp_admit_allows(in_flight: u64, egress_in_flight: u64, max_in_flight: u64) -> bool {
     warp_admit_allows(in_flight, egress_in_flight, max_in_flight)
 }
+
+// ---------------------------------------------------------------------------
+// Part 7: UMEM lowercase hex encoding and Warp burst packet synthesis.
+
+const SHORT_HEADER_FIRST_BYTE: u8 = 0x43;
+const LONG_HEADER_FIRST_BYTE: u8 = 0xc3;
+const TRUNCATED_DATAGRAM_BYTES: u64 = 7;
+
+const PACKET_KIND_VALID: u8 = 0;
+const PACKET_KIND_UNKNOWN_CID: u8 = 1;
+const PACKET_KIND_TRUNCATED: u8 = 2;
+const PACKET_KIND_LONG_HEADER: u8 = 3;
+
+const HEX_RADIX_MASK: u8 = 0x0f;
+const HEX_NIBBLE_SHIFT: u8 = 4;
+const HEX_DECIMAL_LIMIT: u8 = 10;
+const ASCII_ZERO: u8 = 48;
+const ASCII_LOWER_A_MINUS_10: u8 = 87;
+
+fn hex_nibble(n: u8) -> u8 {
+    if n < HEX_DECIMAL_LIMIT {
+        wrapping_add(ASCII_ZERO, n)
+    } else {
+        wrapping_add(ASCII_LOWER_A_MINUS_10, n)
+    }
+}
+
+pub fn sim_umem_hex(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let n = bytes.len();
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](wrapping_mul(n, 2));
+    for i in 0..n {
+        let b = match bytes.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        r#out.push(hex_nibble((b >> HEX_NIBBLE_SHIFT) & HEX_RADIX_MASK));
+        r#out.push(hex_nibble(b & HEX_RADIX_MASK));
+    }
+    r#out
+}
+
+pub fn sim_warp_burst_packet(
+    inout rng: u64,
+    cid: u64,
+    pkt_num: u64,
+    malformed_ppm: u32,
+    unknown_cid_ppm: u32,
+    payload_bytes: u32
+) -> (u8, u32, ChunkSeq[u8]) {
+    let malformed = splitmix_chance(inout rng, malformed_ppm);
+    let which = splitmix_next(inout rng);
+    let unknown = splitmix_chance(inout rng, unknown_cid_ppm);
+    let mut kind = PACKET_KIND_VALID;
+    let mut first = SHORT_HEADER_FIRST_BYTE;
+    let mut dcid = cid;
+    if malformed {
+        if which % 2 == 0 {
+            kind = PACKET_KIND_TRUNCATED;
+        } else {
+            kind = PACKET_KIND_LONG_HEADER;
+            first = LONG_HEADER_FIRST_BYTE;
+        }
+    } else if unknown {
+        kind = PACKET_KIND_UNKNOWN_CID;
+        dcid = if which == cid { which ^ 1 } else { which };
+    }
+    let mut head = short_header(first, dcid, pkt_num);
+    let len = if kind == PACKET_KIND_TRUNCATED {
+        head.resize(TRUNCATED_DATAGRAM_BYTES, 0);
+        wrapping_u32(TRUNCATED_DATAGRAM_BYTES)
+    } else {
+        wrapping_add(payload_bytes, wrapping_u32(SHORT_HEADER_BYTES))
+    };
+    (kind, len, head)
+}

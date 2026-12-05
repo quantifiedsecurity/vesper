@@ -1114,7 +1114,7 @@ pub fn short_header(first_byte: u8, dcid: u64, pkt_num: u64) -> Vec<u8> {
 
 /// Build the bytes of a datagram's materialised head.
 pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    String::from_utf8(crate::port::sim_umem_hex(bytes)).expect("sim_umem_hex emits valid ASCII hex")
 }
 
 /// One journaled mutating call on a [`Umem`].
