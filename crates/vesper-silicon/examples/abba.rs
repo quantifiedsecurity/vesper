@@ -26,6 +26,8 @@
 //!   prologue in each encoding, 64 times.
 //! - `hazard-ops`: `check_ops` over a 256-operation trace of reads, consumes,
 //!   writes and modifies of the vendor RP2040 registers.
+//! - `svd-model`: `DeviceModel::from_svd` of the vendor RP2040 SVD (parse,
+//!   access classification of every field) and the class of every register.
 
 use std::time::Instant;
 use vesper_bench::{PairedSample, analyze_pairs};
@@ -187,6 +189,15 @@ macro_rules! workloads {
                 f.len() as u64 + f.iter().map(|f| f.message.len() as u64).sum::<u64>()
             }
 
+            pub fn svd_model(_: u64) -> u64 {
+                let m = DeviceModel::from_svd(RP2040).unwrap();
+                m.peripherals
+                    .iter()
+                    .flat_map(|p| p.registers.iter())
+                    .map(|r| r.class() as u64 + r.fields.len() as u64)
+                    .sum()
+            }
+
             pub fn imsic(seed: u64) -> u64 {
                 let mut f = ImsicFile::new(2047).unwrap();
                 f.csr_write(0x70, 1).unwrap();
@@ -217,7 +228,7 @@ workloads!(port_build, vesper_silicon);
 
 type Work = fn(u64) -> u64;
 
-const WORKLOADS: [(&str, Work, Work); 7] = [
+const WORKLOADS: [(&str, Work, Work); 8] = [
     ("dtb-parse", rust_build::dtb_parse, port_build::dtb_parse),
     (
         "dtb-platform",
@@ -233,6 +244,7 @@ const WORKLOADS: [(&str, Work, Work); 7] = [
     ("imsic", rust_build::imsic, port_build::imsic),
     ("prologue", rust_build::prologue, port_build::prologue),
     ("hazard-ops", rust_build::hazard_ops, port_build::hazard_ops),
+    ("svd-model", rust_build::svd_model, port_build::svd_model),
 ];
 
 /// Total nanoseconds for `ops` timed runs after `ops / 4` warm-up ones.

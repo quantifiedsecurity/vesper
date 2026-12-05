@@ -1,0 +1,194 @@
+// Module svd of @vesper/silicon (see lib.ves): the access classification and
+// the register classes of src/svd.rs.
+//
+// `svd-parser` stays in Rust. The wrapper (src/svd.rs under cfg(vesper_port))
+// turns the parsed enums into the small codes below and builds the
+// `SvdError::UnsupportedAccess` detail text from the original values, so only
+// the decision is made here.
+
+// `Access` codes (None means ReadWrite, as `classify` defaults it).
+const ACCESS_READ_ONLY: u64 = 0;
+const ACCESS_WRITE_ONLY: u64 = 1;
+const ACCESS_READ_WRITE: u64 = 2;
+const ACCESS_WRITE_ONCE: u64 = 3;
+const ACCESS_READ_WRITE_ONCE: u64 = 4;
+
+// `ModifiedWriteValues` codes; MWV_OTHER is any variant the model rejects.
+const MWV_NONE: u64 = 0;
+const MWV_ONE_TO_CLEAR: u64 = 1;
+const MWV_ONE_TO_SET: u64 = 2;
+const MWV_ONE_TO_TOGGLE: u64 = 3;
+const MWV_ZERO_TO_CLEAR: u64 = 4;
+const MWV_MODIFY: u64 = 5;
+
+// `ReadAction` codes; READ_ACTION_OTHER is `set` or `modifyExternal`.
+const READ_ACTION_NONE: u64 = 0;
+const READ_ACTION_CLEAR: u64 = 1;
+const READ_ACTION_MODIFY: u64 = 2;
+
+// `FieldAccess` codes (the variant index of src/svd.rs).
+const FIELD_READ_WRITE: u64 = 0;
+const FIELD_READ_ONLY: u64 = 1;
+const FIELD_WRITE_ONLY: u64 = 2;
+const FIELD_WRITE_1_TO_CLEAR: u64 = 3;
+const FIELD_READ_TO_CLEAR: u64 = 4;
+const FIELD_WRITE_1_TO_SET: u64 = 5;
+const FIELD_WRITE_1_TO_TOGGLE: u64 = 6;
+const FIELD_WRITE_0_TO_CLEAR: u64 = 7;
+const FIELD_READ_SIDE_EFFECT: u64 = 8;
+const FIELD_READ_SIDE_EFFECT_WRITE: u64 = 9;
+
+// Error codes returned by `m_classify` in place of a `FieldAccess` code.
+const ERR_READ_ACTION: u64 = 100;
+const ERR_READ_ONLY_MWV: u64 = 101;
+const ERR_WRITE_ONLY_READ_ACTION: u64 = 102;
+const ERR_WRITE_ONLY_MWV: u64 = 103;
+const ERR_READ_WRITE_MWV: u64 = 104;
+const ERR_READ_ACTION_WITH_MWV: u64 = 105;
+
+// `RegisterClass` codes (the variant index of src/svd.rs).
+const CLASS_READ_ONLY: u64 = 0;
+const CLASS_WRITE_ONLY: u64 = 1;
+const CLASS_READ_TO_CLEAR: u64 = 2;
+const CLASS_CONSUME_WRITE: u64 = 3;
+const CLASS_WRITE_CLEAR: u64 = 4;
+const CLASS_READ_WRITE: u64 = 5;
+
+fn access_or_default(access: u64) -> u64 {
+    if access > ACCESS_READ_WRITE_ONCE {
+        ACCESS_READ_WRITE
+    } else {
+        access
+    }
+}
+
+// The `FieldAccess` code of one field, or an `ERR_*` code. `mwv` and
+// `read_action` carry one extra value past the accepted ones for the variants
+// the model rejects.
+pub fn m_classify(access: u64, mwv: u64, read_action: u64) -> u64 {
+    let read_clears = read_action == READ_ACTION_CLEAR;
+    let read_modifies = read_action == READ_ACTION_MODIFY;
+    if read_action != READ_ACTION_NONE && !read_clears && !read_modifies {
+        return ERR_READ_ACTION;
+    }
+    let a = access_or_default(access);
+    if a == ACCESS_READ_ONLY {
+        if mwv != MWV_NONE && mwv != MWV_MODIFY {
+            return ERR_READ_ONLY_MWV;
+        }
+        if read_clears {
+            return FIELD_READ_TO_CLEAR;
+        }
+        if read_modifies {
+            return FIELD_READ_SIDE_EFFECT;
+        }
+        return FIELD_READ_ONLY;
+    }
+    if a == ACCESS_WRITE_ONLY || a == ACCESS_WRITE_ONCE {
+        if read_clears || read_modifies {
+            return ERR_WRITE_ONLY_READ_ACTION;
+        }
+        if mwv == MWV_NONE || mwv == MWV_MODIFY {
+            return FIELD_WRITE_ONLY;
+        }
+        return ERR_WRITE_ONLY_MWV;
+    }
+    let w = if mwv == MWV_NONE || mwv == MWV_MODIFY {
+        FIELD_READ_WRITE
+    } else if mwv == MWV_ONE_TO_CLEAR {
+        FIELD_WRITE_1_TO_CLEAR
+    } else if mwv == MWV_ONE_TO_SET {
+        FIELD_WRITE_1_TO_SET
+    } else if mwv == MWV_ONE_TO_TOGGLE {
+        FIELD_WRITE_1_TO_TOGGLE
+    } else if mwv == MWV_ZERO_TO_CLEAR {
+        FIELD_WRITE_0_TO_CLEAR
+    } else {
+        return ERR_READ_WRITE_MWV;
+    };
+    if (read_clears || read_modifies) && w != FIELD_READ_WRITE {
+        return ERR_READ_ACTION_WITH_MWV;
+    }
+    if read_clears {
+        return FIELD_READ_TO_CLEAR;
+    }
+    if read_modifies {
+        return FIELD_READ_SIDE_EFFECT_WRITE;
+    }
+    w
+}
+
+fn consuming_read(access: u64) -> bool {
+    access == FIELD_READ_TO_CLEAR
+        || access == FIELD_READ_SIDE_EFFECT
+        || access == FIELD_READ_SIDE_EFFECT_WRITE
+}
+
+fn writable(access: u64) -> bool {
+    access != FIELD_READ_ONLY && access != FIELD_READ_TO_CLEAR && access != FIELD_READ_SIDE_EFFECT
+}
+
+fn rmw_hazard(access: u64) -> bool {
+    access == FIELD_WRITE_1_TO_CLEAR
+        || access == FIELD_WRITE_1_TO_TOGGLE
+        || access == FIELD_WRITE_0_TO_CLEAR
+}
+
+// `RegisterModel::class` over the `FieldAccess` codes of a register's fields.
+pub fn m_register_class(in accesses: Slice[u64]) -> u64 {
+    let n = accesses.len();
+    let mut all_read_only = true;
+    let mut all_write_only = true;
+    let mut has_read_to_clear = false;
+    let mut any_consuming = false;
+    let mut any_writable = false;
+    let mut any_rmw = false;
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let a = match accesses.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        if a != FIELD_READ_ONLY {
+            all_read_only = false;
+        }
+        if a != FIELD_WRITE_ONLY {
+            all_write_only = false;
+        }
+        if a == FIELD_READ_TO_CLEAR {
+            has_read_to_clear = true;
+        }
+        if consuming_read(a) {
+            any_consuming = true;
+        }
+        if writable(a) {
+            any_writable = true;
+        }
+        if rmw_hazard(a) {
+            any_rmw = true;
+        }
+        i = wrapping_add(i, 1);
+    }
+    if all_read_only {
+        return CLASS_READ_ONLY;
+    }
+    if all_write_only {
+        return CLASS_WRITE_ONLY;
+    }
+    if has_read_to_clear {
+        return CLASS_READ_TO_CLEAR;
+    }
+    if any_consuming {
+        if any_writable {
+            return CLASS_CONSUME_WRITE;
+        }
+        return CLASS_READ_TO_CLEAR;
+    }
+    if any_rmw {
+        return CLASS_WRITE_CLEAR;
+    }
+    CLASS_READ_WRITE
+}

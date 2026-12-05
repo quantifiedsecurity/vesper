@@ -1503,6 +1503,8 @@ unsafe extern "C" {
     fn vesper_silicon_msi_address(c: *mut u64, supervisor: i64, hart: i64, guest: i64) -> i64;
     fn vesper_silicon_prologue_aarch64(result: *mut u64, code: *mut u64) -> i64;
     fn vesper_silicon_prologue_x86_64(result: *mut u64, code: *mut u64) -> i64;
+    fn vesper_silicon_svd_classify(access: i64, mwv: i64, read_action: i64) -> i64;
+    fn vesper_silicon_svd_register_class(accesses: *mut u64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `silicon`.
@@ -2441,6 +2443,24 @@ pub fn prologue_x86_64(code: &[u8]) -> repr::Prologue {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(code, |view_code| unsafe { vesper_silicon_prologue_x86_64(result.as_mut_ptr(), view_code) });
     vesper_port_abi::mirror_from_words::<repr::Prologue>(&result[0..])
+}
+
+/// Calls `svd_classify` of the Vesper library `silicon` (`vesper_silicon_svd_classify`).
+pub fn svd_classify(access: u64, mwv: u64, read_action: u64) -> u64 {
+    // SAFETY: `vesper_silicon_svd_classify` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_silicon_svd_classify(access as i64, mwv as i64, read_action as i64) };
+    raw as u64
+}
+
+/// Calls `svd_register_class` of the Vesper library `silicon` (`vesper_silicon_svd_register_class`).
+pub fn svd_register_class(accesses: &[u64]) -> u64 {
+    // SAFETY: `vesper_silicon_svd_register_class` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(accesses, |view_accesses| unsafe { vesper_silicon_svd_register_class(view_accesses) });
+    raw as u64
 }
 
 impl Aplic {
