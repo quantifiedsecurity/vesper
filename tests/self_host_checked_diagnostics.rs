@@ -380,10 +380,11 @@ fn missing_traits_on_function_bounds_match_rust() {
         let source = format!("fn f[T: {name}](x: T) -> u64 {{ 0 }}");
         // `Telemetrable` is appended to the text like the builtin items, so the
         // bounded module reaches the trace gate, which declines it.
-        let expected = if name == "Telemetrable" {
-            "trace"
-        } else {
-            "frontend"
+        let expected = match name.as_str() {
+            "Telemetrable" => "trace",
+            // The builtin traits are certified once pass 2 is clean.
+            "Eq" | "Ord" | "Hash" => CERTIFIED,
+            _ => "frontend",
         };
         assert_eq!(vesper_fields(&source), Err(expected.to_owned()), "{name}");
     }
@@ -393,12 +394,17 @@ fn missing_traits_on_function_bounds_match_rust() {
         vesper_fields("trait Present {} fn f[T: Present](x: T) -> u64 { 0 }"),
         Err(CERTIFIED.to_owned())
     );
-    for source in [
-        "fn f[T](x: T) -> u64 where X: Missing { 0 } fn g[T: Eq](x: T) -> u64 { 0 }",
-        "use model Ghost; fn f[T: Missing](x: T) -> u64 { 0 }",
-    ] {
-        assert_eq!(vesper_fields(source), Err("frontend".to_owned()));
-    }
+    // A bound on a name that is no parameter, beside a builtin bound: Pact's
+    // own rows, the same as Rust's.
+    let unknown_param =
+        "fn f[T](x: T) -> u64 where X: Missing { 0 } fn g[T: Eq](x: T) -> u64 { 0 }";
+    let reference = rust(unknown_param).unwrap();
+    assert!(!reference.is_empty());
+    assert_eq!(vesper_fields(unknown_param), Ok(hybrid_fields(&reference)));
+    assert_eq!(
+        vesper_fields("use model Ghost; fn f[T: Missing](x: T) -> u64 { 0 }"),
+        Err("frontend".to_owned())
+    );
 }
 
 #[test]
@@ -422,10 +428,9 @@ fn explicit_local_trait_declarations_match_rust_rejections() {
          fn show_value[T: Show](in x: T) -> i64 { x.show() }";
     assert!(rust(valid).unwrap().is_empty());
     assert_eq!(vesper_fields(valid), Err(CERTIFIED.to_owned()));
-    assert_eq!(
-        vesper_fields("trait Show { fn show(in self) -> i64; } fn f[T: Eq](in x: T) -> i64 { 0 }"),
-        Err("frontend".to_owned())
-    );
+    let builtin_bound = "trait Show { fn show(in self) -> i64; } fn f[T: Eq](in x: T) -> i64 { 0 }";
+    assert!(rust(builtin_bound).unwrap().is_empty());
+    assert_eq!(vesper_fields(builtin_bound), Err(CERTIFIED.to_owned()));
     assert_eq!(
         vesper_fields(
             "trait Show { fn show(in self) -> i64; } type Alias = i64; fn f[T: Show](x: T) -> Alias { 0 }"
@@ -3457,6 +3462,12 @@ fn builtin_trait_fixtures_match_rust_or_decline() {
     assert_eq!(valid.unparsed + rejected.unparsed, 0);
     assert!(valid.differ.is_empty(), "{:#?}", valid.differ);
     assert!(rejected.differ.is_empty(), "{:#?}", rejected.differ);
+    let certified = valid.matched + valid.declined.get(CERTIFIED).copied().unwrap_or(0);
+    assert!(
+        certified >= MIN_BOUNDED_FIXTURES_CERTIFIED,
+        "{certified} certified: {:?}",
+        valid.declined
+    );
     assert!(
         rejected.matched >= MIN_DERIVE_REJECTS_MATCHED,
         "{} matched: {:?}",
@@ -3464,6 +3475,9 @@ fn builtin_trait_fixtures_match_rust_or_decline() {
         rejected.declined
     );
 }
+
+/// `max` and `sorted`: bounds over the builtin `Ord` and a derived conformance.
+const MIN_BOUNDED_FIXTURES_CERTIFIED: usize = 2;
 
 /// `derive_field`, `derive_nested` and `derive_shape`.
 const MIN_DERIVE_REJECTS_MATCHED: usize = 3;
