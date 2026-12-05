@@ -340,19 +340,34 @@ fn mutants_match_rust() {
     assert_eq!(bad, 0);
 }
 
+/// The extractor's refusal of an effectful function type with no ambient
+/// monad (src/lean_nodes.rs).
+const HEAD_NEEDS_MONAD: &str = "effectful function type needs an ambient Lean monad";
+
 /// The head of every world whose full extraction succeeds is the first
 /// declarations of the full module: removing the functions changes nothing
 /// before them.
 #[test]
 fn head_is_a_prefix_of_the_full_module() {
     let mut full = 0;
+    let mut head_refused = 0;
     let (mut head_bytes, mut full_bytes) = (0, 0);
     for c in corpus() {
         let Ok(module) = vesper::lean::extract_module(&c.world) else {
             continue;
         };
         full += 1;
-        let head = vesper::lean::extract_module(&head_world(&c.world)).unwrap();
+        let head = match vesper::lean::extract_module(&head_world(&c.world)) {
+            Ok(head) => head,
+            // A world whose types hold effectful function values: only its
+            // functions give the first-order callback model the ambient
+            // monad (`callbacks::prepare`), so the head alone is refused.
+            Err(e) if e == HEAD_NEEDS_MONAD => {
+                head_refused += 1;
+                continue;
+            }
+            Err(e) => panic!("{}: {e}", c.name),
+        };
         let (h, f) = (namespace(&head), namespace(&module));
         assert!(h.len() <= f.len(), "{}", c.name);
         assert_eq!(h, &f[..h.len()], "{}", c.name);
@@ -360,10 +375,11 @@ fn head_is_a_prefix_of_the_full_module() {
         full_bytes += module.render().unwrap().len();
     }
     eprintln!(
-        "lean head: {full} of {} worlds extract in full; the head is {head_bytes} of their {full_bytes} bytes",
+        "lean head: {full} of {} worlds extract in full ({head_refused} refuse the head alone); \
+         the head is {head_bytes} of their {full_bytes} bytes",
         corpus().len()
     );
-    assert!(full > 0);
+    assert!(full > head_refused);
 }
 
 /// ABBA timing of the head, Rust against Vesper

@@ -329,7 +329,8 @@ fn vectors() -> Vec<Vec<OsString>> {
         s(&["é"]),
         s(&["\u{7f}"]),
         // Compiler commands go back to the Rust CLI.
-        s(&["fmt", "--help"]),
+        // `fmt --help` is Vesper-only text now (see `fmt_help_lists_proof_comments`).
+        s(&["fmt", "--bogus"]),
         s(&["check"]),
         s(&["lint", "--help"]),
         s(&["check", "--version"]),
@@ -801,10 +802,8 @@ fn fmt_vectors() -> Vec<Vec<&'static str>> {
         vec!["--", "--check"],
         vec!["--", "-h"],
         vec!["--check", "--", "a.ves"],
-        vec!["--help"],
-        vec!["-h"],
-        vec!["--bogus", "-h"],
-        vec!["a.ves", "--help"],
+        // The help text lists `--proof-comments`, which only Vesper has
+        // (`fmt_help_lists_proof_comments`).
         vec!["--json", "--", "--help"],
         vec!["--", "--json", "a.ves"],
         vec![""],
@@ -2083,10 +2082,8 @@ fn verify_matches_the_default_compiler() {
     let default = default_compiler();
     let root = scratch("vesper-cli-verify-diff");
     let cases: &[&[&str]] = &[
-        &["verify", "--help"],
-        &["verify", "-h"],
-        &["verify"],
-        &["verify", "--json"],
+        // Vesper-only: the native verifier is the default mode and `--help`
+        // documents it (`verify_default_mode_is_vesper_only`).
         &["verify", "--extract", "--json"],
         &["verify", "--unknown"],
         &["verify", "--format", "--extract"],
@@ -2182,6 +2179,67 @@ fn verify_runs_in_vesper() {
         .unwrap_or_else(|| panic!("no command-layer report in {stderr:?}"));
     assert_eq!(prints, 1);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Vesper CLI's output for `args`: status, stdout and stderr.
+fn hybrid_output(args: &[&str]) -> (Option<i32>, String, String) {
+    // Tests run in parallel in one process: each call gets its own directory.
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = scratch(&format!("vesper-cli-vesper-only-{call}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = Command::new(hybrid())
+        .current_dir(&dir)
+        .env_remove("VESPER_HYBRID_STATS")
+        .args(args)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// `fmt --help` names `--proof-comments` (#5515), a mode the Rust CLI
+/// lacks, so the differential skips the help vectors.
+#[test]
+fn fmt_help_lists_proof_comments() {
+    for flag in ["--help", "-h"] {
+        let (status, stdout, stderr) = hybrid_output(&["fmt", flag]);
+        assert_eq!(status, Some(0), "{stderr}");
+        assert!(
+            stdout.starts_with("Usage: vesper fmt [PATH...] [--recovery | --proof-comments]"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("Proof-comment mode formats"), "{stdout}");
+    }
+}
+
+/// `verify` without `--format` or `--extract-lean` runs the native verifier
+/// in Vesper; the Rust CLI has only the Lean modes, so its help and its
+/// argument errors differ and are not compared.
+#[test]
+fn verify_default_mode_is_vesper_only() {
+    for flag in ["--help", "-h"] {
+        let (status, stdout, stderr) = hybrid_output(&["verify", flag]);
+        assert_eq!(status, Some(0), "{stderr}");
+        assert!(
+            stdout.starts_with("Usage: vesper verify SOURCE_OR_PACKAGE"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("--extract-lean (alias --extract)"),
+            "{stdout}"
+        );
+    }
+    for args in [&["verify"][..], &["verify", "--json"]] {
+        let (status, stdout, stderr) = hybrid_output(args);
+        assert_eq!(status, Some(1));
+        assert_eq!(stdout, "");
+        assert_eq!(stderr, "vesper: verify requires a source file\n");
+    }
 }
 
 fn lsp_frame(body: &str) -> Vec<u8> {

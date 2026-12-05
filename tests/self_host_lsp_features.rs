@@ -2283,6 +2283,11 @@ fn preludes() -> [&'static str; 6] {
     ]
 }
 
+/// The name of a tree whose checker name is not spelled in the source: a
+/// method of a trait impl or a model (`impl$Trait.Type$method`,
+/// `model$Name$method`). Such a tree is placed by its span alone.
+const ANY_NAME: &str = "";
+
 /// The function trees of a parsed text, as the checker names them.
 fn trees(module: &vesper::ast::Module) -> Vec<Tree> {
     let mut out = vec![];
@@ -2292,6 +2297,11 @@ fn trees(module: &vesper::ast::Module) -> Vec<Tree> {
             vesper::ast::Item::Impl { ty, methods, .. } => {
                 for f in methods {
                     out.push((format!("{}::{}", ty.name(), f.name), f.span.clone()));
+                }
+            }
+            vesper::ast::Item::Conformance(c) => {
+                for f in &c.methods {
+                    out.push((ANY_NAME.to_string(), f.span.clone()));
                 }
             }
             _ => {}
@@ -2335,7 +2345,7 @@ fn vesper_proof_models_kept(s: &CheckedSource, reps: u64, hash: bool) -> Option<
         let mut placed = None;
         for (t, (_, fs)) in texts.iter().enumerate() {
             for (n, sp) in fs {
-                if n != name
+                if (n != ANY_NAME && n != name)
                     || sp.end - sp.start != f.span.end - f.span.start
                     || f.span.start < sp.start
                 {

@@ -20,7 +20,7 @@ use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 use @vesper-std/hash::blake3::{blake3, digest_bytes};
 use self::json::{pack};
-use self::nav::{arg_at, fn_at, impl_at, item_at, param_at, put_name, put_u, stmt_at, w};
+use self::nav::{arg_at, conf_at, fn_at, impl_at, item_at, param_at, put_name, put_u, stmt_at, w};
 use self::proof_types::{
     Syms, syms, ty_at, effects_at, effect_at, kind_of_type, is_infer, display, param_type
 };
@@ -73,17 +73,20 @@ const AT_INFER: u8 = 5;
 const AT_INT_LITERAL: u8 = 6;
 const ITEM_FUNCTION: u8 = 2;
 const ITEM_IMPL: u8 = 4;
+const ITEM_CONFORMANCE: u8 = 6;
 
 // Check-data type kinds (`TyKind`).
 const CT_NAMED: u8 = 1;
 const CT_TUPLE: u8 = 2;
 
-// The checker's functions: name symbol, tree (`FnNode`, and the `impl`
-// whose method it is, or NONE), text start and body flag.
+// The checker's functions: name symbol, tree (`FnNode`, and the self type
+// and generics of the `impl`, trait impl or model whose method it is, or
+// NONE), text start and body flag.
 struct Wt {
     sym: ChunkSeq[u32],
     node: ChunkSeq[u32],
-    owner_impl: ChunkSeq[u32],
+    owner_ty: ChunkSeq[u32],
+    owner_generics: ChunkSeq[u32],
     delta: ChunkSeq[u64],
     body: ChunkSeq[u8],
     // Symbol id -> function index (NONE for other names).
@@ -289,7 +292,8 @@ fn signature(
     fn_index: u64
 ) -> Sig {
     let node = g32(in fn_table.node, fn_index);
-    let impl_id = g32(in fn_table.owner_impl, fn_index);
+    let owner_ty = g32(in fn_table.owner_ty, fn_index);
+    let owner_generics = g32(in fn_table.owner_generics, fn_index);
     if node == NONE {
         builder.err.clear();
         s(inout builder.err, in "?no tree");
@@ -297,8 +301,8 @@ fn signature(
     }
     let fn_node = fn_at(in ast, node);
     let mut generics = list_len(in ast, fn_node.generics);
-    if impl_id != NONE {
-        generics = wrapping_add(generics, list_len(in ast, impl_at(in ast, impl_id).generics));
+    if owner_ty != NONE {
+        generics = wrapping_add(generics, list_len(in ast, owner_generics));
     }
     if generics > 0 {
         let _ = fail_s(inout builder, in "generic functions have no scalar model");
@@ -354,7 +358,7 @@ fn signature(
             );
             return sig_fail(inout builder);
         }
-        let ty = param_type(in ast, in symbols, param, impl_id);
+        let ty = param_type(in ast, in symbols, param, owner_ty);
         let kind = kind_of_type(in ast, in symbols, ty);
         if kind == K_NONE || kind == K_UNIT {
             builder.err.clear();
@@ -1489,7 +1493,8 @@ pub fn proof_models(in input: Str) -> ChunkSeq[u64] {
     let mut fn_table = Wt {
         sym: ChunkSeq::new[u32](),
         node: ChunkSeq::new[u32](),
-        owner_impl: ChunkSeq::new[u32](),
+        owner_ty: ChunkSeq::new[u32](),
+        owner_generics: ChunkSeq::new[u32](),
         delta: ChunkSeq::new[u64](),
         body: ChunkSeq::new[u8](),
         by_sym: ChunkSeq::new[u32]()
@@ -1536,37 +1541,51 @@ pub fn proof_models(in input: Str) -> ChunkSeq[u64] {
     for i in 0..fn_count {
         let ok = fn_table.by_sym.try_set(widen_u64(g32(in fn_table.sym, i)), wrapping_u32(i));
     }
-    // Every function tree: top-level functions and impl methods.
+    // Every function tree: top-level functions and the methods of impls,
+    // trait impls and models, each with its owner's self type and generics.
     let mut fn_nodes = ChunkSeq::new[u32]();
-    let mut fn_impls = ChunkSeq::new[u32]();
+    let mut fn_owner_tys = ChunkSeq::new[u32]();
+    let mut fn_owner_generics = ChunkSeq::new[u32]();
     for i in 0..ast.m_items.len() {
         let item = item_at(in ast, g32(in ast.m_items, i));
         if item.kind == ITEM_FUNCTION {
             fn_nodes.push(item.node);
-            fn_impls.push(NONE);
+            fn_owner_tys.push(NONE);
+            fn_owner_generics.push(NONE);
         } else if item.kind == ITEM_IMPL {
             let impl_node = impl_at(in ast, item.node);
             for j in 0..list_len(in ast, impl_node.methods) {
                 fn_nodes.push(list_at(in ast, impl_node.methods, j));
-                fn_impls.push(item.node);
+                fn_owner_tys.push(impl_node.ty);
+                fn_owner_generics.push(impl_node.generics);
+            }
+        } else if item.kind == ITEM_CONFORMANCE {
+            let conf_node = conf_at(in ast, item.node);
+            for j in 0..list_len(in ast, conf_node.methods) {
+                fn_nodes.push(list_at(in ast, conf_node.methods, j));
+                fn_owner_tys.push(conf_node.self_ty);
+                fn_owner_generics.push(conf_node.generics);
             }
         }
     }
     for i in 0..fn_count {
         let mut node = NONE;
-        let mut impl_id = NONE;
+        let mut owner_ty = NONE;
+        let mut owner_generics = NONE;
         for j in 0..fn_nodes.len() {
             let fn_node = fn_at(in ast, g32(in fn_nodes, j));
             if widen_u64(fn_node.start) == g64(in fn_starts, i)
                 && widen_u64(fn_node.end) == g64(in fn_ends, i)
             {
                 node = g32(in fn_nodes, j);
-                impl_id = g32(in fn_impls, j);
+                owner_ty = g32(in fn_owner_tys, j);
+                owner_generics = g32(in fn_owner_generics, j);
                 break;
             }
         }
         fn_table.node.push(node);
-        fn_table.owner_impl.push(impl_id);
+        fn_table.owner_ty.push(owner_ty);
+        fn_table.owner_generics.push(owner_generics);
     }
     let symbols = syms(in ast);
     let mut builder = B {
