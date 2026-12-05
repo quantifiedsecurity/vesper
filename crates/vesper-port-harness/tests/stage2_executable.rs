@@ -510,6 +510,9 @@ fn stage2_builds_the_rust_free_vesper() {
 const STAGE2_CLI_ENV: &str = "VESPER_STAGE2_CLI";
 /// Where the scratch directory is preopened in the guest.
 const GUEST_ROOT: &str = "/w";
+
+/// The fixture packages `rust_free_run_matches_reference` runs.
+const RUN_FIXTURES: [&str; 3] = ["hello", "fib", "unit"];
 /// Where the Rust-free `vesper` writes the package of a single source file
 /// (its `TMPDIR`), under the scratch directory, since only that is preopened.
 const GUEST_TEMP: &str = "tmp";
@@ -578,7 +581,16 @@ fn rust_free_run_matches_reference() {
         eprintln!("skipped: set {STAGE2_CLI_ENV} and the reference compiler");
         return;
     };
-    let root = fixtures();
+    // The Rust-free vesper reads its input through a WASI preopen, which
+    // refuses the absolute symlinks of Bazel's runfiles: run copies.
+    let inputs = tempfile::Builder::new()
+        .prefix("vesper-stage2-run-")
+        .tempdir()
+        .unwrap();
+    let root = inputs.path();
+    for name in RUN_FIXTURES {
+        vesper_port_harness::copy_package(&fixtures().join(name), &root.join(name)).unwrap();
+    }
     let wasmtime = stage2::wasmtime();
     for (input, options, success) in [
         ("", &[][..], false),

@@ -140,6 +140,8 @@ const F_RECOVERED: u64 = 8;
 const MAX_EFFECT_NAMES: u64 = 64;
 // The parser's `TYPE` node, as a builder start event (2^31 + 204).
 const EV_TYPE: u32 = 2147483852;
+// The parser's `GENERATOR_KEYWORD` node (2^31 + 229): its leaf is a keyword.
+const EV_GENERATOR_KEYWORD: u32 = 2147483877;
 const EV_FINISH: u32 = 4294967295;
 const EV_START: u32 = 2147483648;
 // The `sig_pos` of a trivia token (a `u32` there, compared as a word).
@@ -532,6 +534,7 @@ fn classify(
     in src: Slice[u8],
     in t: Tokens,
     in in_type: ChunkSeq[bool],
+    in generator_flag: ChunkSeq[bool],
     token_mode: bool
 ) -> ChunkSeq[u64] {
     // The last token is the Eof sentinel.
@@ -723,6 +726,10 @@ fn classify(
                 after,
                 projection,
                 match in_type.try_get(i) {
+                    Option::Some(b) => b,
+                    Option::None => false,
+                },
+                match generator_flag.try_get(i) {
                     Option::Some(b) => b,
                     Option::None => false,
                 },
@@ -932,7 +939,8 @@ fn generator_keyword(
     e: u64,
     w: u8,
     before: u8,
-    after: u8
+    after: u8,
+    token_mode: bool
 ) -> bool {
     if w == W_GEN {
         return before != K_FN
@@ -942,12 +950,13 @@ fn generator_keyword(
             && (after == K_FN || after == K_ARROW || after == K_EFF || after == K_L_BRACE);
     }
     if w == W_YIELD {
-        return suspension_start(before)
+        return token_mode
+            && suspension_start(before)
             && suspension_operand(after)
             && ((after != K_L_PAREN && after != K_L_BRACKET)
                 || e != w32(in t.start, w32(in sig, wrapping_add(p, 1))));
     }
-    if w == W_FROM && p > 0 && (after == K_INOUT || suspension_operand(after)) {
+    if w == W_FROM && token_mode && p > 0 && (after == K_INOUT || suspension_operand(after)) {
         let i = w32(in sig, wrapping_sub(p, 1));
         let before_yield = if p > 1 {
             sig_kind(in sk, wrapping_sub(p, 2), 0)
@@ -976,6 +985,7 @@ fn classify_lower(
     after: u8,
     projection: bool,
     in_type: bool,
+    generator_flag: bool,
     token_mode: bool
 ) -> u64 {
     let w = word_of(in src, s, e);
@@ -1004,7 +1014,8 @@ fn classify_lower(
         || is_tiled_decl
         || is_field_temp
         || is_loop_keyword(w, before, after)
-        || generator_keyword(in src, in t, in sk, in sig, p, e, w, before, after)
+        || generator_flag
+        || generator_keyword(in src, in t, in sk, in sig, p, e, w, before, after, token_mode)
     {
         C_KEYWORD_CONTROL
     } else if before == K_FN || after == K_L_PAREN {
@@ -1058,7 +1069,7 @@ pub fn tier0_tokens(in source: Str) -> ChunkSeq[u64] eff [Fail[Refused]] {
     let mut d = diags_new();
     let t = lex_or_refuse(in src, inout d, hard_diagnostics());
     let none = ChunkSeq::new[bool]();
-    classify(in src, in t, in none, true)
+    classify(in src, in t, in none, in none, true)
 }
 
 // `highlight_tier0`: the classes of the parser's CST leaves, whose order is
@@ -1072,7 +1083,10 @@ pub fn tier0(in source: Str) -> ChunkSeq[u64] eff [Fail[Refused]] {
     let n = p.t.kind.len();
     let mut in_type = ChunkSeq::with_capacity[bool](n);
     in_type.resize(n, false);
+    let mut generator_flag = ChunkSeq::with_capacity[bool](n);
+    generator_flag.resize(n, false);
     let mut open = ChunkSeq::with_capacity[bool](64);
+    let mut open_generator = ChunkSeq::with_capacity[bool](64);
     let mut types: u64 = 0;
     for i in 0..p.ev.len() {
         let ev = match p.ev.try_get(i) {
@@ -1089,15 +1103,27 @@ pub fn tier0(in source: Str) -> ChunkSeq[u64] eff [Fail[Refused]] {
                 types = wrapping_sub(types, 1);
             }
             open.truncate(last);
+            open_generator.truncate(last);
         } else if ev >= EV_START {
             let is_type = ev == EV_TYPE;
             if is_type {
                 types = wrapping_add(types, 1);
             }
             open.push(is_type);
-        } else if types > 0 {
-            in_type.try_set(widen_u64(ev), true);
+            open_generator.push(ev == EV_GENERATOR_KEYWORD);
+        } else {
+            if types > 0 {
+                in_type.try_set(widen_u64(ev), true);
+            }
+            let parent = wrapping_sub(open_generator.len(), 1);
+            let in_generator = match open_generator.try_get(parent) {
+                Option::Some(b) => b,
+                Option::None => false,
+            };
+            if in_generator {
+                generator_flag.try_set(widen_u64(ev), true);
+            }
         }
     }
-    classify(in src, in p.t, in in_type, false)
+    classify(in src, in p.t, in in_type, in generator_flag, false)
 }

@@ -176,11 +176,14 @@ fn bytes(rng: &mut Rng) -> Vec<u8> {
     (0..n).map(|_| rng.next() as u8).collect()
 }
 
-/// `cancelable` holds the ids of reads on pipes: cancelling a request the
+/// `cancelable` holds the ids, with their pipes, of reads on pipes that no
+/// byte has reached since they were submitted: cancelling a request the
 /// kernel may already be running (a file or `/dev/null` write) races with its
-/// completion, so only requests whose fate is the same on both rings are
+/// completion, and so does cancelling a pipe read that data has just woken
+/// (the kernel completes it from task work whenever the ring is next
+/// entered). Only requests whose fate is the same on both rings are
 /// cancelled.
-fn script(rng: &mut Rng, next_id: u64, cancelable: &[u64]) -> Step {
+fn script(rng: &mut Rng, next_id: u64, cancelable: &[(u64, usize)]) -> Step {
     let pipe = rng.below(PIPES as u64) as usize;
     match rng.below(OPERATIONS) {
         0 | 1 => Step::Submit {
@@ -255,7 +258,7 @@ fn script(rng: &mut Rng, next_id: u64, cancelable: &[u64]) -> Step {
             id: if cancelable.is_empty() || rng.below(BOGUS_ID_ONE_IN) == 0 {
                 next_id + rng.below(BOGUS_ID_SPREAD)
             } else {
-                cancelable[rng.below(cancelable.len() as u64) as usize]
+                cancelable[rng.below(cancelable.len() as u64) as usize].0
             },
         },
         _ => Step::Sync,
@@ -419,7 +422,9 @@ fn port_matches_the_rust_io_uring_driver() {
         let mut a = world(reference, seed);
         let mut b = world(Port::<u64>::new(entries).unwrap(), seed);
         let mut next_id = 1;
-        let mut cancelable: Vec<u64> = Vec::new();
+        let mut cancelable: Vec<(u64, usize)> = Vec::new();
+        // The pipes a byte has reached since the last sync drained them.
+        let mut fed = [false; PIPES];
         for step_no in 0..STEPS {
             let step = if (step_no + 1) % SYNC_EVERY_STEPS == 0 {
                 Step::Sync
@@ -432,19 +437,32 @@ fn port_matches_the_rust_io_uring_driver() {
             assert_eq!(x, y, "step diverged (sequence {seed}, step {step_no})");
             cases += 1;
             coverage.note(&x);
+            match &step {
+                Step::Feed { pipe, .. }
+                | Step::Submit {
+                    target: Target::PipeWrite(pipe),
+                    ..
+                } => {
+                    fed[*pipe] = true;
+                    cancelable.retain(|&(_, p)| p != *pipe);
+                }
+                Step::Sync => fed = [false; PIPES],
+                _ => {}
+            }
             if let Observed::Submitted(Ok(id)) = &x {
                 next_id = id + 1;
-                // A zero-length read completes at once, so it is not cancelable.
-                if matches!(
-                    &step,
-                    Step::Submit {
-                        target: Target::PipeRead(_),
-                        offset: 0,
-                        bytes,
-                        ..
-                    } if !bytes.is_empty()
-                ) {
-                    cancelable.push(*id);
+                // A zero-length read completes at once, and a read on a pipe
+                // that already holds bytes does too, so neither is cancelable.
+                if let Step::Submit {
+                    target: Target::PipeRead(pipe),
+                    offset: 0,
+                    bytes,
+                    ..
+                } = &step
+                    && !bytes.is_empty()
+                    && !fed[*pipe]
+                {
+                    cancelable.push((*id, *pipe));
                 }
             }
         }

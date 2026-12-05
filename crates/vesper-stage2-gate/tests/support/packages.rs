@@ -816,9 +816,9 @@ const PROCESS_PROBE_SOURCE: &str = "use @vesper-std/process::{command, arg, spaw
         pub fn main() -> u64 eff [Ffi[StdProcess]] {\n\
             let mut c = command(in \"cc\");\n\
             arg(inout c, in \"--version\");\n\
-            let r = match spawn(c) {\n\
+            let r = match spawn(sink c) {\n\
                 Result::Ok(ch) => {\n\
-                    release(ch);\n\
+                    release(sink ch);\n\
                     1000\n\
                 },\n\
                 Result::Err(e) => widen_u64(e.kind),\n\
@@ -841,7 +841,7 @@ const HASH_PROBE_SOURCE: &str = "use @vesper-std/hash-sys::{hash, derive_key_has
                     let mut xof = ChunkSeq::new[u8]();\n\
                     finalize_xof(in h, 4, inout xof);\n\
                     let d = finalize(in h);\n\
-                    hasher_free(h);\n\
+                    hasher_free(sink h);\n\
                     if xof.len() != 4 { return 1; }\n\
                     d\n\
                 },\n\
@@ -849,7 +849,7 @@ const HASH_PROBE_SOURCE: &str = "use @vesper-std/hash-sys::{hash, derive_key_has
             };\n\
             if d0.w0 != d1.w0 || d0.w1 != d1.w1 || d0.w2 != d1.w2 || d0.w3 != d1.w3 { return 3; }\n\
             let bad_key = match hasher_new_keyed(in \"short\".as_bytes()) {\n\
-                Option::Some(h) => { hasher_free(h); false },\n\
+                Option::Some(h) => { hasher_free(sink h); false },\n\
                 Option::None => true,\n\
             };\n\
             if !bad_key { return 4; }\n\
@@ -860,7 +860,7 @@ const HASH_PROBE_SOURCE: &str = "use @vesper-std/hash-sys::{hash, derive_key_has
             if !derive_key_hash(in \"ctx\".as_bytes(), in \"x\".as_bytes(), 8, inout dk_out) { return 6; }\n\
             if dk_out.len() != 8 { return 7; }\n\
             let ok_dk = match hasher_new_derive_key(in \"ctx\".as_bytes()) {\n\
-                Option::Some(h) => { hasher_free(h); true },\n\
+                Option::Some(h) => { hasher_free(sink h); true },\n\
                 Option::None => false,\n\
             };\n\
             if !ok_dk { return 8; }\n\
