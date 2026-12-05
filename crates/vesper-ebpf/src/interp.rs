@@ -500,6 +500,40 @@ impl SkbMeta {
     /// The 192-byte `struct __sk_buff` for a packet of `len` bytes, with
     /// the pointer fields (`data`, `data_end`, ...) zero.
     pub fn to_ctx(&self, len: u32) -> Vec<u8> {
+        #[cfg(vesper_port)]
+        {
+            let mut c = vec![0u8; SK_BUFF_SIZE as usize];
+            let fields = [
+                u64::from(len),
+                u64::from(self.pkt_type),
+                u64::from(self.mark),
+                u64::from(self.queue_mapping),
+                u64::from(self.protocol),
+                u64::from(self.vlan_tci),
+                u64::from(self.vlan_proto),
+                u64::from(self.priority),
+                u64::from(self.ingress_ifindex),
+                u64::from(self.ifindex),
+                u64::from(self.tc_index),
+                u64::from(self.cb[0]),
+                u64::from(self.cb[1]),
+                u64::from(self.cb[2]),
+                u64::from(self.cb[3]),
+                u64::from(self.cb[4]),
+                u64::from(self.hash),
+                u64::from(self.tc_classid),
+            ];
+            crate::port_binding::interp_skb_to_ctx(&fields, &mut c);
+            c
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.to_ctx_reference(len)
+        }
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    pub fn to_ctx_reference(&self, len: u32) -> Vec<u8> {
         let mut c = vec![0u8; SK_BUFF_SIZE as usize];
         let mut put = |at: i32, v: u32| {
             let at = at as usize;
@@ -1781,6 +1815,98 @@ mod port {
             ctx: bytes[plen..plen + clen].to_vec(),
             tail_calls: w[run_word::TAIL_CALLS] as u32,
         })
+    }
+}
+
+#[cfg(test)]
+mod skb_to_ctx_differential {
+    use super::*;
+
+    fn sample_metas() -> Vec<SkbMeta> {
+        vec![
+            SkbMeta::default(),
+            SkbMeta::test_run(&[0u8; ETH_HLEN]),
+            SkbMeta {
+                pkt_type: PACKET_MULTICAST,
+                mark: 0x1234_5678,
+                queue_mapping: 3,
+                protocol: 0x0800,
+                vlan_tci: 0x002a,
+                vlan_proto: 0x8100,
+                priority: 7,
+                ingress_ifindex: 4,
+                ifindex: 9,
+                tc_index: 11,
+                cb: [1, 2, 3, 4, 5],
+                hash: 0xdead_beef,
+                tc_classid: 0x0001_0010,
+            },
+            SkbMeta {
+                pkt_type: PACKET_OTHERHOST,
+                mark: u32::MAX,
+                queue_mapping: u32::MAX,
+                protocol: 0x86dd,
+                vlan_tci: u32::MAX,
+                vlan_proto: u32::MAX,
+                priority: u32::MAX,
+                ingress_ifindex: u32::MAX,
+                ifindex: u32::MAX,
+                tc_index: u32::MAX,
+                cb: [u32::MAX; 5],
+                hash: u32::MAX,
+                tc_classid: u32::MAX,
+            },
+        ]
+    }
+
+    #[test]
+    fn vesper_skb_to_ctx_matches_reference() {
+        for m in sample_metas() {
+            for len in [0u32, 14, 64, 1500, u32::MAX] {
+                assert_eq!(m.to_ctx(len), m.to_ctx_reference(len));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn abba_skb_to_ctx() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 20_000;
+        const EPOCHS: usize = 7;
+        let metas = sample_metas();
+        let time = |f: &dyn Fn()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            for m in &metas {
+                let _ = std::hint::black_box(m.to_ctx(64));
+            }
+        };
+        let rust = || {
+            for m in &metas {
+                let _ = std::hint::black_box(m.to_ctx_reference(64));
+            }
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "interp::SkbMeta::to_ctx port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
     }
 }
 
