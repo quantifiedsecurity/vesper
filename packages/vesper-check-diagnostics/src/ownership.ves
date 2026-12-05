@@ -24,9 +24,9 @@ use self::projections::{
     projections_sound
 };
 use self::linear::{
-    FINDING_MOVED, FailUnwind, builtin_receiver, copy_slice_iter, ex_type, linear_function,
-    linear_proof, marked, mode_at, names_inside, names_method, place_root, row_spans, span_count,
-    span_end, span_start
+    FINDING_LOAN, FINDING_MOVED, FailUnwind, builtin_receiver, copy_slice_iter, ex_type,
+    linear_function, linear_proof, marked, mode_at, names_inside, names_method, place_root,
+    row_spans, span_count, span_end, span_start
 };
 
 const NONE32: u32 = 4294967295;
@@ -603,11 +603,13 @@ fn call_conflicts(
     e: u32,
     ex: Ex,
     inout borrowed: ChunkSeq[u8],
-    inout writes: ChunkSeq[Write]
+    inout writes: ChunkSeq[Write],
+    inout found: ChunkSeq[FailUnwind]
 ) -> bool {
     let callee = ck.ex(ex.x);
     let mut lo = ex.start;
     let mut hi = ex.end;
+    let pair = inout_pair(inout ck, ex, inout found);
     if callee.kind == E_FIELD {
         let answered = answered_function(in ck, ex.start, ex.end);
         let mut pass = if answered != NONE32 {
@@ -685,13 +687,65 @@ fn call_conflicts(
             continue;
         }
         // Another argument, or the receiver, naming the lent binding.
-        if names_outside_views(inout ck, in proj, root, lo, a.start, ex, e, i)
-            || names_outside_views(inout ck, in proj, root, a.end, hi, ex, e, i)
+        if !pair && names_outside_views(inout ck, in proj, root, lo, a.start, ex, e, i)
+            || !pair && names_outside_views(inout ck, in proj, root, a.end, hi, ex, e, i)
         {
             return true;
         }
     }
     false
+}
+
+// A call `f(inout x, inout x)` of a user function whose two parameters are
+// `inout`, with `x` a parameter of the function passed `sink` or `inout`: a
+// finding (both E0301 rows) at the second argument. Answers whether the call
+// is exactly that.
+fn inout_pair(inout ck: Ck, ex: Ex, inout found: ChunkSeq[FailUnwind]) -> bool {
+    let callee = ck.ex(ex.x);
+    if callee.kind != E_NAME || ex.n != 2 {
+        return false;
+    }
+    let f = fn_index(in ck, callee.x);
+    if f == NONE32 || param_pass(in ck, f, 0) != P_INOUT || param_pass(in ck, f, 1) != P_INOUT {
+        return false;
+    }
+    let first = arg_at(in ck, widen_u64(ex.a));
+    let second = arg_at(in ck, wrapping_add(widen_u64(ex.a), 1));
+    if !first.explicit || !second.explicit || first.pass != P_INOUT || second.pass != P_INOUT {
+        return false;
+    }
+    let one = ck.ex(first.expr);
+    let two = ck.ex(second.expr);
+    if one.kind != E_NAME || two.kind != E_NAME || one.y != 0 || two.y != 0 || one.x != two.x {
+        return false;
+    }
+    let site = ex_site(in ck, first.expr);
+    if site == NONE64 || site != ex_site(in ck, second.expr) {
+        return false;
+    }
+    // The binding must be a mutable parameter (a frozen `let` adds E0313).
+    let mut owned = false;
+    for i in 0..ck.params.len() {
+        let p = ck.param(i);
+        if p.start == site && p.name == one.x && (p.pass == P_SINK || p.pass == P_INOUT) {
+            owned = true;
+        }
+    }
+    let (binding_start, binding_end) = binder_span(in ck, one.x, site);
+    if !owned || binding_start == NONE64 {
+        return false;
+    }
+    found.push(FailUnwind {
+        kind: FINDING_LOAN,
+        start: two.start,
+        end: two.end,
+        name: one.x,
+        binding_start: binding_start,
+        binding_end: binding_end,
+        use_start: one.start,
+        use_end: one.end
+    });
+    true
 }
 
 // The span of the checked function around `at`, or of the whole source.
@@ -1191,7 +1245,8 @@ pub fn maybe_ownership_error(
                 wrapping_u32(i),
                 ex,
                 inout borrowed,
-                inout writes
+                inout writes,
+                inout found
             ) {
                 return OWNERSHIP_CALL;
             }

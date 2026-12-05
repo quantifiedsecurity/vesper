@@ -2587,15 +2587,14 @@ const OWNERSHIP_PROGRAMS: &[&str] = &[
 
 #[test]
 fn ownership_programs_certify() {
-    let files = single_files();
+    // Read the named files directly: `single_files` thins the corpus by
+    // CHECK_HARNESS_STRIDE (4 under Bazel), which can drop any of them.
     for wanted in OWNERSHIP_PROGRAMS {
-        let (_, source) = files
-            .iter()
-            .find(|(name, _)| name.ends_with(wanted))
-            .unwrap_or_else(|| panic!("{wanted} is not in the corpus"));
-        assert_eq!(rust(source).expect(wanted), vec![], "{wanted}");
+        let source = std::fs::read_to_string(repo().join(wanted))
+            .unwrap_or_else(|e| panic!("{wanted} is not readable: {e}"));
+        assert_eq!(rust(&source).expect(wanted), vec![], "{wanted}");
         assert_eq!(
-            vesper(source),
+            vesper(&source),
             Answer::Declined(CERTIFIED.into()),
             "{wanted}"
         );
@@ -2946,6 +2945,62 @@ fn affine_findings_match_rust_or_decline() {
         }
     }
     tally.report("affine finding sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+const LOAN_PRELUDE: &str = "struct Pair { a: u64 }
+fn pair(inout a: u64, inout b: u64) {}
+fn pair_struct(inout a: Pair, inout b: Pair) {}
+fn bump(inout a: u64) -> u64 { a }
+";
+
+const LOAN_FINDING_SOURCES: &[(&str, bool)] = &[
+    ("fn run(sink a: u64) { pair(inout a, inout a); }", true),
+    ("fn run(inout a: u64) { pair(inout a, inout a); }", true),
+    (
+        "fn run(sink a: Pair) { pair_struct(inout a, inout a); }",
+        true,
+    ),
+    (
+        "fn run(sink a: u64, sink b: u64) { pair(inout a, inout b); }",
+        false,
+    ),
+    (
+        "fn run(sink a: u64) { pair(inout a, bump(inout a)); }",
+        false,
+    ),
+];
+
+#[test]
+fn loan_findings_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, (body, answered)) in LOAN_FINDING_SOURCES.iter().enumerate() {
+        let source = format!("{LOAN_PRELUDE}{body}");
+        let name = format!("loan finding {i}");
+        tally.compare(&name, &source);
+        let rows = rust(&source).expect(&source);
+        let answer = vesper(&source);
+        if *answered {
+            assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+            assert_eq!(answer, Answer::Rows(rows_of(&rows)), "{name}: {source}");
+        } else if rows.is_empty() {
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?}"
+            );
+        }
+    }
+    tally.report("loan finding sources");
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }

@@ -69,8 +69,8 @@ use self::generators::{ShellLowering, lowered_standalone, marked_receivers_suppo
 use self::effects::{isa_profile_nodes, maybe_invalid_rows};
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic};
 use self::linear::{
-    FINDING_MOVED, FINDING_UNCONSUMED, FailUnwind, op_index, push_span, span_count, span_end,
-    span_start, wrapping_intrinsic
+    FINDING_LOAN, FINDING_MOVED, FINDING_UNCONSUMED, FailUnwind, op_index, push_span, span_count,
+    span_end, span_start, wrapping_intrinsic
 };
 use self::ownership::{maybe_ownership_error};
 use @vesper/ast::lower::{lower_source};
@@ -150,6 +150,17 @@ const UNCONSUMED_MESSAGE_START: Str = "linear value '";
 const UNCONSUMED_MESSAGE_END: Str = "' must be consumed exactly once; destructure it or pass it to a sink parameter";
 const UNCONSUMED_BINDING: Str = "linear binding introduced here";
 const UNCONSUMED_HELP: Str = "Every owned linear binding must be consumed exactly once on every returning path.";
+const LOAN_CODE: Str = "E0301";
+const LOAN_OVERLAP_START: Str = "overlapping arguments '";
+const LOAN_OVERLAP_MIDDLE: Str = "' and '";
+const LOAN_OVERLAP_END: Str = "' violate alias XOR mutability";
+const LOAN_EARLIER: Str = "earlier overlapping argument evaluated here";
+const LOAN_OVERLAP_HELP: Str = "Overlapping argument places are allowed only when both arguments use shared in passing.";
+const LOAN_ACTIVE_START: Str = "access to '";
+const LOAN_ACTIVE_MIDDLE: Str = "' conflicts with active argument loan '";
+const LOAN_ACTIVE_ORIGIN: Str = "conflicting argument access requested here";
+const LOAN_ACTIVE_BINDING: Str = "accessed binding introduced here";
+const LOAN_ACTIVE_HELP: Str = "An exclusive argument loan cannot overlap another access while the call's arguments are evaluated.";
 const REASON_UNWIND_ORDER: Str = "ownership-diagnostic-order";
 
 // Expression kinds of core typing (`E_*` in exprs.ves).
@@ -1162,7 +1173,65 @@ fn reason_text(in reason: Str) -> ChunkSeq[u8] {
     r#out
 }
 
+// Two `inout` arguments of one binding: Rust's overlap row, then the row
+// for the access conflicting with the first argument's active loan.
+fn report_loan(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
+    let mut overlap = ChunkSeq::new[u8]();
+    overlap.extend(in LOAN_OVERLAP_START.as_bytes());
+    ck.ctx.names.write(unwind.name, inout overlap);
+    overlap.extend(in LOAN_OVERLAP_MIDDLE.as_bytes());
+    ck.ctx.names.write(unwind.name, inout overlap);
+    overlap.extend(in LOAN_OVERLAP_END.as_bytes());
+    let mut first = new_diag(
+        inout d,
+        in LOAN_CODE.as_bytes(),
+        in overlap.as_slice(),
+        unwind.start,
+        unwind.end
+    );
+    let (a, b) = add_text(inout d, in LOAN_EARLIER.as_bytes());
+    d.rels.push(Rel { start: unwind.use_start, end: unwind.use_end, a: a, b: b });
+    first.rel_n = 1;
+    let (help_a, help_b) = add_text(inout d, in LOAN_OVERLAP_HELP.as_bytes());
+    first.has_help = true;
+    first.help_a = help_a;
+    first.help_b = help_b;
+    d.rows.push(first);
+    let mut active = ChunkSeq::new[u8]();
+    active.extend(in LOAN_ACTIVE_START.as_bytes());
+    ck.ctx.names.write(unwind.name, inout active);
+    active.extend(in LOAN_ACTIVE_MIDDLE.as_bytes());
+    ck.ctx.names.write(unwind.name, inout active);
+    active.extend(in NAME_QUOTE.as_bytes());
+    let mut second = new_diag(
+        inout d,
+        in LOAN_CODE.as_bytes(),
+        in active.as_slice(),
+        unwind.start,
+        unwind.end
+    );
+    let (origin_a, origin_b) = add_text(inout d, in LOAN_ACTIVE_ORIGIN.as_bytes());
+    d.rels.push(Rel { start: unwind.use_start, end: unwind.use_end, a: origin_a, b: origin_b });
+    let (binding_a, binding_b) = add_text(inout d, in LOAN_ACTIVE_BINDING.as_bytes());
+    d.rels.push(Rel {
+        start: unwind.binding_start,
+        end: unwind.binding_end,
+        a: binding_a,
+        b: binding_b
+    });
+    second.rel_n = 2;
+    let (active_a, active_b) = add_text(inout d, in LOAN_ACTIVE_HELP.as_bytes());
+    second.has_help = true;
+    second.help_a = active_a;
+    second.help_b = active_b;
+    d.rows.push(second);
+}
+
 fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
+    if unwind.kind == FINDING_LOAN {
+        report_loan(inout d, in ck, unwind);
+        return;
+    }
     let mut message = ChunkSeq::new[u8]();
     let code = if unwind.kind == FINDING_MOVED {
         MOVED_CODE
