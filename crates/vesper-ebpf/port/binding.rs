@@ -1237,6 +1237,7 @@ unsafe extern "C" {
     fn vesper_ebpf_program_map_validate(name: *mut u64, kind: *mut u64, key_size: i64, value_size: i64, max_entries: i64) -> i64;
     fn vesper_ebpf_program_prog_from_kernel_type(result: *mut u64, t: i64) -> i64;
     fn vesper_ebpf_program_prog_kernel_type(p: *mut u64) -> i64;
+    fn vesper_ebpf_program_resolve_fixups(slots: *mut u64, labels: *mut u64, fixups: *mut u64, err_val: *mut u64) -> i64;
     fn vesper_ebpf_scalar_add_of(result: *mut u64, a: *mut u64, b: *mut u64) -> i64;
     fn vesper_ebpf_scalar_and_of(result: *mut u64, a: *mut u64, b: *mut u64) -> i64;
     fn vesper_ebpf_scalar_arsh_of(result: *mut u64, a: *mut u64, s: i64) -> i64;
@@ -2140,6 +2141,18 @@ pub fn program_prog_kernel_type(p: crate::port::vesper__ebpf__program__ProgramTy
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_ebpf_program_prog_kernel_type(arg_p.as_mut_ptr()) };
     raw as u32
+}
+
+/// Calls `program_resolve_fixups` of the Vesper library `ebpf` (`vesper_ebpf_program_resolve_fixups`).
+pub fn program_resolve_fixups(slots: &mut [crate::port::vesper__ebpf__insn__RawInsn], labels: &[u64], fixups: &[u64], err_val: &mut u64) -> u64 {
+    let mut arg_err_val = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*err_val, &mut arg_err_val);
+    // SAFETY: `vesper_ebpf_program_resolve_fixups` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(slots, |view_slots| vesper_port_abi::with_slice(labels, |view_labels| vesper_port_abi::with_slice(fixups, |view_fixups| unsafe { vesper_ebpf_program_resolve_fixups(view_slots, view_labels, view_fixups, arg_err_val.as_mut_ptr()) })));
+    *err_val = <u64 as Abi>::get(&arg_err_val);
+    raw as u64
 }
 
 /// Calls `scalar_add_of` of the Vesper library `ebpf` (`vesper_ebpf_scalar_add_of`).

@@ -571,27 +571,11 @@ impl Asm {
 
     /// Resolve labels and produce a program.
     pub fn finish(mut self, name: &str, prog_type: ProgramType) -> Result<Program, AsmError> {
-        let resolve =
-            |labels: &[Option<usize>], l: Label| labels[l.0].ok_or(AsmError::UnboundLabel(l.0));
-        for &(at, fix) in &self.fixups {
-            let (l, is_call) = match fix {
-                Fixup::Jump(l) => (l, false),
-                Fixup::Call(l) | Fixup::Func(l) => (l, true),
-            };
-            let target = resolve(&self.labels, l)? as i64;
-            let rel = target - (at as i64 + 1);
-            let slot = &mut self.slots[at];
-            if is_call {
-                slot.imm = i32::try_from(rel).map_err(|_| AsmError::JumpTooFar { at })?;
-            } else if slot.code == crate::insn::class::JMP32 {
-                slot.imm = i32::try_from(rel).map_err(|_| AsmError::JumpTooFar { at })?;
-            } else {
-                slot.off = i16::try_from(rel).map_err(|_| AsmError::JumpTooFar { at })?;
-            }
-        }
+        resolve_fixups(&mut self.slots, &self.labels, &self.fixups)?;
         let mut functions = Vec::new();
         for (n, l) in &self.functions {
-            functions.push((n.clone(), resolve(&self.labels, *l)?));
+            let target = self.labels[l.0].ok_or(AsmError::UnboundLabel(l.0))?;
+            functions.push((n.clone(), target));
         }
         let mut prog = Program {
             name: name.to_owned(),
@@ -612,5 +596,162 @@ impl Asm {
         };
         crate::btf_ext::assign_local_ids(&mut prog).map_err(|e| AsmError::Btf(e.0))?;
         Ok(prog)
+    }
+}
+
+fn resolve_fixups(
+    slots: &mut [RawInsn],
+    labels: &[Option<usize>],
+    fixups: &[(usize, Fixup)],
+) -> Result<(), AsmError> {
+    #[cfg(vesper_port)]
+    {
+        const FIXUP_OK: u64 = 0;
+        const FIXUP_ERR_UNBOUND: u64 = 1;
+        const FIXUP_STRIDE: usize = 3;
+        let label_words: Vec<u64> = labels
+            .iter()
+            .map(|o| o.map_or(u64::MAX, |v| v as u64))
+            .collect();
+        let mut fixup_words = Vec::with_capacity(fixups.len() * FIXUP_STRIDE);
+        for &(at, fix) in fixups {
+            let (l, is_call) = match fix {
+                Fixup::Jump(l) => (l, 0u64),
+                Fixup::Call(l) | Fixup::Func(l) => (l, 1u64),
+            };
+            fixup_words.push(at as u64);
+            fixup_words.push(is_call);
+            fixup_words.push(l.0 as u64);
+        }
+        let mut err_val = 0u64;
+        match crate::port_binding::program_resolve_fixups(
+            slots,
+            &label_words,
+            &fixup_words,
+            &mut err_val,
+        ) {
+            FIXUP_OK => Ok(()),
+            FIXUP_ERR_UNBOUND => Err(AsmError::UnboundLabel(err_val as usize)),
+            _ => Err(AsmError::JumpTooFar {
+                at: err_val as usize,
+            }),
+        }
+    }
+    #[cfg(not(vesper_port))]
+    {
+        resolve_fixups_reference(slots, labels, fixups)
+    }
+}
+
+#[cfg(any(test, not(vesper_port)))]
+fn resolve_fixups_reference(
+    slots: &mut [RawInsn],
+    labels: &[Option<usize>],
+    fixups: &[(usize, Fixup)],
+) -> Result<(), AsmError> {
+    for &(at, fix) in fixups {
+        let (l, is_call) = match fix {
+            Fixup::Jump(l) => (l, false),
+            Fixup::Call(l) | Fixup::Func(l) => (l, true),
+        };
+        let target = labels[l.0].ok_or(AsmError::UnboundLabel(l.0))? as i64;
+        let rel = target - (at as i64 + 1);
+        let slot = &mut slots[at];
+        if is_call || slot.code == crate::insn::class::JMP32 {
+            slot.imm = i32::try_from(rel).map_err(|_| AsmError::JumpTooFar { at })?;
+        } else {
+            slot.off = i16::try_from(rel).map_err(|_| AsmError::JumpTooFar { at })?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod resolve_fixups_differential {
+    use super::*;
+
+    #[test]
+    fn vesper_resolve_fixups_matches_reference() {
+        let base_slots = vec![
+            RawInsn::new(crate::insn::class::JMP, 0, 0, 0, 0),
+            RawInsn::new(crate::insn::class::JMP32, 0, 0, 0, 0),
+            RawInsn::new(crate::insn::class::JMP, 0, 0, 0, 0),
+            RawInsn::new(crate::insn::class::LD, 0, 0, 0, 0),
+            RawInsn::new(crate::insn::class::ALU64, 0, 0, 0, 0),
+        ];
+        let labels = vec![Some(4), Some(0), None];
+        let fixups = vec![
+            (0, Fixup::Jump(Label(0))),
+            (1, Fixup::Jump(Label(1))),
+            (2, Fixup::Call(Label(1))),
+            (3, Fixup::Func(Label(0))),
+        ];
+        let mut s_port = base_slots.clone();
+        let mut s_rust = base_slots.clone();
+        assert_eq!(
+            resolve_fixups(&mut s_port, &labels, &fixups),
+            resolve_fixups_reference(&mut s_rust, &labels, &fixups)
+        );
+        assert_eq!(s_port, s_rust);
+
+        // Unbound label error
+        let unbound_fixups = vec![(0, Fixup::Jump(Label(2)))];
+        let mut u_port = base_slots.clone();
+        let mut u_rust = base_slots.clone();
+        assert_eq!(
+            resolve_fixups(&mut u_port, &labels, &unbound_fixups),
+            resolve_fixups_reference(&mut u_rust, &labels, &unbound_fixups)
+        );
+
+        // JumpTooFar for 16-bit jump offset
+        let far_labels = vec![Some(40_000)];
+        let far_fixups = vec![(0, Fixup::Jump(Label(0)))];
+        let mut f_port = base_slots.clone();
+        let mut f_rust = base_slots;
+        assert_eq!(
+            resolve_fixups(&mut f_port, &far_labels, &far_fixups),
+            resolve_fixups_reference(&mut f_rust, &far_labels, &far_fixups)
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn abba_resolve_fixups() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 10_000;
+        const EPOCHS: usize = 7;
+        let base_slots = vec![RawInsn::new(crate::insn::class::JMP, 0, 0, 0, 0); 64];
+        let labels: Vec<Option<usize>> = (0..16).map(|i| Some(i * 4)).collect();
+        let fixups: Vec<(usize, Fixup)> = (0..16).map(|i| (i * 2, Fixup::Jump(Label(i)))).collect();
+        let time = |f: &dyn Fn()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let mut s = base_slots.clone();
+            let _ = std::hint::black_box(resolve_fixups(&mut s, &labels, &fixups));
+        };
+        let rust = || {
+            let mut s = base_slots.clone();
+            let _ = std::hint::black_box(resolve_fixups_reference(&mut s, &labels, &fixups));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "program::resolve_fixups port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
     }
 }
