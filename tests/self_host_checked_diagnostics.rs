@@ -373,10 +373,11 @@ fn missing_traits_on_function_bounds_match_rust() {
         let source = format!("fn f[T: {name}](x: T) -> u64 {{ 0 }}");
         assert_eq!(vesper_fields(&source), Err("frontend".to_owned()), "{name}");
     }
-    // A clean bounded module needs pass 2 (monomorphization) to certify.
+    // A clean bounded module certifies once pass 2 (monomorphization, under
+    // the plan encoded from core typing) is clean too.
     assert_eq!(
         vesper_fields("trait Present {} fn f[T: Present](x: T) -> u64 { 0 }"),
-        Err("pact-monomorphization".to_owned())
+        Err(CERTIFIED.to_owned())
     );
     for source in [
         "fn f[T](x: T) -> u64 where X: Missing { 0 } fn g[T: Eq](x: T) -> u64 { 0 }",
@@ -406,10 +407,7 @@ fn explicit_local_trait_declarations_match_rust_rejections() {
          impl Show for i64 { fn show(in self) -> i64 { self } }
          fn show_value[T: Show](in x: T) -> i64 { x.show() }";
     assert!(rust(valid).unwrap().is_empty());
-    assert_eq!(
-        vesper_fields(valid),
-        Err("pact-monomorphization".to_owned())
-    );
+    assert_eq!(vesper_fields(valid), Err(CERTIFIED.to_owned()));
     assert_eq!(
         vesper_fields("trait Show { fn show(in self) -> i64; } fn f[T: Eq](in x: T) -> i64 { 0 }"),
         Err("frontend".to_owned())
