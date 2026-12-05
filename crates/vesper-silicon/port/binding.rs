@@ -367,6 +367,36 @@ impl Abi for IntcFault {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IrqEnableBit { pub bit: u64, pub set_enables: bool }
+
+impl Abi for IrqEnableBit {
+    const WORDS: usize = 2;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.bit, &mut out[0..]);
+        Abi::put(&self.set_enables, &mut out[1..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        IrqEnableBit { bit: Abi::get(&words[0..]), set_enables: Abi::get(&words[1..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IrqRestoreResult { pub status: u64, pub next_depth: u64, pub next_psr: u64, pub deliver: bool }
+
+impl Abi for IrqRestoreResult {
+    const WORDS: usize = 4;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.status, &mut out[0..]);
+        Abi::put(&self.next_depth, &mut out[1..]);
+        Abi::put(&self.next_psr, &mut out[2..]);
+        Abi::put(&self.deliver, &mut out[3..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        IrqRestoreResult { status: Abi::get(&words[0..]), next_depth: Abi::get(&words[1..]), next_psr: Abi::get(&words[2..]), deliver: Abi::get(&words[3..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Located { pub k: u64, pub g: u64, pub off: u64 }
 
 impl Abi for Located {
@@ -1044,6 +1074,24 @@ pub mod repr {
         pub nguest: u64,
     }
 
+    /// Mirror of the Vesper copy struct `IrqEnableBit` (2 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct IrqEnableBit {
+        pub bit: u64,
+        pub set_enables: vesper_port_abi::Word<bool>,
+    }
+
+    /// Mirror of the Vesper copy struct `IrqRestoreResult` (4 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct IrqRestoreResult {
+        pub status: u64,
+        pub next_depth: u64,
+        pub next_psr: u64,
+        pub deliver: vesper_port_abi::Word<bool>,
+    }
+
     /// Mirror of the Vesper copy struct `Located` (3 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1367,6 +1415,64 @@ impl repr::ImsicSlot {
     }
 }
 
+// The mirror of `IrqEnableBit` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::IrqEnableBit>() == 2 * 8);
+    assert!(core::mem::align_of::<repr::IrqEnableBit>() == 8);
+    assert!(core::mem::offset_of!(repr::IrqEnableBit, bit) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::IrqEnableBit, set_enables) == 1 * 8);
+};
+
+// SAFETY: `repr::IrqEnableBit` is `#[repr(C)]`, 2 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::IrqEnableBit {
+    const WORDS: usize = 2;
+}
+
+impl repr::IrqEnableBit {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &IrqEnableBit) -> Self {
+        let mut words = [0u64; 2];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> IrqEnableBit {
+        <IrqEnableBit as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
+// The mirror of `IrqRestoreResult` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::IrqRestoreResult>() == 4 * 8);
+    assert!(core::mem::align_of::<repr::IrqRestoreResult>() == 8);
+    assert!(core::mem::offset_of!(repr::IrqRestoreResult, status) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::IrqRestoreResult, next_depth) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::IrqRestoreResult, next_psr) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::IrqRestoreResult, deliver) == 3 * 8);
+};
+
+// SAFETY: `repr::IrqRestoreResult` is `#[repr(C)]`, 4 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::IrqRestoreResult {
+    const WORDS: usize = 4;
+}
+
+impl repr::IrqRestoreResult {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &IrqRestoreResult) -> Self {
+        let mut words = [0u64; 4];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> IrqRestoreResult {
+        <IrqRestoreResult as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
 // The mirror of `Located` has exactly the Vesper layout.
 const _: () = {
     assert!(core::mem::size_of::<repr::Located>() == 3 * 8);
@@ -1561,6 +1667,8 @@ const _: () = assert!(<ImsicBlk as Abi>::WORDS == 8);
 const _: () = assert!(<ImsicHdr as Abi>::WORDS == 6);
 const _: () = assert!(<ImsicSlot as Abi>::WORDS == 2);
 const _: () = assert!(<IntcFault as Abi>::WORDS == 4);
+const _: () = assert!(<IrqEnableBit as Abi>::WORDS == 2);
+const _: () = assert!(<IrqRestoreResult as Abi>::WORDS == 4);
 const _: () = assert!(<Located as Abi>::WORDS == 3);
 const _: () = assert!(<MmioReadResult as Abi>::WORDS == 2);
 const _: () = assert!(<Msi as Abi>::WORDS == 2);
@@ -1671,6 +1779,10 @@ unsafe extern "C" {
     fn vesper_silicon_imsic_seteipnum(f: *mut u64, id: i64) -> i64;
     fn vesper_silicon_imsic_top(f: *mut u64) -> i64;
     fn vesper_silicon_imsic_topei(f: *mut u64) -> i64;
+    fn vesper_silicon_irq_enable_bit(result: *mut u64, arch: i64) -> i64;
+    fn vesper_silicon_irq_interrupts_enabled(arch: i64, psr: i64) -> i64;
+    fn vesper_silicon_irq_restore_check(result: *mut u64, arch: i64, cpu_id: i64, cur_depth: i64, guard_cpu: i64, guard_depth: i64, saved_psr: i64) -> i64;
+    fn vesper_silicon_irq_set_enabled(arch: i64, psr: i64, on: i64) -> i64;
     fn vesper_silicon_mmio_cpu_read(result: *mut u64, cur: i64, fields: *mut u64) -> i64;
     fn vesper_silicon_mmio_cpu_write(cur: i64, w: i64, fields: *mut u64) -> i64;
     fn vesper_silicon_msi_address(c: *mut u64, supervisor: i64, hart: i64, guest: i64) -> i64;
@@ -2636,6 +2748,44 @@ pub fn imsic_topei(f: &Imsic) -> u64 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_silicon_imsic_topei(f.words.as_ptr().cast_mut()) };
+    raw as u64
+}
+
+/// Calls `irq_enable_bit` of the Vesper library `silicon` (`vesper_silicon_irq_enable_bit`).
+pub fn irq_enable_bit(arch: u64) -> repr::IrqEnableBit {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_silicon_irq_enable_bit` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_silicon_irq_enable_bit(result.as_mut_ptr(), arch as i64) };
+    vesper_port_abi::mirror_from_words::<repr::IrqEnableBit>(&result[0..])
+}
+
+/// Calls `irq_interrupts_enabled` of the Vesper library `silicon` (`vesper_silicon_irq_interrupts_enabled`).
+pub fn irq_interrupts_enabled(arch: u64, psr: u64) -> bool {
+    // SAFETY: `vesper_silicon_irq_interrupts_enabled` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_silicon_irq_interrupts_enabled(arch as i64, psr as i64) };
+    raw != 0
+}
+
+/// Calls `irq_restore_check` of the Vesper library `silicon` (`vesper_silicon_irq_restore_check`).
+pub fn irq_restore_check(arch: u64, cpu_id: u64, cur_depth: u64, guard_cpu: u64, guard_depth: u64, saved_psr: u64) -> repr::IrqRestoreResult {
+    let mut result = [0u64; 4];
+    // SAFETY: `vesper_silicon_irq_restore_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_silicon_irq_restore_check(result.as_mut_ptr(), arch as i64, cpu_id as i64, cur_depth as i64, guard_cpu as i64, guard_depth as i64, saved_psr as i64) };
+    vesper_port_abi::mirror_from_words::<repr::IrqRestoreResult>(&result[0..])
+}
+
+/// Calls `irq_set_enabled` of the Vesper library `silicon` (`vesper_silicon_irq_set_enabled`).
+pub fn irq_set_enabled(arch: u64, psr: u64, on: bool) -> u64 {
+    // SAFETY: `vesper_silicon_irq_set_enabled` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_silicon_irq_set_enabled(arch as i64, psr as i64, on as i64) };
     raw as u64
 }
 

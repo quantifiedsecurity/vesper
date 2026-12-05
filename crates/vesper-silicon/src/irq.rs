@@ -57,15 +57,53 @@ use crate::ledger::{Ledger, OwnerKind, Token};
 static NEXT_CPU: AtomicU64 = AtomicU64::new(1);
 
 /// DAIF as read by `mrs x0, daif`: D=9, A=8, I=7, F=6. I set = masked.
+#[cfg(any(not(vesper_port), test))]
 const DAIF_I: u64 = 1 << 7;
 /// RFLAGS.IF, set = enabled.
+#[cfg(any(not(vesper_port), test))]
 const RFLAGS_IF: u64 = 1 << 9;
 /// mstatus.MIE, set = enabled.
+#[cfg(any(not(vesper_port), test))]
 const MSTATUS_MIE: u64 = 1 << 3;
+
+#[cfg(vesper_port)]
+const ARCH_X86_64: u64 = 0;
+#[cfg(vesper_port)]
+const ARCH_AARCH64: u64 = 1;
+#[cfg(vesper_port)]
+const ARCH_RISCV64: u64 = 2;
+
+#[cfg(vesper_port)]
+const RESTORE_OK: u64 = 0;
+#[cfg(vesper_port)]
+const RESTORE_WRONG_CPU: u64 = 1;
+#[cfg(vesper_port)]
+const RESTORE_OUT_OF_ORDER: u64 = 2;
+
+#[cfg(vesper_port)]
+fn arch_code(arch: Arch) -> u64 {
+    match arch {
+        Arch::X86_64 => ARCH_X86_64,
+        Arch::Aarch64 => ARCH_AARCH64,
+        Arch::Riscv64 => ARCH_RISCV64,
+    }
+}
 
 /// Bit of the modelled flags word that enables local interrupts. On AArch64
 /// the bit is DAIF.I and *set* means masked; elsewhere set means enabled.
+#[cfg(vesper_port)]
 pub fn irq_enable_bit(arch: Arch) -> (u64, bool) {
+    let r = crate::binding::irq_enable_bit(arch_code(arch));
+    (r.bit, r.set_enables.get())
+}
+
+#[cfg(not(vesper_port))]
+pub fn irq_enable_bit(arch: Arch) -> (u64, bool) {
+    irq_enable_bit_rust(arch)
+}
+
+#[cfg(any(not(vesper_port), test))]
+pub fn irq_enable_bit_rust(arch: Arch) -> (u64, bool) {
     match arch {
         Arch::Aarch64 => (DAIF_I, false),
         Arch::X86_64 => (RFLAGS_IF, true),
@@ -170,11 +208,23 @@ impl Cpu {
         self.psr
     }
 
+    #[cfg(vesper_port)]
+    pub fn interrupts_enabled(&self) -> bool {
+        crate::binding::irq_interrupts_enabled(arch_code(self.arch), self.psr)
+    }
+
+    #[cfg(not(vesper_port))]
     pub fn interrupts_enabled(&self) -> bool {
         let (bit, set_enables) = irq_enable_bit(self.arch);
         (self.psr & bit != 0) == set_enables
     }
 
+    #[cfg(vesper_port)]
+    fn set_enabled(&mut self, on: bool) {
+        self.psr = crate::binding::irq_set_enabled(arch_code(self.arch), self.psr, on);
+    }
+
+    #[cfg(not(vesper_port))]
     fn set_enabled(&mut self, on: bool) {
         let (bit, set_enables) = irq_enable_bit(self.arch);
         if on == set_enables {
@@ -236,6 +286,46 @@ impl Cpu {
 
     /// `CpuIrq::restore_local(sink guard)`: the guard's only consuming exit.
     /// Restores the saved word and delivers interrupts that became unmasked.
+    #[cfg(vesper_port)]
+    pub fn restore_local(&mut self, guard: IrqGuard) -> Result<(), (IrqGuard, IrqError)> {
+        let res = crate::binding::irq_restore_check(
+            arch_code(self.arch),
+            self.id,
+            u64::from(self.depth),
+            guard.cpu,
+            u64::from(guard.depth),
+            guard.saved_psr,
+        );
+        match res.status {
+            RESTORE_WRONG_CPU => {
+                let e = IrqError::WrongCpu {
+                    guard_cpu: guard.cpu,
+                    cpu: self.id,
+                };
+                Err((guard, e))
+            }
+            RESTORE_OUT_OF_ORDER => {
+                let e = IrqError::OutOfOrder {
+                    guard_depth: guard.depth,
+                    current_depth: self.depth,
+                };
+                Err((guard, e))
+            }
+            RESTORE_OK => {
+                let IrqGuard { token, .. } = guard;
+                token.discharge();
+                self.depth = res.next_depth as u32;
+                self.psr = res.next_psr;
+                if res.deliver.get() {
+                    self.deliver_pending();
+                }
+                Ok(())
+            }
+            other => unreachable!("unknown irq_restore_check status {other}"),
+        }
+    }
+
+    #[cfg(not(vesper_port))]
     pub fn restore_local(&mut self, guard: IrqGuard) -> Result<(), (IrqGuard, IrqError)> {
         if guard.cpu != self.id {
             let e = IrqError::WrongCpu {
@@ -328,5 +418,34 @@ impl<T> IsrSpinLock<T> {
             .try_borrow_mut()
             .map(|inner| SpinGuard { inner })
             .map_err(|_| LockError::WouldDeadlock)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn irq_port_matches_rust() {
+        for arch in [Arch::Aarch64, Arch::X86_64, Arch::Riscv64] {
+            assert_eq!(irq_enable_bit(arch), irq_enable_bit_rust(arch));
+        }
+        let ledger = Ledger::new();
+        let mut cpu1 = Cpu::new(Arch::Aarch64, &ledger);
+        let mut cpu2 = Cpu::new(Arch::X86_64, &ledger);
+        assert!(cpu1.interrupts_enabled());
+        let g1 = cpu1.disable_local_save();
+        assert!(!cpu1.interrupts_enabled());
+        let g2 = cpu1.disable_local_save();
+        // Wrong-CPU error returns guard:
+        let (g2, err) = cpu2.restore_local(g2).unwrap_err();
+        assert!(matches!(err, IrqError::WrongCpu { .. }));
+        // Out-of-order error returns guard:
+        let (g1, err) = cpu1.restore_local(g1).unwrap_err();
+        assert!(matches!(err, IrqError::OutOfOrder { .. }));
+        cpu1.restore_local(g2).unwrap();
+        assert!(!cpu1.interrupts_enabled());
+        cpu1.restore_local(g1).unwrap();
+        assert!(cpu1.interrupts_enabled());
     }
 }

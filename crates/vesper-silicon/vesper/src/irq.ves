@@ -1,0 +1,71 @@
+// Module irq of @vesper/silicon (see lib.ves): local-CPU PSR interrupt-enable
+// bit logic and IrqGuard restore validation for src/irq.rs.
+use self::{IrqEnableBit, IrqRestoreResult};
+
+const ARCH_X86_64: u64 = 0;
+const ARCH_AARCH64: u64 = 1;
+const ARCH_RISCV64: u64 = 2;
+
+const DAIF_I: u64 = 128;
+const RFLAGS_IF: u64 = 512;
+const MSTATUS_MIE: u64 = 8;
+
+const RESTORE_OK: u64 = 0;
+const RESTORE_WRONG_CPU: u64 = 1;
+const RESTORE_OUT_OF_ORDER: u64 = 2;
+
+pub fn m_irq_enable_bit(arch: u64) -> IrqEnableBit {
+    if arch == ARCH_AARCH64 {
+        IrqEnableBit { bit: DAIF_I, set_enables: false }
+    } else if arch == ARCH_X86_64 {
+        IrqEnableBit { bit: RFLAGS_IF, set_enables: true }
+    } else {
+        IrqEnableBit { bit: MSTATUS_MIE, set_enables: true }
+    }
+}
+
+pub fn m_irq_interrupts_enabled(arch: u64, psr: u64) -> bool {
+    let eb = m_irq_enable_bit(arch);
+    ((psr & eb.bit) != 0) == eb.set_enables
+}
+
+pub fn m_irq_set_enabled(arch: u64, psr: u64, on: bool) -> u64 {
+    let eb = m_irq_enable_bit(arch);
+    if on == eb.set_enables {
+        psr | eb.bit
+    } else {
+        psr & ~eb.bit
+    }
+}
+
+pub fn m_irq_restore_check(
+    arch: u64,
+    cpu_id: u64,
+    cur_depth: u64,
+    guard_cpu: u64,
+    guard_depth: u64,
+    saved_psr: u64
+) -> IrqRestoreResult {
+    if guard_cpu != cpu_id {
+        return IrqRestoreResult {
+            status: RESTORE_WRONG_CPU,
+            next_depth: cur_depth,
+            next_psr: 0,
+            deliver: false
+        };
+    }
+    if guard_depth != cur_depth {
+        return IrqRestoreResult {
+            status: RESTORE_OUT_OF_ORDER,
+            next_depth: cur_depth,
+            next_psr: 0,
+            deliver: false
+        };
+    }
+    IrqRestoreResult {
+        status: RESTORE_OK,
+        next_depth: wrapping_sub(cur_depth, 1),
+        next_psr: saved_psr,
+        deliver: m_irq_interrupts_enabled(arch, saved_psr)
+    }
+}
