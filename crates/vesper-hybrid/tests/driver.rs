@@ -1378,7 +1378,7 @@ fn wasm_driver_reports_function_block_limit() {
         ),
         (
             earlier_operation,
-            "vesper: wasm32-wasip2: unsupported Operation in 'main': IR operation unknown to the Wasm backend",
+            "vesper: wasm32-wasip2: limit: large: more than 4096 blocks",
             false,
         ),
     ] {

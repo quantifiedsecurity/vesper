@@ -121,7 +121,8 @@ const DRIVER_CLIF_SWITCH: &str = "VESPER_HYBRID_DRIVER_CLIF";
 /// path does not cover (traces, a Windows target, an `inout` parameter,
 /// whose calls @vesper/native-lib does not lower as Rust does yet, or
 /// explicit `--target-features`, which native-lib's ISA does not read), a
-/// calls input that does not encode, or `VESPER_HYBRID_DRIVER_NATIVE=0`
+/// calls input that does not encode, an or-pattern arm (see
+/// `has_or_pattern`), or `VESPER_HYBRID_DRIVER_NATIVE=0`
 /// (the baseline; the path cleared its flip gate, driver-native.json).
 pub(crate) fn driver_exe_request(
     world: &vesper::check::World,
@@ -147,6 +148,9 @@ pub(crate) fn driver_exe_request(
             .values()
             .any(|g| g.params.iter().any(|p| p.pass == vesper::ast::Pass::Inout))
     {
+        return None;
+    }
+    if has_or_pattern(world) {
         return None;
     }
     let program = vesper::ir::lower_world(world);
@@ -183,6 +187,21 @@ pub(crate) fn driver_exe_request(
     bytes(&mut q, EXE_ENTRY.as_bytes());
     bytes(&mut q, &calls);
     Some(q)
+}
+
+/// Whether any function of `world` matches with an or-pattern arm.
+/// @vesper/native-lib's object for its guarded dispatch rows differs from
+/// Rust's (no frame slot for the scrutinee), so such a world goes to Rust.
+fn has_or_pattern(world: &vesper::check::World) -> bool {
+    let mut found = false;
+    for body in world.functions.values().filter_map(|f| f.body.as_ref()) {
+        vesper::lean::visit_exprs(body, &mut |e| {
+            if let vesper::ast::ExprKind::Match { arms, .. } = &e.kind {
+                found |= arms.iter().any(|(p, _)| p.has_alternatives());
+            }
+        });
+    }
+    found
 }
 
 /// The `export_plans` hook (#1509 part 5): one library task whose roots are

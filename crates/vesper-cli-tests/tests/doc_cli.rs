@@ -251,7 +251,7 @@ fn wcsd_stack_rejects_target_without_flag_and_unsupported_targets() {
         &source,
         "--wcsd-stack",
         "--target",
-        "riscv64-unknown-none-elf",
+        "powerpc64le-unknown-linux-gnu",
         "--json",
     ]);
     assert!(!bad_target.status.success());
@@ -260,7 +260,7 @@ fn wcsd_stack_rejects_target_without_flag_and_unsupported_targets() {
         bad_json["error"]
             .as_str()
             .unwrap()
-            .contains("x86_64 or AArch64")
+            .contains("x86_64, AArch64 or RISC-V 64")
     );
 }
 
