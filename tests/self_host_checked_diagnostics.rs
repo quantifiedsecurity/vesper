@@ -1654,9 +1654,19 @@ fn bounded_functions_match_rust_or_decline() {
         "{} matched",
         tally.matched
     );
+    // The valid sources certify: pass 2 runs under the plan encoded from
+    // core typing (#5807), so they no longer decline `pact-monomorphization`.
+    let certified = tally.declined.get(CERTIFIED).copied().unwrap_or(0);
+    assert!(
+        certified >= MIN_BOUNDED_CERTIFIED,
+        "{certified} bounded sources certified clean"
+    );
 }
 
 const MIN_BOUNDED_MATCHED: usize = 5;
+
+/// The valid bounded sources (`total(c)` and its generic-call variants).
+const MIN_BOUNDED_CERTIFIED: usize = 2;
 
 #[test]
 fn resolved_conformances_match_rust_or_decline() {

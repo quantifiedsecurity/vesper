@@ -73,10 +73,12 @@ use self::linear::{
     span_start, wrapping_intrinsic
 };
 use self::ownership::{maybe_ownership_error};
+use @vesper/ast::lower::{lower_source};
 use self::pact_ast::{
-    InstancePlan, Instantiated, instantiate_ast, pact_mono_text, pact_pass1_ast, pact_pass1_text,
-    plan_from_comments
+    InstancePlan, Instantiated, declined_text, instantiate_ast, mono_text_of, pact_mono_text,
+    pact_pass1_ast, pact_pass1_text, plan_from_comments, stage_text
 };
+use self::pact_mono::{STAGE_NOT_OK, STAGE_PASS1, STAGE_TYPING, mono_plan_for, mono_plan_traced};
 use self::projections::{projections_of};
 use self::scopes::{stray_numeric_type, unscoped_generic};
 use self::trace::{TRACE_BEACON_ONLY, trace_rows};
@@ -1368,10 +1370,10 @@ fn checked_core(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> 
 
 // The plan monomorphization makes for the first pass module `b` (a copy of
 // it, with room to allocate the type arguments), from core typing's calls.
-// The `mono_plan` encoder is the monomorphization lane's (#5807); until it
-// lands no plan is made and the module declines.
-fn mono_plan_of(inout ck: Ck, inout b: Ast) -> Option[InstancePlan] {
-    Option::None
+// The plan Rust's monomorphization makes for the typed first pass `ck` of `b`
+// (`pact_mono.ves`), over the Pact session of `original`; `None` declines.
+fn mono_plan_of(in ck: Ck, in original: Ast, inout b: Ast) -> Option[InstancePlan] {
+    mono_plan_for(in ck, in original, inout b)
 }
 
 // The text the second pass's spans index: the source, then each instance's
@@ -1446,10 +1448,16 @@ fn checked_pass2(
 }
 
 // Pass 2 for the module `first` that `ck` typed clean.
-fn pass2_reason(in source: Str, in first: Ast, inout ck: Ck, inout d: Diags) -> ChunkSeq[u8] {
+fn pass2_reason(
+    in source: Str,
+    in first: Ast,
+    in original: Ast,
+    in ck: Ck,
+    inout d: Diags
+) -> ChunkSeq[u8] {
     let mut scratch = String::new();
     let mut b = ast_clone_in_heap(in first, inout scratch);
-    match mono_plan_of(inout ck, inout b) {
+    match mono_plan_of(in ck, in original, inout b) {
         Option::Some(plan) => checked_pass2(in source, sink b, in plan, inout d),
         Option::None => reason_text(in REASON_MONOMORPHIZE),
     }
@@ -1621,7 +1629,7 @@ fn checked_typed(
         // The first pass's diagnostics are the module's (`fail` before pass
         // 2) when they are at the source; a clean first pass leaves pass 2.
         if d.rows.len() == 0 {
-            return pass2_reason(in source, in a, inout ck, inout d);
+            return pass2_reason(in source, in a, in original, in ck, inout d);
         }
         if diagnostic_past_source(in d, source.len()) {
             return reason_text(in REASON_MONOMORPHIZE);
@@ -1897,6 +1905,44 @@ pub fn pact_pass2_diagnostics(in source: Str) -> ChunkSeq[u64] {
 // `pact_mono_text` (pact_ast.ves), as an entry of the package.
 pub fn pact_mono_dump(in source: Str) -> ChunkSeq[u64] {
     pact_mono_text(in source)
+}
+
+// The dump of the pass 2 module under the plan this package computes from
+// the typed first pass (`mono_plan_for`), for the differential against Rust's
+// module; the declined dump outside the subset.
+pub fn pact_mono_computed_dump(in source: Str) -> ChunkSeq[u64] {
+    let a = lower_source(in source).ast;
+    let b = match pact_pass1_ast(in source, in a) {
+        Option::Some(b) => b,
+        Option::None => return stage_text(STAGE_PASS1),
+    };
+    let mut b = b;
+    let words = plain_conformance_input_words_of(in source, in b);
+    if u64_at(in words, 0) != STREAM_BUILT {
+        return stage_text(STAGE_TYPING);
+    }
+    let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
+    let mut answers = ChunkSeq::new[u64]();
+    let mut texts = ChunkSeq::new[u8]();
+    let (first, _) = typed_run(in bytes, in answers, in texts);
+    let mut ck = first;
+    for _ in 0..MAX_RESOLVE_RUNS {
+        if ck.queries.len() == 0 || !answer_queries(in ck, in a, inout answers, inout texts) {
+            break;
+        }
+        let (next, _) = typed_run(in bytes, in answers, in texts);
+        ck = next;
+    }
+    let (found, stage) = mono_plan_traced(in ck, in a, inout b);
+    match found {
+        Option::Some(plan) => {
+            if !plan.ok {
+                return stage_text(STAGE_NOT_OK);
+            }
+            mono_text_of(sink b, in plan)
+        },
+        Option::None => stage_text(stage),
+    }
 }
 
 // `checked_fields` for the differential: `pack_text` of a tag byte

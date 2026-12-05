@@ -813,3 +813,130 @@ pub fn mono_plan_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
     mono_plan_body(inout sess, inout reader, in bytes, inout r#out);
     r#out
 }
+
+// The plan of `mono_plan_body` as data in the session's tables, for a caller
+// that builds the instances itself (the Vesper checker's second pass).
+pub struct MonoPlan {
+    // False when monomorphization reports errors (the caller declines), or
+    // an instance does not bind every generic of its origin.
+    pub ok: bool,
+    // The functions the second module drops, by name symbol.
+    pub bounded: ChunkSeq[u32],
+    // The instances in creation order: origin, name, and the type arguments
+    // by generic (`var_name` and `var_type` rows from `clone_var_start`).
+    pub clone_origin: ChunkSeq[u32],
+    pub clone_name: ChunkSeq[u32],
+    pub clone_var_start: ChunkSeq[u32],
+    pub clone_var_count: ChunkSeq[u32],
+    pub var_name: ChunkSeq[u32],
+    pub var_type: ChunkSeq[u32],
+    // The calls rewritten, by caller name symbol.
+    pub rewrite_caller: ChunkSeq[u32],
+    pub rewrite_start: ChunkSeq[u64],
+    pub rewrite_end: ChunkSeq[u64],
+    pub rewrite_target: ChunkSeq[u32]
+}
+
+fn find_inst_named(in plan: PlanState, name: u32) -> u64 {
+    for i in 0..plan.inst_name.len() {
+        if u32_at(in plan.inst_name, i) == name {
+            return i;
+        }
+    }
+    NONE64
+}
+
+// `mono_plan_body` over an open session, answering the plan: `bytes` is
+// `[names][types][mono input][fn_has_dyn...]`.
+pub fn session_mono_plan(inout sess: PactSession, in bytes: Slice[u8]) -> MonoPlan {
+    let mut reader = Reader { pos: 0 };
+    let mut nmap = ChunkSeq::new[u32]();
+    read_q_names(inout reader, in bytes, inout sess.ctx.names, inout nmap);
+    let mut tmap = ChunkSeq::new[u32]();
+    read_q_types(inout reader, in bytes, inout sess.ctx, in nmap, inout tmap);
+    let (mono, pool) = read_mono_tables(inout reader, in bytes, inout sess, in nmap, in tmap);
+    let fn_count = mono.fn_names.len();
+    let mut fn_has_dyn = ChunkSeq::with_capacity[u8](fn_count);
+    for _ in 0..fn_count {
+        fn_has_dyn.push(if reader.word(in bytes) != 0 { 1 } else { 0 });
+    }
+    let mut errors = diags_new();
+    let bounded = close_bounded(in sess.ctx.types, in sess.ctx.names, in mono, inout errors);
+    check_obligations(inout sess, in mono, in pool, inout errors);
+    let mut plan = plan_state_new();
+    if errors.codes.len() == 0 {
+        let empty_vars = vars_new();
+        let empty_ev = ChunkSeq::new[u64]();
+        for fi in 0..fn_count {
+            if u8_at(in bounded, fi) != 0 {
+                continue;
+            }
+            plan_body(
+                inout sess,
+                in mono,
+                in pool,
+                in fn_has_dyn,
+                in bounded,
+                fi,
+                u32_at(in mono.fn_names, fi),
+                in empty_vars,
+                in empty_ev,
+                0,
+                inout plan,
+                inout errors
+            );
+        }
+    }
+    let mut result = MonoPlan {
+        ok: errors.codes.len() == 0,
+        bounded: ChunkSeq::new[u32](),
+        clone_origin: ChunkSeq::new[u32](),
+        clone_name: ChunkSeq::new[u32](),
+        clone_var_start: ChunkSeq::new[u32](),
+        clone_var_count: ChunkSeq::new[u32](),
+        var_name: ChunkSeq::new[u32](),
+        var_type: ChunkSeq::new[u32](),
+        rewrite_caller: ChunkSeq::new[u32](),
+        rewrite_start: ChunkSeq::new[u64](),
+        rewrite_end: ChunkSeq::new[u64](),
+        rewrite_target: ChunkSeq::new[u32]()
+    };
+    if !result.ok {
+        return result;
+    }
+    for fi in 0..fn_count {
+        if u8_at(in bounded, fi) != 0 {
+            result.bounded.push(u32_at(in mono.fn_names, fi));
+        }
+    }
+    for c in 0..plan.clone_name.len() {
+        let name = u32_at(in plan.clone_name, c);
+        let inst = find_inst_named(in plan, name);
+        let origin = w(u32_at(in plan.clone_origin, c));
+        result.clone_origin.push(u32_at(in mono.fn_names, origin));
+        result.clone_name.push(name);
+        result.clone_var_start.push(n32(result.var_name.len()));
+        let gen_start = w(u32_at(in mono.fn_gen_start, origin));
+        let gen_count = w(u32_at(in mono.fn_gen_count, origin));
+        let ty_start = w(u32_at(in plan.inst_ty_start, inst));
+        let ty_count = w(u32_at(in plan.inst_ty_count, inst));
+        // The instance's types follow the origin's generics; one that
+        // binds fewer cannot be told apart by name.
+        if inst == NONE64 || ty_count != gen_count {
+            result.ok = false;
+            return result;
+        }
+        result.clone_var_count.push(n32(gen_count));
+        for g in 0..gen_count {
+            result.var_name.push(u32_at(in mono.gen_names, add(gen_start, g)));
+            result.var_type.push(u32_at(in plan.inst_tys, add(ty_start, g)));
+        }
+    }
+    for i in 0..plan.rw_caller.len() {
+        result.rewrite_caller.push(u32_at(in plan.rw_caller, i));
+        result.rewrite_start.push(u64_at(in plan.rw_span_start, i));
+        result.rewrite_end.push(u64_at(in plan.rw_span_end, i));
+        result.rewrite_target.push(u32_at(in plan.rw_target, i));
+    }
+    result
+}

@@ -43,6 +43,11 @@ fn mono_entry() -> &'static Entry {
     ENTRY.get_or_init(|| diagnostics_package().entry("pact_mono_dump", true))
 }
 
+fn computed_entry() -> &'static Entry {
+    static ENTRY: OnceLock<Entry> = OnceLock::new();
+    ENTRY.get_or_init(|| diagnostics_package().entry("pact_mono_computed_dump", true))
+}
+
 fn crossing_entry() -> &'static Entry {
     static ENTRY: OnceLock<Entry> = OnceLock::new();
     ENTRY.get_or_init(|| ast_package().entry("ast_words_dump", true))
@@ -326,6 +331,67 @@ fn monomorphized_modules_match_rust() {
     eprintln!("monomorphized {built}");
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
     assert!(built >= MIN_MONOMORPHIZED, "only {built} sources matched");
+}
+
+/// The plan computed from the typed first pass (`mono_plan_for`) instantiates
+/// to Rust's module, with no plan handed over.
+#[test]
+fn computed_plans_match_rust() {
+    let mut built = 0;
+    let mut failures = vec![];
+    for source in SOURCES.iter().chain(MONO_SOURCES) {
+        let Some((_, rust)) = with_plan(source) else {
+            continue;
+        };
+        let vesper = computed_entry().text(source.as_bytes());
+        if vesper == rust {
+            built += 1;
+        } else {
+            let (r, v) = (
+                rust.lines().collect::<Vec<_>>(),
+                vesper.lines().collect::<Vec<_>>(),
+            );
+            let at = r
+                .iter()
+                .zip(&v)
+                .position(|(a, b)| a != b)
+                .unwrap_or(r.len().min(v.len()));
+            failures.push(format!(
+                "computed dump differs at line {at} ({}):\n  rust:   {:?}\n  vesper: {:?}\n{source}",
+                vesper.replace('\n', "/"),
+                r.get(at),
+                v.get(at)
+            ));
+        }
+    }
+    eprintln!("computed {built}");
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    assert!(built >= MIN_MONOMORPHIZED, "only {built} sources matched");
+}
+
+/// Sources whose bounded calls Rust's monomorphization rejects, or whose
+/// plan is out of the subset, are declined, never instantiated.
+#[test]
+fn computed_plans_decline_what_rust_rejects() {
+    const REJECTED: &[&str] = &[
+        "struct A { n: i64 }
+         struct B { n: i64 }
+         trait Get { fn get(in self) -> i64; }
+         impl Get for A { fn get(in self) -> i64 { self.n } }
+         fn read[T: Get](in v: T) -> i64 { v.get() }
+         fn main() -> i64 { read(B { n: 1 }) }",
+        "struct A { n: i64 }
+         trait Get { fn get(in self) -> i64; }
+         fn read[T: Get](in v: T) -> i64 { v.get() }
+         fn main() -> i64 { read(A { n: 1 }) }",
+    ];
+    for source in REJECTED {
+        let dump = computed_entry().text(source.as_bytes());
+        assert!(
+            dump.starts_with(DECLINED_DUMP),
+            "expected a decline, got:\n{dump}\n{source}"
+        );
+    }
 }
 
 /// The fewest valid sources whose second pass the Vesper checker answers clean.
