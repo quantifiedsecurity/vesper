@@ -70,7 +70,8 @@ use super::refusals::{
     SEQ_WHY_RECEIVER_SHIFT, seq_label_code
 };
 use super::handlers::{
-    CallSlots, HANDLER_BASE, HANDLER_HOME, inner_env, site_target, static_function_in
+    CLOSURE_TARGET, CallSlots, HANDLER_BASE, HANDLER_HOME, closure_graph_of, inner_env, site_target,
+    static_function_in
 };
 use super::splits::{INST_SPLIT_COPY, INST_SPLIT_LOAD, INST_SPLIT_READ, LANE_SPLIT};
 use @vesper/check-layout::{L_PRODUCT, layout_of};
@@ -658,9 +659,22 @@ pub const INST_FN_TAG: u64 = 140;
 // the call, a jump to the join, and a trap (code `DISPATCH_TRAP`) in the
 // block the jump skips.
 pub const INST_INDIRECT: u64 = 141;
+// A closure literal (`closure_tag`, #5717): the words are its instruction, the
+// number of names it captures and each one's local in the enclosing graph.
+// The captured words are kept in variables of their own, then the value is
+// `iconst.i64` of the next closure id.
+pub const INST_CLOSURE: u64 = 142;
+// An indirect call of a statically known closure (`invoke_tag` with one
+// target, `invoke_closure_body`, #5717), the record of an `INST_INDIRECT`:
+// the call's slot, the closure's instruction, its capture count, its
+// argument count, the name of each parameter of its graph (captures first),
+// then that graph as a nested graph.
+pub const INST_CLOSURE_CALL: u64 = 143;
 // The deepest a nested graph may sit in an inlined call chain: the walk's
 // `inline_depth` limit (`call_function_into`), past which it refuses.
 const INLINE_CALL_DEPTH: u64 = 64;
+// A closure's `aliases` pair: a name and the name it has in the enclosing graph.
+const ALIAS_PAIR_WORDS: u64 = 2;
 // The mark on an inline call's slot in the plan's builtin list, which the
 // emitter reads to refuse a call the walk and the plan disagree on.
 const INLINE_CALL_SLOT: u64 = 4611686018427387904;
@@ -1987,6 +2001,116 @@ impl Gen {
         swap(inout inner, inout self.fn_env);
         self.fn_lane = outer_lane;
         planned
+    }
+
+    // The words of `INST_CLOSURE` after its header (#5717): the literal's
+    // instruction, the number of names it captures and each one's local in
+    // the enclosing graph (named by the literal's `aliases`). A closure's graph takes its captures
+    // first, then its own parameters, which the literal's type counts.
+    fn body_closure(inout self, in h: Header, i: InstRow, inout extra: ChunkSeq[u64]) -> bool {
+        let x = self.site_inst;
+        let fi = closure_graph_of(in self.program, in self.ctx.names, x);
+        if fi == NONE64 || fi >= self.program.fn_count() {
+            return false;
+        }
+        let ch = self.body_header(self.program.function(fi));
+        let ty = default_type(inout self.ctx.types, i.ty);
+        let node = self.ctx.types.node(ty);
+        if node.kind != TyKind::Fn || widen_u64(node.n) > ch.params.len() {
+            return false;
+        }
+        let captured = wrapping_sub(ch.params.len(), widen_u64(node.n));
+        extra.push(x);
+        extra.push(captured);
+        let aliases = inc(i.a);
+        for k in 0..captured {
+            let name = u64_at(in ch.params, k);
+            let mut outer = NONE64;
+            for j in 0..self.program.op(aliases) {
+                let at = add(inc(aliases), wrapping_mul(j, ALIAS_PAIR_WORDS));
+                if self.program.op(at) == name {
+                    outer = self.program.op(inc(at));
+                }
+            }
+            // The captured word is a scalar local of this graph, read as a
+            // local is.
+            let local = if outer == NONE64 { NONE64 } else { self.body_local(in h, outer) };
+            if local == NONE64
+                || self.split_of(local) != NONE64
+                || !self.body_scalar_type(n32(u64_at(in h.lty, local)))
+            {
+                return false;
+            }
+            extra.push(local);
+        }
+        true
+    }
+
+    // The words of `INST_CLOSURE_CALL` after its header (#5717) and its
+    // operands, the call's arguments. False (the walk's) for any other
+    // shape than scalars: every capture, parameter and the result is a
+    // scalar word, the parameters are taken `in`, and the closure's graph
+    // makes no call and holds no closure or handler, whose calls the
+    // request would list.
+    fn body_closure_call(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        call: u64,
+        inout builtin_calls: ChunkSeq[u64],
+        inout ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64]
+    ) -> bool {
+        let x = wrapping_sub(self.site_target, inc(CLOSURE_TARGET));
+        let fi = closure_graph_of(in self.program, in self.ctx.names, x);
+        if fi == NONE64 || fi >= self.program.fn_count() || self.nested_depth >= INLINE_CALL_DEPTH {
+            return false;
+        }
+        let f = self.program.function(fi);
+        let ch = self.body_header(f);
+        let n = self.program.op(inc(i.a));
+        if !ch.plain || n > ch.params.len() || !self.body_scalar_type(ch.result) {
+            return false;
+        }
+        for k in 0..ch.params.len() {
+            if !self.body_scalar_type(n32(u64_at(in ch.pty, k))) {
+                return false;
+            }
+        }
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let op = self.program.inst(add(row.i0, ii)).op;
+                if op == Op::Call
+                    || op == Op::Indirect
+                    || op == Op::Closure
+                    || op == Op::Handle
+                    || op == Op::Try
+                {
+                    return false;
+                }
+            }
+        }
+        let captured = wrapping_sub(ch.params.len(), n);
+        for k in 0..n {
+            let at = add(add(i.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
+            if self.program.op(at) != PASS_IN || u64_at(in ch.ppass, add(captured, k)) != PASS_IN {
+                return false;
+            }
+            if !self.body_operand(in h, inc(at), inout ops) {
+                return false;
+            }
+        }
+        extra.push(call);
+        builtin_calls.push(call | INLINE_CALL_SLOT);
+        extra.push(x);
+        extra.push(captured);
+        extra.push(n);
+        for k in 0..ch.params.len() {
+            extra.push(u64_at(in ch.params, k));
+        }
+        let base = self.handle_base;
+        self.body_nested(fi, base, in h, inout builtin_calls, inout extra)
     }
 
     // Whether graph `f` calls a function the walk expands in its caller
@@ -4724,6 +4848,11 @@ impl Gen {
         } else if i.op == Op::Read && self.fn_lane && self.fn_tag_read(i) {
             // A top-level function's name is its tag (`function_tag`).
             kind = INST_FN_TAG;
+        } else if i.op == Op::Closure {
+            kind = INST_CLOSURE;
+            if !self.body_closure(in h, i, inout extra) {
+                return false;
+            }
         } else if i.op == Op::Read {
             let root = self.program.op(i.a);
             let path_id = self.program.op(inc(i.a));
@@ -5146,6 +5275,17 @@ impl Gen {
             kind = INST_INLINE_CALL;
             let callee = self.inline_callee(n32(self.program.op(i.a)));
             if !self.body_inline_call(in h, i, call, callee, inout builtin_calls, inout ops, inout extra) {
+                return false;
+            }
+        } else if i.op == Op::Indirect && self.site_target >= CLOSURE_TARGET {
+            // `invoke_tag` with one closure target (#5717): its graph in a
+            // dispatch block, called with scalar arguments read `in`.
+            kind = INST_CLOSURE_CALL;
+            indirect = true;
+            if kept != 0 || self.body_lane(i.ty) == LANE_PRODUCT {
+                return false;
+            }
+            if !self.body_closure_call(in h, i, call, inout builtin_calls, inout ops, inout extra) {
                 return false;
             }
         } else if i.op == Op::Indirect && self.site_target != 0 {

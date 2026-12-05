@@ -261,6 +261,11 @@ const INST_INLINE_CALL: u64 = 139;
 // the join and, in the block that jump skips, a trap (#5717).
 const INST_FN_TAG: u64 = 140;
 const INST_INDIRECT: u64 = 141;
+// `INST_CLOSURE` and `INST_CLOSURE_CALL` (#5717): a closure literal's tag with
+// its captured words kept, and an indirect call that expands the closure's
+// graph (@vesper/codegen-scalar).
+const INST_CLOSURE: u64 = 142;
+const INST_CLOSURE_CALL: u64 = 143;
 // `dispatch_trap`'s code at the end of `invoke_tag`'s chain.
 const INDIRECT_TRAP: u32 = 3;
 // The mark a plan puts on a call slot in its builtin list when the slot is an
@@ -1616,6 +1621,9 @@ pub struct Body {
     early_temps: ChunkSeq[u32],
     // The function tags made so far in the body: the next closure's id less one.
     tags: u64,
+    // The closures made so far, each as its instruction, its capture count
+    // and the variable of each captured word.
+    closures: ChunkSeq[u64],
     field_trees: ChunkSeq[u64],
     // The sequence runtime's argument words, empty when the request gave
     // none (`emit_body_words`).
@@ -6403,6 +6411,64 @@ impl Body {
         } else if kind == INST_FN_TAG {
             self.tags = wrapping_add(self.tags, 1);
             ins_iconst(inout b, ty_i64(), wrapping_i64(self.tags))
+        } else if kind == INST_CLOSURE {
+            // `closure_tag`: each captured name's word is copied into a
+            // variable of its own, then the value is the next closure's id.
+            let site = w.next();
+            let captured = w.next();
+            self.closures.push(site);
+            self.closures.push(captured);
+            for _ in 0..captured {
+                let word = self.use_local(inout b, w.next());
+                let ty = value_type(inout b, word);
+                let var = declare_var(inout b, ty);
+                def_var(inout b, var, word);
+                self.closures.push(widen_u64(var.id));
+            }
+            self.tags = wrapping_add(self.tags, 1);
+            ins_iconst(inout b, ty_i64(), wrapping_i64(self.tags))
+        } else if kind == INST_CLOSURE_CALL {
+            // `invoke_closure_body`: the captured words and the arguments
+            // bound to the graph's parameters in a scope of those alone, then
+            // the graph with a join block of its result (`nested`).
+            let call_idx = w.next();
+            if call_idx >= self.callees.len() {
+                return false;
+            }
+            let site = w.next();
+            let captured = w.next();
+            let nargs = w.next();
+            if nargs != n {
+                return false;
+            }
+            let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            for _ in 0..wrapping_add(captured, nargs) {
+                names.push(w.next());
+            }
+            let record = self.closure_record(site);
+            if record == NONE64 || at64(in self.closures, wrapping_add(record, 1)) != captured {
+                return false;
+            }
+            let mut outer_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let mut outer_slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            swap(inout outer_names, inout self.snames);
+            swap(inout outer_slots, inout self.sslots);
+            for k in 0..captured {
+                let var = Var { id: wrapping_u32(at64(in self.closures, wrapping_add(wrapping_add(record, 2), k))) };
+                let word = use_var(inout b, var);
+                self.bind_param(inout b, at64(in names, k), word);
+            }
+            for k in 0..nargs {
+                let arg = self.value(at64(in ops, k));
+                self.bind_param(inout b, at64(in names, wrapping_add(captured, k)), arg);
+            }
+            let result = self.nested(inout b, inout m, inout w);
+            swap(inout outer_names, inout self.snames);
+            swap(inout outer_slots, inout self.sslots);
+            if is_invalid(result) {
+                return false;
+            }
+            result
         } else if kind == INST_INDIRECT {
             let lane = w.next();
             // Each argument is kept in a variable (`$closure_arg`) the call
@@ -8025,6 +8091,23 @@ impl Body {
         true
     }
 
+    // Where the record of the closure made at instruction `site` starts in
+    // `closures`, the latest if it was made more than once, or NONE64.
+    fn closure_record(in self, site: u64) -> u64 {
+        let mut at: u64 = 0;
+        let mut found = NONE64;
+        loop {
+            if at >= self.closures.len() {
+                break;
+            }
+            if at64(in self.closures, at) == site {
+                found = at;
+            }
+            at = wrapping_add(wrapping_add(at, 2), at64(in self.closures, wrapping_add(at, 1)));
+        }
+        found
+    }
+
     // A new local slot (#2657).
     fn new_slot(inout self, var: u32, capture_size: u64, address: u32, register: bool) -> u64 {
         let slot = self.svar.len();
@@ -9304,6 +9387,7 @@ fn emit_body_words_why_divs(
         field_slots: ChunkSeq::new[u64](),
         early_temps: ChunkSeq::new[u32](),
         tags: 0,
+        closures: ChunkSeq::new[u64](),
         field_trees: ChunkSeq::new[u64](),
         runtime: ChunkSeq::new[u64](),
         fused: ChunkSeq::new[u64](),

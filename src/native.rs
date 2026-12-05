@@ -441,9 +441,14 @@ struct CallSite<'a> {
     bound: Vec<Option<String>>,
     target: Option<String>,
 }
-/// The top-level function value `v` of graph `f` statically is: a read of a
-/// function's name that no local shadows, or of a function-value parameter
-/// of the inlined callee `f` that its call bound (`env`).
+/// The kind `ir::nested_name` gives the graph of a closure's body, and the
+/// prefix of that graph's name.
+const CLOSURE_GRAPH_KIND: &str = "closure";
+const CLOSURE_GRAPH_PREFIX: &str = "$closure_";
+/// The top-level function value `v` of graph `f` statically is, or the graph
+/// of the closure literal it is: a read of a function's name that no local
+/// shadows, or of a function-value parameter of the inlined callee `f` that
+/// its call bound (`env`).
 fn static_function(
     world: &World,
     f: &crate::ir::FunctionIr,
@@ -455,6 +460,13 @@ fn static_function(
         .iter()
         .flat_map(|b| &b.instructions)
         .find(|i| i.dest == v)?;
+    // A closure literal is its own target, named by the graph of its body
+    // (#5717): the walk makes it a tag and expands that graph at each call.
+    if let crate::ir::Op::Closure { expr, .. } = &inst.op
+        && let ExprKind::Closure { body, .. } = &expr.kind
+    {
+        return Some(crate::ir::nested_name(CLOSURE_GRAPH_KIND, &body.span));
+    }
     let crate::ir::Op::Read { root, path, .. } = &inst.op else {
         return None;
     };
@@ -4907,6 +4919,35 @@ impl<M: Module> Codegen<'_, '_, M> {
             PatternKind::Literal(_) | PatternKind::Range { .. } => Ok(()),
         }
     }
+    /// The word of an indirect call of the closure whose body is `graph`
+    /// (#5717): the walk expands the graph in the caller
+    /// (`invoke_closure_body`), so the word is
+    /// [`crate::codegen_swap::body::INLINE_CALL`]. Only a closure of scalar
+    /// captures and scalar `in` parameters, called with `in` arguments, with a
+    /// scalar result has one. `None` for any other, which leaves the body to
+    /// the Rust walk.
+    fn closure_call_word(&self, graph: &str, args: &[crate::ir::Argument]) -> Option<u64> {
+        let g = self.program.functions.get(graph)?;
+        let captured = g.params.len().checked_sub(args.len())?;
+        let scalar = |t: &Type| self.scalar_word_type(&substitute(t, &self.generic_vars));
+        (scalar(&g.result)
+            && g.params[..captured].iter().all(|p| scalar(&p.ty))
+            && g.params[captured..]
+                .iter()
+                .zip(args)
+                .all(|(p, a)| p.pass == Pass::In && a.pass == Pass::In && scalar(&p.ty)))
+        .then_some(crate::codegen_swap::body::INLINE_CALL)
+    }
+    /// Whether `t` is a scalar word the body hook passes by value: not a
+    /// sequence, slice, function or aggregate.
+    fn scalar_word_type(&self, t: &Type) -> bool {
+        !crate::seq::is_seq_type(t)
+            && !crate::seq::is_slice_type(t)
+            && !matches!(t, Type::Function { .. })
+            && !contains_function(self.world, t)
+            && Layout::of(self.world, t).is_ok_and(|l| !l.aggregate())
+            && scalar(t, &[]).is_ok()
+    }
     /// The word of a call to a callee with an [`inline_fail_row`]: the Rust
     /// walk expands it in the caller (`call_function_into`'s
     /// `specialized_function` branch), so the word is only
@@ -5435,7 +5476,11 @@ impl<M: Module> Codegen<'_, '_, M> {
                 let inner = owner.map(|o| (*o.vars).clone()).unwrap_or_default();
                 std::mem::replace(&mut self.generic_vars, inner)
             });
-            let word = self.plain_call(callee, args, capability, &inst.span, locals, &site.bound);
+            let word = if callee.starts_with(CLOSURE_GRAPH_PREFIX) {
+                self.closure_call_word(callee, args)
+            } else {
+                self.plain_call(callee, args, capability, &inst.span, locals, &site.bound)
+            };
             if let Some(vars) = generic_vars {
                 self.generic_vars = vars;
             }

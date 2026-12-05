@@ -1083,6 +1083,17 @@ const HDR_PAIR_WORDS: u64 = 2;
 // that is a call of the body itself is its instruction with
 // `NESTED_PARENT_OWN` set.
 pub const NESTED_SITE_WORDS: u64 = 4;
+// A function value that is a closure literal (#5717): `static_function_in`
+// answers `CLOSURE_TARGET` plus the literal's instruction + 1, where a
+// function's answer is its name + 1.
+pub const CLOSURE_TARGET: u64 = 1099511627776;
+// The prefix of the name of the graph of a closure's body
+// (`ir::nested_name("closure", ..)`), then its start and end offsets.
+const CLOSURE_GRAPH_PREFIX: Str = "$closure_";
+const CLOSURE_GRAPH_PREFIX_LEN: u64 = 9;
+const DECIMAL_BASE: u64 = 10;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
 pub const NESTED_PARENT_OWN: u64 = 9223372036854775808;
 // The arguments a `bound` mask can name (one bit each).
 const BOUND_BITS: u64 = 63;
@@ -1174,6 +1185,9 @@ pub fn static_function_in(in program: Program, fi: u64, in env: ChunkSeq[u64], v
             if widen_u64(i.dest) != v {
                 continue;
             }
+            if i.op == Op::Closure {
+                return add(CLOSURE_TARGET, inc(add(row.i0, ii)));
+            }
             if i.op != Op::Read || program.path(program.op(inc(i.a))).n != 0 {
                 return 0;
             }
@@ -1193,6 +1207,51 @@ pub fn static_function_in(in program: Program, fi: u64, in env: ChunkSeq[u64], v
         }
     }
     0
+}
+
+// The decimal number in `text` from `at`, ending at the first other byte;
+// `at` is left there.
+fn decimal_at(in text: ChunkSeq[u8], inout at: u64) -> u64 {
+    let mut value: u64 = 0;
+    loop {
+        let c = text.try_get(at).unwrap_or(0);
+        if c < ASCII_ZERO || c > ASCII_NINE {
+            break;
+        }
+        value = add(wrapping_mul(value, DECIMAL_BASE), widen_u64(wrapping_sub(c, ASCII_ZERO)));
+        at = inc(at);
+    }
+    value
+}
+
+// The program index of the graph of the closure literal at instruction `x`,
+// or NO_GRAPH: a graph named `$closure_<body start>_<end>`. The literal's
+// span ends where its body does, and starts before it, so the graph is the
+// one ending there that starts nearest after the literal (a closure whose
+// body is a closure ends at the same offset).
+pub fn closure_graph_of(in program: Program, in names: Names, x: u64) -> u64 {
+    let inst = program.inst(x);
+    let open = inst.s0;
+    let close = inst.s1;
+    let mut found = NO_GRAPH;
+    let mut nearest = NONE64;
+    for fi in 0..program.fn_count() {
+        let name = program.function(fi).name;
+        if !names.has_prefix(name, in CLOSURE_GRAPH_PREFIX.as_bytes()) {
+            continue;
+        }
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        names.write(name, inout text);
+        let mut at = CLOSURE_GRAPH_PREFIX_LEN;
+        let start = decimal_at(in text, inout at);
+        at = inc(at);
+        let end = decimal_at(in text, inout at);
+        if end == close && start > open && start < nearest {
+            found = fi;
+            nearest = start;
+        }
+    }
+    found
 }
 
 // The call's operands `a` argument `k`'s value.

@@ -13916,6 +13916,40 @@ fn vesper_generic_inline_callees_match() {
     });
 }
 
+/// Closures (#5717): a closure literal that captures a word, passed as an
+/// argument and called through its parameter, `apply(|x| x * k, 3)`.
+const CLOSURE_SOURCE: &str = "
+fn apply(f: fn(u64) -> u64, x: u64) -> u64 {
+    f(x)
+}
+fn main() -> u64 {
+    let k: u64 = 5;
+    apply(|x: u64| wrapping_mul(x, k), 3)
+}
+";
+
+/// The function of `CLOSURE_SOURCE` that makes a closure.
+const CLOSURE_ENTRY: &str = "main";
+
+#[test]
+fn vesper_closure_callees_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(CLOSURE_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("closure", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.borrow().clone());
+        eprintln!("closure: {}; emitted {names:?}", total.summary());
+        assert!(
+            names.iter().any(|n| n == CLOSURE_ENTRY),
+            "{CLOSURE_ENTRY} should come from Vesper: {names:?}"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// A `Never` local, as the `guard` sugar binds (`let rejected: Never`, lowered
 /// by Stage 2 since #5844), is a register: `first` is planned from Vesper.
 const GUARD_NEVER_SOURCE: &str = "
