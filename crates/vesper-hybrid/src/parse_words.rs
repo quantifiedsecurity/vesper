@@ -16,6 +16,12 @@ use vesper_syntax::parser::{ARRAY_LENGTH_MARKER, ConstantDecl, Parse};
 pub const FORMAT: u64 = 1;
 
 const NONE: u32 = u32::MAX;
+/// Package the Vesper generator lowering gives its synthetic stream traits.
+/// Only the Vesper checker certifies that lowering; the Rust checker reads
+/// the parse-time lowering, whose traits are unqualified.
+const GENERATOR_STREAM_PACKAGE: &str = "$generator_stream";
+/// Binding that opens the body of a deferred generator shell.
+const GENERATOR_SHELL_MARKER: &str = "$generator_shell";
 const TYPE_ALIAS_ARENA: u64 = u64::MAX;
 const TYPE_ALIAS_WORDS: usize = 5;
 const TYPE_KIND: usize = 0;
@@ -134,12 +140,46 @@ pub fn decode(source: &str, words: &[u64]) -> Parse {
         Ast::read(&mut r).module()
     };
     assert_eq!(r.at, words.len(), "vesper-hybrid: trailing parse words");
+    if !diagnostics.is_empty() || uses_vesper_generator_lowering(&module) {
+        return vesper_syntax::parser::rust_parse(source);
+    }
     Parse {
         constants: ConstantDecl::from_adapters(&module),
         module,
         green,
         diagnostics,
     }
+}
+
+/// Whether the module carries a generator the Vesper parser lowered or left
+/// as a deferred shell. Only the Vesper checker finishes and certifies those;
+/// the Rust checker needs the parse-time lowering.
+fn uses_vesper_generator_lowering(module: &Module) -> bool {
+    module.items.iter().any(|item| match item {
+        Item::Function(f) => is_generator_shell(f),
+        Item::Impl { methods, .. } => methods.iter().any(is_generator_shell),
+        Item::Conformance(c) => {
+            c.trait_ref.package.as_deref() == Some(GENERATOR_STREAM_PACKAGE)
+                || c.methods.iter().any(is_generator_shell)
+        }
+        _ => false,
+    })
+}
+
+/// A function whose body opens with the `$generator_shell` marker binding.
+fn is_generator_shell(function: &Function) -> bool {
+    let Some(Expr {
+        kind: ExprKind::Block { statements, .. },
+        ..
+    }) = &function.body
+    else {
+        return false;
+    };
+    matches!(
+        statements.first(),
+        Some(Statement::Let { pat: Pattern { kind: PatternKind::Bind(name), .. }, .. })
+            if name == GENERATOR_SHELL_MARKER
+    )
 }
 
 /// An `ast` section read on its own (the checker swaps' results, #1976):
