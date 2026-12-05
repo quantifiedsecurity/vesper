@@ -239,21 +239,55 @@ fn body_plan(
 /// from the walk's for a lexical `handle` block (the walk's frame reserves
 /// 144 more bytes of stack slots in `macro_parse` of @vesper/fmt) and for a
 /// saturating multiply `*|` (a different register allocation in
-/// `fold_signed_integer_op` of @vesper/ast).
+/// `fold_signed_integer_op` of @vesper/ast), and for a call that passes `inout x`
+/// beside a projection of `x`, and for a generator frame method (a stack slot
+/// the Vesper body lacks).
 fn leaves_to_walk(world: &vesper::check::World, function: &str) -> bool {
     use vesper::ast::ExprKind;
+    // A generator's frame methods (`_generator_frame_delegated::next`) keep
+    // one more stack slot in the walk.
+    if function.starts_with(GENERATOR_FRAME_PREFIX) {
+        return true;
+    }
     let mut found = false;
     if let Some(body) = world.functions.get(function).and_then(|f| f.body.as_ref()) {
         vesper::lean::visit_exprs(body, &mut |e| {
             found |= match &e.kind {
                 ExprKind::Handle { .. } => true,
                 ExprKind::Binary(op, ..) => op == SATURATING_MULTIPLY,
+                ExprKind::Call { args, .. } => borrows_inout_projection(args),
                 _ => false,
             };
         });
     }
     found
 }
+
+/// Whether a call passes `inout x` and another argument rooted in the same
+/// `x` (`append(inout broker, in broker.config)`, `update(inout p, inout p)`):
+/// the walk keeps a stack slot for the projection that the Vesper body does
+/// not.
+fn borrows_inout_projection(args: &[vesper::ast::Arg]) -> bool {
+    use vesper::ast::{ExprKind, Pass};
+    fn root(e: &vesper::ast::Expr) -> Option<&str> {
+        match &e.kind {
+            ExprKind::Name(name) => Some(name),
+            ExprKind::Field(inner, _) | ExprKind::Index(inner, _) => root(inner),
+            _ => None,
+        }
+    }
+    args.iter().enumerate().any(|(i, a)| {
+        a.pass == Pass::Inout
+            && root(&a.expr).is_some_and(|r| {
+                args.iter()
+                    .enumerate()
+                    .any(|(j, b)| i != j && root(&b.expr) == Some(r))
+            })
+    })
+}
+
+// The prefix of a generator's frame type, whose methods carry it.
+const GENERATOR_FRAME_PREFIX: &str = "_generator_frame_";
 
 // The saturating multiply operator.
 const SATURATING_MULTIPLY: &str = "*|";

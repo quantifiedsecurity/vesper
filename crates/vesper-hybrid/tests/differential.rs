@@ -122,6 +122,30 @@ const OPTIMIZE_EQUAL_COST_TIES: &[&str] = &[
     "tests/fixtures/wide_literals.ves",
 ];
 
+/// Programs both wasm backends compile but lower differently on purpose.
+/// Rust's backend emits trapping components for the lexical-region programs
+/// and a different encoding for two more programs (scoped workers, continue drops); the port's
+/// components run to the evaluator's results, which tests/driver.rs
+/// (`wasm_build_matches_the_rust_pass`) checks by running them and
+/// tests/self_host_wasm_backend.rs checks for the port alone. Only the
+/// component bytes may differ.
+const WASM_PORT_LOWERING: &[&str] = &[
+    "tests/fixtures/regions/accounting.ves",
+    "tests/fixtures/regions/aggregates.ves",
+    "tests/fixtures/regions/commit_reclaim.ves",
+    "tests/fixtures/regions/fault_bound.ves",
+    "tests/fixtures/regions/fault_stale.ves",
+    "tests/fixtures/regions/linear_take.ves",
+    "tests/fixtures/regions/nested_functions.ves",
+    "tests/fixtures/regions/recursion.ves",
+    "tests/fixtures/verified_codegen/region_exhausted.ves",
+    "tests/fixtures/verified_codegen/region_fail.ves",
+    "tests/fixtures/verified_codegen/regions.ves",
+    "tests/fixtures/verified_codegen/syntax_pages.ves",
+    "tests/fixtures/scoped_workers/parallel_sum.ves",
+    "tests/vesper/continue/drops.ves",
+];
+
 /// The commands run on each file. `{out}` is an output file.
 const COMMANDS: &[&[&str]] = &[
     &["check", "--json"],
@@ -194,6 +218,14 @@ fn port_extension(command: &[&str], default: &Run, hybrid: &Run) -> bool {
             || stderr.contains("unsupported IntegerWidth")
             || stderr.contains("unsupported Float32"))
         && hybrid.output.status.success()
+}
+
+/// A wasm build both compilers answer the same way except for the component
+/// bytes of a program in [`WASM_PORT_LOWERING`].
+fn port_lowering(command: &[&str], file: &Path, diff: &[&str]) -> bool {
+    command.contains(&"wasm32-wasip2")
+        && diff == ["object bytes"]
+        && WASM_PORT_LOWERING.iter().any(|f| Path::new(f) == file)
 }
 
 fn differences(default: &Run, hybrid: &Run) -> Vec<&'static str> {
@@ -291,6 +323,10 @@ fn differential(set: &str, stride: usize) {
                             continue;
                         }
                         let mut diff = differences(&d, &h);
+                        if port_lowering(command, file, &diff) {
+                            *extended.lock().unwrap() += 1;
+                            continue;
+                        }
                         let tie_file = OPTIMIZE_EQUAL_COST_TIES
                             .iter()
                             .any(|t| Path::new(t) == file.as_path());

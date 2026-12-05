@@ -107,9 +107,6 @@ const TASK_OPTIMIZE: u64 = 1;
 // The opt-out switch of the executable path, `=0` for Rust's object (the
 // baseline of scripts/ci/flip-gate/driver-native.json).
 const DRIVER_NATIVE_SWITCH: &str = "VESPER_HYBRID_DRIVER_NATIVE";
-// `emit --emit clif` answers from @vesper/native-lib only when this is
-// `1`, until its differential over the corpus has run green (#4557).
-const DRIVER_CLIF_SWITCH: &str = "VESPER_HYBRID_DRIVER_CLIF";
 
 /// The @vesper/native-lib executable request the Vesper driver builds the
 /// object of `vesper build` and `vesper emit --format object` from
@@ -135,7 +132,9 @@ pub(crate) fn driver_exe_request(
     if env_off(DRIVER_NATIVE_SWITCH) || target_features || entry != EXE_ENTRY {
         return None;
     }
-    if keep_clif && std::env::var(DRIVER_CLIF_SWITCH).as_deref() != Ok("1") {
+    // `emit --emit clif` stays with Rust: @vesper/native-lib's text has no
+    // source locations and numbers the stack slots differently (#4557).
+    if keep_clif {
         return None;
     }
     let f = world.functions.get(entry)?;
