@@ -3,6 +3,7 @@
 //! maps the `svd-parser` enums to its codes and builds the same
 //! [`SvdError::UnsupportedAccess`] text the Rust build does.
 
+#[cfg(any(not(vesper_port), test))]
 use svd_parser::svd::{Access, ModifiedWriteValues, ReadAction};
 
 use super::{
@@ -12,36 +13,59 @@ use crate::binding;
 
 /// `Access` codes, as svd.ves numbers them. `ACCESS_NONE` is any code past
 /// the five variants (`classify` defaults it to read-write).
+#[cfg(any(not(vesper_port), test))]
 const ACCESS_READ_ONLY: u64 = 0;
+#[cfg(any(not(vesper_port), test))]
 const ACCESS_WRITE_ONLY: u64 = 1;
+#[cfg(any(not(vesper_port), test))]
 const ACCESS_READ_WRITE: u64 = 2;
+#[cfg(any(not(vesper_port), test))]
 const ACCESS_WRITE_ONCE: u64 = 3;
+#[cfg(any(not(vesper_port), test))]
 const ACCESS_READ_WRITE_ONCE: u64 = 4;
+#[cfg(any(not(vesper_port), test))]
 const ACCESS_NONE: u64 = 5;
 
 /// `ModifiedWriteValues` codes, as svd.ves numbers them; `MWV_OTHER` is any
 /// variant the model rejects.
+#[cfg(any(not(vesper_port), test))]
 const MWV_NONE: u64 = 0;
+#[cfg(any(not(vesper_port), test))]
 const MWV_ONE_TO_CLEAR: u64 = 1;
+#[cfg(any(not(vesper_port), test))]
 const MWV_ONE_TO_SET: u64 = 2;
+#[cfg(any(not(vesper_port), test))]
 const MWV_ONE_TO_TOGGLE: u64 = 3;
+#[cfg(any(not(vesper_port), test))]
 const MWV_ZERO_TO_CLEAR: u64 = 4;
+#[cfg(any(not(vesper_port), test))]
 const MWV_MODIFY: u64 = 5;
+#[cfg(any(not(vesper_port), test))]
 const MWV_OTHER: u64 = 6;
 
 /// `ReadAction` codes, as svd.ves numbers them; `READ_ACTION_OTHER` is `set`
 /// or `modifyExternal`.
+#[cfg(any(not(vesper_port), test))]
 const READ_ACTION_NONE: u64 = 0;
+#[cfg(any(not(vesper_port), test))]
 const READ_ACTION_CLEAR: u64 = 1;
+#[cfg(any(not(vesper_port), test))]
 const READ_ACTION_MODIFY: u64 = 2;
+#[cfg(any(not(vesper_port), test))]
 const READ_ACTION_OTHER: u64 = 3;
 
 /// Error codes the port returns in place of a `FieldAccess` code.
+#[cfg(any(not(vesper_port), test))]
 const ERR_READ_ACTION: u64 = 100;
+#[cfg(any(not(vesper_port), test))]
 const ERR_READ_ONLY_MWV: u64 = 101;
+#[cfg(any(not(vesper_port), test))]
 const ERR_WRITE_ONLY_READ_ACTION: u64 = 102;
+#[cfg(any(not(vesper_port), test))]
 const ERR_WRITE_ONLY_MWV: u64 = 103;
+#[cfg(any(not(vesper_port), test))]
 const ERR_READ_WRITE_MWV: u64 = 104;
+#[cfg(any(not(vesper_port), test))]
 const ERR_READ_ACTION_WITH_MWV: u64 = 105;
 
 /// The `FieldAccess` variants in declaration order, which is their code.
@@ -68,6 +92,7 @@ const REGISTER_CLASS: [RegisterClass; 6] = [
     RegisterClass::ReadWrite,
 ];
 
+#[cfg(any(not(vesper_port), test))]
 fn access_code(access: Option<Access>) -> u64 {
     match access {
         None => ACCESS_NONE,
@@ -79,6 +104,7 @@ fn access_code(access: Option<Access>) -> u64 {
     }
 }
 
+#[cfg(any(not(vesper_port), test))]
 fn mwv_code(mwv: Option<ModifiedWriteValues>) -> u64 {
     match mwv {
         None => MWV_NONE,
@@ -91,6 +117,7 @@ fn mwv_code(mwv: Option<ModifiedWriteValues>) -> u64 {
     }
 }
 
+#[cfg(any(not(vesper_port), test))]
 fn read_action_code(read_action: Option<ReadAction>) -> u64 {
     match read_action {
         None => READ_ACTION_NONE,
@@ -100,6 +127,7 @@ fn read_action_code(read_action: Option<ReadAction>) -> u64 {
     }
 }
 
+#[cfg(any(not(vesper_port), test))]
 pub(super) fn classify(
     register: &str,
     field: &str,

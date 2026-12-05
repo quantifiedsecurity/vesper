@@ -11,8 +11,10 @@
 //! the RP2040 SVD marks FIFO pops, latching timer reads and hardware
 //! spinlocks this way); `set` and `modifyExternal` are rejected.
 
+#[cfg(any(not(vesper_port), test))]
 use std::collections::BTreeSet;
 
+#[cfg(any(not(vesper_port), test))]
 use svd_parser::svd::{
     self, Access, ModifiedWriteValues, ReadAction, RegisterCluster, RegisterProperties,
 };
@@ -24,6 +26,7 @@ use svd_parser::svd::{
 mod port;
 
 /// Register widths in bits the model supports.
+#[cfg(any(not(vesper_port), test))]
 const REGISTER_SIZES: [u32; 4] = [8, 16, 32, 64];
 
 /// Access kind of one bitfield.
@@ -273,6 +276,7 @@ impl DeviceModel {
         Self::from_device(&device)
     }
 
+    #[cfg(any(not(vesper_port), test))]
     pub fn from_device(device: &svd::Device) -> Result<Self, SvdError> {
         let mut peripherals = Vec::new();
         let mut paths = BTreeSet::new();
@@ -325,6 +329,7 @@ impl DeviceModel {
     }
 }
 
+#[cfg(any(not(vesper_port), test))]
 fn collect(
     prefix: &str,
     base: u64,
@@ -439,6 +444,7 @@ fn collect(
 }
 
 /// Inherit unset register properties from the enclosing scope.
+#[cfg(any(not(vesper_port), test))]
 fn inherit(own: &RegisterProperties, parent: &RegisterProperties) -> RegisterProperties {
     let mut p = *own;
     p.size = own.size.or(parent.size);
@@ -449,6 +455,7 @@ fn inherit(own: &RegisterProperties, parent: &RegisterProperties) -> RegisterPro
     p
 }
 
+#[cfg(any(not(vesper_port), test))]
 fn classify(
     register: &str,
     field: &str,
