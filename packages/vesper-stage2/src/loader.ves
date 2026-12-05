@@ -708,9 +708,19 @@ struct ModEntry {
     segs: ChunkSeq[ChunkSeq[u8]],
     file: u64,
     text: ChunkSeq[u8],
-    // Bytes of derived conformances appended to `text` (Rust never adds them
-    // to the file's text, so its span numbers do not count them).
-    derived: u64,
+    // The file's length as Rust's source map counts it: the text as read
+    // (or its sugar expansion), without the derived conformances in `text`.
+    rust_len: u64,
+}
+
+fn module_entry(
+    pkg: u64,
+    sink segs: ChunkSeq[ChunkSeq[u8]],
+    file: u64,
+    sink text: ChunkSeq[u8]
+) -> ModEntry {
+    let rust_len = text.len();
+    ModEntry { pkg: pkg, segs: segs, file: file, text: text, rust_len: rust_len }
 }
 
 // Generated source with the trusted effect headers from the owning build plan.
@@ -838,7 +848,7 @@ fn add_generated_modules(
         files.push(sink FileEntry { display: display, base: base });
         base = wrapping_add(base, wrapping_add(source.len(), 1));
         indices.push(mods.len());
-        mods.push(sink ModEntry { pkg: 0, segs: segs, file: file, text: source, derived: 0 });
+        mods.push(sink module_entry(0, sink segs, file, sink source));
     }
     true
 }
@@ -1336,7 +1346,7 @@ fn collect_mod_files(
             Option::None => {},
         }
     }
-    mods.push(sink ModEntry { pkg: pkg_idx, segs: seg_copy, file: fidx, text: text, derived: 0 });
+    mods.push(sink module_entry(pkg_idx, sink seg_copy, fidx, sink text));
     for i in 0..sub_names.len() {
         match sub_names.try_get(i) {
             Option::Some(sub) => {
@@ -3659,7 +3669,6 @@ fn add_derived_conformances(
                 if extra.len() > 0 {
                     m.text.push(10);
                     m.text.extend(in extra.as_slice());
-                    m.derived = wrapping_add(extra.len(), 1);
                 }
                 let _ = lens.try_set(m.file, m.text.len());
             },
@@ -4003,7 +4012,7 @@ fn file_sorts_before(
 }
 
 // Gives every file the base Rust gives it (see above). A file's length is
-// its executable text without the derived conformances Stage 2 appends.
+// its source text as read, whatever Stage 2 expands or appends to it.
 fn rebase_files_like_rust(
     in pkgs: ChunkSeq[PkgNode],
     inout files: ChunkSeq[FileEntry],
@@ -4022,7 +4031,7 @@ fn rebase_files_like_rust(
         match mods.try_get(mi) {
             Option::Some(m) => {
                 let _ = owners.try_set(m.file, m.pkg);
-                let _ = lens.try_set(m.file, wrapping_sub(m.text.len(), m.derived));
+                let _ = lens.try_set(m.file, m.rust_len);
                 match pkgs.try_get(m.pkg) {
                     Option::Some(p) => match files.try_get(m.file) {
                         Option::Some(f) => {
@@ -4414,7 +4423,13 @@ fn prepare_sugar_graph_in_scratch(
                                 in expanded.mappings,
                                 inout source_segments
                             );
+                            // Rust's source map holds the expansion in place of
+                            // the written text (and the original at the end of
+                            // its list), so the file's length is the expanded
+                            // length without the derived tail.
+                            let tail = wrapping_sub(source.text.len(), source.rust_len);
                             source.text = expanded.source;
+                            source.rust_len = wrapping_sub(source.text.len(), tail);
                         },
                         Option::None => return Option::None,
                     }
@@ -4442,6 +4457,10 @@ fn prepare_sugar_graph_in_scratch(
                                 source.text.try_set(position, 32);
                             }
                         }
+                        // Rust replaces the declaration with one space, so its
+                        // source map is shorter by the declaration's bytes.
+                        let removed = wrapping_sub(wrapping_sub(row.end, row.start), 1);
+                        source.rust_len = wrapping_sub(source.rust_len, removed);
                     },
                     Option::None => {},
                 }
@@ -4698,20 +4717,12 @@ test {
         files.push(sink FileEntry { display: fixture_bytes(in "caller.ves"), base: 0 });
         files.push(sink FileEntry { display: fixture_bytes(in "dependency.ves"), base: 128 });
         let mut mods = ChunkSeq::new[ModEntry]();
-        mods.push(sink ModEntry {
-            pkg: 0,
-            file: 0,
-            segs: ChunkSeq::new[ChunkSeq[u8]](),
-            text: fixture_bytes(in caller_text),
-            derived: 0
-        });
-        mods.push(sink ModEntry {
-            pkg: 1,
-            file: 1,
-            segs: ChunkSeq::new[ChunkSeq[u8]](),
-            text: fixture_bytes(in declaration),
-            derived: 0
-        });
+        mods.push(
+            sink module_entry(0, ChunkSeq::new[ChunkSeq[u8]](), 0, fixture_bytes(in caller_text))
+        );
+        mods.push(
+            sink module_entry(1, ChunkSeq::new[ChunkSeq[u8]](), 1, fixture_bytes(in declaration))
+        );
         prepare_sugar_graph(in pkgs, inout files, inout mods)
     }
 
@@ -4984,13 +4995,7 @@ test {
     }
 
     fn intrinsic_module(in text: Str) -> ModEntry {
-        ModEntry {
-            pkg: 0,
-            file: 0,
-            segs: ChunkSeq::new[ChunkSeq[u8]](),
-            text: fixture_bytes(in text),
-            derived: 0
-        }
+        module_entry(0, ChunkSeq::new[ChunkSeq[u8]](), 0, fixture_bytes(in text))
     }
 
     fn mentions(in hay: Slice[u8], in needle: Slice[u8]) -> bool {

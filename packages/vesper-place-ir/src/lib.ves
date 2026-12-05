@@ -1196,14 +1196,24 @@ pub fn put_program_section(in p: Program, inout o: ChunkSeq[u64]) {
 // compiler's `Program::functions` (a `BTreeMap` over `String`) holds them:
 // the inliner's call graph and growth budgets depend on that order.
 pub fn put_program_section_by_name(in p: Program, in names: Names, inout o: ChunkSeq[u64]) {
-    let order = functions_by_name(in p, in names);
+    let order = kept_functions_by_name(in p, in names);
     put_program_section_ordered(in p, in order, inout o);
 }
 
-// Function indexes in the byte order of their names (a stable bottom-up
-// merge sort).
+// Function indexes in the byte order of their names as Rust spells them (a
+// stable bottom-up merge sort). A nested function is named by its body's
+// span: Rust's are offsets over the whole source map, Stage 2's carry the
+// module slot above them (`module << 32 | offset`), so the sort key spells
+// each span without the slot, as Rust does.
 fn functions_by_name(in p: Program, in names: Names) -> ChunkSeq[u64] {
     let n = p.fn_count();
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for fi in 0..n {
+        starts.push(text.len());
+        put_sort_key(in names, p.function(fi).name, inout text);
+    }
+    starts.push(text.len());
     let mut from: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
     for fi in 0..n {
         from.push(fi);
@@ -1240,11 +1250,7 @@ fn functions_by_name(in p: Program, in names: Names) -> ChunkSeq[u64] {
                 } else if j >= hi {
                     true
                 } else {
-                    !name_before(
-                        in names,
-                        p.function(u64_at(in from, j)).name,
-                        p.function(u64_at(in from, i)).name
-                    )
+                    !key_before(in text, in starts, u64_at(in from, j), u64_at(in from, i))
                 };
                 if take_left {
                     let _ = to.try_set(k, u64_at(in from, i));
@@ -1264,7 +1270,275 @@ fn functions_by_name(in p: Program, in names: Names) -> ChunkSeq[u64] {
     from
 }
 
-// Whether name `x` sorts before name `y` by bytes.
+const NESTED_NAME_MARK: u8 = 36;
+const NESTED_NAME_SEPARATOR: u8 = 95;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const MODULE_OFFSET_MASK: u64 = 4294967295;
+const NO_SEPARATOR: u64 = 18446744073709551615;
+
+// The span a decimal word of the name spells, from `from` to `to`, or
+// `NO_SEPARATOR` when there is no digit or a byte is not one.
+fn decimal_word(in names: Names, sym: u32, from: u64, to: u64) -> u64 {
+    if from >= to {
+        return NO_SEPARATOR;
+    }
+    let mut value: u64 = 0;
+    for i in from..to {
+        let c = names.byte(sym, i);
+        if c < DIGIT_ZERO || c > DIGIT_NINE {
+            return NO_SEPARATOR;
+        }
+        value = add(wrapping_mul(value, 10), widen_u64(wrapping_sub(c, DIGIT_ZERO)));
+    }
+    value
+}
+
+// A checked span `module << 32 | offset` as the source-map offset Rust
+// numbers it by: the offset is already over the whole source map.
+fn source_map_offset(span: u64) -> u64 {
+    span & MODULE_OFFSET_MASK
+}
+
+// The bytes the name sorts by: itself, or for `$kind_start_end` the name
+// with its two spans as source-map offsets.
+fn put_sort_key(in names: Names, sym: u32, inout o: ChunkSeq[u8]) {
+    let size = names.size(sym);
+    let mut last: u64 = NO_SEPARATOR;
+    let mut before: u64 = NO_SEPARATOR;
+    if size > 0 && names.byte(sym, 0) == NESTED_NAME_MARK {
+        let mut i = size;
+        loop {
+            if i == 0 {
+                break;
+            }
+            i = wrapping_sub(i, 1);
+            if names.byte(sym, i) == NESTED_NAME_SEPARATOR {
+                if last == NO_SEPARATOR {
+                    last = i;
+                } else {
+                    before = i;
+                    break;
+                }
+            }
+        }
+    }
+    let start = if before == NO_SEPARATOR {
+        NO_SEPARATOR
+    } else {
+        decimal_word(in names, sym, inc(before), last)
+    };
+    let end = if before == NO_SEPARATOR {
+        NO_SEPARATOR
+    } else {
+        decimal_word(in names, sym, inc(last), size)
+    };
+    if start == NO_SEPARATOR || end == NO_SEPARATOR {
+        for i in 0..size {
+            o.push(names.byte(sym, i));
+        }
+        return;
+    }
+    for i in 0..inc(before) {
+        o.push(names.byte(sym, i));
+    }
+    push_decimal(inout o, source_map_offset(start));
+    o.push(NESTED_NAME_SEPARATOR);
+    push_decimal(inout o, source_map_offset(end));
+}
+
+// Whether sort key `x` sorts before key `y` by bytes.
+fn key_before(in text: ChunkSeq[u8], in starts: ChunkSeq[u64], x: u64, y: u64) -> bool {
+    let xs = u64_at(in starts, x);
+    let ys = u64_at(in starts, y);
+    let nx = wrapping_sub(u64_at(in starts, inc(x)), xs);
+    let ny = wrapping_sub(u64_at(in starts, inc(y)), ys);
+    let n = if nx < ny { nx } else { ny };
+    for i in 0..n {
+        let a = u8_at(in text, add(xs, i));
+        let b = u8_at(in text, add(ys, i));
+        if a != b {
+            return a < b;
+        }
+    }
+    nx < ny
+}
+
+// Builtin functions the Rust frontend drops when no package function
+// reaches them (src/pact_frontend/mono.rs `prune`): the prelude's scalar
+// and unit conformances (`impl$Ord.u8$cmp`, ...) and the `vesper_builtin_`
+// helpers, plus the checked UTF-8 validator Stage 2's prelude adds. Rust
+// never lowers a pruned function, so it takes no part in the inliner's
+// call graph, serials or growth budgets.
+const BUILTIN_HELPER_PREFIX: Str = "vesper_builtin_";
+const BUILTIN_IMPL_PREFIX: Str = "impl$";
+const BUILTIN_UTF8_VALIDATOR: Str = "String::vesper_utf8_valid_slice";
+const BUILTIN_TRAITS: Str = "Eq Ord Hash";
+const BUILTIN_KEYS: Str = "u8 u32 u64 i64 bool Unit";
+const NAME_LIST_SEPARATOR: u8 = 32;
+const TRAIT_KEY_SEPARATOR: u8 = 46;
+const KEY_METHOD_SEPARATOR: u8 = 36;
+const NOT_A_CANDIDATE: u64 = 18446744073709551615;
+
+// The end of the next word of a space-separated list starting at `from`.
+fn list_word_end(in list: Slice[u8], from: u64) -> u64 {
+    let mut end = from;
+    loop {
+        if end >= list.len() {
+            break;
+        }
+        if list.try_get(end).unwrap_or(0) == NAME_LIST_SEPARATOR {
+            break;
+        }
+        end = inc(end);
+    }
+    end
+}
+
+// Whether the list word `from..end` is spelled at `at` of the name and
+// followed by `then`.
+fn word_spelled_at(
+    in names: Names,
+    sym: u32,
+    at: u64,
+    in list: Slice[u8],
+    from: u64,
+    end: u64,
+    then: u8
+) -> bool {
+    let width = wrapping_sub(end, from);
+    if add(add(at, width), 1) > names.size(sym) {
+        return false;
+    }
+    for i in 0..width {
+        if names.byte(sym, add(at, i)) != list.try_get(add(from, i)).unwrap_or(0) {
+            return false;
+        }
+    }
+    names.byte(sym, add(at, width)) == then
+}
+
+// The end in the name of the word of the space-separated `list` spelled at
+// `at` and followed by `then`, or `NOT_A_CANDIDATE`.
+fn list_word_at(in names: Names, sym: u32, at: u64, in list: Slice[u8], then: u8) -> u64 {
+    let mut from: u64 = 0;
+    loop {
+        if from >= list.len() {
+            break;
+        }
+        let end = list_word_end(in list, from);
+        if word_spelled_at(in names, sym, at, in list, from, end, then) {
+            return add(at, wrapping_sub(end, from));
+        }
+        from = inc(end);
+    }
+    NOT_A_CANDIDATE
+}
+
+fn slice_len(in bytes: Slice[u8]) -> u64 {
+    bytes.len()
+}
+
+fn builtin_prunable(in names: Names, sym: u32) -> bool {
+    if names.has_prefix(sym, in BUILTIN_HELPER_PREFIX.as_bytes())
+        || names.spells(sym, in BUILTIN_UTF8_VALIDATOR.as_bytes())
+    {
+        return true;
+    }
+    if !names.has_prefix(sym, in BUILTIN_IMPL_PREFIX.as_bytes()) {
+        return false;
+    }
+    let trait_end = list_word_at(
+        in names,
+        sym,
+        slice_len(in BUILTIN_IMPL_PREFIX.as_bytes()),
+        in BUILTIN_TRAITS.as_bytes(),
+        TRAIT_KEY_SEPARATOR
+    );
+    if trait_end == NOT_A_CANDIDATE {
+        return false;
+    }
+    list_word_at(in names, sym, inc(trait_end), in BUILTIN_KEYS.as_bytes(), KEY_METHOD_SEPARATOR)
+        != NOT_A_CANDIDATE
+}
+
+// Marks the prunable functions function `fi` calls, queueing the new ones.
+fn mark_builtin_callees(
+    in p: Program,
+    fi: u64,
+    in symbols: ChunkSeq[u64],
+    inout reached: ChunkSeq[u8],
+    inout todo: ChunkSeq[u64]
+) {
+    let f = p.function(fi);
+    for bi in 0..f.bc {
+        let b = p.block(add(f.b0, bi));
+        for ii in 0..b.ic {
+            let inst = p.inst(add(b.i0, ii));
+            if inst.op != Op::Call {
+                continue;
+            }
+            let callee = p.op(inst.a);
+            for k in 0..symbols.len() {
+                if u64_at(in symbols, k) == callee && u8_at(in reached, k) == 0 {
+                    let _ = reached.try_set(k, 1);
+                    todo.push(k);
+                }
+            }
+        }
+    }
+}
+
+// `functions_by_name` without the builtin functions nothing reaches.
+fn kept_functions_by_name(in p: Program, in names: Names) -> ChunkSeq[u64] {
+    let order = functions_by_name(in p, in names);
+    let n = p.fn_count();
+    let mut candidate_of: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut symbols: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut owners: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for fi in 0..n {
+        let name = p.function(fi).name;
+        if builtin_prunable(in names, name) {
+            candidate_of.push(symbols.len());
+            symbols.push(w(name));
+            owners.push(fi);
+        } else {
+            candidate_of.push(NOT_A_CANDIDATE);
+        }
+    }
+    if symbols.len() == 0 {
+        return order;
+    }
+    let mut reached: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for _ in 0..symbols.len() {
+        reached.push(0);
+    }
+    let mut todo: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for fi in 0..n {
+        if u64_at(in candidate_of, fi) == NOT_A_CANDIDATE {
+            mark_builtin_callees(in p, fi, in symbols, inout reached, inout todo);
+        }
+    }
+    let mut at: u64 = 0;
+    loop {
+        if at >= todo.len() {
+            break;
+        }
+        let k = u64_at(in todo, at);
+        mark_builtin_callees(in p, u64_at(in owners, k), in symbols, inout reached, inout todo);
+        at = inc(at);
+    }
+    let mut kept: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for oi in 0..order.len() {
+        let fi = u64_at(in order, oi);
+        let k = u64_at(in candidate_of, fi);
+        if k == NOT_A_CANDIDATE || u8_at(in reached, k) != 0 {
+            kept.push(fi);
+        }
+    }
+    kept
+}
+
 fn name_before(in names: Names, x: u32, y: u32) -> bool {
     let nx = names.size(x);
     let ny = names.size(y);
@@ -1294,8 +1568,8 @@ fn put_program_section_ordered(in p: Program, in order: ChunkSeq[u64], inout o: 
             o.push(w(p.path_name(i, k)));
         }
     }
-    o.push(p.fn_count());
-    for at in 0..p.fn_count() {
+    o.push(order.len());
+    for at in 0..order.len() {
         let f = p.function(u64_at(in order, at));
         o.push(w(f.name));
         put_words(inout o, in p, f.ha, f.hn);
