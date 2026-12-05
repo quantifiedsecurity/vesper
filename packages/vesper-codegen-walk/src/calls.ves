@@ -82,6 +82,10 @@ const PASS_SINK: u64 = 2;
 // locals tables.
 const HEADER_PARAM_PROJECTIONS: u64 = 2;
 const HEADER_PARAM_FIXED: u64 = 6;
+// A header parameter's words before its projections' end (name, pass, count)
+// and after its type (the type, then its span).
+const HEADER_PARAM_FIXED_HEAD: u64 = 3;
+const HEADER_PARAM_TAIL: u64 = 3;
 const HEADER_RESULT_WORDS: u64 = 2;
 const HEADER_PAIR_WORDS: u64 = 2;
 const ARG_ROOT: u64 = 2;
@@ -628,6 +632,140 @@ fn inline_call_word(
     INLINE_CALL
 }
 
+// The graph name `ir::nested_name` gives a closure's body, and the numbers
+// of its decimal spans.
+const CLOSURE_GRAPH_PREFIX: Str = "$closure_";
+const CLOSURE_GRAPH_PREFIX_LEN: u64 = 9;
+const DECIMAL_BASE: u64 = 10;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const NO_GRAPH: u64 = 18446744073709551615;
+
+// The decimal number in `text` from `at`, ending at the first other byte;
+// `at` is left there.
+fn decimal_at(in text: ChunkSeq[u8], inout at: u64) -> u64 {
+    let mut value: u64 = 0;
+    loop {
+        let c = text.try_get(at).unwrap_or(0);
+        if c < ASCII_ZERO || c > ASCII_NINE {
+            break;
+        }
+        value = add(wrapping_mul(value, DECIMAL_BASE), widen_u64(wrapping_sub(c, ASCII_ZERO)));
+        at = inc(at);
+    }
+    value
+}
+
+// The program index of the graph of the closure literal at instruction `x`,
+// or NO_GRAPH (`closure_graph_of` of @vesper/codegen-scalar).
+fn closure_graph_of(in p: Program, in names: Names, x: u64) -> u64 {
+    let inst = p.inst(x);
+    let open = inst.s0;
+    let close = inst.s1;
+    let mut found = NO_GRAPH;
+    let mut nearest = NONE64;
+    for fi in 0..p.fn_count() {
+        let name = p.function(fi).name;
+        if !names.has_prefix(name, in CLOSURE_GRAPH_PREFIX.as_bytes()) {
+            continue;
+        }
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        names.write(name, inout text);
+        let mut at = CLOSURE_GRAPH_PREFIX_LEN;
+        let start = decimal_at(in text, inout at);
+        at = inc(at);
+        let end = decimal_at(in text, inout at);
+        if end == close && start > open && start < nearest {
+            found = fi;
+            nearest = start;
+        }
+    }
+    found
+}
+
+// `scalar_type` of a type of a closure graph, which no function's generics
+// name (`scalar(t, &[])`): the empty function row.
+fn closure_scalar_type(
+    inout ls: Layouts,
+    inout t: Types,
+    inout names: Names,
+    in wd: World,
+    in d: Calls,
+    k: Syms,
+    b: Builtins,
+    ty: u32
+) -> bool {
+    let node = t.node(ty);
+    if node.kind == TyKind::Named
+        && node.n == 1
+        && (node.name == k.chunk_seq || node.name == b.slice)
+    {
+        return false;
+    }
+    if node.kind == TyKind::Fn || contains_function(inout t, in wd, ty) {
+        return false;
+    }
+    let mut err = Errs { text: ChunkSeq::new[u8]() };
+    let l = layout_facts(inout ls, inout t, inout names, in wd, ty, inout err);
+    if !l.ok || l.aggregate {
+        return false;
+    }
+    scalar(in t, in names, in d, k, d.fn_info(NONE32), ty, inout err) != V_NONE
+}
+
+// `Codegen::closure_call_word`: the word of the call (operands `a`) of the
+// closure literal at instruction `x`, from its graph's header. A closure
+// whose captures and scalar `in` parameters are scalars, with a scalar result,
+// has `INLINE_CALL`; any other leaves the body to the walk.
+fn closure_call_word(
+    inout ls: Layouts,
+    inout t: Types,
+    inout names: Names,
+    in wd: World,
+    in d: Calls,
+    k: Syms,
+    b: Builtins,
+    in p: Program,
+    in vars: IVars,
+    a: u64,
+    x: u64
+) -> u64 {
+    let fi = closure_graph_of(in p, in names, x);
+    if fi == NO_GRAPH || fi >= p.fn_count() {
+        return NO_CALLEE;
+    }
+    let f = p.function(fi);
+    let nargs = p.op(inc(a));
+    let np = p.op(f.ha);
+    if nargs > np {
+        return NO_CALLEE;
+    }
+    let captured = wrapping_sub(np, nargs);
+    let subst = vars.vars();
+    let mut i = inc(f.ha);
+    for j in 0..np {
+        let nproj = p.op(add(i, HEADER_PARAM_PROJECTIONS));
+        let pass = p.op(inc(i));
+        i = add(add(i, HEADER_PARAM_FIXED_HEAD), nproj);
+        let ty = substitute(inout t, n32(p.op(i)), in subst);
+        i = add(i, HEADER_PARAM_TAIL);
+        if !closure_scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, ty) {
+            return NO_CALLEE;
+        }
+        if j >= captured {
+            let at = add(add(a, CALL_ARGS_AT), wrapping_mul(wrapping_sub(j, captured), ARG_WORDS));
+            if pass != PASS_IN || p.op(at) != PASS_IN {
+                return NO_CALLEE;
+            }
+        }
+    }
+    let result = substitute(inout t, n32(p.op(i)), in subst);
+    if !closure_scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, result) {
+        return NO_CALLEE;
+    }
+    INLINE_CALL
+}
+
 // `plain_call` of the call at instruction operands `a`: the callee's word,
 // or NO_CALLEE.
 fn plain_call(
@@ -648,6 +786,23 @@ fn plain_call(
     target: u64,
     bound: u64
 ) -> u64 {
+    // An indirect call of a closure literal (`target` is `CLOSURE_TARGET`
+    // plus its instruction + 1) expands the closure's graph.
+    if target >= CLOSURE_TARGET {
+        return closure_call_word(
+            inout ls,
+            inout t,
+            inout names,
+            in wd,
+            in d,
+            k,
+            b,
+            in p,
+            in vars,
+            a,
+            wrapping_sub(target, inc(CLOSURE_TARGET))
+        );
+    }
     // An indirect call of a statically known function (`target` is its name
     // + 1) is a direct call of it, as `invoke_tag` with one target is
     // (#5717); its operands are a call's but for the callee.
