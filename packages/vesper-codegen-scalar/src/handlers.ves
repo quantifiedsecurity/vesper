@@ -24,8 +24,8 @@ use @vesper/bounds-hoist::hoists::{
 use super::{Gen};
 use super::views::{graph_views};
 use super::body::{
-    FIELDS_SLOT, Header, LANE_I64, LANE_PRODUCT, NO_LOCAL, OWNED_SLOT_SIZE, STRING_HEADER_BYTES,
-    STRING_SLOT_TREE_WORDS, grow_set, inline_site_in
+    CALL_ARGS, CALL_ARG_WORDS, FIELDS_SLOT, Header, LANE_I64, LANE_PRODUCT, NO_LOCAL,
+    OWNED_SLOT_SIZE, STRING_HEADER_BYTES, STRING_SLOT_TREE_WORDS, grow_set, inline_site_in
 };
 use super::fields::{NODE_STR};
 use super::splits::{splits_new};
@@ -450,10 +450,11 @@ impl Gen {
     // an inlined one the calls of the graph it inlines (#5717), and at each
     // handler those of its nested graphs.
     pub fn graph_call_count(in self, fi: u64) -> u64 {
-        self.graph_call_count_at(fi, 0)
+        self.graph_call_count_at(fi, 0, in self.fn_env)
     }
 
-    fn graph_call_count_at(in self, fi: u64, depth: u64) -> u64 {
+    // The count of graph `fi` whose function parameters `env` binds.
+    fn graph_call_count_at(in self, fi: u64, depth: u64, in env: ChunkSeq[u64]) -> u64 {
         if fi == NO_GRAPH || fi >= self.program.fn_count() {
             return 0;
         }
@@ -465,22 +466,23 @@ impl Gen {
             for ii in 0..row.ic {
                 let x = add(row.i0, ii);
                 let op = self.program.inst(x).op;
-                if op == Op::Call {
+                if is_site(in self.program, fi, in env, x) {
                     n = inc(n);
-                    n = add(n, self.inline_call_count(x, depth));
+                    n = add(n, self.inline_call_count(fi, x, depth, in env));
                 } else if op == Op::Handle {
                     let r = self.handler_row(fi, hk);
                     hk = inc(hk);
                     if r != NONE64 {
                         let h = self.handler(r);
-                        n = add(n, self.graph_call_count_at(h.body, depth));
-                        n = add(n, self.graph_call_count_at(h.ret_graph, depth));
+                        n = add(n, self.graph_call_count_at(h.body, depth, in env));
+                        n = add(n, self.graph_call_count_at(h.ret_graph, depth, in env));
                         for j in 0..h.op_n {
                             n = add(
                                 n,
                                 self.graph_call_count_at(
                                     self.handler_op(add(h.op_a, j)).graph,
-                                    depth
+                                    depth,
+                                    in env
                                 )
                             );
                         }
@@ -494,12 +496,13 @@ impl Gen {
     // The calls of the graph the call `x` inlines (0 for any other call):
     // the request lists them after the call, `INLINE_DEPTH` levels deep as
     // the walk inlines them.
-    fn inline_call_count(in self, x: u64, depth: u64) -> u64 {
+    fn inline_call_count(in self, fi: u64, x: u64, depth: u64, in env: ChunkSeq[u64]) -> u64 {
         let callee = self.inline_site(x);
         if callee == NONE64 || depth >= INLINE_DEPTH {
             return 0;
         }
-        self.graph_call_count_at(callee, inc(depth))
+        let inner = inner_env(in self.program, fi, in env, x, callee);
+        self.graph_call_count_at(callee, inc(depth), in inner)
     }
 
     // The call slots of nested graph `fi` whose first call is the
@@ -556,12 +559,12 @@ impl Gen {
                     // The graph an inlined call expands has its calls
                     // listed after the handlers' so far (#5717).
                     grow_set(inout s.bases, off, n);
-                    n = add(n, self.inline_call_count(x, 0));
-                } else if op == Op::Call {
+                    n = add(n, self.inline_call_count(fi, x, 0, in self.fn_env));
+                } else if !split && is_site(in self.program, fi, in self.fn_env, x) {
                     grow_set(inout s.calls, off, n);
                     n = inc(n);
                     grow_set(inout s.bases, off, n);
-                    n = add(n, self.inline_call_count(x, 0));
+                    n = add(n, self.inline_call_count(fi, x, 0, in self.fn_env));
                 } else if op == Op::Handle {
                     let r = self.handler_row(fi, hk);
                     hk = inc(hk);
@@ -1040,16 +1043,199 @@ impl Gen {
     }
 }
 
+// A function header's param entry: name, pass, projection count, the
+// projections, then the type and its span.
+const HDR_PARAM_PROJECTIONS: u64 = 2;
+const HDR_PARAM_FIXED: u64 = 6;
+// The result and effects words after the params.
+const HDR_RESULT_WORDS: u64 = 2;
+const HDR_PAIR_WORDS: u64 = 2;
+// A nested call's words in `nested_entries_of`: its instruction, its target
+// (the function an indirect call calls, name + 1, else 0) and the mask of its
+// arguments that statically are functions (#5717).
+pub const NESTED_SITE_WORDS: u64 = 3;
+// The arguments a `bound` mask can name (one bit each).
+const BOUND_BITS: u64 = 63;
+// A function-value parameter bound by an inlined call: its name, then the
+// function's name + 1.
+const ENV_PAIR_WORDS: u64 = 2;
+
+// Whether function `f`'s header names a parameter or a local `name`.
+fn graph_binds(in program: Program, f: FnRow, name: u64) -> bool {
+    let mut i = f.ha;
+    let np = program.op(i);
+    i = inc(i);
+    for j in 0..np {
+        if program.op(i) == name {
+            return true;
+        }
+        let nproj = program.op(add(i, HDR_PARAM_PROJECTIONS));
+        i = add(add(i, HDR_PARAM_FIXED), nproj);
+    }
+    i = add(i, HDR_RESULT_WORDS);
+    let nb = program.op(i);
+    i = add(inc(i), wrapping_mul(nb, HDR_PAIR_WORDS));
+    let nc = program.op(i);
+    i = add(inc(i), nc);
+    let nv = program.op(i);
+    i = add(inc(i), wrapping_mul(nv, HDR_PAIR_WORDS));
+    let nl = program.op(i);
+    i = inc(i);
+    for j in 0..nl {
+        if program.op(add(i, wrapping_mul(j, HDR_PAIR_WORDS))) == name {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether function `f` has no generic parameter (`FunctionIr::bounds`).
+fn graph_generic_free(in program: Program, f: FnRow) -> bool {
+    let mut i = f.ha;
+    let np = program.op(i);
+    i = inc(i);
+    for j in 0..np {
+        let nproj = program.op(add(i, HDR_PARAM_PROJECTIONS));
+        i = add(add(i, HDR_PARAM_FIXED), nproj);
+    }
+    program.op(add(i, HDR_RESULT_WORDS)) == 0
+}
+
+// The name of parameter `k` of function `f`.
+fn graph_param_name(in program: Program, f: FnRow, k: u64) -> u64 {
+    let mut i = inc(f.ha);
+    for j in 0..k {
+        let nproj = program.op(add(i, HDR_PARAM_PROJECTIONS));
+        i = add(add(i, HDR_PARAM_FIXED), nproj);
+    }
+    program.op(i)
+}
+
+// The index + 1 of the program function named `name`, or 0.
+fn function_named(in program: Program, name: u64) -> u64 {
+    for fi in 0..program.fn_count() {
+        if widen_u64(program.function(fi).name) == name {
+            return inc(fi);
+        }
+    }
+    0
+}
+
+// The function + 1 that `env` binds parameter `name` to, or 0.
+fn env_lookup(in env: ChunkSeq[u64], name: u64) -> u64 {
+    for k in 0..env.len() / ENV_PAIR_WORDS {
+        let at = wrapping_mul(k, ENV_PAIR_WORDS);
+        if u64_at(in env, at) == name {
+            return u64_at(in env, inc(at));
+        }
+    }
+    0
+}
+
+// `native::static_function`: the name + 1 of the function value `v` of graph
+// `fi` statically is, else 0: a read of a name `env` binds, or of a
+// generic-free top-level function that no local or parameter shadows.
+pub fn static_function_in(in program: Program, fi: u64, in env: ChunkSeq[u64], v: u64) -> u64 {
+    let f = program.function(fi);
+    for bi in 0..f.bc {
+        let row = program.block(add(f.b0, bi));
+        for ii in 0..row.ic {
+            let i = program.inst(add(row.i0, ii));
+            if widen_u64(i.dest) != v {
+                continue;
+            }
+            if i.op != Op::Read || program.path(program.op(inc(i.a))).n != 0 {
+                return 0;
+            }
+            let root = program.op(i.a);
+            let bound = env_lookup(in env, root);
+            if bound != 0 {
+                return bound;
+            }
+            let target = function_named(in program, root);
+            if target == 0
+                || !graph_generic_free(in program, program.function(wrapping_sub(target, 1)))
+                || graph_binds(in program, f, root)
+            {
+                return 0;
+            }
+            return inc(root);
+        }
+    }
+    0
+}
+
+// The call's operands `a` argument `k`'s value.
+fn call_arg_value(in program: Program, a: u64, k: u64) -> u64 {
+    program.op(inc(add(add(a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS))))
+}
+
+// `native::CallSite::bound` of the call at instruction `x` of graph `fi`.
+fn site_bound(in program: Program, fi: u64, in env: ChunkSeq[u64], x: u64) -> u64 {
+    let i = program.inst(x);
+    let mut mask: u64 = 0;
+    for k in 0..program.op(inc(i.a)) {
+        if k < BOUND_BITS
+            && static_function_in(in program, fi, in env, call_arg_value(in program, i.a, k)) != 0
+        {
+            mask = mask | wrapping_shl_u64(1, n32(k));
+        }
+    }
+    mask
+}
+
+// `native::call_site`'s target of instruction `x` of graph `fi`: the name
+// + 1 of the function an `Op::Indirect` statically calls, else 0.
+pub fn site_target(in program: Program, fi: u64, in env: ChunkSeq[u64], x: u64) -> u64 {
+    let i = program.inst(x);
+    if i.op != Op::Indirect {
+        return 0;
+    }
+    static_function_in(in program, fi, in env, program.op(i.a))
+}
+
+// Whether instruction `x` of graph `fi` is a call the request lists in a
+// nested graph: an `Op::Call`, or an `Op::Indirect` of a known function.
+fn is_site(in program: Program, fi: u64, in env: ChunkSeq[u64], x: u64) -> bool {
+    let op = program.inst(x).op;
+    op == Op::Call || (op == Op::Indirect && site_target(in program, fi, in env, x) != 0)
+}
+
+// The function parameters of the graph the call `x` of graph `fi` inlines
+// (`callee`) that `x` binds to functions, in `env`'s terms
+// (`native::inline_calls`).
+pub fn inner_env(
+    in program: Program,
+    fi: u64,
+    in env: ChunkSeq[u64],
+    x: u64,
+    callee: u64
+) -> ChunkSeq[u64] {
+    let mut inner: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let c = program.function(callee);
+    let i = program.inst(x);
+    for k in 0..program.op(inc(i.a)) {
+        let bound = static_function_in(in program, fi, in env, call_arg_value(in program, i.a, k));
+        if bound != 0 {
+            inner.push(graph_param_name(in program, c, k));
+            inner.push(bound);
+        }
+    }
+    inner
+}
+
 // The program instructions of nested graph `fi`'s calls, in the request's
-// order (`native::graph_calls`): each `Op::Call` followed by the calls of
-// the graph it inlines (#5717), and at each handler its nested graphs'
-// calls, in instruction order. `inline` is `inline_rows` of the program.
+// order (`native::graph_calls`): each call followed by the calls of the
+// graph it inlines (#5717), and at each handler its nested graphs'
+// calls, in instruction order, as `NESTED_SITE_WORDS`-word sites. `inline` is
+// `inline_rows` of the program and `env` binds `fi`'s function parameters.
 fn graph_call_insts(
     in program: Program,
     in handlers: HandlerFacts,
     in inline: ChunkSeq[u64],
     fi: u64,
     depth: u64,
+    in env: ChunkSeq[u64],
     inout r#out: ChunkSeq[u64]
 ) {
     if fi == NO_GRAPH || fi >= program.fn_count() {
@@ -1062,33 +1248,56 @@ fn graph_call_insts(
         for ii in 0..row.ic {
             let x = add(row.i0, ii);
             let op = program.inst(x).op;
-            if op == Op::Call {
+            if is_site(in program, fi, in env, x) {
                 r#out.push(x);
-                inline_call_insts(in program, in handlers, in inline, x, depth, inout r#out);
+                r#out.push(site_target(in program, fi, in env, x));
+                r#out.push(site_bound(in program, fi, in env, x));
+                inline_call_insts(
+                    in program,
+                    in handlers,
+                    in inline,
+                    fi,
+                    x,
+                    depth,
+                    in env,
+                    inout r#out
+                );
             } else if op == Op::Handle {
                 let r = handlers.row_of(fi, hk);
                 hk = inc(hk);
-                handle_call_insts(in program, in handlers, in inline, r, depth, inout r#out);
+                handle_call_insts(
+                    in program,
+                    in handlers,
+                    in inline,
+                    r,
+                    depth,
+                    in env,
+                    inout r#out
+                );
             }
         }
     }
 }
 
-// The calls of the graph the call `x` inlines (`native::inline_calls`),
-// `INLINE_DEPTH` levels deep as the walk inlines them.
+// The calls of the graph the call `x` of graph `fi` inlines
+// (`native::inline_calls`), `INLINE_DEPTH` levels deep as the walk inlines
+// them.
 fn inline_call_insts(
     in program: Program,
     in handlers: HandlerFacts,
     in inline: ChunkSeq[u64],
+    fi: u64,
     x: u64,
     depth: u64,
+    in env: ChunkSeq[u64],
     inout r#out: ChunkSeq[u64]
 ) {
     let callee = inline_site_in(in program, in inline, x);
     if callee == NONE64 || depth >= INLINE_DEPTH {
         return;
     }
-    graph_call_insts(in program, in handlers, in inline, callee, inc(depth), inout r#out);
+    let inner = inner_env(in program, fi, in env, x, callee);
+    graph_call_insts(in program, in handlers, in inline, callee, inc(depth), in inner, inout r#out);
 }
 
 // `native::handle_calls`: the calls of handler row `r`'s handled body,
@@ -1099,14 +1308,15 @@ fn handle_call_insts(
     in inline: ChunkSeq[u64],
     r: u64,
     depth: u64,
+    in env: ChunkSeq[u64],
     inout r#out: ChunkSeq[u64]
 ) {
     if r == NONE64 {
         return;
     }
     let h = handlers.row_at(r);
-    graph_call_insts(in program, in handlers, in inline, h.body, depth, inout r#out);
-    graph_call_insts(in program, in handlers, in inline, h.ret_graph, depth, inout r#out);
+    graph_call_insts(in program, in handlers, in inline, h.body, depth, in env, inout r#out);
+    graph_call_insts(in program, in handlers, in inline, h.ret_graph, depth, in env, inout r#out);
     for j in 0..h.op_n {
         graph_call_insts(
             in program,
@@ -1114,6 +1324,7 @@ fn handle_call_insts(
             in inline,
             handlers.op_at(add(h.op_a, j)).graph,
             depth,
+            in env,
             inout r#out
         );
     }
@@ -1122,7 +1333,7 @@ fn handle_call_insts(
 // The program instructions of function body `fi`'s nested calls
 // (`native::nested_calls`, which the request lists after the body's own
 // calls): its handlers' nested graphs' calls and its inlined calls' graphs'
-// calls, in instruction order. Listed over the program as read:
+// calls, in instruction order, as sites. Listed over the program as read:
 // `scalar_enum_words` rewrites the graphs that keep small enums as words,
 // and the calls input names the instructions of the program as read.
 pub fn nested_call_insts(
@@ -1132,6 +1343,7 @@ pub fn nested_call_insts(
     fi: u64
 ) -> ChunkSeq[u64] {
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let none: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let f = program.function(fi);
     let mut hk: u64 = 0;
     for bi in 0..f.bc {
@@ -1142,9 +1354,18 @@ pub fn nested_call_insts(
             if op == Op::Handle {
                 let r = handlers.row_of(fi, hk);
                 hk = inc(hk);
-                handle_call_insts(in program, in handlers, in inline, r, 0, inout r#out);
+                handle_call_insts(in program, in handlers, in inline, r, 0, in none, inout r#out);
             } else if op == Op::Call {
-                inline_call_insts(in program, in handlers, in inline, x, 0, inout r#out);
+                inline_call_insts(
+                    in program,
+                    in handlers,
+                    in inline,
+                    fi,
+                    x,
+                    0,
+                    in none,
+                    inout r#out
+                );
             }
         }
     }

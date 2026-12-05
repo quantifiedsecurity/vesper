@@ -13813,6 +13813,64 @@ fn vesper_sha_compress_matches() {
     });
 }
 
+/// Function values (#5717): a function named as an argument and called
+/// through its parameter, `run(seven)`.
+const FN_VALUE_SOURCE: &str = "
+fn seven() -> u64 {
+    7
+}
+fn run(f: fn() -> u64) -> u64 {
+    f()
+}
+fn twice(f: fn() -> u64) -> u64 {
+    wrapping_add(f(), f())
+}
+fn outer(f: fn() -> u64) -> u64 {
+    run(f)
+}
+fn double(x: u64) -> u64 {
+    wrapping_mul(x, 2)
+}
+fn apply(f: fn(u64) -> u64, x: u64) -> u64 {
+    f(x)
+}
+fn main() -> u64 {
+    wrapping_add(
+        wrapping_add(run(seven), twice(seven)),
+        wrapping_add(outer(seven), apply(double, 21))
+    )
+}
+";
+
+/// The function of `FN_VALUE_SOURCE` that names a function as an argument.
+const FN_VALUE_ENTRY: &str = "main";
+
+#[test]
+fn vesper_fn_value_callees_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(FN_VALUE_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("fn_value", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "fn_value: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let names = EMITTED_NAMES.with(|n| n.borrow().clone());
+        // `main` names the tag of `seven` and runs `run`'s graph inline: its
+        // plan holds the indirect call's dispatch.
+        assert!(
+            names.iter().any(|n| n == FN_VALUE_ENTRY),
+            "{FN_VALUE_ENTRY} should come from Vesper: {names:?}"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// A `Never` local, as the `guard` sugar binds (`let rejected: Never`, lowered
 /// by Stage 2 since #5844), is a register: `first` is planned from Vesper.
 const GUARD_NEVER_SOURCE: &str = "

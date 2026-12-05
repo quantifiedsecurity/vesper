@@ -257,6 +257,14 @@ const INST_BIND_VIEW: u64 = 137;
 // words are the call's slot, its arguments as `INST_INOUT_CALL` lends them,
 // each parameter's name, then the callee's graph as a nested graph.
 const INST_INLINE_CALL: u64 = 139;
+// A read of a function's name, its tag (`function_tag`): `iconst.i64` of the
+// next closure id. An indirect call of a known function (`invoke_tag` with
+// one target): a join block, a jump to the call's block, the call, a jump to
+// the join and, in the block that jump skips, a trap (#5717).
+const INST_FN_TAG: u64 = 140;
+const INST_INDIRECT: u64 = 141;
+// `dispatch_trap`'s code at the end of `invoke_tag`'s chain.
+const INDIRECT_TRAP: u32 = 3;
 // The mark a plan puts on a call slot in its builtin list when the slot is an
 // `INST_INLINE_CALL`.
 const INLINE_CALL_SLOT: u64 = 4611686018427387904;
@@ -1608,6 +1616,8 @@ pub struct Body {
     // repeated read, for the call that follows (its arguments after the
     // receiver).
     early_temps: ChunkSeq[u32],
+    // The function tags made so far in the body: the next closure's id less one.
+    tags: u64,
     field_trees: ChunkSeq[u64],
     // The sequence runtime's argument words, empty when the request gave
     // none (`emit_body_words`).
@@ -6389,6 +6399,46 @@ impl Body {
                 return false;
             }
             result
+        } else if kind == INST_FN_TAG {
+            self.tags = wrapping_add(self.tags, 1);
+            ins_iconst(inout b, ty_i64(), wrapping_i64(self.tags))
+        } else if kind == INST_INDIRECT {
+            let lane = w.next();
+            // Each argument is kept in a variable (`$closure_arg`) the call
+            // reads again in its own block.
+            let mut kept: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            for k in 0..ops.len() {
+                let arg = self.value(at64(in ops, k));
+                let ty = value_type(inout b, arg);
+                let var = declare_var(inout b, ty);
+                def_var(inout b, var, arg);
+                kept.push(var.id);
+            }
+            let join = create_block(inout b);
+            let joined = append_block_param(inout b, join, lane_type(lane));
+            let yes = create_block(inout b);
+            let no = create_block(inout b);
+            ins_jump0(inout b, yes);
+            switch_to_block(inout b, yes);
+            let mut originals: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            for k in 0..ops.len() {
+                originals.push(at32(in self.values, at64(in ops, k)));
+                let again = use_var(inout b, Var { id: at32(in kept, k) });
+                let ok = self.values.try_set(at64(in ops, k), again.id);
+            }
+            if !self.inst(inout b, inout m, inout w) {
+                return false;
+            }
+            for k in 0..ops.len() {
+                let ok = self.values.try_set(at64(in ops, k), at32(in originals, k));
+            }
+            let mut called: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            called.push(self.value(dest).id);
+            ins_jump(inout b, join, in called.as_slice());
+            switch_to_block(inout b, no);
+            ins_trap(inout b, trap_user(INDIRECT_TRAP));
+            switch_to_block(inout b, join);
+            joined
         } else if kind == INST_RAISE {
             // `Codegen::perform` of `Fail::raise` (#2657): the error's
             // `ir_temp` read back, then the handler clause in scope (the
@@ -9251,6 +9301,7 @@ fn emit_body_words_why_divs(
         drop_base: 0,
         field_slots: ChunkSeq::new[u64](),
         early_temps: ChunkSeq::new[u32](),
+        tags: 0,
         field_trees: ChunkSeq::new[u64](),
         runtime: ChunkSeq::new[u64](),
         fused: ChunkSeq::new[u64](),

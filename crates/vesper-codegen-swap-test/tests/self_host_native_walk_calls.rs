@@ -545,6 +545,38 @@ fn vesper_call_words_inline_isa_slice() {
     });
 }
 
+/// A function value bound to the parameter of an inlined callee and called
+/// through it (#5717): `run(seven)` lists `run` as `INLINE_CALL` and, after
+/// it, the call of `seven` the indirect call resolves to.
+const FN_VALUE: &str = "
+fn seven() -> u64 {
+    7
+}
+fn run(f: fn() -> u64) -> u64 {
+    f()
+}
+fn twice(f: fn() -> u64) -> u64 {
+    wrapping_add(run(f), f())
+}
+fn main() -> u64 {
+    wrapping_add(run(seven), twice(seven))
+}
+";
+
+/// The package's callee words match the Rust walk's for `FN_VALUE`.
+#[test]
+fn vesper_call_words_fn_value() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(FN_VALUE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let t = entry("fn_value", &checked.world);
+        eprintln!("fn value: {}", t.summary());
+        assert!(t.diffs.is_empty(), "{}", t.diffs.join("\n"));
+    });
+}
+
 /// The native-walk body differential, whose test sources call plain,
 /// `fail_only`, struct-result and small-enum functions.
 const BODY_TESTS: &[&str] =
