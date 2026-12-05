@@ -99,4 +99,5 @@ STAGE2_OBJECTS = [
     "hybrid_wasm_backend",
     "hybrid_verified_codegen",
     "hybrid_sugar",
+    "resonance",
 ]
