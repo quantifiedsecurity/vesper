@@ -17,7 +17,7 @@
 //! `sum(W[c] * (w[c] * (inv * x[c])))`; see [`rmsnorm_tolerance`].
 use crate::engine::{self, Extracted, Node};
 use crate::witness::{RuleSet, Summary, Witness};
-use crate::{Error, MAX_ELEMENTS, MAX_NODES, NO_CHILD, UNIT_ROUNDOFF, next_owner, valid_name};
+use crate::{Error, MAX_ELEMENTS, MAX_NODES, NO_CHILD, next_owner, valid_name};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
@@ -163,6 +163,33 @@ fn dtype_code(d: DType) -> u64 {
 const SHAPE_OK: u64 = 0;
 const SHAPE_DTYPE_MISMATCH: u64 = 1;
 const SHAPE_LEN_MISMATCH: u64 = 2;
+
+// `fusion_tensor_*` status codes and `fusion_tensor_lengths` node encoding (tensor.ves).
+const T_OP_OK: u64 = 0;
+const T_OP_NON_FINITE: u64 = 1;
+const T_NONE: u64 = u64::MAX;
+const T_HEAD_MAT: u64 = 0;
+const T_HEAD_DEQ: u64 = 1;
+const T_HEAD_Q_VIEW: u64 = 2;
+const T_HEAD_IN: u64 = 3;
+const T_HEAD_MAT_VEC: u64 = 4;
+const T_HEAD_DOT: u64 = 5;
+const T_HEAD_RMS_MAT_VEC: u64 = 6;
+const T_HEAD_RMS_NORM: u64 = 7;
+const T_HEAD_ACT: u64 = 8;
+const T_HEAD_SCALE: u64 = 9;
+const T_HEAD_E_ACT: u64 = 10;
+const T_HEAD_E_SCALE: u64 = 11;
+const T_HEAD_ADD: u64 = 12;
+const T_HEAD_MUL: u64 = 13;
+const T_HEAD_E_ADD: u64 = 14;
+const T_HEAD_E_MUL: u64 = 15;
+const T_HEAD_FUSE: u64 = 16;
+const T_HEAD_LANE: u64 = 17;
+const T_HEAD_OTHER: u64 = 18;
+const T_LEN_OK: u64 = 0;
+const T_LEN_ERR_SHAPE: u64 = 2;
+const T_LEN_ERR_NOT_TENSOR: u64 = 4;
 
 /// A vector value.
 #[derive(Clone, Debug, PartialEq)]
@@ -654,13 +681,10 @@ impl TensorGraph {
                     )?;
                     finite(Value::F32(out))?
                 }
-                Op::Act(a, x) => map1(get(*x), |l| act(*a, l))?,
-                Op::Scale(p, x) => {
-                    let c = self.decls.params[*p];
-                    map1(get(*x), |l| scale(c, l))?
-                }
-                Op::Add(a, b) => map2(get(*a), get(*b), add)?,
-                Op::Mul(a, b) => map2(get(*a), get(*b), mul)?,
+                Op::Act(a, x) => eval_act(*a, get(*x))?,
+                Op::Scale(p, x) => eval_scale(self.decls.params[*p], get(*x))?,
+                Op::Add(a, b) => eval_binary(false, get(*a), get(*b))?,
+                Op::Mul(a, b) => eval_binary(true, get(*a), get(*b))?,
             };
             values[i] = Some(v);
         }
@@ -725,12 +749,117 @@ fn f32_param(decls: &Decls, p: usize) -> Result<f32, Error> {
 }
 
 fn finite(v: Value) -> Result<Value, Error> {
-    if let Value::F32(data) = &v
-        && data.iter().any(|x| !x.is_finite())
-    {
-        return Err(Error::NonFinite);
+    if let Value::F32(data) = &v {
+        let bits: Vec<u32> = data.iter().map(|x| x.to_bits()).collect();
+        if !crate::binding::fusion_tensor_all_finite(&bits) {
+            return Err(Error::NonFinite);
+        }
     }
     Ok(v)
+}
+
+fn f32_bits_vec(data: &[f32]) -> Vec<u32> {
+    data.iter().map(|x| x.to_bits()).collect()
+}
+
+fn f32_from_bits_vec(bits: Vec<u32>) -> Value {
+    Value::F32(bits.into_iter().map(f32::from_bits).collect())
+}
+
+fn op_err(status: u64, shape_msg: &'static str) -> Error {
+    match status {
+        T_OP_NON_FINITE => Error::NonFinite,
+        _ if status == 2 => Error::Overflow,
+        _ => Error::Shape(shape_msg),
+    }
+}
+
+fn eval_act(a: Activation, x: &Value) -> Result<Value, Error> {
+    match a {
+        Activation::Relu => match x {
+            Value::F32(data) => {
+                let in_bits = f32_bits_vec(data);
+                let mut out_bits = vec![0u32; data.len()];
+                let st = crate::binding::fusion_tensor_relu_f32(&in_bits, &mut out_bits);
+                if st != T_OP_OK {
+                    return Err(op_err(st, "elementwise operand lengths"));
+                }
+                Ok(f32_from_bits_vec(out_bits))
+            }
+            Value::I32(data) => {
+                let mut out = vec![0i32; data.len()];
+                let st = crate::binding::fusion_tensor_relu_i32(data, &mut out);
+                if st != T_OP_OK {
+                    return Err(op_err(st, "elementwise operand lengths"));
+                }
+                Ok(Value::I32(out))
+            }
+        },
+        Activation::Silu => match x {
+            Value::F32(data) => {
+                let mut out = Vec::with_capacity(data.len());
+                for &v in data {
+                    let y = vesper_tensor::ops::silu(v);
+                    if !y.is_finite() {
+                        return Err(Error::NonFinite);
+                    }
+                    out.push(y);
+                }
+                Ok(Value::F32(out))
+            }
+            Value::I32(_) => Err(Error::Unsupported("silu over i32")),
+        },
+    }
+}
+
+fn eval_scale(c: Scalar, x: &Value) -> Result<Value, Error> {
+    match (c, x) {
+        (Scalar::F32(c), Value::F32(data)) => {
+            let in_bits = f32_bits_vec(data);
+            let mut out_bits = vec![0u32; data.len()];
+            let st = crate::binding::fusion_tensor_scale_f32(c.to_bits(), &in_bits, &mut out_bits);
+            if st != T_OP_OK {
+                return Err(op_err(st, "scale parameter type"));
+            }
+            Ok(f32_from_bits_vec(out_bits))
+        }
+        (Scalar::I32(c), Value::I32(data)) => {
+            let mut out = vec![0i32; data.len()];
+            let st = crate::binding::fusion_tensor_scale_i32(c, data, &mut out);
+            if st != T_OP_OK {
+                return Err(op_err(st, "scale parameter type"));
+            }
+            Ok(Value::I32(out))
+        }
+        _ => Err(Error::Shape("scale parameter type")),
+    }
+}
+
+fn eval_binary(is_mul: bool, a: &Value, b: &Value) -> Result<Value, Error> {
+    if a.len() != b.len() {
+        return Err(Error::Shape("elementwise operand lengths"));
+    }
+    match (a, b) {
+        (Value::F32(va), Value::F32(vb)) => {
+            let ab = f32_bits_vec(va);
+            let bb = f32_bits_vec(vb);
+            let mut out_bits = vec![0u32; va.len()];
+            let st = crate::binding::fusion_tensor_binary_f32(is_mul, &ab, &bb, &mut out_bits);
+            if st != T_OP_OK {
+                return Err(op_err(st, "elementwise operand lengths"));
+            }
+            Ok(f32_from_bits_vec(out_bits))
+        }
+        (Value::I32(va), Value::I32(vb)) => {
+            let mut out = vec![0i32; va.len()];
+            let st = crate::binding::fusion_tensor_binary_i32(is_mul, va, vb, &mut out);
+            if st != T_OP_OK {
+                return Err(op_err(st, "elementwise operand lengths"));
+            }
+            Ok(Value::I32(out))
+        }
+        _ => Err(Error::Shape("elementwise operand types")),
+    }
 }
 
 /// One lane of a vector.
@@ -800,19 +929,6 @@ fn collect(
             .collect::<Result<Vec<_>, _>>()
             .map(Value::I32),
     }
-}
-fn map1(x: &Value, f: impl Fn(Lane) -> Result<Lane, Error>) -> Result<Value, Error> {
-    collect((0..x.len()).map(|i| f(x.lane(i))), x)
-}
-fn map2(
-    a: &Value,
-    b: &Value,
-    f: impl Fn(Lane, Lane) -> Result<Lane, Error>,
-) -> Result<Value, Error> {
-    if a.len() != b.len() {
-        return Err(Error::Shape("elementwise operand lengths"));
-    }
-    collect((0..a.len()).map(|i| f(a.lane(i), b.lane(i))), a)
 }
 
 /// Fusion statistics.
@@ -897,67 +1013,71 @@ impl FusedTensor {
 
     /// Length of every `T`/`E` node (and checks the grammar).
     fn lengths(&self) -> Result<Vec<Option<usize>>, Error> {
-        let t = &self.term;
-        let mut len: Vec<Option<usize>> = vec![None; t.nodes.len()];
-        let rows = |m: usize| -> Result<(usize, usize), Error> {
-            let (head, kids) = t.app(m)?;
-            if !matches!(head, ctor::MAT | ctor::DEQ | ctor::Q_VIEW) || kids.len() != 1 {
-                return Err(Error::Extraction(format!("not a matrix: {head}")));
+        fn head_code(head: &str) -> u64 {
+            match head {
+                ctor::MAT => T_HEAD_MAT,
+                ctor::DEQ => T_HEAD_DEQ,
+                ctor::Q_VIEW => T_HEAD_Q_VIEW,
+                ctor::IN => T_HEAD_IN,
+                ctor::MAT_VEC => T_HEAD_MAT_VEC,
+                ctor::DOT => T_HEAD_DOT,
+                ctor::RMS_MAT_VEC => T_HEAD_RMS_MAT_VEC,
+                ctor::RMS_NORM => T_HEAD_RMS_NORM,
+                ctor::ACT => T_HEAD_ACT,
+                ctor::SCALE => T_HEAD_SCALE,
+                ctor::E_ACT => T_HEAD_E_ACT,
+                ctor::E_SCALE => T_HEAD_E_SCALE,
+                ctor::ADD => T_HEAD_ADD,
+                ctor::MUL => T_HEAD_MUL,
+                ctor::E_ADD => T_HEAD_E_ADD,
+                ctor::E_MUL => T_HEAD_E_MUL,
+                ctor::FUSE => T_HEAD_FUSE,
+                ctor::LANE => T_HEAD_LANE,
+                _ => T_HEAD_OTHER,
             }
-            let d = self
-                .decls
-                .matrices
-                .get(t.str(kids[0])?)
-                .ok_or_else(|| Error::Extraction("undeclared matrix".into()))?;
-            Ok((d.rows, d.cols))
-        };
-        // Children precede parents in the arena.
-        for id in 0..t.nodes.len() {
-            let crate::engine::Node::App(head, kids) = &t.nodes[id] else {
-                continue;
-            };
-            let k = |i: usize| -> Result<usize, Error> {
-                kids.get(i)
-                    .and_then(|&c| len[c])
-                    .ok_or_else(|| Error::Extraction(format!("malformed {head}")))
-            };
-            let same = |a: usize, b: usize| -> Result<usize, Error> {
-                if a == b {
-                    Ok(a)
-                } else {
-                    Err(Error::Shape("fused operand lengths"))
-                }
-            };
-            len[id] = match head.as_str() {
-                ctor::MAT | ctor::DEQ | ctor::Q_VIEW => None,
-                ctor::IN => Some(
-                    self.decls
-                        .inputs
-                        .get(t.str(kids[0])?)
-                        .ok_or_else(|| Error::Extraction("undeclared input".into()))?
-                        .1,
-                ),
-                ctor::MAT_VEC | ctor::DOT => {
-                    let (r, c) = rows(kids[0])?;
-                    same(k(1)?, c)?;
-                    Some(r)
-                }
-                ctor::RMS_MAT_VEC => {
-                    let (r, c) = rows(kids[0])?;
-                    same(same(k(1)?, k(2)?)?, c)?;
-                    Some(r)
-                }
-                ctor::RMS_NORM => Some(same(k(0)?, k(1)?)?),
-                ctor::ACT | ctor::SCALE | ctor::E_ACT | ctor::E_SCALE => Some(k(1)?),
-                ctor::ADD | ctor::MUL | ctor::E_ADD | ctor::E_MUL => Some(same(k(0)?, k(1)?)?),
-                ctor::FUSE | ctor::LANE => Some(k(0)?),
-                other => return Err(Error::Extraction(format!("unknown constructor {other}"))),
-            };
         }
-        if len[t.root].is_none() {
-            return Err(Error::Extraction("root is not a tensor".into()));
+        let t = &self.term;
+        let mut node_words = Vec::with_capacity(t.nodes.len() * 6);
+        let mut kids_words = Vec::new();
+        for node in &t.nodes {
+            match node {
+                Node::App(head, kids) => {
+                    let ks = kids_words.len() as u64;
+                    kids_words.extend(kids.iter().map(|&k| k as u64));
+                    let (decl_a, decl_b) = match head.as_str() {
+                        ctor::IN => {
+                            let len = kids
+                                .first()
+                                .and_then(|&k| t.str(k).ok())
+                                .and_then(|s| self.decls.inputs.get(s))
+                                .map_or(T_NONE, |(_, n)| *n as u64);
+                            (len, T_NONE)
+                        }
+                        ctor::MAT | ctor::DEQ | ctor::Q_VIEW => kids
+                            .first()
+                            .and_then(|&k| t.str(k).ok())
+                            .and_then(|s| self.decls.matrices.get(s))
+                            .map_or((T_NONE, T_NONE), |d| (d.rows as u64, d.cols as u64)),
+                        _ => (T_NONE, T_NONE),
+                    };
+                    node_words.extend([1, head_code(head), ks, kids.len() as u64, decl_a, decl_b]);
+                }
+                _ => node_words.extend([0, 0, 0, 0, T_NONE, T_NONE]),
+            }
         }
-        Ok(len)
+        let words = crate::binding::fusion_tensor_lengths(&node_words, &kids_words, t.root as u64);
+        match words.first().copied().unwrap_or(1) {
+            T_LEN_OK => Ok(words[2..]
+                .iter()
+                .map(|&w| if w == T_NONE { None } else { Some(w as usize) })
+                .collect()),
+            T_LEN_ERR_SHAPE => Err(Error::Shape("fused operand lengths")),
+            T_LEN_ERR_NOT_TENSOR => Err(Error::Extraction("root is not a tensor".into())),
+            _ => {
+                let at = words.get(1).copied().unwrap_or(0) as usize;
+                Err(Error::Extraction(format!("malformed node {at}")))
+            }
+        }
     }
 
     /// Evaluates the fused term.
@@ -1033,14 +1153,14 @@ impl<'a> FusedEval<'a> {
             }
             ctor::ACT => {
                 let a = Activation::from_code(t.int(kids[0])?)?;
-                map1(&self.tensor(kids[1])?, |l| act(a, l))?
+                eval_act(a, &self.tensor(kids[1])?)?
             }
             ctor::SCALE => {
                 let c = self.scalar(kids[0])?;
-                map1(&self.tensor(kids[1])?, |l| scale(c, l))?
+                eval_scale(c, &self.tensor(kids[1])?)?
             }
-            ctor::ADD => map2(&self.tensor(kids[0])?, &self.tensor(kids[1])?, add)?,
-            ctor::MUL => map2(&self.tensor(kids[0])?, &self.tensor(kids[1])?, mul)?,
+            ctor::ADD => eval_binary(false, &self.tensor(kids[0])?, &self.tensor(kids[1])?)?,
+            ctor::MUL => eval_binary(true, &self.tensor(kids[0])?, &self.tensor(kids[1])?)?,
             ctor::FUSE => {
                 let n = self.len[id].ok_or_else(|| Error::Extraction("Fuse length".into()))?;
                 self.prepare(kids[0])?;
@@ -1176,5 +1296,282 @@ fn rms_matvec(
 /// (standard recursive-summation bound, Higham §3.1), so their difference is
 /// within twice that; the factor 4 leaves slack for the rounded `inv`.
 pub fn rmsnorm_tolerance(abs_sum: f32, inv: f32, n: usize) -> f32 {
-    4.0 * (n as f32 + 4.0) * UNIT_ROUNDOFF * inv * abs_sum
+    f32::from_bits(crate::binding::fusion_tensor_rmsnorm_tolerance(
+        abs_sum.to_bits(),
+        inv.to_bits(),
+        n as u64,
+    ))
+}
+
+#[cfg(test)]
+mod port_differential {
+    use super::*;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    fn reference_rmsnorm_tolerance(abs_sum: f32, inv: f32, n: usize) -> f32 {
+        4.0 * (n as f32 + 4.0) * crate::UNIT_ROUNDOFF * inv * abs_sum
+    }
+
+    fn reference_lengths(fused: &FusedTensor) -> Result<Vec<Option<usize>>, Error> {
+        let t = &fused.term;
+        let mut len: Vec<Option<usize>> = vec![None; t.nodes.len()];
+        let rows = |m: usize| -> Result<(usize, usize), Error> {
+            let (head, kids) = t.app(m)?;
+            if !matches!(head, ctor::MAT | ctor::DEQ | ctor::Q_VIEW) || kids.len() != 1 {
+                return Err(Error::Extraction(format!("not a matrix: {head}")));
+            }
+            let d = fused
+                .decls
+                .matrices
+                .get(t.str(kids[0])?)
+                .ok_or_else(|| Error::Extraction("undeclared matrix".into()))?;
+            Ok((d.rows, d.cols))
+        };
+        for id in 0..t.nodes.len() {
+            let Node::App(head, kids) = &t.nodes[id] else {
+                continue;
+            };
+            let k = |i: usize| -> Result<usize, Error> {
+                kids.get(i)
+                    .and_then(|&c| len[c])
+                    .ok_or_else(|| Error::Extraction(format!("malformed {head}")))
+            };
+            let same = |a: usize, b: usize| -> Result<usize, Error> {
+                if a == b {
+                    Ok(a)
+                } else {
+                    Err(Error::Shape("fused operand lengths"))
+                }
+            };
+            len[id] = match head.as_str() {
+                ctor::MAT | ctor::DEQ | ctor::Q_VIEW => None,
+                ctor::IN => Some(
+                    fused
+                        .decls
+                        .inputs
+                        .get(t.str(kids[0])?)
+                        .ok_or_else(|| Error::Extraction("undeclared input".into()))?
+                        .1,
+                ),
+                ctor::MAT_VEC | ctor::DOT => {
+                    let (r, c) = rows(kids[0])?;
+                    same(k(1)?, c)?;
+                    Some(r)
+                }
+                ctor::RMS_MAT_VEC => {
+                    let (r, c) = rows(kids[0])?;
+                    same(same(k(1)?, k(2)?)?, c)?;
+                    Some(r)
+                }
+                ctor::RMS_NORM => Some(same(k(0)?, k(1)?)?),
+                ctor::ACT | ctor::SCALE | ctor::E_ACT | ctor::E_SCALE => Some(k(1)?),
+                ctor::ADD | ctor::MUL | ctor::E_ADD | ctor::E_MUL => Some(same(k(0)?, k(1)?)?),
+                ctor::FUSE | ctor::LANE => Some(k(0)?),
+                other => return Err(Error::Extraction(format!("unknown constructor {other}"))),
+            };
+        }
+        if len[t.root].is_none() {
+            return Err(Error::Extraction("root is not a tensor".into()));
+        }
+        Ok(len)
+    }
+
+    fn reference_map1(x: &Value, f: impl Fn(Lane) -> Result<Lane, Error>) -> Result<Value, Error> {
+        collect((0..x.len()).map(|i| f(x.lane(i))), x)
+    }
+
+    fn reference_map2(
+        a: &Value,
+        b: &Value,
+        f: impl Fn(Lane, Lane) -> Result<Lane, Error>,
+    ) -> Result<Value, Error> {
+        if a.len() != b.len() {
+            return Err(Error::Shape("elementwise operand lengths"));
+        }
+        collect((0..a.len()).map(|i| f(a.lane(i), b.lane(i))), a)
+    }
+
+    struct Rng(u64);
+    const RNG_MUL: u64 = 0x2545_F491_4F6C_DD1D;
+    const RNG_SEED: u64 = 0x517C_C1B7_2722_0A95;
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(RNG_MUL)
+        }
+        fn float(&mut self) -> f32 {
+            match self.next() % 10 {
+                0 => 0.0,
+                1 => -0.0,
+                2 => f32::MAX / 2.0,
+                3 => f32::INFINITY,
+                4 => f32::NAN,
+                _ => (self.next() as i32 as f32) / 65536.0,
+            }
+        }
+        fn i32(&mut self) -> i32 {
+            match self.next() % 8 {
+                0 => i32::MAX,
+                1 => i32::MIN,
+                2 => 0,
+                3 => -1,
+                _ => self.next() as i32,
+            }
+        }
+    }
+
+    fn same_value_bits(a: &Result<Value, Error>, b: &Result<Value, Error>) -> bool {
+        match (a, b) {
+            (Ok(Value::F32(x)), Ok(Value::F32(y))) => {
+                x.len() == y.len() && x.iter().zip(y).all(|(a, b)| a.to_bits() == b.to_bits())
+            }
+            (Ok(Value::I32(x)), Ok(Value::I32(y))) => x == y,
+            (Err(x), Err(y)) => x == y,
+            _ => false,
+        }
+    }
+
+    const CASES: usize = 5_000;
+    const MAX_LEN: usize = 32;
+
+    #[test]
+    fn elementwise_and_tolerance_match_rust() {
+        let mut rng = Rng(RNG_SEED);
+        for case in 0..CASES {
+            let abs_sum = rng.float();
+            let inv = rng.float();
+            let n = (rng.next() % 4096) as usize;
+            assert_eq!(
+                reference_rmsnorm_tolerance(abs_sum, inv, n).to_bits(),
+                rmsnorm_tolerance(abs_sum, inv, n).to_bits(),
+                "rmsnorm_tolerance case {case}"
+            );
+
+            let len = (rng.next() % (MAX_LEN as u64 + 1)) as usize;
+            let fa = Value::F32((0..len).map(|_| rng.float()).collect());
+            let fb = Value::F32((0..len).map(|_| rng.float()).collect());
+            assert!(
+                same_value_bits(
+                    &reference_map1(&fa, |l| act(Activation::Relu, l)),
+                    &eval_act(Activation::Relu, &fa)
+                ),
+                "relu f32 case {case}"
+            );
+            let cf = rng.float();
+            assert!(
+                same_value_bits(
+                    &reference_map1(&fa, |l| scale(Scalar::F32(cf), l)),
+                    &eval_scale(Scalar::F32(cf), &fa)
+                ),
+                "scale f32 case {case}"
+            );
+            assert!(
+                same_value_bits(
+                    &reference_map2(&fa, &fb, add),
+                    &eval_binary(false, &fa, &fb)
+                ),
+                "add f32 case {case}"
+            );
+            assert!(
+                same_value_bits(&reference_map2(&fa, &fb, mul), &eval_binary(true, &fa, &fb)),
+                "mul f32 case {case}"
+            );
+
+            let ia = Value::I32((0..len).map(|_| rng.i32()).collect());
+            let ib = Value::I32((0..len).map(|_| rng.i32()).collect());
+            assert!(
+                same_value_bits(
+                    &reference_map1(&ia, |l| act(Activation::Relu, l)),
+                    &eval_act(Activation::Relu, &ia)
+                ),
+                "relu i32 case {case}"
+            );
+            let ci = rng.i32();
+            assert!(
+                same_value_bits(
+                    &reference_map1(&ia, |l| scale(Scalar::I32(ci), l)),
+                    &eval_scale(Scalar::I32(ci), &ia)
+                ),
+                "scale i32 case {case}"
+            );
+            assert!(
+                same_value_bits(
+                    &reference_map2(&ia, &ib, add),
+                    &eval_binary(false, &ia, &ib)
+                ),
+                "add i32 case {case}"
+            );
+            assert!(
+                same_value_bits(&reference_map2(&ia, &ib, mul), &eval_binary(true, &ia, &ib)),
+                "mul i32 case {case}"
+            );
+        }
+    }
+
+    fn build_sample_fused_tensor() -> FusedTensor {
+        let mut g = TensorGraph::new();
+        let x = g.input("x", DType::F32, 8).unwrap();
+        let w = g.input("w", DType::F32, 8).unwrap();
+        let m = g.matrix("m", 4, 8, WeightFormat::F32).unwrap();
+        let n = g.rms_norm(x, w, 1e-5).unwrap();
+        let mv = g.matvec(m, n).unwrap();
+        let y = g.activation(Activation::Relu, mv).unwrap();
+        let s = g.scale_f32(0.5, y).unwrap();
+        let root = g.add(s, y).unwrap();
+        g.fuse(root).unwrap()
+    }
+
+    #[test]
+    fn lengths_matches_rust() {
+        let fused = build_sample_fused_tensor();
+        assert_eq!(reference_lengths(&fused).unwrap(), fused.lengths().unwrap());
+    }
+
+    const ABBA_WARMUP: usize = 2;
+    const ABBA_EPOCHS: usize = 30;
+    const ABBA_LEN: usize = 4096;
+    const ABBA_OPS: usize = 16;
+
+    #[test]
+    #[ignore = "benchmark; run in release with --ignored --nocapture"]
+    fn abba_tensor_binary_f32() {
+        let a = Value::F32((0..ABBA_LEN).map(|i| (i as f32) * 0.001).collect());
+        let b = Value::F32((0..ABBA_LEN).map(|i| (i as f32) * 0.002 + 1.0).collect());
+        let rust = || {
+            for _ in 0..ABBA_OPS {
+                black_box(reference_map2(black_box(&a), black_box(&b), add).unwrap());
+            }
+        };
+        let vesper = || {
+            for _ in 0..ABBA_OPS {
+                black_box(eval_binary(false, black_box(&a), black_box(&b)).unwrap());
+            }
+        };
+        for _ in 0..ABBA_WARMUP {
+            rust();
+            vesper();
+            vesper();
+            rust();
+        }
+        let mut pairs = Vec::with_capacity(ABBA_EPOCHS);
+        for _ in 0..ABBA_EPOCHS {
+            let t0 = Instant::now();
+            rust();
+            let a1 = t0.elapsed().as_nanos().max(1);
+            let t1 = Instant::now();
+            vesper();
+            let b1 = t1.elapsed().as_nanos().max(1);
+            let t2 = Instant::now();
+            vesper();
+            let b2 = t2.elapsed().as_nanos().max(1);
+            let t3 = Instant::now();
+            rust();
+            let a2 = t3.elapsed().as_nanos().max(1);
+            pairs.push(format!("{}:{}", a1 + a2, b1 + b2));
+        }
+        println!("flip-gate pairs tensor_binary_f32 {}", pairs.join(" "));
+    }
 }

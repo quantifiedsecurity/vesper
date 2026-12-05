@@ -1,0 +1,482 @@
+// Module tensor of @vesper/fusion (see lib.ves): shape/length validation
+// (`FusedTensor::lengths`), `rmsnorm_tolerance`, finiteness check, and the
+// elementwise slice kernels (`Relu`, `scale`, `add`, `mul` for f32 and i32)
+// of src/tensor.rs.
+
+const F32_EXP_MASK: u32 = 2139095040;
+const F32_FOUR_BITS: u32 = 1082130432;
+const F32_UNIT_ROUNDOFF_BITS: u32 = 864026624;
+
+const I32_MIN_I64: i64 = -2147483648;
+const I32_MAX_I64: i64 = 2147483647;
+
+// Status codes for elementwise slice kernels.
+const OP_OK: u64 = 0;
+const OP_NON_FINITE: u64 = 1;
+const OP_OVERFLOW: u64 = 2;
+const OP_SHAPE_LEN: u64 = 3;
+
+// `tensor_lengths` node encoding (6 words per node) and constructor codes.
+const T_NODE_STRIDE: u64 = 6;
+const T_NONE: u64 = 18446744073709551615;
+
+const T_HEAD_MAT: u64 = 0;
+const T_HEAD_DEQ: u64 = 1;
+const T_HEAD_Q_VIEW: u64 = 2;
+const T_HEAD_IN: u64 = 3;
+const T_HEAD_MAT_VEC: u64 = 4;
+const T_HEAD_DOT: u64 = 5;
+const T_HEAD_RMS_MAT_VEC: u64 = 6;
+const T_HEAD_RMS_NORM: u64 = 7;
+const T_HEAD_ACT: u64 = 8;
+const T_HEAD_SCALE: u64 = 9;
+const T_HEAD_E_ACT: u64 = 10;
+const T_HEAD_E_SCALE: u64 = 11;
+const T_HEAD_ADD: u64 = 12;
+const T_HEAD_MUL: u64 = 13;
+const T_HEAD_E_ADD: u64 = 14;
+const T_HEAD_E_MUL: u64 = 15;
+const T_HEAD_FUSE: u64 = 16;
+const T_HEAD_LANE: u64 = 17;
+
+const LEN_OK: u64 = 0;
+const LEN_ERR_EXTRACTION: u64 = 1;
+const LEN_ERR_SHAPE: u64 = 2;
+const LEN_ERR_UNKNOWN: u64 = 3;
+const LEN_ERR_NOT_TENSOR: u64 = 4;
+
+fn word_u32(in s: Slice[u32], i: u64) -> u32 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn word_i32(in s: Slice[i32], i: u64) -> i32 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn word_u64(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn finite_bits(b: u32) -> bool {
+    (b & F32_EXP_MASK) != F32_EXP_MASK
+}
+
+fn is_finite(v: f32) -> bool {
+    finite_bits(to_bits_f32(v))
+}
+
+// `rmsnorm_tolerance(abs_sum, inv, n)`: `4 * (n + 4) * UNIT_ROUNDOFF * inv * abs_sum`.
+pub fn tensor_rmsnorm_tolerance(abs_sum_bits: u32, inv_bits: u32, n: u64) -> u32 {
+    let four: f32 = from_bits_f32(F32_FOUR_BITS);
+    let u: f32 = from_bits_f32(F32_UNIT_ROUNDOFF_BITS);
+    let inv: f32 = from_bits_f32(inv_bits);
+    let abs_sum: f32 = from_bits_f32(abs_sum_bits);
+    to_bits_f32(four * (nearest_f32(n) + four) * u * inv * abs_sum)
+}
+
+// Whether every f32 bit pattern in `data` is finite.
+pub fn tensor_all_finite(in data: Slice[u32]) -> bool {
+    for i in 0..data.len() {
+        if !finite_bits(word_u32(in data, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+// Elementwise `Relu` over an f32 slice (`if v > 0.0 { v } else { 0.0 }`).
+pub fn tensor_relu_f32(in x: Slice[u32], inout out_y: Slice[u32]) -> u64 {
+    let n: u64 = x.len();
+    if out_y.len() != n {
+        return OP_SHAPE_LEN;
+    }
+    let zero: f32 = 0.0;
+    for i in 0..n {
+        let v: f32 = from_bits_f32(word_u32(in x, i));
+        let r: f32 = if v > zero { v } else { zero };
+        out_y.try_fill(i, wrapping_add(i, 1), to_bits_f32(r));
+    }
+    OP_OK
+}
+
+// Elementwise `Relu` over an i32 slice (`v.max(0)`).
+pub fn tensor_relu_i32(in x: Slice[i32], inout out_y: Slice[i32]) -> u64 {
+    let n: u64 = x.len();
+    if out_y.len() != n {
+        return OP_SHAPE_LEN;
+    }
+    for i in 0..n {
+        let v: i32 = word_i32(in x, i);
+        let r: i32 = if v > 0 { v } else { 0 };
+        out_y.try_fill(i, wrapping_add(i, 1), r);
+    }
+    OP_OK
+}
+
+// Elementwise f32 scale with finiteness check.
+pub fn tensor_scale_f32(c_bits: u32, in x: Slice[u32], inout out_y: Slice[u32]) -> u64 {
+    let n: u64 = x.len();
+    if out_y.len() != n {
+        return OP_SHAPE_LEN;
+    }
+    let c: f32 = from_bits_f32(c_bits);
+    for i in 0..n {
+        let r: f32 = c * from_bits_f32(word_u32(in x, i));
+        if !is_finite(r) {
+            return OP_NON_FINITE;
+        }
+        out_y.try_fill(i, wrapping_add(i, 1), to_bits_f32(r));
+    }
+    OP_OK
+}
+
+// Elementwise checked i32 scale.
+pub fn tensor_scale_i32(c: i32, in x: Slice[i32], inout out_y: Slice[i32]) -> u64 {
+    let n: u64 = x.len();
+    if out_y.len() != n {
+        return OP_SHAPE_LEN;
+    }
+    let c64: u64 = wrapping_u64(widen_i64(c));
+    for i in 0..n {
+        let p: i64 = wrapping_i64(wrapping_mul(c64, wrapping_u64(widen_i64(word_i32(in x, i)))));
+        if p < I32_MIN_I64 || p > I32_MAX_I64 {
+            return OP_OVERFLOW;
+        }
+        out_y.try_fill(i, wrapping_add(i, 1), wrapping_i32(p));
+    }
+    OP_OK
+}
+
+// Elementwise f32 add (`!is_mul`) or mul (`is_mul`) with finiteness check.
+pub fn tensor_binary_f32(
+    is_mul: bool,
+    in a: Slice[u32],
+    in b: Slice[u32],
+    inout out_y: Slice[u32]
+) -> u64 {
+    let n: u64 = a.len();
+    if b.len() != n || out_y.len() != n {
+        return OP_SHAPE_LEN;
+    }
+    for i in 0..n {
+        let va: f32 = from_bits_f32(word_u32(in a, i));
+        let vb: f32 = from_bits_f32(word_u32(in b, i));
+        let r: f32 = if is_mul { va * vb } else { va + vb };
+        if !is_finite(r) {
+            return OP_NON_FINITE;
+        }
+        out_y.try_fill(i, wrapping_add(i, 1), to_bits_f32(r));
+    }
+    OP_OK
+}
+
+// Elementwise checked i32 add (`!is_mul`) or mul (`is_mul`).
+pub fn tensor_binary_i32(
+    is_mul: bool,
+    in a: Slice[i32],
+    in b: Slice[i32],
+    inout out_y: Slice[i32]
+) -> u64 {
+    let n: u64 = a.len();
+    if b.len() != n || out_y.len() != n {
+        return OP_SHAPE_LEN;
+    }
+    for i in 0..n {
+        let va: u64 = wrapping_u64(widen_i64(word_i32(in a, i)));
+        let vb: u64 = wrapping_u64(widen_i64(word_i32(in b, i)));
+        let r: i64 = wrapping_i64(
+            if is_mul {
+                wrapping_mul(va, vb)
+            } else {
+                wrapping_add(va, vb)
+            }
+        );
+        if r < I32_MIN_I64 || r > I32_MAX_I64 {
+            return OP_OVERFLOW;
+        }
+        out_y.try_fill(i, wrapping_add(i, 1), wrapping_i32(r));
+    }
+    OP_OK
+}
+
+fn len_err(code: u64, detail: u64) -> ChunkSeq[u64] {
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    r#out.push(code);
+    r#out.push(detail);
+    r#out
+}
+
+fn tnode_field(in nodes: Slice[u64], id: u64, offset: u64) -> u64 {
+    word_u64(in nodes, wrapping_add(wrapping_mul(id, T_NODE_STRIDE), offset))
+}
+
+fn kid_len(
+    in nodes: Slice[u64],
+    in kids: Slice[u64],
+    in lens: ChunkSeq[u64],
+    ks: u64,
+    kl: u64,
+    i: u64,
+    id: u64,
+    inout err_code: u64,
+    inout err_node: u64
+) -> u64 {
+    if i >= kl {
+        err_code = LEN_ERR_EXTRACTION;
+        err_node = id;
+        return T_NONE;
+    }
+    let child: u64 = word_u64(in kids, wrapping_add(ks, i));
+    if child >= lens.len() {
+        err_code = LEN_ERR_EXTRACTION;
+        err_node = id;
+        return T_NONE;
+    }
+    let v: u64 = lens.try_get(child).unwrap_or(T_NONE);
+    if v == T_NONE {
+        err_code = LEN_ERR_EXTRACTION;
+        err_node = id;
+    }
+    v
+}
+
+fn matrix_dims(
+    in nodes: Slice[u64],
+    in kids: Slice[u64],
+    ks: u64,
+    kl: u64,
+    i: u64,
+    n_nodes: u64,
+    inout err_code: u64,
+    inout err_node: u64
+) -> (u64, u64) {
+    if i >= kl {
+        err_code = LEN_ERR_EXTRACTION;
+        err_node = 0;
+        return (T_NONE, T_NONE);
+    }
+    let m: u64 = word_u64(in kids, wrapping_add(ks, i));
+    if m >= n_nodes || tnode_field(in nodes, m, 0) == 0 {
+        err_code = LEN_ERR_EXTRACTION;
+        err_node = m;
+        return (T_NONE, T_NONE);
+    }
+    let head: u64 = tnode_field(in nodes, m, 1);
+    let m_kl: u64 = tnode_field(in nodes, m, 3);
+    if (head != T_HEAD_MAT && head != T_HEAD_DEQ && head != T_HEAD_Q_VIEW) || m_kl != 1 {
+        err_code = LEN_ERR_EXTRACTION;
+        err_node = m;
+        return (T_NONE, T_NONE);
+    }
+    let rows: u64 = tnode_field(in nodes, m, 4);
+    let cols: u64 = tnode_field(in nodes, m, 5);
+    if rows == T_NONE || cols == T_NONE {
+        err_code = LEN_ERR_EXTRACTION;
+        err_node = m;
+        return (T_NONE, T_NONE);
+    }
+    (rows, cols)
+}
+
+// Validates the grammar and computes the length of every `T`/`E` node
+// (`FusedTensor::lengths`).
+pub fn tensor_lengths(in nodes: Slice[u64], in kids: Slice[u64], root: u64) -> ChunkSeq[u64] {
+    let n_nodes: u64 = nodes.len() / T_NODE_STRIDE;
+    let mut lens: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n_nodes);
+    lens.resize(n_nodes, T_NONE);
+    let mut err_code: u64 = LEN_OK;
+    let mut err_node: u64 = 0;
+
+    for id in 0..n_nodes {
+        if tnode_field(in nodes, id, 0) == 0 {
+            continue;
+        }
+        let head: u64 = tnode_field(in nodes, id, 1);
+        let ks: u64 = tnode_field(in nodes, id, 2);
+        let kl: u64 = tnode_field(in nodes, id, 3);
+        let decl_a: u64 = tnode_field(in nodes, id, 4);
+        let mut out_len: u64 = T_NONE;
+
+        if head == T_HEAD_MAT || head == T_HEAD_DEQ || head == T_HEAD_Q_VIEW {
+            out_len = T_NONE;
+        } else if head == T_HEAD_IN {
+            if decl_a == T_NONE {
+                return len_err(LEN_ERR_EXTRACTION, id);
+            }
+            out_len = decl_a;
+        } else if head == T_HEAD_MAT_VEC || head == T_HEAD_DOT {
+            let (r, c) = matrix_dims(
+                in nodes,
+                in kids,
+                ks,
+                kl,
+                0,
+                n_nodes,
+                inout err_code,
+                inout err_node
+            );
+            if err_code != LEN_OK {
+                return len_err(err_code, err_node);
+            }
+            let x_len: u64 = kid_len(
+                in nodes,
+                in kids,
+                in lens,
+                ks,
+                kl,
+                1,
+                id,
+                inout err_code,
+                inout err_node
+            );
+            if err_code != LEN_OK {
+                return len_err(err_code, err_node);
+            }
+            if x_len != c {
+                return len_err(LEN_ERR_SHAPE, id);
+            }
+            out_len = r;
+        } else if head == T_HEAD_RMS_MAT_VEC {
+            let (r, c) = matrix_dims(
+                in nodes,
+                in kids,
+                ks,
+                kl,
+                0,
+                n_nodes,
+                inout err_code,
+                inout err_node
+            );
+            if err_code != LEN_OK {
+                return len_err(err_code, err_node);
+            }
+            let x_len: u64 = kid_len(
+                in nodes,
+                in kids,
+                in lens,
+                ks,
+                kl,
+                1,
+                id,
+                inout err_code,
+                inout err_node
+            );
+            if err_code != LEN_OK {
+                return len_err(err_code, err_node);
+            }
+            let w_len: u64 = kid_len(
+                in nodes,
+                in kids,
+                in lens,
+                ks,
+                kl,
+                2,
+                id,
+                inout err_code,
+                inout err_node
+            );
+            if err_code != LEN_OK {
+                return len_err(err_code, err_node);
+            }
+            if x_len != w_len || x_len != c {
+                return len_err(LEN_ERR_SHAPE, id);
+            }
+            out_len = r;
+        } else if head == T_HEAD_RMS_NORM
+            || head == T_HEAD_ADD
+            || head == T_HEAD_MUL
+            || head == T_HEAD_E_ADD
+            || head == T_HEAD_E_MUL
+        {
+            let a_len: u64 = kid_len(
+                in nodes,
+                in kids,
+                in lens,
+                ks,
+                kl,
+                0,
+                id,
+                inout err_code,
+                inout err_node
+            );
+            if err_code != LEN_OK {
+                return len_err(err_code, err_node);
+            }
+            let b_len: u64 = kid_len(
+                in nodes,
+                in kids,
+                in lens,
+                ks,
+                kl,
+                1,
+                id,
+                inout err_code,
+                inout err_node
+            );
+            if err_code != LEN_OK {
+                return len_err(err_code, err_node);
+            }
+            if a_len != b_len {
+                return len_err(LEN_ERR_SHAPE, id);
+            }
+            out_len = a_len;
+        } else if head == T_HEAD_ACT
+            || head == T_HEAD_SCALE
+            || head == T_HEAD_E_ACT
+            || head == T_HEAD_E_SCALE
+        {
+            let x_len: u64 = kid_len(
+                in nodes,
+                in kids,
+                in lens,
+                ks,
+                kl,
+                1,
+                id,
+                inout err_code,
+                inout err_node
+            );
+            if err_code != LEN_OK {
+                return len_err(err_code, err_node);
+            }
+            out_len = x_len;
+        } else if head == T_HEAD_FUSE || head == T_HEAD_LANE {
+            let x_len: u64 = kid_len(
+                in nodes,
+                in kids,
+                in lens,
+                ks,
+                kl,
+                0,
+                id,
+                inout err_code,
+                inout err_node
+            );
+            if err_code != LEN_OK {
+                return len_err(err_code, err_node);
+            }
+            out_len = x_len;
+        } else {
+            return len_err(LEN_ERR_UNKNOWN, id);
+        }
+        lens.try_fill(id, wrapping_add(id, 1), out_len);
+    }
+
+    if root >= n_nodes || lens.try_get(root).unwrap_or(T_NONE) == T_NONE {
+        return len_err(LEN_ERR_NOT_TENSOR, root);
+    }
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](wrapping_add(n_nodes, 2));
+    r#out.push(LEN_OK);
+    r#out.push(0);
+    r#out.extend(in lens.as_slice());
+    r#out
+}

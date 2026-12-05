@@ -30,6 +30,15 @@ unsafe extern "C" {
     fn vesper_fusion_fusion_reachable(c0: *mut u64, c1: *mut u64, root: i64, seen: *mut u64) -> i64;
     fn vesper_fusion_fusion_run(program: *mut u64, root: *mut u64, mode: i64) -> i64;
     fn vesper_fusion_fusion_source_term(bindings: *mut u64, root: *mut u64) -> i64;
+    fn vesper_fusion_fusion_tensor_all_finite(data: *mut u64) -> i64;
+    fn vesper_fusion_fusion_tensor_binary_f32(is_mul: i64, a: *mut u64, b: *mut u64, out_y: *mut u64) -> i64;
+    fn vesper_fusion_fusion_tensor_binary_i32(is_mul: i64, a: *mut u64, b: *mut u64, out_y: *mut u64) -> i64;
+    fn vesper_fusion_fusion_tensor_lengths(nodes: *mut u64, kids: *mut u64, root: i64) -> i64;
+    fn vesper_fusion_fusion_tensor_relu_f32(x: *mut u64, out_y: *mut u64) -> i64;
+    fn vesper_fusion_fusion_tensor_relu_i32(x: *mut u64, out_y: *mut u64) -> i64;
+    fn vesper_fusion_fusion_tensor_rmsnorm_tolerance(abs_sum: i64, inv: i64, n: i64) -> i64;
+    fn vesper_fusion_fusion_tensor_scale_f32(c: i64, x: *mut u64, out_y: *mut u64) -> i64;
+    fn vesper_fusion_fusion_tensor_scale_i32(c: i64, x: *mut u64, out_y: *mut u64) -> i64;
     fn vesper_fusion_fusion_valid_dim(len: i64, max_len: i64) -> i64;
     fn vesper_fusion_fusion_valid_matrix_dims(rows: i64, cols: i64, max_elements: i64, quant_block: i64, is_quantized: i64) -> i64;
     fn vesper_fusion_fusion_valid_name(name: *mut u64) -> i64;
@@ -198,6 +207,87 @@ pub fn fusion_source_term(bindings: &str, root: &str) -> Vec<u64> {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_str(bindings, |view_bindings| vesper_port_abi::with_str(root, |view_root| unsafe { vesper_fusion_fusion_source_term(view_bindings, view_root) }));
     unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
+}
+
+/// Calls `fusion_tensor_all_finite` of the Vesper library `fusion` (`vesper_fusion_fusion_tensor_all_finite`).
+pub fn fusion_tensor_all_finite(data: &[u32]) -> bool {
+    // SAFETY: `vesper_fusion_fusion_tensor_all_finite` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(data, |view_data| unsafe { vesper_fusion_fusion_tensor_all_finite(view_data) });
+    raw != 0
+}
+
+/// Calls `fusion_tensor_binary_f32` of the Vesper library `fusion` (`vesper_fusion_fusion_tensor_binary_f32`).
+pub fn fusion_tensor_binary_f32(is_mul: bool, a: &[u32], b: &[u32], out_y: &mut [u32]) -> u64 {
+    // SAFETY: `vesper_fusion_fusion_tensor_binary_f32` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(a, |view_a| vesper_port_abi::with_slice(b, |view_b| vesper_port_abi::with_slice_mut(out_y, |view_out_y| unsafe { vesper_fusion_fusion_tensor_binary_f32(is_mul as i64, view_a, view_b, view_out_y) })));
+    raw as u64
+}
+
+/// Calls `fusion_tensor_binary_i32` of the Vesper library `fusion` (`vesper_fusion_fusion_tensor_binary_i32`).
+pub fn fusion_tensor_binary_i32(is_mul: bool, a: &[i32], b: &[i32], out_y: &mut [i32]) -> u64 {
+    // SAFETY: `vesper_fusion_fusion_tensor_binary_i32` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(a, |view_a| vesper_port_abi::with_slice(b, |view_b| vesper_port_abi::with_slice_mut(out_y, |view_out_y| unsafe { vesper_fusion_fusion_tensor_binary_i32(is_mul as i64, view_a, view_b, view_out_y) })));
+    raw as u64
+}
+
+/// Calls `fusion_tensor_lengths` of the Vesper library `fusion` (`vesper_fusion_fusion_tensor_lengths`).
+pub fn fusion_tensor_lengths(nodes: &[u64], kids: &[u64], root: u64) -> Vec<u64> {
+    // SAFETY: `vesper_fusion_fusion_tensor_lengths` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(nodes, |view_nodes| vesper_port_abi::with_slice(kids, |view_kids| unsafe { vesper_fusion_fusion_tensor_lengths(view_nodes, view_kids, root as i64) }));
+    unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
+}
+
+/// Calls `fusion_tensor_relu_f32` of the Vesper library `fusion` (`vesper_fusion_fusion_tensor_relu_f32`).
+pub fn fusion_tensor_relu_f32(x: &[u32], out_y: &mut [u32]) -> u64 {
+    // SAFETY: `vesper_fusion_fusion_tensor_relu_f32` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(x, |view_x| vesper_port_abi::with_slice_mut(out_y, |view_out_y| unsafe { vesper_fusion_fusion_tensor_relu_f32(view_x, view_out_y) }));
+    raw as u64
+}
+
+/// Calls `fusion_tensor_relu_i32` of the Vesper library `fusion` (`vesper_fusion_fusion_tensor_relu_i32`).
+pub fn fusion_tensor_relu_i32(x: &[i32], out_y: &mut [i32]) -> u64 {
+    // SAFETY: `vesper_fusion_fusion_tensor_relu_i32` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(x, |view_x| vesper_port_abi::with_slice_mut(out_y, |view_out_y| unsafe { vesper_fusion_fusion_tensor_relu_i32(view_x, view_out_y) }));
+    raw as u64
+}
+
+/// Calls `fusion_tensor_rmsnorm_tolerance` of the Vesper library `fusion` (`vesper_fusion_fusion_tensor_rmsnorm_tolerance`).
+pub fn fusion_tensor_rmsnorm_tolerance(abs_sum: u32, inv: u32, n: u64) -> u32 {
+    // SAFETY: `vesper_fusion_fusion_tensor_rmsnorm_tolerance` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_fusion_fusion_tensor_rmsnorm_tolerance(abs_sum as i64, inv as i64, n as i64) };
+    raw as u32
+}
+
+/// Calls `fusion_tensor_scale_f32` of the Vesper library `fusion` (`vesper_fusion_fusion_tensor_scale_f32`).
+pub fn fusion_tensor_scale_f32(c: u32, x: &[u32], out_y: &mut [u32]) -> u64 {
+    // SAFETY: `vesper_fusion_fusion_tensor_scale_f32` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(x, |view_x| vesper_port_abi::with_slice_mut(out_y, |view_out_y| unsafe { vesper_fusion_fusion_tensor_scale_f32(c as i64, view_x, view_out_y) }));
+    raw as u64
+}
+
+/// Calls `fusion_tensor_scale_i32` of the Vesper library `fusion` (`vesper_fusion_fusion_tensor_scale_i32`).
+pub fn fusion_tensor_scale_i32(c: i32, x: &[i32], out_y: &mut [i32]) -> u64 {
+    // SAFETY: `vesper_fusion_fusion_tensor_scale_i32` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(x, |view_x| vesper_port_abi::with_slice_mut(out_y, |view_out_y| unsafe { vesper_fusion_fusion_tensor_scale_i32(c as i64, view_x, view_out_y) }));
+    raw as u64
 }
 
 /// Calls `fusion_valid_dim` of the Vesper library `fusion` (`vesper_fusion_fusion_valid_dim`).

@@ -118,6 +118,7 @@ pub(crate) const NO_STATUS: u64 = u64::MAX;
 pub(crate) const NO_CHILD: u64 = u64::MAX;
 
 /// FP32 unit roundoff `u = 2^-24`, used by the float tolerances.
+#[cfg(test)]
 pub(crate) const UNIT_ROUNDOFF: f32 = f32::EPSILON / 2.0;
 
 /// Rule name and the Lean theorem in `lean/FusionRules.lean` that refines it.
