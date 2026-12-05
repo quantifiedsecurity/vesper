@@ -645,10 +645,12 @@ pub fn probe_resolve_and_normalize(
     })
 }
 
-fn prepare_mono_probe(
+/// The elaborator `prepare_mono_probe` types with, and the `dyn` lowering
+/// it was built from.
+fn probe_elaborator(
     module: &Module,
     identity: &PackageIdentity,
-) -> Option<(Elaborator, Module, World)> {
+) -> Option<(Elaborator, crate::dyn_trait::Lowered)> {
     let dyn_lowered;
     let module = if crate::dyn_trait::uses_dyn(module) {
         dyn_lowered = crate::dyn_trait::lower(module).ok()?;
@@ -702,6 +704,14 @@ fn prepare_mono_probe(
         evidence: RefCell::new(BTreeMap::new()),
         normalizing: RefCell::new(vec![]),
     };
+    Some((elab, dyn_lowered))
+}
+
+fn prepare_mono_probe(
+    module: &Module,
+    identity: &PackageIdentity,
+) -> Option<(Elaborator, Module, World)> {
+    let (elab, dyn_lowered) = probe_elaborator(module, identity)?;
     if elab.fe.bounds.is_empty() && elab.fe.type_bounds.is_empty() && elab.dyn_boxed.is_empty() {
         return None;
     }
@@ -717,6 +727,15 @@ fn prepare_mono_probe(
     }
     let pass2 = rewrite_calls(pass1, &resolved);
     Some((elab, pass2, first.world))
+}
+
+/// Differential reference oracle for the module `check_lowered_package`
+/// types first (conformance functions and bound stubs added, bounds and
+/// conformances removed) over a dependency-free module.
+#[doc(hidden)]
+pub fn probe_pass1_module(module: &Module, identity: &PackageIdentity) -> Option<Module> {
+    let (elab, _) = probe_elaborator(module, identity)?;
+    elab.pass1_module().ok()
 }
 
 /// Differential reference oracle for `Mono::close_bounded` and
