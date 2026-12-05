@@ -43,16 +43,16 @@ use @vesper/check-collect::boxes::{needs_atomics};
 use @vesper/check-collect::prelude::{needs_workers, uses_of};
 use @vesper/check-core-typing::regions::{row_label};
 use @vesper/check-core-typing::exprs::{
-    ANSWER_WIDTH, Arg, Ck, Ex, QUERY_ENCLOSING, QUERY_END, QUERY_METHOD, QUERY_RECEIVER,
-    QUERY_START, QUERY_WIDTH, check_exprs, ck_new, fn_index, frozen_fact, FROZEN_MUTABLE_PLACE,
-    FROZEN_OWNED_CALLEE
+    ANSWER_DIAGNOSTIC, ANSWER_FUNCTION, Arg, Ck, Ex, QUERY_ENCLOSING, QUERY_END, QUERY_METHOD,
+    QUERY_RECEIVER, QUERY_START, QUERY_WIDTH, check_exprs, ck_new, fn_index, frozen_fact,
+    FROZEN_MUTABLE_PLACE, FROZEN_OWNED_CALLEE
 };
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-data::types::{TyKind, TyMode};
 use @vesper/check-data::util::{add, n32, push_decimal, u32_at, u64_at, w};
 use @vesper/check-pact::{
-    ST_OK, declaration_diagnostics, resolve_trait_call, session_is_ok, session_open
+    ST_ERR, ST_OK, declaration_diagnostics, resolve_trait_call, session_is_ok, session_open
 };
 use @vesper/check-tensor-types::{TensorStage, elaborate_module};
 use @vesper/check-tensor-types::elaborate_ast::{Elaborated};
@@ -1293,12 +1293,17 @@ const MAX_RESOLVE_RUNS: u64 = 8;
 
 // One run of core typing over the stream `bytes`, with `answers` for its
 // trait calls, and the number of types the input held.
-fn typed_run(in bytes: ChunkSeq[u8], in answers: ChunkSeq[u64]) -> (Ck, u64) {
+fn typed_run(
+    in bytes: ChunkSeq[u8],
+    in answers: ChunkSeq[u64],
+    in texts: ChunkSeq[u8]
+) -> (Ck, u64) {
     let mut reader = Reader { pos: 0 };
     let ctx = read_ctx(inout reader, in bytes.as_slice());
     let input_types = ctx.types.nodes.len();
     let mut ck = ck_new(sink ctx);
     ck.answers.extend(in answers.as_slice());
+    ck.answer_text.extend(in texts.as_slice());
     check_exprs(inout reader, in bytes.as_slice(), inout ck);
     (ck, input_types)
 }
@@ -1307,7 +1312,12 @@ fn typed_run(in bytes: ChunkSeq[u8], in answers: ChunkSeq[u64]) -> (Ck, u64) {
 // over a session of the module `original`), appending them to `answers`.
 // Calls in generic functions and calls Pact reports on stay queried, which
 // declines the function. Whether any call was answered.
-fn answer_queries(in ck: Ck, in original: Ast, inout answers: ChunkSeq[u64]) -> bool {
+fn answer_queries(
+    in ck: Ck,
+    in original: Ast,
+    inout answers: ChunkSeq[u64],
+    inout texts: ChunkSeq[u8]
+) -> bool {
     let words = match pact_session_input_words_of(in original) {
         Option::Some(words) => words,
         Option::None => return false,
@@ -1339,6 +1349,16 @@ fn answer_queries(in ck: Ck, in original: Ast, inout answers: ChunkSeq[u64]) -> 
             start,
             end
         );
+        if outcome.status == ST_ERR {
+            answers.push(start);
+            answers.push(end);
+            answers.push(ANSWER_DIAGNOSTIC);
+            answers.push(texts.len());
+            answers.push(outcome.text.len());
+            texts.extend(in outcome.text.as_slice());
+            grown = true;
+            continue;
+        }
         if outcome.status != ST_OK {
             continue;
         }
@@ -1348,7 +1368,9 @@ fn answer_queries(in ck: Ck, in original: Ast, inout answers: ChunkSeq[u64]) -> 
         }
         answers.push(start);
         answers.push(end);
+        answers.push(ANSWER_FUNCTION);
         answers.push(w(function));
+        answers.push(0);
         grown = true;
     }
     grown
@@ -1385,14 +1407,17 @@ fn checked_typed(
     }
     let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
     let mut answers = ChunkSeq::new[u64]();
-    let (first, input_types) = typed_run(in bytes, in answers);
+    let mut texts = ChunkSeq::new[u8]();
+    let (first, input_types) = typed_run(in bytes, in answers, in texts);
     let mut ck = first;
     if resolving {
         for _ in 0..MAX_RESOLVE_RUNS {
-            if ck.queries.len() == 0 || !answer_queries(in ck, in original, inout answers) {
+            if ck.queries.len() == 0
+                || !answer_queries(in ck, in original, inout answers, inout texts)
+            {
                 break;
             }
-            let (next, _) = typed_run(in bytes, in answers);
+            let (next, _) = typed_run(in bytes, in answers, in texts);
             ck = next;
         }
     }

@@ -38,7 +38,9 @@ use self::methods::{
 };
 use self::vectors::{vector_call};
 use self::intrinsics::{place_primitive, rotate_call, shift_amount, wrapping_call};
-use self::report::{bound_error, ctor_word, error, escape_error, fail, literal_range, mismatch};
+use self::report::{
+    bound_error, ctor_word, error, escape_error, fail, literal_range, mismatch, reported
+};
 use self::handlers::{handle_expr, mark_unknown, rows_differ, write_rows};
 use self::unhandled::{
     callee_rows_unported, closure_observed, open_row, resolved, undeclared, unhandled,
@@ -242,12 +244,24 @@ const EXTRA_ROW_START: u64 = 0;
 const EXTRA_ROW_END: u64 = 1;
 const EXTRA_ROW_TYPE: u64 = 2;
 const EXTRA_ROW_WIDTH: u64 = 3;
-// `Ck::answers` rows: the trait call's span and the symbol of the world
-// function (generated conformance, bound or vtable stub) that answers it.
+// `Ck::answers` rows: the trait call's span, the answer's kind and its two
+// operands. A function answer (`ANSWER_FUNCTION`) names the world function
+// (generated conformance, bound or vtable stub) that answers the call: the
+// operands are its symbol and 0. A diagnostic answer (`ANSWER_DIAGNOSTIC`)
+// is the error the resolver reports at the call (`Err(d)` of `trait_call`):
+// the operands are the offset and length of its `CODE START END MESSAGE`
+// text in `Ck::answer_text`.
 pub const ANSWER_START: u64 = 0;
 pub const ANSWER_END: u64 = 1;
-pub const ANSWER_FN: u64 = 2;
-pub const ANSWER_WIDTH: u64 = 3;
+pub const ANSWER_KIND: u64 = 2;
+pub const ANSWER_A: u64 = 3;
+pub const ANSWER_B: u64 = 4;
+pub const ANSWER_WIDTH: u64 = 5;
+pub const ANSWER_FUNCTION: u64 = 0;
+pub const ANSWER_DIAGNOSTIC: u64 = 1;
+// `trait_call_index`: the call's diagnostic is reported (or, for a receiver
+// type, known); its type is unknown and the function is not skipped.
+pub const TRAIT_REPORTED: u32 = 4294967294;
 // `Ck::queries` rows: the trait call's span, the method symbol, the
 // receiver type and the enclosing function's index.
 pub const QUERY_START: u64 = 0;
@@ -619,6 +633,7 @@ pub struct Ck {
     // keyed by call span, and reads the unanswered ones from `queries`
     // (`QUERY_*` rows) afterwards.
     pub answers: ChunkSeq[u64],
+    pub answer_text: ChunkSeq[u8],
     pub queries: ChunkSeq[u64],
     // The failing operations' facts (opfacts.ves).
     facts: OpFacts,
@@ -735,6 +750,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         range_sym: 0,
         trait_methods: ChunkSeq::new[u32](),
         answers: ChunkSeq::new[u64](),
+        answer_text: ChunkSeq::new[u8](),
         queries: ChunkSeq::new[u64](),
         facts: facts_new(),
     };
@@ -5757,10 +5773,13 @@ fn method_call(inout ck: Ck, ex: Ex, callee: Ex, expected: u32) -> u32 {
         inherent
     };
     let method_index = if method_index == NONE32 {
-        trait_call_index(inout ck, receiver_ty, callee.y, ex.start, ex.end)
+        trait_call_index(inout ck, receiver_ty, callee.y, ex.start, ex.end, true)
     } else {
         method_index
     };
+    if method_index == TRAIT_REPORTED {
+        return hole;
+    }
     if method_index == NONE32 {
         // An unanswered trait method (`trait_call`): queried, not typed.
         ck.skip = true;
@@ -5771,16 +5790,38 @@ fn method_call(inout ck: Ck, ex: Ex, callee: Ex, expected: u32) -> u32 {
 }
 
 // The world function the driver answered the trait call at `start..end`
-// with, or NONE32. With no answer the call is queried (once per span) when
-// some trait declares `method`, and the caller skips the function.
-pub fn trait_call_index(inout ck: Ck, receiver_ty: u32, method: u32, start: u64, end: u64) -> u32 {
+// with, or `TRAIT_REPORTED` when the answer is a diagnostic (written at the
+// call when `report`, the call's own typing; a receiver type only learns
+// that the call is unknown), or NONE32. With no answer the call is queried
+// (once per span) when some trait declares `method`, and the caller skips
+// the function.
+pub fn trait_call_index(
+    inout ck: Ck,
+    receiver_ty: u32,
+    method: u32,
+    start: u64,
+    end: u64,
+    report: bool
+) -> u32 {
     let answers = ck.answers.len() / ANSWER_WIDTH;
     for a in 0..answers {
         let row = wrapping_mul(a, ANSWER_WIDTH);
         if u64_at(in ck.answers, add(row, ANSWER_START)) == start
             && u64_at(in ck.answers, add(row, ANSWER_END)) == end
         {
-            return fn_index(in ck, n32(u64_at(in ck.answers, add(row, ANSWER_FN))));
+            let first = u64_at(in ck.answers, add(row, ANSWER_A));
+            if u64_at(in ck.answers, add(row, ANSWER_KIND)) == ANSWER_FUNCTION {
+                return fn_index(in ck, n32(first));
+            }
+            if report {
+                let length = u64_at(in ck.answers, add(row, ANSWER_B));
+                let mut text = ChunkSeq::new[u8]();
+                for i in 0..length {
+                    text.push(u8_at(in ck.answer_text, add(first, i)));
+                }
+                reported(inout ck, in text.as_slice());
+            }
+            return TRAIT_REPORTED;
         }
     }
     if !trait_method(in ck, method) {
