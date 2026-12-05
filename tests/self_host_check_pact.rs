@@ -1099,6 +1099,7 @@ fn build_session_input_for(
     max_steps: u64,
     max_fix: u64,
 ) -> Option<(Module, Vec<u8>)> {
+    let m = &pact_frontend::with_stream_prelude(m);
     let (prepared, _) = pact_frontend::declaration_pass(m)?;
     let base_mod = Module {
         sugar_origins: prepared.sugar_origins.clone(),

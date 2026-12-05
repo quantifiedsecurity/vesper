@@ -148,6 +148,13 @@ pub fn default_identity() -> PackageIdentity {
     PackageIdentity::new(DEFAULT_PACKAGE, DEFAULT_VERSION)
 }
 
+/// The module [`check_package`] prepares before its declaration pass: the
+/// generated stream conformances renamed to the stream library traits, with
+/// the streaming prelude traits they name appended.
+pub fn with_stream_prelude(module: &Module) -> Module {
+    crate::stream_effects::with_prelude(module).into_owned()
+}
+
 pub fn check_package(module: &Module, identity: &PackageIdentity) -> FrontendChecked {
     check_package_with(module, identity, &FrontendOptions::default())
 }
