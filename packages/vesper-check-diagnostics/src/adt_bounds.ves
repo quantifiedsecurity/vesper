@@ -1,0 +1,266 @@
+// `Checker::generic_bounds` (E0205) of the ADT instances `valid_type` walks:
+// a bounded ADT (`struct Pair[T: mod copy]`) written with a type argument
+// above its generic's bound, or with an argument of the wrong kind. Core
+// typing writes it only where it instantiates an ADT, never for a type
+// written in a signature, a field, an annotation or a type argument list.
+//
+// The mode of an argument depends on the bounds of the declaration the type
+// is written in, which the interned types lose. So the instances are found
+// from the places that carry a scope: each function signature (its own
+// generics), each ADT field (the ADT's generics), and the types of the
+// expressions and explicit type arguments inside a checked function (that
+// function's generics). Every bounded instance of the input types must be
+// reached from one of them, else the answer is that it may be invalid.
+
+use @vesper/check-core-typing::exprs::{Ck};
+use @vesper/check-data::types::{TyKind, TyMode};
+use @vesper/check-data::util::{u32_at};
+use @vesper/check-data::world::{Bounds, bounds_new, mode_of};
+
+const NONE32: u32 = 4294967295;
+// `World::lookup` of a name that is no ADT.
+const NO_ADT: u32 = 4294967295;
+// The call kind of `Ex`.
+const EX_CALL: u8 = 9;
+
+// The generic bounds of `count` generics from `start` of the checked
+// functions' generics.
+fn function_bounds(in ck: Ck, start: u64, count: u64) -> Bounds {
+    let mut bounds = bounds_new();
+    for i in 0..count {
+        let g = ck.gen(wrapping_add(start, i));
+        if !g.row {
+            bounds.set(g.name, g.bound);
+        }
+    }
+    bounds
+}
+
+// The generic bounds of an ADT's generics.
+fn adt_scope(in ck: Ck, ga: u64, gn: u64) -> Bounds {
+    let mut bounds = bounds_new();
+    for i in 0..gn {
+        let g = ck.ctx.world.generic(wrapping_add(ga, i));
+        if !g.row {
+            bounds.set(g.name, g.bound);
+        }
+    }
+    bounds
+}
+
+// Whether the bounded instance `ty` of the ADT `adt` may break a bound in
+// `bounds`.
+fn instance_exceeds(inout ck: Ck, ty: u32, adt_index: u32, in bounds: Bounds) -> bool {
+    let adt = ck.ctx.world.adt(adt_index);
+    for j in 0..widen_u64(adt.gn) {
+        let g = ck.ctx.world.generic(wrapping_add(widen_u64(adt.ga), j));
+        let arg = ck.ctx.types.arg(ty, j);
+        if arg == NONE32 {
+            return true;
+        }
+        // A row generic takes a row (an effect-row argument of a different
+        // kind is E0205); a type generic takes no row, and a mode within its
+        // bound.
+        let is_row = ck.ctx.types.node(arg).kind == TyKind::Row;
+        if g.row != is_row {
+            return true;
+        }
+        if !g.row
+            && g.bound < TyMode::Linear
+            && mode_of(inout ck.ctx.types, in ck.ctx.names, in ck.ctx.world, arg, in bounds)
+                > g.bound
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `ty`, walked as written in a scope with `bounds`, holds an ADT
+// instance that may break a bound. `seen` marks the walked types.
+fn type_exceeds(inout ck: Ck, ty: u32, in bounds: Bounds, inout seen: ChunkSeq[u8]) -> bool {
+    if ty == NONE32 || widen_u64(ty) >= seen.len() {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    if node.kind == TyKind::Named {
+        let adt_index = ck.ctx.world.lookup(node.name);
+        if adt_index != NO_ADT && node.n != 0 {
+            let _ = seen.try_set(widen_u64(ty), 1);
+            if instance_exceeds(inout ck, ty, adt_index, in bounds) {
+                return true;
+            }
+        }
+    }
+    if node.kind == TyKind::Named || node.kind == TyKind::Tuple || node.kind == TyKind::Fn {
+        for i in 0..widen_u64(node.n) {
+            if type_exceeds(inout ck, ck.ctx.types.arg(ty, i), in bounds, inout seen) {
+                return true;
+            }
+        }
+    }
+    if node.kind == TyKind::Fn {
+        return type_exceeds(inout ck, node.r, in bounds, inout seen);
+    }
+    false
+}
+
+// The signature the checked function around `at` has, or NONE32 for no
+// function or several (nested functions share a span): `checked_mode_at`.
+fn covering_signature(in ck: Ck, at: u64) -> u32 {
+    let mut sig = NONE32;
+    for i in 0..ck.checked_functions.len() {
+        if let Option::Some(f) = ck.checked_functions.try_get(i) {
+            if at >= f.start && at < f.end {
+                if sig != NONE32 && sig != f.signature {
+                    return NONE32;
+                }
+                sig = f.signature;
+            }
+        }
+    }
+    sig
+}
+
+fn signature_bounds(in ck: Ck, sig: u32) -> Bounds {
+    if sig == NONE32 {
+        return bounds_new();
+    }
+    let s = ck.fsig(sig);
+    function_bounds(in ck, widen_u64(s.generic_start), widen_u64(s.generic_count))
+}
+
+// Whether an ADT has a generic with a bound below linear, or a row generic.
+fn bounded_adt(in ck: Ck, adt_index: u32) -> bool {
+    let adt = ck.ctx.world.adt(adt_index);
+    for j in 0..widen_u64(adt.gn) {
+        let g = ck.ctx.world.generic(wrapping_add(widen_u64(adt.ga), j));
+        if g.row || g.bound < TyMode::Linear {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `ty` names one of the `generics` anywhere.
+fn mentions_generic(in ck: Ck, ty: u32, in generics: ChunkSeq[u32]) -> bool {
+    if ty == NONE32 {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    if node.kind == TyKind::Named && node.n == 0 {
+        for i in 0..generics.len() {
+            if u32_at(in generics, i) == node.name {
+                return true;
+            }
+        }
+    }
+    if node.kind == TyKind::Named || node.kind == TyKind::Tuple || node.kind == TyKind::Fn {
+        for i in 0..widen_u64(node.n) {
+            if mentions_generic(in ck, ck.ctx.types.arg(ty, i), in generics) {
+                return true;
+            }
+        }
+    }
+    node.kind == TyKind::Fn && mentions_generic(in ck, node.r, in generics)
+}
+
+// Whether the input types (the first `input_types` types) hold a bounded ADT
+// instance that may break a bound or that no scope reaches.
+pub fn maybe_exceeds_bounds(inout ck: Ck, input_types: u64, in generics: ChunkSeq[u32]) -> bool {
+    let mut seen: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for t in 0..ck.ctx.types.nodes.len() {
+        seen.push(0);
+    }
+    // Function signatures: their parameters and results.
+    for f in 0..ck.fns.len() {
+        let sig = ck.fsig(wrapping_u32(f));
+        let bounds = function_bounds(
+            in ck,
+            widen_u64(sig.generic_start),
+            widen_u64(sig.generic_count)
+        );
+        for i in 0..widen_u64(sig.param_count) {
+            let p = ck.param(wrapping_add(widen_u64(sig.param_start), i));
+            if type_exceeds(inout ck, p.ty, in bounds, inout seen) {
+                return true;
+            }
+        }
+        if type_exceeds(inout ck, sig.result, in bounds, inout seen) {
+            return true;
+        }
+    }
+    // ADT fields, in the ADT's generics.
+    for a in 0..ck.ctx.world.adts.len() {
+        let adt = ck.ctx.world.adt(wrapping_u32(a));
+        let bounds = adt_scope(in ck, widen_u64(adt.ga), widen_u64(adt.gn));
+        for v in 0..widen_u64(adt.vn) {
+            let variant = ck.ctx.world.variant(wrapping_add(widen_u64(adt.va), v));
+            for k in 0..widen_u64(variant.fc) {
+                let field = ck.ctx.world.field(wrapping_add(widen_u64(variant.fa), k));
+                if type_exceeds(inout ck, field.ty, in bounds, inout seen) {
+                    return true;
+                }
+            }
+        }
+    }
+    // The types inside function bodies, in the generics of the function
+    // around them.
+    for e in 0..ck.exs.len() {
+        let ex = ck.ex(wrapping_u32(e));
+        let ty = if e < ck.ex_types.len() {
+            u32_at(in ck.ex_types, e)
+        } else {
+            NONE32
+        };
+        let targs = if ex.kind == EX_CALL {
+            widen_u64(ex.m)
+        } else {
+            0
+        };
+        if ty == NONE32 && targs == 0 {
+            continue;
+        }
+        let bounds = signature_bounds(in ck, covering_signature(in ck, ex.start));
+        if type_exceeds(inout ck, ty, in bounds, inout seen) {
+            return true;
+        }
+        for i in 0..targs {
+            let targ = u32_at(in ck.targs, wrapping_add(widen_u64(ex.b), i));
+            if type_exceeds(inout ck, targ, in bounds, inout seen) {
+                return true;
+            }
+        }
+    }
+    // A bounded instance in the input that no scope reached.
+    for t in 0..input_types {
+        let node = ck.ctx.types.node(wrapping_u32(t));
+        if node.kind != TyKind::Named || node.n == 0 {
+            continue;
+        }
+        let adt_index = ck.ctx.world.lookup(node.name);
+        if adt_index == NO_ADT || !bounded_adt(in ck, adt_index) {
+            continue;
+        }
+        if flag_at(in seen, t) == 0 {
+            // A type written where no walk saw it (a `let` annotation, whose
+            // source labels the expression types lose): a type with no
+            // generic in it has the same mode in every scope.
+            if mentions_generic(in ck, wrapping_u32(t), in generics) {
+                return true;
+            }
+            let none_in_scope = bounds_new();
+            if type_exceeds(inout ck, wrapping_u32(t), in none_in_scope, inout seen) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn flag_at(in s: ChunkSeq[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}

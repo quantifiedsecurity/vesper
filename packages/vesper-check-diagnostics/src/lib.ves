@@ -41,6 +41,7 @@ use @vesper/ast::{Ast, ParamNode, PatNode, StmtNode, UseNode, none};
 use @vesper/check-collect::{collected_of, name_text, plain_conformance_module, word32};
 use @vesper/check-collect::boxes::{needs_atomics};
 use @vesper/check-collect::prelude::{needs_workers, uses_of};
+use @vesper/check-core-typing::regions::{row_label};
 use @vesper/check-core-typing::exprs::{
     Arg, Ck, Ex, check_exprs, ck_new, fn_index, frozen_fact, FROZEN_MUTABLE_PLACE,
     FROZEN_OWNED_CALLEE
@@ -57,6 +58,7 @@ use @vesper/check-world::{
     plain_conformance_input_words_of, STANDALONE_PACT_IDENTITY
 };
 use @vesper-std/arena::{idx_from_raw};
+use self::adt_bounds::{maybe_exceeds_bounds};
 use self::bounds::{FunctionBoundFailure, function_bound_failures, has_local_pact_declarations};
 use self::declarations::{maybe_declaration_error};
 use self::generators::{ShellLowering, lowered_standalone, marked_receivers_supported};
@@ -66,9 +68,12 @@ use self::linear::{
 };
 use self::ownership::{maybe_ownership_error};
 use self::pact_ast::{pact_pass1_ast, pact_pass1_text};
-use self::scopes::{unscoped_generic};
+use self::scopes::{stray_numeric_type, unscoped_generic};
 
 const NONE32: u32 = 4294967295;
+// The type arguments of the region handles (`regions::validate_type`).
+const REGION_BOX_ARGS: u32 = 2;
+const WATERMARK_ARGS: u32 = 1;
 const BYTE_BITS: u64 = 8;
 const BYTE_MASK: u64 = 255;
 const WORD_BYTES: u64 = 8;
@@ -706,7 +711,46 @@ fn vector_shape_valid(in ck: Ck, ty: u32, lane: u32) -> bool {
     total == VECTOR_BITS_128 || total == VECTOR_BITS_256 || total == VECTOR_BITS_512
 }
 
-fn maybe_invalid_type(inout ck: Ck, input_types: u64) -> bool {
+// Whether the type name `name` is a decimal number (a lane count).
+fn numeric_name(in ck: Ck, name: u32) -> bool {
+    let digits = ck.ctx.names.size(name);
+    if digits == 0 {
+        return false;
+    }
+    for i in 0..digits {
+        if !is_digit(ck.ctx.names.byte(name, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+// A `RegionBox[r, T]` (two arguments) or `Watermark[r]` (one) whose first
+// argument is a bare label, which the source spells as a row variable.
+fn valid_region_handle(in ck: Ck, ty: u32) -> bool {
+    let node = ck.ctx.types.node(ty);
+    let arity = if node.name == ck.ctx.world.k.region_box {
+        REGION_BOX_ARGS
+    } else {
+        WATERMARK_ARGS
+    };
+    if node.n != arity {
+        return false;
+    }
+    let arg = ck.ctx.types.arg(ty, 0);
+    // A capability row (`regions::row_label`), or the source's row variable.
+    if row_label(in ck, arg) != 0 {
+        return true;
+    }
+    let first = ck.ctx.types.node(arg);
+    if first.kind != TyKind::Row {
+        return false;
+    }
+    let row = ck.ctx.types.row(first.r2);
+    row.n == 0 && row.tail != 0
+}
+
+fn maybe_invalid_type(inout ck: Ck, input_types: u64, numeric_ok: bool) -> bool {
     let k = ck.ctx.world.k;
     let generics = generic_names(in ck);
     // The profile of an `Isa[P]` row entry is not read as a type either.
@@ -728,6 +772,10 @@ fn maybe_invalid_type(inout ck: Ck, input_types: u64) -> bool {
         if contains32(in lanes, wrapping_u32(t)) || contains32(in profiles, wrapping_u32(t)) {
             continue;
         }
+        // A lane count the source writes only where its shape is checked.
+        if numeric_ok && node.n == 0 && numeric_name(in ck, node.name) {
+            continue;
+        }
         let lane = vector_lane(in ck, wrapping_u32(t));
         if lane != NONE32 {
             if !vector_shape_valid(in ck, wrapping_u32(t), lane) {
@@ -741,17 +789,6 @@ fn maybe_invalid_type(inout ck: Ck, input_types: u64) -> bool {
             let decl = ck.ctx.world.adt(adt);
             if widen_u64(decl.gn) != widen_u64(node.n) {
                 return true;
-            }
-            // `generic_bounds` (E0205) of a bounded or row generic.
-            for j in 0..widen_u64(decl.gn) {
-                let g = ck.ctx.world.generic(wrapping_add(widen_u64(decl.ga), j));
-                // A row generic takes a row (an effect-row argument of a
-                // different kind is E0205); a type generic takes no row.
-                let arg = u32_at(in ck.ctx.types.items, wrapping_add(widen_u64(node.a), j));
-                let is_row = ck.ctx.types.node(arg).kind == TyKind::Row;
-                if g.row != is_row || (!g.row && g.bound < TyMode::Linear) {
-                    return true;
-                }
             }
             continue;
         }
@@ -775,6 +812,18 @@ fn maybe_invalid_type(inout ck: Ck, input_types: u64) -> bool {
                 return true;
             }
             continue;
+        }
+        // `regions::validate_type` (E0797): the arity of a region handle, a
+        // capability named by a bare label, and no second region argument
+        // of `TiledSeq`.
+        if name == k.region_box || name == k.watermark {
+            if !valid_region_handle(in ck, wrapping_u32(t)) {
+                return true;
+            }
+            continue;
+        }
+        if name == k.tiled_seq && node.n != 1 {
+            return true;
         }
         let builtin = name == k.dyn_
             || name == k.region_box
@@ -1266,7 +1315,10 @@ fn checked_typed(in source: Str, in a: Ast, plain: bool, inout d: Diags) -> Chun
     // A world with no diagnostics yet is clean only once the guards below
     // pass too: the checks after them are `post_checks_from_source`'s.
     let clean = d.rows.len() == 0;
-    if maybe_invalid_type(inout ck, input_types) {
+    if maybe_invalid_type(inout ck, input_types, !stray_numeric_type(in a)) {
+        return reason_text(in REASON_UNKNOWN_TYPE);
+    }
+    if maybe_exceeds_bounds(inout ck, input_types, in generic_names(in ck)) {
         return reason_text(in REASON_UNKNOWN_TYPE);
     }
     if unscoped_generic(inout ck, in source, in a) {

@@ -5,10 +5,11 @@
 // every declaration of it.
 
 use @vesper/ast::{
-    Ast, AdtNode, ConfNode, EffectDeclNode, EffectsNode, FnNode, GenericNode, ImplNode, ItemNode,
-    TraitNode, TypeNode, list_at, list_len, none
+    Ast, AdtNode, ConfNode, EffectDeclNode, EffectNode, EffectsNode, FnNode, GenericNode, ImplNode,
+    ItemNode, TraitNode, TypeNode, expr_at, list_at, list_len, none, type_at
 };
 use @vesper/check-core-typing::exprs::{Ck};
+use @vesper/check-core-typing::regions::{region_active};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper/check-collect::{name_text};
 
@@ -21,8 +22,27 @@ const ITEM_EFFECT: u8 = 3;
 const ITEM_IMPL: u8 = 4;
 const ITEM_TRAIT: u8 = 5;
 const ITEM_CONFORMANCE: u8 = 6;
-// `Type::Named` of the AST.
+// `Type::Named` and `Type::Row` of the AST.
 const TYPE_NAMED: u8 = 1;
+const TYPE_ROW: u8 = 4;
+// `ExprKind::Name`, `ExprKind::Call` and `ExprKind::Handle` of the AST.
+const EXPR_NAME: u8 = 2;
+const EXPR_CALL: u8 = 6;
+const EXPR_HANDLE: u8 = 16;
+// The region capability types and effect (`regions::BOX_TYPE`,
+// `regions::WATERMARK_TYPE`, `regions::REGION_EFFECT`) and the reserved
+// vector namespaces.
+const REGION_BOX_TYPE: Str = "RegionBox";
+const WATERMARK_TYPE: Str = "Watermark";
+const REGION_EFFECT: Str = "Region";
+const VECTOR_NAMESPACE: Str = "Vec::";
+const MASK_NAMESPACE: Str = "Mask::";
+const VECTOR_TYPE: Str = "Vec";
+const MASK_TYPE: Str = "Mask";
+// A vector shape spelling `Vec[T, N]` and the explicit shape `[T, N]` of a
+// vector intrinsic call both have two type arguments, the lane count second.
+const SHAPE_ARGS: u64 = 2;
+const SHAPE_COUNT: u64 = 1;
 
 // The receiver type an impl, trait or conformance declares.
 const SELF_TYPE: Str = "Self";
@@ -300,7 +320,8 @@ fn used_outside(
     in source: Slice[u8],
     in word: Slice[u8],
     name: u32,
-    receiver: bool
+    receiver: bool,
+    label: bool
 ) -> bool {
     let mut at: u64 = 0;
     for guard in 0..source.len() {
@@ -345,7 +366,9 @@ fn used_outside(
             at = wrapping_add(k, 1);
         }
         if wrapping_sub(at, from) == word.len() && same_bytes(in source, from, in word) {
-            if !declared_at(in a, from, name, receiver) {
+            if !declared_at(in a, from, name, receiver)
+                && !(label && label_scoped(in a, from, name))
+            {
                 return true;
             }
         }
@@ -382,12 +405,23 @@ pub fn unscoped_generic(inout ck: Ck, in source: Str, in a: Ast) -> bool {
         }
     }
     let mut tails: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    // The row tails that are the region label of a `RegionBox[r, T]` or
+    // `Watermark[r]` (`regions::normalize` resolves them in scope).
+    let region_rows = region_label_rows(in a);
+    let mut labels: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for i in 0..a.effects.len() {
         let e = a.effects.get_or(
             idx_from_raw[EffectsNode](wrapping_u32(i)),
             EffectsNode { instances: 0, tail: none() }
         );
-        if e.tail != none() && !contains32(in tails, e.tail) {
+        if e.tail == none() {
+            continue;
+        }
+        if contains32(in region_rows, wrapping_u32(i)) {
+            if !contains32(in labels, e.tail) {
+                labels.push(e.tail);
+            }
+        } else if !contains32(in tails, e.tail) {
             tails.push(e.tail);
         }
     }
@@ -410,6 +444,21 @@ pub fn unscoped_generic(inout ck: Ck, in source: Str, in a: Ast) -> bool {
         match tails.try_get(i) {
             Option::Some(name) => {
                 if unscoped(inout ck, in a, in b, name, true) {
+                    return true;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    if labels.len() != 0 && !region_active(inout ck) {
+        return true;
+    }
+    for i in 0..labels.len() {
+        match labels.try_get(i) {
+            Option::Some(name) => {
+                let text = name_text(in a, name);
+                let word = text.as_bytes();
+                if used_outside(in a, in b, in word, name, false, true) {
                     return true;
                 }
             },
@@ -454,5 +503,138 @@ fn unscoped(inout ck: Ck, in a: Ast, in b: Slice[u8], name: u32, tail: bool) -> 
     }
     let self_word = SELF_TYPE.as_bytes();
     let receiver = !tail && word.len() == self_word.len() && same_bytes(in word, 0, in self_word);
-    used_outside(in a, in b, in word, name, receiver)
+    used_outside(in a, in b, in word, name, receiver, false)
+}
+
+fn effect_node(in a: Ast, i: u32) -> EffectNode {
+    a.effect_nodes
+        .get_or(idx_from_raw[EffectNode](i), EffectNode { label: none(), name: none(), args: 0 })
+}
+
+fn text_is(in a: Ast, sym: u32, in want: Str) -> bool {
+    if sym == none() {
+        return false;
+    }
+    let text = name_text(in a, sym);
+    let word = text.as_bytes();
+    same_word(in word, want)
+}
+
+fn text_starts(in a: Ast, sym: u32, in prefix: Str) -> bool {
+    if sym == none() {
+        return false;
+    }
+    let text = name_text(in a, sym);
+    let word = text.as_bytes();
+    let head = prefix.as_bytes();
+    word.len() >= head.len() && same_bytes(in word, 0, in head)
+}
+
+// The `Effects` nodes that are the first argument of a `RegionBox[r, T]` or
+// `Watermark[r]` spelled with a bare row variable `r`.
+fn region_label_rows(in a: Ast) -> ChunkSeq[u32] {
+    let mut rows: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..a.types.len() {
+        let t = type_at(in a, wrapping_u32(i));
+        if t.kind != TYPE_NAMED || list_len(in a, t.b) == 0 {
+            continue;
+        }
+        if !text_is(in a, t.a, REGION_BOX_TYPE) && !text_is(in a, t.a, WATERMARK_TYPE) {
+            continue;
+        }
+        let first = type_at(in a, list_at(in a, t.b, 0));
+        if first.kind != TYPE_ROW {
+            continue;
+        }
+        let e = a.effects.get_or(
+            idx_from_raw[EffectsNode](first.a),
+            EffectsNode { instances: 0, tail: none() }
+        );
+        if e.tail != none() && list_len(in a, e.instances) == 0 {
+            rows.push(first.a);
+        }
+    }
+    rows
+}
+
+// Whether the effect row `row` declares `name` as the label of a `Region`
+// capability (`eff [r: Region]`).
+fn row_declares_region(in a: Ast, row: u32, name: u32) -> bool {
+    if row == none() {
+        return false;
+    }
+    let e = a.effects
+        .get_or(idx_from_raw[EffectsNode](row), EffectsNode { instances: 0, tail: none() });
+    for j in 0..list_len(in a, e.instances) {
+        let eff = effect_node(in a, list_at(in a, e.instances, j));
+        if eff.label == name && text_is(in a, eff.name, REGION_EFFECT) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the source offset `at` is inside the scope of the region label
+// `name`: a function declaring `eff [name: Region]`, or a `region name`
+// block.
+fn label_scoped(in a: Ast, at: u64, name: u32) -> bool {
+    for i in 0..a.fns.len() {
+        let f = fn_at(in a, wrapping_u32(i));
+        if inside(at, f.start, f.end) && row_declares_region(in a, f.effects, name) {
+            return true;
+        }
+    }
+    for i in 0..a.exprs.len() {
+        let x = expr_at(in a, wrapping_u32(i));
+        if x.kind == EXPR_HANDLE && inside(at, x.start, x.end) {
+            let eff = effect_node(in a, x.a);
+            if eff.label == name && text_is(in a, eff.name, REGION_EFFECT) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether a lane count the source spells as a type is written anywhere but
+// as the count of a `Vec[T, N]` or `Mask[T, N]` spelling or the explicit
+// shape `[T, N]` of a call of a reserved vector path, whose shapes
+// `maybe_invalid_type` and core typing check. Such a number is an unknown
+// type (E0101).
+pub fn stray_numeric_type(in a: Ast) -> bool {
+    let mut shapes: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..a.types.len() {
+        let t = type_at(in a, wrapping_u32(i));
+        if t.kind == TYPE_NAMED
+            && list_len(in a, t.b) == SHAPE_ARGS
+            && (text_is(in a, t.a, VECTOR_TYPE) || text_is(in a, t.a, MASK_TYPE))
+        {
+            shapes.push(list_at(in a, t.b, SHAPE_COUNT));
+        }
+    }
+    for i in 0..a.exprs.len() {
+        let x = expr_at(in a, wrapping_u32(i));
+        if x.kind != EXPR_CALL || list_len(in a, x.b) != SHAPE_ARGS {
+            continue;
+        }
+        let callee = expr_at(in a, x.a);
+        if callee.kind == EXPR_NAME
+            && (text_starts(in a, callee.a, VECTOR_NAMESPACE)
+                || text_starts(in a, callee.a, MASK_NAMESPACE))
+        {
+            shapes.push(list_at(in a, x.b, SHAPE_COUNT));
+        }
+    }
+    for i in 0..a.types.len() {
+        let t = type_at(in a, wrapping_u32(i));
+        if t.kind != TYPE_NAMED || t.a == none() {
+            continue;
+        }
+        let text = name_text(in a, t.a);
+        let word = text.as_bytes();
+        if all_digits(in word) && !contains32(in shapes, wrapping_u32(i)) {
+            return true;
+        }
+    }
+    false
 }
