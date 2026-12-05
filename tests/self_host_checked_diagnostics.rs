@@ -3642,3 +3642,42 @@ fn abort_findings_match_rust_or_decline() {
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
+
+const CALLEE_FINDING_SOURCES: &[(&str, bool)] = &[
+    ("fn bad(sink f: fn @linear()) { f(); f(); }", true),
+    ("fn bad(sink f: fn @linear()) { f(); f(); f(); }", false),
+    (
+        "fn bad(sink f: fn @linear(), c: bool) { f(); if c { f(); } }",
+        false,
+    ),
+    (
+        "fn bad(sink f: fn @linear() -> i64) -> i64 { f() + f() }",
+        false,
+    ),
+];
+
+#[test]
+fn callee_findings_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, (source, answered)) in CALLEE_FINDING_SOURCES.iter().enumerate() {
+        let name = format!("callee finding {i}");
+        tally.compare(&name, source);
+        let rows = rust(source).expect(source);
+        assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+        let answer = vesper(source);
+        if *answered {
+            assert_eq!(answer, Answer::Rows(rows_of(&rows)), "{name}: {source}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?}"
+            );
+        }
+    }
+    tally.report("callee finding sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
