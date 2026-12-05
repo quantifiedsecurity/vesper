@@ -1,4 +1,4 @@
-//! Bounded source formatting with successful-only atomic replacement.
+//! Source formatting with successful-only atomic replacement.
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
@@ -6,8 +6,28 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use vesper_fmt::{FormatResult, Limits, format_recovery_source, format_source};
-const MAX_BYTES: u64 = 256 * 1024;
-const HELP: &str = "Usage: vesper fmt [PATH...] [--recovery] [--check] [--json]\n\nWith no PATH the current directory is formatted. Directories are walked for .ves files in sorted\norder without following symlinks, skipping hidden, target/ and bazel-* directories.\nFormat supported Vesper source and expression macros with a canonical 100-column ribbon.\nRecovery mode formats only complete functions and preserves damaged or opaque source bytes.\nCheck mode never writes and exits nonzero when formatting is needed.\nInputs are bounded to 256 KiB regular UTF-8 files without final symlinks.\nDefault mode rejects invalid/incomplete source; failures always leave input unchanged.\nToken/string/comment bytes are preserved; indivisible leaves may exceed 100 columns.\n";
+use vesper_syntax::lexer::HARD_TOKENS;
+/// The CLI sets no byte limit of its own: input and output are bounded only
+/// by memory and by the lexer's token ceiling ([`HARD_TOKENS`]), so any file
+/// the compiler can lex formats (#5718). The byte limits below are the 32-bit
+/// address space, which no formatter run reaches. The Vesper command layer
+/// (packages/vesper-cli-commands, `FMT_LIMIT_*`) uses the same values.
+const NO_BYTE_LIMIT: usize = u32::MAX as usize;
+/// Document nodes and work units scale with the token ceiling: the library
+/// defaults serve its 128k-token default, these serve all `HARD_TOKENS`.
+const CLI_MAX_DOC_NODES: usize = 4_000_000;
+const CLI_MAX_WORK: usize = 2 * 1024 * 1024 * 1024;
+fn cli_limits() -> Limits {
+    Limits {
+        max_input_bytes: NO_BYTE_LIMIT,
+        max_output_bytes: NO_BYTE_LIMIT,
+        max_tokens: HARD_TOKENS,
+        max_doc_nodes: CLI_MAX_DOC_NODES,
+        max_work: CLI_MAX_WORK,
+        ..Limits::default()
+    }
+}
+const HELP: &str = "Usage: vesper fmt [PATH...] [--recovery] [--check] [--json]\n\nWith no PATH the current directory is formatted. Directories are walked for .ves files in sorted\norder without following symlinks, skipping hidden, target/ and bazel-* directories.\nFormat supported Vesper source and expression macros with a canonical 100-column ribbon.\nRecovery mode formats only complete functions and preserves damaged or opaque source bytes.\nCheck mode never writes and exits nonzero when formatting is needed.\nInputs are regular UTF-8 files without final symlinks, with no size limit beyond memory and the lexer token ceiling.\nDefault mode rejects invalid/incomplete source; failures always leave input unchanged.\nToken/string/comment bytes are preserved; indivisible leaves may exceed 100 columns.\n";
 struct Input {
     text: String,
     metadata: fs::Metadata,
@@ -31,21 +51,13 @@ fn open_input(path: &Path) -> Result<Input, String> {
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(0x0020_0000);
     }
-    let file = options.open(path).map_err(|e| e.to_string())?;
+    let mut file = options.open(path).map_err(|e| e.to_string())?;
     let metadata = file.metadata().map_err(|e| e.to_string())?;
     if !metadata.is_file() {
         return Err("fmt requires a regular file".into());
     }
-    if metadata.len() > MAX_BYTES {
-        return Err("fmt input exceeds 256 KiB".into());
-    }
     let mut bytes = Vec::new();
-    file.take(MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err("fmt input exceeds 256 KiB".into());
-    }
+    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     let text = String::from_utf8(bytes).map_err(|_| "fmt input must be UTF-8")?;
     Ok(Input { text, metadata })
 }
@@ -193,7 +205,7 @@ pub(crate) fn format_text(
     recovery: bool,
 ) -> Result<(FormatResult, Option<usize>), String> {
     Ok(if recovery {
-        let partial = format_recovery_source(text, Limits::default())
+        let partial = format_recovery_source(text, cli_limits())
             .map_err(|e| format!("cannot format recovery source: {e}"))?;
         let count = partial.edits().len();
         (
@@ -205,8 +217,7 @@ pub(crate) fn format_text(
         )
     } else {
         (
-            format_source(text, Limits::default())
-                .map_err(|e| format!("cannot format source: {e}"))?,
+            format_source(text, cli_limits()).map_err(|e| format!("cannot format source: {e}"))?,
             None,
         )
     })

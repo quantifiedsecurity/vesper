@@ -584,13 +584,20 @@ fn cli() -> Result<(), String> {
         // path, whose errors carry offsets into the combined sources. On
         // failure, check it again through the Bridge lowering to report each
         // diagnostic at its own file and line.
-        if built.is_err()
+        if let Err(export_error) = &built
             && let (Some(p), Some(module)) = (&loaded, diagnostic_module)
             && let Some(ds) =
                 foreign_package_diagnostics(p, &module, &directives_source, target.as_deref())
         {
             package_diagnostics(p, &ds, json);
-            return Err(format!("{} semantic error(s)", ds.len()));
+            // The Bridge re-check runs on the unchecked module, so it can
+            // report a type it never computed (`unknown type`) instead of
+            // the failure the export path hit (a native body decline, #5717).
+            // Keep the export path's own message beside it.
+            return Err(format!(
+                "{} semantic error(s); the export path reported: {export_error}",
+                ds.len()
+            ));
         }
         return built;
     }

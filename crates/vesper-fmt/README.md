@@ -138,8 +138,8 @@ with `--check`, any noncanonical file.
 The explicit recovery flag selects the complete-declaration mode. JSON retains
 schema_version1, adds mode source/recovery, and includes the edit count in recovery
 mode. Check mode never writes and reports noncanonical
-source with nonzero exit. Regular UTF-8 input is bounded to 256 KiB; final
-symlinks/nonregular files are rejected. Success stages output with exclusive
+source with nonzero exit. Regular UTF-8 input has no size limit beyond memory and the lexer
+token ceiling (262,144 tokens); final symlinks/nonregular files are rejected. Success stages output with exclusive
 creation beside the destination, preserves file permissions, syncs the staging
 file, checks for observed source changes, then renames as the single commit.
 All returned precommit errors preserve the input. Cleanup attempts to remove

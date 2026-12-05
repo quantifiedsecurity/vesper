@@ -2,7 +2,7 @@
 // the options, the single-file and workspace runs, the directory walk, one
 // file's bounded no-follow read, the checked atomic replace, the status
 // lines and the JSON reports are here. The formatter is @vesper/fmt
-// (`fmt_commands::format_text` with `Limits::default()`).
+// (`fmt_commands::format_text` with `cli_limits()`).
 use @vesper/driver::{Args, args_count, eq};
 use @vesper-std/env::{os, os_windows};
 use @vesper-std/fs::{
@@ -22,8 +22,9 @@ use super::{
 
 const FMT_MAX_WALK_ENTRIES: u64 = 200000;
 const FMT_STATS: u64 = 5;
-// `MAX_BYTES`: the largest input.
-const FMT_MAX_BYTES: u64 = 262144;
+// The CLI sets no byte limit of its own (#5718): reads and the formatter's
+// byte limits are the 32-bit address space, as `fmt_commands::NO_BYTE_LIMIT`.
+const FMT_NO_BYTE_LIMIT: u64 = 4294967295;
 
 // `format_one` statuses.
 fn fmt_unchanged() -> u32 {
@@ -64,7 +65,7 @@ fn stat_edits() -> u64 {
 }
 
 fn fmt_help() -> Str {
-    "Usage: vesper fmt [PATH...] [--recovery | --proof-comments] [--check] [--json]\n\nWith no PATH the current directory is formatted. Directories are walked for .ves files in sorted\norder without following symlinks, skipping hidden, target/ and bazel-* directories.\nFormat supported Vesper source and expression macros with a canonical 100-column ribbon.\nRecovery mode formats only complete functions and preserves damaged or opaque source bytes.\nProof-comment mode formats standalone // @verify clauses and wraps long expressions with an indented // @verify continuation.\nCheck mode never writes and exits nonzero when formatting is needed.\nInputs are bounded to 256 KiB regular UTF-8 files without final symlinks.\nDefault mode rejects invalid/incomplete source; failures always leave input unchanged.\nToken/string/comment bytes are preserved; indivisible leaves may exceed 100 columns.\n"
+    "Usage: vesper fmt [PATH...] [--recovery | --proof-comments] [--check] [--json]\n\nWith no PATH the current directory is formatted. Directories are walked for .ves files in sorted\norder without following symlinks, skipping hidden, target/ and bazel-* directories.\nFormat supported Vesper source and expression macros with a canonical 100-column ribbon.\nRecovery mode formats only complete functions and preserves damaged or opaque source bytes.\nProof-comment mode formats standalone // @verify clauses and wraps long expressions with an indented // @verify continuation.\nCheck mode never writes and exits nonzero when formatting is needed.\nInputs are regular UTF-8 files without final symlinks, with no size limit beyond memory and the lexer token ceiling.\nDefault mode rejects invalid/incomplete source; failures always leave input unchanged.\nToken/string/comment bytes are preserved; indivisible leaves may exceed 100 columns.\n"
 }
 
 // A list of paths in one byte arena: path `i` is `bytes[start(i)..ends[i]]`.
@@ -469,7 +470,6 @@ copy struct FmtStop {
 const FMT_IO: u32 = 0;
 const FMT_NOT_FILE_NOFOLLOW: u32 = 1;
 const FMT_NOT_FILE: u32 = 2;
-const FMT_TOO_BIG: u32 = 3;
 const FMT_NOT_UTF8: u32 = 4;
 const FMT_CHANGED: u32 = 5;
 const FMT_FORMATTER: u32 = 6;
@@ -495,7 +495,7 @@ fn fmt_io(e: IoError) -> FmtStop {
 }
 
 // `fmt_commands::open_input`: the regular UTF-8 file at `path`, read
-// without following a final symbolic link, at most 256 KiB.
+// without following a final symbolic link.
 fn fmt_open(in path: Slice[u8]) -> Opened eff [Ffi[StdFs], Fail[FmtStop]] {
     let kind = handle Fail[IoError] in {
         symlink_metadata_path(in path).kind
@@ -507,16 +507,13 @@ fn fmt_open(in path: Slice[u8]) -> Opened eff [Ffi[StdFs], Fail[FmtStop]] {
         return Fail::raise(fmt_stop(FMT_NOT_FILE_NOFOLLOW));
     }
     let opened = handle Fail[IoError] in {
-        read_nofollow_limit(in path, wrapping_add(FMT_MAX_BYTES, 1))
+        read_nofollow_limit(in path, FMT_NO_BYTE_LIMIT)
     } with {
         return v => v,
         raise(e, _) => Fail::raise(fmt_io(e)),
     };
     if !opened.id.regular {
         return Fail::raise(fmt_stop(FMT_NOT_FILE));
-    }
-    if opened.id.size > FMT_MAX_BYTES || opened.bytes.len() > FMT_MAX_BYTES {
-        return Fail::raise(fmt_stop(FMT_TOO_BIG));
     }
     match String::from_utf8(in opened.bytes.as_slice()) {
         Option::Some(_) => {},
@@ -525,13 +522,14 @@ fn fmt_open(in path: Slice[u8]) -> Opened eff [Ffi[StdFs], Fail[FmtStop]] {
     opened
 }
 
-// `Limits::default()` of vesper_fmt.
-const FMT_LIMIT_INPUT: u64 = 1048576;
-const FMT_LIMIT_OUTPUT: u64 = 4194304;
-const FMT_LIMIT_TOKENS: u64 = 131072;
-const FMT_LIMIT_NODES: u64 = 1000000;
+// `fmt_commands::cli_limits()`: the library's defaults with no byte limit,
+// the lexer's token ceiling and nodes and work scaled to it.
+const FMT_LIMIT_INPUT: u64 = 4294967295;
+const FMT_LIMIT_OUTPUT: u64 = 4294967295;
+const FMT_LIMIT_TOKENS: u64 = 262144;
+const FMT_LIMIT_NODES: u64 = 4000000;
 const FMT_LIMIT_DEPTH: u64 = 24;
-const FMT_LIMIT_WORK: u64 = 536870912;
+const FMT_LIMIT_WORK: u64 = 2147483648;
 
 // `recovery_edits`' words per edit: start, end and replacement length.
 const RECOVERY_EDIT_WORDS: u64 = 3;
@@ -759,8 +757,6 @@ fn fmt_message(inout r#out: ChunkSeq[u8], stop: FmtStop) eff [Ffi[StdFs]] {
         r#out.extend(in "fmt requires a regular file without final symlinks".as_bytes());
     } else if code == FMT_NOT_FILE {
         r#out.extend(in "fmt requires a regular file".as_bytes());
-    } else if code == FMT_TOO_BIG {
-        r#out.extend(in "fmt input exceeds 256 KiB".as_bytes());
     } else if code == FMT_NOT_UTF8 {
         r#out.extend(in "fmt input must be UTF-8".as_bytes());
     } else if code == FMT_CHANGED {

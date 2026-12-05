@@ -25,14 +25,21 @@ def _wasmtime(ctx: TaskContext, root: str, cwd: str) -> str:
         return binary
     bazel = ctx.std.process.which("bazel") or ctx.std.process.which("bazelisk")
     if bazel:
-        built = capture(ctx, bazel, ["build", _TARGET], root)
+        # The cquery must use the build's flags: another configuration names an output that was never built.
+        flags = (ctx.std.env.var("BAZEL_FLAGS") or "").split()
+        # The CI flags build remotely and may download nothing; Wasmtime must exist on this machine.
+        built = capture(ctx, bazel, ["build"] + flags + ["--remote_download_toplevel", _TARGET], root)
         ctx.std.io.stderr.write(built)
-        queried = command(ctx, bazel, ["cquery", "--output=files", _TARGET], root).stdout("piped").stderr("null").spawn().wait_with_output()
+        queried = command(ctx, bazel, ["cquery"] + flags + ["--output=files", _TARGET], root).stdout("piped").stderr("null").spawn().wait_with_output()
         outputs = queried.stdout.splitlines()
         if queried.status.success and outputs:
             candidate = root_path(root, outputs[0])
-            if _executable(ctx, candidate):
+            # The output can be a symlink or lack its executable bit, which a file-type check rejects, so existence is enough.
+            if ctx.std.fs.exists(candidate):
                 return candidate
+            ctx.std.io.stderr.write("bazel named %s for %s, but it does not exist\n" % (candidate, _TARGET))
+        else:
+            ctx.std.io.stderr.write("bazel cquery found no output for %s\n" % _TARGET)
     external = root + "/bazel-bin/external"
     directories = sorted([entry.path for entry in ctx.std.fs.try_read_dir(external) if entry.path.startswith("+wasmtime+wasmtime_")])
     for executable in ["wasmtime.exe", "wasmtime"]:

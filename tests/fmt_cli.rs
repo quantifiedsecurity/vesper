@@ -69,7 +69,7 @@ fn check_is_read_only_then_format_is_atomic_and_idempotent() {
     f.unchanged(&formatted);
 }
 #[test]
-fn syntax_utf8_macro_and_input_budget_fail_without_any_writes() {
+fn syntax_utf8_and_macro_failures_make_no_writes() {
     let f = Fixture::new();
     for source in [
         b"fn main(){let x=".as_slice(),
@@ -85,10 +85,24 @@ fn syntax_utf8_macro_and_input_budget_fail_without_any_writes() {
     f.write(deep.as_bytes());
     assert!(!f.run(&[]));
     f.unchanged(deep.as_bytes());
-    let large = vec![b' '; 256 * 1024 + 1];
-    f.write(&large);
-    assert!(!f.run(&[]));
-    f.unchanged(&large);
+}
+/// The CLI has no size limit of its own (#5718): a source above the old
+/// 256 KiB cap formats, and formats again to the same bytes.
+#[test]
+fn input_above_256_kib_formats() {
+    const OLD_CAP: usize = 256 * 1024;
+    let f = Fixture::new();
+    let source = format!(
+        "const BLOB: Str = \"{}\";\nfn main( )->u64{{1}}",
+        "x".repeat(OLD_CAP + 1)
+    );
+    f.write(source.as_bytes());
+    assert!(f.run(&[]));
+    let formatted = fs::read(f.file()).unwrap();
+    assert!(formatted.len() > OLD_CAP);
+    assert_ne!(formatted, source.as_bytes());
+    assert!(f.run(&["--check"]));
+    assert_eq!(fs::read(f.file()).unwrap(), formatted);
 }
 #[test]
 fn options_and_missing_files_fail() {

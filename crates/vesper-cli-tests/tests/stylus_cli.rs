@@ -102,7 +102,7 @@ impl Drop for Fixture {
     }
 }
 #[test]
-fn malformed_unsupported_and_resource_failures_leave_inputs_unchanged() {
+fn malformed_and_unsupported_failures_leave_inputs_unchanged() {
     for source in [
         b"fn main(){/* unclosed".as_slice(),
         b"fn main(){\xff}",
@@ -112,12 +112,6 @@ fn malformed_unsupported_and_resource_failures_leave_inputs_unchanged() {
         let f = Fixture::new(source);
         assert!(!f.fmt(&["--json"]).status.success());
         f.unchanged(source);
-    }
-    let large = vec![b' '; 256 * 1024 + 1];
-    let f = Fixture::new(&large);
-    for flags in [&["--json"][..], &["--recovery", "--json"][..]] {
-        assert!(!f.fmt(flags).status.success());
-        f.unchanged(&large);
     }
     let f = Fixture::new(b"fn main(){42}");
     assert!(!f.fmt(&["--unknown"]).status.success());
