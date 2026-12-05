@@ -104,6 +104,14 @@ impl<'a> Arena<'a> {
 
 /// Decodes the stream of `parse_words(source)`.
 pub fn decode(source: &str, words: &[u64]) -> Parse {
+    decode_for(source, words, false)
+}
+
+/// Decodes the stream of `parse_words_tests(source)` when `include_tests`
+/// (`parser::parse_for_tests`), else of `parse_words(source)`. A parse
+/// Rust finishes (syntax errors, generators) is Rust's parse of the same
+/// mode.
+pub fn decode_for(source: &str, words: &[u64], include_tests: bool) -> Parse {
     let mut r = Words { w: words, at: 0 };
     let format = r.next();
     assert_eq!(format, FORMAT, "vesper-hybrid: parse_words format");
@@ -148,7 +156,11 @@ pub fn decode(source: &str, words: &[u64]) -> Parse {
     };
     assert_eq!(r.at, words.len(), "vesper-hybrid: trailing parse words");
     if !diagnostics.is_empty() || uses_vesper_generator_lowering(&module) {
-        return vesper_syntax::parser::rust_parse(source);
+        return if include_tests {
+            vesper_syntax::parser::parse_for_tests(source)
+        } else {
+            vesper_syntax::parser::rust_parse(source)
+        };
     }
     Parse {
         constants: ConstantDecl::from_adapters(&module),

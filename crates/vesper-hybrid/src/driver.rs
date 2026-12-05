@@ -732,7 +732,8 @@ pub mod host {
         PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         with_session(PANIC, |s| {
             match panic::catch_unwind(AssertUnwindSafe(|| {
-                let parsed = crate::vesper_hybrid::driver_parse(&s.original, words);
+                let parsed =
+                    crate::vesper_hybrid::driver_parse(&s.original, words, s.o.include_tests);
                 let n = count(parsed.diagnostics.len());
                 s.source = s.original.clone();
                 s.source_map = Vec::new();
@@ -774,7 +775,8 @@ pub mod host {
                     s.text = b"driver: the sugar expansion expands nothing".to_vec();
                     return FAIL;
                 };
-                let mut parsed = crate::vesper_hybrid::driver_parse(&expanded.source, words);
+                let mut parsed =
+                    crate::vesper_hybrid::driver_parse(&expanded.source, words, s.o.include_tests);
                 let n = count(parsed.diagnostics.len());
                 parsed.module.sugar_origins = expanded.regions;
                 s.source_map = expanded

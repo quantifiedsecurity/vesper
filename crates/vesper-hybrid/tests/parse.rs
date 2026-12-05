@@ -40,7 +40,7 @@ fn compare(source: &str) -> Option<String> {
 /// [`compare`] with test blocks parsed: `parse_words_tests` against
 /// `parser::parse_for_tests` (`--include-tests`).
 fn compare_tests(source: &str) -> Option<String> {
-    let vesper = parse_words::decode(source, &binding::parse_words_tests(source));
+    let vesper = parse_words::decode_for(source, &binding::parse_words_tests(source), true);
     differ(parser::parse_for_tests(source), vesper)
 }
 

@@ -59,18 +59,28 @@ pub(crate) fn driver_parse_begin() {
 /// A parse the Vesper driver ran (`packages/vesper-driver-front/src/front.ves`), read
 /// back from its `parse_words` stream like the parse swap's; its Vesper
 /// time runs from `driver_parse_begin`.
-pub(crate) fn driver_parse(source: &str, words: &[u64]) -> vesper_syntax::parser::Parse {
+pub(crate) fn driver_parse(
+    source: &str,
+    words: &[u64],
+    include_tests: bool,
+) -> vesper_syntax::parser::Parse {
     PARSE_CALLS.fetch_add(1, Relaxed);
     if let Some(start) = DRIVER_PARSE_START.with(|t| t.take()) {
         COST.vesper
             .fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
     }
     let timer = stats::Timer::start();
-    let parsed = parse_words::decode(source, words);
+    let parsed = parse_words::decode_for(source, words, include_tests);
     timer.lap(&COST.decode);
     COST.call(
         false,
-        || vesper_syntax::parser::rust_parse(source),
+        || {
+            if include_tests {
+                vesper_syntax::parser::parse_for_tests(source)
+            } else {
+                vesper_syntax::parser::rust_parse(source)
+            }
+        },
         |rust| *rust == parsed,
     );
     parsed
