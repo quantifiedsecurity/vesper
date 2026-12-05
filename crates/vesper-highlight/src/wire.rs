@@ -42,6 +42,13 @@ impl ChromaTokenSpanWire {
         }
         let byte_start = u32::try_from(span.start).map_err(|_| overflow.clone())?;
         let byte_len = u32::try_from(span.end - span.start).map_err(|_| overflow.clone())?;
+        #[cfg(vesper_port)]
+        {
+            if crate::port::wire_checked_add_u32(byte_start, byte_len) == u64::MAX {
+                return Err(overflow);
+            }
+        }
+        #[cfg(not(vesper_port))]
         byte_start.checked_add(byte_len).ok_or(overflow)?;
         Ok(Self {
             byte_start,

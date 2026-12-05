@@ -18,14 +18,18 @@ impl Abi for crate::port::Refused {
 const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<crate::port::Refused as Abi>::WORDS == 1);
 const _: () = assert!(<u32 as Abi>::WORDS == 1);
+const _: () = assert!(<u64 as Abi>::WORDS == 1);
 
 unsafe extern "C" {
     fn vesper_highlight_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_highlight_seq_free(seq: i64) -> i64;
     fn vesper_highlight_live_allocations() -> i64;
     fn vesper_highlight_color_channels_hex(r: i64, g: i64, b: i64) -> i64;
+    fn vesper_highlight_css_hex6(hex: i64, dst: *mut u64) -> i64;
+    fn vesper_highlight_html_count_lines(src: *mut u64) -> i64;
     fn vesper_highlight_tier0(source: *mut u64, fail: *mut u64) -> i64;
     fn vesper_highlight_tier0_tokens(source: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_highlight_wire_checked_add_u32(a: i64, b: i64) -> i64;
     fn vesper_highlight_wire_decode(src: *mut u64, out_u32: *mut u64) -> i64;
     fn vesper_highlight_wire_encode(byte_start: i64, byte_len: i64, token_class: i64, semantic_flags: i64, hover_sym_id: i64, dst: *mut u64) -> i64;
 }
@@ -49,6 +53,24 @@ pub fn color_channels_hex(r: u8, g: u8, b: u8) -> u32 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_highlight_color_channels_hex(r as i64, g as i64, b as i64) };
     raw as u32
+}
+
+/// Calls `css_hex6` of the Vesper library `highlight` (`vesper_highlight_css_hex6`).
+pub fn css_hex6(hex: u32, dst: &mut [u8]) -> bool {
+    // SAFETY: `vesper_highlight_css_hex6` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_highlight_css_hex6(hex as i64, view_dst) });
+    raw != 0
+}
+
+/// Calls `html_count_lines` of the Vesper library `highlight` (`vesper_highlight_html_count_lines`).
+pub fn html_count_lines(src: &[u8]) -> u64 {
+    // SAFETY: `vesper_highlight_html_count_lines` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(src, |view_src| unsafe { vesper_highlight_html_count_lines(view_src) });
+    raw as u64
 }
 
 /// Calls `tier0` of the Vesper library `highlight` (`vesper_highlight_tier0`).
@@ -77,6 +99,15 @@ pub fn tier0_tokens(source: &str) -> Result<Vec<u64>, crate::port::Refused> {
         1 => Err(<crate::port::Refused as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_highlight_tier0_tokens"),
     }
+}
+
+/// Calls `wire_checked_add_u32` of the Vesper library `highlight` (`vesper_highlight_wire_checked_add_u32`).
+pub fn wire_checked_add_u32(a: u32, b: u32) -> u64 {
+    // SAFETY: `vesper_highlight_wire_checked_add_u32` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_highlight_wire_checked_add_u32(a as i64, b as i64) };
+    raw as u64
 }
 
 /// Calls `wire_decode` of the Vesper library `highlight` (`vesper_highlight_wire_decode`).

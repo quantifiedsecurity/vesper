@@ -57,11 +57,21 @@ fn vars(p: &ChromaPalette, out: &mut String) {
 }
 
 pub(crate) fn hex6(hex: u32) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    (0..6)
-        .rev()
-        .map(|i| DIGITS[((hex >> (i * 4)) & 0xF) as usize] as char)
-        .collect()
+    #[cfg(vesper_port)]
+    {
+        let mut buf = [0u8; 6];
+        let ok = crate::port::css_hex6(hex, &mut buf);
+        debug_assert!(ok);
+        String::from_utf8(buf.to_vec()).expect("ascii hex")
+    }
+    #[cfg(not(vesper_port))]
+    {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        (0..6)
+            .rev()
+            .map(|i| DIGITS[((hex >> (i * 4)) & 0xF) as usize] as char)
+            .collect()
+    }
 }
 
 /// The complete stylesheet.

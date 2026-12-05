@@ -62,14 +62,20 @@ fn write_segment(segment: &str, terminator: Option<u8>, is_crlf: bool, out: &mut
 /// Renders a `<pre class="vc">` block. `src` must be the text `h` was
 /// computed from.
 pub fn render(src: &str, h: &Highlight, opts: &HtmlOptions) -> String {
-    let mut lines = 1usize;
-    let mut previous_cr = false;
-    for byte in src.bytes() {
-        if byte == b'\r' || (byte == b'\n' && !previous_cr) {
-            lines += 1;
+    #[cfg(vesper_port)]
+    let lines = crate::port::html_count_lines(src.as_bytes()) as usize;
+    #[cfg(not(vesper_port))]
+    let lines = {
+        let mut lines = 1usize;
+        let mut previous_cr = false;
+        for byte in src.bytes() {
+            if byte == b'\r' || (byte == b'\n' && !previous_cr) {
+                lines += 1;
+            }
+            previous_cr = byte == b'\r';
         }
-        previous_cr = byte == b'\r';
-    }
+        lines
+    };
     let width = lines.to_string().len();
     let mut out = String::with_capacity(src.len() * 4 + 64);
     out.push_str("<pre class=\"vc\"");
