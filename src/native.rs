@@ -387,20 +387,64 @@ fn nested_locals_of(
     }
     all
 }
-/// The locals of the nested graph each of its calls sits in, by instruction.
-type NestedOwners<'a> = BTreeMap<*const crate::ir::Instruction, &'a BTreeMap<String, Type>>;
-/// The calls of the nested graphs of graph `f`'s handlers (#2657), as the
-/// body hook's request lists them after the body's own: at each
-/// `Op::Handle` in block and instruction order, the calls of its nested
-/// graphs (`handle_calls`).
+/// How many graphs deep the walk inlines one callee into another
+/// (`call_function_into`), and the body hook's call listing follows them.
+const MAX_INLINE_DEPTH: usize = 64;
+/// The locals of the nested graph each of its calls sits in, by instruction,
+/// and whether that graph is an inlined callee's (its calls see only its own
+/// locals and no generic substitution, not the enclosing body's).
+type NestedOwners<'a> = BTreeMap<*const crate::ir::Instruction, (&'a BTreeMap<String, Type>, bool)>;
+/// The calls of the nested graphs of graph `f`'s handlers (#2657) and of the
+/// callees it inlines (#5717), as the body hook's request lists them after the
+/// body's own: at each `Op::Handle` or inlined `Op::Call` in block and
+/// instruction order, the calls of its nested graphs (`handle_calls`,
+/// `inline_calls`).
 fn nested_calls<'a>(
+    world: &World,
     program: &'a crate::ir::Program,
     f: &'a crate::ir::FunctionIr,
     out: &mut Vec<&'a crate::ir::Instruction>,
     owners: &mut NestedOwners<'a>,
 ) {
     for inst in f.blocks.iter().flat_map(|b| &b.instructions) {
-        handle_calls(program, inst, out, owners);
+        handle_calls(world, program, inst, 0, out, owners);
+        inline_calls(world, program, inst, 0, out, owners);
+    }
+}
+/// The IR graph of the callee of `inst` when the body hook plans it inline
+/// (#5717): a generic-free callee with an [`inline_fail_row`], which the Rust
+/// walk expands in its caller (`call_function_into`).
+fn inlined_graph<'a>(
+    world: &World,
+    program: &'a crate::ir::Program,
+    inst: &crate::ir::Instruction,
+) -> Option<&'a crate::ir::FunctionIr> {
+    let crate::ir::Op::Call {
+        callee,
+        capability: None,
+        ..
+    } = &inst.op
+    else {
+        return None;
+    };
+    let source = world.functions.get(callee)?;
+    (source.generics.is_empty() && inline_fail_row(world, source))
+        .then(|| program.functions.get(callee))?
+}
+/// The calls of the graph `inst` inlines, when it is a call the body hook
+/// plans inline: its graph's calls (`graph_calls`).
+fn inline_calls<'a>(
+    world: &World,
+    program: &'a crate::ir::Program,
+    inst: &'a crate::ir::Instruction,
+    depth: usize,
+    out: &mut Vec<&'a crate::ir::Instruction>,
+    owners: &mut NestedOwners<'a>,
+) {
+    if depth < MAX_INLINE_DEPTH
+        && let Some(g) = inlined_graph(world, program, inst)
+    {
+        graph_calls(world, program, g, depth + 1, true, out, owners);
     }
 }
 /// The calls of the nested graphs of `op` when it is an `Op::Handle`: its
@@ -408,8 +452,10 @@ fn nested_calls<'a>(
 /// order (the nested graphs the walk emits there, `ir::nested_name`), each
 /// graph's calls as `graph_calls` lists them.
 fn handle_calls<'a>(
+    world: &World,
     program: &'a crate::ir::Program,
     inst: &'a crate::ir::Instruction,
+    depth: usize,
     out: &mut Vec<&'a crate::ir::Instruction>,
     owners: &mut NestedOwners<'a>,
 ) {
@@ -427,7 +473,7 @@ fn handle_calls<'a>(
             );
         for name in nested {
             if let Some(g) = program.functions.get(&name) {
-                graph_calls(program, g, out, owners);
+                graph_calls(world, program, g, depth, false, out, owners);
             }
         }
     }
@@ -449,21 +495,26 @@ fn nested_alias_locals(body: &crate::ir::FunctionIr) -> BTreeMap<String, Type> {
     locals
 }
 /// The calls of nested graph `f`: each `Op::Call` in block and instruction
-/// order, and at each `Op::Handle` its nested graphs' calls
-/// (`handle_calls`).
+/// order, after an inlined one the calls of the graph it inlines
+/// (`inline_calls`), and at each `Op::Handle` its nested graphs' calls
+/// (`handle_calls`). `inlined` is whether `f` is an inlined callee's graph.
 fn graph_calls<'a>(
+    world: &World,
     program: &'a crate::ir::Program,
     f: &'a crate::ir::FunctionIr,
+    depth: usize,
+    inlined: bool,
     out: &mut Vec<&'a crate::ir::Instruction>,
     owners: &mut NestedOwners<'a>,
 ) {
     for inst in f.blocks.iter().flat_map(|b| &b.instructions) {
         match &inst.op {
             crate::ir::Op::Call { .. } => {
-                owners.insert(std::ptr::from_ref(inst), &f.locals);
+                owners.insert(std::ptr::from_ref(inst), (&f.locals, inlined));
                 out.push(inst);
+                inline_calls(world, program, inst, depth, out, owners);
             }
-            _ => handle_calls(program, inst, out, owners),
+            _ => handle_calls(world, program, inst, depth, out, owners),
         }
     }
 }
@@ -3998,7 +4049,7 @@ impl<M: Module> Codegen<'_, '_, M> {
         let tail = std::mem::take(&mut self.tail_call);
         let normalized = crate::numeric::default_type(ty);
         let ty = &normalized;
-        if self.inline_depth >= 64 {
+        if self.inline_depth >= MAX_INLINE_DEPTH {
             return Err("recursive closure specialization exceeds 64 inline frames".into());
         }
         let Type::Function { result, params, .. } = ty else {
@@ -4445,18 +4496,22 @@ impl<M: Module> Codegen<'_, '_, M> {
             PatternKind::Literal(_) | PatternKind::Range { .. } => Ok(()),
         }
     }
-    /// The word of a call to a callee with an [`inline_fail_row`]: the
-    /// Rust walk expands it in the caller (`call_function_into`'s
+    /// The word of a call to a callee with an [`inline_fail_row`]: the Rust
+    /// walk expands it in the caller (`call_function_into`'s
     /// `specialized_function` branch), so the word is only
     /// [`crate::codegen_swap::body::INLINE_CALL`], and the callee is found by
-    /// its name in the call instruction. Only the first shape has one: a
-    /// generic-free callee of scalar `in` parameters and a scalar result.
+    /// its name in the call instruction. Only these shapes have one: a
+    /// generic-free callee of a scalar result whose parameters are scalars
+    /// taken `in` or slices lent `inout`, from a whole local or a view with no
+    /// place (`call_function_into` passes the address of the slice's value).
     /// `None` for any other call, which leaves the body to the Rust walk.
     fn inline_call_word(
         &self,
         callee: &str,
         source: &Function,
+        args: &[crate::ir::Argument],
         span: &crate::ast::Span,
+        locals: &BTreeMap<String, Type>,
     ) -> Option<u64> {
         if self.world.dyn_objects.stubs.contains_key(callee)
             || self.world.dyn_objects.params.contains_key(callee)
@@ -4478,11 +4533,27 @@ impl<M: Module> Codegen<'_, '_, M> {
                 && Layout::of(self.world, t).is_ok_and(|l| !l.aggregate())
                 && scalar(t, &[]).is_ok()
         };
+        let lent_slice = |a: &crate::ir::Argument, p: &Param| {
+            p.pass == Pass::Inout
+                && a.pass == Pass::Inout
+                && crate::seq::is_slice_type(&p.ty)
+                && match &a.place {
+                    None => true,
+                    Some(place) => place.path.is_empty() && locals.contains_key(&place.root),
+                }
+        };
+        // A slice taken `in` is the address of its value, as `plain_call` passes it.
+        let viewed_slice = |a: &crate::ir::Argument, p: &Param| {
+            p.pass == Pass::In && a.pass == Pass::In && crate::seq::is_slice_type(&p.ty)
+        };
         (specialized_function(self.world, &f)
             && scalar_type(&f.result)
-            && f.params
-                .iter()
-                .all(|p| p.pass == Pass::In && scalar_type(&p.ty)))
+            && args.len() == f.params.len()
+            && f.params.iter().zip(args).all(|(p, a)| {
+                (p.pass == Pass::In && a.pass == Pass::In && scalar_type(&p.ty))
+                    || lent_slice(a, p)
+                    || viewed_slice(a, p)
+            }))
         .then_some(crate::codegen_swap::body::INLINE_CALL)
     }
     /// The callee of an `Op::Call` that `call_function_into` lowers to one
@@ -4527,7 +4598,7 @@ impl<M: Module> Codegen<'_, '_, M> {
             return None;
         }
         if inline_row {
-            return self.inline_call_word(callee, source, span);
+            return self.inline_call_word(callee, source, args, span, locals);
         }
         // The callee may borrow scalar locals `inout` (#2563): each such
         // argument is a whole local, passed by its address (a scratch word
@@ -4865,7 +4936,7 @@ impl<M: Module> Codegen<'_, '_, M> {
             .collect::<Vec<_>>();
         let own = graph_ops.len();
         let mut owners = NestedOwners::new();
-        nested_calls(self.program, body, &mut graph_ops, &mut owners);
+        nested_calls(self.world, self.program, body, &mut graph_ops, &mut owners);
         let nested = graph_ops.len() - own;
         // A handler's nested graph names the body's locals by the aliases
         // of its `Op::Handle` (`$slotN_x` for `x`), so a call there lends
@@ -4877,32 +4948,35 @@ impl<M: Module> Codegen<'_, '_, M> {
             .collect::<BTreeSet<_>>();
         let is_nested =
             |inst: &crate::ir::Instruction| nested_set.contains(&std::ptr::from_ref(inst));
-        let calls = graph_ops
-            .into_iter()
-            .filter_map(|inst| match &inst.op {
-                crate::ir::Op::Call {
-                    callee,
-                    args,
-                    capability,
-                    ..
-                } => {
-                    let merged = is_nested(inst).then(|| {
-                        nested_locals_of(&nested_locals, owners.get(&std::ptr::from_ref(inst)))
-                    });
-                    Some(
-                        self.plain_call(
-                            callee,
-                            args,
-                            capability.as_deref(),
-                            &inst.span,
-                            merged.as_ref().unwrap_or(&body.locals),
-                        )
-                        .unwrap_or(crate::codegen_swap::body::NO_CALLEE),
-                    )
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let mut calls = Vec::with_capacity(graph_ops.len());
+        for inst in graph_ops {
+            let crate::ir::Op::Call {
+                callee,
+                args,
+                capability,
+                ..
+            } = &inst.op
+            else {
+                continue;
+            };
+            let owner = owners.get(&std::ptr::from_ref(inst));
+            // A call in an inlined callee's graph sees that graph's locals
+            // alone, under no generic substitution (the callee has none).
+            let inlined = owner.is_some_and(|(_, inlined)| *inlined);
+            let merged = (is_nested(inst) && !inlined)
+                .then(|| nested_locals_of(&nested_locals, owner.map(|(locals, _)| locals)));
+            let locals = match (&merged, owner) {
+                (Some(merged), _) => merged,
+                (None, Some((locals, true))) => *locals,
+                (None, _) => &body.locals,
+            };
+            let generic_vars = inlined.then(|| std::mem::take(&mut self.generic_vars));
+            let word = self.plain_call(callee, args, capability.as_deref(), &inst.span, locals);
+            if let Some(vars) = generic_vars {
+                self.generic_vars = vars;
+            }
+            calls.push(word.unwrap_or(crate::codegen_swap::body::NO_CALLEE));
+        }
         // Then the slot callees of each vtable a `Box::new` typed
         // `Box[dyn T]` builds (#3987), which no hook reads yet.
         let vtables = self.dyn_box_slot_words(body);
@@ -10311,7 +10385,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                     pair: pair_var,
                 });
             }
-            if self.inline_depth >= 64 {
+            if self.inline_depth >= MAX_INLINE_DEPTH {
                 return Err("recursive effect specialization exceeds 64 inline frames".into());
             }
             let scope = std::mem::take(&mut self.vars);

@@ -33,8 +33,7 @@ use @vesper/codegen-calls::data::{Calls, FnInfo, ParamInfo, VarsRow, read_calls}
 use @vesper/codegen-calls::instances::{
     Conc, boxed_object, is_object, vtable, Found, IVars, Syms, capability_only, concrete,
     contains_function, discover_roots, fail_only, function_value_instance, inline_fail_row,
-    instance_key, is_root,
-    ivars_new, program_facts, specialized, syms_new
+    instance_key, is_root, ivars_new, program_facts, specialized, syms_new
 };
 use @vesper/codegen-calls::abi::{
     Errs, FnAbi, default_abi, internal, layout_facts, scalar, trace_entry_ok, uses_caller_slot
@@ -501,8 +500,9 @@ fn lent_type(
 }
 
 // `Codegen::inline_call_word`: the word of a call to a callee with an
-// `inline_fail_row`. Only a generic-free callee of scalar `in` parameters
-// and a scalar result has one.
+// `inline_fail_row`. Only a generic-free callee of a scalar result whose
+// parameters are scalars taken `in` or slices taken `in` or lent `inout` (from a whole
+// local, or a view with no place) has one.
 fn inline_call_word(
     inout ls: Layouts,
     inout t: Types,
@@ -512,7 +512,10 @@ fn inline_call_word(
     k: Syms,
     b: Builtins,
     in f: Conc,
-    info: FnInfo
+    info: FnInfo,
+    in p: Program,
+    a: u64,
+    in locals: Locals
 ) -> u64 {
     if w(info.generic_count) != 0 || !specialized(inout t, in names, in wd, k, in f) {
         return NO_CALLEE;
@@ -522,9 +525,20 @@ fn inline_call_word(
     }
     for j in 0..f.params.len() {
         let param = f.param(j);
-        if widen_u64(param.pass) != PASS_IN
-            || !scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, param.ty)
-        {
+        let at = add(add(a, CALL_ARGS_AT), wrapping_mul(j, ARG_WORDS));
+        let pass = p.op(at);
+        let scalar_in = pass == PASS_IN
+            && widen_u64(param.pass) == PASS_IN
+            && scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, param.ty);
+        let root = p.op(add(at, ARG_ROOT));
+        let lent_slice = pass == PASS_INOUT
+            && widen_u64(param.pass) == PASS_INOUT
+            && slice_type(in t, b, param.ty)
+            && (root == 0 || (p.path(p.op(add(at, ARG_PATH))).n == 0 && is_local(in locals, root)));
+        let viewed_slice = pass == PASS_IN
+            && widen_u64(param.pass) == PASS_IN
+            && slice_type(in t, b, param.ty);
+        if !scalar_in && !lent_slice && !viewed_slice {
             return NO_CALLEE;
         }
     }
@@ -609,7 +623,20 @@ fn plain_call(
     }
     // A callee the Rust walk expands in its caller (`inline_call_word`).
     if inline_row {
-        return inline_call_word(inout ls, inout t, inout names, in wd, in d, k, b, in f, info);
+        return inline_call_word(
+            inout ls,
+            inout t,
+            inout names,
+            in wd,
+            in d,
+            k,
+            b,
+            in f,
+            info,
+            in p,
+            a,
+            in locals
+        );
     }
     // The callee may borrow scalar locals `inout` (#2563): each such
     // argument is a whole local, passed by its address and loaded back

@@ -52,8 +52,9 @@ use super::{
     FOP_FROM_BITS_F64,
     FOP_MAX, FOP_MIN, FOP_NEAREST_F32, FOP_NEAREST_F64, FOP_ROUND, FOP_SAT_BASE, FOP_SQRT,
     FOP_TO_BITS_F32, FOP_TO_BITS_F64, FOP_TRUNC, FOP_WIDEN_F32, FOP_WIDEN_F64, Gen, get, kind_bits,
-    kind_unsigned, ATOMIC_CAS, ATOMIC_LOAD
+    kind_unsigned, Ops, ATOMIC_CAS, ATOMIC_LOAD
 };
+use @vesper/check-data::input::{Ctx};
 use super::blocks::{layout};
 use super::fields::{NODE_STR};
 use super::refusals::{
@@ -631,6 +632,19 @@ pub const INST_ATOMIC: u64 = 136;
 // and names its address as `x`'s home, so a write to `x` (a `replace`)
 // reaches the buffer. The words are the local only.
 pub const INST_BIND_VIEW: u64 = 137;
+// A call the Rust walk expands in its caller (#5717, #5108): a generic-free
+// callee whose row is `Fail[E]` beside `Isa[P]` (`native::inline_fail_row`),
+// of scalar `in` or slice `inout` parameters and a scalar result. The words
+// are the call's slot, its arguments as `INST_INOUT_CALL` lends them, each
+// parameter's name, then the callee's graph as a nested graph (`ir_graph`
+// with a join block) in a scope of the parameters alone.
+pub const INST_INLINE_CALL: u64 = 139;
+// The deepest a nested graph may sit in an inlined call chain: the walk's
+// `inline_depth` limit (`call_function_into`), past which it refuses.
+const INLINE_CALL_DEPTH: u64 = 64;
+// The mark on an inline call's slot in the plan's builtin list, which the
+// emitter reads to refuse a call the walk and the plan disagree on.
+const INLINE_CALL_SLOT: u64 = 4611686018427387904;
 // A source vector lane operation (`Op::Vector` `Lanes`, #5108): the
 // `numeric::VECTOR` request's intrinsic, element, lane count and constants
 // (vectors.ves), the operands being the instruction's values.
@@ -1853,6 +1867,86 @@ impl Gen {
     }
 
     // The header words of `f` (place-ir `header`).
+    // Whether a value of type `t` is a scalar word: `native::inline_call_word`'s
+    // `scalar_type` (an integer, float, `bool` or unit, no sequence, slice or
+    // aggregate).
+    fn body_scalar_type(inout self, t: u32) -> bool {
+        if self.body_seq_type(t) || self.body_is_box(t) {
+            return false;
+        }
+        let lane = self.body_lane(t);
+        lane == LANE_I64 || lane == LANE_F32 || lane == LANE_F64 || lane == LANE_I128
+    }
+
+    // The words of `INST_INLINE_CALL` after its header (#5717): the call's
+    // slot, the arguments as `INST_INOUT_CALL` lends them, each parameter's
+    // name, then the callee `fi`'s graph with its calls the request's from
+    // this call's base (`handle_base`). False (the walk's) for any other shape:
+    // each parameter is a scalar taken `in` or a slice lent `inout`.
+    fn body_inline_call(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        call: u64,
+        fi: u64,
+        inout builtin_calls: ChunkSeq[u64],
+        inout ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64]
+    ) -> bool {
+        let base = self.handle_base;
+        let f = self.program.function(fi);
+        let ch = self.body_header(f);
+        let n = self.program.op(inc(i.a));
+        if !ch.plain || n != ch.params.len() || self.nested_depth >= INLINE_CALL_DEPTH {
+            return false;
+        }
+        if !self.body_scalar_type(ch.result) {
+            return false;
+        }
+        // Each parameter is a scalar taken `in` or a slice lent `inout`, and
+        // its argument is passed alike.
+        for k in 0..n {
+            let at = add(add(i.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
+            let pass = self.program.op(at);
+            let param_pass = u64_at(in ch.ppass, k);
+            let param_ty = n32(u64_at(in ch.pty, k));
+            let scalar_in =
+                pass == PASS_IN && param_pass == PASS_IN && self.body_scalar_type(param_ty);
+            let param_def = default_type(inout self.ctx.types, param_ty);
+            let slice_inout = pass == PASS_INOUT
+                && param_pass == PASS_INOUT
+                && self.body_is_slice(param_def);
+            let slice_in = pass == PASS_IN && param_pass == PASS_IN && self.body_is_slice(param_def);
+            if !scalar_in && !slice_inout && !slice_in {
+                return false;
+            }
+        }
+        extra.push(call);
+        builtin_calls.push(call | INLINE_CALL_SLOT);
+        // The arguments as `INST_INOUT_CALL` lends them: a count, then each
+        // one's tag and words.
+        if !self.body_inout_args(in h, i, n, inout ops, inout extra) {
+            return false;
+        }
+        for k in 0..n {
+            extra.push(u64_at(in ch.params, k));
+        }
+        self.body_nested(fi, base, in h, inout builtin_calls, inout extra)
+    }
+
+    // The function index of the graph a call to `name` inlines (#5717), or
+    // NONE64: the Rust walk expands a callee with an `inline_fail_row` in its
+    // caller (`call_function_into`'s `specialized_function` branch).
+    pub fn inline_callee(in self, name: u32) -> u64 {
+        inline_callee_in(in self.inline_by_name, name)
+    }
+
+    // The graph the instruction `x` inlines, or NONE64: a call (not through
+    // a capability) to a function `inline_callee` names.
+    pub fn inline_site(in self, x: u64) -> u64 {
+        inline_site_in(in self.program, in self.inline_by_name, x)
+    }
+
     fn body_header(inout self, f: FnRow) -> Header {
         let mut h = Header {
             params: ChunkSeq::new[u64](),
@@ -4966,6 +5060,12 @@ impl Gen {
             if !self.body_raise_call(in h, i, call, inout builtin_calls, inout ops, inout extra) {
                 return false;
             }
+        } else if i.op == Op::Call && self.inline_callee(n32(self.program.op(i.a))) != NONE64 {
+            kind = INST_INLINE_CALL;
+            let callee = self.inline_callee(n32(self.program.op(i.a)));
+            if !self.body_inline_call(in h, i, call, callee, inout builtin_calls, inout ops, inout extra) {
+                return false;
+            }
         } else if i.op == Op::Call {
             if self.foreign.row(n32(self.program.op(i.a))) != NONE64 {
                 // A foreign (`.vsys`) operation (#2751).
@@ -5210,6 +5310,7 @@ impl Gen {
                 && kind != INST_CALL
                 && kind != INST_FAIL_CALL
                 && kind != INST_INOUT_CALL
+                && kind != INST_INLINE_CALL
                 && kind != INST_ATOMIC
                 && kind != INST_FOREIGN
                 && kind != INST_RAISE
@@ -9264,4 +9365,71 @@ fn word_in(in list: ChunkSeq[u64], x: u64) -> bool {
         }
     }
     false
+}
+
+// Whether function `f`'s row is `native::inline_fail_row`'s: an unlabeled
+// `Fail[E]` beside a capability effect that takes an argument. Read from
+// the row alone, so that marking every function interns no type.
+fn inline_fail_row(in program: Program, in ctx: Ctx, ops: Ops, f: FnRow) -> bool {
+    let mut i = f.ha;
+    let np = program.op(i);
+    i = inc(i);
+    for k in 0..np {
+        let nproj = program.op(add(i, 2));
+        i = add(add(i, 3), nproj);
+        // type, span start, span end
+        i = add(i, 3);
+    }
+    let effects = n32(program.op(inc(i)));
+    let row = ctx.types.row(ctx.types.node(effects).r2);
+    if row.tail != 0 {
+        return false;
+    }
+    let mut fails = false;
+    let mut cap_args = false;
+    for k in 0..widen_u64(row.n) {
+        let eff = ctx.types.effect_at(add(widen_u64(row.a), k));
+        if eff.name == ops.fail_ && eff.label == 0 && eff.n == 1 {
+            fails = true;
+        } else if (eff.name == ops.isa
+            || eff.name == ops.const_time
+            || eff.name == ops.realtime
+            || eff.name == ops.det_float)
+            && eff.n != 0
+        {
+            cap_args = true;
+        }
+    }
+    fails && cap_args
+}
+
+// `Gen::inline_by_name`: each function whose row `native::inline_fail_row`
+// names, by the name it is called by (#5717). Listed over the program as
+// read, with the nested calls (`nested_entries_of`).
+pub fn inline_rows(in program: Program, in ctx: Ctx, ops: Ops) -> ChunkSeq[u64] {
+    let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for fi in 0..program.fn_count() {
+        let f = program.function(fi);
+        if inline_fail_row(in program, in ctx, ops, f) {
+            grow_set(inout rows, widen_u64(f.name), inc(fi));
+        }
+    }
+    rows
+}
+
+// The function index of the graph a call to `name` inlines (#5717), or
+// NONE64, by an `inline_rows` table.
+pub fn inline_callee_in(in rows: ChunkSeq[u64], name: u32) -> u64 {
+    let found = at(in rows, widen_u64(name));
+    if found == 0 { NONE64 } else { wrapping_sub(found, 1) }
+}
+
+// The graph the instruction `x` inlines, or NONE64: a call (not through a
+// capability) to a function `inline_callee_in` names.
+pub fn inline_site_in(in program: Program, in rows: ChunkSeq[u64], x: u64) -> u64 {
+    let i = program.inst(x);
+    if i.op != Op::Call {
+        return NONE64;
+    }
+    inline_callee_in(in rows, n32(program.op(i.a)))
 }
