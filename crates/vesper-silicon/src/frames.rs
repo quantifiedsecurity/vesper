@@ -248,15 +248,31 @@ pub enum TlbInst {
 
 /// `TLBI VAE1IS` operand fields: ASID in bits 63:48, VA\[55:12\] in bits
 /// 43:0.
+#[cfg(any(not(vesper_port), test))]
 const TLBI_ASID_SHIFT: u32 = 48;
+#[cfg(any(not(vesper_port), test))]
 const TLBI_VA_BITS: u32 = 44;
+
+#[cfg(vesper_port)]
+fn tlbi_operand(vaddr: u64, asid: u16) -> u64 {
+    crate::binding::frames_tlbi_operand(vaddr, u64::from(asid))
+}
+
+#[cfg(not(vesper_port))]
+fn tlbi_operand(vaddr: u64, asid: u16) -> u64 {
+    tlbi_operand_rust(vaddr, asid)
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn tlbi_operand_rust(vaddr: u64, asid: u16) -> u64 {
+    (u64::from(asid) << TLBI_ASID_SHIFT) | ((vaddr >> PAGE_SHIFT) & ((1u64 << TLBI_VA_BITS) - 1))
+}
 
 /// Invalidation sequence one core executes for a 4 KiB leaf.
 pub fn tlb_invalidate_sequence(arch: Arch, vaddr: u64, asid: u16) -> Vec<TlbInst> {
     match arch {
         Arch::Aarch64 => {
-            let operand = (u64::from(asid) << TLBI_ASID_SHIFT)
-                | ((vaddr >> PAGE_SHIFT) & ((1u64 << TLBI_VA_BITS) - 1));
+            let operand = tlbi_operand(vaddr, asid);
             vec![
                 TlbInst::DsbIshst,
                 TlbInst::TlbiVae1is(operand),
@@ -351,9 +367,73 @@ pub enum AuditError {
 /// Checks `total = free + mapped + pending + in_dma + held` and no leaks.
 pub struct FrameAuditor;
 
+#[cfg(vesper_port)]
+const AUDIT_OK: u64 = 0;
+#[cfg(vesper_port)]
+const AUDIT_LEAKED: u64 = 1;
+#[cfg(vesper_port)]
+const AUDIT_UNACCOUNTED: u64 = 2;
+#[cfg(vesper_port)]
+const AUDIT_DUPLICATE_MAPPING: u64 = 3;
+
 impl FrameAuditor {
     /// `in_dma` is the number of in-flight transfers that own a frame.
+    #[cfg(vesper_port)]
     pub fn audit(
+        allocator: &FrameAllocator,
+        tables: &[&PageTable],
+        in_dma_frames: u64,
+    ) -> Result<FrameAudit, AuditError> {
+        let ledger = &allocator.ledger;
+        let mut mapped_pfns = Vec::new();
+        for t in tables {
+            mapped_pfns.extend(t.mapped_pfns());
+        }
+        let live_shootdowns = ledger.live(OwnerKind::PendingTlbShootdown);
+        let res = crate::binding::frames_audit(
+            allocator.allocated_count(),
+            ledger.live(OwnerKind::PhysFrame4K),
+            live_shootdowns,
+            ledger.leaked(OwnerKind::PhysFrame4K),
+            ledger.leaked(OwnerKind::PendingTlbShootdown),
+            ledger.leaked(OwnerKind::DmaTransfer),
+            in_dma_frames,
+            &mapped_pfns,
+        );
+        match res.status {
+            AUDIT_OK => Ok(FrameAudit {
+                total: allocator.total(),
+                free: allocator.free_count(),
+                mapped: res.w0,
+                pending_shootdown: live_shootdowns,
+                in_dma: in_dma_frames,
+                held: res.w1,
+            }),
+            AUDIT_LEAKED => Err(AuditError::Leaked {
+                frames: res.w0,
+                shootdowns: res.w1,
+                transfers: res.w2,
+            }),
+            AUDIT_UNACCOUNTED => Err(AuditError::Unaccounted {
+                allocated: res.w0,
+                live_owners: res.w1,
+            }),
+            AUDIT_DUPLICATE_MAPPING => Err(AuditError::DuplicateMapping { pfn: res.w0 }),
+            other => unreachable!("unknown frames_audit status {other}"),
+        }
+    }
+
+    #[cfg(not(vesper_port))]
+    pub fn audit(
+        allocator: &FrameAllocator,
+        tables: &[&PageTable],
+        in_dma_frames: u64,
+    ) -> Result<FrameAudit, AuditError> {
+        Self::audit_rust(allocator, tables, in_dma_frames)
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    pub fn audit_rust(
         allocator: &FrameAllocator,
         tables: &[&PageTable],
         in_dma_frames: u64,
@@ -404,5 +484,58 @@ impl FrameAuditor {
             in_dma: in_dma_frames,
             held,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_port_matches_rust() {
+        for (vaddr, asid) in [
+            (0u64, 0u16),
+            (0x1000, 1),
+            (0xFFFF_FFFF_FFFF_F000, 0xFFFF),
+            (0x1234_5678_9ABC_D000, 42),
+        ] {
+            assert_eq!(tlbi_operand(vaddr, asid), tlbi_operand_rust(vaddr, asid));
+        }
+
+        let ledger = Ledger::new();
+        let mut alloc = FrameAllocator::new(0x100, 8, &ledger).unwrap();
+        let f0 = alloc.alloc().unwrap();
+        let f1 = alloc.alloc().unwrap();
+        let f2 = alloc.alloc().unwrap();
+        let mut pt = PageTable::new(1, &ledger);
+        pt.map(0x1000, f0).unwrap();
+        let shoot = pt.unmap_leaf_4k(0x1000).unwrap();
+        pt.map(0x2000, f1).unwrap();
+        assert_eq!(
+            FrameAuditor::audit(&alloc, &[&pt], 1),
+            FrameAuditor::audit_rust(&alloc, &[&pt], 1)
+        );
+        // Duplicate mapping across tables:
+        assert_eq!(
+            FrameAuditor::audit(&alloc, &[&pt, &pt], 0),
+            FrameAuditor::audit_rust(&alloc, &[&pt, &pt], 0)
+        );
+        // Unaccounted (in_dma too high):
+        assert_eq!(
+            FrameAuditor::audit(&alloc, &[&pt], 10),
+            FrameAuditor::audit_rust(&alloc, &[&pt], 10)
+        );
+        // Clean up linear tokens before drop.
+        let mut smp = SmpIpi::new(Arch::Aarch64, 1);
+        let f0_back = shoot.flush_ipi_and_reclaim(&mut smp);
+        alloc.free(f0_back).unwrap();
+        let s1 = pt.unmap_leaf_4k(0x2000).unwrap();
+        let f1_back = s1.flush_ipi_and_reclaim(&mut smp);
+        alloc.free(f1_back).unwrap();
+        alloc.free(f2).unwrap();
+        assert_eq!(
+            FrameAuditor::audit(&alloc, &[&pt], 0),
+            FrameAuditor::audit_rust(&alloc, &[&pt], 0)
+        );
     }
 }

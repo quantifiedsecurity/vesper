@@ -232,6 +232,22 @@ impl Abi for DtbFault {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameAuditResult { pub status: u64, pub w0: u64, pub w1: u64, pub w2: u64 }
+
+impl Abi for FrameAuditResult {
+    const WORDS: usize = 4;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.status, &mut out[0..]);
+        Abi::put(&self.w0, &mut out[1..]);
+        Abi::put(&self.w1, &mut out[2..]);
+        Abi::put(&self.w2, &mut out[3..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        FrameAuditResult { status: Abi::get(&words[0..]), w0: Abi::get(&words[1..]), w1: Abi::get(&words[2..]), w2: Abi::get(&words[3..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ImsicBlk { pub gib: u64, pub ids: u64, pub tgt_off: u64, pub ntgt: u64, pub addr_off: u64, pub naddr: u64, pub slot_off: u64, pub nslot: u64 }
 
 impl Abi for ImsicBlk {
@@ -984,6 +1000,16 @@ pub mod repr {
         pub nidc: u64,
     }
 
+    /// Mirror of the Vesper copy struct `FrameAuditResult` (4 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct FrameAuditResult {
+        pub status: u64,
+        pub w0: u64,
+        pub w1: u64,
+        pub w2: u64,
+    }
+
     /// Mirror of the Vesper copy struct `ImsicBlk` (8 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1214,6 +1240,36 @@ impl repr::DomTopo {
     /// The Rust value of the mirror.
     pub fn to_value(&self) -> DomTopo {
         <DomTopo as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
+// The mirror of `FrameAuditResult` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::FrameAuditResult>() == 4 * 8);
+    assert!(core::mem::align_of::<repr::FrameAuditResult>() == 8);
+    assert!(core::mem::offset_of!(repr::FrameAuditResult, status) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::FrameAuditResult, w0) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::FrameAuditResult, w1) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::FrameAuditResult, w2) == 3 * 8);
+};
+
+// SAFETY: `repr::FrameAuditResult` is `#[repr(C)]`, 4 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::FrameAuditResult {
+    const WORDS: usize = 4;
+}
+
+impl repr::FrameAuditResult {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &FrameAuditResult) -> Self {
+        let mut words = [0u64; 4];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> FrameAuditResult {
+        <FrameAuditResult as Abi>::get(vesper_port_abi::mirror_words(self))
     }
 }
 
@@ -1500,6 +1556,7 @@ const _: () = assert!(<Claim as Abi>::WORDS == 5);
 const _: () = assert!(<ClintHdr as Abi>::WORDS == 8);
 const _: () = assert!(<DomTopo as Abi>::WORDS == 5);
 const _: () = assert!(<DtbFault as Abi>::WORDS == 3);
+const _: () = assert!(<FrameAuditResult as Abi>::WORDS == 4);
 const _: () = assert!(<ImsicBlk as Abi>::WORDS == 8);
 const _: () = assert!(<ImsicHdr as Abi>::WORDS == 6);
 const _: () = assert!(<ImsicSlot as Abi>::WORDS == 2);
@@ -1594,6 +1651,8 @@ unsafe extern "C" {
     fn vesper_silicon_fabric_vs_csr_write(f: *mut u64, hart: i64, isel: i64, v: i64, fail: *mut u64) -> i64;
     fn vesper_silicon_fabric_vstopei(f: *mut u64, hart: i64, fail: *mut u64) -> i64;
     fn vesper_silicon_fabric_write32(f: *mut u64, addr: i64, v: i64, fail: *mut u64) -> i64;
+    fn vesper_silicon_frames_audit(result: *mut u64, allocated: i64, live_frames: i64, live_shootdowns: i64, leaked_frames: i64, leaked_shootdowns: i64, leaked_transfers: i64, in_dma_frames: i64, mapped_pfns: *mut u64) -> i64;
+    fn vesper_silicon_frames_tlbi_operand(vaddr: i64, asid: i64) -> i64;
     fn vesper_silicon_hazard_check(regs: *mut u64, fields: *mut u64, ops: *mut u64) -> i64;
     fn vesper_silicon_imsic_asserted(f: *mut u64) -> i64;
     fn vesper_silicon_imsic_claim(f: *mut u64) -> i64;
@@ -2376,6 +2435,25 @@ pub fn fabric_write32(f: &mut Fabric, addr: u64, v: u64) -> Result<(), IntcFault
         1 => Err(<IntcFault as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_silicon_fabric_write32"),
     }
+}
+
+/// Calls `frames_audit` of the Vesper library `silicon` (`vesper_silicon_frames_audit`).
+pub fn frames_audit(allocated: u64, live_frames: u64, live_shootdowns: u64, leaked_frames: u64, leaked_shootdowns: u64, leaked_transfers: u64, in_dma_frames: u64, mapped_pfns: &[u64]) -> repr::FrameAuditResult {
+    let mut result = [0u64; 4];
+    // SAFETY: `vesper_silicon_frames_audit` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(mapped_pfns, |view_mapped_pfns| unsafe { vesper_silicon_frames_audit(result.as_mut_ptr(), allocated as i64, live_frames as i64, live_shootdowns as i64, leaked_frames as i64, leaked_shootdowns as i64, leaked_transfers as i64, in_dma_frames as i64, view_mapped_pfns) });
+    vesper_port_abi::mirror_from_words::<repr::FrameAuditResult>(&result[0..])
+}
+
+/// Calls `frames_tlbi_operand` of the Vesper library `silicon` (`vesper_silicon_frames_tlbi_operand`).
+pub fn frames_tlbi_operand(vaddr: u64, asid: u64) -> u64 {
+    // SAFETY: `vesper_silicon_frames_tlbi_operand` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_silicon_frames_tlbi_operand(vaddr as i64, asid as i64) };
+    raw as u64
 }
 
 /// Calls `hazard_check` of the Vesper library `silicon` (`vesper_silicon_hazard_check`).
