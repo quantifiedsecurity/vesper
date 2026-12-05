@@ -527,6 +527,13 @@ fn raw_predicate(
         Option::Some(v) => return Option::Some(v),
         Option::None => {},
     }
+    // Constant bits fold comparator gates away, so a word with one keeps its
+    // direct comparator.
+    if less && precedes(in b, in a) && !has_constant(in g, in a) && !has_constant(in g, in b) {
+        if let Option::Some(v) = reversed_less(inout g, in a, in b) {
+            return Option::Some(v);
+        }
+    }
     let output = if less {
         unsigned_less(inout g, in a, in b)
     } else {
@@ -542,6 +549,55 @@ fn raw_predicate(
         check_equal(g.inputs, in g.left, in g.right, in a, in b, v)
     };
     if ok { Option::Some(v) } else { Option::None }
+}
+// Whether any bit of the word is the constant true or false wire.
+fn has_constant(in g: Builder, in word: ChunkSeq[u64]) -> bool {
+    let zero = match @vesper/cert::bitvec::false_wire(g.inputs, in g.left, in g.right) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    for i in 0..word.len() {
+        if let Option::Some(bit) = word.try_get(i) {
+            if bit == zero || bit == opposite(zero) {
+                return true;
+            }
+        }
+    }
+    false
+}
+// Orders operand words by their first differing literal, least
+// significant bit first.
+fn precedes(in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> bool {
+    for i in 0..a.len() {
+        let x = a.try_get(i).unwrap_or(0);
+        let y = b.try_get(i).unwrap_or(0);
+        if x != y {
+            return x < y;
+        }
+    }
+    false
+}
+// Builds `a < b` as neither `b < a` nor `a == b`. Comparisons of the same two
+// words in either direction then share one comparator, so antisymmetry and
+// totality follow by unit propagation.
+fn reversed_less(inout g: Builder, in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> Option[u64] {
+    let reversed = match unsigned_less(inout g, in b, in a) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let same = match equal(inout g, in a, in b) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let v = match conjunction(inout g, opposite(reversed), opposite(same)) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if check_unsigned_less(g.inputs, in g.left, in g.right, in a, in b, v) {
+        Option::Some(v)
+    } else {
+        Option::None
+    }
 }
 pub fn conjunction(inout g: Builder, a: u64, b: u64) -> Option[u64] {
     let mut xs = ChunkSeq::new[u64]();

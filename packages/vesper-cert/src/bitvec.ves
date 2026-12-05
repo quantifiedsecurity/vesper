@@ -244,7 +244,9 @@ pub fn check_bitwise(
 }
 
 // Check an unsigned comparison, where each more-significant unequal bit
-// overrides the result computed for less-significant bits.
+// overrides the result computed for less-significant bits. A builder may
+// instead express `a < b` through the opposite comparison, as neither
+// `b < a` nor `a == b`, so both directions share one comparator.
 pub fn check_unsigned_less(
     inputs: u64,
     in left: ChunkSeq[u64],
@@ -264,9 +266,28 @@ pub fn check_unsigned_less(
     {
         return false;
     }
+    let less = less_wire(inputs, in left, in right, in a, in b);
+    if less != 0 && less == output {
+        return true;
+    }
+    let reversed = less_wire(inputs, in left, in right, in b, in a);
+    let different = different_wire(inputs, in left, in right, in a, in b);
+    reversed != 0
+        && different != 0
+        && and_gate(inputs, in left, in right, negate(reversed), different) == output
+}
+
+// The comparator chain for `a < b`, or zero if a gate is missing.
+fn less_wire(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64]
+) -> u64 {
     let mut less = and_gate(inputs, in left, in right, negate(at(in a, 0)), at(in b, 0));
     if less == 0 {
-        return false;
+        return 0;
     }
     for i in 1..a.len() {
         let x = at(in a, i);
@@ -274,18 +295,43 @@ pub fn check_unsigned_less(
         let unequal = xor_gate(inputs, in left, in right, x, y);
         let lower = and_gate(inputs, in left, in right, negate(x), y);
         if unequal == 0 || lower == 0 {
-            return false;
+            return 0;
         }
         let tied = and_gate(inputs, in left, in right, negate(unequal), less);
         if tied == 0 {
-            return false;
+            return 0;
         }
         less = or_gate(inputs, in left, in right, lower, tied);
         if less == 0 {
-            return false;
+            return 0;
         }
     }
-    less == output
+    less
+}
+
+// The disjunction of bitwise differences, or zero if a gate is missing.
+fn different_wire(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64]
+) -> u64 {
+    let mut different = xor_gate(inputs, in left, in right, at(in a, 0), at(in b, 0));
+    if different == 0 {
+        return 0;
+    }
+    for i in 1..a.len() {
+        let bit = xor_gate(inputs, in left, in right, at(in a, i), at(in b, i));
+        if bit == 0 {
+            return 0;
+        }
+        different = or_gate(inputs, in left, in right, different, bit);
+        if different == 0 {
+            return 0;
+        }
+    }
+    different
 }
 
 // Flipping each sign bit maps two's-complement ordering to unsigned order.
@@ -327,21 +373,8 @@ pub fn check_equal(
     if !word.try_set(0, output) || !valid_words(inputs, in left, in right, in a, in b, in word) {
         return false;
     }
-    let mut different = xor_gate(inputs, in left, in right, at(in a, 0), at(in b, 0));
-    if different == 0 {
-        return false;
-    }
-    for i in 1..a.len() {
-        let bit = xor_gate(inputs, in left, in right, at(in a, i), at(in b, i));
-        if bit == 0 {
-            return false;
-        }
-        different = or_gate(inputs, in left, in right, different, bit);
-        if different == 0 {
-            return false;
-        }
-    }
-    negate(different) == output
+    let different = different_wire(inputs, in left, in right, in a, in b);
+    different != 0 && negate(different) == output
 }
 
 // Check word selection using the exact selector and both alternatives.
