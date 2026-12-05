@@ -13,7 +13,7 @@
 use @vesper/check-data::util::{add, inc, n32, u64_at, u8_at};
 use @vesper/place-ir::InstRow;
 use super::{Gen};
-use super::body::{Header};
+use super::body::{Header, SEQ_VECTOR};
 
 const NONE64: u64 = 18446744073709551615;
 // The operands of an `Op::Vector`, after its pool row: their count, then
@@ -29,6 +29,27 @@ const LABEL_CONSTANTS: Str = " }, constants: [";
 const LABEL_SUFFIX: Str = "] }";
 const LABEL_SEPARATOR: Str = ", ";
 const ELEM_NAMES: Str = "U8 U32 U64 I64 F32 F64";
+// The label of a slice load or store (`SeqOp::Vector`, `Vector(SliceIo {
+// shape: Shape { elem: U32, lanes: 4 }, store: false, masked: false })`): its
+// parts, in order.
+const IO_PREFIX: Str = "Vector(SliceIo { shape: Shape { elem: ";
+const IO_STORE: Str = " }, store: ";
+const IO_MASKED: Str = ", masked: ";
+const IO_SUFFIX: Str = " })";
+const IO_TRUE: Str = "true";
+const IO_FALSE: Str = "false";
+// A slice load or store's operands: the view, the index and, for a store,
+// the vector.
+const IO_LOAD_OPERANDS: u64 = 2;
+const IO_STORE_OPERANDS: u64 = 3;
+// The element codes `ELEM_NAMES` numbers, and their lane widths in bytes.
+const ELEM_F32: u64 = 4;
+const ELEM_U8: u64 = 0;
+const ELEM_U32: u64 = 1;
+const ELEM_BYTES_U8: u64 = 1;
+const ELEM_BYTES_32: u64 = 4;
+const ELEM_BYTES_64: u64 = 8;
+const F32_SLOT_BYTES: u64 = 8;
 
 // `numeric::VECTOR`'s intrinsic names, `Intrinsic`'s variants in the order
 // of `request_intrinsic`'s families (the family is the name's index from
@@ -215,6 +236,28 @@ fn vector_intrinsic(in text: ChunkSeq[u8], from: u64, to: u64) -> u64 {
     add(wrapping_shl_u64(family, INTRINSIC_FAMILY_SHIFT), op)
 }
 
+// 1 for `true` and 0 for `false` spelled in `text[from..to]`, else NONE64.
+fn vector_bool(in text: ChunkSeq[u8], from: u64, to: u64) -> u64 {
+    if vector_name_index(in text, from, to, in IO_TRUE) == 0 {
+        return 1;
+    }
+    if vector_name_index(in text, from, to, in IO_FALSE) == 0 {
+        return 0;
+    }
+    NONE64
+}
+
+// A lane element's width in bytes.
+fn elem_width(elem: u64) -> u64 {
+    if elem == ELEM_U8 {
+        ELEM_BYTES_U8
+    } else if elem == ELEM_U32 || elem == ELEM_F32 {
+        ELEM_BYTES_32
+    } else {
+        ELEM_BYTES_64
+    }
+}
+
 impl Gen {
     // `Op::Vector` of a `Lanes` operation (`INST_VECTOR`): the request's
     // words after the instruction's header: the intrinsic, the element, the
@@ -300,5 +343,79 @@ impl Gen {
         extra.push(constants.len());
         extra.extend(in constants.as_slice());
         true
+    }
+
+    // `SeqOp::Vector` (`SEQ_VECTOR`): the form, the lane element and count,
+    // whether a store and whether masked, the element stride, then for an
+    // unmasked access the raise of `IndexOutOfBounds` (`seq_guard`). The
+    // operands (the view, the index and for a store the vector) are the
+    // instruction's. `false` for a view whose elements are not packed at
+    // their lane width (an `f32` in its eight-byte slot aside).
+    pub fn body_seq_vector(
+        inout self,
+        in h: Header,
+        label: u32,
+        n: u64,
+        kept: u64,
+        chunk: bool,
+        receiver: u32,
+        in ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64]
+    ) -> bool {
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        self.ctx.names.write(label, inout text);
+        if kept != 0 || !vector_matches_at(in text, 0, in IO_PREFIX) {
+            return false;
+        }
+        let elem_from = pattern_len(in IO_PREFIX);
+        let lanes_at = vector_find(in text, elem_from, in LABEL_LANES);
+        let store_at = vector_find(in text, elem_from, in IO_STORE);
+        let masked_at = vector_find(in text, elem_from, in IO_MASKED);
+        if lanes_at == NONE64 || store_at == NONE64 || masked_at == NONE64 {
+            return false;
+        }
+        let elem = vector_name_index(in text, elem_from, lanes_at, in ELEM_NAMES);
+        let lanes = vector_number(in text, add(lanes_at, pattern_len(in LABEL_LANES)), store_at);
+        let store = vector_bool(in text, add(store_at, pattern_len(in IO_STORE)), masked_at);
+        let masked_from = add(masked_at, pattern_len(in IO_MASKED));
+        let suffix_at = wrapping_sub(text.len(), pattern_len(in IO_SUFFIX));
+        if !vector_matches_at(in text, suffix_at, in IO_SUFFIX) || masked_from > suffix_at {
+            return false;
+        }
+        let masked = vector_bool(in text, masked_from, suffix_at);
+        if elem == NONE64 || lanes == NONE64 || store == NONE64 || masked == NONE64 {
+            return false;
+        }
+        let expected = if store != 0 {
+            IO_STORE_OPERANDS
+        } else {
+            IO_LOAD_OPERANDS
+        };
+        if n != expected {
+            return false;
+        }
+        let (stride, _) = self.body_elem(receiver);
+        let width = elem_width(elem);
+        if stride != width && !(elem == ELEM_F32 && stride == F32_SLOT_BYTES) {
+            return false;
+        }
+        // The view, the index and the vector each have a lane the plan holds.
+        for k in 0..ops.len() {
+            if self.body_lane(n32(u64_at(in h.vty, u64_at(in ops, k)))) == 0 {
+                return false;
+            }
+        }
+        extra.push(SEQ_VECTOR);
+        extra.push(if chunk { 1 } else { 0 });
+        extra.push(elem);
+        extra.push(lanes);
+        extra.push(store);
+        extra.push(masked);
+        extra.push(stride);
+        if masked != 0 {
+            return true;
+        }
+        let ops_s = self.ops;
+        self.body_raise(in h, ops_s.runtime_error, ops_s.index_out_of_bounds, inout extra)
     }
 }

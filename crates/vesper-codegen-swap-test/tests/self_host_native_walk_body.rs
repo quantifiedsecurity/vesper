@@ -4640,6 +4640,163 @@ fn main() -> u64 {
 }
 ";
 
+const VECTOR_SLICES: &str = "
+fn load_words(in s: Slice[u32], at: u64) -> u32 eff [Isa[Baseline128]] {
+    Vec::reduce_add(Vec::load_masked[u32, 4](s, at))
+}
+fn load_bytes(in s: Slice[u8], at: u64) -> u64 eff [Isa[Baseline128]] {
+    widen_u64(Vec::extract(Vec::load_masked[u8, 16](s, at), 3))
+}
+fn load_longs(in s: Slice[u64], at: u64) -> u64 eff [Isa[Baseline128]] {
+    Vec::reduce_add(Vec::load_masked[u64, 2](s, at))
+}
+fn load_floats(in s: Slice[f32], at: u64) -> f32 eff [Isa[Baseline128]] {
+    Vec::reduce_add(Vec::load_masked[f32, 4](s, at))
+}
+fn load_doubles(in s: Slice[f64], at: u64) -> f64 eff [Isa[Baseline128]] {
+    Vec::reduce_add(Vec::load_masked[f64, 2](s, at))
+}
+fn load_wide(in s: Slice[u32], at: u64) -> u32 eff [Isa[Avx2]] {
+    Vec::reduce_add(Vec::load_masked[u32, 8](s, at))
+}
+fn load_chunks(in s: ChunkSeq[u32], at: u64) -> u32 eff [Isa[Baseline128]] {
+    Vec::reduce_add(Vec::load_masked[u32, 4](s, at))
+}
+fn store_words(inout s: Slice[u32], at: u64, v: u32) eff [Isa[Baseline128]] {
+    Vec::store_masked(inout s, at, Vec::splat[u32, 4](v));
+}
+fn store_bytes(inout s: Slice[u8], at: u64, v: u8) eff [Isa[Baseline128]] {
+    Vec::store_masked(inout s, at, Vec::add(Vec::splat[u8, 16](v), Vec::from[u8, 16](1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)));
+}
+fn store_floats(inout s: Slice[f32], at: u64, v: f32) eff [Isa[Baseline128]] {
+    Vec::store_masked(inout s, at, Vec::splat[f32, 4](v));
+}
+fn store_chunks(inout s: ChunkSeq[u64], at: u64, v: u64) eff [Isa[Baseline128]] {
+    Vec::store_masked(inout s, at, Vec::splat[u64, 2](v));
+}
+fn checked_load(in s: Slice[u32], at: u64) -> u32 eff [Isa[Baseline128]] {
+    handle Fail[RuntimeError] in {
+        Vec::reduce_add(Vec::load[u32, 4](s, at))
+    } with {
+        return value => value,
+        raise(error, resume) => 77,
+    }
+}
+fn checked_store(inout s: Slice[u32], at: u64, v: u32) -> u32 eff [Isa[Baseline128]] {
+    handle Fail[RuntimeError] in {
+        Vec::store(inout s, at, Vec::splat[u32, 4](v));
+        1
+    } with {
+        return value => value,
+        raise(error, resume) => 88,
+    }
+}
+fn checked_floats(in s: Slice[f32], at: u64) -> f32 eff [Isa[Baseline128]] {
+    handle Fail[RuntimeError] in {
+        Vec::reduce_add(Vec::load[f32, 4](s, at))
+    } with {
+        return value => value,
+        raise(error, resume) => 0.5,
+    }
+}
+fn main() -> u64 {
+    if Isa::supported[Baseline128]() {
+        let mut w: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut b: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut l: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut f: ChunkSeq[f32] = ChunkSeq::new[f32]();
+        let mut d: ChunkSeq[f64] = ChunkSeq::new[f64]();
+        for i in 0..11 {
+            w.push(wrapping_add(widen_u32(wrapping_u8(i)), 100));
+            b.push(wrapping_u8(wrapping_add(i, 40)));
+            l.push(wrapping_add(i, 5000));
+            f.push(1.5);
+            d.push(2.5);
+        }
+        let mut r: u64 = 0;
+        for at in 0..13 {
+            r = wrapping_add(r, widen_u64(load_words(in w.as_slice(), at)));
+            r = wrapping_add(r, load_bytes(in b.as_slice(), at));
+            r = wrapping_add(r, load_longs(in l.as_slice(), at));
+            r = wrapping_add(r, widen_u64(to_bits_f32(load_floats(in f.as_slice(), at))));
+            r = wrapping_add(r, to_bits_f64(load_doubles(in d.as_slice(), at)));
+            r = wrapping_add(r, widen_u64(load_chunks(in w, at)));
+            r = wrapping_add(r, widen_u64(checked_load(in w.as_slice(), at)));
+            r = wrapping_add(r, widen_u64(to_bits_f32(checked_floats(in f.as_slice(), at))));
+        }
+        for at in 0..13 {
+            store_words(inout w.as_slice_mut(), at, 9);
+            store_bytes(inout b.as_slice_mut(), at, 3);
+            store_floats(inout f.as_slice_mut(), at, 7.5);
+            store_chunks(inout l, at, 6);
+            r = wrapping_add(r, widen_u64(checked_store(inout w.as_slice_mut(), at, 4)));
+        }
+        for at in 0..11 {
+            r = wrapping_add(r, widen_u64(load_words(in w.as_slice(), at)));
+            r = wrapping_add(r, load_bytes(in b.as_slice(), at));
+            r = wrapping_add(r, load_longs(in l.as_slice(), at));
+            r = wrapping_add(r, widen_u64(to_bits_f32(load_floats(in f.as_slice(), at))));
+        }
+        if Isa::supported[Avx2]() {
+            r = wrapping_add(r, widen_u64(load_wide(in w.as_slice(), 6)));
+        }
+        r
+    } else {
+        0
+    }
+}
+";
+
+const MIN_VECTOR_SLICES_EMITTED: u64 = 28;
+// The fixture's functions that the hook must emit (`load_wide` needs AVX2,
+// which the host may lack).
+const VECTOR_SLICE_FUNCTIONS: [&str; 14] = [
+    "load_words",
+    "load_bytes",
+    "load_longs",
+    "load_floats",
+    "load_doubles",
+    "load_chunks",
+    "store_words",
+    "store_bytes",
+    "store_floats",
+    "store_chunks",
+    "checked_load",
+    "checked_store",
+    "checked_floats",
+    "main",
+];
+
+#[test]
+fn vesper_vector_slices_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(VECTOR_SLICES);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        EMITTED_NAMES.with(|names| names.borrow_mut().clear());
+        let total = both("vector_slices", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        let names = EMITTED_NAMES.with(|names| names.take());
+        for name in VECTOR_SLICE_FUNCTIONS {
+            assert!(
+                names.iter().any(|emitted| emitted == name),
+                "{name} did not come from Vesper: {names:?}"
+            );
+        }
+        eprintln!(
+            "vector_slices: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert!(
+            emitted >= MIN_VECTOR_SLICES_EMITTED,
+            "only {emitted} vector_slices functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 #[test]
 fn vesper_vector_lanes_match() {
     big_stack(|| {

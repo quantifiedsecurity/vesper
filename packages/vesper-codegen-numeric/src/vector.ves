@@ -42,6 +42,7 @@ const ACTIVE_CLAMPED: u32 = 6;
 const ACTIVE_AFTER_CLAMP: u32 = 7;
 
 use @vesper/cranelift::{
+    Block,
     Ty,
     Value,
     batch_binary,
@@ -55,6 +56,8 @@ use @vesper/cranelift::{
     batch_store,
     batch_uload8,
     batch_value,
+    append_block_param,
+    block_param,
     call_arg,
     invalid,
     is_invalid,
@@ -77,8 +80,13 @@ use @vesper/cranelift::{
     ins_fcmp,
     ins_icmp,
     ins_icmp_imm,
+    ins_brif,
+    ins_iadd,
+    ins_iadd_imm,
     ins_iconst,
+    ins_imul_imm,
     ins_insertlane,
+    ins_jump,
     ins_jump0,
     ins_load,
     ins_select,
@@ -739,6 +747,215 @@ fn vx_load_masked(
     ins_jump0(inout builder, join);
     switch_to_block(inout builder, join);
     result
+}
+
+// ---------------------------------------------------------------------------
+// `Vec::load`, `Vec::store` and their masked forms on a slice or `ChunkSeq`
+// (`SliceIo`, `Codegen::vector_slice_io`).
+
+// The bytes of an `f32` lane's eight-byte slot that hold it, and the slot's
+// size: an `f32` element of a sequence is the low half of its word.
+const SLOT_BYTES: u64 = 8;
+const F32_LANE_BYTES: u64 = 4;
+const LANES_PER_SPREAD: u64 = 2;
+const SPREAD_HALVES: u64 = 2;
+const SLOT_CHUNK_BYTES: u64 = 32;
+const ZERO_LANE_BYTE: u8 = 16;
+
+// The lanes available from `at` below `len` and whether all of the vector's
+// `lanes` are: `vector_slice_io`'s first two instructions.
+pub fn vector_slice_full(
+    inout builder: Builder,
+    at: Value,
+    len: Value,
+    lanes: u32
+) -> (Value, Value) eff [Ffi[Cranelift]] {
+    let available = vx_available(inout builder, at, len);
+    let full = ins_icmp_imm(inout builder, IntCc::Uge, available, widen_i64(lanes));
+    (available, full)
+}
+
+// The whole vector at `start` into the buffer `out`, chunk by chunk
+// (`load_lanes_at`).
+fn vx_load_lanes_at(
+    inout builder: Builder,
+    elem: u32,
+    lanes: u32,
+    start: Value,
+    stride: u64,
+    r#out: Value
+) eff [Ffi[Cranelift]] {
+    let width = widen_u64(elem_bits(elem) >> 3);
+    for chunk_index in 0..widen_u64(shape_chunks(elem, lanes)) {
+        let chunk = if stride == width {
+            ins_load(
+                inout builder,
+                vty(chunk_ty(E_U8)),
+                MemFlag::LittleEndian,
+                start,
+                vx_chunk_offset(chunk_index)
+            )
+        } else {
+            // `f32` lanes in eight-byte elements: the low halves of two
+            // chunks of elements.
+            let at = wrapping_i32(wrapping_mul(chunk_index, SLOT_CHUNK_BYTES));
+            let lo = ins_load(inout builder, vty(chunk_ty(E_U8)), MemFlag::LittleEndian, start, at);
+            let hi = ins_load(
+                inout builder,
+                vty(chunk_ty(E_U8)),
+                MemFlag::LittleEndian,
+                start,
+                wrapping_add(at, wrapping_i32(widen_u64(CHUNK_BYTES)))
+            );
+            let mut low_halves: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](16);
+            for j in 0..F32_LANE_BYTES {
+                for byte in 0..F32_LANE_BYTES {
+                    low_halves.push(wrapping_u8(wrapping_add(wrapping_mul(j, SLOT_BYTES), byte)));
+                }
+            }
+            ins_shuffle(inout builder, lo, hi, in low_halves.as_slice())
+        };
+        ins_store(inout builder, MemFlag::LittleEndian, chunk, r#out, vx_chunk_offset(chunk_index));
+    }
+}
+
+// The vector at `v` to the elements at `start` (`store_lanes_at`).
+fn vx_store_lanes_at(
+    inout builder: Builder,
+    elem: u32,
+    lanes: u32,
+    v: Value,
+    start: Value,
+    stride: u64
+) eff [Ffi[Cranelift]] {
+    let width = widen_u64(elem_bits(elem) >> 3);
+    for chunk_index in 0..widen_u64(shape_chunks(elem, lanes)) {
+        let chunk = ins_load(
+            inout builder,
+            vty(chunk_ty(E_U8)),
+            MemFlag::LittleEndian,
+            v,
+            vx_chunk_offset(chunk_index)
+        );
+        if stride == width {
+            ins_store(
+                inout builder,
+                MemFlag::LittleEndian,
+                chunk,
+                start,
+                vx_chunk_offset(chunk_index)
+            );
+        } else {
+            // Spread the four `f32` lanes over four eight-byte elements,
+            // zeroing their high halves.
+            let zero = vx_zero_chunk(inout builder, chunk_ty(E_U8));
+            for half in 0..SPREAD_HALVES {
+                let mut spread: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](16);
+                for j in 0..LANES_PER_SPREAD {
+                    let lane = wrapping_add(wrapping_mul(half, LANES_PER_SPREAD), j);
+                    for byte in 0..F32_LANE_BYTES {
+                        spread.push(wrapping_u8(wrapping_add(
+                            wrapping_mul(lane, F32_LANE_BYTES),
+                            byte
+                        )));
+                    }
+                    for _ in 0..F32_LANE_BYTES {
+                        spread.push(ZERO_LANE_BYTE);
+                    }
+                }
+                let words = ins_shuffle(inout builder, chunk, zero, in spread.as_slice());
+                let at = wrapping_add(
+                    wrapping_mul(chunk_index, SLOT_CHUNK_BYTES),
+                    wrapping_mul(half, widen_u64(CHUNK_BYTES))
+                );
+                ins_store(inout builder, MemFlag::LittleEndian, words, start, wrapping_i32(at));
+            }
+        }
+    }
+}
+
+// `Codegen::vector_slice_io` after its guard: the access of the vector at
+// element `at` of a view whose first element is `base`, its elements
+// `stride` bytes apart, `available` of them from `at` (`full`: all the
+// vector's). A load answers its vector, a store `0`.
+pub fn vector_slice_io(
+    inout builder: Builder,
+    in module: Module,
+    elem: u32,
+    lanes: u32,
+    store: bool,
+    masked: bool,
+    base: Value,
+    at: Value,
+    value: Value,
+    stride: u64,
+    available: Value,
+    full: Value
+) -> Value eff [Ffi[Cranelift]] {
+    let offset = ins_imul_imm(inout builder, at, wrapping_i64(stride));
+    let start = ins_iadd(inout builder, base, offset);
+    // A masked load's lanes past the end stay zero; an unmasked load
+    // writes every byte.
+    let result = if store {
+        Value { id: invalid() }
+    } else {
+        vx_alloc(inout builder, in module, shape_bytes(elem, lanes), masked)
+    };
+    let mut slow = Block { id: invalid() };
+    let mut join = Block { id: invalid() };
+    if masked {
+        // A masked access takes the whole-vector path when every lane is
+        // inside the view.
+        let fast = create_block(inout builder);
+        slow = create_block(inout builder);
+        join = create_block(inout builder);
+        ins_brif0(inout builder, full, fast, slow);
+        switch_to_block(inout builder, fast);
+    }
+    if store {
+        vx_store_lanes_at(inout builder, elem, lanes, value, start, stride);
+    } else {
+        vx_load_lanes_at(inout builder, elem, lanes, start, stride, result);
+    }
+    if masked {
+        ins_jump0(inout builder, join);
+        // The lanes inside the view, one at a time; a load's other lanes
+        // stay zero.
+        switch_to_block(inout builder, slow);
+        let width = widen_u64(elem_bits(elem) >> 3);
+        let head = create_block(inout builder);
+        let body = create_block(inout builder);
+        append_block_param(inout builder, head, vx_i64());
+        let zero = ins_iconst(inout builder, vx_i64(), 0);
+        let mut first: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](1);
+        first.push(zero.id);
+        ins_jump(inout builder, head, in first.as_slice());
+        switch_to_block(inout builder, head);
+        let k = block_param(inout builder, head, 0);
+        let more = ins_icmp(inout builder, IntCc::Ult, k, available);
+        let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        ins_brif(inout builder, more, body, in no_args.as_slice(), join, in no_args.as_slice());
+        switch_to_block(inout builder, body);
+        let element = ins_imul_imm(inout builder, k, wrapping_i64(stride));
+        let element = ins_iadd(inout builder, start, element);
+        let lane = ins_imul_imm(inout builder, k, wrapping_i64(width));
+        let vector = if store { value } else { result };
+        let lane = ins_iadd(inout builder, vector, lane);
+        let from = if store { lane } else { element };
+        let to = if store { element } else { lane };
+        let x = ins_load(inout builder, vty(lane_ty(elem)), MF_PLAIN, from, 0);
+        ins_store(inout builder, MF_PLAIN, x, to, 0);
+        let next = ins_iadd_imm(inout builder, k, 1);
+        let mut again: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](1);
+        again.push(next.id);
+        ins_jump(inout builder, head, in again.as_slice());
+        switch_to_block(inout builder, join);
+    }
+    if store {
+        ins_iconst(inout builder, vx_i64(), 0)
+    } else {
+        result
+    }
 }
 
 // ---------------------------------------------------------------------------

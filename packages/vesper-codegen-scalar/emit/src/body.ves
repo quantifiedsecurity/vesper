@@ -68,7 +68,7 @@ use @vesper/cranelift::{
     linkage_preemptible, seal_all_blocks
 };
 use @vesper/codegen-numeric::boxes::{define_box_runtime};
-use @vesper/codegen-numeric::vector::{vector_lane_op};
+use @vesper/codegen-numeric::vector::{vector_lane_op, vector_slice_full, vector_slice_io};
 use @vesper/codegen-numeric::atomic_ops::{AO_CAS, AtomicOperands, atomic_emit};
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
 use @vesper/ffi-emit::{
@@ -402,6 +402,8 @@ const SEQ_SUM_BE16: u64 = 71;
 // `fill(lo, hi, v)` of a slice or sequence of plain elements: `seq_fill_elems`
 // over `lo..hi`; the value is the fourth operand.
 const SEQ_FILL_RANGE: u64 = 72;
+// `Vec::load`, `Vec::store` and their masked forms (`SeqOp::Vector`, #5108).
+const SEQ_VECTOR: u64 = 73;
 const FILL_RANGE_VALUE: u64 = 3;
 // A `String`'s `push_str` of a `Str` (#2653): `str_append` of its bytes.
 const SEQ_STR_PUSH_STR: u64 = 53;
@@ -4229,6 +4231,47 @@ impl Body {
         }
         if form == SEQ_BOUNDS_GUARD {
             return self.seq_bounds_guard(inout b, inout w, in ops, x, y, z);
+        }
+        if form == SEQ_VECTOR {
+            // `vector_slice_io` of the view: its first element, the lanes
+            // available from the index, and for an unmasked access the
+            // raise of `IndexOutOfBounds` unless all of them are.
+            let chunk = w.next() != 0;
+            let elem = wrapping_u32(w.next());
+            let lanes = wrapping_u32(w.next());
+            let store = w.next() != 0;
+            let masked = w.next() != 0;
+            let stride = w.next();
+            let (handle, start, len) = if chunk {
+                self.chunk_view(inout b, x)
+            } else {
+                self.seq_view(inout b, x)
+            };
+            let zero = ins_iconst(inout b, ty_i64(), 0);
+            let base = self.seq_elem_addr(inout b, handle, start, zero, stride);
+            let (available, full) = vector_slice_full(inout b, y, len, lanes);
+            if !masked {
+                let index = w.next();
+                let size = w.next();
+                let tag = w.next();
+                if !self.raising(inout b, inout m, inout w, full, false, index, size, tag) {
+                    return Value { id: invalid() };
+                }
+            }
+            return vector_slice_io(
+                inout b,
+                in m,
+                elem,
+                lanes,
+                store,
+                masked,
+                base,
+                y,
+                z,
+                stride,
+                available,
+                full
+            );
         }
         if form == SEQ_SUB_SLICE {
             let chunk = w.next() != 0;
