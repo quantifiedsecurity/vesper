@@ -40,9 +40,6 @@ pub const SNP_REPORT_VERSION_MIT_VECTORS: u32 = 5;
 pub const SNP_REPORT_VERSION_ETCB: u32 = 6;
 /// First version with the CPUID family, model and stepping fields.
 pub const SNP_REPORT_VERSION_CPUID: u32 = 3;
-/// `FLAGS.SIGNING_KEY`, bits 4:2.
-const SNP_FLAGS_SIGNING_KEY_SHIFT: u32 = 2;
-const SNP_FLAGS_SIGNING_KEY_MASK: u32 = 7;
 /// A signature component: a 72-byte little-endian field holding a 48-byte
 /// P-384 scalar, zero-extended.
 const SIG_COMPONENT_LE_LEN: usize = 72;
@@ -72,21 +69,6 @@ const SIG_RESERVED_LEN: usize = 368;
 /// Indexes of the CPUID family and model in [`SnpReport::cpuid`].
 pub(crate) const CPUID_FAMILY: usize = 0;
 pub(crate) const CPUID_MODEL: usize = 1;
-/// CPUID families 19h (Milan, Genoa) and 1Ah (Turin, Venice), and the
-/// models that name Milan and Genoa.
-const FAMILY_19H: u8 = 0x19;
-const FAMILY_1AH: u8 = 0x1A;
-const MILAN_MODEL: u8 = 0x01;
-const GENOA_MODEL: u8 = 0x11;
-/// The high nibble of the model is the extended model; Turin's is 0 or 1.
-const EXTENDED_MODEL_SHIFT: u32 = 4;
-const TURIN_MAX_EXTENDED_MODEL: u8 = 1;
-/// "Venice": family 1Ah, models 50h..5Fh and C0h..CFh.
-const VENICE_FAMILY: u8 = FAMILY_1AH;
-const VENICE_MODELS_A_FIRST: u8 = 0x50;
-const VENICE_MODELS_A_LAST: u8 = 0x5F;
-const VENICE_MODELS_B_FIRST: u8 = 0xC0;
-const VENICE_MODELS_B_LAST: u8 = 0xCF;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnpReport {
@@ -262,12 +244,16 @@ impl SnpReport {
     /// processor (family `1Ah`, model `50h..5Fh` or `C0h..CFh`, as in VirTEE
     /// `sev`'s `Generation::identify_cpu`).
     pub fn is_venice(&self) -> bool {
-        self.version >= SNP_REPORT_VERSION_CPUID && is_venice_cpuid(self.cpuid)
+        crate::port_binding::amd_is_venice(
+            u64::from(self.version),
+            u64::from(self.cpuid[CPUID_FAMILY]),
+            u64::from(self.cpuid[CPUID_MODEL]),
+        )
     }
 
     /// `SIGNING_KEY` field: 0 = VCEK, 1 = VLEK, 7 = none.
     pub fn signing_key(&self) -> u32 {
-        (self.flags >> SNP_FLAGS_SIGNING_KEY_SHIFT) & SNP_FLAGS_SIGNING_KEY_MASK
+        crate::port_binding::amd_signing_key(u64::from(self.flags)) as u32
     }
 
     /// The processor family named by the report's CPUID fields (version 3
@@ -277,16 +263,17 @@ impl SnpReport {
     /// and for any other processor.
     pub fn product(&self) -> Option<crate::roots::AmdProduct> {
         use crate::roots::AmdProduct;
-        if self.version < SNP_REPORT_VERSION_CPUID {
-            return None;
-        }
-        let [family, model, _stepping] = self.cpuid;
-        match (family, model) {
-            (FAMILY_19H, MILAN_MODEL) => Some(AmdProduct::Milan),
-            (FAMILY_19H, GENOA_MODEL) => Some(AmdProduct::Genoa),
-            (FAMILY_1AH, m) if m >> EXTENDED_MODEL_SHIFT <= TURIN_MAX_EXTENDED_MODEL => {
-                Some(AmdProduct::Turin)
-            }
+        const PRODUCT_MILAN: u64 = 1;
+        const PRODUCT_GENOA: u64 = 2;
+        const PRODUCT_TURIN: u64 = 3;
+        match crate::port_binding::amd_cpuid_product(
+            u64::from(self.version),
+            u64::from(self.cpuid[CPUID_FAMILY]),
+            u64::from(self.cpuid[CPUID_MODEL]),
+        ) {
+            PRODUCT_MILAN => Some(AmdProduct::Milan),
+            PRODUCT_GENOA => Some(AmdProduct::Genoa),
+            PRODUCT_TURIN => Some(AmdProduct::Turin),
             _ => None,
         }
     }
@@ -373,15 +360,6 @@ pub fn verify_snp_report_with_collateral(
     let verified = verify_snp_collateral(bytes, collateral, root, now_ns, baseline)?;
     let claims = snp_vesper_claims(&verified.report, runtime)?;
     Ok((claims, verified))
-}
-
-fn is_venice_cpuid(cpuid: [u8; 3]) -> bool {
-    cpuid[CPUID_FAMILY] == VENICE_FAMILY
-        && matches!(
-            cpuid[CPUID_MODEL],
-            VENICE_MODELS_A_FIRST..=VENICE_MODELS_A_LAST
-                | VENICE_MODELS_B_FIRST..=VENICE_MODELS_B_LAST
-        )
 }
 
 /// An `ETCB_VERSION` (version-6 reports on Venice): fourteen one-byte SVNs,
@@ -474,6 +452,192 @@ impl SnpEtcb {
     /// Every component at least `floor`'s (a component-wise, not
     /// lexicographic, comparison).
     pub fn at_least(&self, floor: &SnpEtcb) -> bool {
-        self.svns().iter().zip(floor.svns()).all(|(h, f)| *h >= f)
+        crate::port_binding::amd_etcb_at_least(&self.svns(), &floor.svns())
+    }
+}
+
+#[cfg(test)]
+mod port_differential {
+    use super::*;
+    use crate::roots::AmdProduct;
+    use std::hint::black_box;
+    use vesper_bench::{BenchCase, Invocation, RunConfig, analyze_pairs, run_abba};
+
+    const SNP_FLAGS_SIGNING_KEY_SHIFT: u32 = 2;
+    const SNP_FLAGS_SIGNING_KEY_MASK: u32 = 7;
+    const FAMILY_19H: u8 = 0x19;
+    const FAMILY_1AH: u8 = 0x1A;
+    const MILAN_MODEL: u8 = 0x01;
+    const GENOA_MODEL: u8 = 0x11;
+    const EXTENDED_MODEL_SHIFT: u32 = 4;
+    const TURIN_MAX_EXTENDED_MODEL: u8 = 1;
+    const VENICE_MODELS_A_FIRST: u8 = 0x50;
+    const VENICE_MODELS_A_LAST: u8 = 0x5F;
+    const VENICE_MODELS_B_FIRST: u8 = 0xC0;
+    const VENICE_MODELS_B_LAST: u8 = 0xCF;
+
+    fn rust_is_venice(version: u32, cpuid: [u8; 3]) -> bool {
+        version >= SNP_REPORT_VERSION_CPUID
+            && cpuid[CPUID_FAMILY] == FAMILY_1AH
+            && matches!(
+                cpuid[CPUID_MODEL],
+                VENICE_MODELS_A_FIRST..=VENICE_MODELS_A_LAST
+                    | VENICE_MODELS_B_FIRST..=VENICE_MODELS_B_LAST
+            )
+    }
+
+    fn rust_product(version: u32, cpuid: [u8; 3]) -> Option<AmdProduct> {
+        if version < SNP_REPORT_VERSION_CPUID {
+            return None;
+        }
+        match (cpuid[CPUID_FAMILY], cpuid[CPUID_MODEL]) {
+            (FAMILY_19H, MILAN_MODEL) => Some(AmdProduct::Milan),
+            (FAMILY_19H, GENOA_MODEL) => Some(AmdProduct::Genoa),
+            (FAMILY_1AH, m) if m >> EXTENDED_MODEL_SHIFT <= TURIN_MAX_EXTENDED_MODEL => {
+                Some(AmdProduct::Turin)
+            }
+            _ => None,
+        }
+    }
+
+    fn dummy_report(version: u32, flags: u32, cpuid: [u8; 3]) -> SnpReport {
+        SnpReport {
+            version,
+            guest_svn: 0,
+            policy: 0,
+            family_id: [0u8; 16],
+            image_id: [0u8; 16],
+            vmpl: 0,
+            signature_algo: 0,
+            current_tcb: 0,
+            platform_info: 0,
+            flags,
+            report_data: [0u8; 64],
+            measurement: [0u8; 48],
+            host_data: [0u8; 32],
+            id_key_digest: [0u8; 48],
+            author_key_digest: [0u8; 48],
+            report_id: [0u8; 32],
+            report_id_ma: [0u8; 32],
+            reported_tcb: 0,
+            cpuid,
+            chip_id: [0u8; 64],
+            committed_tcb: 0,
+            current_version: [0u8; 3],
+            committed_version: [0u8; 3],
+            launch_tcb: 0,
+            launch_mit_vector: 0,
+            current_mit_vector: 0,
+            current_etcb: None,
+            launch_etcb: None,
+            committed_etcb: None,
+            signature_r_s: [0u8; 96],
+        }
+    }
+
+    #[test]
+    fn snp_policy_matches_rust_reference() {
+        for version in [2u32, 3, 5, 6] {
+            for family in [0x18u8, 0x19, 0x1A, 0x1B] {
+                for model in [
+                    0x00u8, 0x01, 0x10, 0x11, 0x1F, 0x20, 0x4F, 0x50, 0x5F, 0x60, 0xBF, 0xC0, 0xCF,
+                    0xD0,
+                ] {
+                    let cpuid = [family, model, 0];
+                    let report = dummy_report(version, 0, cpuid);
+                    assert_eq!(report.is_venice(), rust_is_venice(version, cpuid));
+                    assert_eq!(report.product(), rust_product(version, cpuid));
+                }
+            }
+        }
+        for bits in 0u32..32 {
+            let flags = bits << 1;
+            let report = dummy_report(3, flags, [0; 3]);
+            assert_eq!(
+                report.signing_key(),
+                (flags >> SNP_FLAGS_SIGNING_KEY_SHIFT) & SNP_FLAGS_SIGNING_KEY_MASK
+            );
+        }
+
+        let base = SnpEtcb::default();
+        for idx in 0..SNP_ETCB_SVNS {
+            let mut svns = [5u8; SNP_ETCB_SVNS];
+            let have = SnpEtcb::from_svns(svns);
+            svns[idx] = 6;
+            let higher = SnpEtcb::from_svns(svns);
+            assert!(have.at_least(&base));
+            assert!(!have.at_least(&higher));
+            assert!(higher.at_least(&have));
+        }
+    }
+
+    struct Arm<F: FnMut() -> u64>(F);
+
+    impl<F: FnMut() -> u64> BenchCase for Arm<F> {
+        type Input = ();
+        type Output = u64;
+        type Error = ();
+        fn setup(&mut self, _: Invocation) -> Result<(), ()> {
+            Ok(())
+        }
+        fn run(&mut self, (): ()) -> Result<u64, ()> {
+            Ok((self.0)())
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark; run in release with --ignored --nocapture"]
+    fn abba_snp_policy() {
+        let rounds = 1_000u64;
+        let have = SnpEtcb::from_svns([5u8; SNP_ETCB_SVNS]);
+        let floor = SnpEtcb::from_svns([4u8; SNP_ETCB_SVNS]);
+        let report = dummy_report(5, 1 << 2, [FAMILY_1AH, 0x55, 0]);
+        let rust_cycle = || {
+            let mut acc = 0u64;
+            for _ in 0..rounds {
+                acc ^= u64::from(rust_is_venice(report.version, report.cpuid));
+                acc ^= u64::from(
+                    (report.flags >> SNP_FLAGS_SIGNING_KEY_SHIFT) & SNP_FLAGS_SIGNING_KEY_MASK,
+                );
+                acc ^= rust_product(report.version, report.cpuid).map_or(0, |p| p as u64 + 1);
+                acc ^= u64::from(have.svns().iter().zip(floor.svns()).all(|(h, f)| *h >= f));
+            }
+            acc
+        };
+        let port_cycle = || {
+            let mut acc = 0u64;
+            for _ in 0..rounds {
+                acc ^= u64::from(report.is_venice());
+                acc ^= u64::from(report.signing_key());
+                acc ^= report.product().map_or(0, |p| p as u64 + 1);
+                acc ^= u64::from(have.at_least(&floor));
+            }
+            acc
+        };
+        assert_eq!(rust_cycle(), port_cycle());
+        let run = RunConfig {
+            epochs: 30,
+            warmup_epochs: 2,
+            operations_per_window: 8,
+            max_total_calls: 100_000,
+            max_elapsed_nanos: 600_000_000_000,
+            layout_seed: 1,
+        };
+        let bench = run_abba(
+            run,
+            &mut Arm(|| black_box(rust_cycle())),
+            &mut Arm(|| black_box(port_cycle())),
+        )
+        .expect("ABBA run");
+        let pairs = bench.pairs();
+        let analysis = analyze_pairs(pairs, 5_000).expect("analysis");
+        if let Some(i) = analysis.interval {
+            println!(
+                "snp_policy: 95% median interval of Vesper/Rust [{:.3}, {:.3}], {:?}",
+                i.lower.candidate_total() as f64 / i.lower.baseline_total() as f64,
+                i.upper.candidate_total() as f64 / i.upper.baseline_total() as f64,
+                analysis.decision
+            );
+        }
     }
 }
