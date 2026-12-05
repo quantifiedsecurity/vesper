@@ -2478,16 +2478,6 @@ impl Checker<'_> {
                                 && self.bind_view(value, env, true);
                             let actual = self.expr_expected(value, env, Usage::Own, ty);
                             self.expect_type(ty, &actual, value.span.clone());
-                            // An array literal bound with an annotation takes its
-                            // element kind (`let t: [u32; 4] = [1, 2, 3, 4]`), as
-                            // Stage 2 types it (#2691).
-                            if integer_array_literal(value, ty) {
-                                self.constrain_literals(value, ty);
-                                self.types.insert(
-                                    (value.span.start, value.span.end),
-                                    refine_annotation(ty, &actual),
-                                );
-                            }
                             let t = if *ty == Type::Infer {
                                 crate::numeric::default_type(&actual)
                             } else if hinted.is_some() {
@@ -6315,13 +6305,6 @@ impl Checker<'_> {
             .insert((span.start, span.end), outgoing);
         out
     }
-}
-/// Whether `e` is a tuple literal checked against an array type
-/// ([`crate::arrays::element`]) of one integer kind.
-fn integer_array_literal(e: &Expr, expected: &Type) -> bool {
-    matches!(e.kind, ExprKind::Tuple(_))
-        && crate::arrays::element(expected)
-            .is_some_and(|(t, _)| crate::numeric::IntegerKind::from_type(t).is_some())
 }
 pub fn literal_type(l: &Literal) -> Type {
     match l {
