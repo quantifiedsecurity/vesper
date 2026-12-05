@@ -11,6 +11,9 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "support/reference_encoders.rs"]
+mod reference_encoders;
+
 fn repository() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -78,6 +81,7 @@ fn run(compiler: &Path, args: &[String], out: Option<&Path>, stats: bool) -> Run
         let _ = std::fs::remove_file(out);
     }
     let mut cmd = Command::new(compiler);
+    reference_encoders::select(&mut cmd);
     cmd.current_dir(repository()).args(args);
     // Test `VESPER_STACK_BOUND` directly without `codegen_swap::verifiers`
     // intercepting `--verify-stack` first.

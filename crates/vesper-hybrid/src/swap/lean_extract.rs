@@ -22,14 +22,22 @@ static LEAN_EXTRACT_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// `vesper::lean::LeanExtractTable` from `modules/lean_extract`. A world
 /// the word format cannot hold (a literal wider than 64 bits) keeps Rust's
-/// extraction.
+/// extraction, and so does one the module declines.
 const VESPER_LEAN_EXTRACT: vesper::lean::LeanExtractTable = vesper::lean::LeanExtractTable {
     extract: |world| {
         let Some(input) = lean_words::cfg_input_full(world, true, true) else {
             return vesper::lean::rust_extract(world);
         };
-        LEAN_EXTRACT_CALLS.fetch_add(1, Relaxed);
-        decode(&lean_extract_binding::extract_text_words(&input))
+        match decode(&lean_extract_binding::extract_text_words(&input)) {
+            Ok(text) => {
+                LEAN_EXTRACT_CALLS.fetch_add(1, Relaxed);
+                Ok(text)
+            }
+            // A form the module does not extract yet (an or-pattern, a range
+            // operator) is Rust's to answer, so the hybrid reports what the
+            // default compiler reports.
+            Err(_) => vesper::lean::rust_extract(world),
+        }
     },
 };
 

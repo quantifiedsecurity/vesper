@@ -18,6 +18,9 @@ use ports::*;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "support/reference_encoders.rs"]
+mod reference_encoders;
+
 fn repository() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -91,6 +94,7 @@ fn build(
 ) -> (Vec<u8>, Vec<u8>, String) {
     let json = out.with_extension("json");
     let mut c = Command::new(compiler);
+    reference_encoders::select(&mut c);
     c.envs(env.iter().copied());
     c.arg("build");
     if !optimize {

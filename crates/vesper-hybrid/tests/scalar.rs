@@ -14,6 +14,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "support/reference_encoders.rs"]
+mod reference_encoders;
+
 fn repository() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
@@ -195,6 +198,7 @@ fn main() -> i64 {
 fn object(compiler: &Path, file: &Path, out: &Path, optimize: bool) -> (Vec<u8>, String) {
     let _ = std::fs::remove_file(out);
     let mut cmd = Command::new(compiler);
+    reference_encoders::select(&mut cmd);
     cmd.env("VESPER_HYBRID_STATS", "1")
         .args(["emit", "--emit", "object", "-o"])
         .arg(out)

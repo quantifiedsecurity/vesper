@@ -14,6 +14,9 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "support/reference_encoders.rs"]
+mod reference_encoders;
+
 fn repository() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -210,7 +213,9 @@ fn corpus(root: &Path) -> Vec<PathBuf> {
 
 fn run(compiler: &Path, cwd: &Path, args: &[String], out: &Path) -> (Output, Option<Vec<u8>>) {
     let _ = std::fs::remove_file(out);
-    let output = Command::new(compiler)
+    let mut command = Command::new(compiler);
+    reference_encoders::select(&mut command);
+    let output = command
         .current_dir(cwd)
         .env_remove("VESPER_HYBRID_STATS")
         .args(args)

@@ -161,13 +161,9 @@ fn gated_turns_on_exactly_the_flip_gate_passes() {
         );
     }
     assert!(passed > 0, "no swap is gated on");
-    // Off: the whole layout runs in Rust.
-    assert_eq!(
-        count(&output, "vesper-hybrid: check-layout answered "),
-        0,
-        "gated: the Vesper check-layout module answered calls"
-    );
-    // On: the parser, AST optimizer and bounds hoisting (all PASS).
+    // On: the whole layout (check-layout, PASS since #5344), the parser, AST
+    // optimizer and bounds hoisting.
+    assert!(count(&output, "vesper-hybrid: check-layout answered ") > 0);
     assert!(count(&output, "vesper-hybrid: parse answered ") > 0);
     assert!(count(&output, "vesper-hybrid: optimize proposed for ") > 0);
     assert!(count(&output, "vesper-hybrid: bounds-hoist hoisted ") > 0);
@@ -220,7 +216,7 @@ fn gated_default_builds_run_the_gated_set() {
         assert_eq!(line.on, line.config.is_some(), "swap {}", line.name);
     }
     assert!(count(&output, "vesper-hybrid: parse answered ") > 0);
-    assert_eq!(count(&output, "vesper-hybrid: check-layout answered "), 0);
+    assert!(count(&output, "vesper-hybrid: check-layout answered ") > 0);
 }
 
 /// Started as `vesper` (how the default compiler ships it: Bazel's
@@ -241,7 +237,7 @@ fn the_shipped_name_runs_the_gated_set() {
         assert_eq!(line.on, line.config.is_some(), "swap {}", line.name);
     }
     assert!(count(&output, "vesper-hybrid: parse answered ") > 0);
-    assert_eq!(count(&output, "vesper-hybrid: check-layout answered "), 0);
+    assert!(count(&output, "vesper-hybrid: check-layout answered ") > 0);
     let (set, lines) = swaps(&all);
     assert_eq!(set, "all");
     assert!(lines.iter().all(|l| l.on), "all: a swap is off");

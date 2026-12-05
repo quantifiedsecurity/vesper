@@ -19,6 +19,9 @@ use std::process::{Command, Output};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+#[path = "support/reference_encoders.rs"]
+mod reference_encoders;
+
 fn repository() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -149,6 +152,7 @@ fn run_with(
 ) -> Run {
     let _ = std::fs::remove_file(out);
     let mut cmd = Command::new(compiler);
+    reference_encoders::select(&mut cmd);
     cmd.current_dir(root).env_remove("VESPER_HYBRID_STATS");
     cmd.envs(env.iter().copied());
     let mut wrote = false;

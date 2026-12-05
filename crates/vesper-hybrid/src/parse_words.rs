@@ -16,6 +16,9 @@ use vesper_syntax::parser::{ARRAY_LENGTH_MARKER, ConstantDecl, Parse};
 pub const FORMAT: u64 = 1;
 
 const NONE: u32 = u32::MAX;
+/// Diagnostic codes of the Vesper parser (`parse.ves`) beyond `E0001` to `E0003`.
+const GENERATOR_RETURN_DIAGNOSTIC: u64 = 220;
+const YIELD_CONTEXT_DIAGNOSTIC: u64 = 222;
 /// Package the Vesper generator lowering gives its synthetic stream traits.
 /// Only the Vesper checker certifies that lowering; the Rust checker reads
 /// the parse-time lowering, whose traits are unqualified.
@@ -128,6 +131,8 @@ pub fn decode(source: &str, words: &[u64]) -> Parse {
             1 => "E0001",
             2 => "E0002",
             3 => "E0003",
+            GENERATOR_RETURN_DIAGNOSTIC => "E0220",
+            YIELD_CONTEXT_DIAGNOSTIC => "E0222",
             other => panic!("vesper-hybrid: parser diagnostic code {other}"),
         };
         let start = r.count();

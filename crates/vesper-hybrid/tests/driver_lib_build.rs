@@ -31,6 +31,9 @@ use ports::{PORTS, Port, Source, port_input};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "support/reference_encoders.rs"]
+mod reference_encoders;
+
 /// Libraries the driver must build in Vesper.
 const MIN_VESPER_BUILT: usize = 2;
 /// The target every library is built for, as the port harness's Stage 2
@@ -120,6 +123,7 @@ fn build(compiler: &Path, port: &Port, input: &Path, out: &Path, env: &[(&str, &
     let interface = out.join(format!("{library}.json"));
     let binding = out.join(format!("{library}_binding.rs"));
     let mut c = Command::new(compiler);
+    reference_encoders::select(&mut c);
     c.args(["build", "--lib", "--lib-name", library, "--target", TRIPLE])
         .arg(input)
         .arg("-o")
