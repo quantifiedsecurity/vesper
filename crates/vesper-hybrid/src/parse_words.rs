@@ -20,6 +20,8 @@ const NONE: u32 = u32::MAX;
 /// Only the Vesper checker certifies that lowering; the Rust checker reads
 /// the parse-time lowering, whose traits are unqualified.
 const GENERATOR_STREAM_PACKAGE: &str = "$generator_stream";
+/// Prefix of the frame types the Vesper generator lowering declares.
+const GENERATOR_FRAME_PREFIX: &str = "_generator_frame_";
 /// Binding that opens the body of a deferred generator shell.
 const GENERATOR_SHELL_MARKER: &str = "$generator_shell";
 const TYPE_ALIAS_ARENA: u64 = u64::MAX;
@@ -156,6 +158,7 @@ pub fn decode(source: &str, words: &[u64]) -> Parse {
 /// the Rust checker needs the parse-time lowering.
 fn uses_vesper_generator_lowering(module: &Module) -> bool {
     module.items.iter().any(|item| match item {
+        Item::Adt(adt) => adt.name.starts_with(GENERATOR_FRAME_PREFIX),
         Item::Function(f) => is_generator_shell(f),
         Item::Impl { methods, .. } => methods.iter().any(is_generator_shell),
         Item::Conformance(c) => {

@@ -99,6 +99,7 @@ const GENERATOR_BOUND_ARM_WORDS: u64 = 3;
 const GENERATOR_CAPTURE_WORDS: u64 = 3;
 const NAMED_PATTERN_FIELD_WORDS: u64 = 2;
 const OPTION_TYPE: Str = "Option";
+const EFFECT_OPERATION_SEPARATOR: Str = "::";
 const OPTION_ABSENT: Str = "Option::None";
 const OPTION_PRESENT: Str = "Option::Some";
 const OPTION_PRESENT_BARE: Str = "Some";
@@ -876,14 +877,14 @@ fn generator_resumptive_effect(in l: L, effects: u32) -> bool {
         return false;
     }
     for k in 0..count {
-        if !generator_linear_instance(in l, list_at(in l.ast, row.instances, k)) {
+        if !generator_row_instance(in l, list_at(in l.ast, row.instances, k)) {
             return false;
         }
     }
     true
 }
 
-fn generator_linear_instance(in l: L, instance: u32) -> bool {
+fn generator_row_instance(in l: L, instance: u32) -> bool {
     let effect = match l.ast.effect_nodes.get(idx_from_raw[EffectNode](instance)) {
         Option::Some(effect) => effect,
         Option::None => return false,
@@ -894,7 +895,7 @@ fn generator_linear_instance(in l: L, instance: u32) -> bool {
     for i in 0..l.ast.effect_decls.len() {
         if let Option::Some(decl) = l.ast.effect_decls.get(idx_from_raw[EffectDeclNode](n32(i))) {
             if decl.name == effect.name {
-                return decl.linear && decl.generics == 0;
+                return decl.generics == 0;
             }
         }
     }
@@ -1045,22 +1046,125 @@ fn register_generator_locals(
             in locals,
             false
         );
+        if pattern.kind == PAT_CONSTRUCTOR || pattern.kind == PAT_TUPLE {
+            let pattern_ty = if ty != none() {
+                ty
+            } else {
+                generator_inferred_type(
+                    inout l,
+                    node.value,
+                    original.params,
+                    locals.len(),
+                    in locals,
+                    false
+                )
+            };
+            if pattern_ty == none()
+                || !register_pattern_locals(
+                    inout l,
+                    original.generics,
+                    node.pat,
+                    pattern_ty,
+                    inout locals
+                )
+            {
+                return false;
+            }
+            continue;
+        }
+        let ty = if ty != none() || pattern.kind != PAT_BIND {
+            ty
+        } else {
+            generator_inferred_type(
+                inout l,
+                node.value,
+                original.params,
+                locals.len(),
+                in locals,
+                false
+            )
+        };
         if pattern.kind != PAT_BIND || ty == none() {
             return false;
         }
-        let slot_index = locals.len();
-        for j in 0..slot_index {
-            if let Option::Some(local) = locals.try_get_mut(j) {
-                if pattern.a == local.name && local.shadowed_at == GENERATOR_LOCAL_UNSHADOWED {
-                    local.shadowed_at = slot_index;
-                    break;
-                }
-            }
-        }
-        let local = generator_local(inout l, ty, node.mutable, pattern.a, slot_index, 0);
-        locals.push(local);
+        register_flat_local(inout l, inout locals, ty, node.mutable, pattern.a);
     }
     true
+}
+
+fn register_flat_local(
+    inout l: L,
+    inout locals: ChunkSeq[GeneratorLocal],
+    ty: u32,
+    mutable: bool,
+    name: u32
+) {
+    let slot_index = locals.len();
+    for j in 0..slot_index {
+        if let Option::Some(local) = locals.try_get_mut(j) {
+            if name == local.name && local.shadowed_at == GENERATOR_LOCAL_UNSHADOWED {
+                local.shadowed_at = slot_index;
+                break;
+            }
+        }
+    }
+    let local = generator_local(inout l, ty, mutable, name, slot_index, 0);
+    locals.push(local);
+}
+
+// The frame slots for the names a destructuring `let` binds: tuple elements
+// and nongeneric struct fields of copy type.
+fn register_pattern_locals(
+    inout l: L,
+    generics: u32,
+    id: u32,
+    ty: u32,
+    inout locals: ChunkSeq[GeneratorLocal]
+) -> bool {
+    let pat = pat_at(in l.ast, id);
+    let kind = type_at(in l.ast, ty);
+    if pat.kind == PAT_WILD {
+        return true;
+    }
+    if pat.kind == PAT_BIND {
+        if !generator_copy_capture(in l.ast, generics, ty) {
+            return false;
+        }
+        register_flat_local(inout l, inout locals, ty, false, pat.a);
+        return true;
+    }
+    if pat.kind == PAT_TUPLE
+        && kind.kind == TYPE_TUPLE
+        && list_len(in l.ast, pat.a) == list_len(in l.ast, kind.a)
+    {
+        for i in 0..list_len(in l.ast, pat.a) {
+            let child = list_at(in l.ast, pat.a, i);
+            let child_ty = list_at(in l.ast, kind.a, i);
+            if !register_pattern_locals(inout l, generics, child, child_ty, inout locals) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if pat.kind == PAT_CONSTRUCTOR
+        && kind.kind == TYPE_NAMED
+        && pat.a == kind.a
+        && kind.b == 0
+        && list_len(in l.ast, pat.b) % NAMED_PATTERN_FIELD_WORDS == 0
+    {
+        for i in 0..(list_len(in l.ast, pat.b) / NAMED_PATTERN_FIELD_WORDS) {
+            let at = wrapping_mul(i, NAMED_PATTERN_FIELD_WORDS);
+            let child_ty = generator_struct_field_type(in l, kind, list_at(in l.ast, pat.b, at));
+            let child = list_at(in l.ast, pat.b, wrapping_add(at, 1));
+            if child_ty == none()
+                || !register_pattern_locals(inout l, generics, child, child_ty, inout locals)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
 }
 
 fn generator_local_type(
@@ -1328,6 +1432,51 @@ fn plan_generator_block(
                 in flow.locals,
                 true
             );
+            let initializer = ex(in l, node.value);
+            let pattern_ty = if ty != none() {
+                ty
+            } else {
+                generator_inferred_type(
+                    inout l,
+                    node.value,
+                    flow.params,
+                    live,
+                    in flow.locals,
+                    true
+                )
+            };
+            if pattern_ty != none()
+                && (pattern.kind == PAT_CONSTRUCTOR || pattern.kind == PAT_TUPLE)
+                && !generator_contains_control(in l, in flow, initializer)
+            {
+                // `let T { a, b } = value;` runs as one step; the names it
+                // binds join the frame like any other local.
+                let mut after = live;
+                plan_generator_pattern(inout l, inout flow, node.pat, pattern_ty, inout after);
+                if !flow.supported {
+                    return;
+                }
+                let next = open_generator_step(inout flow, after);
+                if let Option::Some(step) = flow.steps.try_get_mut(pc) {
+                    step.statements.push(stmt);
+                    step.save = after;
+                    step.action = GeneratorAction::JumpGenerator(next);
+                }
+                pc = next;
+                continue;
+            }
+            let ty = if ty != none() || pattern.kind != PAT_BIND {
+                ty
+            } else {
+                generator_inferred_type(
+                    inout l,
+                    node.value,
+                    flow.params,
+                    live,
+                    in flow.locals,
+                    true
+                )
+            };
             if pattern.kind != PAT_BIND || ty == none() {
                 flow.supported = false;
                 return;
@@ -1336,7 +1485,6 @@ fn plan_generator_block(
             let local = generator_local(inout l, ty, node.mutable, pattern.a, slot, live);
             flow.locals.push(local);
             let next = open_generator_step(inout flow, inc(slot));
-            let initializer = ex(in l, node.value);
             if generator_contains_control(in l, in flow, initializer) {
                 plan_generator_value(
                     inout l,
@@ -1532,6 +1680,45 @@ fn generator_direct_callee(in l: L, call: ExprNode) -> Option[FnNode] {
         }
     }
     Option::None
+}
+
+// The result type of the nongeneric effect operation a call performs
+// (`Effect::operation(..)`), or none.
+fn generator_effect_operation_result(in l: L, call: ExprNode) -> u32 {
+    let callee = ex(in l, call.a);
+    if call.kind != EX_CALL || callee.kind != EX_NAME {
+        return none();
+    }
+    let mut spelled = String::new();
+    if !l.ast.names.resolve_into(symbol_from_id(callee.a), inout spelled) {
+        return none();
+    }
+    for i in 0..l.ast.effect_decls.len() {
+        let decl = match l.ast.effect_decls.get(idx_from_raw[EffectDeclNode](wrapping_u32(i))) {
+            Option::Some(decl) => decl,
+            Option::None => continue,
+        };
+        if decl.generics != 0 {
+            continue;
+        }
+        for j in 0..list_len(in l.ast, decl.ops) {
+            let op = fn_at(in l, list_at(in l.ast, decl.ops, j));
+            let mut qualified = String::new();
+            if !l.ast.names.resolve_into(symbol_from_id(decl.name), inout qualified) {
+                continue;
+            }
+            qualified.push_str(in EFFECT_OPERATION_SEPARATOR);
+            let mut operation = String::new();
+            if !l.ast.names.resolve_into(symbol_from_id(op.name), inout operation) {
+                continue;
+            }
+            qualified.push_str(in operation.as_str());
+            if qualified == spelled && op.generics == 0 && call.b == 0 {
+                return op.result;
+            }
+        }
+    }
+    none()
 }
 
 fn generator_declared_callee(in l: L, call: ExprNode) -> Option[FnNode] {
@@ -2270,8 +2457,49 @@ fn generator_scoped_call_result(
     if result != none() || node.b != 0 {
         return result;
     }
+    let performed = generator_effect_operation_result(in l, node);
+    if performed != none() {
+        return performed;
+    }
     let actuals = generator_argument_types(inout l, node.c, params, live, in locals, structured);
     generator_inferred_call_result(inout l, node, in actuals)
+}
+
+// The type of an initializer the declaration did not annotate: the probe
+// pass's type when there is one, else a call's signature or a name's binding.
+fn generator_inferred_type(
+    inout l: L,
+    id: u32,
+    params: u32,
+    live: u64,
+    in locals: ChunkSeq[GeneratorLocal],
+    structured: bool
+) -> u32 {
+    let probed = generator_expr_type(in l, id);
+    if probed != none() {
+        return probed;
+    }
+    let node = ex(in l, id);
+    if node.kind == EX_CALL {
+        return generator_scoped_call_result(inout l, node, params, live, in locals, structured);
+    }
+    if node.kind == EX_NAME {
+        return standalone_yield_type(inout l, params, node, live, in locals, structured);
+    }
+    // Both arms of a conditional have one type; so does a block's tail.
+    if node.kind == EX_BLOCK && node.a == 0 && node.b != none() {
+        return generator_inferred_type(inout l, node.b, params, live, in locals, structured);
+    }
+    if node.kind == EX_IF {
+        let yes = generator_inferred_type(inout l, node.b, params, live, in locals, structured);
+        if yes != none() {
+            return yes;
+        }
+        return generator_inferred_type(inout l, node.c, params, live, in locals, structured);
+    }
+    // Literals take their type from how they are used, which only the probe
+    // pass knows.
+    none()
 }
 
 fn generator_argument_types(
@@ -2980,9 +3208,60 @@ fn plan_generator_pattern(
         let payload = generator_payload_type(in l, kind, pat.a);
         let child = list_at(in l.ast, pat.b, 1);
         plan_generator_pattern(inout l, inout flow, child, payload, inout live);
+    } else if pat.kind == PAT_CONSTRUCTOR
+        && kind.kind == TYPE_NAMED
+        && pat.a == kind.a
+        && kind.b == 0
+        && list_len(in l.ast, pat.b) % NAMED_PATTERN_FIELD_WORDS == 0
+    {
+        for i in 0..(list_len(in l.ast, pat.b) / NAMED_PATTERN_FIELD_WORDS) {
+            let at = wrapping_mul(i, NAMED_PATTERN_FIELD_WORDS);
+            let child_ty = generator_struct_field_type(in l, kind, list_at(in l.ast, pat.b, at));
+            if child_ty == none() {
+                flow.supported = false;
+                return;
+            }
+            let child = list_at(in l.ast, pat.b, wrapping_add(at, 1));
+            plan_generator_pattern(inout l, inout flow, child, child_ty, inout live);
+        }
     } else {
         flow.supported = false;
     }
+}
+
+// The declared type of `field` in the nongeneric struct type `ty`, or none.
+fn generator_struct_field_type(in l: L, ty: TypeNode, field: u32) -> u32 {
+    for i in 0..l.ast.adts.len() {
+        let decl = match l.ast.adts.get(idx_from_raw[AdtNode](wrapping_u32(i))) {
+            Option::Some(decl) => decl,
+            Option::None => continue,
+        };
+        if decl.name != ty.a {
+            continue;
+        }
+        if decl.is_enum || decl.generics != 0 || list_len(in l.ast, decl.variants) != 1 {
+            return none();
+        }
+        let variant = match l.ast
+            .variants
+            .get(idx_from_raw[VariantNode](list_at(in l.ast, decl.variants, 0)))
+        {
+            Option::Some(variant) => variant,
+            Option::None => return none(),
+        };
+        for j in 0..list_len(in l.ast, variant.fields) {
+            if let Option::Some(member) = l.ast
+                .fields
+                .get(idx_from_raw[FieldNode](list_at(in l.ast, variant.fields, j)))
+            {
+                if member.name == field {
+                    return member.ty;
+                }
+            }
+        }
+        return none();
+    }
+    none()
 }
 
 fn generator_payload_type(in l: L, ty: TypeNode, variant: u32) -> u32 {

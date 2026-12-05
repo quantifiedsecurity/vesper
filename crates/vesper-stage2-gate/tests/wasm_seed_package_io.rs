@@ -2324,6 +2324,59 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_lowers_linear_generators_that_destructure_over_ordinary_effects() {
+    const GENERATOR: &str = r#"
+linear struct Ticket { value: u64 }
+copy struct Pair { low: u64, high: u64 }
+effect Measure { fn read(sink input: u64) -> u64; }
+effect Check { fn validate(sink input: u64) -> u64; }
+fn consume(sink ticket: Ticket) -> u64 { let Ticket { value } = ticket; value }
+linear gen fn observed(sink ticket: Ticket) -> Ticket eff [Measure, Check] {
+    let Ticket { value } = ticket;
+    let measured = if value == 0 { Check::validate(value) } else { Measure::read(value) };
+    yield Ticket { value: Check::validate(measured) };
+}
+gen fn pairs(pair: Pair) -> u64 {
+    let Pair { low, high } = pair;
+    let (first, second): (u64, u64) = (low, high);
+    yield first;
+    yield second;
+}
+"#;
+    with_large_stack(|| {
+        let source = format!(
+            "{GENERATOR}pub fn main() -> u64 {{
+    let mut total: u64 = 0;
+    let pair = Pair {{ low: 20, high: 22 }};
+    for item in pairs(pair) {{
+        total = total +% item;
+    }}
+    if total == 42 {{ 42 }} else {{ total }}
+}}\n"
+        );
+        let component = build_std("generator-destructuring-lets", &[], &source);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        // An abortable handler cannot be proved to preserve the linear frame.
+        let stem = "generator-abortable-handler-owner";
+        let source = format!(
+            "{GENERATOR}pub fn main() -> u64 {{
+    let mut cursor = observed(sink Ticket {{ value: 5 }});
+    let first: Option[Ticket] = handle Measure in {{
+        handle Check in {{ cursor.next() }} with {{ return x => x, validate(input, k) => k(input +% 1) }}
+    }} with {{ return x => x, read(input, k) => k(input *% 2) }};
+    match first {{
+        Option::Some(ticket) => consume(sink ticket),
+        Option::None => 0
+    }}
+}}\n"
+        );
+        let error = build(stem, &manifest(stem, &[], &[]), &source)
+            .expect_err("ordinary handlers may abort while the frame owns a ticket");
+        assert!(error.contains("E0402"), "{error}");
+    });
+}
+
+#[test]
 fn stage2_transfers_linear_capture_owners_in_yield_order() {
     const SOURCE: &str = r#"
 linear struct Ticket { amount: u64 }
