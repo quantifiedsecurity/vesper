@@ -5254,14 +5254,10 @@ impl<M: Module> Codegen<'_, '_, M> {
         // The sequence runtime's argument words (#2653): the first free of
         // a drop slot in an object defines the runtime there, as
         // `seq_ensure_runtime_if_hosted` does.
-        let join = self.own_scalar_join(body);
-        let scalar_graph = self.scalar_graph(body, join.as_ref());
-        let graph = scalar_graph.as_ref().map_or(body, |s| &s.f);
-        if (!crate::fip::seq_drop_plan(self.world, graph).is_empty()
-            || (self.drops_enabled() && self.seq_drops_temporary(graph)))
-            && !self.seq_has_jit()
-            && self.m.target_config().pointer_type() == types::I64
-        {
+        // Any sequence operation in an object defines the runtime on its first
+        // use, not only a drop (`seq_empty_header`, a push), so the words ride
+        // with every body the hook may emit there.
+        if !self.seq_has_jit() && self.m.target_config().pointer_type() == types::I64 {
             let windows =
                 self.m.isa().triple().operating_system == target_lexicon::OperatingSystem::Windows;
             let runtime = crate::codegen_swap::seq::runtime_args(windows);
@@ -5384,13 +5380,6 @@ impl<M: Module> Codegen<'_, '_, M> {
                             && self.seq_of_scalars(&ty))
                 })
             })
-    }
-    /// Whether graph `f` drops a temporary that frees memory.
-    fn seq_drops_temporary(&self, f: &crate::ir::FunctionIr) -> bool {
-        crate::fip::temporary_drops(self.world, f)
-            .values()
-            .flatten()
-            .any(|v| self.needs_drop(&f.values.get(v).cloned().unwrap_or(Type::Infer)))
     }
     /// A by-value projection transfers the selected field out of its
     /// temporary and releases the other fields. Box drops have their own
