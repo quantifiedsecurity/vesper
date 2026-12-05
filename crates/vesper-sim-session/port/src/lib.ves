@@ -1817,3 +1817,113 @@ pub fn warp_peer_begin_ack(
     head.extend(in ack.as_slice());
     (ranges, head)
 }
+
+// ---------------------------------------------------------------------------
+// Part 9: Warp NIC ack_path and FlowSpec numeric/bounds validation.
+
+const PPM_U32: u32 = 1000000;
+const MAX_ACK_EVERY: u32 = 1024;
+const MAX_ACK_RANGES: u32 = 64;
+
+const ACK_PATH_OK: u8 = 0;
+const ACK_PATH_BOUNDS: u8 = 1;
+const ACK_PATH_TOO_LARGE: u8 = 2;
+
+const FLOW_OK: u8 = 0;
+const FLOW_ERR_PPM: u8 = 1;
+const FLOW_ERR_FRAME_OR_BURSTS: u8 = 2;
+const FLOW_ERR_COUNT_OVERFLOW: u8 = 3;
+const FLOW_ERR_LAST_BURST: u8 = 4;
+const FLOW_ERR_PN_RANGE: u8 = 5;
+
+fn add_u32(a: u32, b: u32) -> Option[u32] {
+    if a > wrapping_sub(wrapping_u32(U32_MAX), b) {
+        Option::None
+    } else {
+        Option::Some(wrapping_add(a, b))
+    }
+}
+
+fn mul_u64(a: u64, b: u64) -> Option[u64] {
+    if a == 0 || b == 0 {
+        Option::Some(0)
+    } else if a > U64_MAX / b {
+        Option::None
+    } else {
+        Option::Some(wrapping_mul(a, b))
+    }
+}
+
+pub fn sim_validate_warp_ack_path(
+    ack_every: u32,
+    max_ack_delay_ns: u64,
+    max_ranges: u32,
+    frame_bytes: u32,
+    headroom: u32
+) -> u8 {
+    if ack_every == 0
+        || ack_every > MAX_ACK_EVERY
+        || max_ack_delay_ns == 0
+        || max_ranges == 0
+        || max_ranges > MAX_ACK_RANGES
+    {
+        ACK_PATH_BOUNDS
+    } else if ack_datagram_len(max_ranges) > wrapping_sub(frame_bytes, headroom) {
+        ACK_PATH_TOO_LARGE
+    } else {
+        ACK_PATH_OK
+    }
+}
+
+pub fn sim_validate_warp_flow(
+    malformed_ppm: u32,
+    unknown_cid_ppm: u32,
+    payload_bytes: u32,
+    frame_bytes: u32,
+    headroom: u32,
+    bursts: u64,
+    burst_packets: u32,
+    burst_interval_ns: u64,
+    start_ns: u64,
+    first_pn: u64,
+    max_virtual_ns: u64,
+    acc_packets: u64
+) -> (u8, u64) {
+    if malformed_ppm > PPM_U32 || unknown_cid_ppm > PPM_U32 {
+        return (FLOW_ERR_PPM, acc_packets);
+    }
+    let payload_limit = wrapping_sub(frame_bytes, headroom);
+    let fit = match add_u32(payload_bytes, wrapping_u32(SHORT_HEADER_BYTES)) {
+        Option::Some(len) => len <= payload_limit,
+        Option::None => false,
+    };
+    if !fit || bursts == 0 || burst_packets == 0 {
+        return (FLOW_ERR_FRAME_OR_BURSTS, acc_packets);
+    }
+    let count = match mul_u64(bursts, widen_u64(burst_packets)) {
+        Option::Some(c) => c,
+        Option::None => return (FLOW_ERR_COUNT_OVERFLOW, acc_packets),
+    };
+    let next_acc = match add(acc_packets, count) {
+        Option::Some(n) => n,
+        Option::None => return (FLOW_ERR_COUNT_OVERFLOW, acc_packets),
+    };
+    let last_ok = match mul_u64(wrapping_sub(bursts, 1), burst_interval_ns) {
+        Option::Some(span) => match add(span, start_ns) {
+            Option::Some(t) => t <= max_virtual_ns,
+            Option::None => false,
+        },
+        Option::None => false,
+    };
+    if !last_ok {
+        return (FLOW_ERR_LAST_BURST, acc_packets);
+    }
+    let pn_ok = match add(first_pn, count) {
+        Option::Some(end_pn) => end_pn <= MAX_PACKET_NUMBER,
+        Option::None => false,
+    };
+    if !pn_ok {
+        return (FLOW_ERR_PN_RANGE, acc_packets);
+    }
+    (FLOW_OK, next_acc)
+}

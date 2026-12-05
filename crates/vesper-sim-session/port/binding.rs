@@ -866,7 +866,9 @@ unsafe extern "C" {
     fn vesper_sim_sim_validate_model_bounds(max_events: i64, max_epochs: i64, max_instances: i64, n_processes: i64, n_logs: i64, n_networks: i64, n_faults: i64, n_failures: i64) -> i64;
     fn vesper_sim_sim_validate_network_bounds(max_in_flight: i64, max_inbox: i64, max_message_bytes: i64, timeout_code: i64, unreachable_code: i64) -> i64;
     fn vesper_sim_sim_validate_process_timeline(result: *mut u64, events: *mut u64) -> i64;
+    fn vesper_sim_sim_validate_warp_ack_path(ack_every: i64, max_ack_delay_ns: i64, max_ranges: i64, frame_bytes: i64, headroom: i64) -> i64;
     fn vesper_sim_sim_validate_warp_bounds(max_in_flight: i64, max_leases: i64, n_nics: i64, n_links: i64, n_flows: i64, n_events: i64) -> i64;
+    fn vesper_sim_sim_validate_warp_flow(result: *mut u64, malformed_ppm: i64, unknown_cid_ppm: i64, payload_bytes: i64, frame_bytes: i64, headroom: i64, bursts: i64, burst_packets: i64, burst_interval_ns: i64, start_ns: i64, first_pn: i64, max_virtual_ns: i64, acc_packets: i64) -> i64;
     fn vesper_sim_sim_validate_warp_link_params(loss_ppm: i64, dup_ppm: i64, reorder_ppm: i64, ge_g2b: i64, ge_b2g: i64, ge_lg: i64, ge_lb: i64, buffer_packets: i64, rate_bps: i64) -> i64;
     fn vesper_sim_sim_warp_admit_allows(in_flight: i64, egress_in_flight: i64, max_in_flight: i64) -> i64;
     fn vesper_sim_sim_warp_burst_packet(result: *mut u64, rng: *mut u64, cid: i64, pkt_num: i64, malformed_ppm: i64, unknown_cid_ppm: i64, payload_bytes: i64) -> i64;
@@ -1453,6 +1455,15 @@ pub fn sim_validate_process_timeline(events: &[u64]) -> (bool, u64) {
     <(bool, u64) as Abi>::get(&result[0..])
 }
 
+/// Calls `sim_validate_warp_ack_path` of the Vesper library `sim` (`vesper_sim_sim_validate_warp_ack_path`).
+pub fn sim_validate_warp_ack_path(ack_every: u32, max_ack_delay_ns: u64, max_ranges: u32, frame_bytes: u32, headroom: u32) -> u8 {
+    // SAFETY: `vesper_sim_sim_validate_warp_ack_path` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_sim_sim_validate_warp_ack_path(ack_every as i64, max_ack_delay_ns as i64, max_ranges as i64, frame_bytes as i64, headroom as i64) };
+    raw as u8
+}
+
 /// Calls `sim_validate_warp_bounds` of the Vesper library `sim` (`vesper_sim_sim_validate_warp_bounds`).
 pub fn sim_validate_warp_bounds(max_in_flight: u64, max_leases: u64, n_nics: u64, n_links: u64, n_flows: u64, n_events: u64) -> u8 {
     // SAFETY: `vesper_sim_sim_validate_warp_bounds` has exactly this signature in the export ABI; every
@@ -1460,6 +1471,16 @@ pub fn sim_validate_warp_bounds(max_in_flight: u64, max_leases: u64, n_nics: u64
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_sim_sim_validate_warp_bounds(max_in_flight as i64, max_leases as i64, n_nics as i64, n_links as i64, n_flows as i64, n_events as i64) };
     raw as u8
+}
+
+/// Calls `sim_validate_warp_flow` of the Vesper library `sim` (`vesper_sim_sim_validate_warp_flow`).
+pub fn sim_validate_warp_flow(malformed_ppm: u32, unknown_cid_ppm: u32, payload_bytes: u32, frame_bytes: u32, headroom: u32, bursts: u64, burst_packets: u32, burst_interval_ns: u64, start_ns: u64, first_pn: u64, max_virtual_ns: u64, acc_packets: u64) -> (u8, u64) {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_sim_sim_validate_warp_flow` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_sim_sim_validate_warp_flow(result.as_mut_ptr(), malformed_ppm as i64, unknown_cid_ppm as i64, payload_bytes as i64, frame_bytes as i64, headroom as i64, bursts as i64, burst_packets as i64, burst_interval_ns as i64, start_ns as i64, first_pn as i64, max_virtual_ns as i64, acc_packets as i64) };
+    <(u8, u64) as Abi>::get(&result[0..])
 }
 
 /// Calls `sim_validate_warp_link_params` of the Vesper library `sim` (`vesper_sim_sim_validate_warp_link_params`).

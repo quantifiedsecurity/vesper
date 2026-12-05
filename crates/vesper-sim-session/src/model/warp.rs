@@ -76,6 +76,17 @@ const PEER_ACTION_NONE: u8 = 0;
 const PEER_ACTION_SEND_ACK: u8 = 1;
 const PEER_ACTION_ARM_DELAY: u8 = 2;
 const PEER_ACTION_DELAY_OVERFLOW: u8 = 3;
+/// Codes returned by `sim_validate_warp_ack_path`.
+const ACK_PATH_OK: u8 = 0;
+const ACK_PATH_BOUNDS: u8 = 1;
+const ACK_PATH_TOO_LARGE: u8 = 2;
+/// Codes returned by `sim_validate_warp_flow`.
+const FLOW_OK: u8 = 0;
+const FLOW_ERR_PPM: u8 = 1;
+const FLOW_ERR_FRAME_OR_BURSTS: u8 = 2;
+const FLOW_ERR_COUNT_OVERFLOW: u8 = 3;
+const FLOW_ERR_LAST_BURST: u8 = 4;
+const FLOW_ERR_PN_RANGE: u8 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -624,22 +635,27 @@ pub(crate) fn validate(
                     nic.name, ack.link
                 ));
             }
-            if ack.ack_every == 0
-                || ack.ack_every > MAX_ACK_EVERY
-                || ack.max_ack_delay_ns == 0
-                || ack.max_ranges == 0
-                || ack.max_ranges > MAX_ACK_RANGES
-            {
-                return fail(format!(
-                    "NIC {}: ack_every 1..={MAX_ACK_EVERY}, max_ack_delay_ns > 0, max_ranges 1..={MAX_ACK_RANGES}",
-                    nic.name
-                ));
-            }
-            if ack_datagram_len(ack.max_ranges) > nic.frame_bytes - nic.headroom {
-                return fail(format!(
-                    "NIC {}: an ACK datagram with {} ranges must fit a frame after the headroom",
-                    nic.name, ack.max_ranges
-                ));
+            match crate::port::sim_validate_warp_ack_path(
+                ack.ack_every,
+                ack.max_ack_delay_ns,
+                ack.max_ranges,
+                nic.frame_bytes,
+                nic.headroom,
+            ) {
+                ACK_PATH_OK => {}
+                ACK_PATH_BOUNDS => {
+                    return fail(format!(
+                        "NIC {}: ack_every 1..={MAX_ACK_EVERY}, max_ack_delay_ns > 0, max_ranges 1..={MAX_ACK_RANGES}",
+                        nic.name
+                    ));
+                }
+                ACK_PATH_TOO_LARGE => {
+                    return fail(format!(
+                        "NIC {}: an ACK datagram with {} ranges must fit a frame after the headroom",
+                        nic.name, ack.max_ranges
+                    ));
+                }
+                other => panic!("unexpected ack_path validation code {other}"),
             }
         }
     }
@@ -663,44 +679,45 @@ pub(crate) fn validate(
         let nic = nics
             .get(flow.nic.as_str())
             .ok_or_else(|| format!("flow {} names unknown NIC {}", flow.name, flow.nic))?;
-        if flow.malformed_ppm > super::link::PPM || flow.unknown_cid_ppm > super::link::PPM {
-            return fail(format!("flow {}: probabilities are ppm <= 10^6", flow.name));
-        }
-        let len = flow
-            .payload_bytes
-            .checked_add(umem::SHORT_HEADER_BYTES)
-            .filter(|len| *len <= nic.frame_bytes - nic.headroom);
-        if len.is_none() || flow.bursts == 0 || flow.burst_packets == 0 {
-            return fail(format!(
-                "flow {}: needs bursts and packets, and datagrams must fit a frame after the headroom",
-                flow.name
-            ));
-        }
-        let count = flow
-            .bursts
-            .checked_mul(u64::from(flow.burst_packets))
-            .ok_or("flow packet count overflows")?;
-        packets = packets
-            .checked_add(count)
-            .ok_or("flow packet count overflows")?;
-        let last = (flow.bursts - 1)
-            .checked_mul(flow.burst_interval_ns)
-            .and_then(|t| t.checked_add(flow.start_ns));
-        if last.is_none_or(|t| t > max_virtual_ns) {
-            return fail(format!(
-                "flow {}: its last burst exceeds max_virtual_ns",
-                flow.name
-            ));
-        }
-        if flow
-            .first_pn
-            .checked_add(count)
-            .is_none_or(|end| end > umem::MAX_PACKET_NUMBER)
-        {
-            return fail(format!(
-                "flow {}: packet numbers must stay below 2^62",
-                flow.name
-            ));
+        let (flow_code, next_packets) = crate::port::sim_validate_warp_flow(
+            flow.malformed_ppm,
+            flow.unknown_cid_ppm,
+            flow.payload_bytes,
+            nic.frame_bytes,
+            nic.headroom,
+            flow.bursts,
+            flow.burst_packets,
+            flow.burst_interval_ns,
+            flow.start_ns,
+            flow.first_pn,
+            max_virtual_ns,
+            packets,
+        );
+        match flow_code {
+            FLOW_OK => packets = next_packets,
+            FLOW_ERR_PPM => {
+                return fail(format!("flow {}: probabilities are ppm <= 10^6", flow.name));
+            }
+            FLOW_ERR_FRAME_OR_BURSTS => {
+                return fail(format!(
+                    "flow {}: needs bursts and packets, and datagrams must fit a frame after the headroom",
+                    flow.name
+                ));
+            }
+            FLOW_ERR_COUNT_OVERFLOW => return fail("flow packet count overflows"),
+            FLOW_ERR_LAST_BURST => {
+                return fail(format!(
+                    "flow {}: its last burst exceeds max_virtual_ns",
+                    flow.name
+                ));
+            }
+            FLOW_ERR_PN_RANGE => {
+                return fail(format!(
+                    "flow {}: packet numbers must stay below 2^62",
+                    flow.name
+                ));
+            }
+            other => panic!("unexpected flow validation code {other}"),
         }
     }
     if packets > MAX_FLOW_PACKETS {
@@ -1734,6 +1751,245 @@ mod port_differential {
             },
         );
         eprintln!("warp_peer_state port/rust median {med:.3}x [{lo:.3}, {hi:.3}]");
+    }
+
+    fn rust_validate_warp_ack_path(
+        ack_every: u32,
+        max_ack_delay_ns: u64,
+        max_ranges: u32,
+        frame_bytes: u32,
+        headroom: u32,
+    ) -> u8 {
+        if ack_every == 0
+            || ack_every > MAX_ACK_EVERY
+            || max_ack_delay_ns == 0
+            || max_ranges == 0
+            || max_ranges > MAX_ACK_RANGES
+        {
+            ACK_PATH_BOUNDS
+        } else if ack_datagram_len(max_ranges) > frame_bytes - headroom {
+            ACK_PATH_TOO_LARGE
+        } else {
+            ACK_PATH_OK
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rust_validate_warp_flow(
+        malformed_ppm: u32,
+        unknown_cid_ppm: u32,
+        payload_bytes: u32,
+        frame_bytes: u32,
+        headroom: u32,
+        bursts: u64,
+        burst_packets: u32,
+        burst_interval_ns: u64,
+        start_ns: u64,
+        first_pn: u64,
+        max_virtual_ns: u64,
+        acc_packets: u64,
+    ) -> (u8, u64) {
+        if malformed_ppm > super::super::link::PPM || unknown_cid_ppm > super::super::link::PPM {
+            return (FLOW_ERR_PPM, acc_packets);
+        }
+        let len = payload_bytes
+            .checked_add(umem::SHORT_HEADER_BYTES)
+            .filter(|len| *len <= frame_bytes - headroom);
+        if len.is_none() || bursts == 0 || burst_packets == 0 {
+            return (FLOW_ERR_FRAME_OR_BURSTS, acc_packets);
+        }
+        let Some(count) = bursts.checked_mul(u64::from(burst_packets)) else {
+            return (FLOW_ERR_COUNT_OVERFLOW, acc_packets);
+        };
+        let Some(next_acc) = acc_packets.checked_add(count) else {
+            return (FLOW_ERR_COUNT_OVERFLOW, acc_packets);
+        };
+        let last = (bursts - 1)
+            .checked_mul(burst_interval_ns)
+            .and_then(|t| t.checked_add(start_ns));
+        if last.is_none_or(|t| t > max_virtual_ns) {
+            return (FLOW_ERR_LAST_BURST, acc_packets);
+        }
+        if first_pn
+            .checked_add(count)
+            .is_none_or(|end| end > umem::MAX_PACKET_NUMBER)
+        {
+            return (FLOW_ERR_PN_RANGE, acc_packets);
+        }
+        (FLOW_OK, next_acc)
+    }
+
+    #[test]
+    fn validate_ack_path_and_flow_match_rust_reference() {
+        let mut rng = SplitMix64::new(0x1357_9bdf_2468_ace0);
+        for i in 0..DIFF_CASES {
+            let ack_every = if i % 7 == 0 {
+                0
+            } else if i % 11 == 0 {
+                MAX_ACK_EVERY + 1
+            } else {
+                ((rng.next_u64() % u64::from(MAX_ACK_EVERY)) + 1) as u32
+            };
+            let max_ack_delay_ns = if i % 13 == 0 {
+                0
+            } else {
+                (rng.next_u64() % 10_000) + 1
+            };
+            let max_ranges = if i % 5 == 0 {
+                0
+            } else if i % 17 == 0 {
+                MAX_ACK_RANGES + 1
+            } else {
+                ((rng.next_u64() % u64::from(MAX_ACK_RANGES)) + 1) as u32
+            };
+            let frame_bytes = 256 + ((rng.next_u64() % 1024) as u32);
+            let headroom = (rng.next_u64() % 128) as u32;
+            assert_eq!(
+                crate::port::sim_validate_warp_ack_path(
+                    ack_every,
+                    max_ack_delay_ns,
+                    max_ranges,
+                    frame_bytes,
+                    headroom,
+                ),
+                rust_validate_warp_ack_path(
+                    ack_every,
+                    max_ack_delay_ns,
+                    max_ranges,
+                    frame_bytes,
+                    headroom,
+                ),
+                "ack_path case {i}"
+            );
+
+            let malformed_ppm = if i % 19 == 0 {
+                super::super::link::PPM + 1
+            } else {
+                (rng.next_u64() % u64::from(super::super::link::PPM + 1)) as u32
+            };
+            let unknown_cid_ppm = if i % 23 == 0 {
+                super::super::link::PPM + 1
+            } else {
+                (rng.next_u64() % u64::from(super::super::link::PPM + 1)) as u32
+            };
+            let payload_bytes = if i % 29 == 0 {
+                u32::MAX - 2
+            } else {
+                (rng.next_u64() % 1500) as u32
+            };
+            let bursts = if i % 31 == 0 {
+                0
+            } else if i % 37 == 0 {
+                u64::MAX / 2
+            } else {
+                (rng.next_u64() % 100) + 1
+            };
+            let burst_packets = if i % 41 == 0 {
+                0
+            } else {
+                ((rng.next_u64() % 32) + 1) as u32
+            };
+            let burst_interval_ns = if i % 43 == 0 {
+                u64::MAX / 2
+            } else {
+                rng.next_u64() % 10_000
+            };
+            let start_ns = rng.next_u64() % 1_000_000;
+            let first_pn = if i % 47 == 0 {
+                umem::MAX_PACKET_NUMBER - 5
+            } else {
+                rng.next_u64() % 10_000
+            };
+            let max_virtual_ns = 2_000_000;
+            let acc_packets = if i % 53 == 0 { u64::MAX - 5 } else { i as u64 };
+            assert_eq!(
+                crate::port::sim_validate_warp_flow(
+                    malformed_ppm,
+                    unknown_cid_ppm,
+                    payload_bytes,
+                    frame_bytes,
+                    headroom,
+                    bursts,
+                    burst_packets,
+                    burst_interval_ns,
+                    start_ns,
+                    first_pn,
+                    max_virtual_ns,
+                    acc_packets,
+                ),
+                rust_validate_warp_flow(
+                    malformed_ppm,
+                    unknown_cid_ppm,
+                    payload_bytes,
+                    frame_bytes,
+                    headroom,
+                    bursts,
+                    burst_packets,
+                    burst_interval_ns,
+                    start_ns,
+                    first_pn,
+                    max_virtual_ns,
+                    acc_packets,
+                ),
+                "flow case {i}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn abba_validate_warp_ack_path_and_flow() {
+        const ROUNDS: usize = 40;
+        const ITERS: usize = 2_000;
+        let (ack_med, ack_lo, ack_hi) = measure_abba(
+            ROUNDS,
+            || {
+                for i in 0..ITERS {
+                    black_box(crate::port::sim_validate_warp_ack_path(
+                        4,
+                        1_000,
+                        8,
+                        2048,
+                        64 + (i as u32 & 15),
+                    ));
+                }
+            },
+            || {
+                for i in 0..ITERS {
+                    black_box(rust_validate_warp_ack_path(
+                        4,
+                        1_000,
+                        8,
+                        2048,
+                        64 + (i as u32 & 15),
+                    ));
+                }
+            },
+        );
+        eprintln!(
+            "warp_ack_path_validate port/rust median {ack_med:.3}x [{ack_lo:.3}, {ack_hi:.3}]"
+        );
+
+        let (flow_med, flow_lo, flow_hi) = measure_abba(
+            ROUNDS,
+            || {
+                for i in 0..ITERS {
+                    black_box(crate::port::sim_validate_warp_flow(
+                        10_000, 20_000, 1200, 2048, 64, 10, 8, 1000, 100, i as u64, 100_000, 0,
+                    ));
+                }
+            },
+            || {
+                for i in 0..ITERS {
+                    black_box(rust_validate_warp_flow(
+                        10_000, 20_000, 1200, 2048, 64, 10, 8, 1000, 100, i as u64, 100_000, 0,
+                    ));
+                }
+            },
+        );
+        eprintln!(
+            "warp_flow_validate port/rust median {flow_med:.3}x [{flow_lo:.3}, {flow_hi:.3}]"
+        );
     }
 
     fn rust_hex(bytes: &[u8]) -> String {
