@@ -236,13 +236,16 @@ bootstrap that queued for up to 15 minutes) took this check past the hour on
 `#5718` (#5809). Both status checks
 remain required for merge and release.
 
-A newer push cancels the older BuildBuddy run of the same action on every
-branch, main included (`allow_concurrent_runs_on_branches: []` in each
-action). Main takes about 8 merges an hour and each merge starts seven
-workflows of up to an hour, so uncancelled main runs queued every other check
-behind them on the shared executors (#5809). A main commit that a later merge
-superseded keeps no BuildBuddy result; the newest main commit carries the
-signal.
+The BuildBuddy checks run on pull requests and on a schedule (`17 */2 * * *`
+UTC, against the newest main commit), not on every push to main. Main takes
+about 8 merges an hour and each merge started seven workflows of up to an hour,
+so main runs queued every other check behind them on the shared executors
+(#5809); the cancel-on-push setting that came first left main with no finished
+run at all while merges kept landing. A main commit has a BuildBuddy result only
+when a scheduled run lands on it; release validation reads these statuses on the exact
+candidate SHA, so cut a release from a commit a scheduled run has checked. A newer push still cancels the older BuildBuddy
+run of the same action on every pull request branch
+(`allow_concurrent_runs_on_branches: []` in each action).
 
 The serial Stage 2 chain (`Stage2Self`, `Stage2SelfB`, `WasmtimePrecompile`,
 `Stage2PortBuilder`, `WacPlug`) runs in the check's VM under `rbe_build`
@@ -268,7 +271,7 @@ in "Hybrid driver tests", so "Test all targets" does not build it (#5905).
 
 The Lean/Logos replay tests include `lean4lean_*42`, `logos42_acceptance`,
 `oracle42_acceptance`, `resource_oracle42` (those three in
-`crates/vesper-oracles`), `resource_model42` and `replay42_kernel`. They run on every push to `main` and on pull requests
+`crates/vesper-oracles`), `resource_model42` and `replay42_kernel`. They run on every scheduled `main` run and on pull requests
 that touch paths in `.aspect/lean-replay-scope.axl`. Put `[ci full]` in a
 PR commit message to force a replay. The replay step queries the tagged
 test labels and builds only those targets and their dependencies.
