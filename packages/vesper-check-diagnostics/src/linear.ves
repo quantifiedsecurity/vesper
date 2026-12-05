@@ -128,15 +128,30 @@ copy struct Bound {
     owned: bool,
     consumed: bool,
     start: u64,
-    end: u64
+    end: u64,
+    // The use that moved the binding (valid once `consumed`).
+    moved_start: u64,
+    moved_end: u64
 }
 
+// What a `FailUnwind` reports: an abortable effect over a live linear
+// binding (E0402), a use of a moved place (E0303) or a linear binding left
+// unconsumed (E0302).
+pub const FINDING_ABORT: u8 = 0;
+pub const FINDING_MOVED: u8 = 1;
+pub const FINDING_UNCONSUMED: u8 = 2;
+
+// A diagnostic the proof found: its span (`start..end`), the binding's name
+// and span, and for a moved place the span of the use that moved it.
 pub copy struct FailUnwind {
+    kind: u8,
     start: u64,
     end: u64,
     name: u32,
     binding_start: u64,
-    binding_end: u64
+    binding_end: u64,
+    use_start: u64,
+    use_end: u64
 }
 
 struct Proof {
@@ -348,7 +363,9 @@ fn bound_at(in st: Proof, i: u64) -> Bound {
                 owned: true,
                 consumed: false,
                 start: 0,
-                end: 0
+                end: 0,
+                moved_start: 0,
+                moved_end: 0
             },
     }
 }
@@ -391,6 +408,48 @@ fn exhaust_from(inout st: Proof, from: u64) {
         if owes(bound_at(in st, i)) {
             st.ok = false;
         }
+    }
+}
+
+// `exhaust` of the bindings from index `from` on, reporting each owed one
+// (E0302) at `start..end` in name order, as Rust does.
+fn exhaust_report(inout ck: Ck, inout st: Proof, from: u64, start: u64, end: u64) {
+    let mut previous = NONE32;
+    loop {
+        let mut found = NONE64;
+        for i in from..st.binds.len() {
+            let b = bound_at(in st, i);
+            if !owes(b) {
+                continue;
+            }
+            if b.lin == LIN_UNKNOWN {
+                st.ok = false;
+                return;
+            }
+            if previous != NONE32 && !name_before(in ck, previous, b.name) {
+                continue;
+            }
+            if found == NONE64 || name_before(in ck, b.name, bound_at(in st, found).name) {
+                found = i;
+            }
+        }
+        if found == NONE64 {
+            break;
+        }
+        let mut b = bound_at(in st, found);
+        st.unwinds.push(FailUnwind {
+            kind: FINDING_UNCONSUMED,
+            start: start,
+            end: end,
+            name: b.name,
+            binding_start: b.start,
+            binding_end: b.end,
+            use_start: 0,
+            use_end: 0
+        });
+        previous = b.name;
+        b.consumed = true;
+        set_bound(inout st, found, b);
     }
 }
 
@@ -448,6 +507,9 @@ fn try_checkpoint(inout ck: Ck, inout st: Proof, ex: Ex) {
         }
         let b = bound_at(in st, found);
         st.unwinds.push(FailUnwind {
+            kind: FINDING_ABORT,
+            use_start: 0,
+            use_end: 0,
             start: ex.start,
             end: ex.end,
             name: b.name,
@@ -492,7 +554,13 @@ fn join(inout st: Proof, in left: ChunkSeq[Bound], in right: ChunkSeq[Bound]) {
             owned: a.owned,
             consumed: a.consumed || b.consumed,
             start: a.start,
-            end: a.end
+            end: a.end,
+            moved_start: if a.consumed {
+                a.moved_start
+            } else {
+                b.moved_start
+            },
+            moved_end: if a.consumed { a.moved_end } else { b.moved_end }
         });
     }
     st.binds = r#out;
@@ -642,7 +710,17 @@ fn use_name(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         return;
     }
     if b.consumed {
-        st.ok = false;
+        // E0303: a moved place used again (the proof goes on, as Rust does).
+        st.unwinds.push(FailUnwind {
+            kind: FINDING_MOVED,
+            start: ex.start,
+            end: ex.end,
+            name: b.name,
+            binding_start: b.start,
+            binding_end: b.end,
+            use_start: b.moved_start,
+            use_end: b.moved_end
+        });
         return;
     }
     if !own {
@@ -653,6 +731,8 @@ fn use_name(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         return;
     }
     b.consumed = true;
+    b.moved_start = ex.start;
+    b.moved_end = ex.end;
     set_bound(inout st, i, b);
 }
 
@@ -1009,7 +1089,9 @@ fn bind_pattern(inout ck: Ck, inout st: Proof, pat: u32, ty: u32, may_lin: bool,
             owned: owned,
             consumed: false,
             start: x.start,
-            end: x.end
+            end: x.end,
+            moved_start: 0,
+            moved_end: 0
         });
     } else if p.kind == PAT_TUPLE {
         let node = ck.ctx.types.node(ty);
@@ -1090,7 +1172,7 @@ fn block(inout ck: Ck, inout st: Proof, ex: Ex) {
     if !dead && ex.x != NONE32 {
         walk(inout ck, inout st, ex.x, true);
     }
-    exhaust_from(inout st, saved);
+    exhaust_report(inout ck, inout st, saved, ex.start, ex.end);
     st.binds.truncate(saved);
 }
 
@@ -1158,7 +1240,8 @@ fn match_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
         st.binds = copy_binds(in original);
         bind_pattern(inout ck, inout st, arm.pat, scrutinee_ty, true, !borrowed);
         walk(inout ck, inout st, arm.body, true);
-        exhaust_from(inout st, floor);
+        let arm_body = ck.ex(arm.body);
+        exhaust_report(inout ck, inout st, floor, arm_body.start, arm_body.end);
         st.binds.truncate(floor);
         let body_ty = ex_type(in ck, arm.body);
         if body_ty == NONE32 {
@@ -1352,7 +1435,8 @@ fn clause(inout ck: Ck, inout st: Proof, ex: Ex, c: u64) {
         }
     }
     walk(inout ck, inout st, cl.body, true);
-    exhaust_from(inout st, 0);
+    let clause_body = ck.ex(cl.body);
+    exhaust_report(inout ck, inout st, 0, clause_body.start, clause_body.end);
     st.binds = outer;
 }
 
@@ -1611,7 +1695,9 @@ pub fn linear_proof(
             owned: p.pass == P_SINK,
             consumed: false,
             start: p.start,
-            end: p.end
+            end: p.end,
+            moved_start: 0,
+            moved_end: 0
         });
     }
     for i in 0..ck.exs.len() {
@@ -1622,7 +1708,7 @@ pub fn linear_proof(
         }
     }
     walk(inout ck, inout st, body, true);
-    exhaust_from(inout st, 0);
+    exhaust_report(inout ck, inout st, 0, root.start, root.end);
     if st.ok {
         unwinds.extend(in st.unwinds.as_slice());
     }

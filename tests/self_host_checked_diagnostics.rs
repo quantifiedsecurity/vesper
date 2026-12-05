@@ -536,6 +536,10 @@ fn scalar_handler_state_preserves_linear_obligations() {
         assert!(rust(source).unwrap().is_empty(), "{source}");
         assert_eq!(vesper_fields(source), Err("post-checks".into()), "{source}");
     }
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
     for (source, code) in [
         (initialized.replace("resume(count, 1)", "count"), "E0302"),
         (
@@ -570,12 +574,16 @@ fn scalar_handler_state_preserves_linear_obligations() {
             rust(&source).unwrap().iter().any(|d| d.code == code),
             "{source}"
         );
-        assert_eq!(
+        // Either declined, or the diagnostics are Rust's exactly.
+        tally.compare("scalar handler state", &source);
+        assert_ne!(
             vesper_fields(&source),
-            Err("ownership-linear".into()),
+            Err("post-checks".into()),
             "{source}"
         );
     }
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
     let linear_state = "linear struct Ticket { id: i64 }
         linear effect Read { fn next() -> i64; }
         fn count(sink seed: Ticket) -> i64 { handle c: Read state t = seed in { c.next() } with {
@@ -2623,6 +2631,131 @@ fn trace_programs_certify_only_when_no_rule_can_fire() {
             }
         }
     }
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+const TICKET_PRELUDE: &str = "linear struct Ticket {}
+         fn consume(sink ticket: Ticket) {
+             let Ticket {} = ticket;
+         }
+         fn peek(in ticket: Ticket) {}
+         fn make() -> Ticket {
+             Ticket {}
+         }
+         fn main() -> u64 {
+             0
+         }
+         ";
+
+/// Rust-rejected linear programs: the flag says whether Vesper must answer
+/// with Rust's diagnostics (E0302 and E0303 with labels) instead of declining.
+const OWNERSHIP_FINDING_SOURCES: &[(&str, bool)] = &[
+    // A linear parameter dropped at the end of the function (E0302).
+    ("fn drop_it(sink ticket: Ticket) {}", true),
+    // Two dropped parameters report in name order, not declaration order.
+    (
+        "fn drop_both(sink zed: Ticket, sink alpha: Ticket) {}",
+        true,
+    ),
+    // One of two parameters consumed.
+    (
+        "fn drop_one(sink zed: Ticket, sink alpha: Ticket) {
+             consume(sink zed);
+         }",
+        true,
+    ),
+    // A linear local dropped at the end of its function body.
+    (
+        "fn drop_local() {
+             let t = make();
+         }",
+        true,
+    ),
+    // A linear local dropped at the end of an inner block, with the outer
+    // parameter consumed.
+    (
+        "fn drop_inner(sink ticket: Ticket) {
+             {
+                 let inner = make();
+             };
+             consume(sink ticket);
+         }",
+        true,
+    ),
+    // A linear binding moved twice (E0303).
+    (
+        "fn twice(sink ticket: Ticket) {
+             consume(sink ticket);
+             consume(sink ticket);
+         }",
+        true,
+    ),
+    // Moved, then borrowed.
+    (
+        "fn moved_then_peeked(sink ticket: Ticket) {
+             consume(sink ticket);
+             peek(in ticket);
+         }",
+        true,
+    ),
+    // Moved three times: two reports, both labelled with the first move.
+    (
+        "fn thrice(sink ticket: Ticket) {
+             consume(sink ticket);
+             consume(sink ticket);
+             consume(sink ticket);
+         }",
+        true,
+    ),
+    // A linear local moved twice.
+    (
+        "fn local_twice() {
+             let t = make();
+             consume(sink t);
+             consume(sink t);
+         }",
+        true,
+    ),
+    // Consumed on one branch only (E0309, not modelled: declines).
+    (
+        "fn one_branch(sink ticket: Ticket, flag: bool) {
+             if flag {
+                 consume(sink ticket);
+             }
+         }",
+        false,
+    ),
+    // A correct program next to a dropped one.
+    (
+        "fn fine(sink ticket: Ticket) {
+             consume(sink ticket);
+         }
+         fn dropped(sink ticket: Ticket) {}",
+        true,
+    ),
+];
+
+#[test]
+fn ownership_findings_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, (body, answered)) in OWNERSHIP_FINDING_SOURCES.iter().enumerate() {
+        let source = format!("{TICKET_PRELUDE}{body}");
+        let name = format!("ownership finding {i}");
+        tally.compare(&name, &source);
+        let rows = rust(&source).expect(&source);
+        assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+        let answer = vesper(&source);
+        if *answered {
+            assert_eq!(answer, Answer::Rows(rows_of(&rows)), "{name}: {source}");
+        } else {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        }
+    }
+    tally.report("ownership finding sources");
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }

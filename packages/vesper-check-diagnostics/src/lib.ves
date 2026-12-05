@@ -69,7 +69,8 @@ use self::generators::{ShellLowering, lowered_standalone, marked_receivers_suppo
 use self::effects::{isa_profile_nodes, maybe_invalid_rows};
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic};
 use self::linear::{
-    FailUnwind, op_index, push_span, span_count, span_end, span_start, wrapping_intrinsic
+    FINDING_MOVED, FINDING_UNCONSUMED, FailUnwind, op_index, push_span, span_count, span_end,
+    span_start, wrapping_intrinsic
 };
 use self::ownership::{maybe_ownership_error};
 use self::pact_ast::{
@@ -137,6 +138,16 @@ const FAIL_UNWIND_MESSAGE: Str = "potentially abortable effect 'Fail' may discar
 const NAME_QUOTE: Str = "'";
 const LIVE_BINDING: Str = "live linear binding introduced here";
 const ABORT_HELP: Str = "An abortable checkpoint may discard a continuation that still owns this linear binding.";
+const MOVED_CODE: Str = "E0303";
+const MOVED_MESSAGE: Str = "use of moved place '";
+const MOVED_BINDING: Str = "binding introduced here";
+const MOVED_CAUSE: Str = "earlier ownership-taking use of this place";
+const MOVED_HELP: Str = "A moved non-copy place cannot be used again, including through an overlapping projection.";
+const UNCONSUMED_CODE: Str = "E0302";
+const UNCONSUMED_MESSAGE_START: Str = "linear value '";
+const UNCONSUMED_MESSAGE_END: Str = "' must be consumed exactly once; destructure it or pass it to a sink parameter";
+const UNCONSUMED_BINDING: Str = "linear binding introduced here";
+const UNCONSUMED_HELP: Str = "Every owned linear binding must be consumed exactly once on every returning path.";
 const REASON_UNWIND_ORDER: Str = "ownership-diagnostic-order";
 
 // Expression kinds of core typing (`E_*` in exprs.ves).
@@ -1151,20 +1162,57 @@ fn reason_text(in reason: Str) -> ChunkSeq[u8] {
 
 fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     let mut message = ChunkSeq::new[u8]();
-    message.extend(in FAIL_UNWIND_MESSAGE.as_bytes());
+    let code = if unwind.kind == FINDING_MOVED {
+        MOVED_CODE
+    } else if unwind.kind == FINDING_UNCONSUMED {
+        UNCONSUMED_CODE
+    } else {
+        ABORT_CODE
+    };
+    let text = if unwind.kind == FINDING_MOVED {
+        MOVED_MESSAGE
+    } else if unwind.kind == FINDING_UNCONSUMED {
+        UNCONSUMED_MESSAGE_START
+    } else {
+        FAIL_UNWIND_MESSAGE
+    };
+    message.extend(in text.as_bytes());
     ck.ctx.names.write(unwind.name, inout message);
-    message.extend(in NAME_QUOTE.as_bytes());
+    if unwind.kind == FINDING_UNCONSUMED {
+        message.extend(in UNCONSUMED_MESSAGE_END.as_bytes());
+    } else {
+        message.extend(in NAME_QUOTE.as_bytes());
+    }
     let mut row = new_diag(
         inout d,
-        in ABORT_CODE.as_bytes(),
+        in code.as_bytes(),
         in message.as_slice(),
         unwind.start,
         unwind.end
     );
-    let (a, b) = add_text(inout d, in LIVE_BINDING.as_bytes());
+    let binding_label = if unwind.kind == FINDING_MOVED {
+        MOVED_BINDING
+    } else if unwind.kind == FINDING_UNCONSUMED {
+        UNCONSUMED_BINDING
+    } else {
+        LIVE_BINDING
+    };
+    let (a, b) = add_text(inout d, in binding_label.as_bytes());
     d.rels.push(Rel { start: unwind.binding_start, end: unwind.binding_end, a: a, b: b });
     row.rel_n = 1;
-    let (help_a, help_b) = add_text(inout d, in ABORT_HELP.as_bytes());
+    if unwind.kind == FINDING_MOVED {
+        let (cause_a, cause_b) = add_text(inout d, in MOVED_CAUSE.as_bytes());
+        d.rels.push(Rel { start: unwind.use_start, end: unwind.use_end, a: cause_a, b: cause_b });
+        row.rel_n = 2;
+    }
+    let help = if unwind.kind == FINDING_MOVED {
+        MOVED_HELP
+    } else if unwind.kind == FINDING_UNCONSUMED {
+        UNCONSUMED_HELP
+    } else {
+        ABORT_HELP
+    };
+    let (help_a, help_b) = add_text(inout d, in help.as_bytes());
     row.has_help = true;
     row.help_a = help_a;
     row.help_b = help_b;
