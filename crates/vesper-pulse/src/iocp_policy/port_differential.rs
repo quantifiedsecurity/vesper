@@ -306,3 +306,32 @@ fn abba_iocp_policy() {
         );
     }
 }
+
+#[test]
+fn port_matches_the_rust_iocp_cancel_and_poll_policy() {
+    for state in [0u64, 1, 2, 3, 4, u64::MAX] {
+        assert_eq!(
+            port::iocp_cancel_state_action(state),
+            reference::iocp_cancel_state_action(state),
+            "iocp_cancel_state_action({state})"
+        );
+    }
+    for current_is_request in [false, true] {
+        assert_eq!(
+            port::iocp_cancel_offload_action(current_is_request),
+            reference::iocp_cancel_offload_action(current_is_request),
+            "iocp_cancel_offload_action({current_is_request})"
+        );
+    }
+    for had_error in [false, true] {
+        for completed_empty in [false, true] {
+            for wait in [false, true] {
+                assert_eq!(
+                    port::iocp_poll_after_batch(had_error, completed_empty, wait),
+                    reference::iocp_poll_after_batch(had_error, completed_empty, wait),
+                    "iocp_poll_after_batch({had_error}, {completed_empty}, {wait})"
+                );
+            }
+        }
+    }
+}

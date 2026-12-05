@@ -825,13 +825,14 @@ impl<T> IocpDriver<T> {
     fn cancel_offloaded(&self, id: RequestId, thread: usize) {
         let o = &self.offloaders[thread];
         let mut s = lock(&o.state);
-        if s.current == Some(id.0) {
-            // SAFETY: the thread handle is live (the JoinHandle owns it); the
-            // call only cancels that thread's pending synchronous I/O, which
-            // is this request's (checked under the state lock).
-            unsafe { CancelSynchronousIo(o.thread.as_raw_handle() as HANDLE) };
-        } else {
-            s.cancelled = Some(id.0);
+        match crate::iocp_policy::iocp_cancel_offload_action(s.current == Some(id.0)) {
+            crate::iocp_policy::CANCEL_OFFLOAD_SYNC_IO => {
+                // SAFETY: the thread handle is live (the JoinHandle owns it); the
+                // call only cancels that thread's pending synchronous I/O, which
+                // is this request's (checked under the state lock).
+                unsafe { CancelSynchronousIo(o.thread.as_raw_handle() as HANDLE) };
+            }
+            _ => s.cancelled = Some(id.0),
         }
     }
 }
@@ -968,14 +969,20 @@ impl<T> CompletionDriver<T> for IocpDriver<T> {
         if self.cancelling.contains(&id) {
             return Ok(false);
         }
-        match entry.state {
-            State::Posted(_) => Ok(false),
-            State::Offloaded(t) => {
-                self.cancel_offloaded(id, t);
+        let (state_code, thread) = match entry.state {
+            State::Posted(_) => (crate::iocp_policy::STATE_POSTED, 0),
+            State::Offloaded(t) => (crate::iocp_policy::STATE_OFFLOADED, t),
+            State::Socket(..) => (crate::iocp_policy::STATE_SOCKET, 0),
+            State::Kernel => (crate::iocp_policy::STATE_KERNEL, 0),
+        };
+        match crate::iocp_policy::iocp_cancel_state_action(state_code) {
+            crate::iocp_policy::CANCEL_STATE_NONE => Ok(false),
+            crate::iocp_policy::CANCEL_STATE_OFFLOAD => {
+                self.cancel_offloaded(id, thread);
                 self.cancelling.insert(id);
                 Ok(true)
             }
-            State::Socket(..) => {
+            crate::iocp_policy::CANCEL_STATE_SOCKET => {
                 let afd = self.afd()?;
                 let entry = &self.entries[&id];
                 // Marked first: a poll that already fired and finds the
@@ -999,7 +1006,7 @@ impl<T> CompletionDriver<T> for IocpDriver<T> {
                     }
                 }
             }
-            State::Kernel => {
+            _ => {
                 // SAFETY: cancels only the operation identified by this OVERLAPPED.
                 let ok = unsafe { CancelIoEx(handle(&entry.request.file), &entry.slot.ov) } != 0;
                 let (err_not_found, err) = if ok {
@@ -1093,14 +1100,19 @@ impl<T> CompletionDriver<T> for IocpDriver<T> {
                     }
                 }
             }
-            if let Some(error) = error {
-                return Err(PollError { error, completed });
+            match crate::iocp_policy::iocp_poll_after_batch(
+                error.is_some(),
+                completed.is_empty(),
+                wait,
+            ) {
+                crate::iocp_policy::POLL_ERROR => {
+                    let error = error.expect("policy saw an error");
+                    return Err(PollError { error, completed });
+                }
+                // Only re-armed socket polls were dequeued: keep waiting.
+                crate::iocp_policy::POLL_CONTINUE => continue,
+                _ => return Ok(completed),
             }
-            // Only re-armed socket polls were dequeued: keep waiting.
-            if completed.is_empty() && wait {
-                continue;
-            }
-            return Ok(completed);
         }
     }
 }

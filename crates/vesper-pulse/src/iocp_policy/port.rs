@@ -78,3 +78,15 @@ pub(crate) fn iocp_start_is_pending(ok: bool, code: u64) -> bool {
 pub(crate) fn iocp_finish_action(ok: bool, is_read: bool, bytes: u64, buffer_len: u64) -> u64 {
     ffi::iocp_finish_action(ok, is_read, bytes, buffer_len)
 }
+
+pub(crate) fn iocp_cancel_state_action(state: u64) -> u64 {
+    ffi::iocp_cancel_state_action(state)
+}
+
+pub(crate) fn iocp_cancel_offload_action(current_is_request: bool) -> u64 {
+    ffi::iocp_cancel_offload_action(current_is_request)
+}
+
+pub(crate) fn iocp_poll_after_batch(had_error: bool, completed_empty: bool, wait: bool) -> u64 {
+    ffi::iocp_poll_after_batch(had_error, completed_empty, wait)
+}

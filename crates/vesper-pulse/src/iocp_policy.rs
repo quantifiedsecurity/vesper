@@ -38,6 +38,23 @@ pub(crate) const FINISH_ERR_INVALID_LEN: u64 = 0;
 pub(crate) const FINISH_TRUNCATE: u64 = 1;
 pub(crate) const FINISH_PASS: u64 = 2;
 
+pub(crate) const STATE_KERNEL: u64 = 0;
+pub(crate) const STATE_POSTED: u64 = 1;
+pub(crate) const STATE_SOCKET: u64 = 2;
+pub(crate) const STATE_OFFLOADED: u64 = 3;
+
+pub(crate) const CANCEL_STATE_NONE: u64 = 0;
+pub(crate) const CANCEL_STATE_OFFLOAD: u64 = 1;
+pub(crate) const CANCEL_STATE_SOCKET: u64 = 2;
+pub(crate) const CANCEL_STATE_KERNEL: u64 = 3;
+
+pub(crate) const CANCEL_OFFLOAD_SYNC_IO: u64 = 0;
+pub(crate) const CANCEL_OFFLOAD_MARK: u64 = 1;
+
+pub(crate) const POLL_RETURN: u64 = 0;
+pub(crate) const POLL_CONTINUE: u64 = 1;
+pub(crate) const POLL_ERROR: u64 = 2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct IocpResult {
     pub is_ok: bool,
@@ -49,7 +66,8 @@ mod reference;
 #[cfg(all(windows, not(vesper_port)))]
 pub(crate) use reference::{
     iocp_afd_interest, iocp_binding_step, iocp_can_offload, iocp_cancel_io_ex_result,
-    iocp_finish_action, iocp_poll_timeout_ms, iocp_result, iocp_socket_poll_action,
+    iocp_cancel_offload_action, iocp_cancel_state_action, iocp_finish_action,
+    iocp_poll_after_batch, iocp_poll_timeout_ms, iocp_result, iocp_socket_poll_action,
     iocp_socket_would_block_action, iocp_start_is_pending, iocp_submit_handle_route,
     iocp_submit_precheck,
 };
@@ -59,7 +77,8 @@ mod port;
 #[cfg(all(windows, vesper_port))]
 pub(crate) use port::{
     iocp_afd_interest, iocp_binding_step, iocp_can_offload, iocp_cancel_io_ex_result,
-    iocp_finish_action, iocp_poll_timeout_ms, iocp_result, iocp_socket_poll_action,
+    iocp_cancel_offload_action, iocp_cancel_state_action, iocp_finish_action,
+    iocp_poll_after_batch, iocp_poll_timeout_ms, iocp_result, iocp_socket_poll_action,
     iocp_socket_would_block_action, iocp_start_is_pending, iocp_submit_handle_route,
     iocp_submit_precheck,
 };
