@@ -92,7 +92,7 @@ use @vesper/codegen-seq-emit::drops::{
 use super::wide::{
     emit_wide_binary, emit_wide_shift_by, emit_wide_surface_recorded, emit_wide_unary,
     integer_range_cast, narrow_result_kind, wide_checked_test, wide_negation_overflow,
-    wide_shift_by
+    wide_result, wide_shift_by
 };
 use super::{
     BODY_ERROR, DECLINED, HANDLED, coerce, emit_overflow_test, kind_max_imm, kind_min_imm,
@@ -1435,6 +1435,7 @@ fn float_cast_overflow(inout b: Builder, src: Value, to: u64) -> Value eff [Ffi[
     } else {
         nearest_f64(wrapping_shl_u64(1, wrapping_u32(exponent)))
     };
+    let truncated = ins_unary(inout b, Un::Trunc, src);
     let lo = if single {
         ins_f32const(inout b, to_bits_f32(nearest_f32(lower)))
     } else {
@@ -1445,7 +1446,6 @@ fn float_cast_overflow(inout b: Builder, src: Value, to: u64) -> Value eff [Ffi[
     } else {
         ins_f64const(inout b, to_bits_f64(upper))
     };
-    let truncated = ins_unary(inout b, Un::Trunc, src);
     let above = ins_fcmp(inout b, FloatCc::Ge, truncated, lo);
     let below = ins_fcmp(inout b, FloatCc::Lt, truncated, hi);
     let fits = ins_band(inout b, above, below);
@@ -3629,22 +3629,32 @@ impl Body {
         to: u64,
         checked: bool
     ) -> Value eff [Ffi[Cranelift]] {
-        let (result, overflow) = if from == 0 {
-            let overflow = if checked {
-                float_cast_overflow(inout b, src, to)
+        // A checked cast tests the range first and converts once the test has
+        // passed, as `float_math::native` and `wide_convert` do.
+        let mut result = Value { id: invalid() };
+        let mut overflow = Value { id: invalid() };
+        if from == 0 {
+            if checked {
+                overflow = float_cast_overflow(inout b, src, to);
             } else {
-                Value { id: invalid() }
-            };
-            (emit_float_unary(inout b, FUN_SAT_TO_INT, to, src), overflow)
+                result = emit_float_unary(inout b, FUN_SAT_TO_INT, to, src);
+            }
         } else {
-            integer_range_cast(inout b, src, from, to, checked, self.optimize)
-        };
+            let (first, flag) = integer_range_cast(inout b, src, from, to, checked, self.optimize);
+            result = first;
+            overflow = flag;
+        }
         if checked {
             let index = w.next();
             let size = w.next();
             let tag = w.next();
             if !self.raising(inout b, inout m, inout w, overflow, true, index, size, tag) {
                 return Value { id: invalid() };
+            }
+            if from == 0 {
+                result = emit_float_unary(inout b, FUN_SAT_TO_INT, to, src);
+            } else if is_wide_kind(from) || is_wide_kind(to) {
+                result = wide_result(inout b, result, to, self.optimize);
             }
         }
         // The call's result type canonicalizes an integer conversion's
@@ -3653,6 +3663,13 @@ impl Body {
         // canonicalization).
         if from != 0 && !is_wide_kind(to) {
             return coerce(inout b, result, narrow_result_kind(to), self.optimize);
+        }
+        // The clamped word of `float_to_integer` is canonicalized twice more
+        // before the call result is (the walk's conversion and its call
+        // site each coerce it).
+        if from == 0 && !is_wide_kind(to) {
+            let first = coerce(inout b, result, narrow_result_kind(to), self.optimize);
+            return coerce(inout b, first, narrow_result_kind(to), self.optimize);
         }
         result
     }
