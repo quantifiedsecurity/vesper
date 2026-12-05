@@ -157,19 +157,14 @@ impl KvmSlotPlan {
 
     /// Checks every rule in the module docs in O(n log n).
     pub fn verify(self, limits: &KvmHostLimits) -> Result<VerifiedKvmSlotPlan, PlanError> {
-        #[cfg(feature = "vesper-port")]
-        {
-            if let Some(e) = crate::binding::slot_plan_verify(&self.regions, *limits) {
-                return Err(e.into());
-            }
-            Ok(VerifiedKvmSlotPlan {
-                vm_id: self.vm_id,
-                regions: self.regions,
-                limits: *limits,
-            })
+        if let Some(e) = crate::binding::slot_plan_verify(&self.regions, *limits) {
+            return Err(e.into());
         }
-        #[cfg(not(feature = "vesper-port"))]
-        self.verify_reference(limits)
+        Ok(VerifiedKvmSlotPlan {
+            vm_id: self.vm_id,
+            regions: self.regions,
+            limits: *limits,
+        })
     }
 
     /// The Rust implementation of [`Self::verify`], kept for the ABBA
@@ -309,24 +304,19 @@ impl VerifiedKvmSlotPlan {
 /// Cross-VM host check for plans that will run on one host: VMs may share host
 /// memory only as identical, read-only ranges (deduplicated CAS pages).
 pub fn verify_cross_vm(plans: &[&VerifiedKvmSlotPlan]) -> Result<(), PlanError> {
-    #[cfg(feature = "vesper-port")]
-    {
-        let vms: Vec<u64> = plans.iter().map(|p| p.vm_id).collect();
-        let regions: Vec<PlannedRegion> = plans
-            .iter()
-            .flat_map(|p| p.regions.iter().copied())
-            .collect();
-        let region_vm: Vec<u64> = plans
-            .iter()
-            .flat_map(|p| std::iter::repeat_n(p.vm_id, p.regions.len()))
-            .collect();
-        match crate::binding::slot_plan_verify_cross_vm(&vms, &regions, &region_vm) {
-            Some(e) => Err(e.into()),
-            None => Ok(()),
-        }
+    let vms: Vec<u64> = plans.iter().map(|p| p.vm_id).collect();
+    let regions: Vec<PlannedRegion> = plans
+        .iter()
+        .flat_map(|p| p.regions.iter().copied())
+        .collect();
+    let region_vm: Vec<u64> = plans
+        .iter()
+        .flat_map(|p| std::iter::repeat_n(p.vm_id, p.regions.len()))
+        .collect();
+    match crate::binding::slot_plan_verify_cross_vm(&vms, &regions, &region_vm) {
+        Some(e) => Err(e.into()),
+        None => Ok(()),
     }
-    #[cfg(not(feature = "vesper-port"))]
-    verify_cross_vm_reference(plans)
 }
 
 /// The Rust implementation of [`verify_cross_vm`], kept for the ABBA

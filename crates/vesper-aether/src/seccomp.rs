@@ -505,13 +505,8 @@ impl SeccompProfile {
 
 /// The kernel's structural checks for the subset this module emits.
 pub fn validate(program: &[SockFilter]) -> Result<(), SeccompError> {
-    #[cfg(feature = "vesper-port")]
-    {
-        let words: Vec<u64> = program.iter().copied().map(pack_filter).collect();
-        crate::binding::seccomp_validate(&words).map_err(SeccompError::from)
-    }
-    #[cfg(not(feature = "vesper-port"))]
-    validate_reference(program)
+    let words: Vec<u64> = program.iter().copied().map(pack_filter).collect();
+    crate::binding::seccomp_validate(&words).map_err(SeccompError::from)
 }
 
 /// The Rust implementation of [`validate`], kept for differential tests.

@@ -121,7 +121,6 @@ mod memmap_entry {
 }
 
 /// `pvh_parse`'s output: five words per `PT_LOAD` segment.
-#[cfg(feature = "vesper-port")]
 mod segment_words {
     pub const COUNT: usize = 5;
     pub const PADDR: usize = 0;
@@ -246,35 +245,30 @@ fn scan_notes(notes: &[u8], found: &mut Option<u32>) -> Result<(), PvhError> {
 
 /// Parses and validates a PVH ELF against the guest RAM layout.
 pub fn parse_pvh_elf(elf: &[u8], memory: &GuestMemory) -> Result<PvhImage, PvhError> {
-    #[cfg(feature = "vesper-port")]
-    {
-        let mut ram = [0u64; crate::guest_mem::MAX_LAYOUT_WORDS];
-        let words = memory.layout_words(&mut ram);
-        // Room for one segment per declared program header (the port
-        // checks the count; this only sizes the buffer).
-        let declared = elf
-            .get(ehdr::PHNUM..ehdr::PHNUM + size_of::<u16>())
-            .map_or(0, |b| usize::from(u16::from_le_bytes([b[0], b[1]])));
-        let mut out = vec![0u64; segment_words::COUNT * declared.min(MAX_PHDRS)];
-        let (entry, count) =
-            crate::binding::pvh_parse(elf, &ram[..words], &mut out).map_err(PvhError::from)?;
-        let segments = out
-            .as_chunks::<{ segment_words::COUNT }>()
-            .0
-            .iter()
-            .take(count as usize)
-            .map(|w| LoadSegment {
-                paddr: w[segment_words::PADDR],
-                file_offset: w[segment_words::FILE_OFFSET],
-                file_bytes: w[segment_words::FILE_BYTES],
-                mem_bytes: w[segment_words::MEM_BYTES],
-                executable: w[segment_words::EXECUTABLE] != 0,
-            })
-            .collect();
-        Ok(PvhImage { entry, segments })
-    }
-    #[cfg(not(feature = "vesper-port"))]
-    parse_pvh_elf_reference(elf, memory)
+    let mut ram = [0u64; crate::guest_mem::MAX_LAYOUT_WORDS];
+    let words = memory.layout_words(&mut ram);
+    // Room for one segment per declared program header (the port
+    // checks the count; this only sizes the buffer).
+    let declared = elf
+        .get(ehdr::PHNUM..ehdr::PHNUM + size_of::<u16>())
+        .map_or(0, |b| usize::from(u16::from_le_bytes([b[0], b[1]])));
+    let mut out = vec![0u64; segment_words::COUNT * declared.min(MAX_PHDRS)];
+    let (entry, count) =
+        crate::binding::pvh_parse(elf, &ram[..words], &mut out).map_err(PvhError::from)?;
+    let segments = out
+        .as_chunks::<{ segment_words::COUNT }>()
+        .0
+        .iter()
+        .take(count as usize)
+        .map(|w| LoadSegment {
+            paddr: w[segment_words::PADDR],
+            file_offset: w[segment_words::FILE_OFFSET],
+            file_bytes: w[segment_words::FILE_BYTES],
+            mem_bytes: w[segment_words::MEM_BYTES],
+            executable: w[segment_words::EXECUTABLE] != 0,
+        })
+        .collect();
+    Ok(PvhImage { entry, segments })
 }
 
 /// The Rust implementation of [`parse_pvh_elf`], kept for the differential

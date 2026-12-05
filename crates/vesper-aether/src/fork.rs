@@ -102,14 +102,9 @@ pub struct VmGenIdWire {
 }
 impl VmGenIdWire {
     pub fn encode(&self) -> [u8; VMGENID_WIRE_BYTES] {
-        #[cfg(feature = "vesper-port")]
-        {
-            let mut out = [0u8; VMGENID_WIRE_BYTES];
-            crate::binding::fork_encode_vmgenid_wire(*self, &mut out);
-            out
-        }
-        #[cfg(not(feature = "vesper-port"))]
-        self.encode_reference()
+        let mut out = [0u8; VMGENID_WIRE_BYTES];
+        crate::binding::fork_encode_vmgenid_wire(*self, &mut out);
+        out
     }
     #[doc(hidden)]
     pub fn encode_reference(&self) -> [u8; VMGENID_WIRE_BYTES] {
@@ -123,10 +118,7 @@ impl VmGenIdWire {
         out
     }
     pub fn decode(bytes: &[u8]) -> Result<Self, ForkError> {
-        #[cfg(feature = "vesper-port")]
-        return crate::binding::fork_decode_vmgenid_wire(bytes).ok_or(ForkError::WrongLength);
-        #[cfg(not(feature = "vesper-port"))]
-        Self::decode_reference(bytes)
+        crate::binding::fork_decode_vmgenid_wire(bytes).ok_or(ForkError::WrongLength)
     }
     #[doc(hidden)]
     pub fn decode_reference(bytes: &[u8]) -> Result<Self, ForkError> {
