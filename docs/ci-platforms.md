@@ -256,6 +256,13 @@ object, so they take seconds.
 Draft pull requests don't start the BuildBuddy checks (`skip_drafts`); marking
 one ready does.
 
+A `heavy` Vesper object (`hybrid_driver`, a 12 GiB compile of about 1000 s) is
+built once, in the exec configuration, and forwarded by `vesper_exec_object`
+(`tools/bazel/vesper_port.bzl`). The Cargo build script of `vesper-hybrid` needs
+it there, and the binary and tests need it in the target configuration, so
+before #5901 "Test all targets" compiled it twice, one after the other: the
+18 GiB local budget fits one 12 GiB action at a time.
+
 The Lean/Logos replay tests include `lean4lean_*42`, `logos42_acceptance`,
 `oracle42_acceptance`, `resource_oracle42` (those three in
 `crates/vesper-oracles`), `resource_model42` and `replay42_kernel`. They run on every push to `main` and on pull requests

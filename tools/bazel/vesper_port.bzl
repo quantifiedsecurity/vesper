@@ -303,3 +303,33 @@ vesper_port_object = rule(
         ),
     },
 )
+
+def _exec_object_impl(ctx):
+    src = ctx.attr.src
+    return [
+        DefaultInfo(
+            files = src[DefaultInfo].files,
+            runfiles = src[DefaultInfo].default_runfiles,
+        ),
+        src[OutputGroupInfo],
+    ]
+
+# Builds `src` once, in an exec configuration, and forwards its files. A Cargo
+# build script's data is built in the exec configuration while the crate's
+# binary and tests build it in the target one, so a `heavy` object used as
+# build-script data compiled twice: on 2026-12-05 `hybrid_driver` ran its
+# 1000 s, 12 GiB compile two times in a row in "Test all targets", with the
+# local memory budget (18 GiB) allowing only one at a time. Reached through this
+# rule both configurations share the one exec-configuration action (#5901).
+vesper_exec_object = rule(
+    implementation = _exec_object_impl,
+    doc = "The files and output groups of `src`, built once in the exec configuration.",
+    attrs = {
+        "src": attr.label(
+            cfg = "exec",
+            mandatory = True,
+            providers = [OutputGroupInfo],
+            doc = "A `vesper_port_object`.",
+        ),
+    },
+)

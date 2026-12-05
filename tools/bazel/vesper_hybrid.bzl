@@ -18,11 +18,26 @@ workflow runs the Cargo divergence check.
 """
 
 load("//tools/bazel:defs.bzl", "vesper_crate")
-load("//tools/bazel:vesper_port.bzl", "VESPER_TARGET", "vesper_port_object")
+load("//tools/bazel:vesper_port.bzl", "VESPER_TARGET", "vesper_exec_object", "vesper_port_object")
 
 # Modules whose Rust compile outgrows a remote executor (tools/bazel/
 # vesper_port.bzl, HEAVY_COMPILE_MEMORY_MIB).
 _HEAVY_LIBRARIES = ["hybrid_driver"]
+
+def _port_object(name, library, heavy, **kwargs):
+    """One module's object; a heavy one is compiled once, in the exec configuration."""
+    compile_name = name + "_exec_build" if heavy else name
+    vesper_port_object(
+        name = compile_name,
+        heavy = heavy,
+        library = library,
+        package = ":" + library + "_package",
+        tags = ["manual"] if heavy else [],
+        target = VESPER_TARGET,
+        **kwargs
+    )
+    if heavy:
+        vesper_exec_object(name = name, src = ":" + compile_name)
 
 def vesper_hybrid(divergent = {}, **kwargs):
     """The hybrid compiler crate in this package.
@@ -46,13 +61,7 @@ def vesper_hybrid(divergent = {}, **kwargs):
         if name not in modules:
             fail("%s names no directory of modules/ with a Loom.toml" % name)
     for library in modules:
-        vesper_port_object(
-            name = library + "_vesper",
-            heavy = library in _HEAVY_LIBRARIES,
-            library = library,
-            package = ":" + library + "_package",
-            target = VESPER_TARGET,
-        )
+        _port_object(library + "_vesper", library, library in _HEAVY_LIBRARIES)
         native.filegroup(
             name = library + "_vesper_binding",
             srcs = [":" + library + "_vesper"],
@@ -65,14 +74,12 @@ def vesper_hybrid(divergent = {}, **kwargs):
         env["VESPER_HYBRID_OBJECT_" + key] = "$(execpath :%s_vesper)" % library
         env["VESPER_HYBRID_BINDING_" + key] = "$(execpath :%s_vesper_binding)" % library
         if library in divergent:
-            vesper_port_object(
-                name = library + "_vesper_divergent",
+            _port_object(
+                library + "_vesper_divergent",
+                library,
+                library in _HEAVY_LIBRARIES,
                 edit_src = divergent[library]["edit_src"],
                 edits = divergent[library]["edits"],
-                heavy = library in _HEAVY_LIBRARIES,
-                library = library,
-                package = ":" + library + "_package",
-                target = VESPER_TARGET,
             )
     vesper_crate(
         build_script_data = data + kwargs.pop("build_script_data", []),
