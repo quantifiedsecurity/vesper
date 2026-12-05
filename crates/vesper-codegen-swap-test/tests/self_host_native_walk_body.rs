@@ -13906,3 +13906,53 @@ fn vesper_guard_never_local_matches() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// Two and three `let ... else` guards bind several `Never` locals in one
+/// function. The hook homes each in a word slot, zeroed, like the walk does,
+/// so the SSA builder's removed values are numbered alike (#5903).
+const TWO_GUARDS_SOURCE: &str = "
+fn first_two(o: Option[u64], p: Option[u64]) -> u64 {
+    let Option::Some(a) = o else { return 1; };
+    let Option::Some(b) = p else { return 1; };
+    wrapping_add(a, b)
+}
+fn main() -> u64 {
+    first_two(Option::Some(5), Option::Some(6))
+}
+";
+
+const THREE_GUARDS_SOURCE: &str = "
+fn first_three(o: Option[u64], p: Option[u64], q: Option[u64]) -> u64 {
+    let Option::Some(a) = o else { return 1; };
+    let Option::Some(b) = p else { return 2; };
+    let Option::Some(c) = q else { return 3; };
+    wrapping_add(wrapping_add(a, b), c)
+}
+fn main() -> u64 {
+    first_three(Option::Some(5), Option::Some(6), Option::Some(7))
+}
+";
+
+#[test]
+fn vesper_two_guard_never_locals_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(TWO_GUARDS_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let total = both("two_guards", &checked.world, true);
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+#[test]
+fn vesper_three_guard_never_locals_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(THREE_GUARDS_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let total = both("three_guards", &checked.world, true);
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
