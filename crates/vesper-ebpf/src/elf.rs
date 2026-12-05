@@ -24,7 +24,7 @@
 //! Map definitions are read back from the BTF by [`read_object`], so the
 //! round trip exercises the same information an external loader uses.
 
-use crate::insn::{RawInsn, pseudo, slots_from_bytes};
+use crate::insn::{RawInsn, slots_from_bytes};
 use crate::program::{MapDef, MapKind, Program, ProgramType};
 use object::write::{Object, Relocation, SectionId, Symbol, SymbolId, SymbolSection};
 use object::{
@@ -847,20 +847,12 @@ pub fn read_object(bytes: &[u8]) -> Result<Program, ElfError> {
             let sym = file
                 .symbol_by_index(si)
                 .map_err(|e| ElfError::Read(e.to_string()))?;
-            if !sym.is_undefined() || off % 8 != 0 {
+            if !sym.is_undefined() {
                 return Err(ElfError::Malformed(format!(
                     "unsupported call relocation at {off}"
                 )));
             }
-            let slot = (off / 8) as usize;
-            let s = insns
-                .get_mut(slot)
-                .ok_or_else(|| ElfError::Malformed("relocation past the code".into()))?;
-            if s.code != 0x85 {
-                return Err(ElfError::Malformed("kfunc relocation on a non-call".into()));
-            }
-            s.src = pseudo::KFUNC_CALL;
-            s.imm = 0;
+            let slot = apply_reloc(&mut insns, off, true, 0)?;
             kfuncs.push(crate::program::KfuncRef {
                 slot,
                 name: sym
@@ -892,20 +884,7 @@ pub fn read_object(bytes: &[u8]) -> Result<Program, ElfError> {
             .iter()
             .position(|&a| a == sym.address())
             .ok_or_else(|| ElfError::Malformed("relocation to unknown map".into()))?;
-        if off % 8 != 0 {
-            return Err(ElfError::Malformed("misaligned relocation".into()));
-        }
-        let slot = (off / 8) as usize;
-        let s = insns
-            .get_mut(slot)
-            .ok_or_else(|| ElfError::Malformed("relocation past the code".into()))?;
-        if s.code != 0x18 {
-            return Err(ElfError::Malformed(
-                "map relocation on a non-ld_imm64".into(),
-            ));
-        }
-        s.src = pseudo::MAP_FD;
-        s.imm = m as i32;
+        let slot = apply_reloc(&mut insns, off, false, m)?;
         map_relocs.push((slot, m));
     }
     map_relocs.sort_unstable();
@@ -943,4 +922,177 @@ pub fn read_object(bytes: &[u8]) -> Result<Program, ElfError> {
     // for the BTF this crate emits for the program
     crate::btf_ext::assign_local_ids(&mut prog).map_err(|e| ElfError::Malformed(e.0))?;
     Ok(prog)
+}
+
+const BPF_INSN_BYTES: u64 = 8;
+#[cfg(any(test, not(vesper_port)))]
+const OPCODE_CALL: u8 = 0x85;
+#[cfg(any(test, not(vesper_port)))]
+const OPCODE_LD_IMM64: u8 = 0x18;
+#[cfg(vesper_port)]
+const RELOC_KIND_KFUNC: u64 = 0;
+#[cfg(vesper_port)]
+const RELOC_KIND_MAP: u64 = 1;
+#[cfg(vesper_port)]
+const RELOC_OK: u64 = 0;
+#[cfg(vesper_port)]
+const RELOC_ERR_UNSUPPORTED_CALL: u64 = 1;
+#[cfg(vesper_port)]
+const RELOC_ERR_PAST_CODE: u64 = 2;
+#[cfg(vesper_port)]
+const RELOC_ERR_NOT_CALL: u64 = 3;
+#[cfg(vesper_port)]
+const RELOC_ERR_MISALIGNED: u64 = 4;
+#[cfg(vesper_port)]
+const RELOC_ERR_NOT_LD_IMM64: u64 = 5;
+
+fn apply_reloc(
+    insns: &mut [RawInsn],
+    off: u64,
+    is_kfunc: bool,
+    map_idx: usize,
+) -> Result<usize, ElfError> {
+    #[cfg(vesper_port)]
+    {
+        let kind = if is_kfunc {
+            RELOC_KIND_KFUNC
+        } else {
+            RELOC_KIND_MAP
+        };
+        let code = crate::port_binding::elf_apply_reloc(insns, off, kind, map_idx as u64);
+        match code {
+            RELOC_OK => Ok((off / BPF_INSN_BYTES) as usize),
+            RELOC_ERR_UNSUPPORTED_CALL => Err(ElfError::Malformed(format!(
+                "unsupported call relocation at {off}"
+            ))),
+            RELOC_ERR_PAST_CODE => Err(ElfError::Malformed("relocation past the code".into())),
+            RELOC_ERR_NOT_CALL => Err(ElfError::Malformed("kfunc relocation on a non-call".into())),
+            RELOC_ERR_MISALIGNED => Err(ElfError::Malformed("misaligned relocation".into())),
+            RELOC_ERR_NOT_LD_IMM64 => Err(ElfError::Malformed(
+                "map relocation on a non-ld_imm64".into(),
+            )),
+            _ => Err(ElfError::Malformed(format!("unknown reloc error {code}"))),
+        }
+    }
+    #[cfg(not(vesper_port))]
+    {
+        apply_reloc_reference(insns, off, is_kfunc, map_idx)
+    }
+}
+
+/// Rust reference `apply_reloc`, kept for differential tests and
+/// `#[cfg(not(vesper_port))]` builds.
+#[cfg(any(test, not(vesper_port)))]
+fn apply_reloc_reference(
+    insns: &mut [RawInsn],
+    off: u64,
+    is_kfunc: bool,
+    map_idx: usize,
+) -> Result<usize, ElfError> {
+    use crate::insn::pseudo;
+    if !off.is_multiple_of(BPF_INSN_BYTES) {
+        return Err(ElfError::Malformed(if is_kfunc {
+            format!("unsupported call relocation at {off}")
+        } else {
+            "misaligned relocation".into()
+        }));
+    }
+    let slot = (off / BPF_INSN_BYTES) as usize;
+    let s = insns
+        .get_mut(slot)
+        .ok_or_else(|| ElfError::Malformed("relocation past the code".into()))?;
+    if is_kfunc {
+        if s.code != OPCODE_CALL {
+            return Err(ElfError::Malformed("kfunc relocation on a non-call".into()));
+        }
+        s.src = pseudo::KFUNC_CALL;
+        s.imm = 0;
+    } else {
+        if s.code != OPCODE_LD_IMM64 {
+            return Err(ElfError::Malformed(
+                "map relocation on a non-ld_imm64".into(),
+            ));
+        }
+        s.src = pseudo::MAP_FD;
+        s.imm = map_idx as i32;
+    }
+    Ok(slot)
+}
+
+#[cfg(all(test, vesper_port))]
+mod apply_reloc_differential {
+    use super::*;
+
+    fn sample_insns() -> Vec<RawInsn> {
+        vec![
+            RawInsn::new(OPCODE_CALL, 0, 0, 0, 0),
+            RawInsn::new(OPCODE_LD_IMM64, 1, 0, 0, 0),
+            RawInsn::new(0x00, 0, 0, 0, 0),
+            RawInsn::new(0x95, 0, 0, 0, 0),
+        ]
+    }
+
+    #[test]
+    fn vesper_apply_reloc_matches_reference() {
+        let cases = [
+            (0_u64, true, 0_usize),
+            (8, false, 3),
+            (16, true, 0),
+            (24, false, 0),
+            (4, true, 0),
+            (3, false, 1),
+            (32, true, 0),
+            (40, false, 2),
+            (8, true, 0),
+            (0, false, 7),
+        ];
+        for (off, is_kfunc, map_idx) in cases {
+            let mut v_insns = sample_insns();
+            let mut r_insns = sample_insns();
+            let v_res = apply_reloc(&mut v_insns, off, is_kfunc, map_idx);
+            let r_res = apply_reloc_reference(&mut r_insns, off, is_kfunc, map_idx);
+            assert_eq!(v_res, r_res, "case ({off}, {is_kfunc}, {map_idx})");
+            assert_eq!(v_insns, r_insns, "insns ({off}, {is_kfunc}, {map_idx})");
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA wall-clock benchmark; run with --ignored --nocapture"]
+    fn abba_apply_reloc() {
+        const ITERS: usize = 100_000;
+        let mut insns = vec![
+            RawInsn::new(OPCODE_CALL, 0, 0, 0, 0),
+            RawInsn::new(OPCODE_LD_IMM64, 1, 0, 0, 0),
+        ];
+        let mut ratios = Vec::with_capacity(5);
+        for round in 0..5 {
+            let t_v0 = std::time::Instant::now();
+            let mut acc_v = 0usize;
+            for i in 0..ITERS {
+                let is_kfunc = i % 2 == 0;
+                let off = if is_kfunc { 0 } else { 8 };
+                acc_v ^=
+                    apply_reloc(std::hint::black_box(&mut insns), off, is_kfunc, i).unwrap_or(0);
+            }
+            let d_v = t_v0.elapsed().as_nanos();
+            std::hint::black_box(acc_v);
+
+            let t_r0 = std::time::Instant::now();
+            let mut acc_r = 0usize;
+            for i in 0..ITERS {
+                let is_kfunc = i % 2 == 0;
+                let off = if is_kfunc { 0 } else { 8 };
+                acc_r ^= apply_reloc_reference(std::hint::black_box(&mut insns), off, is_kfunc, i)
+                    .unwrap_or(0);
+            }
+            let d_r = t_r0.elapsed().as_nanos();
+            std::hint::black_box(acc_r);
+
+            let ratio = d_v as f64 / d_r.max(1) as f64;
+            eprintln!("round {round}: vesper={d_v}ns rust={d_r}ns ratio={ratio:.3}x");
+            ratios.push(ratio);
+        }
+        ratios.sort_by(|a, b| a.total_cmp(b));
+        eprintln!("ABBA median={:.3}x", ratios[2]);
+    }
 }

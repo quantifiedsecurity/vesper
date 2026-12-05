@@ -2,6 +2,8 @@
 // program's `.maps` section (src/elf.rs `maps_btf`). Port of the L5 lane
 // (#3915); the ELF container itself is still written by Rust.
 
+use self::insn::{RawInsn};
+
 const BTF_MAGIC_LO: u8 = 159;
 const BTF_MAGIC_HI: u8 = 235;
 const BTF_VERSION: u8 = 1;
@@ -802,4 +804,60 @@ pub fn section_name_index(prog_type: u64) -> u64 {
     } else {
         SEC_NAME_KPROBE
     }
+}
+
+const RELOC_KIND_KFUNC: u64 = 0;
+const RELOC_ALIGN_MASK: u64 = 7;
+const RELOC_SLOT_SHIFT: u32 = 3;
+const OPCODE_CALL: u8 = 133;
+const OPCODE_LD_IMM64: u8 = 24;
+const PSEUDO_MAP_FD: u8 = 1;
+const PSEUDO_KFUNC_CALL: u8 = 2;
+const RELOC_OK: u64 = 0;
+const RELOC_ERR_UNSUPPORTED_CALL: u64 = 1;
+const RELOC_ERR_PAST_CODE: u64 = 2;
+const RELOC_ERR_NOT_CALL: u64 = 3;
+const RELOC_ERR_MISALIGNED: u64 = 4;
+const RELOC_ERR_NOT_LD_IMM64: u64 = 5;
+
+pub fn apply_reloc(inout insns: Slice[RawInsn], off: u64, kind: u64, map_idx: u64) -> u64 {
+    if (off & RELOC_ALIGN_MASK) != 0 {
+        return if kind == RELOC_KIND_KFUNC {
+            RELOC_ERR_UNSUPPORTED_CALL
+        } else {
+            RELOC_ERR_MISALIGNED
+        };
+    }
+    let slot = wrapping_shr_u64(off, RELOC_SLOT_SHIFT);
+    if slot >= insns.len() {
+        return RELOC_ERR_PAST_CODE;
+    }
+    let s = match insns.try_get(slot) {
+        Option::Some(v) => v,
+        Option::None => RawInsn { code: 0, dst: 0, src: 0, off: 0, imm: 0 },
+    };
+    if kind == RELOC_KIND_KFUNC {
+        if s.code != OPCODE_CALL {
+            return RELOC_ERR_NOT_CALL;
+        }
+        insns.try_set(
+            slot,
+            RawInsn { code: s.code, dst: s.dst, src: PSEUDO_KFUNC_CALL, off: s.off, imm: 0 }
+        );
+        return RELOC_OK;
+    }
+    if s.code != OPCODE_LD_IMM64 {
+        return RELOC_ERR_NOT_LD_IMM64;
+    }
+    insns.try_set(
+        slot,
+        RawInsn {
+            code: s.code,
+            dst: s.dst,
+            src: PSEUDO_MAP_FD,
+            off: s.off,
+            imm: wrapping_i32(wrapping_u32(map_idx)),
+        }
+    );
+    RELOC_OK
 }
