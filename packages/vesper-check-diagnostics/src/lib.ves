@@ -71,8 +71,9 @@ use self::effects::{isa_profile_nodes, maybe_invalid_rows};
 use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice};
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic};
 use self::linear::{
-    FINDING_BRANCH, FINDING_FROZEN, FINDING_LOAN, FINDING_MOVED, FINDING_UNCONSUMED, FailUnwind,
-    ex_type, op_index, push_span, span_count, span_end, span_start, wrapping_intrinsic
+    FINDING_BORROWED_MOVE, FINDING_BRANCH, FINDING_FROZEN, FINDING_LOAN, FINDING_MOVED,
+    FINDING_SHARED_WRITE, FINDING_UNCONSUMED, FailUnwind, ex_type, op_index, push_span, span_count,
+    span_end, span_start, wrapping_intrinsic
 };
 use self::ownership::{maybe_ownership_error, sorted_by_start};
 use @vesper/ast::lower::{lower_source};
@@ -1359,6 +1360,58 @@ fn reason_text(in reason: Str) -> ChunkSeq[u8] {
     r#out
 }
 
+const BORROWED_MOVE_CODE: Str = "E0305";
+const BORROWED_MOVE_START: Str = "cannot move '";
+const BORROWED_MOVE_END: Str = "' through a borrowed parameter";
+const BORROWED_MOVE_BINDING: Str = "borrowed parameter declared here";
+const BORROWED_MOVE_HELP: Str = "Borrowed parameters do not transfer ownership of non-copy values; exchange the value in place with swap(inout a, inout b) or replace(inout a, v).";
+const SHARED_WRITE_CODE: Str = "E0307";
+const SHARED_WRITE_START: Str = "cannot mutate shared parameter '";
+const SHARED_WRITE_BINDING: Str = "shared parameter declared here";
+
+// A move out of a borrowed parameter (E0305) or an assignment to a shared
+// one (E0307): the row at the use with the parameter as its related label.
+fn report_param(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
+    let moved = unwind.kind == FINDING_BORROWED_MOVE;
+    let code = if moved {
+        BORROWED_MOVE_CODE
+    } else {
+        SHARED_WRITE_CODE
+    };
+    let start = if moved {
+        BORROWED_MOVE_START
+    } else {
+        SHARED_WRITE_START
+    };
+    let end = if moved { BORROWED_MOVE_END } else { NAME_QUOTE };
+    let label = if moved {
+        BORROWED_MOVE_BINDING
+    } else {
+        SHARED_WRITE_BINDING
+    };
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in start.as_bytes());
+    ck.ctx.names.write(unwind.name, inout message);
+    message.extend(in end.as_bytes());
+    let mut row = new_diag(
+        inout d,
+        in code.as_bytes(),
+        in message.as_slice(),
+        unwind.start,
+        unwind.end
+    );
+    let (a, b) = add_text(inout d, in label.as_bytes());
+    d.rels.push(Rel { start: unwind.binding_start, end: unwind.binding_end, a: a, b: b });
+    row.rel_n = 1;
+    if moved {
+        let (help_a, help_b) = add_text(inout d, in BORROWED_MOVE_HELP.as_bytes());
+        row.has_help = true;
+        row.help_a = help_a;
+        row.help_b = help_b;
+    }
+    d.rows.push(row);
+}
+
 // Two `inout` arguments of one binding: Rust's overlap row, then the row
 // for the access conflicting with the first argument's active loan.
 fn report_loan(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
@@ -1416,6 +1469,10 @@ fn report_loan(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
 fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     if unwind.kind == FINDING_LOAN {
         report_loan(inout d, in ck, unwind);
+        return;
+    }
+    if unwind.kind == FINDING_BORROWED_MOVE || unwind.kind == FINDING_SHARED_WRITE {
+        report_param(inout d, in ck, unwind);
         return;
     }
     let kind = unwind.kind;

@@ -141,6 +141,10 @@ copy struct Bound {
 pub const FINDING_ABORT: u8 = 0;
 pub const FINDING_MOVED: u8 = 1;
 pub const FINDING_UNCONSUMED: u8 = 2;
+// A move out of a borrowed parameter (E0305), or an assignment to a shared
+// one (E0307).
+pub const FINDING_BORROWED_MOVE: u8 = 7;
+pub const FINDING_SHARED_WRITE: u8 = 8;
 pub const FINDING_BRANCH: u8 = 3;
 // A mutation of a `let` binding without `mut` (E0313).
 pub const FINDING_FROZEN: u8 = 4;
@@ -809,6 +813,24 @@ fn use_name(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
     if !own {
         return;
     }
+    if !b.owned && st.loop_floor == NONE64 && st.branches == 0 && borrowed_parameter(in ck, b) {
+        // E0305: the move is refused; Rust still records the place as moved,
+        // but without a cause a later use cannot be named, so it declines.
+        st.unwinds.push(FailUnwind {
+            kind: FINDING_BORROWED_MOVE,
+            start: ex.start,
+            end: ex.end,
+            name: b.name,
+            binding_start: b.start,
+            binding_end: b.end,
+            use_start: ex.start,
+            use_end: ex.end
+        });
+        b.consumed = true;
+        b.moved_start = MOVED_SEVERAL;
+        set_bound(inout st, i, b);
+        return;
+    }
     if !b.owned || st.loop_floor != NONE64 || earlier_in_call(in ck, e, ex.x) {
         st.ok = false;
         return;
@@ -817,6 +839,18 @@ fn use_name(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
     b.moved_start = ex.start;
     b.moved_end = ex.end;
     set_bound(inout st, i, b);
+}
+
+// Whether `b` is a parameter passed `in` or `inout` (its span is the
+// parameter's).
+fn borrowed_parameter(in ck: Ck, b: Bound) -> bool {
+    for i in 0..ck.params.len() {
+        let p = ck.param(i);
+        if p.start == b.start && p.name == b.name && p.pass != P_SINK {
+            return true;
+        }
+    }
+    false
 }
 
 // A move out of part of the place `e`: never of a linear binding (E0306,

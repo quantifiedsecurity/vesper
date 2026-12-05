@@ -24,9 +24,9 @@ use self::projections::{
     projections_sound
 };
 use self::linear::{
-    FINDING_LOAN, FINDING_MOVED, FailUnwind, builtin_receiver, copy_slice_iter, ex_type,
-    linear_function, linear_proof, marked, mode_at, names_inside, names_method, place_root,
-    row_spans, span_count, span_end, span_start
+    FINDING_LOAN, FINDING_MOVED, FINDING_SHARED_WRITE, FailUnwind, builtin_receiver,
+    copy_slice_iter, ex_type, linear_function, linear_proof, marked, mode_at, names_inside,
+    names_method, place_root, row_spans, span_count, span_end, span_start
 };
 
 const NONE32: u32 = 4294967295;
@@ -696,6 +696,59 @@ fn call_conflicts(
     false
 }
 
+// An assignment `x = v` to a whole parameter passed `in` (E0307): a finding
+// at the target, with the parameter as its related label. Declines (answers
+// false) for projections, places inside a match and anything else.
+fn shared_write(
+    inout ck: Ck,
+    in user: ChunkSeq[u8],
+    in spans: ChunkSeq[u64],
+    e: u32,
+    ex: Ex,
+    inout found: ChunkSeq[FailUnwind]
+) -> bool {
+    let target = ck.ex(ex.x);
+    if target.kind != E_NAME || target.y != 0 {
+        return false;
+    }
+    let site = ex_site(in ck, ex.x);
+    if site == NONE64 {
+        return false;
+    }
+    for k in 0..ck.exs.len() {
+        let m = ck.ex(wrapping_u32(k));
+        if m.kind == E_MATCH && ex.start >= m.start && ex.end <= m.end {
+            return false;
+        }
+    }
+    let mut shared = false;
+    for i in 0..ck.params.len() {
+        let p = ck.param(i);
+        if p.start == site
+            && p.name == target.x
+            && p.pass == P_IN
+            && marked(in user, wrapping_u32(i))
+        {
+            shared = true;
+        }
+    }
+    let (binding_start, binding_end) = binder_span(in ck, target.x, site);
+    if !shared || binding_start == NONE64 {
+        return false;
+    }
+    found.push(FailUnwind {
+        kind: FINDING_SHARED_WRITE,
+        start: target.start,
+        end: target.end,
+        name: target.x,
+        binding_start: binding_start,
+        binding_end: binding_end,
+        use_start: target.start,
+        use_end: target.end
+    });
+    true
+}
+
 // A call `f(inout x, inout x)` of a user function whose two parameters are
 // `inout`, with `x` a parameter of the function passed `sink` or `inout`: a
 // finding (both E0301 rows) at the second argument. Answers whether the call
@@ -1252,7 +1305,11 @@ pub fn maybe_ownership_error(
             }
         } else if ex.kind == E_ASSIGN || ex.kind == E_ARRAY_WRITE {
             mark(inout borrowed, ex.x);
-            writes.push(Write { root: place_root(in ck, ex.x), start: ex.start, end: ex.end });
+            if ex.kind != E_ASSIGN
+                || !shared_write(inout ck, in user, in spans, wrapping_u32(i), ex, inout found)
+            {
+                writes.push(Write { root: place_root(in ck, ex.x), start: ex.start, end: ex.end });
+            }
         } else if ex.kind == E_BINARY && ex.y >= B_EQ && ex.y <= B_GE {
             // `Checker::string_comparison`: both operands of a comparison with a
             // text operand are borrowed.
@@ -1369,7 +1426,18 @@ pub fn maybe_ownership_error(
         {
             return OWNERSHIP_MOVE;
         }
-        if !matched {
+        // A linear move out of a borrowed parameter is E0305, a finding of
+        // the linear proof above.
+        let proven = linear && borrowed_param(
+            inout ck,
+            in user,
+            in spans,
+            ex.start,
+            root,
+            false,
+            false
+        );
+        if !matched && !proven {
             writes.push(Write { root: root, start: ex.start, end: ex.end });
         }
     }

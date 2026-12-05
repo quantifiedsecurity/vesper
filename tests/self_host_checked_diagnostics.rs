@@ -3363,3 +3363,54 @@ fn builtin_trait_fixtures_match_rust_or_decline() {
 
 /// `derive_field`, `derive_nested` and `derive_shape`.
 const MIN_DERIVE_REJECTS_MATCHED: usize = 3;
+
+const PARAM_PRELUDE: &str = "linear struct Ticket {}
+struct Point { a: i64 }
+fn take(sink ticket: Ticket) { let Ticket {} = ticket; }
+";
+
+const PARAM_FINDING_SOURCES: &[(&str, bool)] = &[
+    ("fn bad(x: i64) { x = 1; }", true),
+    ("fn bad(x: i64) { x += 1; }", false),
+    ("fn bad(x: i64) -> i64 { x = 1; x }", true),
+    ("fn bad(x: i64) { x = 1; x = 2; }", true),
+    ("fn bad(p: Point) { p.a = 1; }", false),
+    ("fn bad(ticket: Ticket) -> Ticket { ticket }", true),
+    ("fn bad(inout ticket: Ticket) -> Ticket { ticket }", true),
+    ("fn bad(ticket: Ticket) { take(sink ticket); }", true),
+    (
+        "fn bad(ticket: Ticket) { take(sink ticket); take(sink ticket); }",
+        false,
+    ),
+    (
+        "fn bad(ticket: Ticket, c: bool) { if c { take(sink ticket); } }",
+        false,
+    ),
+];
+
+#[test]
+fn param_findings_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, (body, answered)) in PARAM_FINDING_SOURCES.iter().enumerate() {
+        let source = format!("{PARAM_PRELUDE}{body}");
+        let name = format!("param finding {i}");
+        tally.compare(&name, &source);
+        let rows = rust(&source).expect(&source);
+        assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+        let answer = vesper(&source);
+        if *answered {
+            assert_eq!(answer, Answer::Rows(rows_of(&rows)), "{name}: {source}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?}"
+            );
+        }
+    }
+    tally.report("param finding sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
