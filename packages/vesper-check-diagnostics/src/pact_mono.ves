@@ -27,6 +27,7 @@ use @vesper/check-pact::{MonoPlan, session_is_ok, session_mono_plan, session_ope
 use @vesper/check-world::{pact_session_input_words_of};
 use @vesper-std/arena::{idx_from_raw};
 use self::pact_ast::{InstancePlan, bounded_conformance_of, fn_at, instance_plan_new};
+use self::trait_scope::{model_scopes_at};
 
 // `ItemNode::kind`.
 const ITEM_FN: u8 = 2;
@@ -47,6 +48,10 @@ const TYPE_WORD_NAMED: u64 = 1;
 const TYPE_WORD_TUPLE: u64 = 2;
 
 const NONE32: u32 = 4294967295;
+// `World::lookup` of a name that is no ADT.
+const NO_ADT: u32 = 4294967295;
+// The call kind of core typing's `Ex`.
+const CK_EX_CALL: u8 = 9;
 const NONE64: u64 = 18446744073709551615;
 
 const WORD_BYTES: u64 = 8;
@@ -376,8 +381,181 @@ fn owner_bounds(in original: Ast, in owner: String) -> ChunkSeq[OwnedBound] {
 
 // ---------------------------------------------------------------- the plan
 
+// A trait bound on a type parameter of an ADT (`fe.type_bounds`): the ADT's
+// index in the world, the parameter's position in its generics, and the
+// trait reference of `original`.
+copy struct TypeBoundRow {
+    adt: u32,
+    param_index: u64,
+    trait_ref: u32
+}
+
+// The world index of the ADT named `text`, or `NO_ADT`.
+fn world_adt_named(in ck: Ck, in text: Slice[u8]) -> u32 {
+    for i in 0..ck.ctx.world.adts.len() {
+        let adt = ck.ctx.world.adt(n32(i));
+        let mut name = ChunkSeq::new[u8]();
+        ck.ctx.names.write(adt.name, inout name);
+        if same_text(name.as_slice(), text) {
+            return n32(i);
+        }
+    }
+    NO_ADT
+}
+
+// The bounds of `original` that are on an ADT's parameter rather than on a
+// function (a function of `a` by name), in declaration order; `None` for one
+// the plan input cannot spell.
+fn type_bound_rows(
+    in ck: Ck,
+    in a: Ast,
+    in fns: ChunkSeq[u32],
+    in original: Ast
+) -> Option[ChunkSeq[TypeBoundRow]] {
+    let mut rows = ChunkSeq::new[TypeBoundRow]();
+    for i in 0..original.m_bounds.len() {
+        let b = bound_at(in original, u32_at(in original.m_bounds, i));
+        let owner = name_text(in original, b.owner);
+        let mut on_function = false;
+        for k in 0..fns.len() {
+            let name = name_text(in a, fn_at(in a, u32_at(in fns, k)).name);
+            if same_text(name.as_bytes(), owner.as_bytes()) {
+                on_function = true;
+            }
+        }
+        if on_function {
+            continue;
+        }
+        let adt_index = world_adt_named(in ck, owner.as_bytes());
+        if adt_index == NO_ADT {
+            return Option::None;
+        }
+        let tr = trait_ref_at(in original, b.trait_ref);
+        if list_len(in original, tr.args) != 0 {
+            return Option::None;
+        }
+        let adt = ck.ctx.world.adt(adt_index);
+        let param = name_text(in original, b.param);
+        let mut found = NONE64;
+        for g in 0..w(adt.gn) {
+            let generic = ck.ctx.world.generic(add(w(adt.ga), g));
+            let mut generic_name = ChunkSeq::new[u8]();
+            ck.ctx.names.write(generic.name, inout generic_name);
+            if !generic.row && same_text(generic_name.as_slice(), param.as_bytes()) {
+                found = g;
+            }
+        }
+        if found == NONE64 {
+            return Option::None;
+        }
+        rows.push(TypeBoundRow { adt: adt_index, param_index: found, trait_ref: b.trait_ref });
+    }
+    Option::Some(rows)
+}
+
+fn flag_set(in flags: ChunkSeq[u8], i: u64) -> bool {
+    flags.try_get(i).unwrap_or(0) != 0
+}
+
+fn contains_u32(in items: ChunkSeq[u32], x: u32) -> bool {
+    for i in 0..items.len() {
+        if u32_at(in items, i) == x {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `ty` holds an instance of one of the ADTs `bounded` (world
+// indexes) anywhere, as `Mono::type_obligations` walks it.
+fn holds_type_bound(in ck: Ck, ty: u32, in bounded: ChunkSeq[u32]) -> bool {
+    if ty == NONE32 {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    if node.kind == TyKind::Named {
+        let adt = ck.ctx.world.lookup(node.name);
+        if adt != NO_ADT && contains_u32(in bounded, adt) {
+            return true;
+        }
+    }
+    if node.kind == TyKind::Named || node.kind == TyKind::Tuple || node.kind == TyKind::Fn {
+        for i in 0..w(node.n) {
+            if holds_type_bound(in ck, ck.ctx.types.arg(ty, i), in bounded) {
+                return true;
+            }
+        }
+    }
+    node.kind == TyKind::Fn && holds_type_bound(in ck, node.r, in bounded)
+}
+
+// Marks `ty` and its parts as walked.
+fn mark_walked(in ck: Ck, ty: u32, inout seen: ChunkSeq[u8]) {
+    if ty == NONE32 || w(ty) >= seen.len() || seen.try_get(w(ty)).unwrap_or(1) != 0 {
+        return;
+    }
+    let ok = seen.try_set(w(ty), 1);
+    let node = ck.ctx.types.node(ty);
+    if node.kind == TyKind::Named || node.kind == TyKind::Tuple || node.kind == TyKind::Fn {
+        for i in 0..w(node.n) {
+            mark_walked(in ck, ck.ctx.types.arg(ty, i), inout seen);
+        }
+    }
+    if node.kind == TyKind::Fn {
+        mark_walked(in ck, node.r, inout seen);
+    }
+}
+
+// The types `Mono::check_obligations` walks in the function spanning `start`
+// to `end` that hold an instance of a bounded ADT: its signature's, and the
+// types and type arguments of the expressions that start inside it. Every
+// type seen is marked in `seen`.
+fn walked_types(
+    in ck: Ck,
+    start: u64,
+    end: u64,
+    in bounded: ChunkSeq[u32],
+    inout seen: ChunkSeq[u8]
+) -> ChunkSeq[u32] {
+    let mut candidates = ChunkSeq::new[u32]();
+    for i in 0..ck.checked_functions.len() {
+        if let Option::Some(f) = ck.checked_functions.try_get(i) {
+            if f.start == start && f.end == end {
+                let sig = ck.fsig(f.signature);
+                for k in 0..w(sig.param_count) {
+                    candidates.push(ck.param(add(w(sig.param_start), k)).ty);
+                }
+                candidates.push(sig.result);
+            }
+        }
+    }
+    for e in 0..ck.exs.len() {
+        let ex = ck.ex(n32(e));
+        if ex.start < start || ex.start > end {
+            continue;
+        }
+        if e < ck.ex_types.len() {
+            candidates.push(u32_at(in ck.ex_types, e));
+        }
+        if ex.kind == CK_EX_CALL {
+            for k in 0..w(ex.m) {
+                candidates.push(u32_at(in ck.targs, add(w(ex.b), k)));
+            }
+        }
+    }
+    let mut found = ChunkSeq::new[u32]();
+    for i in 0..candidates.len() {
+        let ty = u32_at(in candidates, i);
+        mark_walked(in ck, ty, inout seen);
+        if holds_type_bound(in ck, ty, in bounded) && !contains_u32(in found, ty) {
+            found.push(ty);
+        }
+    }
+    found
+}
+
 // The plan input of the typed first pass module `a` (`ck`), or `None`.
-fn plan_input(in ck: Ck, in a: Ast, in original: Ast) -> Option[ChunkSeq[u8]] {
+fn plan_input(in ck: Ck, in a: Ast, in original: Ast, input_types: u64) -> Option[ChunkSeq[u8]] {
     let fns = match sorted_functions(in a) {
         Option::Some(fns) => fns,
         Option::None => return Option::None,
@@ -387,9 +565,68 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast) -> Option[ChunkSeq[u8]] {
     }
     let mut e = enc_new(ck.ctx.types.nodes.len());
     let mut body = ChunkSeq::new[u64]();
-    // No ADT bounds: the ADT and type bound tables are empty.
-    body.push(0);
-    body.push(0);
+    // The ADT table (the ADTs whose parameters are bounded) and the type
+    // bounds, per ADT.
+    let tb_rows = match type_bound_rows(in ck, in a, in fns, in original) {
+        Option::Some(rows) => rows,
+        Option::None => return Option::None,
+    };
+    let mut tb_adts = ChunkSeq::new[u32]();
+    for i in 0..tb_rows.len() {
+        let row = tb_rows
+            .try_get(i)
+            .unwrap_or(TypeBoundRow { adt: NONE32, param_index: 0, trait_ref: none() });
+        if !contains_u32(in tb_adts, row.adt) {
+            tb_adts.push(row.adt);
+        }
+    }
+    body.push(tb_adts.len());
+    for i in 0..tb_adts.len() {
+        let adt = ck.ctx.world.adt(u32_at(in tb_adts, i));
+        let name_word = enc_symbol(inout e, in ck.ctx.names, adt.name);
+        body.push(name_word);
+        body.push(w(adt.gn));
+        for g in 0..w(adt.gn) {
+            let generic = ck.ctx.world.generic(add(w(adt.ga), g));
+            let generic_word = enc_symbol(inout e, in ck.ctx.names, generic.name);
+            body.push(generic_word);
+        }
+    }
+    body.push(tb_adts.len());
+    for i in 0..tb_adts.len() {
+        let adt_index = u32_at(in tb_adts, i);
+        let adt = ck.ctx.world.adt(adt_index);
+        let name_word = enc_symbol(inout e, in ck.ctx.names, adt.name);
+        body.push(name_word);
+        let mut entries = 0;
+        for k in 0..tb_rows.len() {
+            let row = tb_rows
+                .try_get(k)
+                .unwrap_or(TypeBoundRow { adt: NONE32, param_index: 0, trait_ref: none() });
+            if row.adt == adt_index {
+                entries = add(entries, 1);
+            }
+        }
+        body.push(entries);
+        for k in 0..tb_rows.len() {
+            let row = tb_rows
+                .try_get(k)
+                .unwrap_or(TypeBoundRow { adt: NONE32, param_index: 0, trait_ref: none() });
+            if row.adt != adt_index {
+                continue;
+            }
+            body.push(row.param_index);
+            let tr = trait_ref_at(in original, row.trait_ref);
+            let trait_name = name_text(in original, tr.name);
+            let trait_word = enc_name(inout e, trait_name.as_bytes());
+            body.push(trait_word);
+            body.push(0);
+        }
+    }
+    let mut walked_seen = ChunkSeq::new[u8]();
+    for _ in 0..ck.ctx.types.nodes.len() {
+        walked_seen.push(0);
+    }
     body.push(fns.len());
     for fi in 0..fns.len() {
         let f = fn_at(in a, u32_at(in fns, fi));
@@ -559,14 +796,39 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast) -> Option[ChunkSeq[u8]] {
                 let ty_word = enc_type(inout e, in ck.ctx.types, in ck.ctx.names, ty);
                 body.push(ty_word);
             }
-            body.push(0);
+            // The `use model` layers in effect at the call, outermost first,
+            // one model each (`scopes_at`).
+            let layers = model_scopes_at(in original, u64_at(in kept, row));
+            body.push(layers.len());
+            for model in layers.as_slice() {
+                body.push(1);
+                let model_word = enc_name(inout e, model.as_bytes());
+                body.push(model_word);
+            }
         }
-        // No function values and no walked types.
+        // No function values; the walked types that hold a bounded ADT.
         body.push(0);
-        body.push(0);
+        let walked = walked_types(in ck, w(f.start), w(f.end), in tb_adts, inout walked_seen);
+        body.push(walked.len());
+        for k in 0..walked.len() {
+            let word = enc_type(inout e, in ck.ctx.types, in ck.ctx.names, u32_at(in walked, k));
+            body.push(word);
+        }
     }
     if e.failed {
         return Option::None;
+    }
+    // A type the input wrote that holds a bounded ADT and that no function
+    // walked (a field type, an annotation core typing loses): the plan could
+    // miss its bound, so it declines.
+    for t in 0..input_types {
+        if flag_set(in walked_seen, t) {
+            continue;
+        }
+        let node = ck.ctx.types.node(n32(t));
+        if node.kind == TyKind::Named && holds_type_bound(in ck, n32(t), in tb_adts) {
+            return Option::None;
+        }
     }
     for _ in 0..fns.len() {
         body.push(0);
@@ -661,8 +923,13 @@ fn instance_plan_of(
 // (`ck` is its last core typing run), over the Pact session of `original`.
 // `None` outside the subset, and when monomorphization reports an error: the
 // caller declines. Types the plan names are allocated in `b`.
-pub fn mono_plan_for(in ck: Ck, in original: Ast, inout b: Ast) -> Option[InstancePlan] {
-    let (plan, _) = mono_plan_traced(in ck, in original, inout b);
+pub fn mono_plan_for(
+    in ck: Ck,
+    in original: Ast,
+    inout b: Ast,
+    input_types: u64
+) -> Option[InstancePlan] {
+    let (plan, _) = mono_plan_traced(in ck, in original, inout b, input_types);
     plan
 }
 
@@ -678,8 +945,13 @@ pub const STAGE_TYPING: u64 = 7;
 pub const STAGE_NOT_OK: u64 = 8;
 
 // `mono_plan_for`, with the stage that declined.
-pub fn mono_plan_traced(in ck: Ck, in original: Ast, inout b: Ast) -> (Option[InstancePlan], u64) {
-    let input = match plan_input(in ck, in b, in original) {
+pub fn mono_plan_traced(
+    in ck: Ck,
+    in original: Ast,
+    inout b: Ast,
+    input_types: u64
+) -> (Option[InstancePlan], u64) {
+    let input = match plan_input(in ck, in b, in original, input_types) {
         Option::Some(bytes) => bytes,
         Option::None => return (Option::None, STAGE_INPUT),
     };

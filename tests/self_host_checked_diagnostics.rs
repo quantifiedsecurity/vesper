@@ -3375,6 +3375,12 @@ const MIN_BUILTIN_COMPUTED: usize = 32;
 /// Rust reports an error.
 const BUILTIN_TRAIT_SOURCES: &[&str] = &[
     "copy struct Point { x: i64, y: i64 } impl Ord for Point {} fn main() -> i64 { let a = Point { x: 1, y: 2 }; let b = Point { x: 1, y: 3 }; match Ord::cmp(a, b) { Less => 1, _ => 0 } }",
+    "copy struct Span[K: Ord] { lo: K, hi: K } fn main() -> i64 { let s = Span { lo: 1, hi: 2 }; s.lo }",
+    "copy struct Span[K: Ord] { lo: K, hi: K } fn main() -> f64 { let s = Span { lo: 1.0, hi: 2.0 }; s.lo }",
+    "copy struct Span[K: Ord] { lo: K, hi: K } fn low(s: Span[f64]) -> f64 { s.lo } fn main() -> i64 { 0 }",
+    "copy struct Span[K: Ord] { lo: K, hi: K } fn low[T: mod copy](s: Span[T]) -> T where T: Ord { s.lo } fn main() -> i64 { low(Span { lo: 1, hi: 2 }) }",
+    "copy struct Span[K: Ord] { lo: K, hi: K } fn low[T: mod copy](s: Span[T]) -> T { s.lo } fn main() -> i64 { 0 }",
+    "copy struct Span[K: Ord] { lo: K, hi: K } copy struct Both { s: Span[f64] } fn main() -> i64 { 0 }",
     "copy struct Point { x: i64, y: i64 } impl Ord for Point {} fn main() -> i64 { let a = Point { x: 1, y: 2 }; let b = Point { x: 1, y: 3 }; match a.cmp(b) { Less => 1, _ => 0 } }",
     "copy struct Point { x: i64, y: i64 } impl Eq for Point {} fn main() -> bool { let a = Point { x: 1, y: 2 }; a.eq(a) }",
     "copy struct Point { x: i64, y: i64 } impl Eq for Point {} impl Hash for Point {} fn main() -> u64 { let a = Point { x: 1, y: 2 }; if a.eq(a) { a.hash() } else { 0 } }",
@@ -3486,7 +3492,7 @@ fn builtin_trait_fixtures_match_rust_or_decline() {
 
 /// `max`, `sorted` and `hash`: bounds over the builtin traits, a derived
 /// conformance, and the tuples' generic conformances.
-const MIN_BOUNDED_FIXTURES_CERTIFIED: usize = 3;
+const MIN_BOUNDED_FIXTURES_CERTIFIED: usize = 5;
 
 /// `derive_field`, `derive_nested` and `derive_shape`.
 const MIN_DERIVE_REJECTS_MATCHED: usize = 3;
