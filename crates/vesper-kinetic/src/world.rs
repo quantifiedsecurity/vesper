@@ -560,10 +560,22 @@ fn finite(v: f32) -> bool {
 
 /// Bytes of per-step scratch for `bodies` bodies and `contacts` contacts.
 fn scratch_bytes(bodies: usize, contacts: usize) -> Option<usize> {
-    let cells = bodies.checked_mul(8)?;
-    let pairs = contacts.checked_mul(8)?;
-    let state = contacts.checked_mul(16)?;
-    state.checked_add(pairs)?.checked_add(cells)
+    #[cfg(vesper_port)]
+    {
+        let n = crate::port::world_scratch_bytes(bodies as u64, contacts as u64);
+        if n == u64::MAX {
+            None
+        } else {
+            usize::try_from(n).ok()
+        }
+    }
+    #[cfg(not(vesper_port))]
+    {
+        let cells = bodies.checked_mul(8)?;
+        let pairs = contacts.checked_mul(8)?;
+        let state = contacts.checked_mul(16)?;
+        state.checked_add(pairs)?.checked_add(cells)
+    }
 }
 
 impl World {
@@ -770,7 +782,11 @@ impl World {
     /// zero-allocation guarantee of [`World::step_in`] holds for one thread
     /// only. Only the batched solver is parallel.
     pub fn set_solver_threads(&mut self, threads: usize) -> Result<(), StepError> {
-        if threads == 0 || threads > MAX_SOLVER_THREADS {
+        #[cfg(vesper_port)]
+        let threads_ok = crate::port::world_solver_threads_ok(threads as u64);
+        #[cfg(not(vesper_port))]
+        let threads_ok = threads != 0 && threads <= MAX_SOLVER_THREADS;
+        if !threads_ok {
             return Err(StepError::InvalidConfig("solver threads must be in 1..=64"));
         }
         let tiles =

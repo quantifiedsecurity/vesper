@@ -204,6 +204,8 @@ unsafe extern "C" {
     fn vesper_kinetic_soft_substeps(substeps: i64, particles: *mut u64, prev: *mut u64, constraints: *mut u64, layer_off: *mut u64, layer_idx: *mut u64, params: *mut u64) -> i64;
     fn vesper_kinetic_tile_count_for_bodies(len: i64) -> i64;
     fn vesper_kinetic_tile_in_bounds(index: i64, len: i64) -> i64;
+    fn vesper_kinetic_world_scratch_bytes(bodies: i64, contacts: i64) -> i64;
+    fn vesper_kinetic_world_solver_threads_ok(threads: i64) -> i64;
     fn vesper_kinetic_world_substeps(substeps: i64, bodies: *mut u64, jf: *mut u64, ju: *mut u64, contacts: *mut u64, layer_off: *mut u64, layer_idx: *mut u64, params: *mut u64, state: *mut u64, prev: *mut u64) -> i64;
 }
 
@@ -781,6 +783,24 @@ pub fn tile_in_bounds(index: u64, len: u64) -> bool {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_kinetic_tile_in_bounds(index as i64, len as i64) };
+    raw != 0
+}
+
+/// Calls `world_scratch_bytes` of the Vesper library `kinetic` (`vesper_kinetic_world_scratch_bytes`).
+pub fn world_scratch_bytes(bodies: u64, contacts: u64) -> u64 {
+    // SAFETY: `vesper_kinetic_world_scratch_bytes` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_world_scratch_bytes(bodies as i64, contacts as i64) };
+    raw as u64
+}
+
+/// Calls `world_solver_threads_ok` of the Vesper library `kinetic` (`vesper_kinetic_world_solver_threads_ok`).
+pub fn world_solver_threads_ok(threads: u64) -> bool {
+    // SAFETY: `vesper_kinetic_world_solver_threads_ok` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_world_solver_threads_ok(threads as i64) };
     raw != 0
 }
 
