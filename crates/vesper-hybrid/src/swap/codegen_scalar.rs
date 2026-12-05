@@ -235,6 +235,29 @@ fn body_plan(
     })
 }
 
+/// Whether the walk, not the Vesper body, emits `function`: its bytes differ
+/// from the walk's for a lexical `handle` block (the walk's frame reserves
+/// 144 more bytes of stack slots in `macro_parse` of @vesper/fmt) and for a
+/// saturating multiply `*|` (a different register allocation in
+/// `fold_signed_integer_op` of @vesper/ast).
+fn leaves_to_walk(world: &vesper::check::World, function: &str) -> bool {
+    use vesper::ast::ExprKind;
+    let mut found = false;
+    if let Some(body) = world.functions.get(function).and_then(|f| f.body.as_ref()) {
+        vesper::lean::visit_exprs(body, &mut |e| {
+            found |= match &e.kind {
+                ExprKind::Handle { .. } => true,
+                ExprKind::Binary(op, ..) => op == SATURATING_MULTIPLY,
+                _ => false,
+            };
+        });
+    }
+    found
+}
+
+// The saturating multiply operator.
+const SATURATING_MULTIPLY: &str = "*|";
+
 /// The `body` hook of `vesper::codegen_swap` from `modules/codegen_scalar`
 /// (#2094): a function the walk lends whole (a plain scalar frame) is
 /// emitted from its body plan, with the walk's status flag, source
@@ -242,6 +265,10 @@ fn body_plan(
 /// Rust.
 fn vesper_body(lent: &mut vesper::codegen_swap::Lent<'_, '_>) -> Result<bool, String> {
     if lent.op != vesper::codegen_swap::body::FUNCTION {
+        return Ok(false);
+    }
+    if leaves_to_walk(lent.world, lent.site.function) {
+        BODY_DECLINED.fetch_add(1, Relaxed);
         return Ok(false);
     }
     let target = lent.module.isa().triple().to_string();
