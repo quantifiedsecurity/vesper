@@ -1598,6 +1598,9 @@ unsafe extern "C" {
     fn vesper_silicon_aplic_take_msis(a: *mut u64) -> i64;
     fn vesper_silicon_aplic_topi(a: *mut u64, idc: i64) -> i64;
     fn vesper_silicon_aplic_write32(a: *mut u64, addr: i64, v: i64, fail: *mut u64) -> i64;
+    fn vesper_silicon_dma_barriers(arch: i64, phase: i64, phys: i64, len: i64, line: i64) -> i64;
+    fn vesper_silicon_dma_ccache_barriers(phase: i64, phys: i64, len: i64, line: i64) -> i64;
+    fn vesper_silicon_dma_zicbom_barriers(phase: i64, phys: i64, len: i64, block: i64) -> i64;
     fn vesper_silicon_dtb_parse(result: *mut u64, blob: *mut u64, fail: *mut u64) -> i64;
     fn vesper_silicon_fabric_add_aplic(f: *mut u64, base: i64, size: i64, sources: i64, idcs: *mut u64, msi_capable: i64, root: i64, supervisor: i64, children: i64, fail: *mut u64) -> i64;
     fn vesper_silicon_fabric_add_clint(f: *mut u64, kind: i64, bases: *mut u64, sizes: *mut u64, targets: *mut u64) -> i64;
@@ -1872,6 +1875,33 @@ pub fn aplic_write32(a: &mut Aplic, addr: u64, v: u64) -> Result<(), AiaFault> {
         1 => Err(<AiaFault as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_silicon_aplic_write32"),
     }
+}
+
+/// Calls `dma_barriers` of the Vesper library `silicon` (`vesper_silicon_dma_barriers`).
+pub fn dma_barriers(arch: u64, phase: u64, phys: u64, len: u64, line: u64) -> Vec<u64> {
+    // SAFETY: `vesper_silicon_dma_barriers` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_silicon_dma_barriers(arch as i64, phase as i64, phys as i64, len as i64, line as i64) };
+    unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
+}
+
+/// Calls `dma_ccache_barriers` of the Vesper library `silicon` (`vesper_silicon_dma_ccache_barriers`).
+pub fn dma_ccache_barriers(phase: u64, phys: u64, len: u64, line: u64) -> Vec<u64> {
+    // SAFETY: `vesper_silicon_dma_ccache_barriers` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_silicon_dma_ccache_barriers(phase as i64, phys as i64, len as i64, line as i64) };
+    unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
+}
+
+/// Calls `dma_zicbom_barriers` of the Vesper library `silicon` (`vesper_silicon_dma_zicbom_barriers`).
+pub fn dma_zicbom_barriers(phase: u64, phys: u64, len: u64, block: u64) -> Vec<u64> {
+    // SAFETY: `vesper_silicon_dma_zicbom_barriers` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_silicon_dma_zicbom_barriers(phase as i64, phys as i64, len as i64, block as i64) };
+    unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
 }
 
 /// Calls `dtb_parse` of the Vesper library `silicon` (`vesper_silicon_dtb_parse`).

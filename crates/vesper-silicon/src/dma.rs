@@ -389,8 +389,134 @@ pub enum DmaPhase {
     AfterDeviceWrite,
 }
 
+#[cfg(vesper_port)]
+const DMA_STATUS_OK: u64 = 0;
+#[cfg(vesper_port)]
+const DMA_STATUS_BAD_LINE_SIZE: u64 = 1;
+#[cfg(vesper_port)]
+const DMA_STATUS_EMPTY_BUFFER: u64 = 2;
+#[cfg(vesper_port)]
+const DMA_STATUS_REGION_OVERFLOW: u64 = 3;
+#[cfg(vesper_port)]
+const DMA_STATUS_PARTIAL_CACHE_BLOCK: u64 = 4;
+
+#[cfg(vesper_port)]
+const DMA_ARCH_X86_64: u64 = 0;
+#[cfg(vesper_port)]
+const DMA_ARCH_AARCH64: u64 = 1;
+#[cfg(vesper_port)]
+const DMA_ARCH_RISCV64: u64 = 2;
+
+#[cfg(vesper_port)]
+const DMA_PHASE_BEFORE_DEVICE: u64 = 0;
+#[cfg(vesper_port)]
+const DMA_PHASE_AFTER_DEVICE_WRITE: u64 = 1;
+
+#[cfg(vesper_port)]
+const DMA_INST_DC_CVAC: u64 = 0;
+#[cfg(vesper_port)]
+const DMA_INST_DC_IVAC: u64 = 1;
+#[cfg(vesper_port)]
+const DMA_INST_DSB_SY: u64 = 2;
+#[cfg(vesper_port)]
+const DMA_INST_FENCE_IORW_IORW: u64 = 3;
+#[cfg(vesper_port)]
+const DMA_INST_CBO_CLEAN: u64 = 4;
+#[cfg(vesper_port)]
+const DMA_INST_CBO_INVAL: u64 = 5;
+#[cfg(vesper_port)]
+const DMA_INST_CCACHE_FLUSH64: u64 = 6;
+
+#[cfg(vesper_port)]
+fn decode_barriers(
+    words: &[u64],
+    phys: u64,
+    len: u32,
+    block: u32,
+    flush64: u64,
+) -> Result<Vec<BarrierInst>, DmaError> {
+    match words[0] {
+        DMA_STATUS_OK => {
+            let mut out = Vec::with_capacity((words.len() - 1) / 2);
+            let mut i = 1usize;
+            while i + 1 < words.len() {
+                let op = words[i];
+                let arg = words[i + 1];
+                out.push(match op {
+                    DMA_INST_DC_CVAC => BarrierInst::DcCvac(arg),
+                    DMA_INST_DC_IVAC => BarrierInst::DcIvac(arg),
+                    DMA_INST_DSB_SY => BarrierInst::DsbSy,
+                    DMA_INST_FENCE_IORW_IORW => BarrierInst::FenceIorwIorw,
+                    DMA_INST_CBO_CLEAN => BarrierInst::CboClean(arg),
+                    DMA_INST_CBO_INVAL => BarrierInst::CboInval(arg),
+                    DMA_INST_CCACHE_FLUSH64 => BarrierInst::CcacheFlush64 {
+                        reg: flush64,
+                        line: arg,
+                    },
+                    other => unreachable!("unknown dma barrier op {other}"),
+                });
+                i += 2;
+            }
+            Ok(out)
+        }
+        DMA_STATUS_BAD_LINE_SIZE => Err(DmaError::BadLineSize(block)),
+        DMA_STATUS_EMPTY_BUFFER => Err(DmaError::EmptyBuffer),
+        DMA_STATUS_REGION_OVERFLOW => Err(DmaError::RegionOverflow),
+        DMA_STATUS_PARTIAL_CACHE_BLOCK => Err(DmaError::PartialCacheBlock { phys, len, block }),
+        other => unreachable!("unknown dma barrier status {other}"),
+    }
+}
+
+#[cfg(vesper_port)]
+fn arch_code(arch: Arch) -> u64 {
+    match arch {
+        Arch::X86_64 => DMA_ARCH_X86_64,
+        Arch::Aarch64 => DMA_ARCH_AARCH64,
+        Arch::Riscv64 => DMA_ARCH_RISCV64,
+    }
+}
+
+#[cfg(vesper_port)]
+fn phase_code(phase: DmaPhase) -> u64 {
+    match phase {
+        DmaPhase::BeforeDevice => DMA_PHASE_BEFORE_DEVICE,
+        DmaPhase::AfterDeviceWrite => DMA_PHASE_AFTER_DEVICE_WRITE,
+    }
+}
+
 /// The barrier sequence for `[phys, phys + len)` with `line`-byte cache lines.
+#[cfg(vesper_port)]
 pub fn dma_barriers(
+    arch: Arch,
+    phase: DmaPhase,
+    phys: u64,
+    len: u32,
+    line: u32,
+) -> Result<Vec<BarrierInst>, DmaError> {
+    let words = crate::binding::dma_barriers(
+        arch_code(arch),
+        phase_code(phase),
+        phys,
+        u64::from(len),
+        u64::from(line),
+    );
+    decode_barriers(&words, phys, len, line, 0)
+}
+
+/// The barrier sequence for `[phys, phys + len)` with `line`-byte cache lines.
+#[cfg(not(vesper_port))]
+pub fn dma_barriers(
+    arch: Arch,
+    phase: DmaPhase,
+    phys: u64,
+    len: u32,
+    line: u32,
+) -> Result<Vec<BarrierInst>, DmaError> {
+    dma_barriers_rust(arch, phase, phys, len, line)
+}
+
+#[cfg(any(not(vesper_port), test))]
+pub fn dma_barriers_rust(
     arch: Arch,
     phase: DmaPhase,
     phys: u64,
@@ -428,6 +554,7 @@ pub fn dma_barriers(
 
 /// Block-aligned addresses of every `block`-byte cache block that overlaps
 /// `[phys, phys + len)`.
+#[cfg(any(not(vesper_port), test))]
 fn blocks(phys: u64, len: u32, block: u32) -> Result<Vec<u64>, DmaError> {
     if block == 0 || !block.is_power_of_two() {
         return Err(DmaError::BadLineSize(block));
@@ -451,7 +578,34 @@ fn blocks(phys: u64, len: u32, block: u32) -> Result<Vec<u64>, DmaError> {
 /// The RISC-V Zicbom sequence for non-coherent DMA on `[phys, phys + len)`
 /// with `block`-byte cache blocks. After a device write the range must cover
 /// whole blocks ([`DmaError::PartialCacheBlock`] otherwise).
+#[cfg(vesper_port)]
 pub fn zicbom_barriers(
+    phase: DmaPhase,
+    phys: u64,
+    len: u32,
+    block: u32,
+) -> Result<Vec<BarrierInst>, DmaError> {
+    let words = crate::binding::dma_zicbom_barriers(
+        phase_code(phase),
+        phys,
+        u64::from(len),
+        u64::from(block),
+    );
+    decode_barriers(&words, phys, len, block, 0)
+}
+
+#[cfg(not(vesper_port))]
+pub fn zicbom_barriers(
+    phase: DmaPhase,
+    phys: u64,
+    len: u32,
+    block: u32,
+) -> Result<Vec<BarrierInst>, DmaError> {
+    zicbom_barriers_rust(phase, phys, len, block)
+}
+
+#[cfg(any(not(vesper_port), test))]
+pub fn zicbom_barriers_rust(
     phase: DmaPhase,
     phys: u64,
     len: u32,
@@ -480,7 +634,36 @@ pub fn zicbom_barriers(
 /// `FLUSH64` store per `line`-byte line, each followed by a fence. After a
 /// device write the range must cover whole lines, for the reason
 /// [`zicbom_barriers`] gives.
+#[cfg(vesper_port)]
 pub fn ccache_barriers(
+    phase: DmaPhase,
+    phys: u64,
+    len: u32,
+    flush64: u64,
+    line: u32,
+) -> Result<Vec<BarrierInst>, DmaError> {
+    let words = crate::binding::dma_ccache_barriers(
+        phase_code(phase),
+        phys,
+        u64::from(len),
+        u64::from(line),
+    );
+    decode_barriers(&words, phys, len, line, flush64)
+}
+
+#[cfg(not(vesper_port))]
+pub fn ccache_barriers(
+    phase: DmaPhase,
+    phys: u64,
+    len: u32,
+    flush64: u64,
+    line: u32,
+) -> Result<Vec<BarrierInst>, DmaError> {
+    ccache_barriers_rust(phase, phys, len, flush64, line)
+}
+
+#[cfg(any(not(vesper_port), test))]
+pub fn ccache_barriers_rust(
     phase: DmaPhase,
     phys: u64,
     len: u32,
@@ -1030,5 +1213,46 @@ impl NonCoherentCache {
             self.writeback(t);
         }
         self.lines.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dma_barriers_match_rust() {
+        let archs = [Arch::X86_64, Arch::Aarch64, Arch::Riscv64];
+        let phases = [DmaPhase::BeforeDevice, DmaPhase::AfterDeviceWrite];
+        let cases = [
+            (0x1000u64, 64u32, 64u32),
+            (0x1004, 128, 64),
+            (0x1000, 0, 64),
+            (0x1000, 64, 0),
+            (0x1000, 64, 48),
+            (u64::MAX - 10, 32, 64),
+            (0x8000_0000, 256, 32),
+        ];
+        for &phase in &phases {
+            for &(phys, len, line) in &cases {
+                for &arch in &archs {
+                    assert_eq!(
+                        dma_barriers(arch, phase, phys, len, line),
+                        dma_barriers_rust(arch, phase, phys, len, line),
+                        "{arch:?} {phase:?} {phys:#x} {len} {line}"
+                    );
+                }
+                assert_eq!(
+                    zicbom_barriers(phase, phys, len, line),
+                    zicbom_barriers_rust(phase, phys, len, line),
+                    "zicbom {phase:?} {phys:#x} {len} {line}"
+                );
+                assert_eq!(
+                    ccache_barriers(phase, phys, len, 0x0201_0200, line),
+                    ccache_barriers_rust(phase, phys, len, 0x0201_0200, line),
+                    "ccache {phase:?} {phys:#x} {len} {line}"
+                );
+            }
+        }
     }
 }

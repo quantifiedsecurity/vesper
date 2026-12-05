@@ -1,0 +1,182 @@
+// Module dma of @vesper/silicon (see lib.ves): cache-maintenance barrier
+// sequence computation for `dma_barriers`, `zicbom_barriers`, and
+// `ccache_barriers` in src/dma.rs.
+
+const STATUS_OK: u64 = 0;
+const STATUS_BAD_LINE_SIZE: u64 = 1;
+const STATUS_EMPTY_BUFFER: u64 = 2;
+const STATUS_REGION_OVERFLOW: u64 = 3;
+const STATUS_PARTIAL_CACHE_BLOCK: u64 = 4;
+
+const ARCH_X86_64: u64 = 0;
+const ARCH_AARCH64: u64 = 1;
+const ARCH_RISCV64: u64 = 2;
+
+const PHASE_BEFORE_DEVICE: u64 = 0;
+const PHASE_AFTER_DEVICE_WRITE: u64 = 1;
+
+const INST_DC_CVAC: u64 = 0;
+const INST_DC_IVAC: u64 = 1;
+const INST_DSB_SY: u64 = 2;
+const INST_FENCE_IORW_IORW: u64 = 3;
+const INST_CBO_CLEAN: u64 = 4;
+const INST_CBO_INVAL: u64 = 5;
+const INST_CCACHE_FLUSH64: u64 = 6;
+
+const U64_MAX: u64 = 18446744073709551615;
+
+fn err_seq(code: u64) -> ChunkSeq[u64] {
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new();
+    r#out.push(code);
+    r#out
+}
+
+fn is_pow2(n: u64) -> bool {
+    n != 0 && (n & wrapping_sub(n, 1)) == 0
+}
+
+fn emit_inst(inout r#out: ChunkSeq[u64], op: u64, arg: u64) {
+    r#out.push(op);
+    r#out.push(arg);
+}
+
+fn collect_blocks(phys: u64, len: u64, block: u64) -> ChunkSeq[u64] {
+    if !is_pow2(block) {
+        return err_seq(STATUS_BAD_LINE_SIZE);
+    }
+    if len == 0 {
+        return err_seq(STATUS_EMPTY_BUFFER);
+    }
+    if phys > wrapping_sub(U64_MAX, len) {
+        return err_seq(STATUS_REGION_OVERFLOW);
+    }
+    let end = wrapping_add(phys, len);
+    let mask = wrapping_sub(block, 1);
+    let mut a = phys & ~mask;
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new();
+    r#out.push(STATUS_OK);
+    loop {
+        if a >= end {
+            break;
+        }
+        r#out.push(a);
+        if a > wrapping_sub(U64_MAX, block) {
+            return err_seq(STATUS_REGION_OVERFLOW);
+        }
+        a = wrapping_add(a, block);
+    }
+    r#out
+}
+
+fn seq_u64(in s: ChunkSeq[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+pub fn m_dma_barriers(arch: u64, phase: u64, phys: u64, len: u64, line: u64) -> ChunkSeq[u64] {
+    if !is_pow2(line) {
+        return err_seq(STATUS_BAD_LINE_SIZE);
+    }
+    if len == 0 {
+        return err_seq(STATUS_EMPTY_BUFFER);
+    }
+    if phys > wrapping_sub(U64_MAX, len) {
+        return err_seq(STATUS_REGION_OVERFLOW);
+    }
+    let end = wrapping_add(phys, len);
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new();
+    r#out.push(STATUS_OK);
+    if arch == ARCH_X86_64 {
+        return r#out;
+    }
+    if arch == ARCH_RISCV64 {
+        emit_inst(inout r#out, INST_FENCE_IORW_IORW, 0);
+        return r#out;
+    }
+    if arch == ARCH_AARCH64 {
+        let mask = wrapping_sub(line, 1);
+        let mut a = phys & ~mask;
+        let op = if phase == PHASE_BEFORE_DEVICE {
+            INST_DC_CVAC
+        } else {
+            INST_DC_IVAC
+        };
+        loop {
+            if a >= end {
+                break;
+            }
+            emit_inst(inout r#out, op, a);
+            if a > wrapping_sub(U64_MAX, line) {
+                return err_seq(STATUS_REGION_OVERFLOW);
+            }
+            a = wrapping_add(a, line);
+        }
+        emit_inst(inout r#out, INST_DSB_SY, 0);
+    }
+    r#out
+}
+
+pub fn m_zicbom_barriers(phase: u64, phys: u64, len: u64, block: u64) -> ChunkSeq[u64] {
+    let bs = collect_blocks(phys, len, block);
+    if seq_u64(in bs, 0) != STATUS_OK {
+        return bs;
+    }
+    let n = bs.len();
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new();
+    r#out.push(STATUS_OK);
+    if phase == PHASE_BEFORE_DEVICE {
+        let mut i: u64 = 1;
+        loop {
+            if i >= n {
+                break;
+            }
+            emit_inst(inout r#out, INST_CBO_CLEAN, seq_u64(in bs, i));
+            i = wrapping_add(i, 1);
+        }
+        emit_inst(inout r#out, INST_FENCE_IORW_IORW, 0);
+    } else if phase == PHASE_AFTER_DEVICE_WRITE {
+        let mask = wrapping_sub(block, 1);
+        if (phys & mask) != 0 || (len & mask) != 0 {
+            return err_seq(STATUS_PARTIAL_CACHE_BLOCK);
+        }
+        emit_inst(inout r#out, INST_FENCE_IORW_IORW, 0);
+        let mut i: u64 = 1;
+        loop {
+            if i >= n {
+                break;
+            }
+            emit_inst(inout r#out, INST_CBO_INVAL, seq_u64(in bs, i));
+            i = wrapping_add(i, 1);
+        }
+    }
+    r#out
+}
+
+pub fn m_ccache_barriers(phase: u64, phys: u64, len: u64, line: u64) -> ChunkSeq[u64] {
+    let ls = collect_blocks(phys, len, line);
+    if seq_u64(in ls, 0) != STATUS_OK {
+        return ls;
+    }
+    if phase == PHASE_AFTER_DEVICE_WRITE {
+        let mask = wrapping_sub(line, 1);
+        if (phys & mask) != 0 || (len & mask) != 0 {
+            return err_seq(STATUS_PARTIAL_CACHE_BLOCK);
+        }
+    }
+    let n = ls.len();
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new();
+    r#out.push(STATUS_OK);
+    emit_inst(inout r#out, INST_FENCE_IORW_IORW, 0);
+    let mut i: u64 = 1;
+    loop {
+        if i >= n {
+            break;
+        }
+        emit_inst(inout r#out, INST_CCACHE_FLUSH64, seq_u64(in ls, i));
+        emit_inst(inout r#out, INST_FENCE_IORW_IORW, 0);
+        i = wrapping_add(i, 1);
+    }
+    r#out
+}
