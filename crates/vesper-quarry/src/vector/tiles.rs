@@ -119,6 +119,46 @@ impl TileSet {
         }
     }
     fn shape(columns: &[ColumnDef]) -> (Vec<Place>, usize, usize) {
+        const COL_TAG_U64: u8 = 0;
+        const COL_TAG_I64: u8 = 1;
+        const COL_TAG_F64: u8 = 2;
+        const COL_TAG_BOOL: u8 = 3;
+        const COL_TAG_TEXT: u8 = 4;
+        const COL_TAG_BYTES: u8 = 5;
+        const PLACE_HOT: u64 = 0;
+        const PLACE_STRIDE: usize = 2;
+        const COUNTS_WORDS: usize = 2;
+        let tags: Vec<u8> = columns
+            .iter()
+            .map(|c| match c.ty {
+                ScalarType::U64 => COL_TAG_U64,
+                ScalarType::I64 => COL_TAG_I64,
+                ScalarType::F64 => COL_TAG_F64,
+                ScalarType::Bool => COL_TAG_BOOL,
+                ScalarType::Text => COL_TAG_TEXT,
+                ScalarType::Bytes => COL_TAG_BYTES,
+            })
+            .collect();
+        let mut places_out = vec![0u64; columns.len() * PLACE_STRIDE];
+        let mut counts_out = [0u64; COUNTS_WORDS];
+        crate::port::binding::vector_tile_shape(&tags, &mut places_out, &mut counts_out);
+        let places = places_out
+            .as_chunks::<PLACE_STRIDE>()
+            .0
+            .iter()
+            .map(|p| {
+                if p[0] == PLACE_HOT {
+                    Place::Hot(p[1] as usize)
+                } else {
+                    Place::Cold(p[1] as usize)
+                }
+            })
+            .collect();
+        (places, counts_out[0] as usize, counts_out[1] as usize)
+    }
+
+    #[cfg(test)]
+    fn shape_reference(columns: &[ColumnDef]) -> (Vec<Place>, usize, usize) {
         let (mut hot, mut cold) = (0, 0);
         let places = columns
             .iter()
@@ -254,5 +294,82 @@ impl PreparedQuery {
             Some(e) => Err(e),
             None => Ok(work),
         }
+    }
+}
+
+#[cfg(test)]
+mod tile_shape_differential {
+    use super::*;
+
+    fn col(name: &str, ty: ScalarType) -> ColumnDef {
+        ColumnDef {
+            name: name.to_string(),
+            ty,
+            nullable: true,
+        }
+    }
+
+    #[test]
+    fn vesper_tile_shape_matches_reference() {
+        let cases = [
+            vec![],
+            vec![col("a", ScalarType::U64)],
+            vec![col("t", ScalarType::Text), col("b", ScalarType::Bytes)],
+            vec![
+                col("a", ScalarType::U64),
+                col("b", ScalarType::Text),
+                col("c", ScalarType::I64),
+                col("d", ScalarType::Bytes),
+                col("e", ScalarType::F64),
+                col("f", ScalarType::Bool),
+            ],
+        ];
+        for cols in &cases {
+            assert_eq!(TileSet::shape(cols), TileSet::shape_reference(cols));
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn abba_tile_shape() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 20_000;
+        const EPOCHS: usize = 7;
+        let cols = vec![
+            col("a", ScalarType::U64),
+            col("b", ScalarType::Text),
+            col("c", ScalarType::I64),
+            col("d", ScalarType::Bytes),
+            col("e", ScalarType::F64),
+            col("f", ScalarType::Bool),
+        ];
+        let time = |f: &dyn Fn()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box(TileSet::shape(&cols));
+        };
+        let rust = || {
+            let _ = std::hint::black_box(TileSet::shape_reference(&cols));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "vector::TileSet::shape port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
     }
 }
