@@ -1559,6 +1559,7 @@ unsafe extern "C" {
     fn vesper_silicon_imsic_top(f: *mut u64) -> i64;
     fn vesper_silicon_imsic_topei(f: *mut u64) -> i64;
     fn vesper_silicon_msi_address(c: *mut u64, supervisor: i64, hart: i64, guest: i64) -> i64;
+    fn vesper_silicon_pac_generate_rust(words: *mut u64, bytes: *mut u64) -> i64;
     fn vesper_silicon_pac_ident(raw: *mut u64, upper: i64) -> i64;
     fn vesper_silicon_pac_type_name(raw: *mut u64) -> i64;
     fn vesper_silicon_prologue_aarch64(result: *mut u64, code: *mut u64) -> i64;
@@ -2484,6 +2485,15 @@ pub fn msi_address(c: &repr::MsiCfg, supervisor: bool, hart: u64, guest: u64) ->
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_silicon_msi_address((c as *const repr::MsiCfg).cast_mut().cast::<u64>(), supervisor as i64, hart as i64, guest as i64) };
     raw as u64
+}
+
+/// Calls `pac_generate_rust` of the Vesper library `silicon` (`vesper_silicon_pac_generate_rust`).
+pub fn pac_generate_rust(words: &[u64], bytes: &[u8]) -> Vec<u8> {
+    // SAFETY: `vesper_silicon_pac_generate_rust` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(words, |view_words| vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_silicon_pac_generate_rust(view_words, view_bytes) }));
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
 }
 
 /// Calls `pac_ident` of the Vesper library `silicon` (`vesper_silicon_pac_ident`).

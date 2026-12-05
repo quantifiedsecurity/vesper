@@ -215,3 +215,658 @@ pub fn m_pac_type_name(in raw: Slice[u8]) -> ChunkSeq[u8] {
     }
     r#out
 }
+
+const PAC_STATUS_OK: u64 = 0;
+const PAC_ERR_UNKNOWN_PERIPH: u64 = 1;
+const PAC_ERR_NAME_COLLISION: u64 = 2;
+const PAC_ERR_EMPTY_IDENT: u64 = 3;
+const PAC_ERR_NO_REGISTERS: u64 = 4;
+
+const CH_LF: u64 = 10;
+const CH_CR: u64 = 13;
+const CH_DQUOTE: u64 = 34;
+const CH_DOT: u64 = 46;
+const CH_BACKSLASH: u64 = 92;
+const CH_LOWER_N: u64 = 110;
+const CH_LOWER_T: u64 = 116;
+const CH_LOWER_X: u64 = 120;
+const RADIX_10: u64 = 10;
+const RADIX_16: u64 = 16;
+const HEX_MASK: u64 = 15;
+const HEX_SHIFT: u64 = 4;
+const NONE_IDX: u64 = 18446744073709551615;
+
+const CLASS_READ_ONLY: u64 = 0;
+const CLASS_WRITE_ONLY: u64 = 1;
+const CLASS_READ_TO_CLEAR: u64 = 2;
+const CLASS_CONSUME_WRITE: u64 = 3;
+const CLASS_WRITE_CLEAR: u64 = 4;
+
+const FA_READ_WRITE: u64 = 0;
+const FA_READ_ONLY: u64 = 1;
+const FA_WRITE_ONLY: u64 = 2;
+const FA_WRITE_1_TO_CLEAR: u64 = 3;
+const FA_READ_TO_CLEAR: u64 = 4;
+const FA_WRITE_1_TO_SET: u64 = 5;
+const FA_WRITE_1_TO_TOGGLE: u64 = 6;
+const FA_WRITE_0_TO_CLEAR: u64 = 7;
+const FA_READ_SIDE_EFFECT: u64 = 8;
+
+copy struct ScopeSpan {
+    off: u64,
+    len: u64
+}
+
+fn word_at(in words: Slice[u64], i: u64) -> u64 {
+    match words.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn push_slice(inout out_b: ChunkSeq[u8], in bytes: Slice[u8], off: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let end = wrapping_add(off, len);
+    out_b.extend(in bytes[off..end]);
+}
+
+fn push_u64_dec(inout out_b: ChunkSeq[u8], n: u64) {
+    if n == 0 {
+        push_byte(inout out_b, CH_0);
+        return;
+    }
+    let mut digits: ChunkSeq[u8] = ChunkSeq::new();
+    let mut v = n;
+    loop {
+        if v == 0 {
+            break;
+        }
+        push_byte(inout digits, wrapping_add(CH_0, v % RADIX_10));
+        v = v / RADIX_10;
+    }
+    let mut k = digits.len();
+    loop {
+        if k == 0 {
+            break;
+        }
+        k = wrapping_sub(k, 1);
+        push_byte(inout out_b, seq_byte(in digits, k));
+    }
+}
+
+fn push_u64_hex(inout out_b: ChunkSeq[u8], n: u64) {
+    push_byte(inout out_b, CH_0);
+    push_byte(inout out_b, CH_LOWER_X);
+    if n == 0 {
+        push_byte(inout out_b, CH_0);
+        return;
+    }
+    let mut digits: ChunkSeq[u8] = ChunkSeq::new();
+    let mut v = n;
+    loop {
+        if v == 0 {
+            break;
+        }
+        let d = v & HEX_MASK;
+        let ch = if d < RADIX_10 {
+            wrapping_add(CH_0, d)
+        } else {
+            wrapping_add(CH_LOWER_A, wrapping_sub(d, RADIX_10))
+        };
+        push_byte(inout digits, ch);
+        v = v >> HEX_SHIFT;
+    }
+    let mut k = digits.len();
+    loop {
+        if k == 0 {
+            break;
+        }
+        k = wrapping_sub(k, 1);
+        push_byte(inout out_b, seq_byte(in digits, k));
+    }
+}
+
+fn push_debug_str(inout out_b: ChunkSeq[u8], in bytes: Slice[u8], off: u64, len: u64) {
+    push_byte(inout out_b, CH_DQUOTE);
+    let mut i: u64 = 0;
+    loop {
+        if i >= len {
+            break;
+        }
+        let c = byte_at(in bytes, wrapping_add(off, i));
+        if c == CH_DQUOTE {
+            push_byte(inout out_b, CH_BACKSLASH);
+            push_byte(inout out_b, CH_DQUOTE);
+        } else if c == CH_BACKSLASH {
+            push_byte(inout out_b, CH_BACKSLASH);
+            push_byte(inout out_b, CH_BACKSLASH);
+        } else if c == CH_LF {
+            push_byte(inout out_b, CH_BACKSLASH);
+            push_byte(inout out_b, CH_LOWER_N);
+        } else if c == CH_CR {
+            push_byte(inout out_b, CH_BACKSLASH);
+            push_byte(inout out_b, CH_LOWER_R);
+        } else if c == 9 {
+            push_byte(inout out_b, CH_BACKSLASH);
+            push_byte(inout out_b, CH_LOWER_T);
+        } else {
+            push_byte(inout out_b, c);
+        }
+        i = wrapping_add(i, 1);
+    }
+    push_byte(inout out_b, CH_DQUOTE);
+}
+
+fn push_len16(inout out_b: ChunkSeq[u8], len: u64) {
+    push_byte(inout out_b, len & 255);
+    push_byte(inout out_b, (len >> 8) & 255);
+}
+
+fn err_one_slice(code: u64, in bytes: Slice[u8], off: u64, len: u64) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new();
+    push_byte(inout r#out, code);
+    push_len16(inout r#out, len);
+    push_slice(inout r#out, in bytes, off, len);
+    r#out
+}
+
+fn err_collision(
+    in bytes: Slice[u8],
+    scope_off: u64,
+    scope_len: u64,
+    in id_seq: ChunkSeq[u8]
+) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new();
+    push_byte(inout r#out, PAC_ERR_NAME_COLLISION);
+    push_len16(inout r#out, scope_len);
+    push_len16(inout r#out, id_seq.len());
+    push_slice(inout r#out, in bytes, scope_off, scope_len);
+    r#out.extend(in id_seq.as_slice());
+    r#out
+}
+
+fn push_seq_span(inout out_b: ChunkSeq[u8], in pool: ChunkSeq[u8], off: u64, len: u64) {
+    let mut i: u64 = 0;
+    loop {
+        if i >= len {
+            break;
+        }
+        push_byte(inout out_b, seq_byte(in pool, wrapping_add(off, i)));
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn seq_span_eq(in pool: ChunkSeq[u8], off: u64, len: u64, in id: Slice[u8]) -> bool {
+    if len != id.len() {
+        return false;
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= len {
+            return true;
+        }
+        if seq_byte(in pool, wrapping_add(off, i)) != byte_at(in id, i) {
+            return false;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn scope_insert(
+    inout scope: ChunkSeq[ScopeSpan],
+    inout pool: ChunkSeq[u8],
+    in id: Slice[u8]
+) -> bool {
+    let n = scope.len();
+    let id_len = id.len();
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        match scope.try_get(i) {
+            Option::Some(sp) => {
+                if seq_span_eq(in pool, sp.off, sp.len, in id) {
+                    return false;
+                }
+            },
+            Option::None => {},
+        }
+        i = wrapping_add(i, 1);
+    }
+    let off = pool.len();
+    pool.extend(in id);
+    scope.push(ScopeSpan { off: off, len: id_len });
+    true
+}
+
+fn scope_seed_lit(inout scope: ChunkSeq[ScopeSpan], inout pool: ChunkSeq[u8], in lit: Slice[u8]) {
+    let _ = scope_insert(inout scope, inout pool, in lit);
+}
+
+fn push_class_debug(inout out_b: ChunkSeq[u8], class_code: u64) {
+    if class_code == CLASS_READ_ONLY {
+        out_b.extend(in "ReadOnly".as_bytes());
+    } else if class_code == CLASS_WRITE_ONLY {
+        out_b.extend(in "WriteOnly".as_bytes());
+    } else if class_code == CLASS_READ_TO_CLEAR {
+        out_b.extend(in "ReadToClear".as_bytes());
+    } else if class_code == CLASS_CONSUME_WRITE {
+        out_b.extend(in "ConsumeWrite".as_bytes());
+    } else if class_code == CLASS_WRITE_CLEAR {
+        out_b.extend(in "WriteClear".as_bytes());
+    } else {
+        out_b.extend(in "ReadWrite".as_bytes());
+    }
+}
+
+fn push_marker(inout out_b: ChunkSeq[u8], class_code: u64) {
+    if class_code == CLASS_READ_ONLY {
+        out_b.extend(in "ReadOnly".as_bytes());
+    } else if class_code == CLASS_WRITE_ONLY {
+        out_b.extend(in "WriteOnly".as_bytes());
+    } else if class_code == CLASS_READ_TO_CLEAR {
+        out_b.extend(in "ReadToClear".as_bytes());
+    } else if class_code == CLASS_CONSUME_WRITE {
+        out_b.extend(in "ConsumeWrite".as_bytes());
+    } else if class_code == CLASS_WRITE_CLEAR {
+        out_b.extend(in "Write1ToClear".as_bytes());
+    } else {
+        out_b.extend(in "ReadWrite".as_bytes());
+    }
+}
+
+fn push_field_access_debug(inout out_b: ChunkSeq[u8], access_code: u64) {
+    if access_code == FA_READ_WRITE {
+        out_b.extend(in "ReadWrite".as_bytes());
+    } else if access_code == FA_READ_ONLY {
+        out_b.extend(in "ReadOnly".as_bytes());
+    } else if access_code == FA_WRITE_ONLY {
+        out_b.extend(in "WriteOnly".as_bytes());
+    } else if access_code == FA_WRITE_1_TO_CLEAR {
+        out_b.extend(in "Write1ToClear".as_bytes());
+    } else if access_code == FA_READ_TO_CLEAR {
+        out_b.extend(in "ReadToClear".as_bytes());
+    } else if access_code == FA_WRITE_1_TO_SET {
+        out_b.extend(in "Write1ToSet".as_bytes());
+    } else if access_code == FA_WRITE_1_TO_TOGGLE {
+        out_b.extend(in "Write1ToToggle".as_bytes());
+    } else if access_code == FA_WRITE_0_TO_CLEAR {
+        out_b.extend(in "Write0ToClear".as_bytes());
+    } else if access_code == FA_READ_SIDE_EFFECT {
+        out_b.extend(in "ReadSideEffect".as_bytes());
+    } else {
+        out_b.extend(in "ReadSideEffectWrite".as_bytes());
+    }
+}
+
+fn find_periph_word_idx(
+    in words: Slice[u64],
+    in bytes: Slice[u8],
+    periphs_start: u64,
+    num_periphs: u64,
+    sel_off: u64,
+    sel_len: u64
+) -> u64 {
+    let mut cur = periphs_start;
+    let mut pi: u64 = 0;
+    let sel_end = wrapping_add(sel_off, sel_len);
+    loop {
+        if pi >= num_periphs {
+            return NONE_IDX;
+        }
+        let pname_off = word_at(in words, cur);
+        let pname_len = word_at(in words, wrapping_add(cur, 1));
+        if pname_len == sel_len
+            && bytes[pname_off..wrapping_add(pname_off, pname_len)].eq(in bytes[sel_off..sel_end])
+        {
+            return cur;
+        }
+        let nregs = word_at(in words, wrapping_add(cur, 3));
+        cur = wrapping_add(cur, 4);
+        let mut ri: u64 = 0;
+        loop {
+            if ri >= nregs {
+                break;
+            }
+            let nfields = word_at(in words, wrapping_add(cur, 7));
+            cur = wrapping_add(cur, wrapping_add(8, wrapping_mul(nfields, 6)));
+            ri = wrapping_add(ri, 1);
+        }
+        pi = wrapping_add(pi, 1);
+    }
+}
+
+pub fn m_pac_generate_rust(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let dev_off = word_at(in words, 0);
+    let dev_len = word_at(in words, 1);
+    let crate_off = word_at(in words, 2);
+    let crate_len = word_at(in words, 3);
+    let src_off = word_at(in words, 4);
+    let src_len = word_at(in words, 5);
+    let has_sel = word_at(in words, 6);
+    let num_sel = word_at(in words, 7);
+    let periphs_hdr = wrapping_add(8, wrapping_mul(num_sel, 2));
+    let num_periphs = word_at(in words, periphs_hdr);
+    let periphs_start = wrapping_add(periphs_hdr, 1);
+
+    let mut sel_ptrs: ChunkSeq[u64] = ChunkSeq::new();
+    if has_sel != 0 {
+        let mut si: u64 = 0;
+        loop {
+            if si >= num_sel {
+                break;
+            }
+            let soff = word_at(in words, wrapping_add(8, wrapping_mul(si, 2)));
+            let slen = word_at(in words, wrapping_add(9, wrapping_mul(si, 2)));
+            let widx = find_periph_word_idx(
+                in words,
+                in bytes,
+                periphs_start,
+                num_periphs,
+                soff,
+                slen
+            );
+            if widx == NONE_IDX {
+                return err_one_slice(PAC_ERR_UNKNOWN_PERIPH, in bytes, soff, slen);
+            }
+            sel_ptrs.push(widx);
+            si = wrapping_add(si, 1);
+        }
+    } else {
+        let mut cur = periphs_start;
+        let mut pi: u64 = 0;
+        loop {
+            if pi >= num_periphs {
+                break;
+            }
+            sel_ptrs.push(cur);
+            let nregs = word_at(in words, wrapping_add(cur, 3));
+            cur = wrapping_add(cur, 4);
+            let mut ri: u64 = 0;
+            loop {
+                if ri >= nregs {
+                    break;
+                }
+                let nfields = word_at(in words, wrapping_add(cur, 7));
+                cur = wrapping_add(cur, wrapping_add(8, wrapping_mul(nfields, 6)));
+                ri = wrapping_add(ri, 1);
+            }
+            pi = wrapping_add(pi, 1);
+        }
+    }
+
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new();
+    push_byte(inout r#out, PAC_STATUS_OK);
+    r#out.extend(
+        in "// @generated by vesper_silicon::pac::generate_rust from the CMSIS-SVD model of "
+            .as_bytes()
+    );
+    push_slice(inout r#out, in bytes, dev_off, dev_len);
+    r#out.extend(in ". Do not edit.\n".as_bytes());
+
+    if src_len > 0 {
+        let mut li: u64 = 0;
+        let mut line_start: u64 = 0;
+        loop {
+            if li >= src_len {
+                if line_start < src_len {
+                    r#out.extend(in "// ".as_bytes());
+                    push_slice(
+                        inout r#out,
+                        in bytes,
+                        wrapping_add(src_off, line_start),
+                        wrapping_sub(src_len, line_start)
+                    );
+                    push_byte(inout r#out, CH_LF);
+                }
+                break;
+            }
+            if byte_at(in bytes, wrapping_add(src_off, li)) == CH_LF {
+                let mut line_end = li;
+                if line_end > line_start
+                    && byte_at(in bytes, wrapping_add(src_off, wrapping_sub(line_end, 1))) == CH_CR
+                {
+                    line_end = wrapping_sub(line_end, 1);
+                }
+                r#out.extend(in "// ".as_bytes());
+                push_slice(
+                    inout r#out,
+                    in bytes,
+                    wrapping_add(src_off, line_start),
+                    wrapping_sub(line_end, line_start)
+                );
+                push_byte(inout r#out, CH_LF);
+                line_start = wrapping_add(li, 1);
+            }
+            li = wrapping_add(li, 1);
+        }
+    }
+
+    let mut top_scope: ChunkSeq[ScopeSpan] = ChunkSeq::new();
+    let mut top_pool: ChunkSeq[u8] = ChunkSeq::new();
+    let nsel = sel_ptrs.len();
+    let mut si: u64 = 0;
+    loop {
+        if si >= nsel {
+            break;
+        }
+        let pcur = match sel_ptrs.try_get(si) {
+            Option::Some(v) => v,
+            Option::None => break,
+        };
+        let pname_off = word_at(in words, pcur);
+        let pname_len = word_at(in words, wrapping_add(pcur, 1));
+        let pbase = word_at(in words, wrapping_add(pcur, 2));
+        let nregs = word_at(in words, wrapping_add(pcur, 3));
+        if nregs == 0 {
+            return err_one_slice(PAC_ERR_NO_REGISTERS, in bytes, pname_off, pname_len);
+        }
+        let pslice = bytes[pname_off..wrapping_add(pname_off, pname_len)];
+        let pmod = m_pac_ident(in pslice, false);
+        if pmod.len() == 0 {
+            return err_one_slice(PAC_ERR_EMPTY_IDENT, in bytes, pname_off, pname_len);
+        }
+        if !scope_insert(inout top_scope, inout top_pool, in pmod.as_slice()) {
+            return err_collision(in bytes, dev_off, dev_len, in pmod);
+        }
+        let ty = m_pac_type_name(in pslice);
+        if ty.len() == 0 {
+            return err_one_slice(PAC_ERR_EMPTY_IDENT, in bytes, pname_off, pname_len);
+        }
+
+        r#out.extend(in "\n/// Peripheral `".as_bytes());
+        push_slice(inout r#out, in bytes, pname_off, pname_len);
+        r#out.extend(in "`.\npub mod ".as_bytes());
+        r#out.extend(in pmod.as_slice());
+        r#out.extend(in " {\n    use ".as_bytes());
+        push_slice(inout r#out, in bytes, crate_off, crate_len);
+        r#out.extend(in "::mmio;\n\n    pub const NAME: &str = ".as_bytes());
+        push_debug_str(inout r#out, in bytes, pname_off, pname_len);
+        r#out.extend(in ";\n    pub const BASE_ADDRESS: u64 = ".as_bytes());
+        push_u64_hex(inout r#out, pbase);
+        r#out.extend(in ";\n".as_bytes());
+
+        let mut pscope: ChunkSeq[ScopeSpan] = ChunkSeq::new();
+        let mut ppool: ChunkSeq[u8] = ChunkSeq::new();
+        scope_seed_lit(inout pscope, inout ppool, in "NAME".as_bytes());
+        scope_seed_lit(inout pscope, inout ppool, in "BASE_ADDRESS".as_bytes());
+        scope_seed_lit(inout pscope, inout ppool, in "mmio".as_bytes());
+
+        let mut struct_fields: ChunkSeq[ScopeSpan] = ChunkSeq::new();
+        let mut struct_pool: ChunkSeq[u8] = ChunkSeq::new();
+        let mut field_classes: ChunkSeq[u64] = ChunkSeq::new();
+
+        let mut rcur = wrapping_add(pcur, 4);
+        let mut ri: u64 = 0;
+        loop {
+            if ri >= nregs {
+                break;
+            }
+            let rpath_off = word_at(in words, rcur);
+            let rpath_len = word_at(in words, wrapping_add(rcur, 1));
+            let raddr = word_at(in words, wrapping_add(rcur, 3));
+            let rbits = word_at(in words, wrapping_add(rcur, 4));
+            let rreset = word_at(in words, wrapping_add(rcur, 5));
+            let rclass = word_at(in words, wrapping_add(rcur, 6));
+            let nfields = word_at(in words, wrapping_add(rcur, 7));
+
+            let mut local_off = rpath_off;
+            let mut local_len = rpath_len;
+            let prefix_len = wrapping_add(pname_len, 1);
+            if rpath_len >= prefix_len
+                && bytes[rpath_off..wrapping_add(rpath_off, pname_len)].eq(in pslice)
+                && byte_at(in bytes, wrapping_add(rpath_off, pname_len)) == CH_DOT
+            {
+                local_off = wrapping_add(rpath_off, prefix_len);
+                local_len = wrapping_sub(rpath_len, prefix_len);
+            }
+            let rmod = m_pac_ident(in bytes[local_off..wrapping_add(local_off, local_len)], false);
+            if rmod.len() == 0 {
+                return err_one_slice(PAC_ERR_EMPTY_IDENT, in bytes, local_off, local_len);
+            }
+            if !scope_insert(inout pscope, inout ppool, in rmod.as_slice()) {
+                return err_collision(in bytes, pname_off, pname_len, in rmod);
+            }
+
+            r#out.extend(in "\n    /// `".as_bytes());
+            push_slice(inout r#out, in bytes, rpath_off, rpath_len);
+            r#out.extend(in "`: ".as_bytes());
+            push_u64_dec(inout r#out, rbits);
+            r#out.extend(in "-bit, ".as_bytes());
+            push_class_debug(inout r#out, rclass);
+            r#out.extend(in ".\n    pub mod ".as_bytes());
+            r#out.extend(in rmod.as_slice());
+            r#out.extend(in " {\n        pub const PATH: &str = ".as_bytes());
+            push_debug_str(inout r#out, in bytes, rpath_off, rpath_len);
+            r#out.extend(in ";\n        pub const ADDRESS: u64 = ".as_bytes());
+            push_u64_hex(inout r#out, raddr);
+            r#out.extend(in ";\n        pub const RESET: u64 = ".as_bytes());
+            push_u64_hex(inout r#out, rreset);
+            r#out.extend(in ";\n".as_bytes());
+
+            let mut fscope: ChunkSeq[ScopeSpan] = ChunkSeq::new();
+            let mut fpool: ChunkSeq[u8] = ChunkSeq::new();
+            scope_seed_lit(inout fscope, inout fpool, in "PATH".as_bytes());
+            scope_seed_lit(inout fscope, inout fpool, in "ADDRESS".as_bytes());
+            scope_seed_lit(inout fscope, inout fpool, in "RESET".as_bytes());
+
+            let mut fcur = wrapping_add(rcur, 8);
+            let mut fi: u64 = 0;
+            loop {
+                if fi >= nfields {
+                    break;
+                }
+                let fname_off = word_at(in words, fcur);
+                let fname_len = word_at(in words, wrapping_add(fcur, 1));
+                let foff = word_at(in words, wrapping_add(fcur, 2));
+                let fmask = word_at(in words, wrapping_add(fcur, 4));
+                let faccess = word_at(in words, wrapping_add(fcur, 5));
+
+                let fid = m_pac_ident(
+                    in bytes[fname_off..wrapping_add(fname_off, fname_len)],
+                    true
+                );
+                if fid.len() == 0 {
+                    return err_one_slice(PAC_ERR_EMPTY_IDENT, in bytes, fname_off, fname_len);
+                }
+                let mut shift_id: ChunkSeq[u8] = ChunkSeq::new();
+                shift_id.extend(in fid.as_slice());
+                shift_id.extend(in "_SHIFT".as_bytes());
+                if !scope_insert(inout fscope, inout fpool, in shift_id.as_slice()) {
+                    return err_collision(in bytes, rpath_off, rpath_len, in shift_id);
+                }
+                let mut mask_id: ChunkSeq[u8] = ChunkSeq::new();
+                mask_id.extend(in fid.as_slice());
+                mask_id.extend(in "_MASK".as_bytes());
+                if !scope_insert(inout fscope, inout fpool, in mask_id.as_slice()) {
+                    return err_collision(in bytes, rpath_off, rpath_len, in mask_id);
+                }
+
+                r#out.extend(in "        /// `".as_bytes());
+                push_slice(inout r#out, in bytes, fname_off, fname_len);
+                r#out.extend(in "`: ".as_bytes());
+                push_field_access_debug(inout r#out, faccess);
+                r#out.extend(in ".\n        pub const ".as_bytes());
+                r#out.extend(in shift_id.as_slice());
+                r#out.extend(in ": u32 = ".as_bytes());
+                push_u64_dec(inout r#out, foff);
+                r#out.extend(in ";\n        pub const ".as_bytes());
+                r#out.extend(in mask_id.as_slice());
+                r#out.extend(in ": u64 = ".as_bytes());
+                push_u64_hex(inout r#out, fmask);
+                r#out.extend(in ";\n".as_bytes());
+
+                fcur = wrapping_add(fcur, 6);
+                fi = wrapping_add(fi, 1);
+            }
+            r#out.extend(in "    }\n".as_bytes());
+            let sf_off = struct_pool.len();
+            struct_pool.extend(in rmod.as_slice());
+            struct_fields.push(ScopeSpan { off: sf_off, len: rmod.len() });
+            field_classes.push(rclass);
+
+            rcur = fcur;
+            ri = wrapping_add(ri, 1);
+        }
+
+        r#out.extend(in "\n    /// The `".as_bytes());
+        push_slice(inout r#out, in bytes, pname_off, pname_len);
+        r#out.extend(
+            in "` singleton, each register typed by its access class.\n    #[derive(Debug)]\n    pub struct "
+                .as_bytes()
+        );
+        r#out.extend(in ty.as_slice());
+        r#out.extend(in " {\n".as_bytes());
+        let mut sfi: u64 = 0;
+        loop {
+            if sfi >= struct_fields.len() {
+                break;
+            }
+            let sp = match struct_fields.try_get(sfi) {
+                Option::Some(v) => v,
+                Option::None => break,
+            };
+            let fc = match field_classes.try_get(sfi) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            r#out.extend(in "        pub ".as_bytes());
+            push_seq_span(inout r#out, in struct_pool, sp.off, sp.len);
+            r#out.extend(in ": mmio::Reg<mmio::".as_bytes());
+            push_marker(inout r#out, fc);
+            r#out.extend(in ">,\n".as_bytes());
+            sfi = wrapping_add(sfi, 1);
+        }
+        r#out.extend(in "    }\n\n    impl ".as_bytes());
+        r#out.extend(in ty.as_slice());
+        r#out.extend(
+            in " {\n        /// Binds every register (checking its class against the bus model) and\n        /// claims the singleton; a second `take` fails.\n        pub fn take(bus: &mmio::Bus) -> Result<Self, mmio::BusError> {\n            let p = Self {\n"
+                .as_bytes()
+        );
+        let mut tfi: u64 = 0;
+        loop {
+            if tfi >= struct_fields.len() {
+                break;
+            }
+            let sp = match struct_fields.try_get(tfi) {
+                Option::Some(v) => v,
+                Option::None => break,
+            };
+            r#out.extend(in "                ".as_bytes());
+            push_seq_span(inout r#out, in struct_pool, sp.off, sp.len);
+            r#out.extend(in ": mmio::Reg::bind(bus, ".as_bytes());
+            push_seq_span(inout r#out, in struct_pool, sp.off, sp.len);
+            r#out.extend(in "::PATH)?,\n".as_bytes());
+            tfi = wrapping_add(tfi, 1);
+        }
+        r#out.extend(
+            in "            };\n            mmio::claim_peripheral(bus, NAME)?;\n            Ok(p)\n        }\n    }\n}\n"
+                .as_bytes()
+        );
+        si = wrapping_add(si, 1);
+    }
+    r#out
+}

@@ -17,10 +17,14 @@
 //! the shape a later `@svd_pac` Forge macro would emit, not that macro, and
 //! it performs no real MMIO.
 
+#[cfg(any(not(vesper_port), test))]
 use std::collections::BTreeSet;
+#[cfg(any(not(vesper_port), test))]
 use std::fmt::Write as _;
 
-use crate::svd::{DeviceModel, PeripheralModel, RegisterClass};
+#[cfg(any(not(vesper_port), test))]
+use crate::svd::PeripheralModel;
+use crate::svd::{DeviceModel, RegisterClass};
 
 /// What to generate.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,7 +91,7 @@ const KEYWORDS: &[&str] = &[
     "priv", "try", "typeof", "unsized", "virtual", "yield",
 ];
 
-#[cfg(vesper_port)]
+#[cfg(all(vesper_port, test))]
 fn ident(raw: &str, upper: bool) -> Result<String, PacError> {
     let bytes = crate::binding::pac_ident(raw.as_bytes(), upper);
     if bytes.is_empty() {
@@ -129,7 +133,7 @@ fn ident_rust(raw: &str, upper: bool) -> Result<String, PacError> {
     Ok(s)
 }
 
-#[cfg(vesper_port)]
+#[cfg(all(vesper_port, test))]
 fn type_name(raw: &str) -> Result<String, PacError> {
     let bytes = crate::binding::pac_type_name(raw.as_bytes());
     if bytes.is_empty() {
@@ -167,6 +171,7 @@ fn type_name_rust(raw: &str) -> Result<String, PacError> {
     Ok(out)
 }
 
+#[cfg(any(not(vesper_port), test))]
 fn unique(seen: &mut BTreeSet<String>, scope: &str, id: String) -> Result<String, PacError> {
     if !seen.insert(id.clone()) {
         return Err(PacError::NameCollision {
@@ -177,9 +182,119 @@ fn unique(seen: &mut BTreeSet<String>, scope: &str, id: String) -> Result<String
     Ok(id)
 }
 
-/// Renders the accessor modules. The output is deterministic, so a checked-in
-/// copy can be compared against a fresh generation.
+#[cfg(vesper_port)]
+const PAC_STATUS_OK: u8 = 0;
+#[cfg(vesper_port)]
+const PAC_ERR_UNKNOWN_PERIPH: u8 = 1;
+#[cfg(vesper_port)]
+const PAC_ERR_NAME_COLLISION: u8 = 2;
+#[cfg(vesper_port)]
+const PAC_ERR_EMPTY_IDENT: u8 = 3;
+#[cfg(vesper_port)]
+const PAC_ERR_NO_REGISTERS: u8 = 4;
+
+#[cfg(vesper_port)]
+fn push_str_span(bytes: &mut Vec<u8>, s: &str) -> (u64, u64) {
+    let off = bytes.len() as u64;
+    bytes.extend_from_slice(s.as_bytes());
+    (off, s.len() as u64)
+}
+
+#[cfg(vesper_port)]
+fn read_len16(raw: &[u8], at: usize) -> usize {
+    u16::from_le_bytes([raw[at], raw[at + 1]]) as usize
+}
+
+#[cfg(vesper_port)]
 pub fn generate_rust(model: &DeviceModel, options: &PacOptions) -> Result<String, PacError> {
+    let mut words: Vec<u64> = Vec::new();
+    let mut bytes: Vec<u8> = Vec::new();
+    let (dev_off, dev_len) = push_str_span(&mut bytes, &model.name);
+    let (crate_off, crate_len) = push_str_span(&mut bytes, &options.crate_path);
+    let (src_off, src_len) = push_str_span(&mut bytes, &options.source);
+    words.extend_from_slice(&[dev_off, dev_len, crate_off, crate_len, src_off, src_len]);
+    match &options.peripherals {
+        None => {
+            words.push(0);
+            words.push(0);
+        }
+        Some(list) => {
+            words.push(1);
+            words.push(list.len() as u64);
+            for name in list {
+                let (off, len) = push_str_span(&mut bytes, name);
+                words.push(off);
+                words.push(len);
+            }
+        }
+    }
+    words.push(model.peripherals.len() as u64);
+    for p in &model.peripherals {
+        let (poff, plen) = push_str_span(&mut bytes, &p.name);
+        words.extend_from_slice(&[poff, plen, p.base_address, p.registers.len() as u64]);
+        for r in &p.registers {
+            let (roff, rlen) = push_str_span(&mut bytes, &r.path);
+            words.extend_from_slice(&[
+                roff,
+                rlen,
+                u64::from(r.offset),
+                r.address,
+                u64::from(r.size_bits),
+                r.reset_value,
+                r.class() as u64,
+                r.fields.len() as u64,
+            ]);
+            for f in &r.fields {
+                let (foff, flen) = push_str_span(&mut bytes, &f.name);
+                words.extend_from_slice(&[
+                    foff,
+                    flen,
+                    u64::from(f.offset),
+                    u64::from(f.width),
+                    f.mask(),
+                    f.access as u64,
+                ]);
+            }
+        }
+    }
+    let out = crate::binding::pac_generate_rust(&words, &bytes);
+    match out[0] {
+        PAC_STATUS_OK => {
+            Ok(String::from_utf8(out[1..].to_vec()).expect("pac_generate_rust emits UTF-8"))
+        }
+        PAC_ERR_UNKNOWN_PERIPH => {
+            let len = read_len16(&out, 1);
+            let s = String::from_utf8_lossy(&out[3..3 + len]).into_owned();
+            Err(PacError::UnknownPeripheral(s))
+        }
+        PAC_ERR_NAME_COLLISION => {
+            let slen = read_len16(&out, 1);
+            let ilen = read_len16(&out, 3);
+            let scope = String::from_utf8_lossy(&out[5..5 + slen]).into_owned();
+            let id = String::from_utf8_lossy(&out[5 + slen..5 + slen + ilen]).into_owned();
+            Err(PacError::NameCollision { scope, ident: id })
+        }
+        PAC_ERR_EMPTY_IDENT => {
+            let len = read_len16(&out, 1);
+            let s = String::from_utf8_lossy(&out[3..3 + len]).into_owned();
+            Err(PacError::EmptyIdentifier(s))
+        }
+        PAC_ERR_NO_REGISTERS => {
+            let len = read_len16(&out, 1);
+            let s = String::from_utf8_lossy(&out[3..3 + len]).into_owned();
+            Err(PacError::NoRegisters(s))
+        }
+        other => unreachable!("unknown pac_generate_rust status {other}"),
+    }
+}
+
+#[cfg(not(vesper_port))]
+pub fn generate_rust(model: &DeviceModel, options: &PacOptions) -> Result<String, PacError> {
+    generate_rust_rust(model, options)
+}
+
+#[cfg(any(not(vesper_port), test))]
+pub fn generate_rust_rust(model: &DeviceModel, options: &PacOptions) -> Result<String, PacError> {
     let selected: Vec<&PeripheralModel> = match &options.peripherals {
         None => model.peripherals.iter().collect(),
         Some(names) => names
@@ -407,5 +522,51 @@ mod tests {
             assert_eq!(ident(s, true), ident_rust(s, true), "upper {s:?}");
             assert_eq!(type_name(s), type_name_rust(s), "type_name {s:?}");
         }
+    }
+
+    #[test]
+    fn generate_rust_matches_rust() {
+        let vsim = DeviceModel::from_svd(include_str!("../fixtures/vsim32.svd")).unwrap();
+        let rp2040 = DeviceModel::from_svd(include_str!("../fixtures/rp2040/RP2040.svd")).unwrap();
+        let opts_src = PacOptions {
+            crate_path: "my_crate".into(),
+            peripherals: None,
+            source: "line1\nline2".into(),
+        };
+        assert_eq!(
+            generate_rust(&vsim, &opts_src),
+            generate_rust_rust(&vsim, &opts_src)
+        );
+        let rp_opts = PacOptions {
+            crate_path: "vesper_silicon".into(),
+            peripherals: Some(vec!["RESETS".into(), "SIO".into()]),
+            source: "fixtures/rp2040/RP2040.svd".into(),
+        };
+        assert_eq!(
+            generate_rust(&rp2040, &rp_opts),
+            generate_rust_rust(&rp2040, &rp_opts)
+        );
+        assert_eq!(
+            generate_rust(&rp2040, &PacOptions::default()),
+            generate_rust_rust(&rp2040, &PacOptions::default())
+        );
+        for err_model in [
+            device(vec![reg("P.A-B", 0), reg("P.A_B", 4)]),
+            device(vec![reg("P.mmio", 0)]),
+            device(vec![]),
+        ] {
+            assert_eq!(
+                generate_rust(&err_model, &PacOptions::default()),
+                generate_rust_rust(&err_model, &PacOptions::default())
+            );
+        }
+        let bad_sel = PacOptions {
+            peripherals: Some(vec!["MISSING".into()]),
+            ..PacOptions::default()
+        };
+        assert_eq!(
+            generate_rust(&vsim, &bad_sel),
+            generate_rust_rust(&vsim, &bad_sel)
+        );
     }
 }
