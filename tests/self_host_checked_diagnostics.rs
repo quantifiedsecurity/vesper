@@ -840,7 +840,7 @@ fn frozen_binding_guard_respects_resolved_mutable_places() {
         assert_eq!(vesper_fields(good), Err("post-checks".into()), "{good}");
         let bad = good.replace(mutable, frozen);
         assert!(rust(&bad).unwrap().iter().any(|d| d.code == "E0313"));
-        assert_eq!(vesper_fields(&bad), Err("frozen-binding".into()), "{bad}");
+        assert_rejected_exactly_or_declined(&bad, "frozen-binding");
     }
 }
 
@@ -868,7 +868,7 @@ fn frozen_binding_guard_respects_resolved_numeric_intrinsics() {
         }";
     for source in [shadowed, local] {
         assert!(rust(source).unwrap().iter().any(|d| d.code == "E0313"));
-        assert_eq!(vesper_fields(source), Err("frozen-binding".into()));
+        assert_rejected_exactly_or_declined(source, "frozen-binding");
     }
 }
 
@@ -3030,6 +3030,123 @@ fn affine_findings_match_rust_or_decline() {
         }
     }
     tally.report("affine finding sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+/// Rust-rejected programs that mutate a `let` binding without `mut` (E0313):
+/// the flag says whether Vesper must answer with Rust's rows.
+const FROZEN_FINDING_SOURCES: &[(&str, bool)] = &[
+    // An assignment.
+    (
+        "fn main() -> i64 {
+             let total = 0;
+             total = wrapping_add(total, 1);
+             total
+         }",
+        true,
+    ),
+    // An assignment in a loop.
+    (
+        "fn main() -> i64 {
+             let total = 0;
+             for i in 0..3 {
+                 total = wrapping_add(total, i);
+             }
+             total
+         }",
+        true,
+    ),
+    // An explicit `inout` argument.
+    (
+        "fn bump(inout x: i64) {
+             x = wrapping_add(x, 1);
+         }
+         fn main() -> i64 {
+             let x = 1;
+             bump(inout x);
+             x
+         }",
+        true,
+    ),
+    // Two mutations, in source order.
+    (
+        "fn bump(inout x: i64) {
+             x = wrapping_add(x, 1);
+         }
+         fn main() -> i64 {
+             let a = 1;
+             let b = 2;
+             bump(inout b);
+             a = 3;
+             wrapping_add(a, b)
+         }",
+        true,
+    ),
+    // A shadowed mutable binding next to a frozen one of the same name.
+    (
+        "fn main() -> i64 {
+             let x = 1;
+             {
+                 let mut x = 2;
+                 x = 3;
+             };
+             x = 4;
+             x
+         }",
+        true,
+    ),
+    // A field of a frozen record.
+    (
+        "copy struct P { a: i64 }
+         fn main() -> i64 {
+             let p = P { a: 1 };
+             p.a = 2;
+             p.a
+         }",
+        true,
+    ),
+    // A method that lends its receiver `inout` (not modelled: declines).
+    (
+        "fn main() -> u64 {
+             let v: ChunkSeq[u8] = ChunkSeq::new[u8]();
+             v.push(1);
+             v.len()
+         }",
+        false,
+    ),
+    // A mutation next to a use of an unrelated mutable binding.
+    (
+        "fn main() -> i64 {
+             let mut n = 0;
+             n = 1;
+             let k = 2;
+             k = n;
+             k
+         }",
+        true,
+    ),
+];
+
+#[test]
+fn frozen_findings_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, (source, answered)) in FROZEN_FINDING_SOURCES.iter().enumerate() {
+        let name = format!("frozen finding {i}");
+        tally.compare(&name, source);
+        let rows = rust(source).expect(source);
+        assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+        let answer = vesper(source);
+        if *answered {
+            assert_eq!(answer, Answer::Rows(rows_of(&rows)), "{name}: {source}");
+        } else {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        }
+    }
+    tally.report("frozen finding sources");
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
