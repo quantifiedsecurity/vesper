@@ -30,9 +30,12 @@ use @vesper/check-data::world::{World, vector_words};
 use @vesper/check-data::input::{Ctx, Reader, read_ctx};
 use @vesper/check-layout::{Layouts, layout_of, layouts_new};
 use @vesper/place-ir::{FnRow, InstRow, Program, read_program};
-use @vesper/place-ir::codes::{Op, Pat, Term};
+use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
 
 const NONE32: u32 = 4294967295;
+
+// No string literal precedes an instruction (`static_string_local`).
+const NO_LITERAL: u64 = 18446744073709551615;
 
 // Native body-plan forms for Last in addition to the slice's two-word form.
 pub const SEQ_CHUNK_LAST: u64 = 73;
@@ -666,7 +669,8 @@ impl Dec {
                     if inst.op == Op::Read {
                         let root = n32(p.op(inst.a));
                         if bool_at(in self.matched, d)
-                            && bool_at(in self.named, w(root))
+                            && (p.op(add(inst.a, 2)) == TyPass::In
+                                || bool_at(in self.named, w(root)))
                             && !bool_at(in self.borrowed, d)
                         {
                             let ok = self.borrowed.try_set(d, true);
@@ -860,7 +864,76 @@ impl Dec {
                 }
             }
         }
+        for i in 0..self.fn_.local_names.len() {
+            let name = u32_at(in self.fn_.local_names, i);
+            if self.plan_is(name, D_STR)
+                && !self.fn_.is_param(name)
+                && self.static_string_local(in p, f, name)
+            {
+                self.refuse(name);
+            }
+        }
         true
+    }
+
+    // `fip::static_string_local`: a literal header points at static bytes
+    // with capacity zero, so a local bound directly to one needs no drop if
+    // every read borrows it and no write, closure or handler can replace or
+    // grow it.
+    fn static_string_local(inout self, in p: Program, f: FnRow, name: u32) -> bool {
+        let box_active = self.c.world.box_active;
+        let mut bound = false;
+        for bi in 0..f.bc {
+            let b = p.block(add(f.b0, bi));
+            let mut literal = NO_LITERAL;
+            for ii in 0..b.ic {
+                let inst = p.inst(add(b.i0, ii));
+                let a = inst.a;
+                if inst.op == Op::Closure || inst.op == Op::Handle {
+                    return false;
+                }
+                if inst.op == Op::Write && self.place_root(n32(p.op(a))) == name {
+                    return false;
+                }
+                if inst.op == Op::Read && n32(p.op(a)) == name && p.op(add(a, 2)) != TyPass::In {
+                    return false;
+                }
+                if inst.op == Op::Bind {
+                    self.scratch.clear();
+                    let mut k = inc(a);
+                    let info = walk_pattern(
+                        in p,
+                        inout k,
+                        0,
+                        in self.s,
+                        box_active,
+                        inout self.scratch
+                    );
+                    let mut named = false;
+                    for j in 0..self.scratch.len() {
+                        if u32_at(in self.scratch, j) == name {
+                            named = true;
+                        }
+                    }
+                    if named {
+                        if bound
+                            || info.kind != Pat::Bind
+                            || self.scratch.len() != 1
+                            || p.op(a) != literal
+                        {
+                            return false;
+                        }
+                        bound = true;
+                    }
+                }
+                literal = if inst.op == Op::Const && p.op(a) == Lit::String {
+                    w(inst.dest)
+                } else {
+                    NO_LITERAL
+                };
+            }
+        }
+        bound
     }
 }
 

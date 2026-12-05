@@ -45,6 +45,10 @@ pub use self::temps::{enum_words_none, type_holds_sequence, type_needs_drop};
 
 pub const NONE32: u32 = 4294967295;
 pub const NONE32_64: u64 = 4294967295;
+
+// No string literal precedes an instruction (`static_string_local`).
+const NO_LITERAL: u64 = 18446744073709551615;
+
 const NO_ADT: u32 = 4294967295;
 
 const L_SCALAR: u8 = 0;
@@ -3144,8 +3148,8 @@ fn borrowed_scrutinees(in e: Env, in p: Program, in g: G, in syms: Syms) -> Chun
                 let li = syms.local_of(n32(p.op(operands)));
                 if dest < g.nv
                     && u8_at(in matched, dest) != 0
-                    && li != NONE32_64
-                    && u8_at(in names, li) != 0
+                    && (read_pass(in p, operands) == TyPass::In
+                        || (li != NONE32_64 && u8_at(in names, li) != 0))
                     && u8_at(in r#out, dest) == 0
                 {
                     set8(inout r#out, dest, 1);
@@ -3325,11 +3329,76 @@ pub fn seq_drop_plan(
         }
     }
     for li in 0..nl {
+        let sym = u32_at(in g.lsym, li);
+        if u8_at(in plan, li) == SD_STR
+            && !syms.has(sym, S_PARAM)
+            && static_string_local(inout c, in p, in g, in syms, sym)
+        {
+            set8(inout refused, li, 1);
+        }
+    }
+    for li in 0..nl {
         if u8_at(in refused, li) != 0 {
             set8(inout plan, li, SD_NONE);
         }
     }
     plan
+}
+
+// `fip::static_string_local`: a literal header points at static bytes
+// with capacity zero, so a local bound directly to one needs no drop if
+// every read borrows it and no write, closure or handler can replace or
+// grow it.
+fn static_string_local(
+    inout c: Ctx,
+    in p: Program,
+    in g: G,
+    in syms: Syms,
+    name: u32
+) -> bool {
+    let mut bound = false;
+    for bi in 0..g.nb {
+        let blk = p.block(add(g.b0, bi));
+        let mut literal = NO_LITERAL;
+        for ii in 0..blk.ic {
+            let inst = p.inst(add(blk.i0, ii));
+            let operands = inst.a;
+            if inst.op == Op::Closure || inst.op == Op::Handle {
+                return false;
+            }
+            if inst.op == Op::Write && place_root(inout c.names, n32(p.op(operands))) == name {
+                return false;
+            }
+            if inst.op == Op::Read
+                && n32(p.op(operands)) == name
+                && read_pass(in p, operands) != TyPass::In
+            {
+                return false;
+            }
+            if inst.op == Op::Bind {
+                let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                pattern_binds(in p, inc(operands), inout names);
+                let mut named = false;
+                for i in 0..names.len() {
+                    if u32_at(in names, i) == name {
+                        named = true;
+                    }
+                }
+                if named {
+                    if bound || p.op(inc(operands)) != Pat::Bind || p.op(operands) != literal {
+                        return false;
+                    }
+                    bound = true;
+                }
+            }
+            literal = if inst.op == Op::Const && p.op(operands) == Lit::String {
+                w(inst.dest)
+            } else {
+                NO_LITERAL
+            };
+        }
+    }
+    bound
 }
 
 // The local indices a closure (lent or not) or handler leaves out of
