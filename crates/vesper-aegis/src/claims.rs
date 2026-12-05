@@ -42,6 +42,7 @@ const WIRE_CHAN_BINDING_PREFIX: usize = 120;
 /// Milan/Genoa layout (bytes 2..6 are reserved).
 pub(crate) const TCB_BOOTLOADER_BYTE: usize = 0;
 pub(crate) const TCB_TEE_BYTE: usize = 1;
+#[cfg(test)]
 pub(crate) const TCB_RESERVED_BYTES: std::ops::Range<usize> = 2..6;
 pub(crate) const TCB_SNP_BYTE: usize = 6;
 pub(crate) const TCB_MICROCODE_BYTE: usize = 7;

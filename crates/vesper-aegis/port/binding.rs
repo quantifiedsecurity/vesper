@@ -57,18 +57,43 @@ impl Abi for PErr {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__aegis__amd_1policy__AmdTcbRaw { pub ok: bool, pub fmc: u64, pub bootloader: u64, pub tee: u64, pub snp: u64, pub microcode: u64 }
+
+impl Abi for vesper__aegis__amd_1policy__AmdTcbRaw {
+    const WORDS: usize = 6;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.ok, &mut out[0..]);
+        Abi::put(&self.fmc, &mut out[1..]);
+        Abi::put(&self.bootloader, &mut out[2..]);
+        Abi::put(&self.tee, &mut out[3..]);
+        Abi::put(&self.snp, &mut out[4..]);
+        Abi::put(&self.microcode, &mut out[5..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__aegis__amd_1policy__AmdTcbRaw { ok: Abi::get(&words[0..]), fmc: Abi::get(&words[1..]), bootloader: Abi::get(&words[2..]), tee: Abi::get(&words[3..]), snp: Abi::get(&words[4..]), microcode: Abi::get(&words[5..]) }
+    }
+}
+
 const _: () = assert!(<() as Abi>::WORDS == 1);
 const _: () = assert!(<(u64, u64) as Abi>::WORDS == 2);
 const _: () = assert!(<AErr as Abi>::WORDS == 5);
 const _: () = assert!(<AtErr as Abi>::WORDS == 7);
 const _: () = assert!(<Option<u64> as Abi>::WORDS == 2);
 const _: () = assert!(<PErr as Abi>::WORDS == 4);
+const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
+const _: () = assert!(<vesper__aegis__amd_1policy__AmdTcbRaw as Abi>::WORDS == 6);
 
 unsafe extern "C" {
     fn vesper_aegis_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_aegis_seq_free(seq: i64) -> i64;
     fn vesper_aegis_live_allocations() -> i64;
+    fn vesper_aegis_amd_check_crl_floor(has_floor: i64, floor: i64, has_have: i64, have: i64) -> i64;
+    fn vesper_aegis_amd_hw_id_len(is_turin: i64) -> i64;
+    fn vesper_aegis_amd_tcb_at_least(fmc: i64, bl: i64, tee: i64, snp: i64, ucode: i64, f_fmc: i64, f_bl: i64, f_tee: i64, f_snp: i64, f_ucode: i64) -> i64;
+    fn vesper_aegis_amd_tcb_from_raw(result: *mut u64, is_turin: i64, raw: i64) -> i64;
+    fn vesper_aegis_amd_tcb_to_raw(is_turin: i64, fmc: i64, bootloader: i64, tee: i64, snp: i64, microcode: i64) -> i64;
     fn vesper_aegis_cbor_decode(b: *mut u64, w: *mut u64, st: *mut u64, fail: *mut u64) -> i64;
     fn vesper_aegis_cca_appraise(w: *mut u64, b: *mut u64, w_out: *mut u64, fail: *mut u64) -> i64;
     fn vesper_aegis_cca_platform_claims(b: *mut u64, n: *mut u64, st: *mut u64, w: *mut u64, fail: *mut u64) -> i64;
@@ -123,6 +148,52 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_aegis_live_allocations() }
+}
+
+/// Calls `amd_check_crl_floor` of the Vesper library `aegis` (`vesper_aegis_amd_check_crl_floor`).
+pub fn amd_check_crl_floor(has_floor: bool, floor: u64, has_have: bool, have: u64) -> u64 {
+    // SAFETY: `vesper_aegis_amd_check_crl_floor` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aegis_amd_check_crl_floor(has_floor as i64, floor as i64, has_have as i64, have as i64) };
+    raw as u64
+}
+
+/// Calls `amd_hw_id_len` of the Vesper library `aegis` (`vesper_aegis_amd_hw_id_len`).
+pub fn amd_hw_id_len(is_turin: bool) -> u64 {
+    // SAFETY: `vesper_aegis_amd_hw_id_len` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aegis_amd_hw_id_len(is_turin as i64) };
+    raw as u64
+}
+
+/// Calls `amd_tcb_at_least` of the Vesper library `aegis` (`vesper_aegis_amd_tcb_at_least`).
+pub fn amd_tcb_at_least(fmc: u64, bl: u64, tee: u64, snp: u64, ucode: u64, f_fmc: u64, f_bl: u64, f_tee: u64, f_snp: u64, f_ucode: u64) -> bool {
+    // SAFETY: `vesper_aegis_amd_tcb_at_least` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aegis_amd_tcb_at_least(fmc as i64, bl as i64, tee as i64, snp as i64, ucode as i64, f_fmc as i64, f_bl as i64, f_tee as i64, f_snp as i64, f_ucode as i64) };
+    raw != 0
+}
+
+/// Calls `amd_tcb_from_raw` of the Vesper library `aegis` (`vesper_aegis_amd_tcb_from_raw`).
+pub fn amd_tcb_from_raw(is_turin: bool, raw: u64) -> vesper__aegis__amd_1policy__AmdTcbRaw {
+    let mut result = [0u64; 6];
+    // SAFETY: `vesper_aegis_amd_tcb_from_raw` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw_ = unsafe { vesper_aegis_amd_tcb_from_raw(result.as_mut_ptr(), is_turin as i64, raw as i64) };
+    <vesper__aegis__amd_1policy__AmdTcbRaw as Abi>::get(&result[0..])
+}
+
+/// Calls `amd_tcb_to_raw` of the Vesper library `aegis` (`vesper_aegis_amd_tcb_to_raw`).
+pub fn amd_tcb_to_raw(is_turin: bool, fmc: u64, bootloader: u64, tee: u64, snp: u64, microcode: u64) -> u64 {
+    // SAFETY: `vesper_aegis_amd_tcb_to_raw` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aegis_amd_tcb_to_raw(is_turin as i64, fmc as i64, bootloader as i64, tee as i64, snp as i64, microcode as i64) };
+    raw as u64
 }
 
 /// Calls `cbor_decode` of the Vesper library `aegis` (`vesper_aegis_cbor_decode`).

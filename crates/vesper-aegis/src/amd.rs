@@ -24,6 +24,7 @@ use crate::chain::{
     Curve, RevocationScope, TrustRoot, crl_this_update, pem_certificates, verify_chain,
     verify_chain_with_crls,
 };
+#[cfg(test)]
 use crate::claims::{
     TCB_BOOTLOADER_BYTE, TCB_MICROCODE_BYTE, TCB_RESERVED_BYTES, TCB_SNP_BYTE, TCB_TEE_BYTE,
 };
@@ -55,75 +56,67 @@ pub struct AmdTcb {
 
 /// Byte positions of the Turin `TCB_VERSION` components; Milan and Genoa
 /// use the `claims::SnpTcbVersion` positions.
+#[cfg(test)]
 const TURIN_TCB_FMC_BYTE: usize = 0;
+#[cfg(test)]
 const TURIN_TCB_BOOTLOADER_BYTE: usize = 1;
+#[cfg(test)]
 const TURIN_TCB_TEE_BYTE: usize = 2;
+#[cfg(test)]
 const TURIN_TCB_SNP_BYTE: usize = 3;
+#[cfg(test)]
 const TURIN_TCB_RESERVED_BYTES: std::ops::Range<usize> = 4..7;
+#[cfg(test)]
 const TURIN_TCB_MICROCODE_BYTE: usize = 7;
+
+const CRL_FLOOR_MISSING: u64 = 1;
+const CRL_FLOOR_DOWNGRADE: u64 = 2;
 
 impl AmdTcb {
     /// Decode a raw `TCB_VERSION`; reserved bytes must be zero.
     pub fn from_raw(product: AmdProduct, raw: u64) -> Result<Self, AttestError> {
-        let b = raw.to_le_bytes();
-        let (tcb, reserved) = match product {
-            AmdProduct::Milan | AmdProduct::Genoa => (
-                AmdTcb {
-                    fmc: None,
-                    bootloader: b[TCB_BOOTLOADER_BYTE],
-                    tee: b[TCB_TEE_BYTE],
-                    snp: b[TCB_SNP_BYTE],
-                    microcode: b[TCB_MICROCODE_BYTE],
-                },
-                &b[TCB_RESERVED_BYTES],
-            ),
-            AmdProduct::Turin => (
-                AmdTcb {
-                    fmc: Some(b[TURIN_TCB_FMC_BYTE]),
-                    bootloader: b[TURIN_TCB_BOOTLOADER_BYTE],
-                    tee: b[TURIN_TCB_TEE_BYTE],
-                    snp: b[TURIN_TCB_SNP_BYTE],
-                    microcode: b[TURIN_TCB_MICROCODE_BYTE],
-                },
-                &b[TURIN_TCB_RESERVED_BYTES],
-            ),
-        };
-        if reserved.iter().any(|&x| x != 0) {
+        let is_turin = product == AmdProduct::Turin;
+        let decoded = crate::port_binding::amd_tcb_from_raw(is_turin, raw);
+        if !decoded.ok {
             return Err(AttestError::Collateral {
                 what: "TCB_VERSION",
                 reason: "reserved bytes are not zero".into(),
             });
         }
-        Ok(tcb)
+        Ok(AmdTcb {
+            fmc: is_turin.then_some(decoded.fmc as u8),
+            bootloader: decoded.bootloader as u8,
+            tee: decoded.tee as u8,
+            snp: decoded.snp as u8,
+            microcode: decoded.microcode as u8,
+        })
     }
 
     pub fn to_raw(self, product: AmdProduct) -> u64 {
-        let mut b = [0u8; size_of::<u64>()];
-        match product {
-            AmdProduct::Milan | AmdProduct::Genoa => {
-                b[TCB_BOOTLOADER_BYTE] = self.bootloader;
-                b[TCB_TEE_BYTE] = self.tee;
-                b[TCB_SNP_BYTE] = self.snp;
-                b[TCB_MICROCODE_BYTE] = self.microcode;
-            }
-            AmdProduct::Turin => {
-                b[TURIN_TCB_FMC_BYTE] = self.fmc.unwrap_or(0);
-                b[TURIN_TCB_BOOTLOADER_BYTE] = self.bootloader;
-                b[TURIN_TCB_TEE_BYTE] = self.tee;
-                b[TURIN_TCB_SNP_BYTE] = self.snp;
-                b[TURIN_TCB_MICROCODE_BYTE] = self.microcode;
-            }
-        }
-        u64::from_le_bytes(b)
+        crate::port_binding::amd_tcb_to_raw(
+            product == AmdProduct::Turin,
+            u64::from(self.fmc.unwrap_or(0)),
+            u64::from(self.bootloader),
+            u64::from(self.tee),
+            u64::from(self.snp),
+            u64::from(self.microcode),
+        )
     }
 
     /// Every component at least `floor`'s.
     pub fn at_least(&self, floor: &AmdTcb) -> bool {
-        self.fmc.unwrap_or(0) >= floor.fmc.unwrap_or(0)
-            && self.bootloader >= floor.bootloader
-            && self.tee >= floor.tee
-            && self.snp >= floor.snp
-            && self.microcode >= floor.microcode
+        crate::port_binding::amd_tcb_at_least(
+            u64::from(self.fmc.unwrap_or(0)),
+            u64::from(self.bootloader),
+            u64::from(self.tee),
+            u64::from(self.snp),
+            u64::from(self.microcode),
+            u64::from(floor.fmc.unwrap_or(0)),
+            u64::from(floor.bootloader),
+            u64::from(floor.tee),
+            u64::from(floor.snp),
+            u64::from(floor.microcode),
+        )
     }
 }
 
@@ -164,15 +157,13 @@ fn ext_err(reason: impl Into<String>) -> AttestError {
 }
 
 /// The KDS `hwID` length: 8 bytes on Turin, the 64-byte chip ID before.
+#[cfg(test)]
 const TURIN_HW_ID_LEN: usize = 8;
+#[cfg(test)]
 const HW_ID_LEN: usize = 64;
 
 fn hw_id_len(product: AmdProduct) -> usize {
-    if product == AmdProduct::Turin {
-        TURIN_HW_ID_LEN
-    } else {
-        HW_ID_LEN
-    }
+    crate::port_binding::amd_hw_id_len(product == AmdProduct::Turin) as usize
 }
 
 const AMD_OUT_FLAGS: usize = 0;
@@ -360,15 +351,19 @@ pub fn check_snp_crl_floor(
     verified: &VerifiedSnpReport,
     floor: Option<u64>,
 ) -> Result<(), AttestError> {
-    match (floor, verified.crl_this_update) {
-        (None, _) => Ok(()),
-        (Some(_), None) => Err(AttestError::MissingCollateral {
+    match crate::port_binding::amd_check_crl_floor(
+        floor.is_some(),
+        floor.unwrap_or(0),
+        verified.crl_this_update.is_some(),
+        verified.crl_this_update.unwrap_or(0),
+    ) {
+        CRL_FLOOR_MISSING => Err(AttestError::MissingCollateral {
             what: "ARK CRL (a newer one was accepted before)",
         }),
-        (Some(floor), Some(have)) if have < floor => Err(AttestError::CollateralDowngrade {
+        CRL_FLOOR_DOWNGRADE => Err(AttestError::CollateralDowngrade {
             what: "ARK CRL thisUpdate",
-            have,
-            floor,
+            have: verified.crl_this_update.unwrap_or(0),
+            floor: floor.unwrap_or(0),
         }),
         _ => Ok(()),
     }
@@ -507,4 +502,245 @@ pub fn verify_snp_collateral(
         revocation_checked: collateral.crl_der.is_some(),
         crl_this_update,
     })
+}
+
+#[cfg(test)]
+mod port_differential {
+    use super::*;
+    use std::hint::black_box;
+    use vesper_bench::{BenchCase, Invocation, RunConfig, analyze_pairs, run_abba};
+
+    fn rust_from_raw(product: AmdProduct, raw: u64) -> Option<AmdTcb> {
+        let b = raw.to_le_bytes();
+        let (tcb, reserved) = match product {
+            AmdProduct::Milan | AmdProduct::Genoa => (
+                AmdTcb {
+                    fmc: None,
+                    bootloader: b[TCB_BOOTLOADER_BYTE],
+                    tee: b[TCB_TEE_BYTE],
+                    snp: b[TCB_SNP_BYTE],
+                    microcode: b[TCB_MICROCODE_BYTE],
+                },
+                &b[TCB_RESERVED_BYTES],
+            ),
+            AmdProduct::Turin => (
+                AmdTcb {
+                    fmc: Some(b[TURIN_TCB_FMC_BYTE]),
+                    bootloader: b[TURIN_TCB_BOOTLOADER_BYTE],
+                    tee: b[TURIN_TCB_TEE_BYTE],
+                    snp: b[TURIN_TCB_SNP_BYTE],
+                    microcode: b[TURIN_TCB_MICROCODE_BYTE],
+                },
+                &b[TURIN_TCB_RESERVED_BYTES],
+            ),
+        };
+        if reserved.iter().any(|&x| x != 0) {
+            return None;
+        }
+        Some(tcb)
+    }
+
+    fn rust_to_raw(tcb: AmdTcb, product: AmdProduct) -> u64 {
+        let mut b = [0u8; size_of::<u64>()];
+        match product {
+            AmdProduct::Milan | AmdProduct::Genoa => {
+                b[TCB_BOOTLOADER_BYTE] = tcb.bootloader;
+                b[TCB_TEE_BYTE] = tcb.tee;
+                b[TCB_SNP_BYTE] = tcb.snp;
+                b[TCB_MICROCODE_BYTE] = tcb.microcode;
+            }
+            AmdProduct::Turin => {
+                b[TURIN_TCB_FMC_BYTE] = tcb.fmc.unwrap_or(0);
+                b[TURIN_TCB_BOOTLOADER_BYTE] = tcb.bootloader;
+                b[TURIN_TCB_TEE_BYTE] = tcb.tee;
+                b[TURIN_TCB_SNP_BYTE] = tcb.snp;
+                b[TURIN_TCB_MICROCODE_BYTE] = tcb.microcode;
+            }
+        }
+        u64::from_le_bytes(b)
+    }
+
+    fn rust_at_least(a: &AmdTcb, b: &AmdTcb) -> bool {
+        a.fmc.unwrap_or(0) >= b.fmc.unwrap_or(0)
+            && a.bootloader >= b.bootloader
+            && a.tee >= b.tee
+            && a.snp >= b.snp
+            && a.microcode >= b.microcode
+    }
+
+    fn rust_hw_id_len(product: AmdProduct) -> usize {
+        if product == AmdProduct::Turin {
+            TURIN_HW_ID_LEN
+        } else {
+            HW_ID_LEN
+        }
+    }
+
+    fn rust_crl_floor(floor: Option<u64>, have: Option<u64>) -> u64 {
+        match (floor, have) {
+            (None, _) => 0,
+            (Some(_), None) => CRL_FLOOR_MISSING,
+            (Some(f), Some(h)) if h < f => CRL_FLOOR_DOWNGRADE,
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn amd_policy_matches_rust_reference() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for product in [AmdProduct::Milan, AmdProduct::Genoa, AmdProduct::Turin] {
+            assert_eq!(hw_id_len(product), rust_hw_id_len(product));
+            for i in 0..5_000u64 {
+                let raw = if i % 2 == 0 {
+                    // Valid reserved-zero TCB_VERSION
+                    let tcb = AmdTcb {
+                        fmc: (product == AmdProduct::Turin).then_some((next() & 0xff) as u8),
+                        bootloader: (next() & 0xff) as u8,
+                        tee: (next() & 0xff) as u8,
+                        snp: (next() & 0xff) as u8,
+                        microcode: (next() & 0xff) as u8,
+                    };
+                    rust_to_raw(tcb, product)
+                } else {
+                    next()
+                };
+                assert_eq!(
+                    AmdTcb::from_raw(product, raw).ok(),
+                    rust_from_raw(product, raw),
+                    "from_raw({product:?}, {raw:#x})"
+                );
+                let t1 = AmdTcb {
+                    fmc: (product == AmdProduct::Turin).then_some((next() & 0xff) as u8),
+                    bootloader: (next() & 0xff) as u8,
+                    tee: (next() & 0xff) as u8,
+                    snp: (next() & 0xff) as u8,
+                    microcode: (next() & 0xff) as u8,
+                };
+                let t2 = AmdTcb {
+                    fmc: (product == AmdProduct::Turin).then_some((next() & 0xff) as u8),
+                    bootloader: (next() & 0xff) as u8,
+                    tee: (next() & 0xff) as u8,
+                    snp: (next() & 0xff) as u8,
+                    microcode: (next() & 0xff) as u8,
+                };
+                assert_eq!(t1.to_raw(product), rust_to_raw(t1, product));
+                assert_eq!(t1.at_least(&t2), rust_at_least(&t1, &t2));
+            }
+        }
+        let opts = [None, Some(0), Some(100), Some(200), Some(u64::MAX)];
+        for floor in opts {
+            for have in opts {
+                assert_eq!(
+                    crate::port_binding::amd_check_crl_floor(
+                        floor.is_some(),
+                        floor.unwrap_or(0),
+                        have.is_some(),
+                        have.unwrap_or(0),
+                    ),
+                    rust_crl_floor(floor, have),
+                );
+            }
+        }
+    }
+
+    struct Arm<F: FnMut() -> u64>(F);
+
+    impl<F: FnMut() -> u64> BenchCase for Arm<F> {
+        type Input = ();
+        type Output = u64;
+        type Error = ();
+        fn setup(&mut self, _: Invocation) -> Result<(), ()> {
+            Ok(())
+        }
+        fn run(&mut self, (): ()) -> Result<u64, ()> {
+            Ok((self.0)())
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark; run in release with --ignored --nocapture"]
+    fn abba_amd_policy() {
+        let rounds = 1_000u64;
+        let rust_cycle = || {
+            let mut acc = 0u64;
+            for i in 0..rounds {
+                let p = if i % 3 == 0 {
+                    AmdProduct::Turin
+                } else {
+                    AmdProduct::Genoa
+                };
+                let t = AmdTcb {
+                    fmc: (p == AmdProduct::Turin).then_some((i & 0xff) as u8),
+                    bootloader: (i & 0xff) as u8,
+                    tee: ((i >> 1) & 0xff) as u8,
+                    snp: ((i >> 2) & 0xff) as u8,
+                    microcode: ((i >> 3) & 0xff) as u8,
+                };
+                let raw = rust_to_raw(t, p);
+                acc ^= raw;
+                if let Some(d) = rust_from_raw(p, raw) {
+                    acc ^= u64::from(rust_at_least(&d, &t));
+                }
+                acc ^= rust_hw_id_len(p) as u64;
+                acc ^= rust_crl_floor(Some(i), Some(i ^ 1));
+            }
+            acc
+        };
+        let port_cycle = || {
+            let mut acc = 0u64;
+            for i in 0..rounds {
+                let p = if i % 3 == 0 {
+                    AmdProduct::Turin
+                } else {
+                    AmdProduct::Genoa
+                };
+                let t = AmdTcb {
+                    fmc: (p == AmdProduct::Turin).then_some((i & 0xff) as u8),
+                    bootloader: (i & 0xff) as u8,
+                    tee: ((i >> 1) & 0xff) as u8,
+                    snp: ((i >> 2) & 0xff) as u8,
+                    microcode: ((i >> 3) & 0xff) as u8,
+                };
+                let raw = t.to_raw(p);
+                acc ^= raw;
+                if let Ok(d) = AmdTcb::from_raw(p, raw) {
+                    acc ^= u64::from(d.at_least(&t));
+                }
+                acc ^= hw_id_len(p) as u64;
+                acc ^= crate::port_binding::amd_check_crl_floor(true, i, true, i ^ 1);
+            }
+            acc
+        };
+        assert_eq!(rust_cycle(), port_cycle());
+        let run = RunConfig {
+            epochs: 30,
+            warmup_epochs: 2,
+            operations_per_window: 8,
+            max_total_calls: 100_000,
+            max_elapsed_nanos: 600_000_000_000,
+            layout_seed: 1,
+        };
+        let report = run_abba(
+            run,
+            &mut Arm(|| black_box(rust_cycle())),
+            &mut Arm(|| black_box(port_cycle())),
+        )
+        .expect("ABBA run");
+        let pairs = report.pairs();
+        let analysis = analyze_pairs(pairs, 5_000).expect("analysis");
+        if let Some(i) = analysis.interval {
+            println!(
+                "amd_policy: 95% median interval of Vesper/Rust [{:.3}, {:.3}], {:?}",
+                i.lower.candidate_total() as f64 / i.lower.baseline_total() as f64,
+                i.upper.candidate_total() as f64 / i.upper.baseline_total() as f64,
+                analysis.decision
+            );
+        }
+    }
 }
