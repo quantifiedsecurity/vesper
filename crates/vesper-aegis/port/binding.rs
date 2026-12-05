@@ -75,6 +75,22 @@ impl Abi for vesper__aegis__amd_1policy__AmdTcbRaw {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__aegis__intel_1policy__TdxFloor { pub tcb_eval: u64, pub qe_eval: u64, pub tcb_issue: u64, pub qe_issue: u64 }
+
+impl Abi for vesper__aegis__intel_1policy__TdxFloor {
+    const WORDS: usize = 4;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.tcb_eval, &mut out[0..]);
+        Abi::put(&self.qe_eval, &mut out[1..]);
+        Abi::put(&self.tcb_issue, &mut out[2..]);
+        Abi::put(&self.qe_issue, &mut out[3..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__aegis__intel_1policy__TdxFloor { tcb_eval: Abi::get(&words[0..]), qe_eval: Abi::get(&words[1..]), tcb_issue: Abi::get(&words[2..]), qe_issue: Abi::get(&words[3..]) }
+    }
+}
+
 const _: () = assert!(<() as Abi>::WORDS == 1);
 const _: () = assert!(<(u64, u64) as Abi>::WORDS == 2);
 const _: () = assert!(<AErr as Abi>::WORDS == 5);
@@ -84,6 +100,7 @@ const _: () = assert!(<PErr as Abi>::WORDS == 4);
 const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
 const _: () = assert!(<vesper__aegis__amd_1policy__AmdTcbRaw as Abi>::WORDS == 6);
+const _: () = assert!(<vesper__aegis__intel_1policy__TdxFloor as Abi>::WORDS == 4);
 
 unsafe extern "C" {
     fn vesper_aegis_seq_new(capacity: i64, stride: i64) -> i64;
@@ -120,6 +137,10 @@ unsafe extern "C" {
     fn vesper_aegis_host_accept_mmap(iv: *mut u64, count: i64, win_start: i64, win_end: i64, addr: i64, len: i64, req_len: i64) -> i64;
     fn vesper_aegis_host_unmap(iv: *mut u64, count: i64, win_start: i64, win_end: i64, addr: i64, len: i64) -> i64;
     fn vesper_aegis_host_validate_clock(has_prev: i64, prev: i64, max_step: i64, reported: i64) -> i64;
+    fn vesper_aegis_intel_check_collateral_floor(have_tcb_eval: i64, have_qe_eval: i64, have_tcb_issue: i64, have_qe_issue: i64, min_tcb_eval: i64, min_qe_eval: i64, min_tcb_issue: i64, min_qe_issue: i64) -> i64;
+    fn vesper_aegis_intel_check_window(issue: i64, next_update: i64, now_sec: i64) -> i64;
+    fn vesper_aegis_intel_raise_collateral_floor(result: *mut u64, cur_tcb_eval: i64, cur_qe_eval: i64, cur_tcb_issue: i64, cur_qe_issue: i64, have_tcb_eval: i64, have_qe_eval: i64, have_tcb_issue: i64, have_qe_issue: i64) -> i64;
+    fn vesper_aegis_intel_tcb_converge(platform: i64, other: i64) -> i64;
     fn vesper_aegis_iso8601_utc_to_unix(result: *mut u64, s: *mut u64) -> i64;
     fn vesper_aegis_parse_amd_cert_ext(der: *mut u64, want_hwid_len: i64, out: *mut u64) -> i64;
     fn vesper_aegis_parse_crl_this_update(result: *mut u64, der: *mut u64) -> i64;
@@ -492,6 +513,43 @@ pub fn host_validate_clock(has_prev: u64, prev: u64, max_step: u64, reported: u6
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_aegis_host_validate_clock(has_prev as i64, prev as i64, max_step as i64, reported as i64) };
+    raw as u64
+}
+
+/// Calls `intel_check_collateral_floor` of the Vesper library `aegis` (`vesper_aegis_intel_check_collateral_floor`).
+pub fn intel_check_collateral_floor(have_tcb_eval: u64, have_qe_eval: u64, have_tcb_issue: u64, have_qe_issue: u64, min_tcb_eval: u64, min_qe_eval: u64, min_tcb_issue: u64, min_qe_issue: u64) -> u64 {
+    // SAFETY: `vesper_aegis_intel_check_collateral_floor` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aegis_intel_check_collateral_floor(have_tcb_eval as i64, have_qe_eval as i64, have_tcb_issue as i64, have_qe_issue as i64, min_tcb_eval as i64, min_qe_eval as i64, min_tcb_issue as i64, min_qe_issue as i64) };
+    raw as u64
+}
+
+/// Calls `intel_check_window` of the Vesper library `aegis` (`vesper_aegis_intel_check_window`).
+pub fn intel_check_window(issue: u64, next_update: u64, now_sec: u64) -> bool {
+    // SAFETY: `vesper_aegis_intel_check_window` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aegis_intel_check_window(issue as i64, next_update as i64, now_sec as i64) };
+    raw != 0
+}
+
+/// Calls `intel_raise_collateral_floor` of the Vesper library `aegis` (`vesper_aegis_intel_raise_collateral_floor`).
+pub fn intel_raise_collateral_floor(cur_tcb_eval: u64, cur_qe_eval: u64, cur_tcb_issue: u64, cur_qe_issue: u64, have_tcb_eval: u64, have_qe_eval: u64, have_tcb_issue: u64, have_qe_issue: u64) -> vesper__aegis__intel_1policy__TdxFloor {
+    let mut result = [0u64; 4];
+    // SAFETY: `vesper_aegis_intel_raise_collateral_floor` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aegis_intel_raise_collateral_floor(result.as_mut_ptr(), cur_tcb_eval as i64, cur_qe_eval as i64, cur_tcb_issue as i64, cur_qe_issue as i64, have_tcb_eval as i64, have_qe_eval as i64, have_tcb_issue as i64, have_qe_issue as i64) };
+    <vesper__aegis__intel_1policy__TdxFloor as Abi>::get(&result[0..])
+}
+
+/// Calls `intel_tcb_converge` of the Vesper library `aegis` (`vesper_aegis_intel_tcb_converge`).
+pub fn intel_tcb_converge(platform: u64, other: u64) -> u64 {
+    // SAFETY: `vesper_aegis_intel_tcb_converge` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aegis_intel_tcb_converge(platform as i64, other as i64) };
     raw as u64
 }
 

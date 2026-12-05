@@ -88,16 +88,33 @@ impl TcbStatus {
     /// Combine a platform status with an `OutOfDate`/`Revoked` QE or TDX
     /// module status (Intel QVL convergence).
     pub fn converge(self, other: TcbStatus) -> TcbStatus {
-        match (self, other) {
-            (TcbStatus::Revoked, _) | (_, TcbStatus::Revoked) => TcbStatus::Revoked,
-            (TcbStatus::UpToDate | TcbStatus::SWHardeningNeeded, TcbStatus::OutOfDate) => {
-                TcbStatus::OutOfDate
-            }
-            (
-                TcbStatus::ConfigurationNeeded | TcbStatus::ConfigurationAndSWHardeningNeeded,
-                TcbStatus::OutOfDate,
-            ) => TcbStatus::OutOfDateConfigurationNeeded,
-            (platform, _) => platform,
+        Self::from_code(crate::port_binding::intel_tcb_converge(
+            self.to_code(),
+            other.to_code(),
+        ))
+    }
+
+    fn to_code(self) -> u64 {
+        match self {
+            TcbStatus::UpToDate => 0,
+            TcbStatus::SWHardeningNeeded => 1,
+            TcbStatus::ConfigurationNeeded => 2,
+            TcbStatus::ConfigurationAndSWHardeningNeeded => 3,
+            TcbStatus::OutOfDate => 4,
+            TcbStatus::OutOfDateConfigurationNeeded => 5,
+            TcbStatus::Revoked => 6,
+        }
+    }
+
+    fn from_code(code: u64) -> Self {
+        match code {
+            0 => TcbStatus::UpToDate,
+            1 => TcbStatus::SWHardeningNeeded,
+            2 => TcbStatus::ConfigurationNeeded,
+            3 => TcbStatus::ConfigurationAndSWHardeningNeeded,
+            4 => TcbStatus::OutOfDate,
+            5 => TcbStatus::OutOfDateConfigurationNeeded,
+            _ => TcbStatus::Revoked,
         }
     }
 }
@@ -1375,22 +1392,29 @@ impl TdxCollateralFloor {
     /// The floor after accepting `verified`: the componentwise maximum of
     /// `self` and its collateral, so the floor never moves down.
     pub fn raised_by(&self, verified: &VerifiedTdxQuote) -> TdxCollateralFloor {
+        let raised = crate::port_binding::intel_raise_collateral_floor(
+            u64::from(self.min_tcb_info_evaluation_data_number),
+            u64::from(self.min_qe_identity_evaluation_data_number),
+            self.min_tcb_info_issue_date,
+            self.min_qe_identity_issue_date,
+            u64::from(verified.tcb_info.tcb_evaluation_data_number),
+            u64::from(verified.qe_identity.tcb_evaluation_data_number),
+            verified.tcb_info.issue_date,
+            verified.qe_identity.issue_date,
+        );
         TdxCollateralFloor {
-            min_tcb_info_evaluation_data_number: self
-                .min_tcb_info_evaluation_data_number
-                .max(verified.tcb_info.tcb_evaluation_data_number),
-            min_qe_identity_evaluation_data_number: self
-                .min_qe_identity_evaluation_data_number
-                .max(verified.qe_identity.tcb_evaluation_data_number),
-            min_tcb_info_issue_date: self
-                .min_tcb_info_issue_date
-                .max(verified.tcb_info.issue_date),
-            min_qe_identity_issue_date: self
-                .min_qe_identity_issue_date
-                .max(verified.qe_identity.issue_date),
+            min_tcb_info_evaluation_data_number: raised.tcb_eval as u32,
+            min_qe_identity_evaluation_data_number: raised.qe_eval as u32,
+            min_tcb_info_issue_date: raised.tcb_issue,
+            min_qe_identity_issue_date: raised.qe_issue,
         }
     }
 }
+
+const FLOOR_ERR_TCB_EVAL_NUM: u64 = 1;
+const FLOOR_ERR_QE_EVAL_NUM: u64 = 2;
+const FLOOR_ERR_TCB_ISSUE_DATE: u64 = 3;
+const FLOOR_ERR_QE_ISSUE_DATE: u64 = 4;
 
 /// Reject collateral of `verified` below `floor` (see
 /// [`TdxCollateralFloor`]).
@@ -1398,34 +1422,38 @@ pub fn check_tdx_collateral_floor(
     verified: &VerifiedTdxQuote,
     floor: &TdxCollateralFloor,
 ) -> Result<(), AttestError> {
-    let checks = [
-        (
-            "TCB info tcbEvaluationDataNumber",
-            u64::from(verified.tcb_info.tcb_evaluation_data_number),
-            u64::from(floor.min_tcb_info_evaluation_data_number),
-        ),
-        (
-            "QE identity tcbEvaluationDataNumber",
-            u64::from(verified.qe_identity.tcb_evaluation_data_number),
-            u64::from(floor.min_qe_identity_evaluation_data_number),
-        ),
-        (
-            "TCB info issueDate",
-            verified.tcb_info.issue_date,
-            floor.min_tcb_info_issue_date,
-        ),
-        (
-            "QE identity issueDate",
-            verified.qe_identity.issue_date,
-            floor.min_qe_identity_issue_date,
-        ),
-    ];
-    for (what, have, floor) in checks {
-        if have < floor {
-            return Err(AttestError::CollateralDowngrade { what, have, floor });
-        }
+    match crate::port_binding::intel_check_collateral_floor(
+        u64::from(verified.tcb_info.tcb_evaluation_data_number),
+        u64::from(verified.qe_identity.tcb_evaluation_data_number),
+        verified.tcb_info.issue_date,
+        verified.qe_identity.issue_date,
+        u64::from(floor.min_tcb_info_evaluation_data_number),
+        u64::from(floor.min_qe_identity_evaluation_data_number),
+        floor.min_tcb_info_issue_date,
+        floor.min_qe_identity_issue_date,
+    ) {
+        FLOOR_ERR_TCB_EVAL_NUM => Err(AttestError::CollateralDowngrade {
+            what: "TCB info tcbEvaluationDataNumber",
+            have: u64::from(verified.tcb_info.tcb_evaluation_data_number),
+            floor: u64::from(floor.min_tcb_info_evaluation_data_number),
+        }),
+        FLOOR_ERR_QE_EVAL_NUM => Err(AttestError::CollateralDowngrade {
+            what: "QE identity tcbEvaluationDataNumber",
+            have: u64::from(verified.qe_identity.tcb_evaluation_data_number),
+            floor: u64::from(floor.min_qe_identity_evaluation_data_number),
+        }),
+        FLOOR_ERR_TCB_ISSUE_DATE => Err(AttestError::CollateralDowngrade {
+            what: "TCB info issueDate",
+            have: verified.tcb_info.issue_date,
+            floor: floor.min_tcb_info_issue_date,
+        }),
+        FLOOR_ERR_QE_ISSUE_DATE => Err(AttestError::CollateralDowngrade {
+            what: "QE identity issueDate",
+            have: verified.qe_identity.issue_date,
+            floor: floor.min_qe_identity_issue_date,
+        }),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 pub(crate) fn check_window(
@@ -1435,7 +1463,7 @@ pub(crate) fn check_window(
     what: &'static str,
 ) -> Result<(), AttestError> {
     let now = unix_seconds(now_ns);
-    if now < issue || now >= next_update {
+    if !crate::port_binding::intel_check_window(issue, next_update, now) {
         return Err(AttestError::CollateralExpired { what });
     }
     Ok(())
@@ -1574,4 +1602,154 @@ pub fn verify_tdx_collateral(
         evaluation,
         current_evaluation,
     })
+}
+
+#[cfg(test)]
+mod port_differential {
+    use super::*;
+    use std::hint::black_box;
+    use vesper_bench::{BenchCase, Invocation, RunConfig, analyze_pairs, run_abba};
+
+    const ALL_STATUSES: [TcbStatus; 7] = [
+        TcbStatus::UpToDate,
+        TcbStatus::SWHardeningNeeded,
+        TcbStatus::ConfigurationNeeded,
+        TcbStatus::ConfigurationAndSWHardeningNeeded,
+        TcbStatus::OutOfDate,
+        TcbStatus::OutOfDateConfigurationNeeded,
+        TcbStatus::Revoked,
+    ];
+
+    fn rust_converge(platform: TcbStatus, other: TcbStatus) -> TcbStatus {
+        match (platform, other) {
+            (TcbStatus::Revoked, _) | (_, TcbStatus::Revoked) => TcbStatus::Revoked,
+            (TcbStatus::UpToDate | TcbStatus::SWHardeningNeeded, TcbStatus::OutOfDate) => {
+                TcbStatus::OutOfDate
+            }
+            (
+                TcbStatus::ConfigurationNeeded | TcbStatus::ConfigurationAndSWHardeningNeeded,
+                TcbStatus::OutOfDate,
+            ) => TcbStatus::OutOfDateConfigurationNeeded,
+            (p, _) => p,
+        }
+    }
+
+    fn rust_check_floor(have: [u64; 4], min: [u64; 4]) -> u64 {
+        for i in 0..4 {
+            if have[i] < min[i] {
+                return (i + 1) as u64;
+            }
+        }
+        0
+    }
+
+    #[test]
+    fn intel_policy_matches_rust_reference() {
+        for p in ALL_STATUSES {
+            for o in ALL_STATUSES {
+                assert_eq!(p.converge(o), rust_converge(p, o), "{p:?}.converge({o:?})");
+            }
+        }
+        let vals = [0u64, 1, 5, 100, u32::MAX as u64, u64::MAX];
+        for &a in &vals {
+            for &b in &vals {
+                let raised =
+                    crate::port_binding::intel_raise_collateral_floor(a, b, a, b, b, a, b, a);
+                assert_eq!(raised.tcb_eval, a.max(b));
+                assert_eq!(raised.qe_eval, b.max(a));
+                assert_eq!(raised.tcb_issue, a.max(b));
+                assert_eq!(raised.qe_issue, b.max(a));
+
+                let got = crate::port_binding::intel_check_collateral_floor(a, b, a, b, b, a, b, a);
+                assert_eq!(got, rust_check_floor([a, b, a, b], [b, a, b, a]));
+            }
+        }
+        let times = [0u64, 99, 100, 101, 199, 200, 201];
+        for &issue in &[100u64, 200] {
+            for &next in &[100u64, 200] {
+                for &now in &times {
+                    assert_eq!(
+                        crate::port_binding::intel_check_window(issue, next, now),
+                        now >= issue && now < next,
+                    );
+                }
+            }
+        }
+    }
+
+    struct Arm<F: FnMut() -> u64>(F);
+
+    impl<F: FnMut() -> u64> BenchCase for Arm<F> {
+        type Input = ();
+        type Output = u64;
+        type Error = ();
+        fn setup(&mut self, _: Invocation) -> Result<(), ()> {
+            Ok(())
+        }
+        fn run(&mut self, (): ()) -> Result<u64, ()> {
+            Ok((self.0)())
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark; run in release with --ignored --nocapture"]
+    fn abba_intel_policy() {
+        let rounds = 1_000u64;
+        let rust_cycle = || {
+            let mut acc = 0u64;
+            for i in 0..rounds {
+                let p = ALL_STATUSES[(i % 7) as usize];
+                let o = ALL_STATUSES[((i + 3) % 7) as usize];
+                acc ^= rust_converge(p, o).to_code();
+                acc ^= rust_check_floor([i, i + 1, i + 2, i + 3], [i, i, i + 2, i + 4]);
+                acc ^= u64::from((100..800).contains(&i));
+            }
+            acc
+        };
+        let port_cycle = || {
+            let mut acc = 0u64;
+            for i in 0..rounds {
+                let p = ALL_STATUSES[(i % 7) as usize];
+                let o = ALL_STATUSES[((i + 3) % 7) as usize];
+                acc ^= p.converge(o).to_code();
+                acc ^= crate::port_binding::intel_check_collateral_floor(
+                    i,
+                    i + 1,
+                    i + 2,
+                    i + 3,
+                    i,
+                    i,
+                    i + 2,
+                    i + 4,
+                );
+                acc ^= u64::from(crate::port_binding::intel_check_window(100, 800, i));
+            }
+            acc
+        };
+        assert_eq!(rust_cycle(), port_cycle());
+        let run = RunConfig {
+            epochs: 30,
+            warmup_epochs: 2,
+            operations_per_window: 8,
+            max_total_calls: 100_000,
+            max_elapsed_nanos: 600_000_000_000,
+            layout_seed: 1,
+        };
+        let report = run_abba(
+            run,
+            &mut Arm(|| black_box(rust_cycle())),
+            &mut Arm(|| black_box(port_cycle())),
+        )
+        .expect("ABBA run");
+        let pairs = report.pairs();
+        let analysis = analyze_pairs(pairs, 5_000).expect("analysis");
+        if let Some(i) = analysis.interval {
+            println!(
+                "intel_policy: 95% median interval of Vesper/Rust [{:.3}, {:.3}], {:?}",
+                i.lower.candidate_total() as f64 / i.lower.baseline_total() as f64,
+                i.upper.candidate_total() as f64 / i.upper.baseline_total() as f64,
+                analysis.decision
+            );
+        }
+    }
 }
