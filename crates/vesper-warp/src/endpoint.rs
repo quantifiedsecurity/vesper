@@ -1331,26 +1331,47 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
     /// PATH_CHALLENGE. [`ConnectionEvent::PathValidated`] or
     /// [`ConnectionEvent::PathFailed`] follows.
     pub fn migrate(&mut self, conn: SlotHandle, now_ns: u64) -> Result<(), WarpError> {
-        if self.config.role != Role::Client || !self.config.lifecycle.migration {
-            return Err(WarpError::Config(
+        let is_client = self.config.role == Role::Client;
+        let migration_enabled = self.config.lifecycle.migration;
+        if let Some(code) = match crate::ported::binding::endpoint_migrate_check(
+            is_client,
+            migration_enabled,
+            false,
+            true,
+            false,
+            true,
+        ) {
+            1 => Some(WarpError::Config(
                 "migration needs a client endpoint with migration on",
-            ));
+            )),
+            _ => None,
+        } {
+            return Err(code);
         }
         let c = self.conn(conn)?;
-        if let Some(e) = c.error {
-            return Err(WarpError::ConnectionClosed(e));
-        }
-        if c.hs
-            .as_ref()
-            .is_some_and(|h| !h.tls.is_handshake_confirmed())
-        {
-            return Err(WarpError::Handshaking);
-        }
-        if c.peer_disables_migration {
-            return Err(WarpError::MigrationDisabled);
-        }
-        if c.cids.spare_peer().is_none() {
-            return Err(WarpError::NoConnectionId);
+        let handshake_confirmed = c.hs.as_ref().is_none_or(|h| h.tls.is_handshake_confirmed());
+        match crate::ported::binding::endpoint_migrate_check(
+            is_client,
+            migration_enabled,
+            c.error.is_some(),
+            handshake_confirmed,
+            c.peer_disables_migration,
+            c.cids.spare_peer().is_some(),
+        ) {
+            0 => {}
+            1 => {
+                return Err(WarpError::Config(
+                    "migration needs a client endpoint with migration on",
+                ));
+            }
+            2 => {
+                return Err(WarpError::ConnectionClosed(
+                    c.error.expect("checked by endpoint_migrate_check"),
+                ));
+            }
+            3 => return Err(WarpError::Handshaking),
+            4 => return Err(WarpError::MigrationDisabled),
+            _ => return Err(WarpError::NoConnectionId),
         }
         self.switch_peer_cid(conn);
         self.reset_cc(conn, now_ns)?;

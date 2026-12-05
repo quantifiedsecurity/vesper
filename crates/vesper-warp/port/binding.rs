@@ -2052,6 +2052,7 @@ unsafe extern "C" {
     fn vesper_warp_cc_tcp_ack_step(packet_bytes: i64, snap_remaining: i64, out_step: *mut u64) -> i64;
     fn vesper_warp_endpoint_config_check(max_conns: i64, max_conns_limit: i64, max_tracked: i64, max_datagram: i64, frame_size: i64, headroom: i64) -> i64;
     fn vesper_warp_endpoint_lease_key(slot_index: i64, lease_pn_bits: i64, pn: i64) -> i64;
+    fn vesper_warp_endpoint_migrate_check(is_client: i64, migration_enabled: i64, has_conn_error: i64, handshake_confirmed: i64, peer_disables_migration: i64, has_spare_peer_cid: i64) -> i64;
     fn vesper_warp_frame_allowed(frame_type: i64, packet_type: *mut u64) -> i64;
     fn vesper_warp_frame_check_ranges(ranges: *mut u64, ack_delay: i64, fail: *mut u64) -> i64;
     fn vesper_warp_frame_crypto_header_len(offset: i64, len: i64) -> i64;
@@ -2191,6 +2192,15 @@ pub fn endpoint_lease_key(slot_index: u64, lease_pn_bits: u32, pn: u64) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_warp_endpoint_lease_key(slot_index as i64, lease_pn_bits as i64, pn as i64) };
     raw as u64
+}
+
+/// Calls `endpoint_migrate_check` of the Vesper library `warp` (`vesper_warp_endpoint_migrate_check`).
+pub fn endpoint_migrate_check(is_client: bool, migration_enabled: bool, has_conn_error: bool, handshake_confirmed: bool, peer_disables_migration: bool, has_spare_peer_cid: bool) -> u8 {
+    // SAFETY: `vesper_warp_endpoint_migrate_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_endpoint_migrate_check(is_client as i64, migration_enabled as i64, has_conn_error as i64, handshake_confirmed as i64, peer_disables_migration as i64, has_spare_peer_cid as i64) };
+    raw as u8
 }
 
 /// Calls `frame_allowed` of the Vesper library `warp` (`vesper_warp_frame_allowed`).
