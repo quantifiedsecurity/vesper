@@ -956,7 +956,7 @@ pub struct WarpEndpoint<B: XskBackend, R: Responder, T: TxTap = ()> {
 }
 
 fn lease_key(conn: SlotHandle, pn: u64) -> u64 {
-    ((conn.index() as u64) << LEASE_PN_BITS) | pn
+    crate::ported::binding::endpoint_lease_key(conn.index() as u64, LEASE_PN_BITS, pn)
 }
 
 const ESTABLISHED: HandshakeStatus = HandshakeStatus {
@@ -969,15 +969,18 @@ const ESTABLISHED: HandshakeStatus = HandshakeStatus {
 impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
     /// An endpoint over `xsk`. Fills the fill ring.
     pub fn new(config: EndpointConfig, xsk: Xsk<B>, app: R, tap: T) -> Result<Self, WarpError> {
-        if config.max_connections == 0 || config.max_connections > MAX_CONNECTIONS {
-            return Err(WarpError::Config("max_connections out of range"));
-        }
-        if config.max_tracked_per_conn == 0 {
-            return Err(WarpError::Config("max_tracked_per_conn must be positive"));
-        }
-        let frame_room = xsk.config().frame_size - xsk.config().headroom;
-        if u32::from(config.max_datagram) > frame_room {
-            return Err(WarpError::Config("max_datagram exceeds the UMEM frame"));
+        match crate::ported::binding::endpoint_config_check(
+            config.max_connections as u64,
+            MAX_CONNECTIONS as u64,
+            config.max_tracked_per_conn as u64,
+            u32::from(config.max_datagram),
+            xsk.config().frame_size,
+            xsk.config().headroom,
+        ) {
+            0 => {}
+            1 => return Err(WarpError::Config("max_connections out of range")),
+            2 => return Err(WarpError::Config("max_tracked_per_conn must be positive")),
+            _ => return Err(WarpError::Config("max_datagram exceeds the UMEM frame")),
         }
         config.streams.validate().map_err(WarpError::Config)?;
         let parser = HeaderParser::new(usize::from(config.cid_len))?;

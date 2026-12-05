@@ -2050,6 +2050,8 @@ unsafe extern "C" {
     fn vesper_warp_cc_bbr_lead_exceeded(next_edt_ns: i64, now_ns: i64, max_lead_ns: i64) -> i64;
     fn vesper_warp_cc_clock_advance(cur_ns: i64, now_ns: i64) -> i64;
     fn vesper_warp_cc_tcp_ack_step(packet_bytes: i64, snap_remaining: i64, out_step: *mut u64) -> i64;
+    fn vesper_warp_endpoint_config_check(max_conns: i64, max_conns_limit: i64, max_tracked: i64, max_datagram: i64, frame_size: i64, headroom: i64) -> i64;
+    fn vesper_warp_endpoint_lease_key(slot_index: i64, lease_pn_bits: i64, pn: i64) -> i64;
     fn vesper_warp_frame_allowed(frame_type: i64, packet_type: *mut u64) -> i64;
     fn vesper_warp_frame_check_ranges(ranges: *mut u64, ack_delay: i64, fail: *mut u64) -> i64;
     fn vesper_warp_frame_crypto_header_len(offset: i64, len: i64) -> i64;
@@ -2171,6 +2173,24 @@ pub fn cc_tcp_ack_step(packet_bytes: u32, snap_remaining: u32, out_step: &mut [u
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(out_step, |view_out_step| unsafe { vesper_warp_cc_tcp_ack_step(packet_bytes as i64, snap_remaining as i64, view_out_step) });
     raw != 0
+}
+
+/// Calls `endpoint_config_check` of the Vesper library `warp` (`vesper_warp_endpoint_config_check`).
+pub fn endpoint_config_check(max_conns: u64, max_conns_limit: u64, max_tracked: u64, max_datagram: u32, frame_size: u32, headroom: u32) -> u8 {
+    // SAFETY: `vesper_warp_endpoint_config_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_endpoint_config_check(max_conns as i64, max_conns_limit as i64, max_tracked as i64, max_datagram as i64, frame_size as i64, headroom as i64) };
+    raw as u8
+}
+
+/// Calls `endpoint_lease_key` of the Vesper library `warp` (`vesper_warp_endpoint_lease_key`).
+pub fn endpoint_lease_key(slot_index: u64, lease_pn_bits: u32, pn: u64) -> u64 {
+    // SAFETY: `vesper_warp_endpoint_lease_key` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_endpoint_lease_key(slot_index as i64, lease_pn_bits as i64, pn as i64) };
+    raw as u64
 }
 
 /// Calls `frame_allowed` of the Vesper library `warp` (`vesper_warp_frame_allowed`).
