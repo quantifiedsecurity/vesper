@@ -17,9 +17,9 @@ pub const MAX_GUEST_REGIONS: usize = 16;
 /// Words per region of a `(gpa, len)` layout.
 pub(crate) const LAYOUT_WORDS_PER_REGION: usize = 2;
 /// Every region's `(gpa, len)` words.
+#[cfg_attr(not(feature = "vesper-port"), allow(dead_code))]
 pub(crate) const MAX_LAYOUT_WORDS: usize = LAYOUT_WORDS_PER_REGION * MAX_GUEST_REGIONS;
 /// Words per region of the port's `(gpa, offset, len)` table.
-#[cfg(feature = "vesper-port")]
 const TABLE_WORDS_PER_REGION: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,33 +66,27 @@ pub struct GuestMemory {
 impl GuestMemory {
     /// `layout` is `(guest_physical_address, byte_len)` per region.
     pub fn new(layout: &[(u64, u64)]) -> Result<Self, MemError> {
-        #[cfg(feature = "vesper-port")]
-        {
-            let mut flat = Vec::with_capacity(layout.len() * LAYOUT_WORDS_PER_REGION);
-            for &(gpa, len) in layout {
-                flat.push(gpa);
-                flat.push(len);
-            }
-            let mut table = vec![0u64; layout.len() * TABLE_WORDS_PER_REGION];
-            let total =
-                crate::binding::guest_mem_plan(&flat, &mut table).map_err(MemError::from)?;
-            let total_usize = usize::try_from(total).map_err(|_| MemError::TooLarge)?;
-            let mut regions = Vec::with_capacity(layout.len());
-            for chunk in table.as_chunks::<TABLE_WORDS_PER_REGION>().0 {
-                regions.push(Region {
-                    gpa: chunk[0],
-                    offset: usize::try_from(chunk[1]).map_err(|_| MemError::TooLarge)?,
-                    len: usize::try_from(chunk[2]).map_err(|_| MemError::TooLarge)?,
-                });
-            }
-            Ok(Self {
-                regions,
-                bytes: vec![0; total_usize],
-                table,
-            })
+        let mut flat = Vec::with_capacity(layout.len() * LAYOUT_WORDS_PER_REGION);
+        for &(gpa, len) in layout {
+            flat.push(gpa);
+            flat.push(len);
         }
-        #[cfg(not(feature = "vesper-port"))]
-        Self::new_reference(layout)
+        let mut table = vec![0u64; layout.len() * TABLE_WORDS_PER_REGION];
+        let total = crate::binding::guest_mem_plan(&flat, &mut table).map_err(MemError::from)?;
+        let total_usize = usize::try_from(total).map_err(|_| MemError::TooLarge)?;
+        let mut regions = Vec::with_capacity(layout.len());
+        for chunk in table.as_chunks::<TABLE_WORDS_PER_REGION>().0 {
+            regions.push(Region {
+                gpa: chunk[0],
+                offset: usize::try_from(chunk[1]).map_err(|_| MemError::TooLarge)?,
+                len: usize::try_from(chunk[2]).map_err(|_| MemError::TooLarge)?,
+            });
+        }
+        Ok(Self {
+            regions,
+            bytes: vec![0; total_usize],
+            table,
+        })
     }
 
     /// The Rust implementation of [`GuestMemory::new`], kept for differential
@@ -181,14 +175,9 @@ impl GuestMemory {
     /// The offset in `bytes` of `[gpa, gpa + len)`, which must lie inside
     /// one region.
     pub(crate) fn locate(&self, gpa: u64, len: u64) -> Result<usize, MemError> {
-        #[cfg(feature = "vesper-port")]
-        {
-            let off =
-                crate::binding::guest_mem_locate(&self.table, gpa, len).map_err(MemError::from)?;
-            usize::try_from(off).map_err(|_| MemError::OutOfBounds { gpa, len })
-        }
-        #[cfg(not(feature = "vesper-port"))]
-        self.locate_reference(gpa, len)
+        let off =
+            crate::binding::guest_mem_locate(&self.table, gpa, len).map_err(MemError::from)?;
+        usize::try_from(off).map_err(|_| MemError::OutOfBounds { gpa, len })
     }
 
     /// The Rust implementation of `locate`, exposed for differential tests.
