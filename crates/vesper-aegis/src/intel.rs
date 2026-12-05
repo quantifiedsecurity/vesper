@@ -137,7 +137,8 @@ impl Default for TcbAcceptance {
 
 impl TcbAcceptance {
     pub fn check(&self, status: TcbStatus) -> Result<(), crate::error::AegisVerifyError> {
-        if status != TcbStatus::Revoked && self.accept.contains(&status) {
+        let accepted: Vec<u64> = self.accept.iter().map(|s| s.to_code()).collect();
+        if crate::port_binding::intel_tcb_acceptance_allows(status.to_code(), &accepted) {
             Ok(())
         } else {
             Err(crate::error::AegisVerifyError::TcbStatusNotAccepted(status))
@@ -1173,15 +1174,17 @@ pub fn parse_pck_extensions(cert_der: &[u8]) -> Result<PckExtensions, AttestErro
 // ---------------------------------------------------------- evaluation --
 
 pub(crate) fn all_ge(have: &[u8], need: &[u8]) -> bool {
-    have.iter().zip(need).all(|(h, n)| h >= n)
+    crate::port_binding::intel_all_ge(have, need)
 }
 
 fn masked_eq(a: &[u8], b: &[u8], mask: &[u8]) -> bool {
-    a.iter().zip(b).zip(mask).all(|((a, b), m)| a & m == b & m)
+    crate::port_binding::intel_masked_eq(a, b, mask)
 }
 
 fn isv_status(levels: &[IsvTcbLevel], isv_svn: u16) -> Option<&IsvTcbLevel> {
-    levels.iter().find(|l| l.isv_svn <= isv_svn)
+    let svns: Vec<u64> = levels.iter().map(|l| u64::from(l.isv_svn)).collect();
+    let idx = crate::port_binding::intel_isv_level_match(&svns, u64::from(isv_svn)) as usize;
+    levels.get(idx)
 }
 
 pub(crate) fn push_unique(out: &mut Vec<String>, ids: &[String]) {
@@ -1334,9 +1337,15 @@ fn evaluate_tdx_tcb_svn(
         .levels
         .iter()
         .find(|l| {
-            all_ge(&pck.sgx_components, &l.sgx_components)
-                && pck.pce_svn >= l.pce_svn
-                && all_ge(&tee[start..], &l.tdx_components[start..])
+            crate::port_binding::intel_tdx_platform_level_matches(
+                &pck.sgx_components,
+                &l.sgx_components,
+                u64::from(pck.pce_svn),
+                u64::from(l.pce_svn),
+                tee,
+                &l.tdx_components,
+                start as u64,
+            )
         })
         .ok_or(AttestError::TcbLevelNotFound {
             what: "TDX platform TCB level",
@@ -1675,6 +1684,81 @@ mod port_differential {
                 }
             }
         }
+
+        let mask = [0xFFu8, 0x0F, 0xF0, 0x00, 0xAA, 0x55, 0x01, 0x80];
+        let a = [0x12u8, 0x34, 0x56, 0x78, 0xAA, 0x55, 0x01, 0x80];
+        for bit in 0..8usize {
+            let mut b = a;
+            b[bit] ^= 0x0F;
+            let rust_me = a.iter().zip(b).zip(mask).all(|((x, y), m)| x & m == y & m);
+            assert_eq!(crate::port_binding::intel_masked_eq(&a, &b, &mask), rust_me);
+
+            let rust_ge = a.iter().zip(b).all(|(x, y)| *x >= y);
+            assert_eq!(crate::port_binding::intel_all_ge(&a, &b), rust_ge);
+        }
+        assert!(!crate::port_binding::intel_masked_eq(&a[..4], &a, &mask));
+        assert!(!crate::port_binding::intel_all_ge(&a[..4], &a));
+
+        let level_svns = [10u64, 7, 4, 1];
+        for svn in 0..=12u64 {
+            let rust_idx = level_svns
+                .iter()
+                .position(|&s| s <= svn)
+                .unwrap_or(level_svns.len()) as u64;
+            assert_eq!(
+                crate::port_binding::intel_isv_level_match(&level_svns, svn),
+                rust_idx
+            );
+        }
+
+        let pck_sgx = [5u8; 16];
+        let tee_tdx = [3u8; 16];
+        for start in [0usize, 2usize] {
+            for delta in [-1i16, 0, 1] {
+                let mut lvl_sgx = [5u8; 16];
+                let mut lvl_tdx = [3u8; 16];
+                if delta < 0 {
+                    lvl_tdx[start] = 4;
+                } else if delta > 0 {
+                    lvl_sgx[0] = 6;
+                }
+                let pck_pce = 10u64;
+                let lvl_pce = if delta == 0 { 10u64 } else { 11u64 };
+                let rust_match = pck_sgx.iter().zip(lvl_sgx).all(|(h, n)| *h >= n)
+                    && pck_pce >= lvl_pce
+                    && tee_tdx[start..]
+                        .iter()
+                        .zip(&lvl_tdx[start..])
+                        .all(|(h, n)| h >= n);
+                assert_eq!(
+                    crate::port_binding::intel_tdx_platform_level_matches(
+                        &pck_sgx,
+                        &lvl_sgx,
+                        pck_pce,
+                        lvl_pce,
+                        &tee_tdx,
+                        &lvl_tdx,
+                        start as u64,
+                    ),
+                    rust_match
+                );
+            }
+        }
+
+        let accept_sets: [&[TcbStatus]; 3] = [
+            &[],
+            &[TcbStatus::UpToDate, TcbStatus::SWHardeningNeeded],
+            &ALL_STATUSES,
+        ];
+        for set in accept_sets {
+            let policy = TcbAcceptance {
+                accept: set.to_vec(),
+            };
+            for status in ALL_STATUSES {
+                let rust_ok = status != TcbStatus::Revoked && set.contains(&status);
+                assert_eq!(policy.check(status).is_ok(), rust_ok);
+            }
+        }
     }
 
     struct Arm<F: FnMut() -> u64>(F);
@@ -1695,6 +1779,15 @@ mod port_differential {
     #[ignore = "benchmark; run in release with --ignored --nocapture"]
     fn abba_intel_policy() {
         let rounds = 1_000u64;
+        let sgx_a = [5u8; 16];
+        let sgx_b = [4u8; 16];
+        let mask = [0xFFu8; 16];
+        let svns = [10u64, 7, 4, 1];
+        let accepted = [
+            TcbStatus::UpToDate.to_code(),
+            TcbStatus::SWHardeningNeeded.to_code(),
+            TcbStatus::ConfigurationNeeded.to_code(),
+        ];
         let rust_cycle = || {
             let mut acc = 0u64;
             for i in 0..rounds {
@@ -1703,6 +1796,23 @@ mod port_differential {
                 acc ^= rust_converge(p, o).to_code();
                 acc ^= rust_check_floor([i, i + 1, i + 2, i + 3], [i, i, i + 2, i + 4]);
                 acc ^= u64::from((100..800).contains(&i));
+                acc ^= u64::from(
+                    sgx_a
+                        .iter()
+                        .zip(sgx_b)
+                        .zip(mask)
+                        .all(|((x, y), m)| *x & m == y & m),
+                );
+                acc ^= u64::from(
+                    sgx_a.iter().zip(sgx_b).all(|(h, n)| *h >= n)
+                        && (i % 12) >= 4
+                        && sgx_a[2..].iter().zip(&sgx_b[2..]).all(|(h, n)| h >= n),
+                );
+                acc ^= svns
+                    .iter()
+                    .position(|&s| s <= (i % 12))
+                    .unwrap_or(svns.len()) as u64;
+                acc ^= u64::from(p != TcbStatus::Revoked && accepted.contains(&p.to_code()));
             }
             acc
         };
@@ -1723,6 +1833,21 @@ mod port_differential {
                     i + 4,
                 );
                 acc ^= u64::from(crate::port_binding::intel_check_window(100, 800, i));
+                acc ^= u64::from(crate::port_binding::intel_masked_eq(&sgx_a, &sgx_b, &mask));
+                acc ^= u64::from(crate::port_binding::intel_tdx_platform_level_matches(
+                    &sgx_a,
+                    &sgx_b,
+                    i % 12,
+                    4,
+                    &sgx_a,
+                    &sgx_b,
+                    2,
+                ));
+                acc ^= crate::port_binding::intel_isv_level_match(&svns, i % 12);
+                acc ^= u64::from(crate::port_binding::intel_tcb_acceptance_allows(
+                    p.to_code(),
+                    &accepted,
+                ));
             }
             acc
         };

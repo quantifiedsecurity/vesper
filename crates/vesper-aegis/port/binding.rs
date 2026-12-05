@@ -137,10 +137,15 @@ unsafe extern "C" {
     fn vesper_aegis_host_accept_mmap(iv: *mut u64, count: i64, win_start: i64, win_end: i64, addr: i64, len: i64, req_len: i64) -> i64;
     fn vesper_aegis_host_unmap(iv: *mut u64, count: i64, win_start: i64, win_end: i64, addr: i64, len: i64) -> i64;
     fn vesper_aegis_host_validate_clock(has_prev: i64, prev: i64, max_step: i64, reported: i64) -> i64;
+    fn vesper_aegis_intel_all_ge(a: *mut u64, b: *mut u64) -> i64;
     fn vesper_aegis_intel_check_collateral_floor(have_tcb_eval: i64, have_qe_eval: i64, have_tcb_issue: i64, have_qe_issue: i64, min_tcb_eval: i64, min_qe_eval: i64, min_tcb_issue: i64, min_qe_issue: i64) -> i64;
     fn vesper_aegis_intel_check_window(issue: i64, next_update: i64, now_sec: i64) -> i64;
+    fn vesper_aegis_intel_isv_level_match(level_svns: *mut u64, isv_svn: i64) -> i64;
+    fn vesper_aegis_intel_masked_eq(a: *mut u64, b: *mut u64, mask: *mut u64) -> i64;
     fn vesper_aegis_intel_raise_collateral_floor(result: *mut u64, cur_tcb_eval: i64, cur_qe_eval: i64, cur_tcb_issue: i64, cur_qe_issue: i64, have_tcb_eval: i64, have_qe_eval: i64, have_tcb_issue: i64, have_qe_issue: i64) -> i64;
+    fn vesper_aegis_intel_tcb_acceptance_allows(status: i64, accepted: *mut u64) -> i64;
     fn vesper_aegis_intel_tcb_converge(platform: i64, other: i64) -> i64;
+    fn vesper_aegis_intel_tdx_platform_level_matches(pck_sgx: *mut u64, lvl_sgx: *mut u64, pck_pce_svn: i64, lvl_pce_svn: i64, tee_tdx: *mut u64, lvl_tdx: *mut u64, start: i64) -> i64;
     fn vesper_aegis_iso8601_utc_to_unix(result: *mut u64, s: *mut u64) -> i64;
     fn vesper_aegis_parse_amd_cert_ext(der: *mut u64, want_hwid_len: i64, out: *mut u64) -> i64;
     fn vesper_aegis_parse_crl_this_update(result: *mut u64, der: *mut u64) -> i64;
@@ -516,6 +521,15 @@ pub fn host_validate_clock(has_prev: u64, prev: u64, max_step: u64, reported: u6
     raw as u64
 }
 
+/// Calls `intel_all_ge` of the Vesper library `aegis` (`vesper_aegis_intel_all_ge`).
+pub fn intel_all_ge(a: &[u8], b: &[u8]) -> bool {
+    // SAFETY: `vesper_aegis_intel_all_ge` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(a, |view_a| vesper_port_abi::with_slice(b, |view_b| unsafe { vesper_aegis_intel_all_ge(view_a, view_b) }));
+    raw != 0
+}
+
 /// Calls `intel_check_collateral_floor` of the Vesper library `aegis` (`vesper_aegis_intel_check_collateral_floor`).
 pub fn intel_check_collateral_floor(have_tcb_eval: u64, have_qe_eval: u64, have_tcb_issue: u64, have_qe_issue: u64, min_tcb_eval: u64, min_qe_eval: u64, min_tcb_issue: u64, min_qe_issue: u64) -> u64 {
     // SAFETY: `vesper_aegis_intel_check_collateral_floor` has exactly this signature in the export ABI; every
@@ -534,6 +548,24 @@ pub fn intel_check_window(issue: u64, next_update: u64, now_sec: u64) -> bool {
     raw != 0
 }
 
+/// Calls `intel_isv_level_match` of the Vesper library `aegis` (`vesper_aegis_intel_isv_level_match`).
+pub fn intel_isv_level_match(level_svns: &[u64], isv_svn: u64) -> u64 {
+    // SAFETY: `vesper_aegis_intel_isv_level_match` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(level_svns, |view_level_svns| unsafe { vesper_aegis_intel_isv_level_match(view_level_svns, isv_svn as i64) });
+    raw as u64
+}
+
+/// Calls `intel_masked_eq` of the Vesper library `aegis` (`vesper_aegis_intel_masked_eq`).
+pub fn intel_masked_eq(a: &[u8], b: &[u8], mask: &[u8]) -> bool {
+    // SAFETY: `vesper_aegis_intel_masked_eq` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(a, |view_a| vesper_port_abi::with_slice(b, |view_b| vesper_port_abi::with_slice(mask, |view_mask| unsafe { vesper_aegis_intel_masked_eq(view_a, view_b, view_mask) })));
+    raw != 0
+}
+
 /// Calls `intel_raise_collateral_floor` of the Vesper library `aegis` (`vesper_aegis_intel_raise_collateral_floor`).
 pub fn intel_raise_collateral_floor(cur_tcb_eval: u64, cur_qe_eval: u64, cur_tcb_issue: u64, cur_qe_issue: u64, have_tcb_eval: u64, have_qe_eval: u64, have_tcb_issue: u64, have_qe_issue: u64) -> vesper__aegis__intel_1policy__TdxFloor {
     let mut result = [0u64; 4];
@@ -544,6 +576,15 @@ pub fn intel_raise_collateral_floor(cur_tcb_eval: u64, cur_qe_eval: u64, cur_tcb
     <vesper__aegis__intel_1policy__TdxFloor as Abi>::get(&result[0..])
 }
 
+/// Calls `intel_tcb_acceptance_allows` of the Vesper library `aegis` (`vesper_aegis_intel_tcb_acceptance_allows`).
+pub fn intel_tcb_acceptance_allows(status: u64, accepted: &[u64]) -> bool {
+    // SAFETY: `vesper_aegis_intel_tcb_acceptance_allows` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(accepted, |view_accepted| unsafe { vesper_aegis_intel_tcb_acceptance_allows(status as i64, view_accepted) });
+    raw != 0
+}
+
 /// Calls `intel_tcb_converge` of the Vesper library `aegis` (`vesper_aegis_intel_tcb_converge`).
 pub fn intel_tcb_converge(platform: u64, other: u64) -> u64 {
     // SAFETY: `vesper_aegis_intel_tcb_converge` has exactly this signature in the export ABI; every
@@ -551,6 +592,15 @@ pub fn intel_tcb_converge(platform: u64, other: u64) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_aegis_intel_tcb_converge(platform as i64, other as i64) };
     raw as u64
+}
+
+/// Calls `intel_tdx_platform_level_matches` of the Vesper library `aegis` (`vesper_aegis_intel_tdx_platform_level_matches`).
+pub fn intel_tdx_platform_level_matches(pck_sgx: &[u8], lvl_sgx: &[u8], pck_pce_svn: u64, lvl_pce_svn: u64, tee_tdx: &[u8], lvl_tdx: &[u8], start: u64) -> bool {
+    // SAFETY: `vesper_aegis_intel_tdx_platform_level_matches` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(pck_sgx, |view_pck_sgx| vesper_port_abi::with_slice(lvl_sgx, |view_lvl_sgx| vesper_port_abi::with_slice(tee_tdx, |view_tee_tdx| vesper_port_abi::with_slice(lvl_tdx, |view_lvl_tdx| unsafe { vesper_aegis_intel_tdx_platform_level_matches(view_pck_sgx, view_lvl_sgx, pck_pce_svn as i64, lvl_pce_svn as i64, view_tee_tdx, view_lvl_tdx, start as i64) }))));
+    raw != 0
 }
 
 /// Calls `iso8601_utc_to_unix` of the Vesper library `aegis` (`vesper_aegis_iso8601_utc_to_unix`).
