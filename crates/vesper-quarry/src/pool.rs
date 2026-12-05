@@ -339,17 +339,7 @@ impl BufferPool {
         mut pin: ExclusivePin,
         wal_lsn: u64,
     ) -> Result<(), ReleaseError<ExclusivePin>> {
-        let preflight = (|| {
-            let frame = self.exclusive_frame(&pin)?;
-            if wal_lsn == 0 || wal_lsn <= frame.image.page.header().page_lsn {
-                return Err(PoolError::InvalidLsn);
-            }
-            if pin.staged == frame.image.page {
-                return Err(PoolError::Unmodified);
-            }
-            let remaining = self.pins.checked_sub(1).ok_or(PoolError::Overflow)?;
-            Ok((remaining, frame.image.dirty_lsn.unwrap_or(wal_lsn)))
-        })();
+        let preflight = self.unpin_dirty_preflight(&pin, wal_lsn);
         let (remaining, first_lsn) = match preflight {
             Ok(x) => x,
             Err(error) => return Err(ReleaseError { error, pin }),
@@ -366,6 +356,51 @@ impl BufferPool {
         frame.exclusive = None;
         self.pins = remaining;
         Ok(())
+    }
+
+    fn unpin_dirty_preflight(
+        &self,
+        pin: &ExclusivePin,
+        wal_lsn: u64,
+    ) -> Result<(usize, u64), PoolError> {
+        const POOL_UNPIN_OK: u64 = 0;
+        const POOL_UNPIN_INVALID_LSN: u64 = 1;
+        const POOL_UNPIN_UNMODIFIED: u64 = 2;
+        const FIRST_LSN_WORDS: usize = 1;
+        let frame = self.exclusive_frame(pin)?;
+        let mut first_lsn = [0u64; FIRST_LSN_WORDS];
+        let rc = crate::port::binding::pool_unpin_dirty_check(
+            wal_lsn,
+            frame.image.page.header().page_lsn,
+            pin.staged != frame.image.page,
+            self.pins as u64,
+            frame.image.dirty_lsn.is_some(),
+            frame.image.dirty_lsn.unwrap_or(0),
+            &mut first_lsn,
+        );
+        match rc {
+            POOL_UNPIN_OK => Ok((self.pins - 1, first_lsn[0])),
+            POOL_UNPIN_INVALID_LSN => Err(PoolError::InvalidLsn),
+            POOL_UNPIN_UNMODIFIED => Err(PoolError::Unmodified),
+            _ => Err(PoolError::Overflow),
+        }
+    }
+
+    #[cfg(test)]
+    fn unpin_dirty_preflight_reference(
+        &self,
+        pin: &ExclusivePin,
+        wal_lsn: u64,
+    ) -> Result<(usize, u64), PoolError> {
+        let frame = self.exclusive_frame(pin)?;
+        if wal_lsn == 0 || wal_lsn <= frame.image.page.header().page_lsn {
+            return Err(PoolError::InvalidLsn);
+        }
+        if pin.staged == frame.image.page {
+            return Err(PoolError::Unmodified);
+        }
+        let remaining = self.pins.checked_sub(1).ok_or(PoolError::Overflow)?;
+        Ok((remaining, frame.image.dirty_lsn.unwrap_or(wal_lsn)))
     }
     pub fn unpin_aborted(&mut self, pin: ExclusivePin) -> Result<(), ReleaseError<ExclusivePin>> {
         let preflight = self
@@ -407,6 +442,31 @@ impl BufferPool {
         })
     }
     fn frame(&self, key: PinKey) -> Result<&Frame, PoolError> {
+        const POOL_KEY_OK: u64 = 0;
+        const POOL_KEY_WRONG_POOL: u64 = 1;
+        let slot = self.slots.get(key.slot);
+        let slot_gen = slot.map_or(0, |s| s.generation);
+        let frame = slot.and_then(|s| s.frame.as_ref());
+        let frame_page_id = frame.map_or(0, |f| f.image.page.header().page_id);
+        match crate::port::binding::pool_validate_pin_key(
+            key.pool,
+            self.owner,
+            key.slot as u64,
+            self.slots.len() as u64,
+            key.generation,
+            slot_gen,
+            frame.is_some(),
+            key.page_id,
+            frame_page_id,
+        ) {
+            POOL_KEY_OK => Ok(frame.expect("validated frame")),
+            POOL_KEY_WRONG_POOL => Err(PoolError::WrongPool),
+            _ => Err(PoolError::StalePin),
+        }
+    }
+
+    #[cfg(test)]
+    fn frame_reference(&self, key: PinKey) -> Result<&Frame, PoolError> {
         if key.pool != self.owner {
             return Err(PoolError::WrongPool);
         }
@@ -556,5 +616,107 @@ mod tests {
             ratios[0],
             ratios[EPOCHS - 1]
         );
+    }
+
+    #[test]
+    fn vesper_pool_pin_and_unpin_match_reference() {
+        let mut p1 = BufferPool::new(PoolLimits { frames: 2, pins: 8 }).unwrap();
+        let mut p2 = BufferPool::new(PoolLimits { frames: 2, pins: 8 }).unwrap();
+        let img = PageImage::clean(SlottedPage::new(42, 5));
+        p1.install(&img).unwrap();
+        p2.install(&PageImage::clean(SlottedPage::new(99, 5)))
+            .unwrap();
+
+        let shared = p1.fix_shared(42).unwrap();
+        assert_eq!(
+            p1.frame(shared.key).is_ok(),
+            p1.frame_reference(shared.key).is_ok()
+        );
+        let mut bad = shared.key;
+        bad.pool += 1;
+        assert_eq!(p1.frame(bad).err(), p1.frame_reference(bad).err());
+        bad = shared.key;
+        bad.slot = 9;
+        assert_eq!(p1.frame(bad).err(), p1.frame_reference(bad).err());
+        bad = shared.key;
+        bad.generation += 1;
+        assert_eq!(p1.frame(bad).err(), p1.frame_reference(bad).err());
+        bad = shared.key;
+        bad.page_id = 77;
+        assert_eq!(p1.frame(bad).err(), p1.frame_reference(bad).err());
+        p1.unpin_clean(shared).unwrap();
+
+        let mut excl = p1.fix_exclusive(42).unwrap();
+        assert_eq!(
+            p1.unpin_dirty_preflight(&excl, 0),
+            p1.unpin_dirty_preflight_reference(&excl, 0)
+        );
+        assert_eq!(
+            p1.unpin_dirty_preflight(&excl, 5),
+            p1.unpin_dirty_preflight_reference(&excl, 5)
+        );
+        assert_eq!(
+            p1.unpin_dirty_preflight(&excl, 6),
+            p1.unpin_dirty_preflight_reference(&excl, 6)
+        );
+        p1.insert(&mut excl, b"hello").unwrap();
+        assert_eq!(
+            p1.unpin_dirty_preflight(&excl, 10),
+            p1.unpin_dirty_preflight_reference(&excl, 10)
+        );
+        p1.unpin_dirty(excl, 10).unwrap();
+
+        let mut excl2 = p1.fix_exclusive(42).unwrap();
+        p1.insert(&mut excl2, b"world").unwrap();
+        assert_eq!(
+            p1.unpin_dirty_preflight(&excl2, 12),
+            p1.unpin_dirty_preflight_reference(&excl2, 12)
+        );
+        p1.unpin_aborted(excl2).unwrap();
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_pool_pin_and_unpin() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 10_000;
+        const EPOCHS: usize = 7;
+        let mut p = BufferPool::new(PoolLimits { frames: 2, pins: 8 }).unwrap();
+        p.install(&PageImage::clean(SlottedPage::new(42, 5)))
+            .unwrap();
+        let mut excl = p.fix_exclusive(42).unwrap();
+        p.insert(&mut excl, b"hello").unwrap();
+        let key = excl.key;
+        let time = |f: &dyn Fn()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box(p.frame(key).is_ok());
+            let _ = std::hint::black_box(p.unpin_dirty_preflight(&excl, 10));
+        };
+        let rust = || {
+            let _ = std::hint::black_box(p.frame_reference(key).is_ok());
+            let _ = std::hint::black_box(p.unpin_dirty_preflight_reference(&excl, 10));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "pool::pin_and_unpin port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+        p.unpin_aborted(excl).unwrap();
     }
 }
