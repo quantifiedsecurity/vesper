@@ -194,14 +194,13 @@ impl LongSpace {
 
     /// Removes the record of packet `pn`, if it carried CRYPTO data.
     pub fn take(&mut self, pn: u64) -> Option<(u64, u32)> {
-        let i = self.sent.partition_point(|(p, _, _)| *p < pn);
-        match self.sent.get(i) {
-            Some(&(p, off, len)) if p == pn => {
-                self.sent.remove(i);
-                Some((off, len))
-            }
-            _ => None,
+        let pns: Vec<u64> = self.sent.iter().map(|(p, _, _)| *p).collect();
+        let i = crate::ported::binding::warp_find_pn(&pns, pn);
+        if i == u64::MAX {
+            return None;
         }
+        let (_, off, len) = self.sent.remove(i as usize)?;
+        Some((off, len))
     }
 }
 
@@ -319,12 +318,13 @@ impl Hs {
     }
 
     pub fn phase(&self) -> HandshakePhase {
-        if self.tls.is_handshake_confirmed() {
-            HandshakePhase::Confirmed
-        } else if self.tls.is_handshake_complete() {
-            HandshakePhase::Complete
-        } else {
-            HandshakePhase::InProgress
+        match crate::ported::binding::handshake_phase_id(
+            self.tls.is_handshake_confirmed(),
+            self.tls.is_handshake_complete(),
+        ) {
+            2 => HandshakePhase::Confirmed,
+            1 => HandshakePhase::Complete,
+            _ => HandshakePhase::InProgress,
         }
     }
 

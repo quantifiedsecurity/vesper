@@ -142,6 +142,19 @@ impl Snapshots {
     }
 
     fn get_mut(&mut self, pn: u64) -> Option<&mut Snapshot> {
+        let mut pns = [0u64; 1024];
+        let n = self.entries.len();
+        if n <= pns.len() {
+            for (k, s) in self.entries.iter().enumerate() {
+                pns[k] = s.pn;
+            }
+            let i = crate::ported::binding::warp_find_pn(&pns[..n], pn);
+            return if i == u64::MAX {
+                None
+            } else {
+                self.entries.get_mut(i as usize)
+            };
+        }
         let i = self.entries.partition_point(|s| s.pn < pn);
         self.entries.get_mut(i).filter(|s| s.pn == pn)
     }

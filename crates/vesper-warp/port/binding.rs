@@ -2061,6 +2061,7 @@ unsafe extern "C" {
     fn vesper_warp_frame_type(kind: i64, bits: i64) -> i64;
     fn vesper_warp_frame_wire_next(result: *mut u64, pairs: *mut u64, at: i64, prev_smallest: i64) -> i64;
     fn vesper_warp_handshake_amp_allows(validated: i64, sent: i64, received: i64, bytes: i64) -> i64;
+    fn vesper_warp_handshake_phase_id(confirmed: i64, complete: i64) -> i64;
     fn vesper_warp_header_check_reserved_bits(first_byte: i64, short: i64, fail: *mut u64) -> i64;
     fn vesper_warp_header_first_byte_mask(long: i64) -> i64;
     fn vesper_warp_header_parse(result: *mut u64, datagram: *mut u64, dcid_len: i64, fail: *mut u64) -> i64;
@@ -2119,6 +2120,7 @@ unsafe extern "C" {
     fn vesper_warp_varint_encode_with_len(value: i64, len: i64, out: *mut u64, fail: *mut u64) -> i64;
     fn vesper_warp_varint_encoded_len(value: i64, fail: *mut u64) -> i64;
     fn vesper_warp_varint_prefix_len(first: i64) -> i64;
+    fn vesper_warp_warp_find_pn(pns: *mut u64, pn: i64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `warp`.
@@ -2299,6 +2301,15 @@ pub fn handshake_amp_allows(validated: bool, sent: u64, received: u64, bytes: u6
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_warp_handshake_amp_allows(validated as i64, sent as i64, received as i64, bytes as i64) };
     raw != 0
+}
+
+/// Calls `handshake_phase_id` of the Vesper library `warp` (`vesper_warp_handshake_phase_id`).
+pub fn handshake_phase_id(confirmed: bool, complete: bool) -> u8 {
+    // SAFETY: `vesper_warp_handshake_phase_id` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_handshake_phase_id(confirmed as i64, complete as i64) };
+    raw as u8
 }
 
 /// Calls `header_check_reserved_bits` of the Vesper library `warp` (`vesper_warp_header_check_reserved_bits`).
@@ -2976,5 +2987,14 @@ pub fn varint_prefix_len(first: u8) -> u64 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_warp_varint_prefix_len(first as i64) };
+    raw as u64
+}
+
+/// Calls `warp_find_pn` of the Vesper library `warp` (`vesper_warp_warp_find_pn`).
+pub fn warp_find_pn(pns: &[u64], pn: u64) -> u64 {
+    // SAFETY: `vesper_warp_warp_find_pn` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(pns, |view_pns| unsafe { vesper_warp_warp_find_pn(view_pns, pn as i64) });
     raw as u64
 }
