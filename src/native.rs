@@ -5443,18 +5443,28 @@ impl<M: Module> Codegen<'_, '_, M> {
                         .any(|p| &p.name == *name && p.pass != Pass::Sink)
             })
             .collect::<Vec<_>>();
-        // A `String` slot stays with the walk: the hook's owned-String slot
-        // plan does not yet lower to the walk's CLIF (#4991). A struct or
-        // `sink` aggregate slot (`Fields`, `Owned`) is the hook's when its
-        // drop tree is one it plans, and the walk's when it is not.
-        if plan.values().any(|k| *k == crate::fip::SeqDrop::Str) {
+        // A struct or `sink` aggregate slot (`Fields`, `Owned`) is the
+        // hook's when its drop tree is one it plans, and the walk's when it
+        // is not. A `String` the body owns is a slot of its own header
+        // (`SeqDrop::Str`); a `sink` parameter has no storage and stays
+        // with the walk.
+        let string_param = f
+            .params
+            .iter()
+            .any(|p| plan.get(&p.name) == Some(&crate::fip::SeqDrop::Str));
+        if string_param {
             return false;
         }
         let planned = plan
             .values()
-            .filter(|k| **k == crate::fip::SeqDrop::Seq)
+            .filter(|k| matches!(**k, crate::fip::SeqDrop::Seq | crate::fip::SeqDrop::Str))
             .count();
-        planned == seqs.len()
+        let strings = f
+            .locals
+            .iter()
+            .filter(|(name, ty)| crate::strings::is_string_type(ty) && plan.contains_key(*name))
+            .count();
+        planned == seqs.len() + strings
             && seqs.iter().all(|(name, ty)| {
                 // A sequence of elements that own memory is the hook's when its
                 // drop tree is one it plans (`body_seq_slot_tree`), and the
