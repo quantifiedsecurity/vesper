@@ -13,6 +13,11 @@ const F32_MANT_BITS: u32 = 23;
 const F32_EXP_FIELD: u32 = 255;
 // Binary32 1.0 and the biquad's pole-radius bound.
 const F32_ONE_BITS: u32 = 1065353216;
+const F32_TWO_BITS: u32 = 1073741824;
+const F32_FRAC_PI_4_BITS: u32 = 1061752795;
+const F32_UNIT_ROUNDOFF_BITS: u32 = 864026624;
+const F32_FILTER_TOLERANCE_BITS: u32 = 953267991;
+const BITS_HIGH_SHIFT: u64 = 32;
 
 // The stage kinds of the stage words (`kind`, `a`, `b` per stage).
 // `Gains`: `a` left multipliers then `b` right multipliers, each applied in
@@ -207,4 +212,631 @@ pub fn dsp_run_chain(
         }
     }
     CHAIN_OK
+}
+
+// Constant-power pan law: `p` in `[-1, 1]` -> `(cos t, sin t)` packed as
+// `cos | (sin << 32)` where `t = (p + 1) * pi / 4`.
+pub fn dsp_pan_gains(p_bits: u32) -> u64 {
+    let p: f32 = from_bits_f32(p_bits);
+    let one: f32 = from_bits_f32(F32_ONE_BITS);
+    let frac_pi_4: f32 = from_bits_f32(F32_FRAC_PI_4_BITS);
+    let t: f32 = (p + one) * frac_pi_4;
+    let l: u32 = to_bits_f32(cos_f32(t));
+    let r: u32 = to_bits_f32(sin_f32(t));
+    widen_u64(l) | (widen_u64(r) << BITS_HIGH_SHIFT)
+}
+
+// `gain_tolerance(k, magnitude)`: `2 * k * UNIT_ROUNDOFF * magnitude`.
+pub fn dsp_gain_tolerance(k: u64, magnitude_bits: u32) -> u32 {
+    let two: f32 = from_bits_f32(F32_TWO_BITS);
+    let u: f32 = from_bits_f32(F32_UNIT_ROUNDOFF_BITS);
+    let m: f32 = from_bits_f32(magnitude_bits);
+    to_bits_f32(two * nearest_f32(k) * u * m)
+}
+
+// `filter_tolerance(peak)`: `FILTER_TOLERANCE * peak.max(1.0)`.
+pub fn dsp_filter_tolerance(peak_bits: u32) -> u32 {
+    let tol: f32 = from_bits_f32(F32_FILTER_TOLERANCE_BITS);
+    let peak: f32 = from_bits_f32(peak_bits);
+    let one: f32 = from_bits_f32(F32_ONE_BITS);
+    let m: f32 = if peak > one { peak } else { one };
+    to_bits_f32(tol * m)
+}
+
+// ---- FusedDsp::plan extraction ----
+
+const NODE_STRIDE: u64 = 4;
+const NODE_INT: u64 = 0;
+const NODE_STR: u64 = 1;
+const NODE_APP: u64 = 2;
+const SIGN_BIT_SHIFT: u64 = 63;
+
+const HEAD_SRC: u64 = 0;
+const HEAD_GAIN: u64 = 1;
+const HEAD_PAN: u64 = 2;
+const HEAD_BIQUAD: u64 = 3;
+const HEAD_MIX: u64 = 4;
+const HEAD_STEREO: u64 = 5;
+const HEAD_CASCADE: u64 = 6;
+const HEAD_GP: u64 = 7;
+const HEAD_PAN_L: u64 = 8;
+const HEAD_PAN_R: u64 = 9;
+const HEAD_G_MUL: u64 = 10;
+const HEAD_G_ADD: u64 = 11;
+const HEAD_COEF: u64 = 12;
+const HEAD_C_SCALE: u64 = 13;
+const HEAD_S_NIL: u64 = 14;
+const HEAD_S_CONS: u64 = 15;
+
+const PLAN_OK: u64 = 0;
+const PLAN_ERR_EXTRACTION: u64 = 1;
+const PLAN_ERR_UNSUPPORTED: u64 = 2;
+
+const PASS_SOURCE: u64 = 0;
+const PASS_MIX: u64 = 1;
+const PASS_CHAIN: u64 = 2;
+
+const BITS_LOW_MASK: u64 = 4294967295;
+const STAGE_REC_WORDS: u64 = 4;
+
+fn in_range2(p: f32, a_bits: u32, b_bits: u32) -> bool {
+    let pb: u32 = to_bits_f32(p);
+    if !finite_bits(pb) {
+        return false;
+    }
+    if normal_bits(pb) {
+        return true;
+    }
+    if p != 0.0 {
+        return false;
+    }
+    from_bits_f32(a_bits) == 0.0 || from_bits_f32(b_bits) == 0.0
+}
+
+struct PlanErr {
+    code: u64,
+    node: u64,
+}
+
+fn node_tag(in nodes: Slice[u64], id: u64) -> u64 {
+    word64(in nodes, wrapping_mul(id, NODE_STRIDE))
+}
+
+fn node_w1(in nodes: Slice[u64], id: u64) -> u64 {
+    word64(in nodes, wrapping_add(wrapping_mul(id, NODE_STRIDE), 1))
+}
+
+fn node_w2(in nodes: Slice[u64], id: u64) -> u64 {
+    word64(in nodes, wrapping_add(wrapping_mul(id, NODE_STRIDE), 2))
+}
+
+fn node_w3(in nodes: Slice[u64], id: u64) -> u64 {
+    word64(in nodes, wrapping_add(wrapping_mul(id, NODE_STRIDE), 3))
+}
+
+fn expect_nonneg_int(in nodes: Slice[u64], id: u64, inout err: PlanErr) -> u64 {
+    if node_tag(in nodes, id) != NODE_INT {
+        err = PlanErr { code: PLAN_ERR_EXTRACTION, node: id };
+        return 0;
+    }
+    let v: u64 = node_w1(in nodes, id);
+    if (v >> SIGN_BIT_SHIFT) != 0 {
+        err = PlanErr { code: PLAN_ERR_EXTRACTION, node: id };
+        return 0;
+    }
+    v
+}
+
+fn expect_app(in nodes: Slice[u64], id: u64, inout err: PlanErr) -> (u64, u64, u64) {
+    if node_tag(in nodes, id) != NODE_APP {
+        err = PlanErr { code: PLAN_ERR_EXTRACTION, node: id };
+        return (0, 0, 0);
+    }
+    (node_w1(in nodes, id), node_w2(in nodes, id), node_w3(in nodes, id))
+}
+
+fn push_gain_expr(
+    in nodes: Slice[u64],
+    in kids: Slice[u64],
+    in gains: Slice[u32],
+    in pans: Slice[u32],
+    g: u64,
+    inout out_gains: ChunkSeq[u32],
+    inout err: PlanErr
+) {
+    if err.code != PLAN_OK {
+        return;
+    }
+    let (head, ks, kl) = expect_app(in nodes, g, inout err);
+    if err.code != PLAN_OK {
+        return;
+    }
+    if head == HEAD_GP && kl >= 1 {
+        let i: u64 = expect_nonneg_int(in nodes, word64(in kids, ks), inout err);
+        if err.code != PLAN_OK || i >= gains.len() {
+            if err.code == PLAN_OK {
+                err = PlanErr { code: PLAN_ERR_EXTRACTION, node: g };
+            }
+            return;
+        }
+        out_gains.push(word(in gains, i));
+        return;
+    }
+    if (head == HEAD_PAN_L || head == HEAD_PAN_R) && kl >= 1 {
+        let i: u64 = expect_nonneg_int(in nodes, word64(in kids, ks), inout err);
+        if err.code != PLAN_OK || i >= pans.len() {
+            if err.code == PLAN_OK {
+                err = PlanErr { code: PLAN_ERR_EXTRACTION, node: g };
+            }
+            return;
+        }
+        let packed: u64 = dsp_pan_gains(word(in pans, i));
+        let val: u32 = if head == HEAD_PAN_L {
+            wrapping_u32(packed & BITS_LOW_MASK)
+        } else {
+            wrapping_u32(packed >> BITS_HIGH_SHIFT)
+        };
+        out_gains.push(val);
+        return;
+    }
+    if head == HEAD_G_MUL && kl >= 2 {
+        let mut outer: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut inner: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        push_gain_expr(
+            in nodes,
+            in kids,
+            in gains,
+            in pans,
+            word64(in kids, ks),
+            inout outer,
+            inout err
+        );
+        push_gain_expr(
+            in nodes,
+            in kids,
+            in gains,
+            in pans,
+            word64(in kids, wrapping_add(ks, 1)),
+            inout inner,
+            inout err
+        );
+        if err.code != PLAN_OK {
+            return;
+        }
+        if outer.len() == 1 && inner.len() == 1 {
+            let a_bits: u32 = outer.try_get(0).unwrap_or(0);
+            let c_bits: u32 = inner.try_get(0).unwrap_or(0);
+            let prod: f32 = from_bits_f32(a_bits) * from_bits_f32(c_bits);
+            if in_range2(prod, a_bits, c_bits) {
+                out_gains.push(to_bits_f32(prod));
+                return;
+            }
+        }
+        for i in 0..inner.len() {
+            out_gains.push(inner.try_get(i).unwrap_or(0));
+        }
+        for i in 0..outer.len() {
+            out_gains.push(outer.try_get(i).unwrap_or(0));
+        }
+        return;
+    }
+    if head == HEAD_G_ADD && kl >= 2 {
+        let mut lhs: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut rhs: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        push_gain_expr(
+            in nodes,
+            in kids,
+            in gains,
+            in pans,
+            word64(in kids, ks),
+            inout lhs,
+            inout err
+        );
+        push_gain_expr(
+            in nodes,
+            in kids,
+            in gains,
+            in pans,
+            word64(in kids, wrapping_add(ks, 1)),
+            inout rhs,
+            inout err
+        );
+        if err.code != PLAN_OK {
+            return;
+        }
+        if lhs.len() == 1 && rhs.len() == 1 {
+            let sum: f32 = from_bits_f32(lhs.try_get(0).unwrap_or(0))
+                + from_bits_f32(rhs.try_get(0).unwrap_or(0));
+            if is_finite(sum) {
+                out_gains.push(to_bits_f32(sum));
+                return;
+            }
+        }
+        err = PlanErr { code: PLAN_ERR_UNSUPPORTED, node: g };
+        return;
+    }
+    err = PlanErr { code: PLAN_ERR_EXTRACTION, node: g };
+}
+
+fn push_coef_expr(
+    in nodes: Slice[u64],
+    in kids: Slice[u64],
+    in gains: Slice[u32],
+    in pans: Slice[u32],
+    in sections: Slice[u32],
+    c: u64,
+    inout out_sec: ChunkSeq[u32],
+    inout pre: ChunkSeq[u32],
+    inout err: PlanErr
+) {
+    if err.code != PLAN_OK {
+        return;
+    }
+    let (head, ks, kl) = expect_app(in nodes, c, inout err);
+    if err.code != PLAN_OK {
+        return;
+    }
+    if head == HEAD_COEF && kl >= 1 {
+        let i: u64 = expect_nonneg_int(in nodes, word64(in kids, ks), inout err);
+        let section_count: u64 = sections.len() / SECTION_WORDS;
+        if err.code != PLAN_OK || i >= section_count {
+            if err.code == PLAN_OK {
+                err = PlanErr { code: PLAN_ERR_EXTRACTION, node: c };
+            }
+            return;
+        }
+        let base: u64 = wrapping_mul(i, SECTION_WORDS);
+        for j in 0..SECTION_WORDS {
+            out_sec.push(word(in sections, wrapping_add(base, j)));
+        }
+        return;
+    }
+    if head == HEAD_C_SCALE && kl >= 2 {
+        let sec_start: u64 = out_sec.len();
+        let pre_start: u64 = pre.len();
+        push_coef_expr(
+            in nodes,
+            in kids,
+            in gains,
+            in pans,
+            in sections,
+            word64(in kids, wrapping_add(ks, 1)),
+            inout out_sec,
+            inout pre,
+            inout err
+        );
+        if err.code != PLAN_OK {
+            return;
+        }
+        let mut g: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        push_gain_expr(
+            in nodes,
+            in kids,
+            in gains,
+            in pans,
+            word64(in kids, ks),
+            inout g,
+            inout err
+        );
+        if err.code != PLAN_OK {
+            return;
+        }
+        if g.len() == 1 && pre.len() == pre_start {
+            let gb: u32 = g.try_get(0).unwrap_or(0);
+            let gv: f32 = from_bits_f32(gb);
+            let b0: u32 = out_sec.try_get(sec_start).unwrap_or(0);
+            let b1: u32 = out_sec.try_get(wrapping_add(sec_start, 1)).unwrap_or(0);
+            let b2: u32 = out_sec.try_get(wrapping_add(sec_start, 2)).unwrap_or(0);
+            let s0: f32 = from_bits_f32(b0) * gv;
+            let s1: f32 = from_bits_f32(b1) * gv;
+            let s2: f32 = from_bits_f32(b2) * gv;
+            if in_range2(s0, b0, gb) && in_range2(s1, b1, gb) && in_range2(s2, b2, gb) {
+                out_sec.try_set(sec_start, to_bits_f32(s0));
+                out_sec.try_set(wrapping_add(sec_start, 1), to_bits_f32(s1));
+                out_sec.try_set(wrapping_add(sec_start, 2), to_bits_f32(s2));
+                return;
+            }
+        }
+        for i in 0..g.len() {
+            pre.push(g.try_get(i).unwrap_or(0));
+        }
+        return;
+    }
+    err = PlanErr { code: PLAN_ERR_EXTRACTION, node: c };
+}
+
+fn push_sections_expr(
+    in nodes: Slice[u64],
+    in kids: Slice[u64],
+    in gains: Slice[u32],
+    in pans: Slice[u32],
+    in sections: Slice[u32],
+    q0: u64,
+    inout out_sec: ChunkSeq[u32],
+    inout pre: ChunkSeq[u32],
+    inout err: PlanErr
+) {
+    let mut q: u64 = q0;
+    loop {
+        if err.code != PLAN_OK {
+            return;
+        }
+        let (head, ks, kl) = expect_app(in nodes, q, inout err);
+        if err.code != PLAN_OK {
+            return;
+        }
+        if head == HEAD_S_NIL {
+            return;
+        }
+        if head == HEAD_S_CONS && kl >= 2 {
+            push_coef_expr(
+                in nodes,
+                in kids,
+                in gains,
+                in pans,
+                in sections,
+                word64(in kids, ks),
+                inout out_sec,
+                inout pre,
+                inout err
+            );
+            q = word64(in kids, wrapping_add(ks, 1));
+        } else {
+            err = PlanErr { code: PLAN_ERR_EXTRACTION, node: q };
+            return;
+        }
+    }
+}
+
+fn plan_err(code: u64, node: u64) -> ChunkSeq[u64] {
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    r#out.push(code);
+    r#out.push(node);
+    r#out
+}
+
+// Splits the extracted term into materialized passes (`FusedDsp::plan`).
+pub fn dsp_plan(
+    in nodes: Slice[u64],
+    in kids: Slice[u64],
+    root: u64,
+    in gains: Slice[u32],
+    in pans: Slice[u32],
+    in sections: Slice[u32]
+) -> ChunkSeq[u64] {
+    let n_nodes: u64 = nodes.len() / NODE_STRIDE;
+    let section_count: u64 = sections.len() / SECTION_WORDS;
+    let mut visited: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](n_nodes);
+    visited.resize(n_nodes, 0);
+    let mut todo: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    todo.push(root);
+    let mut passes: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut pass_count: u64 = 0;
+    let mut err: PlanErr = PlanErr { code: PLAN_OK, node: 0 };
+
+    loop {
+        let id: u64 = match todo.pop() {
+            Option::Some(v) => v,
+            Option::None => break,
+        };
+        if id >= n_nodes {
+            return plan_err(PLAN_ERR_EXTRACTION, id);
+        }
+        if visited.try_get(id).unwrap_or(0) != 0 {
+            continue;
+        }
+        visited.try_fill(id, wrapping_add(id, 1), 1);
+
+        let mut stage_recs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut stage_params: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut n_stages: u64 = 0;
+        let mut cur: u64 = id;
+        let mut leaf_kind: u64 = PASS_CHAIN;
+        let mut leaf_a: u64 = 0;
+        let mut leaf_b: u64 = 0;
+
+        loop {
+            if cur >= n_nodes {
+                return plan_err(PLAN_ERR_EXTRACTION, cur);
+            }
+            let (head, ks, kl) = expect_app(in nodes, cur, inout err);
+            if err.code != PLAN_OK {
+                return plan_err(err.code, err.node);
+            }
+            if head == HEAD_SRC && kl >= 1 {
+                let s_id: u64 = word64(in kids, ks);
+                if s_id >= n_nodes || node_tag(in nodes, s_id) != NODE_STR {
+                    return plan_err(PLAN_ERR_EXTRACTION, s_id);
+                }
+                leaf_kind = PASS_SOURCE;
+                leaf_a = s_id;
+                break;
+            }
+            if head == HEAD_MIX && kl >= 2 {
+                leaf_kind = PASS_MIX;
+                leaf_a = word64(in kids, ks);
+                leaf_b = word64(in kids, wrapping_add(ks, 1));
+                break;
+            }
+            if head == HEAD_STEREO && kl >= 3 {
+                let mut gl: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                let mut gr: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                push_gain_expr(
+                    in nodes,
+                    in kids,
+                    in gains,
+                    in pans,
+                    word64(in kids, ks),
+                    inout gl,
+                    inout err
+                );
+                push_gain_expr(
+                    in nodes,
+                    in kids,
+                    in gains,
+                    in pans,
+                    word64(in kids, wrapping_add(ks, 1)),
+                    inout gr,
+                    inout err
+                );
+                if err.code != PLAN_OK {
+                    return plan_err(err.code, err.node);
+                }
+                let p_start: u64 = stage_params.len();
+                for i in 0..gl.len() {
+                    stage_params.push(gl.try_get(i).unwrap_or(0));
+                }
+                for i in 0..gr.len() {
+                    stage_params.push(gr.try_get(i).unwrap_or(0));
+                }
+                stage_recs.push(STAGE_GAINS);
+                stage_recs.push(p_start);
+                stage_recs.push(gl.len());
+                stage_recs.push(gr.len());
+                n_stages = wrapping_add(n_stages, 1);
+                cur = word64(in kids, wrapping_add(ks, 2));
+                continue;
+            }
+            if head == HEAD_CASCADE && kl >= 2 {
+                let mut secs: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                let mut pre: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                push_sections_expr(
+                    in nodes,
+                    in kids,
+                    in gains,
+                    in pans,
+                    in sections,
+                    word64(in kids, ks),
+                    inout secs,
+                    inout pre,
+                    inout err
+                );
+                if err.code != PLAN_OK {
+                    return plan_err(err.code, err.node);
+                }
+                let cs_count: u64 = secs.len() / SECTION_WORDS;
+                let p_start: u64 = stage_params.len();
+                for i in 0..secs.len() {
+                    stage_params.push(secs.try_get(i).unwrap_or(0));
+                }
+                stage_recs.push(STAGE_CASCADE);
+                stage_recs.push(p_start);
+                stage_recs.push(cs_count);
+                stage_recs.push(0);
+                n_stages = wrapping_add(n_stages, 1);
+                if pre.len() != 0 {
+                    let g_start: u64 = stage_params.len();
+                    for i in 0..pre.len() {
+                        stage_params.push(pre.try_get(i).unwrap_or(0));
+                    }
+                    for i in 0..pre.len() {
+                        stage_params.push(pre.try_get(i).unwrap_or(0));
+                    }
+                    stage_recs.push(STAGE_GAINS);
+                    stage_recs.push(g_start);
+                    stage_recs.push(pre.len());
+                    stage_recs.push(pre.len());
+                    n_stages = wrapping_add(n_stages, 1);
+                }
+                cur = word64(in kids, wrapping_add(ks, 1));
+                continue;
+            }
+            if (head == HEAD_GAIN || head == HEAD_PAN || head == HEAD_BIQUAD) && kl >= 2 {
+                let p: u64 = expect_nonneg_int(in nodes, word64(in kids, ks), inout err);
+                if err.code != PLAN_OK {
+                    return plan_err(err.code, err.node);
+                }
+                let p_start: u64 = stage_params.len();
+                if head == HEAD_GAIN {
+                    if p >= gains.len() {
+                        return plan_err(PLAN_ERR_EXTRACTION, cur);
+                    }
+                    let g: u32 = word(in gains, p);
+                    stage_params.push(g);
+                    stage_params.push(g);
+                    stage_recs.push(STAGE_GAINS);
+                    stage_recs.push(p_start);
+                    stage_recs.push(1);
+                    stage_recs.push(1);
+                } else if head == HEAD_PAN {
+                    if p >= pans.len() {
+                        return plan_err(PLAN_ERR_EXTRACTION, cur);
+                    }
+                    let packed: u64 = dsp_pan_gains(word(in pans, p));
+                    stage_params.push(wrapping_u32(packed & BITS_LOW_MASK));
+                    stage_params.push(wrapping_u32(packed >> BITS_HIGH_SHIFT));
+                    stage_recs.push(STAGE_GAINS);
+                    stage_recs.push(p_start);
+                    stage_recs.push(1);
+                    stage_recs.push(1);
+                } else {
+                    if p >= section_count {
+                        return plan_err(PLAN_ERR_EXTRACTION, cur);
+                    }
+                    let base: u64 = wrapping_mul(p, SECTION_WORDS);
+                    for j in 0..SECTION_WORDS {
+                        stage_params.push(word(in sections, wrapping_add(base, j)));
+                    }
+                    stage_recs.push(STAGE_CASCADE);
+                    stage_recs.push(p_start);
+                    stage_recs.push(1);
+                    stage_recs.push(0);
+                }
+                n_stages = wrapping_add(n_stages, 1);
+                cur = word64(in kids, wrapping_add(ks, 1));
+                continue;
+            }
+            return plan_err(PLAN_ERR_EXTRACTION, cur);
+        }
+
+        pass_count = wrapping_add(pass_count, 1);
+        if n_stages == 0 {
+            if leaf_kind == PASS_SOURCE {
+                passes.push(id);
+                passes.push(PASS_SOURCE);
+                passes.push(leaf_a);
+            } else {
+                todo.push(leaf_a);
+                todo.push(leaf_b);
+                passes.push(id);
+                passes.push(PASS_MIX);
+                passes.push(leaf_a);
+                passes.push(leaf_b);
+            }
+        } else {
+            todo.push(cur);
+            passes.push(id);
+            passes.push(PASS_CHAIN);
+            passes.push(cur);
+            passes.push(n_stages);
+            let mut idx: u64 = n_stages;
+            while idx > 0 {
+                idx = wrapping_sub(idx, 1);
+                let rec: u64 = wrapping_mul(idx, STAGE_REC_WORDS);
+                let kind: u64 = stage_recs.try_get(rec).unwrap_or(0);
+                let p_start: u64 = stage_recs.try_get(wrapping_add(rec, 1)).unwrap_or(0);
+                let a: u64 = stage_recs.try_get(wrapping_add(rec, 2)).unwrap_or(0);
+                let b: u64 = stage_recs.try_get(wrapping_add(rec, 3)).unwrap_or(0);
+                passes.push(kind);
+                passes.push(a);
+                passes.push(b);
+                let p_count: u64 = if kind == STAGE_GAINS {
+                    wrapping_add(a, b)
+                } else {
+                    wrapping_mul(a, SECTION_WORDS)
+                };
+                for j in 0..p_count {
+                    passes.push(widen_u64(
+                        stage_params.try_get(wrapping_add(p_start, j)).unwrap_or(0)
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](wrapping_add(passes.len(), 2));
+    r#out.push(PLAN_OK);
+    r#out.push(pass_count);
+    r#out.extend(in passes.as_slice());
+    r#out
 }

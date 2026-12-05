@@ -19,7 +19,7 @@
 //! time-invariant section commutes with a gain only from a scaled state).
 use crate::engine::{self, Extracted, Node};
 use crate::witness::{RuleSet, Summary, Witness};
-use crate::{Error, MAX_ELEMENTS, MAX_NODES, NO_CHILD, UNIT_ROUNDOFF, next_owner, valid_name};
+use crate::{Error, MAX_ELEMENTS, MAX_NODES, NO_CHILD, next_owner, valid_name};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
@@ -91,9 +91,6 @@ mod ctor {
 /// Prefix of the binding that names graph node `i` (`s{i}`).
 const NODE_PREFIX: &str = "s";
 
-/// Relative tolerance of [`filter_tolerance`].
-const FILTER_TOLERANCE: f32 = 1e-4;
-
 /// `fusion_dsp_biquad_check`'s answers (dsp.ves).
 const BIQUAD_NON_FINITE: u64 = 1;
 const BIQUAD_OK: u64 = 0;
@@ -105,6 +102,36 @@ const CHAIN_OK: u64 = 0;
 const CHAIN_NON_FINITE: u64 = 1;
 const STAGE_GAINS: u64 = 0;
 const STAGE_CASCADE: u64 = 1;
+
+/// `fusion_dsp_plan` node tags, constructor codes, pass kinds and status codes (dsp.ves).
+const PLAN_NODE_INT: u64 = 0;
+const PLAN_NODE_STR: u64 = 1;
+const PLAN_NODE_APP: u64 = 2;
+const PLAN_HEAD_SRC: u64 = 0;
+const PLAN_HEAD_GAIN: u64 = 1;
+const PLAN_HEAD_PAN: u64 = 2;
+const PLAN_HEAD_BIQUAD: u64 = 3;
+const PLAN_HEAD_MIX: u64 = 4;
+const PLAN_HEAD_STEREO: u64 = 5;
+const PLAN_HEAD_CASCADE: u64 = 6;
+const PLAN_HEAD_GP: u64 = 7;
+const PLAN_HEAD_PAN_L: u64 = 8;
+const PLAN_HEAD_PAN_R: u64 = 9;
+const PLAN_HEAD_G_MUL: u64 = 10;
+const PLAN_HEAD_G_ADD: u64 = 11;
+const PLAN_HEAD_COEF: u64 = 12;
+const PLAN_HEAD_C_SCALE: u64 = 13;
+const PLAN_HEAD_S_NIL: u64 = 14;
+const PLAN_HEAD_S_CONS: u64 = 15;
+const PLAN_HEAD_OTHER: u64 = 16;
+const PLAN_OK: u64 = 0;
+const PLAN_ERR_UNSUPPORTED: u64 = 2;
+const PLAN_PASS_SOURCE: u64 = 0;
+const PLAN_PASS_MIX: u64 = 1;
+const PLAN_PASS_CHAIN: u64 = 2;
+const PLAN_SECTION_WORDS: usize = 5;
+const PLAN_BITS_MASK: u64 = 0xFFFF_FFFF;
+const PLAN_HIGH_SHIFT: u64 = 32;
 
 /// Names of the rewrites of [`RULES`], in order (each has a lemma in
 /// [`crate::RULE_LEMMAS`]).
@@ -153,12 +180,6 @@ impl Biquad {
             BIQUAD_OK => Ok(Self { b, a }),
             BIQUAD_NON_FINITE => Err(Error::NonFinite),
             _ => Err(Error::Parameter("biquad poles outside the unit circle")),
-        }
-    }
-    fn scaled(self, g: f32) -> Self {
-        Self {
-            b: [self.b[0] * g, self.b[1] * g, self.b[2] * g],
-            a: self.a,
         }
     }
 }
@@ -216,8 +237,11 @@ struct Params {
 /// Constant-power pan law: position `p` in `[-1, 1]` gives
 /// `(cos t, sin t)` with `t = (p + 1) pi / 4`.
 pub fn pan_gains(p: f32) -> (f32, f32) {
-    let t = (p + 1.0) * std::f32::consts::FRAC_PI_4;
-    (t.cos(), t.sin())
+    let packed = crate::binding::fusion_dsp_pan_gains(p.to_bits());
+    (
+        f32::from_bits((packed & PLAN_BITS_MASK) as u32),
+        f32::from_bits((packed >> PLAN_HIGH_SHIFT) as u32),
+    )
 }
 
 /// A stereo DSP graph.
@@ -581,167 +605,119 @@ impl FusedDsp {
         })
     }
 
-    /// The multipliers a gain expression applies, in order. A composed
-    /// gain is one multiplier when its product stays in the normal FP32
-    /// range; otherwise the stages stay separate, so composition never turns
-    /// a finite unfused result into an overflow or a flush to zero.
-    fn gain(&self, g: usize) -> Result<Vec<f32>, Error> {
-        let t = &self.term;
-        let (head, kids) = t.app(g)?;
-        let idx = |k: usize| -> Result<usize, Error> {
-            usize::try_from(t.int(k)?).map_err(|_| Error::Extraction("negative parameter".into()))
-        };
-        let missing = || Error::Extraction(format!("unknown {head} parameter"));
-        Ok(match head {
-            ctor::GP => vec![*self.params.gains.get(idx(kids[0])?).ok_or_else(missing)?],
-            ctor::PAN_L => {
-                vec![pan_gains(*self.params.pans.get(idx(kids[0])?).ok_or_else(missing)?).0]
-            }
-            ctor::PAN_R => {
-                vec![pan_gains(*self.params.pans.get(idx(kids[0])?).ok_or_else(missing)?).1]
-            }
-            ctor::G_MUL => {
-                // `(GMul outer inner)`: the inner gain is applied first.
-                let (outer, inner) = (self.gain(kids[0])?, self.gain(kids[1])?);
-                match (outer.as_slice(), inner.as_slice()) {
-                    ([a], [c]) if in_range(a * c, &[*a, *c]) => vec![a * c],
-                    _ => inner.into_iter().chain(outer).collect(),
-                }
-            }
-            ctor::G_ADD => match (
-                self.gain(kids[0])?.as_slice(),
-                self.gain(kids[1])?.as_slice(),
-            ) {
-                ([a], [c]) if (a + c).is_finite() => vec![a + c],
-                _ => {
-                    return Err(Error::Unsupported(
-                        "merged send gains outside the FP32 range",
-                    ));
-                }
-            },
-            other => return Err(Error::Extraction(format!("{other} is not a gain"))),
-        })
-    }
-
-    /// A section and any gain that could not be folded into it; that gain is
-    /// applied before the cascade instead (equivalent from zero state).
-    fn coef(&self, c: usize) -> Result<(Biquad, Vec<f32>), Error> {
-        let t = &self.term;
-        let (head, kids) = t.app(c)?;
-        match head {
-            ctor::COEF => {
-                let i = usize::try_from(t.int(kids[0])?)
-                    .map_err(|_| Error::Extraction("negative section".into()))?;
-                let b = self
-                    .params
-                    .sections
-                    .get(i)
-                    .copied()
-                    .ok_or_else(|| Error::Extraction("unknown section".into()))?;
-                Ok((b, Vec::new()))
-            }
-            ctor::C_SCALE => {
-                let (b, mut pre) = self.coef(kids[1])?;
-                let g = self.gain(kids[0])?;
-                if let ([g], true) = (g.as_slice(), pre.is_empty()) {
-                    let scaled = b.scaled(*g);
-                    if scaled
-                        .b
-                        .iter()
-                        .zip(&b.b)
-                        .all(|(s, b)| in_range(*s, &[*b, *g]))
-                    {
-                        return Ok((scaled, pre));
-                    }
-                }
-                pre.extend(g);
-                Ok((b, pre))
-            }
-            other => Err(Error::Extraction(format!("{other} is not a section"))),
-        }
-    }
-
-    fn sections(&self, mut q: usize) -> Result<(Vec<Biquad>, Vec<f32>), Error> {
-        let (mut out, mut pre) = (Vec::new(), Vec::new());
-        loop {
-            let (head, kids) = self.term.app(q)?;
-            match head {
-                ctor::S_NIL => return Ok((out, pre)),
-                ctor::S_CONS => {
-                    let (b, p) = self.coef(kids[0])?;
-                    out.push(b);
-                    pre.extend(p);
-                    q = kids[1];
-                }
-                // QApp never survives extraction (the appended list is
-                // cheaper); reject rather than guess.
-                other => return Err(Error::Extraction(format!("{other} is not a section list"))),
-            }
-        }
-    }
-
     /// Splits the term into materialized passes keyed by arena node.
     fn plan(&self) -> Result<std::collections::BTreeMap<usize, Pass>, Error> {
+        fn head_code(head: &str) -> u64 {
+            match head {
+                ctor::SRC => PLAN_HEAD_SRC,
+                ctor::GAIN => PLAN_HEAD_GAIN,
+                ctor::PAN => PLAN_HEAD_PAN,
+                ctor::BIQUAD => PLAN_HEAD_BIQUAD,
+                ctor::MIX => PLAN_HEAD_MIX,
+                ctor::STEREO => PLAN_HEAD_STEREO,
+                ctor::CASCADE => PLAN_HEAD_CASCADE,
+                ctor::GP => PLAN_HEAD_GP,
+                ctor::PAN_L => PLAN_HEAD_PAN_L,
+                ctor::PAN_R => PLAN_HEAD_PAN_R,
+                ctor::G_MUL => PLAN_HEAD_G_MUL,
+                ctor::G_ADD => PLAN_HEAD_G_ADD,
+                ctor::COEF => PLAN_HEAD_COEF,
+                ctor::C_SCALE => PLAN_HEAD_C_SCALE,
+                ctor::S_NIL => PLAN_HEAD_S_NIL,
+                ctor::S_CONS => PLAN_HEAD_S_CONS,
+                _ => PLAN_HEAD_OTHER,
+            }
+        }
+        let mut node_words = Vec::with_capacity(self.term.nodes.len() * 4);
+        let mut kids_words = Vec::new();
+        for node in &self.term.nodes {
+            match node {
+                Node::Int(v) => node_words.extend([PLAN_NODE_INT, *v as u64, 0, 0]),
+                Node::Str(_) => node_words.extend([PLAN_NODE_STR, 0, 0, 0]),
+                Node::App(head, kids) => {
+                    let start = kids_words.len() as u64;
+                    kids_words.extend(kids.iter().map(|&k| k as u64));
+                    node_words.extend([PLAN_NODE_APP, head_code(head), start, kids.len() as u64]);
+                }
+            }
+        }
+        let gains: Vec<u32> = self.params.gains.iter().map(|v| v.to_bits()).collect();
+        let pans: Vec<u32> = self.params.pans.iter().map(|v| v.to_bits()).collect();
+        let mut sections = Vec::with_capacity(self.params.sections.len() * PLAN_SECTION_WORDS);
+        for s in &self.params.sections {
+            sections.extend(s.b.iter().chain(&s.a).map(|v| v.to_bits()));
+        }
+        let words = crate::binding::fusion_dsp_plan(
+            &node_words,
+            &kids_words,
+            self.term.root as u64,
+            &gains,
+            &pans,
+            &sections,
+        );
+        if words.first().copied() != Some(PLAN_OK) {
+            let status = words.first().copied().unwrap_or(0);
+            if status == PLAN_ERR_UNSUPPORTED {
+                return Err(Error::Unsupported(
+                    "merged send gains outside the FP32 range",
+                ));
+            }
+            let at = words.get(1).copied().unwrap_or(0) as usize;
+            return Err(Error::Extraction(format!("invalid node {at} in DSP plan")));
+        }
+        let mut pos = 1;
+        let next = |pos: &mut usize| -> u64 {
+            let v = words[*pos];
+            *pos += 1;
+            v
+        };
+        let pass_count = next(&mut pos) as usize;
         let mut plan = std::collections::BTreeMap::new();
-        let mut todo = vec![self.term.root];
-        while let Some(id) = todo.pop() {
-            if plan.contains_key(&id) {
-                continue;
-            }
-            let mut stages = Vec::new();
-            let mut cur = id;
-            let pass = loop {
-                let (head, kids) = self.term.app(cur)?;
-                match head {
-                    ctor::SRC => break Pass::Source(self.term.str(kids[0])?.to_owned()),
-                    ctor::MIX => break Pass::Mix(kids[0], kids[1]),
-                    ctor::STEREO => {
-                        stages.push(Stage::Gains(self.gain(kids[0])?, self.gain(kids[1])?));
-                        cur = kids[2];
-                    }
-                    ctor::CASCADE => {
-                        // Stages are collected outermost first, so the
-                        // unfolded gain (pushed after) runs before the cascade.
-                        let (sections, pre) = self.sections(kids[0])?;
-                        stages.push(Stage::Cascade(sections));
-                        if !pre.is_empty() {
-                            stages.push(Stage::Gains(pre.clone(), pre));
+        for _ in 0..pass_count {
+            let id = next(&mut pos) as usize;
+            let pass = match next(&mut pos) {
+                PLAN_PASS_SOURCE => {
+                    let s_id = next(&mut pos) as usize;
+                    Pass::Source(self.term.str(s_id)?.to_owned())
+                }
+                PLAN_PASS_MIX => {
+                    let a = next(&mut pos) as usize;
+                    let b = next(&mut pos) as usize;
+                    Pass::Mix(a, b)
+                }
+                PLAN_PASS_CHAIN => {
+                    let base = next(&mut pos) as usize;
+                    let n_stages = next(&mut pos) as usize;
+                    let mut stages = Vec::with_capacity(n_stages);
+                    for _ in 0..n_stages {
+                        let kind = next(&mut pos);
+                        let a = next(&mut pos) as usize;
+                        let b = next(&mut pos) as usize;
+                        if kind == STAGE_GAINS {
+                            let gl = (0..a)
+                                .map(|_| f32::from_bits(next(&mut pos) as u32))
+                                .collect();
+                            let gr = (0..b)
+                                .map(|_| f32::from_bits(next(&mut pos) as u32))
+                                .collect();
+                            stages.push(Stage::Gains(gl, gr));
+                        } else {
+                            let mut cs = Vec::with_capacity(a);
+                            for _ in 0..a {
+                                let f = |p: &mut usize| f32::from_bits(next(p) as u32);
+                                cs.push(Biquad {
+                                    b: [f(&mut pos), f(&mut pos), f(&mut pos)],
+                                    a: [f(&mut pos), f(&mut pos)],
+                                });
+                            }
+                            stages.push(Stage::Cascade(cs));
                         }
-                        cur = kids[1];
                     }
-                    ctor::GAIN | ctor::PAN | ctor::BIQUAD => {
-                        let p = usize::try_from(self.term.int(kids[0])?)
-                            .map_err(|_| Error::Extraction("negative parameter".into()))?;
-                        let missing = || Error::Extraction(format!("unknown {head} parameter"));
-                        stages.push(match head {
-                            ctor::GAIN => {
-                                let g = *self.params.gains.get(p).ok_or_else(missing)?;
-                                Stage::Gains(vec![g], vec![g])
-                            }
-                            ctor::PAN => {
-                                let (l, r) =
-                                    pan_gains(*self.params.pans.get(p).ok_or_else(missing)?);
-                                Stage::Gains(vec![l], vec![r])
-                            }
-                            _ => Stage::Cascade(vec![
-                                *self.params.sections.get(p).ok_or_else(missing)?,
-                            ]),
-                        });
-                        cur = kids[1];
-                    }
-                    other => return Err(Error::Extraction(format!("{other} is not a signal"))),
+                    Pass::Chain { base, stages }
                 }
+                other => return Err(Error::Extraction(format!("invalid pass kind {other}"))),
             };
-            if stages.is_empty() {
-                if let Pass::Mix(a, b) = pass {
-                    todo.extend([a, b]);
-                }
-                plan.insert(id, pass);
-            } else {
-                stages.reverse();
-                todo.push(cur);
-                plan.insert(id, Pass::Chain { base: cur, stages });
-            }
+            plan.insert(id, pass);
         }
         Ok(plan)
     }
@@ -811,13 +787,6 @@ impl FusedDsp {
     }
 }
 
-/// A product of nonzero factors is usable when it is finite and normal (a
-/// zero factor gives an exact zero).
-fn in_range(p: f32, factors: &[f32]) -> bool {
-    let bits: Vec<u32> = factors.iter().map(|f| f.to_bits()).collect();
-    crate::binding::fusion_dsp_in_range(p.to_bits(), &bits)
-}
-
 /// One loop over the block; each sample passes through every stage before
 /// the next sample is read.
 fn run_chain(input: &Stereo, stages: &[Stage]) -> Result<Stereo, Error> {
@@ -866,7 +835,10 @@ fn run_chain(input: &Stereo, stages: &[Stage]) -> Result<Stereo, Error> {
 /// `M` bounds the magnitudes of the partial products (`u = 2^-24`). The
 /// tests pass `M` as the sum of absolute contributions to the sample.
 pub fn gain_tolerance(k: usize, magnitude: f32) -> f32 {
-    2.0 * k as f32 * UNIT_ROUNDOFF * magnitude
+    f32::from_bits(crate::binding::fusion_dsp_gain_tolerance(
+        k as u64,
+        magnitude.to_bits(),
+    ))
 }
 
 /// Engineering tolerance for chains containing biquads whose gains were
@@ -876,7 +848,7 @@ pub fn gain_tolerance(k: usize, magnitude: f32) -> f32 {
 /// stated for stable sections with pole radius at most 0.99 and blocks of at
 /// most 4096 samples, the regime the tests exercise, not derived in general.
 pub fn filter_tolerance(peak: f32) -> f32 {
-    FILTER_TOLERANCE * peak.max(1.0)
+    f32::from_bits(crate::binding::fusion_dsp_filter_tolerance(peak.to_bits()))
 }
 
 /// The Rust evaluator `run_chain` replaced, as the differential reference
@@ -941,6 +913,11 @@ mod port_differential {
             right.push(r);
         }
         Ok(Stereo { left, right })
+    }
+
+    fn in_range(p: f32, factors: &[f32]) -> bool {
+        let bits: Vec<u32> = factors.iter().map(|f| f.to_bits()).collect();
+        crate::binding::fusion_dsp_in_range(p.to_bits(), &bits)
     }
 
     fn reference_in_range(p: f32, factors: &[f32]) -> bool {
@@ -1149,5 +1126,281 @@ mod port_differential {
             pairs.push(format!("{}:{}", a1 + a2, b1 + b2));
         }
         println!("flip-gate pairs dsp_run_chain {}", pairs.join(" "));
+    }
+
+    const REF_FILTER_TOLERANCE: f32 = 1e-4;
+
+    fn reference_pan_gains(p: f32) -> (f32, f32) {
+        let t = (p + 1.0) * std::f32::consts::FRAC_PI_4;
+        (t.cos(), t.sin())
+    }
+
+    fn reference_gain_tolerance(k: usize, magnitude: f32) -> f32 {
+        2.0 * k as f32 * crate::UNIT_ROUNDOFF * magnitude
+    }
+
+    fn reference_filter_tolerance(peak: f32) -> f32 {
+        REF_FILTER_TOLERANCE * peak.max(1.0)
+    }
+
+    fn reference_scaled(b: Biquad, g: f32) -> Biquad {
+        Biquad {
+            b: [b.b[0] * g, b.b[1] * g, b.b[2] * g],
+            a: b.a,
+        }
+    }
+
+    fn reference_gain(fused: &FusedDsp, g: usize) -> Result<Vec<f32>, Error> {
+        let t = &fused.term;
+        let (head, kids) = t.app(g)?;
+        let idx = |k: usize| -> Result<usize, Error> {
+            usize::try_from(t.int(k)?).map_err(|_| Error::Extraction("negative parameter".into()))
+        };
+        let missing = || Error::Extraction(format!("unknown {head} parameter"));
+        Ok(match head {
+            ctor::GP => vec![*fused.params.gains.get(idx(kids[0])?).ok_or_else(missing)?],
+            ctor::PAN_L => vec![
+                reference_pan_gains(*fused.params.pans.get(idx(kids[0])?).ok_or_else(missing)?).0,
+            ],
+            ctor::PAN_R => vec![
+                reference_pan_gains(*fused.params.pans.get(idx(kids[0])?).ok_or_else(missing)?).1,
+            ],
+            ctor::G_MUL => {
+                let (outer, inner) = (
+                    reference_gain(fused, kids[0])?,
+                    reference_gain(fused, kids[1])?,
+                );
+                match (outer.as_slice(), inner.as_slice()) {
+                    ([a], [c]) if reference_in_range(a * c, &[*a, *c]) => vec![a * c],
+                    _ => inner.into_iter().chain(outer).collect(),
+                }
+            }
+            ctor::G_ADD => match (
+                reference_gain(fused, kids[0])?.as_slice(),
+                reference_gain(fused, kids[1])?.as_slice(),
+            ) {
+                ([a], [c]) if (a + c).is_finite() => vec![a + c],
+                _ => {
+                    return Err(Error::Unsupported(
+                        "merged send gains outside the FP32 range",
+                    ));
+                }
+            },
+            other => return Err(Error::Extraction(format!("{other} is not a gain"))),
+        })
+    }
+
+    fn reference_coef(fused: &FusedDsp, c: usize) -> Result<(Biquad, Vec<f32>), Error> {
+        let t = &fused.term;
+        let (head, kids) = t.app(c)?;
+        match head {
+            ctor::COEF => {
+                let i = usize::try_from(t.int(kids[0])?)
+                    .map_err(|_| Error::Extraction("negative section".into()))?;
+                let b = fused
+                    .params
+                    .sections
+                    .get(i)
+                    .copied()
+                    .ok_or_else(|| Error::Extraction("unknown section".into()))?;
+                Ok((b, Vec::new()))
+            }
+            ctor::C_SCALE => {
+                let (b, mut pre) = reference_coef(fused, kids[1])?;
+                let g = reference_gain(fused, kids[0])?;
+                if let ([g], true) = (g.as_slice(), pre.is_empty()) {
+                    let scaled = reference_scaled(b, *g);
+                    if scaled
+                        .b
+                        .iter()
+                        .zip(&b.b)
+                        .all(|(s, b)| reference_in_range(*s, &[*b, *g]))
+                    {
+                        return Ok((scaled, pre));
+                    }
+                }
+                pre.extend(g);
+                Ok((b, pre))
+            }
+            other => Err(Error::Extraction(format!("{other} is not a section"))),
+        }
+    }
+
+    fn reference_sections(
+        fused: &FusedDsp,
+        mut q: usize,
+    ) -> Result<(Vec<Biquad>, Vec<f32>), Error> {
+        let (mut out, mut pre) = (Vec::new(), Vec::new());
+        loop {
+            let (head, kids) = fused.term.app(q)?;
+            match head {
+                ctor::S_NIL => return Ok((out, pre)),
+                ctor::S_CONS => {
+                    let (b, p) = reference_coef(fused, kids[0])?;
+                    out.push(b);
+                    pre.extend(p);
+                    q = kids[1];
+                }
+                other => return Err(Error::Extraction(format!("{other} is not a section list"))),
+            }
+        }
+    }
+
+    fn reference_plan(fused: &FusedDsp) -> Result<std::collections::BTreeMap<usize, Pass>, Error> {
+        let mut plan = std::collections::BTreeMap::new();
+        let mut todo = vec![fused.term.root];
+        while let Some(id) = todo.pop() {
+            if plan.contains_key(&id) {
+                continue;
+            }
+            let mut stages = Vec::new();
+            let mut cur = id;
+            let pass = loop {
+                let (head, kids) = fused.term.app(cur)?;
+                match head {
+                    ctor::SRC => break Pass::Source(fused.term.str(kids[0])?.to_owned()),
+                    ctor::MIX => break Pass::Mix(kids[0], kids[1]),
+                    ctor::STEREO => {
+                        stages.push(Stage::Gains(
+                            reference_gain(fused, kids[0])?,
+                            reference_gain(fused, kids[1])?,
+                        ));
+                        cur = kids[2];
+                    }
+                    ctor::CASCADE => {
+                        let (sections, pre) = reference_sections(fused, kids[0])?;
+                        stages.push(Stage::Cascade(sections));
+                        if !pre.is_empty() {
+                            stages.push(Stage::Gains(pre.clone(), pre));
+                        }
+                        cur = kids[1];
+                    }
+                    ctor::GAIN | ctor::PAN | ctor::BIQUAD => {
+                        let p = usize::try_from(fused.term.int(kids[0])?)
+                            .map_err(|_| Error::Extraction("negative parameter".into()))?;
+                        let missing = || Error::Extraction(format!("unknown {head} parameter"));
+                        stages.push(match head {
+                            ctor::GAIN => {
+                                let g = *fused.params.gains.get(p).ok_or_else(missing)?;
+                                Stage::Gains(vec![g], vec![g])
+                            }
+                            ctor::PAN => {
+                                let (l, r) = reference_pan_gains(
+                                    *fused.params.pans.get(p).ok_or_else(missing)?,
+                                );
+                                Stage::Gains(vec![l], vec![r])
+                            }
+                            _ => Stage::Cascade(vec![
+                                *fused.params.sections.get(p).ok_or_else(missing)?,
+                            ]),
+                        });
+                        cur = kids[1];
+                    }
+                    other => return Err(Error::Extraction(format!("{other} is not a signal"))),
+                }
+            };
+            if stages.is_empty() {
+                if let Pass::Mix(a, b) = pass {
+                    todo.extend([a, b]);
+                }
+                plan.insert(id, pass);
+            } else {
+                stages.reverse();
+                todo.push(cur);
+                plan.insert(id, Pass::Chain { base: cur, stages });
+            }
+        }
+        Ok(plan)
+    }
+
+    fn build_sample_fused() -> FusedDsp {
+        let mut g = DspGraph::new();
+        let a = g.source("a").unwrap();
+        let b = g.source("b").unwrap();
+        let sec = Biquad::new([0.2, 0.4, 0.2], [-0.3, 0.1]).unwrap();
+        let g1 = g.gain(0.5, a).unwrap();
+        let p1 = g.pan(0.25, g1).unwrap();
+        let b1 = g.biquad(sec, p1).unwrap();
+        let b2 = g.biquad(sec, b1).unwrap();
+        let g2 = g.gain(0.8, b).unwrap();
+        let m = g.mix(b2, g2).unwrap();
+        let root = g.gain(0.75, m).unwrap();
+        g.fuse(root).unwrap()
+    }
+
+    #[test]
+    fn pan_and_tolerances_match_rust() {
+        let mut rng = Rng(RNG_SEED ^ 3);
+        for case in 0..CASES {
+            let p = ((rng.next() % 2001) as f32 / 1000.0) - 1.0;
+            let (wl, wr) = reference_pan_gains(p);
+            let (gl, gr) = pan_gains(p);
+            assert!(
+                (wl - gl).abs() <= f32::EPSILON && (wr - gr).abs() <= f32::EPSILON,
+                "pan case {case}: p={p} want=({wl},{wr}) got=({gl},{gr})"
+            );
+            let k = rng.below(10_000) as usize;
+            let mag = rng.float();
+            assert_eq!(
+                reference_gain_tolerance(k, mag).to_bits(),
+                gain_tolerance(k, mag).to_bits(),
+                "gain_tolerance case {case}: k={k} mag={mag}"
+            );
+            let peak = rng.float();
+            assert_eq!(
+                reference_filter_tolerance(peak).to_bits(),
+                filter_tolerance(peak).to_bits(),
+                "filter_tolerance case {case}: peak={peak}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_matches_the_rust_extractor() {
+        let fused = build_sample_fused();
+        let want = reference_plan(&fused).unwrap();
+        let got = fused.plan().unwrap();
+        assert_eq!(want, got);
+    }
+
+    const ABBA_PLAN_OPS: usize = 32;
+
+    #[test]
+    #[ignore = "benchmark; run in release with --ignored --nocapture"]
+    fn abba_plan() {
+        let fused = build_sample_fused();
+        let rust = || {
+            for _ in 0..ABBA_PLAN_OPS {
+                black_box(reference_plan(black_box(&fused)).unwrap());
+            }
+        };
+        let vesper = || {
+            for _ in 0..ABBA_PLAN_OPS {
+                black_box(fused.plan().unwrap());
+            }
+        };
+        for _ in 0..ABBA_WARMUP_EPOCHS {
+            rust();
+            vesper();
+            vesper();
+            rust();
+        }
+        let mut pairs = Vec::with_capacity(ABBA_EPOCHS);
+        for _ in 0..ABBA_EPOCHS {
+            let t0 = Instant::now();
+            rust();
+            let a1 = t0.elapsed().as_nanos().max(1);
+            let t1 = Instant::now();
+            vesper();
+            let b1 = t1.elapsed().as_nanos().max(1);
+            let t2 = Instant::now();
+            vesper();
+            let b2 = t2.elapsed().as_nanos().max(1);
+            let t3 = Instant::now();
+            rust();
+            let a2 = t3.elapsed().as_nanos().max(1);
+            pairs.push(format!("{}:{}", a1 + a2, b1 + b2));
+        }
+        println!("flip-gate pairs dsp_plan {}", pairs.join(" "));
     }
 }
