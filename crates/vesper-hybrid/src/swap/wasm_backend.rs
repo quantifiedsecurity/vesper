@@ -2,6 +2,7 @@
 // (#1334), from `modules/wasm_backend`, through the `wasm` and
 // `component` hooks.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 #[rustfmt::skip]
@@ -41,6 +42,9 @@ fn vesper_wasm(
     entry: &str,
     options: &vesper::wasm_backend::WasmOptions,
 ) -> Option<Result<vesper::wasm_backend::WasmArtifact, vesper::wasm_backend::WasmError>> {
+    if COMPARING_WITH_RUST.get() {
+        return None;
+    }
     match compile_wasm(world, entry, options) {
         Some(artifact) => {
             WASM_CALLS.fetch_add(1, Relaxed);
@@ -74,6 +78,9 @@ fn compile_wasm(
     else {
         return None;
     };
+    if !rust_agrees(w, entry, o, &core) {
+        return None;
+    }
     match wrap_component(&core, &wit, o.world) {
         Some(Ok(component)) => {
             WRAP_CALLS.fetch_add(1, Relaxed);
@@ -138,6 +145,9 @@ fn vesper_component(
     wit: &str,
     world: vesper::wasm_backend::WasmWorld,
 ) -> Option<Vec<u8>> {
+    if COMPARING_WITH_RUST.get() {
+        return None;
+    }
     let component = wrap_component(core, wit, world).and_then(Result::ok);
     if component.is_some() {
         WRAP_CALLS.fetch_add(1, Relaxed);
@@ -208,9 +218,41 @@ pub(crate) fn wasm_build_input(
     if !w.functions.contains_key(entry) {
         return WasmBuildInput::MissingEntry;
     }
-    wasm_words::backend_program(w, o)
+    let Some(input) = wasm_words::backend_program(w, o)
         .and_then(|program| wasm_words::wasm_input(w, &program, entry, o))
-        .map_or(WasmBuildInput::Declined, WasmBuildInput::Ready)
+    else {
+        return WasmBuildInput::Declined;
+    };
+    if let wasm_words::Outcome::Module { core, .. } =
+        wasm_words::outcome(&wasm_backend_binding::compile_words(&input))
+        && !rust_agrees(w, entry, o, &core)
+    {
+        return WasmBuildInput::Declined;
+    }
+    WasmBuildInput::Ready(input)
+}
+
+thread_local! {
+    /// Set while `rust_agrees` runs Rust's backend, so the `wasm` hook
+    /// leaves that compile to Rust.
+    static COMPARING_WITH_RUST: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether Rust's wasm backend emits the core module `core` for `entry`.
+/// The port lowers regions and sequence programs in its own way (its
+/// differential compares those by running them, tests/self_host_wasm_backend.rs),
+/// so the hybrid leaves a program whose bytes differ to Rust; a program
+/// Rust refuses stays with the port (it goes beyond Rust there).
+fn rust_agrees(
+    w: &vesper::check::World,
+    entry: &str,
+    o: &vesper::wasm_backend::WasmOptions,
+    core: &[u8],
+) -> bool {
+    COMPARING_WITH_RUST.set(true);
+    let rust = vesper::wasm_backend::compile(w, entry, o);
+    COMPARING_WITH_RUST.set(false);
+    rust.map_or(true, |artifact| artifact.core == core)
 }
 
 /// The flip-gate rows of this file's swaps (`swaps::on`).
