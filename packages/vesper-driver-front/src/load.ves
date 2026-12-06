@@ -698,14 +698,12 @@ fn push_comp(inout p: ChunkSeq[u8], in c: Slice[u8], windows: bool) {
 }
 
 // `p` with `path`'s components pushed, as `normalize(&p.join(path))` for
-// a relative `path`. A path `std::path` reads with a prefix this does not
-// model (`\\server\share`, `\\?\`) fails the read.
-fn push_path(inout l: Ld, inout p: ChunkSeq[u8], in path: Slice[u8]) {
-    let windows = l.windows;
+// a relative `path`. Returns `false` for a Windows prefix this does not
+// model (`\\server\share`, `\\?\`).
+fn push_path_inner(inout p: ChunkSeq[u8], in path: Slice[u8], windows: bool) -> bool {
     let mut i: u64 = 0;
     if windows && path.len() >= 2 && is_sep(b(in path, 0), true) && is_sep(b(in path, 1), true) {
-        l.failed = true;
-        return;
+        return false;
     }
     if windows && path.len() >= 2 && b(in path, 1) == COLON {
         push_comp(inout p, in path[0..2], true);
@@ -737,6 +735,16 @@ fn push_path(inout l: Ld, inout p: ChunkSeq[u8], in path: Slice[u8]) {
             push_comp(inout p, in path[s..i], windows);
         }
     }
+    true
+}
+
+// `p` with `path`'s components pushed, as `normalize(&p.join(path))` for
+// a relative `path`. A path `std::path` reads with a prefix this does not
+// model (`\\server\share`, `\\?\`) fails the read.
+fn push_path(inout l: Ld, inout p: ChunkSeq[u8], in path: Slice[u8]) {
+    if !push_path_inner(inout p, in path, l.windows) {
+        l.failed = true;
+    }
 }
 
 // `display`: the components joined by `/`.
@@ -757,7 +765,9 @@ fn display(in p: Slice[u8]) -> ChunkSeq[u8] {
     r#out
 }
 
-// `dir.join(path)`: an absolute `path` replaces `dir`.
+// `dir.join(path)`: an absolute `path` replaces `dir`. On Windows, collapse
+// `..` in relative `dir.join(path)` so multi-hop `../` dependency chains stay
+// under `MAX_PATH`.
 fn dependency_dir(
     in dir: Slice[u8],
     in path: Slice[u8],
@@ -768,6 +778,15 @@ fn dependency_dir(
         let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
         r#out.extend(in path);
         return r#out;
+    }
+    if windows && !is_absolute(in dir, true) {
+        let mut p: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if push_path_inner(inout p, in dir, true)
+            && push_path_inner(inout p, in path, true)
+            && p.len() != 0
+        {
+            return display(in p.as_slice());
+        }
     }
     join(in dir, in path, windows)
 }
