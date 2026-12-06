@@ -336,42 +336,16 @@ pub(crate) fn validate(world: &World, scenario: Scenario) -> Result<Plan, Scenar
         return fail(format!("unknown format {:?}", scenario.format));
     }
     let warp = scenario.model.as_ref().map(|m| m.warp.is_some());
-    match (scenario.version, warp) {
-        (SCENARIO_VERSION, None)
-        | (MODEL_SCENARIO_VERSION, Some(false))
-        | (WARP_SCENARIO_VERSION, Some(true)) => {}
-        (SCENARIO_VERSION, Some(_)) => {
-            return fail("scenario version 1 has no model section; use version 2");
-        }
-        (MODEL_SCENARIO_VERSION, None) => {
-            return fail("scenario version 2 requires a model section");
-        }
-        (MODEL_SCENARIO_VERSION, Some(true)) => {
-            return fail("a warp section needs scenario version 3");
-        }
-        (WARP_SCENARIO_VERSION, _) => {
-            return fail("scenario version 3 requires a model with a warp section");
-        }
-        (version, _) => return fail(format!("unsupported scenario version {version}")),
-    }
     let limits = &scenario.limits;
-    if scenario.runtime.fuel == 0 || scenario.runtime.fuel > MAX_FUEL {
-        return fail(format!("runtime fuel must be in 1..={MAX_FUEL}"));
-    }
-    if limits.max_operations_per_task == 0 || limits.max_operations_per_task > MAX_OPERATIONS {
-        return fail(format!(
-            "max_operations_per_task must be in 1..={MAX_OPERATIONS}"
-        ));
-    }
-    if limits.max_dispatches == 0 || limits.max_dispatches > MAX_DISPATCHES {
-        return fail(format!("max_dispatches must be in 1..={MAX_DISPATCHES}"));
-    }
-    if scenario.tasks.is_empty() || scenario.tasks.len() > MAX_TASKS {
-        return fail(format!("a scenario needs 1..={MAX_TASKS} tasks"));
-    }
-    if scenario.bindings.len() > MAX_BINDINGS {
-        return fail(format!("at most {MAX_BINDINGS} bindings are allowed"));
-    }
+    validate_header_and_limits(
+        scenario.version,
+        warp,
+        scenario.runtime.fuel,
+        limits.max_operations_per_task,
+        limits.max_dispatches,
+        scenario.tasks.len(),
+        scenario.bindings.len(),
+    )?;
     let restart_specs: Vec<&TaskSpec> = scenario
         .model
         .iter()
@@ -1162,4 +1136,134 @@ pub(crate) fn canonical(json: &Json) -> String {
     let (is_json, bytes) = crate::port::sim_canonical_json(&json.to_string());
     assert!(is_json, "serde_json writes JSON with unique object keys");
     String::from_utf8(bytes).expect("canonical JSON reorders whole members of UTF-8 text")
+}
+
+fn validate_header_and_limits(
+    version: u32,
+    warp: Option<bool>,
+    fuel: u64,
+    max_operations_per_task: u64,
+    max_dispatches: u64,
+    task_count: usize,
+    binding_count: usize,
+) -> Result<(), ScenarioError> {
+    const HDR_OK: u32 = 0;
+    const HDR_V1_HAS_MODEL: u32 = 1;
+    const HDR_V2_NEEDS_MODEL: u32 = 2;
+    const HDR_V2_HAS_WARP: u32 = 3;
+    const HDR_V3_NEEDS_WARP: u32 = 4;
+    const HDR_BAD_VERSION: u32 = 5;
+    const HDR_BAD_FUEL: u32 = 6;
+    const HDR_BAD_OPS: u32 = 7;
+    const HDR_BAD_DISPATCHES: u32 = 8;
+    const HDR_BAD_TASKS: u32 = 9;
+
+    let status = crate::port::sim_validate_scenario_header(
+        version,
+        warp.is_some(),
+        warp.unwrap_or(false),
+        fuel,
+        max_operations_per_task,
+        max_dispatches,
+        task_count as u64,
+        binding_count as u64,
+    );
+    match status {
+        HDR_OK => Ok(()),
+        HDR_V1_HAS_MODEL => fail("scenario version 1 has no model section; use version 2"),
+        HDR_V2_NEEDS_MODEL => fail("scenario version 2 requires a model section"),
+        HDR_V2_HAS_WARP => fail("a warp section needs scenario version 3"),
+        HDR_V3_NEEDS_WARP => fail("scenario version 3 requires a model with a warp section"),
+        HDR_BAD_VERSION => fail(format!("unsupported scenario version {version}")),
+        HDR_BAD_FUEL => fail(format!("runtime fuel must be in 1..={MAX_FUEL}")),
+        HDR_BAD_OPS => fail(format!(
+            "max_operations_per_task must be in 1..={MAX_OPERATIONS}"
+        )),
+        HDR_BAD_DISPATCHES => fail(format!("max_dispatches must be in 1..={MAX_DISPATCHES}")),
+        HDR_BAD_TASKS => fail(format!("a scenario needs 1..={MAX_TASKS} tasks")),
+        _ => fail(format!("at most {MAX_BINDINGS} bindings are allowed")),
+    }
+}
+
+#[cfg(test)]
+fn validate_header_and_limits_rust(
+    version: u32,
+    warp: Option<bool>,
+    fuel: u64,
+    max_operations_per_task: u64,
+    max_dispatches: u64,
+    task_count: usize,
+    binding_count: usize,
+) -> Result<(), ScenarioError> {
+    match (version, warp) {
+        (SCENARIO_VERSION, None)
+        | (MODEL_SCENARIO_VERSION, Some(false))
+        | (WARP_SCENARIO_VERSION, Some(true)) => {}
+        (SCENARIO_VERSION, Some(_)) => {
+            return fail("scenario version 1 has no model section; use version 2");
+        }
+        (MODEL_SCENARIO_VERSION, None) => {
+            return fail("scenario version 2 requires a model section");
+        }
+        (MODEL_SCENARIO_VERSION, Some(true)) => {
+            return fail("a warp section needs scenario version 3");
+        }
+        (WARP_SCENARIO_VERSION, _) => {
+            return fail("scenario version 3 requires a model with a warp section");
+        }
+        (version, _) => return fail(format!("unsupported scenario version {version}")),
+    }
+    if fuel == 0 || fuel > MAX_FUEL {
+        return fail(format!("runtime fuel must be in 1..={MAX_FUEL}"));
+    }
+    if max_operations_per_task == 0 || max_operations_per_task > MAX_OPERATIONS {
+        return fail(format!(
+            "max_operations_per_task must be in 1..={MAX_OPERATIONS}"
+        ));
+    }
+    if max_dispatches == 0 || max_dispatches > MAX_DISPATCHES {
+        return fail(format!("max_dispatches must be in 1..={MAX_DISPATCHES}"));
+    }
+    if task_count == 0 || task_count > MAX_TASKS {
+        return fail(format!("a scenario needs 1..={MAX_TASKS} tasks"));
+    }
+    if binding_count > MAX_BINDINGS {
+        return fail(format!("at most {MAX_BINDINGS} bindings are allowed"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scenario_header_validation_matches_rust() {
+        let cases = [
+            (1, None, 100, 10, 10, 1, 0),
+            (1, Some(false), 100, 10, 10, 1, 0),
+            (2, None, 100, 10, 10, 1, 0),
+            (2, Some(false), 100, 10, 10, 1, 0),
+            (2, Some(true), 100, 10, 10, 1, 0),
+            (3, Some(false), 100, 10, 10, 1, 0),
+            (3, Some(true), 100, 10, 10, 1, 0),
+            (4, None, 100, 10, 10, 1, 0),
+            (1, None, 0, 10, 10, 1, 0),
+            (1, None, MAX_FUEL + 1, 10, 10, 1, 0),
+            (1, None, 100, 0, 10, 1, 0),
+            (1, None, 100, MAX_OPERATIONS + 1, 10, 1, 0),
+            (1, None, 100, 10, 0, 1, 0),
+            (1, None, 100, 10, MAX_DISPATCHES + 1, 1, 0),
+            (1, None, 100, 10, 10, 0, 0),
+            (1, None, 100, 10, 10, MAX_TASKS + 1, 0),
+            (1, None, 100, 10, 10, 1, MAX_BINDINGS + 1),
+        ];
+        for (v, w, f, ops, disp, tasks, binds) in cases {
+            assert_eq!(
+                validate_header_and_limits(v, w, f, ops, disp, tasks, binds),
+                validate_header_and_limits_rust(v, w, f, ops, disp, tasks, binds),
+                "v={v}, w={w:?}, f={f}, ops={ops}, disp={disp}, tasks={tasks}, binds={binds}"
+            );
+        }
+    }
 }
