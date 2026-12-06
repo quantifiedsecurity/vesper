@@ -28,6 +28,8 @@ use std::collections::BTreeMap;
 const MAX_NODES: usize = 4096;
 const MAX_INLINE_DEPTH: usize = 8;
 const MAX_PARAMS: usize = 16;
+/// Most functions given a semantic model per document.
+const MAX_MODELS: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -1208,7 +1210,7 @@ pub(crate) fn all(checked: &Checked) -> BTreeMap<String, Result<Model, String>> 
         .functions
         .iter()
         .filter(|(_, f)| f.body.is_some())
-        .take(256)
+        .take(MAX_MODELS)
         .map(|(name, _)| (name.clone(), model(checked, name)))
         .collect()
 }

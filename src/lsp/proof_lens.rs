@@ -43,6 +43,16 @@ const RUN_MODULE: &str = "VesperLensRun";
 const MAX_FUNCTIONS: usize = 256;
 const MAX_THEOREMS: usize = 128;
 const MAX_CAPTURE: u64 = 8 * 1024 * 1024;
+/// Longest time allowed for each Lean process, in seconds.
+const MAX_TIMEOUT_SECS: u64 = 300;
+/// Time allowed for `lean --print-prefix` while locating the toolchain.
+const PREFIX_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time the proof auditor gets beyond its own Lean timeout to report.
+const AUDITOR_GRACE: Duration = Duration::from_secs(5);
+/// Most bytes of tool output kept in an outcome.
+const MAX_OUTPUT_TEXT_BYTES: usize = 2048;
+/// Most characters of a failing tool's first error line.
+const MAX_FIRST_ERROR_CHARS: usize = 400;
 /// Axioms a semantic theorem may use: Lean's standard axioms, never
 /// `sorryAx` or native evaluation (`Lean.ofReduceBool`).
 const STANDARD_AXIOMS: [&str; 3] = ["propext", "Quot.sound", "Classical.choice"];
@@ -153,7 +163,7 @@ pub(crate) fn prepare(
         return Err("too many proof obligations for one run".into());
     }
     let mut toolchain = toolchain.clone();
-    toolchain.timeout = toolchain.timeout.clamp(1, 300);
+    toolchain.timeout = toolchain.timeout.clamp(1, MAX_TIMEOUT_SECS);
     Ok(Job {
         source: snapshot.source_hash(),
         extraction,
@@ -198,7 +208,7 @@ pub(crate) fn run(job: &Job, cancel: &CancelToken) -> Option<Outcome> {
 }
 
 fn bounded(mut text: String) -> String {
-    let mut end = text.len().min(2048);
+    let mut end = text.len().min(MAX_OUTPUT_TEXT_BYTES);
     while !text.is_char_boundary(end) {
         end -= 1;
     }
@@ -223,7 +233,7 @@ fn run_stages(job: &Job, cancel: &CancelToken, outcome: &mut Outcome) -> StageRe
     ))?;
     let Some(prefix) = child(
         Command::new(&job.toolchain.launcher).arg("--print-prefix"),
-        Duration::from_secs(30),
+        PREFIX_PROBE_TIMEOUT,
         cancel,
     )
     .map_err(|e| ("toolchain", e))?
@@ -365,7 +375,7 @@ fn run_stages(job: &Job, cancel: &CancelToken, outcome: &mut Outcome) -> StageRe
         .arg("--lean")
         .arg(&lean.binary);
     let Some(report) =
-        child(&mut command, timeout + Duration::from_secs(5), cancel).map_err(|e| ("kernel", e))?
+        child(&mut command, timeout + AUDITOR_GRACE, cancel).map_err(|e| ("kernel", e))?
     else {
         return Ok(false);
     };
@@ -584,7 +594,7 @@ fn first_error(text: &str) -> String {
         .or_else(|| text.lines().find(|line| !line.trim().is_empty()))
         .unwrap_or("")
         .chars()
-        .take(400)
+        .take(MAX_FIRST_ERROR_CHARS)
         .collect()
 }
 

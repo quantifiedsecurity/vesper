@@ -139,6 +139,9 @@ pub fn guarded_analysis(db: &dyn salsa::Database, file: SourceFile) -> AnalysisS
 pub const SIGNATURE_SCHEMA: &str = "vesper.editor.checked-signature/2";
 pub const MAX_SIGNATURE_BYTES: usize = 1024 * 1024;
 const MAX_HEADER_DECLARATIONS: usize = 4096;
+/// Most type nodes visited while checking a header type for inference holes;
+/// a larger type counts as unresolved.
+const MAX_TYPE_NODES: usize = 8192;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignatureAvailability {
@@ -434,7 +437,7 @@ fn unresolved_effects(effects: &ast::Effects) -> bool {
 
 fn unresolved_type(root: &ast::Type) -> bool {
     let mut stack = vec![root];
-    let mut remaining = 8192usize;
+    let mut remaining = MAX_TYPE_NODES;
     while let Some(ty) = stack.pop() {
         let Some(next) = remaining.checked_sub(1) else {
             return true;

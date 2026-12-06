@@ -1,5 +1,12 @@
 //! In-memory bounded editor lifecycle. URIs are labels, never filesystem paths.
-use super::{actions, macro_preview, navigation, search};
+use super::{
+    actions, macro_preview, navigation,
+    rpc_codes::{
+        CONTENT_MODIFIED, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND,
+        SERVER_NOT_INITIALIZED,
+    },
+    search,
+};
 mod lens_requests;
 mod manifests;
 use crate::{
@@ -26,6 +33,22 @@ use vesper_syntax::{
 
 const RESET_REVISIONS: usize = 64;
 const ANALYSIS_UNAVAILABLE: i32 = -32003;
+/// Proof audits the ledger keeps per session.
+const PROOF_LEDGER_ENTRIES: usize = 1024;
+/// Semantic-model proof audits the model ledger keeps per session.
+const MODEL_PROOF_LEDGER_ENTRIES: usize = 4096;
+/// Most `context.only` kind filters a code-action request may carry.
+const MAX_ACTION_KIND_FILTERS: usize = 16;
+/// Longest code-action kind filter, in bytes.
+const MAX_ACTION_KIND_BYTES: usize = 128;
+/// Longest JSON-RPC method label, in bytes.
+const MAX_METHOD_BYTES: usize = 256;
+/// Deepest nesting of request parameters.
+const MAX_PARAM_DEPTH: usize = 64;
+/// Total string bytes, keys and values, in request parameters (2 MiB).
+const MAX_PARAM_STRING_BYTES: usize = 2 * 1024 * 1024;
+/// Most array elements and object members in request parameters.
+const MAX_PARAM_NODES: usize = 65_536;
 
 #[derive(Debug)]
 pub(crate) struct ServerError {
@@ -42,10 +65,10 @@ impl ServerError {
         }
     }
     fn params(message: impl Into<String>) -> Self {
-        Self::new(-32602, message)
+        Self::new(INVALID_PARAMS, message)
     }
     fn internal(message: impl Into<String>) -> Self {
-        Self::new(-32603, message)
+        Self::new(INTERNAL_ERROR, message)
     }
 }
 #[derive(Debug)]
@@ -133,8 +156,10 @@ impl Session {
             diagnostic_related: false,
             diagnostic_help_data: false,
             lens_views: RefCell::new(BTreeMap::new()),
-            proofs: vesper_lsp::lens::ProofLedger::new(1024).map_err(|e| e.to_string())?,
-            model_proofs: vesper_lsp::lens::ProofLedger::new(4096).map_err(|e| e.to_string())?,
+            proofs: vesper_lsp::lens::ProofLedger::new(PROOF_LEDGER_ENTRIES)
+                .map_err(|e| e.to_string())?,
+            model_proofs: vesper_lsp::lens::ProofLedger::new(MODEL_PROOF_LEDGER_ENTRIES)
+                .map_err(|e| e.to_string())?,
             lens_models: RefCell::new(BTreeMap::new()),
             lens_config: LensConfig::default(),
             background: None,
@@ -286,7 +311,7 @@ impl Session {
                     .map_err(action_error)
             }
             "textDocument/codeAction" => self.code_actions(params),
-            _ => Err(ServerError::new(-32601, "Method not found")),
+            _ => Err(ServerError::new(METHOD_NOT_FOUND, "Method not found")),
         }
     }
 
@@ -374,7 +399,10 @@ impl Session {
         let expected = text_document.get("version").map(version).transpose()?;
         let current = self.document(uri)?;
         if expected.is_some_and(|expected| expected != current.version()) {
-            return Err(ServerError::new(-32801, "Document version has changed"));
+            return Err(ServerError::new(
+                CONTENT_MODIFIED,
+                "Document version has changed",
+            ));
         }
         let unavailable = || ServerError {
             code: ANALYSIS_UNAVAILABLE,
@@ -739,14 +767,14 @@ impl Session {
                 let kinds = only
                     .as_array()
                     .ok_or_else(|| ServerError::params("context.only must be an array"))?;
-                if kinds.len() > 16 {
+                if kinds.len() > MAX_ACTION_KIND_FILTERS {
                     return Err(ServerError::params("too many action kind filters"));
                 }
                 let mut quick = false;
                 let mut all = false;
                 for kind in kinds {
                     let kind = string(kind, "code action kind")?;
-                    if kind.len() > 128 {
+                    if kind.len() > MAX_ACTION_KIND_BYTES {
                         return Err(ServerError::params("action kind is too long"));
                     }
                     quick |= kind_matches("quickfix", kind);
@@ -842,7 +870,7 @@ fn route<'a>(
     if method == "initialize" {
         if state != Lifecycle::Uninitialized {
             return Err(ServerError::new(
-                -32600,
+                INVALID_REQUEST,
                 "initialize may be requested only once",
             ));
         }
@@ -886,7 +914,7 @@ fn route<'a>(
         return Ok(Route::Shutdown);
     }
     if !HANDLED_METHODS.contains(&method) {
-        return Err(ServerError::new(-32601, "Method not found"));
+        return Err(ServerError::new(METHOD_NOT_FOUND, "Method not found"));
     }
     object(params).map(Route::Handler)
 }
@@ -982,9 +1010,12 @@ fn note_route<'a>(
 fn running(state: Lifecycle) -> Result<(), ServerError> {
     match state {
         Lifecycle::Running => Ok(()),
-        Lifecycle::Uninitialized => Err(ServerError::new(-32002, "Server not initialized")),
+        Lifecycle::Uninitialized => Err(ServerError::new(
+            SERVER_NOT_INITIALIZED,
+            "Server not initialized",
+        )),
         Lifecycle::Shutdown | Lifecycle::Exited => {
-            Err(ServerError::new(-32600, "Server has shut down"))
+            Err(ServerError::new(INVALID_REQUEST, "Server has shut down"))
         }
     }
 }
@@ -1348,9 +1379,9 @@ fn action_error(error: actions::ActionError) -> ServerError {
     let code = match &error {
         actions::ActionError::InvalidRange(_)
         | actions::ActionError::InvalidDocument(_)
-        | actions::ActionError::StaleDocument => -32602,
+        | actions::ActionError::StaleDocument => INVALID_PARAMS,
         actions::ActionError::Invariant(_) | actions::ActionError::InvalidPolicyProvenance(_) => {
-            -32603
+            INTERNAL_ERROR
         }
         actions::ActionError::FormatterUnavailable(_)
         | actions::ActionError::LintUnavailable(_) => ANALYSIS_UNAVAILABLE,
@@ -1378,8 +1409,9 @@ fn search_error(error: search::SearchError) -> ServerError {
 /// Serialized requests additionally pass the protocol's pre-DOM duplicate/depth
 /// checks. The caller owns any allocations made before this private API.
 fn validate_input(method: &str, params: Option<&Value>) -> Result<(), ServerError> {
-    if method.is_empty() || method.len() > 256 || method.chars().any(char::is_control) {
-        return Err(ServerError::new(-32600, "invalid method label"));
+    if method.is_empty() || method.len() > MAX_METHOD_BYTES || method.chars().any(char::is_control)
+    {
+        return Err(ServerError::new(INVALID_REQUEST, "invalid method label"));
     }
     let mut pending = params
         .into_iter()
@@ -1388,13 +1420,13 @@ fn validate_input(method: &str, params: Option<&Value>) -> Result<(), ServerErro
     let mut enqueued = pending.len();
     let mut bytes = 0usize;
     while let Some((value, depth)) = pending.pop() {
-        if depth > 64 {
+        if depth > MAX_PARAM_DEPTH {
             return Err(ServerError::params("parameter depth exceeds 64"));
         }
         let mut charge = |n: usize| -> Result<(), ServerError> {
             bytes = bytes
                 .checked_add(n)
-                .filter(|n| *n <= 2 * 1024 * 1024)
+                .filter(|n| *n <= MAX_PARAM_STRING_BYTES)
                 .ok_or_else(|| ServerError::params("parameter string bytes exceed 2 MiB"))?;
             Ok(())
         };
@@ -1403,14 +1435,14 @@ fn validate_input(method: &str, params: Option<&Value>) -> Result<(), ServerErro
             Value::Array(values) => {
                 enqueued = enqueued
                     .checked_add(values.len())
-                    .filter(|n| *n <= 65_536)
+                    .filter(|n| *n <= MAX_PARAM_NODES)
                     .ok_or_else(|| ServerError::params("parameter nodes exceed limit"))?;
                 pending.extend(values.iter().map(|value| (value, depth + 1)));
             }
             Value::Object(values) => {
                 enqueued = enqueued
                     .checked_add(values.len())
-                    .filter(|n| *n <= 65_536)
+                    .filter(|n| *n <= MAX_PARAM_NODES)
                     .ok_or_else(|| ServerError::params("parameter nodes exceed limit"))?;
                 for (key, value) in values {
                     charge(key.len())?;

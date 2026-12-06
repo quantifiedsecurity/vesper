@@ -22,6 +22,7 @@ pub mod macro_preview;
 pub mod navigation;
 mod proof_lens;
 mod proof_model;
+mod rpc_codes;
 mod search;
 mod session;
 
@@ -430,6 +431,7 @@ pub fn lens_view_rounds_for_port(
     }
     out
 }
+use rpc_codes::{INVALID_REQUEST, PARSE_ERROR, REQUEST_CANCELLED};
 use std::{
     cell::RefCell,
     io::{BufRead, Write},
@@ -446,7 +448,6 @@ use vesper_lsp::{
     parse_envelope, read_frame,
 };
 
-const REQUEST_CANCELLED: i32 = -32800;
 /// Frames read but not yet handled. The reader takes one credit per frame and
 /// a credit returns once the frame has been handled, so a stalled session
 /// stops the reader after this many frames (bounded memory), while a cancel
@@ -726,8 +727,8 @@ fn dispatch<W: Write>(
             Ok(message) => message,
             Err(error) => {
                 let code = match error.kind {
-                    ProtocolErrorKind::Utf8 | ProtocolErrorKind::Json => -32700,
-                    _ => -32600,
+                    ProtocolErrorKind::Utf8 | ProtocolErrorKind::Json => PARSE_ERROR,
+                    _ => INVALID_REQUEST,
                 };
                 shared.write(Envelope::Response {
                     id: None,
@@ -766,7 +767,7 @@ fn dispatch<W: Write>(
                         shared.write(Envelope::Response {
                             id: Some(id),
                             payload: ResponsePayload::Error {
-                                code: -32600,
+                                code: INVALID_REQUEST,
                                 message: error.to_string(),
                                 data: None,
                             },

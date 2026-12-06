@@ -16,6 +16,17 @@ pub const SCHEMA: &str = "vesper.editor.macro-preview/1";
 const MAX_SOURCE: usize = 128 * 1024;
 const MAX_URI: usize = 4096;
 const MAX_OUTPUT: usize = 1024 * 1024;
+/// The largest work budget a caller may configure.
+const MAX_WORK: usize = 32 * 1024 * 1024;
+/// The smallest capacity the output buffer grows to.
+const MIN_OUTPUT_CAPACITY: usize = 256;
+/// Work prepaid per output byte: parsing, payload copies and geometric
+/// buffer copies.
+const OUTPUT_BYTE_WORK: usize = 8;
+/// Work prepaid per source byte.
+const SOURCE_BYTE_WORK: usize = 4;
+/// Work prepaid for fixed DTO construction.
+const FIXED_DTO_WORK: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -43,7 +54,7 @@ impl Limits {
             || self.max_output_bytes == 0
             || self.max_output_bytes > MAX_OUTPUT
             || self.max_work == 0
-            || self.max_work > 32 * 1024 * 1024
+            || self.max_work > MAX_WORK
         {
             Err(Error::InvalidLimits)
         } else {
@@ -226,7 +237,7 @@ impl Write for Output {
             // uncapped compiler payload or materialize a JSON Value first.
             let capacity = needed
                 .max(self.bytes.capacity().saturating_mul(2))
-                .max(256)
+                .max(MIN_OUTPUT_CAPACITY)
                 .min(self.cap);
             if self
                 .bytes
@@ -266,10 +277,10 @@ pub fn render(document: &Document<'_>, limits: Limits) -> Result<Value, Error> {
     // actual bytes plus calls, bounding traversals even on a rejected payload.
     let reserved = limits
         .max_output_bytes
-        .checked_mul(8)
-        .and_then(|n| n.checked_add(document.source.len().checked_mul(4)?))
+        .checked_mul(OUTPUT_BYTE_WORK)
+        .and_then(|n| n.checked_add(document.source.len().checked_mul(SOURCE_BYTE_WORK)?))
         .and_then(|n| n.checked_add(document.uri.len()))
-        .and_then(|n| n.checked_add(4096))
+        .and_then(|n| n.checked_add(FIXED_DTO_WORK))
         .ok_or(Error::Resource("work"))?;
     let work = limits
         .max_work

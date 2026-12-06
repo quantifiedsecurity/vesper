@@ -5,6 +5,7 @@ use crate::{
     lsp::{
         lens::{Binding, Unavailable, View},
         proof_lens, proof_model,
+        rpc_codes::REQUEST_CANCELLED,
     },
     tooling::frontend::AnalysisLimits,
 };
@@ -16,6 +17,12 @@ use vesper_lsp::lens::{
 pub(crate) const PROOF_COMMAND: &str = "vesper.proofAudit";
 /// The longest function name `vesper.proofAudit` takes, in bytes.
 const MAX_FUNCTION_NAME_BYTES: usize = 1024;
+/// Most functions that get proof code lenses in one document.
+const MAX_LENS_FUNCTIONS: usize = 256;
+/// Most characters of an unavailable model's reason shown in a lens title.
+const MAX_LENS_REASON_CHARS: usize = 80;
+/// Most linear-binding inlay hints one request answers with.
+const MAX_INLAY_HINTS: usize = 512;
 
 /// Server-side Lens configuration. Clients cannot choose executables or
 /// directories; they may only switch debounced background runs on or off.
@@ -233,7 +240,10 @@ pub(crate) fn proof_command(
     if let Some(expected) = argument.get("version").map(version).transpose()?
         && expected != current
     {
-        return Err(ServerError::new(-32801, "Document version has changed"));
+        return Err(ServerError::new(
+            CONTENT_MODIFIED,
+            "Document version has changed",
+        ));
     }
     Ok((uri, function, semantic))
 }
@@ -702,7 +712,7 @@ pub(crate) fn code_lenses_of<'m>(
     model_proofs: &ProofLedger,
 ) -> Result<Value, ServerError> {
     let mut lenses = Vec::new();
-    for (name, start) in functions.iter().take(256) {
+    for (name, start) in functions.iter().take(MAX_LENS_FUNCTIONS) {
         let status = proofs.status(source, name);
         let title = match &status {
             ProofStatus::NotAttempted => "Lean: not attempted (run proof audit)".to_owned(),
@@ -738,7 +748,10 @@ pub(crate) fn code_lenses_of<'m>(
         let title = match (&status, model) {
             (_, Err(reason)) => format!(
                 "Lean model: unavailable ({})",
-                reason.chars().take(80).collect::<String>()
+                reason
+                    .chars()
+                    .take(MAX_LENS_REASON_CHARS)
+                    .collect::<String>()
             ),
             (ProofStatus::NotAttempted, _) => {
                 "Lean model: not attempted (check arithmetic faults)".to_owned()
@@ -899,7 +912,7 @@ fn semantic_value(function: &str, key: Option<&[u8; 32]>, status: &ProofStatus) 
 }
 
 pub(super) fn cancelled_error() -> ServerError {
-    ServerError::new(-32800, "Request cancelled")
+    ServerError::new(REQUEST_CANCELLED, "Request cancelled")
 }
 
 /// Stop a cancelled request between salsa queries. Each query runs to
@@ -1131,7 +1144,7 @@ fn inlay_hints_of(
             "label":label,"paddingLeft":true,
             "data":{"vesper":{"binding":binding.name,"type":binding.ty.to_string(),
                 "scope":view.scope()}}}));
-        if hints.len() >= 512 {
+        if hints.len() >= MAX_INLAY_HINTS {
             break;
         }
     }

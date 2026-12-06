@@ -3,7 +3,7 @@
 //! Client diagnostics, fix payloads and purported verification flags are not
 //! inputs. URIs are opaque labels, never paths. Returned edits are proposals;
 //! this module performs no I/O, client applyEdit, JIT, macro or proof execution.
-use crate::tooling::lint::{self, ConfigProvenance};
+use crate::tooling::lint::{self, ConfigProvenance, MAX_CONFIG_BYTES};
 use serde_json::{Value as Json, json};
 use std::fmt;
 use vesper_lint::policy::Policy;
@@ -11,6 +11,14 @@ use vesper_span::{ByteSpan, LineIndex, Range};
 
 pub const MAX_SOURCE_BYTES: usize = 128 * 1024;
 pub const MAX_URI_BYTES: usize = 4096;
+/// Spaces per nesting level in `vesper fmt` output, reported in provenance.
+const FORMATTER_INDENT_SPACES: usize = 4;
+/// Most edits a complete-declarations formatting answer may carry.
+const MAX_FORMAT_EDITS: usize = 256;
+/// Most characters of a failure reason carried into an action error.
+const MAX_REASON_CHARS: usize = 2048;
+/// Hex digits in a BLAKE3 digest.
+const BLAKE3_HEX_LEN: usize = 2 * blake3::OUT_LEN;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SourceStamp {
@@ -177,7 +185,7 @@ pub fn format_document(
         edits,
         uri: document.uri.to_owned(),
         stamp: document.stamp,
-        provenance: json!({"document":identity_json(document.uri,document.stamp),"formatter":"vesper-fmt","line_width":100,"indent_spaces":4,"token_and_comment_conserved":true}),
+        provenance: json!({"document":identity_json(document.uri,document.stamp),"formatter":"vesper-fmt","line_width":vesper_fmt::DEFAULT_LINE_WIDTH,"indent_spaces":FORMATTER_INDENT_SPACES,"token_and_comment_conserved":true}),
     })
 }
 fn format_complete_declarations(
@@ -195,7 +203,7 @@ fn format_complete_declarations(
     if partial.source_hash() != document.stamp.source_hash {
         return Err(ActionError::Invariant("formatter source identity differs"));
     }
-    if partial.edits().len() > 256 {
+    if partial.edits().len() > MAX_FORMAT_EDITS {
         return Err(ActionError::FormatterUnavailable(
             "format edit limit".into(),
         ));
@@ -234,7 +242,7 @@ fn format_complete_declarations(
         edits,
         uri: document.uri.to_owned(),
         stamp: document.stamp,
-        provenance: json!({"document":identity_json(document.uri,document.stamp),"formatter":"vesper-fmt","line_width":100,"indent_spaces":4,"token_and_comment_conserved":true,"scope":"complete_declarations","syntax_only":true,"semantic_checked":false,"formatted_declarations":partial.formatted_declarations()}),
+        provenance: json!({"document":identity_json(document.uri,document.stamp),"formatter":"vesper-fmt","line_width":vesper_fmt::DEFAULT_LINE_WIDTH,"indent_spaces":FORMATTER_INDENT_SPACES,"token_and_comment_conserved":true,"scope":"complete_declarations","syntax_only":true,"semantic_checked":false,"formatted_declarations":partial.formatted_declarations()}),
     })
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,7 +266,7 @@ impl CodeAction {
     }
 }
 fn bounded_reason(reason: String) -> String {
-    reason.chars().take(2048).collect()
+    reason.chars().take(MAX_REASON_CHARS).collect()
 }
 fn validate_provenance(provenance: &ConfigProvenance) -> Result<(), ActionError> {
     if let ConfigProvenance::Explicit {
@@ -267,12 +275,12 @@ fn validate_provenance(provenance: &ConfigProvenance) -> Result<(), ActionError>
         blake3,
     } = provenance
     {
-        if path.is_empty() || path.len() > MAX_URI_BYTES || *bytes > 65_536 {
+        if path.is_empty() || path.len() > MAX_URI_BYTES || *bytes > MAX_CONFIG_BYTES {
             return Err(ActionError::InvalidPolicyProvenance(
                 "path/config byte limit",
             ));
         }
-        if blake3.len() != 64 || !blake3.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if blake3.len() != BLAKE3_HEX_LEN || !blake3.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(ActionError::InvalidPolicyProvenance("BLAKE3 hex shape"));
         }
     }

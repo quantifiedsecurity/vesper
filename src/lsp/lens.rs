@@ -23,6 +23,16 @@ use vesper_syntax::recovery::{DeclarationKind as D, DeclarationStatus as S, Reco
 /// Finite traversal budget for one view (expressions, bindings and events).
 const MAX_WORK: usize = 1 << 18;
 const MAX_BINDINGS: usize = 4096;
+/// Token budget for lexing and parse-validating a repaired document.
+const REPAIR_MAX_TOKENS: usize = 65_536;
+/// Most damaged declarations one repair attempts.
+const MAX_DAMAGED_DECLARATIONS: usize = 16;
+/// Most candidate repairs parse-validated for one document.
+const MAX_REPAIR_PARSES: usize = 64;
+/// Traversal steps between checks for a cancelled request.
+const CANCEL_POLL_STEPS: usize = 256;
+/// Tab-separated fields in a `repair_dump` `G` row.
+const REGION_ROW_FIELDS: usize = 11;
 
 /// Why a recovered document has no Lens view. Always reported, never guessed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -739,7 +749,7 @@ fn parses(text: &str, limits: AnalysisLimits) -> bool {
         text,
         parser::ParseLimits {
             max_source_bytes: limits.max_source_bytes,
-            max_tokens: 65_536,
+            max_tokens: REPAIR_MAX_TOKENS,
             max_diagnostics: 1,
             max_depth: limits.max_depth,
         },
@@ -757,7 +767,7 @@ fn repair(
         source,
         lexer::LexLimits {
             max_source_bytes: limits.max_source_bytes,
-            max_tokens: 65_536,
+            max_tokens: REPAIR_MAX_TOKENS,
             max_diagnostics: limits.max_diagnostics,
         },
     )
@@ -789,7 +799,7 @@ fn repair(
         .enumerate()
         .filter(|(_, d)| d.status != S::Complete)
         .collect();
-    if damaged.len() > 16 {
+    if damaged.len() > MAX_DAMAGED_DECLARATIONS {
         return Err(Unavailable::Resource);
     }
     let mut base = source.as_bytes().to_vec();
@@ -808,7 +818,7 @@ fn repair(
         blank(&mut base, &d.span);
     }
     let mut chosen = Vec::new();
-    let mut parses_left = 64usize;
+    let mut parses_left = MAX_REPAIR_PARSES;
     for (index, d) in damaged {
         if crate::lsp::request_cancelled() {
             return Err(Unavailable::Cancelled);
@@ -998,7 +1008,7 @@ impl Walker<'_> {
             return Err(Unavailable::Resource);
         }
         // Long traversals stop as soon as their request is cancelled.
-        if self.work.is_multiple_of(256) && crate::lsp::request_cancelled() {
+        if self.work.is_multiple_of(CANCEL_POLL_STEPS) && crate::lsp::request_cancelled() {
             return Err(Unavailable::Cancelled);
         }
         Ok(())
@@ -1480,7 +1490,7 @@ pub(crate) fn regions_from_dump(dump: &str) -> Vec<Region> {
         .take_while(|line| *line != "T")
         .filter_map(|line| {
             let f: Vec<&str> = line.split('\t').collect();
-            if f.first() != Some(&"G") || f.len() != 11 {
+            if f.first() != Some(&"G") || f.len() != REGION_ROW_FIELDS {
                 return None;
             }
             let n = |i: usize| f[i].parse::<usize>().ok();

@@ -50,7 +50,7 @@ pub(crate) fn read_source(path: &Path) -> Result<(String, fs::Permissions), Stri
     ))
 }
 fn load_policy(path: &Path) -> Result<(Policy, ConfigProvenance), String> {
-    const MAX_CONFIG_BYTES: u64 = 65536;
+    const MAX_CONFIG_BYTES: u64 = vesper::tooling::lint::MAX_CONFIG_BYTES as u64;
     if path.as_os_str().len() > 4096 {
         return Err("lint config path exceeds 4096 bytes".into());
     }

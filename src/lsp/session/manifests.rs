@@ -11,6 +11,10 @@ use vesper_lsp::{ContentChange, DocumentStore, Envelope, StoreLimits};
 
 /// Open manifests are few; anything beyond this is refused, not evicted.
 const MAX_MANIFESTS: usize = 64;
+/// Most manifest parse errors joined into one diagnostic.
+const MAX_REPORTED_ERRORS: usize = 8;
+/// Most characters kept from each reported manifest parse error.
+const MAX_ERROR_CHARS: usize = 512;
 
 pub(super) struct Manifests {
     store: DocumentStore,
@@ -78,8 +82,8 @@ impl Manifests {
             .map_err(|errors| {
                 errors
                     .iter()
-                    .take(8)
-                    .map(|e| e.message.chars().take(512).collect::<String>())
+                    .take(MAX_REPORTED_ERRORS)
+                    .map(|e| e.message.chars().take(MAX_ERROR_CHARS).collect::<String>())
                     .collect::<Vec<_>>()
                     .join("; ")
             });

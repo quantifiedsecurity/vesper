@@ -1,10 +1,23 @@
 //! Strict structural search over the caller's current checked open buffers.
+use super::actions::MAX_URI_BYTES;
 use crate::tooling::{doc::document_checked, frontend::CheckedSource};
 use serde_json::{Value, json};
 
 const MAX_DOCUMENTS: usize = 32;
 const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+/// Largest serialized search query, in bytes.
+const MAX_QUERY_BYTES: usize = 32_768;
+/// Output held back for the envelope around the per-document results.
+const ENVELOPE_RESERVE_BYTES: usize = 1024;
+/// Output charged per document result beyond its encoding (separators).
+const RESULT_OVERHEAD_BYTES: usize = 8;
+/// Most JSON nodes in a search query.
+const MAX_QUERY_NODES: usize = 8192;
+/// Total string bytes, keys and values, in a search query.
+const MAX_QUERY_STRING_BYTES: usize = 32_768;
+/// Deepest nesting of a search query.
+const MAX_QUERY_DEPTH: usize = 64;
 
 #[derive(Debug)]
 pub(crate) enum SearchError {
@@ -33,7 +46,7 @@ pub(crate) fn signature_search(
     query_budget(query).map_err(SearchError::Query)?;
     // Check size while serializing. The protocol rejects duplicate decoded keys;
     // the leaf reader additionally validates every nested contract field.
-    let bytes = vesper_doc::to_json(query, 32_768).map_err(SearchError::Query)?;
+    let bytes = vesper_doc::to_json(query, MAX_QUERY_BYTES).map_err(SearchError::Query)?;
     let text = std::str::from_utf8(&bytes).map_err(|e| SearchError::Query(e.to_string()))?;
     let limits = vesper_doc::Limits {
         max_output_bytes: MAX_OUTPUT_BYTES,
@@ -43,10 +56,10 @@ pub(crate) fn signature_search(
     // Validate unsupported query contracts even with no open documents.
     vesper_doc::search(&query, &[], limits).map_err(SearchError::Query)?;
     let mut total_source = 0usize;
-    let mut remaining_output = MAX_OUTPUT_BYTES - 1024;
+    let mut remaining_output = MAX_OUTPUT_BYTES - ENVELOPE_RESERVE_BYTES;
     let mut results = Vec::new();
     for (uri, snapshot) in documents {
-        if uri.len() > 4096 {
+        if uri.len() > MAX_URI_BYTES {
             return Err(SearchError::unavailable(
                 None,
                 "signature search URI limit exceeded",
@@ -71,7 +84,7 @@ pub(crate) fn signature_search(
         let encoded = vesper_doc::to_json(&value, remaining_output)
             .map_err(|reason| SearchError::unavailable(Some(uri), reason))?;
         remaining_output = remaining_output
-            .checked_sub(encoded.len() + 8)
+            .checked_sub(encoded.len() + RESULT_OVERHEAD_BYTES)
             .ok_or_else(|| {
                 SearchError::unavailable(None, "signature search output limit exceeded")
             })?;
@@ -91,13 +104,13 @@ pub(crate) fn signature_search(
 // for direct callers too before recursive Serde serialization.
 fn query_budget(value: &Value) -> Result<(), String> {
     let mut pending = vec![(value, 0usize)];
-    let mut nodes = 8192usize;
-    let mut strings = 32_768usize;
+    let mut nodes = MAX_QUERY_NODES;
+    let mut strings = MAX_QUERY_STRING_BYTES;
     while let Some((value, depth)) = pending.pop() {
         nodes = nodes
             .checked_sub(1)
             .ok_or("search query node limit exceeded")?;
-        if depth > 64 {
+        if depth > MAX_QUERY_DEPTH {
             return Err("search query depth limit exceeded".into());
         }
         let children = match value {

@@ -15,6 +15,16 @@ use std::{
 };
 use vesper_span::{ByteSpan, LineIndex, Position, Range};
 
+/// LSP `SymbolKind` values for the declarations navigation reports.
+mod symbol_kind {
+    pub const MODULE: u32 = 2;
+    pub const METHOD: u32 = 6;
+    pub const ENUM: u32 = 10;
+    pub const INTERFACE: u32 = 11;
+    pub const FUNCTION: u32 = 12;
+    pub const STRUCT: u32 = 23;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub max_source_bytes: usize,
@@ -56,26 +66,39 @@ impl fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+/// The largest limits a caller may configure; each configured limit must be
+/// nonzero and at most its field here.
+const CEILING: Limits = Limits {
+    max_source_bytes: 1024 * 1024,
+    max_nodes: 65_536,
+    max_type_work: 65_536,
+    max_depth: 128,
+    max_symbols: 4096,
+    max_documents: 128,
+    max_uri_bytes: 16_384,
+    max_query_bytes: 4096,
+    max_output_bytes: 2 * 1024 * 1024,
+};
 impl Limits {
     fn validate(self) -> Result<(), Error> {
         if self.max_source_bytes == 0
-            || self.max_source_bytes > 1024 * 1024
+            || self.max_source_bytes > CEILING.max_source_bytes
             || self.max_nodes == 0
-            || self.max_nodes > 65_536
+            || self.max_nodes > CEILING.max_nodes
             || self.max_type_work == 0
-            || self.max_type_work > 65_536
+            || self.max_type_work > CEILING.max_type_work
             || self.max_depth == 0
-            || self.max_depth > 128
+            || self.max_depth > CEILING.max_depth
             || self.max_symbols == 0
-            || self.max_symbols > 4096
+            || self.max_symbols > CEILING.max_symbols
             || self.max_documents == 0
-            || self.max_documents > 128
+            || self.max_documents > CEILING.max_documents
             || self.max_uri_bytes == 0
-            || self.max_uri_bytes > 16_384
+            || self.max_uri_bytes > CEILING.max_uri_bytes
             || self.max_query_bytes == 0
-            || self.max_query_bytes > 4096
+            || self.max_query_bytes > CEILING.max_query_bytes
             || self.max_output_bytes == 0
-            || self.max_output_bytes > 2 * 1024 * 1024
+            || self.max_output_bytes > CEILING.max_output_bytes
         {
             Err(Error::InvalidLimits)
         } else {
@@ -262,7 +285,7 @@ impl<'a> Index<'a> {
             return Err(Error::Resource("symbols"));
         }
         let selection = self.name(&span, name)?;
-        if kind == 12 {
+        if kind == symbol_kind::FUNCTION {
             self.globals.insert(name, selection.clone());
         }
         self.declarations.push(Declaration {
@@ -276,30 +299,38 @@ impl<'a> Index<'a> {
     }
     fn item(&mut self, item: &'a Item) -> Result<(), Error> {
         match item {
-            Item::Function(f) => self.declaration(&f.name, f.span.clone(), 12, Some(f))?,
+            Item::Function(f) => {
+                self.declaration(&f.name, f.span.clone(), symbol_kind::FUNCTION, Some(f))?
+            }
             Item::Adt(a) => self.declaration(
                 &a.name,
                 a.span.clone(),
-                if a.is_enum { 10 } else { 23 },
+                if a.is_enum {
+                    symbol_kind::ENUM
+                } else {
+                    symbol_kind::STRUCT
+                },
                 None,
             )?,
             Item::Effect(e) => {
-                self.declaration(&e.name, e.span.clone(), 11, None)?;
+                self.declaration(&e.name, e.span.clone(), symbol_kind::INTERFACE, None)?;
                 for f in &e.ops {
-                    self.declaration(&f.name, f.span.clone(), 6, None)?;
+                    self.declaration(&f.name, f.span.clone(), symbol_kind::METHOD, None)?;
                 }
             }
-            Item::Trait(t) => self.declaration(&t.name, t.span.clone(), 11, None)?,
+            Item::Trait(t) => {
+                self.declaration(&t.name, t.span.clone(), symbol_kind::INTERFACE, None)?
+            }
             Item::Conformance(c) => {
                 if let ConformanceKind::Model { name, .. } = &c.kind {
-                    self.declaration(name, c.span.clone(), 2, None)?;
+                    self.declaration(name, c.span.clone(), symbol_kind::MODULE, None)?;
                 }
             }
             // Methods are not bare globals. Without a source dispatch resolver,
             // their calls deliberately have no definition target.
             Item::Impl { methods, .. } => {
                 for f in methods {
-                    self.declaration(&f.name, f.span.clone(), 6, None)?;
+                    self.declaration(&f.name, f.span.clone(), symbol_kind::METHOD, None)?;
                 }
             }
         }

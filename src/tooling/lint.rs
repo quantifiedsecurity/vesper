@@ -33,6 +33,8 @@ pub struct SourceReport {
     pub policy: PolicyReport,
     pub outcome: PolicyOutcome,
 }
+/// Largest lint configuration file, in bytes (64 KiB).
+pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ConfigProvenance {
