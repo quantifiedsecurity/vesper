@@ -1159,16 +1159,19 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         status: HandshakeStatus,
         now_ns: u64,
     ) -> Result<SlotHandle, WarpError> {
-        if peer.initial_max_streams_bidi > crate::frame::MAX_STREAM_COUNT
-            || peer.initial_max_streams_uni > crate::frame::MAX_STREAM_COUNT
-        {
-            return Err(WarpError::Config("peer stream limits out of range"));
+        match crate::ported::binding::endpoint_insert_conn_check(
+            peer.initial_max_streams_bidi,
+            peer.initial_max_streams_uni,
+            crate::frame::MAX_STREAM_COUNT,
+            local_cid.len() as u64,
+            u64::from(self.config.cid_len),
+        ) {
+            0 => {}
+            1 => return Err(WarpError::Config("peer stream limits out of range")),
+            _ => return Err(WarpError::Config("connection IDs must have cid_len bytes")),
         }
         let streams = StreamSet::new(self.config.role, self.config.streams, peer)
             .map_err(WarpError::Config)?;
-        if local_cid.len() != usize::from(self.config.cid_len) {
-            return Err(WarpError::Config("connection IDs must have cid_len bytes"));
-        }
         let local = ConnectionId::from_slice(local_cid)
             .map_err(|_| WarpError::Config("connection ID too long"))?;
         let peer = ConnectionId::from_slice(peer_cid)
@@ -1183,11 +1186,10 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             peer,
             cc.cwnd_bytes(),
             // Zero disables the idle timeout (as in `touch_idle`).
-            if self.config.idle_timeout_ns == 0 {
-                u64::MAX
-            } else {
-                now_ns.saturating_add(self.config.idle_timeout_ns)
-            },
+            crate::ported::binding::endpoint_initial_idle_deadline(
+                now_ns,
+                self.config.idle_timeout_ns,
+            ),
         );
         let handle = self.table.insert(&local, &state).map_err(|e| {
             WarpError::Shard(match e {
@@ -2088,30 +2090,38 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             return;
         };
         c.life_timer = None;
-        if let Some(deadline) = c.close_deadline_ns
-            && now_ns >= deadline
-        {
-            let error = c.error.unwrap_or(ConnectionError::IdleTimeout);
-            self.free_slot(slot, error, now_ns);
-            return;
-        }
-        if c.error.is_none() && now_ns >= idle {
-            // Closed silently (RFC 9000 §10.1).
-            self.stats.idle_timeouts += 1;
-            self.free_slot(slot, ConnectionError::IdleTimeout, now_ns);
-            return;
-        }
         let pto = c
             .recovery
             .rtt()
             .pto_base_ns()
             .saturating_add(c.recovery.max_ack_delay_ns());
-        if c.error.is_none()
-            && let Some(p) = c.probe
-        {
-            if now_ns >= p.deadline_ns {
-                c.probe = None;
-                if let Some(back) = p.fallback {
+        let action = crate::ported::binding::endpoint_life_timer_action(
+            now_ns,
+            c.close_deadline_ns.is_some(),
+            c.close_deadline_ns.unwrap_or(u64::MAX),
+            c.error.is_some(),
+            idle,
+            c.probe.is_some(),
+            c.probe.map_or(u64::MAX, |p| p.deadline_ns),
+            c.probe.map_or(u64::MAX, |p| p.sent_ns),
+            pto,
+        );
+        match action {
+            1 => {
+                let error = c.error.unwrap_or(ConnectionError::IdleTimeout);
+                self.free_slot(slot, error, now_ns);
+                return;
+            }
+            2 => {
+                // Closed silently (RFC 9000 §10.1).
+                self.stats.idle_timeouts += 1;
+                self.free_slot(slot, ConnectionError::IdleTimeout, now_ns);
+                return;
+            }
+            3 => {
+                if let Some(p) = c.probe.take()
+                    && let Some(back) = p.fallback
+                {
                     // RFC 9000 §9.3.2: back to the last validated path.
                     c.path = Path {
                         remote: back,
@@ -2122,9 +2132,9 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
                 }
                 self.stats.path_failures += 1;
                 self.push_conn_event(ConnectionEvent::PathFailed(slot));
-            } else if now_ns >= p.sent_ns.saturating_add(pto) {
-                self.send_challenge(slot, now_ns);
             }
+            4 => self.send_challenge(slot, now_ns),
+            _ => {}
         }
         self.sync_life(slot, now_ns);
     }
@@ -6486,7 +6496,9 @@ fn local_transport_params(
         stateless_reset_token: reset,
         active_connection_id_limit: u64::from(config.lifecycle.active_connection_id_limit),
         initial_source_connection_id: vesper_warp_tls::ConnectionId::new(local_cid).ok(),
-        max_idle_timeout_ms: config.idle_timeout_ns / NS_PER_MS,
+        max_idle_timeout_ms: crate::ported::binding::endpoint_idle_timeout_ms(
+            config.idle_timeout_ns,
+        ),
         max_udp_payload_size: u64::from(config.max_datagram),
         initial_max_data: config.streams.conn_window,
         initial_max_stream_data_bidi_local: w,
@@ -6688,6 +6700,66 @@ mod tests {
                     }
                 }
             }
+        }
+        for &ns in &[0u64, 999_999, 1_000_000, 30_000_000_000, u64::MAX] {
+            assert_eq!(
+                crate::ported::binding::endpoint_idle_timeout_ms(ns),
+                ns / NS_PER_MS
+            );
+        }
+        for &now in &[0u64, 1000, u64::MAX - 10] {
+            for &idle in &[0u64, 500, u64::MAX] {
+                let expected = if idle == 0 {
+                    u64::MAX
+                } else {
+                    now.saturating_add(idle)
+                };
+                assert_eq!(
+                    crate::ported::binding::endpoint_initial_idle_deadline(now, idle),
+                    expected
+                );
+            }
+        }
+        for &(bidi, uni, cid_len, cfg_len, expected) in &[
+            (10, 10, 8, 8, 0u8),
+            (crate::frame::MAX_STREAM_COUNT + 1, 10, 8, 8, 1),
+            (10, crate::frame::MAX_STREAM_COUNT + 1, 8, 8, 1),
+            (10, 10, 7, 8, 2),
+        ] {
+            assert_eq!(
+                crate::ported::binding::endpoint_insert_conn_check(
+                    bidi,
+                    uni,
+                    crate::frame::MAX_STREAM_COUNT,
+                    cid_len,
+                    cfg_len,
+                ),
+                expected
+            );
+        }
+        for &(now, close_dl, has_err, idle_dl, probe_dl, probe_sent, pto, expected) in &[
+            (100u64, Some(100u64), false, 50, Some(50), 10, 20, 1u8),
+            (100, Some(200), false, 100, Some(50), 10, 20, 2),
+            (100, None, true, 100, Some(50), 10, 20, 0),
+            (100, None, false, 200, Some(100), 10, 20, 3),
+            (100, None, false, 200, Some(150), 80, 20, 4),
+            (100, None, false, 200, Some(150), 90, 20, 0),
+            (100, None, false, 200, None, 0, 20, 0),
+        ] {
+            assert_eq!(
+                crate::ported::binding::endpoint_life_timer_action(
+                    now,
+                    close_dl.is_some(),
+                    close_dl.unwrap_or(u64::MAX),
+                    has_err,
+                    idle_dl,
+                    probe_dl.is_some(),
+                    probe_dl.unwrap_or(u64::MAX),
+                    probe_sent,
+                    pto,
+                ),
+                expected
+            );
         }
     }
 }
