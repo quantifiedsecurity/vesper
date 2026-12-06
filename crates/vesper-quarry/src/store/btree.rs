@@ -41,9 +41,25 @@ const MAX_DEPTH: usize = 32;
 /// Pages a tree may have before `pages` reports it as corrupt.
 const MAX_TREE_PAGES: usize = 1 << 20;
 /// A leaf holding at least 1/3 of its capacity is not underfull.
+#[cfg(test)]
 const LEAF_MIN_FILL_DIVISOR: usize = 3;
 /// An internal node holding at least half the fan-out is not underfull.
+#[cfg(test)]
 const INTERNAL_MIN_FILL_DIVISOR: usize = 2;
+
+fn leaf_sufficient_fill(n: usize, cap: usize) -> bool {
+    crate::port::binding::btree_leaf_sufficient_fill(n as u64, cap as u64)
+}
+
+fn internal_sufficient_fill(keys: usize, fanout: usize) -> bool {
+    crate::port::binding::btree_internal_sufficient_fill(keys as u64, fanout as u64)
+}
+
+fn sibling_pair(i: usize, parent_keys: usize) -> (usize, usize) {
+    let mut pair = [0u64; 2];
+    crate::port::binding::btree_sibling_pair(i as u64, parent_keys as u64, &mut pair);
+    (pair[0] as usize, pair[1] as usize)
+}
 
 fn tree_corrupt(what: &str) -> StoreError {
     corrupt(format!("B+Tree: {what}"))
@@ -244,7 +260,7 @@ pub(crate) fn remove(
         return Ok((root, true));
     }
     let cap = max_capacity(types).min(cfg.leaf_max);
-    if n > 0 && LEAF_MIN_FILL_DIVISOR * n >= cap {
+    if leaf_sufficient_fill(n, cap) {
         return Ok((root, true));
     }
     let root = rebalance_leaf(p, cfg, types, root, path, leaf, n)?;
@@ -279,7 +295,7 @@ fn rebalance_leaf(
         p.free(leaf)?;
         return remove_child_up(p, cfg, types, root, path);
     }
-    let (li, ri) = if i < pc { (i, i + 1) } else { (i - 1, i) };
+    let (li, ri) = sibling_pair(i, pc);
     let (lid, rid) = {
         let b = p.page(pid)?;
         (child(b, li), child(b, ri))
@@ -362,7 +378,7 @@ fn fix_internal(
             return Ok(root);
         }
         let cx = count(p.page(x)?);
-        if cx > 0 && INTERNAL_MIN_FILL_DIVISOR * cx >= cfg.fanout {
+        if internal_sufficient_fill(cx, cfg.fanout) {
             return Ok(root);
         }
         let (g, gi) = path[depth - 1];
@@ -370,7 +386,7 @@ fn fix_internal(
         if gc == 0 {
             return Ok(root);
         }
-        let (li, ri) = if gi < gc { (gi, gi + 1) } else { (gi - 1, gi) };
+        let (li, ri) = sibling_pair(gi, gc);
         let (a, b, sep) = {
             let gb = p.page(g)?;
             (child(gb, li), child(gb, ri), internal_key(gb, li))
@@ -933,6 +949,96 @@ mod tests {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "btree::split_candidates port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    fn leaf_sufficient_fill_reference(n: usize, cap: usize) -> bool {
+        n > 0 && LEAF_MIN_FILL_DIVISOR * n >= cap
+    }
+
+    fn internal_sufficient_fill_reference(keys: usize, fanout: usize) -> bool {
+        keys > 0 && INTERNAL_MIN_FILL_DIVISOR * keys >= fanout
+    }
+
+    fn sibling_pair_reference(i: usize, parent_keys: usize) -> (usize, usize) {
+        if i < parent_keys {
+            (i, i + 1)
+        } else {
+            (i - 1, i)
+        }
+    }
+
+    #[test]
+    fn vesper_rebalance_helpers_match_reference() {
+        let mut seed = 0x6743_b41a_ce01_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for case in 0..300 {
+            let n = (next() % 128) as usize;
+            let cap = 1 + (next() % 128) as usize;
+            assert_eq!(
+                leaf_sufficient_fill(n, cap),
+                leaf_sufficient_fill_reference(n, cap),
+                "leaf fill case {case}"
+            );
+            let keys = (next() % 128) as usize;
+            let fanout = 3 + (next() % 128) as usize;
+            assert_eq!(
+                internal_sufficient_fill(keys, fanout),
+                internal_sufficient_fill_reference(keys, fanout),
+                "internal fill case {case}"
+            );
+            let parent_keys = 1 + (next() % 64) as usize;
+            let idx = (next() % (parent_keys as u64 + 1)) as usize;
+            assert_eq!(
+                sibling_pair(idx, parent_keys),
+                sibling_pair_reference(idx, parent_keys),
+                "sibling pair case {case}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_rebalance_helpers() {
+        const ITERS: usize = 50000;
+        const EPOCHS: usize = 15;
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let a = leaf_sufficient_fill(std::hint::black_box(12), std::hint::black_box(36));
+            let b = internal_sufficient_fill(std::hint::black_box(4), std::hint::black_box(9));
+            let c = sibling_pair(std::hint::black_box(3), std::hint::black_box(5));
+            std::hint::black_box((a, b, c));
+        };
+        let rust = || {
+            let a =
+                leaf_sufficient_fill_reference(std::hint::black_box(12), std::hint::black_box(36));
+            let b = internal_sufficient_fill_reference(
+                std::hint::black_box(4),
+                std::hint::black_box(9),
+            );
+            let c = sibling_pair_reference(std::hint::black_box(3), std::hint::black_box(5));
+            std::hint::black_box((a, b, c));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "btree::rebalance_helpers port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
