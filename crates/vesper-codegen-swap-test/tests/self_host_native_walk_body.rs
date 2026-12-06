@@ -14162,6 +14162,39 @@ fn vesper_three_guard_never_locals_match() {
     });
 }
 
+const SATURATING_MUL_SOURCE: &str = "
+fn mul_u8(a: u8, b: u8) -> u8 { a *| b }
+fn mul_i32(a: i32, b: i32) -> i32 { a *| b }
+fn mul_u64(a: u64, b: u64) -> u64 { a *| b }
+fn mul_i64(a: i64, b: i64) -> i64 { a *| b }
+fn mul_u128(a: u128, b: u128) -> u128 { a *| b }
+fn mul_i128(a: i128, b: i128) -> i128 { a *| b }
+fn main() -> i64 {
+    let x = mul_u8(20, 20);
+    let y = mul_i32(100000, 100000);
+    let z = mul_u64(10000000000, 10000000000);
+    let w = mul_u128(1, 2);
+    let v = mul_i128(-1, 2);
+    if x == 255 && y == 2147483647 && z == 18446744073709551615 && w == 2 && v == -2 {
+        mul_i64(10000000000, 10000000000)
+    } else {
+        0
+    }
+}
+";
+
+#[test]
+fn vesper_saturating_multiply_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(SATURATING_MUL_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let total = both("saturating_mul", &checked.world, true);
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 const BODY_COST_STEP_MULTIPLIER: usize = 4;
 const BODY_COST_WORKLOAD: &str = "codegen-body";
 const BODY_COST_ENTRY: &str = "main";
