@@ -50,7 +50,7 @@ fn decode_at(world: &World, ty: &Type, json: &Json, depth: usize) -> Result<Valu
     match ty {
         Type::Tuple(items) => {
             let values = json.as_array().ok_or_else(mismatch)?;
-            if values.len() != items.len() {
+            if !crate::port::sim_valid_arity(items.len() as u64, values.len() as u64) {
                 return Err(mismatch());
             }
             items
@@ -198,12 +198,16 @@ fn encode_at(world: &World, ty: &Type, value: &Value, depth: usize) -> Result<Js
         };
     }
     match (ty, value) {
-        (Type::Tuple(items), Value::Tuple(values)) if items.len() == values.len() => items
-            .iter()
-            .zip(values)
-            .map(|(t, v)| encode_at(world, t, v, depth + 1))
-            .collect::<Result<_, _>>()
-            .map(Json::Array),
+        (Type::Tuple(items), Value::Tuple(values))
+            if crate::port::sim_valid_arity(items.len() as u64, values.len() as u64) =>
+        {
+            items
+                .iter()
+                .zip(values)
+                .map(|(t, v)| encode_at(world, t, v, depth + 1))
+                .collect::<Result<_, _>>()
+                .map(Json::Array)
+        }
         (Type::Named(name, args), value) => match (name.as_str(), value) {
             ("u8", Value::UInt(n, u8::BITS))
             | ("u32", Value::UInt(n, u32::BITS))

@@ -391,7 +391,7 @@ impl<'w> RunResult<'w> {
     /// Drive budget exits to completion; any other result is returned. A zero
     /// budget makes no progress, so the result is returned unchanged.
     pub fn finish(self, steps_per_call: u64) -> Self {
-        if steps_per_call == 0 {
+        if !crate::port::sim_can_finish_steps(steps_per_call) {
             return self;
         }
         let mut result = self;
@@ -1546,6 +1546,17 @@ mod tests {
                 crate::port::sim_run_step_gate(steps, max_steps, dispatches, max_dispatches),
                 rust_code,
                 "steps={steps}, max_steps={max_steps}, dispatches={dispatches}, max_dispatches={max_dispatches}"
+            );
+        }
+    }
+
+    #[test]
+    fn can_finish_steps_matches_rust() {
+        for n in [0u64, 1, 10, u64::MAX] {
+            assert_eq!(
+                crate::port::sim_can_finish_steps(n),
+                n > 0,
+                "steps_per_call={n}"
             );
         }
     }

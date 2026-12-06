@@ -1003,7 +1003,7 @@ fn task_plan(
             }
         }
     }
-    if function.params.len() != task.arguments.len() {
+    if !crate::port::sim_valid_arity(function.params.len() as u64, task.arguments.len() as u64) {
         return Err(context(format!(
             "{} takes {} arguments",
             task.entry,
@@ -1039,7 +1039,7 @@ fn task_plan(
                     entry.effect, entry.operation
                 ))
             })?;
-        if entry.arguments.len() != bound.params.len() {
+        if !crate::port::sim_valid_arity(bound.params.len() as u64, entry.arguments.len() as u64) {
             return Err(context("argument count differs from the signature".into()));
         }
         let mut arguments = vec![];
@@ -1341,6 +1341,17 @@ mod tests {
                 crate::port::sim_valid_scenario_format(fmt),
                 fmt == SCENARIO_FORMAT,
                 "format={fmt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn arity_matches_rust() {
+        for (expected, actual) in [(0u64, 0u64), (0, 1), (3, 3), (3, 4), (u64::MAX, u64::MAX)] {
+            assert_eq!(
+                crate::port::sim_valid_arity(expected, actual),
+                actual == expected,
+                "expected={expected}, actual={actual}"
             );
         }
     }

@@ -896,7 +896,9 @@ pub(crate) fn validate(
             }
             Fault::Partition { network, a, b } | Fault::Heal { network, a, b } => {
                 let known = addresses.get(network.as_str());
-                if !known.is_some_and(|k| k.contains(a) && k.contains(b)) || a == b {
+                if !known.is_some_and(|k| k.contains(a) && k.contains(b))
+                    || !crate::port::sim_valid_partition_pair(*a, *b)
+                {
                     return fail(format!(
                         "partition {a}<->{b} names an unknown network or endpoint"
                     ));
@@ -1097,6 +1099,17 @@ mod tests {
                 crate::port::sim_valid_log_name(name),
                 !name.is_empty(),
                 "name={name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn partition_pair_matches_rust() {
+        for (a, b) in [(0u64, 0u64), (0, 1), (1, 0), (u64::MAX, u64::MAX)] {
+            assert_eq!(
+                crate::port::sim_valid_partition_pair(a, b),
+                a != b,
+                "a={a}, b={b}"
             );
         }
     }
