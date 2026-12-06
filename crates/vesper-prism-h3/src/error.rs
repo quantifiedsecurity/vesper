@@ -71,26 +71,20 @@ impl Code {
     /// The HTTP/3 code that carries WebTransport application error `n` on
     /// RESET_STREAM and STOP_SENDING (draft-ietf-webtrans-http3 §4.4):
     /// `first + n + floor(n / 0x1e)`, skipping the reserved grease codes.
-    pub const fn webtransport(n: u32) -> Self {
-        let n = n as u64;
-        Self(Self::WT_APPLICATION_FIRST + n + n / 0x1e)
+    pub fn webtransport(n: u32) -> Self {
+        Self(crate::qpack::port::binding::h3_code_webtransport(n))
     }
 
     /// The WebTransport application error a code carries, if it is in the
     /// WebTransport range and not a reserved code.
-    pub const fn webtransport_code(self) -> Option<u32> {
-        let last = Self::webtransport(u32::MAX).0;
-        if self.0 < Self::WT_APPLICATION_FIRST || self.0 > last || self.is_reserved() {
-            return None;
-        }
-        let shifted = self.0 - Self::WT_APPLICATION_FIRST;
-        Some((shifted - shifted / crate::frame::GREASE_STEP) as u32)
+    pub fn webtransport_code(self) -> Option<u32> {
+        let raw = crate::qpack::port::binding::h3_code_webtransport_decode(self.0);
+        u32::try_from(raw).ok()
     }
 
     /// Reserved "grease" codes `0x1f * N + 0x21` (RFC 9114 §8.1).
-    pub const fn is_reserved(self) -> bool {
-        use crate::frame::{GREASE_BASE, GREASE_STEP};
-        self.0 >= GREASE_BASE && (self.0 - GREASE_BASE).is_multiple_of(GREASE_STEP)
+    pub fn is_reserved(self) -> bool {
+        crate::qpack::port::binding::h3_code_is_reserved(self.0)
     }
 }
 
