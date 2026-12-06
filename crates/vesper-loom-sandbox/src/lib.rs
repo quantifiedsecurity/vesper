@@ -32,6 +32,12 @@
 //! # Ok::<(), vesper_loom_sandbox::SandboxError>(())
 //! ```
 
+#[cfg(vesper_port)]
+#[rustfmt::skip]
+#[allow(unsafe_code, missing_docs, dead_code)]
+#[path = "../port/binding.rs"]
+mod binding;
+
 mod artifact;
 mod fs_determinism;
 mod host;

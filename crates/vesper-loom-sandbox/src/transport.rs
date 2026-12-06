@@ -204,9 +204,94 @@ pub enum PackedTable {
     DiagnosticText,
 }
 
+#[cfg(vesper_port)]
+const TOK_OTHER: u64 = 0;
+#[cfg(vesper_port)]
+const TOK_OPEN_PAREN: u64 = 1;
+#[cfg(vesper_port)]
+const TOK_OPEN_BRACKET: u64 = 2;
+#[cfg(vesper_port)]
+const TOK_OPEN_BRACE: u64 = 3;
+#[cfg(vesper_port)]
+const TOK_CLOSE_PAREN: u64 = 4;
+#[cfg(vesper_port)]
+const TOK_CLOSE_BRACKET: u64 = 5;
+#[cfg(vesper_port)]
+const TOK_CLOSE_BRACE: u64 = 6;
+
+#[cfg(vesper_port)]
+const TV_OK: u8 = 0;
+#[cfg(vesper_port)]
+const TV_TOO_MANY_TOKENS: u8 = 1;
+#[cfg(vesper_port)]
+const TV_TOO_MANY_SCOPES: u8 = 2;
+#[cfg(vesper_port)]
+const TV_UNBALANCED_DELIMITERS: u8 = 3;
+#[cfg(vesper_port)]
+const TV_TOO_MANY_SCOPES_TOTAL: u8 = 4;
+#[cfg(vesper_port)]
+const TV_TOO_MUCH_TEXT: u8 = 5;
+
+#[cfg(vesper_port)]
+fn token_kind_code(kind: TokenKind) -> u64 {
+    match kind {
+        TokenKind::Open(Delimiter::Paren) => TOK_OPEN_PAREN,
+        TokenKind::Open(Delimiter::Bracket) => TOK_OPEN_BRACKET,
+        TokenKind::Open(Delimiter::Brace) => TOK_OPEN_BRACE,
+        TokenKind::Close(Delimiter::Paren) => TOK_CLOSE_PAREN,
+        TokenKind::Close(Delimiter::Bracket) => TOK_CLOSE_BRACKET,
+        TokenKind::Close(Delimiter::Brace) => TOK_CLOSE_BRACE,
+        TokenKind::Ident | TokenKind::Punct | TokenKind::IntLiteral | TokenKind::StringLiteral => {
+            TOK_OTHER
+        }
+    }
+}
+
 impl TransportLimits {
     /// Checks a token stream: sizes and balanced, correctly nested delimiters.
+    #[cfg(vesper_port)]
     pub fn check_tokens(&self, tokens: &[Token]) -> Result<(), TransportViolation> {
+        let mut words = Vec::with_capacity(tokens.len() * 3);
+        for t in tokens {
+            words.push(token_kind_code(t.kind));
+            words.push(t.text.len() as u64);
+            words.push(t.scopes.len() as u64);
+        }
+        let (code, a, b) = crate::binding::transport_check_tokens(
+            &words,
+            self.max_tokens as u64,
+            self.max_scopes_per_token as u64,
+            self.max_total_scopes as u64,
+            self.max_text_bytes as u64,
+        );
+        match code {
+            TV_OK => Ok(()),
+            TV_TOO_MANY_TOKENS => Err(TransportViolation::TooManyTokens {
+                count: a as usize,
+                limit: self.max_tokens,
+            }),
+            TV_TOO_MANY_SCOPES => Err(TransportViolation::TooManyScopes {
+                token: a as usize,
+                count: b as usize,
+                limit: self.max_scopes_per_token,
+            }),
+            TV_UNBALANCED_DELIMITERS => {
+                Err(TransportViolation::UnbalancedDelimiters { token: a as usize })
+            }
+            TV_TOO_MANY_SCOPES_TOTAL => Err(TransportViolation::TooManyScopesTotal {
+                count: a as usize,
+                limit: self.max_total_scopes,
+            }),
+            TV_TOO_MUCH_TEXT => Err(TransportViolation::TooMuchText {
+                bytes: a as usize,
+                limit: self.max_text_bytes,
+            }),
+            other => panic!("unexpected transport violation code {other}"),
+        }
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    pub fn check_tokens_ref(&self, tokens: &[Token]) -> Result<(), TransportViolation> {
         if tokens.len() > self.max_tokens {
             return Err(TransportViolation::TooManyTokens {
                 count: tokens.len(),
@@ -252,6 +337,12 @@ impl TransportLimits {
             });
         }
         Ok(())
+    }
+
+    /// Checks a token stream: sizes and balanced, correctly nested delimiters.
+    #[cfg(not(vesper_port))]
+    pub fn check_tokens(&self, tokens: &[Token]) -> Result<(), TransportViolation> {
+        self.check_tokens_ref(tokens)
     }
 
     pub fn check_invocation(&self, inv: &Invocation) -> Result<(), TransportViolation> {
@@ -399,5 +490,113 @@ mod tests {
     fn wit_source_declares_versioned_package() {
         assert!(WIT_SOURCE.contains(&format!("package {WIT_PACKAGE};")));
         assert!(STEP_INTERFACE.starts_with("vesper:sandbox/step@"));
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
+    fn check_tokens_matches_rust_reference() {
+        const DIFF_CASES: usize = 2_000;
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || -> u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        let kinds = [
+            TokenKind::Ident,
+            TokenKind::Punct,
+            TokenKind::IntLiteral,
+            TokenKind::StringLiteral,
+            TokenKind::Open(Delimiter::Paren),
+            TokenKind::Open(Delimiter::Bracket),
+            TokenKind::Open(Delimiter::Brace),
+            TokenKind::Close(Delimiter::Paren),
+            TokenKind::Close(Delimiter::Bracket),
+            TokenKind::Close(Delimiter::Brace),
+        ];
+        for i in 0..DIFF_CASES {
+            let len = (next() % 24) as usize;
+            let mut tokens = Vec::with_capacity(len);
+            for _ in 0..len {
+                let kind = kinds[(next() % kinds.len() as u64) as usize];
+                let tlen = (next() % 12) as usize;
+                let slen = (next() % 5) as usize;
+                tokens.push(Token {
+                    kind,
+                    text: "x".repeat(tlen),
+                    span: Span {
+                        file: 0,
+                        start: 0,
+                        end: tlen as u32,
+                    },
+                    scopes: vec![1; slen],
+                    pre_resolved: None,
+                });
+            }
+            let limits = TransportLimits {
+                max_tokens: 16 + (i % 12),
+                max_scopes_per_token: 3 + (i % 3),
+                max_total_scopes: 16 + (i % 32),
+                max_text_bytes: 64 + (i % 128),
+                max_diagnostics: 8,
+            };
+            assert_eq!(
+                limits.check_tokens(&tokens),
+                limits.check_tokens_ref(&tokens),
+                "case {i}"
+            );
+        }
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
+    #[ignore]
+    fn abba_transport_check_tokens() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ROUNDS: usize = 40;
+        const ITERS: usize = 500;
+        let mut tokens = Vec::new();
+        for _ in 0..20 {
+            tokens.push(tok(TokenKind::Open(Delimiter::Paren)));
+            tokens.push(tok(TokenKind::Open(Delimiter::Bracket)));
+            tokens.push(tok(TokenKind::Ident));
+            tokens.push(tok(TokenKind::Close(Delimiter::Bracket)));
+            tokens.push(tok(TokenKind::Close(Delimiter::Paren)));
+        }
+        let limits = TransportLimits::default();
+        let mut ratios = Vec::with_capacity(ROUNDS * 2);
+        for _ in 0..ROUNDS {
+            let t0 = Instant::now();
+            for _ in 0..ITERS {
+                black_box(limits.check_tokens(black_box(&tokens)).unwrap());
+            }
+            let a1 = t0.elapsed().as_nanos().max(1) as f64;
+            let t1 = Instant::now();
+            for _ in 0..ITERS {
+                black_box(limits.check_tokens_ref(black_box(&tokens)).unwrap());
+            }
+            let b1 = t1.elapsed().as_nanos().max(1) as f64;
+            ratios.push(a1 / b1);
+
+            let t2 = Instant::now();
+            for _ in 0..ITERS {
+                black_box(limits.check_tokens_ref(black_box(&tokens)).unwrap());
+            }
+            let b2 = t2.elapsed().as_nanos().max(1) as f64;
+            let t3 = Instant::now();
+            for _ in 0..ITERS {
+                black_box(limits.check_tokens(black_box(&tokens)).unwrap());
+            }
+            let a2 = t3.elapsed().as_nanos().max(1) as f64;
+            ratios.push(a2 / b2);
+        }
+        ratios.sort_by(f64::total_cmp);
+        let n = ratios.len();
+        eprintln!(
+            "transport_check_tokens port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[n / 2],
+            ratios[(n * 25) / 1000],
+            ratios[(n * 975) / 1000]
+        );
     }
 }

@@ -133,6 +133,29 @@ pub(crate) struct ValidatedLayout {
     pub output_dir: PathBuf,
 }
 
+/// Resource limit validation codes returned by `policy_validate_limits`.
+#[cfg(vesper_port)]
+const LIMIT_OK: u8 = 0;
+#[cfg(vesper_port)]
+const LIMIT_ZERO_FUEL: u8 = 1;
+#[cfg(vesper_port)]
+const LIMIT_ZERO_MEMORY: u8 = 2;
+#[cfg(vesper_port)]
+const LIMIT_ZERO_INSTANCES: u8 = 3;
+#[cfg(vesper_port)]
+const LIMIT_ZERO_BACKSTOP: u8 = 4;
+
+/// Guest path validation codes returned by `policy_validate_guest_path`.
+#[cfg(vesper_port)]
+const PATH_OK: u8 = 0;
+#[cfg(vesper_port)]
+const PATH_NOT_ABSOLUTE: u8 = 1;
+#[cfg(vesper_port)]
+const PATH_IS_ROOT: u8 = 2;
+#[cfg(vesper_port)]
+const PATH_NOT_NORMALIZED: u8 = 3;
+
+#[cfg(any(not(vesper_port), test))]
 fn guest_components(path: &str) -> Result<Vec<&str>, ConfigError> {
     if !path.starts_with('/') {
         return Err(ConfigError::GuestPathNotAbsolute {
@@ -154,6 +177,7 @@ fn guest_components(path: &str) -> Result<Vec<&str>, ConfigError> {
     Ok(parts)
 }
 
+#[cfg(any(not(vesper_port), test))]
 fn is_prefix(a: &[&str], b: &[&str]) -> bool {
     a.len() <= b.len() && a.iter().zip(b).all(|(x, y)| x == y)
 }
@@ -174,44 +198,134 @@ fn canonical_dir(path: &Path) -> Result<PathBuf, ConfigError> {
 impl StepConfig {
     pub(crate) fn validate(&self) -> Result<ValidatedLayout, ConfigError> {
         let l = &self.limits;
-        for (field, zero) in [
-            ("fuel", l.fuel == 0),
-            ("max_memory_bytes", l.max_memory_bytes == 0),
-            ("max_instances", l.max_instances == 0),
-            ("wall_clock_backstop", l.wall_clock_backstop.is_zero()),
-        ] {
-            if zero {
-                return Err(ConfigError::ZeroLimit {
-                    field: field.to_owned(),
-                });
+        #[cfg(vesper_port)]
+        {
+            match crate::binding::policy_validate_limits(
+                l.fuel,
+                l.max_memory_bytes as u64,
+                l.max_instances as u64,
+                l.wall_clock_backstop.is_zero(),
+            ) {
+                LIMIT_OK => {}
+                LIMIT_ZERO_FUEL => {
+                    return Err(ConfigError::ZeroLimit {
+                        field: "fuel".to_owned(),
+                    });
+                }
+                LIMIT_ZERO_MEMORY => {
+                    return Err(ConfigError::ZeroLimit {
+                        field: "max_memory_bytes".to_owned(),
+                    });
+                }
+                LIMIT_ZERO_INSTANCES => {
+                    return Err(ConfigError::ZeroLimit {
+                        field: "max_instances".to_owned(),
+                    });
+                }
+                LIMIT_ZERO_BACKSTOP => {
+                    return Err(ConfigError::ZeroLimit {
+                        field: "wall_clock_backstop".to_owned(),
+                    });
+                }
+                other => panic!("unexpected limit validation code {other}"),
+            }
+            match crate::binding::policy_validate_guest_path(OUTPUT_GUEST_PATH) {
+                PATH_OK => {}
+                PATH_NOT_ABSOLUTE => {
+                    return Err(ConfigError::GuestPathNotAbsolute {
+                        guest_path: OUTPUT_GUEST_PATH.to_owned(),
+                    });
+                }
+                PATH_IS_ROOT => return Err(ConfigError::GuestPathIsRoot),
+                PATH_NOT_NORMALIZED => {
+                    return Err(ConfigError::GuestPathNotNormalized {
+                        guest_path: OUTPUT_GUEST_PATH.to_owned(),
+                    });
+                }
+                other => panic!("unexpected guest path code {other}"),
+            }
+            let mut guest_paths: Vec<&str> = Vec::new();
+            for m in &self.inputs {
+                match crate::binding::policy_validate_guest_path(&m.guest_path) {
+                    PATH_OK => {}
+                    PATH_NOT_ABSOLUTE => {
+                        return Err(ConfigError::GuestPathNotAbsolute {
+                            guest_path: m.guest_path.clone(),
+                        });
+                    }
+                    PATH_IS_ROOT => return Err(ConfigError::GuestPathIsRoot),
+                    PATH_NOT_NORMALIZED => {
+                        return Err(ConfigError::GuestPathNotNormalized {
+                            guest_path: m.guest_path.clone(),
+                        });
+                    }
+                    other => panic!("unexpected guest path code {other}"),
+                }
+                if crate::binding::policy_is_prefix(&m.guest_path, OUTPUT_GUEST_PATH)
+                    || crate::binding::policy_is_prefix(OUTPUT_GUEST_PATH, &m.guest_path)
+                {
+                    return Err(ConfigError::GuestPathOverlapsOutput {
+                        guest_path: m.guest_path.clone(),
+                    });
+                }
+                for other in &guest_paths {
+                    if crate::binding::policy_is_prefix(other, &m.guest_path) {
+                        return Err(ConfigError::GuestPathsNested {
+                            outer: (*other).to_owned(),
+                            inner: m.guest_path.clone(),
+                        });
+                    }
+                    if crate::binding::policy_is_prefix(&m.guest_path, other) {
+                        return Err(ConfigError::GuestPathsNested {
+                            outer: m.guest_path.clone(),
+                            inner: (*other).to_owned(),
+                        });
+                    }
+                }
+                guest_paths.push(&m.guest_path);
             }
         }
+        #[cfg(not(vesper_port))]
+        {
+            for (field, zero) in [
+                ("fuel", l.fuel == 0),
+                ("max_memory_bytes", l.max_memory_bytes == 0),
+                ("max_instances", l.max_instances == 0),
+                ("wall_clock_backstop", l.wall_clock_backstop.is_zero()),
+            ] {
+                if zero {
+                    return Err(ConfigError::ZeroLimit {
+                        field: field.to_owned(),
+                    });
+                }
+            }
 
-        let out_parts = guest_components(OUTPUT_GUEST_PATH)?;
-        let mut guest_parts = Vec::new();
-        for m in &self.inputs {
-            let parts = guest_components(&m.guest_path)?;
-            if is_prefix(&parts, &out_parts) || is_prefix(&out_parts, &parts) {
-                return Err(ConfigError::GuestPathOverlapsOutput {
-                    guest_path: m.guest_path.clone(),
-                });
-            }
-            for (other, other_parts) in &guest_parts {
-                let (other, other_parts): (&String, &Vec<&str>) = (other, other_parts);
-                if is_prefix(other_parts, &parts) {
-                    return Err(ConfigError::GuestPathsNested {
-                        outer: other.clone(),
-                        inner: m.guest_path.clone(),
+            let out_parts = guest_components(OUTPUT_GUEST_PATH)?;
+            let mut guest_parts = Vec::new();
+            for m in &self.inputs {
+                let parts = guest_components(&m.guest_path)?;
+                if is_prefix(&parts, &out_parts) || is_prefix(&out_parts, &parts) {
+                    return Err(ConfigError::GuestPathOverlapsOutput {
+                        guest_path: m.guest_path.clone(),
                     });
                 }
-                if is_prefix(&parts, other_parts) {
-                    return Err(ConfigError::GuestPathsNested {
-                        outer: m.guest_path.clone(),
-                        inner: other.clone(),
-                    });
+                for (other, other_parts) in &guest_parts {
+                    let (other, other_parts): (&String, &Vec<&str>) = (other, other_parts);
+                    if is_prefix(other_parts, &parts) {
+                        return Err(ConfigError::GuestPathsNested {
+                            outer: other.clone(),
+                            inner: m.guest_path.clone(),
+                        });
+                    }
+                    if is_prefix(&parts, other_parts) {
+                        return Err(ConfigError::GuestPathsNested {
+                            outer: m.guest_path.clone(),
+                            inner: other.clone(),
+                        });
+                    }
                 }
+                guest_parts.push((m.guest_path.clone(), parts));
             }
-            guest_parts.push((m.guest_path.clone(), parts));
         }
 
         let output_dir = canonical_dir(&self.output_dir)?;
@@ -356,6 +470,115 @@ mod tests {
             ConfigError::ZeroLimit {
                 field: "fuel".into()
             }
+        );
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
+    fn policy_matches_rust_reference() {
+        let paths = [
+            "",
+            "rel/path",
+            "/",
+            "//",
+            "/in/",
+            "/in//a",
+            "/.",
+            "/..",
+            "/in/./a",
+            "/in/../a",
+            "/in/...",
+            "/in/a\\b",
+            "/in/a\0b",
+            "/in",
+            "/in/proto",
+            "/input",
+            "/out",
+            "/out/sub",
+        ];
+        for &p in &paths {
+            let ref_code = match guest_components(p) {
+                Ok(_) => PATH_OK,
+                Err(ConfigError::GuestPathNotAbsolute { .. }) => PATH_NOT_ABSOLUTE,
+                Err(ConfigError::GuestPathIsRoot) => PATH_IS_ROOT,
+                Err(ConfigError::GuestPathNotNormalized { .. }) => PATH_NOT_NORMALIZED,
+                other => panic!("unexpected err {other:?}"),
+            };
+            assert_eq!(
+                crate::binding::policy_validate_guest_path(p),
+                ref_code,
+                "path {p:?}"
+            );
+        }
+
+        let valid: Vec<&str> = paths
+            .iter()
+            .copied()
+            .filter(|p| guest_components(p).is_ok())
+            .collect();
+        for &a in &valid {
+            let pa = guest_components(a).unwrap();
+            for &b in &valid {
+                let pb = guest_components(b).unwrap();
+                assert_eq!(
+                    crate::binding::policy_is_prefix(a, b),
+                    is_prefix(&pa, &pb),
+                    "prefix {a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
+    #[ignore]
+    fn abba_policy() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ROUNDS: usize = 40;
+        const ITERS: usize = 2_000;
+        let paths = ["/in/proto/v1", "/in/proto/v2", "/in/assets", "/out/build"];
+        let mut ratios = Vec::with_capacity(ROUNDS * 2);
+        for _ in 0..ROUNDS {
+            let t0 = Instant::now();
+            for _ in 0..ITERS {
+                for &p in &paths {
+                    black_box(crate::binding::policy_validate_guest_path(black_box(p)));
+                }
+            }
+            let a1 = t0.elapsed().as_nanos().max(1) as f64;
+            let t1 = Instant::now();
+            for _ in 0..ITERS {
+                for &p in &paths {
+                    black_box(guest_components(black_box(p)).is_ok());
+                }
+            }
+            let b1 = t1.elapsed().as_nanos().max(1) as f64;
+            ratios.push(a1 / b1);
+
+            let t2 = Instant::now();
+            for _ in 0..ITERS {
+                for &p in &paths {
+                    black_box(guest_components(black_box(p)).is_ok());
+                }
+            }
+            let b2 = t2.elapsed().as_nanos().max(1) as f64;
+            let t3 = Instant::now();
+            for _ in 0..ITERS {
+                for &p in &paths {
+                    black_box(crate::binding::policy_validate_guest_path(black_box(p)));
+                }
+            }
+            let a2 = t3.elapsed().as_nanos().max(1) as f64;
+            ratios.push(a2 / b2);
+        }
+        ratios.sort_by(f64::total_cmp);
+        let n = ratios.len();
+        eprintln!(
+            "policy_validate_guest_path port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[n / 2],
+            ratios[(n * 25) / 1000],
+            ratios[(n * 975) / 1000]
         );
     }
 }

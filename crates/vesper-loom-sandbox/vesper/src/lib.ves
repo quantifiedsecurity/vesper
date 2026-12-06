@@ -1,0 +1,202 @@
+// @vesper/loom-sandbox: Vesper port of vesper-loom-sandbox's pure-logic
+// policy validation and transport token stream checking.
+
+const U64_MAX: u64 = 18446744073709551615;
+
+// ASCII byte constants for guest path validation.
+const BYTE_NUL: u8 = 0;
+const BYTE_DOT: u8 = 46;
+const BYTE_SLASH: u8 = 47;
+const BYTE_BACKSLASH: u8 = 92;
+
+// Resource limit validation codes.
+const LIMIT_OK: u8 = 0;
+const LIMIT_ZERO_FUEL: u8 = 1;
+const LIMIT_ZERO_MEMORY: u8 = 2;
+const LIMIT_ZERO_INSTANCES: u8 = 3;
+const LIMIT_ZERO_BACKSTOP: u8 = 4;
+
+// Guest path validation codes.
+const PATH_OK: u8 = 0;
+const PATH_NOT_ABSOLUTE: u8 = 1;
+const PATH_IS_ROOT: u8 = 2;
+const PATH_NOT_NORMALIZED: u8 = 3;
+
+// Transport token kind codes.
+const TOK_OTHER: u64 = 0;
+const TOK_OPEN_PAREN: u64 = 1;
+const TOK_OPEN_BRACKET: u64 = 2;
+const TOK_OPEN_BRACE: u64 = 3;
+const TOK_CLOSE_PAREN: u64 = 4;
+const TOK_CLOSE_BRACKET: u64 = 5;
+const TOK_CLOSE_BRACE: u64 = 6;
+
+const DELIM_PAREN: u64 = 0;
+const DELIM_BRACKET: u64 = 1;
+const DELIM_BRACE: u64 = 2;
+const TOKEN_WORDS: u64 = 3;
+
+// Transport violation codes.
+const TV_OK: u8 = 0;
+const TV_TOO_MANY_TOKENS: u8 = 1;
+const TV_TOO_MANY_SCOPES: u8 = 2;
+const TV_UNBALANCED_DELIMITERS: u8 = 3;
+const TV_TOO_MANY_SCOPES_TOTAL: u8 = 4;
+const TV_TOO_MUCH_TEXT: u8 = 5;
+
+fn byte_at(in bytes: Slice[u8], idx: u64) -> u8 {
+    match bytes.try_get(idx) {
+        Option::Some(b) => b,
+        Option::None => 0,
+    }
+}
+
+fn word_at(in words: Slice[u64], idx: u64) -> u64 {
+    match words.try_get(idx) {
+        Option::Some(w) => w,
+        Option::None => 0,
+    }
+}
+
+fn sat_add(a: u64, b: u64) -> u64 {
+    if a > wrapping_sub(U64_MAX, b) {
+        U64_MAX
+    } else {
+        wrapping_add(a, b)
+    }
+}
+
+pub fn policy_validate_limits(
+    fuel: u64,
+    max_memory_bytes: u64,
+    max_instances: u64,
+    backstop_is_zero: bool
+) -> u8 {
+    if fuel == 0 {
+        LIMIT_ZERO_FUEL
+    } else if max_memory_bytes == 0 {
+        LIMIT_ZERO_MEMORY
+    } else if max_instances == 0 {
+        LIMIT_ZERO_INSTANCES
+    } else if backstop_is_zero {
+        LIMIT_ZERO_BACKSTOP
+    } else {
+        LIMIT_OK
+    }
+}
+
+pub fn policy_validate_guest_path(in path: Str) -> u8 {
+    let bytes = path.as_bytes();
+    let n = bytes.len();
+    if n == 0 || byte_at(in bytes, 0) != BYTE_SLASH {
+        return PATH_NOT_ABSOLUTE;
+    }
+    if n == 1 {
+        return PATH_IS_ROOT;
+    }
+    let mut seg_len: u64 = 0;
+    let mut dot_count: u64 = 0;
+    let mut all_dots = true;
+    for i in 1..n {
+        let b = byte_at(in bytes, i);
+        if b == BYTE_BACKSLASH || b == BYTE_NUL {
+            return PATH_NOT_NORMALIZED;
+        }
+        if b == BYTE_SLASH {
+            if seg_len == 0 || (all_dots && (dot_count == 1 || dot_count == 2)) {
+                return PATH_NOT_NORMALIZED;
+            }
+            seg_len = 0;
+            dot_count = 0;
+            all_dots = true;
+        } else {
+            seg_len = wrapping_add(seg_len, 1);
+            if b == BYTE_DOT {
+                dot_count = wrapping_add(dot_count, 1);
+            } else {
+                all_dots = false;
+            }
+        }
+    }
+    if seg_len == 0 || (all_dots && (dot_count == 1 || dot_count == 2)) {
+        PATH_NOT_NORMALIZED
+    } else {
+        PATH_OK
+    }
+}
+
+pub fn policy_is_prefix(in a: Str, in b: Str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let alen = ab.len();
+    let blen = bb.len();
+    if alen > blen {
+        return false;
+    }
+    for i in 0..alen {
+        if byte_at(in ab, i) != byte_at(in bb, i) {
+            return false;
+        }
+    }
+    alen == blen || byte_at(in bb, alen) == BYTE_SLASH
+}
+
+pub fn transport_check_tokens(
+    in words: Slice[u64],
+    max_tokens: u64,
+    max_scopes_per_token: u64,
+    max_total_scopes: u64,
+    max_text_bytes: u64
+) -> (u8, u64, u64) {
+    let count = words.len() / TOKEN_WORDS;
+    if count > max_tokens {
+        return (TV_TOO_MANY_TOKENS, count, 0);
+    }
+    let mut text: u64 = 0;
+    let mut scopes: u64 = 0;
+    let mut stack: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..count {
+        let base = wrapping_mul(i, TOKEN_WORDS);
+        let kind = word_at(in words, base);
+        let tlen = word_at(in words, wrapping_add(base, 1));
+        let slen = word_at(in words, wrapping_add(base, 2));
+        text = sat_add(text, tlen);
+        scopes = sat_add(scopes, slen);
+        if slen > max_scopes_per_token {
+            return (TV_TOO_MANY_SCOPES, i, slen);
+        }
+        if kind == TOK_OPEN_PAREN {
+            stack.push(DELIM_PAREN);
+        } else if kind == TOK_OPEN_BRACKET {
+            stack.push(DELIM_BRACKET);
+        } else if kind == TOK_OPEN_BRACE {
+            stack.push(DELIM_BRACE);
+        } else if kind == TOK_CLOSE_PAREN || kind == TOK_CLOSE_BRACKET || kind == TOK_CLOSE_BRACE {
+            let expected = if kind == TOK_CLOSE_PAREN {
+                DELIM_PAREN
+            } else if kind == TOK_CLOSE_BRACKET {
+                DELIM_BRACKET
+            } else {
+                DELIM_BRACE
+            };
+            match stack.pop() {
+                Option::Some(top) => {
+                    if top != expected {
+                        return (TV_UNBALANCED_DELIMITERS, i, 0);
+                    }
+                }
+                Option::None => return (TV_UNBALANCED_DELIMITERS, i, 0),
+            }
+        }
+    }
+    if scopes > max_total_scopes {
+        return (TV_TOO_MANY_SCOPES_TOTAL, scopes, 0);
+    }
+    if stack.len() > 0 {
+        return (TV_UNBALANCED_DELIMITERS, count, 0);
+    }
+    if text > max_text_bytes {
+        return (TV_TOO_MUCH_TEXT, text, 0);
+    }
+    (TV_OK, 0, 0)
+}
