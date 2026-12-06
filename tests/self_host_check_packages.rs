@@ -30,7 +30,7 @@ const DECLINED_TAG: u8 = b'X';
 /// post-checks to Rust.
 const CERTIFIED: &str = "post-checks";
 /// The fewest packages the chain computes (rows or a clean front end).
-const MIN_CERTIFIED: usize = 22;
+const MIN_CERTIFIED: usize = 24;
 /// The corpus roots, and the packages of this test alone (outside the
 /// fixtures, so the other differentials' corpora do not hold them).
 const ROOTS: [&str; 3] = [
