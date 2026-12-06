@@ -857,6 +857,7 @@ unsafe extern "C" {
     fn vesper_sim_sim_failure_table_clone(result: *mut u64, t: *mut u64) -> i64;
     fn vesper_sim_sim_failure_table_new(result: *mut u64, rules: *mut u64) -> i64;
     fn vesper_sim_sim_failure_table_next(result: *mut u64, t: *mut u64, target_id: i64, op: i64) -> i64;
+    fn vesper_sim_sim_operation_budget_allows(operations: i64, max_operations_per_task: i64) -> i64;
     fn vesper_sim_sim_process_table_clone(result: *mut u64, t: *mut u64) -> i64;
     fn vesper_sim_sim_process_table_crash(result: *mut u64, t: *mut u64, p: i64) -> i64;
     fn vesper_sim_sim_process_table_crashes(t: *mut u64) -> i64;
@@ -867,6 +868,7 @@ unsafe extern "C" {
     fn vesper_sim_sim_process_table_restart(result: *mut u64, t: *mut u64, p: i64) -> i64;
     fn vesper_sim_sim_run_step_gate(steps: i64, max_steps: i64, dispatches: i64, max_dispatches: i64) -> i64;
     fn vesper_sim_sim_sha256_hex(bytes: *mut u64) -> i64;
+    fn vesper_sim_sim_should_cancel_on_submission(has_cancel: i64, cancel_after: i64, submissions: i64) -> i64;
     fn vesper_sim_sim_umem_hex(bytes: *mut u64) -> i64;
     fn vesper_sim_sim_valid_arity(expected: i64, actual: i64) -> i64;
     fn vesper_sim_sim_valid_cancel_after(after_submissions: i64) -> i64;
@@ -1384,6 +1386,15 @@ pub fn sim_failure_table_next(t: &mut vesper__sim_2session__failure__FailureTabl
     <(u64, bool, u64) as Abi>::get(&result[0..])
 }
 
+/// Calls `sim_operation_budget_allows` of the Vesper library `sim` (`vesper_sim_sim_operation_budget_allows`).
+pub fn sim_operation_budget_allows(operations: u64, max_operations_per_task: u64) -> bool {
+    // SAFETY: `vesper_sim_sim_operation_budget_allows` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_sim_sim_operation_budget_allows(operations as i64, max_operations_per_task as i64) };
+    raw != 0
+}
+
 /// Calls `sim_process_table_clone` of the Vesper library `sim` (`vesper_sim_sim_process_table_clone`).
 pub fn sim_process_table_clone(t: &vesper__sim_2session__process__ProcessTable) -> vesper__sim_2session__process__ProcessTable {
     let mut result = [0u64; 4];
@@ -1481,6 +1492,15 @@ pub fn sim_sha256_hex(bytes: &[u8]) -> Vec<u8> {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_sim_sim_sha256_hex(view_bytes) });
     unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `sim_should_cancel_on_submission` of the Vesper library `sim` (`vesper_sim_sim_should_cancel_on_submission`).
+pub fn sim_should_cancel_on_submission(has_cancel: bool, cancel_after: u64, submissions: u64) -> bool {
+    // SAFETY: `vesper_sim_sim_should_cancel_on_submission` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_sim_sim_should_cancel_on_submission(has_cancel as i64, cancel_after as i64, submissions as i64) };
+    raw != 0
 }
 
 /// Calls `sim_umem_hex` of the Vesper library `sim` (`vesper_sim_sim_umem_hex`).

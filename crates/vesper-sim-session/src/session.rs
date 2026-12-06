@@ -1252,7 +1252,10 @@ impl<'w> Session<'w> {
                     },
                 ));
             };
-            let arguments = if request.arguments.len() == bound.params.len() {
+            let arguments = if crate::port::sim_valid_arity(
+                bound.params.len() as u64,
+                request.arguments.len() as u64,
+            ) {
                 bound
                     .params
                     .iter()
@@ -1274,7 +1277,10 @@ impl<'w> Session<'w> {
             };
             let progress = &mut self.instances[index].progress;
             progress.operations += 1;
-            if progress.operations > self.plan.scenario().limits.max_operations_per_task {
+            if !crate::port::sim_operation_budget_allows(
+                progress.operations,
+                self.plan.scenario().limits.max_operations_per_task,
+            ) {
                 token.payload_mut().owner = Owner::Routing(continuation);
                 return Err(Fault::stall(
                     token,
@@ -1472,7 +1478,15 @@ impl<'w> Session<'w> {
         let instance = &mut self.instances[index];
         instance.progress.submissions += 1;
         let task = &self.plan.tasks[instance.spec];
-        if task.cancel_after == Some(instance.progress.submissions) {
+        let (has_cancel, cancel_after) = match task.cancel_after {
+            Some(n) => (true, n),
+            None => (false, 0),
+        };
+        if crate::port::sim_should_cancel_on_submission(
+            has_cancel,
+            cancel_after,
+            instance.progress.submissions,
+        ) {
             let event = SourceEvent::CancelRequested {
                 task: instance.name.clone(),
                 at_ns: self.sim.now_ns(),
@@ -1557,6 +1571,35 @@ mod tests {
                 crate::port::sim_can_finish_steps(n),
                 n > 0,
                 "steps_per_call={n}"
+            );
+        }
+    }
+
+    #[test]
+    fn operation_budget_and_cancel_trigger_match_rust() {
+        for (ops, max_ops) in [(0u64, 0u64), (1, 1), (2, 1), (u64::MAX, u64::MAX)] {
+            assert_eq!(
+                crate::port::sim_operation_budget_allows(ops, max_ops),
+                ops <= max_ops,
+                "ops={ops}, max_ops={max_ops}"
+            );
+        }
+        for (cancel_after, subs) in [
+            (None, 0u64),
+            (None, 1),
+            (Some(1u64), 0),
+            (Some(1), 1),
+            (Some(3), 2),
+            (Some(3), 3),
+        ] {
+            let (has, val) = match cancel_after {
+                Some(v) => (true, v),
+                None => (false, 0),
+            };
+            assert_eq!(
+                crate::port::sim_should_cancel_on_submission(has, val, subs),
+                cancel_after == Some(subs),
+                "cancel_after={cancel_after:?}, subs={subs}"
             );
         }
     }
