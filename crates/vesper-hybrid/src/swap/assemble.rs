@@ -6,7 +6,7 @@
 // file reads the result back into `packages::Assembled`.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use vesper::ast::{Diagnostic, Effects, Item, Module, Span, SugarEffectRegion, SugarPass};
@@ -287,6 +287,39 @@ fn sugar_region(words: &[u64], r: &mut Words<'_>) -> SugarEffectRegion {
     }
 }
 
+/// Lexical path normalization so relative `..` hops collapsed on Windows
+/// match uncollapsed `PathBuf`s from `packages::load_for_target`.
+fn norm_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else {
+                    out.push(c);
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn same_objects(a: &[PackageObject], b: &[PackageObject]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.package == y.package
+                && x.display == y.display
+                && x.files.len() == y.files.len()
+                && x.files
+                    .iter()
+                    .zip(&y.files)
+                    .all(|((tx, px), (ty, py))| tx == ty && norm_path(px) == norm_path(py))
+        })
+}
+
 /// Whether two loads of one package agree on everything but the module,
 /// its qualified names and its diagnostics.
 fn same_graph(a: &Assembled, b: &Assembled) -> bool {
@@ -297,7 +330,7 @@ fn same_graph(a: &Assembled, b: &Assembled) -> bool {
         && a.root_module == b.root_module
         && a.root_package_files == b.root_package_files
         && a.vsys == b.vsys
-        && a.objects == b.objects
+        && same_objects(&a.objects, &b.objects)
 }
 
 /// Package graphs the Vesper driver read itself (#1986 slice 2).
