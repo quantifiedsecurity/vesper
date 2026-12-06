@@ -925,10 +925,7 @@ fn task_plan(
     restart: bool,
     names: &mut BTreeSet<String>,
 ) -> Result<TaskPlan, ScenarioError> {
-    if task.name.is_empty()
-        || task.name.contains(INSTANCE_SEPARATOR)
-        || !names.insert(task.name.clone())
-    {
+    if !crate::port::sim_valid_task_name(&task.name) || !names.insert(task.name.clone()) {
         return fail(format!(
             "task names must be unique, non-empty and free of '@': {:?}",
             task.name
@@ -1263,6 +1260,18 @@ mod tests {
                 validate_header_and_limits(v, w, f, ops, disp, tasks, binds),
                 validate_header_and_limits_rust(v, w, f, ops, disp, tasks, binds),
                 "v={v}, w={w:?}, f={f}, ops={ops}, disp={disp}, tasks={tasks}, binds={binds}"
+            );
+        }
+    }
+
+    #[test]
+    fn task_name_validation_matches_rust() {
+        for name in ["", "@", "a@b", "worker-1", "@worker", "worker@", "main"] {
+            let rust_ok = !name.is_empty() && !name.contains(INSTANCE_SEPARATOR);
+            assert_eq!(
+                crate::port::sim_valid_task_name(name),
+                rust_ok,
+                "name={name:?}"
             );
         }
     }
