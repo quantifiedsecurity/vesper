@@ -179,6 +179,11 @@ impl Aligned {
 }
 
 fn aligned_request(offset: u64, len: usize) -> bool {
+    crate::port::binding::device_aligned_request(offset, len as u64)
+}
+
+#[cfg(test)]
+fn aligned_request_reference(offset: u64, len: usize) -> bool {
     len > 0 && len.is_multiple_of(DIRECT_ALIGN) && offset.is_multiple_of(DIRECT_ALIGN as u64)
 }
 
@@ -556,10 +561,15 @@ impl SimDevice {
 // SplitMix64 constants: the golden-ratio increment, then the output
 // mixer's shift-multiply rounds.
 const SPLITMIX_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
+#[cfg(test)]
 const SPLITMIX_SHIFT_1: u32 = 30;
+#[cfg(test)]
 const SPLITMIX_MUL_1: u64 = 0xbf58_476d_1ce4_e5b9;
+#[cfg(test)]
 const SPLITMIX_SHIFT_2: u32 = 27;
+#[cfg(test)]
 const SPLITMIX_MUL_2: u64 = 0x94d0_49bb_1331_11eb;
+#[cfg(test)]
 const SPLITMIX_SHIFT_3: u32 = 31;
 
 fn choice_seed(choice: CrashChoice) -> u64 {
@@ -569,6 +579,14 @@ fn choice_seed(choice: CrashChoice) -> u64 {
     }
 }
 fn next(state: &mut u64) -> u64 {
+    const STATE_WORDS: usize = 1;
+    let mut out_state = [0u64; STATE_WORDS];
+    let z = crate::port::binding::device_splitmix_next(*state, &mut out_state);
+    *state = out_state[0];
+    z
+}
+#[cfg(test)]
+fn next_reference(state: &mut u64) -> u64 {
     // SplitMix64: deterministic test-choice generator, not a security RNG.
     *state = state.wrapping_add(SPLITMIX_GAMMA);
     let mut z = *state;
@@ -628,5 +646,82 @@ impl Device for SimDevice {
         f.durable = f.visible.clone();
         f.pending.clear();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod device_port_differential {
+    use super::*;
+
+    #[test]
+    fn vesper_device_helpers_match_reference() {
+        let align_cases = [
+            (0u64, 0usize),
+            (0, 4096),
+            (4096, 8192),
+            (4095, 4096),
+            (4096, 4095),
+            (16384, 1),
+        ];
+        for (off, len) in align_cases {
+            assert_eq!(
+                aligned_request(off, len),
+                aligned_request_reference(off, len),
+                "({off}, {len})"
+            );
+        }
+
+        for seed in [0u64, 1, 42, 0xdead_beef_cafe_babe, u64::MAX] {
+            let mut v_state = seed;
+            let mut r_state = seed;
+            for step in 0..16 {
+                assert_eq!(
+                    next(&mut v_state),
+                    next_reference(&mut r_state),
+                    "({seed}, {step})"
+                );
+                assert_eq!(v_state, r_state, "state ({seed}, {step})");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_device_helpers() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 20_000;
+        const EPOCHS: usize = 7;
+        let time = |f: &dyn Fn()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let mut s = 42u64;
+            let _ = std::hint::black_box(aligned_request(4096, 8192));
+            let _ = std::hint::black_box(next(&mut s));
+        };
+        let rust = || {
+            let mut s = 42u64;
+            let _ = std::hint::black_box(aligned_request_reference(4096, 8192));
+            let _ = std::hint::black_box(next_reference(&mut s));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "device::helpers port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
     }
 }

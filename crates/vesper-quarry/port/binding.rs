@@ -765,6 +765,8 @@ unsafe extern "C" {
     fn vesper_quarry_btree_latch_key(b: *mut u64, out: *mut u64) -> i64;
     fn vesper_quarry_db_limits_validate(pool_frames: i64, max_pages: i64, max_wal_bytes: i64, max_active_txns: i64) -> i64;
     fn vesper_quarry_ddl_apply(result: *mut u64, meta: *mut u64, text: *mut u64, revision: i64, sql: *mut u64, limits: *mut u64) -> i64;
+    fn vesper_quarry_device_aligned_request(offset: i64, len: i64) -> i64;
+    fn vesper_quarry_device_splitmix_next(state: i64, out_state: *mut u64) -> i64;
     fn vesper_quarry_execute(result: *mut u64, prog: *mut u64, text: *mut u64) -> i64;
     fn vesper_quarry_fsm_decode(b: *mut u64, out_pages: *mut u64, out_count: *mut u64) -> i64;
     fn vesper_quarry_fsm_encode(b: *mut u64, pages: *mut u64) -> i64;
@@ -927,6 +929,24 @@ pub fn ddl_apply(meta: &[u64], text: &[u8], revision: u64, sql: &[u8], limits: &
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(meta, |view_meta| vesper_port_abi::with_slice(text, |view_text| vesper_port_abi::with_slice(sql, |view_sql| vesper_port_abi::with_slice(limits, |view_limits| unsafe { vesper_quarry_ddl_apply(result.as_mut_ptr(), view_meta, view_text, revision as i64, view_sql, view_limits) }))));
     unsafe { Q::from_words(&result[0..]) }
+}
+
+/// Calls `device_aligned_request` of the Vesper library `quarry` (`vesper_quarry_device_aligned_request`).
+pub fn device_aligned_request(offset: u64, len: u64) -> bool {
+    // SAFETY: `vesper_quarry_device_aligned_request` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_quarry_device_aligned_request(offset as i64, len as i64) };
+    raw != 0
+}
+
+/// Calls `device_splitmix_next` of the Vesper library `quarry` (`vesper_quarry_device_splitmix_next`).
+pub fn device_splitmix_next(state: u64, out_state: &mut [u64]) -> u64 {
+    // SAFETY: `vesper_quarry_device_splitmix_next` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(out_state, |view_out_state| unsafe { vesper_quarry_device_splitmix_next(state as i64, view_out_state) });
+    raw as u64
 }
 
 /// Calls `execute` of the Vesper library `quarry` (`vesper_quarry_execute`).
