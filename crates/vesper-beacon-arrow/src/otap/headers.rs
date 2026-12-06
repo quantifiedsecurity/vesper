@@ -67,11 +67,16 @@ impl HeaderDecoder {
                     if over || bad_name {
                         return;
                     }
-                    used = used
-                        .saturating_add(name.len())
-                        .saturating_add(value.len())
-                        .saturating_add(HPACK_ENTRY_OVERHEAD);
-                    if used > max {
+                    let mut u = used as u64;
+                    let ok = crate::binding::otap_hpack_charge_entry(
+                        &mut u,
+                        name.len() as u64,
+                        value.len() as u64,
+                        HPACK_ENTRY_OVERHEAD as u64,
+                        max as u64,
+                    );
+                    used = u as usize;
+                    if !ok {
                         over = true;
                         return;
                     }
@@ -103,5 +108,35 @@ fn hpack_error(e: &loona_hpack::decoder::DecoderError) -> &'static str {
         E::SizeUpdateAtEnd => "size update at the end of a block",
         #[allow(unreachable_patterns)]
         _ => "bad HPACK block",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hpack_charge_matches_reference() {
+        for (init, name, val, max) in [
+            (0usize, 4usize, 8usize, 64usize),
+            (20, 4, 8, 64),
+            (21, 4, 8, 64),
+            (usize::MAX - 10, 20, 5, usize::MAX),
+        ] {
+            let expected_used = init
+                .saturating_add(name)
+                .saturating_add(val)
+                .saturating_add(HPACK_ENTRY_OVERHEAD);
+            let expected_ok = expected_used <= max;
+            let mut u = init as u64;
+            let ok = crate::binding::otap_hpack_charge_entry(
+                &mut u,
+                name as u64,
+                val as u64,
+                HPACK_ENTRY_OVERHEAD as u64,
+                max as u64,
+            );
+            assert_eq!((ok, u as usize), (expected_ok, expected_used));
+        }
     }
 }

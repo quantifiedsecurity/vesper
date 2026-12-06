@@ -5,6 +5,7 @@
 
 use vesper_port_abi::Abi;
 
+const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
 
 unsafe extern "C" {
@@ -27,6 +28,7 @@ unsafe extern "C" {
     fn vesper_beacon_arrow_otap_frame_header_encode(len: i64, out: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_frame_header_parse(header: *mut u64, max_len: i64, body_len: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_histogram_used_bins(counts: *mut u64) -> i64;
+    fn vesper_beacon_arrow_otap_hpack_charge_entry(used: *mut u64, name_len: i64, value_len: i64, overhead: i64, max: i64) -> i64;
     fn vesper_beacon_arrow_otap_id_codec(encoding: *mut u64, default_codec: i64) -> i64;
     fn vesper_beacon_arrow_otap_ipc_check_buffer_desc(offset: i64, length: i64, body_len: i64) -> i64;
     fn vesper_beacon_arrow_otap_ipc_check_buffer_width(length: i64, width: i64) -> i64;
@@ -224,6 +226,18 @@ pub fn otap_histogram_used_bins(counts: &[u64]) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(counts, |view_counts| unsafe { vesper_beacon_arrow_otap_histogram_used_bins(view_counts) });
     raw as u64
+}
+
+/// Calls `otap_hpack_charge_entry` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_hpack_charge_entry`).
+pub fn otap_hpack_charge_entry(used: &mut u64, name_len: u64, value_len: u64, overhead: u64, max: u64) -> bool {
+    let mut arg_used = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*used, &mut arg_used);
+    // SAFETY: `vesper_beacon_arrow_otap_hpack_charge_entry` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_arrow_otap_hpack_charge_entry(arg_used.as_mut_ptr(), name_len as i64, value_len as i64, overhead as i64, max as i64) };
+    *used = <u64 as Abi>::get(&arg_used);
+    raw != 0
 }
 
 /// Calls `otap_id_codec` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_id_codec`).
