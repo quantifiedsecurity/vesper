@@ -5,6 +5,22 @@
 
 use vesper_port_abi::Abi;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArenaDeltaCheckResult { pub status: u32, pub expected_epoch: u64, pub bad_shard: u32 }
+
+impl Abi for ArenaDeltaCheckResult {
+    const WORDS: usize = 3;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.status, &mut out[0..]);
+        Abi::put(&self.expected_epoch, &mut out[1..]);
+        Abi::put(&self.bad_shard, &mut out[2..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        ArenaDeltaCheckResult { status: Abi::get(&words[0..]), expected_epoch: Abi::get(&words[1..]), bad_shard: Abi::get(&words[2..]) }
+    }
+}
+
+const _: () = assert!(<ArenaDeltaCheckResult as Abi>::WORDS == 3);
 const _: () = assert!(<u32 as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
 
@@ -14,6 +30,7 @@ unsafe extern "C" {
     fn vesper_chrono_live_allocations() -> i64;
     fn vesper_chrono_chrono_code_image_can_add(existing: *mut u64, base: i64, len: i64) -> i64;
     fn vesper_chrono_chrono_code_image_locate(existing: *mut u64, ip: i64) -> i64;
+    fn vesper_chrono_chrono_tracked_arena_delta_check(result: *mut u64, arena_len: i64, arena_shard_len: i64, arena_shard_count: i64, arena_epoch: i64, delta_len: i64, delta_shard_len: i64, delta_epoch: i64, is_keyframe: i64, require_keyframe: i64, shard_pairs: *mut u64) -> i64;
     fn vesper_chrono_chrono_tracked_arena_geometry(len: i64, shard_len: i64, page: i64, min_shard_len: i64, max_shard_len: i64) -> i64;
     fn vesper_chrono_deformat(bytes: *mut u64, mode: i64, max_output: i64, data: *mut u64, runs: *mut u64, w: *mut u64) -> i64;
     fn vesper_chrono_hello_chrono() -> i64;
@@ -48,6 +65,16 @@ pub fn chrono_code_image_locate(existing: &[u64], ip: u64) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(existing, |view_existing| unsafe { vesper_chrono_chrono_code_image_locate(view_existing, ip as i64) });
     raw as u64
+}
+
+/// Calls `chrono_tracked_arena_delta_check` of the Vesper library `chrono` (`vesper_chrono_chrono_tracked_arena_delta_check`).
+pub fn chrono_tracked_arena_delta_check(arena_len: u64, arena_shard_len: u64, arena_shard_count: u64, arena_epoch: u64, delta_len: u64, delta_shard_len: u64, delta_epoch: u64, is_keyframe: bool, require_keyframe: bool, shard_pairs: &[u64]) -> ArenaDeltaCheckResult {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_chrono_chrono_tracked_arena_delta_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(shard_pairs, |view_shard_pairs| unsafe { vesper_chrono_chrono_tracked_arena_delta_check(result.as_mut_ptr(), arena_len as i64, arena_shard_len as i64, arena_shard_count as i64, arena_epoch as i64, delta_len as i64, delta_shard_len as i64, delta_epoch as i64, is_keyframe as i64, require_keyframe as i64, view_shard_pairs) });
+    <ArenaDeltaCheckResult as Abi>::get(&result[0..])
 }
 
 /// Calls `chrono_tracked_arena_geometry` of the Vesper library `chrono` (`vesper_chrono_chrono_tracked_arena_geometry`).

@@ -97,6 +97,106 @@ impl TrackedArena {
     }
 
     #[cfg(vesper_port)]
+    fn check_delta(
+        arena_len: usize,
+        arena_shard_len: usize,
+        arena_shard_count: usize,
+        arena_epoch: u64,
+        delta: &ArenaDelta,
+        require_keyframe: bool,
+    ) -> Result<(), ArenaError> {
+        const DELTA_OK: u32 = 0;
+        const DELTA_NO_KEYFRAME: u32 = 1;
+        const DELTA_SHAPE_MISMATCH: u32 = 2;
+        const DELTA_EPOCH_MISMATCH: u32 = 3;
+
+        let mut pairs = Vec::with_capacity(delta.shards.len() * 2);
+        for (i, bytes) in &delta.shards {
+            pairs.push(u64::from(*i));
+            pairs.push(bytes.len() as u64);
+        }
+        let r = crate::port::vesper::chrono_tracked_arena_delta_check(
+            arena_len as u64,
+            arena_shard_len as u64,
+            arena_shard_count as u64,
+            arena_epoch,
+            delta.len,
+            u64::from(delta.shard_len),
+            delta.epoch,
+            delta.keyframe,
+            require_keyframe,
+            &pairs,
+        );
+        match r.status {
+            DELTA_OK => Ok(()),
+            DELTA_NO_KEYFRAME => Err(ArenaError::NoKeyframe),
+            DELTA_SHAPE_MISMATCH => Err(ArenaError::ShapeMismatch),
+            DELTA_EPOCH_MISMATCH => Err(ArenaError::EpochMismatch {
+                expected: r.expected_epoch,
+                found: delta.epoch,
+            }),
+            _ => Err(ArenaError::BadShard(r.bad_shard)),
+        }
+    }
+
+    #[cfg(not(vesper_port))]
+    fn check_delta(
+        arena_len: usize,
+        arena_shard_len: usize,
+        arena_shard_count: usize,
+        arena_epoch: u64,
+        delta: &ArenaDelta,
+        require_keyframe: bool,
+    ) -> Result<(), ArenaError> {
+        Self::check_delta_rust(
+            arena_len,
+            arena_shard_len,
+            arena_shard_count,
+            arena_epoch,
+            delta,
+            require_keyframe,
+        )
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    fn check_delta_rust(
+        arena_len: usize,
+        arena_shard_len: usize,
+        arena_shard_count: usize,
+        arena_epoch: u64,
+        delta: &ArenaDelta,
+        require_keyframe: bool,
+    ) -> Result<(), ArenaError> {
+        if require_keyframe && !delta.keyframe {
+            return Err(ArenaError::NoKeyframe);
+        }
+        if delta.len != arena_len as u64 || delta.shard_len as usize != arena_shard_len {
+            return Err(ArenaError::ShapeMismatch);
+        }
+        if !require_keyframe {
+            let expected = arena_epoch + 1;
+            if !delta.keyframe && delta.epoch != expected {
+                return Err(ArenaError::EpochMismatch {
+                    expected,
+                    found: delta.epoch,
+                });
+            }
+            if delta.keyframe && delta.epoch == 0 {
+                return Err(ArenaError::EpochMismatch {
+                    expected: 1,
+                    found: 0,
+                });
+            }
+        }
+        for (i, bytes) in &delta.shards {
+            if *i as usize >= arena_shard_count || bytes.len() != arena_shard_len {
+                return Err(ArenaError::BadShard(*i));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(vesper_port)]
     pub(crate) fn shard_count_for(
         len: usize,
         shard_len: usize,
@@ -244,29 +344,14 @@ impl TrackedArena {
     /// the current epoch are kept unless the delta overwrites their shard.
     /// The epoch then becomes the delta's.
     pub fn apply(&mut self, delta: &ArenaDelta) -> Result<(), TrackedArenaError> {
-        if delta.len != self.len as u64 || delta.shard_len as usize != self.shard_len {
-            return Err(ArenaError::ShapeMismatch.into());
-        }
-        let expected = self.epoch + 1;
-        if !delta.keyframe && delta.epoch != expected {
-            return Err(ArenaError::EpochMismatch {
-                expected,
-                found: delta.epoch,
-            }
-            .into());
-        }
-        if delta.keyframe && delta.epoch == 0 {
-            return Err(ArenaError::EpochMismatch {
-                expected: 1,
-                found: 0,
-            }
-            .into());
-        }
-        for (i, bytes) in &delta.shards {
-            if *i as usize >= self.shard_count() || bytes.len() != self.shard_len {
-                return Err(ArenaError::BadShard(*i).into());
-            }
-        }
+        Self::check_delta(
+            self.len,
+            self.shard_len,
+            self.shard_count(),
+            self.epoch,
+            delta,
+            false,
+        )?;
         for (i, bytes) in &delta.shards {
             self.region.write(*i as usize * self.shard_len, bytes)?;
         }
@@ -284,17 +369,14 @@ impl TrackedArena {
     /// becomes the image's, so the next delta follows it and carries only
     /// writes made after the restore.
     pub fn restore(&mut self, image: &ArenaDelta) -> Result<(), TrackedArenaError> {
-        if !image.keyframe {
-            return Err(ArenaError::NoKeyframe.into());
-        }
-        if image.len != self.len as u64 || image.shard_len as usize != self.shard_len {
-            return Err(ArenaError::ShapeMismatch.into());
-        }
-        for (i, bytes) in &image.shards {
-            if *i as usize >= self.shard_count() || bytes.len() != self.shard_len {
-                return Err(ArenaError::BadShard(*i).into());
-            }
-        }
+        Self::check_delta(
+            self.len,
+            self.shard_len,
+            self.shard_count(),
+            self.epoch,
+            image,
+            true,
+        )?;
         for (i, bytes) in &image.shards {
             if self.shard_bytes(*i)? != *bytes {
                 self.region.write(*i as usize * self.shard_len, bytes)?;
@@ -356,6 +438,60 @@ mod tests {
                 TrackedArena::shard_count_for_rust(len, shard_len, page),
                 "len={len}, shard_len={shard_len}, page={page}"
             );
+        }
+    }
+
+    #[test]
+    fn tracked_arena_delta_check_matches_rust() {
+        let base_delta = ArenaDelta {
+            epoch: 2,
+            keyframe: false,
+            len: 8192,
+            shard_len: 4096,
+            shards: vec![(0, vec![0u8; 4096]), (1, vec![1u8; 4096])],
+        };
+        let bad_shape = ArenaDelta {
+            len: 4096,
+            ..base_delta.clone()
+        };
+        let bad_epoch = ArenaDelta {
+            epoch: 5,
+            ..base_delta.clone()
+        };
+        let zero_kf = ArenaDelta {
+            keyframe: true,
+            epoch: 0,
+            ..base_delta.clone()
+        };
+        let bad_shard_idx = ArenaDelta {
+            shards: vec![(2, vec![0u8; 4096])],
+            ..base_delta.clone()
+        };
+        let bad_shard_len = ArenaDelta {
+            shards: vec![(0, vec![0u8; 1024])],
+            ..base_delta.clone()
+        };
+        let good_kf = ArenaDelta {
+            keyframe: true,
+            epoch: 3,
+            ..base_delta.clone()
+        };
+        for delta in [
+            &base_delta,
+            &bad_shape,
+            &bad_epoch,
+            &zero_kf,
+            &bad_shard_idx,
+            &bad_shard_len,
+            &good_kf,
+        ] {
+            for require_keyframe in [false, true] {
+                assert_eq!(
+                    TrackedArena::check_delta(8192, 4096, 2, 1, delta, require_keyframe),
+                    TrackedArena::check_delta_rust(8192, 4096, 2, 1, delta, require_keyframe),
+                    "require_keyframe={require_keyframe}, delta={delta:?}"
+                );
+            }
         }
     }
 }

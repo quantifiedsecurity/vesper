@@ -104,3 +104,71 @@ pub fn chrono_code_image_locate(in existing: Slice[u64], ip: u64) -> u64 {
     }
     0
 }
+
+const DELTA_OK: u32 = 0;
+const DELTA_NO_KEYFRAME: u32 = 1;
+const DELTA_SHAPE_MISMATCH: u32 = 2;
+const DELTA_EPOCH_MISMATCH: u32 = 3;
+const DELTA_BAD_SHARD: u32 = 4;
+
+pub copy struct ArenaDeltaCheckResult {
+    status: u32,
+    expected_epoch: u64,
+    bad_shard: u32
+}
+
+// `TrackedArena::{apply, restore}`: validates delta/keyframe shape, epoch, and shard bounds.
+pub fn chrono_tracked_arena_delta_check(
+    arena_len: u64,
+    arena_shard_len: u64,
+    arena_shard_count: u64,
+    arena_epoch: u64,
+    delta_len: u64,
+    delta_shard_len: u64,
+    delta_epoch: u64,
+    is_keyframe: bool,
+    require_keyframe: bool,
+    in shard_pairs: Slice[u64]
+) -> ArenaDeltaCheckResult {
+    if require_keyframe && !is_keyframe {
+        return ArenaDeltaCheckResult { status: DELTA_NO_KEYFRAME, expected_epoch: 0, bad_shard: 0 };
+    }
+    if delta_len != arena_len || delta_shard_len != arena_shard_len {
+        return ArenaDeltaCheckResult {
+            status: DELTA_SHAPE_MISMATCH,
+            expected_epoch: 0,
+            bad_shard: 0
+        };
+    }
+    if !require_keyframe {
+        let expected: u64 = wrapping_add(arena_epoch, 1);
+        if !is_keyframe && delta_epoch != expected {
+            return ArenaDeltaCheckResult {
+                status: DELTA_EPOCH_MISMATCH,
+                expected_epoch: expected,
+                bad_shard: 0
+            };
+        }
+        if is_keyframe && delta_epoch == 0 {
+            return ArenaDeltaCheckResult {
+                status: DELTA_EPOCH_MISMATCH,
+                expected_epoch: 1,
+                bad_shard: 0
+            };
+        }
+    }
+    let pairs: u64 = shard_pairs.len() / CHRONO_PAIR_STRIDE;
+    for i in 0..pairs {
+        let idx: u64 = wrapping_mul(i, CHRONO_PAIR_STRIDE);
+        let shard_idx: u64 = chrono_u64_at(in shard_pairs, idx);
+        let shard_bytes_len: u64 = chrono_u64_at(in shard_pairs, wrapping_add(idx, 1));
+        if shard_idx >= arena_shard_count || shard_bytes_len != arena_shard_len {
+            return ArenaDeltaCheckResult {
+                status: DELTA_BAD_SHARD,
+                expected_epoch: 0,
+                bad_shard: wrapping_u32(shard_idx)
+            };
+        }
+    }
+    ArenaDeltaCheckResult { status: DELTA_OK, expected_epoch: 0, bad_shard: 0 }
+}
