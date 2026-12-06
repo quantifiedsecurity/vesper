@@ -122,6 +122,38 @@ so existing callers are unchanged.
 `@vesper/cranelift` also gains `module_clif`, `module_error_text` and
 `new_error_text`.
 
+## Part 3: Windows object checks and linker command lines
+
+The parts of `src/native_windows.rs` that need no Cranelift are in
+[`src/windows.ves`](../../packages/vesper-codegen-freestanding/src/windows.ves):
+
+- **`inspect`**: the COFF reader that checks an object's unwind tables
+  (AMD64 machine, whole `RUNTIME_FUNCTION`s, three aligned `ADDR32NB`
+  relocations each, version-1 `UNWIND_INFO` records without handlers) and
+  summarizes it. Long section names (`/<decimal>`) go through
+  `str::from_utf8` and `str::parse::<usize>` in Rust, so
+  [`src/utf8.ves`](../../packages/vesper-codegen-freestanding/src/utf8.ves)
+  ports std's UTF-8 validation and the text of its `Utf8Error`.
+- **The linker command line**
+  ([`src/windows_link.ves`](../../packages/vesper-codegen-freestanding/src/windows_link.ves)):
+  `Linker::explicit`'s flavor from the
+  program's file stem (ASCII case ignored), `-flavor link` for `rust-lld`,
+  then `link_args`.
+
+The differential is `tests/self_host_freestanding_windows.rs`:
+
+| Check | Result |
+|---|---|
+| `inspect` on the Windows objects of the 8 native host examples, from the machine encoder and from Cranelift (16 objects) | equal summaries |
+| `inspect` on every truncation of those objects | equal errors |
+| `inspect` on 2,000 seeded 4-byte mutations of each object, half of them in the headers | equal results |
+| `inspect` with one check broken at a time (machine, `.pdata` size, relocation type, offset and bounds, `.xdata` version, flags, overrun and truncation, data, relocation, section and symbol bounds, 15 long section names including bad, cut, surrogate, overlong and out-of-range UTF-8) | equal errors |
+| Linker command lines for 17 program names x 3 object lists x 3 outputs | equal flavor and arguments |
+
+Names are returned as bytes and decoded by the Rust side with
+`String::from_utf8_lossy`, as `inspect` decodes them. Every message is
+compared exactly.
+
 ## Decisions
 
 - **One request in, one result out.** Every entry takes one `in Slice[u8]`
@@ -182,10 +214,11 @@ the Stage 1 digests equal `bootstrap/stage1.lock`.
   and interrupt analysis (`checks.rs`), the entry compile in `build_image`,
   CLIF and object comparison, and callgrind numbers.
 - **Windows objects** (`src/native_windows.rs`): the `.xdata`/`.pdata`
-  writer over Cranelift's `UnwindInfo`, entry handling, the COFF
-  `inspect` summary and the linker command lines. The unwind writer reads
-  Cranelift's unwind records, so it waits for lane 1 too; `inspect` and
-  `link_args` can go first.
+  writer over Cranelift's `UnwindInfo`, entry handling and the target
+  checks (`is_windows_target`, `check_target`, which parse triples with
+  `target_lexicon`). The unwind writer adds sections and relocations to
+  the module's object, which the shim does not expose yet. `inspect` and
+  the linker command lines are ported (part 3).
 - **The swap:** the hybrid module `codegen_freestanding` and its
   `freestanding` hook, the full suite on all four platforms, and the SH4
   scoreboard row.

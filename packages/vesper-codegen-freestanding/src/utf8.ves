@@ -1,0 +1,134 @@
+// UTF-8 validation as Rust's `std::str::from_utf8` does it, with the same
+// `Utf8Error` (`valid_up_to`, `error_len`) and its message. windows.ves
+// reads COFF long section names this way.
+
+use self::util::{push_dec};
+
+const ASCII_END: u8 = 0x80;
+// Continuation bytes are 0x80..=0xbf.
+const CONTINUATION_FIRST: u8 = 0x80;
+const CONTINUATION_LAST: u8 = 0xbf;
+// Lead bytes by sequence width (std's `utf8_char_width`).
+const TWO_BYTE_FIRST: u8 = 0xc2;
+const TWO_BYTE_LAST: u8 = 0xdf;
+const THREE_BYTE_FIRST: u8 = 0xe0;
+const THREE_BYTE_LAST: u8 = 0xef;
+const FOUR_BYTE_FIRST: u8 = 0xf0;
+const FOUR_BYTE_LAST: u8 = 0xf4;
+// Lead bytes whose second byte has a narrower range: no overlong forms
+// (0xe0, 0xf0), no surrogates (0xed) and nothing past U+10FFFF (0xf4).
+const THREE_BYTE_OVERLONG: u8 = 0xe0;
+const THREE_BYTE_OVERLONG_SECOND: u8 = 0xa0;
+const SURROGATE_LEAD: u8 = 0xed;
+const SURROGATE_SECOND_LAST: u8 = 0x9f;
+const FOUR_BYTE_OVERLONG: u8 = 0xf0;
+const FOUR_BYTE_OVERLONG_SECOND: u8 = 0x90;
+const FOUR_BYTE_MAX_LEAD: u8 = 0xf4;
+const FOUR_BYTE_MAX_SECOND: u8 = 0x8f;
+
+const SECOND_BYTE: u64 = 1;
+const TWO_BYTES: u64 = 2;
+const THREE_BYTES: u64 = 3;
+const FOUR_BYTES: u64 = 4;
+
+// `std::str::Utf8Error`, or `valid` for UTF-8. `error_len` 0 is `None`:
+// the bytes end inside a sequence.
+pub copy struct Utf8Check {
+    valid: bool,
+    valid_up_to: u64,
+    error_len: u64,
+}
+
+fn continuation(byte: u8) -> bool {
+    byte >= CONTINUATION_FIRST && byte <= CONTINUATION_LAST
+}
+
+fn width(first: u8) -> u64 {
+    if first >= TWO_BYTE_FIRST && first <= TWO_BYTE_LAST {
+        TWO_BYTES
+    } else if first >= THREE_BYTE_FIRST && first <= THREE_BYTE_LAST {
+        THREE_BYTES
+    } else if first >= FOUR_BYTE_FIRST && first <= FOUR_BYTE_LAST {
+        FOUR_BYTES
+    } else {
+        0
+    }
+}
+
+// The second byte's range after `first` (std's match on `(first, next!())`).
+fn second_ok(first: u8, second: u8) -> bool {
+    if first == THREE_BYTE_OVERLONG {
+        second >= THREE_BYTE_OVERLONG_SECOND && second <= CONTINUATION_LAST
+    } else if first == SURROGATE_LEAD {
+        second >= CONTINUATION_FIRST && second <= SURROGATE_SECOND_LAST
+    } else if first == FOUR_BYTE_OVERLONG {
+        second >= FOUR_BYTE_OVERLONG_SECOND && second <= CONTINUATION_LAST
+    } else if first == FOUR_BYTE_MAX_LEAD {
+        second >= CONTINUATION_FIRST && second <= FOUR_BYTE_MAX_SECOND
+    } else {
+        continuation(second)
+    }
+}
+
+fn failed(valid_up_to: u64, error_len: u64) -> Utf8Check {
+    Utf8Check { valid: false, valid_up_to: valid_up_to, error_len: error_len }
+}
+
+// How the sequence starting at `bytes[at]` (a non-ASCII byte) fails, or
+// `valid` with its width in `error_len`.
+fn sequence(in bytes: Slice[u8], at: u64) -> Utf8Check {
+    let first = bytes.try_get(at).unwrap_or(0);
+    let n = width(first);
+    if n == 0 {
+        return failed(at, SECOND_BYTE);
+    }
+    for k in SECOND_BYTE..n {
+        let byte = match bytes.try_get(wrapping_add(at, k)) {
+            Option::Some(v) => v,
+            Option::None => {
+                return failed(at, 0);
+            }
+        };
+        let ok = if k == SECOND_BYTE {
+            second_ok(first, byte)
+        } else {
+            continuation(byte)
+        };
+        if !ok {
+            return failed(at, k);
+        }
+    }
+    Utf8Check { valid: true, valid_up_to: at, error_len: n }
+}
+
+// `std::str::from_utf8(bytes)`.
+pub fn check_utf8(in bytes: Slice[u8]) -> Utf8Check {
+    let mut at: u64 = 0;
+    loop {
+        if at >= bytes.len() {
+            break;
+        }
+        if bytes.try_get(at).unwrap_or(0) < ASCII_END {
+            at = wrapping_add(at, 1);
+        } else {
+            let step = sequence(in bytes, at);
+            if !step.valid {
+                return step;
+            }
+            at = wrapping_add(at, step.error_len);
+        }
+    }
+    Utf8Check { valid: true, valid_up_to: bytes.len(), error_len: 0 }
+}
+
+// `Utf8Error`'s `Display`.
+pub fn push_utf8_error(inout r#out: ChunkSeq[u8], check: Utf8Check) {
+    if check.error_len != 0 {
+        r#out.extend(in "invalid utf-8 sequence of ".as_bytes());
+        push_dec(inout r#out, check.error_len);
+        r#out.extend(in " bytes from index ".as_bytes());
+    } else {
+        r#out.extend(in "incomplete utf-8 byte sequence from index ".as_bytes());
+    }
+    push_dec(inout r#out, check.valid_up_to);
+}

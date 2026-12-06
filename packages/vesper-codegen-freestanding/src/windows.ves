@@ -1,0 +1,494 @@
+// Windows x64 COFF objects (src/native_windows.rs): `inspect`, the check
+// and summary of an object's unwind tables. The linker command line is in
+// windows_link.ves. The `.xdata`/`.pdata` writer reads Cranelift's unwind
+// records and is not ported here.
+//
+// Names are returned as their bytes; the Rust half decodes them with
+// `String::from_utf8_lossy`, as `inspect` does. Messages put names between
+// ASCII text, so decoding the whole message gives `inspect`'s text.
+
+use self::util::{push64, push_dec, push_hex, put64, put_str, put_text, rd8, rd16, rd32, text_eq};
+use self::utf8::{check_utf8, push_utf8_error};
+
+const OK: u64 = 0;
+const FAILED: u64 = 1;
+
+// `IMAGE_FILE_MACHINE_AMD64`.
+const AMD64: u64 = 0x8664;
+
+// `IMAGE_FILE_HEADER` field offsets and size.
+const FILE_SECTION_COUNT: u64 = 2;
+const FILE_SYMBOL_TABLE: u64 = 8;
+const FILE_SYMBOL_COUNT: u64 = 12;
+const FILE_OPTIONAL_SIZE: u64 = 16;
+const FILE_HEADER_BYTES: u64 = 20;
+
+// `IMAGE_SECTION_HEADER` field offsets and size.
+const SECTION_HEADER_BYTES: u64 = 40;
+const SHORT_NAME_BYTES: u64 = 8;
+const SECTION_SIZE: u64 = 16;
+const SECTION_DATA: u64 = 20;
+const SECTION_RELOCATIONS: u64 = 24;
+const SECTION_RELOCATION_COUNT: u64 = 32;
+
+// `IMAGE_RELOCATION` field offsets and size.
+const RELOCATION_BYTES: u64 = 10;
+const RELOCATION_TYPE: u64 = 8;
+const REL_AMD64_ADDR32NB: u64 = 3;
+
+// `IMAGE_SYMBOL` field offsets and size.
+const SYMBOL_BYTES: u64 = 18;
+const SYMBOL_LONG_NAME: u64 = 4;
+const SYMBOL_SECTION: u64 = 12;
+const SYMBOL_TYPE: u64 = 14;
+const SYMBOL_CLASS: u64 = 16;
+const SYMBOL_AUX_COUNT: u64 = 17;
+const SYM_CLASS_EXTERNAL: u8 = 2;
+// The derived-type bits of a symbol's type, and their function value.
+const DERIVED_TYPE_MASK: u64 = 0x30;
+const DERIVED_FUNCTION: u64 = 0x20;
+
+// `RUNTIME_FUNCTION`: three image-relative words, each relocated.
+const RUNTIME_FUNCTION_BYTES: u64 = 12;
+const RUNTIME_FUNCTION_RELOCATIONS: u64 = 3;
+const RVA_BYTES: u64 = 4;
+
+// The `UNWIND_INFO` header: version and flags, then the unwind code count
+// at byte 2. Codes are two bytes each, padded to an even count.
+const UNWIND_HEADER_BYTES: u64 = 4;
+const UNWIND_CODE_COUNT: u64 = 2;
+const UNWIND_CODE_BYTES: u64 = 2;
+const UNWIND_VERSION_MASK: u64 = 7;
+const UNWIND_FLAGS_SHIFT: u64 = 3;
+const UNWIND_VERSION: u64 = 1;
+
+// A section name `/<decimal>` is an offset into the string table.
+const LONG_NAME_MARK: u8 = 47;
+const PLUS_SIGN: u8 = 43;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const DECIMAL_BASE: u64 = 10;
+
+const FUNCTION_TABLE: Str = ".pdata";
+const UNWIND_DATA: Str = ".xdata";
+
+// What `inspect` counts across sections.
+copy struct Tables {
+    runtime_functions: u64,
+    relocations: u64,
+    unwind_infos: u64,
+}
+
+fn fail(inout err: ChunkSeq[u8], in msg: ChunkSeq[u8]) {
+    err.clear();
+    push64(inout err, FAILED);
+    put_str(inout err, in msg.as_slice());
+}
+
+fn fail_text(inout err: ChunkSeq[u8], in msg: Str) {
+    err.clear();
+    push64(inout err, FAILED);
+    put_text(inout err, in msg);
+}
+
+fn truncated(inout err: ChunkSeq[u8], at: u64) {
+    let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    msg.extend(in "truncated COFF at ".as_bytes());
+    push_dec(inout msg, at);
+    fail(inout err, in msg);
+}
+
+// `u16_at` and `u32_at`: a read past the end sets the first error.
+fn word16(in bytes: Slice[u8], at: u64, inout err: ChunkSeq[u8]) -> u64 {
+    match rd16(in bytes, at) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => {
+            if err.len() == 0 {
+                truncated(inout err, at);
+            }
+            0
+        }
+    }
+}
+
+fn word32(in bytes: Slice[u8], at: u64, inout err: ChunkSeq[u8]) -> u64 {
+    match rd32(in bytes, at) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => {
+            if err.len() == 0 {
+                truncated(inout err, at);
+            }
+            0
+        }
+    }
+}
+
+// The bytes of an eight-byte name field up to its first NUL.
+fn short_name(in bytes: Slice[u8], at: u64, inout name: ChunkSeq[u8]) {
+    for k in 0..SHORT_NAME_BYTES {
+        let byte = rd8(in bytes, wrapping_add(at, k));
+        if byte == 0 {
+            return;
+        }
+        name.push(byte);
+    }
+}
+
+// The NUL-terminated string at `offset` in the string table.
+fn table_name(
+    in bytes: Slice[u8],
+    strings: u64,
+    offset: u64,
+    inout name: ChunkSeq[u8],
+    inout err: ChunkSeq[u8]
+) -> bool {
+    let start = wrapping_add(strings, offset);
+    if start > bytes.len() {
+        fail_text(inout err, in "string table truncated");
+        return false;
+    }
+    let mut end = start;
+    loop {
+        if end >= bytes.len() {
+            fail_text(inout err, in "unterminated name");
+            return false;
+        }
+        if rd8(in bytes, end) == 0 {
+            break;
+        }
+        end = wrapping_add(end, 1);
+    }
+    name.extend(in bytes[start..end]);
+    true
+}
+
+// `inspect`'s `section_name`: a short name, or `/` and the decimal offset of
+// a long one, parsed as `str::parse::<usize>` after `str::from_utf8` and
+// trimming trailing NULs.
+fn section_name(
+    in bytes: Slice[u8],
+    header: u64,
+    strings: u64,
+    inout name: ChunkSeq[u8],
+    inout err: ChunkSeq[u8]
+) -> bool {
+    if rd8(in bytes, header) != LONG_NAME_MARK {
+        short_name(in bytes, header, inout name);
+        return true;
+    }
+    let digits_at = wrapping_add(header, 1);
+    let digits_end = wrapping_add(header, SHORT_NAME_BYTES);
+    let check = check_utf8(in bytes[digits_at..digits_end]);
+    if !check.valid {
+        let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        push_utf8_error(inout msg, check);
+        fail(inout err, in msg);
+        return false;
+    }
+    let mut end = digits_end;
+    loop {
+        if end <= digits_at || rd8(in bytes, wrapping_sub(end, 1)) != 0 {
+            break;
+        }
+        end = wrapping_sub(end, 1);
+    }
+    let mut start = digits_at;
+    if start < end && rd8(in bytes, start) == PLUS_SIGN {
+        start = wrapping_add(start, 1);
+    }
+    if start >= end {
+        fail_text(inout err, in "bad long section name");
+        return false;
+    }
+    // At most seven digits: the offset cannot overflow.
+    let mut offset: u64 = 0;
+    for k in start..end {
+        let digit = rd8(in bytes, k);
+        if digit < ASCII_ZERO || digit > ASCII_NINE {
+            fail_text(inout err, in "bad long section name");
+            return false;
+        }
+        offset = wrapping_add(
+            wrapping_mul(offset, DECIMAL_BASE),
+            widen_u64(wrapping_sub(digit, ASCII_ZERO))
+        );
+    }
+    table_name(in bytes, strings, offset, inout name, inout err)
+}
+
+// `.pdata`: whole `RUNTIME_FUNCTION`s, every relocation an aligned
+// `ADDR32NB` inside the section.
+fn function_table(
+    in bytes: Slice[u8],
+    size: u64,
+    relocations_at: u64,
+    relocations: u64,
+    inout tables: Tables,
+    inout err: ChunkSeq[u8]
+) -> bool {
+    if size % RUNTIME_FUNCTION_BYTES != 0 {
+        let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        msg.extend(in ".pdata size ".as_bytes());
+        push_dec(inout msg, size);
+        msg.extend(in " is not a multiple of ".as_bytes());
+        push_dec(inout msg, RUNTIME_FUNCTION_BYTES);
+        fail(inout err, in msg);
+        return false;
+    }
+    tables
+        .runtime_functions = wrapping_add(tables.runtime_functions, size / RUNTIME_FUNCTION_BYTES);
+    for r in 0..relocations {
+        let at = wrapping_add(relocations_at, wrapping_mul(r, RELOCATION_BYTES));
+        let offset = word32(in bytes, at, inout err);
+        if err.len() != 0 {
+            return false;
+        }
+        let kind = word16(in bytes, wrapping_add(at, RELOCATION_TYPE), inout err);
+        if err.len() != 0 {
+            return false;
+        }
+        if kind != REL_AMD64_ADDR32NB {
+            let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            msg.extend(in ".pdata relocation type ".as_bytes());
+            push_hex(inout msg, kind);
+            msg.extend(in " is not ADDR32NB".as_bytes());
+            fail(inout err, in msg);
+            return false;
+        }
+        if offset % RVA_BYTES != 0 || wrapping_add(offset, RVA_BYTES) > size {
+            let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            msg.extend(in ".pdata relocation at ".as_bytes());
+            push_dec(inout msg, offset);
+            msg.extend(in " is misplaced".as_bytes());
+            fail(inout err, in msg);
+            return false;
+        }
+    }
+    tables.relocations = wrapping_add(tables.relocations, relocations);
+    true
+}
+
+// ".xdata record at {at}" and `what`.
+fn record_message(at: u64, in what: Str) -> ChunkSeq[u8] {
+    let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    msg.extend(in ".xdata record at ".as_bytes());
+    push_dec(inout msg, at);
+    msg.extend(in what.as_bytes());
+    msg
+}
+
+// `.xdata`: a sequence of version-1 `UNWIND_INFO`s without handlers.
+fn unwind_data(
+    in bytes: Slice[u8],
+    data_at: u64,
+    size: u64,
+    inout tables: Tables,
+    inout err: ChunkSeq[u8]
+) -> bool {
+    let mut at: u64 = 0;
+    loop {
+        if at >= size {
+            break;
+        }
+        if wrapping_add(at, UNWIND_HEADER_BYTES) > size {
+            fail_text(inout err, in ".xdata record truncated");
+            return false;
+        }
+        let record = wrapping_add(data_at, at);
+        let flags = widen_u64(rd8(in bytes, record));
+        if flags & UNWIND_VERSION_MASK != UNWIND_VERSION || flags >> UNWIND_FLAGS_SHIFT != 0 {
+            let mut msg = record_message(at, in ": version/flags ");
+            push_hex(inout msg, flags);
+            fail(inout err, in msg);
+            return false;
+        }
+        let codes = widen_u64(rd8(in bytes, wrapping_add(record, UNWIND_CODE_COUNT)));
+        let len = wrapping_add(
+            UNWIND_HEADER_BYTES,
+            wrapping_mul(UNWIND_CODE_BYTES, wrapping_add(codes, codes & 1))
+        );
+        if wrapping_add(at, len) > size {
+            let msg = record_message(at, in " overruns the section");
+            fail(inout err, in msg);
+            return false;
+        }
+        at = wrapping_add(at, len);
+        tables.unwind_infos = wrapping_add(tables.unwind_infos, 1);
+    }
+    true
+}
+
+// One section header: its name, its data in bounds and, for `.pdata` and
+// `.xdata`, the tables. Appends the name to `r#out`.
+fn inspect_section(
+    in bytes: Slice[u8],
+    header: u64,
+    strings: u64,
+    inout tables: Tables,
+    inout r#out: ChunkSeq[u8],
+    inout err: ChunkSeq[u8]
+) -> bool {
+    if wrapping_add(header, SECTION_HEADER_BYTES) > bytes.len() {
+        fail_text(inout err, in "section table truncated");
+        return false;
+    }
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !section_name(in bytes, header, strings, inout name, inout err) {
+        return false;
+    }
+    let size = word32(in bytes, wrapping_add(header, SECTION_SIZE), inout err);
+    let data_at = word32(in bytes, wrapping_add(header, SECTION_DATA), inout err);
+    let relocations_at = word32(in bytes, wrapping_add(header, SECTION_RELOCATIONS), inout err);
+    let relocations = word16(in bytes, wrapping_add(header, SECTION_RELOCATION_COUNT), inout err);
+    if size != 0 && wrapping_add(data_at, size) > bytes.len() {
+        let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        msg.extend(in "section ".as_bytes());
+        msg.extend(in name.as_slice());
+        msg.extend(in " data truncated".as_bytes());
+        fail(inout err, in msg);
+        return false;
+    }
+    let named = name.as_slice();
+    if text_eq(in named, 0, named.len(), in FUNCTION_TABLE) {
+        if !function_table(in bytes, size, relocations_at, relocations, inout tables, inout err) {
+            return false;
+        }
+    } else if text_eq(in named, 0, named.len(), in UNWIND_DATA) {
+        if !unwind_data(in bytes, data_at, size, inout tables, inout err) {
+            return false;
+        }
+    }
+    put_str(inout r#out, in named);
+    true
+}
+
+// A symbol's name: inline, or (four zero bytes first) a string table offset.
+fn symbol_name(
+    in bytes: Slice[u8],
+    at: u64,
+    strings: u64,
+    inout name: ChunkSeq[u8],
+    inout err: ChunkSeq[u8]
+) -> bool {
+    let first = word32(in bytes, at, inout err);
+    if first != 0 {
+        short_name(in bytes, at, inout name);
+        return true;
+    }
+    let offset = word32(in bytes, wrapping_add(at, SYMBOL_LONG_NAME), inout err);
+    table_name(in bytes, strings, offset, inout name, inout err)
+}
+
+// Defined external functions, skipping auxiliary records. Appends their
+// count and names to `r#out`.
+fn external_functions(
+    in bytes: Slice[u8],
+    symtab: u64,
+    symbols: u64,
+    strings: u64,
+    inout r#out: ChunkSeq[u8],
+    inout err: ChunkSeq[u8]
+) -> bool {
+    let count_at = r#out.len();
+    push64(inout r#out, 0);
+    let mut count: u64 = 0;
+    let mut index: u64 = 0;
+    loop {
+        if index >= symbols {
+            break;
+        }
+        let at = wrapping_add(symtab, wrapping_mul(index, SYMBOL_BYTES));
+        if wrapping_add(at, SYMBOL_BYTES) > bytes.len() {
+            fail_text(inout err, in "symbol table truncated");
+            return false;
+        }
+        let section = word16(in bytes, wrapping_add(at, SYMBOL_SECTION), inout err);
+        let kind = word16(in bytes, wrapping_add(at, SYMBOL_TYPE), inout err);
+        let class = rd8(in bytes, wrapping_add(at, SYMBOL_CLASS));
+        if class == SYM_CLASS_EXTERNAL
+            && section > 0
+            && kind & DERIVED_TYPE_MASK == DERIVED_FUNCTION
+        {
+            let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if !symbol_name(in bytes, at, strings, inout name, inout err) {
+                return false;
+            }
+            put_str(inout r#out, in name.as_slice());
+            count = wrapping_add(count, 1);
+        }
+        let aux = widen_u64(rd8(in bytes, wrapping_add(at, SYMBOL_AUX_COUNT)));
+        index = wrapping_add(index, wrapping_add(1, aux));
+    }
+    put64(inout r#out, count_at, count);
+    true
+}
+
+fn count_mismatch(inout err: ChunkSeq[u8], functions: u64, other: u64, in what: Str) {
+    let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_dec(inout msg, functions);
+    msg.extend(in " RUNTIME_FUNCTIONs but ".as_bytes());
+    push_dec(inout msg, other);
+    msg.extend(in what.as_bytes());
+    fail(inout err, in msg);
+}
+
+fn inspect_into(in bytes: Slice[u8], inout r#out: ChunkSeq[u8], inout err: ChunkSeq[u8]) {
+    let machine = word16(in bytes, 0, inout err);
+    if err.len() != 0 {
+        return;
+    }
+    if machine != AMD64 {
+        let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        msg.extend(in "COFF machine ".as_bytes());
+        push_hex(inout msg, machine);
+        msg.extend(in " is not AMD64".as_bytes());
+        fail(inout err, in msg);
+        return;
+    }
+    let count = word16(in bytes, FILE_SECTION_COUNT, inout err);
+    let symtab = word32(in bytes, FILE_SYMBOL_TABLE, inout err);
+    let symbols = word32(in bytes, FILE_SYMBOL_COUNT, inout err);
+    let optional = word16(in bytes, FILE_OPTIONAL_SIZE, inout err);
+    if err.len() != 0 {
+        return;
+    }
+    let strings = wrapping_add(symtab, wrapping_mul(symbols, SYMBOL_BYTES));
+    push64(inout r#out, machine);
+    push64(inout r#out, count);
+    let mut tables = Tables { runtime_functions: 0, relocations: 0, unwind_infos: 0 };
+    let first = wrapping_add(FILE_HEADER_BYTES, optional);
+    for i in 0..count {
+        let header = wrapping_add(first, wrapping_mul(i, SECTION_HEADER_BYTES));
+        if !inspect_section(in bytes, header, strings, inout tables, inout r#out, inout err) {
+            return;
+        }
+    }
+    let functions = tables.runtime_functions;
+    if tables.relocations != wrapping_mul(functions, RUNTIME_FUNCTION_RELOCATIONS) {
+        count_mismatch(inout err, functions, tables.relocations, in " relocations");
+        return;
+    }
+    if tables.unwind_infos != functions {
+        count_mismatch(inout err, functions, tables.unwind_infos, in " UNWIND_INFOs");
+        return;
+    }
+    push64(inout r#out, functions);
+    push64(inout r#out, tables.relocations);
+    push64(inout r#out, tables.unwind_infos);
+    let ok = external_functions(in bytes, symtab, symbols, strings, inout r#out, inout err);
+}
+
+// `native::windows::inspect` as result words: on success 0, the machine,
+// the section count and names, the `RUNTIME_FUNCTION`, `.pdata` relocation
+// and `UNWIND_INFO` counts, then the count and names of the defined external
+// functions; on failure 1 and the message.
+pub fn coff_inspect(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push64(inout r#out, OK);
+    inspect_into(in bytes, inout r#out, inout err);
+    if err.len() != 0 {
+        return err;
+    }
+    r#out
+}

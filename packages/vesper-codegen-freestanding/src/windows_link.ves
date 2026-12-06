@@ -1,0 +1,125 @@
+// The Windows linker command line (src/native_windows.rs):
+// `Linker::explicit(program).command(objects, output)`, the flavor's prefix
+// and then `link_args`.
+
+use self::util::{Span, push64, put_str, put_text, rd8, span_end, text_eq};
+
+const OK: u64 = 0;
+
+// `LinkerFlavor`.
+const FLAVOR_MSVC: u64 = 0;
+const FLAVOR_LLD_LINK: u64 = 1;
+const FLAVOR_RUST_LLD: u64 = 2;
+
+const LLD_LINK_STEM: Str = "lld-link";
+const RUST_LLD_STEM: Str = "rust-lld";
+const PARENT_DIRECTORY: Str = "..";
+const EXTENSION_DOT: u8 = 46;
+const ASCII_UPPER_A: u8 = 65;
+const ASCII_UPPER_Z: u8 = 90;
+const ASCII_CASE_BIT: u8 = 32;
+
+// The end of `Path::file_stem` within a file name: before the last dot,
+// unless the name has none, starts with its only dot, or is `..`.
+fn stem_end(in name: Slice[u8]) -> u64 {
+    if text_eq(in name, 0, name.len(), in PARENT_DIRECTORY) {
+        return name.len();
+    }
+    let mut k = name.len();
+    loop {
+        if k == 0 {
+            return name.len();
+        }
+        k = wrapping_sub(k, 1);
+        if rd8(in name, k) == EXTENSION_DOT {
+            break;
+        }
+    }
+    if k == 0 { name.len() } else { k }
+}
+
+fn ascii_lower(byte: u8) -> u8 {
+    if byte >= ASCII_UPPER_A && byte <= ASCII_UPPER_Z {
+        byte | ASCII_CASE_BIT
+    } else {
+        byte
+    }
+}
+
+// `name[..n].to_ascii_lowercase() == text`, for a lower-case `text`.
+fn lower_eq(in name: Slice[u8], n: u64, in text: Str) -> bool {
+    let text_bytes = text.as_bytes();
+    if n != text_bytes.len() {
+        return false;
+    }
+    for k in 0..n {
+        if ascii_lower(rd8(in name, k)) != rd8(in text_bytes, k) {
+            return false;
+        }
+    }
+    true
+}
+
+// `Linker::explicit`'s flavor from the program's file name (empty when the
+// path has none).
+pub fn linker_flavor(in file_name: Slice[u8]) -> u64 {
+    let stem = stem_end(in file_name);
+    if lower_eq(in file_name, stem, in LLD_LINK_STEM) {
+        FLAVOR_LLD_LINK
+    } else if lower_eq(in file_name, stem, in RUST_LLD_STEM) {
+        FLAVOR_RUST_LLD
+    } else {
+        FLAVOR_MSVC
+    }
+}
+
+fn push_arg(inout r#out: ChunkSeq[u8], inout count: u64, in arg: Slice[u8]) {
+    put_str(inout r#out, in arg);
+    count = wrapping_add(count, 1);
+}
+
+fn push_text_arg(inout r#out: ChunkSeq[u8], inout count: u64, in arg: Str) {
+    put_text(inout r#out, in arg);
+    count = wrapping_add(count, 1);
+}
+
+// The linker's arguments: `-flavor link` for `rust-lld`, then `link_args`:
+// the console options, `/OUT:`, the objects and `RUNTIME_LIBRARIES`.
+// Result: 0, the flavor, the argument count and the arguments.
+pub fn link_command(
+    in req: Slice[u8],
+    program: Span,
+    output: Span,
+    in objects: ChunkSeq[Span]
+) -> ChunkSeq[u8] {
+    let flavor = linker_flavor(in req[program.start..span_end(program)]);
+    let mut args: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut count: u64 = 0;
+    if flavor == FLAVOR_RUST_LLD {
+        push_text_arg(inout args, inout count, in "-flavor");
+        push_text_arg(inout args, inout count, in "link");
+    }
+    push_text_arg(inout args, inout count, in "/NOLOGO");
+    push_text_arg(inout args, inout count, in "/SUBSYSTEM:CONSOLE");
+    push_text_arg(inout args, inout count, in "/MACHINE:X64");
+    push_text_arg(inout args, inout count, in "/DEBUG:NONE");
+    push_text_arg(inout args, inout count, in "/OPT:REF,ICF");
+    let mut out_option: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    out_option.extend(in "/OUT:".as_bytes());
+    out_option.extend(in req[output.start..span_end(output)]);
+    push_arg(inout args, inout count, in out_option.as_slice());
+    for i in 0..objects.len() {
+        let object = objects.try_get(i).unwrap_or(Span { start: 0, len: 0 });
+        push_arg(inout args, inout count, in req[object.start..span_end(object)]);
+    }
+    push_text_arg(inout args, inout count, in "libcmt.lib");
+    push_text_arg(inout args, inout count, in "libucrt.lib");
+    push_text_arg(inout args, inout count, in "libvcruntime.lib");
+    push_text_arg(inout args, inout count, in "kernel32.lib");
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push64(inout r#out, OK);
+    push64(inout r#out, flavor);
+    push64(inout r#out, count);
+    r#out.extend(in args.as_slice());
+    r#out
+}
