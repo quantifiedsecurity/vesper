@@ -54,19 +54,37 @@ impl<'a> CodeImage<'a> {
     }
     /// Add a segment; overlapping or address-overflowing segments are rejected.
     pub fn add(&mut self, base: u64, bytes: &'a [u8]) -> Result<(), FlowError> {
-        let end = base
-            .checked_add(bytes.len() as u64)
-            .ok_or(FlowError::BadSegment { base })?;
-        if self
-            .segments
-            .iter()
-            .any(|s| base < s.base + s.bytes.len() as u64 && s.base < end)
-        {
+        if !Self::can_add_segment(&self.segments, base, bytes.len() as u64) {
             return Err(FlowError::BadSegment { base });
         }
         self.segments.push(CodeSegment { base, bytes });
         self.segments.sort_by_key(|s| s.base);
         Ok(())
+    }
+
+    #[cfg(vesper_port)]
+    fn can_add_segment(segments: &[CodeSegment<'_>], base: u64, len: u64) -> bool {
+        let mut pairs = Vec::with_capacity(segments.len() * 2);
+        for s in segments {
+            pairs.push(s.base);
+            pairs.push(s.bytes.len() as u64);
+        }
+        crate::port::vesper::chrono_code_image_can_add(&pairs, base, len) != 0
+    }
+
+    #[cfg(not(vesper_port))]
+    fn can_add_segment(segments: &[CodeSegment<'_>], base: u64, len: u64) -> bool {
+        Self::can_add_segment_rust(segments, base, len)
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    fn can_add_segment_rust(segments: &[CodeSegment<'_>], base: u64, len: u64) -> bool {
+        let Some(end) = base.checked_add(len) else {
+            return false;
+        };
+        !segments
+            .iter()
+            .any(|s| base < s.base + s.bytes.len() as u64 && s.base < end)
     }
     /// The bytes from `ip` to the end of its segment, continued into
     /// directly adjacent segments far enough to hold one instruction (at
@@ -742,4 +760,126 @@ pub fn reconstruct(
         open_tsc_from: 0,
     }
     .run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tracked_arena::TrackedArena;
+
+    #[test]
+    fn code_image_can_add_matches_rust() {
+        let b1 = [0u8; 16];
+        let b2 = [0u8; 32];
+        let existing = [
+            CodeSegment {
+                base: 0x1000,
+                bytes: &b1,
+            },
+            CodeSegment {
+                base: 0x2000,
+                bytes: &b2,
+            },
+        ];
+        let cases = [
+            (0x0ff0, 16),
+            (0x0ff0, 17),
+            (0x1010, 8),
+            (0x1ff0, 16),
+            (0x2010, 4),
+            (u64::MAX - 4, 8),
+        ];
+        for (base, len) in cases {
+            assert_eq!(
+                CodeImage::can_add_segment(&existing, base, len),
+                CodeImage::can_add_segment_rust(&existing, base, len),
+                "base={base:#x}, len={len}"
+            );
+        }
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
+    #[ignore = "ABBA speed benchmark; run with --ignored --nocapture"]
+    fn abba_chrono_geometry_and_segment() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const WARMUP_ITERS: usize = 500;
+        const BENCH_ITERS: usize = 200_000;
+        const ROUNDS: usize = 5;
+        const TEST_LEN: usize = 65_536;
+        const TEST_SHARD: usize = 4096;
+        const TEST_PAGE: usize = 4096;
+
+        let b1 = [0u8; 16];
+        let existing = [CodeSegment {
+            base: 0x1000,
+            bytes: &b1,
+        }];
+
+        let run_port = |iters: usize| -> u64 {
+            let mut acc = 0u64;
+            for _ in 0..iters {
+                if let Ok(c) = TrackedArena::shard_count_for(
+                    black_box(TEST_LEN),
+                    black_box(TEST_SHARD),
+                    black_box(TEST_PAGE),
+                ) {
+                    acc = acc.wrapping_add(c as u64);
+                }
+                if CodeImage::can_add_segment(&existing, black_box(0x2000), black_box(32)) {
+                    acc = acc.wrapping_add(1);
+                }
+            }
+            acc
+        };
+        let run_rust = |iters: usize| -> u64 {
+            let mut acc = 0u64;
+            for _ in 0..iters {
+                if let Ok(c) = TrackedArena::shard_count_for_rust(
+                    black_box(TEST_LEN),
+                    black_box(TEST_SHARD),
+                    black_box(TEST_PAGE),
+                ) {
+                    acc = acc.wrapping_add(c as u64);
+                }
+                if CodeImage::can_add_segment_rust(&existing, black_box(0x2000), black_box(32)) {
+                    acc = acc.wrapping_add(1);
+                }
+            }
+            acc
+        };
+
+        black_box(run_port(WARMUP_ITERS));
+        black_box(run_rust(WARMUP_ITERS));
+
+        let mut ratios = Vec::with_capacity(ROUNDS);
+        for _ in 0..ROUNDS {
+            let t0 = Instant::now();
+            black_box(run_port(BENCH_ITERS));
+            let a1 = t0.elapsed().as_nanos() as f64;
+
+            let t1 = Instant::now();
+            black_box(run_rust(BENCH_ITERS));
+            let b1 = t1.elapsed().as_nanos() as f64;
+
+            let t2 = Instant::now();
+            black_box(run_rust(BENCH_ITERS));
+            let b2 = t2.elapsed().as_nanos() as f64;
+
+            let t3 = Instant::now();
+            black_box(run_port(BENCH_ITERS));
+            let a2 = t3.elapsed().as_nanos() as f64;
+
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|x, y| x.total_cmp(y));
+        let median = ratios[ROUNDS / 2];
+        println!(
+            "abba_chrono_geometry_and_segment: median={median:.3}x [{:.3}, {:.3}]",
+            ratios[0],
+            ratios[ROUNDS - 1]
+        );
+    }
 }

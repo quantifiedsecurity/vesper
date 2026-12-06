@@ -84,15 +84,7 @@ impl TrackedArena {
     /// `page..=1 MiB`), zeroed and armed at epoch 0.
     pub fn new(len: usize, shard_len: usize) -> Result<Self, TrackedArenaError> {
         let page = vesper_fiber_abi::write_watch::page_size();
-        if !shard_len.is_power_of_two()
-            || shard_len < page.max(MIN_SHARD_LEN)
-            || shard_len > MAX_SHARD_LEN
-            || len == 0
-            || u32::try_from(len.div_ceil(shard_len)).is_err()
-        {
-            return Err(ArenaError::BadGeometry { len, shard_len }.into());
-        }
-        let count = len.div_ceil(shard_len);
+        let count = Self::shard_count_for(len, shard_len, page)?;
         let mut region = TrackedRegion::new(count * shard_len)?;
         region.arm()?;
         Ok(Self {
@@ -102,6 +94,52 @@ impl TrackedArena {
             epoch: 0,
             shards: count,
         })
+    }
+
+    #[cfg(vesper_port)]
+    pub(crate) fn shard_count_for(
+        len: usize,
+        shard_len: usize,
+        page: usize,
+    ) -> Result<usize, ArenaError> {
+        let count = crate::port::vesper::chrono_tracked_arena_geometry(
+            len as u64,
+            shard_len as u64,
+            page as u64,
+            MIN_SHARD_LEN as u64,
+            MAX_SHARD_LEN as u64,
+        );
+        if count == 0 {
+            Err(ArenaError::BadGeometry { len, shard_len })
+        } else {
+            Ok(count as usize)
+        }
+    }
+
+    #[cfg(not(vesper_port))]
+    pub(crate) fn shard_count_for(
+        len: usize,
+        shard_len: usize,
+        page: usize,
+    ) -> Result<usize, ArenaError> {
+        Self::shard_count_for_rust(len, shard_len, page)
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    pub(crate) fn shard_count_for_rust(
+        len: usize,
+        shard_len: usize,
+        page: usize,
+    ) -> Result<usize, ArenaError> {
+        if !shard_len.is_power_of_two()
+            || shard_len < page.max(MIN_SHARD_LEN)
+            || shard_len > MAX_SHARD_LEN
+            || len == 0
+            || u32::try_from(len.div_ceil(shard_len)).is_err()
+        {
+            return Err(ArenaError::BadGeometry { len, shard_len });
+        }
+        Ok(len.div_ceil(shard_len))
     }
     pub fn len(&self) -> usize {
         self.len
@@ -292,6 +330,32 @@ impl TrackedArena {
                 image: Box::new(image),
                 error,
             }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracked_arena_geometry_matches_rust() {
+        let cases = [
+            (0, 4096, 4096),
+            (4096, 0, 4096),
+            (4096, 3000, 4096),
+            (4096, 2048, 4096),
+            (4096, MAX_SHARD_LEN * 2, 4096),
+            (4096, 4096, 4096),
+            (4097, 4096, 4096),
+            (usize::MAX, 4096, 4096),
+        ];
+        for (len, shard_len, page) in cases {
+            assert_eq!(
+                TrackedArena::shard_count_for(len, shard_len, page),
+                TrackedArena::shard_count_for_rust(len, shard_len, page),
+                "len={len}, shard_len={shard_len}, page={page}"
+            );
         }
     }
 }
