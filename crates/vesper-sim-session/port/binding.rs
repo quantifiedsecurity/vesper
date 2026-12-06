@@ -874,6 +874,7 @@ unsafe extern "C" {
     fn vesper_sim_sim_validate_warp_bounds(max_in_flight: i64, max_leases: i64, n_nics: i64, n_links: i64, n_flows: i64, n_events: i64) -> i64;
     fn vesper_sim_sim_validate_warp_flow(result: *mut u64, malformed_ppm: i64, unknown_cid_ppm: i64, payload_bytes: i64, frame_bytes: i64, headroom: i64, bursts: i64, burst_packets: i64, burst_interval_ns: i64, start_ns: i64, first_pn: i64, max_virtual_ns: i64, acc_packets: i64) -> i64;
     fn vesper_sim_sim_validate_warp_link_params(loss_ppm: i64, dup_ppm: i64, reorder_ppm: i64, ge_g2b: i64, ge_b2g: i64, ge_lg: i64, ge_lb: i64, buffer_packets: i64, rate_bps: i64) -> i64;
+    fn vesper_sim_sim_value_uint_in_range(n: i64, bits: i64) -> i64;
     fn vesper_sim_sim_warp_admit_allows(in_flight: i64, egress_in_flight: i64, max_in_flight: i64) -> i64;
     fn vesper_sim_sim_warp_burst_packet(result: *mut u64, rng: *mut u64, cid: i64, pkt_num: i64, malformed_ppm: i64, unknown_cid_ppm: i64, payload_bytes: i64) -> i64;
     fn vesper_sim_splitmix_chance(state: *mut u64, ppm: i64) -> i64;
@@ -1532,6 +1533,15 @@ pub fn sim_validate_warp_link_params(loss_ppm: u64, dup_ppm: u64, reorder_ppm: u
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_sim_sim_validate_warp_link_params(loss_ppm as i64, dup_ppm as i64, reorder_ppm as i64, ge_g2b as i64, ge_b2g as i64, ge_lg as i64, ge_lb as i64, buffer_packets as i64, rate_bps as i64) };
     raw as u8
+}
+
+/// Calls `sim_value_uint_in_range` of the Vesper library `sim` (`vesper_sim_sim_value_uint_in_range`).
+pub fn sim_value_uint_in_range(n: u64, bits: u32) -> bool {
+    // SAFETY: `vesper_sim_sim_value_uint_in_range` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_sim_sim_value_uint_in_range(n as i64, bits as i64) };
+    raw != 0
 }
 
 /// Calls `sim_warp_admit_allows` of the Vesper library `sim` (`vesper_sim_sim_warp_admit_allows`).

@@ -67,7 +67,7 @@ fn decode_at(world: &World, ty: &Type, json: &Json, depth: usize) -> Result<Valu
                     "u32" => u32::BITS,
                     _ => u64::BITS,
                 };
-                if bits < u64::BITS && n >> bits != 0 {
+                if !crate::port::sim_value_uint_in_range(n, bits) {
                     return Err(format!("{n} is out of range for {name}"));
                 }
                 Ok(Value::UInt(n, bits))
@@ -269,5 +269,37 @@ fn encode_at(world: &World, ty: &Type, value: &Value, depth: usize) -> Result<Js
             _ => Err(mismatch()),
         },
         _ => Err(mismatch()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn uint_in_range_rust(n: u64, bits: u32) -> bool {
+        if bits < u64::BITS {
+            n >> bits == 0
+        } else {
+            bits == u64::BITS
+        }
+    }
+
+    #[test]
+    fn uint_in_range_matches_rust() {
+        for bits in [u8::BITS, u32::BITS, u64::BITS] {
+            for n in [
+                0u64,
+                1,
+                255,
+                256,
+                u32::MAX as u64,
+                u32::MAX as u64 + 1,
+                u64::MAX,
+            ] {
+                assert_eq!(
+                    crate::port::sim_value_uint_in_range(n, bits),
+                    uint_in_range_rust(n, bits),
+                    "n={n}, bits={bits}"
+                );
+            }
+        }
     }
 }
