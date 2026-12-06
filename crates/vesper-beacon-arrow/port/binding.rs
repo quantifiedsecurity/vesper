@@ -56,6 +56,8 @@ unsafe extern "C" {
     fn vesper_beacon_arrow_otap_severity_valid(number: i64, max_number: i64) -> i64;
     fn vesper_beacon_arrow_otap_span_kind_id(v: i64) -> i64;
     fn vesper_beacon_arrow_otap_temporality_id(v: i64, delta_val: i64, cum_val: i64) -> i64;
+    fn vesper_beacon_arrow_span_plan_charge_attr(attr_bytes: *mut u64, delta: i64, max_attr_bytes: i64) -> i64;
+    fn vesper_beacon_arrow_span_plan_check_rows(rows: i64, max_rows: i64, limit_rows: i64) -> i64;
     fn vesper_beacon_arrow_span_plan_reservations(rows: i64, max_intermediate: i64, max_output: i64, values_bytes: *mut u64, intermediate_reservation: *mut u64, output_reservation: *mut u64) -> i64;
     fn vesper_beacon_arrow_span_stream_into(wide: *mut u64, narrow: *mut u64, rows: i64, out: *mut u64) -> i64;
     fn vesper_beacon_arrow_span_stream_len(rows: i64) -> i64;
@@ -533,6 +535,27 @@ pub fn otap_temporality_id(v: i32, delta_val: i32, cum_val: i32) -> u8 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_beacon_arrow_otap_temporality_id(v as i64, delta_val as i64, cum_val as i64) };
     raw as u8
+}
+
+/// Calls `span_plan_charge_attr` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_span_plan_charge_attr`).
+pub fn span_plan_charge_attr(attr_bytes: &mut u64, delta: u64, max_attr_bytes: u64) -> u8 {
+    let mut arg_attr_bytes = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*attr_bytes, &mut arg_attr_bytes);
+    // SAFETY: `vesper_beacon_arrow_span_plan_charge_attr` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_arrow_span_plan_charge_attr(arg_attr_bytes.as_mut_ptr(), delta as i64, max_attr_bytes as i64) };
+    *attr_bytes = <u64 as Abi>::get(&arg_attr_bytes);
+    raw as u8
+}
+
+/// Calls `span_plan_check_rows` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_span_plan_check_rows`).
+pub fn span_plan_check_rows(rows: u64, max_rows: u64, limit_rows: u64) -> bool {
+    // SAFETY: `vesper_beacon_arrow_span_plan_check_rows` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_arrow_span_plan_check_rows(rows as i64, max_rows as i64, limit_rows as i64) };
+    raw != 0
 }
 
 /// Calls `span_plan_reservations` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_span_plan_reservations`).

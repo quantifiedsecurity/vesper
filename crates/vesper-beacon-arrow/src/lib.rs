@@ -97,9 +97,6 @@ const PLAN_INTERMEDIATE_LIMIT: u64 = 1;
 const PLAN_OUTPUT_LIMIT: u64 = 2;
 const PLAN_OVERFLOW: u64 = 3;
 
-fn add(a: usize, b: usize) -> Result<usize, ExportError> {
-    a.checked_add(b).ok_or(ExportError::Overflow)
-}
 fn mul(a: usize, b: usize) -> Result<usize, ExportError> {
     a.checked_mul(b).ok_or(ExportError::Overflow)
 }
@@ -115,16 +112,22 @@ fn plan(
     attributes: impl Iterator<Item = PrimaryAttribute>,
     limits: ExportLimits,
 ) -> Result<ExportPlan, ExportError> {
-    if rows > MAX_ROWS || rows > limits.max_rows {
+    if !binding::span_plan_check_rows(rows as u64, MAX_ROWS as u64, limits.max_rows as u64) {
         return Err(ExportError::RowLimit);
     }
-    let mut attribute_bytes = 0;
+    let mut attribute_bytes = 0u64;
     for attribute in attributes {
-        attribute_bytes = add(attribute_bytes, payload_bytes(attribute))?;
-        if attribute_bytes > limits.max_attribute_bytes {
-            return Err(ExportError::AttributeLimit);
+        match binding::span_plan_charge_attr(
+            &mut attribute_bytes,
+            payload_bytes(attribute) as u64,
+            limits.max_attribute_bytes as u64,
+        ) {
+            0 => {}
+            1 => return Err(ExportError::Overflow),
+            _ => return Err(ExportError::AttributeLimit),
         }
     }
+    let attribute_bytes = usize::try_from(attribute_bytes).map_err(|_| ExportError::Overflow)?;
     let mut values_bytes = 0u64;
     let mut intermediate_reservation = 0u64;
     let mut output_reservation = 0u64;
