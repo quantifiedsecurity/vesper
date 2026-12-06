@@ -131,10 +131,42 @@ unaffected for the same reason (see the PR for the run).
    recursion), so the corpus test runs on a 512 MiB thread. This is Rust's
    lowering, not the package.
 
+## Part 2, first slice: the coverage host side
+
+`coverage.ves` ports what the host computes from an instrumented run's
+buffer in `src/native_coverage.rs`: `NativeCoverage::run`'s argument check
+and outcome (exhaustion, the wrapper's status, an unknown status),
+`last_result`, `unsigned_view` and `feed_events`, plain and shadow (edge
+hits capped at the top bucket, comparison records, `br_table` case records
+and zigzag records). The entry is `backend_coverage_feed`.
+
+`tests/self_host_backend_coverage.rs` compiles each target with the real
+instrumentation, runs it, and gives the package the target's signature,
+its comparison sites, the arguments, the wrapper's status and every buffer
+word (`CoverageBuffer::words`, a snapshot accessor and the only Rust
+this slice adds). It compares the dumps byte for byte, under the default
+fuel and a fuel of 3:
+
+| Test | Runs | Differences |
+|---|--:|--:|
+| `fixture_feeds_match_rust`: 10 targets of `magic.ves` and an inline module (every outcome and carrier), 49 vectors plus two wrong arities, 2 fuels | 1,020 | 0 |
+| `corpus_feeds_match_rust`: 175 eligible functions of 204 single-file corpus programs with a `main`, 7 vectors each, 2 fuels | 2,450 | 0 |
+| `unknown_wrapper_status_is_an_error`: statuses past the last `Fail` and negative, against Rust's message text | 2 | 0 |
+| `optimized_package_agrees` (ignored): the optimized JIT build of the package on the fixture vectors | 490 | 0 |
+
+No run logged a `br_table` site: the instrumented JIT lowers without the
+CLIF optimizer that forms jump tables, so that branch is checked by
+reading only.
+
+Speed (aarch64, `port-compiler`, optimized package, ABBA per run over 422
+fixture runs, 64 repetitions each): Rust's host side 1.80 s, the Vesper
+entry 3.12 s including decoding the 11,306-word buffer, 1.73x.
+
 ## What's left
 
-- Part 2: coverage instrumentation through lane 1's lent builder, batch
-  builds and resource traces.
+- Part 2: the coverage instrumentation rewrite (the Cranelift IR pass and
+  the wrapper synthesis, through lane 1's lent builder), batch builds and
+  resource traces.
 - Part 3: the hybrid `backend_checks` module and its `verifiers` hook
   install (the swap), the full suite on the hybrid build, and the SH4
   scoreboard row.

@@ -166,6 +166,14 @@ impl CoverageBuffer {
     pub fn comparisons_executed(&self) -> u64 {
         self.words[CMP_COUNT].load(Ordering::Relaxed)
     }
+    /// Every word of the buffer in layout order: the input of
+    /// `@vesper/backend-checks`'s coverage feed (#1291).
+    pub fn words(&self) -> Vec<u64> {
+        self.words
+            .iter()
+            .map(|w| w.load(Ordering::Relaxed))
+            .collect()
+    }
     /// Logged `(site, lhs, rhs)` records of the last run.
     pub fn comparisons(&self) -> Vec<(u32, u64, u64)> {
         let n = (self.comparisons_executed() as usize).min(MAX_CMP_LOG);

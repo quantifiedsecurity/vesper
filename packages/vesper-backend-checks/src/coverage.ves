@@ -1,0 +1,411 @@
+// Module coverage of @vesper/backend-checks (see lib.ves): the host side of
+// native coverage, src/native_coverage.rs (SH4 lane 17 part 2, #1291).
+//
+// The instrumented code writes one buffer of words. Everything the host does
+// with that buffer after a run is here: `NativeCoverage::run`'s argument
+// check and outcome, `last_result`, the buffer's readers, `unsigned_view`
+// and the feed (`feed_events`, plain and shadow) that
+// `vesper fuzz --native-coverage` receives.
+//
+// The input (tests/self_host_backend_coverage.rs) is input.ves's string
+// table and word count, then:
+//
+// - the target's parameter kinds (a list of PARAM_*), its result kind
+//   (PARAM_* + 1, or NO_RESULT) and its `Fail[..]` effects (a list of
+//   symbols, in the order the wrapper numbers them);
+// - the run's arguments (a list of machine values) and the wrapper's exit
+//   status (an i64's bits);
+// - the comparison sites (a count, then SITE_WORDS words each);
+// - the buffer after the run (a list of BUFFER_WORDS words, laid out as
+//   `CoverageBuffer`).
+
+use @vesper/check-data::names::{Names, names_new};
+use @vesper/check-data::util::{n32, push_signed};
+use self::input::{Reader, WORD_BITS, open_input};
+use self::util::{NEWLINE, SPACE, U32_MAX, contains, g, put, putn};
+
+// `CoverageBuffer`'s layout: fixed words, the arguments, the comparison log
+// (with one scratch record past its end) and the edge map.
+const EDGE_SLOTS: u64 = 8192;
+const MAX_CMP_LOG: u64 = 1024;
+const MAX_ARGS: u64 = 32;
+const CMP_COUNT: u64 = 1;
+const FUEL: u64 = 2;
+const EXHAUSTED: u64 = 3;
+const STACK_HIT: u64 = 4;
+const RESULT: u64 = 6;
+const ARGS: u64 = 7;
+const CMP_LOG: u64 = ARGS + MAX_ARGS;
+// Words per comparison record: site, lhs, rhs.
+const RECORD: u64 = 3;
+const RECORD_LHS: u64 = 1;
+const RECORD_RHS: u64 = 2;
+const EDGES: u64 = CMP_LOG + RECORD * (MAX_CMP_LOG + 1);
+pub const BUFFER_WORDS: u64 = EDGES + EDGE_SLOTS;
+
+// `NativeParam`, the carrier of a parameter or result.
+const PARAM_I64: u64 = 0;
+const PARAM_U64: u64 = 1;
+const PARAM_U32: u64 = 2;
+const PARAM_U8: u64 = 3;
+const PARAM_BOOL: u64 = 4;
+// The result word: no scalar result, else its PARAM_* + 1.
+const NO_RESULT: u64 = 0;
+const U8_MAX: u64 = 255;
+
+// `CmpKind`.
+const KIND_EQ: u64 = 0;
+const KIND_NE: u64 = 1;
+const KIND_LT: u64 = 2;
+const KIND_LE: u64 = 3;
+const KIND_GT: u64 = 4;
+const KIND_GE: u64 = 5;
+
+// `SiteOp`.
+const OP_TABLE: u64 = 2;
+
+// A comparison site (`CmpSite`): kind, signed, operand bits, op and, for a
+// `br_table`, its case count.
+const SITE_SIGNED: u64 = 1;
+const SITE_BITS: u64 = 2;
+const SITE_OP: u64 = 3;
+const SITE_CASES: u64 = 4;
+const SITE_WORDS: u64 = 5;
+
+// The feed: Crucible's top hit-count bucket, the site-label bits of the
+// per-case `br_table` records, the zigzag records and a shadow target, and
+// how many `br_table` cases are reported.
+const MAX_EDGE_HITS: u64 = 128;
+const CASE_SITE: u64 = 1073741824;
+const ZIGZAG_SITE: u64 = 2147483648;
+const SHADOW_SITE: u64 = 536870912;
+// The low 22 bits of a site, shifted past the case index in a case label.
+const CASE_SITE_MASK: u64 = 4194303;
+const CASE_INDEX_BITS: u32 = 8;
+const MAX_TABLE_CASES: u64 = 256;
+const SIGN_SHIFT: u32 = 63;
+
+pub struct CoverageRun {
+    names: Names,
+    params: ChunkSeq[u64],
+    result: u64,
+    fails: ChunkSeq[u64],
+    args: ChunkSeq[u64],
+    status: u64,
+    sites: ChunkSeq[u64],
+    buffer: ChunkSeq[u64],
+}
+
+fn read_list(inout reader: Reader, in bytes: Slice[u8]) -> ChunkSeq[u64] {
+    let mut list: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let (at, n) = reader.list(in bytes, inout list);
+    list
+}
+
+pub fn read_run(in bytes: Slice[u8]) -> CoverageRun {
+    let mut names = names_new();
+    let mut reader = open_input(in bytes, inout names);
+    let params = read_list(inout reader, in bytes);
+    let result = reader.word(in bytes);
+    let fails = read_list(inout reader, in bytes);
+    let args = read_list(inout reader, in bytes);
+    let status = reader.word(in bytes);
+    let site_words = wrapping_mul(reader.word(in bytes), SITE_WORDS);
+    let mut sites: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..site_words {
+        sites.push(reader.word(in bytes));
+    }
+    let buffer = read_list(inout reader, in bytes);
+    CoverageRun {
+        names: names,
+        params: params,
+        result: result,
+        fails: fails,
+        args: args,
+        status: status,
+        sites: sites,
+        buffer: buffer,
+    }
+}
+
+fn param_name(inout r#out: ChunkSeq[u8], kind: u64) {
+    if kind == PARAM_I64 {
+        put(inout r#out, "i64");
+    } else if kind == PARAM_U64 {
+        put(inout r#out, "u64");
+    } else if kind == PARAM_U32 {
+        put(inout r#out, "u32");
+    } else if kind == PARAM_U8 {
+        put(inout r#out, "u8");
+    } else {
+        put(inout r#out, "bool");
+    }
+}
+
+fn kind_name(inout r#out: ChunkSeq[u8], kind: u64) {
+    if kind == KIND_EQ {
+        put(inout r#out, "Eq");
+    } else if kind == KIND_NE {
+        put(inout r#out, "Ne");
+    } else if kind == KIND_LT {
+        put(inout r#out, "Lt");
+    } else if kind == KIND_LE {
+        put(inout r#out, "Le");
+    } else if kind == KIND_GT {
+        put(inout r#out, "Gt");
+    } else {
+        put(inout r#out, "Ge");
+    }
+}
+
+fn flag(inout r#out: ChunkSeq[u8], value: bool) {
+    if value {
+        put(inout r#out, "true");
+    } else {
+        put(inout r#out, "false");
+    }
+}
+
+fn smaller(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+// Whether machine value `value` is in range for a parameter of `kind`.
+fn fits(kind: u64, value: u64) -> bool {
+    if kind == PARAM_U32 {
+        value <= U32_MAX
+    } else if kind == PARAM_U8 {
+        value <= U8_MAX
+    } else if kind == PARAM_BOOL {
+        value <= 1
+    } else {
+        true
+    }
+}
+
+// `NativeCoverage::run`'s argument check: true, or false after writing its
+// error line.
+fn check_args(in run: CoverageRun, inout r#out: ChunkSeq[u8]) -> bool {
+    if run.args.len() != run.params.len() {
+        put(inout r#out, "error expected ");
+        putn(inout r#out, run.params.len());
+        put(inout r#out, " argument(s), got ");
+        putn(inout r#out, run.args.len());
+        r#out.push(NEWLINE);
+        return false;
+    }
+    for i in 0..run.params.len() {
+        let kind = g(in run.params, i);
+        let value = g(in run.args, i);
+        if !fits(kind, value) {
+            put(inout r#out, "error argument ");
+            putn(inout r#out, i);
+            put(inout r#out, " (");
+            putn(inout r#out, value);
+            put(inout r#out, ") is out of range for ");
+            param_name(inout r#out, kind);
+            r#out.push(NEWLINE);
+            return false;
+        }
+    }
+    true
+}
+
+// `NativeCoverage::run`'s outcome: exhaustion first, then the wrapper's
+// status (0 returned, k raised `Fail` instance k - 1). An unknown status is
+// the run's error, like a bad argument: false after its error line.
+fn outcome(in run: CoverageRun, inout r#out: ChunkSeq[u8]) -> bool {
+    if g(in run.buffer, EXHAUSTED) != 0 {
+        put(inout r#out, "exhausted stack=");
+        flag(inout r#out, g(in run.buffer, STACK_HIT) != 0);
+    } else {
+        let status = wrapping_i64(run.status);
+        if status == 0 {
+            put(inout r#out, "returned");
+        } else if status >= 1 && run.status <= run.fails.len() {
+            put(inout r#out, "failed ");
+            run.names.write(n32(g(in run.fails, wrapping_sub(run.status, 1))), inout r#out);
+        } else {
+            put(inout r#out, "error native wrapper returned unknown status ");
+            push_signed(inout r#out, status);
+            r#out.push(NEWLINE);
+            return false;
+        }
+    }
+    r#out.push(NEWLINE);
+    true
+}
+
+// `NativeCoverage::last_result`: the result word narrowed to the result's
+// carrier.
+fn last_result(in run: CoverageRun) -> u64 {
+    let kind = wrapping_sub(run.result, 1);
+    let value = g(in run.buffer, RESULT);
+    if kind == PARAM_BOOL {
+        if value != 0 { 1 } else { 0 }
+    } else if kind == PARAM_U8 {
+        value & U8_MAX
+    } else if kind == PARAM_U32 {
+        value & U32_MAX
+    } else {
+        value
+    }
+}
+
+// `unsigned_view`: a signed ordering comparison as `CmpKind`'s unsigned
+// evaluation of the zero-extended operands. When the sign bits differ the
+// unsigned order is the reverse of the signed one.
+pub fn unsigned_view(kind: u64, signed: bool, bits: u64, lhs: u64, rhs: u64) -> u64 {
+    if !signed || bits == 0 || bits > WORD_BITS {
+        return kind;
+    }
+    let sign = wrapping_shl_u64(1, wrapping_u32(wrapping_sub(bits, 1)));
+    if (lhs & sign) == (rhs & sign) {
+        return kind;
+    }
+    if kind == KIND_LT {
+        KIND_GT
+    } else if kind == KIND_LE {
+        KIND_GE
+    } else if kind == KIND_GT {
+        KIND_LT
+    } else if kind == KIND_GE {
+        KIND_LE
+    } else {
+        kind
+    }
+}
+
+// An operand sign-extended from `bits` when the site is signed.
+fn extend(value: u64, signed: bool, bits: u64) -> i64 {
+    if bits < WORD_BITS && signed {
+        let shift = wrapping_u32(wrapping_sub(WORD_BITS, bits));
+        wrapping_shr_i64(wrapping_i64(wrapping_shl_u64(value, shift)), shift)
+    } else {
+        wrapping_i64(value)
+    }
+}
+
+// The zigzag tape encoding of `n`.
+fn zigzag(n: i64) -> u64 {
+    wrapping_shl_u64(wrapping_u64(n), 1) ^ wrapping_u64(wrapping_shr_i64(n, SIGN_SHIFT))
+}
+
+fn edge_line(inout r#out: ChunkSeq[u8], slot: u64, hits: u64) {
+    put(inout r#out, "edge ");
+    putn(inout r#out, slot);
+    r#out.push(SPACE);
+    putn(inout r#out, hits);
+    r#out.push(NEWLINE);
+}
+
+fn cmp_line(inout r#out: ChunkSeq[u8], site: u64, kind: u64, lhs: u64, rhs: u64) {
+    put(inout r#out, "cmp ");
+    putn(inout r#out, site);
+    r#out.push(SPACE);
+    kind_name(inout r#out, kind);
+    r#out.push(SPACE);
+    putn(inout r#out, lhs);
+    r#out.push(SPACE);
+    putn(inout r#out, rhs);
+    r#out.push(NEWLINE);
+}
+
+// One logged comparison record: the record itself, a `br_table`'s per-case
+// records and, when the target has an `i64` parameter, the zigzag record.
+fn feed_record(
+    in run: CoverageRun,
+    inout r#out: ChunkSeq[u8],
+    site: u64,
+    lhs: u64,
+    rhs: u64,
+    site_bit: u64,
+    zigzag_too: bool
+) {
+    let row = wrapping_mul(site, SITE_WORDS);
+    let kind = g(in run.sites, row);
+    let signed = g(in run.sites, wrapping_add(row, SITE_SIGNED)) != 0;
+    let bits = g(in run.sites, wrapping_add(row, SITE_BITS));
+    let label = site | site_bit;
+    cmp_line(inout r#out, label, unsigned_view(kind, signed, bits, lhs, rhs), lhs, rhs);
+    if g(in run.sites, wrapping_add(row, SITE_OP)) == OP_TABLE {
+        let cases = smaller(g(in run.sites, wrapping_add(row, SITE_CASES)), MAX_TABLE_CASES);
+        let case_label = CASE_SITE
+            | site_bit
+            | wrapping_shl_u64(site & CASE_SITE_MASK, CASE_INDEX_BITS);
+        for k in 0..cases {
+            cmp_line(inout r#out, case_label | k, KIND_EQ, lhs, k);
+        }
+    }
+    if zigzag_too {
+        let mut zigzag_kind = KIND_EQ;
+        if kind == KIND_NE {
+            zigzag_kind = KIND_NE;
+        }
+        cmp_line(
+            inout r#out,
+            label | ZIGZAG_SITE,
+            zigzag_kind,
+            zigzag(extend(lhs, signed, bits)),
+            zigzag(extend(rhs, signed, bits))
+        );
+    }
+}
+
+// `feed_labelled`: every hit edge slot (offset by `edge_offset`, hits capped
+// at the top bucket), then every logged comparison whose site exists.
+fn feed(in run: CoverageRun, inout r#out: ChunkSeq[u8], edge_offset: u64, site_bit: u64) {
+    for slot in 0..EDGE_SLOTS {
+        let hits = g(in run.buffer, wrapping_add(EDGES, slot));
+        if hits != 0 {
+            edge_line(inout r#out, wrapping_add(slot, edge_offset), smaller(hits, MAX_EDGE_HITS));
+        }
+    }
+    let zigzag_too = contains(in run.params, PARAM_I64);
+    let site_count = run.sites.len() / SITE_WORDS;
+    let logged = smaller(g(in run.buffer, CMP_COUNT), MAX_CMP_LOG);
+    for i in 0..logged {
+        let at = wrapping_add(CMP_LOG, wrapping_mul(RECORD, i));
+        let site = g(in run.buffer, at) & U32_MAX;
+        if site >= site_count {
+            continue;
+        }
+        feed_record(
+            in run,
+            inout r#out,
+            site,
+            g(in run.buffer, wrapping_add(at, RECORD_LHS)),
+            g(in run.buffer, wrapping_add(at, RECORD_RHS)),
+            site_bit,
+            zigzag_too
+        );
+    }
+}
+
+// The dump of one run: the run error alone, or the outcome, the result
+// (when the target has a scalar one), fuel left, comparisons executed, the
+// feed and the shadow feed.
+pub fn coverage_dump(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let run = read_run(in bytes);
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !check_args(in run, inout r#out) {
+        return r#out;
+    }
+    if !outcome(in run, inout r#out) {
+        return r#out;
+    }
+    if run.result != NO_RESULT {
+        put(inout r#out, "result ");
+        putn(inout r#out, last_result(in run));
+        r#out.push(NEWLINE);
+    }
+    put(inout r#out, "fuel ");
+    putn(inout r#out, g(in run.buffer, FUEL));
+    put(inout r#out, "\ncompares ");
+    putn(inout r#out, g(in run.buffer, CMP_COUNT));
+    put(inout r#out, "\nfeed\n");
+    feed(in run, inout r#out, 0, 0);
+    put(inout r#out, "shadow\n");
+    feed(in run, inout r#out, EDGE_SLOTS, SHADOW_SITE);
+    r#out
+}

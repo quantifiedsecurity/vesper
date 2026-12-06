@@ -13,12 +13,19 @@ Stage-5 verifiers over the Cranelift functions that native lowering emits.
 | `realtime.ves` | resonance `call_graph_from_clif`; the confinement check is `@vesper/resonance` |
 | `detfloat.ves` | `vesper_kinetic::detfloat::audit` |
 | `verify.ves` | `verify_emitted`, `capability_verifiers`, `policy_from_capabilities` |
+| `coverage.ves` | the host side of `native_coverage`: `NativeCoverage::run`'s argument check and outcome, `last_result`, `unsigned_view`, `feed_events` |
 | `lib.ves` | `render` and the entries |
 
 Rust stays the default build. The Vesper package is a test of the compiler:
 `tests/self_host_backend_checks.rs` runs both over the verifier fixtures,
 the capability fixtures and the corpus and compares the reports byte for
 byte.
+
+Part 2 starts with the host side of `src/native_coverage.rs`:
+`tests/self_host_backend_coverage.rs` runs fuzz targets with the real
+instrumentation and compares what Rust and `coverage.ves` compute from each
+run's buffer. The instrumentation rewrite itself, batch builds and resource
+traces are still Rust only.
 
 ## Input
 
@@ -36,6 +43,10 @@ object ISA, and `verify_function`'s verdict. The verifiers' logic is not.
   timing.
 - `backend_verify_decode(in input: Str) -> u64`: decoding only, the timing
   baseline.
+- `backend_coverage_feed(in input: Str) -> ChunkSeq[u64]`: one coverage run's
+  dump packed by `pack_text`: the outcome, the result, fuel left,
+  comparisons executed and both feeds, or `error <message>`. The input
+  layout is in the header of `coverage.ves`.
 
 ## Reusing the stack analysis
 
