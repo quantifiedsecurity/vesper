@@ -1,0 +1,178 @@
+// Module cdc_codec of @vesper/flux: CdcHeader encode/decode (cdc.rs) and
+// KafkaGroupSource metadata/record codecs (kafka_group.rs).
+use self::CdcErr;
+
+const HEADER_BYTES: u64 = 32;
+const CELL_BYTES: u64 = 8;
+const HEADER_FIELDS: u64 = 6;
+const LSN_AT: u64 = 0;
+const EVENT_TS_AT: u64 = 8;
+const WEIGHT_AT: u64 = 16;
+const PARTITION_AT: u64 = 24;
+const SCHEMA_AT: u64 = 28;
+const FLAGS_AT: u64 = 30;
+
+const BYTE_MASK: u64 = 255;
+const U16_MASK: u64 = 65535;
+const U32_MASK: u64 = 4294967295;
+const SHIFT_8: u64 = 8;
+const SHIFT_16: u64 = 16;
+const SHIFT_32: u64 = 32;
+
+const META_PREFIX_LEN: u64 = 10;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const DECIMAL_BASE: u64 = 10;
+const U64_MAX_DIV_10: u64 = 1844674407370955161;
+const U64_MAX_MOD_10: u64 = 5;
+const MAX_U64_DIGITS: u64 = 20;
+const MAX_RECORD_CELLS: u64 = 2305843009213693947;
+
+fn put_u16(inout r#out: ChunkSeq[u8], v: u64) {
+    r#out.push(wrapping_u8(v & BYTE_MASK));
+    r#out.push(wrapping_u8((v >> SHIFT_8) & BYTE_MASK));
+}
+
+fn put_u32(inout r#out: ChunkSeq[u8], v: u64) {
+    put_u16(inout r#out, v & U16_MASK);
+    put_u16(inout r#out, (v >> SHIFT_16) & U16_MASK);
+}
+
+fn put_u64(inout r#out: ChunkSeq[u8], v: u64) {
+    put_u32(inout r#out, v & U32_MASK);
+    put_u32(inout r#out, v >> SHIFT_32);
+}
+
+fn byte_at(in s: Slice[u8], at: u64) -> u8 {
+    match s.try_get(at) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn le16(in s: Slice[u8], at: u64) -> u64 {
+    match s.try_read_u16_le(at) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    }
+}
+
+fn le32(in s: Slice[u8], at: u64) -> u64 {
+    match s.try_read_u32_le(at) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    }
+}
+
+fn le64(in s: Slice[u8], at: u64) -> u64 {
+    match s.try_read_u64_le(at) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+pub fn encode_cdc_header(
+    source_lsn: u64,
+    event_ts_ms: i64,
+    z_weight: i64,
+    partition_id: u64,
+    schema_id: u64,
+    flags: u64
+) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::with_capacity[u8](HEADER_BYTES);
+    put_u64(inout r#out, source_lsn);
+    put_u64(inout r#out, wrapping_u64(event_ts_ms));
+    put_u64(inout r#out, wrapping_u64(z_weight));
+    put_u32(inout r#out, partition_id);
+    put_u16(inout r#out, schema_id);
+    put_u16(inout r#out, flags);
+    r#out
+}
+
+pub fn decode_cdc_header(in bytes: Slice[u8]) -> ChunkSeq[i64] eff [Fail[CdcErr]] {
+    if bytes.len() != HEADER_BYTES {
+        Fail::raise(CdcErr::HeaderLength);
+    }
+    let mut r#out = ChunkSeq::with_capacity[i64](HEADER_FIELDS);
+    r#out.push(wrapping_i64(le64(in bytes, LSN_AT)));
+    r#out.push(wrapping_i64(le64(in bytes, EVENT_TS_AT)));
+    r#out.push(wrapping_i64(le64(in bytes, WEIGHT_AT)));
+    r#out.push(wrapping_i64(le32(in bytes, PARTITION_AT)));
+    r#out.push(wrapping_i64(le16(in bytes, SCHEMA_AT)));
+    r#out.push(wrapping_i64(le16(in bytes, FLAGS_AT)));
+    r#out
+}
+
+pub fn format_input_metadata(lsn: u64) -> ChunkSeq[u8] {
+    let mut rev = ChunkSeq::with_capacity[u8](MAX_U64_DIGITS);
+    let mut v = lsn;
+    if v == 0 {
+        rev.push(ASCII_ZERO);
+    } else {
+        while v > 0 {
+            let q = v / DECIMAL_BASE;
+            let rem = wrapping_sub(v, wrapping_mul(q, DECIMAL_BASE));
+            rev.push(wrapping_u8(wrapping_add(widen_u64(ASCII_ZERO), rem)));
+            v = q;
+        }
+    }
+    let len = rev.len();
+    let mut r#out = ChunkSeq::with_capacity[u8](wrapping_add(META_PREFIX_LEN, len));
+    r#out.extend(in "vflux/1 l=".as_bytes());
+    for i in 0..len {
+        let idx = wrapping_sub(wrapping_sub(len, 1), i);
+        let b = match rev.try_get(idx) {
+            Option::Some(ch) => ch,
+            Option::None => ASCII_ZERO,
+        };
+        r#out.push(b);
+    }
+    r#out
+}
+
+pub fn parse_input_metadata_bytes(in m: Slice[u8]) -> u64 eff [Fail[CdcErr]] {
+    let prefix = "vflux/1 l=".as_bytes();
+    if m.len() <= META_PREFIX_LEN {
+        Fail::raise(CdcErr::GroupOffsetMeta);
+    }
+    for i in 0..META_PREFIX_LEN {
+        if byte_at(in m, i) != byte_at(in prefix, i) {
+            Fail::raise(CdcErr::GroupOffsetMeta);
+        }
+    }
+    let mut acc: u64 = 0;
+    for i in META_PREFIX_LEN..m.len() {
+        let b = byte_at(in m, i);
+        if b < ASCII_ZERO || b > ASCII_NINE {
+            Fail::raise(CdcErr::GroupOffsetMeta);
+        }
+        let digit = wrapping_sub(widen_u64(b), widen_u64(ASCII_ZERO));
+        if acc > U64_MAX_DIV_10 || (acc == U64_MAX_DIV_10 && digit > U64_MAX_MOD_10) {
+            Fail::raise(CdcErr::GroupOffsetMeta);
+        }
+        acc = wrapping_add(wrapping_mul(acc, DECIMAL_BASE), digit);
+    }
+    acc
+}
+
+pub fn decode_group_record(in bytes: Slice[u8], width: u64) -> ChunkSeq[i64] eff [Fail[CdcErr]] {
+    if width > MAX_RECORD_CELLS {
+        Fail::raise(CdcErr::RecordLength);
+    }
+    let expected = wrapping_add(HEADER_BYTES, wrapping_mul(CELL_BYTES, width));
+    if bytes.len() != expected {
+        Fail::raise(CdcErr::RecordLength);
+    }
+    let mut r#out = ChunkSeq::with_capacity[i64](wrapping_add(HEADER_FIELDS, width));
+    r#out.push(wrapping_i64(le64(in bytes, LSN_AT)));
+    r#out.push(wrapping_i64(le64(in bytes, EVENT_TS_AT)));
+    r#out.push(wrapping_i64(le64(in bytes, WEIGHT_AT)));
+    r#out.push(wrapping_i64(le32(in bytes, PARTITION_AT)));
+    r#out.push(wrapping_i64(le16(in bytes, SCHEMA_AT)));
+    r#out.push(wrapping_i64(le16(in bytes, FLAGS_AT)));
+    for i in 0..width {
+        let at = wrapping_add(HEADER_BYTES, wrapping_mul(CELL_BYTES, i));
+        r#out.push(wrapping_i64(le64(in bytes, at)));
+    }
+    r#out
+}

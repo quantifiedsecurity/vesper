@@ -292,6 +292,9 @@ fn cdc_error(e: CdcErr) -> Error {
         CdcErr::PolicyLimit => Error::Limit("CDC policy"),
         CdcErr::PolicySchema => Error::Schema,
         CdcErr::PartitionOrder => Error::Cdc("partition order"),
+        CdcErr::HeaderLength => Error::Cdc("header length"),
+        CdcErr::GroupOffsetMeta => Error::Kafka("group offset metadata"),
+        CdcErr::RecordLength => Error::Cdc("record length"),
     }
 }
 
@@ -789,4 +792,74 @@ pub(crate) fn cdc_validate_policy(
         w(max_batch_bytes_limit),
     )
     .map_err(cdc_error)
+}
+
+pub(crate) fn cdc_encode_header(
+    source_lsn: u64,
+    event_ts_ms: i64,
+    z_weight: i64,
+    partition_id: u32,
+    schema_id: u16,
+    flags: u16,
+) -> [u8; crate::CdcHeader::BYTES] {
+    let bytes = binding::cdc_encode_header(
+        source_lsn,
+        event_ts_ms,
+        z_weight,
+        u64::from(partition_id),
+        u64::from(schema_id),
+        u64::from(flags),
+    );
+    let mut out = [0u8; crate::CdcHeader::BYTES];
+    out.copy_from_slice(&bytes);
+    out
+}
+
+pub(crate) fn cdc_decode_header(bytes: &[u8]) -> Result<crate::CdcHeader, Error> {
+    const IDX_LSN: usize = 0;
+    const IDX_TS: usize = 1;
+    const IDX_WEIGHT: usize = 2;
+    const IDX_PART: usize = 3;
+    const IDX_SCHEMA: usize = 4;
+    const IDX_FLAGS: usize = 5;
+    let words = binding::cdc_decode_header(bytes).map_err(cdc_error)?;
+    Ok(crate::CdcHeader {
+        source_lsn: words[IDX_LSN].cast_unsigned(),
+        event_ts_ms: words[IDX_TS],
+        z_weight: words[IDX_WEIGHT],
+        partition_id: words[IDX_PART].cast_unsigned() as u32,
+        schema_id: words[IDX_SCHEMA].cast_unsigned() as u16,
+        flags: words[IDX_FLAGS].cast_unsigned() as u16,
+    })
+}
+
+pub(crate) fn kg_input_metadata(lsn: u64) -> String {
+    String::from_utf8(binding::kg_input_metadata(lsn)).expect("metadata is ASCII")
+}
+
+pub(crate) fn kg_parse_input_metadata(m: &str) -> Result<u64, Error> {
+    binding::kg_parse_input_metadata(m.as_bytes()).map_err(cdc_error)
+}
+
+pub(crate) fn kg_decode_record(
+    bytes: &[u8],
+    width: usize,
+) -> Result<(crate::CdcHeader, Vec<i64>), Error> {
+    const IDX_LSN: usize = 0;
+    const IDX_TS: usize = 1;
+    const IDX_WEIGHT: usize = 2;
+    const IDX_PART: usize = 3;
+    const IDX_SCHEMA: usize = 4;
+    const IDX_FLAGS: usize = 5;
+    const HEADER_WORDS: usize = 6;
+    let words = binding::kg_decode_record(bytes, w(width)).map_err(cdc_error)?;
+    let header = crate::CdcHeader {
+        source_lsn: words[IDX_LSN].cast_unsigned(),
+        event_ts_ms: words[IDX_TS],
+        z_weight: words[IDX_WEIGHT],
+        partition_id: words[IDX_PART].cast_unsigned() as u32,
+        schema_id: words[IDX_SCHEMA].cast_unsigned() as u16,
+        flags: words[IDX_FLAGS].cast_unsigned() as u16,
+    };
+    Ok((header, words[HEADER_WORDS..].to_vec()))
 }

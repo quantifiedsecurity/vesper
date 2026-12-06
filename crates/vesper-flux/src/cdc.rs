@@ -1,5 +1,6 @@
 use super::{Circuit, Executor, TickInput};
 use crate::{Budget, CELL_BYTES, Error, ZSet, zset::Accumulator};
+#[cfg(test)]
 use std::ops::Range;
 
 /// Most source bindings one policy (and one checkpoint) may hold.
@@ -23,13 +24,33 @@ pub struct CdcHeader {
 impl CdcHeader {
     pub const BYTES: usize = 32;
     /// Each field's bytes in the encoded header.
+    #[cfg(test)]
     const LSN: Range<usize> = 0..8;
+    #[cfg(test)]
     const EVENT_TS: Range<usize> = 8..16;
+    #[cfg(test)]
     const WEIGHT: Range<usize> = 16..24;
+    #[cfg(test)]
     const PARTITION: Range<usize> = 24..28;
+    #[cfg(test)]
     const SCHEMA: Range<usize> = 28..30;
+    #[cfg(test)]
     const FLAGS: Range<usize> = 30..32;
     pub fn encode(self) -> [u8; Self::BYTES] {
+        crate::port::cdc_encode_header(
+            self.source_lsn,
+            self.event_ts_ms,
+            self.z_weight,
+            self.partition_id,
+            self.schema_id,
+            self.flags,
+        )
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        crate::port::cdc_decode_header(bytes)
+    }
+    #[cfg(test)]
+    pub(crate) fn encode_ref(self) -> [u8; Self::BYTES] {
         let mut out = [0; Self::BYTES];
         out[Self::LSN].copy_from_slice(&self.source_lsn.to_le_bytes());
         out[Self::EVENT_TS].copy_from_slice(&self.event_ts_ms.to_le_bytes());
@@ -39,7 +60,8 @@ impl CdcHeader {
         out[Self::FLAGS].copy_from_slice(&self.flags.to_le_bytes());
         out
     }
-    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+    #[cfg(test)]
+    pub(crate) fn decode_ref(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() != Self::BYTES {
             return Err(Error::Cdc("header length"));
         }
@@ -330,5 +352,33 @@ mod tests {
         for policy in &policies {
             assert_eq!(policy.validate(&circuit), policy.validate_ref(&circuit));
         }
+    }
+
+    #[test]
+    fn cdc_header_matches_reference() {
+        for header in [
+            CdcHeader {
+                source_lsn: 0,
+                event_ts_ms: 0,
+                z_weight: 0,
+                partition_id: 0,
+                schema_id: 0,
+                flags: 0,
+            },
+            CdcHeader {
+                source_lsn: u64::MAX,
+                event_ts_ms: i64::MIN,
+                z_weight: i64::MAX,
+                partition_id: u32::MAX,
+                schema_id: u16::MAX,
+                flags: 0x1234,
+            },
+        ] {
+            let bytes = header.encode();
+            assert_eq!(bytes, header.encode_ref());
+            assert_eq!(CdcHeader::decode(&bytes), CdcHeader::decode_ref(&bytes));
+        }
+        assert_eq!(CdcHeader::decode(&[0; 31]), CdcHeader::decode_ref(&[0; 31]));
+        assert_eq!(CdcHeader::decode(&[0; 33]), CdcHeader::decode_ref(&[0; 33]));
     }
 }

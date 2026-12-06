@@ -38,8 +38,10 @@ use super::kafka::{
 };
 use super::wire::{Fail, NO_GENERATION, code};
 use super::{Circuit, EpochSource, TickInput};
+#[cfg(test)]
+use crate::CELL_BYTES;
 use crate::zset::Accumulator;
-use crate::{Budget, CELL_BYTES, CdcHeader, DIGEST_BYTES, Error, Limits, Row};
+use crate::{Budget, CdcHeader, DIGEST_BYTES, Error, Limits, Row};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -333,9 +335,18 @@ fn fingerprint(
 }
 
 fn input_metadata(lsn: u64) -> String {
-    format!("vflux/1 l={lsn}")
+    crate::port::kg_input_metadata(lsn)
 }
 fn parse_input_metadata(m: &str) -> Result<u64, Error> {
+    crate::port::kg_parse_input_metadata(m)
+}
+
+#[cfg(test)]
+fn input_metadata_ref(lsn: u64) -> String {
+    format!("vflux/1 l={lsn}")
+}
+#[cfg(test)]
+fn parse_input_metadata_ref(m: &str) -> Result<u64, Error> {
     m.strip_prefix("vflux/1 l=")
         .and_then(|s| s.parse().ok())
         .ok_or(Error::Kafka("group offset metadata"))
@@ -729,6 +740,12 @@ impl KafkaGroupSource {
 
 fn decode(value: Option<&Vec<u8>>, width: usize) -> Result<(CdcHeader, Row), Error> {
     let bytes = value.ok_or(Error::Cdc("record without value"))?;
+    crate::port::kg_decode_record(bytes, width)
+}
+
+#[cfg(test)]
+fn decode_ref(value: Option<&Vec<u8>>, width: usize) -> Result<(CdcHeader, Row), Error> {
+    let bytes = value.ok_or(Error::Cdc("record without value"))?;
     if bytes.len() != CdcHeader::BYTES + CELL_BYTES * width {
         return Err(Error::Cdc("record length"));
     }
@@ -823,5 +840,44 @@ impl GroupOffsetSource for KafkaGroupSource {
     fn published(&self, epoch: u64) {
         let mut m = self.member.borrow_mut();
         m.published = Some(m.published.map_or(epoch, |p| p.max(epoch)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_metadata_and_decode_match_reference() {
+        for lsn in [0, 1, 9, 10, 42, 123_456_789, u64::MAX] {
+            let meta = input_metadata(lsn);
+            assert_eq!(meta, input_metadata_ref(lsn));
+            assert_eq!(parse_input_metadata(&meta), parse_input_metadata_ref(&meta));
+        }
+        for bad in [
+            "",
+            "vflux/1 l=",
+            "vflux/2 l=1",
+            "vflux/1 l=abc",
+            "vflux/1 l=-1",
+            "vflux/1 l=18446744073709551616",
+        ] {
+            assert_eq!(parse_input_metadata(bad), parse_input_metadata_ref(bad));
+        }
+
+        let header = CdcHeader {
+            source_lsn: 77,
+            event_ts_ms: -5,
+            z_weight: 2,
+            partition_id: 3,
+            schema_id: 9,
+            flags: 0,
+        };
+        let mut payload = header.encode().to_vec();
+        payload.extend_from_slice(&42i64.to_le_bytes());
+        payload.extend_from_slice(&(-99i64).to_le_bytes());
+        assert_eq!(decode(Some(&payload), 2), decode_ref(Some(&payload), 2));
+        assert_eq!(decode(Some(&payload), 1), decode_ref(Some(&payload), 1));
+        assert_eq!(decode(None, 2), decode_ref(None, 2));
     }
 }
