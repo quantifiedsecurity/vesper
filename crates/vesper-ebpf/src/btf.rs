@@ -244,6 +244,24 @@ pub struct Btf {
 }
 
 fn rd32(b: &[u8], at: usize) -> Result<u32, BtfError> {
+    #[cfg(vesper_port)]
+    {
+        const RD32_OUT_WORDS: usize = 1;
+        let mut out_val = [0u64; RD32_OUT_WORDS];
+        if crate::port_binding::btf_rd32(b, at as u64, &mut out_val) {
+            Ok(out_val[0] as u32)
+        } else {
+            Err(bad("truncated"))
+        }
+    }
+    #[cfg(not(vesper_port))]
+    {
+        rd32_reference(b, at)
+    }
+}
+
+#[cfg(any(test, not(vesper_port)))]
+fn rd32_reference(b: &[u8], at: usize) -> Result<u32, BtfError> {
     at.checked_add(size_of::<u32>())
         .and_then(|e| b.get(at..e))
         .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
@@ -600,6 +618,19 @@ impl BtfBuilder {
     }
 
     pub fn word(&mut self, v: u32) {
+        #[cfg(vesper_port)]
+        {
+            let encoded = crate::port_binding::btf_encode_word(u64::from(v));
+            self.types.extend_from_slice(&encoded);
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.word_reference(v);
+        }
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    fn word_reference(&mut self, v: u32) {
         self.types.extend_from_slice(&v.to_le_bytes());
     }
 
@@ -1388,6 +1419,81 @@ mod skip_mods_size_of_differential {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "btf::skip_mods+size_of port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+}
+
+#[cfg(all(test, vesper_port))]
+mod rd32_word_differential {
+    use super::*;
+
+    #[test]
+    fn vesper_rd32_and_word_match_reference() {
+        let buf = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66];
+        for at in 0..=6 {
+            assert_eq!(rd32(&buf, at), rd32_reference(&buf, at), "at={at}");
+        }
+        assert_eq!(
+            rd32(&buf, usize::MAX - 1),
+            rd32_reference(&buf, usize::MAX - 1)
+        );
+
+        for v in [0u32, 1, 0x1234_5678, u32::MAX] {
+            let mut b_v = BtfBuilder::new();
+            let mut b_r = BtfBuilder::new();
+            b_v.word(v);
+            b_r.word_reference(v);
+            assert_eq!(b_v.types, b_r.types, "v={v}");
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_rd32_and_word() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 20_000;
+        const EPOCHS: usize = 7;
+        let buf = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let mut b_v = BtfBuilder::new();
+        let mut b_r = BtfBuilder::new();
+        let time = |f: &mut dyn FnMut()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let mut port = || {
+            let _ = std::hint::black_box(rd32(&buf, 2));
+            b_v.types.clear();
+            b_v.word(0x1234_5678);
+            let _ = std::hint::black_box(&b_v.types);
+        };
+        let mut rust = || {
+            let _ = std::hint::black_box(rd32_reference(&buf, 2));
+            b_r.types.clear();
+            b_r.word_reference(0x1234_5678);
+            let _ = std::hint::black_box(&b_r.types);
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (
+                time(&mut port),
+                time(&mut rust),
+                time(&mut rust),
+                time(&mut port),
+            );
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "btf::rd32+word port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
