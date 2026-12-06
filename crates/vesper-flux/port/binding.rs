@@ -24,6 +24,7 @@ pub enum CdcErr {
     HeaderLength,
     GroupOffsetMeta,
     RecordLength,
+    OutputProgress,
 }
 
 impl Abi for CdcErr {
@@ -81,6 +82,9 @@ impl Abi for CdcErr {
             CdcErr::RecordLength => {
                 out[0] = 16;
             }
+            CdcErr::OutputProgress => {
+                out[0] = 17;
+            }
         }
     }
     fn get(words: &[u64]) -> Self {
@@ -102,6 +106,7 @@ impl Abi for CdcErr {
             14 => CdcErr::HeaderLength,
             15 => CdcErr::GroupOffsetMeta,
             16 => CdcErr::RecordLength,
+            17 => CdcErr::OutputProgress,
             tag => panic!("invalid CdcErr tag {tag} from Vesper"),
         }
     }
@@ -651,6 +656,7 @@ pub mod repr {
 
 const _: () = assert!(<() as Abi>::WORDS == 1);
 const _: () = assert!(<(u64, u64) as Abi>::WORDS == 2);
+const _: () = assert!(<(u64, u64, u64) as Abi>::WORDS == 3);
 const _: () = assert!(<CdcErr as Abi>::WORDS == 1);
 const _: () = assert!(<CircErr as Abi>::WORDS == 1);
 const _: () = assert!(<CpErr as Abi>::WORDS == 1);
@@ -690,6 +696,11 @@ unsafe extern "C" {
     fn vesper_flux_frontier_live_holds(live: i64) -> i64;
     fn vesper_flux_frontier_retire(gens: i64, holds: i64, live: *mut u64, watermark: *mut u64, slot: i64, generation: i64, timestamp: i64, fail: *mut u64) -> i64;
     fn vesper_flux_frontier_valid(gens: i64, holds: i64, live: i64, slot: i64, generation: i64, timestamp: i64) -> i64;
+    fn vesper_flux_kf_cdc_value(source_lsn: i64, event_ts_ms: i64, z_weight: i64, partition_id: i64, schema_id: i64, flags: i64, row: *mut u64) -> i64;
+    fn vesper_flux_kf_hex(b: *mut u64) -> i64;
+    fn vesper_flux_kf_parse_progress(result: *mut u64, meta: *mut u64, expected_tag_hex_len: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_kf_progress_metadata(epoch: i64, tag: *mut u64) -> i64;
+    fn vesper_flux_kf_splitmix64(key: i64) -> i64;
     fn vesper_flux_kg_decode_record(bytes: *mut u64, width: i64, fail: *mut u64) -> i64;
     fn vesper_flux_kg_input_metadata(lsn: i64) -> i64;
     fn vesper_flux_kg_parse_input_metadata(m: *mut u64, fail: *mut u64) -> i64;
@@ -1113,6 +1124,57 @@ pub fn frontier_valid(gens: &[u64], holds: &[i64], live: &[u8], slot: u64, gener
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_seq(gens, |seq_gens| vesper_port_abi::with_seq(holds, |seq_holds| vesper_port_abi::with_seq(live, |seq_live| unsafe { vesper_flux_frontier_valid(seq_gens as i64, seq_holds as i64, seq_live as i64, slot as i64, generation as i64, timestamp as i64) })));
     raw != 0
+}
+
+/// Calls `kf_cdc_value` of the Vesper library `flux` (`vesper_flux_kf_cdc_value`).
+pub fn kf_cdc_value(source_lsn: u64, event_ts_ms: i64, z_weight: i64, partition_id: u64, schema_id: u64, flags: u64, row: &[i64]) -> Vec<u8> {
+    // SAFETY: `vesper_flux_kf_cdc_value` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(row, |view_row| unsafe { vesper_flux_kf_cdc_value(source_lsn as i64, event_ts_ms as i64, z_weight as i64, partition_id as i64, schema_id as i64, flags as i64, view_row) });
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `kf_hex` of the Vesper library `flux` (`vesper_flux_kf_hex`).
+pub fn kf_hex(b: &[u8]) -> Vec<u8> {
+    // SAFETY: `vesper_flux_kf_hex` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(b, |view_b| unsafe { vesper_flux_kf_hex(view_b) });
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `kf_parse_progress` of the Vesper library `flux` (`vesper_flux_kf_parse_progress`).
+pub fn kf_parse_progress(meta: &[u8], expected_tag_hex_len: u64) -> Result<(u64, u64, u64), CdcErr> {
+    let mut result = [0u64; 3];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_kf_parse_progress` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(meta, |view_meta| unsafe { vesper_flux_kf_parse_progress(result.as_mut_ptr(), view_meta, expected_tag_hex_len as i64, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(<(u64, u64, u64) as Abi>::get(&result[0..])),
+        1 => Err(<CdcErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_kf_parse_progress"),
+    }
+}
+
+/// Calls `kf_progress_metadata` of the Vesper library `flux` (`vesper_flux_kf_progress_metadata`).
+pub fn kf_progress_metadata(epoch: u64, tag: &[u8]) -> Vec<u8> {
+    // SAFETY: `vesper_flux_kf_progress_metadata` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(tag, |view_tag| unsafe { vesper_flux_kf_progress_metadata(epoch as i64, view_tag) });
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `kf_splitmix64` of the Vesper library `flux` (`vesper_flux_kf_splitmix64`).
+pub fn kf_splitmix64(key: i64) -> u64 {
+    // SAFETY: `vesper_flux_kf_splitmix64` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_kf_splitmix64(key as i64) };
+    raw as u64
 }
 
 /// Calls `kg_decode_record` of the Vesper library `flux` (`vesper_flux_kg_decode_record`).

@@ -58,10 +58,10 @@ use super::wire::{
     ConnSettings, EARLIEST_TIMESTAMP, Fail, KResult, LATEST_TIMESTAMP, NO_GENERATION,
 };
 use super::{Circuit, EpochSource, TickInput};
+#[cfg(test)]
+use crate::splitmix64 as mix;
 use crate::zset::Accumulator;
-use crate::{
-    Budget, CELL_BYTES, CdcHeader, DIGEST_BYTES, Error, Limits, Row, ZSet, splitmix64 as mix,
-};
+use crate::{Budget, CELL_BYTES, CdcHeader, DIGEST_BYTES, Error, Limits, Row, ZSet};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -449,6 +449,10 @@ impl KafkaProducer {
 
 /// A Kafka record value in the Flux CDC format.
 pub fn cdc_value(header: CdcHeader, row: &[i64]) -> Vec<u8> {
+    crate::port::kf_cdc_value(header, row)
+}
+#[cfg(test)]
+fn cdc_value_ref(header: CdcHeader, row: &[i64]) -> Vec<u8> {
     let mut v = Vec::with_capacity(CdcHeader::BYTES + CELL_BYTES * row.len());
     v.extend_from_slice(&header.encode());
     for c in row {
@@ -464,6 +468,15 @@ pub fn kafka_record(value: Vec<u8>) -> KafkaRecord {
     }
 }
 fn decode_value(value: Option<&Vec<u8>>, width: usize) -> Result<(CdcHeader, Row), Error> {
+    let bytes = value.ok_or(Error::Cdc("record without value"))?;
+    width
+        .checked_mul(CELL_BYTES)
+        .and_then(|n| n.checked_add(CdcHeader::BYTES))
+        .ok_or(Error::Overflow)?;
+    crate::port::kg_decode_record(bytes, width)
+}
+#[cfg(test)]
+fn decode_value_ref(value: Option<&Vec<u8>>, width: usize) -> Result<(CdcHeader, Row), Error> {
     let bytes = value.ok_or(Error::Cdc("record without value"))?;
     let len = width
         .checked_mul(CELL_BYTES)
@@ -1095,9 +1108,12 @@ impl EpochSource for KafkaSource {
 const H_EPOCH: &str = "vesper-flux-epoch";
 const H_SEQ: &str = "vesper-flux-seq";
 const H_CIRCUIT: &str = "vesper-flux-circuit";
+#[cfg(test)]
 const PROGRESS_PREFIX: &str = "vflux/1";
 /// Progress metadata's field keys: the epoch and the circuit tag.
+#[cfg(test)]
 const PROGRESS_EPOCH: &str = "e=";
+#[cfg(test)]
 const PROGRESS_TAG: &str = "t=";
 /// Leading fingerprint bytes of an output record's circuit tag.
 const CIRCUIT_TAG_BYTES: usize = 16;
@@ -1195,6 +1211,10 @@ impl<S: CommitSink> std::fmt::Debug for KafkaSink<S> {
 
 fn output_partition(key: i64, partitions: i32) -> i32 {
     // partitions is 1..=1024, so the remainder fits.
+    (crate::port::kf_splitmix64(key) % partitions as u64) as i32
+}
+#[cfg(test)]
+fn output_partition_ref(key: i64, partitions: i32) -> i32 {
     (mix(u64::from_le_bytes(key.to_le_bytes())) % partitions as u64) as i32
 }
 fn header_u64(r: &KafkaRecord, name: &str) -> Result<u64, Error> {
@@ -1217,6 +1237,10 @@ fn circuit_tag(fp: &[u8; DIGEST_BYTES]) -> Vec<u8> {
     fp[..CIRCUIT_TAG_BYTES].to_vec()
 }
 fn hex(b: &[u8]) -> String {
+    crate::port::kf_hex(b)
+}
+#[cfg(test)]
+fn hex_ref(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 /// One decoded output record: epoch, seq, LSN, circuit tag, row, weight.
@@ -1242,12 +1266,20 @@ fn decode_output(r: &KafkaRecord, width: usize, partition: i32) -> Result<Output
 }
 /// Progress metadata: `vflux/1 e=<epoch> t=<circuit tag hex>`.
 fn progress_metadata(epoch: u64, tag: &[u8]) -> String {
-    format!(
-        "{PROGRESS_PREFIX} {PROGRESS_EPOCH}{epoch} {PROGRESS_TAG}{}",
-        hex(tag)
-    )
+    crate::port::kf_progress_metadata(epoch, tag)
 }
 fn parse_progress(meta: &str) -> Result<(u64, String), Error> {
+    crate::port::kf_parse_progress(meta, HEX_DIGITS * CIRCUIT_TAG_BYTES)
+}
+#[cfg(test)]
+fn progress_metadata_ref(epoch: u64, tag: &[u8]) -> String {
+    format!(
+        "{PROGRESS_PREFIX} {PROGRESS_EPOCH}{epoch} {PROGRESS_TAG}{}",
+        hex_ref(tag)
+    )
+}
+#[cfg(test)]
+fn parse_progress_ref(meta: &str) -> Result<(u64, String), Error> {
     let bad = Error::Kafka("output progress");
     let mut it = meta.split(' ');
     if it.next() != Some(PROGRESS_PREFIX) {
@@ -1757,5 +1789,55 @@ mod tests {
             KafkaConnection::connect(&empty).unwrap_err(),
             Error::Kafka("configuration")
         );
+    }
+
+    #[test]
+    fn kafka_helpers_match_reference() {
+        let header = CdcHeader {
+            source_lsn: 42,
+            event_ts_ms: -7,
+            z_weight: 3,
+            partition_id: 2,
+            schema_id: 1,
+            flags: 0,
+        };
+        let row = [10i64, -20, i64::MAX, i64::MIN];
+        let val = cdc_value(header, &row);
+        assert_eq!(val, cdc_value_ref(header, &row));
+        assert_eq!(decode_value(Some(&val), 4), decode_value_ref(Some(&val), 4));
+        assert_eq!(decode_value(Some(&val), 3), decode_value_ref(Some(&val), 3));
+        assert_eq!(decode_value(None, 4), decode_value_ref(None, 4));
+        assert_eq!(
+            decode_value(Some(&val), usize::MAX),
+            decode_value_ref(Some(&val), usize::MAX)
+        );
+
+        for key in [0i64, -1, 1, i64::MIN, i64::MAX] {
+            for parts in [1i32, 7, 1024] {
+                assert_eq!(
+                    output_partition(key, parts),
+                    output_partition_ref(key, parts)
+                );
+            }
+        }
+
+        let tag = [0x01u8, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
+        assert_eq!(hex(&tag), hex_ref(&tag));
+        for epoch in [0u64, 1, 999_999, u64::MAX] {
+            let meta = progress_metadata(epoch, &tag);
+            assert_eq!(meta, progress_metadata_ref(epoch, &tag));
+            assert_eq!(parse_progress(&meta), parse_progress_ref(&meta));
+        }
+        for bad in [
+            "",
+            "vflux/1",
+            "vflux/2 e=1 t=0123456789abcdef",
+            "vflux/1 e= t=0123456789abcdef",
+            "vflux/1 e=abc t=0123456789abcdef",
+            "vflux/1 e=1 t=0123",
+            "vflux/1 e=1 t=0123456789abcdef extra",
+        ] {
+            assert_eq!(parse_progress(bad), parse_progress_ref(bad));
+        }
     }
 }

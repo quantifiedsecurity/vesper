@@ -295,6 +295,7 @@ fn cdc_error(e: CdcErr) -> Error {
         CdcErr::HeaderLength => Error::Cdc("header length"),
         CdcErr::GroupOffsetMeta => Error::Kafka("group offset metadata"),
         CdcErr::RecordLength => Error::Cdc("record length"),
+        CdcErr::OutputProgress => Error::Kafka("output progress"),
     }
 }
 
@@ -862,4 +863,44 @@ pub(crate) fn kg_decode_record(
         flags: words[IDX_FLAGS].cast_unsigned() as u16,
     };
     Ok((header, words[HEADER_WORDS..].to_vec()))
+}
+
+pub(crate) fn kf_cdc_value(header: crate::CdcHeader, row: &[i64]) -> Vec<u8> {
+    binding::kf_cdc_value(
+        header.source_lsn,
+        header.event_ts_ms,
+        header.z_weight,
+        u64::from(header.partition_id),
+        u64::from(header.schema_id),
+        u64::from(header.flags),
+        row,
+    )
+}
+
+pub(crate) fn kf_splitmix64(key: i64) -> u64 {
+    binding::kf_splitmix64(key)
+}
+
+pub(crate) fn kf_hex(b: &[u8]) -> String {
+    String::from_utf8(binding::kf_hex(b)).expect("hex is ASCII")
+}
+
+pub(crate) fn kf_progress_metadata(epoch: u64, tag: &[u8]) -> String {
+    String::from_utf8(binding::kf_progress_metadata(epoch, tag)).expect("progress is ASCII")
+}
+
+pub(crate) fn kf_parse_progress(
+    meta: &str,
+    expected_tag_hex_len: usize,
+) -> Result<(u64, String), Error> {
+    let (epoch, tag_start, tag_len) =
+        binding::kf_parse_progress(meta.as_bytes(), w(expected_tag_hex_len)).map_err(cdc_error)?;
+    let start = usize::try_from(tag_start).map_err(|_| Error::Overflow)?;
+    let len = usize::try_from(tag_len).map_err(|_| Error::Overflow)?;
+    let tag = meta
+        .as_bytes()
+        .get(start..start + len)
+        .and_then(|s| std::str::from_utf8(s).ok())
+        .ok_or(Error::Kafka("output progress"))?;
+    Ok((epoch, tag.to_owned()))
 }

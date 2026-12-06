@@ -1,6 +1,7 @@
 // Module cdc_codec of @vesper/flux: CdcHeader encode/decode (cdc.rs) and
 // KafkaGroupSource metadata/record codecs (kafka_group.rs).
 use self::CdcErr;
+use self::util::cell;
 
 const HEADER_BYTES: u64 = 32;
 const CELL_BYTES: u64 = 8;
@@ -27,6 +28,21 @@ const U64_MAX_DIV_10: u64 = 1844674407370955161;
 const U64_MAX_MOD_10: u64 = 5;
 const MAX_U64_DIGITS: u64 = 20;
 const MAX_RECORD_CELLS: u64 = 2305843009213693947;
+
+const SPLITMIX_GAMMA: u64 = 11400714819323198485;
+const SPLITMIX_MUL_1: u64 = 13787848793156543929;
+const SPLITMIX_MUL_2: u64 = 10723151780598845931;
+const SPLITMIX_SHIFT_1: u64 = 30;
+const SPLITMIX_SHIFT_2: u64 = 27;
+const SPLITMIX_SHIFT_3: u64 = 31;
+
+const HEX_SHIFT: u64 = 4;
+const NIBBLE_MASK: u64 = 15;
+const ASCII_SPACE: u8 = 32;
+const ASCII_LOWER_A: u8 = 97;
+const DECIMAL_TEN_U64: u64 = 10;
+const PROGRESS_PREFIX_LEN: u64 = 7;
+const PROGRESS_FIELD_PREFIX_LEN: u64 = 2;
 
 fn put_u16(inout r#out: ChunkSeq[u8], v: u64) {
     r#out.push(wrapping_u8(v & BYTE_MASK));
@@ -175,4 +191,167 @@ pub fn decode_group_record(in bytes: Slice[u8], width: u64) -> ChunkSeq[i64] eff
         r#out.push(wrapping_i64(le64(in bytes, at)));
     }
     r#out
+}
+
+pub fn encode_cdc_value(
+    source_lsn: u64,
+    event_ts_ms: i64,
+    z_weight: i64,
+    partition_id: u64,
+    schema_id: u64,
+    flags: u64,
+    in row: Slice[i64]
+) -> ChunkSeq[u8] {
+    let n = row.len();
+    let mut r#out = ChunkSeq::with_capacity[u8](wrapping_add(
+        HEADER_BYTES,
+        wrapping_mul(CELL_BYTES, n)
+    ));
+    put_u64(inout r#out, source_lsn);
+    put_u64(inout r#out, wrapping_u64(event_ts_ms));
+    put_u64(inout r#out, wrapping_u64(z_weight));
+    put_u32(inout r#out, partition_id);
+    put_u16(inout r#out, schema_id);
+    put_u16(inout r#out, flags);
+    for i in 0..n {
+        put_u64(inout r#out, wrapping_u64(cell(in row, i)));
+    }
+    r#out
+}
+
+pub fn splitmix64_hash(key: i64) -> u64 {
+    let mut z = wrapping_add(wrapping_u64(key), SPLITMIX_GAMMA);
+    z = wrapping_mul(z ^ (z >> SPLITMIX_SHIFT_1), SPLITMIX_MUL_1);
+    z = wrapping_mul(z ^ (z >> SPLITMIX_SHIFT_2), SPLITMIX_MUL_2);
+    z ^ (z >> SPLITMIX_SHIFT_3)
+}
+
+fn hex_nibble(n: u64) -> u8 {
+    if n < DECIMAL_TEN_U64 {
+        wrapping_u8(wrapping_add(widen_u64(ASCII_ZERO), n))
+    } else {
+        wrapping_u8(wrapping_add(widen_u64(ASCII_LOWER_A), wrapping_sub(n, DECIMAL_TEN_U64)))
+    }
+}
+
+pub fn hex_encode(in b: Slice[u8]) -> ChunkSeq[u8] {
+    let n = b.len();
+    let mut r#out = ChunkSeq::with_capacity[u8](wrapping_mul(2, n));
+    for i in 0..n {
+        let byte = widen_u64(byte_at(in b, i));
+        r#out.push(hex_nibble((byte >> HEX_SHIFT) & NIBBLE_MASK));
+        r#out.push(hex_nibble(byte & NIBBLE_MASK));
+    }
+    r#out
+}
+
+fn push_decimal(inout r#out: ChunkSeq[u8], value: u64) {
+    let mut rev = ChunkSeq::with_capacity[u8](MAX_U64_DIGITS);
+    let mut v = value;
+    if v == 0 {
+        rev.push(ASCII_ZERO);
+    } else {
+        while v > 0 {
+            let q = v / DECIMAL_BASE;
+            let rem = wrapping_sub(v, wrapping_mul(q, DECIMAL_BASE));
+            rev.push(wrapping_u8(wrapping_add(widen_u64(ASCII_ZERO), rem)));
+            v = q;
+        }
+    }
+    let len = rev.len();
+    for i in 0..len {
+        let idx = wrapping_sub(wrapping_sub(len, 1), i);
+        let b = match rev.try_get(idx) {
+            Option::Some(ch) => ch,
+            Option::None => ASCII_ZERO,
+        };
+        r#out.push(b);
+    }
+}
+
+pub fn format_progress_metadata(epoch: u64, in tag: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::with_capacity[u8](wrapping_add(
+        MAX_U64_DIGITS,
+        wrapping_add(PROGRESS_PREFIX_LEN, wrapping_mul(2, tag.len()))
+    ));
+    r#out.extend(in "vflux/1 e=".as_bytes());
+    push_decimal(inout r#out, epoch);
+    r#out.extend(in " t=".as_bytes());
+    let hex_bytes = hex_encode(in tag);
+    r#out.extend(in hex_bytes.as_slice());
+    r#out
+}
+
+fn parse_u64_span(in m: Slice[u8], start: u64, end: u64) -> u64 eff [Fail[CdcErr]] {
+    if start >= end {
+        Fail::raise(CdcErr::OutputProgress);
+    }
+    let mut acc: u64 = 0;
+    for i in start..end {
+        let b = byte_at(in m, i);
+        if b < ASCII_ZERO || b > ASCII_NINE {
+            Fail::raise(CdcErr::OutputProgress);
+        }
+        let digit = wrapping_sub(widen_u64(b), widen_u64(ASCII_ZERO));
+        if acc > U64_MAX_DIV_10 || (acc == U64_MAX_DIV_10 && digit > U64_MAX_MOD_10) {
+            Fail::raise(CdcErr::OutputProgress);
+        }
+        acc = wrapping_add(wrapping_mul(acc, DECIMAL_BASE), digit);
+    }
+    acc
+}
+
+pub fn parse_progress_metadata(
+    in m: Slice[u8],
+    expected_tag_hex_len: u64
+) -> (u64, u64, u64) eff [Fail[CdcErr]] {
+    let len = m.len();
+    let prefix = "vflux/1".as_bytes();
+    if len <= PROGRESS_PREFIX_LEN {
+        Fail::raise(CdcErr::OutputProgress);
+    }
+    for i in 0..PROGRESS_PREFIX_LEN {
+        if byte_at(in m, i) != byte_at(in prefix, i) {
+            Fail::raise(CdcErr::OutputProgress);
+        }
+    }
+    if byte_at(in m, PROGRESS_PREFIX_LEN) != ASCII_SPACE {
+        Fail::raise(CdcErr::OutputProgress);
+    }
+    let e_start = wrapping_add(PROGRESS_PREFIX_LEN, 1);
+    let mut sp2 = e_start;
+    while sp2 < len && byte_at(in m, sp2) != ASCII_SPACE {
+        sp2 = wrapping_add(sp2, 1);
+    }
+    if sp2 >= len || wrapping_sub(sp2, e_start) <= PROGRESS_FIELD_PREFIX_LEN {
+        Fail::raise(CdcErr::OutputProgress);
+    }
+    let e_tag = "e=".as_bytes();
+    if byte_at(in m, e_start) != byte_at(in e_tag, 0)
+        || byte_at(in m, wrapping_add(e_start, 1)) != byte_at(in e_tag, 1)
+    {
+        Fail::raise(CdcErr::OutputProgress);
+    }
+    let epoch = parse_u64_span(in m, wrapping_add(e_start, PROGRESS_FIELD_PREFIX_LEN), sp2);
+    let t_start = wrapping_add(sp2, 1);
+    if wrapping_sub(len, t_start) < PROGRESS_FIELD_PREFIX_LEN {
+        Fail::raise(CdcErr::OutputProgress);
+    }
+    let t_tag = "t=".as_bytes();
+    if byte_at(in m, t_start) != byte_at(in t_tag, 0)
+        || byte_at(in m, wrapping_add(t_start, 1)) != byte_at(in t_tag, 1)
+    {
+        Fail::raise(CdcErr::OutputProgress);
+    }
+    let val_start = wrapping_add(t_start, PROGRESS_FIELD_PREFIX_LEN);
+    let val_len = wrapping_sub(len, val_start);
+    if val_len != expected_tag_hex_len {
+        Fail::raise(CdcErr::OutputProgress);
+    }
+    for i in val_start..len {
+        if byte_at(in m, i) == ASCII_SPACE {
+            Fail::raise(CdcErr::OutputProgress);
+        }
+    }
+    (epoch, val_start, val_len)
 }
