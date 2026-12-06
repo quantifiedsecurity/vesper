@@ -103,6 +103,12 @@ const MMIO_VENDOR_ID: u32 = 1380995926;
 const MMIO_WINDOW_BYTES: u64 = 512;
 const MMIO_CONFIG: u64 = 256;
 const MMIO_F_NOTIFICATION_DATA: u64 = 274877906944;
+// VIRTIO_F_RING_RESET (bit 40): the driver may reset one queue through
+// QueueReset.
+const MMIO_F_RING_RESET: u64 = 1099511627776;
+// The QueueReset register and the value that resets the selected queue.
+const MMIO_QUEUE_RESET: u64 = 192;
+const MMIO_QUEUE_RESET_REQUEST: u32 = 1;
 const MMIO_LOW_MASK: u64 = 4294967295;
 
 // Access results: the kind in the low byte, a payload above it.
@@ -114,6 +120,7 @@ const MMIO_DO_READY_ON: u64 = 4;
 const MMIO_DO_READY_OFF: u64 = 5;
 const MMIO_DO_NOTIFY: u64 = 6;
 const MMIO_DO_NOTIFY_DATA: u64 = 7;
+const MMIO_DO_QUEUE_RESET: u64 = 8;
 const MMIO_E_WIDTH: u64 = 16;
 const MMIO_E_OUT_OF_WINDOW: u64 = 17;
 const MMIO_E_READ_ONLY: u64 = 18;
@@ -132,6 +139,7 @@ const MMIO_E_DEVICE_NEEDS_RESET: u64 = 30;
 const MMIO_E_DRIVER_FAILED: u64 = 31;
 const MMIO_E_NOTIFY_BEFORE_DRIVER_OK: u64 = 32;
 const MMIO_E_QUEUE_NOT_READY: u64 = 33;
+const MMIO_E_INVALID_QUEUE_RESET: u64 = 34;
 
 pub copy struct MmioStats {
     pub notifications: u64,
@@ -296,6 +304,38 @@ fn mmio_value(v: u32) -> u64 {
     wrapping_shl_u64(widen_u64(v), 8)
 }
 
+// QueueReset reads (§4.2.2): a queue reset completes within the write that
+// asks for it, so a negotiated QueueReset of an existing queue reads 0.
+fn mmio_read_queue_reset(in st: MmioState) -> u64 {
+    if (st.negotiated & MMIO_F_RING_RESET) == 0 {
+        return MMIO_E_UNSUPPORTED;
+    }
+    match st.queues.try_get(widen_u64(st.queue_sel)) {
+        Option::Some(_) => MMIO_OK,
+        Option::None => MMIO_E_INVALID_QUEUE | mmio_value(st.queue_sel),
+    }
+}
+
+// QueueReset=1 (§2.6.1): the selected queue's registers return to their reset
+// values, and Rust drops its live ring (MMIO_DO_QUEUE_RESET with the index).
+fn mmio_queue_reset(inout st: MmioState, value: u32) -> u64 {
+    if (st.negotiated & MMIO_F_RING_RESET) == 0 {
+        return MMIO_E_UNSUPPORTED;
+    }
+    let index = st.queue_sel;
+    let q = match st.queues.try_get(widen_u64(index)) {
+        Option::Some(q) => q,
+        Option::None => {
+            return MMIO_E_INVALID_QUEUE | mmio_value(index);
+        }
+    };
+    if value != MMIO_QUEUE_RESET_REQUEST {
+        return MMIO_E_INVALID_QUEUE_RESET;
+    }
+    st.queues.try_set(widen_u64(index), mmio_new_queue(q.max));
+    MMIO_DO_QUEUE_RESET | mmio_value(index)
+}
+
 // A driver read of `len` bytes at `offset`: MMIO_OK with the register value
 // above the low byte, MMIO_DO_CONFIG (the device reads its configuration
 // space) or an error kind.
@@ -346,8 +386,8 @@ pub fn mmio_read(in st: MmioState, offset: u64, len: u64, offered: u64, config_l
         4294967295
     } else if offset == 252 {
         st.config_generation
-    } else if offset == 192 {
-        return MMIO_E_UNSUPPORTED;
+    } else if offset == MMIO_QUEUE_RESET {
+        return mmio_read_queue_reset(in st);
     } else if offset == 20
         || offset == 32
         || offset == 36
@@ -549,8 +589,8 @@ pub fn mmio_write(
         return mmio_status_write(inout st, value, offered);
     } else if offset == 172 {
         // SHM_SEL: no regions to select.
-    } else if offset == 192 {
-        return MMIO_E_UNSUPPORTED;
+    } else if offset == MMIO_QUEUE_RESET {
+        return mmio_queue_reset(inout st, value);
     } else if offset == 0
         || offset == 4
         || offset == 8

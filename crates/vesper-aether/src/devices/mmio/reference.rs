@@ -224,7 +224,14 @@ impl<D: VirtioDevice> MmioTransport<D> {
                 u32::MAX
             }
             reg::CONFIG_GENERATION => self.config_generation,
-            reg::QUEUE_RESET => return Err(MmioError::UnsupportedRegister { offset }),
+            reg::QUEUE_RESET => {
+                if self.negotiated & VIRTIO_F_RING_RESET == 0 {
+                    return Err(MmioError::UnsupportedRegister { offset });
+                }
+                // The reset completes within the write that asks for it.
+                self.selected()?;
+                0
+            }
             reg::DEVICE_FEATURES_SEL
             | reg::DRIVER_FEATURES
             | reg::DRIVER_FEATURES_SEL
@@ -341,7 +348,7 @@ impl<D: VirtioDevice> MmioTransport<D> {
             reg::INTERRUPT_ACK => self.interrupt_status &= !value,
             reg::STATUS => self.write_status(value)?,
             reg::SHM_SEL => {}
-            reg::QUEUE_RESET => return Err(MmioError::UnsupportedRegister { offset }),
+            reg::QUEUE_RESET => self.reset_queue(offset, value)?,
             reg::MAGIC_VALUE
             | reg::VERSION
             | reg::DEVICE_ID
@@ -397,6 +404,25 @@ impl<D: VirtioDevice> MmioTransport<D> {
             self.device.activate(self.negotiated);
         }
         self.status = next;
+        Ok(())
+    }
+
+    /// QueueReset (§2.6.1, §4.2.2): the selected queue's registers return to
+    /// their reset values and its live ring is dropped.
+    fn reset_queue(&mut self, offset: u64, value: u32) -> Result<(), MmioError> {
+        if self.negotiated & VIRTIO_F_RING_RESET == 0 {
+            return Err(MmioError::UnsupportedRegister { offset });
+        }
+        let q = self
+            .queues
+            .get_mut(self.queue_sel as usize)
+            .ok_or(MmioError::InvalidQueue {
+                index: self.queue_sel,
+            })?;
+        if value != QUEUE_RESET_REQUEST {
+            return Err(MmioError::InvalidQueueReset { value });
+        }
+        *q = QueueSlot::new(q.max);
         Ok(())
     }
 

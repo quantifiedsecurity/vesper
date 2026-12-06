@@ -60,8 +60,13 @@ fn register_file_identifies_a_version_2_device() {
     let hi = r32(&mut t, reg::DEVICE_FEATURES);
     assert_eq!(
         u64::from(hi) << 32,
-        VIRTIO_F_VERSION_1 | VIRTIO_F_RING_PACKED | VIRTIO_F_IN_ORDER | VIRTIO_F_NOTIFICATION_DATA,
-        "VERSION_1 (32), RING_PACKED (34), IN_ORDER (35), NOTIFICATION_DATA (38) offered"
+        VIRTIO_F_VERSION_1
+            | VIRTIO_F_RING_PACKED
+            | VIRTIO_F_IN_ORDER
+            | VIRTIO_F_NOTIFICATION_DATA
+            | VIRTIO_F_RING_RESET,
+        "VERSION_1 (32), RING_PACKED (34), IN_ORDER (35), NOTIFICATION_DATA (38), \
+         RING_RESET (40) offered"
     );
     w32(&mut t, &mut m, reg::DEVICE_FEATURES_SEL, 0);
     let lo = r32(&mut t, reg::DEVICE_FEATURES);
@@ -153,7 +158,7 @@ fn feature_negotiation_follows_section_3_1() {
     assert_eq!(st & status::DRIVER_OK, status::DRIVER_OK);
     assert_eq!(t.ring_format(), RingFormat::Split);
     // Accepting a feature the device did not offer sees FEATURES_OK cleared.
-    let st = init(&mut t, &mut m, VIRTIO_F_VERSION_1 | (1 << 40), &[&q]);
+    let st = init(&mut t, &mut m, VIRTIO_F_VERSION_1 | (1 << 41), &[&q]);
     assert_eq!(st & status::FEATURES_OK, 0);
     assert_eq!(t.stats().rejected_feature_sets, 1);
     assert_eq!(

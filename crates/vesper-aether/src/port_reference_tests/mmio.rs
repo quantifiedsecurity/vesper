@@ -3,7 +3,8 @@
 //! same Vesper block device and `tests/common`'s ring driver: a randomized
 //! differential of driver sessions (feature negotiation, queue setup, block
 //! traffic with plain and `NOTIFICATION_DATA` notifications, interrupt
-//! acknowledges) mixed with arbitrary register reads and writes of every
+//! acknowledges, `RING_RESET` queue resets and re-enables) mixed with
+//! arbitrary register reads and writes of every
 //! width, and an ABBA timing of a driver session that prints the flip gate's
 //! `flip-gate pairs` line (crates/vesper-aether/flip-gate.toml).
 
@@ -15,8 +16,8 @@ use vesper_bench::{BenchCase, Invocation, RunConfig, analyze_pairs, run_abba};
 use crate::devices::block::{BlockDevice, SECTOR_BYTES, VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_MQ};
 use crate::devices::block::{VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT};
 use crate::devices::mmio::{
-    MmioError, MmioTransport, RING_FEATURES, ReferenceMmioTransport, TransportStats,
-    VIRTIO_F_RING_PACKED, VIRTIO_F_VERSION_1, reg, status,
+    MmioError, MmioTransport, QUEUE_RESET_REQUEST, RING_FEATURES, ReferenceMmioTransport,
+    TransportStats, VIRTIO_F_RING_PACKED, VIRTIO_F_RING_RESET, VIRTIO_F_VERSION_1, reg, status,
 };
 use crate::devices::net::NetDevice;
 use crate::devices::queue::{
@@ -122,6 +123,10 @@ struct Rig<T: Transport> {
     queues: Vec<DriverQueue>,
     synced: bool,
     notification_data: bool,
+    format: RingFormat,
+    in_order: bool,
+    /// Queue resets the device accepted.
+    queue_resets: u64,
     free: Vec<Vec<u64>>,
     posted: Vec<BTreeMap<u16, u64>>,
 }
@@ -134,6 +139,9 @@ impl<T: Transport> Rig<T> {
             queues: Vec::new(),
             synced: false,
             notification_data: false,
+            format: RingFormat::Split,
+            in_order: false,
+            queue_resets: 0,
             free: Vec::new(),
             posted: Vec::new(),
         }
@@ -177,39 +185,20 @@ impl<T: Transport> Rig<T> {
         if st & status::FEATURES_OK == 0 {
             return;
         }
-        let format = if features & VIRTIO_F_RING_PACKED != 0 {
+        self.format = if features & VIRTIO_F_RING_PACKED != 0 {
             RingFormat::Packed
         } else {
             RingFormat::Split
         };
+        self.in_order = features & VIRTIO_F_IN_ORDER != 0;
         self.queues = sizes
             .iter()
             .enumerate()
-            .map(|(q, &size)| {
-                let mut dq =
-                    DriverQueue::with_format(format, q as u32, 0x1000 * (q as u64 + 1), size);
-                dq.in_order = features & VIRTIO_F_IN_ORDER != 0;
-                dq
-            })
+            .map(|(q, &size)| self.driver_queue(q, size))
             .collect();
         let mut ok = true;
         for q in 0..self.queues.len() {
-            self.queues[q].clear(&mut self.m);
-            let (index, size, desc, driver, dev) = {
-                let d = &self.queues[q];
-                (d.index, d.size, d.desc, d.driver, d.device)
-            };
-            self.w(reg::QUEUE_SEL, index, log);
-            self.r(reg::QUEUE_NUM_MAX, log);
-            ok &= self.w(reg::QUEUE_NUM, u32::from(size), log);
-            self.w(reg::QUEUE_DESC_LOW, desc as u32, log);
-            self.w(reg::QUEUE_DESC_HIGH, (desc >> 32) as u32, log);
-            self.w(reg::QUEUE_DRIVER_LOW, driver as u32, log);
-            self.w(reg::QUEUE_DRIVER_HIGH, (driver >> 32) as u32, log);
-            self.w(reg::QUEUE_DEVICE_LOW, dev as u32, log);
-            self.w(reg::QUEUE_DEVICE_HIGH, (dev >> 32) as u32, log);
-            ok &= self.w(reg::QUEUE_READY, 1, log);
-            self.r(reg::QUEUE_READY, log);
+            ok &= self.set_up(q, log);
         }
         ok &= self.w(
             reg::STATUS,
@@ -222,6 +211,54 @@ impl<T: Transport> Rig<T> {
             .map(|q| (0..4).map(|i| 0x1_0000 + q * 0x1_0000 + i * SLOT).collect())
             .collect();
         self.posted = self.queues.iter().map(|_| BTreeMap::new()).collect();
+    }
+
+    fn driver_queue(&self, q: usize, size: u16) -> DriverQueue {
+        let mut dq = DriverQueue::with_format(self.format, q as u32, 0x1000 * (q as u64 + 1), size);
+        dq.in_order = self.in_order;
+        dq
+    }
+
+    /// Programs queue `q`'s registers from its driver ring and enables it.
+    fn set_up(&mut self, q: usize, log: &mut Vec<u64>) -> bool {
+        self.queues[q].clear(&mut self.m);
+        let (index, size, desc, driver, dev) = {
+            let d = &self.queues[q];
+            (d.index, d.size, d.desc, d.driver, d.device)
+        };
+        self.w(reg::QUEUE_SEL, index, log);
+        self.r(reg::QUEUE_NUM_MAX, log);
+        let mut ok = self.w(reg::QUEUE_NUM, u32::from(size), log);
+        self.w(reg::QUEUE_DESC_LOW, desc as u32, log);
+        self.w(reg::QUEUE_DESC_HIGH, (desc >> 32) as u32, log);
+        self.w(reg::QUEUE_DRIVER_LOW, driver as u32, log);
+        self.w(reg::QUEUE_DRIVER_HIGH, (driver >> 32) as u32, log);
+        self.w(reg::QUEUE_DEVICE_LOW, dev as u32, log);
+        self.w(reg::QUEUE_DEVICE_HIGH, (dev >> 32) as u32, log);
+        ok &= self.w(reg::QUEUE_READY, 1, log);
+        self.r(reg::QUEUE_READY, log);
+        ok
+    }
+
+    /// The §2.6.1 queue reset of queue `q`, then its re-enable with `size`
+    /// entries: chains the device had not used are abandoned and their
+    /// buffers return to the driver.
+    fn reset_queue(&mut self, q: usize, size: u16, log: &mut Vec<u64>) {
+        if !self.synced || q >= self.queues.len() {
+            return;
+        }
+        self.w(reg::QUEUE_SEL, q as u32, log);
+        let reset = self.w(reg::QUEUE_RESET, QUEUE_RESET_REQUEST, log);
+        self.r(reg::QUEUE_RESET, log);
+        self.r(reg::QUEUE_READY, log);
+        if !reset {
+            return;
+        }
+        self.queue_resets += 1;
+        let abandoned: Vec<u64> = std::mem::take(&mut self.posted[q]).into_values().collect();
+        self.free[q].extend(abandoned);
+        self.queues[q] = self.driver_queue(q, size);
+        self.synced = self.set_up(q, log);
     }
 
     /// Posts one block request on queue `q` (readable header, then `data`
@@ -356,6 +393,7 @@ fn features(r: &mut Rng) -> u64 {
         VIRTIO_F_EVENT_IDX,
         VIRTIO_F_IN_ORDER,
         VIRTIO_F_NOTIFICATION_DATA,
+        VIRTIO_F_RING_RESET,
         VIRTIO_BLK_F_FLUSH,
         VIRTIO_BLK_F_MQ,
     ] {
@@ -370,8 +408,9 @@ fn features(r: &mut Rng) -> u64 {
     }
 }
 
-/// The run's log, final counters and whether the device ever needed a reset.
-fn trace<T: Transport>(seed: u64, steps: usize) -> (Vec<u64>, TransportStats, bool) {
+/// The run's log, final counters, whether the device ever needed a reset and
+/// how many queue resets it accepted.
+fn trace<T: Transport>(seed: u64, steps: usize) -> (Vec<u64>, TransportStats, bool, u64) {
     let mut r = Rng(seed);
     let ring_features = if r.below(3) == 0 {
         r.next() & RING_FEATURES
@@ -389,7 +428,7 @@ fn trace<T: Transport>(seed: u64, steps: usize) -> (Vec<u64>, TransportStats, bo
                 let sizes: Vec<u16> = sizes.iter().copied().filter(|&s| s > 0).collect();
                 rig.init(f, &sizes, &mut log);
             }
-            8..=49 => {
+            8..=46 => {
                 let q = r.below(2) as usize;
                 for _ in 0..1 + r.below(3) {
                     let (kind, data) = match r.below(4) {
@@ -401,6 +440,11 @@ fn trace<T: Transport>(seed: u64, steps: usize) -> (Vec<u64>, TransportStats, bo
                     log.push(u64::from(rig.post(q, kind, sector, data)));
                 }
                 rig.notify(q, &mut log);
+            }
+            47..=49 => {
+                let q = r.below(2) as usize;
+                let size = [4u16, 8, 16][r.below(3) as usize];
+                rig.reset_queue(q, size, &mut log);
             }
             50 => {
                 // A chain whose buffer lies outside RAM: the capture fails
@@ -434,7 +478,10 @@ fn trace<T: Transport>(seed: u64, steps: usize) -> (Vec<u64>, TransportStats, bo
                 let n = width(&mut r);
                 let mut b = v.to_le_bytes().to_vec();
                 b.resize(n, 0x77);
-                if matches!(off, reg::QUEUE_READY | reg::STATUS | reg::QUEUE_NOTIFY) {
+                if matches!(
+                    off,
+                    reg::QUEUE_READY | reg::STATUS | reg::QUEUE_NOTIFY | reg::QUEUE_RESET
+                ) {
                     rig.synced = false;
                 }
                 let res = rig.t.wr(&mut rig.m, off, &b);
@@ -449,17 +496,19 @@ fn trace<T: Transport>(seed: u64, steps: usize) -> (Vec<u64>, TransportStats, bo
     let mut all = vec![0u8; 1 << 20];
     rig.m.read(0, &mut all).unwrap();
     log.push(hash(&all));
-    (log, rig.t.snapshot().3, saw_reset)
+    (log, rig.t.snapshot().3, saw_reset, rig.queue_resets)
 }
 
 #[test]
 fn mmio_transport_differential() {
     let mut total = TransportStats::default();
     let mut needs_reset = 0u64;
+    let mut queue_resets = 0u64;
     for seed in 1..=200u64 {
-        let (a, s, reset) = trace::<MmioTransport<BlockDevice>>(seed, 300);
-        let (b, _, _) = trace::<ReferenceMmioTransport<BlockDevice>>(seed, 300);
+        let (a, s, reset, resets) = trace::<MmioTransport<BlockDevice>>(seed, 300);
+        let (b, _, _, _) = trace::<ReferenceMmioTransport<BlockDevice>>(seed, 300);
         needs_reset += u64::from(reset);
+        queue_resets += resets;
         assert_eq!(a.len(), b.len(), "seed {seed}");
         if let Some(i) = a.iter().zip(&b).position(|(x, y)| x != y) {
             panic!("seed {seed}: first diff at entry {i}: {} vs {}", a[i], b[i]);
@@ -471,8 +520,12 @@ fn mmio_transport_differential() {
         total.rejected_feature_sets += s.rejected_feature_sets;
         total.interrupts_suppressed += s.interrupts_suppressed;
     }
-    println!("mmio differential totals {total:?}, {needs_reset} runs reached DEVICE_NEEDS_RESET");
+    println!(
+        "mmio differential totals {total:?}, {needs_reset} runs reached DEVICE_NEEDS_RESET, \
+         {queue_resets} queue resets"
+    );
     assert!(needs_reset > 0);
+    assert!(queue_resets > 0);
     assert!(
         total.notifications > 0
             && total.chains_completed > 0

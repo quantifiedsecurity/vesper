@@ -10,9 +10,9 @@
 //! The device offers `VIRTIO_F_VERSION_1` (required: legacy drivers are
 //! refused at `FEATURES_OK`, §3.1.1) and, unless the embedder narrows them
 //! with [`MmioTransport::with_ring_features`], the ring features
-//! `RING_PACKED`, `INDIRECT_DESC`, `EVENT_IDX`, `IN_ORDER` and
-//! `NOTIFICATION_DATA`. A driver that accepts `RING_PACKED` gets packed
-//! queues, otherwise split queues. Rings run on the engine in
+//! `RING_PACKED`, `INDIRECT_DESC`, `EVENT_IDX`, `IN_ORDER`,
+//! `NOTIFICATION_DATA` and `RING_RESET`. A driver that accepts `RING_PACKED`
+//! gets packed queues, otherwise split queues. Rings run on the engine in
 //! [`super::queue`]: chains are captured with a single fetch of every
 //! descriptor, indirect table and available entry, used-buffer interrupts
 //! honour the driver's suppression (`avail.flags`, `used_event` or the packed
@@ -20,7 +20,18 @@
 //! `NOTIFICATION_DATA` the `QueueNotify` value's next-available position
 //! bounds what a notification captures. A malformed chain puts the device
 //! into `DEVICE_NEEDS_RESET` (§2.1.2) and raises a configuration interrupt; it
-//! is never processed. `VIRTIO_F_RING_RESET` is not offered.
+//! is never processed.
+//!
+//! With `VIRTIO_F_RING_RESET` negotiated, writing 1 to `QueueReset` resets
+//! the selected queue on its own (§2.6.1, §4.2.2): the live ring and its
+//! captured but uncompleted chains are dropped, and the queue's registers
+//! return to their reset values. The reset completes before the write
+//! returns, so `QueueReset` and `QueueReady` then read 0, and the driver may
+//! set the queue up again (possibly with another size) and write
+//! `QueueReady`. Without the feature the register is
+//! [`MmioError::UnsupportedRegister`]; any value other than 1 is
+//! [`MmioError::InvalidQueueReset`]. The device models keep no per-queue
+//! ring state of their own, so a queue reset does not involve them.
 //!
 //! The register file itself (every register's decode, the status state
 //! machine, feature negotiation and the counters) is Vesper
@@ -98,12 +109,17 @@ pub mod status {
 
 pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
 pub const VIRTIO_F_RING_PACKED: u64 = 1 << 34;
+/// The driver may reset queues one at a time through `QueueReset` (§6).
+pub const VIRTIO_F_RING_RESET: u64 = 1 << 40;
 /// Every ring feature the transport implements (offered by default).
 pub const RING_FEATURES: u64 = VIRTIO_F_RING_PACKED
     | VIRTIO_F_INDIRECT_DESC
     | VIRTIO_F_EVENT_IDX
     | VIRTIO_F_IN_ORDER
-    | VIRTIO_F_NOTIFICATION_DATA;
+    | VIRTIO_F_NOTIFICATION_DATA
+    | VIRTIO_F_RING_RESET;
+/// The `QueueReset` value that resets the selected queue (§4.2.2).
+pub const QUEUE_RESET_REQUEST: u32 = 1;
 /// InterruptStatus bit: the device used a buffer.
 pub const INT_USED_BUFFER: u32 = 1;
 /// InterruptStatus bit: the configuration (or `DEVICE_NEEDS_RESET`) changed.
@@ -126,7 +142,8 @@ pub enum MmioError {
     WriteOnlyRegister {
         offset: u64,
     },
-    /// A register of a feature this device does not offer (e.g. QueueReset).
+    /// A register of a feature this device does not offer or the driver did
+    /// not negotiate (e.g. QueueReset without `VIRTIO_F_RING_RESET`).
     UnsupportedRegister {
         offset: u64,
     },
@@ -139,6 +156,10 @@ pub enum MmioError {
     },
     /// Queue registers are only writable while the queue is not ready.
     QueueConfiguredWhileReady,
+    /// A `QueueReset` write of anything but [`QUEUE_RESET_REQUEST`].
+    InvalidQueueReset {
+        value: u32,
+    },
     /// QueueReady=1 with descriptor, driver or device areas outside RAM or
     /// misaligned.
     RingNotInRam,
@@ -329,6 +350,7 @@ mod access {
     pub const DO_READY_OFF: u8 = 5;
     pub const DO_NOTIFY: u8 = 6;
     pub const DO_NOTIFY_DATA: u8 = 7;
+    pub const DO_QUEUE_RESET: u8 = 8;
     pub const E_WIDTH: u8 = 16;
     pub const E_OUT_OF_WINDOW: u8 = 17;
     pub const E_READ_ONLY: u8 = 18;
@@ -347,6 +369,7 @@ mod access {
     pub const E_DRIVER_FAILED: u8 = 31;
     pub const E_NOTIFY_BEFORE_DRIVER_OK: u8 = 32;
     pub const E_QUEUE_NOT_READY: u8 = 33;
+    pub const E_INVALID_QUEUE_RESET: u8 = 34;
     /// `E_INVALID_QUEUE_SIZE`'s payload: the size in the low 32 bits, the
     /// queue's maximum above them.
     pub const QUEUE_SIZE_MAX_SHIFT: u32 = u32::BITS;
@@ -392,6 +415,7 @@ fn access_error(code: u64, offset: u64, len: usize, value: u32, from: u32) -> Mm
         access::E_QUEUE_NOT_READY => MmioError::QueueNotReady {
             index: payload as u32,
         },
+        access::E_INVALID_QUEUE_RESET => MmioError::InvalidQueueReset { value },
         k => unreachable!("unknown MMIO access result {k}"),
     }
 }
@@ -557,7 +581,9 @@ impl<D: VirtioDevice> MmioTransport<D> {
                 Ok(())
             }
             access::DO_READY_ON => self.make_ready(memory, (r >> PORT_PAYLOAD_SHIFT) as u32),
-            access::DO_READY_OFF => {
+            // A queue reset drops the live ring with its uncompleted chains,
+            // as QueueReady=0 does; the register file has reset the registers.
+            access::DO_READY_OFF | access::DO_QUEUE_RESET => {
                 self.active[(r >> PORT_PAYLOAD_SHIFT) as usize] = None;
                 Ok(())
             }
