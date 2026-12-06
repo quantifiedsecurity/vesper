@@ -162,6 +162,7 @@ unsafe extern "C" {
     fn vesper_aegis_intel_check_collateral_floor(have_tcb_eval: i64, have_qe_eval: i64, have_tcb_issue: i64, have_qe_issue: i64, min_tcb_eval: i64, min_qe_eval: i64, min_tcb_issue: i64, min_qe_issue: i64) -> i64;
     fn vesper_aegis_intel_check_window(issue: i64, next_update: i64, now_sec: i64) -> i64;
     fn vesper_aegis_intel_evaluate_qe(result: *mut u64, qe_mrsigner: *mut u64, id_mrsigner: *mut u64, qe_isv_prod_id: i64, id_isv_prod_id: i64, qe_misc_select: i64, id_misc_select: i64, id_misc_select_mask: i64, qe_attributes: *mut u64, id_attributes: *mut u64, id_attributes_mask: *mut u64, level_svns: *mut u64, qe_isv_svn: i64) -> i64;
+    fn vesper_aegis_intel_evaluate_tdx_module(result: *mut u64, use_identities: i64, m_mrsigner: *mut u64, quote_mrsigner: *mut u64, seam_attributes: *mut u64, m_attributes: *mut u64, m_attributes_mask: *mut u64, level_svns: *mut u64, tee_minor: i64) -> i64;
     fn vesper_aegis_intel_hex_decode(src: *mut u64, dst: *mut u64) -> i64;
     fn vesper_aegis_intel_isv_level_match(level_svns: *mut u64, isv_svn: i64) -> i64;
     fn vesper_aegis_intel_masked_eq(a: *mut u64, b: *mut u64, mask: *mut u64) -> i64;
@@ -634,6 +635,16 @@ pub fn intel_evaluate_qe(qe_mrsigner: &[u8], id_mrsigner: &[u8], qe_isv_prod_id:
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(qe_mrsigner, |view_qe_mrsigner| vesper_port_abi::with_slice(id_mrsigner, |view_id_mrsigner| vesper_port_abi::with_slice(qe_attributes, |view_qe_attributes| vesper_port_abi::with_slice(id_attributes, |view_id_attributes| vesper_port_abi::with_slice(id_attributes_mask, |view_id_attributes_mask| vesper_port_abi::with_slice(level_svns, |view_level_svns| unsafe { vesper_aegis_intel_evaluate_qe(result.as_mut_ptr(), view_qe_mrsigner, view_id_mrsigner, qe_isv_prod_id as i64, id_isv_prod_id as i64, qe_misc_select as i64, id_misc_select as i64, id_misc_select_mask as i64, view_qe_attributes, view_id_attributes, view_id_attributes_mask, view_level_svns, qe_isv_svn as i64) }))))));
+    <vesper__aegis__intel_1policy__QeEvalResult as Abi>::get(&result[0..])
+}
+
+/// Calls `intel_evaluate_tdx_module` of the Vesper library `aegis` (`vesper_aegis_intel_evaluate_tdx_module`).
+pub fn intel_evaluate_tdx_module(use_identities: bool, m_mrsigner: &[u8], quote_mrsigner: &[u8], seam_attributes: &[u8], m_attributes: &[u8], m_attributes_mask: &[u8], level_svns: &[u64], tee_minor: u64) -> vesper__aegis__intel_1policy__QeEvalResult {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_aegis_intel_evaluate_tdx_module` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(m_mrsigner, |view_m_mrsigner| vesper_port_abi::with_slice(quote_mrsigner, |view_quote_mrsigner| vesper_port_abi::with_slice(seam_attributes, |view_seam_attributes| vesper_port_abi::with_slice(m_attributes, |view_m_attributes| vesper_port_abi::with_slice(m_attributes_mask, |view_m_attributes_mask| vesper_port_abi::with_slice(level_svns, |view_level_svns| unsafe { vesper_aegis_intel_evaluate_tdx_module(result.as_mut_ptr(), use_identities as i64, view_m_mrsigner, view_quote_mrsigner, view_seam_attributes, view_m_attributes, view_m_attributes_mask, view_level_svns, tee_minor as i64) }))))));
     <vesper__aegis__intel_1policy__QeEvalResult as Abi>::get(&result[0..])
 }
 

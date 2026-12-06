@@ -1159,16 +1159,6 @@ pub fn parse_pck_extensions(cert_der: &[u8]) -> Result<PckExtensions, AttestErro
 
 // ---------------------------------------------------------- evaluation --
 
-fn masked_eq(a: &[u8], b: &[u8], mask: &[u8]) -> bool {
-    crate::port_binding::intel_masked_eq(a, b, mask)
-}
-
-fn isv_status(levels: &[IsvTcbLevel], isv_svn: u16) -> Option<&IsvTcbLevel> {
-    let svns: Vec<u64> = levels.iter().map(|l| u64::from(l.isv_svn)).collect();
-    let idx = crate::port_binding::intel_isv_level_match(&svns, u64::from(isv_svn)) as usize;
-    levels.get(idx)
-}
-
 pub(crate) fn push_unique(out: &mut Vec<String>, ids: &[String]) {
     for id in ids {
         if !out.contains(id) {
@@ -1276,6 +1266,9 @@ fn evaluate_tdx_tcb_svn(
     let seam_attributes = quote.body.seam_attributes.to_le_bytes();
     let module_status;
     let mut module_advisories: &[String] = &[];
+    const QE_OK: u64 = 0;
+    const QE_ERR_MRSIGNER: u64 = 1;
+    const QE_ERR_ATTRIBUTES: u64 = 4;
     if use_identities {
         let want = format!("{TDX_MODULE_ID_PREFIX}{major:02X}");
         let m = tcb_info
@@ -1285,39 +1278,69 @@ fn evaluate_tdx_tcb_svn(
             .ok_or(AttestError::TcbLevelNotFound {
                 what: "TDX module identity for TEE_TCB_SVN[1]",
             })?;
-        if m.mr_signer != quote.body.mr_signer_seam {
-            return Err(AttestError::CollateralMismatch {
-                what: "TDX module MRSIGNER",
-            });
+        let svns: Vec<u64> = m.levels.iter().map(|l| u64::from(l.isv_svn)).collect();
+        let res = crate::port_binding::intel_evaluate_tdx_module(
+            true,
+            &m.mr_signer,
+            &quote.body.mr_signer_seam,
+            &seam_attributes,
+            &m.attributes,
+            &m.attributes_mask,
+            &svns,
+            u64::from(tee[TEE_TCB_SVN_MINOR]),
+        );
+        match res.status {
+            QE_OK => {
+                let level = &m.levels[res.level_idx as usize];
+                module_status = Some(level.status);
+                module_advisories = &level.advisory_ids;
+            }
+            QE_ERR_MRSIGNER => {
+                return Err(AttestError::CollateralMismatch {
+                    what: "TDX module MRSIGNER",
+                });
+            }
+            QE_ERR_ATTRIBUTES => {
+                return Err(AttestError::CollateralMismatch {
+                    what: "TDX module attributes",
+                });
+            }
+            _ => {
+                return Err(AttestError::TcbLevelNotFound {
+                    what: "TDX module level for TEE_TCB_SVN[0]",
+                });
+            }
         }
-        if !masked_eq(&seam_attributes, &m.attributes, &m.attributes_mask) {
-            return Err(AttestError::CollateralMismatch {
-                what: "TDX module attributes",
-            });
-        }
-        let level = isv_status(&m.levels, u16::from(tee[TEE_TCB_SVN_MINOR])).ok_or(
-            AttestError::TcbLevelNotFound {
-                what: "TDX module level for TEE_TCB_SVN[0]",
-            },
-        )?;
-        module_status = Some(level.status);
-        module_advisories = &level.advisory_ids;
     } else {
         let m = tcb_info
             .tdx_module
             .as_ref()
             .ok_or_else(|| collateral("tcbInfo.tdxModule", "missing".into()))?;
-        if m.mr_signer != quote.body.mr_signer_seam {
-            return Err(AttestError::CollateralMismatch {
-                what: "TDX module MRSIGNER",
-            });
+        let res = crate::port_binding::intel_evaluate_tdx_module(
+            false,
+            &m.mr_signer,
+            &quote.body.mr_signer_seam,
+            &seam_attributes,
+            &m.attributes,
+            &m.attributes_mask,
+            &[],
+            0,
+        );
+        match res.status {
+            QE_OK => {
+                module_status = None;
+            }
+            QE_ERR_MRSIGNER => {
+                return Err(AttestError::CollateralMismatch {
+                    what: "TDX module MRSIGNER",
+                });
+            }
+            _ => {
+                return Err(AttestError::CollateralMismatch {
+                    what: "TDX module attributes",
+                });
+            }
         }
-        if !masked_eq(&seam_attributes, &m.attributes, &m.attributes_mask) {
-            return Err(AttestError::CollateralMismatch {
-                what: "TDX module attributes",
-            });
-        }
-        module_status = None;
     }
 
     // Platform level.
@@ -1806,6 +1829,80 @@ mod port_differential {
         let mut qe_low_svn = base_qe;
         qe_low_svn.isv_svn = 4;
         assert!(evaluate_qe(&qe_low_svn, &base_id).is_err());
+
+        let m_mrsigner = [0x33u8; 48];
+        let mut q_mrsigner = m_mrsigner;
+        let seam_attrs = [0x12u8; 8];
+        let m_attrs = [0x12u8; 8];
+        let m_mask = [0xFFu8; 8];
+        let mod_svns = [5u64, 2];
+        let ok = crate::port_binding::intel_evaluate_tdx_module(
+            true,
+            &m_mrsigner,
+            &q_mrsigner,
+            &seam_attrs,
+            &m_attrs,
+            &m_mask,
+            &mod_svns,
+            3,
+        );
+        assert_eq!(ok.status, 0);
+        assert_eq!(ok.level_idx, 1);
+        let no_id = crate::port_binding::intel_evaluate_tdx_module(
+            false,
+            &m_mrsigner,
+            &q_mrsigner,
+            &seam_attrs,
+            &m_attrs,
+            &m_mask,
+            &[],
+            0,
+        );
+        assert_eq!(no_id.status, 0);
+        q_mrsigner[0] ^= 1;
+        assert_eq!(
+            crate::port_binding::intel_evaluate_tdx_module(
+                true,
+                &m_mrsigner,
+                &q_mrsigner,
+                &seam_attrs,
+                &m_attrs,
+                &m_mask,
+                &mod_svns,
+                3,
+            )
+            .status,
+            1
+        );
+        let bad_attrs = [0x13u8; 8];
+        assert_eq!(
+            crate::port_binding::intel_evaluate_tdx_module(
+                false,
+                &m_mrsigner,
+                &m_mrsigner,
+                &bad_attrs,
+                &m_attrs,
+                &m_mask,
+                &[],
+                0,
+            )
+            .status,
+            4
+        );
+        assert_eq!(
+            crate::port_binding::intel_evaluate_tdx_module(
+                true,
+                &m_mrsigner,
+                &m_mrsigner,
+                &seam_attrs,
+                &m_attrs,
+                &m_mask,
+                &mod_svns,
+                1,
+            )
+            .status,
+            5
+        );
     }
 
     struct Arm<F: FnMut() -> u64>(F);
