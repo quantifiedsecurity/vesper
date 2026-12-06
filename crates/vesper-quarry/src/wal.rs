@@ -66,6 +66,7 @@ pub const MAX_PAYLOAD: usize = 2 * PAGE_SIZE + RECORD_FIXED_BYTES;
 // undo_next), a u16 slot and a u32 length before each byte string.
 pub(crate) const RECORD_TAG_BYTES: u64 = 1;
 pub(crate) const RECORD_ID_BYTES: u64 = size_of::<u64>() as u64;
+#[cfg(test)]
 pub(crate) const RECORD_SLOT_BYTES: u64 = size_of::<u16>() as u64;
 pub(crate) const RECORD_LEN_BYTES: u64 = size_of::<u32>() as u64;
 

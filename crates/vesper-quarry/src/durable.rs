@@ -156,10 +156,16 @@ const IMAGE_FRAME: u64 =
     FRAME_AND_TAG + wal::RECORD_ID_BYTES + wal::RECORD_LEN_BYTES + PAGE_SIZE as u64;
 /// Frame bytes of an Insert, Update or Compensation record before its
 /// image lengths and images (txn, prev, page, slot).
+#[cfg(test)]
 const CHANGE_FRAME: u64 = FRAME_AND_TAG + 3 * wal::RECORD_ID_BYTES + wal::RECORD_SLOT_BYTES;
 fn clr_frame(image_len: usize) -> u64 {
-    // A compensation also carries `undo_next`.
-    CHANGE_FRAME + wal::RECORD_ID_BYTES + wal::RECORD_LEN_BYTES + image_len as u64
+    crate::port::binding::durable_clr_frame(image_len as u64)
+}
+fn insert_frame(image_len: usize) -> u64 {
+    crate::port::binding::durable_insert_frame(image_len as u64)
+}
+fn update_frame(before_len: usize, image_len: usize) -> u64 {
+    crate::port::binding::durable_update_frame(before_len as u64, image_len as u64)
 }
 
 /// Active transaction owner. Not `Clone`; its only exits are
@@ -838,7 +844,7 @@ impl<D: Device> Db<D> {
                 IMAGE_FRAME
             }
         };
-        let record_frame = CHANGE_FRAME + wal::RECORD_LEN_BYTES + image.len() as u64;
+        let record_frame = insert_frame(image.len());
         let clr = clr_frame(VALUE_TAG_BYTES);
         self.wal.reserve(fpi(self, target) + record_frame, clr)?;
         let page = match target {
@@ -924,8 +930,7 @@ impl<D: Device> Db<D> {
         } else {
             IMAGE_FRAME
         };
-        let record_frame =
-            CHANGE_FRAME + 2 * wal::RECORD_LEN_BYTES + (before.len() + image.len()) as u64;
+        let record_frame = update_frame(before.len(), image.len());
         let clr = clr_frame(before.len());
         self.wal.reserve(fpi + record_frame, clr)?;
         self.lock(txn, id.page)?;
@@ -1205,5 +1210,83 @@ mod tests {
             }
             assert_eq!(l.validate(), db_limits_validate_reference(l), "case {case}");
         }
+    }
+
+    fn clr_frame_reference(image_len: usize) -> u64 {
+        CHANGE_FRAME + wal::RECORD_ID_BYTES + wal::RECORD_LEN_BYTES + image_len as u64
+    }
+
+    fn insert_frame_reference(image_len: usize) -> u64 {
+        CHANGE_FRAME + wal::RECORD_LEN_BYTES + image_len as u64
+    }
+
+    fn update_frame_reference(before_len: usize, image_len: usize) -> u64 {
+        CHANGE_FRAME + 2 * wal::RECORD_LEN_BYTES + (before_len + image_len) as u64
+    }
+
+    #[test]
+    fn vesper_durable_frame_sizes_match_reference() {
+        let mut seed = 0xd04a_b1e0_f4a3_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for case in 0..200 {
+            let before_len = (next() % (PAGE_SIZE as u64 + 64)) as usize;
+            let image_len = (next() % (PAGE_SIZE as u64 + 64)) as usize;
+            assert_eq!(
+                clr_frame(image_len),
+                clr_frame_reference(image_len),
+                "clr case {case}"
+            );
+            assert_eq!(
+                insert_frame(image_len),
+                insert_frame_reference(image_len),
+                "insert case {case}"
+            );
+            assert_eq!(
+                update_frame(before_len, image_len),
+                update_frame_reference(before_len, image_len),
+                "update case {case}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_durable_frame_sizes() {
+        const ITERS: usize = 50000;
+        const EPOCHS: usize = 15;
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let a = clr_frame(std::hint::black_box(128));
+            let b = insert_frame(std::hint::black_box(256));
+            let c = update_frame(std::hint::black_box(256), std::hint::black_box(512));
+            std::hint::black_box(a ^ b ^ c);
+        };
+        let rust = || {
+            let a = clr_frame_reference(std::hint::black_box(128));
+            let b = insert_frame_reference(std::hint::black_box(256));
+            let c = update_frame_reference(std::hint::black_box(256), std::hint::black_box(512));
+            std::hint::black_box(a ^ b ^ c);
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "durable::frame_sizes port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
     }
 }
