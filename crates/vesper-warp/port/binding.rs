@@ -2505,6 +2505,7 @@ unsafe extern "C" {
     fn vesper_warp_cc_bbr_lead_exceeded(next_edt_ns: i64, now_ns: i64, max_lead_ns: i64) -> i64;
     fn vesper_warp_cc_bbr_next_edt_ns(bbr_edt_ns: i64, now_ns: i64, max_lead_ns: i64, has_local_edt: i64, local_edt_ns: i64) -> i64;
     fn vesper_warp_cc_clock_advance(cur_ns: i64, now_ns: i64) -> i64;
+    fn vesper_warp_cc_snapshots_len(has_state: *mut u64) -> i64;
     fn vesper_warp_cc_tcp_ack_step(packet_bytes: i64, snap_remaining: i64, out_step: *mut u64) -> i64;
     fn vesper_warp_endpoint_config_check(max_conns: i64, max_conns_limit: i64, max_tracked: i64, max_datagram: i64, frame_size: i64, headroom: i64) -> i64;
     fn vesper_warp_endpoint_idle_deadline(now_ns: i64, timeout_ns: i64, pto_base_ns: i64, pto_multiple: i64) -> i64;
@@ -2519,6 +2520,9 @@ unsafe extern "C" {
     fn vesper_warp_endpoint_negotiate_cid_limit(ours: i64, peer_limit: i64, min_active_cid_limit: i64) -> i64;
     fn vesper_warp_endpoint_negotiate_idle_timeout(ours_ns: i64, peer_idle_ms: i64) -> i64;
     fn vesper_warp_endpoint_negotiate_max_datagram(ours: i64, peer_max_udp_payload: i64, min_initial_datagram: i64) -> i64;
+    fn vesper_warp_endpoint_new_cid_retire_check(seq: i64, retire_prior_to: i64, prev_retire_prior_to: i64) -> i64;
+    fn vesper_warp_endpoint_stateless_reset_first_byte(b: i64, fixed_bit: i64, header_form: i64) -> i64;
+    fn vesper_warp_endpoint_stateless_reset_len(enabled: i64, dcid_len: i64, received_len: i64, min_len: i64, max_len: i64) -> i64;
     fn vesper_warp_frame_allowed(frame_type: i64, packet_type: *mut u64) -> i64;
     fn vesper_warp_frame_check_ranges(ranges: *mut u64, ack_delay: i64, fail: *mut u64) -> i64;
     fn vesper_warp_frame_crypto_header_len(offset: i64, len: i64) -> i64;
@@ -2657,6 +2661,15 @@ pub fn cc_clock_advance(cur_ns: u64, now_ns: u64) -> u64 {
     raw as u64
 }
 
+/// Calls `cc_snapshots_len` of the Vesper library `warp` (`vesper_warp_cc_snapshots_len`).
+pub fn cc_snapshots_len(has_state: &[bool]) -> u64 {
+    // SAFETY: `vesper_warp_cc_snapshots_len` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(has_state, |view_has_state| unsafe { vesper_warp_cc_snapshots_len(view_has_state) });
+    raw as u64
+}
+
 /// Calls `cc_tcp_ack_step` of the Vesper library `warp` (`vesper_warp_cc_tcp_ack_step`).
 pub fn cc_tcp_ack_step(packet_bytes: u32, snap_remaining: u32, out_step: &mut [u32]) -> bool {
     // SAFETY: `vesper_warp_cc_tcp_ack_step` has exactly this signature in the export ABI; every
@@ -2780,6 +2793,33 @@ pub fn endpoint_negotiate_max_datagram(ours: u64, peer_max_udp_payload: u64, min
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_warp_endpoint_negotiate_max_datagram(ours as i64, peer_max_udp_payload as i64, min_initial_datagram as i64) };
+    raw as u64
+}
+
+/// Calls `endpoint_new_cid_retire_check` of the Vesper library `warp` (`vesper_warp_endpoint_new_cid_retire_check`).
+pub fn endpoint_new_cid_retire_check(seq: u64, retire_prior_to: u64, prev_retire_prior_to: u64) -> u8 {
+    // SAFETY: `vesper_warp_endpoint_new_cid_retire_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_endpoint_new_cid_retire_check(seq as i64, retire_prior_to as i64, prev_retire_prior_to as i64) };
+    raw as u8
+}
+
+/// Calls `endpoint_stateless_reset_first_byte` of the Vesper library `warp` (`vesper_warp_endpoint_stateless_reset_first_byte`).
+pub fn endpoint_stateless_reset_first_byte(b: u8, fixed_bit: u8, header_form: u8) -> u8 {
+    // SAFETY: `vesper_warp_endpoint_stateless_reset_first_byte` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_endpoint_stateless_reset_first_byte(b as i64, fixed_bit as i64, header_form as i64) };
+    raw as u8
+}
+
+/// Calls `endpoint_stateless_reset_len` of the Vesper library `warp` (`vesper_warp_endpoint_stateless_reset_len`).
+pub fn endpoint_stateless_reset_len(enabled: bool, dcid_len: u64, received_len: u64, min_len: u64, max_len: u64) -> u64 {
+    // SAFETY: `vesper_warp_endpoint_stateless_reset_len` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_endpoint_stateless_reset_len(enabled as i64, dcid_len as i64, received_len as i64, min_len as i64, max_len as i64) };
     raw as u64
 }
 

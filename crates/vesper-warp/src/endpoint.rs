@@ -2182,18 +2182,25 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
     /// stateless reset (RFC 9000 §10.3): shorter than the trigger (so two
     /// endpoints cannot loop), at least 21 bytes, otherwise unpredictable.
     fn send_stateless_reset(&mut self, dcid: &[u8], received_len: usize, now_ns: u64) {
-        if !self.config.lifecycle.stateless_reset || dcid.is_empty() {
-            return;
-        }
-        let len = received_len.saturating_sub(1).min(MAX_STATELESS_RESET);
-        if len < MIN_STATELESS_RESET {
+        let len = crate::ported::binding::endpoint_stateless_reset_len(
+            self.config.lifecycle.stateless_reset,
+            dcid.len() as u64,
+            received_len as u64,
+            MIN_STATELESS_RESET as u64,
+            MAX_STATELESS_RESET as u64,
+        ) as usize;
+        if len == 0 {
             return;
         }
         let token = self.reset_key.token(dcid);
         let buf = &mut self.stateless_buf;
         crate::lifecycle::random(&mut buf[..len - crate::frame::RESET_TOKEN_LEN]);
         // A short header's first bits: form 0, fixed bit 1.
-        buf[0] = FIXED_BIT | (buf[0] & !(HEADER_FORM | FIXED_BIT));
+        buf[0] = crate::ported::binding::endpoint_stateless_reset_first_byte(
+            buf[0],
+            FIXED_BIT,
+            HEADER_FORM,
+        );
         buf[len - crate::frame::RESET_TOKEN_LEN..len].copy_from_slice(&token);
         if self.send_stateless(len, now_ns) {
             self.stats.stateless_resets_sent += 1;
@@ -6374,26 +6381,30 @@ fn on_new_cid(
     let Ok(id) = ConnectionId::from_slice(cid) else {
         return Err(violation(crate::TransportErrorCode::FrameEncodingError));
     };
-    if retire_prior_to > seq {
-        // §19.15: Retire Prior To may not exceed the frame's own sequence.
-        return Err(violation(crate::TransportErrorCode::FrameEncodingError));
-    }
     // Retirements first, so that an ID replacing a retired one does not
     // count against the active_connection_id_limit (§5.1.2).
-    if retire_prior_to > conn.cids.peer_retire_prior_to {
-        conn.cids.peer_retire_prior_to = retire_prior_to;
-        for i in 0..MAX_ACTIVE_CIDS {
-            let Some(p) = conn.cids.peer[i] else {
-                continue;
-            };
-            if p.seq < retire_prior_to {
-                conn.cids.peer[i] = None;
-                conn.streams.queue_retire_connection_id(p.seq);
-                if p.seq == conn.cids.active_peer_seq {
-                    conn.peer_cid_retired = true;
+    match crate::ported::binding::endpoint_new_cid_retire_check(
+        seq,
+        retire_prior_to,
+        conn.cids.peer_retire_prior_to,
+    ) {
+        1 => return Err(violation(crate::TransportErrorCode::FrameEncodingError)),
+        2 => {
+            conn.cids.peer_retire_prior_to = retire_prior_to;
+            for i in 0..MAX_ACTIVE_CIDS {
+                let Some(p) = conn.cids.peer[i] else {
+                    continue;
+                };
+                if p.seq < retire_prior_to {
+                    conn.cids.peer[i] = None;
+                    conn.streams.queue_retire_connection_id(p.seq);
+                    if p.seq == conn.cids.active_peer_seq {
+                        conn.peer_cid_retired = true;
+                    }
                 }
             }
         }
+        _ => {}
     }
     let entry = PeerCid {
         seq,
@@ -6758,6 +6769,49 @@ mod tests {
                     probe_sent,
                     pto,
                 ),
+                expected
+            );
+        }
+        for &enabled in &[false, true] {
+            for &dcid_len in &[0usize, 8] {
+                for &rx_len in &[0usize, 20, 21, 22, 64, 1500] {
+                    let expected = if !enabled || dcid_len == 0 {
+                        0
+                    } else {
+                        let l = rx_len.saturating_sub(1).min(MAX_STATELESS_RESET);
+                        if l < MIN_STATELESS_RESET { 0 } else { l }
+                    };
+                    assert_eq!(
+                        crate::ported::binding::endpoint_stateless_reset_len(
+                            enabled,
+                            dcid_len as u64,
+                            rx_len as u64,
+                            MIN_STATELESS_RESET as u64,
+                            MAX_STATELESS_RESET as u64,
+                        ) as usize,
+                        expected
+                    );
+                }
+            }
+        }
+        for b in 0u8..=255 {
+            assert_eq!(
+                crate::ported::binding::endpoint_stateless_reset_first_byte(
+                    b,
+                    FIXED_BIT,
+                    HEADER_FORM,
+                ),
+                FIXED_BIT | (b & !(HEADER_FORM | FIXED_BIT))
+            );
+        }
+        for &(seq, rpt, prev, expected) in &[
+            (2u64, 3u64, 0u64, 1u8),
+            (5, 3, 1, 2),
+            (5, 3, 3, 0),
+            (5, 2, 3, 0),
+        ] {
+            assert_eq!(
+                crate::ported::binding::endpoint_new_cid_retire_check(seq, rpt, prev),
                 expected
             );
         }

@@ -166,6 +166,14 @@ impl Snapshots {
     }
 
     fn len(&self) -> usize {
+        let mut flags = [false; 1024];
+        let n = self.entries.len();
+        if n <= flags.len() {
+            for (i, s) in self.entries.iter().enumerate() {
+                flags[i] = s.state.is_some();
+            }
+            return crate::ported::binding::cc_snapshots_len(&flags[..n]) as usize;
+        }
         self.entries.iter().filter(|s| s.state.is_some()).count()
     }
 }
@@ -740,6 +748,18 @@ mod tests {
                     }
                 }
             }
+        }
+        for flags in [
+            &[][..],
+            &[true],
+            &[false],
+            &[true, false, true, true, false],
+        ] {
+            let expected = flags.iter().filter(|&&b| b).count();
+            assert_eq!(
+                crate::ported::binding::cc_snapshots_len(flags) as usize,
+                expected
+            );
         }
     }
 }
