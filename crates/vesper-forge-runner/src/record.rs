@@ -145,20 +145,17 @@ fn kind_tag(k: TokenKind) -> (u8, u8) {
 }
 
 fn tag_kind(kind: u8, delim: u8) -> Option<TokenKind> {
-    let d = match delim {
-        PAREN_TAG => Delimiter::Paren,
-        BRACKET_TAG => Delimiter::Bracket,
-        BRACE_TAG => Delimiter::Brace,
-        _ => return None,
-    };
-    let plain = |k| (delim == NO_DELIMITER).then_some(k);
-    match kind {
-        IDENT_TAG => plain(TokenKind::Ident),
-        PUNCT_TAG => plain(TokenKind::Punct),
-        INT_LITERAL_TAG => plain(TokenKind::IntLiteral),
-        STRING_LITERAL_TAG => plain(TokenKind::StringLiteral),
-        OPEN_TAG => Some(TokenKind::Open(d)),
-        CLOSE_TAG => Some(TokenKind::Close(d)),
+    match crate::ported::binding::forge_tag_kind_id(kind, delim) {
+        0 => Some(TokenKind::Ident),
+        1 => Some(TokenKind::Punct),
+        2 => Some(TokenKind::IntLiteral),
+        3 => Some(TokenKind::StringLiteral),
+        4 => Some(TokenKind::Open(Delimiter::Paren)),
+        5 => Some(TokenKind::Open(Delimiter::Bracket)),
+        6 => Some(TokenKind::Open(Delimiter::Brace)),
+        7 => Some(TokenKind::Close(Delimiter::Paren)),
+        8 => Some(TokenKind::Close(Delimiter::Bracket)),
+        9 => Some(TokenKind::Close(Delimiter::Brace)),
         _ => None,
     }
 }
@@ -172,10 +169,10 @@ fn severity_tag(s: Severity) -> u8 {
 }
 
 fn tag_severity(t: u8) -> Option<Severity> {
-    match t {
-        ERROR_SEVERITY_TAG => Some(Severity::Error),
-        WARNING_SEVERITY_TAG => Some(Severity::Warning),
-        NOTE_SEVERITY_TAG => Some(Severity::Note),
+    match crate::ported::binding::forge_tag_severity_id(t) {
+        0 => Some(Severity::Error),
+        1 => Some(Severity::Warning),
+        2 => Some(Severity::Note),
         _ => None,
     }
 }
@@ -367,15 +364,26 @@ impl RawRecord {
                 });
             }
         }
-        let expected = (|| {
-            HEADER
-                .checked_add(n_tokens.checked_mul(TOKEN)?)?
-                .checked_add(n_diags.checked_mul(DIAGNOSTIC)?)?
-                .checked_add(n_scopes.checked_mul(SCOPE)?)?
-                .checked_add(n_text)?
-                .checked_add(n_stdout)?
-                .checked_add(n_stderr)
-        })();
+        let expected = {
+            let mut out = [0u64; 1];
+            if crate::ported::binding::forge_record_expected_len(
+                HEADER as u64,
+                TOKEN as u64,
+                DIAGNOSTIC as u64,
+                SCOPE as u64,
+                n_tokens as u64,
+                n_diags as u64,
+                n_scopes as u64,
+                n_text as u64,
+                n_stdout as u64,
+                n_stderr as u64,
+                &mut out,
+            ) {
+                usize::try_from(out[0]).ok()
+            } else {
+                None
+            }
+        };
         if expected != Some(bytes.len()) {
             return Err(RecordError::Length {
                 expected,

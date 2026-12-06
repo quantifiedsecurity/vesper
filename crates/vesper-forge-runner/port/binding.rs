@@ -25,6 +25,9 @@ unsafe extern "C" {
     fn vesper_forge_runner_forge_quote_invocation_budget_ok(len: i64, max_invocation_bytes: i64, max_work: i64) -> i64;
     fn vesper_forge_runner_forge_quote_preflight_work(bytes: i64, nodes: i64, max_work: i64) -> i64;
     fn vesper_forge_runner_forge_record_encoded_len(header_bytes: i64, token_bytes: i64, diag_bytes: i64, scope_bytes: i64, n_tokens: i64, n_diags: i64, n_scopes: i64, text_bytes: i64, stdout_bytes: i64, stderr_bytes: i64) -> i64;
+    fn vesper_forge_runner_forge_record_expected_len(header_bytes: i64, token_bytes: i64, diag_bytes: i64, scope_bytes: i64, n_tokens: i64, n_diags: i64, n_scopes: i64, n_text: i64, n_stdout: i64, n_stderr: i64, out_len: *mut u64) -> i64;
+    fn vesper_forge_runner_forge_tag_kind_id(kind: i64, delim: i64) -> i64;
+    fn vesper_forge_runner_forge_tag_severity_id(tag: i64) -> i64;
     fn vesper_forge_runner_forge_worst_case_record(header_bytes: i64, token_bytes: i64, diag_bytes: i64, scope_bytes: i64, text_sections: i64, stdio_streams: i64, max_tokens: i64, max_diagnostics: i64, max_total_scopes: i64, max_text_bytes: i64, max_stdio_bytes: i64, out_size: *mut u64) -> i64;
 }
 
@@ -74,6 +77,33 @@ pub fn forge_record_encoded_len(header_bytes: u64, token_bytes: u64, diag_bytes:
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_forge_runner_forge_record_encoded_len(header_bytes as i64, token_bytes as i64, diag_bytes as i64, scope_bytes as i64, n_tokens as i64, n_diags as i64, n_scopes as i64, text_bytes as i64, stdout_bytes as i64, stderr_bytes as i64) };
     raw as u64
+}
+
+/// Calls `forge_record_expected_len` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_record_expected_len`).
+pub fn forge_record_expected_len(header_bytes: u64, token_bytes: u64, diag_bytes: u64, scope_bytes: u64, n_tokens: u64, n_diags: u64, n_scopes: u64, n_text: u64, n_stdout: u64, n_stderr: u64, out_len: &mut [u64]) -> bool {
+    // SAFETY: `vesper_forge_runner_forge_record_expected_len` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(out_len, |view_out_len| unsafe { vesper_forge_runner_forge_record_expected_len(header_bytes as i64, token_bytes as i64, diag_bytes as i64, scope_bytes as i64, n_tokens as i64, n_diags as i64, n_scopes as i64, n_text as i64, n_stdout as i64, n_stderr as i64, view_out_len) });
+    raw != 0
+}
+
+/// Calls `forge_tag_kind_id` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_tag_kind_id`).
+pub fn forge_tag_kind_id(kind: u8, delim: u8) -> u8 {
+    // SAFETY: `vesper_forge_runner_forge_tag_kind_id` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_forge_runner_forge_tag_kind_id(kind as i64, delim as i64) };
+    raw as u8
+}
+
+/// Calls `forge_tag_severity_id` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_tag_severity_id`).
+pub fn forge_tag_severity_id(tag: u8) -> u8 {
+    // SAFETY: `vesper_forge_runner_forge_tag_severity_id` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_forge_runner_forge_tag_severity_id(tag as i64) };
+    raw as u8
 }
 
 /// Calls `forge_worst_case_record` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_worst_case_record`).
