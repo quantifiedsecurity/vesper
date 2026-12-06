@@ -18,6 +18,8 @@ use super::{Registry, Swap, check_words, must, on, pass, stats};
 
 /// Packages whose trait declarations the Vesper declaration pass checked.
 static PACT_CALLS: AtomicU64 = AtomicU64::new(0);
+/// Modules whose instances the Vesper session planned (#1185).
+static PLANNED: AtomicU64 = AtomicU64::new(0);
 /// The Pact swaps' costs.
 static COST: stats::Cost = stats::Cost::new("pact");
 
@@ -108,6 +110,28 @@ impl vesper::pact_frontend::VesperPactSession for VesperPactSessionImpl {
         } else {
             Some(Err(errors))
         }
+    }
+
+    fn mono_plan(
+        &self,
+        input: &vesper::pact_frontend::MonoCheckOutcome,
+    ) -> Option<vesper::pact_frontend::MonoInstancePlan> {
+        let timer = stats::Timer::start();
+        let has_dyn: Vec<u64> = input.funcs.iter().map(|f| u64::from(f.has_dyn)).collect();
+        let bytes = pact_words::encode_mono_body(input, &has_dyn);
+        let timer = timer.lap(&COST.encode);
+        let words = {
+            let mut sess = self.inner.lock().expect("pact session mutex");
+            pact_binding::pact_session_mono_instances(&mut sess, &bytes)
+        };
+        let timer = timer.lap(&COST.vesper);
+        let plan = pact_words::decode_mono_instances(&words);
+        timer.lap(&COST.decode);
+        PACT_CALLS.fetch_add(1, Relaxed);
+        if plan.is_some() {
+            PLANNED.fetch_add(1, Relaxed);
+        }
+        plan
     }
 }
 
@@ -238,8 +262,9 @@ pub(super) fn register(_r: &mut Registry) {
 
 pub(super) fn report() {
     eprintln!(
-        "vesper-hybrid: pact answered {} calls from Vesper",
+        "vesper-hybrid: pact answered {} calls from Vesper and planned the instances of {} modules",
         PACT_CALLS.load(Relaxed),
+        PLANNED.load(Relaxed),
     );
     COST.report();
 }

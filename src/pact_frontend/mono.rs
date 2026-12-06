@@ -32,6 +32,9 @@
 //! source span they were cloned from.
 use super::*;
 
+mod plan;
+use plan::{apply_rewrites, receiver_passes};
+
 /// Name prefix of bound stubs.
 const STUB: &str = "bound$";
 /// Instances allowed per package, and nesting depth of one instance chain.
@@ -896,6 +899,10 @@ impl Elaborator {
             rewrites: vec![],
             instance_vars: vec![],
         };
+        if let Some(planned) = m.planned_instances() {
+            let Mono { funcs, .. } = m;
+            return Ok(self.instantiate_planned(module, &funcs, planned));
+        }
         let vesper_bounded = if let SessionBackend::Vesper(vs) = &self.session {
             let input = m.proof_input();
             match vs.mono_check(&input) {
@@ -943,7 +950,21 @@ impl Elaborator {
         if !m.errors.is_empty() {
             return Err(m.errors);
         }
-        let bounded = m.bounded.clone();
+        let clones = std::mem::take(&mut m.clones);
+        Ok(self.assemble(module, &m.bounded, bodies, clones))
+    }
+
+    /// The monomorphized module: `module` without the `bounded` functions,
+    /// each root's body replaced by its instantiated one (`bodies`), then
+    /// the vtable thunks and the instances (`clones`, with their origins)
+    /// in creation order.
+    fn assemble(
+        &self,
+        mut module: Module,
+        bounded: &BTreeSet<String>,
+        mut bodies: BTreeMap<String, Option<Expr>>,
+        clones: Vec<(String, Function)>,
+    ) -> Module {
         let mut items = vec![];
         for mut item in std::mem::take(&mut module.items) {
             match &mut item {
@@ -975,7 +996,7 @@ impl Elaborator {
                 .map(|f| Item::Function(Box::new(f))),
         );
         let mut instances = self.instances.borrow_mut();
-        for (origin, f) in std::mem::take(&mut m.clones) {
+        for (origin, f) in clones {
             instances.insert(f.name.clone(), origin);
             items.push(Item::Function(Box::new(
                 self.spans.relocate_value(f, false),
@@ -983,7 +1004,7 @@ impl Elaborator {
         }
         drop(instances);
         module.items = items;
-        Ok(self.prune(module))
+        self.prune(module)
     }
 
     /// Drops builtin functions (builtin conformances, helpers and their
@@ -1705,66 +1726,14 @@ impl Mono<'_> {
             .into_iter()
             .map(|(s, n)| ((s.start, s.end), n))
             .collect();
-        let passes: BTreeMap<String, Pass> = self
-            .funcs
-            .iter()
-            .filter_map(|(n, f)| Some((n.clone(), f.params.first()?.pass)))
-            .collect();
         let instances = &self.instances;
-        each_body_expr(f, &mut |e| {
-            let Some(target) = rewrites.get(&(e.span.start, e.span.end)) else {
-                return;
-            };
-            let ExprKind::Call {
-                callee,
-                args,
-                types,
-            } = &mut e.kind
-            else {
-                return;
-            };
-            // The instance is monomorphic: explicit type arguments of the
-            // generic call (`max[i64](1, 2)`) no longer apply.
-            types.clear();
-            if let ExprKind::Field(base, _) = &callee.kind {
-                // An inherent method call: the receiver is the first argument.
-                let origin = instances
-                    .iter()
-                    .find(|(_, n)| *n == target)
-                    .map(|(k, _)| k.0.clone())
-                    .unwrap_or_else(|| target.clone());
-                let (pass, explicit, operand) = match &base.kind {
-                    ExprKind::Unary(marker, operand)
-                        if let Some(pass) = Pass::from_receiver_marker(marker) =>
-                    {
-                        (pass, true, &**operand)
-                    }
-                    _ => (
-                        passes.get(&origin).copied().unwrap_or_default(),
-                        false,
-                        &**base,
-                    ),
-                };
-                crate::check::call_markers::exclude_receiver(
-                    (e.span.start, e.span.end),
-                    &operand.span,
-                );
-                args.insert(
-                    0,
-                    Arg {
-                        pass,
-                        explicit,
-                        projections: Vec::new(),
-                        expr: operand.clone(),
-                    },
-                );
-            }
-            let span = callee.span.clone();
-            **callee = Expr {
-                kind: ExprKind::Name(target.clone()),
-                span,
-            };
-        });
+        let origin_of = |target: &str| {
+            instances
+                .iter()
+                .find(|(_, n)| *n == target)
+                .map(|(k, _)| k.0.clone())
+        };
+        apply_rewrites(f, &rewrites, &receiver_passes(&self.funcs), &origin_of);
     }
 
     /// Selects the vtable of each concrete type a call passes to a `dyn`

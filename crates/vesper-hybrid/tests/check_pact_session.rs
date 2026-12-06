@@ -23,15 +23,19 @@ mod pact_words;
 mod flip_gate;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use vesper::ast::Module;
 use vesper::pact_frontend::{
-    self, MonoCheckOutcome, PactOpenResult, PactQuery, PactSessionTable, VesperPactSession,
+    self, MonoCheckOutcome, MonoInstancePlan, PactOpenResult, PactQuery, PactSessionTable,
+    VesperPactSession,
 };
 
 /// Whether the installed table answers (else it declines to Rust).
 static VESPER: AtomicBool = AtomicBool::new(false);
+/// Modules monomorphized from a Vesper instance plan with at least one
+/// instance (#1185).
+static PLANNED: AtomicU64 = AtomicU64::new(0);
 
 struct Session {
     inner: std::sync::Mutex<pact_binding::vesper__check_2pact__session__PactSession>,
@@ -77,6 +81,20 @@ impl VesperPactSession for Session {
         } else {
             Some(Err(errors))
         }
+    }
+
+    fn mono_plan(&self, input: &MonoCheckOutcome) -> Option<MonoInstancePlan> {
+        let has_dyn: Vec<u64> = input.funcs.iter().map(|f| u64::from(f.has_dyn)).collect();
+        let bytes = pact_words::encode_mono_body(input, &has_dyn);
+        let words = {
+            let mut sess = self.inner.lock().expect("pact session mutex");
+            pact_binding::pact_session_mono_instances(&mut sess, &bytes)
+        };
+        let plan = pact_words::decode_mono_instances(&words);
+        if plan.as_ref().is_some_and(|p| !p.instances.is_empty()) {
+            PLANNED.fetch_add(1, Relaxed);
+        }
+        plan
     }
 }
 
@@ -241,12 +259,15 @@ fn check_package_matches_rust_through_the_session_swap() {
                 }
             }
         }
+        let planned = PLANNED.load(Relaxed);
         eprintln!(
-            "check_package: {bad} of {} frontend modules differ through the session swap",
+            "check_package: {bad} of {} frontend modules differ through the session swap \
+             ({planned} instantiated from a Vesper plan)",
             modules.len()
         );
         assert!(!modules.is_empty());
         assert_eq!(bad, 0);
+        assert!(planned > 0, "no module was instantiated from a Vesper plan");
     });
 }
 

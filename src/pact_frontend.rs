@@ -524,14 +524,46 @@ pub trait VesperPactSession: Send + Sync {
     fn mono_check(&self, _input: &MonoCheckOutcome) -> Option<Result<Vec<bool>, Vec<Diagnostic>>> {
         None
     }
-    #[allow(clippy::type_complexity)]
-    fn mono_plan(
-        &self,
-        _input: &MonoCheckOutcome,
-    ) -> Option<Result<(Vec<(String, String)>, Vec<(String, usize, usize, String)>), Vec<Diagnostic>>>
-    {
+    /// The instance plan of a module without `dyn` parameters or boxed
+    /// objects: which functions monomorphization drops, every instance
+    /// with its type arguments and every call it rewrites, in the order
+    /// Rust's `Mono::instance` creates them. `None` leaves the module to
+    /// Rust (the plan reports errors, or the session cannot answer).
+    fn mono_plan(&self, _input: &MonoCheckOutcome) -> Option<MonoInstancePlan> {
         None
     }
+}
+
+/// An instance plan answered by [`VesperPactSession::mono_plan`] (SH2 lane
+/// 13, `#1185`): Rust builds the instances from it by substitution alone.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MonoInstancePlan {
+    /// The functions instantiated (and dropped from the module), by World
+    /// name.
+    pub bounded: Vec<String>,
+    /// The instances in creation order.
+    pub instances: Vec<MonoInstance>,
+    /// The calls rewritten to name an instance or a conformance function.
+    pub rewrites: Vec<MonoRewrite>,
+}
+
+/// One instance of a [`MonoInstancePlan`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct MonoInstance {
+    /// The function it instantiates.
+    pub origin: String,
+    pub name: String,
+    /// The origin's type arguments by generic name.
+    pub vars: Vec<(String, Type)>,
+}
+
+/// One call of a [`MonoInstancePlan`]: the call at `span` in the body of
+/// `caller` (a root function or an instance) now names `target`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MonoRewrite {
+    pub caller: String,
+    pub span: Span,
+    pub target: String,
 }
 
 /// Swap-in point for `builtin_traits::wanted` (SH2 lane 13, `#1185`).

@@ -208,7 +208,47 @@ All remaining `@vesper/check-pact` passes (`resolve_call`, `normalize_projection
 | `self_host_check_pact` (all 20 active differential & unit tests) | `20 passed; 0 failed` (`0` diffs across declaration, session, resolve/normalize, builtin derive/wanted, mono_check, mono_plan, deps) |
 | `vesper-hybrid` `differential` (`hybrid_matches_the_default_compiler`, Windows x86_64 MSVC, debug) | `5/5` passed, `0` of `2,202` runs differ across `554` files (`default 184.56 s`, `hybrid 90.46 s`, `0.490x`) |
 
+## Part 10: instance plans from the session
+
+The hybrid's Vesper session now plans monomorphization. For a module
+without `dyn` parameters or boxed objects, `Elaborator::monomorphize` asks
+the open session for its instance plan (`VesperPactSession::mono_plan`,
+which now returns a `MonoInstancePlan`) before it runs `Mono::close_bounded`,
+`Mono::check_obligations` and `Mono::instantiate_body`. The plan names the
+functions that are bounded, every instance (origin, name and type
+arguments, in creation order) and every call rewritten to an instance or a
+conformance function. `@vesper/check-pact`'s `session_mono_plan` answers it
+through a new `pact_session_mono_instances` export of `modules/pact`, which
+writes the plan's type arguments as a check-layout `Out` type table, so
+`check_words::decode_type_table` reads them back as Rust `Type`s.
+Rust (`src/pact_frontend/mono/plan.rs`) is left with the AST work: it
+substitutes each instance's type arguments into a clone of its origin
+(`substitute_function`), rewrites the planned calls (`apply_rewrites`, now
+shared with `Mono::instantiate_body`), and assembles the module as before
+(`Elaborator::assemble`).
+
+Rust still plans the module when the session is Rust's, the module has
+`dyn` parameters or boxed objects (the vtables and thunks are not in the
+plan), a capability slot label would need restoring for the obligations,
+the plan reports errors (Rust then reports them through the mono check), or
+an instance names an unknown function. Rust stays the default compiler.
+
+| Check | Result |
+| --- | --- |
+| `check_package_matches_rust_through_the_session_swap` (every repository `.ves` source that reaches the trait frontend, `check_package` with the Vesper session against Rust, checked worlds compared by `Debug`) | 0 of 119 modules differ; 5 of them were instantiated from a Vesper plan with at least one instance (the test now asserts at least one is) |
+
 ## What is left
 
-- Full `Elaborator::monomorphize` body instantiation (`substitute_function` + `dyn_vtable` thunks) and `Frontend::build_session` for multi-package dependencies still use Rust as fallback when `dyn_boxed` or `options.dependencies` is non-empty.
+- `dyn` parameters and boxed objects: `Elaborator::monomorphize` still plans
+  vtables and their thunks (`Mono::dyn_coercions`, `Mono::dyn_vtable`,
+  `Elaborator::dyn_thunk`) in Rust, so a module that uses them is planned
+  by Rust even under the Vesper session.
+- `Frontend::build_session` for packages with dependencies: the Vesper
+  session opens only for a dependency-free package (`session.ves` builds one
+  local package beside the builtin one); with `options.dependencies` the
+  declaration checks run from Vesper (`deps_pass`) but the session is Rust's.
+- The session swap answers only `FrontendOptions::checked_only` callers;
+  the build path still needs the Rust `CoherentSession`, bindings and
+  evidence.
+- Strict package checking parity (#5603).
 - The seed (`vesper-pact-seed`) and `vesper-pact-binding` stay until parity.

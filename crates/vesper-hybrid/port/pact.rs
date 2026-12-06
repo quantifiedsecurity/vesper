@@ -4089,6 +4089,7 @@ unsafe extern "C" {
     fn vesper_hybrid_pact_pact_deps_words(input: *mut u64) -> i64;
     fn vesper_hybrid_pact_pact_session_is_ok(s: *mut u64) -> i64;
     fn vesper_hybrid_pact_pact_session_mono_check(s: *mut u64, input: *mut u64) -> i64;
+    fn vesper_hybrid_pact_pact_session_mono_instances(s: *mut u64, input: *mut u64) -> i64;
     fn vesper_hybrid_pact_pact_session_mono_plan(s: *mut u64, input: *mut u64) -> i64;
     fn vesper_hybrid_pact_pact_session_open(result: *mut u64, input: *mut u64) -> i64;
     fn vesper_hybrid_pact_pact_session_revision(s: *mut u64) -> i64;
@@ -4151,6 +4152,15 @@ pub fn pact_session_mono_check(s: &mut vesper__check_2pact__session__PactSession
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(input, |view_input| unsafe { vesper_hybrid_pact_pact_session_mono_check(s.words.as_mut_ptr(), view_input) });
+    unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
+}
+
+/// Calls `pact_session_mono_instances` of the Vesper library `hybrid_pact` (`vesper_hybrid_pact_pact_session_mono_instances`).
+pub fn pact_session_mono_instances(s: &mut vesper__check_2pact__session__PactSession, input: &[u8]) -> Vec<u64> {
+    // SAFETY: `vesper_hybrid_pact_pact_session_mono_instances` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(input, |view_input| unsafe { vesper_hybrid_pact_pact_session_mono_instances(s.words.as_mut_ptr(), view_input) });
     unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
 }
 

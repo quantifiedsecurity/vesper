@@ -434,6 +434,7 @@ LOOM_CRATES = {
             directory = "modules/pact",
             deps = [
                 "//packages/vesper-check-data:package",
+                "//packages/vesper-check-layout:package",
                 "//packages/vesper-check-pact:package",
             ],
         ),

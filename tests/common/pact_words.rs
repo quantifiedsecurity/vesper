@@ -15,7 +15,7 @@
 //! and their mutants.
 #![allow(dead_code)]
 
-use super::check_words::{Enc, Words, encodable_with, mode_word, pass_word};
+use super::check_words::{Enc, Words, decode_type_table, encodable_with, mode_word, pass_word};
 use vesper::ast::{ConformanceKind, Diagnostic, Function, Generic, Item, Module, TraitRef, Type};
 use vesper::check::World;
 
@@ -896,6 +896,58 @@ pub fn decode_mono_plan(
         rewrites.push((caller, start, end, target));
     }
     (session_diags, true, errors, clones, rewrites)
+}
+
+/// The first body word of a planned answer of `pact_session_mono_instances`
+/// (crates/vesper-hybrid/modules/pact).
+const MONO_PLAN_OK: u64 = 1;
+
+/// Reads `pact_session_mono_instances`' answer (the word count of its type
+/// table, the table, then the plan) into the plan Rust instantiates from,
+/// or `None` when the session declined or the stream is malformed.
+pub fn decode_mono_instances(words: &[u64]) -> Option<vesper::pact_frontend::MonoInstancePlan> {
+    use vesper::pact_frontend::{MonoInstance, MonoInstancePlan, MonoRewrite};
+    let table_len = usize::try_from(*words.first()?).ok()?;
+    let body = words.get(1 + table_len..)?;
+    let types = decode_type_table(&words[1..1 + table_len])?;
+    let mut r = Words::new(body);
+    if r.next() != MONO_PLAN_OK {
+        return None;
+    }
+    let n = r.count();
+    let bounded = (0..n).map(|_| r.text()).collect();
+    let n = r.count();
+    let mut instances = Vec::with_capacity(n);
+    for _ in 0..n {
+        let origin = r.text();
+        let name = r.text();
+        let k = r.count();
+        let mut vars = Vec::with_capacity(k);
+        for _ in 0..k {
+            let generic = r.text();
+            let ty = types.get(usize::try_from(r.next()).ok()?)?.clone();
+            vars.push((generic, ty));
+        }
+        instances.push(MonoInstance { origin, name, vars });
+    }
+    let n = r.count();
+    let mut rewrites = Vec::with_capacity(n);
+    for _ in 0..n {
+        let caller = r.text();
+        let start = usize::try_from(r.next()).ok()?;
+        let end = usize::try_from(r.next()).ok()?;
+        let target = r.text();
+        rewrites.push(MonoRewrite {
+            caller,
+            span: start..end,
+            target,
+        });
+    }
+    r.done().then_some(MonoInstancePlan {
+        bounded,
+        instances,
+        rewrites,
+    })
 }
 
 /// The JSON string tokens of `value` as `serde_json` writes them (keys and
