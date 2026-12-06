@@ -30,7 +30,8 @@ static ASSEMBLED: AtomicU64 = AtomicU64::new(0);
 /// does not cover them (manifest errors, oversized sources).
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 /// Package graphs the Vesper driver read without their parses whose
-/// modules had parse diagnostics: the Rust loader loaded them again.
+/// modules had parse diagnostics, or carry a Vesper-lowered generator the
+/// Rust checker cannot take: the Rust loader loaded them again.
 static PARSE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 /// The assembly's costs: Vesper is the driver's assembly, decode this
 /// file's read-back.
@@ -211,6 +212,9 @@ fn assembled_from(
     // as a shell (a `gen fn` in a test block under `--include-tests`); the
     // Rust checker needs Rust's own load.
     if parse_words::uses_vesper_generator_lowering(&module) {
+        // The Rust loader answers this load, so it is not one the Vesper
+        // assembly answered: take it back out of that count.
+        ASSEMBLED.fetch_sub(1, Relaxed);
         PARSE_FALLBACKS.fetch_add(1, Relaxed);
         return rust();
     }
@@ -544,7 +548,7 @@ pub(super) fn register(_r: &mut Registry) {}
 pub(super) fn report() {
     eprintln!(
         "vesper-hybrid: assemble answered {} package loads from Vesper ({} assembled in Rust, \
-         {} with parse errors)",
+         {} with parse errors or Vesper-lowered generators)",
         ASSEMBLED.load(Relaxed),
         FALLBACKS.load(Relaxed),
         PARSE_FALLBACKS.load(Relaxed),
