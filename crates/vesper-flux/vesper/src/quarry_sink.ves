@@ -1,0 +1,216 @@
+// Module sink of @vesper/flux: QuarrySink commit validation and record/epoch/output codecs (sink.rs).
+use self::SinkErr;
+use self::util::cell;
+
+const RECORD_TAG: u8 = 1;
+const OUTPUT_TAG: u8 = 2;
+const EPOCH_TAG: u8 = 3;
+const RECORD_VERSION: u64 = 1;
+const DIGEST_BYTES: u64 = 32;
+const CELL_BYTES: u64 = 8;
+const EPOCH_BYTES: u64 = 13;
+const OUTPUT_HEAD_BYTES: u64 = 21;
+const RECORD_BYTES: u64 = 79;
+
+const RECORD_VERSION_AT: u64 = 1;
+const RECORD_EPOCH_AT: u64 = 35;
+const RECORD_WORKERS_AT: u64 = 43;
+
+const EPOCH_AT: u64 = 1;
+const EPOCH_WIDTH_AT: u64 = 9;
+const OUTPUT_WEIGHT_AT: u64 = 9;
+const OUTPUT_WIDTH_AT: u64 = 17;
+
+const BYTE_MASK: u64 = 255;
+const U16_MASK: u64 = 65535;
+const U32_MASK: u64 = 4294967295;
+const SHIFT_8: u64 = 8;
+const SHIFT_16: u64 = 16;
+const SHIFT_32: u64 = 32;
+
+fn put_u16(inout r#out: ChunkSeq[u8], v: u64) {
+    r#out.push(wrapping_u8(v & BYTE_MASK));
+    r#out.push(wrapping_u8((v >> SHIFT_8) & BYTE_MASK));
+}
+
+fn put_u32(inout r#out: ChunkSeq[u8], v: u64) {
+    put_u16(inout r#out, v & U16_MASK);
+    put_u16(inout r#out, (v >> SHIFT_16) & U16_MASK);
+}
+
+fn put_u64(inout r#out: ChunkSeq[u8], v: u64) {
+    put_u32(inout r#out, v & U32_MASK);
+    put_u32(inout r#out, v >> SHIFT_32);
+}
+
+fn byte_at(in s: Slice[u8], at: u64) -> u8 {
+    match s.try_get(at) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn le16(in s: Slice[u8], at: u64) -> u64 {
+    match s.try_read_u16_le(at) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    }
+}
+
+fn le32(in s: Slice[u8], at: u64) -> u64 {
+    match s.try_read_u32_le(at) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    }
+}
+
+fn le64(in s: Slice[u8], at: u64) -> u64 {
+    match s.try_read_u64_le(at) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if byte_at(in a, i) != byte_at(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn sink_check_commit(
+    has_prev: bool,
+    in prev_fp: Slice[u8],
+    prev_after: u64,
+    in rec_fp: Slice[u8],
+    rec_after: u64,
+    in epochs: Slice[u64]
+) eff [Fail[SinkErr]] {
+    if has_prev {
+        if !same_bytes(in prev_fp, in rec_fp) {
+            Fail::raise(SinkErr::AnotherCircuit);
+        }
+        if rec_after < prev_after {
+            Fail::raise(SinkErr::OffsetRegression);
+        }
+    }
+    let mut has_last = has_prev;
+    let mut last = prev_after;
+    for i in 0..epochs.len() {
+        let epoch = match epochs.try_get(i) {
+            Option::Some(e) => e,
+            Option::None => 0,
+        };
+        if (has_last && epoch <= last) || epoch > rec_after {
+            Fail::raise(SinkErr::OutputEpoch);
+        }
+        has_last = true;
+        last = epoch;
+    }
+}
+
+pub fn sink_encode_record(
+    in fingerprint: Slice[u8],
+    after_epoch: u64,
+    workers: u64,
+    in global: Slice[u8]
+) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::with_capacity[u8](RECORD_BYTES);
+    r#out.push(RECORD_TAG);
+    put_u16(inout r#out, RECORD_VERSION);
+    for i in 0..DIGEST_BYTES {
+        r#out.push(byte_at(in fingerprint, i));
+    }
+    put_u64(inout r#out, after_epoch);
+    put_u32(inout r#out, workers);
+    for i in 0..DIGEST_BYTES {
+        r#out.push(byte_at(in global, i));
+    }
+    r#out
+}
+
+pub fn sink_decode_record(in b: Slice[u8]) -> (u64, u64) eff [Fail[SinkErr]] {
+    if b.len() != RECORD_BYTES
+        || byte_at(in b, 0) != RECORD_TAG
+        || le16(in b, RECORD_VERSION_AT) != RECORD_VERSION
+    {
+        Fail::raise(SinkErr::Record);
+    }
+    let after_epoch = le64(in b, RECORD_EPOCH_AT);
+    let workers = le32(in b, RECORD_WORKERS_AT);
+    (after_epoch, workers)
+}
+
+pub fn sink_encode_output(
+    epoch: u64,
+    in row: Slice[i64],
+    weight: i64,
+    max_value: u64
+) -> ChunkSeq[u8] eff [Fail[SinkErr]] {
+    let n = row.len();
+    let len = wrapping_add(OUTPUT_HEAD_BYTES, wrapping_mul(CELL_BYTES, n));
+    if len > max_value {
+        Fail::raise(SinkErr::RowBytes);
+    }
+    if n > U32_MASK {
+        Fail::raise(SinkErr::Overflow);
+    }
+    let mut r#out = ChunkSeq::with_capacity[u8](len);
+    r#out.push(OUTPUT_TAG);
+    put_u64(inout r#out, epoch);
+    put_u64(inout r#out, wrapping_u64(weight));
+    put_u32(inout r#out, n);
+    for i in 0..n {
+        put_u64(inout r#out, wrapping_u64(cell(in row, i)));
+    }
+    r#out
+}
+
+pub fn sink_encode_epoch(epoch: u64, width: u64) -> ChunkSeq[u8] eff [Fail[SinkErr]] {
+    if width > U32_MASK {
+        Fail::raise(SinkErr::Overflow);
+    }
+    let mut r#out = ChunkSeq::with_capacity[u8](EPOCH_BYTES);
+    r#out.push(EPOCH_TAG);
+    put_u64(inout r#out, epoch);
+    put_u32(inout r#out, width);
+    r#out
+}
+
+pub fn sink_decode_epoch(in b: Slice[u8], max_columns: u64) -> (u64, u64) eff [Fail[SinkErr]] {
+    if b.len() != EPOCH_BYTES || byte_at(in b, 0) != EPOCH_TAG {
+        Fail::raise(SinkErr::Epoch);
+    }
+    let epoch = le64(in b, EPOCH_AT);
+    let width = le32(in b, EPOCH_WIDTH_AT);
+    if width > max_columns {
+        Fail::raise(SinkErr::Epoch);
+    }
+    (epoch, width)
+}
+
+pub fn sink_decode_output(in b: Slice[u8], max_columns: u64) -> ChunkSeq[i64] eff [Fail[SinkErr]] {
+    if b.len() < OUTPUT_HEAD_BYTES || byte_at(in b, 0) != OUTPUT_TAG {
+        Fail::raise(SinkErr::Output);
+    }
+    let epoch = le64(in b, EPOCH_AT);
+    let weight = wrapping_i64(le64(in b, OUTPUT_WEIGHT_AT));
+    let width = le32(in b, OUTPUT_WIDTH_AT);
+    let expected = wrapping_add(OUTPUT_HEAD_BYTES, wrapping_mul(CELL_BYTES, width));
+    if width > max_columns || b.len() != expected || weight == 0 {
+        Fail::raise(SinkErr::Output);
+    }
+    let mut r#out = ChunkSeq::with_capacity[i64](wrapping_add(2, width));
+    r#out.push(wrapping_i64(epoch));
+    r#out.push(weight);
+    for i in 0..width {
+        let at = wrapping_add(OUTPUT_HEAD_BYTES, wrapping_mul(CELL_BYTES, i));
+        r#out.push(wrapping_i64(le64(in b, at)));
+    }
+    r#out
+}

@@ -26,7 +26,7 @@ const LOG_COUNT_BYTES: usize = size_of::<u32>();
 #[path = "../port/binding.rs"]
 pub(crate) mod binding;
 
-use binding::{CdcErr, CircErr, CpErr, FrErr, LogErr, ZErr};
+use binding::{CdcErr, CircErr, CpErr, FrErr, LogErr, SinkErr, ZErr};
 
 fn zset_error(e: ZErr) -> Error {
     match e {
@@ -665,4 +665,75 @@ pub(crate) fn circuit_plan(
         w(limits.max_depth),
     )
     .map_err(circuit_error)
+}
+
+fn sink_error(e: SinkErr) -> Error {
+    match e {
+        SinkErr::AnotherCircuit => Error::Checkpoint("sink belongs to another circuit"),
+        SinkErr::OffsetRegression => Error::Checkpoint("sink offset regression"),
+        SinkErr::OutputEpoch => Error::Checkpoint("sink output epoch"),
+        SinkErr::Record => Error::Storage("sink record"),
+        SinkErr::Epoch => Error::Storage("sink epoch"),
+        SinkErr::Output => Error::Storage("sink output"),
+        SinkErr::RowBytes => Error::Limit("sink row bytes"),
+        SinkErr::Overflow => Error::Overflow,
+    }
+}
+
+pub(crate) fn sink_check_commit(
+    has_prev: bool,
+    prev_fp: &[u8],
+    prev_after: u64,
+    rec_fp: &[u8],
+    rec_after: u64,
+    epochs: &[u64],
+) -> Result<(), Error> {
+    binding::sk_check_commit(has_prev, prev_fp, prev_after, rec_fp, rec_after, epochs)
+        .map_err(sink_error)
+}
+
+pub(crate) fn sink_encode_record(
+    fingerprint: &[u8; DIGEST_BYTES],
+    after_epoch: u64,
+    workers: u32,
+    global: &[u8; DIGEST_BYTES],
+) -> Vec<u8> {
+    binding::sk_encode_record(fingerprint, after_epoch, u64::from(workers), global)
+}
+
+pub(crate) fn sink_decode_record(b: &[u8]) -> Result<(u64, u32), Error> {
+    let (after_epoch, workers) = binding::sk_decode_record(b).map_err(sink_error)?;
+    let workers = u32::try_from(workers).map_err(|_| Error::Overflow)?;
+    Ok((after_epoch, workers))
+}
+
+pub(crate) fn sink_encode_output(
+    epoch: u64,
+    row: &[i64],
+    weight: i64,
+    max_value: usize,
+) -> Result<Vec<u8>, Error> {
+    binding::sk_encode_output(epoch, row, weight, w(max_value)).map_err(sink_error)
+}
+
+pub(crate) fn sink_encode_epoch(epoch: u64, width: usize) -> Result<Vec<u8>, Error> {
+    binding::sk_encode_epoch(epoch, w(width)).map_err(sink_error)
+}
+
+pub(crate) fn sink_decode_epoch(b: &[u8], max_columns: usize) -> Result<(u64, usize), Error> {
+    let (epoch, width) = binding::sk_decode_epoch(b, w(max_columns)).map_err(sink_error)?;
+    let width = usize::try_from(width).map_err(|_| Error::Overflow)?;
+    Ok((epoch, width))
+}
+
+pub(crate) fn sink_decode_output(
+    b: &[u8],
+    max_columns: usize,
+) -> Result<(u64, Vec<i64>, i64), Error> {
+    const DECODE_HEAD: usize = 2;
+    let words = binding::sk_decode_output(b, w(max_columns)).map_err(sink_error)?;
+    let epoch = words[0].cast_unsigned();
+    let weight = words[1];
+    let row = words[DECODE_HEAD..].to_vec();
+    Ok((epoch, row, weight))
 }

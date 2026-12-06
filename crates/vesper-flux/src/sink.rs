@@ -12,7 +12,9 @@
 //! outputs, or the new record and all of them, are visible. [`MemorySink`]
 //! keeps the same protocol in memory and survives simulated crashes, for
 //! tests and for [`super::run_cluster`].
-use crate::{CELL_BYTES, DIGEST_BYTES, Error, Limits, Row, ZSet};
+#[cfg(test)]
+use crate::CELL_BYTES;
+use crate::{DIGEST_BYTES, Error, Limits, Row, ZSet};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use vesper_loom_cas::ObjectId;
@@ -50,6 +52,27 @@ pub trait CommitSink {
 }
 
 fn check_commit(
+    previous: Option<&CommitRecord>,
+    record: &CommitRecord,
+    outputs: &[(u64, ZSet)],
+) -> Result<(), Error> {
+    let epochs: Vec<u64> = outputs.iter().map(|(e, _)| *e).collect();
+    let (has_prev, prev_fp, prev_after) = match previous {
+        Some(p) => (true, p.fingerprint.as_slice(), p.after_epoch),
+        None => (false, [].as_slice(), 0),
+    };
+    crate::port::sink_check_commit(
+        has_prev,
+        prev_fp,
+        prev_after,
+        &record.fingerprint,
+        record.after_epoch,
+        &epochs,
+    )
+}
+
+#[cfg(test)]
+fn check_commit_ref(
     previous: Option<&CommitRecord>,
     record: &CommitRecord,
     outputs: &[(u64, ZSet)],
@@ -143,22 +166,32 @@ const OUTPUT_TAG: u8 = 2;
 /// One per committed epoch, carrying the delta's width, so an empty delta
 /// round-trips and every committed epoch stays visible.
 const EPOCH_TAG: u8 = 3;
+#[cfg(test)]
 const EPOCH_BYTES: usize = 1 + 8 + 4;
+#[cfg(test)]
 const RECORD_VERSION: u16 = 1;
 const RECORD_BYTES: usize = 1 + 2 + DIGEST_BYTES + 8 + 4 + DIGEST_BYTES;
 /// A commit record's fields after its tag: version, fingerprint, epoch,
 /// workers and the global manifest's digest.
+#[cfg(test)]
 const RECORD_VERSION_AT: Range<usize> = 1..3;
 const RECORD_FINGERPRINT_AT: Range<usize> = 3..35;
+#[cfg(test)]
 const RECORD_EPOCH_AT: Range<usize> = 35..43;
+#[cfg(test)]
 const RECORD_WORKERS_AT: Range<usize> = 43..47;
 const RECORD_GLOBAL_AT: Range<usize> = 47..RECORD_BYTES;
 /// An epoch or output record's epoch after its tag, then an epoch record's
 /// width; an output record's weight and width, then its cells.
+#[cfg(test)]
 const EPOCH_AT: Range<usize> = 1..9;
+#[cfg(test)]
 const EPOCH_WIDTH_AT: Range<usize> = 9..EPOCH_BYTES;
+#[cfg(test)]
 const OUTPUT_WEIGHT_AT: Range<usize> = 9..17;
+#[cfg(test)]
 const OUTPUT_WIDTH_AT: Range<usize> = 17..OUTPUT_HEAD_BYTES;
+#[cfg(test)]
 const OUTPUT_HEAD_BYTES: usize = 1 + 8 + 8 + 4;
 /// Commits between Quarry checkpoints (which truncate the log).
 const CHECKPOINT_EVERY: u64 = 8;
@@ -174,6 +207,43 @@ fn dberr(e: DbError) -> Error {
 }
 
 fn encode_record(r: &CommitRecord) -> Vec<u8> {
+    crate::port::sink_encode_record(
+        &r.fingerprint,
+        r.after_epoch,
+        r.workers,
+        r.global.digest.as_bytes(),
+    )
+}
+fn decode_record(b: &[u8]) -> Result<CommitRecord, Error> {
+    let (after_epoch, workers) = crate::port::sink_decode_record(b)?;
+    Ok(CommitRecord {
+        fingerprint: b[RECORD_FINGERPRINT_AT]
+            .try_into()
+            .map_err(|_| Error::Storage("sink record"))?,
+        after_epoch,
+        workers,
+        global: blob_id(
+            b[RECORD_GLOBAL_AT]
+                .try_into()
+                .map_err(|_| Error::Storage("sink record"))?,
+        ),
+    })
+}
+fn encode_output(epoch: u64, row: &Row, weight: i64) -> Result<Vec<u8>, Error> {
+    crate::port::sink_encode_output(epoch, row, weight, MAX_VALUE)
+}
+fn encode_epoch(epoch: u64, width: usize) -> Result<Vec<u8>, Error> {
+    crate::port::sink_encode_epoch(epoch, width)
+}
+fn decode_epoch(b: &[u8], limits: Limits) -> Result<(u64, usize), Error> {
+    crate::port::sink_decode_epoch(b, limits.max_columns)
+}
+fn decode_output(b: &[u8], limits: Limits) -> Result<(u64, Row, i64), Error> {
+    crate::port::sink_decode_output(b, limits.max_columns)
+}
+
+#[cfg(test)]
+fn encode_record_ref(r: &CommitRecord) -> Vec<u8> {
     let mut b = Vec::with_capacity(RECORD_BYTES);
     b.push(RECORD_TAG);
     b.extend_from_slice(&RECORD_VERSION.to_le_bytes());
@@ -183,7 +253,8 @@ fn encode_record(r: &CommitRecord) -> Vec<u8> {
     b.extend_from_slice(r.global.digest.as_bytes());
     b
 }
-fn decode_record(b: &[u8]) -> Result<CommitRecord, Error> {
+#[cfg(test)]
+fn decode_record_ref(b: &[u8]) -> Result<CommitRecord, Error> {
     if b.len() != RECORD_BYTES
         || b[0] != RECORD_TAG
         || b[RECORD_VERSION_AT] != RECORD_VERSION.to_le_bytes()
@@ -214,7 +285,8 @@ fn decode_record(b: &[u8]) -> Result<CommitRecord, Error> {
         ),
     })
 }
-fn encode_output(epoch: u64, row: &Row, weight: i64) -> Result<Vec<u8>, Error> {
+#[cfg(test)]
+fn encode_output_ref(epoch: u64, row: &Row, weight: i64) -> Result<Vec<u8>, Error> {
     let len = OUTPUT_HEAD_BYTES + CELL_BYTES * row.len();
     if len > MAX_VALUE {
         return Err(Error::Limit("sink row bytes"));
@@ -233,7 +305,8 @@ fn encode_output(epoch: u64, row: &Row, weight: i64) -> Result<Vec<u8>, Error> {
     }
     Ok(b)
 }
-fn encode_epoch(epoch: u64, width: usize) -> Result<Vec<u8>, Error> {
+#[cfg(test)]
+fn encode_epoch_ref(epoch: u64, width: usize) -> Result<Vec<u8>, Error> {
     let mut b = Vec::with_capacity(EPOCH_BYTES);
     b.push(EPOCH_TAG);
     b.extend_from_slice(&epoch.to_le_bytes());
@@ -244,7 +317,8 @@ fn encode_epoch(epoch: u64, width: usize) -> Result<Vec<u8>, Error> {
     );
     Ok(b)
 }
-fn decode_epoch(b: &[u8], limits: Limits) -> Result<(u64, usize), Error> {
+#[cfg(test)]
+fn decode_epoch_ref(b: &[u8], limits: Limits) -> Result<(u64, usize), Error> {
     let bad = || Error::Storage("sink epoch");
     if b.len() != EPOCH_BYTES || b[0] != EPOCH_TAG {
         return Err(bad());
@@ -259,7 +333,8 @@ fn decode_epoch(b: &[u8], limits: Limits) -> Result<(u64, usize), Error> {
     }
     Ok((epoch, width))
 }
-fn decode_output(b: &[u8], limits: Limits) -> Result<(u64, Row, i64), Error> {
+#[cfg(test)]
+fn decode_output_ref(b: &[u8], limits: Limits) -> Result<(u64, Row, i64), Error> {
     let bad = || Error::Storage("sink output");
     if b.len() < OUTPUT_HEAD_BYTES || b[0] != OUTPUT_TAG {
         return Err(bad());
@@ -483,5 +558,104 @@ impl<D: CrashMedium> CommitSink for QuarrySink<D> {
             .into_iter()
             .map(|(e, (width, rows))| Ok((e, ZSet::consolidate(width, &rows, unbounded)?)))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_record(fp_byte: u8, after_epoch: u64, workers: u32) -> CommitRecord {
+        CommitRecord {
+            fingerprint: [fp_byte; DIGEST_BYTES],
+            after_epoch,
+            workers,
+            global: blob_id([fp_byte.wrapping_add(1); DIGEST_BYTES]),
+        }
+    }
+
+    #[test]
+    fn sink_codecs_match_reference() {
+        let limits = Limits::default();
+        let rec = sample_record(0x2a, 42, 7);
+        let bytes = encode_record(&rec);
+        assert_eq!(bytes, encode_record_ref(&rec));
+        assert_eq!(decode_record(&bytes), decode_record_ref(&bytes));
+
+        for mut bad in [bytes.clone(), vec![0; 10], vec![RECORD_TAG; RECORD_BYTES]] {
+            if bad.len() == RECORD_BYTES && bad[0] == RECORD_TAG {
+                bad[1] ^= 1;
+            }
+            assert_eq!(decode_record(&bad), decode_record_ref(&bad));
+        }
+
+        for width in [0usize, 1, 5, limits.max_columns + 1] {
+            let enc = encode_epoch(99, width);
+            assert_eq!(enc, encode_epoch_ref(99, width));
+            if let Ok(buf) = enc {
+                assert_eq!(decode_epoch(&buf, limits), decode_epoch_ref(&buf, limits));
+            }
+        }
+        assert_eq!(decode_epoch(&[], limits), decode_epoch_ref(&[], limits));
+
+        let rows = [vec![], vec![-1, 0, i64::MAX, i64::MIN], vec![42; 16]];
+        for row in &rows {
+            for weight in [-3i64, 0, 1, 99] {
+                let enc = encode_output(123, row, weight);
+                assert_eq!(enc, encode_output_ref(123, row, weight));
+                if let Ok(buf) = enc {
+                    assert_eq!(decode_output(&buf, limits), decode_output_ref(&buf, limits));
+                }
+            }
+        }
+        let oversized = vec![1i64; MAX_VALUE];
+        assert_eq!(
+            encode_output(1, &oversized, 1),
+            encode_output_ref(1, &oversized, 1)
+        );
+    }
+
+    #[test]
+    fn sink_check_commit_matches_reference() {
+        let prev = sample_record(1, 10, 2);
+        let next_ok = sample_record(1, 15, 2);
+        let next_diff_fp = sample_record(2, 15, 2);
+        let next_reg = sample_record(1, 9, 2);
+
+        let empty: Vec<(u64, ZSet)> = Vec::new();
+        assert_eq!(
+            check_commit(None, &next_ok, &empty),
+            check_commit_ref(None, &next_ok, &empty)
+        );
+        assert_eq!(
+            check_commit(Some(&prev), &next_ok, &empty),
+            check_commit_ref(Some(&prev), &next_ok, &empty)
+        );
+        assert_eq!(
+            check_commit(Some(&prev), &next_diff_fp, &empty),
+            check_commit_ref(Some(&prev), &next_diff_fp, &empty)
+        );
+        assert_eq!(
+            check_commit(Some(&prev), &next_reg, &empty),
+            check_commit_ref(Some(&prev), &next_reg, &empty)
+        );
+
+        let z = ZSet::from_cells(1, Vec::new());
+        let cases = [
+            vec![(11, z.clone()), (15, z.clone())],
+            vec![(10, z.clone())],
+            vec![(12, z.clone()), (12, z.clone())],
+            vec![(16, z.clone())],
+        ];
+        for outputs in &cases {
+            assert_eq!(
+                check_commit(Some(&prev), &next_ok, outputs),
+                check_commit_ref(Some(&prev), &next_ok, outputs)
+            );
+            assert_eq!(
+                check_commit(None, &next_ok, outputs),
+                check_commit_ref(None, &next_ok, outputs)
+            );
+        }
     }
 }
