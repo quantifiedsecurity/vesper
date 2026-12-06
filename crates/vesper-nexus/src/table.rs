@@ -47,6 +47,8 @@ const TABLE_STATUS_BORROW_OVERFLOW: u32 = 3;
 const TABLE_STATUS_NO_ACTIVE_BORROW: u32 = 4;
 #[cfg(vesper_port)]
 const TABLE_STATUS_ACTIVE_BORROWS: u32 = 5;
+#[cfg(vesper_port)]
+const TABLE_STATUS_GENERATION_EXHAUSTED: u32 = 6;
 
 /// A guest-visible resource handle: slot index plus generation.
 ///
@@ -333,12 +335,14 @@ impl<T> WitResourceTable<T> {
             .filter(|s| s.generation == h.generation && s.payload.is_some())
             .ok_or(WitTableError::InvalidOrStaleHandle(h))
     }
+    #[cfg(any(not(vesper_port), test))]
     fn live_slot_mut(&mut self, h: WitHandle) -> Result<&mut ResourceSlot<T>, WitTableError> {
         self.slots
             .get_mut(h.idx as usize)
             .filter(|s| s.generation == h.generation && s.payload.is_some())
             .ok_or(WitTableError::InvalidOrStaleHandle(h))
     }
+    #[cfg(any(not(vesper_port), test))]
     fn owned_slot_mut(
         &mut self,
         tenant: TenantId,
@@ -616,7 +620,65 @@ impl<T> WitResourceTable<T> {
         }
     }
 
+    #[cfg(vesper_port)]
     pub fn transfer_raw(
+        &mut self,
+        from: TenantId,
+        h: WitHandle,
+        to: TenantId,
+    ) -> Result<WitHandle, WitTableError> {
+        let (slot_live, slot_gen, owner_tenant, active_borrows) =
+            match self.slots.get(h.idx as usize) {
+                Some(s) => (
+                    s.payload.is_some(),
+                    s.generation,
+                    s.owner_tenant,
+                    s.active_borrows,
+                ),
+                None => (false, 0, 0, 0),
+            };
+        let r = crate::binding::table_transfer_check(
+            slot_live,
+            slot_gen,
+            h.generation,
+            owner_tenant,
+            from,
+            active_borrows,
+            self.max_generation,
+        );
+        match r.status.get() {
+            TABLE_STATUS_OK => {
+                let next = r.next_generation.get();
+                let slot = &mut self.slots[h.idx as usize];
+                slot.generation = next;
+                slot.owner_tenant = to;
+                Ok(WitHandle {
+                    idx: h.idx,
+                    generation: next,
+                })
+            }
+            TABLE_STATUS_UNAUTHORIZED => Err(WitTableError::UnauthorizedTenant { actual: from }),
+            TABLE_STATUS_ACTIVE_BORROWS => Err(WitTableError::ResourceHasActiveBorrows {
+                idx: h.idx,
+                active_borrows,
+            }),
+            TABLE_STATUS_GENERATION_EXHAUSTED => Err(WitTableError::GenerationExhausted(h)),
+            _ => Err(WitTableError::InvalidOrStaleHandle(h)),
+        }
+    }
+
+    #[cfg(not(vesper_port))]
+    pub fn transfer_raw(
+        &mut self,
+        from: TenantId,
+        h: WitHandle,
+        to: TenantId,
+    ) -> Result<WitHandle, WitTableError> {
+        self.transfer_raw_rust(from, h, to)
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    fn transfer_raw_rust(
         &mut self,
         from: TenantId,
         h: WitHandle,
@@ -815,8 +877,32 @@ mod tests {
         let r_o2 = rust.insert_own(1, 99u32).unwrap();
         let p_h2 = port.lower_to_guest(p_o2);
         let r_h2 = rust.lower_to_guest(r_o2);
+        // Transfer at max generation fails identically
+        assert_eq!(
+            port.transfer_raw(1, p_h2, 2),
+            rust.transfer_raw_rust(1, r_h2, 2)
+        );
         assert_eq!(port.drop_own_raw(1, p_h2), rust.drop_own_raw_rust(1, r_h2));
         assert_eq!(port.retired_slots(), rust.retired_slots());
+
+        // Successful transfer advances generation and moves tenant
+        let p_o3 = port.insert_own(1, 77u32).unwrap();
+        let r_o3 = rust.insert_own(1, 77u32).unwrap();
+        let p_h3 = port.lower_to_guest(p_o3);
+        let r_h3 = rust.lower_to_guest(r_o3);
+        let p_h3_t = port.transfer_raw(1, p_h3, 2);
+        let r_h3_t = rust.transfer_raw_rust(1, r_h3, 2);
+        assert_eq!(p_h3_t, r_h3_t);
+        let p_h3_next = p_h3_t.unwrap();
+        let r_h3_next = r_h3_t.unwrap();
+        assert_eq!(
+            port.drop_own_raw(1, p_h3_next),
+            rust.drop_own_raw_rust(1, r_h3_next)
+        );
+        assert_eq!(
+            port.drop_own_raw(2, p_h3_next),
+            rust.drop_own_raw_rust(2, r_h3_next)
+        );
     }
 
     #[cfg(vesper_port)]

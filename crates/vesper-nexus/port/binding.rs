@@ -234,6 +234,7 @@ unsafe extern "C" {
     fn vesper_nexus_table_begin_borrow(result: *mut u64, slot_live: i64, slot_gen: i64, handle_gen: i64, owner_tenant: i64, req_tenant: i64, active_borrows: i64) -> i64;
     fn vesper_nexus_table_drop_check(result: *mut u64, slot_live: i64, slot_gen: i64, handle_gen: i64, owner_tenant: i64, req_tenant: i64, active_borrows: i64, max_generation: i64) -> i64;
     fn vesper_nexus_table_end_borrow(result: *mut u64, slot_live: i64, slot_gen: i64, handle_gen: i64, owner_tenant: i64, req_tenant: i64, active_borrows: i64) -> i64;
+    fn vesper_nexus_table_transfer_check(result: *mut u64, slot_live: i64, slot_gen: i64, handle_gen: i64, owner_tenant: i64, req_tenant: i64, active_borrows: i64, max_generation: i64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `nexus`.
@@ -296,4 +297,14 @@ pub fn table_end_borrow(slot_live: bool, slot_gen: u32, handle_gen: u32, owner_t
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_nexus_table_end_borrow(result.as_mut_ptr(), slot_live as i64, slot_gen as i64, handle_gen as i64, owner_tenant as i64, req_tenant as i64, active_borrows as i64) };
     vesper_port_abi::mirror_from_words::<repr::TableBorrowResult>(&result[0..])
+}
+
+/// Calls `table_transfer_check` of the Vesper library `nexus` (`vesper_nexus_table_transfer_check`).
+pub fn table_transfer_check(slot_live: bool, slot_gen: u32, handle_gen: u32, owner_tenant: u64, req_tenant: u64, active_borrows: u32, max_generation: u32) -> repr::TableDropResult {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_nexus_table_transfer_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_nexus_table_transfer_check(result.as_mut_ptr(), slot_live as i64, slot_gen as i64, handle_gen as i64, owner_tenant as i64, req_tenant as i64, active_borrows as i64, max_generation as i64) };
+    vesper_port_abi::mirror_from_words::<repr::TableDropResult>(&result[0..])
 }
