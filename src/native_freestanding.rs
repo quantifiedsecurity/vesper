@@ -18,6 +18,9 @@
 //!   use, and an equivalent GNU ld linker script ([`script`]) so an external
 //!   `ld.lld` can link the same objects (checked by a gated test).
 //!
+//! `vesper build --target <triple>` builds the image for the target's QEMU
+//! `virt` board and writes the ELF file ([`command`], #592).
+//!
 //! Before an image is accepted, the frames of every emitted function are
 //! measured and checked with Silicon's stack analysis
 //! ([`vesper_silicon::stack::Program`]) against the stack the image reserves,
@@ -42,6 +45,8 @@ use crate::check::World;
 
 #[path = "freestanding/checks.rs"]
 mod checks;
+#[path = "freestanding/command.rs"]
+pub mod command;
 #[path = "freestanding/elf.rs"]
 pub mod elf;
 #[path = "freestanding/link.rs"]

@@ -692,6 +692,31 @@ fn cli() -> Result<(), String> {
                 vesper::wasm_backend::TARGET
             );
         }
+        // #592: a bare-metal triple links a freestanding image for QEMU `virt`.
+        "build"
+            if target
+                .as_deref()
+                .is_some_and(native::freestanding::command::is_target) =>
+        {
+            if !verifiers.is_empty()
+                || verifier_policy.is_some()
+                || tee_measure
+                || target_features.is_some()
+                || linker != DEFAULT_C_DRIVER
+                || !link_search.is_empty()
+            {
+                return Err(native::freestanding::command::UNUSED_FLAGS.into());
+            }
+            let triple = target.as_deref().unwrap_or_default();
+            let summary = native::freestanding::command::build_command(
+                &checked.world,
+                &entry,
+                triple,
+                opt,
+                output.as_deref(),
+            )?;
+            println!("{summary}");
+        }
         "build" => {
             if entry != "main" {
                 return Err("build currently requires entry 'main'".into());
