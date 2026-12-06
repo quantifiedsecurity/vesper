@@ -476,11 +476,12 @@ fn out_of_subset_programs_get_typed_errors() {
              fn hits_map() -> BpfMapSpec { BpfMapSpec { kind: BpfMapKind::Array, max_entries: 4 } }
              fn main() -> XdpAction eff [Hits] { Hits::add(0, 1); XdpAction::Pass }",
         ),
-        // Signed division.
+        // Signed division the checker cannot prove free of
+        // `i64::MIN / -1`.
         (
-            rules::OPERATION,
-            "fn half(x: i64) -> i64 { x / 2 }
-             fn main() -> XdpAction { if half(4) == 2 { XdpAction::Pass } else { XdpAction::Drop } }",
+            rules::FALLIBLE,
+            "fn flip(x: i64) -> i64 eff [Fail[ArithOverflow]] { x / -1 }
+             fn main() -> XdpAction eff [Fail[ArithOverflow]] { if flip(4) == -4 { XdpAction::Pass } else { XdpAction::Drop } }",
         ),
         // Too many parameters for the BPF calling convention.
         (
@@ -602,6 +603,50 @@ fn option_equality_compares_payloads() {
     let mut env = XdpEnv::new(&c.program);
     assert_eq!(run(&c.program, &mut env, &[7, 7, 0]), XDP_DROP);
     assert_eq!(run(&c.program, &mut env, &[1, 2, 0]), XDP_PASS);
+}
+
+/// ISA v4 `sdiv`/`smod` (`BPF_ALU64 | BPF_DIV | BPF_X` and `BPF_MOD`, with
+/// `off = 1`).
+const SDIV64_REG: u8 = 0x3f;
+const SMOD64_REG: u8 = 0x9f;
+const SIGNED_DIVISION_OFF: i16 = 1;
+
+#[test]
+fn signed_division_truncates_toward_zero() {
+    // The first packet byte picks the dividend's sign; unsigned division of
+    // -7 as a u64 would give neither verdict.
+    let src = format!(
+        "{PRELUDE}fn split(x: i64) -> XdpAction {{
+             let q = x / 2;
+             let mut r = x;
+             r %= 2;
+             let mut third = x;
+             third /= -3;
+             if q == -3 && r == -1 && third == 2 {{ XdpAction::Pass }}
+             else if q == 3 && r == 1 && third == -2 {{ XdpAction::Drop }}
+             else {{ XdpAction::Aborted }}
+         }}
+         fn main() -> XdpAction eff [Packet] {{
+             match Packet::load_u8(0) {{
+                 Some(b) => if b == 1 {{ split(-7) }} else {{ split(7) }},
+                 None => XdpAction::Aborted,
+             }}
+         }}"
+    );
+    // compile_source runs the verifier model on the emitted program.
+    let c = compile_source(&src, &Options::default()).unwrap_or_else(|e| panic!("{e}"));
+    let signed = |code: u8| {
+        c.program
+            .insns
+            .iter()
+            .any(|i| i.code == code && i.off == SIGNED_DIVISION_OFF)
+    };
+    assert!(signed(SDIV64_REG), "sdiv");
+    assert!(signed(SMOD64_REG), "smod");
+    let mut env = XdpEnv::new(&c.program);
+    assert_eq!(run(&c.program, &mut env, &[1]), XDP_PASS);
+    assert_eq!(run(&c.program, &mut env, &[0]), XDP_DROP);
+    assert_eq!(run(&c.program, &mut env, &[]), XDP_ABORTED);
 }
 
 #[test]

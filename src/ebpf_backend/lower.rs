@@ -1086,12 +1086,20 @@ impl<'a, 'b> FnLower<'a, 'b> {
     }
 
     /// `r1 = r1 <op> r2` with wrapping semantics at the width of `s`.
+    ///
+    /// `i64` division and remainder are the ISA v4 `sdiv`/`smod` (Linux
+    /// 6.6 and later). Both truncate toward zero, as Vesper does; the
+    /// checker has already ruled out a zero divisor and `i64::MIN / -1`
+    /// (the instruction is not `fallible`), where the two would differ.
     fn arith(&mut self, op: &str, s: Scalar, span: &Span) -> Result<(), EbpfBackendError> {
+        let signed = s == Scalar::I64;
         let alu = match op {
             "+" | "wrapping_add" => AluOp::Add,
             "-" | "wrapping_sub" => AluOp::Sub,
             "*" | "wrapping_mul" => AluOp::Mul,
+            "/" if signed => AluOp::SDiv,
             "/" => AluOp::Div,
+            "%" if signed => AluOp::SMod,
             "%" => AluOp::Mod,
             "&&" => AluOp::And,
             "||" => AluOp::Or,
@@ -1099,13 +1107,6 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 return Err(self.err(rules::OPERATION, Some(span), format!("operator `{op}`")));
             }
         };
-        if matches!(alu, AluOp::Div | AluOp::Mod) && s == Scalar::I64 {
-            return Err(self.err(
-                rules::OPERATION,
-                Some(span),
-                "signed division needs eBPF v4 sdiv/smod, which the target does not use",
-            ));
-        }
         match s {
             Scalar::U32 => {
                 self.asm.alu32(alu, Reg::R1, Reg::R2);

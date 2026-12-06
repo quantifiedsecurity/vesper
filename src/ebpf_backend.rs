@@ -55,8 +55,9 @@
 //! eBPF stack. Operations the checker could not prove total (`Fail`), and
 //! every other IR operation (closures, handlers, indirect calls, tuples,
 //! structs at run time, indexing) are rejected with a typed
-//! [`EbpfBackendError`] naming a stable rule id. Signed division and
-//! `Packet::len` are not provided (see the lane report).
+//! [`EbpfBackendError`] naming a stable rule id. `i64` division and
+//! remainder use the ISA v4 `sdiv`/`smod` instructions (Linux 6.6 and
+//! later). `Packet::len` is not provided (see the lane report).
 //!
 //! Like `vesper-ebpf`'s `ref.leak` rule, this is a check of the emitted
 //! program and of the source subset; it does not implement the Vesper

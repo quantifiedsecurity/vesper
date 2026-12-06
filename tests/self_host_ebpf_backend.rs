@@ -96,6 +96,19 @@ const BODIES: &[&str] = &[
      fn main() -> XdpAction eff [Hits] { Hits::add(0, 1); XdpAction::Pass }",
     "fn half(x: i64) -> i64 { x / 2 }
      fn main() -> XdpAction { if half(4) == 2 { XdpAction::Pass } else { XdpAction::Drop } }",
+    "fn split(x: i64) -> XdpAction {
+         let q = x / 2;
+         let mut r = x;
+         r %= 2;
+         let mut third = x;
+         third /= -3;
+         if q == -3 && r == -1 && third == 2 { XdpAction::Pass } else { XdpAction::Drop }
+     }
+     fn main() -> XdpAction eff [Packet] {
+         match Packet::load_u8(0) { Some(b) => if b == 1 { split(-7) } else { split(7) }, None => XdpAction::Aborted }
+     }",
+    "fn flip(x: i64) -> i64 eff [Fail[ArithOverflow]] { x / -1 }
+     fn main() -> XdpAction eff [Fail[ArithOverflow]] { if flip(4) == -4 { XdpAction::Pass } else { XdpAction::Drop } }",
     "fn five(a: u32, b: u32, c: u32, d: u32, e: u32) -> u32 { wrapping_add(a, wrapping_add(b, wrapping_add(c, wrapping_add(d, e)))) }
      fn main() -> XdpAction { if five(1, 2, 3, 4, 5) == 15 { XdpAction::Pass } else { XdpAction::Drop } }",
     "fn has(x: Option[u32]) -> bool { match x { Some(_) => true, None => false } }
