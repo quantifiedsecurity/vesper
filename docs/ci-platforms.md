@@ -286,8 +286,9 @@ runner at 32 GiB, so the replay is split over two checks, "Lean replay" and
 "Lean replay 2". `VESPER_REPLAY_PART` (`1/2`, `2/2`) makes `ci test-lean-replay`
 run every other target of the sorted list, and `VESPER_REPLAY_LOCAL_RESOURCES`
 (`memory=24576`) lifts its budget after `--config=ci_tests` to four 6 GiB slots
-on the 32GB VM. "Lean replay" also runs the model validation and receipt export,
-and "Lean replay 2" the certificate replay. A ruleset that requires checks by
+on the 32GB VM. "Lean replay" also runs the model validation, the receipt export
+and the certificate replay (18 minutes cold), and "Lean replay 2" only the
+`generator_state_certificate` shards and their share of the tests. A ruleset that requires checks by
 name needs both names. The reservations themselves are unchanged. The slow
 targets are pinned to a part (`_TWO_PART_PINS` in `.aspect/logos-ci.axl`):
 `generator_state_certificate` to part 2, `lean_ir_ast` and `oracle42_acceptance`
