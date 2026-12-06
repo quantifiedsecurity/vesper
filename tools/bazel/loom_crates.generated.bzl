@@ -193,6 +193,12 @@ LOOM_CRATES = {
             ],
         ),
     ],
+    "crates/vesper-forge-runner": [
+        struct(
+            name = "port_package",
+            directory = "vesper",
+        ),
+    ],
     "crates/vesper-forge": [
         struct(
             name = "port_package",
@@ -585,6 +591,12 @@ LOOM_CRATES = {
                 "//packages/vesper-std/hash/sys:package",
                 "//packages/vesper-std/hash:package",
             ],
+        ),
+    ],
+    "crates/vesper-loom-sandbox": [
+        struct(
+            name = "port_package",
+            directory = "vesper",
         ),
     ],
     "crates/vesper-loom-solver": [

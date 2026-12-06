@@ -568,24 +568,24 @@ mod tests {
         for _ in 0..ROUNDS {
             let t0 = Instant::now();
             for _ in 0..ITERS {
-                black_box(limits.check_tokens(black_box(&tokens)).unwrap());
+                limits.check_tokens(black_box(&tokens)).unwrap();
             }
             let a1 = t0.elapsed().as_nanos().max(1) as f64;
             let t1 = Instant::now();
             for _ in 0..ITERS {
-                black_box(limits.check_tokens_ref(black_box(&tokens)).unwrap());
+                limits.check_tokens_ref(black_box(&tokens)).unwrap();
             }
             let b1 = t1.elapsed().as_nanos().max(1) as f64;
             ratios.push(a1 / b1);
 
             let t2 = Instant::now();
             for _ in 0..ITERS {
-                black_box(limits.check_tokens_ref(black_box(&tokens)).unwrap());
+                limits.check_tokens_ref(black_box(&tokens)).unwrap();
             }
             let b2 = t2.elapsed().as_nanos().max(1) as f64;
             let t3 = Instant::now();
             for _ in 0..ITERS {
-                black_box(limits.check_tokens(black_box(&tokens)).unwrap());
+                limits.check_tokens(black_box(&tokens)).unwrap();
             }
             let a2 = t3.elapsed().as_nanos().max(1) as f64;
             ratios.push(a2 / b2);
