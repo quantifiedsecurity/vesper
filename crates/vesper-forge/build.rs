@@ -54,4 +54,11 @@ const EDITS: &[(&str, &str, &str)] = &[
         "    if def_word(in w, in g, d, Def::Visibility) != Vis::Public {",
         "    if def_word(in w, in g, d, Def::Visibility) > 1 {",
     ),
+    // gate: only the innermost expansion's `emits` bounds an operation,
+    // so an enclosing macro's policy no longer denies it.
+    (
+        "gate",
+        "        cur = expansion(in x, cur, Expansion::Parent);",
+        "        cur = NONE;",
+    ),
 ];

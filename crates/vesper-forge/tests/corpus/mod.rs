@@ -3,6 +3,9 @@
 //! tight identity and nesting limits, over a fixed registry.
 #![allow(dead_code)]
 
+#[macro_use]
+pub mod gate;
+
 // One case, built and resolved with the crate at `$f`.
 
 macro_rules! world {

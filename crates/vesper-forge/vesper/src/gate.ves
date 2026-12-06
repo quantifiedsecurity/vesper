@@ -1,0 +1,341 @@
+// Module gate of @vesper/forge: the emitted-code authority gate
+// (`check_authority`, src/authority.rs, #1157).
+//
+// For every expansion it reports a missing macro policy or caller ceiling,
+// or the pair of versions the audit is conditional on. For every operation
+// an expansion contributed to it computes the transitive requirements
+// (module authority) and checks each against the `emits` policy of the
+// expansion and of every enclosing expansion, and against the ceiling of
+// the root caller.
+//
+// The gate table `x` (built by src/port.rs):
+//   0 authorities, 1 their base: the effect index of each authority
+//   2 macro policies, 3 their base: the offset of each policy's grants
+//   4 caller ceilings, 5 their base: the offset of each ceiling's grants
+//   6 expansions, 7 their base: rows of 3 words: policy, ceiling, parent
+//     expansion (each an index, or `NONE` when absent)
+//   8 operations, 9 their base: the offset of each operation's row
+// Grants are [n, (kind, index)..], the index being an authority for
+// `Grant::Exact` and an effect for `Grant::AnyArguments`. An operation row
+// is [kind, a, b, c, d, n, expansion..] (the operation as `requirements`
+// takes it, then the index of each expansion among its origins, or `NONE`
+// for one the fragment does not record). Authorities are numbered in
+// their sorted order, so sorting indices sorts authorities; a grant of an
+// authority or effect the graph does not name has the index `NONE`, which
+// no requirement has.
+//
+// The result is a run of records (`Rec`):
+//   [1, expansion] no macro policy, [2, expansion] no caller ceiling,
+//   [3, expansion] both present (a policy stamp),
+//   [4, operation] written by source code only,
+//   [5, operation, n, word..] a graph fault: the `requirements` words,
+//   [6, operation, origin, authority, n, (package, item).., n,
+//    (kind, index)..] a requirement that exceeds a bound (`Denial`),
+//   [7, operation, n, authority..] the audit of a checked operation, its
+//    authorities sorted.
+use self::authority::{Bfs, GraphIdx, NONE, Req, ReqOut, bfs_new, graph_index, requirements_in};
+use self::util::{set_insert, sq, wd};
+
+enum X: _ {
+    Auths = 0,
+    AuthBase = 1,
+    Policies = 2,
+    PolicyBase = 3,
+    Ceilings = 4,
+    CeilingBase = 5,
+    Expansions = 6,
+    ExpansionBase = 7,
+    Ops = 8,
+    OpBase = 9
+}
+
+enum Expansion: _ {
+    Policy = 0,
+    Ceiling = 1,
+    Parent = 2,
+    Words = 3
+}
+
+// An operation row: the `requirements` operation, then its expansions.
+enum OpRow: _ {
+    Kind = 0,
+    A = 1,
+    B = 2,
+    C = 3,
+    D = 4,
+    Expansions = 5,
+    First = 6
+}
+
+pub enum Grant: _ {
+    Exact = 0,
+    AnyArguments = 1
+}
+
+pub enum Denial: _ {
+    MacroEmits = 0,
+    CallerCeiling = 1
+}
+
+pub enum Rec: _ {
+    MissingPolicy = 1,
+    MissingCeiling = 2,
+    Stamp = 3,
+    Source = 4,
+    Fault = 5,
+    Exceeds = 6,
+    Audit = 7
+}
+
+// A requirement record of a `requirements` result: the authority, the
+// steps of its witness path, then the steps.
+enum Record: _ {
+    Authority = 0,
+    Steps = 1,
+    Header = 2
+}
+
+// The words of a grant, a denial and a witness step.
+const GRANT_WORDS: u64 = 2;
+const DENIAL_WORDS: u64 = 2;
+const STEP_WORDS: u64 = 2;
+
+// The offset of the requirement record after the one at `at`.
+fn next_record(in reqs: ChunkSeq[u64], at: u64) -> u64 {
+    let steps = sq(in reqs, wrapping_add(at, Record::Steps));
+    wrapping_add(wrapping_add(at, Record::Header), wrapping_mul(steps, STEP_WORDS))
+}
+
+// Word `field` of expansion `e`.
+fn expansion(in x: Slice[u64], e: u64, field: u64) -> u64 {
+    wd(
+        in x,
+        wrapping_add(
+            wrapping_add(wd(in x, X::ExpansionBase), wrapping_mul(e, Expansion::Words)),
+            field
+        )
+    )
+}
+
+// Whether the grants at `at` permit authority `a` (`permitted`).
+fn permitted(in x: Slice[u64], at: u64, a: u64) -> bool {
+    let n = wd(in x, at);
+    let effect = wd(in x, wrapping_add(wd(in x, X::AuthBase), a));
+    for i in 0..n {
+        let g = wrapping_add(wrapping_add(at, 1), wrapping_mul(i, GRANT_WORDS));
+        let kind = wd(in x, g);
+        let index = wd(in x, wrapping_add(g, 1));
+        if kind == Grant::Exact && index == a {
+            return true;
+        }
+        if kind == Grant::AnyArguments && index == effect {
+            return true;
+        }
+    }
+    false
+}
+
+// The grants of policy `p` (`X::PolicyBase`) or ceiling `p`
+// (`X::CeilingBase`).
+fn grants(in x: Slice[u64], base: u64, p: u64) -> u64 {
+    wd(in x, wrapping_add(wd(in x, base), p))
+}
+
+// The expansion `e` and its enclosing expansions, innermost first. A chain
+// stops at an expansion the fragment does not record, and after as many
+// links as there are expansions (a cycle, which no host builds).
+fn chain(in x: Slice[u64], e: u64, inout c: ChunkSeq[u64]) {
+    c.clear();
+    let n = wd(in x, X::Expansions);
+    let mut cur = e;
+    loop {
+        if cur == NONE || c.len() >= n {
+            break;
+        }
+        c.push(cur);
+        cur = expansion(in x, cur, Expansion::Parent);
+    }
+}
+
+// The offset in `reqs` of each requirement record, in sorted authority
+// order, given the sorted authorities in `sorted`.
+fn record_order(in reqs: ChunkSeq[u64], in sorted: ChunkSeq[u64], inout order: ChunkSeq[u64]) {
+    order.clear();
+    let n = sq(in reqs, ReqOut::Count);
+    for k in 0..sorted.len() {
+        let a = sq(in sorted, k);
+        let mut at = ReqOut::Records;
+        for _ in 0..n {
+            if sq(in reqs, wrapping_add(at, Record::Authority)) == a {
+                order.push(at);
+                break;
+            }
+            at = next_record(in reqs, at);
+        }
+    }
+}
+
+// Checks requirement record `at` of `reqs` for the expansion at origin
+// `origin` of operation `op`, whose chain is `c`, and appends an
+// `Rec::Exceeds` record when a bound denies it.
+fn check_requirement(
+    in x: Slice[u64],
+    in reqs: ChunkSeq[u64],
+    at: u64,
+    op: u64,
+    origin: u64,
+    in c: ChunkSeq[u64],
+    inout denials: ChunkSeq[u64],
+    inout r#out: ChunkSeq[u64]
+) {
+    let a = sq(in reqs, wrapping_add(at, Record::Authority));
+    denials.clear();
+    for k in 0..c.len() {
+        let p = expansion(in x, sq(in c, k), Expansion::Policy);
+        // A missing policy is already reported.
+        if p != NONE && !permitted(in x, grants(in x, X::PolicyBase, p), a) {
+            denials.push(Denial::MacroEmits);
+            denials.push(p);
+        }
+    }
+    if c.len() > 0 {
+        let ceiling = expansion(in x, sq(in c, 0), Expansion::Ceiling);
+        if ceiling != NONE && !permitted(in x, grants(in x, X::CeilingBase, ceiling), a) {
+            denials.push(Denial::CallerCeiling);
+            denials.push(ceiling);
+        }
+    }
+    if denials.len() == 0 {
+        return;
+    }
+    r#out.push(Rec::Exceeds);
+    r#out.push(op);
+    r#out.push(origin);
+    r#out.push(a);
+    let steps = sq(in reqs, wrapping_add(at, Record::Steps));
+    r#out.push(steps);
+    let first = wrapping_add(at, Record::Header);
+    for i in 0..wrapping_mul(steps, STEP_WORDS) {
+        r#out.push(sq(in reqs, wrapping_add(first, i)));
+    }
+    r#out.push(denials.len() / DENIAL_WORDS);
+    for i in 0..denials.len() {
+        r#out.push(sq(in denials, i));
+    }
+}
+
+// Reports the policies of every expansion (missing ones, or the stamp).
+fn stamps(in x: Slice[u64], inout r#out: ChunkSeq[u64]) {
+    for e in 0..wd(in x, X::Expansions) {
+        let p = expansion(in x, e, Expansion::Policy);
+        let ceiling = expansion(in x, e, Expansion::Ceiling);
+        if p == NONE {
+            r#out.push(Rec::MissingPolicy);
+            r#out.push(e);
+        }
+        if ceiling == NONE {
+            r#out.push(Rec::MissingCeiling);
+            r#out.push(e);
+        }
+        if p != NONE && ceiling != NONE {
+            r#out.push(Rec::Stamp);
+            r#out.push(e);
+        }
+    }
+}
+
+// The scratch sequences of `gate`, reused across operations.
+struct Scratch {
+    bfs: Bfs,
+    sorted: ChunkSeq[u64],
+    order: ChunkSeq[u64],
+    chain: ChunkSeq[u64],
+    denials: ChunkSeq[u64]
+}
+
+// Checks operation `op`, whose row starts at `row`.
+fn operation(
+    in g: Slice[u64],
+    in gi: GraphIdx,
+    in x: Slice[u64],
+    op: u64,
+    row: u64,
+    inout s: Scratch,
+    inout r#out: ChunkSeq[u64]
+) {
+    let n = wd(in x, wrapping_add(row, OpRow::Expansions));
+    if n == 0 {
+        r#out.push(Rec::Source);
+        r#out.push(op);
+        return;
+    }
+    let reqs = requirements_in(
+        in g,
+        in gi,
+        inout s.bfs,
+        wd(in x, wrapping_add(row, OpRow::Kind)),
+        wd(in x, wrapping_add(row, OpRow::A)),
+        wd(in x, wrapping_add(row, OpRow::B)),
+        wd(in x, wrapping_add(row, OpRow::C)),
+        wd(in x, wrapping_add(row, OpRow::D))
+    );
+    if sq(in reqs, ReqOut::Code) != Req::Ok {
+        r#out.push(Rec::Fault);
+        r#out.push(op);
+        r#out.push(reqs.len());
+        r#out.extend(in reqs.as_slice());
+        return;
+    }
+    s.sorted.clear();
+    let count = sq(in reqs, ReqOut::Count);
+    let mut at = ReqOut::Records;
+    for _ in 0..count {
+        set_insert(inout s.sorted, 0, sq(in reqs, wrapping_add(at, Record::Authority)));
+        at = next_record(in reqs, at);
+    }
+    record_order(in reqs, in s.sorted, inout s.order);
+    for j in 0..n {
+        let e = wd(in x, wrapping_add(wrapping_add(row, OpRow::First), j));
+        chain(in x, e, inout s.chain);
+        for k in 0..s.order.len() {
+            check_requirement(
+                in x,
+                in reqs,
+                sq(in s.order, k),
+                op,
+                j,
+                in s.chain,
+                inout s.denials,
+                inout r#out
+            );
+        }
+    }
+    r#out.push(Rec::Audit);
+    r#out.push(op);
+    r#out.push(s.sorted.len());
+    for k in 0..s.sorted.len() {
+        r#out.push(sq(in s.sorted, k));
+    }
+}
+
+// The gate over the graph table `g` and the gate table `x` (layouts above
+// and in module authority).
+pub fn gate(in g: Slice[u64], in x: Slice[u64]) -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::new[u64]();
+    stamps(in x, inout r#out);
+    let gi = graph_index(in g);
+    let mut s = Scratch {
+        bfs: bfs_new(),
+        sorted: ChunkSeq::new[u64](),
+        order: ChunkSeq::new[u64](),
+        chain: ChunkSeq::new[u64](),
+        denials: ChunkSeq::new[u64]()
+    };
+    let ops = wd(in x, X::Ops);
+    let base = wd(in x, X::OpBase);
+    for op in 0..ops {
+        let row = wd(in x, wrapping_add(base, op));
+        operation(in g, in gi, in x, op, row, inout s, inout r#out);
+    }
+    r#out
+}

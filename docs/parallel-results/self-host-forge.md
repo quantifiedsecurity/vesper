@@ -532,3 +532,94 @@ and the gate passes.
 | tests | 1/1 pass |
 | ABBA `expand` (release, `target-cpu=native`, n=12) | 1.33x [1.28x, 1.36x]; an ABBA-only run measured 1.25x [1.22x, 1.36x] |
 | verdict | PASS |
+
+## Part 8: the authority gate in `@vesper/forge`
+
+Taken over in an issue triage pass on 2026-12-06. Part 2 ported the
+transitive closure (`AuthorityGraph::requirements`). This part ports the
+rest of `check_authority` (`crates/vesper-forge/src/authority.rs`): the
+gate that decides, for every operation an expansion contributed to,
+which bound denies each requirement. Rust stays the default: the
+compiler links the seed, and the crate builds Rust unless `vesper-port`
+is on.
+
+What changed:
+
+- `vesper/src/gate.ves` (new) is the kernel `fg_gate`. For each
+  expansion it reports a missing `emits` policy or caller ceiling, or the
+  pair of versions the audit depends on. For each operation it computes
+  the requirements and walks the chain of enclosing expansions. It checks
+  every requirement against each macro's `emits` grants and against the
+  root caller's ceiling, and writes each denial. It also writes the
+  operation's audit with its authorities sorted. The adapter collects the
+  records the way Rust does: violations go into a sorted set and stamps
+  are kept by expansion.
+- `vesper/src/authority.ves`: `requirements` is split into
+  `graph_index`, which indexes the graph table once per gate, and
+  `requirements_in`, which reuses one scratch (`Bfs`) across operations.
+  `build_path` no longer allocates per step. The result codes, operation
+  kinds and edge tags are named (`Req`, `ReqOut`, `Op`, `Edge`).
+- `src/port/authority.rs` (new, moved out of `src/port.rs`) holds the
+  adapters for `fg_requirements` and `fg_gate`. Authorities and effects
+  are numbered in sorted order, so sorting numbers in the kernel sorts
+  authorities the way `Requirements` keys sort. A grant of an authority
+  or effect that the graph never names gets a number that no requirement
+  can have.
+- `AuthorityGraph` caches its flattened table (`GraphCache`) in the
+  Vesper build. Adding a node or a rule empties the cache. The cache takes
+  no part in equality, and `Debug` is now written by hand, so both builds
+  print a graph the same way. The compiler gates every body of a source
+  against one graph (`forge_frontend::compile_macros`), so it builds the table
+  once.
+- `PolicySet::raw_tables` gives the adapter the policies and ceilings.
+
+The kernel bounds a chain of enclosing expansions at the number of
+recorded expansions. Rust would loop forever on a cyclic chain, but no
+host can build one.
+
+Tests (debug unless noted, this 16-core arm64 machine):
+
+| Test | What | Result |
+|---|---|---|
+| `port_differential` `random_gates_decide_identically` (new) | every resolving corpus fragment under 6 random graphs and policy sets (`tests/corpus/gate.rs`): missing nodes, cycles, handler edges with and without rules, unresolved edges, missing and partial `emits` and ceilings, grants of every kind, policies for macros that never expand | 3,480 gates in CI, 0 differences; 82,338 locally (`VESPER_FORGE_CASES=100000`, release), 0 differences |
+| the outcome mix of the 82,338 | `Ok` 61,038, `Exceeds` 3,765 (`MacroEmits` 2,935, `CallerCeiling` 2,529), `MissingMacroPolicy` 7,583, `MissingCeiling` 5,667, faults `MissingNode` 4,166, `UnknownCallee` 2,754, `MissingHandlerRule` 2,165, `Unresolved` 2,041 | the test fails if a class is missing |
+| `authority` `a_graph_changed_after_use_is_checked_as_changed` (new) | a graph used, then changed, and a clone changed | passes on both builds; fails on the port when the cache is not emptied |
+| `port_memory` | now also gates each corpus case | live allocations unchanged |
+| the crate's other tests | Rust build, seed, `vesper-port`, `--no-default-features` | pass |
+
+Divergence check `gate` (`EDITS` in `build.rs`, the Bazel
+`forge_vesper_divergent_gate` object and `.aspect/port-checks.axl`): with
+only the innermost expansion's `emits` binding an operation,
+`authority::nested_expansions_are_bounded_by_every_enclosing_policy` and
+the gate differential fail, and
+`empty_emits_in_privileged_caller_rejects_and_intersection_accepts`
+passes.
+
+Numbers (`examples/abba.rs`, new workload `gate`: the 2,000 resolving
+corpus fragments, each gated under its own graph and policies; release,
+30 ABBA pairs, this machine, shared with other jobs):
+
+| Workload | Rust | Vesper | Ratio |
+|---|---|---|---|
+| `gate`, before caching the graph table | 1.90 ms | 12.69 ms | 6.78x |
+| `gate`, with the cached table and the kernel scratch | 1.76 ms | 4.90 ms | **2.74x** (a second run: 2.71x) |
+
+Before caching, building the graph table on every call cost about 1.8 us
+per gate, against about 0.9 us for Rust's whole gate. Rust only visits the
+nodes an operation reaches, while the adapter flattened the whole graph
+each time. With the cache, the time goes to building the gate table, the
+kernel (about 0.5 us) and decoding. Rust stays the default under the
+parity rule.
+
+## What is left after part 8
+
+- In `crates/vesper-forge`: `typed_quote.rs` (sealed typed quotations
+  over `vesper-syntax` tokens), the quotation expansion and splice arenas
+  of `host.rs` and `identity.rs`, the registry's own table building in
+  `registry.rs`, and `quote_transport.rs` and `transport.rs` (the sandbox
+  transport). Then the gate's speed (2.7x), the marshaling cuts listed
+  under part 2, and a flip gate config for the crate.
+- In `src/forge_frontend`: `lower.rs`, `authority.rs` and
+  `provenance.rs` (legacy quotation, hygiene and authority checking) and
+  the rest of `macro_source::validate_surface`, each behind a hybrid swap
+  with a differential.

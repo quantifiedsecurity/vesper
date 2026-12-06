@@ -429,3 +429,36 @@ fn generated_call_of_spliced_caller_global_is_attributed_to_the_macro() {
         }]
     ));
 }
+
+#[test]
+fn a_graph_changed_after_use_is_checked_as_changed() {
+    // The Vesper build caches a flattened copy of the graph on first use;
+    // adding a node or a rule, or cloning the graph, must not reuse a stale
+    // copy.
+    let mut g = AuthorityGraph::new("g");
+    let call = OperationKind::Use { def: APP_PRINT };
+    assert!(matches!(
+        g.requirements(&call),
+        Err(GraphFault::MissingNode { .. })
+    ));
+    g.add_node(AuthorityNode::new(APP_PRINT).direct(net()))
+        .unwrap();
+    let reqs: Vec<Authority> = g.requirements(&call).unwrap().into_keys().collect();
+    assert_eq!(reqs, vec![net()]);
+    let mut h = g.clone();
+    h.add_handler_rule(HandlerRule {
+        effect: NET_EFFECT,
+        requires: [ffi(LIB_A)].into(),
+    })
+    .unwrap();
+    let handler = OperationKind::Handler {
+        effect: NET_EFFECT,
+        handler: APP_PRINT,
+    };
+    assert!(matches!(
+        g.requirements(&handler),
+        Err(GraphFault::MissingHandlerRule { .. })
+    ));
+    let reqs: Vec<Authority> = h.requirements(&handler).unwrap().into_keys().collect();
+    assert_eq!(reqs, vec![net(), ffi(LIB_A)]);
+}

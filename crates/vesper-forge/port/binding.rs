@@ -12,6 +12,7 @@ unsafe extern "C" {
     fn vesper_forge_seq_free(seq: i64) -> i64;
     fn vesper_forge_live_allocations() -> i64;
     fn vesper_forge_fg_delimiters(kinds: *mut u64, max_depth: i64) -> i64;
+    fn vesper_forge_fg_gate(g: *mut u64, x: *mut u64) -> i64;
     fn vesper_forge_fg_parse(toks: *mut u64, text: *mut u64, max_depth: i64) -> i64;
     fn vesper_forge_fg_requirements(g: *mut u64, op_kind: i64, op_a: i64, op_b: i64, op_c: i64, op_d: i64) -> i64;
     fn vesper_forge_fg_resolve(w: *mut u64, text: *mut u64, g: *mut u64, gt: *mut u64) -> i64;
@@ -36,6 +37,15 @@ pub fn fg_delimiters(kinds: &[u64], max_depth: u64) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(kinds, |view_kinds| unsafe { vesper_forge_fg_delimiters(view_kinds, max_depth as i64) });
     raw as u64
+}
+
+/// Calls `fg_gate` of the Vesper library `forge` (`vesper_forge_fg_gate`).
+pub fn fg_gate(g: &[u64], x: &[u64]) -> Vec<u64> {
+    // SAFETY: `vesper_forge_fg_gate` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(g, |view_g| vesper_port_abi::with_slice(x, |view_x| unsafe { vesper_forge_fg_gate(view_g, view_x) }));
+    unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
 }
 
 /// Calls `fg_parse` of the Vesper library `forge` (`vesper_forge_fg_parse`).

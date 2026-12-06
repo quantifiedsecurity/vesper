@@ -23,6 +23,7 @@ use crate::error::ForgeError;
 use crate::identity::{ExpansionId, SessionId};
 use crate::registry::{DefId, PackageId};
 use crate::resolve::{OperationKind, ResolvedFragment};
+#[cfg(not(vesper_port))]
 use crate::token::Origin;
 
 /// Version of serialized graphs, policies and audits.
@@ -122,6 +123,7 @@ impl AuthorityGrant {
     }
 }
 
+#[cfg(not(vesper_port))]
 fn permitted(grants: &[AuthorityGrant], a: &Authority) -> bool {
     grants.iter().any(|g| g.permits(a))
 }
@@ -194,12 +196,27 @@ struct GraphWire {
 }
 
 /// Trusted, versioned resolved-operation/call/handler graph.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "GraphWire", into = "GraphWire")]
 pub struct AuthorityGraph {
     graph_version: String,
     nodes: BTreeMap<DefId, AuthorityNode>,
     handler_rules: BTreeMap<DefId, BTreeSet<Authority>>,
+    /// The Vesper build's flattened copy of the graph (src/port/authority.rs).
+    #[cfg(vesper_port)]
+    port: crate::port::GraphCache,
+}
+
+// By hand, so that the port's cache stays out of it: both builds print the
+// same graph the same way.
+impl fmt::Debug for AuthorityGraph {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthorityGraph")
+            .field("graph_version", &self.graph_version)
+            .field("nodes", &self.nodes)
+            .field("handler_rules", &self.handler_rules)
+            .finish()
+    }
 }
 
 impl TryFrom<GraphWire> for AuthorityGraph {
@@ -312,6 +329,8 @@ impl AuthorityGraph {
             graph_version: graph_version.into(),
             nodes: BTreeMap::new(),
             handler_rules: BTreeMap::new(),
+            #[cfg(vesper_port)]
+            port: crate::port::GraphCache::default(),
         }
     }
 
@@ -327,6 +346,7 @@ impl AuthorityGraph {
             });
         }
         self.nodes.insert(n.def, n);
+        self.changed();
         Ok(())
     }
 
@@ -338,7 +358,22 @@ impl AuthorityGraph {
             });
         }
         self.handler_rules.insert(r.effect, r.requires);
+        self.changed();
         Ok(())
+    }
+
+    /// Empties the port's cached graph table after a change.
+    fn changed(&mut self) {
+        #[cfg(vesper_port)]
+        {
+            self.port = crate::port::GraphCache::default();
+        }
+    }
+
+    /// The port's graph table, built on first use.
+    #[cfg(vesper_port)]
+    pub(crate) fn port_table(&self) -> &crate::port::GraphTable {
+        self.port.table(self)
     }
 
     #[cfg_attr(not(vesper_port), allow(dead_code))]
@@ -546,6 +581,16 @@ impl PolicySet {
         self.ceilings.insert(c.package, c);
         self
     }
+
+    #[cfg_attr(not(vesper_port), allow(dead_code))]
+    pub(crate) fn raw_tables(
+        &self,
+    ) -> (
+        &BTreeMap<DefId, MacroPolicy>,
+        &BTreeMap<PackageId, CallerCeiling>,
+    ) {
+        (&self.macros, &self.ceilings)
+    }
 }
 
 // ----- gate ------------------------------------------------------------------
@@ -724,6 +769,23 @@ pub struct AcceptedExpansion {
 
 /// Checks every expansion-contributed operation of `fragment`.
 pub fn check_authority(
+    session: SessionId,
+    fragment: ResolvedFragment,
+    graph: &AuthorityGraph,
+    policies: &PolicySet,
+) -> Result<AcceptedExpansion, AuthorityRejection> {
+    #[cfg(vesper_port)]
+    {
+        crate::port::check_authority(session, fragment, graph, policies)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        check_authority_rust(session, fragment, graph, policies)
+    }
+}
+
+#[cfg(not(vesper_port))]
+fn check_authority_rust(
     session: SessionId,
     fragment: ResolvedFragment,
     graph: &AuthorityGraph,

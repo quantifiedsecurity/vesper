@@ -16,6 +16,9 @@
 //!   `let`s, `handle` blocks and splices of caller syntax.
 //! - `chain`: a 7,000-token caller fragment of 40 blocks of 25 nested
 //!   `let`s with calls of aliases and globals.
+//! - `gate`: the authority gate (`check_authority`) on the same 2,000
+//!   resolved corpus fragments, each under its own random graph and
+//!   policies (tests/corpus/gate.rs); each operation gates every fragment.
 use std::hint::black_box;
 
 use vesper_bench::{BenchCase, Invocation, RunConfig, run_abba};
@@ -24,7 +27,11 @@ use vesper_bench::{BenchCase, Invocation, RunConfig, run_abba};
 #[path = "../tests/corpus/mod.rs"]
 mod corpus;
 
+use corpus::gate::gate_spec;
 use corpus::{Case, case};
+
+/// The resolved corpus fragments of the `corpus` and `gate` workloads.
+const CORPUS_FRAGMENTS: usize = 2000;
 
 fn chain_source() -> String {
     // 40 blocks of 25 nested `let`s (the fragment's nesting limit is 128),
@@ -58,8 +65,9 @@ fn macro_text() -> String {
 }
 
 macro_rules! workloads {
-    ($module:ident, $krate:ident, $world:ident) => {
+    ($module:ident, $krate:ident, $world:ident, $gate:ident) => {
         world!($world, $krate, crate::Case);
+        gate_world!($gate, $world, $krate);
 
         pub mod $module {
             use ::$krate::*;
@@ -67,6 +75,8 @@ macro_rules! workloads {
             pub struct Input {
                 pub host: HygieneHost,
                 pub fragments: Vec<Vec<HostToken>>,
+                /// The `gate` workload's fragments, graphs and policies.
+                pub gates: Vec<(ResolvedFragment, AuthorityGraph, PolicySet)>,
             }
 
             fn single(mut h: HygieneHost, tokens: Vec<HostToken>) -> Input {
@@ -76,28 +86,59 @@ macro_rules! workloads {
                 Input {
                     host: h,
                     fragments: vec![tokens],
+                    gates: Vec::new(),
                 }
+            }
+
+            /// The first resolving corpus cases (not under tight limits)
+            /// on one host, with their seeds.
+            fn corpus() -> (HygieneHost, Vec<(u64, Vec<HostToken>)>) {
+                let (mut h, _) = super::$world::prepare(&crate::Case::default());
+                let mut fragments = Vec::new();
+                let mut s = 0;
+                while fragments.len() < crate::CORPUS_FRAGMENTS {
+                    let c = crate::case(s);
+                    s += 1;
+                    if c.tight {
+                        continue;
+                    }
+                    if let Ok(t) = super::$world::prepare_on(&mut h, &c) {
+                        if h.resolve(t.clone()).is_ok() {
+                            fragments.push((s - 1, t));
+                        }
+                    }
+                }
+                (h, fragments)
             }
 
             pub fn input(workload: &str) -> Input {
                 match workload {
                     "corpus" => {
-                        let (mut h, _) = super::$world::prepare(&crate::Case::default());
-                        let mut fragments = Vec::new();
-                        let mut s = 0;
-                        while fragments.len() < 2000 {
-                            let c = crate::case(s);
-                            s += 1;
-                            if c.tight {
-                                continue;
-                            }
-                            if let Ok(t) = super::$world::prepare_on(&mut h, &c) {
-                                if h.resolve(t.clone()).is_ok() {
-                                    fragments.push(t);
-                                }
-                            }
+                        let (h, fragments) = corpus();
+                        Input {
+                            host: h,
+                            fragments: fragments.into_iter().map(|(_, t)| t).collect(),
+                            gates: Vec::new(),
                         }
-                        Input { host: h, fragments }
+                    }
+                    "gate" => {
+                        let (mut h, fragments) = corpus();
+                        let gates = fragments
+                            .iter()
+                            .map(|(s, t)| {
+                                let spec = crate::gate_spec(*s);
+                                (
+                                    h.resolve(t.clone()).unwrap(),
+                                    super::$gate::graph(&spec),
+                                    super::$gate::policies(&spec),
+                                )
+                            })
+                            .collect();
+                        Input {
+                            host: h,
+                            fragments: fragments.into_iter().map(|(_, t)| t).collect(),
+                            gates,
+                        }
                     }
                     "macro" => {
                         let (mut h, _) = super::$world::prepare(&crate::Case::default());
@@ -136,6 +177,16 @@ macro_rules! workloads {
 
             pub fn run(input: &mut Input) -> u64 {
                 let mut n = 0u64;
+                if !input.gates.is_empty() {
+                    let session = input.host.session();
+                    for (f, g, p) in &input.gates {
+                        n += match check_authority(session, f.clone(), g, p) {
+                            Ok(a) => a.audit.operations.len() as u64,
+                            Err(r) => r.violations.len() as u64,
+                        };
+                    }
+                    return std::hint::black_box(n);
+                }
                 for f in &input.fragments {
                     let r = input.host.resolve(f.clone()).unwrap();
                     n += (r.binders.len() + r.references.len() + r.operations.len()) as u64;
@@ -149,8 +200,8 @@ macro_rules! workloads {
         }
     };
 }
-workloads!(rust_build, forge_seed, rust_world);
-workloads!(port_build, vesper_forge, port_world);
+workloads!(rust_build, forge_seed, rust_world, rust_gate);
+workloads!(port_build, vesper_forge, port_world, port_gate);
 
 fn run(workload: &str, arm: &str) -> (usize, Box<dyn FnMut() -> u64>) {
     match arm {
@@ -247,7 +298,7 @@ fn main() {
         }
         _ => {
             eprintln!(
-                "usage: abba abba <corpus|macro|chain> | abba once <workload> <rust|vesper> <batches>"
+                "usage: abba abba <corpus|macro|chain|gate> | abba once <workload> <rust|vesper> <batches>"
             );
             std::process::exit(2);
         }
