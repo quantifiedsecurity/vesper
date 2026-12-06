@@ -575,6 +575,36 @@ impl Txns {
             ssi.outs.remove(&id);
         }
     }
+    fn prunable_ids(&self, visible_ts: u64, oldest: Option<u64>) -> Vec<u64> {
+        const SSI_DONE_STRIDE: usize = 2;
+        const SSI_STACK_DONE: usize = 32;
+        if self.done.is_empty() {
+            return Vec::new();
+        }
+        let (has_oldest, oldest_ts) = match oldest {
+            Some(o) => (true, o),
+            None => (false, 0),
+        };
+        let mut stack = [0u64; SSI_STACK_DONE * SSI_DONE_STRIDE];
+        let mut heap = Vec::new();
+        let n = self.done.len();
+        let pairs: &[u64] = if n <= SSI_STACK_DONE {
+            for (idx, (&id, d)) in self.done.iter().enumerate() {
+                let base = idx * SSI_DONE_STRIDE;
+                stack[base] = id;
+                stack[base + 1] = d.end;
+            }
+            &stack[..n * SSI_DONE_STRIDE]
+        } else {
+            heap.reserve(n * SSI_DONE_STRIDE);
+            for (&id, d) in &self.done {
+                heap.push(id);
+                heap.push(d.end);
+            }
+            heap.as_slice()
+        };
+        crate::port::binding::store_ssi_prunable(visible_ts, has_oldest, oldest_ts, pairs)
+    }
     /// Drops committed records no transaction can still be concurrent with.
     fn prune(&mut self) {
         let oldest = self
@@ -583,13 +613,7 @@ impl Txns {
             .filter(|s| s.ssi.is_some())
             .map(|s| s.snapshot)
             .min();
-        let visible = self.visible_ts;
-        let gone: Vec<u64> = self
-            .done
-            .iter()
-            .filter(|(_, d)| d.end <= visible && oldest.is_none_or(|o| o >= d.end))
-            .map(|(&id, _)| id)
-            .collect();
+        let gone = self.prunable_ids(self.visible_ts, oldest);
         for id in gone {
             self.done.remove(&id);
         }
@@ -3101,6 +3125,115 @@ mod tests {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "store::ssi_dangerous port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    fn prunable_ids_reference(txns: &Txns, visible_ts: u64, oldest: Option<u64>) -> Vec<u64> {
+        txns.done
+            .iter()
+            .filter(|(_, d)| d.end <= visible_ts && oldest.is_none_or(|o| o >= d.end))
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
+    #[test]
+    fn vesper_ssi_prunable_matches_reference() {
+        let mut seed = 0x5510_9404_ab1e_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for case in 0..300 {
+            let mut txns = Txns {
+                active: BTreeMap::new(),
+                locks: BTreeMap::new(),
+                next_rowid: BTreeMap::new(),
+                next_txn: 1,
+                visible_ts: next() % 200,
+                pending: VecDeque::new(),
+                done: BTreeMap::new(),
+                done_by_ts: BTreeMap::new(),
+            };
+            let done_count = next() % 48;
+            for i in 0..done_count {
+                let id = 1 + i * 2 + (next() % 2);
+                txns.done.insert(
+                    id,
+                    Done {
+                        end: next() % 250,
+                        ssi: Ssi::default(),
+                    },
+                );
+            }
+            let oldest = if next() % 3 == 0 {
+                None
+            } else {
+                Some(next() % 250)
+            };
+            assert_eq!(
+                txns.prunable_ids(txns.visible_ts, oldest),
+                prunable_ids_reference(&txns, txns.visible_ts, oldest),
+                "case {case}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_ssi_prunable() {
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        let mut txns = Txns {
+            active: BTreeMap::new(),
+            locks: BTreeMap::new(),
+            next_rowid: BTreeMap::new(),
+            next_txn: 1,
+            visible_ts: 100,
+            pending: VecDeque::new(),
+            done: BTreeMap::new(),
+            done_by_ts: BTreeMap::new(),
+        };
+        for id in 1..=24u64 {
+            txns.done.insert(
+                id,
+                Done {
+                    end: (id * 9) % 200,
+                    ssi: Ssi::default(),
+                },
+            );
+        }
+        let oldest = Some(120);
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            std::hint::black_box(txns.prunable_ids(
+                std::hint::black_box(txns.visible_ts),
+                std::hint::black_box(oldest),
+            ));
+        };
+        let rust = || {
+            std::hint::black_box(prunable_ids_reference(
+                std::hint::black_box(&txns),
+                std::hint::black_box(txns.visible_ts),
+                std::hint::black_box(oldest),
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "store::ssi_prunable port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
