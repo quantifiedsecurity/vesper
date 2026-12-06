@@ -121,7 +121,10 @@ unsafe extern "C" {
     fn vesper_aegis_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_aegis_seq_free(seq: i64) -> i64;
     fn vesper_aegis_live_allocations() -> i64;
+    fn vesper_aegis_amd_check_cert_binding(cert_tcb: i64, reported_tcb: i64, key: i64, flags: i64, has_hw_id: i64, hw_id: *mut u64, chip_id: *mut u64) -> i64;
     fn vesper_aegis_amd_check_crl_floor(has_floor: i64, floor: i64, has_have: i64, have: i64) -> i64;
+    fn vesper_aegis_amd_check_report_product(version: i64, family: i64, model: i64, collateral: i64) -> i64;
+    fn vesper_aegis_amd_check_signing_key(flags: i64, collateral_key: i64) -> i64;
     fn vesper_aegis_amd_cpuid_product(version: i64, family: i64, model: i64) -> i64;
     fn vesper_aegis_amd_etcb_at_least(have: *mut u64, floor: *mut u64) -> i64;
     fn vesper_aegis_amd_hw_id_len(is_turin: i64) -> i64;
@@ -202,12 +205,39 @@ pub fn live_allocations() -> i64 {
     unsafe { vesper_aegis_live_allocations() }
 }
 
+/// Calls `amd_check_cert_binding` of the Vesper library `aegis` (`vesper_aegis_amd_check_cert_binding`).
+pub fn amd_check_cert_binding(cert_tcb: u64, reported_tcb: u64, key: u64, flags: u64, has_hw_id: bool, hw_id: &[u8], chip_id: &[u8]) -> u64 {
+    // SAFETY: `vesper_aegis_amd_check_cert_binding` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(hw_id, |view_hw_id| vesper_port_abi::with_slice(chip_id, |view_chip_id| unsafe { vesper_aegis_amd_check_cert_binding(cert_tcb as i64, reported_tcb as i64, key as i64, flags as i64, has_hw_id as i64, view_hw_id, view_chip_id) }));
+    raw as u64
+}
+
 /// Calls `amd_check_crl_floor` of the Vesper library `aegis` (`vesper_aegis_amd_check_crl_floor`).
 pub fn amd_check_crl_floor(has_floor: bool, floor: u64, has_have: bool, have: u64) -> u64 {
     // SAFETY: `vesper_aegis_amd_check_crl_floor` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_aegis_amd_check_crl_floor(has_floor as i64, floor as i64, has_have as i64, have as i64) };
+    raw as u64
+}
+
+/// Calls `amd_check_report_product` of the Vesper library `aegis` (`vesper_aegis_amd_check_report_product`).
+pub fn amd_check_report_product(version: u64, family: u64, model: u64, collateral: u64) -> u64 {
+    // SAFETY: `vesper_aegis_amd_check_report_product` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aegis_amd_check_report_product(version as i64, family as i64, model as i64, collateral as i64) };
+    raw as u64
+}
+
+/// Calls `amd_check_signing_key` of the Vesper library `aegis` (`vesper_aegis_amd_check_signing_key`).
+pub fn amd_check_signing_key(flags: u64, collateral_key: u64) -> u64 {
+    // SAFETY: `vesper_aegis_amd_check_signing_key` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aegis_amd_check_signing_key(flags as i64, collateral_key as i64) };
     raw as u64
 }
 

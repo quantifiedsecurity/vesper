@@ -69,6 +69,21 @@ const SIG_RESERVED_LEN: usize = 368;
 /// Indexes of the CPUID family and model in [`SnpReport::cpuid`].
 pub(crate) const CPUID_FAMILY: usize = 0;
 pub(crate) const CPUID_MODEL: usize = 1;
+/// The port's processor codes (`amd_cpuid_product`, and the collateral
+/// product `amd_check_report_product` takes).
+pub(crate) const PRODUCT_MILAN: u64 = 1;
+pub(crate) const PRODUCT_GENOA: u64 = 2;
+pub(crate) const PRODUCT_TURIN: u64 = 3;
+
+/// The port's code for `product`.
+pub(crate) fn product_code(product: crate::roots::AmdProduct) -> u64 {
+    use crate::roots::AmdProduct;
+    match product {
+        AmdProduct::Milan => PRODUCT_MILAN,
+        AmdProduct::Genoa => PRODUCT_GENOA,
+        AmdProduct::Turin => PRODUCT_TURIN,
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnpReport {
@@ -263,9 +278,6 @@ impl SnpReport {
     /// and for any other processor.
     pub fn product(&self) -> Option<crate::roots::AmdProduct> {
         use crate::roots::AmdProduct;
-        const PRODUCT_MILAN: u64 = 1;
-        const PRODUCT_GENOA: u64 = 2;
-        const PRODUCT_TURIN: u64 = 3;
         match crate::port_binding::amd_cpuid_product(
             u64::from(self.version),
             u64::from(self.cpuid[CPUID_FAMILY]),

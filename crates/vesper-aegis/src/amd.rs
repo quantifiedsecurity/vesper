@@ -32,7 +32,7 @@ use crate::error::AttestError;
 use crate::intel::TcbStatus;
 use crate::roots::{AmdProduct, AmdSigningKey, amd_intermediate};
 use crate::snp::{
-    CPUID_FAMILY, CPUID_MODEL, SNP_SIGNING_KEY_VCEK, SNP_SIGNING_KEY_VLEK, SnpReport,
+    CPUID_FAMILY, CPUID_MODEL, SNP_SIGNING_KEY_VCEK, SNP_SIGNING_KEY_VLEK, SnpReport, product_code,
 };
 
 /// AMD's arc for VCEK/VLEK extensions.
@@ -71,6 +71,20 @@ const TURIN_TCB_MICROCODE_BYTE: usize = 7;
 
 const CRL_FLOOR_MISSING: u64 = 1;
 const CRL_FLOOR_DOWNGRADE: u64 = 2;
+
+/// The port's verdicts on the report's processor (`amd_check_report_product`).
+const SNP_PRODUCT_OK: u64 = 0;
+const SNP_PRODUCT_MISMATCH: u64 = 1;
+const SNP_PRODUCT_VENICE: u64 = 2;
+/// The port's verdicts on the report's signing key (`amd_check_signing_key`).
+const SNP_KEY_OK: u64 = 0;
+const SNP_KEY_UNSUPPORTED: u64 = 1;
+/// The port's verdicts on the certificate binding (`amd_check_cert_binding`).
+const SNP_BIND_OK: u64 = 0;
+const SNP_BIND_TCB_MISMATCH: u64 = 1;
+const SNP_BIND_MASK_CHIP_ID: u64 = 2;
+const SNP_BIND_VCEK_NO_HW_ID: u64 = 3;
+const SNP_BIND_VLEK_HW_ID: u64 = 5;
 
 impl AmdTcb {
     /// Decode a raw `TCB_VERSION`; reserved bytes must be zero.
@@ -390,49 +404,8 @@ pub fn verify_snp_collateral(
     baseline: Option<&SnpTcbBaseline>,
 ) -> Result<VerifiedSnpReport, AttestError> {
     let report = SnpReport::parse(bytes)?;
-    if report.version >= crate::snp::SNP_REPORT_VERSION_CPUID {
-        match report.product() {
-            Some(p) if p == collateral.product => {}
-            Some(_) => {
-                return Err(AttestError::CollateralMismatch {
-                    what: "report CPUID product vs collateral product",
-                });
-            }
-            None if report.is_venice() => {
-                // AMD has not published a Venice ARK/ASK (VirTEE `sev`
-                // 7.x panics "Venice SNP CA chain is not yet implemented"),
-                // and the Venice TCB_VERSION layout drops the bootloader
-                // and microcode SVNs, so there is nothing to pin or bind.
-                return Err(AttestError::MissingCollateral {
-                    what: "pinned AMD Venice ARK and VCEK TCB layout (not published)",
-                });
-            }
-            None => {
-                return Err(AttestError::Collateral {
-                    what: "SNP report CPUID",
-                    reason: format!(
-                        "unknown processor family {:#04x} model {:#04x}",
-                        report.cpuid[CPUID_FAMILY], report.cpuid[CPUID_MODEL]
-                    ),
-                });
-            }
-        }
-    }
-    let key = match report.signing_key() {
-        SNP_SIGNING_KEY_VCEK => AmdSigningKey::Vcek,
-        SNP_SIGNING_KEY_VLEK => AmdSigningKey::Vlek,
-        other => {
-            return Err(AttestError::UnsupportedAlgorithm {
-                what: "SNP signing key",
-                value: other.into(),
-            });
-        }
-    };
-    if key != collateral.signing_key {
-        return Err(AttestError::CollateralMismatch {
-            what: "report SIGNING_KEY vs collateral (VCEK/VLEK)",
-        });
-    }
+    check_report_product(&report, collateral.product)?;
+    let key = check_signing_key(&report, collateral.signing_key)?;
     let intermediate = match &collateral.intermediate_der {
         Some(d) => d.clone(),
         None => amd_intermediate(collateral.product, key).der()?.to_vec(),
@@ -457,36 +430,7 @@ pub fn verify_snp_collateral(
         .transpose()?;
     let certificate = parse_amd_cert_extensions(&collateral.leaf_der, collateral.product)?;
     let reported_tcb = AmdTcb::from_raw(collateral.product, report.reported_tcb)?;
-    if certificate.tcb != reported_tcb {
-        return Err(AttestError::CollateralMismatch {
-            what: "certificate TCB vs REPORTED_TCB",
-        });
-    }
-    match key {
-        AmdSigningKey::Vcek => {
-            if report.flags & SNP_FLAG_MASK_CHIP_ID != 0 {
-                return Err(AttestError::CollateralMismatch {
-                    what: "MASK_CHIP_ID set: a VCEK cannot be bound to the report",
-                });
-            }
-            let id = certificate
-                .hw_id
-                .as_deref()
-                .ok_or_else(|| ext_err("VCEK without hwID"))?;
-            if report.chip_id[..id.len()] != *id
-                || report.chip_id[id.len()..].iter().any(|&b| b != 0)
-            {
-                return Err(AttestError::CollateralMismatch {
-                    what: "VCEK hwID vs CHIP_ID",
-                });
-            }
-        }
-        AmdSigningKey::Vlek => {
-            if certificate.hw_id.is_some() {
-                return Err(ext_err("VLEK with hwID"));
-            }
-        }
-    }
+    check_certificate_binding(&report, collateral.product, key, &certificate)?;
     leaf_key.verify_fixed(
         &report.signed_bytes(),
         &report.signature_r_s,
@@ -503,6 +447,102 @@ pub fn verify_snp_collateral(
         crl_this_update,
     })
 }
+
+/// From version 3 the report's CPUID must name the collateral's product
+/// (`amd_check_report_product` of the port).
+fn check_report_product(report: &SnpReport, product: AmdProduct) -> Result<(), AttestError> {
+    match crate::port_binding::amd_check_report_product(
+        u64::from(report.version),
+        u64::from(report.cpuid[CPUID_FAMILY]),
+        u64::from(report.cpuid[CPUID_MODEL]),
+        product_code(product),
+    ) {
+        SNP_PRODUCT_OK => Ok(()),
+        SNP_PRODUCT_MISMATCH => Err(AttestError::CollateralMismatch {
+            what: "report CPUID product vs collateral product",
+        }),
+        // AMD has not published a Venice ARK/ASK (VirTEE `sev` 7.x panics
+        // "Venice SNP CA chain is not yet implemented"), and the Venice
+        // TCB_VERSION layout drops the bootloader and microcode SVNs, so
+        // there is nothing to pin or bind.
+        SNP_PRODUCT_VENICE => Err(AttestError::MissingCollateral {
+            what: "pinned AMD Venice ARK and VCEK TCB layout (not published)",
+        }),
+        _ => Err(AttestError::Collateral {
+            what: "SNP report CPUID",
+            reason: format!(
+                "unknown processor family {:#04x} model {:#04x}",
+                report.cpuid[CPUID_FAMILY], report.cpuid[CPUID_MODEL]
+            ),
+        }),
+    }
+}
+
+/// The report's `SIGNING_KEY` is a VCEK or VLEK and the collateral's
+/// (`amd_check_signing_key` of the port).
+fn check_signing_key(
+    report: &SnpReport,
+    collateral_key: AmdSigningKey,
+) -> Result<AmdSigningKey, AttestError> {
+    match crate::port_binding::amd_check_signing_key(
+        u64::from(report.flags),
+        signing_key_code(collateral_key),
+    ) {
+        SNP_KEY_OK => Ok(collateral_key),
+        SNP_KEY_UNSUPPORTED => Err(AttestError::UnsupportedAlgorithm {
+            what: "SNP signing key",
+            value: report.signing_key().into(),
+        }),
+        _ => Err(AttestError::CollateralMismatch {
+            what: "report SIGNING_KEY vs collateral (VCEK/VLEK)",
+        }),
+    }
+}
+
+/// The certificate's TCB is `REPORTED_TCB`; a VCEK's hwID is `CHIP_ID`
+/// (with chip ID masking off) and a VLEK has none
+/// (`amd_check_cert_binding` of the port).
+fn check_certificate_binding(
+    report: &SnpReport,
+    product: AmdProduct,
+    key: AmdSigningKey,
+    certificate: &AmdCertExtensions,
+) -> Result<(), AttestError> {
+    let hw_id = certificate.hw_id.as_deref();
+    match crate::port_binding::amd_check_cert_binding(
+        certificate.tcb.to_raw(product),
+        report.reported_tcb,
+        signing_key_code(key),
+        u64::from(report.flags),
+        hw_id.is_some(),
+        hw_id.unwrap_or_default(),
+        &report.chip_id,
+    ) {
+        SNP_BIND_OK => Ok(()),
+        SNP_BIND_TCB_MISMATCH => Err(AttestError::CollateralMismatch {
+            what: "certificate TCB vs REPORTED_TCB",
+        }),
+        SNP_BIND_MASK_CHIP_ID => Err(AttestError::CollateralMismatch {
+            what: "MASK_CHIP_ID set: a VCEK cannot be bound to the report",
+        }),
+        SNP_BIND_VCEK_NO_HW_ID => Err(ext_err("VCEK without hwID")),
+        SNP_BIND_VLEK_HW_ID => Err(ext_err("VLEK with hwID")),
+        _ => Err(AttestError::CollateralMismatch {
+            what: "VCEK hwID vs CHIP_ID",
+        }),
+    }
+}
+
+/// The report's `SIGNING_KEY` value for `key`.
+fn signing_key_code(key: AmdSigningKey) -> u64 {
+    u64::from(match key {
+        AmdSigningKey::Vcek => SNP_SIGNING_KEY_VCEK,
+        AmdSigningKey::Vlek => SNP_SIGNING_KEY_VLEK,
+    })
+}
+
+#[cfg(test)]
+mod binding_differential;
 
 #[cfg(test)]
 mod port_differential {
