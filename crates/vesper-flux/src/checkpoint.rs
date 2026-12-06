@@ -229,6 +229,16 @@ fn weight_tag(w: WeightPolicy) -> u64 {
     }
 }
 pub(crate) fn count_rows(prior: &[ZSet], limits: CheckpointLimits) -> Result<(), Error> {
+    let mut dims = Vec::with_capacity(prior.len() * 2);
+    for set in prior {
+        dims.push(set.len() as u64);
+        dims.push(set.width as u64);
+    }
+    port::cp_count_rows(&dims, limits.max_total_rows, limits.max_total_cells)
+}
+
+#[cfg(test)]
+fn count_rows_ref(prior: &[ZSet], limits: CheckpointLimits) -> Result<(), Error> {
     let mut rows = 0usize;
     let mut cells = 0usize;
     for set in prior {
@@ -239,6 +249,34 @@ pub(crate) fn count_rows(prior: &[ZSet], limits: CheckpointLimits) -> Result<(),
         if rows > limits.max_total_rows || cells > limits.max_total_cells {
             return Err(Error::Limit("checkpoint state"));
         }
+    }
+    Ok(())
+}
+
+fn validate_offsets(s: &SourceState, ticks: u64) -> Result<(), Error> {
+    let first_lsns: Vec<u64> = s.policy.bindings.iter().map(|b| b.first_lsn).collect();
+    port::cp_validate_offsets(&first_lsns, &s.next, ticks, s.policy.max_records)
+}
+
+#[cfg(test)]
+fn validate_offsets_ref(s: &SourceState, ticks: u64) -> Result<(), Error> {
+    if s.next.len() != s.policy.bindings.len() {
+        return Err(Error::Checkpoint("offset count"));
+    }
+    let mut consumed = 0u128;
+    for (b, next) in s.policy.bindings.iter().zip(&s.next) {
+        consumed = consumed
+            .checked_add(u128::from(
+                next.checked_sub(b.first_lsn)
+                    .ok_or(Error::Checkpoint("offset regression"))?,
+            ))
+            .ok_or(Error::Overflow)?;
+    }
+    let max = u128::from(ticks)
+        .checked_mul(u128::try_from(s.policy.max_records).map_err(|_| Error::Overflow)?)
+        .ok_or(Error::Overflow)?;
+    if consumed < u128::from(ticks) || consumed > max {
+        return Err(Error::Checkpoint("offset tick count"));
     }
     Ok(())
 }
@@ -259,24 +297,7 @@ pub(crate) fn validate_state(
     }
     if let Some(s) = source {
         s.policy.validate(c)?;
-        if s.next.len() != s.policy.bindings.len() {
-            return Err(Error::Checkpoint("offset count"));
-        }
-        let mut consumed = 0u128;
-        for (b, next) in s.policy.bindings.iter().zip(&s.next) {
-            consumed = consumed
-                .checked_add(u128::from(
-                    next.checked_sub(b.first_lsn)
-                        .ok_or(Error::Checkpoint("offset regression"))?,
-                ))
-                .ok_or(Error::Overflow)?;
-        }
-        let max = u128::from(ticks)
-            .checked_mul(u128::try_from(s.policy.max_records).map_err(|_| Error::Overflow)?)
-            .ok_or(Error::Overflow)?;
-        if consumed < u128::from(ticks) || consumed > max {
-            return Err(Error::Checkpoint("offset tick count"));
-        }
+        validate_offsets(s, ticks)?;
     }
     let eval_limits = Limits {
         max_rows: c.limits.max_rows.min(limits.max_total_rows),
@@ -429,5 +450,79 @@ impl Executor {
         self.source = source;
         self.lineage = super::fresh_lineage();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CdcPolicy, SourceBinding, WeightPolicy};
+
+    #[test]
+    fn count_rows_matches_reference() {
+        let z0 = ZSet::from_cells(2, Vec::new());
+        let z1 = ZSet::from_cells(2, vec![1, 2, 1, 3, 4, 1]);
+        let limits = CheckpointLimits {
+            max_total_rows: 2,
+            max_total_cells: 4,
+            ..CheckpointLimits::default()
+        };
+        for sets in [
+            vec![z0.clone()],
+            vec![z1.clone()],
+            vec![z1.clone(), z1.clone()],
+        ] {
+            assert_eq!(count_rows(&sets, limits), count_rows_ref(&sets, limits));
+        }
+        let tight_cells = CheckpointLimits {
+            max_total_rows: 10,
+            max_total_cells: 3,
+            ..CheckpointLimits::default()
+        };
+        assert_eq!(
+            count_rows(std::slice::from_ref(&z1), tight_cells),
+            count_rows_ref(&[z1], tight_cells)
+        );
+    }
+
+    #[test]
+    fn validate_offsets_matches_reference() {
+        let policy = CdcPolicy {
+            bindings: vec![
+                SourceBinding {
+                    partition_id: 1,
+                    schema_id: 1,
+                    input: 0,
+                    first_lsn: 10,
+                    weights: WeightPolicy::Unit,
+                },
+                SourceBinding {
+                    partition_id: 2,
+                    schema_id: 1,
+                    input: 0,
+                    first_lsn: 20,
+                    weights: WeightPolicy::Unit,
+                },
+            ],
+            max_batch_bytes: 1024,
+            max_records: 5,
+        };
+        for (next, ticks) in [
+            (vec![10, 20], 0),
+            (vec![11, 20], 1),
+            (vec![15, 25], 2),
+            (vec![16, 25], 2),
+            (vec![10], 1),
+            (vec![9, 20], 1),
+        ] {
+            let state = SourceState {
+                policy: policy.clone(),
+                next,
+            };
+            assert_eq!(
+                validate_offsets(&state, ticks),
+                validate_offsets_ref(&state, ticks)
+            );
+        }
     }
 }

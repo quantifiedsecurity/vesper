@@ -1,0 +1,137 @@
+// Module validate of @vesper/flux: checkpoint count_rows/offset validation
+// (checkpoint.rs) and CDC policy validation (cdc.rs).
+use self::{CdcErr, CpErr};
+
+const U32_MASK: u64 = 4294967295;
+const U64_MAX: u64 = 18446744073709551615;
+const SHIFT_32: u64 = 32;
+const DIM_STRIDE: u64 = 2;
+const HALF_SHIFT: u64 = 1;
+
+fn u64_at(in s: Slice[u64], at: u64) -> u64 {
+    match s.try_get(at) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+pub fn validate_count_rows(
+    in set_dims: Slice[u64],
+    max_total_rows: u64,
+    max_total_cells: u64
+) eff [Fail[CpErr]] {
+    let mut rows: u64 = 0;
+    let mut cells: u64 = 0;
+    let count = set_dims.len() >> HALF_SHIFT;
+    for i in 0..count {
+        let base = wrapping_mul(i, DIM_STRIDE);
+        let len = u64_at(in set_dims, base);
+        let width = u64_at(in set_dims, wrapping_add(base, 1));
+        if len > wrapping_sub(U64_MAX, rows) {
+            Fail::raise(CpErr::Overflow);
+        }
+        rows = wrapping_add(rows, len);
+        let (cell_hi, set_cells) = mul_u64_to_u128(len, width);
+        if cell_hi != 0 || set_cells > wrapping_sub(U64_MAX, cells) {
+            Fail::raise(CpErr::Overflow);
+        }
+        cells = wrapping_add(cells, set_cells);
+        if rows > max_total_rows || cells > max_total_cells {
+            Fail::raise(CpErr::State);
+        }
+    }
+}
+
+fn mul_u64_to_u128(a: u64, b: u64) -> (u64, u64) {
+    let a0 = a & U32_MASK;
+    let a1 = a >> SHIFT_32;
+    let b0 = b & U32_MASK;
+    let b1 = b >> SHIFT_32;
+    let p00 = wrapping_mul(a0, b0);
+    let p01 = wrapping_mul(a0, b1);
+    let p10 = wrapping_mul(a1, b0);
+    let p11 = wrapping_mul(a1, b1);
+    let mid = wrapping_add(wrapping_add(p00 >> SHIFT_32, p01 & U32_MASK), p10 & U32_MASK);
+    let lo = wrapping_add(p00 & U32_MASK, (mid & U32_MASK) << SHIFT_32);
+    let hi = wrapping_add(
+        wrapping_add(p11, p01 >> SHIFT_32),
+        wrapping_add(p10 >> SHIFT_32, mid >> SHIFT_32)
+    );
+    (hi, lo)
+}
+
+fn lt128(a_hi: u64, a_lo: u64, b_hi: u64, b_lo: u64) -> bool {
+    a_hi < b_hi || (a_hi == b_hi && a_lo < b_lo)
+}
+
+pub fn validate_source_offsets(
+    in first_lsns: Slice[u64],
+    in nexts: Slice[u64],
+    ticks: u64,
+    max_records: u64
+) eff [Fail[CpErr]] {
+    let n = first_lsns.len();
+    if nexts.len() != n {
+        Fail::raise(CpErr::OffsetCount);
+    }
+    let mut c_hi: u64 = 0;
+    let mut c_lo: u64 = 0;
+    for i in 0..n {
+        let first = u64_at(in first_lsns, i);
+        let next = u64_at(in nexts, i);
+        if next < first {
+            Fail::raise(CpErr::OffsetRegression);
+        }
+        let delta = wrapping_sub(next, first);
+        let new_lo = wrapping_add(c_lo, delta);
+        if new_lo < c_lo {
+            if c_hi == U64_MAX {
+                Fail::raise(CpErr::Overflow);
+            }
+            c_hi = wrapping_add(c_hi, 1);
+        }
+        c_lo = new_lo;
+    }
+    let (m_hi, m_lo) = mul_u64_to_u128(ticks, max_records);
+    if lt128(c_hi, c_lo, 0, ticks) || lt128(m_hi, m_lo, c_hi, c_lo) {
+        Fail::raise(CpErr::OffsetTickCount);
+    }
+}
+
+pub fn validate_cdc_policy(
+    max_records: u64,
+    max_batch_bytes: u64,
+    max_input_entries: u64,
+    circuit_inputs: u64,
+    in binding_inputs: Slice[u64],
+    in binding_partitions: Slice[u64],
+    max_bindings: u64,
+    max_batch_records: u64,
+    max_batch_bytes_limit: u64
+) eff [Fail[CdcErr]] {
+    let n = binding_inputs.len();
+    if n == 0
+        || n > max_bindings
+        || max_records == 0
+        || max_records > max_batch_records
+        || max_records > max_input_entries
+        || max_batch_bytes == 0
+        || max_batch_bytes > max_batch_bytes_limit
+    {
+        Fail::raise(CdcErr::PolicyLimit);
+    }
+    let mut has_prev = false;
+    let mut prev_part: u64 = 0;
+    for i in 0..n {
+        let input = u64_at(in binding_inputs, i);
+        let part = u64_at(in binding_partitions, i);
+        if input >= circuit_inputs {
+            Fail::raise(CdcErr::PolicySchema);
+        }
+        if has_prev && prev_part >= part {
+            Fail::raise(CdcErr::PartitionOrder);
+        }
+        has_prev = true;
+        prev_part = part;
+    }
+}

@@ -272,7 +272,12 @@ pub(crate) fn cdc_ingest(
         &mut stats,
     );
     budget.remaining = left as usize;
-    out.map_err(|e| match e {
+    out.map_err(cdc_error)?;
+    Ok((stats[CDC_STAT_RECORDS] as usize, stats[CDC_STAT_MAX_TS]))
+}
+
+fn cdc_error(e: CdcErr) -> Error {
+    match e {
         CdcErr::Work => Error::Limit("work"),
         CdcErr::Rows => Error::Limit("rows"),
         CdcErr::Overflow => Error::Overflow,
@@ -284,8 +289,10 @@ pub(crate) fn cdc_ingest(
         CdcErr::Weight => Error::Cdc("weight"),
         CdcErr::Offset => Error::Cdc("source offset"),
         CdcErr::TruncatedRow => Error::Cdc("truncated row"),
-    })?;
-    Ok((stats[CDC_STAT_RECORDS] as usize, stats[CDC_STAT_MAX_TS]))
+        CdcErr::PolicyLimit => Error::Limit("CDC policy"),
+        CdcErr::PolicySchema => Error::Schema,
+        CdcErr::PartitionOrder => Error::Cdc("partition order"),
+    }
 }
 
 fn log_error(e: LogErr) -> Error {
@@ -404,6 +411,9 @@ fn cp_error(e: CpErr) -> Error {
         CpErr::BatchRows => Error::Checkpoint("batch rows"),
         CpErr::NamedTwice => Error::Checkpoint("batch named twice"),
         CpErr::ParentTag => Error::Checkpoint("parent tag"),
+        CpErr::OffsetCount => Error::Checkpoint("offset count"),
+        CpErr::OffsetRegression => Error::Checkpoint("offset regression"),
+        CpErr::OffsetTickCount => Error::Checkpoint("offset tick count"),
     }
 }
 
@@ -736,4 +746,47 @@ pub(crate) fn sink_decode_output(
     let weight = words[1];
     let row = words[DECODE_HEAD..].to_vec();
     Ok((epoch, row, weight))
+}
+
+pub(crate) fn cp_count_rows(
+    set_dims: &[u64],
+    max_total_rows: usize,
+    max_total_cells: usize,
+) -> Result<(), Error> {
+    binding::cp_count_rows(set_dims, w(max_total_rows), w(max_total_cells)).map_err(cp_error)
+}
+
+pub(crate) fn cp_validate_offsets(
+    first_lsns: &[u64],
+    nexts: &[u64],
+    ticks: u64,
+    max_records: usize,
+) -> Result<(), Error> {
+    binding::cp_validate_offsets(first_lsns, nexts, ticks, w(max_records)).map_err(cp_error)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cdc_validate_policy(
+    max_records: usize,
+    max_batch_bytes: usize,
+    max_input_entries: usize,
+    circuit_inputs: usize,
+    binding_inputs: &[u64],
+    binding_partitions: &[u64],
+    max_bindings: usize,
+    max_batch_records: usize,
+    max_batch_bytes_limit: usize,
+) -> Result<(), Error> {
+    binding::cdc_validate_policy(
+        w(max_records),
+        w(max_batch_bytes),
+        w(max_input_entries),
+        w(circuit_inputs),
+        binding_inputs,
+        binding_partitions,
+        w(max_bindings),
+        w(max_batch_records),
+        w(max_batch_bytes_limit),
+    )
+    .map_err(cdc_error)
 }

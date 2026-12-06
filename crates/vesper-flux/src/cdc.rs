@@ -103,6 +103,27 @@ pub struct CdcPolicy {
 }
 impl CdcPolicy {
     pub(super) fn validate(&self, circuit: &Circuit) -> Result<(), Error> {
+        let binding_inputs: Vec<u64> = self.bindings.iter().map(|b| b.input as u64).collect();
+        let binding_partitions: Vec<u64> = self
+            .bindings
+            .iter()
+            .map(|b| u64::from(b.partition_id))
+            .collect();
+        crate::port::cdc_validate_policy(
+            self.max_records,
+            self.max_batch_bytes,
+            circuit.limits.max_input_entries,
+            circuit.inputs.len(),
+            &binding_inputs,
+            &binding_partitions,
+            MAX_BINDINGS,
+            MAX_BATCH_RECORDS,
+            MAX_BATCH_BYTES,
+        )
+    }
+
+    #[cfg(test)]
+    fn validate_ref(&self, circuit: &Circuit) -> Result<(), Error> {
         if self.bindings.is_empty()
             || self.bindings.len() > MAX_BINDINGS
             || self.max_records == 0
@@ -236,5 +257,78 @@ impl Executor {
             records,
             max_event_ts_ms: max_ts,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CircuitBuilder, Limits, WeightPolicy};
+
+    #[test]
+    fn cdc_policy_validate_matches_reference() {
+        let mut builder = CircuitBuilder::new(Limits::default()).expect("valid limits");
+        let a = builder.input(1).expect("valid input");
+        let circuit = builder.finish(a).expect("valid circuit");
+        let base = SourceBinding {
+            partition_id: 1,
+            schema_id: 1,
+            input: 0,
+            first_lsn: 0,
+            weights: WeightPolicy::Unit,
+        };
+        let policies = [
+            CdcPolicy {
+                bindings: vec![],
+                max_batch_bytes: 1024,
+                max_records: 8,
+            },
+            CdcPolicy {
+                bindings: vec![base.clone()],
+                max_batch_bytes: 0,
+                max_records: 8,
+            },
+            CdcPolicy {
+                bindings: vec![base.clone()],
+                max_batch_bytes: 1024,
+                max_records: 0,
+            },
+            CdcPolicy {
+                bindings: vec![SourceBinding {
+                    input: 1,
+                    ..base.clone()
+                }],
+                max_batch_bytes: 1024,
+                max_records: 8,
+            },
+            CdcPolicy {
+                bindings: vec![
+                    base.clone(),
+                    SourceBinding {
+                        partition_id: 1,
+                        ..base.clone()
+                    },
+                ],
+                max_batch_bytes: 1024,
+                max_records: 8,
+            },
+            CdcPolicy {
+                bindings: vec![
+                    base,
+                    SourceBinding {
+                        partition_id: 2,
+                        schema_id: 1,
+                        input: 0,
+                        first_lsn: 10,
+                        weights: WeightPolicy::NonZero,
+                    },
+                ],
+                max_batch_bytes: 1024,
+                max_records: 8,
+            },
+        ];
+        for policy in &policies {
+            assert_eq!(policy.validate(&circuit), policy.validate_ref(&circuit));
+        }
     }
 }

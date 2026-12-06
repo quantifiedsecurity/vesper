@@ -18,6 +18,9 @@ pub enum CdcErr {
     Weight,
     Offset,
     TruncatedRow,
+    PolicyLimit,
+    PolicySchema,
+    PartitionOrder,
 }
 
 impl Abi for CdcErr {
@@ -57,6 +60,15 @@ impl Abi for CdcErr {
             CdcErr::TruncatedRow => {
                 out[0] = 10;
             }
+            CdcErr::PolicyLimit => {
+                out[0] = 11;
+            }
+            CdcErr::PolicySchema => {
+                out[0] = 12;
+            }
+            CdcErr::PartitionOrder => {
+                out[0] = 13;
+            }
         }
     }
     fn get(words: &[u64]) -> Self {
@@ -72,6 +84,9 @@ impl Abi for CdcErr {
             8 => CdcErr::Weight,
             9 => CdcErr::Offset,
             10 => CdcErr::TruncatedRow,
+            11 => CdcErr::PolicyLimit,
+            12 => CdcErr::PolicySchema,
+            13 => CdcErr::PartitionOrder,
             tag => panic!("invalid CdcErr tag {tag} from Vesper"),
         }
     }
@@ -160,6 +175,9 @@ pub enum CpErr {
     BatchRows,
     NamedTwice,
     ParentTag,
+    OffsetCount,
+    OffsetRegression,
+    OffsetTickCount,
 }
 
 impl Abi for CpErr {
@@ -238,6 +256,15 @@ impl Abi for CpErr {
             CpErr::ParentTag => {
                 out[0] = 23;
             }
+            CpErr::OffsetCount => {
+                out[0] = 24;
+            }
+            CpErr::OffsetRegression => {
+                out[0] = 25;
+            }
+            CpErr::OffsetTickCount => {
+                out[0] = 26;
+            }
         }
     }
     fn get(words: &[u64]) -> Self {
@@ -266,6 +293,9 @@ impl Abi for CpErr {
             21 => CpErr::BatchRows,
             22 => CpErr::NamedTwice,
             23 => CpErr::ParentTag,
+            24 => CpErr::OffsetCount,
+            25 => CpErr::OffsetRegression,
+            26 => CpErr::OffsetTickCount,
             tag => panic!("invalid CpErr tag {tag} from Vesper"),
         }
     }
@@ -623,13 +653,16 @@ unsafe extern "C" {
     fn vesper_flux_live_allocations() -> i64;
     fn vesper_flux_ZAcc_drop(value: *mut u64) -> i64;
     fn vesper_flux_cdc_ingest(a: *mut u64, bytes: *mut u64, parts: *mut u64, binds: *mut u64, next: *mut u64, max_records: i64, budget: *mut u64, stats: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_flux_cdc_validate_policy(max_records: i64, max_batch_bytes: i64, max_input_entries: i64, circuit_inputs: i64, binding_inputs: *mut u64, binding_partitions: *mut u64, max_bindings: i64, max_batch_records: i64, max_batch_bytes_limit: i64, fail: *mut u64) -> i64;
     fn vesper_flux_ci_assemble(nodes: *mut u64, n: i64, max_nodes: i64, max_depth: i64, fail: *mut u64) -> i64;
     fn vesper_flux_ci_plan(nodes: *mut u64, n: i64, inputs: *mut u64, cols: *mut u64, output: i64, max_nodes: i64, max_depth: i64, fail: *mut u64) -> i64;
     fn vesper_flux_cp_check(image: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_flux_cp_count_rows(set_dims: *mut u64, max_total_rows: i64, max_total_cells: i64, fail: *mut u64) -> i64;
     fn vesper_flux_cp_head(body: *mut u64, expected: *mut u64, max_sources: i64, budget: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_cp_identity(words: *mut u64, budget: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_cp_image(id: *mut u64, ticks: i64, source: *mut u64, widths: *mut u64, counts: *mut u64, cells: *mut u64, limit: i64, budget: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_cp_sets(body: *mut u64, cursor: i64, widths: *mut u64, max_rows: i64, max_nodes: i64, max_total_rows: i64, max_total_cells: i64, budget: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_flux_cp_validate_offsets(first_lsns: *mut u64, nexts: *mut u64, ticks: i64, max_records: i64, fail: *mut u64) -> i64;
     fn vesper_flux_dur_batch(fingerprint: *mut u64, node: i64, width: i64, lo: i64, hi: i64, count: i64, cells: *mut u64, limit: i64, fail: *mut u64) -> i64;
     fn vesper_flux_dur_batch_read(blob: *mut u64, fingerprint: *mut u64, node: i64, width: i64, lo: i64, hi: i64, rows: i64, budget: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_dur_head(body: *mut u64, expected: *mut u64, max_sources: i64, budget: *mut u64, fail: *mut u64) -> i64;
@@ -736,6 +769,20 @@ pub fn cdc_ingest(a: &mut ZAcc, bytes: &[u8], parts: &[u64], binds: &[u64], next
     }
 }
 
+/// Calls `cdc_validate_policy` of the Vesper library `flux` (`vesper_flux_cdc_validate_policy`).
+pub fn cdc_validate_policy(max_records: u64, max_batch_bytes: u64, max_input_entries: u64, circuit_inputs: u64, binding_inputs: &[u64], binding_partitions: &[u64], max_bindings: u64, max_batch_records: u64, max_batch_bytes_limit: u64) -> Result<(), CdcErr> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_cdc_validate_policy` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(binding_inputs, |view_binding_inputs| vesper_port_abi::with_slice(binding_partitions, |view_binding_partitions| unsafe { vesper_flux_cdc_validate_policy(max_records as i64, max_batch_bytes as i64, max_input_entries as i64, circuit_inputs as i64, view_binding_inputs, view_binding_partitions, max_bindings as i64, max_batch_records as i64, max_batch_bytes_limit as i64, fail.as_mut_ptr()) }));
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<CdcErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_cdc_validate_policy"),
+    }
+}
+
 /// Calls `ci_assemble` of the Vesper library `flux` (`vesper_flux_ci_assemble`).
 pub fn ci_assemble(nodes: &[u64], n: u64, max_nodes: u64, max_depth: u64) -> Result<Vec<u64>, CircErr> {
     let mut fail = [0u64; 2];
@@ -775,6 +822,20 @@ pub fn cp_check(image: &[u8]) -> Result<(), CpErr> {
         0 => Ok({ let _ = raw; }),
         1 => Err(<CpErr as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_flux_cp_check"),
+    }
+}
+
+/// Calls `cp_count_rows` of the Vesper library `flux` (`vesper_flux_cp_count_rows`).
+pub fn cp_count_rows(set_dims: &[u64], max_total_rows: u64, max_total_cells: u64) -> Result<(), CpErr> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_cp_count_rows` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(set_dims, |view_set_dims| unsafe { vesper_flux_cp_count_rows(view_set_dims, max_total_rows as i64, max_total_cells as i64, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<CpErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_cp_count_rows"),
     }
 }
 
@@ -843,6 +904,20 @@ pub fn cp_sets(body: &[u8], cursor: u64, widths: &[u64], max_rows: u64, max_node
         0 => Ok(unsafe { vesper_port_abi::seq_take::<i64>(RUNTIME, raw as u64) }),
         1 => Err(<CpErr as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_flux_cp_sets"),
+    }
+}
+
+/// Calls `cp_validate_offsets` of the Vesper library `flux` (`vesper_flux_cp_validate_offsets`).
+pub fn cp_validate_offsets(first_lsns: &[u64], nexts: &[u64], ticks: u64, max_records: u64) -> Result<(), CpErr> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_cp_validate_offsets` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(first_lsns, |view_first_lsns| vesper_port_abi::with_slice(nexts, |view_nexts| unsafe { vesper_flux_cp_validate_offsets(view_first_lsns, view_nexts, ticks as i64, max_records as i64, fail.as_mut_ptr()) }));
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<CpErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_cp_validate_offsets"),
     }
 }
 
