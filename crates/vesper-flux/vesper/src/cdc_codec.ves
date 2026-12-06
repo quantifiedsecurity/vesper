@@ -1,7 +1,7 @@
 // Module cdc_codec of @vesper/flux: CdcHeader encode/decode (cdc.rs) and
 // KafkaGroupSource metadata/record codecs (kafka_group.rs).
 use self::{CdcErr, ClErr};
-use self::util::cell;
+use self::util::{cell, cmp_rows};
 use self::validate::mul_u64_to_u128;
 
 const HEADER_BYTES: u64 = 32;
@@ -49,6 +49,9 @@ const CLUSTER_BIN_MASK: u64 = 255;
 const CLUSTER_BIN_SALT: u64 = 1651076723;
 const STEP_META_BYTES: u64 = 16;
 const U64_MAX_VAL: u64 = 18446744073709551615;
+const SET_HEADER_BYTES: u64 = 8;
+const U32_BYTES: u64 = 4;
+const SET_DECODE_HEAD: u64 = 2;
 
 fn put_u16(inout r#out: ChunkSeq[u8], v: u64) {
     r#out.push(wrapping_u8(v & BYTE_MASK));
@@ -353,6 +356,103 @@ pub fn cluster_schedule_push_steps(
             r#out.extend(in layout.as_slice());
         }
     }
+    r#out
+}
+
+pub fn cluster_encode_set(
+    width: u64,
+    in cells: Slice[i64],
+    count: u64
+) -> ChunkSeq[u8] eff [Fail[ClErr]] {
+    if width > U32_MASK || count > U32_MASK {
+        Fail::raise(ClErr::Overflow);
+    }
+    let stride = wrapping_add(width, 1);
+    let total_cells = wrapping_mul(count, stride);
+    let mut r#out = ChunkSeq::with_capacity[u8](wrapping_add(
+        SET_HEADER_BYTES,
+        wrapping_mul(total_cells, CELL_BYTES)
+    ));
+    put_u32(inout r#out, width);
+    put_u32(inout r#out, count);
+    for i in 0..total_cells {
+        put_u64(inout r#out, wrapping_u64(cell(in cells, i)));
+    }
+    r#out
+}
+
+pub fn cluster_decode_set(
+    in b: Slice[u8],
+    at0: u64,
+    width: u64,
+    rows_left: u64
+) -> ChunkSeq[i64] eff [Fail[ClErr]] {
+    let blen = b.len();
+    if U32_BYTES > wrapping_sub(U64_MAX_VAL, at0) {
+        Fail::raise(ClErr::Overflow);
+    }
+    let at1 = wrapping_add(at0, U32_BYTES);
+    if at1 > blen {
+        Fail::raise(ClErr::Truncated);
+    }
+    if le32(in b, at0) != width {
+        Fail::raise(ClErr::ChannelSchema);
+    }
+    if U32_BYTES > wrapping_sub(U64_MAX_VAL, at1) {
+        Fail::raise(ClErr::Overflow);
+    }
+    let mut cursor = wrapping_add(at1, U32_BYTES);
+    if cursor > blen {
+        Fail::raise(ClErr::Truncated);
+    }
+    let count = le32(in b, at1);
+    if count > rows_left {
+        Fail::raise(ClErr::StateLimit);
+    }
+    let new_rows_left = wrapping_sub(rows_left, count);
+    if width == U64_MAX_VAL {
+        Fail::raise(ClErr::Overflow);
+    }
+    let stride = wrapping_add(width, 1);
+    let (row_hi, row_bytes) = mul_u64_to_u128(stride, CELL_BYTES);
+    if row_hi != 0 {
+        Fail::raise(ClErr::Overflow);
+    }
+    let mut r#out = ChunkSeq::with_capacity[i64](wrapping_add(
+        SET_DECODE_HEAD,
+        wrapping_mul(count, stride)
+    ));
+    r#out.push(0);
+    r#out.push(wrapping_i64(new_rows_left));
+    for r in 0..count {
+        if row_bytes > wrapping_sub(U64_MAX_VAL, cursor) {
+            Fail::raise(ClErr::Overflow);
+        }
+        let end = wrapping_add(cursor, row_bytes);
+        if end > blen {
+            Fail::raise(ClErr::Truncated);
+        }
+        let cur_row_at = r#out.len();
+        for c in 0..width {
+            let off = wrapping_add(cursor, wrapping_mul(c, CELL_BYTES));
+            r#out.push(wrapping_i64(le64(in b, off)));
+        }
+        let w = wrapping_i64(le64(in b, wrapping_add(cursor, wrapping_mul(width, CELL_BYTES))));
+        if w == 0 {
+            Fail::raise(ClErr::Noncanonical);
+        }
+        if r > 0 {
+            let prev_row_at = wrapping_sub(cur_row_at, stride);
+            if cmp_rows(in r#out.as_slice(), prev_row_at, in r#out.as_slice(), cur_row_at, width)
+                >= 0
+            {
+                Fail::raise(ClErr::Noncanonical);
+            }
+        }
+        r#out.push(w);
+        cursor = end;
+    }
+    let _ = r#out.try_set(0, wrapping_i64(cursor));
     r#out
 }
 

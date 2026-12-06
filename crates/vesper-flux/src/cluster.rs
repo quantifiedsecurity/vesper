@@ -124,9 +124,9 @@ use super::checkpoint::durable::{
 use super::checkpoint::{CheckpointLimits, identity};
 use super::sink::{CommitRecord, CommitSink, MemorySink};
 use super::{Circuit, Executor, Op, Staged, TickInput, apply};
-use crate::{
-    CELL_BYTES, DIGEST_BYTES, Error, Frontier, FrontierTicket, Limits, Row, ZSet, splitmix64 as mix,
-};
+#[cfg(test)]
+use crate::CELL_BYTES;
+use crate::{DIGEST_BYTES, Error, Frontier, FrontierTicket, Limits, Row, ZSet, splitmix64 as mix};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use vesper_loom_cas::{Domain, ObjectId, Store};
@@ -1066,6 +1066,14 @@ fn put_u32(out: &mut Vec<u8>, n: usize) -> Result<(), Error> {
     Ok(())
 }
 fn put_set(out: &mut Vec<u8>, set: &ZSet) -> Result<(), Error> {
+    out.extend_from_slice(&crate::port::cl_encode_set(set)?);
+    Ok(())
+}
+fn read_set(r: &mut Bytes<'_>, width: usize, rows_left: &mut usize) -> Result<ZSet, Error> {
+    crate::port::cl_decode_set(r.b, &mut r.at, width, rows_left)
+}
+#[cfg(test)]
+fn put_set_ref(out: &mut Vec<u8>, set: &ZSet) -> Result<(), Error> {
     put_u32(out, set.width)?;
     put_u32(out, set.len())?;
     for (row, w) in set.entries() {
@@ -1076,7 +1084,8 @@ fn put_set(out: &mut Vec<u8>, set: &ZSet) -> Result<(), Error> {
     }
     Ok(())
 }
-fn read_set(r: &mut Bytes<'_>, width: usize, rows_left: &mut usize) -> Result<ZSet, Error> {
+#[cfg(test)]
+fn read_set_ref(r: &mut Bytes<'_>, width: usize, rows_left: &mut usize) -> Result<ZSet, Error> {
     if r.usize32()? != width {
         return Err(Error::Checkpoint("channel schema"));
     }
@@ -3411,6 +3420,45 @@ mod tests {
                     assert_eq!(a.rescales, b.rescales);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn set_codecs_match_reference() {
+        let empty = ZSet::from_cells(2, Vec::new());
+        let non_empty = ZSet::from_cells(2, vec![1, 10, 3, 2, -5, -1]);
+        for set in [&empty, &non_empty] {
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+            assert_eq!(put_set(&mut a, set), put_set_ref(&mut b, set));
+            assert_eq!(a, b);
+            for (width, limit) in [(2usize, 10usize), (1, 10), (2, 0)] {
+                let mut ra = Bytes { b: &a, at: 0 };
+                let mut rb = Bytes { b: &b, at: 0 };
+                let mut la = limit;
+                let mut lb = limit;
+                let res_a = read_set(&mut ra, width, &mut la);
+                let res_b = read_set_ref(&mut rb, width, &mut lb);
+                assert_eq!(res_a, res_b);
+                if res_a.is_ok() {
+                    assert_eq!(ra.at, rb.at);
+                    assert_eq!(la, lb);
+                }
+            }
+        }
+        let mut zero_w = Vec::new();
+        put_set(&mut zero_w, &non_empty).unwrap();
+        let w_pos = 8 + 2 * CELL_BYTES;
+        zero_w[w_pos..w_pos + CELL_BYTES].fill(0);
+        for buf in [zero_w, vec![0u8; 3], vec![2, 0, 0, 0, 1, 0, 0, 0]] {
+            let mut ra = Bytes { b: &buf, at: 0 };
+            let mut rb = Bytes { b: &buf, at: 0 };
+            let mut la = 10;
+            let mut lb = 10;
+            assert_eq!(
+                read_set(&mut ra, 2, &mut la),
+                read_set_ref(&mut rb, 2, &mut lb)
+            );
         }
     }
 }

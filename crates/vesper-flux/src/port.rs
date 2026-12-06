@@ -921,6 +921,10 @@ fn cl_error(e: ClErr) -> Error {
         ClErr::Workers => Error::Limit("workers"),
         ClErr::RescaleSchedule => Error::Cluster("live rescale schedule"),
         ClErr::Overflow => Error::Overflow,
+        ClErr::Truncated => Error::Checkpoint("truncated"),
+        ClErr::ChannelSchema => Error::Checkpoint("channel schema"),
+        ClErr::StateLimit => Error::Limit("checkpoint state"),
+        ClErr::Noncanonical => Error::Checkpoint("noncanonical rows"),
     }
 }
 
@@ -961,4 +965,23 @@ pub(crate) fn cl_schedule_push(
         steps.push((at, workers, owner));
     }
     Ok(steps)
+}
+
+pub(crate) fn cl_encode_set(set: &ZSet) -> Result<Vec<u8>, Error> {
+    binding::cl_encode_set(w(set.width), &set.cells, w(set.len())).map_err(cl_error)
+}
+
+pub(crate) fn cl_decode_set(
+    b: &[u8],
+    at: &mut usize,
+    width: usize,
+    rows_left: &mut usize,
+) -> Result<ZSet, Error> {
+    const DECODE_HEAD: usize = 2;
+    let words = binding::cl_decode_set(b, w(*at), w(width), w(*rows_left)).map_err(cl_error)?;
+    let new_at = usize::try_from(words[0].cast_unsigned()).map_err(|_| Error::Overflow)?;
+    let new_left = usize::try_from(words[1].cast_unsigned()).map_err(|_| Error::Overflow)?;
+    *at = new_at;
+    *rows_left = new_left;
+    Ok(ZSet::from_cells(width, words[DECODE_HEAD..].to_vec()))
 }

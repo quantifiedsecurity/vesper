@@ -174,6 +174,10 @@ pub enum ClErr {
     Workers,
     RescaleSchedule,
     Overflow,
+    Truncated,
+    ChannelSchema,
+    StateLimit,
+    Noncanonical,
 }
 
 impl Abi for ClErr {
@@ -189,6 +193,18 @@ impl Abi for ClErr {
             ClErr::Overflow => {
                 out[0] = 2;
             }
+            ClErr::Truncated => {
+                out[0] = 3;
+            }
+            ClErr::ChannelSchema => {
+                out[0] = 4;
+            }
+            ClErr::StateLimit => {
+                out[0] = 5;
+            }
+            ClErr::Noncanonical => {
+                out[0] = 6;
+            }
         }
     }
     fn get(words: &[u64]) -> Self {
@@ -196,6 +212,10 @@ impl Abi for ClErr {
             0 => ClErr::Workers,
             1 => ClErr::RescaleSchedule,
             2 => ClErr::Overflow,
+            3 => ClErr::Truncated,
+            4 => ClErr::ChannelSchema,
+            5 => ClErr::StateLimit,
+            6 => ClErr::Noncanonical,
             tag => panic!("invalid ClErr tag {tag} from Vesper"),
         }
     }
@@ -713,6 +733,8 @@ unsafe extern "C" {
     fn vesper_flux_ci_assemble(nodes: *mut u64, n: i64, max_nodes: i64, max_depth: i64, fail: *mut u64) -> i64;
     fn vesper_flux_ci_plan(nodes: *mut u64, n: i64, inputs: *mut u64, cols: *mut u64, output: i64, max_nodes: i64, max_depth: i64, fail: *mut u64) -> i64;
     fn vesper_flux_cl_bin_of(key: i64) -> i64;
+    fn vesper_flux_cl_decode_set(b: *mut u64, at: i64, width: i64, rows_left: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_cl_encode_set(width: i64, cells: *mut u64, count: i64, fail: *mut u64) -> i64;
     fn vesper_flux_cl_layout_uniform(workers: i64) -> i64;
     fn vesper_flux_cl_schedule_push(from_workers: i64, from_owner: *mut u64, has_last: i64, last_barrier: i64, after: i64, m: i64, per_step: i64, interval: i64, max_workers: i64, fail: *mut u64) -> i64;
     fn vesper_flux_cp_check(image: *mut u64, fail: *mut u64) -> i64;
@@ -908,6 +930,34 @@ pub fn cl_bin_of(key: i64) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_flux_cl_bin_of(key as i64) };
     raw as u64
+}
+
+/// Calls `cl_decode_set` of the Vesper library `flux` (`vesper_flux_cl_decode_set`).
+pub fn cl_decode_set(b: &[u8], at: u64, width: u64, rows_left: u64) -> Result<Vec<i64>, ClErr> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_cl_decode_set` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(b, |view_b| unsafe { vesper_flux_cl_decode_set(view_b, at as i64, width as i64, rows_left as i64, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(unsafe { vesper_port_abi::seq_take::<i64>(RUNTIME, raw as u64) }),
+        1 => Err(<ClErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_cl_decode_set"),
+    }
+}
+
+/// Calls `cl_encode_set` of the Vesper library `flux` (`vesper_flux_cl_encode_set`).
+pub fn cl_encode_set(width: u64, cells: &[i64], count: u64) -> Result<Vec<u8>, ClErr> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_cl_encode_set` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(cells, |view_cells| unsafe { vesper_flux_cl_encode_set(width as i64, view_cells, count as i64, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
+        1 => Err(<ClErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_cl_encode_set"),
+    }
 }
 
 /// Calls `cl_layout_uniform` of the Vesper library `flux` (`vesper_flux_cl_layout_uniform`).
