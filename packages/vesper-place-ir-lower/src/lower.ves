@@ -1654,6 +1654,22 @@ fn lower_conditional(
 // join, the failure arm returns), and the dead block `return` leaves behind
 // that jumps to the join with unit. The inliner's cost counts blocks and
 // instructions, so a different shape moves its thresholds.
+// The name Rust's `try_option::desugar` gives the payload of the early `?` at
+// this site (`$try<k>`, k counting the module's early tries), which the slot
+// name carries and the locals' name order sorts by; NONE32 when the site has
+// no count.
+const TRY_PAYLOAD_PREFIX: Str = "$try";
+
+fn early_try_name(inout l: L, ex: Ex) -> u32 {
+    if ex.c == 0 {
+        return NONE32;
+    }
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in TRY_PAYLOAD_PREFIX.as_bytes());
+    push_decimal(inout text, wrapping_sub(ex.c, 1));
+    intern_bytes(inout l, in text)
+}
+
 fn lower_early_try(inout l: L, ex: Ex, value: u32, result: u32) -> u32 {
     let option = intern(inout l.ctx, "Option");
     let has_error = l.ctx.types.name(result) != option;
@@ -1692,14 +1708,15 @@ fn lower_early_try(inout l: L, ex: Ex, value: u32, result: u32) -> u32 {
     let mark = l.alias_trail.len();
     l.cur_block = ok_block;
     restore(inout l, mark);
-    let ok_value = bind_try_payload(inout l, ex, value, ok, field, out_ty);
+    let source = early_try_name(inout l, ex);
+    let ok_value = bind_try_payload(inout l, ex, value, ok, field, out_ty, source);
     jump(inout l, l.cur_block, join, ok_value);
 
     l.cur_block = err_block;
     restore(inout l, mark);
     let payload = if has_error {
         let err_ty = l.ctx.types.arg(result, RESULT_ERROR_ARG);
-        bind_try_payload(inout l, ex, value, err, field, err_ty)
+        bind_try_payload(inout l, ex, value, err, field, err_ty, NONE32)
     } else {
         let bind_at = l.operands.len();
         put(inout l, w(value), Tag::Value);
@@ -1757,7 +1774,7 @@ fn lower_try(inout l: L, ex: Ex, value: u32, result: u32, early_return: bool) ->
     l.cur_block = err_block;
     let payload = if has_error {
         let err_ty = l.ctx.types.arg(result, RESULT_ERROR_ARG);
-        bind_try_payload(inout l, ex, value, err, field, err_ty)
+        bind_try_payload(inout l, ex, value, err, field, err_ty, NONE32)
     } else {
         NONE32
     };
@@ -1791,7 +1808,7 @@ fn lower_try(inout l: L, ex: Ex, value: u32, result: u32, early_return: bool) ->
 
     l.cur_block = ok_block;
     let ok_ty = type_at(inout l, ex.s0, ex.s1);
-    bind_try_payload(inout l, ex, value, ok, field, ok_ty)
+    bind_try_payload(inout l, ex, value, ok, field, ok_ty, NONE32)
 }
 
 fn try_pattern(inout l: L, ex: Ex, constructor: u32, field: u32, bind: u32) {
@@ -1835,10 +1852,11 @@ fn bind_try_payload(
     scrutinee: u32,
     constructor: u32,
     field: u32,
-    ty: u32
+    ty: u32,
+    source: u32
 ) -> u32 {
     let id = fresh(inout l);
-    let local = slot_name(inout l, "$slot", id, NONE32, "");
+    let local = slot_name(inout l, "$slot", id, source, "");
     set_local(inout l, local, ty);
     let bind_at = l.operands.len();
     put(inout l, w(scrutinee), Tag::Value);
@@ -3329,7 +3347,7 @@ fn checked_for_element(
         pattern(inout l, ex.a, elem_ty, true);
         let _bound = emit_at(inout l, Op::Bind, bind_at, pos, pos, unit_ty);
     } else {
-        let payload = bind_try_payload(inout l, ex, item, some, field, elem_ty);
+        let payload = bind_try_payload(inout l, ex, item, some, field, elem_ty, NONE32);
         bind_for_element(inout l, ex, payload, elem_ty);
     }
     let body = expr(inout l, ex.c);
@@ -3397,7 +3415,7 @@ fn lower_for_stream(inout l: L, ex: Ex, stream: OwnedStream) -> u32 {
     put(inout l, exhausted, Tag::Block);
     set_term(inout l, l.cur_block, Term::Match, match_at);
     l.cur_block = body;
-    let payload = bind_try_payload(inout l, ex, next, some, field, stream.item);
+    let payload = bind_try_payload(inout l, ex, next, some, field, stream.item, NONE32);
     for_body(inout l, ex, payload, stream.item, exit);
     jump(inout l, l.cur_block, header, NONE32);
     if stream.exhaust != NONE32 {
