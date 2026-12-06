@@ -489,7 +489,28 @@ impl Btf {
     }
 
     /// Id of the `FUNC` named `name`.
+    #[cfg(vesper_port)]
     pub fn func_id(&self, name: &str) -> Option<u32> {
+        let raw = self.by_name(name);
+        if raw.is_empty() {
+            return None;
+        }
+        let candidates: Vec<u64> = raw.iter().map(|&id| u64::from(id)).collect();
+        let mut out = [0u64; 1];
+        if crate::port::ffi::btf_func_id(&self.table, &self.index, &candidates, &mut out) {
+            Some(out[0] as u32)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(vesper_port))]
+    pub fn func_id(&self, name: &str) -> Option<u32> {
+        self.func_id_reference(name)
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    pub fn func_id_reference(&self, name: &str) -> Option<u32> {
         self.by_name(name)
             .iter()
             .copied()
@@ -1121,22 +1142,66 @@ pub fn host_modules(vmlinux: &Btf) -> Result<Vec<(String, Btf)>, BtfError> {
 /// immediate, as libbpf does for `__ksym` externs in vmlinux. The result
 /// is what `BPF_PROG_LOAD` takes (BTF object fd 0 = vmlinux).
 pub fn resolve_kfuncs(prog: &crate::Program, target: &Btf) -> Result<crate::Program, BtfError> {
+    const KFUNC_ERR_MISSING_SLOT: u64 = 1;
+    const KFUNC_ERR_NOT_KFUNC_CALL: u64 = 2;
     let mut out = prog.clone();
     for k in &prog.kfuncs {
         let id = target
             .func_id(&k.name)
             .ok_or_else(|| bad(format!("kfunc {} is not in the target BTF", k.name)))?;
-        let slot = out
-            .insns
-            .get_mut(k.slot)
-            .ok_or_else(|| bad(format!("kfunc {} at missing slot {}", k.name, k.slot)))?;
-        if slot.code != crate::insn::CALL || slot.src != crate::insn::pseudo::KFUNC_CALL {
-            return Err(bad(format!("slot {} is not a kfunc call", k.slot)));
+        let (in_bounds, code, src) = match out.insns.get(k.slot) {
+            Some(insn) => (true, insn.code, insn.src),
+            None => (false, 0, 0),
+        };
+        match resolve_kfunc_slot(in_bounds, code, src, id) {
+            0 => {
+                let slot = &mut out.insns[k.slot];
+                slot.imm = id as i32;
+                slot.off = 0;
+            }
+            KFUNC_ERR_MISSING_SLOT => {
+                return Err(bad(format!("kfunc {} at missing slot {}", k.name, k.slot)));
+            }
+            KFUNC_ERR_NOT_KFUNC_CALL => {
+                return Err(bad(format!("slot {} is not a kfunc call", k.slot)));
+            }
+            _ => return Err(bad("BTF id out of range")),
         }
-        slot.imm = i32::try_from(id).map_err(|_| bad("BTF id out of range"))?;
-        slot.off = 0;
     }
     Ok(out)
+}
+
+#[cfg(vesper_port)]
+fn resolve_kfunc_slot(in_bounds: bool, code: u8, src: u8, id: u32) -> u64 {
+    crate::port::ffi::btf_resolve_kfunc_slot(
+        in_bounds,
+        u64::from(code),
+        u64::from(src),
+        u64::from(id),
+    )
+}
+
+#[cfg(not(vesper_port))]
+fn resolve_kfunc_slot(in_bounds: bool, code: u8, src: u8, id: u32) -> u64 {
+    resolve_kfunc_slot_reference(in_bounds, code, src, id)
+}
+
+#[cfg(any(test, not(vesper_port)))]
+fn resolve_kfunc_slot_reference(in_bounds: bool, code: u8, src: u8, id: u32) -> u64 {
+    const KFUNC_OK: u64 = 0;
+    const KFUNC_ERR_MISSING_SLOT: u64 = 1;
+    const KFUNC_ERR_NOT_KFUNC_CALL: u64 = 2;
+    const KFUNC_ERR_ID_OUT_OF_RANGE: u64 = 3;
+    if !in_bounds {
+        return KFUNC_ERR_MISSING_SLOT;
+    }
+    if code != crate::insn::CALL || src != crate::insn::pseudo::KFUNC_CALL {
+        return KFUNC_ERR_NOT_KFUNC_CALL;
+    }
+    if i32::try_from(id).is_err() {
+        return KFUNC_ERR_ID_OUT_OF_RANGE;
+    }
+    KFUNC_OK
 }
 
 /// A `.BTF.ext` / `BPF_PROG_LOAD` func_info record (`struct
@@ -1494,6 +1559,109 @@ mod rd32_word_differential {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "btf::rd32+word port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+}
+
+#[cfg(all(test, vesper_port))]
+mod func_id_kfunc_slot_differential {
+    use super::*;
+
+    fn sample_btf() -> Btf {
+        let mut b = BtfBuilder::new();
+        let i32t = b.int("int", 4, true);
+        let proto = b.func_proto(i32t, &[("x", i32t)]);
+        let _ = b.func("helper_fn", proto, FUNC_GLOBAL);
+        Btf::parse(&b.finish()).unwrap()
+    }
+
+    #[test]
+    fn vesper_func_id_and_resolve_kfunc_slot_match_reference() {
+        let btf = sample_btf();
+        for name in ["int", "helper_fn", "missing"] {
+            assert_eq!(
+                btf.func_id(name),
+                btf.func_id_reference(name),
+                "name={name}"
+            );
+        }
+        for (in_bounds, code, src, id) in [
+            (false, 0u8, 0u8, 0u32),
+            (true, 0, crate::insn::pseudo::KFUNC_CALL, 1),
+            (true, crate::insn::CALL, 0, 1),
+            (true, crate::insn::CALL, crate::insn::pseudo::KFUNC_CALL, 1),
+            (
+                true,
+                crate::insn::CALL,
+                crate::insn::pseudo::KFUNC_CALL,
+                i32::MAX as u32,
+            ),
+            (
+                true,
+                crate::insn::CALL,
+                crate::insn::pseudo::KFUNC_CALL,
+                i32::MAX as u32 + 1,
+            ),
+        ] {
+            assert_eq!(
+                resolve_kfunc_slot(in_bounds, code, src, id),
+                resolve_kfunc_slot_reference(in_bounds, code, src, id),
+                "in_bounds={in_bounds}, code={code}, src={src}, id={id}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_func_id_and_kfunc_slot() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 20_000;
+        const EPOCHS: usize = 7;
+        let btf = sample_btf();
+        let time = |f: &mut dyn FnMut()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let mut port = || {
+            let _ = std::hint::black_box(btf.func_id("helper_fn"));
+            let _ = std::hint::black_box(resolve_kfunc_slot(
+                true,
+                crate::insn::CALL,
+                crate::insn::pseudo::KFUNC_CALL,
+                3,
+            ));
+        };
+        let mut rust = || {
+            let _ = std::hint::black_box(btf.func_id_reference("helper_fn"));
+            let _ = std::hint::black_box(resolve_kfunc_slot_reference(
+                true,
+                crate::insn::CALL,
+                crate::insn::pseudo::KFUNC_CALL,
+                3,
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (
+                time(&mut port),
+                time(&mut rust),
+                time(&mut rust),
+                time(&mut port),
+            );
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "btf::func_id+kfunc_slot port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]

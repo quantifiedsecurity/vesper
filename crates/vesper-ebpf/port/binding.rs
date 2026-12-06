@@ -1170,9 +1170,11 @@ unsafe extern "C" {
     fn vesper_ebpf_btf_ext_maps_from_btf(tab: *mut u64, idx: *mut u64, strs: *mut u64) -> i64;
     fn vesper_ebpf_btf_ext_pack_line(line: i64, col: i64, packed_out: *mut u64) -> i64;
     fn vesper_ebpf_btf_ext_parse(tab: *mut u64, idx: *mut u64, strs: *mut u64, ext: *mut u64, section: *mut u64) -> i64;
+    fn vesper_ebpf_btf_func_id(tab: *mut u64, idx: *mut u64, candidate_ids: *mut u64, out_id: *mut u64) -> i64;
     fn vesper_ebpf_btf_func_info_bytes(words: *mut u64) -> i64;
     fn vesper_ebpf_btf_parse(btf: *mut u64, split: i64, base_types: i64, base_strings: *mut u64) -> i64;
     fn vesper_ebpf_btf_rd32(b: *mut u64, at: i64, out_val: *mut u64) -> i64;
+    fn vesper_ebpf_btf_resolve_kfunc_slot(in_bounds: i64, code: i64, src: i64, id: i64) -> i64;
     fn vesper_ebpf_btf_size_of(tab: *mut u64, idx: *mut u64, id: i64, out_size: *mut u64) -> i64;
     fn vesper_ebpf_btf_skip_mods(tab: *mut u64, idx: *mut u64, id: i64) -> i64;
     fn vesper_ebpf_btf_subprog_starts(slots: *mut u64) -> i64;
@@ -1464,6 +1466,15 @@ pub fn btf_ext_parse(tab: &[u64], idx: &[u64], strs: &[u8], ext: &[u8], section:
     unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
 }
 
+/// Calls `btf_func_id` of the Vesper library `ebpf` (`vesper_ebpf_btf_func_id`).
+pub fn btf_func_id(tab: &[u64], idx: &[u64], candidate_ids: &[u64], out_id: &mut [u64]) -> bool {
+    // SAFETY: `vesper_ebpf_btf_func_id` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(tab, |view_tab| vesper_port_abi::with_slice(idx, |view_idx| vesper_port_abi::with_slice(candidate_ids, |view_candidate_ids| vesper_port_abi::with_slice_mut(out_id, |view_out_id| unsafe { vesper_ebpf_btf_func_id(view_tab, view_idx, view_candidate_ids, view_out_id) }))));
+    raw != 0
+}
+
 /// Calls `btf_func_info_bytes` of the Vesper library `ebpf` (`vesper_ebpf_btf_func_info_bytes`).
 pub fn btf_func_info_bytes(words: &[u64]) -> Vec<u8> {
     // SAFETY: `vesper_ebpf_btf_func_info_bytes` has exactly this signature in the export ABI; every
@@ -1489,6 +1500,15 @@ pub fn btf_rd32(b: &[u8], at: u64, out_val: &mut [u64]) -> bool {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(b, |view_b| vesper_port_abi::with_slice_mut(out_val, |view_out_val| unsafe { vesper_ebpf_btf_rd32(view_b, at as i64, view_out_val) }));
     raw != 0
+}
+
+/// Calls `btf_resolve_kfunc_slot` of the Vesper library `ebpf` (`vesper_ebpf_btf_resolve_kfunc_slot`).
+pub fn btf_resolve_kfunc_slot(in_bounds: bool, code: u64, src: u64, id: u64) -> u64 {
+    // SAFETY: `vesper_ebpf_btf_resolve_kfunc_slot` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ebpf_btf_resolve_kfunc_slot(in_bounds as i64, code as i64, src as i64, id as i64) };
+    raw as u64
 }
 
 /// Calls `btf_size_of` of the Vesper library `ebpf` (`vesper_ebpf_btf_size_of`).
