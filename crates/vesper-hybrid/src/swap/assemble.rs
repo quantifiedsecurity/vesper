@@ -18,7 +18,7 @@ use vesper::packages::{
 // The `ast` section reader of the parse swap.
 use super::parse::parse_words;
 
-use super::{Registry, Swap, env_off, on, open, stats};
+use super::{Registry, Swap, env_off, on, pass, stats};
 
 /// The layout version this reader understands (`assembled_format()` in
 /// packages/vesper-driver-front/src/assemble.ves).
@@ -566,14 +566,8 @@ impl DriverGraph {
 
 /// The flip-gate rows of this file's swaps (`swaps::on`).
 pub(super) const SWAPS: &[Swap] = &[
-    open(
-        "assemble",
-        "driver package assembly; 0 diffs; no flip-gate configuration",
-    ),
-    open(
-        "load",
-        "driver package graph read (#1986 slice 2); 0 diffs; no flip-gate configuration",
-    ),
+    pass("assemble", "driver-load", "#6223"),
+    pass("load", "driver-load", "#6223"),
 ];
 
 pub(super) fn register(_r: &mut Registry) {}
