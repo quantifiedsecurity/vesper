@@ -289,6 +289,22 @@ impl CoreKind {
     ];
 
     pub fn from_code(c: u32) -> Option<CoreKind> {
+        #[cfg(vesper_port)]
+        {
+            if crate::port::ffi::core_is_valid_kind(u64::from(c)) {
+                Some(Self::ALL[c as usize])
+            } else {
+                None
+            }
+        }
+        #[cfg(not(vesper_port))]
+        {
+            Self::from_code_reference(c)
+        }
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    pub fn from_code_reference(c: u32) -> Option<CoreKind> {
         Self::ALL.into_iter().find(|k| k.code() == c)
     }
 
@@ -1562,6 +1578,63 @@ mod types_match_differential {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "core::types_match port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+}
+
+#[cfg(all(test, vesper_port))]
+mod core_kind_from_code_differential {
+    use super::*;
+
+    #[test]
+    fn vesper_core_kind_from_code_matches_reference() {
+        for c in [0u32, 1, 6, 12, 13, 100, u32::MAX] {
+            assert_eq!(
+                CoreKind::from_code(c),
+                CoreKind::from_code_reference(c),
+                "c={c}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_core_kind_from_code() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 7;
+        let time = |f: &mut dyn FnMut()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let mut port = || {
+            let _ = std::hint::black_box(CoreKind::from_code(7));
+        };
+        let mut rust = || {
+            let _ = std::hint::black_box(CoreKind::from_code_reference(7));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (
+                time(&mut port),
+                time(&mut rust),
+                time(&mut rust),
+                time(&mut port),
+            );
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "core::CoreKind::from_code port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]

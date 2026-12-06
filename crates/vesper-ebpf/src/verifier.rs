@@ -3449,7 +3449,21 @@ enum Target {
     Stack { frame: u8, at: usize },
 }
 
+#[cfg(vesper_port)]
+#[allow(dead_code)]
 fn byte_mask(first: usize, n: usize) -> u8 {
+    crate::port::ffi::verifier_byte_mask(first as u64, n as u64) as u8
+}
+
+#[cfg(not(vesper_port))]
+#[allow(dead_code)]
+fn byte_mask(first: usize, n: usize) -> u8 {
+    byte_mask_reference(first, n)
+}
+
+#[cfg(any(test, not(vesper_port)))]
+#[allow(dead_code)]
+fn byte_mask_reference(first: usize, n: usize) -> u8 {
     let m: u16 = ((1u16 << n) - 1) << first;
     m as u8
 }
@@ -3609,6 +3623,65 @@ mod round_stack_differential {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "verifier::round_stack port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+}
+
+#[cfg(all(test, vesper_port))]
+mod byte_mask_differential {
+    use super::*;
+
+    #[test]
+    fn vesper_byte_mask_matches_reference() {
+        for first in 0usize..=8 {
+            for n in 0usize..=8 {
+                assert_eq!(
+                    byte_mask(first, n),
+                    byte_mask_reference(first, n),
+                    "first={first}, n={n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_byte_mask() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 7;
+        let time = |f: &mut dyn FnMut()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let mut port = || {
+            let _ = std::hint::black_box(byte_mask(2, 4));
+        };
+        let mut rust = || {
+            let _ = std::hint::black_box(byte_mask_reference(2, 4));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (
+                time(&mut port),
+                time(&mut rust),
+                time(&mut rust),
+                time(&mut port),
+            );
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "verifier::byte_mask port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
