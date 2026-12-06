@@ -12,6 +12,20 @@ use vesper::{
     ir::{self, Op, Terminator},
     parser,
 };
+
+#[path = "common/corpus_shard.rs"]
+mod corpus_shard;
+
+/// Bazel runs each of the five Lean checks below in a shard of its own
+/// (`test/generator_state_certificate` has five shards): the checks are
+/// numbered in file order and a shard keeps the ones whose number is its index
+/// modulo the shard count. Each process still runs one Lean at a time
+/// (`check_lean`), but the checks no longer queue behind each other, which took
+/// the target past 2600 s. Without the Bazel variables one run does them all.
+fn owned(number: usize) -> bool {
+    let shard = corpus_shard::Shard::from_environment();
+    number % shard.total == shard.index
+}
 const SOURCE: &str = r#"
 gen fn ticks(start: i64) -> i64 {
     let mut current: i64 = start;
@@ -98,6 +112,9 @@ fn changed(
 
 #[test]
 fn lean_validates_cyclic_generator_frame_phase_from_place_ir() {
+    if !owned(0) {
+        return;
+    }
     let p = lower(SOURCE);
     let mut lean = harness();
     for line in include_str!("../lean/GeneratorSourceExamples.lean")
@@ -195,6 +212,9 @@ example : phaseOK badIdle.2.2 = false := by decide
 
 #[test]
 fn lean_proves_compiled_cyclic_poll_traces_for_arbitrary_captures() {
+    if !owned(1) {
+        return;
+    }
     let p = lower(ALTERNATE);
     let mut lean = harness();
     artifact(&mut lean, "original", ALTERNATE, &p, true);
@@ -271,6 +291,9 @@ example : validForm original.1.kind emitted initialLabel fusedLabel = true := by
 
 #[test]
 fn lean_proves_compiled_cyclic_trace_with_a_mutable_scalar() {
+    if !owned(2) {
+        return;
+    }
     let p = lower(TALLY);
     let mut lean = harness();
     artifact(&mut lean, "original", TALLY, &p, true);
@@ -306,6 +329,9 @@ example : (match original.1.kind with | .tally 1 => true | _ => false) = true :=
 
 #[test]
 fn lean_proves_compiled_countdown_terminates_and_fuses() {
+    if !owned(3) {
+        return;
+    }
     let p = lower(COUNTDOWN);
     let mut lean = harness();
     artifact(&mut lean, "original", COUNTDOWN, &p, true);
@@ -360,6 +386,9 @@ fn source_certificate(source: &str, changed: Option<&str>) {
 
 #[test]
 fn lean_validates_surface_yields_against_lowered_control_flow() {
+    if !owned(4) {
+        return;
+    }
     const BRANCHED: &str = r#"
         gen fn sequence(enabled: bool, low: i64, high: i64) -> i64 {
             yield low;
