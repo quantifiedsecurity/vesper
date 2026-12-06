@@ -467,10 +467,11 @@ impl Asm {
             spec.local_value()?
         };
         let slot = self.slots.len();
-        match i32::try_from(v) {
-            Ok(i) => self.mov64(dst, i),
-            Err(_) => self.ld_imm64(dst, v),
-        };
+        if core_value_fits_i32(v) {
+            self.mov64(dst, v as i32);
+        } else {
+            self.ld_imm64(dst, v);
+        }
         self.core_relos.push(crate::core::CoreRelo { slot, spec });
         Ok(self)
     }
@@ -488,10 +489,13 @@ impl Asm {
     ) -> Result<&mut Self, crate::core::CoreError> {
         let slot = self.slots.len();
         let v = spec.local_value()?;
-        let off = i16::try_from(v).map_err(|_| crate::core::CoreError::BadInstruction {
-            slot,
-            detail: format!("local offset {v} does not fit 16 bits"),
-        })?;
+        if !core_offset_fits_i16(v) {
+            return Err(crate::core::CoreError::BadInstruction {
+                slot,
+                detail: format!("local offset {v} does not fit 16 bits"),
+            });
+        }
+        let off = v as i16;
         self.ldx(size, dst, src, off);
         self.core_relos.push(crate::core::CoreRelo { slot, spec });
         Ok(self)
@@ -749,6 +753,109 @@ mod resolve_fixups_differential {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "program::resolve_fixups port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+}
+
+#[cfg(vesper_port)]
+fn core_value_fits_i32(v: u64) -> bool {
+    crate::port::ffi::program_core_value_fits_i32(v)
+}
+
+#[cfg(not(vesper_port))]
+fn core_value_fits_i32(v: u64) -> bool {
+    core_value_fits_i32_reference(v)
+}
+
+#[cfg(any(test, not(vesper_port)))]
+fn core_value_fits_i32_reference(v: u64) -> bool {
+    i32::try_from(v).is_ok()
+}
+
+#[cfg(vesper_port)]
+fn core_offset_fits_i16(v: u64) -> bool {
+    crate::port::ffi::program_core_offset_fits_i16(v)
+}
+
+#[cfg(not(vesper_port))]
+fn core_offset_fits_i16(v: u64) -> bool {
+    core_offset_fits_i16_reference(v)
+}
+
+#[cfg(any(test, not(vesper_port)))]
+fn core_offset_fits_i16_reference(v: u64) -> bool {
+    i16::try_from(v).is_ok()
+}
+
+#[cfg(all(test, vesper_port))]
+mod core_range_differential {
+    use super::*;
+
+    #[test]
+    fn vesper_core_range_matches_reference() {
+        for v in [
+            0u64,
+            1,
+            i16::MAX as u64,
+            i16::MAX as u64 + 1,
+            i32::MAX as u64,
+            i32::MAX as u64 + 1,
+            u64::MAX,
+        ] {
+            assert_eq!(
+                core_value_fits_i32(v),
+                core_value_fits_i32_reference(v),
+                "v={v}"
+            );
+            assert_eq!(
+                core_offset_fits_i16(v),
+                core_offset_fits_i16_reference(v),
+                "v={v}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_core_range() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 7;
+        let time = |f: &mut dyn FnMut()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let mut port = || {
+            let _ = std::hint::black_box((core_value_fits_i32(1024), core_offset_fits_i16(64)));
+        };
+        let mut rust = || {
+            let _ = std::hint::black_box((
+                core_value_fits_i32_reference(1024),
+                core_offset_fits_i16_reference(64),
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (
+                time(&mut port),
+                time(&mut rust),
+                time(&mut rust),
+                time(&mut port),
+            );
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "program::core_range port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]

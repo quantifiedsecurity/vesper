@@ -1248,6 +1248,8 @@ unsafe extern "C" {
     fn vesper_ebpf_interp_task_comm(comm: *mut u64, out: *mut u64) -> i64;
     fn vesper_ebpf_mitigator_build(pps_threshold: i64, max_sources: i64, ring_bytes: i64, relocs_out: *mut u64, err_code: *mut u64) -> i64;
     fn vesper_ebpf_mitigator_reference_decision(result: *mut u64, packet: *mut u64, prior_count: *mut u64, threshold: i64) -> i64;
+    fn vesper_ebpf_program_core_offset_fits_i16(v: i64) -> i64;
+    fn vesper_ebpf_program_core_value_fits_i32(v: i64) -> i64;
     fn vesper_ebpf_program_has_packet(p: *mut u64) -> i64;
     fn vesper_ebpf_program_is_tracing(p: *mut u64) -> i64;
     fn vesper_ebpf_program_map_from_kernel_type(result: *mut u64, t: i64) -> i64;
@@ -2252,6 +2254,24 @@ pub fn mitigator_reference_decision(packet: &[u8], prior_count: Option<u64>, thr
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(packet, |view_packet| unsafe { vesper_ebpf_mitigator_reference_decision(result.as_mut_ptr(), view_packet, arg_prior_count.as_mut_ptr(), threshold as i64) });
     <crate::port::vesper__ebpf__mitigator__Decision as Abi>::get(&result[0..])
+}
+
+/// Calls `program_core_offset_fits_i16` of the Vesper library `ebpf` (`vesper_ebpf_program_core_offset_fits_i16`).
+pub fn program_core_offset_fits_i16(v: u64) -> bool {
+    // SAFETY: `vesper_ebpf_program_core_offset_fits_i16` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ebpf_program_core_offset_fits_i16(v as i64) };
+    raw != 0
+}
+
+/// Calls `program_core_value_fits_i32` of the Vesper library `ebpf` (`vesper_ebpf_program_core_value_fits_i32`).
+pub fn program_core_value_fits_i32(v: u64) -> bool {
+    // SAFETY: `vesper_ebpf_program_core_value_fits_i32` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ebpf_program_core_value_fits_i32(v as i64) };
+    raw != 0
 }
 
 /// Calls `program_has_packet` of the Vesper library `ebpf` (`vesper_ebpf_program_has_packet`).
