@@ -1,0 +1,180 @@
+// @vesper/forge-runner: Vesper port of vesper-forge-runner's pure-logic
+// validation, budget/work bounds, and record size helpers (part of #1411, #6097).
+//
+// @export abi 4 options
+
+const BYTE_LAST_C0_CONTROL: u8 = 31;
+const BYTE_DEL: u8 = 127;
+const UTF8_C2: u8 = 194;
+const UTF8_C1_FIRST: u8 = 128;
+const UTF8_C1_LAST: u8 = 159;
+
+const U64_MAX: u64 = 18446744073709551615;
+const WORK_PER_INVOCATION_BYTE: u64 = 3;
+const WORK_PER_RECORD_BYTE: u64 = 4;
+const WORK_PER_NODE: u64 = 2;
+
+fn str_byte(in s: Str, i: u64) -> u8 {
+    let bytes = s.as_bytes();
+    match bytes.try_get(i) {
+        Some(b) => b,
+        None => 0
+    }
+}
+
+fn is_control_at(in s: Str, i: u64) -> bool {
+    let b = str_byte(s, i);
+    if b <= BYTE_LAST_C0_CONTROL || b == BYTE_DEL {
+        return true;
+    }
+    if b == UTF8_C2 {
+        let next = str_byte(s, wrapping_add(i, 1));
+        return next >= UTF8_C1_FIRST && next <= UTF8_C1_LAST;
+    }
+    false
+}
+
+fn safe_mul_u64(a: u64, b: u64) -> Option[u64] {
+    if a == 0 || b == 0 {
+        return Some(0);
+    }
+    if a > U64_MAX / b {
+        return None;
+    }
+    Some(wrapping_mul(a, b))
+}
+
+fn safe_add_u64(a: u64, b: u64) -> Option[u64] {
+    if a > wrapping_sub(U64_MAX, b) {
+        return None;
+    }
+    Some(wrapping_add(a, b))
+}
+
+fn add_scaled_u64(acc: u64, count: u64, stride: u64) -> Option[u64] {
+    match safe_mul_u64(count, stride) {
+        Some(prod) => safe_add_u64(acc, prod),
+        None => None
+    }
+}
+
+// Mirrors MacroRequest::validate entry check (`!entry.is_empty() && entry.len() <= max && !any(is_control)`).
+pub fn forge_entry_valid(in entry: Str, max_entry_bytes: u64) -> bool {
+    let n = entry.len();
+    if n == 0 || n > max_entry_bytes {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i < n {
+        if is_control_at(entry, i) {
+            return false;
+        }
+        i = wrapping_add(i, 1);
+    }
+    true
+}
+
+// Mirrors `request::worst_case_record`. Writes exact size to `out_size[0]` and returns true,
+// or returns false on arithmetic overflow.
+pub fn forge_worst_case_record(
+    header_bytes: u64,
+    token_bytes: u64,
+    diag_bytes: u64,
+    scope_bytes: u64,
+    text_sections: u64,
+    stdio_streams: u64,
+    max_tokens: u64,
+    max_diagnostics: u64,
+    max_total_scopes: u64,
+    max_text_bytes: u64,
+    max_stdio_bytes: u64,
+    inout out_size: Slice[u64],
+) -> bool {
+    if out_size.len() < 1 {
+        return false;
+    }
+    let s1 = match add_scaled_u64(header_bytes, max_tokens, token_bytes) {
+        Some(v) => v,
+        None => return false
+    };
+    let s2 = match add_scaled_u64(s1, max_diagnostics, diag_bytes) {
+        Some(v) => v,
+        None => return false
+    };
+    let s3 = match add_scaled_u64(s2, max_total_scopes, scope_bytes) {
+        Some(v) => v,
+        None => return false
+    };
+    let s4 = match add_scaled_u64(s3, max_text_bytes, text_sections) {
+        Some(v) => v,
+        None => return false
+    };
+    let s5 = match add_scaled_u64(s4, max_stdio_bytes, stdio_streams) {
+        Some(v) => v,
+        None => return false
+    };
+    out_size.try_set(0, s5);
+    true
+}
+
+// Mirrors `RawRecord::encoded_len` in `record.rs`.
+pub fn forge_record_encoded_len(
+    header_bytes: u64,
+    token_bytes: u64,
+    diag_bytes: u64,
+    scope_bytes: u64,
+    n_tokens: u64,
+    n_diags: u64,
+    n_scopes: u64,
+    text_bytes: u64,
+    stdout_bytes: u64,
+    stderr_bytes: u64,
+) -> u64 {
+    let mut total = wrapping_add(header_bytes, wrapping_mul(n_tokens, token_bytes));
+    total = wrapping_add(total, wrapping_mul(n_diags, diag_bytes));
+    total = wrapping_add(total, wrapping_mul(n_scopes, scope_bytes));
+    total = wrapping_add(total, text_bytes);
+    total = wrapping_add(total, stdout_bytes);
+    wrapping_add(total, stderr_bytes)
+}
+
+// Mirrors `quote_record::preflight_work`.
+// Returns 0 = ok, 1 = arithmetic overflow (`Error::Length`), 2 = work budget exceeded (`Resource::Work`).
+pub fn forge_quote_preflight_work(bytes: u64, nodes: u64, max_work: u64) -> u8 {
+    let b_work = match safe_mul_u64(bytes, WORK_PER_RECORD_BYTE) {
+        Some(v) => v,
+        None => return 1
+    };
+    let n_work = match safe_mul_u64(nodes, WORK_PER_NODE) {
+        Some(v) => v,
+        None => return 1
+    };
+    let total = match safe_add_u64(b_work, n_work) {
+        Some(v) => v,
+        None => return 1
+    };
+    if total > max_work {
+        return 2;
+    }
+    0
+}
+
+// Mirrors `quote_key::canonical_invocation` budget check.
+// Returns 0 = ok, 1 = invocation budget exceeded, 2 = work budget exceeded.
+pub fn forge_quote_invocation_budget_ok(
+    len: u64,
+    max_invocation_bytes: u64,
+    max_work: u64,
+) -> u8 {
+    if len > max_invocation_bytes {
+        return 1;
+    }
+    let work = match safe_mul_u64(len, WORK_PER_INVOCATION_BYTE) {
+        Some(v) => v,
+        None => return 2
+    };
+    if work > max_work {
+        return 2;
+    }
+    0
+}

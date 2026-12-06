@@ -30,9 +30,6 @@ const DIAGNOSTIC_FIXED_BYTES: usize = TAG_BYTES + OPTIONAL_SPAN_BYTES + U32_BYTE
 /// Output item tags.
 const GENERATED_ITEM_TAG: u8 = 0;
 const INPUT_SLOT_ITEM_TAG: u8 = 1;
-/// Work charged before decoding, per record byte and per item or diagnostic.
-const WORK_PER_RECORD_BYTE: usize = 4;
-const WORK_PER_NODE: usize = 2;
 /// A stored record is always a successful outcome.
 const STORED_OUTCOME_FAILED: bool = false;
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -78,15 +75,15 @@ fn bound(n: usize, cap: usize, r: q::Resource) -> Result<(), Error> {
     }
 }
 fn preflight_work(bytes: usize, nodes: usize, limits: q::Limits) -> Result<(), Error> {
-    let n = bytes
-        .checked_mul(WORK_PER_RECORD_BYTE)
-        .and_then(|n| {
-            nodes
-                .checked_mul(WORK_PER_NODE)
-                .and_then(|v| n.checked_add(v))
-        })
-        .ok_or(Error::Length)?;
-    bound(n, limits.max_work, q::Resource::Work)
+    match crate::ported::binding::forge_quote_preflight_work(
+        bytes as u64,
+        nodes as u64,
+        limits.max_work as u64,
+    ) {
+        0 => Ok(()),
+        1 => Err(Error::Length),
+        _ => Err(q::Error::Budget(q::Resource::Work).into()),
+    }
 }
 fn copy(s: &str) -> Result<String, Error> {
     let mut out = String::new();

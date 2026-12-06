@@ -231,13 +231,18 @@ impl RawRecord {
         let text: usize = o.tokens.iter().map(|t| t.text.len()).sum::<usize>()
             + o.diagnostics.iter().map(|d| d.message.len()).sum::<usize>();
         let scopes: usize = o.tokens.iter().map(|t| t.scopes.len()).sum();
-        HEADER
-            + o.tokens.len() * TOKEN
-            + o.diagnostics.len() * DIAGNOSTIC
-            + scopes * SCOPE
-            + text
-            + self.stdout.len()
-            + self.stderr.len()
+        crate::ported::binding::forge_record_encoded_len(
+            HEADER as u64,
+            TOKEN as u64,
+            DIAGNOSTIC as u64,
+            SCOPE as u64,
+            o.tokens.len() as u64,
+            o.diagnostics.len() as u64,
+            scopes as u64,
+            text as u64,
+            self.stdout.len() as u64,
+            self.stderr.len() as u64,
+        ) as usize
     }
 
     /// Canonical encoding. Callers check [`Self::encoded_len`] against

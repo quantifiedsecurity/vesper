@@ -118,10 +118,7 @@ impl MacroRequest {
     /// validation, which the runner performs before any snapshot or cache
     /// lookup.
     pub fn validate(&self, caps: &RunnerLimits) -> Result<(), RequestError> {
-        if self.entry.is_empty()
-            || self.entry.len() > MAX_ENTRY_BYTES
-            || self.entry.chars().any(char::is_control)
-        {
+        if !crate::ported::binding::forge_entry_valid(&self.entry, MAX_ENTRY_BYTES as u64) {
             return Err(RequestError::BadEntry);
         }
         // Mirrors the sandbox's own `StepConfig` layout rules so that a request
@@ -223,12 +220,25 @@ fn is_prefix(a: &[&str], b: &[&str]) -> bool {
 
 fn worst_case_record(l: &RecordLimits) -> Option<usize> {
     let t = &l.transport;
-    HEADER
-        .checked_add(t.max_tokens.checked_mul(TOKEN)?)?
-        .checked_add(t.max_diagnostics.checked_mul(DIAGNOSTIC)?)?
-        .checked_add(t.max_total_scopes.checked_mul(SCOPE)?)?
-        .checked_add(t.max_text_bytes.checked_mul(TEXT_SECTIONS)?)?
-        .checked_add(l.max_stdio_bytes.checked_mul(STDIO_STREAMS)?)
+    let mut out = [0u64; 1];
+    if crate::ported::binding::forge_worst_case_record(
+        HEADER as u64,
+        TOKEN as u64,
+        DIAGNOSTIC as u64,
+        SCOPE as u64,
+        TEXT_SECTIONS as u64,
+        STDIO_STREAMS as u64,
+        t.max_tokens as u64,
+        t.max_diagnostics as u64,
+        t.max_total_scopes as u64,
+        t.max_text_bytes as u64,
+        l.max_stdio_bytes as u64,
+        &mut out,
+    ) {
+        usize::try_from(out[0]).ok()
+    } else {
+        None
+    }
 }
 
 /// Upper bounds a runner accepts for any request. They bound host
@@ -291,5 +301,219 @@ pub enum RequestError {
 impl std::fmt::Display for RequestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{self:?}")
+    }
+}
+
+#[cfg(test)]
+mod port_differential {
+    use super::*;
+    use crate::record::{DIAGNOSTIC, HEADER, SCOPE, STDIO_STREAMS, TEXT_SECTIONS, TOKEN};
+
+    fn entry_valid_ref(entry: &str) -> bool {
+        !entry.is_empty() && entry.len() <= MAX_ENTRY_BYTES && !entry.chars().any(char::is_control)
+    }
+
+    fn worst_case_record_ref(
+        max_tokens: usize,
+        max_diagnostics: usize,
+        max_total_scopes: usize,
+        max_text_bytes: usize,
+        max_stdio_bytes: usize,
+    ) -> Option<usize> {
+        HEADER
+            .checked_add(max_tokens.checked_mul(TOKEN)?)?
+            .checked_add(max_diagnostics.checked_mul(DIAGNOSTIC)?)?
+            .checked_add(max_total_scopes.checked_mul(SCOPE)?)?
+            .checked_add(max_text_bytes.checked_mul(TEXT_SECTIONS)?)?
+            .checked_add(max_stdio_bytes.checked_mul(STDIO_STREAMS)?)
+    }
+
+    #[test]
+    fn vesper_forge_runner_matches_rust_reference() {
+        let entries = [
+            "",
+            "expand",
+            "derive_builder_entry",
+            "bad\x00entry",
+            "bad\x7fentry",
+            "bad\u{0080}entry",
+            "bad\u{009f}entry",
+            "ok\u{00a0}entry",
+            &"a".repeat(MAX_ENTRY_BYTES),
+            &"a".repeat(MAX_ENTRY_BYTES + 1),
+        ];
+        for e in entries {
+            assert_eq!(
+                crate::ported::binding::forge_entry_valid(e, MAX_ENTRY_BYTES as u64),
+                entry_valid_ref(e),
+                "entry_valid mismatch for {e:?}"
+            );
+        }
+
+        let cases = [
+            (0usize, 0usize, 0usize, 0usize, 0usize),
+            (1 << 16, 256, 1 << 16, 1 << 20, 64 << 10),
+            (usize::MAX, 1, 1, 1, 1),
+            (1, usize::MAX, 1, 1, 1),
+        ];
+        for (mt, md, ms, mtx, msd) in cases {
+            let mut out = [0u64; 1];
+            let ok = crate::ported::binding::forge_worst_case_record(
+                HEADER as u64,
+                TOKEN as u64,
+                DIAGNOSTIC as u64,
+                SCOPE as u64,
+                TEXT_SECTIONS as u64,
+                STDIO_STREAMS as u64,
+                mt as u64,
+                md as u64,
+                ms as u64,
+                mtx as u64,
+                msd as u64,
+                &mut out,
+            );
+            let got = if ok {
+                usize::try_from(out[0]).ok()
+            } else {
+                None
+            };
+            assert_eq!(got, worst_case_record_ref(mt, md, ms, mtx, msd));
+        }
+
+        for (b, n, cap) in [
+            (0u64, 0u64, 0u64),
+            (100, 10, 420),
+            (100, 10, 419),
+            (u64::MAX / 4 + 1, 0, u64::MAX),
+            (u64::MAX / 4, 2, u64::MAX),
+        ] {
+            let expected = (b as usize)
+                .checked_mul(4)
+                .and_then(|bw| {
+                    (n as usize)
+                        .checked_mul(2)
+                        .and_then(|nw| bw.checked_add(nw))
+                })
+                .map_or(1u8, |t| if t > cap as usize { 2 } else { 0 });
+            assert_eq!(
+                crate::ported::binding::forge_quote_preflight_work(b, n, cap),
+                expected
+            );
+        }
+
+        for (len, max_inv, max_work) in [
+            (0u64, 0u64, 0u64),
+            (10, 10, 30),
+            (11, 10, 100),
+            (10, 10, 29),
+            (u64::MAX / 3 + 1, u64::MAX, u64::MAX),
+        ] {
+            let expected = if len > max_inv {
+                1u8
+            } else if len.checked_mul(3).is_none_or(|w| w > max_work) {
+                2u8
+            } else {
+                0u8
+            };
+            assert_eq!(
+                crate::ported::binding::forge_quote_invocation_budget_ok(len, max_inv, max_work),
+                expected
+            );
+        }
+
+        assert_eq!(
+            crate::ported::binding::forge_record_encoded_len(
+                HEADER as u64,
+                TOKEN as u64,
+                DIAGNOSTIC as u64,
+                SCOPE as u64,
+                3,
+                2,
+                5,
+                40,
+                12,
+                8,
+            ) as usize,
+            HEADER + 3 * TOKEN + 2 * DIAGNOSTIC + 5 * SCOPE + 40 + 12 + 8
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn abba_forge_runner_pure_logic() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let caps = RunnerLimits::default();
+        let entry = "derive_macro_entry";
+        let iters = 200_000usize;
+        let mut rust_ns = Vec::with_capacity(5);
+        let mut vesper_ns = Vec::with_capacity(5);
+        for round in 0..5 {
+            let mut out = [0u64; 1];
+            let rust_first = round % 2 == 0;
+            let run_rust = || {
+                let t0 = Instant::now();
+                let mut acc = 0usize;
+                for i in 0..iters {
+                    let ok = entry_valid_ref(black_box(entry));
+                    let w = worst_case_record_ref(
+                        black_box(caps.transport.max_tokens + (i & 7)),
+                        black_box(caps.transport.max_diagnostics),
+                        black_box(caps.transport.max_total_scopes),
+                        black_box(caps.transport.max_text_bytes),
+                        black_box(caps.max_stdio_bytes),
+                    )
+                    .unwrap_or(0);
+                    acc ^= (ok as usize) ^ w;
+                }
+                black_box(acc);
+                t0.elapsed().as_nanos()
+            };
+            let mut run_vesper = || {
+                let t0 = Instant::now();
+                let mut acc = 0u64;
+                for i in 0..iters {
+                    let ok = crate::ported::binding::forge_entry_valid(
+                        black_box(entry),
+                        MAX_ENTRY_BYTES as u64,
+                    );
+                    let w_ok = crate::ported::binding::forge_worst_case_record(
+                        HEADER as u64,
+                        TOKEN as u64,
+                        DIAGNOSTIC as u64,
+                        SCOPE as u64,
+                        TEXT_SECTIONS as u64,
+                        STDIO_STREAMS as u64,
+                        black_box((caps.transport.max_tokens + (i & 7)) as u64),
+                        black_box(caps.transport.max_diagnostics as u64),
+                        black_box(caps.transport.max_total_scopes as u64),
+                        black_box(caps.transport.max_text_bytes as u64),
+                        black_box(caps.max_stdio_bytes as u64),
+                        &mut out,
+                    );
+                    acc ^= (ok as u64) ^ (w_ok as u64) ^ out[0];
+                }
+                black_box(acc);
+                t0.elapsed().as_nanos()
+            };
+            if rust_first {
+                rust_ns.push(run_rust());
+                vesper_ns.push(run_vesper());
+            } else {
+                vesper_ns.push(run_vesper());
+                rust_ns.push(run_rust());
+            }
+        }
+        rust_ns.sort_unstable();
+        vesper_ns.sort_unstable();
+        let r_med = rust_ns[2] as f64;
+        let v_med = vesper_ns[2] as f64;
+        eprintln!(
+            "abba_forge_runner_pure_logic: vesper={:.2}ms rust={:.2}ms ratio={:.3}x",
+            v_med / 1e6,
+            r_med / 1e6,
+            v_med / r_med
+        );
     }
 }

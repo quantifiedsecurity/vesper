@@ -40,4 +40,8 @@ fn main() {
     );
     println!("cargo:rerun-if-env-changed={RUSTC}");
     println!("cargo:rerun-if-changed=build.rs");
+
+    vesper_port_harness::Port::new("forge_runner", "vesper")
+        .binding("port/binding.rs")
+        .build();
 }
