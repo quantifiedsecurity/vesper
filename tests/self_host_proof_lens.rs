@@ -14,6 +14,9 @@
 
 mod std_io_support;
 
+#[path = "common/corpus_shard.rs"]
+mod corpus_shard;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -610,10 +613,17 @@ fn check_scenario(port: &Port, s: &Scenario, report: &[u8], evaluator: bool) -> 
 
 #[test]
 fn proof_runs_match_rust() {
+    // Bazel runs one test per shard ("test/self_host_proof_lens" has three
+    // shards): the 53 fake-toolchain scenarios and the fixed reports, counted
+    // in that order, are dealt out by position. Without the Bazel variables
+    // one run does them all.
+    let shard = corpus_shard::Shard::from_environment();
     let port = port();
     let mut answers = 0;
     let mut runs = 0;
-    for s in scenarios() {
+    let all = scenarios();
+    let scenario_count = all.len();
+    for s in shard.keep(all) {
         answers += check_scenario(&port, &s, b"", true);
         runs += 1;
     }
@@ -623,6 +633,9 @@ fn proof_runs_match_rust() {
     // The evaluator (slow on a whole run) replays the first few reports;
     // the JIT pipelines replay all of them.
     for (i, report) in reports.iter().enumerate() {
+        if !shard.contains(scenario_count + i) {
+            continue;
+        }
         let leaked: &'static [u8] = Box::leak(report.clone().into_boxed_slice());
         let s = Scenario {
             name: "fixed report",
