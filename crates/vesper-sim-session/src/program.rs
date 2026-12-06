@@ -76,9 +76,7 @@ impl CheckedProgram {
     }
 }
 
+/// Lowercase hex SHA-256 of `bytes`, from the Vesper port.
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    crate::port::sha256(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    String::from_utf8(crate::port::sim_sha256_hex(bytes)).expect("hex digits are ASCII")
 }

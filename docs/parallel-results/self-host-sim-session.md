@@ -382,6 +382,35 @@ The transcript differential (12 fixtures blessed from Rust) still finds
 3.7x (2,656 vs 709 ns/op): the Rust build hashes with SHA-NI, so the WAL
 stays Rust by default.
 
+## Canonical JSON and the hex digests
+
+`port/src/json.ves` now computes the canonical JSON that the replay
+identity digests and the model payloads use (`scenario::canonical`). Rust
+passes the compact `serde_json::to_string` text in. The port sorts every
+object's members by decoded key, in Rust's `String` order (code points,
+with escapes and surrogate pairs decoded), and copies scalars verbatim.
+It refuses text that is not JSON and objects that repeat a key.
+`program::sha256_hex` and the three identity digests (`scenario_sha256`,
+`bindings_sha256`, `options_sha256`) also hash and hex-encode in Vesper,
+so no Rust is left on the path from scenario JSON to the identity digest.
+Building the JSON values themselves (`serde_json::to_value` of the
+scenario structs) is still Rust.
+
+The differential (`src/identity/port_differential.rs`) compares 5,000
+random values with the Rust `canonical` it replaced. Each value is also
+fed as text with shuffled members and random whitespace, and the four
+fixture scenarios are checked as their pretty-printed files. The other
+checks are refusals, surrogate-pair ordering, and 5,000 SHA-256 inputs
+against `sha2`. Divergent edit `"json"` (members keep input order) is
+caught by `canonical_json_matches_rust_reference`. The transcript
+differential still finds 0 differences.
+
+ABBA, release, aarch64 Linux, 40 rounds (`abba_canonical_json_and_sha256_hex`):
+
+```text
+canonical_json 1.382x [1.372, 1.393]; canonical_json_sha256 1.154x [1.148, 1.643]; sha256_hex 0.983x [0.983, 0.985]
+```
+
 ## What is left (later parts of #1342)
 
 - Hardware SHA-256 (gap 8), and building WAL frames at flush rather than
@@ -392,9 +421,10 @@ stays Rust by default.
   flows' event plumbing. The randomness (SplitMix64), the links and the
   wire codec are already in Vesper. The rest is orchestration around the
   driver, so it waits for SH6 lane 14 (#1409) to port `vesper-warp-umem`.
-- `model/mod.rs` process epochs, scenario validation, the canonical-JSON
-  identity digests and `value.rs`. These need a JSON value model on the
-  Vesper side, or the Rust side has to pass canonical strings in.
+- Scenario loading and validation (`scenario.rs`), the executable digest
+  framing and `compare` in `identity.rs`, and `value.rs`. The canonical
+  JSON and the identity digests are in Vesper now, with Rust passing the
+  compact JSON text in.
 - The session driver itself, which steps the compiler's reference evaluator.
   Since #2680 it does so through a long-lived `vesper sim-host` process
   (`src/sim_host.rs`), so the crate no longer links the compiler library;

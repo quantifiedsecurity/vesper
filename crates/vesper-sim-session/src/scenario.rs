@@ -1156,38 +1156,10 @@ fn supported(world: &World, ty: &Type) -> Result<(), String> {
     walk(world, ty, &mut BTreeSet::new())
 }
 
-/// Deterministic JSON with recursively sorted object keys.
+/// Deterministic JSON with recursively sorted object keys, computed by the
+/// Vesper port (port/src/json.ves) from the compact serde_json text.
 pub(crate) fn canonical(json: &Json) -> String {
-    fn write(json: &Json, out: &mut String) {
-        match json {
-            Json::Object(map) => {
-                out.push('{');
-                let mut keys: Vec<_> = map.keys().collect();
-                keys.sort();
-                for (i, key) in keys.into_iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    out.push_str(&Json::String(key.clone()).to_string());
-                    out.push(':');
-                    write(&map[key], out);
-                }
-                out.push('}');
-            }
-            Json::Array(items) => {
-                out.push('[');
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    write(item, out);
-                }
-                out.push(']');
-            }
-            other => out.push_str(&other.to_string()),
-        }
-    }
-    let mut out = String::new();
-    write(json, &mut out);
-    out
+    let (is_json, bytes) = crate::port::sim_canonical_json(&json.to_string());
+    assert!(is_json, "serde_json writes JSON with unique object keys");
+    String::from_utf8(bytes).expect("canonical JSON reorders whole members of UTF-8 text")
 }

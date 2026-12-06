@@ -95,4 +95,6 @@ const DIVERGENT_EDITS: &[(&str, &str, &str)] = &[
         "    wrapping_add(in_flight, egress_in_flight) < max_in_flight",
         "    false",
     ),
+    // json: object members keep their input order instead of key order.
+    ("json", "        if c == KEY_LESS {", "        if true {"),
 ];

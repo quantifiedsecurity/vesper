@@ -850,6 +850,8 @@ unsafe extern "C" {
     fn vesper_sim_scan_result_valid_bytes(s: *mut u64) -> i64;
     fn vesper_sim_sha256(bytes: *mut u64) -> i64;
     fn vesper_sim_short_header(first_byte: i64, dcid: i64, pkt_num: i64) -> i64;
+    fn vesper_sim_sim_canonical_json(result: *mut u64, text: *mut u64) -> i64;
+    fn vesper_sim_sim_canonical_json_sha256_hex(result: *mut u64, text: *mut u64) -> i64;
     fn vesper_sim_sim_failure_table_clone(result: *mut u64, t: *mut u64) -> i64;
     fn vesper_sim_sim_failure_table_new(result: *mut u64, rules: *mut u64) -> i64;
     fn vesper_sim_sim_failure_table_next(result: *mut u64, t: *mut u64, target_id: i64, op: i64) -> i64;
@@ -861,6 +863,7 @@ unsafe extern "C" {
     fn vesper_sim_sim_process_table_len(t: *mut u64) -> i64;
     fn vesper_sim_sim_process_table_new(result: *mut u64, n: i64, max_epochs: i64) -> i64;
     fn vesper_sim_sim_process_table_restart(result: *mut u64, t: *mut u64, p: i64) -> i64;
+    fn vesper_sim_sim_sha256_hex(bytes: *mut u64) -> i64;
     fn vesper_sim_sim_umem_hex(bytes: *mut u64) -> i64;
     fn vesper_sim_sim_validate_log_bounds(max_records: i64, max_bytes: i64, max_record_bytes: i64) -> i64;
     fn vesper_sim_sim_validate_model_bounds(max_events: i64, max_epochs: i64, max_instances: i64, n_processes: i64, n_logs: i64, n_networks: i64, n_faults: i64, n_failures: i64) -> i64;
@@ -1297,6 +1300,26 @@ pub fn short_header(first_byte: u8, dcid: u64, pkt_num: u64) -> Vec<u8> {
     unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
 }
 
+/// Calls `sim_canonical_json` of the Vesper library `sim` (`vesper_sim_sim_canonical_json`).
+pub fn sim_canonical_json(text: &str) -> (bool, Vec<u8>) {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_sim_sim_canonical_json` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(text, |view_text| unsafe { vesper_sim_sim_canonical_json(result.as_mut_ptr(), view_text) });
+    (<bool as Abi>::get(&result[0..]), unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, result[1]) })
+}
+
+/// Calls `sim_canonical_json_sha256_hex` of the Vesper library `sim` (`vesper_sim_sim_canonical_json_sha256_hex`).
+pub fn sim_canonical_json_sha256_hex(text: &str) -> (bool, Vec<u8>) {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_sim_sim_canonical_json_sha256_hex` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(text, |view_text| unsafe { vesper_sim_sim_canonical_json_sha256_hex(result.as_mut_ptr(), view_text) });
+    (<bool as Abi>::get(&result[0..]), unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, result[1]) })
+}
+
 /// Calls `sim_failure_table_clone` of the Vesper library `sim` (`vesper_sim_sim_failure_table_clone`).
 pub fn sim_failure_table_clone(t: &vesper__sim_2session__failure__FailureTable) -> vesper__sim_2session__failure__FailureTable {
     let mut result = [0u64; 3];
@@ -1407,6 +1430,15 @@ pub fn sim_process_table_restart(t: &mut vesper__sim_2session__process__ProcessT
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_sim_sim_process_table_restart(result.as_mut_ptr(), t.words.as_mut_ptr(), p as i64) };
     <(u8, u64) as Abi>::get(&result[0..])
+}
+
+/// Calls `sim_sha256_hex` of the Vesper library `sim` (`vesper_sim_sim_sha256_hex`).
+pub fn sim_sha256_hex(bytes: &[u8]) -> Vec<u8> {
+    // SAFETY: `vesper_sim_sim_sha256_hex` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_sim_sim_sha256_hex(view_bytes) });
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
 }
 
 /// Calls `sim_umem_hex` of the Vesper library `sim` (`vesper_sim_sim_umem_hex`).

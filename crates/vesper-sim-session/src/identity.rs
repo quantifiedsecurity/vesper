@@ -2,11 +2,11 @@
 use crate::{
     model::{MODEL_SEMANTICS, WARP_MODEL_SEMANTICS},
     program::{CheckedProgram, sha256_hex},
-    scenario::{Plan, canonical, param_name},
+    scenario::{Plan, param_name},
     value::type_name,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value as Json, json};
 use std::sync::OnceLock;
 
 /// Bumped whenever the adapter changes how source operations map to SimPulse
@@ -72,9 +72,9 @@ impl ExecutionIdentity {
             }
             .into(),
             source_sha256: program.source_sha256().into(),
-            scenario_sha256: sha256_hex(canonical(&scenario_json).as_bytes()),
-            bindings_sha256: sha256_hex(canonical(&json!(bindings)).as_bytes()),
-            options_sha256: sha256_hex(canonical(&options).as_bytes()),
+            scenario_sha256: canonical_sha256(&scenario_json),
+            bindings_sha256: canonical_sha256(&json!(bindings)),
+            options_sha256: canonical_sha256(&options),
             seed: scenario.seed,
         })
     }
@@ -130,6 +130,14 @@ impl ExecutionIdentity {
         }
         Ok(())
     }
+}
+
+/// Lowercase hex SHA-256 of the canonical form of `json`
+/// ([`crate::scenario::canonical`]), from the Vesper port in one call.
+fn canonical_sha256(json: &Json) -> String {
+    let (is_json, hex) = crate::port::sim_canonical_json_sha256_hex(&json.to_string());
+    assert!(is_json, "serde_json writes JSON with unique object keys");
+    String::from_utf8(hex).expect("hex digits are ASCII")
 }
 
 /// Bytes per piece of [`file_digest`], hashed on its own thread.
@@ -190,3 +198,6 @@ pub(crate) fn prefetch_executable_sha256() {
         });
     });
 }
+
+#[cfg(test)]
+mod port_differential;

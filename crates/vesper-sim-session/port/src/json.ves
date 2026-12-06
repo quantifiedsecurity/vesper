@@ -1,0 +1,489 @@
+// Canonical JSON (src/scenario.rs `canonical`): the replay identity
+// digests and the model payloads hash or compare this form. It is the
+// compact text with every object's members sorted by key, compared as
+// decoded strings (Rust's `String` order: UTF-8 bytes, which is code point
+// order).
+//
+// The input is compact JSON as `serde_json::to_string` writes it. Scalars
+// are copied verbatim, so numbers and strings keep serde_json's spelling;
+// whitespace between tokens is skipped. Text that is not JSON, or an object
+// with a repeated key, is refused (serde_json never writes either).
+
+// Returned in place of a position when the text is not canonical-able JSON.
+const NOT_JSON: u64 = 18446744073709551615;
+
+const QUOTE: u8 = 0x22;
+const BACKSLASH: u8 = 0x5c;
+const SLASH: u8 = 0x2f;
+const OPEN_BRACE: u8 = 0x7b;
+const CLOSE_BRACE: u8 = 0x7d;
+const OPEN_BRACKET: u8 = 0x5b;
+const CLOSE_BRACKET: u8 = 0x5d;
+const COMMA: u8 = 0x2c;
+const COLON: u8 = 0x3a;
+const MINUS: u8 = 0x2d;
+const PLUS: u8 = 0x2b;
+const DOT: u8 = 0x2e;
+const SPACE: u8 = 0x20;
+const TAB: u8 = 0x09;
+const NEWLINE: u8 = 0x0a;
+const CARRIAGE_RETURN: u8 = 0x0d;
+const DIGIT_ZERO: u8 = 0x30;
+const DIGIT_NINE: u8 = 0x39;
+const UPPER_A: u8 = 0x41;
+const UPPER_E: u8 = 0x45;
+const UPPER_F: u8 = 0x46;
+const LOWER_A: u8 = 0x61;
+const LOWER_B: u8 = 0x62;
+const LOWER_E: u8 = 0x65;
+const LOWER_F: u8 = 0x66;
+const LOWER_N: u8 = 0x6e;
+const LOWER_R: u8 = 0x72;
+const LOWER_T: u8 = 0x74;
+const LOWER_U: u8 = 0x75;
+// The characters the short escapes `\b \f \n \r \t` stand for.
+const BACKSPACE: u32 = 0x08;
+const FORM_FEED: u32 = 0x0c;
+// Bytes below this are control characters, which a JSON string escapes.
+const CONTROL_LIMIT: u8 = 0x20;
+// Digit values of the hex letters `a`-`f` start at ten.
+const HEX_LETTER_VALUE: u8 = 10;
+// A short escape such as `\n` is two bytes.
+const SHORT_ESCAPE_BYTES: u64 = 2;
+// `\uXXXX`: the escape's length, and where its four digits start.
+const UNICODE_ESCAPE_BYTES: u64 = 6;
+const UNICODE_DIGITS_AT: u64 = 2;
+const HEX_DIGITS: u64 = 4;
+const HEX_DIGIT_BITS: u32 = 4;
+// UTF-16 surrogates: a high one (D800-DBFF) then a low one (DC00-DFFF)
+// stand for one code point above U+FFFF.
+const HIGH_SURROGATE_FIRST: u32 = 0xd800;
+const LOW_SURROGATE_FIRST: u32 = 0xdc00;
+const LOW_SURROGATE_END: u32 = 0xe000;
+const SURROGATE_PAYLOAD_BITS: u32 = 10;
+const SUPPLEMENTARY_FIRST: u32 = 0x10000;
+// UTF-8 lead bytes: below 0x80 is ASCII, below 0xe0 starts two bytes,
+// below 0xf0 three, otherwise four. Each continuation carries six bits.
+const UTF8_TWO_FIRST: u8 = 0x80;
+const UTF8_THREE_FIRST: u8 = 0xe0;
+const UTF8_FOUR_FIRST: u8 = 0xf0;
+const UTF8_TWO_LEAD_MASK: u8 = 0x1f;
+const UTF8_THREE_LEAD_MASK: u8 = 0x0f;
+const UTF8_FOUR_LEAD_MASK: u8 = 0x07;
+const UTF8_CONTINUATION_MASK: u8 = 0x3f;
+const UTF8_CONTINUATION_BITS: u32 = 6;
+const UTF8_TWO_BYTES: u64 = 2;
+const UTF8_THREE_BYTES: u64 = 3;
+const UTF8_FOUR_BYTES: u64 = 4;
+// An object member in `canon_object`: key start and end in the text, then
+// value start and end in the canonical value buffer.
+const MEMBER_WORDS: u64 = 4;
+const MEMBER_KEY_END: u64 = 1;
+const MEMBER_VALUE_START: u64 = 2;
+const MEMBER_VALUE_END: u64 = 3;
+// `compare_keys` results.
+const KEY_LESS: u8 = 0;
+const KEY_EQUAL: u8 = 1;
+const KEY_GREATER: u8 = 2;
+
+fn byte(in t: Slice[u8], i: u64) -> u8 {
+    match t.try_get(i) {
+        Option::Some(b) => b,
+        Option::None => 0,
+    }
+}
+
+fn word(in s: ChunkSeq[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= DIGIT_ZERO && b <= DIGIT_NINE
+}
+
+fn is_whitespace(b: u8) -> bool {
+    b == SPACE || b == TAB || b == NEWLINE || b == CARRIAGE_RETURN
+}
+
+fn skip_whitespace(in t: Slice[u8], i: u64) -> u64 {
+    let mut j = i;
+    loop {
+        if j >= t.len() || !is_whitespace(byte(in t, j)) {
+            return j;
+        }
+        j = wrapping_add(j, 1);
+    }
+}
+
+// The value of a hex digit, or None.
+fn hex_value(b: u8) -> Option[u8] {
+    if is_digit(b) {
+        Option::Some(wrapping_sub(b, DIGIT_ZERO))
+    } else if b >= LOWER_A && b <= LOWER_F {
+        Option::Some(wrapping_add(wrapping_sub(b, LOWER_A), HEX_LETTER_VALUE))
+    } else if b >= UPPER_A && b <= UPPER_F {
+        Option::Some(wrapping_add(wrapping_sub(b, UPPER_A), HEX_LETTER_VALUE))
+    } else {
+        Option::None
+    }
+}
+
+// The four hex digits at `i`, or None.
+fn hex4(in t: Slice[u8], i: u64) -> Option[u32] {
+    let mut v: u32 = 0;
+    for k in 0..HEX_DIGITS {
+        match hex_value(byte(in t, wrapping_add(i, k))) {
+            Option::Some(d) => {
+                v = (v << HEX_DIGIT_BITS) | widen_u32(d);
+            },
+            Option::None => return Option::None,
+        }
+    }
+    Option::Some(v)
+}
+
+// The position after the string whose opening quote is at `i`, or
+// NOT_JSON when it is unterminated or holds a raw control character or a
+// bad escape.
+fn string_end(in t: Slice[u8], i: u64) -> u64 {
+    let n = t.len();
+    let mut j = wrapping_add(i, 1);
+    loop {
+        if j >= n {
+            return NOT_JSON;
+        }
+        let b = byte(in t, j);
+        if b == QUOTE {
+            return wrapping_add(j, 1);
+        }
+        if b < CONTROL_LIMIT {
+            return NOT_JSON;
+        }
+        if b != BACKSLASH {
+            j = wrapping_add(j, 1);
+            continue;
+        }
+        let e = byte(in t, wrapping_add(j, 1));
+        if e == LOWER_U {
+            if hex4(in t, wrapping_add(j, UNICODE_DIGITS_AT)).is_none() {
+                return NOT_JSON;
+            }
+            j = wrapping_add(j, UNICODE_ESCAPE_BYTES);
+        } else if e == QUOTE
+            || e == BACKSLASH
+            || e == SLASH
+            || e == LOWER_B
+            || e == LOWER_F
+            || e == LOWER_N
+            || e == LOWER_R
+            || e == LOWER_T
+        {
+            j = wrapping_add(j, SHORT_ESCAPE_BYTES);
+        } else {
+            return NOT_JSON;
+        }
+    }
+}
+
+// The position after `word` at `i`, or NOT_JSON.
+fn literal_end(in t: Slice[u8], i: u64, in word: Str) -> u64 {
+    let w = word.as_bytes();
+    let end = wrapping_add(i, w.len());
+    if end > t.len() || !t[i..end].eq(in w) {
+        NOT_JSON
+    } else {
+        end
+    }
+}
+
+// The position after the number, `true`, `false` or `null` at `i`, or
+// NOT_JSON. A number is kept as written, so only its characters are
+// checked.
+fn scalar_end(in t: Slice[u8], i: u64) -> u64 {
+    let b = byte(in t, i);
+    if b == LOWER_T {
+        return literal_end(in t, i, in "true");
+    }
+    if b == LOWER_F {
+        return literal_end(in t, i, in "false");
+    }
+    if b == LOWER_N {
+        return literal_end(in t, i, in "null");
+    }
+    if b != MINUS && !is_digit(b) {
+        return NOT_JSON;
+    }
+    let mut j = wrapping_add(i, 1);
+    loop {
+        if j >= t.len() {
+            return j;
+        }
+        let c = byte(in t, j);
+        if !is_digit(c) && c != DOT && c != LOWER_E && c != UPPER_E && c != PLUS && c != MINUS {
+            return j;
+        }
+        j = wrapping_add(j, 1);
+    }
+}
+
+// The code point of the UTF-8 sequence led by `b0` at `i`, and the
+// position after it. The text is a Rust `&str`, so the sequence is whole.
+fn utf8_code_point(in t: Slice[u8], i: u64, b0: u8) -> (u32, u64) {
+    let (width, lead): (u64, u8) = if b0 < UTF8_TWO_FIRST {
+        (1, b0)
+    } else if b0 < UTF8_THREE_FIRST {
+        (UTF8_TWO_BYTES, b0 & UTF8_TWO_LEAD_MASK)
+    } else if b0 < UTF8_FOUR_FIRST {
+        (UTF8_THREE_BYTES, b0 & UTF8_THREE_LEAD_MASK)
+    } else {
+        (UTF8_FOUR_BYTES, b0 & UTF8_FOUR_LEAD_MASK)
+    };
+    let mut cp = widen_u32(lead);
+    for k in 1..width {
+        let c = byte(in t, wrapping_add(i, k)) & UTF8_CONTINUATION_MASK;
+        cp = (cp << UTF8_CONTINUATION_BITS) | widen_u32(c);
+    }
+    (cp, wrapping_add(i, width))
+}
+
+// The code point a short escape `\e` stands for (`string_end` has checked
+// `e`).
+fn short_escape(e: u8) -> u32 {
+    if e == LOWER_B {
+        BACKSPACE
+    } else if e == LOWER_F {
+        FORM_FEED
+    } else if e == LOWER_N {
+        widen_u32(NEWLINE)
+    } else if e == LOWER_R {
+        widen_u32(CARRIAGE_RETURN)
+    } else if e == LOWER_T {
+        widen_u32(TAB)
+    } else {
+        widen_u32(e)
+    }
+}
+
+// The next code point of a checked string body at `i`, escapes decoded,
+// and the position after it. A surrogate pair is one code point; a lone
+// surrogate stands for itself.
+fn next_code_point(in t: Slice[u8], i: u64) -> (u32, u64) {
+    let b = byte(in t, i);
+    if b != BACKSLASH {
+        return utf8_code_point(in t, i, b);
+    }
+    let e = byte(in t, wrapping_add(i, 1));
+    if e != LOWER_U {
+        return (short_escape(e), wrapping_add(i, SHORT_ESCAPE_BYTES));
+    }
+    let high = hex4(in t, wrapping_add(i, UNICODE_DIGITS_AT)).unwrap_or(0);
+    let next = wrapping_add(i, UNICODE_ESCAPE_BYTES);
+    if high < HIGH_SURROGATE_FIRST
+        || high >= LOW_SURROGATE_FIRST
+        || byte(in t, next) != BACKSLASH
+        || byte(in t, wrapping_add(next, 1)) != LOWER_U
+    {
+        return (high, next);
+    }
+    let low = hex4(in t, wrapping_add(next, UNICODE_DIGITS_AT)).unwrap_or(0);
+    if low < LOW_SURROGATE_FIRST || low >= LOW_SURROGATE_END {
+        return (high, next);
+    }
+    let cp = wrapping_add(
+        SUPPLEMENTARY_FIRST,
+        (wrapping_sub(high, HIGH_SURROGATE_FIRST) << SURROGATE_PAYLOAD_BITS)
+            | wrapping_sub(low, LOW_SURROGATE_FIRST)
+    );
+    (cp, wrapping_add(next, UNICODE_ESCAPE_BYTES))
+}
+
+// Order members `a` and `b` of `members` by their decoded keys.
+fn compare_keys(in t: Slice[u8], in members: ChunkSeq[u64], a: u64, b: u64) -> u8 {
+    let a_at = wrapping_mul(a, MEMBER_WORDS);
+    let b_at = wrapping_mul(b, MEMBER_WORDS);
+    // Inside the quotes.
+    let mut i = wrapping_add(word(in members, a_at), 1);
+    let mut j = wrapping_add(word(in members, b_at), 1);
+    let i_end = wrapping_sub(word(in members, wrapping_add(a_at, MEMBER_KEY_END)), 1);
+    let j_end = wrapping_sub(word(in members, wrapping_add(b_at, MEMBER_KEY_END)), 1);
+    loop {
+        if i >= i_end || j >= j_end {
+            return if i < i_end {
+                KEY_GREATER
+            } else if j < j_end {
+                KEY_LESS
+            } else {
+                KEY_EQUAL
+            };
+        }
+        let (x, ni) = next_code_point(in t, i);
+        let (y, nj) = next_code_point(in t, j);
+        if x != y {
+            return if x < y { KEY_LESS } else { KEY_GREATER };
+        }
+        i = ni;
+        j = nj;
+    }
+}
+
+// Append the canonical form of the value at `i` (after any whitespace) to
+// `out`; the position after the value, or NOT_JSON.
+fn canon_value(in t: Slice[u8], i: u64, inout r#out: ChunkSeq[u8]) -> u64 {
+    let start = skip_whitespace(in t, i);
+    if start >= t.len() {
+        return NOT_JSON;
+    }
+    let b = byte(in t, start);
+    if b == OPEN_BRACE {
+        return canon_object(in t, start, inout r#out);
+    }
+    if b == OPEN_BRACKET {
+        return canon_array(in t, start, inout r#out);
+    }
+    let end = if b == QUOTE {
+        string_end(in t, start)
+    } else {
+        scalar_end(in t, start)
+    };
+    if end != NOT_JSON {
+        r#out.extend(in t[start..end]);
+    }
+    end
+}
+
+fn canon_array(in t: Slice[u8], open: u64, inout r#out: ChunkSeq[u8]) -> u64 {
+    r#out.push(OPEN_BRACKET);
+    let mut i = skip_whitespace(in t, wrapping_add(open, 1));
+    if byte(in t, i) == CLOSE_BRACKET {
+        r#out.push(CLOSE_BRACKET);
+        return wrapping_add(i, 1);
+    }
+    loop {
+        i = canon_value(in t, i, inout r#out);
+        if i == NOT_JSON {
+            return NOT_JSON;
+        }
+        i = skip_whitespace(in t, i);
+        let b = byte(in t, i);
+        if b == CLOSE_BRACKET {
+            r#out.push(CLOSE_BRACKET);
+            return wrapping_add(i, 1);
+        }
+        if b != COMMA {
+            return NOT_JSON;
+        }
+        r#out.push(COMMA);
+        i = wrapping_add(i, 1);
+    }
+}
+
+// Insert member `m` into `order`, which is sorted by key; false when its
+// key repeats one already there.
+fn insert_member(
+    in t: Slice[u8],
+    in members: ChunkSeq[u64],
+    inout order: ChunkSeq[u64],
+    m: u64
+) -> bool {
+    let mut j = order.len();
+    order.push(m);
+    loop {
+        if j == 0 {
+            break;
+        }
+        let prev = word(in order, wrapping_sub(j, 1));
+        let c = compare_keys(in t, in members, prev, m);
+        if c == KEY_EQUAL {
+            return false;
+        }
+        if c == KEY_LESS {
+            break;
+        }
+        let _ = order.try_set(j, prev);
+        j = wrapping_sub(j, 1);
+    }
+    let _ = order.try_set(j, m);
+    true
+}
+
+fn canon_object(in t: Slice[u8], open: u64, inout r#out: ChunkSeq[u8]) -> u64 {
+    let mut i = skip_whitespace(in t, wrapping_add(open, 1));
+    if byte(in t, i) == CLOSE_BRACE {
+        r#out.push(OPEN_BRACE);
+        r#out.push(CLOSE_BRACE);
+        return wrapping_add(i, 1);
+    }
+    // Each member's canonical value goes to `values` first, so that the
+    // members can be written in key order.
+    let mut members: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut values: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    loop {
+        if byte(in t, i) != QUOTE {
+            return NOT_JSON;
+        }
+        let key_end = string_end(in t, i);
+        if key_end == NOT_JSON {
+            return NOT_JSON;
+        }
+        let colon = skip_whitespace(in t, key_end);
+        if byte(in t, colon) != COLON {
+            return NOT_JSON;
+        }
+        let value_start = values.len();
+        let after = canon_value(in t, wrapping_add(colon, 1), inout values);
+        if after == NOT_JSON {
+            return NOT_JSON;
+        }
+        members.push(i);
+        members.push(key_end);
+        members.push(value_start);
+        members.push(values.len());
+        i = skip_whitespace(in t, after);
+        let b = byte(in t, i);
+        if b == CLOSE_BRACE {
+            break;
+        }
+        if b != COMMA {
+            return NOT_JSON;
+        }
+        i = skip_whitespace(in t, wrapping_add(i, 1));
+    }
+    let count = members.len() / MEMBER_WORDS;
+    let mut order: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
+    for m in 0..count {
+        if !insert_member(in t, in members, inout order, m) {
+            return NOT_JSON;
+        }
+    }
+    r#out.push(OPEN_BRACE);
+    for k in 0..count {
+        if k != 0 {
+            r#out.push(COMMA);
+        }
+        let at = wrapping_mul(word(in order, k), MEMBER_WORDS);
+        let key_start = word(in members, at);
+        let key_end = word(in members, wrapping_add(at, MEMBER_KEY_END));
+        let value_start = word(in members, wrapping_add(at, MEMBER_VALUE_START));
+        let value_end = word(in members, wrapping_add(at, MEMBER_VALUE_END));
+        r#out.extend(in t[key_start..key_end]);
+        r#out.push(COLON);
+        r#out.extend(in values[value_start..value_end]);
+    }
+    r#out.push(CLOSE_BRACE);
+    wrapping_add(i, 1)
+}
+
+// The canonical form of the JSON `text`, or None when `text` is not one
+// JSON value (with optional surrounding whitespace) or repeats a key.
+pub fn canonical_json(in text: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](text.len());
+    let end = canon_value(in text, 0, inout r#out);
+    if end == NOT_JSON || skip_whitespace(in text, end) != text.len() {
+        Option::None
+    } else {
+        Option::Some(r#out)
+    }
+}
