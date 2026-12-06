@@ -42,13 +42,17 @@ const HEX_RADIX: u64 = 16;
 const DECIMAL_RADIX: u64 = 10;
 /// VFQI/schema1 fixed bytes: magic (4), schema version (4), macro kind (1),
 /// slot count (4), argument count (4) and the entry's length prefix (4).
+#[cfg(any(not(vesper_port), test))]
 const VFQI_HEADER_BYTES: usize = 21;
 /// VFQI/schema1 length prefix of each string.
+#[cfg(any(not(vesper_port), test))]
 const VFQI_STRING_PREFIX_BYTES: usize = 4;
 /// VFQI/schema1 fixed bytes per slot: category (1) and token count (4).
+#[cfg(any(not(vesper_port), test))]
 const VFQI_SLOT_BYTES: usize = 5;
 /// VFQI/schema1 fixed bytes per token: kind, delimiter, span and the text's
 /// length prefix.
+#[cfg(any(not(vesper_port), test))]
 const VFQI_TOKEN_BYTES: usize = 19;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum MacroKind {
@@ -182,6 +186,22 @@ impl Limits {
         max_work: 128 << 20,
     };
     pub fn validate(self) -> Result<(), Error> {
+        #[cfg(vesper_port)]
+        {
+            let a = self.fields().map(|v| v as u64);
+            let b = Self::HARD.fields().map(|v| v as u64);
+            if !crate::binding::quote_validate_limits(&a, &b) {
+                return Err(Error::InvalidLimits);
+            }
+            Ok(())
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.validate_ref()
+        }
+    }
+    #[cfg(any(not(vesper_port), test))]
+    fn validate_ref(self) -> Result<(), Error> {
         let a = self.fields();
         let b = Self::HARD.fields();
         if a.into_iter().zip(b).any(|(a, b)| a > b) {
@@ -658,6 +678,33 @@ fn valid_int(text: &str) -> bool {
 /// Exact VFQI/schema1 canonical invocation length used by the raw runner.
 /// Structural count/text validation is performed by check_invocation first.
 pub fn invocation_size(inv: &Invocation) -> Result<usize, Error> {
+    #[cfg(vesper_port)]
+    {
+        let arg_lens: Vec<u64> = inv.args.iter().map(|a| a.len() as u64).collect();
+        let token_text_lens: Vec<u64> = inv
+            .slots
+            .iter()
+            .flat_map(|s| s.tokens.iter().map(|t| t.text.len() as u64))
+            .collect();
+        let (ok, total) = crate::binding::quote_invocation_size(
+            inv.entry.len() as u64,
+            &arg_lens,
+            inv.slots.len() as u64,
+            &token_text_lens,
+        );
+        if !ok {
+            return Err(Error::Budget(Resource::Invocation));
+        }
+        usize::try_from(total).map_err(|_| Error::Budget(Resource::Invocation))
+    }
+    #[cfg(not(vesper_port))]
+    {
+        invocation_size_ref(inv)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn invocation_size_ref(inv: &Invocation) -> Result<usize, Error> {
     let mut n = add(VFQI_HEADER_BYTES, inv.entry.len(), Resource::Invocation)?;
     for arg in &inv.args {
         n = add(
@@ -806,6 +853,104 @@ mod port_differential {
         let n = ratios.len();
         eprintln!(
             "quote_valid_token port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[n / 2],
+            ratios[(n * 25) / 1000],
+            ratios[(n * 975) / 1000]
+        );
+    }
+
+    #[test]
+    fn quote_limits_and_invocation_size_match_rust_reference() {
+        assert_eq!(
+            Limits::default().validate(),
+            Limits::default().validate_ref()
+        );
+        assert_eq!(Limits::HARD.validate(), Limits::HARD.validate_ref());
+        let bad = Limits {
+            max_work: Limits::HARD.max_work + 1,
+            ..Limits::default()
+        };
+        assert_eq!(bad.validate(), bad.validate_ref());
+
+        let inv = Invocation {
+            protocol_version: PROTOCOL_VERSION,
+            kind: MacroKind::DeriveMacro,
+            entry: "derive_wire_hash".into(),
+            args: vec!["--strict".into(), "foo".into()],
+            slots: vec![
+                InputSlot {
+                    category: Category::Expr,
+                    tokens: vec![
+                        InputToken {
+                            kind: TokenKind::Ident,
+                            text: "alpha".into(),
+                            reported_span: None,
+                        },
+                        InputToken {
+                            kind: TokenKind::IntLiteral,
+                            text: "42".into(),
+                            reported_span: None,
+                        },
+                    ],
+                },
+                InputSlot {
+                    category: Category::Expr,
+                    tokens: vec![],
+                },
+            ],
+        };
+        assert_eq!(invocation_size(&inv), invocation_size_ref(&inv));
+    }
+
+    #[test]
+    #[ignore]
+    fn abba_quote_limits_and_size() {
+        const ROUNDS: usize = 40;
+        const ITERS: usize = 2_000;
+        let inv = Invocation {
+            protocol_version: PROTOCOL_VERSION,
+            kind: MacroKind::DeriveMacro,
+            entry: "derive_wire_hash".into(),
+            args: vec!["--strict".into(), "foo".into()],
+            slots: vec![InputSlot {
+                category: Category::Expr,
+                tokens: vec![InputToken {
+                    kind: TokenKind::Ident,
+                    text: "alpha".into(),
+                    reported_span: None,
+                }],
+            }],
+        };
+        let mut ratios = Vec::with_capacity(ROUNDS * 2);
+        for _ in 0..ROUNDS {
+            let t0 = Instant::now();
+            for _ in 0..ITERS {
+                black_box(invocation_size(black_box(&inv)).unwrap());
+            }
+            let a1 = t0.elapsed().as_nanos().max(1) as f64;
+            let t1 = Instant::now();
+            for _ in 0..ITERS {
+                black_box(invocation_size_ref(black_box(&inv)).unwrap());
+            }
+            let b1 = t1.elapsed().as_nanos().max(1) as f64;
+            ratios.push(a1 / b1);
+
+            let t2 = Instant::now();
+            for _ in 0..ITERS {
+                black_box(invocation_size_ref(black_box(&inv)).unwrap());
+            }
+            let b2 = t2.elapsed().as_nanos().max(1) as f64;
+            let t3 = Instant::now();
+            for _ in 0..ITERS {
+                black_box(invocation_size(black_box(&inv)).unwrap());
+            }
+            let a2 = t3.elapsed().as_nanos().max(1) as f64;
+            ratios.push(a2 / b2);
+        }
+        ratios.sort_by(f64::total_cmp);
+        let n = ratios.len();
+        eprintln!(
+            "quote_invocation_size port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[n / 2],
             ratios[(n * 25) / 1000],
             ratios[(n * 975) / 1000]
