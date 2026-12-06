@@ -899,10 +899,75 @@ fn first_difference(rust: &str, vesper: &str) -> String {
     "dumps differ only in trailing bytes".into()
 }
 
+/// The Vesper dump without the body of each generator the Rust parser
+/// refused. `lower_generator` returns a refused constructor with no body
+/// (`copy gen fn`, an untyped parameter, an unsupported shape); the Vesper
+/// lowering keeps such a generator as written, body included, so the two
+/// dumps differ by that subtree. A body Rust kept is left in place, so the
+/// bodies of generators both lowerings accept are still compared.
+fn without_refused_bodies(rust: &str, vesper: &str, source: &str) -> String {
+    fn indent(line: &str) -> usize {
+        line.len() - line.trim_start().len()
+    }
+    // Whether the function whose header is `lines[at]` has a `body` child.
+    fn has_body(lines: &[&str], at: usize) -> bool {
+        let header = indent(lines[at]);
+        let Some(first) = lines.get(at + 1) else {
+            return false;
+        };
+        let child = indent(first);
+        child > header
+            && lines[at + 1..]
+                .iter()
+                .take_while(|line| indent(line) > header)
+                .any(|line| indent(line) == child && line.trim() == "body")
+    }
+    let rust_lines: Vec<&str> = rust.lines().collect();
+    let lines: Vec<&str> = vesper.lines().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        out.push_str(line);
+        out.push('\n');
+        i += 1;
+        if !line.trim_start().starts_with("fn ") || !written_as_generator(line, source) {
+            continue;
+        }
+        let refused = rust_lines
+            .iter()
+            .position(|candidate| *candidate == line)
+            .is_some_and(|at| !has_body(&rust_lines, at));
+        if !refused || !has_body(&lines, i - 1) {
+            continue;
+        }
+        let header = indent(line);
+        let child = lines.get(i).map_or(0, |first| indent(first));
+        while i < lines.len() && indent(lines[i]) > header {
+            if indent(lines[i]) == child && lines[i].trim() == "body" {
+                i += 1;
+                while i < lines.len() && indent(lines[i]) > child {
+                    i += 1;
+                }
+                continue;
+            }
+            out.push_str(lines[i]);
+            out.push('\n');
+            i += 1;
+        }
+    }
+    if !vesper.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
 /// Compares one source; returns the difference, if any.
 fn compare(source: &str) -> Option<String> {
-    let rust = canonical_generated(&rust_dump(source), source);
+    let rust_raw = rust_dump(source);
     let (vesper, desync) = vesper_dump(source);
+    let vesper = without_refused_bodies(&rust_raw, &vesper, source);
+    let rust = canonical_generated(&rust_raw, source);
     let vesper = canonical_generated(&vesper, source);
     if rust != vesper {
         return Some(first_difference(&rust, &vesper));
@@ -2116,6 +2181,7 @@ fn compare_template(source: &str) -> Option<String> {
                 &ast().template
             };
             let (vesper, desync) = unpack(&take_words(call(f, &text)));
+            let vesper = without_refused_bodies(&rust, &vesper, &text);
             let profile = if surface { "surface" } else { "template" };
             if rust != vesper {
                 return Some(format!(
