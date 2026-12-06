@@ -105,6 +105,27 @@ pub enum Builtins {
     Injected(Injection)
 }
 
+// The builtin items of a package's merged module (the module is already
+// lowered, so they are lowered apart and merged behind its items).
+pub struct ModuleInjection {
+    // The text the builtin items' spans index: the package's joined sources,
+    // a newline, then the builtin items.
+    text: String,
+    // The builtin items alone behind blanks as long as the joined sources
+    // and the newline: lowering it puts every span where it is in `text`.
+    padded: String,
+    // The request span of each derived conformance, as in `Injection`.
+    spans: ChunkSeq[u32],
+    // The length of the joined sources: spans from here are builtin.
+    user_len: u64
+}
+
+pub enum ModuleBuiltins {
+    NotInjected,
+    Rejected(DeriveErrors),
+    Injected(ModuleInjection)
+}
+
 // ---------------------------------------------------------------- nodes
 
 fn adt_at(in a: Ast, id: u32) -> AdtNode {
@@ -1104,6 +1125,69 @@ pub fn builtins_of(in source: Str) -> Builtins {
         spans.push(d.end);
     }
     Builtins::Injected(Injection { text: text, spans: spans, user_len: source.len() })
+}
+
+// `builtins_of` for the merged module `a` of a package whose joined sources
+// are `source` (#5978): the same gates and the same derived text, the
+// package's own names (already renamed) read from `a` instead of a parse of
+// `source`. The `Telemetrable` prelude is not injected into a package.
+pub fn builtins_in_module(in source: Str, in a: Ast) -> ModuleBuiltins {
+    if !may_name_builtins(in source) || !wanted(in a) {
+        return ModuleBuiltins::NotInjected;
+    }
+    if needs_other_frontend_with_builtins(in source, in a) {
+        return ModuleBuiltins::NotInjected;
+    }
+    let derivation = derivable(in a);
+    if derivation.errors.starts.len() != 0 {
+        return ModuleBuiltins::Rejected(derivation.errors);
+    }
+    if derivation.unsupported
+        || a.m_uses.len() != 0
+        || a.type_aliases.len() != 0
+        || a.constants.len() != 0
+    {
+        return ModuleBuiltins::NotInjected;
+    }
+    let mut tail = String::new();
+    tail.push_str(in builtin_traits_prelude());
+    let mut spans = ChunkSeq::new[u32]();
+    for i in 0..derivation.derived.len() {
+        let d = derivation.derived.try_get(i).unwrap_or(no_derived());
+        put_derived(inout tail, in a, d);
+        spans.push(d.start);
+        spans.push(d.end);
+    }
+    let mut text = String::new();
+    text.push_str(in source);
+    text.push_str(in "\n");
+    let mut padded = String::new();
+    for _ in 0..text.len() {
+        padded.push_str(in " ");
+    }
+    text.push_str(in tail.as_str());
+    padded.push_str(in tail.as_str());
+    ModuleBuiltins::Injected(ModuleInjection {
+        text: text,
+        padded: padded,
+        spans: spans,
+        user_len: source.len()
+    })
+}
+
+// The items of `a` but for its requests for a builtin conformance: the
+// derived conformances answer them.
+pub fn request_free_items(in a: Ast) -> ChunkSeq[u32] {
+    let mut items = ChunkSeq::new[u32]();
+    for i in 0..a.m_items.len() {
+        let id = word32(in a.m_items, i);
+        let it = a.items.get_or(idx_from_raw[ItemNode](id), ItemNode { kind: 0, node: none() });
+        if it.kind == I_CONFORMANCE && is_request(in a, conf_at(in a, it.node)) {
+            continue;
+        }
+        items.push(id);
+    }
+    items
 }
 
 // The `Telemetrable` prelude (`trace_effects::with_prelude`) of a module that

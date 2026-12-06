@@ -38,6 +38,7 @@
 // `check::check(...).diagnostics` (every field, in order).
 
 use @vesper/ast::{Ast, ParamNode, PatNode, StmtNode, UseNode, ast_clone_in_heap, none};
+use @vesper/ast::merge::{ast_merge, ast_merge_public};
 use @vesper/check-collect::{
     collected_of, name_text, plain_conformance_module, telemetrable_injected, word32
 };
@@ -66,7 +67,10 @@ use @vesper/check-world::{
 use @vesper-std/arena::{idx_from_raw};
 use self::adt_bounds::{maybe_exceeds_bounds};
 use self::bounds::{FunctionBoundFailure, function_bound_failures, has_local_pact_declarations};
-use self::builtin_prelude::{Builtins, DeriveErrors, Injection, builtins_of, lowered_injection};
+use self::builtin_prelude::{
+    Builtins, DeriveErrors, Injection, ModuleBuiltins, ModuleInjection, builtins_in_module,
+    builtins_of, lowered_injection, request_free_items
+};
 use self::declarations::{maybe_declaration_error};
 use self::generators::{ShellLowering, lowered_standalone, marked_receivers_supported};
 use self::effects::{isa_profile_nodes, maybe_invalid_rows};
@@ -2353,15 +2357,76 @@ pub fn checked_fields(in source: Str) -> CheckedFields {
 }
 
 // `checked_fields` over the module `a` the caller lowered (a package
-// graph's merged module), `source` being the text its spans index.
+// graph's merged module), `source` being the text its spans index. The
+// assembler has resolved the module's `use` imports, so the trait chain (the
+// Pact declarations, plain conformances, the first and second pass) runs over
+// it as over one file (#5978).
 pub fn checked_fields_of(in source: Str, in a: Ast) -> CheckedFields {
-    checked_fields_in(in source, in a, false)
+    checked_fields_in(in source, in a, true)
 }
 
 fn checked_fields_in(in source: Str, in a: Ast, standalone: bool) -> CheckedFields {
     let mut d = diags_new();
-    let reason = checked_of(in source, in a, standalone, inout d);
+    let reason = if standalone {
+        checked_package(in source, in a, inout d)
+    } else {
+        checked_of(in source, in a, standalone, inout d)
+    };
     fields_of(sink reason, in d)
+}
+
+// `checked` for a package's merged module `a` over its joined `source`: the
+// builtin `Eq`/`Ord`/`Hash` prelude is merged in behind its items when it
+// asks for it (`builtins_of` over the parse of a file), then the chain runs.
+fn checked_package(in source: Str, in a: Ast, inout d: Diags) -> ChunkSeq[u8] {
+    match builtins_in_module(in source, in a) {
+        ModuleBuiltins::NotInjected => (),
+        ModuleBuiltins::Rejected(errors) => {
+            report_derive_errors(in errors, inout d);
+            return ChunkSeq::new[u8]();
+        },
+        ModuleBuiltins::Injected(injection) =>
+            return checked_package_injected(in a, in injection, inout d),
+    }
+    checked_of(in source, in a, true, inout d)
+}
+
+// `checked_injected` for a merged module: the builtin items are lowered
+// apart (behind blanks, so their spans are in `injection.text`) and merged
+// after the module's own items, which lose their builtin requests.
+fn checked_package_injected(
+    in a: Ast,
+    in injection: ModuleInjection,
+    inout d: Diags
+) -> ChunkSeq[u8] {
+    let text = injection.text.as_str();
+    match lowered_standalone(in injection.padded.as_str()) {
+        ShellLowering::Lowered(lowered) => {
+            let (extra, extra_from) = lowered_injection(sink lowered, in injection.spans);
+            let mut scratch = String::new();
+            let mut own = ast_clone_in_heap(in a, inout scratch);
+            own.m_items = request_free_items(in a);
+            let own_items = own.m_items.len();
+            let mut modules = ChunkSeq::new[Ast]();
+            modules.push(sink own);
+            modules.push(sink extra);
+            let mut merged = ast_merge(in modules);
+            ast_merge_public(inout merged, in a.names, in a.m_public);
+            let reason = checked_core(
+                in text,
+                in merged,
+                true,
+                wrapping_add(own_items, extra_from),
+                injection.user_len,
+                inout d
+            );
+            if reason.len() == 0 && builtin_rows(in d, injection.user_len) {
+                return reason_text(in REASON_BUILTIN_SPAN);
+            }
+            reason
+        },
+        ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
+    }
 }
 
 // `checked`'s answer as `checked_fields`': the diagnostics in `push_diag_fields`'

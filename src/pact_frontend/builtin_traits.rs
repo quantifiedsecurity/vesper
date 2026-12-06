@@ -41,6 +41,11 @@ pub(super) const BUILTIN_NAMES: [&str; 4] = ["Eq", "Ord", "Hash", "Ordering"];
 const TRAITS: [&str; 3] = ["Eq", "Ord", "Hash"];
 const SCALARS: [&str; 5] = ["u8", "u32", "u64", "i64", "bool"];
 /// FNV-1a 64-bit offset basis and prime.
+/// The parser's code for a name that does not start upper-case. A package's
+/// traits and types carry mangled, lower-case paths, so a struct's own
+/// parameter bound (`T: demo__score__Score`) is spelled that way in the
+/// source below; the parser reports it and still recovers the item.
+const LOWER_CASE_NAME_CODE: &str = "E0002";
 const OFFSET: &str = "14695981039346656037";
 const PRIME: &str = "1099511628211";
 /// Helper functions of the builtin `Hash` conformances.
@@ -305,7 +310,10 @@ fn items(module: &Module, derived: &Derived) -> (Vec<Item>, Vec<Option<Span>>) {
     }
     let parsed = crate::parser::parse(&src);
     debug_assert!(
-        parsed.diagnostics.is_empty(),
+        parsed
+            .diagnostics
+            .iter()
+            .all(|d| d.code == LOWER_CASE_NAME_CODE),
         "builtin trait source: {:?}\n{src}",
         parsed.diagnostics
     );
