@@ -3711,6 +3711,54 @@ fn callee_findings_match_rust_or_decline() {
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
 
+/// Second-class `dyn` parameters (#5986, D3c of #5978): `dyn_trait::lower`
+/// turns each `p: dyn Trait` into a hidden bounded type parameter whose calls
+/// name `vtable$Trait$method` stubs, and no `dyn` generic is monomorphized.
+/// Valid sources certify (`post-checks`); every rejected use matches Rust or
+/// declines.
+const DYN_TRAITS: &str = "struct Circle { r: i64 } struct Rect { w: i64, h: i64 } trait Shape { fn area(in self) -> i64; fn sides(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { wrapping_mul(wrapping_mul(self.r, self.r), 3) } fn sides(in self) -> i64 { 0 } } impl Shape for Rect { fn area(in self) -> i64 { wrapping_mul(self.w, self.h) } fn sides(in self) -> i64 { 4 } } impl Shape for i64 { fn area(in self) -> i64 { self } fn sides(in self) -> i64 { 1 } } ";
+
+const DYN_SOURCES: &[&str] = &[
+    // Valid: one body, several implementing types, forwarding and trait paths.
+    "{T}fn describe(in s: dyn Shape) -> i64 { wrapping_add(wrapping_mul(s.area(), 10), s.sides()) } fn twice(in s: dyn Shape) -> i64 { wrapping_add(describe(in s), Shape::area(s)) } fn main() -> i64 { let c = Circle { r: 2 }; let r = Rect { w: 3, h: 5 }; let n: i64 = 7; wrapping_add(wrapping_add(describe(in c), describe(in r)), twice(in n)) }",
+    "struct Counter { n: i64, steps: i64 } trait Bump { fn bump(inout self, by: i64); fn get(in self) -> i64; } impl Bump for Counter { fn bump(inout self, by: i64) { self.n = wrapping_add(self.n, by); self.steps = wrapping_add(self.steps, 1); } fn get(in self) -> i64 { wrapping_add(wrapping_mul(self.n, 100), self.steps) } } fn twice(inout b: dyn Bump) { b.bump(5); b.bump(7); } fn thrice(inout b: dyn Bump) { twice(inout b); b.bump(1); } fn main() -> i64 { let mut c = Counter { n: 1, steps: 0 }; thrice(inout c); c.get() }",
+    "struct Circle { r: i64 } struct Square { s: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { wrapping_mul(self.r, 3) } } impl Shape for Square { fn area(in self) -> i64 { wrapping_mul(self.s, self.s) } } fn scaled[T](in k: T, in s: dyn Shape) -> i64 where T: Shape { wrapping_mul(k.area(), s.area()) } fn pick[T: Shape](in a: T, in b: T) -> i64 { wrapping_add(scaled(in a, in b), scaled(in b, in a)) } fn main() -> i64 { let c = Circle { r: 2 }; let q = Square { s: 3 }; wrapping_add(wrapping_mul(scaled(in c, in q), 1000), pick(in q, in q)) }",
+    // A shadowing binding is an ordinary local.
+    "struct P { x: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for P { fn area(in self) -> i64 { self.x } } fn f(in s: dyn Shape) -> i64 { let s = 4; wrapping_add(s, 1) } fn main() -> i64 { let p = P { x: 1 }; f(in p) }",
+    // Rejected: `dyn` outside parameter position (E0632).
+    "struct P { x: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for P { fn area(in self) -> i64 { self.x } } fn f(in s: dyn Shape) -> dyn Shape { s } fn main() -> i64 { 0 }",
+    "struct P { x: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for P { fn area(in self) -> i64 { self.x } } struct Holder { s: dyn Shape } fn main() -> i64 { 0 }",
+    "struct P { x: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for P { fn area(in self) -> i64 { self.x } } fn f(in p: P) -> i64 { let s: dyn Shape = p; 0 } fn main() -> i64 { 0 }",
+    "struct P { x: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for P { fn area(in self) -> i64 { self.x } } fn f(in s: Option[dyn Shape]) -> i64 { 0 } fn main() -> i64 { 0 }",
+    // Rejected: escaping values (E0631) and mismatches.
+    "struct P { x: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for P { fn area(in self) -> i64 { self.x } } fn f(in s: dyn Shape) -> i64 { let t = s; 0 } fn main() -> i64 { 0 }",
+    "struct P { x: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for P { fn area(in self) -> i64 { self.x } } fn f(in s: dyn Shape) -> i64 { let t = (s, 1); 0 } fn main() -> i64 { 0 }",
+    "struct P { x: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for P { fn area(in self) -> i64 { self.x } } fn f(in s: dyn Shape) -> i64 { return s; } fn main() -> i64 { 0 }",
+    "struct P { x: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for P { fn area(in self) -> i64 { self.x } } fn id[T](in x: T) -> i64 { 0 } fn f(in s: dyn Shape) -> i64 { id(in s) } fn main() -> i64 { 0 }",
+    "struct P { x: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for P { fn area(in self) -> i64 { self.x } } fn g(in p: P) -> i64 { p.x } fn f(in s: dyn Shape) -> i64 { g(in s) } fn main() -> i64 { 0 }",
+    // Rejected: not object safe (E0630), no conformance (E0608), a generic
+    // type coerced before instantiation (E0633).
+    "trait T1 { fn m[U](in self, in u: U) -> i64; } fn f(in x: dyn T1) -> i64 { 0 } fn main() -> i64 { 0 }",
+    "trait T1 { fn make() -> i64; } fn f(in x: dyn T1) -> i64 { 0 } fn main() -> i64 { 0 }",
+    "trait T1 { fn dup(in self) -> Self; } fn f(in x: dyn T1) -> i64 { 0 } fn main() -> i64 { 0 }",
+    "struct P { x: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for P { fn area(in self) -> i64 { self.x } } fn f(in s: dyn Shape) -> i64 { s.area() } fn main() -> i64 { f(in true) }",
+    "struct P { x: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for P { fn area(in self) -> i64 { self.x } } fn f(in s: dyn Shape) -> i64 { s.area() } fn g[T](in x: T) -> i64 { f(in x) } fn main() -> i64 { g(in P { x: 1 }) }",
+];
+
+#[test]
+fn dyn_parameters_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in DYN_SOURCES.iter().enumerate() {
+        tally.compare(&format!("dyn {i}"), &source.replace("{T}", DYN_TRAITS));
+    }
+    tally.report("dyn sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
 /// The sources of [`GENERIC_TRAIT_SOURCES`] the chain computes (rows or a clean
 /// world).
 const MIN_GENERIC_TRAIT_COMPUTED: usize = 16;

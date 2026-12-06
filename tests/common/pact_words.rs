@@ -864,6 +864,7 @@ pub fn decode_mono_plan(
             2 => "E0609",
             3 => "E0611",
             4 => "E0615",
+            5 => "E0633",
             _ => "E0607",
         };
         errors.push(Diagnostic::new(code, msg, start..end));

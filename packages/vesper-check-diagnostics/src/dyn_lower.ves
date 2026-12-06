@@ -1,0 +1,276 @@
+// `dyn_trait::lower` as the checker's first step (#5986, D3c of #5978):
+// every `in`, `inout` or `sink` parameter `p: dyn Trait` becomes a hidden
+// type parameter `__dyn__p` with the bound `__dyn__p: Trait`, so pass 1
+// types the body with the bounded-generic rules and answers a method call on
+// `p` with a `vtable$Trait$method` stub. The lowering is
+// @vesper/check-dyn's, which a differential against Rust pins; this module
+// only runs it on a copy of the module and hands back the lowered module
+// and the forwards `check_forwards` checks once pass 1 is clean.
+//
+// A module that writes a boxed object (`Box[dyn Trait]`), or function
+// objects (`dyn_fn`, lowered first by Rust), is not lowered here: it keeps
+// its `dyn` types and the frontend gate declines it.
+
+use @vesper/ast::{Ast, ItemNode, ParamNode, ast_clone_in_heap, list_at, list_len, none, type_at};
+use @vesper/check-collect::{name_is, name_text};
+use @vesper-std/arena::{idx_from_raw};
+use self::pact_ast::{fn_at};
+use @vesper/check-data::diag::{Diags as DataDiags};
+use @vesper/check-dyn::core::{D, d_new};
+use @vesper/check-dyn::dyntrait::{lower_dyn, uses_dyn};
+use @vesper/check-dyn::fnobj::{uses_fn_objects};
+
+// The span base of function objects (`dyn_fn`); not used, as a module with
+// function objects is declined.
+const NO_SPAN_BASE: u64 = 0;
+
+pub struct DynLowered {
+    pub ast: Ast,
+    // Ten words per forwarded `dyn` argument (`Forward`), as
+    // @vesper/check-dyn writes them: the parameter's name, the call's span,
+    // 1 for a callee named as written (else a method call), the callee's or
+    // the method's name, the receiver's span, the argument's position and
+    // the argument's span.
+    pub forwards: ChunkSeq[u64]
+}
+
+pub enum DynStage {
+    // The module writes no `dyn`.
+    DynNone,
+    // The module writes function objects or boxed objects.
+    DynUnported,
+    // `dyn_trait::lower`'s diagnostics, in its order.
+    DynRejected(DataDiags),
+    DynLoweredModule(DynLowered)
+}
+
+// The kind of a named type node in the type arena.
+const TYPE_NAMED: u8 = 1;
+
+fn is_dyn_type(in a: Ast, ty: u32) -> bool {
+    let node = type_at(in a, ty);
+    node.kind == TYPE_NAMED && name_is(in a, node.a, "dyn")
+}
+
+// Whether the type arena holds a `dyn` type: a module with none needs no
+// copy.
+fn has_dyn_type(in a: Ast) -> bool {
+    for t in 0..a.types.len() {
+        if is_dyn_type(in a, wrapping_u32(t)) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether a `dyn` type is written anywhere but as the whole type of a
+// parameter (a parameter's type is replaced by the lowering and left in the
+// arena unreferenced): a boxed object, whose trait arguments name the
+// object, or the type argument of `Box::new[dyn Trait]`.
+fn dyn_beyond_parameters(in a: Ast) -> bool {
+    let mut as_parameter = ChunkSeq::new[bool]();
+    as_parameter.resize(a.types.len(), false);
+    for i in 0..a.params.len() {
+        match a.params.at(i) {
+            Option::Some(param) => {
+                if param.ty != none() && is_dyn_type(in a, param.ty) {
+                    let ok = as_parameter.try_set(widen_u64(param.ty), true);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    for t in 0..a.types.len() {
+        if is_dyn_type(in a, wrapping_u32(t)) && !as_parameter.try_get(t).unwrap_or(false) {
+            return true;
+        }
+    }
+    false
+}
+
+// `dyn_trait::lower` of `a`, run on a copy.
+pub fn lower_dyn_module(in a: Ast) -> DynStage {
+    if !has_dyn_type(in a) {
+        return DynStage::DynNone;
+    }
+    // Boxed objects are checked by a later step: a module that writes one is
+    // lowered only to report the lowering's diagnostics.
+    let beyond = dyn_beyond_parameters(in a);
+    let mut scratch = String::new();
+    let copy = ast_clone_in_heap(in a, inout scratch);
+    let mut ctx = d_new(sink copy, NO_SPAN_BASE);
+    if uses_fn_objects(in ctx) || !uses_dyn(inout ctx) {
+        return DynStage::DynNone;
+    }
+    if !lower_dyn(inout ctx) {
+        return DynStage::DynRejected(ctx.diags);
+    }
+    if beyond {
+        return DynStage::DynUnported;
+    }
+    DynStage::DynLoweredModule(DynLowered { ast: ctx.ast, forwards: ctx.forwards })
+}
+
+// ---------------------------------------------------------------- forwards
+
+// The words of one forward in `DynLowered.forwards`.
+const FORWARD_WORDS: u64 = 10;
+const FORWARD_NAME: u64 = 0;
+const FORWARD_CALL_START: u64 = 1;
+const FORWARD_CALL_END: u64 = 2;
+const FORWARD_KIND: u64 = 3;
+const FORWARD_CALLEE: u64 = 4;
+const FORWARD_INDEX: u64 = 7;
+const FORWARD_ARG_START: u64 = 8;
+const FORWARD_ARG_END: u64 = 9;
+// `FORWARD_KIND` of a callee named as written (else a method call).
+const FORWARD_KIND_NAME: u64 = 1;
+
+const ITEM_FN: u8 = 2;
+
+// The prefix of the hidden type parameter of a `dyn` parameter.
+const DYN_GENERIC: Str = "__dyn__";
+
+// The separator of a trait path call, `Trait::method`.
+const PATH_SEPARATOR: Str = "::";
+
+// A forward `check_forwards` rejects: the parameter's name, the callee as
+// written and the argument's span.
+pub copy struct ForwardFailure {
+    name: u32,
+    callee: u32,
+    start: u64,
+    end: u64
+}
+
+fn forward_word(in forwards: ChunkSeq[u64], i: u64, field: u64) -> u64 {
+    forwards.try_get(wrapping_add(wrapping_mul(i, FORWARD_WORDS), field)).unwrap_or(0)
+}
+
+fn byte_at(in s: Slice[u8], i: u64) -> u8 {
+    s.try_get(i).unwrap_or(0)
+}
+
+// Whether `s[from..from + other.len()]` is `other`.
+fn range_is(in s: Slice[u8], from: u64, in other: Slice[u8]) -> bool {
+    if wrapping_add(from, other.len()) > s.len() {
+        return false;
+    }
+    for i in 0..other.len() {
+        if byte_at(in s, wrapping_add(from, i)) != byte_at(in other, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn type_is_dyn_generic(in a: Ast, ty: u32) -> bool {
+    let node = type_at(in a, ty);
+    if node.kind != TYPE_NAMED || list_len(in a, node.b) != 0 {
+        return false;
+    }
+    let text = name_text(in a, node.a);
+    range_is(in text.as_bytes(), 0, in DYN_GENERIC.as_bytes())
+}
+
+// The top-level function named `name`, or `none()`.
+fn function_named(in a: Ast, name: u32) -> u32 {
+    for i in 0..a.m_items.len() {
+        let id = a.m_items.try_get(i).unwrap_or(none());
+        let item = a.items.get_or(idx_from_raw[ItemNode](id), ItemNode { kind: 0, node: 0 });
+        if item.kind == ITEM_FN && fn_at(in a, item.node).name == name {
+            return item.node;
+        }
+    }
+    none()
+}
+
+fn param_node(in a: Ast, id: u32) -> ParamNode {
+    a.params.get_or(
+        idx_from_raw[ParamNode](id),
+        ParamNode {
+            name: none(),
+            pass: 0,
+            projections: 0,
+            projection_passes: 0,
+            ty: none(),
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+// Whether `path` is `Trait::method` of a trait the module declares.
+fn names_trait_method(in a: Ast, in path: String) -> bool {
+    let bytes = path.as_bytes();
+    let sep = PATH_SEPARATOR.as_bytes();
+    let mut at = bytes.len();
+    for i in 0..bytes.len() {
+        if range_is(in bytes, i, in sep) {
+            at = i;
+            break;
+        }
+    }
+    if at == bytes.len() {
+        return false;
+    }
+    for i in 0..a.traits.len() {
+        match a.traits.at(i) {
+            Option::Some(t) => {
+                let head = name_text(in a, t.name);
+                if head.as_bytes().len() != at || !range_is(in bytes, 0, in head.as_bytes()) {
+                    continue;
+                }
+                for j in 0..list_len(in a, t.methods) {
+                    let m = fn_at(in a, list_at(in a, t.methods, j));
+                    let method = name_text(in a, m.name);
+                    let from = wrapping_add(at, sep.len());
+                    if wrapping_add(from, method.as_bytes().len()) == bytes.len()
+                        && range_is(in bytes, from, in method.as_bytes())
+                    {
+                        return true;
+                    }
+                }
+            },
+            Option::None => {},
+        }
+    }
+    false
+}
+
+// `check_forwards` of the forwards `lowered` collected, for the module `a`
+// pass 1 typed clean: the forwards whose callee does not take a `dyn`
+// parameter where the object goes. `None` when a callee is one the checker
+// cannot resolve here (a method call, a name the module does not declare).
+// A callee named as written is the resolved callee too, but for a trait
+// path call (`Trait::method(p)`), which Pact resolves to the vtable stub of
+// the trait, whose receiver takes the object.
+pub fn forward_failures(in a: Ast, in forwards: ChunkSeq[u64]) -> Option[ChunkSeq[ForwardFailure]] {
+    let mut failures = ChunkSeq::new[ForwardFailure]();
+    for i in 0..forwards.len() / FORWARD_WORDS {
+        if forward_word(in forwards, i, FORWARD_KIND) != FORWARD_KIND_NAME {
+            return Option::None;
+        }
+        let callee = wrapping_u32(forward_word(in forwards, i, FORWARD_CALLEE));
+        let index = forward_word(in forwards, i, FORWARD_INDEX);
+        let f = function_named(in a, callee);
+        let ok = if f != none() {
+            let params = fn_at(in a, f).params;
+            index < list_len(in a, params)
+                && type_is_dyn_generic(in a, param_node(in a, list_at(in a, params, index)).ty)
+        } else if names_trait_method(in a, name_text(in a, callee)) {
+            index == 0
+        } else {
+            return Option::None;
+        };
+        if !ok {
+            failures.push(ForwardFailure {
+                name: wrapping_u32(forward_word(in forwards, i, FORWARD_NAME)),
+                callee: callee,
+                start: forward_word(in forwards, i, FORWARD_ARG_START),
+                end: forward_word(in forwards, i, FORWARD_ARG_END)
+            });
+        }
+    }
+    Option::Some(failures)
+}

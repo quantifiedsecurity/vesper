@@ -72,6 +72,7 @@ use self::builtin_prelude::{
     builtins_of, lowered_injection, request_free_items
 };
 use self::declarations::{maybe_declaration_error};
+use self::dyn_lower::{DynStage, ForwardFailure, forward_failures, lower_dyn_module};
 use self::generators::{ShellLowering, lowered_standalone, marked_receivers_supported};
 use self::effects::{isa_profile_nodes, maybe_invalid_rows};
 use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice};
@@ -84,8 +85,8 @@ use self::linear::{
 use self::ownership::{maybe_ownership_error, sorted_by_start};
 use @vesper/ast::lower::{lower_source};
 use self::pact_ast::{
-    InstancePlan, Instantiated, NO_BUILTINS, declined_text, instantiate_ast, mono_text_of,
-    pact_mono_text, pact_pass1_ast, pact_pass1_text, plan_from_comments, stage_text
+    INSTANCE_INFIX, InstancePlan, Instantiated, NO_BUILTINS, declined_text, instantiate_ast,
+    mono_text_of, pact_mono_text, pact_pass1_ast, pact_pass1_text, plan_from_comments, stage_text
 };
 use self::pact_mono::{STAGE_NOT_OK, STAGE_PASS1, STAGE_TYPING, mono_plan_for, mono_plan_traced};
 use self::projections::{projections_of};
@@ -237,6 +238,10 @@ const REASON_EFFECTS: Str = "effects";
 // A module with bounds is monomorphized and checked again after the first
 // pass (`check_lowered_package`'s pass 2), which only Rust runs yet.
 const REASON_MONOMORPHIZE: Str = "pact-monomorphization";
+// A forwarded `dyn` argument whose callee the checker cannot resolve here.
+const REASON_DYN_FORWARD: Str = "dyn-forward";
+// The code of a forwarded `dyn` argument that reaches no `dyn` parameter.
+const DYN_FORWARD_CODE: Str = "E0631";
 // A clean world with `use` imports: `check::check` adds their E0110 after
 // the post-checks, which this chain leaves to its caller.
 const REASON_USE: Str = "use-outside-package";
@@ -300,7 +305,10 @@ struct Diags {
     // A core typing row whose message is not ported yet.
     unported: bool,
     // A `U` row: an effect requirement core typing did not follow.
-    unhandled: bool
+    unhandled: bool,
+    // The forwarded `dyn` arguments of the lowered module (`DynLowered`),
+    // checked once pass 1 is clean.
+    dyn_forwards: ChunkSeq[u64]
 }
 
 fn diags_new() -> Diags {
@@ -309,7 +317,8 @@ fn diags_new() -> Diags {
         rows: ChunkSeq::new[Diag](),
         rels: ChunkSeq::new[Rel](),
         unported: false,
-        unhandled: false
+        unhandled: false,
+        dyn_forwards: ChunkSeq::new[u64]()
     }
 }
 
@@ -1778,8 +1787,56 @@ fn remap_rows(inout d: Diags, in lowered: Elaborated) {
 }
 
 // `checked` over the module `a` the caller lowered, `source` being the
-// text its spans index (a package graph's joined sources).
+// text its spans index (a package graph's joined sources). A standalone
+// module's `dyn` parameters are lowered first (`dyn_trait::lower`,
+// `dyn_lower.ves`); the lowering's own diagnostics are the answer when it
+// rejects the module.
 fn checked_core(
+    in source: Str,
+    in a: Ast,
+    standalone: bool,
+    builtin_from: u64,
+    scan_len: u64,
+    inout d: Diags
+) -> ChunkSeq[u8] {
+    if standalone && builtin_from == NO_BUILTINS {
+        match lower_dyn_module(in a) {
+            DynStage::DynNone => {},
+            DynStage::DynUnported => {},
+            DynStage::DynRejected(rows) => {
+                for i in 0..rows.len() {
+                    let row = rows.row(i);
+                    let diag = new_diag(
+                        inout d,
+                        in rows.text[row.code_a..row.msg_a],
+                        in rows.text[row.msg_a..row.msg_b],
+                        row.start,
+                        row.stop
+                    );
+                    d.rows.push(diag);
+                }
+                let kept = deduplicated(in d);
+                d.rows = kept;
+                return ChunkSeq::new[u8]();
+            },
+            DynStage::DynLoweredModule(lowered) => {
+                d.dyn_forwards.extend(in lowered.forwards.as_slice());
+                return checked_lowered(
+                    in source,
+                    in lowered.ast,
+                    standalone,
+                    builtin_from,
+                    scan_len,
+                    inout d
+                );
+            },
+        }
+    }
+    checked_lowered(in source, in a, standalone, builtin_from, scan_len, inout d)
+}
+
+// `checked_core` over the module with its `dyn` parameters lowered.
+fn checked_lowered(
     in source: Str,
     in a: Ast,
     standalone: bool,
@@ -1966,6 +2023,24 @@ fn typed_run(
     (ck, input_types)
 }
 
+// The name of the function `function` is an instance of (`ORIGIN$mono$KEYS`),
+// or `function` itself.
+fn instance_origin(in function: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let bytes = function.as_slice();
+    let mut keep = bytes.len();
+    let infix = INSTANCE_INFIX.as_bytes();
+    if infix.len() < bytes.len() {
+        for at in 0..wrapping_sub(bytes.len(), infix.len()) {
+            if keep == bytes.len() && starts_with_at(in bytes, at, in INSTANCE_INFIX) {
+                keep = at;
+            }
+        }
+    }
+    let mut origin = ChunkSeq::new[u8]();
+    origin.extend(in bytes[0..keep]);
+    origin
+}
+
 // Answers the trait calls `ck` queried that Pact resolves (`resolve_call_one`
 // over a session of the module `original`), appending them to `answers`.
 // Calls in generic functions and calls Pact reports on stay queried, which
@@ -1995,7 +2070,8 @@ fn answer_queries(
         let enclosing = ck.fsig(n32(u64_at(in ck.queries, add(row, QUERY_ENCLOSING))));
         let mut function = ChunkSeq::new[u8]();
         ck.ctx.names.write(enclosing.name, inout function);
-        let mut env = trait_scope(in original, in function);
+        // An instance that kept a `dyn` generic answers in its origin's scope.
+        let mut env = trait_scope(in original, in instance_origin(in function));
         env.models = model_scopes_at(in original, start);
         if enclosing.generic_count != 0 && env.generics.len() == 0 {
             // A generic function the module does not declare (an instance
@@ -2102,6 +2178,24 @@ fn checked_typed(
         // The first pass's diagnostics are the module's (`fail` before pass
         // 2) when they are at the source; a clean first pass leaves pass 2.
         if d.rows.len() == 0 {
+            // `check_forwards`: a forwarded `dyn` argument must reach a `dyn`
+            // parameter; its rows replace pass 2.
+            if d.dyn_forwards.len() != 0 {
+                match forward_failures(in original, in d.dyn_forwards) {
+                    Option::Some(failures) => {
+                        if failures.len() != 0 {
+                            for i in 0..failures.len() {
+                                match failures.try_get(i) {
+                                    Option::Some(f) => report_forward(inout d, in original, f),
+                                    Option::None => {},
+                                }
+                            }
+                            return ChunkSeq::new[u8]();
+                        }
+                    },
+                    Option::None => return reason_text(in REASON_DYN_FORWARD),
+                }
+            }
             return pass2_reason(in source, in a, in original, in ck, input_types, inout d);
         }
         if diagnostic_past_source(in d, source.len()) {
@@ -2253,6 +2347,26 @@ fn checked_typed(
         d.rows.push(row);
     }
     ChunkSeq::new[u8]()
+}
+
+// `check_forwards`' E0631 row of a forwarded `dyn` argument.
+fn report_forward(inout d: Diags, in a: Ast, f: ForwardFailure) {
+    let mut message = String::new();
+    message.push_str(in "the `dyn` parameter '");
+    let parameter = name_text(in a, f.name);
+    message.push_str(in parameter.as_str());
+    message.push_str(in "' is second-class: it may be passed only to a `dyn` parameter, and '");
+    let callee = name_text(in a, f.callee);
+    message.push_str(in callee.as_str());
+    message.push_str(in "' does not take one here");
+    let row = new_diag(
+        inout d,
+        in DYN_FORWARD_CODE.as_bytes(),
+        in message.as_bytes(),
+        f.start,
+        f.end
+    );
+    d.rows.push(row);
 }
 
 fn put_range(inout r#out: ChunkSeq[u8], in text: Slice[u8], a: u64, b: u64) {

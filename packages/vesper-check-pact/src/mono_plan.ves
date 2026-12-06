@@ -6,22 +6,22 @@ use @vesper/check-data::input::{Reader};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::types::{
-    TyKind, TypeNode, Types, Vars, default_type, fits_type_budget, MAX_MONO_INSTANCES,
+    TyKind, TypeNode, Types, Vars, default_type, display, fits_type_budget, MAX_MONO_INSTANCES,
     MAX_MONO_DEPTH, MAX_MONO_TYPE_SIZE, substitute, vars_new
 };
 use @vesper/check-data::util::{add, n32, u32_at, u64_at, u8_at, w};
 use self::decl::{Conf, Decls, Gen, TRef, TraitRow};
 use self::mono_check::{
     CxPool, MonoDiags, MonoTables, check_obligations, close_bounded, closed, diags_new, get_call_cx,
-    is_dyn_generic, push_diag, read_mono_tables
+    get_fn_cx, is_dyn_generic, push_diag, read_mono_tables
 };
 use self::resolve::{
     CxHeader, conf_at, failure_msg, find_trait_idx, gen_at, generated_name_for_conf, put_bytes,
-    put_sym_bytes, select_in_cx, sym_starts_with, trait_at, tref_at
+    put_sym_bytes, select_in_cx, sig_at, sym_starts_with, trait_at, tref_at
 };
 use self::session::{PactSession, session_open_reader};
 use self::session_input::{put_num, put_str, read_q_names, read_q_types};
-use self::tyops::{Sy, key_segment, same_type};
+use self::tyops::{Sy, key_segment, mentions, same_type};
 
 const K_NAMED: u8 = TyKind::Named;
 const K_ROW: u8 = TyKind::Row;
@@ -34,7 +34,9 @@ const ST_OK: u8 = 0;
 const ST_ERR: u8 = 1;
 
 const CODE_E0607: u8 = 0;
+const CODE_E0608: u8 = 1;
 const CODE_E0615: u8 = 4;
+const CODE_E0633: u8 = 5;
 
 struct PlanState {
     // Cached instances: `(origin_idx, type_ids, evidence) -> inst_name_sym`
@@ -53,7 +55,12 @@ struct PlanState {
     rw_caller: ChunkSeq[u32],
     rw_span_start: ChunkSeq[u64],
     rw_span_end: ChunkSeq[u64],
-    rw_target: ChunkSeq[u32]
+    rw_target: ChunkSeq[u32],
+    // The vtables built so far (`Elaborator::dyn_vtables`): the object's
+    // trait, the implementing type and the conformance selected.
+    vt_trait: ChunkSeq[u32],
+    vt_ty: ChunkSeq[u32],
+    vt_conf: ChunkSeq[u64]
 }
 
 fn plan_state_new() -> PlanState {
@@ -71,7 +78,10 @@ fn plan_state_new() -> PlanState {
         rw_caller: ChunkSeq::new[u32](),
         rw_span_start: ChunkSeq::new[u64](),
         rw_span_end: ChunkSeq::new[u64](),
-        rw_target: ChunkSeq::new[u32]()
+        rw_target: ChunkSeq::new[u32](),
+        vt_trait: ChunkSeq::new[u32](),
+        vt_ty: ChunkSeq::new[u32](),
+        vt_conf: ChunkSeq::new[u64]()
     }
 }
 
@@ -464,6 +474,357 @@ fn plan_instance(
     name_sym
 }
 
+// The function a call of `method_sym` on `self_ty` reaches under conformance
+// `conf_idx`: the generated conformance function, or its instance when it is
+// bounded (`Mono::instantiate_body`'s stub arm).
+fn conformance_target(
+    inout sess: PactSession,
+    in mono: MonoTables,
+    in pool: CxPool,
+    in fn_has_dyn: ChunkSeq[u8],
+    in bounded: ChunkSeq[u8],
+    origin_idx: u64,
+    in origin_vars: Vars,
+    in origin_ev: ChunkSeq[u64],
+    in context: CxHeader,
+    conf_idx: u64,
+    method_sym: u32,
+    self_ty: u32,
+    in args: ChunkSeq[u32],
+    depth: u64,
+    call_span_start: u64,
+    call_span_end: u64,
+    inout plan: PlanState,
+    inout errors: MonoDiags
+) -> u32 {
+    let conf = conf_at(in sess.decls, conf_idx);
+    let mut gen_name_bytes = ChunkSeq::new[u8]();
+    generated_name_for_conf(
+        in sess.ctx.types,
+        in sess.ctx.names,
+        in sess.decls,
+        conf,
+        method_sym,
+        inout gen_name_bytes
+    );
+    let gen_sym = sess.ctx.names.intern(in gen_name_bytes.as_slice());
+    let gen_idx = find_fn_idx(in mono, gen_sym);
+    let mut conf_vars = vars_new();
+    let _m1 = match_type(
+        in sess.ctx.types,
+        sess.syms,
+        in sess.decls,
+        conf.self_ty,
+        self_ty,
+        w(conf.gen_start),
+        w(conf.gen_count),
+        inout conf_vars
+    );
+    let tref = tref_at(in sess.decls, w(conf.tref));
+    let targ_count = if w(tref.arg_count) < args.len() {
+        w(tref.arg_count)
+    } else {
+        args.len()
+    };
+    for ai in 0..targ_count {
+        let actual = u32_at(in args, ai);
+        if !closed(in sess.ctx.types, actual) {
+            continue;
+        }
+        let pattern = u32_at(in sess.decls.words, add(w(tref.arg_start), ai));
+        let _m2 = match_type(
+            in sess.ctx.types,
+            sess.syms,
+            in sess.decls,
+            pattern,
+            actual,
+            w(conf.gen_start),
+            w(conf.gen_count),
+            inout conf_vars
+        );
+    }
+    let target = if gen_idx != NONE64 && u8_at(in bounded, gen_idx) != 0 {
+        let callee_ev = callee_evidence(
+            inout sess,
+            in mono,
+            in context,
+            origin_idx,
+            in origin_vars,
+            in origin_ev,
+            gen_idx,
+            in conf_vars,
+            call_span_start,
+            call_span_end,
+            inout errors
+        );
+        plan_instance(
+            inout sess,
+            in mono,
+            in pool,
+            in fn_has_dyn,
+            in bounded,
+            gen_idx,
+            in conf_vars,
+            in callee_ev,
+            add(depth, 1),
+            call_span_start,
+            call_span_end,
+            inout plan,
+            inout errors
+        )
+    } else {
+        gen_sym
+    };
+    target
+}
+
+// Whether the symbol `x` sorts before `y` byte by byte (a `BTreeMap` key
+// order).
+fn symbol_before(in names: Names, x: u32, y: u32) -> bool {
+    let nx = names.size(x);
+    let ny = names.size(y);
+    let n = if nx < ny { nx } else { ny };
+    for i in 0..n {
+        let cx = names.byte(x, i);
+        let cy = names.byte(y, i);
+        if cx != cy {
+            return cx < cy;
+        }
+    }
+    nx < ny
+}
+
+// The trait the `dyn` parameter `generic` is bounded by in `context`, or
+// NONE32 (`dyn_params_of`; a `dyn` trait has no arguments here).
+fn dyn_trait_of(in sess: PactSession, in context: CxHeader, generic: u32) -> u32 {
+    for i in 0..context.assumptions.len() {
+        let goal = match context.assumptions.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        let node = sess.ctx.types.node(goal.self_ty);
+        if node.kind == K_NAMED && node.n == 0 && node.name == generic {
+            return goal.trait_name;
+        }
+    }
+    NONE32
+}
+
+// `Mono::dyn_coercions`: the types a call gives the callee's `dyn`
+// parameters (`dyn_names` and `dyn_tys`, from the call's variables). A
+// forwarded object keeps its caller's vtable, so its trait must be the
+// callee's; a concrete type gets a vtable (`plan_dyn_vtable`).
+fn plan_dyn_coercions(
+    inout sess: PactSession,
+    in mono: MonoTables,
+    in pool: CxPool,
+    in fn_has_dyn: ChunkSeq[u8],
+    in bounded: ChunkSeq[u8],
+    origin_idx: u64,
+    in origin_vars: Vars,
+    in origin_ev: ChunkSeq[u64],
+    callee: u64,
+    call_idx: u64,
+    in dyn_names: ChunkSeq[u32],
+    in dyn_tys: ChunkSeq[u32],
+    depth: u64,
+    span_start: u64,
+    span_end: u64,
+    inout plan: PlanState,
+    inout errors: MonoDiags
+) {
+    let callee_cx = get_fn_cx(in pool, callee);
+    let origin_cx = get_fn_cx(in pool, origin_idx);
+    let context = get_call_cx(in pool, in mono, origin_idx, call_idx);
+    let mut taken = ChunkSeq::new[bool]();
+    for _ in 0..dyn_names.len() {
+        taken.push(false);
+    }
+    // The parameters in generic-name order.
+    for _ in 0..dyn_names.len() {
+        let mut best = NONE64;
+        for k in 0..dyn_names.len() {
+            if taken.try_get(k).unwrap_or(true) {
+                continue;
+            }
+            if best == NONE64
+                || symbol_before(
+                    in sess.ctx.names,
+                    u32_at(in dyn_names, k),
+                    u32_at(in dyn_names, best)
+                )
+            {
+                best = k;
+            }
+        }
+        if best == NONE64 {
+            break;
+        }
+        let ok = taken.try_set(best, true);
+        let generic = u32_at(in dyn_names, best);
+        let ty = u32_at(in dyn_tys, best);
+        let tr = dyn_trait_of(in sess, in callee_cx, generic);
+        if tr == NONE32 {
+            continue;
+        }
+        let node = sess.ctx.types.node(ty);
+        if node.kind == K_NAMED && node.n == 0 && is_dyn_generic(in sess.ctx.names, node.name) {
+            // Forwarding a `dyn` parameter: its caller chose the vtable,
+            // which fits only the same instantiated trait.
+            let source = dyn_trait_of(in sess, in origin_cx, node.name);
+            if source != tr {
+                let mut msg = ChunkSeq::new[u8]();
+                put_str(inout msg, "cannot pass `dyn ");
+                if source == NONE32 {
+                    put_str(inout msg, "?");
+                } else {
+                    put_sym_bytes(in sess.ctx.names, source, inout msg);
+                }
+                put_str(inout msg, "` as `dyn ");
+                put_sym_bytes(in sess.ctx.names, tr, inout msg);
+                put_str(
+                    inout msg,
+                    "`: a forwarded object keeps its vtable, so the traits must be the same"
+                );
+                push_diag(inout errors, CODE_E0608, span_start, span_end, in msg);
+            }
+            continue;
+        }
+        plan_dyn_vtable(
+            inout sess,
+            in mono,
+            in pool,
+            in fn_has_dyn,
+            in bounded,
+            origin_idx,
+            in origin_vars,
+            in origin_ev,
+            in context,
+            ty,
+            tr,
+            depth,
+            span_start,
+            span_end,
+            inout plan,
+            inout errors
+        );
+    }
+}
+
+// `Mono::dyn_vtable`: the vtable of `ty` as `dyn tr` under the conformance
+// chosen in `context`, and its methods' instances (once per program). A type
+// not known before instantiation, or a second conformance for a pair that
+// already has a vtable, is E0633.
+fn plan_dyn_vtable(
+    inout sess: PactSession,
+    in mono: MonoTables,
+    in pool: CxPool,
+    in fn_has_dyn: ChunkSeq[u8],
+    in bounded: ChunkSeq[u8],
+    origin_idx: u64,
+    in origin_vars: Vars,
+    in origin_ev: ChunkSeq[u64],
+    in context: CxHeader,
+    ty: u32,
+    tr: u32,
+    depth: u64,
+    span_start: u64,
+    span_end: u64,
+    inout plan: PlanState,
+    inout errors: MonoDiags
+) {
+    let gen_start = w(u32_at(in mono.fn_gen_start, origin_idx));
+    let gen_count = w(u32_at(in mono.fn_gen_count, origin_idx));
+    let mut open = !closed(in sess.ctx.types, ty);
+    for gi in 0..gen_count {
+        let generic = u32_at(in mono.gen_names, add(gen_start, gi));
+        if origin_vars.get(generic) == NONE32 && mentions(in sess.ctx.types, ty, generic) {
+            open = true;
+        }
+    }
+    if open {
+        let mut msg = ChunkSeq::new[u8]();
+        put_str(inout msg, "cannot build the vtable of ");
+        display(in sess.ctx.types, in sess.ctx.names, ty, inout msg);
+        put_str(inout msg, " as `dyn ");
+        put_sym_bytes(in sess.ctx.names, tr, inout msg);
+        put_str(
+            inout msg,
+            "` here: the type is not known before instantiation; bound the type parameter by the trait so the function is monomorphized"
+        );
+        push_diag(inout errors, CODE_E0633, span_start, span_end, in msg);
+        return;
+    }
+    let tr_idx = find_trait_idx(in sess.decls, tr);
+    if tr_idx == NONE64 {
+        return;
+    }
+    let no_args = ChunkSeq::new[u32]();
+    let (ok, conf_idx) = select_evidence(
+        inout sess,
+        in mono,
+        in context,
+        origin_idx,
+        in origin_vars,
+        in origin_ev,
+        tr,
+        ty,
+        in no_args.as_slice(),
+        span_start,
+        span_end,
+        inout errors
+    );
+    if !ok {
+        return;
+    }
+    for i in 0..plan.vt_trait.len() {
+        if u32_at(in plan.vt_trait, i) == tr
+            && same_type(in sess.ctx.types, sess.syms, u32_at(in plan.vt_ty, i), ty)
+        {
+            if u64_at(in plan.vt_conf, i) != conf_idx {
+                let mut msg = ChunkSeq::new[u8]();
+                put_str(inout msg, "cannot build a second vtable of ");
+                display(in sess.ctx.types, in sess.ctx.names, ty, inout msg);
+                put_str(inout msg, " as `dyn ");
+                put_sym_bytes(in sess.ctx.names, tr, inout msg);
+                put_str(
+                    inout msg,
+                    "` under another model: a program has one vtable per object type and type"
+                );
+                push_diag(inout errors, CODE_E0633, span_start, span_end, in msg);
+            }
+            return;
+        }
+    }
+    let trait_row = trait_at(in sess.decls, tr_idx);
+    for mi in 0..w(trait_row.method_count) {
+        let sig = sig_at(in sess.decls, add(w(trait_row.method_start), mi));
+        let target = conformance_target(
+            inout sess,
+            in mono,
+            in pool,
+            in fn_has_dyn,
+            in bounded,
+            origin_idx,
+            in origin_vars,
+            in origin_ev,
+            in context,
+            conf_idx,
+            sig.name,
+            ty,
+            in no_args,
+            depth,
+            span_start,
+            span_end,
+            inout plan,
+            inout errors
+        );
+    }
+    plan.vt_trait.push(tr);
+    plan.vt_ty.push(ty);
+    plan.vt_conf.push(conf_idx);
+}
+
 fn plan_body(
     inout sess: PactSession,
     in mono: MonoTables,
@@ -492,16 +853,42 @@ fn plan_body(
         let var_count = w(u32_at(in mono.call_var_count, call_idx));
         let has_dyn = u8_at(in fn_has_dyn, callee) != 0;
         let mut vars = vars_new();
+        // The call's `dyn` parameters and the types it gives them.
+        let mut dyn_names = ChunkSeq::new[u32]();
+        let mut dyn_tys = ChunkSeq::new[u32]();
         for vi in 0..var_count {
             let var_idx = add(var_start, vi);
             let var_name = u32_at(in mono.call_var_name, var_idx);
-            if has_dyn && is_dyn_generic(in sess.ctx.names, var_name) {
-                continue;
-            }
             let raw_var_ty = u32_at(in mono.call_var_ty, var_idx);
             let subst_var_ty = substitute(inout sess.ctx.types, raw_var_ty, in origin_vars);
             let var_ty = default_type(inout sess.ctx.types, subst_var_ty);
+            if has_dyn && is_dyn_generic(in sess.ctx.names, var_name) {
+                dyn_names.push(var_name);
+                dyn_tys.push(var_ty);
+                continue;
+            }
             vars.set(var_name, var_ty);
+        }
+        if has_dyn {
+            plan_dyn_coercions(
+                inout sess,
+                in mono,
+                in pool,
+                in fn_has_dyn,
+                in bounded,
+                origin_idx,
+                in origin_vars,
+                in origin_ev,
+                callee,
+                call_idx,
+                in dyn_names,
+                in dyn_tys,
+                depth,
+                call_span_start,
+                call_span_end,
+                inout plan,
+                inout errors
+            );
         }
         let callee_sym = u32_at(in mono.fn_names, callee);
         let (is_stub, trait_sym, method_sym) = split_stub_sym(inout sess.ctx.names, callee_sym);
@@ -547,84 +934,26 @@ fn plan_body(
             if !ok {
                 continue;
             }
-            let conf = conf_at(in sess.decls, conf_idx);
-            let mut gen_name_bytes = ChunkSeq::new[u8]();
-            generated_name_for_conf(
-                in sess.ctx.types,
-                in sess.ctx.names,
-                in sess.decls,
-                conf,
+            let target = conformance_target(
+                inout sess,
+                in mono,
+                in pool,
+                in fn_has_dyn,
+                in bounded,
+                origin_idx,
+                in origin_vars,
+                in origin_ev,
+                in context,
+                conf_idx,
                 method_sym,
-                inout gen_name_bytes
-            );
-            let gen_sym = sess.ctx.names.intern(in gen_name_bytes.as_slice());
-            let gen_idx = find_fn_idx(in mono, gen_sym);
-            let mut conf_vars = vars_new();
-            let _m1 = match_type(
-                in sess.ctx.types,
-                sess.syms,
-                in sess.decls,
-                conf.self_ty,
                 self_ty,
-                w(conf.gen_start),
-                w(conf.gen_count),
-                inout conf_vars
+                in args,
+                depth,
+                call_span_start,
+                call_span_end,
+                inout plan,
+                inout errors
             );
-            let tref = tref_at(in sess.decls, w(conf.tref));
-            let targ_count = if w(tref.arg_count) < args.len() {
-                w(tref.arg_count)
-            } else {
-                args.len()
-            };
-            for ai in 0..targ_count {
-                let actual = u32_at(in args, ai);
-                if !closed(in sess.ctx.types, actual) {
-                    continue;
-                }
-                let pattern = u32_at(in sess.decls.words, add(w(tref.arg_start), ai));
-                let _m2 = match_type(
-                    in sess.ctx.types,
-                    sess.syms,
-                    in sess.decls,
-                    pattern,
-                    actual,
-                    w(conf.gen_start),
-                    w(conf.gen_count),
-                    inout conf_vars
-                );
-            }
-            let target = if gen_idx != NONE64 && u8_at(in bounded, gen_idx) != 0 {
-                let callee_ev = callee_evidence(
-                    inout sess,
-                    in mono,
-                    in context,
-                    origin_idx,
-                    in origin_vars,
-                    in origin_ev,
-                    gen_idx,
-                    in conf_vars,
-                    call_span_start,
-                    call_span_end,
-                    inout errors
-                );
-                plan_instance(
-                    inout sess,
-                    in mono,
-                    in pool,
-                    in fn_has_dyn,
-                    in bounded,
-                    gen_idx,
-                    in conf_vars,
-                    in callee_ev,
-                    add(depth, 1),
-                    call_span_start,
-                    call_span_end,
-                    inout plan,
-                    inout errors
-                )
-            } else {
-                gen_sym
-            };
             local_span_start.push(call_span_start);
             local_span_end.push(call_span_end);
             local_target.push(target);
@@ -742,6 +1071,8 @@ fn mono_plan_body(
                 3
             } else if code == 4 {
                 4
+            } else if code == CODE_E0633 {
+                5
             } else {
                 0
             }
@@ -920,16 +1251,29 @@ pub fn session_mono_plan(inout sess: PactSession, in bytes: Slice[u8]) -> MonoPl
         let gen_count = w(u32_at(in mono.fn_gen_count, origin));
         let ty_start = w(u32_at(in plan.inst_ty_start, inst));
         let ty_count = w(u32_at(in plan.inst_ty_count, inst));
-        // The instance's types follow the origin's generics; one that
-        // binds fewer cannot be told apart by name.
-        if inst == NONE64 || ty_count != gen_count {
+        // The instance's types follow the origin's generics, but for a `dyn`
+        // parameter's, which the instance keeps; one that binds fewer
+        // cannot be told apart by name.
+        let mut dyn_generics = 0;
+        for g in 0..gen_count {
+            if is_dyn_generic(in sess.ctx.names, u32_at(in mono.gen_names, add(gen_start, g))) {
+                dyn_generics = add(dyn_generics, 1);
+            }
+        }
+        if inst == NONE64 || add(ty_count, dyn_generics) != gen_count {
             result.ok = false;
             return result;
         }
-        result.clone_var_count.push(n32(gen_count));
+        result.clone_var_count.push(n32(ty_count));
+        let mut bound_at = 0;
         for g in 0..gen_count {
-            result.var_name.push(u32_at(in mono.gen_names, add(gen_start, g)));
-            result.var_type.push(u32_at(in plan.inst_tys, add(ty_start, g)));
+            let generic = u32_at(in mono.gen_names, add(gen_start, g));
+            if is_dyn_generic(in sess.ctx.names, generic) {
+                continue;
+            }
+            result.var_name.push(generic);
+            result.var_type.push(u32_at(in plan.inst_tys, add(ty_start, bound_at)));
+            bound_at = add(bound_at, 1);
         }
     }
     for i in 0..plan.rw_caller.len() {
