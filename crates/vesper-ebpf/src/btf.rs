@@ -1331,19 +1331,12 @@ pub fn add_func_types(b: &mut BtfBuilder, prog: &crate::Program) -> Vec<FuncInfo
             .iter()
             .find(|(_, e)| *e == start)
             .map(|(n, _)| n.clone());
-        let (name, proto, linkage) = if start == 0 {
-            (
-                named.unwrap_or_else(|| prog.name.clone()),
-                main_proto,
-                FUNC_GLOBAL,
-            )
+        let (name, proto) = if start == 0 {
+            (named.unwrap_or_else(|| prog.name.clone()), main_proto)
         } else {
-            (
-                named.unwrap_or_else(|| format!("sub_{start}")),
-                sub_proto,
-                FUNC_STATIC,
-            )
+            (named.unwrap_or_else(|| format!("sub_{start}")), sub_proto)
         };
+        let linkage = func_linkage(start);
         let id = b.func(&c_identifier(&name), proto, linkage);
         infos.push(FuncInfo {
             insn_off: start as u32,
@@ -1662,6 +1655,78 @@ mod func_id_kfunc_slot_differential {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "btf::func_id+kfunc_slot port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+}
+
+#[cfg(vesper_port)]
+fn func_linkage(start: usize) -> u32 {
+    crate::port::ffi::btf_func_linkage(start as u64) as u32
+}
+
+#[cfg(not(vesper_port))]
+fn func_linkage(start: usize) -> u32 {
+    func_linkage_reference(start)
+}
+
+#[cfg(any(test, not(vesper_port)))]
+fn func_linkage_reference(start: usize) -> u32 {
+    if start == 0 { FUNC_GLOBAL } else { FUNC_STATIC }
+}
+
+#[cfg(all(test, vesper_port))]
+mod func_linkage_differential {
+    use super::*;
+
+    #[test]
+    fn vesper_func_linkage_matches_reference() {
+        for start in [0usize, 1, 2, 16, 1024, usize::MAX] {
+            assert_eq!(
+                func_linkage(start),
+                func_linkage_reference(start),
+                "start={start}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_func_linkage() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 7;
+        let time = |f: &mut dyn FnMut()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let mut port = || {
+            let _ = std::hint::black_box(func_linkage(4));
+        };
+        let mut rust = || {
+            let _ = std::hint::black_box(func_linkage_reference(4));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (
+                time(&mut port),
+                time(&mut rust),
+                time(&mut rust),
+                time(&mut port),
+            );
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "btf::func_linkage port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]

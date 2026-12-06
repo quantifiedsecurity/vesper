@@ -739,7 +739,7 @@ pub fn write_object(prog: &Program) -> Result<Vec<u8>, ElfError> {
         obj.add_relocation(
             text,
             Relocation {
-                offset: k.slot as u64 * 8,
+                offset: slot_byte_offset(k.slot),
                 symbol: sym,
                 addend: 0,
                 flags: RelocationFlags::Elf {
@@ -756,7 +756,7 @@ pub fn write_object(prog: &Program) -> Result<Vec<u8>, ElfError> {
         obj.add_relocation(
             text,
             Relocation {
-                offset: at as u64 * 8,
+                offset: slot_byte_offset(at),
                 symbol: sym,
                 addend: 0,
                 flags: RelocationFlags::Elf {
@@ -911,7 +911,7 @@ pub fn read_object(bytes: &[u8]) -> Result<Program, ElfError> {
             if s.address() == 0 {
                 name = n;
             } else {
-                functions.push((n, (s.address() / 8) as usize));
+                functions.push((n, byte_offset_to_slot(s.address())));
             }
         }
     }
@@ -1406,6 +1406,103 @@ mod classify_reloc_differential {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "elf::classify_reloc port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+}
+
+#[cfg(vesper_port)]
+fn slot_byte_offset(slot: usize) -> u64 {
+    crate::port::ffi::elf_slot_byte_offset(slot as u64)
+}
+
+#[cfg(not(vesper_port))]
+fn slot_byte_offset(slot: usize) -> u64 {
+    slot_byte_offset_reference(slot)
+}
+
+#[cfg(any(test, not(vesper_port)))]
+fn slot_byte_offset_reference(slot: usize) -> u64 {
+    (slot as u64).wrapping_mul(BPF_INSN_BYTES)
+}
+
+#[cfg(vesper_port)]
+fn byte_offset_to_slot(addr: u64) -> usize {
+    crate::port::ffi::elf_byte_offset_to_slot(addr) as usize
+}
+
+#[cfg(not(vesper_port))]
+fn byte_offset_to_slot(addr: u64) -> usize {
+    byte_offset_to_slot_reference(addr)
+}
+
+#[cfg(any(test, not(vesper_port)))]
+fn byte_offset_to_slot_reference(addr: u64) -> usize {
+    (addr / BPF_INSN_BYTES) as usize
+}
+
+#[cfg(all(test, vesper_port))]
+mod slot_offset_differential {
+    use super::*;
+
+    #[test]
+    fn vesper_slot_offset_matches_reference() {
+        for slot in [0usize, 1, 7, 128, 65_535] {
+            assert_eq!(
+                slot_byte_offset(slot),
+                slot_byte_offset_reference(slot),
+                "slot={slot}"
+            );
+        }
+        for addr in [0u64, 8, 16, 1024, 524_280] {
+            assert_eq!(
+                byte_offset_to_slot(addr),
+                byte_offset_to_slot_reference(addr),
+                "addr={addr}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_slot_offset() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 7;
+        let time = |f: &mut dyn FnMut()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let mut port = || {
+            let _ = std::hint::black_box((slot_byte_offset(12), byte_offset_to_slot(96)));
+        };
+        let mut rust = || {
+            let _ = std::hint::black_box((
+                slot_byte_offset_reference(12),
+                byte_offset_to_slot_reference(96),
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (
+                time(&mut port),
+                time(&mut rust),
+                time(&mut rust),
+                time(&mut port),
+            );
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "elf::slot_offset port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
