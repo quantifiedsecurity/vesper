@@ -701,12 +701,14 @@ pub fn write_object(prog: &Program) -> Result<Vec<u8>, ElfError> {
         }
     }
     entries.sort_by_key(|(_, e)| *e);
-    for (i, (n, e)) in entries.iter().enumerate() {
-        let end = entries.get(i + 1).map_or(insns.len(), |(_, e)| *e);
+    let starts: Vec<u64> = entries.iter().map(|(_, e)| *e as u64).collect();
+    let spans = subprog_symbol_spans(&starts, insns.len() as u64);
+    for (i, (n, _)) in entries.iter().enumerate() {
+        let (value, size) = spans[i];
         obj.add_symbol(Symbol {
             name: n.as_bytes().to_vec(),
-            value: *e as u64 * 8,
-            size: (end - e) as u64 * 8,
+            value,
+            size,
             kind: SymbolKind::Text,
             scope: if i == 0 {
                 SymbolScope::Dynamic
@@ -1084,6 +1086,100 @@ mod apply_reloc_differential {
                 let off = if is_kfunc { 0 } else { 8 };
                 acc_r ^= apply_reloc_reference(std::hint::black_box(&mut insns), off, is_kfunc, i)
                     .unwrap_or(0);
+            }
+            let d_r = t_r0.elapsed().as_nanos();
+            std::hint::black_box(acc_r);
+
+            let ratio = d_v as f64 / d_r.max(1) as f64;
+            eprintln!("round {round}: vesper={d_v}ns rust={d_r}ns ratio={ratio:.3}x");
+            ratios.push(ratio);
+        }
+        ratios.sort_by(|a, b| a.total_cmp(b));
+        eprintln!("ABBA median={:.3}x", ratios[2]);
+    }
+}
+
+#[cfg(vesper_port)]
+const SYM_SPAN_STRIDE: usize = 2;
+
+fn subprog_symbol_spans(starts: &[u64], insn_count: u64) -> Vec<(u64, u64)> {
+    #[cfg(vesper_port)]
+    {
+        let mut out = vec![0u64; starts.len() * SYM_SPAN_STRIDE];
+        crate::port_binding::elf_subprog_symbol_spans(starts, insn_count, &mut out);
+        out.as_chunks::<SYM_SPAN_STRIDE>()
+            .0
+            .iter()
+            .map(|c| (c[0], c[1]))
+            .collect()
+    }
+    #[cfg(not(vesper_port))]
+    {
+        subprog_symbol_spans_reference(starts, insn_count)
+    }
+}
+
+/// Rust reference `subprog_symbol_spans`, kept for differential tests and
+/// `#[cfg(not(vesper_port))]` builds.
+#[cfg(any(test, not(vesper_port)))]
+fn subprog_symbol_spans_reference(starts: &[u64], insn_count: u64) -> Vec<(u64, u64)> {
+    starts
+        .iter()
+        .enumerate()
+        .map(|(i, &start)| {
+            let end = starts.get(i + 1).copied().unwrap_or(insn_count);
+            let len_slots = end.saturating_sub(start);
+            (start * BPF_INSN_BYTES, len_slots * BPF_INSN_BYTES)
+        })
+        .collect()
+}
+
+#[cfg(all(test, vesper_port))]
+mod subprog_symbol_spans_differential {
+    use super::*;
+
+    #[test]
+    fn vesper_subprog_symbol_spans_match_reference() {
+        let cases: [(&[u64], u64); 5] = [
+            (&[], 0),
+            (&[0], 10),
+            (&[0, 4, 9], 15),
+            (&[0, 2, 2, 7], 7),
+            (&[0, 12], 8),
+        ];
+        for (starts, insn_count) in cases {
+            assert_eq!(
+                subprog_symbol_spans(starts, insn_count),
+                subprog_symbol_spans_reference(starts, insn_count),
+                "({starts:?}, {insn_count})"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA wall-clock benchmark; run with --ignored --nocapture"]
+    fn abba_subprog_symbol_spans() {
+        const ITERS: usize = 50_000;
+        let starts = [0u64, 4, 11, 19, 27];
+        let mut ratios = Vec::with_capacity(5);
+        for round in 0..5 {
+            let t_v0 = std::time::Instant::now();
+            let mut acc_v = 0u64;
+            for i in 0..ITERS {
+                let s = subprog_symbol_spans(std::hint::black_box(&starts), 40 + (i as u64 & 7));
+                acc_v ^= s[0].1;
+            }
+            let d_v = t_v0.elapsed().as_nanos();
+            std::hint::black_box(acc_v);
+
+            let t_r0 = std::time::Instant::now();
+            let mut acc_r = 0u64;
+            for i in 0..ITERS {
+                let s = subprog_symbol_spans_reference(
+                    std::hint::black_box(&starts),
+                    40 + (i as u64 & 7),
+                );
+                acc_r ^= s[0].1;
             }
             let d_r = t_r0.elapsed().as_nanos();
             std::hint::black_box(acc_r);
