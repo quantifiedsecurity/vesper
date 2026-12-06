@@ -287,13 +287,19 @@ runner at 32 GiB, so the replay is split over two checks, "Lean replay" and
 run every other target of the sorted list, and `VESPER_REPLAY_LOCAL_RESOURCES`
 (`memory=24576`) lifts its budget after `--config=ci_tests` to four 6 GiB slots
 on the 32GB VM. "Lean replay" also runs the model validation, the receipt export
-and the certificate replay (18 minutes cold), and "Lean replay 2" only the
-`generator_state_certificate` shards and their share of the tests. A ruleset that requires checks by
-name needs both names. The reservations themselves are unchanged. The slow
-targets are pinned to a part (`_TWO_PART_PINS` in `.aspect/logos-ci.axl`):
-`generator_state_certificate` to part 2, `lean_ir_ast` and `oracle42_acceptance`
-to part 1. On the first split the interleave put all three in part 1, which hit
-the hour with 6 of 10 tests done while part 2 finished in 25 minutes.
+and the certificate replay (18 minutes cold), and "Lean replay 2" the other half
+of the tests. A ruleset that requires checks by name needs both names. The
+reservations themselves are unchanged. The slow targets `lean_ir_ast` and
+`oracle42_acceptance` are pinned to part 1 (`_TWO_PART_PINS` in
+`.aspect/logos-ci.axl`); on the first split the interleave put the three slow
+targets in part 1, which hit the hour with 6 of 10 tests done.
+
+The five `generator_state_certificate` Lean checks each outlast the hour, even
+with all five shards running at once (#6256), so they are not in either check.
+`ci test-lean-replay` leaves them out unless `VESPER_REPLAY_SCHEDULED=only`, and
+the "Lean scheduled replay" workflow (`.github/workflows/lean-scheduled.yml`)
+runs just them nightly on main, with no pull request run: a regression in them
+shows up a day late.
 
 The Lean/Logos replay tests include `lean4lean_*42`, `logos42_acceptance`,
 `oracle42_acceptance`, `resource_oracle42` (those three in
