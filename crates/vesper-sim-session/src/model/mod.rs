@@ -857,7 +857,7 @@ pub(crate) fn validate(
     let mut timeline: BTreeMap<&str, Vec<(u64, bool)>> = BTreeMap::new();
     let mut crashes = 0u32;
     for timed in &spec.faults {
-        if timed.at_ns > max_virtual_ns {
+        if !crate::port::sim_valid_fault_time(timed.at_ns, max_virtual_ns) {
             return fail(format!(
                 "fault at {} ns exceeds max_virtual_ns",
                 timed.at_ns
@@ -1069,6 +1069,23 @@ mod tests {
                 ),
                 rust_code,
                 "crashes={crashes}, max_epochs={max_epochs}, instances={instances}, max_instances={max_instances}"
+            );
+        }
+    }
+
+    #[test]
+    fn fault_time_matches_rust() {
+        for (at_ns, max_ns) in [
+            (0u64, 0u64),
+            (1, 0),
+            (100, 100),
+            (101, 100),
+            (u64::MAX, u64::MAX),
+        ] {
+            assert_eq!(
+                crate::port::sim_valid_fault_time(at_ns, max_ns),
+                at_ns <= max_ns,
+                "at_ns={at_ns}, max_ns={max_ns}"
             );
         }
     }

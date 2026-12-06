@@ -1078,9 +1078,9 @@ fn task_plan(
         });
     }
     let cancel_after = match &task.cancel {
-        Some(CancelSpec {
-            after_submissions: 0,
-        }) => return Err(context("after_submissions must be at least 1".into())),
+        Some(spec) if !crate::port::sim_valid_cancel_after(spec.after_submissions) => {
+            return Err(context("after_submissions must be at least 1".into()));
+        }
         Some(spec) => Some(spec.after_submissions),
         None => None,
     };
@@ -1313,6 +1313,17 @@ mod tests {
                 ),
                 rust_code,
                 "entries={entries}, initial={initial}, restart={restart}"
+            );
+        }
+    }
+
+    #[test]
+    fn cancel_after_matches_rust() {
+        for n in [0u64, 1, 2, u64::MAX] {
+            assert_eq!(
+                crate::port::sim_valid_cancel_after(n),
+                n > 0,
+                "after_submissions={n}"
             );
         }
     }
