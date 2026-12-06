@@ -9,6 +9,7 @@ pub const QUOTATION_INTERFACE: &str = "vesper:forge-quote/quotation@0.1.0";
 pub const WIT_SOURCE: &str = include_str!("../wit/forge-quote/quotation.wit");
 
 /// Longest accepted macro entry-point name, in bytes.
+#[cfg(any(not(vesper_port), test))]
 const MAX_ENTRY_BYTES: usize = 256;
 /// Most arguments one invocation may carry.
 const MAX_ARGUMENTS: usize = 64;
@@ -233,10 +234,11 @@ impl Limits {
         if inv.protocol_version != PROTOCOL_VERSION {
             return Err(Error::Protocol);
         }
-        if inv.entry.is_empty()
-            || inv.entry.len() > MAX_ENTRY_BYTES
-            || inv.entry.chars().any(char::is_control)
-        {
+        #[cfg(vesper_port)]
+        let entry_ok = crate::binding::quote_check_entry(&inv.entry);
+        #[cfg(not(vesper_port))]
+        let entry_ok = check_entry_ref(&inv.entry);
+        if !entry_ok {
             return Err(Error::Entry);
         }
         bound(inv.slots.len(), self.max_slots, Resource::Slots)?;
@@ -726,6 +728,11 @@ fn invocation_size_ref(inv: &Invocation) -> Result<usize, Error> {
     Ok(n)
 }
 
+#[cfg(any(not(vesper_port), test))]
+fn check_entry_ref(entry: &str) -> bool {
+    !entry.is_empty() && entry.len() <= MAX_ENTRY_BYTES && !entry.chars().any(char::is_control)
+}
+
 #[cfg(all(test, vesper_port))]
 mod port_differential {
     use super::*;
@@ -900,6 +907,28 @@ mod port_differential {
             ],
         };
         assert_eq!(invocation_size(&inv), invocation_size_ref(&inv));
+
+        let long_ok = "a".repeat(256);
+        let long_bad = "a".repeat(257);
+        let entries = [
+            "",
+            "derive_wire_hash",
+            "ok_123",
+            "bad\nline",
+            "bad\x7fdel",
+            "bad\u{0085}nel",
+            "bad\u{009f}apc",
+            "ok\u{00a0}nbsp",
+            &long_ok,
+            &long_bad,
+        ];
+        for &e in &entries {
+            assert_eq!(
+                crate::binding::quote_check_entry(e),
+                check_entry_ref(e),
+                "entry {e:?}"
+            );
+        }
     }
 
     #[test]

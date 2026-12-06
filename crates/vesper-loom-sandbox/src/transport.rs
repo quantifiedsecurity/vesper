@@ -347,6 +347,30 @@ impl TransportLimits {
 
     pub fn check_invocation(&self, inv: &Invocation) -> Result<(), TransportViolation> {
         self.check_tokens(&inv.tokens)?;
+        #[cfg(vesper_port)]
+        {
+            let arg_lens: Vec<u64> = inv.args.iter().map(|a| a.len() as u64).collect();
+            let (ok, bytes) = crate::binding::transport_check_invocation_args(
+                inv.entry.len() as u64,
+                &arg_lens,
+                self.max_text_bytes as u64,
+            );
+            if !ok {
+                return Err(TransportViolation::TooMuchText {
+                    bytes: bytes as usize,
+                    limit: self.max_text_bytes,
+                });
+            }
+            Ok(())
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.check_invocation_args_ref(inv)
+        }
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    fn check_invocation_args_ref(&self, inv: &Invocation) -> Result<(), TransportViolation> {
         let args: usize = inv.args.iter().map(String::len).sum::<usize>() + inv.entry.len();
         if args > self.max_text_bytes {
             return Err(TransportViolation::TooMuchText {
@@ -358,6 +382,35 @@ impl TransportLimits {
     }
 
     pub fn check_diagnostics(&self, diags: &[Diagnostic]) -> Result<(), TransportViolation> {
+        #[cfg(vesper_port)]
+        {
+            let lens: Vec<u64> = diags.iter().map(|d| d.message.len() as u64).collect();
+            let (code, val) = crate::binding::transport_check_diagnostics(
+                &lens,
+                self.max_diagnostics as u64,
+                self.max_text_bytes as u64,
+            );
+            match code {
+                TV_OK => Ok(()),
+                TV_TOO_MANY_SCOPES => Err(TransportViolation::TooManyDiagnostics {
+                    count: val as usize,
+                    limit: self.max_diagnostics,
+                }),
+                TV_TOO_MUCH_TEXT => Err(TransportViolation::TooMuchText {
+                    bytes: val as usize,
+                    limit: self.max_text_bytes,
+                }),
+                other => panic!("unexpected diagnostic violation code {other}"),
+            }
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.check_diagnostics_ref(diags)
+        }
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    fn check_diagnostics_ref(&self, diags: &[Diagnostic]) -> Result<(), TransportViolation> {
         if diags.len() > self.max_diagnostics {
             return Err(TransportViolation::TooManyDiagnostics {
                 count: diags.len(),
@@ -543,6 +596,31 @@ mod tests {
                 limits.check_tokens(&tokens),
                 limits.check_tokens_ref(&tokens),
                 "case {i}"
+            );
+            let inv = Invocation {
+                protocol_version: PROTOCOL_VERSION,
+                step: StepKind::ProcMacro,
+                entry: "x".repeat((i % 16) + 1),
+                args: vec!["y".repeat(i % 20); i % 5],
+                tokens: Vec::new(),
+            };
+            assert_eq!(
+                limits.check_invocation(&inv),
+                limits.check_invocation_args_ref(&inv),
+                "inv {i}"
+            );
+            let diags = vec![
+                Diagnostic {
+                    severity: Severity::Warning,
+                    message: "d".repeat(i % 20),
+                    span: None,
+                };
+                i % 12
+            ];
+            assert_eq!(
+                limits.check_diagnostics(&diags),
+                limits.check_diagnostics_ref(&diags),
+                "diags {i}"
             );
         }
     }
