@@ -2958,6 +2958,7 @@ unsafe extern "C" {
     fn vesper_h3_h3_code_is_reserved(code: i64) -> i64;
     fn vesper_h3_h3_code_webtransport(n: i64) -> i64;
     fn vesper_h3_h3_code_webtransport_decode(code: i64) -> i64;
+    fn vesper_h3_h3_is_hop_by_hop_header(name: *mut u64) -> i64;
     fn vesper_h3_h3_parse_request(result: *mut u64, bytes: *mut u64, meta: *mut u64) -> i64;
     fn vesper_h3_h3_parse_response(result: *mut u64, bytes: *mut u64, meta: *mut u64) -> i64;
     fn vesper_h3_h3_priority_parse(result: *mut u64, value: *mut u64) -> i64;
@@ -3800,6 +3801,15 @@ pub fn h3_code_webtransport_decode(code: u64) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_h3_h3_code_webtransport_decode(code as i64) };
     raw as u64
+}
+
+/// Calls `h3_is_hop_by_hop_header` of the Vesper library `h3` (`vesper_h3_h3_is_hop_by_hop_header`).
+pub fn h3_is_hop_by_hop_header(name: &[u8]) -> bool {
+    // SAFETY: `vesper_h3_h3_is_hop_by_hop_header` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(name, |view_name| unsafe { vesper_h3_h3_is_hop_by_hop_header(view_name) });
+    raw != 0
 }
 
 /// Calls `h3_parse_request` of the Vesper library `h3` (`vesper_h3_h3_parse_request`).

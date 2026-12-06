@@ -102,10 +102,10 @@ pub fn from_prism(response: PrismResponse) -> (Response, bool) {
         .into_iter()
         .filter_map(|(name, value)| {
             let name = name.to_ascii_lowercase();
-            match name.as_str() {
-                "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding"
-                | "upgrade" | "content-length" => None,
-                _ => Some(Field::new(name, value)),
+            if crate::qpack::port::binding::h3_is_hop_by_hop_header(name.as_bytes()) {
+                None
+            } else {
+                Some(Field::new(name, value))
             }
         })
         .collect();
