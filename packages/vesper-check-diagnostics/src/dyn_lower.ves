@@ -23,6 +23,9 @@ use @vesper/check-dyn::fnobj::{uses_fn_objects};
 // The span base of function objects (`dyn_fn`); not used, as a module with
 // function objects is declined.
 const NO_SPAN_BASE: u64 = 0;
+// A name interned in the lowered module so that @vesper/check-collect's gate
+// (`dyn_params_lowered`, a `__dyn__` prefix) knows the lowering ran.
+const DYN_LOWERED_MARKER: Str = "__dyn__lowered";
 
 pub struct DynLowered {
     pub ast: Ast,
@@ -37,8 +40,6 @@ pub struct DynLowered {
 pub enum DynStage {
     // The module writes no `dyn`.
     DynNone,
-    // The module writes function objects or boxed objects.
-    DynUnported,
     // `dyn_trait::lower`'s diagnostics, in its order.
     DynRejected(DataDiags),
     DynLoweredModule(DynLowered)
@@ -63,39 +64,11 @@ fn has_dyn_type(in a: Ast) -> bool {
     false
 }
 
-// Whether a `dyn` type is written anywhere but as the whole type of a
-// parameter (a parameter's type is replaced by the lowering and left in the
-// arena unreferenced): a boxed object, whose trait arguments name the
-// object, or the type argument of `Box::new[dyn Trait]`.
-fn dyn_beyond_parameters(in a: Ast) -> bool {
-    let mut as_parameter = ChunkSeq::new[bool]();
-    as_parameter.resize(a.types.len(), false);
-    for i in 0..a.params.len() {
-        match a.params.at(i) {
-            Option::Some(param) => {
-                if param.ty != none() && is_dyn_type(in a, param.ty) {
-                    let ok = as_parameter.try_set(widen_u64(param.ty), true);
-                }
-            },
-            Option::None => {},
-        }
-    }
-    for t in 0..a.types.len() {
-        if is_dyn_type(in a, wrapping_u32(t)) && !as_parameter.try_get(t).unwrap_or(false) {
-            return true;
-        }
-    }
-    false
-}
-
 // `dyn_trait::lower` of `a`, run on a copy.
 pub fn lower_dyn_module(in a: Ast) -> DynStage {
     if !has_dyn_type(in a) {
         return DynStage::DynNone;
     }
-    // Boxed objects are checked by a later step: a module that writes one is
-    // lowered only to report the lowering's diagnostics.
-    let beyond = dyn_beyond_parameters(in a);
     let mut scratch = String::new();
     let copy = ast_clone_in_heap(in a, inout scratch);
     let mut ctx = d_new(sink copy, NO_SPAN_BASE);
@@ -105,9 +78,9 @@ pub fn lower_dyn_module(in a: Ast) -> DynStage {
     if !lower_dyn(inout ctx) {
         return DynStage::DynRejected(ctx.diags);
     }
-    if beyond {
-        return DynStage::DynUnported;
-    }
+    // The lowering ran: the gate of `other_frontend` lets the module's boxed
+    // objects through (see `dyn_params_lowered`).
+    let marker = ctx.ast.names.intern(in DYN_LOWERED_MARKER);
     DynStage::DynLoweredModule(DynLowered { ast: ctx.ast, forwards: ctx.forwards })
 }
 

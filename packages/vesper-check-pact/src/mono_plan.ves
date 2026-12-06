@@ -13,7 +13,7 @@ use @vesper/check-data::util::{add, n32, u32_at, u64_at, u8_at, w};
 use self::decl::{Conf, Decls, Gen, TRef, TraitRow};
 use self::mono_check::{
     CxPool, MonoDiags, MonoTables, check_obligations, close_bounded, closed, diags_new, get_call_cx,
-    get_fn_cx, is_dyn_generic, push_diag, read_mono_tables
+    get_fn_cx, is_dyn_generic, push_diag, read_box_coercions, read_mono_tables
 };
 use self::resolve::{
     CxHeader, conf_at, failure_msg, find_trait_idx, gen_at, generated_name_for_conf, put_bytes,
@@ -1007,6 +1007,37 @@ fn plan_body(
             local_target.push(target);
         }
     }
+    // The boxed-object coercions (`box_coercions_in`): each concrete value
+    // boxed as `dyn Trait` needs a vtable.
+    let box_start = w(u32_at(in mono.fn_box_start, origin_idx));
+    let box_count = w(u32_at(in mono.fn_box_count, origin_idx));
+    if box_count > 0 {
+        let box_context = get_fn_cx(in pool, origin_idx);
+        for bi in 0..box_count {
+            let at = add(box_start, bi);
+            let raw_ty = u32_at(in mono.box_ty, at);
+            let subst_ty = substitute(inout sess.ctx.types, raw_ty, in origin_vars);
+            let box_ty = default_type(inout sess.ctx.types, subst_ty);
+            plan_dyn_vtable(
+                inout sess,
+                in mono,
+                in pool,
+                in fn_has_dyn,
+                in bounded,
+                origin_idx,
+                in origin_vars,
+                in origin_ev,
+                in box_context,
+                box_ty,
+                u32_at(in mono.box_trait, at),
+                depth,
+                u64_at(in mono.box_span_start, at),
+                u64_at(in mono.box_span_end, at),
+                inout plan,
+                inout errors
+            );
+        }
+    }
     for i in 0..local_span_start.len() {
         plan.rw_caller.push(caller_sym);
         plan.rw_span_start.push(u64_at(in local_span_start, i));
@@ -1025,12 +1056,14 @@ fn mono_plan_body(
     read_q_names(inout reader, in bytes, inout sess.ctx.names, inout nmap);
     let mut tmap = ChunkSeq::new[u32]();
     read_q_types(inout reader, in bytes, inout sess.ctx, in nmap, inout tmap);
-    let (mono, pool) = read_mono_tables(inout reader, in bytes, inout sess, in nmap, in tmap);
+    let (tables, pool) = read_mono_tables(inout reader, in bytes, inout sess, in nmap, in tmap);
+    let mut mono = tables;
     let fn_count = mono.fn_names.len();
     let mut fn_has_dyn = ChunkSeq::with_capacity[u8](fn_count);
     for _ in 0..fn_count {
         fn_has_dyn.push(if reader.word(in bytes) != 0 { 1 } else { 0 });
     }
+    read_box_coercions(inout reader, in bytes, inout mono, in nmap, in tmap);
     let mut errors = diags_new();
     let bounded = close_bounded(in sess.ctx.types, in sess.ctx.names, in mono, inout errors);
     check_obligations(inout sess, in mono, in pool, inout errors);
@@ -1185,12 +1218,14 @@ pub fn session_mono_plan(inout sess: PactSession, in bytes: Slice[u8]) -> MonoPl
     read_q_names(inout reader, in bytes, inout sess.ctx.names, inout nmap);
     let mut tmap = ChunkSeq::new[u32]();
     read_q_types(inout reader, in bytes, inout sess.ctx, in nmap, inout tmap);
-    let (mono, pool) = read_mono_tables(inout reader, in bytes, inout sess, in nmap, in tmap);
+    let (tables, pool) = read_mono_tables(inout reader, in bytes, inout sess, in nmap, in tmap);
+    let mut mono = tables;
     let fn_count = mono.fn_names.len();
     let mut fn_has_dyn = ChunkSeq::with_capacity[u8](fn_count);
     for _ in 0..fn_count {
         fn_has_dyn.push(if reader.word(in bytes) != 0 { 1 } else { 0 });
     }
+    read_box_coercions(inout reader, in bytes, inout mono, in nmap, in tmap);
     let mut errors = diags_new();
     let bounded = close_bounded(in sess.ctx.types, in sess.ctx.names, in mono, inout errors);
     check_obligations(inout sess, in mono, in pool, inout errors);

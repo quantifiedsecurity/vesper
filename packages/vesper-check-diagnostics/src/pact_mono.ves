@@ -18,7 +18,7 @@ use @vesper/ast::{
 use @vesper/check-collect::{name_text};
 use @vesper/check-core-typing::exprs::{
     ANSWER_A, ANSWER_END, ANSWER_FUNCTION, ANSWER_KIND, ANSWER_START, ANSWER_WIDTH, CALL_ROW_COUNT,
-    CALL_ROW_WIDTH, CALL_VAR_NAME, CALL_VAR_TYPE, CALL_VAR_WIDTH, Ck
+    BOX_ROW_WIDTH, CALL_ROW_WIDTH, CALL_VAR_NAME, CALL_VAR_TYPE, CALL_VAR_WIDTH, Ck
 };
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, Types};
@@ -1002,6 +1002,54 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast, input_types: u64) -> Optio
             }
         }
         body.push(if has_dyn { 1 } else { 0 });
+    }
+    // The boxed-object coercions of each function (`box_coercions_in`): the
+    // call span, the value type and the trait name.
+    for fi in 0..fns.len() {
+        let f = fn_at(in a, u32_at(in fns, fi));
+        let mut count: u64 = 0;
+        for r in 0..ck.box_coercions.len() / BOX_ROW_WIDTH {
+            let row = wrapping_mul(r, BOX_ROW_WIDTH);
+            let start = u64_at(in ck.box_coercions, row);
+            let end = u64_at(in ck.box_coercions, add(row, 1));
+            if start >= w(f.start) && end <= w(f.end) {
+                count = add(count, 1);
+            }
+        }
+        body.push(count);
+        for r in 0..ck.box_coercions.len() / BOX_ROW_WIDTH {
+            let row = wrapping_mul(r, BOX_ROW_WIDTH);
+            let start = u64_at(in ck.box_coercions, row);
+            let end = u64_at(in ck.box_coercions, add(row, 1));
+            if start < w(f.start) || end > w(f.end) {
+                continue;
+            }
+            // A model in scope would change the conformance the vtable uses,
+            // and a trait with arguments has no vtable here.
+            let box_layers = model_scopes_at(in original, start);
+            if box_layers.len() != 0 {
+                return Option::None;
+            }
+            let trait_ty = n32(u64_at(in ck.box_coercions, add(row, 3)));
+            let trait_node = ck.ctx.types.node(trait_ty);
+            if trait_node.kind != TyKind::Named || trait_node.n != 0 {
+                return Option::None;
+            }
+            body.push(start);
+            body.push(end);
+            let ty_word = enc_type(
+                inout e,
+                in ck.ctx.types,
+                in ck.ctx.names,
+                n32(u64_at(in ck.box_coercions, add(row, 2)))
+            );
+            body.push(ty_word);
+            let name_word = enc_symbol(inout e, in ck.ctx.names, trait_node.name);
+            body.push(name_word);
+        }
+    }
+    if e.failed {
+        return Option::None;
     }
     let mut words = ChunkSeq::new[u64]();
     words.push(e.name_count);

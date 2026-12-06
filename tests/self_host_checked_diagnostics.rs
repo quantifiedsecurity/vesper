@@ -3854,6 +3854,33 @@ fn generic_trait_sources_match_rust_or_decline() {
     );
 }
 
+/// Boxed trait objects (#5986, D3c of #5978): `Box[dyn Trait]` is a value
+/// whose calls go through the trait's vtable stubs, and `Box::new[dyn
+/// Trait](x)` is the coercion.
+const DYN_BOX_SOURCES: &[&str] = &[
+    // Valid: boxed values, a boxed parameter, two types behind one object type.
+    "{T}fn main() -> i64 { let b: Box[dyn Shape] = Box::new[dyn Shape](Circle { r: 2 }); b.area() }",
+    "{T}fn total(in b: Box[dyn Shape]) -> i64 { wrapping_add(b.area(), b.sides()) } fn main() -> i64 { let b: Box[dyn Shape] = Box::new[dyn Shape](Rect { w: 3, h: 5 }); let c: Box[dyn Shape] = Box::new[dyn Shape](7); wrapping_add(total(in b), total(in c)) }",
+    // Rejected: no conformance, boxing a `dyn` value, a missing method.
+    "{T}fn main() -> i64 { let b: Box[dyn Shape] = Box::new[dyn Shape](true); b.area() }",
+    "{T}fn f(in s: dyn Shape) -> i64 { let b: Box[dyn Shape] = Box::new[dyn Shape](s); b.area() } fn main() -> i64 { f(in 3) }",
+    "{T}fn main() -> i64 { let b: Box[dyn Shape] = Box::new[dyn Shape](Circle { r: 1 }); b.volume() }",
+];
+
+#[test]
+fn dyn_boxed_objects_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in DYN_BOX_SOURCES.iter().enumerate() {
+        tally.compare(&format!("dyn box {i}"), &source.replace("{T}", DYN_TRAITS));
+    }
+    tally.report("dyn boxed sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
 /// Inherent impls whose methods carry the impl's bounds
 /// (`impl [T: mod copy + Show] P[T] { .. }`): checked once generically, then
 /// instantiated like bounded functions, a method call naming the instance.
