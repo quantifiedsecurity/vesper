@@ -836,56 +836,68 @@ pub fn read_object(bytes: &[u8]) -> Result<Program, ElfError> {
     }
     let mut kfuncs = Vec::new();
     let mut map_relocs = Vec::new();
+    const RELOC_CLASS_KFUNC: u64 = 0;
+    const RELOC_CLASS_MAP: u64 = 1;
+    const RELOC_CLASS_ERR_UNSUPPORTED_CALL: u64 = 2;
+    const RELOC_CLASS_ERR_NON_MAP: u64 = 4;
     for (off, rel) in text.relocations() {
-        if rel.flags()
-            == (RelocationFlags::Elf {
-                r_type: object::elf::R_BPF_64_32,
-            })
-        {
-            // a kfunc call: an undefined symbol named after the function
-            let object::RelocationTarget::Symbol(si) = rel.target() else {
-                return Err(ElfError::Malformed("relocation without symbol".into()));
-            };
-            let sym = file
-                .symbol_by_index(si)
-                .map_err(|e| ElfError::Read(e.to_string()))?;
-            if !sym.is_undefined() {
+        let r_type = match rel.flags() {
+            RelocationFlags::Elf { r_type } => r_type,
+            _ => 0,
+        };
+        let sym_opt = match rel.target() {
+            object::RelocationTarget::Symbol(si) => Some(
+                file.symbol_by_index(si)
+                    .map_err(|e| ElfError::Read(e.to_string()))?,
+            ),
+            _ => None,
+        };
+        let (has_symbol, sym_undefined, sym_in_maps) = match &sym_opt {
+            Some(sym) => (
+                true,
+                sym.is_undefined(),
+                sym.section_index() == maps_index && maps_index.is_some(),
+            ),
+            None => (false, false, false),
+        };
+        match classify_reloc(r_type, has_symbol, sym_undefined, sym_in_maps) {
+            RELOC_CLASS_KFUNC => {
+                let sym = sym_opt.expect("kfunc reloc has symbol");
+                let slot = apply_reloc(&mut insns, off, true, 0)?;
+                kfuncs.push(crate::program::KfuncRef {
+                    slot,
+                    name: sym
+                        .name()
+                        .map_err(|e| ElfError::Read(e.to_string()))?
+                        .to_owned(),
+                });
+            }
+            RELOC_CLASS_MAP => {
+                let sym = sym_opt.expect("map reloc has symbol");
+                let m = find_u64(&map_at, sym.address())
+                    .ok_or_else(|| ElfError::Malformed("relocation to unknown map".into()))?;
+                let slot = apply_reloc(&mut insns, off, false, m)?;
+                map_relocs.push((slot, m));
+            }
+            RELOC_CLASS_ERR_UNSUPPORTED_CALL => {
                 return Err(ElfError::Malformed(format!(
                     "unsupported call relocation at {off}"
                 )));
             }
-            let slot = apply_reloc(&mut insns, off, true, 0)?;
-            kfuncs.push(crate::program::KfuncRef {
-                slot,
-                name: sym
-                    .name()
-                    .map_err(|e| ElfError::Read(e.to_string()))?
-                    .to_owned(),
-            });
-            continue;
+            RELOC_CLASS_ERR_NON_MAP => {
+                return Err(ElfError::Malformed("relocation to a non-map symbol".into()));
+            }
+            _ => {
+                if !has_symbol
+                    && (r_type == object::elf::R_BPF_64_32 || r_type == object::elf::R_BPF_64_64)
+                {
+                    return Err(ElfError::Malformed("relocation without symbol".into()));
+                }
+                return Err(ElfError::Malformed(format!(
+                    "unsupported relocation at {off}"
+                )));
+            }
         }
-        if rel.flags()
-            != (RelocationFlags::Elf {
-                r_type: object::elf::R_BPF_64_64,
-            })
-        {
-            return Err(ElfError::Malformed(format!(
-                "unsupported relocation at {off}"
-            )));
-        }
-        let object::RelocationTarget::Symbol(si) = rel.target() else {
-            return Err(ElfError::Malformed("relocation without symbol".into()));
-        };
-        let sym = file
-            .symbol_by_index(si)
-            .map_err(|e| ElfError::Read(e.to_string()))?;
-        if sym.section_index() != maps_index || maps_index.is_none() {
-            return Err(ElfError::Malformed("relocation to a non-map symbol".into()));
-        }
-        let m = find_u64(&map_at, sym.address())
-            .ok_or_else(|| ElfError::Malformed("relocation to unknown map".into()))?;
-        let slot = apply_reloc(&mut insns, off, false, m)?;
-        map_relocs.push((slot, m));
     }
     map_relocs.sort_unstable();
     let mut name = String::new();
@@ -1284,5 +1296,119 @@ mod elf_scans_differential {
         }
         ratios.sort_by(|a, b| a.total_cmp(b));
         eprintln!("ABBA median={:.3}x", ratios[2]);
+    }
+}
+
+#[cfg(vesper_port)]
+fn classify_reloc(r_type: u32, has_symbol: bool, sym_undefined: bool, sym_in_maps: bool) -> u64 {
+    crate::port::ffi::elf_classify_reloc(u64::from(r_type), has_symbol, sym_undefined, sym_in_maps)
+}
+
+#[cfg(not(vesper_port))]
+fn classify_reloc(r_type: u32, has_symbol: bool, sym_undefined: bool, sym_in_maps: bool) -> u64 {
+    classify_reloc_reference(r_type, has_symbol, sym_undefined, sym_in_maps)
+}
+
+#[cfg(any(test, not(vesper_port)))]
+fn classify_reloc_reference(
+    r_type: u32,
+    has_symbol: bool,
+    sym_undefined: bool,
+    sym_in_maps: bool,
+) -> u64 {
+    const RELOC_CLASS_KFUNC: u64 = 0;
+    const RELOC_CLASS_MAP: u64 = 1;
+    const RELOC_CLASS_ERR_UNSUPPORTED_CALL: u64 = 2;
+    const RELOC_CLASS_ERR_UNSUPPORTED_RELOC: u64 = 3;
+    const RELOC_CLASS_ERR_NON_MAP: u64 = 4;
+    if r_type == object::elf::R_BPF_64_32 {
+        if !has_symbol {
+            return RELOC_CLASS_ERR_UNSUPPORTED_RELOC;
+        }
+        if !sym_undefined {
+            return RELOC_CLASS_ERR_UNSUPPORTED_CALL;
+        }
+        return RELOC_CLASS_KFUNC;
+    }
+    if r_type != object::elf::R_BPF_64_64 || !has_symbol {
+        return RELOC_CLASS_ERR_UNSUPPORTED_RELOC;
+    }
+    if !sym_in_maps {
+        return RELOC_CLASS_ERR_NON_MAP;
+    }
+    RELOC_CLASS_MAP
+}
+
+#[cfg(all(test, vesper_port))]
+mod classify_reloc_differential {
+    use super::*;
+
+    #[test]
+    fn vesper_classify_reloc_matches_reference() {
+        for r_type in [0u32, object::elf::R_BPF_64_64, object::elf::R_BPF_64_32, 99] {
+            for has_symbol in [false, true] {
+                for sym_undefined in [false, true] {
+                    for sym_in_maps in [false, true] {
+                        assert_eq!(
+                            classify_reloc(r_type, has_symbol, sym_undefined, sym_in_maps),
+                            classify_reloc_reference(
+                                r_type,
+                                has_symbol,
+                                sym_undefined,
+                                sym_in_maps
+                            ),
+                            "r_type={r_type}, has_symbol={has_symbol}, sym_undefined={sym_undefined}, sym_in_maps={sym_in_maps}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_classify_reloc() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 7;
+        let time = |f: &mut dyn FnMut()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let mut port = || {
+            let _ =
+                std::hint::black_box(classify_reloc(object::elf::R_BPF_64_64, true, false, true));
+        };
+        let mut rust = || {
+            let _ = std::hint::black_box(classify_reloc_reference(
+                object::elf::R_BPF_64_64,
+                true,
+                false,
+                true,
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (
+                time(&mut port),
+                time(&mut rust),
+                time(&mut rust),
+                time(&mut port),
+            );
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "elf::classify_reloc port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
     }
 }

@@ -1198,6 +1198,7 @@ unsafe extern "C" {
     fn vesper_ebpf_core_types_match(lt: *mut u64, ltext: *mut u64, p: i64, tab: *mut u64, idx: *mut u64, strs: *mut u64, id: i64, behind_ptr: i64, depth: i64) -> i64;
     fn vesper_ebpf_core_values(kind: i64, lt: *mut u64, ltext: *mut u64, access: *mut u64, tab: *mut u64, idx: *mut u64, strs: *mut u64, cands: *mut u64) -> i64;
     fn vesper_ebpf_elf_apply_reloc(insns: *mut u64, off: i64, kind: i64, map_idx: i64) -> i64;
+    fn vesper_ebpf_elf_classify_reloc(r_type: i64, has_symbol: i64, sym_undefined: i64, sym_in_maps: i64) -> i64;
     fn vesper_ebpf_elf_cstr_len(bytes: *mut u64) -> i64;
     fn vesper_ebpf_elf_find_u64(hay: *mut u64, needle: i64, idx_out: *mut u64) -> i64;
     fn vesper_ebpf_elf_map_fields(kind_type: i64, is_ringbuf: i64, key_size: i64, value_size: i64, max_entries: i64, flags: i64, dst: *mut u64) -> i64;
@@ -1728,6 +1729,15 @@ pub fn elf_apply_reloc(insns: &mut [crate::port::vesper__ebpf__insn__RawInsn], o
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(insns, |view_insns| unsafe { vesper_ebpf_elf_apply_reloc(view_insns, off as i64, kind as i64, map_idx as i64) });
+    raw as u64
+}
+
+/// Calls `elf_classify_reloc` of the Vesper library `ebpf` (`vesper_ebpf_elf_classify_reloc`).
+pub fn elf_classify_reloc(r_type: u64, has_symbol: bool, sym_undefined: bool, sym_in_maps: bool) -> u64 {
+    // SAFETY: `vesper_ebpf_elf_classify_reloc` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ebpf_elf_classify_reloc(r_type as i64, has_symbol as i64, sym_undefined as i64, sym_in_maps as i64) };
     raw as u64
 }
 
