@@ -22,10 +22,12 @@ unsafe extern "C" {
     fn vesper_forge_runner_live_allocations() -> i64;
     fn vesper_forge_runner_box_new(size: i64) -> i64;
     fn vesper_forge_runner_forge_entry_valid(entry: *mut u64, max_entry_bytes: i64) -> i64;
+    fn vesper_forge_runner_forge_guest_path_ok(path: *mut u64) -> i64;
     fn vesper_forge_runner_forge_quote_invocation_budget_ok(len: i64, max_invocation_bytes: i64, max_work: i64) -> i64;
     fn vesper_forge_runner_forge_quote_preflight_work(bytes: i64, nodes: i64, max_work: i64) -> i64;
     fn vesper_forge_runner_forge_record_encoded_len(header_bytes: i64, token_bytes: i64, diag_bytes: i64, scope_bytes: i64, n_tokens: i64, n_diags: i64, n_scopes: i64, text_bytes: i64, stdout_bytes: i64, stderr_bytes: i64) -> i64;
     fn vesper_forge_runner_forge_record_expected_len(header_bytes: i64, token_bytes: i64, diag_bytes: i64, scope_bytes: i64, n_tokens: i64, n_diags: i64, n_scopes: i64, n_text: i64, n_stdout: i64, n_stderr: i64, out_len: *mut u64) -> i64;
+    fn vesper_forge_runner_forge_request_limits_check(fuel_zero: i64, mem_zero: i64, inst_zero: i64, backstop_zero: i64, max_tokens: i64, cap_tokens: i64, max_text: i64, cap_text: i64, max_scopes_per_tok: i64, cap_scopes_per_tok: i64, max_total_scopes: i64, cap_total_scopes: i64, max_diags: i64, cap_diags: i64, max_mem: i64, cap_mem: i64, max_stdio: i64, cap_stdio: i64) -> i64;
     fn vesper_forge_runner_forge_tag_kind_id(kind: i64, delim: i64) -> i64;
     fn vesper_forge_runner_forge_tag_severity_id(tag: i64) -> i64;
     fn vesper_forge_runner_forge_worst_case_record(header_bytes: i64, token_bytes: i64, diag_bytes: i64, scope_bytes: i64, text_sections: i64, stdio_streams: i64, max_tokens: i64, max_diagnostics: i64, max_total_scopes: i64, max_text_bytes: i64, max_stdio_bytes: i64, out_size: *mut u64) -> i64;
@@ -50,6 +52,15 @@ pub fn forge_entry_valid(entry: &str, max_entry_bytes: u64) -> bool {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_str(entry, |view_entry| unsafe { vesper_forge_runner_forge_entry_valid(view_entry, max_entry_bytes as i64) });
     raw != 0
+}
+
+/// Calls `forge_guest_path_ok` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_guest_path_ok`).
+pub fn forge_guest_path_ok(path: &str) -> u8 {
+    // SAFETY: `vesper_forge_runner_forge_guest_path_ok` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(path, |view_path| unsafe { vesper_forge_runner_forge_guest_path_ok(view_path) });
+    raw as u8
 }
 
 /// Calls `forge_quote_invocation_budget_ok` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_quote_invocation_budget_ok`).
@@ -86,6 +97,15 @@ pub fn forge_record_expected_len(header_bytes: u64, token_bytes: u64, diag_bytes
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(out_len, |view_out_len| unsafe { vesper_forge_runner_forge_record_expected_len(header_bytes as i64, token_bytes as i64, diag_bytes as i64, scope_bytes as i64, n_tokens as i64, n_diags as i64, n_scopes as i64, n_text as i64, n_stdout as i64, n_stderr as i64, view_out_len) });
     raw != 0
+}
+
+/// Calls `forge_request_limits_check` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_request_limits_check`).
+pub fn forge_request_limits_check(fuel_zero: bool, mem_zero: bool, inst_zero: bool, backstop_zero: bool, max_tokens: u64, cap_tokens: u64, max_text: u64, cap_text: u64, max_scopes_per_tok: u64, cap_scopes_per_tok: u64, max_total_scopes: u64, cap_total_scopes: u64, max_diags: u64, cap_diags: u64, max_mem: u64, cap_mem: u64, max_stdio: u64, cap_stdio: u64) -> u8 {
+    // SAFETY: `vesper_forge_runner_forge_request_limits_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_forge_runner_forge_request_limits_check(fuel_zero as i64, mem_zero as i64, inst_zero as i64, backstop_zero as i64, max_tokens as i64, cap_tokens as i64, max_text as i64, cap_text as i64, max_scopes_per_tok as i64, cap_scopes_per_tok as i64, max_total_scopes as i64, cap_total_scopes as i64, max_diags as i64, cap_diags as i64, max_mem as i64, cap_mem as i64, max_stdio as i64, cap_stdio as i64) };
+    raw as u8
 }
 
 /// Calls `forge_tag_kind_id` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_tag_kind_id`).

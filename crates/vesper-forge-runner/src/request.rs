@@ -142,49 +142,93 @@ impl MacroRequest {
             seen.push((&i.guest_path, parts));
         }
         let l = &self.limits;
-        for (field, zero) in [
-            ("fuel", l.fuel == 0),
-            ("max_memory_bytes", l.max_memory_bytes == 0),
-            ("max_instances", l.max_instances == 0),
-            ("wall_clock_backstop", l.wall_clock_backstop.is_zero()),
-        ] {
-            if zero {
-                return Err(RequestError::ZeroLimit { field });
-            }
-        }
         let t = &l.transport;
         let c = &caps.transport;
-        for (field, value, cap) in [
-            ("transport.max_tokens", t.max_tokens, c.max_tokens),
-            (
-                "transport.max_text_bytes",
-                t.max_text_bytes,
-                c.max_text_bytes,
-            ),
-            (
-                "transport.max_scopes_per_token",
-                t.max_scopes_per_token,
-                c.max_scopes_per_token,
-            ),
-            (
-                "transport.max_total_scopes",
-                t.max_total_scopes,
-                c.max_total_scopes,
-            ),
-            (
-                "transport.max_diagnostics",
-                t.max_diagnostics,
-                c.max_diagnostics,
-            ),
-            (
-                "max_memory_bytes",
-                l.max_memory_bytes,
-                caps.max_memory_bytes,
-            ),
-            ("max_stdio_bytes", l.max_stdio_bytes, caps.max_stdio_bytes),
-        ] {
-            if value > cap {
-                return Err(RequestError::LimitAboveCap { field, value, cap });
+        match crate::ported::binding::forge_request_limits_check(
+            l.fuel == 0,
+            l.max_memory_bytes == 0,
+            l.max_instances == 0,
+            l.wall_clock_backstop.is_zero(),
+            t.max_tokens as u64,
+            c.max_tokens as u64,
+            t.max_text_bytes as u64,
+            c.max_text_bytes as u64,
+            t.max_scopes_per_token as u64,
+            c.max_scopes_per_token as u64,
+            t.max_total_scopes as u64,
+            c.max_total_scopes as u64,
+            t.max_diagnostics as u64,
+            c.max_diagnostics as u64,
+            l.max_memory_bytes as u64,
+            caps.max_memory_bytes as u64,
+            l.max_stdio_bytes as u64,
+            caps.max_stdio_bytes as u64,
+        ) {
+            0 => {}
+            1 => return Err(RequestError::ZeroLimit { field: "fuel" }),
+            2 => {
+                return Err(RequestError::ZeroLimit {
+                    field: "max_memory_bytes",
+                });
+            }
+            3 => {
+                return Err(RequestError::ZeroLimit {
+                    field: "max_instances",
+                });
+            }
+            4 => {
+                return Err(RequestError::ZeroLimit {
+                    field: "wall_clock_backstop",
+                });
+            }
+            5 => {
+                return Err(RequestError::LimitAboveCap {
+                    field: "transport.max_tokens",
+                    value: t.max_tokens,
+                    cap: c.max_tokens,
+                });
+            }
+            6 => {
+                return Err(RequestError::LimitAboveCap {
+                    field: "transport.max_text_bytes",
+                    value: t.max_text_bytes,
+                    cap: c.max_text_bytes,
+                });
+            }
+            7 => {
+                return Err(RequestError::LimitAboveCap {
+                    field: "transport.max_scopes_per_token",
+                    value: t.max_scopes_per_token,
+                    cap: c.max_scopes_per_token,
+                });
+            }
+            8 => {
+                return Err(RequestError::LimitAboveCap {
+                    field: "transport.max_total_scopes",
+                    value: t.max_total_scopes,
+                    cap: c.max_total_scopes,
+                });
+            }
+            9 => {
+                return Err(RequestError::LimitAboveCap {
+                    field: "transport.max_diagnostics",
+                    value: t.max_diagnostics,
+                    cap: c.max_diagnostics,
+                });
+            }
+            10 => {
+                return Err(RequestError::LimitAboveCap {
+                    field: "max_memory_bytes",
+                    value: l.max_memory_bytes,
+                    cap: caps.max_memory_bytes,
+                });
+            }
+            _ => {
+                return Err(RequestError::LimitAboveCap {
+                    field: "max_stdio_bytes",
+                    value: l.max_stdio_bytes,
+                    cap: caps.max_stdio_bytes,
+                });
             }
         }
         // Even at the caps, a maximal record must stay storable.
@@ -200,18 +244,12 @@ impl MacroRequest {
 }
 
 fn guest_components(path: &str) -> Result<Vec<&str>, &'static str> {
-    let rest = path.strip_prefix('/').ok_or("not absolute")?;
-    let parts: Vec<&str> = rest.split('/').collect();
-    if parts == [""] {
-        return Err("is the root");
+    match crate::ported::binding::forge_guest_path_ok(path) {
+        0 => Ok(path[1..].split('/').collect()),
+        1 => Err("not absolute"),
+        2 => Err("is the root"),
+        _ => Err("not normalized"),
     }
-    if parts
-        .iter()
-        .any(|p| p.is_empty() || *p == "." || *p == ".." || p.contains('\\') || p.contains('\0'))
-    {
-        return Err("not normalized");
-    }
-    Ok(parts)
 }
 
 fn is_prefix(a: &[&str], b: &[&str]) -> bool {
@@ -419,6 +457,26 @@ mod port_differential {
                 crate::ported::binding::forge_quote_invocation_budget_ok(len, max_inv, max_work),
                 expected
             );
+        }
+
+        for (path, expected_err) in [
+            ("/in", None),
+            ("/in/a/b.c", None),
+            ("/in/..a/.b", None),
+            ("", Some("not absolute")),
+            ("in", Some("not absolute")),
+            ("/", Some("is the root")),
+            ("/in/", Some("not normalized")),
+            ("/in//a", Some("not normalized")),
+            ("/in/./a", Some("not normalized")),
+            ("/in/../a", Some("not normalized")),
+            ("/.", Some("not normalized")),
+            ("/..", Some("not normalized")),
+            ("/in\\a", Some("not normalized")),
+            ("/in\0a", Some("not normalized")),
+        ] {
+            let got = guest_components(path).err();
+            assert_eq!(got, expected_err, "guest_components mismatch for {path:?}");
         }
 
         assert_eq!(
