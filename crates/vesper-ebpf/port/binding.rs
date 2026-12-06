@@ -1227,6 +1227,7 @@ unsafe extern "C" {
     fn vesper_ebpf_insn_raw_from_bytes(result: *mut u64, b: *mut u64) -> i64;
     fn vesper_ebpf_insn_raw_to_bytes(r: *mut u64, b: *mut u64) -> i64;
     fn vesper_ebpf_insn_reg_is_valid(n: i64) -> i64;
+    fn vesper_ebpf_insn_reg_is_writable(n: i64) -> i64;
     fn vesper_ebpf_insn_size_bytes(s: *mut u64) -> i64;
     fn vesper_ebpf_insn_size_from_bytes(result: *mut u64, n: i64) -> i64;
     fn vesper_ebpf_insn_slots(i: *mut u64) -> i64;
@@ -2030,6 +2031,15 @@ pub fn insn_reg_is_valid(n: u8) -> bool {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_ebpf_insn_reg_is_valid(n as i64) };
+    raw != 0
+}
+
+/// Calls `insn_reg_is_writable` of the Vesper library `ebpf` (`vesper_ebpf_insn_reg_is_writable`).
+pub fn insn_reg_is_writable(n: u8) -> bool {
+    // SAFETY: `vesper_ebpf_insn_reg_is_writable` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ebpf_insn_reg_is_writable(n as i64) };
     raw != 0
 }
 

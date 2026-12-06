@@ -228,7 +228,24 @@ impl BpfBuilder {
     }
 }
 
+#[cfg(vesper_port)]
 fn writable(ptr: Reg) -> Result<(), BuildError> {
+    if crate::port::ffi::insn_reg_is_writable(ptr.index() as u8) {
+        Ok(())
+    } else {
+        Err(BuildError::InvalidArgument(
+            "r10 cannot hold an acquired reference",
+        ))
+    }
+}
+
+#[cfg(not(vesper_port))]
+fn writable(ptr: Reg) -> Result<(), BuildError> {
+    writable_reference(ptr)
+}
+
+#[cfg(any(test, not(vesper_port)))]
+fn writable_reference(ptr: Reg) -> Result<(), BuildError> {
     if ptr == Reg::R10 {
         Err(BuildError::InvalidArgument(
             "r10 cannot hold an acquired reference",
@@ -432,6 +449,60 @@ impl BpfSocketRef<'_> {
             src.into(),
             |handle| on_true(BpfSocketRef { handle }),
             |handle| on_false(BpfSocketRef { handle }),
+        );
+    }
+}
+
+#[cfg(all(test, vesper_port))]
+mod writable_differential {
+    use super::*;
+
+    #[test]
+    fn vesper_writable_matches_reference() {
+        for i in 0u8..=10 {
+            let r = Reg::new(i).expect("valid register");
+            assert_eq!(writable(r), writable_reference(r), "r={i}");
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_writable() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 7;
+        let time = |f: &mut dyn FnMut()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let mut port = || {
+            let _ = std::hint::black_box(writable(Reg::R1));
+        };
+        let mut rust = || {
+            let _ = std::hint::black_box(writable_reference(Reg::R1));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (
+                time(&mut port),
+                time(&mut rust),
+                time(&mut rust),
+                time(&mut port),
+            );
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "builder::writable port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
         );
     }
 }
