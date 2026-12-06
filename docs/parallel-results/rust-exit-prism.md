@@ -8,7 +8,7 @@ Claim: [#1400](https://github.com/robot-head/vesper/issues/1400). Base:
 |---|---|---|
 | 1 | `vesper-prism`: close the speed gap, then flip (the Vesper port is the only build, the Rust implementation deleted) | #1434 |
 | 2 | `vesper-prism-h3`: close the encode and message gaps, flip the ported modules | #1472 |
-| 3 | `vesper-prism-h3` drivers (`connection.rs`, `client.rs`, `transport.rs`, `warp.rs`, `prism.rs`, `session.rs`) on the ported Warp | 3a: #1491; 3b: ready |
+| 3 | `vesper-prism-h3` drivers (`connection.rs`, `client.rs`, `transport.rs`, `warp.rs`, `prism.rs`, `session.rs`) on the ported Warp | 3a: #1491; 3b: #1583; 3c: the boundary recorded, census `gone` |
 
 ## Part 1: vesper-prism
 
@@ -394,11 +394,39 @@ the linear `Responder`. It shrinks as each piece moves.
   `src/{connection,client,session}.rs` is purely public API types, linear
   `Responder`/`Session` drop obligations, and `Transport` trait I/O execution.
 
+## Part 3c: the boundary that stays Rust
+
+After 3b every protocol decision in `vesper-prism-h3` is made in
+`@vesper/prism-h3`. Part 3c checked the Rust that is left, file by file,
+for anything that is not a boundary to the crate's Rust users, and found
+none. The census row is now `gone`, the same call as `vesper-prism` (part
+1) and `vesper-chorus`, whose public types and trait glue also stay Rust.
+
+| Rust left | What it does | Why it cannot move yet |
+|---|---|---|
+| `transport.rs` | The `Transport` trait: open, write, read, finish, reset, accept, close, datagrams, priority hints | Rust types implement it: the Warp adapter, quinn in `quinn_datagrams.rs` and the in-memory pairs in `tests/support`. Vesper cannot call a Rust trait object. `vesper-port-abi`'s `FnPtr` only hands back C pointers that the Vesper library resolved itself, and Rust cannot pass it a closure. |
+| `connection.rs` `RoleCore`, `execute_cmds`, `drive_poll_datagrams` | Carries the commands that Vesper returns (STOP_SENDING, RESET_STREAM, FIN, CONNECTION_CLOSE, priority hints, flush writes) out against a `Transport`, and feeds the bytes it reads back in | The same reason. Every branch is one `Transport` call plus the status word that goes back into the core. Vesper owns the decision. |
+| `warp.rs` | `Transport` for a `WarpEndpoint` connection, plus peer-stream discovery by probing the next expected IDs | `WarpEndpoint<B, R, T>` is a generic Rust type. Its QuicTls/Xsk/event orchestration is still Rust (lane 4, census `vesper-warp`). The adapter goes when that does. |
+| `prism.rs` | Serves a `vesper_prism::service::Service<T>` over HTTP/3 with the handler that answers HTTP/1.1 | `Service<T>`, its generic route payload `T` and its `Middleware` trait objects are the Rust API that `vesper-prism` kept (part 1). |
+| `connection.rs`, `client.rs`, `session.rs` public types | `H3Config`, `Event`, `ClientEvent`, `SessionEvent`, the typestate `Responder<S>` and `Session` whose `Drop` reports a leaked obligation, and the decoders that turn Vesper's flat event records into these types | These are the API itself. The linear obligation is enforced by Rust's ownership at the caller. |
+| `error.rs`, `qpack/port.rs`, the forwarding halves of `frame.rs`, `priority.rs`, `capsule.rs`, `message.rs` | Public error and codec types, and the conversion of `Vec` and `String` to the port's buffers | The same API boundary (part 2). |
+
+These files hold no protocol state and no protocol rule. They go when
+the crate's users are Vesper: the interop crate, the Warp endpoint and
+the tests that implement `Transport`.
+
+Part 3c also names the event-record layout in the Rust decoders.
+`connection.rs` and `client.rs` matched raw kind numbers (`1` to `7`,
+`10` to `14`) and read record words by position (`w[19]`, `w[21]`).
+They now use the same `HEV_*` kind names as `vesper/src/pool.ves`, and
+named word offsets for the request, response and session-event records.
+The scratch size and the priority word's incremental shift are named
+too, and `warp.rs` clamps urgency with `priority::MAX_URGENCY`. Nothing
+changes in behaviour: the crate's tests and the 3,003-case differential
+pass unchanged.
+
 ## What is left
 
-- `src/warp.rs` (`Warp` transport adapter awaiting lane 4 `vesper-warp`),
-  `src/prism.rs` (`vesper_prism::service::Service` bridge), `src/transport.rs`,
-  `src/error.rs`, `src/qpack/port.rs`, and the thin `Transport` glue / linear API
-  wrappers in `src/{connection,client,session}.rs`.
-- The census row (`scripts/rust-census.py`, STATUS tables) is updated after
-  landing on `main`.
+- Nothing in this lane's scope. The boundary files above go when their
+  Rust users go. The Warp adapter goes with `vesper-warp`'s
+  orchestration glue (lane 4).

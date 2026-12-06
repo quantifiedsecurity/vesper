@@ -7,8 +7,9 @@
 use std::collections::VecDeque;
 
 use crate::connection::{
-    ConnectionError, ConnectionStats, H3Config, RoleCore, cfg_to_abi, decode_fields,
-    decode_session_events, decoder_config_of, drive_poll_datagrams, execute_cmds,
+    ConnectionError, ConnectionStats, H3Config, HEV_W_CODE, HEV_W_ID, RX_SCRATCH_BYTES, RoleCore,
+    cfg_to_abi, decode_fields, decode_session_events, decoder_config_of, drive_poll_datagrams,
+    execute_cmds, span,
 };
 use crate::error::Code;
 use crate::frame::Settings;
@@ -18,6 +19,27 @@ use crate::qpack::port::{binding, huff};
 use crate::qpack::{Decoder, Encoder, Field};
 use crate::session::{DatagramPath, SessionError, SessionEvent, SessionStats};
 use crate::transport::{ReadOutcome, Transport, TransportError, is_uni};
+
+// The kinds of client event records (`pool.ves` `HEV_CLIENT_*`).
+const HEV_CLIENT_RESPONSE: u64 = 10;
+const HEV_CLIENT_INTERIM: u64 = 11;
+const HEV_CLIENT_SESSION_EST: u64 = 12;
+const HEV_CLIENT_FAILED: u64 = 13;
+const HEV_CLIENT_GOAWAY: u64 = 14;
+
+// The words of a response head record (`client.ves`, after the stream ID).
+const RESP_W_STATUS: usize = 1;
+const RESP_W_HAS_CONTENT_LENGTH: usize = 2;
+const RESP_W_CONTENT_LENGTH: usize = 3;
+const RESP_W_FIELDS_META: usize = 4;
+const RESP_W_FIELDS_COUNT: usize = 5;
+const RESP_W_FIELDS_BYTES: usize = 6;
+// HEV_CLIENT_RESPONSE only: the whole body and the trailers after the head.
+const RESP_W_BODY_OFF: usize = 7;
+const RESP_W_BODY_LEN: usize = 8;
+const RESP_W_TRAILERS_META: usize = 9;
+const RESP_W_TRAILERS_COUNT: usize = 10;
+const RESP_W_TRAILERS_BYTES: usize = 11;
 
 /// A request to send.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,7 +165,7 @@ impl ClientConnection {
             encoder: Encoder::new(cfg.encoder),
             decoder: Decoder::new(decoder_config_of(&cfg)),
             ready: VecDeque::new(),
-            rx_scratch: vec![0u8; 16 * 1024],
+            rx_scratch: vec![0u8; RX_SCRATCH_BYTES],
             tmp_ids: Vec::new(),
             tmp_bytes: Vec::new(),
             tmp_meta: Vec::new(),
@@ -196,43 +218,42 @@ impl ClientConnection {
             let hbytes = hev.bytes().as_slice();
             for (i, &kind) in hkinds.iter().enumerate() {
                 let w = &hwords[hwpos[i] as usize..];
+                let stream_id = w[HEV_W_ID];
                 match kind {
-                    10 => {
+                    HEV_CLIENT_RESPONSE => {
                         let head = decode_resp_head(hbytes, hmeta, w);
-                        let body = hbytes[w[7] as usize..(w[7] + w[8]) as usize].to_vec();
+                        let body = span(hbytes, w[RESP_W_BODY_OFF], w[RESP_W_BODY_LEN]);
                         let trailers = decode_fields(
                             hbytes,
                             hmeta,
-                            w[9] as usize,
-                            w[10] as usize,
-                            w[11] as usize,
+                            w[RESP_W_TRAILERS_META] as usize,
+                            w[RESP_W_TRAILERS_COUNT] as usize,
+                            w[RESP_W_TRAILERS_BYTES] as usize,
                         );
                         self.ready.push_back(ClientEvent::Response(ClientResponse {
-                            stream_id: w[0],
+                            stream_id,
                             head,
                             body,
                             trailers,
                         }));
                     }
-                    11 => {
+                    HEV_CLIENT_INTERIM => {
                         let head = decode_resp_head(hbytes, hmeta, w);
-                        self.ready.push_back(ClientEvent::Interim {
-                            stream_id: w[0],
-                            head,
-                        });
+                        self.ready
+                            .push_back(ClientEvent::Interim { stream_id, head });
                     }
-                    12 => {
+                    HEV_CLIENT_SESSION_EST => {
                         let head = decode_resp_head(hbytes, hmeta, w);
                         self.ready.push_back(ClientEvent::SessionEstablished {
-                            session_id: w[0],
+                            session_id: stream_id,
                             head,
                         });
                     }
-                    13 => self.ready.push_back(ClientEvent::Failed {
-                        stream_id: w[0],
-                        code: Code(w[1]),
+                    HEV_CLIENT_FAILED => self.ready.push_back(ClientEvent::Failed {
+                        stream_id,
+                        code: Code(w[HEV_W_CODE]),
                     }),
-                    14 => self.ready.push_back(ClientEvent::GoAway(w[0])),
+                    HEV_CLIENT_GOAWAY => self.ready.push_back(ClientEvent::GoAway(stream_id)),
                     _ => {}
                 }
             }
@@ -642,8 +663,14 @@ impl ClientConnection {
 
 fn decode_resp_head(bytes: &[u8], meta: &[u64], w: &[u64]) -> ResponseHead {
     ResponseHead {
-        status: w[1] as u16,
-        fields: decode_fields(bytes, meta, w[4] as usize, w[5] as usize, w[6] as usize),
-        content_length: (w[2] != 0).then_some(w[3]),
+        status: w[RESP_W_STATUS] as u16,
+        fields: decode_fields(
+            bytes,
+            meta,
+            w[RESP_W_FIELDS_META] as usize,
+            w[RESP_W_FIELDS_COUNT] as usize,
+            w[RESP_W_FIELDS_BYTES] as usize,
+        ),
+        content_length: (w[RESP_W_HAS_CONTENT_LENGTH] != 0).then_some(w[RESP_W_CONTENT_LENGTH]),
     }
 }

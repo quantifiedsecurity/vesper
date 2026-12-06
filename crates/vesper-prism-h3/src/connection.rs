@@ -542,12 +542,75 @@ const CMD_RESET: u64 = 2;
 const CMD_FINISH: u64 = 3;
 const CMD_CLOSE: u64 = 4;
 const CMD_SET_PRIORITY: u64 = 5;
+/// A CMD_SET_PRIORITY argument holds the urgency in its low byte and the
+/// incremental flag above it (`core.ves` `hint_changed`).
+const PRIORITY_INCREMENTAL_SHIFT: u64 = 8;
 
 const SEV_STREAM: u64 = 1;
 const SEV_DATAGRAM: u64 = 2;
 const SEV_DRAINING: u64 = 3;
 const SEV_CLOSED: u64 = 4;
 const SEV_STRIDE: usize = 6;
+
+// The words of one session event record (`pool.ves` `push_sev`). Every
+// kind starts with the session ID; the rest depend on the kind.
+const SEV_W_SESSION: usize = 0;
+const SEV_W_STREAM_ID: usize = 1;
+const SEV_W_STREAM_BIDI: usize = 2;
+const SEV_W_DATAGRAM_OFF: usize = 1;
+const SEV_W_DATAGRAM_LEN: usize = 2;
+const SEV_W_CLOSED_CODE: usize = 1;
+const SEV_W_CLOSED_REASON_OFF: usize = 2;
+const SEV_W_CLOSED_REASON_LEN: usize = 3;
+const SEV_W_CLOSED_HAS_RESET: usize = 4;
+const SEV_W_CLOSED_RESET_CODE: usize = 5;
+
+// The kinds of server event records (`pool.ves` `HEV_*`).
+const HEV_REQUEST: u64 = 1;
+const HEV_STREAMING_REQUEST: u64 = 2;
+const HEV_BODY_READABLE: u64 = 3;
+const HEV_CONNECT: u64 = 4;
+const HEV_REQUEST_FAILED: u64 = 5;
+const HEV_RESPONSE_ABANDONED: u64 = 6;
+const HEV_GOAWAY: u64 = 7;
+
+// The words every event record of the server and the client starts with:
+// the stream ID (or the GOAWAY ID), then a code or kind where one exists.
+pub(crate) const HEV_W_ID: usize = 0;
+pub(crate) const HEV_W_CODE: usize = 1;
+/// HEV_CONNECT: 0 for a WebTransport session, otherwise a tunnel.
+const HEV_W_CONNECT_KIND: usize = 1;
+const CONNECT_KIND_WEBTRANSPORT: u64 = 0;
+
+// The words of a request head record (`server.ves`, after the stream ID
+// and the code word): offsets into the event bytes, presence flags and the
+// field list.
+const REQ_W_METHOD_LO: usize = 2;
+const REQ_W_METHOD_HI: usize = 3;
+const REQ_W_SCHEME_LO: usize = 4;
+const REQ_W_SCHEME_HI: usize = 5;
+const REQ_W_HAS_AUTHORITY: usize = 6;
+const REQ_W_AUTHORITY_LO: usize = 7;
+const REQ_W_AUTHORITY_HI: usize = 8;
+const REQ_W_PATH_LO: usize = 9;
+const REQ_W_PATH_HI: usize = 10;
+const REQ_W_HAS_PROTOCOL: usize = 11;
+const REQ_W_PROTOCOL_LO: usize = 12;
+const REQ_W_PROTOCOL_HI: usize = 13;
+const REQ_W_HAS_CONTENT_LENGTH: usize = 14;
+const REQ_W_CONTENT_LENGTH: usize = 15;
+const REQ_W_FIELDS_META: usize = 16;
+const REQ_W_FIELDS_COUNT: usize = 17;
+const REQ_W_FIELDS_BYTES: usize = 18;
+// HEV_REQUEST only: the whole body and the trailers after the head.
+const REQ_W_BODY_OFF: usize = 19;
+const REQ_W_BODY_LEN: usize = 20;
+const REQ_W_TRAILERS_META: usize = 21;
+const REQ_W_TRAILERS_COUNT: usize = 22;
+const REQ_W_TRAILERS_BYTES: usize = 23;
+
+/// The bytes one transport read takes at a time.
+pub(crate) const RX_SCRATCH_BYTES: usize = 16 * 1024;
 
 const FLUSH_OK: u64 = 0;
 const FLUSH_BLOCKED: u64 = 1;
@@ -622,6 +685,11 @@ pub(crate) fn decode_fields(
     out
 }
 
+/// A copy of the `len` event bytes at `off`.
+pub(crate) fn span(bytes: &[u8], off: u64, len: u64) -> Vec<u8> {
+    bytes[off as usize..(off + len) as usize].to_vec()
+}
+
 pub(crate) fn text(bytes: &[u8], lo: u64, hi: u64) -> String {
     String::from_utf8(bytes[lo as usize..hi as usize].to_vec()).expect("vesper validated UTF-8")
 }
@@ -642,7 +710,9 @@ pub(crate) fn execute_cmds<T: Transport>(conn: &binding::ConnCoreRef<'_>, t: &mu
                 let _ = t.finish(a[i]);
             }
             CMD_CLOSE => t.close(Code(a[i])),
-            CMD_SET_PRIORITY => t.set_priority(a[i], b[i] as u8, (b[i] >> 8) != 0),
+            CMD_SET_PRIORITY => {
+                t.set_priority(a[i], b[i] as u8, (b[i] >> PRIORITY_INCREMENTAL_SHIFT) != 0)
+            }
             _ => {}
         }
     }
@@ -661,22 +731,27 @@ pub(crate) fn decode_session_events(
     let bytes = sev.bytes().as_slice();
     for (i, &kind) in kinds.iter().enumerate() {
         let w = &words[i * SEV_STRIDE..(i + 1) * SEV_STRIDE];
+        let session = w[SEV_W_SESSION];
         match kind {
             SEV_STREAM => emit(SessionEvent::Stream {
-                session: w[0],
-                stream_id: w[1],
-                bidi: w[2] != 0,
+                session,
+                stream_id: w[SEV_W_STREAM_ID],
+                bidi: w[SEV_W_STREAM_BIDI] != 0,
             }),
             SEV_DATAGRAM => emit(SessionEvent::Datagram {
-                session: w[0],
-                payload: bytes[w[1] as usize..(w[1] + w[2]) as usize].to_vec(),
+                session,
+                payload: span(bytes, w[SEV_W_DATAGRAM_OFF], w[SEV_W_DATAGRAM_LEN]),
             }),
-            SEV_DRAINING => emit(SessionEvent::Draining { session: w[0] }),
+            SEV_DRAINING => emit(SessionEvent::Draining { session }),
             SEV_CLOSED => emit(SessionEvent::Closed {
-                session: w[0],
-                code: w[1] as u32,
-                reason: bytes[w[2] as usize..(w[2] + w[3]) as usize].to_vec(),
-                reset: (w[4] != 0).then_some(w[5]),
+                session,
+                code: w[SEV_W_CLOSED_CODE] as u32,
+                reason: span(
+                    bytes,
+                    w[SEV_W_CLOSED_REASON_OFF],
+                    w[SEV_W_CLOSED_REASON_LEN],
+                ),
+                reset: (w[SEV_W_CLOSED_HAS_RESET] != 0).then_some(w[SEV_W_CLOSED_RESET_CODE]),
             }),
             _ => {}
         }
@@ -1058,7 +1133,7 @@ impl ServerConnection {
             id: next_conn_id(),
             ready: VecDeque::new(),
             leaks: Arc::new(Mutex::new(Vec::new())),
-            rx_scratch: vec![0u8; 16 * 1024],
+            rx_scratch: vec![0u8; RX_SCRATCH_BYTES],
             tmp_ids: Vec::new(),
             tmp_bytes: Vec::new(),
             tmp_meta: Vec::new(),
@@ -1133,17 +1208,17 @@ impl ServerConnection {
             let hbytes = hev.bytes().as_slice();
             for (i, &kind) in hkinds.iter().enumerate() {
                 let w = &hwords[hwpos[i] as usize..];
+                let stream_id = w[HEV_W_ID];
                 match kind {
-                    1 => {
-                        let stream_id = w[0];
+                    HEV_REQUEST => {
                         let head = decode_req_head(hbytes, hmeta, w);
-                        let body = hbytes[w[19] as usize..(w[19] + w[20]) as usize].to_vec();
+                        let body = span(hbytes, w[REQ_W_BODY_OFF], w[REQ_W_BODY_LEN]);
                         let trailers = decode_fields(
                             hbytes,
                             hmeta,
-                            w[21] as usize,
-                            w[22] as usize,
-                            w[23] as usize,
+                            w[REQ_W_TRAILERS_META] as usize,
+                            w[REQ_W_TRAILERS_COUNT] as usize,
+                            w[REQ_W_TRAILERS_BYTES] as usize,
                         );
                         let responder = self.new_responder(stream_id);
                         self.ready.push_back(Event::Request(Box::new(Request {
@@ -1154,8 +1229,7 @@ impl ServerConnection {
                             responder,
                         })));
                     }
-                    2 => {
-                        let stream_id = w[0];
+                    HEV_STREAMING_REQUEST => {
                         let head = decode_req_head(hbytes, hmeta, w);
                         let responder = self.new_responder(stream_id);
                         self.ready
@@ -1165,12 +1239,9 @@ impl ServerConnection {
                                 responder,
                             })));
                     }
-                    3 => self
-                        .ready
-                        .push_back(Event::BodyReadable { stream_id: w[0] }),
-                    4 => {
-                        let stream_id = w[0];
-                        let kind = if w[1] == 0 {
+                    HEV_BODY_READABLE => self.ready.push_back(Event::BodyReadable { stream_id }),
+                    HEV_CONNECT => {
+                        let kind = if w[HEV_W_CONNECT_KIND] == CONNECT_KIND_WEBTRANSPORT {
                             SessionKind::WebTransport
                         } else {
                             SessionKind::Tunnel
@@ -1185,15 +1256,15 @@ impl ServerConnection {
                                 responder,
                             })));
                     }
-                    5 => self.ready.push_back(Event::RequestFailed {
-                        stream_id: w[0],
-                        code: Code(w[1]),
+                    HEV_REQUEST_FAILED => self.ready.push_back(Event::RequestFailed {
+                        stream_id,
+                        code: Code(w[HEV_W_CODE]),
                     }),
-                    6 => self.ready.push_back(Event::ResponseAbandoned {
-                        stream_id: w[0],
-                        code: w[1],
+                    HEV_RESPONSE_ABANDONED => self.ready.push_back(Event::ResponseAbandoned {
+                        stream_id,
+                        code: w[HEV_W_CODE],
                     }),
-                    7 => self.ready.push_back(Event::GoAway(w[0])),
+                    HEV_GOAWAY => self.ready.push_back(Event::GoAway(stream_id)),
                     _ => {}
                 }
             }
@@ -1652,12 +1723,20 @@ impl ServerConnection {
 
 fn decode_req_head(bytes: &[u8], meta: &[u64], w: &[u64]) -> RequestHead {
     RequestHead {
-        method: text(bytes, w[2], w[3]),
-        scheme: text(bytes, w[4], w[5]),
-        authority: (w[6] != 0).then(|| text(bytes, w[7], w[8])),
-        path: text(bytes, w[9], w[10]),
-        protocol: (w[11] != 0).then(|| text(bytes, w[12], w[13])),
-        fields: decode_fields(bytes, meta, w[16] as usize, w[17] as usize, w[18] as usize),
-        content_length: (w[14] != 0).then_some(w[15]),
+        method: text(bytes, w[REQ_W_METHOD_LO], w[REQ_W_METHOD_HI]),
+        scheme: text(bytes, w[REQ_W_SCHEME_LO], w[REQ_W_SCHEME_HI]),
+        authority: (w[REQ_W_HAS_AUTHORITY] != 0)
+            .then(|| text(bytes, w[REQ_W_AUTHORITY_LO], w[REQ_W_AUTHORITY_HI])),
+        path: text(bytes, w[REQ_W_PATH_LO], w[REQ_W_PATH_HI]),
+        protocol: (w[REQ_W_HAS_PROTOCOL] != 0)
+            .then(|| text(bytes, w[REQ_W_PROTOCOL_LO], w[REQ_W_PROTOCOL_HI])),
+        fields: decode_fields(
+            bytes,
+            meta,
+            w[REQ_W_FIELDS_META] as usize,
+            w[REQ_W_FIELDS_COUNT] as usize,
+            w[REQ_W_FIELDS_BYTES] as usize,
+        ),
+        content_length: (w[REQ_W_HAS_CONTENT_LENGTH] != 0).then_some(w[REQ_W_CONTENT_LENGTH]),
     }
 }

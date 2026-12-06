@@ -18,6 +18,7 @@ use vesper_warp_shard::SlotHandle;
 use vesper_warp_umem::XskBackend;
 
 use crate::error::Code;
+use crate::priority::MAX_URGENCY;
 use crate::transport::{ReadOutcome, Transport, TransportError};
 
 /// Per-connection discovery state that outlives one adapter borrow.
@@ -104,7 +105,7 @@ impl<B: XskBackend, R: WarpResponder, T: TxTap> Transport for WarpTransport<'_, 
             self.conn,
             stream_id,
             Priority {
-                urgency: urgency.min(7),
+                urgency: urgency.min(MAX_URGENCY),
                 incremental,
             },
         );
