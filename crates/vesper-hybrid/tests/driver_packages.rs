@@ -2,14 +2,17 @@
 //! graph itself (packages/vesper-driver-front/src/load.ves, slice 2) and assembles it
 //! with `@vesper/check-names-packages` (packages/vesper-driver-front/src/assemble.ves).
 //! For every Loom package of the corpus (the loader's accept and reject
-//! fixtures included), `vesper check` must print what the default compiler
-//! prints, and at `VESPER_HYBRID_STATS=time` the loaded package must equal
+//! fixtures included), `vesper check` must print what the hybrid prints with
+//! the Rust loader (`VESPER_HYBRID_ASSEMBLE=0 VESPER_HYBRID_LOAD=0`: every
+//! other swap the same, so a difference is the load's own), and at `VESPER_HYBRID_STATS=time` the loaded package must equal
 //! `packages::load_for_target`'s (module, qualified names, diagnostics, and
 //! for a graph the driver read, its sources, `.vsys` libraries and
 //! objects).
 //!
 //! `VESPER_DRIVER_PACKAGES_STRIDE=n` checks every nth package (Bazel);
-//! Cargo checks them all. `DRIVER_PACKAGES_SPEED=1` runs the ignored ABBA
+//! Cargo checks them all. `VESPER_DRIVER_PACKAGES_BASELINE=default`
+//! compares with the default compiler instead; the corpus has packages the
+//! hybrid and the default compiler answer differently whatever loads them. `DRIVER_PACKAGES_SPEED=1` runs the ignored ABBA
 //! timing of the load against the Rust assembler. Both print the lines
 //! `aspect ci flip-gate -- driver-load` reads (`flip-gate differential ...`,
 //! `flip-gate pairs package-load ...`).
@@ -98,6 +101,17 @@ fn corpus_packages(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// The hybrid's own Rust baseline for the package load: the Vesper read of
+/// the package graph (`load`) and its assembly (`assemble`) off, every
+/// other swap as in the run it is compared with.
+const BASELINE_ENV: [(&str, &str); 2] =
+    [("VESPER_HYBRID_ASSEMBLE", "0"), ("VESPER_HYBRID_LOAD", "0")];
+
+/// `VESPER_DRIVER_PACKAGES_BASELINE=default` compares the load differential
+/// with the default compiler instead of the hybrid's Rust baseline.
+const BASELINE_VAR: &str = "VESPER_DRIVER_PACKAGES_BASELINE";
+const BASELINE_DEFAULT: &str = "default";
+
 /// The source text of a `test` block (`test {`).
 const TEST_BLOCK: &str = "test {";
 
@@ -130,6 +144,17 @@ fn has_tests(package: &Path) -> bool {
 }
 
 fn run(compiler: &Path, cwd: &Path, args: &[&str], stats: Option<&str>) -> Output {
+    run_with(compiler, cwd, args, stats, &[])
+}
+
+/// `run` with the environment variables `env` set.
+fn run_with(
+    compiler: &Path,
+    cwd: &Path,
+    args: &[&str],
+    stats: Option<&str>,
+    env: &[(&str, &str)],
+) -> Output {
     let mut c = Command::new(compiler);
     c.current_dir(cwd)
         .args(args)
@@ -137,6 +162,7 @@ fn run(compiler: &Path, cwd: &Path, args: &[&str], stats: Option<&str>) -> Outpu
     if let Some(level) = stats {
         c.env("VESPER_HYBRID_STATS", level);
     }
+    c.envs(env.iter().copied());
     c.output()
         .unwrap_or_else(|e| panic!("{}: {e}", compiler.display()))
 }
@@ -216,7 +242,9 @@ fn load_ms(report: &str) -> f64 {
 #[test]
 fn package_load_matches_the_default_compiler() {
     let root = repository();
-    let default = default_compiler();
+    let default = std::env::var(BASELINE_VAR)
+        .is_ok_and(|v| v == BASELINE_DEFAULT)
+        .then(default_compiler);
     let hybrid = hybrid();
     let stride: usize = std::env::var("VESPER_DRIVER_PACKAGES_STRIDE")
         .ok()
@@ -249,7 +277,10 @@ fn package_load_matches_the_default_compiler() {
             argv.push(&shown);
             cases += 1;
             let t = Instant::now();
-            let d = run(&default, &root, &argv, None);
+            let d = match &default {
+                Some(default) => run(default, &root, &argv, None),
+                None => run_with(&hybrid, &root, &argv, None, &BASELINE_ENV),
+            };
             d_time += t.elapsed();
             // `VESPER_HYBRID_STATS=time` also loads the package with the
             // Rust loader and compares (`cost assemble`'s `differ`); the
@@ -300,7 +331,7 @@ fn package_load_matches_the_default_compiler() {
     }
     eprintln!(
         "driver package load: {} packages ({read_vesper} read in Vesper, {read_back} handed back; \
-         {vesper} assembled in Vesper, {rust} in Rust); check default {:.2} s, hybrid {:.2} s \
+         {vesper} assembled in Vesper, {rust} in Rust); check baseline {:.2} s, hybrid {:.2} s \
          ({:.3}x); {} differ",
         packages.len(),
         d_time.as_secs_f64(),
