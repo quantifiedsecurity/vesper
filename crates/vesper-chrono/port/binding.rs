@@ -13,6 +13,7 @@ unsafe extern "C" {
     fn vesper_chrono_seq_free(seq: i64) -> i64;
     fn vesper_chrono_live_allocations() -> i64;
     fn vesper_chrono_chrono_code_image_can_add(existing: *mut u64, base: i64, len: i64) -> i64;
+    fn vesper_chrono_chrono_code_image_locate(existing: *mut u64, ip: i64) -> i64;
     fn vesper_chrono_chrono_tracked_arena_geometry(len: i64, shard_len: i64, page: i64, min_shard_len: i64, max_shard_len: i64) -> i64;
     fn vesper_chrono_deformat(bytes: *mut u64, mode: i64, max_output: i64, data: *mut u64, runs: *mut u64, w: *mut u64) -> i64;
     fn vesper_chrono_hello_chrono() -> i64;
@@ -37,6 +38,15 @@ pub fn chrono_code_image_can_add(existing: &[u64], base: u64, len: u64) -> u64 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(existing, |view_existing| unsafe { vesper_chrono_chrono_code_image_can_add(view_existing, base as i64, len as i64) });
+    raw as u64
+}
+
+/// Calls `chrono_code_image_locate` of the Vesper library `chrono` (`vesper_chrono_chrono_code_image_locate`).
+pub fn chrono_code_image_locate(existing: &[u64], ip: u64) -> u64 {
+    // SAFETY: `vesper_chrono_chrono_code_image_locate` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(existing, |view_existing| unsafe { vesper_chrono_chrono_code_image_locate(view_existing, ip as i64) });
     raw as u64
 }
 

@@ -90,10 +90,7 @@ impl<'a> CodeImage<'a> {
     /// directly adjacent segments far enough to hold one instruction (at
     /// most 15 bytes on x86).
     pub fn at(&self, ip: u64) -> Option<Cow<'a, [u8]>> {
-        let i = self.segments.iter().position(|s| {
-            ip.checked_sub(s.base)
-                .is_some_and(|off| off < s.bytes.len() as u64)
-        })?;
+        let i = Self::locate_segment(&self.segments, ip)?;
         let s = self.segments[i];
         let rest = &s.bytes[(ip - s.base) as usize..];
         if rest.len() >= MAX_INSN_LEN {
@@ -110,6 +107,34 @@ impl<'a> CodeImage<'a> {
             end += next.bytes.len() as u64;
         }
         Some(Cow::Owned(joined))
+    }
+
+    #[cfg(vesper_port)]
+    fn locate_segment(segments: &[CodeSegment<'_>], ip: u64) -> Option<usize> {
+        let mut pairs = Vec::with_capacity(segments.len() * 2);
+        for s in segments {
+            pairs.push(s.base);
+            pairs.push(s.bytes.len() as u64);
+        }
+        let pos = crate::port::vesper::chrono_code_image_locate(&pairs, ip);
+        if pos == 0 {
+            None
+        } else {
+            Some((pos - 1) as usize)
+        }
+    }
+
+    #[cfg(not(vesper_port))]
+    fn locate_segment(segments: &[CodeSegment<'_>], ip: u64) -> Option<usize> {
+        Self::locate_segment_rust(segments, ip)
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    fn locate_segment_rust(segments: &[CodeSegment<'_>], ip: u64) -> Option<usize> {
+        segments.iter().position(|s| {
+            ip.checked_sub(s.base)
+                .is_some_and(|off| off < s.bytes.len() as u64)
+        })
     }
 }
 
@@ -794,6 +819,15 @@ mod tests {
                 CodeImage::can_add_segment(&existing, base, len),
                 CodeImage::can_add_segment_rust(&existing, base, len),
                 "base={base:#x}, len={len}"
+            );
+        }
+        for ip in [
+            0x0fffu64, 0x1000, 0x100f, 0x1010, 0x1fff, 0x2000, 0x201f, 0x2020,
+        ] {
+            assert_eq!(
+                CodeImage::locate_segment(&existing, ip),
+                CodeImage::locate_segment_rust(&existing, ip),
+                "ip={ip:#x}"
             );
         }
     }
