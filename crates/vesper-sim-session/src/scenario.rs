@@ -357,15 +357,26 @@ pub(crate) fn validate(world: &World, scenario: Scenario) -> Result<Plan, Scenar
         .chain(restart_specs.iter().copied())
         .map(|t| t.script.len())
         .sum();
-    if entries > MAX_SCRIPT_ENTRIES {
-        return fail(format!(
-            "at most {MAX_SCRIPT_ENTRIES} script entries are allowed"
-        ));
-    }
-    if scenario.tasks.len() + restart_specs.len() > MAX_TASKS {
-        return fail(format!(
-            "at most {MAX_TASKS} task specifications (initial plus restart) are allowed"
-        ));
+    const COUNTS_OK: u32 = 0;
+    const COUNTS_BAD_SCRIPTS: u32 = 1;
+    const COUNTS_BAD_TASKS: u32 = 2;
+    match crate::port::sim_validate_scenario_counts(
+        entries as u64,
+        scenario.tasks.len() as u64,
+        restart_specs.len() as u64,
+    ) {
+        COUNTS_OK => {}
+        COUNTS_BAD_SCRIPTS => {
+            return fail(format!(
+                "at most {MAX_SCRIPT_ENTRIES} script entries are allowed"
+            ));
+        }
+        COUNTS_BAD_TASKS => {
+            return fail(format!(
+                "at most {MAX_TASKS} task specifications (initial plus restart) are allowed"
+            ));
+        }
+        other => unreachable!("unexpected sim_validate_scenario_counts code {other}"),
     }
     let model = match &scenario.model {
         Some(spec) => Some(
@@ -1272,6 +1283,36 @@ mod tests {
                 crate::port::sim_valid_task_name(name),
                 rust_ok,
                 "name={name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scenario_counts_validation_matches_rust() {
+        let cases = [
+            (0usize, 1usize, 0usize),
+            (MAX_SCRIPT_ENTRIES, MAX_TASKS, 0),
+            (MAX_SCRIPT_ENTRIES + 1, 1, 0),
+            (10, MAX_TASKS, 1),
+            (10, 32, 32),
+            (10, 32, 33),
+        ];
+        for (entries, initial, restart) in cases {
+            let rust_code = if entries > MAX_SCRIPT_ENTRIES {
+                1
+            } else if initial + restart > MAX_TASKS {
+                2
+            } else {
+                0
+            };
+            assert_eq!(
+                crate::port::sim_validate_scenario_counts(
+                    entries as u64,
+                    initial as u64,
+                    restart as u64,
+                ),
+                rust_code,
+                "entries={entries}, initial={initial}, restart={restart}"
             );
         }
     }

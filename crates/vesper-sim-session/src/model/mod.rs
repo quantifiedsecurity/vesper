@@ -904,7 +904,13 @@ pub(crate) fn validate(
             }
         }
     }
-    if crashes > limits.max_epochs {
+    if crate::port::sim_validate_model_budgets(
+        u64::from(crashes),
+        u64::from(limits.max_epochs),
+        0,
+        0,
+    ) == MODEL_BOUNDS_EPOCHS
+    {
         return fail(format!(
             "{crashes} crashes exceed model max_epochs {}",
             limits.max_epochs
@@ -927,7 +933,9 @@ pub(crate) fn validate(
             instances += restarts * spec.processes[process_index[process]].restart.len() as u64;
         }
     }
-    if instances > limits.max_instances {
+    if crate::port::sim_validate_model_budgets(0, 0, instances, limits.max_instances)
+        == MODEL_BOUNDS_INSTANCES
+    {
         return fail(format!(
             "{instances} task instances exceed model max_instances {}",
             limits.max_instances
@@ -1031,6 +1039,36 @@ mod tests {
             assert_eq!(
                 (occ_c, has_code_c.then_some(code_c as u32)),
                 (expected_occ, expected_code)
+            );
+        }
+    }
+
+    #[test]
+    fn model_budgets_validation_matches_rust() {
+        let cases = [
+            (0u64, 0u64, 0u64, 0u64),
+            (3, 3, 10, 10),
+            (4, 3, 10, 10),
+            (3, 3, 11, 10),
+            (5, 3, 11, 10),
+        ];
+        for (crashes, max_epochs, instances, max_instances) in cases {
+            let rust_code = if crashes > max_epochs {
+                MODEL_BOUNDS_EPOCHS
+            } else if instances > max_instances {
+                MODEL_BOUNDS_INSTANCES
+            } else {
+                PORT_OK
+            };
+            assert_eq!(
+                crate::port::sim_validate_model_budgets(
+                    crashes,
+                    max_epochs,
+                    instances,
+                    max_instances,
+                ),
+                rust_code,
+                "crashes={crashes}, max_epochs={max_epochs}, instances={instances}, max_instances={max_instances}"
             );
         }
     }
