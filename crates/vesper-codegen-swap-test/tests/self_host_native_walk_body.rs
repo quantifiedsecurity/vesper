@@ -14161,3 +14161,51 @@ fn vesper_three_guard_never_locals_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+const BODY_COST_STEP_MULTIPLIER: usize = 4;
+const BODY_COST_WORKLOAD: &str = "codegen-body";
+const BODY_COST_ENTRY: &str = "main";
+
+#[test]
+#[ignore = "timing; CHECK_HARNESS_SPEED=1"]
+fn body_cost() {
+    if !check_harness::speed() {
+        return;
+    }
+    big_stack(|| {
+        let hooks = hooks();
+        let all_worlds: Vec<&vesper::check::World> = check_harness::corpus()
+            .iter()
+            .filter(|c| c.world.functions.contains_key(BODY_COST_ENTRY))
+            .step_by(step() * BODY_COST_STEP_MULTIPLIER)
+            .map(|c| &c.world)
+            .collect();
+        if let Some(first) = all_worlds.first() {
+            codegen_swap::with_hooks(hooks, || {
+                PLAN.with(|p| *p.borrow_mut() = None);
+                let _ = build(first, BODY_COST_ENTRY, true);
+            });
+        }
+        eprintln!("body_cost: {} worlds", all_worlds.len());
+        check_harness::abba(
+            BODY_COST_WORKLOAD,
+            &mut || {
+                check_harness::time(|| {
+                    for w in &all_worlds {
+                        let _ = std::hint::black_box(build(w, BODY_COST_ENTRY, true));
+                    }
+                })
+            },
+            &mut || {
+                check_harness::time(|| {
+                    codegen_swap::with_hooks(hooks, || {
+                        for w in &all_worlds {
+                            PLAN.with(|p| *p.borrow_mut() = None);
+                            let _ = std::hint::black_box(build(w, BODY_COST_ENTRY, true));
+                        }
+                    });
+                })
+            },
+        );
+    });
+}
