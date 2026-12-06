@@ -1195,6 +1195,10 @@ fn desugarings_and_limits_match_the_rust_ast() {
         "",
         "fn",
         "effect alias PublicRow = [Leaf, Empty, label: E[u8]]; effect alias Empty = []; effect alias Leaf = [Fail[fn(u8) -> u8 eff [E]]]; fn example[r: eff](f: fn(u8) -> u8 eff [Leaf]) eff [PublicRow | r] {}",
+        // A package-qualified trait name with no path segment is the name itself.
+        "model != @a/b::",
+        "model != @a/b:: \"x\" for T {}",
+        "fn f[T](x: T) where T: @a/b:: {}",
         "fn f() { with model First { with model Second { g() }; } let x = with model Third { h() }; x }",
         "fn projected(x: [Wrap[u8] as Convert[bool]]::Output) -> [X as Convert[u8]]::Output { x }",
         "fn f(x: [[X as Convert[bool]]::Output; 2], y: [N, M * K]) -> [[X as A]::Item as B]::Output { x }",
