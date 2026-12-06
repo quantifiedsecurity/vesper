@@ -8,6 +8,8 @@
 //!
 //! - `small_sources_match_rust` pins a clean world and a few post-check
 //!   errors.
+//! - `str_result_sources_match_rust` pins `strings::check_world`'s body
+//!   rule (E1530) for `-> Str` functions.
 //! - `post_checks_match_rust` takes every single corpus file whose front
 //!   end `checked_fields` finds clean, and each clean corpus file with one
 //!   post-check mutant appended, and compares the answer's bytes with the
@@ -182,6 +184,7 @@ const MUTANTS: &[&str] = &[
     "fn mutant_str_sink(s: Str) -> u64 { 0 }",
     "struct MutantStrField { s: Str }",
     "fn mutant_str_tuple(in s: (Str, u64)) -> u64 { 0 }",
+    "fn mutant_str_result(x: u64) -> Str { let t: Str = \"text\"; if x == 0 { return t; } t }",
     "fn mutant_const_time_branch(x: u64) -> u64 eff [ConstTime] { if x == 0 { 1 } else { 2 } }",
     "fn mutant_realtime_recursion(x: u64) -> u64 eff [Realtime] { mutant_realtime_recursion(x) }",
     "fn mutant_realtime_tiled(x: u64) -> u64 eff [Realtime] { mutant_realtime_tiled(x) }\ntiled(12) struct MutantBadTile { hot x: u64 }",
@@ -273,19 +276,63 @@ fn static_string_results_reach_post_checks() {
     let diagnostics = rust(source).unwrap();
     assert!(diagnostics.is_empty());
     assert_eq!(post(source), Ok(hybrid_fields(&diagnostics)));
-    for source in [
-        "fn bad(in s: Str) -> Str { s }",
-        r#"fn bad(in s: Str, choose: bool) -> Str { if choose { return s; } "static" }"#,
-        r#"fn bad(in s: Str, index: u64) -> Str { match index { 0 => "zero", _ => s } }"#,
-    ] {
-        let diagnostics = rust(source).unwrap();
+}
+
+/// `-> Str` functions that return text which is not static
+/// (`strings::check_world`'s body rule, E1530) while the front end stays
+/// clean: tails, `return` values (reported after the tail), guarded and
+/// or-pattern arms, nested branches, a closure the rule skips, a method,
+/// and the order beside the signature rule's diagnostics.
+const STR_RESULT_SOURCES: &[&str] = &[
+    r#"fn bad(x: u64) -> Str { let t: Str = "text"; t }"#,
+    r#"fn bad(choose: bool) -> Str { let t: Str = "text"; if choose { return t; } "static" }"#,
+    r#"fn bad(index: u64) -> Str { let t: Str = "text"; match index { 0 => "zero", _ => t } }"#,
+    r#"fn bad(index: u64) -> Str { let t: Str = "text"; match index { 0 | 1 => t, _ => "many" } }"#,
+    r#"fn bad(index: u64) -> Str { let t: Str = "text"; match index { i if i > 3 => t, _ => "small" } }"#,
+    r#"fn bad(index: u64) -> Str { let t: Str = "text"; match index { i if i > 3 => "big", _ => t } }"#,
+    r#"fn bad(choose: bool) -> Str { let t: Str = "text"; let n = if choose { return t; } else { 1 }; t }"#,
+    r#"fn bad(choose: bool) -> Str { let t: Str = "text"; if choose { t } else { if !choose { t } else { "no" } } }"#,
+    r#"fn bad(x: u64) -> Str { let t: Str = "text"; let f = |y: u64| y; let n = f(x); t }"#,
+    r#"fn literal() -> Str { "static" }
+fn bad(x: u64) -> Str { let t: Str = literal(); if x == 0 { return literal(); } t }"#,
+    r#"fn first(x: u64) -> Str { let t: Str = "a"; t }
+fn second(inout s: Str, x: u64) -> Str { let t: Str = "b"; if x == 0 { return t; } t }"#,
+    r#"struct Label { n: u64 }
+impl Label { fn text(self) -> Str { let t: Str = "x"; if self.n == 0 { "zero" } else { t } } }
+fn f(l: Label) -> u64 { l.n }"#,
+];
+
+#[test]
+fn str_result_sources_match_rust() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, source) in STR_RESULT_SOURCES.iter().enumerate() {
+        let diagnostics = rust(source).expect("parses");
         assert!(diagnostics.iter().any(|d| d.code == "E1530"), "{source}");
-        assert_eq!(
-            post(source),
-            Err("post-checks Str result".into()),
-            "{source}"
-        );
+        tally.compare(&format!("Str result source {i}"), source);
     }
+    tally.report("Str result sources");
+    assert_eq!(tally.differ.len(), 0);
+    assert_eq!(
+        tally.left_out, 0,
+        "a Str result source did not reach the post-checks"
+    );
+    assert_eq!(tally.matched, STR_RESULT_SOURCES.len());
+}
+
+/// `regions::check_world`'s rewind rule (E0796) is not ported: a world
+/// with the built-in `Region` effect that names `rewind` is declined rather
+/// than reported clean.
+#[test]
+fn region_rewinds_decline() {
+    let _quiet = quiet_panics();
+    let source =
+        std::fs::read_to_string(repo().join("tests/fixtures/regions/reject_use_after_rewind.ves"))
+            .unwrap();
+    let diagnostics = rust(&source).unwrap();
+    assert!(diagnostics.iter().any(|d| d.code == "E0796"));
+    assert_eq!(front(&source), Err(REASON_CLEAN.into()));
+    assert_eq!(post(&source), Err("post-checks region rewind".into()));
 }
 
 #[test]

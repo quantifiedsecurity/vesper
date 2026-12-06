@@ -143,13 +143,17 @@ None of these blocked the port; each cost a workaround.
   `src/regions/check.rs` (region operations, E0790-E0798), `seq/check.rs`
   (sequence calls, indexing, slice views and loans, E1520-E1524),
   `strings/check.rs`, `arrays/check.rs`, `tiled/check.rs` and
-  `vector/check.rs` (intrinsics and slice I/O), and the expression passes
-  of `regions::check_world` (rewind flow, E0796), `strings::check_world`,
-  `arrays::check_world` and `vector::check_world` (the ISA walker). They
-  walk the typed AST and call back into the core checker (`self.expr`,
-  `self.mode`, `require_effect`), so they need the AST in the input (ABI v4
-  owned trees, or the `@vesper/ast` package with `World::expr_type`) and
-  lane 7's core typing for the parts that recurse.
+  `vector/check.rs` (intrinsics and slice I/O), and the expression pass
+  of `regions::check_world` (rewind flow, E0796). They walk the typed AST
+  and call back into the core checker (`self.expr`, `self.mode`,
+  `require_effect`), so they need the AST in the input (ABI v4 owned
+  trees, or the `@vesper/ast` package with `World::expr_type`) and lane
+  7's core typing for the parts that recurse. Since this report,
+  `vector::check_world` (the ISA walker, `src/isa.ves`, #1830),
+  `arrays::check_world` (`consts.ves` of `@vesper/check-lower-input`) and
+  the body rule of `strings::check_world` (`src/strings.ves` over
+  `str_results` of `@vesper/check-core-typing`) have joined
+  `post_checks_from_source`.
 - **The hybrid swap.** The rules need a function table in the compiler
   (like `vesper::layout::WordLayout`) for `crates/vesper-hybrid` to
   replace; adding it touches `src/regions.rs`, `src/seq.rs`,

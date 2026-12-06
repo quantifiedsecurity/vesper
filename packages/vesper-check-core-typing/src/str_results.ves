@@ -1,0 +1,169 @@
+// The body half of `strings::check_world` (src/strings.rs, E1530, #1181):
+// a function whose result is `Str` returns static text only.
+// `strings::static_result` reports each result of the body that is not a
+// string literal, a call of a function returning `Str`, or an `if`,
+// `match` or block whose every result is one of those; and the same of the
+// value of every `return` in the body outside a closure.
+//
+// This walk finds those results on core typing's tree; the diagnostics are
+// written by @vesper/check-regions-seqs (`strings_check_world`), in its
+// order beside the signature rules.
+
+use @vesper/check-data::util::{n32, w};
+use self::exprs::{Ck, Ex, fn_index, match_guard};
+use self::methods::{is_str};
+use self::opfacts::{arm_at, children, function_body};
+
+// Keep equal to exprs.ves.
+const NONE32: u32 = 4294967295;
+// Expression kinds (keep equal to exprs.ves).
+const E_OTHER: u8 = 0;
+const E_STRING: u8 = 4;
+const E_NAME: u8 = 5;
+const E_BLOCK: u8 = 8;
+const E_CALL: u8 = 9;
+const E_IF: u8 = 13;
+const E_MATCH: u8 = 14;
+const E_RETURN: u8 = 15;
+const E_BREAK: u8 = 20;
+const E_CONTINUE: u8 = 21;
+const E_CLOSURE: u8 = 24;
+
+// A result of the `-> Str` function `name` (a symbol) that is not static
+// text: its span.
+pub copy struct StrResult {
+    name: u32,
+    start: u64,
+    end: u64,
+}
+
+// What `static_result` finds over every `-> Str` function, in function
+// order and within a function in its order. `unknown` is set when such a
+// function's body is unavailable or holds an expression the tree does not
+// model (`E_OTHER`): the caller declines rather than guess.
+pub struct StrResults {
+    rows: ChunkSeq[StrResult],
+    unknown: bool,
+}
+
+// `strings::static_tail`: the results of `e` that are not static text.
+// A guarded arm's body (`Expr::match_guard`) is its `then` branch; the unit
+// and diverging tails have already been checked against the declared
+// result by core typing.
+fn static_tail(in ck: Ck, e: u32, name: u32, inout r#out: StrResults) {
+    if e == NONE32 {
+        return;
+    }
+    let ex = ck.ex(e);
+    if ex.kind == E_BLOCK {
+        static_tail(in ck, ex.x, name, inout r#out);
+        return;
+    }
+    if ex.kind == E_IF {
+        static_tail(in ck, ex.y, name, inout r#out);
+        static_tail(in ck, ex.z, name, inout r#out);
+        return;
+    }
+    if ex.kind == E_MATCH {
+        match_tails(in ck, ex, name, inout r#out);
+        return;
+    }
+    if ex.kind == E_CALL && str_call(in ck, ex) {
+        return;
+    }
+    if ex.kind == E_STRING || ex.kind == E_RETURN || ex.kind == E_BREAK || ex.kind == E_CONTINUE {
+        return;
+    }
+    r#out.rows.push(StrResult { name: name, start: ex.start, end: ex.end });
+}
+
+// The arms of a `match` in `static_tail`. Or-pattern alternatives share
+// their body, which is walked once.
+fn match_tails(in ck: Ck, ex: Ex, name: u32, inout r#out: StrResults) {
+    let mut last_start: u64 = 0;
+    let mut last_end: u64 = 0;
+    for i in 0..w(ex.n) {
+        let body = arm_at(in ck, ex, i).body;
+        let body_ex = ck.ex(body);
+        let repeated = i != 0 && body_ex.start == last_start && body_ex.end == last_end;
+        if !repeated {
+            let guarded = match_guard(in ck, body);
+            let tail = if guarded != NONE32 { guarded } else { body };
+            static_tail(in ck, tail, name, inout r#out);
+        }
+        last_start = body_ex.start;
+        last_end = body_ex.end;
+    }
+}
+
+// A call of a named function whose result is `Str`.
+fn str_call(in ck: Ck, ex: Ex) -> bool {
+    let callee = ck.ex(ex.x);
+    if callee.kind != E_NAME {
+        return false;
+    }
+    let f = fn_index(in ck, callee.x);
+    f != NONE32 && is_str(in ck, ck.fsig(f).result)
+}
+
+// `strings::returns`: the value of every `return` in `body` outside a
+// closure, in the order of a preorder walk, through `static_tail`.
+fn returns(in ck: Ck, body: u32, name: u32, inout r#out: StrResults) {
+    let mut pending = ChunkSeq::new[u32]();
+    pending.push(body);
+    let mut kids = ChunkSeq::new[u32]();
+    loop {
+        let id = match pending.pop() {
+            Option::Some(id) => id,
+            Option::None => return,
+        };
+        let ex = ck.ex(id);
+        if ex.kind == E_CLOSURE {
+            continue;
+        }
+        if ex.kind == E_OTHER {
+            r#out.unknown = true;
+            return;
+        }
+        if ex.kind == E_RETURN && ex.y != 0 {
+            static_tail(in ck, ex.x, name, inout r#out);
+        }
+        // Children go on the stack last first, so the first is walked next.
+        kids.clear();
+        children(in ck, ex, inout kids);
+        let mut i = kids.len();
+        loop {
+            if i == 0 {
+                break;
+            }
+            i = wrapping_sub(i, 1);
+            match kids.try_get(i) {
+                Option::Some(kid) => pending.push(kid),
+                Option::None => {},
+            }
+        }
+    }
+}
+
+// `strings::static_result` over every function whose result is `Str` (an
+// effect operation has no body).
+pub fn str_results(in ck: Ck) -> StrResults {
+    let mut r#out = StrResults { rows: ChunkSeq::new[StrResult](), unknown: false };
+    for i in 0..ck.fns.len() {
+        let sig = ck.fsig(n32(i));
+        if sig.effect != NONE32 || !is_str(in ck, sig.result) {
+            continue;
+        }
+        let body = function_body(in ck, sig.name);
+        if body == NONE32 {
+            r#out.unknown = true;
+            return r#out;
+        }
+        static_tail(in ck, body, sig.name, inout r#out);
+        returns(in ck, body, sig.name, inout r#out);
+        if r#out.unknown {
+            return r#out;
+        }
+    }
+    r#out
+}

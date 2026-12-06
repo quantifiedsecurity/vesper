@@ -52,7 +52,8 @@ use @vesper/ast::{Ast, ListRef, TypeNode, expr_at, none, type_at};
 use @vesper/check-collect::{
     Collected, checked_collected, checked_collected_of, lexical_regions_only, region_active
 };
-use @vesper/check-core-typing::exprs::{Ck, check_exprs, ck_new, static_str_results};
+use @vesper/check-core-typing::exprs::{Ck, check_exprs, ck_new};
+use @vesper/check-core-typing::str_results::{StrResults, str_results};
 use @vesper/check-core-typing::handlers::{handler_row};
 use @vesper/check-core-typing::moves::{moves_end, moves_exact, moves_len, moves_names, moves_start};
 use @vesper/check-data::input::{Ctx, Reader, put_world, read_ctx};
@@ -70,6 +71,7 @@ use @vesper/check-loops-atomics::{check_atomics_bytes, check_atomics_split_bytes
 use @vesper/check-regions-seqs::{
     post_world_bytes, regions_seqs_isa_bytes, regions_seqs_world_bytes
 };
+use @vesper/check-regions-seqs::strings::{StrBodies, str_bodies_new};
 use @vesper/check-tensor-types::{TensorStage, elaborate_module};
 use @vesper/check-tensor-types::elaborate_ast::{Elaborated};
 use @vesper/check-world::{
@@ -910,8 +912,14 @@ const ISA_MISSING_LINE: Str = "missing ";
 const ISA_LINE_END: u8 = 10;
 const VECTOR_WORDS: Str = " Vec Mask Isa Baseline128 Avx2 Avx512 Sve2 Rvv1 ";
 // `strings::check_world`'s rule for a function whose result is `Str`
-// reads its body.
+// reads its body, which core typing's tree lacks or holds an expression
+// the tree does not model.
 const REASON_STR_RESULT: Str = "post-checks Str result";
+// `regions::check_world`'s rewind rule (E0796) is not ported: a world with
+// the built-in `Region` effect whose source names `rewind` (the only call
+// the rule follows) is declined where Rust would run the rule.
+const REASON_REWIND: Str = "post-checks region rewind";
+const REWIND_WORDS: Str = " rewind ";
 // A module whose `Trace` rules the walk does not follow.
 const REASON_TRACE: Str = "post-checks trace";
 // A lowered tensor module whose post-checks report a diagnostic.
@@ -950,6 +958,23 @@ fn starts_with_at(in text: Slice[u8], at: u64, in prefix: Slice[u8]) -> bool {
     true
 }
 
+// The results core typing found that are not static text, by function
+// name, for `strings::check_world`'s body rule (@vesper/check-regions-seqs).
+fn str_bodies(in ck: Ck, in results: StrResults) -> StrBodies {
+    let mut r#out = str_bodies_new();
+    let mut name = ChunkSeq::new[u8]();
+    for i in 0..results.rows.len() {
+        let row = match results.rows.try_get(i) {
+            Option::Some(row) => row,
+            Option::None => continue,
+        };
+        name.clear();
+        ck.ctx.names.write(row.name, inout name);
+        r#out.add(in name.as_slice(), row.start, row.end);
+    }
+    r#out
+}
+
 fn post_declined(in reason: Str) -> CheckedFields {
     let mut r#out = ChunkSeq::new[u8]();
     r#out.extend(in reason.as_bytes());
@@ -982,8 +1007,8 @@ fn packed_bytes(in words: ChunkSeq[u64], from: u64) -> ChunkSeq[u8] {
 // `finish_check` keeps the first of each code, span and message. The
 // answer is `checked_fields`' (@vesper/check-diagnostics), or why a check
 // declines: a stream's decline code, or a check with no Vesper input yet
-// that the source may reach. The region rules report nothing here: a
-// world with the built-in `Region` effect is declined.
+// that the source may reach. The region rewind rule (E0796) is not ported:
+// where it would run on a world that may reach it, the answer declines.
 //
 // The caller (@vesper/cli's front end) asks only when the front end found
 // no diagnostics (`checked_fields`' "post-checks" decline).
@@ -1046,8 +1071,9 @@ pub fn post_checks_of(in source: Str, in a: Ast) -> CheckedFields {
         return post_declined_code(first);
     }
     let world_bytes = le_bytes(in regions, 1);
-    let world = post_world_bytes(in world_bytes.as_slice());
-    if world.str_result && !static_str_results(in t.ck) {
+    let results = str_results(in t.ck);
+    let world = post_world_bytes(in world_bytes.as_slice(), in str_bodies(in t.ck, in results));
+    if world.str_result && results.unknown {
         return post_declined(REASON_STR_RESULT);
     }
     post.add_diags(in world.tiled);
@@ -1072,6 +1098,9 @@ pub fn post_checks_of(in source: Str, in a: Ast) -> CheckedFields {
     let split = check_atomics_split_bytes(in atomics_bytes.as_slice());
     post.add_lines(in split.world.as_slice());
     if post.len() == 0 {
+        if region_active(in t.w.c, in t.w.s) && mentions_any(in source, REWIND_WORDS) {
+            return post_declined(REASON_REWIND);
+        }
         let fip = fip_check(in fip_stream(inout t, fip_as_written()));
         let fip_first = word_at(in fip, 0);
         if fip_first != PRODUCED {

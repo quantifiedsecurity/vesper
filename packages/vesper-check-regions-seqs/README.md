@@ -15,15 +15,24 @@ one text buffer.
 |---|---|---|
 | `src/regions.ves` | `src/regions.rs` type half: `region_row`, `box_type`, `watermark_type`, `row_label`, `box_parts`, `watermark_label`, `is_handle_type`, `normalize`, `validate_type`, `display`, `source_label`, `mismatch` | same names (`box_label` for `box_parts`, `region_display` for `display`) |
 | `src/seqs.ves` | `src/seq.rs`: `is_seq_type`, `is_slice_type`, `elem`, `mentions_slice`, `holds_sequence`, `resolve` and the `SeqOp` properties (`fallible`, `mutates`, `receiver_pass`, `byte_scan`, `has_receiver`, `place_primitive`, `with_arity`, `name`, `Debug`), the growing operations of `fip_allocation`, `check_world` (E1520); `src/strings.rs`: `is_string_type`, `is_str_type`, `is_text`, `mentions_str`, `resolve`; `src/arrays.rs`: `element` | an operation is a `u32` code (`SeqOp` 1-41, `Wide` 64 + index, `StrOp` 100 + order); method names are one interned table (`SeqNames`) |
+| `src/strings.ves` | `src/strings.rs`: the body rule of `check_world` (`static_result`, E1530) | the caller finds the results that are not static text (`str_results` of `@vesper/check-core-typing`) and hands them over by function name (`StrBodies`); `strings_check_world` writes them after the function's parameter diagnostics |
 | `src/tiled.ves` | `src/tiled.rs`: `is_seq_type`, `seq_elem`, `seq_adt`, `hot_elem_bytes`, `hot_vector_shape`, `check_world_adts` (E1501, E1502, E1503) | `is_tiled_seq` for `is_seq_type` |
 | `src/vector.ves` | `src/vector.rs`: `Elem`, `Shape` (`new`, `bits`, `lanes_per_chunk`, `required_profile`, `Display`), `is_vector_spelling`, `shape_of`, `type_error`, `layout_words`, `Profile::from_name`, `profile_of`, `isa_row_entry` (E1404) | `Shape` is a copy struct; `elem` 0 means none |
 | `src/lib.ves` | | the differential entries and the lane's input section (`read_sigs`) |
 
+`strings::check_world` is whole: `@vesper/check-lower-input`'s
+`post_checks_from_source` reports its body rule instead of declining a
+world with a `-> Str` function. It still declines one whose body core
+typing's tree lacks or holds an expression the tree does not model.
+
 Not yet ported (the next part of #1181): the checker methods of
-`src/{regions,seq,strings,arrays,tiled,vector}/check.rs` and the expression
-passes of `regions::check_world`, `strings::check_world`,
-`arrays::check_world` and `vector::check_world`. They walk the typed AST,
-so they come with an AST input and the hybrid swap.
+`src/{regions,seq,strings,arrays,tiled,vector}/check.rs` and the rewind
+pass of `regions::check_world` (E0796; the post-checks decline a world
+with the built-in `Region` effect that names `rewind`). They walk the
+typed AST, so they come with an AST input and the hybrid swap.
+(`arrays::check_world`'s constant rules are `consts.ves` of
+`@vesper/check-lower-input`; `vector::check_world` is `src/isa.ves`, whose
+post-check still declines a function body its tree lacks.)
 
 ## Input
 
