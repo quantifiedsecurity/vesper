@@ -1,0 +1,401 @@
+// @vesper/kinetic::cells: the particle world's Morton-cell contact search
+// (the `BroadphaseMode::MortonCells` branch of `World::detect_contacts` in
+// src/world.rs): every body's sweep for the tick, the bodies sorted by the
+// Morton code of their cell, and the exact narrowphase against the bodies
+// in each neighbour cell, in binary32 with the Rust build's operation order.
+//
+// The Rust wrapper lends the tick's state packed once per tick in u64
+// words of two 32-bit lanes (low, high), every f32 as its bit pattern:
+// - `bodies`: BODY words per body: (x, y), (z, inverse mass), (collider
+//   radius, collision layer mask), (vx, vy), (vz, 0).
+// - `params` (u32 lanes, the `PARAM_*` offsets): dt, gravity (3), whether
+//   there is a ground (0 or 1), ground y, grid origin (3), cell size and
+//   contact margin.
+// - `sweep`: one f32 lane per body, written with the body's sweep.
+// - `cells`: one word per body of scratch, `(code << 32) | body`, which
+//   sorts as the Rust build's `[code, body]` pairs do.
+// - `contacts`: written with the contacts as (a, b) lanes (b = GROUND: the
+//   ground); its length is the contact capacity.
+use self::{ContactSearchError, morton_encode_masked};
+use @vesper-std/sort::unstable::{sort};
+
+const BODY: u64 = 5;
+const GROUND: u32 = 4294967295;
+const LOW: u64 = 4294967295;
+const F32_ABS_MASK: u32 = 2147483647;
+const F32_EXP_MASK: u32 = 0x7f800000;
+// The largest cell coordinate on each axis (`morton::AXIS_MAX`).
+const AXIS_MAX: u64 = 1023;
+const AXIS_MAX_I32: i32 = 1023;
+// `MAX_SEARCH_RADIUS` in src/world.rs: the most cells the search reaches
+// past a body's own cell in each direction.
+const MAX_SEARCH_RADIUS: u64 = 4;
+
+const PARAM_DT: u64 = 0;
+const PARAM_GRAVITY: u64 = 1;
+const PARAM_HAS_GROUND: u64 = 4;
+const PARAM_GROUND_Y: u64 = 5;
+const PARAM_GRID_ORIGIN: u64 = 6;
+const PARAM_CELL_SIZE: u64 = 9;
+const PARAM_MARGIN: u64 = 10;
+
+fn gw(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => 0,
+    }
+}
+
+fn gu(in s: Slice[u32], i: u64) -> u32 {
+    match s.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => 0,
+    }
+}
+
+fn gf(in s: Slice[u32], i: u64) -> f32 {
+    from_bits_f32(gu(in s, i))
+}
+
+fn lo(w: u64) -> f32 {
+    from_bits_f32(wrapping_u32(w))
+}
+
+fn hi(w: u64) -> f32 {
+    from_bits_f32(wrapping_u32(w >> 32))
+}
+
+fn abs32(x: f32) -> f32 {
+    from_bits_f32(to_bits_f32(x) & F32_ABS_MASK)
+}
+
+fn finite32(x: f32) -> bool {
+    (to_bits_f32(x) & F32_EXP_MASK) != F32_EXP_MASK
+}
+
+fn raise_search(e: ContactSearchError) eff [Fail[ContactSearchError]] {
+    Fail::raise(e);
+}
+
+// The search's per-tick constants.
+copy struct Search {
+    has_ground: bool,
+    ground_y: f32,
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    cell: f32,
+    margin: f32
+}
+
+// `World::cell_of` on one axis: `floor((p - origin) / cell)` clamped to the
+// grid (a NaN to 0, as Rust's `as i32`). Below 0 the floor and the
+// truncation clamp alike, so the saturating truncation stands in for both.
+fn axis_cell(p: f32, origin: f32, cell: f32) -> u64 {
+    let q = saturating_i32((p - origin) / cell);
+    if q < 0 {
+        0
+    } else if q > AXIS_MAX_I32 {
+        AXIS_MAX
+    } else {
+        wrapping_u64(q)
+    }
+}
+
+// `World::sweep_of`: `(|vx| + |vy| + |vz|)·dt + (|gx| + |gy| + |gz|)·dt²`,
+// 0 for a static body.
+fn sweep_of(in b: Slice[u64], i: u64, accel: f32, dt: f32) -> f32 {
+    let bi = wrapping_mul(i, BODY);
+    if hi(gw(in b, wrapping_add(bi, 1))) == 0.0 {
+        return 0.0;
+    }
+    let w3 = gw(in b, wrapping_add(bi, 3));
+    let w4 = gw(in b, wrapping_add(bi, 4));
+    let speed = (abs32(lo(w3)) + abs32(hi(w3))) + abs32(lo(w4));
+    speed * dt + (accel * dt) * dt
+}
+
+// Body `i` of the search, read once for all of its candidate partners.
+copy struct Probe {
+    i: u64,
+    x: f32,
+    y: f32,
+    z: f32,
+    inv_mass: f32,
+    mask: u32,
+    radius: f32,
+    sweep: f32
+}
+
+fn probe(in b: Slice[u64], in sweep: Slice[u32], i: u64) -> Probe {
+    let bi = wrapping_mul(i, BODY);
+    let w0 = gw(in b, bi);
+    let w1 = gw(in b, wrapping_add(bi, 1));
+    let w2 = gw(in b, wrapping_add(bi, 2));
+    Probe {
+        i: i,
+        x: lo(w0),
+        y: hi(w0),
+        z: lo(w1),
+        inv_mass: hi(w1),
+        mask: wrapping_u32(w2 >> 32),
+        radius: lo(w2),
+        sweep: gf(in sweep, i)
+    }
+}
+
+// `World::ground_in_reach`.
+fn ground_in_reach(p: Probe, s: Search) -> bool {
+    s.has_ground && p.inv_mass > 0.0 && (p.y - p.radius) - s.ground_y < s.margin + p.sweep
+}
+
+// `World::pair_in_reach` of `p` and body `j > p.i`.
+fn pair_in_reach(in b: Slice[u64], in sweep: Slice[u32], p: Probe, j: u64, margin: f32) -> bool {
+    let bj = wrapping_mul(j, BODY);
+    let j1 = gw(in b, wrapping_add(bj, 1));
+    if p.inv_mass == 0.0 && hi(j1) == 0.0 {
+        return false;
+    }
+    let j2 = gw(in b, wrapping_add(bj, 2));
+    if (p.mask & wrapping_u32(j2 >> 32)) == 0 {
+        return false;
+    }
+    let j0 = gw(in b, bj);
+    let dx = p.x - lo(j0);
+    let dy = p.y - hi(j0);
+    let dz = p.z - lo(j1);
+    let reach = ((p.radius + lo(j2)) + margin) + (p.sweep + gf(in sweep, j));
+    (dx * dx + dy * dy) + dz * dz < reach * reach
+}
+
+// Appends contact (a, b) at `count`, or fails when the contacts are full.
+fn push(
+    inout contacts: Slice[u64],
+    count: u64,
+    a: u64,
+    b: u32
+) -> u64 eff [Fail[ContactSearchError]] {
+    let capacity = contacts.len();
+    if count == capacity {
+        raise_search(ContactSearchError::ContactOverflow { capacity: wrapping_usize(capacity) });
+    }
+    contacts.try_set(count, a | (widen_u64(b) << 32));
+    wrapping_add(count, 1)
+}
+
+// The first of the sorted `cells[0..n]` at or above `key`
+// (`partition_point`).
+fn first_at(in cells: Slice[u64], n: u64, key: u64) -> u64 {
+    let mut lo_i: u64 = 0;
+    let mut hi_i = n;
+    loop {
+        if lo_i >= hi_i {
+            break;
+        }
+        let mid = wrapping_add(lo_i, wrapping_sub(hi_i, lo_i) >> 1);
+        if gw(in cells, mid) < key {
+            lo_i = wrapping_add(mid, 1);
+        } else {
+            hi_i = mid;
+        }
+    }
+    lo_i
+}
+
+// `ceil(x)` for `0 <= x <= MAX_SEARCH_RADIUS - 1` (0 for a NaN).
+fn small_ceil(x: f32) -> u64 {
+    let t = saturating_i32(x);
+    let whole = if t < 0 { 0 } else { wrapping_u64(t) };
+    if nearest_f32(whole) < x {
+        wrapping_add(whole, 1)
+    } else {
+        whole
+    }
+}
+
+// Pushes every body `j > p.i` in cell `code` that is within reach of `p`.
+// A cell's bodies sort by index, so the scan starts at the first above
+// `p.i`.
+fn search_cell(
+    in b: Slice[u64],
+    in sweep: Slice[u32],
+    in cells: Slice[u64],
+    n: u64,
+    p: Probe,
+    code: u32,
+    margin: f32,
+    inout contacts: Slice[u64],
+    count: u64
+) -> u64 eff [Fail[ContactSearchError]] {
+    let mut total = count;
+    let mut k = first_at(in cells, n, (widen_u64(code) << 32) | wrapping_add(p.i, 1));
+    loop {
+        if k >= n {
+            break;
+        }
+        let entry = gw(in cells, k);
+        if wrapping_u32(entry >> 32) != code {
+            break;
+        }
+        let j = entry & LOW;
+        k = wrapping_add(k, 1);
+        if pair_in_reach(in b, in sweep, p, j, margin) {
+            total = push(inout contacts, total, p.i, wrapping_u32(j));
+        }
+    }
+    total
+}
+
+// The occupied cells' bounding box (inclusive), on the grid.
+copy struct Bounds {
+    x0: u64,
+    x1: u64,
+    y0: u64,
+    y1: u64,
+    z0: u64,
+    z1: u64
+}
+
+// The first coordinate of `[c - r, c + r]` inside `[lo_c, hi_c]`, given
+// `lo_c <= c <= hi_c`; `last` the last.
+fn first(c: u64, r: u64, lo_c: u64) -> u64 {
+    if c >= wrapping_add(lo_c, r) {
+        wrapping_sub(c, r)
+    } else {
+        lo_c
+    }
+}
+
+fn last(c: u64, r: u64, hi_c: u64) -> u64 {
+    let t = wrapping_add(c, r);
+    if t < hi_c { t } else { hi_c }
+}
+
+// Body `i`'s ground contact and its contacts with later bodies in the
+// cells within `1 + ceil((sweep_i + max_sweep) / cell)` of its own, in z,
+// y, x order. Cells off the grid or outside the occupied box hold no body,
+// so the loops leave them out.
+fn search_body(
+    in b: Slice[u64],
+    in sweep: Slice[u32],
+    in cells: Slice[u64],
+    n: u64,
+    i: u64,
+    s: Search,
+    bx: Bounds,
+    max_sweep: f32,
+    inout contacts: Slice[u64],
+    count: u64
+) -> u64 eff [Fail[ContactSearchError]] {
+    let p = probe(in b, in sweep, i);
+    let mut total = count;
+    if ground_in_reach(p, s) {
+        total = push(inout contacts, total, i, GROUND);
+    }
+    // ceil(x) >= MAX_SEARCH_RADIUS exactly when x > MAX_SEARCH_RADIUS - 1.
+    let reach_cells = (p.sweep + max_sweep) / s.cell;
+    if reach_cells > nearest_f32(wrapping_sub(MAX_SEARCH_RADIUS, 1)) {
+        raise_search(ContactSearchError::SweepTooLarge { body: wrapping_usize(i) });
+    }
+    let r = wrapping_add(1, small_ceil(reach_cells));
+    let cx = axis_cell(p.x, s.ox, s.cell);
+    let cy = axis_cell(p.y, s.oy, s.cell);
+    let cz = axis_cell(p.z, s.oz, s.cell);
+    let x_lo = first(cx, r, bx.x0);
+    let x_end = wrapping_add(last(cx, r, bx.x1), 1);
+    let y_lo = first(cy, r, bx.y0);
+    let y_end = wrapping_add(last(cy, r, bx.y1), 1);
+    let z_lo = first(cz, r, bx.z0);
+    let z_end = wrapping_add(last(cz, r, bx.z1), 1);
+    for z in z_lo..z_end {
+        for y in y_lo..y_end {
+            for x in x_lo..x_end {
+                let code = morton_encode_masked(wrapping_u16(x), wrapping_u16(y), wrapping_u16(z));
+                total = search_cell(
+                    in b,
+                    in sweep,
+                    in cells,
+                    n,
+                    p,
+                    code,
+                    s.margin,
+                    inout contacts,
+                    total
+                );
+            }
+        }
+    }
+    total
+}
+
+// The Morton-cell contact search; returns the contact count.
+pub fn detect(
+    in b: Slice[u64],
+    in params: Slice[u32],
+    inout sweep: Slice[u32],
+    inout cells: Slice[u64],
+    inout contacts: Slice[u64]
+) -> u64 eff [Fail[ContactSearchError]] {
+    let n = b.len() / BODY;
+    let dt = gf(in params, PARAM_DT);
+    let gx = gf(in params, PARAM_GRAVITY);
+    let gy = gf(in params, wrapping_add(PARAM_GRAVITY, 1));
+    let gz = gf(in params, wrapping_add(PARAM_GRAVITY, 2));
+    let accel = (abs32(gx) + abs32(gy)) + abs32(gz);
+    let s = Search {
+        has_ground: gu(in params, PARAM_HAS_GROUND) != 0,
+        ground_y: gf(in params, PARAM_GROUND_Y),
+        ox: gf(in params, PARAM_GRID_ORIGIN),
+        oy: gf(in params, wrapping_add(PARAM_GRID_ORIGIN, 1)),
+        oz: gf(in params, wrapping_add(PARAM_GRID_ORIGIN, 2)),
+        cell: gf(in params, PARAM_CELL_SIZE),
+        margin: gf(in params, PARAM_MARGIN)
+    };
+    let mut max_sweep: f32 = 0.0;
+    for i in 0..n {
+        let si = sweep_of(in b, i, accel, dt);
+        if !finite32(si) {
+            raise_search(ContactSearchError::SweepTooLarge { body: wrapping_usize(i) });
+        }
+        sweep.try_set(i, to_bits_f32(si));
+        if si > max_sweep {
+            max_sweep = si;
+        }
+    }
+    let mut bx = Bounds { x0: AXIS_MAX, x1: 0, y0: AXIS_MAX, y1: 0, z0: AXIS_MAX, z1: 0 };
+    for i in 0..n {
+        let bi = wrapping_mul(i, BODY);
+        let w0 = gw(in b, bi);
+        let w1 = gw(in b, wrapping_add(bi, 1));
+        let x = axis_cell(lo(w0), s.ox, s.cell);
+        let y = axis_cell(hi(w0), s.oy, s.cell);
+        let z = axis_cell(lo(w1), s.oz, s.cell);
+        bx = Bounds {
+            x0: if x < bx.x0 { x } else { bx.x0 },
+            x1: if x > bx.x1 { x } else { bx.x1 },
+            y0: if y < bx.y0 { y } else { bx.y0 },
+            y1: if y > bx.y1 { y } else { bx.y1 },
+            z0: if z < bx.z0 { z } else { bx.z0 },
+            z1: if z > bx.z1 { z } else { bx.z1 }
+        };
+        let code = morton_encode_masked(wrapping_u16(x), wrapping_u16(y), wrapping_u16(z));
+        cells.try_set(i, (widen_u64(code) << 32) | i);
+    }
+    sort(inout cells[0..n]);
+    let mut count: u64 = 0;
+    for i in 0..n {
+        count = search_body(
+            in b,
+            in sweep,
+            in cells,
+            n,
+            i,
+            s,
+            bx,
+            max_sweep,
+            inout contacts,
+            count
+        );
+    }
+    count
+}

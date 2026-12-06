@@ -17,6 +17,7 @@
 
 use crate::coloring::{Colorer, ColoringError, ConstraintBodies};
 use crate::lbvh::{Aabb, Lbvh, LbvhError};
+#[cfg(not(vesper_port))]
 use crate::morton;
 use crate::sap::{SapError, SweepAndPrune};
 use crate::simd::{self, GroundLanes, PairLanes, SimdBackend, SimdUnavailable};
@@ -195,6 +196,40 @@ impl From<ColoringError> for StepError {
     fn from(e: ColoringError) -> Self {
         Self::Coloring(e)
     }
+}
+
+/// The port's Morton-cell contact search failures (`ContactSearchError` in
+/// vesper/src/lib.ves), each the [`StepError`] variant of the same name.
+#[cfg(vesper_port)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ContactSearchError {
+    ContactOverflow { capacity: usize },
+    SweepTooLarge { body: usize },
+}
+
+#[cfg(vesper_port)]
+impl From<ContactSearchError> for StepError {
+    fn from(e: ContactSearchError) -> Self {
+        match e {
+            ContactSearchError::ContactOverflow { capacity } => Self::ContactOverflow { capacity },
+            ContactSearchError::SweepTooLarge { body } => Self::SweepTooLarge { body },
+        }
+    }
+}
+
+/// Appends contact `c` at `*count`, or fails when `contacts` is full.
+fn push_contact(
+    contacts: &mut [[u32; 2]],
+    count: &mut usize,
+    c: [u32; 2],
+) -> Result<(), StepError> {
+    let capacity = contacts.len();
+    if *count == capacity {
+        return Err(StepError::ContactOverflow { capacity });
+    }
+    contacts[*count] = c;
+    *count += 1;
+    Ok(())
 }
 
 /// Most broadphase cells searched in each direction around a body. The
@@ -496,13 +531,23 @@ const PORT_PREV_WORDS: usize = 4;
 /// Words of a contact's solver state.
 #[cfg(vesper_port)]
 const PORT_CONTACT_STATE_WORDS: usize = 2;
+/// Words of a body in the port's contact search (`BODY` in
+/// vesper/src/cells.ves): position x|y, z|inverse mass, radius|layer mask,
+/// velocity u|v, w|0.
+#[cfg(vesper_port)]
+const PORT_SEARCH_BODY_WORDS: usize = 5;
 
-/// The port substeps' packed tick state (`World::substeps_port`), reserved
-/// at construction so a step stays allocation-free.
+/// The port's packed tick state (`World::detect_cells_port`,
+/// `World::substeps_port`), reserved at construction so a step stays
+/// allocation-free.
 #[cfg(vesper_port)]
 #[derive(Debug)]
 struct PortScratch {
     bodies: Vec<u64>,
+    // The contact search (`World::detect_cells_port`): the bodies in its
+    // own layout and one sorted cell word per body.
+    search: Vec<u64>,
+    cells: Vec<u64>,
     prev: Vec<u64>,
     jf: Vec<u64>,
     ju: Vec<u64>,
@@ -515,6 +560,8 @@ impl PortScratch {
     fn new(bodies: usize, joints: usize, contacts: usize) -> Self {
         Self {
             bodies: Vec::with_capacity(PORT_BODY_WORDS * bodies),
+            search: Vec::with_capacity(PORT_SEARCH_BODY_WORDS * bodies),
+            cells: Vec::with_capacity(bodies),
             prev: Vec::with_capacity(PORT_PREV_WORDS * bodies),
             jf: Vec::with_capacity(joints),
             ju: Vec::with_capacity(joints),
@@ -1132,6 +1179,7 @@ impl World {
         self.colliders[self.bodies.collider(body) as usize].radius
     }
 
+    #[cfg(not(vesper_port))]
     fn cell_of(&self, p: [f32; 3]) -> [u16; 3] {
         let mut out = [0u16; 3];
         for axis in 0..3 {
@@ -1269,9 +1317,101 @@ impl World {
         cells: &mut [[u32; 2]],
         contacts: &mut [[u32; 2]],
     ) -> Result<usize, StepError> {
+        if self.broadphase == BroadphaseMode::MortonCells {
+            // The port sorts its own cell words (`PortScratch::cells`).
+            #[cfg(vesper_port)]
+            {
+                let _ = cells;
+                return self.detect_cells_port(contacts);
+            }
+            #[cfg(not(vesper_port))]
+            return self.detect_cells(cells, contacts);
+        }
         let n = self.bodies.len();
+        self.update_sweeps()?;
+        let mut count = 0usize;
+        let mut scratch = self.lbvh.take().expect("reserved by set_broadphase");
+        let result: Result<(), StepError> = (|| {
+            scratch.boxes.clear();
+            for i in 0..n {
+                if self.ground_in_reach(i) {
+                    push_contact(contacts, &mut count, [i as u32, GROUND])?;
+                }
+                // Half extent: radius + sweep + margin/2, inflated so that
+                // box rounding never drops a pair the exact test keeps.
+                let p = self.bodies.pos(i);
+                let half = det::add(
+                    det::add(self.radius(i), self.sweep[i]),
+                    det::mul(self.config.contact_margin, 0.5),
+                );
+                let mag = det::max(det::max(p[0].abs(), p[1].abs()), p[2].abs());
+                let half = det::add(
+                    det::mul(half, BOX_INFLATE),
+                    det::mul(det::add(mag, 1.0), BOX_ABS_INFLATE),
+                );
+                scratch.boxes.push(Aabb::around(p, half));
+            }
+            if self.broadphase == BroadphaseMode::Gpu {
+                let backend = self
+                    .pair_backend
+                    .as_mut()
+                    .ok_or(StepError::NoPairBackend)?
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                backend
+                    .overlapping_pairs(&scratch.boxes, &mut scratch.pairs, scratch.max_pairs)
+                    .map_err(StepError::PairBackend)?;
+                // Untrusted device output: in range and strictly
+                // ascending, or a typed error.
+                if scratch.pairs.len() > scratch.max_pairs {
+                    return Err(StepError::MalformedPairs {
+                        index: scratch.max_pairs,
+                    });
+                }
+                let n32 = n as u32;
+                let mut last: Option<(u32, u32)> = None;
+                for (index, &(a, b)) in scratch.pairs.iter().enumerate() {
+                    if !(a < b && b < n32) || last.is_some_and(|l| l >= (a, b)) {
+                        return Err(StepError::MalformedPairs { index });
+                    }
+                    last = Some((a, b));
+                }
+            } else if self.broadphase == BroadphaseMode::Lbvh {
+                scratch
+                    .tree
+                    .build(&scratch.boxes)
+                    .map_err(StepError::Broadphase)?;
+                scratch
+                    .tree
+                    .overlapping_pairs(&mut scratch.pairs, scratch.max_pairs)
+                    .map_err(StepError::Broadphase)?;
+            } else {
+                scratch
+                    .sap
+                    .build(&scratch.boxes)
+                    .map_err(StepError::SweepAndPrune)?;
+                scratch
+                    .sap
+                    .overlapping_pairs(&mut scratch.pairs, scratch.max_pairs)
+                    .map_err(StepError::SweepAndPrune)?;
+            }
+            for &(i, j) in &scratch.pairs {
+                if self.pair_in_reach(i as usize, j as usize) {
+                    push_contact(contacts, &mut count, [i, j])?;
+                }
+            }
+            Ok(())
+        })();
+        self.lbvh = Some(scratch);
+        result?;
+        Ok(count)
+    }
+
+    /// Every body's sweep for this tick into `self.sweep`; returns the
+    /// largest.
+    fn update_sweeps(&mut self) -> Result<f32, StepError> {
         let mut max_sweep = 0.0f32;
-        for i in 0..n {
+        for i in 0..self.bodies.len() {
             let s = self.sweep_of(i);
             if !s.is_finite() {
                 return Err(StepError::SweepTooLarge { body: i });
@@ -1279,93 +1419,20 @@ impl World {
             self.sweep[i] = s;
             max_sweep = det::max(s, max_sweep);
         }
+        Ok(max_sweep)
+    }
+
+    /// The Morton-cell broadphase and the exact narrowphase
+    /// ([`BroadphaseMode::MortonCells`]).
+    #[cfg(not(vesper_port))]
+    fn detect_cells(
+        &mut self,
+        cells: &mut [[u32; 2]],
+        contacts: &mut [[u32; 2]],
+    ) -> Result<usize, StepError> {
+        let n = self.bodies.len();
+        let max_sweep = self.update_sweeps()?;
         let mut count = 0usize;
-        let capacity = contacts.len();
-        let mut push = |c: [u32; 2], count: &mut usize| {
-            if *count == capacity {
-                return Err(StepError::ContactOverflow { capacity });
-            }
-            contacts[*count] = c;
-            *count += 1;
-            Ok(())
-        };
-        if self.broadphase != BroadphaseMode::MortonCells {
-            let mut scratch = self.lbvh.take().expect("reserved by set_broadphase");
-            let result: Result<(), StepError> = (|| {
-                scratch.boxes.clear();
-                for i in 0..n {
-                    if self.ground_in_reach(i) {
-                        push([i as u32, GROUND], &mut count)?;
-                    }
-                    // Half extent: radius + sweep + margin/2, inflated so that
-                    // box rounding never drops a pair the exact test keeps.
-                    let p = self.bodies.pos(i);
-                    let half = det::add(
-                        det::add(self.radius(i), self.sweep[i]),
-                        det::mul(self.config.contact_margin, 0.5),
-                    );
-                    let mag = det::max(det::max(p[0].abs(), p[1].abs()), p[2].abs());
-                    let half = det::add(
-                        det::mul(half, BOX_INFLATE),
-                        det::mul(det::add(mag, 1.0), BOX_ABS_INFLATE),
-                    );
-                    scratch.boxes.push(Aabb::around(p, half));
-                }
-                if self.broadphase == BroadphaseMode::Gpu {
-                    let backend = self
-                        .pair_backend
-                        .as_mut()
-                        .ok_or(StepError::NoPairBackend)?
-                        .get_mut()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    backend
-                        .overlapping_pairs(&scratch.boxes, &mut scratch.pairs, scratch.max_pairs)
-                        .map_err(StepError::PairBackend)?;
-                    // Untrusted device output: in range and strictly
-                    // ascending, or a typed error.
-                    if scratch.pairs.len() > scratch.max_pairs {
-                        return Err(StepError::MalformedPairs {
-                            index: scratch.max_pairs,
-                        });
-                    }
-                    let n32 = n as u32;
-                    let mut last: Option<(u32, u32)> = None;
-                    for (index, &(a, b)) in scratch.pairs.iter().enumerate() {
-                        if !(a < b && b < n32) || last.is_some_and(|l| l >= (a, b)) {
-                            return Err(StepError::MalformedPairs { index });
-                        }
-                        last = Some((a, b));
-                    }
-                } else if self.broadphase == BroadphaseMode::Lbvh {
-                    scratch
-                        .tree
-                        .build(&scratch.boxes)
-                        .map_err(StepError::Broadphase)?;
-                    scratch
-                        .tree
-                        .overlapping_pairs(&mut scratch.pairs, scratch.max_pairs)
-                        .map_err(StepError::Broadphase)?;
-                } else {
-                    scratch
-                        .sap
-                        .build(&scratch.boxes)
-                        .map_err(StepError::SweepAndPrune)?;
-                    scratch
-                        .sap
-                        .overlapping_pairs(&mut scratch.pairs, scratch.max_pairs)
-                        .map_err(StepError::SweepAndPrune)?;
-                }
-                for &(i, j) in &scratch.pairs {
-                    if self.pair_in_reach(i as usize, j as usize) {
-                        push([i, j], &mut count)?;
-                    }
-                }
-                Ok(())
-            })();
-            self.lbvh = Some(scratch);
-            result?;
-            return Ok(count);
-        }
         for (i, cell) in cells.iter_mut().enumerate().take(n) {
             let [x, y, z] = self.cell_of(self.bodies.pos(i));
             *cell = [morton::encode_masked(x, y, z), i as u32];
@@ -1377,7 +1444,7 @@ impl World {
             let pi = self.bodies.pos(i);
             let si = self.sweep[i];
             if self.ground_in_reach(i) {
-                push([i as u32, GROUND], &mut count)?;
+                push_contact(contacts, &mut count, [i as u32, GROUND])?;
             }
             // Cells are at least one largest diameter plus margin wide, so a
             // partner within reach lies within `1 + ceil((si + max_sweep) /
@@ -1416,12 +1483,66 @@ impl World {
                                 continue;
                             }
                             if self.pair_in_reach(i, j) {
-                                push([i as u32, j as u32], &mut count)?;
+                                push_contact(contacts, &mut count, [i as u32, j as u32])?;
                             }
                         }
                     }
                 }
             }
+        }
+        Ok(count)
+    }
+
+    /// The Morton-cell broadphase and narrowphase in the port
+    /// (vesper/src/cells.ves): the sweeps, the sorted cells and the
+    /// neighbour-cell search in one call over the bodies packed once.
+    #[cfg(vesper_port)]
+    fn detect_cells_port(&mut self, contacts: &mut [[u32; 2]]) -> Result<usize, StepError> {
+        let n = self.bodies.len();
+        let p = &mut self.port;
+        p.search.clear();
+        for i in 0..n {
+            let [x, y, z] = self.bodies.pos(i);
+            let [u, v, w] = self.bodies.vel(i);
+            let radius = self.colliders[self.bodies.collider(i) as usize].radius;
+            p.search.extend([
+                flanes(x, y),
+                flanes(z, self.bodies.inv_mass(i)),
+                lanes(radius.to_bits(), self.bodies.layer_mask(i)),
+                flanes(u, v),
+                flanes(w, 0.0),
+            ]);
+        }
+        p.cells.clear();
+        p.cells.resize(n, 0);
+        p.contacts.clear();
+        p.contacts.resize(contacts.len(), 0);
+        let c = &self.config;
+        // In the order of the `PARAM_*` offsets in vesper/src/cells.ves.
+        let params = [
+            c.dt.to_bits(),
+            c.gravity[0].to_bits(),
+            c.gravity[1].to_bits(),
+            c.gravity[2].to_bits(),
+            u32::from(c.ground_y.is_some()),
+            c.ground_y.unwrap_or(0.0).to_bits(),
+            c.grid_origin[0].to_bits(),
+            c.grid_origin[1].to_bits(),
+            c.grid_origin[2].to_bits(),
+            c.cell_size.to_bits(),
+            c.contact_margin.to_bits(),
+        ];
+        let count = crate::port::world_detect_cells(
+            &p.search,
+            &params,
+            bytemuck::cast_slice_mut(&mut self.sweep[..n]),
+            &mut p.cells,
+            &mut p.contacts,
+        )
+        .map_err(StepError::from)?;
+        let count = usize::try_from(count).expect("at most the contact capacity");
+        for (out, &word) in contacts.iter_mut().zip(&p.contacts[..count]) {
+            *out = [word as u32, (word >> u32::BITS) as u32];
         }
         Ok(count)
     }

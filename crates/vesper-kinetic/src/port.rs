@@ -14,3 +14,4 @@ pub use crate::coloring::ColoringError;
 pub use crate::gjk::GjkError;
 pub use crate::lbvh::LbvhError;
 pub use crate::sap::SapError;
+pub(crate) use crate::world::ContactSearchError;

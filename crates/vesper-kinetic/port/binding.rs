@@ -46,6 +46,29 @@ impl Abi for crate::port::ColoringError {
     }
 }
 
+impl Abi for crate::port::ContactSearchError {
+    const WORDS: usize = 2;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            crate::port::ContactSearchError::ContactOverflow { capacity: f0 } => {
+                out[0] = 0;
+                Abi::put(f0, &mut out[1..]);
+            }
+            crate::port::ContactSearchError::SweepTooLarge { body: f0 } => {
+                out[0] = 1;
+                Abi::put(f0, &mut out[1..]);
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => crate::port::ContactSearchError::ContactOverflow { capacity: Abi::get(&words[1..]) },
+            1 => crate::port::ContactSearchError::SweepTooLarge { body: Abi::get(&words[1..]) },
+            tag => panic!("invalid ContactSearchError tag {tag} from Vesper"),
+        }
+    }
+}
+
 impl Abi for crate::port::GjkError {
     const WORDS: usize = 1;
     fn put(&self, out: &mut [u64]) {
@@ -132,6 +155,7 @@ impl Abi for crate::port::SapError {
 const _: () = assert!(<() as Abi>::WORDS == 1);
 const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<crate::port::ColoringError as Abi>::WORDS == 3);
+const _: () = assert!(<crate::port::ContactSearchError as Abi>::WORDS == 2);
 const _: () = assert!(<crate::port::GjkError as Abi>::WORDS == 1);
 const _: () = assert!(<crate::port::LbvhError as Abi>::WORDS == 3);
 const _: () = assert!(<crate::port::SapError as Abi>::WORDS == 3);
@@ -211,6 +235,7 @@ unsafe extern "C" {
     fn vesper_kinetic_world_body_check(pv: *mut u64, inv_mass: i64, compliance_alpha: i64, collider_id: i64, collider_count: i64) -> i64;
     fn vesper_kinetic_world_config_check(dt: i64, substeps: i64, gravity: *mut u64, grid_origin: *mut u64, has_ground_y: i64, ground_y: i64, cell_size: i64, contact_margin: i64, body_count: i64, radii: *mut u64) -> i64;
     fn vesper_kinetic_world_contact_material_check(static_f: i64, dynamic_f: i64, restitution: i64) -> i64;
+    fn vesper_kinetic_world_detect_cells(bodies: *mut u64, params: *mut u64, sweep: *mut u64, cells: *mut u64, contacts: *mut u64, fail: *mut u64) -> i64;
     fn vesper_kinetic_world_ground_in_reach(wi: i64, py: i64, radius: i64, ground_y: i64, margin: i64, sweep: i64) -> i64;
     fn vesper_kinetic_world_joint_check(a: i64, b: i64, rest_length: i64, compliance: i64, body_count: i64) -> i64;
     fn vesper_kinetic_world_max_candidate_pairs(max_contacts: i64, body_count: i64) -> i64;
@@ -851,6 +876,20 @@ pub fn world_contact_material_check(static_f: u32, dynamic_f: u32, restitution: 
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_kinetic_world_contact_material_check(static_f as i64, dynamic_f as i64, restitution as i64) };
     raw as u8
+}
+
+/// Calls `world_detect_cells` of the Vesper library `kinetic` (`vesper_kinetic_world_detect_cells`).
+pub fn world_detect_cells(bodies: &[u64], params: &[u32], sweep: &mut [u32], cells: &mut [u64], contacts: &mut [u64]) -> Result<u64, crate::port::ContactSearchError> {
+    let mut fail = [0u64; 3];
+    // SAFETY: `vesper_kinetic_world_detect_cells` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bodies, |view_bodies| vesper_port_abi::with_slice(params, |view_params| vesper_port_abi::with_slice_mut(sweep, |view_sweep| vesper_port_abi::with_slice_mut(cells, |view_cells| vesper_port_abi::with_slice_mut(contacts, |view_contacts| unsafe { vesper_kinetic_world_detect_cells(view_bodies, view_params, view_sweep, view_cells, view_contacts, fail.as_mut_ptr()) })))));
+    match fail[0] {
+        0 => Ok(raw as u64),
+        1 => Err(<crate::port::ContactSearchError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_kinetic_world_detect_cells"),
+    }
 }
 
 /// Calls `world_ground_in_reach` of the Vesper library `kinetic` (`vesper_kinetic_world_ground_in_reach`).

@@ -1483,6 +1483,131 @@ fn world_substeps_match_the_rust_build() {
     assert_eq!(differences, 0);
 }
 
+/// One random scene for the particle world's Morton-cell contact search:
+/// spheres on a jittered lattice (some static, on one of two collision
+/// layers or both), a grid that the scene sits inside, below or past the
+/// far edge of (every cell clamped to the border), with or without a
+/// ground, slow to fast bodies (fast enough to need more than
+/// `MAX_SEARCH_RADIUS` cells) and contact capacities from tight to ample.
+/// `None` when either build refuses the world alike.
+macro_rules! contact_search_scene {
+    ($k:ident, $seed:expr) => {{
+        use $k::{Body, SphereCollider, World, WorldConfig};
+        let mut rng = Lcg($seed);
+        let n = 8 + (rng.next() % 200) as usize;
+        // A jittered lattice wide enough that no two spheres start overlapping.
+        let side = (n as f64).cbrt().ceil() as usize;
+        let spacing = rng.range(0.85, 2.0);
+        let speed = match rng.next() % 8 {
+            7 => 300.0,
+            6 => 30.0,
+            _ => 0.5,
+        };
+        let mut bodies = Vec::with_capacity(n);
+        for i in 0..n {
+            bodies.push(Body {
+                pos: [
+                    ((i % side) as f64 * spacing + rng.range(-0.02, 0.02)) as f32,
+                    ((i / side % side) as f64 * spacing + rng.range(0.0, 0.02)) as f32,
+                    ((i / (side * side)) as f64 * spacing + rng.range(-0.02, 0.02)) as f32,
+                ],
+                vel: [
+                    rng.range(-speed, speed) as f32,
+                    rng.range(-speed, speed) as f32,
+                    rng.range(-speed, speed) as f32,
+                ],
+                inv_mass: if i % 11 == 5 {
+                    0.0
+                } else {
+                    rng.range(0.2, 3.0) as f32
+                },
+                compliance_alpha: 0.0,
+                collider_asset_id: rng.next() % 2,
+                collision_layer_mask: 1 + rng.next() % 3,
+            });
+        }
+        let grid_origin = match rng.next() % 3 {
+            0 => [-512.0; 3],
+            1 => [rng.range(1.0, 4.0) as f32; 3],
+            _ => [-1030.0; 3],
+        };
+        let max_contacts = match rng.next() % 8 {
+            7 => 16,
+            6 => 128,
+            _ => 8192,
+        };
+        World::new(
+            WorldConfig {
+                substeps: 1 + rng.next() % 4,
+                ground_y: (rng.next() % 2 == 0).then(|| rng.range(-0.5, 1.0) as f32),
+                cell_size: rng.range(0.9, 2.0) as f32,
+                grid_origin,
+                contact_margin: 0.05,
+                max_contacts,
+                ..WorldConfig::default()
+            },
+            &bodies,
+            &[
+                SphereCollider { radius: 0.25 },
+                SphereCollider { radius: 0.4 },
+            ],
+            &[],
+        )
+        .ok()
+    }};
+}
+
+/// The port's Morton-cell contact search (`World::detect_cells`,
+/// vesper/src/cells.ves) against the frozen Rust build: every tick's
+/// contact count and world hash, and every refusal (contact overflow, a
+/// sweep too large) by variant and index.
+#[test]
+fn contact_search_matches_the_rust_build() {
+    let mut differences = 0usize;
+    let mut cases = 0usize;
+    let mut contacts = 0usize;
+    let mut overflows = 0usize;
+    let mut sweeps = 0usize;
+    for round in 0..256u64 {
+        let seed = 0x6365_6c6c_7300 + round;
+        let (pw, rw) = (
+            contact_search_scene!(vesper_kinetic, seed),
+            contact_search_scene!(vesper_kinetic_rust, seed),
+        );
+        assert_eq!(pw.is_some(), rw.is_some(), "round {round}");
+        let (Some(mut pw), Some(mut rw)) = (pw, rw) else {
+            continue;
+        };
+        for _ in 0..20 {
+            match (pw.step(), rw.step()) {
+                (Ok(p), Ok(r)) => {
+                    cases += 1;
+                    contacts += p.manifold_count as usize;
+                    if p.manifold_count != r.manifold_count
+                        || p.world_state_blake3 != r.world_state_blake3
+                    {
+                        differences += 1;
+                    }
+                }
+                (p, r) => {
+                    let (p, r) = (format!("{p:?}"), format!("{r:?}"));
+                    if p != r {
+                        differences += 1;
+                    }
+                    overflows += usize::from(p.contains("ContactOverflow"));
+                    sweeps += usize::from(p.contains("SweepTooLarge"));
+                    break;
+                }
+            }
+        }
+    }
+    println!(
+        "contact search differential differences={differences} cases={cases} contacts={contacts} overflows={overflows} sweeps={sweeps}"
+    );
+    assert!(cases > 2000 && contacts > 50_000 && overflows > 10 && sweeps > 10);
+    assert_eq!(differences, 0);
+}
+
 macro_rules! soft_scene {
     ($k:ident, $seed:expr) => {{
         use $k::{SoftConfig, SoftConstraint, SoftWorld};

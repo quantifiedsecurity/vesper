@@ -29,6 +29,8 @@
 //! - `pile-lbvh`: a 16 × 16 × 4 pile (1,024 spheres) with the LBVH
 //!   broadphase, 4 ticks on one solver thread; `pile-lbvh-4t` the same on 4
 //!   threads (the solver's fan-out stays Rust in part 1).
+//! - `pile-cells`: the `pile-lbvh` pile with the Morton-cell broadphase
+//!   (the port's contact search, vesper/src/cells.ves), 4 ticks.
 //! - `rigid-solve`: eight box stacks and two driven hinge chains in
 //!   `RigidWorld`, 8 substeps: 4 ticks, then 24 more runs of the substep
 //!   solver on the last manifolds.
@@ -312,7 +314,7 @@ macro_rules! workloads {
                 u64::from(w.header().world_state_blake3[0])
             }
 
-            fn pile(threads: usize) -> u64 {
+            fn pile(threads: usize, broadphase: BroadphaseMode) -> u64 {
                 let mut bodies = Vec::new();
                 for gx in 0..16 {
                     for gz in 0..16 {
@@ -337,7 +339,7 @@ macro_rules! workloads {
                 };
                 let mut w =
                     World::new(config, &bodies, &[SphereCollider { radius: 0.25 }], &[]).unwrap();
-                w.set_broadphase(BroadphaseMode::Lbvh);
+                w.set_broadphase(broadphase);
                 w.set_solver_threads(threads).unwrap();
                 for _ in 0..4 {
                     w.step().unwrap();
@@ -480,11 +482,15 @@ macro_rules! workloads {
             }
 
             pub fn pile_lbvh(_: u64) -> u64 {
-                pile(1)
+                pile(1, BroadphaseMode::Lbvh)
             }
 
             pub fn pile_lbvh_4t(_: u64) -> u64 {
-                pile(4)
+                pile(4, BroadphaseMode::Lbvh)
+            }
+
+            pub fn pile_cells(_: u64) -> u64 {
+                pile(1, BroadphaseMode::MortonCells)
             }
 
             /// Eight 6-box stacks with friction and restitution on the
@@ -721,7 +727,7 @@ workloads!(port_build, vesper_kinetic);
 
 type Work = fn(u64) -> u64;
 
-const WORKLOADS: [(&str, Work, Work); 17] = [
+const WORKLOADS: [(&str, Work, Work); 18] = [
     ("morton", rust_build::morton, port_build::morton),
     ("fastmath", rust_build::fastmath, port_build::fastmath),
     ("crmath", rust_build::crmath, port_build::crmath),
@@ -741,6 +747,7 @@ const WORKLOADS: [(&str, Work, Work); 17] = [
         rust_build::pile_lbvh_4t,
         port_build::pile_lbvh_4t,
     ),
+    ("pile-cells", rust_build::pile_cells, port_build::pile_cells),
     ("ccd", rust_build::ccd, port_build::ccd),
     ("manifold", rust_build::manifold, port_build::manifold),
     (

@@ -87,4 +87,9 @@ const EDITS: &[(&str, &str)] = &[
         "let dl = (-nearest_f32(d)) / wsum;",
         "let dl = nearest_f32(d) / wsum;",
     ),
+    // cells.ves: the contact search keeps exactly the pairs out of reach.
+    (
+        "if pair_in_reach(in b, in sweep, p, j, margin) {",
+        "if !pair_in_reach(in b, in sweep, p, j, margin) {",
+    ),
 ];
