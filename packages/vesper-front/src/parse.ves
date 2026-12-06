@@ -25,7 +25,7 @@ use self::words::{
     w_use, w_model, w_pub, w_fip, w_trait, w_tiled, w_test, w_test_case, w_case, w_wire, w_for,
     w_where, w_as, w_type, w_dim, w_dyn, w_hot, w_cold, w_mut, w_region, w_loop, w_break,
     w_continue, w_underscore, w_super, w_const, is_primitive_word, is_cast_target_word, w_while,
-    w_from_bits, is_float_kind_word, w_alias, w_derive, derive_bit, w_export, w_mod
+    w_from_bits, is_float_kind_word, w_alias, w_derive, derive_bit, w_export, w_mod, w_Region
 };
 use self::util::{
     inc, saturating_add_u64, saturating_mul_u64, add, max64, narrow, byte, u8_at, u32_at, w32, shl,
@@ -916,6 +916,20 @@ fn pass(inout p: P) -> bool {
 // `Parser::generics`. Pushes the symbol of each row parameter on `binds`.
 // `Parser::generics`; whether it read a parameter (`!generics.is_empty()`).
 fn generics(inout p: P) -> bool {
+    generic_params(inout p, false)
+}
+
+// `Parser::region_parameter`: the `n`th upcoming token is the bound `Region`
+// of a region parameter `r: Region`.
+fn at_region_bound(in p: P, n: u64) -> bool {
+    let i = idx(in p, n);
+    tk(in p, i) == k_upper() && tword(in p, i) == w_Region()
+}
+
+// `Parser::generic_params`: in a function header (`regions`), a region
+// parameter `r: Region` is no generic (the AST puts it in the row), so it
+// does not make the function generic.
+fn generic_params(inout p: P, regions: bool) -> bool {
     if !eat(inout p, k_l_bracket()) {
         return false;
     }
@@ -924,12 +938,17 @@ fn generics(inout p: P) -> bool {
         if at(in p, k_r_bracket()) || at(in p, k_eof()) {
             break;
         }
-        any = true;
         let before = p.pos;
         let row = at(in p, k_lower());
+        let region = regions && row && nth(in p, 1) == k_colon() && at_region_bound(in p, 2);
+        if !region {
+            any = true;
+        }
         let name = ident(inout p);
         if eat(inout p, k_colon()) {
-            if row {
+            if region {
+                bump(inout p);
+            } else if row {
                 expect(inout p, k_eff());
             } else if at_word(in p, 0, w_dim()) {
                 bump(inout p);
@@ -962,7 +981,7 @@ fn generics(inout p: P) -> bool {
         } else if row {
             err(inout p, in "effect row parameters require ': eff'");
         }
-        if row {
+        if row && !region {
             let sym = tsym(in p, name);
             p.binds.push(sym);
         }
@@ -1596,7 +1615,7 @@ fn function_header(inout p: P) -> bool {
     expect(inout p, k_fn());
     lower(inout p);
     let mark = p.binds.len();
-    let generic = generics(inout p);
+    let generic = generic_params(inout p, true);
     if p.pending.len() != 0 {
         p.bounds = inc(p.bounds);
     }

@@ -129,6 +129,22 @@ pub(crate) fn check_source_module(
     module: &Module,
     retained: Option<&mut Option<crate::ir::Program>>,
 ) -> Checked {
+    // Call-site region arguments become region-specialized clones first.
+    match crate::regions::generics::specialize(module) {
+        Ok(Some(specialized)) => {
+            let mut checked = check_source_module(&specialized.module, retained);
+            specialized.relocate(&mut checked.diagnostics);
+            return checked;
+        }
+        Ok(None) => {}
+        Err(diagnostics) => {
+            return Checked {
+                world: World::default(),
+                diagnostics,
+                expression_types: TypeMap::new(),
+            };
+        }
+    }
     let prepared = crate::stream_effects::with_prelude(module);
     let module = prepared.as_ref();
     if !has_frontend_syntax(module)

@@ -17,6 +17,8 @@
 //! r.used()          -> u64               bytes currently allocated in r
 //!
 //! fn f(x: i64) -> RegionBox[r, i64] eff [r: Region] { r.box(x) }
+//! fn g[r: Region](x: i64) -> RegionBox[r, i64] { r.box(x) }  // same row
+//! g[a: Region](1)   // pass region a for g's region r
 //! ```
 //!
 //! A region block is the source form of `Region::scoped(λr. body)`. It binds
@@ -26,6 +28,11 @@
 //! reserved [`REGION_MARKER`] (see `vesper_syntax::parser`). Functions that
 //! allocate in a caller's region name it in their row, `eff [r: Region]`,
 //! exactly like any other lexical capability; no `'a` lifetime appears.
+//! A region parameter `fn g[r: Region](..)` is that row entry written as a
+//! generic: it is a region capability, not an effect-row variable. A call
+//! passes the caller's region of the same name unless it passes regions
+//! explicitly, `g[a: Region](..)`, which [`generics`] compiles by
+//! specializing `g` to the caller's region names before checking.
 //!
 //! # Typing (checked by `check.rs` hooks into this module)
 //!
@@ -706,7 +713,7 @@ fn rewind_flow(
         report(t, &dead, out);
     }
 }
-fn pattern_binds(p: &Pattern) -> Vec<String> {
+pub(crate) fn pattern_binds(p: &Pattern) -> Vec<String> {
     match &p.kind {
         PatternKind::Bind(n) => vec![n.clone()],
         PatternKind::Tuple(ps) => ps.iter().flat_map(pattern_binds).collect(),
@@ -717,5 +724,6 @@ fn pattern_binds(p: &Pattern) -> Vec<String> {
     }
 }
 
+pub mod generics;
 pub mod native_runtime;
 pub mod store;

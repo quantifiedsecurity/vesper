@@ -15,7 +15,7 @@ use vesper::{check, native, parser, runtime::Runtime};
 
 /// Accepted programs and the value of `main` (below 256, so that an
 /// executable's exit status carries it).
-const PROGRAMS: [(&str, &str, &str); 8] = [
+const PROGRAMS: [(&str, &str, &str); 9] = [
     (
         "aggregates",
         include_str!("fixtures/regions/aggregates.ves"),
@@ -83,11 +83,52 @@ fn main() -> u64 {
 ",
         "40",
     ),
+    (
+        // Region parameters with region arguments at the calls: each
+        // renaming is a specialized clone, so every backend sees ordinary
+        // region rows.
+        "region_arguments",
+        "copy struct Pair {
+    left: i64,
+    right: i64,
+}
+
+fn make[r: Region](l: i64, k: i64) -> RegionBox[r, Pair] {
+    r.box(Pair { left: l, right: k })
+}
+
+fn sum[r: Region](bx: RegionBox[r, Pair]) -> i64 {
+    let p = r.get(bx);
+    p.left +% p.right
+}
+
+fn twice[r: Region](l: i64) -> i64 {
+    let made = make(l, l);
+    sum(made)
+}
+
+fn swap[r: Region, s: Region](cell: RegionBox[r, i64]) -> RegionBox[s, i64] {
+    s.box(r.get(cell))
+}
+
+fn main() -> i64 {
+    region a(4096) {
+        let x = make[a: Region](20, 1);
+        region b(64) {
+            let y = make[b: Region](10, 11);
+            let z = swap[a: Region, b: Region](a.box(7));
+            sum[a: Region](x) +% sum[b: Region](y) +% twice[b: Region](1) +% b.get(z)
+        }
+    }
+}
+",
+        "51",
+    ),
 ];
 
 /// Programs the checker accepts that fault at run time, with the fault text
 /// every backend reports.
-const FAULTS: [(&str, &str, &str); 2] = [
+const FAULTS: [(&str, &str, &str); 3] = [
     (
         "fault_bound",
         include_str!("fixtures/regions/fault_bound.ves"),
@@ -96,6 +137,24 @@ const FAULTS: [(&str, &str, &str); 2] = [
     (
         "fault_stale",
         include_str!("fixtures/regions/fault_stale.ves"),
+        "region handle is stale",
+    ),
+    (
+        // The same fault inside a clone specialized by a region argument.
+        "fault_stale_argument",
+        "fn stale[r: Region]() -> i64 {
+    let m = r.checkpoint();
+    let (b, _) = (r.box(2), 0);
+    r.rewind(sink m);
+    r.get(b)
+}
+
+fn main() -> i64 {
+    region a(256) {
+        stale[a: Region]()
+    }
+}
+",
         "region handle is stale",
     ),
 ];

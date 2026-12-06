@@ -523,3 +523,146 @@ fn main() -> i64 {
 }";
     assert_eq!(both_allowing_aborts(source), "49");
 }
+
+// ----- region parameters and call-site region arguments ---------------------
+
+#[test]
+fn a_region_parameter_is_a_capability_of_the_row() {
+    // `fn f[r: Region]` is `fn f() eff [r: Region]`: a call without region
+    // arguments passes the caller's region of the same name.
+    assert_eq!(
+        both(
+            "fn alloc[r: Region](x: i64) -> RegionBox[r, i64] { r.box(x) }
+fn main() -> i64 { region r { let b = alloc(40); r.get(b) } }"
+        ),
+        "40"
+    );
+}
+
+#[test]
+fn a_call_passes_its_region_for_the_callees() {
+    // The program `region_parameters_are_instantiated_per_call` rejects,
+    // with the region passed explicitly. A row-declared region takes region
+    // arguments too.
+    assert_eq!(
+        both(
+            "fn read(b: RegionBox[r, i64]) -> i64 eff [r: Region] { r.get(b) }
+fn main() -> i64 { region a { region r { let x = a.box(1); read[a: Region](x) } } }"
+        ),
+        "1"
+    );
+}
+
+#[test]
+fn region_arguments_rename_through_callees_and_shadowing() {
+    // `twice[b: Region]` calls `make` and `sum`, which receive `r` by name
+    // in `twice`: inside its clone they receive `b`. `shadow`'s inner
+    // region keeps its own `r`; `swap` takes two regions in row order;
+    // `put` mixes a type argument with a region argument.
+    let source = "copy struct Pair { left: i64, right: i64 }
+linear struct Ticket { id: i64 }
+fn make[r: Region](l: i64, k: i64) -> RegionBox[r, Pair] { r.box(Pair { left: l, right: k }) }
+fn sum[r: Region](bx: RegionBox[r, Pair]) -> i64 { let p = r.get(bx); p.left +% p.right }
+fn twice[r: Region](l: i64) -> i64 { let made = make(l, l); sum(made) }
+fn shadow[r: Region](x: i64) -> i64 {
+    let outer = r.box(x);
+    let got = region r(64) { let inner = r.box(1); r.get(inner) };
+    got +% r.get(outer)
+}
+fn swap[r: Region, s: Region](cell: RegionBox[r, i64]) -> RegionBox[s, i64] { s.box(r.get(cell)) }
+fn put[T: mod copy, r: Region](x: T) -> RegionBox[r, T] { r.box(x) }
+fn ticket[r: Region](id: i64) -> i64 {
+    let t = r.box(Ticket { id: id });
+    let Ticket { id } = r.take(sink t);
+    id
+}
+fn main() -> i64 {
+    region a(4096) {
+        let x = make[a: Region](20, 1);
+        region b(4096) {
+            let y = make[b: Region](10, 11);
+            let z = swap[b: Region, a: Region](put[i64, b: Region](5));
+            sum[a: Region](x) +% sum[b: Region](y) +% twice[b: Region](1) +% shadow[b: Region](10)
+                +% a.get(z) +% ticket[a: Region](100)
+        }
+    }
+}";
+    assert_eq!(both(source), "160");
+    let world = accepted(source);
+    for clone in [
+        "twice$region$b",
+        "make$region$b",
+        "sum$region$b",
+        "swap$region$b.a",
+    ] {
+        assert!(world.functions.contains_key(clone), "missing {clone}");
+    }
+}
+
+#[test]
+fn region_arguments_specialize_recursive_callees() {
+    // The native backends do not yet lower recursion through a region row
+    // (this program without region arguments is refused there too), so only
+    // the evaluator runs it.
+    let world = accepted(
+        "fn fill[r: Region](n: i64) -> i64 {
+    if n == 0 { 0 } else { let cell = r.box(n); r.get(cell) +% fill(n -% 1) }
+}
+fn main() -> i64 { region a(4096) { fill[a: Region](3) } }",
+    );
+    assert_eq!(
+        Runtime::new(&world)
+            .run("main", vec![])
+            .unwrap()
+            .to_string(),
+        "6"
+    );
+}
+
+#[test]
+fn malformed_region_arguments_are_rejected() {
+    const PREFIX: &str = "fn one[r: Region](x: i64) -> i64 { r.get(r.box(x)) }
+fn two[r: Region, s: Region](x: i64) -> i64 { r.get(r.box(x)) +% s.get(s.box(x)) }
+fn opens[r: Region](x: i64) -> i64 { let got = region a(64) { a.get(a.box(x)) }; got +% r.get(r.box(x)) }
+fn reads[r: Region](a: i64) -> i64 { r.get(r.box(a)) }
+";
+    for (call, message) in [
+        (
+            "one[a: Region, s: Region](1)",
+            "'one' takes 1 region argument, found 2",
+        ),
+        (
+            "two[a: Region, a: Region](1)",
+            "region 'a' is passed for two region parameters",
+        ),
+        (
+            "two[s: Region](1)",
+            "region argument 's' would be captured by 'two'",
+        ),
+        (
+            "opens[a: Region](1)",
+            "region argument 'a' would be captured by 'opens'",
+        ),
+        (
+            "reads[a: Region](1)",
+            "region argument 'a' would be captured by 'reads'",
+        ),
+    ] {
+        let source = format!("{PREFIX}fn main() -> i64 {{ region a {{ region s {{ {call} }} }} }}");
+        let diagnostics = rejects(&source, regions::generics::ARGUMENT_ERROR);
+        assert!(
+            diagnostics.iter().any(|d| d.message.contains(message)),
+            "{call}: {diagnostics:#?}"
+        );
+    }
+}
+
+#[test]
+fn errors_inside_a_specialized_clone_point_at_the_source_once() {
+    let source = "fn bad[r: Region](x: i64) -> i64 { r.get(x) }
+fn main() -> i64 { region a { bad[a: Region](1) } }";
+    let diagnostics = rejects(source, "E0798");
+    let found: Vec<_> = diagnostics.iter().filter(|d| d.code == "E0798").collect();
+    assert_eq!(found.len(), 1, "{diagnostics:#?}");
+    assert_eq!(&source[found[0].span.clone()], "x");
+}

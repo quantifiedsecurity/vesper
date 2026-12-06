@@ -1193,6 +1193,13 @@ impl<'a> Parser<'a> {
         (pass, true)
     }
     fn generics(&mut self) -> Vec<Generic> {
+        self.generic_params(None)
+    }
+    /// A generic parameter list. In a function header, `regions` collects
+    /// its region parameters `r: Region` (design §15.2): they are not type
+    /// or row generics but lexical region capabilities the caller supplies,
+    /// so [`region_parameters_into_row`] puts them in the function's row.
+    fn generic_params(&mut self, mut regions: Option<&mut Vec<String>>) -> Vec<Generic> {
         let mut out = vec![];
         if !self.eat(K::LBracket) {
             return out;
@@ -1203,6 +1210,18 @@ impl<'a> Parser<'a> {
             let name = self.ident();
             let mut bound = Mode::Linear;
             if self.eat(K::Colon) {
+                if let Some(regions) = regions.as_deref_mut()
+                    && row
+                    && self.at(K::Upper)
+                    && self.text(0) == REGION_EFFECT
+                {
+                    self.bump_token();
+                    regions.push(name);
+                    if !self.eat(K::Comma) || self.pos == before {
+                        break;
+                    }
+                    continue;
+                }
                 if row {
                     self.expect(K::Eff);
                 } else if self.at_word(0, "dim") {
@@ -1976,7 +1995,8 @@ impl<'a> Parser<'a> {
         self.expect(K::Fn);
         let name_span = self.span();
         let name = self.lower();
-        let generics = self.generics();
+        let mut regions = vec![];
+        let generics = self.generic_params(Some(&mut regions));
         for mut b in std::mem::take(&mut self.pending_bounds) {
             b.owner = name.clone();
             self.trait_bounds.push(b);
@@ -1992,7 +2012,8 @@ impl<'a> Parser<'a> {
         } else {
             default_result
         };
-        let effects = self.effects();
+        let mut effects = self.effects();
+        region_parameters_into_row(&mut effects, regions);
         if self.at_word(0, "where") {
             for w in self.where_clauses() {
                 let param = w.ty.name().to_owned();
@@ -6058,6 +6079,28 @@ fn function_exprs(f: &mut Function, g: &mut dyn FnMut(&mut Expr)) {
 }
 
 /// Applies `g` to every expression of `e`, children first.
+/// Puts a function's region parameters (`fn f[r: Region](..)`) in its effect
+/// row as `r: Region` capabilities, ahead of the row's own members and in
+/// declaration order; a parameter the row already names stays where the row
+/// puts it. Call-site region arguments bind these capabilities in row order.
+fn region_parameters_into_row(effects: &mut Effects, regions: Vec<String>) {
+    let mut missing: Vec<Effect> = Vec::new();
+    for label in regions {
+        let named = |e: &Effect| e.name == REGION_EFFECT && e.label.as_deref() == Some(&label);
+        if !effects.instances.iter().any(named) && !missing.iter().any(named) {
+            missing.push(Effect {
+                label: Some(label),
+                name: REGION_EFFECT.into(),
+                args: vec![],
+            });
+        }
+    }
+    if !missing.is_empty() {
+        missing.append(&mut effects.instances);
+        effects.instances = missing;
+    }
+}
+
 pub fn walk_exprs(e: &mut Expr, g: &mut dyn FnMut(&mut Expr)) {
     match &mut e.kind {
         ExprKind::Literal(_) | ExprKind::Name(_) | ExprKind::Continue => {}

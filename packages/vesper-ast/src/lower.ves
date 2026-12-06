@@ -76,7 +76,8 @@ use @vesper/front::words::{
     w_use, w_model, w_pub, w_fip, w_test, w_test_case, w_case, w_trait, w_tiled, w_wire, w_for,
     w_where, w_as, w_type, w_dim, w_dyn, w_hot, w_cold, w_mut, w_region, w_loop, w_break,
     w_continue, w_underscore, w_super, w_const, is_primitive_word, w_while, w_from_bits,
-    is_float_kind_word, w_alias, w_derive, derive_bit, w_export, is_cast_target_word, w_mod
+    is_float_kind_word, w_alias, w_derive, derive_bit, w_export, is_cast_target_word, w_mod,
+    w_Region
 };
 
 // Symbols the lowering writes itself.
@@ -171,6 +172,8 @@ pub struct L {
     stk: ChunkSeq[u32],
     // `pending_bounds`: BoundNode indices.
     pending: ChunkSeq[u32],
+    // Region parameters `r: Region` of the function header being lowered.
+    regions: ChunkSeq[u32],
     aliases: ChunkSeq[EffectAlias],
     // Further items of the latest declaration: the member constants of a
     // value enum after its first (`Parser::extra_items`).
@@ -1141,6 +1144,19 @@ fn pass(inout l: L) -> u8 {
 // ---------------------------------------------------------------- items
 
 fn generics(inout l: L) -> u32 {
+    generic_params(inout l, false)
+}
+
+// The `n`th upcoming token is the bound `Region` of a region parameter.
+fn at_region_bound(in l: L, n: u64) -> bool {
+    let i = idx(in l, n);
+    tk(in l, i) == k_upper() && tword(in l, i) == w_Region()
+}
+
+// `Parser::generic_params`: in a function header (`regions`), a region
+// parameter `r: Region` goes to `l.regions` for `region_parameters_into_row`
+// instead of the generic list.
+fn generic_params(inout l: L, regions: bool) -> u32 {
     let m = mark(in l);
     if !eat(inout l, k_l_bracket()) {
         return 0;
@@ -1151,10 +1167,13 @@ fn generics(inout l: L) -> u32 {
         }
         let before = l.pos;
         let row = at(in l, k_lower());
+        let region = regions && row && nth(in l, 1) == k_colon() && at_region_bound(in l, 2);
         let name = ident(inout l);
         let mut bound: u8 = 2;
         if eat(inout l, k_colon()) {
-            if row {
+            if region {
+                bump(inout l);
+            } else if row {
                 expect(inout l, k_eff());
             } else if at_word(in l, 0, w_dim()) {
                 bump(inout l);
@@ -1185,8 +1204,12 @@ fn generics(inout l: L) -> u32 {
                 }
             }
         }
-        let g = l.ast.generics.alloc(GenericNode { name: name, bound: bound, row: row });
-        push(inout l, g.raw());
+        if region {
+            l.regions.push(name);
+        } else {
+            let g = l.ast.generics.alloc(GenericNode { name: name, bound: bound, row: row });
+            push(inout l, g.raw());
+        }
         if !eat(inout l, k_comma()) || l.pos == before {
             break;
         }
@@ -1903,7 +1926,8 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
     let start = cur_start(in l);
     expect(inout l, k_fn());
     let name = lower(inout l);
-    let gs = generics(inout l);
+    l.regions.clear();
+    let gs = generic_params(inout l, true);
     for i in 0..l.pending.len() {
         let b = u32_at(in l.pending, i);
         set_owner(inout l, b, name);
@@ -1933,7 +1957,8 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
     } else {
         unit(inout l)
     };
-    let effs = effects(inout l);
+    let declared = effects(inout l);
+    let effs = region_parameters_into_row(inout l, declared);
     if at_word(in l, 0, w_where()) {
         let wl = where_clauses(inout l);
         for i in 0..list_len(in l.ast, wl) {
@@ -1969,6 +1994,57 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
         end: n32(end)
     });
     f.raw()
+}
+
+// `region_parameters_into_row`: the header's region parameters become
+// `r: Region` members ahead of the row's own, in declaration order; one the
+// row or an earlier parameter already names is skipped.
+fn region_parameters_into_row(inout l: L, effs: u32) -> u32 {
+    let row = l.ast
+        .effects
+        .get_or(idx_from_raw[EffectsNode](effs), EffectsNode { instances: 0, tail: none() });
+    let m = mark(in l);
+    for i in 0..l.regions.len() {
+        let label = u32_at(in l.regions, i);
+        let mut named = row_names_region(in l, row.instances, label);
+        for j in 0..i {
+            named = named || u32_at(in l.regions, j) == label;
+        }
+        if !named {
+            let rg = l.s.region;
+            let e = effect_node(inout l, label, rg, 0);
+            push(inout l, e);
+        }
+    }
+    l.regions.clear();
+    if mark(in l) == m {
+        effs
+    } else {
+        region_row_with(inout l, m, row)
+    }
+}
+
+// Whether the effect list `list` has the member `label: Region`.
+fn row_names_region(in l: L, list: u32, label: u32) -> bool {
+    let mut found = false;
+    for i in 0..list_len(in l.ast, list) {
+        let e = l.ast.effect_nodes.get_or(
+            idx_from_raw[EffectNode](list_at(in l.ast, list, i)),
+            EffectNode { label: none(), name: none(), args: 0 }
+        );
+        found = found || (e.label == label && e.name == l.s.region);
+    }
+    found
+}
+
+// The row of the members pushed since `m` followed by `row`'s own.
+fn region_row_with(inout l: L, m: u64, row: EffectsNode) -> u32 {
+    for i in 0..list_len(in l.ast, row.instances) {
+        let e = list_at(in l.ast, row.instances, i);
+        push(inout l, e);
+    }
+    let list = list_from(inout l, m);
+    effects_node(inout l, list, row.tail)
 }
 
 fn at_method(in l: L) -> bool {
@@ -6328,6 +6404,7 @@ fn lower_permanent(
         generator_sources: ChunkSeq::new[GeneratorSource](),
         stk: ChunkSeq::new[u32](),
         pending: ChunkSeq::new[u32](),
+        regions: ChunkSeq::new[u32](),
         aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
@@ -6460,6 +6537,7 @@ fn lower_core_bytes(
         generator_sources: ChunkSeq::new[GeneratorSource](),
         stk: ChunkSeq::new[u32](),
         pending: ChunkSeq::new[u32](),
+        regions: ChunkSeq::new[u32](),
         aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
@@ -6573,6 +6651,7 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         generator_sources: ChunkSeq::new[GeneratorSource](),
         stk: ChunkSeq::new[u32](),
         pending: ChunkSeq::new[u32](),
+        regions: ChunkSeq::new[u32](),
         aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
@@ -6634,6 +6713,7 @@ pub fn l_for_assembled(sink ast: Ast) -> L {
         generator_sources: ChunkSeq::new[GeneratorSource](),
         stk: ChunkSeq::new[u32](),
         pending: ChunkSeq::new[u32](),
+        regions: ChunkSeq::new[u32](),
         aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),

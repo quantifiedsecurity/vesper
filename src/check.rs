@@ -6872,6 +6872,10 @@ pub(crate) fn function_capability(name: &str, index: usize) -> String {
 pub(crate) fn handler_capability(span: &Span) -> String {
     format!("{HANDLER_CAPABILITY_PREFIX}{}", span.start)
 }
+/// The span start of the handler a [`handler_capability`] names.
+pub(crate) fn handler_capability_start(label: &str) -> Option<usize> {
+    label.strip_prefix(HANDLER_CAPABILITY_PREFIX)?.parse().ok()
+}
 fn required_label(label: &Option<String>) -> Option<String> {
     label.as_ref().and_then(|s| {
         if s.starts_with("$latent:") {
