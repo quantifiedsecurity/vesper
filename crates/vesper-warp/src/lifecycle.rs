@@ -300,29 +300,35 @@ impl Cids {
     }
 
     pub fn active_local(&self) -> usize {
-        usize::from(!self.table_retired) + self.local.iter().flatten().count()
+        crate::ported::binding::lifecycle_cids_active_local(
+            self.table_retired,
+            self.local.iter().flatten().count() as u64,
+        ) as usize
     }
 
     /// Records a peer ID; `Err` for a RFC 9000 §5.1.1 violation
     /// (CONNECTION_ID_LIMIT_ERROR or PROTOCOL_VIOLATION).
     pub fn add_peer(&mut self, c: PeerCid, limit: usize) -> Result<(), u64> {
+        let mut seqs = [0u64; MAX_ACTIVE_CIDS];
+        let mut cids_match = [false; MAX_ACTIVE_CIDS];
+        let mut n = 0usize;
         for e in self.peer.iter().flatten() {
-            if e.seq == c.seq {
-                // §19.15: the same sequence number must carry the same ID.
-                return if e.cid == c.cid {
-                    Ok(())
-                } else {
-                    Err(TransportErrorCode::ProtocolViolation.code())
-                };
-            }
+            seqs[n] = e.seq;
+            cids_match[n] = e.cid == c.cid;
+            n += 1;
         }
-        if c.seq < self.peer_retire_prior_to {
-            // Already retired by the peer: we answer with RETIRE (caller).
-            return Ok(());
-        }
-        let live = self.peer.iter().flatten().count();
-        if live >= limit {
-            return Err(TransportErrorCode::ConnectionIdLimitError.code());
+        match crate::ported::binding::lifecycle_cids_add_peer_check(
+            &seqs[..n],
+            &cids_match[..n],
+            c.seq,
+            self.peer_retire_prior_to,
+            limit as u64,
+            MAX_ACTIVE_CIDS as u64,
+        ) {
+            0 => {}
+            1 => return Ok(()),
+            2 => return Err(TransportErrorCode::ProtocolViolation.code()),
+            _ => return Err(TransportErrorCode::ConnectionIdLimitError.code()),
         }
         if let Some(slot) = self.peer.iter_mut().find(|s| s.is_none()) {
             *slot = Some(c);
@@ -339,12 +345,21 @@ impl Cids {
 
     /// An unused peer ID other than the active one (lowest sequence).
     pub fn spare_peer(&self) -> Option<PeerCid> {
-        self.peer
-            .iter()
-            .flatten()
-            .filter(|p| p.seq != self.active_peer_seq)
-            .min_by_key(|p| p.seq)
-            .copied()
+        let mut seqs = [0u64; MAX_ACTIVE_CIDS];
+        let mut peers = [None; MAX_ACTIVE_CIDS];
+        let mut n = 0usize;
+        for p in self.peer.iter().flatten() {
+            seqs[n] = p.seq;
+            peers[n] = Some(*p);
+            n += 1;
+        }
+        let idx =
+            crate::ported::binding::lifecycle_cids_spare_peer(&seqs[..n], self.active_peer_seq);
+        if idx == u64::MAX {
+            None
+        } else {
+            peers[idx as usize]
+        }
     }
 
     /// Forgets the peer ID `seq`.
@@ -416,11 +431,12 @@ pub(crate) struct Path {
 
 impl Path {
     pub fn allows(&self, bytes: u64) -> bool {
-        self.validated
-            || self.sent.saturating_add(bytes)
-                <= self
-                    .received
-                    .saturating_mul(crate::handshake::AMPLIFICATION_FACTOR)
+        crate::ported::binding::handshake_amp_allows(
+            self.validated,
+            self.sent,
+            self.received,
+            bytes,
+        )
     }
 }
 
@@ -536,6 +552,96 @@ mod tests {
         println!(
             "retry token seal+open {:.0} ns, reset token+compare {:.0} ns",
             best[0], best[1]
+        );
+    }
+
+    #[test]
+    fn cids_and_path_helpers_differential() {
+        for &retired in &[false, true] {
+            for local_count in 0..=8u64 {
+                assert_eq!(
+                    crate::ported::binding::lifecycle_cids_active_local(retired, local_count),
+                    u64::from(!retired) + local_count
+                );
+            }
+        }
+        for &(validated, sent, received, bytes) in &[
+            (false, 0u64, 0u64, 1u64),
+            (false, 0, 100, 300),
+            (false, 100, 100, 201),
+            (true, 10_000, 0, 1_200),
+            (false, u64::MAX - 5, u64::MAX, 10),
+        ] {
+            let p = Path {
+                validated,
+                sent,
+                received,
+                ..Path::default()
+            };
+            let expected = validated
+                || sent.saturating_add(bytes)
+                    <= received.saturating_mul(crate::handshake::AMPLIFICATION_FACTOR);
+            assert_eq!(p.allows(bytes), expected);
+        }
+        let cid_a = vesper_warp_shard::ConnectionId::from_slice(&[1, 2, 3, 4]).unwrap();
+        let cid_b = vesper_warp_shard::ConnectionId::from_slice(&[5, 6, 7, 8]).unwrap();
+        let mut cids = Cids::new();
+        assert!(cids.spare_peer().is_none());
+        assert_eq!(
+            cids.add_peer(
+                PeerCid {
+                    seq: 0,
+                    cid: cid_a,
+                    token: None,
+                },
+                2,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            cids.add_peer(
+                PeerCid {
+                    seq: 0,
+                    cid: cid_a,
+                    token: None,
+                },
+                2,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            cids.add_peer(
+                PeerCid {
+                    seq: 0,
+                    cid: cid_b,
+                    token: None,
+                },
+                2,
+            ),
+            Err(TransportErrorCode::ProtocolViolation.code())
+        );
+        assert_eq!(
+            cids.add_peer(
+                PeerCid {
+                    seq: 2,
+                    cid: cid_b,
+                    token: None,
+                },
+                2,
+            ),
+            Ok(())
+        );
+        assert_eq!(cids.spare_peer().map(|p| p.seq), Some(2));
+        assert_eq!(
+            cids.add_peer(
+                PeerCid {
+                    seq: 3,
+                    cid: cid_b,
+                    token: None,
+                },
+                2,
+            ),
+            Err(TransportErrorCode::ConnectionIdLimitError.code())
         );
     }
 }
