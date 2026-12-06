@@ -1192,6 +1192,7 @@ unsafe extern "C" {
     fn vesper_ebpf_core_parse_array_index(s: *mut u64, len: i64) -> i64;
     fn vesper_ebpf_core_patch(present: i64, code: i64, imm: i64, off: i64, has_next: i64, next_imm: i64, expected: i64, value: i64) -> i64;
     fn vesper_ebpf_core_target_value(kind: i64, lt: *mut u64, ltext: *mut u64, access: *mut u64, tab: *mut u64, idx: *mut u64, strs: *mut u64, ids: *mut u64, value: *mut u64, bad: *mut u64) -> i64;
+    fn vesper_ebpf_core_types_match(lt: *mut u64, ltext: *mut u64, p: i64, tab: *mut u64, idx: *mut u64, strs: *mut u64, id: i64, behind_ptr: i64, depth: i64) -> i64;
     fn vesper_ebpf_core_values(kind: i64, lt: *mut u64, ltext: *mut u64, access: *mut u64, tab: *mut u64, idx: *mut u64, strs: *mut u64, cands: *mut u64) -> i64;
     fn vesper_ebpf_elf_apply_reloc(insns: *mut u64, off: i64, kind: i64, map_idx: i64) -> i64;
     fn vesper_ebpf_elf_cstr_len(bytes: *mut u64) -> i64;
@@ -1668,6 +1669,15 @@ pub fn core_target_value(kind: u64, lt: &[u64], ltext: &[u8], access: &[u32], ta
     *value = <u64 as Abi>::get(&arg_value);
     *bad = <u64 as Abi>::get(&arg_bad);
     raw as u64
+}
+
+/// Calls `core_types_match` of the Vesper library `ebpf` (`vesper_ebpf_core_types_match`).
+pub fn core_types_match(lt: &[u64], ltext: &[u8], p: u64, tab: &[u64], idx: &[u64], strs: &[u8], id: u64, behind_ptr: bool, depth: u64) -> bool {
+    // SAFETY: `vesper_ebpf_core_types_match` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(lt, |view_lt| vesper_port_abi::with_slice(ltext, |view_ltext| vesper_port_abi::with_slice(tab, |view_tab| vesper_port_abi::with_slice(idx, |view_idx| vesper_port_abi::with_slice(strs, |view_strs| unsafe { vesper_ebpf_core_types_match(view_lt, view_ltext, p as i64, view_tab, view_idx, view_strs, id as i64, behind_ptr as i64, depth as i64) })))));
+    raw != 0
 }
 
 /// Calls `core_values` of the Vesper library `ebpf` (`vesper_ebpf_core_values`).

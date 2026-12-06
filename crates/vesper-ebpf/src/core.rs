@@ -895,7 +895,38 @@ pub fn names_match_reference(local: &str, target: &str) -> bool {
 /// with only the members it names, has the same shape in the target.
 /// Behind a pointer, aggregates match by name and kind only (or a
 /// forward declaration of the same kind).
+#[cfg(vesper_port)]
+#[allow(dead_code)]
 fn types_match(local: &LocalType, target: &Btf, id: u32, behind_ptr: bool, depth: u32) -> bool {
+    let (w, text) = port::encode(local);
+    crate::port::ffi::core_types_match(
+        &w,
+        &text,
+        0,
+        &target.table,
+        &target.index,
+        target.strings(),
+        id as u64,
+        behind_ptr,
+        depth as u64,
+    )
+}
+
+#[cfg(not(vesper_port))]
+#[allow(dead_code)]
+fn types_match(local: &LocalType, target: &Btf, id: u32, behind_ptr: bool, depth: u32) -> bool {
+    types_match_reference(local, target, id, behind_ptr, depth)
+}
+
+#[cfg(any(test, not(vesper_port)))]
+#[allow(dead_code)]
+fn types_match_reference(
+    local: &LocalType,
+    target: &Btf,
+    id: u32,
+    behind_ptr: bool,
+    depth: u32,
+) -> bool {
     if depth > MAX_MATCH_DEPTH {
         return false;
     }
@@ -929,13 +960,15 @@ fn types_match(local: &LocalType, target: &Btf, id: u32, behind_ptr: bool, depth
                     .iter()
                     .all(|(n, _)| tv.iter().any(|(tn, _)| names_match(n, target.name(*tn))))
         }
-        (LocalType::Ptr(to), BtfType::Ptr { ty }) => types_match(to, target, *ty, true, depth + 1),
+        (LocalType::Ptr(to), BtfType::Ptr { ty }) => {
+            types_match_reference(to, target, *ty, true, depth + 1)
+        }
         (
             LocalType::Array { elem, len },
             BtfType::Array {
                 elem: te, len: tl, ..
             },
-        ) => len == tl && types_match(elem, target, *te, behind_ptr, depth + 1),
+        ) => len == tl && types_match_reference(elem, target, *te, behind_ptr, depth + 1),
         (LocalType::Struct { union, .. }, BtfType::Fwd { union: tu, .. }) => {
             behind_ptr && union == tu
         }
@@ -959,7 +992,7 @@ fn types_match(local: &LocalType, target: &Btf, id: u32, behind_ptr: bool, depth
                 && members.iter().all(|m| {
                     tm.iter().any(|t| {
                         names_match(&m.name, target.name(t.name))
-                            && types_match(&m.ty, target, t.ty, false, depth + 1)
+                            && types_match_reference(&m.ty, target, t.ty, false, depth + 1)
                     })
                 })
         }
@@ -1398,6 +1431,137 @@ mod find_member_differential {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "core::find_member port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+}
+
+#[cfg(all(test, vesper_port))]
+mod types_match_differential {
+    use super::*;
+    use crate::btf::BtfBuilder;
+
+    fn sample_btf() -> (Btf, u32, u32, u32, u32) {
+        let mut b = BtfBuilder::new();
+        let u32t = b.int("unsigned int", 4, false);
+        let i32t = b.int("int", 4, true);
+        let arr = b.array(u32t, i32t, 4);
+        let en = b.enumeration("mode", 4, &[("MODE_A", 0), ("MODE_B", 1)]);
+        let st = b.structure("item___v1", false, 8, &[("x", u32t, 0), ("y", i32t, 32)]);
+        let ptr_st = b.ptr(st);
+        (Btf::parse(&b.finish()).unwrap(), u32t, arr, en, ptr_st)
+    }
+
+    #[test]
+    fn vesper_types_match_matches_reference() {
+        let (btf, u32t, arr, en, ptr_st) = sample_btf();
+        let u32_local = LocalType::Int {
+            name: "unsigned int".into(),
+            size: 4,
+            signed: false,
+        };
+        let i32_local = LocalType::Int {
+            name: "int".into(),
+            size: 4,
+            signed: true,
+        };
+        let arr_local = LocalType::Array {
+            elem: Box::new(u32_local.clone()),
+            len: 4,
+        };
+        let enum_local = LocalType::Enum {
+            name: "mode".into(),
+            size: 4,
+            values: vec![("MODE_A".into(), 0)],
+        };
+        let st_local = LocalType::Struct {
+            name: "item___local".into(),
+            union: false,
+            size: 8,
+            members: vec![LocalMember {
+                name: "x".into(),
+                offset: 0,
+                bitfield: None,
+                ty: u32_local.clone(),
+            }],
+        };
+        let ptr_local = LocalType::Ptr(Box::new(st_local.clone()));
+        for (local, id) in [
+            (&LocalType::Void, 0u32),
+            (&u32_local, u32t),
+            (&i32_local, u32t),
+            (&arr_local, arr),
+            (&enum_local, en),
+            (&ptr_local, ptr_st),
+            (&st_local, ptr_st),
+        ] {
+            for behind_ptr in [false, true] {
+                for depth in [0u32, MAX_MATCH_DEPTH, MAX_MATCH_DEPTH + 1] {
+                    assert_eq!(
+                        types_match(local, &btf, id, behind_ptr, depth),
+                        types_match_reference(local, &btf, id, behind_ptr, depth),
+                        "id={id}, behind_ptr={behind_ptr}, depth={depth}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_types_match() {
+        const WARMUP: usize = 100;
+        const ITERS: usize = 5_000;
+        const EPOCHS: usize = 7;
+        let (btf, u32t, _, _, ptr_st) = sample_btf();
+        let st_local = LocalType::Struct {
+            name: "item".into(),
+            union: false,
+            size: 8,
+            members: vec![LocalMember {
+                name: "x".into(),
+                offset: 0,
+                bitfield: None,
+                ty: LocalType::Int {
+                    name: "unsigned int".into(),
+                    size: 4,
+                    signed: false,
+                },
+            }],
+        };
+        let ptr_local = LocalType::Ptr(Box::new(st_local));
+        let _ = u32t;
+        let time = |f: &mut dyn FnMut()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let mut port = || {
+            let _ = std::hint::black_box(types_match(&ptr_local, &btf, ptr_st, false, 0));
+        };
+        let mut rust = || {
+            let _ = std::hint::black_box(types_match_reference(&ptr_local, &btf, ptr_st, false, 0));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (
+                time(&mut port),
+                time(&mut rust),
+                time(&mut rust),
+                time(&mut port),
+            );
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "core::types_match port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
