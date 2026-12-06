@@ -269,6 +269,16 @@ The divergent `hybrid_driver` object, a second such compile that no test reads, 
 tagged `hybrid_tests` and built by `//crates/vesper-hybrid:divergent_objects_build`
 in "Hybrid driver tests", so "Test all targets" does not build it (#5905).
 
+The Lean replay has a BuildBuddy check of its own, "Lean replay" (#6216): the
+model validation (`ci check-lean-models`), the certificate replays and the Lean
+replay tests, which "Native and acceptance scripts" used to run after its
+acceptance tasks. On 2026-12-06 they did not fit the 30 minutes Native had left:
+four replay tests were still running at the one-hour cap on every scheduled main
+run and on every pull request touching a replay trigger. "Lean replay" runs on
+the same triggers and Bazel flags as Native, and is part of release validation
+and of the BuildBuddy checks that must not fail before Platforms starts. A
+ruleset that requires checks by name needs "Lean replay" added.
+
 The Lean/Logos replay tests include `lean4lean_*42`, `logos42_acceptance`,
 `oracle42_acceptance`, `resource_oracle42` (those three in
 `crates/vesper-oracles`), `resource_model42` and `replay42_kernel`. They run on every scheduled `main` run and on pull requests

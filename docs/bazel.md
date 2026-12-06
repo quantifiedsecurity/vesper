@@ -205,7 +205,7 @@ takes a long time on 4 CPUs, so run targets, not `//...`:
 | `packages/vesper-<area>/` (a ported module) | `bazel test --config=cloud --config=ci_opt //:test/self_host_<area>` (and its `_jit`, `_pass`, ... siblings) | Self-host differentials (`self_host_part2` for `backend_checks`, `check*`, `ir_*`) |
 | codegen or backend packages (`bounds_hoist`, `codegen_*`, `ebpf_backend`, `ffi_*`, `freestanding`, `native_walk*`, `walk_state`, `wasm_backend`) | `bazel test --config=cloud --config=ci_opt //:test/self_host_<area>` | Self-host codegen differentials |
 | `.aspect/`, acceptance fixtures, CLI output | the matching `aspect acceptance test-<name>` tasks (`aspect acceptance --help`) and `aspect ci check-automation-policy -- --base origin/main` | Native and acceptance scripts |
-| Lean-facing paths (`.aspect/lean-replay-scope.axl`) | `aspect ci check-lean-models`; the Lean replays (`aspect ci test-lean-replay`) need Lean and several 6 GiB slots, so run one target at a time | Native and acceptance scripts |
+| Lean-facing paths (`.aspect/lean-replay-scope.axl`) | `aspect ci check-lean-models`; the Lean replays (`aspect ci test-lean-replay`) need Lean and several 6 GiB slots, so run one target at a time | Lean replay |
 | Windows-only code (`scripts/windows/`, `cfg(windows)` Rust) | nothing runs Windows here; `cargo check --target x86_64-pc-windows-msvc -p <crate>` type-checks pure-Rust crates when that target's standard library is installed | Windows (x86_64 MSVC) |
 | `Cargo.toml`, `Cargo.lock`, new crates | `aspect maintenance bazel sync-build-files -- --check` and the crates whose dependencies changed | Test all targets |
 

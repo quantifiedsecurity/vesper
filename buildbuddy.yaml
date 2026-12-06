@@ -339,6 +339,55 @@ actions:
   # (about 6 GB each plus 1.5 GB of shared mapped library) run at once under
   # ci_tests' 18GiB budget, and at 22GB the kernel killed the Bazel server
   # (exit 37) during test-lean-replay on main after #2160 and on #2185.
+  # The Lean replay (#6216) has its own check: after the acceptance tasks,
+  # "Native and acceptance scripts" had about 30 minutes left, and on
+  # 2026-12-06 four replay tests (generator_state_certificate,
+  # lean4lean_addability42, lean4lean_map_tree42, logos42_acceptance) were
+  # still running at the one-hour cap, on every scheduled main run and on every
+  # pull request touching a replay trigger (.aspect/lean-replay-scope.axl). It
+  # runs the model validation, certificate replays and the Lean replays that
+  # Native used to run, on the same Bazel flags so both read the same cache.
+  # `ci test-lean-replay` still skips the Lean tests on a pull request whose
+  # paths cannot affect them. Several 6 GiB test slots fit the 28GB VM like
+  # the test checks.
+  - name: "Lean replay"
+    container_image: "ubuntu-24.04"
+    resource_requests:
+      cpu: 8
+      memory: 28GB
+      disk: 60GB
+    timeout: 60m
+    # Cancel a run when a newer one starts for the same action (#5809).
+    allow_concurrent_runs_on_branches: []
+    triggers:
+      schedule:
+        crons:
+          - "17 */2 * * *"
+      pull_request:
+        branches:
+          - "*"
+        # Draft pull requests don't run; marking one ready does (#5847).
+        types: ["opened", "synchronize", "reopened", "edited", "ready_for_review"]
+        skip_drafts: true
+    env:
+      # The same flags as "Native and acceptance scripts", so the executables
+      # the replay tasks build come from the same cache entries.
+      BAZEL_FLAGS: "--config=ci --config=rbe_build --config=ci_opt --//tools/bazel:stage2_default_objects=false"
+    steps:
+      - *aspect_directory
+      - *aspect_download
+      - *aspect_verify
+      - *aspect_executable
+      - run: ./.git/vesper-aspect/aspect ci reclaim-disk
+      - *apt_update
+      - run: sudo apt-get install -y build-essential
+      - run: ./.git/vesper-aspect/aspect ci install-lean
+      - *fetch_seed
+      - run: ./.git/vesper-aspect/aspect ci check-lean-models
+      - run: ./.git/vesper-aspect/aspect ci test-certificate-replay
+      - run: ./.git/vesper-aspect/aspect ci verify-source-receipt-export
+      - run: ./.git/vesper-aspect/aspect ci test-lean-replay
+
   - name: "Native and acceptance scripts"
     container_image: "ubuntu-24.04"
     resource_requests:
@@ -405,10 +454,6 @@ actions:
       - run: ./.git/vesper-aspect/aspect acceptance test-source-macro-parameters
       - run: ./.git/vesper-aspect/aspect acceptance test-source-macro-tuples
       - run: ./.git/vesper-aspect/aspect acceptance test-doc-links
-      # Keep model validation and replay on this separate required runner.
+      # Model validation and the Lean replay run in "Lean replay".
       - run: ./.git/vesper-aspect/aspect maintenance certificate-inventory -- --check-reached-limit
       - run: ./.git/vesper-aspect/aspect ci verify-native-source
-      - run: ./.git/vesper-aspect/aspect ci check-lean-models
-      - run: ./.git/vesper-aspect/aspect ci test-certificate-replay
-      - run: ./.git/vesper-aspect/aspect ci verify-source-receipt-export
-      - run: ./.git/vesper-aspect/aspect ci test-lean-replay
