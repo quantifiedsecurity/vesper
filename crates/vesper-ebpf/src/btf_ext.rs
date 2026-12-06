@@ -27,7 +27,9 @@ use std::collections::HashMap;
 
 const EXT_HDR_LEN: u32 = 32;
 /// `bpf_line_info.line_col`: line in the high 22 bits, column in the low 10.
+#[cfg(any(test, not(vesper_port)))]
 const LINE_COL_SHIFT: u32 = 10;
+#[cfg(any(test, not(vesper_port)))]
 const LINE_COL_MASK: u32 = 0x3ff;
 const LINE_REC_SIZE: u32 = 16;
 const CORE_REC_SIZE: u32 = 16;
@@ -276,14 +278,14 @@ pub fn build(prog: &Program, section: &str) -> Result<ObjectBtf, BtfError> {
     }
     let mut lines = Vec::new();
     for l in &prog.lines {
-        if l.col > LINE_COL_MASK || l.line >= 1 << (u32::BITS - LINE_COL_SHIFT) {
+        let Some(line_col) = pack_line(l.line, l.col) else {
             return Err(bad(format!("line info {}:{} out of range", l.line, l.col)));
-        }
+        };
         lines.push([
             (l.slot * RawInsn::SIZE) as u32,
             b.str(&l.file),
             b.str(&l.text),
-            (l.line << LINE_COL_SHIFT) | l.col,
+            line_col,
         ]);
     }
     let sec = b.str(section);
@@ -547,5 +549,93 @@ mod port {
                 btf.get(x as u32).expect("the port found the type")
             )),
         }
+    }
+}
+
+#[cfg(vesper_port)]
+fn pack_line(line: u32, col: u32) -> Option<u32> {
+    let mut packed = [0u64; 1];
+    if crate::port::ffi::btf_ext_pack_line(line as u64, col as u64, &mut packed) {
+        Some(packed[0] as u32)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(vesper_port))]
+fn pack_line(line: u32, col: u32) -> Option<u32> {
+    pack_line_reference(line, col)
+}
+
+#[cfg(any(test, not(vesper_port)))]
+fn pack_line_reference(line: u32, col: u32) -> Option<u32> {
+    if col > LINE_COL_MASK || line >= 1 << (u32::BITS - LINE_COL_SHIFT) {
+        return None;
+    }
+    Some((line << LINE_COL_SHIFT) | col)
+}
+
+#[cfg(all(test, vesper_port))]
+mod pack_line_differential {
+    use super::*;
+
+    #[test]
+    fn vesper_pack_line_matches_reference() {
+        for (line, col) in [
+            (0u32, 0u32),
+            (1, 0),
+            (1, 1023),
+            (1, 1024),
+            ((1 << 22) - 1, 1023),
+            (1 << 22, 0),
+            (u32::MAX, u32::MAX),
+        ] {
+            assert_eq!(
+                pack_line(line, col),
+                pack_line_reference(line, col),
+                "line={line}, col={col}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_pack_line() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 7;
+        let time = |f: &mut dyn FnMut()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let mut port = || {
+            let _ = std::hint::black_box(pack_line(42, 7));
+        };
+        let mut rust = || {
+            let _ = std::hint::black_box(pack_line_reference(42, 7));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (
+                time(&mut port),
+                time(&mut rust),
+                time(&mut rust),
+                time(&mut port),
+            );
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "btf_ext::pack_line port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
     }
 }

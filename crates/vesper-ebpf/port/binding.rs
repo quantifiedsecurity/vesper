@@ -1168,6 +1168,7 @@ unsafe extern "C" {
     fn vesper_ebpf_btf_ext_build_ext(sec: i64, fi: *mut u64, lines: *mut u64, core: *mut u64) -> i64;
     fn vesper_ebpf_btf_ext_local_type(tab: *mut u64, idx: *mut u64, id: i64) -> i64;
     fn vesper_ebpf_btf_ext_maps_from_btf(tab: *mut u64, idx: *mut u64, strs: *mut u64) -> i64;
+    fn vesper_ebpf_btf_ext_pack_line(line: i64, col: i64, packed_out: *mut u64) -> i64;
     fn vesper_ebpf_btf_ext_parse(tab: *mut u64, idx: *mut u64, strs: *mut u64, ext: *mut u64, section: *mut u64) -> i64;
     fn vesper_ebpf_btf_func_info_bytes(words: *mut u64) -> i64;
     fn vesper_ebpf_btf_parse(btf: *mut u64, split: i64, base_types: i64, base_strings: *mut u64) -> i64;
@@ -1286,6 +1287,7 @@ unsafe extern "C" {
     fn vesper_ebpf_tnum_xor_of(result: *mut u64, a: *mut u64, b: *mut u64) -> i64;
     fn vesper_ebpf_verifier_new_pools(result: *mut u64) -> i64;
     fn vesper_ebpf_verifier_refine_jmp(result: *mut u64, op: *mut u64, wide: i64, a: *mut u64, b: *mut u64, holds: i64) -> i64;
+    fn vesper_ebpf_verifier_round_stack(d: i64) -> i64;
     fn vesper_ebpf_verifier_scalar_alu(result: *mut u64, op: *mut u64, wide: i64, a: *mut u64, b: *mut u64) -> i64;
     fn vesper_ebpf_verifier_sext_imm(imm: i64, width: i64) -> i64;
     fn vesper_ebpf_verifier_verify(result: *mut u64, slots: *mut u64, ptype: *mut u64, pt_regs: i64, gpl: i64, maps: *mut u64, kfuncs: *mut u64, text: *mut u64, max_insns: i64, max_states: i64, widen_loops: i64, pools: *mut u64) -> i64;
@@ -1440,6 +1442,15 @@ pub fn btf_ext_maps_from_btf(tab: &[u64], idx: &[u64], strs: &[u8]) -> Vec<u64> 
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(tab, |view_tab| vesper_port_abi::with_slice(idx, |view_idx| vesper_port_abi::with_slice(strs, |view_strs| unsafe { vesper_ebpf_btf_ext_maps_from_btf(view_tab, view_idx, view_strs) })));
     unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
+}
+
+/// Calls `btf_ext_pack_line` of the Vesper library `ebpf` (`vesper_ebpf_btf_ext_pack_line`).
+pub fn btf_ext_pack_line(line: u64, col: u64, packed_out: &mut [u64]) -> bool {
+    // SAFETY: `vesper_ebpf_btf_ext_pack_line` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(packed_out, |view_packed_out| unsafe { vesper_ebpf_btf_ext_pack_line(line as i64, col as i64, view_packed_out) });
+    raw != 0
 }
 
 /// Calls `btf_ext_parse` of the Vesper library `ebpf` (`vesper_ebpf_btf_ext_parse`).
@@ -2732,6 +2743,15 @@ pub fn verifier_refine_jmp(op: crate::port::vesper__ebpf__insn__JmpOp, wide: boo
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_ebpf_verifier_refine_jmp(result.as_mut_ptr(), arg_op.as_mut_ptr(), wide as i64, arg_a.as_mut_ptr(), arg_b.as_mut_ptr(), holds as i64) };
     <Option<(crate::port::vesper__ebpf__scalar__Scalar, crate::port::vesper__ebpf__scalar__Scalar)> as Abi>::get(&result[0..])
+}
+
+/// Calls `verifier_round_stack` of the Vesper library `ebpf` (`vesper_ebpf_verifier_round_stack`).
+pub fn verifier_round_stack(d: u64) -> u64 {
+    // SAFETY: `vesper_ebpf_verifier_round_stack` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ebpf_verifier_round_stack(d as i64) };
+    raw as u64
 }
 
 /// Calls `verifier_scalar_alu` of the Vesper library `ebpf` (`vesper_ebpf_verifier_scalar_alu`).
