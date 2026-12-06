@@ -941,6 +941,17 @@ fn tail_resumptive_handlers() {
         ),
         "(60, 3)"
     );
+    // An early `return` from a loop of a function specialized for the
+    // handler leaves the specialized copy (#838: `parse_generic_bounds`).
+    assert_eq!(
+        differential_with(
+            &format!(
+                "{mem}fn first_at_least(n: i64) -> i64 eff [Mem] {{ let mut i = 0; loop {{ if Mem::read(i) >= n {{ return i; }} i = wrapping_add(i, 1); }} }}\nfn main() -> i64 {{ handle Mem in {{ first_at_least(7) }} with {{ return v => v, read(i, resume) => resume(wrapping_mul(i, 3)), write(_, _, resume) => resume(()), }} }}"
+            ),
+            false
+        ),
+        "3"
+    );
     // A clause runs in the handler's context: its failure skips the
     // `handle Fail` around the operation.
     assert_eq!(

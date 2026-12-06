@@ -1892,3 +1892,40 @@ fn coverage_matches_rust_on_the_corpus() {
     );
     assert_eq!(bad, 0);
 }
+
+/// A generic instance and a copy specialized for a handler own the
+/// `return`s that leave them (#838, `parse_generic_bounds`): the Vesper
+/// coverage compiles both, as Rust's does.
+#[test]
+fn renamed_copies_own_their_returns() {
+    if verified::Target::host().is_none() {
+        eprintln!("verified coverage: no verified target for this host");
+        return;
+    }
+    let source =
+        "linear effect Mem { fn read(index: i64) -> i64; fn write(index: i64, value: i64); }
+        fn first_at_least(n: i64) -> i64 eff [Mem] {
+            let mut i = 0;
+            loop { if Mem::read(i) >= n { return i; } i = wrapping_add(i, 1); }
+        }
+        fn pick[T: mod copy](x: T, y: T, first: bool) -> T { if first { return x; } y }
+        fn main() -> i64 {
+            let a = handle Mem in { first_at_least(7) } with {
+                return v => v,
+                read(i, resume) => resume(wrapping_mul(i, 3)),
+                write(_, _, resume) => resume(()),
+            };
+            wrapping_add(a, pick(1, 2, false))
+        }";
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let cover = entry("coverage_text");
+    for optimize in [true, false] {
+        let rust = rust_coverage(&checked.world, None, optimize);
+        assert!(rust.contains("\nrefusals: 0\n"), "{rust}");
+        let input = coverage_input(&checked.world, None, optimize).expect("the program encodes");
+        assert_eq!(first_difference(&rust, &cover.text(&input)), None);
+    }
+}

@@ -1056,6 +1056,9 @@ fn specialize(
                     queue.push_back(callee.clone());
                     *callee = with_suffix(callee, ctx.tag);
                 }
+                // A `return` that leaves the function itself leaves the
+                // copy (as `mono::instantiate` renames an instance's).
+                Op::Exit { owner, .. } if *owner == old => new.clone_into(owner),
                 Op::Handle { expr, .. } => {
                     if let ExprKind::Handle { effect, .. } = &expr.kind
                         && effect.name == ctx.effect
