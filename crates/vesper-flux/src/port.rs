@@ -904,3 +904,14 @@ pub(crate) fn kf_parse_progress(
         .ok_or(Error::Kafka("output progress"))?;
     Ok((epoch, tag.to_owned()))
 }
+
+pub(crate) fn cl_bin_of(key: i64) -> usize {
+    binding::cl_bin_of(key) as usize
+}
+
+pub(crate) fn cl_layout_uniform(workers: usize) -> [u8; crate::BINS] {
+    let bytes = binding::cl_layout_uniform(w(workers));
+    let mut owner = [0u8; crate::BINS];
+    owner.copy_from_slice(&bytes);
+    owner
+}

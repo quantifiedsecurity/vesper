@@ -43,6 +43,9 @@ const ASCII_LOWER_A: u8 = 97;
 const DECIMAL_TEN_U64: u64 = 10;
 const PROGRESS_PREFIX_LEN: u64 = 7;
 const PROGRESS_FIELD_PREFIX_LEN: u64 = 2;
+const CLUSTER_BINS: u64 = 256;
+const CLUSTER_BIN_MASK: u64 = 255;
+const CLUSTER_BIN_SALT: u64 = 1651076723;
 
 fn put_u16(inout r#out: ChunkSeq[u8], v: u64) {
     r#out.push(wrapping_u8(v & BYTE_MASK));
@@ -220,10 +223,35 @@ pub fn encode_cdc_value(
 }
 
 pub fn splitmix64_hash(key: i64) -> u64 {
-    let mut z = wrapping_add(wrapping_u64(key), SPLITMIX_GAMMA);
+    splitmix64_u64(wrapping_u64(key))
+}
+
+fn splitmix64_u64(seed: u64) -> u64 {
+    let mut z = wrapping_add(seed, SPLITMIX_GAMMA);
     z = wrapping_mul(z ^ (z >> SPLITMIX_SHIFT_1), SPLITMIX_MUL_1);
     z = wrapping_mul(z ^ (z >> SPLITMIX_SHIFT_2), SPLITMIX_MUL_2);
     z ^ (z >> SPLITMIX_SHIFT_3)
+}
+
+pub fn cluster_bin_of_key(key: i64) -> u64 {
+    splitmix64_u64(wrapping_u64(key)) & CLUSTER_BIN_MASK
+}
+
+pub fn cluster_layout_uniform_bins(workers: u64) -> ChunkSeq[u8] {
+    let mut owner = ChunkSeq::with_capacity[u8](CLUSTER_BINS);
+    for bin in 0..CLUSTER_BINS {
+        let mut best: u64 = 0;
+        let mut best_score: u64 = 0;
+        for w in 0..workers {
+            let score = splitmix64_u64(((bin << SHIFT_8) | w) ^ CLUSTER_BIN_SALT);
+            if w == 0 || score >= best_score {
+                best = w;
+                best_score = score;
+            }
+        }
+        owner.push(wrapping_u8(best));
+    }
+    owner
 }
 
 fn hex_nibble(n: u64) -> u8 {

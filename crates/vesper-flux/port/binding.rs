@@ -679,6 +679,8 @@ unsafe extern "C" {
     fn vesper_flux_cdc_validate_policy(max_records: i64, max_batch_bytes: i64, max_input_entries: i64, circuit_inputs: i64, binding_inputs: *mut u64, binding_partitions: *mut u64, max_bindings: i64, max_batch_records: i64, max_batch_bytes_limit: i64, fail: *mut u64) -> i64;
     fn vesper_flux_ci_assemble(nodes: *mut u64, n: i64, max_nodes: i64, max_depth: i64, fail: *mut u64) -> i64;
     fn vesper_flux_ci_plan(nodes: *mut u64, n: i64, inputs: *mut u64, cols: *mut u64, output: i64, max_nodes: i64, max_depth: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_cl_bin_of(key: i64) -> i64;
+    fn vesper_flux_cl_layout_uniform(workers: i64) -> i64;
     fn vesper_flux_cp_check(image: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_cp_count_rows(set_dims: *mut u64, max_total_rows: i64, max_total_cells: i64, fail: *mut u64) -> i64;
     fn vesper_flux_cp_head(body: *mut u64, expected: *mut u64, max_sources: i64, budget: *mut u64, fail: *mut u64) -> i64;
@@ -863,6 +865,24 @@ pub fn ci_plan(nodes: &[u64], n: u64, inputs: &[u64], cols: &[u64], output: u64,
         1 => Err(<CircErr as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_flux_ci_plan"),
     }
+}
+
+/// Calls `cl_bin_of` of the Vesper library `flux` (`vesper_flux_cl_bin_of`).
+pub fn cl_bin_of(key: i64) -> u64 {
+    // SAFETY: `vesper_flux_cl_bin_of` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_cl_bin_of(key as i64) };
+    raw as u64
+}
+
+/// Calls `cl_layout_uniform` of the Vesper library `flux` (`vesper_flux_cl_layout_uniform`).
+pub fn cl_layout_uniform(workers: u64) -> Vec<u8> {
+    // SAFETY: `vesper_flux_cl_layout_uniform` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_cl_layout_uniform(workers as i64) };
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
 }
 
 /// Calls `cp_check` of the Vesper library `flux` (`vesper_flux_cp_check`).
