@@ -1,7 +1,8 @@
 //! The port-backed build (port wave P1 lane 16, #913): the calculus runs in
 //! the Vesper package `vesper/` and this module only encodes the decoded
-//! DTOs for it and rebuilds the crate's own types from its results. TOML and
-//! JSON decoding and SemVer text parsing stay in Rust.
+//! DTOs for it and rebuilds the crate's own types from its results. The
+//! port also reads `Loom.toml` and `Loom.lock` text and writes a graph's
+//! canonical JSON (#965); the DTOs it is handed are still encoded here.
 //!
 //! # Input words
 //!
@@ -41,9 +42,22 @@
 //! nsel, (canonical JSON, features set, manifest)*, nsys, (name, version)*
 //! ```
 //!
+//! A graph, for `canonical_json`, is
+//!
+//! ```text
+//! schema_version, roots set, nnodes,
+//! (name, version, features set, ceiling set, required set, forbid,
+//!  nedges, (package, requirement, allowed set, requested set)*,
+//!  nsys, (name, requirement)*)*,
+//! nnative, (name, version)*
+//! ```
+//!
+//! with the maps in key order and the edges in their `Vec` order.
+//!
 //! The body of `validate_manifest` is one manifest, of `validate_solution`
-//! one solution, of `check_upgrade` the baseline and then the candidate.
-//! Dependencies are numbered in the order they are written.
+//! one solution, of `check_upgrade` the baseline and then the candidate, of
+//! `canonical_json` one graph. Dependencies are numbered in the order they
+//! are written.
 //!
 //! # Result words
 //!
@@ -61,6 +75,8 @@
 //!   message off, len)*, nchanges, (scope, package, dependency, before,
 //!   after, added, removed, before_forbid, after_forbid, relaxed)*
 //! ```
+//!
+//! `canonical_json` returns no words: its pool is the graph's JSON.
 //!
 //! Upgrade codes index `UPGRADE_CODES`; snapshot is 0 none, 1 baseline, 2
 //! candidate; a forbid word is 0 none, 1 false, 2 true.
@@ -333,6 +349,41 @@ impl<'a> Enc<'a> {
             self.w(v);
         }
     }
+    /// A graph for `canonical_json`: the maps and sets in their `BTree`
+    /// order and the edges in their `Vec` order, which the port keeps.
+    fn graph(&mut self, g: &'a PackageGraph) {
+        self.w(u64::from(g.schema_version));
+        self.set(g.roots.iter().map(PackageName::as_str));
+        self.w(g.packages.len() as u64);
+        for (name, node) in &g.packages {
+            self.s(name.as_str());
+            let v = self.version(&node.version);
+            self.w(v);
+            self.set(node.features.iter().map(String::as_str));
+            self.set(node.capability_ceiling.iter().map(String::as_str));
+            self.set(node.required_capabilities.iter().map(String::as_str));
+            self.b(node.forbid_unsafe_ffi);
+            self.w(node.dependencies.len() as u64);
+            for edge in &node.dependencies {
+                self.s(edge.package.as_str());
+                let r = self.req(&edge.requirement);
+                self.w(r);
+                self.set(edge.allowed_capabilities.iter().map(String::as_str));
+                self.set(edge.requested_features.iter().map(String::as_str));
+            }
+            self.w(node.system_dependencies.len() as u64);
+            for edge in &node.system_dependencies {
+                self.s(&edge.name);
+                self.s(&edge.requirement);
+            }
+        }
+        self.w(g.system_packages.len() as u64);
+        for (name, version) in &g.system_packages {
+            self.s(name);
+            let v = self.version(version);
+            self.w(v);
+        }
+    }
     fn words(&self) -> Vec<u64> {
         let mut words = Vec::with_capacity(
             3 + 3 * self.occ.len() + self.vers.len() + self.reqs.len() + self.body.len(),
@@ -580,6 +631,15 @@ pub(crate) fn check_upgrade(baseline: &Solution, candidate: &Solution) -> Upgrad
     enc.solution(candidate);
     let l = binding::check_upgrade(&enc.words(), &enc.text);
     Dec::new(&enc, &l).upgrade()
+}
+
+/// `PackageGraph::canonical_json`: the graph's `serde_json::to_string`
+/// text, written by the port (`graph_json.ves`).
+pub(crate) fn canonical_json(graph: &PackageGraph) -> String {
+    let mut enc = Enc::default();
+    enc.graph(graph);
+    let l = binding::canonical_json(&enc.words(), &enc.text);
+    String::from_utf8(l.as_ref().pool().to_vec()).expect("graph JSON is UTF-8")
 }
 
 /// The Vesper TOML reader's dump of `text` (`@vesper-std/toml::dump`).

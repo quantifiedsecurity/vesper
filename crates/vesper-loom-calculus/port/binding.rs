@@ -751,6 +751,7 @@ unsafe extern "C" {
     fn vesper_loom_calculus_GraphRun_drop(value: *mut u64) -> i64;
     fn vesper_loom_calculus_L_drop(value: *mut u64) -> i64;
     fn vesper_loom_calculus_TomlRead_drop(value: *mut u64) -> i64;
+    fn vesper_loom_calculus_canonical_json(result: *mut u64, words: *mut u64, text: *mut u64) -> i64;
     fn vesper_loom_calculus_check_upgrade(result: *mut u64, words: *mut u64, text: *mut u64) -> i64;
     fn vesper_loom_calculus_lock_graph(result: *mut u64, lock: *mut u64, has_focus: i64, focus: *mut u64, invert: i64, json: i64, dot: i64) -> i64;
     fn vesper_loom_calculus_lock_graph_focus_error(result: *mut u64, name: *mut u64) -> i64;
@@ -774,6 +775,16 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_loom_calculus_live_allocations() }
+}
+
+/// Calls `canonical_json` of the Vesper library `loom_calculus` (`vesper_loom_calculus_canonical_json`).
+pub fn canonical_json(words: &[u64], text: &[u8]) -> TomlRead {
+    let mut result = [0u64; 1];
+    // SAFETY: `vesper_loom_calculus_canonical_json` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(words, |view_words| vesper_port_abi::with_slice(text, |view_text| unsafe { vesper_loom_calculus_canonical_json(result.as_mut_ptr(), view_words, view_text) }));
+    unsafe { TomlRead::from_words(&result[0..]) }
 }
 
 /// Calls `check_upgrade` of the Vesper library `loom_calculus` (`vesper_loom_calculus_check_upgrade`).

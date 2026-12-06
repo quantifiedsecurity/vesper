@@ -75,4 +75,11 @@ const DIVERGENT: &[(&str, &str, &str)] = &[
         "put(inout r#out, \"Unreachable packages excluded: \");",
         "put(inout r#out, \"Unreachable packages: \");",
     ),
+    // graph_json.ves: a dependency edge's requested features key is renamed
+    // (graph_json graph_json_matches_serde_json).
+    (
+        "graph_json",
+        "key(inout r#out, \"requested_features\", false);",
+        "key(inout r#out, \"requested\", false);",
+    ),
 ];

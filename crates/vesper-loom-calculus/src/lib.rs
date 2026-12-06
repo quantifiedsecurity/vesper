@@ -350,7 +350,17 @@ pub fn validate_solution(solution: &Solution) -> Validation {
 impl PackageGraph {
     /// Canonical DTO JSON uses ordered maps/sets. This is not an interface MIF
     /// or a cryptographic derivation/provenance certificate.
+    ///
+    /// The text is what `serde_json::to_string` writes; the port-backed
+    /// build writes it in Vesper and never fails.
     pub fn canonical_json(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string(self)
+        #[cfg(vesper_port)]
+        {
+            Ok(port::canonical_json(self))
+        }
+        #[cfg(not(vesper_port))]
+        {
+            serde_json::to_string(self)
+        }
     }
 }

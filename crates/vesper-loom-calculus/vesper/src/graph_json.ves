@@ -1,0 +1,191 @@
+// Module graph_json of @vesper/loom-calculus (see lib.ves):
+// `PackageGraph::canonical_json`, the compact text `serde_json::to_string`
+// writes for a graph the wrapper encodes (src/port.rs). The wrapper sends
+// maps and sets in `BTreeMap` and `BTreeSet` order and dependency edges in
+// their `Vec` order, so members are written in the order they come.
+// Versions and requirements are printed here from their parts, with
+// `Version`'s and `VersionReq`'s Display; the requirement text the wrapper
+// interns is not used.
+use self::{L};
+use self::decode::{rd, rd_bool, rd_str};
+use self::util::{cmp, req, soff, slen};
+use self::lock_graph::{put_ver};
+use self::lock_json::{req_display};
+use self::manifest_toml::{json_str, put_dec};
+use self::semver_text::{SCmp};
+
+fn put(inout r#out: ChunkSeq[u8], in s: Str) {
+    r#out.extend(in s.as_bytes());
+}
+
+// A string id as a JSON string.
+fn json_id(inout r#out: ChunkSeq[u8], in l: L, id: u64) {
+    let a = soff(in l, id);
+    json_str(inout r#out, in l.pool.as_slice(), a, wrapping_add(a, slen(in l, id)));
+}
+
+// `"k":`, after the previous member's comma.
+fn key(inout r#out: ChunkSeq[u8], in k: Str, first: bool) {
+    if !first {
+        put(inout r#out, ",");
+    }
+    json_str(inout r#out, in k.as_bytes(), 0, k.len());
+    put(inout r#out, ":");
+}
+
+fn put_bool(inout r#out: ChunkSeq[u8], v: bool) {
+    put(inout r#out, if v { "true" } else { "false" });
+}
+
+// A version (an index into the version table) as a JSON string.
+fn json_ver(inout r#out: ChunkSeq[u8], in l: L, vi: u64) {
+    let mut v: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_ver(inout v, in l, vi);
+    json_str(inout r#out, in v.as_slice(), 0, v.len());
+}
+
+// A requirement (an index into the requirement table) as a JSON string:
+// its comparators, with each prerelease as a range of the pool.
+fn json_req(inout r#out: ChunkSeq[u8], in l: L, ri: u64) {
+    let r = req(in l, ri);
+    let mut cs: ChunkSeq[SCmp] = ChunkSeq::new[SCmp]();
+    for i in 0..r.n {
+        let c = cmp(in l, wrapping_add(r.at, i));
+        let pre_a = soff(in l, c.pre);
+        cs.push(SCmp {
+            op: c.op,
+            major: c.major,
+            has_minor: c.has_minor,
+            minor: c.minor,
+            has_patch: c.has_patch,
+            patch: c.patch,
+            pre_a: pre_a,
+            pre_b: wrapping_add(pre_a, slen(in l, c.pre))
+        });
+    }
+    let text = req_display(in l.pool.as_slice(), in cs);
+    json_str(inout r#out, in text.as_slice(), 0, text.len());
+}
+
+// A set: a count, then string occurrences, as a JSON array.
+fn json_set(inout r#out: ChunkSeq[u8], inout l: L) {
+    let n = rd(inout l);
+    put(inout r#out, "[");
+    for i in 0..n {
+        if i > 0 {
+            put(inout r#out, ",");
+        }
+        let id = rd_str(inout l);
+        json_id(inout r#out, in l, id);
+    }
+    put(inout r#out, "]");
+}
+
+// One `DependencyEdge`: package, requirement, allowed set, requested set.
+fn json_edge(inout r#out: ChunkSeq[u8], inout l: L) {
+    put(inout r#out, "{");
+    key(inout r#out, "package", true);
+    let package = rd_str(inout l);
+    json_id(inout r#out, in l, package);
+    key(inout r#out, "requirement", false);
+    let ri = rd(inout l);
+    json_req(inout r#out, in l, ri);
+    key(inout r#out, "allowed_capabilities", false);
+    json_set(inout r#out, inout l);
+    key(inout r#out, "requested_features", false);
+    json_set(inout r#out, inout l);
+    put(inout r#out, "}");
+}
+
+// One `SystemEdge`: name, requirement (a plain string).
+fn json_system_edge(inout r#out: ChunkSeq[u8], inout l: L) {
+    put(inout r#out, "{");
+    key(inout r#out, "name", true);
+    let name = rd_str(inout l);
+    json_id(inout r#out, in l, name);
+    key(inout r#out, "requirement", false);
+    let requirement = rd_str(inout l);
+    json_id(inout r#out, in l, requirement);
+    put(inout r#out, "}");
+}
+
+// One `PackageNode` after its name: version, features set, ceiling set,
+// required set, forbid_unsafe_ffi, nedges, edge*, nsys, system edge*.
+fn json_node(inout r#out: ChunkSeq[u8], inout l: L) {
+    put(inout r#out, "{");
+    key(inout r#out, "version", true);
+    let vi = rd(inout l);
+    json_ver(inout r#out, in l, vi);
+    key(inout r#out, "features", false);
+    json_set(inout r#out, inout l);
+    key(inout r#out, "capability_ceiling", false);
+    json_set(inout r#out, inout l);
+    key(inout r#out, "required_capabilities", false);
+    json_set(inout r#out, inout l);
+    key(inout r#out, "forbid_unsafe_ffi", false);
+    let forbid = rd_bool(inout l);
+    put_bool(inout r#out, forbid);
+    key(inout r#out, "dependencies", false);
+    let ne = rd(inout l);
+    put(inout r#out, "[");
+    for i in 0..ne {
+        if i > 0 {
+            put(inout r#out, ",");
+        }
+        json_edge(inout r#out, inout l);
+    }
+    put(inout r#out, "]");
+    key(inout r#out, "system_dependencies", false);
+    let ns = rd(inout l);
+    put(inout r#out, "[");
+    for i in 0..ns {
+        if i > 0 {
+            put(inout r#out, ",");
+        }
+        json_system_edge(inout r#out, inout l);
+    }
+    put(inout r#out, "]");
+    put(inout r#out, "}");
+}
+
+// The graph body after the tables:
+//   schema_version, roots set, nnodes, (name, node)*, nnative,
+//   (name, version)*.
+pub fn graph_json(inout l: L) -> ChunkSeq[u8] {
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout o, "{");
+    key(inout o, "schema_version", true);
+    let schema = rd(inout l);
+    put_dec(inout o, schema);
+    key(inout o, "roots", false);
+    json_set(inout o, inout l);
+    key(inout o, "packages", false);
+    let nn = rd(inout l);
+    put(inout o, "{");
+    for i in 0..nn {
+        if i > 0 {
+            put(inout o, ",");
+        }
+        let name = rd_str(inout l);
+        json_id(inout o, in l, name);
+        put(inout o, ":");
+        json_node(inout o, inout l);
+    }
+    put(inout o, "}");
+    key(inout o, "system_packages", false);
+    let ns = rd(inout l);
+    put(inout o, "{");
+    for i in 0..ns {
+        if i > 0 {
+            put(inout o, ",");
+        }
+        let name = rd_str(inout l);
+        json_id(inout o, in l, name);
+        put(inout o, ":");
+        let vi = rd(inout l);
+        json_ver(inout o, in l, vi);
+    }
+    put(inout o, "}");
+    put(inout o, "}");
+    o
+}
