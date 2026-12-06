@@ -89,6 +89,48 @@ impl Abi for AckRange {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CfgErr {
+    EmptyBuffers,
+    CryptoBufferTooSmall,
+    LimitsOutOfRange,
+    TooManyStreams,
+    TooFewTrackedFrames,
+}
+
+impl Abi for CfgErr {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            CfgErr::EmptyBuffers => {
+                out[0] = 0;
+            }
+            CfgErr::CryptoBufferTooSmall => {
+                out[0] = 1;
+            }
+            CfgErr::LimitsOutOfRange => {
+                out[0] = 2;
+            }
+            CfgErr::TooManyStreams => {
+                out[0] = 3;
+            }
+            CfgErr::TooFewTrackedFrames => {
+                out[0] = 4;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => CfgErr::EmptyBuffers,
+            1 => CfgErr::CryptoBufferTooSmall,
+            2 => CfgErr::LimitsOutOfRange,
+            3 => CfgErr::TooManyStreams,
+            4 => CfgErr::TooFewTrackedFrames,
+            tag => panic!("invalid CfgErr tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameAt { pub f: FrameW, pub end: u64 }
 
 impl Abi for FrameAt {
@@ -484,6 +526,51 @@ impl Abi for Parsed {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PeerErr {
+    Reduced,
+    LimitsOutOfRange,
+}
+
+impl Abi for PeerErr {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            PeerErr::Reduced => {
+                out[0] = 0;
+            }
+            PeerErr::LimitsOutOfRange => {
+                out[0] = 1;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => PeerErr::Reduced,
+            1 => PeerErr::LimitsOutOfRange,
+            tag => panic!("invalid PeerErr tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PeerParams { pub initial_max_data: u64, pub initial_max_stream_data_bidi_local: u64, pub initial_max_stream_data_bidi_remote: u64, pub initial_max_stream_data_uni: u64, pub initial_max_streams_bidi: u64, pub initial_max_streams_uni: u64 }
+
+impl Abi for PeerParams {
+    const WORDS: usize = 6;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.initial_max_data, &mut out[0..]);
+        Abi::put(&self.initial_max_stream_data_bidi_local, &mut out[1..]);
+        Abi::put(&self.initial_max_stream_data_bidi_remote, &mut out[2..]);
+        Abi::put(&self.initial_max_stream_data_uni, &mut out[3..]);
+        Abi::put(&self.initial_max_streams_bidi, &mut out[4..]);
+        Abi::put(&self.initial_max_streams_uni, &mut out[5..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        PeerParams { initial_max_data: Abi::get(&words[0..]), initial_max_stream_data_bidi_local: Abi::get(&words[1..]), initial_max_stream_data_bidi_remote: Abi::get(&words[2..]), initial_max_stream_data_uni: Abi::get(&words[3..]), initial_max_streams_bidi: Abi::get(&words[4..]), initial_max_streams_uni: Abi::get(&words[5..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PktType {
     Initial,
     ZeroRtt,
@@ -821,6 +908,55 @@ impl Abi for Received {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RecvErr {
+    FrameEncoding,
+    FinalSize,
+    FlowControl,
+}
+
+impl Abi for RecvErr {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            RecvErr::FrameEncoding => {
+                out[0] = 0;
+            }
+            RecvErr::FinalSize => {
+                out[0] = 1;
+            }
+            RecvErr::FlowControl => {
+                out[0] = 2;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => RecvErr::FrameEncoding,
+            1 => RecvErr::FinalSize,
+            2 => RecvErr::FlowControl,
+            tag => panic!("invalid RecvErr tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RecvFlags { pub has_final_size: bool, pub final_size: u64, pub reset: bool, pub reset_read: bool, pub all_read: bool }
+
+impl Abi for RecvFlags {
+    const WORDS: usize = 5;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.has_final_size, &mut out[0..]);
+        Abi::put(&self.final_size, &mut out[1..]);
+        Abi::put(&self.reset, &mut out[2..]);
+        Abi::put(&self.reset_read, &mut out[3..]);
+        Abi::put(&self.all_read, &mut out[4..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        RecvFlags { has_final_size: Abi::get(&words[0..]), final_size: Abi::get(&words[1..]), reset: Abi::get(&words[2..]), reset_read: Abi::get(&words[3..]), all_read: Abi::get(&words[4..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RecvSt { pub cap: u64, pub read: u64, pub contig: u64, pub highest: u64 }
 
 impl Abi for RecvSt {
@@ -833,6 +969,53 @@ impl Abi for RecvSt {
     }
     fn get(words: &[u64]) -> Self {
         RecvSt { cap: Abi::get(&words[0..]), read: Abi::get(&words[1..]), contig: Abi::get(&words[2..]), highest: Abi::get(&words[3..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RecvState {
+    Recv,
+    SizeKnown,
+    DataRecvd,
+    DataRead,
+    ResetRecvd,
+    ResetRead,
+}
+
+impl Abi for RecvState {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            RecvState::Recv => {
+                out[0] = 0;
+            }
+            RecvState::SizeKnown => {
+                out[0] = 1;
+            }
+            RecvState::DataRecvd => {
+                out[0] = 2;
+            }
+            RecvState::DataRead => {
+                out[0] = 3;
+            }
+            RecvState::ResetRecvd => {
+                out[0] = 4;
+            }
+            RecvState::ResetRead => {
+                out[0] = 5;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => RecvState::Recv,
+            1 => RecvState::SizeKnown,
+            2 => RecvState::DataRecvd,
+            3 => RecvState::DataRead,
+            4 => RecvState::ResetRecvd,
+            5 => RecvState::ResetRead,
+            tag => panic!("invalid RecvState tag {tag} from Vesper"),
+        }
     }
 }
 
@@ -881,6 +1064,25 @@ impl Abi for RxState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SendFlags { pub has_fin: bool, pub fin: u64, pub fin_sent: bool, pub fin_pending: bool, pub fin_acked: bool, pub reset: bool, pub reset_acked: bool }
+
+impl Abi for SendFlags {
+    const WORDS: usize = 7;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.has_fin, &mut out[0..]);
+        Abi::put(&self.fin, &mut out[1..]);
+        Abi::put(&self.fin_sent, &mut out[2..]);
+        Abi::put(&self.fin_pending, &mut out[3..]);
+        Abi::put(&self.fin_acked, &mut out[4..]);
+        Abi::put(&self.reset, &mut out[5..]);
+        Abi::put(&self.reset_acked, &mut out[6..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        SendFlags { has_fin: Abi::get(&words[0..]), fin: Abi::get(&words[1..]), fin_sent: Abi::get(&words[2..]), fin_pending: Abi::get(&words[3..]), fin_acked: Abi::get(&words[4..]), reset: Abi::get(&words[5..]), reset_acked: Abi::get(&words[6..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SendSt { pub cap: u64, pub base: u64, pub next: u64, pub end: u64, pub lost_hint: u64 }
 
 impl Abi for SendSt {
@@ -898,6 +1100,53 @@ impl Abi for SendSt {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SendState {
+    Ready,
+    Send,
+    DataSent,
+    DataRecvd,
+    ResetSent,
+    ResetRecvd,
+}
+
+impl Abi for SendState {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            SendState::Ready => {
+                out[0] = 0;
+            }
+            SendState::Send => {
+                out[0] = 1;
+            }
+            SendState::DataSent => {
+                out[0] = 2;
+            }
+            SendState::DataRecvd => {
+                out[0] = 3;
+            }
+            SendState::ResetSent => {
+                out[0] = 4;
+            }
+            SendState::ResetRecvd => {
+                out[0] = 5;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => SendState::Ready,
+            1 => SendState::Send,
+            2 => SendState::DataSent,
+            3 => SendState::DataRecvd,
+            4 => SendState::ResetSent,
+            5 => SendState::ResetRecvd,
+            tag => panic!("invalid SendState tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sp { pub start: u64, pub len: u64 }
 
 impl Abi for Sp {
@@ -908,6 +1157,25 @@ impl Abi for Sp {
     }
     fn get(words: &[u64]) -> Self {
         Sp { start: Abi::get(&words[0..]), len: Abi::get(&words[1..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StreamCfg { pub max_streams_bidi: u64, pub max_streams_uni: u64, pub stream_window: u32, pub send_buffer: u32, pub conn_window: u64, pub crypto_buffer: u32, pub tracked_frames: u64 }
+
+impl Abi for StreamCfg {
+    const WORDS: usize = 7;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.max_streams_bidi, &mut out[0..]);
+        Abi::put(&self.max_streams_uni, &mut out[1..]);
+        Abi::put(&self.stream_window, &mut out[2..]);
+        Abi::put(&self.send_buffer, &mut out[3..]);
+        Abi::put(&self.conn_window, &mut out[4..]);
+        Abi::put(&self.crypto_buffer, &mut out[5..]);
+        Abi::put(&self.tracked_frames, &mut out[6..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        StreamCfg { max_streams_bidi: Abi::get(&words[0..]), max_streams_uni: Abi::get(&words[1..]), stream_window: Abi::get(&words[2..]), send_buffer: Abi::get(&words[3..]), conn_window: Abi::get(&words[4..]), crypto_buffer: Abi::get(&words[5..]), tracked_frames: Abi::get(&words[6..]) }
     }
 }
 
@@ -1080,6 +1348,18 @@ pub mod repr {
         pub len: u64,
     }
 
+    /// Mirror of the Vesper copy struct `PeerParams` (6 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct PeerParams {
+        pub initial_max_data: u64,
+        pub initial_max_stream_data_bidi_local: u64,
+        pub initial_max_stream_data_bidi_remote: u64,
+        pub initial_max_stream_data_uni: u64,
+        pub initial_max_streams_bidi: u64,
+        pub initial_max_streams_uni: u64,
+    }
+
     /// Mirror of the Vesper copy struct `PlainOut` (3 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1187,6 +1467,17 @@ pub mod repr {
         pub out_of_order: vesper_port_abi::Word<bool>,
     }
 
+    /// Mirror of the Vesper copy struct `RecvFlags` (5 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct RecvFlags {
+        pub has_final_size: vesper_port_abi::Word<bool>,
+        pub final_size: u64,
+        pub reset: vesper_port_abi::Word<bool>,
+        pub reset_read: vesper_port_abi::Word<bool>,
+        pub all_read: vesper_port_abi::Word<bool>,
+    }
+
     /// Mirror of the Vesper copy struct `RecvSt` (4 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1229,6 +1520,19 @@ pub mod repr {
         pub max_ack_delay_ns: u64,
     }
 
+    /// Mirror of the Vesper copy struct `SendFlags` (7 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct SendFlags {
+        pub has_fin: vesper_port_abi::Word<bool>,
+        pub fin: u64,
+        pub fin_sent: vesper_port_abi::Word<bool>,
+        pub fin_pending: vesper_port_abi::Word<bool>,
+        pub fin_acked: vesper_port_abi::Word<bool>,
+        pub reset: vesper_port_abi::Word<bool>,
+        pub reset_acked: vesper_port_abi::Word<bool>,
+    }
+
     /// Mirror of the Vesper copy struct `SendSt` (5 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1246,6 +1550,19 @@ pub mod repr {
     pub struct Sp {
         pub start: u64,
         pub len: u64,
+    }
+
+    /// Mirror of the Vesper copy struct `StreamCfg` (7 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct StreamCfg {
+        pub max_streams_bidi: u64,
+        pub max_streams_uni: u64,
+        pub stream_window: vesper_port_abi::Word<u32>,
+        pub send_buffer: vesper_port_abi::Word<u32>,
+        pub conn_window: u64,
+        pub crypto_buffer: vesper_port_abi::Word<u32>,
+        pub tracked_frames: u64,
     }
 
     /// Mirror of the Vesper copy struct `TimeoutOut` (5 words).
@@ -1419,6 +1736,38 @@ impl repr::LostRange {
     /// The Rust value of the mirror.
     pub fn to_value(&self) -> LostRange {
         <LostRange as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
+// The mirror of `PeerParams` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::PeerParams>() == 6 * 8);
+    assert!(core::mem::align_of::<repr::PeerParams>() == 8);
+    assert!(core::mem::offset_of!(repr::PeerParams, initial_max_data) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::PeerParams, initial_max_stream_data_bidi_local) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::PeerParams, initial_max_stream_data_bidi_remote) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::PeerParams, initial_max_stream_data_uni) == 3 * 8);
+    assert!(core::mem::offset_of!(repr::PeerParams, initial_max_streams_bidi) == 4 * 8);
+    assert!(core::mem::offset_of!(repr::PeerParams, initial_max_streams_uni) == 5 * 8);
+};
+
+// SAFETY: `repr::PeerParams` is `#[repr(C)]`, 6 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::PeerParams {
+    const WORDS: usize = 6;
+}
+
+impl repr::PeerParams {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &PeerParams) -> Self {
+        let mut words = [0u64; 6];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> PeerParams {
+        <PeerParams as Abi>::get(vesper_port_abi::mirror_words(self))
     }
 }
 
@@ -1689,6 +2038,37 @@ impl repr::Received {
     }
 }
 
+// The mirror of `RecvFlags` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::RecvFlags>() == 5 * 8);
+    assert!(core::mem::align_of::<repr::RecvFlags>() == 8);
+    assert!(core::mem::offset_of!(repr::RecvFlags, has_final_size) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::RecvFlags, final_size) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::RecvFlags, reset) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::RecvFlags, reset_read) == 3 * 8);
+    assert!(core::mem::offset_of!(repr::RecvFlags, all_read) == 4 * 8);
+};
+
+// SAFETY: `repr::RecvFlags` is `#[repr(C)]`, 5 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::RecvFlags {
+    const WORDS: usize = 5;
+}
+
+impl repr::RecvFlags {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &RecvFlags) -> Self {
+        let mut words = [0u64; 5];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> RecvFlags {
+        <RecvFlags as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
 // The mirror of `RecvSt` has exactly the Vesper layout.
 const _: () = {
     assert!(core::mem::size_of::<repr::RecvSt>() == 4 * 8);
@@ -1791,6 +2171,39 @@ impl repr::RxState {
     }
 }
 
+// The mirror of `SendFlags` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::SendFlags>() == 7 * 8);
+    assert!(core::mem::align_of::<repr::SendFlags>() == 8);
+    assert!(core::mem::offset_of!(repr::SendFlags, has_fin) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::SendFlags, fin) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::SendFlags, fin_sent) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::SendFlags, fin_pending) == 3 * 8);
+    assert!(core::mem::offset_of!(repr::SendFlags, fin_acked) == 4 * 8);
+    assert!(core::mem::offset_of!(repr::SendFlags, reset) == 5 * 8);
+    assert!(core::mem::offset_of!(repr::SendFlags, reset_acked) == 6 * 8);
+};
+
+// SAFETY: `repr::SendFlags` is `#[repr(C)]`, 7 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::SendFlags {
+    const WORDS: usize = 7;
+}
+
+impl repr::SendFlags {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &SendFlags) -> Self {
+        let mut words = [0u64; 7];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> SendFlags {
+        <SendFlags as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
 // The mirror of `SendSt` has exactly the Vesper layout.
 const _: () = {
     assert!(core::mem::size_of::<repr::SendSt>() == 5 * 8);
@@ -1847,6 +2260,39 @@ impl repr::Sp {
     /// The Rust value of the mirror.
     pub fn to_value(&self) -> Sp {
         <Sp as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
+// The mirror of `StreamCfg` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::StreamCfg>() == 7 * 8);
+    assert!(core::mem::align_of::<repr::StreamCfg>() == 8);
+    assert!(core::mem::offset_of!(repr::StreamCfg, max_streams_bidi) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::StreamCfg, max_streams_uni) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::StreamCfg, stream_window) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::StreamCfg, send_buffer) == 3 * 8);
+    assert!(core::mem::offset_of!(repr::StreamCfg, conn_window) == 4 * 8);
+    assert!(core::mem::offset_of!(repr::StreamCfg, crypto_buffer) == 5 * 8);
+    assert!(core::mem::offset_of!(repr::StreamCfg, tracked_frames) == 6 * 8);
+};
+
+// SAFETY: `repr::StreamCfg` is `#[repr(C)]`, 7 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::StreamCfg {
+    const WORDS: usize = 7;
+}
+
+impl repr::StreamCfg {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &StreamCfg) -> Self {
+        let mut words = [0u64; 7];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> StreamCfg {
+        <StreamCfg as Abi>::get(vesper_port_abi::mirror_words(self))
     }
 }
 
@@ -2005,6 +2451,7 @@ const _: () = assert!(<(u64, u64) as Abi>::WORDS == 2);
 const _: () = assert!(<AckErr as Abi>::WORDS == 2);
 const _: () = assert!(<AckOut as Abi>::WORDS == 11);
 const _: () = assert!(<AckRange as Abi>::WORDS == 2);
+const _: () = assert!(<CfgErr as Abi>::WORDS == 1);
 const _: () = assert!(<FrameAt as Abi>::WORDS == 13);
 const _: () = assert!(<FrameErr as Abi>::WORDS == 3);
 const _: () = assert!(<FrameW as Abi>::WORDS == 12);
@@ -2014,6 +2461,8 @@ const _: () = assert!(<Option<WireStep> as Abi>::WORDS == 4);
 const _: () = assert!(<Option<u32> as Abi>::WORDS == 2);
 const _: () = assert!(<Option<u64> as Abi>::WORDS == 2);
 const _: () = assert!(<Parsed as Abi>::WORDS == 14);
+const _: () = assert!(<PeerErr as Abi>::WORDS == 1);
+const _: () = assert!(<PeerParams as Abi>::WORDS == 6);
 const _: () = assert!(<PktType as Abi>::WORDS == 1);
 const _: () = assert!(<PlainErr as Abi>::WORDS == 2);
 const _: () = assert!(<PlainOut as Abi>::WORDS == 3);
@@ -2026,11 +2475,17 @@ const _: () = assert!(<RecEvent as Abi>::WORDS == 5);
 const _: () = assert!(<RecSpace as Abi>::WORDS == 13);
 const _: () = assert!(<RecState as Abi>::WORDS == 17);
 const _: () = assert!(<Received as Abi>::WORDS == 2);
+const _: () = assert!(<RecvErr as Abi>::WORDS == 1);
+const _: () = assert!(<RecvFlags as Abi>::WORDS == 5);
 const _: () = assert!(<RecvSt as Abi>::WORDS == 4);
+const _: () = assert!(<RecvState as Abi>::WORDS == 1);
 const _: () = assert!(<Rtt as Abi>::WORDS == 5);
 const _: () = assert!(<RxState as Abi>::WORDS == 15);
+const _: () = assert!(<SendFlags as Abi>::WORDS == 7);
 const _: () = assert!(<SendSt as Abi>::WORDS == 5);
+const _: () = assert!(<SendState as Abi>::WORDS == 1);
 const _: () = assert!(<Sp as Abi>::WORDS == 2);
+const _: () = assert!(<StreamCfg as Abi>::WORDS == 7);
 const _: () = assert!(<TimeoutOut as Abi>::WORDS == 5);
 const _: () = assert!(<TokenOpened as Abi>::WORDS == 2);
 const _: () = assert!(<Unprot as Abi>::WORDS == 8);
@@ -2106,6 +2561,9 @@ unsafe extern "C" {
     fn vesper_warp_recv_buf_new(result: *mut u64, cap: i64) -> i64;
     fn vesper_warp_recv_buf_read(s: *mut u64, data: *mut u64, have: *mut u64, out: *mut u64) -> i64;
     fn vesper_warp_recv_buf_reset_for_reuse(s: *mut u64, have: *mut u64) -> i64;
+    fn vesper_warp_recv_stream_check_data(off: i64, len: i64, fin: i64, f: *mut u64, highest: i64, max_data: i64, fail: *mut u64) -> i64;
+    fn vesper_warp_recv_stream_check_reset(final_size: i64, f: *mut u64, highest: i64, max_data: i64, fail: *mut u64) -> i64;
+    fn vesper_warp_recv_stream_state(result: *mut u64, f: *mut u64, s: *mut u64) -> i64;
     fn vesper_warp_reset_token(key: *mut u64, cid: *mut u64, out: *mut u64) -> i64;
     fn vesper_warp_reset_token_eq(ours: *mut u64, theirs: *mut u64) -> i64;
     fn vesper_warp_send_buf_copy_out(data: *mut u64, off: i64, out: *mut u64) -> i64;
@@ -2118,6 +2576,13 @@ unsafe extern "C" {
     fn vesper_warp_send_buf_reset_for_reuse(s: *mut u64, acked: *mut u64, lost: *mut u64) -> i64;
     fn vesper_warp_send_buf_take_new(result: *mut u64, s: *mut u64, max: i64) -> i64;
     fn vesper_warp_send_buf_write(s: *mut u64, data: *mut u64, src: *mut u64) -> i64;
+    fn vesper_warp_send_stream_credit(max_data: i64, s: *mut u64) -> i64;
+    fn vesper_warp_send_stream_fin_due(f: *mut u64, s: *mut u64) -> i64;
+    fn vesper_warp_send_stream_state(result: *mut u64, f: *mut u64, s: *mut u64) -> i64;
+    fn vesper_warp_stream_config_check(c: *mut u64, min_tracked_frames: i64, fail: *mut u64) -> i64;
+    fn vesper_warp_stream_peer_limits_check(p: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_warp_stream_peer_raise_check(old: *mut u64, new: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_warp_stream_send_credit(p: *mut u64, local: i64, uni: i64) -> i64;
     fn vesper_warp_token_open(result: *mut u64, token: *mut u64, addr: *mut u64, now_ns: i64, retry_lifetime_ns: i64, new_lifetime_ns: i64, odcid: *mut u64) -> i64;
     fn vesper_warp_token_seal(kind: i64, odcid: *mut u64, addr: *mut u64, now_ns: i64, out: *mut u64) -> i64;
     fn vesper_warp_varint_decode(result: *mut u64, buf: *mut u64, fail: *mut u64) -> i64;
@@ -2838,6 +3303,44 @@ pub fn recv_buf_reset_for_reuse(s: &mut repr::RecvSt, have: &mut [u64]) -> () {
     { let _ = raw; }
 }
 
+/// Calls `recv_stream_check_data` of the Vesper library `warp` (`vesper_warp_recv_stream_check_data`).
+pub fn recv_stream_check_data(off: u64, len: u64, fin: bool, f: &repr::RecvFlags, highest: u64, max_data: u64) -> Result<u64, RecvErr> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_warp_recv_stream_check_data` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_recv_stream_check_data(off as i64, len as i64, fin as i64, (f as *const repr::RecvFlags).cast_mut().cast::<u64>(), highest as i64, max_data as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw as u64),
+        1 => Err(<RecvErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_warp_recv_stream_check_data"),
+    }
+}
+
+/// Calls `recv_stream_check_reset` of the Vesper library `warp` (`vesper_warp_recv_stream_check_reset`).
+pub fn recv_stream_check_reset(final_size: u64, f: &repr::RecvFlags, highest: u64, max_data: u64) -> Result<(), RecvErr> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_warp_recv_stream_check_reset` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_recv_stream_check_reset(final_size as i64, (f as *const repr::RecvFlags).cast_mut().cast::<u64>(), highest as i64, max_data as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<RecvErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_warp_recv_stream_check_reset"),
+    }
+}
+
+/// Calls `recv_stream_state` of the Vesper library `warp` (`vesper_warp_recv_stream_state`).
+pub fn recv_stream_state(f: &repr::RecvFlags, s: &repr::RecvSt) -> RecvState {
+    let mut result = [0u64; 1];
+    // SAFETY: `vesper_warp_recv_stream_state` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_recv_stream_state(result.as_mut_ptr(), (f as *const repr::RecvFlags).cast_mut().cast::<u64>(), (s as *const repr::RecvSt).cast_mut().cast::<u64>()) };
+    <RecvState as Abi>::get(&result[0..])
+}
+
 /// Calls `reset_token` of the Vesper library `warp` (`vesper_warp_reset_token`).
 pub fn reset_token(key: &[u8], cid: &[u8], out: &mut [u8]) -> () {
     // Keep the crate's `WarpKeys` symbols linked: the Vesper object calls them.
@@ -2948,6 +3451,85 @@ pub fn send_buf_write(s: &mut repr::SendSt, data: &mut [u8], src: &[u8]) -> u64 
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(data, |view_data| vesper_port_abi::with_slice(src, |view_src| unsafe { vesper_warp_send_buf_write((s as *mut repr::SendSt).cast::<u64>(), view_data, view_src) }));
+    raw as u64
+}
+
+/// Calls `send_stream_credit` of the Vesper library `warp` (`vesper_warp_send_stream_credit`).
+pub fn send_stream_credit(max_data: u64, s: &repr::SendSt) -> u64 {
+    // SAFETY: `vesper_warp_send_stream_credit` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_send_stream_credit(max_data as i64, (s as *const repr::SendSt).cast_mut().cast::<u64>()) };
+    raw as u64
+}
+
+/// Calls `send_stream_fin_due` of the Vesper library `warp` (`vesper_warp_send_stream_fin_due`).
+pub fn send_stream_fin_due(f: &repr::SendFlags, s: &repr::SendSt) -> bool {
+    // SAFETY: `vesper_warp_send_stream_fin_due` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_send_stream_fin_due((f as *const repr::SendFlags).cast_mut().cast::<u64>(), (s as *const repr::SendSt).cast_mut().cast::<u64>()) };
+    raw != 0
+}
+
+/// Calls `send_stream_state` of the Vesper library `warp` (`vesper_warp_send_stream_state`).
+pub fn send_stream_state(f: &repr::SendFlags, s: &repr::SendSt) -> SendState {
+    let mut result = [0u64; 1];
+    // SAFETY: `vesper_warp_send_stream_state` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_send_stream_state(result.as_mut_ptr(), (f as *const repr::SendFlags).cast_mut().cast::<u64>(), (s as *const repr::SendSt).cast_mut().cast::<u64>()) };
+    <SendState as Abi>::get(&result[0..])
+}
+
+/// Calls `stream_config_check` of the Vesper library `warp` (`vesper_warp_stream_config_check`).
+pub fn stream_config_check(c: &repr::StreamCfg, min_tracked_frames: u64) -> Result<(), CfgErr> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_warp_stream_config_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_stream_config_check((c as *const repr::StreamCfg).cast_mut().cast::<u64>(), min_tracked_frames as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<CfgErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_warp_stream_config_check"),
+    }
+}
+
+/// Calls `stream_peer_limits_check` of the Vesper library `warp` (`vesper_warp_stream_peer_limits_check`).
+pub fn stream_peer_limits_check(p: &repr::PeerParams) -> Result<(), PeerErr> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_warp_stream_peer_limits_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_stream_peer_limits_check((p as *const repr::PeerParams).cast_mut().cast::<u64>(), fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<PeerErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_warp_stream_peer_limits_check"),
+    }
+}
+
+/// Calls `stream_peer_raise_check` of the Vesper library `warp` (`vesper_warp_stream_peer_raise_check`).
+pub fn stream_peer_raise_check(old: &repr::PeerParams, new: &repr::PeerParams) -> Result<(), PeerErr> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_warp_stream_peer_raise_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_stream_peer_raise_check((old as *const repr::PeerParams).cast_mut().cast::<u64>(), (new as *const repr::PeerParams).cast_mut().cast::<u64>(), fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<PeerErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_warp_stream_peer_raise_check"),
+    }
+}
+
+/// Calls `stream_send_credit` of the Vesper library `warp` (`vesper_warp_stream_send_credit`).
+pub fn stream_send_credit(p: &repr::PeerParams, local: bool, uni: bool) -> u64 {
+    // SAFETY: `vesper_warp_stream_send_credit` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_stream_send_credit((p as *const repr::PeerParams).cast_mut().cast::<u64>(), local as i64, uni as i64) };
     raw as u64
 }
 

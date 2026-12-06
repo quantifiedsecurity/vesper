@@ -34,8 +34,12 @@
 
 use std::collections::VecDeque;
 
+use vesper_port_abi::Word;
+
 use crate::frame::{self, Frame};
 use crate::header::MAX_CID_LEN;
+use crate::ported::binding::repr;
+use crate::ported::stream as imp;
 use crate::{PN_SPACES, PnSpace, TransportErrorCode, varint};
 
 /// A peer protocol violation, for CONNECTION_CLOSE.
@@ -156,11 +160,6 @@ impl Default for StreamConfig {
     }
 }
 
-/// Smallest CRYPTO buffer (RFC 9000 §7.5).
-const MIN_CRYPTO_BUFFER: u32 = 4096;
-/// Most concurrent streams per direction, both kinds together.
-const MAX_CONCURRENT_STREAMS: u64 = 1 << 16;
-
 impl StreamConfig {
     /// The transport parameters this configuration advertises.
     pub const fn local_params(&self) -> PeerParams {
@@ -176,25 +175,7 @@ impl StreamConfig {
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.stream_window == 0 || self.send_buffer == 0 {
-            return Err("stream buffers must be non-empty");
-        }
-        if self.crypto_buffer < MIN_CRYPTO_BUFFER {
-            return Err("crypto_buffer must be at least 4096 bytes (RFC 9000 §7.5)");
-        }
-        if self.max_streams_bidi > frame::MAX_STREAM_COUNT
-            || self.max_streams_uni > frame::MAX_STREAM_COUNT
-            || self.conn_window > varint::MAX
-        {
-            return Err("stream limits out of range");
-        }
-        if self.max_streams_bidi.saturating_add(self.max_streams_uni) > MAX_CONCURRENT_STREAMS {
-            return Err("at most 65536 concurrent streams per direction");
-        }
-        if self.tracked_frames < MAX_FRAMES_PER_PACKET {
-            return Err("tracked_frames must hold at least one packet's frames");
-        }
-        Ok(())
+        imp::config_check(self)
     }
 }
 
@@ -266,22 +247,20 @@ impl SendStream {
             want_writable: false,
         }
     }
-    pub fn state(&self) -> SendState {
-        if self.reset.is_some() {
-            if self.reset_acked {
-                SendState::ResetRecvd
-            } else {
-                SendState::ResetSent
-            }
-        } else if self.fin_acked && Some(self.buf.acked_prefix()) == self.fin {
-            SendState::DataRecvd
-        } else if self.fin_sent && Some(self.buf.sent_offset()) == self.fin {
-            SendState::DataSent
-        } else if self.buf.sent_offset() > 0 || self.fin_sent {
-            SendState::Send
-        } else {
-            SendState::Ready
+    /// The FIN and reset flags the Vesper state machine reads.
+    fn flags(&self) -> repr::SendFlags {
+        repr::SendFlags {
+            has_fin: Word::new(self.fin.is_some()),
+            fin: self.fin.unwrap_or(0),
+            fin_sent: Word::new(self.fin_sent),
+            fin_pending: Word::new(self.fin_pending),
+            fin_acked: Word::new(self.fin_acked),
+            reset: Word::new(self.reset.is_some()),
+            reset_acked: Word::new(self.reset_acked),
         }
+    }
+    pub fn state(&self) -> SendState {
+        imp::send_state(&self.flags(), &self.buf)
     }
     pub const fn buffer(&self) -> &SendBuf {
         &self.buf
@@ -295,14 +274,10 @@ impl SendStream {
     }
     /// New bytes sendable under the stream credit.
     fn credit(&self) -> u64 {
-        self.max_data
-            .min(self.buf.written())
-            .saturating_sub(self.buf.sent_offset())
+        imp::send_credit(self.max_data, &self.buf)
     }
     fn fin_due(&self) -> bool {
-        self.reset.is_none()
-            && self.fin == Some(self.buf.sent_offset())
-            && (!self.fin_sent || self.fin_pending)
+        imp::send_fin_due(&self.flags(), &self.buf)
     }
     fn has_data(&self, conn_credit: u64) -> bool {
         self.reset.is_none()
@@ -353,24 +328,19 @@ impl RecvStream {
             readable_signalled: false,
         }
     }
-    pub fn state(&self) -> RecvState {
-        if self.reset.is_some() {
-            if self.reset_read {
-                RecvState::ResetRead
-            } else {
-                RecvState::ResetRecvd
-            }
-        } else if self.all_read {
-            RecvState::DataRead
-        } else if let Some(f) = self.final_size {
-            if self.buf.contiguous() == f {
-                RecvState::DataRecvd
-            } else {
-                RecvState::SizeKnown
-            }
-        } else {
-            RecvState::Recv
+    /// The final size and reset flags the Vesper state machine and checks
+    /// read.
+    fn flags(&self) -> repr::RecvFlags {
+        repr::RecvFlags {
+            has_final_size: Word::new(self.final_size.is_some()),
+            final_size: self.final_size.unwrap_or(0),
+            reset: Word::new(self.reset.is_some()),
+            reset_read: Word::new(self.reset_read),
+            all_read: Word::new(self.all_read),
         }
+    }
+    pub fn state(&self) -> RecvState {
+        imp::recv_state(&self.flags(), &self.buf)
     }
     pub const fn buffer(&self) -> &RecvBuf {
         &self.buf
@@ -396,21 +366,15 @@ impl RecvStream {
     /// A STREAM frame; returns the increase of the highest received offset
     /// (connection flow control counts it).
     fn on_data(&mut self, off: u64, data: &[u8], fin: bool) -> Result<u64, TransportErrorCode> {
-        let end = off
-            .checked_add(data.len() as u64)
-            .ok_or(TransportErrorCode::FrameEncodingError)?;
-        if let Some(f) = self.final_size
-            && (end > f || (fin && end != f))
-        {
-            return Err(TransportErrorCode::FinalSizeError);
-        }
         let before = self.highest();
-        if fin && end < before {
-            return Err(TransportErrorCode::FinalSizeError);
-        }
-        if end > self.max_data {
-            return Err(TransportErrorCode::FlowControlError);
-        }
+        let end = imp::recv_check_data(
+            off,
+            data.len() as u64,
+            fin,
+            &self.flags(),
+            before,
+            self.max_data,
+        )?;
         if self.reset.is_some() {
             return Ok(0);
         }
@@ -432,12 +396,7 @@ impl RecvStream {
         final_size: u64,
     ) -> Result<(u64, u64), TransportErrorCode> {
         let before = self.highest();
-        if self.final_size.is_some_and(|f| f != final_size) || final_size < before {
-            return Err(TransportErrorCode::FinalSizeError);
-        }
-        if final_size > self.max_data {
-            return Err(TransportErrorCode::FlowControlError);
-        }
+        imp::recv_check_reset(final_size, &self.flags(), before, self.max_data)?;
         // Already have everything (or reset): RFC 9000 §3.2 allows ignoring it.
         if self.reset.is_some()
             || matches!(self.state(), RecvState::DataRecvd | RecvState::DataRead)
@@ -939,11 +898,7 @@ impl StreamSet {
         let local = self.is_local(id);
         let uni = is_uni(id);
         let send = if !uni || local {
-            let credit = match (local, uni) {
-                (true, false) => self.peer.initial_max_stream_data_bidi_remote,
-                (true, true) => self.peer.initial_max_stream_data_uni,
-                (false, _) => self.peer.initial_max_stream_data_bidi_local,
-            };
+            let credit = imp::send_credit_for(&self.peer, local, uni);
             Some(SendStream::new(self.take_send_buf(), credit))
         } else {
             None
@@ -1051,11 +1006,7 @@ impl StreamSet {
     /// real transport parameters. CRYPTO buffers and HANDSHAKE_DONE state
     /// are kept.
     pub fn reset_streams(&mut self, peer: PeerParams) -> Result<(), &'static str> {
-        if peer.initial_max_streams_bidi > frame::MAX_STREAM_COUNT
-            || peer.initial_max_streams_uni > frame::MAX_STREAM_COUNT
-        {
-            return Err("peer stream limits out of range");
-        }
+        imp::peer_limits_check(&peer)?;
         for s in self.streams.drain(..) {
             if let Some(mut t) = s.send {
                 t.buf.reset_for_reuse();
@@ -1094,21 +1045,7 @@ impl StreamSet {
     /// the remembered ones, which they may not reduce (RFC 9000 §7.4.1).
     /// Credit only grows, for open streams too.
     pub fn raise_peer_params(&mut self, peer: PeerParams) -> Result<(), &'static str> {
-        let old = self.peer;
-        if peer.initial_max_data < old.initial_max_data
-            || peer.initial_max_stream_data_bidi_local < old.initial_max_stream_data_bidi_local
-            || peer.initial_max_stream_data_bidi_remote < old.initial_max_stream_data_bidi_remote
-            || peer.initial_max_stream_data_uni < old.initial_max_stream_data_uni
-            || peer.initial_max_streams_bidi < old.initial_max_streams_bidi
-            || peer.initial_max_streams_uni < old.initial_max_streams_uni
-        {
-            return Err("the server reduced a remembered transport parameter");
-        }
-        if peer.initial_max_streams_bidi > frame::MAX_STREAM_COUNT
-            || peer.initial_max_streams_uni > frame::MAX_STREAM_COUNT
-        {
-            return Err("peer stream limits out of range");
-        }
+        imp::peer_raise_check(&self.peer, &peer)?;
         self.peer = peer;
         self.peer_max_streams[BIDI] =
             self.peer_max_streams[BIDI].max(peer.initial_max_streams_bidi);
@@ -1117,11 +1054,7 @@ impl StreamSet {
         let role_bit = self.role.initiator_bit();
         for s in &mut self.streams {
             let local = s.id & STREAM_ID_INITIATOR_BIT == role_bit;
-            let credit = match (local, is_uni(s.id)) {
-                (true, false) => peer.initial_max_stream_data_bidi_remote,
-                (true, true) => peer.initial_max_stream_data_uni,
-                (false, _) => peer.initial_max_stream_data_bidi_local,
-            };
+            let credit = imp::send_credit_for(&peer, local, is_uni(s.id));
             if let Some(t) = s.send.as_mut() {
                 t.max_data = t.max_data.max(credit);
             }
@@ -1488,11 +1421,7 @@ impl StreamSet {
     /// once a stream exists, since per-stream credit was already taken
     /// from the old values.
     pub fn set_peer_params(&mut self, peer: PeerParams) -> Result<(), &'static str> {
-        if peer.initial_max_streams_bidi > frame::MAX_STREAM_COUNT
-            || peer.initial_max_streams_uni > frame::MAX_STREAM_COUNT
-        {
-            return Err("peer stream limits out of range");
-        }
+        imp::peer_limits_check(&peer)?;
         if !self.streams.is_empty()
             || self.local_opened != [0; STREAM_KINDS]
             || self.remote_opened != [0; STREAM_KINDS]

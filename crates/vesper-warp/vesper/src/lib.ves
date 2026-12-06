@@ -20,7 +20,8 @@
 // (frame.rs), received-packet tracking (ack.rs), loss recovery
 // (recovery.rs) and the stream byte buffers (stream.rs); part 2: the
 // keyed tokens of lifecycle.rs and the 1-RTT packet assembly of
-// endpoint.rs (packet.ves; the endpoint driver stays Rust). AES-256-GCM,
+// endpoint.rs (packet.ves; the endpoint driver stays Rust); part 3: the
+// stream state machines and stream-layer checks of stream.rs. AES-256-GCM,
 // HMAC-SHA-256 and the CSPRNG stay Rust, behind the `.vsys` library `WarpKeys` above, which the
 // wrapper (src/ported/lifecycle.rs) provides.
 //
@@ -39,8 +40,10 @@ use self::ack::{
     rx_ack_delay, rx_check, rx_new, rx_on_ack_of_ack, rx_on_ack_sent, rx_on_packet_received
 };
 use self::stream::{
-    rb_insert, rb_new, rb_read, rb_reset_for_reuse, sb_copy_out, sb_discard, sb_free_space, sb_new,
-    sb_next_lost, sb_on_ack, sb_on_lost, sb_reset_for_reuse, sb_take_new, sb_write
+    rb_insert, rb_new, rb_read, rb_reset_for_reuse, rs_check_data, rs_check_reset, rs_state,
+    sb_copy_out, sb_discard, sb_free_space, sb_new, sb_next_lost, sb_on_ack, sb_on_lost,
+    sb_reset_for_reuse, sb_take_new, sb_write, ss_credit, ss_fin_due, ss_state, st_config_check,
+    st_peer_limits_check, st_peer_raise_check, st_send_credit
 };
 use self::recovery::{
     rec_ack_delay_ns, rec_clear_space, rec_new, rec_on_ack_received, rec_on_packet_sent,
@@ -899,6 +902,91 @@ pub copy struct LostRange {
     len: u64
 }
 
+// `stream::SendState`: the RFC 9000 §3.1 sending-part states.
+pub copy enum SendState {
+    Ready,
+    Send,
+    DataSent,
+    DataRecvd,
+    ResetSent,
+    ResetRecvd
+}
+
+// `stream::RecvState`: the RFC 9000 §3.2 receiving-part states.
+pub copy enum RecvState {
+    Recv,
+    SizeKnown,
+    DataRecvd,
+    DataRead,
+    ResetRecvd,
+    ResetRead
+}
+
+// A `SendStream`'s FIN and reset flags, the FIN offset as a flag and a
+// word (the reset's error code and final size stay Rust).
+pub copy struct SendFlags {
+    has_fin: bool,
+    fin: u64,
+    fin_sent: bool,
+    fin_pending: bool,
+    fin_acked: bool,
+    reset: bool,
+    reset_acked: bool
+}
+
+// A `RecvStream`'s final size (a flag and a word) and reset flags.
+pub copy struct RecvFlags {
+    has_final_size: bool,
+    final_size: u64,
+    reset: bool,
+    reset_read: bool,
+    all_read: bool
+}
+
+// The `TransportErrorCode`s a receiving part raises.
+pub copy enum RecvErr {
+    FrameEncoding,
+    FinalSize,
+    FlowControl
+}
+
+// `stream::StreamConfig`'s checked limits (`tracked_frames` as u64; the
+// event queue's capacity is not checked).
+pub copy struct StreamCfg {
+    max_streams_bidi: u64,
+    max_streams_uni: u64,
+    stream_window: u32,
+    send_buffer: u32,
+    conn_window: u64,
+    crypto_buffer: u32,
+    tracked_frames: u64
+}
+
+// Why `StreamConfig::validate` refuses a configuration.
+pub copy enum CfgErr {
+    EmptyBuffers,
+    CryptoBufferTooSmall,
+    LimitsOutOfRange,
+    TooManyStreams,
+    TooFewTrackedFrames
+}
+
+// `stream::PeerParams`.
+pub copy struct PeerParams {
+    initial_max_data: u64,
+    initial_max_stream_data_bidi_local: u64,
+    initial_max_stream_data_bidi_remote: u64,
+    initial_max_stream_data_uni: u64,
+    initial_max_streams_bidi: u64,
+    initial_max_streams_uni: u64
+}
+
+// Why `StreamSet` refuses the peer's transport parameters.
+pub copy enum PeerErr {
+    Reduced,
+    LimitsOutOfRange
+}
+
 pub fn send_buf_new(cap: u64) -> SendSt {
     sb_new(cap)
 }
@@ -976,6 +1064,62 @@ pub fn recv_buf_read(
 
 pub fn recv_buf_reset_for_reuse(inout s: RecvSt, inout have: Slice[u64]) {
     rb_reset_for_reuse(inout s, inout have)
+}
+
+// ---------------------------------------------------------------------------
+// stream.rs: the §3 stream state machines and the stream layer's checks
+// (`StreamSet` itself stays Rust).
+
+pub fn send_stream_state(f: SendFlags, in s: SendSt) -> SendState {
+    ss_state(f, in s)
+}
+
+pub fn send_stream_credit(max_data: u64, in s: SendSt) -> u64 {
+    ss_credit(max_data, in s)
+}
+
+pub fn send_stream_fin_due(f: SendFlags, in s: SendSt) -> bool {
+    ss_fin_due(f, in s)
+}
+
+pub fn recv_stream_state(f: RecvFlags, in s: RecvSt) -> RecvState {
+    rs_state(f, in s)
+}
+
+pub fn recv_stream_check_data(
+    off: u64,
+    len: u64,
+    fin: bool,
+    f: RecvFlags,
+    highest: u64,
+    max_data: u64
+) -> u64 eff [Fail[RecvErr]] {
+    rs_check_data(off, len, fin, f, highest, max_data)
+}
+
+pub fn recv_stream_check_reset(
+    final_size: u64,
+    f: RecvFlags,
+    highest: u64,
+    max_data: u64
+) eff [Fail[RecvErr]] {
+    rs_check_reset(final_size, f, highest, max_data)
+}
+
+pub fn stream_config_check(c: StreamCfg, min_tracked_frames: u64) eff [Fail[CfgErr]] {
+    st_config_check(c, min_tracked_frames)
+}
+
+pub fn stream_peer_limits_check(p: PeerParams) eff [Fail[PeerErr]] {
+    st_peer_limits_check(p)
+}
+
+pub fn stream_peer_raise_check(old: PeerParams, new: PeerParams) eff [Fail[PeerErr]] {
+    st_peer_raise_check(old, new)
+}
+
+pub fn stream_send_credit(p: PeerParams, local: bool, uni: bool) -> u64 {
+    st_send_credit(p, local, uni)
 }
 
 // ---------------------------------------------------------------------------

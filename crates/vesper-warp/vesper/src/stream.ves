@@ -1,10 +1,16 @@
 // Module stream of @vesper/warp (see lib.ves): the stream byte buffers of
-// stream.rs. `SendBuf` and `RecvBuf` keep their bytes in a fixed ring and
-// per-byte bitmaps (`Bits`: one bit per ring byte, `cap` bits in words of
-// 64), which the Rust wrapper owns and lends; `SendSt` and `RecvSt` hold
-// the offsets. The stream state machines and `StreamSet` stay Rust.
-use self::{LostRange, RecvSt, SendSt};
-use self::varint::{sat_add};
+// stream.rs, the RFC 9000 §3 stream state machines, and the stream layer's
+// receive, configuration and transport-parameter checks. `SendBuf` and
+// `RecvBuf` keep their bytes in a fixed ring and per-byte bitmaps (`Bits`:
+// one bit per ring byte, `cap` bits in words of 64), which the Rust wrapper
+// owns and lends; `SendSt` and `RecvSt` hold the offsets. `StreamSet`'s
+// bookkeeping (stream table, frame records, scheduling) stays Rust.
+use self::{
+    CfgErr, LostRange, PeerErr, PeerParams, RecvErr, RecvFlags, RecvSt, RecvState, SendFlags,
+    SendSt, SendState, StreamCfg
+};
+use self::frame::{max_stream_count};
+use self::varint::{sat_add, vi_max};
 
 fn u64_max() -> u64 {
     18446744073709551615
@@ -291,4 +297,176 @@ pub fn rb_reset_for_reuse(inout s: RecvSt, inout have: Slice[u64]) {
     s.read = 0;
     s.contig = 0;
     s.highest = 0;
+}
+
+// ---------------------------------------------------------------------------
+// Stream state machines (RFC 9000 §3)
+
+// `SendStream::state` (§3.1): a reset wins; otherwise the FIN's progress
+// (sent, then acknowledged up to it), and any byte or FIN sent at all.
+pub fn ss_state(f: SendFlags, in s: SendSt) -> SendState {
+    if f.reset {
+        if f.reset_acked {
+            return SendState::ResetRecvd;
+        }
+        return SendState::ResetSent;
+    }
+    if f.fin_acked && f.has_fin && s.base == f.fin {
+        return SendState::DataRecvd;
+    }
+    if f.fin_sent && f.has_fin && s.next == f.fin {
+        return SendState::DataSent;
+    }
+    if s.next > 0 || f.fin_sent {
+        return SendState::Send;
+    }
+    SendState::Ready
+}
+
+// `SendStream::credit`: new bytes sendable under the peer's
+// MAX_STREAM_DATA `max_data`.
+pub fn ss_credit(max_data: u64, in s: SendSt) -> u64 {
+    let limit = min64(max_data, s.end);
+    if limit > s.next {
+        wrapping_sub(limit, s.next)
+    } else {
+        0
+    }
+}
+
+// `SendStream::fin_due`: everything before the FIN was sent, and the FIN
+// was never sent or was lost.
+pub fn ss_fin_due(f: SendFlags, in s: SendSt) -> bool {
+    !f.reset && f.has_fin && f.fin == s.next && (!f.fin_sent || f.fin_pending)
+}
+
+// `RecvStream::state` (§3.2).
+pub fn rs_state(f: RecvFlags, in s: RecvSt) -> RecvState {
+    if f.reset {
+        if f.reset_read {
+            return RecvState::ResetRead;
+        }
+        return RecvState::ResetRecvd;
+    }
+    if f.all_read {
+        return RecvState::DataRead;
+    }
+    if f.has_final_size {
+        if s.contig == f.final_size {
+            return RecvState::DataRecvd;
+        }
+        return RecvState::SizeKnown;
+    }
+    RecvState::Recv
+}
+
+// `RecvStream::on_data`'s checks of a STREAM frame of `len` bytes at
+// `off` against the known final size, the highest offset counted against
+// flow control (`highest`) and the MAX_STREAM_DATA we advertised
+// (`max_data`); returns the frame's end offset.
+pub fn rs_check_data(
+    off: u64,
+    len: u64,
+    fin: bool,
+    f: RecvFlags,
+    highest: u64,
+    max_data: u64
+) -> u64 eff [Fail[RecvErr]] {
+    let end = wrapping_add(off, len);
+    if end < off {
+        Fail::raise(RecvErr::FrameEncoding);
+    }
+    if f.has_final_size && (end > f.final_size || (fin && end != f.final_size)) {
+        Fail::raise(RecvErr::FinalSize);
+    }
+    if fin && end < highest {
+        Fail::raise(RecvErr::FinalSize);
+    }
+    if end > max_data {
+        Fail::raise(RecvErr::FlowControl);
+    }
+    end
+}
+
+// `RecvStream::on_reset`'s checks of a RESET_STREAM's `final_size`.
+pub fn rs_check_reset(
+    final_size: u64,
+    f: RecvFlags,
+    highest: u64,
+    max_data: u64
+) eff [Fail[RecvErr]] {
+    if (f.has_final_size && f.final_size != final_size) || final_size < highest {
+        Fail::raise(RecvErr::FinalSize);
+    }
+    if final_size > max_data {
+        Fail::raise(RecvErr::FlowControl);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stream-layer limits
+
+// Smallest CRYPTO buffer (RFC 9000 §7.5).
+const MIN_CRYPTO_BUFFER: u32 = 4096;
+// Most concurrent streams per direction, both kinds together.
+const MAX_CONCURRENT_STREAMS: u64 = 65536;
+
+// `StreamConfig::validate`. `min_tracked_frames` is one packet's frames
+// (`MAX_FRAMES_PER_PACKET`, which sizes a Rust array).
+pub fn st_config_check(c: StreamCfg, min_tracked_frames: u64) eff [Fail[CfgErr]] {
+    if c.stream_window == 0 || c.send_buffer == 0 {
+        Fail::raise(CfgErr::EmptyBuffers);
+    }
+    if c.crypto_buffer < MIN_CRYPTO_BUFFER {
+        Fail::raise(CfgErr::CryptoBufferTooSmall);
+    }
+    if c.max_streams_bidi > max_stream_count()
+        || c.max_streams_uni > max_stream_count()
+        || c.conn_window > vi_max()
+    {
+        Fail::raise(CfgErr::LimitsOutOfRange);
+    }
+    if sat_add(c.max_streams_bidi, c.max_streams_uni) > MAX_CONCURRENT_STREAMS {
+        Fail::raise(CfgErr::TooManyStreams);
+    }
+    if c.tracked_frames < min_tracked_frames {
+        Fail::raise(CfgErr::TooFewTrackedFrames);
+    }
+}
+
+// The peer's stream limits must fit a MAX_STREAMS frame (RFC 9000 §4.6).
+pub fn st_peer_limits_check(p: PeerParams) eff [Fail[PeerErr]] {
+    if p.initial_max_streams_bidi > max_stream_count()
+        || p.initial_max_streams_uni > max_stream_count()
+    {
+        Fail::raise(PeerErr::LimitsOutOfRange);
+    }
+}
+
+// 0-RTT accepted: the server's parameters may not reduce the remembered
+// ones (RFC 9000 §7.4.1), and must be in range.
+pub fn st_peer_raise_check(old: PeerParams, new: PeerParams) eff [Fail[PeerErr]] {
+    if new.initial_max_data < old.initial_max_data
+        || new.initial_max_stream_data_bidi_local < old.initial_max_stream_data_bidi_local
+        || new.initial_max_stream_data_bidi_remote < old.initial_max_stream_data_bidi_remote
+        || new.initial_max_stream_data_uni < old.initial_max_stream_data_uni
+        || new.initial_max_streams_bidi < old.initial_max_streams_bidi
+        || new.initial_max_streams_uni < old.initial_max_streams_uni
+    {
+        Fail::raise(PeerErr::Reduced);
+    }
+    st_peer_limits_check(new);
+}
+
+// The peer's initial credit for a stream's sending part (RFC 9000
+// §18.2): its bidi-remote or uni limit for streams we opened, its
+// bidi-local limit for bidirectional streams it opened.
+pub fn st_send_credit(p: PeerParams, local: bool, uni: bool) -> u64 {
+    if !local {
+        return p.initial_max_stream_data_bidi_local;
+    }
+    if uni {
+        return p.initial_max_stream_data_uni;
+    }
+    p.initial_max_stream_data_bidi_remote
 }

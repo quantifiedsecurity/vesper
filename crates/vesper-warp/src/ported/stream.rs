@@ -1,9 +1,15 @@
-//! [`crate::stream`]'s byte buffers forwarded to `vesper/src/stream.ves`.
-//! The wrapper owns each ring and its bitmaps (one bit per ring byte) and
-//! lends them; the offsets are the Vesper `SendSt` / `RecvSt` mirrors.
+//! [`crate::stream`]'s byte buffers, §3 state machines and stream-layer
+//! checks forwarded to `vesper/src/stream.ves`. The wrapper owns each ring
+//! and its bitmaps (one bit per ring byte) and lends them; the offsets are
+//! the Vesper `SendSt` / `RecvSt` mirrors.
 
 use super::binding::{self as b, repr};
-use crate::stream::WindowExceeded;
+use vesper_port_abi::Word;
+
+use crate::TransportErrorCode;
+use crate::stream::{
+    MAX_FRAMES_PER_PACKET, PeerParams, RecvState, SendState, StreamConfig, WindowExceeded,
+};
 
 /// Ring bytes one bitmap word covers.
 const BITS_PER_WORD: usize = u64::BITS as usize;
@@ -161,4 +167,129 @@ impl RecvBuf {
     pub(crate) fn reset_for_reuse(&mut self) {
         b::recv_buf_reset_for_reuse(&mut self.st, &mut self.have);
     }
+}
+
+// ---------------------------------------------------------------------------
+// The §3 state machines and stream-layer checks (`stream.ves`).
+
+/// [`SendStream::state`](crate::stream::SendStream::state) of a send half
+/// with these flags over `buf`.
+pub(crate) fn send_state(flags: &repr::SendFlags, buf: &SendBuf) -> SendState {
+    match b::send_stream_state(flags, &buf.st) {
+        b::SendState::Ready => SendState::Ready,
+        b::SendState::Send => SendState::Send,
+        b::SendState::DataSent => SendState::DataSent,
+        b::SendState::DataRecvd => SendState::DataRecvd,
+        b::SendState::ResetSent => SendState::ResetSent,
+        b::SendState::ResetRecvd => SendState::ResetRecvd,
+    }
+}
+
+/// New bytes of `buf` sendable under the peer's `max_data`.
+pub(crate) fn send_credit(max_data: u64, buf: &SendBuf) -> u64 {
+    b::send_stream_credit(max_data, &buf.st)
+}
+
+/// Whether the FIN of a send half with these flags is due.
+pub(crate) fn send_fin_due(flags: &repr::SendFlags, buf: &SendBuf) -> bool {
+    b::send_stream_fin_due(flags, &buf.st)
+}
+
+/// [`RecvStream::state`](crate::stream::RecvStream::state) of a receive
+/// half with these flags over `buf`.
+pub(crate) fn recv_state(flags: &repr::RecvFlags, buf: &RecvBuf) -> RecvState {
+    match b::recv_stream_state(flags, &buf.st) {
+        b::RecvState::Recv => RecvState::Recv,
+        b::RecvState::SizeKnown => RecvState::SizeKnown,
+        b::RecvState::DataRecvd => RecvState::DataRecvd,
+        b::RecvState::DataRead => RecvState::DataRead,
+        b::RecvState::ResetRecvd => RecvState::ResetRecvd,
+        b::RecvState::ResetRead => RecvState::ResetRead,
+    }
+}
+
+pub(crate) const fn recv_error(e: b::RecvErr) -> TransportErrorCode {
+    match e {
+        b::RecvErr::FrameEncoding => TransportErrorCode::FrameEncodingError,
+        b::RecvErr::FinalSize => TransportErrorCode::FinalSizeError,
+        b::RecvErr::FlowControl => TransportErrorCode::FlowControlError,
+    }
+}
+
+/// A STREAM frame's checks; its end offset.
+pub(crate) fn recv_check_data(
+    off: u64,
+    len: u64,
+    fin: bool,
+    flags: &repr::RecvFlags,
+    highest: u64,
+    max_data: u64,
+) -> Result<u64, TransportErrorCode> {
+    b::recv_stream_check_data(off, len, fin, flags, highest, max_data).map_err(recv_error)
+}
+
+/// A RESET_STREAM's final-size and flow-control checks.
+pub(crate) fn recv_check_reset(
+    final_size: u64,
+    flags: &repr::RecvFlags,
+    highest: u64,
+    max_data: u64,
+) -> Result<(), TransportErrorCode> {
+    b::recv_stream_check_reset(final_size, flags, highest, max_data).map_err(recv_error)
+}
+
+/// [`StreamConfig::validate`].
+pub(crate) fn config_check(cfg: &StreamConfig) -> Result<(), &'static str> {
+    let c = repr::StreamCfg {
+        max_streams_bidi: cfg.max_streams_bidi,
+        max_streams_uni: cfg.max_streams_uni,
+        stream_window: Word::new(cfg.stream_window),
+        send_buffer: Word::new(cfg.send_buffer),
+        conn_window: cfg.conn_window,
+        crypto_buffer: Word::new(cfg.crypto_buffer),
+        tracked_frames: cfg.tracked_frames as u64,
+    };
+    b::stream_config_check(&c, MAX_FRAMES_PER_PACKET as u64).map_err(|e| match e {
+        b::CfgErr::EmptyBuffers => "stream buffers must be non-empty",
+        b::CfgErr::CryptoBufferTooSmall => {
+            "crypto_buffer must be at least 4096 bytes (RFC 9000 §7.5)"
+        }
+        b::CfgErr::LimitsOutOfRange => "stream limits out of range",
+        b::CfgErr::TooManyStreams => "at most 65536 concurrent streams per direction",
+        b::CfgErr::TooFewTrackedFrames => "tracked_frames must hold at least one packet's frames",
+    })
+}
+
+const fn peer_params(p: &PeerParams) -> repr::PeerParams {
+    repr::PeerParams {
+        initial_max_data: p.initial_max_data,
+        initial_max_stream_data_bidi_local: p.initial_max_stream_data_bidi_local,
+        initial_max_stream_data_bidi_remote: p.initial_max_stream_data_bidi_remote,
+        initial_max_stream_data_uni: p.initial_max_stream_data_uni,
+        initial_max_streams_bidi: p.initial_max_streams_bidi,
+        initial_max_streams_uni: p.initial_max_streams_uni,
+    }
+}
+
+const fn peer_error(e: b::PeerErr) -> &'static str {
+    match e {
+        b::PeerErr::Reduced => "the server reduced a remembered transport parameter",
+        b::PeerErr::LimitsOutOfRange => "peer stream limits out of range",
+    }
+}
+
+/// The peer's stream limits fit a MAX_STREAMS frame.
+pub(crate) fn peer_limits_check(peer: &PeerParams) -> Result<(), &'static str> {
+    b::stream_peer_limits_check(&peer_params(peer)).map_err(peer_error)
+}
+
+/// 0-RTT accepted: `new` may not reduce `old` (RFC 9000 §7.4.1).
+pub(crate) fn peer_raise_check(old: &PeerParams, new: &PeerParams) -> Result<(), &'static str> {
+    b::stream_peer_raise_check(&peer_params(old), &peer_params(new)).map_err(peer_error)
+}
+
+/// The peer's initial credit for a send half: `local` when we opened the
+/// stream, `uni` when it is unidirectional.
+pub(crate) fn send_credit_for(peer: &PeerParams, local: bool, uni: bool) -> u64 {
+    b::stream_send_credit(&peer_params(peer), local, uni)
 }
