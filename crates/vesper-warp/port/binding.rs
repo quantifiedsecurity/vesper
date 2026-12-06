@@ -2507,6 +2507,7 @@ unsafe extern "C" {
     fn vesper_warp_cc_clock_advance(cur_ns: i64, now_ns: i64) -> i64;
     fn vesper_warp_cc_snapshots_len(has_state: *mut u64) -> i64;
     fn vesper_warp_cc_tcp_ack_step(packet_bytes: i64, snap_remaining: i64, out_step: *mut u64) -> i64;
+    fn vesper_warp_endpoint_challenge_pad(datagram_len: i64, min_initial_datagram: i64) -> i64;
     fn vesper_warp_endpoint_config_check(max_conns: i64, max_conns_limit: i64, max_tracked: i64, max_datagram: i64, frame_size: i64, headroom: i64) -> i64;
     fn vesper_warp_endpoint_idle_deadline(now_ns: i64, timeout_ns: i64, pto_base_ns: i64, pto_multiple: i64) -> i64;
     fn vesper_warp_endpoint_idle_timeout_ms(idle_timeout_ns: i64) -> i64;
@@ -2521,6 +2522,9 @@ unsafe extern "C" {
     fn vesper_warp_endpoint_negotiate_idle_timeout(ours_ns: i64, peer_idle_ms: i64) -> i64;
     fn vesper_warp_endpoint_negotiate_max_datagram(ours: i64, peer_max_udp_payload: i64, min_initial_datagram: i64) -> i64;
     fn vesper_warp_endpoint_new_cid_retire_check(seq: i64, retire_prior_to: i64, prev_retire_prior_to: i64) -> i64;
+    fn vesper_warp_endpoint_peer_migration_action(server: i64, has_from: i64, from_eq_remote: i64, has_remote: i64, migration: i64, port_only: i64, confirmed: i64, non_probing: i64, largest: i64, not_validated: i64) -> i64;
+    fn vesper_warp_endpoint_raw_stream_budget(app_out_len: i64, overhead: i64) -> i64;
+    fn vesper_warp_endpoint_should_probe_preferred(server: i64, has_local: i64, preferred_contains_local: i64, path_local_eq: i64, confirmed: i64, non_probing: i64, largest: i64, probe_local_eq: i64) -> i64;
     fn vesper_warp_endpoint_stateless_reset_first_byte(b: i64, fixed_bit: i64, header_form: i64) -> i64;
     fn vesper_warp_endpoint_stateless_reset_len(enabled: i64, dcid_len: i64, received_len: i64, min_len: i64, max_len: i64) -> i64;
     fn vesper_warp_frame_allowed(frame_type: i64, packet_type: *mut u64) -> i64;
@@ -2679,6 +2683,15 @@ pub fn cc_tcp_ack_step(packet_bytes: u32, snap_remaining: u32, out_step: &mut [u
     raw != 0
 }
 
+/// Calls `endpoint_challenge_pad` of the Vesper library `warp` (`vesper_warp_endpoint_challenge_pad`).
+pub fn endpoint_challenge_pad(datagram_len: u64, min_initial_datagram: u64) -> bool {
+    // SAFETY: `vesper_warp_endpoint_challenge_pad` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_endpoint_challenge_pad(datagram_len as i64, min_initial_datagram as i64) };
+    raw != 0
+}
+
 /// Calls `endpoint_config_check` of the Vesper library `warp` (`vesper_warp_endpoint_config_check`).
 pub fn endpoint_config_check(max_conns: u64, max_conns_limit: u64, max_tracked: u64, max_datagram: u32, frame_size: u32, headroom: u32) -> u8 {
     // SAFETY: `vesper_warp_endpoint_config_check` has exactly this signature in the export ABI; every
@@ -2803,6 +2816,33 @@ pub fn endpoint_new_cid_retire_check(seq: u64, retire_prior_to: u64, prev_retire
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_warp_endpoint_new_cid_retire_check(seq as i64, retire_prior_to as i64, prev_retire_prior_to as i64) };
     raw as u8
+}
+
+/// Calls `endpoint_peer_migration_action` of the Vesper library `warp` (`vesper_warp_endpoint_peer_migration_action`).
+pub fn endpoint_peer_migration_action(server: bool, has_from: bool, from_eq_remote: bool, has_remote: bool, migration: bool, port_only: bool, confirmed: bool, non_probing: bool, largest: bool, not_validated: bool) -> u8 {
+    // SAFETY: `vesper_warp_endpoint_peer_migration_action` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_endpoint_peer_migration_action(server as i64, has_from as i64, from_eq_remote as i64, has_remote as i64, migration as i64, port_only as i64, confirmed as i64, non_probing as i64, largest as i64, not_validated as i64) };
+    raw as u8
+}
+
+/// Calls `endpoint_raw_stream_budget` of the Vesper library `warp` (`vesper_warp_endpoint_raw_stream_budget`).
+pub fn endpoint_raw_stream_budget(app_out_len: u64, overhead: u64) -> u64 {
+    // SAFETY: `vesper_warp_endpoint_raw_stream_budget` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_endpoint_raw_stream_budget(app_out_len as i64, overhead as i64) };
+    raw as u64
+}
+
+/// Calls `endpoint_should_probe_preferred` of the Vesper library `warp` (`vesper_warp_endpoint_should_probe_preferred`).
+pub fn endpoint_should_probe_preferred(server: bool, has_local: bool, preferred_contains_local: bool, path_local_eq: bool, confirmed: bool, non_probing: bool, largest: bool, probe_local_eq: bool) -> bool {
+    // SAFETY: `vesper_warp_endpoint_should_probe_preferred` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_endpoint_should_probe_preferred(server as i64, has_local as i64, preferred_contains_local as i64, path_local_eq as i64, confirmed as i64, non_probing as i64, largest as i64, probe_local_eq as i64) };
+    raw != 0
 }
 
 /// Calls `endpoint_stateless_reset_first_byte` of the Vesper library `warp` (`vesper_warp_endpoint_stateless_reset_first_byte`).

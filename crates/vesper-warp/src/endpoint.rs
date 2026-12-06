@@ -124,8 +124,8 @@ use crate::ack::{AckError, Ecn, MAX_ACK_DELAY_EXPONENT, ReceivedPackets};
 use crate::cc::{CcError, QuicBbr};
 use crate::frame::{Frame, FrameError, PATH_DATA_LEN, RESET_TOKEN_LEN, StreamFrame, scan_payload};
 use crate::handshake::{
-    AMPLIFICATION_FACTOR, ClientSetup, ConnectionEvent, HandshakePhase, Hs, Listener,
-    MIN_INITIAL_DATAGRAM, MIN_ORIGINAL_DCID, NO_CREDIT, TlsError, peer_params, pn_space,
+    ClientSetup, ConnectionEvent, HandshakePhase, Hs, Listener, MIN_INITIAL_DATAGRAM,
+    MIN_ORIGINAL_DCID, NO_CREDIT, TlsError, peer_params, pn_space,
 };
 use crate::header::{
     FIXED_BIT, HEADER_FORM, HP_SAMPLE_OFFSET, HeaderError, HeaderParser, LongHeader,
@@ -1871,14 +1871,20 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         // RFC 9000 §9.3: the server follows a client that sends its
         // largest packet number so far, non-probing, from a new address.
         let c = self.conns[slot.index() as usize].as_mut().expect("live");
-        if server && from.is_some() && from != c.path.remote {
-            if c.path.remote.is_none() {
-                c.path.remote = from;
-            } else if (migration || crate::lifecycle::port_only_change(c.path.remote, from))
-                && confirmed
-                && non_probing
-                && largest
-            {
+        match crate::ported::binding::endpoint_peer_migration_action(
+            server,
+            from.is_some(),
+            from == c.path.remote,
+            c.path.remote.is_some(),
+            migration,
+            crate::lifecycle::port_only_change(c.path.remote, from),
+            confirmed,
+            non_probing,
+            largest,
+            !c.path.validated,
+        ) {
+            1 => c.path.remote = from,
+            2 => {
                 // disable_active_migration does not forbid NAT rebinding
                 // (§18.2): a port-only change is followed and validated
                 // even with migration off.
@@ -1901,35 +1907,37 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
                 let fallback = old.validated.then_some(old.remote);
                 self.start_probe(slot, from, fallback, now_ns);
             }
-        } else if let Some(c) = self.conns[slot.index() as usize].as_mut()
-            && !c.path.validated
-            && from == c.path.remote
-        {
-            c.path.received += datagram_len as u64;
+            3 => c.path.received += datagram_len as u64,
+            _ => {}
         }
         // RFC 9000 §9.6.2: a non-probing packet at our preferred address
         // starts validating the path from there; we keep sending from the
         // original address until it is validated.
-        if server
-            && let Some(local) = to_local
-            && self
-                .config
-                .lifecycle
-                .preferred_address
-                .is_some_and(|p| p.contains(local))
+        if let Some(local) = to_local
             && let Some(c) = self.conns[slot.index() as usize].as_ref()
-            && c.path.local != Some(local)
-            && confirmed
-            && non_probing
-            && largest
-            && c.probe.is_none_or(|p| p.local != Some(local))
+            && crate::ported::binding::endpoint_should_probe_preferred(
+                server,
+                true,
+                self.config
+                    .lifecycle
+                    .preferred_address
+                    .is_some_and(|p| p.contains(local)),
+                c.path.local == Some(local),
+                confirmed,
+                non_probing,
+                largest,
+                c.probe.is_some_and(|p| p.local == Some(local)),
+            )
         {
             let remote = c.path.remote;
             self.start_probe_from(slot, remote, None, Some(local), None, false, now_ns);
         }
         if let Some((data, to, at)) = challenge {
             // Padded unless that would exceed 3× what the path sent us.
-            let pad = datagram_len >= MIN_INITIAL_DATAGRAM / AMPLIFICATION_FACTOR as usize;
+            let pad = crate::ported::binding::endpoint_challenge_pad(
+                datagram_len as u64,
+                MIN_INITIAL_DATAGRAM as u64,
+            );
             // On the path the challenge came in on (RFC 9000 §8.2.2): from
             // the local address it reached.
             self.next_from = server.then_some(at);
@@ -6268,7 +6276,10 @@ fn scan_bytes<R: Responder>(
                 // At most what one datagram can carry after a header and
                 // the tag; a reply that still does not fit with its ACK
                 // falls back to the ACK alone.
-                let budget = app_out.len().saturating_sub(TAG_LEN + MAX_SHORT_HEADER);
+                let budget = crate::ported::binding::endpoint_raw_stream_budget(
+                    app_out.len() as u64,
+                    (TAG_LEN + MAX_SHORT_HEADER) as u64,
+                ) as usize;
                 if app_len < budget {
                     app_len += app.on_stream(slot, s, &mut app_out[app_len..budget]);
                 }
@@ -6813,6 +6824,73 @@ mod tests {
             assert_eq!(
                 crate::ported::binding::endpoint_new_cid_retire_check(seq, rpt, prev),
                 expected
+            );
+        }
+        for &dlen in &[0u64, 399, 400, 401, 1200] {
+            assert_eq!(
+                crate::ported::binding::endpoint_challenge_pad(dlen, MIN_INITIAL_DATAGRAM as u64),
+                dlen >= (MIN_INITIAL_DATAGRAM / crate::handshake::AMPLIFICATION_FACTOR as usize)
+                    as u64
+            );
+        }
+        for &app_len in &[0u64, 10, 40, 1200] {
+            let overhead = (TAG_LEN + MAX_SHORT_HEADER) as u64;
+            assert_eq!(
+                crate::ported::binding::endpoint_raw_stream_budget(app_len, overhead),
+                app_len.saturating_sub(overhead)
+            );
+        }
+        for &(
+            srv,
+            has_from,
+            eq_rem,
+            has_rem,
+            mig,
+            port_only,
+            conf,
+            non_prob,
+            largest,
+            not_val,
+            exp,
+        ) in &[
+            (
+                true, true, false, false, false, false, false, false, false, true, 1u8,
+            ),
+            (
+                true, true, false, true, true, false, true, true, true, false, 2,
+            ),
+            (
+                true, true, false, true, false, true, true, true, true, false, 2,
+            ),
+            (
+                true, true, false, true, true, false, false, true, true, false, 0,
+            ),
+            (
+                false, true, true, true, false, false, true, true, true, true, 3,
+            ),
+            (
+                false, true, true, true, false, false, true, true, true, false, 0,
+            ),
+        ] {
+            assert_eq!(
+                crate::ported::binding::endpoint_peer_migration_action(
+                    srv, has_from, eq_rem, has_rem, mig, port_only, conf, non_prob, largest,
+                    not_val,
+                ),
+                exp
+            );
+        }
+        for &(srv, has_loc, pref_has, path_eq, conf, non_prob, largest, probe_eq, exp) in &[
+            (true, true, true, false, true, true, true, false, true),
+            (true, true, true, true, true, true, true, false, false),
+            (true, true, true, false, true, true, true, true, false),
+            (false, true, true, false, true, true, true, false, false),
+        ] {
+            assert_eq!(
+                crate::ported::binding::endpoint_should_probe_preferred(
+                    srv, has_loc, pref_has, path_eq, conf, non_prob, largest, probe_eq,
+                ),
+                exp
             );
         }
     }
