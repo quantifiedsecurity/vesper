@@ -8858,6 +8858,23 @@ impl<M: Module> Codegen<'_, '_, M> {
         Ok(ptr)
     }
     fn equal(&mut self, a: ir::Value, b: ir::Value, ty: &Type) -> Result<ir::Value, String> {
+        // SH4 swap point (#1275, lane 8 #1282): the `aggregate` hook may
+        // emit the comparison and its equality helpers.
+        if crate::codegen_swap::hook(crate::codegen_swap::Family::Aggregate).is_some()
+            && let Some(results) = crate::codegen_swap::request(
+                crate::codegen_swap::Family::Aggregate,
+                &mut self.b,
+                &mut *self.m,
+                self.world,
+                self.program,
+                crate::codegen_swap::Site::NONE,
+                crate::codegen_swap::aggregate::EQUAL,
+                &[crate::codegen_swap::word(a), crate::codegen_swap::word(b)],
+                Some(ty),
+            )?
+        {
+            return crate::codegen_swap::value_of(&results);
+        }
         emit_equal(&mut self.b, self.m, self.world, a, b, ty)
     }
     /// Lower `e` with its source span as the location of the instructions

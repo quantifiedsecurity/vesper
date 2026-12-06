@@ -22,6 +22,12 @@
 //
 // An object module's first box free defines the AOT box runtime's
 // `vesper_box_free` and its live counter (`fip::aot_runtime`).
+//
+// The second request ported is `codegen_swap::aggregate::EQUAL`,
+// `Codegen::equal`: structural equality and the recursive types' equality
+// helpers (module `equal`). It comes through the `aggregate` hook, so
+// `aggregates_hook` answers it and passes lane 1's pilot requests on to
+// @vesper/codegen-base.
 
 use @vesper/cranelift::{
     Block, DataId, FuncId, SigId, Ty, Value, append_block_params_for_function_params, block_param,
@@ -34,10 +40,12 @@ use @vesper/cranelift::{
     switch_to_block, ty_i64, vals1, value_of_word
 };
 use @vesper/check-data::input::{Ctx, Reader, read_ctx};
-use @vesper/check-data::types::{default_type, display, TyKind};
+use @vesper/check-data::types::{default_type, TyKind};
 use @vesper/check-data::util::{add, u32_at, w};
 use @vesper/check-layout::{Layouts, layout_of, layouts_new};
 use @vesper/codegen-aggregates::{contains_box, is_box, type_is_recursive};
+use self::common::{helper_symbol, request_bytes_at};
+pub use self::equal::{aggregates_hook};
 
 // The request protocol (src/codegen_swap.rs): the answer of a hook.
 pub const HANDLED: u64 = 1;
@@ -45,16 +53,19 @@ pub const DECLINED: u64 = 0;
 
 // The `drops` family's ops (`codegen_swap::drops`).
 pub const DROP_BOX: u32 = 1;
+// The `aggregate` family's equality op (`codegen_swap::aggregate`).
+pub const EQUAL: u32 = 14;
 
 // `MemFlags::new()`.
-const PLAIN: u32 = 0;
-const NONE32: u32 = 4294967295;
+pub const PLAIN: u32 = 0;
+pub const NONE32: u32 = 4294967295;
 // check-data's type kinds and check-layout's layout kinds.
-const L_SCALAR: u8 = 0;
-const L_PRODUCT: u8 = 1;
-// FNV-1a, 64 bits (`native::fnv1a64`).
-const FNV_OFFSET: u64 = 14695981039346656037;
-const FNV_PRIME: u64 = 1099511628211;
+pub const L_SCALAR: u8 = 0;
+pub const L_PRODUCT: u8 = 1;
+// `declare_or_define_drop_helper`'s symbol prefix.
+const DROP_HELPER_PREFIX: Str = "__vesper_drop_";
+// `DROP_BOX`'s type input starts at argument 1.
+const DROP_TYPE_ARG: u64 = 1;
 // `AtomicRmwOp::Add` (`ins_atomic_rmw`).
 const RMW_ADD: u32 = 1;
 // A box free decrements the live count.
@@ -69,7 +80,7 @@ pub struct St {
 }
 
 // The layout of `ty`, or NONE32 when check-layout refuses it.
-fn lay(inout st: St, inout c: Ctx, ty: u32) -> u32 {
+pub fn lay(inout st: St, inout c: Ctx, ty: u32) -> u32 {
     layout_of(inout st.ls, inout c.types, inout c.names, in c.world, ty)
 }
 
@@ -96,34 +107,7 @@ fn mentions_dyn(in c: Ctx, ty: u32, depth: u64) -> bool {
 // `declare_or_define_drop_helper`'s symbol: `__vesper_drop_` and the
 // FNV-1a hash of the type's text, as 16 hex digits.
 fn helper_name(in c: Ctx, ty: u32) -> ChunkSeq[u8] {
-    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    display(in c.types, in c.names, ty, inout text);
-    let mut h = FNV_OFFSET;
-    for i in 0..text.len() {
-        let byte = text.try_get(i).unwrap_or(0);
-        h = wrapping_mul(h ^ widen_u64(byte), FNV_PRIME);
-    }
-    // The hex digits, lowest first.
-    let mut hex: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut x = h;
-    for k in 0..16 {
-        let d = wrapping_u8(x & 15);
-        if d < 10 {
-            hex.push(wrapping_add(d, 48));
-        } else {
-            hex.push(wrapping_add(d, 87));
-        }
-        x = x >> 4;
-    }
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    r#out.extend(in "__vesper_drop_".as_bytes());
-    for k in 0..16 {
-        match hex.try_get(wrapping_sub(15, k)) {
-            Option::Some(d) => r#out.push(d),
-            Option::None => {}
-        }
-    }
-    r#out
+    helper_symbol(in c, ty, DROP_HELPER_PREFIX)
 }
 
 // ---------------------------------------------------------------------------
@@ -524,29 +508,11 @@ fn drop_inline(
 // ---------------------------------------------------------------------------
 // The hook.
 
-// The request's type input: argument 1 is its byte length, arguments 2..
-// its bytes, eight to a word, little-endian.
-fn request_bytes(call: u64) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
-    let len = call_arg(call, 1);
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](len);
-    let n = call_arg_count(call);
-    for i in 2..n {
-        let mut x = call_arg(call, i);
-        for k in 0..8 {
-            if r#out.len() < len {
-                r#out.push(wrapping_u8(x & 255));
-            }
-            x = x >> 8;
-        }
-    }
-    r#out
-}
-
 fn drops(call: u64, inout b: Builder, inout m: Module) -> u64 eff [Ffi[Cranelift]] {
-    if call_op(call) != DROP_BOX || call_arg_count(call) < 2 {
+    if call_op(call) != DROP_BOX || call_arg_count(call) <= DROP_TYPE_ARG {
         return DECLINED;
     }
-    let bytes = request_bytes(call);
+    let bytes = request_bytes_at(call, DROP_TYPE_ARG);
     let mut r = Reader { pos: 0 };
     let mut c = read_ctx(inout r, in bytes.as_slice());
     let ty = u32_at(in c.tmap, r.word(in bytes.as_slice()));

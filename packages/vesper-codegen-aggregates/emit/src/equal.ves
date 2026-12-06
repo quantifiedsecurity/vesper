@@ -1,0 +1,431 @@
+// Structural equality (SH4 lane 8, #1282): the `aggregate` family's
+// `codegen_swap::aggregate::EQUAL` request, `Codegen::equal`.
+//
+// The request carries the two values and, after them, their type with the
+// ADTs it reaches as a check-data input (the test's glue appends it, as it
+// does for `DROP_BOX`). The hook emits src/native.rs `emit_equal`,
+// `emit_equal_inline`, `emit_equal_fields` and
+// `declare_or_define_eq_helper`: a recursive type compares through its
+// `__vesper_eq_*` helper, a function value is never equal, text compares
+// by its bytes, a box by its contents, a scalar by `icmp` (`fcmp` for a
+// float), a product field by field and an enum by its tags, then by the
+// fields of the variant both hold.
+//
+// Every block, instruction, import and declaration is made in the order
+// the Rust emitter makes them. Before it emits anything the hook checks
+// that check-layout can lay out every type the comparison reaches, and
+// declines when it cannot; the Rust code then emits it.
+//
+// Lane 1's pilot requests come through the same hook; `aggregates_hook`
+// passes them on to @vesper/codegen-base.
+
+use @vesper/cranelift::{
+    Builder, FuncId, Module, Ty, Value, append_block_param, append_block_params_for_function_params,
+    block_param, builder_new, call_arg, call_arg_count, call_builder, call_conv_default,
+    call_module, call_op, call_result_value, call_return_builder, call_return_module, cc_eq,
+    create_block, declare_function, define_function, import_function, ins_band, ins_brif0,
+    ins_call1, ins_fcmp, ins_iadd_imm, ins_icmp, ins_icmp_imm, ins_iconst, ins_jump, ins_load,
+    ins_return1, linkage_local, linkage_preemptible, module_get_function, module_jit, module_kind,
+    module_pointer_type, seal_all_blocks, sig_new, sig_param, sig_return, switch_to_block, ty_f32,
+    ty_f64, ty_i128, ty_i64, ty_i8, vals1, vals2, value_of_word
+};
+use @vesper/cranelift::codes::{FloatCc};
+use @vesper/check-data::input::{Ctx, Reader, read_ctx};
+use @vesper/check-data::types::{default_type, TyKind};
+use @vesper/check-data::util::{add, u32_at, w};
+use @vesper/check-layout::{layouts_new};
+use @vesper/codegen-aggregates::{is_box, type_is_recursive};
+use @vesper/codegen-base::{aggregate_hook};
+use @vesper/codegen-seq-emit::strings::{emit_str_order};
+use super::{DECLINED, EQUAL, HANDLED, L_PRODUCT, L_SCALAR, NONE32, PLAIN, St, lay};
+use super::common::{helper_symbol, request_bytes_at};
+
+// `declare_or_define_eq_helper`'s symbol prefix.
+const EQ_HELPER_PREFIX: Str = "__vesper_eq_";
+// `EQUAL`'s arguments: the two values, then the type input.
+const A_ARG: u64 = 0;
+const B_ARG: u64 = 1;
+const TYPE_ARG: u64 = 2;
+// An equality's `i8` answers.
+const NOT_EQUAL: i64 = 0;
+const ALL_EQUAL: i64 = 1;
+// The enum tag is the first word.
+const TAG_OFFSET: i32 = 0;
+// `emit_str_order`'s answer for equal text.
+const SAME_ORDER: i64 = 0;
+// An equality helper's parameters: the two values.
+const HELPER_A: u32 = 0;
+const HELPER_B: u32 = 1;
+
+// Whether `ty` is `String` or `Str` (`strings::is_text`).
+fn is_text(in c: Ctx, ty: u32) -> bool {
+    let n = c.types.node(ty);
+    let k = c.world.k;
+    n.kind == TyKind::Named && n.n == 0 && (n.name == k.string || n.name == k.str_)
+}
+
+fn is_function(in c: Ctx, ty: u32) -> bool {
+    c.types.node(ty).kind == TyKind::Fn
+}
+
+fn is_float(in c: Ctx, ty: u32) -> bool {
+    let n = c.types.node(ty);
+    let k = c.world.k;
+    n.kind == TyKind::Named && (n.name == k.f32_ || n.name == k.f64_)
+}
+
+// The Cranelift type `native::scalar` gives a scalar of type `ty0`: `I128`
+// for a wide integer, `F64` or `F32` for a float, else one word.
+fn lane(inout c: Ctx, ty0: u32) -> Ty {
+    let ty = default_type(inout c.types, ty0);
+    let n = c.types.node(ty);
+    let k = c.world.k;
+    if n.kind != TyKind::Named {
+        ty_i64()
+    } else if k.is_wide(n.name) {
+        ty_i128()
+    } else if n.name == k.f64_ {
+        ty_f64()
+    } else if n.name == k.f32_ {
+        ty_f32()
+    } else {
+        ty_i64()
+    }
+}
+
+fn on_stack(in seen: ChunkSeq[u32], ty: u32) -> bool {
+    for i in 0..seen.len() {
+        if u32_at(in seen, i) == ty {
+            return true;
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// The check before emission: whether the hook can emit the whole
+// comparison.
+
+// `emit_equal` of `ty0` can be emitted; `seen` holds the recursive types
+// whose helper is checked or being checked.
+fn equal_ok(
+    inout st: St,
+    inout c: Ctx,
+    inout m: Module,
+    ty0: u32,
+    inout seen: ChunkSeq[u32]
+) -> bool eff [Ffi[Cranelift]] {
+    let ty = default_type(inout c.types, ty0);
+    if type_is_recursive(inout c, ty) {
+        if on_stack(in seen, ty) {
+            return true;
+        }
+        let name = helper_symbol(in c, ty, EQ_HELPER_PREFIX);
+        match module_get_function(inout m, in name.as_slice()) {
+            Option::Some(id) => return true,
+            Option::None => {}
+        }
+        seen.push(ty);
+        if lay(inout st, inout c, ty) == NONE32 {
+            return false;
+        }
+    }
+    inline_ok(inout st, inout c, inout m, ty, inout seen)
+}
+
+fn inline_ok(
+    inout st: St,
+    inout c: Ctx,
+    inout m: Module,
+    ty: u32,
+    inout seen: ChunkSeq[u32]
+) -> bool eff [Ffi[Cranelift]] {
+    if is_function(in c, ty) || is_text(in c, ty) {
+        return true;
+    }
+    if is_box(in c, ty) {
+        let inner = c.types.arg(ty, 0);
+        return lay(inout st, inout c, inner) != NONE32
+            && equal_ok(inout st, inout c, inout m, inner, inout seen);
+    }
+    let l = lay(inout st, inout c, ty);
+    if l == NONE32 {
+        return false;
+    }
+    let node = st.ls.node(l);
+    if node.kind == L_SCALAR {
+        return true;
+    }
+    if node.kind == L_PRODUCT {
+        return fields_ok(inout st, inout c, inout m, w(node.a), w(node.n), inout seen);
+    }
+    for v in 0..w(node.n) {
+        let var = st.ls.lvariant(add(w(node.a), v));
+        if !fields_ok(inout st, inout c, inout m, w(var.fa), w(var.fc), inout seen) {
+            return false;
+        }
+    }
+    true
+}
+
+fn fields_ok(
+    inout st: St,
+    inout c: Ctx,
+    inout m: Module,
+    fa: u64,
+    fc: u64,
+    inout seen: ChunkSeq[u32]
+) -> bool eff [Ffi[Cranelift]] {
+    for i in 0..fc {
+        let f = st.ls.lfield(add(fa, i));
+        if lay(inout st, inout c, f.ty) == NONE32
+            || !equal_ok(inout st, inout c, inout m, f.ty, inout seen)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// The emission (src/native.rs).
+
+// `helper_load`: an aggregate is its address; a scalar is loaded.
+fn value_load(
+    inout st: St,
+    inout c: Ctx,
+    inout b: Builder,
+    ptr: Value,
+    ty: u32
+) -> Value eff [Ffi[Cranelift]] {
+    let l = lay(inout st, inout c, ty);
+    if st.ls.aggregate(l) {
+        ptr
+    } else {
+        ins_load(inout b, lane(inout c, ty), PLAIN, ptr, 0)
+    }
+}
+
+// `emit_equal`.
+fn equal(
+    inout st: St,
+    inout c: Ctx,
+    inout b: Builder,
+    inout m: Module,
+    a: Value,
+    bv: Value,
+    ty0: u32
+) -> Value eff [Ffi[Cranelift]] {
+    let ty = default_type(inout c.types, ty0);
+    if type_is_recursive(inout c, ty) {
+        let id = eq_helper(inout st, inout c, inout m, ty);
+        let f = import_function(inout b, inout m, id);
+        let args = vals2(a, bv);
+        return ins_call1(inout b, f, in args.as_slice());
+    }
+    equal_inline(inout st, inout c, inout b, inout m, a, bv, ty)
+}
+
+// `declare_or_define_eq_helper`.
+fn eq_helper(inout st: St, inout c: Ctx, inout m: Module, ty: u32) -> FuncId eff [Ffi[Cranelift]] {
+    let name = helper_symbol(in c, ty, EQ_HELPER_PREFIX);
+    match module_get_function(inout m, in name.as_slice()) {
+        Option::Some(id) => return id,
+        Option::None => {}
+    }
+    let l = lay(inout st, inout c, ty);
+    let arg_ty = if st.ls.aggregate(l) {
+        module_pointer_type(in m)
+    } else {
+        lane(inout c, ty)
+    };
+    let sig = sig_new(inout m, call_conv_default());
+    sig_param(inout m, sig, arg_ty);
+    sig_param(inout m, sig, arg_ty);
+    sig_return(inout m, sig, ty_i8());
+    let linkage = if st.kind == module_jit() {
+        linkage_preemptible()
+    } else {
+        linkage_local()
+    };
+    let id = declare_function(inout m, in name.as_slice(), linkage, sig);
+    match builder_new(in m, sig) {
+        Option::Some(nb) => {
+            let mut hb = nb;
+            let entry = create_block(inout hb);
+            let n = append_block_params_for_function_params(inout hb, entry);
+            switch_to_block(inout hb, entry);
+            let a = block_param(inout hb, entry, HELPER_A);
+            let bv = block_param(inout hb, entry, HELPER_B);
+            let eq = equal_inline(inout st, inout c, inout hb, inout m, a, bv, ty);
+            ins_return1(inout hb, eq);
+            seal_all_blocks(inout hb);
+            let ok = define_function(inout m, id, sink hb);
+        }
+        Option::None => {}
+    }
+    id
+}
+
+// `emit_equal_inline`.
+fn equal_inline(
+    inout st: St,
+    inout c: Ctx,
+    inout b: Builder,
+    inout m: Module,
+    a: Value,
+    bv: Value,
+    ty: u32
+) -> Value eff [Ffi[Cranelift]] {
+    if is_function(in c, ty) {
+        return ins_iconst(inout b, ty_i8(), NOT_EQUAL);
+    }
+    // Strings and views are equal when their bytes are (§13 strings).
+    if is_text(in c, ty) {
+        let order = emit_str_order(inout b, a, bv);
+        return ins_icmp_imm(inout b, cc_eq(), order, SAME_ORDER);
+    }
+    if is_box(in c, ty) {
+        let inner = c.types.arg(ty, 0);
+        let av = value_load(inout st, inout c, inout b, a, inner);
+        let bw = value_load(inout st, inout c, inout b, bv, inner);
+        return equal(inout st, inout c, inout b, inout m, av, bw, inner);
+    }
+    let l = lay(inout st, inout c, ty);
+    let node = st.ls.node(l);
+    if node.kind == L_SCALAR {
+        if is_float(in c, ty) {
+            return ins_fcmp(inout b, FloatCc::Eq, a, bv);
+        }
+        return ins_icmp(inout b, cc_eq(), a, bv);
+    }
+    if node.kind == L_PRODUCT {
+        return equal_fields(inout st, inout c, inout b, inout m, a, bv, w(node.a), w(node.n));
+    }
+    equal_enum(inout st, inout c, inout b, inout m, a, bv, l)
+}
+
+// `emit_equal_inline` of an enum of layout `l`: the tags compared, then
+// each variant tested in turn and the fields of the one both hold
+// compared.
+fn equal_enum(
+    inout st: St,
+    inout c: Ctx,
+    inout b: Builder,
+    inout m: Module,
+    a: Value,
+    bv: Value,
+    l: u32
+) -> Value eff [Ffi[Cranelift]] {
+    let node = st.ls.node(l);
+    let nv = w(node.n);
+    if nv == 0 {
+        return ins_iconst(inout b, ty_i8(), NOT_EQUAL);
+    }
+    let at = ins_load(inout b, ty_i64(), PLAIN, a, TAG_OFFSET);
+    let bt = ins_load(inout b, ty_i64(), PLAIN, bv, TAG_OFFSET);
+    let tags_eq = ins_icmp(inout b, cc_eq(), at, bt);
+    let done = create_block(inout b);
+    let joined = append_block_param(inout b, done, ty_i8());
+    let mismatch = create_block(inout b);
+    let mut check = create_block(inout b);
+    ins_brif0(inout b, tags_eq, check, mismatch);
+    switch_to_block(inout b, mismatch);
+    let zero = ins_iconst(inout b, ty_i8(), NOT_EQUAL);
+    let zargs = vals1(zero);
+    ins_jump(inout b, done, in zargs.as_slice());
+    for k in 0..nv {
+        switch_to_block(inout b, check);
+        let is_var = ins_icmp_imm(inout b, cc_eq(), at, wrapping_i64(k));
+        let this_var = create_block(inout b);
+        let next = if add(k, 1) < nv {
+            create_block(inout b)
+        } else {
+            mismatch
+        };
+        ins_brif0(inout b, is_var, this_var, next);
+        switch_to_block(inout b, this_var);
+        let var = st.ls.lvariant(add(w(node.a), k));
+        let eq = equal_fields(inout st, inout c, inout b, inout m, a, bv, w(var.fa), w(var.fc));
+        let eargs = vals1(eq);
+        ins_jump(inout b, done, in eargs.as_slice());
+        check = next;
+    }
+    switch_to_block(inout b, done);
+    joined
+}
+
+// `emit_equal_fields`: each field's address, its value loaded and
+// compared, and the results and-ed.
+fn equal_fields(
+    inout st: St,
+    inout c: Ctx,
+    inout b: Builder,
+    inout m: Module,
+    a: Value,
+    bv: Value,
+    fa: u64,
+    fc: u64
+) -> Value eff [Ffi[Cranelift]] {
+    let mut result = ins_iconst(inout b, ty_i8(), ALL_EQUAL);
+    for i in 0..fc {
+        let f = st.ls.lfield(add(fa, i));
+        let offset = widen_i64(f.offset);
+        let ap = ins_iadd_imm(inout b, a, offset);
+        let bp = ins_iadd_imm(inout b, bv, offset);
+        let av = value_load(inout st, inout c, inout b, ap, f.ty);
+        let bw = value_load(inout st, inout c, inout b, bp, f.ty);
+        let eq = equal(inout st, inout c, inout b, inout m, av, bw, f.ty);
+        result = ins_band(inout b, result, eq);
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// The hook.
+
+fn equal_request(call: u64, inout b: Builder, inout m: Module) -> u64 eff [Ffi[Cranelift]] {
+    if call_arg_count(call) <= TYPE_ARG {
+        return DECLINED;
+    }
+    let bytes = request_bytes_at(call, TYPE_ARG);
+    let mut r = Reader { pos: 0 };
+    let mut c = read_ctx(inout r, in bytes.as_slice());
+    let ty = u32_at(in c.tmap, r.word(in bytes.as_slice()));
+    let mut st = St {
+        ls: layouts_new(),
+        kind: module_kind(in m),
+    };
+    let mut seen: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    if !equal_ok(inout st, inout c, inout m, ty, inout seen) {
+        return DECLINED;
+    }
+    let a = value_of_word(call_arg(call, A_ARG));
+    let bv = value_of_word(call_arg(call, B_ARG));
+    let eq = equal(inout st, inout c, inout b, inout m, a, bv, ty);
+    call_result_value(call, eq);
+    HANDLED
+}
+
+// The `aggregate` hook: `EQUAL` here over the lent handles, and lane 1's
+// pilot requests through @vesper/codegen-base.
+pub fn aggregates_hook(call: u64) -> u64 eff [Ffi[Cranelift]] {
+    if call_op(call) != EQUAL {
+        return aggregate_hook(call);
+    }
+    let mut b = match call_builder(call) {
+        Some(b) => b,
+        None => return DECLINED,
+    };
+    let mut m = match call_module(call) {
+        Some(m) => m,
+        None => {
+            call_return_builder(call, sink b);
+            return DECLINED;
+        }
+    };
+    let handled = equal_request(call, inout b, inout m);
+    call_return_module(call, sink m);
+    call_return_builder(call, sink b);
+    handled
+}

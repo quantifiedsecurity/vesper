@@ -902,6 +902,11 @@ pub mod aggregate {
     /// `pattern_condition`'s conjunction (`band`). Args `[a, b]`; result
     /// `[value]`.
     pub const AND: u32 = 13;
+    /// `Codegen::equal` (SH4 lane 8, #1282): `emit_equal` of two values of
+    /// the request's type, with the `__vesper_eq_*` helpers of the
+    /// recursive types it reaches. Args `[a, b]`, with the type; result
+    /// `[condition]` (an `i8`).
+    pub const EQUAL: u32 = 14;
 }
 
 /// The `drops` family's requests.

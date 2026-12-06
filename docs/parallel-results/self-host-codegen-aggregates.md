@@ -136,6 +136,59 @@ boxes.
 | Declined | 0 |
 | CLIF, object and run differences | **0** |
 
+## Part 3: structural equality
+
+The second ported request is `codegen_swap::aggregate::EQUAL`
+(`Codegen::equal`), which `==` and `!=` of an aggregate, a box or a
+function value use, and a string literal pattern. `Codegen::equal` asks
+the `aggregate` hook before it calls `emit_equal`; that request is the only
+change to src/. With no hook installed it costs one relaxed atomic load,
+and the default compiler's objects are unchanged. The hook is `aggregates_hook` in
+`packages/vesper-codegen-aggregates/emit` (module `equal`). It answers
+`EQUAL` and passes lane 1's pilot requests on to @vesper/codegen-base's
+`aggregate_hook`, so one hook can serve the whole `aggregate` family when
+the hybrid installs it.
+
+It emits `emit_equal`, `emit_equal_inline`, `emit_equal_fields` and
+`declare_or_define_eq_helper` in the Rust emitter's order:
+
+- a recursive type compares through its helper function
+  (`__vesper_eq_<fnv1a of the type's text>`, local in an object,
+  preemptible in JIT), defined on first use;
+- a function value is never equal;
+- `String` and `Str` compare by their bytes (@vesper/codegen-seq-emit's
+  `emit_str_order`);
+- a box compares by its contents;
+- a scalar compares with `icmp` (`fcmp` for a float, so NaN is unequal);
+- a product compares field by field;
+- an enum compares its tags, then the fields of the variant both hold.
+
+As for `DROP_BOX`, the request carries only the two values, so the test's
+glue appends their type as a check-data input. The hook checks that
+check-layout lays out every type the comparison reaches before it emits
+anything, and declines otherwise.
+
+The differential is
+crates/vesper-codegen-swap-test/tests/self_host_codegen_aggregates_equal.rs.
+It compares CLIF per function, object bytes and JIT runs, with the
+optimizer on and off. It runs over the corpus worlds whose build makes an
+`EQUAL` request, the `tests/fip.rs` programs that do, and three programs
+of its own. Those cover products, enums, floats with NaN, `String` fields,
+a string pattern, nested boxes and a recursive tree.
+
+| | Worlds compared | Comparisons emitted from Vesper | Declined | CLIF, object and run differences |
+|---|--:|--:|--:|--:|
+| The test's programs | 6 (3 programs, optimizer on and off) | 72 | 0 | **0** |
+| tests/fip.rs programs | 2 (1 program) | 56 | 0 | **0** |
+| Corpus, every 4th world (`CODEGEN_EQUAL_STEP=4`) | 2 (1 world) | 8 | 0 | **0** |
+
+The full corpus run (step 1) did not finish on the machine this was written
+on: the host killed it with SIGTERM while the corpus loaded, as it did the
+drops and pilot corpus tests there. CI runs it.
+
+The hybrid does not install this hook yet: its `aggregate` hook is still
+lane 1's `modules/codegen`, which declines `EQUAL`.
+
 ## Stage 1 guard
 
 No file of the Stage 1 guard is touched: src/verified_codegen/**, src/ir.rs,
@@ -170,12 +223,16 @@ any compile path. The default compiler's objects are byte-identical.
 
 ## What is left
 
-1. The rest of emission: addressing, allocation, loads and stores,
-   `data_into`, pattern tests and bindings, equality helpers and fip box
-   operations. This includes taking over lane 1's pilot. Aggregate
-   instructions will recompute homes and split words from the Program, which
-   lane 1 agreed to. The `ffi_lowering::drops` pass goes through SH3 lane 1's
-   IR harness.
+1. The rest of emission: addressing, `data_into`, pattern tests and
+   bindings, and fip box operations beyond the drop glue. Allocation, loads
+   and stores, the tag stores and the pattern pieces are lane 1's pilot,
+   which `aggregates_hook` now serves; aggregate instructions will
+   recompute homes and split words from the Program, which lane 1 agreed
+   to. The `ffi_lowering::drops` pass goes through SH3 lane 1's IR harness.
 2. 128-bit elements after lane 3 (#1277) merges.
-3. The `aggregate` and `drops` hook installs, the full suite and the SH4
-   scoreboard row.
+3. The hook installs. The hybrid's `drops` swap (#1871) passes
+   `DROP_BOX` its one argument, the value, without the type input the
+   hook reads, so the hook declines every drop there. Its glue must append
+   `check_words::layout_input` as the test's does. The hybrid's `aggregate`
+   hook should move to `aggregates_hook` with the same glue for `EQUAL`.
+   Then come the full suite and the SH4 scoreboard row.
