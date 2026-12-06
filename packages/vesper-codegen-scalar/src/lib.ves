@@ -2083,13 +2083,18 @@ fn body_plans_why(sink codegen: Gen, inout whys: ChunkSeq[u64]) -> ChunkSeq[u64]
     codegen.plan_from.reserve(count);
     codegen.plan_to.reserve(count);
     whys.reserve(count);
-    codegen.hstack.reserve(HSTACK_RESERVE);
-    codegen.layouts.reserve_rows(LAYOUT_ROWS_RESERVE);
     let mut layout_rows = codegen.layouts.rows();
-    codegen.plan.reserve(PLAN_WORDS_RESERVE);
-    let mut plan_room = add(codegen.plan.len(), PLAN_WORDS_RESERVE);
-    codegen.value_types.reserve(VALUE_TYPES_RESERVE);
-    let mut types_room = add(codegen.value_types.len(), VALUE_TYPES_RESERVE);
+    let mut plan_room = codegen.plan.len();
+    let mut types_room = codegen.value_types.len();
+    if freeing {
+        codegen.hstack.reserve(HSTACK_RESERVE);
+        codegen.layouts.reserve_rows(LAYOUT_ROWS_RESERVE);
+        layout_rows = codegen.layouts.rows();
+        codegen.plan.reserve(PLAN_WORDS_RESERVE);
+        plan_room = add(codegen.plan.len(), PLAN_WORDS_RESERVE);
+        codegen.value_types.reserve(VALUE_TYPES_RESERVE);
+        types_room = add(codegen.value_types.len(), VALUE_TYPES_RESERVE);
+    }
     // The hole `respine` rebuilds the records in, before each reset.
     let mut hole: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let hole_end = if freeing {
@@ -2106,43 +2111,43 @@ fn body_plans_why(sink codegen: Gen, inout whys: ChunkSeq[u64]) -> ChunkSeq[u64]
         let before = footprint(in codegen);
         let mark = stage2_heap_mark();
         codegen.plan_function(func_index);
-        let fits = codegen.plan.len() <= plan_room && codegen.value_types.len() <= types_room;
-        if freeing
-            && fits
-            && layouts_fit(in codegen, layout_rows)
-            && same_footprint(before, footprint(in codegen))
-        {
-            let at = wrapping_sub(
-                hole_end,
-                wrapping_mul(wrapping_sub(2, half), RESPINE_HALF_BYTES)
-            );
-            let outside = stage2_heap_swap(at);
-            respine(inout codegen);
-            let rebuilt = stage2_heap_swap(outside);
-            freeing = rebuilt <= add(at, RESPINE_HALF_BYTES);
-            stage2_heap_reset(mark);
-            half = wrapping_sub(1, half);
-        } else if !fits {
-            codegen.plan.reserve(PLAN_WORDS_RESERVE);
-            plan_room = add(codegen.plan.len(), PLAN_WORDS_RESERVE);
-            codegen.value_types.reserve(VALUE_TYPES_RESERVE);
-            types_room = add(codegen.value_types.len(), VALUE_TYPES_RESERVE);
+        if freeing {
+            let fits = codegen.plan.len() <= plan_room && codegen.value_types.len() <= types_room;
+            if fits
+                && layouts_fit(in codegen, layout_rows)
+                && same_footprint(before, footprint(in codegen))
+            {
+                let at = wrapping_sub(
+                    hole_end,
+                    wrapping_mul(wrapping_sub(2, half), RESPINE_HALF_BYTES)
+                );
+                let outside = stage2_heap_swap(at);
+                respine(inout codegen);
+                let rebuilt = stage2_heap_swap(outside);
+                freeing = rebuilt <= add(at, RESPINE_HALF_BYTES);
+                stage2_heap_reset(mark);
+                half = wrapping_sub(1, half);
+            } else if !fits {
+                codegen.plan.reserve(PLAN_WORDS_RESERVE);
+                plan_room = add(codegen.plan.len(), PLAN_WORDS_RESERVE);
+                codegen.value_types.reserve(VALUE_TYPES_RESERVE);
+                types_room = add(codegen.value_types.len(), VALUE_TYPES_RESERVE);
+            }
+            layout_rows = keep_layout_room(inout codegen, layout_rows);
         }
-        layout_rows = keep_layout_room(inout codegen, layout_rows);
         codegen.plan_to.push(codegen.plan.len());
     }
-    let body_room = if freeing {
+    let mut out_room: u64 = 0;
+    if freeing {
         let estimate = wrapping_mul(count, BODY_WORDS_PER_FUNCTION);
-        if estimate > BODY_WORDS_RESERVE {
+        let body_room = if estimate > BODY_WORDS_RESERVE {
             estimate
         } else {
             BODY_WORDS_RESERVE
-        }
-    } else {
-        BODY_WORDS_RESERVE
-    };
-    r#out.reserve(body_room);
-    let mut out_room = body_room;
+        };
+        r#out.reserve(body_room);
+        out_room = body_room;
+    }
     for func_index in 0..count {
         if freeing && add(r#out.len(), BODY_WORDS_AHEAD) > out_room {
             r#out.reserve(BODY_WORDS_RESERVE);
@@ -2153,27 +2158,28 @@ fn body_plans_why(sink codegen: Gen, inout whys: ChunkSeq[u64]) -> ChunkSeq[u64]
         let before = footprint(in codegen);
         let mark = stage2_heap_mark();
         codegen.body(func_index, from, inout r#out);
-        let fits = r#out.len() <= out_room;
-        if freeing
-            && fits
-            && layouts_fit(in codegen, layout_rows)
-            && same_footprint(before, footprint(in codegen))
-        {
-            let at = wrapping_sub(
-                hole_end,
-                wrapping_mul(wrapping_sub(2, half), RESPINE_HALF_BYTES)
-            );
-            let outside = stage2_heap_swap(at);
-            respine(inout codegen);
-            let rebuilt = stage2_heap_swap(outside);
-            freeing = rebuilt <= add(at, RESPINE_HALF_BYTES);
-            stage2_heap_reset(mark);
-            half = wrapping_sub(1, half);
-        } else if !fits {
-            r#out.reserve(BODY_WORDS_RESERVE);
-            out_room = add(r#out.len(), BODY_WORDS_RESERVE);
+        if freeing {
+            let fits = r#out.len() <= out_room;
+            if fits
+                && layouts_fit(in codegen, layout_rows)
+                && same_footprint(before, footprint(in codegen))
+            {
+                let at = wrapping_sub(
+                    hole_end,
+                    wrapping_mul(wrapping_sub(2, half), RESPINE_HALF_BYTES)
+                );
+                let outside = stage2_heap_swap(at);
+                respine(inout codegen);
+                let rebuilt = stage2_heap_swap(outside);
+                freeing = rebuilt <= add(at, RESPINE_HALF_BYTES);
+                stage2_heap_reset(mark);
+                half = wrapping_sub(1, half);
+            } else if !fits {
+                r#out.reserve(BODY_WORDS_RESERVE);
+                out_room = add(r#out.len(), BODY_WORDS_RESERVE);
+            }
+            layout_rows = keep_layout_room(inout codegen, layout_rows);
         }
-        layout_rows = keep_layout_room(inout codegen, layout_rows);
         whys.push(codegen.why);
     }
     r#out
