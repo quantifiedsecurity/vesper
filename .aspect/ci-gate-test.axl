@@ -1,0 +1,71 @@
+"""Tests for the single CI gate status (#6189)."""
+
+load("./ci-gate.axl", "STATE_FAILURE", "STATE_PENDING", "STATE_SUCCESS", "buildbuddy_checks", "gate_verdict")
+
+def _equal(actual, expected):
+    if actual != expected:
+        fail("expected %r, got %r" % (expected, actual))
+
+def _run(name, path, event, status = "completed", conclusion = "success", number = 1):
+    return {"name": name, "path": path, "event": event, "status": status, "conclusion": conclusion, "run_number": number}
+
+_LANES = ["Test all targets", "Self-host differentials"]
+_GREEN = {"Test all targets": "success", "Self-host differentials": "success"}
+_POLICY = ".github/workflows/automation-policy.yml"
+_PLATFORMS = ".github/workflows/platforms.yml"
+
+def _test(ctx: TaskContext) -> int:
+    _equal(buildbuddy_checks({"actions": [{"name": "A"}, {"name": "B"}]}), ["A", "B"])
+
+    # Every BuildBuddy action and checking run passed.
+    policy = _run("Repository automation policy", _POLICY, "pull_request")
+    _equal(gate_verdict(_LANES, _GREEN, [policy]), (STATE_SUCCESS, "2 BuildBuddy checks and 1 workflow runs passed"))
+
+    # A BuildBuddy action that has not reported yet keeps the gate pending,
+    # and one that failed fails it even while others still run.
+    _equal(gate_verdict(_LANES, {"Test all targets": "success"}, []), (STATE_PENDING, "Waiting for: Self-host differentials"))
+    _equal(gate_verdict(_LANES, {"Test all targets": "error", "Self-host differentials": "pending"}, []),
+           (STATE_FAILURE, "Failed: Test all targets"))
+
+    # Statuses outside buildbuddy.yaml (the gate itself) are not waited on.
+    _equal(gate_verdict(_LANES, dict(_GREEN, **{"CI gate": "pending"}), [])[0], STATE_SUCCESS)
+
+    # Workflow runs: unfinished ones wait, failed or cancelled ones fail, and
+    # skipped ones pass.
+    running = _run("Repository automation policy", _POLICY, "pull_request", status = "in_progress", conclusion = None)
+    _equal(gate_verdict(_LANES, _GREEN, [running]), (STATE_PENDING, "Waiting for: Repository automation policy"))
+    cancelled = _run("Flux Kafka interop", ".github/workflows/flux-kafka.yml", "push", conclusion = "cancelled")
+    _equal(gate_verdict(_LANES, _GREEN, [cancelled]), (STATE_FAILURE, "Failed: Flux Kafka interop"))
+    skipped = _run("Website", ".github/workflows/website.yml", "pull_request", conclusion = "skipped")
+    _equal(gate_verdict(_LANES, _GREEN, [skipped])[0], STATE_SUCCESS)
+
+    # Only the newest run of a workflow and event counts.
+    rerun = _run("Flux Kafka interop", ".github/workflows/flux-kafka.yml", "push", number = 2)
+    _equal(gate_verdict(_LANES, _GREEN, [cancelled, rerun])[0], STATE_SUCCESS)
+
+    # Runs that only react to results (this gate, the native dispatcher) are
+    # ignored; a Platforms run dispatched for the commit counts.
+    gate = _run("CI gate", ".github/workflows/ci-gate.yml", "status", conclusion = "failure")
+    dispatcher = _run("Native platform checks", ".github/workflows/native-checks.yml", "status", conclusion = "cancelled")
+    _equal(gate_verdict(_LANES, _GREEN, [gate, dispatcher])[0], STATE_SUCCESS)
+    platforms = _run("Platforms", _PLATFORMS, "workflow_dispatch", conclusion = "failure")
+    _equal(gate_verdict(_LANES, _GREEN, [platforms]), (STATE_FAILURE, "Failed: Platforms"))
+    other_dispatch = _run("Platform release", ".github/workflows/platform-release.yml", "workflow_dispatch", conclusion = "failure")
+    _equal(gate_verdict(_LANES, _GREEN, [other_dispatch])[0], STATE_SUCCESS)
+
+    # Long lists are cut to GitHub's 140-character description limit.
+    many = ["BuildBuddy lane number %d" % i for i in range(20)]
+    state, description = gate_verdict(many, {}, [])
+    _equal(state, STATE_PENDING)
+    _equal(len(description), 140)
+    _equal(description.endswith("..."), True)
+
+    ctx.std.io.stdout.write("Passed CI gate cases\n")
+    return 0
+
+test_ci_gate = task(
+    kind = "ci-gate",
+    group = ["ci", "tests"],
+    summary = "Test the single CI gate status",
+    implementation = _test,
+)

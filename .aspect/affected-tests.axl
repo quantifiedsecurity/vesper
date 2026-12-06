@@ -1,0 +1,240 @@
+"""Choose the Bazel targets a pull request's changes can affect (#6189).
+
+On a pull request branch, a BuildBuddy lane (aspect ci bazel-tests) runs
+only the targets in its patterns that depend on a changed file, found with
+`bazel query rdeps`. The lane's tag filters still apply to them. A change to
+what every target depends on (Bazel configuration, Starlark, the Cargo graph,
+the Lean install, the lane runner itself) runs the whole lane, as runs on
+main always do, and so does `[ci full]` in a commit message.
+
+Whenever the selection cannot be worked out (no base ref, shallow history, a
+failed query), the whole lane runs.
+"""
+
+load("./lib/process.axl", "command", "root_path", "scratch_dir")
+
+# Changes that can affect any target: the whole lane runs.
+_EVERYTHING_FILES = [
+    ".bazelignore",
+    ".bazelversion",
+    "Cargo.lock",
+    "Cargo.toml",
+    "WORKSPACE",
+    "WORKSPACE.bazel",
+    "buildbuddy.yaml",
+    "lean-toolchain",
+    "rust-toolchain.toml",
+    # The lane runner, this selection, and the tasks that set up the
+    # runner's tools before it.
+    ".aspect/affected-tests.axl",
+    ".aspect/apt-ci.axl",
+    ".aspect/bootstrap-stage2.axl",
+    ".aspect/disk-ci.axl",
+    ".aspect/lean-ci.axl",
+    ".aspect/lib/process.axl",
+]
+_EVERYTHING_SUFFIXES = [".bzl", ".bazelrc", "MODULE.bazel", "MODULE.bazel.lock", "/Cargo.toml"]
+_EVERYTHING_PREFIXES = ["tools/bazel/"]
+
+# Paths a query word cannot hold safely.
+_UNQUOTABLE = ['"', "'", "\n"]
+
+_BUILD_FILES = ["BUILD.bazel", "BUILD"]
+
+# The `git diff --name-status` letter for a deleted file.
+_DELETED = "D"
+
+# Branches that always run the whole lane, as GIT_BRANCH or `git rev-parse
+# --abbrev-ref HEAD` name them (empty when unknown, HEAD when detached).
+_FULL_BRANCHES = ["", "main", "HEAD"]
+_DEFAULT_BASE = "main"
+_FULL_RUN_MARKER = "[ci full]"
+
+# `bazel query` exits 3 when --keep_going left out targets it could not
+# load, such as a changed file no rule refers to.
+_QUERY_PARTIAL = 3
+
+# `bazel test` exits 4 when the build passed and no test matched, as when no
+# selected target passes the lane's test tag filters.
+NO_TESTS_FOUND = 4
+
+# Matches the `manual` tag in a stringified tag list: such targets stay out
+# of wildcard patterns, so they stay out of the selection too.
+_MANUAL_TAG = "(^\\[|, )manual(, |\\]$)"
+
+PLAN_EVERYTHING = "everything"
+PLAN_TARGETS = "targets"
+
+# Names the selection's lines in the lane log.
+_LOG_PREFIX = "affected-tests: "
+
+# How many selected targets the lane log lists before eliding the rest.
+_LOGGED_TARGETS = 20
+
+def split_lane(argv):
+    """Splits `bazel test` arguments into flags and target patterns."""
+    if "--" in argv:
+        at = argv.index("--")
+        return argv[:at], argv[at + 1:]
+    flags = [arg for arg in argv if arg.startswith("-")]
+    patterns = [arg for arg in argv if not arg.startswith("-")]
+    return flags, patterns
+
+def _forces_everything(path):
+    if path in _EVERYTHING_FILES:
+        return True
+    if path.endswith(tuple(_EVERYTHING_SUFFIXES)):
+        return True
+    return path.startswith(tuple(_EVERYTHING_PREFIXES))
+
+def _quote(word):
+    return '"' + word + '"'
+
+def _label(package, path):
+    if package == "":
+        return "//:" + path
+    return "//" + package + ":" + path[len(package) + 1:]
+
+def plan(changes, package_of):
+    """The selection for `changes`, a list of (status letter, path) pairs.
+
+    `package_of(path)` names the Bazel package that owns a path ("" for the
+    root package). Returns (PLAN_EVERYTHING, reason) or
+    (PLAN_TARGETS, struct(seeds, packages)), where `packages` are the
+    packages whose BUILD file changed.
+    """
+    seeds = {}
+    packages = {}
+    for status, path in changes:
+        if _forces_everything(path):
+            return (PLAN_EVERYTHING, path + " can affect every target")
+        if any([mark in path for mark in _UNQUOTABLE]):
+            return (PLAN_EVERYTHING, "a changed path has a quote or newline in it")
+        package = package_of(path)
+        name = path.rpartition("/")[2]
+        if status == _DELETED or name in _BUILD_FILES:
+            # A deleted file has no label left, and a BUILD change can touch
+            # any rule of its package: start from all of them.
+            seeds["//" + package + ":all"] = True
+            if status != _DELETED:
+                packages[package] = True
+        else:
+            seeds[_label(package, path)] = True
+    return (PLAN_TARGETS, struct(seeds = sorted(seeds), packages = sorted(packages)))
+
+def universe(patterns):
+    """A query expression for a lane's target patterns."""
+    expression = ""
+    for pattern in patterns:
+        if pattern.startswith("-"):
+            expression += " - " + _quote(pattern[1:])
+        elif expression:
+            expression += " + " + _quote(pattern)
+        else:
+            expression = _quote(pattern)
+    return expression
+
+def affected_query(patterns, seeds):
+    scope = universe(patterns)
+    changed = " + ".join([_quote(seed) for seed in seeds])
+    return "rdeps(%s, %s) except attr(tags, '%s', %s)" % (scope, changed, _MANUAL_TAG, scope)
+
+def loading_query(packages):
+    """Loads the changed BUILD files' packages, which must not fail."""
+    return " + ".join([_quote("//" + package + ":all") for package in packages])
+
+def parse_changes(text):
+    """Reads `git diff --name-status --no-renames -z` output."""
+    fields = text.split("\x00")
+    return [(fields[at][:1], fields[at + 1]) for at in range(0, len(fields) - 1, 2)]
+
+def full_run(branch, messages):
+    """Why the whole lane runs whatever changed, or None."""
+    if branch in _FULL_BRANCHES:
+        return "%s runs every target" % (branch or "an unknown branch")
+    if _FULL_RUN_MARKER in messages:
+        return "a commit message asks for %s" % _FULL_RUN_MARKER
+    return None
+
+def _note(ctx, text):
+    ctx.std.io.stderr.write(_LOG_PREFIX + text + "\n")
+
+def _git(ctx, root, argv):
+    git = ctx.std.process.which("git")
+    if not git:
+        return None
+    result = command(ctx, git, argv, root).stdout("piped").stderr("piped").spawn().wait_with_output()
+    return result.stdout if result.status.success else None
+
+def _bazel_query(ctx, root, expression, keep_going):
+    argv = ["query", "--output=label"] + (["--keep_going"] if keep_going else []) + [expression]
+    return command(ctx, "bazel", argv, root).stdout("piped").spawn().wait_with_output()
+
+def _package_finder(ctx, root):
+    def package_of(path):
+        directory = path.rpartition("/")[0]
+        for _ in range(path.count("/")):
+            if any([ctx.std.fs.exists(root + "/" + directory + "/" + name) for name in _BUILD_FILES]):
+                return directory
+            directory = directory.rpartition("/")[0]
+        return ""
+    return package_of
+
+def _changes(ctx, root):
+    """(changes, None), or (None, why the whole lane runs)."""
+    branch = ctx.std.env.var("GIT_BRANCH")
+    if branch == None or branch == "":
+        branch = (_git(ctx, root, ["rev-parse", "--abbrev-ref", "HEAD"]) or "").strip()
+    reason = full_run(branch, "")
+    if reason:
+        return None, reason
+    base = "origin/" + (ctx.std.env.var("GIT_BASE_BRANCH") or _DEFAULT_BASE)
+    fork = _git(ctx, root, ["merge-base", "--end-of-options", base, "HEAD"])
+    if fork == None:
+        return None, "no merge base with %s" % base
+    fork = fork.strip()
+    log = _git(ctx, root, ["log", "--format=%B", fork + "..HEAD"])
+    diff = _git(ctx, root, ["diff", "--name-status", "--no-renames", "-z", fork, "HEAD", "--"])
+    if log == None or diff == None:
+        return None, "git could not list the changes since %s" % base
+    reason = full_run(branch, log)
+    if reason:
+        return None, reason
+    return parse_changes(diff), None
+
+def _selected(ctx, root, patterns, chosen):
+    """The selected labels, or None when the query could not be trusted."""
+    if chosen.packages:
+        loaded = _bazel_query(ctx, root, loading_query(chosen.packages), False)
+        if not loaded.status.success:
+            return None
+    result = _bazel_query(ctx, root, affected_query(patterns, chosen.seeds), True)
+    if not result.status.success and result.status.code != _QUERY_PARTIAL:
+        return None
+    return [label for label in result.stdout.splitlines() if label]
+
+def affected_lane(ctx, root, argv):
+    """The `bazel test` arguments for this change, or None to run nothing."""
+    changes, reason = _changes(ctx, root)
+    if changes != None:
+        kind, chosen = plan(changes, _package_finder(ctx, root))
+        if kind == PLAN_EVERYTHING:
+            reason = chosen
+    if reason:
+        _note(ctx, reason + "; running the whole lane")
+        return argv
+    flags, patterns = split_lane(argv)
+    labels = _selected(ctx, root, patterns, chosen)
+    if labels == None:
+        _note(ctx, "bazel query failed; running the whole lane")
+        return argv
+    if not labels:
+        _note(ctx, "no target in this lane depends on the %d changed files" % len(changes))
+        return None
+    shown = labels[:_LOGGED_TARGETS] + (["..."] if len(labels) > _LOGGED_TARGETS else [])
+    _note(ctx, "running %d targets that depend on the %d changed files:\n  %s" % (len(labels), len(changes), "\n  ".join(shown)))
+    # Bazel reads the file from the workspace root, so a relative TMPDIR
+    # must not leave the path relative.
+    listing = root_path(ctx.std.env.current_dir(), scratch_dir(ctx, "affected-tests-")) + "/targets"
+    ctx.std.fs.write(listing, "\n".join(labels) + "\n")
+    return flags + ["--target_pattern_file=" + listing]

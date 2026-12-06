@@ -3,6 +3,20 @@
 load("./lib/process.axl", "capture", "check", "exit_code")
 load("./lib/task-fixture.axl", "contains", "equal", "fixture_launcher", "fixture_workspace", "invoke_fixture", "write_fixture")
 
+# How the selection hands its targets to `bazel test`.
+_PATTERN_FILE = "--target_pattern_file="
+
+def _mock_affected_bazel(ctx, cwd, argv):
+    entry = " ".join(argv)
+    listing = [arg for arg in argv if arg.startswith(_PATTERN_FILE)]
+    if listing:
+        entry += " | " + ",".join(ctx.std.fs.read_to_string(listing[0][len(_PATTERN_FILE):]).splitlines())
+    equal(ctx.std.fs.try_append(cwd + "/bazel.log", entry + "\n"), True)
+    if argv[0] == "query":
+        ctx.std.io.stdout.write(ctx.std.env.var("FIXTURE_QUERY_OUTPUT") or "")
+        return int(ctx.std.env.var("FIXTURE_QUERY_CODE") or "0")
+    return int(ctx.std.env.var("FIXTURE_TEST_CODE") or "0")
+
 def mock_disk_tool(ctx, cwd, tool, argv):
     watching = ctx.std.env.var("VESPER_FIXTURE_CASE") == "disk-watch"
     slept = cwd + "/slept"
@@ -31,6 +45,8 @@ def mock_disk_tool(ctx, cwd, tool, argv):
         ctx.std.fs.write(slept, "")
         return 0
     equal(tool, "bazel")
+    if ctx.std.env.var("VESPER_FIXTURE_CASE") == "disk-affected" and argv[0] in ["query", "test"]:
+        return _mock_affected_bazel(ctx, cwd, argv)
     if watching:
         if argv[0] != "test":
             equal(argv, ["info", "output_base"])
@@ -109,6 +125,8 @@ def _test(ctx):
     equal(output.index("Bazel test") < output.index("reclaim-disk: disk use"), True)
     ctx.std.fs.write(lean, "\n")
     contains("Lean executable path is required", invoke_fixture(ctx, lane, cwd, 1, env).stderr)
+    ctx.std.fs.write(lean, "/actual lean/bin/lean\n")
+    _affected_lanes(ctx, root, cwd, env)
     return 0
 
 test_disk_ci = task(
@@ -116,3 +134,79 @@ test_disk_ci = task(
     summary = "Verify bounded temporary cleanup, watcher lifecycle and Bazel status propagation",
     implementation = _test,
 )
+
+_GIT = ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false"]
+
+def _commit(ctx, root, paths, message):
+    check(ctx, "git", ["add", "-A", "--"] + paths, root)
+    check(ctx, "git", _GIT + ["commit", "--quiet", "--message", message], root)
+
+def _bazel_calls(ctx, log):
+    return [line for line in ctx.std.fs.read_to_string(log).splitlines() if line.startswith(("query", "test"))]
+
+def _affected_lanes(ctx, root, cwd, env):
+    """A pull request lane runs only what its changes reach (#6189)."""
+    check(ctx, "git", ["init", "--quiet", "--initial-branch=feature"], root)
+    write_fixture(ctx, root + "/crates/demo/BUILD.bazel", "")
+    write_fixture(ctx, root + "/crates/demo/src/lib.rs", "base\n")
+    write_fixture(ctx, root + "/README.md", "base\n")
+    _commit(ctx, root, ["crates", "README.md"], "base")
+    check(ctx, "git", ["update-ref", "refs/remotes/origin/main", "HEAD"], root)
+    write_fixture(ctx, root + "/crates/demo/src/lib.rs", "changed\n")
+    ctx.std.fs.remove_file(root + "/README.md")
+    _commit(ctx, root, ["crates", "README.md"], "change")
+
+    log = root + "/bazel.log"
+    lane = ["ci", "bazel-tests", "--", "--config=ci", "--", "//...", "-//crates/skip/..."]
+    affected = dict(env, VESPER_FIXTURE_CASE = "disk-affected", GIT_BRANCH = "feature", GIT_BASE_BRANCH = "",
+                    FIXTURE_QUERY_OUTPUT = "//crates/demo:demo_test\n//crates/demo:demo\n", FIXTURE_QUERY_CODE = "3")
+    ctx.std.fs.write(log, "")
+    result = invoke_fixture(ctx, lane, cwd, 0, affected)
+    contains("running 2 targets that depend on the 2 changed files", result.stderr)
+    calls = _bazel_calls(ctx, log)
+    equal(len(calls), 2)
+    equal(calls[0], 'query --output=label --keep_going rdeps("//..." - "//crates/skip/...", "//:all" + "//crates/demo:src/lib.rs")' +
+                    " except attr(tags, '(^\\[|, )manual(, |\\]$)', \"//...\" - \"//crates/skip/...\")")
+    equal(calls[1].startswith("test --config=ci --target_pattern_file="), True)
+    equal(calls[1].endswith(" | //crates/demo:demo_test,//crates/demo:demo"), True)
+
+    # A selection with no test this lane runs passes; real failures still fail.
+    ctx.std.fs.write(log, "")
+    invoke_fixture(ctx, lane, cwd, 0, dict(affected, FIXTURE_TEST_CODE = "4"))
+    invoke_fixture(ctx, lane, cwd, 3, dict(affected, FIXTURE_TEST_CODE = "3"))
+
+    # Nothing affected runs nothing.
+    ctx.std.fs.write(log, "")
+    contains("no target in this lane depends on the 2 changed files",
+             invoke_fixture(ctx, lane, cwd, 0, dict(affected, FIXTURE_QUERY_OUTPUT = "")).stderr)
+    equal(_bazel_calls(ctx, log), ["query " + calls[0][len("query "):]])
+    _whole_lanes(ctx, root, cwd, lane, affected)
+
+def _whole_lanes(ctx, root, cwd, lane, affected):
+    """Main, `[ci full]`, global inputs and failed lookups run every target."""
+    log = root + "/bazel.log"
+    whole = "test --config=ci -- //... -//crates/skip/..."
+    for variables in [{"FIXTURE_QUERY_CODE": "2"}, {"GIT_BRANCH": "main"}, {"GIT_BASE_BRANCH": "missing"}]:
+        ctx.std.fs.write(log, "")
+        contains("running the whole lane", invoke_fixture(ctx, lane, cwd, 0, dict(affected, **variables)).stderr)
+        equal(_bazel_calls(ctx, log)[-1], whole)
+        invoke_fixture(ctx, lane, cwd, 4, dict(affected, FIXTURE_TEST_CODE = "4", **variables))
+
+    # A changed BUILD file must load before its query is trusted.
+    write_fixture(ctx, root + "/crates/demo/BUILD.bazel", "# changed\n")
+    _commit(ctx, root, ["crates"], "BUILD change")
+    ctx.std.fs.write(log, "")
+    invoke_fixture(ctx, lane, cwd, 0, affected)
+    equal(_bazel_calls(ctx, log)[0], 'query --output=label "//crates/demo:all"')
+
+    # `[ci full]` and a change every target sees run the whole lane.
+    check(ctx, "git", _GIT + ["commit", "--quiet", "--allow-empty", "--message", "retry\n\n[ci full]"], root)
+    ctx.std.fs.write(log, "")
+    contains("[ci full]", invoke_fixture(ctx, lane, cwd, 0, affected).stderr)
+    equal(_bazel_calls(ctx, log), [whole])
+    check(ctx, "git", ["reset", "--quiet", "--hard", "HEAD~1"], root)
+    write_fixture(ctx, root + "/tools/bazel/defs.bzl", "")
+    _commit(ctx, root, ["tools"], "Starlark change")
+    ctx.std.fs.write(log, "")
+    contains("tools/bazel/defs.bzl can affect every target", invoke_fixture(ctx, lane, cwd, 0, affected).stderr)
+    equal(_bazel_calls(ctx, log), [whole])

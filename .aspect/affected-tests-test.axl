@@ -1,0 +1,77 @@
+"""Tests for choosing the Bazel targets a pull request affects (#6189).
+
+disk-ci-test.axl runs the selection end to end in a Git fixture.
+"""
+
+load("./affected-tests.axl", "PLAN_EVERYTHING", "PLAN_TARGETS", "affected_query", "full_run", "loading_query", "parse_changes", "plan", "split_lane", "universe")
+load("./lib/task-fixture.axl", "equal")
+
+_PACKAGES = ["crates/demo", "crates/demo/sub"]
+
+def _package_of(path):
+    owners = [package for package in _PACKAGES if path.startswith(package + "/")]
+    return sorted(owners)[-1] if owners else ""
+
+def _everything(paths):
+    for path in paths:
+        kind, reason = plan([("M", path)], _package_of)
+        equal(kind, PLAN_EVERYTHING)
+        equal(reason.startswith(path), True)
+
+def _test(ctx: TaskContext) -> int:
+    # Both `bazel test` argument shapes the BuildBuddy lanes use.
+    equal(split_lane(["--config=ci", "--", "//...", "-//crates/aura/..."]), (["--config=ci"], ["//...", "-//crates/aura/..."]))
+    equal(split_lane(["--config=ci", "//...", "--build_tests_only"]), (["--config=ci", "--build_tests_only"], ["//..."]))
+
+    equal(parse_changes("M\x00src/lib.rs\x00D\x00old file.rs\x00"), [("M", "src/lib.rs"), ("D", "old file.rs")])
+    equal(parse_changes(""), [])
+
+    # Changes every target can see run the whole lane.
+    _everything([
+        "MODULE.bazel", "tools/vesper.MODULE.bazel", ".bazelrc", "tools/ci.bazelrc", "tools/bazel/defs.bzl",
+        "crates/demo/rules.bzl", "Cargo.toml", "Cargo.lock", "crates/demo/Cargo.toml", "buildbuddy.yaml",
+        "lean-toolchain", ".aspect/disk-ci.axl", ".aspect/affected-tests.axl", ".aspect/lean-ci.axl",
+    ])
+    kind, reason = plan([("M", "docs/it's.md")], _package_of)
+    equal(kind, PLAN_EVERYTHING)
+
+    # Files become labels of the package that owns them; BUILD changes and
+    # deletions start from every rule of the package.
+    kind, chosen = plan([
+        ("M", "crates/demo/src/lib.rs"),
+        ("A", "crates/demo/sub/data/case one.txt"),
+        ("M", "README.md"),
+        ("M", "crates/demo/BUILD.bazel"),
+        ("D", "crates/demo/sub/gone.rs"),
+        ("M", ".github/workflows/ci-gate.yml"),
+    ], _package_of)
+    equal(kind, PLAN_TARGETS)
+    equal(chosen.seeds, [
+        "//:.github/workflows/ci-gate.yml", "//:README.md", "//crates/demo/sub:all", "//crates/demo/sub:data/case one.txt",
+        "//crates/demo:all", "//crates/demo:src/lib.rs",
+    ])
+    equal(chosen.packages, ["crates/demo"])
+    equal(loading_query(chosen.packages), '"//crates/demo:all"')
+    equal(loading_query([""]), '"//:all"')
+
+    equal(universe(["//...", "-//crates/aura/..."]), '"//..." - "//crates/aura/..."')
+    equal(universe(["//crates/a/...", "//crates/b/..."]), '"//crates/a/..." + "//crates/b/..."')
+    query = affected_query(["//...", "-//x/..."], ["//:README.md", "//a:all"])
+    equal(query.startswith('rdeps("//..." - "//x/...", "//:README.md" + "//a:all") except attr(tags, '), True)
+    equal(query.endswith(', "//..." - "//x/...")'), True)
+
+    # Main, an unknown branch, and `[ci full]` run everything.
+    for branch in ["", "main", "HEAD"]:
+        equal(full_run(branch, "") != None, True)
+    equal(full_run("feature", "fix\n[ci full]\n") != None, True)
+    equal(full_run("feature", "fix\n"), None)
+
+    ctx.std.io.stdout.write("Passed affected test selection cases\n")
+    return 0
+
+test_affected_tests = task(
+    kind = "affected-tests",
+    group = ["ci", "tests"],
+    summary = "Test choosing the Bazel targets a pull request affects",
+    implementation = _test,
+)

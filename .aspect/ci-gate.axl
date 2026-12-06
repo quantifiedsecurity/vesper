@@ -1,0 +1,145 @@
+"""Post one "CI gate" commit status that sums up every CI result for a commit.
+
+Branch protection requires this one status (#6189) instead of a list of
+BuildBuddy contexts kept in step with buildbuddy.yaml by hand. The BuildBuddy
+checks a commit must pass are the actions in that commit's own
+buildbuddy.yaml; every GitHub Actions run that checks the commit (pull
+request and push runs, and Platforms runs dispatched for it) must pass too.
+"""
+
+load("./lib/process.axl", "capture", "command")
+
+GATE_CONTEXT = "CI gate"
+
+# GitHub caps a commit status description at 140 characters.
+_DESCRIPTION_LIMIT = 140
+
+# Workflow run events that check the commit itself. Runs started by a
+# `status` or `workflow_run` event (this gate, the native dispatcher) only
+# react to other results.
+_CHECKING_EVENTS = ["pull_request", "push"]
+
+# Platforms is dispatched for a pull request head (native-checks.yml); its
+# macOS and Windows jobs check that commit.
+_DISPATCHED_CHECKS = [".github/workflows/platforms.yml"]
+
+_RUN_PASSED = ["success", "neutral", "skipped"]
+_STATUS_FAILED = ["failure", "error"]
+_STATUS_PASSED = "success"
+_RUN_COMPLETED = "completed"
+
+STATE_SUCCESS = "success"
+STATE_FAILURE = "failure"
+STATE_PENDING = "pending"
+
+def buildbuddy_checks(config):
+    """The BuildBuddy action names, which are its commit status contexts."""
+    return [action["name"] for action in config["actions"]]
+
+def _checks_commit(run):
+    if run["event"] in _CHECKING_EVENTS:
+        return True
+    return run["event"] == "workflow_dispatch" and run["path"] in _DISPATCHED_CHECKS
+
+def _latest_runs(runs):
+    # A workflow started again for the same commit and event (a cancelled run
+    # pushed again) leaves its older run behind; only the newest counts.
+    latest = {}
+    for run in runs:
+        if not _checks_commit(run):
+            continue
+        key = (run["path"], run["event"])
+        if key not in latest or latest[key]["run_number"] < run["run_number"]:
+            latest[key] = run
+    return [latest[key] for key in sorted(latest)]
+
+def _describe(verb, names):
+    text = verb + ": " + ", ".join(names)
+    if len(text) <= _DESCRIPTION_LIMIT:
+        return text
+    return text[:_DESCRIPTION_LIMIT - 3] + "..."
+
+def gate_verdict(expected, statuses, runs):
+    """The gate's (state, description) for one commit.
+
+    `expected` lists the BuildBuddy contexts, `statuses` maps each reported
+    context to its latest state, and `runs` holds the commit's GitHub
+    Actions workflow runs.
+    """
+    failed = []
+    waiting = []
+    for name in expected:
+        state = statuses.get(name, "absent")
+        if state in _STATUS_FAILED:
+            failed.append(name)
+        elif state != _STATUS_PASSED:
+            waiting.append(name)
+    checking = _latest_runs(runs)
+    for run in checking:
+        if run["status"] != _RUN_COMPLETED:
+            waiting.append(run["name"])
+        elif run["conclusion"] not in _RUN_PASSED:
+            failed.append(run["name"])
+    if failed:
+        return (STATE_FAILURE, _describe("Failed", failed))
+    if waiting:
+        return (STATE_PENDING, _describe("Waiting for", waiting))
+    return (STATE_SUCCESS, "%d BuildBuddy checks and %d workflow runs passed" % (len(expected), len(checking)))
+
+def _required(ctx, name):
+    value = ctx.std.env.var(name)
+    if not value:
+        ctx.std.process.exit(2, name + " is required")
+    return value
+
+def _gh(ctx, root, argv):
+    return capture(ctx, "gh", argv, root)
+
+def _expected(ctx, root, repo, sha):
+    # The commit's own buildbuddy.yaml, read as data: a pull request that adds
+    # or removes a check changes what its gate waits for. Only main's copy of
+    # this task runs.
+    text = _gh(ctx, root, ["api", "-H", "Accept: application/vnd.github.raw", "repos/%s/contents/buildbuddy.yaml?ref=%s" % (repo, sha)])
+    scratch = ctx.std.fs.mkdtemp(prefix = "ci-gate-")
+    ctx.defer(lambda: ctx.std.fs.remove_dir_all(scratch))
+    path = scratch + "/buildbuddy.yaml"
+    ctx.std.fs.write(path, text)
+    yq = ctx.std.process.which("yq")
+    if not yq:
+        ctx.std.process.exit(2, "yq is required to read buildbuddy.yaml")
+    return buildbuddy_checks(json.decode(capture(ctx, yq, ["eval", "--output-format=json", "explode(.)", path], root)))
+
+def _statuses(ctx, root, repo, sha):
+    combined = json.decode(_gh(ctx, root, ["api", "repos/%s/commits/%s/status?per_page=100" % (repo, sha)]))
+    return {entry["context"]: entry["state"] for entry in combined["statuses"]}
+
+def _runs(ctx, root, repo, sha):
+    rows = _gh(ctx, root, [
+        "api", "--paginate", "repos/%s/actions/runs?head_sha=%s&per_page=100" % (repo, sha),
+        "--jq", ".workflow_runs[] | {name, path, event, status, conclusion, run_number} | @json",
+    ])
+    return [json.decode(row) for row in rows.splitlines() if row]
+
+def _gate(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    repo = _required(ctx, "REPO")
+    sha = _required(ctx, "SHA")
+    state, description = gate_verdict(_expected(ctx, root, repo, sha), _statuses(ctx, root, repo, sha), _runs(ctx, root, repo, sha))
+    ctx.std.io.stdout.write("%s: %s (%s)\n" % (GATE_CONTEXT, state, description))
+    argv = [
+        "api", "repos/%s/statuses/%s" % (repo, sha),
+        "-f", "state=" + state, "-f", "context=" + GATE_CONTEXT, "-f", "description=" + description,
+    ]
+    target = ctx.std.env.var("RUN_URL")
+    if target:
+        argv.extend(["-f", "target_url=" + target])
+    if not command(ctx, "gh", argv, root).status().success:
+        ctx.std.process.exit(1, "could not post the %s status" % GATE_CONTEXT)
+    return 0
+
+ci_gate = task(
+    kind = "gate",
+    group = ["ci"],
+    summary = "Post the single CI gate status for a commit from its BuildBuddy and GitHub Actions results",
+    implementation = _gate,
+)

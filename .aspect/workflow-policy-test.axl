@@ -443,6 +443,36 @@ def _self_host_differentials_run_as_their_own_buildbuddy_check(h):
     _contains('_SELF_HOST_MEMORY = "resources:memory:6144"', defs)
     _contains("--local_resources=memory=18432", h.read(".bazelrc"))
 
+def _ci_gate_sums_up_every_result_for_branch_protection(h):
+    # #6189: branch protection requires the one `CI gate` status instead of a
+    # hand-kept list of BuildBuddy contexts.
+    gate = h.workflow("ci-gate.yml")
+    _equal(sorted(gate["on"]), ["status", "workflow_run"])
+    _equal(gate["on"]["workflow_run"]["types"], ["completed"])
+    _equal(gate["permissions"]["statuses"], "write")
+    # It waits on every workflow that checks a commit: each one with a
+    # pull_request or push trigger, and Platforms, which native-checks.yml
+    # dispatches for a pull request head.
+    checking = ["Platforms"]
+    for path in h.ctx.std.fs.read_dir(h.root + "/.github/workflows"):
+        name = path.path.rpartition("/")[2]
+        if name == "ci-gate.yml" or not name.endswith(".yml"):
+            continue
+        workflow = h.workflow(name)
+        triggers = workflow["on"]
+        if "pull_request" in triggers or "push" in triggers:
+            checking.append(workflow["name"])
+    _equal(sorted(gate["on"]["workflow_run"]["workflows"]), sorted({name: True for name in checking}.keys()))
+    job = gate["jobs"]["gate"]
+    _contains("github.event.context != 'CI gate'", job["if"])
+    tools, aspect, post = job["steps"]
+    # Main's task code runs; the commit only supplies buildbuddy.yaml as data.
+    _equal(tools["with"]["ref"], "${{ github.workflow_sha }}")
+    _equal(post["run"], "aspect ci gate")
+    _contains("github.event.workflow_run.head_sha", post["env"]["SHA"])
+    _contains('load("./ci-gate.axl", "GATE_CONTEXT")', h.read(".aspect/release-validation.axl"))
+    _contains('load("./ci-gate.axl", "GATE_CONTEXT")', h.read(".aspect/native-dispatch.axl"))
+
 def _native_checks_start_only_after_the_gate_and_buildbuddy(h):
     native = h.workflow("native-checks.yml")
     _equal(sorted(native["on"]), ["status"])
@@ -450,10 +480,10 @@ def _native_checks_start_only_after_the_gate_and_buildbuddy(h):
     _contains("github.event.state == 'success'", job["if"])
     _equal(job["runs-on"], "ubuntu-latest")
     steps = job["steps"]
-    for context in ("Test all targets", "Self-host differentials", "Self-host differentials 2",
-                    "Self-host codegen differentials", "Stage 2 builder differentials", "Hybrid driver tests", "Aura GTK tests",
-                    "Lean replay", "Lean replay 2", "Native and acceptance scripts"):
-        _contains(context, job["if"])
+    # Any BuildBuddy status may complete the picture; find-native-dispatch
+    # reads the rest from the commit (no list of check names, #6189).
+    _contains("github.event.context != 'CI gate'", job["if"])
+    _absent("Test all targets", job["if"])
     names = [s.get("uses") or s.get("name") for s in steps]
     gate = names.index("./.gate/.github/actions/merge-gate")
     find = _first([i for i, s in enumerate(steps) if s.get("run") == "aspect ci find-native-dispatch"])
@@ -729,6 +759,7 @@ def _run(ctx):
         _anvil_workflow_requires_live_oci,
         _interop_workflows_select_after_merge_gate,
         _self_host_differentials_run_as_their_own_buildbuddy_check,
+        _ci_gate_sums_up_every_result_for_branch_protection,
         _native_checks_start_only_after_the_gate_and_buildbuddy,
         _dedup_retains_distinct_features_and_moves_stdio_checks,
         _release_is_read_only_full_validation_before_ready,

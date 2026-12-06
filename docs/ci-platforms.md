@@ -312,3 +312,56 @@ If the scope script cannot read the diff, it runs the replay suite. A
 regression in a skipped replay test shows up on the next `main` run; treat it
 like any red main. When you add a test that reads new Lean-facing inputs, tag
 it `lean_replay` only if those inputs are in the trigger list.
+
+## The CI gate
+
+Branch protection requires one status, `CI gate` (#6189). The `CI gate`
+workflow (`.github/workflows/ci-gate.yml`, `aspect ci gate` in
+`.aspect/ci-gate.axl`) runs on every BuildBuddy status and every finished
+run of a workflow that checks a pull request, and posts `CI gate` on the
+commit:
+
+- It waits for every action in that commit's own `buildbuddy.yaml`, so a pull
+  request that adds, splits or removes a BuildBuddy check changes what its
+  gate waits for, with no ruleset change.
+- It waits for every GitHub Actions run of the commit started by a
+  `pull_request` or `push` event, and for Platforms runs dispatched for it.
+  Only the newest run of each workflow counts, so a rerun replaces a
+  cancelled run.
+- It fails as soon as any of them fails, stays pending while any is unfinished,
+  and passes when all have passed. Its description names the checks it is
+  waiting for or that failed.
+
+It runs from main's copy of the workflow and task, and reads the commit's
+`buildbuddy.yaml` only as data. `workflow_run` must name the workflows it
+follows. Add a new workflow with a `pull_request` or `push` trigger to that
+list; `aspect ci tests workflows` fails until you do. `Native platform
+checks` and release validation read the same statuses: the dispatcher skips
+the gate's own status, and release validation requires `CI gate` on the
+candidate SHA.
+
+## Affected targets on pull requests
+
+On a pull request branch, each BuildBuddy test lane (`aspect ci bazel-tests`,
+`.aspect/affected-tests.axl`) runs only the targets in its patterns that
+depend on a file the branch changed, found with `bazel query rdeps` from
+the merge base with `origin/main`. The lane's tag filters still apply. A lane
+with nothing affected passes without running Bazel. A selection that holds
+no test the lane runs passes too: Bazel's exit 4, no tests found, counts as
+a pass.
+
+The whole lane runs instead:
+
+- on main and scheduled runs;
+- when a commit message on the branch has `[ci full]`;
+- when the branch changes something every target can see: `MODULE.bazel`,
+  a `.bazelrc`, any `.bzl` file, `tools/bazel/`, a `Cargo.toml` or
+  `Cargo.lock`, `buildbuddy.yaml`, `lean-toolchain`, or the runner's own
+  tasks (`_EVERYTHING_FILES` in `.aspect/affected-tests.axl`);
+- when the selection cannot be worked out: no merge base, a failed query, or
+  a changed BUILD file whose package does not load.
+
+A changed BUILD file, or a deleted file, starts the query from every rule of
+its package. A test that reads a file outside its Bazel inputs is invisible
+to the query. Declare the file in `data`, or put `[ci full]` in the commit
+message.
