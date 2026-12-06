@@ -798,7 +798,7 @@ pub fn read_object(bytes: &[u8]) -> Result<Program, ElfError> {
     let license = match sec("license") {
         Some(s) => {
             let d = s.data().map_err(|e| ElfError::Read(e.to_string()))?;
-            let end = d.iter().position(|&c| c == 0).unwrap_or(d.len());
+            let end = cstr_len(d);
             String::from_utf8(d[..end].to_vec())
                 .map_err(|_| ElfError::Malformed("license is not UTF-8".into()))?
         }
@@ -882,9 +882,7 @@ pub fn read_object(bytes: &[u8]) -> Result<Program, ElfError> {
         if sym.section_index() != maps_index || maps_index.is_none() {
             return Err(ElfError::Malformed("relocation to a non-map symbol".into()));
         }
-        let m = map_at
-            .iter()
-            .position(|&a| a == sym.address())
+        let m = find_u64(&map_at, sym.address())
             .ok_or_else(|| ElfError::Malformed("relocation to unknown map".into()))?;
         let slot = apply_reloc(&mut insns, off, false, m)?;
         map_relocs.push((slot, m));
@@ -1180,6 +1178,102 @@ mod subprog_symbol_spans_differential {
                     40 + (i as u64 & 7),
                 );
                 acc_r ^= s[0].1;
+            }
+            let d_r = t_r0.elapsed().as_nanos();
+            std::hint::black_box(acc_r);
+
+            let ratio = d_v as f64 / d_r.max(1) as f64;
+            eprintln!("round {round}: vesper={d_v}ns rust={d_r}ns ratio={ratio:.3}x");
+            ratios.push(ratio);
+        }
+        ratios.sort_by(|a, b| a.total_cmp(b));
+        eprintln!("ABBA median={:.3}x", ratios[2]);
+    }
+}
+
+fn cstr_len(bytes: &[u8]) -> usize {
+    #[cfg(vesper_port)]
+    {
+        crate::port_binding::elf_cstr_len(bytes) as usize
+    }
+    #[cfg(not(vesper_port))]
+    {
+        cstr_len_reference(bytes)
+    }
+}
+
+#[cfg(any(test, not(vesper_port)))]
+fn cstr_len_reference(bytes: &[u8]) -> usize {
+    bytes.iter().position(|&c| c == 0).unwrap_or(bytes.len())
+}
+
+fn find_u64(hay: &[u64], needle: u64) -> Option<usize> {
+    #[cfg(vesper_port)]
+    {
+        const IDX_OUT_WORDS: usize = 1;
+        let mut idx_out = [0u64; IDX_OUT_WORDS];
+        if crate::port_binding::elf_find_u64(hay, needle, &mut idx_out) {
+            Some(idx_out[0] as usize)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(vesper_port))]
+    {
+        find_u64_reference(hay, needle)
+    }
+}
+
+#[cfg(any(test, not(vesper_port)))]
+fn find_u64_reference(hay: &[u64], needle: u64) -> Option<usize> {
+    hay.iter().position(|&a| a == needle)
+}
+
+#[cfg(all(test, vesper_port))]
+mod elf_scans_differential {
+    use super::*;
+
+    #[test]
+    fn vesper_elf_scans_match_reference() {
+        let cstr_cases: [&[u8]; 5] = [b"", b"\0", b"GPL\0extra", b"Dual BSD/GPL", b"abc\0\0"];
+        for bytes in cstr_cases {
+            assert_eq!(cstr_len(bytes), cstr_len_reference(bytes), "{bytes:?}");
+        }
+
+        let hay = [0u64, 16, 48, 96];
+        for needle in [0u64, 16, 48, 96, 128] {
+            assert_eq!(
+                find_u64(&hay, needle),
+                find_u64_reference(&hay, needle),
+                "{needle}"
+            );
+        }
+        assert_eq!(find_u64(&[], 0), find_u64_reference(&[], 0));
+    }
+
+    #[test]
+    #[ignore = "ABBA wall-clock benchmark; run with --ignored --nocapture"]
+    fn abba_elf_scans() {
+        const ITERS: usize = 100_000;
+        let lic = b"Dual BSD/GPL\0";
+        let hay = [0u64, 16, 48, 96, 144];
+        let mut ratios = Vec::with_capacity(5);
+        for round in 0..5 {
+            let t_v0 = std::time::Instant::now();
+            let mut acc_v = 0usize;
+            for i in 0..ITERS {
+                acc_v ^= cstr_len(std::hint::black_box(lic));
+                acc_v ^= find_u64(std::hint::black_box(&hay), (i as u64 & 3) * 48).unwrap_or(0);
+            }
+            let d_v = t_v0.elapsed().as_nanos();
+            std::hint::black_box(acc_v);
+
+            let t_r0 = std::time::Instant::now();
+            let mut acc_r = 0usize;
+            for i in 0..ITERS {
+                acc_r ^= cstr_len_reference(std::hint::black_box(lic));
+                acc_r ^= find_u64_reference(std::hint::black_box(&hay), (i as u64 & 3) * 48)
+                    .unwrap_or(0);
             }
             let d_r = t_r0.elapsed().as_nanos();
             std::hint::black_box(acc_r);

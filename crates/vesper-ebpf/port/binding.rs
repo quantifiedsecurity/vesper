@@ -1192,6 +1192,8 @@ unsafe extern "C" {
     fn vesper_ebpf_core_target_value(kind: i64, lt: *mut u64, ltext: *mut u64, access: *mut u64, tab: *mut u64, idx: *mut u64, strs: *mut u64, ids: *mut u64, value: *mut u64, bad: *mut u64) -> i64;
     fn vesper_ebpf_core_values(kind: i64, lt: *mut u64, ltext: *mut u64, access: *mut u64, tab: *mut u64, idx: *mut u64, strs: *mut u64, cands: *mut u64) -> i64;
     fn vesper_ebpf_elf_apply_reloc(insns: *mut u64, off: i64, kind: i64, map_idx: i64) -> i64;
+    fn vesper_ebpf_elf_cstr_len(bytes: *mut u64) -> i64;
+    fn vesper_ebpf_elf_find_u64(hay: *mut u64, needle: i64, idx_out: *mut u64) -> i64;
     fn vesper_ebpf_elf_map_fields(kind_type: i64, is_ringbuf: i64, key_size: i64, value_size: i64, max_entries: i64, flags: i64, dst: *mut u64) -> i64;
     fn vesper_ebpf_elf_maps_btf(maps: *mut u64, names: *mut u64) -> i64;
     fn vesper_ebpf_elf_needs_ext(kfuncs_len: i64, core_relos_len: i64, lines_len: i64, subprog_count: i64) -> i64;
@@ -1663,6 +1665,24 @@ pub fn elf_apply_reloc(insns: &mut [crate::port::vesper__ebpf__insn__RawInsn], o
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(insns, |view_insns| unsafe { vesper_ebpf_elf_apply_reloc(view_insns, off as i64, kind as i64, map_idx as i64) });
     raw as u64
+}
+
+/// Calls `elf_cstr_len` of the Vesper library `ebpf` (`vesper_ebpf_elf_cstr_len`).
+pub fn elf_cstr_len(bytes: &[u8]) -> u64 {
+    // SAFETY: `vesper_ebpf_elf_cstr_len` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_ebpf_elf_cstr_len(view_bytes) });
+    raw as u64
+}
+
+/// Calls `elf_find_u64` of the Vesper library `ebpf` (`vesper_ebpf_elf_find_u64`).
+pub fn elf_find_u64(hay: &[u64], needle: u64, idx_out: &mut [u64]) -> bool {
+    // SAFETY: `vesper_ebpf_elf_find_u64` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(hay, |view_hay| vesper_port_abi::with_slice_mut(idx_out, |view_idx_out| unsafe { vesper_ebpf_elf_find_u64(view_hay, needle as i64, view_idx_out) }));
+    raw != 0
 }
 
 /// Calls `elf_map_fields` of the Vesper library `ebpf` (`vesper_ebpf_elf_map_fields`).
