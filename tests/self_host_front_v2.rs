@@ -320,6 +320,14 @@ fn generator_syntax_matches_the_rust_cst() {
         "gen fn f() -> i64 { return 1; }",
         "gen fn f() { let call = || { yield; }; }",
         "gen fn f() { handle Ping in { yield; } with { ping(k) => k(()), } }",
+        // A parameter without a type cannot be captured (E0002 at the parameter).
+        "gen fn values(low: i64, high: i64, middle",
+        "gen fn f(x, y: i64) -> i64 { yield y; }",
+        "gen fn f(a: i64, x) -> i64 { yield a; } fn g() -> i64 { 0 }",
+        "gen fn f(self) -> i64 { yield 1; }",
+        "copy struct H { v: i64 } impl H { gen fn one(self, n) -> i64 { yield self.v; } }",
+        "copy struct H { v: i64 } impl H { gen fn one(self) -> i64 { yield self.v; } }",
+        "copy gen fn f(x) -> i64 { yield 1; }",
     ] {
         let difference = compare(source);
         assert!(difference.is_none(), "{source}: {difference:?}");

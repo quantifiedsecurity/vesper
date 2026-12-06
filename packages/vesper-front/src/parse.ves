@@ -1310,7 +1310,7 @@ fn declaration(inout p: P) -> bool {
         return true;
     }
     if at_generator_item(in p, 0) {
-        generator_function(inout p);
+        generator_function(inout p, false);
         return true;
     }
     let mut tiled = false;
@@ -1467,7 +1467,7 @@ fn declaration(inout p: P) -> bool {
                 if public_generator {
                     bump(inout p);
                 }
-                generator_function(inout p);
+                generator_function(inout p, true);
             } else if at_method(in p) {
                 method(inout p);
             } else {
@@ -1510,6 +1510,10 @@ fn at_generator_expression(in p: P) -> bool {
 }
 
 const SYNTAX_DIAGNOSTIC: u8 = 2;
+// The first parameter a generator constructor cannot take, if any.
+const PARAM_OK: u8 = 0;
+const PARAM_CAPTURE: u8 = 1;
+const PARAM_UNTYPED: u8 = 2;
 const GENERATOR_RETURN_DIAGNOSTIC: u8 = 220;
 const YIELD_CONTEXT_DIAGNOSTIC: u8 = 222;
 
@@ -1545,14 +1549,35 @@ fn generator_block(inout p: P) -> Ex {
     body
 }
 
-fn generator_function(inout p: P) {
+// `Parser::generator_function` and the parameter check of `lower_generator`:
+// a constructor captures its parameters before stepping, so one with no
+// type is an E0002 at the parameter (an `inout` or projected parameter is
+// an E0320, which has no code here, and ends the check first). Neither is
+// reported for a `copy` generator or in the surface profile, which stop
+// before the check.
+fn generator_function(inout p: P, method: bool) {
+    let copy_mode = at(in p, k_copy());
     generator_mode(inout p);
     let rows = p.rows_trail.len();
     let values = p.vals_trail.len();
+    p.method_header = method;
     function_header(inout p);
+    p.method_header = false;
+    let bad = p.bad_param;
+    let start = p.bad_start;
+    let end = p.bad_end;
     generator_block(inout p);
     rows_restore(inout p, rows);
     vals_restore(inout p, values);
+    if bad == PARAM_UNTYPED && !copy_mode && !p.surface {
+        generator_diagnostic(
+            inout p,
+            SYNTAX_DIAGNOSTIC,
+            start,
+            end,
+            in "this generator parameter requires a known type and supported capture mode"
+        );
+    }
 }
 
 fn inline_generator(inout p: P) -> Ex {
@@ -1687,25 +1712,44 @@ fn header_note(inout p: P, start: u64, clean: bool, nongeneric: bool) {
 
 // `Parser::params`. Pushes each parameter's name symbol on `binds`.
 fn params(inout p: P, end: u8) {
+    let header = end == k_r_paren();
+    if header {
+        p.bad_param = PARAM_OK;
+    }
+    let mut first = true;
     loop {
         if at(in p, end) || at(in p, k_eof()) {
             return;
         }
         let start = cur_start(in p);
         let uses = p.aliases.len();
+        let inout_mode = at(in p, k_inout());
         let root_mode = pass(inout p);
+        let receiver = at(in p, k_self_kw());
         let name = lower(inout p);
         let sym = tsym(in p, name);
         p.binds.push(sym);
         let projected = eat(inout p, k_dot());
+        let mut projections = false;
         if projected {
-            let (branches_marked, _) = place_tree(inout p);
+            let (branches_marked, has_leaf) = place_tree(inout p);
+            projections = has_leaf;
             if root_mode && branches_marked {
                 err(inout p, in "put pass modes on the parameter or its projection branches");
             }
         }
+        let mut untyped = true;
         if eat(inout p, k_colon()) {
-            ty(inout p);
+            untyped = ty(inout p) == t_infer();
+        }
+        if header && p.bad_param == PARAM_OK {
+            if inout_mode || projections {
+                p.bad_param = PARAM_CAPTURE;
+            } else if untyped && !(receiver && first && p.method_header) {
+                p.bad_param = PARAM_UNTYPED;
+                p.bad_start = start;
+                p.bad_end = last_end(in p);
+            }
         }
         // A parameter's alias errors point at the parameter.
         alias_uses_span(inout p, uses, start, last_end(in p));
@@ -1715,6 +1759,7 @@ fn params(inout p: P, end: u8) {
             p.param_notes.push(name);
             p.param_notes.push(if projected { 1 } else { 0 });
         }
+        first = false;
         if !eat(inout p, k_comma()) {
             return;
         }
@@ -4089,6 +4134,10 @@ fn parse_tokens_new(
         ev: ChunkSeq::with_capacity[u32](add(ntok, ntok >> 1)),
         no_struct: false,
         in_generator: false,
+        bad_param: PARAM_OK,
+        bad_start: 0,
+        bad_end: 0,
+        method_header: false,
         conditional_pattern: false,
         rows: ChunkSeq::new[u32](),
         rows_trail: ChunkSeq::new[u32](),
