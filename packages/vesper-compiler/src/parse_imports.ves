@@ -1,0 +1,202 @@
+// Item-level imports (manuscript ch 2.2 `UseDecl`, lane F0 #873, #880):
+// `pub? use (@scope/name | self | super (:: super)*) (:: segment)* ::
+// (item (as alias)? | { list });`. The seed keeps an import's tokens flat
+// in its ITEM node, so these only consume tokens.
+
+fn super_word() -> i64 {
+    0x7375706572
+}
+
+// An import path's root: `@scope/name`, `self` or `super`.
+fn parse_at_import_root(
+    p: ParseCursor,
+    n: i64
+) -> bool eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+    let k = parse_nth(p, n).kind;
+    k == at_kind() || k == self_kind() || parse_at_word(p, n, super_word())
+}
+
+// `use <root>` or `pub use <root>` at the cursor.
+fn parse_at_import(p: ParseCursor) -> bool eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+    (parse_at_word(p, 0, use_word()) && parse_at_import_root(p, 1))
+        || (parse_at_word(p, 0, pub_word())
+            && parse_at_word(p, 1, use_word())
+            && parse_at_import_root(p, 2))
+}
+
+// `use name::...`, an import whose path has no root.
+fn parse_at_rootless_import(
+    p: ParseCursor
+) -> bool eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+    parse_at_word(p, 0, use_word())
+        && parse_nth(p, 1).kind == lower_kind()
+        && parse_nth(p, 2).kind == colon_colon_kind()
+}
+
+fn parse_import(p: ParseCursor) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+    let q = if parse_at_word(p, 0, pub_word()) {
+        parse_bump(p)
+    } else {
+        p
+    };
+    let q = parse_bump(q);
+    let q = if parse_at(q, at_kind()) {
+        parse_package_name(parse_bump(q), false, false)
+    } else if parse_at_word(q, 0, super_word()) {
+        parse_supers(parse_bump(q))
+    } else {
+        parse_bump(q)
+    };
+    parse_expect(parse_import_path(q), semi_kind())
+}
+
+// The adjacent tokens of `@scope/name` or `@scope::name` after the `@`
+// (the seed's `package_name`).
+fn parse_package_name(
+    p: ParseCursor,
+    separated: bool,
+    named: bool
+) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+    let k = parse_kind(p);
+    if p.cur.start != p.pos {
+        p
+    } else if k == lower_kind() || k == minus_kind() || k == slash_kind() || k == int_kind() {
+        parse_package_name(parse_bump(p), separated || k == slash_kind(), true)
+    } else if k == colon_colon_kind()
+        && !separated
+        && named
+        && parse_nth(p, 1).kind == lower_kind()
+        && parse_nth(p, 1).start == p.cur.end
+    {
+        parse_package_name(parse_bump(p), true, true)
+    } else {
+        p
+    }
+}
+
+fn parse_supers(p: ParseCursor) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+    if parse_at(p, colon_colon_kind()) && parse_at_word(p, 1, super_word()) {
+        parse_supers(parse_bump(parse_bump(p)))
+    } else {
+        p
+    }
+}
+
+// `(:: segment)* :: (item (as alias)? | { list })` after the root.
+fn parse_import_path(
+    p: ParseCursor
+) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+    let q = parse_eat(p, colon_colon_kind());
+    if !parse_ate(p, q) {
+        syntax_issue(q, import_separator_message())
+    } else if parse_at(q, lbrace_kind()) {
+        let list = parse_bump(q);
+        let r = parse_expect(parse_import_list(list), rbrace_kind());
+        if parse_at_end(list, rbrace_kind()) {
+            syntax_issue(r, empty_import_list_message())
+        } else {
+            r
+        }
+    } else if (parse_at(q, lower_kind()) || parse_at_contextual_name(q))
+        && parse_nth(q, 1).kind == colon_colon_kind()
+    {
+        parse_import_path(parse_bump(q))
+    } else {
+        parse_import_name(q)
+    }
+}
+
+fn parse_import_list(
+    p: ParseCursor
+) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+    if parse_at_end(p, rbrace_kind()) {
+        p
+    } else {
+        let q = parse_import_name(p);
+        let r = parse_eat(q, comma_kind());
+        if parse_ate(q, r) {
+            parse_import_list(r)
+        } else {
+            r
+        }
+    }
+}
+
+// `item (as alias)?`.
+fn parse_import_name(
+    p: ParseCursor
+) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+    let q = if parse_at_import_name(p) {
+        parse_bump(p)
+    } else {
+        syntax_issue(p, import_name_message())
+    };
+    if parse_at_word(q, 0, as_word()) {
+        let r = parse_bump(q);
+        if parse_at_import_name(r) {
+            parse_bump(r)
+        } else {
+            syntax_issue(r, import_alias_message())
+        }
+    } else {
+        q
+    }
+}
+
+fn parse_at_import_name(
+    p: ParseCursor
+) -> bool eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+    parse_at(p, lower_kind()) || parse_at(p, upper_kind()) || parse_at_contextual_name(p)
+}
+
+// Keywords that also name items (the seed's `contextual_kind`).
+fn parse_contextual_kind(k: i64) -> bool {
+    k == state_kind()
+        || k == linear_kind()
+        || k == copy_kind()
+        || k == affine_kind()
+        || k == with_kind()
+        || k == eff_kind()
+        || k == effect_kind()
+        || k == handle_kind()
+}
+
+// A contextual keyword used as a name; `handle` is one unless a handle
+// expression starts there.
+fn parse_at_contextual_name(
+    p: ParseCursor
+) -> bool eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+    parse_contextual_kind(parse_kind(p)) && !(parse_at(p, handle_kind()) && parse_handle_starts(p))
+}
+
+// Whether the next token starts a handled effect (`handle E`, `handle
+// self::m::E`, `handle @p/q::E`) or its label (`handle l: E`).
+fn parse_handle_starts(p: ParseCursor) -> bool eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+    let k = parse_nth(p, 1).kind;
+    let after = parse_nth(p, 2).kind;
+    k == upper_kind()
+        || k == self_kind()
+        || k == at_kind()
+        || ((k == lower_kind() || parse_contextual_kind(k))
+            && (after == colon_kind() || after == colon_colon_kind()))
+}
+
+// `use name::...;`: report the missing root and skip the path as the seed
+// does.
+fn parse_rootless_import(
+    p: ParseCursor
+) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+    let q = parse_bump(parse_bump(syntax_issue(p, import_root_message())));
+    parse_eat(parse_skip_segments(q), semi_kind())
+}
+
+fn parse_skip_segments(
+    p: ParseCursor
+) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+    let q = parse_eat(p, colon_colon_kind());
+    if parse_ate(p, q) && (parse_at(q, lower_kind()) || parse_at(q, upper_kind())) {
+        parse_skip_segments(parse_bump(q))
+    } else {
+        q
+    }
+}

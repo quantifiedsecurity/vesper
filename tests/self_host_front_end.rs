@@ -483,6 +483,43 @@ fn edge_cases_and_typed_errors() {
             ),
             ("fn f() -> String { \"\\u{41}\" }", Expect::Seed),
             ("fn f[T](x: T) -> T::Out { x }", Expect::Seed),
+            // Item-level imports (lane F0, #873; #880) and `pub` items.
+            (
+                "use @scope/pkg-2::module::{a, B as c,};\nuse self::module::item;\nfn f() {}",
+                Expect::Seed,
+            ),
+            (
+                "pub use super::super::m::Item as Alias; use @std::io::{print}; use self::effect::{handle, copy as c};",
+                Expect::Seed,
+            ),
+            (
+                "pub fn f() {} pub struct S { pub x: i64, pub copy y: i64, pub: i64 } pub copy enum E { A } pub effect Ask { fn ask() -> i64; } impl S { pub fn g(in self) -> i64 { 1 } }",
+                Expect::Seed,
+            ),
+            // Test-only declarations, which a default parse skips.
+            (
+                "use @vesper-std/fmt::{print};\ntest {\n    use self::m::{x};\n    fn t() -> bool { { true } }\n}\nfn f() {}",
+                Expect::Seed,
+            ),
+            (
+                "fn f() {} test { fn t() {}",
+                Expect::ParseError(CODE_EXPECTED),
+            ),
+            // Every scalar type name is a type argument, not an effect row.
+            (
+                "fn f(x: i128) -> Option[i128] { Some(-x) } fn g(x: Pair[u16, usize]) -> Map[i8, u128] { x }",
+                Expect::Seed,
+            ),
+            ("use self;", Expect::ParseError(CODE_EXPECTED)),
+            ("use self::{};", Expect::ParseError(CODE_EXPECTED)),
+            ("use self::m::1;", Expect::ParseError(CODE_EXPECTED)),
+            ("use self::m::x as 2;", Expect::ParseError(CODE_EXPECTED)),
+            ("use self::m::x", Expect::ParseError(CODE_EXPECTED)),
+            ("use std::io::print;", Expect::ParseError(CODE_EXPECTED)),
+            (
+                "pub effect alias R = [];",
+                Expect::ParseError(CODE_EXPECTED),
+            ),
             (
                 "fn f[e: eff](x: (i64, i64), i: i64) -> i64 eff [Fail[RuntimeError] | e] { x[i] }",
                 Expect::Seed,

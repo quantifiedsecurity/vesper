@@ -305,6 +305,19 @@ pub(super) fn jit(program: &Program, entry: &str) -> Outcome {
     decode(&native::jit_with_options(&program.world, entry, false).expect(entry))
 }
 
+/// Sources with syntax other than imports that the Stage 1 parser lacks.
+const UNPARSED_SOURCES: [&str; 4] = [
+    // The Quarry port (#904) names a parameter `state`, a contextual
+    // keyword the Stage 1 parser does not take as a name.
+    "crates/vesper-quarry/vesper/src/lib.ves",
+    // Module-qualified paths in types, trait references and model
+    // selections (`[P as self::left::Score]::Out`, `rhs::Point`).
+    "tests/fixtures/packages/accept/models_across_modules/src/main.ves",
+    "tests/fixtures/packages/accept/trait_model_namespaces/src/main.ves",
+    // A bounded inherent impl, `impl [T: mod copy + Ord] Pair[T]` (#877).
+    "tests/fixtures/packages/accept/traits_across_modules/src/shapes/square.ves",
+];
+
 /// Every `.ves` source of the root package (examples, test fixtures and
 /// this package), sorted.
 pub(super) fn fixtures() -> Vec<PathBuf> {
@@ -315,145 +328,13 @@ pub(super) fn fixtures() -> Vec<PathBuf> {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                // Syntax the self-hosted parser does not have yet: `use` imports
-                // (lane F0, #873; follow-up #880). These fixtures and the
-                // @vesper-std packages (#897) join the corpus once
-                // packages/vesper-compiler parses them.
-                // Each port's Loom package (`crates/<crate>/vesper`, port wave P1)
-                // imports with `use` too, so ports list it here, one line each.
-                if path.ends_with("tests/fixtures/packages")
-                    || path.ends_with("packages/vesper-std")
-                    // The front end v2 (#1129) is a package that imports
-                    // with `use` (#880).
-                    || path.ends_with("packages/vesper-front")
-                    // The AST package (#1152) imports with `use` too.
-                    || path.ends_with("packages/vesper-ast")
-                    // The Quarry port (#904) uses `use`-free syntax the
-                    // Stage 1 parser lacks (#880); it joins with the others.
-                    || path.ends_with("crates/vesper-quarry/vesper")
-                    || path.ends_with("crates/vesper-port-build/vesper")
-                    || path.ends_with("crates/vesper-beacon/vesper")
-                    // Self-hosting SH1 lane 1 (#1128): `use` (#880).
-                    || path.ends_with("crates/vesper-diagnostics/vesper")
-                    // Port P1 lane 16 (#913): `use` (#880).
-                    || path.ends_with("crates/vesper-loom-calculus/vesper")
-                    // Port P1 lane 17 (#914): `use` (#880).
-                    || path.ends_with("crates/vesper-loom-solver/vesper")
-                    // Port P3a lane 3 (#1038): `use` (#880).
-                    || path.ends_with("crates/vesper-pact/vesper")
-                    // Port P3b lane 6 (#1068): `use` (#880).
-                    || path.ends_with("crates/vesper-chorus/vesper")
-                    // Port P3a lane 4 (#1039): `use` (#880).
-                    || path.ends_with("crates/vesper-loom-audit/vesper")
-                    || path.ends_with("crates/vesper-prism/vesper")
-                    || path.ends_with("crates/vesper-aura/vesper")
-                    // The Grammar port (#906) is one package of modules
-                    // that do not check on their own; joins with #880.
-                    || path.ends_with("crates/vesper-grammar/vesper")
-                    // Port P1 lane 10 (#907): parts of one compilation unit,
-                    // which do not check on their own; joins with #880.
-                    || path.ends_with("crates/vesper-warp-bbr/vesper")
-                    || path.ends_with("crates/vesper-warp-tcp/vesper")
-                    // The warp-wheel port's files form one library (#900).
-                    || path.ends_with("crates/vesper-warp-wheel/vesper")
-                    // Port P1 lane 12 (#909): its fragments need `use` (#880).
-                    || path.ends_with("crates/vesper-ignis/vesper")
-                    // Port P1 lane 19 (#916): the serde port uses `use` (#880).
-                    || path.ends_with("crates/vesper-serde/vesper")
-                    // Port P1 lane 15 (#912): the semver port uses `use` (#880).
-                    || path.ends_with("crates/vesper-semver/vesper")
-                    // Port P1 lane 8 (#905): the Tensor port uses `use` (#880).
-                    || path.ends_with("crates/vesper-tensor/vesper")
-                    || path.ends_with("crates/vesper-resonance/vesper") // P3b lane 9 (#1071): `use` (#880).
-                    // Port P1 lane 6 (#903): the Strata port, a Loom package
-                    // like the others; joins with them once #880 lands.
-                    || path.ends_with("crates/vesper-alloc/vesper")
-                    // Port P1 lane 5 (#902): its package needs `use` (#880).
-                    || path.ends_with("crates/vesper-simpulse/vesper")
-                    // SH6 lane 13 (#1969): the simd scanner port uses `use` (#880).
-                    || path.ends_with("crates/vesper-simd/vesper")
-                    // Port P1 lane 18 (#915): a Loom package like the others;
-                    // joins with them once #880 lands.
-                    || path.ends_with("crates/vesper-crucible/vesper")
-                    // Port P3a lane 8 (#1043): the Aegis port uses `use` (#880).
-                    || path.ends_with("crates/vesper-aegis/vesper")
-                    // Port P3a lane 5 (#1040): the bench port uses `use` (#880).
-                    || path.ends_with("crates/vesper-bench/vesper")
-                    // Port P3a lane 6 (#1041): the eBPF port uses `use` (#880).
-                    || path.ends_with("crates/vesper-ebpf/vesper")
-                    // Port P3a lane 7 (#1042): the Silicon port uses `use` (#880).
-                    || path.ends_with("crates/vesper-silicon/vesper")
-                    // Port P3b lane 4 (#1066): the Warp port uses `use` (#880).
-                    || path.ends_with("crates/vesper-warp/vesper")
-                    // Port P3b lane 7 (#1069): the Flux port uses `use` (#880).
-                    || path.ends_with("crates/vesper-flux/vesper")
-                    // P3b lane 3 (#1065): `.vsys` handle fixtures (slice intervals).
-                    || path.ends_with("tests/fixtures/ffi_handles")
-                    // Port P3b lane 5 (#1067): the prism-h3 port uses `use` (#880).
-                    || path.ends_with("crates/vesper-prism-h3/vesper")
-                    // Port P3b lane 8 (#1070): the Kinetic port uses `use` (#880).
-                    || path.ends_with("crates/vesper-kinetic/vesper")
-                    // SH0 lane 1 (#1123): the hybrid compiler's swapped
-                    // modules export with `pub fn`, which the Stage 1
-                    // parser lacks (node counts differ).
-                    || path.ends_with("crates/vesper-hybrid/modules")
-                    // SH1 lane 11 (#1154): the fmt and highlight ports use `use` (#880).
-                    || path.ends_with("crates/vesper-fmt/vesper")
-                    || path.ends_with("crates/vesper-highlight/vesper")
-                    // SH1 lane 14 (#1157): the forge port uses `use` (#880).
-                    || path.ends_with("crates/vesper-forge/vesper")
-                    // SH1 lane 13 (#1156): the lint port uses `use` (#880).
-                    || path.ends_with("crates/vesper-lint/vesper")
+                // Syntax the self-hosted parser does not have yet.
+                // P3b lane 3 (#1065): `.vsys` handle fixtures (slice intervals).
+                if path.ends_with("tests/fixtures/ffi_handles")
                     // SH1 lane 5 (#1148): or-patterns, which the Stage 1
                     // parser lacks.
                     || path.ends_with("tests/fixtures/ergonomics")
-                    // SH4 lane 15 (#1289): the wasm backend port uses `use`
-                    // (#880) and `pub const`.
-                    || path.ends_with("packages/vesper-wasm-backend")
-                    // SH5 lane 11 (#1334): the wit-component port too.
-                    || path.ends_with("packages/vesper-wit-component")
-                    // SH5 lane 17 (#1340): the LSP features package exports
-                    // with `pub fn` and imports with `use` (#880).
-                    || path.ends_with("packages/vesper-lsp-features")
-                    // SH5 lane 16 (#1339): the LSP and memo packages export
-                    // with `pub fn` and import with `use` (#880).
-                    || path.ends_with("packages/vesper-lsp")
-                    || path.ends_with("packages/vesper-memo")
-                    // SH2 lane 10 (#1182): `pub fn` items, which the Stage 1
-                    // parser reads with a different tree (out.ves has no
-                    // loops, so the loop filter below keeps it).
-                    || path.ends_with("packages/vesper-check-loops-atomics")
-                    // SH5 lane 14 (#1337): `use` (#880) and `pub fn`.
-                    || path.ends_with("packages/vesper-test-runner")
-                    // SH4 lane 17 (#1291): `use` (#880) and const items.
-                    || path.ends_with("packages/vesper-backend-checks")
-                    // SH5 lane 1 (#1324): `use` (#880) and `pub const`.
-                    || path.ends_with("packages/vesper-codegen-base/walk")
-                    || path.ends_with("crates/vesper-codegen-swap-test/walk-demo")
-                    // Claim #1829: the CLIF pass ports use `use` (#880) and
-                    // `pub const`.
-                    || path.ends_with("packages/vesper-clif")
-                    || path.ends_with("packages/vesper-native-vectorize")
-                    || path.ends_with("packages/vesper-native-cold-outline")
-                    // Claim #1886: the verified codegen port uses `use` (#880)
-                    // and `pub const`.
-                    || path.ends_with("packages/vesper-verified-codegen")
-                    // SH5 lane 18 (#1341): the proof-audit port uses `use`
-                    // (#880) and `pub const`.
-                    || path.ends_with("packages/vesper-proof-audit")
-                    || path.ends_with("packages/vesper-verify")
-                    // SH7 slice 6 (#2216): the Cranelift builder port uses
-                    // `use` (#880) and `pub const`.
-                    || path.ends_with("packages/vesper-cranelift-native")
-                    // Claim #2833: the eBPF kernel loader uses `use` (#880)
-                    // and `pub` fields.
-                    || path.ends_with("packages/vesper-ebpf-load")
-                    // The preludes package exports with `pub fn`; its
-                    // preludes/ files stay in the corpus.
-                    || path.ends_with("packages/vesper-preludes/src")
-                    // The hybrid driver (#2919), skipped as part of
-                    // crates/vesper-hybrid/modules above before it moved:
-                    // `pub fn` exports, `fmt` sugar and linear effects.
+                    // The hybrid driver (#2919): `fmt` sugar and linear effects.
                     || path.ends_with("packages/vesper-driver-passes")
                     // Its front (#2922), split out of it.
                     || path.ends_with("packages/vesper-driver-front")
@@ -465,9 +346,9 @@ pub(super) fn fixtures() -> Vec<PathBuf> {
                 }
                 walk(&path, out);
             } else if path.extension().is_some_and(|e| e == "ves")
-                // The command engine split (#2919) gave this module a public
-                // re-export. Stage 1 cannot parse imports yet (#880).
-                && !path.ends_with("packages/vesper-driver-engines/src/lib.ves")
+                && !UNPARSED_SOURCES
+                    .iter()
+                    .any(|unparsed| path.ends_with(unparsed))
             {
                 out.push(path);
             }
@@ -484,24 +365,17 @@ pub(super) fn fixtures() -> Vec<PathBuf> {
     ] {
         walk(&root().join(dir), &mut out);
     }
-    // Loops, early exits and `let mut` (lane F6, #876): most such sources
-    // also use syntax the self-hosted parser lacks (`use`, #880), so they
-    // join the corpus once packages/vesper-compiler parses them. Its own
-    // sources (`FRONT_END`) use early exits and stay.
+    // Loops, early exits and `let mut` (lane F6, #876) are left out, except
+    // in the front end's own sources (`FRONT_END`), which use early exits.
     // Nor are const items (`const NAME: T = v;`, #2204) or value enums
     // (`enum Word: _ { Int = 0, .. }`, claim #1159): the Stage 1 parser has
-    // no const item, so it stops at the first one. Nor are `use` imports
-    // (#880) or `pub` items, which the Stage 1 parser reads with a different
-    // tree: the directories above list the packages that had them, and this
-    // keeps new ones out until packages/vesper-compiler parses them.
+    // no const item, so it stops at the first one.
     out.retain(|path| {
         std::fs::read_to_string(path).map_or(true, |source| {
             let module = vesper::parser::parse(&source).module;
             let own = FRONT_END.iter().any(|own| path.ends_with(own));
             (own || !vesper::loops::uses_loop_syntax(&module))
                 && !module.items.iter().any(is_const_item)
-                && module.uses.is_empty()
-                && module.public_items.is_empty()
         })
     });
     out.sort();

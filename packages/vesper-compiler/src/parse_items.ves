@@ -5,16 +5,36 @@ fn parse_at_trait_or_model(
     parse_at_word(p, n, trait_word()) || parse_at_word(p, n, model_word())
 }
 
+fn parse_type_declaration_kind(k: i64) -> bool {
+    k == struct_kind() || k == enum_kind() || k == effect_kind()
+}
+
+// A declaration that `pub` exports: `fn`, `struct`, `enum` or `effect`; the
+// last three may follow a mode.
+fn parse_at_public_declaration(
+    p: ParseCursor,
+    n: i64
+) -> bool eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+    let k = parse_nth(p, n).kind;
+    k == fn_kind()
+        || parse_type_declaration_kind(k)
+        || (mode_token(k) && parse_type_declaration_kind(parse_nth(p, n + 1).kind))
+}
+
 fn parse_item(p: ParseCursor) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
     let start = parse_nth(p, 0).start;
-    if parse_at_word(p, 0, use_word()) && parse_at_word(p, 1, model_word()) {
+    if parse_at_test_block(p) {
+        parse_test_block(p)
+    } else if parse_at_word(p, 0, use_word()) && parse_at_word(p, 1, model_word()) {
         parse_use_model(p)
+    } else if parse_at_import(p) {
+        parse_import(p)
+    } else if parse_at_rootless_import(p) {
+        parse_rootless_import(p)
     } else {
-        let p = if parse_at_word(p, 0, pub_word()) && parse_at_trait_or_model(p, 1) {
-            parse_bump(p)
-        } else {
-            p
-        };
+        let public = parse_at_word(p, 0, pub_word())
+            && (parse_at_trait_or_model(p, 1) || parse_at_public_declaration(p, 1));
+        let p = if public { parse_bump(p) } else { p };
         if parse_at_word(p, 0, trait_word()) {
             parse_trait_item(p)
         } else if parse_at_word(p, 0, model_word()) {
@@ -36,6 +56,11 @@ fn parse_item(p: ParseCursor) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail
                 );
                 parse_expect(parse_variants(r), rbrace_kind())
             } else if k == effect_kind() && parse_at_word(q, 1, alias_word()) {
+                let q = if public {
+                    syntax_issue(q, local_effect_alias_message())
+                } else {
+                    q
+                };
                 let r = parse_expect(parse_upper(parse_bump(parse_bump(q))), eq_kind());
                 parse_expect(parse_effect_row(r), semi_kind())
             } else if k == effect_kind() {
@@ -90,6 +115,9 @@ fn parse_functions(
 ) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
     if parse_at(p, fn_kind()) {
         parse_functions(parse_function(p, op), op)
+    } else if !op && parse_at_word(p, 0, pub_word()) && parse_nth(p, 1).kind == fn_kind() {
+        // An inherent method exports with `pub fn`.
+        parse_functions(parse_function(parse_bump(p), op), op)
     } else {
         p
     }
@@ -344,5 +372,43 @@ fn parse_field_mode(
         q
     } else {
         syntax_issue(q, field_modality_message())
+    }
+}
+
+fn test_word() -> i64 {
+    0x74657374
+}
+
+// `test { ... }`: test-only declarations, which a default parse skips as
+// flat tokens of the item, as the seed's `skip_test_block` does.
+fn parse_at_test_block(p: ParseCursor) -> bool eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+    parse_at_word(p, 0, test_word()) && parse_nth(p, 1).kind == lbrace_kind()
+}
+
+fn parse_test_block(
+    p: ParseCursor
+) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+    parse_skip_braces(parse_bump(parse_bump(p)), 1)
+}
+
+// Skips tokens until the brace that closes `depth` open ones.
+fn parse_skip_braces(
+    p: ParseCursor,
+    depth: i64
+) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+    if depth == 0 {
+        p
+    } else if parse_at(p, eof_kind()) {
+        parse_expect(p, rbrace_kind())
+    } else {
+        let k = parse_kind(p);
+        let inner = if k == lbrace_kind() {
+            depth + 1
+        } else if k == rbrace_kind() {
+            depth - 1
+        } else {
+            depth
+        };
+        parse_skip_braces(parse_bump(p), inner)
     }
 }
