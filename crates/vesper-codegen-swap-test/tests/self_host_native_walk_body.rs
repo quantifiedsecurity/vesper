@@ -14162,6 +14162,43 @@ fn vesper_three_guard_never_locals_match() {
     });
 }
 
+const INOUT_PROJ_SOURCE: &str = "
+struct Sub {
+    x: i64,
+    y: i64,
+}
+struct Pair {
+    a: i64,
+    sub: Sub,
+}
+fn add_sub(inout s: Sub, x: i64) -> i64 {
+    s.x = wrapping_add(s.x, x);
+    wrapping_add(s.x, s.y)
+}
+fn add_pair(inout p: Pair, v: i64) -> i64 {
+    p.a = wrapping_add(p.a, v);
+    wrapping_add(p.a, p.sub.y)
+}
+fn main() -> i64 {
+    let mut p = Pair { a: 10, sub: Sub { x: 20, y: 30 } };
+    let r1 = add_sub(inout p.sub, p.a);
+    let r2 = add_pair(inout p, p.sub.x);
+    wrapping_add(r1, r2)
+}
+";
+
+#[test]
+fn vesper_inout_projection_call_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(INOUT_PROJ_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let total = both("inout_proj", &checked.world, true);
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 const SATURATING_MUL_SOURCE: &str = "
 fn mul_u8(a: u8, b: u8) -> u8 { a *| b }
 fn mul_i32(a: i32, b: i32) -> i32 { a *| b }
