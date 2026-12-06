@@ -864,10 +864,12 @@ unsafe extern "C" {
     fn vesper_sim_sim_process_table_len(t: *mut u64) -> i64;
     fn vesper_sim_sim_process_table_new(result: *mut u64, n: i64, max_epochs: i64) -> i64;
     fn vesper_sim_sim_process_table_restart(result: *mut u64, t: *mut u64, p: i64) -> i64;
+    fn vesper_sim_sim_run_step_gate(steps: i64, max_steps: i64, dispatches: i64, max_dispatches: i64) -> i64;
     fn vesper_sim_sim_sha256_hex(bytes: *mut u64) -> i64;
     fn vesper_sim_sim_umem_hex(bytes: *mut u64) -> i64;
     fn vesper_sim_sim_valid_cancel_after(after_submissions: i64) -> i64;
     fn vesper_sim_sim_valid_fault_time(at_ns: i64, max_virtual_ns: i64) -> i64;
+    fn vesper_sim_sim_valid_log_name(name: *mut u64) -> i64;
     fn vesper_sim_sim_valid_task_name(name: *mut u64) -> i64;
     fn vesper_sim_sim_valid_value_depth(depth: i64) -> i64;
     fn vesper_sim_sim_validate_log_bounds(max_records: i64, max_bytes: i64, max_record_bytes: i64) -> i64;
@@ -1450,6 +1452,15 @@ pub fn sim_process_table_restart(t: &mut vesper__sim_2session__process__ProcessT
     <(u8, u64) as Abi>::get(&result[0..])
 }
 
+/// Calls `sim_run_step_gate` of the Vesper library `sim` (`vesper_sim_sim_run_step_gate`).
+pub fn sim_run_step_gate(steps: u64, max_steps: u64, dispatches: u64, max_dispatches: u64) -> u8 {
+    // SAFETY: `vesper_sim_sim_run_step_gate` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_sim_sim_run_step_gate(steps as i64, max_steps as i64, dispatches as i64, max_dispatches as i64) };
+    raw as u8
+}
+
 /// Calls `sim_sha256_hex` of the Vesper library `sim` (`vesper_sim_sim_sha256_hex`).
 pub fn sim_sha256_hex(bytes: &[u8]) -> Vec<u8> {
     // SAFETY: `vesper_sim_sim_sha256_hex` has exactly this signature in the export ABI; every
@@ -1483,6 +1494,15 @@ pub fn sim_valid_fault_time(at_ns: u64, max_virtual_ns: u64) -> bool {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_sim_sim_valid_fault_time(at_ns as i64, max_virtual_ns as i64) };
+    raw != 0
+}
+
+/// Calls `sim_valid_log_name` of the Vesper library `sim` (`vesper_sim_sim_valid_log_name`).
+pub fn sim_valid_log_name(name: &str) -> bool {
+    // SAFETY: `vesper_sim_sim_valid_log_name` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(name, |view_name| unsafe { vesper_sim_sim_valid_log_name(view_name) });
     raw != 0
 }
 

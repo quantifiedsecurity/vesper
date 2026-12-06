@@ -807,7 +807,7 @@ pub(crate) fn validate(
     }
     let mut logs = BTreeSet::new();
     for log in &spec.logs {
-        if log.name.is_empty() || !logs.insert(log.name.as_str()) {
+        if !crate::port::sim_valid_log_name(&log.name) || !logs.insert(log.name.as_str()) {
             return fail(format!("log names must be unique: {:?}", log.name));
         }
         if !process_index.contains_key(&log.process) {
@@ -1086,6 +1086,17 @@ mod tests {
                 crate::port::sim_valid_fault_time(at_ns, max_ns),
                 at_ns <= max_ns,
                 "at_ns={at_ns}, max_ns={max_ns}"
+            );
+        }
+    }
+
+    #[test]
+    fn log_name_matches_rust() {
+        for name in ["", "wal", "log-1", "a@b"] {
+            assert_eq!(
+                crate::port::sim_valid_log_name(name),
+                !name.is_empty(),
+                "name={name:?}"
             );
         }
     }

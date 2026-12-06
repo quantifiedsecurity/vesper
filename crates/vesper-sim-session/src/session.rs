@@ -778,11 +778,19 @@ impl<'w> Session<'w> {
             if self.sim.is_complete() {
                 return self.complete();
             }
-            if steps >= max_steps {
-                return RunResult::Budget(self);
-            }
-            if self.dispatches >= self.plan.scenario().limits.max_dispatches {
-                return self.interrupt(SessionError::DispatchLimit);
+            const STEP_GATE_OK: u8 = 0;
+            const STEP_GATE_BUDGET: u8 = 1;
+            const STEP_GATE_DISPATCH_LIMIT: u8 = 2;
+            match crate::port::sim_run_step_gate(
+                steps,
+                max_steps,
+                self.dispatches,
+                self.plan.scenario().limits.max_dispatches,
+            ) {
+                STEP_GATE_OK => {}
+                STEP_GATE_BUDGET => return RunResult::Budget(self),
+                STEP_GATE_DISPATCH_LIMIT => return self.interrupt(SessionError::DispatchLimit),
+                other => unreachable!("unexpected sim_run_step_gate code {other}"),
             }
             let token = match self.sim.next_task() {
                 Ok(Some(token)) => token,
@@ -791,7 +799,10 @@ impl<'w> Session<'w> {
             };
             steps += 1;
             self.dispatches += 1;
-            let outcome = if self.sim.now_ns() > self.plan.scenario().limits.max_virtual_ns {
+            let outcome = if !crate::port::sim_valid_fault_time(
+                self.sim.now_ns(),
+                self.plan.scenario().limits.max_virtual_ns,
+            ) {
                 Err(Fault::stall(
                     token,
                     SessionError::VirtualTimeLimit {
@@ -1509,6 +1520,32 @@ mod tests {
                 crate::port::sim_event_budget_allows(trace_len, model_len, additional, max_events),
                 rust_allows,
                 "trace={trace_len}, model={model_len}, add={additional}, max={max_events}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_step_gate_matches_rust() {
+        let cases = [
+            (0u64, 0u64, 0u64, 10u64),
+            (0, 5, 0, 0),
+            (4, 5, 9, 10),
+            (5, 5, 9, 10),
+            (4, 5, 10, 10),
+            (5, 5, 10, 10),
+        ];
+        for (steps, max_steps, dispatches, max_dispatches) in cases {
+            let rust_code = if steps >= max_steps {
+                1u8
+            } else if dispatches >= max_dispatches {
+                2u8
+            } else {
+                0u8
+            };
+            assert_eq!(
+                crate::port::sim_run_step_gate(steps, max_steps, dispatches, max_dispatches),
+                rust_code,
+                "steps={steps}, max_steps={max_steps}, dispatches={dispatches}, max_dispatches={max_dispatches}"
             );
         }
     }
