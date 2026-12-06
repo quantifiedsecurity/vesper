@@ -7,6 +7,7 @@ use vesper_port_abi::Abi;
 
 const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
+const _: () = assert!(<u8 as Abi>::WORDS == 1);
 
 unsafe extern "C" {
     fn vesper_beacon_arrow_seq_new(capacity: i64, stride: i64) -> i64;
@@ -52,6 +53,9 @@ unsafe extern "C" {
     fn vesper_beacon_arrow_otap_quasi_encode(parents: *mut u64, same: *mut u64, out: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_row_delta_decode(values: *mut u64, max_id: i64, out: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_row_delta_encode(values: *mut u64, out: *mut u64) -> i64;
+    fn vesper_beacon_arrow_otap_severity_valid(number: i64, max_number: i64) -> i64;
+    fn vesper_beacon_arrow_otap_span_kind_id(v: i64) -> i64;
+    fn vesper_beacon_arrow_otap_temporality_id(v: i64, delta_val: i64, cum_val: i64) -> i64;
     fn vesper_beacon_arrow_span_plan_reservations(rows: i64, max_intermediate: i64, max_output: i64, values_bytes: *mut u64, intermediate_reservation: *mut u64, output_reservation: *mut u64) -> i64;
     fn vesper_beacon_arrow_span_stream_into(wide: *mut u64, narrow: *mut u64, rows: i64, out: *mut u64) -> i64;
     fn vesper_beacon_arrow_span_stream_len(rows: i64) -> i64;
@@ -502,6 +506,33 @@ pub fn otap_row_delta_encode(values: &[u8], out: &mut [u8]) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(values, |view_values| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_beacon_arrow_otap_row_delta_encode(view_values, view_out) }));
     raw as u64
+}
+
+/// Calls `otap_severity_valid` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_severity_valid`).
+pub fn otap_severity_valid(number: u8, max_number: u8) -> bool {
+    // SAFETY: `vesper_beacon_arrow_otap_severity_valid` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_arrow_otap_severity_valid(number as i64, max_number as i64) };
+    raw != 0
+}
+
+/// Calls `otap_span_kind_id` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_span_kind_id`).
+pub fn otap_span_kind_id(v: i32) -> u8 {
+    // SAFETY: `vesper_beacon_arrow_otap_span_kind_id` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_arrow_otap_span_kind_id(v as i64) };
+    raw as u8
+}
+
+/// Calls `otap_temporality_id` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_temporality_id`).
+pub fn otap_temporality_id(v: i32, delta_val: i32, cum_val: i32) -> u8 {
+    // SAFETY: `vesper_beacon_arrow_otap_temporality_id` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_arrow_otap_temporality_id(v as i64, delta_val as i64, cum_val as i64) };
+    raw as u8
 }
 
 /// Calls `span_plan_reservations` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_span_plan_reservations`).

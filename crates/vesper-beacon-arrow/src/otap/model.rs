@@ -71,6 +71,7 @@ pub enum SpanKind {
     Consumer = 5,
 }
 impl SpanKind {
+    #[cfg(test)]
     const ALL: [Self; 6] = [
         Self::Unspecified,
         Self::Internal,
@@ -80,7 +81,15 @@ impl SpanKind {
         Self::Consumer,
     ];
     pub fn from_i32(v: i32) -> Option<Self> {
-        Self::ALL.into_iter().find(|kind| *kind as i32 == v)
+        match crate::binding::otap_span_kind_id(v) {
+            0 => Some(Self::Unspecified),
+            1 => Some(Self::Internal),
+            2 => Some(Self::Server),
+            3 => Some(Self::Client),
+            4 => Some(Self::Producer),
+            5 => Some(Self::Consumer),
+            _ => None,
+        }
     }
 }
 
@@ -198,7 +207,7 @@ impl Severity {
     pub const ERROR: Self = Self(17);
     pub const FATAL: Self = Self(21);
     pub fn new(number: u8) -> Option<Self> {
-        (number <= Self::MAX_NUMBER).then_some(Self(number))
+        crate::binding::otap_severity_valid(number, Self::MAX_NUMBER).then_some(Self(number))
     }
     pub fn number(self) -> u8 {
         self.0
@@ -274,9 +283,9 @@ pub enum Temporality {
 }
 impl Temporality {
     pub fn from_i32(v: i32) -> Option<Self> {
-        match v {
-            TEMPORALITY_DELTA => Some(Self::Delta),
-            TEMPORALITY_CUMULATIVE => Some(Self::Cumulative),
+        match crate::binding::otap_temporality_id(v, TEMPORALITY_DELTA, TEMPORALITY_CUMULATIVE) {
+            1 => Some(Self::Delta),
+            2 => Some(Self::Cumulative),
             _ => None,
         }
     }
@@ -413,6 +422,31 @@ impl ExpHistogramPoint {
             attributes: Attributes::new(),
             exemplars: Vec::new(),
             flags: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_enum_and_severity_match_reference() {
+        for v in -2..=8 {
+            let expected = SpanKind::ALL.into_iter().find(|k| *k as i32 == v);
+            assert_eq!(SpanKind::from_i32(v), expected);
+        }
+        for n in 0..=30u8 {
+            let expected = (n <= Severity::MAX_NUMBER).then_some(Severity(n));
+            assert_eq!(Severity::new(n), expected);
+        }
+        for v in [-1, 0, TEMPORALITY_DELTA, TEMPORALITY_CUMULATIVE, 3] {
+            let expected = match v {
+                TEMPORALITY_DELTA => Some(Temporality::Delta),
+                TEMPORALITY_CUMULATIVE => Some(Temporality::Cumulative),
+                _ => None,
+            };
+            assert_eq!(Temporality::from_i32(v), expected);
         }
     }
 }
