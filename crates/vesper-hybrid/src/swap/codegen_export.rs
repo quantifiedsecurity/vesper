@@ -21,7 +21,7 @@ mod export_words;
 #[path = "../../../../tests/self_host_codegen_export/plan_words.rs"]
 mod plan_words;
 
-use super::{Registry, Swap, on, open, pass};
+use super::{Registry, Swap, on, pass};
 
 /// Libraries whose v2 glue the Vesper export module emitted, and declined.
 static EXPORT_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -105,7 +105,7 @@ fn vesper_export(
 pub(super) const SWAPS: &[Swap] = &[
     pass("export", "codegen-export", "#2647"),
     pass("plan", "codegen-export-plan", "#4819"),
-    open("interface_json", "no flip-gate configuration"),
+    pass("interface_json", "codegen-export-interface", "#6020"),
 ];
 
 pub(super) fn register(r: &mut Registry) {

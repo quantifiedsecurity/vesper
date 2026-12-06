@@ -878,6 +878,77 @@ fn vesper_interface_json_matches_rust() {
     assert_eq!(bad, 0);
 }
 
+/// ABBA over every corpus and planned library interface: Rust `interface_json`
+/// against Vesper `interface_text` alone (encoded beforehand) and with
+/// input encoding + UTF-8 decode.
+#[test]
+#[ignore = "timing; CHECK_HARNESS_SPEED=1"]
+fn interface_json_cost() {
+    if !speed() {
+        return;
+    }
+    let entry = package().entry("interface_text", true);
+    let mut interfaces: Vec<LibraryInterface> =
+        corpus().iter().map(|b| b.interface.clone()).collect();
+    for (library, source) in PLAN_CASES {
+        for (_, plan) in planned(source, library) {
+            if let Ok(i) = plan {
+                interfaces.push(i);
+            }
+        }
+    }
+    let inputs: Vec<Vec<u8>> = interfaces
+        .iter()
+        .map(|i| words::binding_input(i, &BindingOptions::default()))
+        .collect();
+    let encode = time(|| {
+        for i in &interfaces {
+            std::hint::black_box(words::binding_input(i, &BindingOptions::default()));
+        }
+    });
+    eprintln!(
+        "interface encode: {encode:?} for {} interfaces",
+        interfaces.len()
+    );
+    abba(
+        "interface-writer",
+        &mut || {
+            time(|| {
+                for i in &interfaces {
+                    let _ =
+                        std::hint::black_box(vesper::native::export::interface_json(i).unwrap());
+                }
+            })
+        },
+        &mut || {
+            time(|| {
+                for input in &inputs {
+                    std::hint::black_box(entry.text(input));
+                }
+            })
+        },
+    );
+    abba(
+        "interface-writer-with-encode",
+        &mut || {
+            time(|| {
+                for i in &interfaces {
+                    let _ =
+                        std::hint::black_box(vesper::native::export::interface_json(i).unwrap());
+                }
+            })
+        },
+        &mut || {
+            time(|| {
+                for i in &interfaces {
+                    let input = words::binding_input(i, &BindingOptions::default());
+                    std::hint::black_box(entry.text(&input));
+                }
+            })
+        },
+    );
+}
+
 // ------------------------------------------------- Stage 2 front end (1b)
 
 /// The driver of `@vesper/export-build` (bootstrap switch slice 1b, #2270):
