@@ -6496,7 +6496,9 @@ fn local_transport_params(
         initial_max_streams_bidi: config.streams.max_streams_bidi,
         initial_max_streams_uni: config.streams.max_streams_uni,
         ack_delay_exponent: u64::from(config.ack_delay_exponent),
-        max_ack_delay_ms: config.max_ack_delay_ns.div_ceil(NS_PER_MS),
+        max_ack_delay_ms: crate::ported::binding::endpoint_max_ack_delay_ms(
+            config.max_ack_delay_ns,
+        ),
         disable_active_migration: !config.lifecycle.migration,
         ..TransportParameters::default()
     }
@@ -6512,22 +6514,21 @@ fn apply_lifecycle_params(
     now_ns: u64,
 ) {
     // RFC 9000 §10.1: the smaller of the two non-zero timeouts.
-    let peer_idle = p.max_idle_timeout_ms.saturating_mul(NS_PER_MS);
-    let ours = config.idle_timeout_ns;
-    c.idle_timeout_ns = match (ours, peer_idle) {
-        (0, x) | (x, 0) => x,
-        (a, b) => a.min(b),
-    };
+    c.idle_timeout_ns = crate::ported::binding::endpoint_negotiate_idle_timeout(
+        config.idle_timeout_ns,
+        p.max_idle_timeout_ms,
+    );
     c.recovery
         .set_max_ack_delay_ns(p.max_ack_delay_ms.saturating_mul(NS_PER_MS), now_ns);
-    let peer_max = u16::try_from(p.max_udp_payload_size).unwrap_or(u16::MAX);
-    c.max_datagram = config
-        .max_datagram
-        .min(peer_max.max(MIN_INITIAL_DATAGRAM as u16));
-    let ours = u64::from(config.lifecycle.active_connection_id_limit);
-    c.cids.issue_limit = ours.min(
-        p.active_connection_id_limit
-            .max(u64::from(MIN_ACTIVE_CONNECTION_ID_LIMIT)),
+    c.max_datagram = crate::ported::binding::endpoint_negotiate_max_datagram(
+        u64::from(config.max_datagram),
+        p.max_udp_payload_size,
+        MIN_INITIAL_DATAGRAM as u64,
+    ) as u16;
+    c.cids.issue_limit = crate::ported::binding::endpoint_negotiate_cid_limit(
+        u64::from(config.lifecycle.active_connection_id_limit),
+        p.active_connection_id_limit,
+        u64::from(MIN_ACTIVE_CONNECTION_ID_LIMIT),
     );
     c.peer_disables_migration = p.disable_active_migration;
     if config.role == Role::Client
@@ -6570,4 +6571,70 @@ fn reconstruct(u: &Unprotected, largest: Option<u64>) -> Option<u64> {
         value: u32::try_from(u.truncated_pn).ok()?,
     };
     pn.decode(largest).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_negotiation_helpers_differential() {
+        for &ours in &[0u64, 1, 5_000_000, 30_000_000_000, u64::MAX] {
+            for &peer_ms in &[0u64, 1, 10, 30_000, u64::MAX / NS_PER_MS, u64::MAX] {
+                let peer_idle = peer_ms.saturating_mul(NS_PER_MS);
+                let expected = match (ours, peer_idle) {
+                    (0, x) | (x, 0) => x,
+                    (a, b) => a.min(b),
+                };
+                assert_eq!(
+                    crate::ported::binding::endpoint_negotiate_idle_timeout(ours, peer_ms),
+                    expected
+                );
+            }
+        }
+        for &ours in &[1200u16, 1400, 1500, 65535] {
+            for &peer_max in &[0u64, 500, 1200, 1350, 1500, 65535, 100_000, u64::MAX] {
+                let clamped = u16::try_from(peer_max)
+                    .unwrap_or(u16::MAX)
+                    .max(MIN_INITIAL_DATAGRAM as u16);
+                let expected = ours.min(clamped);
+                assert_eq!(
+                    crate::ported::binding::endpoint_negotiate_max_datagram(
+                        u64::from(ours),
+                        peer_max,
+                        MIN_INITIAL_DATAGRAM as u64,
+                    ) as u16,
+                    expected
+                );
+            }
+        }
+        for &ours in &[0u64, 2, 4, 8, 16] {
+            for &peer_lim in &[0u64, 1, 2, 3, 8, 100, u64::MAX] {
+                let expected = ours.min(peer_lim.max(u64::from(MIN_ACTIVE_CONNECTION_ID_LIMIT)));
+                assert_eq!(
+                    crate::ported::binding::endpoint_negotiate_cid_limit(
+                        ours,
+                        peer_lim,
+                        u64::from(MIN_ACTIVE_CONNECTION_ID_LIMIT),
+                    ),
+                    expected
+                );
+            }
+        }
+        for &ns in &[
+            0u64,
+            1,
+            999_999,
+            1_000_000,
+            1_000_001,
+            25_000_000,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            assert_eq!(
+                crate::ported::binding::endpoint_max_ack_delay_ms(ns),
+                ns.div_ceil(NS_PER_MS)
+            );
+        }
+    }
 }

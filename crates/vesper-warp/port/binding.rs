@@ -2503,11 +2503,16 @@ unsafe extern "C" {
     fn vesper_warp_live_allocations() -> i64;
     fn vesper_warp_cc_bbr_clamp_edt(next: i64, now_ns: i64, max_lead_ns: i64) -> i64;
     fn vesper_warp_cc_bbr_lead_exceeded(next_edt_ns: i64, now_ns: i64, max_lead_ns: i64) -> i64;
+    fn vesper_warp_cc_bbr_next_edt_ns(bbr_edt_ns: i64, now_ns: i64, max_lead_ns: i64, has_local_edt: i64, local_edt_ns: i64) -> i64;
     fn vesper_warp_cc_clock_advance(cur_ns: i64, now_ns: i64) -> i64;
     fn vesper_warp_cc_tcp_ack_step(packet_bytes: i64, snap_remaining: i64, out_step: *mut u64) -> i64;
     fn vesper_warp_endpoint_config_check(max_conns: i64, max_conns_limit: i64, max_tracked: i64, max_datagram: i64, frame_size: i64, headroom: i64) -> i64;
     fn vesper_warp_endpoint_lease_key(slot_index: i64, lease_pn_bits: i64, pn: i64) -> i64;
+    fn vesper_warp_endpoint_max_ack_delay_ms(max_ack_delay_ns: i64) -> i64;
     fn vesper_warp_endpoint_migrate_check(is_client: i64, migration_enabled: i64, has_conn_error: i64, handshake_confirmed: i64, peer_disables_migration: i64, has_spare_peer_cid: i64) -> i64;
+    fn vesper_warp_endpoint_negotiate_cid_limit(ours: i64, peer_limit: i64, min_active_cid_limit: i64) -> i64;
+    fn vesper_warp_endpoint_negotiate_idle_timeout(ours_ns: i64, peer_idle_ms: i64) -> i64;
+    fn vesper_warp_endpoint_negotiate_max_datagram(ours: i64, peer_max_udp_payload: i64, min_initial_datagram: i64) -> i64;
     fn vesper_warp_frame_allowed(frame_type: i64, packet_type: *mut u64) -> i64;
     fn vesper_warp_frame_check_ranges(ranges: *mut u64, ack_delay: i64, fail: *mut u64) -> i64;
     fn vesper_warp_frame_crypto_header_len(offset: i64, len: i64) -> i64;
@@ -2623,6 +2628,15 @@ pub fn cc_bbr_lead_exceeded(next_edt_ns: u64, now_ns: u64, max_lead_ns: u64) -> 
     raw != 0
 }
 
+/// Calls `cc_bbr_next_edt_ns` of the Vesper library `warp` (`vesper_warp_cc_bbr_next_edt_ns`).
+pub fn cc_bbr_next_edt_ns(bbr_edt_ns: u64, now_ns: u64, max_lead_ns: u64, has_local_edt: bool, local_edt_ns: u64) -> u64 {
+    // SAFETY: `vesper_warp_cc_bbr_next_edt_ns` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_cc_bbr_next_edt_ns(bbr_edt_ns as i64, now_ns as i64, max_lead_ns as i64, has_local_edt as i64, local_edt_ns as i64) };
+    raw as u64
+}
+
 /// Calls `cc_clock_advance` of the Vesper library `warp` (`vesper_warp_cc_clock_advance`).
 pub fn cc_clock_advance(cur_ns: u64, now_ns: u64) -> u64 {
     // SAFETY: `vesper_warp_cc_clock_advance` has exactly this signature in the export ABI; every
@@ -2659,6 +2673,15 @@ pub fn endpoint_lease_key(slot_index: u64, lease_pn_bits: u32, pn: u64) -> u64 {
     raw as u64
 }
 
+/// Calls `endpoint_max_ack_delay_ms` of the Vesper library `warp` (`vesper_warp_endpoint_max_ack_delay_ms`).
+pub fn endpoint_max_ack_delay_ms(max_ack_delay_ns: u64) -> u64 {
+    // SAFETY: `vesper_warp_endpoint_max_ack_delay_ms` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_endpoint_max_ack_delay_ms(max_ack_delay_ns as i64) };
+    raw as u64
+}
+
 /// Calls `endpoint_migrate_check` of the Vesper library `warp` (`vesper_warp_endpoint_migrate_check`).
 pub fn endpoint_migrate_check(is_client: bool, migration_enabled: bool, has_conn_error: bool, handshake_confirmed: bool, peer_disables_migration: bool, has_spare_peer_cid: bool) -> u8 {
     // SAFETY: `vesper_warp_endpoint_migrate_check` has exactly this signature in the export ABI; every
@@ -2666,6 +2689,33 @@ pub fn endpoint_migrate_check(is_client: bool, migration_enabled: bool, has_conn
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_warp_endpoint_migrate_check(is_client as i64, migration_enabled as i64, has_conn_error as i64, handshake_confirmed as i64, peer_disables_migration as i64, has_spare_peer_cid as i64) };
     raw as u8
+}
+
+/// Calls `endpoint_negotiate_cid_limit` of the Vesper library `warp` (`vesper_warp_endpoint_negotiate_cid_limit`).
+pub fn endpoint_negotiate_cid_limit(ours: u64, peer_limit: u64, min_active_cid_limit: u64) -> u64 {
+    // SAFETY: `vesper_warp_endpoint_negotiate_cid_limit` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_endpoint_negotiate_cid_limit(ours as i64, peer_limit as i64, min_active_cid_limit as i64) };
+    raw as u64
+}
+
+/// Calls `endpoint_negotiate_idle_timeout` of the Vesper library `warp` (`vesper_warp_endpoint_negotiate_idle_timeout`).
+pub fn endpoint_negotiate_idle_timeout(ours_ns: u64, peer_idle_ms: u64) -> u64 {
+    // SAFETY: `vesper_warp_endpoint_negotiate_idle_timeout` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_endpoint_negotiate_idle_timeout(ours_ns as i64, peer_idle_ms as i64) };
+    raw as u64
+}
+
+/// Calls `endpoint_negotiate_max_datagram` of the Vesper library `warp` (`vesper_warp_endpoint_negotiate_max_datagram`).
+pub fn endpoint_negotiate_max_datagram(ours: u64, peer_max_udp_payload: u64, min_initial_datagram: u64) -> u64 {
+    // SAFETY: `vesper_warp_endpoint_negotiate_max_datagram` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_endpoint_negotiate_max_datagram(ours as i64, peer_max_udp_payload as i64, min_initial_datagram as i64) };
+    raw as u64
 }
 
 /// Calls `frame_allowed` of the Vesper library `warp` (`vesper_warp_frame_allowed`).

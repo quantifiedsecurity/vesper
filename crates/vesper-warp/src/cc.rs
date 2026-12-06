@@ -231,12 +231,13 @@ impl QuicBbr {
     /// The earliest departure for the next packet: BBR's, or the adapter's
     /// own schedule while BBR's is stale.
     pub fn next_edt_ns(&self, now_ns: u64) -> u64 {
-        let bbr = self.bbr.next_edt_ns();
-        if bbr > now_ns.saturating_add(self.max_lead_ns) {
-            self.local_edt_ns.unwrap_or(now_ns)
-        } else {
-            bbr
-        }
+        crate::ported::binding::cc_bbr_next_edt_ns(
+            self.bbr.next_edt_ns(),
+            now_ns,
+            self.max_lead_ns,
+            self.local_edt_ns.is_some(),
+            self.local_edt_ns.unwrap_or(now_ns),
+        )
     }
 
     /// The controller.
@@ -714,5 +715,31 @@ impl tcp::CongestionController for TcpBbr {
     fn schedule_edt_ns(&mut self, bytes: u32, now_ns: u64) -> u64 {
         let now = self.clock(now_ns);
         self.bbr.schedule_edt_ns(bytes, now)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn cc_bbr_next_edt_ns_differential() {
+        for &bbr_edt in &[0u64, 500, 1000, 1500, u64::MAX - 10, u64::MAX] {
+            for &now in &[0u64, 500, 1000, u64::MAX - 5] {
+                for &lead in &[0u64, 100, 500, u64::MAX] {
+                    for &has_local in &[false, true] {
+                        for &local_edt in &[0u64, 777, 1234] {
+                            let expected = if bbr_edt > now.saturating_add(lead) {
+                                if has_local { local_edt } else { now }
+                            } else {
+                                bbr_edt
+                            };
+                            let got = crate::ported::binding::cc_bbr_next_edt_ns(
+                                bbr_edt, now, lead, has_local, local_edt,
+                            );
+                            assert_eq!(got, expected);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
