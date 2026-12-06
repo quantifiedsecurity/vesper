@@ -205,7 +205,7 @@ takes a long time on 4 CPUs, so run targets, not `//...`:
 | `packages/vesper-<area>/` (a ported module) | `bazel test --config=cloud --config=ci_opt //:test/self_host_<area>` (and its `_jit`, `_pass`, ... siblings) | Self-host differentials (`self_host_part2` for `backend_checks`, `check*`, `ir_*`) |
 | codegen or backend packages (`bounds_hoist`, `codegen_*`, `ebpf_backend`, `ffi_*`, `freestanding`, `native_walk*`, `walk_state`, `wasm_backend`) | `bazel test --config=cloud --config=ci_opt //:test/self_host_<area>` | Self-host codegen differentials |
 | `.aspect/`, acceptance fixtures, CLI output | the matching `aspect acceptance test-<name>` tasks (`aspect acceptance --help`) and `aspect ci check-automation-policy -- --base origin/main` | Native and acceptance scripts |
-| Lean-facing paths (`.aspect/lean-replay-scope.axl`) | `aspect ci check-lean-models`; the Lean replays (`aspect ci test-lean-replay`) need Lean and several 6 GiB slots, so run one target at a time | Lean replay |
+| Lean-facing paths (`.aspect/lean-replay-scope.axl`) | `aspect ci check-lean-models`; the Lean replays (`aspect ci test-lean-replay`) need Lean and several 6 GiB slots, so run one target at a time | Lean replay, Lean replay 2 |
 | Windows-only code (`scripts/windows/`, `cfg(windows)` Rust) | nothing runs Windows here; `cargo check --target x86_64-pc-windows-msvc -p <crate>` type-checks pure-Rust crates when that target's standard library is installed | Windows (x86_64 MSVC) |
 | `Cargo.toml`, `Cargo.lock`, new crates | `aspect maintenance bazel sync-build-files -- --check` and the crates whose dependencies changed | Test all targets |
 
@@ -268,7 +268,8 @@ would conflict constantly. Bazel regenerates it locally.
 
 `Test all targets` and the Lean replay step use `--config=ci_tests`. Local tests share a six-CPU,
 18,432 MiB scheduling budget on the 8 CPU / 28GB VM (32GB for the three self-host
-checks, whose runs reached 30.88GB of 30.06GB). The remaining capacity is
+checks, whose runs reached 30.88GB of 30.06GB; the two Lean replay checks run on 32GB
+too and pass `memory=24576` through `VESPER_REPLAY_LOCAL_RESOURCES`). The remaining capacity is
 for Bazel, downloads and other workflow processes. `--local_test_jobs=0` lets
 Bazel use test resource estimates; a positive test-count limit bypasses those
 estimates. Unclassified tests reserve 4,096 MiB, while the large Lean replays

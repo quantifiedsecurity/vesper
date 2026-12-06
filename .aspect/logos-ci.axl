@@ -138,6 +138,15 @@ replay_logos_models = task(
 
 _DEFAULT_REPLAY_FLAGS = ["--config=ci", "--config=rbe_build"]
 
+# A check whose VM can spend more than ci_tests' 18 GiB lists the local
+# resources here, as space-separated name=amount pairs, e.g. "memory=24576".
+# Each is passed after --config=ci_tests, so it wins.
+_LOCAL_RESOURCES_VARIABLE = "VESPER_REPLAY_LOCAL_RESOURCES"
+
+# "I/N" runs the I-th of N interleaved parts of the sorted replay targets, so
+# two checks split the suite (#6216). Unset runs every target.
+_PART_VARIABLE = "VESPER_REPLAY_PART"
+
 _REPLAY_QUERY = 'attr(tags, "(^|[^a-zA-Z0-9_-])lean_replay([^a-zA-Z0-9_-]|$)", tests(//...))'
 
 def _replay(ctx: TaskContext) -> int:
@@ -149,6 +158,12 @@ def _replay(ctx: TaskContext) -> int:
     labels = capture(ctx, "bazel", ["query", "--config=ci", _REPLAY_QUERY], root).splitlines()
     if not labels:
         ctx.std.process.exit(1, "No Lean replay test targets found")
+    part = ctx.std.env.var(_PART_VARIABLE) or ""
+    if part:
+        index, _, total = part.partition("/")
+        labels = sorted(labels)[int(index) - 1::int(total)]
+        if not labels:
+            ctx.std.process.exit(1, "No Lean replay test targets in part " + part)
     check(ctx, aspect, ["ci", "install-logos-rust"], root)
 
     ctx.defer(lambda: command(ctx, aspect, ["ci", "reclaim-disk", "--", "report"], root).status())
@@ -167,7 +182,8 @@ def _replay(ctx: TaskContext) -> int:
     # them Bazel rebuilt hybrid_driver and the rest in fastbuild, past the
     # hour (#5912).
     flags = (ctx.std.env.var("BAZEL_FLAGS") or "").split() or _DEFAULT_REPLAY_FLAGS
-    check(ctx, "bazel", ["test"] + flags + ["--config=ci_tests"] + labels, root, env)
+    resources = ["--local_resources=" + pair for pair in (ctx.std.env.var(_LOCAL_RESOURCES_VARIABLE) or "").split()]
+    check(ctx, "bazel", ["test"] + flags + ["--config=ci_tests"] + resources + labels, root, env)
     return 0
 
 test_lean_replay = task(

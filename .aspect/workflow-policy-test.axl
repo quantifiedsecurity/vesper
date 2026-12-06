@@ -165,6 +165,7 @@ def _buildbuddy_reclaims_disk_and_runs_bazel_via_aspect(h):
         "Hybrid driver tests": "--test_tag_filters=hybrid_tests,-lean_replay",
         "Aura GTK tests": "--test_tag_filters=-lean_replay",
         "Lean replay": "",
+        "Lean replay 2": "",
         "Native and acceptance scripts": "",
     }
     _equal(sorted([action["name"] for action in config["actions"]]), sorted(lanes))
@@ -191,16 +192,23 @@ def _buildbuddy_reclaims_disk_and_runs_bazel_via_aspect(h):
                      tests.endswith(" -- //... -//crates/vesper-aura-gtk/...") or
                      tests.endswith(" //crates/vesper-aura-gtk/..."))
             _lower(steps.index("%s ci install-lean" % launcher), steps.index(tests))
-        elif action["name"] == "Lean replay":
+        elif action["name"] in ("Lean replay", "Lean replay 2"):
             # The model validation and replays that "Native and acceptance
-            # scripts" ran past the hour (#6216), in this order after Lean is
-            # installed.
-            replay = [("%s ci %s" % (launcher, task)) for task in
-                      ("check-lean-models", "test-certificate-replay", "verify-source-receipt-export", "test-lean-replay")]
+            # scripts" ran past the hour (#6216), split over two checks: each
+            # runs its tasks in this order after Lean is installed, and half
+            # of the replay targets ("I/2" of the sorted list).
+            first = action["name"] == "Lean replay"
+            tasks = ("check-lean-models", "verify-source-receipt-export", "test-lean-replay") if first else (
+                "test-certificate-replay", "test-lean-replay")
+            replay = [("%s ci %s" % (launcher, task)) for task in tasks]
             _lower(steps.index("%s ci install-lean" % launcher), steps.index(replay[0]))
-            _equal([steps.index(step) for step in replay], list(range(steps.index(replay[0]), steps.index(replay[0]) + 4)))
+            _equal([steps.index(step) for step in replay], list(range(steps.index(replay[0]), steps.index(replay[0]) + len(replay))))
             _equal(action["timeout"], "60m")
-            _equal(action["resource_requests"]["memory"], "28GB")
+            # The hosted tier caps a runner at 32 GiB: four 6 GiB Lean slots
+            # (24576 MiB) fit it, where ci_tests' 18 GiB ran three.
+            _equal(action["resource_requests"]["memory"], "32GB")
+            _equal(action["env"]["VESPER_REPLAY_LOCAL_RESOURCES"], "memory=24576")
+            _equal(action["env"]["VESPER_REPLAY_PART"], "1/2" if first else "2/2")
         else:
             _contains(("%s acceptance test-format-proof" % launcher), steps)
             for task in ("check-lean-models", "test-certificate-replay", "verify-source-receipt-export", "test-lean-replay"):
@@ -444,7 +452,7 @@ def _native_checks_start_only_after_the_gate_and_buildbuddy(h):
     steps = job["steps"]
     for context in ("Test all targets", "Self-host differentials", "Self-host differentials 2",
                     "Self-host codegen differentials", "Stage 2 builder differentials", "Hybrid driver tests", "Aura GTK tests",
-                    "Lean replay", "Native and acceptance scripts"):
+                    "Lean replay", "Lean replay 2", "Native and acceptance scripts"):
         _contains(context, job["if"])
     names = [s.get("uses") or s.get("name") for s in steps]
     gate = names.index("./.gate/.github/actions/merge-gate")
