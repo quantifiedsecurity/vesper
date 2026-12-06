@@ -870,6 +870,7 @@ unsafe extern "C" {
     fn vesper_sim_sim_valid_cancel_after(after_submissions: i64) -> i64;
     fn vesper_sim_sim_valid_fault_time(at_ns: i64, max_virtual_ns: i64) -> i64;
     fn vesper_sim_sim_valid_log_name(name: *mut u64) -> i64;
+    fn vesper_sim_sim_valid_scenario_format(format: *mut u64) -> i64;
     fn vesper_sim_sim_valid_task_name(name: *mut u64) -> i64;
     fn vesper_sim_sim_valid_value_depth(depth: i64) -> i64;
     fn vesper_sim_sim_validate_log_bounds(max_records: i64, max_bytes: i64, max_record_bytes: i64) -> i64;
@@ -1503,6 +1504,15 @@ pub fn sim_valid_log_name(name: &str) -> bool {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_str(name, |view_name| unsafe { vesper_sim_sim_valid_log_name(view_name) });
+    raw != 0
+}
+
+/// Calls `sim_valid_scenario_format` of the Vesper library `sim` (`vesper_sim_sim_valid_scenario_format`).
+pub fn sim_valid_scenario_format(format: &str) -> bool {
+    // SAFETY: `vesper_sim_sim_valid_scenario_format` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(format, |view_format| unsafe { vesper_sim_sim_valid_scenario_format(view_format) });
     raw != 0
 }
 

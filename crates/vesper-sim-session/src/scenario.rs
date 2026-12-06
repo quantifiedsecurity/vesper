@@ -332,7 +332,7 @@ pub(crate) fn param_name(pass: Pass, ty: &Type) -> String {
 }
 
 pub(crate) fn validate(world: &World, scenario: Scenario) -> Result<Plan, ScenarioError> {
-    if scenario.format != SCENARIO_FORMAT {
+    if !crate::port::sim_valid_scenario_format(&scenario.format) {
         return fail(format!("unknown format {:?}", scenario.format));
     }
     let warp = scenario.model.as_ref().map(|m| m.warp.is_some());
@@ -1324,6 +1324,23 @@ mod tests {
                 crate::port::sim_valid_cancel_after(n),
                 n > 0,
                 "after_submissions={n}"
+            );
+        }
+    }
+
+    #[test]
+    fn scenario_format_matches_rust() {
+        for fmt in [
+            "",
+            SCENARIO_FORMAT,
+            "vesper-sim-scenari",
+            "vesper-sim-scenario-2",
+            "VESPER-SIM-SCENARIO",
+        ] {
+            assert_eq!(
+                crate::port::sim_valid_scenario_format(fmt),
+                fmt == SCENARIO_FORMAT,
+                "format={fmt:?}"
             );
         }
     }
