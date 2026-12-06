@@ -170,6 +170,38 @@ impl Abi for CircErr {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ClErr {
+    Workers,
+    RescaleSchedule,
+    Overflow,
+}
+
+impl Abi for ClErr {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            ClErr::Workers => {
+                out[0] = 0;
+            }
+            ClErr::RescaleSchedule => {
+                out[0] = 1;
+            }
+            ClErr::Overflow => {
+                out[0] = 2;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => ClErr::Workers,
+            1 => ClErr::RescaleSchedule,
+            2 => ClErr::Overflow,
+            tag => panic!("invalid ClErr tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CpErr {
     Work,
     Overflow,
@@ -659,6 +691,7 @@ const _: () = assert!(<(u64, u64) as Abi>::WORDS == 2);
 const _: () = assert!(<(u64, u64, u64) as Abi>::WORDS == 3);
 const _: () = assert!(<CdcErr as Abi>::WORDS == 1);
 const _: () = assert!(<CircErr as Abi>::WORDS == 1);
+const _: () = assert!(<ClErr as Abi>::WORDS == 1);
 const _: () = assert!(<CpErr as Abi>::WORDS == 1);
 const _: () = assert!(<FrErr as Abi>::WORDS == 1);
 const _: () = assert!(<KwErr as Abi>::WORDS == 4);
@@ -681,6 +714,7 @@ unsafe extern "C" {
     fn vesper_flux_ci_plan(nodes: *mut u64, n: i64, inputs: *mut u64, cols: *mut u64, output: i64, max_nodes: i64, max_depth: i64, fail: *mut u64) -> i64;
     fn vesper_flux_cl_bin_of(key: i64) -> i64;
     fn vesper_flux_cl_layout_uniform(workers: i64) -> i64;
+    fn vesper_flux_cl_schedule_push(from_workers: i64, from_owner: *mut u64, has_last: i64, last_barrier: i64, after: i64, m: i64, per_step: i64, interval: i64, max_workers: i64, fail: *mut u64) -> i64;
     fn vesper_flux_cp_check(image: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_cp_count_rows(set_dims: *mut u64, max_total_rows: i64, max_total_cells: i64, fail: *mut u64) -> i64;
     fn vesper_flux_cp_head(body: *mut u64, expected: *mut u64, max_sources: i64, budget: *mut u64, fail: *mut u64) -> i64;
@@ -883,6 +917,20 @@ pub fn cl_layout_uniform(workers: u64) -> Vec<u8> {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_flux_cl_layout_uniform(workers as i64) };
     unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `cl_schedule_push` of the Vesper library `flux` (`vesper_flux_cl_schedule_push`).
+pub fn cl_schedule_push(from_workers: u64, from_owner: &[u8], has_last: bool, last_barrier: u64, after: u64, m: u64, per_step: u64, interval: u64, max_workers: u64) -> Result<Vec<u8>, ClErr> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_cl_schedule_push` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(from_owner, |view_from_owner| unsafe { vesper_flux_cl_schedule_push(from_workers as i64, view_from_owner, has_last as i64, last_barrier as i64, after as i64, m as i64, per_step as i64, interval as i64, max_workers as i64, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
+        1 => Err(<ClErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_cl_schedule_push"),
+    }
 }
 
 /// Calls `cp_check` of the Vesper library `flux` (`vesper_flux_cp_check`).

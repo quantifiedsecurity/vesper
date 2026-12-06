@@ -1,7 +1,8 @@
 // Module cdc_codec of @vesper/flux: CdcHeader encode/decode (cdc.rs) and
 // KafkaGroupSource metadata/record codecs (kafka_group.rs).
-use self::CdcErr;
+use self::{CdcErr, ClErr};
 use self::util::cell;
+use self::validate::mul_u64_to_u128;
 
 const HEADER_BYTES: u64 = 32;
 const CELL_BYTES: u64 = 8;
@@ -46,6 +47,8 @@ const PROGRESS_FIELD_PREFIX_LEN: u64 = 2;
 const CLUSTER_BINS: u64 = 256;
 const CLUSTER_BIN_MASK: u64 = 255;
 const CLUSTER_BIN_SALT: u64 = 1651076723;
+const STEP_META_BYTES: u64 = 16;
+const U64_MAX_VAL: u64 = 18446744073709551615;
 
 fn put_u16(inout r#out: ChunkSeq[u8], v: u64) {
     r#out.push(wrapping_u8(v & BYTE_MASK));
@@ -252,6 +255,105 @@ pub fn cluster_layout_uniform_bins(workers: u64) -> ChunkSeq[u8] {
         owner.push(wrapping_u8(best));
     }
     owner
+}
+
+pub fn cluster_schedule_push_steps(
+    from_workers: u64,
+    in from_owner: Slice[u8],
+    has_last: bool,
+    last_barrier: u64,
+    after: u64,
+    m: u64,
+    per_step: u64,
+    interval: u64,
+    max_workers: u64
+) -> ChunkSeq[u8] eff [Fail[ClErr]] {
+    if m == 0 || m > max_workers {
+        Fail::raise(ClErr::Workers);
+    }
+    if (has_last && last_barrier >= after) || from_workers == m {
+        Fail::raise(ClErr::RescaleSchedule);
+    }
+    let target = cluster_layout_uniform_bins(m);
+    let mut keys = ChunkSeq::with_capacity[u64](CLUSTER_BINS);
+    for b in 0..CLUSTER_BINS {
+        let fo = widen_u64(byte_at(in from_owner, b));
+        let to = widen_u64(byte_at(in target.as_slice(), b));
+        if fo != to {
+            keys.push((fo << SHIFT_16) | (to << SHIFT_8) | b);
+        }
+    }
+    let moved_len = keys.len();
+    for i in 1..moved_len {
+        let key = match keys.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        let mut j = i;
+        while j > 0 {
+            let prev = match keys.try_get(wrapping_sub(j, 1)) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            if prev <= key {
+                break;
+            }
+            let _ = keys.try_set(j, prev);
+            j = wrapping_sub(j, 1);
+        }
+        let _ = keys.try_set(j, key);
+    }
+    let chunk = if per_step == 0 {
+        if moved_len > 1 { moved_len } else { 1 }
+    } else {
+        per_step
+    };
+    let mut count: u64 = 1;
+    let mut covered = chunk;
+    while covered < moved_len {
+        count = wrapping_add(count, 1);
+        let next_covered = wrapping_add(covered, chunk);
+        if next_covered <= covered {
+            break;
+        }
+        covered = next_covered;
+    }
+    let mut layout = ChunkSeq::with_capacity[u8](CLUSTER_BINS);
+    for b in 0..CLUSTER_BINS {
+        layout.push(byte_at(in from_owner, b));
+    }
+    let layout_workers = if from_workers > m { from_workers } else { m };
+    let step_bytes = wrapping_add(STEP_META_BYTES, CLUSTER_BINS);
+    let mut r#out = ChunkSeq::with_capacity[u8](wrapping_mul(count, step_bytes));
+    let mut idx: u64 = 0;
+    for k in 0..count {
+        let mut step_taken: u64 = 0;
+        while idx < moved_len && step_taken < chunk {
+            let packed = match keys.try_get(idx) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            let b = packed & CLUSTER_BIN_MASK;
+            let _ = layout.try_set(b, byte_at(in target.as_slice(), b));
+            idx = wrapping_add(idx, 1);
+            step_taken = wrapping_add(step_taken, 1);
+        }
+        let (hi, lo) = mul_u64_to_u128(k, interval);
+        if hi != 0 || lo > wrapping_sub(U64_MAX_VAL, after) {
+            Fail::raise(ClErr::Overflow);
+        }
+        let at = wrapping_add(after, lo);
+        let is_last = wrapping_add(k, 1) == count;
+        let step_workers = if is_last { m } else { layout_workers };
+        put_u64(inout r#out, at);
+        put_u64(inout r#out, step_workers);
+        if is_last {
+            r#out.extend(in target.as_slice());
+        } else {
+            r#out.extend(in layout.as_slice());
+        }
+    }
+    r#out
 }
 
 fn hex_nibble(n: u64) -> u8 {

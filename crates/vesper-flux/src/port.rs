@@ -26,7 +26,7 @@ const LOG_COUNT_BYTES: usize = size_of::<u32>();
 #[path = "../port/binding.rs"]
 pub(crate) mod binding;
 
-use binding::{CdcErr, CircErr, CpErr, FrErr, LogErr, SinkErr, ZErr};
+use binding::{CdcErr, CircErr, ClErr, CpErr, FrErr, LogErr, SinkErr, ZErr};
 
 fn zset_error(e: ZErr) -> Error {
     match e {
@@ -914,4 +914,51 @@ pub(crate) fn cl_layout_uniform(workers: usize) -> [u8; crate::BINS] {
     let mut owner = [0u8; crate::BINS];
     owner.copy_from_slice(&bytes);
     owner
+}
+
+fn cl_error(e: ClErr) -> Error {
+    match e {
+        ClErr::Workers => Error::Limit("workers"),
+        ClErr::RescaleSchedule => Error::Cluster("live rescale schedule"),
+        ClErr::Overflow => Error::Overflow,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cl_schedule_push(
+    from_workers: usize,
+    from_owner: &[u8; crate::BINS],
+    last_barrier: Option<u64>,
+    after: u64,
+    m: usize,
+    per_step: usize,
+    interval: u64,
+    max_workers: usize,
+) -> Result<Vec<(u64, usize, [u8; crate::BINS])>, Error> {
+    const STEP_AT_BYTES: usize = 8;
+    const STEP_WORKERS_BYTES: usize = 8;
+    const STEP_META_BYTES: usize = STEP_AT_BYTES + STEP_WORKERS_BYTES;
+    let bytes = binding::cl_schedule_push(
+        w(from_workers),
+        from_owner,
+        last_barrier.is_some(),
+        last_barrier.unwrap_or(0),
+        after,
+        w(m),
+        w(per_step),
+        interval,
+        w(max_workers),
+    )
+    .map_err(cl_error)?;
+    let step_bytes = STEP_META_BYTES + crate::BINS;
+    let mut steps = Vec::with_capacity(bytes.len() / step_bytes);
+    for chunk in bytes.chunks_exact(step_bytes) {
+        let at = u64::from_le_bytes(chunk[0..STEP_AT_BYTES].try_into().unwrap());
+        let workers =
+            u64::from_le_bytes(chunk[STEP_AT_BYTES..STEP_META_BYTES].try_into().unwrap()) as usize;
+        let mut owner = [0u8; crate::BINS];
+        owner.copy_from_slice(&chunk[STEP_META_BYTES..]);
+        steps.push((at, workers, owner));
+    }
+    Ok(steps)
 }

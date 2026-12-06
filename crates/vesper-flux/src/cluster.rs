@@ -295,6 +295,34 @@ impl Schedule {
     /// steps of at most `per_step` bins (0: one step) at barriers `interval`
     /// apart.
     fn push(&mut self, after: u64, m: usize, per_step: usize, interval: u64) -> Result<(), Error> {
+        let from = self.last();
+        let last_barrier = self.steps.last().map(|(b, _)| *b);
+        let new_steps = crate::port::cl_schedule_push(
+            from.workers,
+            &from.owner,
+            last_barrier,
+            after,
+            m,
+            per_step,
+            interval,
+            MAX_WORKERS,
+        )?;
+        let first = self.steps.len();
+        let count = new_steps.len();
+        for (at, workers, owner) in new_steps {
+            self.steps.push((at, Layout { workers, owner }));
+        }
+        self.rescales.push((first, count));
+        Ok(())
+    }
+    #[cfg(test)]
+    fn push_ref(
+        &mut self,
+        after: u64,
+        m: usize,
+        per_step: usize,
+        interval: u64,
+    ) -> Result<(), Error> {
         if m == 0 || m > MAX_WORKERS {
             return Err(Error::Limit("workers"));
         }
@@ -3359,6 +3387,30 @@ mod tests {
         }
         for workers in [1usize, 2, 3, 7, 16, 64] {
             assert_eq!(Layout::uniform(workers), Layout::uniform_ref(workers));
+        }
+    }
+
+    #[test]
+    fn schedule_push_matches_reference() {
+        for (init, ops) in [
+            (2usize, vec![(10u64, 4usize, 16usize, 5u64), (50, 2, 0, 1)]),
+            (4, vec![(0, 0, 1, 1)]),
+            (4, vec![(0, MAX_WORKERS + 1, 1, 1)]),
+            (4, vec![(0, 4, 1, 1)]),
+            (2, vec![(10, 4, 8, u64::MAX)]),
+            (2, vec![(10, 4, 32, 2), (12, 3, 16, 1)]),
+        ] {
+            let mut a = Schedule::new(init);
+            let mut b = Schedule::new(init);
+            for (after, m, per_step, interval) in ops {
+                let ra = a.push(after, m, per_step, interval);
+                let rb = b.push_ref(after, m, per_step, interval);
+                assert_eq!(ra, rb);
+                if ra.is_ok() {
+                    assert_eq!(a.steps, b.steps);
+                    assert_eq!(a.rescales, b.rescales);
+                }
+            }
         }
     }
 }
