@@ -1204,6 +1204,7 @@ unsafe extern "C" {
     fn vesper_ebpf_elf_cstr_len(bytes: *mut u64) -> i64;
     fn vesper_ebpf_elf_find_u64(hay: *mut u64, needle: i64, idx_out: *mut u64) -> i64;
     fn vesper_ebpf_elf_map_fields(kind_type: i64, is_ringbuf: i64, key_size: i64, value_size: i64, max_entries: i64, flags: i64, dst: *mut u64) -> i64;
+    fn vesper_ebpf_elf_map_struct_size(field_count: i64) -> i64;
     fn vesper_ebpf_elf_maps_btf(maps: *mut u64, names: *mut u64) -> i64;
     fn vesper_ebpf_elf_needs_ext(kfuncs_len: i64, core_relos_len: i64, lines_len: i64, subprog_count: i64) -> i64;
     fn vesper_ebpf_elf_parse_maps_btf(btf: *mut u64, out_maps: *mut u64) -> i64;
@@ -1211,6 +1212,7 @@ unsafe extern "C" {
     fn vesper_ebpf_elf_program_section(prog_type: i64, attach: *mut u64) -> i64;
     fn vesper_ebpf_elf_section_name_index(prog_type: i64) -> i64;
     fn vesper_ebpf_elf_slot_byte_offset(slot: i64) -> i64;
+    fn vesper_ebpf_elf_subprog_is_global(index_or_addr: i64) -> i64;
     fn vesper_ebpf_elf_subprog_symbol_spans(starts: *mut u64, insn_count: i64, spans_out: *mut u64) -> i64;
     fn vesper_ebpf_helpers_allowed(prog_type: *mut u64, id: i64) -> i64;
     fn vesper_ebpf_helpers_gpl_compatible(license: *mut u64) -> i64;
@@ -1789,6 +1791,15 @@ pub fn elf_map_fields(kind_type: u64, is_ringbuf: bool, key_size: u64, value_siz
     raw as u64
 }
 
+/// Calls `elf_map_struct_size` of the Vesper library `ebpf` (`vesper_ebpf_elf_map_struct_size`).
+pub fn elf_map_struct_size(field_count: u64) -> u64 {
+    // SAFETY: `vesper_ebpf_elf_map_struct_size` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ebpf_elf_map_struct_size(field_count as i64) };
+    raw as u64
+}
+
 /// Calls `elf_maps_btf` of the Vesper library `ebpf` (`vesper_ebpf_elf_maps_btf`).
 pub fn elf_maps_btf(maps: &[u64], names: &[u8]) -> Vec<u8> {
     // SAFETY: `vesper_ebpf_elf_maps_btf` has exactly this signature in the export ABI; every
@@ -1850,6 +1861,15 @@ pub fn elf_slot_byte_offset(slot: u64) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_ebpf_elf_slot_byte_offset(slot as i64) };
     raw as u64
+}
+
+/// Calls `elf_subprog_is_global` of the Vesper library `ebpf` (`vesper_ebpf_elf_subprog_is_global`).
+pub fn elf_subprog_is_global(index_or_addr: u64) -> bool {
+    // SAFETY: `vesper_ebpf_elf_subprog_is_global` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ebpf_elf_subprog_is_global(index_or_addr as i64) };
+    raw != 0
 }
 
 /// Calls `elf_subprog_symbol_spans` of the Vesper library `ebpf` (`vesper_ebpf_elf_subprog_symbol_spans`).

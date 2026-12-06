@@ -675,7 +675,7 @@ pub fn write_object(prog: &Program) -> Result<Vec<u8>, ElfError> {
         let maps: SectionId = obj.add_section(Vec::new(), b".maps".to_vec(), SectionKind::Data);
         obj.set_section_data(maps, vec![0u8; size as usize], 8);
         for (m, off) in prog.maps.iter().zip(&offsets) {
-            let size = 8 * map_fields(m).len() as u64;
+            let size = map_struct_size(map_fields(m).len());
             map_syms.push(obj.add_symbol(Symbol {
                 name: m.name.as_bytes().to_vec(),
                 value: *off,
@@ -710,7 +710,7 @@ pub fn write_object(prog: &Program) -> Result<Vec<u8>, ElfError> {
             value,
             size,
             kind: SymbolKind::Text,
-            scope: if i == 0 {
+            scope: if subprog_is_global(i as u64) {
                 SymbolScope::Dynamic
             } else {
                 SymbolScope::Compilation
@@ -908,7 +908,7 @@ pub fn read_object(bytes: &[u8]) -> Result<Program, ElfError> {
                 .name()
                 .map_err(|e| ElfError::Read(e.to_string()))?
                 .to_owned();
-            if s.address() == 0 {
+            if subprog_is_global(s.address()) {
                 name = n;
             } else {
                 functions.push((n, byte_offset_to_slot(s.address())));
@@ -1503,6 +1503,104 @@ mod slot_offset_differential {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "elf::slot_offset port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+}
+
+#[cfg(vesper_port)]
+fn subprog_is_global(index_or_addr: u64) -> bool {
+    crate::port::ffi::elf_subprog_is_global(index_or_addr)
+}
+
+#[cfg(not(vesper_port))]
+fn subprog_is_global(index_or_addr: u64) -> bool {
+    subprog_is_global_reference(index_or_addr)
+}
+
+#[cfg(any(test, not(vesper_port)))]
+fn subprog_is_global_reference(index_or_addr: u64) -> bool {
+    index_or_addr == 0
+}
+
+#[cfg(vesper_port)]
+fn map_struct_size(field_count: usize) -> u64 {
+    crate::port::ffi::elf_map_struct_size(field_count as u64)
+}
+
+#[cfg(not(vesper_port))]
+fn map_struct_size(field_count: usize) -> u64 {
+    map_struct_size_reference(field_count)
+}
+
+#[cfg(any(test, not(vesper_port)))]
+fn map_struct_size_reference(field_count: usize) -> u64 {
+    const MAP_FIELD_PTR_BYTES: u64 = 8;
+    (field_count as u64).wrapping_mul(MAP_FIELD_PTR_BYTES)
+}
+
+#[cfg(all(test, vesper_port))]
+mod subprog_scope_and_map_size_differential {
+    use super::*;
+
+    #[test]
+    fn vesper_subprog_scope_and_map_size_match_reference() {
+        for v in [0u64, 1, 8, 64, u64::MAX] {
+            assert_eq!(
+                subprog_is_global(v),
+                subprog_is_global_reference(v),
+                "v={v}"
+            );
+        }
+        for count in [0usize, 1, 4, 5, 16] {
+            assert_eq!(
+                map_struct_size(count),
+                map_struct_size_reference(count),
+                "count={count}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_subprog_scope_and_map_size() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 7;
+        let time = |f: &mut dyn FnMut()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let mut port = || {
+            let _ = std::hint::black_box((subprog_is_global(1), map_struct_size(5)));
+        };
+        let mut rust = || {
+            let _ = std::hint::black_box((
+                subprog_is_global_reference(1),
+                map_struct_size_reference(5),
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (
+                time(&mut port),
+                time(&mut rust),
+                time(&mut rust),
+                time(&mut port),
+            );
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "elf::subprog_scope+map_size port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
