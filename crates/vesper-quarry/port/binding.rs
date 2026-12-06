@@ -761,11 +761,15 @@ unsafe extern "C" {
     fn vesper_quarry_live_allocations() -> i64;
     fn vesper_quarry_Q_drop(value: *mut u64) -> i64;
     fn vesper_quarry_access_paths(result: *mut u64, prog: *mut u64, text: *mut u64) -> i64;
+    fn vesper_quarry_btree_can_collapse_root(page_kind: i64, key_count: i64) -> i64;
     fn vesper_quarry_btree_descend_step(b: *mut u64, st: *mut u64) -> i64;
     fn vesper_quarry_btree_internal_sufficient_fill(keys: i64, fanout: i64) -> i64;
     fn vesper_quarry_btree_latch_key(b: *mut u64, out: *mut u64) -> i64;
     fn vesper_quarry_btree_leaf_sufficient_fill(n: i64, cap: i64) -> i64;
+    fn vesper_quarry_btree_pages_limit_exceeded(count: i64) -> i64;
+    fn vesper_quarry_btree_prev_leaf_anchor(path: *mut u64, out_anchor: *mut u64) -> i64;
     fn vesper_quarry_btree_sibling_pair(i: i64, parent_keys: i64, out: *mut u64) -> i64;
+    fn vesper_quarry_btree_tree_depth_exceeded(depth: i64) -> i64;
     fn vesper_quarry_db_limits_validate(pool_frames: i64, max_pages: i64, max_wal_bytes: i64, max_active_txns: i64) -> i64;
     fn vesper_quarry_ddl_apply(result: *mut u64, meta: *mut u64, text: *mut u64, revision: i64, sql: *mut u64, limits: *mut u64) -> i64;
     fn vesper_quarry_device_aligned_request(offset: i64, len: i64) -> i64;
@@ -902,6 +906,15 @@ pub fn access_paths(prog: &[u64], text: &[u8]) -> Q {
     unsafe { Q::from_words(&result[0..]) }
 }
 
+/// Calls `btree_can_collapse_root` of the Vesper library `quarry` (`vesper_quarry_btree_can_collapse_root`).
+pub fn btree_can_collapse_root(page_kind: u64, key_count: u64) -> bool {
+    // SAFETY: `vesper_quarry_btree_can_collapse_root` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_quarry_btree_can_collapse_root(page_kind as i64, key_count as i64) };
+    raw != 0
+}
+
 /// Calls `btree_descend_step` of the Vesper library `quarry` (`vesper_quarry_btree_descend_step`).
 pub fn btree_descend_step(b: &[u8], st: &mut [u64]) -> u64 {
     // SAFETY: `vesper_quarry_btree_descend_step` has exactly this signature in the export ABI; every
@@ -938,6 +951,24 @@ pub fn btree_leaf_sufficient_fill(n: u64, cap: u64) -> bool {
     raw != 0
 }
 
+/// Calls `btree_pages_limit_exceeded` of the Vesper library `quarry` (`vesper_quarry_btree_pages_limit_exceeded`).
+pub fn btree_pages_limit_exceeded(count: u64) -> bool {
+    // SAFETY: `vesper_quarry_btree_pages_limit_exceeded` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_quarry_btree_pages_limit_exceeded(count as i64) };
+    raw != 0
+}
+
+/// Calls `btree_prev_leaf_anchor` of the Vesper library `quarry` (`vesper_quarry_btree_prev_leaf_anchor`).
+pub fn btree_prev_leaf_anchor(path: &[u64], out_anchor: &mut [u64]) -> bool {
+    // SAFETY: `vesper_quarry_btree_prev_leaf_anchor` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(path, |view_path| vesper_port_abi::with_slice_mut(out_anchor, |view_out_anchor| unsafe { vesper_quarry_btree_prev_leaf_anchor(view_path, view_out_anchor) }));
+    raw != 0
+}
+
 /// Calls `btree_sibling_pair` of the Vesper library `quarry` (`vesper_quarry_btree_sibling_pair`).
 pub fn btree_sibling_pair(i: u64, parent_keys: u64, out: &mut [u64]) -> () {
     // SAFETY: `vesper_quarry_btree_sibling_pair` has exactly this signature in the export ABI; every
@@ -945,6 +976,15 @@ pub fn btree_sibling_pair(i: u64, parent_keys: u64, out: &mut [u64]) -> () {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_quarry_btree_sibling_pair(i as i64, parent_keys as i64, view_out) });
     { let _ = raw; }
+}
+
+/// Calls `btree_tree_depth_exceeded` of the Vesper library `quarry` (`vesper_quarry_btree_tree_depth_exceeded`).
+pub fn btree_tree_depth_exceeded(depth: u64) -> bool {
+    // SAFETY: `vesper_quarry_btree_tree_depth_exceeded` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_quarry_btree_tree_depth_exceeded(depth as i64) };
+    raw != 0
 }
 
 /// Calls `db_limits_validate` of the Vesper library `quarry` (`vesper_quarry_db_limits_validate`).

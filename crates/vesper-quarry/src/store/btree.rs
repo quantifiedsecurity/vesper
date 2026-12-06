@@ -39,6 +39,7 @@ pub(crate) struct TreeCfg {
 
 const MAX_DEPTH: usize = 32;
 /// Pages a tree may have before `pages` reports it as corrupt.
+#[cfg(test)]
 const MAX_TREE_PAGES: usize = 1 << 20;
 /// A leaf holding at least 1/3 of its capacity is not underfull.
 #[cfg(test)]
@@ -59,6 +60,49 @@ fn sibling_pair(i: usize, parent_keys: usize) -> (usize, usize) {
     let mut pair = [0u64; 2];
     crate::port::binding::btree_sibling_pair(i as u64, parent_keys as u64, &mut pair);
     (pair[0] as usize, pair[1] as usize)
+}
+
+fn tree_depth_exceeded(depth: usize) -> bool {
+    crate::port::binding::btree_tree_depth_exceeded(depth as u64)
+}
+
+fn pages_limit_exceeded(count: usize) -> bool {
+    crate::port::binding::btree_pages_limit_exceeded(count as u64)
+}
+
+fn can_collapse_root(page_kind: u8, key_count: usize) -> bool {
+    crate::port::binding::btree_can_collapse_root(u64::from(page_kind), key_count as u64)
+}
+
+fn prev_leaf_anchor(path: &[(u64, usize)]) -> Option<(u64, usize)> {
+    const PATH_PAIR_STRIDE: usize = 2;
+    const STACK_DEPTH: usize = 33;
+    if path.is_empty() {
+        return None;
+    }
+    let mut stack = [0u64; STACK_DEPTH * PATH_PAIR_STRIDE];
+    let mut heap = Vec::new();
+    let flat: &[u64] = if path.len() <= STACK_DEPTH {
+        for (k, &(pid, idx)) in path.iter().enumerate() {
+            let base = k * PATH_PAIR_STRIDE;
+            stack[base] = pid;
+            stack[base + 1] = idx as u64;
+        }
+        &stack[..path.len() * PATH_PAIR_STRIDE]
+    } else {
+        heap.reserve(path.len() * PATH_PAIR_STRIDE);
+        for &(pid, idx) in path {
+            heap.push(pid);
+            heap.push(idx as u64);
+        }
+        heap.as_slice()
+    };
+    let mut anchor = [0u64; PATH_PAIR_STRIDE];
+    if crate::port::binding::btree_prev_leaf_anchor(flat, &mut anchor) {
+        Some((anchor[0], anchor[1] as usize))
+    } else {
+        None
+    }
 }
 
 fn tree_corrupt(what: &str) -> StoreError {
@@ -222,7 +266,7 @@ fn propagate(
         right = rid;
     }
     let lvl = level(p.page(root)?);
-    if usize::from(lvl) + 1 > MAX_DEPTH {
+    if tree_depth_exceeded(usize::from(lvl) + 1) {
         return Err(tree_corrupt("too deep"));
     }
     let new_root = p.alloc()?;
@@ -431,7 +475,7 @@ fn fix_internal(
 fn collapse(p: &mut dyn Pager, mut root: u64) -> StoreResult<u64> {
     loop {
         let b = p.page(root)?;
-        if kind(b) == KIND_INTERNAL && count(b) == 0 {
+        if can_collapse_root(kind(b), count(b)) {
             let only = child(b, 0);
             p.free(root)?;
             root = only;
@@ -443,11 +487,8 @@ fn collapse(p: &mut dyn Pager, mut root: u64) -> StoreResult<u64> {
 
 /// The leaf left of the subtree reached by `path`, if any.
 fn prev_leaf(p: &mut dyn Pager, path: &[(u64, usize)]) -> StoreResult<Option<u64>> {
-    for &(pid, i) in path.iter().rev() {
-        if i == 0 {
-            continue;
-        }
-        let mut id = child(p.page(pid)?, i - 1);
+    if let Some((pid, idx)) = prev_leaf_anchor(path) {
+        let mut id = child(p.page(pid)?, idx);
         for _ in 0..=MAX_DEPTH {
             let b = p.page(id)?;
             match kind(b) {
@@ -481,7 +522,7 @@ fn visit_at(
     depth: usize,
     f: &mut dyn FnMut(Entry) -> StoreResult<bool>,
 ) -> StoreResult<bool> {
-    if depth > MAX_DEPTH {
+    if tree_depth_exceeded(depth) {
         return Err(tree_corrupt("too deep"));
     }
     enum Node {
@@ -534,7 +575,7 @@ fn visit_at(
 pub(crate) fn pages(p: &mut dyn Pager, root: u64, out: &mut Vec<u64>) -> StoreResult<()> {
     let mut stack = vec![(root, 0usize)];
     while let Some((id, depth)) = stack.pop() {
-        if depth > MAX_DEPTH || out.len() > MAX_TREE_PAGES {
+        if tree_depth_exceeded(depth) || pages_limit_exceeded(out.len()) {
             return Err(tree_corrupt("too deep"));
         }
         out.push(id);
@@ -599,7 +640,7 @@ fn check_at(
     leaf_depth: &mut Option<usize>,
     links: &mut Vec<(u64, u64)>,
 ) -> StoreResult<()> {
-    if depth > MAX_DEPTH || !seen.insert(id) {
+    if tree_depth_exceeded(depth) || !seen.insert(id) {
         return Err(tree_corrupt("cycle or too deep"));
     }
     let b = p.page(id)?;
@@ -1039,6 +1080,125 @@ mod tests {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "btree::rebalance_helpers port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    fn tree_depth_exceeded_reference(depth: usize) -> bool {
+        depth > MAX_DEPTH
+    }
+
+    fn pages_limit_exceeded_reference(count: usize) -> bool {
+        count > MAX_TREE_PAGES
+    }
+
+    fn can_collapse_root_reference(page_kind: u8, key_count: usize) -> bool {
+        page_kind == KIND_INTERNAL && key_count == 0
+    }
+
+    fn prev_leaf_anchor_reference(path: &[(u64, usize)]) -> Option<(u64, usize)> {
+        for &(pid, i) in path.iter().rev() {
+            if i > 0 {
+                return Some((pid, i - 1));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn vesper_tree_bounds_and_anchor_match_reference() {
+        let mut seed = 0x6743_b00d_5a4c_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for case in 0..300 {
+            let depth = (next() % 40) as usize;
+            assert_eq!(
+                tree_depth_exceeded(depth),
+                tree_depth_exceeded_reference(depth),
+                "depth case {case}"
+            );
+            let pages_cnt = if case % 2 == 0 {
+                MAX_TREE_PAGES.saturating_sub((next() % 8) as usize)
+            } else {
+                MAX_TREE_PAGES + (next() % 8) as usize
+            };
+            assert_eq!(
+                pages_limit_exceeded(pages_cnt),
+                pages_limit_exceeded_reference(pages_cnt),
+                "pages case {case}"
+            );
+            let page_kind = match next() % 3 {
+                0 => KIND_INTERNAL,
+                1 => KIND_LEAF,
+                _ => (next() % 32) as u8,
+            };
+            let key_count = (next() % 4) as usize;
+            assert_eq!(
+                can_collapse_root(page_kind, key_count),
+                can_collapse_root_reference(page_kind, key_count),
+                "collapse case {case}"
+            );
+            let path_len = (next() % 40) as usize;
+            let mut path = Vec::with_capacity(path_len);
+            for _ in 0..path_len {
+                let pid = 1 + (next() % 1000);
+                let idx = if next() % 3 == 0 {
+                    0
+                } else {
+                    (next() % 16) as usize
+                };
+                path.push((pid, idx));
+            }
+            assert_eq!(
+                prev_leaf_anchor(&path),
+                prev_leaf_anchor_reference(&path),
+                "anchor case {case}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_tree_bounds_and_anchor() {
+        const ITERS: usize = 20000;
+        const EPOCHS: usize = 15;
+        let path: Vec<(u64, usize)> = vec![(10, 3), (20, 0), (30, 0), (40, 0)];
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let a = tree_depth_exceeded(std::hint::black_box(16));
+            let b = pages_limit_exceeded(std::hint::black_box(1024));
+            let c = can_collapse_root(std::hint::black_box(KIND_INTERNAL), std::hint::black_box(0));
+            let d = prev_leaf_anchor(std::hint::black_box(&path));
+            std::hint::black_box((a, b, c, d));
+        };
+        let rust = || {
+            let a = tree_depth_exceeded_reference(std::hint::black_box(16));
+            let b = pages_limit_exceeded_reference(std::hint::black_box(1024));
+            let c = can_collapse_root_reference(
+                std::hint::black_box(KIND_INTERNAL),
+                std::hint::black_box(0),
+            );
+            let d = prev_leaf_anchor_reference(std::hint::black_box(&path));
+            std::hint::black_box((a, b, c, d));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "btree::bounds_and_anchor port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
