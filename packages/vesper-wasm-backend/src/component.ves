@@ -6,7 +6,7 @@
 // WIT text with it.
 
 use @vesper/check-data::types::{TyKind, TyPass, display};
-use @vesper/check-data::util::{add, inc, push_decimal, w};
+use @vesper/check-data::util::{add, inc, w};
 use self::enc::{
     ABI_MEMORY, HEAP_MEMORY, Code, ValTy, VT_F32, code_for, code_new, function_bytes, vt
 };
@@ -14,6 +14,7 @@ use self::err::{
     WErr, E_GENERIC_ENTRY, E_INOUT_ENTRY, E_PLUGIN_ENTRY_SIGNATURE, E_PLUGIN_HOST_CAPABILITY,
     E_EMPTY_EXPORT_STRUCT, E_NO_WIT_TYPE, E_UNIT_EXPORT, E_NEVER_EXPORT, werr, werr_syms
 };
+use self::ir::{Sig};
 use self::handlers::{abort_pending};
 use self::lower::{L, body_each, get32};
 use self::host::{
@@ -29,13 +30,18 @@ const K_UNSUPPORTED: u8 = 0;
 const K_ENTRY: u8 = 1;
 const MAX_FLAT_PARAMS: u64 = 16;
 const MAX_TYPE_NESTING: u64 = 32;
-const E_FLAT_ENTRY_PARAMS: u64 = 23;
 // An entry that passes values in memory on a wide heap.
 const E_WIDE_ENTRY: u64 = 26;
 const K_INVALID: u8 = 3;
 const U_EXPORT_TYPE: u8 = 12;
 const E_EXPORT_TYPE_NESTING: u64 = 1;
 const E_COLLIDING_EXPORT_FIELDS: u64 = 5;
+// A spilled entry parameter whose type has no canonical layout (`flatten`
+// refuses it first).
+const E_SPILLED_PARAM_TYPE: u64 = 15;
+// The wrapper's only core parameter when the parameters spill: the
+// address of their record.
+const SPILLED_RECORD_PARAM: u32 = 0;
 
 const SH_SCALAR: u8 = 0;
 const SH_TUPLE: u8 = 1;
@@ -56,6 +62,10 @@ const VT_I64: u8 = 126;
 const VT_F64: u8 = 124;
 const SLOT_BYTES: i64 = 8;
 const CABI_I16_BYTES: u64 = 2;
+// A canonical-ABI pointer or length in memory.
+const CABI_POINTER_BYTES: u64 = 4;
+// The length word in front of a heap string's bytes.
+const STR_HEADER_BYTES: i64 = 8;
 const ALIGN_I16: u64 = 1;
 const ALIGN_WORD: u64 = 2;
 const ALIGN_I64: u64 = 3;
@@ -74,6 +84,12 @@ const OP_I32_LOAD8_S: u8 = 44;
 const OP_I32_LOAD8_U: u8 = 45;
 const OP_I32_LOAD16_S: u8 = 46;
 const OP_I32_LOAD16_U: u8 = 47;
+const OP_I64_LOAD8_S: u8 = 48;
+const OP_I64_LOAD8_U: u8 = 49;
+const OP_I64_LOAD16_S: u8 = 50;
+const OP_I64_LOAD16_U: u8 = 51;
+const OP_I64_LOAD32_S: u8 = 52;
+const OP_I64_LOAD32_U: u8 = 53;
 const OP_I64_STORE: u8 = 55;
 const OP_I64_STORE8: u8 = 60;
 const OP_I64_STORE16: u8 = 61;
@@ -1008,28 +1024,7 @@ fn lift(
     if shape.kind == SH_STR {
         let ptr = next_flat(in flat, inout cursor);
         let len = next_flat(in flat, inout cursor);
-        let block = temp(inout locals, nparams);
-        code.get(len);
-        code.i64_const(LOW32);
-        code.op(OP_I64_AND);
-        code.tee(len);
-        code.i64_const(8);
-        code.op(OP_I64_ADD);
-        code.call(lowerer.alloc);
-        code.tee(block);
-        code.op(OP_I32_WRAP_I64);
-        code.get(len);
-        code.mem(OP_I64_STORE, ALIGN_I64, 0);
-        code.get(block);
-        code.op(OP_I32_WRAP_I64);
-        code.i32_const(8);
-        code.op(OP_I32_ADD);
-        code.get(ptr);
-        code.op(OP_I32_WRAP_I64);
-        code.get(len);
-        code.op(OP_I32_WRAP_I64);
-        code.memory_copy();
-        return block;
+        return lift_string(inout lowerer, inout code, inout locals, nparams, ptr, len);
     }
     if shape.kind == SH_TUPLE {
         let tys = members(inout lowerer, shape, 0);
@@ -1133,6 +1128,183 @@ fn lift(
     0
 }
 
+// `lift_string`: a heap string (length word, then bytes) copied from the
+// canonical `(ptr, len)` pair in locals `ptr` and `len`; returns its local.
+fn lift_string(
+    inout lowerer: L,
+    inout code: Code,
+    inout locals: ChunkSeq[ValTy],
+    nparams: u64,
+    ptr: u32,
+    len: u32
+) -> u32 {
+    let block = temp(inout locals, nparams);
+    code.get(len);
+    code.i64_const(LOW32);
+    code.op(OP_I64_AND);
+    code.tee(len);
+    code.i64_const(STR_HEADER_BYTES);
+    code.op(OP_I64_ADD);
+    code.call(lowerer.alloc);
+    code.tee(block);
+    code.op(OP_I32_WRAP_I64);
+    code.get(len);
+    code.mem(OP_I64_STORE, ALIGN_I64, 0);
+    code.get(block);
+    code.op(OP_I32_WRAP_I64);
+    code.i32_const(STR_HEADER_BYTES);
+    code.op(OP_I32_ADD);
+    code.get(ptr);
+    code.op(OP_I32_WRAP_I64);
+    code.get(len);
+    code.op(OP_I32_WRAP_I64);
+    code.memory_copy();
+    block
+}
+
+// `spilled_load`: the load (opcode, log2 alignment) that widens the
+// canonical image of `scalar` in memory to its uniform 64-bit word, as
+// `lift` widens the flat value.
+fn spilled_load(scalar: u8) -> (u8, u64) {
+    if scalar == SC_BOOL || scalar == SC_U8 {
+        (OP_I64_LOAD8_U, 0)
+    } else if scalar == SC_I8 {
+        (OP_I64_LOAD8_S, 0)
+    } else if scalar == SC_U16 {
+        (OP_I64_LOAD16_U, ALIGN_I16)
+    } else if scalar == SC_I16 {
+        (OP_I64_LOAD16_S, ALIGN_I16)
+    } else if scalar == SC_U32 || scalar == SC_F32 {
+        (OP_I64_LOAD32_U, ALIGN_WORD)
+    } else if scalar == SC_I32 {
+        (OP_I64_LOAD32_S, ALIGN_WORD)
+    } else {
+        (OP_I64_LOAD, ALIGN_I64)
+    }
+}
+
+// `load_word`: local `to` gets the word `op` loads from `base + offset`.
+fn load_word(inout code: Code, base: u32, op: u8, align: u64, offset: u64, to: u32) {
+    code.get(base);
+    code.mem(op, align, offset);
+    code.set(to);
+}
+
+// `lift_spilled`: the uniform value of parameter type `ty` from its
+// canonical layout at `base + offset` (`base` an i32 local), for an entry
+// whose parameters flatten to more than MAX_FLAT_PARAMS core values and so
+// arrive in memory; returns its local. The counterpart of `store`.
+fn lift_spilled(
+    inout lowerer: L,
+    inout code: Code,
+    inout locals: ChunkSeq[ValTy],
+    nparams: u64,
+    ty: u32,
+    base: u32,
+    offset: u64
+) -> u32 eff [Fail[WErr]] {
+    let shape = lowerer.ctx.shape(ty);
+    if shape.kind == SH_SCALAR {
+        let value = temp(inout locals, nparams);
+        let (op, align) = spilled_load(shape.scalar);
+        load_word(inout code, base, op, align, offset, value);
+        return value;
+    }
+    if shape.kind == SH_STR {
+        let ptr = temp(inout locals, nparams);
+        load_word(inout code, base, OP_I64_LOAD32_U, ALIGN_WORD, offset, ptr);
+        let len = temp(inout locals, nparams);
+        let len_offset = wrapping_add(offset, CABI_POINTER_BYTES);
+        load_word(inout code, base, OP_I64_LOAD32_U, ALIGN_WORD, len_offset, len);
+        return lift_string(inout lowerer, inout code, inout locals, nparams, ptr, len);
+    }
+    if shape.kind == SH_TUPLE || shape.kind == SH_STRUCT {
+        let tys = members(inout lowerer, shape, 0);
+        let (_, offsets) = record(inout lowerer, in tys);
+        let mut block: u32 = 0;
+        if tys.len() == 0 {
+            block = temp(inout locals, nparams);
+            code.i64_const(0);
+            code.set(block);
+        } else {
+            block = new_block(inout lowerer, inout code, inout locals, nparams, tys.len());
+        }
+        for i in 0..tys.len() {
+            let elem = lift_spilled(
+                inout lowerer,
+                inout code,
+                inout locals,
+                nparams,
+                t_at(in tys, i),
+                base,
+                wrapping_add(offset, o_at(in offsets, i))
+            );
+            put(inout code, block, i, elem);
+        }
+        return block;
+    }
+    if shape.kind == SH_ENUM {
+        let (_, align) = size_align(inout lowerer, ty);
+        let n_variants = lowerer.ctx.variant_count(shape);
+        let (disc_size, disc_align) = disc_of(n_variants);
+        let payload = align_to(disc_size, align);
+        let disc = temp(inout locals, nparams);
+        let disc_op = if disc_size == 1 {
+            OP_I64_LOAD8_U
+        } else if disc_size == CABI_I16_BYTES {
+            OP_I64_LOAD16_U
+        } else {
+            OP_I64_LOAD32_U
+        };
+        load_word(inout code, base, disc_op, disc_align, offset, disc);
+        code.get(disc);
+        code.i64_const(wrapping_i64(n_variants));
+        code.op(OP_I64_GE_U);
+        code.open(OP_IF);
+        code.op(OP_UNREACHABLE);
+        code.op(OP_END);
+        let r#out = temp(inout locals, nparams);
+        for case_index in 0..n_variants {
+            code.get(disc);
+            code.i64_const(wrapping_i64(case_index));
+            code.op(OP_I64_EQ);
+            code.open(OP_IF);
+            let tys = members(inout lowerer, shape, case_index);
+            let (_, offsets) = record(inout lowerer, in tys);
+            let block = new_block(
+                inout lowerer,
+                inout code,
+                inout locals,
+                nparams,
+                wrapping_add(1, tys.len())
+            );
+            put(inout code, block, 0, disc);
+            for field_index in 0..tys.len() {
+                let field_offset = wrapping_add(
+                    wrapping_add(offset, payload),
+                    o_at(in offsets, field_index)
+                );
+                let value = lift_spilled(
+                    inout lowerer,
+                    inout code,
+                    inout locals,
+                    nparams,
+                    t_at(in tys, field_index),
+                    base,
+                    field_offset
+                );
+                put(inout code, block, wrapping_add(1, field_index), value);
+            }
+            code.get(block);
+            code.set(r#out);
+            code.op(OP_END);
+        }
+        return r#out;
+    }
+    Fail::raise(export_err(E_SPILLED_PARAM_TYPE));
+    0
+}
+
 fn vts(in kinds: ChunkSeq[u8]) -> ChunkSeq[ValTy] {
     let mut r#out = ChunkSeq::new[ValTy]();
     for i in 0..kinds.len() {
@@ -1229,6 +1401,79 @@ fn host_frame(
     code.global_set(lowerer.env_global(key));
 }
 
+// `lift_flat_args`: the entry's arguments from the wrapper's flat core
+// parameters, each widened to a 64-bit local first.
+fn lift_flat_args(
+    inout lowerer: L,
+    inout code: Code,
+    inout locals: ChunkSeq[ValTy],
+    nparams: u64,
+    sig: Sig,
+    in core_params: ChunkSeq[u8]
+) -> ChunkSeq[u32] eff [Fail[WErr]] {
+    let mut flat_params = ChunkSeq::new[u32]();
+    for i in 0..core_params.len() {
+        let flat_local = temp(inout locals, nparams);
+        code.get(wrapping_u32(i));
+        let core_ty = k_at(in core_params, i);
+        if core_ty == VT_I32 {
+            code.op(OP_I64_EXTEND_I32_U);
+        } else if core_ty == VT_F32 {
+            code.op(OP_I32_REINTERPRET_F32);
+            code.op(OP_I64_EXTEND_I32_U);
+        } else if core_ty == VT_F64 {
+            code.op(OP_I64_REINTERPRET_F64);
+        }
+        code.set(flat_local);
+        flat_params.push(flat_local);
+    }
+    let mut cursor: u64 = 0;
+    let mut args = ChunkSeq::new[u32]();
+    for i in 0..sig.pn {
+        let param = lowerer.ctx.facts.param(add(sig.p0, i));
+        args.push(lift(
+            inout lowerer,
+            inout code,
+            inout locals,
+            nparams,
+            param.ty,
+            in flat_params,
+            inout cursor
+        ));
+    }
+    args
+}
+
+// `lift_spilled_args`: the entry's arguments from the parameter record
+// whose address is the wrapper's only core parameter.
+fn lift_spilled_args(
+    inout lowerer: L,
+    inout code: Code,
+    inout locals: ChunkSeq[ValTy],
+    nparams: u64,
+    sig: Sig
+) -> ChunkSeq[u32] eff [Fail[WErr]] {
+    let mut param_tys = ChunkSeq::new[u32]();
+    for i in 0..sig.pn {
+        let param = lowerer.ctx.facts.param(add(sig.p0, i));
+        param_tys.push(param.ty);
+    }
+    let (_, offsets) = record(inout lowerer, in param_tys);
+    let mut args = ChunkSeq::new[u32]();
+    for i in 0..param_tys.len() {
+        args.push(lift_spilled(
+            inout lowerer,
+            inout code,
+            inout locals,
+            nparams,
+            t_at(in param_tys, i),
+            SPILLED_RECORD_PARAM,
+            o_at(in offsets, i)
+        ));
+    }
+    args
+}
+
 // `component::exports`: add the export wrappers for the entry and return
 // the WIT source.
 pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] eff [Fail[WErr]] {
@@ -1270,14 +1515,10 @@ pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] ef
             scalars.push(param_shape.scalar);
         }
     }
-    if core_params.len() > MAX_FLAT_PARAMS {
-        refusal.extend(in "wasm32-wasip2: entry: entry parameters flatten to ".as_bytes());
-        push_decimal(inout refusal, core_params.len());
-        refusal.extend(in " core values; at most ".as_bytes());
-        push_decimal(inout refusal, MAX_FLAT_PARAMS);
-        refusal.extend(in " are supported".as_bytes());
-        Fail::raise(werr(K_ENTRY, 0, E_FLAT_ENTRY_PARAMS));
-    }
+    // Past MAX_FLAT_PARAMS core values the canonical ABI passes the
+    // parameters as one record in memory: the host stores them through
+    // `cabi_realloc` and the wrapper takes the record's address.
+    let spilled = core_params.len() > MAX_FLAT_PARAMS;
     if plugin && lowerer.plan.host.len() > 0 {
         refusal.extend(
             in "wasm32-wasip2: entry: a Nexus plugin cannot import host capabilities".as_bytes()
@@ -1299,7 +1540,7 @@ pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] ef
     // cross the canonical ABI through memory 1, which only host calls
     // mirror (`host::abi_call`).
     let wide = lowerer.heap_wide();
-    if wide && (scalars.len() != sig.pn || !(flat == 0 || shape.kind == SH_SCALAR)) {
+    if wide && (spilled || scalars.len() != sig.pn || !(flat == 0 || shape.kind == SH_SCALAR)) {
         Fail::raise(werr(K_ENTRY, 0, E_WIDE_ENTRY));
     }
     let mut core_result = ChunkSeq::new[u8]();
@@ -1326,7 +1567,13 @@ pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] ef
         }
     }
     // Wrapper: canonical parameters -> uniform values -> entry -> result.
-    let nparams = core_params.len();
+    let mut wrapper_params = ChunkSeq::new[u8]();
+    if spilled {
+        wrapper_params.push(VT_I32);
+    } else {
+        wrapper_params.extend(in core_params.as_slice());
+    }
+    let nparams = wrapper_params.len();
     let mut locals = ChunkSeq::new[ValTy]();
     let area = wrapping_u32(nparams);
     if flat != 0 && shape.kind != SH_SCALAR {
@@ -1342,36 +1589,11 @@ pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] ef
     let trace = lowerer.ctx.syms.trace;
     let trace_slot = lowerer.host.trace_slot;
     host_frame(inout lowerer, inout code, inout locals, nparams, trace, trace_slot);
-    let mut flat_params = ChunkSeq::new[u32]();
-    for i in 0..core_params.len() {
-        let flat_local = temp(inout locals, nparams);
-        code.get(wrapping_u32(i));
-        let core_ty = k_at(in core_params, i);
-        if core_ty == VT_I32 {
-            code.op(OP_I64_EXTEND_I32_U);
-        } else if core_ty == VT_F32 {
-            code.op(OP_I32_REINTERPRET_F32);
-            code.op(OP_I64_EXTEND_I32_U);
-        } else if core_ty == VT_F64 {
-            code.op(OP_I64_REINTERPRET_F64);
-        }
-        code.set(flat_local);
-        flat_params.push(flat_local);
-    }
-    let mut cursor: u64 = 0;
-    let mut args = ChunkSeq::new[u32]();
-    for i in 0..sig.pn {
-        let param = lowerer.ctx.facts.param(add(sig.p0, i));
-        args.push(lift(
-            inout lowerer,
-            inout code,
-            inout locals,
-            nparams,
-            param.ty,
-            in flat_params,
-            inout cursor
-        ));
-    }
+    let args = if spilled {
+        lift_spilled_args(inout lowerer, inout code, inout locals, nparams, sig)
+    } else {
+        lift_flat_args(inout lowerer, inout code, inout locals, nparams, sig, in core_params)
+    };
     for i in 0..args.len() {
         match args.try_get(i) {
             Option::Some(arg) => code.get(arg),
@@ -1410,7 +1632,7 @@ pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] ef
         }
     }
     code.op(OP_END);
-    let wrapper = lowerer.builder.declare(in vts(in core_params), in vts(in core_result));
+    let wrapper = lowerer.builder.declare(in vts(in wrapper_params), in vts(in core_result));
     lowerer.builder.define(wrapper, in body_each(in locals, in code));
     if plugin {
         lowerer.builder.export_func(in "run".as_bytes(), wrapper);
@@ -1439,8 +1661,9 @@ pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] ef
             has_str = true;
         }
     }
-    // The WASI imports return lists through `cabi_realloc` too.
-    if has_str || active(in lowerer.host) {
+    // The host stores a spilled parameter record, and the WASI imports
+    // return lists, through `cabi_realloc` too.
+    if spilled || has_str || active(in lowerer.host) {
         export_realloc(inout lowerer);
     }
     let mut run = ChunkSeq::new[u8]();

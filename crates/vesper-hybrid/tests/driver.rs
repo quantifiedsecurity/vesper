@@ -895,6 +895,11 @@ struct WasmRun {
 const WASM_STATS_PREFIX: &str = "vesper-hybrid: driver built ";
 const WASM_STATS_COMPONENTS: &str = " wasm components ";
 const WASM_STATS_NO_FALLBACK: &str = "wasm components in Vesper (0 fell back to Rust)";
+/// The default compiler's refusal of an entry whose parameters flatten past
+/// the canonical ABI's 16 core values (src/wasm_backend/component.rs). The
+/// Vesper port passes them as one record in memory instead (#590), so the
+/// driver builds what the default compiler refuses.
+const WASM_SPILLED_ENTRY_REFUSAL: &str = ": entry: entry parameters flatten to ";
 
 #[test]
 fn wasm_driver_reports_output_path_and_rename_errors() {
@@ -1738,6 +1743,7 @@ fn wasm_build_matches_the_rust_pass() {
                 && (d_err.contains(": unsupported Operation")
                     || d_err.contains(": unsupported IntegerWidth")
                     || d_err.contains(": unsupported Float32")
+                    || d_err.contains(WASM_SPILLED_ENTRY_REFUSAL)
                     || (relative == "tests/fixtures/wide_literals.ves"
                         && d_err.trim_end()
                             == concat!(

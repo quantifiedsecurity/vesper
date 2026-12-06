@@ -135,8 +135,9 @@ pub fn configs() -> [WasmOptions; 4] {
 
 /// Rust's refusal of an operation: loops, and the sequence, string and
 /// integer conversion operations the port lowers (#1506), of `u128`,
-/// which the port lowers as a 16-byte block (#1508), and of byte string
-/// literals (`b"..."`), which the port lowers (#4267).
+/// which the port lowers as a 16-byte block (#1508), of byte string
+/// literals (`b"..."`), which the port lowers (#4267), and of an entry whose
+/// parameters spill to memory, which the port takes as one record (#590).
 fn operation_refusal(e: &WasmError) -> bool {
     matches!(
         e,
@@ -152,7 +153,17 @@ fn operation_refusal(e: &WasmError) -> bool {
             detail,
             ..
         } if detail == "byte string literal"
-    )
+    ) || spilled_entry_refusal(e)
+}
+
+/// The start of Rust's refusal of an entry whose parameters flatten past
+/// 16 core values (src/wasm_backend/component.rs).
+const SPILLED_ENTRY_REFUSAL: &str = "entry parameters flatten to ";
+
+/// Rust's refusal of an entry whose parameters spill to memory, which the
+/// port passes as one canonical-ABI record (#590).
+fn spilled_entry_refusal(e: &WasmError) -> bool {
+    matches!(e, WasmError::Entry(detail) if detail.starts_with(SPILLED_ENTRY_REFUSAL))
 }
 
 /// The newly shared sequence operations use the same buffer layout, but
@@ -1214,6 +1225,116 @@ fn port_runs_like_evaluator(sources: &[&str]) {
                 "wasm {got} vs evaluator {expected}\n{source}"
             );
         }
+    }
+}
+
+/// An entry whose parameters flatten to more than the canonical ABI's 16
+/// core values takes them as one record in memory (#590). Twenty-three
+/// flat values cross here: every scalar width, signed and unsigned, a
+/// struct, a tuple, a string and two variants with payloads.
+const SPILLED_ENTRY_SOURCE: &str = r#"
+struct Point { x: i32, y: u16 }
+enum Shape { Dot, Circle(u8, i64), Label(String) }
+fn shape_code(sink t: Shape) -> i64 {
+    match t {
+        Shape::Dot => 7,
+        Shape::Circle(r, area) => wrapping_add(wrapping_mul(widen_i64(r), 1000), area),
+        Shape::Label(name) => match name { "spilled" => 11, _ => 13, },
+    }
+}
+fn main(
+    a: u64, b: i64, c: u32, d: i32, e: u16, f: i16, g: u8, h: i8, flag: bool,
+    half: f32, whole: f64, p: Point, q: (u64, i8), sink word: String,
+    sink near: Shape, sink far: Shape
+) -> (i64, i64, i64, i64, i64, i64, i64, i64, bool) {
+    let (q_wide, q_narrow) = q;
+    let named = match word { "record" => 5, _ => 0, };
+    (
+        wrapping_add(wrapping_i64(a), b),
+        wrapping_add(widen_i64(c), widen_i64(d)),
+        wrapping_add(widen_i64(e), widen_i64(f)),
+        wrapping_add(widen_i64(g), widen_i64(h)),
+        wrapping_add(widen_i64(p.x), widen_i64(p.y)),
+        wrapping_add(wrapping_i64(q_wide), widen_i64(q_narrow)),
+        wrapping_add(named, shape_code(sink near)),
+        shape_code(sink far),
+        flag && half == 1.5 && whole == -2.25,
+    )
+}
+fn verify() -> (i64, i64, i64, i64, i64, i64, i64, i64, bool) {
+    main(
+        9000000000000000000, -42, 4000000000, -5, 65000, -300, 250, -7, true,
+        1.5, -2.25, Point { x: -9, y: 40000 }, (77, -2), "record",
+        Shape::Circle(200, -31), Shape::Label("spilled")
+    )
+}
+"#;
+
+/// `verify`'s arguments to `main` in `SPILLED_ENTRY_SOURCE`, as component
+/// values.
+fn spilled_entry_args() -> Vec<Val> {
+    vec![
+        Val::U64(9_000_000_000_000_000_000),
+        Val::S64(-42),
+        Val::U32(4_000_000_000),
+        Val::S32(-5),
+        Val::U16(65_000),
+        Val::S16(-300),
+        Val::U8(250),
+        Val::S8(-7),
+        Val::Bool(true),
+        Val::Float32(1.5),
+        Val::Float64(-2.25),
+        Val::Record(vec![
+            ("x".into(), Val::S32(-9)),
+            ("y".into(), Val::U16(40_000)),
+        ]),
+        Val::Tuple(vec![Val::U64(77), Val::S8(-2)]),
+        Val::String("record".into()),
+        Val::Variant(
+            "circle".into(),
+            Some(Box::new(Val::Tuple(vec![Val::U8(200), Val::S64(-31)]))),
+        ),
+        Val::Variant(
+            "label".into(),
+            Some(Box::new(Val::String("spilled".into()))),
+        ),
+    ]
+}
+
+#[test]
+fn spilled_entry_parameters_run_like_the_evaluator() {
+    let parsed = vesper::parser::parse(SPILLED_ENTRY_SOURCE);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let mut evaluator = vesper::runtime::Runtime::new(&checked.world);
+    let expected = evaluator
+        .run("verify", vec![])
+        .expect("evaluator")
+        .to_string();
+    let port = package().entry("wasm_backend_compile", false);
+    let args = spilled_entry_args();
+    for options in configs() {
+        // The Rust backend stops at 16 flat parameters; only the port
+        // lowers this entry.
+        assert!(
+            wasm_backend::compile(&checked.world, "main", &options)
+                .is_err_and(|e| spilled_entry_refusal(&e)),
+            "Rust did not refuse the spilled entry: {options:?}"
+        );
+        let program = backend_program(&checked.world, &options).expect("program");
+        let input = wasm_input(&checked.world, &program, "main", &options).expect("input");
+        let (core, wit) = match outcome(&port.words(&input)) {
+            Outcome::Module { core, wit, .. } => (core, wit),
+            result => panic!("port refused a spilled entry ({options:?}): {result:?}"),
+        };
+        let component = wrap(core, &wit, options.world);
+        let got = call_main(&component, false, &args);
+        assert!(
+            same_run(&got, &expected),
+            "{options:?}: wasm {got} vs evaluator {expected}\n{wit}"
+        );
     }
 }
 
