@@ -288,7 +288,11 @@ run every other target of the sorted list, and `VESPER_REPLAY_LOCAL_RESOURCES`
 (`memory=24576`) lifts its budget after `--config=ci_tests` to four 6 GiB slots
 on the 32GB VM. "Lean replay" also runs the model validation and receipt export,
 and "Lean replay 2" the certificate replay. A ruleset that requires checks by
-name needs both names. The reservations themselves are unchanged.
+name needs both names. The reservations themselves are unchanged. The slow
+targets are pinned to a part (`_TWO_PART_PINS` in `.aspect/logos-ci.axl`):
+`generator_state_certificate` to part 2, `lean_ir_ast` and `oracle42_acceptance`
+to part 1. On the first split the interleave put all three in part 1, which hit
+the hour with 6 of 10 tests done while part 2 finished in 25 minutes.
 
 The Lean/Logos replay tests include `lean4lean_*42`, `logos42_acceptance`,
 `oracle42_acceptance`, `resource_oracle42` (those three in
