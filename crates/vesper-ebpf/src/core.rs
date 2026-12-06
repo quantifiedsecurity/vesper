@@ -1066,7 +1066,32 @@ pub fn kind_compatible_reference(local: &LocalType, target: &Btf, id: u32) -> bo
 
 /// Find member `name` of aggregate `id`, looking through anonymous
 /// members: (member type, bit offset from the start of `id`, bitfield size).
+#[cfg(vesper_port)]
 fn find_member(btf: &Btf, id: u32, name: &str, depth: u32) -> Option<(u32, u32, u32)> {
+    const OUT_LEN: usize = 3;
+    let mut out = [0u64; OUT_LEN];
+    if crate::port::ffi::core_find_member(
+        &btf.table,
+        &btf.index,
+        btf.strings(),
+        id as u64,
+        name.as_bytes(),
+        depth as u64,
+        &mut out,
+    ) {
+        Some((out[0] as u32, out[1] as u32, out[2] as u32))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(vesper_port))]
+fn find_member(btf: &Btf, id: u32, name: &str, depth: u32) -> Option<(u32, u32, u32)> {
+    find_member_reference(btf, id, name, depth)
+}
+
+#[cfg(any(test, not(vesper_port)))]
+fn find_member_reference(btf: &Btf, id: u32, name: &str, depth: u32) -> Option<(u32, u32, u32)> {
     if depth > MAX_MATCH_DEPTH {
         return None;
     }
@@ -1079,7 +1104,7 @@ fn find_member(btf: &Btf, id: u32, name: &str, depth: u32) -> Option<(u32, u32, 
             return Some((m.ty, m.bit_offset, m.bitfield_size));
         }
         if n.is_empty()
-            && let Some((t, off, bf)) = find_member(btf, m.ty, name, depth + 1)
+            && let Some((t, off, bf)) = find_member_reference(btf, m.ty, name, depth + 1)
         {
             return Some((t, m.bit_offset + off, bf));
         }
@@ -1301,5 +1326,81 @@ mod port {
             8 => CoreError::NoMatch(spec.describe()),
             _ => CoreError::Ambiguous(spec.describe()),
         })
+    }
+}
+
+#[cfg(all(test, vesper_port))]
+mod find_member_differential {
+    use super::*;
+    use crate::btf::BtfBuilder;
+
+    fn sample_btf() -> (Btf, u32) {
+        let mut b = BtfBuilder::new();
+        let u32t = b.int("unsigned int", 4, false);
+        let u64t = b.int("long unsigned int", 8, false);
+        let inner = b.structure("", true, 8, &[("a", u32t, 0), ("b", u64t, 0)]);
+        let outer = b.structure(
+            "outer",
+            false,
+            16,
+            &[("head", u32t, 0), ("", inner, 64), ("tail", u32t, 128)],
+        );
+        (Btf::parse(&b.finish()).unwrap(), outer)
+    }
+
+    #[test]
+    fn vesper_find_member_matches_reference() {
+        let (btf, outer) = sample_btf();
+        for name in ["head", "a", "b", "tail", "missing", ""] {
+            for depth in [0u32, MAX_MATCH_DEPTH, MAX_MATCH_DEPTH + 1] {
+                assert_eq!(
+                    find_member(&btf, outer, name, depth),
+                    find_member_reference(&btf, outer, name, depth),
+                    "name={name:?}, depth={depth}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_find_member() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 10_000;
+        const EPOCHS: usize = 7;
+        let (btf, outer) = sample_btf();
+        let time = |f: &mut dyn FnMut()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let mut port = || {
+            let _ = std::hint::black_box(find_member(&btf, outer, "b", 0));
+        };
+        let mut rust = || {
+            let _ = std::hint::black_box(find_member_reference(&btf, outer, "b", 0));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (
+                time(&mut port),
+                time(&mut rust),
+                time(&mut rust),
+                time(&mut port),
+            );
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "core::find_member port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
     }
 }

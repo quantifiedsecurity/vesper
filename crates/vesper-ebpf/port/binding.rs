@@ -1183,6 +1183,7 @@ unsafe extern "C" {
     fn vesper_ebpf_core_combine(kind: i64, values: *mut u64) -> i64;
     fn vesper_ebpf_core_essential_name_len(n: *mut u64) -> i64;
     fn vesper_ebpf_core_field_value(kind: i64, bits: i64, width: i64, size: i64, signed: i64, dst: *mut u64) -> i64;
+    fn vesper_ebpf_core_find_member(tab: *mut u64, idx: *mut u64, strs: *mut u64, id: i64, name: *mut u64, depth: i64, member_out: *mut u64) -> i64;
     fn vesper_ebpf_core_kind_compatible(local_tag: i64, local_union: i64, target_kind: i64) -> i64;
     fn vesper_ebpf_core_kind_flags(code: i64) -> i64;
     fn vesper_ebpf_core_local_type_size(base_tag: i64, base_size: i64, array_lens: *mut u64) -> i64;
@@ -1580,6 +1581,15 @@ pub fn core_field_value(kind: u64, bits: u64, width: u64, size: u64, signed: boo
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_ebpf_core_field_value(kind as i64, bits as i64, width as i64, size as i64, signed as i64, view_dst) });
     raw as u64
+}
+
+/// Calls `core_find_member` of the Vesper library `ebpf` (`vesper_ebpf_core_find_member`).
+pub fn core_find_member(tab: &[u64], idx: &[u64], strs: &[u8], id: u64, name: &[u8], depth: u64, member_out: &mut [u64]) -> bool {
+    // SAFETY: `vesper_ebpf_core_find_member` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(tab, |view_tab| vesper_port_abi::with_slice(idx, |view_idx| vesper_port_abi::with_slice(strs, |view_strs| vesper_port_abi::with_slice(name, |view_name| vesper_port_abi::with_slice_mut(member_out, |view_member_out| unsafe { vesper_ebpf_core_find_member(view_tab, view_idx, view_strs, id as i64, view_name, depth as i64, view_member_out) })))));
+    raw != 0
 }
 
 /// Calls `core_kind_compatible` of the Vesper library `ebpf` (`vesper_ebpf_core_kind_compatible`).
