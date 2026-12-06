@@ -780,8 +780,7 @@ pub(crate) fn validate(
     let mut process_index = BTreeMap::new();
     let mut addresses: BTreeMap<&str, BTreeSet<u64>> = BTreeMap::new();
     for (i, process) in spec.processes.iter().enumerate() {
-        if process.name.is_empty()
-            || process.name.contains(crate::scenario::INSTANCE_SEPARATOR)
+        if !crate::port::sim_valid_task_name(&process.name)
             || process_index.insert(process.name.clone(), i).is_some()
         {
             return fail(format!(

@@ -900,8 +900,13 @@ impl<'w> Session<'w> {
 
     fn event_budget(&self, additional: usize) -> Result<(), SessionError> {
         if let Some(model) = &self.plan.model {
-            let used = (self.trace.len() + self.model_trace.len() + additional) as u64;
-            if used > model.spec.limits.max_events {
+            let allows = crate::port::sim_event_budget_allows(
+                self.trace.len() as u64,
+                self.model_trace.len() as u64,
+                additional as u64,
+                model.spec.limits.max_events,
+            );
+            if !allows {
                 return Err(SessionError::EventLimit);
             }
         }
@@ -1478,5 +1483,33 @@ fn recovered(owner: Owner<'_>) -> RecoveredOwner<'_> {
         }
         Owner::Internal(internal, _) => RecoveredOwner::Internal(internal.describe()),
         Owner::Empty => RecoveredOwner::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn event_budget_matches_rust() {
+        let cases = [
+            (0u64, 0u64, 0u64, 0u64),
+            (0, 0, 1, 0),
+            (10, 5, 1, 16),
+            (10, 5, 2, 16),
+            (16, 0, 1, 16),
+            (0, 16, 1, 16),
+            (u64::MAX, 0, 1, u64::MAX),
+            (u64::MAX - 1, 1, 1, u64::MAX),
+        ];
+        for (trace_len, model_len, additional, max_events) in cases {
+            let rust_allows = trace_len
+                .checked_add(model_len)
+                .and_then(|s| s.checked_add(additional))
+                .is_some_and(|used| used <= max_events);
+            assert_eq!(
+                crate::port::sim_event_budget_allows(trace_len, model_len, additional, max_events),
+                rust_allows,
+                "trace={trace_len}, model={model_len}, add={additional}, max={max_events}"
+            );
+        }
     }
 }

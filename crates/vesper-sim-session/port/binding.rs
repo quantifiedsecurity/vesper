@@ -852,6 +852,7 @@ unsafe extern "C" {
     fn vesper_sim_short_header(first_byte: i64, dcid: i64, pkt_num: i64) -> i64;
     fn vesper_sim_sim_canonical_json(result: *mut u64, text: *mut u64) -> i64;
     fn vesper_sim_sim_canonical_json_sha256_hex(result: *mut u64, text: *mut u64) -> i64;
+    fn vesper_sim_sim_event_budget_allows(trace_len: i64, model_trace_len: i64, additional: i64, max_events: i64) -> i64;
     fn vesper_sim_sim_failure_table_clone(result: *mut u64, t: *mut u64) -> i64;
     fn vesper_sim_sim_failure_table_new(result: *mut u64, rules: *mut u64) -> i64;
     fn vesper_sim_sim_failure_table_next(result: *mut u64, t: *mut u64, target_id: i64, op: i64) -> i64;
@@ -1321,6 +1322,15 @@ pub fn sim_canonical_json_sha256_hex(text: &str) -> (bool, Vec<u8>) {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_str(text, |view_text| unsafe { vesper_sim_sim_canonical_json_sha256_hex(result.as_mut_ptr(), view_text) });
     (<bool as Abi>::get(&result[0..]), unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, result[1]) })
+}
+
+/// Calls `sim_event_budget_allows` of the Vesper library `sim` (`vesper_sim_sim_event_budget_allows`).
+pub fn sim_event_budget_allows(trace_len: u64, model_trace_len: u64, additional: u64, max_events: u64) -> bool {
+    // SAFETY: `vesper_sim_sim_event_budget_allows` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_sim_sim_event_budget_allows(trace_len as i64, model_trace_len as i64, additional as i64, max_events as i64) };
+    raw != 0
 }
 
 /// Calls `sim_failure_table_clone` of the Vesper library `sim` (`vesper_sim_sim_failure_table_clone`).
