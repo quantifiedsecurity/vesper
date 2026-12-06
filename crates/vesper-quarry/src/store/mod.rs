@@ -525,14 +525,41 @@ impl Txns {
     /// Cahill's rule: a pivot (an incoming and an outgoing edge) must not
     /// commit, and a transaction next to a committed pivot must abort.
     fn dangerous(&self, ssi: &Ssi) -> bool {
-        if !ssi.ins.is_empty() && !ssi.outs.is_empty() {
-            return true;
+        let has_in = !ssi.ins.is_empty();
+        let has_out = !ssi.outs.is_empty();
+        if has_in && has_out {
+            return crate::port::binding::store_ssi_dangerous(true, true, &[]);
         }
-        ssi.ins
-            .iter()
-            .chain(&ssi.outs)
-            .filter_map(|n| self.done.get(n))
-            .any(|d| !d.ssi.ins.is_empty() && !d.ssi.outs.is_empty())
+        const SSI_NEIGHBOR_STRIDE: usize = 2;
+        const SSI_STACK_NEIGHBORS: usize = 32;
+        let mut stack = [0u64; SSI_STACK_NEIGHBORS * SSI_NEIGHBOR_STRIDE];
+        let mut heap = Vec::new();
+        let mut count = 0usize;
+        for n in ssi.ins.iter().chain(&ssi.outs) {
+            if let Some(d) = self.done.get(n) {
+                let pair = [
+                    u64::from(!d.ssi.ins.is_empty()),
+                    u64::from(!d.ssi.outs.is_empty()),
+                ];
+                if count < SSI_STACK_NEIGHBORS && heap.is_empty() {
+                    let base = count * SSI_NEIGHBOR_STRIDE;
+                    stack[base] = pair[0];
+                    stack[base + 1] = pair[1];
+                } else {
+                    if heap.is_empty() {
+                        heap.extend_from_slice(&stack[..count * SSI_NEIGHBOR_STRIDE]);
+                    }
+                    heap.extend_from_slice(&pair);
+                }
+                count += 1;
+            }
+        }
+        let edges = if heap.is_empty() {
+            &stack[..count * SSI_NEIGHBOR_STRIDE]
+        } else {
+            heap.as_slice()
+        };
+        crate::port::binding::store_ssi_dangerous(has_in, has_out, edges)
     }
     /// Removes an aborted serializable transaction and its edges.
     fn forget(&mut self, id: u64) {
@@ -2943,6 +2970,137 @@ mod tests {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "store::collectable port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    fn dangerous_reference(txns: &Txns, ssi: &Ssi) -> bool {
+        if !ssi.ins.is_empty() && !ssi.outs.is_empty() {
+            return true;
+        }
+        ssi.ins
+            .iter()
+            .chain(&ssi.outs)
+            .filter_map(|n| txns.done.get(n))
+            .any(|d| !d.ssi.ins.is_empty() && !d.ssi.outs.is_empty())
+    }
+
+    #[test]
+    fn vesper_ssi_dangerous_matches_reference() {
+        let mut seed = 0x5510_d4a9_e705_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for case in 0..300 {
+            let mut txns = Txns {
+                active: BTreeMap::new(),
+                locks: BTreeMap::new(),
+                next_rowid: BTreeMap::new(),
+                next_txn: 1,
+                visible_ts: 0,
+                pending: VecDeque::new(),
+                done: BTreeMap::new(),
+                done_by_ts: BTreeMap::new(),
+            };
+            let done_count = next() % 48;
+            for id in 1..=done_count {
+                let mut d_ssi = Ssi::default();
+                let n_in = (next() % 4) as usize;
+                let n_out = (next() % 4) as usize;
+                for _ in 0..n_in {
+                    d_ssi.ins.insert(1 + (next() % 64));
+                }
+                for _ in 0..n_out {
+                    d_ssi.outs.insert(1 + (next() % 64));
+                }
+                txns.done.insert(
+                    id,
+                    Done {
+                        end: id * 10,
+                        ssi: d_ssi,
+                    },
+                );
+            }
+            let mut cand = Ssi::default();
+            let c_in = (next() % 6) as usize;
+            let c_out = (next() % 6) as usize;
+            for _ in 0..c_in {
+                cand.ins.insert(1 + (next() % 64));
+            }
+            for _ in 0..c_out {
+                cand.outs.insert(1 + (next() % 64));
+            }
+            assert_eq!(
+                txns.dangerous(&cand),
+                dangerous_reference(&txns, &cand),
+                "case {case}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_ssi_dangerous() {
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        let mut txns = Txns {
+            active: BTreeMap::new(),
+            locks: BTreeMap::new(),
+            next_rowid: BTreeMap::new(),
+            next_txn: 1,
+            visible_ts: 0,
+            pending: VecDeque::new(),
+            done: BTreeMap::new(),
+            done_by_ts: BTreeMap::new(),
+        };
+        for id in 1..=16u64 {
+            let mut d_ssi = Ssi::default();
+            if id % 2 == 0 {
+                d_ssi.ins.insert(100 + id);
+            }
+            if id == 15 {
+                d_ssi.ins.insert(200);
+                d_ssi.outs.insert(201);
+            }
+            txns.done.insert(
+                id,
+                Done {
+                    end: id,
+                    ssi: d_ssi,
+                },
+            );
+        }
+        let mut cand = Ssi::default();
+        for id in 1..=16u64 {
+            cand.ins.insert(id);
+        }
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            std::hint::black_box(txns.dangerous(std::hint::black_box(&cand)));
+        };
+        let rust = || {
+            std::hint::black_box(dangerous_reference(
+                std::hint::black_box(&txns),
+                std::hint::black_box(&cand),
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "store::ssi_dangerous port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
