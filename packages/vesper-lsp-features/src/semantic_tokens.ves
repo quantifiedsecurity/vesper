@@ -1,0 +1,171 @@
+// LSP semantic tokens from Vesper Chroma (design §43.2; #594): the Tier 0
+// classes of @vesper/highlight (`tier0`, the parser's CST leaves) as the
+// `textDocument/semanticTokens/full` result.
+//
+// The legend is Chroma's: token type `i` is the `VesperTokenClass` with
+// discriminant `i` (named as `VesperTokenClass::name`, the `class` field of
+// `vesper highlight --json`), and modifier bit `i` is bit `i` of the
+// `semantic_flags` of the 16-byte `ChromaTokenSpanWire` record, so a token's
+// modifiers are its wire flags. Whitespace has no token.
+//
+// Positions count UTF-16 code units (the session negotiates `utf-16`). A
+// span that crosses a line terminator (`\n`, `\r\n` or a lone `\r`, the line
+// breaks of `vesper_span::LineIndex`) becomes one token per line, and the
+// terminator itself is in none. Tokens are delta-encoded as LSP 3.16 says:
+// line delta, start delta (from the previous token's start on the same
+// line, else from column 0), length, type and modifiers.
+use @vesper/highlight::{Refused, tier0};
+use self::json::{byte, put, put_u64};
+
+// A Tier 0 word: `end | class << 32 | flags << 48` (@vesper/highlight).
+const END_MASK: u64 = 4294967295;
+const CLASS_SHIFT: u64 = 32;
+const CLASS_MASK: u64 = 65535;
+const FLAGS_SHIFT: u64 = 48;
+const FLAGS_MASK: u64 = 65535;
+
+// `VesperTokenClass::Whitespace`, the one class with no token.
+const CLASS_WHITESPACE: u64 = 17;
+
+const LINE_FEED: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const COMMA: u8 = 44;
+const CLOSE_BRACKET: u8 = 93;
+const CLOSE_BRACE: u8 = 125;
+
+// UTF-8 lead bytes: below `CONTINUATION_FIRST` a byte is ASCII, below
+// `LEAD_FIRST` it continues a character, and from `FOUR_BYTE_LEAD_FIRST` it
+// starts a character outside the Basic Multilingual Plane, which takes a
+// UTF-16 surrogate pair.
+const CONTINUATION_FIRST: u8 = 128;
+const LEAD_FIRST: u8 = 192;
+const FOUR_BYTE_LEAD_FIRST: u8 = 240;
+const SURROGATE_PAIR_UNITS: u64 = 2;
+
+// The legend, in discriminant order (crates/vesper-highlight/src/lib.rs
+// `VesperTokenClass::name` and `flags`).
+const LEGEND: Str = "{\"tokenModifiers\":[\"linear-underline\",\"mutated-leaf\",\"ligature\",\"recovered\"],\"tokenTypes\":[\"keyword-control\",\"modal-specifier\",\"pass-mode-in\",\"pass-mode-inout\",\"pass-mode-sink\",\"linear-binding\",\"field-leaf-mut\",\"field-leaf-read\",\"effect-linear\",\"effect-abortable\",\"type-nominal\",\"wire-endian-scalar\",\"function-ident\",\"literal-scalar\",\"doc-proof-anchor\",\"punct-ligature\",\"comment-trivia\"]}";
+
+// The UTF-16 code units byte `b` adds to a column: none for a continuation
+// byte, two for a four-byte lead, else one.
+fn utf16_units(b: u8) -> u64 {
+    if b >= CONTINUATION_FIRST && b < LEAD_FIRST {
+        0
+    } else if b >= FOUR_BYTE_LEAD_FIRST {
+        SURROGATE_PAIR_UNITS
+    } else {
+        1
+    }
+}
+
+// The encoder's state: where the cursor is, where the last token started,
+// and the `data` array written so far.
+struct Encoder {
+    line: u64,
+    column: u64,
+    last_line: u64,
+    last_start: u64,
+    count: u64,
+    data: ChunkSeq[u8]
+}
+
+fn encoder_new() -> Encoder {
+    let mut data = ChunkSeq::new[u8]();
+    put(inout data, in "{\"data\":[");
+    Encoder { line: 0, column: 0, last_line: 0, last_start: 0, count: 0, data: data }
+}
+
+// Appends one token that starts at the cursor's line and `start`.
+fn push_token(inout e: Encoder, start: u64, length: u64, class: u64, flags: u64) {
+    if e.count > 0 {
+        e.data.push(COMMA);
+    }
+    let delta_line = wrapping_sub(e.line, e.last_line);
+    let delta_start = if delta_line == 0 {
+        wrapping_sub(start, e.last_start)
+    } else {
+        start
+    };
+    put_u64(inout e.data, delta_line);
+    e.data.push(COMMA);
+    put_u64(inout e.data, delta_start);
+    e.data.push(COMMA);
+    put_u64(inout e.data, length);
+    e.data.push(COMMA);
+    put_u64(inout e.data, class);
+    e.data.push(COMMA);
+    put_u64(inout e.data, flags);
+    e.last_line = e.line;
+    e.last_start = start;
+    e.count = wrapping_add(e.count, 1);
+}
+
+// Moves the cursor over `text[a..z]`, a span of `class` with wire `flags`,
+// writing a token for each of its non-empty pieces between line
+// terminators unless it is whitespace. A `\r` followed by `\n` ends no line
+// itself: the `\n` does, whichever span it is in.
+fn encode_span(inout e: Encoder, in text: Slice[u8], a: u64, z: u64, class: u64, flags: u64) {
+    let emit = class != CLASS_WHITESPACE;
+    let mut piece_start = e.column;
+    for i in a..z {
+        let b = byte(in text, i);
+        if b == LINE_FEED || b == CARRIAGE_RETURN {
+            if emit && e.column > piece_start {
+                push_token(inout e, piece_start, wrapping_sub(e.column, piece_start), class, flags);
+            }
+            let crlf = b == CARRIAGE_RETURN && byte(in text, wrapping_add(i, 1)) == LINE_FEED;
+            if !crlf {
+                e.line = wrapping_add(e.line, 1);
+                e.column = 0;
+            }
+            piece_start = e.column;
+        } else {
+            e.column = wrapping_add(e.column, utf16_units(b));
+        }
+    }
+    if emit && e.column > piece_start {
+        push_token(inout e, piece_start, wrapping_sub(e.column, piece_start), class, flags);
+    }
+}
+
+// The `SemanticTokens` result for `source`, or `None` when the classifier
+// refuses it (past @vesper/front's lexer ceilings; Rust classifies those).
+pub fn semantic_tokens(in source: Str) -> Option[ChunkSeq[u8]] {
+    handle Fail[Refused] in {
+        let words = tier0(in source);
+        let text = source.as_bytes();
+        let mut e = encoder_new();
+        let mut start: u64 = 0;
+        for i in 0..words.len() {
+            let w = words.try_get(i).unwrap_or(0);
+            let end = w & END_MASK;
+            let class = (w >> CLASS_SHIFT) & CLASS_MASK;
+            let flags = (w >> FLAGS_SHIFT) & FLAGS_MASK;
+            encode_span(inout e, in text, start, end, class, flags);
+            start = end;
+        }
+        e.data.push(CLOSE_BRACKET);
+        e.data.push(CLOSE_BRACE);
+        Option::Some(e.data)
+    } with {
+        return v => v,
+        raise(_e, _k) => Option::None,
+    }
+}
+
+// The `SemanticTokensLegend` the server advertises with
+// `semanticTokensProvider`.
+pub fn semantic_tokens_legend(inout r#out: ChunkSeq[u8]) {
+    put(inout r#out, in LEGEND);
+}
+
+test {
+    // @case ascii(105, 1)
+    // @case continuation(130, 0)
+    // @case two_byte_lead(195, 1)
+    // @case three_byte_lead(226, 1)
+    // @case four_byte_lead(240, 2)
+    fn test_utf16_units(b: u8, want: u64) -> bool {
+        utf16_units(b) == want
+    }
+}

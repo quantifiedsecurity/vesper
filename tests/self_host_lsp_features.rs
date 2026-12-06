@@ -91,6 +91,8 @@ fn entry(name: &'static str) -> &'static Entry {
             "lsp_recovery_gate",
             "lsp_signature",
             "lsp_lint_preflight",
+            "lsp_semantic_tokens",
+            "lsp_semantic_tokens_legend",
         ]
         .into_iter()
         .map(|n| (n, OnceLock::new()))
@@ -5697,5 +5699,213 @@ fn diagnostic_payload_speed() {
         totals[0] / per,
         totals[1] / per,
         totals[1].as_secs_f64() / totals[0].as_secs_f64()
+    );
+}
+
+// ------------------------------------------------------ semantic tokens
+
+/// The answer tag of a source the Chroma classifier leaves to Rust.
+const DEFERRED_ANSWER: &str = "D";
+/// The answer tag of a JSON-RPC result.
+const RESULT_TAG: char = 'R';
+/// Repeats of `a ` (two tokens each) past `@vesper/front`'s hard token
+/// ceiling (262,144 tokens), so `@vesper/highlight` refuses the source.
+const PAST_TOKEN_CEILING: usize = 140_000;
+
+/// `lsp_semantic_tokens` on `source`, one round.
+fn vesper_semantic_tokens(source: &str) -> String {
+    let mut input = vec![];
+    push_word(&mut input, 1);
+    push_word(&mut input, source.len() as u64);
+    input.extend_from_slice(source.as_bytes());
+    entry("lsp_semantic_tokens").text(&input)
+}
+
+/// The reference: the Rust Tier 0 spans of `vesper highlight`
+/// (`vesper_highlight::highlight_tier0`, the spans of `--json` at tier 0)
+/// as LSP 3.16 semantic tokens. Positions come from `vesper_span::LineIndex`
+/// in UTF-16 units; a span is cut at each line terminator, empty pieces
+/// and whitespace have no token, the type is the `VesperTokenClass`
+/// discriminant and the modifiers are the wire `semantic_flags`.
+fn rust_semantic_tokens(source: &str) -> Result<String, String> {
+    use vesper_highlight::{VesperTokenClass, flags};
+    let spans = vesper_highlight::highlight_tier0(source).map_err(|e| format!("{e:?}"))?;
+    let index = LineIndex::new(Arc::from(source), vesper_span::Limits::HARD)
+        .map_err(|e| format!("{e:?}"))?;
+    let mut data: Vec<u32> = vec![];
+    let (mut last_line, mut last_start) = (0u32, 0u32);
+    let mut piece = |a: usize, z: usize, class: u16, mods: u16| -> Result<(), String> {
+        if a >= z {
+            return Ok(());
+        }
+        let at = index.position(a).map_err(|e| format!("{e:?} at {a}"))?;
+        let text = source.get(a..z).ok_or(format!("span {a}..{z}"))?;
+        let delta_line = at.line - last_line;
+        let delta_start = if delta_line == 0 {
+            at.character - last_start
+        } else {
+            at.character
+        };
+        let length = text.encode_utf16().count() as u32;
+        data.extend([delta_line, delta_start, length, class.into(), mods.into()]);
+        (last_line, last_start) = (at.line, at.character);
+        Ok(())
+    };
+    for span in spans {
+        if span.class == VesperTokenClass::Whitespace {
+            continue;
+        }
+        let mods = span.flags
+            | if span.is_live_linear {
+                flags::LINEAR_UNDERLINE
+            } else {
+                0
+            };
+        let class = span.class as u16;
+        let mut start = span.start;
+        for (i, b) in source.as_bytes()[span.start..span.end].iter().enumerate() {
+            if matches!(b, b'\n' | b'\r') {
+                let at = span.start + i;
+                piece(start, at, class, mods)?;
+                start = at + 1;
+            }
+        }
+        piece(start, span.end, class, mods)?;
+    }
+    Ok(json!({ "data": data }).to_string())
+}
+
+/// Hand-written sources for the line and UTF-16 rules: CRLF and lone CR
+/// line breaks, multi-line block comments and strings, characters outside
+/// the Basic Multilingual Plane, lexer errors and an empty source.
+const SEMANTIC_TOKEN_EDGES: &[&str] = &[
+    "",
+    "fn main() -> u64 { 1 }",
+    "fn main() -> u64 {\r\n    1\r\n}\r\n",
+    "fn main() -> u64 {\r    1\r}\r",
+    "fn main() -> u64 {\n\r\n\r    1\n}",
+    "/* one\n   two\r\n   three */ fn f() {}",
+    "fn s() -> Str { \"a\nb\r\nc\" }",
+    "// \u{1F600} smile\nfn main() -> u64 { 42 }",
+    "fn e() -> Str { \"\u{1F600}\u{e9}\u{4e2d}\" } // \u{1F680}",
+    "fn main() -> u64 { $ ` 1 }",
+    "fn f(inout x: u64, sink t: Txn, in y: u64) -> u64 eff [Fail[ArithOverflow]] { x }",
+    "wire struct W { a: u32be, b: u64le }",
+    "fn main(",
+    "\"unterminated\n",
+    "\r",
+    "\n\n\n",
+];
+
+/// Every `.ves` program the Tier 0 differential reads: the Chroma fixtures,
+/// the examples, the Lens fixtures (the large 4.5-22 KB ones included) and
+/// the test fixtures.
+fn semantic_token_corpus() -> Vec<(String, String)> {
+    let mut files = vec![];
+    for d in [
+        "tests/fixtures/highlight",
+        "src/lsp/fixtures",
+        "examples",
+        "tests/fixtures",
+    ] {
+        walk(&repo().join(d), &mut files);
+    }
+    files.sort();
+    files.dedup();
+    let mut out: Vec<(String, String)> = files
+        .into_iter()
+        .filter_map(|f| {
+            let source = std::fs::read_to_string(&f).ok()?;
+            Some((f.display().to_string(), source))
+        })
+        .collect();
+    for (i, s) in SEMANTIC_TOKEN_EDGES.iter().enumerate() {
+        out.push((format!("edge {i}"), (*s).to_string()));
+    }
+    // Every prefix of a Chroma fixture (on character boundaries), which
+    // reaches the recovery paths.
+    let sample = std::fs::read_to_string(repo().join("tests/fixtures/highlight/wal_txn.ves"))
+        .expect("the wal_txn Chroma fixture");
+    for (at, _) in sample.char_indices() {
+        out.push((format!("wal_txn prefix {at}"), sample[..at].to_string()));
+    }
+    out
+}
+
+#[test]
+fn semantic_tokens_match_chroma_tier0() {
+    let corpus = semantic_token_corpus();
+    assert!(corpus.len() > 100, "{} sources", corpus.len());
+    let (mut compared, mut tokens) = (0usize, 0usize);
+    let mut failures = vec![];
+    for (name, source) in &corpus {
+        let Ok(want) = rust_semantic_tokens(source) else {
+            continue;
+        };
+        let got = vesper_semantic_tokens(source);
+        let Some(json) = got.strip_prefix(RESULT_TAG) else {
+            failures.push(format!("{name}: answered {got:?}"));
+            continue;
+        };
+        compared += 1;
+        if json == want {
+            let value: Value = serde_json::from_str(json).expect("semantic tokens JSON");
+            tokens += value["data"].as_array().map_or(0, Vec::len) / 5;
+        } else {
+            failures.push(format!("{name}:\n  rust   {want}\n  vesper {json}"));
+        }
+    }
+    eprintln!("semantic tokens: {compared} sources, {tokens} tokens");
+    assert!(
+        failures.is_empty(),
+        "{} of {} sources differ:\n{}",
+        failures.len(),
+        corpus.len(),
+        failures
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(compared > 100, "{compared} sources compared");
+}
+
+#[test]
+fn semantic_tokens_defer_past_the_token_ceiling() {
+    let source = "a ".repeat(PAST_TOKEN_CEILING);
+    assert!(rust_semantic_tokens(&source).is_ok());
+    assert_eq!(vesper_semantic_tokens(&source), DEFERRED_ANSWER);
+}
+
+#[test]
+fn semantic_tokens_legend_names_the_chroma_classes() {
+    use vesper_highlight::{VesperTokenClass, flags};
+    let types: Vec<&str> = VesperTokenClass::ALL
+        .iter()
+        .filter(|c| **c != VesperTokenClass::Whitespace)
+        .map(|c| c.name())
+        .collect();
+    // Modifier bit `i` is wire flag bit `i`.
+    let modifiers = [
+        (flags::LINEAR_UNDERLINE, "linear-underline"),
+        (flags::MUTATED_LEAF, "mutated-leaf"),
+        (flags::LIGATURE, "ligature"),
+        (flags::RECOVERED, "recovered"),
+    ];
+    for (bit, (flag, _)) in modifiers.iter().enumerate() {
+        assert_eq!(*flag, 1 << bit);
+    }
+    assert_eq!(
+        modifiers.iter().fold(0, |all, (flag, _)| all | flag),
+        flags::KNOWN
+    );
+    let names: Vec<&str> = modifiers.iter().map(|(_, n)| *n).collect();
+    let got = entry("lsp_semantic_tokens_legend").text(&[]);
+    let json = got.strip_prefix(RESULT_TAG).expect("a result");
+    let value: Value = serde_json::from_str(json).expect("legend JSON");
+    assert_eq!(
+        value,
+        json!({ "tokenTypes": types, "tokenModifiers": names })
     );
 }

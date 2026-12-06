@@ -58,7 +58,14 @@ under the 1.5x bar, and part 2 adds hover and the documentation links:
   world headers of `database::signature_words`, part 12b (#1828);
 - the lint preflight (`lsp_lint_preflight`, `lint_preflight.ves`): the
   lexical budgets of `src/tooling/lint.rs` `preflight` over the source
-  words of `lint::preflight_words`, part 13a (#1828).
+  words of `lint::preflight_words`, part 13a (#1828);
+- the semantic tokens (`lsp_semantic_tokens` and
+  `lsp_semantic_tokens_legend`, `semantic_tokens.ves`): the
+  `textDocument/semanticTokens/full` result from the Chroma Tier 0 classes
+  of `@vesper/highlight`, with Chroma's classes and wire flags as the
+  legend (#594). This one is new rather than a port: the Rust server has no
+  semantic tokens, so the test compares it with the Rust Tier 0 spans of
+  `vesper highlight`. The server does not advertise or route it yet.
 
 The session's parameter checks (`validate_input`, `cancel_params` and the
 `vesper.proofAudit` arguments, part 10b of #1828) read the JSON-RPC token
