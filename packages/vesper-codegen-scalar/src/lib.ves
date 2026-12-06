@@ -187,9 +187,11 @@ fn intern(inout names: Names, in text: Str) -> u32 {
     names.intern(in text.as_bytes())
 }
 
-// `name` spelled `prefix` + the name of `kind`.
-fn intern_kind(inout names: Names, in prefix: Str, kind: u32) -> u32 {
-    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+const INTERN_KIND_SCRATCH_CAP: u64 = 32;
+
+// `name` spelled `prefix` + the name of `kind`, reusing `text` as scratch.
+fn intern_kind(inout names: Names, inout text: ChunkSeq[u8], in prefix: Str, kind: u32) -> u32 {
+    text.clear();
     put(inout text, in prefix);
     put_kind(inout text, kind);
     names.intern(in text.as_slice())
@@ -468,25 +470,26 @@ fn ops_new(inout names: Names, inout tables: Tables) -> Ops {
     let mut float_ops: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut bit_intrinsics: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut rotations: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut scratch: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](INTERN_KIND_SCRATCH_CAP);
     let mut kind: u32 = 1;
     loop {
         if kind > KIND_COUNT {
             break;
         }
-        let kind_name = intern_kind(inout names, in "", kind);
+        let kind_name = intern_kind(inout names, inout scratch, in "", kind);
         set_by_symbol(inout kinds, kind_name, kind);
         // Register each integer conversion spelling.
-        let widen = intern_kind(inout names, in "widen_", kind);
+        let widen = intern_kind(inout names, inout scratch, in "widen_", kind);
         set_by_symbol(inout conversions, widen, wrapping_add(wrapping_mul(CONV_WIDEN, 16), kind));
-        let narrow = intern_kind(inout names, in "narrow_", kind);
+        let narrow = intern_kind(inout names, inout scratch, in "narrow_", kind);
         set_by_symbol(inout conversions, narrow, wrapping_add(wrapping_mul(CONV_NARROW, 16), kind));
-        let wrapping = intern_kind(inout names, in "wrapping_", kind);
+        let wrapping = intern_kind(inout names, inout scratch, in "wrapping_", kind);
         set_by_symbol(
             inout conversions,
             wrapping,
             wrapping_add(wrapping_mul(CONV_WRAPPING, 16), kind)
         );
-        let clamping_cast = intern_kind(inout names, in "saturating$", kind);
+        let clamping_cast = intern_kind(inout names, inout scratch, in "saturating$", kind);
         set_by_symbol(
             inout conversions,
             clamping_cast,
@@ -497,11 +500,11 @@ fn ops_new(inout names: Names, inout tables: Tables) -> Ops {
             if op > BIT_OP_COUNT {
                 break;
             }
-            let bit_name = intern_kind(inout names, bit_prefix(op), kind);
+            let bit_name = intern_kind(inout names, inout scratch, bit_prefix(op), kind);
             set_by_symbol(inout bit_builtins, bit_name, wrapping_add(wrapping_mul(op, 16), kind));
             op = wrapping_add(op, 1);
         }
-        let saturating = intern_kind(inout names, in "saturating_", kind);
+        let saturating = intern_kind(inout names, inout scratch, in "saturating_", kind);
         mark(inout float_flags, saturating, FLOAT_INTRINSIC);
         set_by_symbol(inout float_ops, saturating, wrapping_add(FOP_SAT_BASE, kind));
         kind = wrapping_add(kind, 1);
@@ -876,11 +879,8 @@ impl Gen {
             if self.program.tag(i) == Tag::Value && self.program.tag(inc(i)) == Tag::Type {
                 let value = self.program.op(i);
                 let ty = n32(self.program.op(inc(i)));
-                loop {
-                    if self.value_types.len() > value {
-                        break;
-                    }
-                    self.value_types.push(0);
+                if value >= self.value_types.len() {
+                    self.value_types.resize(inc(value), 0);
                 }
                 let ok = self.value_types.try_set(value, wrapping_add(ty, 1));
                 i = add(i, 2);
