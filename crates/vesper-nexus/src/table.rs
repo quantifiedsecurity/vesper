@@ -37,6 +37,16 @@ const FIRST_GENERATION: u32 = 1;
 pub(crate) const UNISSUED_GENERATION: u32 = 0;
 /// Bit offset of the generation in a handle's 64-bit guest integer form.
 const GENERATION_SHIFT: u32 = u32::BITS;
+#[cfg(vesper_port)]
+const TABLE_STATUS_OK: u32 = 0;
+#[cfg(vesper_port)]
+const TABLE_STATUS_UNAUTHORIZED: u32 = 2;
+#[cfg(vesper_port)]
+const TABLE_STATUS_BORROW_OVERFLOW: u32 = 3;
+#[cfg(vesper_port)]
+const TABLE_STATUS_NO_ACTIVE_BORROW: u32 = 4;
+#[cfg(vesper_port)]
+const TABLE_STATUS_ACTIVE_BORROWS: u32 = 5;
 
 /// A guest-visible resource handle: slot index plus generation.
 ///
@@ -367,7 +377,53 @@ impl<T> WitResourceTable<T> {
     }
 
     /// Raw lend for guest-boundary bookkeeping that tracks lends itself.
+    #[cfg(vesper_port)]
     pub fn begin_borrow_raw(
+        &mut self,
+        tenant: TenantId,
+        h: WitHandle,
+    ) -> Result<(), WitTableError> {
+        let (slot_live, slot_gen, owner_tenant, active_borrows) =
+            match self.slots.get(h.idx as usize) {
+                Some(s) => (
+                    s.payload.is_some(),
+                    s.generation,
+                    s.owner_tenant,
+                    s.active_borrows,
+                ),
+                None => (false, 0, 0, 0),
+            };
+        let r = crate::binding::table_begin_borrow(
+            slot_live,
+            slot_gen,
+            h.generation,
+            owner_tenant,
+            tenant,
+            active_borrows,
+        );
+        match r.status.get() {
+            TABLE_STATUS_OK => {
+                self.slots[h.idx as usize].active_borrows = r.active_borrows.get();
+                Ok(())
+            }
+            TABLE_STATUS_UNAUTHORIZED => Err(WitTableError::UnauthorizedTenant { actual: tenant }),
+            TABLE_STATUS_BORROW_OVERFLOW => Err(WitTableError::BorrowOverflow(h)),
+            _ => Err(WitTableError::InvalidOrStaleHandle(h)),
+        }
+    }
+
+    /// Raw lend for guest-boundary bookkeeping that tracks lends itself.
+    #[cfg(not(vesper_port))]
+    pub fn begin_borrow_raw(
+        &mut self,
+        tenant: TenantId,
+        h: WitHandle,
+    ) -> Result<(), WitTableError> {
+        self.begin_borrow_raw_rust(tenant, h)
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    fn begin_borrow_raw_rust(
         &mut self,
         tenant: TenantId,
         h: WitHandle,
@@ -402,7 +458,44 @@ impl<T> WitResourceTable<T> {
         }
     }
 
+    #[cfg(vesper_port)]
     pub fn end_borrow_raw(&mut self, tenant: TenantId, h: WitHandle) -> Result<(), WitTableError> {
+        let (slot_live, slot_gen, owner_tenant, active_borrows) =
+            match self.slots.get(h.idx as usize) {
+                Some(s) => (
+                    s.payload.is_some(),
+                    s.generation,
+                    s.owner_tenant,
+                    s.active_borrows,
+                ),
+                None => (false, 0, 0, 0),
+            };
+        let r = crate::binding::table_end_borrow(
+            slot_live,
+            slot_gen,
+            h.generation,
+            owner_tenant,
+            tenant,
+            active_borrows,
+        );
+        match r.status.get() {
+            TABLE_STATUS_OK => {
+                self.slots[h.idx as usize].active_borrows = r.active_borrows.get();
+                Ok(())
+            }
+            TABLE_STATUS_UNAUTHORIZED => Err(WitTableError::UnauthorizedTenant { actual: tenant }),
+            TABLE_STATUS_NO_ACTIVE_BORROW => Err(WitTableError::NoActiveBorrow(h)),
+            _ => Err(WitTableError::InvalidOrStaleHandle(h)),
+        }
+    }
+
+    #[cfg(not(vesper_port))]
+    pub fn end_borrow_raw(&mut self, tenant: TenantId, h: WitHandle) -> Result<(), WitTableError> {
+        self.end_borrow_raw_rust(tenant, h)
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    fn end_borrow_raw_rust(&mut self, tenant: TenantId, h: WitHandle) -> Result<(), WitTableError> {
         let slot = self.owned_slot_mut(tenant, h)?;
         if slot.active_borrows == 0 {
             return Err(WitTableError::NoActiveBorrow(h));
@@ -427,7 +520,56 @@ impl<T> WitResourceTable<T> {
     }
 
     /// Guest-initiated `resource.drop` on an integer handle.
+    #[cfg(vesper_port)]
     pub fn drop_own_raw(&mut self, tenant: TenantId, h: WitHandle) -> Result<T, WitTableError> {
+        let (slot_live, slot_gen, owner_tenant, active_borrows) =
+            match self.slots.get(h.idx as usize) {
+                Some(s) => (
+                    s.payload.is_some(),
+                    s.generation,
+                    s.owner_tenant,
+                    s.active_borrows,
+                ),
+                None => (false, 0, 0, 0),
+            };
+        let r = crate::binding::table_drop_check(
+            slot_live,
+            slot_gen,
+            h.generation,
+            owner_tenant,
+            tenant,
+            active_borrows,
+            self.max_generation,
+        );
+        match r.status.get() {
+            TABLE_STATUS_OK => {
+                let slot = &mut self.slots[h.idx as usize];
+                let val = slot.payload.take().expect("live slot has a payload");
+                if r.retired.get() {
+                    self.retired += 1;
+                } else {
+                    slot.generation = r.next_generation.get();
+                    self.free_indices.push(h.idx);
+                }
+                Ok(val)
+            }
+            TABLE_STATUS_UNAUTHORIZED => Err(WitTableError::UnauthorizedTenant { actual: tenant }),
+            TABLE_STATUS_ACTIVE_BORROWS => Err(WitTableError::ResourceHasActiveBorrows {
+                idx: h.idx,
+                active_borrows,
+            }),
+            _ => Err(WitTableError::InvalidOrStaleHandle(h)),
+        }
+    }
+
+    /// Guest-initiated `resource.drop` on an integer handle.
+    #[cfg(not(vesper_port))]
+    pub fn drop_own_raw(&mut self, tenant: TenantId, h: WitHandle) -> Result<T, WitTableError> {
+        self.drop_own_raw_rust(tenant, h)
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    fn drop_own_raw_rust(&mut self, tenant: TenantId, h: WitHandle) -> Result<T, WitTableError> {
         let slot = self.owned_slot_mut(tenant, h)?;
         if slot.active_borrows > 0 {
             return Err(WitTableError::ResourceHasActiveBorrows {
@@ -619,5 +761,133 @@ mod tests {
     fn default_ceiling_is_u32_max() {
         let t = WitResourceTable::<()>::with_capacity(1);
         assert_eq!(t.max_generation, u32::MAX);
+    }
+
+    #[test]
+    fn table_transitions_match_rust() {
+        let mut port = WitResourceTable::with_generation_limit(2, 2);
+        let mut rust = WitResourceTable::with_generation_limit(2, 2);
+
+        let p_o = port.insert_own(1, 42u32).unwrap();
+        let r_o = rust.insert_own(1, 42u32).unwrap();
+        let p_h = port.lower_to_guest(p_o);
+        let r_h = rust.lower_to_guest(r_o);
+        assert_eq!(p_h, r_h);
+
+        // Unauthorized tenant
+        assert_eq!(
+            port.begin_borrow_raw(2, p_h),
+            rust.begin_borrow_raw_rust(2, r_h)
+        );
+        assert_eq!(
+            port.end_borrow_raw(2, p_h),
+            rust.end_borrow_raw_rust(2, r_h)
+        );
+        assert_eq!(port.drop_own_raw(2, p_h), rust.drop_own_raw_rust(2, r_h));
+
+        // End borrow with 0 active borrows
+        assert_eq!(
+            port.end_borrow_raw(1, p_h),
+            rust.end_borrow_raw_rust(1, r_h)
+        );
+
+        // Begin borrow -> drop fails -> end borrow -> drop succeeds
+        assert_eq!(
+            port.begin_borrow_raw(1, p_h),
+            rust.begin_borrow_raw_rust(1, r_h)
+        );
+        assert_eq!(port.drop_own_raw(1, p_h), rust.drop_own_raw_rust(1, r_h));
+        assert_eq!(
+            port.end_borrow_raw(1, p_h),
+            rust.end_borrow_raw_rust(1, r_h)
+        );
+        assert_eq!(port.drop_own_raw(1, p_h), rust.drop_own_raw_rust(1, r_h));
+
+        // Stale handle
+        assert_eq!(
+            port.begin_borrow_raw(1, p_h),
+            rust.begin_borrow_raw_rust(1, r_h)
+        );
+        assert_eq!(port.drop_own_raw(1, p_h), rust.drop_own_raw_rust(1, r_h));
+
+        // Generation 2 -> retired
+        let p_o2 = port.insert_own(1, 99u32).unwrap();
+        let r_o2 = rust.insert_own(1, 99u32).unwrap();
+        let p_h2 = port.lower_to_guest(p_o2);
+        let r_h2 = rust.lower_to_guest(r_o2);
+        assert_eq!(port.drop_own_raw(1, p_h2), rust.drop_own_raw_rust(1, r_h2));
+        assert_eq!(port.retired_slots(), rust.retired_slots());
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
+    #[ignore = "ABBA speed benchmark; run with --ignored --nocapture"]
+    fn abba_table_transitions() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const WARMUP_ITERS: usize = 1_000;
+        const BENCH_ITERS: usize = 200_000;
+        const ROUNDS: usize = 5;
+        const TENANT: TenantId = 1;
+
+        let mut port = WitResourceTable::with_capacity(1);
+        let mut rust = WitResourceTable::with_capacity(1);
+        let p_o = port.insert_own(TENANT, 7u32).unwrap();
+        let p_h = port.lower_to_guest(p_o);
+        let r_o = rust.insert_own(TENANT, 7u32).unwrap();
+        let r_h = rust.lower_to_guest(r_o);
+
+        let mut run_port = |iters: usize| -> u32 {
+            let mut acc = 0u32;
+            for _ in 0..iters {
+                let _ = black_box(port.begin_borrow_raw(TENANT, p_h));
+                let _ = black_box(port.end_borrow_raw(TENANT, p_h));
+                acc = acc.wrapping_add(1);
+            }
+            acc
+        };
+        let mut run_rust = |iters: usize| -> u32 {
+            let mut acc = 0u32;
+            for _ in 0..iters {
+                let _ = black_box(rust.begin_borrow_raw_rust(TENANT, r_h));
+                let _ = black_box(rust.end_borrow_raw_rust(TENANT, r_h));
+                acc = acc.wrapping_add(1);
+            }
+            acc
+        };
+
+        black_box(run_port(WARMUP_ITERS));
+        black_box(run_rust(WARMUP_ITERS));
+
+        let mut ratios = Vec::with_capacity(ROUNDS);
+        for _ in 0..ROUNDS {
+            let t0 = Instant::now();
+            black_box(run_port(BENCH_ITERS));
+            let a1 = t0.elapsed().as_nanos() as f64;
+
+            let t1 = Instant::now();
+            black_box(run_rust(BENCH_ITERS));
+            let b1 = t1.elapsed().as_nanos() as f64;
+
+            let t2 = Instant::now();
+            black_box(run_rust(BENCH_ITERS));
+            let b2 = t2.elapsed().as_nanos() as f64;
+
+            let t3 = Instant::now();
+            black_box(run_port(BENCH_ITERS));
+            let a2 = t3.elapsed().as_nanos() as f64;
+
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|x, y| x.total_cmp(y));
+        let median = ratios[ROUNDS / 2];
+        println!(
+            "abba_table_transitions: median={median:.3}x [{:.3}, {:.3}]",
+            ratios[0],
+            ratios[ROUNDS - 1]
+        );
+        port.drop_own_raw(TENANT, p_h).unwrap();
+        rust.drop_own_raw_rust(TENANT, r_h).unwrap();
     }
 }

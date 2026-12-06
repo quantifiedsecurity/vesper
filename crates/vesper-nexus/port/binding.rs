@@ -21,6 +21,49 @@ impl Abi for FuelChargeResult {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RingGeometryResult { pub ok: bool, pub pages: u64 }
+
+impl Abi for RingGeometryResult {
+    const WORDS: usize = 2;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.ok, &mut out[0..]);
+        Abi::put(&self.pages, &mut out[1..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        RingGeometryResult { ok: Abi::get(&words[0..]), pages: Abi::get(&words[1..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TableBorrowResult { pub status: u32, pub active_borrows: u32 }
+
+impl Abi for TableBorrowResult {
+    const WORDS: usize = 2;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.status, &mut out[0..]);
+        Abi::put(&self.active_borrows, &mut out[1..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        TableBorrowResult { status: Abi::get(&words[0..]), active_borrows: Abi::get(&words[1..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TableDropResult { pub status: u32, pub next_generation: u32, pub retired: bool }
+
+impl Abi for TableDropResult {
+    const WORDS: usize = 3;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.status, &mut out[0..]);
+        Abi::put(&self.next_generation, &mut out[1..]);
+        Abi::put(&self.retired, &mut out[2..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        TableDropResult { status: Abi::get(&words[0..]), next_generation: Abi::get(&words[1..]), retired: Abi::get(&words[2..]) }
+    }
+}
+
 /// `#[repr(C)]` mirrors of the library's copy structs in the Vesper word
 /// layout (export ABI v3): `in`/`inout` parameters and slices of them are
 /// lent to Vesper in place.
@@ -33,6 +76,31 @@ pub mod repr {
         pub remaining: u64,
         pub consumed: u64,
         pub exhausted_remaining: u64,
+    }
+
+    /// Mirror of the Vesper copy struct `RingGeometryResult` (2 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct RingGeometryResult {
+        pub ok: vesper_port_abi::Word<bool>,
+        pub pages: u64,
+    }
+
+    /// Mirror of the Vesper copy struct `TableBorrowResult` (2 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct TableBorrowResult {
+        pub status: vesper_port_abi::Word<u32>,
+        pub active_borrows: vesper_port_abi::Word<u32>,
+    }
+
+    /// Mirror of the Vesper copy struct `TableDropResult` (3 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct TableDropResult {
+        pub status: vesper_port_abi::Word<u32>,
+        pub next_generation: vesper_port_abi::Word<u32>,
+        pub retired: vesper_port_abi::Word<bool>,
     }
 
 }
@@ -67,13 +135,105 @@ impl repr::FuelChargeResult {
     }
 }
 
+// The mirror of `RingGeometryResult` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::RingGeometryResult>() == 2 * 8);
+    assert!(core::mem::align_of::<repr::RingGeometryResult>() == 8);
+    assert!(core::mem::offset_of!(repr::RingGeometryResult, ok) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::RingGeometryResult, pages) == 1 * 8);
+};
+
+// SAFETY: `repr::RingGeometryResult` is `#[repr(C)]`, 2 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::RingGeometryResult {
+    const WORDS: usize = 2;
+}
+
+impl repr::RingGeometryResult {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &RingGeometryResult) -> Self {
+        let mut words = [0u64; 2];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> RingGeometryResult {
+        <RingGeometryResult as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
+// The mirror of `TableBorrowResult` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::TableBorrowResult>() == 2 * 8);
+    assert!(core::mem::align_of::<repr::TableBorrowResult>() == 8);
+    assert!(core::mem::offset_of!(repr::TableBorrowResult, status) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::TableBorrowResult, active_borrows) == 1 * 8);
+};
+
+// SAFETY: `repr::TableBorrowResult` is `#[repr(C)]`, 2 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::TableBorrowResult {
+    const WORDS: usize = 2;
+}
+
+impl repr::TableBorrowResult {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &TableBorrowResult) -> Self {
+        let mut words = [0u64; 2];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> TableBorrowResult {
+        <TableBorrowResult as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
+// The mirror of `TableDropResult` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::TableDropResult>() == 3 * 8);
+    assert!(core::mem::align_of::<repr::TableDropResult>() == 8);
+    assert!(core::mem::offset_of!(repr::TableDropResult, status) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::TableDropResult, next_generation) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::TableDropResult, retired) == 2 * 8);
+};
+
+// SAFETY: `repr::TableDropResult` is `#[repr(C)]`, 3 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::TableDropResult {
+    const WORDS: usize = 3;
+}
+
+impl repr::TableDropResult {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &TableDropResult) -> Self {
+        let mut words = [0u64; 3];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> TableDropResult {
+        <TableDropResult as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
 const _: () = assert!(<FuelChargeResult as Abi>::WORDS == 4);
+const _: () = assert!(<RingGeometryResult as Abi>::WORDS == 2);
+const _: () = assert!(<TableBorrowResult as Abi>::WORDS == 2);
+const _: () = assert!(<TableDropResult as Abi>::WORDS == 3);
 
 unsafe extern "C" {
     fn vesper_nexus_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_nexus_seq_free(seq: i64) -> i64;
     fn vesper_nexus_live_allocations() -> i64;
     fn vesper_nexus_fuel_charge(result: *mut u64, remaining: i64, consumed: i64, cost: i64) -> i64;
+    fn vesper_nexus_ring_geometry_pages(result: *mut u64, slots: i64, slot_bytes: i64) -> i64;
+    fn vesper_nexus_table_begin_borrow(result: *mut u64, slot_live: i64, slot_gen: i64, handle_gen: i64, owner_tenant: i64, req_tenant: i64, active_borrows: i64) -> i64;
+    fn vesper_nexus_table_drop_check(result: *mut u64, slot_live: i64, slot_gen: i64, handle_gen: i64, owner_tenant: i64, req_tenant: i64, active_borrows: i64, max_generation: i64) -> i64;
+    fn vesper_nexus_table_end_borrow(result: *mut u64, slot_live: i64, slot_gen: i64, handle_gen: i64, owner_tenant: i64, req_tenant: i64, active_borrows: i64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `nexus`.
@@ -96,4 +256,44 @@ pub fn fuel_charge(remaining: u64, consumed: u64, cost: u64) -> repr::FuelCharge
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_nexus_fuel_charge(result.as_mut_ptr(), remaining as i64, consumed as i64, cost as i64) };
     vesper_port_abi::mirror_from_words::<repr::FuelChargeResult>(&result[0..])
+}
+
+/// Calls `ring_geometry_pages` of the Vesper library `nexus` (`vesper_nexus_ring_geometry_pages`).
+pub fn ring_geometry_pages(slots: u64, slot_bytes: u64) -> repr::RingGeometryResult {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_nexus_ring_geometry_pages` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_nexus_ring_geometry_pages(result.as_mut_ptr(), slots as i64, slot_bytes as i64) };
+    vesper_port_abi::mirror_from_words::<repr::RingGeometryResult>(&result[0..])
+}
+
+/// Calls `table_begin_borrow` of the Vesper library `nexus` (`vesper_nexus_table_begin_borrow`).
+pub fn table_begin_borrow(slot_live: bool, slot_gen: u32, handle_gen: u32, owner_tenant: u64, req_tenant: u64, active_borrows: u32) -> repr::TableBorrowResult {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_nexus_table_begin_borrow` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_nexus_table_begin_borrow(result.as_mut_ptr(), slot_live as i64, slot_gen as i64, handle_gen as i64, owner_tenant as i64, req_tenant as i64, active_borrows as i64) };
+    vesper_port_abi::mirror_from_words::<repr::TableBorrowResult>(&result[0..])
+}
+
+/// Calls `table_drop_check` of the Vesper library `nexus` (`vesper_nexus_table_drop_check`).
+pub fn table_drop_check(slot_live: bool, slot_gen: u32, handle_gen: u32, owner_tenant: u64, req_tenant: u64, active_borrows: u32, max_generation: u32) -> repr::TableDropResult {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_nexus_table_drop_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_nexus_table_drop_check(result.as_mut_ptr(), slot_live as i64, slot_gen as i64, handle_gen as i64, owner_tenant as i64, req_tenant as i64, active_borrows as i64, max_generation as i64) };
+    vesper_port_abi::mirror_from_words::<repr::TableDropResult>(&result[0..])
+}
+
+/// Calls `table_end_borrow` of the Vesper library `nexus` (`vesper_nexus_table_end_borrow`).
+pub fn table_end_borrow(slot_live: bool, slot_gen: u32, handle_gen: u32, owner_tenant: u64, req_tenant: u64, active_borrows: u32) -> repr::TableBorrowResult {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_nexus_table_end_borrow` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_nexus_table_end_borrow(result.as_mut_ptr(), slot_live as i64, slot_gen as i64, handle_gen as i64, owner_tenant as i64, req_tenant as i64, active_borrows as i64) };
+    vesper_port_abi::mirror_from_words::<repr::TableBorrowResult>(&result[0..])
 }

@@ -38,8 +38,10 @@ pub const PAGE: u32 = 65_536;
 pub const GRANT_BYTES: u32 = 24;
 /// Slot sizes are a multiple of this, so every grant's `u64` field and every
 /// payload start 8-byte aligned.
+#[cfg(any(not(vesper_port), test))]
 const SLOT_ALIGN_BYTES: u32 = 8;
 /// A ring memory spans at least one page.
+#[cfg(any(not(vesper_port), test))]
 const MIN_RING_PAGES: u32 = 1;
 /// The `tenant_flags` value §30.3's `apply_tenant_wasm_udf` publishes in
 /// every grant.
@@ -152,11 +154,7 @@ impl SharedPluginRing {
     /// Create the ring memory in `store`. The memory has a fixed size (no
     /// growth), so its base address is stable for the store's lifetime.
     pub fn new<T>(store: &mut Store<T>, slots: u32, slot_bytes: u32) -> Result<Self, RingError> {
-        if slots == 0 || slot_bytes <= GRANT_BYTES || !slot_bytes.is_multiple_of(SLOT_ALIGN_BYTES) {
-            return Err(RingError::Geometry);
-        }
-        let total = slots.checked_mul(slot_bytes).ok_or(RingError::Geometry)?;
-        let pages = total.div_ceil(PAGE).max(MIN_RING_PAGES);
+        let pages = Self::ring_geometry_pages(slots, slot_bytes)?;
         let memory = Memory::new(&mut *store, MemoryType::new(pages, Some(pages)))
             .map_err(|e| RingError::Config(format!("{e:?}")))?;
         Ok(Self {
@@ -172,6 +170,33 @@ impl SharedPluginRing {
 
     pub fn memory(&self) -> Memory {
         self.memory
+    }
+
+    #[cfg(vesper_port)]
+    #[inline]
+    fn ring_geometry_pages(slots: u32, slot_bytes: u32) -> Result<u32, RingError> {
+        let r = crate::binding::ring_geometry_pages(slots as u64, slot_bytes as u64);
+        if r.ok.get() {
+            Ok(r.pages as u32)
+        } else {
+            Err(RingError::Geometry)
+        }
+    }
+
+    #[cfg(not(vesper_port))]
+    #[inline]
+    fn ring_geometry_pages(slots: u32, slot_bytes: u32) -> Result<u32, RingError> {
+        Self::ring_geometry_pages_rust(slots, slot_bytes)
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    #[inline]
+    fn ring_geometry_pages_rust(slots: u32, slot_bytes: u32) -> Result<u32, RingError> {
+        if slots == 0 || slot_bytes <= GRANT_BYTES || !slot_bytes.is_multiple_of(SLOT_ALIGN_BYTES) {
+            return Err(RingError::Geometry);
+        }
+        let total = slots.checked_mul(slot_bytes).ok_or(RingError::Geometry)?;
+        Ok(total.div_ceil(PAGE).max(MIN_RING_PAGES))
     }
     pub fn slots(&self) -> u32 {
         self.slots
@@ -595,3 +620,103 @@ pub const FILTER_EVEN_DOUBLE_WAT: &str = r#"
     (i32.sub (local.get $dst) (local.get $base)))
 )
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_geometry_matches_rust() {
+        let cases = [
+            (0, 0),
+            (0, 64),
+            (1, 0),
+            (1, 24),
+            (1, 28),
+            (1, 32),
+            (4, 64),
+            (64, 1024),
+            (65_536, 65_536),
+            (u32::MAX, 32),
+            (128, u32::MAX),
+            (1_048_576, 4096),
+        ];
+        for (slots, slot_bytes) in cases {
+            assert_eq!(
+                SharedPluginRing::ring_geometry_pages(slots, slot_bytes),
+                SharedPluginRing::ring_geometry_pages_rust(slots, slot_bytes),
+                "slots={slots}, slot_bytes={slot_bytes}"
+            );
+        }
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
+    #[ignore = "ABBA speed benchmark; run with --ignored --nocapture"]
+    fn abba_ring_geometry() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const WARMUP_ITERS: usize = 1_000;
+        const BENCH_ITERS: usize = 500_000;
+        const ROUNDS: usize = 5;
+        const TEST_SLOTS: u32 = 64;
+        const TEST_SLOT_BYTES: u32 = 1024;
+
+        let run_port = |iters: usize| -> u32 {
+            let mut acc = 0u32;
+            for _ in 0..iters {
+                if let Ok(p) = SharedPluginRing::ring_geometry_pages(
+                    black_box(TEST_SLOTS),
+                    black_box(TEST_SLOT_BYTES),
+                ) {
+                    acc = acc.wrapping_add(p);
+                }
+            }
+            acc
+        };
+        let run_rust = |iters: usize| -> u32 {
+            let mut acc = 0u32;
+            for _ in 0..iters {
+                if let Ok(p) = SharedPluginRing::ring_geometry_pages_rust(
+                    black_box(TEST_SLOTS),
+                    black_box(TEST_SLOT_BYTES),
+                ) {
+                    acc = acc.wrapping_add(p);
+                }
+            }
+            acc
+        };
+
+        black_box(run_port(WARMUP_ITERS));
+        black_box(run_rust(WARMUP_ITERS));
+
+        let mut ratios = Vec::with_capacity(ROUNDS);
+        for _ in 0..ROUNDS {
+            let t0 = Instant::now();
+            black_box(run_port(BENCH_ITERS));
+            let a1 = t0.elapsed().as_nanos() as f64;
+
+            let t1 = Instant::now();
+            black_box(run_rust(BENCH_ITERS));
+            let b1 = t1.elapsed().as_nanos() as f64;
+
+            let t2 = Instant::now();
+            black_box(run_rust(BENCH_ITERS));
+            let b2 = t2.elapsed().as_nanos() as f64;
+
+            let t3 = Instant::now();
+            black_box(run_port(BENCH_ITERS));
+            let a2 = t3.elapsed().as_nanos() as f64;
+
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|x, y| x.total_cmp(y));
+        let median = ratios[ROUNDS / 2];
+        println!(
+            "abba_ring_geometry: median={median:.3}x [{:.3}, {:.3}]",
+            ratios[0],
+            ratios[ROUNDS - 1]
+        );
+    }
+}

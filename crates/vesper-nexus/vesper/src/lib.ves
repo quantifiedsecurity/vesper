@@ -27,3 +27,143 @@ pub fn fuel_charge(remaining: u64, consumed: u64, cost: u64) -> FuelChargeResult
         exhausted_remaining: 0
     }
 }
+
+const GRANT_BYTES: u64 = 24;
+const SLOT_ALIGN_BYTES: u64 = 8;
+const PAGE_BYTES: u64 = 65536;
+const MIN_RING_PAGES: u64 = 1;
+const U32_MAX_U64: u64 = 4294967295;
+const U32_MAX_U32: u32 = 4294967295;
+
+pub const TABLE_STATUS_OK: u32 = 0;
+pub const TABLE_STATUS_INVALID_HANDLE: u32 = 1;
+pub const TABLE_STATUS_UNAUTHORIZED: u32 = 2;
+pub const TABLE_STATUS_BORROW_OVERFLOW: u32 = 3;
+pub const TABLE_STATUS_NO_ACTIVE_BORROW: u32 = 4;
+pub const TABLE_STATUS_ACTIVE_BORROWS: u32 = 5;
+
+pub copy struct RingGeometryResult {
+    ok: bool,
+    pages: u64
+}
+
+// `SharedPluginRing::new`: validates ring geometry and computes Wasm page count.
+pub fn ring_geometry_pages(slots: u64, slot_bytes: u64) -> RingGeometryResult {
+    if slots == 0 || slot_bytes <= GRANT_BYTES || (slot_bytes % SLOT_ALIGN_BYTES) != 0 {
+        return RingGeometryResult { ok: false, pages: 0 };
+    }
+    if slots > U32_MAX_U64 || slot_bytes > U32_MAX_U64 {
+        return RingGeometryResult { ok: false, pages: 0 };
+    }
+    let total: u64 = wrapping_mul(slots, slot_bytes);
+    if total > U32_MAX_U64 {
+        return RingGeometryResult { ok: false, pages: 0 };
+    }
+    let raw_pages: u64 = wrapping_add(total, wrapping_sub(PAGE_BYTES, 1)) / PAGE_BYTES;
+    if raw_pages < MIN_RING_PAGES {
+        return RingGeometryResult { ok: true, pages: MIN_RING_PAGES };
+    }
+    RingGeometryResult { ok: true, pages: raw_pages }
+}
+
+pub copy struct TableBorrowResult {
+    status: u32,
+    active_borrows: u32
+}
+
+fn check_owned_slot(
+    slot_live: bool,
+    slot_gen: u32,
+    handle_gen: u32,
+    owner_tenant: u64,
+    req_tenant: u64
+) -> u32 {
+    if !slot_live || slot_gen != handle_gen {
+        return TABLE_STATUS_INVALID_HANDLE;
+    }
+    if owner_tenant != req_tenant {
+        return TABLE_STATUS_UNAUTHORIZED;
+    }
+    TABLE_STATUS_OK
+}
+
+// `WitResourceTable::begin_borrow_raw`: checks ownership and increments `active_borrows`.
+pub fn table_begin_borrow(
+    slot_live: bool,
+    slot_gen: u32,
+    handle_gen: u32,
+    owner_tenant: u64,
+    req_tenant: u64,
+    active_borrows: u32
+) -> TableBorrowResult {
+    let status: u32 = check_owned_slot(slot_live, slot_gen, handle_gen, owner_tenant, req_tenant);
+    if status != TABLE_STATUS_OK {
+        return TableBorrowResult { status: status, active_borrows: active_borrows };
+    }
+    if active_borrows == U32_MAX_U32 {
+        return TableBorrowResult {
+            status: TABLE_STATUS_BORROW_OVERFLOW,
+            active_borrows: active_borrows
+        };
+    }
+    TableBorrowResult { status: TABLE_STATUS_OK, active_borrows: wrapping_add(active_borrows, 1) }
+}
+
+// `WitResourceTable::end_borrow_raw`: checks ownership and decrements `active_borrows`.
+pub fn table_end_borrow(
+    slot_live: bool,
+    slot_gen: u32,
+    handle_gen: u32,
+    owner_tenant: u64,
+    req_tenant: u64,
+    active_borrows: u32
+) -> TableBorrowResult {
+    let status: u32 = check_owned_slot(slot_live, slot_gen, handle_gen, owner_tenant, req_tenant);
+    if status != TABLE_STATUS_OK {
+        return TableBorrowResult { status: status, active_borrows: active_borrows };
+    }
+    if active_borrows == 0 {
+        return TableBorrowResult {
+            status: TABLE_STATUS_NO_ACTIVE_BORROW,
+            active_borrows: active_borrows
+        };
+    }
+    TableBorrowResult { status: TABLE_STATUS_OK, active_borrows: wrapping_sub(active_borrows, 1) }
+}
+
+pub copy struct TableDropResult {
+    status: u32,
+    next_generation: u32,
+    retired: bool
+}
+
+// `WitResourceTable::drop_own_raw`: checks ownership, active borrows, and generation retirement.
+pub fn table_drop_check(
+    slot_live: bool,
+    slot_gen: u32,
+    handle_gen: u32,
+    owner_tenant: u64,
+    req_tenant: u64,
+    active_borrows: u32,
+    max_generation: u32
+) -> TableDropResult {
+    let status: u32 = check_owned_slot(slot_live, slot_gen, handle_gen, owner_tenant, req_tenant);
+    if status != TABLE_STATUS_OK {
+        return TableDropResult { status: status, next_generation: slot_gen, retired: false };
+    }
+    if active_borrows > 0 {
+        return TableDropResult {
+            status: TABLE_STATUS_ACTIVE_BORROWS,
+            next_generation: slot_gen,
+            retired: false
+        };
+    }
+    if slot_gen < max_generation {
+        return TableDropResult {
+            status: TABLE_STATUS_OK,
+            next_generation: wrapping_add(slot_gen, 1),
+            retired: false
+        };
+    }
+    TableDropResult { status: TABLE_STATUS_OK, next_generation: slot_gen, retired: true }
+}
