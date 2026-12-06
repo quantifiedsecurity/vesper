@@ -4,14 +4,14 @@
 // (the first-pass module has no bounds).
 
 use @vesper/ast::{
-    Ast, BoundNode, ConfNode, FnNode, GenericNode, ItemNode, ModelUseNode, TraitRefNode, WhereNode,
-    list_at, list_len, none, type_at
+    Ast, BoundNode, ConfNode, FnNode, GenericNode, ImplNode, ItemNode, ModelUseNode, TraitRefNode,
+    WhereNode, list_at, list_len, none, type_at, type_name
 };
 use @vesper/check-collect::{name_text};
 use @vesper/check-data::util::{u32_at, u8_at};
 use @vesper/check-pact::{EnvArg, EnvBound, EnvGeneric, ResolveEnv, env_empty};
 use @vesper-std/arena::{idx_from_raw};
-use self::pact_ast::{bounded_conformance_of};
+use self::pact_ast::{bounded_conformance_of, impl_method_name};
 
 // Whether the name `sym` is spelled `text`.
 fn spelled(in a: Ast, sym: u32, in text: ChunkSeq[u8]) -> bool {
@@ -64,85 +64,144 @@ fn push_env_arg(in a: Ast, t: u32, inout args: ChunkSeq[EnvArg]) -> bool {
 
 // `ItemNode::kind` of a function.
 const ITEM_FN: u8 = 2;
+const ITEM_IMPL: u8 = 4;
 
-// The scope of the function spelled `function`: empty when the
-// module has no such top-level function, as for a generated conformance
+// The scope of the function spelled `function`, whose type parameters are
+// `generic_ids`: its parameters and the bounds the module puts on them. A bound
+// argument the scope cannot spell leaves the function with no scope, which
+// leaves its calls queried.
+fn scope_of(in a: Ast, in generic_ids: ChunkSeq[u32], in function: ChunkSeq[u8]) -> ResolveEnv {
+    let mut env = env_empty();
+    let mut names = ChunkSeq::new[u32]();
+    for g in 0..generic_ids.len() {
+        let node = a.generics.get_or(
+            idx_from_raw[GenericNode](u32_at(in generic_ids, g)),
+            GenericNode { name: none(), bound: 0, row: false }
+        );
+        names.push(node.name);
+        env.generics.push(EnvGeneric {
+            name: name_text(in a, node.name),
+            bound: node.bound,
+            row: node.row
+        });
+    }
+    for k in 0..a.m_bounds.len() {
+        let b = a.bounds.get_or(
+            idx_from_raw[BoundNode](u32_at(in a.m_bounds, k)),
+            BoundNode { param: none(), trait_ref: none(), start: 0, end: 0, owner: none() }
+        );
+        if !spelled(in a, b.owner, in function) {
+            continue;
+        }
+        let r = a.trait_refs.get_or(
+            idx_from_raw[TraitRefNode](b.trait_ref),
+            TraitRefNode { package: none(), name: none(), args: 0, start: 0, end: 0 }
+        );
+        for g in 0..names.len() {
+            if u32_at(in names, g) == b.param {
+                let mut args = ChunkSeq::new[EnvArg]();
+                for ai in 0..list_len(in a, r.args) {
+                    if !push_env_arg(in a, list_at(in a, r.args, ai), inout args) {
+                        return env_empty();
+                    }
+                }
+                env.bounds.push(EnvBound {
+                    generic: g,
+                    trait_name: name_text(in a, r.name),
+                    args: args
+                });
+            }
+        }
+    }
+    env
+}
+
+fn same_bytes(x: Slice[u8], y: Slice[u8]) -> bool {
+    if x.len() != y.len() {
+        return false;
+    }
+    for i in 0..x.len() {
+        if x.try_get(i).unwrap_or(0) != y.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+// The type parameters of the function `f`, after `leading` ones.
+fn generic_ids_of(in a: Ast, leading: u32, f: FnNode) -> ChunkSeq[u32] {
+    let mut ids = ChunkSeq::new[u32]();
+    for g in 0..list_len(in a, leading) {
+        ids.push(list_at(in a, leading, g));
+    }
+    for g in 0..list_len(in a, f.generics) {
+        ids.push(list_at(in a, f.generics, g));
+    }
+    ids
+}
+
+// The scope of the function spelled `function`: empty when the module has no
+// such top-level function or inherent method, as for a generated conformance
 // function or a bound stub.
 pub fn trait_scope(in a: Ast, in function: ChunkSeq[u8]) -> ResolveEnv {
-    let mut env = env_empty();
     for i in 0..a.m_items.len() {
         let item = a.items.get_or(
             idx_from_raw[ItemNode](u32_at(in a.m_items, i)),
             ItemNode { kind: 0, node: 0 }
         );
-        if item.kind != ITEM_FN {
-            continue;
-        }
-        let f = a.fns.get_or(
-            idx_from_raw[FnNode](item.node),
-            FnNode {
-                name: none(),
-                fip: false,
-                generics: 0,
-                params: 0,
-                result: none(),
-                effects: none(),
-                body: none(),
-                start: 0,
-                end: 0
+        if item.kind == ITEM_FN {
+            let f = a.fns.get_or(
+                idx_from_raw[FnNode](item.node),
+                FnNode {
+                    name: none(),
+                    fip: false,
+                    generics: 0,
+                    params: 0,
+                    result: none(),
+                    effects: none(),
+                    body: none(),
+                    start: 0,
+                    end: 0
+                }
+            );
+            if spelled(in a, f.name, in function) {
+                let no_impl_generics: u32 = 0;
+                return scope_of(in a, in generic_ids_of(in a, no_impl_generics, f), in function);
             }
-        );
-        if !spelled(in a, f.name, in function) {
-            continue;
-        }
-        let mut names = ChunkSeq::new[u32]();
-        for g in 0..list_len(in a, f.generics) {
-            let node = a.generics.get_or(
-                idx_from_raw[GenericNode](list_at(in a, f.generics, g)),
-                GenericNode { name: none(), bound: 0, row: false }
+        } else if item.kind == ITEM_IMPL {
+            let imp = a.impls.get_or(
+                idx_from_raw[ImplNode](item.node),
+                ImplNode { ty: none(), generics: 0, methods: 0 }
             );
-            names.push(node.name);
-            env.generics.push(EnvGeneric {
-                name: name_text(in a, node.name),
-                bound: node.bound,
-                row: node.row
-            });
-        }
-        for k in 0..a.m_bounds.len() {
-            let b = a.bounds.get_or(
-                idx_from_raw[BoundNode](u32_at(in a.m_bounds, k)),
-                BoundNode { param: none(), trait_ref: none(), start: 0, end: 0, owner: none() }
-            );
-            if b.owner != f.name {
+            let head = type_name(in a, imp.ty);
+            if head == none() {
                 continue;
             }
-            let r = a.trait_refs.get_or(
-                idx_from_raw[TraitRefNode](b.trait_ref),
-                TraitRefNode { package: none(), name: none(), args: 0, start: 0, end: 0 }
-            );
-            for g in 0..names.len() {
-                if u32_at(in names, g) == b.param {
-                    let mut args = ChunkSeq::new[EnvArg]();
-                    for k in 0..list_len(in a, r.args) {
-                        if !push_env_arg(in a, list_at(in a, r.args, k), inout args) {
-                            // An argument the scope cannot spell: the function
-                            // has no scope, which leaves its calls queried.
-                            return env_empty();
-                        }
+            for j in 0..list_len(in a, imp.methods) {
+                let f = a.fns.get_or(
+                    idx_from_raw[FnNode](list_at(in a, imp.methods, j)),
+                    FnNode {
+                        name: none(),
+                        fip: false,
+                        generics: 0,
+                        params: 0,
+                        result: none(),
+                        effects: none(),
+                        body: none(),
+                        start: 0,
+                        end: 0
                     }
-                    env.bounds.push(EnvBound {
-                        generic: g,
-                        trait_name: name_text(in a, r.name),
-                        args: args
-                    });
+                );
+                let name = impl_method_name(in a, head, f.name);
+                if same_bytes(name.as_bytes(), function.as_slice()) {
+                    return scope_of(in a, in generic_ids_of(in a, imp.generics, f), in function);
                 }
             }
         }
-        return env;
     }
     match String::from_utf8(in function.as_slice()) {
         Option::Some(text) => conformance_scope(in a, bounded_conformance_of(in a, text)),
-        Option::None => env,
+        Option::None => env_empty(),
     }
 }
 

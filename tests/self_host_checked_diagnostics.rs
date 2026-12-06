@@ -3853,3 +3853,136 @@ fn generic_trait_sources_match_rust_or_decline() {
         tally.declined
     );
 }
+
+/// Inherent impls whose methods carry the impl's bounds
+/// (`impl [T: mod copy + Show] P[T] { .. }`): checked once generically, then
+/// instantiated like bounded functions, a method call naming the instance.
+const INHERENT_IMPL_SOURCES: &[&str] = &[
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct P[T] { a: T, b: T }
+     impl [T: mod copy + Show] P[T] { fn total(in self) -> i64 { wrapping_add(self.a.show(), self.b.show()) } }
+     fn main() -> i64 { let p = P { a: 1, b: 2 }; p.total() }",
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct P[T] { a: T, b: T }
+     impl [T: mod copy + Show] P[T] {
+         fn first(in self) -> i64 { self.a.show() }
+         fn total(in self) -> i64 { wrapping_add(self.first(), self.b.show()) }
+     }
+     fn main() -> i64 { let p = P { a: 1, b: 2 }; wrapping_add(p.total(), p.first()) }",
+    "trait Show { fn show(in self) -> i64; }
+     copy struct W { v: i64 }
+     impl Show for W { fn show(in self) -> i64 { self.v } }
+     copy struct P[T] { a: T, b: T }
+     impl [T: mod copy + Show] P[T] { fn total(in self) -> i64 { wrapping_add(self.a.show(), self.b.show()) } }
+     fn main() -> i64 { let p = P { a: W { v: 1 }, b: W { v: 2 } }; p.total() }",
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct W { v: i64 }
+     impl Show for W { fn show(in self) -> i64 { self.v } }
+     copy struct P[T] { a: T, b: T }
+     impl [T: mod copy + Show] P[T] { fn total(in self) -> i64 { wrapping_add(self.a.show(), self.b.show()) } }
+     fn main() -> i64 {
+         let x = P { a: 1, b: 2 };
+         let y = P { a: W { v: 3 }, b: W { v: 4 } };
+         wrapping_add(x.total(), y.total())
+     }",
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct P[T] { a: T }
+     impl [T: mod copy + Show] P[T] { fn with[U: mod copy + Show](in self, in u: U) -> i64 { wrapping_add(self.a.show(), u.show()) } }
+     fn main() -> i64 { let p = P { a: 1 }; p.with(2) }",
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct P[T] { a: T }
+     impl [T: mod copy + Show] P[T] { fn get(in self) -> i64 { self.a.show() } }
+     impl [T: mod copy + Show] P[T] { fn twice(in self) -> i64 { wrapping_add(self.get(), self.get()) } }
+     fn main() -> i64 { let p = P { a: 4 }; p.twice() }",
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct P[T] { a: T }
+     impl [T: mod copy + Show] P[T] { fn get(in self) -> i64 { self.a.show() } }
+     fn use_it[T: mod copy + Show](p: P[T]) -> i64 { p.get() }
+     fn main() -> i64 { use_it(P { a: 7 }) }",
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct P[T] { a: T }
+     copy struct Q { p: P[i64] }
+     impl [T: mod copy + Show] P[T] { fn get(in self) -> i64 { self.a.show() } }
+     fn main() -> i64 { let q = Q { p: P { a: 9 } }; q.p.get() }",
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct P[T] { a: T }
+     impl [T: mod copy + Show] P[T] { fn get(in self) -> i64 { self.a.show() } }
+     fn main() -> i64 { let p = P { a: 2 }; (in p).get() }",
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct P[T] { a: T }
+     impl [T: mod copy] P[T] { fn raw(in self) -> T { self.a } }
+     fn main() -> i64 { let p = P { a: 2 }; p.raw() }",
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct W { v: i64 }
+     impl W { fn get(in self) -> i64 { self.v } }
+     fn main() -> i64 { let w = W { v: 1 }; w.get() }",
+    "copy struct Square { side: i64 }
+     impl Ord for Square {}
+     copy struct Pair[T] { a: T, b: T }
+     impl [T: mod copy + Ord] Pair[T] {
+         fn larger(in self) -> T { match self.a.cmp(self.b) { Less => self.b, _ => self.a } }
+     }
+     fn main() -> i64 { let p = Pair { a: Square { side: 2 }, b: Square { side: 5 } }; p.larger().side }",
+    "copy struct Pair[T] { a: T, b: T }
+     impl [T: mod copy + Ord] Pair[T] {
+         fn larger(in self) -> T { match self.a.cmp(self.b) { Less => self.b, _ => self.a } }
+     }
+     fn main() -> i64 { let p = Pair { a: 1, b: 9 }; p.larger() }",
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct P[T] { a: T, b: T }
+     impl [T: mod copy + Show] P[T] { fn total(in self) -> i64 { wrapping_add(self.a.show(), self.b.show()) } }
+     fn main() -> i64 { let p = P { a: true, b: false }; p.total() }",
+    "trait Show { fn show(in self) -> i64; }
+     copy struct P[T] { a: T }
+     impl [T: mod copy + Show] P[T] { fn get(in self) -> i64 { self.a.show() } }
+     fn main() -> i64 { 0 }",
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct P[T] { a: T }
+     impl [T: mod copy + Missing] P[T] { fn get(in self) -> i64 { 0 } }
+     fn main() -> i64 { 0 }",
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct P[T] { a: T }
+     impl [T: mod copy + Show] P[T] { fn get(in self) -> i64 { self.a.show() } }
+     fn main() -> i64 { let p = P { a: 1 }; p.nope() }",
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct P[T] { a: T }
+     impl [T: mod copy + Show] P[T] { fn get(in self) -> i64 { self.a.show() } }
+     fn main() -> i64 { let p = P { a: 1 }; p.get(1) }",
+];
+
+/// The sources of [`INHERENT_IMPL_SOURCES`] the chain computes (rows or a
+/// clean front end).
+const MIN_INHERENT_IMPL_COMPUTED: usize = 12;
+
+#[test]
+fn inherent_impl_sources_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in INHERENT_IMPL_SOURCES.iter().enumerate() {
+        tally.compare(&format!("inherent impl source {i}"), source);
+    }
+    tally.report("inherent impl sources");
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    let computed = tally.matched + tally.declined.get(CERTIFIED).copied().unwrap_or(0);
+    assert!(
+        computed >= MIN_INHERENT_IMPL_COMPUTED,
+        "{computed} computed: {:?}",
+        tally.declined
+    );
+}

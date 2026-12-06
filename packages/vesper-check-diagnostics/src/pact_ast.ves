@@ -16,9 +16,9 @@
 
 use @vesper/ast::{
     Ast, ArgNode, AssocBindNode, AssocDeclNode, BoundNode, ClauseNode, ConfNode, EffectNode,
-    EffectsNode, ExprNode, FnNode, GenericNode, ItemNode, ListRef, ParamNode, PatNode, StmtNode,
-    TraitNode, TraitRefNode, TypeNode, WhereNode, ast_clone_in_heap, expr_at, list_at, list_len,
-    none, pat_at, type_at
+    EffectsNode, ExprNode, FnNode, GenericNode, ImplNode, ItemNode, ListRef, ParamNode, PatNode,
+    StmtNode, TraitNode, TraitRefNode, TypeNode, WhereNode, ast_clone_in_heap, expr_at, list_at,
+    list_len, none, pat_at, type_at, type_name
 };
 use @vesper/ast::dump::{dump_ast};
 use @vesper/ast::lower::{lower_source};
@@ -34,6 +34,7 @@ use @vesper-std/arena::{idx_from_raw};
 
 // `ItemNode::kind`.
 const ITEM_FN: u8 = 2;
+const ITEM_IMPL: u8 = 4;
 const ITEM_TRAIT: u8 = 5;
 const ITEM_CONFORMANCE: u8 = 6;
 
@@ -114,6 +115,8 @@ pub const GENERATED_PREFIX: Str = "impl$";
 const KEY_ARGS_OPEN: Str = "-0-";
 const KEY_ARGS_SEPARATOR: Str = "-1-";
 const KEY_ARGS_CLOSE: Str = "-2";
+// Between an inherent impl's type and its method in the method's name.
+const MEMBER_SEPARATOR: Str = "::";
 pub const MODEL_PREFIX: Str = "model$";
 const ASSOCIATED_TYPE_PROJECTION: Str = "$projection";
 // The trait of a projection written `T::A`, without one.
@@ -1534,6 +1537,7 @@ pub fn pact_pass1_ast(in source: Str, in a: Ast, builtin_from: u64) -> Option[As
     let mut conformances = ChunkSeq::new[u32]();
     let mut conformance_at = ChunkSeq::new[u64]();
     let mut functions = ChunkSeq::new[u32]();
+    let mut impls = ChunkSeq::new[u32]();
     for i in 0..a.m_items.len() {
         let item = a.items.get_or(
             idx_from_raw[ItemNode](u32_at(in a.m_items, i)),
@@ -1558,6 +1562,8 @@ pub fn pact_pass1_ast(in source: Str, in a: Ast, builtin_from: u64) -> Option[As
             conformance_at.push(i);
         } else if item.kind == ITEM_FN {
             functions.push(item.node);
+        } else if item.kind == ITEM_IMPL {
+            impls.push(item.node);
         }
     }
     if traits.len() == 0 && conformances.len() == 0 && a.m_bounds.len() == 0 {
@@ -1607,7 +1613,8 @@ pub fn pact_pass1_ast(in source: Str, in a: Ast, builtin_from: u64) -> Option[As
         );
         // A bound of an ADT's parameter is a type bound (`fe.type_bounds`): it
         // makes no stub, and the plan checks the instances the types name.
-        let on_adt = !top_level_function(in a, in functions, b.owner);
+        let on_adt = !top_level_function(in a, in functions, b.owner)
+            && !impl_method_owner(in a, in impls, b.owner);
         if on_adt && !adt_parameter(in a, b.owner, b.param) {
             return Option::None;
         }
@@ -1847,6 +1854,44 @@ fn adt_parameter(in a: Ast, owner: u32, param: u32) -> bool {
                 }
             },
             Option::None => {},
+        }
+    }
+    false
+}
+
+// The name of method `method` of an inherent impl on type `head`: `Type::method`.
+pub fn impl_method_name(in a: Ast, head: u32, method: u32) -> String {
+    let mut text = String::new();
+    let head_text = text_of(in a, head);
+    text.push_str(in head_text.as_str());
+    text.push_str(in MEMBER_SEPARATOR);
+    let method_text = text_of(in a, method);
+    text.push_str(in method_text.as_str());
+    text
+}
+
+pub fn impl_at(in a: Ast, id: u32) -> ImplNode {
+    a.impls.get_or(idx_from_raw[ImplNode](id), ImplNode { ty: none(), generics: 0, methods: 0 })
+}
+
+// Whether `owner` names a method of one of the inherent impls `impls`.
+fn impl_method_owner(in a: Ast, in impls: ChunkSeq[u32], owner: u32) -> bool {
+    let wanted = text_of(in a, owner);
+    for i in 0..impls.len() {
+        let imp = impl_at(in a, u32_at(in impls, i));
+        let head = type_name(in a, imp.ty);
+        if head == none() {
+            continue;
+        }
+        for j in 0..list_len(in a, imp.methods) {
+            let name = impl_method_name(
+                in a,
+                head,
+                fn_at(in a, list_at(in a, imp.methods, j)).name
+            );
+            if name == wanted {
+                return true;
+            }
         }
     }
     false
@@ -2105,13 +2150,51 @@ fn contains_sym(in seq: ChunkSeq[u32], sym: u32) -> bool {
     false
 }
 
-// The item of the top-level function named `name`, or `none()`.
-fn function_item_named(in a: Ast, name: u32) -> u32 {
+// The function node named `name`: a top-level function, or a method of an
+// inherent impl spelled `Type::method`. `none()` when there is none.
+fn function_node_named(in a: Ast, name: u32) -> u32 {
+    let wanted = name_text(in a, name);
     for i in 0..a.m_items.len() {
-        let id = u32_at(in a.m_items, i);
-        let item = a.items.get_or(idx_from_raw[ItemNode](id), ItemNode { kind: 0, node: 0 });
+        let item = a.items.get_or(
+            idx_from_raw[ItemNode](u32_at(in a.m_items, i)),
+            ItemNode { kind: 0, node: 0 }
+        );
         if item.kind == ITEM_FN && fn_at(in a, item.node).name == name {
-            return id;
+            return item.node;
+        }
+        if item.kind != ITEM_IMPL {
+            continue;
+        }
+        let imp = impl_at(in a, item.node);
+        let head = type_name(in a, imp.ty);
+        if head == none() {
+            continue;
+        }
+        for j in 0..list_len(in a, imp.methods) {
+            let m = list_at(in a, imp.methods, j);
+            if impl_method_name(in a, head, fn_at(in a, m).name) == wanted {
+                return m;
+            }
+        }
+    }
+    none()
+}
+
+// The impl whose methods include function node `f`, or `none()`.
+fn impl_item_of(in a: Ast, f: u32) -> u32 {
+    for i in 0..a.m_items.len() {
+        let item = a.items.get_or(
+            idx_from_raw[ItemNode](u32_at(in a.m_items, i)),
+            ItemNode { kind: 0, node: 0 }
+        );
+        if item.kind != ITEM_IMPL {
+            continue;
+        }
+        let imp = impl_at(in a, item.node);
+        for j in 0..list_len(in a, imp.methods) {
+            if list_at(in a, imp.methods, j) == f {
+                return item.node;
+            }
         }
     }
     none()
@@ -2183,11 +2266,11 @@ pub fn instantiate_ast(sink b: Ast, in plan: InstancePlan) -> Option[Instantiate
         }
     }
     for i in 0..plan.clone_name.len() {
-        let origin = function_item_named(in a, u32_at(in plan.clone_origin, i));
+        let origin = function_node_named(in a, u32_at(in plan.clone_origin, i));
         if origin == none() {
             return Option::None;
         }
-        let f = fn_at(in a, item_node(in a, origin));
+        let f = fn_at(in a, origin);
         passes.first_pass(u32_at(in plan.clone_name, i), first_param_pass(in a, f));
     }
     let mut items = ChunkSeq::new[u32]();
@@ -2195,6 +2278,13 @@ pub fn instantiate_ast(sink b: Ast, in plan: InstancePlan) -> Option[Instantiate
     for i in 0..count {
         let id = u32_at(in a.m_items, i);
         let item = a.items.get_or(idx_from_raw[ItemNode](id), ItemNode { kind: 0, node: 0 });
+        if item.kind == ITEM_IMPL {
+            match instantiate_impl(inout a, in plan, in passes, id, item.node) {
+                Option::Some(rewritten) => items.push(rewritten),
+                Option::None => return Option::None,
+            }
+            continue;
+        }
         if item.kind != ITEM_FN {
             items.push(id);
             continue;
@@ -2220,8 +2310,19 @@ pub fn instantiate_ast(sink b: Ast, in plan: InstancePlan) -> Option[Instantiate
     let mut region_base = ChunkSeq::new[u32]();
     let mut region_len = ChunkSeq::new[u32]();
     for i in 0..plan.clone_name.len() {
-        let item = item_node(in a, function_item_named(in a, u32_at(in plan.clone_origin, i)));
+        let item = function_node_named(in a, u32_at(in plan.clone_origin, i));
         let f = fn_at(in a, item);
+        // A method also has its impl's type parameters, and `self` its type.
+        let imp_item = impl_item_of(in a, item);
+        let mut leading = ChunkSeq::new[u32]();
+        let mut receiver = none();
+        if imp_item != none() {
+            let imp = impl_at(in a, imp_item);
+            for g in 0..list_len(in a, imp.generics) {
+                leading.push(list_at(in a, imp.generics, g));
+            }
+            receiver = imp.ty;
+        }
         let mut cl = cloner_new();
         let mut kept = ChunkSeq::new[u32]();
         let first = w(u32_at(in plan.clone_var_start, i));
@@ -2232,8 +2333,12 @@ pub fn instantiate_ast(sink b: Ast, in plan: InstancePlan) -> Option[Instantiate
                 u32_at(in plan.var_type, wrapping_add(first, v))
             );
         }
+        let mut all_generics = leading;
         for g in 0..list_len(in a, f.generics) {
-            let id = list_at(in a, f.generics, g);
+            all_generics.push(list_at(in a, f.generics, g));
+        }
+        for g in 0..all_generics.len() {
+            let id = u32_at(in all_generics, g);
             let node = a.generics.get_or(
                 idx_from_raw[GenericNode](id),
                 GenericNode { name: none(), bound: 0, row: false }
@@ -2252,13 +2357,20 @@ pub fn instantiate_ast(sink b: Ast, in plan: InstancePlan) -> Option[Instantiate
         cl.copy_passes(in passes);
         cl.relocated(f.start, next);
         let generics = list_new(inout a, in kept);
+        // The receiver's type, with the instance's types in place of the
+        // impl's parameters.
+        let receiver_type = if receiver == none() {
+            none()
+        } else {
+            clone_type(inout a, inout cl, receiver)
+        };
         let copy = clone_function(
             inout a,
             inout cl,
             item,
             u32_at(in plan.clone_name, i),
             generics,
-            none()
+            receiver_type
         );
         if cl.refused() {
             return Option::None;
@@ -2276,6 +2388,53 @@ pub fn instantiate_ast(sink b: Ast, in plan: InstancePlan) -> Option[Instantiate
         region_base: region_base,
         region_len: region_len
     })
+}
+
+// An inherent impl in the second pass module: its bounded methods are
+// dropped and the calls of the others rewritten, as for functions. `id` is
+// the item when nothing changes.
+fn instantiate_impl(
+    inout a: Ast,
+    in plan: InstancePlan,
+    in passes: AstCloner,
+    id: u32,
+    node: u32
+) -> Option[u32] {
+    let imp = impl_at(in a, node);
+    let head = type_name(in a, imp.ty);
+    if head == none() {
+        return Option::Some(id);
+    }
+    let mut kept = ChunkSeq::new[u32]();
+    let mut changed = false;
+    for j in 0..list_len(in a, imp.methods) {
+        let m = list_at(in a, imp.methods, j);
+        let f = fn_at(in a, m);
+        let text = impl_method_name(in a, head, f.name);
+        let sym = a.names.intern(in text.as_str()).id();
+        if contains_sym(in plan.bounded, sym) {
+            changed = true;
+            continue;
+        }
+        let mut cl = cloner_new();
+        if !add_rewrites(in plan, sym, inout cl) {
+            kept.push(m);
+            continue;
+        }
+        cl.copy_passes(in passes);
+        let copy = clone_function(inout a, inout cl, m, f.name, f.generics, none());
+        if cl.refused() {
+            return Option::None;
+        }
+        kept.push(copy);
+        changed = true;
+    }
+    if !changed {
+        return Option::Some(id);
+    }
+    let methods = list_new(inout a, in kept);
+    let fresh = a.impls.alloc(ImplNode { ty: imp.ty, generics: imp.generics, methods: methods });
+    Option::Some(a.items.alloc(ItemNode { kind: ITEM_IMPL, node: fresh.raw() }).raw())
 }
 
 fn item_node(in a: Ast, id: u32) -> u32 {
@@ -2386,16 +2545,28 @@ pub fn instance_name(
     first: u64,
     count: u64
 ) -> u32 {
-    let item = function_item_named(in a, origin);
+    let item = function_node_named(in a, origin);
     let mut text = name_text(in a, origin);
     text.push_str(in INSTANCE_INFIX);
     if item == none() {
         return none();
     }
-    let f = fn_at(in a, item_node(in a, item));
-    let mut written = false;
+    let f = fn_at(in a, item);
+    // A method's generic order has its impl's parameters first.
+    let mut ordered = ChunkSeq::new[u32]();
+    let imp_item = impl_item_of(in a, item);
+    if imp_item != none() {
+        let imp = impl_at(in a, imp_item);
+        for g in 0..list_len(in a, imp.generics) {
+            ordered.push(list_at(in a, imp.generics, g));
+        }
+    }
     for g in 0..list_len(in a, f.generics) {
-        let id = list_at(in a, f.generics, g);
+        ordered.push(list_at(in a, f.generics, g));
+    }
+    let mut written = false;
+    for g in 0..ordered.len() {
+        let id = u32_at(in ordered, g);
         let node = a.generics.get_or(
             idx_from_raw[GenericNode](id),
             GenericNode { name: none(), bound: 0, row: false }
