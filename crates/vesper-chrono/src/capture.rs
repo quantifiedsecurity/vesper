@@ -94,9 +94,22 @@ impl std::error::Error for CaptureError {}
 /// Parse a sysfs format file such as `config:10` or `config:0-3`, returning
 /// the mask it selects in `config` (other config words are ignored).
 /// The prefix of a sysfs format that selects bits of `config`.
+#[cfg(any(not(vesper_port), test))]
 const CONFIG_FORMAT_PREFIX: &str = "config:";
 
+#[cfg(vesper_port)]
 pub fn parse_format(text: &str) -> Option<u64> {
+    let mask = crate::port::vesper::chrono_capture_parse_format(text.as_bytes());
+    if mask == 0 { None } else { Some(mask) }
+}
+
+#[cfg(not(vesper_port))]
+pub fn parse_format(text: &str) -> Option<u64> {
+    parse_format_rust(text)
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn parse_format_rust(text: &str) -> Option<u64> {
     let text = text.trim();
     let bits = text.strip_prefix(CONFIG_FORMAT_PREFIX)?;
     let (lo, hi) = match bits.split_once('-') {
@@ -751,5 +764,30 @@ pub(crate) mod linux_vesper {
             wrapped,
             exit_code: status.code(),
         })
+    }
+}
+
+#[cfg(test)]
+mod capture_port_tests {
+    use super::*;
+
+    #[test]
+    fn capture_parse_format_matches_rust() {
+        let cases = [
+            "",
+            "config:",
+            "config:10",
+            " config:0-3\n",
+            "config:0-63",
+            "config1:0-7",
+            "config:7-0",
+            "config:64",
+            "config:a",
+            "config:0-1-2",
+            "config:+1",
+        ];
+        for text in cases {
+            assert_eq!(parse_format(text), parse_format_rust(text), "text={text:?}");
+        }
     }
 }

@@ -28,6 +28,7 @@ unsafe extern "C" {
     fn vesper_chrono_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_chrono_seq_free(seq: i64) -> i64;
     fn vesper_chrono_live_allocations() -> i64;
+    fn vesper_chrono_chrono_capture_parse_format(text: *mut u64) -> i64;
     fn vesper_chrono_chrono_code_image_can_add(existing: *mut u64, base: i64, len: i64) -> i64;
     fn vesper_chrono_chrono_code_image_locate(existing: *mut u64, ip: i64) -> i64;
     fn vesper_chrono_chrono_tracked_arena_delta_check(result: *mut u64, arena_len: i64, arena_shard_len: i64, arena_shard_count: i64, arena_epoch: i64, delta_len: i64, delta_shard_len: i64, delta_epoch: i64, is_keyframe: i64, require_keyframe: i64, shard_pairs: *mut u64) -> i64;
@@ -47,6 +48,15 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_chrono_live_allocations() }
+}
+
+/// Calls `chrono_capture_parse_format` of the Vesper library `chrono` (`vesper_chrono_chrono_capture_parse_format`).
+pub fn chrono_capture_parse_format(text: &[u8]) -> u64 {
+    // SAFETY: `vesper_chrono_chrono_capture_parse_format` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(text, |view_text| unsafe { vesper_chrono_chrono_capture_parse_format(view_text) });
+    raw as u64
 }
 
 /// Calls `chrono_code_image_can_add` of the Vesper library `chrono` (`vesper_chrono_chrono_code_image_can_add`).

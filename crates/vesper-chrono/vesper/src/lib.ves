@@ -172,3 +172,121 @@ pub fn chrono_tracked_arena_delta_check(
     }
     ArenaDeltaCheckResult { status: DELTA_OK, expected_epoch: 0, bad_shard: 0 }
 }
+
+const CAP_U64_BITS: u64 = 64;
+const CAP_DECIMAL_BASE: u64 = 10;
+const CAP_ASCII_TAB: u8 = 9;
+const CAP_ASCII_LF: u8 = 10;
+const CAP_ASCII_CR: u8 = 13;
+const CAP_ASCII_SPACE: u8 = 32;
+const CAP_ASCII_PLUS: u8 = 43;
+const CAP_ASCII_DASH: u8 = 45;
+const CAP_ASCII_ZERO: u8 = 48;
+const CAP_ASCII_NINE: u8 = 57;
+const CAP_ASCII_COLON: u8 = 58;
+const CAP_ASCII_C: u8 = 99;
+const CAP_ASCII_F: u8 = 102;
+const CAP_ASCII_G: u8 = 103;
+const CAP_ASCII_I: u8 = 105;
+const CAP_ASCII_N: u8 = 110;
+const CAP_ASCII_O: u8 = 111;
+const CAP_CONFIG_PREFIX_LEN: u64 = 7;
+
+fn cap_byte_at(in s: Slice[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn cap_is_ws(b: u8) -> bool {
+    b == CAP_ASCII_SPACE || b == CAP_ASCII_TAB || b == CAP_ASCII_LF || b == CAP_ASCII_CR
+}
+
+fn cap_parse_u32_dec(in s: Slice[u8], start: u64, end: u64) -> u64 {
+    let mut s0: u64 = start;
+    if s0 < end && cap_byte_at(in s, s0) == CAP_ASCII_PLUS {
+        s0 = wrapping_add(s0, 1);
+    }
+    if s0 >= end {
+        return CHRONO_U64_MAX;
+    }
+    let mut acc: u64 = 0;
+    for i in s0..end {
+        let b: u8 = cap_byte_at(in s, i);
+        if b < CAP_ASCII_ZERO || b > CAP_ASCII_NINE {
+            return CHRONO_U64_MAX;
+        }
+        let d: u64 = widen_u64(wrapping_sub(b, CAP_ASCII_ZERO));
+        if acc > wrapping_sub(wrapping_sub(CHRONO_U32_MAX, d), 0) / CAP_DECIMAL_BASE {
+            return CHRONO_U64_MAX;
+        }
+        acc = wrapping_add(wrapping_mul(acc, CAP_DECIMAL_BASE), d);
+        if acc > CHRONO_U32_MAX {
+            return CHRONO_U64_MAX;
+        }
+    }
+    acc
+}
+
+// `capture::parse_format`: parses `config:10` or `config:0-3` into a `u64` bitmask, or 0 if invalid.
+pub fn chrono_capture_parse_format(in text: Slice[u8]) -> u64 {
+    let mut start: u64 = 0;
+    let mut end: u64 = text.len();
+    loop {
+        if !(start < end && cap_is_ws(cap_byte_at(in text, start))) {
+            break;
+        }
+        start = wrapping_add(start, 1);
+    }
+    loop {
+        if !(end > start && cap_is_ws(cap_byte_at(in text, wrapping_sub(end, 1)))) {
+            break;
+        }
+        end = wrapping_sub(end, 1);
+    }
+    if wrapping_sub(end, start) < CAP_CONFIG_PREFIX_LEN {
+        return 0;
+    }
+    let is_prefix: bool = cap_byte_at(in text, start) == CAP_ASCII_C
+        && cap_byte_at(in text, wrapping_add(start, 1)) == CAP_ASCII_O
+        && cap_byte_at(in text, wrapping_add(start, 2)) == CAP_ASCII_N
+        && cap_byte_at(in text, wrapping_add(start, 3)) == CAP_ASCII_F
+        && cap_byte_at(in text, wrapping_add(start, 4)) == CAP_ASCII_I
+        && cap_byte_at(in text, wrapping_add(start, 5)) == CAP_ASCII_G
+        && cap_byte_at(in text, wrapping_add(start, 6)) == CAP_ASCII_COLON;
+    if !is_prefix {
+        return 0;
+    }
+    let p: u64 = wrapping_add(start, CAP_CONFIG_PREFIX_LEN);
+    let mut dash: u64 = end;
+    let mut found_dash: bool = false;
+    for j in p..end {
+        if cap_byte_at(in text, j) == CAP_ASCII_DASH {
+            dash = j;
+            found_dash = true;
+            break;
+        }
+    }
+    let mut lo: u64 = 0;
+    let mut hi: u64 = 0;
+    if found_dash {
+        lo = cap_parse_u32_dec(in text, p, dash);
+        hi = cap_parse_u32_dec(in text, wrapping_add(dash, 1), end);
+    } else {
+        lo = cap_parse_u32_dec(in text, p, end);
+        hi = lo;
+    }
+    if lo == CHRONO_U64_MAX || hi == CHRONO_U64_MAX {
+        return 0;
+    }
+    if lo > hi || hi >= CAP_U64_BITS {
+        return 0;
+    }
+    let width: u64 = wrapping_add(wrapping_sub(hi, lo), 1);
+    let mut mask: u64 = CHRONO_U64_MAX;
+    if width != CAP_U64_BITS {
+        mask = wrapping_sub(wrapping_shl_u64(1, wrapping_u32(width)), 1);
+    }
+    wrapping_shl_u64(mask, wrapping_u32(lo))
+}
