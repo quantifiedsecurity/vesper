@@ -2010,15 +2010,12 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         let Ok(c) = self.conn(slot) else {
             return;
         };
-        let timeout = c.idle_timeout_ns;
-        let deadline = if timeout == 0 {
-            u64::MAX
-        } else {
-            // At least three PTOs, so probes can run first.
-            now_ns.saturating_add(
-                timeout.max(c.recovery.rtt().pto_base_ns().saturating_mul(PTO_MULTIPLE)),
-            )
-        };
+        let deadline = crate::ported::binding::endpoint_idle_deadline(
+            now_ns,
+            c.idle_timeout_ns,
+            c.recovery.rtt().pto_base_ns(),
+            PTO_MULTIPLE,
+        );
         if let Ok(mut st) = self.table.get(slot) {
             st.idle_deadline_ns = deadline;
             let _ = self.table.set(slot, &st);
@@ -2055,16 +2052,18 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             c.zero_rtt_opener = None;
             c.zero_rtt_discard_ns = None;
         }
-        let mut want = c.close_deadline_ns.unwrap_or(u64::MAX);
-        if c.error.is_none() {
-            want = want.min(idle);
-            if let Some(d) = c.zero_rtt_discard_ns {
-                want = want.min(d);
-            }
-            if let Some(p) = c.probe {
-                want = want.min(p.deadline_ns).min(p.sent_ns.saturating_add(pto));
-            }
-        }
+        let want = crate::ported::binding::endpoint_life_want(
+            c.error.is_some(),
+            c.close_deadline_ns.is_some(),
+            c.close_deadline_ns.unwrap_or(u64::MAX),
+            idle,
+            c.zero_rtt_discard_ns.is_some(),
+            c.zero_rtt_discard_ns.unwrap_or(u64::MAX),
+            c.probe.is_some(),
+            c.probe.map_or(u64::MAX, |p| p.deadline_ns),
+            c.probe.map_or(u64::MAX, |p| p.sent_ns),
+            pto,
+        );
         if want == u64::MAX {
             return;
         }
@@ -6635,6 +6634,60 @@ mod tests {
                 crate::ported::binding::endpoint_max_ack_delay_ms(ns),
                 ns.div_ceil(NS_PER_MS)
             );
+        }
+        for &now_ns in &[0u64, 1_000, u64::MAX - 500] {
+            for &timeout_ns in &[0u64, 100, 10_000, u64::MAX] {
+                for &pto_base in &[0u64, 50, 5_000, u64::MAX / 2] {
+                    let expected = if timeout_ns == 0 {
+                        u64::MAX
+                    } else {
+                        now_ns.saturating_add(timeout_ns.max(pto_base.saturating_mul(PTO_MULTIPLE)))
+                    };
+                    assert_eq!(
+                        crate::ported::binding::endpoint_idle_deadline(
+                            now_ns,
+                            timeout_ns,
+                            pto_base,
+                            PTO_MULTIPLE,
+                        ),
+                        expected
+                    );
+                }
+            }
+        }
+        for &has_error in &[false, true] {
+            for &close_deadline in &[None, Some(500u64), Some(2000u64)] {
+                for &idle in &[1000u64, u64::MAX] {
+                    for &z_discard in &[None, Some(800u64)] {
+                        for &probe in &[None, Some((700u64, 300u64))] {
+                            let pto = 250u64;
+                            let mut expected = close_deadline.unwrap_or(u64::MAX);
+                            if !has_error {
+                                expected = expected.min(idle);
+                                if let Some(d) = z_discard {
+                                    expected = expected.min(d);
+                                }
+                                if let Some((pd, ps)) = probe {
+                                    expected = expected.min(pd).min(ps.saturating_add(pto));
+                                }
+                            }
+                            let got = crate::ported::binding::endpoint_life_want(
+                                has_error,
+                                close_deadline.is_some(),
+                                close_deadline.unwrap_or(u64::MAX),
+                                idle,
+                                z_discard.is_some(),
+                                z_discard.unwrap_or(u64::MAX),
+                                probe.is_some(),
+                                probe.map_or(u64::MAX, |(pd, _)| pd),
+                                probe.map_or(u64::MAX, |(_, ps)| ps),
+                                pto,
+                            );
+                            assert_eq!(got, expected);
+                        }
+                    }
+                }
+            }
         }
     }
 }

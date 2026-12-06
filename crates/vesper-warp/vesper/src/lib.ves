@@ -1663,3 +1663,141 @@ pub fn lifecycle_cids_add_peer_check(
     }
     0
 }
+
+fn warp_sat_mul_u64(a: u64, b: u64) -> u64 {
+    let max_u64: u64 = 18446744073709551615;
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    let mut acc: u64 = 0;
+    let mut x: u64 = a;
+    let mut y: u64 = b;
+    loop {
+        if y == 0 {
+            break;
+        }
+        if (y & 1) != 0 {
+            acc = sat_add_u64(acc, x);
+            if acc == max_u64 {
+                return max_u64;
+            }
+        }
+        y = y >> 1;
+        if y != 0 {
+            if x > (max_u64 >> 1) {
+                x = max_u64;
+            } else {
+                x = x << 1;
+            }
+        }
+    }
+    acc
+}
+
+pub fn endpoint_idle_deadline(
+    now_ns: u64,
+    timeout_ns: u64,
+    pto_base_ns: u64,
+    pto_multiple: u64,
+) -> u64 {
+    let max_u64: u64 = 18446744073709551615;
+    if timeout_ns == 0 {
+        return max_u64;
+    }
+    let min_pto = warp_sat_mul_u64(pto_base_ns, pto_multiple);
+    let span = if timeout_ns > min_pto {
+        timeout_ns
+    } else {
+        min_pto
+    };
+    sat_add_u64(now_ns, span)
+}
+
+pub fn endpoint_life_want(
+    has_error: bool,
+    has_close_deadline: bool,
+    close_deadline_ns: u64,
+    idle_deadline_ns: u64,
+    has_zero_rtt_discard: bool,
+    zero_rtt_discard_ns: u64,
+    has_probe: bool,
+    probe_deadline_ns: u64,
+    probe_sent_ns: u64,
+    pto_ns: u64,
+) -> u64 {
+    let max_u64: u64 = 18446744073709551615;
+    let mut want = if has_close_deadline {
+        close_deadline_ns
+    } else {
+        max_u64
+    };
+    if !has_error {
+        if idle_deadline_ns < want {
+            want = idle_deadline_ns;
+        }
+        if has_zero_rtt_discard && zero_rtt_discard_ns < want {
+            want = zero_rtt_discard_ns;
+        }
+        if has_probe {
+            if probe_deadline_ns < want {
+                want = probe_deadline_ns;
+            }
+            let probe_retry = sat_add_u64(probe_sent_ns, pto_ns);
+            if probe_retry < want {
+                want = probe_retry;
+            }
+        }
+    }
+    want
+}
+
+// 0 = none, 1 = ipv4, 2 = ipv6.
+pub fn lifecycle_choose_preferred(has_v4: bool, has_v6: bool, current_is_v6: bool) -> u8 {
+    if current_is_v6 {
+        if has_v6 {
+            return 2;
+        }
+        if has_v4 {
+            return 1;
+        }
+        return 0;
+    }
+    if has_v4 {
+        return 1;
+    }
+    if has_v6 {
+        return 2;
+    }
+    0
+}
+
+// Encodes `family` (0 = none, 4 = IPv4, 6 = IPv6), `ip`, and `port` into `out` (19 bytes).
+pub fn lifecycle_encode_addr(family: u8, in ip: Slice[u8], port: u64, inout dst: Slice[u8]) {
+    let n = dst.len();
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let _ = dst.try_set(i, 0);
+        i = wrapping_add(i, 1);
+    }
+    if family != 0 {
+        let _ = dst.try_set(0, family);
+        let ip_len = ip.len();
+        let mut j: u64 = 0;
+        loop {
+            if j >= ip_len {
+                break;
+            }
+            let b = match ip.try_get(j) {
+                Some(v) => v,
+                None => break
+            };
+            let _ = dst.try_set(wrapping_add(1, j), b);
+            j = wrapping_add(j, 1);
+        }
+        let _ = dst.try_set(17, wrapping_u8(port >> 8));
+        let _ = dst.try_set(18, wrapping_u8(port & 255));
+    }
+}

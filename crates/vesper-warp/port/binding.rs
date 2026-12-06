@@ -2507,7 +2507,9 @@ unsafe extern "C" {
     fn vesper_warp_cc_clock_advance(cur_ns: i64, now_ns: i64) -> i64;
     fn vesper_warp_cc_tcp_ack_step(packet_bytes: i64, snap_remaining: i64, out_step: *mut u64) -> i64;
     fn vesper_warp_endpoint_config_check(max_conns: i64, max_conns_limit: i64, max_tracked: i64, max_datagram: i64, frame_size: i64, headroom: i64) -> i64;
+    fn vesper_warp_endpoint_idle_deadline(now_ns: i64, timeout_ns: i64, pto_base_ns: i64, pto_multiple: i64) -> i64;
     fn vesper_warp_endpoint_lease_key(slot_index: i64, lease_pn_bits: i64, pn: i64) -> i64;
+    fn vesper_warp_endpoint_life_want(has_error: i64, has_close_deadline: i64, close_deadline_ns: i64, idle_deadline_ns: i64, has_zero_rtt_discard: i64, zero_rtt_discard_ns: i64, has_probe: i64, probe_deadline_ns: i64, probe_sent_ns: i64, pto_ns: i64) -> i64;
     fn vesper_warp_endpoint_max_ack_delay_ms(max_ack_delay_ns: i64) -> i64;
     fn vesper_warp_endpoint_migrate_check(is_client: i64, migration_enabled: i64, has_conn_error: i64, handshake_confirmed: i64, peer_disables_migration: i64, has_spare_peer_cid: i64) -> i64;
     fn vesper_warp_endpoint_negotiate_cid_limit(ours: i64, peer_limit: i64, min_active_cid_limit: i64) -> i64;
@@ -2537,9 +2539,11 @@ unsafe extern "C" {
     fn vesper_warp_header_write_short(out: *mut u64, dcid: *mut u64, dcid_len: i64, spin: i64, key_phase: i64, full_pn: i64, pn_len: i64, fail: *mut u64) -> i64;
     fn vesper_warp_header_write_short_to_peer(out: *mut u64, dcid: *mut u64, dcid_len: i64, spin: i64, key_phase: i64, full_pn: i64, pn_len: i64, fail: *mut u64) -> i64;
     fn vesper_warp_header_write_version_negotiation(out: *mut u64, unused: i64, dcid: *mut u64, scid: *mut u64, versions: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_warp_lifecycle_choose_preferred(has_v4: i64, has_v6: i64, current_is_v6: i64) -> i64;
     fn vesper_warp_lifecycle_cids_active_local(table_retired: i64, local_count: i64) -> i64;
     fn vesper_warp_lifecycle_cids_add_peer_check(seqs: *mut u64, cids_match: *mut u64, new_seq: i64, retire_prior_to: i64, limit: i64, max_slots: i64) -> i64;
     fn vesper_warp_lifecycle_cids_spare_peer(seqs: *mut u64, active_peer_seq: i64) -> i64;
+    fn vesper_warp_lifecycle_encode_addr(family: i64, ip: *mut u64, port: i64, dst: *mut u64) -> i64;
     fn vesper_warp_packet_short_plain(result: *mut u64, scratch: *mut u64, rx: *mut u64, ranges: *mut u64, with_ack: i64, now_ns: i64, exponent: i64, app: *mut u64, pn: i64, largest_acked: *mut u64, dcid: *mut u64, dcid_len: i64, key_phase: i64, max_datagram: i64, fail: *mut u64) -> i64;
     fn vesper_warp_pn_decode(largest: *mut u64, truncated: i64, nbits: i64, fail: *mut u64) -> i64;
     fn vesper_warp_pn_len_for(full_pn: i64, largest_acked: *mut u64, fail: *mut u64) -> i64;
@@ -2667,12 +2671,30 @@ pub fn endpoint_config_check(max_conns: u64, max_conns_limit: u64, max_tracked: 
     raw as u8
 }
 
+/// Calls `endpoint_idle_deadline` of the Vesper library `warp` (`vesper_warp_endpoint_idle_deadline`).
+pub fn endpoint_idle_deadline(now_ns: u64, timeout_ns: u64, pto_base_ns: u64, pto_multiple: u64) -> u64 {
+    // SAFETY: `vesper_warp_endpoint_idle_deadline` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_endpoint_idle_deadline(now_ns as i64, timeout_ns as i64, pto_base_ns as i64, pto_multiple as i64) };
+    raw as u64
+}
+
 /// Calls `endpoint_lease_key` of the Vesper library `warp` (`vesper_warp_endpoint_lease_key`).
 pub fn endpoint_lease_key(slot_index: u64, lease_pn_bits: u32, pn: u64) -> u64 {
     // SAFETY: `vesper_warp_endpoint_lease_key` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_warp_endpoint_lease_key(slot_index as i64, lease_pn_bits as i64, pn as i64) };
+    raw as u64
+}
+
+/// Calls `endpoint_life_want` of the Vesper library `warp` (`vesper_warp_endpoint_life_want`).
+pub fn endpoint_life_want(has_error: bool, has_close_deadline: bool, close_deadline_ns: u64, idle_deadline_ns: u64, has_zero_rtt_discard: bool, zero_rtt_discard_ns: u64, has_probe: bool, probe_deadline_ns: u64, probe_sent_ns: u64, pto_ns: u64) -> u64 {
+    // SAFETY: `vesper_warp_endpoint_life_want` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_endpoint_life_want(has_error as i64, has_close_deadline as i64, close_deadline_ns as i64, idle_deadline_ns as i64, has_zero_rtt_discard as i64, zero_rtt_discard_ns as i64, has_probe as i64, probe_deadline_ns as i64, probe_sent_ns as i64, pto_ns as i64) };
     raw as u64
 }
 
@@ -3013,6 +3035,15 @@ pub fn header_write_version_negotiation(out: &mut [u8], unused: u8, dcid: &[u8],
     }
 }
 
+/// Calls `lifecycle_choose_preferred` of the Vesper library `warp` (`vesper_warp_lifecycle_choose_preferred`).
+pub fn lifecycle_choose_preferred(has_v4: bool, has_v6: bool, current_is_v6: bool) -> u8 {
+    // SAFETY: `vesper_warp_lifecycle_choose_preferred` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_lifecycle_choose_preferred(has_v4 as i64, has_v6 as i64, current_is_v6 as i64) };
+    raw as u8
+}
+
 /// Calls `lifecycle_cids_active_local` of the Vesper library `warp` (`vesper_warp_lifecycle_cids_active_local`).
 pub fn lifecycle_cids_active_local(table_retired: bool, local_count: u64) -> u64 {
     // SAFETY: `vesper_warp_lifecycle_cids_active_local` has exactly this signature in the export ABI; every
@@ -3038,6 +3069,15 @@ pub fn lifecycle_cids_spare_peer(seqs: &[u64], active_peer_seq: u64) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(seqs, |view_seqs| unsafe { vesper_warp_lifecycle_cids_spare_peer(view_seqs, active_peer_seq as i64) });
     raw as u64
+}
+
+/// Calls `lifecycle_encode_addr` of the Vesper library `warp` (`vesper_warp_lifecycle_encode_addr`).
+pub fn lifecycle_encode_addr(family: u8, ip: &[u8], port: u64, dst: &mut [u8]) -> () {
+    // SAFETY: `vesper_warp_lifecycle_encode_addr` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(ip, |view_ip| vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_warp_lifecycle_encode_addr(family as i64, view_ip, port as i64, view_dst) }));
+    { let _ = raw; }
 }
 
 /// The errors `packet_short_plain` can raise, in status order.

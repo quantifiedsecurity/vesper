@@ -133,9 +133,14 @@ pub(crate) fn choose_preferred(
         .then(|| SocketAddr::V4(SocketAddrV4::new(pa.ipv4.into(), pa.ipv4_port)));
     let v6 = (pa.ipv6 != [0; IPV6_LEN] && pa.ipv6_port != 0)
         .then(|| SocketAddr::V6(SocketAddrV6::new(pa.ipv6.into(), pa.ipv6_port, 0, 0)));
-    match current {
-        Some(SocketAddr::V6(_)) => v6.or(v4),
-        _ => v4.or(v6),
+    match crate::ported::binding::lifecycle_choose_preferred(
+        v4.is_some(),
+        v6.is_some(),
+        matches!(current, Some(SocketAddr::V6(_))),
+    ) {
+        1 => v4,
+        2 => v6,
+        _ => None,
     }
 }
 
@@ -217,19 +222,22 @@ pub enum TokenError {
 /// The [`ADDR_LEN`] address bytes a token binds: family (4, 6 or 0 for none), the
 /// address and the port.
 pub(crate) fn encode_addr(addr: Option<PeerAddr>, out: &mut [u8; ADDR_LEN]) {
-    out.fill(0);
-    if let Some(a) = addr {
-        match a.ip() {
-            IpAddr::V4(ip) => {
-                out[ADDR_FAMILY] = ADDR_FAMILY_V4;
-                out[ADDR_IP..ADDR_IP + IPV4_LEN].copy_from_slice(&ip.octets());
-            }
-            IpAddr::V6(ip) => {
-                out[ADDR_FAMILY] = ADDR_FAMILY_V6;
-                out[ADDR_IP..ADDR_IP + IPV6_LEN].copy_from_slice(&ip.octets());
-            }
-        }
-        out[ADDR_PORT..ADDR_PORT + PORT_LEN].copy_from_slice(&a.port().to_be_bytes());
+    match addr {
+        None => crate::ported::binding::lifecycle_encode_addr(0, &[], 0, out),
+        Some(a) => match a.ip() {
+            IpAddr::V4(ip) => crate::ported::binding::lifecycle_encode_addr(
+                ADDR_FAMILY_V4,
+                &ip.octets(),
+                u64::from(a.port()),
+                out,
+            ),
+            IpAddr::V6(ip) => crate::ported::binding::lifecycle_encode_addr(
+                ADDR_FAMILY_V6,
+                &ip.octets(),
+                u64::from(a.port()),
+                out,
+            ),
+        },
     }
 }
 
@@ -643,5 +651,44 @@ mod tests {
             ),
             Err(TransportErrorCode::ConnectionIdLimitError.code())
         );
+
+        let v4_addr = SocketAddr::from(([192, 0, 2, 10], 4433));
+        let v6_addr = SocketAddr::from(([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1], 8443));
+        let mut buf_a = [0xffu8; ADDR_LEN];
+        encode_addr(None, &mut buf_a);
+        assert_eq!(buf_a, [0u8; ADDR_LEN]);
+        encode_addr(Some(v4_addr), &mut buf_a);
+        assert_eq!(buf_a[0], ADDR_FAMILY_V4);
+        assert_eq!(&buf_a[1..5], &[192, 0, 2, 10]);
+        assert_eq!(&buf_a[17..19], &4433u16.to_be_bytes());
+        encode_addr(Some(v6_addr), &mut buf_a);
+        assert_eq!(buf_a[0], ADDR_FAMILY_V6);
+        assert_eq!(&buf_a[17..19], &8443u16.to_be_bytes());
+
+        for &has_v4 in &[false, true] {
+            for &has_v6 in &[false, true] {
+                for &cur_v6 in &[false, true] {
+                    let expected = if cur_v6 {
+                        if has_v6 {
+                            2
+                        } else if has_v4 {
+                            1
+                        } else {
+                            0
+                        }
+                    } else if has_v4 {
+                        1
+                    } else if has_v6 {
+                        2
+                    } else {
+                        0
+                    };
+                    assert_eq!(
+                        crate::ported::binding::lifecycle_choose_preferred(has_v4, has_v6, cur_v6),
+                        expected
+                    );
+                }
+            }
+        }
     }
 }
