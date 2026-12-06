@@ -3015,6 +3015,71 @@ enum ForSource: _ {
     Slice = 2,
 }
 
+// Whether the array literal `iter` holds only string literals, which the
+// Rust checker's `for` rewrite selects by index instead of building the
+// array (`for_sequences::for_sequence`).
+fn static_text_items(in l: L, iter: Ex) -> bool {
+    if iter.kind != X_TUPLE || iter.n == 0 {
+        return false;
+    }
+    for i in 0..iter.n {
+        let item = l.ast.ex(l.ast.x(add(iter.a, i)));
+        if item.kind != X_LITERAL || item.a != Lit::String {
+            return false;
+        }
+    }
+    true
+}
+
+// `match $i { 0 => "a", 1 => "b", _ => "c" }` over the loop index `at`: each
+// arm binds the index to its pattern and gives its literal, the last arm
+// is the wildcard. Returns the join's value.
+fn select_static_text(inout l: L, iter: Ex, at: u32, text_ty: u32, pos: u64) -> u32 {
+    let join = new_block(inout l);
+    let result = fresh(inout l);
+    set_val(inout l, result, text_ty);
+    set_param(inout l, join, result);
+    let first_arm = l.blocks.len();
+    for i in 0..iter.n {
+        let arm_block = new_block(inout l);
+    }
+    let ops_start = l.operands.len();
+    put(inout l, w(at), Tag::Value);
+    put(inout l, iter.n, Tag::Raw);
+    for i in 0..iter.n {
+        static_text_pattern(inout l, i, inc(i) == iter.n, pos);
+        put(inout l, add(first_arm, i), Tag::Block);
+    }
+    set_term(inout l, l.cur_block, Term::Match, ops_start);
+    let unit_ty = l.ctx.types.unit;
+    for i in 0..iter.n {
+        l.cur_block = add(first_arm, i);
+        let bind_start = l.operands.len();
+        put(inout l, w(at), Tag::Value);
+        static_text_pattern(inout l, i, inc(i) == iter.n, pos);
+        let _bind = emit_at(inout l, Op::Bind, bind_start, pos, pos, unit_ty);
+        let item = expr(inout l, l.ast.x(add(iter.a, i)));
+        jump(inout l, l.cur_block, join, item);
+    }
+    l.cur_block = join;
+    result
+}
+
+// The pattern of one `select_static_text` arm: the integer `index`, or `_`
+// for the last.
+fn static_text_pattern(inout l: L, index: u64, last: bool, pos: u64) {
+    if last {
+        put(inout l, widen_u64(Pat::Wild), Tag::Raw);
+        put(inout l, pos, Tag::Raw);
+        put(inout l, pos, Tag::Raw);
+    } else {
+        put(inout l, widen_u64(Pat::Literal), Tag::Raw);
+        put(inout l, pos, Tag::Raw);
+        put(inout l, pos, Tag::Raw);
+        put_literal(inout l, Lit::Int, index, 0);
+    }
+}
+
 // `for pat in xs { body }` over a fixed array, a `ChunkSeq` or a `Slice`:
 // the index loop the Rust checker rewrites it to (src/loops/for_sequences.rs),
 // lowered directly. The length is read once before the first iteration and
@@ -3050,12 +3115,20 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
         return unit(inout l, ex.s0, ex.s1);
     };
     let elem_ty = default_type(inout l.ctx.types, l.ctx.types.arg(iter_ty, 0));
-    let index_ty = l.ctx.types.named0(l.ctx.world.k.u64_);
+    // An array of string literals is not built: the Rust checker selects
+    // the element by `match` on the loop index (`Plan::StaticText`), over an
+    // index and bound of the default integer type.
+    let static_text = source == ForSource::Array && static_text_items(in l, iter);
+    let index_ty = if static_text {
+        l.ctx.types.named0(l.ctx.world.k.i64_)
+    } else {
+        l.ctx.types.named0(l.ctx.world.k.u64_)
+    };
     let bool_ty = bool_type(inout l);
     let pos = iter.s0;
     let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let in_place = source != ForSource::Array && place(inout l, ex.b, inout path, false) != NONE32;
-    let seq_slot = if in_place {
+    let seq_slot = if in_place || static_text {
         NONE32
     } else {
         let value = expr(inout l, ex.b);
@@ -3117,6 +3190,17 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
         let latch = new_block(inout l);
         jump(inout l, l.cur_block, latch, NONE32);
         l.cur_block = latch;
+    } else if static_text {
+        let loop_id = fresh(inout l);
+        let loop_index = slot_name(inout l, "$slot", loop_id, NONE32, "_$for_i");
+        set_local(inout l, loop_index, index_ty);
+        bind_slot(inout l, loop_index, at, pos, pos, unit_ty);
+        let text = select_static_text(inout l, iter, at, elem_ty, pos);
+        for_body(inout l, ex, text, elem_ty, exit);
+        let _tail = unit(inout l, ex.s0, ex.s1);
+        let latch = new_block(inout l);
+        jump(inout l, l.cur_block, latch, NONE32);
+        l.cur_block = latch;
     } else if source == ForSource::Array {
         // The range loop the Rust checker rewrites an array loop to
         // (`for $i in 0..N { let pat = a[$i]; body; }`): the index is bound
@@ -3163,7 +3247,7 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
     let write_inst = emit_at(inout l, Op::Write, write_start, pos, pos, unit_ty);
     jump(inout l, l.cur_block, header, NONE32);
     l.cur_block = exit;
-    if source == ForSource::Array {
+    if source == ForSource::Array && !static_text {
         // A temporary array is bound by `{ let $for0 = [..]; for .. {} }`,
         // whose last statement leaves the block's unit.
         let mut temp_path: ChunkSeq[u32] = ChunkSeq::new[u32]();

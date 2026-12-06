@@ -1781,6 +1781,22 @@ fn check_sugar_effect_operation(
         let row = tc.types.mk_row(in effects, in args, 0);
         check_sugar_call_row(inout tc, e, row);
     }
+    // Like a generic function call, an effect operation records the effect's
+    // inferred generics at its span, so the inliner sees that the caller
+    // instantiates a generic callee through it.
+    let v0 = tc.pairs.len();
+    let mut vn: u64 = 0;
+    for gi in 0..generics.len() {
+        let gn = u32_at(in generics, gi);
+        let vty = inferred.get(gn);
+        if vty != NONE32 {
+            tc.pairs.push(Pair { name: gn, ty: vty });
+            vn = wrapping_add(vn, 1);
+        }
+    }
+    if vn > 0 {
+        tc.calls.push(CallRow { s0: e.s0, s1: e.s1, v0: v0, vn: vn });
+    }
     let result = substitute(inout tc.types, op.result, in inferred);
     record_span(inout tc, ce.s0, ce.s1, result);
     record_span(inout tc, e.s0, e.s1, result);
@@ -3389,6 +3405,15 @@ fn join_named_arms(inout tc: Tc, left: u32, right: u32) -> u32 {
     }
 }
 
+// Whether `ty` is `()` or the named `Unit`, the two spellings of the unit type.
+fn is_unit_form(in tc: Tc, ty: u32) -> bool {
+    if tc.types.arity(ty) != 0 {
+        return false;
+    }
+    let kind = tc.types.kind(ty);
+    kind == TyKind::Tuple || (kind == TyKind::Named && tc.types.name(ty) == tc.world.k.unit)
+}
+
 // Rust's `constrain_literals`: the integer literals of `eid` (through
 // tuples) take their kinds from `target`, the type their context settled.
 pub fn constrain_literals(inout tc: Tc, in a: Ast, eid: u64, target: u32) {
@@ -3409,6 +3434,20 @@ pub fn constrain_literals(inout tc: Tc, in a: Ast, eid: u64, target: u32) {
             if joined != actual {
                 retype_span(inout tc, e.s0, e.s1, joined);
             }
+        }
+    }
+    if !tc.lit_probe {
+        // A value typed `Unit` or `()` takes the other spelling its context
+        // settled on (`refine_annotation` of the compatible pair): a call
+        // of a `-> Unit` function in a `match` arm beside a `{}` arm is
+        // `()`, which the inliner's signature test tells apart.
+        let actual = span_ty(in tc, e.s0, e.s1);
+        if actual != NONE32
+            && actual != target
+            && is_unit_form(in tc, actual)
+            && is_unit_form(in tc, target)
+        {
+            retype_span(inout tc, e.s0, e.s1, target);
         }
     }
     if e.kind == X_TUPLE && e.n == 0 {
