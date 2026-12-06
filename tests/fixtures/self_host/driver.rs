@@ -316,15 +316,12 @@ pub(super) fn fixtures() -> Vec<PathBuf> {
             let path = entry.path();
             if path.is_dir() {
                 // Syntax the self-hosted parser does not have yet: `use` imports
-                // (lane F0, #873; follow-up #880) and slice intervals `p[a..b]`
-                // (lane F1, #874; follow-up #887, also used by the string fixtures of
-                // lane F2, #896). These fixtures and the @vesper-std packages (#897)
-                // join the corpus once packages/vesper-compiler parses them.
+                // (lane F0, #873; follow-up #880). These fixtures and the
+                // @vesper-std packages (#897) join the corpus once
+                // packages/vesper-compiler parses them.
                 // Each port's Loom package (`crates/<crate>/vesper`, port wave P1)
                 // imports with `use` too, so ports list it here, one line each.
                 if path.ends_with("tests/fixtures/packages")
-                    || path.ends_with("tests/fixtures/seq")
-                    || path.ends_with("tests/fixtures/strings")
                     || path.ends_with("packages/vesper-std")
                     // The front end v2 (#1129) is a package that imports
                     // with `use` (#880).
@@ -336,11 +333,7 @@ pub(super) fn fixtures() -> Vec<PathBuf> {
                     || path.ends_with("crates/vesper-quarry/vesper")
                     || path.ends_with("crates/vesper-port-build/vesper")
                     || path.ends_with("crates/vesper-beacon/vesper")
-                    // Self-hosting SH0 lane 6 (#1128): `p[a..b]` string intervals (#887).
-                    || path.ends_with("crates/vesper-span/vesper")
-                    || path.ends_with("crates/vesper-lean-syntax/vesper")
-                    // Self-hosting SH1 lane 1 (#1128): `use` (#880) and
-                    // `t[a..b]` intervals (#887).
+                    // Self-hosting SH1 lane 1 (#1128): `use` (#880).
                     || path.ends_with("crates/vesper-diagnostics/vesper")
                     // Port P1 lane 16 (#913): `use` (#880).
                     || path.ends_with("crates/vesper-loom-calculus/vesper")

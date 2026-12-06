@@ -326,7 +326,7 @@ fn parse_binary(
     let lhs = if k == minus_kind() || k == bang_kind() {
         parse_binary(parse_bump(q), prefix_precedence())
     } else {
-        parse_leave(parse_postfix(parse_primary(parse_enter(q))), q)
+        parse_leave(parse_postfix(parse_primary(parse_enter(q)), q.cur.start), q)
     };
     parse_leave(parse_binary_rest(lhs, min), p)
 }
@@ -360,15 +360,45 @@ fn parse_binary_rest(
 }
 
 // The operator loop of a postfix expression; each operator deepens it.
+// `base` is the offset of its primary, where an open interval's place starts.
 
 fn parse_postfix(
-    p: ParseCursor
+    p: ParseCursor,
+    base: i64
 ) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
     let k = parse_kind(p);
     if k == lparen_kind() || k == lbracket_kind() || k == dot_kind() || k == question_kind() {
-        parse_postfix_op(parse_enter(p), k)
+        parse_postfix_op(parse_enter(p), k, base)
     } else {
         p
+    }
+}
+
+// The index of `p[`, at the token after `[`: an expression or a slice
+// interval `a..b`, `a..`, `..b` or `..` (§2.2), as index_interval. An open
+// upper bound on an operand that is not a place path is reported at `]`.
+
+fn parse_index_interval(
+    p: ParseCursor,
+    base: i64,
+    bracket: i64
+) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+    let lo = if parse_at(p, dot_dot_kind()) {
+        p
+    } else {
+        parse_expr(p)
+    };
+    if !parse_at(lo, dot_dot_kind()) {
+        lo
+    } else {
+        let dots = parse_bump(lo);
+        if !parse_at(dots, rbracket_kind()) {
+            parse_expr(dots)
+        } else if interval_place(base, bracket) {
+            dots
+        } else {
+            syntax_issue(dots, open_interval_message())
+        }
     }
 }
 
@@ -377,10 +407,11 @@ fn parse_postfix(
 
 fn parse_postfix_op(
     p: ParseCursor,
-    k: i64
+    k: i64,
+    base: i64
 ) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
     if k == lparen_kind() {
-        parse_postfix(parse_expect(parse_args(parse_bump(p)), rparen_kind()))
+        parse_postfix(parse_expect(parse_args(parse_bump(p)), rparen_kind()), base)
     } else if k == lbracket_kind() {
         let one = parse_nth(p, 1);
         let named_row = one.kind == lower_kind() && parse_nth(p, 2).kind == colon_kind();
@@ -398,16 +429,28 @@ fn parse_postfix_op(
             } else {
                 q
             };
-            parse_postfix(parse_expect(parse_args(parse_expect(q, lparen_kind())), rparen_kind()))
+            parse_postfix(
+                parse_expect(parse_args(parse_expect(q, lparen_kind())), rparen_kind()),
+                base
+            )
         } else if one.kind == question_kind() {
-            parse_postfix(parse_expect(parse_expr(parse_bump(parse_bump(p))), rbracket_kind()))
+            parse_postfix(
+                parse_expect(parse_expr(parse_bump(parse_bump(p))), rbracket_kind()),
+                base
+            )
         } else {
-            parse_postfix(parse_expect(parse_expr(parse_bump(p)), rbracket_kind()))
+            parse_postfix(
+                parse_expect(
+                    parse_index_interval(parse_bump(p), base, p.cur.start),
+                    rbracket_kind()
+                ),
+                base
+            )
         }
     } else if k == dot_kind() {
-        parse_postfix(parse_lower(parse_bump(p)))
+        parse_postfix(parse_lower(parse_bump(p)), base)
     } else if k == question_kind() {
-        parse_postfix(parse_bump(p))
+        parse_postfix(parse_bump(p), base)
     } else {
         p
     }

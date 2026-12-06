@@ -415,7 +415,7 @@ fn binary(p: P, min: i64) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     let lhs = if k == minus_kind() || k == bang_kind() {
         binary(bump(q), prefix_precedence())
     } else {
-        leave(postfix(primary(enter(q))), q)
+        leave(postfix(primary(enter(q)), q.cur.start), q)
     };
     leave(binary_rest(lhs, min), p)
 }
@@ -446,12 +446,100 @@ fn binary_rest(p: P, min: i64) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
 }
 
 // The operator loop of a postfix expression; each operator deepens it.
-fn postfix(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
+// `base` is the offset of its primary, where an open interval's place starts.
+fn postfix(p: P, base: i64) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     let k = kind(p);
     if k == lparen_kind() || k == lbracket_kind() || k == dot_kind() || k == question_kind() {
-        postfix_op(enter(p), k)
+        postfix_op(enter(p), k, base)
     } else {
         p
+    }
+}
+
+// What place_path_end returns when no place path starts at an offset.
+fn no_place_path() -> i64 {
+    -1
+}
+
+// Whether a token may be a segment of a name path (`a`, `T`, `self`).
+fn path_segment(k: i64) -> bool {
+    k == lower_kind() || k == upper_kind() || k == self_kind()
+}
+
+// The end of the `::segment` repetitions after `pos`.
+fn qualified_end(pos: i64) -> i64 eff [Fail[Diag], Fail[ArithOverflow]] {
+    let sep = next_sig(pos);
+    let segment = next_sig(sep.end);
+    if sep.kind == colon_colon_kind() && path_segment(segment.kind) {
+        qualified_end(segment.end)
+    } else {
+        pos
+    }
+}
+
+// The end of the `.member` repetitions after `pos`.
+fn member_end(pos: i64) -> i64 eff [Fail[Diag], Fail[ArithOverflow]] {
+    let dot = next_sig(pos);
+    let member = next_sig(dot.end);
+    if dot.kind == dot_kind() && (member.kind == lower_kind() || member.kind == self_kind()) {
+        member_end(member.end)
+    } else {
+        pos
+    }
+}
+
+// The end of the place path at `pos`: a name, `(place)` or `place.member`,
+// the expressions `Parser::open_interval` can copy. no_place_path() if none.
+fn place_path_end(pos: i64) -> i64 eff [Fail[Diag], Fail[ArithOverflow]] {
+    let t = next_sig(pos);
+    let root = if t.kind == lparen_kind() {
+        let inner = place_path_end(t.end);
+        if inner == no_place_path() {
+            inner
+        } else {
+            let close = next_sig(inner);
+            if close.kind == rparen_kind() {
+                close.end
+            } else {
+                no_place_path()
+            }
+        }
+    } else if path_segment(t.kind) {
+        qualified_end(t.end)
+    } else {
+        no_place_path()
+    };
+    if root == no_place_path() {
+        root
+    } else {
+        member_end(root)
+    }
+}
+
+// Whether the operand from `base` to the `[` at `bracket` is a place path.
+// An interval without an upper bound (`s[a..]`, `s[..]`) reads `s.len()`,
+// so the seed rejects it on any other operand.
+fn interval_place(base: i64, bracket: i64) -> bool eff [Fail[Diag], Fail[ArithOverflow]] {
+    let end = place_path_end(base);
+    end != no_place_path() && next_sig(end).start == bracket
+}
+
+// The index of `p[`, at the token after `[`: an expression or a slice
+// interval `a..b`, `a..`, `..b` or `..` (§2.2). The seed's tree has the
+// bounds as sibling EXPR nodes around the `..` token.
+fn index_interval(p: P, base: i64, bracket: i64) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
+    let lo = if at(p, dot_dot_kind()) { p } else { expr(p) };
+    if !at(lo, dot_dot_kind()) {
+        lo
+    } else {
+        let dots = bump(lo);
+        if !at(dots, rbracket_kind()) {
+            expr(dots)
+        } else if interval_place(base, bracket) {
+            dots
+        } else {
+            fail_p(Diag::Expected(expr_node(), dots.cur.start))
+        }
     }
 }
 
@@ -494,9 +582,9 @@ fn bracket_member(after_open: i64) -> bool eff [Fail[Diag], Fail[ArithOverflow]]
     }
 }
 
-fn postfix_op(p: P, k: i64) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
+fn postfix_op(p: P, k: i64, base: i64) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     if k == lparen_kind() {
-        postfix(expect(args(bump(p)), rparen_kind()))
+        postfix(expect(args(bump(p)), rparen_kind()), base)
     } else if k == lbracket_kind() {
         let one = nth(p, 1);
         let named_row = one.kind == lower_kind() && nth(p, 2).kind == colon_kind();
@@ -514,16 +602,16 @@ fn postfix_op(p: P, k: i64) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
             } else {
                 q
             };
-            postfix(expect(args(expect(q, lparen_kind())), rparen_kind()))
+            postfix(expect(args(expect(q, lparen_kind())), rparen_kind()), base)
         } else if one.kind == question_kind() {
-            postfix(expect(expr(bump(bump(p))), rbracket_kind()))
+            postfix(expect(expr(bump(bump(p))), rbracket_kind()), base)
         } else {
-            postfix(expect(expr(bump(p)), rbracket_kind()))
+            postfix(expect(index_interval(bump(p), base, p.cur.start), rbracket_kind()), base)
         }
     } else if k == dot_kind() {
-        postfix(lower(bump(p)))
+        postfix(lower(bump(p)), base)
     } else if k == question_kind() {
-        postfix(bump(p))
+        postfix(bump(p), base)
     } else {
         p
     }

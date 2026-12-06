@@ -287,6 +287,28 @@ fn edge_cases_and_typed_errors() {
                 "fn f() { if let Some(mut x) = option { x = 42; x } else { 0 }; while let A { field: Some(mut x), .. } = value { x = 42; } }",
                 Expect::Seed,
             ),
+            // Slice intervals (#887): closed and open bounds, on places and
+            // on any operand when the upper bound is written.
+            (
+                "fn f(s: Slice[u8], a: u64, b: u64) { s[a..b]; s[a +% 1..b]; s[a..]; s[..b]; s[..]; }",
+                Expect::Seed,
+            ),
+            (
+                "fn f(w: W, a: u64) { w.s[a..]; (w.s)[..]; ((w).s)[a..]; T::s[..]; g()[a..a +% 1]; g()[..a]; s[a..][..1]; }",
+                Expect::Seed,
+            ),
+            (
+                "fn f(s: Slice[u8]) { s[0..1]; s[1..]; s[0x0..2]; }",
+                Expect::Seed,
+            ),
+            (
+                "fn f(a: u64) { g()[a..]; }",
+                Expect::ParseError(CODE_EXPECTED),
+            ),
+            (
+                "fn f(s: S) { s[0][..]; }",
+                Expect::ParseError(CODE_EXPECTED),
+            ),
             (
                 "fn f(a: u8, b: u8) -> u8 { a +% b *% 4 -% 1 }",
                 Expect::Seed,

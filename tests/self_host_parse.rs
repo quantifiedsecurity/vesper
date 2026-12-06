@@ -70,6 +70,8 @@ fn recovery_diagnostics_match_the_seed() {
             "fn f() { match 1 { -true => 0, -thing => 1, } }",
             "trait T { huh fn f(in self); type A mod copy; }",
             "fn f() -> String { \"\\q\" } fn g() -> u64 { 18446744073709551616 }",
+            // An open upper bound needs a place to read `len()` from (#887).
+            "fn f() { g()[1..]; } fn h(s: S) { (s,)[..]; s[0][..]; }",
         ] {
             let expected = parser::parse(source).diagnostics;
             assert!(!expected.is_empty(), "{source}");
@@ -354,6 +356,43 @@ fn stage1_entry_points_remain_standalone() {
             assert_eq!(
                 jit(&program, "lex_main"),
                 Outcome::Digest(seed_tokens(source).unwrap())
+            );
+        }
+    });
+}
+
+/// The five Stage 1 files parse slice intervals (#887) to the seed's tree,
+/// and fail where the seed reports an open bound on an operand that is not
+/// a place.
+#[test]
+fn stage1_parses_slice_intervals() {
+    on_big_stack(|| {
+        let legacy = FRONT_END
+            .iter()
+            .map(|path| std::fs::read_to_string(root().join(path)).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for source in [
+            "fn f(s: Slice[u8], a: u64) { s[a..a +% 1]; s[a..]; s[..a]; s[..]; (s).t[0..]; }",
+            "fn f(a: u64) { g()[a..a]; g()[..a]; }",
+        ] {
+            let program = program(&legacy, source.as_bytes());
+            let expected = Outcome::Digest(seed_cst(source).expect(source));
+            assert_eq!(evaluate(&program, "parse_main"), expected, "{source}");
+        }
+        for source in ["fn f(a: u64) { g()[a..]; }", "fn f(s: S) { s[0][..]; }"] {
+            assert!(seed_cst(source).is_none(), "the seed accepts {source}");
+            let program = program(&legacy, source.as_bytes());
+            let parsed = evaluate(&program, "parse_main");
+            assert!(
+                matches!(
+                    parsed,
+                    Outcome::Error {
+                        code: CODE_EXPECTED,
+                        ..
+                    }
+                ),
+                "{source}: {parsed:?}"
             );
         }
     });
