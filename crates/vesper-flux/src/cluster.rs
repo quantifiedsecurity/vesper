@@ -143,7 +143,9 @@ const BLOB_RESERVED: u16 = 0;
 const BLOB_FINGERPRINT_AT: usize = GLOBAL_MAGIC.len() + 2 * size_of::<u16>();
 const BLOB_HEAD_BYTES: usize = BLOB_FINGERPRINT_AT + DIGEST_BYTES;
 /// A global manifest's per-worker channel tag: no channel blob, or its id.
+#[cfg(test)]
 const CHANNEL_ABSENT: u8 = 0;
+#[cfg(test)]
 const CHANNEL_PRESENT: u8 = 1;
 /// A channel blob entry's kind: an input data part or an exchange shuffle.
 const PART_DATA: u8 = 0;
@@ -1193,37 +1195,27 @@ impl State<'_> {
         channel_workers: usize,
         decision: Option<(u64, usize)>,
     ) -> Result<ObjectId, Error> {
-        let workers = layout.workers;
-        let mut b = Vec::new();
-        b.extend_from_slice(GLOBAL_MAGIC);
-        b.extend_from_slice(&BLOB_VERSION.to_le_bytes());
-        b.extend_from_slice(&BLOB_RESERVED.to_le_bytes());
-        b.extend_from_slice(&self.base_fp);
-        b.extend_from_slice(&plan.fingerprint);
-        put_u32(&mut b, workers)?;
-        put_u32(&mut b, plan.columns.len())?;
-        for c in &plan.columns {
-            put_u32(&mut b, *c)?;
-        }
-        b.extend_from_slice(&after_epoch.to_le_bytes());
-        for (m, ch) in entries {
-            b.extend_from_slice(m.digest.as_bytes());
-            match ch {
-                Some(ch) => {
-                    b.push(CHANNEL_PRESENT);
-                    b.extend_from_slice(ch.digest.as_bytes());
-                }
-                None => b.push(CHANNEL_ABSENT),
-            }
-        }
-        b.extend_from_slice(&layout.owner);
-        put_u32(&mut b, channel_workers)?;
         let decisions: Vec<_> = self.decided.iter().copied().chain(decision).collect();
-        put_u32(&mut b, decisions.len())?;
-        for (after, w) in decisions {
-            b.extend_from_slice(&after.to_le_bytes());
-            put_u32(&mut b, w)?;
-        }
+        let raw_entries: Vec<([u8; DIGEST_BYTES], Option<[u8; DIGEST_BYTES]>)> = entries
+            .iter()
+            .map(|(m, ch)| {
+                (
+                    *m.digest.as_bytes(),
+                    ch.as_ref().map(|c| *c.digest.as_bytes()),
+                )
+            })
+            .collect();
+        let b = crate::port::cl_encode_global(
+            &self.base_fp,
+            &plan.fingerprint,
+            layout.workers,
+            &plan.columns,
+            after_epoch,
+            &raw_entries,
+            &layout.owner,
+            channel_workers,
+            &decisions,
+        )?;
         let id = self
             .store
             .put_blob(Domain::Artifact, &b)
@@ -1235,76 +1227,32 @@ impl State<'_> {
 
     fn read_global(&self, id: &ObjectId) -> Result<Global, Error> {
         let bytes = read_blob(self.store, id, self.cfg.checkpoint_limits.max_bytes)?;
-        let mut r = Bytes { b: &bytes, at: 0 };
-        if r.take(GLOBAL_MAGIC.len())? != GLOBAL_MAGIC
-            || r.take(size_of::<u16>())? != BLOB_VERSION.to_le_bytes()
-            || r.take(size_of::<u16>())? != BLOB_RESERVED.to_le_bytes()
-        {
-            return Err(Error::Checkpoint("global manifest version"));
-        }
-        if r.digest()? != self.base_fp {
-            return Err(Error::Checkpoint("global manifest identity"));
-        }
-        let plan_fp = r.digest()?;
-        let workers = r.usize32()?;
-        if workers == 0 || workers > MAX_WORKERS {
-            return Err(Error::Checkpoint("global manifest workers"));
-        }
-        let cols = r.usize32()?;
-        if cols != self.plan.circuit.inputs.len() {
-            return Err(Error::Checkpoint("global manifest columns"));
-        }
-        let mut columns = Vec::with_capacity(cols);
-        for _ in 0..cols {
-            columns.push(r.usize32()?);
-        }
-        let after_epoch = r.u64()?;
-        let mut entries = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            let m = blob_id(r.digest()?);
-            let ch = match r.u8()? {
-                CHANNEL_ABSENT => None,
-                CHANNEL_PRESENT => Some(blob_id(r.digest()?)),
-                _ => return Err(Error::Checkpoint("global manifest channel tag")),
-            };
-            entries.push((m, ch));
-        }
-        let mut owner = [0u8; BINS];
-        owner.copy_from_slice(r.take(BINS)?);
-        if owner.iter().any(|o| usize::from(*o) >= workers) {
-            return Err(Error::Checkpoint("global manifest bin owner"));
-        }
-        let channel_workers = r.usize32()?;
-        if channel_workers == 0 || channel_workers > MAX_WORKERS {
-            return Err(Error::Checkpoint("global manifest workers"));
-        }
-        let count = r.usize32()?;
-        if count > MAX_DECISIONS {
-            return Err(Error::Checkpoint("global manifest decisions"));
-        }
-        let mut decisions = Vec::with_capacity(count);
-        for _ in 0..count {
-            let after = r.u64()?;
-            let w = r.usize32()?;
-            if w == 0 || w > MAX_WORKERS {
-                return Err(Error::Checkpoint("global manifest decisions"));
-            }
-            decisions.push((after, w));
-        }
-        if r.at != bytes.len() {
-            return Err(Error::Checkpoint("trailing bytes"));
-        }
-        let layout = Layout { workers, owner };
+        let decoded = crate::port::cl_decode_global(
+            &bytes,
+            &self.base_fp,
+            self.plan.circuit.inputs.len(),
+            MAX_WORKERS,
+            MAX_DECISIONS,
+        )?;
+        let layout = Layout {
+            workers: decoded.workers,
+            owner: decoded.owner,
+        };
+        let entries = decoded
+            .entries
+            .into_iter()
+            .map(|(m, ch)| (blob_id(m), ch.map(blob_id)))
+            .collect();
         self.layouts.borrow_mut().insert(*id, layout.clone());
         Ok(Global {
-            plan_fp,
-            workers,
-            columns,
-            after_epoch,
+            plan_fp: decoded.plan_fp,
+            workers: decoded.workers,
+            columns: decoded.columns,
+            after_epoch: decoded.after_epoch,
             entries,
             layout,
-            channel_workers,
-            decisions,
+            channel_workers: decoded.channel_workers,
+            decisions: decoded.decisions,
         })
     }
 
@@ -3459,6 +3407,215 @@ mod tests {
                 read_set(&mut ra, 2, &mut la),
                 read_set_ref(&mut rb, 2, &mut lb)
             );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_global_ref(
+        base_fp: &[u8; DIGEST_BYTES],
+        plan_fp: &[u8; DIGEST_BYTES],
+        layout: &Layout,
+        columns: &[usize],
+        after_epoch: u64,
+        entries: &[(ObjectId, Option<ObjectId>)],
+        channel_workers: usize,
+        decisions: &[(u64, usize)],
+    ) -> Result<Vec<u8>, Error> {
+        let mut b = Vec::new();
+        b.extend_from_slice(GLOBAL_MAGIC);
+        b.extend_from_slice(&BLOB_VERSION.to_le_bytes());
+        b.extend_from_slice(&BLOB_RESERVED.to_le_bytes());
+        b.extend_from_slice(base_fp);
+        b.extend_from_slice(plan_fp);
+        put_u32(&mut b, layout.workers)?;
+        put_u32(&mut b, columns.len())?;
+        for c in columns {
+            put_u32(&mut b, *c)?;
+        }
+        b.extend_from_slice(&after_epoch.to_le_bytes());
+        for (m, ch) in entries {
+            b.extend_from_slice(m.digest.as_bytes());
+            match ch {
+                Some(ch) => {
+                    b.push(CHANNEL_PRESENT);
+                    b.extend_from_slice(ch.digest.as_bytes());
+                }
+                None => b.push(CHANNEL_ABSENT),
+            }
+        }
+        b.extend_from_slice(&layout.owner);
+        put_u32(&mut b, channel_workers)?;
+        put_u32(&mut b, decisions.len())?;
+        for &(after, w) in decisions {
+            b.extend_from_slice(&after.to_le_bytes());
+            put_u32(&mut b, w)?;
+        }
+        Ok(b)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn decode_global_ref(
+        bytes: &[u8],
+        base_fp: &[u8; DIGEST_BYTES],
+        expected_cols: usize,
+    ) -> Result<
+        (
+            [u8; DIGEST_BYTES],
+            usize,
+            Vec<usize>,
+            u64,
+            Vec<(ObjectId, Option<ObjectId>)>,
+            [u8; BINS],
+            usize,
+            Vec<(u64, usize)>,
+        ),
+        Error,
+    > {
+        let mut r = Bytes { b: bytes, at: 0 };
+        if r.take(GLOBAL_MAGIC.len())? != GLOBAL_MAGIC
+            || r.take(size_of::<u16>())? != BLOB_VERSION.to_le_bytes()
+            || r.take(size_of::<u16>())? != BLOB_RESERVED.to_le_bytes()
+        {
+            return Err(Error::Checkpoint("global manifest version"));
+        }
+        if r.digest()? != *base_fp {
+            return Err(Error::Checkpoint("global manifest identity"));
+        }
+        let plan_fp = r.digest()?;
+        let workers = r.usize32()?;
+        if workers == 0 || workers > MAX_WORKERS {
+            return Err(Error::Checkpoint("global manifest workers"));
+        }
+        let cols = r.usize32()?;
+        if cols != expected_cols {
+            return Err(Error::Checkpoint("global manifest columns"));
+        }
+        let mut columns = Vec::with_capacity(cols);
+        for _ in 0..cols {
+            columns.push(r.usize32()?);
+        }
+        let after_epoch = r.u64()?;
+        let mut entries = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let m = blob_id(r.digest()?);
+            let ch = match r.u8()? {
+                CHANNEL_ABSENT => None,
+                CHANNEL_PRESENT => Some(blob_id(r.digest()?)),
+                _ => return Err(Error::Checkpoint("global manifest channel tag")),
+            };
+            entries.push((m, ch));
+        }
+        let mut owner = [0u8; BINS];
+        owner.copy_from_slice(r.take(BINS)?);
+        if owner.iter().any(|o| usize::from(*o) >= workers) {
+            return Err(Error::Checkpoint("global manifest bin owner"));
+        }
+        let channel_workers = r.usize32()?;
+        if channel_workers == 0 || channel_workers > MAX_WORKERS {
+            return Err(Error::Checkpoint("global manifest workers"));
+        }
+        let count = r.usize32()?;
+        if count > MAX_DECISIONS {
+            return Err(Error::Checkpoint("global manifest decisions"));
+        }
+        let mut decisions = Vec::with_capacity(count);
+        for _ in 0..count {
+            let after = r.u64()?;
+            let w = r.usize32()?;
+            if w == 0 || w > MAX_WORKERS {
+                return Err(Error::Checkpoint("global manifest decisions"));
+            }
+            decisions.push((after, w));
+        }
+        if r.at != bytes.len() {
+            return Err(Error::Checkpoint("trailing bytes"));
+        }
+        Ok((
+            plan_fp,
+            workers,
+            columns,
+            after_epoch,
+            entries,
+            owner,
+            channel_workers,
+            decisions,
+        ))
+    }
+
+    #[test]
+    fn global_manifest_codecs_match_reference() {
+        let base_fp = [0x11u8; DIGEST_BYTES];
+        let plan_fp = [0x22u8; DIGEST_BYTES];
+        let layout = Layout::uniform(2);
+        let columns = [0usize, 1];
+        let entries = vec![
+            (
+                blob_id([0x33u8; DIGEST_BYTES]),
+                Some(blob_id([0x44u8; DIGEST_BYTES])),
+            ),
+            (blob_id([0x55u8; DIGEST_BYTES]), None),
+        ];
+        let decisions = vec![(5u64, 2usize), (10, 3)];
+        let raw_entries: Vec<([u8; DIGEST_BYTES], Option<[u8; DIGEST_BYTES]>)> = entries
+            .iter()
+            .map(|(m, ch)| {
+                (
+                    *m.digest.as_bytes(),
+                    ch.as_ref().map(|c| *c.digest.as_bytes()),
+                )
+            })
+            .collect();
+        let bytes = crate::port::cl_encode_global(
+            &base_fp,
+            &plan_fp,
+            layout.workers,
+            &columns,
+            12,
+            &raw_entries,
+            &layout.owner,
+            2,
+            &decisions,
+        )
+        .unwrap();
+        let ref_bytes = encode_global_ref(
+            &base_fp, &plan_fp, &layout, &columns, 12, &entries, 2, &decisions,
+        )
+        .unwrap();
+        assert_eq!(bytes, ref_bytes);
+
+        let dec =
+            crate::port::cl_decode_global(&bytes, &base_fp, 2, MAX_WORKERS, MAX_DECISIONS).unwrap();
+        let dec_entries: Vec<(ObjectId, Option<ObjectId>)> = dec
+            .entries
+            .into_iter()
+            .map(|(m, ch)| (blob_id(m), ch.map(blob_id)))
+            .collect();
+        let ref_dec = decode_global_ref(&bytes, &base_fp, 2).unwrap();
+        assert_eq!(
+            (
+                dec.plan_fp,
+                dec.workers,
+                dec.columns,
+                dec.after_epoch,
+                dec_entries,
+                dec.owner,
+                dec.channel_workers,
+                dec.decisions,
+            ),
+            ref_dec
+        );
+
+        let mut bad_ver = bytes.clone();
+        bad_ver[0] = b'X';
+        let mut bad_id = bytes.clone();
+        bad_id[12] ^= 1;
+        let mut bad_trailing = bytes.clone();
+        bad_trailing.push(0);
+        for bad in [bad_ver, bad_id, bad_trailing, bytes[..20].to_vec()] {
+            let a = crate::port::cl_decode_global(&bad, &base_fp, 2, MAX_WORKERS, MAX_DECISIONS)
+                .map(|_| ());
+            let b = decode_global_ref(&bad, &base_fp, 2).map(|_| ());
+            assert_eq!(a, b);
         }
     }
 }

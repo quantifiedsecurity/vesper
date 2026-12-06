@@ -178,6 +178,14 @@ pub enum ClErr {
     ChannelSchema,
     StateLimit,
     Noncanonical,
+    GlobalVersion,
+    GlobalIdentity,
+    GlobalWorkers,
+    GlobalColumns,
+    GlobalChannelTag,
+    GlobalBinOwner,
+    GlobalDecisions,
+    TrailingBytes,
 }
 
 impl Abi for ClErr {
@@ -205,6 +213,30 @@ impl Abi for ClErr {
             ClErr::Noncanonical => {
                 out[0] = 6;
             }
+            ClErr::GlobalVersion => {
+                out[0] = 7;
+            }
+            ClErr::GlobalIdentity => {
+                out[0] = 8;
+            }
+            ClErr::GlobalWorkers => {
+                out[0] = 9;
+            }
+            ClErr::GlobalColumns => {
+                out[0] = 10;
+            }
+            ClErr::GlobalChannelTag => {
+                out[0] = 11;
+            }
+            ClErr::GlobalBinOwner => {
+                out[0] = 12;
+            }
+            ClErr::GlobalDecisions => {
+                out[0] = 13;
+            }
+            ClErr::TrailingBytes => {
+                out[0] = 14;
+            }
         }
     }
     fn get(words: &[u64]) -> Self {
@@ -216,6 +248,14 @@ impl Abi for ClErr {
             4 => ClErr::ChannelSchema,
             5 => ClErr::StateLimit,
             6 => ClErr::Noncanonical,
+            7 => ClErr::GlobalVersion,
+            8 => ClErr::GlobalIdentity,
+            9 => ClErr::GlobalWorkers,
+            10 => ClErr::GlobalColumns,
+            11 => ClErr::GlobalChannelTag,
+            12 => ClErr::GlobalBinOwner,
+            13 => ClErr::GlobalDecisions,
+            14 => ClErr::TrailingBytes,
             tag => panic!("invalid ClErr tag {tag} from Vesper"),
         }
     }
@@ -733,7 +773,9 @@ unsafe extern "C" {
     fn vesper_flux_ci_assemble(nodes: *mut u64, n: i64, max_nodes: i64, max_depth: i64, fail: *mut u64) -> i64;
     fn vesper_flux_ci_plan(nodes: *mut u64, n: i64, inputs: *mut u64, cols: *mut u64, output: i64, max_nodes: i64, max_depth: i64, fail: *mut u64) -> i64;
     fn vesper_flux_cl_bin_of(key: i64) -> i64;
+    fn vesper_flux_cl_decode_global(bytes: *mut u64, expected_base_fp: *mut u64, expected_cols: i64, max_workers: i64, max_decisions: i64, fail: *mut u64) -> i64;
     fn vesper_flux_cl_decode_set(b: *mut u64, at: i64, width: i64, rows_left: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_cl_encode_global(base_fp: *mut u64, plan_fp: *mut u64, workers: i64, columns: *mut u64, after_epoch: i64, entry_m: *mut u64, entry_has_ch: *mut u64, entry_ch: *mut u64, owner: *mut u64, channel_workers: i64, decisions: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_cl_encode_set(width: i64, cells: *mut u64, count: i64, fail: *mut u64) -> i64;
     fn vesper_flux_cl_layout_uniform(workers: i64) -> i64;
     fn vesper_flux_cl_schedule_push(from_workers: i64, from_owner: *mut u64, has_last: i64, last_barrier: i64, after: i64, m: i64, per_step: i64, interval: i64, max_workers: i64, fail: *mut u64) -> i64;
@@ -932,6 +974,20 @@ pub fn cl_bin_of(key: i64) -> u64 {
     raw as u64
 }
 
+/// Calls `cl_decode_global` of the Vesper library `flux` (`vesper_flux_cl_decode_global`).
+pub fn cl_decode_global(bytes: &[u8], expected_base_fp: &[u8], expected_cols: u64, max_workers: u64, max_decisions: u64) -> Result<Vec<u64>, ClErr> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_cl_decode_global` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_slice(expected_base_fp, |view_expected_base_fp| unsafe { vesper_flux_cl_decode_global(view_bytes, view_expected_base_fp, expected_cols as i64, max_workers as i64, max_decisions as i64, fail.as_mut_ptr()) }));
+    match fail[0] {
+        0 => Ok(unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }),
+        1 => Err(<ClErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_cl_decode_global"),
+    }
+}
+
 /// Calls `cl_decode_set` of the Vesper library `flux` (`vesper_flux_cl_decode_set`).
 pub fn cl_decode_set(b: &[u8], at: u64, width: u64, rows_left: u64) -> Result<Vec<i64>, ClErr> {
     let mut fail = [0u64; 2];
@@ -943,6 +999,20 @@ pub fn cl_decode_set(b: &[u8], at: u64, width: u64, rows_left: u64) -> Result<Ve
         0 => Ok(unsafe { vesper_port_abi::seq_take::<i64>(RUNTIME, raw as u64) }),
         1 => Err(<ClErr as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_flux_cl_decode_set"),
+    }
+}
+
+/// Calls `cl_encode_global` of the Vesper library `flux` (`vesper_flux_cl_encode_global`).
+pub fn cl_encode_global(base_fp: &[u8], plan_fp: &[u8], workers: u64, columns: &[u64], after_epoch: u64, entry_m: &[u8], entry_has_ch: &[u8], entry_ch: &[u8], owner: &[u8], channel_workers: u64, decisions: &[u64]) -> Result<Vec<u8>, ClErr> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_cl_encode_global` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(base_fp, |view_base_fp| vesper_port_abi::with_slice(plan_fp, |view_plan_fp| vesper_port_abi::with_slice(columns, |view_columns| vesper_port_abi::with_slice(entry_m, |view_entry_m| vesper_port_abi::with_slice(entry_has_ch, |view_entry_has_ch| vesper_port_abi::with_slice(entry_ch, |view_entry_ch| vesper_port_abi::with_slice(owner, |view_owner| vesper_port_abi::with_slice(decisions, |view_decisions| unsafe { vesper_flux_cl_encode_global(view_base_fp, view_plan_fp, workers as i64, view_columns, after_epoch as i64, view_entry_m, view_entry_has_ch, view_entry_ch, view_owner, channel_workers as i64, view_decisions, fail.as_mut_ptr()) }))))))));
+    match fail[0] {
+        0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
+        1 => Err(<ClErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_cl_encode_global"),
     }
 }
 

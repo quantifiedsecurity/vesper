@@ -1,0 +1,283 @@
+// Module cluster_global of @vesper/flux: global manifest encoder/decoder (cluster.rs).
+use self::ClErr;
+
+const GLOBAL_MAGIC_LEN: u64 = 8;
+const U16_BYTES: u64 = 2;
+const U32_BYTES: u64 = 4;
+const U64_BYTES: u64 = 8;
+const DIGEST_BYTES: u64 = 32;
+const CLUSTER_BINS: u64 = 256;
+const BLOB_VERSION: u64 = 1;
+const BLOB_RESERVED: u64 = 0;
+const CHANNEL_ABSENT: u8 = 0;
+const CHANNEL_PRESENT: u8 = 1;
+const DECISION_STRIDE: u64 = 2;
+const HALF_SHIFT: u64 = 1;
+
+const BYTE_MASK: u64 = 255;
+const U16_MASK: u64 = 65535;
+const U32_MASK: u64 = 4294967295;
+const SHIFT_8: u64 = 8;
+const SHIFT_16: u64 = 16;
+const SHIFT_32: u64 = 32;
+
+fn put_u16(inout r#out: ChunkSeq[u8], v: u64) {
+    r#out.push(wrapping_u8(v & BYTE_MASK));
+    r#out.push(wrapping_u8((v >> SHIFT_8) & BYTE_MASK));
+}
+
+fn put_u32(inout r#out: ChunkSeq[u8], v: u64) {
+    put_u16(inout r#out, v & U16_MASK);
+    put_u16(inout r#out, (v >> SHIFT_16) & U16_MASK);
+}
+
+fn put_u64(inout r#out: ChunkSeq[u8], v: u64) {
+    put_u32(inout r#out, v & U32_MASK);
+    put_u32(inout r#out, v >> SHIFT_32);
+}
+
+fn byte_at(in s: Slice[u8], at: u64) -> u8 {
+    match s.try_get(at) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn u64_at(in s: Slice[u64], at: u64) -> u64 {
+    match s.try_get(at) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn le16(in s: Slice[u8], at: u64) -> u64 {
+    match s.try_read_u16_le(at) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    }
+}
+
+fn le32(in s: Slice[u8], at: u64) -> u64 {
+    match s.try_read_u32_le(at) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    }
+}
+
+fn le64(in s: Slice[u8], at: u64) -> u64 {
+    match s.try_read_u64_le(at) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn check_take(cursor: u64, n: u64, len: u64) -> u64 eff [Fail[ClErr]] {
+    let end = wrapping_add(cursor, n);
+    if end < cursor || end > len {
+        Fail::raise(ClErr::Truncated);
+    }
+    end
+}
+
+pub fn encode_global_manifest(
+    in base_fp: Slice[u8],
+    in plan_fp: Slice[u8],
+    workers: u64,
+    in columns: Slice[u64],
+    after_epoch: u64,
+    in entry_m: Slice[u8],
+    in entry_has_ch: Slice[u8],
+    in entry_ch: Slice[u8],
+    in owner: Slice[u8],
+    channel_workers: u64,
+    in decisions: Slice[u64]
+) -> ChunkSeq[u8] eff [Fail[ClErr]] {
+    let cols = columns.len();
+    let dec_count = decisions.len() >> HALF_SHIFT;
+    if workers > U32_MASK || cols > U32_MASK || channel_workers > U32_MASK || dec_count > U32_MASK {
+        Fail::raise(ClErr::Overflow);
+    }
+    let mut r#out = ChunkSeq::with_capacity[u8](wrapping_add(
+        CLUSTER_BINS,
+        wrapping_mul(workers, DIGEST_BYTES)
+    ));
+    r#out.extend(in "VFLUXGM3".as_bytes());
+    put_u16(inout r#out, BLOB_VERSION);
+    put_u16(inout r#out, BLOB_RESERVED);
+    for i in 0..DIGEST_BYTES {
+        r#out.push(byte_at(in base_fp, i));
+    }
+    for i in 0..DIGEST_BYTES {
+        r#out.push(byte_at(in plan_fp, i));
+    }
+    put_u32(inout r#out, workers);
+    put_u32(inout r#out, cols);
+    for i in 0..cols {
+        let c = u64_at(in columns, i);
+        if c > U32_MASK {
+            Fail::raise(ClErr::Overflow);
+        }
+        put_u32(inout r#out, c);
+    }
+    put_u64(inout r#out, after_epoch);
+    for w in 0..workers {
+        let base = wrapping_mul(w, DIGEST_BYTES);
+        for i in 0..DIGEST_BYTES {
+            r#out.push(byte_at(in entry_m, wrapping_add(base, i)));
+        }
+        if byte_at(in entry_has_ch, w) != 0 {
+            r#out.push(CHANNEL_PRESENT);
+            for i in 0..DIGEST_BYTES {
+                r#out.push(byte_at(in entry_ch, wrapping_add(base, i)));
+            }
+        } else {
+            r#out.push(CHANNEL_ABSENT);
+        }
+    }
+    for i in 0..CLUSTER_BINS {
+        r#out.push(byte_at(in owner, i));
+    }
+    put_u32(inout r#out, channel_workers);
+    put_u32(inout r#out, dec_count);
+    for i in 0..dec_count {
+        let base = wrapping_mul(i, DECISION_STRIDE);
+        let after = u64_at(in decisions, base);
+        let w = u64_at(in decisions, wrapping_add(base, 1));
+        if w > U32_MASK {
+            Fail::raise(ClErr::Overflow);
+        }
+        put_u64(inout r#out, after);
+        put_u32(inout r#out, w);
+    }
+    r#out
+}
+
+pub fn decode_global_manifest(
+    in bytes: Slice[u8],
+    in expected_base_fp: Slice[u8],
+    expected_cols: u64,
+    max_workers: u64,
+    max_decisions: u64
+) -> ChunkSeq[u64] eff [Fail[ClErr]] {
+    let blen = bytes.len();
+    let mut at: u64 = 0;
+    let magic = "VFLUXGM3".as_bytes();
+    let magic_end = check_take(at, GLOBAL_MAGIC_LEN, blen);
+    let mut magic_ok = true;
+    for i in 0..GLOBAL_MAGIC_LEN {
+        if byte_at(in bytes, wrapping_add(at, i)) != byte_at(in magic, i) {
+            magic_ok = false;
+        }
+    }
+    at = magic_end;
+    let ver_at = at;
+    at = check_take(at, U16_BYTES, blen);
+    let res_at = at;
+    at = check_take(at, U16_BYTES, blen);
+    if !magic_ok
+        || le16(in bytes, ver_at) != BLOB_VERSION
+        || le16(in bytes, res_at) != BLOB_RESERVED
+    {
+        Fail::raise(ClErr::GlobalVersion);
+    }
+    let base_at = at;
+    at = check_take(at, DIGEST_BYTES, blen);
+    for i in 0..DIGEST_BYTES {
+        if byte_at(in bytes, wrapping_add(base_at, i)) != byte_at(in expected_base_fp, i) {
+            Fail::raise(ClErr::GlobalIdentity);
+        }
+    }
+    let plan_fp_at = at;
+    at = check_take(at, DIGEST_BYTES, blen);
+    let workers_at = at;
+    at = check_take(at, U32_BYTES, blen);
+    let workers = le32(in bytes, workers_at);
+    if workers == 0 || workers > max_workers {
+        Fail::raise(ClErr::GlobalWorkers);
+    }
+    let cols_at = at;
+    at = check_take(at, U32_BYTES, blen);
+    let cols = le32(in bytes, cols_at);
+    if cols != expected_cols {
+        Fail::raise(ClErr::GlobalColumns);
+    }
+    let mut col_vals = ChunkSeq::with_capacity[u64](cols);
+    for _ in 0..cols {
+        let c_at = at;
+        at = check_take(at, U32_BYTES, blen);
+        col_vals.push(le32(in bytes, c_at));
+    }
+    let epoch_at = at;
+    at = check_take(at, U64_BYTES, blen);
+    let after_epoch = le64(in bytes, epoch_at);
+    let mut entry_words = ChunkSeq::with_capacity[u64](wrapping_mul(workers, 3));
+    for _ in 0..workers {
+        let m_at = at;
+        at = check_take(at, DIGEST_BYTES, blen);
+        let tag_at = at;
+        at = check_take(at, 1, blen);
+        let tag = byte_at(in bytes, tag_at);
+        entry_words.push(m_at);
+        if tag == CHANNEL_ABSENT {
+            entry_words.push(0);
+            entry_words.push(0);
+        } else if tag == CHANNEL_PRESENT {
+            let ch_at = at;
+            at = check_take(at, DIGEST_BYTES, blen);
+            entry_words.push(1);
+            entry_words.push(ch_at);
+        } else {
+            Fail::raise(ClErr::GlobalChannelTag);
+        }
+    }
+    let owner_at = at;
+    at = check_take(at, CLUSTER_BINS, blen);
+    for i in 0..CLUSTER_BINS {
+        if widen_u64(byte_at(in bytes, wrapping_add(owner_at, i))) >= workers {
+            Fail::raise(ClErr::GlobalBinOwner);
+        }
+    }
+    let cw_at = at;
+    at = check_take(at, U32_BYTES, blen);
+    let channel_workers = le32(in bytes, cw_at);
+    if channel_workers == 0 || channel_workers > max_workers {
+        Fail::raise(ClErr::GlobalWorkers);
+    }
+    let dc_at = at;
+    at = check_take(at, U32_BYTES, blen);
+    let count = le32(in bytes, dc_at);
+    if count > max_decisions {
+        Fail::raise(ClErr::GlobalDecisions);
+    }
+    let mut dec_words = ChunkSeq::with_capacity[u64](wrapping_mul(count, DECISION_STRIDE));
+    for _ in 0..count {
+        let da_at = at;
+        at = check_take(at, U64_BYTES, blen);
+        let dw_at = at;
+        at = check_take(at, U32_BYTES, blen);
+        let w = le32(in bytes, dw_at);
+        if w == 0 || w > max_workers {
+            Fail::raise(ClErr::GlobalDecisions);
+        }
+        dec_words.push(le64(in bytes, da_at));
+        dec_words.push(w);
+    }
+    if at != blen {
+        Fail::raise(ClErr::TrailingBytes);
+    }
+    let mut r#out = ChunkSeq::with_capacity[u64](wrapping_add(
+        wrapping_add(7, cols),
+        wrapping_add(entry_words.len(), dec_words.len())
+    ));
+    r#out.push(plan_fp_at);
+    r#out.push(workers);
+    r#out.push(cols);
+    r#out.push(after_epoch);
+    r#out.push(owner_at);
+    r#out.push(channel_workers);
+    r#out.push(count);
+    r#out.extend(in col_vals.as_slice());
+    r#out.extend(in entry_words.as_slice());
+    r#out.extend(in dec_words.as_slice());
+    r#out
+}

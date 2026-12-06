@@ -925,6 +925,14 @@ fn cl_error(e: ClErr) -> Error {
         ClErr::ChannelSchema => Error::Checkpoint("channel schema"),
         ClErr::StateLimit => Error::Limit("checkpoint state"),
         ClErr::Noncanonical => Error::Checkpoint("noncanonical rows"),
+        ClErr::GlobalVersion => Error::Checkpoint("global manifest version"),
+        ClErr::GlobalIdentity => Error::Checkpoint("global manifest identity"),
+        ClErr::GlobalWorkers => Error::Checkpoint("global manifest workers"),
+        ClErr::GlobalColumns => Error::Checkpoint("global manifest columns"),
+        ClErr::GlobalChannelTag => Error::Checkpoint("global manifest channel tag"),
+        ClErr::GlobalBinOwner => Error::Checkpoint("global manifest bin owner"),
+        ClErr::GlobalDecisions => Error::Checkpoint("global manifest decisions"),
+        ClErr::TrailingBytes => Error::Checkpoint("trailing bytes"),
     }
 }
 
@@ -984,4 +992,154 @@ pub(crate) fn cl_decode_set(
     *at = new_at;
     *rows_left = new_left;
     Ok(ZSet::from_cells(width, words[DECODE_HEAD..].to_vec()))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cl_encode_global(
+    base_fp: &[u8; DIGEST_BYTES],
+    plan_fp: &[u8; DIGEST_BYTES],
+    workers: usize,
+    columns: &[usize],
+    after_epoch: u64,
+    entries: &[([u8; DIGEST_BYTES], Option<[u8; DIGEST_BYTES]>)],
+    owner: &[u8; crate::BINS],
+    channel_workers: usize,
+    decisions: &[(u64, usize)],
+) -> Result<Vec<u8>, Error> {
+    let cols: Vec<u64> = columns.iter().map(|c| w(*c)).collect();
+    let mut entry_m = Vec::with_capacity(entries.len() * DIGEST_BYTES);
+    let mut entry_has_ch = Vec::with_capacity(entries.len());
+    let mut entry_ch = Vec::with_capacity(entries.len() * DIGEST_BYTES);
+    for (m, ch) in entries {
+        entry_m.extend_from_slice(m);
+        match ch {
+            Some(ch) => {
+                entry_has_ch.push(1);
+                entry_ch.extend_from_slice(ch);
+            }
+            None => {
+                entry_has_ch.push(0);
+                entry_ch.extend_from_slice(&[0u8; DIGEST_BYTES]);
+            }
+        }
+    }
+    let mut dec_words = Vec::with_capacity(decisions.len() * 2);
+    for &(after, workers_count) in decisions {
+        dec_words.push(after);
+        dec_words.push(w(workers_count));
+    }
+    binding::cl_encode_global(
+        base_fp,
+        plan_fp,
+        w(workers),
+        &cols,
+        after_epoch,
+        &entry_m,
+        &entry_has_ch,
+        &entry_ch,
+        owner,
+        w(channel_workers),
+        &dec_words,
+    )
+    .map_err(cl_error)
+}
+
+pub(crate) struct DecodedGlobal {
+    pub(crate) plan_fp: [u8; DIGEST_BYTES],
+    pub(crate) workers: usize,
+    pub(crate) columns: Vec<usize>,
+    pub(crate) after_epoch: u64,
+    pub(crate) entries: Vec<([u8; DIGEST_BYTES], Option<[u8; DIGEST_BYTES]>)>,
+    pub(crate) owner: [u8; crate::BINS],
+    pub(crate) channel_workers: usize,
+    pub(crate) decisions: Vec<(u64, usize)>,
+}
+
+pub(crate) fn cl_decode_global(
+    bytes: &[u8],
+    expected_base_fp: &[u8; DIGEST_BYTES],
+    expected_cols: usize,
+    max_workers: usize,
+    max_decisions: usize,
+) -> Result<DecodedGlobal, Error> {
+    const HEAD_WORDS: usize = 7;
+    const ENTRY_STRIDE: usize = 3;
+    const IDX_PLAN_FP: usize = 0;
+    const IDX_WORKERS: usize = 1;
+    const IDX_COLS: usize = 2;
+    const IDX_AFTER: usize = 3;
+    const IDX_OWNER: usize = 4;
+    const IDX_CHAN_WORKERS: usize = 5;
+    const IDX_DEC_COUNT: usize = 6;
+
+    let words = binding::cl_decode_global(
+        bytes,
+        expected_base_fp,
+        w(expected_cols),
+        w(max_workers),
+        w(max_decisions),
+    )
+    .map_err(cl_error)?;
+
+    let plan_fp_at = words[IDX_PLAN_FP] as usize;
+    let workers = words[IDX_WORKERS] as usize;
+    let cols = words[IDX_COLS] as usize;
+    let after_epoch = words[IDX_AFTER];
+    let owner_at = words[IDX_OWNER] as usize;
+    let channel_workers = words[IDX_CHAN_WORKERS] as usize;
+    let count = words[IDX_DEC_COUNT] as usize;
+
+    let plan_fp: [u8; DIGEST_BYTES] = bytes[plan_fp_at..plan_fp_at + DIGEST_BYTES]
+        .try_into()
+        .map_err(|_| Error::Overflow)?;
+    let mut owner = [0u8; crate::BINS];
+    owner.copy_from_slice(&bytes[owner_at..owner_at + crate::BINS]);
+
+    let col_start = HEAD_WORDS;
+    let entry_start = col_start + cols;
+    let dec_start = entry_start + workers * ENTRY_STRIDE;
+
+    let columns: Vec<usize> = words[col_start..entry_start]
+        .iter()
+        .map(|&c| usize::try_from(c).map_err(|_| Error::Overflow))
+        .collect::<Result<_, _>>()?;
+
+    let mut entries = Vec::with_capacity(workers);
+    for i in 0..workers {
+        let base = entry_start + i * ENTRY_STRIDE;
+        let m_at = words[base] as usize;
+        let has_ch = words[base + 1] != 0;
+        let ch_at = words[base + 2] as usize;
+        let m: [u8; DIGEST_BYTES] = bytes[m_at..m_at + DIGEST_BYTES]
+            .try_into()
+            .map_err(|_| Error::Overflow)?;
+        let ch = if has_ch {
+            let ch_digest: [u8; DIGEST_BYTES] = bytes[ch_at..ch_at + DIGEST_BYTES]
+                .try_into()
+                .map_err(|_| Error::Overflow)?;
+            Some(ch_digest)
+        } else {
+            None
+        };
+        entries.push((m, ch));
+    }
+
+    let mut decisions = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = dec_start + i * 2;
+        let after = words[base];
+        let w_val = usize::try_from(words[base + 1]).map_err(|_| Error::Overflow)?;
+        decisions.push((after, w_val));
+    }
+
+    Ok(DecodedGlobal {
+        plan_fp,
+        workers,
+        columns,
+        after_epoch,
+        entries,
+        owner,
+        channel_workers,
+        decisions,
+    })
 }
