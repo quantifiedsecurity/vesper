@@ -253,7 +253,6 @@ fn leaves_to_walk(world: &vesper::check::World, function: &str) -> bool {
         vesper::lean::visit_exprs(body, &mut |e| {
             found |= match &e.kind {
                 ExprKind::Handle { .. } => true,
-                ExprKind::Binary(op, ..) => op == SATURATING_MULTIPLY,
                 ExprKind::Call { args, .. } => borrows_inout_projection(args),
                 _ => false,
             };
@@ -287,9 +286,6 @@ fn borrows_inout_projection(args: &[vesper::ast::Arg]) -> bool {
 
 // The prefix of a generator's frame type, whose methods carry it.
 const GENERATOR_FRAME_PREFIX: &str = "_generator_frame_";
-
-// The saturating multiply operator.
-const SATURATING_MULTIPLY: &str = "*|";
 
 /// The `body` hook of `vesper::codegen_swap` from `modules/codegen_scalar`
 /// (#2094): a function the walk lends whole (a plain scalar frame) is
