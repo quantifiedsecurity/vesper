@@ -5,6 +5,7 @@ mod checkpoint;
 #[cfg(test)]
 #[path = "circuit_differential.rs"]
 mod differential_tests;
+#[cfg(any(test, feature = "abba-reference"))]
 #[path = "circuit_reference.rs"]
 mod reference;
 pub use cdc::{CdcHeader, CdcPolicy, Ingested, SourceBinding, WeightPolicy};
@@ -390,19 +391,14 @@ pub struct Circuit {
 }
 impl Circuit {
     /// Differentiate an append-only node list (shared by the builder and the
-    /// cluster planner). The Rust planner is the default until the Vesper
-    /// one (`circuit.ves`) clears the flip gate (feature `vesper-planner`).
+    /// cluster planner), using the Vesper planner (`circuit.ves`).
     fn assemble(
         nodes: Vec<Node>,
         inputs: Vec<usize>,
         output: usize,
         limits: Limits,
     ) -> Result<Self, Error> {
-        if cfg!(feature = "vesper-planner") {
-            Self::assemble_vesper(nodes, inputs, output, limits)
-        } else {
-            Self::assemble_ref(nodes, inputs, output, limits)
-        }
+        Self::assemble_vesper(nodes, inputs, output, limits)
     }
 
     /// `assemble` in Vesper (`circuit.ves`).
@@ -449,13 +445,9 @@ impl Circuit {
     /// per input): propagate partition keys and insert an [`Op::Exchange`]
     /// before every join input whose key is not its join key. Returns the
     /// planned circuit and every planned node's partition key (`None` when
-    /// rows are not placed by any column). Rust by default, like `assemble`.
+    /// rows are not placed by any column).
     pub(crate) fn plan(&self, cols: &[usize]) -> Result<(Circuit, Vec<Option<usize>>), Error> {
-        if cfg!(feature = "vesper-planner") {
-            self.plan_vesper(cols)
-        } else {
-            self.plan_ref(cols)
-        }
+        self.plan_vesper(cols)
     }
 
     /// `plan` in Vesper (`circuit.ves`).
@@ -795,7 +787,8 @@ const BENCH_LCG_SHIFT: u32 = 33;
 
 /// `rounds` rounds of differentiating and cluster-planning one large seeded
 /// circuit (the ABBA benchmark's `circuit_plan` workload); a digest of the
-/// results. The planner is Rust unless the `vesper-planner` feature is on.
+/// results. Uses the Vesper planner by default, or the Rust reference under
+/// `abba-reference`.
 #[doc(hidden)]
 pub fn circuit_plan_rounds(rounds: u64) -> u64 {
     let limits = Limits {
@@ -845,18 +838,18 @@ pub fn circuit_plan_rounds(rounds: u64) -> u64 {
     let mut h: u64 = 0;
     let mut mix = |x: u64| h = (h ^ x).wrapping_mul(crate::FNV_PRIME);
     for round in 0..rounds {
-        #[cfg(feature = "vesper-planner")]
+        #[cfg(not(feature = "abba-reference"))]
         let c = Circuit::assemble(nodes.clone(), inputs.clone(), output, limits);
-        #[cfg(not(feature = "vesper-planner"))]
+        #[cfg(feature = "abba-reference")]
         let c = Circuit::assemble_ref(nodes.clone(), inputs.clone(), output, limits);
         let Ok(c) = c else {
             mix(u64::MAX);
             continue;
         };
         let cols: Vec<usize> = inputs.iter().map(|w| (round as usize) % *w).collect();
-        #[cfg(feature = "vesper-planner")]
+        #[cfg(not(feature = "abba-reference"))]
         let planned = c.plan(&cols);
-        #[cfg(not(feature = "vesper-planner"))]
+        #[cfg(feature = "abba-reference")]
         let planned = c.plan_ref(&cols);
         mix(c.diff.len() as u64);
         mix(c.delta.iter().map(|d| *d as u64).sum());

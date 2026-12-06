@@ -27,7 +27,6 @@ fn emit(diff: &mut Vec<DNode>, op: DOp, limits: Limits) -> Result<usize, Error> 
 impl Circuit {
     /// Differentiate an append-only node list (shared by the builder and the
     /// cluster planner).
-    #[cfg_attr(feature = "vesper-planner", allow(dead_code))]
     pub(super) fn assemble_ref(
         nodes: Vec<Node>,
         inputs: Vec<usize>,
@@ -115,7 +114,6 @@ impl Circuit {
     /// per input): propagate partition keys and insert an [`Op::Exchange`]
     /// before every join input whose key is not its join key. Returns the
     /// planned circuit and every planned node's partition key.
-    #[cfg_attr(feature = "vesper-planner", allow(dead_code))]
     pub(super) fn plan_ref(&self, cols: &[usize]) -> Result<(Circuit, Vec<Option<usize>>), Error> {
         if cols.len() != self.inputs.len() {
             return Err(Error::Partition("partition column count"));
