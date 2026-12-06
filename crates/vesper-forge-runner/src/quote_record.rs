@@ -205,16 +205,19 @@ impl RawRecord {
         bound(stdout, max_stdio, q::Resource::Record)?;
         bound(stderr, max_stdio, q::Resource::Record)?;
         // An input slot is the smallest item.
-        let minimum = items
-            .checked_mul(INPUT_SLOT_ITEM_BYTES)
-            .and_then(|n| {
-                diagnostics
-                    .checked_mul(DIAGNOSTIC_FIXED_BYTES)
-                    .and_then(|d| n.checked_add(d))
-            })
-            .and_then(|n| n.checked_add(stdout))
-            .and_then(|n| n.checked_add(stderr))
-            .ok_or(Error::Length)?;
+        let mut min_out = [0u64; 1];
+        if !crate::ported::binding::forge_quote_decode_min_bytes(
+            INPUT_SLOT_ITEM_BYTES as u64,
+            DIAGNOSTIC_FIXED_BYTES as u64,
+            items as u64,
+            diagnostics as u64,
+            stdout as u64,
+            stderr as u64,
+            &mut min_out,
+        ) {
+            return Err(Error::Length);
+        }
+        let minimum = usize::try_from(min_out[0]).map_err(|_| Error::Length)?;
         if minimum > r.remaining() {
             return Err(Error::Truncated);
         }
@@ -469,10 +472,10 @@ fn read_item<'a>(r: &mut Reader<'a>) -> Result<BorrowedItem<'a>, Error> {
     }
 }
 fn read_diagnostic<'a>(r: &mut Reader<'a>) -> Result<(Severity, Option<Span>, &'a str), Error> {
-    let severity = match r.u8()? {
-        ERROR_SEVERITY_TAG => Severity::Error,
-        WARNING_SEVERITY_TAG => Severity::Warning,
-        NOTE_SEVERITY_TAG => Severity::Note,
+    let severity = match crate::ported::binding::forge_tag_severity_id(r.u8()?) {
+        0 => Severity::Error,
+        1 => Severity::Warning,
+        2 => Severity::Note,
         _ => return Err(Error::Tag),
     };
     let span = r.span()?;
@@ -494,19 +497,17 @@ pub(crate) fn kind(k: TokenKind) -> (u8, u8) {
     }
 }
 fn unkind(k: u8, d: u8) -> Result<TokenKind, Error> {
-    let delim = match d {
-        PAREN_TAG => Delimiter::Paren,
-        BRACKET_TAG => Delimiter::Bracket,
-        BRACE_TAG => Delimiter::Brace,
-        _ => return Err(Error::Tag),
-    };
-    Ok(match k {
-        IDENT_TAG if d == NO_DELIMITER => TokenKind::Ident,
-        PUNCT_TAG if d == NO_DELIMITER => TokenKind::Punct,
-        INT_LITERAL_TAG if d == NO_DELIMITER => TokenKind::IntLiteral,
-        STRING_LITERAL_TAG if d == NO_DELIMITER => TokenKind::StringLiteral,
-        OPEN_TAG => TokenKind::Open(delim),
-        CLOSE_TAG => TokenKind::Close(delim),
-        _ => return Err(Error::Tag),
-    })
+    match crate::ported::binding::forge_tag_kind_id(k, d) {
+        0 => Ok(TokenKind::Ident),
+        1 => Ok(TokenKind::Punct),
+        2 => Ok(TokenKind::IntLiteral),
+        3 => Ok(TokenKind::StringLiteral),
+        4 => Ok(TokenKind::Open(Delimiter::Paren)),
+        5 => Ok(TokenKind::Open(Delimiter::Bracket)),
+        6 => Ok(TokenKind::Open(Delimiter::Brace)),
+        7 => Ok(TokenKind::Close(Delimiter::Paren)),
+        8 => Ok(TokenKind::Close(Delimiter::Bracket)),
+        9 => Ok(TokenKind::Close(Delimiter::Brace)),
+        _ => Err(Error::Tag),
+    }
 }

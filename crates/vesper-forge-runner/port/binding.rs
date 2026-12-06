@@ -23,6 +23,7 @@ unsafe extern "C" {
     fn vesper_forge_runner_box_new(size: i64) -> i64;
     fn vesper_forge_runner_forge_entry_valid(entry: *mut u64, max_entry_bytes: i64) -> i64;
     fn vesper_forge_runner_forge_guest_path_ok(path: *mut u64) -> i64;
+    fn vesper_forge_runner_forge_quote_decode_min_bytes(input_slot_bytes: i64, diag_fixed_bytes: i64, items: i64, diagnostics: i64, stdout: i64, stderr: i64, out_min: *mut u64) -> i64;
     fn vesper_forge_runner_forge_quote_invocation_budget_ok(len: i64, max_invocation_bytes: i64, max_work: i64) -> i64;
     fn vesper_forge_runner_forge_quote_preflight_work(bytes: i64, nodes: i64, max_work: i64) -> i64;
     fn vesper_forge_runner_forge_record_encoded_len(header_bytes: i64, token_bytes: i64, diag_bytes: i64, scope_bytes: i64, n_tokens: i64, n_diags: i64, n_scopes: i64, text_bytes: i64, stdout_bytes: i64, stderr_bytes: i64) -> i64;
@@ -61,6 +62,15 @@ pub fn forge_guest_path_ok(path: &str) -> u8 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_str(path, |view_path| unsafe { vesper_forge_runner_forge_guest_path_ok(view_path) });
     raw as u8
+}
+
+/// Calls `forge_quote_decode_min_bytes` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_quote_decode_min_bytes`).
+pub fn forge_quote_decode_min_bytes(input_slot_bytes: u64, diag_fixed_bytes: u64, items: u64, diagnostics: u64, stdout: u64, stderr: u64, out_min: &mut [u64]) -> bool {
+    // SAFETY: `vesper_forge_runner_forge_quote_decode_min_bytes` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(out_min, |view_out_min| unsafe { vesper_forge_runner_forge_quote_decode_min_bytes(input_slot_bytes as i64, diag_fixed_bytes as i64, items as i64, diagnostics as i64, stdout as i64, stderr as i64, view_out_min) });
+    raw != 0
 }
 
 /// Calls `forge_quote_invocation_budget_ok` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_quote_invocation_budget_ok`).
