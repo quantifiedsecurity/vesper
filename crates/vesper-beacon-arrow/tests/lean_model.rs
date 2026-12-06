@@ -160,7 +160,7 @@ fn rust_render(case: &Case, encoder: &mut TraceEncoder, decoder: &mut OtapDecode
     let batch = encoder.encode_spans(&[span]).unwrap();
     for (public, _, value) in &case.attrs {
         if !*public && value.len() >= 6 {
-            let wire = prost::Message::encode_to_vec(&batch);
+            let wire = vesper_beacon_arrow::otap::proto::ProtoMessage::encode_to_vec(&batch);
             assert!(
                 !wire.windows(value.len()).any(|w| w == value.as_bytes())
                     || case
@@ -333,7 +333,7 @@ fn structured_pii_leaves_never_reach_the_wire() {
     let batch = TraceEncoder::new(EncoderConfig::default())
         .encode_spans(std::slice::from_ref(&span))
         .unwrap();
-    let wire = prost::Message::encode_to_vec(&batch);
+    let wire = vesper_beacon_arrow::otap::proto::ProtoMessage::encode_to_vec(&batch);
     assert!(!wire.windows(secret.len()).any(|w| w == secret.as_bytes()));
     let decoded = OtapDecoder::default().decode(&batch).unwrap();
     let redacted = || DecodedValue::Str(REDACTED_MARKER.into());

@@ -1,0 +1,648 @@
+// @vesper/beacon-arrow::proto: the protobuf wire codec of the OTel Arrow
+// service messages `BatchArrowRecords`, `ArrowPayload` and `BatchStatus`
+// (`opentelemetry.proto.experimental.arrow.v1`, Rust-exit SH6 lane 18,
+// #1413).
+//
+// Encoding writes what prost writes: fields in tag order, a scalar, string or
+// bytes field left out at its default, every repeated message written.
+// Decoding accepts what prost accepts: unknown fields (groups included) are
+// skipped, the last occurrence of a scalar, string or bytes field wins, every
+// string occurrence must be UTF-8 and nesting stops at prost's recursion
+// limit. The scanners return byte ranges; the caller copies the fields out.
+
+// Decode status codes.
+pub const PB_OK: u64 = 0;
+pub const PB_INVALID_VARINT: u64 = 1;
+pub const PB_INVALID_KEY: u64 = 2;
+pub const PB_INVALID_WIRE_TYPE: u64 = 3;
+pub const PB_INVALID_TAG: u64 = 4;
+pub const PB_BUFFER_UNDERFLOW: u64 = 5;
+pub const PB_UNEXPECTED_WIRE_TYPE: u64 = 6;
+pub const PB_UNEXPECTED_END_GROUP: u64 = 7;
+pub const PB_RECURSION_LIMIT: u64 = 8;
+pub const PB_INVALID_STRING: u64 = 9;
+
+// Wire types.
+const WIRE_VARINT: u64 = 0;
+const WIRE_FIXED64: u64 = 1;
+const WIRE_LEN: u64 = 2;
+const WIRE_START_GROUP: u64 = 3;
+const WIRE_END_GROUP: u64 = 4;
+const WIRE_FIXED32: u64 = 5;
+const WIRE_TYPE_MASK: u64 = 7;
+const TAG_SHIFT: u64 = 3;
+const FIXED64_BYTES: u64 = 8;
+const FIXED32_BYTES: u64 = 4;
+// A key is a `u32`; field numbers start at 1.
+const MAX_KEY: u64 = 4294967295;
+const MIN_TAG: u64 = 1;
+
+// Varints: seven payload bits per byte, at most ten bytes, and the tenth byte
+// carries only bit 63.
+const VARINT_MAX_BYTES: u64 = 10;
+const VARINT_LAST_INDEX: u64 = 9;
+const VARINT_PAYLOAD_BITS: u64 = 7;
+const VARINT_PAYLOAD_MASK: u64 = 127;
+const VARINT_CONTINUE: u64 = 128;
+const VARINT_LAST_BYTE_MAX: u64 = 1;
+
+// prost's `RECURSION_LIMIT`: each nested message or group takes one level.
+const RECURSION_LIMIT: u64 = 100;
+
+// Field numbers.
+const BATCH_ID_FIELD: u64 = 1;
+const BATCH_PAYLOADS_FIELD: u64 = 2;
+const BATCH_HEADERS_FIELD: u64 = 3;
+const PAYLOAD_SCHEMA_ID_FIELD: u64 = 1;
+const PAYLOAD_TYPE_FIELD: u64 = 2;
+const PAYLOAD_RECORD_FIELD: u64 = 3;
+const STATUS_BATCH_ID_FIELD: u64 = 1;
+const STATUS_CODE_FIELD: u64 = 2;
+const STATUS_MESSAGE_FIELD: u64 = 3;
+
+// Words per payload range (start, end) in `scan_batch`'s output.
+const RANGE_WORDS: u64 = 2;
+
+// UTF-8 (RFC 3629, as Rust's `str::from_utf8` checks it).
+const UTF8_ASCII_END: u8 = 0x80;
+const UTF8_CONT_MIN: u8 = 0x80;
+const UTF8_CONT_MAX: u8 = 0xbf;
+const UTF8_LEAD2_MIN: u8 = 0xc2;
+const UTF8_LEAD2_MAX: u8 = 0xdf;
+// E0 needs A0..BF next (no overlong form); ED needs 80..9F (no surrogate).
+const UTF8_LEAD3_E0: u8 = 0xe0;
+const UTF8_E0_SECOND_MIN: u8 = 0xa0;
+const UTF8_LEAD3_ED: u8 = 0xed;
+const UTF8_ED_SECOND_MAX: u8 = 0x9f;
+const UTF8_LEAD3_MAX: u8 = 0xef;
+// F0 needs 90..BF next (no overlong form); F4 needs 80..8F (at most U+10FFFF).
+const UTF8_LEAD4_F0: u8 = 0xf0;
+const UTF8_F0_SECOND_MIN: u8 = 0x90;
+const UTF8_LEAD4_F4: u8 = 0xf4;
+const UTF8_F4_SECOND_MAX: u8 = 0x8f;
+const UTF8_TWO_BYTES: u64 = 2;
+const UTF8_THREE_BYTES: u64 = 3;
+const UTF8_FOUR_BYTES: u64 = 4;
+
+fn byte_at(in bytes: Slice[u8], idx: u64) -> u8 {
+    match bytes.try_get(idx) {
+        Some(b) => b,
+        None => 0
+    }
+}
+
+// ------------------------------------------------------------------ encoding
+
+fn key(field: u64, wire: u64) -> u64 {
+    wrapping_shl_u64(field, wrapping_u32(TAG_SHIFT)) | wire
+}
+
+fn varint_len(value: u64) -> u64 {
+    let mut n: u64 = 1;
+    let mut v: u64 = wrapping_shr_u64(value, wrapping_u32(VARINT_PAYLOAD_BITS));
+    loop {
+        if v == 0 {
+            break;
+        }
+        n = wrapping_add(n, 1);
+        v = wrapping_shr_u64(v, wrapping_u32(VARINT_PAYLOAD_BITS));
+    }
+    n
+}
+
+// A varint field, left out at 0.
+fn varint_field_len(field: u64, value: u64) -> u64 {
+    if value == 0 {
+        return 0;
+    }
+    wrapping_add(varint_len(key(field, WIRE_VARINT)), varint_len(value))
+}
+
+// A length-delimited field with a `len`-byte body, always written.
+fn len_field_len(field: u64, len: u64) -> u64 {
+    wrapping_add(wrapping_add(varint_len(key(field, WIRE_LEN)), varint_len(len)), len)
+}
+
+// A string or bytes field, left out when empty.
+fn bytes_field_len(field: u64, len: u64) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    len_field_len(field, len)
+}
+
+fn put_varint(inout r#out: Slice[u8], inout pos: u64, value: u64) {
+    let mut v: u64 = value;
+    loop {
+        if v < VARINT_CONTINUE {
+            r#out.try_set(pos, wrapping_u8(v));
+            pos = wrapping_add(pos, 1);
+            break;
+        }
+        r#out.try_set(pos, wrapping_u8((v & VARINT_PAYLOAD_MASK) | VARINT_CONTINUE));
+        pos = wrapping_add(pos, 1);
+        v = wrapping_shr_u64(v, wrapping_u32(VARINT_PAYLOAD_BITS));
+    }
+}
+
+fn put_varint_field(inout r#out: Slice[u8], inout pos: u64, field: u64, value: u64) {
+    if value == 0 {
+        return;
+    }
+    put_varint(inout r#out, inout pos, key(field, WIRE_VARINT));
+    put_varint(inout r#out, inout pos, value);
+}
+
+fn put_bytes_field(inout r#out: Slice[u8], inout pos: u64, field: u64, in bytes: Slice[u8]) {
+    if bytes.len() == 0 {
+        return;
+    }
+    put_varint(inout r#out, inout pos, key(field, WIRE_LEN));
+    put_varint(inout r#out, inout pos, bytes.len());
+    let _ = r#out.try_copy_from(pos, in bytes);
+    pos = wrapping_add(pos, bytes.len());
+}
+
+fn payload_body_len(schema_id_len: u64, payload_type: i64, record_len: u64) -> u64 {
+    wrapping_add(
+        wrapping_add(
+            bytes_field_len(PAYLOAD_SCHEMA_ID_FIELD, schema_id_len),
+            varint_field_len(PAYLOAD_TYPE_FIELD, wrapping_u64(payload_type))
+        ),
+        bytes_field_len(PAYLOAD_RECORD_FIELD, record_len)
+    )
+}
+
+// The bytes one `ArrowPayload` takes inside `BatchArrowRecords` (its field
+// key, length and body).
+pub fn payload_entry_len(schema_id_len: u64, payload_type: i64, record_len: u64) -> u64 {
+    len_field_len(BATCH_PAYLOADS_FIELD, payload_body_len(schema_id_len, payload_type, record_len))
+}
+
+// Writes one `ArrowPayload` entry of `BatchArrowRecords` at the start of
+// `r#out`; returns the bytes written, or 0 when `r#out` is too short.
+pub fn payload_entry_into(
+    in schema_id: Slice[u8],
+    payload_type: i64,
+    in record: Slice[u8],
+    inout r#out: Slice[u8]
+) -> u64 {
+    let body = payload_body_len(schema_id.len(), payload_type, record.len());
+    let total = len_field_len(BATCH_PAYLOADS_FIELD, body);
+    if r#out.len() < total {
+        return 0;
+    }
+    let mut pos: u64 = 0;
+    put_varint(inout r#out, inout pos, key(BATCH_PAYLOADS_FIELD, WIRE_LEN));
+    put_varint(inout r#out, inout pos, body);
+    put_bytes_field(inout r#out, inout pos, PAYLOAD_SCHEMA_ID_FIELD, in schema_id);
+    put_varint_field(inout r#out, inout pos, PAYLOAD_TYPE_FIELD, wrapping_u64(payload_type));
+    put_bytes_field(inout r#out, inout pos, PAYLOAD_RECORD_FIELD, in record);
+    pos
+}
+
+// The bytes the `batch_id` field of `BatchArrowRecords` takes.
+pub fn batch_id_len(batch_id: i64) -> u64 {
+    varint_field_len(BATCH_ID_FIELD, wrapping_u64(batch_id))
+}
+
+// Writes the `batch_id` field at the start of `r#out`; returns the bytes
+// written (0 for batch id 0, or when `r#out` is too short).
+pub fn batch_id_into(batch_id: i64, inout r#out: Slice[u8]) -> u64 {
+    if r#out.len() < batch_id_len(batch_id) {
+        return 0;
+    }
+    let mut pos: u64 = 0;
+    put_varint_field(inout r#out, inout pos, BATCH_ID_FIELD, wrapping_u64(batch_id));
+    pos
+}
+
+// The bytes the `headers` field of `BatchArrowRecords` takes.
+pub fn batch_headers_len(headers_len: u64) -> u64 {
+    bytes_field_len(BATCH_HEADERS_FIELD, headers_len)
+}
+
+// Writes the `headers` field at the start of `r#out`; returns the bytes
+// written (0 for empty headers, or when `r#out` is too short).
+pub fn batch_headers_into(in headers: Slice[u8], inout r#out: Slice[u8]) -> u64 {
+    if r#out.len() < batch_headers_len(headers.len()) {
+        return 0;
+    }
+    let mut pos: u64 = 0;
+    put_bytes_field(inout r#out, inout pos, BATCH_HEADERS_FIELD, in headers);
+    pos
+}
+
+// The encoded length of a `BatchStatus`.
+pub fn status_len(batch_id: i64, status_code: i64, message_len: u64) -> u64 {
+    wrapping_add(
+        wrapping_add(
+            varint_field_len(STATUS_BATCH_ID_FIELD, wrapping_u64(batch_id)),
+            varint_field_len(STATUS_CODE_FIELD, wrapping_u64(status_code))
+        ),
+        bytes_field_len(STATUS_MESSAGE_FIELD, message_len)
+    )
+}
+
+// Writes a `BatchStatus` at the start of `r#out`; returns the bytes written,
+// or 0 when `r#out` is too short.
+pub fn status_into(
+    batch_id: i64,
+    status_code: i64,
+    in message: Slice[u8],
+    inout r#out: Slice[u8]
+) -> u64 {
+    if r#out.len() < status_len(batch_id, status_code, message.len()) {
+        return 0;
+    }
+    let mut pos: u64 = 0;
+    put_varint_field(inout r#out, inout pos, STATUS_BATCH_ID_FIELD, wrapping_u64(batch_id));
+    put_varint_field(inout r#out, inout pos, STATUS_CODE_FIELD, wrapping_u64(status_code));
+    put_bytes_field(inout r#out, inout pos, STATUS_MESSAGE_FIELD, in message);
+    pos
+}
+
+// ------------------------------------------------------------------ decoding
+
+// Reads the varint at `pos` (before `end`) into `value`, as prost's
+// `decode_varint` does: overlong forms are accepted, an eleventh byte or a
+// tenth byte above 1 is not.
+fn read_varint(in bytes: Slice[u8], end: u64, inout pos: u64, inout value: u64) -> u64 {
+    let mut v: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= VARINT_MAX_BYTES || pos >= end {
+            return PB_INVALID_VARINT;
+        }
+        let b: u64 = widen_u64(byte_at(in bytes, pos));
+        pos = wrapping_add(pos, 1);
+        if i == VARINT_LAST_INDEX && b > VARINT_LAST_BYTE_MAX {
+            return PB_INVALID_VARINT;
+        }
+        let shift: u64 = wrapping_mul(i, VARINT_PAYLOAD_BITS);
+        v = v | wrapping_shl_u64(b & VARINT_PAYLOAD_MASK, wrapping_u32(shift));
+        if b < VARINT_CONTINUE {
+            value = v;
+            return PB_OK;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn read_key(
+    in bytes: Slice[u8],
+    end: u64,
+    inout pos: u64,
+    inout field: u64,
+    inout wire: u64
+) -> u64 {
+    let mut k: u64 = 0;
+    let status = read_varint(in bytes, end, inout pos, inout k);
+    if status != PB_OK {
+        return status;
+    }
+    if k > MAX_KEY {
+        return PB_INVALID_KEY;
+    }
+    let w: u64 = k & WIRE_TYPE_MASK;
+    if w > WIRE_FIXED32 {
+        return PB_INVALID_WIRE_TYPE;
+    }
+    let f: u64 = wrapping_shr_u64(k, wrapping_u32(TAG_SHIFT));
+    if f < MIN_TAG {
+        return PB_INVALID_TAG;
+    }
+    field = f;
+    wire = w;
+    PB_OK
+}
+
+// Reads a length-delimited body at `pos` into `start..stop` and moves `pos`
+// past it.
+fn read_len(
+    in bytes: Slice[u8],
+    end: u64,
+    inout pos: u64,
+    inout start: u64,
+    inout stop: u64
+) -> u64 {
+    let mut len: u64 = 0;
+    let status = read_varint(in bytes, end, inout pos, inout len);
+    if status != PB_OK {
+        return status;
+    }
+    if len > wrapping_sub(end, pos) {
+        return PB_BUFFER_UNDERFLOW;
+    }
+    start = pos;
+    stop = wrapping_add(pos, len);
+    pos = stop;
+    PB_OK
+}
+
+// Skips the body of an unknown field as prost's `skip_field` does; `depth`
+// is the recursion budget left.
+fn skip_field(
+    in bytes: Slice[u8],
+    end: u64,
+    inout pos: u64,
+    field: u64,
+    wire: u64,
+    depth: u64
+) -> u64 {
+    if depth == 0 {
+        return PB_RECURSION_LIMIT;
+    }
+    let mut len: u64 = 0;
+    if wire == WIRE_VARINT {
+        let status = read_varint(in bytes, end, inout pos, inout len);
+        if status != PB_OK {
+            return status;
+        }
+        return PB_OK;
+    } else if wire == WIRE_FIXED32 {
+        len = FIXED32_BYTES;
+    } else if wire == WIRE_FIXED64 {
+        len = FIXED64_BYTES;
+    } else if wire == WIRE_LEN {
+        let status = read_varint(in bytes, end, inout pos, inout len);
+        if status != PB_OK {
+            return status;
+        }
+    } else if wire == WIRE_START_GROUP {
+        loop {
+            let mut inner_field: u64 = 0;
+            let mut inner_wire: u64 = 0;
+            let status = read_key(in bytes, end, inout pos, inout inner_field, inout inner_wire);
+            if status != PB_OK {
+                return status;
+            }
+            if inner_wire == WIRE_END_GROUP {
+                if inner_field != field {
+                    return PB_UNEXPECTED_END_GROUP;
+                }
+                return PB_OK;
+            }
+            let inner = skip_field(
+                in bytes,
+                end,
+                inout pos,
+                inner_field,
+                inner_wire,
+                wrapping_sub(depth, 1)
+            );
+            if inner != PB_OK {
+                return inner;
+            }
+        }
+    } else {
+        return PB_UNEXPECTED_END_GROUP;
+    }
+    if len > wrapping_sub(end, pos) {
+        return PB_BUFFER_UNDERFLOW;
+    }
+    pos = wrapping_add(pos, len);
+    PB_OK
+}
+
+// The number of bytes a well-formed UTF-8 sequence led by `lead` takes, and
+// the range its second byte must fall in; 0 for a byte no sequence starts
+// with.
+fn utf8_lead(lead: u8, inout second_min: u8, inout second_max: u8) -> u64 {
+    second_min = UTF8_CONT_MIN;
+    second_max = UTF8_CONT_MAX;
+    if lead >= UTF8_LEAD2_MIN && lead <= UTF8_LEAD2_MAX {
+        return UTF8_TWO_BYTES;
+    }
+    if lead == UTF8_LEAD3_E0 {
+        second_min = UTF8_E0_SECOND_MIN;
+        return UTF8_THREE_BYTES;
+    }
+    if lead == UTF8_LEAD3_ED {
+        second_max = UTF8_ED_SECOND_MAX;
+        return UTF8_THREE_BYTES;
+    }
+    if lead > UTF8_LEAD3_E0 && lead <= UTF8_LEAD3_MAX {
+        return UTF8_THREE_BYTES;
+    }
+    if lead == UTF8_LEAD4_F0 {
+        second_min = UTF8_F0_SECOND_MIN;
+        return UTF8_FOUR_BYTES;
+    }
+    if lead == UTF8_LEAD4_F4 {
+        second_max = UTF8_F4_SECOND_MAX;
+        return UTF8_FOUR_BYTES;
+    }
+    if lead > UTF8_LEAD4_F0 && lead < UTF8_LEAD4_F4 {
+        return UTF8_FOUR_BYTES;
+    }
+    0
+}
+
+fn is_utf8(in bytes: Slice[u8], start: u64, stop: u64) -> bool {
+    let mut i: u64 = start;
+    loop {
+        if i >= stop {
+            return true;
+        }
+        let lead = byte_at(in bytes, i);
+        if lead < UTF8_ASCII_END {
+            i = wrapping_add(i, 1);
+            continue;
+        }
+        let mut second_min: u8 = 0;
+        let mut second_max: u8 = 0;
+        let width = utf8_lead(lead, inout second_min, inout second_max);
+        if width == 0 || width > wrapping_sub(stop, i) {
+            return false;
+        }
+        let second = byte_at(in bytes, wrapping_add(i, 1));
+        if second < second_min || second > second_max {
+            return false;
+        }
+        let mut k: u64 = UTF8_TWO_BYTES;
+        loop {
+            if k >= width {
+                break;
+            }
+            let b = byte_at(in bytes, wrapping_add(i, k));
+            if b < UTF8_CONT_MIN || b > UTF8_CONT_MAX {
+                return false;
+            }
+            k = wrapping_add(k, 1);
+        }
+        i = wrapping_add(i, width);
+    }
+}
+
+// Scans a `BatchArrowRecords`: the raw `batch_id` varint, the `headers`
+// range, and the range of each `ArrowPayload` body as a (start, end) pair in
+// `ranges`. `payload_count` is the number of payloads even when `ranges`
+// holds fewer pairs; the payload bodies are checked by `scan_payload`.
+pub fn scan_batch(
+    in bytes: Slice[u8],
+    inout batch_id: u64,
+    inout headers_start: u64,
+    inout headers_end: u64,
+    inout ranges: Slice[u64],
+    inout payload_count: u64
+) -> u64 {
+    let end = bytes.len();
+    let mut pos: u64 = 0;
+    batch_id = 0;
+    headers_start = 0;
+    headers_end = 0;
+    payload_count = 0;
+    loop {
+        if pos >= end {
+            return PB_OK;
+        }
+        let mut field: u64 = 0;
+        let mut wire: u64 = 0;
+        let mut status = read_key(in bytes, end, inout pos, inout field, inout wire);
+        if status != PB_OK {
+            return status;
+        }
+        if field == BATCH_ID_FIELD {
+            if wire != WIRE_VARINT {
+                return PB_UNEXPECTED_WIRE_TYPE;
+            }
+            status = read_varint(in bytes, end, inout pos, inout batch_id);
+        } else if field == BATCH_PAYLOADS_FIELD {
+            if wire != WIRE_LEN {
+                return PB_UNEXPECTED_WIRE_TYPE;
+            }
+            let mut start: u64 = 0;
+            let mut stop: u64 = 0;
+            status = read_len(in bytes, end, inout pos, inout start, inout stop);
+            let slot = wrapping_mul(payload_count, RANGE_WORDS);
+            ranges.try_set(slot, start);
+            ranges.try_set(wrapping_add(slot, 1), stop);
+            payload_count = wrapping_add(payload_count, 1);
+        } else if field == BATCH_HEADERS_FIELD {
+            if wire != WIRE_LEN {
+                return PB_UNEXPECTED_WIRE_TYPE;
+            }
+            status = read_len(in bytes, end, inout pos, inout headers_start, inout headers_end);
+        } else {
+            status = skip_field(in bytes, end, inout pos, field, wire, RECURSION_LIMIT);
+        }
+        if status != PB_OK {
+            return status;
+        }
+    }
+}
+
+// Scans one `ArrowPayload` body: the `schema_id` range (checked as UTF-8),
+// the raw `type` varint and the `record` range.
+pub fn scan_payload(
+    in bytes: Slice[u8],
+    inout schema_start: u64,
+    inout schema_end: u64,
+    inout payload_type: u64,
+    inout record_start: u64,
+    inout record_end: u64
+) -> u64 {
+    let end = bytes.len();
+    let mut pos: u64 = 0;
+    schema_start = 0;
+    schema_end = 0;
+    payload_type = 0;
+    record_start = 0;
+    record_end = 0;
+    loop {
+        if pos >= end {
+            return PB_OK;
+        }
+        let mut field: u64 = 0;
+        let mut wire: u64 = 0;
+        let mut status = read_key(in bytes, end, inout pos, inout field, inout wire);
+        if status != PB_OK {
+            return status;
+        }
+        if field == PAYLOAD_SCHEMA_ID_FIELD {
+            if wire != WIRE_LEN {
+                return PB_UNEXPECTED_WIRE_TYPE;
+            }
+            status = read_len(in bytes, end, inout pos, inout schema_start, inout schema_end);
+            if status == PB_OK && !is_utf8(in bytes, schema_start, schema_end) {
+                return PB_INVALID_STRING;
+            }
+        } else if field == PAYLOAD_TYPE_FIELD {
+            if wire != WIRE_VARINT {
+                return PB_UNEXPECTED_WIRE_TYPE;
+            }
+            status = read_varint(in bytes, end, inout pos, inout payload_type);
+        } else if field == PAYLOAD_RECORD_FIELD {
+            if wire != WIRE_LEN {
+                return PB_UNEXPECTED_WIRE_TYPE;
+            }
+            status = read_len(in bytes, end, inout pos, inout record_start, inout record_end);
+        } else {
+            // A payload is one level below the batch.
+            status = skip_field(
+                in bytes,
+                end,
+                inout pos,
+                field,
+                wire,
+                wrapping_sub(RECURSION_LIMIT, 1)
+            );
+        }
+        if status != PB_OK {
+            return status;
+        }
+    }
+}
+
+// Scans a `BatchStatus`: the raw `batch_id` and `status_code` varints and
+// the `status_message` range (checked as UTF-8).
+pub fn scan_status(
+    in bytes: Slice[u8],
+    inout batch_id: u64,
+    inout status_code: u64,
+    inout message_start: u64,
+    inout message_end: u64
+) -> u64 {
+    let end = bytes.len();
+    let mut pos: u64 = 0;
+    batch_id = 0;
+    status_code = 0;
+    message_start = 0;
+    message_end = 0;
+    loop {
+        if pos >= end {
+            return PB_OK;
+        }
+        let mut field: u64 = 0;
+        let mut wire: u64 = 0;
+        let mut status = read_key(in bytes, end, inout pos, inout field, inout wire);
+        if status != PB_OK {
+            return status;
+        }
+        if field == STATUS_BATCH_ID_FIELD {
+            if wire != WIRE_VARINT {
+                return PB_UNEXPECTED_WIRE_TYPE;
+            }
+            status = read_varint(in bytes, end, inout pos, inout batch_id);
+        } else if field == STATUS_CODE_FIELD {
+            if wire != WIRE_VARINT {
+                return PB_UNEXPECTED_WIRE_TYPE;
+            }
+            status = read_varint(in bytes, end, inout pos, inout status_code);
+        } else if field == STATUS_MESSAGE_FIELD {
+            if wire != WIRE_LEN {
+                return PB_UNEXPECTED_WIRE_TYPE;
+            }
+            status = read_len(in bytes, end, inout pos, inout message_start, inout message_end);
+            if status == PB_OK && !is_utf8(in bytes, message_start, message_end) {
+                return PB_INVALID_STRING;
+            }
+        } else {
+            status = skip_field(in bytes, end, inout pos, field, wire, RECURSION_LIMIT);
+        }
+        if status != PB_OK {
+            return status;
+        }
+    }
+}

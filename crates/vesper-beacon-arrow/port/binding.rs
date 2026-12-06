@@ -35,6 +35,17 @@ unsafe extern "C" {
     fn vesper_beacon_arrow_otap_ipc_message_prefix(bytes: *mut u64, meta_len: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_parse_tracestate(raw: *mut u64, out: *mut u64, out_len: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_payload_signal(payload_type: i64, is_main: *mut u64) -> i64;
+    fn vesper_beacon_arrow_otap_pb_batch_headers_into(headers: *mut u64, out: *mut u64) -> i64;
+    fn vesper_beacon_arrow_otap_pb_batch_headers_len(headers_len: i64) -> i64;
+    fn vesper_beacon_arrow_otap_pb_batch_id_into(batch_id: i64, out: *mut u64) -> i64;
+    fn vesper_beacon_arrow_otap_pb_batch_id_len(batch_id: i64) -> i64;
+    fn vesper_beacon_arrow_otap_pb_payload_entry_into(schema_id: *mut u64, payload_type: i64, record: *mut u64, out: *mut u64) -> i64;
+    fn vesper_beacon_arrow_otap_pb_payload_entry_len(schema_id_len: i64, payload_type: i64, record_len: i64) -> i64;
+    fn vesper_beacon_arrow_otap_pb_scan_batch(bytes: *mut u64, batch_id: *mut u64, headers_start: *mut u64, headers_end: *mut u64, ranges: *mut u64, payload_count: *mut u64) -> i64;
+    fn vesper_beacon_arrow_otap_pb_scan_payload(bytes: *mut u64, schema_start: *mut u64, schema_end: *mut u64, payload_type: *mut u64, record_start: *mut u64, record_end: *mut u64) -> i64;
+    fn vesper_beacon_arrow_otap_pb_scan_status(bytes: *mut u64, batch_id: *mut u64, status_code: *mut u64, message_start: *mut u64, message_end: *mut u64) -> i64;
+    fn vesper_beacon_arrow_otap_pb_status_into(batch_id: i64, status_code: i64, message: *mut u64, out: *mut u64) -> i64;
+    fn vesper_beacon_arrow_otap_pb_status_len(batch_id: i64, status_code: i64, message_len: i64) -> i64;
     fn vesper_beacon_arrow_otap_quasi_decode(values: *mut u64, same: *mut u64, max_id: i64, out: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_quasi_encode(parents: *mut u64, same: *mut u64, out: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_row_delta_decode(values: *mut u64, max_id: i64, out: *mut u64) -> i64;
@@ -302,6 +313,144 @@ pub fn otap_payload_signal(payload_type: i64, is_main: &mut bool) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_beacon_arrow_otap_payload_signal(payload_type as i64, arg_is_main.as_mut_ptr()) };
     *is_main = <bool as Abi>::get(&arg_is_main);
+    raw as u64
+}
+
+/// Calls `otap_pb_batch_headers_into` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_pb_batch_headers_into`).
+pub fn otap_pb_batch_headers_into(headers: &[u8], out: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_beacon_arrow_otap_pb_batch_headers_into` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(headers, |view_headers| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_beacon_arrow_otap_pb_batch_headers_into(view_headers, view_out) }));
+    raw as u64
+}
+
+/// Calls `otap_pb_batch_headers_len` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_pb_batch_headers_len`).
+pub fn otap_pb_batch_headers_len(headers_len: u64) -> u64 {
+    // SAFETY: `vesper_beacon_arrow_otap_pb_batch_headers_len` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_arrow_otap_pb_batch_headers_len(headers_len as i64) };
+    raw as u64
+}
+
+/// Calls `otap_pb_batch_id_into` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_pb_batch_id_into`).
+pub fn otap_pb_batch_id_into(batch_id: i64, out: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_beacon_arrow_otap_pb_batch_id_into` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_beacon_arrow_otap_pb_batch_id_into(batch_id as i64, view_out) });
+    raw as u64
+}
+
+/// Calls `otap_pb_batch_id_len` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_pb_batch_id_len`).
+pub fn otap_pb_batch_id_len(batch_id: i64) -> u64 {
+    // SAFETY: `vesper_beacon_arrow_otap_pb_batch_id_len` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_arrow_otap_pb_batch_id_len(batch_id as i64) };
+    raw as u64
+}
+
+/// Calls `otap_pb_payload_entry_into` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_pb_payload_entry_into`).
+pub fn otap_pb_payload_entry_into(schema_id: &[u8], payload_type: i64, record: &[u8], out: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_beacon_arrow_otap_pb_payload_entry_into` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(schema_id, |view_schema_id| vesper_port_abi::with_slice(record, |view_record| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_beacon_arrow_otap_pb_payload_entry_into(view_schema_id, payload_type as i64, view_record, view_out) })));
+    raw as u64
+}
+
+/// Calls `otap_pb_payload_entry_len` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_pb_payload_entry_len`).
+pub fn otap_pb_payload_entry_len(schema_id_len: u64, payload_type: i64, record_len: u64) -> u64 {
+    // SAFETY: `vesper_beacon_arrow_otap_pb_payload_entry_len` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_arrow_otap_pb_payload_entry_len(schema_id_len as i64, payload_type as i64, record_len as i64) };
+    raw as u64
+}
+
+/// Calls `otap_pb_scan_batch` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_pb_scan_batch`).
+pub fn otap_pb_scan_batch(bytes: &[u8], batch_id: &mut u64, headers_start: &mut u64, headers_end: &mut u64, ranges: &mut [u64], payload_count: &mut u64) -> u64 {
+    let mut arg_batch_id = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*batch_id, &mut arg_batch_id);
+    let mut arg_headers_start = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*headers_start, &mut arg_headers_start);
+    let mut arg_headers_end = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*headers_end, &mut arg_headers_end);
+    let mut arg_payload_count = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*payload_count, &mut arg_payload_count);
+    // SAFETY: `vesper_beacon_arrow_otap_pb_scan_batch` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_slice_mut(ranges, |view_ranges| unsafe { vesper_beacon_arrow_otap_pb_scan_batch(view_bytes, arg_batch_id.as_mut_ptr(), arg_headers_start.as_mut_ptr(), arg_headers_end.as_mut_ptr(), view_ranges, arg_payload_count.as_mut_ptr()) }));
+    *batch_id = <u64 as Abi>::get(&arg_batch_id);
+    *headers_start = <u64 as Abi>::get(&arg_headers_start);
+    *headers_end = <u64 as Abi>::get(&arg_headers_end);
+    *payload_count = <u64 as Abi>::get(&arg_payload_count);
+    raw as u64
+}
+
+/// Calls `otap_pb_scan_payload` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_pb_scan_payload`).
+pub fn otap_pb_scan_payload(bytes: &[u8], schema_start: &mut u64, schema_end: &mut u64, payload_type: &mut u64, record_start: &mut u64, record_end: &mut u64) -> u64 {
+    let mut arg_schema_start = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*schema_start, &mut arg_schema_start);
+    let mut arg_schema_end = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*schema_end, &mut arg_schema_end);
+    let mut arg_payload_type = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*payload_type, &mut arg_payload_type);
+    let mut arg_record_start = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*record_start, &mut arg_record_start);
+    let mut arg_record_end = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*record_end, &mut arg_record_end);
+    // SAFETY: `vesper_beacon_arrow_otap_pb_scan_payload` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_beacon_arrow_otap_pb_scan_payload(view_bytes, arg_schema_start.as_mut_ptr(), arg_schema_end.as_mut_ptr(), arg_payload_type.as_mut_ptr(), arg_record_start.as_mut_ptr(), arg_record_end.as_mut_ptr()) });
+    *schema_start = <u64 as Abi>::get(&arg_schema_start);
+    *schema_end = <u64 as Abi>::get(&arg_schema_end);
+    *payload_type = <u64 as Abi>::get(&arg_payload_type);
+    *record_start = <u64 as Abi>::get(&arg_record_start);
+    *record_end = <u64 as Abi>::get(&arg_record_end);
+    raw as u64
+}
+
+/// Calls `otap_pb_scan_status` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_pb_scan_status`).
+pub fn otap_pb_scan_status(bytes: &[u8], batch_id: &mut u64, status_code: &mut u64, message_start: &mut u64, message_end: &mut u64) -> u64 {
+    let mut arg_batch_id = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*batch_id, &mut arg_batch_id);
+    let mut arg_status_code = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*status_code, &mut arg_status_code);
+    let mut arg_message_start = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*message_start, &mut arg_message_start);
+    let mut arg_message_end = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*message_end, &mut arg_message_end);
+    // SAFETY: `vesper_beacon_arrow_otap_pb_scan_status` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_beacon_arrow_otap_pb_scan_status(view_bytes, arg_batch_id.as_mut_ptr(), arg_status_code.as_mut_ptr(), arg_message_start.as_mut_ptr(), arg_message_end.as_mut_ptr()) });
+    *batch_id = <u64 as Abi>::get(&arg_batch_id);
+    *status_code = <u64 as Abi>::get(&arg_status_code);
+    *message_start = <u64 as Abi>::get(&arg_message_start);
+    *message_end = <u64 as Abi>::get(&arg_message_end);
+    raw as u64
+}
+
+/// Calls `otap_pb_status_into` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_pb_status_into`).
+pub fn otap_pb_status_into(batch_id: i64, status_code: i64, message: &[u8], out: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_beacon_arrow_otap_pb_status_into` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(message, |view_message| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_beacon_arrow_otap_pb_status_into(batch_id as i64, status_code as i64, view_message, view_out) }));
+    raw as u64
+}
+
+/// Calls `otap_pb_status_len` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_pb_status_len`).
+pub fn otap_pb_status_len(batch_id: i64, status_code: i64, message_len: u64) -> u64 {
+    // SAFETY: `vesper_beacon_arrow_otap_pb_status_len` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_arrow_otap_pb_status_len(batch_id as i64, status_code as i64, message_len as i64) };
     raw as u64
 }
 

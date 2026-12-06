@@ -3,9 +3,9 @@
 
 use arrow_ipc::{root_as_message, MessageHeader};
 use core::num::NonZeroU64;
-use prost::Message;
 use std::net::{TcpListener, TcpStream};
 use vesper_beacon::*;
+use vesper_beacon_arrow::otap::proto::ProtoMessage;
 use vesper_beacon_arrow::otap::proto::{ArrowPayloadType, BatchArrowRecords, BatchStatus};
 use vesper_beacon_arrow::otap::*;
 

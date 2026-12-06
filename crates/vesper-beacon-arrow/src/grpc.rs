@@ -50,7 +50,7 @@
 //!
 //! [`EncoderConfig::ipc_compression`]: crate::otap::EncoderConfig::ipc_compression
 
-use crate::otap::proto::{BatchArrowRecords, BatchStatus, StatusCode};
+use crate::otap::proto::{BatchArrowRecords, BatchStatus, ProtoMessage, StatusCode};
 use crate::otap::{
     BatchTransport, DecodeLimits, DecodedBatch, HeaderPolicy, OtapDecoder, TransportError,
 };
@@ -65,6 +65,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::mpsc;
+// `Buf`/`BufMut` for tonic's message buffers; prost stays a dependency for OTLP.
+use prost::bytes::{Buf, BufMut};
 use tonic::codec::CompressionEncoding;
 use tonic::codegen::{http, tokio_stream, Body, BoxFuture, StdError};
 use tonic::transport::{
@@ -350,6 +352,61 @@ fn client_grpc(
     grpc
 }
 
+/// The tonic codec of the OTAP streams: it sends `E` and receives `D`
+/// through the Vesper protobuf codec ([`ProtoMessage`]).
+struct OtapCodec<E, D>(PhantomData<fn() -> (E, D)>);
+impl<E, D> Default for OtapCodec<E, D> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+impl<E, D> tonic::codec::Codec for OtapCodec<E, D>
+where
+    E: ProtoMessage + Send + 'static,
+    D: ProtoMessage + Send + 'static,
+{
+    type Encode = E;
+    type Decode = D;
+    type Encoder = ProtoEncoder<E>;
+    type Decoder = ProtoDecoder<D>;
+    fn encoder(&mut self) -> Self::Encoder {
+        ProtoEncoder(PhantomData)
+    }
+    fn decoder(&mut self) -> Self::Decoder {
+        ProtoDecoder(PhantomData)
+    }
+}
+
+struct ProtoEncoder<E>(PhantomData<fn(E)>);
+impl<E: ProtoMessage> tonic::codec::Encoder for ProtoEncoder<E> {
+    type Item = E;
+    type Error = tonic::Status;
+    fn encode(
+        &mut self,
+        item: E,
+        dst: &mut tonic::codec::EncodeBuf<'_>,
+    ) -> Result<(), tonic::Status> {
+        dst.put_slice(&item.encode_to_vec());
+        Ok(())
+    }
+}
+
+struct ProtoDecoder<D>(PhantomData<fn() -> D>);
+impl<D: ProtoMessage> tonic::codec::Decoder for ProtoDecoder<D> {
+    type Item = D;
+    type Error = tonic::Status;
+    fn decode(
+        &mut self,
+        src: &mut tonic::codec::DecodeBuf<'_>,
+    ) -> Result<Option<D>, tonic::Status> {
+        let bytes = src.copy_to_bytes(src.remaining());
+        // As tonic's prost codec reports an undecodable message.
+        D::decode(&bytes)
+            .map(Some)
+            .map_err(|e| tonic::Status::internal(e.to_string()))
+    }
+}
+
 /// One OTAP bidirectional stream (client side).
 pub struct OtapStream {
     requests: Option<mpsc::Sender<BatchArrowRecords>>,
@@ -385,7 +442,7 @@ impl OtapStream {
                     .await;
                 return;
             }
-            let codec = tonic_prost::ProstCodec::<BatchArrowRecords, BatchStatus>::default();
+            let codec = OtapCodec::<BatchArrowRecords, BatchStatus>::default();
             let mut request =
                 tonic::Request::new(tokio_stream::wrappers::ReceiverStream::new(req_rx));
             connection.authorize(&mut request);
@@ -850,7 +907,7 @@ where
             let mut grpc = service
                 .inner
                 .config
-                .grpc(tonic_prost::ProstCodec::default());
+                .grpc(OtapCodec::<BatchStatus, BatchArrowRecords>::default());
             let handler = StreamingHandler {
                 service,
                 signal: S::SIGNAL,

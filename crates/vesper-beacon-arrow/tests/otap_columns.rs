@@ -11,9 +11,9 @@ use arrow_array::{
 use arrow_ipc::{root_as_message, writer::StreamWriter, MessageHeader};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use core::num::NonZeroU64;
-use prost::Message;
 use std::sync::Arc;
 use vesper_beacon::*;
+use vesper_beacon_arrow::otap::proto::ProtoMessage;
 use vesper_beacon_arrow::otap::proto::{ArrowPayload, ArrowPayloadType, BatchArrowRecords};
 use vesper_beacon_arrow::otap::*;
 

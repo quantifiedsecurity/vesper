@@ -16,8 +16,7 @@
 
 use super::decode::{DecodeError, DecodedBatch, OtapDecoder};
 use super::encode::{EncodeError, HistogramPoint, MetricsEncoder, OtapSpan, TraceEncoder};
-use super::proto::{BatchArrowRecords, BatchStatus, StatusCode};
-use prost::Message;
+use super::proto::{BatchArrowRecords, BatchStatus, ProtoDecodeError, ProtoMessage, StatusCode};
 use std::io::{self, Read, Write};
 use vesper_beacon::TelemetryRing;
 
@@ -44,7 +43,7 @@ pub enum TransportError {
     /// Compressed frames are not supported (no `grpc-encoding` negotiation).
     CompressedFrame,
     BadCompressionFlag(u8),
-    Protobuf(prost::DecodeError),
+    Protobuf(ProtoDecodeError),
     BatchIdMismatch {
         sent: i64,
         received: i64,
@@ -67,8 +66,12 @@ impl From<io::Error> for TransportError {
 }
 
 /// Writes one gRPC-style length-prefixed, uncompressed message.
-pub fn write_frame(out: &mut impl Write, message: &impl Message) -> Result<(), TransportError> {
-    let len = message.encoded_len();
+pub fn write_frame(
+    out: &mut impl Write,
+    message: &impl ProtoMessage,
+) -> Result<(), TransportError> {
+    let body = message.encode_to_vec();
+    let len = body.len();
     let mut header = [0u8; FRAME_HEADER_BYTES];
     if crate::binding::otap_frame_header_encode(len as u64, &mut header)
         != FRAME_HEADER_BYTES as u64
@@ -80,9 +83,7 @@ pub fn write_frame(out: &mut impl Write, message: &impl Message) -> Result<(), T
     }
     let mut frame = Vec::with_capacity(FRAME_HEADER_BYTES + len);
     frame.extend_from_slice(&header);
-    message
-        .encode(&mut frame)
-        .expect("Vec grows to the encoded length");
+    frame.extend_from_slice(&body);
     out.write_all(&frame)?;
     out.flush()?;
     Ok(())

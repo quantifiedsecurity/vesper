@@ -6,6 +6,7 @@
 use core::num::NonZeroU64;
 use prost::Message;
 use vesper_beacon::*;
+use vesper_beacon_arrow::otap::proto::ProtoMessage;
 use vesper_beacon_arrow::otap::proto::{ArrowPayloadType, BatchArrowRecords};
 use vesper_beacon_arrow::otap::*;
 use vesper_beacon_arrow::otlp::{self, proto as pb};
