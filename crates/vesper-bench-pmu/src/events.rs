@@ -34,7 +34,9 @@ const GENERIC_SOURCE: &str = "generic";
 
 /// `format/<term>` word names and their [`FormatSpec::word`] indices; only
 /// the words of perf_event_attr v0 (`config`, `config1`) are encodable.
+#[cfg(any(not(vesper_port), test))]
 const CONFIG_TERM: &str = "config";
+#[cfg(any(not(vesper_port), test))]
 const CONFIG1_TERM: &str = "config1";
 const CONFIG_WORD: u8 = 0;
 const CONFIG1_WORD: u8 = 1;
@@ -86,7 +88,33 @@ impl HardwareEvent {
         Self::ALL.into_iter().find(|e| e.name() == name)
     }
     /// The Linux generic encoding `(type, config)`, if one exists.
+    #[cfg(vesper_port)]
+    pub fn generic(self) -> Option<(u32, u64)> {
+        let id = match self {
+            Self::RefCycles => 0,
+            Self::L1dReadMisses => 1,
+            Self::LlcReadMisses => 2,
+            Self::BranchMispredicts => 3,
+            Self::SimdOperations => 4,
+            Self::TmaSlots => 5,
+            Self::TmaBackendBoundSlots => 6,
+        };
+        let r = crate::binding::pmu_generic_encoding(id);
+        if r.ok.get() {
+            Some((r.event_type.get(), r.config))
+        } else {
+            None
+        }
+    }
+
+    /// The Linux generic encoding `(type, config)`, if one exists.
+    #[cfg(not(vesper_port))]
     pub const fn generic(self) -> Option<(u32, u64)> {
+        self.generic_rust()
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    const fn generic_rust(self) -> Option<(u32, u64)> {
         // include/uapi/linux/perf_event.h
         const PERF_TYPE_HARDWARE: u32 = 0;
         const PERF_TYPE_HW_CACHE: u32 = 3;
@@ -147,7 +175,50 @@ fn bad(what: &'static str) -> Unavailable {
     Unavailable::new(UnavailableReason::InvalidMetadata, what)
 }
 
+#[cfg(vesper_port)]
 pub fn parse_format(text: &str) -> Result<FormatSpec, Unavailable> {
+    const PACKED_HI_SHIFT: u64 = 8;
+    const PACKED_MASK: u64 = 0xff;
+    const ERR_FORMAT_WORD: u32 = 2;
+    const ERR_FORMAT_BIT: u32 = 3;
+    const ERR_FORMAT_RANGE: u32 = 4;
+    const ERR_FORMAT_RANGES: u32 = 5;
+
+    let mut raw = [0u64; MAX_FORMAT_RANGES];
+    let r = crate::binding::pmu_parse_format(text.as_bytes(), &mut raw);
+    if !r.ok.get() {
+        let msg = match r.err_code.get() {
+            ERR_FORMAT_WORD => "sysfs format word",
+            ERR_FORMAT_BIT => "sysfs format bit",
+            ERR_FORMAT_RANGE => "sysfs format range",
+            ERR_FORMAT_RANGES => "sysfs format ranges",
+            _ => "sysfs format",
+        };
+        return Err(bad(msg));
+    }
+    let count = r.count as usize;
+    let ranges = raw[..count]
+        .iter()
+        .map(|&p| {
+            (
+                (p & PACKED_MASK) as u32,
+                ((p >> PACKED_HI_SHIFT) & PACKED_MASK) as u32,
+            )
+        })
+        .collect();
+    Ok(FormatSpec {
+        word: r.word.get() as u8,
+        ranges,
+    })
+}
+
+#[cfg(not(vesper_port))]
+pub fn parse_format(text: &str) -> Result<FormatSpec, Unavailable> {
+    parse_format_rust(text)
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn parse_format_rust(text: &str) -> Result<FormatSpec, Unavailable> {
     let (word, bits) = text
         .trim()
         .split_once(':')
@@ -178,7 +249,30 @@ pub fn parse_format(text: &str) -> Result<FormatSpec, Unavailable> {
 }
 
 /// Scatters `value` into the format's bit ranges, low bits first.
-fn place(spec: &FormatSpec, mut value: u64) -> Result<u64, Unavailable> {
+#[cfg(vesper_port)]
+fn place(spec: &FormatSpec, value: u64) -> Result<u64, Unavailable> {
+    const PACKED_HI_SHIFT: u64 = 8;
+    let mut packed = [0u64; MAX_FORMAT_RANGES];
+    let n = spec.ranges.len().min(MAX_FORMAT_RANGES);
+    for (slot, &(lo, hi)) in packed[..n].iter_mut().zip(&spec.ranges) {
+        *slot = u64::from(lo) | (u64::from(hi) << PACKED_HI_SHIFT);
+    }
+    let r = crate::binding::pmu_place_bits(&packed[..n], value);
+    if r.ok.get() {
+        Ok(r.word)
+    } else {
+        Err(bad("sysfs event value exceeds format"))
+    }
+}
+
+/// Scatters `value` into the format's bit ranges, low bits first.
+#[cfg(not(vesper_port))]
+fn place(spec: &FormatSpec, value: u64) -> Result<u64, Unavailable> {
+    place_rust(spec, value)
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn place_rust(spec: &FormatSpec, mut value: u64) -> Result<u64, Unavailable> {
     let mut out = 0u64;
     for &(lo, hi) in &spec.ranges {
         let width = hi - lo + 1;
@@ -497,5 +591,111 @@ mod tests {
             assert_eq!(HardwareEvent::parse(event.name()), Some(event));
         }
         assert_eq!(HardwareEvent::parse("cycles"), None);
+    }
+
+    #[test]
+    fn events_port_matches_rust() {
+        for event in HardwareEvent::ALL {
+            assert_eq!(event.generic(), event.generic_rust(), "{event:?}");
+        }
+        let format_cases = [
+            "config:0-7",
+            "config:0-7,16-23",
+            "config1:0-15,32",
+            " config:18 ",
+            "config:0-63",
+            "config2:0-7",
+            "config:7-0",
+            "config:64",
+            "config",
+            "config:a",
+            "config:0,1,2,3,4,5,6,7,8",
+        ];
+        for text in format_cases {
+            let port_res = parse_format(text);
+            let rust_res = parse_format_rust(text);
+            assert_eq!(port_res.is_ok(), rust_res.is_ok(), "{text}");
+            if let (Ok(p), Ok(r)) = (port_res, rust_res) {
+                assert_eq!(p, r, "{text}");
+                for v in [0u64, 1, 0x3c, 0xff, 0x100, 0x1234, u64::MAX] {
+                    assert_eq!(
+                        place(&p, v).is_ok(),
+                        place_rust(&r, v).is_ok(),
+                        "{text} v={v}"
+                    );
+                    if let (Ok(pw), Ok(rw)) = (place(&p, v), place_rust(&r, v)) {
+                        assert_eq!(pw, rw, "{text} v={v}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
+    #[ignore = "ABBA speed benchmark; run with --ignored --nocapture"]
+    fn abba_parse_format_and_place() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const WARMUP_ITERS: usize = 200;
+        const BENCH_ITERS: usize = 20_000;
+        const ROUNDS: usize = 5;
+        const INPUT: &str = "config:0-7,16-23";
+        const VALUE: u64 = 0x1234;
+
+        let run_port = |iters: usize| -> u64 {
+            let mut acc = 0u64;
+            for _ in 0..iters {
+                if let Ok(spec) = parse_format(black_box(INPUT))
+                    && let Ok(w) = place(&spec, black_box(VALUE))
+                {
+                    acc = acc.wrapping_add(w);
+                }
+            }
+            acc
+        };
+        let run_rust = |iters: usize| -> u64 {
+            let mut acc = 0u64;
+            for _ in 0..iters {
+                if let Ok(spec) = parse_format_rust(black_box(INPUT))
+                    && let Ok(w) = place_rust(&spec, black_box(VALUE))
+                {
+                    acc = acc.wrapping_add(w);
+                }
+            }
+            acc
+        };
+
+        black_box(run_port(WARMUP_ITERS));
+        black_box(run_rust(WARMUP_ITERS));
+
+        let mut ratios = Vec::with_capacity(ROUNDS);
+        for _ in 0..ROUNDS {
+            let t0 = Instant::now();
+            black_box(run_port(BENCH_ITERS));
+            let a1 = t0.elapsed().as_nanos() as f64;
+
+            let t1 = Instant::now();
+            black_box(run_rust(BENCH_ITERS));
+            let b1 = t1.elapsed().as_nanos() as f64;
+
+            let t2 = Instant::now();
+            black_box(run_rust(BENCH_ITERS));
+            let b2 = t2.elapsed().as_nanos() as f64;
+
+            let t3 = Instant::now();
+            black_box(run_port(BENCH_ITERS));
+            let a2 = t3.elapsed().as_nanos() as f64;
+
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|x, y| x.total_cmp(y));
+        let median = ratios[ROUNDS / 2];
+        println!(
+            "abba_parse_format_and_place: median={median:.3}x [{:.3}, {:.3}]",
+            ratios[0],
+            ratios[ROUNDS - 1]
+        );
     }
 }

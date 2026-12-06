@@ -72,6 +72,10 @@ LOOM_CRATES = {
     ],
     "crates/vesper-bench-pmu": [
         struct(
+            name = "events_port_package",
+            directory = "port/events_port",
+        ),
+        struct(
             name = "port_package",
             directory = "vesper",
             vsys = [

@@ -1,0 +1,273 @@
+// Vesper port of vesper-bench-pmu events.rs (@vesper/bench-pmu-port).
+//
+// @export abi 3
+
+const PERF_TYPE_HARDWARE: u32 = 0;
+const PERF_TYPE_HW_CACHE: u32 = 3;
+const PERF_COUNT_HW_BRANCH_MISSES: u64 = 5;
+const PERF_COUNT_HW_REF_CPU_CYCLES: u64 = 9;
+const PERF_COUNT_HW_CACHE_L1D: u64 = 0;
+const PERF_COUNT_HW_CACHE_LL: u64 = 2;
+const PERF_COUNT_HW_CACHE_OP_READ: u64 = 0;
+const PERF_COUNT_HW_CACHE_RESULT_MISS: u64 = 1;
+const CACHE_OP_SHIFT: u64 = 8;
+const CACHE_RESULT_SHIFT: u64 = 16;
+
+const EVENT_REF_CYCLES: u32 = 0;
+const EVENT_L1D_READ_MISSES: u32 = 1;
+const EVENT_LLC_READ_MISSES: u32 = 2;
+const EVENT_BRANCH_MISPREDICTS: u32 = 3;
+
+const U64_BITS: u64 = 64;
+const U64_MAX: u64 = 18446744073709551615;
+const MAX_FORMAT_RANGES: u64 = 8;
+const CONFIG_WORD: u32 = 0;
+const CONFIG1_WORD: u32 = 1;
+const PACKED_HI_SHIFT: u64 = 8;
+const PACKED_MASK: u64 = 255;
+
+const ASCII_TAB: u8 = 9;
+const ASCII_LF: u8 = 10;
+const ASCII_CR: u8 = 13;
+const ASCII_SPACE: u8 = 32;
+const ASCII_COMMA: u8 = 44;
+const ASCII_DASH: u8 = 45;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const ASCII_COLON: u8 = 58;
+const ASCII_ONE: u8 = 49;
+const ASCII_C: u8 = 99;
+const ASCII_F: u8 = 102;
+const ASCII_G: u8 = 103;
+const ASCII_I: u8 = 105;
+const ASCII_N: u8 = 110;
+const ASCII_O: u8 = 111;
+const DECIMAL_BASE: u64 = 10;
+
+const ERR_NONE: u32 = 0;
+const ERR_FORMAT: u32 = 1;
+const ERR_FORMAT_WORD: u32 = 2;
+const ERR_FORMAT_BIT: u32 = 3;
+const ERR_FORMAT_RANGE: u32 = 4;
+const ERR_FORMAT_RANGES: u32 = 5;
+
+fn u64_at(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn byte_at(in s: Slice[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+pub copy struct GenericEncodingResult {
+    ok: bool,
+    event_type: u32,
+    config: u64
+}
+
+fn read_misses_config(cache: u64) -> u64 {
+    cache
+        | (PERF_COUNT_HW_CACHE_OP_READ << CACHE_OP_SHIFT)
+        | (PERF_COUNT_HW_CACHE_RESULT_MISS << CACHE_RESULT_SHIFT)
+}
+
+// `HardwareEvent::generic`: returns `(type, config)` for Linux generic events.
+pub fn pmu_generic_encoding(event_id: u32) -> GenericEncodingResult {
+    if event_id == EVENT_REF_CYCLES {
+        return GenericEncodingResult {
+            ok: true,
+            event_type: PERF_TYPE_HARDWARE,
+            config: PERF_COUNT_HW_REF_CPU_CYCLES
+        };
+    }
+    if event_id == EVENT_BRANCH_MISPREDICTS {
+        return GenericEncodingResult {
+            ok: true,
+            event_type: PERF_TYPE_HARDWARE,
+            config: PERF_COUNT_HW_BRANCH_MISSES
+        };
+    }
+    if event_id == EVENT_L1D_READ_MISSES {
+        return GenericEncodingResult {
+            ok: true,
+            event_type: PERF_TYPE_HW_CACHE,
+            config: read_misses_config(PERF_COUNT_HW_CACHE_L1D)
+        };
+    }
+    if event_id == EVENT_LLC_READ_MISSES {
+        return GenericEncodingResult {
+            ok: true,
+            event_type: PERF_TYPE_HW_CACHE,
+            config: read_misses_config(PERF_COUNT_HW_CACHE_LL)
+        };
+    }
+    GenericEncodingResult { ok: false, event_type: 0, config: 0 }
+}
+
+pub copy struct PlaceBitsResult {
+    ok: bool,
+    word: u64
+}
+
+// `events::place`: scatters `value` into packed `(lo | (hi << 8))` bit ranges.
+pub fn pmu_place_bits(in ranges: Slice[u64], value: u64) -> PlaceBitsResult {
+    let mut acc: u64 = 0;
+    let mut rem: u64 = value;
+    let n: u64 = ranges.len();
+    for i in 0..n {
+        let packed: u64 = u64_at(in ranges, i);
+        let lo: u64 = packed & PACKED_MASK;
+        let hi: u64 = (packed >> PACKED_HI_SHIFT) & PACKED_MASK;
+        let width: u64 = wrapping_add(wrapping_sub(hi, lo), 1);
+        let mut mask: u64 = U64_MAX;
+        if width != U64_BITS {
+            mask = wrapping_sub(wrapping_shl_u64(1, wrapping_u32(width)), 1);
+        }
+        acc = acc | wrapping_shl_u64(rem & mask, wrapping_u32(lo));
+        if width == U64_BITS {
+            rem = 0;
+        } else {
+            rem = wrapping_shr_u64(rem, wrapping_u32(width));
+        }
+    }
+    if rem != 0 {
+        return PlaceBitsResult { ok: false, word: 0 };
+    }
+    PlaceBitsResult { ok: true, word: acc }
+}
+
+fn is_ws(b: u8) -> bool {
+    b == ASCII_SPACE || b == ASCII_TAB || b == ASCII_LF || b == ASCII_CR
+}
+
+fn parse_u64_dec(in s: Slice[u8], start: u64, end: u64) -> u64 {
+    if start >= end {
+        return U64_MAX;
+    }
+    let mut acc: u64 = 0;
+    for i in start..end {
+        let b: u8 = byte_at(in s, i);
+        if b < ASCII_ZERO || b > ASCII_NINE {
+            return U64_MAX;
+        }
+        let d: u64 = widen_u64(wrapping_sub(b, ASCII_ZERO));
+        if acc > wrapping_sub(wrapping_sub(U64_MAX, 1), d) / DECIMAL_BASE {
+            return U64_MAX;
+        }
+        acc = wrapping_add(wrapping_mul(acc, DECIMAL_BASE), d);
+    }
+    acc
+}
+
+pub copy struct ParseFormatResult {
+    ok: bool,
+    err_code: u32,
+    word: u32,
+    count: u64
+}
+
+// `events::parse_format`: parses `config:0-7,21` or `config1:0-15` into packed ranges.
+pub fn pmu_parse_format(in text: Slice[u8], inout out_ranges: Slice[u64]) -> ParseFormatResult {
+    let mut start: u64 = 0;
+    let mut end: u64 = text.len();
+    loop {
+        if !(start < end && is_ws(byte_at(in text, start))) {
+            break;
+        }
+        start = wrapping_add(start, 1);
+    }
+    loop {
+        if !(end > start && is_ws(byte_at(in text, wrapping_sub(end, 1)))) {
+            break;
+        }
+        end = wrapping_sub(end, 1);
+    }
+    let mut colon: u64 = start;
+    let mut found_colon: bool = false;
+    for j in start..end {
+        if byte_at(in text, j) == ASCII_COLON {
+            colon = j;
+            found_colon = true;
+            break;
+        }
+    }
+    if !found_colon {
+        return ParseFormatResult { ok: false, err_code: ERR_FORMAT, word: 0, count: 0 };
+    }
+    let wlen: u64 = wrapping_sub(colon, start);
+    let mut word: u32 = CONFIG_WORD;
+    let is_config_prefix: bool = (wlen == 6 || wlen == 7)
+        && byte_at(in text, start) == ASCII_C
+        && byte_at(in text, wrapping_add(start, 1)) == ASCII_O
+        && byte_at(in text, wrapping_add(start, 2)) == ASCII_N
+        && byte_at(in text, wrapping_add(start, 3)) == ASCII_F
+        && byte_at(in text, wrapping_add(start, 4)) == ASCII_I
+        && byte_at(in text, wrapping_add(start, 5)) == ASCII_G;
+    if !is_config_prefix {
+        return ParseFormatResult { ok: false, err_code: ERR_FORMAT_WORD, word: 0, count: 0 };
+    }
+    if wlen == 7 {
+        if byte_at(in text, wrapping_add(start, 6)) != ASCII_ONE {
+            return ParseFormatResult { ok: false, err_code: ERR_FORMAT_WORD, word: 0, count: 0 };
+        }
+        word = CONFIG1_WORD;
+    }
+    let mut count: u64 = 0;
+    let mut p: u64 = wrapping_add(colon, 1);
+    loop {
+        if p > end {
+            break;
+        }
+        let mut comma: u64 = end;
+        for j in p..end {
+            if byte_at(in text, j) == ASCII_COMMA {
+                comma = j;
+                break;
+            }
+        }
+        let mut dash: u64 = comma;
+        let mut found_dash: bool = false;
+        for j in p..comma {
+            if byte_at(in text, j) == ASCII_DASH {
+                dash = j;
+                found_dash = true;
+                break;
+            }
+        }
+        let mut lo: u64 = 0;
+        let mut hi: u64 = 0;
+        if found_dash {
+            lo = parse_u64_dec(in text, p, dash);
+            hi = parse_u64_dec(in text, wrapping_add(dash, 1), comma);
+        } else {
+            lo = parse_u64_dec(in text, p, comma);
+            hi = lo;
+        }
+        if lo == U64_MAX || hi == U64_MAX {
+            return ParseFormatResult { ok: false, err_code: ERR_FORMAT_BIT, word: 0, count: 0 };
+        }
+        if lo > hi || hi >= U64_BITS {
+            return ParseFormatResult { ok: false, err_code: ERR_FORMAT_RANGE, word: 0, count: 0 };
+        }
+        if count >= MAX_FORMAT_RANGES || count >= out_ranges.len() {
+            return ParseFormatResult { ok: false, err_code: ERR_FORMAT_RANGES, word: 0, count: 0 };
+        }
+        let packed: u64 = lo | (hi << PACKED_HI_SHIFT);
+        out_ranges.try_set(count, packed);
+        count = wrapping_add(count, 1);
+        if comma == end {
+            break;
+        }
+        p = wrapping_add(comma, 1);
+    }
+    if count == 0 || count > MAX_FORMAT_RANGES {
+        return ParseFormatResult { ok: false, err_code: ERR_FORMAT_RANGES, word: 0, count: 0 };
+    }
+    ParseFormatResult { ok: true, err_code: ERR_NONE, word: word, count: count }
+}

@@ -69,6 +69,12 @@ use std::{fmt, marker::PhantomData, rc::Rc};
 
 pub mod alloc;
 pub mod events;
+
+#[cfg(vesper_port)]
+#[rustfmt::skip]
+#[allow(unsafe_code, missing_docs, dead_code)]
+#[path = "../port/binding.rs"]
+mod binding;
 pub use alloc::{
     AllocationCounts, AllocationDelta, AllocationObserver, CountingAllocator,
     counting_allocator_installed,
