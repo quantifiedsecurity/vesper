@@ -16,6 +16,9 @@ unsafe extern "C" {
     fn vesper_loom_sandbox_policy_is_prefix(a: *mut u64, b: *mut u64) -> i64;
     fn vesper_loom_sandbox_policy_validate_guest_path(path: *mut u64) -> i64;
     fn vesper_loom_sandbox_policy_validate_limits(fuel: i64, max_memory_bytes: i64, max_instances: i64, backstop_is_zero: i64) -> i64;
+    fn vesper_loom_sandbox_quote_valid_int(text: *mut u64) -> i64;
+    fn vesper_loom_sandbox_quote_valid_punct(text: *mut u64) -> i64;
+    fn vesper_loom_sandbox_quote_valid_string(s: *mut u64) -> i64;
     fn vesper_loom_sandbox_transport_check_tokens(result: *mut u64, words: *mut u64, max_tokens: i64, max_scopes_per_token: i64, max_total_scopes: i64, max_text_bytes: i64) -> i64;
 }
 
@@ -56,6 +59,33 @@ pub fn policy_validate_limits(fuel: u64, max_memory_bytes: u64, max_instances: u
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_loom_sandbox_policy_validate_limits(fuel as i64, max_memory_bytes as i64, max_instances as i64, backstop_is_zero as i64) };
     raw as u8
+}
+
+/// Calls `quote_valid_int` of the Vesper library `loom_sandbox` (`vesper_loom_sandbox_quote_valid_int`).
+pub fn quote_valid_int(text: &str) -> bool {
+    // SAFETY: `vesper_loom_sandbox_quote_valid_int` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(text, |view_text| unsafe { vesper_loom_sandbox_quote_valid_int(view_text) });
+    raw != 0
+}
+
+/// Calls `quote_valid_punct` of the Vesper library `loom_sandbox` (`vesper_loom_sandbox_quote_valid_punct`).
+pub fn quote_valid_punct(text: &str) -> bool {
+    // SAFETY: `vesper_loom_sandbox_quote_valid_punct` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(text, |view_text| unsafe { vesper_loom_sandbox_quote_valid_punct(view_text) });
+    raw != 0
+}
+
+/// Calls `quote_valid_string` of the Vesper library `loom_sandbox` (`vesper_loom_sandbox_quote_valid_string`).
+pub fn quote_valid_string(s: &str) -> bool {
+    // SAFETY: `vesper_loom_sandbox_quote_valid_string` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(s, |view_s| unsafe { vesper_loom_sandbox_quote_valid_string(view_s) });
+    raw != 0
 }
 
 /// Calls `transport_check_tokens` of the Vesper library `loom_sandbox` (`vesper_loom_sandbox_transport_check_tokens`).

@@ -17,19 +17,28 @@ const CHECKED_TEXT_WORK_PER_BYTE: usize = 2;
 /// Work units charged per byte of packed guest text (bounds, UTF-8, copy).
 const PACKED_TEXT_WORK_PER_BYTE: usize = 4;
 /// The one multi-character punctuation token (path separator).
+#[cfg(any(not(vesper_port), test))]
 const PATH_SEPARATOR: &str = "::";
 /// Last ASCII control byte, which JSON strings must escape.
+#[cfg(any(not(vesper_port), test))]
 const LAST_ASCII_CONTROL: u8 = 0x1f;
 /// UTF-16 high (leading) surrogate code units.
+#[cfg(any(not(vesper_port), test))]
 const HIGH_SURROGATES: std::ops::RangeInclusive<u16> = 0xd800..=0xdbff;
 /// UTF-16 low (trailing) surrogate code units.
+#[cfg(any(not(vesper_port), test))]
 const LOW_SURROGATES: std::ops::RangeInclusive<u16> = 0xdc00..=0xdfff;
 /// Introduces a `\uXXXX` escape inside a string literal.
+#[cfg(any(not(vesper_port), test))]
 const UNICODE_ESCAPE_PREFIX: &[u8] = b"\\u";
 /// Hex digits in a `\uXXXX` escape.
+#[cfg(any(not(vesper_port), test))]
 const UNICODE_ESCAPE_DIGITS: usize = 4;
+#[cfg(any(not(vesper_port), test))]
 const HEX_PREFIX: &str = "0x";
+#[cfg(any(not(vesper_port), test))]
 const HEX_RADIX: u64 = 16;
+#[cfg(any(not(vesper_port), test))]
 const DECIMAL_RADIX: u64 = 10;
 /// VFQI/schema1 fixed bytes: magic (4), schema version (4), macro kind (1),
 /// slot count (4), argument count (4) and the entry's length prefix (4).
@@ -493,15 +502,25 @@ pub fn valid_token(kind: TokenKind, text: &str) -> bool {
                 .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '@')
                 && c.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/'))
         }
-        TokenKind::IntLiteral => valid_int(text),
+        TokenKind::IntLiteral => {
+            #[cfg(vesper_port)]
+            {
+                crate::binding::quote_valid_int(text)
+            }
+            #[cfg(not(vesper_port))]
+            {
+                valid_int(text)
+            }
+        }
         TokenKind::Punct => {
-            text == PATH_SEPARATOR
-                || (text.len() == 1
-                    && text.as_bytes()[0].is_ascii_punctuation()
-                    && !matches!(
-                        text.as_bytes()[0],
-                        b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'"' | b'@' | b'_'
-                    ))
+            #[cfg(vesper_port)]
+            {
+                crate::binding::quote_valid_punct(text)
+            }
+            #[cfg(not(vesper_port))]
+            {
+                valid_punct(text)
+            }
         }
         TokenKind::Open(d) => {
             text == match d {
@@ -517,9 +536,29 @@ pub fn valid_token(kind: TokenKind, text: &str) -> bool {
                 Delimiter::Brace => "}",
             }
         }
-        TokenKind::StringLiteral => valid_string(text),
+        TokenKind::StringLiteral => {
+            #[cfg(vesper_port)]
+            {
+                crate::binding::quote_valid_string(text)
+            }
+            #[cfg(not(vesper_port))]
+            {
+                valid_string(text)
+            }
+        }
     }
 }
+#[cfg(any(not(vesper_port), test))]
+fn valid_punct(text: &str) -> bool {
+    text == PATH_SEPARATOR
+        || (text.len() == 1
+            && text.as_bytes()[0].is_ascii_punctuation()
+            && !matches!(
+                text.as_bytes()[0],
+                b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'"' | b'@' | b'_'
+            ))
+}
+#[cfg(any(not(vesper_port), test))]
 fn valid_string(s: &str) -> bool {
     let b = s.as_bytes();
     if b.first() != Some(&b'"') || b.last() != Some(&b'"') || b.len() < 2 {
@@ -567,6 +606,7 @@ fn valid_string(s: &str) -> bool {
     }
     i == b.len() - 1
 }
+#[cfg(any(not(vesper_port), test))]
 fn hex4(b: &[u8], at: usize) -> Option<u16> {
     let digits = b.get(at..at.checked_add(UNICODE_ESCAPE_DIGITS)?)?;
     let mut n = 0u16;
@@ -581,6 +621,7 @@ fn hex4(b: &[u8], at: usize) -> Option<u16> {
     Some(n)
 }
 
+#[cfg(any(not(vesper_port), test))]
 fn valid_int(text: &str) -> bool {
     if !text.as_bytes().first().is_some_and(u8::is_ascii_digit) {
         return false;
@@ -636,4 +677,138 @@ pub fn invocation_size(inv: &Invocation) -> Result<usize, Error> {
         }
     }
     Ok(n)
+}
+
+#[cfg(all(test, vesper_port))]
+mod port_differential {
+    use super::*;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    #[test]
+    fn quote_valid_token_matches_rust_reference() {
+        let ints = [
+            "",
+            "0",
+            "42",
+            "1_000_000",
+            "0xdead_BEEF",
+            "0x",
+            "0x_",
+            "0xg",
+            "_1",
+            "18446744073709551615",
+            "18446744073709551616",
+            "0xffffffffffffffff",
+            "0x10000000000000000",
+            "12a",
+        ];
+        for &s in &ints {
+            assert_eq!(
+                crate::binding::quote_valid_int(s),
+                valid_int(s),
+                "int {s:?}"
+            );
+        }
+
+        let strings = [
+            "",
+            "\"",
+            "\"\"",
+            "\"hello\"",
+            "\"a\\nb\\tc\\\"\\\\\\/\\r\\f\\b\"",
+            "\"unterminated\\",
+            "\"bad\\x\"",
+            "\"ctrl\n\"",
+            "\"\\u0041\"",
+            "\"\\u00\"",
+            "\"\\uD83D\\uDE00\"",
+            "\"\\uD83D\"",
+            "\"\\uD83Dx\"",
+            "\"\\uDE00\"",
+            "\"\\uD83D\\u0041\"",
+        ];
+        for &s in &strings {
+            assert_eq!(
+                crate::binding::quote_valid_string(s),
+                valid_string(s),
+                "string {s:?}"
+            );
+        }
+
+        let puncts = [
+            "", "::", ":::", "+", "-", "*", "(", ")", "[", "]", "{", "}", "\"", "@", "_", "!", "~",
+            "a",
+        ];
+        for &s in &puncts {
+            assert_eq!(
+                crate::binding::quote_valid_punct(s),
+                valid_punct(s),
+                "punct {s:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn abba_quote_valid_token() {
+        const ROUNDS: usize = 40;
+        const ITERS: usize = 2_000;
+        let ints = ["42", "1_000_000", "0xdead_BEEF", "18446744073709551615"];
+        let strings = ["\"hello\"", "\"\\uD83D\\uDE00\"", "\"a\\nb\\tc\""];
+        let mut ratios = Vec::with_capacity(ROUNDS * 2);
+        for _ in 0..ROUNDS {
+            let t0 = Instant::now();
+            for _ in 0..ITERS {
+                for &s in &ints {
+                    black_box(crate::binding::quote_valid_int(black_box(s)));
+                }
+                for &s in &strings {
+                    black_box(crate::binding::quote_valid_string(black_box(s)));
+                }
+            }
+            let a1 = t0.elapsed().as_nanos().max(1) as f64;
+            let t1 = Instant::now();
+            for _ in 0..ITERS {
+                for &s in &ints {
+                    black_box(valid_int(black_box(s)));
+                }
+                for &s in &strings {
+                    black_box(valid_string(black_box(s)));
+                }
+            }
+            let b1 = t1.elapsed().as_nanos().max(1) as f64;
+            ratios.push(a1 / b1);
+
+            let t2 = Instant::now();
+            for _ in 0..ITERS {
+                for &s in &ints {
+                    black_box(valid_int(black_box(s)));
+                }
+                for &s in &strings {
+                    black_box(valid_string(black_box(s)));
+                }
+            }
+            let b2 = t2.elapsed().as_nanos().max(1) as f64;
+            let t3 = Instant::now();
+            for _ in 0..ITERS {
+                for &s in &ints {
+                    black_box(crate::binding::quote_valid_int(black_box(s)));
+                }
+                for &s in &strings {
+                    black_box(crate::binding::quote_valid_string(black_box(s)));
+                }
+            }
+            let a2 = t3.elapsed().as_nanos().max(1) as f64;
+            ratios.push(a2 / b2);
+        }
+        ratios.sort_by(f64::total_cmp);
+        let n = ratios.len();
+        eprintln!(
+            "quote_valid_token port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[n / 2],
+            ratios[(n * 25) / 1000],
+            ratios[(n * 975) / 1000]
+        );
+    }
 }
