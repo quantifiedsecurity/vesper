@@ -3485,14 +3485,58 @@ pub(crate) fn round_stack_reference(d: u32) -> u32 {
     d.max(1).div_ceil(STACK_DEPTH_ALIGN) * STACK_DEPTH_ALIGN
 }
 
+#[cfg(vesper_port)]
+fn reg_or_null_tag_and_id(p: &RegType) -> (u64, u64) {
+    const T_OTHER: u64 = 0;
+    const T_MAP_VALUE_OR_NULL: u64 = 9;
+    const T_MEM_OR_NULL: u64 = 11;
+    const T_SOCKET_OR_NULL: u64 = 14;
+    match *p {
+        RegType::MapValueOrNull { id, .. } => (T_MAP_VALUE_OR_NULL, u64::from(id)),
+        RegType::MemOrNull { id, .. } => (T_MEM_OR_NULL, u64::from(id)),
+        RegType::SocketOrNull { id, .. } => (T_SOCKET_OR_NULL, u64::from(id)),
+        _ => (T_OTHER, 0),
+    }
+}
+
+#[cfg(vesper_port)]
+#[allow(dead_code)]
 fn is_or_null(p: &RegType) -> bool {
+    let (tag, _) = reg_or_null_tag_and_id(p);
+    crate::port::ffi::verifier_reg_is_or_null(tag)
+}
+
+#[cfg(not(vesper_port))]
+#[allow(dead_code)]
+fn is_or_null(p: &RegType) -> bool {
+    is_or_null_reference(p)
+}
+
+#[cfg(any(test, not(vesper_port)))]
+#[allow(dead_code)]
+fn is_or_null_reference(p: &RegType) -> bool {
     matches!(
         p,
         RegType::MapValueOrNull { .. } | RegType::MemOrNull { .. } | RegType::SocketOrNull { .. }
     )
 }
 
+#[cfg(vesper_port)]
+#[allow(dead_code)]
 fn null_id(p: &RegType) -> u32 {
+    let (tag, id) = reg_or_null_tag_and_id(p);
+    crate::port::ffi::verifier_reg_null_id(tag, id) as u32
+}
+
+#[cfg(not(vesper_port))]
+#[allow(dead_code)]
+fn null_id(p: &RegType) -> u32 {
+    null_id_reference(p)
+}
+
+#[cfg(any(test, not(vesper_port)))]
+#[allow(dead_code)]
+fn null_id_reference(p: &RegType) -> u32 {
     match *p {
         RegType::MapValueOrNull { id, .. }
         | RegType::MemOrNull { id, .. }
@@ -3682,6 +3726,77 @@ mod byte_mask_differential {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "verifier::byte_mask port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+}
+
+#[cfg(all(test, vesper_port))]
+mod or_null_differential {
+    use super::*;
+
+    #[test]
+    fn vesper_is_or_null_and_null_id_match_reference() {
+        let cases = [
+            RegType::NotInit,
+            RegType::Scalar(Scalar::konst(42)),
+            RegType::MapValueOrNull { map: 0, id: 7 },
+            RegType::MemOrNull {
+                size: 16,
+                id: 11,
+                ref_id: 3,
+            },
+            RegType::SocketOrNull { id: 19, ref_id: 5 },
+            RegType::Socket { ref_id: 5 },
+        ];
+        for r in &cases {
+            assert_eq!(is_or_null(r), is_or_null_reference(r), "r={r:?}");
+            assert_eq!(null_id(r), null_id_reference(r), "r={r:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_or_null() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 7;
+        let r = RegType::MemOrNull {
+            size: 16,
+            id: 11,
+            ref_id: 3,
+        };
+        let time = |f: &mut dyn FnMut()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let mut port = || {
+            let _ = std::hint::black_box((is_or_null(&r), null_id(&r)));
+        };
+        let mut rust = || {
+            let _ = std::hint::black_box((is_or_null_reference(&r), null_id_reference(&r)));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (
+                time(&mut port),
+                time(&mut rust),
+                time(&mut rust),
+                time(&mut port),
+            );
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "verifier::or_null port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]

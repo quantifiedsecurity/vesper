@@ -1293,6 +1293,8 @@ unsafe extern "C" {
     fn vesper_ebpf_verifier_byte_mask(first: i64, n: i64) -> i64;
     fn vesper_ebpf_verifier_new_pools(result: *mut u64) -> i64;
     fn vesper_ebpf_verifier_refine_jmp(result: *mut u64, op: *mut u64, wide: i64, a: *mut u64, b: *mut u64, holds: i64) -> i64;
+    fn vesper_ebpf_verifier_reg_is_or_null(tag: i64) -> i64;
+    fn vesper_ebpf_verifier_reg_null_id(tag: i64, id: i64) -> i64;
     fn vesper_ebpf_verifier_round_stack(d: i64) -> i64;
     fn vesper_ebpf_verifier_scalar_alu(result: *mut u64, op: *mut u64, wide: i64, a: *mut u64, b: *mut u64) -> i64;
     fn vesper_ebpf_verifier_sext_imm(imm: i64, width: i64) -> i64;
@@ -2803,6 +2805,24 @@ pub fn verifier_refine_jmp(op: crate::port::vesper__ebpf__insn__JmpOp, wide: boo
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_ebpf_verifier_refine_jmp(result.as_mut_ptr(), arg_op.as_mut_ptr(), wide as i64, arg_a.as_mut_ptr(), arg_b.as_mut_ptr(), holds as i64) };
     <Option<(crate::port::vesper__ebpf__scalar__Scalar, crate::port::vesper__ebpf__scalar__Scalar)> as Abi>::get(&result[0..])
+}
+
+/// Calls `verifier_reg_is_or_null` of the Vesper library `ebpf` (`vesper_ebpf_verifier_reg_is_or_null`).
+pub fn verifier_reg_is_or_null(tag: u64) -> bool {
+    // SAFETY: `vesper_ebpf_verifier_reg_is_or_null` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ebpf_verifier_reg_is_or_null(tag as i64) };
+    raw != 0
+}
+
+/// Calls `verifier_reg_null_id` of the Vesper library `ebpf` (`vesper_ebpf_verifier_reg_null_id`).
+pub fn verifier_reg_null_id(tag: u64, id: u64) -> u64 {
+    // SAFETY: `vesper_ebpf_verifier_reg_null_id` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ebpf_verifier_reg_null_id(tag as i64, id as i64) };
+    raw as u64
 }
 
 /// Calls `verifier_round_stack` of the Vesper library `ebpf` (`vesper_ebpf_verifier_round_stack`).
