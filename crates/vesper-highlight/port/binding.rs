@@ -32,6 +32,7 @@ unsafe extern "C" {
     fn vesper_highlight_color_quantize(r_bits: i64, g_bits: i64, b_bits: i64) -> i64;
     fn vesper_highlight_color_relative_luminance_from_lin(r_bits: i64, g_bits: i64, b_bits: i64) -> i64;
     fn vesper_highlight_css_hex6(hex: i64, dst: *mut u64) -> i64;
+    fn vesper_highlight_css_vars(hexes: *mut u64, dst: *mut u64) -> i64;
     fn vesper_highlight_facts_check_range(start: i64, end: i64, src_len: i64, start_boundary: i64, end_boundary: i64) -> i64;
     fn vesper_highlight_facts_exact_span(starts: *mut u64, ends: *mut u64, r_start: i64, r_end: i64) -> i64;
     fn vesper_highlight_facts_inside_range(starts: *mut u64, ends: *mut u64, r_start: i64, r_end: i64, out_bounds: *mut u64) -> i64;
@@ -39,6 +40,7 @@ unsafe extern "C" {
     fn vesper_highlight_html_escape(src: *mut u64, dst: *mut u64) -> i64;
     fn vesper_highlight_json_string_escape(src: *mut u64, dst: *mut u64) -> i64;
     fn vesper_highlight_palette_max_channel_diff(a: i64, b: i64) -> i64;
+    fn vesper_highlight_palette_rel_lum_x1000(lum_bits: i64) -> i64;
     fn vesper_highlight_tier0(source: *mut u64, fail: *mut u64) -> i64;
     fn vesper_highlight_tier0_tokens(source: *mut u64, fail: *mut u64) -> i64;
     fn vesper_highlight_verify_lossless_spans(src_len: i64, starts: *mut u64, ends: *mut u64, out_err: *mut u64) -> i64;
@@ -123,6 +125,15 @@ pub fn css_hex6(hex: u32, dst: &mut [u8]) -> bool {
     raw != 0
 }
 
+/// Calls `css_vars` of the Vesper library `highlight` (`vesper_highlight_css_vars`).
+pub fn css_vars(hexes: &[u32], dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_highlight_css_vars` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(hexes, |view_hexes| vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_highlight_css_vars(view_hexes, view_dst) }));
+    raw as u64
+}
+
 /// Calls `facts_check_range` of the Vesper library `highlight` (`vesper_highlight_facts_check_range`).
 pub fn facts_check_range(start: u64, end: u64, src_len: u64, start_boundary: bool, end_boundary: bool) -> bool {
     // SAFETY: `vesper_highlight_facts_check_range` has exactly this signature in the export ABI; every
@@ -184,6 +195,15 @@ pub fn palette_max_channel_diff(a: u32, b: u32) -> u8 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_highlight_palette_max_channel_diff(a as i64, b as i64) };
     raw as u8
+}
+
+/// Calls `palette_rel_lum_x1000` of the Vesper library `highlight` (`vesper_highlight_palette_rel_lum_x1000`).
+pub fn palette_rel_lum_x1000(lum_bits: u64) -> u32 {
+    // SAFETY: `vesper_highlight_palette_rel_lum_x1000` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_highlight_palette_rel_lum_x1000(lum_bits as i64) };
+    raw as u32
 }
 
 /// Calls `tier0` of the Vesper library `highlight` (`vesper_highlight_tier0`).

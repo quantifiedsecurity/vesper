@@ -1240,20 +1240,91 @@ fn hex_nibble(n: u32) -> u8 {
     }
 }
 
-pub fn css_hex6(hex: u32, inout dst: Slice[u8]) -> bool {
-    if dst.len() < 6 {
-        return false;
-    }
+const CSS_ROLE_COUNT: u64 = 8;
+const CSS_HEX_DIGITS: u64 = 6;
+const CSS_SEMICOLON: u8 = 59;
+const CSS_COLON: u8 = 58;
+const CSS_HASH: u8 = 35;
+
+fn css_write_bytes(in src: Slice[u8], inout dst: Slice[u8], start: u64) -> u64 {
+    let n = src.len();
     let mut i: u64 = 0;
+    let mut out_len = start;
     loop {
-        if i >= 6 {
+        if i >= n {
             break;
         }
-        let shift = wrapping_u32(wrapping_mul(wrapping_sub(5, i), 4));
-        dst.try_set(i, hex_nibble(wrapping_shr_u32(hex, shift)));
+        dst.try_set(out_len, wire_g8(in src, i));
+        out_len = wrapping_add(out_len, 1);
         i = wrapping_add(i, 1);
     }
+    out_len
+}
+
+fn css_write_hex6(hex: u32, inout dst: Slice[u8], start: u64) -> u64 {
+    let mut i: u64 = 0;
+    loop {
+        if i >= CSS_HEX_DIGITS {
+            break;
+        }
+        let shift = wrapping_u32(wrapping_mul(wrapping_sub(CSS_HEX_DIGITS - 1, i), 4));
+        dst.try_set(wrapping_add(start, i), hex_nibble(wrapping_shr_u32(hex, shift)));
+        i = wrapping_add(i, 1);
+    }
+    wrapping_add(start, CSS_HEX_DIGITS)
+}
+
+fn css_role_var(idx: u64) -> Str {
+    if idx == 0 {
+        "--vc-bg-card"
+    } else if idx == 1 {
+        "--vc-fg-primary"
+    } else if idx == 2 {
+        "--vc-linear"
+    } else if idx == 3 {
+        "--vc-inout"
+    } else if idx == 4 {
+        "--vc-effect"
+    } else if idx == 5 {
+        "--vc-wire-proof"
+    } else if idx == 6 {
+        "--vc-keyword"
+    } else {
+        "--vc-comment"
+    }
+}
+
+pub fn css_hex6(hex: u32, inout dst: Slice[u8]) -> bool {
+    if dst.len() < CSS_HEX_DIGITS {
+        return false;
+    }
+    let _end = css_write_hex6(hex, inout dst, 0);
     true
+}
+
+pub fn css_vars(in hexes: Slice[u32], inout dst: Slice[u8]) -> u64 {
+    if hexes.len() < CSS_ROLE_COUNT {
+        return 0;
+    }
+    let mut out_len: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= CSS_ROLE_COUNT {
+            break;
+        }
+        if i > 0 {
+            dst.try_set(out_len, CSS_SEMICOLON);
+            out_len = wrapping_add(out_len, 1);
+        }
+        out_len = css_write_bytes(in css_role_var(i).as_bytes(), inout dst, out_len);
+        dst.try_set(out_len, CSS_COLON);
+        dst.try_set(wrapping_add(out_len, 1), CSS_HASH);
+        out_len = wrapping_add(out_len, 2);
+        let hex = facts_g32(in hexes, i);
+        out_len = css_write_hex6(hex, inout dst, out_len);
+        i = wrapping_add(i, 1);
+    }
+    out_len
 }
 
 // ---------------------------------------------------------------------------
@@ -1646,12 +1717,15 @@ const QUANTIZE_ZERO: f64 = 0.0;
 const QUANTIZE_MAX_F64: f64 = 255.0;
 const QUANTIZE_MAX_U32: u32 = 255;
 const QUANTIZE_CLIPPED_SHIFT: u32 = 24;
+const PALETTE_LUM_SCALE: f64 = 1000.0;
+const PALETTE_U32_MAX_F64: f64 = 4294967295.0;
+const PALETTE_U32_MAX: u32 = 4294967295;
 
-fn quantize_channel(x: f64) -> u32 {
+fn round_nonneg_f64_u32(x: f64, max_f64: f64, max_u32: u32) -> u32 {
     if !(x > QUANTIZE_ZERO) {
         0
-    } else if x >= QUANTIZE_MAX_F64 {
-        QUANTIZE_MAX_U32
+    } else if x >= max_f64 {
+        max_u32
     } else {
         let n = saturating_u64(x);
         let frac = x - nearest_f64(wrapping_i64(n));
@@ -1661,6 +1735,15 @@ fn quantize_channel(x: f64) -> u32 {
             wrapping_u32(n)
         }
     }
+}
+
+fn quantize_channel(x: f64) -> u32 {
+    round_nonneg_f64_u32(x, QUANTIZE_MAX_F64, QUANTIZE_MAX_U32)
+}
+
+pub fn palette_rel_lum_x1000(lum_bits: u64) -> u32 {
+    let scaled = from_bits_f64(lum_bits) * PALETTE_LUM_SCALE;
+    round_nonneg_f64_u32(scaled, PALETTE_U32_MAX_F64, PALETTE_U32_MAX)
 }
 
 fn channel_clipped(x: f64) -> bool {

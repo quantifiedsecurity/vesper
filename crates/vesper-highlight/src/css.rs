@@ -46,6 +46,22 @@ const ROLES: [SwatchRole; 8] = [
 ];
 
 fn vars(p: &ChromaPalette, out: &mut String) {
+    #[cfg(vesper_port)]
+    {
+        const CSS_VARS_BUF_LEN: usize = 256;
+        let hexes = ROLES.map(|role| p.swatch(role).srgb_hex);
+        let mut buf = [0u8; CSS_VARS_BUF_LEN];
+        let n = crate::port::css_vars(&hexes, &mut buf) as usize;
+        out.push_str(std::str::from_utf8(&buf[..n]).expect("ascii css vars"));
+    }
+    #[cfg(not(vesper_port))]
+    {
+        vars_reference(p, out);
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn vars_reference(p: &ChromaPalette, out: &mut String) {
     for (i, role) in ROLES.iter().enumerate() {
         if i > 0 {
             out.push(';');
@@ -56,6 +72,7 @@ fn vars(p: &ChromaPalette, out: &mut String) {
     }
 }
 
+#[cfg(any(not(vesper_port), test))]
 pub(crate) fn hex6(hex: u32) -> String {
     #[cfg(vesper_port)]
     {
@@ -100,4 +117,20 @@ pub fn stylesheet() -> String {
         ".vc-cr-br::after{content:\"\\A\"}",
     ));
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vars_matches_reference() {
+        for p in [ChromaPalette::vesper_dusk(), ChromaPalette::vesper_dawn()] {
+            let mut got = String::new();
+            let mut expected = String::new();
+            vars(&p, &mut got);
+            vars_reference(&p, &mut expected);
+            assert_eq!(got, expected);
+        }
+    }
 }
