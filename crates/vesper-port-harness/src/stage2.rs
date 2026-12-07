@@ -209,8 +209,12 @@ fn run_prepared(r: &Request<'_>, precompiled: bool, package: &Path) -> Result<Ou
         if precompiled {
             command.args(["-C", "cache=n", "--allow-precompiled"]);
         }
+        // A precompiled builder was compiled without the option, and wasmtime
+        // refuses to load code compiled for another engine configuration.
+        if !precompiled {
+            command.args(["-O", MEMORY_RESERVATION_OPTION]);
+        }
         command
-            .args(["-O", MEMORY_RESERVATION_OPTION])
             .arg("--dir")
             .arg(format!("{}::{GUEST_ROOT}", base.display()))
             .args(["--argv0", "port-builder"])
