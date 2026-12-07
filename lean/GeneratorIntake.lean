@@ -402,4 +402,13 @@ elab "generatorInput% " source:str raw:str : term => do
     (mkApp2 (mkConst ``Prod [.zero,.zero]) (mkConst ``Int) (mkConst ``Graph))
   elabTerm stx (some expected)
 
+-- The source's token list, computed while elaborating. Proofs check it against
+-- `Source.tokenize` in the kernel (`decide`); see `Source.parse_of_tokens`.
+open Elab Term in
+elab "sourceTokens% " source:str : term => do
+  match Source.tokenize source.getString with
+  | .ok tokens => return toExpr tokens
+  | .error e => throwError "invalid generator source: {e}"
+
+
 end Vesper.Generator.Intake

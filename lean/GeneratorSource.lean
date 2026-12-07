@@ -149,10 +149,26 @@ private def declaration (fuel : Nat) : Parser Parsed := do
   unless (← get).isEmpty do throw "unexpected source after generator declaration"
   return ⟨name, kind⟩
 
-def parse (source : String) : Except String Parsed := do
-  let tokens ← tokenize source
+-- `cbv` evaluates the lexer far more slowly than the kernel does, so a
+-- certificate checks a source's token list with `decide` and rewrites `parse`
+-- to `parseTokens` with `parse_of_tokens` before evaluating the parser.
+def parseTokens (tokens : List String) : Except String Parsed := do
   let (program, _) ← (declaration (tokens.length + 1)).run tokens
   return program
+
+def parse (source : String) : Except String Parsed := do
+  parseTokens (← tokenize source)
+
+theorem parse_of_tokens {source : String} {tokens : List String}
+    (lexed : (tokenize source).toOption = some tokens) : parse source = parseTokens tokens := by
+  unfold parse
+  cases h : tokenize source with
+  | error => simp [h, Except.toOption] at lexed
+  | ok actual =>
+    simp only [h, Except.toOption, Option.some.injEq] at lexed
+    subst lexed
+    rfl
+
 
 -- Concrete syntax for the ticket-transfer certificate. Each let runs its
 -- expression exactly once, even if the result is shadowed or unused.
