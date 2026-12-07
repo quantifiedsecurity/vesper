@@ -242,6 +242,36 @@ impl ChromaPalette {
     /// both against `bg_card`. `lean/ChromaHighlightSafety.lean` proves this
     /// integer test implies the stated ratio bound on the integer model.
     pub fn verify_contrast_gates(&self) -> Result<(), ChromaError> {
+        #[cfg(vesper_port)]
+        {
+            let foreground = [
+                self.fg_default,
+                self.linear_amber,
+                self.inout_cyan,
+                self.effect_iris,
+                self.wire_emerald,
+                self.keyword_rose,
+                self.comment_slate,
+            ];
+            let lums = foreground.map(|sw| sw.rel_lum_x1000);
+            let fail_idx =
+                crate::port::palette_verify_contrast_gates(self.bg_card.rel_lum_x1000, &lums);
+            if fail_idx == u64::MAX {
+                Ok(())
+            } else {
+                Err(ChromaError::InsufficientContrast {
+                    srgb_hex: foreground[fail_idx as usize].srgb_hex,
+                })
+            }
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.verify_contrast_gates_reference()
+        }
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    fn verify_contrast_gates_reference(&self) -> Result<(), ChromaError> {
         let bg = self.bg_card.rel_lum_x1000;
         let primary = [
             self.fg_default,
@@ -324,6 +354,7 @@ impl ChromaPalette {
 
 /// `num/den` contrast gate on luminance thousandths:
 /// `den * (max + 50) >= num * (min + 50)`, in u64 so it cannot overflow.
+#[cfg(any(not(vesper_port), test))]
 fn gate(a: u32, b: u32, num: u64, den: u64) -> bool {
     #[cfg(vesper_port)]
     {
@@ -372,6 +403,22 @@ mod tests {
             (500, 500, 1, 1),
         ] {
             assert_eq!(gate(a, b, num, den), gate_reference(a, b, num, den));
+        }
+    }
+
+    #[test]
+    fn verify_contrast_gates_matches_reference() {
+        let dusk = ChromaPalette::vesper_dusk();
+        let dawn = ChromaPalette::vesper_dawn();
+        let mut bad_primary = dusk.clone();
+        bad_primary.keyword_rose = dusk.bg_card;
+        let mut bad_comment = dawn.clone();
+        bad_comment.comment_slate = dawn.bg_card;
+        for p in [dusk, dawn, bad_primary, bad_comment] {
+            assert_eq!(
+                p.verify_contrast_gates(),
+                p.verify_contrast_gates_reference()
+            );
         }
     }
 }

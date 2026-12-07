@@ -37,19 +37,11 @@ impl ChromaTokenSpanWire {
             start: span.start,
             end: span.end,
         };
-        if span.end < span.start {
+        if !span_bounds_ok(span.start, span.end) {
             return Err(overflow);
         }
-        let byte_start = u32::try_from(span.start).map_err(|_| overflow.clone())?;
-        let byte_len = u32::try_from(span.end - span.start).map_err(|_| overflow.clone())?;
-        #[cfg(vesper_port)]
-        {
-            if crate::port::wire_checked_add_u32(byte_start, byte_len) == u64::MAX {
-                return Err(overflow);
-            }
-        }
-        #[cfg(not(vesper_port))]
-        byte_start.checked_add(byte_len).ok_or(overflow)?;
+        let byte_start = span.start as u32;
+        let byte_len = (span.end - span.start) as u32;
         Ok(Self {
             byte_start,
             byte_len,
@@ -176,4 +168,49 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<HighlightSpan>, ChromaError> {
         .iter()
         .map(|rec| ChromaTokenSpanWire::from_bytes(rec).to_span())
         .collect()
+}
+
+fn span_bounds_ok(start: usize, end: usize) -> bool {
+    #[cfg(vesper_port)]
+    {
+        crate::port::wire_span_bounds_ok(start as u64, end as u64)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        span_bounds_ok_reference(start, end)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn span_bounds_ok_reference(start: usize, end: usize) -> bool {
+    end >= start
+        && u32::try_from(start)
+            .ok()
+            .zip(u32::try_from(end - start).ok())
+            .and_then(|(s, l)| s.checked_add(l))
+            .is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn span_bounds_ok_matches_reference() {
+        for (start, end) in [
+            (0, 0),
+            (0, 10),
+            (5, 3),
+            (u32::MAX as usize, u32::MAX as usize),
+            (u32::MAX as usize, u32::MAX as usize + 1),
+            (1, u32::MAX as usize + 1),
+            (u32::MAX as usize + 1, u32::MAX as usize + 2),
+        ] {
+            assert_eq!(
+                span_bounds_ok(start, end),
+                span_bounds_ok_reference(start, end),
+                "{start}..{end}"
+            );
+        }
+    }
 }

@@ -48,6 +48,7 @@ unsafe extern "C" {
     fn vesper_highlight_palette_contrast_gate(a: i64, b: i64, num: i64, den: i64) -> i64;
     fn vesper_highlight_palette_max_channel_diff(a: i64, b: i64) -> i64;
     fn vesper_highlight_palette_rel_lum_x1000(lum_bits: i64) -> i64;
+    fn vesper_highlight_palette_verify_contrast_gates(bg: i64, fg_lums: *mut u64) -> i64;
     fn vesper_highlight_tier0(source: *mut u64, fail: *mut u64) -> i64;
     fn vesper_highlight_tier0_tokens(source: *mut u64, fail: *mut u64) -> i64;
     fn vesper_highlight_verify_lossless_spans(src_len: i64, starts: *mut u64, ends: *mut u64, out_err: *mut u64) -> i64;
@@ -55,6 +56,7 @@ unsafe extern "C" {
     fn vesper_highlight_wire_decode(src: *mut u64, out_u32: *mut u64) -> i64;
     fn vesper_highlight_wire_encode(byte_start: i64, byte_len: i64, token_class: i64, semantic_flags: i64, hover_sym_id: i64, dst: *mut u64) -> i64;
     fn vesper_highlight_wire_flags_valid(semantic_flags: i64, known_flags: i64) -> i64;
+    fn vesper_highlight_wire_span_bounds_ok(start: i64, end: i64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `highlight`.
@@ -267,6 +269,15 @@ pub fn palette_rel_lum_x1000(lum_bits: u64) -> u32 {
     raw as u32
 }
 
+/// Calls `palette_verify_contrast_gates` of the Vesper library `highlight` (`vesper_highlight_palette_verify_contrast_gates`).
+pub fn palette_verify_contrast_gates(bg: u32, fg_lums: &[u32]) -> u64 {
+    // SAFETY: `vesper_highlight_palette_verify_contrast_gates` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(fg_lums, |view_fg_lums| unsafe { vesper_highlight_palette_verify_contrast_gates(bg as i64, view_fg_lums) });
+    raw as u64
+}
+
 /// Calls `tier0` of the Vesper library `highlight` (`vesper_highlight_tier0`).
 pub fn tier0(source: &str) -> Result<Vec<u64>, crate::port::Refused> {
     let mut fail = [0u64; 2];
@@ -337,5 +348,14 @@ pub fn wire_flags_valid(semantic_flags: u16, known_flags: u16) -> bool {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_highlight_wire_flags_valid(semantic_flags as i64, known_flags as i64) };
+    raw != 0
+}
+
+/// Calls `wire_span_bounds_ok` of the Vesper library `highlight` (`vesper_highlight_wire_span_bounds_ok`).
+pub fn wire_span_bounds_ok(start: u64, end: u64) -> bool {
+    // SAFETY: `vesper_highlight_wire_span_bounds_ok` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_highlight_wire_span_bounds_ok(start as i64, end as i64) };
     raw != 0
 }
