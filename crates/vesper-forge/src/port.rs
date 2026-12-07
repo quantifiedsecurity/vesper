@@ -11,12 +11,12 @@
 use std::collections::BTreeSet;
 
 use crate::error::{ForgeError, IdentityKind, SpliceFault};
-use crate::host::HygieneHost;
+use crate::host::{HygieneHost, InvocationSite};
 use crate::identity::{BinderId, ExpansionId, ScopeId, ScopeSet, SessionId, SpliceHandle, Symbol};
 use crate::registry::{DefId, DefKind, PackageId, Visibility};
 use crate::resolve::{BinderInfo, EmittedOperation, OperationKind, Resolution, ResolvedRef};
 use crate::syntax::{Path, Term};
-use crate::token::{Delim, GeneratedToken, HostToken, Origin, TokenKind};
+use crate::token::{Delim, GeneratedToken, HostToken, Origin, QuoteLimits, TokenKind};
 
 // Generated and committed, but kept outside src/ so formatters, which
 // check every file under src/, never reflow it (see the porting recipe).
@@ -986,6 +986,95 @@ pub(crate) fn host_check_splice(
         _ => Err(ForgeError::Splice {
             fault: SpliceFault::Forged,
             handle: h,
+        }),
+    }
+}
+
+const BEGIN_UNKNOWN_DEFINITION: u64 = 1;
+const BEGIN_NOT_A_MACRO: u64 = 2;
+const BEGIN_UNKNOWN_PACKAGE: u64 = 3;
+const BEGIN_FOREIGN_EXPANSION: u64 = 4;
+const BEGIN_UNKNOWN_EXPANSION: u64 = 5;
+
+pub(crate) fn host_check_begin_expansion(
+    macro_def: DefId,
+    def_known: bool,
+    def_is_macro: bool,
+    site: InvocationSite,
+    pkg_known: bool,
+    host_session: SessionId,
+    parent_status: u64,
+) -> Result<(), ForgeError> {
+    let (site_is_exp, pkg, parent_id, parent_session) = match site {
+        InvocationSite::Source(p) => (
+            false,
+            p,
+            ExpansionId {
+                session: host_session,
+                index: 0,
+            },
+            0,
+        ),
+        InvocationSite::Expansion(parent) => (true, PackageId(0), parent, parent.session.0),
+    };
+    let code = binding::fg_host_check_begin_expansion(
+        def_known,
+        def_is_macro,
+        site_is_exp,
+        pkg_known,
+        parent_session,
+        host_session.0,
+        parent_status,
+    );
+    match code {
+        CODE_OK => Ok(()),
+        BEGIN_UNKNOWN_DEFINITION => Err(ForgeError::UnknownDefinition(macro_def)),
+        BEGIN_NOT_A_MACRO => Err(ForgeError::NotAMacro(macro_def)),
+        BEGIN_UNKNOWN_PACKAGE => Err(ForgeError::UnknownPackage(pkg)),
+        BEGIN_FOREIGN_EXPANSION => Err(ForgeError::ForeignExpansion(parent_id)),
+        BEGIN_UNKNOWN_EXPANSION => Err(ForgeError::UnknownExpansion(parent_id)),
+        _ => Err(ForgeError::ExpansionNotFinished(parent_id)),
+    }
+}
+
+const QUOTE_BOUND_ITEMS: u64 = 1;
+const QUOTE_BOUND_SPLICES: u64 = 2;
+const QUOTE_BOUND_OUTPUT_TOKENS: u64 = 3;
+
+pub(crate) fn host_check_quote_bounds(
+    items_len: usize,
+    splices: usize,
+    out_len: usize,
+    text_bytes: usize,
+    lim: QuoteLimits,
+) -> Result<(), ForgeError> {
+    let code = binding::fg_host_check_quote_bounds(
+        items_len as u64,
+        lim.max_items as u64,
+        splices as u64,
+        lim.max_splices as u64,
+        out_len as u64,
+        lim.max_output_tokens as u64,
+        text_bytes as u64,
+        lim.max_text_bytes as u64,
+    );
+    match code {
+        CODE_OK => Ok(()),
+        QUOTE_BOUND_ITEMS => Err(ForgeError::QuoteLimit {
+            what: "quotation items",
+            limit: lim.max_items,
+        }),
+        QUOTE_BOUND_SPLICES => Err(ForgeError::QuoteLimit {
+            what: "splices",
+            limit: lim.max_splices,
+        }),
+        QUOTE_BOUND_OUTPUT_TOKENS => Err(ForgeError::QuoteLimit {
+            what: "output tokens",
+            limit: lim.max_output_tokens,
+        }),
+        _ => Err(ForgeError::QuoteLimit {
+            what: "text bytes",
+            limit: lim.max_text_bytes,
         }),
     }
 }

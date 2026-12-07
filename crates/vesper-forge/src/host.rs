@@ -373,28 +373,10 @@ impl HygieneHost {
         site: InvocationSite,
         caller_args: Vec<Vec<HostToken>>,
     ) -> Result<Expansion, ForgeError> {
-        let info = self
-            .registry
-            .definition(macro_def)
-            .ok_or(ForgeError::UnknownDefinition(macro_def))?;
-        if info.kind != DefKind::Macro {
-            return Err(ForgeError::NotAMacro(macro_def));
-        }
-        let (root_caller, invoking_package) = match site {
-            InvocationSite::Source(p) => {
-                if self.registry.package(p).is_none() {
-                    return Err(ForgeError::UnknownPackage(p));
-                }
-                (p, p)
-            }
-            InvocationSite::Expansion(parent) => {
-                let st = self.state(parent)?;
-                if st.status != ExpansionStatus::Finished {
-                    return Err(ForgeError::ExpansionNotFinished(parent));
-                }
-                (st.record.root_caller, st.record.macro_package)
-            }
-        };
+        #[cfg(vesper_port)]
+        let (root_caller, invoking_package) = self.check_begin_expansion(macro_def, site)?;
+        #[cfg(not(vesper_port))]
+        let (root_caller, invoking_package) = self.check_begin_expansion_rust(macro_def, site)?;
         // The invoking code must be able to name the macro.
         self.registry.visible_from(invoking_package, macro_def)?;
         for arg in &caller_args {
@@ -537,12 +519,7 @@ impl HygieneHost {
         items: &[QuoteItem],
     ) -> Result<Vec<HostToken>, ForgeError> {
         let lim = self.quote_limits;
-        if items.len() > lim.max_items {
-            return Err(ForgeError::QuoteLimit {
-                what: "quotation items",
-                limit: lim.max_items,
-            });
-        }
+        Self::check_quote_bounds(items.len(), 0, 0, 0, lim)?;
         let rec = self.state(id)?.record.clone();
         let mut gen_scopes = ScopeSet::single(self.module_scope(rec.macro_package)?);
         gen_scopes.insert(rec.intro_scope);
@@ -564,12 +541,7 @@ impl HygieneHost {
                 }
                 QuoteItem::Splice(h) => {
                     splices += 1;
-                    if splices > lim.max_splices {
-                        return Err(ForgeError::QuoteLimit {
-                            what: "splices",
-                            limit: lim.max_splices,
-                        });
-                    }
+                    Self::check_quote_bounds(items.len(), splices, out.len(), text_bytes, lim)?;
                     let stored = self.lookup_splice(id, *h)?;
                     for t in stored {
                         text_bytes = text_bytes.saturating_add(self.text(t.text).len());
@@ -577,21 +549,138 @@ impl HygieneHost {
                     out.extend(stored.iter().cloned());
                 }
             }
-            if out.len() > lim.max_output_tokens {
-                return Err(ForgeError::QuoteLimit {
-                    what: "output tokens",
-                    limit: lim.max_output_tokens,
-                });
-            }
-            if text_bytes > lim.max_text_bytes {
-                return Err(ForgeError::QuoteLimit {
-                    what: "text bytes",
-                    limit: lim.max_text_bytes,
-                });
-            }
+            Self::check_quote_bounds(items.len(), splices, out.len(), text_bytes, lim)?;
         }
         check_delimiters(&out, lim.max_depth)?;
         Ok(out)
+    }
+
+    #[cfg(vesper_port)]
+    fn check_begin_expansion(
+        &self,
+        macro_def: DefId,
+        site: InvocationSite,
+    ) -> Result<(PackageId, PackageId), ForgeError> {
+        let info = self.registry.definition(macro_def);
+        let def_known = info.is_some();
+        let def_is_macro = info.is_some_and(|i| i.kind == DefKind::Macro);
+        let (pkg_known, parent_status) = match site {
+            InvocationSite::Source(p) => (self.registry.package(p).is_some(), 0),
+            InvocationSite::Expansion(parent) => {
+                let status = match self.expansion_state.get(&parent.index) {
+                    None => crate::port::EXP_STATUS_MISSING,
+                    Some(st) => match st.status {
+                        ExpansionStatus::Open => crate::port::EXP_STATUS_OPEN,
+                        ExpansionStatus::Finished => crate::port::EXP_STATUS_FINISHED,
+                        ExpansionStatus::Failed => crate::port::EXP_STATUS_FAILED,
+                    },
+                };
+                (false, status)
+            }
+        };
+        crate::port::host_check_begin_expansion(
+            macro_def,
+            def_known,
+            def_is_macro,
+            site,
+            pkg_known,
+            self.session,
+            parent_status,
+        )?;
+        Ok(match site {
+            InvocationSite::Source(p) => (p, p),
+            InvocationSite::Expansion(parent) => {
+                let rec = &self.expansion_state[&parent.index].record;
+                (rec.root_caller, rec.macro_package)
+            }
+        })
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    fn check_begin_expansion_rust(
+        &self,
+        macro_def: DefId,
+        site: InvocationSite,
+    ) -> Result<(PackageId, PackageId), ForgeError> {
+        let info = self
+            .registry
+            .definition(macro_def)
+            .ok_or(ForgeError::UnknownDefinition(macro_def))?;
+        if info.kind != DefKind::Macro {
+            return Err(ForgeError::NotAMacro(macro_def));
+        }
+        match site {
+            InvocationSite::Source(p) => {
+                if self.registry.package(p).is_none() {
+                    return Err(ForgeError::UnknownPackage(p));
+                }
+                Ok((p, p))
+            }
+            InvocationSite::Expansion(parent) => {
+                let st = self.state(parent)?;
+                if st.status != ExpansionStatus::Finished {
+                    return Err(ForgeError::ExpansionNotFinished(parent));
+                }
+                Ok((st.record.root_caller, st.record.macro_package))
+            }
+        }
+    }
+
+    #[cfg(vesper_port)]
+    fn check_quote_bounds(
+        items_len: usize,
+        splices: usize,
+        out_len: usize,
+        text_bytes: usize,
+        lim: QuoteLimits,
+    ) -> Result<(), ForgeError> {
+        crate::port::host_check_quote_bounds(items_len, splices, out_len, text_bytes, lim)
+    }
+
+    #[cfg(not(vesper_port))]
+    fn check_quote_bounds(
+        items_len: usize,
+        splices: usize,
+        out_len: usize,
+        text_bytes: usize,
+        lim: QuoteLimits,
+    ) -> Result<(), ForgeError> {
+        Self::check_quote_bounds_rust(items_len, splices, out_len, text_bytes, lim)
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    fn check_quote_bounds_rust(
+        items_len: usize,
+        splices: usize,
+        out_len: usize,
+        text_bytes: usize,
+        lim: QuoteLimits,
+    ) -> Result<(), ForgeError> {
+        if items_len > lim.max_items {
+            return Err(ForgeError::QuoteLimit {
+                what: "quotation items",
+                limit: lim.max_items,
+            });
+        }
+        if splices > lim.max_splices {
+            return Err(ForgeError::QuoteLimit {
+                what: "splices",
+                limit: lim.max_splices,
+            });
+        }
+        if out_len > lim.max_output_tokens {
+            return Err(ForgeError::QuoteLimit {
+                what: "output tokens",
+                limit: lim.max_output_tokens,
+            });
+        }
+        if text_bytes > lim.max_text_bytes {
+            return Err(ForgeError::QuoteLimit {
+                what: "text bytes",
+                limit: lim.max_text_bytes,
+            });
+        }
+        Ok(())
     }
 
     #[cfg(vesper_port)]
@@ -884,6 +973,150 @@ mod port_tests {
         let vesper_s = (v0 + v1).as_secs_f64();
         println!(
             "ABBA host_validate_and_splice: rust={rust_s:.6}s vesper={vesper_s:.6}s ratio={:.3}x",
+            vesper_s / rust_s
+        );
+    }
+
+    #[test]
+    fn check_begin_expansion_matches_rust() {
+        let (mut host, pkg, exp_open, exp_finished, _) = sample_host();
+        let macro_def = DefId {
+            package: pkg,
+            item: 0,
+        };
+        let fn_def = DefId {
+            package: pkg,
+            item: 1,
+        };
+        host.registry
+            .add_definition(DefInfo {
+                id: fn_def,
+                path: "f".into(),
+                kind: DefKind::Function,
+                visibility: Visibility::Public,
+            })
+            .expect("add fn def");
+        let unknown_def = DefId {
+            package: pkg,
+            item: 99,
+        };
+        let sites = [
+            InvocationSite::Source(pkg),
+            InvocationSite::Source(PackageId(99)),
+            InvocationSite::Expansion(exp_finished),
+            InvocationSite::Expansion(exp_open.id),
+            InvocationSite::Expansion(ExpansionId {
+                session: SessionId(7),
+                index: 99,
+            }),
+            InvocationSite::Expansion(ExpansionId {
+                session: SessionId(8),
+                index: exp_finished.index,
+            }),
+        ];
+        for def in [macro_def, fn_def, unknown_def] {
+            for site in sites {
+                assert_eq!(
+                    host.check_begin_expansion(def, site),
+                    host.check_begin_expansion_rust(def, site)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn check_quote_bounds_matches_rust() {
+        let lim = QuoteLimits {
+            max_items: 4,
+            max_output_tokens: 8,
+            max_text_bytes: 16,
+            max_splices: 2,
+            max_depth: 4,
+        };
+        let cases = [
+            (0, 0, 0, 0),
+            (4, 2, 8, 16),
+            (5, 2, 8, 16),
+            (4, 3, 8, 16),
+            (4, 2, 9, 16),
+            (4, 2, 8, 17),
+            (5, 3, 9, 17),
+        ];
+        for (items, splices, out, bytes) in cases {
+            assert_eq!(
+                HygieneHost::check_quote_bounds(items, splices, out, bytes, lim),
+                HygieneHost::check_quote_bounds_rust(items, splices, out, bytes, lim)
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA speed benchmark"]
+    fn host_expansion_and_bounds_speed() {
+        let (host, pkg, exp_open, exp_finished, _) = sample_host();
+        let macro_def = DefId {
+            package: pkg,
+            item: 0,
+        };
+        let lim = QuoteLimits::default();
+        const ITERS: usize = 50_000;
+        let run_rust = || {
+            let mut ok = 0u64;
+            for _ in 0..ITERS {
+                ok += u64::from(
+                    host.check_begin_expansion_rust(
+                        macro_def,
+                        InvocationSite::Expansion(exp_finished),
+                    )
+                    .is_ok(),
+                );
+                ok += u64::from(
+                    host.check_begin_expansion_rust(
+                        macro_def,
+                        InvocationSite::Expansion(exp_open.id),
+                    )
+                    .is_err(),
+                );
+                ok += u64::from(HygieneHost::check_quote_bounds_rust(10, 1, 10, 64, lim).is_ok());
+                ok += u64::from(
+                    HygieneHost::check_quote_bounds_rust(100_000, 1, 10, 64, lim).is_err(),
+                );
+            }
+            ok
+        };
+        let run_vesper = || {
+            let mut ok = 0u64;
+            for _ in 0..ITERS {
+                ok += u64::from(
+                    host.check_begin_expansion(macro_def, InvocationSite::Expansion(exp_finished))
+                        .is_ok(),
+                );
+                ok += u64::from(
+                    host.check_begin_expansion(macro_def, InvocationSite::Expansion(exp_open.id))
+                        .is_err(),
+                );
+                ok += u64::from(HygieneHost::check_quote_bounds(10, 1, 10, 64, lim).is_ok());
+                ok += u64::from(HygieneHost::check_quote_bounds(100_000, 1, 10, 64, lim).is_err());
+            }
+            ok
+        };
+        assert_eq!(run_rust(), run_vesper());
+        let t0 = Instant::now();
+        black_box(run_rust());
+        let r0 = t0.elapsed();
+        let t1 = Instant::now();
+        black_box(run_vesper());
+        let v0 = t1.elapsed();
+        let t2 = Instant::now();
+        black_box(run_vesper());
+        let v1 = t2.elapsed();
+        let t3 = Instant::now();
+        black_box(run_rust());
+        let r1 = t3.elapsed();
+        let rust_s = (r0 + r1).as_secs_f64();
+        let vesper_s = (v0 + v1).as_secs_f64();
+        println!(
+            "ABBA host_expansion_and_bounds: rust={rust_s:.6}s vesper={vesper_s:.6}s ratio={:.3}x",
             vesper_s / rust_s
         );
     }
