@@ -34,7 +34,7 @@ struct AstEnc {
     generics: Vec<[u64; 3]>,
     fields: Vec<[u64; 4]>,
     variants: Vec<[u64; 3]>,
-    adts: Vec<[u64; 9]>,
+    adts: Vec<[u64; 10]>,
     fns: Vec<[u64; 9]>,
     effect_decls: Vec<[u64; 6]>,
     impls: Vec<[u64; 3]>,
@@ -612,6 +612,7 @@ impl AstEnc {
             u64::from(a.is_enum),
             tiled,
             tw,
+            u64::from(a.wire),
             a.span.start as u64,
             a.span.end as u64,
         ]);

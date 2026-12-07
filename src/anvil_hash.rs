@@ -295,6 +295,7 @@ fn declarations_hash(
                     variants,
                     is_enum,
                     tile_width,
+                    wire,
                     span: _,
                 } = adt;
                 // Both lists serialize in declaration order and contain no spans.
@@ -303,6 +304,10 @@ fn declarations_hash(
                     &(name, mode, generics, variants, is_enum, tile_width),
                 )
                 .ok()?;
+                // Only a wire struct hashes the flag, so other hashes stay put.
+                if *wire {
+                    hash_str(&mut h, "wire");
+                }
             }
             Item::Effect(effect) if effect.ops.iter().all(|op| op.body.is_none()) => {
                 let effect = match elaborated {

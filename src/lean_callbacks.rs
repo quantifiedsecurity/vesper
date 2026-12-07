@@ -460,6 +460,7 @@ impl Capture {
                     .collect(),
                 is_enum: true,
                 tile_width: None,
+                wire: false,
                 span: span.clone(),
             };
             world.adts.insert(code.name.clone(), code);

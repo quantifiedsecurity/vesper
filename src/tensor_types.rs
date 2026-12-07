@@ -50,7 +50,9 @@
 //!
 //! Wire structs are checked by the Vesper Bridge layout checker
 //! (`vesper_ffi::Registry`): explicit-endian integers, `ByteArray[N]`,
-//! `ZeroPad[N]` and nested wire structs, no implicit padding. A wire struct
+//! `ZeroPad[N]` and nested wire structs, no implicit padding. Every struct
+//! declared `wire struct` (`Adt::wire`) is checked, whatever its field types,
+//! as is any struct with a wire field type. A wire struct
 //! used as a tensor dtype must lay out a Q4_0 (18-byte) or Q8_0 (34-byte)
 //! block.
 //!
@@ -171,8 +173,8 @@ pub fn wire_integer(name: &str) -> Option<vesper_ffi::Integer> {
 }
 
 /// Whether the module uses the built-in tensor types: it mentions a reserved
-/// name, a shape literal or a wire field type, and declares none of the
-/// reserved names itself.
+/// name, a shape literal or a wire field type, or declares a `wire struct`,
+/// and declares none of the reserved names itself.
 pub fn active(module: &Module) -> bool {
     let declared = module.items.iter().any(|i| match i {
         Item::Adt(a) => RESERVED.contains(&a.name.as_str()),

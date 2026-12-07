@@ -495,6 +495,31 @@ fn modules_without_tensor_syntax_are_untouched() {
 }
 
 #[test]
+fn every_wire_struct_gets_the_layout_check() {
+    // `wire` is recorded on the item, so a wire struct with no wire-only
+    // field type is a wire struct, and it activates the tensor checker.
+    let src = include_str!("fixtures/tensor_types/wire_flags.ves");
+    let parsed = vesper::parser::parse(src);
+    let wire = |name: &str| {
+        parsed.module.items.iter().any(|i| match i {
+            vesper::ast::Item::Adt(a) => a.name == name && a.wire,
+            _ => false,
+        })
+    };
+    assert!(wire("Flags") && wire("Pair") && !wire("Plain"));
+    assert!(tensor_types::active(&parsed.module));
+    let a = analyze(src);
+    let size = |name: &str| a.wires.get(name).map(|w| w.layout.size());
+    assert_eq!(size("Flags"), Some(1));
+    assert_eq!(size("Pair"), Some(2));
+    assert_eq!(size("Plain"), None);
+    assert!(a.wires.values().all(|w| w.format.is_none()));
+    // The same struct declared `copy` is not a wire struct.
+    let parsed = vesper::parser::parse("copy struct Flags { flag: u8 } fn main() -> u64 { 0 }");
+    assert!(!tensor_types::active(&parsed.module));
+}
+
+#[test]
 fn function_values_dtype_parameters_and_product_entries() {
     let a = analyze(include_str!("fixtures/tensor_types/values.ves"));
     let x = values(2, 70);

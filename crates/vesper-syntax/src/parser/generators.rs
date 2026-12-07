@@ -1192,6 +1192,7 @@ fn state(
             }],
             is_enum: false,
             tile_width: None,
+            wire: false,
             span: span.clone(),
         },
         expr(

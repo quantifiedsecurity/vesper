@@ -1050,6 +1050,7 @@ mod tests {
                     }],
                     is_enum: false,
                     tile_width: None,
+                    wire: false,
                     span: 0..1,
                 },
             );

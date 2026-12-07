@@ -61,6 +61,7 @@ impl Frame {
             variants,
             is_enum: true,
             tile_width: None,
+            wire: false,
             span: span.clone(),
         };
         let initial = construct(

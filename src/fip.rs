@@ -154,6 +154,7 @@ pub fn prelude() -> Vec<Item> {
         }],
         is_enum: false,
         tile_width: None,
+        wire: false,
         span: 0..0,
     })]
 }

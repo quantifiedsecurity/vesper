@@ -460,10 +460,11 @@ impl Dump {
                 self.line(
                     d,
                     &format!(
-                        "adt {} mode={} enum={} tile={tile}{}",
+                        "adt {} mode={} enum={} tile={tile} wire={}{}",
                         q(&a.name),
                         mode(a.mode),
                         b(a.is_enum),
+                        b(a.wire),
                         sp(&a.span)
                     ),
                 );

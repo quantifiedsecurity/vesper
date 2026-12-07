@@ -137,6 +137,7 @@ impl Lower<'_> {
                 .collect(),
             is_enum: a.is_enum,
             tile_width: a.tile_width,
+            wire: a.wire,
             span: a.span.clone(),
         }
     }

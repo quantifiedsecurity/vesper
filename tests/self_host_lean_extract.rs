@@ -209,6 +209,7 @@ fn with_adt(base: &World, name: &str, is_enum: bool, fields: Vec<Type>) -> World
             }],
             is_enum,
             tile_width: None,
+            wire: false,
             span: 1..2,
         },
     );

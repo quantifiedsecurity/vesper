@@ -354,11 +354,14 @@ fn function_mentions(func: &Function) -> bool {
 /// Whether any item mentions tensor syntax.
 pub fn mentions_tensors(module: &Module) -> bool {
     module.items.iter().any(|item| match item {
-        Item::Adt(a) => a
-            .variants
-            .iter()
-            .flat_map(|v| &v.fields)
-            .any(|f| type_mentions(&f.ty)),
+        // A `wire struct` gets its layout check even with no wire field.
+        Item::Adt(a) => {
+            a.wire
+                || a.variants
+                    .iter()
+                    .flat_map(|v| &v.fields)
+                    .any(|f| type_mentions(&f.ty))
+        }
         Item::Function(f) => function_mentions(f),
         Item::Effect(e) => e.ops.iter().any(function_mentions),
         Item::Impl { methods, ty, .. } => {

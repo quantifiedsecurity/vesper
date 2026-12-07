@@ -329,7 +329,7 @@ impl<'a> Ast<'a> {
         let generics = r.arena(3);
         let fields = r.arena(4);
         let variants = r.arena(3);
-        let adts = r.arena(9);
+        let adts = r.arena(10);
         let fns = r.arena(9);
         let effect_decls = r.arena(6);
         let impls = r.arena(3);
@@ -768,7 +768,8 @@ impl<'a> Ast<'a> {
                 .collect(),
             is_enum: r[4] == 1,
             tile_width: (r[5] == 1).then_some(u(r[6])),
-            span: span(r[7], r[8]),
+            wire: r[7] == 1,
+            span: span(r[8], r[9]),
         }
     }
 

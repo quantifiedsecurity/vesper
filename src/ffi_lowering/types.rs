@@ -263,6 +263,7 @@ fn struct_adt(layout: &WireLayout) -> Result<Adt, String> {
         }],
         is_enum: false,
         tile_width: None,
+        wire: false,
         span: 0..0,
     })
 }
@@ -293,6 +294,7 @@ fn handle_adt(t: &ExternTypeDescriptor) -> Adt {
             }],
             is_enum: false,
             tile_width: None,
+            wire: false,
             span: 0..0,
         };
     }
@@ -317,6 +319,7 @@ fn handle_adt(t: &ExternTypeDescriptor) -> Adt {
         }],
         is_enum: false,
         tile_width: None,
+        wire: false,
         span: 0..0,
     }
 }
@@ -402,6 +405,7 @@ impl Generated {
                         .collect(),
                     is_enum: true,
                     tile_width: None,
+                    wire: false,
                     span: 0..0,
                 };
                 match g.enums.get(e.name()) {
@@ -808,6 +812,7 @@ impl Generated {
                 }],
                 is_enum: false,
                 tile_width: None,
+                wire: false,
                 span: 0..0,
             }));
         }

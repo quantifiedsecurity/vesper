@@ -210,6 +210,10 @@ pub struct Adt {
     pub is_enum: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tile_width: Option<u32>,
+    /// Declared `wire struct` (§13.2, §28.2): a padding-free byte layout
+    /// that gets the wire layout check whatever its field types are.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wire: bool,
     pub span: Span,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

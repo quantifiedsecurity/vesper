@@ -250,6 +250,7 @@ fn dispatch(
             variants,
             is_enum: true,
             tile_width: None,
+            wire: false,
             span: 0..0,
         },
     );

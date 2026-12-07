@@ -972,6 +972,7 @@ impl Lowering<'_> {
             }],
             is_enum: false,
             tile_width: None,
+            wire: false,
             span: self.span(),
         };
         let receiver = match kind {

@@ -95,7 +95,7 @@ struct Writer<'m> {
     generics: Arena<3>,
     fields: Arena<4>,
     variants: Arena<3>,
-    adts: Arena<9>,
+    adts: Arena<10>,
     fns: Arena<9>,
     effect_decls: Arena<6>,
     impls: Arena<3>,
@@ -608,6 +608,7 @@ impl<'m> Writer<'m> {
             b(a.is_enum),
             b(a.tile_width.is_some()),
             u64::from(a.tile_width.unwrap_or(0)),
+            b(a.wire),
             a.span.start as u64,
             a.span.end as u64,
         ])

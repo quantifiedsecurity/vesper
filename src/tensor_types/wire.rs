@@ -52,21 +52,27 @@ fn wire_only(t: &Type) -> bool {
     }
 }
 
-/// The structs of `module` declared with wire field types.
+/// Whether `adt` is a wire struct: declared `wire struct` (whatever its
+/// field types, so `wire struct Flags { flag: bool }` and wrappers of
+/// nested wire structs get the layout check too) or a struct with a wire
+/// field type.
+pub fn is_wire_struct(adt: &Adt) -> bool {
+    !adt.is_enum
+        && (adt.wire
+            || adt
+                .variants
+                .iter()
+                .flat_map(|v| &v.fields)
+                .any(|f| wire_only(&f.ty)))
+}
+
+/// The wire structs of `module` ([`is_wire_struct`]).
 pub fn wire_struct_names(module: &Module) -> BTreeSet<String> {
     module
         .items
         .iter()
         .filter_map(|i| match i {
-            Item::Adt(a)
-                if !a.is_enum
-                    && a.variants
-                        .iter()
-                        .flat_map(|v| &v.fields)
-                        .any(|f| wire_only(&f.ty)) =>
-            {
-                Some(a.name.clone())
-            }
+            Item::Adt(a) if is_wire_struct(a) => Some(a.name.clone()),
             _ => None,
         })
         .collect()

@@ -727,6 +727,7 @@ fn rust_text(case: &Case, p: &Probes) -> String {
                                 variants: vec![],
                                 is_enum: false,
                                 tile_width: None,
+                                wire: false,
                                 span: *a..*b,
                             })
                         } else {
