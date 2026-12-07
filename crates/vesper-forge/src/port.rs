@@ -16,7 +16,7 @@ use crate::identity::{BinderId, ScopeId, ScopeSet, Symbol};
 use crate::registry::{DefId, DefKind, PackageId, Visibility};
 use crate::resolve::{BinderInfo, EmittedOperation, OperationKind, Resolution, ResolvedRef};
 use crate::syntax::{Path, Term};
-use crate::token::{Delim, HostToken, Origin, TokenKind};
+use crate::token::{Delim, GeneratedToken, HostToken, Origin, TokenKind};
 
 // Generated and committed, but kept outside src/ so formatters, which
 // check every file under src/, never reflow it (see the porting recipe).
@@ -795,4 +795,32 @@ fn resolve_with(
         references,
         operations,
     })
+}
+
+fn token_kind(code: u64) -> TokenKind {
+    match code {
+        TK_IDENT => TokenKind::Ident,
+        TK_INT => TokenKind::Int,
+        TK_STR => TokenKind::Str,
+        TK_OPEN_PAREN => TokenKind::Open(Delim::Paren),
+        TK_OPEN_BRACKET => TokenKind::Open(Delim::Bracket),
+        TK_OPEN_BRACE => TokenKind::Open(Delim::Brace),
+        c if c == TK_OPEN_PAREN + TK_CLOSE => TokenKind::Close(Delim::Paren),
+        c if c == TK_OPEN_BRACKET + TK_CLOSE => TokenKind::Close(Delim::Bracket),
+        c if c == TK_OPEN_BRACE + TK_CLOSE => TokenKind::Close(Delim::Brace),
+        _ => TokenKind::Punct,
+    }
+}
+
+pub(crate) fn lex_ascii(src: &str) -> Vec<GeneratedToken> {
+    const LEX_TRIPLE_WORDS: usize = 3;
+    let raw = binding::fg_lex(src.as_bytes());
+    let mut out = Vec::with_capacity(raw.len() / LEX_TRIPLE_WORDS);
+    for triple in raw.as_chunks::<LEX_TRIPLE_WORDS>().0 {
+        let kind = token_kind(triple[0]);
+        let start = u(triple[1]);
+        let end = u(triple[2]);
+        out.push(GeneratedToken::new(kind, src[start..end].to_owned()));
+    }
+    out
 }
