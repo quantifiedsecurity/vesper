@@ -93,7 +93,7 @@ pub fn render(src: &str, h: &Highlight, opts: &HtmlOptions) -> String {
         }
         lines
     };
-    let width = lines.to_string().len();
+    let width = decimal_width(lines);
     let mut out = String::with_capacity(src.len() * 4 + 64);
     out.push_str("<pre class=\"vc\"");
     if let Some(theme) = opts.theme {
@@ -141,7 +141,7 @@ pub fn render(src: &str, h: &Highlight, opts: &HtmlOptions) -> String {
         let mut rest = text;
         let mut offset = sp.start;
         while !rest.is_empty() {
-            let (segment, terminator) = match rest.find(['\r', '\n']) {
+            let (segment, terminator) = match find_line_break(rest) {
                 Some(i) => (&rest[..=i], Some(rest.as_bytes()[i])),
                 None => (rest, None),
             };
@@ -175,6 +175,43 @@ pub fn render(src: &str, h: &Highlight, opts: &HtmlOptions) -> String {
     out
 }
 
+fn decimal_width(n: usize) -> usize {
+    #[cfg(vesper_port)]
+    {
+        crate::port::html_decimal_width(n as u64) as usize
+    }
+    #[cfg(not(vesper_port))]
+    {
+        decimal_width_reference(n)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn decimal_width_reference(n: usize) -> usize {
+    n.to_string().len()
+}
+
+fn find_line_break(text: &str) -> Option<usize> {
+    #[cfg(vesper_port)]
+    {
+        let idx = crate::port::html_find_line_break(text.as_bytes());
+        if idx == u64::MAX {
+            None
+        } else {
+            Some(idx as usize)
+        }
+    }
+    #[cfg(not(vesper_port))]
+    {
+        find_line_break_reference(text)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn find_line_break_reference(text: &str) -> Option<usize> {
+    text.find(['\r', '\n'])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,6 +231,20 @@ mod tests {
             let mut want = String::new();
             escape_into_reference(s, &mut want);
             assert_eq!(got, want, "mismatch for {s:?}");
+        }
+    }
+
+    #[test]
+    fn decimal_width_matches_reference() {
+        for n in [0, 1, 9, 10, 99, 100, 999, 1000, 123_456] {
+            assert_eq!(decimal_width(n), decimal_width_reference(n));
+        }
+    }
+
+    #[test]
+    fn find_line_break_matches_reference() {
+        for s in ["", "abc", "a\nb", "a\r\nb", "a\rb", "\n", "\r", "café\n€"] {
+            assert_eq!(find_line_break(s), find_line_break_reference(s));
         }
     }
 }

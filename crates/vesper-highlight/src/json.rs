@@ -117,11 +117,29 @@ pub fn render(h: &Highlight, theme: &str) -> Result<String, ChromaError> {
         out.push('}');
     }
     out.push_str("],\"wire_hex\":\"");
-    for b in &bytes {
-        let _ = write!(out, "{b:02x}");
-    }
+    hex_bytes_into(&bytes, &mut out);
     out.push_str("\"}\n");
     Ok(out)
+}
+
+fn hex_bytes_into(bytes: &[u8], out: &mut String) {
+    #[cfg(vesper_port)]
+    {
+        const HEX_BYTES_PER_BYTE: usize = 2;
+        let mut dst = vec![0u8; bytes.len() * HEX_BYTES_PER_BYTE];
+        let n = crate::port::json_hex_bytes(bytes, &mut dst) as usize;
+        dst.truncate(n);
+        out.push_str(std::str::from_utf8(&dst).expect("ascii hex"));
+    }
+    #[cfg(not(vesper_port))]
+    hex_bytes_into_reference(bytes, out);
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn hex_bytes_into_reference(bytes: &[u8], out: &mut String) {
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
 }
 
 #[cfg(test)]
@@ -144,6 +162,23 @@ mod tests {
             let mut want = String::new();
             string_into_reference(s, &mut want);
             assert_eq!(got, want, "mismatch for {s:?}");
+        }
+    }
+
+    #[test]
+    fn json_hex_bytes_matches_reference() {
+        let cases: [&[u8]; 4] = [
+            b"",
+            b"\x00",
+            b"\x01\x23\x45\x67\x89\xab\xcd\xef\xff",
+            b"abc",
+        ];
+        for bytes in cases {
+            let mut got = String::new();
+            hex_bytes_into(bytes, &mut got);
+            let mut want = String::new();
+            hex_bytes_into_reference(bytes, &mut want);
+            assert_eq!(got, want);
         }
     }
 }
