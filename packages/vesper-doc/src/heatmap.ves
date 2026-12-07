@@ -1,0 +1,589 @@
+// `vesper_doc::heatmap::render` in Vesper.
+//
+// Takes the compact JSON serialization of `vesper_doc::heatmap::Heatmaps`
+// and writes the static HTML `<section id="codex-heatmaps">...</section>`.
+
+use @vesper/serde::{Doc, Error, Kind, Limits, Token, doc_new, doc_parse};
+use @vesper/serde::index::tok;
+use self::page::{
+    NO_LIMIT,
+    SERDE_JSON_NESTING,
+    escape_string_token,
+    field,
+    put,
+    string_field,
+};
+
+const PERCENT: u64 = 100;
+const CHANNEL_MAX: u64 = 255;
+const U32_MAX: u64 = 4294967295;
+const HEX_DIGIT_BOUNDARY: u64 = 10;
+const HEX_NIBBLE_SHIFT: u64 = 4;
+const HEX_NIBBLE_MASK: u64 = 15;
+const DECIMAL_RADIX: u64 = 10;
+
+const ASCII_HASH: u8 = 35;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const ASCII_ZERO_U64: u64 = 48;
+const ASCII_LOWER_A_U64: u64 = 97;
+
+const WRITERS_R: u64 = 217;
+const WRITERS_G: u64 = 72;
+const WRITERS_B: u64 = 15;
+
+const READERS_R: u64 = 40;
+const READERS_G: u64 = 110;
+const READERS_B: u64 = 190;
+
+const CONSUMERS_R: u64 = 120;
+const CONSUMERS_G: u64 = 60;
+const CONSUMERS_B: u64 = 170;
+
+const ACCESS_FREE: u64 = 0;
+const ACCESS_READ: u64 = 1;
+const ACCESS_WRITE: u64 = 2;
+const ACCESS_CONSUME: u64 = 3;
+
+const COLOR_FREE: Str = "#eef0f3";
+const COLOR_READ: Str = "#9cc3e6";
+const COLOR_WRITE: Str = "#e8916f";
+const COLOR_CONSUME: Str = "#b48ad6";
+
+// Compare an unescaped JSON string token `t` against `expected`.
+fn str_token_eq(in json: Slice[u8], t: Token, in expected: Str) -> bool {
+    if t.kind != Kind::String || t.escaped {
+        return false;
+    }
+    let exp = expected.as_bytes();
+    let start = wrapping_add(t.start, 1);
+    let end = wrapping_sub(t.end, 1);
+    if wrapping_sub(end, start) != exp.len() {
+        return false;
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= exp.len() {
+            return true;
+        }
+        let jb = json.try_get(wrapping_add(start, i)).unwrap_or(0);
+        let eb = exp.try_get(i).unwrap_or(0);
+        if jb != eb {
+            return false;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn parse_u64(in json: Slice[u8], t: Token) -> u64 {
+    let mut acc: u64 = 0;
+    let mut i = t.start;
+    loop {
+        if i >= t.end {
+            return acc;
+        }
+        let b = json.try_get(i).unwrap_or(ASCII_ZERO);
+        if b >= ASCII_ZERO && b <= ASCII_NINE {
+            acc = wrapping_add(
+                wrapping_mul(acc, DECIMAL_RADIX),
+                wrapping_u64(wrapping_sub(b, ASCII_ZERO))
+            );
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn hex_nibble(d: u64) -> u8 {
+    if d < HEX_DIGIT_BOUNDARY {
+        wrapping_u8(wrapping_add(ASCII_ZERO_U64, d))
+    } else {
+        wrapping_u8(wrapping_add(ASCII_LOWER_A_U64, wrapping_sub(d, HEX_DIGIT_BOUNDARY)))
+    }
+}
+
+fn put_hex_byte(inout o: ChunkSeq[u8], v: u64) {
+    put_nibble(inout o, (v >> HEX_NIBBLE_SHIFT) & HEX_NIBBLE_MASK);
+    put_nibble(inout o, v & HEX_NIBBLE_MASK);
+}
+
+fn put_nibble(inout o: ChunkSeq[u8], d: u64) {
+    o.push(hex_nibble(d));
+}
+
+fn safe_div(num: u64, den: u64) -> u64 {
+    if den == 0 {
+        return 0;
+    }
+    handle Fail[ArithOverflow] in {
+        num / den
+    } with {
+        return v => v,
+        raise(_e, _k) => 0,
+    }
+}
+
+fn mix_channel(lo: u64, level: u64) -> u64 {
+    let delta = wrapping_mul(wrapping_sub(CHANNEL_MAX, lo), level);
+    wrapping_sub(CHANNEL_MAX, safe_div(delta, PERCENT))
+}
+
+// Aggregate heat: white to `(r, g, b)` by the share of rows using a leaf.
+fn put_heat(inout o: ChunkSeq[u8], count: u64, row_count: u64, r: u64, g: u64, b: u64) {
+    let rows = if row_count == 0 {
+        1
+    } else if row_count > U32_MAX {
+        U32_MAX
+    } else {
+        row_count
+    };
+    let clamped = if count < rows { count } else { rows };
+    let level = safe_div(wrapping_mul(clamped, PERCENT), rows);
+    o.push(ASCII_HASH);
+    put_hex_byte(inout o, mix_channel(r, level));
+    put_hex_byte(inout o, mix_channel(g, level));
+    put_hex_byte(inout o, mix_channel(b, level));
+}
+
+fn parse_access(in json: Slice[u8], t: Token) -> u64 {
+    if str_token_eq(in json, t, in "read") {
+        ACCESS_READ
+    } else if str_token_eq(in json, t, in "write") {
+        ACCESS_WRITE
+    } else if str_token_eq(in json, t, in "consume") {
+        ACCESS_CONSUME
+    } else {
+        ACCESS_FREE
+    }
+}
+
+fn access_label(access: u64) -> Str {
+    if access == ACCESS_READ {
+        "read"
+    } else if access == ACCESS_WRITE {
+        "write"
+    } else if access == ACCESS_CONSUME {
+        "consume"
+    } else {
+        "free"
+    }
+}
+
+fn access_color(access: u64) -> Str {
+    if access == ACCESS_READ {
+        COLOR_READ
+    } else if access == ACCESS_WRITE {
+        COLOR_WRITE
+    } else if access == ACCESS_CONSUME {
+        COLOR_CONSUME
+    } else {
+        COLOR_FREE
+    }
+}
+
+fn access_letter(access: u64, lowercase: bool) -> Str {
+    if access == ACCESS_READ {
+        if lowercase { "r" } else { "R" }
+    } else if access == ACCESS_WRITE {
+        if lowercase { "w" } else { "W" }
+    } else if access == ACCESS_CONSUME {
+        if lowercase { "s" } else { "S" }
+    } else {
+        ""
+    }
+}
+
+fn put_pass_text(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], row: u64) {
+    match string_field(in doc, in json, row, in "pass") {
+        Option::Some(t) => {
+            if str_token_eq(in json, t, in "Inout") {
+                put(inout o, "inout");
+            } else if str_token_eq(in json, t, in "Sink") {
+                put(inout o, "sink");
+            } else {
+                put(inout o, "in");
+            }
+        },
+        Option::None => {},
+    }
+}
+
+// Write a comma-separated list of HTML-escaped strings from a JSON array.
+fn put_joined_strings(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], arr_idx: u64) {
+    let a = tok(in doc.tokens, arr_idx);
+    if a.kind != Kind::Array {
+        return;
+    }
+    let mut item = wrapping_add(arr_idx, 1);
+    let mut first = true;
+    loop {
+        if item >= a.next {
+            break;
+        }
+        let t = tok(in doc.tokens, item);
+        if t.kind == Kind::String {
+            if !first {
+                put(inout o, ", ");
+            }
+            escape_string_token(inout o, in json, t);
+            first = false;
+        }
+        item = t.next;
+    }
+}
+
+fn put_selector(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], row: u64) {
+    let arr_idx = match field(in doc, in json, row, in "selector") {
+        Option::Some(v) => v,
+        Option::None => return,
+    };
+    let a = tok(in doc.tokens, arr_idx);
+    if a.kind != Kind::Array || wrapping_add(arr_idx, 1) >= a.next {
+        return;
+    }
+    put(inout o, ".{");
+    put_joined_strings(inout o, in doc, in json, arr_idx);
+    put(inout o, "}");
+}
+
+fn put_cells(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], row: u64) {
+    let cells_idx = match field(in doc, in json, row, in "cells") {
+        Option::Some(v) => v,
+        Option::None => return,
+    };
+    let cells_tok = tok(in doc.tokens, cells_idx);
+    if cells_tok.kind != Kind::Array {
+        return;
+    }
+
+    let mut may_cur: u64 = 0;
+    let mut may_end: u64 = 0;
+    match field(in doc, in json, row, in "may_use") {
+        Option::Some(v) => {
+            let mt = tok(in doc.tokens, v);
+            if mt.kind == Kind::Array {
+                may_cur = wrapping_add(v, 1);
+                may_end = mt.next;
+            }
+        },
+        Option::None => {},
+    }
+
+    let mut cell_idx = wrapping_add(cells_idx, 1);
+    loop {
+        if cell_idx >= cells_tok.next {
+            break;
+        }
+        let ct = tok(in doc.tokens, cell_idx);
+        let c = parse_access(in json, ct);
+
+        let mut unused = false;
+        if may_cur < may_end {
+            let mt = tok(in doc.tokens, may_cur);
+            let used = parse_access(in json, mt);
+            if c != ACCESS_FREE && used == ACCESS_FREE {
+                unused = true;
+            }
+            may_cur = mt.next;
+        }
+
+        if unused {
+            put(inout o, "<td class=\"unused\" title=\"declared ");
+            put(inout o, access_label(c));
+            put(inout o, ", unused by the body\" style=\"background:");
+            put(inout o, access_color(c));
+            put(inout o, ";opacity:.45;text-align:center;border:1px dashed #555;min-width:2em\">");
+            put(inout o, access_letter(c, true));
+            put(inout o, "</td>");
+        } else {
+            put(inout o, "<td title=\"");
+            put(inout o, access_label(c));
+            put(inout o, "\" style=\"background:");
+            put(inout o, access_color(c));
+            put(inout o, ";text-align:center;border:1px solid #fff;min-width:2em\">");
+            put(inout o, access_letter(c, false));
+            put(inout o, "</td>");
+        }
+
+        cell_idx = ct.next;
+    }
+}
+
+fn render_row(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], row: u64) {
+    put(inout o, "<tr><td>");
+    match string_field(in doc, in json, row, in "function") {
+        Option::Some(t) => escape_string_token(inout o, in json, t),
+        Option::None => {},
+    }
+    put(inout o, "(");
+    put_pass_text(inout o, in doc, in json, row);
+    put(inout o, " ");
+    match string_field(in doc, in json, row, in "parameter") {
+        Option::Some(t) => escape_string_token(inout o, in json, t),
+        Option::None => {},
+    }
+    put_selector(inout o, in doc, in json, row);
+    put(inout o, ")</td>");
+    put_cells(inout o, in doc, in json, row);
+    put(inout o, "<td>");
+    match field(in doc, in json, row, in "free") {
+        Option::Some(arr_idx) => put_joined_strings(inout o, in doc, in json, arr_idx),
+        Option::None => {},
+    }
+    put(inout o, "</td></tr>");
+}
+
+fn render_aggregate_row(
+    inout o: ChunkSeq[u8],
+    in doc: Doc,
+    in json: Slice[u8],
+    m: u64,
+    in key: Str,
+    row_count: u64,
+    r: u64,
+    g: u64,
+    b: u64
+) {
+    put(inout o, "<tr><th style=\"text-align:left\">");
+    put(inout o, in key);
+    put(inout o, "</th>");
+    match field(in doc, in json, m, in key) {
+        Option::Some(arr_idx) => {
+            let a = tok(in doc.tokens, arr_idx);
+            if a.kind == Kind::Array {
+                let mut cur = wrapping_add(arr_idx, 1);
+                loop {
+                    if cur >= a.next {
+                        break;
+                    }
+                    let t = tok(in doc.tokens, cur);
+                    let n = parse_u64(in json, t);
+                    put(inout o, "<td style=\"background:");
+                    put_heat(inout o, n, row_count, r, g, b);
+                    put(inout o, ";text-align:center;border:1px solid #fff\">");
+                    o.extend(in json[t.start..t.end]);
+                    put(inout o, "</td>");
+                    cur = t.next;
+                }
+            }
+        },
+        Option::None => {},
+    }
+    put(inout o, "<td></td></tr>");
+}
+
+fn render_pair_paragraphs(
+    inout o: ChunkSeq[u8],
+    in doc: Doc,
+    in json: Slice[u8],
+    arr_idx: u64,
+    in prefix: Str
+) {
+    let a = tok(in doc.tokens, arr_idx);
+    if a.kind != Kind::Array {
+        return;
+    }
+    let mut cur = wrapping_add(arr_idx, 1);
+    loop {
+        if cur >= a.next {
+            break;
+        }
+        let pair = tok(in doc.tokens, cur);
+        if pair.kind == Kind::Array {
+            let first_idx = wrapping_add(cur, 1);
+            if first_idx < pair.next {
+                let first_tok = tok(in doc.tokens, first_idx);
+                let second_idx = first_tok.next;
+                put(inout o, in prefix);
+                if first_tok.kind == Kind::String {
+                    escape_string_token(inout o, in json, first_tok);
+                }
+                put(inout o, ": ");
+                if second_idx < pair.next {
+                    let second_tok = tok(in doc.tokens, second_idx);
+                    if second_tok.kind == Kind::String {
+                        escape_string_token(inout o, in json, second_tok);
+                    }
+                }
+                put(inout o, "</p>");
+            }
+        }
+        cur = pair.next;
+    }
+}
+
+fn render_heatmap(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], m: u64) {
+    put(inout o, "<article class=\"heatmap\" id=\"heatmap-");
+    match string_field(in doc, in json, m, in "ty") {
+        Option::Some(t) => {
+            escape_string_token(inout o, in json, t);
+            put(inout o, "\"><h3>");
+            escape_string_token(inout o, in json, t);
+        },
+        Option::None => {
+            put(inout o, "\"><h3>");
+        },
+    }
+    put(
+        inout o,
+        "</h3><table style=\"border-collapse:collapse;font:13px ui-monospace,monospace\"><tr><th style=\"text-align:left\">Function(parameter)</th>"
+    );
+
+    match field(in doc, in json, m, in "leaves") {
+        Option::Some(arr_idx) => {
+            let a = tok(in doc.tokens, arr_idx);
+            if a.kind == Kind::Array {
+                let mut cur = wrapping_add(arr_idx, 1);
+                loop {
+                    if cur >= a.next {
+                        break;
+                    }
+                    let t = tok(in doc.tokens, cur);
+                    put(inout o, "<th style=\"padding:0 .4em\">");
+                    if t.kind == Kind::String {
+                        escape_string_token(inout o, in json, t);
+                    }
+                    put(inout o, "</th>");
+                    cur = t.next;
+                }
+            }
+        },
+        Option::None => {},
+    }
+    put(inout o, "<th style=\"text-align:left\">Free siblings</th></tr>");
+
+    let mut row_count: u64 = 0;
+    match field(in doc, in json, m, in "rows") {
+        Option::Some(arr_idx) => {
+            let a = tok(in doc.tokens, arr_idx);
+            if a.kind == Kind::Array {
+                let mut cur = wrapping_add(arr_idx, 1);
+                loop {
+                    if cur >= a.next {
+                        break;
+                    }
+                    let rt = tok(in doc.tokens, cur);
+                    if rt.kind == Kind::Object {
+                        render_row(inout o, in doc, in json, cur);
+                        row_count = wrapping_add(row_count, 1);
+                    }
+                    cur = rt.next;
+                }
+            }
+        },
+        Option::None => {},
+    }
+
+    render_aggregate_row(
+        inout o,
+        in doc,
+        in json,
+        m,
+        in "writers",
+        row_count,
+        WRITERS_R,
+        WRITERS_G,
+        WRITERS_B
+    );
+    render_aggregate_row(
+        inout o,
+        in doc,
+        in json,
+        m,
+        in "readers",
+        row_count,
+        READERS_R,
+        READERS_G,
+        READERS_B
+    );
+    render_aggregate_row(
+        inout o,
+        in doc,
+        in json,
+        m,
+        in "consumers",
+        row_count,
+        CONSUMERS_R,
+        CONSUMERS_G,
+        CONSUMERS_B
+    );
+
+    put(inout o, "</table>");
+    match field(in doc, in json, m, in "opaque") {
+        Option::Some(arr_idx) =>
+            render_pair_paragraphs(inout o, in doc, in json, arr_idx, in "<p>Leaf "),
+        Option::None => {},
+    }
+    put(inout o, "</article>");
+}
+
+// Render `Heatmaps` compact JSON into HTML in `o`. Returns `true` on valid
+// JSON, `false` if parsing fails.
+pub fn render_heatmaps_json(inout o: ChunkSeq[u8], in json: Slice[u8]) -> bool {
+    let mut doc = doc_new();
+    let limits = Limits {
+        max_input_bytes: NO_LIMIT,
+        max_depth: SERDE_JSON_NESTING,
+        max_tokens: NO_LIMIT,
+        max_string_bytes: NO_LIMIT,
+        max_total_string_bytes: NO_LIMIT,
+        max_work: NO_LIMIT,
+        max_index_bytes: NO_LIMIT,
+    };
+    let ok = handle Fail[Error] in {
+        doc_parse(inout doc, in json, limits);
+        true
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    };
+    if !ok || doc.tokens.len() == 0 {
+        return false;
+    }
+
+    put(
+        inout o,
+        "<section id=\"codex-heatmaps\"><h2>FieldTree borrow footprints</h2><p>Cells come from each parameter's checked pass mode and declared projection: W inout, R in, S sink, blank free for concurrent disjoint borrows. This is the checker-enforced upper bound; a dashed lowercase cell is declared but no use in the body reaches it (may-use analysis).</p>"
+    );
+
+    let maps_opt = field(in doc, in json, 0, in "heatmaps");
+    let mut empty = true;
+    match maps_opt {
+        Option::Some(arr_idx) => {
+            let a = tok(in doc.tokens, arr_idx);
+            if a.kind == Kind::Array && wrapping_add(arr_idx, 1) < a.next {
+                empty = false;
+            }
+        },
+        Option::None => {},
+    }
+    if empty {
+        put(inout o, "<p>No documented struct is borrowed by a documented function.</p>");
+    } else {
+        match maps_opt {
+            Option::Some(arr_idx) => {
+                let a = tok(in doc.tokens, arr_idx);
+                let mut cur = wrapping_add(arr_idx, 1);
+                loop {
+                    if cur >= a.next {
+                        break;
+                    }
+                    let mt = tok(in doc.tokens, cur);
+                    if mt.kind == Kind::Object {
+                        render_heatmap(inout o, in doc, in json, cur);
+                    }
+                    cur = mt.next;
+                }
+            },
+            Option::None => {},
+        }
+    }
+
+    match field(in doc, in json, 0, in "unsupported") {
+        Option::Some(arr_idx) =>
+            render_pair_paragraphs(inout o, in doc, in json, arr_idx, in "<p>No heatmap for "),
+        Option::None => {},
+    }
+
+    put(inout o, "</section>");
+    true
+}

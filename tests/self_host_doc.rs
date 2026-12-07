@@ -42,6 +42,7 @@ struct Port {
     linked: WordFunction,
     capabilities: WordFunction,
     modes: WordFunction,
+    heatmaps: WordFunction,
 }
 
 static PORT: OnceLock<Port> = OnceLock::new();
@@ -62,6 +63,7 @@ fn port() -> &'static Port {
             linked: compile("linked_page"),
             capabilities: compile("capabilities"),
             modes: compile("mode_crossings"),
+            heatmaps: compile("heatmaps"),
         }
     })
 }
@@ -102,6 +104,9 @@ fn linked_fn(request: &[u8]) -> Vec<u8> {
 }
 fn capabilities_fn(request: &[u8]) -> Vec<u8> {
     call_bytes(&port().capabilities, request)
+}
+fn heatmaps_fn(request: &[u8]) -> Vec<u8> {
+    call_bytes(&port().heatmaps, request)
 }
 
 const TABLE: swap::RenderTable = swap::RenderTable {
@@ -990,5 +995,82 @@ fn mode_crossings_match_rust() {
         let json = serde_json::to_vec(c).unwrap();
         let vesper_html = String::from_utf8(swap::decode(modes_fn(&json)).unwrap()).unwrap();
         assert_eq!(vesper_html, rust_html, "mismatch for {label}");
+    }
+}
+
+#[test]
+fn heatmaps_match_rust() {
+    use vesper_doc::Pass;
+    use vesper_doc::heatmap::{Access, FootprintRow, Heatmap, Heatmaps, heatmaps, render};
+
+    let mut cases: Vec<Heatmaps> = vec![
+        Heatmaps::default(),
+        Heatmaps {
+            heatmaps: vec![Heatmap {
+                ty: "Broker<A&B>".to_string(),
+                leaves: vec![
+                    "index".to_string(),
+                    "metrics".to_string(),
+                    "tag's".to_string(),
+                ],
+                rows: vec![
+                    FootprintRow {
+                        function: "update<T>".to_string(),
+                        parameter: "self's".to_string(),
+                        pass: Pass::Inout,
+                        selector: vec!["index".to_string(), "a&b".to_string()],
+                        cells: vec![Access::Write, Access::Free, Access::Read],
+                        free: vec!["metrics".to_string(), "tag's".to_string()],
+                        may_use: Some(vec![Access::Free, Access::Free, Access::Read]),
+                    },
+                    FootprintRow {
+                        function: "inspect".to_string(),
+                        parameter: "b".to_string(),
+                        pass: Pass::In,
+                        selector: vec![],
+                        cells: vec![Access::Read, Access::Consume, Access::Free],
+                        free: vec!["tag's".to_string()],
+                        may_use: Some(vec![Access::Read, Access::Free, Access::Free]),
+                    },
+                    FootprintRow {
+                        function: "close".to_string(),
+                        parameter: "b".to_string(),
+                        pass: Pass::Sink,
+                        selector: vec![],
+                        cells: vec![Access::Consume, Access::Free, Access::Write],
+                        free: vec![],
+                        may_use: None,
+                    },
+                ],
+                writers: vec![1, 0, 1],
+                readers: vec![1, 0, 1],
+                consumers: vec![1, 1, 0],
+                opaque: vec![("tag's".to_string(), "enum <T> & \"more\"".to_string())],
+            }],
+            unsupported: vec![("Pair<A>".to_string(), "generic & 'opaque'".to_string())],
+        },
+    ];
+
+    for path in sources() {
+        let Some(report) = cli_report(&path) else {
+            continue;
+        };
+        let value: serde_json::Value = serde_json::from_slice(&report).unwrap();
+        let doc_val = value.get("document").unwrap_or(&value);
+        if let Ok(doc) = serde_json::from_value::<Document>(doc_val.clone())
+            && let Ok(maps) = heatmaps(&doc.types, &doc.functions, Limits::default())
+        {
+            cases.push(maps);
+        }
+    }
+
+    port();
+    for (idx, maps) in cases.iter().enumerate() {
+        let rust_html = render(maps);
+        let json = serde_json::to_vec(maps).unwrap();
+        let raw = heatmaps_fn(&json);
+        let vesper_bytes = swap::decode(raw).unwrap_or_else(|e| panic!("case {idx}: {e}"));
+        let vesper_html = String::from_utf8(vesper_bytes).unwrap();
+        assert_eq!(vesper_html, rust_html, "case {idx} diverged");
     }
 }
