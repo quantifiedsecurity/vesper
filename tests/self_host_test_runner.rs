@@ -59,6 +59,8 @@ struct Runner {
     case_rows: Entry,
     discover: Entry,
     verify_expect_error: Entry,
+    format_test_case_pin: Entry,
+    is_cacheable: Entry,
     format: u64,
 }
 
@@ -98,6 +100,8 @@ fn runner(optimize: bool) -> Runner {
         case_rows: entry("case_rows_str"),
         discover: entry("discover_str"),
         verify_expect_error: entry("verify_expect_error_str"),
+        format_test_case_pin: entry("format_test_case_pin_str"),
+        is_cacheable: entry("is_cacheable_str"),
         format,
     }
 }
@@ -814,5 +818,92 @@ fn verify_expect_error_matches_rust() {
         let words = r.verify_expect_error.words(&input);
         let vesper_out = decode_outcome(&words);
         assert_eq!(vesper_out, rust_out, "case {idx} diverged");
+    }
+}
+
+#[test]
+fn anvil_helpers_match_rust() {
+    use vesper_test::{BudgetGate, HarnessPlan, TestMode, format_test_case_pin, is_cacheable};
+
+    fn decode_text(words: &[u64]) -> String {
+        assert_eq!(words[0], 0, "expected STATUS_OK");
+        let len = words[1] as usize;
+        let nwords = len.div_ceil(8);
+        let mut bytes = Vec::with_capacity(nwords * 8);
+        for &w in &words[2..2 + nwords] {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        bytes.truncate(len);
+        String::from_utf8(bytes).unwrap()
+    }
+
+    let r = optimized();
+
+    // 1. `format_test_case_pin`
+    let pin_cases: Vec<(&str, Vec<String>)> = vec![
+        ("", vec![]),
+        ("   \t\n ", vec!["1".into(), "2".into()]),
+        ("binary_search", vec![]),
+        ("binary_search", vec!["42".into()]),
+        (
+            "parse_expr",
+            vec!["\"a, b\"".into(), "-7".into(), "true".into()],
+        ),
+    ];
+    for (idx, (fn_name, args)) in pin_cases.iter().enumerate() {
+        let rust_pin = format_test_case_pin(fn_name, args);
+        let mut w = words::Words::default();
+        w.text(fn_name);
+        w.word(args.len() as u64);
+        for a in args {
+            w.text(a);
+        }
+        let vesper_pin = decode_text(&r.format_test_case_pin.words(&w.finish()));
+        assert_eq!(vesper_pin, rust_pin, "pin case {idx} diverged");
+    }
+
+    // 2. `is_cacheable` across all 16 combinations
+    for mask in 0u8..16 {
+        let ignore = (mask & 1) != 0;
+        let requires_pmu = (mask & 2) != 0;
+        let uses_nondeterministic_ffi = (mask & 4) != 0;
+        let uses_ambient_host_io = (mask & 8) != 0;
+        let plan = HarnessPlan {
+            name: format!("test_{mask}"),
+            primary_mode: TestMode::Unit,
+            has_property_params: false,
+            uses_simpulse: false,
+            budget: BudgetGate {
+                max_stack: Some(1024),
+                max_cycles: requires_pmu.then_some(5000),
+                zero_alloc: false,
+                const_time: false,
+                realtime: false,
+            },
+            expect_error: None,
+            property_cases: 0,
+            sim_schedules: 0,
+            fault_profile: None,
+            seed: 42,
+            pinned_cases: vec![],
+            fuel_limit: None,
+            timeout_ms: None,
+            ignore,
+            uses_nondeterministic_ffi,
+            uses_ambient_host_io,
+        };
+        let rust_cacheable = is_cacheable(&plan);
+        let mut w = words::Words::default();
+        w.word(u64::from(plan.ignore));
+        w.word(u64::from(plan.budget.requires_pmu()));
+        w.word(u64::from(plan.uses_nondeterministic_ffi));
+        w.word(u64::from(plan.uses_ambient_host_io));
+        let out = r.is_cacheable.words(&w.finish());
+        assert_eq!(out[0], 0, "expected STATUS_OK");
+        let vesper_cacheable = out[1] != 0;
+        assert_eq!(
+            vesper_cacheable, rust_cacheable,
+            "is_cacheable mask {mask} diverged"
+        );
     }
 }
