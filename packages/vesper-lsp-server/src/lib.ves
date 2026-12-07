@@ -20,12 +20,16 @@ use @vesper/lsp::{
 };
 use @vesper/serde::{Doc, Kind};
 use @vesper/lsp::commands::{
-    gate_execute_command, get, int32, is_hierarchical_symbols, kind_is, request_position
+    gate_execute_command, get, int32, is_hierarchical_symbols, kind_is, request_position,
+    request_query
 };
-use @vesper/lsp-features::{definition_json, document_symbols_json};
+use @vesper/lsp-features::{
+    definition_json, document_symbols_json, workspace_symbol_docs_ok, workspace_symbol_query_ok,
+    workspace_symbols_doc
+};
 use @vesper/lsp-proof-run::source::{Lens, title, premise_title};
 use @vesper/lsp-proof-run::source_documents::{
-    Documents, documents, forget, lookup_lenses, lookup_text, observe
+    Documents, doc_at, doc_count, documents, forget, lookup_lenses, lookup_text, observe
 };
 use @vesper/driver-engines::{
     lsp_engine_deadline, lsp_engine_error_text, lsp_engine_exit, lsp_engine_frame, lsp_engine_start,
@@ -121,6 +125,9 @@ struct Server {
     gate: Gate,
     snapshots: Documents,
     checked_docs: Documents,
+    // Set once the engine rejected a document notification: it may still hold
+    // a document the mirrors forgot, so the mirrors no longer list its documents.
+    mirrors_lost: bool,
     hierarchical: bool,
     method: ChunkSeq[u8],
     client: Client
@@ -654,6 +661,47 @@ fn frame(
                 }
             }
         }
+        if method_is(in s.method.as_slice(), in "workspace/symbol")
+            && env.id_tag == Id::Int
+            && env.id_int >= 0
+            && !s.mirrors_lost
+        {
+            let total_docs = doc_count(in s.snapshots);
+            if total_docs == doc_count(in s.checked_docs) && workspace_symbol_docs_ok(total_docs) {
+                let mut query = ChunkSeq::new[u8]();
+                if request_query(in doc, in body, env.params, inout query)
+                    && workspace_symbol_query_ok(in query.as_slice())
+                {
+                    let mut ws_json = ChunkSeq::new[u8]();
+                    ws_json.push(91);
+                    let mut remaining: u64 = 262144;
+                    let mut total: u64 = 2;
+                    let mut count: u64 = 0;
+                    let mut ok = true;
+                    for i in 0..total_docs {
+                        let mut doc_uri = ChunkSeq::new[u8]();
+                        let mut doc_src = ChunkSeq::new[u8]();
+                        doc_at(in s.snapshots, i, inout doc_uri, inout doc_src);
+                        if !workspace_symbols_doc(
+                            in doc_uri.as_slice(),
+                            in doc_src.as_slice(),
+                            in query.as_slice(),
+                            inout remaining,
+                            inout total,
+                            inout count,
+                            inout ws_json
+                        ) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        ws_json.push(93);
+                        return answer_json_result(inout s, env, limits, in ws_json.as_slice());
+                    }
+                }
+            }
+        }
         let initialize = method_is(in s.method[0..s.method.len()], "initialize");
         if method_is(in s.method[0..s.method.len()], "shutdown") {
             s.state = STATE_SHUTDOWN;
@@ -702,6 +750,9 @@ fn frame(
                 in body,
                 env.params
             );
+            if ack == 0 {
+                s.mirrors_lost = true;
+            }
             if ack != 0 {
                 observe(inout s.snapshots, in s.method.as_slice(), in doc, in body, env.params);
             } else {
@@ -733,6 +784,7 @@ pub fn serve(
         gate: gate_new(),
         snapshots: documents(),
         checked_docs: documents(),
+        mirrors_lost: false,
         hierarchical: false,
         method: ChunkSeq::new(),
         client: no_client()
@@ -852,6 +904,7 @@ pub fn serve_live(
         gate: gate_new(),
         snapshots: documents(),
         checked_docs: documents(),
+        mirrors_lost: false,
         hierarchical: false,
         method: ChunkSeq::new(),
         client: client

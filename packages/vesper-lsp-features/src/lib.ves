@@ -577,6 +577,78 @@ pub fn lsp_workspace_symbols(in input: Str) -> ChunkSeq[u64] {
     pack(in r#out.as_slice())
 }
 
+pub fn workspace_symbol_query_ok(in query: Slice[u8]) -> bool {
+    query.len() <= MAX_QUERY_BYTES
+}
+
+pub fn workspace_symbol_docs_ok(n: u64) -> bool {
+    n <= MAX_DOCUMENTS
+}
+
+pub fn workspace_symbols_doc(
+    in uri: Slice[u8],
+    in src: Slice[u8],
+    in query: Slice[u8],
+    inout remaining: u64,
+    inout total: u64,
+    inout count: u64,
+    inout r#out: ChunkSeq[u8]
+) -> bool {
+    let uri_s = match String::from_utf8(in uri) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    if !uri_ok(in uri_s) {
+        return false;
+    }
+    let src_s = match String::from_utf8(in src) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let limits = default_index_limits();
+    let mut index = index_new(sink src_s, in limits);
+    if ix_err(in index) != ERR_NONE {
+        return false;
+    }
+    for i in 0..decl_count(in index) {
+        if !ix_contains(in index, i, in query) {
+            continue;
+        }
+        if count >= MAX_SYMBOLS {
+            return false;
+        }
+        if wrapping_add(decl_name_len(in index, i), uri_s.len()) > remaining {
+            return false;
+        }
+        let mut symbol_json = ChunkSeq::new[u8]();
+        let (sel_start, sel_end) = decl_selection(in index, i);
+        put(inout symbol_json, in "{\"kind\":");
+        put_u64(inout symbol_json, decl_kind(in index, i));
+        put(inout symbol_json, in ",\"location\":{\"range\":");
+        if !put_source_range(inout symbol_json, inout index, sel_start, sel_end) {
+            return false;
+        }
+        put(inout symbol_json, in ",\"uri\":");
+        put_string(inout symbol_json, in uri_s.as_bytes());
+        put(inout symbol_json, in "},\"name\":");
+        put_name_string(inout symbol_json, in index, decl_name(in index, i));
+        symbol_json.push(125);
+        let n = symbol_json.len();
+        if n >= remaining {
+            return false;
+        }
+        remaining = wrapping_sub(remaining, wrapping_add(n, 1));
+        if count > 0 {
+            r#out.push(44);
+            total = wrapping_add(total, 1);
+        }
+        total = wrapping_add(total, n);
+        put_bytes(inout r#out, in symbol_json.as_slice());
+        count = wrapping_add(count, 1);
+    }
+    total <= MAX_OUTPUT_BYTES
+}
+
 // Task "hover": the checker's facts in @vesper/check-data's harness layout
 // (names, types, the world section), then the ten index-limit words, the
 // function table (count, then per function: name, start, end, whether
