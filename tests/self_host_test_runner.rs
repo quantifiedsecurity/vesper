@@ -61,6 +61,7 @@ struct Runner {
     verify_expect_error: Entry,
     format_test_case_pin: Entry,
     is_cacheable: Entry,
+    anvil_suite_human: Entry,
     format: u64,
 }
 
@@ -102,6 +103,7 @@ fn runner(optimize: bool) -> Runner {
         verify_expect_error: entry("verify_expect_error_str"),
         format_test_case_pin: entry("format_test_case_pin_str"),
         is_cacheable: entry("is_cacheable_str"),
+        anvil_suite_human: entry("anvil_suite_human_str"),
         format,
     }
 }
@@ -905,5 +907,215 @@ fn anvil_helpers_match_rust() {
             vesper_cacheable, rust_cacheable,
             "is_cacheable mask {mask} diverged"
         );
+    }
+}
+
+#[test]
+fn anvil_suite_human_matches_rust() {
+    use vesper_test::{
+        AnvilSuiteReport, AnvilTestReport, LedgerObligationKind, LedgerReport, MutantKind,
+        MutantOutcome, MutantPlan, MutantReport, MutantStatus, ObligationDelta, TestMode,
+        VerdictStatus,
+    };
+
+    fn decode_text(words: &[u64]) -> String {
+        assert_eq!(words[0], 0, "expected STATUS_OK");
+        let len = words[1] as usize;
+        let nwords = len.div_ceil(8);
+        let mut bytes = Vec::with_capacity(nwords * 8);
+        for &w in &words[2..2 + nwords] {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        bytes.truncate(len);
+        String::from_utf8(bytes).unwrap()
+    }
+
+    fn mode_code(m: TestMode) -> u64 {
+        match m {
+            TestMode::Unit => 0,
+            TestMode::Property => 1,
+            TestMode::SimPulse => 2,
+            TestMode::BudgetGate => 3,
+            TestMode::ExpectError => 4,
+        }
+    }
+
+    fn status_code(s: VerdictStatus) -> u64 {
+        match s {
+            VerdictStatus::Pass => 0,
+            VerdictStatus::Fail => 1,
+            VerdictStatus::Unsupported => 2,
+        }
+    }
+
+    fn encode_suite(suite: &AnvilSuiteReport) -> Vec<u8> {
+        let mut w = words::Words::default();
+        w.word(suite.tests.len() as u64);
+        for t in &suite.tests {
+            w.text(&t.name);
+            w.word(mode_code(t.mode));
+            w.word(status_code(t.status));
+            w.word(u64::from(t.cached));
+            w.word(t.duration_us);
+            match &t.message {
+                Some(m) => {
+                    w.word(1);
+                    w.text(m);
+                }
+                None => w.word(0),
+            }
+            match &t.ledger {
+                Some(l) if l.has_leaks() => {
+                    w.word(1);
+                    w.word(l.deltas.len() as u64);
+                    for d in &l.deltas {
+                        w.text(&d.kind.to_string());
+                        w.word(d.leaked);
+                    }
+                }
+                _ => w.word(0),
+            }
+            match &t.capsule_path {
+                Some(c) => {
+                    w.word(1);
+                    w.text(c);
+                }
+                None => w.word(0),
+            }
+            match &t.suggested_pin {
+                Some(p) => {
+                    w.word(1);
+                    w.text(p);
+                }
+                None => w.word(0),
+            }
+        }
+        w.word(suite.total_duration_us);
+        match &suite.mutation {
+            Some(m) => {
+                w.word(1);
+                w.word(m.killed() as u64);
+                w.word(m.survived() as u64);
+                w.word(m.timed_out() as u64);
+                w.word(m.ill_typed() as u64);
+            }
+            None => w.word(0),
+        }
+        w.finish()
+    }
+
+    fn mk_outcome(id: u32, status: MutantStatus) -> MutantOutcome {
+        MutantOutcome {
+            plan: MutantPlan {
+                id,
+                target_fn: "f".into(),
+                kind: MutantKind::BoundaryFlip,
+                description: "< -> <=".into(),
+                span_start: 0,
+                span_end: 1,
+                impacted_tests: vec![],
+            },
+            status,
+            killed_by: None,
+            duration_us: 10,
+        }
+    }
+
+    let cases: Vec<AnvilSuiteReport> = vec![
+        AnvilSuiteReport::default(),
+        AnvilSuiteReport {
+            tests: vec![
+                AnvilTestReport {
+                    name: "unit_cached".into(),
+                    mode: TestMode::Unit,
+                    status: VerdictStatus::Pass,
+                    cached: true,
+                    duration_us: 0,
+                    message: None,
+                    ledger: Some(LedgerReport { deltas: vec![] }),
+                    capsule_path: None,
+                    suggested_pin: None,
+                },
+                AnvilTestReport {
+                    name: "prop_fail".into(),
+                    mode: TestMode::Property,
+                    status: VerdictStatus::Fail,
+                    cached: false,
+                    duration_us: 1234,
+                    message: Some("assertion failed".into()),
+                    ledger: Some(LedgerReport {
+                        deltas: vec![
+                            ObligationDelta {
+                                kind: LedgerObligationKind::VaultSecretSlot,
+                                leaked: 1,
+                            },
+                            ObligationDelta {
+                                kind: LedgerObligationKind::Custom("arena".into()),
+                                leaked: 3,
+                            },
+                        ],
+                    }),
+                    capsule_path: Some("target/fail.vchrono".into()),
+                    suggested_pin: Some("// regression pin for prop_fail\n@test_case(1, 2)".into()),
+                },
+                AnvilTestReport {
+                    name: "sim_ok".into(),
+                    mode: TestMode::SimPulse,
+                    status: VerdictStatus::Pass,
+                    cached: false,
+                    duration_us: 99,
+                    message: None,
+                    ledger: None,
+                    capsule_path: None,
+                    suggested_pin: Some("".into()),
+                },
+                AnvilTestReport {
+                    name: "budget_unsup".into(),
+                    mode: TestMode::BudgetGate,
+                    status: VerdictStatus::Unsupported,
+                    cached: false,
+                    duration_us: 5,
+                    message: Some("no PMU".into()),
+                    ledger: None,
+                    capsule_path: None,
+                    suggested_pin: None,
+                },
+                AnvilTestReport {
+                    name: "neg_ok".into(),
+                    mode: TestMode::ExpectError,
+                    status: VerdictStatus::Pass,
+                    cached: true,
+                    duration_us: 0,
+                    message: None,
+                    ledger: None,
+                    capsule_path: None,
+                    suggested_pin: None,
+                },
+            ],
+            mutation: Some(MutantReport {
+                outcomes: vec![
+                    mk_outcome(1, MutantStatus::Killed),
+                    mk_outcome(2, MutantStatus::Timeout),
+                    mk_outcome(3, MutantStatus::Survived),
+                    mk_outcome(4, MutantStatus::IllTyped),
+                ],
+            }),
+            total_duration_us: 1338,
+        },
+        AnvilSuiteReport {
+            tests: vec![],
+            mutation: Some(MutantReport {
+                outcomes: vec![mk_outcome(1, MutantStatus::IllTyped)],
+            }),
+            total_duration_us: 0,
+        },
+    ];
+
+    let r = optimized();
+    for (idx, suite) in cases.iter().enumerate() {
+        let rust_text = suite.format_human();
+        let input = encode_suite(suite);
+        let vesper_text = decode_text(&r.anvil_suite_human.words(&input));
+        assert_eq!(vesper_text, rust_text, "suite case {idx} diverged");
     }
 }

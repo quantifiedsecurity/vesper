@@ -7,8 +7,10 @@ use self::util::{
     add,
     byte,
     inc,
+    push_decimal,
     push_range,
     put_buf,
+    sub,
 };
 
 const ASCII_TAB: u8 = 9;
@@ -17,6 +19,20 @@ const ASCII_VT: u8 = 11;
 const ASCII_FF: u8 = 12;
 const ASCII_CR: u8 = 13;
 const ASCII_SPACE: u8 = 32;
+
+const STATUS_PASS: u64 = 0;
+const STATUS_FAIL: u64 = 1;
+const STATUS_UNSUPPORTED: u64 = 2;
+
+const MODE_UNIT: u64 = 0;
+const MODE_PROPERTY: u64 = 1;
+const MODE_SIMPULSE: u64 = 2;
+const MODE_BUDGET: u64 = 3;
+const MODE_EXPECT_ERROR: u64 = 4;
+
+const TENTHS_PER_UNIT: u64 = 10;
+const PERCENT_TENTHS: u64 = 1000;
+const ROUND_TWO: u64 = 2;
 
 fn is_ascii_ws(b: u8) -> bool {
     b == ASCII_SPACE
@@ -89,5 +105,206 @@ pub fn is_cacheable(in input: Slice[u8]) -> ChunkSeq[u64] {
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     r#out.push(STATUS_OK);
     r#out.push(if cacheable { 1 } else { 0 });
+    r#out
+}
+
+fn status_label(status: u64) -> Str {
+    if status == STATUS_PASS {
+        "PASS"
+    } else if status == STATUS_FAIL {
+        "FAIL"
+    } else {
+        "UNSUPPORTED"
+    }
+}
+
+fn mode_label(mode: u64) -> Str {
+    if mode == MODE_UNIT {
+        "unit"
+    } else if mode == MODE_PROPERTY {
+        "property"
+    } else if mode == MODE_SIMPULSE {
+        "simpulse"
+    } else if mode == MODE_BUDGET {
+        "budget"
+    } else {
+        "expect_error"
+    }
+}
+
+fn push_pin_lines(inout buf: ChunkSeq[u8], in input: Slice[u8], start: u64, end: u64) {
+    let mut pos = start;
+    loop {
+        if pos >= end {
+            break;
+        }
+        let mut line_end = pos;
+        loop {
+            if line_end >= end || byte(in input, line_end) == ASCII_LF {
+                break;
+            }
+            line_end = inc(line_end);
+        }
+        let trimmed_end = if line_end > pos
+            && line_end < end
+            && byte(in input, sub(line_end, 1)) == ASCII_CR
+        {
+            sub(line_end, 1)
+        } else {
+            line_end
+        };
+        push_str(inout buf, in "  pin: ");
+        push_range(inout buf, in input, pos, trimmed_end);
+        push_str(inout buf, in "\n");
+        if line_end >= end {
+            break;
+        }
+        pos = inc(line_end);
+    }
+}
+
+fn safe_div_rem(num: u64, den: u64) -> (u64, u64) {
+    if den == 0 {
+        return (0, 0);
+    }
+    handle Fail[ArithOverflow] in {
+        (num / den, num % den)
+    } with {
+        return v => v,
+        raise(_e, _k) => (0, 0),
+    }
+}
+
+fn push_score_tenths(inout buf: ChunkSeq[u8], killed: u64, survived: u64, timed_out: u64) {
+    let valid = add(add(killed, survived), timed_out);
+    let tenths = if valid == 0 {
+        PERCENT_TENTHS
+    } else {
+        let caught = add(killed, timed_out);
+        let scaled = wrapping_mul(caught, PERCENT_TENTHS);
+        let (q, rem) = safe_div_rem(scaled, valid);
+        let twice_rem = wrapping_mul(rem, ROUND_TWO);
+        if twice_rem > valid || (twice_rem == valid && (q & 1) == 1) {
+            inc(q)
+        } else {
+            q
+        }
+    };
+    let (whole, frac) = safe_div_rem(tenths, TENTHS_PER_UNIT);
+    push_decimal(inout buf, whole);
+    push_str(inout buf, in ".");
+    push_decimal(inout buf, frac);
+}
+
+// `vesper_test::report::AnvilSuiteReport::format_human` over the input words.
+pub fn anvil_suite_human(in input: Slice[u8]) -> ChunkSeq[u64] {
+    let mut r = Reader { pos: 0 };
+    let test_count = r.word(in input);
+
+    let mut passed_count: u64 = 0;
+    let mut failed_count: u64 = 0;
+    let mut unsupported_count: u64 = 0;
+    let mut cached_count: u64 = 0;
+
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for _i in 0..test_count {
+        let (ns, ne) = r.text(in input);
+        let mode = r.word(in input);
+        let status = r.word(in input);
+        let cached = r.word(in input) != 0;
+        let duration_us = r.word(in input);
+
+        if status == STATUS_PASS {
+            passed_count = inc(passed_count);
+        } else if status == STATUS_FAIL {
+            failed_count = inc(failed_count);
+        } else {
+            unsupported_count = inc(unsupported_count);
+        }
+        if cached {
+            cached_count = inc(cached_count);
+        }
+
+        push_str(inout buf, in "[");
+        push_str(inout buf, status_label(status));
+        push_str(inout buf, in "] ");
+        push_range(inout buf, in input, ns, ne);
+        push_str(inout buf, in " (");
+        push_str(inout buf, mode_label(mode));
+        push_str(inout buf, in ", ");
+        push_decimal(inout buf, duration_us);
+        push_str(inout buf, in "us)");
+        if cached {
+            push_str(inout buf, in " [cached]");
+        }
+        push_str(inout buf, in "\n");
+
+        if r.word(in input) != 0 {
+            let (ms, me) = r.text(in input);
+            push_str(inout buf, in "  detail: ");
+            push_range(inout buf, in input, ms, me);
+            push_str(inout buf, in "\n");
+        }
+        if r.word(in input) != 0 {
+            let delta_count = r.word(in input);
+            push_str(inout buf, in "  ledger: leaked obligations: ");
+            for j in 0..delta_count {
+                if j > 0 {
+                    push_str(inout buf, in ", ");
+                }
+                let (ks, ke) = r.text(in input);
+                let leaked = r.word(in input);
+                push_range(inout buf, in input, ks, ke);
+                push_str(inout buf, in "=");
+                push_decimal(inout buf, leaked);
+            }
+            push_str(inout buf, in "\n");
+        }
+        if r.word(in input) != 0 {
+            let (cs, ce) = r.text(in input);
+            push_str(inout buf, in "  replay: vesper replay ");
+            push_range(inout buf, in input, cs, ce);
+            push_str(inout buf, in "\n");
+        }
+        if r.word(in input) != 0 {
+            let (ps, pe) = r.text(in input);
+            push_pin_lines(inout buf, in input, ps, pe);
+        }
+    }
+
+    let total_duration_us = r.word(in input);
+    push_str(inout buf, in "summary: ");
+    push_decimal(inout buf, passed_count);
+    push_str(inout buf, in " passed, ");
+    push_decimal(inout buf, failed_count);
+    push_str(inout buf, in " failed, ");
+    push_decimal(inout buf, unsupported_count);
+    push_str(inout buf, in " unsupported (");
+    push_decimal(inout buf, cached_count);
+    push_str(inout buf, in " cached) in ");
+    push_decimal(inout buf, total_duration_us);
+    push_str(inout buf, in "us\n");
+
+    if r.word(in input) != 0 {
+        let killed = r.word(in input);
+        let survived = r.word(in input);
+        let timed_out = r.word(in input);
+        let ill_typed = r.word(in input);
+        push_str(inout buf, in "mutation: ");
+        push_decimal(inout buf, killed);
+        push_str(inout buf, in " killed, ");
+        push_decimal(inout buf, survived);
+        push_str(inout buf, in " survived, ");
+        push_decimal(inout buf, timed_out);
+        push_str(inout buf, in " timeout, ");
+        push_decimal(inout buf, ill_typed);
+        push_str(inout buf, in " ill-typed (score ");
+        push_score_tenths(inout buf, killed, survived, timed_out);
+        push_str(inout buf, in "%)\n");
+    }
+
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    r#out.push(STATUS_OK);
+    put_buf(inout r#out, in buf);
     r#out
 }
