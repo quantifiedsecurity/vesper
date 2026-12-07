@@ -113,6 +113,13 @@ _SELF_HOST_PART4 = (
 # Bazel's memory reservation for each "Self-host differentials" test.
 _SELF_HOST_MEMORY = "resources:memory:6144"
 
+# Test threads for each "Self-host differentials" test unless its target sets
+# RUST_TEST_THREADS itself. Cargo's default is one thread per CPU, and every
+# case compiles a Vesper entry on its own large-stack thread, so a many-case
+# test outgrew the 6 GiB it reserves: self_host_lean_extract and
+# self_host_check_regions_seqs were both Killed after 118 s on #6396 (#6414).
+_SELF_HOST_TEST_THREADS = "4"
+
 def _fix_label(label):
     # rules_rs renders a path dependency on the workspace root crate as
     # "//" + <absolute workspace path>; the root crate is //:vesper.
@@ -416,7 +423,10 @@ def vesper_crate(
             test = ":" + inner,
             cwd = rel_dir,
             copy_cwd = label in copy_test_cwd,
-            env = dict(test_env, **test_env_by_target.get(label, {})),
+            env = dict(
+                {"RUST_TEST_THREADS": _SELF_HOST_TEST_THREADS} if label.split("/")[-1].startswith("self_host_") else {},
+                **dict(test_env, **test_env_by_target.get(label, {}))
+            ),
             env_inherit = test_env_inherit.get(label, []),
             shard_count = test_shards.get(label, 0),
             exec_properties = test_exec_properties.get(label, {}),
