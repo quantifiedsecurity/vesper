@@ -10,6 +10,7 @@ use super::{IoDriver as Port, ReferenceIoDriver as Reference};
 use crate::driver::{Completion, CompletionDriver, Operation, Request};
 use crate::test_rng::Rng;
 use std::hint::black_box;
+use std::time::{Duration, Instant};
 use std::{
     fs::File,
     io::{self, Read, Write},
@@ -20,7 +21,7 @@ use std::{
 };
 use vesper_bench::{BenchCase, Invocation, RunConfig, analyze_pairs, run_abba};
 
-const SEQUENCES: u64 = 800;
+const SEQUENCES: u64 = 1000;
 const STEPS: u64 = 40;
 const OPERATIONS: u64 = 11;
 const SYNC_EVERY_STEPS: u64 = 10;
@@ -40,6 +41,10 @@ const MIN_COVERAGE: u64 = 500;
 const BOGUS_ID_ONE_IN: u64 = 4;
 const NULL_DEVICE: &str = "/dev/null";
 const POLL_NOW: i32 = 0;
+const DONT_WAIT: bool = false;
+/// How long `flush` waits for the kernel to finish what needs no feed.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+const SETTLE_PAUSE: Duration = Duration::from_millis(1);
 
 fn pipe() -> (File, File) {
     let (r, w) = io::pipe().expect("pipe");
@@ -64,6 +69,15 @@ struct World<D> {
     pipes: Vec<(File, File)>,
     file: File,
     null: File,
+    /// Completions (and the first failure) a flush harvested before the next
+    /// sync reports them.
+    carried: Vec<Seen>,
+    carried_failure: Option<PollFault>,
+    /// Ids the driver still owns whose completion must be seen before this
+    /// side feeds a pipe: pipe writes, and reads that were cancelled.
+    unsettled: Vec<u64>,
+    /// Ids and pipes of the non-empty reads the driver still owns.
+    reads: Vec<(u64, usize)>,
 }
 
 /// An `io::Error` as the comparison sees it: kind, errno and message.
@@ -123,6 +137,10 @@ fn world<D>(driver: D, seed: u64) -> World<D> {
         driver,
         pipes: (0..PIPES).map(|_| pipe()).collect(),
         file,
+        carried: Vec::new(),
+        carried_failure: None,
+        unsettled: Vec::new(),
+        reads: Vec::new(),
         null: File::options()
             .read(true)
             .write(true)
@@ -307,27 +325,103 @@ fn apply<D: CompletionDriver<u64>>(w: &mut World<D>, step: &Step, tag: u64) -> O
             offset,
         } => {
             let req = request(w, *target, *op, bytes, *offset, tag);
-            Observed::Submitted(match w.driver.submit(req) {
-                Ok(id) => Ok(id.get()),
+            let submitted = match w.driver.submit(req) {
+                Ok(id) => {
+                    if matches!(target, Target::PipeWrite(_)) && *op == Operation::Write {
+                        w.unsettled.push(id.get());
+                    }
+                    if let Target::PipeRead(pipe) = target
+                        && *op == Operation::Read
+                        && !bytes.is_empty()
+                    {
+                        w.reads.push((id.get(), *pipe));
+                    }
+                    Ok(id.get())
+                }
                 Err((e, r)) => Err(Rejection {
                     fault: fault(&e),
                     buffer: r.buffer,
                     offset: r.offset,
                 }),
-            })
+            };
+            flush(w);
+            Observed::Submitted(submitted)
         }
         Step::Feed { pipe, bytes } => {
             // A full pipe would block; the scenario's bytes stay far below it.
             (&w.pipes[*pipe].1).write_all(bytes).unwrap();
+            // The reads the bytes wake finish before the next request starts.
+            flush(w);
             Observed::Done
         }
-        Step::Cancel { id } => Observed::Cancelled(
-            w.driver
+        Step::Cancel { id } => {
+            let cancelled = w
+                .driver
                 .cancel(crate::driver::RequestId(*id))
-                .map_err(|e| fault(&e)),
-        ),
+                .map_err(|e| fault(&e));
+            if let Ok(true) = cancelled {
+                w.unsettled.push(*id);
+            }
+            flush(w);
+            Observed::Cancelled(cancelled)
+        }
         Step::Sync => sync(w),
     }
+}
+
+/// Hand the queued entry to the kernel and wait for everything that needs no
+/// byte from this side: the pipe writes, the cancelled reads and the reads that
+/// already have data.
+///
+/// The differential enters one request at a time. The kernel runs a request
+/// inline or from a worker as it sees fit, so two requests in one batch, or a
+/// request and a byte fed before the batch is entered, can finish in either
+/// order. On one CI host a cancellation lost to a feed, a write landed after
+/// the bytes fed next, and two reads on a pipe were served in opposite orders,
+/// on the Rust ring for the same batch where the port's went the other way
+/// (#6384). With one request in flight at a time both rings see the same thing.
+/// This gives up batches of several queued entries, and the submission-queue
+/// full path they reach.
+fn flush<D: CompletionDriver<u64>>(w: &mut World<D>) {
+    let polled = w.driver.poll(DONT_WAIT);
+    harvest(w, polled);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
+    while !settled(w) && w.carried_failure.is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the kernel did not finish the requests that need no feed"
+        );
+        std::thread::sleep(SETTLE_PAUSE);
+        let polled = w.driver.poll(DONT_WAIT);
+        harvest(w, polled);
+    }
+    w.unsettled.clear();
+}
+
+/// Whether everything that can finish without a byte from this side has: the
+/// writes and cancelled reads, and each read whose pipe already holds data.
+fn settled<D>(w: &World<D>) -> bool {
+    w.unsettled.is_empty() && w.reads.iter().all(|&(_, pipe)| !readable(&w.pipes[pipe].0))
+}
+
+/// Keep what a poll returned for the next sync.
+fn harvest<D>(
+    w: &mut World<D>,
+    polled: Result<Vec<Completion<u64>>, crate::driver::PollError<u64>>,
+) {
+    let done: Vec<Seen> = match polled {
+        Ok(v) => v.into_iter().map(seen).collect(),
+        Err(e) => {
+            w.carried_failure.get_or_insert(PollFault {
+                fault: fault(&e.error),
+                completed: Vec::new(),
+            });
+            e.completed.into_iter().map(seen).collect()
+        }
+    };
+    w.unsettled.retain(|id| !done.iter().any(|c| c.id == *id));
+    w.reads.retain(|(id, _)| !done.iter().any(|c| c.id == *id));
+    w.carried.extend(done);
 }
 
 /// Feed every pipe, poll until the driver owns nothing, and drain every pipe.
@@ -335,8 +429,8 @@ fn sync<D: CompletionDriver<u64>>(w: &mut World<D>) -> Observed {
     for (_, writer) in &w.pipes {
         (&*writer).write_all(&[0xA5; SYNC_FEED_BYTES]).unwrap();
     }
-    let mut done = Vec::new();
-    let mut failure = None;
+    let mut done = std::mem::take(&mut w.carried);
+    let mut failure = w.carried_failure.take();
     while w.driver.pending() > 0 {
         match w.driver.poll(true) {
             Ok(v) => done.extend(v.into_iter().map(seen)),
@@ -350,6 +444,9 @@ fn sync<D: CompletionDriver<u64>>(w: &mut World<D>) -> Observed {
             }
         }
     }
+    // The driver owns nothing now, so nothing is outstanding.
+    w.reads.clear();
+    w.unsettled.clear();
     done.sort_by_key(|c| c.id);
     let mut drained = Vec::new();
     for (reader, _) in &w.pipes {
@@ -425,12 +522,29 @@ fn port_matches_the_rust_io_uring_driver() {
         let mut cancelable: Vec<(u64, usize)> = Vec::new();
         // The pipes a byte has reached since the last sync drained them.
         let mut fed = [false; PIPES];
+        // The pipes a read is blocked on, waiting for bytes.
+        let mut blocked = [false; PIPES];
         for step_no in 0..STEPS {
-            let step = if (step_no + 1) % SYNC_EVERY_STEPS == 0 {
+            let mut step = if (step_no + 1) % SYNC_EVERY_STEPS == 0 {
                 Step::Sync
             } else {
                 script(&mut rng, next_id, &cancelable)
             };
+            // Bytes that reach a pipe wake every read blocked on it, and the
+            // kernel does not serve those in a fixed order, so a pipe has at
+            // most one blocked read; a second becomes a sync point.
+            if let Step::Submit {
+                target: Target::PipeRead(pipe),
+                op: Operation::Read,
+                bytes,
+                ..
+            } = &step
+                && !bytes.is_empty()
+                && !fed[*pipe]
+                && blocked[*pipe]
+            {
+                step = Step::Sync;
+            }
             let tag = seed * STEPS + step_no;
             let x = apply(&mut a, &step, tag);
             let y = apply(&mut b, &step, tag);
@@ -444,15 +558,30 @@ fn port_matches_the_rust_io_uring_driver() {
                     ..
                 } => {
                     fed[*pipe] = true;
+                    blocked[*pipe] = false;
                     cancelable.retain(|&(_, p)| p != *pipe);
                 }
-                Step::Sync => fed = [false; PIPES],
+                Step::Sync => {
+                    fed = [false; PIPES];
+                    blocked = [false; PIPES];
+                }
                 _ => {}
             }
             if let Observed::Submitted(Ok(id)) = &x {
                 next_id = id + 1;
                 // A zero-length read completes at once, and a read on a pipe
                 // that already holds bytes does too, so neither is cancelable.
+                if let Step::Submit {
+                    target: Target::PipeRead(pipe),
+                    op: Operation::Read,
+                    bytes,
+                    ..
+                } = &step
+                    && !bytes.is_empty()
+                    && !fed[*pipe]
+                {
+                    blocked[*pipe] = true;
+                }
                 if let Step::Submit {
                     target: Target::PipeRead(pipe),
                     offset: 0,
