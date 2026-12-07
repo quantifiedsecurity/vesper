@@ -158,11 +158,7 @@ pub fn render(src: &str, h: &Highlight, opts: &HtmlOptions) -> String {
             } else {
                 write_segment(segment, terminator, is_crlf, &mut out);
             }
-            let line_end = match terminator {
-                Some(b'\n') => true,
-                Some(b'\r') => !is_crlf,
-                _ => false,
-            };
+            let line_end = is_line_end(terminator, is_crlf);
             if line_end {
                 line += 1;
                 if offset < src.len() {
@@ -212,6 +208,26 @@ fn find_line_break_reference(text: &str) -> Option<usize> {
     text.find(['\r', '\n'])
 }
 
+fn is_line_end(terminator: Option<u8>, is_crlf: bool) -> bool {
+    #[cfg(vesper_port)]
+    {
+        crate::port::html_is_line_end(terminator.is_some(), terminator.unwrap_or(0), is_crlf)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        is_line_end_reference(terminator, is_crlf)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn is_line_end_reference(terminator: Option<u8>, is_crlf: bool) -> bool {
+    match terminator {
+        Some(b'\n') => true,
+        Some(b'\r') => !is_crlf,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,6 +261,18 @@ mod tests {
     fn find_line_break_matches_reference() {
         for s in ["", "abc", "a\nb", "a\r\nb", "a\rb", "\n", "\r", "café\n€"] {
             assert_eq!(find_line_break(s), find_line_break_reference(s));
+        }
+    }
+
+    #[test]
+    fn is_line_end_matches_reference() {
+        for term in [None, Some(b'\n'), Some(b'\r'), Some(b'a')] {
+            for is_crlf in [false, true] {
+                assert_eq!(
+                    is_line_end(term, is_crlf),
+                    is_line_end_reference(term, is_crlf)
+                );
+            }
         }
     }
 }

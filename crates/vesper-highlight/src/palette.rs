@@ -301,7 +301,7 @@ impl ChromaPalette {
     pub fn verify_oklch_fallbacks(&self) -> Result<(), ChromaError> {
         for (_, sw) in self.swatches() {
             let (computed, clipped) = sw.oklch_srgb();
-            if clipped || sw.fallback_step_error() > 1 {
+            if !oklch_fallback_ok(clipped, sw.fallback_step_error()) {
                 return Err(ChromaError::OklchFallbackMismatch {
                     srgb_hex: sw.srgb_hex,
                     computed_hex: computed,
@@ -379,6 +379,23 @@ fn rel_lum_x1000_reference(srgb_hex: u32) -> u32 {
     (relative_luminance(srgb_hex) * LUM_SCALE_F64).round() as u32
 }
 
+fn oklch_fallback_ok(clipped: bool, step_error: u8) -> bool {
+    #[cfg(vesper_port)]
+    {
+        crate::port::palette_oklch_fallback_ok(clipped, step_error)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        oklch_fallback_ok_reference(clipped, step_error)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn oklch_fallback_ok_reference(clipped: bool, step_error: u8) -> bool {
+    const MAX_STEP_ERROR: u8 = 1;
+    !clipped && step_error <= MAX_STEP_ERROR
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,6 +436,18 @@ mod tests {
                 p.verify_contrast_gates(),
                 p.verify_contrast_gates_reference()
             );
+        }
+    }
+
+    #[test]
+    fn oklch_fallback_ok_matches_reference() {
+        for clipped in [false, true] {
+            for step_error in [0, 1, 2, 10] {
+                assert_eq!(
+                    oklch_fallback_ok(clipped, step_error),
+                    oklch_fallback_ok_reference(clipped, step_error)
+                );
+            }
         }
     }
 }

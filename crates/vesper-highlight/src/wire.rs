@@ -160,14 +160,30 @@ pub fn encode_into(spans: &[HighlightSpan], out: &mut Vec<u8>) -> Result<(), Chr
 /// Decodes concatenated records, rejecting truncated buffers, unknown token
 /// classes, unknown flag bits and overflowing ranges.
 pub fn decode(bytes: &[u8]) -> Result<Vec<HighlightSpan>, ChromaError> {
-    let (records, rest) = bytes.as_chunks::<RECORD_BYTES>();
-    if !rest.is_empty() {
+    if !decode_len_ok(bytes.len()) {
         return Err(ChromaError::InvalidWireLength { len: bytes.len() });
     }
+    let (records, _) = bytes.as_chunks::<RECORD_BYTES>();
     records
         .iter()
         .map(|rec| ChromaTokenSpanWire::from_bytes(rec).to_span())
         .collect()
+}
+
+fn decode_len_ok(len: usize) -> bool {
+    #[cfg(vesper_port)]
+    {
+        crate::port::wire_decode_len_ok(len as u64)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        decode_len_ok_reference(len)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn decode_len_ok_reference(len: usize) -> bool {
+    len.is_multiple_of(RECORD_BYTES)
 }
 
 fn span_bounds_ok(start: usize, end: usize) -> bool {
@@ -211,6 +227,13 @@ mod tests {
                 span_bounds_ok_reference(start, end),
                 "{start}..{end}"
             );
+        }
+    }
+
+    #[test]
+    fn decode_len_ok_matches_reference() {
+        for len in [0, 1, 15, 16, 17, 32, 48, 49] {
+            assert_eq!(decode_len_ok(len), decode_len_ok_reference(len));
         }
     }
 }
