@@ -36,15 +36,22 @@ fn copy(s: &str) -> Result<String, Error> {
     Ok(out)
 }
 fn bound(n: usize, max: usize, r: q::Resource) -> Result<(), Error> {
-    if n > max {
+    #[cfg(vesper_port)]
+    let ok = crate::port::quote_bound(n, max);
+    #[cfg(not(vesper_port))]
+    let ok = n <= max;
+    if !ok {
         Err(q::Error::Budget(r).into())
     } else {
         Ok(())
     }
 }
 fn add(a: usize, b: usize) -> Result<usize, Error> {
-    a.checked_add(b)
-        .ok_or(q::Error::Budget(q::Resource::Work).into())
+    #[cfg(vesper_port)]
+    let sum = crate::port::quote_checked_add(a, b);
+    #[cfg(not(vesper_port))]
+    let sum = a.checked_add(b);
+    sum.ok_or(q::Error::Budget(q::Resource::Work).into())
 }
 /// Exports no scopes, nonces, symbol IDs or DefIds. Full input and encoding
 /// bounds are checked before copies; current-host identity is checked first.
@@ -321,4 +328,68 @@ fn expanded_stats(
         bound(scopes, limits.max_expanded_scopes, q::Resource::Scopes)?;
     }
     Ok((n, text, scopes))
+}
+
+#[cfg(all(test, vesper_port))]
+mod port_tests {
+    use super::*;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    #[test]
+    fn bound_and_add_match_rust() {
+        for (n, max) in [(0, 0), (1, 0), (5, 10), (10, 10), (11, 10)] {
+            assert_eq!(bound(n, max, q::Resource::Tokens).is_ok(), n <= max);
+        }
+        for (a, b) in [
+            (0, 0),
+            (1, 2),
+            (usize::MAX, 0),
+            (usize::MAX, 1),
+            (usize::MAX - 5, 6),
+        ] {
+            assert_eq!(add(a, b).ok(), a.checked_add(b));
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA speed benchmark"]
+    fn quote_bound_and_add_speed() {
+        const ITERS: usize = 50_000;
+        let run_rust = || {
+            let mut ok = 0u64;
+            for i in 0..ITERS {
+                ok += u64::from(i <= 25_000);
+                ok += u64::from(i.checked_add(1).is_some());
+            }
+            ok
+        };
+        let run_vesper = || {
+            let mut ok = 0u64;
+            for i in 0..ITERS {
+                ok += u64::from(bound(i, 25_000, q::Resource::Tokens).is_ok());
+                ok += u64::from(add(i, 1).is_ok());
+            }
+            ok
+        };
+        assert_eq!(run_rust(), run_vesper());
+        let t0 = Instant::now();
+        black_box(run_rust());
+        let r0 = t0.elapsed();
+        let t1 = Instant::now();
+        black_box(run_vesper());
+        let v0 = t1.elapsed();
+        let t2 = Instant::now();
+        black_box(run_vesper());
+        let v1 = t2.elapsed();
+        let t3 = Instant::now();
+        black_box(run_rust());
+        let r1 = t3.elapsed();
+        let rust_s = (r0 + r1).as_secs_f64();
+        let vesper_s = (v0 + v1).as_secs_f64();
+        println!(
+            "ABBA quote_bound_and_add: rust={rust_s:.6}s vesper={vesper_s:.6}s ratio={:.3}x",
+            vesper_s / rust_s
+        );
+    }
 }

@@ -13,6 +13,7 @@ unsafe extern "C" {
     fn vesper_forge_seq_free(seq: i64) -> i64;
     fn vesper_forge_live_allocations() -> i64;
     fn vesper_forge_fg_authority_check_duplicate(exists: i64) -> i64;
+    fn vesper_forge_fg_authority_grant_permits(is_any_args: i64, grant_pkg: i64, req_pkg: i64, name_match: i64, args_match: i64) -> i64;
     fn vesper_forge_fg_check_schema(found: i64, expected: i64) -> i64;
     fn vesper_forge_fg_counter_mint(next: i64, limit: i64) -> i64;
     fn vesper_forge_fg_counter_minted(index: i64, next: i64) -> i64;
@@ -28,6 +29,8 @@ unsafe extern "C" {
     fn vesper_forge_fg_host_validate_token_tail(text_sym: i64, symbols_len: i64, origin_is_exp: i64, pkg_known: i64, exp_session: i64, host_session: i64, exp_status: i64) -> i64;
     fn vesper_forge_fg_lex(src: *mut u64) -> i64;
     fn vesper_forge_fg_parse(toks: *mut u64, text: *mut u64, max_depth: i64) -> i64;
+    fn vesper_forge_fg_quote_bound(n: i64, max: i64) -> i64;
+    fn vesper_forge_fg_quote_checked_add_ok(a: i64, b: i64, max_val: i64) -> i64;
     fn vesper_forge_fg_registry_check_add_definition(pkg_exists: i64, def_exists: i64) -> i64;
     fn vesper_forge_fg_registry_check_add_package(pkg_exists: i64) -> i64;
     fn vesper_forge_fg_registry_claim_valid(visible_code: i64, printed_matches: i64) -> i64;
@@ -54,6 +57,15 @@ pub fn fg_authority_check_duplicate(exists: bool) -> bool {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_forge_fg_authority_check_duplicate(exists as i64) };
+    raw != 0
+}
+
+/// Calls `fg_authority_grant_permits` of the Vesper library `forge` (`vesper_forge_fg_authority_grant_permits`).
+pub fn fg_authority_grant_permits(is_any_args: bool, grant_pkg: u64, req_pkg: u64, name_match: bool, args_match: bool) -> bool {
+    // SAFETY: `vesper_forge_fg_authority_grant_permits` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_forge_fg_authority_grant_permits(is_any_args as i64, grant_pkg as i64, req_pkg as i64, name_match as i64, args_match as i64) };
     raw != 0
 }
 
@@ -190,6 +202,24 @@ pub fn fg_parse(toks: &[u64], text: &[u8], max_depth: u64) -> Vec<u64> {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(toks, |view_toks| vesper_port_abi::with_slice(text, |view_text| unsafe { vesper_forge_fg_parse(view_toks, view_text, max_depth as i64) }));
     unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
+}
+
+/// Calls `fg_quote_bound` of the Vesper library `forge` (`vesper_forge_fg_quote_bound`).
+pub fn fg_quote_bound(n: u64, max: u64) -> bool {
+    // SAFETY: `vesper_forge_fg_quote_bound` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_forge_fg_quote_bound(n as i64, max as i64) };
+    raw != 0
+}
+
+/// Calls `fg_quote_checked_add_ok` of the Vesper library `forge` (`vesper_forge_fg_quote_checked_add_ok`).
+pub fn fg_quote_checked_add_ok(a: u64, b: u64, max_val: u64) -> bool {
+    // SAFETY: `vesper_forge_fg_quote_checked_add_ok` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_forge_fg_quote_checked_add_ok(a as i64, b as i64, max_val as i64) };
+    raw != 0
 }
 
 /// Calls `fg_registry_check_add_definition` of the Vesper library `forge` (`vesper_forge_fg_registry_check_add_definition`).

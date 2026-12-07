@@ -10,6 +10,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::authority::{Authority, AuthorityGrant};
 use crate::error::{ForgeError, IdentityKind, SpliceFault};
 use crate::host::{HygieneHost, InvocationSite};
 use crate::identity::{BinderId, ExpansionId, ScopeId, ScopeSet, SessionId, SpliceHandle, Symbol};
@@ -1187,5 +1188,36 @@ pub(crate) fn host_check_package_known(
         Ok(())
     } else {
         Err(ForgeError::UnknownPackage(package))
+    }
+}
+
+pub(crate) fn authority_grant_permits(grant: &AuthorityGrant, a: &Authority) -> bool {
+    match grant {
+        AuthorityGrant::Exact(g) => binding::fg_authority_grant_permits(
+            false,
+            u64::from(g.effect.package.0),
+            u64::from(a.effect.package.0),
+            g.effect.name == a.effect.name,
+            g.args == a.args,
+        ),
+        AuthorityGrant::AnyArguments(e) => binding::fg_authority_grant_permits(
+            true,
+            u64::from(e.package.0),
+            u64::from(a.effect.package.0),
+            e.name == a.effect.name,
+            false,
+        ),
+    }
+}
+
+pub(crate) fn quote_bound(n: usize, max: usize) -> bool {
+    binding::fg_quote_bound(n as u64, max as u64)
+}
+
+pub(crate) fn quote_checked_add(a: usize, b: usize) -> Option<usize> {
+    if binding::fg_quote_checked_add_ok(a as u64, b as u64, usize::MAX as u64) {
+        Some(a + b)
+    } else {
+        None
     }
 }

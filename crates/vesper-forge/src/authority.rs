@@ -115,7 +115,18 @@ pub enum AuthorityGrant {
 }
 
 impl AuthorityGrant {
+    #[cfg(vesper_port)]
     pub fn permits(&self, a: &Authority) -> bool {
+        crate::port::authority_grant_permits(self, a)
+    }
+
+    #[cfg(not(vesper_port))]
+    pub fn permits(&self, a: &Authority) -> bool {
+        self.permits_rust(a)
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    fn permits_rust(&self, a: &Authority) -> bool {
         match self {
             Self::Exact(g) => g == a,
             Self::AnyArguments(e) => *e == a.effect,
@@ -978,5 +989,26 @@ mod port_tests {
                 id: d.to_string(),
             })
         );
+    }
+
+    #[test]
+    fn grant_permits_matches_rust() {
+        let e1 = EffectId::new(PackageId(1), "Net");
+        let e2 = EffectId::new(PackageId(1), "Fs");
+        let a_foo = Authority::new(e1.clone()).with_arg(AuthorityArg::Text("foo".into()));
+        let a_bar = Authority::new(e1.clone()).with_arg(AuthorityArg::Text("bar".into()));
+        let a_none = Authority::new(e1.clone());
+        let a_other = Authority::new(e2.clone()).with_arg(AuthorityArg::Text("foo".into()));
+        let grants = [
+            AuthorityGrant::Exact(a_foo.clone()),
+            AuthorityGrant::Exact(a_none.clone()),
+            AuthorityGrant::AnyArguments(e1),
+            AuthorityGrant::AnyArguments(e2),
+        ];
+        for g in &grants {
+            for a in [&a_foo, &a_bar, &a_none, &a_other] {
+                assert_eq!(g.permits(a), g.permits_rust(a));
+            }
+        }
     }
 }
