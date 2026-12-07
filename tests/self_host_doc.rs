@@ -40,6 +40,7 @@ struct Port {
     pretty: WordFunction,
     page: WordFunction,
     linked: WordFunction,
+    capabilities: WordFunction,
 }
 
 static PORT: OnceLock<Port> = OnceLock::new();
@@ -58,6 +59,7 @@ fn port() -> &'static Port {
             pretty: compile("pretty_json"),
             page: compile("static_page"),
             linked: compile("linked_page"),
+            capabilities: compile("capabilities"),
         }
     })
 }
@@ -95,6 +97,9 @@ fn page_fn(request: &[u8]) -> Vec<u8> {
 }
 fn linked_fn(request: &[u8]) -> Vec<u8> {
     call_bytes(&port().linked, request)
+}
+fn capabilities_fn(request: &[u8]) -> Vec<u8> {
+    call_bytes(&port().capabilities, request)
 }
 
 const TABLE: swap::RenderTable = swap::RenderTable {
@@ -765,4 +770,148 @@ fn speed() {
         values.len(),
         b.as_secs_f64() / a.as_secs_f64()
     );
+}
+
+#[test]
+fn capabilities_match_rust() {
+    use vesper_doc::capabilities::{
+        Capabilities, Capability, CapabilityBadge, ItemCapabilities, PackageCapabilities,
+        WcsdStackBound, capabilities, package, render,
+    };
+
+    #[derive(Serialize)]
+    struct CapsInput<'a> {
+        caps: &'a Capabilities,
+        package: Option<&'a PackageCapabilities>,
+    }
+
+    let synth_caps = Capabilities {
+        items: vec![
+            ItemCapabilities {
+                item: "pure_fn<T>".to_string(),
+                effects: vec![],
+                badges: vec![
+                    CapabilityBadge {
+                        capability: Capability::Pure,
+                        evidence: "eff [] & \"verified\"".to_string(),
+                    },
+                    CapabilityBadge {
+                        capability: Capability::ZeroAlloc,
+                        evidence: "no Alloc".to_string(),
+                    },
+                ],
+                undetermined: None,
+                wcsd_stack: Some(WcsdStackBound {
+                    target: "x86_64".to_string(),
+                    worst_case_bytes: Some(128),
+                    worst_path: vec!["pure_fn".to_string(), "helper<A&B>".to_string()],
+                    unavailable_reason: None,
+                }),
+            },
+            ItemCapabilities {
+                item: "rt_fn".to_string(),
+                effects: vec![
+                    "Realtime".to_string(),
+                    "ConstTime".to_string(),
+                    "DetFloat".to_string(),
+                ],
+                badges: vec![
+                    CapabilityBadge {
+                        capability: Capability::UncancellableLinearIo,
+                        evidence: "linear".to_string(),
+                    },
+                    CapabilityBadge {
+                        capability: Capability::AbortableCheckpoint,
+                        evidence: "tx's".to_string(),
+                    },
+                    CapabilityBadge {
+                        capability: Capability::ConstantTime,
+                        evidence: "secret-flow".to_string(),
+                    },
+                    CapabilityBadge {
+                        capability: Capability::HardRealtime,
+                        evidence: "realtime".to_string(),
+                    },
+                    CapabilityBadge {
+                        capability: Capability::DeterministicFloat,
+                        evidence: "detfloat".to_string(),
+                    },
+                ],
+                undetermined: None,
+                wcsd_stack: Some(WcsdStackBound {
+                    target: "aarch64".to_string(),
+                    worst_case_bytes: Some(64),
+                    worst_path: vec![],
+                    unavailable_reason: None,
+                }),
+            },
+            ItemCapabilities {
+                item: "open_fn".to_string(),
+                effects: vec!["Fail".to_string()],
+                badges: vec![],
+                undetermined: Some("open row '..r'".to_string()),
+                wcsd_stack: Some(WcsdStackBound {
+                    target: "wasm32".to_string(),
+                    worst_case_bytes: None,
+                    worst_path: vec![],
+                    unavailable_reason: Some("dynamic <call>".to_string()),
+                }),
+            },
+        ],
+    };
+
+    let synth_pkg_some = PackageCapabilities {
+        ceiling: Some(vec!["Realtime".to_string(), "ConstTime".to_string()]),
+        effects: vec![
+            "ConstTime".to_string(),
+            "Fail".to_string(),
+            "Realtime".to_string(),
+        ],
+        badges: vec![Capability::Pure, Capability::ZeroAlloc],
+        outside_ceiling: vec![("open_fn".to_string(), "Fail&More".to_string())],
+        undetermined: vec!["open_fn".to_string()],
+    };
+    let synth_pkg_none = PackageCapabilities {
+        ceiling: None,
+        effects: vec![],
+        badges: vec![],
+        outside_ceiling: vec![],
+        undetermined: vec![],
+    };
+
+    let mut cases: Vec<(Capabilities, Option<PackageCapabilities>)> = vec![
+        (Capabilities::default(), None),
+        (synth_caps.clone(), Some(synth_pkg_some)),
+        (synth_caps, Some(synth_pkg_none)),
+    ];
+
+    for path in sources() {
+        let Some(report) = cli_report(&path) else {
+            continue;
+        };
+        let value: serde_json::Value = serde_json::from_slice(&report).unwrap();
+        let doc_val = value.get("document").unwrap_or(&value);
+        if let Ok(doc) = serde_json::from_value::<Document>(doc_val.clone()) {
+            let caps = capabilities(&doc.functions, None);
+            let pkg = package(
+                &caps.items,
+                Some(&["Alloc".to_string(), "Fail".to_string()]),
+            );
+            cases.push((caps, Some(pkg)));
+        }
+    }
+
+    port();
+    for (idx, (caps, pkg)) in cases.iter().enumerate() {
+        let rust_html = render(caps, pkg.as_ref());
+        let json = serde_json::to_vec(&CapsInput {
+            caps,
+            package: pkg.as_ref(),
+        })
+        .unwrap();
+        let raw = capabilities_fn(&json);
+        let vesper_bytes = swap::decode(raw).unwrap_or_else(|e| panic!("case {idx}: {e}"));
+        let vesper_html = String::from_utf8(vesper_bytes).unwrap();
+        assert_eq!(vesper_html, rust_html, "case {idx} diverged");
+    }
 }

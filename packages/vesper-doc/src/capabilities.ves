@@ -1,0 +1,407 @@
+// `vesper_doc::capabilities::render` in Vesper.
+//
+// Takes compact JSON `{ "caps": Capabilities, "package": Option<PackageCapabilities> }`
+// and writes the static HTML `<section id="codex-capabilities">...</section>`.
+
+use @vesper/serde::{Doc, Error, Kind, Limits, Token, doc_new, doc_parse};
+use @vesper/serde::index::tok;
+use self::page::{
+    NO_LIMIT,
+    SERDE_JSON_NESTING,
+    escape_string_token,
+    field,
+    put,
+    string_field,
+};
+
+fn str_token_eq(in json: Slice[u8], t: Token, in expected: Str) -> bool {
+    if t.kind != Kind::String || t.escaped {
+        return false;
+    }
+    let exp = expected.as_bytes();
+    let start = wrapping_add(t.start, 1);
+    let end = wrapping_sub(t.end, 1);
+    if wrapping_sub(end, start) != exp.len() {
+        return false;
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= exp.len() {
+            return true;
+        }
+        let jb = json.try_get(wrapping_add(start, i)).unwrap_or(0);
+        let eb = exp.try_get(i).unwrap_or(0);
+        if jb != eb {
+            return false;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn capability_label(in json: Slice[u8], t: Token) -> Str {
+    if str_token_eq(in json, t, in "pure") {
+        "Pure"
+    } else if str_token_eq(in json, t, in "zero_alloc") {
+        "Zero-Alloc"
+    } else if str_token_eq(in json, t, in "uncancellable_linear_io") {
+        "Uncancellable Linear I/O"
+    } else if str_token_eq(in json, t, in "abortable_checkpoint") {
+        "Abortable Checkpoint"
+    } else if str_token_eq(in json, t, in "constant_time") {
+        "Constant-Time Verified"
+    } else if str_token_eq(in json, t, in "hard_realtime") {
+        "Hard-Realtime Safe"
+    } else if str_token_eq(in json, t, in "deterministic_float") {
+        "Deterministic Float"
+    } else {
+        ""
+    }
+}
+
+fn put_joined_strings(
+    inout o: ChunkSeq[u8],
+    in doc: Doc,
+    in json: Slice[u8],
+    arr_idx: u64,
+    in sep: Str
+) {
+    let a = tok(in doc.tokens, arr_idx);
+    if a.kind != Kind::Array {
+        return;
+    }
+    let mut cur = wrapping_add(arr_idx, 1);
+    let mut first = true;
+    loop {
+        if cur >= a.next {
+            break;
+        }
+        let t = tok(in doc.tokens, cur);
+        if t.kind == Kind::String {
+            if !first {
+                put(inout o, in sep);
+            }
+            escape_string_token(inout o, in json, t);
+            first = false;
+        }
+        cur = t.next;
+    }
+}
+
+fn put_chips(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], item: u64) {
+    let arr_idx = match field(in doc, in json, item, in "badges") {
+        Option::Some(v) => v,
+        Option::None => return,
+    };
+    let a = tok(in doc.tokens, arr_idx);
+    if a.kind != Kind::Array {
+        return;
+    }
+    let mut cur = wrapping_add(arr_idx, 1);
+    loop {
+        if cur >= a.next {
+            break;
+        }
+        let bt = tok(in doc.tokens, cur);
+        if bt.kind == Kind::Object {
+            put(inout o, "<span class=\"cap cap-");
+            match string_field(in doc, in json, cur, in "capability") {
+                Option::Some(ct) => {
+                    escape_string_token(inout o, in json, ct);
+                    put(inout o, "\" title=\"");
+                    match string_field(in doc, in json, cur, in "evidence") {
+                        Option::Some(et) => escape_string_token(inout o, in json, et),
+                        Option::None => {},
+                    }
+                    put(
+                        inout o,
+                        "\" style=\"display:inline-block;margin:0 .3em .3em 0;padding:0 .4em;border:1px solid #567;border-radius:.6em;font-size:13px\">"
+                    );
+                    put(inout o, capability_label(in json, ct));
+                },
+                Option::None => {
+                    put(
+                        inout o,
+                        "\" title=\"\" style=\"display:inline-block;margin:0 .3em .3em 0;padding:0 .4em;border:1px solid #567;border-radius:.6em;font-size:13px\">"
+                    );
+                },
+            }
+            put(inout o, "</span>");
+        }
+        cur = bt.next;
+    }
+}
+
+fn put_wcsd_pill(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], item: u64) {
+    let bound_idx = match field(in doc, in json, item, in "wcsd_stack") {
+        Option::Some(v) => v,
+        Option::None => return,
+    };
+    if tok(in doc.tokens, bound_idx).kind != Kind::Object {
+        return;
+    }
+    match field(in doc, in json, bound_idx, in "worst_case_bytes") {
+        Option::Some(bytes_idx) => {
+            let bt = tok(in doc.tokens, bytes_idx);
+            if bt.kind == Kind::Number {
+                put(inout o, "<span class=\"wcsd-bound\" title=\"target: ");
+                match string_field(in doc, in json, bound_idx, in "target") {
+                    Option::Some(tt) => escape_string_token(inout o, in json, tt),
+                    Option::None => {},
+                }
+                match field(in doc, in json, bound_idx, in "worst_path") {
+                    Option::Some(path_idx) => {
+                        let pt = tok(in doc.tokens, path_idx);
+                        if pt.kind == Kind::Array && wrapping_add(path_idx, 1) < pt.next {
+                            put(inout o, "; path: ");
+                            put_joined_strings(inout o, in doc, in json, path_idx, in " -&gt; ");
+                        }
+                    },
+                    Option::None => {},
+                }
+                put(
+                    inout o,
+                    "\" style=\"display:inline-block;margin:0 .3em .3em 0;padding:0 .4em;border:1px solid #357;border-radius:.6em;font-size:13px\">WCSD "
+                );
+                o.extend(in json[bt.start..bt.end]);
+                put(inout o, " B</span>");
+                return;
+            }
+        },
+        Option::None => {},
+    }
+    match string_field(in doc, in json, bound_idx, in "unavailable_reason") {
+        Option::Some(rt) => {
+            put(inout o, "<span class=\"wcsd-bound wcsd-unavailable\" title=\"target: ");
+            match string_field(in doc, in json, bound_idx, in "target") {
+                Option::Some(tt) => escape_string_token(inout o, in json, tt),
+                Option::None => {},
+            }
+            put(inout o, ": ");
+            escape_string_token(inout o, in json, rt);
+            put(
+                inout o,
+                "\" style=\"display:inline-block;margin:0 .3em .3em 0;padding:0 .4em;border:1px solid #963;border-radius:.6em;font-size:13px\">WCSD unavailable</span>"
+            );
+        },
+        Option::None => {},
+    }
+}
+
+fn render_package_caps(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], pkg: u64) {
+    put(inout o, "<div class=\"package-caps\"><h3>Package</h3><p>Every documented function: ");
+    let mut has_badges = false;
+    match field(in doc, in json, pkg, in "badges") {
+        Option::Some(arr_idx) => {
+            let a = tok(in doc.tokens, arr_idx);
+            if a.kind == Kind::Array && wrapping_add(arr_idx, 1) < a.next {
+                has_badges = true;
+                let mut cur = wrapping_add(arr_idx, 1);
+                let mut first = true;
+                loop {
+                    if cur >= a.next {
+                        break;
+                    }
+                    let t = tok(in doc.tokens, cur);
+                    if t.kind == Kind::String {
+                        if !first {
+                            put(inout o, ", ");
+                        }
+                        put(inout o, capability_label(in json, t));
+                        first = false;
+                    }
+                    cur = t.next;
+                }
+            }
+        },
+        Option::None => {},
+    }
+    if !has_badges {
+        put(inout o, "no common badge");
+    }
+    put(inout o, "</p><p>Effects used: <code>eff [");
+    match field(in doc, in json, pkg, in "effects") {
+        Option::Some(arr_idx) => put_joined_strings(inout o, in doc, in json, arr_idx, in ", "),
+        Option::None => {},
+    }
+    put(inout o, "]</code>; manifest ceiling: ");
+    let mut has_ceiling = false;
+    match field(in doc, in json, pkg, in "ceiling") {
+        Option::Some(c_idx) => {
+            if tok(in doc.tokens, c_idx).kind == Kind::Array {
+                has_ceiling = true;
+                put(inout o, "<code>[");
+                put_joined_strings(inout o, in doc, in json, c_idx, in ", ");
+                put(inout o, "]</code>");
+            }
+        },
+        Option::None => {},
+    }
+    if !has_ceiling {
+        put(inout o, "none declared");
+    }
+    put(inout o, "</p>");
+
+    match field(in doc, in json, pkg, in "outside_ceiling") {
+        Option::Some(arr_idx) => {
+            let a = tok(in doc.tokens, arr_idx);
+            if a.kind == Kind::Array {
+                let mut cur = wrapping_add(arr_idx, 1);
+                loop {
+                    if cur >= a.next {
+                        break;
+                    }
+                    let pair = tok(in doc.tokens, cur);
+                    if pair.kind == Kind::Array {
+                        let f_idx = wrapping_add(cur, 1);
+                        if f_idx < pair.next {
+                            let ft = tok(in doc.tokens, f_idx);
+                            let e_idx = ft.next;
+                            put(inout o, "<p class=\"outside\"><strong>");
+                            if ft.kind == Kind::String {
+                                escape_string_token(inout o, in json, ft);
+                            }
+                            put(inout o, "</strong> uses <code>");
+                            if e_idx < pair.next {
+                                let et = tok(in doc.tokens, e_idx);
+                                if et.kind == Kind::String {
+                                    escape_string_token(inout o, in json, et);
+                                }
+                            }
+                            put(inout o, "</code> outside the ceiling</p>");
+                        }
+                    }
+                    cur = pair.next;
+                }
+            }
+        },
+        Option::None => {},
+    }
+
+    match field(in doc, in json, pkg, in "undetermined") {
+        Option::Some(arr_idx) => {
+            let a = tok(in doc.tokens, arr_idx);
+            if a.kind == Kind::Array {
+                let mut cur = wrapping_add(arr_idx, 1);
+                loop {
+                    if cur >= a.next {
+                        break;
+                    }
+                    let t = tok(in doc.tokens, cur);
+                    put(inout o, "<p>");
+                    if t.kind == Kind::String {
+                        escape_string_token(inout o, in json, t);
+                    }
+                    put(inout o, ": open effect row, no capability known</p>");
+                    cur = t.next;
+                }
+            }
+        },
+        Option::None => {},
+    }
+
+    put(inout o, "</div>");
+}
+
+// Render `{ "caps": Capabilities, "package": Option<PackageCapabilities> }`
+// into HTML in `o`. Returns `true` on valid JSON.
+pub fn render_capabilities_json(inout o: ChunkSeq[u8], in json: Slice[u8]) -> bool {
+    let mut doc = doc_new();
+    let limits = Limits {
+        max_input_bytes: NO_LIMIT,
+        max_depth: SERDE_JSON_NESTING,
+        max_tokens: NO_LIMIT,
+        max_string_bytes: NO_LIMIT,
+        max_total_string_bytes: NO_LIMIT,
+        max_work: NO_LIMIT,
+        max_index_bytes: NO_LIMIT,
+    };
+    let ok = handle Fail[Error] in {
+        doc_parse(inout doc, in json, limits);
+        true
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    };
+    if !ok || doc.tokens.len() == 0 {
+        return false;
+    }
+
+    put(
+        inout o,
+        "<section id=\"codex-capabilities\"><h2>Capability badges</h2><p>Derived from each function's checked effect row, which the checker enforces against its body. Hover a badge for its evidence.</p>"
+    );
+
+    match field(in doc, in json, 0, in "package") {
+        Option::Some(pkg) => {
+            if tok(in doc.tokens, pkg).kind == Kind::Object {
+                render_package_caps(inout o, in doc, in json, pkg);
+            }
+        },
+        Option::None => {},
+    }
+
+    put(
+        inout o,
+        "<table><tr><th style=\"text-align:left\">Function</th><th style=\"text-align:left\">Row</th><th style=\"text-align:left\">Badges</th></tr>"
+    );
+
+    match field(in doc, in json, 0, in "caps") {
+        Option::Some(caps_idx) => {
+            match field(in doc, in json, caps_idx, in "items") {
+                Option::Some(arr_idx) => {
+                    let a = tok(in doc.tokens, arr_idx);
+                    if a.kind == Kind::Array {
+                        let mut cur = wrapping_add(arr_idx, 1);
+                        loop {
+                            if cur >= a.next {
+                                break;
+                            }
+                            let it = tok(in doc.tokens, cur);
+                            if it.kind == Kind::Object {
+                                put(inout o, "<tr id=\"caps-");
+                                match string_field(in doc, in json, cur, in "item") {
+                                    Option::Some(name_tok) => {
+                                        escape_string_token(inout o, in json, name_tok);
+                                        put(inout o, "\"><td><code>");
+                                        escape_string_token(inout o, in json, name_tok);
+                                    },
+                                    Option::None => put(inout o, "\"><td><code>"),
+                                }
+                                put(inout o, "</code></td><td><code>eff [");
+                                match field(in doc, in json, cur, in "effects") {
+                                    Option::Some(eff_idx) =>
+                                        put_joined_strings(
+                                            inout o,
+                                            in doc,
+                                            in json,
+                                            eff_idx,
+                                            in ", "
+                                        ),
+                                    Option::None => {},
+                                }
+                                put(inout o, "]</code></td><td>");
+                                put_chips(inout o, in doc, in json, cur);
+                                put_wcsd_pill(inout o, in doc, in json, cur);
+                                match string_field(in doc, in json, cur, in "undetermined") {
+                                    Option::Some(ut) => {
+                                        put(inout o, "<em>");
+                                        escape_string_token(inout o, in json, ut);
+                                        put(inout o, "</em>");
+                                    },
+                                    Option::None => {},
+                                }
+                                put(inout o, "</td></tr>");
+                            }
+                            cur = it.next;
+                        }
+                    }
+                },
+                Option::None => {},
+            }
+        },
+        Option::None => {},
+    }
+
+    put(inout o, "</table></section>");
+    true
+}
