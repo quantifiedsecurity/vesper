@@ -425,6 +425,36 @@ fn open_pid(in tc: Tc, name: u32) -> u64 {
     NONE64
 }
 
+// Marks the binding `name` (the latest of that name) open by pattern `pid`.
+fn open_named(inout tc: Tc, name: u32, pid: u64) {
+    let mut i = tc.env.len();
+    loop {
+        if i == 0 {
+            return;
+        }
+        i = wrapping_sub(i, 1);
+        match tc.env.try_get(i) {
+            Option::Some(b) => {
+                if b.name == name {
+                    let _ = tc.env.try_set(
+                        i,
+                        Binding {
+                            name: b.name,
+                            ty: b.ty,
+                            pass: b.pass,
+                            projected_param: b.projected_param,
+                            open: pid
+                        }
+                    );
+                    tc.lit_open.push(pid);
+                    return;
+                }
+            },
+            Option::None => {},
+        }
+    }
+}
+
 // Marks the binding just bound by pattern `pid` open.
 fn open_last(inout tc: Tc, pid: u64) {
     if tc.env.len() == 0 {
@@ -3752,6 +3782,103 @@ fn tuple_has_int_lit(in tc: Tc, in a: Ast, eid: u64) -> bool {
     }
 }
 
+// Whether element `i` of the tuple value `eid` is an integer literal in
+// every branch that does not diverge (Rust's `IntLiteral` element of a
+// joined tuple), so a binding of it is open.
+fn tuple_elem_lit(in tc: Tc, in a: Ast, eid: u64, i: u64) -> bool {
+    match a.exs.try_get(eid) {
+        Option::Some(ex) => {
+            if ex.kind == X_BLOCK {
+                return ex.b != NONE64 && tuple_elem_lit(in tc, in a, ex.b, i);
+            }
+            if ex.kind == X_IF && ex.c != NONE64 {
+                let then_lit = tuple_elem_lit(in tc, in a, ex.b, i);
+                let else_lit = tuple_elem_lit(in tc, in a, ex.c, i);
+                return (then_lit && (else_lit || diverges_expr(in tc, in a, ex.c)))
+                    || (else_lit && diverges_expr(in tc, in a, ex.b));
+            }
+            if ex.kind != X_TUPLE || i >= ex.n {
+                return false;
+            }
+            is_int_lit_expr(in tc, in a, u64_at(in a.xs, wrapping_add(ex.a, i)))
+        },
+        Option::None => false,
+    }
+}
+
+// The tuple type the hints give the unannotated tuple pattern `pid`: each
+// bound element's hinted kind, `Infer` elsewhere (`literal_annotation`), or
+// NONE32 when no element has a hint.
+fn tuple_pat_hint(inout tc: Tc, in a: Ast, pid: u64) -> u32 {
+    let p = match a.pts.try_get(pid) {
+        Option::Some(v) => v,
+        Option::None => return NONE32,
+    };
+    let mut elems = ChunkSeq::new[u32]();
+    let mut hinted = false;
+    for i in 0..p.n {
+        let sub = u64_at(in a.pxs, wrapping_add(p.b, i));
+        let h = lit_hint(in tc, sub);
+        if h != NONE32 {
+            hinted = true;
+            elems.push(h);
+        } else {
+            elems.push(tc.infer_ty);
+        }
+    }
+    if hinted {
+        tc.types.tuple(in elems)
+    } else {
+        NONE32
+    }
+}
+
+// A hinted tuple type `hinted` for a value of type `vt`: its `Infer`
+// elements take the value's own (defaulted) element types.
+fn fill_tuple_hint(inout tc: Tc, hinted: u32, vt: u32) -> u32 {
+    let dv = default_type(inout tc.types, vt);
+    if tc.types.kind(dv) != TyKind::Tuple || tc.types.arity(dv) != tc.types.arity(hinted) {
+        return hinted;
+    }
+    let mut elems = ChunkSeq::new[u32]();
+    for i in 0..tc.types.arity(hinted) {
+        let h = tc.types.arg(hinted, i);
+        if tc.types.kind(h) == TyKind::Infer {
+            elems.push(tc.types.arg(dv, i));
+        } else {
+            elems.push(h);
+        }
+    }
+    tc.types.tuple(in elems)
+}
+
+// Marks open the bindings of the tuple pattern `pid` (just bound) whose
+// element of the value `val` is an unhinted integer literal
+// (`open_literal_bindings`).
+fn open_tuple_bindings(inout tc: Tc, in a: Ast, pid: u64, val: u64) {
+    let p = match a.pts.try_get(pid) {
+        Option::Some(v) => v,
+        Option::None => return,
+    };
+    for i in 0..p.n {
+        let sub = u64_at(in a.pxs, wrapping_add(p.b, i));
+        let sp = match a.pts.try_get(sub) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        if sp.kind != Pat::Bind
+            || lit_hint(in tc, sub) != NONE32
+            || !tuple_elem_lit(in tc, in a, val, i)
+        {
+            continue;
+        }
+        let ty = lookup_var(in tc, n32(sp.a));
+        if ty != NONE32 && is_int_ty(in tc, ty) {
+            open_named(inout tc, n32(sp.a), sub);
+        }
+    }
+}
+
 // The tuple expression a branch ends in (through block tails), or NONE64.
 fn tail_tuple(in a: Ast, eid: u64) -> u64 {
     match a.exs.try_get(eid) {
@@ -4920,6 +5047,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 tc.infer_ty
             };
             let mut plain = false;
+            let mut tuple_pat = false;
             let mut annotated = false;
             if is_let != 0 {
                 match a.pts.try_get(pt) {
@@ -4932,6 +5060,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                             }
                         }
                         plain = pv.kind == Pat::Bind;
+                        tuple_pat = pv.kind == Pat::Tuple;
                     },
                     Option::None => {},
                 }
@@ -4946,6 +5075,16 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             let may_open = plain && hint == NONE32 && tc.types.kind(exp) == TyKind::Infer;
             if hint != NONE32 {
                 exp = hint;
+            }
+            // An unannotated tuple pattern takes the kinds its elements' uses
+            // gave them, as an annotation with `Infer` elsewhere.
+            let tuple_hint = if tuple_pat && !annotated && tc.types.kind(exp) == TyKind::Infer {
+                tuple_pat_hint(inout tc, in a, pt)
+            } else {
+                NONE32
+            };
+            if tuple_hint != NONE32 {
+                exp = tuple_hint;
             }
             // Rust checks a joined initializer without the annotation, which
             // only constrains the binding: the tuple literals of its arms
@@ -5036,9 +5175,16 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 let bound = if tc.types.kind(exp) == TyKind::Infer {
                     vt
                 } else {
-                    exp
+                    if tuple_hint != NONE32 {
+                        fill_tuple_hint(inout tc, exp, vt)
+                    } else {
+                        exp
+                    }
                 };
                 bind_irrefutable_pat(inout tc, in a, pt, bound);
+                if tuple_pat && !annotated {
+                    open_tuple_bindings(inout tc, in a, pt, val);
+                }
                 if open && is_int_ty(in tc, bound) {
                     open_last(inout tc, pt);
                 }

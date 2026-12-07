@@ -102,12 +102,12 @@ const DECLINES: &[&str] = &[
 /// functions (#5908). An annotated array literal's elements take the
 /// annotated kind in Rust too (#2691). Two probe libraries cover the
 /// `let` of a diverging value and `?` on an option (#6307); three more cover
-/// joined tuple literals, enum values and `for` loops. All 133 match: a
+/// joined tuple literals, enum values and `for` loops. All 136 match: a
 /// literal handler keeps its literal kind when the optimizer writes the type
 /// on its `let`, its operation clauses unify literals with their other
 /// operands, and the optimizer's first check follows Rust's literal rules too
 /// (#6307).
-const MIN_SAME_FUNCTIONS: usize = 133;
+const MIN_SAME_FUNCTIONS: usize = 136;
 
 /// The port functions Stage 2 must lower as Rust does today (main's 18872
 /// plus the trait frontend's instances, then stddriver once Stage 2
@@ -151,6 +151,11 @@ const MIN_SAME_FUNCTIONS: usize = 133;
 /// to the joined type (`Result[Infer, E]` and `Result[(), Infer]` join as
 /// `Result[(), E]`), so stddriver's `start_pipeline` matches; no function
 /// differs.
+///
+/// Not raised (#6426): an unannotated `let (a, b) = if .. { (0, 1) } else ..`
+/// opens the tuple's bound literals like a plain `let`, so their later uses
+/// settle their kinds; `tuple_join_open` (136 functions in the small
+/// libraries) covers it.
 const MIN_SAME_PORT_FUNCTIONS: usize = 18212;
 
 /// Set to print the Rust and Stage 2 bodies of each function that differs.
@@ -455,6 +460,15 @@ pub fn width_plain(n: u64) -> (u64, bool) { let (width, unsigned): (u64, bool) =
         "loop_break_results",
         "pub fn pick(n: u64) -> Result[(), u64] { let result = loop { if n == 1 { break Result::Err(n); } break Result::Ok(()); }; result }",
         &["pick"],
+    ),
+    // Unannotated joined tuple literals take the kind their later uses give
+    // them, as Rust's literal typing does (`match_intrinsic_token`, #6426).
+    (
+        "tuple_join_open",
+        "pub fn token_slot(a: u64) -> u64 { let (fam, plen) = if a == 1 { (0, 14) } else if a == 2 { (1, 15) } else { (99, 0) }; if fam >= 9 { return 999; } wrapping_add(wrapping_mul(fam, 12), plen) }
+fn suffix(in s: Slice[u8], start: u64) -> u64 { wrapping_sub(s.len(), start) }
+pub fn token_family(in tok: Slice[u8]) -> u64 { let (fam, plen) = if tok.len() > 14 { (0, 14) } else if tok.len() > 12 { (1, 12) } else { (99, 0) }; if fam >= 9 { return 999; } let ki = suffix(in tok, plen); if ki >= 12 { return 999; } wrapping_add(wrapping_mul(fam, 12), ki) }",
+        &["token_slot", "token_family"],
     ),
     // `character_scalar`'s three-way tuple of mixed kinds.
     (
