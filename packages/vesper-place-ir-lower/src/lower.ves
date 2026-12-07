@@ -38,7 +38,8 @@ use self::scalar_abort::{
 use self::ast::{
     CALL_STREAM_WRITEBACK, Ast, Cl, Eop, Ex, FnR, Gn, Hd, Pm, Pt, ast_empty, handler_parameters,
     handler_return_input, hd_body_ty, hd_out_ty, call_arg_mode_word, BLOCK_STATEMENT_PATTERN_OFFSET,
-    BLOCK_STATEMENT_VALUE_OFFSET, BLOCK_STATEMENT_WORDS, CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS
+    BLOCK_STATEMENT_VALUE_OFFSET, BLOCK_STATEMENT_WORDS, CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS,
+    PT_MUTABLE
 };
 use self::ops::{
     SEQ_FINISH_LABEL, OwnedStream, SeqRes, TiledRes, VecRes, has_stream_dispatch, is_seq_type,
@@ -61,6 +62,10 @@ pub const NONE32: u32 = 4294967295;
 pub const NONE64: u64 = 18446744073709551615;
 const LOW32: u64 = 4294967295;
 const AS_SLICE_LABEL: Str = "AsSlice";
+const AS_SLICE_METHOD: Str = "as_slice";
+// The hidden `let $for{n}_seq = iterable` Rust binds before a `for`; its slot sorts among the
+// `$slot` locals.
+const HIDDEN_SEQ_SUFFIX: Str = "_$for_seq";
 // The pass of an `Arg` that is not a whole view (no real pass has this value).
 const NO_VIEW_PASS: u8 = 255;
 const TRY_GET_METHOD: Str = "try_get";
@@ -371,6 +376,9 @@ pub struct L {
     // `locals`: symbol -> type + 1, and the symbols in insertion order
     local_ty: ChunkSeq[u32],
     locals: ChunkSeq[u32],
+    // symbol -> 1 for a local a `for` over its view must read each iteration
+    // (a `let mut` local, a parameter not passed `in`)
+    unbound: ChunkSeq[u32],
     // `capabilities`: label -> effect + 1
     cap_effects: ChunkSeq[u32],
     cap_labels: ChunkSeq[u32],
@@ -478,6 +486,7 @@ pub fn l_new(sink ctx: Ctx, sink ast: Ast) -> L {
         aliases: ChunkSeq::new[u32](),
         alias_trail: ChunkSeq::new[u64](),
         local_ty: ChunkSeq::new[u32](),
+        unbound: ChunkSeq::new[u32](),
         locals: ChunkSeq::new[u32](),
         cap_effects: ChunkSeq::new[u32](),
         cap_labels: ChunkSeq::new[u32](),
@@ -542,6 +551,14 @@ fn local_of(in l: L, sym: u32) -> u32 {
     } else {
         wrapping_sub(entry, 1)
     }
+}
+
+fn mark_unbound(inout l: L, sym: u32) {
+    set_by_symbol(inout l.unbound, sym, 1);
+}
+
+fn is_unbound(in l: L, sym: u32) -> bool {
+    u32_at(in l.unbound, w(sym)) != 0
 }
 
 fn cap_of(in l: L, label: u32) -> u32 {
@@ -999,6 +1016,9 @@ fn pattern_with_slots(inout l: L, pattern_id: u64, ty: u32, rename: bool, reuse:
             set_alias(inout l, src, unique);
             let slot_ty = default_type(inout l.ctx.types, ty);
             set_local(inout l, unique, slot_ty);
+            if pat.b == PT_MUTABLE {
+                mark_unbound(inout l, unique);
+            }
             put(inout l, w(unique), Tag::Name);
         } else {
             put(inout l, pat.a, Tag::Name);
@@ -3103,7 +3123,7 @@ fn static_text_pattern(inout l: L, index: u64, last: bool, pos: u64) {
 // lowered directly. The length is read once before the first iteration and
 // each element is read by index in order. A sequence place is read where it
 // is; anything else (an array, a literal, a call result) is evaluated once
-// into a `$loop{n}_seq` slot the loop owns. Any other iterable leaves the
+// into a `$slot{n}_$for_seq` slot the loop owns. Any other iterable leaves the
 // function unlowered rather than lowering a loop that never runs (#2703).
 fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
     let unit_ty = l.ctx.types.unit;
@@ -3146,12 +3166,16 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
     let pos = iter.s0;
     let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let in_place = source != ForSource::Array && place(inout l, ex.b, inout path, false) != NONE32;
-    let seq_slot = if in_place || static_text {
+    // `for x in xs.as_slice()` over a local the function may change is not
+    // bound to a hidden binding: the view is read as the receiver of every
+    // length and element read (`Plan::View`).
+    let view = source == ForSource::Slice && unbound_view(inout l, iter);
+    let seq_slot = if in_place || static_text || view {
         NONE32
     } else {
         let value = expr(inout l, ex.b);
         let seq_id = fresh(inout l);
-        let slot = slot_name(inout l, "$loop", seq_id, NONE32, "_seq");
+        let slot = slot_name(inout l, "$slot", seq_id, NONE32, HIDDEN_SEQ_SUFFIX);
         set_local(inout l, slot, iter_ty);
         bind_slot(inout l, slot, value, pos, pos, unit_ty);
         slot
@@ -3196,7 +3220,10 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
     let at = read_slot(inout l, index, pos, index_ty);
     let copy_sequence = source != ForSource::Array && copy_type(inout l, elem_ty);
     let pat = l.ast.pt(ex.a);
-    let lend = in_place
+    // A non-copy element is lent as a view of the element, whether the
+    // sequence is a place or a hidden binding (`Plan::Seq { lend }`).
+    let lend = source != ForSource::Array
+        && !view
         && !copy_sequence
         && (pat.kind == Pat::Bind || pat.kind == Pat::Wild)
         && !unresolved(in l.ctx.types, elem_ty);
@@ -3272,8 +3299,31 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
         if place(inout l, ex.b, inout temp_path, false) == NONE32 {
             let _wrapper = unit(inout l, ex.s0, ex.s1);
         }
+    } else if source != ForSource::Array && seq_slot != NONE32 {
+        // The same block around the hidden `let $for{n}_seq = iterable`.
+        let _wrapper = unit(inout l, ex.s0, ex.s1);
     }
     unit(inout l, ex.s0, ex.s1)
+}
+
+// Whether `iter` is `base.as_slice()` of a sequence place rooted at a local
+// the function may change (`for_sequences.rs` `bind_view` is false).
+fn unbound_view(inout l: L, iter: Ex) -> bool {
+    if iter.kind != X_CALL || iter.n != 0 {
+        return false;
+    }
+    let callee = l.ast.ex(iter.a);
+    if callee.kind != X_FIELD || !l.ctx.names.spells(n32(callee.b), in AS_SLICE_METHOD.as_bytes()) {
+        return false;
+    }
+    let base = l.ast.ex(callee.a);
+    let base_ty = span_type(in l, base.s0, base.s1);
+    if !is_seq_type(in l.ctx, base_ty) {
+        return false;
+    }
+    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let root = place(inout l, callee.a, inout path, false);
+    root != NONE32 && is_unbound(in l, root)
 }
 
 fn copy_type(inout l: L, ty: u32) -> bool {
@@ -3347,7 +3397,7 @@ fn checked_for_element(
         pattern(inout l, ex.a, elem_ty, true);
         let _bound = emit_at(inout l, Op::Bind, bind_at, pos, pos, unit_ty);
     } else {
-        let payload = bind_try_payload(inout l, ex, item, some, field, elem_ty, NONE32);
+        let payload = bind_try_payload(inout l, ex, item, some, field, elem_ty, payload_name);
         bind_for_element(inout l, ex, payload, elem_ty);
     }
     let body = expr(inout l, ex.c);
@@ -6612,6 +6662,7 @@ fn reset(inout l: L) {
     restore(inout l, 0);
     for i in 0..l.locals.len() {
         set_by_symbol(inout l.local_ty, u32_at(in l.locals, i), 0);
+        set_by_symbol(inout l.unbound, u32_at(in l.locals, i), 0);
     }
     l.locals.clear();
     for i in 0..l.cap_labels.len() {
@@ -6637,6 +6688,9 @@ pub fn lower_fn(inout l: L, func_index: u64) {
         let param = l.ast.param(add(func.param_start, i));
         set_alias(inout l, param.name, param.name);
         set_local(inout l, param.name, param.ty);
+        if param.pass != TyPass::In {
+            mark_unbound(inout l, param.name);
+        }
     }
     for i in 0..func.cap_count {
         let label = l.ast.cap(add(func.cap_start, wrapping_mul(i, 2)));
@@ -6709,6 +6763,7 @@ fn dummy_low() -> L {
         aliases: ChunkSeq::new[u32](),
         alias_trail: ChunkSeq::new[u64](),
         local_ty: ChunkSeq::new[u32](),
+        unbound: ChunkSeq::new[u32](),
         locals: ChunkSeq::new[u32](),
         cap_effects: ChunkSeq::new[u32](),
         cap_labels: ChunkSeq::new[u32](),
@@ -6789,6 +6844,7 @@ fn rebuild_low(
         aliases: _alias,
         alias_trail: _trail,
         local_ty: _local_ty,
+        unbound: _unbound,
         locals: _locals,
         cap_effects: _cap_of,
         cap_labels: _cap_set,
@@ -6872,6 +6928,7 @@ fn rebuild_low(
         aliases: ChunkSeq::new[u32](),
         alias_trail: ChunkSeq::new[u64](),
         local_ty: ChunkSeq::new[u32](),
+        unbound: ChunkSeq::new[u32](),
         locals: ChunkSeq::new[u32](),
         cap_effects: ChunkSeq::new[u32](),
         cap_labels: ChunkSeq::new[u32](),
