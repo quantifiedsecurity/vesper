@@ -2166,6 +2166,66 @@ impl Gen {
         inline_site_in(in self.program, in self.inline_by_name, x)
     }
 
+    fn body_header_effects(inout self, effects: u32, inout fails: ChunkSeq[u64]) -> (bool, u64) {
+        let mut plain = true;
+        let mut captures: u64 = 0;
+        let row = self.ctx.types.row(self.ctx.types.node(effects).r2);
+        if row.tail != 0 {
+            return (false, 0);
+        }
+        for k in 0..widen_u64(row.n) {
+            let eff = self.ctx.types.effect_at(add(widen_u64(row.a), k));
+            let eff_name = eff.name;
+            let ops_s = self.ops;
+            if eff_name == ops_s.fail_ && eff.label == 0 && eff.n == 1 {
+                // `native::fail_only`'s `Fail[E]`: a failure exit.
+                let e = u32_at(in self.ctx.types.items, widen_u64(eff.a));
+                fails.push(widen_u64(default_type(inout self.ctx.types, e)));
+            } else if eff_name == ops_s.fail_ && eff.label != 0 && eff.n == 1 {
+                // A handler's lexical capability (#2657): a nested
+                // graph raises to the handler in scope; `body`
+                // refuses it.
+                captures = inc(captures);
+            } else if eff.n == 0
+                && self.ctx.names.has_prefix(eff_name, in FOREIGN_EFFECT_PREFIX.as_bytes())
+            {
+                // A foreign library's `Ffi[Lib]` (#2751): passive for the
+                // frame, its operations direct calls (`INST_FOREIGN`).
+                // A handler's graph sees it under the function's
+                // capability label (`$fncap:f:i`, the checker's
+                // `handler_effects`), which changes nothing here.
+            } else if eff_name != ops_s.const_time
+                && eff_name != ops_s.realtime
+                && eff_name != ops_s.det_float
+                && eff_name != ops_s.isa
+            {
+                plain = false;
+            }
+        }
+        (plain, captures)
+    }
+
+    // Callee summary (`plain`, `result`, `fails`) without reading `nv`/`nl`.
+    fn body_callee_summary(inout self, f: FnRow, inout fails: ChunkSeq[u64]) -> (bool, u32) {
+        let mut i = f.ha;
+        let np = self.program.op(i);
+        i = inc(i);
+        for _ in 0..np {
+            let nproj = self.program.op(add(i, 2));
+            i = add(add(i, 6), nproj);
+        }
+        let result = n32(self.program.op(i));
+        let effects = n32(self.program.op(inc(i)));
+        let (eff_plain, _) = self.body_header_effects(effects, inout fails);
+        let mut plain = eff_plain;
+        i = add(i, 2);
+        let nb = self.program.op(i);
+        if nb != 0 {
+            plain = false;
+        }
+        (plain, result)
+    }
+
     fn body_header(inout self, f: FnRow) -> Header {
         let mut h = Header {
             params: ChunkSeq::new[u64](),
@@ -2196,40 +2256,9 @@ impl Gen {
         }
         h.result = n32(self.program.op(i));
         let effects = n32(self.program.op(inc(i)));
-        let row = self.ctx.types.row(self.ctx.types.node(effects).r2);
-        if row.tail != 0 {
-            h.plain = false;
-        } else {
-            for k in 0..widen_u64(row.n) {
-                let eff = self.ctx.types.effect_at(add(widen_u64(row.a), k));
-                let eff_name = eff.name;
-                let ops_s = self.ops;
-                if eff_name == ops_s.fail_ && eff.label == 0 && eff.n == 1 {
-                    // `native::fail_only`'s `Fail[E]`: a failure exit.
-                    let e = u32_at(in self.ctx.types.items, widen_u64(eff.a));
-                    h.fails.push(widen_u64(default_type(inout self.ctx.types, e)));
-                } else if eff_name == ops_s.fail_ && eff.label != 0 && eff.n == 1 {
-                    // A handler's lexical capability (#2657): a nested
-                    // graph raises to the handler in scope; `body`
-                    // refuses it.
-                    h.captures = inc(h.captures);
-                } else if eff.n == 0
-                    && self.ctx.names.has_prefix(eff_name, in FOREIGN_EFFECT_PREFIX.as_bytes())
-                {
-                    // A foreign library's `Ffi[Lib]` (#2751): passive for the
-                    // frame, its operations direct calls (`INST_FOREIGN`).
-                    // A handler's graph sees it under the function's
-                    // capability label (`$fncap:f:i`, the checker's
-                    // `handler_effects`), which changes nothing here.
-                } else if eff_name != ops_s.const_time
-                    && eff_name != ops_s.realtime
-                    && eff_name != ops_s.det_float
-                    && eff_name != ops_s.isa
-                {
-                    h.plain = false;
-                }
-            }
-        }
+        let (eff_plain, eff_captures) = self.body_header_effects(effects, inout h.fails);
+        h.plain = eff_plain;
+        h.captures = eff_captures;
         i = add(i, 2);
         let nb = self.program.op(i);
         i = add(inc(i), wrapping_mul(nb, 2));
@@ -5434,11 +5463,15 @@ impl Gen {
             if callee == NONE64 || kept != 0 || self.body_lane(i.ty) == LANE_PRODUCT {
                 return false;
             }
-            let ch = self.body_header(self.program.function(callee));
+            let mut ch_fails: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let (ch_plain, ch_result) = self.body_callee_summary(
+                self.program.function(callee),
+                inout ch_fails
+            );
             let n = self.program.op(inc(i.a));
-            if !ch.plain
-                || ch.fails.len() != 0
-                || self.body_never(ch.result)
+            if !ch_plain
+                || ch_fails.len() != 0
+                || self.body_never(ch_result)
                 || self.body_has_inout(i, n)
             {
                 return false;
@@ -5489,9 +5522,11 @@ impl Gen {
                     let mut callee_fails: ChunkSeq[u64] = ChunkSeq::new[u64]();
                     let mut never_result = false;
                     if callee != NONE64 {
-                        let ch = self.body_header(self.program.function(callee));
-                        never_result = self.body_never(ch.result);
-                        callee_fails = ch.fails;
+                        let (_, ch_result) = self.body_callee_summary(
+                            self.program.function(callee),
+                            inout callee_fails
+                        );
+                        never_result = self.body_never(ch_result);
                     }
                     // A Never-returning helper may supply a branch of an aggregate
                     // expression. Its declared return ABI has no result pointer.
