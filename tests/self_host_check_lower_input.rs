@@ -331,7 +331,7 @@ fn rejected_and_wide_literal_sources_are_declined() {
 #[test]
 fn ir_check_from_source_of_a_clean_source() {
     let check = input_package().entry("ir_check_from_source", true);
-    let source = "struct P { x: i64, y: i64 }\nfn sum(p: P) -> i64 { p.x + p.y }\n\
+    let source = "struct P { x: i64, y: i64 }\nfn sum(p: P) -> i64 { wrapping_add(p.x, p.y) }\n\
                   fn main() -> i64 { let p = P { x: 1, y: 2 }; sum(p) }\n";
     assert_eq!(check.words(source.as_bytes()), vec![PRODUCED, 0]);
 }

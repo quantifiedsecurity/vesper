@@ -335,7 +335,7 @@ fn fip_from_source_of_fip_sources() {
 @fip fn bump(sink l: List) -> List {
     match l {
         List::Nil => List::Nil,
-        List::Cons(x, Box(rest)) => List::Cons(x + 1, Box::new(bump(rest))),
+        List::Cons(x, Box(rest)) => List::Cons(wrapping_add(x, 1), Box::new(bump(rest))),
     }
 }
 fn main() -> i64 { 0 }

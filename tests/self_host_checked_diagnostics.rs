@@ -4258,3 +4258,20 @@ fn tensor_shape_errors_match_rust() {
         tally.declined
     );
 }
+
+#[test]
+fn unhandled_failure_effects_match_rust() {
+    for source in [
+        include_str!("fixtures/lockstep/reject_unhandled_overflow.ves"),
+        include_str!("fixtures/lockstep/reject_neg_overflow.ves"),
+        include_str!("fixtures/lockstep/reject_division_unknown_divisor.ves"),
+        "fn f(a: i64, b: i64) -> i64 { a + b }",
+    ] {
+        let ds = rust(source).unwrap();
+        assert!(
+            !ds.is_empty() && ds.iter().all(|d| d.code == "E0401"),
+            "{source}"
+        );
+        assert_eq!(vesper_fields(source), Ok(hybrid_fields(&ds)), "{source}");
+    }
+}
