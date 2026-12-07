@@ -7733,11 +7733,9 @@ impl Gen {
                 if i.op == Op::Handle {
                     self.handler_moved_names(i, inout refused);
                 }
-                for k in 0..slots.len() {
-                    let name = u64_at(in slots, k);
-                    if i.op == Op::Write
-                        && widen_u64(self.body_place_root(n32(self.program.op(i.a)))) == name
-                    {
+                if i.op == Op::Write {
+                    let root = widen_u64(self.body_place_root(n32(self.program.op(i.a))));
+                    if word_in(in slots, root) {
                         // A field of a struct slot frees what it replaces only
                         // when the field owns something (`drop_replaced`,
                         // #2909), so a write of a value that owns nothing
@@ -7777,59 +7775,67 @@ impl Gen {
                     // slot leaves it empty (`INST_READ_COPY_MOVED`); a move
                     // of an owning field (`seq_drop_field_moved`) stays
                     // with the walk.
-                    let fields = !self.body_seq_type(self.body_slot_type(in h, name));
-                    if i.op == Op::Read && self.program.op(i.a) == name && fields {
-                        let whole = self.program.path(self.program.op(inc(i.a))).n == 0;
-                        let handle = self.body_seq_type(i.ty) || self.body_string_type(i.ty);
-                        let copied = self.body_lane(i.ty) == LANE_PRODUCT;
-                        if self.program.op(add(i.a, READ_PASS)) == PASS_SINK
-                            && !whole
-                            && type_needs_drop(inout self.ctx, i.ty)
-                            && !handle
-                            && !copied
-                        {
-                            return self.drop_refused(DROP_OWNED_AGGREGATE);
-                        }
-                    } else if i.op == Op::Read
-                        && self.program.op(i.a) == name
-                        && self.program.path(self.program.op(inc(i.a))).n != 0
-                    {
-                        return self.drop_refused(DROP_READ_PATH);
-                    }
-                    if i.op == Op::Bind && self.body_binds(inc(i.a), name, 0) {
-                        // A plain `let` of an owned value.
-                        let value = self.program.op(i.a);
-                        let def = at(in defs, value);
-                        // A destructuring `let` frees what each name held and
-                        // stores their new values (`seq_drop_rebind`,
-                        // `seq_drop_bound`).
-                        let shape = self.program.op(inc(i.a));
-                        if shape != Pat::Bind && shape != Pat::Tuple && shape != Pat::Constructor {
-                            return self.drop_refused(DROP_BIND);
-                        }
-                        // A value no instruction defines is a block
-                        // parameter: an `if` or `match` joining owned
-                        // values, which the walk binds as any other
-                        // (`seq_drop_rebind`).
-                        if def != 0 {
-                            let d = self.program.inst(wrapping_sub(def, 1));
-                            if d.op == Op::Read
-                                && self.program.op(add(d.a, READ_PASS)) != PASS_SINK
+                } else if i.op == Op::Read {
+                    let name = self.program.op(i.a);
+                    if word_in(in slots, name) {
+                        let fields = !self.body_seq_type(self.body_slot_type(in h, name));
+                        if fields {
+                            let whole = self.program.path(self.program.op(inc(i.a))).n == 0;
+                            let handle = self.body_seq_type(i.ty) || self.body_string_type(i.ty);
+                            let copied = self.body_lane(i.ty) == LANE_PRODUCT;
+                            if self.program.op(add(i.a, READ_PASS)) == PASS_SINK
+                                && !whole
+                                && type_needs_drop(inout self.ctx, i.ty)
+                                && !handle
+                                && !copied
                             {
-                                // A guard can bind a borrowed payload before
-                                // the accepted arm moves it. Its source still
-                                // owns it (fip::seq_drop_plan).
-                                refused.push(name);
-                                continue;
+                                return self.drop_refused(DROP_OWNED_AGGREGATE);
                             }
+                        } else if self.program.path(self.program.op(inc(i.a))).n != 0 {
+                            return self.drop_refused(DROP_READ_PATH);
                         }
-                        if shape == Pat::Bind && self.body_scrutinee(f, value) {
-                            return self.drop_refused(DROP_BIND_SCRUTINEE);
-                        }
-                        // A name a borrowed `match` or `if let` binds owns
-                        // nothing: it is no slot (`seq_drop_plan`'s `refused`).
-                        if shape != Pat::Bind && self.body_borrowed_scrutinee(in h, f, value) {
-                            refused.push(name);
+                    }
+                } else if i.op == Op::Bind {
+                    for k in 0..slots.len() {
+                        let name = u64_at(in slots, k);
+                        if self.body_binds(inc(i.a), name, 0) {
+                            // A plain `let` of an owned value.
+                            let value = self.program.op(i.a);
+                            let def = at(in defs, value);
+                            // A destructuring `let` frees what each name held and
+                            // stores their new values (`seq_drop_rebind`,
+                            // `seq_drop_bound`).
+                            let shape = self.program.op(inc(i.a));
+                            if shape != Pat::Bind
+                                && shape != Pat::Tuple
+                                && shape != Pat::Constructor
+                            {
+                                return self.drop_refused(DROP_BIND);
+                            }
+                            // A value no instruction defines is a block
+                            // parameter: an `if` or `match` joining owned
+                            // values, which the walk binds as any other
+                            // (`seq_drop_rebind`).
+                            if def != 0 {
+                                let d = self.program.inst(wrapping_sub(def, 1));
+                                if d.op == Op::Read
+                                    && self.program.op(add(d.a, READ_PASS)) != PASS_SINK
+                                {
+                                    // A guard can bind a borrowed payload before
+                                    // the accepted arm moves it. Its source still
+                                    // owns it (fip::seq_drop_plan).
+                                    refused.push(name);
+                                    continue;
+                                }
+                            }
+                            if shape == Pat::Bind && self.body_scrutinee(f, value) {
+                                return self.drop_refused(DROP_BIND_SCRUTINEE);
+                            }
+                            // A name a borrowed `match` or `if let` binds owns
+                            // nothing: it is no slot (`seq_drop_plan`'s `refused`).
+                            if shape != Pat::Bind && self.body_borrowed_scrutinee(in h, f, value) {
+                                refused.push(name);
+                            }
                         }
                     }
                 }
@@ -9221,6 +9227,7 @@ impl Gen {
         inout self,
         in h: Header,
         f: FnRow,
+        in l: Layout,
         in slots: CallSlots,
         inout builtin_calls: ChunkSeq[u64],
         inout block_words: ChunkSeq[u64]
@@ -9228,7 +9235,6 @@ impl Gen {
         let fi = self.fi;
         self.body_fused_reads(in h, fi);
         self.wide_divisions = 0;
-        let l = layout(in self.program, f);
         let first = self.program.block(f.b0).i0;
         // The plan's record of each instruction, by its index in `f`.
         let mut record: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -9250,92 +9256,130 @@ impl Gen {
             let count_at = block_words.len();
             let mut released: u64 = 0;
             for ii in 0..row.ic {
-                let mut base: u64 = NONE64;
-                let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
-                if self.body_project_drops(in h, add(row.i0, ii), inout base, inout tree) {
-                    released = inc(released);
+                let x = add(row.i0, ii);
+                if self.program.inst(x).op == Op::Project {
+                    let mut base: u64 = NONE64;
+                    let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                    if self.body_project_drops(in h, x, inout base, inout tree) {
+                        released = inc(released);
+                    }
                 }
             }
             block_words.push(add(add(row.ic, self.body_temps_in(bi, NONE64)), released));
             let mut replayed: u64 = 0;
             for ii in 0..row.ic {
                 let x = add(row.i0, ii);
-                // A vtable call on a sequence element reads the element
-                // again where it is called (`element_view_arg`).
-                let replay = self.body_receiver_replay(f, x);
-                if replay.len() == 1 {
-                    self.why = why_of(WHY_INST_ARM, widen_u64(Op::Call));
-                    return false;
-                }
-                let mut call_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-                if !self.body_emit(
-                    in h,
-                    f,
-                    in slots,
-                    in record,
-                    first,
-                    x,
-                    inout builtin_calls,
-                    inout call_words
-                ) {
-                    return false;
-                }
-                if replay.len() != 0 {
-                    // The walk reads the call's operands before the arm
-                    // builds anything, so the reads come first and the
-                    // call reads none of its own.
-                    let operands = at(in call_words, RECORD_OPERANDS);
-                    block_words.push(REFRESH_ONLY);
-                    block_words.push(0);
-                    block_words.push(0);
-                    block_words.push(NONE64);
-                    block_words.push(operands);
-                    for k in 0..operands {
-                        block_words.push(at(in call_words, add(RECORD_OPERANDS_AT, k)));
+                let inst_op = self.program.inst(x).op;
+                if inst_op == Op::Call {
+                    let replay = self.body_receiver_replay(f, x);
+                    if replay.len() == 1 {
+                        self.why = why_of(WHY_INST_ARM, widen_u64(Op::Call));
+                        return false;
                     }
-                    replayed = inc(replayed);
-                    set(inout call_words, 0, at(in call_words, 0) | NO_READ);
-                }
-                for r in 0..replay.len() {
-                    let record_at = block_words.len();
-                    self.replay_checked = r == 1;
+                    if replay.len() == 0 {
+                        if !self.body_emit(
+                            in h,
+                            f,
+                            in slots,
+                            in record,
+                            first,
+                            x,
+                            inout builtin_calls,
+                            inout block_words
+                        ) {
+                            return false;
+                        }
+                    } else {
+                        let mut call_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                        if !self.body_emit(
+                            in h,
+                            f,
+                            in slots,
+                            in record,
+                            first,
+                            x,
+                            inout builtin_calls,
+                            inout call_words
+                        ) {
+                            return false;
+                        }
+                        let operands = at(in call_words, RECORD_OPERANDS);
+                        block_words.push(REFRESH_ONLY);
+                        block_words.push(0);
+                        block_words.push(0);
+                        block_words.push(NONE64);
+                        block_words.push(operands);
+                        for k in 0..operands {
+                            block_words.push(at(in call_words, add(RECORD_OPERANDS_AT, k)));
+                        }
+                        replayed = inc(replayed);
+                        set(inout call_words, 0, at(in call_words, 0) | NO_READ);
+                        for r in 0..replay.len() {
+                            let record_at = block_words.len();
+                            self.replay_checked = r == 1;
+                            if !self.body_emit(
+                                in h,
+                                f,
+                                in slots,
+                                in record,
+                                first,
+                                u64_at(in replay, r),
+                                inout builtin_calls,
+                                inout block_words
+                            ) {
+                                return false;
+                            }
+                            self.replay_checked = false;
+                            let word = at(in block_words, record_at);
+                            let marked = if r == 1 { word | NO_READ } else { word };
+                            let owned = if r == 1
+                                && self.body_replay_owns_box(u64_at(in replay, r))
+                            {
+                                ABORT_DROP
+                            } else {
+                                0
+                            };
+                            set(inout block_words, record_at, marked | REPLAYED | owned);
+                            replayed = inc(replayed);
+                        }
+                        for k in 0..call_words.len() {
+                            block_words.push(at(in call_words, k));
+                        }
+                    }
+                } else {
                     if !self.body_emit(
                         in h,
                         f,
                         in slots,
                         in record,
                         first,
-                        u64_at(in replay, r),
+                        x,
                         inout builtin_calls,
                         inout block_words
                     ) {
                         return false;
                     }
-                    self.replay_checked = false;
-                    let word = at(in block_words, record_at);
-                    let marked = if r == 1 { word | NO_READ } else { word };
-                    let owned = if r == 1 && self.body_replay_owns_box(u64_at(in replay, r)) {
-                        ABORT_DROP
-                    } else {
-                        0
-                    };
-                    set(inout block_words, record_at, marked | REPLAYED | owned);
-                    replayed = inc(replayed);
                 }
-                for k in 0..call_words.len() {
-                    block_words.push(at(in call_words, k));
-                }
-                // The fields a by-value projection releases
-                // (`projection_drop_fields`), before the temporaries.
-                let mut base: u64 = NONE64;
-                let mut released_tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
-                if self.body_project_drops(in h, x, inout base, inout released_tree) {
-                    block_words.push(INST_DROP_TEMP);
-                    block_words.push(base);
-                    block_words.push(0);
-                    block_words.push(NONE64);
-                    block_words.push(released_tree.len());
-                    block_words.extend(in released_tree.as_slice());
+                if inst_op == Op::Project {
+                    // A vtable call on a sequence element reads the element
+                    // again where it is called (`element_view_arg`).
+
+                    // The walk reads the call's operands before the arm
+                    // builds anything, so the reads come first and the
+                    // call reads none of its own.
+
+                    // The fields a by-value projection releases
+                    // (`projection_drop_fields`), before the temporaries.
+                    let mut base: u64 = NONE64;
+                    let mut released_tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                    if self.body_project_drops(in h, x, inout base, inout released_tree) {
+                        block_words.push(INST_DROP_TEMP);
+                        block_words.push(base);
+                        block_words.push(0);
+                        block_words.push(NONE64);
+                        block_words.push(released_tree.len());
+                        block_words.extend(in released_tree.as_slice());
+                    }
                 }
                 // The temporaries the walk drops after it.
                 for k in 0..self.temps.len() / TEMP_WORDS {
@@ -9698,7 +9742,9 @@ impl Gen {
         let mut builtin_calls: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut block_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let slots = self.body_call_slots(fi);
-        if !self.body_blocks(in h, f, in slots, inout builtin_calls, inout block_words) {
+        if !self
+            .body_blocks(in h, f, in fn_layout, in slots, inout builtin_calls, inout block_words)
+        {
             return;
         }
         let mut o: ChunkSeq[u64] = ChunkSeq::new[u64]();
