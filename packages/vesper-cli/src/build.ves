@@ -24,7 +24,7 @@
 // Everything else `build` takes says it is not here yet: `--lib` of a
 // single source file, `--target bpf`, `wasm32-wasip2` and the freestanding
 // triples (`riscv64imac-unknown-none-elf`, `aarch64-unknown-none`), Windows targets
-// with `.vsys` libraries,
+// with MASM package objects,
 // `--no-opt` and the split optimizer flags, `--target-features`, the
 // verifier flags, `--tee` and `--codegen`.
 use @vesper/driver::{
@@ -162,6 +162,14 @@ const WINDOWS_C_COMPILER: Str = "clang";
 const WINDOWS_TARGET_FLAG: Str = "--target=x86_64-pc-windows-msvc";
 const NO_TARGET_FLAG: Str = "";
 const MASM_SUFFIX: Str = ".asm";
+const STD_HOST: Str = "vesper_std_io_host";
+const LIB_C: Str = "c";
+const LIB_M: Str = "m";
+const WIN_SYS_ADVAPI32: Str = "advapi32.lib";
+const WIN_SYS_BCRYPT: Str = "bcrypt.lib";
+const WIN_SYS_NTDLL: Str = "ntdll.lib";
+const WIN_SYS_USERENV: Str = "userenv.lib";
+const WIN_SYS_WS2_32: Str = "ws2_32.lib";
 // The Windows linker writes to this process's own streams, not to pipes
 // read after it exits (two captured pipes can fill and hang the link), so
 // its failure message carries no output.
@@ -224,7 +232,7 @@ const SETTING_ON: Str = "=true";
 const ARCH_PREFIX_X86_64: Str = "x86_64";
 const ARCH_PREFIX_AARCH64: Str = "aarch64";
 const NOT_YET_TARGET: Str = "--target ";
-const NOT_YET_WINDOWS_VSYS: Str = "for Windows targets with MASM package objects or static .vsys libraries";
+const NOT_YET_WINDOWS_VSYS: Str = "for Windows targets with MASM package objects";
 const NOT_YET_COMMAND: Str = "of another command";
 const NOT_YET_FILE: Str = "of a single source file";
 const NOT_YET_HOST: Str = "for this host";
@@ -693,8 +701,8 @@ fn link(
 }
 
 // Whether the link plan names what the Windows link cannot take yet: an
-// `obj` line of MASM source (`.asm`), or a static `lib` (`lib <name> s`).
-// A dynamic `lib` is an import library; other `obj` files are compiled.
+// `obj` line of MASM source (`.asm`). Dynamic and static `.vsys`
+// libraries link as `<name>.lib`, and other `obj` files are compiled.
 fn plan_needs_more(in plan: Slice[u8]) -> bool {
     let mut at: u64 = 0;
     loop {
@@ -705,12 +713,6 @@ fn plan_needs_more(in plan: Slice[u8]) -> bool {
         let line = plan[at..end];
         at = wrapping_add(end, 1);
         if starts_with(in line, in PLAN_OBJECT) && ends_with(in line, in MASM_SUFFIX) {
-            return true;
-        }
-        if starts_with(in line, in PLAN_LIB)
-            && line.len() > wrapping_add(PLAN_LIB.len(), 1)
-            && byte_of(in line, wrapping_sub(line.len(), 1)) == PLAN_STATIC
-        {
             return true;
         }
     }
@@ -835,7 +837,9 @@ fn link_windows(
         }
         env_bytes(inout command, in PATH_VARIABLE, in search.as_slice());
     }
-    // Each dynamic `.vsys` library's import library (`lib <name> d`).
+    // Each dynamic or static `.vsys` library (`<name>.lib`), skipping `c`/`m`
+    // which are already provided by the static MSVC runtime.
+    let mut needs_rust_sys = false;
     let mut at: u64 = 0;
     loop {
         if at >= plan.len() {
@@ -848,13 +852,27 @@ fn link_windows(
             continue;
         }
         let name_at = PLAN_LIB.len();
+        let lib_name = line[name_at..wrapping_sub(line.len(), 2)];
+        if eq(in lib_name, in LIB_C) || eq(in lib_name, in LIB_M) {
+            continue;
+        }
+        if eq(in lib_name, in STD_HOST) {
+            needs_rust_sys = true;
+        }
         let mut import: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        import.extend(in line[name_at..wrapping_sub(line.len(), 2)]);
+        import.extend(in lib_name);
         import.extend(in IMPORT_LIBRARY_SUFFIX.as_bytes());
         match find_in_link_search(in o, in import.as_slice()) {
             Option::Some(found) => arg_bytes(inout command, in found.as_slice()),
             Option::None => arg_bytes(inout command, in import.as_slice()),
         }
+    }
+    if needs_rust_sys {
+        arg_bytes(inout command, in WIN_SYS_ADVAPI32.as_bytes());
+        arg_bytes(inout command, in WIN_SYS_BCRYPT.as_bytes());
+        arg_bytes(inout command, in WIN_SYS_NTDLL.as_bytes());
+        arg_bytes(inout command, in WIN_SYS_USERENV.as_bytes());
+        arg_bytes(inout command, in WIN_SYS_WS2_32.as_bytes());
     }
     for i in 0..package_objects.len() {
         match package_objects.try_get(i) {
