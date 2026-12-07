@@ -4139,6 +4139,9 @@ const MIN_SCOPED_ROW_COMPUTED: usize = 3;
 const GENERATOR_PROGRAMS: &[&str] = &[
     "tests/fixtures/lean_extract/generator_try.ves",
     "tests/fixtures/lean_extract/generator_labeled_row.ves",
+    "tests/fixtures/lean_extract/owned_effect_branch.ves",
+    "tests/fixtures/lean_extract/owned_effect_nested.ves",
+    "tests/fixtures/lean_extract/owned_effect_trace.ves",
 ];
 
 #[test]
@@ -4153,4 +4156,79 @@ fn generator_try_and_labeled_row_certify() {
             "{wanted}"
         );
     }
+}
+
+const LINEAR_GENERATOR_PRELUDE: &str = "linear struct Ticket { value: u64 }
+     effect Measure { fn read(sink input: u64) -> u64; }
+     effect Check { fn validate(sink input: u64) -> u64; }\n";
+
+/// Bodies of `linear gen fn observed(...)`: a valid one certifies; each
+/// mutant breaks a linear rule or writes a match that does not cover its
+/// scrutinee, and must never certify where Rust rejects it. A generated
+/// trap match must not hide a user's non-exhaustive match.
+const LINEAR_GENERATOR_SOURCES: &[&str] = &[
+    "linear gen fn observed(sink ticket: Ticket) -> Ticket eff [Measure, Check] {
+         let Ticket { value } = ticket;
+         let measured = Measure::read(value);
+         yield Ticket { value: Check::validate(measured) };
+     }",
+    "linear gen fn observed(sink ticket: Ticket) -> Ticket eff [Measure, Check] {
+         let Ticket { value } = ticket;
+         let measured = Measure::read(value);
+         yield Ticket { value: Check::validate(measured) };
+         yield Ticket { value: 1 };
+     }",
+    "linear gen fn observed(sink ticket: Ticket) -> Ticket eff [Measure, Check] {
+         let value = 1;
+         let measured = Measure::read(value);
+         yield Ticket { value: Check::validate(measured) };
+     }",
+    "linear gen fn observed(sink ticket: Ticket) -> Ticket eff [Measure, Check] {
+         let Ticket { value } = ticket;
+         let Ticket { value: again } = ticket;
+         let measured = Measure::read(value);
+         yield Ticket { value: Check::validate(measured) };
+     }",
+    "linear gen fn observed(sink ticket: Ticket) -> Ticket eff [Measure, Check] {
+         let Ticket { value } = ticket;
+         let measured = match value { 0 => Measure::read(value), 1 => 2 };
+         yield Ticket { value: Check::validate(measured) };
+     }",
+    "linear gen fn observed(ticket: Ticket) -> Ticket eff [Measure, Check] {
+         let Ticket { value } = ticket;
+         let measured = Measure::read(value);
+         yield Ticket { value: Check::validate(measured) };
+     }",
+    "linear gen fn observed(sink ticket: Ticket) -> Ticket eff [Measure, Check] {
+         let Ticket { value } = ticket;
+         let measured = Measure::read(value);
+         let leak = Ticket { value: 5 };
+         yield Ticket { value: Check::validate(measured) };
+     }",
+];
+
+/// The valid sources (the first two) certify.
+const MIN_LINEAR_GENERATORS_COMPUTED: usize = 2;
+
+#[test]
+fn linear_generator_sources_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, body) in LINEAR_GENERATOR_SOURCES.iter().enumerate() {
+        tally.compare(
+            &format!("linear generator source {i}"),
+            &format!("{LINEAR_GENERATOR_PRELUDE}{body}"),
+        );
+    }
+    tally.report("linear generator sources");
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    let computed = tally.matched + tally.declined.get(CERTIFIED).copied().unwrap_or(0);
+    assert!(
+        computed >= MIN_LINEAR_GENERATORS_COMPUTED,
+        "{computed} computed: {:?}",
+        tally.declined
+    );
 }

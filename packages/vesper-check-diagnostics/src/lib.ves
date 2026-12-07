@@ -499,7 +499,21 @@ fn find_text(in s: Slice[u8], at: u64, stop: u64, in needle: Str) -> u64 {
 // Core typing's text: its `D code start end message` rows, with the `L`
 // (related) and `N` (help) rows after each, into `d`; whether it skipped
 // a function.
-fn typing_rows(in text: Slice[u8], inout d: Diags) -> bool {
+// The code of a match-coverage row (core typing's E0212).
+const COVERAGE_CODE: Str = "E0212";
+
+// Core typing reports a generated `match` that is deliberately not
+// exhaustive (a generator lowering's trap on an impossible continuation or
+// slot variant, `generator_exact_match`) at a span past the source's end. Rust
+// lowers the same generator to a form it checks cleanly, so such a row is not
+// one of Rust's.
+fn generated_coverage(in code: Slice[u8], end: u64, source_len: u64) -> bool {
+    end > source_len
+        && code.len() == COVERAGE_CODE.len()
+        && starts_with_text(in code, in COVERAGE_CODE)
+}
+
+fn typing_rows(in text: Slice[u8], source_len: u64, inout d: Diags) -> bool {
     let mut skipped = false;
     let mut pending = no_diag();
     let mut open = false;
@@ -523,10 +537,15 @@ fn typing_rows(in text: Slice[u8], inout d: Diags) -> bool {
         } else if tag == ROW_DIAGNOSTIC {
             if open {
                 d.rows.push(pending);
+                open = false;
             }
             let code_end = find_byte(in text, body, SPACE);
             let (start, past_start) = number_at(in text, wrapping_add(code_end, 1));
             let (end, past_end) = number_at(in text, wrapping_add(past_start, 1));
+            if generated_coverage(in text[body..code_end], end, source_len) {
+                at = wrapping_add(line_end, 1);
+                continue;
+            }
             let message_at = if past_end < line_end {
                 wrapping_add(past_end, 1)
             } else {
@@ -2313,7 +2332,7 @@ fn checked_typed(
     // `World::collect`'s diagnostics come first: they seed the checker's.
     let world = collected_of(in a);
     collect_rows(in world.c.diags.as_slice(), inout d);
-    if typing_rows(in ck.r#out.as_slice(), inout d) {
+    if typing_rows(in ck.r#out.as_slice(), source.len(), inout d) {
         return reason_text(in REASON_SKIPPED);
     }
     // A boxed object (`Box::new[dyn Trait](v)`) needs the plan's vtable check
