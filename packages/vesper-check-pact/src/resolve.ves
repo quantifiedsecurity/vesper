@@ -15,7 +15,7 @@ const K_INFER: u8 = TyKind::Infer;
 const K_NAMED: u8 = TyKind::Named;
 const K_ROW: u8 = TyKind::Row;
 const K_TUPLE: u8 = TyKind::Tuple;
-use @vesper/check-data::util::{add, n32, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::util::{add, inc32, n32, u32_at, u64_at, u8_at, w};
 use @vesper/pact::term::{kd_row, kd_type};
 use self::decl::{Bind, Conf, Decls, Gen, Par, Sig, TRef, TraitRow, Where};
 use self::frontend::{Fe, fe_new};
@@ -1997,10 +1997,62 @@ pub struct EnvGeneric {
 
 // One node of a trait argument's type, written in post-order: a named type or
 // a tuple, whose `children` argument types are the nodes just before it.
+//
+// A row is spelled by its effects, then the row node: an `effect` node (its
+// `name`, an optional `label`, its `children` argument types before it) per
+// instance, and a `row` node whose `children` are those effect nodes just
+// before it and whose `name` is the tail variable (empty for none).
 pub struct EnvArg {
     pub tuple: bool,
     pub name: String,
     pub children: u64,
+    pub row: bool,
+    pub is_effect: bool,
+    pub label: String,
+}
+
+pub fn env_type_node(sink name: String, children: u64) -> EnvArg {
+    EnvArg {
+        tuple: false,
+        name: name,
+        children: children,
+        row: false,
+        is_effect: false,
+        label: String::new()
+    }
+}
+
+pub fn env_tuple_node(children: u64) -> EnvArg {
+    EnvArg {
+        tuple: true,
+        name: String::new(),
+        children: children,
+        row: false,
+        is_effect: false,
+        label: String::new()
+    }
+}
+
+pub fn env_effect_node(sink name: String, sink label: String, children: u64) -> EnvArg {
+    EnvArg {
+        tuple: false,
+        name: name,
+        children: children,
+        row: false,
+        is_effect: true,
+        label: label
+    }
+}
+
+pub fn env_row_node(sink tail: String, children: u64) -> EnvArg {
+    EnvArg {
+        tuple: false,
+        name: tail,
+        children: children,
+        row: true,
+        is_effect: false,
+        label: String::new()
+    }
 }
 
 // A trait bound `generic: Trait[args]` of that scope: `args` holds the
@@ -2015,7 +2067,37 @@ pub struct EnvBound {
 // tree.
 fn env_arg_types(inout sess: PactSession, in nodes: ChunkSeq[EnvArg]) -> ChunkSeq[u32] {
     let mut stack = ChunkSeq::new[u32]();
+    // The effects of the rows being built, innermost last, and their
+    // argument types.
+    let mut effs = ChunkSeq::new[EffNode]();
+    let mut eff_args = ChunkSeq::new[u32]();
     for node in nodes.as_slice() {
+        if node.row {
+            let keep = wrapping_sub(effs.len(), node.children);
+            let mut mine = ChunkSeq::new[EffNode]();
+            let mut rest = ChunkSeq::new[EffNode]();
+            for i in 0..effs.len() {
+                match effs.try_get(i) {
+                    Option::Some(eff) => {
+                        if i < keep {
+                            rest.push(eff);
+                        } else {
+                            mine.push(eff);
+                        }
+                    },
+                    Option::None => {},
+                }
+            }
+            effs = rest;
+            let tail = if node.name.len() == 0 {
+                0
+            } else {
+                inc32(sess.ctx.names.intern(in node.name.as_bytes()))
+            };
+            let row = sess.ctx.types.mk_row(in mine, in eff_args, tail);
+            stack.push(sess.ctx.types.row_type(row));
+            continue;
+        }
         let keep = wrapping_sub(stack.len(), node.children);
         let mut children = ChunkSeq::new[u32]();
         let mut rest = ChunkSeq::new[u32]();
@@ -2026,14 +2108,28 @@ fn env_arg_types(inout sess: PactSession, in nodes: ChunkSeq[EnvArg]) -> ChunkSe
                 children.push(u32_at(in stack, i));
             }
         }
+        stack = rest;
+        if node.is_effect {
+            // The arguments are rebased to the row under construction by
+            // `mk_row`: each effect's `a` indexes `eff_args`.
+            let label = if node.label.len() == 0 {
+                0
+            } else {
+                inc32(sess.ctx.names.intern(in node.label.as_bytes()))
+            };
+            let name = sess.ctx.names.intern(in node.name.as_bytes());
+            let start = n32(eff_args.len());
+            eff_args.extend(in children.as_slice());
+            effs.push(EffNode { label: label, name: name, a: start, n: n32(children.len()) });
+            continue;
+        }
         let ty = if node.tuple {
             sess.ctx.types.tuple(in children)
         } else {
             let name = sess.ctx.names.intern(in node.name.as_bytes());
             sess.ctx.types.named(name, in children)
         };
-        rest.push(ty);
-        stack = rest;
+        stack.push(ty);
     }
     stack
 }

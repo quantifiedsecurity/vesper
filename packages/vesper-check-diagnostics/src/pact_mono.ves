@@ -12,8 +12,9 @@
 // other module answers `None`, which declines it as before.
 
 use @vesper/ast::{
-    Ast, ListRef, BoundNode, ConfNode, ExprNode, GenericNode, ImplNode, ItemNode, TraitRefNode,
-    TypeNode, WhereNode, expr_at, list_at, list_len, none, type_at, type_name
+    Ast, ListRef, BoundNode, ConfNode, EffectNode, EffectsNode, ExprNode, GenericNode, ImplNode,
+    ItemNode, TraitRefNode, TypeNode, WhereNode, expr_at, list_at, list_len, none, type_at,
+    type_name
 };
 use @vesper/check-collect::{name_text};
 use @vesper/check-core-typing::exprs::{
@@ -45,11 +46,13 @@ const EX_UNARY: u8 = 10;
 // `TypeNode::kind` of the first pass module's own types.
 const TYPE_NAMED: u8 = 1;
 const TYPE_TUPLE: u8 = 2;
+const TYPE_ROW: u8 = 4;
 
 // The type words (`read_q_types`): a literal (sign, magnitude), a named
 // type, a tuple.
 const TYPE_WORD_LITERAL: u64 = 0;
 const TYPE_WORD_NAMED: u64 = 1;
+const TYPE_WORD_ROW: u64 = 4;
 const TYPE_WORD_TUPLE: u64 = 2;
 
 const NONE32: u32 = 4294967295;
@@ -136,6 +139,43 @@ fn enc_type(inout e: Enc, in types: Types, in names: Names, ty: u32) -> u64 {
         }
         words.push(args.len());
         words.extend(in args.as_slice());
+    } else if node.kind == TyKind::Row {
+        // `read_q_row`: the effects (label word, name, arguments), then the
+        // tail; a label or tail is its name's index + 1, or 0.
+        let row = types.row(node.r2);
+        let mut effects = ChunkSeq::new[u64]();
+        for i in 0..w(row.n) {
+            let eff = types.effect_at(add(w(row.a), i));
+            let mut args = ChunkSeq::new[u64]();
+            for j in 0..w(eff.n) {
+                let arg = enc_type(
+                    inout e,
+                    in types,
+                    in names,
+                    u32_at(in types.items, add(w(eff.a), j))
+                );
+                args.push(arg);
+            }
+            if eff.label == 0 {
+                effects.push(0);
+            } else {
+                let label = enc_symbol(inout e, in names, wrapping_sub(eff.label, 1));
+                effects.push(add(label, 1));
+            }
+            let name = enc_symbol(inout e, in names, eff.name);
+            effects.push(name);
+            effects.push(args.len());
+            effects.extend(in args.as_slice());
+        }
+        words.push(TYPE_WORD_ROW);
+        words.push(w(row.n));
+        words.extend(in effects.as_slice());
+        if row.tail == 0 {
+            words.push(0);
+        } else {
+            let tail = enc_symbol(inout e, in names, wrapping_sub(row.tail, 1));
+            words.push(add(tail, 1));
+        }
     } else {
         e.failed = true;
         return 0;
@@ -168,6 +208,48 @@ fn enc_ast_type(inout e: Enc, in a: Ast, t: u32) -> u64 {
             args.push(arg);
         }
         words.push(TYPE_WORD_TUPLE);
+    } else if n.kind == TYPE_ROW {
+        // As `enc_type`'s rows: the written instances, then the tail.
+        let row = a.effects
+            .get_or(idx_from_raw[EffectsNode](n.a), EffectsNode { instances: 0, tail: none() });
+        let mut effects = ChunkSeq::new[u64]();
+        for i in 0..list_len(in a, row.instances) {
+            let eff = a.effect_nodes.get_or(
+                idx_from_raw[EffectNode](list_at(in a, row.instances, i)),
+                EffectNode { label: none(), name: none(), args: 0 }
+            );
+            let mut eff_args = ChunkSeq::new[u64]();
+            for j in 0..list_len(in a, eff.args) {
+                let arg = enc_ast_type(inout e, in a, list_at(in a, eff.args, j));
+                eff_args.push(arg);
+            }
+            if eff.label == none() {
+                effects.push(0);
+            } else {
+                let label_text = name_text(in a, eff.label);
+                let label = enc_name(inout e, label_text.as_bytes());
+                effects.push(add(label, 1));
+            }
+            let name_text_of = name_text(in a, eff.name);
+            let name = enc_name(inout e, name_text_of.as_bytes());
+            effects.push(name);
+            effects.push(eff_args.len());
+            effects.extend(in eff_args.as_slice());
+        }
+        words.push(TYPE_WORD_ROW);
+        words.push(list_len(in a, row.instances));
+        words.extend(in effects.as_slice());
+        if row.tail == none() {
+            words.push(0);
+        } else {
+            let tail_text = name_text(in a, row.tail);
+            let tail = enc_name(inout e, tail_text.as_bytes());
+            words.push(add(tail, 1));
+        }
+        let at = e.type_count;
+        e.type_count = add(at, 1);
+        e.types.extend(in words.as_slice());
+        return at;
     } else {
         e.failed = true;
         return 0;
@@ -1084,6 +1166,9 @@ fn list_of(inout b: Ast, in items: ChunkSeq[u32]) -> u32 {
 // plan does not spell (literals are defaulted before they reach an instance).
 fn type_into(inout b: Ast, in types: Types, in names: Names, ty: u32) -> u32 {
     let node = types.node(ty);
+    if node.kind == TyKind::Row {
+        return row_into(inout b, in types, in names, node.r2);
+    }
     if node.kind != TyKind::Named && node.kind != TyKind::Tuple {
         return none();
     }
@@ -1101,6 +1186,47 @@ fn type_into(inout b: Ast, in types: Types, in names: Names, ty: u32) -> u32 {
     }
     let name = intern_text(inout b, in names, node.name);
     b.types.alloc(TypeNode { kind: TYPE_NAMED, a: name, b: list, c: 0, d: 0 }).raw()
+}
+
+// The row `row_id` of `types` as a row type node of `b`: its instances (label,
+// effect, arguments) and its tail variable; `none()` for an argument the plan
+// does not spell.
+fn row_into(inout b: Ast, in types: Types, in names: Names, row_id: u32) -> u32 {
+    let row = types.row(row_id);
+    let mut instances = ChunkSeq::new[u32]();
+    for i in 0..w(row.n) {
+        let eff = types.effect_at(add(w(row.a), i));
+        let mut args = ChunkSeq::new[u32]();
+        for j in 0..w(eff.n) {
+            let arg = type_into(
+                inout b,
+                in types,
+                in names,
+                u32_at(in types.items, add(w(eff.a), j))
+            );
+            if arg == none() {
+                return none();
+            }
+            args.push(arg);
+        }
+        let label = if eff.label == 0 {
+            none()
+        } else {
+            intern_text(inout b, in names, wrapping_sub(eff.label, 1))
+        };
+        let name = intern_text(inout b, in names, eff.name);
+        let list = list_of(inout b, in args);
+        instances
+            .push(b.effect_nodes.alloc(EffectNode { label: label, name: name, args: list }).raw());
+    }
+    let list = list_of(inout b, in instances);
+    let tail = if row.tail == 0 {
+        none()
+    } else {
+        intern_text(inout b, in names, wrapping_sub(row.tail, 1))
+    };
+    let effects = b.effects.alloc(EffectsNode { instances: list, tail: tail }).raw();
+    b.types.alloc(TypeNode { kind: TYPE_ROW, a: effects, b: none(), c: none(), d: none() }).raw()
 }
 
 // `plan` over the names and types of `sess` as an `InstancePlan` of `b`.

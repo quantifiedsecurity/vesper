@@ -4,12 +4,15 @@
 // (the first-pass module has no bounds).
 
 use @vesper/ast::{
-    Ast, BoundNode, ConfNode, FnNode, GenericNode, ImplNode, ItemNode, ModelUseNode, TraitRefNode,
-    WhereNode, list_at, list_len, none, type_at, type_name
+    Ast, BoundNode, ConfNode, EffectNode, EffectsNode, FnNode, GenericNode, ImplNode, ItemNode,
+    ModelUseNode, TraitRefNode, WhereNode, list_at, list_len, none, type_at, type_name
 };
 use @vesper/check-collect::{name_text};
 use @vesper/check-data::util::{u32_at, u8_at};
-use @vesper/check-pact::{EnvArg, EnvBound, EnvGeneric, ResolveEnv, env_empty};
+use @vesper/check-pact::{
+    EnvArg, EnvBound, EnvGeneric, ResolveEnv, env_effect_node, env_empty, env_row_node,
+    env_tuple_node, env_type_node
+};
 use @vesper-std/arena::{idx_from_raw};
 use self::pact_ast::{bounded_conformance_of, impl_method_name};
 
@@ -32,6 +35,7 @@ fn spelled(in a: Ast, sym: u32, in text: ChunkSeq[u8]) -> bool {
 // `TypeNode::kind` of a named type and a tuple.
 const TYPE_NAMED: u8 = 1;
 const TYPE_TUPLE: u8 = 2;
+const TYPE_ROW: u8 = 4;
 
 // Appends the post-order nodes of type `t`; false for a type the scope cannot
 // spell (anything but named types and tuples).
@@ -43,11 +47,7 @@ fn push_env_arg(in a: Ast, t: u32, inout args: ChunkSeq[EnvArg]) -> bool {
                 return false;
             }
         }
-        args.push(EnvArg {
-            tuple: false,
-            name: name_text(in a, n.a),
-            children: list_len(in a, n.b)
-        });
+        args.push(env_type_node(name_text(in a, n.a), list_len(in a, n.b)));
         return true;
     }
     if n.kind == TYPE_TUPLE {
@@ -56,7 +56,40 @@ fn push_env_arg(in a: Ast, t: u32, inout args: ChunkSeq[EnvArg]) -> bool {
                 return false;
             }
         }
-        args.push(EnvArg { tuple: true, name: String::new(), children: list_len(in a, n.a) });
+        args.push(env_tuple_node(list_len(in a, n.a)));
+        return true;
+    }
+    if n.kind == TYPE_ROW {
+        // The effects' arguments, each effect, then the row.
+        let row = a.effects
+            .get_or(idx_from_raw[EffectsNode](n.a), EffectsNode { instances: 0, tail: none() });
+        for i in 0..list_len(in a, row.instances) {
+            let eff = a.effect_nodes.get_or(
+                idx_from_raw[EffectNode](list_at(in a, row.instances, i)),
+                EffectNode { label: none(), name: none(), args: 0 }
+            );
+            for j in 0..list_len(in a, eff.args) {
+                if !push_env_arg(in a, list_at(in a, eff.args, j), inout args) {
+                    return false;
+                }
+            }
+            let label = if eff.label == none() {
+                String::new()
+            } else {
+                name_text(in a, eff.label)
+            };
+            args.push(env_effect_node(
+                name_text(in a, eff.name),
+                sink label,
+                list_len(in a, eff.args)
+            ));
+        }
+        let tail = if row.tail == none() {
+            String::new()
+        } else {
+            name_text(in a, row.tail)
+        };
+        args.push(env_row_node(sink tail, list_len(in a, row.instances)));
         return true;
     }
     false

@@ -23,8 +23,8 @@ use @vesper/ast::{
 use @vesper/ast::dump::{dump_ast};
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-collect::{
-    name_is, name_text, needs_other_frontend, needs_other_frontend_with_builtins,
-    needs_other_frontend_with_projections
+    generator_stream_conformance, name_is, name_text, needs_other_frontend,
+    needs_other_frontend_with_builtins, needs_other_frontend_with_projections
 };
 use @vesper/check-data::names::{RECEIVER_IN_MARKER, RECEIVER_INOUT_MARKER, RECEIVER_SINK_MARKER};
 use @vesper/check-data::pack_text;
@@ -118,6 +118,11 @@ pub const GENERATED_PREFIX: Str = "impl$";
 const KEY_ARGS_OPEN: Str = "-0-";
 const KEY_ARGS_SEPARATOR: Str = "-1-";
 const KEY_ARGS_CLOSE: Str = "-2";
+// A row type's key starts `4`, an empty row is `4-0-2`, and a labelled
+// instance is `6-label-effect`.
+const ROW_KEY_TAG: Str = "4";
+const ROW_KEY_EMPTY: Str = "-0-2";
+const LABELLED_EFFECT_KEY_TAG: Str = "6-";
 // Between an inherent impl's type and its method in the method's name.
 const MEMBER_SEPARATOR: Str = "::";
 pub const MODEL_PREFIX: Str = "model$";
@@ -495,18 +500,34 @@ fn clone_effects(inout a: Ast, inout cl: AstCloner, e: u32) -> u32 {
     }
     let n = a.effects
         .get_or(idx_from_raw[EffectsNode](e), EffectsNode { instances: 0, tail: none() });
-    // A row variable is replaced by a row, which this copy does not build.
-    if n.tail != none() && cl.replacement(n.tail) != NO_REWRITE {
-        cl.refused = true;
-        return e;
-    }
     let mut items = ChunkSeq::new[u32]();
     for i in 0..list_len(in a, n.instances) {
         let effect = clone_effect(inout a, inout cl, list_at(in a, n.instances, i));
         items.push(effect);
     }
+    let mut tail = n.tail;
+    // A row variable is replaced by a row: its instances follow the written
+    // ones, and its tail (if any) is the new tail.
+    if n.tail != none() {
+        let at = cl.replacement(n.tail);
+        if at != NO_REWRITE {
+            let replacement = type_at(in a, u32_at(in cl.to, at));
+            if replacement.kind != TYPE_ROW {
+                cl.refused = true;
+                return e;
+            }
+            let row = a.effects.get_or(
+                idx_from_raw[EffectsNode](replacement.a),
+                EffectsNode { instances: 0, tail: none() }
+            );
+            for i in 0..list_len(in a, row.instances) {
+                items.push(list_at(in a, row.instances, i));
+            }
+            tail = row.tail;
+        }
+    }
     let instances = list_new(inout a, in items);
-    a.effects.alloc(EffectsNode { instances: instances, tail: n.tail }).raw()
+    a.effects.alloc(EffectsNode { instances: instances, tail: tail }).raw()
 }
 
 fn clone_effect(inout a: Ast, inout cl: AstCloner, e: u32) -> u32 {
@@ -1022,7 +1043,63 @@ fn push_key_segment(in a: Ast, t: u32, inout r#out: String) -> bool {
         r#out.push_str(in KEY_ARGS_CLOSE);
         return true;
     }
+    if n.kind == TYPE_ROW {
+        return push_row_key_segment(in a, n.a, inout r#out);
+    }
     false
+}
+
+// The key of a row type (`key_segment`'s `Type::Row`): `4-0-` then its
+// instances (a labelled one as `6-label-effect`) and its tail variable,
+// joined as arguments are, then `-2`; an empty row is `4-0-2`.
+fn push_row_key_segment(in a: Ast, effects: u32, inout r#out: String) -> bool {
+    r#out.push_str(in ROW_KEY_TAG);
+    let row = a.effects
+        .get_or(idx_from_raw[EffectsNode](effects), EffectsNode { instances: 0, tail: none() });
+    let count = list_len(in a, row.instances);
+    if count == 0 && row.tail == none() {
+        r#out.push_str(in ROW_KEY_EMPTY);
+        return true;
+    }
+    r#out.push_str(in KEY_ARGS_OPEN);
+    for i in 0..count {
+        if i != 0 {
+            r#out.push_str(in KEY_ARGS_SEPARATOR);
+        }
+        let instance = a.effect_nodes.get_or(
+            idx_from_raw[EffectNode](list_at(in a, row.instances, i)),
+            EffectNode { label: none(), name: none(), args: 0 }
+        );
+        if instance.label != none() {
+            r#out.push_str(in LABELLED_EFFECT_KEY_TAG);
+            let label = text_of(in a, instance.label);
+            r#out.push_str(in label.as_str());
+            r#out.push_str(in "-");
+        }
+        let name = text_of(in a, instance.name);
+        r#out.push_str(in name.as_str());
+        if list_len(in a, instance.args) != 0 {
+            r#out.push_str(in KEY_ARGS_OPEN);
+            for j in 0..list_len(in a, instance.args) {
+                if j != 0 {
+                    r#out.push_str(in KEY_ARGS_SEPARATOR);
+                }
+                if !push_key_segment(in a, list_at(in a, instance.args, j), inout r#out) {
+                    return false;
+                }
+            }
+            r#out.push_str(in KEY_ARGS_CLOSE);
+        }
+    }
+    if row.tail != none() {
+        if count != 0 {
+            r#out.push_str(in KEY_ARGS_SEPARATOR);
+        }
+        let tail = text_of(in a, row.tail);
+        r#out.push_str(in tail.as_str());
+    }
+    r#out.push_str(in KEY_ARGS_CLOSE);
+    true
 }
 
 // The name of the function generated for `method` of the canonical
@@ -1574,7 +1651,7 @@ pub fn pact_pass1_ast(in source: Str, in a: Ast, builtin_from: u64) -> Option[As
         );
         if item.kind == ITEM_TRAIT {
             let t = trait_at(in a, item.node);
-            if !type_generics_only(in a, t.generics) || !assoc_declared_once(in a, t) {
+            if !assoc_declared_once(in a, t) {
                 return Option::None;
             }
             if list_len(in a, t.assoc) != 0 {
@@ -1614,6 +1691,11 @@ pub fn pact_pass1_ast(in source: Str, in a: Ast, builtin_from: u64) -> Option[As
     let mut bounded_kept = ChunkSeq::new[u32]();
     for i in 0..conformances.len() {
         let id = u32_at(in conformances, i);
+        if generator_stream_conformance(in a, id) {
+            // Lowering a generator made it: core typing skips it, and the
+            // bounds of the state's methods carry its where clauses.
+            continue;
+        }
         if plain_conformance(in a, in traits, id) {
             kept.push(id);
         } else if builtins
@@ -2016,16 +2098,6 @@ fn bounded_conformance(in a: Ast, in traits: ChunkSeq[u32], id: u32) -> bool {
         }
     }
     conformance_functions_plain(in a, in traits, id)
-}
-
-// Whether every generic of `list` is a type parameter (no effect row).
-fn type_generics_only(in a: Ast, list: u32) -> bool {
-    for i in 0..list_len(in a, list) {
-        if generic_node_at(in a, list_at(in a, list, i)).row {
-            return false;
-        }
-    }
-    true
 }
 
 fn where_at(in a: Ast, id: u32) -> WhereNode {

@@ -3507,8 +3507,9 @@ fn builtin_trait_fixtures_match_rust_or_decline() {
 }
 
 /// `max`, `sorted` and `hash`: bounds over the builtin traits, a derived
-/// conformance, and the tuples' generic conformances.
-const MIN_BOUNDED_FIXTURES_CERTIFIED: usize = 5;
+/// conformance, and the tuples' generic conformances; `generator_scoped_pair`,
+/// `_rows` and `_shadow`: row generics on traits and scoped capability rows.
+const MIN_BOUNDED_FIXTURES_CERTIFIED: usize = 8;
 
 /// `derive_field`, `derive_nested` and `derive_shape`.
 const MIN_DERIVE_REJECTS_MATCHED: usize = 3;
@@ -4028,4 +4029,128 @@ fn inherent_impl_sources_match_rust_or_decline() {
         "{computed} computed: {:?}",
         tally.declined
     );
+}
+
+const SCOPED_ROW_PRELUDE: &str = "linear effect Offset { fn offset() -> i64; }
+     trait Source[r: eff] { fn value(in self) -> i64 eff [r]; }
+     copy struct Sensor {}
+     copy struct Other {}
+     impl Source[eff [left: Offset]] for Sensor {
+         fn value(in self) -> i64 eff [left: Offset] { left.offset() }
+     }
+     gen fn readings[r: eff, S: mod copy + Source[eff r]](source: S) -> i64 eff [r] {
+         yield source.value();
+     }
+     fn fetch[r: eff, S: mod copy + Source[eff r]](in source: S) -> i64 eff [r] {
+         source.value()
+     }\n";
+
+/// Programs over a trait with a row generic and generator streams. Valid ones
+/// certify; the mutants (an unmet bound, a different row, a wrong `next`
+/// call, a shadowed `Stream`) must never certify against Rust's diagnostics.
+const SCOPED_ROW_BODIES: &[&str] = &[
+    "fn main() -> i64 {
+         handle left: Offset in {
+             let mut a = readings[eff [left: Offset], Sensor](Sensor {});
+             a.next().unwrap_or(0)
+         } with { return x => x, offset(k) => k(1) }
+     }",
+    "fn main() -> i64 {
+         handle left: Offset in {
+             let mut a = readings[eff [left: Offset], Sensor](Sensor {});
+             EffStream::next(inout a).unwrap_or(0)
+         } with { return x => x, offset(k) => k(1) }
+     }",
+    "fn main() -> i64 {
+         handle left: Offset in { fetch[eff [left: Offset], Sensor](in Sensor {}) }
+         with { return x => x, offset(k) => k(1) }
+     }",
+    "fn main() -> i64 {
+         handle left: Offset in {
+             let mut a = readings[eff [left: Offset], Other](Other {});
+             a.next().unwrap_or(0)
+         } with { return x => x, offset(k) => k(1) }
+     }",
+    "fn main() -> i64 {
+         handle left: Offset in { fetch[eff [left: Offset], Other](in Other {}) }
+         with { return x => x, offset(k) => k(1) }
+     }",
+    "fn main() -> i64 {
+         handle right: Offset in {
+             let mut a = readings[eff [right: Offset], Sensor](Sensor {});
+             a.next().unwrap_or(0)
+         } with { return x => x, offset(k) => k(1) }
+     }",
+    "fn main() -> i64 {
+         handle left: Offset in {
+             let mut a = readings[eff [left: Offset], Sensor](Sensor {});
+             EffStream::next(a).unwrap_or(0)
+         } with { return x => x, offset(k) => k(1) }
+     }",
+    "fn main() -> i64 {
+         handle left: Offset in {
+             let a = readings[eff [left: Offset], Sensor](Sensor {});
+             EffStream::next(inout a).unwrap_or(0)
+         } with { return x => x, offset(k) => k(1) }
+     }",
+    "struct Counter { n: i64 }
+     fn main() -> i64 {
+         let mut c = Counter { n: 1 };
+         EffStream::next(inout c).unwrap_or(0)
+     }",
+];
+
+#[test]
+fn scoped_row_programs_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, body) in SCOPED_ROW_BODIES.iter().enumerate() {
+        tally.compare(
+            &format!("scoped row program {i}"),
+            &format!("{SCOPED_ROW_PRELUDE}{body}"),
+        );
+    }
+    tally.compare(
+        "shadowed Stream",
+        &format!(
+            "trait Stream {{ fn next(inout self) -> i64; }}\n{SCOPED_ROW_PRELUDE}{}",
+            SCOPED_ROW_BODIES[0]
+        ),
+    );
+    tally.report("scoped row programs");
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    let computed = tally.matched + tally.declined.get(CERTIFIED).copied().unwrap_or(0);
+    assert!(
+        computed >= MIN_SCOPED_ROW_COMPUTED,
+        "{computed} computed: {:?}",
+        tally.declined
+    );
+}
+
+/// The valid programs of [`SCOPED_ROW_BODIES`] (certified) plus the mutants
+/// that reproduce Rust's rows.
+const MIN_SCOPED_ROW_COMPUTED: usize = 3;
+
+/// Generator programs whose suspension sits inside a `?` operand or whose
+/// effect rows carry labels: Rust accepts them and the chain certifies.
+const GENERATOR_PROGRAMS: &[&str] = &[
+    "tests/fixtures/lean_extract/generator_try.ves",
+    "tests/fixtures/lean_extract/generator_labeled_row.ves",
+];
+
+#[test]
+fn generator_try_and_labeled_row_certify() {
+    for wanted in GENERATOR_PROGRAMS {
+        let source = std::fs::read_to_string(repo().join(wanted))
+            .unwrap_or_else(|e| panic!("{wanted} is not readable: {e}"));
+        assert_eq!(rust(&source).expect(wanted), vec![], "{wanted}");
+        assert_eq!(
+            vesper(&source),
+            Answer::Declined(CERTIFIED.into()),
+            "{wanted}"
+        );
+    }
 }
