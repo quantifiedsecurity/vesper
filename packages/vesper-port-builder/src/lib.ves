@@ -35,7 +35,7 @@ use @vesper-std/env::{arg_bytes, arg_count};
 use @vesper-std/fs::{IoError, write_path};
 use self::steps::{
     EXPORT_IO, OBJECT_BUILT, OBJECT_NO_CALLS, OBJECT_SKIPPED, OBJECT_TRAPPED, export_step,
-    object_step, request_step, request_step_shared
+    object_step, object_step_before_object, object_step_last, request_step, request_step_shared
 };
 
 // The port builder's libraries are optimized builds.
@@ -51,6 +51,12 @@ const ARG_STATUS: u64 = 7;
 const POSITIONAL_ARGS: u64 = 8;
 const FLAG_RUST_TYPES: Str = "--rust-types";
 const FLAG_REQUEST: Str = "--request";
+// Valueless flags: the object step's last phase runs in a process of its
+// own (the harness runs the second with `--object-only` once the first,
+// `--stop-before-object`, reports `OBJECT_PHASES_PENDING`), so the two
+// Stage 2 heaps and the front end's never share one machine's memory.
+const FLAG_STOP_BEFORE_OBJECT: Str = "--stop-before-object";
+const FLAG_OBJECT_ONLY: Str = "--object-only";
 const TAG_EXPORT: Str = "export ";
 const TAG_OBJECT: Str = "object ";
 const NEWLINE: u8 = 10;
@@ -116,6 +122,24 @@ fn park_trapped(in status: Slice[u8], export_reason: u64) -> u64 eff [Ffi[StdFs]
     }
 }
 
+// Writes the final status: the export reason and the object's.
+fn write_report(
+    in status: Slice[u8],
+    export_reason: u64,
+    object_reason: u64
+) -> u64 eff [Ffi[StdFs]] {
+    let mut report: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    status_line(inout report, TAG_EXPORT, export_reason);
+    status_line(inout report, TAG_OBJECT, object_reason);
+    handle Fail[IoError] in {
+        write_path(in status, in report.as_slice());
+        EXIT_OK
+    } with {
+        return v => v,
+        raise(_e, _k) => EXIT_IO,
+    }
+}
+
 pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
     let n = arg_count();
     if n < POSITIONAL_ARGS {
@@ -134,12 +158,22 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
     let mut request: ChunkSeq[u8] = ChunkSeq::new[u8]();
     // Each flag is followed by its value.
     let mut value_next = false;
+    let mut stop_before_object = false;
+    let mut object_only = false;
     for i in POSITIONAL_ARGS..n {
         if value_next {
             value_next = false;
             continue;
         }
         let flag = arg(i);
+        if same(in flag.as_slice(), FLAG_STOP_BEFORE_OBJECT) {
+            stop_before_object = true;
+            continue;
+        }
+        if same(in flag.as_slice(), FLAG_OBJECT_ONLY) {
+            object_only = true;
+            continue;
+        }
         let value_at = wrapping_add(i, 1);
         if value_at >= n {
             return EXIT_USAGE;
@@ -154,6 +188,18 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
             return EXIT_USAGE;
         }
         value_next = true;
+    }
+    if object_only {
+        // The first process left the request, the phase files and the
+        // trapped status behind: run the last phase and report it.
+        if park_trapped(in status.as_slice(), widen_u64(DECLINE_NONE)) != EXIT_OK {
+            return EXIT_IO;
+        }
+        let last = object_step_last(in object.as_slice());
+        if last == EXPORT_IO {
+            return EXIT_IO;
+        }
+        return write_report(in status.as_slice(), widen_u64(DECLINE_NONE), last);
     }
     // Stage 2's self-built heap frees nothing on its own, and two front
     // ends (the export plan's, then the calls input's) do not fit in one
@@ -225,8 +271,6 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
             return EXIT_IO;
         }
     }
-    let mut report: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    status_line(inout report, TAG_EXPORT, export_reason);
     let mut reported = object_reason;
     if object_reason == OBJECT_BUILT {
         // Stage 2's 4 GiB memory can run out in native-lib, which traps the
@@ -235,19 +279,16 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
         if park_trapped(in status.as_slice(), export_reason) != EXIT_OK {
             return EXIT_IO;
         }
-        reported = object_step(in object.as_slice());
+        reported = if stop_before_object {
+            object_step_before_object(in object.as_slice())
+        } else {
+            object_step(in object.as_slice())
+        };
         if reported == EXPORT_IO {
             return EXIT_IO;
         }
     }
     // An `OBJECT_NO_CALLS` object's path holds why no calls input was made
     // (`request_step` wrote it over what was parked).
-    status_line(inout report, TAG_OBJECT, reported);
-    handle Fail[IoError] in {
-        write_path(in status.as_slice(), in report.as_slice());
-        EXIT_OK
-    } with {
-        return v => v,
-        raise(_e, _k) => EXIT_IO,
-    }
+    write_report(in status.as_slice(), export_reason, reported)
 }

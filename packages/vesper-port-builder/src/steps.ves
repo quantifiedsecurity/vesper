@@ -44,6 +44,10 @@ pub const OBJECT_SKIPPED: u64 = 3;
 // @vesper/native-lib or the calls input's front end trapped (Stage 2's
 // memory ran out): the builder's run fails with this status written.
 pub const OBJECT_TRAPPED: u64 = 4;
+// `object_step_before_object` ran every phase but the object's and left their
+// files beside the object: `object_step_last` builds it, in a process of its
+// own (`--stop-before-object` and `--object-only` of the port builder).
+pub const OBJECT_PHASES_PENDING: u64 = 5;
 
 // A step's answer when a file could not be read or written (beyond every
 // `DECLINE_*` and `OBJECT_*`).
@@ -373,16 +377,49 @@ fn answer_span(in answer: ChunkSeq[u8]) -> (bool, u64, u64) {
 }
 
 fn object_step_phased(in object: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
-    let files = PhaseFiles {
+    phased_step(in object, true)
+}
+
+// `object_step`, except that a request run as phases stops before the
+// object's phase: `OBJECT_PHASES_PENDING`, the phases' files left beside the
+// object for `object_step_last`. The Cranelift component's memory grows only
+// in the object phase and the Stage 2 heap's pages stay resident after every
+// phase, so running the object phase in a process of its own peaks near the
+// larger of the two instead of their sum. A request that is not phased
+// builds its object as `object_step` does.
+pub fn object_step_before_object(in object: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
+    if request_needs_phases(in object) {
+        return phased_step(in object, false);
+    }
+    object_step(in object)
+}
+
+// The object from the files `object_step_before_object` left, written over
+// the request at `object` (`OBJECT_BUILT`, `OBJECT_FAILED` or `EXPORT_IO`).
+pub fn object_step_last(in object: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
+    let files = phase_files(in object);
+    let status = phase_object(
+        in object,
+        in files.walk.as_slice(),
+        in files.main.as_slice(),
+        in files.instances.as_slice()
+    );
+    remove_phase_files(in files);
+    status
+}
+
+fn phase_files(in object: Slice[u8]) -> PhaseFiles {
+    PhaseFiles {
         walk: beside(in object, in WALK_SUFFIX),
         inline: beside(in object, in INLINE_SUFFIX),
         words: beside(in object, in WORDS_SUFFIX),
         facts: beside(in object, in FACTS_SUFFIX),
         main: beside(in object, in MAIN_SUFFIX),
         instances: beside(in object, in INSTANCES_SUFFIX),
-    };
-    let mark = stage2_heap_mark();
-    let status = phases_run(in object, in files, mark);
+    }
+}
+
+fn remove_phase_files(in files: PhaseFiles) eff [Ffi[StdFs]] {
     let pending = beside(in files.walk.as_slice(), in PENDING_SUFFIX);
     remove_staged(in pending.as_slice());
     remove_staged(in files.walk.as_slice());
@@ -391,6 +428,18 @@ fn object_step_phased(in object: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[Cranelif
     remove_staged(in files.facts.as_slice());
     remove_staged(in files.main.as_slice());
     remove_staged(in files.instances.as_slice());
+}
+
+// The phases, with the object's too when `with_object`; without it, the
+// files stay for `object_step_last` unless a phase failed.
+fn phased_step(in object: Slice[u8], with_object: bool) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
+    let files = phase_files(in object);
+    let mark = stage2_heap_mark();
+    let status = phases_run(in object, in files, mark, with_object);
+    if !with_object && status == PHASE_DONE {
+        return OBJECT_PHASES_PENDING;
+    }
+    remove_phase_files(in files);
     status
 }
 
@@ -409,7 +458,8 @@ struct PhaseFiles {
 fn phases_run(
     in object: Slice[u8],
     in files: PhaseFiles,
-    mark: u64
+    mark: u64,
+    with_object: bool
 ) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
     let walked = phase_walk(in object, in files.walk.as_slice());
     stage2_heap_reset(mark);
@@ -444,14 +494,15 @@ fn phases_run(
     if hoisted != PHASE_DONE {
         return hoisted;
     }
-    phases_plan(in object, in files, mark)
+    phases_plan(in object, in files, mark, with_object)
 }
 
 // The body planning and the object, from the walk file the hoisting left.
 fn phases_plan(
     in object: Slice[u8],
     in files: PhaseFiles,
-    mark: u64
+    mark: u64,
+    with_object: bool
 ) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
     let (facts, facts_len) = phase_facts(
         in object,
@@ -481,6 +532,9 @@ fn phases_plan(
     stage2_heap_reset(mark);
     if generics != PHASE_DONE {
         return generics;
+    }
+    if !with_object {
+        return PHASE_DONE;
     }
     phase_object(
         in object,

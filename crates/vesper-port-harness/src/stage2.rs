@@ -67,6 +67,13 @@ const TAG_OBJECT: &str = "object";
 /// The object reason of a run that trapped in native-lib
 /// (`OBJECT_TRAPPED` of @vesper/port-builder).
 pub const OBJECT_TRAPPED: u64 = 4;
+/// The object reason of a run that stopped before the object's phase
+/// (`OBJECT_PHASES_PENDING` of @vesper/port-builder): the second process
+/// builds the object.
+const OBJECT_PHASES_PENDING: u64 = 5;
+/// The builder's flags that split the object step across two processes.
+const FLAG_STOP_BEFORE_OBJECT: &str = "--stop-before-object";
+const FLAG_OBJECT_ONLY: &str = "--object-only";
 /// A decline reason of 0: the files were written.
 const BUILT: u64 = 0;
 
@@ -175,27 +182,53 @@ fn run_prepared(r: &Request<'_>, precompiled: bool, package: &Path) -> Result<Ou
     );
     let base = crate::common_ancestor(&dirs);
     let guest = |p: &Path| guest_path(&base, p);
-    let mut command = Command::new(r.wasmtime);
-    command.arg("run");
-    if precompiled {
-        command.args(["-C", "cache=n", "--allow-precompiled"]);
+    let command_with = |flag: &str| -> Result<Command, String> {
+        let mut command = Command::new(r.wasmtime);
+        command.arg("run");
+        if precompiled {
+            command.args(["-C", "cache=n", "--allow-precompiled"]);
+        }
+        command
+            .arg("--dir")
+            .arg(format!("{}::{GUEST_ROOT}", base.display()))
+            .args(["--argv0", "port-builder"])
+            .arg(r.builder)
+            .arg(guest(package)?)
+            .arg(r.library)
+            .arg(r.target);
+        for out in &outputs {
+            command.arg(guest(out)?);
+        }
+        if let Some(types) = r.rust_types {
+            command.args(["--rust-types", types]);
+        }
+        command.arg(flag);
+        Ok(command)
+    };
+    // A request big enough to run as phases builds its object in a second
+    // process: the first one's memory (the front ends' heap) is gone
+    // before the object phase's Cranelift component grows.
+    let first = run_builder(
+        command_with(FLAG_STOP_BEFORE_OBJECT)?,
+        r.wasmtime,
+        &status,
+        &trap,
+    )?;
+    if first.object != OBJECT_PHASES_PENDING {
+        return Ok(first);
     }
-    command
-        .arg("--dir")
-        .arg(format!("{}::{GUEST_ROOT}", base.display()))
-        .args(["--argv0", "port-builder"])
-        .arg(r.builder)
-        .arg(guest(package)?)
-        .arg(r.library)
-        .arg(r.target);
-    for out in &outputs {
-        command.arg(guest(out)?);
-    }
-    if let Some(types) = r.rust_types {
-        command.args(["--rust-types", types]);
-    }
-    let ran = crate::run(&mut command, r.wasmtime);
-    let text = std::fs::read_to_string(&status);
+    run_builder(command_with(FLAG_OBJECT_ONLY)?, r.wasmtime, &status, &trap)
+}
+
+/// Runs one builder process and reads the status it left.
+fn run_builder(
+    mut command: Command,
+    wasmtime: &Path,
+    status: &Path,
+    trap: &Path,
+) -> Result<Outcome, String> {
+    let ran = crate::run(&mut command, wasmtime);
+    let text = std::fs::read_to_string(status);
     match (ran, text) {
         (Ok(()), Ok(text)) => parse_status(&text)
             .ok_or_else(|| format!("{}: malformed status {text:?}", status.display())),
@@ -208,7 +241,7 @@ fn run_prepared(r: &Request<'_>, precompiled: bool, package: &Path) -> Result<Ou
             .inspect(|_| {
                 // Keep why it trapped: a panic in native-lib's Cranelift
                 // component is not Stage 2 running out of memory.
-                let _ = std::fs::write(&trap, trap_reason(&e));
+                let _ = std::fs::write(trap, trap_reason(&e));
             }),
         (Err(e), Err(_)) => Err(e),
     }
