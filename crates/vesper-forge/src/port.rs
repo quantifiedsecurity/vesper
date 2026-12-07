@@ -18,6 +18,7 @@ use crate::registry::{DefId, DefKind, PackageId, Visibility};
 use crate::resolve::{BinderInfo, EmittedOperation, OperationKind, Resolution, ResolvedRef};
 use crate::syntax::{Path, Term};
 use crate::token::{Delim, GeneratedToken, HostToken, Origin, QuoteLimits, TokenKind};
+use crate::typed_quote::TypedLimits;
 
 // Generated and committed, but kept outside src/ so formatters, which
 // check every file under src/, never reflow it (see the porting recipe).
@@ -1220,4 +1221,34 @@ pub(crate) fn quote_checked_add(a: usize, b: usize) -> Option<usize> {
     } else {
         None
     }
+}
+
+pub(crate) fn typed_limits_valid(lim: TypedLimits) -> bool {
+    binding::fg_typed_limits_valid(
+        lim.max_slots as u64,
+        lim.max_input_tokens as u64,
+        lim.max_input_bytes as u64,
+        lim.max_output_tokens as u64,
+        lim.max_output_bytes as u64,
+        lim.max_scope_entries as u64,
+        lim.max_slot_occurrences as u64,
+        lim.max_depth as u64,
+        lim.max_metadata_bytes as u64,
+        lim.max_work as u64,
+    )
+}
+
+const TYPED_BUDGET_EXHAUSTED: u64 = 0;
+
+pub(crate) fn typed_budget_charge_work(remaining: usize, n: usize) -> Option<usize> {
+    let res = binding::fg_typed_budget_charge_work(remaining as u64, n as u64);
+    if res == TYPED_BUDGET_EXHAUSTED {
+        None
+    } else {
+        Some((res - 1) as usize)
+    }
+}
+
+pub(crate) fn typed_budget_metadata_ok(used: usize, n: usize, max_metadata_bytes: usize) -> bool {
+    binding::fg_typed_budget_metadata_ok(used as u64, n as u64, max_metadata_bytes as u64)
 }

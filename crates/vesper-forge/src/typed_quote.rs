@@ -52,7 +52,22 @@ impl TypedLimits {
         max_metadata_bytes: 16 * 1024 * 1024,
         max_work: 128 * 1024 * 1024,
     };
+    #[cfg(vesper_port)]
     pub fn validate(self) -> Result<(), TypedError> {
+        if crate::port::typed_limits_valid(self) {
+            Ok(())
+        } else {
+            Err(TypedError::InvalidLimits)
+        }
+    }
+
+    #[cfg(not(vesper_port))]
+    pub fn validate(self) -> Result<(), TypedError> {
+        self.validate_rust()
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    fn validate_rust(self) -> Result<(), TypedError> {
         let h = Self::HARD;
         for (n, max) in [
             (self.max_slots, h.max_slots),
@@ -127,7 +142,27 @@ impl TypedBudget {
     pub fn remaining_work(&self) -> usize {
         self.remaining
     }
+    #[cfg(vesper_port)]
     pub fn charge_work(&mut self, n: usize) -> Result<(), TypedError> {
+        match crate::port::typed_budget_charge_work(self.remaining, n) {
+            Some(next) => {
+                self.remaining = next;
+                Ok(())
+            }
+            None => {
+                self.remaining = 0;
+                Err(TypedError::Budget("work"))
+            }
+        }
+    }
+
+    #[cfg(not(vesper_port))]
+    pub fn charge_work(&mut self, n: usize) -> Result<(), TypedError> {
+        self.charge_work_rust(n)
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    fn charge_work_rust(&mut self, n: usize) -> Result<(), TypedError> {
         if n > self.remaining {
             self.remaining = 0;
             return Err(TypedError::Budget("work"));
@@ -147,11 +182,21 @@ impl TypedBudget {
         )
     }
     fn metadata(&mut self, n: usize) -> Result<(), TypedError> {
-        let total = add(self.metadata_used, n)?;
-        if total > self.limits.max_metadata_bytes {
+        #[cfg(vesper_port)]
+        let ok = crate::port::typed_budget_metadata_ok(
+            self.metadata_used,
+            n,
+            self.limits.max_metadata_bytes,
+        );
+        #[cfg(not(vesper_port))]
+        let ok = self
+            .metadata_used
+            .checked_add(n)
+            .is_some_and(|total| total <= self.limits.max_metadata_bytes);
+        if !ok {
             return Err(TypedError::Budget("metadata"));
         }
-        self.metadata_used = total;
+        self.metadata_used += n;
         self.charge_work(n)
     }
 }
@@ -1924,4 +1969,101 @@ fn resolution_work(
         })
         .ok_or(TypedError::Budget("work"))?;
     budget.charge_work(cost)
+}
+
+#[cfg(all(test, vesper_port))]
+mod port_tests {
+    use super::*;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    #[test]
+    fn typed_limits_and_budget_match_rust() {
+        assert_eq!(
+            TypedLimits::default().validate().is_ok(),
+            TypedLimits::default().validate_rust().is_ok()
+        );
+        assert_eq!(
+            TypedLimits::HARD.validate().is_ok(),
+            TypedLimits::HARD.validate_rust().is_ok()
+        );
+        let bad_zero = TypedLimits {
+            max_slots: 0,
+            ..TypedLimits::default()
+        };
+        assert_eq!(
+            bad_zero.validate().is_err(),
+            bad_zero.validate_rust().is_err()
+        );
+        let bad_over = TypedLimits {
+            max_work: TypedLimits::HARD.max_work + 1,
+            ..TypedLimits::default()
+        };
+        assert_eq!(
+            bad_over.validate().is_err(),
+            bad_over.validate_rust().is_err()
+        );
+
+        let lim = TypedLimits {
+            max_work: 100,
+            max_metadata_bytes: 50,
+            ..TypedLimits::default()
+        };
+        let mut b_port = TypedBudget::new(lim).unwrap();
+        let mut b_rust = TypedBudget::new(lim).unwrap();
+        for charge in [10, 40, 60] {
+            assert_eq!(
+                b_port.charge_work(charge).is_ok(),
+                b_rust.charge_work_rust(charge).is_ok()
+            );
+            assert_eq!(b_port.remaining(), b_rust.remaining());
+        }
+        let mut bm = TypedBudget::new(lim).unwrap();
+        assert!(bm.metadata(50).is_ok());
+        assert!(bm.metadata(1).is_err());
+    }
+
+    #[test]
+    #[ignore = "ABBA speed benchmark"]
+    fn typed_limits_and_budget_speed() {
+        let lim = TypedLimits::default();
+        const ITERS: usize = 50_000;
+        let run_rust = || {
+            let mut ok = 0u64;
+            let mut b = TypedBudget::new(lim).unwrap();
+            for _ in 0..ITERS {
+                ok += u64::from(lim.validate_rust().is_ok());
+                ok += u64::from(b.charge_work_rust(1).is_ok());
+            }
+            ok
+        };
+        let run_vesper = || {
+            let mut ok = 0u64;
+            let mut b = TypedBudget::new(lim).unwrap();
+            for _ in 0..ITERS {
+                ok += u64::from(lim.validate().is_ok());
+                ok += u64::from(b.charge_work(1).is_ok());
+            }
+            ok
+        };
+        assert_eq!(run_rust(), run_vesper());
+        let t0 = Instant::now();
+        black_box(run_rust());
+        let r0 = t0.elapsed();
+        let t1 = Instant::now();
+        black_box(run_vesper());
+        let v0 = t1.elapsed();
+        let t2 = Instant::now();
+        black_box(run_vesper());
+        let v1 = t2.elapsed();
+        let t3 = Instant::now();
+        black_box(run_rust());
+        let r1 = t3.elapsed();
+        let rust_s = (r0 + r1).as_secs_f64();
+        let vesper_s = (v0 + v1).as_secs_f64();
+        println!(
+            "ABBA typed_limits_and_budget: rust={rust_s:.6}s vesper={vesper_s:.6}s ratio={:.3}x",
+            vesper_s / rust_s
+        );
+    }
 }

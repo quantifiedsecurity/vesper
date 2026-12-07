@@ -37,6 +37,9 @@ unsafe extern "C" {
     fn vesper_forge_fg_registry_visible_from(from_pkg: i64, def_pkg: i64, def_known: i64, from_known: i64, is_dep: i64, vis: i64) -> i64;
     fn vesper_forge_fg_requirements(g: *mut u64, op_kind: i64, op_a: i64, op_b: i64, op_c: i64, op_d: i64) -> i64;
     fn vesper_forge_fg_resolve(w: *mut u64, text: *mut u64, g: *mut u64, gt: *mut u64) -> i64;
+    fn vesper_forge_fg_typed_budget_charge_work(remaining: i64, n: i64) -> i64;
+    fn vesper_forge_fg_typed_budget_metadata_ok(used: i64, n: i64, max_metadata_bytes: i64) -> i64;
+    fn vesper_forge_fg_typed_limits_valid(max_slots: i64, max_input_tokens: i64, max_input_bytes: i64, max_output_tokens: i64, max_output_bytes: i64, max_scope_entries: i64, max_slot_occurrences: i64, max_depth: i64, max_metadata_bytes: i64, max_work: i64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `forge`.
@@ -274,4 +277,31 @@ pub fn fg_resolve(w: &[u64], text: &[u8], g: &[u64], gt: &[u8]) -> Vec<u64> {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(w, |view_w| vesper_port_abi::with_slice(text, |view_text| vesper_port_abi::with_slice(g, |view_g| vesper_port_abi::with_slice(gt, |view_gt| unsafe { vesper_forge_fg_resolve(view_w, view_text, view_g, view_gt) }))));
     unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
+}
+
+/// Calls `fg_typed_budget_charge_work` of the Vesper library `forge` (`vesper_forge_fg_typed_budget_charge_work`).
+pub fn fg_typed_budget_charge_work(remaining: u64, n: u64) -> u64 {
+    // SAFETY: `vesper_forge_fg_typed_budget_charge_work` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_forge_fg_typed_budget_charge_work(remaining as i64, n as i64) };
+    raw as u64
+}
+
+/// Calls `fg_typed_budget_metadata_ok` of the Vesper library `forge` (`vesper_forge_fg_typed_budget_metadata_ok`).
+pub fn fg_typed_budget_metadata_ok(used: u64, n: u64, max_metadata_bytes: u64) -> bool {
+    // SAFETY: `vesper_forge_fg_typed_budget_metadata_ok` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_forge_fg_typed_budget_metadata_ok(used as i64, n as i64, max_metadata_bytes as i64) };
+    raw != 0
+}
+
+/// Calls `fg_typed_limits_valid` of the Vesper library `forge` (`vesper_forge_fg_typed_limits_valid`).
+pub fn fg_typed_limits_valid(max_slots: u64, max_input_tokens: u64, max_input_bytes: u64, max_output_tokens: u64, max_output_bytes: u64, max_scope_entries: u64, max_slot_occurrences: u64, max_depth: u64, max_metadata_bytes: u64, max_work: u64) -> bool {
+    // SAFETY: `vesper_forge_fg_typed_limits_valid` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_forge_fg_typed_limits_valid(max_slots as i64, max_input_tokens as i64, max_input_bytes as i64, max_output_tokens as i64, max_output_bytes as i64, max_scope_entries as i64, max_slot_occurrences as i64, max_depth as i64, max_metadata_bytes as i64, max_work as i64) };
+    raw != 0
 }
