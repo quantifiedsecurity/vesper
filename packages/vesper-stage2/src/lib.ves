@@ -864,10 +864,17 @@ fn lower_dir_with_modules(
         },
     };
     profile_heap(profile, in "assemble_modules");
-    let front = assemble_native_front(in encoded.as_slice(), true, sink foreign);
+    let mut front = assemble_native_front(in encoded.as_slice(), true, sink foreign);
+    // A comparison entry lowers the unoptimized front (a `.vsys` library) with
+    // Rust's shapes as well.
+    front.rust_shape = rust_shape;
     // The lowerings reset the heap, so they answer their error text by
     // value; `err`'s cell was made before the front's mark and survives.
-    if ast_optimize && generated.len() == 0 {
+    // Rust's `compile_foreign` (a library with `.vsys` imports) checks the
+    // module as it is, without the AST optimizer; the comparison with Rust's
+    // calls input follows it.
+    let foreign_as_written = rust_shape && foreign_sources.len() != 0;
+    if ast_optimize && generated.len() == 0 && !foreign_as_written {
         let (optimized, optimize_why) = optimize_library_front_with(
             sink front,
             sink again,
@@ -1044,7 +1051,7 @@ fn optimize_library_front_with(
         foreign: first_foreign,
         scratch: mark,
         encoded: ChunkSeq::new[u8](),
-        rust_shape: false
+        rust_shape: rust_shape
     };
     let (first_lowered, first_why) = check_library_front(sink unmarked);
     let mut first = match first_lowered {
@@ -1225,6 +1232,7 @@ fn lower_assembled_dir(
                 false,
                 Option::None,
                 profile,
+                rust_shape,
                 inout err
             )
         },
@@ -1417,7 +1425,16 @@ fn lower_deferred_shells(
     let mut foreign = foreign_none();
     let mut probe_err = ChunkSeq::new[u8]();
     let mut oracles = ChunkSeq::new[GeneratorOracle]();
-    match front_with_traits(in mods, inout foreign, in "", false, prelude, false, inout probe_err) {
+    match front_with_traits(
+        in mods,
+        inout foreign,
+        in "",
+        false,
+        prelude,
+        false,
+        false,
+        inout probe_err
+    ) {
         Option::Some((ir, names, types, world, _objects)) => {
             let mut tc_err = ChunkSeq::new[u8]();
             let (names, types, world, _rows, _pairs, _bad) = typecheck_ast(
@@ -1530,6 +1547,7 @@ fn front_with_traits(
     specialize_generics: bool,
     prelude: Option[u32],
     profile: bool,
+    rust_shape: bool,
     inout err: ChunkSeq[u8]
 ) -> Option[(IrAst, Names, Types, World, DynOut)] eff [Ffi[StdFs]] {
     // The heap mark before the first pass (0 without Stage 2's heap).
@@ -1583,7 +1601,7 @@ fn front_with_traits(
         sink world1,
         sink empty_inputs(),
         sink tr1,
-        false,
+        rust_shape,
         inout err
     );
     if err.len() != 0 {
@@ -1889,6 +1907,7 @@ fn stage2_lower_entry_impl(
         in entry_name,
         native,
         prelude,
+        false,
         false,
         inout detail
     ) {

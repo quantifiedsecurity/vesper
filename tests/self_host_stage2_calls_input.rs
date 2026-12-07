@@ -102,10 +102,12 @@ const DECLINES: &[&str] = &[
 /// functions (#5908). An annotated array literal's elements take the
 /// annotated kind in Rust too (#2691). Two probe libraries cover the
 /// `let` of a diverging value and `?` on an option (#6307); three more cover
-/// joined tuple literals, enum values and `for` loops. 117 of the 123 match: the other six are `handler_literals` clauses whose header types
-/// Rust's second check (after the AST optimizer that Stage 2's `ast_optimize`
-/// mirrors) keeps as `IntLiteral` (#6307).
-const MIN_SAME_FUNCTIONS: usize = 117;
+/// joined tuple literals, enum values and `for` loops. All 132 match: a
+/// literal handler keeps its literal kind when the optimizer writes the type
+/// on its `let`, its operation clauses unify literals with their other
+/// operands, and the optimizer's first check follows Rust's literal rules too
+/// (#6307).
+const MIN_SAME_FUNCTIONS: usize = 132;
 
 /// The port functions Stage 2 must lower as Rust does today (main's 18872
 /// plus the trait frontend's instances, then stddriver once Stage 2
@@ -138,7 +140,13 @@ const MIN_SAME_FUNCTIONS: usize = 117;
 /// tuple literals, the native emitter's front keeps its own; hidden `for`
 /// bindings are numbered like Rust's; 3 functions still differ (stddriver
 /// vsys branch, one fmt `recover`).
-const MIN_SAME_PORT_FUNCTIONS: usize = 18175;
+///
+/// Raised to 18192 (#6307): the handler and tuple literal rules above reach
+/// the trait first pass and the `.vsys` branch (which Rust checks without the
+/// AST optimizer); one function still differs, stddriver's `start_pipeline`,
+/// whose `loop` break values keep `Infer` type arguments where Rust settles
+/// them.
+const MIN_SAME_PORT_FUNCTIONS: usize = 18192;
 
 /// Set to print the Rust and Stage 2 bodies of each function that differs.
 const SHOW_DIFFS: &str = "VESPER_STAGE2_CALLS_DIFFS";
@@ -429,6 +437,21 @@ const LIBRARIES: &[(&str, &str, &[&str])] = &[
 pub fn width_plain(n: u64) -> (u64, bool) { let (width, unsigned): (u64, bool) = if n == 1 { (8, true) } else { (16, false) }; (width, unsigned) }",
         &["width_of", "width_plain"],
     ),
+    // A literal handler whose `raise` clause is a call with a literal argument
+    // (stddriver's `wrapping_add(1000, widen_u64(e.kind))`).
+    (
+        "handler_call_literal",
+        "pub fn code(d: u64) -> u64 { let failed = handle Fail[RuntimeError] in { let q = 10 / d; 0 } with { return v => v, raise(e, k) => wrapping_add(1000, widen_u64(d)), }; if failed != 0 { wrapping_sub(failed, 1000) } else { 0 } }",
+        &["code"],
+    ),
+    // `character_scalar`'s three-way tuple of mixed kinds.
+    (
+        "tuple_join_widths",
+        "pub fn utf8_shape(first: u8, size: u64) -> u64 { let (width, prefix_mask, min_scalar): (u64, u8, u64) = if first < 0xe0 { (2, 0x1f, 0x80) } else if first < 0xf0 { (3, 0x0f, 0x800) } else { (4, 0x07, 0x10000) }; if width != size { return 0; } wrapping_add(widen_u64(prefix_mask), min_scalar) }
+fn less[T: mod copy](a: T, b: T) -> bool where T: Ord { match a.cmp(b) { Less => true, _ => false } }
+pub fn num_less(x: u64, y: u64) -> bool { less(x, y) }",
+        &["utf8_shape", "num_less"],
+    ),
     (
         "enum_value_sum",
         "pub enum Base: _ { Start = 2147483648, Finish = 4294967295 }
@@ -436,6 +459,18 @@ pub enum Kind: _ { Module = 200, Item = 201 }
 pub fn tag(extra: u32) -> u32 { wrapping_add(Base::Start, Kind::Module) }
 pub fn push_tag(sink ev: ChunkSeq[u32]) -> ChunkSeq[u32] { let mut grown = ev; grown.push(wrapping_add(Base::Start, Kind::Item)); grown }",
         &["tag", "push_tag"],
+    ),
+    // The same sum across modules: `recover` pushes
+    // `wrapping_add(Event::NodeStartBase, NodeKind::Module)` and Rust's
+    // optimizer leaves it unfolded (#6307).
+    (
+        "enum_value_cross",
+        "use self::kinds::{Base, Kind};
+pub fn push_tag(sink ev: ChunkSeq[u32]) -> ChunkSeq[u32] { let mut grown = ev; grown.push(wrapping_add(Base::Start, Kind::Item)); grown }
+//// file: kinds.ves
+pub enum Base: _ { Start = 2147483648, Finish = 4294967295 }
+pub enum Kind: _ { Module = 200, Item = 201 }",
+        &["push_tag"],
     ),
     (
         "for_seq_loops",
@@ -962,7 +997,12 @@ fn compare(
     }
 }
 
-/// A one-file library as a package directory.
+/// A line that starts another module file of a probe library: the name
+/// follows it (`//// file: kinds.ves`).
+const FILE_MARKER: &str = "//// file: ";
+
+/// A small library as a package directory: `src/lib.ves`, then one more
+/// module file per [`FILE_MARKER`] line of `source`.
 fn one_file_package(scratch: &Path, library: &str, source: &str) -> PathBuf {
     let package = scratch.join(format!("pkg-{library}"));
     std::fs::create_dir_all(package.join("src")).unwrap();
@@ -974,7 +1014,20 @@ fn one_file_package(scratch: &Path, library: &str, source: &str) -> PathBuf {
         ),
     )
     .unwrap();
-    std::fs::write(package.join("src/lib.ves"), source).unwrap();
+    let mut files = vec![("lib.ves", String::new())];
+    for line in source.lines() {
+        match line.strip_prefix(FILE_MARKER) {
+            Some(name) => files.push((name.trim(), String::new())),
+            None => {
+                let text = &mut files.last_mut().unwrap().1;
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
+    }
+    for (name, text) in files {
+        std::fs::write(package.join("src").join(name), text).unwrap();
+    }
     package
 }
 
