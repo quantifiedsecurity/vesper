@@ -247,7 +247,7 @@ include!(concat!(env!("OUT_DIR"), "/swap_registry.rs"));
 
 /// The Vesper driver's package assembly (#1986).
 pub(crate) use assemble::{
-    DriverGraph, driver_assembled, driver_assembles, driver_assembly_input, driver_graph,
+    driver_assembled, driver_assembles, driver_assembly_input, driver_graph,
     driver_graph_assembled, driver_load_timer, driver_read_begin, driver_read_fallback,
 };
 /// The Vesper driver's own parse (#1893) reads back through the parse swap.

@@ -356,8 +356,8 @@ pub(crate) fn driver_read_fallback() {
     }
 }
 
-/// The package graph the Vesper driver read (the `Graph` step, the layout
-/// is in src/driver/load.rs): the assembler's input, from which the
+/// The package graph the Vesper driver read (`hd_assembled`'s bytes, the
+/// layout is at `driver_graph`): the assembler's input, from which the
 /// sources come, and the `.vsys` libraries and objects.
 pub(crate) struct DriverGraph {
     input: Vec<u8>,
@@ -399,7 +399,18 @@ impl<'a> Bytes<'a> {
     }
 }
 
-/// The `Graph` step's stream.
+/// The bytes of a package graph the Vesper driver read, a stream of
+/// little-endian `u64`s and texts (the length, then the bytes zero-padded to
+/// eight), the layout of the assembler's input
+/// (packages/vesper-check-names-packages/src/load.ves).
+///
+/// ```text
+/// input length, the assembler's input, n vsys (package,
+///    display, text, n targets (target, display, text)),
+///    n objects (package, display, n files (target or 4, path))
+///    n originals (file, text): the sources of the modules
+///    whose sugar the driver expanded
+/// ```
 pub(crate) fn driver_graph(arg: &[u8]) -> Result<DriverGraph, String> {
     let mut r = Bytes { b: arg, at: 0 };
     let len = r.n()?;
