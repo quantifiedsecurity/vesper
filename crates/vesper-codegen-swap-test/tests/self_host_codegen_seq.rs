@@ -250,10 +250,15 @@ fn missing_runtime() {
     };
     let caught = worlds().iter().take(20).any(|case| {
         let rust = build(&case.world, "main", true);
-        let hooked = codegen_swap::with_hooks(hooks, || build(&case.world, "main", true));
+        // Finishing an object whose runtime functions were declared but never
+        // defined can panic in the object writer instead of returning an
+        // error (seen on the macOS runner); that is the hook being caught too.
+        let hooked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            codegen_swap::with_hooks(hooks, || build(&case.world, "main", true))
+        }));
         match (rust, hooked) {
-            (Ok(r), Ok(h)) => r.object != h.object,
-            (Ok(_), Err(_)) => true,
+            (Ok(r), Ok(Ok(h))) => r.object != h.object,
+            (Ok(_), Ok(Err(_)) | Err(_)) => true,
             _ => false,
         }
     });
