@@ -54,7 +54,7 @@ const DECLINED_TAG: u8 = b'X';
 
 /// The fewest inputs whose every diagnostic matches Rust's, over the whole
 /// corpus (failing files and mutants).
-const MIN_MATCHED: usize = 112;
+const MIN_MATCHED: usize = 119;
 
 /// Whether `CHECK_HARNESS_STRIDE` samples the corpus: the coverage floor
 /// counts the whole corpus.
@@ -3468,8 +3468,8 @@ fn builtin_trait_programs_match_rust_or_decline() {
     );
 }
 
-/// The fixtures that use the builtin traits: the derive rejections match Rust
-/// exactly; the rest decline until bounded generics and monomorphization land.
+/// The fixtures that use the builtin traits: every rejection matches Rust
+/// exactly.
 #[test]
 fn builtin_trait_fixtures_match_rust_or_decline() {
     let _quiet = quiet_panics();
@@ -3511,8 +3511,10 @@ fn builtin_trait_fixtures_match_rust_or_decline() {
 /// `_rows` and `_shadow`: row generics on traits and scoped capability rows.
 const MIN_BOUNDED_FIXTURES_CERTIFIED: usize = 8;
 
-/// `derive_field`, `derive_nested` and `derive_shape`.
-const MIN_DERIVE_REJECTS_MATCHED: usize = 3;
+/// Every fixture of `bounded_generics/reject`: the derive rejections and the
+/// monomorphization errors (E0607 function value and uninferable argument,
+/// E0608 missing bound, conformance or derive, E0615 polymorphic recursion).
+const MIN_DERIVE_REJECTS_MATCHED: usize = 15;
 
 const PARAM_PRELUDE: &str = "linear struct Ticket {}
 struct Point { a: i64 }

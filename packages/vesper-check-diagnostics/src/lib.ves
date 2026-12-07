@@ -61,7 +61,8 @@ use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, TyMode};
 use @vesper/check-data::util::{add, n32, push_decimal, u32_at, u64_at, u8_at, w};
 use @vesper/check-pact::{
-    ST_ERR, ST_OK, declaration_diagnostics, resolve_trait_call, session_is_ok, session_open
+    MonoDiags, ST_ERR, ST_OK, declaration_diagnostics, mono_code_text, resolve_trait_call,
+    session_is_ok, session_open
 };
 use @vesper/check-tensor-types::{TensorDiagnostics, TensorStage, elaborate_module};
 use @vesper/check-tensor-types::elaborate_ast::{Elaborated};
@@ -93,7 +94,9 @@ use self::pact_ast::{
     INSTANCE_INFIX, InstancePlan, Instantiated, NO_BUILTINS, declined_text, instantiate_ast,
     mono_text_of, pact_mono_text, pact_pass1_ast, pact_pass1_text, plan_from_comments, stage_text
 };
-use self::pact_mono::{STAGE_NOT_OK, STAGE_PASS1, STAGE_TYPING, mono_plan_for, mono_plan_traced};
+use self::pact_mono::{
+    STAGE_NOT_OK, STAGE_PASS1, STAGE_TYPING, mono_plan_reported, mono_plan_traced
+};
 use self::projections::{projections_of};
 use self::scopes::{stray_numeric_type, unscoped_generic};
 use self::telemetry::{telemetry_clean};
@@ -1954,19 +1957,6 @@ fn checked_lowered(
     checked_typed(in source, in a, false, in a, false, scan_len, false, inout d)
 }
 
-// The plan monomorphization makes for the first pass module `b` (a copy of
-// it, with room to allocate the type arguments), from core typing's calls.
-// The plan Rust's monomorphization makes for the typed first pass `ck` of `b`
-// (`pact_mono.ves`), over the Pact session of `original`; `None` declines.
-fn mono_plan_of(
-    in ck: Ck,
-    in original: Ast,
-    inout b: Ast,
-    input_types: u64
-) -> Option[InstancePlan] {
-    mono_plan_for(in ck, in original, inout b, input_types)
-}
-
 // The text the second pass's spans index: the source, then each instance's
 // copy of its origin's text at its relocated range (`SpanMap`), gaps blank.
 fn pass2_text(in source: Str, in inst: Instantiated) -> Option[String] {
@@ -2040,6 +2030,35 @@ fn checked_pass2(
     reason
 }
 
+// Monomorphization's errors as the module's diagnostics (Rust's
+// `monomorphize` answers them without a second pass). One whose span is not
+// in the source belongs to a stub or an instance and declines the module.
+fn report_mono_errors(in errors: MonoDiags, source_len: u64, inout d: Diags) -> bool {
+    for i in 0..errors.codes.len() {
+        if u64_at(in errors.span_end, i) > source_len {
+            return false;
+        }
+    }
+    for i in 0..errors.codes.len() {
+        let msg_start = w(u32_at(in errors.msg_start, i));
+        let msg_len = w(u32_at(in errors.msg_len, i));
+        let mut message = ChunkSeq::with_capacity[u8](msg_len);
+        for j in 0..msg_len {
+            message.push(u8_at(in errors.msg_bytes, add(msg_start, j)));
+        }
+        let code = mono_code_text(u8_at(in errors.codes, i));
+        let row = new_diag(
+            inout d,
+            in code.as_bytes(),
+            in message.as_slice(),
+            u64_at(in errors.span_start, i),
+            u64_at(in errors.span_end, i)
+        );
+        d.rows.push(row);
+    }
+    true
+}
+
 // Pass 2 for the module `first` that `ck` typed clean.
 fn pass2_reason(
     in source: Str,
@@ -2051,9 +2070,17 @@ fn pass2_reason(
 ) -> ChunkSeq[u8] {
     let mut scratch = String::new();
     let mut b = ast_clone_in_heap(in first, inout scratch);
-    match mono_plan_of(in ck, in original, inout b, input_types) {
+    let outcome = mono_plan_reported(in ck, in original, inout b, input_types);
+    match outcome.plan {
         Option::Some(plan) => checked_pass2(in source, sink b, in plan, in original, inout d),
-        Option::None => reason_text(in REASON_MONOMORPHIZE),
+        Option::None => {
+            if outcome.errors.codes.len() != 0
+                && report_mono_errors(in outcome.errors, source.len(), inout d)
+            {
+                return ChunkSeq::new[u8]();
+            }
+            reason_text(in REASON_MONOMORPHIZE)
+        },
     }
 }
 
