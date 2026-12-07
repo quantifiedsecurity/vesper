@@ -1,0 +1,947 @@
+// Static SVG renderers of `vesper_doc::visual` (`layout_svg` and
+// `typestate_svg`) in Vesper.
+
+use @vesper/serde::{Doc, Error, Kind, Limits, Token, doc_new, doc_parse};
+use @vesper/serde::index::{next_decoded, tok};
+use self::page::{
+    NO_LIMIT,
+    SERDE_JSON_NESTING,
+    escape_char,
+    escape_string_token,
+    field,
+    put,
+    string_field,
+};
+
+const CACHE_LINE_BYTES: u64 = 64;
+const MAX_LAYOUT_LINES: u64 = 64;
+const MAX_DIAGRAM_BYTES: u64 = 65536;
+const U32_MAX: u64 = 4294967295;
+
+const DIAGRAM_ROW_PX: u64 = 44;
+const DIAGRAM_HEIGHT_PADDING_PX: u64 = 10;
+
+const RULER_BYTE_PX: u64 = 10;
+const RULER_GUTTER_PX: u64 = 30;
+const RULER_WIDTH_PADDING_PX: u64 = 40;
+const RULER_ROW_TOP_PX: u64 = 4;
+const RULER_LINE_LABEL_BASELINE_PX: u64 = 18;
+const FIELD_LABEL_INSET_PX: u64 = 2;
+const FIELD_LABEL_BASELINE_PX: u64 = 12;
+const GLYPH_PX: u64 = 5;
+const MIN_TRUNCATED_LABEL_CHARS: u64 = 2;
+
+const ENDIAN_ZERO_PAD: u64 = 3;
+const ENDIAN_NATIVE: u64 = 0;
+const ENDIAN_LITTLE: u64 = 1;
+const ENDIAN_BIG: u64 = 2;
+
+const FILL_NATIVE: Str = "#d9e2f1";
+const FILL_LITTLE: Str = "#cfe8d4";
+const FILL_BIG: Str = "#f4dcc2";
+const FILL_ZERO_PAD: Str = "#e4e4e4";
+
+const LABEL_NATIVE: Str = "native";
+const LABEL_LITTLE: Str = "le";
+const LABEL_BIG: Str = "be";
+const LABEL_ZERO_PAD: Str = "zero pad";
+
+const TERMINAL_SYM: u64 = 0;
+const PASS_INOUT_STEP: u64 = 1;
+const PASS_TERMINAL_SINK: u64 = 2;
+
+const STATE_BOX_PX: u64 = 200;
+const ARROW_PX: u64 = 260;
+const STATE_MARGIN_PX: u64 = 10;
+const STATE_WIDTH_PADDING_PX: u64 = 20;
+const STATE_TOP_PX: u64 = 8;
+const STATE_TEXT_INSET_PX: u64 = 8;
+const STATE_TEXT_BASELINE_PX: u64 = 18;
+const ARROW_Y_PX: u64 = 20;
+const ARROW_START_GAP_PX: u64 = 14;
+const ARROW_END_GAP_PX: u64 = 4;
+const ARROW_LABEL_X_PX: u64 = 20;
+const ARROW_LABEL_BASELINE_PX: u64 = 13;
+
+const BOX_FILL_TERMINAL: Str = "#e0f2e5";
+const BOX_STROKE_TERMINAL: Str = "#2d7a3e";
+const BOX_RX_TERMINAL: u64 = 14;
+const BOX_FILL_STATE: Str = "#fff4d6";
+const BOX_STROKE_STATE: Str = "#a06b00";
+const BOX_RX_STATE: u64 = 6;
+
+const ASCII_TRUE_T: u8 = 116; // 't'
+const NO_CHAR: u64 = 0x110000;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const ASCII_ZERO_U64: u64 = 48;
+const DECIMAL_RADIX: u64 = 10;
+const MAX_U64_DIGITS: u64 = 20;
+
+const UTF8_1BYTE_LIMIT: u64 = 0x80;
+const UTF8_2BYTE_LIMIT: u64 = 0x800;
+const UTF8_3BYTE_LIMIT: u64 = 0x10000;
+const UTF8_2BYTE_PREFIX: u64 = 0xc0;
+const UTF8_3BYTE_PREFIX: u64 = 0xe0;
+const UTF8_4BYTE_PREFIX: u64 = 0xf0;
+const UTF8_CONT_PREFIX: u64 = 0x80;
+const UTF8_6BIT_MASK: u64 = 0x3f;
+const UTF8_SHIFT_6: u64 = 6;
+const UTF8_SHIFT_12: u64 = 12;
+const UTF8_SHIFT_18: u64 = 18;
+
+const ERR_INVALID_LAYOUT_JSON: Str = "invalid LayoutSvgRequest JSON";
+const ERR_INVALID_VISUALS_JSON: Str = "invalid Visuals JSON";
+
+fn safe_div(num: u64, den: u64) -> u64 {
+    if den == 0 {
+        return 0;
+    }
+    handle Fail[ArithOverflow] in {
+        num / den
+    } with {
+        return v => v,
+        raise(_e, _k) => 0,
+    }
+}
+
+fn safe_mod(num: u64, den: u64) -> u64 {
+    if den == 0 {
+        return 0;
+    }
+    handle Fail[ArithOverflow] in {
+        num % den
+    } with {
+        return v => v,
+        raise(_e, _k) => 0,
+    }
+}
+
+fn div_ceil_u64(num: u64, den: u64) -> u64 {
+    if den == 0 {
+        return 0;
+    }
+    let q = safe_div(num, den);
+    let r = safe_mod(num, den);
+    if r > 0 { wrapping_add(q, 1) } else { q }
+}
+
+fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+fn put_u64(inout o: ChunkSeq[u8], n: u64) {
+    if n == 0 {
+        o.push(ASCII_ZERO);
+        return;
+    }
+    let mut buf: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](MAX_U64_DIGITS);
+    let mut v = n;
+    loop {
+        if v == 0 {
+            break;
+        }
+        let digit = safe_mod(v, DECIMAL_RADIX);
+        buf.push(wrapping_u8(wrapping_add(ASCII_ZERO_U64, digit)));
+        v = safe_div(v, DECIMAL_RADIX);
+    }
+    let mut i = buf.len();
+    loop {
+        if i == 0 {
+            break;
+        }
+        i = wrapping_sub(i, 1);
+        o.push(buf.try_get(i).unwrap_or(ASCII_ZERO));
+    }
+}
+
+fn parse_u64(in json: Slice[u8], t: Token) -> u64 {
+    let mut acc: u64 = 0;
+    let mut i = t.start;
+    loop {
+        if i >= t.end {
+            return acc;
+        }
+        let b = json.try_get(i).unwrap_or(ASCII_ZERO);
+        if b >= ASCII_ZERO && b <= ASCII_NINE {
+            acc = wrapping_add(
+                wrapping_mul(acc, DECIMAL_RADIX),
+                wrapping_u64(wrapping_sub(b, ASCII_ZERO))
+            );
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn parse_bool(in doc: Doc, in json: Slice[u8], idx: u64) -> bool {
+    let t = tok(in doc.tokens, idx);
+    t.kind == Kind::Bool && json.try_get(t.start).unwrap_or(0) == ASCII_TRUE_T
+}
+
+fn push_utf8_char(inout o: ChunkSeq[u8], c: u64) {
+    if c < UTF8_1BYTE_LIMIT {
+        o.push(wrapping_u8(c));
+    } else if c < UTF8_2BYTE_LIMIT {
+        o.push(wrapping_u8(UTF8_2BYTE_PREFIX | (c >> UTF8_SHIFT_6)));
+        o.push(wrapping_u8(UTF8_CONT_PREFIX | (c & UTF8_6BIT_MASK)));
+    } else if c < UTF8_3BYTE_LIMIT {
+        o.push(wrapping_u8(UTF8_3BYTE_PREFIX | (c >> UTF8_SHIFT_12)));
+        o.push(wrapping_u8(UTF8_CONT_PREFIX | ((c >> UTF8_SHIFT_6) & UTF8_6BIT_MASK)));
+        o.push(wrapping_u8(UTF8_CONT_PREFIX | (c & UTF8_6BIT_MASK)));
+    } else {
+        o.push(wrapping_u8(UTF8_4BYTE_PREFIX | (c >> UTF8_SHIFT_18)));
+        o.push(wrapping_u8(UTF8_CONT_PREFIX | ((c >> UTF8_SHIFT_12) & UTF8_6BIT_MASK)));
+        o.push(wrapping_u8(UTF8_CONT_PREFIX | ((c >> UTF8_SHIFT_6) & UTF8_6BIT_MASK)));
+        o.push(wrapping_u8(UTF8_CONT_PREFIX | (c & UTF8_6BIT_MASK)));
+    }
+}
+
+fn put_raw_string_token(inout o: ChunkSeq[u8], in json: Slice[u8], t: Token) {
+    if t.kind != Kind::String {
+        return;
+    }
+    let start = wrapping_add(t.start, 1);
+    let end = wrapping_sub(t.end, 1);
+    if !t.escaped {
+        o.extend(in json[start..end]);
+        return;
+    }
+    let mut p = start;
+    loop {
+        let (c, next) = next_decoded(in json, p, end);
+        if c == NO_CHAR {
+            break;
+        }
+        push_utf8_char(inout o, c);
+        p = next;
+    }
+}
+
+fn count_string_chars(in json: Slice[u8], t: Token) -> u64 {
+    if t.kind != Kind::String {
+        return 0;
+    }
+    let start = wrapping_add(t.start, 1);
+    let end = wrapping_sub(t.end, 1);
+    let mut p = start;
+    let mut count: u64 = 0;
+    loop {
+        let (c, next) = next_decoded(in json, p, end);
+        if c == NO_CHAR {
+            return count;
+        }
+        count = wrapping_add(count, 1);
+        p = next;
+    }
+}
+
+fn escape_first_chars(inout o: ChunkSeq[u8], in json: Slice[u8], t: Token, max_chars: u64) {
+    if t.kind != Kind::String {
+        return;
+    }
+    let start = wrapping_add(t.start, 1);
+    let end = wrapping_sub(t.end, 1);
+    let mut p = start;
+    let mut count: u64 = 0;
+    loop {
+        if count >= max_chars {
+            return;
+        }
+        let (c, next) = next_decoded(in json, p, end);
+        if c == NO_CHAR {
+            return;
+        }
+        escape_char(inout o, c);
+        count = wrapping_add(count, 1);
+        p = next;
+    }
+}
+
+fn collect_symbol_tokens(in doc: Doc, in json: Slice[u8], symbols_idx: u64) -> ChunkSeq[u64] {
+    let mut res: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let names_idx = match field(in doc, in json, symbols_idx, "names") {
+        Some(i) => i,
+        None => return res,
+    };
+    let arr = tok(in doc.tokens, names_idx);
+    if arr.kind != Kind::Array {
+        return res;
+    }
+    let mut cur = wrapping_add(names_idx, 1);
+    loop {
+        if cur >= arr.next {
+            break;
+        }
+        let t = tok(in doc.tokens, cur);
+        res.push(cur);
+        cur = t.next;
+    }
+    res
+}
+
+fn lookup_symbol_token(in symbol_tokens: ChunkSeq[u64], sym_id: u64) -> Option[u64] {
+    if sym_id == 0 {
+        return None;
+    }
+    let idx = wrapping_sub(sym_id, 1);
+    if idx < symbol_tokens.len() {
+        Some(symbol_tokens.try_get(idx).unwrap_or(0))
+    } else {
+        None
+    }
+}
+
+fn endian_fill(tag: u64) -> Str {
+    let clamped = min_u64(tag, ENDIAN_ZERO_PAD);
+    match clamped {
+        ENDIAN_NATIVE => FILL_NATIVE,
+        ENDIAN_LITTLE => FILL_LITTLE,
+        ENDIAN_BIG => FILL_BIG,
+        _ => FILL_ZERO_PAD,
+    }
+}
+
+fn endian_label(tag: u64) -> Str {
+    let clamped = min_u64(tag, ENDIAN_ZERO_PAD);
+    match clamped {
+        ENDIAN_NATIVE => LABEL_NATIVE,
+        ENDIAN_LITTLE => LABEL_LITTLE,
+        ENDIAN_BIG => LABEL_BIG,
+        _ => LABEL_ZERO_PAD,
+    }
+}
+
+fn parse_doc(inout doc: Doc, in json: Slice[u8]) -> bool {
+    let limits = Limits {
+        max_input_bytes: NO_LIMIT,
+        max_depth: SERDE_JSON_NESTING,
+        max_tokens: NO_LIMIT,
+        max_string_bytes: NO_LIMIT,
+        max_total_string_bytes: NO_LIMIT,
+        max_work: NO_LIMIT,
+        max_index_bytes: NO_LIMIT,
+    };
+    handle Fail[Error] in {
+        doc_parse(inout doc, in json, limits);
+        true
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    }
+}
+
+// Render `vesper_doc::visual::layout_svg` from `{ "diagram": LayoutDiagram, "symbols": Symbols }`.
+// Returns `true` with SVG bytes in `out`, or `false` with error message bytes in `out`.
+pub fn render_layout_svg_json(inout r#out: ChunkSeq[u8], in json: Slice[u8]) -> bool {
+    let mut doc = doc_new();
+    if !parse_doc(inout doc, in json) || doc.tokens.len() == 0 {
+        put(inout r#out, ERR_INVALID_LAYOUT_JSON);
+        return false;
+    }
+    let root = tok(in doc.tokens, 0);
+    if root.kind != Kind::Object {
+        put(inout r#out, ERR_INVALID_LAYOUT_JSON);
+        return false;
+    }
+    let diagram_idx = match field(in doc, in json, 0, "diagram") {
+        Some(i) => i,
+        None => {
+            put(inout r#out, ERR_INVALID_LAYOUT_JSON);
+            return false;
+        },
+    };
+    let symbols_idx = match field(in doc, in json, 0, "symbols") {
+        Some(i) => i,
+        None => {
+            put(inout r#out, ERR_INVALID_LAYOUT_JSON);
+            return false;
+        },
+    };
+    let name_tok = match string_field(in doc, in json, diagram_idx, "name") {
+        Some(t) => t,
+        None => {
+            put(inout r#out, ERR_INVALID_LAYOUT_JSON);
+            return false;
+        },
+    };
+    let bytes_idx = match field(in doc, in json, diagram_idx, "bytes") {
+        Some(i) => i,
+        None => {
+            put(inout r#out, ERR_INVALID_LAYOUT_JSON);
+            return false;
+        },
+    };
+    let diagram_bytes = parse_u64(in json, tok(in doc.tokens, bytes_idx));
+    let spans_idx = match field(in doc, in json, diagram_idx, "spans") {
+        Some(i) => i,
+        None => {
+            put(inout r#out, ERR_INVALID_LAYOUT_JSON);
+            return false;
+        },
+    };
+    let spans_arr = tok(in doc.tokens, spans_idx);
+    if spans_arr.kind != Kind::Array {
+        put(inout r#out, ERR_INVALID_LAYOUT_JSON);
+        return false;
+    }
+    let symbol_tokens = collect_symbol_tokens(in doc, in json, symbols_idx);
+
+    let lines = max_u64(div_ceil_u64(diagram_bytes, CACHE_LINE_BYTES), 1);
+    if lines > MAX_LAYOUT_LINES {
+        put_raw_string_token(inout r#out, in json, name_tok);
+        put(inout r#out, ": layout exceeds 64 cache lines");
+        return false;
+    }
+
+    let width = wrapping_add(wrapping_mul(CACHE_LINE_BYTES, RULER_BYTE_PX), RULER_WIDTH_PADDING_PX);
+    let height = wrapping_add(wrapping_mul(lines, DIAGRAM_ROW_PX), DIAGRAM_HEIGHT_PADDING_PX);
+
+    put(inout r#out, "<svg xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" width=\"");
+    put_u64(inout r#out, width);
+    put(inout r#out, "\" height=\"");
+    put_u64(inout r#out, height);
+    put(inout r#out, "\" viewBox=\"0 0 ");
+    put_u64(inout r#out, width);
+    put(inout r#out, " ");
+    put_u64(inout r#out, height);
+    put(inout r#out, "\"><title>");
+    escape_string_token(inout r#out, in json, name_tok);
+    put(inout r#out, " byte layout (");
+    put_u64(inout r#out, diagram_bytes);
+    put(inout r#out, " bytes)</title>");
+
+    let line_bar_width = wrapping_mul(CACHE_LINE_BYTES, RULER_BYTE_PX);
+    let mut line: u64 = 0;
+    loop {
+        if line >= lines {
+            break;
+        }
+        let y = wrapping_add(wrapping_mul(line, DIAGRAM_ROW_PX), RULER_ROW_TOP_PX);
+        put(inout r#out, "<text x=\"0\" y=\"");
+        put_u64(inout r#out, wrapping_add(y, RULER_LINE_LABEL_BASELINE_PX));
+        put(inout r#out, "\" font-size=\"10\">L");
+        put_u64(inout r#out, line);
+        put(inout r#out, "</text><rect x=\"");
+        put_u64(inout r#out, RULER_GUTTER_PX);
+        put(inout r#out, "\" y=\"");
+        put_u64(inout r#out, y);
+        put(inout r#out, "\" width=\"");
+        put_u64(inout r#out, line_bar_width);
+        put(inout r#out, "\" height=\"30\" fill=\"none\" stroke=\"#888\"/>");
+        line = wrapping_add(line, 1);
+    }
+
+    let mut cur = wrapping_add(spans_idx, 1);
+    loop {
+        if cur >= spans_arr.next {
+            break;
+        }
+        let span_tok = tok(in doc.tokens, cur);
+        if span_tok.kind != Kind::Object {
+            put(inout r#out, ERR_INVALID_LAYOUT_JSON);
+            return false;
+        }
+        let byte_offset = match field(in doc, in json, cur, "byte_offset") {
+            Some(i) => parse_u64(in json, tok(in doc.tokens, i)),
+            None => 0,
+        };
+        let byte_width = match field(in doc, in json, cur, "byte_width") {
+            Some(i) => parse_u64(in json, tok(in doc.tokens, i)),
+            None => 0,
+        };
+        let endian_tag = match field(in doc, in json, cur, "endian_tag") {
+            Some(i) => parse_u64(in json, tok(in doc.tokens, i)),
+            None => 0,
+        };
+        let field_sym_id = match field(in doc, in json, cur, "field_sym_id") {
+            Some(i) => parse_u64(in json, tok(in doc.tokens, i)),
+            None => 0,
+        };
+
+        let end = wrapping_add(byte_offset, byte_width);
+        if end > U32_MAX {
+            r#out.clear();
+            put(inout r#out, "span overflow");
+            return false;
+        }
+
+        let sym_tok_idx = lookup_symbol_token(in symbol_tokens, field_sym_id);
+        if end > diagram_bytes {
+            r#out.clear();
+            put_raw_string_token(inout r#out, in json, name_tok);
+            put(inout r#out, ": field ");
+            match sym_tok_idx {
+                Some(ti) => put_raw_string_token(inout r#out, in json, tok(in doc.tokens, ti)),
+                None => put(inout r#out, "?"),
+            }
+            put(inout r#out, " exceeds the layout");
+            return false;
+        }
+
+        let sym_char_count = match sym_tok_idx {
+            Some(ti) => count_string_chars(in json, tok(in doc.tokens, ti)),
+            None => 1,
+        };
+
+        let mut at = byte_offset;
+        loop {
+            if !(at < end || (byte_width == 0 && at == end)) {
+                break;
+            }
+            let cur_line = safe_div(at, CACHE_LINE_BYTES);
+            let next_line_byte = wrapping_mul(wrapping_add(cur_line, 1), CACHE_LINE_BYTES);
+            let piece_end = min_u64(end, next_line_byte);
+            let x = wrapping_add(
+                RULER_GUTTER_PX,
+                wrapping_mul(safe_mod(at, CACHE_LINE_BYTES), RULER_BYTE_PX)
+            );
+            let w = wrapping_mul(wrapping_sub(piece_end, at), RULER_BYTE_PX);
+            let y = wrapping_add(wrapping_mul(cur_line, DIAGRAM_ROW_PX), RULER_ROW_TOP_PX);
+            let fit = safe_div(w, GLYPH_PX);
+
+            put(inout r#out, "<rect x=\"");
+            put_u64(inout r#out, x);
+            put(inout r#out, "\" y=\"");
+            put_u64(inout r#out, y);
+            put(inout r#out, "\" width=\"");
+            put_u64(inout r#out, w);
+            put(inout r#out, "\" height=\"30\" fill=\"");
+            put(inout r#out, endian_fill(endian_tag));
+            put(inout r#out, "\" stroke=\"#333\"><title>");
+            match sym_tok_idx {
+                Some(ti) => escape_string_token(inout r#out, in json, tok(in doc.tokens, ti)),
+                None => put(inout r#out, "?"),
+            }
+            put(inout r#out, " @");
+            put_u64(inout r#out, byte_offset);
+            put(inout r#out, "+");
+            put_u64(inout r#out, byte_width);
+            put(inout r#out, " ");
+            put(inout r#out, endian_label(endian_tag));
+            put(inout r#out, "</title></rect><text x=\"");
+            put_u64(inout r#out, wrapping_add(x, FIELD_LABEL_INSET_PX));
+            put(inout r#out, "\" y=\"");
+            put_u64(inout r#out, wrapping_add(y, FIELD_LABEL_BASELINE_PX));
+            put(inout r#out, "\" font-size=\"9\">");
+
+            if sym_char_count <= fit {
+                match sym_tok_idx {
+                    Some(ti) => escape_string_token(inout r#out, in json, tok(in doc.tokens, ti)),
+                    None => put(inout r#out, "?"),
+                }
+            } else if fit >= MIN_TRUNCATED_LABEL_CHARS {
+                match sym_tok_idx {
+                    Some(ti) => {
+                        escape_first_chars(
+                            inout r#out,
+                            in json,
+                            tok(in doc.tokens, ti),
+                            wrapping_sub(fit, 1)
+                        );
+                    },
+                    None => {},
+                }
+                put(inout r#out, "…");
+            }
+            put(inout r#out, "</text>");
+
+            if piece_end == at {
+                break;
+            }
+            at = piece_end;
+        }
+
+        if r#out.len() > MAX_DIAGRAM_BYTES {
+            r#out.clear();
+            put(inout r#out, "layout diagram byte budget");
+            return false;
+        }
+        cur = span_tok.next;
+    }
+
+    put(inout r#out, "</svg>");
+    true
+}
+
+fn seq_contains(in seq: ChunkSeq[u64], val: u64) -> bool {
+    let mut i: u64 = 0;
+    loop {
+        if i >= seq.len() {
+            return false;
+        }
+        if seq.try_get(i).unwrap_or(0) == val {
+            return true;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn emit_typestate_label(
+    inout r#out: ChunkSeq[u8],
+    in doc: Doc,
+    in json: Slice[u8],
+    in typestates: ChunkSeq[u64],
+    in label_tokens: ChunkSeq[u64],
+    in symbol_tokens: ChunkSeq[u64],
+    sym: u64,
+) {
+    let mut i: u64 = 0;
+    loop {
+        if i >= typestates.len() {
+            break;
+        }
+        if typestates.try_get(i).unwrap_or(0) == sym {
+            if i < label_tokens.len() {
+                let ti = label_tokens.try_get(i).unwrap_or(0);
+                escape_string_token(inout r#out, in json, tok(in doc.tokens, ti));
+                return;
+            }
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    match lookup_symbol_token(in symbol_tokens, sym) {
+        Some(ti) => escape_string_token(inout r#out, in json, tok(in doc.tokens, ti)),
+        None => put(inout r#out, "?"),
+    }
+}
+
+fn put_state_box_open(inout r#out: ChunkSeq[u8], x: u64, y: u64, terminal: bool) {
+    let fill = if terminal {
+        BOX_FILL_TERMINAL
+    } else {
+        BOX_FILL_STATE
+    };
+    let stroke = if terminal {
+        BOX_STROKE_TERMINAL
+    } else {
+        BOX_STROKE_STATE
+    };
+    let rx = if terminal {
+        BOX_RX_TERMINAL
+    } else {
+        BOX_RX_STATE
+    };
+    put(inout r#out, "<rect x=\"");
+    put_u64(inout r#out, x);
+    put(inout r#out, "\" y=\"");
+    put_u64(inout r#out, y);
+    put(inout r#out, "\" width=\"");
+    put_u64(inout r#out, STATE_BOX_PX);
+    put(inout r#out, "\" height=\"28\" rx=\"");
+    put_u64(inout r#out, rx);
+    put(inout r#out, "\" fill=\"");
+    put(inout r#out, fill);
+    put(inout r#out, "\" stroke=\"");
+    put(inout r#out, stroke);
+    put(inout r#out, "\"/><text x=\"");
+    put_u64(inout r#out, wrapping_add(x, STATE_TEXT_INSET_PX));
+    put(inout r#out, "\" y=\"");
+    put_u64(inout r#out, wrapping_add(y, STATE_TEXT_BASELINE_PX));
+    put(inout r#out, "\" font-size=\"11\">");
+}
+
+fn put_state_box_close(inout r#out: ChunkSeq[u8]) {
+    put(inout r#out, "</text>");
+}
+
+// Render `vesper_doc::visual::typestate_svg` from compact JSON of `Visuals`.
+// Returns `true` with SVG bytes in `out`, or `false` with error message bytes in `out`.
+pub fn render_typestate_svg_json(inout r#out: ChunkSeq[u8], in json: Slice[u8]) -> bool {
+    let mut doc = doc_new();
+    if !parse_doc(inout doc, in json) || doc.tokens.len() == 0 {
+        put(inout r#out, ERR_INVALID_VISUALS_JSON);
+        return false;
+    }
+    let root = tok(in doc.tokens, 0);
+    if root.kind != Kind::Object {
+        put(inout r#out, ERR_INVALID_VISUALS_JSON);
+        return false;
+    }
+    let symbols_idx = match field(in doc, in json, 0, "symbols") {
+        Some(i) => i,
+        None => {
+            put(inout r#out, ERR_INVALID_VISUALS_JSON);
+            return false;
+        },
+    };
+    let symbol_tokens = collect_symbol_tokens(in doc, in json, symbols_idx);
+
+    let mut typestates: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    match field(in doc, in json, 0, "typestates") {
+        Some(ts_idx) => {
+            let ts_arr = tok(in doc.tokens, ts_idx);
+            if ts_arr.kind != Kind::Array {
+                put(inout r#out, ERR_INVALID_VISUALS_JSON);
+                return false;
+            }
+            let mut cur = wrapping_add(ts_idx, 1);
+            loop {
+                if cur >= ts_arr.next {
+                    break;
+                }
+                let t = tok(in doc.tokens, cur);
+                typestates.push(parse_u64(in json, t));
+                cur = t.next;
+            }
+        },
+        None => {},
+    }
+
+    let mut label_tokens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    match field(in doc, in json, 0, "typestate_labels") {
+        Some(lbl_idx) => {
+            let lbl_arr = tok(in doc.tokens, lbl_idx);
+            if lbl_arr.kind != Kind::Array {
+                put(inout r#out, ERR_INVALID_VISUALS_JSON);
+                return false;
+            }
+            let mut cur = wrapping_add(lbl_idx, 1);
+            loop {
+                if cur >= lbl_arr.next {
+                    break;
+                }
+                let t = tok(in doc.tokens, cur);
+                label_tokens.push(cur);
+                cur = t.next;
+            }
+        },
+        None => {},
+    }
+
+    let edges_idx = match field(in doc, in json, 0, "typestate_edges") {
+        Some(i) => i,
+        None => {
+            put(inout r#out, ERR_INVALID_VISUALS_JSON);
+            return false;
+        },
+    };
+    let edges_arr = tok(in doc.tokens, edges_idx);
+    if edges_arr.kind != Kind::Array {
+        put(inout r#out, ERR_INVALID_VISUALS_JSON);
+        return false;
+    }
+
+    let mut edge_indices: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut edge_froms: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut ecur = wrapping_add(edges_idx, 1);
+    loop {
+        if ecur >= edges_arr.next {
+            break;
+        }
+        let et = tok(in doc.tokens, ecur);
+        if et.kind != Kind::Object {
+            put(inout r#out, ERR_INVALID_VISUALS_JSON);
+            return false;
+        }
+        let from_sym = match field(in doc, in json, ecur, "from_typestate_sym") {
+            Some(i) => parse_u64(in json, tok(in doc.tokens, i)),
+            None => 0,
+        };
+        edge_indices.push(ecur);
+        edge_froms.push(from_sym);
+        ecur = et.next;
+    }
+
+    let mut dead: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut si: u64 = 0;
+    loop {
+        if si >= typestates.len() {
+            break;
+        }
+        let s = typestates.try_get(si).unwrap_or(0);
+        if !seq_contains(in edge_froms, s) {
+            dead.push(s);
+        }
+        si = wrapping_add(si, 1);
+    }
+
+    let rows = wrapping_add(edge_indices.len(), dead.len());
+    if rows > U32_MAX {
+        put(inout r#out, "row overflow");
+        return false;
+    }
+    let width = wrapping_add(
+        wrapping_add(wrapping_mul(2, STATE_BOX_PX), ARROW_PX),
+        STATE_WIDTH_PADDING_PX
+    );
+    let height = wrapping_add(
+        wrapping_mul(max_u64(rows, 1), DIAGRAM_ROW_PX),
+        DIAGRAM_HEIGHT_PADDING_PX
+    );
+
+    put(inout r#out, "<svg xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" width=\"");
+    put_u64(inout r#out, width);
+    put(inout r#out, "\" height=\"");
+    put_u64(inout r#out, height);
+    put(inout r#out, "\" viewBox=\"0 0 ");
+    put_u64(inout r#out, width);
+    put(inout r#out, " ");
+    put_u64(inout r#out, height);
+    put(
+        inout r#out,
+        "\"><title>Linear obligation state machine</title><defs><marker id=\"arrow\" markerWidth=\"8\" markerHeight=\"8\" refX=\"8\" refY=\"4\" orient=\"auto\"><path d=\"M0,0 L8,4 L0,8 z\"/></marker></defs>"
+    );
+
+    let right_box_x = wrapping_add(wrapping_add(STATE_BOX_PX, ARROW_PX), STATE_MARGIN_PX);
+    let line_x1 = wrapping_add(STATE_BOX_PX, ARROW_START_GAP_PX);
+    let line_x2 = wrapping_add(wrapping_add(STATE_BOX_PX, ARROW_PX), ARROW_END_GAP_PX);
+    let arrow_label_x = wrapping_add(STATE_BOX_PX, ARROW_LABEL_X_PX);
+
+    let mut y = STATE_TOP_PX;
+    let mut ei: u64 = 0;
+    loop {
+        if ei >= edge_indices.len() {
+            break;
+        }
+        let edge_tok_idx = edge_indices.try_get(ei).unwrap_or(0);
+        let from_sym = edge_froms.try_get(ei).unwrap_or(0);
+        if !seq_contains(in typestates, from_sym) {
+            r#out.clear();
+            put(inout r#out, "edge from an unknown state");
+            return false;
+        }
+
+        put_state_box_open(inout r#out, STATE_MARGIN_PX, y, false);
+        emit_typestate_label(
+            inout r#out,
+            in doc,
+            in json,
+            in typestates,
+            in label_tokens,
+            in symbol_tokens,
+            from_sym,
+        );
+        put_state_box_close(inout r#out);
+
+        let to_sym = match field(in doc, in json, edge_tok_idx, "to_typestate_opt") {
+            Some(i) => parse_u64(in json, tok(in doc.tokens, i)),
+            None => 0,
+        };
+        let is_terminal = to_sym == TERMINAL_SYM;
+        if !is_terminal && !seq_contains(in typestates, to_sym) {
+            r#out.clear();
+            put(inout r#out, "edge to an unknown state");
+            return false;
+        }
+
+        put_state_box_open(inout r#out, right_box_x, y, is_terminal);
+        if is_terminal {
+            put(inout r#out, "discharged (terminal)");
+        } else {
+            emit_typestate_label(
+                inout r#out,
+                in doc,
+                in json,
+                in typestates,
+                in label_tokens,
+                in symbol_tokens,
+                to_sym,
+            );
+        }
+        put_state_box_close(inout r#out);
+
+        let method_sym = match field(in doc, in json, edge_tok_idx, "method_sym") {
+            Some(i) => parse_u64(in json, tok(in doc.tokens, i)),
+            None => 0,
+        };
+        let pass_mode_tag = match field(in doc, in json, edge_tok_idx, "pass_mode_tag") {
+            Some(i) => parse_u64(in json, tok(in doc.tokens, i)),
+            None => 0,
+        };
+        let resumption_is_linear = match field(
+            in doc,
+            in json,
+            edge_tok_idx,
+            "resumption_is_linear"
+        ) {
+            Some(i) => parse_bool(in doc, in json, i),
+            None => false,
+        };
+
+        let dash = if pass_mode_tag == PASS_INOUT_STEP {
+            " stroke-dasharray=\"5 3\""
+        } else {
+            ""
+        };
+        let mode = if pass_mode_tag == PASS_INOUT_STEP {
+            "inout step"
+        } else if pass_mode_tag == PASS_TERMINAL_SINK {
+            "sink, discharge"
+        } else {
+            "sink step"
+        };
+
+        let arrow_y = wrapping_add(y, ARROW_Y_PX);
+        put(inout r#out, "<line x1=\"");
+        put_u64(inout r#out, line_x1);
+        put(inout r#out, "\" y1=\"");
+        put_u64(inout r#out, arrow_y);
+        put(inout r#out, "\" x2=\"");
+        put_u64(inout r#out, line_x2);
+        put(inout r#out, "\" y2=\"");
+        put_u64(inout r#out, arrow_y);
+        put(inout r#out, "\" stroke=\"#333\"");
+        put(inout r#out, dash);
+        put(inout r#out, " marker-end=\"url(#arrow)\"/><text x=\"");
+        put_u64(inout r#out, arrow_label_x);
+        put(inout r#out, "\" y=\"");
+        put_u64(inout r#out, wrapping_add(y, ARROW_LABEL_BASELINE_PX));
+        put(inout r#out, "\" font-size=\"10\">");
+        match lookup_symbol_token(in symbol_tokens, method_sym) {
+            Some(ti) => escape_string_token(inout r#out, in json, tok(in doc.tokens, ti)),
+            None => put(inout r#out, "?"),
+        }
+        put(inout r#out, " (");
+        put(inout r#out, mode);
+        put(inout r#out, ")");
+        if resumption_is_linear {
+            put(inout r#out, ", linear resumption");
+        }
+        put(inout r#out, "</text>");
+
+        y = wrapping_add(y, DIAGRAM_ROW_PX);
+        if r#out.len() > MAX_DIAGRAM_BYTES {
+            r#out.clear();
+            put(inout r#out, "typestate diagram byte budget");
+            return false;
+        }
+        ei = wrapping_add(ei, 1);
+    }
+
+    let mut di: u64 = 0;
+    loop {
+        if di >= dead.len() {
+            break;
+        }
+        let sym = dead.try_get(di).unwrap_or(0);
+        put_state_box_open(inout r#out, STATE_MARGIN_PX, y, false);
+        emit_typestate_label(
+            inout r#out,
+            in doc,
+            in json,
+            in typestates,
+            in label_tokens,
+            in symbol_tokens,
+            sym,
+        );
+        put_state_box_close(inout r#out);
+        put(inout r#out, "<text x=\"");
+        put_u64(inout r#out, arrow_label_x);
+        put(inout r#out, "\" y=\"");
+        put_u64(inout r#out, wrapping_add(y, STATE_TEXT_BASELINE_PX));
+        put(
+            inout r#out,
+            "\" font-size=\"10\" fill=\"#b00020\">no public transition: dead end</text>"
+        );
+        y = wrapping_add(y, DIAGRAM_ROW_PX);
+        di = wrapping_add(di, 1);
+    }
+
+    put(inout r#out, "</svg>");
+    true
+}

@@ -47,6 +47,8 @@ struct Port {
     package_impls: WordFunction,
     package_overview: WordFunction,
     codex_badges: WordFunction,
+    layout_svg: WordFunction,
+    typestate_svg: WordFunction,
 }
 
 static PORT: OnceLock<Port> = OnceLock::new();
@@ -72,6 +74,8 @@ fn port() -> &'static Port {
             package_impls: compile("package_impls"),
             package_overview: compile("package_overview"),
             codex_badges: compile("codex_badges"),
+            layout_svg: compile("layout_svg"),
+            typestate_svg: compile("typestate_svg"),
         }
     })
 }
@@ -127,6 +131,12 @@ fn package_overview_fn(request: &[u8]) -> Vec<u8> {
 }
 fn codex_badges_fn(request: &[u8]) -> Vec<u8> {
     call_bytes(&port().codex_badges, request)
+}
+fn layout_svg_fn(request: &[u8]) -> Vec<u8> {
+    call_bytes(&port().layout_svg, request)
+}
+fn typestate_svg_fn(request: &[u8]) -> Vec<u8> {
+    call_bytes(&port().typestate_svg, request)
 }
 
 const TABLE: swap::RenderTable = swap::RenderTable {
@@ -1446,5 +1456,239 @@ fn codex_badges_match_rust() {
         let vesper_bytes = swap::decode(raw).unwrap_or_else(|e| panic!("case {idx}: {e}"));
         let vesper_section = String::from_utf8(vesper_bytes).unwrap();
         assert_eq!(vesper_section, rust_section, "case {idx} diverged");
+    }
+}
+
+#[derive(Serialize)]
+struct LayoutSvgRequest<'a> {
+    diagram: &'a vesper_doc::visual::LayoutDiagram,
+    symbols: &'a vesper_doc::visual::Symbols,
+}
+
+#[test]
+fn layout_svg_matches_rust() {
+    use vesper_doc::visual::{
+        CACHE_LINE_BYTES, ENDIAN_BIG, ENDIAN_LITTLE, ENDIAN_NATIVE, ENDIAN_ZERO_PAD, LayoutDiagram,
+        LayoutSource, Symbols, WireFieldSpan, layout_svg,
+    };
+
+    let mut syms = Symbols::default();
+    let s_hdr = syms.intern("hdr<v1>").unwrap();
+    let s_payload = syms.intern("payload_data_long_name").unwrap();
+    let s_pad = syms.intern("pad").unwrap();
+    let s_uni = syms.intern("αβγδεζηθ").unwrap();
+    let s_zero = syms.intern("zero_width_marker").unwrap();
+
+    let diagrams = [
+        LayoutDiagram {
+            name: "Empty".into(),
+            source: LayoutSource::Native,
+            bytes: 0,
+            alignment: 8,
+            spans: vec![],
+        },
+        LayoutDiagram {
+            name: "Packet<\"Wire\">".into(),
+            source: LayoutSource::Wire,
+            bytes: 128,
+            alignment: 1,
+            spans: vec![
+                WireFieldSpan {
+                    byte_offset: 0,
+                    byte_width: 4,
+                    cache_line_idx: 0,
+                    endian_tag: ENDIAN_NATIVE,
+                    is_hot_tile_col: 0,
+                    field_sym_id: s_hdr,
+                },
+                WireFieldSpan {
+                    byte_offset: 4,
+                    byte_width: 4,
+                    cache_line_idx: 0,
+                    endian_tag: ENDIAN_LITTLE,
+                    is_hot_tile_col: 0,
+                    field_sym_id: s_zero,
+                },
+                WireFieldSpan {
+                    byte_offset: 8,
+                    byte_width: 0,
+                    cache_line_idx: 0,
+                    endian_tag: ENDIAN_ZERO_PAD,
+                    is_hot_tile_col: 0,
+                    field_sym_id: s_pad,
+                },
+                WireFieldSpan {
+                    byte_offset: 56,
+                    byte_width: 24,
+                    cache_line_idx: 0,
+                    endian_tag: ENDIAN_BIG,
+                    is_hot_tile_col: 0,
+                    field_sym_id: s_payload,
+                },
+                WireFieldSpan {
+                    byte_offset: 80,
+                    byte_width: 3,
+                    cache_line_idx: 1,
+                    endian_tag: ENDIAN_LITTLE,
+                    is_hot_tile_col: 0,
+                    field_sym_id: s_uni,
+                },
+                WireFieldSpan {
+                    byte_offset: 83,
+                    byte_width: 2,
+                    cache_line_idx: 1,
+                    endian_tag: ENDIAN_ZERO_PAD,
+                    is_hot_tile_col: 0,
+                    field_sym_id: 999,
+                },
+            ],
+        },
+        // Error: exceeds 64 cache lines
+        LayoutDiagram {
+            name: "TooBig<1>".into(),
+            source: LayoutSource::Native,
+            bytes: CACHE_LINE_BYTES * 64 + 1,
+            alignment: 8,
+            spans: vec![],
+        },
+        // Error: field exceeds layout
+        LayoutDiagram {
+            name: "Overflow".into(),
+            source: LayoutSource::Wire,
+            bytes: 16,
+            alignment: 1,
+            spans: vec![WireFieldSpan {
+                byte_offset: 8,
+                byte_width: 12,
+                cache_line_idx: 0,
+                endian_tag: ENDIAN_BIG,
+                is_hot_tile_col: 0,
+                field_sym_id: s_hdr,
+            }],
+        },
+        // Error: span u32 overflow
+        LayoutDiagram {
+            name: "U32Wrap".into(),
+            source: LayoutSource::Wire,
+            bytes: 16,
+            alignment: 1,
+            spans: vec![WireFieldSpan {
+                byte_offset: u32::MAX - 2,
+                byte_width: 8,
+                cache_line_idx: 0,
+                endian_tag: ENDIAN_NATIVE,
+                is_hot_tile_col: 0,
+                field_sym_id: s_hdr,
+            }],
+        },
+    ];
+
+    port();
+    for (idx, diagram) in diagrams.iter().enumerate() {
+        let rust_res = layout_svg(diagram, &syms);
+        let req = LayoutSvgRequest {
+            diagram,
+            symbols: &syms,
+        };
+        let json = serde_json::to_vec(&req).unwrap();
+        let raw = layout_svg_fn(&json);
+        let vesper_res = swap::decode(raw).map(|b| String::from_utf8(b).unwrap());
+        assert_eq!(vesper_res, rust_res, "layout_svg case {idx} diverged");
+    }
+}
+
+#[test]
+fn typestate_svg_matches_rust() {
+    use vesper_doc::visual::{
+        LinearEdge, PASS_INOUT_STEP, PASS_SINK_STEP, PASS_TERMINAL_SINK, Symbols, Visuals,
+        typestate_svg,
+    };
+
+    let mut syms = Symbols::default();
+    let s_open = syms.intern("Open").unwrap();
+    let s_ready = syms.intern("Ready<T>").unwrap();
+    let s_stalled = syms.intern("Stalled").unwrap();
+    let m_write = syms.intern("write").unwrap();
+    let m_commit = syms.intern("commit&flush").unwrap();
+    let m_upgrade = syms.intern("upgrade").unwrap();
+
+    let visuals_cases = [
+        Visuals::default(),
+        Visuals {
+            symbols: syms.clone(),
+            layouts: vec![],
+            unsupported_layouts: vec![],
+            typestate_edges: vec![
+                LinearEdge {
+                    from_typestate_sym: s_open,
+                    method_sym: m_write,
+                    pass_mode_tag: PASS_INOUT_STEP,
+                    to_typestate_opt: s_ready,
+                    resumption_is_linear: false,
+                },
+                LinearEdge {
+                    from_typestate_sym: s_ready,
+                    method_sym: m_upgrade,
+                    pass_mode_tag: PASS_SINK_STEP,
+                    to_typestate_opt: s_open,
+                    resumption_is_linear: true,
+                },
+                LinearEdge {
+                    from_typestate_sym: s_ready,
+                    method_sym: m_commit,
+                    pass_mode_tag: PASS_TERMINAL_SINK,
+                    to_typestate_opt: 0,
+                    resumption_is_linear: false,
+                },
+                LinearEdge {
+                    from_typestate_sym: s_open,
+                    method_sym: 999,
+                    pass_mode_tag: PASS_TERMINAL_SINK,
+                    to_typestate_opt: 0,
+                    resumption_is_linear: true,
+                },
+            ],
+            typestates: vec![s_open, s_ready, s_stalled],
+            typestate_labels: vec!["Txn@Open".into()],
+        },
+        // Error: edge from unknown state
+        Visuals {
+            symbols: syms.clone(),
+            layouts: vec![],
+            unsupported_layouts: vec![],
+            typestate_edges: vec![LinearEdge {
+                from_typestate_sym: 999,
+                method_sym: m_write,
+                pass_mode_tag: PASS_INOUT_STEP,
+                to_typestate_opt: 0,
+                resumption_is_linear: false,
+            }],
+            typestates: vec![s_open],
+            typestate_labels: vec![],
+        },
+        // Error: edge to unknown state
+        Visuals {
+            symbols: syms,
+            layouts: vec![],
+            unsupported_layouts: vec![],
+            typestate_edges: vec![LinearEdge {
+                from_typestate_sym: s_open,
+                method_sym: m_write,
+                pass_mode_tag: PASS_INOUT_STEP,
+                to_typestate_opt: 888,
+                resumption_is_linear: false,
+            }],
+            typestates: vec![s_open],
+            typestate_labels: vec![],
+        },
+    ];
+
+    port();
+    for (idx, visuals) in visuals_cases.iter().enumerate() {
+        let rust_res = typestate_svg(visuals);
+        let json = serde_json::to_vec(visuals).unwrap();
+        let raw = typestate_svg_fn(&json);
+        let vesper_res = swap::decode(raw).map(|b| String::from_utf8(b).unwrap());
+        assert_eq!(vesper_res, rust_res, "typestate_svg case {idx} diverged");
     }
 }
