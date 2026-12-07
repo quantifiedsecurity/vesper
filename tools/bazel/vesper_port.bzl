@@ -174,8 +174,12 @@ def _package_dir(manifest):
 # remote runs were killed after 12 to 40 minutes, after up to 12 minutes in the
 # executor queue, in four checks at once. It runs in the check's own VM
 # instead (28 GB), and Bazel reserves this much of the VM's local budget for it
-# so the tests beside it keep their share.
-HEAVY_COMPILE_MEMORY_MIB = 12288
+# so the tests beside it keep their share. 14 GiB, not 12: with 12 GiB the
+# 18 GiB budget left room for one 6 GiB self-host test beside the compile, and
+# that pair (the compile at 11 to 12.7 GiB resident, the test over its tag) was
+# Killed in "Self-host differentials" on main (bf869380) and on #6413 and #6417
+# (2026-12-07, #6424). Now the budget holds the compile and nothing tagged 6 GiB.
+HEAVY_COMPILE_MEMORY_MIB = 14336
 HEAVY_COMPILE_CPUS = 1
 NO_REMOTE_EXEC = "no-remote-exec"
 
