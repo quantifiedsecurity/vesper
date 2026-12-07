@@ -1,15 +1,20 @@
 // Anvil helpers from `crates/vesper-test` (`mutant::format_test_case_pin`
 // and `verdict::is_cacheable`) in Vesper.
 
+use @vesper-std/bytes::ascii::NUL;
+use @vesper-std/hash::blake3::{blake3, digest_hex};
 use self::util::{
+    BYTE_BITS,
     Reader,
     STATUS_OK,
+    WORD_BYTES,
     add,
     byte,
     inc,
     push_decimal,
     push_range,
     put_buf,
+    put_text,
     sub,
 };
 
@@ -33,6 +38,9 @@ const MODE_EXPECT_ERROR: u64 = 4;
 const TENTHS_PER_UNIT: u64 = 10;
 const PERCENT_TENTHS: u64 = 1000;
 const ROUND_TWO: u64 = 2;
+
+const VERDICT_KEY_DOMAIN: Str = "vesper.anvil.verdict.v1";
+const U32_BYTES: u64 = 4;
 
 fn is_ascii_ws(b: u8) -> bool {
     b == ASCII_SPACE
@@ -306,5 +314,52 @@ pub fn anvil_suite_human(in input: Slice[u8]) -> ChunkSeq[u64] {
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     r#out.push(STATUS_OK);
     put_buf(inout r#out, in buf);
+    r#out
+}
+
+fn push_u64_le(inout buf: ChunkSeq[u8], v: u64) {
+    for i in 0..WORD_BYTES {
+        let shift = wrapping_u32(wrapping_mul(i, widen_u64(BYTE_BITS)));
+        buf.push(wrapping_u8(wrapping_shr_u64(v, shift)));
+    }
+}
+
+fn push_u32_le(inout buf: ChunkSeq[u8], v: u64) {
+    for i in 0..U32_BYTES {
+        let shift = wrapping_u32(wrapping_mul(i, widen_u64(BYTE_BITS)));
+        buf.push(wrapping_u8(wrapping_shr_u64(v, shift)));
+    }
+}
+
+fn push_len_prefixed(inout buf: ChunkSeq[u8], in input: Slice[u8], start: u64, end: u64) {
+    push_u64_le(inout buf, sub(end, start));
+    push_range(inout buf, in input, start, end);
+}
+
+// `vesper_test::verdict::VerdictKey::cache_key_hex`:
+// Input words: `fn_blake3` text, `sim_seed` word, `target_isa` text, `harness_version` word.
+// Output words: `STATUS_OK`, 64-char lowercase hex digest text.
+pub fn verdict_cache_key_hex(in input: Slice[u8]) -> ChunkSeq[u64] {
+    let mut r = Reader { pos: 0 };
+    let (fn_s, fn_e) = r.text(in input);
+    let sim_seed = r.word(in input);
+    let (isa_s, isa_e) = r.text(in input);
+    let harness_version = r.word(in input);
+
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_str(inout buf, in VERDICT_KEY_DOMAIN);
+    buf.push(NUL);
+    push_len_prefixed(inout buf, in input, fn_s, fn_e);
+    push_u64_le(inout buf, sim_seed);
+    push_len_prefixed(inout buf, in input, isa_s, isa_e);
+    push_u32_le(inout buf, harness_version);
+
+    let mut hex = String::new();
+    digest_hex(blake3(in buf.as_slice()), inout hex);
+
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    r#out.push(STATUS_OK);
+    let hb = hex.as_bytes();
+    put_text(inout r#out, in hb, 0, hb.len());
     r#out
 }

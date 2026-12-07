@@ -62,6 +62,7 @@ struct Runner {
     format_test_case_pin: Entry,
     is_cacheable: Entry,
     anvil_suite_human: Entry,
+    verdict_cache_key_hex: Entry,
     format: u64,
 }
 
@@ -104,6 +105,7 @@ fn runner(optimize: bool) -> Runner {
         format_test_case_pin: entry("format_test_case_pin_str"),
         is_cacheable: entry("is_cacheable_str"),
         anvil_suite_human: entry("anvil_suite_human_str"),
+        verdict_cache_key_hex: entry("verdict_cache_key_hex_str"),
         format,
     }
 }
@@ -1117,5 +1119,46 @@ fn anvil_suite_human_matches_rust() {
         let input = encode_suite(suite);
         let vesper_text = decode_text(&r.anvil_suite_human.words(&input));
         assert_eq!(vesper_text, rust_text, "suite case {idx} diverged");
+    }
+}
+
+#[test]
+fn verdict_cache_key_hex_matches_rust() {
+    use vesper_test::VerdictKey;
+
+    fn decode_text(words: &[u64]) -> String {
+        assert_eq!(words[0], 0, "expected STATUS_OK");
+        let len = words[1] as usize;
+        let nwords = len.div_ceil(8);
+        let mut bytes = Vec::with_capacity(nwords * 8);
+        for &w in &words[2..2 + nwords] {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        bytes.truncate(len);
+        String::from_utf8(bytes).unwrap()
+    }
+
+    let cases = [
+        VerdictKey::new("", 0, ""),
+        VerdictKey::new("abc123", 42, "x86_64"),
+        VerdictKey::new("deadbeef", u64::MAX, "aarch64-apple-darwin"),
+        VerdictKey {
+            fn_blake3: "0123456789abcdef".into(),
+            sim_seed: 999_999_999,
+            target_isa: "wasm32-wasip2".into(),
+            harness_version: 7,
+        },
+    ];
+
+    let r = optimized();
+    for (idx, key) in cases.iter().enumerate() {
+        let rust_hex = key.cache_key_hex();
+        let mut w = words::Words::default();
+        w.text(&key.fn_blake3);
+        w.word(key.sim_seed);
+        w.text(&key.target_isa);
+        w.word(u64::from(key.harness_version));
+        let vesper_hex = decode_text(&r.verdict_cache_key_hex.words(&w.finish()));
+        assert_eq!(vesper_hex, rust_hex, "verdict key case {idx} diverged");
     }
 }
