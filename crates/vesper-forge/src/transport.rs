@@ -21,6 +21,7 @@ use crate::identity::ExpansionId;
 use crate::registry::{DefId, PackageId};
 use crate::token::{Delim, GeneratedToken, HostToken, ReportedSpan, TokenKind};
 
+#[cfg(any(test, not(vesper_port)))]
 fn delim(d: Delimiter) -> Delim {
     match d {
         Delimiter::Paren => Delim::Paren,
@@ -37,7 +38,30 @@ fn undelim(d: Delim) -> Delimiter {
     }
 }
 
+#[cfg(vesper_port)]
 fn kind(k: TKind) -> TokenKind {
+    let code = match k {
+        TKind::Ident => 1,
+        TKind::Punct => 2,
+        TKind::IntLiteral => 3,
+        TKind::StringLiteral => 4,
+        TKind::Open(Delimiter::Paren) => 5,
+        TKind::Open(Delimiter::Bracket) => 6,
+        TKind::Open(Delimiter::Brace) => 7,
+        TKind::Close(Delimiter::Paren) => 8,
+        TKind::Close(Delimiter::Bracket) => 9,
+        TKind::Close(Delimiter::Brace) => 10,
+    };
+    crate::port::transport_kind_from_code(code)
+}
+
+#[cfg(not(vesper_port))]
+fn kind(k: TKind) -> TokenKind {
+    kind_rust(k)
+}
+
+#[cfg(any(test, not(vesper_port)))]
+fn kind_rust(k: TKind) -> TokenKind {
     match k {
         TKind::Ident => TokenKind::Ident,
         TKind::Punct => TokenKind::Punct,
@@ -134,5 +158,29 @@ impl HygieneHost {
             .map(generated_from_transport)
             .collect();
         self.finish_generated(id, generated)
+    }
+}
+
+#[cfg(all(test, vesper_port))]
+mod port_tests {
+    use super::*;
+
+    #[test]
+    fn transport_kind_matches_rust() {
+        let kinds = [
+            TKind::Ident,
+            TKind::Punct,
+            TKind::IntLiteral,
+            TKind::StringLiteral,
+            TKind::Open(Delimiter::Paren),
+            TKind::Open(Delimiter::Bracket),
+            TKind::Open(Delimiter::Brace),
+            TKind::Close(Delimiter::Paren),
+            TKind::Close(Delimiter::Bracket),
+            TKind::Close(Delimiter::Brace),
+        ];
+        for k in kinds {
+            assert_eq!(kind(k), kind_rust(k));
+        }
     }
 }

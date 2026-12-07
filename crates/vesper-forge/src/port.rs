@@ -1252,3 +1252,37 @@ pub(crate) fn typed_budget_charge_work(remaining: usize, n: usize) -> Option<usi
 pub(crate) fn typed_budget_metadata_ok(used: usize, n: usize, max_metadata_bytes: usize) -> bool {
     binding::fg_typed_budget_metadata_ok(used as u64, n as u64, max_metadata_bytes as u64)
 }
+
+const TYPED_PARSE_EXHAUSTED: u64 = 0;
+const TYPED_PARSE_OVERFLOW: u64 = 1;
+const TYPED_PARSE_OK_BASE: u64 = 2;
+
+pub(crate) fn typed_budget_parse(remaining: usize, n: usize) -> Result<usize, bool> {
+    let res = binding::fg_typed_budget_parse(remaining as u64, n as u64, usize::MAX as u64);
+    match res {
+        TYPED_PARSE_EXHAUSTED => Err(true),
+        TYPED_PARSE_OVERFLOW => Err(false),
+        _ => Ok((res - TYPED_PARSE_OK_BASE) as usize),
+    }
+}
+
+#[cfg(feature = "sandbox-transport")]
+const TK_CLOSE_PAREN: u64 = 8;
+#[cfg(feature = "sandbox-transport")]
+const TK_CLOSE_BRACKET: u64 = 9;
+
+#[cfg(feature = "sandbox-transport")]
+pub(crate) fn transport_kind_from_code(k: u64) -> TokenKind {
+    match binding::fg_transport_kind_normalize(k) {
+        TK_IDENT => TokenKind::Ident,
+        TK_PUNCT => TokenKind::Punct,
+        TK_INT => TokenKind::Int,
+        TK_STR => TokenKind::Str,
+        TK_OPEN_PAREN => TokenKind::Open(Delim::Paren),
+        TK_OPEN_BRACKET => TokenKind::Open(Delim::Bracket),
+        TK_OPEN_BRACE => TokenKind::Open(Delim::Brace),
+        TK_CLOSE_PAREN => TokenKind::Close(Delim::Paren),
+        TK_CLOSE_BRACKET => TokenKind::Close(Delim::Bracket),
+        _ => TokenKind::Close(Delim::Brace),
+    }
+}
