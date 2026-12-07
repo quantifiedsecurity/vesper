@@ -1286,3 +1286,31 @@ pub(crate) fn transport_kind_from_code(k: u64) -> TokenKind {
         _ => TokenKind::Close(Delim::Brace),
     }
 }
+
+pub(crate) fn typed_budget_used(max_work: usize, remaining: usize) -> usize {
+    binding::fg_typed_budget_used(max_work as u64, remaining as u64) as usize
+}
+
+pub(crate) fn typed_resolution_tail_work(
+    remaining: usize,
+    tokens_len: usize,
+    parameters: usize,
+    global_dups: usize,
+    local_dups: usize,
+    max_depth: usize,
+) -> Result<usize, bool> {
+    let res = binding::fg_typed_resolution_tail_work(
+        remaining as u64,
+        tokens_len as u64,
+        parameters as u64,
+        global_dups as u64,
+        local_dups as u64,
+        max_depth as u64,
+        usize::MAX as u64,
+    );
+    match res {
+        TYPED_PARSE_EXHAUSTED => Err(true),
+        TYPED_PARSE_OVERFLOW => Err(false),
+        _ => Ok((res - TYPED_PARSE_OK_BASE) as usize),
+    }
+}
