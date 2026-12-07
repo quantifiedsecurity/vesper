@@ -265,6 +265,9 @@ pub struct Tc {
     loop_value: u32,
     // Whether `loop_value` came from a literal `break` value.
     loop_value_lit: bool,
+    // Rust's literal kinds, for a front lowered for Rust's code generator: a
+    // joined tuple's integer literals stay `i64` when the `let` is annotated.
+    rust_literals: bool,
 }
 
 fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: PolicyInputs) -> Tc {
@@ -341,6 +344,7 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         loop_goal: NONE32,
         loop_value: NONE32,
         loop_value_lit: false,
+        rust_literals: false,
     }
 }
 
@@ -4911,8 +4915,20 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             if hint != NONE32 {
                 exp = hint;
             }
+            // Rust checks a joined initializer without the annotation, which
+            // only constrains the binding: the tuple literals of its arms
+            // stay `i64` (`let (w, u): (u64, bool) = if c { (8, true) } else
+            // { (16, false) }`); the native emitter reads the annotated kinds.
+            let tuple_join = tc.rust_literals
+                && is_let != 0
+                && annotated
+                && is_join(in a, val)
+                && tc.types.kind(exp) == TyKind::Tuple
+                && a.ex(val).kind != X_TUPLE;
             let mut vt = if base {
                 base_ty
+            } else if tuple_join {
+                check_owned_expr(inout tc, in a, val, tc.infer_ty)
             } else {
                 check_owned_expr(inout tc, in a, val, exp)
             };
@@ -4973,6 +4989,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 let join = is_join(in a, val);
                 if tc.types.kind(exp) != TyKind::Infer
                     && vt != exp
+                    && !tuple_join
                     && (join || a.ex(val).kind == X_TUPLE)
                 {
                     constrain_literals(inout tc, in a, val, exp);
@@ -6649,6 +6666,7 @@ fn dummy_tc(k: Known) -> Tc {
         loop_goal: NONE32,
         loop_value: NONE32,
         loop_value_lit: false,
+        rust_literals: false,
     }
 }
 
@@ -6881,6 +6899,7 @@ fn copy_checked_rows(
         loop_goal: tc_loop_goal,
         loop_value: tc_loop_value,
         loop_value_lit: tc_loop_value_lit,
+        rust_literals: tc_rust_literals,
     } = old_tc;
     let mut tc_trait_calls = tc_trait_calls_in;
     let mut tc_spans = tc_spans_in;
@@ -6999,6 +7018,7 @@ fn copy_checked_rows(
         loop_goal: tc_loop_goal,
         loop_value: tc_loop_value,
         loop_value_lit: tc_loop_value_lit,
+        rust_literals: tc_rust_literals,
     }
 }
 
@@ -7008,6 +7028,7 @@ pub fn typecheck_ast(
     sink types: Types,
     sink world: World,
     sink sugar: PolicyInputs,
+    rust_literals: bool,
     inout region_errors: ChunkSeq[u8]
 ) -> (Names, Types, World, ChunkSeq[CallRow], ChunkSeq[Pair], Option[PolicyFailure]) {
     let (n, t, wd, calls, pairs, violation, _tcalls, _tr) = typecheck_ast_traits(
@@ -7017,6 +7038,7 @@ pub fn typecheck_ast(
         sink world,
         sink sugar,
         sink trait_info_new(false),
+        rust_literals,
         inout region_errors
     );
     (n, t, wd, calls, pairs, violation)
@@ -7054,6 +7076,7 @@ pub fn typecheck_ast_traits(
     sink world: World,
     sink sugar: PolicyInputs,
     sink tr: TraitInfo,
+    rust_literals: bool,
     inout region_errors: ChunkSeq[u8]
 ) -> (
     Names,
@@ -7067,6 +7090,7 @@ pub fn typecheck_ast_traits(
 ) {
     check_handler_groups(in a, inout region_errors);
     let mut tc = tc_new(sink names, sink types, sink world, sink sugar);
+    tc.rust_literals = rust_literals;
     check_constant_initializers(inout tc, in a, inout region_errors);
     if a.projs.len() != 0 {
         // Keep the fixed bitmap in the permanent arena while calls are checked.

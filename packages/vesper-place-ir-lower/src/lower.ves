@@ -65,7 +65,12 @@ const AS_SLICE_LABEL: Str = "AsSlice";
 const AS_SLICE_METHOD: Str = "as_slice";
 // The hidden `let $for{n}_seq = iterable` Rust binds before a `for`; its slot sorts among the
 // `$slot` locals.
-const HIDDEN_SEQ_SUFFIX: Str = "_$for_seq";
+const HIDDEN_SEQ_SUFFIX: Str = "_seq";
+const HIDDEN_INDEX_SUFFIX: Str = "_i";
+const HIDDEN_ELEMENT_SUFFIX: Str = "_x";
+// The first number of a hidden `$for{k}` binding: Rust numbers them from the
+// module's last span, which the calls-input comparison reads by order.
+const HIDDEN_FOR_BASE: u64 = 4611686018427387904;
 // The pass of an `Arg` that is not a whole view (no real pass has this value).
 const NO_VIEW_PASS: u8 = 255;
 const TRY_GET_METHOD: Str = "try_get";
@@ -330,6 +335,9 @@ pub struct L {
     native_effect_row_limit: u64,
     verification_region_labels: ChunkSeq[u32],
     expand_effect_tries: bool,
+    // The number of the next hidden `$for{k}` loop binding; it counts up from
+    // `HIDDEN_FOR_BASE` as Rust's counts up from the module's last span.
+    hidden_for: u64,
     explicit_match_fallthrough: bool,
     scalar_resumes: ChunkSeq[ActiveResume],
     scalar_aborts: ChunkSeq[ActiveAbort],
@@ -445,6 +453,7 @@ pub fn l_new(sink ctx: Ctx, sink ast: Ast) -> L {
         native_effect_row_limit: 0,
         verification_region_labels: ChunkSeq::new[u32](),
         expand_effect_tries: false,
+        hidden_for: HIDDEN_FOR_BASE,
         explicit_match_fallthrough: false,
         scalar_resumes: ChunkSeq::new[ActiveResume](),
         scalar_aborts: ChunkSeq::new[ActiveAbort](),
@@ -982,6 +991,21 @@ fn emit_pool_args(
 }
 
 // ----- patterns -------------------------------------------------------------------
+
+// `$for{k}{suffix}`, a hidden binding of the `k`th rewritten loop.
+fn hidden_for_name(inout l: L, k: u64, in suffix: Str) -> u32 {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.extend(in "$for".as_bytes());
+    push_decimal(inout bytes, k);
+    bytes.extend(in suffix.as_bytes());
+    intern_bytes(inout l, in bytes)
+}
+
+fn next_hidden_for(inout l: L) -> u64 {
+    let k = l.hidden_for;
+    l.hidden_for = inc(k);
+    k
+}
 
 fn slot_name(inout l: L, in prefix: Str, number: u32, src: u32, in suffix: Str) -> u32 {
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -3174,6 +3198,7 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
         l.skip = true;
         return unit(inout l, ex.s0, ex.s1);
     };
+    let hidden = next_hidden_for(inout l);
     let elem_ty = default_type(inout l.ctx.types, l.ctx.types.arg(iter_ty, 0));
     // An array of string literals is not built: the Rust checker selects
     // the element by `match` on the loop index (`Plan::StaticText`), over an
@@ -3197,7 +3222,8 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
     } else {
         let value = expr(inout l, ex.b);
         let seq_id = fresh(inout l);
-        let slot = slot_name(inout l, "$slot", seq_id, NONE32, HIDDEN_SEQ_SUFFIX);
+        let hidden_seq = hidden_for_name(inout l, hidden, HIDDEN_SEQ_SUFFIX);
+        let slot = slot_name(inout l, "$slot", seq_id, hidden_seq, "");
         set_local(inout l, slot, iter_ty);
         bind_slot(inout l, slot, value, pos, pos, unit_ty);
         slot
@@ -3252,14 +3278,26 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
     if copy_sequence || lend {
         let mark = l.alias_trail.len();
         begin_for_body(inout l, exit);
-        checked_for_element(inout l, ex, iter, seq_slot, iter_ty, elem_ty, at, index_ty, lend);
+        checked_for_element(
+            inout l,
+            ex,
+            iter,
+            seq_slot,
+            iter_ty,
+            elem_ty,
+            at,
+            index_ty,
+            lend,
+            hidden
+        );
         finish_for_body(inout l, mark);
         let latch = new_block(inout l);
         jump(inout l, l.cur_block, latch, NONE32);
         l.cur_block = latch;
     } else if static_text {
         let loop_id = fresh(inout l);
-        let loop_index = slot_name(inout l, "$slot", loop_id, NONE32, "_$for_i");
+        let hidden_index = hidden_for_name(inout l, hidden, HIDDEN_INDEX_SUFFIX);
+        let loop_index = slot_name(inout l, "$slot", loop_id, hidden_index, "");
         set_local(inout l, loop_index, index_ty);
         bind_slot(inout l, loop_index, at, pos, pos, unit_ty);
         let text = select_static_text(inout l, iter, at, elem_ty, pos);
@@ -3274,7 +3312,8 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
         // to the loop variable and read again by the element read, the body
         // block ends in the block's unit, and the step follows in a latch.
         let loop_id = fresh(inout l);
-        let loop_index = slot_name(inout l, "$slot", loop_id, NONE32, "_$for_i");
+        let hidden_index = hidden_for_name(inout l, hidden, HIDDEN_INDEX_SUFFIX);
+        let loop_index = slot_name(inout l, "$slot", loop_id, hidden_index, "");
         set_local(inout l, loop_index, index_ty);
         bind_slot(inout l, loop_index, at, pos, pos, unit_ty);
         let base = read_slot(inout l, seq_slot, pos, iter_ty);
@@ -3370,12 +3409,14 @@ fn checked_for_element(
     elem_ty: u32,
     at: u32,
     index_ty: u32,
-    lend: bool
+    lend: bool,
+    hidden: u64
 ) {
     let pos = iter.s0;
     let unit_ty = l.ctx.types.unit;
     let id = fresh(inout l);
-    let local = slot_name(inout l, "$slot", id, NONE32, "_$for_i");
+    let hidden_index = hidden_for_name(inout l, hidden, HIDDEN_INDEX_SUFFIX);
+    let local = slot_name(inout l, "$slot", id, hidden_index, "");
     set_local(inout l, local, index_ty);
     bind_slot(inout l, local, at, pos, pos, unit_ty);
     let mut args: ChunkSeq[Arg] = ChunkSeq::new[Arg]();
@@ -3396,7 +3437,7 @@ fn checked_for_element(
     let none_arm = new_block(inout l);
     let some = intern(inout l.ctx, "Option::Some");
     let field = intern(inout l.ctx, "0");
-    let payload_name = intern(inout l.ctx, "$for_x");
+    let payload_name = hidden_for_name(inout l, hidden, HIDDEN_ELEMENT_SUFFIX);
     let match_at = l.operands.len();
     put(inout l, w(item), Tag::Value);
     put(inout l, OPTION_MATCH_ARMS, Tag::Raw);
@@ -6744,6 +6785,7 @@ fn dummy_low() -> L {
         native_effect_row_limit: 0,
         verification_region_labels: ChunkSeq::new[u32](),
         expand_effect_tries: false,
+        hidden_for: HIDDEN_FOR_BASE,
         explicit_match_fallthrough: false,
         scalar_resumes: ChunkSeq::new[ActiveResume](),
         scalar_aborts: ChunkSeq::new[ActiveAbort](),
@@ -6825,6 +6867,7 @@ fn rebuild_low(
         native_effect_row_limit,
         verification_region_labels: _verification_region_labels,
         expand_effect_tries,
+        hidden_for,
         explicit_match_fallthrough,
         scalar_resumes: _scalar_resumes,
         scalar_aborts: _scalar_aborts,
@@ -6909,6 +6952,7 @@ fn rebuild_low(
         native_effect_row_limit: native_effect_row_limit,
         verification_region_labels: ChunkSeq::new[u32](),
         expand_effect_tries: expand_effect_tries,
+        hidden_for: hidden_for,
         explicit_match_fallthrough: explicit_match_fallthrough,
         scalar_resumes: ChunkSeq::new[ActiveResume](),
         scalar_aborts: ChunkSeq::new[ActiveAbort](),

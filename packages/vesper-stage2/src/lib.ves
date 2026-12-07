@@ -127,6 +127,7 @@ pub fn sugar_policy_exports_valid(
         sink types,
         sink world,
         sink sugar,
+        false,
         inout region_errors
     );
     !has_failure(violation) && region_errors.len() == 0
@@ -675,6 +676,7 @@ pub fn stage2_lower_dir_with(
         false,
         false,
         true,
+        false,
         inout err
     )
 }
@@ -689,6 +691,7 @@ pub fn stage2_lower_dir_with_discovery(
     ast_optimize: bool,
     profile: bool,
     scalar_handlers: bool,
+    rust_shape: bool,
     inout err: ChunkSeq[u8]
 ) -> Option[Lowered] eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
@@ -702,6 +705,7 @@ pub fn stage2_lower_dir_with_discovery(
         ast_optimize,
         profile,
         scalar_handlers,
+        rust_shape,
         inout err
     )
 }
@@ -726,6 +730,7 @@ pub fn stage2_lower_dir_with_codegen(
         false,
         false,
         true,
+        false,
         inout err
     )
 }
@@ -815,6 +820,7 @@ fn lower_dir_with_modules(
     ast_optimize: bool,
     profile: bool,
     scalar_handlers: bool,
+    rust_shape: bool,
     inout err: ChunkSeq[u8]
 ) -> Option[Lowered] eff [Ffi[StdFs]] {
     profile_heap(profile, in "read_foreign_declarations");
@@ -862,7 +868,11 @@ fn lower_dir_with_modules(
     // The lowerings reset the heap, so they answer their error text by
     // value; `err`'s cell was made before the front's mark and survives.
     if ast_optimize && generated.len() == 0 {
-        let (optimized, optimize_why) = optimize_library_front_with(sink front, sink again);
+        let (optimized, optimize_why) = optimize_library_front_with(
+            sink front,
+            sink again,
+            rust_shape
+        );
         return match optimized {
             Option::Some(f) => {
                 let (lowered, why) = stage2_lower_library_front(sink f, true);
@@ -896,6 +906,11 @@ pub struct LibraryFront {
     // The graph's bytes, to assemble the modules again for the AST
     // optimizer's second pass (`optimize_library_front`).
     encoded: ChunkSeq[u8],
+    // Set by the calls input's AST-optimized front: that front is lowered for
+    // Rust's code generator, so it keeps Rust's shapes where the native
+    // emitter's differ (`Try` rows of an effect, joined tuple literals). The
+    // native object build (`optimize_library_front`) leaves it off.
+    rust_shape: bool,
 }
 
 pub fn assemble_library_front(in encoded: Slice[u8], retain: bool) -> LibraryFront {
@@ -939,7 +954,8 @@ fn assemble_native_front(
         declarations: Option::None,
         foreign: foreign,
         scratch: scratch,
-        encoded: kept
+        encoded: kept,
+        rust_shape: false
     }
 }
 
@@ -995,14 +1011,17 @@ fn check_library_front(
 pub fn optimize_library_front(
     sink front: LibraryFront
 ) -> (Option[LibraryFront], ChunkSeq[u8]) eff [Ffi[StdFs]] {
-    optimize_library_front_with(sink front, Option::None)
+    optimize_library_front_with(sink front, Option::None, false)
 }
 
 // `optimize_library_front` with an untouched copy of the front's import
-// table (made below the front's mark) for the second lowering.
+// table (made below the front's mark) for the second lowering. `rust_shape`
+// marks the answer for Rust's code generator (the calls input); the native
+// object build keeps the native emitter's shapes.
 fn optimize_library_front_with(
     sink front: LibraryFront,
-    sink again: Option[Foreign]
+    sink again: Option[Foreign],
+    rust_shape: bool
 ) -> (Option[LibraryFront], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let shared = has_declarations(in front);
     let retain = front.scratch != 0;
@@ -1015,7 +1034,8 @@ fn optimize_library_front_with(
         declarations: first_declarations,
         foreign: first_foreign,
         scratch: mark,
-        encoded: encoded
+        encoded: encoded,
+        rust_shape: _first_shape
     } = front;
     let unmarked = LibraryFront {
         assembly: first_assembly,
@@ -1023,7 +1043,8 @@ fn optimize_library_front_with(
         declarations: first_declarations,
         foreign: first_foreign,
         scratch: mark,
-        encoded: ChunkSeq::new[u8]()
+        encoded: ChunkSeq::new[u8](),
+        rust_shape: false
     };
     let (first_lowered, first_why) = check_library_front(sink unmarked);
     let mut first = match first_lowered {
@@ -1103,7 +1124,8 @@ fn optimize_library_front_with(
         declarations: declarations,
         foreign: foreign,
         scratch: scratch,
-        encoded: encoded
+        encoded: encoded,
+        rust_shape: rust_shape
     };
     (Option::Some(front), ChunkSeq::new[u8]())
 }
@@ -1162,7 +1184,8 @@ fn lower_assembled_dir(
         declarations: declarations,
         foreign: foreign,
         scratch: m_front,
-        encoded: _encoded
+        encoded: _encoded,
+        rust_shape: rust_shape
     } = front;
     let front_perm = wrapping_sub(m_front, FRONT_PERM_BYTES);
     let mut a = a0;
@@ -1272,6 +1295,7 @@ fn lower_assembled_dir(
         sink types0,
         sink world0,
         sink sugar,
+        rust_shape,
         inout err
     );
     if err.len() != 0 {
@@ -1335,7 +1359,7 @@ fn lower_assembled_dir(
     let top_fns = ir_ast.fns.len();
     let mut low = l_new(sink c, sink ir_ast);
     // The packaged native emitter uses the ordinary Fail call path.
-    low.expand_effect_tries = true;
+    low.expand_effect_tries = !rust_shape;
     // An unoptimized library keeps `Op::Handle`, as Rust's IR does until its
     // inliner expands the handler.
     low.native_scalar_handlers = scalar_handlers;
@@ -1402,6 +1426,7 @@ fn lower_deferred_shells(
                 sink types,
                 sink world,
                 sink empty_inputs(),
+                false,
                 inout tc_err
             );
             let mut checked = Ctx {
@@ -1558,6 +1583,7 @@ fn front_with_traits(
         sink world1,
         sink empty_inputs(),
         sink tr1,
+        false,
         inout err
     );
     if err.len() != 0 {
@@ -1948,6 +1974,7 @@ fn stage2_lower_entry_impl(
         sink types0,
         sink world0,
         sink sugar,
+        false,
         inout region_errors
     );
     if region_errors.len() != 0 {
