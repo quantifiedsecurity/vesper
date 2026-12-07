@@ -954,6 +954,31 @@ fn rust_free_vesper_build_matches_rust() {
             Err(error) => failures.push(format!("{name}: {error}")),
         }
     }
+    let search_out = format!("{GUEST_ROOT}/wide_surface/stage2_link_search");
+    let search_pkg = format!("{GUEST_ROOT}/wide_surface/input");
+    if let Ok(built) = stage2_cli(
+        &wasmtime,
+        &cli,
+        &scratch,
+        &[
+            "build",
+            &search_pkg,
+            "-o",
+            &search_out,
+            "--target",
+            TRIPLE,
+            "--link-search",
+            GUEST_ROOT,
+        ],
+    ) {
+        let stderr = String::from_utf8_lossy(&built.stderr);
+        if !built.stdout.is_empty() || !stderr.starts_with(NO_LINKER) {
+            failures.push(format!(
+                "build --link-search answered: {}{stderr}",
+                String::from_utf8_lossy(&built.stdout)
+            ));
+        }
+    }
     let _ = std::fs::remove_dir_all(&scratch);
     assert!(
         failures.is_empty(),

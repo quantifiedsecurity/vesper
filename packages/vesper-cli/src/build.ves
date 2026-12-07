@@ -26,13 +26,14 @@
 // triples (`riscv64imac-unknown-none-elf`, `aarch64-unknown-none`), Windows targets
 // with `.vsys` libraries,
 // `--no-opt` and the split optimizer flags, `--target-features`, the
-// verifier flags, `--tee`, `--codegen` and `--link-search`.
+// verifier flags, `--tee` and `--codegen`.
 use @vesper/driver::{
     Args, Options, cmd_build, eq, exclusive, format_windows_linker_failed, has, item_count,
-    lib_default_name, lib_has_instances, lib_job_checks, lib_mode, parse, parsed_help, parsed_ok,
-    slot_entry, slot_input, slot_interface, slot_lib_name, slot_linker, slot_output,
-    slot_rust_binding, slot_rust_types, slot_target, slot_target_features, value_end, value_start,
-    windows_link_args_nul, windows_lld_link_candidates_nul, windows_linker_flavor, with_extension
+    lib_default_name, lib_has_instances, lib_job_checks, lib_mode, list_link_search, parse,
+    parsed_help, parsed_ok, slot_entry, slot_input, slot_interface, slot_lib_name, slot_linker,
+    slot_output, slot_rust_binding, slot_rust_types, slot_target, slot_target_features, value_end,
+    value_start, windows_link_args_nul, windows_lld_link_candidates_nul, windows_linker_flavor,
+    with_extension
 };
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/codegen-export::iface::{
@@ -104,6 +105,11 @@ const OBJECT_SUFFIX: Str = ".o";
 const STATIC_BEGIN: Str = "-Wl,-Bstatic";
 const STATIC_END: Str = "-Wl,-Bdynamic";
 const LINK_LIB_PREFIX: Str = "-l";
+const LINK_SEARCH_FLAG: Str = "-L";
+const STATIC_LIB_PREFIX: Str = "lib";
+const STATIC_LIB_SUFFIX: Str = ".a";
+const SLASH_BYTE: u8 = 47;
+const BACKSLASH_BYTE: u8 = 92;
 const LINK_PTHREAD: Str = "-lpthread";
 const LINK_DL: Str = "-ldl";
 // A compiled package object beside the executable's object: `<object>.pkg<n>.o`.
@@ -197,7 +203,6 @@ const NO_HEAP_MARK: u64 = 0;
 const NOT_YET_EXCLUSIVE: Str = "--verify, --verify-policy, --tee and --codegen";
 const NOT_YET_NO_OPT: Str = "--no-opt";
 const NOT_YET_FEATURES: Str = "--target-features";
-const NOT_YET_LINK_SEARCH: Str = "--link-search";
 const NOT_YET_TARGET: Str = "--target ";
 const NOT_YET_WINDOWS_VSYS: Str = "for Windows targets with MASM package objects or static .vsys libraries";
 const NOT_YET_COMMAND: Str = "of another command";
@@ -482,11 +487,61 @@ fn assembler_not_invoked(in linker: Slice[u8], e: IoError) -> u64 eff [Ffi[StdFs
 // streams: the package objects in the plan are compiled first, and a
 // program with libraries also takes `-lpthread -ldl`. `mode` says a static
 // library links as `-l<name>` there.
+fn link_search_item(in o: Options, index: u64) -> Option[ChunkSeq[u8]] {
+    let kind = match o.item_kind.try_get(index) {
+        Option::Some(k) => k,
+        Option::None => return Option::None,
+    };
+    if kind != list_link_search() {
+        return Option::None;
+    }
+    let start = match o.item_start.try_get(index) {
+        Option::Some(s) => s,
+        Option::None => return Option::None,
+    };
+    let end = match o.item_end.try_get(index) {
+        Option::Some(e) => e,
+        Option::None => return Option::None,
+    };
+    let mut dir: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let text = o.text.as_slice();
+    dir.extend(in text[start..end]);
+    Option::Some(dir)
+}
+
+fn find_in_link_search(
+    in o: Options,
+    in filename: Slice[u8]
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let n = item_count(in o);
+    for i in 0..n {
+        match link_search_item(in o, i) {
+            Option::Some(dir) => {
+                let mut candidate: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                candidate.extend(in dir.as_slice());
+                if dir.len() != 0 {
+                    let last = byte_of(in dir.as_slice(), wrapping_sub(dir.len(), 1));
+                    if last != SLASH_BYTE && last != BACKSLASH_BYTE {
+                        candidate.push(SLASH_BYTE);
+                    }
+                }
+                candidate.extend(in filename);
+                if is_file_path(in candidate.as_slice()) {
+                    return Option::Some(candidate);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    Option::None
+}
+
 fn link(
     in linker: Slice[u8],
     in object: Slice[u8],
     in path: Slice[u8],
     in plan: Slice[u8],
+    in o: Options,
     mode: u64
 ) -> u64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let macos = mode != LINK_MODE_UNIX;
@@ -539,6 +594,16 @@ fn link(
     if sign {
         arg_bytes(inout command, in LINK_ADHOC_CODESIGN.as_bytes());
     }
+    let search_count = item_count(in o);
+    for i in 0..search_count {
+        match link_search_item(in o, i) {
+            Option::Some(dir) => {
+                arg_bytes(inout command, in LINK_SEARCH_FLAG.as_bytes());
+                arg_bytes(inout command, in dir.as_slice());
+            },
+            Option::None => {},
+        }
+    }
     let mut libraries = false;
     at = 0;
     loop {
@@ -559,10 +624,23 @@ fn link(
         let mut flag: ChunkSeq[u8] = ChunkSeq::new[u8]();
         flag.extend(in LINK_LIB_PREFIX.as_bytes());
         flag.extend(in name);
-        if statically && !macos {
-            arg_bytes(inout command, in STATIC_BEGIN.as_bytes());
-            arg_bytes(inout command, in flag.as_slice());
-            arg_bytes(inout command, in STATIC_END.as_bytes());
+        if statically {
+            let mut archive_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            archive_name.extend(in STATIC_LIB_PREFIX.as_bytes());
+            archive_name.extend(in name);
+            archive_name.extend(in STATIC_LIB_SUFFIX.as_bytes());
+            match find_in_link_search(in o, in archive_name.as_slice()) {
+                Option::Some(archive) => arg_bytes(inout command, in archive.as_slice()),
+                Option::None => {
+                    if macos {
+                        arg_bytes(inout command, in flag.as_slice());
+                    } else {
+                        arg_bytes(inout command, in STATIC_BEGIN.as_bytes());
+                        arg_bytes(inout command, in flag.as_slice());
+                        arg_bytes(inout command, in STATIC_END.as_bytes());
+                    }
+                },
+            }
         } else {
             arg_bytes(inout command, in flag.as_slice());
         }
@@ -658,6 +736,7 @@ fn link_windows(
     in object: Slice[u8],
     in path: Slice[u8],
     in plan: Slice[u8],
+    in o: Options,
     windows_host: bool
 ) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
     let mut program = windows_linker(in linker, windows_host);
@@ -752,7 +831,10 @@ fn link_windows(
         let mut import: ChunkSeq[u8] = ChunkSeq::new[u8]();
         import.extend(in line[name_at..wrapping_sub(line.len(), 2)]);
         import.extend(in IMPORT_LIBRARY_SUFFIX.as_bytes());
-        arg_bytes(inout command, in import.as_slice());
+        match find_in_link_search(in o, in import.as_slice()) {
+            Option::Some(found) => arg_bytes(inout command, in found.as_slice()),
+            Option::None => arg_bytes(inout command, in import.as_slice()),
+        }
     }
     for i in 0..package_objects.len() {
         match package_objects.try_get(i) {
@@ -819,9 +901,6 @@ pub fn declined(in o: Options) -> ChunkSeq[u8] {
     }
     if has(in o, slot_target_features()) {
         return str_bytes(in NOT_YET_FEATURES);
-    }
-    if item_count(in o) != 0 {
-        return str_bytes(in NOT_YET_LINK_SEARCH);
     }
     if has(in o, slot_target()) {
         let target = value(in o, slot_target());
@@ -993,6 +1072,7 @@ fn build_executable(
             in object.as_slice(),
             in path.as_slice(),
             in plan.as_slice(),
+            in o,
             windows_host
         )
     } else {
@@ -1001,6 +1081,7 @@ fn build_executable(
             in object.as_slice(),
             in path.as_slice(),
             in plan.as_slice(),
+            in o,
             mode
         )
     };
