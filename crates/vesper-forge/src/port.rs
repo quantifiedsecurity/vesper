@@ -839,3 +839,46 @@ pub(crate) fn counter_mint(next: u32, limit: u32) -> Option<u32> {
 pub(crate) fn counter_minted(index: u32, next: u32) -> bool {
     binding::fg_counter_minted(u64::from(index), u64::from(next))
 }
+
+pub(crate) fn registry_visible_from(
+    from: PackageId,
+    def: DefId,
+    def_known: bool,
+    from_known: bool,
+    is_dep: bool,
+    vis: Visibility,
+) -> Result<(), ForgeError> {
+    let vis_code = match vis {
+        Visibility::Public => VIS_PUBLIC,
+        Visibility::Package => VIS_PACKAGE,
+    };
+    let code = binding::fg_registry_visible_from(
+        u64::from(from.0),
+        u64::from(def.package.0),
+        def_known,
+        from_known,
+        is_dep,
+        vis_code,
+    );
+    match code {
+        CODE_OK => Ok(()),
+        CODE_UNKNOWN_DEFINITION => Err(ForgeError::UnknownDefinition(def)),
+        CODE_UNKNOWN_PACKAGE => Err(ForgeError::UnknownPackage(from)),
+        CODE_NOT_A_DEPENDENCY => Err(ForgeError::NotADependency { from, def }),
+        _ => Err(ForgeError::PrivateDefinition { from, def }),
+    }
+}
+
+pub(crate) fn registry_claim_error_code(err: &ForgeError) -> u64 {
+    match err {
+        ForgeError::UnknownDefinition(_) => CODE_UNKNOWN_DEFINITION,
+        ForgeError::UnknownPackage(_) => CODE_UNKNOWN_PACKAGE,
+        ForgeError::NotADependency { .. } => CODE_NOT_A_DEPENDENCY,
+        ForgeError::PrivateDefinition { .. } => CODE_PRIVATE,
+        _ => CODE_PRINTED_MISMATCH,
+    }
+}
+
+pub(crate) fn registry_claim_matches_printed(printed_matches: bool) -> bool {
+    binding::fg_registry_claim_valid(CODE_OK, printed_matches) == CODE_OK
+}

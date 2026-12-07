@@ -168,7 +168,22 @@ impl DefinitionRegistry {
     }
 
     /// Whether code written in `from` may name `def`.
+    #[cfg(vesper_port)]
     pub fn visible_from(&self, from: PackageId, def: DefId) -> Result<(), ForgeError> {
+        let info = self.definitions.get(&def);
+        let pkg = self.packages.get(&from);
+        let is_dep = pkg.is_some_and(|p| p.dependencies.contains(&def.package));
+        let vis = info.map_or(Visibility::Public, |i| i.visibility);
+        crate::port::registry_visible_from(from, def, info.is_some(), pkg.is_some(), is_dep, vis)
+    }
+
+    #[cfg(not(vesper_port))]
+    pub fn visible_from(&self, from: PackageId, def: DefId) -> Result<(), ForgeError> {
+        self.visible_from_reference(from, def)
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    fn visible_from_reference(&self, from: PackageId, def: DefId) -> Result<(), ForgeError> {
         let info = self
             .definitions
             .get(&def)
@@ -195,13 +210,46 @@ impl DefinitionRegistry {
     /// The claim must name an existing definition visible from `from`, and the
     /// printed path must be the registry's path for it (so diagnostics cannot
     /// display one name while the identity is another).
+    #[cfg(vesper_port)]
     pub fn validate_claim(
         &self,
         from: PackageId,
         printed: &str,
         def: DefId,
     ) -> Result<&DefInfo, ForgeError> {
-        self.visible_from(from, def)?;
+        if let Err(err) = self.visible_from(from, def) {
+            let _ = crate::port::registry_claim_error_code(&err);
+            return Err(err);
+        }
+        let info = &self.definitions[&def];
+        if !crate::port::registry_claim_matches_printed(info.path == printed) {
+            return Err(ForgeError::PrintedNameMismatch {
+                def,
+                printed: printed.to_owned(),
+                registered: info.path.clone(),
+            });
+        }
+        Ok(info)
+    }
+
+    #[cfg(not(vesper_port))]
+    pub fn validate_claim(
+        &self,
+        from: PackageId,
+        printed: &str,
+        def: DefId,
+    ) -> Result<&DefInfo, ForgeError> {
+        self.validate_claim_reference(from, printed, def)
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    fn validate_claim_reference(
+        &self,
+        from: PackageId,
+        printed: &str,
+        def: DefId,
+    ) -> Result<&DefInfo, ForgeError> {
+        self.visible_from_reference(from, def)?;
         let info = &self.definitions[&def];
         if info.path != printed {
             return Err(ForgeError::PrintedNameMismatch {
@@ -211,5 +259,146 @@ impl DefinitionRegistry {
             });
         }
         Ok(info)
+    }
+}
+
+#[cfg(all(test, vesper_port))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vesper_registry_matches_reference() {
+        let mut reg = DefinitionRegistry::new();
+        let p1 = PackageId(1);
+        let p2 = PackageId(2);
+        let p3 = PackageId(3);
+        let p_missing = PackageId(99);
+        reg.add_package(PackageInfo {
+            id: p1,
+            name: "p1".into(),
+            dependencies: [p2].into_iter().collect(),
+        })
+        .unwrap();
+        reg.add_package(PackageInfo {
+            id: p2,
+            name: "p2".into(),
+            dependencies: BTreeSet::new(),
+        })
+        .unwrap();
+        reg.add_package(PackageInfo {
+            id: p3,
+            name: "p3".into(),
+            dependencies: BTreeSet::new(),
+        })
+        .unwrap();
+        let d_pub = DefId {
+            package: p2,
+            item: 1,
+        };
+        let d_priv = DefId {
+            package: p2,
+            item: 2,
+        };
+        let d_missing = DefId {
+            package: p2,
+            item: 99,
+        };
+        reg.add_definition(DefInfo {
+            id: d_pub,
+            path: "p2::pub_fn".into(),
+            kind: DefKind::Function,
+            visibility: Visibility::Public,
+        })
+        .unwrap();
+        reg.add_definition(DefInfo {
+            id: d_priv,
+            path: "p2::priv_fn".into(),
+            kind: DefKind::Function,
+            visibility: Visibility::Package,
+        })
+        .unwrap();
+
+        for from in [p1, p2, p3, p_missing] {
+            for def in [d_pub, d_priv, d_missing] {
+                assert_eq!(
+                    reg.visible_from(from, def),
+                    reg.visible_from_reference(from, def),
+                    "visible_from({from}, {def})"
+                );
+                for printed in ["p2::pub_fn", "p2::priv_fn", "wrong::name"] {
+                    assert_eq!(
+                        reg.validate_claim(from, printed, def),
+                        reg.validate_claim_reference(from, printed, def),
+                        "validate_claim({from}, {printed}, {def})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_registry() {
+        const ITERS: usize = 20000;
+        const EPOCHS: usize = 15;
+        let mut reg = DefinitionRegistry::new();
+        let p1 = PackageId(1);
+        let p2 = PackageId(2);
+        reg.add_package(PackageInfo {
+            id: p1,
+            name: "p1".into(),
+            dependencies: [p2].into_iter().collect(),
+        })
+        .unwrap();
+        reg.add_package(PackageInfo {
+            id: p2,
+            name: "p2".into(),
+            dependencies: BTreeSet::new(),
+        })
+        .unwrap();
+        let def = DefId {
+            package: p2,
+            item: 1,
+        };
+        reg.add_definition(DefInfo {
+            id: def,
+            path: "p2::pub_fn".into(),
+            kind: DefKind::Function,
+            visibility: Visibility::Public,
+        })
+        .unwrap();
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box(reg.validate_claim(
+                std::hint::black_box(p1),
+                std::hint::black_box("p2::pub_fn"),
+                std::hint::black_box(def),
+            ));
+        };
+        let rust = || {
+            let _ = std::hint::black_box(reg.validate_claim_reference(
+                std::hint::black_box(p1),
+                std::hint::black_box("p2::pub_fn"),
+                std::hint::black_box(def),
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "forge::registry port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
     }
 }

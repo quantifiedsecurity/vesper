@@ -18,6 +18,8 @@ unsafe extern "C" {
     fn vesper_forge_fg_gate(g: *mut u64, x: *mut u64) -> i64;
     fn vesper_forge_fg_lex(src: *mut u64) -> i64;
     fn vesper_forge_fg_parse(toks: *mut u64, text: *mut u64, max_depth: i64) -> i64;
+    fn vesper_forge_fg_registry_claim_valid(visible_code: i64, printed_matches: i64) -> i64;
+    fn vesper_forge_fg_registry_visible_from(from_pkg: i64, def_pkg: i64, def_known: i64, from_known: i64, is_dep: i64, vis: i64) -> i64;
     fn vesper_forge_fg_requirements(g: *mut u64, op_kind: i64, op_a: i64, op_b: i64, op_c: i64, op_d: i64) -> i64;
     fn vesper_forge_fg_resolve(w: *mut u64, text: *mut u64, g: *mut u64, gt: *mut u64) -> i64;
 }
@@ -86,6 +88,24 @@ pub fn fg_parse(toks: &[u64], text: &[u8], max_depth: u64) -> Vec<u64> {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(toks, |view_toks| vesper_port_abi::with_slice(text, |view_text| unsafe { vesper_forge_fg_parse(view_toks, view_text, max_depth as i64) }));
     unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
+}
+
+/// Calls `fg_registry_claim_valid` of the Vesper library `forge` (`vesper_forge_fg_registry_claim_valid`).
+pub fn fg_registry_claim_valid(visible_code: u64, printed_matches: bool) -> u64 {
+    // SAFETY: `vesper_forge_fg_registry_claim_valid` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_forge_fg_registry_claim_valid(visible_code as i64, printed_matches as i64) };
+    raw as u64
+}
+
+/// Calls `fg_registry_visible_from` of the Vesper library `forge` (`vesper_forge_fg_registry_visible_from`).
+pub fn fg_registry_visible_from(from_pkg: u64, def_pkg: u64, def_known: bool, from_known: bool, is_dep: bool, vis: u64) -> u64 {
+    // SAFETY: `vesper_forge_fg_registry_visible_from` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_forge_fg_registry_visible_from(from_pkg as i64, def_pkg as i64, def_known as i64, from_known as i64, is_dep as i64, vis as i64) };
+    raw as u64
 }
 
 /// Calls `fg_requirements` of the Vesper library `forge` (`vesper_forge_fg_requirements`).
