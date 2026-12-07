@@ -183,6 +183,24 @@ impl ChromaPalette {
 
     /// `vesper-dusk`/`dusk` or `vesper-dawn`/`dawn`.
     pub fn by_name(name: &str) -> Option<Self> {
+        #[cfg(vesper_port)]
+        {
+            const PALETTE_DUSK: u8 = 1;
+            const PALETTE_DAWN: u8 = 2;
+            match crate::port::palette_by_name_kind(name.as_bytes()) {
+                PALETTE_DUSK => Some(Self::vesper_dusk()),
+                PALETTE_DAWN => Some(Self::vesper_dawn()),
+                _ => None,
+            }
+        }
+        #[cfg(not(vesper_port))]
+        {
+            Self::by_name_reference(name)
+        }
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    fn by_name_reference(name: &str) -> Option<Self> {
         match name {
             "dusk" | "vesper-dusk" => Some(Self::vesper_dusk()),
             "dawn" | "vesper-dawn" => Some(Self::vesper_dawn()),
@@ -489,6 +507,24 @@ mod tests {
             assert_eq!(
                 ChromaPalette::role_for(class),
                 ChromaPalette::role_for_reference(class)
+            );
+        }
+    }
+
+    #[test]
+    fn by_name_matches_reference() {
+        for name in [
+            "",
+            "dusk",
+            "vesper-dusk",
+            "dawn",
+            "vesper-dawn",
+            "other",
+            "Dusk",
+        ] {
+            assert_eq!(
+                ChromaPalette::by_name(name).map(|p| p.name),
+                ChromaPalette::by_name_reference(name).map(|p| p.name)
             );
         }
     }

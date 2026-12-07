@@ -74,9 +74,9 @@ impl ChromaTokenSpanWire {
             start,
             end,
             class,
-            is_live_linear: self.semantic_flags & flags::LINEAR_UNDERLINE != 0,
-            flags: self.semantic_flags & !flags::LINEAR_UNDERLINE,
-            hover_sym_id: (self.hover_sym_id != NO_HOVER).then_some(self.hover_sym_id),
+            is_live_linear: decode_is_live_linear(self.semantic_flags),
+            flags: decode_flags(self.semantic_flags),
+            hover_sym_id: decode_has_hover(self.hover_sym_id).then_some(self.hover_sym_id),
         })
     }
 
@@ -186,6 +186,54 @@ fn decode_len_ok_reference(len: usize) -> bool {
     len.is_multiple_of(RECORD_BYTES)
 }
 
+fn decode_is_live_linear(semantic_flags: u16) -> bool {
+    #[cfg(vesper_port)]
+    {
+        crate::port::wire_decode_is_live_linear(semantic_flags, flags::LINEAR_UNDERLINE)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        decode_is_live_linear_reference(semantic_flags)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn decode_is_live_linear_reference(semantic_flags: u16) -> bool {
+    semantic_flags & flags::LINEAR_UNDERLINE != 0
+}
+
+fn decode_flags(semantic_flags: u16) -> u16 {
+    #[cfg(vesper_port)]
+    {
+        crate::port::wire_decode_flags(semantic_flags, flags::LINEAR_UNDERLINE)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        decode_flags_reference(semantic_flags)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn decode_flags_reference(semantic_flags: u16) -> u16 {
+    semantic_flags & !flags::LINEAR_UNDERLINE
+}
+
+fn decode_has_hover(hover_sym_id: u32) -> bool {
+    #[cfg(vesper_port)]
+    {
+        crate::port::wire_decode_has_hover(hover_sym_id)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        decode_has_hover_reference(hover_sym_id)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn decode_has_hover_reference(hover_sym_id: u32) -> bool {
+    hover_sym_id != NO_HOVER
+}
+
 fn span_bounds_ok(start: usize, end: usize) -> bool {
     #[cfg(vesper_port)]
     {
@@ -234,6 +282,25 @@ mod tests {
     fn decode_len_ok_matches_reference() {
         for len in [0, 1, 15, 16, 17, 32, 48, 49] {
             assert_eq!(decode_len_ok(len), decode_len_ok_reference(len));
+        }
+    }
+
+    #[test]
+    fn decode_span_fields_match_reference() {
+        for sf in [
+            0,
+            flags::LINEAR_UNDERLINE,
+            flags::MUTATED_LEAF,
+            flags::KNOWN,
+        ] {
+            assert_eq!(
+                decode_is_live_linear(sf),
+                decode_is_live_linear_reference(sf)
+            );
+            assert_eq!(decode_flags(sf), decode_flags_reference(sf));
+        }
+        for hover in [0, 1, NO_HOVER - 1, NO_HOVER] {
+            assert_eq!(decode_has_hover(hover), decode_has_hover_reference(hover));
         }
     }
 }

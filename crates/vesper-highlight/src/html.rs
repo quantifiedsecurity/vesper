@@ -150,7 +150,7 @@ pub fn render(src: &str, h: &Highlight, opts: &HtmlOptions) -> String {
             // A CRLF is one terminator even when the two bytes belong to
             // different highlight spans. Defer its gutter until after LF, and
             // only emit a visual line break for a lone CR.
-            let is_crlf = terminator == Some(b'\r') && src.as_bytes().get(offset) == Some(&b'\n');
+            let is_crlf = is_crlf_terminator(terminator, src.as_bytes().get(offset).copied());
             if let Some(open) = &open {
                 out.push_str(open);
                 write_segment(segment, terminator, is_crlf, &mut out);
@@ -228,6 +228,27 @@ fn is_line_end_reference(terminator: Option<u8>, is_crlf: bool) -> bool {
     }
 }
 
+fn is_crlf_terminator(terminator: Option<u8>, next_byte: Option<u8>) -> bool {
+    #[cfg(vesper_port)]
+    {
+        crate::port::html_is_crlf(
+            terminator.is_some(),
+            terminator.unwrap_or(0),
+            next_byte.is_some(),
+            next_byte.unwrap_or(0),
+        )
+    }
+    #[cfg(not(vesper_port))]
+    {
+        is_crlf_terminator_reference(terminator, next_byte)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn is_crlf_terminator_reference(terminator: Option<u8>, next_byte: Option<u8>) -> bool {
+    terminator == Some(b'\r') && next_byte == Some(b'\n')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,6 +292,18 @@ mod tests {
                 assert_eq!(
                     is_line_end(term, is_crlf),
                     is_line_end_reference(term, is_crlf)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn is_crlf_terminator_matches_reference() {
+        for term in [None, Some(b'\r'), Some(b'\n')] {
+            for next in [None, Some(b'\n'), Some(b'\r'), Some(b'x')] {
+                assert_eq!(
+                    is_crlf_terminator(term, next),
+                    is_crlf_terminator_reference(term, next)
                 );
             }
         }
