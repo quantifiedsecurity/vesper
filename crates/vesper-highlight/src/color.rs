@@ -99,10 +99,37 @@ pub fn srgb_to_oklch(hex: u32) -> (f64, f64, f64) {
 /// Rounds unclamped sRGB channels into gamut, reporting whether clamping
 /// moved any channel by more than half a step.
 pub fn quantize(rgb: [f64; 3]) -> ([u8; 3], bool) {
+    #[cfg(vesper_port)]
+    {
+        const CHANNEL_GREEN_SHIFT: u32 = 8;
+        const CHANNEL_BLUE_SHIFT: u32 = 16;
+        const CLIPPED_SHIFT: u32 = 24;
+        let packed =
+            crate::port::color_quantize(rgb[0].to_bits(), rgb[1].to_bits(), rgb[2].to_bits());
+        let c = [
+            packed as u8,
+            (packed >> CHANNEL_GREEN_SHIFT) as u8,
+            (packed >> CHANNEL_BLUE_SHIFT) as u8,
+        ];
+        let clipped = (packed >> CLIPPED_SHIFT) != 0;
+        (c, clipped)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        quantize_reference(rgb)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+pub(crate) fn quantize_reference(rgb: [f64; 3]) -> ([u8; 3], bool) {
+    const CLIP_LO: f64 = -0.5;
+    const CLIP_HI: f64 = 255.5;
+    const CLAMP_LO: f64 = 0.0;
+    const CLAMP_HI: f64 = 255.0;
     let mut clipped = false;
     let c = rgb.map(|x| {
-        clipped |= !(-0.5..=255.5).contains(&x);
-        x.round().clamp(0.0, 255.0) as u8
+        clipped |= !(CLIP_LO..=CLIP_HI).contains(&x);
+        x.round().clamp(CLAMP_LO, CLAMP_HI) as u8
     });
     (c, clipped)
 }
@@ -237,6 +264,22 @@ mod tests {
                 relative_luminance(hex).to_bits(),
                 relative_luminance_reference(hex).to_bits()
             );
+        }
+    }
+
+    #[test]
+    fn quantize_matches_reference() {
+        let samples = [
+            [0.0, 0.0, 0.0],
+            [255.0, 255.0, 255.0],
+            [-0.5, 0.499_999_999_999_999_94, 0.5],
+            [-0.500_000_000_000_000_1, 254.5, 255.5],
+            [255.500_000_000_000_03, -10.0, 300.0],
+            [12.3, 127.5, 254.499_999_999_999_97],
+            [f64::NAN, f64::INFINITY, f64::NEG_INFINITY],
+        ];
+        for rgb in samples {
+            assert_eq!(quantize(rgb), quantize_reference(rgb), "{rgb:?}");
         }
     }
 }

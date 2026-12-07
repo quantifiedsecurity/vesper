@@ -29,6 +29,7 @@ unsafe extern "C" {
     fn vesper_highlight_color_channels_hex(r: i64, g: i64, b: i64) -> i64;
     fn vesper_highlight_color_contrast_ratio_from_lums(la_bits: i64, lb_bits: i64) -> i64;
     fn vesper_highlight_color_hex_channels(hex: i64) -> i64;
+    fn vesper_highlight_color_quantize(r_bits: i64, g_bits: i64, b_bits: i64) -> i64;
     fn vesper_highlight_color_relative_luminance_from_lin(r_bits: i64, g_bits: i64, b_bits: i64) -> i64;
     fn vesper_highlight_css_hex6(hex: i64, dst: *mut u64) -> i64;
     fn vesper_highlight_facts_check_range(start: i64, end: i64, src_len: i64, start_boundary: i64, end_boundary: i64) -> i64;
@@ -92,6 +93,15 @@ pub fn color_hex_channels(hex: u32) -> u32 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_highlight_color_hex_channels(hex as i64) };
+    raw as u32
+}
+
+/// Calls `color_quantize` of the Vesper library `highlight` (`vesper_highlight_color_quantize`).
+pub fn color_quantize(r_bits: u64, g_bits: u64, b_bits: u64) -> u32 {
+    // SAFETY: `vesper_highlight_color_quantize` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_highlight_color_quantize(r_bits as i64, g_bits as i64, b_bits as i64) };
     raw as u32
 }
 
