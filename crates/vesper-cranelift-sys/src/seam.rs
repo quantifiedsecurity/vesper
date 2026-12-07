@@ -133,7 +133,11 @@ pub unsafe extern "C" fn vcl_apply_edits(b: *mut Builder, edits: *const u64, len
     with_function(b, STATUS_FAILED, |func, words| {
         // Optimized builders can stay parked until every definition is lowered.
         *words = Words::default();
-        clif_words::apply(func, edits).map(|()| STATUS_OK)
+        clif_words::apply(func, edits)?;
+        // A parked function keeps only what it uses: a clone's vectors have
+        // no spare capacity, which the builder's and the edits' growth leave.
+        *func = func.clone();
+        Ok(STATUS_OK)
     })
 }
 
