@@ -638,14 +638,7 @@ fn refuse(r: Refusal) -> Proof {
     Proof { refusal: r, uri: NO_TOKEN, function: NO_TOKEN, semantic: false }
 }
 
-fn proof_command(
-    in doc: Doc,
-    in body: Slice[u8],
-    inout w: Walk,
-    params: u64,
-    in blob: Slice[u8],
-    in open: Open
-) -> Proof {
+fn proof_command_shape(in doc: Doc, in body: Slice[u8], inout w: Walk, params: u64) -> Proof {
     let r = validate_params(in doc, in body, inout w, params);
     if refused(r) {
         return refuse(r);
@@ -708,11 +701,29 @@ fn proof_command(
             return refuse(Refusal::RfObligation);
         }
     }
+    Proof { refusal: Refusal::RfNone, uri: uri, function: function, semantic: semantic }
+}
+
+fn proof_command(
+    in doc: Doc,
+    in body: Slice[u8],
+    inout w: Walk,
+    params: u64,
+    in blob: Slice[u8],
+    in open: Open
+) -> Proof {
+    let parsed = proof_command_shape(in doc, in body, inout w, params);
+    if refused(parsed.refusal) {
+        return parsed;
+    }
+    let argument = wrapping_add(field(in doc, in body, params, "arguments"), 1);
     // Versions are any i32, so presence is its own flag.
     let mut found = false;
     let mut current: u64 = 0;
     for d in 0..open.at.len() {
-        if !found && same(in doc, in body, uri, in blob, g64(in open.at, d), g64(in open.len, d)) {
+        if !found
+            && same(in doc, in body, parsed.uri, in blob, g64(in open.at, d), g64(in open.len, d))
+        {
             found = true;
             current = g64(in open.version, d);
         }
@@ -731,7 +742,7 @@ fn proof_command(
             Option::None => return refuse(Refusal::RfVersion),
         }
     }
-    Proof { refusal: Refusal::RfNone, uri: uri, function: function, semantic: semantic }
+    parsed
 }
 
 // The method is `name`, compared a word at a time.
@@ -1339,6 +1350,38 @@ pub fn gate_note(
     g.scratch.truncate(0);
     let kind = CHECK_NOTE | (state << STATE_SHIFT);
     note_row(inout g.scratch, kind, in method, in doc, in body, params)
+}
+
+pub fn gate_execute_command(
+    inout g: Gate,
+    state: u64,
+    in method: Slice[u8],
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64
+) -> Refusal {
+    if bad_method(in method) {
+        return Refusal::RfMethodLabel;
+    }
+    if state == STATE_UNINITIALIZED {
+        return Refusal::RfNotInitialized;
+    }
+    if state != STATE_RUNNING {
+        return Refusal::RfShutDown;
+    }
+    let parsed = proof_command_shape(in doc, in body, inout g.w, params);
+    if refused(parsed.refusal) {
+        return parsed.refusal;
+    }
+    let argument = wrapping_add(field(in doc, in body, params, "arguments"), 1);
+    let version = field(in doc, in body, argument, "version");
+    if version != NO_TOKEN {
+        match int32(in doc, in body, version) {
+            Option::Some(_) => {}
+            Option::None => return Refusal::RfVersion,
+        }
+    }
+    Refusal::RfNone
 }
 
 // A refusal's JSON-RPC error code (negative).
