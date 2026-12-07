@@ -41,6 +41,7 @@ struct Port {
     page: WordFunction,
     linked: WordFunction,
     capabilities: WordFunction,
+    modes: WordFunction,
 }
 
 static PORT: OnceLock<Port> = OnceLock::new();
@@ -60,6 +61,7 @@ fn port() -> &'static Port {
             page: compile("static_page"),
             linked: compile("linked_page"),
             capabilities: compile("capabilities"),
+            modes: compile("mode_crossings"),
         }
     })
 }
@@ -913,5 +915,80 @@ fn capabilities_match_rust() {
         let vesper_bytes = swap::decode(raw).unwrap_or_else(|e| panic!("case {idx}: {e}"));
         let vesper_html = String::from_utf8(vesper_bytes).unwrap();
         assert_eq!(vesper_html, rust_html, "case {idx} diverged");
+    }
+}
+
+fn modes_fn(input: &[u8]) -> Vec<u8> {
+    call_bytes(&port().modes, input)
+}
+
+#[test]
+fn mode_crossings_match_rust() {
+    use vesper_doc::Mode;
+    use vesper_doc::modes::{ModeCrossing, ModeCrossings, TypeParam, render, table};
+
+    let empty = ModeCrossings::default();
+    let rich = ModeCrossings {
+        tables: vec![
+            table(
+                "Box<T>",
+                "documented",
+                Mode::Affine,
+                vec![TypeParam {
+                    name: "T".into(),
+                    bound: Mode::Affine,
+                }],
+                |args| args[0].max(Mode::Affine),
+            ),
+            table(
+                "Pair",
+                "builtin",
+                Mode::Copy,
+                vec![
+                    TypeParam {
+                        name: "A".into(),
+                        bound: Mode::Linear,
+                    },
+                    TypeParam {
+                        name: "B".into(),
+                        bound: Mode::Linear,
+                    },
+                ],
+                |args| args[0].max(args[1]),
+            ),
+            ModeCrossing {
+                ty: "Big\"&<>'".into(),
+                origin: "documented".into(),
+                declared_mode: Mode::Linear,
+                params: (0..5)
+                    .map(|i| TypeParam {
+                        name: format!("P{i}"),
+                        bound: Mode::Linear,
+                    })
+                    .collect(),
+                rows: table(
+                    "Big",
+                    "documented",
+                    Mode::Linear,
+                    (0..5)
+                        .map(|i| TypeParam {
+                            name: format!("P{i}"),
+                            bound: Mode::Linear,
+                        })
+                        .collect(),
+                    |_| Mode::Linear,
+                )
+                .rows,
+                complete: false,
+            },
+        ],
+        unsupported: vec![("<R>".into(), "row \"poly\"".into())],
+    };
+
+    for (label, c) in [("empty", &empty), ("rich", &rich)] {
+        let rust_html = render(c);
+        let json = serde_json::to_vec(c).unwrap();
+        let vesper_html = String::from_utf8(swap::decode(modes_fn(&json)).unwrap()).unwrap();
+        assert_eq!(vesper_html, rust_html, "mismatch for {label}");
     }
 }
