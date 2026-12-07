@@ -1450,3 +1450,111 @@ fn rust_free_vesper_emit_object_matches_rust() {
         failures.join("\n")
     );
 }
+
+#[test]
+fn rust_free_vesper_emit_clif_matches_rust() {
+    let (Some(cli), Some(compiler)) = (
+        env_path(STAGE2_CLI_ENV),
+        env_path(vesper_port_harness::COMPILER_ENV),
+    ) else {
+        assert!(
+            !bazel(),
+            "{STAGE2_CLI_ENV} and {} must be set under Bazel",
+            vesper_port_harness::COMPILER_ENV
+        );
+        eprintln!(
+            "skipped: set {STAGE2_CLI_ENV} (//:vesper-cli.wasm) and {} (the Rust compiler)",
+            vesper_port_harness::COMPILER_ENV
+        );
+        return;
+    };
+    let wasmtime = stage2::wasmtime();
+    let scratch =
+        std::env::temp_dir().join(format!("vesper-stage2-cli-clif-{}", std::process::id()));
+    std::fs::create_dir_all(scratch.join(GUEST_TEMP)).unwrap();
+    let scratch = std::fs::canonicalize(&scratch).unwrap();
+    let mut failures = Vec::new();
+    let name = SINGLE_FILES[0].0;
+    let (guest, host) = single_input(name, &scratch).unwrap();
+    // stdout mode (no `-o`)
+    let ours_stdout = stage2_cli(
+        &wasmtime,
+        &cli,
+        &scratch,
+        &["emit", "--emit", "clif", "--target", TRIPLE, &guest],
+    )
+    .unwrap();
+    let theirs_stdout = run(Command::new(&compiler)
+        .args(["emit", "--emit", "clif", "--target", TRIPLE])
+        .arg(&host))
+    .unwrap();
+    if !ours_stdout.status.success() || !theirs_stdout.status.success() {
+        failures.push(format!(
+            "emit --emit clif stdout failed: ours={} theirs={}",
+            String::from_utf8_lossy(&ours_stdout.stderr),
+            String::from_utf8_lossy(&theirs_stdout.stderr)
+        ));
+    } else if ours_stdout.stdout != theirs_stdout.stdout {
+        failures.push(format!(
+            "emit --emit clif stdout differs ({} bytes from Stage 2, {} from Rust)",
+            ours_stdout.stdout.len(),
+            theirs_stdout.stdout.len()
+        ));
+    }
+    // `-o <path>` mode
+    let guest_clif = format!("{GUEST_ROOT}/{name}/stage2.clif");
+    let stage2_clif = scratch.join(name).join("stage2.clif");
+    let rust_clif = scratch.join(name).join("rust.clif");
+    if let Err(e) = stage2_cli(
+        &wasmtime,
+        &cli,
+        &scratch,
+        &[
+            "emit",
+            "--emit",
+            "clif",
+            "--target",
+            TRIPLE,
+            &guest,
+            "-o",
+            &guest_clif,
+        ],
+    )
+    .and_then(|out| {
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "stage2 emit --emit clif -o failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ))
+        }
+    }) {
+        failures.push(e);
+    } else if let Err(e) = checked(
+        Command::new(&compiler)
+            .args(["emit", "--emit", "clif", "--target", TRIPLE])
+            .arg(&host)
+            .arg("-o")
+            .arg(&rust_clif),
+    ) {
+        failures.push(e);
+    } else {
+        let ours = std::fs::read(&stage2_clif).unwrap_or_default();
+        let theirs = std::fs::read(&rust_clif).unwrap_or_default();
+        if ours != theirs {
+            failures.push(format!(
+                "emit --emit clif -o differs ({} bytes from Stage 2, {} from Rust)",
+                ours.len(),
+                theirs.len()
+            ));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+    assert!(
+        failures.is_empty(),
+        "{} differences:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
