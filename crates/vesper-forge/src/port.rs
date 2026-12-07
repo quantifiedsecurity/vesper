@@ -1314,3 +1314,29 @@ pub(crate) fn typed_resolution_tail_work(
         _ => Ok((res - TYPED_PARSE_OK_BASE) as usize),
     }
 }
+
+pub(crate) const HEAD_OK: u64 = 0;
+pub(crate) const HEAD_ERR_GLOBALS_CAP: u64 = 1;
+pub(crate) const HEAD_ERR_WORK_OVERFLOW: u64 = 2;
+pub(crate) const HEAD_ERR_WORK_EXHAUSTED: u64 = 3;
+pub(crate) const HEAD_ERR_METADATA: u64 = 4;
+
+pub(crate) fn typed_resolution_head_status(
+    remaining: usize,
+    globals: usize,
+    max_input_tokens: usize,
+    tokens_len: usize,
+    ptr_size: usize,
+    metadata_used: usize,
+    max_metadata_bytes: usize,
+) -> u64 {
+    binding::fg_typed_resolution_head_status(
+        remaining as u64,
+        globals as u64,
+        max_input_tokens as u64,
+        tokens_len as u64,
+        ptr_size as u64,
+        metadata_used as u64,
+        max_metadata_bytes as u64,
+    )
+}

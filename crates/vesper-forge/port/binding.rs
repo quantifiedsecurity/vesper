@@ -43,6 +43,7 @@ unsafe extern "C" {
     fn vesper_forge_fg_typed_budget_parse(remaining: i64, n: i64, max_val: i64) -> i64;
     fn vesper_forge_fg_typed_budget_used(max_work: i64, remaining: i64) -> i64;
     fn vesper_forge_fg_typed_limits_valid(max_slots: i64, max_input_tokens: i64, max_input_bytes: i64, max_output_tokens: i64, max_output_bytes: i64, max_scope_entries: i64, max_slot_occurrences: i64, max_depth: i64, max_metadata_bytes: i64, max_work: i64) -> i64;
+    fn vesper_forge_fg_typed_resolution_head_status(remaining: i64, globals: i64, max_input_tokens: i64, tokens_len: i64, ptr_size: i64, metadata_used: i64, max_metadata_bytes: i64) -> i64;
     fn vesper_forge_fg_typed_resolution_tail_work(remaining: i64, tokens_len: i64, parameters: i64, global_dups: i64, local_dups: i64, max_depth: i64, max_val: i64) -> i64;
 }
 
@@ -335,6 +336,15 @@ pub fn fg_typed_limits_valid(max_slots: u64, max_input_tokens: u64, max_input_by
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_forge_fg_typed_limits_valid(max_slots as i64, max_input_tokens as i64, max_input_bytes as i64, max_output_tokens as i64, max_output_bytes as i64, max_scope_entries as i64, max_slot_occurrences as i64, max_depth as i64, max_metadata_bytes as i64, max_work as i64) };
     raw != 0
+}
+
+/// Calls `fg_typed_resolution_head_status` of the Vesper library `forge` (`vesper_forge_fg_typed_resolution_head_status`).
+pub fn fg_typed_resolution_head_status(remaining: u64, globals: u64, max_input_tokens: u64, tokens_len: u64, ptr_size: u64, metadata_used: u64, max_metadata_bytes: u64) -> u64 {
+    // SAFETY: `vesper_forge_fg_typed_resolution_head_status` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_forge_fg_typed_resolution_head_status(remaining as i64, globals as i64, max_input_tokens as i64, tokens_len as i64, ptr_size as i64, metadata_used as i64, max_metadata_bytes as i64) };
+    raw as u64
 }
 
 /// Calls `fg_typed_resolution_tail_work` of the Vesper library `forge` (`vesper_forge_fg_typed_resolution_tail_work`).
