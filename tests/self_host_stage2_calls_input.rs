@@ -99,9 +99,12 @@ const DECLINES: &[&str] = &[
 /// Rust's calls input holds 115 functions here, not 117: since #3628 a
 /// scalar constant whose value folds to a literal lowers as that literal and
 /// emits no callable `const$` function, so `REGS` and `KIND` are no longer
-/// functions (#5908). All 115 match since an annotated array literal's
-/// elements take the annotated kind in Rust too (#2691).
-const MIN_SAME_FUNCTIONS: usize = 115;
+/// functions (#5908). An annotated array literal's elements take the
+/// annotated kind in Rust too (#2691). 109 of the 115 match: the other six
+/// are `handler_literals` clauses whose header types Rust's second check
+/// (after the AST optimizer that Stage 2's `ast_optimize` mirrors) keeps as
+/// `IntLiteral` (#6307).
+const MIN_SAME_FUNCTIONS: usize = 109;
 
 /// The port functions Stage 2 must lower as Rust does today (main's 18872
 /// plus the trait frontend's instances, then stddriver once Stage 2
@@ -117,7 +120,12 @@ const MIN_SAME_FUNCTIONS: usize = 115;
 /// folds to a literal emits no callable `const$` function, so the port
 /// libraries' module constants (and their dependencies' constants) left
 /// Rust's calls inputs. 17495 functions remain, 76 of them differing.
-const MIN_SAME_PORT_FUNCTIONS: usize = 17419;
+///
+/// Raised to 18057 (#6307): the Rust side now runs the AST optimizer that
+/// Stage 2's calls input runs (`ast_optimize`), so the folded literals
+/// (`0 - 128`, `1 + 0`, `wrapping_add(x, 0)`) no longer differ; 50 functions
+/// still differ.
+const MIN_SAME_PORT_FUNCTIONS: usize = 18057;
 
 /// Set to print the Rust and Stage 2 bodies of each function that differs.
 const SHOW_DIFFS: &str = "VESPER_STAGE2_CALLS_DIFFS";
@@ -723,6 +731,16 @@ fn rust_input(dir: &Path, roots: &[&str]) -> Result<Vec<u8>, String> {
                 "Rust's checker: {} diagnostics, first {d:?}",
                 checked.diagnostics.len()
             ));
+        }
+        // `vesper build` rewrites the module with the AST optimizer and checks
+        // it again; Stage 2's calls input does the same (`ast_optimize`).
+        let mut module = p.module.clone();
+        if vesper::optimize::optimize(&mut module, &checked.expression_types) {
+            let again = vesper::check::check(&module);
+            if let Some(d) = again.diagnostics.first() {
+                return Err(format!("Rust's checker after the AST optimizer: {d:?}"));
+            }
+            return encode(&again.world);
         }
         return encode(&checked.world);
     }
