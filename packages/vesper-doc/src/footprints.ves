@@ -1,0 +1,315 @@
+// `vesper_doc::footprints::render` in Vesper.
+//
+// Takes the compact JSON serialization of `vesper_doc::footprints::MayUseReport`
+// and writes the static HTML `<section id="codex-may-use">...</section>`.
+
+use @vesper/serde::{Doc, Error, Kind, Limits, Token, doc_new, doc_parse};
+use @vesper/serde::index::tok;
+use self::page::{
+    NO_LIMIT,
+    SERDE_JSON_NESTING,
+    escape_string_token,
+    field,
+    put,
+    string_field,
+};
+
+const ASCII_TRUE_T: u8 = 116; // 't'
+
+fn str_token_eq(in json: Slice[u8], t: Token, in expected: Str) -> bool {
+    if t.kind != Kind::String || t.escaped {
+        return false;
+    }
+    let exp = expected.as_bytes();
+    let start = wrapping_add(t.start, 1);
+    let end = wrapping_sub(t.end, 1);
+    if wrapping_sub(end, start) != exp.len() {
+        return false;
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= exp.len() {
+            return true;
+        }
+        let jb = json.try_get(wrapping_add(start, i)).unwrap_or(0);
+        let eb = exp.try_get(i).unwrap_or(0);
+        if jb != eb {
+            return false;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn bool_field(in doc: Doc, in json: Slice[u8], obj: u64, in key: Str) -> bool {
+    match field(in doc, in json, obj, in key) {
+        Option::Some(v) => {
+            let t = tok(in doc.tokens, v);
+            t.kind == Kind::Bool && json.try_get(t.start).unwrap_or(0) == ASCII_TRUE_T
+        },
+        Option::None => false,
+    }
+}
+
+fn access_label(in json: Slice[u8], t: Token) -> Str {
+    if str_token_eq(in json, t, in "read") {
+        "read"
+    } else if str_token_eq(in json, t, in "write") {
+        "write"
+    } else if str_token_eq(in json, t, in "consume") {
+        "consume"
+    } else {
+        "free"
+    }
+}
+
+fn put_joined_strings(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], arr_idx: u64) {
+    let a = tok(in doc.tokens, arr_idx);
+    if a.kind != Kind::Array {
+        return;
+    }
+    let mut cur = wrapping_add(arr_idx, 1);
+    let mut first = true;
+    loop {
+        if cur >= a.next {
+            break;
+        }
+        let t = tok(in doc.tokens, cur);
+        if t.kind == Kind::String {
+            if !first {
+                put(inout o, ", ");
+            }
+            escape_string_token(inout o, in json, t);
+            first = false;
+        }
+        cur = t.next;
+    }
+}
+
+fn has_array_elements(in doc: Doc, in json: Slice[u8], obj: u64, in key: Str) -> bool {
+    match field(in doc, in json, obj, in key) {
+        Option::Some(arr_idx) => {
+            let a = tok(in doc.tokens, arr_idx);
+            a.kind == Kind::Array && wrapping_add(arr_idx, 1) < a.next
+        },
+        Option::None => false,
+    }
+}
+
+fn render_param(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], p: u64) {
+    put(inout o, "<li><code>");
+    let param_tok = string_field(in doc, in json, p, in "parameter");
+    match param_tok {
+        Option::Some(pt) => escape_string_token(inout o, in json, pt),
+        Option::None => {},
+    }
+    put(inout o, "</code>: ");
+
+    let mut has_uses = false;
+    match field(in doc, in json, p, in "uses") {
+        Option::Some(arr_idx) => {
+            let a = tok(in doc.tokens, arr_idx);
+            if a.kind == Kind::Array && wrapping_add(arr_idx, 1) < a.next {
+                has_uses = true;
+                let mut cur = wrapping_add(arr_idx, 1);
+                let mut first = true;
+                loop {
+                    if cur >= a.next {
+                        break;
+                    }
+                    let ut = tok(in doc.tokens, cur);
+                    if ut.kind == Kind::Object {
+                        if !first {
+                            put(inout o, ", ");
+                        }
+                        match string_field(in doc, in json, cur, in "access") {
+                            Option::Some(at) => put(inout o, access_label(in json, at)),
+                            Option::None => put(inout o, "free"),
+                        }
+                        put(inout o, " ");
+                        match param_tok {
+                            Option::Some(pt) => escape_string_token(inout o, in json, pt),
+                            Option::None => {},
+                        }
+                        match string_field(in doc, in json, cur, in "path") {
+                            Option::Some(path_tok) => {
+                                if wrapping_sub(path_tok.end, path_tok.start) > 2 {
+                                    put(inout o, ".");
+                                    escape_string_token(inout o, in json, path_tok);
+                                }
+                            },
+                            Option::None => {},
+                        }
+                        first = false;
+                    }
+                    cur = ut.next;
+                }
+            }
+        },
+        Option::None => {},
+    }
+    if !has_uses {
+        put(inout o, "unused");
+    }
+
+    if has_array_elements(in doc, in json, p, in "unused_declared") {
+        put(inout o, "; <strong>declared but unused</strong>: ");
+        match field(in doc, in json, p, in "unused_declared") {
+            Option::Some(arr_idx) => put_joined_strings(inout o, in doc, in json, arr_idx),
+            Option::None => {},
+        }
+    }
+    put(inout o, "</li>");
+}
+
+fn render_function(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], f: u64) {
+    put(inout o, "<article class=\"may-use\" id=\"may-use-");
+    match string_field(in doc, in json, f, in "function") {
+        Option::Some(ft) => {
+            escape_string_token(inout o, in json, ft);
+            put(inout o, "\"><h3>");
+            escape_string_token(inout o, in json, ft);
+        },
+        Option::None => put(inout o, "\"><h3>"),
+    }
+    put(inout o, "</h3><ul>");
+
+    match field(in doc, in json, f, in "parameters") {
+        Option::Some(arr_idx) => {
+            let a = tok(in doc.tokens, arr_idx);
+            if a.kind == Kind::Array {
+                let mut cur = wrapping_add(arr_idx, 1);
+                loop {
+                    if cur >= a.next {
+                        break;
+                    }
+                    let pt = tok(in doc.tokens, cur);
+                    if pt.kind == Kind::Object {
+                        render_param(inout o, in doc, in json, cur);
+                    }
+                    cur = pt.next;
+                }
+            }
+        },
+        Option::None => {},
+    }
+
+    put(inout o, "</ul><p>Inferred effects: <code>eff [");
+    match field(in doc, in json, f, in "performed_effects") {
+        Option::Some(arr_idx) => put_joined_strings(inout o, in doc, in json, arr_idx),
+        Option::None => {},
+    }
+    put(inout o, "]</code>");
+    if !bool_field(in doc, in json, f, in "effects_complete") {
+        put(inout o, " (incomplete: a callee's effects are not known)");
+    }
+    if has_array_elements(in doc, in json, f, in "declared_unperformed") {
+        put(inout o, "; declared but never performed: ");
+        match field(in doc, in json, f, in "declared_unperformed") {
+            Option::Some(arr_idx) => put_joined_strings(inout o, in doc, in json, arr_idx),
+            Option::None => {},
+        }
+    }
+    put(inout o, "</p></article>");
+}
+
+// Render `MayUseReport` compact JSON into HTML in `o`. Returns `true` on valid
+// JSON, `false` if parsing fails.
+pub fn render_footprints_json(inout o: ChunkSeq[u8], in json: Slice[u8]) -> bool {
+    let mut doc = doc_new();
+    let limits = Limits {
+        max_input_bytes: NO_LIMIT,
+        max_depth: SERDE_JSON_NESTING,
+        max_tokens: NO_LIMIT,
+        max_string_bytes: NO_LIMIT,
+        max_total_string_bytes: NO_LIMIT,
+        max_work: NO_LIMIT,
+        max_index_bytes: NO_LIMIT,
+    };
+    let ok = handle Fail[Error] in {
+        doc_parse(inout doc, in json, limits);
+        true
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    };
+    if !ok || doc.tokens.len() == 0 {
+        return false;
+    }
+
+    put(
+        inout o,
+        "<section id=\"codex-may-use\"><h2>May-use footprints</h2><p>Paths each body may touch through its parameters (an over-approximation over the checked body), next to the declared projection. Declared paths no use reaches are broader than the body needs. Inferred effects are the operations and callee rows the body may perform, minus handled effects.</p>"
+    );
+
+    let fns_opt = field(in doc, in json, 0, in "functions");
+    let mut empty = true;
+    match fns_opt {
+        Option::Some(arr_idx) => {
+            let a = tok(in doc.tokens, arr_idx);
+            if a.kind == Kind::Array && wrapping_add(arr_idx, 1) < a.next {
+                empty = false;
+            }
+        },
+        Option::None => {},
+    }
+    if empty {
+        put(inout o, "<p>No documented function body was analysed.</p>");
+    } else {
+        match fns_opt {
+            Option::Some(arr_idx) => {
+                let a = tok(in doc.tokens, arr_idx);
+                let mut cur = wrapping_add(arr_idx, 1);
+                loop {
+                    if cur >= a.next {
+                        break;
+                    }
+                    let ft = tok(in doc.tokens, cur);
+                    if ft.kind == Kind::Object {
+                        render_function(inout o, in doc, in json, cur);
+                    }
+                    cur = ft.next;
+                }
+            },
+            Option::None => {},
+        }
+    }
+
+    match field(in doc, in json, 0, in "unsupported") {
+        Option::Some(arr_idx) => {
+            let a = tok(in doc.tokens, arr_idx);
+            if a.kind == Kind::Array {
+                let mut cur = wrapping_add(arr_idx, 1);
+                loop {
+                    if cur >= a.next {
+                        break;
+                    }
+                    let pair = tok(in doc.tokens, cur);
+                    if pair.kind == Kind::Array {
+                        let n_idx = wrapping_add(cur, 1);
+                        if n_idx < pair.next {
+                            let nt = tok(in doc.tokens, n_idx);
+                            let r_idx = nt.next;
+                            put(inout o, "<p>No may-use analysis for ");
+                            if nt.kind == Kind::String {
+                                escape_string_token(inout o, in json, nt);
+                            }
+                            put(inout o, ": ");
+                            if r_idx < pair.next {
+                                let rt = tok(in doc.tokens, r_idx);
+                                if rt.kind == Kind::String {
+                                    escape_string_token(inout o, in json, rt);
+                                }
+                            }
+                            put(inout o, "</p>");
+                        }
+                    }
+                    cur = pair.next;
+                }
+            }
+        },
+        Option::None => {},
+    }
+
+    put(inout o, "</section>");
+    true
+}

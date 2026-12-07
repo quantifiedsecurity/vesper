@@ -43,6 +43,7 @@ struct Port {
     capabilities: WordFunction,
     modes: WordFunction,
     heatmaps: WordFunction,
+    footprints: WordFunction,
 }
 
 static PORT: OnceLock<Port> = OnceLock::new();
@@ -64,6 +65,7 @@ fn port() -> &'static Port {
             capabilities: compile("capabilities"),
             modes: compile("mode_crossings"),
             heatmaps: compile("heatmaps"),
+            footprints: compile("footprints"),
         }
     })
 }
@@ -107,6 +109,9 @@ fn capabilities_fn(request: &[u8]) -> Vec<u8> {
 }
 fn heatmaps_fn(request: &[u8]) -> Vec<u8> {
     call_bytes(&port().heatmaps, request)
+}
+fn footprints_fn(request: &[u8]) -> Vec<u8> {
+    call_bytes(&port().footprints, request)
 }
 
 const TABLE: swap::RenderTable = swap::RenderTable {
@@ -1069,6 +1074,90 @@ fn heatmaps_match_rust() {
         let rust_html = render(maps);
         let json = serde_json::to_vec(maps).unwrap();
         let raw = heatmaps_fn(&json);
+        let vesper_bytes = swap::decode(raw).unwrap_or_else(|e| panic!("case {idx}: {e}"));
+        let vesper_html = String::from_utf8(vesper_bytes).unwrap();
+        assert_eq!(vesper_html, rust_html, "case {idx} diverged");
+    }
+}
+
+#[test]
+fn footprints_match_rust() {
+    use vesper_doc::Pass;
+    use vesper_doc::footprints::{FunctionMayUse, MayUseReport, ParamMayUse, PathUse, render};
+    use vesper_doc::heatmap::Access;
+
+    let mut cases: Vec<MayUseReport> = vec![
+        MayUseReport::default(),
+        MayUseReport {
+            functions: vec![
+                FunctionMayUse {
+                    function: "transfer<T&U>".to_string(),
+                    parameters: vec![
+                        ParamMayUse {
+                            parameter: "src's".to_string(),
+                            pass: Pass::Inout,
+                            declared: vec!["balance".to_string(), "tag".to_string()],
+                            uses: vec![
+                                PathUse {
+                                    path: "".to_string(),
+                                    access: Access::Read,
+                                },
+                                PathUse {
+                                    path: "balance.cents".to_string(),
+                                    access: Access::Write,
+                                },
+                            ],
+                            unused_declared: vec!["tag&meta".to_string()],
+                        },
+                        ParamMayUse {
+                            parameter: "unused_p".to_string(),
+                            pass: Pass::In,
+                            declared: vec![],
+                            uses: vec![],
+                            unused_declared: vec![],
+                        },
+                        ParamMayUse {
+                            parameter: "sink_p".to_string(),
+                            pass: Pass::Sink,
+                            declared: vec![],
+                            uses: vec![PathUse {
+                                path: "".to_string(),
+                                access: Access::Consume,
+                            }],
+                            unused_declared: vec![],
+                        },
+                    ],
+                    performed_effects: vec!["Fail".to_string(), "Log<A>".to_string()],
+                    effects_complete: false,
+                    declared_unperformed: vec!["Alloc".to_string(), "Net&Io".to_string()],
+                },
+                FunctionMayUse {
+                    function: "pure_helper".to_string(),
+                    parameters: vec![],
+                    performed_effects: vec![],
+                    effects_complete: true,
+                    declared_unperformed: vec![],
+                },
+            ],
+            unsupported: vec![(
+                "bad<fn>".to_string(),
+                "depth \"exceeded\" & 'more'".to_string(),
+            )],
+        },
+    ];
+
+    let fixture = repo().join("crates/vesper-doc/tests/fixtures/account-footprints.json");
+    if let Ok(bytes) = std::fs::read(&fixture)
+        && let Ok(report) = serde_json::from_slice::<MayUseReport>(&bytes)
+    {
+        cases.push(report);
+    }
+
+    port();
+    for (idx, report) in cases.iter().enumerate() {
+        let rust_html = render(report);
+        let json = serde_json::to_vec(report).unwrap();
+        let raw = footprints_fn(&json);
         let vesper_bytes = swap::decode(raw).unwrap_or_else(|e| panic!("case {idx}: {e}"));
         let vesper_html = String::from_utf8(vesper_bytes).unwrap();
         assert_eq!(vesper_html, rust_html, "case {idx} diverged");
