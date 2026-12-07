@@ -46,6 +46,7 @@ struct Port {
     footprints: WordFunction,
     package_impls: WordFunction,
     package_overview: WordFunction,
+    codex_badges: WordFunction,
 }
 
 static PORT: OnceLock<Port> = OnceLock::new();
@@ -70,6 +71,7 @@ fn port() -> &'static Port {
             footprints: compile("footprints"),
             package_impls: compile("package_impls"),
             package_overview: compile("package_overview"),
+            codex_badges: compile("codex_badges"),
         }
     })
 }
@@ -122,6 +124,9 @@ fn package_impls_fn(request: &[u8]) -> Vec<u8> {
 }
 fn package_overview_fn(request: &[u8]) -> Vec<u8> {
     call_bytes(&port().package_overview, request)
+}
+fn codex_badges_fn(request: &[u8]) -> Vec<u8> {
+    call_bytes(&port().codex_badges, request)
 }
 
 const TABLE: swap::RenderTable = swap::RenderTable {
@@ -1313,5 +1318,133 @@ fn package_pages_match_rust() {
         let vesper_bytes = swap::decode(raw).unwrap_or_else(|e| panic!("overview case {idx}: {e}"));
         let vesper_html = String::from_utf8(vesper_bytes).unwrap();
         assert_eq!(vesper_html, rust_html, "overview case {idx} diverged");
+    }
+}
+
+#[test]
+fn codex_badges_match_rust() {
+    use vesper_doc::badges::{Badge, BadgeLevel, CertificateLink, CertificateStatus, Evidence};
+    use vesper_doc::visual::{Visuals, render_codex_html};
+
+    fn extract_badges_section(html: &str) -> &str {
+        let start = html.find("<section id=\"codex-badges\">").unwrap();
+        let rest = &html[start..];
+        let end = rest.find("</section>").unwrap() + "</section>".len();
+        &rest[..end]
+    }
+
+    let doc: Document = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "source_bytes": 0,
+        "module_docs": "",
+        "doc_comments": [],
+        "functions": [],
+        "types": [],
+        "effects": [],
+        "traits": [],
+        "conformances": [],
+        "source_conformances": [],
+        "graph": {"states": [], "edges": [], "omitted": []},
+        "reachability": [],
+        "limitations": []
+    }))
+    .unwrap();
+    let visuals = Visuals::default();
+
+    let base_badges = vec![
+        Badge {
+            item: "verify<T>".to_string(),
+            kind: "function".to_string(),
+            anchors: vec!["Thm.a".to_string()],
+            level: BadgeLevel::Proved,
+            reason: "proved & verified".to_string(),
+            evidence: vec![
+                Evidence {
+                    theorem: "Thm.a".to_string(),
+                    axioms: vec!["propext".to_string(), "quot".to_string()],
+                    module: "Mod.A".to_string(),
+                    lean_version: "4.12.0".to_string(),
+                    artifact_inventory_blake3: "0123456789abcdef0123456789abcdef".to_string(),
+                    auditor_blake3: "aaaa".to_string(),
+                },
+                Evidence {
+                    theorem: "Thm.b<X>".to_string(),
+                    axioms: vec![],
+                    module: "Mod.B".to_string(),
+                    lean_version: "4.12.0".to_string(),
+                    artifact_inventory_blake3: "short".to_string(),
+                    auditor_blake3: "bbbb".to_string(),
+                },
+            ],
+            certificates: vec![],
+        },
+        Badge {
+            item: "State's".to_string(),
+            kind: "type".to_string(),
+            anchors: vec!["Inv.one".to_string(), "Inv.two".to_string()],
+            level: BadgeLevel::Audited,
+            reason: "allowed \"axiom\"".to_string(),
+            evidence: vec![],
+            certificates: vec![],
+        },
+        Badge {
+            item: "unverified_fn".to_string(),
+            kind: "function".to_string(),
+            anchors: vec![],
+            level: BadgeLevel::Unverified,
+            reason: "missing <audit>".to_string(),
+            evidence: vec![],
+            certificates: vec![],
+        },
+    ];
+
+    let mut with_certs = base_badges.clone();
+    with_certs[0].certificates = vec![
+        CertificateLink {
+            module: "Mod.A".to_string(),
+            artifact_inventory_blake3: "0123456789abcdef".to_string(),
+            path: "a/b.olean".to_string(),
+            bytes: 123,
+            blake3: "fedcba9876543210deadbeef".to_string(),
+            status: CertificateStatus::Linked,
+            object_id: Some("artifact:blob:1".to_string()),
+            href: Some("certs/a.olean?x=1&y=2".to_string()),
+        },
+        CertificateLink {
+            module: "Mod.B".to_string(),
+            artifact_inventory_blake3: "0123456789abcdef".to_string(),
+            path: "b/c.olean".to_string(),
+            bytes: 45,
+            blake3: "1234".to_string(),
+            status: CertificateStatus::Linked,
+            object_id: Some("artifact:blob:2<x>".to_string()),
+            href: None,
+        },
+        CertificateLink {
+            module: "Mod.C".to_string(),
+            artifact_inventory_blake3: "0123456789abcdef".to_string(),
+            path: "c/d.olean".to_string(),
+            bytes: 0,
+            blake3: "".to_string(),
+            status: CertificateStatus::Missing,
+            object_id: None,
+            href: None,
+        },
+    ];
+
+    let cases: Vec<Vec<Badge>> = vec![vec![], base_badges, with_certs];
+
+    port();
+    for (idx, badges) in cases.iter().enumerate() {
+        let full_bytes =
+            render_codex_html(&doc, &doc, &visuals, badges, 1, Limits::default()).unwrap();
+        let full_html = String::from_utf8(full_bytes).unwrap();
+        let rust_section = extract_badges_section(&full_html);
+
+        let json = serde_json::to_vec(badges).unwrap();
+        let raw = codex_badges_fn(&json);
+        let vesper_bytes = swap::decode(raw).unwrap_or_else(|e| panic!("case {idx}: {e}"));
+        let vesper_section = String::from_utf8(vesper_bytes).unwrap();
+        assert_eq!(vesper_section, rust_section, "case {idx} diverged");
     }
 }

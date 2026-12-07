@@ -1,0 +1,413 @@
+// `codex-badges` HTML section of `vesper_doc::visual::render_codex_page`
+// in Vesper.
+
+use @vesper/serde::{Doc, Error, Kind, Limits, Token, doc_new, doc_parse};
+use @vesper/serde::index::{next_decoded, tok};
+use self::page::{
+    NO_LIMIT,
+    SERDE_JSON_NESTING,
+    escape_char,
+    escape_string_token,
+    field,
+    put,
+    string_field,
+};
+
+const DIGEST_PREFIX_CHARS: u64 = 16;
+const NO_CHAR: u64 = 0x110000;
+
+const COLOR_PROVED: Str = "#2d7a3e";
+const COLOR_AUDITED: Str = "#a06b00";
+const COLOR_UNVERIFIED: Str = "#777";
+const LABEL_UNVERIFIED: Str = "unverified";
+
+fn str_token_eq(in json: Slice[u8], t: Token, in expected: Str) -> bool {
+    if t.kind != Kind::String || t.escaped {
+        return false;
+    }
+    let exp = expected.as_bytes();
+    let start = wrapping_add(t.start, 1);
+    let end = wrapping_sub(t.end, 1);
+    if wrapping_sub(end, start) != exp.len() {
+        return false;
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= exp.len() {
+            return true;
+        }
+        let jb = json.try_get(wrapping_add(start, i)).unwrap_or(0);
+        let eb = exp.try_get(i).unwrap_or(0);
+        if jb != eb {
+            return false;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn put_joined_strings(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], arr_idx: u64) {
+    let a = tok(in doc.tokens, arr_idx);
+    if a.kind != Kind::Array {
+        return;
+    }
+    let mut cur = wrapping_add(arr_idx, 1);
+    let mut first = true;
+    loop {
+        if cur >= a.next {
+            break;
+        }
+        let t = tok(in doc.tokens, cur);
+        if t.kind == Kind::String {
+            if !first {
+                put(inout o, ", ");
+            }
+            escape_string_token(inout o, in json, t);
+            first = false;
+        }
+        cur = t.next;
+    }
+}
+
+// Escape the first `DIGEST_PREFIX_CHARS` UTF-8 bytes of string token `t` if
+// its decoded length is at least `DIGEST_PREFIX_CHARS` and the boundary is
+// valid; otherwise write nothing (matching `s.get(..16).unwrap_or("")`).
+fn escape_prefix16(inout o: ChunkSeq[u8], in json: Slice[u8], t: Token) {
+    let start = wrapping_add(t.start, 1);
+    let end = wrapping_sub(t.end, 1);
+    if !t.escaped {
+        if wrapping_sub(end, start) < DIGEST_PREFIX_CHARS {
+            return;
+        }
+        let mut p = start;
+        let mut bytes: u64 = 0;
+        loop {
+            if bytes == DIGEST_PREFIX_CHARS {
+                break;
+            }
+            let (c, next) = next_decoded(in json, p, end);
+            if c == NO_CHAR {
+                return;
+            }
+            let step = wrapping_sub(next, p);
+            if wrapping_add(bytes, step) > DIGEST_PREFIX_CHARS {
+                return;
+            }
+            bytes = wrapping_add(bytes, step);
+            p = next;
+        }
+        let mut cur = start;
+        loop {
+            if cur >= p {
+                break;
+            }
+            let (c, next) = next_decoded(in json, cur, end);
+            if c == NO_CHAR {
+                break;
+            }
+            escape_char(inout o, c);
+            cur = next;
+        }
+        return;
+    }
+
+    let mut decoded: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut p = start;
+    loop {
+        let (c, next) = next_decoded(in json, p, end);
+        if c == NO_CHAR {
+            break;
+        }
+        if c < 0x80 {
+            decoded.push(wrapping_u8(c));
+        } else if c < 0x800 {
+            decoded.push(wrapping_u8(0xc0 | (c >> 6)));
+            decoded.push(wrapping_u8(0x80 | (c & 0x3f)));
+        } else if c < 0x10000 {
+            decoded.push(wrapping_u8(0xe0 | (c >> 12)));
+            decoded.push(wrapping_u8(0x80 | ((c >> 6) & 0x3f)));
+            decoded.push(wrapping_u8(0x80 | (c & 0x3f)));
+        } else {
+            decoded.push(wrapping_u8(0xf0 | (c >> 18)));
+            decoded.push(wrapping_u8(0x80 | ((c >> 12) & 0x3f)));
+            decoded.push(wrapping_u8(0x80 | ((c >> 6) & 0x3f)));
+            decoded.push(wrapping_u8(0x80 | (c & 0x3f)));
+        }
+        if decoded.len() == DIGEST_PREFIX_CHARS {
+            let mut q: u64 = 0;
+            loop {
+                if q >= decoded.len() {
+                    return;
+                }
+                let (dc, dnext) = next_decoded(in decoded.as_slice(), q, decoded.len());
+                if dc == NO_CHAR {
+                    return;
+                }
+                escape_char(inout o, dc);
+                q = dnext;
+            }
+        }
+        if decoded.len() > DIGEST_PREFIX_CHARS {
+            return;
+        }
+        p = next;
+    }
+}
+
+fn badge_level_label(in json: Slice[u8], t: Token) -> Str {
+    if str_token_eq(in json, t, in "proved") {
+        "proved"
+    } else if str_token_eq(in json, t, in "audited") {
+        "audited"
+    } else {
+        "unverified"
+    }
+}
+
+fn badge_level_color(in json: Slice[u8], t: Token) -> Str {
+    if str_token_eq(in json, t, in "proved") {
+        COLOR_PROVED
+    } else if str_token_eq(in json, t, in "audited") {
+        COLOR_AUDITED
+    } else {
+        COLOR_UNVERIFIED
+    }
+}
+
+fn put_certificate_cell(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], b: u64) {
+    let arr_idx = match field(in doc, in json, b, in "certificates") {
+        Option::Some(v) => v,
+        Option::None => return,
+    };
+    let a = tok(in doc.tokens, arr_idx);
+    if a.kind != Kind::Array {
+        return;
+    }
+    let mut cur = wrapping_add(arr_idx, 1);
+    let mut first = true;
+    loop {
+        if cur >= a.next {
+            break;
+        }
+        let ct = tok(in doc.tokens, cur);
+        if ct.kind == Kind::Object {
+            if !first {
+                put(inout o, "<br>");
+            }
+            let linked = match string_field(in doc, in json, cur, in "status") {
+                Option::Some(st) => str_token_eq(in json, st, in "linked"),
+                Option::None => false,
+            };
+            let href_opt = string_field(in doc, in json, cur, in "href");
+            let obj_opt = string_field(in doc, in json, cur, in "object_id");
+            let path_opt = string_field(in doc, in json, cur, in "path");
+            if linked {
+                match href_opt {
+                    Option::Some(ht) => {
+                        put(inout o, "<a href=\"");
+                        escape_string_token(inout o, in json, ht);
+                        put(inout o, "\">");
+                        match path_opt {
+                            Option::Some(pt) => escape_string_token(inout o, in json, pt),
+                            Option::None => {},
+                        }
+                        put(inout o, "</a> <code>");
+                        match string_field(in doc, in json, cur, in "blake3") {
+                            Option::Some(bt) => escape_prefix16(inout o, in json, bt),
+                            Option::None => {},
+                        }
+                        put(inout o, "</code>");
+                    },
+                    Option::None => match obj_opt {
+                        Option::Some(ot) => {
+                            match path_opt {
+                                Option::Some(pt) => escape_string_token(inout o, in json, pt),
+                                Option::None => {},
+                            }
+                            put(inout o, " <code>");
+                            escape_string_token(inout o, in json, ot);
+                            put(inout o, "</code>");
+                        },
+                        Option::None => {
+                            match path_opt {
+                                Option::Some(pt) => escape_string_token(inout o, in json, pt),
+                                Option::None => {},
+                            }
+                            put(inout o, ": not in store");
+                        },
+                    },
+                }
+            } else {
+                match path_opt {
+                    Option::Some(pt) => escape_string_token(inout o, in json, pt),
+                    Option::None => {},
+                }
+                put(inout o, ": not in store");
+            }
+            first = false;
+        }
+        cur = ct.next;
+    }
+}
+
+fn put_theorems_cell(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], b: u64) {
+    let mut has_evidence = false;
+    match field(in doc, in json, b, in "evidence") {
+        Option::Some(arr_idx) => {
+            let a = tok(in doc.tokens, arr_idx);
+            if a.kind == Kind::Array && wrapping_add(arr_idx, 1) < a.next {
+                has_evidence = true;
+                let mut cur = wrapping_add(arr_idx, 1);
+                let mut first = true;
+                loop {
+                    if cur >= a.next {
+                        break;
+                    }
+                    let et = tok(in doc.tokens, cur);
+                    if et.kind == Kind::Object {
+                        if !first {
+                            put(inout o, "; ");
+                        }
+                        match string_field(in doc, in json, cur, in "theorem") {
+                            Option::Some(tt) => escape_string_token(inout o, in json, tt),
+                            Option::None => {},
+                        }
+                        put(inout o, " [axioms: ");
+                        match field(in doc, in json, cur, in "axioms") {
+                            Option::Some(ax_idx) =>
+                                put_joined_strings(inout o, in doc, in json, ax_idx),
+                            Option::None => {},
+                        }
+                        put(inout o, "] ");
+                        match string_field(in doc, in json, cur, in "module") {
+                            Option::Some(mt) => escape_string_token(inout o, in json, mt),
+                            Option::None => {},
+                        }
+                        put(inout o, " ");
+                        match string_field(in doc, in json, cur, in "artifact_inventory_blake3") {
+                            Option::Some(bt) => escape_prefix16(inout o, in json, bt),
+                            Option::None => {},
+                        }
+                        first = false;
+                    }
+                    cur = et.next;
+                }
+            }
+        },
+        Option::None => {},
+    }
+    if !has_evidence {
+        match field(in doc, in json, b, in "anchors") {
+            Option::Some(arr_idx) => put_joined_strings(inout o, in doc, in json, arr_idx),
+            Option::None => {},
+        }
+    }
+}
+
+// Render `Vec<Badge>` compact JSON into `<section id="codex-badges">...</section>`.
+pub fn render_badges_json(inout o: ChunkSeq[u8], in json: Slice[u8]) -> bool {
+    let mut doc = doc_new();
+    let limits = Limits {
+        max_input_bytes: NO_LIMIT,
+        max_depth: SERDE_JSON_NESTING,
+        max_tokens: NO_LIMIT,
+        max_string_bytes: NO_LIMIT,
+        max_total_string_bytes: NO_LIMIT,
+        max_work: NO_LIMIT,
+        max_index_bytes: NO_LIMIT,
+    };
+    let ok = handle Fail[Error] in {
+        doc_parse(inout doc, in json, limits);
+        true
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    };
+    if !ok || doc.tokens.len() == 0 {
+        return false;
+    }
+
+    let root = tok(in doc.tokens, 0);
+    if root.kind != Kind::Array {
+        return false;
+    }
+
+    let mut with_certs = false;
+    let mut scan: u64 = 1;
+    loop {
+        if scan >= root.next {
+            break;
+        }
+        let bt = tok(in doc.tokens, scan);
+        if bt.kind == Kind::Object {
+            match field(in doc, in json, scan, in "certificates") {
+                Option::Some(c_idx) => {
+                    let ca = tok(in doc.tokens, c_idx);
+                    if ca.kind == Kind::Array && wrapping_add(c_idx, 1) < ca.next {
+                        with_certs = true;
+                        break;
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        scan = bt.next;
+    }
+
+    put(
+        inout o,
+        "<section id=\"codex-badges\"><h2>Proof badges</h2><table><tr><th>Item</th><th>Badge</th><th>Theorems</th><th>Reason</th>"
+    );
+    if with_certs {
+        put(inout o, "<th>.olean certificates</th>");
+    }
+    put(inout o, "</tr>");
+
+    let mut cur: u64 = 1;
+    loop {
+        if cur >= root.next {
+            break;
+        }
+        let bt = tok(in doc.tokens, cur);
+        if bt.kind == Kind::Object {
+            put(inout o, "<tr><td>");
+            match string_field(in doc, in json, cur, in "kind") {
+                Option::Some(kt) => escape_string_token(inout o, in json, kt),
+                Option::None => {},
+            }
+            put(inout o, " ");
+            match string_field(in doc, in json, cur, in "item") {
+                Option::Some(it) => escape_string_token(inout o, in json, it),
+                Option::None => {},
+            }
+            put(inout o, "</td><td><span class=\"badge badge-");
+            let (label, color) = match string_field(in doc, in json, cur, in "level") {
+                Option::Some(lt) =>
+                    (badge_level_label(in json, lt), badge_level_color(in json, lt)),
+                Option::None => (LABEL_UNVERIFIED, COLOR_UNVERIFIED),
+            };
+            put(inout o, in label);
+            put(inout o, "\" style=\"color:#fff;background:");
+            put(inout o, in color);
+            put(inout o, ";padding:0 .4em;border-radius:.3em\">");
+            put(inout o, in label);
+            put(inout o, "</span></td><td>");
+            put_theorems_cell(inout o, in doc, in json, cur);
+            put(inout o, "</td><td>");
+            match string_field(in doc, in json, cur, in "reason") {
+                Option::Some(rt) => escape_string_token(inout o, in json, rt),
+                Option::None => {},
+            }
+            put(inout o, "</td>");
+            if with_certs {
+                put(inout o, "<td>");
+                put_certificate_cell(inout o, in doc, in json, cur);
+                put(inout o, "</td>");
+            }
+            put(inout o, "</tr>");
+        }
+        cur = bt.next;
+    }
+
+    put(inout o, "</table></section>");
+    true
+}
