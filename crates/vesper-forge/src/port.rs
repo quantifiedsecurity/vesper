@@ -1340,3 +1340,36 @@ pub(crate) fn typed_resolution_head_status(
         max_metadata_bytes as u64,
     )
 }
+
+pub(crate) const LEX_KIND_UNSUPPORTED: u64 = 0;
+pub(crate) const LEX_KIND_IDENT: u64 = 1;
+pub(crate) const LEX_KIND_INT: u64 = 2;
+pub(crate) const LEX_KIND_STRING: u64 = 3;
+pub(crate) const LEX_KIND_LPAREN: u64 = 4;
+pub(crate) const LEX_KIND_RPAREN: u64 = 5;
+pub(crate) const LEX_KIND_LBRACE: u64 = 6;
+pub(crate) const LEX_KIND_RBRACE: u64 = 7;
+pub(crate) const LEX_KIND_PUNCT: u64 = 8;
+
+const TK_CLOSE_PAREN_CODE: u64 = 8;
+const TK_CLOSE_BRACE_CODE: u64 = 10;
+
+pub(crate) fn typed_mapped_kind(k: u64) -> Option<TokenKind> {
+    match binding::fg_typed_mapped_kind(k) {
+        TK_IDENT => Some(TokenKind::Ident),
+        TK_INT => Some(TokenKind::Int),
+        TK_STR => Some(TokenKind::Str),
+        TK_OPEN_PAREN => Some(TokenKind::Open(Delim::Paren)),
+        TK_CLOSE_PAREN_CODE => Some(TokenKind::Close(Delim::Paren)),
+        TK_OPEN_BRACE => Some(TokenKind::Open(Delim::Brace)),
+        TK_CLOSE_BRACE_CODE => Some(TokenKind::Close(Delim::Brace)),
+        TK_PUNCT => Some(TokenKind::Punct),
+        _ => None,
+    }
+}
+
+pub(crate) fn host_emitting_package(is_exp: bool, src_pkg: u32, exp_pkg: u32) -> PackageId {
+    PackageId(
+        binding::fg_host_emitting_package(is_exp, u64::from(src_pkg), u64::from(exp_pkg)) as u32,
+    )
+}

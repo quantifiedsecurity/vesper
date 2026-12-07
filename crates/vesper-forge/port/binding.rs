@@ -25,6 +25,7 @@ unsafe extern "C" {
     fn vesper_forge_fg_host_check_package_known(pkg_known: i64) -> i64;
     fn vesper_forge_fg_host_check_quote_bounds(items_len: i64, max_items: i64, splices: i64, max_splices: i64, out_len: i64, max_output_tokens: i64, text_bytes: i64, max_text_bytes: i64) -> i64;
     fn vesper_forge_fg_host_check_splice(handle_session: i64, handle_exp_session: i64, handle_exp_index: i64, host_session: i64, exp_index: i64, exp_exists: i64, nonce_exists: i64) -> i64;
+    fn vesper_forge_fg_host_emitting_package(is_exp: i64, src_pkg: i64, exp_pkg: i64) -> i64;
     fn vesper_forge_fg_host_validate_scope(scope_session: i64, scope_index: i64, host_session: i64, minted_next: i64) -> i64;
     fn vesper_forge_fg_host_validate_token_tail(text_sym: i64, symbols_len: i64, origin_is_exp: i64, pkg_known: i64, exp_session: i64, host_session: i64, exp_status: i64) -> i64;
     fn vesper_forge_fg_lex(src: *mut u64) -> i64;
@@ -43,6 +44,7 @@ unsafe extern "C" {
     fn vesper_forge_fg_typed_budget_parse(remaining: i64, n: i64, max_val: i64) -> i64;
     fn vesper_forge_fg_typed_budget_used(max_work: i64, remaining: i64) -> i64;
     fn vesper_forge_fg_typed_limits_valid(max_slots: i64, max_input_tokens: i64, max_input_bytes: i64, max_output_tokens: i64, max_output_bytes: i64, max_scope_entries: i64, max_slot_occurrences: i64, max_depth: i64, max_metadata_bytes: i64, max_work: i64) -> i64;
+    fn vesper_forge_fg_typed_mapped_kind(k: i64) -> i64;
     fn vesper_forge_fg_typed_resolution_head_status(remaining: i64, globals: i64, max_input_tokens: i64, tokens_len: i64, ptr_size: i64, metadata_used: i64, max_metadata_bytes: i64) -> i64;
     fn vesper_forge_fg_typed_resolution_tail_work(remaining: i64, tokens_len: i64, parameters: i64, global_dups: i64, local_dups: i64, max_depth: i64, max_val: i64) -> i64;
 }
@@ -173,6 +175,15 @@ pub fn fg_host_check_splice(handle_session: u64, handle_exp_session: u64, handle
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_forge_fg_host_check_splice(handle_session as i64, handle_exp_session as i64, handle_exp_index as i64, host_session as i64, exp_index as i64, exp_exists as i64, nonce_exists as i64) };
+    raw as u64
+}
+
+/// Calls `fg_host_emitting_package` of the Vesper library `forge` (`vesper_forge_fg_host_emitting_package`).
+pub fn fg_host_emitting_package(is_exp: bool, src_pkg: u64, exp_pkg: u64) -> u64 {
+    // SAFETY: `vesper_forge_fg_host_emitting_package` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_forge_fg_host_emitting_package(is_exp as i64, src_pkg as i64, exp_pkg as i64) };
     raw as u64
 }
 
@@ -336,6 +347,15 @@ pub fn fg_typed_limits_valid(max_slots: u64, max_input_tokens: u64, max_input_by
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_forge_fg_typed_limits_valid(max_slots as i64, max_input_tokens as i64, max_input_bytes as i64, max_output_tokens as i64, max_output_bytes as i64, max_scope_entries as i64, max_slot_occurrences as i64, max_depth as i64, max_metadata_bytes as i64, max_work as i64) };
     raw != 0
+}
+
+/// Calls `fg_typed_mapped_kind` of the Vesper library `forge` (`vesper_forge_fg_typed_mapped_kind`).
+pub fn fg_typed_mapped_kind(k: u64) -> u64 {
+    // SAFETY: `vesper_forge_fg_typed_mapped_kind` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_forge_fg_typed_mapped_kind(k as i64) };
+    raw as u64
 }
 
 /// Calls `fg_typed_resolution_head_status` of the Vesper library `forge` (`vesper_forge_fg_typed_resolution_head_status`).

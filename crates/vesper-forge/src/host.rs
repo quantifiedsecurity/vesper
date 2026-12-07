@@ -325,7 +325,24 @@ impl HygieneHost {
 
     /// Package that emitted tokens of origin `o`: the source package, or the
     /// macro package for generated tokens.
+    #[cfg(vesper_port)]
     pub fn emitting_package(&self, o: Origin) -> Result<PackageId, ForgeError> {
+        let (is_exp, src_pkg, exp_pkg) = match o {
+            Origin::Source { package } => (false, package.0, 0),
+            Origin::Expansion(x) => (true, 0, self.expansion(x)?.macro_package.0),
+        };
+        Ok(crate::port::host_emitting_package(is_exp, src_pkg, exp_pkg))
+    }
+
+    /// Package that emitted tokens of origin `o`: the source package, or the
+    /// macro package for generated tokens.
+    #[cfg(not(vesper_port))]
+    pub fn emitting_package(&self, o: Origin) -> Result<PackageId, ForgeError> {
+        self.emitting_package_rust(o)
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    fn emitting_package_rust(&self, o: Origin) -> Result<PackageId, ForgeError> {
         match o {
             Origin::Source { package } => Ok(package),
             Origin::Expansion(x) => Ok(self.expansion(x)?.macro_package),
@@ -1343,5 +1360,21 @@ mod port_tests {
             "ABBA schema_and_host_misc: rust={rust_s:.6}s vesper={vesper_s:.6}s ratio={:.3}x",
             vesper_s / rust_s
         );
+    }
+
+    #[test]
+    fn emitting_package_matches_rust() {
+        let (host, pkg, exp_open, exp_finished, _) = sample_host();
+        for o in [
+            Origin::Source { package: pkg },
+            Origin::Expansion(exp_open.id),
+            Origin::Expansion(exp_finished),
+            Origin::Expansion(ExpansionId {
+                session: SessionId(7),
+                index: 99,
+            }),
+        ] {
+            assert_eq!(host.emitting_package(o), host.emitting_package_rust(o));
+        }
     }
 }

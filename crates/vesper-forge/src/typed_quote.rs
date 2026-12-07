@@ -485,7 +485,29 @@ fn cap_rust(n: usize, max: usize, name: &'static str) -> Result<(), TypedError> 
         Ok(())
     }
 }
+#[cfg(vesper_port)]
 fn mapped(k: K) -> Result<TokenKind, TypedError> {
+    let code = match k {
+        K::Lower | K::Upper | K::SelfKw | K::Let | K::True | K::False => {
+            crate::port::LEX_KIND_IDENT
+        }
+        K::Int => crate::port::LEX_KIND_INT,
+        K::String => crate::port::LEX_KIND_STRING,
+        K::LParen => crate::port::LEX_KIND_LPAREN,
+        K::RParen => crate::port::LEX_KIND_RPAREN,
+        K::LBrace => crate::port::LEX_KIND_LBRACE,
+        K::RBrace => crate::port::LEX_KIND_RBRACE,
+        K::ColonColon | K::Comma | K::Semi | K::Eq => crate::port::LEX_KIND_PUNCT,
+        _ => crate::port::LEX_KIND_UNSUPPORTED,
+    };
+    crate::port::typed_mapped_kind(code).ok_or(TypedError::Unsupported)
+}
+#[cfg(not(vesper_port))]
+fn mapped(k: K) -> Result<TokenKind, TypedError> {
+    mapped_rust(k)
+}
+#[cfg(any(test, not(vesper_port)))]
+fn mapped_rust(k: K) -> Result<TokenKind, TypedError> {
     Ok(match k {
         K::Lower | K::Upper | K::SelfKw | K::Let | K::True | K::False => TokenKind::Ident,
         K::Int => TokenKind::Int,
@@ -2385,6 +2407,83 @@ mod port_tests {
         let vesper_s = (v0 + v1).as_secs_f64();
         println!(
             "ABBA resolution_head_work: rust={rust_s:.6}s vesper={vesper_s:.6}s ratio={:.3}x",
+            vesper_s / rust_s
+        );
+    }
+
+    #[test]
+    fn mapped_matches_rust() {
+        let kinds = [
+            K::Lower,
+            K::Upper,
+            K::SelfKw,
+            K::Let,
+            K::True,
+            K::False,
+            K::Int,
+            K::String,
+            K::LParen,
+            K::RParen,
+            K::LBrace,
+            K::RBrace,
+            K::ColonColon,
+            K::Comma,
+            K::Semi,
+            K::Eq,
+            K::Plus,
+            K::Eof,
+        ];
+        for k in kinds {
+            assert_eq!(mapped(k).ok(), mapped_rust(k).ok());
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA speed benchmark"]
+    fn typed_mapped_kind_speed() {
+        const ITERS: usize = 50_000;
+        let kinds = [
+            K::Lower,
+            K::Int,
+            K::String,
+            K::LParen,
+            K::RParen,
+            K::LBrace,
+            K::RBrace,
+            K::ColonColon,
+            K::Plus,
+        ];
+        let run_rust = || {
+            let mut ok = 0u64;
+            for i in 0..ITERS {
+                ok += u64::from(mapped_rust(kinds[i % kinds.len()]).is_ok());
+            }
+            ok
+        };
+        let run_vesper = || {
+            let mut ok = 0u64;
+            for i in 0..ITERS {
+                ok += u64::from(mapped(kinds[i % kinds.len()]).is_ok());
+            }
+            ok
+        };
+        assert_eq!(run_rust(), run_vesper());
+        let t0 = Instant::now();
+        black_box(run_rust());
+        let r0 = t0.elapsed();
+        let t1 = Instant::now();
+        black_box(run_vesper());
+        let v0 = t1.elapsed();
+        let t2 = Instant::now();
+        black_box(run_vesper());
+        let v1 = t2.elapsed();
+        let t3 = Instant::now();
+        black_box(run_rust());
+        let r1 = t3.elapsed();
+        let rust_s = (r0 + r1).as_secs_f64();
+        let vesper_s = (v0 + v1).as_secs_f64();
+        println!(
+            "ABBA typed_mapped_kind: rust={rust_s:.6}s vesper={vesper_s:.6}s ratio={:.3}x",
             vesper_s / rust_s
         );
     }
