@@ -95,6 +95,13 @@ pub struct DefinitionRegistry {
 impl TryFrom<RegistryWire> for DefinitionRegistry {
     type Error = ForgeError;
     fn try_from(w: RegistryWire) -> Result<Self, ForgeError> {
+        #[cfg(vesper_port)]
+        crate::port::check_schema(
+            "definition registry",
+            w.schema_version,
+            REGISTRY_SCHEMA_VERSION,
+        )?;
+        #[cfg(not(vesper_port))]
         if w.schema_version != REGISTRY_SCHEMA_VERSION {
             return Err(ForgeError::Schema {
                 what: "definition registry",

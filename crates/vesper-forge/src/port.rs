@@ -1147,3 +1147,45 @@ pub(crate) fn registry_check_add_definition(
         _ => Err(ForgeError::UnknownPackage(id.package)),
     }
 }
+
+pub(crate) fn check_schema(
+    what: &'static str,
+    found: u32,
+    expected: u32,
+) -> Result<(), ForgeError> {
+    if binding::fg_check_schema(u64::from(found), u64::from(expected)) {
+        Ok(())
+    } else {
+        Err(ForgeError::Schema {
+            what,
+            found,
+            expected,
+        })
+    }
+}
+
+pub(crate) fn authority_check_duplicate(
+    what: &'static str,
+    id: impl std::fmt::Display,
+    exists: bool,
+) -> Result<(), ForgeError> {
+    if binding::fg_authority_check_duplicate(exists) {
+        Ok(())
+    } else {
+        Err(ForgeError::DuplicateEntry {
+            what,
+            id: id.to_string(),
+        })
+    }
+}
+
+pub(crate) fn host_check_package_known(
+    package: PackageId,
+    pkg_known: bool,
+) -> Result<(), ForgeError> {
+    if binding::fg_host_check_package_known(pkg_known) {
+        Ok(())
+    } else {
+        Err(ForgeError::UnknownPackage(package))
+    }
+}

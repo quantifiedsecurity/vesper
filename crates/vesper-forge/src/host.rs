@@ -170,13 +170,17 @@ impl HygieneHost {
             return Ok(s);
         }
         let n = u32::try_from(self.symbols.len()).unwrap_or(u32::MAX);
-        if n >= self.symbol_limit {
+        #[cfg(vesper_port)]
+        let minted = crate::port::counter_mint(n, self.symbol_limit);
+        #[cfg(not(vesper_port))]
+        let minted = (n < self.symbol_limit).then_some(n);
+        let Some(sym_idx) = minted else {
             return Err(ForgeError::IdentityExhausted {
                 kind: IdentityKind::Symbol,
                 limit: self.symbol_limit,
             });
-        }
-        let s = Symbol(n);
+        };
+        let s = Symbol(sym_idx);
         self.symbols.push(text.to_owned());
         self.symbol_index.insert(text.to_owned(), s);
         Ok(s)
@@ -194,6 +198,9 @@ impl HygieneHost {
 
     /// The definition-site scope of `package`'s top-level environment.
     pub fn module_scope(&mut self, package: PackageId) -> Result<ScopeId, ForgeError> {
+        #[cfg(vesper_port)]
+        crate::port::host_check_package_known(package, self.registry.package(package).is_some())?;
+        #[cfg(not(vesper_port))]
         if self.registry.package(package).is_none() {
             return Err(ForgeError::UnknownPackage(package));
         }
@@ -1240,6 +1247,100 @@ mod port_tests {
         let vesper_s = (v0 + v1).as_secs_f64();
         println!(
             "ABBA host_open_state: rust={rust_s:.6}s vesper={vesper_s:.6}s ratio={:.3}x",
+            vesper_s / rust_s
+        );
+    }
+
+    #[test]
+    fn intern_limit_and_module_scope_match_rust() {
+        let mut reg = DefinitionRegistry::new();
+        let pkg = PackageId(1);
+        reg.add_package(PackageInfo {
+            id: pkg,
+            name: "app".into(),
+            dependencies: BTreeSet::new(),
+        })
+        .unwrap();
+        let limits = IdentityLimits {
+            max_symbols: 1,
+            ..IdentityLimits::default()
+        };
+        let mut host = HygieneHost::with_limits(SessionId(1), reg, limits, QuoteLimits::default());
+        assert_eq!(host.intern("a"), Ok(Symbol(0)));
+        assert_eq!(
+            host.intern("b"),
+            Err(ForgeError::IdentityExhausted {
+                kind: IdentityKind::Symbol,
+                limit: 1,
+            })
+        );
+        assert!(host.module_scope(pkg).is_ok());
+        assert_eq!(
+            host.module_scope(PackageId(99)),
+            Err(ForgeError::UnknownPackage(PackageId(99)))
+        );
+    }
+
+    #[test]
+    #[ignore = "ABBA speed benchmark"]
+    fn schema_and_host_misc_speed() {
+        let mut reg = DefinitionRegistry::new();
+        let pkg = PackageId(1);
+        reg.add_package(PackageInfo {
+            id: pkg,
+            name: "app".into(),
+            dependencies: BTreeSet::new(),
+        })
+        .unwrap();
+        let host = HygieneHost::new(SessionId(1), reg);
+        const ITERS: usize = 50_000;
+        let run_rust = || {
+            let mut ok = 0u64;
+            for _ in 0..ITERS {
+                ok += u64::from(1u32 == 1u32);
+                ok += u64::from(host.registry.package(pkg).is_some());
+                ok += u64::from(host.registry.package(PackageId(99)).is_none());
+            }
+            ok
+        };
+        let run_vesper = || {
+            let mut ok = 0u64;
+            for _ in 0..ITERS {
+                ok += u64::from(crate::port::check_schema("g", 1, 1).is_ok());
+                ok += u64::from(
+                    crate::port::host_check_package_known(
+                        pkg,
+                        host.registry.package(pkg).is_some(),
+                    )
+                    .is_ok(),
+                );
+                ok += u64::from(
+                    crate::port::host_check_package_known(
+                        PackageId(99),
+                        host.registry.package(PackageId(99)).is_some(),
+                    )
+                    .is_err(),
+                );
+            }
+            ok
+        };
+        assert_eq!(run_rust(), run_vesper());
+        let t0 = Instant::now();
+        black_box(run_rust());
+        let r0 = t0.elapsed();
+        let t1 = Instant::now();
+        black_box(run_vesper());
+        let v0 = t1.elapsed();
+        let t2 = Instant::now();
+        black_box(run_vesper());
+        let v1 = t2.elapsed();
+        let t3 = Instant::now();
+        black_box(run_rust());
+        let r1 = t3.elapsed();
+        let rust_s = (r0 + r1).as_secs_f64();
+        let vesper_s = (v0 + v1).as_secs_f64();
+        println!(
+            "ABBA schema_and_host_misc: rust={rust_s:.6}s vesper={vesper_s:.6}s ratio={:.3}x",
             vesper_s / rust_s
         );
     }

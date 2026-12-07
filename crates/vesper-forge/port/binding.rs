@@ -12,6 +12,8 @@ unsafe extern "C" {
     fn vesper_forge_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_forge_seq_free(seq: i64) -> i64;
     fn vesper_forge_live_allocations() -> i64;
+    fn vesper_forge_fg_authority_check_duplicate(exists: i64) -> i64;
+    fn vesper_forge_fg_check_schema(found: i64, expected: i64) -> i64;
     fn vesper_forge_fg_counter_mint(next: i64, limit: i64) -> i64;
     fn vesper_forge_fg_counter_minted(index: i64, next: i64) -> i64;
     fn vesper_forge_fg_delimiters(kinds: *mut u64, max_depth: i64) -> i64;
@@ -19,6 +21,7 @@ unsafe extern "C" {
     fn vesper_forge_fg_host_check_begin_expansion(def_known: i64, def_is_macro: i64, site_is_exp: i64, pkg_known: i64, parent_session: i64, host_session: i64, parent_status: i64) -> i64;
     fn vesper_forge_fg_host_check_expansion_exists(exp_session: i64, host_session: i64, exp_exists: i64) -> i64;
     fn vesper_forge_fg_host_check_expansion_open(exp_session: i64, host_session: i64, exp_status: i64, typed_alive: i64) -> i64;
+    fn vesper_forge_fg_host_check_package_known(pkg_known: i64) -> i64;
     fn vesper_forge_fg_host_check_quote_bounds(items_len: i64, max_items: i64, splices: i64, max_splices: i64, out_len: i64, max_output_tokens: i64, text_bytes: i64, max_text_bytes: i64) -> i64;
     fn vesper_forge_fg_host_check_splice(handle_session: i64, handle_exp_session: i64, handle_exp_index: i64, host_session: i64, exp_index: i64, exp_exists: i64, nonce_exists: i64) -> i64;
     fn vesper_forge_fg_host_validate_scope(scope_session: i64, scope_index: i64, host_session: i64, minted_next: i64) -> i64;
@@ -43,6 +46,24 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_forge_live_allocations() }
+}
+
+/// Calls `fg_authority_check_duplicate` of the Vesper library `forge` (`vesper_forge_fg_authority_check_duplicate`).
+pub fn fg_authority_check_duplicate(exists: bool) -> bool {
+    // SAFETY: `vesper_forge_fg_authority_check_duplicate` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_forge_fg_authority_check_duplicate(exists as i64) };
+    raw != 0
+}
+
+/// Calls `fg_check_schema` of the Vesper library `forge` (`vesper_forge_fg_check_schema`).
+pub fn fg_check_schema(found: u64, expected: u64) -> bool {
+    // SAFETY: `vesper_forge_fg_check_schema` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_forge_fg_check_schema(found as i64, expected as i64) };
+    raw != 0
 }
 
 /// Calls `fg_counter_mint` of the Vesper library `forge` (`vesper_forge_fg_counter_mint`).
@@ -106,6 +127,15 @@ pub fn fg_host_check_expansion_open(exp_session: u64, host_session: u64, exp_sta
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_forge_fg_host_check_expansion_open(exp_session as i64, host_session as i64, exp_status as i64, typed_alive as i64) };
     raw as u64
+}
+
+/// Calls `fg_host_check_package_known` of the Vesper library `forge` (`vesper_forge_fg_host_check_package_known`).
+pub fn fg_host_check_package_known(pkg_known: bool) -> bool {
+    // SAFETY: `vesper_forge_fg_host_check_package_known` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_forge_fg_host_check_package_known(pkg_known as i64) };
+    raw != 0
 }
 
 /// Calls `fg_host_check_quote_bounds` of the Vesper library `forge` (`vesper_forge_fg_host_check_quote_bounds`).
