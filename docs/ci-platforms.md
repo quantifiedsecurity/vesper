@@ -214,7 +214,7 @@ those tagged `self_host_part2` (by the prefixes in `_SELF_HOST_PART2`) as
 proof, verify, Lean extraction and Stage 2 input differentials, by the
 prefixes in `_SELF_HOST_PART3`) as `Self-host differentials 3`, except
 `self_host_proof_lens` (tagged `self_host_part4`, by `_SELF_HOST_PART4`), which
-runs alone as `Self-host differentials 4`, and the rest as
+runs nightly in `self-host-scheduled.yml` (it outgrew an hour of its own, even with eight shards, on 2026-12-07; no BuildBuddy check runs it), and the rest as
 `Self-host differentials`, each on its own runner. The tests of `crates/vesper-hybrid` and
 `crates/vesper-cli-tests` (tag `hybrid_tests`) run as `Hybrid driver tests`: they
 wait for the `hybrid_driver` compile and were the tail that took `Test all

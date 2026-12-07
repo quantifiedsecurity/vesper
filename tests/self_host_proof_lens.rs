@@ -613,7 +613,7 @@ fn check_scenario(port: &Port, s: &Scenario, report: &[u8], evaluator: bool) -> 
 
 #[test]
 fn proof_runs_match_rust() {
-    // Bazel runs one test per shard ("test/self_host_proof_lens" has three
+    // Bazel runs one test per shard ("test/self_host_proof_lens" has eight
     // shards): the 53 fake-toolchain scenarios and the fixed reports, counted
     // in that order, are dealt out by position. Without the Bazel variables
     // one run does them all.

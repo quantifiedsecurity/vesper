@@ -101,8 +101,8 @@ _SELF_HOST_PART3 = (
     "verif",
 )
 
-# Name prefixes, after `self_host_`, of the differentials that BuildBuddy runs
-# as "Self-host differentials 4" (tag `self_host_part4`), checked before
+# Name prefixes, after `self_host_`, of the differentials that GitHub Actions runs
+# nightly in .github/workflows/self-host-scheduled.yml (tag `self_host_part4`), checked before
 # _SELF_HOST_PART3. In "Self-host differentials 3" self_host_proof_lens shared
 # the runner with self_host_proof_audit and was still running when the check
 # hit the hour on 2026-12-06.
@@ -373,7 +373,7 @@ def vesper_crate(
         # also get `self_host_codegen` and run as "Self-host codegen
         # differentials". Those in _SELF_HOST_PART2 also get `self_host_part2`
         # and run as "Self-host differentials 2", those in _SELF_HOST_PART4 get
-        # `self_host_part4` and run as "Self-host differentials 4", those in
+        # `self_host_part4` and run nightly (self-host-scheduled.yml), those in
         # _SELF_HOST_PART3 get `self_host_part3` and run as "Self-host
         # differentials 3"; the rest run as "Self-host differentials".
         test_name = label.split("/")[-1]
