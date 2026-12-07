@@ -351,7 +351,6 @@ enum Step {
     // (`VESPER_HYBRID_ASSEMBLE=0` and `VESPER_HYBRID_LOAD=0` no longer
     // exist).
     Load = 2,
-    PackageVsys = 7,
     VsysRun = 8,
     LibBuild = 10,
     Optimize = 12,
@@ -376,7 +375,9 @@ enum Step {
     VerifiedInput = 62,
     /// Load the package the Vesper driver found at the input (#1896).
     LoadPackage = 70,
-    // 74 (`VsysNames`) moved to @vesper/vsys (#2760), and 75 (`Graph`, the
+    // 7 (`PackageVsys`, whether the loaded package carries `.vsys` libraries)
+    // is gone: the answers of `LoadPackage` and `hd_assembled` carry it
+    // (`PACKAGE_VSYS`). 74 (`VsysNames`) moved to @vesper/vsys (#2760), and 75 (`Graph`, the
     // Vesper driver's own read of the package graph, #1986 slice 2) is gone:
     // the graph's bytes go to `hd_assembled` with the assembly.
     /// The checked world's declarations, for the Vesper driver to hold.
@@ -384,9 +385,8 @@ enum Step {
     HirInput = 82,
 }
 
-const STEPS: [Step; 25] = [
+const STEPS: [Step; 24] = [
     Step::Load,
-    Step::PackageVsys,
     Step::VsysRun,
     Step::LibBuild,
     Step::Optimize,
@@ -419,6 +419,9 @@ const PANIC: i64 = -2;
 /// `hd_assembled` could not decode the graph's bytes: the Vesper driver goes
 /// on with `LoadPackage`, which reads the package here.
 const HANDED_BACK: i64 = -3;
+/// Added to the answer of a package load that kept its package (the
+/// answer is otherwise 0) when the package carries `.vsys` libraries.
+const PACKAGE_VSYS: i64 = 1 << 40;
 
 impl Session {
     fn parsed(&self) -> Result<&parser::Parse, String> {
@@ -450,7 +453,8 @@ impl Session {
     }
 
     /// The end of `LoadPackage`: reports an assembled package's errors
-    /// (their count), or keeps it (0).
+    /// (their count), or keeps it (0, or `PACKAGE_VSYS` when it carries
+    /// `.vsys` libraries).
     fn package_loaded(&mut self, mut assembled: packages::Assembled) -> i64 {
         if !assembled.ok() {
             crate::package_diagnostics(&assembled, &assembled.diagnostics, self.o.json);
@@ -465,8 +469,9 @@ impl Session {
             green: parser::parse("").green,
             diagnostics: vec![],
         });
+        let vsys = !assembled.vsys.is_empty();
         self.loaded = Some(assembled);
-        0
+        if vsys { PACKAGE_VSYS } else { 0 }
     }
 
     fn step(&mut self, step: Step, arg: &[u8]) -> Result<i64, String> {
@@ -507,7 +512,6 @@ impl Session {
                     io::read_to_string(arg).map_err(|e| format!("{}: {e}", o.input()))?;
                 Ok(0)
             }
-            Step::PackageVsys => Ok(count(self.package_vsys().len())),
             Step::VsysRun => {
                 // Programs over package-carried imports check and run only
                 // through the Bridge lowering (#1150).

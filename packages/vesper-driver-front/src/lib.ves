@@ -10,8 +10,8 @@ use self::hir_json::{module_json_words};
 use @vesper/verify-source::boolean_contract::{prepare, Preparation};
 use @vesper/verify-source::DEFAULT_SEARCH_BUDGET;
 use self::host::{
-    HostSession, host_session_new, dh_assembled, dh_front_begin, dh_help, dh_open, dh_parsed,
-    dh_parsed_sugar, dh_print, dh_step, dh_text, dh_write
+    HostSession, host_session_new, dh_assembled, dh_front_begin, dh_has_vsys, dh_help, dh_open,
+    dh_parsed, dh_parsed_sugar, dh_print, dh_set_vsys, dh_step, dh_text, dh_write
 };
 use @vesper/driver::{
     Args, Options, args_new, args_push, parse, parsed_ok, parsed_help, parsed_script_help,
@@ -72,10 +72,6 @@ pub fn step_load() -> u32 {
 // The driver reports every syntax error itself (`parse_front`); a session
 // parse with any left is the driver's bug.
 const UNREPORTED_SYNTAX: Str = "driver: the session's parse has syntax errors the driver did not report";
-
-pub fn step_package_vsys() -> u32 {
-    7
-}
 
 pub fn step_vsys_run() -> u32 {
     8
@@ -158,6 +154,21 @@ pub fn panic_code() -> i64 {
 // goes on with `LoadPackage` (`HANDED_BACK` of crates/vesper-hybrid/src/driver.rs).
 pub fn handed_back_code() -> i64 {
     -3
+}
+
+// Added to the answer of a package load that succeeded (or reported its
+// errors) when the package carries `.vsys` libraries (`PACKAGE_VSYS` of
+// crates/vesper-hybrid/src/driver.rs).
+const PACKAGE_VSYS_FLAG: i64 = 1099511627776;
+
+// `load` without the vsys flag, which the session keeps: the load's error
+// count, or a failure code.
+fn finish_load(inout s: HostSession, r: i64) -> i64 eff [Ffi[HybridDriver]] {
+    if r < PACKAGE_VSYS_FLAG {
+        return r;
+    }
+    dh_set_vsys(inout s);
+    wrapping_sub(r, PACKAGE_VSYS_FLAG)
 }
 
 pub fn stdout_stream() -> u32 {
@@ -342,6 +353,7 @@ pub fn load_package(
         GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
             let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
             let r = dh_assembled(inout s, in words.as_slice(), in bytes.as_slice());
+            let r = finish_load(inout s, r);
             // The host could not decode the graph's bytes: the Rust loader
             // reads the package below.
             if r != handed_back_code() {
@@ -367,6 +379,7 @@ pub fn load_package(
         GraphRead::GraphHandedBack => {},
     }
     let r = step(inout s, step_load_package());
+    let r = finish_load(inout s, r);
     if r != 0 {
         return r;
     }
@@ -377,7 +390,8 @@ pub fn load_package(
     let words = assembled_words(in graph.as_slice());
     // The host read this graph itself: it holds no bytes of the driver's.
     let no_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    dh_assembled(inout s, in words.as_slice(), in no_bytes.as_slice())
+    let r = dh_assembled(inout s, in words.as_slice(), in no_bytes.as_slice());
+    finish_load(inout s, r)
 }
 
 // `packages::is_package`: `path.is_dir() && path.join("Loom.toml").is_file()`.
@@ -688,11 +702,7 @@ pub fn drive_front(
         return FrontEnd::FrontDone(error(in UNREPORTED_SYNTAX.as_bytes()));
     }
     let lib = lib_mode(in o);
-    let r = step(inout s, step_package_vsys());
-    if is_failure(r) {
-        return FrontEnd::FrontDone(pass_failed(in s, r));
-    }
-    if r > 0 && !lib {
+    if dh_has_vsys(in s) && !lib {
         return FrontEnd::FrontDone(pass(inout s, step_vsys_run()));
     }
     let r = check(inout s);
