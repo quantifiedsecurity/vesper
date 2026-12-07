@@ -613,7 +613,61 @@ fn libc_symbols() -> Vec<(&'static str, *const u8)> {
             n_size: u32,
             arguments: *const c_void,
         ) -> u32;
+        fn LocalAlloc(u_flags: u32, u_bytes: usize) -> *mut c_void;
         fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        fn GetFullPathNameW(
+            lp_file_name: *const u16,
+            n_buffer_length: u32,
+            lp_buffer: *mut u16,
+            lp_file_part: *mut *mut u16,
+        ) -> u32;
+        fn SetFileInformationByHandle(
+            h_file: *mut c_void,
+            file_information_class: i32,
+            lp_file_information: *const c_void,
+            dw_buffer_size: u32,
+        ) -> i32;
+        fn ReadProcessMemory(
+            h_process: *mut c_void,
+            lp_base_address: *const c_void,
+            lp_buffer: *mut c_void,
+            n_size: usize,
+            lp_number_of_bytes_read: *mut usize,
+        ) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn DuplicateHandle(
+            h_source_process_handle: *mut c_void,
+            h_source_handle: *mut c_void,
+            h_target_process_handle: *mut c_void,
+            lp_target_handle: *mut *mut c_void,
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_options: u32,
+        ) -> i32;
+        fn InitializeProcThreadAttributeList(
+            lp_attribute_list: *mut c_void,
+            dw_attribute_count: u32,
+            dw_flags: u32,
+            lp_size: *mut usize,
+        ) -> i32;
+        fn UpdateProcThreadAttribute(
+            lp_attribute_list: *mut c_void,
+            dw_flags: u32,
+            attribute: usize,
+            lp_value: *const c_void,
+            cb_size: usize,
+            lp_previous_value: *mut c_void,
+            lp_return_size: *mut usize,
+        ) -> i32;
+        fn DeleteProcThreadAttributeList(lp_attribute_list: *mut c_void);
+        fn QueryPerformanceCounter(lp_performance_count: *mut i64) -> i32;
+        fn QueryPerformanceFrequency(lp_frequency: *mut i64) -> i32;
+        fn SetInformationJobObject(
+            h_job: *mut c_void,
+            job_object_information_class: i32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
     }
     vec![
         ("GetCommandLineW", GetCommandLineW as *const u8),
@@ -694,7 +748,40 @@ fn libc_symbols() -> Vec<(&'static str, *const u8)> {
         ("RtlMoveMemory", RtlMoveMemory as *const u8),
         ("GetModuleHandleW", GetModuleHandleW as *const u8),
         ("FormatMessageW", FormatMessageW as *const u8),
+        ("LocalAlloc", LocalAlloc as *const u8),
         ("LocalFree", LocalFree as *const u8),
+        ("GetFullPathNameW", GetFullPathNameW as *const u8),
+        (
+            "SetFileInformationByHandle",
+            SetFileInformationByHandle as *const u8,
+        ),
+        ("ReadProcessMemory", ReadProcessMemory as *const u8),
+        ("GetCurrentProcess", GetCurrentProcess as *const u8),
+        ("DuplicateHandle", DuplicateHandle as *const u8),
+        (
+            "InitializeProcThreadAttributeList",
+            InitializeProcThreadAttributeList as *const u8,
+        ),
+        (
+            "UpdateProcThreadAttribute",
+            UpdateProcThreadAttribute as *const u8,
+        ),
+        (
+            "DeleteProcThreadAttributeList",
+            DeleteProcThreadAttributeList as *const u8,
+        ),
+        (
+            "QueryPerformanceCounter",
+            QueryPerformanceCounter as *const u8,
+        ),
+        (
+            "QueryPerformanceFrequency",
+            QueryPerformanceFrequency as *const u8,
+        ),
+        (
+            "SetInformationJobObject",
+            SetInformationJobObject as *const u8,
+        ),
         ("GetFileAttributesW", GetFileAttributesW as *const u8),
         ("SetFileAttributesW", SetFileAttributesW as *const u8),
         ("CopyFileW", CopyFileW as *const u8),

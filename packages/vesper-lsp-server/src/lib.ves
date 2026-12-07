@@ -265,6 +265,7 @@ fn refuse_note(inout s: Server, r: Refusal, limits: Plimits) -> Next {
     }
 }
 
+const TAG_NULL: u64 = 0;
 const TAG_ARRAY: u64 = 6;
 const LENS_MEMBERS: u64 = 2;
 const POSITION_MEMBERS: u64 = 2;
@@ -336,6 +337,32 @@ fn answer_lens(
         lens_string(inout words, inout pool, in "start");
         lens_position(inout words, inout pool, lens.line, lens.character);
     }
+    if encode_step(in words.as_slice(), in pool.as_slice(), limits, inout s.r#out) {
+        Next::NextGo
+    } else {
+        fail(inout s, in "LSP OutputLimit")
+    }
+}
+
+fn answer_null(
+    inout s: Server,
+    in doc: Doc,
+    in body: Slice[u8],
+    env: Env,
+    limits: Plimits
+) -> Next {
+    let mut words = ChunkSeq::new[u64]();
+    let mut pool = ChunkSeq::new[u8]();
+    words.push(Envelope::Response);
+    words.push(env.id_tag);
+    words.push(wrapping_u64(env.id_int));
+    if env.id_tag == Id::String {
+        decoded(in doc, in body, env.id, inout pool);
+    }
+    words.push(0);
+    words.push(pool.len());
+    words.push(PAYLOAD_RESULT);
+    words.push(TAG_NULL);
     if encode_step(in words.as_slice(), in pool.as_slice(), limits, inout s.r#out) {
         Next::NextGo
     } else {
@@ -511,12 +538,13 @@ fn frame(
             }
         }
         let initialize = method_is(in s.method[0..s.method.len()], "initialize");
-        let shutdown = method_is(in s.method[0..s.method.len()], "shutdown");
+        if method_is(in s.method[0..s.method.len()], "shutdown") {
+            s.state = STATE_SHUTDOWN;
+            return answer_null(inout s, in doc, in body, env, limits);
+        }
         let next = engine(inout s, in body);
         if initialize {
             s.state = STATE_RUNNING;
-        } else if shutdown {
-            s.state = STATE_SHUTDOWN;
         }
         return next;
     }
@@ -535,23 +563,30 @@ fn frame(
     );
     match r {
         Refusal::RfNone => {
+            if method_is(in s.method.as_slice(), in "exit") {
+                if s.state == STATE_SHUTDOWN {
+                    return Next::NextDone;
+                }
+                return fail(inout s, in "LSP exit before shutdown");
+            }
             let track = method_is(in s.method.as_slice(), in "textDocument/didOpen")
                 || method_is(in s.method.as_slice(), in "textDocument/didChange")
                 || method_is(in s.method.as_slice(), in "textDocument/didClose");
+            if !track {
+                return Next::NextGo;
+            }
             let before = s.r#out.len();
             let next = engine(inout s, in body);
-            if track {
-                if acknowledged(
-                    in s.r#out[before..s.r#out.len()],
-                    limits,
-                    in doc,
-                    in body,
-                    env.params
-                ) {
-                    observe(inout s.snapshots, in s.method.as_slice(), in doc, in body, env.params);
-                } else {
-                    forget(inout s.snapshots, in doc, in body, env.params);
-                }
+            if acknowledged(
+                in s.r#out[before..s.r#out.len()],
+                limits,
+                in doc,
+                in body,
+                env.params
+            ) {
+                observe(inout s.snapshots, in s.method.as_slice(), in doc, in body, env.params);
+            } else {
+                forget(inout s.snapshots, in doc, in body, env.params);
             }
             next
         },
