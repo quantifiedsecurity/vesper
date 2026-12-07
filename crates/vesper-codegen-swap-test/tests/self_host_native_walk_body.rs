@@ -14162,6 +14162,20 @@ fn vesper_three_guard_never_locals_match() {
     });
 }
 
+#[test]
+fn vesper_examples_projections_matches() {
+    big_stack(|| {
+        let src = std::fs::read_to_string(check_harness::repo().join("examples/projections.ves"))
+            .expect("read examples/projections.ves");
+        let parsed = vesper::parser::parse(&src);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let total = both("examples_projections", &checked.world, true);
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 const INOUT_PROJ_SOURCE: &str = "
 struct Sub {
     x: i64,
