@@ -19,9 +19,12 @@ use @vesper/lsp::{
     refusal, refusal_code, refusal_message, Refusal, default_limits
 };
 use @vesper/serde::{Doc, Kind};
-use @vesper/lsp::commands::{gate_execute_command, get, kind_is, int32};
+use @vesper/lsp::commands::{gate_execute_command, get, int32, is_hierarchical_symbols, kind_is};
+use @vesper/lsp-features::{document_symbols_json};
 use @vesper/lsp-proof-run::source::{Lens, title, premise_title};
-use @vesper/lsp-proof-run::source_documents::{Documents, documents, observe, forget, lookup_lenses};
+use @vesper/lsp-proof-run::source_documents::{
+    Documents, documents, forget, lookup_lenses, lookup_text, observe
+};
 use @vesper/driver-engines::{
     lsp_engine_deadline, lsp_engine_error_text, lsp_engine_exit, lsp_engine_frame, lsp_engine_start,
     lsp_engine_take, lsp_engine_tick
@@ -115,6 +118,8 @@ struct Server {
     state: u64,
     gate: Gate,
     snapshots: Documents,
+    checked_docs: Documents,
+    hierarchical: bool,
     method: ChunkSeq[u8],
     client: Client
 }
@@ -344,6 +349,53 @@ fn answer_lens(
     }
 }
 
+fn push_u64(inout dst: ChunkSeq[u8], n: u64) {
+    if n == 0 {
+        dst.push(48);
+        return;
+    }
+    let mut rev = ChunkSeq::new[u8]();
+    let mut v = n;
+    while v > 0 {
+        let d = v % 10;
+        rev.push(wrapping_u8(wrapping_add(48, d)));
+        v = v / 10;
+    }
+    let mut i = rev.len();
+    while i > 0 {
+        i = wrapping_sub(i, 1);
+        match rev.try_get(i) {
+            Option::Some(b) => dst.push(b),
+            Option::None => {}
+        }
+    }
+}
+
+fn answer_document_symbol(
+    inout s: Server,
+    env: Env,
+    limits: Plimits,
+    in json_result: Slice[u8]
+) -> Next {
+    let mut json_body = ChunkSeq::new[u8]();
+    json_body.extend(in "{\"id\":".as_bytes());
+    push_u64(inout json_body, wrapping_u64(env.id_int));
+    json_body.extend(in ",\"jsonrpc\":\"2.0\",\"result\":".as_bytes());
+    json_body.extend(in json_result);
+    json_body.push(125);
+    let mut hdr = ChunkSeq::new[u8]();
+    hdr.extend(in "Content-Length: ".as_bytes());
+    push_u64(inout hdr, json_body.len());
+    hdr.extend(in "\r\n\r\n".as_bytes());
+    let total = wrapping_add(hdr.len(), json_body.len());
+    if total > limits.max_reply_bytes {
+        return fail(inout s, in "LSP OutputLimit");
+    }
+    s.r#out.extend(in hdr.as_slice());
+    s.r#out.extend(in json_body.as_slice());
+    Next::NextGo
+}
+
 fn answer_null(
     inout s: Server,
     in doc: Doc,
@@ -431,7 +483,7 @@ fn acknowledged(
     in request: Doc,
     in request_bytes: Slice[u8],
     params: u64
-) -> bool {
+) -> u64 {
     let td = get(in request, in request_bytes, params, in "textDocument");
     let key = get(in request, in request_bytes, td, in "uri");
     let expected = int32(
@@ -447,7 +499,7 @@ fn acknowledged(
         let rd = read_step(in frames, inout at, limits);
         match rd.step {
             Step::ReadFrame => {},
-            _ => return false,
+            _ => return 0,
         }
         let body = frames[rd.start..wrapping_add(rd.start, rd.len)];
         let parsed = parse_step(inout doc, in body, limits);
@@ -465,14 +517,23 @@ fn acknowledged(
                 decoded(in doc, in body, field, inout actual);
                 match String::from_utf8(in actual.as_slice()) {
                     Option::Some(label) => if method_is(in uri.as_slice(), in label.as_str()) {
-                        return true;
+                        let vesper = get(in doc, in body, p, in "vesper");
+                        let status = get(in doc, in body, vesper, in "status");
+                        if kind_is(in doc, status, Kind::String) {
+                            let mut st = ChunkSeq::new[u8]();
+                            decoded(in doc, in body, status, inout st);
+                            if method_is(in st.as_slice(), in "checked") {
+                                return 2;
+                            }
+                        }
+                        return 1;
                     },
                     Option::None => {},
                 }
             }
         }
     }
-    false
+    0
 }
 // One frame body.
 fn frame(
@@ -536,6 +597,31 @@ fn frame(
                 Option::None => {},
             }
         }
+        if method_is(in s.method.as_slice(), in "textDocument/documentSymbol")
+            && env.id_tag == Id::Int
+            && env.id_int >= 0
+        {
+            let mut doc_uri = ChunkSeq::new[u8]();
+            let mut doc_src = ChunkSeq::new[u8]();
+            if lookup_text(
+                in s.checked_docs,
+                in doc,
+                in body,
+                env.params,
+                inout doc_uri,
+                inout doc_src
+            ) {
+                let mut syms = ChunkSeq::new[u8]();
+                if document_symbols_json(
+                    in doc_uri.as_slice(),
+                    in doc_src.as_slice(),
+                    s.hierarchical,
+                    inout syms
+                ) {
+                    return answer_document_symbol(inout s, env, limits, in syms.as_slice());
+                }
+            }
+        }
         let initialize = method_is(in s.method[0..s.method.len()], "initialize");
         if method_is(in s.method[0..s.method.len()], "shutdown") {
             s.state = STATE_SHUTDOWN;
@@ -544,6 +630,7 @@ fn frame(
         let next = engine(inout s, in body);
         if initialize {
             s.state = STATE_RUNNING;
+            s.hierarchical = is_hierarchical_symbols(in doc, in body, env.params);
         }
         return next;
     }
@@ -576,16 +663,22 @@ fn frame(
             }
             let before = s.r#out.len();
             let next = engine(inout s, in body);
-            if acknowledged(
+            let ack = acknowledged(
                 in s.r#out[before..s.r#out.len()],
                 limits,
                 in doc,
                 in body,
                 env.params
-            ) {
+            );
+            if ack != 0 {
                 observe(inout s.snapshots, in s.method.as_slice(), in doc, in body, env.params);
             } else {
                 forget(inout s.snapshots, in doc, in body, env.params);
+            }
+            if ack == 2 {
+                observe(inout s.checked_docs, in s.method.as_slice(), in doc, in body, env.params);
+            } else {
+                forget(inout s.checked_docs, in doc, in body, env.params);
             }
             next
         },
@@ -607,6 +700,8 @@ pub fn serve(
         state: STATE_UNINITIALIZED,
         gate: gate_new(),
         snapshots: documents(),
+        checked_docs: documents(),
+        hierarchical: false,
         method: ChunkSeq::new(),
         client: no_client()
     };
@@ -724,6 +819,8 @@ pub fn serve_live(
         state: STATE_UNINITIALIZED,
         gate: gate_new(),
         snapshots: documents(),
+        checked_docs: documents(),
+        hierarchical: false,
         method: ChunkSeq::new(),
         client: client
     };

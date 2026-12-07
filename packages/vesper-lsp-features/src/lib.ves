@@ -123,33 +123,40 @@ fn symbol(inout r#out: ChunkSeq[u8], inout index: Ix, i: u64, in uri: Str, legac
     true
 }
 
-// The answer to one `textDocument/documentSymbol` request on `index`, in the
-// hierarchical shape or the session's legacy `SymbolInformation` shape,
-// appended to `out` as `R<json>` or `E<error>`.
-fn symbols_answer(inout r#out: ChunkSeq[u8], inout index: Ix, in uri: Str, hierarchical: bool) {
+fn symbols_json_body(
+    inout body: ChunkSeq[u8],
+    inout index: Ix,
+    in uri: Str,
+    hierarchical: bool,
+    inout err_code: u64,
+    inout err_span: SpanError
+) -> bool {
     if ix_err(in index) != ERR_NONE {
-        put_error_answer(inout r#out, ix_err(in index), ix_span_err(in index));
-        return;
+        err_code = ix_err(in index);
+        err_span = ix_span_err(in index);
+        return false;
     }
     let mut remaining = MAX_OUTPUT_BYTES;
     let mut total: u64 = 2;
-    let mut body = ChunkSeq::new[u8]();
     body.push(91);
     let mut symbol_json = ChunkSeq::new[u8]();
     for i in 0..decl_count(in index) {
         if decl_name_len(in index, i) > remaining {
-            put_error_answer(inout r#out, ERR_OUTPUT_BYTES, SpanError::InvalidLimits);
-            return;
+            err_code = ERR_OUTPUT_BYTES;
+            err_span = SpanError::InvalidLimits;
+            return false;
         }
         symbol_json.clear();
         if !symbol(inout symbol_json, inout index, i, in uri, false) {
-            put_error_answer(inout r#out, ix_err(in index), ix_span_err(in index));
-            return;
+            err_code = ix_err(in index);
+            err_span = ix_span_err(in index);
+            return false;
         }
         let n = symbol_json.len();
         if n >= remaining {
-            put_error_answer(inout r#out, ERR_OUTPUT_BYTES, SpanError::InvalidLimits);
-            return;
+            err_code = ERR_OUTPUT_BYTES;
+            err_span = SpanError::InvalidLimits;
+            return false;
         }
         remaining = wrapping_sub(remaining, wrapping_add(n, 1));
         if i > 0 {
@@ -162,19 +169,85 @@ fn symbols_answer(inout r#out: ChunkSeq[u8], inout index: Ix, in uri: Str, hiera
         } else {
             symbol_json.clear();
             if !symbol(inout symbol_json, inout index, i, in uri, true) {
-                put_error_answer(inout r#out, ix_err(in index), ix_span_err(in index));
-                return;
+                err_code = ix_err(in index);
+                err_span = ix_span_err(in index);
+                return false;
             }
             put_bytes(inout body, in symbol_json.as_slice());
         }
     }
     if total > MAX_OUTPUT_BYTES {
-        put_error_answer(inout r#out, ERR_OUTPUT_BYTES, SpanError::InvalidLimits);
-        return;
+        err_code = ERR_OUTPUT_BYTES;
+        err_span = SpanError::InvalidLimits;
+        return false;
     }
     body.push(93);
+    true
+}
+
+// The answer to one `textDocument/documentSymbol` request on `index`, in the
+// hierarchical shape or the session's legacy `SymbolInformation` shape,
+// appended to `out` as `R<json>` or `E<error>`.
+fn symbols_answer(inout r#out: ChunkSeq[u8], inout index: Ix, in uri: Str, hierarchical: bool) {
+    let mut body = ChunkSeq::new[u8]();
+    let mut err_code: u64 = ERR_NONE;
+    let mut err_span = SpanError::InvalidLimits;
+    if !symbols_json_body(
+        inout body,
+        inout index,
+        in uri,
+        hierarchical,
+        inout err_code,
+        inout err_span
+    ) {
+        put_error_answer(inout r#out, err_code, err_span);
+        return;
+    }
     r#out.push(82);
     put_bytes(inout r#out, in body.as_slice());
+}
+
+fn default_index_limits() -> Limits {
+    Limits {
+        max_source_bytes: 131072,
+        max_lines: 32769,
+        max_metadata_bytes: 1048576,
+        max_work: 2097152,
+        max_edits: 256,
+        max_output_bytes: 262144,
+        max_diagnostics: 256,
+        max_labels: 1024,
+        max_fixes: 256,
+        max_text_bytes: 131072
+    }
+}
+
+pub fn document_symbols_json(
+    in uri: Slice[u8],
+    in src: Slice[u8],
+    hierarchical: bool,
+    inout r#out: ChunkSeq[u8]
+) -> bool {
+    let uri_s = match String::from_utf8(in uri) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let src_s = match String::from_utf8(in src) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let limits = default_index_limits();
+    let mut index = index_new(sink src_s, in limits);
+    let mut err_code: u64 = ERR_NONE;
+    let mut err_span = SpanError::InvalidLimits;
+    symbols_json_body(
+        inout r#out,
+        inout index,
+        in uri_s.as_str(),
+        hierarchical,
+        inout err_code,
+        inout err_span
+    )
 }
 
 // Task "symbols": the ten index-limit words, the shape (1 hierarchical, 0
