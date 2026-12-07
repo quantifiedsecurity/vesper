@@ -3135,27 +3135,25 @@ fn stage1_front_end_runs_under_vwasm() {
         let dir = fresh("vwasm-stage1");
         let runner = build_runner(&dir);
         let a = stage_a(&dir);
-        let frontend: Vec<String> = FRONTEND
-            .iter()
-            .map(|p| std::fs::read_to_string(root.join(p)).unwrap())
-            .collect();
+        let read_lf = |p: &std::path::Path| -> String {
+            std::fs::read_to_string(p).unwrap().replace("\r\n", "\n")
+        };
+        let frontend: Vec<String> = FRONTEND.iter().map(|p| read_lf(&root.join(p))).collect();
         let frontend = frontend.join("\n");
         let expected = stage1_results();
         assert_eq!(expected.len(), STAGE1_PROGRAMS, "stage1.lock programs");
         let mut failures = vec![];
         for (tag, (name, result)) in expected.iter().enumerate() {
             let (body, entry) = if name == BYTE_CLASSES {
-                let probe =
-                    std::fs::read_to_string(root.join("bootstrap/byte-class-probe.ves")).unwrap();
+                let probe = read_lf(&root.join("bootstrap/byte-class-probe.ves"));
                 (
                     format!("{frontend}{}{probe}", source_module(&[])),
                     "byte_class_probe",
                 )
             } else {
-                let source =
-                    std::fs::read(root.join(format!("bootstrap/corpus/{name}.ves"))).unwrap();
+                let source = read_lf(&root.join(format!("bootstrap/corpus/{name}.ves")));
                 (
-                    format!("{frontend}{}", source_module(&source)),
+                    format!("{frontend}{}", source_module(source.as_bytes())),
                     "parse_main",
                 )
             };
