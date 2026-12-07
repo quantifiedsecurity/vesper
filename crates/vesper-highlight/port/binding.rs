@@ -17,6 +17,7 @@ impl Abi for crate::port::Refused {
 
 const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<crate::port::Refused as Abi>::WORDS == 1);
+const _: () = assert!(<u16 as Abi>::WORDS == 1);
 const _: () = assert!(<u32 as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
 const _: () = assert!(<u8 as Abi>::WORDS == 1);
@@ -36,9 +37,12 @@ unsafe extern "C" {
     fn vesper_highlight_facts_check_range(start: i64, end: i64, src_len: i64, start_boundary: i64, end_boundary: i64) -> i64;
     fn vesper_highlight_facts_exact_span(starts: *mut u64, ends: *mut u64, r_start: i64, r_end: i64) -> i64;
     fn vesper_highlight_facts_inside_range(starts: *mut u64, ends: *mut u64, r_start: i64, r_end: i64, out_bounds: *mut u64) -> i64;
+    fn vesper_highlight_facts_valid_hover(has_hover: i64, hover: i64, hover_len: i64) -> i64;
+    fn vesper_highlight_highlight_span_semantic_flags(flags: i64, is_live_linear: i64, linear_underline_bit: i64) -> i64;
     fn vesper_highlight_html_count_lines(src: *mut u64) -> i64;
     fn vesper_highlight_html_escape(src: *mut u64, dst: *mut u64) -> i64;
     fn vesper_highlight_json_string_escape(src: *mut u64, dst: *mut u64) -> i64;
+    fn vesper_highlight_palette_contrast_gate(a: i64, b: i64, num: i64, den: i64) -> i64;
     fn vesper_highlight_palette_max_channel_diff(a: i64, b: i64) -> i64;
     fn vesper_highlight_palette_rel_lum_x1000(lum_bits: i64) -> i64;
     fn vesper_highlight_tier0(source: *mut u64, fail: *mut u64) -> i64;
@@ -161,6 +165,24 @@ pub fn facts_inside_range(starts: &[u32], ends: &[u32], r_start: u32, r_end: u32
     raw != 0
 }
 
+/// Calls `facts_valid_hover` of the Vesper library `highlight` (`vesper_highlight_facts_valid_hover`).
+pub fn facts_valid_hover(has_hover: bool, hover: u32, hover_len: u32) -> u64 {
+    // SAFETY: `vesper_highlight_facts_valid_hover` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_highlight_facts_valid_hover(has_hover as i64, hover as i64, hover_len as i64) };
+    raw as u64
+}
+
+/// Calls `highlight_span_semantic_flags` of the Vesper library `highlight` (`vesper_highlight_highlight_span_semantic_flags`).
+pub fn highlight_span_semantic_flags(flags: u16, is_live_linear: bool, linear_underline_bit: u16) -> u16 {
+    // SAFETY: `vesper_highlight_highlight_span_semantic_flags` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_highlight_highlight_span_semantic_flags(flags as i64, is_live_linear as i64, linear_underline_bit as i64) };
+    raw as u16
+}
+
 /// Calls `html_count_lines` of the Vesper library `highlight` (`vesper_highlight_html_count_lines`).
 pub fn html_count_lines(src: &[u8]) -> u64 {
     // SAFETY: `vesper_highlight_html_count_lines` has exactly this signature in the export ABI; every
@@ -186,6 +208,15 @@ pub fn json_string_escape(src: &[u8], dst: &mut [u8]) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(src, |view_src| vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_highlight_json_string_escape(view_src, view_dst) }));
     raw as u64
+}
+
+/// Calls `palette_contrast_gate` of the Vesper library `highlight` (`vesper_highlight_palette_contrast_gate`).
+pub fn palette_contrast_gate(a: u32, b: u32, num: u64, den: u64) -> bool {
+    // SAFETY: `vesper_highlight_palette_contrast_gate` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_highlight_palette_contrast_gate(a as i64, b as i64, num as i64, den as i64) };
+    raw != 0
 }
 
 /// Calls `palette_max_channel_diff` of the Vesper library `highlight` (`vesper_highlight_palette_max_channel_diff`).

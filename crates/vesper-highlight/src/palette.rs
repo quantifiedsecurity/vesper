@@ -325,8 +325,21 @@ impl ChromaPalette {
 /// `num/den` contrast gate on luminance thousandths:
 /// `den * (max + 50) >= num * (min + 50)`, in u64 so it cannot overflow.
 fn gate(a: u32, b: u32, num: u64, den: u64) -> bool {
+    #[cfg(vesper_port)]
+    {
+        crate::port::palette_contrast_gate(a, b, num, den)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        gate_reference(a, b, num, den)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn gate_reference(a: u32, b: u32, num: u64, den: u64) -> bool {
+    const LUM_OFFSET: u64 = 50;
     let (hi, lo) = (u64::from(a.max(b)), u64::from(a.min(b)));
-    den * (hi + 50) >= num * (lo + 50)
+    den * (hi + LUM_OFFSET) >= num * (lo + LUM_OFFSET)
 }
 
 #[cfg(any(not(vesper_port), test))]
@@ -346,6 +359,19 @@ mod tests {
         ] {
             let sw = ThemeSwatch::new(0, 0, 0, hex);
             assert_eq!(sw.rel_lum_x1000, rel_lum_x1000_reference(hex), "{hex:06X}");
+        }
+    }
+
+    #[test]
+    fn gate_matches_reference() {
+        for (a, b, num, den) in [
+            (0, 1000, 21, 1),
+            (1000, 0, 7, 1),
+            (200, 800, 45, 10),
+            (200, 800, 7, 1),
+            (500, 500, 1, 1),
+        ] {
+            assert_eq!(gate(a, b, num, den), gate_reference(a, b, num, den));
         }
     }
 }

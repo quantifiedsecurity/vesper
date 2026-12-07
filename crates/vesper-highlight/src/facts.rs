@@ -211,7 +211,7 @@ pub fn highlight_tier1(src: &str, facts: &SemanticFacts) -> Result<Highlight, Ch
         .ok_or(ChromaError::HoverTableOverflow {
             len: facts.hovers.len(),
         })?;
-    let valid_hover = |h: Option<u32>| h.filter(|h| *h < hover_len);
+    let valid_hover = |h: Option<u32>| valid_hover(h, hover_len);
 
     // Hovers first, so the more specific facts below override their ids.
     for (id, h) in facts.hovers.iter().enumerate() {
@@ -276,4 +276,38 @@ pub fn highlight_tier1(src: &str, facts: &SemanticFacts) -> Result<Highlight, Ch
         tier: Tier::Semantic1,
         fallback: None,
     })
+}
+
+fn valid_hover(h: Option<u32>, hover_len: u32) -> Option<u32> {
+    #[cfg(vesper_port)]
+    {
+        let v = crate::port::facts_valid_hover(h.is_some(), h.unwrap_or(0), hover_len);
+        if v == u64::MAX { None } else { Some(v as u32) }
+    }
+    #[cfg(not(vesper_port))]
+    {
+        valid_hover_reference(h, hover_len)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn valid_hover_reference(h: Option<u32>, hover_len: u32) -> Option<u32> {
+    h.filter(|h| *h < hover_len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_hover_matches_reference() {
+        for hover_len in [0, 1, 5] {
+            for h in [None, Some(0), Some(1), Some(4), Some(5), Some(u32::MAX)] {
+                assert_eq!(
+                    valid_hover(h, hover_len),
+                    valid_hover_reference(h, hover_len)
+                );
+            }
+        }
+    }
 }

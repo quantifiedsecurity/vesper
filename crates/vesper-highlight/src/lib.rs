@@ -207,6 +207,22 @@ impl HighlightSpan {
     }
     /// All wire flag bits, including the linear underline.
     pub fn semantic_flags(&self) -> u16 {
+        #[cfg(vesper_port)]
+        {
+            port::highlight_span_semantic_flags(
+                self.flags,
+                self.is_live_linear,
+                flags::LINEAR_UNDERLINE,
+            )
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.semantic_flags_reference()
+        }
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    fn semantic_flags_reference(&self) -> u16 {
         (self.flags & !flags::LINEAR_UNDERLINE)
             | if self.is_live_linear {
                 flags::LINEAR_UNDERLINE
@@ -370,5 +386,27 @@ pub fn verify_lossless_spans(src_len: usize, spans: &[HighlightSpan]) -> Result<
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semantic_flags_matches_reference() {
+        for raw_flags in [
+            0,
+            flags::LINEAR_UNDERLINE,
+            flags::MUTATED_LEAF,
+            flags::KNOWN,
+        ] {
+            for is_live_linear in [false, true] {
+                let mut sp = HighlightSpan::new(0, 1, VesperTokenClass::LinearBinding);
+                sp.flags = raw_flags;
+                sp.is_live_linear = is_live_linear;
+                assert_eq!(sp.semantic_flags(), sp.semantic_flags_reference());
+            }
+        }
     }
 }
