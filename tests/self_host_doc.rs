@@ -44,6 +44,8 @@ struct Port {
     modes: WordFunction,
     heatmaps: WordFunction,
     footprints: WordFunction,
+    package_impls: WordFunction,
+    package_overview: WordFunction,
 }
 
 static PORT: OnceLock<Port> = OnceLock::new();
@@ -66,6 +68,8 @@ fn port() -> &'static Port {
             modes: compile("mode_crossings"),
             heatmaps: compile("heatmaps"),
             footprints: compile("footprints"),
+            package_impls: compile("package_impls"),
+            package_overview: compile("package_overview"),
         }
     })
 }
@@ -112,6 +116,12 @@ fn heatmaps_fn(request: &[u8]) -> Vec<u8> {
 }
 fn footprints_fn(request: &[u8]) -> Vec<u8> {
     call_bytes(&port().footprints, request)
+}
+fn package_impls_fn(request: &[u8]) -> Vec<u8> {
+    call_bytes(&port().package_impls, request)
+}
+fn package_overview_fn(request: &[u8]) -> Vec<u8> {
+    call_bytes(&port().package_overview, request)
 }
 
 const TABLE: swap::RenderTable = swap::RenderTable {
@@ -1161,5 +1171,147 @@ fn footprints_match_rust() {
         let vesper_bytes = swap::decode(raw).unwrap_or_else(|e| panic!("case {idx}: {e}"));
         let vesper_html = String::from_utf8(vesper_bytes).unwrap();
         assert_eq!(vesper_html, rust_html, "case {idx} diverged");
+    }
+}
+
+#[test]
+fn package_pages_match_rust() {
+    use vesper_doc::capabilities::{Capability, PackageCapabilities};
+    use vesper_doc::hoogle::ImplMethod;
+    use vesper_doc::package::{FileSummary, render_impls, render_overview};
+    use vesper_doc::{Effects, FunctionDoc, Mode, Span, Type};
+
+    fn dummy_fn(name: &str) -> FunctionDoc {
+        FunctionDoc {
+            name: name.to_string(),
+            docs: String::new(),
+            span: Span { start: 0, end: 0 },
+            generics: vec![],
+            parameters: vec![],
+            result: Type::unit(),
+            declared_result: Type::unit(),
+            result_mode: Mode::Copy,
+            effects: Effects {
+                instances: vec![],
+                tail: None,
+            },
+            effect_resumptions: vec![],
+            unsupported: vec![],
+        }
+    }
+
+    let impl_cases: Vec<Vec<ImplMethod>> = vec![
+        vec![],
+        vec![
+            ImplMethod {
+                conformance: "pkg::Point_Score".to_string(),
+                trait_name: "Score".to_string(),
+                trait_args: vec![],
+                method: "score".to_string(),
+                self_ty: "Point<A&B>".to_string(),
+                model: None,
+                public: true,
+                function: dummy_fn("score"),
+            },
+            ImplMethod {
+                conformance: "pkg::X_Convert".to_string(),
+                trait_name: "Convert".to_string(),
+                trait_args: vec!["i64".to_string(), "Str's".to_string()],
+                method: "convert".to_string(),
+                self_ty: "X".to_string(),
+                model: None,
+                public: false,
+                function: dummy_fn("convert"),
+            },
+            ImplMethod {
+                conformance: "pkg::ByX".to_string(),
+                trait_name: "Score".to_string(),
+                trait_args: vec![],
+                method: "score".to_string(),
+                self_ty: "X".to_string(),
+                model: Some("ByX\"&<>'".to_string()),
+                public: false,
+                function: dummy_fn("score"),
+            },
+        ],
+    ];
+
+    port();
+    for (idx, impls) in impl_cases.iter().enumerate() {
+        let rust_html = render_impls(impls);
+        let json = serde_json::to_vec(impls).unwrap();
+        let raw = package_impls_fn(&json);
+        let vesper_bytes = swap::decode(raw).unwrap_or_else(|e| panic!("impl case {idx}: {e}"));
+        let vesper_html = String::from_utf8(vesper_bytes).unwrap();
+        assert_eq!(vesper_html, rust_html, "impl case {idx} diverged");
+    }
+
+    #[derive(Serialize)]
+    struct OverviewInput<'a> {
+        name: &'a str,
+        files: &'a [FileSummary],
+        caps: &'a PackageCapabilities,
+        search_href: &'a str,
+    }
+
+    let overview_cases: Vec<(&str, Vec<FileSummary>, PackageCapabilities, &str)> = vec![
+        (
+            "empty_pkg",
+            vec![],
+            PackageCapabilities::default(),
+            "search.html",
+        ),
+        (
+            "@vesper/doc <core>",
+            vec![
+                FileSummary {
+                    file: "src/lib.ves".to_string(),
+                    href: "lib.html?a=1&b=2".to_string(),
+                    module_docs: "".to_string(),
+                    functions: 3,
+                    types: 1,
+                    impl_methods: 0,
+                },
+                FileSummary {
+                    file: "src/mode's.ves".to_string(),
+                    href: "modes.html".to_string(),
+                    module_docs: "First \"line\" & more\nSecond line\nThird".to_string(),
+                    functions: 10,
+                    types: 2,
+                    impl_methods: 4,
+                },
+                FileSummary {
+                    file: "src/crlf.ves".to_string(),
+                    href: "crlf.html".to_string(),
+                    module_docs: "CRLF <line>\r\nIgnored second".to_string(),
+                    functions: 0,
+                    types: 0,
+                    impl_methods: 1,
+                },
+            ],
+            PackageCapabilities {
+                ceiling: Some(vec!["Fail".to_string(), "Alloc".to_string()]),
+                effects: vec!["Fail".to_string(), "Net".to_string()],
+                badges: vec![Capability::ZeroAlloc, Capability::Pure],
+                outside_ceiling: vec![("open_fn".to_string(), "Net&Io".to_string())],
+                undetermined: vec!["open_fn".to_string()],
+            },
+            "pkg/search.html?q=a&b=c",
+        ),
+    ];
+
+    for (idx, (name, files, caps, search_href)) in overview_cases.iter().enumerate() {
+        let rust_html = render_overview(name, files, caps, search_href);
+        let json = serde_json::to_vec(&OverviewInput {
+            name,
+            files,
+            caps,
+            search_href,
+        })
+        .unwrap();
+        let raw = package_overview_fn(&json);
+        let vesper_bytes = swap::decode(raw).unwrap_or_else(|e| panic!("overview case {idx}: {e}"));
+        let vesper_html = String::from_utf8(vesper_bytes).unwrap();
+        assert_eq!(vesper_html, rust_html, "overview case {idx} diverged");
     }
 }

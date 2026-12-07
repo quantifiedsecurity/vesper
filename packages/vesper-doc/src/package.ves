@@ -1,0 +1,284 @@
+// `vesper_doc::package::render_impls` and `render_overview` in Vesper.
+
+use @vesper/serde::{Doc, Error, Kind, Limits, Token, doc_new, doc_parse};
+use @vesper/serde::index::{next_decoded, tok};
+use self::capabilities::render_package_caps;
+use self::page::{
+    NO_LIMIT,
+    SERDE_JSON_NESTING,
+    escape_char,
+    escape_string_token,
+    field,
+    put,
+    string_field,
+};
+
+const NO_CHAR: u64 = 0x110000;
+const ASCII_LF: u64 = 10;
+const ASCII_CR: u64 = 13;
+const ASCII_TRUE_T: u8 = 116;
+
+fn parse_doc(inout doc: Doc, in json: Slice[u8]) -> bool {
+    let limits = Limits {
+        max_input_bytes: NO_LIMIT,
+        max_depth: SERDE_JSON_NESTING,
+        max_tokens: NO_LIMIT,
+        max_string_bytes: NO_LIMIT,
+        max_total_string_bytes: NO_LIMIT,
+        max_work: NO_LIMIT,
+        max_index_bytes: NO_LIMIT,
+    };
+    let ok = handle Fail[Error] in {
+        doc_parse(inout doc, in json, limits);
+        true
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    };
+    ok && doc.tokens.len() > 0
+}
+
+fn bool_field(in doc: Doc, in json: Slice[u8], obj: u64, in key: Str) -> bool {
+    match field(in doc, in json, obj, in key) {
+        Option::Some(v) => {
+            let t = tok(in doc.tokens, v);
+            t.kind == Kind::Bool && json.try_get(t.start).unwrap_or(0) == ASCII_TRUE_T
+        },
+        Option::None => false,
+    }
+}
+
+fn put_trait_ref(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], m: u64) {
+    match string_field(in doc, in json, m, in "trait_name") {
+        Option::Some(t) => escape_string_token(inout o, in json, t),
+        Option::None => {},
+    }
+    match field(in doc, in json, m, in "trait_args") {
+        Option::Some(arr_idx) => {
+            let a = tok(in doc.tokens, arr_idx);
+            if a.kind == Kind::Array && wrapping_add(arr_idx, 1) < a.next {
+                put(inout o, "[");
+                let mut cur = wrapping_add(arr_idx, 1);
+                let mut first = true;
+                loop {
+                    if cur >= a.next {
+                        break;
+                    }
+                    let t = tok(in doc.tokens, cur);
+                    if t.kind == Kind::String {
+                        if !first {
+                            put(inout o, ", ");
+                        }
+                        escape_string_token(inout o, in json, t);
+                        first = false;
+                    }
+                    cur = t.next;
+                }
+                put(inout o, "]");
+            }
+        },
+        Option::None => {},
+    }
+}
+
+fn put_impl_method(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], m: u64) {
+    let model_opt = string_field(in doc, in json, m, in "model");
+    put(inout o, "<li><code>");
+    match model_opt {
+        Option::Some(mt) => {
+            put(inout o, "model ");
+            escape_string_token(inout o, in json, mt);
+            put(inout o, "::");
+            match string_field(in doc, in json, m, in "method") {
+                Option::Some(fn_tok) => escape_string_token(inout o, in json, fn_tok),
+                Option::None => {},
+            }
+            put(inout o, "</code>: model method of <code>");
+        },
+        Option::None => {
+            match string_field(in doc, in json, m, in "self_ty") {
+                Option::Some(st) => escape_string_token(inout o, in json, st),
+                Option::None => {},
+            }
+            put(inout o, " as ");
+            put_trait_ref(inout o, in doc, in json, m);
+            put(inout o, "::");
+            match string_field(in doc, in json, m, in "method") {
+                Option::Some(fn_tok) => escape_string_token(inout o, in json, fn_tok),
+                Option::None => {},
+            }
+            put(inout o, "</code>: impl method of <code>");
+        },
+    }
+    put_trait_ref(inout o, in doc, in json, m);
+    put(inout o, "</code> for <code>");
+    match string_field(in doc, in json, m, in "self_ty") {
+        Option::Some(st) => escape_string_token(inout o, in json, st),
+        Option::None => {},
+    }
+    put(inout o, "</code>");
+    if !bool_field(in doc, in json, m, in "public") {
+        put(inout o, " (private model)");
+    }
+    put(inout o, "</li>");
+}
+
+// Render `Vec<ImplMethod>` compact JSON into HTML in `o`.
+pub fn render_impls_json(inout o: ChunkSeq[u8], in json: Slice[u8]) -> bool {
+    let mut doc = doc_new();
+    if !parse_doc(inout doc, in json) {
+        return false;
+    }
+
+    put(
+        inout o,
+        "<section id=\"codex-impls\"><h2>Impls and Pact models</h2><p>Methods of source <code>impl</code> and <code>model</code> declarations, indexed by signature search under their conformance.</p>"
+    );
+    let root = tok(in doc.tokens, 0);
+    if root.kind != Kind::Array || 1 >= root.next {
+        put(inout o, "<p>No impl or model declaration.</p>");
+    } else {
+        put(inout o, "<ul>");
+        let mut cur: u64 = 1;
+        loop {
+            if cur >= root.next {
+                break;
+            }
+            let mt = tok(in doc.tokens, cur);
+            if mt.kind == Kind::Object {
+                put_impl_method(inout o, in doc, in json, cur);
+            }
+            cur = mt.next;
+        }
+        put(inout o, "</ul>");
+    }
+    put(inout o, "</section>");
+    true
+}
+
+fn escape_first_line_token(inout o: ChunkSeq[u8], in json: Slice[u8], t: Token) {
+    let start = wrapping_add(t.start, 1);
+    let end = wrapping_sub(t.end, 1);
+    let mut p = start;
+    loop {
+        let (c, next) = next_decoded(in json, p, end);
+        if c == NO_CHAR || c == ASCII_LF || c == ASCII_CR {
+            break;
+        }
+        escape_char(inout o, c);
+        p = next;
+    }
+}
+
+fn put_number_field(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], obj: u64, in key: Str) {
+    match field(in doc, in json, obj, in key) {
+        Option::Some(v) => {
+            let t = tok(in doc.tokens, v);
+            if t.kind == Kind::Number {
+                o.extend(in json[t.start..t.end]);
+            }
+        },
+        Option::None => {},
+    }
+}
+
+fn put_file_summary(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], f: u64) {
+    put(inout o, "<li><a href=\"");
+    match string_field(in doc, in json, f, in "href") {
+        Option::Some(ht) => escape_string_token(inout o, in json, ht),
+        Option::None => {},
+    }
+    put(inout o, "\"><code>");
+    match string_field(in doc, in json, f, in "file") {
+        Option::Some(ft) => escape_string_token(inout o, in json, ft),
+        Option::None => {},
+    }
+    put(inout o, "</code></a>: ");
+    put_number_field(inout o, in doc, in json, f, in "functions");
+    put(inout o, " function(s), ");
+    put_number_field(inout o, in doc, in json, f, in "types");
+    put(inout o, " type(s), ");
+    put_number_field(inout o, in doc, in json, f, in "impl_methods");
+    put(inout o, " impl/model method(s)");
+    match string_field(in doc, in json, f, in "module_docs") {
+        Option::Some(dt) => {
+            if wrapping_sub(dt.end, dt.start) > 2 {
+                put(inout o, " &mdash; ");
+                escape_first_line_token(inout o, in json, dt);
+            }
+        },
+        Option::None => {},
+    }
+    put(inout o, "</li>");
+}
+
+// Render `{ "name": Str, "files": Vec<FileSummary>, "caps": PackageCapabilities, "search_href": Str }`
+// into HTML in `o`.
+pub fn render_overview_json(inout o: ChunkSeq[u8], in json: Slice[u8]) -> bool {
+    let mut doc = doc_new();
+    if !parse_doc(inout doc, in json) {
+        return false;
+    }
+
+    put(
+        inout o,
+        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\"><title>"
+    );
+    let name_opt = string_field(in doc, in json, 0, in "name");
+    match name_opt {
+        Option::Some(nt) => escape_string_token(inout o, in json, nt),
+        Option::None => {},
+    }
+    put(
+        inout o,
+        " - Vesper Codex</title><style>body{max-width:1000px;margin:2rem auto;padding:1rem;font:16px system-ui}code{font:14px ui-monospace,monospace}</style><h1>"
+    );
+    match name_opt {
+        Option::Some(nt) => escape_string_token(inout o, in json, nt),
+        Option::None => {},
+    }
+    put(inout o, "</h1><p><a href=\"");
+    match string_field(in doc, in json, 0, in "search_href") {
+        Option::Some(st) => escape_string_token(inout o, in json, st),
+        Option::None => {},
+    }
+    put(
+        inout o,
+        "\">Package-wide signature search</a></p><section id=\"codex-files\"><h2>Files</h2><ul>"
+    );
+
+    match field(in doc, in json, 0, in "files") {
+        Option::Some(arr_idx) => {
+            let a = tok(in doc.tokens, arr_idx);
+            if a.kind == Kind::Array {
+                let mut cur = wrapping_add(arr_idx, 1);
+                loop {
+                    if cur >= a.next {
+                        break;
+                    }
+                    let ft = tok(in doc.tokens, cur);
+                    if ft.kind == Kind::Object {
+                        put_file_summary(inout o, in doc, in json, cur);
+                    }
+                    cur = ft.next;
+                }
+            }
+        },
+        Option::None => {},
+    }
+
+    put(
+        inout o,
+        "</ul></section><section id=\"codex-package-capabilities\"><h2>Package capabilities</h2>"
+    );
+    match field(in doc, in json, 0, in "caps") {
+        Option::Some(caps_idx) => {
+            if tok(in doc.tokens, caps_idx).kind == Kind::Object {
+                render_package_caps(inout o, in doc, in json, caps_idx);
+            }
+        },
+        Option::None => {},
+    }
+    put(inout o, "</section></html>\n");
+    true
+}
