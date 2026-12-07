@@ -23,8 +23,7 @@
 //
 // Everything else `build` takes says it is not here yet: `--lib` of a
 // single source file, `--target bpf`, `wasm32-wasip2` and the freestanding
-// triples (`riscv64imac-unknown-none-elf`, `aarch64-unknown-none`), Windows targets
-// with MASM package objects,
+// triples (`riscv64imac-unknown-none-elf`, `aarch64-unknown-none`),
 // `--no-opt` and the split optimizer flags, `--target-features`, the
 // verifier flags, `--tee` and `--codegen`.
 use @vesper/driver::{
@@ -49,7 +48,7 @@ use @vesper/exe-builder::object::{
     LINK_SUFFIX, OBJECT_BUILT, STEP_IO, beside, object_from_request, park_request, parked_text
 };
 use @vesper-std/env::{os_name, var_bytes};
-use self::msvc::find_msvc_if;
+use self::msvc::{MsvcTools, find_msvc_if};
 use self::single::{package_new, package_new_lib, package_remove};
 use @vesper-std/fs::{
     IoError, arch_name, error_text, is_file_path, read_path, remove_file, write_path, write_stderr,
@@ -162,6 +161,12 @@ const WINDOWS_C_COMPILER: Str = "clang";
 const WINDOWS_TARGET_FLAG: Str = "--target=x86_64-pc-windows-msvc";
 const NO_TARGET_FLAG: Str = "";
 const MASM_SUFFIX: Str = ".asm";
+const MSVC_ML64: Str = "\\ml64.exe";
+const LLVM_ML: Str = "llvm-ml";
+const MASM_LLVM_M64: Str = "--m64";
+const MASM_NOLOGO: Str = "/nologo";
+const MASM_COMPILE: Str = "/c";
+const MASM_FO: Str = "/Fo";
 const STD_HOST: Str = "vesper_std_io_host";
 const LIB_C: Str = "c";
 const LIB_M: Str = "m";
@@ -232,7 +237,6 @@ const SETTING_ON: Str = "=true";
 const ARCH_PREFIX_X86_64: Str = "x86_64";
 const ARCH_PREFIX_AARCH64: Str = "aarch64";
 const NOT_YET_TARGET: Str = "--target ";
-const NOT_YET_WINDOWS_VSYS: Str = "for Windows targets with MASM package objects";
 const NOT_YET_COMMAND: Str = "of another command";
 const NOT_YET_FILE: Str = "of a single source file";
 const NOT_YET_HOST: Str = "for this host";
@@ -443,38 +447,26 @@ fn trimmed_len(in text: Slice[u8]) -> u64 {
 // The status (`EXIT_OK`, else the failed command's, once its error is
 // printed) and the object's path; `compiled` says whether that file is
 // ours to remove.
-fn package_object(
-    in linker: Slice[u8],
-    in object: Slice[u8],
-    in file: Slice[u8],
-    in target_flag: Slice[u8],
-    index: u64
-) -> (u64, ChunkSeq[u8], bool) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+fn package_object_path(in object: Slice[u8], index: u64) -> ChunkSeq[u8] {
     let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if ends_with(in file, in OBJECT_SUFFIX) {
-        path.extend(in file);
-        return (EXIT_OK, path, false);
-    }
     path.extend(in object);
     path.extend(in PACKAGE_OBJECT_INFIX.as_bytes());
     push_dec(inout path, index);
     path.extend(in OBJECT_SUFFIX.as_bytes());
-    let mut command: ProcCommand = command_path(in linker);
-    if target_flag.len() != 0 {
-        arg_bytes(inout command, in target_flag);
-    }
-    if ends_with(in file, in C_SOURCE_SUFFIX) {
-        arg_bytes(inout command, in OPTIMIZE_FLAG.as_bytes());
-    }
-    arg_bytes(inout command, in COMPILE_FLAG.as_bytes());
-    arg_bytes(inout command, in file);
-    arg_bytes(inout command, in LINK_OUTPUT_FLAG.as_bytes());
-    arg_bytes(inout command, in path.as_slice());
+    path
+}
+
+fn run_package_assembler(
+    sink command: ProcCommand,
+    in assembler: Slice[u8],
+    in file: Slice[u8],
+    sink path: ChunkSeq[u8]
+) -> (u64, ChunkSeq[u8], bool) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     stdio(inout command, stdout_stream(), capture());
     stdio(inout command, stderr_stream(), capture());
     let mut child = match spawn(sink command) {
         Result::Ok(child) => child,
-        Result::Err(e) => return (assembler_not_invoked(in linker, e), path, false),
+        Result::Err(e) => return (assembler_not_invoked(in assembler, e), path, false),
     };
     let waited = wait(inout child);
     let diagnostics = child_stderr(in child);
@@ -487,7 +479,7 @@ fn package_object(
                 let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
                 m.extend(in file);
                 m.extend(in ASSEMBLER_FAILED.as_bytes());
-                m.extend(in linker);
+                m.extend(in assembler);
                 m.extend(in ASSEMBLER_FAILED_END.as_bytes());
                 let all = diagnostics.as_slice();
                 let kept = trimmed_len(in all);
@@ -495,8 +487,69 @@ fn package_object(
                 (error(in m.as_slice()), path, false)
             }
         },
-        Result::Err(e) => (assembler_not_invoked(in linker, e), path, false),
+        Result::Err(e) => (assembler_not_invoked(in assembler, e), path, false),
     }
+}
+
+fn masm_package_object(
+    in object: Slice[u8],
+    in file: Slice[u8],
+    index: u64,
+    in tools: MsvcTools
+) -> (u64, ChunkSeq[u8], bool) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let path = package_object_path(in object, index);
+    let mut assembler: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut llvm_ml = false;
+    if tools.found && tools.bin.len() != 0 {
+        let mut candidate: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        candidate.extend(in tools.bin.as_slice());
+        candidate.extend(in MSVC_ML64.as_bytes());
+        if is_file_path(in candidate.as_slice()) {
+            assembler.extend(in candidate.as_slice());
+        }
+    }
+    if assembler.len() == 0 {
+        assembler.extend(in LLVM_ML.as_bytes());
+        llvm_ml = true;
+    }
+    let mut command: ProcCommand = command_path(in assembler.as_slice());
+    if llvm_ml {
+        arg_bytes(inout command, in MASM_LLVM_M64.as_bytes());
+    }
+    arg_bytes(inout command, in MASM_NOLOGO.as_bytes());
+    arg_bytes(inout command, in MASM_COMPILE.as_bytes());
+    let mut fo = str_bytes(in MASM_FO);
+    fo.extend(in path.as_slice());
+    arg_bytes(inout command, in fo.as_slice());
+    arg_bytes(inout command, in file);
+    run_package_assembler(sink command, in assembler.as_slice(), in file, sink path)
+}
+
+fn package_object(
+    in linker: Slice[u8],
+    in object: Slice[u8],
+    in file: Slice[u8],
+    in target_flag: Slice[u8],
+    index: u64
+) -> (u64, ChunkSeq[u8], bool) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if ends_with(in file, in OBJECT_SUFFIX) {
+        path.extend(in file);
+        return (EXIT_OK, path, false);
+    }
+    path = package_object_path(in object, index);
+    let mut command: ProcCommand = command_path(in linker);
+    if target_flag.len() != 0 {
+        arg_bytes(inout command, in target_flag);
+    }
+    if ends_with(in file, in C_SOURCE_SUFFIX) {
+        arg_bytes(inout command, in OPTIMIZE_FLAG.as_bytes());
+    }
+    arg_bytes(inout command, in COMPILE_FLAG.as_bytes());
+    arg_bytes(inout command, in file);
+    arg_bytes(inout command, in LINK_OUTPUT_FLAG.as_bytes());
+    arg_bytes(inout command, in path.as_slice());
+    run_package_assembler(sink command, in linker, in file, sink path)
 }
 
 // `could not invoke assembler '<linker>': <error>`.
@@ -700,10 +753,8 @@ fn link(
     }
 }
 
-// Whether the link plan names what the Windows link cannot take yet: an
-// `obj` line of MASM source (`.asm`). Dynamic and static `.vsys`
-// libraries link as `<name>.lib`, and other `obj` files are compiled.
-fn plan_needs_more(in plan: Slice[u8]) -> bool {
+// Whether `plan` names a MASM `.asm` source that needs MSVC `tools.bin`.
+fn plan_has_masm(in plan: Slice[u8]) -> bool {
     let mut at: u64 = 0;
     loop {
         if at >= plan.len() {
@@ -768,7 +819,8 @@ fn link_windows(
         Option::Some(_) => true,
         Option::None => false,
     };
-    let tools = find_msvc_if(windows_host && (!lib_set || program.len() == 0));
+    let need_msvc = windows_host && (!lib_set || program.len() == 0 || plan_has_masm(in plan));
+    let tools = find_msvc_if(need_msvc);
     if program.len() == 0 {
         if tools.found {
             program.extend(in tools.link.as_slice());
@@ -796,14 +848,18 @@ fn link_windows(
         }
         let file_at = PLAN_OBJECT.len();
         let file = plan_line[file_at..plan_line.len()];
-        let compiler = str_bytes(in WINDOWS_C_COMPILER);
-        let (status, made, ours) = package_object(
-            in compiler.as_slice(),
-            in object,
-            in file,
-            in WINDOWS_TARGET_FLAG.as_bytes(),
-            index
-        );
+        let (status, made, ours) = if ends_with(in file, in MASM_SUFFIX) {
+            masm_package_object(in object, in file, index, in tools)
+        } else {
+            let compiler = str_bytes(in WINDOWS_C_COMPILER);
+            package_object(
+                in compiler.as_slice(),
+                in object,
+                in file,
+                in WINDOWS_TARGET_FLAG.as_bytes(),
+                index
+            )
+        };
         index = wrapping_add(index, 1);
         if ours {
             let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1312,11 +1368,6 @@ fn build_executable(
                 mode = LINK_MODE_MACOS_SIGNED;
             }
         }
-    }
-    if windows_target && plan_needs_more(in plan.as_slice()) {
-        remove_quietly(in object.as_slice());
-        remove_quietly(in plan_path.as_slice());
-        return not_yet_str(in NOT_YET_WINDOWS_VSYS);
     }
     let linked = if windows_target {
         link_windows(
