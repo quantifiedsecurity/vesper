@@ -1448,7 +1448,8 @@ fn link_name(n: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
         && !n.contains("..")
 }
-pub(super) fn header(n: &str) -> bool {
+#[cfg(any(not(vesper_port), test))]
+pub(super) fn header_reference(n: &str) -> bool {
     !n.is_empty()
         && n.split('/').all(|part| {
             !part.is_empty()
@@ -1458,6 +1459,16 @@ pub(super) fn header(n: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
         })
+}
+pub(super) fn header(n: &str) -> bool {
+    #[cfg(vesper_port)]
+    {
+        crate::port::header_valid(n)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        header_reference(n)
+    }
 }
 fn pkg_config(n: &str) -> bool {
     let Some((name, version)) = n.split_once(' ') else {

@@ -21,8 +21,10 @@ const PROBE_SIZE: &str = "size";
 const PROBE_ALIGN: &str = "align";
 const PROBE_FIELD: &str = "field";
 /// `Malformed` line number for the output as a whole.
+#[cfg(any(not(vesper_port), test))]
 const WHOLE_OUTPUT: usize = 0;
 /// Line number of the schema line, the first line of the output.
+#[cfg(any(not(vesper_port), test))]
 const SCHEMA_LINE: usize = 1;
 
 /// One way the C compiler's layout differs from the wire layout.
@@ -50,11 +52,23 @@ pub enum CLayoutMismatch {
     MissingField { field: String },
 }
 
-fn c_ident(s: &str) -> bool {
+#[cfg(any(not(vesper_port), test))]
+fn c_ident_reference(s: &str) -> bool {
     s.as_bytes()
         .first()
         .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn c_ident(s: &str) -> bool {
+    #[cfg(vesper_port)]
+    {
+        crate::port::c_ident(s)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        c_ident_reference(s)
+    }
 }
 
 /// Every field path of a layout with its offset and size, nested first-level
@@ -124,6 +138,20 @@ impl WireStructDescriptor {
 
     /// Compare probe output with the wire layout. Every mismatch is returned.
     pub fn check_c_layout(&self, output: &str) -> Result<(), Vec<CLayoutMismatch>> {
+        #[cfg(vesper_port)]
+        {
+            let mut wire = vec![];
+            paths(self.layout(), "", 0, &mut wire);
+            crate::port::check_c_layout(self.layout(), &wire, output)
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.check_c_layout_reference(output)
+        }
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    fn check_c_layout_reference(&self, output: &str) -> Result<(), Vec<CLayoutMismatch>> {
         use CLayoutMismatch::*;
         if output.len() > MAX_PROBE_OUTPUT {
             return Err(vec![Malformed { line: WHOLE_OUTPUT }]);
@@ -200,5 +228,123 @@ impl WireStructDescriptor {
         } else {
             Err(problems)
         }
+    }
+}
+
+#[cfg(all(test, vesper_port))]
+mod port_differential {
+    use super::*;
+    use crate::{Declaration, Endian, Field, Integer, Registry, WireType};
+
+    fn test_descriptor() -> WireStructDescriptor {
+        let decl = Declaration {
+            name: "Pair".into(),
+            fields: vec![
+                Field::new(
+                    "a",
+                    WireType::Integer(Integer::unsigned(64, Endian::Native)),
+                ),
+                Field::new(
+                    "b",
+                    WireType::Integer(Integer::unsigned(64, Endian::Native)),
+                ),
+            ],
+        };
+        let reg = Registry::new([decl.clone()]).unwrap();
+        let layout = reg.compile("Pair").unwrap();
+        WireStructDescriptor {
+            shared: Arc::new(WireStructData {
+                declaration: decl,
+                layout,
+            }),
+        }
+    }
+
+    #[test]
+    fn c_ident_and_header_match_rust_reference() {
+        let cases = [
+            "",
+            "_",
+            "a",
+            "Z",
+            "foo_bar_123",
+            "0abc",
+            "a-b",
+            "a/b.h",
+            "include/sub_dir/header-1.h",
+            "./foo.h",
+            "../foo.h",
+            "a/../b.h",
+            "a//b.h",
+            "/abs.h",
+            "trailing/",
+            "bad space.h",
+            "ok_name",
+            "_123",
+        ];
+        for s in cases {
+            assert_eq!(
+                c_ident(s),
+                c_ident_reference(s),
+                "c_ident mismatch for {s:?}"
+            );
+            assert_eq!(
+                parser::header(s),
+                parser::header_reference(s),
+                "header mismatch for {s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_c_layout_matches_rust_reference() {
+        let desc = test_descriptor();
+
+        let mut huge = String::from("vesper-c-layout/1\n");
+        huge.push_str(&"a".repeat(MAX_PROBE_OUTPUT + 10));
+
+        let outputs = [
+            "".to_owned(),
+            "wrong\n".to_owned(),
+            "vesper-c-layout/1\r\nsize 16\r\nalign 8\r\nfield a 0 8\r\nfield b 8 8\r\n".to_owned(),
+            "vesper-c-layout/1\nsize 16\nalign 8\nfield a 0 8\nfield b 8 8\n\n".to_owned(),
+            "vesper-c-layout/1\nsize 24\nalign 16\nfield a 4 4\n".to_owned(),
+            "vesper-c-layout/1\nsize 16\n".to_owned(),
+            "vesper-c-layout/1\nsize 16\nalign 8\nsize 16\n".to_owned(),
+            "vesper-c-layout/1\nsize 16\nalign 8\nfield a 0 8\nfield a 0 8\n".to_owned(),
+            "vesper-c-layout/1\nsize 16\nalign 8\nfield a 0 notnum\n".to_owned(),
+            "vesper-c-layout/1\nsize 16\nalign 8\nunknown 1 2\n".to_owned(),
+            "vesper-c-layout/1\nsize 16\nalign 8\nfield a 0 8 extra\n".to_owned(),
+            huge,
+        ];
+        for out in &outputs {
+            assert_eq!(
+                desc.check_c_layout(out),
+                desc.check_c_layout_reference(out),
+                "check_c_layout mismatch for {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "timing; ABBA benchmark"]
+    fn abba_check_c_layout() {
+        let desc = test_descriptor();
+        let probe = "vesper-c-layout/1\nsize 16\nalign 8\nfield a 0 8\nfield b 8 8\n";
+        let rounds = 1000;
+        let t0 = std::time::Instant::now();
+        for _ in 0..rounds {
+            let _ = std::hint::black_box(desc.check_c_layout_reference(probe));
+        }
+        let rust_ns = t0.elapsed().as_nanos();
+        let t1 = std::time::Instant::now();
+        for _ in 0..rounds {
+            let _ = std::hint::black_box(desc.check_c_layout(probe));
+        }
+        let vesper_ns = t1.elapsed().as_nanos();
+        eprintln!(
+            "check_c_layout ABBA ({rounds}x): rust={rust_ns}ns vesper={vesper_ns}ns ratio={:.3}x",
+            vesper_ns as f64 / rust_ns as f64
+        );
     }
 }

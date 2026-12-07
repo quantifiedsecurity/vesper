@@ -12,6 +12,8 @@
 #![deny(unsafe_code)]
 
 pub mod isolation;
+#[cfg(vesper_port)]
+mod port;
 pub mod sys;
 
 use std::{collections::BTreeMap, fmt};

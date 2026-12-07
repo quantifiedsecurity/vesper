@@ -142,6 +142,12 @@ LOOM_CRATES = {
             directory = "vesper",
         ),
     ],
+    "crates/vesper-ffi": [
+        struct(
+            name = "port_package",
+            directory = "vesper",
+        ),
+    ],
     "crates/vesper-flux": [
         struct(
             name = "port_package",

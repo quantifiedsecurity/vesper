@@ -1,0 +1,443 @@
+// Pure-logic validation and C-layout probe verification for `vesper-ffi`.
+
+const MAX_PROBE_OUTPUT: u64 = 65536;
+const SCHEMA_LINE_TEXT: Str = "vesper-c-layout/1";
+const KEY_SIZE: Str = "size";
+const KEY_ALIGN: Str = "align";
+const KEY_FIELD: Str = "field";
+
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const ASCII_UPPER_A: u8 = 65;
+const ASCII_UPPER_Z: u8 = 90;
+const ASCII_LOWER_A: u8 = 97;
+const ASCII_LOWER_Z: u8 = 122;
+const ASCII_UNDERSCORE: u8 = 95;
+const ASCII_DOT: u8 = 46;
+const ASCII_DASH: u8 = 45;
+const ASCII_SLASH: u8 = 47;
+const ASCII_SPACE: u8 = 32;
+const ASCII_LF: u8 = 10;
+const ASCII_CR: u8 = 13;
+const DECIMAL_BASE: u64 = 10;
+const U64_MAX_DIV_10: u64 = 1844674407370955161;
+const U64_MAX_MOD_10: u64 = 5;
+
+const STATUS_OK: u64 = 0;
+const STATUS_MALFORMED: u64 = 1;
+const STATUS_MISMATCHES: u64 = 2;
+
+const MISMATCH_SIZE: u64 = 1;
+const MISMATCH_ALIGN: u64 = 2;
+const MISMATCH_MISSING_FIELD: u64 = 3;
+const MISMATCH_FIELD_OFFSET: u64 = 4;
+const MISMATCH_FIELD_SIZE: u64 = 5;
+
+const WIRE_META_STRIDE: u64 = 3;
+const WIRE_META_LEN_OFF: u64 = 0;
+const WIRE_META_OFFSET_OFF: u64 = 1;
+const WIRE_META_SIZE_OFF: u64 = 2;
+
+fn byte_at(in s: Slice[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(b) => b,
+        Option::None => 0
+    }
+}
+
+fn u64_at(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0
+    }
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z) || (b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z)
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= ASCII_ZERO && b <= ASCII_NINE
+}
+
+fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+/// Returns whether `s` is a valid C identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+pub fn ffi_c_ident(in s: Slice[u8]) -> bool {
+    if s.len() == 0 {
+        return false;
+    }
+    let first = byte_at(in s, 0);
+    if !is_ascii_alpha(first) && first != ASCII_UNDERSCORE {
+        return false;
+    }
+    for i in 1..s.len() {
+        let b = byte_at(in s, i);
+        if !is_ascii_alnum(b) && b != ASCII_UNDERSCORE {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns whether `s` is a valid normalized relative C header path.
+pub fn ffi_header_valid(in s: Slice[u8]) -> bool {
+    if s.len() == 0 {
+        return false;
+    }
+    let mut part_start: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i > s.len() {
+            break;
+        }
+        let at_end = i == s.len();
+        if at_end || byte_at(in s, i) == ASCII_SLASH {
+            let part_len = wrapping_sub(i, part_start);
+            if part_len == 0 {
+                return false;
+            }
+            if part_len == 1 && byte_at(in s, part_start) == ASCII_DOT {
+                return false;
+            }
+            if part_len == 2
+                && byte_at(in s, part_start) == ASCII_DOT
+                && byte_at(in s, wrapping_add(part_start, 1)) == ASCII_DOT
+            {
+                return false;
+            }
+            for j in part_start..i {
+                let b = byte_at(in s, j);
+                if !is_ascii_alnum(b)
+                    && b != ASCII_UNDERSCORE
+                    && b != ASCII_DOT
+                    && b != ASCII_DASH
+                {
+                    return false;
+                }
+            }
+            part_start = wrapping_add(i, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    true
+}
+
+fn slice_eq_str(in s: Slice[u8], start: u64, end: u64, lit: Str) -> bool {
+    let want = lit.as_bytes();
+    if wrapping_sub(end, start) != want.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        if byte_at(in s, wrapping_add(start, i)) != byte_at(in want, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn slice_eq_slice(
+    in a: Slice[u8],
+    a_start: u64,
+    a_len: u64,
+    in b: Slice[u8],
+    b_start: u64,
+    b_len: u64
+) -> bool {
+    if a_len != b_len {
+        return false;
+    }
+    for i in 0..a_len {
+        if byte_at(in a, wrapping_add(a_start, i)) != byte_at(in b, wrapping_add(b_start, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_usize(in s: Slice[u8], start: u64, end: u64, inout dst: u64) -> bool {
+    if start >= end {
+        return false;
+    }
+    let mut acc: u64 = 0;
+    for i in start..end {
+        let b = byte_at(in s, i);
+        if !is_ascii_digit(b) {
+            return false;
+        }
+        let d = widen_u64(wrapping_sub(b, ASCII_ZERO));
+        if acc > U64_MAX_DIV_10 || (acc == U64_MAX_DIV_10 && d > U64_MAX_MOD_10) {
+            return false;
+        }
+        acc = wrapping_add(wrapping_mul(acc, DECIMAL_BASE), d);
+    }
+    dst = acc;
+    true
+}
+
+fn line_content_end(in s: Slice[u8], start: u64, lf_pos: u64) -> u64 {
+    if lf_pos > start
+        && lf_pos < s.len()
+        && byte_at(in s, lf_pos) == ASCII_LF
+        && byte_at(in s, wrapping_sub(lf_pos, 1)) == ASCII_CR
+    {
+        return wrapping_sub(lf_pos, 1);
+    }
+    lf_pos
+}
+
+fn push_malformed(line: u64) -> ChunkSeq[u64] {
+    let mut res = ChunkSeq::new[u64]();
+    res.push(STATUS_MALFORMED);
+    res.push(line);
+    res
+}
+
+fn push_mismatch(inout dst: ChunkSeq[u64], kind: u64, idx: u64, wire: u64, c: u64) {
+    dst.push(kind);
+    dst.push(idx);
+    dst.push(wire);
+    dst.push(c);
+}
+
+/// Checks `vesper-c-layout/1` probe `output` against the compiled wire layout.
+///
+/// Output encoding:
+/// - `[0]` on success
+/// - `[1, line]` on `Malformed { line }`
+/// - `[2, count, (kind, field_idx, wire, c) * count]` on mismatches
+pub fn ffi_check_c_layout(
+    in output: Slice[u8],
+    in wire_names: Slice[u8],
+    in wire_meta: Slice[u64],
+    wire_size: u64,
+    wire_align: u64
+) -> ChunkSeq[u64] {
+    if output.len() > MAX_PROBE_OUTPUT {
+        return push_malformed(0);
+    }
+    if output.len() == 0 {
+        return push_malformed(1);
+    }
+
+    // Parse first line (schema line).
+    let mut pos: u64 = 0;
+    loop {
+        if pos >= output.len() || byte_at(in output, pos) == ASCII_LF {
+            break;
+        }
+        pos = wrapping_add(pos, 1);
+    }
+    let first_end = line_content_end(in output, 0, pos);
+    if !slice_eq_str(in output, 0, first_end, SCHEMA_LINE_TEXT) {
+        return push_malformed(1);
+    }
+    if pos < output.len() && byte_at(in output, pos) == ASCII_LF {
+        pos = wrapping_add(pos, 1);
+    }
+
+    let mut has_size = false;
+    let mut c_size: u64 = 0;
+    let mut has_align = false;
+    let mut c_align: u64 = 0;
+
+    // Parallel arrays for parsed C fields: (start, len, offset, size).
+    let mut cf_start = ChunkSeq::new[u64]();
+    let mut cf_len = ChunkSeq::new[u64]();
+    let mut cf_off = ChunkSeq::new[u64]();
+    let mut cf_sz = ChunkSeq::new[u64]();
+
+    let mut line_num: u64 = 2;
+    loop {
+        if pos >= output.len() {
+            break;
+        }
+        let line_start = pos;
+        loop {
+            if pos >= output.len() || byte_at(in output, pos) == ASCII_LF {
+                break;
+            }
+            pos = wrapping_add(pos, 1);
+        }
+        let line_end = line_content_end(in output, line_start, pos);
+        if pos < output.len() && byte_at(in output, pos) == ASCII_LF {
+            pos = wrapping_add(pos, 1);
+        }
+
+        if line_start < line_end {
+            // Split on single ASCII space ' '.
+            let w0_s = line_start;
+            let mut cur = line_start;
+            loop {
+                if cur >= line_end || byte_at(in output, cur) == ASCII_SPACE {
+                    break;
+                }
+                cur = wrapping_add(cur, 1);
+            }
+            let w0_e = cur;
+            if cur == line_end {
+                return push_malformed(line_num);
+            }
+            let w1_s = wrapping_add(cur, 1);
+            cur = w1_s;
+            loop {
+                if cur >= line_end || byte_at(in output, cur) == ASCII_SPACE {
+                    break;
+                }
+                cur = wrapping_add(cur, 1);
+            }
+            let w1_e = cur;
+
+            if cur == line_end {
+                // Two words: "size <n>" or "align <n>".
+                if slice_eq_str(in output, w0_s, w0_e, KEY_SIZE) && !has_size {
+                    if !parse_usize(in output, w1_s, w1_e, inout c_size) {
+                        return push_malformed(line_num);
+                    }
+                    has_size = true;
+                } else if slice_eq_str(in output, w0_s, w0_e, KEY_ALIGN) && !has_align {
+                    if !parse_usize(in output, w1_s, w1_e, inout c_align) {
+                        return push_malformed(line_num);
+                    }
+                    has_align = true;
+                } else {
+                    return push_malformed(line_num);
+                }
+            } else {
+                // Must be four words: "field <name> <off> <sz>".
+                if !slice_eq_str(in output, w0_s, w0_e, KEY_FIELD) {
+                    return push_malformed(line_num);
+                }
+                let w2_s = wrapping_add(cur, 1);
+                cur = w2_s;
+                loop {
+                    if cur >= line_end || byte_at(in output, cur) == ASCII_SPACE {
+                        break;
+                    }
+                    cur = wrapping_add(cur, 1);
+                }
+                let w2_e = cur;
+                if cur == line_end {
+                    return push_malformed(line_num);
+                }
+                let w3_s = wrapping_add(cur, 1);
+                cur = w3_s;
+                loop {
+                    if cur >= line_end || byte_at(in output, cur) == ASCII_SPACE {
+                        break;
+                    }
+                    cur = wrapping_add(cur, 1);
+                }
+                if cur != line_end {
+                    return push_malformed(line_num);
+                }
+                let w3_e = line_end;
+
+                let name_len = wrapping_sub(w1_e, w1_s);
+                for ci in 0..cf_start.len() {
+                    let s0 = match cf_start.try_get(ci) {
+                        Option::Some(v) => v,
+                        Option::None => 0
+                    };
+                    let l0 = match cf_len.try_get(ci) {
+                        Option::Some(v) => v,
+                        Option::None => 0
+                    };
+                    if slice_eq_slice(in output, w1_s, name_len, in output, s0, l0) {
+                        return push_malformed(line_num);
+                    }
+                }
+                let mut f_off: u64 = 0;
+                let mut f_sz: u64 = 0;
+                if !parse_usize(in output, w2_s, w2_e, inout f_off)
+                    || !parse_usize(in output, w3_s, w3_e, inout f_sz)
+                {
+                    return push_malformed(line_num);
+                }
+                cf_start.push(w1_s);
+                cf_len.push(name_len);
+                cf_off.push(f_off);
+                cf_sz.push(f_sz);
+            }
+        }
+        line_num = wrapping_add(line_num, 1);
+    }
+
+    if !has_size || !has_align {
+        return push_malformed(0);
+    }
+
+    let mut problems = ChunkSeq::new[u64]();
+    if c_size != wire_size {
+        push_mismatch(inout problems, MISMATCH_SIZE, 0, wire_size, c_size);
+    }
+    if c_align > wire_align {
+        push_mismatch(inout problems, MISMATCH_ALIGN, 0, wire_align, c_align);
+    }
+
+    let wire_count = wire_meta.len() / WIRE_META_STRIDE;
+    let mut name_pos: u64 = 0;
+    for wi in 0..wire_count {
+        let base = wrapping_mul(wi, WIRE_META_STRIDE);
+        let w_len = u64_at(in wire_meta, wrapping_add(base, WIRE_META_LEN_OFF));
+        let w_off = u64_at(in wire_meta, wrapping_add(base, WIRE_META_OFFSET_OFF));
+        let w_sz = u64_at(in wire_meta, wrapping_add(base, WIRE_META_SIZE_OFF));
+
+        let mut found = false;
+        let mut found_idx: u64 = 0;
+        for ci in 0..cf_start.len() {
+            let s0 = match cf_start.try_get(ci) {
+                Option::Some(v) => v,
+                Option::None => 0
+            };
+            let l0 = match cf_len.try_get(ci) {
+                Option::Some(v) => v,
+                Option::None => 0
+            };
+            if slice_eq_slice(in output, s0, l0, in wire_names, name_pos, w_len) {
+                found = true;
+                found_idx = ci;
+                break;
+            }
+        }
+        if !found {
+            push_mismatch(inout problems, MISMATCH_MISSING_FIELD, wi, 0, 0);
+        } else {
+            let co = match cf_off.try_get(found_idx) {
+                Option::Some(v) => v,
+                Option::None => 0
+            };
+            let cs = match cf_sz.try_get(found_idx) {
+                Option::Some(v) => v,
+                Option::None => 0
+            };
+            if co != w_off {
+                push_mismatch(inout problems, MISMATCH_FIELD_OFFSET, wi, w_off, co);
+            }
+            if cs != w_sz {
+                push_mismatch(inout problems, MISMATCH_FIELD_SIZE, wi, w_sz, cs);
+            }
+        }
+        name_pos = wrapping_add(name_pos, w_len);
+    }
+
+    if problems.len() == 0 {
+        let mut ok = ChunkSeq::new[u64]();
+        ok.push(STATUS_OK);
+        return ok;
+    }
+
+    let mut res = ChunkSeq::new[u64]();
+    res.push(STATUS_MISMATCHES);
+    res.push(problems.len() / 4);
+    for i in 0..problems.len() {
+        let v = match problems.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => 0
+        };
+        res.push(v);
+    }
+    res
+}
