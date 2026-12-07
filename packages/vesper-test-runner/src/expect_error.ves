@@ -1,0 +1,320 @@
+// `vesper_test::expect_error::verify_expect_error` in Vesper.
+//
+// Verifies observed diagnostics against an `@test(expect_error = ...)`
+// specification using the word wire format of `util.ves`.
+
+use self::util::{
+    Reader,
+    STATUS_OK,
+    add,
+    inc,
+    put_text,
+    same,
+    sub,
+};
+
+const OUTCOME_MATCHED: u64 = 0;
+const OUTCOME_NO_DIAGNOSTICS: u64 = 1;
+const OUTCOME_UNEXPECTED_PARSE_ERROR: u64 = 2;
+const OUTCOME_CODE_MISMATCH: u64 = 3;
+const OUTCOME_PRIMARY_SPAN_MISMATCH: u64 = 4;
+const OUTCOME_MESSAGE_MISMATCH: u64 = 5;
+const OUTCOME_RELATED_SPAN_MISMATCH: u64 = 6;
+
+const NO_DIAG: u64 = 18446744073709551615;
+
+copy struct OptSpan {
+    present: bool,
+    start: u64,
+    end: u64,
+}
+
+copy struct Diag {
+    code: OptSpan,
+    msg_start: u64,
+    msg_end: u64,
+    pri_start: u64,
+    pri_end: u64,
+    rel_offset: u64,
+    rel_count: u64,
+}
+
+copy struct Span {
+    start: u64,
+    end: u64,
+}
+
+fn empty_diag() -> Diag {
+    Diag {
+        code: OptSpan { present: false, start: 0, end: 0 },
+        msg_start: 0,
+        msg_end: 0,
+        pri_start: 0,
+        pri_end: 0,
+        rel_offset: 0,
+        rel_count: 0,
+    }
+}
+
+fn read_opt_text(inout r: Reader, in input: Slice[u8]) -> OptSpan {
+    let flag = r.word(in input);
+    if flag != 0 {
+        let (s, e) = r.text(in input);
+        OptSpan { present: true, start: s, end: e }
+    } else {
+        OptSpan { present: false, start: 0, end: 0 }
+    }
+}
+
+fn starts_with_str(in input: Slice[u8], start: u64, end: u64, in prefix: Str) -> bool {
+    let pb = prefix.as_bytes();
+    let plen = pb.len();
+    if sub(end, start) < plen {
+        return false;
+    }
+    same(in input, start, add(start, plen), in pb, 0, plen)
+}
+
+fn is_parse_error_code(in input: Slice[u8], start: u64, end: u64) -> bool {
+    starts_with_str(in input, start, end, in "E00")
+        || starts_with_str(in input, start, end, in "PARSE")
+}
+
+fn contains_span(in input: Slice[u8], hs: u64, he: u64, ns: u64, ne: u64) -> bool {
+    let nlen = sub(ne, ns);
+    if nlen == 0 {
+        return true;
+    }
+    let hlen = sub(he, hs);
+    if hlen < nlen {
+        return false;
+    }
+    let limit = add(hs, sub(hlen, nlen));
+    let mut pos = hs;
+    loop {
+        if pos > limit {
+            return false;
+        }
+        if same(in input, pos, add(pos, nlen), in input, ns, ne) {
+            return true;
+        }
+        pos = inc(pos);
+    }
+}
+
+fn put_diag(
+    inout r#out: ChunkSeq[u64],
+    in input: Slice[u8],
+    in d: Diag,
+    in rel_spans: ChunkSeq[Span]
+) {
+    if d.code.present {
+        r#out.push(1);
+        put_text(inout r#out, in input, d.code.start, d.code.end);
+    } else {
+        r#out.push(0);
+    }
+    put_text(inout r#out, in input, d.msg_start, d.msg_end);
+    put_text(inout r#out, in input, d.pri_start, d.pri_end);
+    r#out.push(d.rel_count);
+    for j in 0..d.rel_count {
+        let sp = rel_spans.try_get(add(d.rel_offset, j)).unwrap_or(Span { start: 0, end: 0 });
+        put_text(inout r#out, in input, sp.start, sp.end);
+    }
+}
+
+fn put_opt_or_empty(inout r#out: ChunkSeq[u64], in input: Slice[u8], sp: OptSpan) {
+    if sp.present {
+        put_text(inout r#out, in input, sp.start, sp.end);
+    } else {
+        r#out.push(0);
+    }
+}
+
+// Verify observed diagnostics against `ExpectErrorSpec`.
+pub fn verify_expect_error(in input: Slice[u8]) -> ChunkSeq[u64] {
+    let mut r = Reader { pos: 0 };
+    let (spec_code_s, spec_code_e) = r.text(in input);
+    let spec_msg = read_opt_text(inout r, in input);
+    let spec_pri = read_opt_text(inout r, in input);
+    let spec_rel = read_opt_text(inout r, in input);
+
+    let diag_count = r.word(in input);
+    let mut diags: ChunkSeq[Diag] = ChunkSeq::new[Diag]();
+    let mut rel_spans: ChunkSeq[Span] = ChunkSeq::new[Span]();
+
+    for _i in 0..diag_count {
+        let code = read_opt_text(inout r, in input);
+        let (ms, me) = r.text(in input);
+        let (ps, pe) = r.text(in input);
+        let rc = r.word(in input);
+        let ro = rel_spans.len();
+        for _j in 0..rc {
+            let (rs, re) = r.text(in input);
+            rel_spans.push(Span { start: rs, end: re });
+        }
+        diags.push(Diag {
+            code: code,
+            msg_start: ms,
+            msg_end: me,
+            pri_start: ps,
+            pri_end: pe,
+            rel_offset: ro,
+            rel_count: rc,
+        });
+    }
+
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    r#out.push(STATUS_OK);
+
+    if diag_count == 0 {
+        r#out.push(OUTCOME_NO_DIAGNOSTICS);
+        return r#out;
+    }
+
+    let expects_parse = is_parse_error_code(in input, spec_code_s, spec_code_e);
+    let mut parse_indices: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..diag_count {
+        let d = diags.try_get(i).unwrap_or(empty_diag());
+        let is_unexpected = if !d.code.present {
+            true
+        } else {
+            !expects_parse && is_parse_error_code(in input, d.code.start, d.code.end)
+        };
+        if is_unexpected {
+            parse_indices.push(i);
+        }
+    }
+
+    if parse_indices.len() > 0 {
+        r#out.push(OUTCOME_UNEXPECTED_PARSE_ERROR);
+        r#out.push(parse_indices.len());
+        for k in 0..parse_indices.len() {
+            let idx = parse_indices.try_get(k).unwrap_or(0);
+            let d = diags.try_get(idx).unwrap_or(empty_diag());
+            put_diag(inout r#out, in input, in d, in rel_spans);
+        }
+        return r#out;
+    }
+
+    let mut code_matches: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..diag_count {
+        let d = diags.try_get(i).unwrap_or(empty_diag());
+        if d.code.present
+            && same(in input, d.code.start, d.code.end, in input, spec_code_s, spec_code_e)
+        {
+            code_matches.push(i);
+        }
+    }
+
+    if spec_msg.present && code_matches.len() > 0 {
+        let mut msg_matches: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for k in 0..code_matches.len() {
+            let idx = code_matches.try_get(k).unwrap_or(0);
+            let d = diags.try_get(idx).unwrap_or(empty_diag());
+            if contains_span(in input, d.msg_start, d.msg_end, spec_msg.start, spec_msg.end) {
+                msg_matches.push(idx);
+            }
+        }
+        if msg_matches.len() == 0 {
+            r#out.push(OUTCOME_MESSAGE_MISMATCH);
+            put_text(inout r#out, in input, spec_code_s, spec_code_e);
+            put_text(inout r#out, in input, spec_msg.start, spec_msg.end);
+            r#out.push(code_matches.len());
+            for k in 0..code_matches.len() {
+                let idx = code_matches.try_get(k).unwrap_or(0);
+                let d = diags.try_get(idx).unwrap_or(empty_diag());
+                put_text(inout r#out, in input, d.msg_start, d.msg_end);
+            }
+            return r#out;
+        }
+        code_matches = msg_matches;
+    }
+
+    if code_matches.len() == 0 {
+        r#out.push(OUTCOME_CODE_MISMATCH);
+        put_text(inout r#out, in input, spec_code_s, spec_code_e);
+        let mut obs_count: u64 = 0;
+        for i in 0..diag_count {
+            let d = diags.try_get(i).unwrap_or(empty_diag());
+            if d.code.present {
+                obs_count = inc(obs_count);
+            }
+        }
+        r#out.push(obs_count);
+        for i in 0..diag_count {
+            let d = diags.try_get(i).unwrap_or(empty_diag());
+            if d.code.present {
+                put_text(inout r#out, in input, d.code.start, d.code.end);
+            }
+        }
+        return r#out;
+    }
+
+    let mut primary_failure: u64 = NO_DIAG;
+    let mut related_failure: u64 = NO_DIAG;
+
+    for k in 0..code_matches.len() {
+        let idx = code_matches.try_get(k).unwrap_or(0);
+        let d = diags.try_get(idx).unwrap_or(empty_diag());
+
+        let primary_ok = if spec_pri.present {
+            contains_span(in input, d.pri_start, d.pri_end, spec_pri.start, spec_pri.end)
+        } else {
+            true
+        };
+        if !primary_ok {
+            if primary_failure == NO_DIAG {
+                primary_failure = idx;
+            }
+            continue;
+        }
+
+        let related_ok = if spec_rel.present {
+            let mut found = false;
+            for j in 0..d.rel_count {
+                let sp = rel_spans
+                    .try_get(add(d.rel_offset, j))
+                    .unwrap_or(Span { start: 0, end: 0 });
+                if contains_span(in input, sp.start, sp.end, spec_rel.start, spec_rel.end) {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        } else {
+            true
+        };
+        if !related_ok {
+            if related_failure == NO_DIAG {
+                related_failure = idx;
+            }
+            continue;
+        }
+
+        r#out.push(OUTCOME_MATCHED);
+        put_text(inout r#out, in input, spec_code_s, spec_code_e);
+        put_text(inout r#out, in input, d.msg_start, d.msg_end);
+        return r#out;
+    }
+
+    if related_failure != NO_DIAG {
+        let d = diags.try_get(related_failure).unwrap_or(empty_diag());
+        r#out.push(OUTCOME_RELATED_SPAN_MISMATCH);
+        put_text(inout r#out, in input, spec_code_s, spec_code_e);
+        put_opt_or_empty(inout r#out, in input, spec_rel);
+        r#out.push(d.rel_count);
+        for j in 0..d.rel_count {
+            let sp = rel_spans.try_get(add(d.rel_offset, j)).unwrap_or(Span { start: 0, end: 0 });
+            put_text(inout r#out, in input, sp.start, sp.end);
+        }
+        return r#out;
+    }
+
+    let d = diags.try_get(primary_failure).unwrap_or(empty_diag());
+    r#out.push(OUTCOME_PRIMARY_SPAN_MISMATCH);
+    put_text(inout r#out, in input, spec_code_s, spec_code_e);
+    put_opt_or_empty(inout r#out, in input, spec_pri);
+    put_text(inout r#out, in input, d.pri_start, d.pri_end);
+    r#out
+}

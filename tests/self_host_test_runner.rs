@@ -58,6 +58,7 @@ impl Entry {
 struct Runner {
     case_rows: Entry,
     discover: Entry,
+    verify_expect_error: Entry,
     format: u64,
 }
 
@@ -96,6 +97,7 @@ fn runner(optimize: bool) -> Runner {
     Runner {
         case_rows: entry("case_rows_str"),
         discover: entry("discover_str"),
+        verify_expect_error: entry("verify_expect_error_str"),
         format,
     }
 }
@@ -562,4 +564,255 @@ fn discovery_speed() {
         inputs.len(),
         vb.as_secs_f64() / rb.as_secs_f64()
     );
+}
+
+#[test]
+fn verify_expect_error_matches_rust() {
+    use vesper_test::{
+        ExpectErrorOutcome, ExpectErrorSpec, ObservedDiagnostic, verify_expect_error,
+    };
+
+    fn encode_opt(w: &mut words::Words, opt: Option<&str>) {
+        match opt {
+            Some(s) => {
+                w.word(1);
+                w.text(s);
+            }
+            None => w.word(0),
+        }
+    }
+
+    fn encode_input(spec: &ExpectErrorSpec, diags: &[ObservedDiagnostic]) -> Vec<u8> {
+        let mut w = words::Words::default();
+        w.text(&spec.code);
+        encode_opt(&mut w, spec.message.as_deref());
+        encode_opt(&mut w, spec.primary.as_deref());
+        encode_opt(&mut w, spec.related.as_deref());
+        w.word(diags.len() as u64);
+        for d in diags {
+            encode_opt(&mut w, d.code.as_deref());
+            w.text(&d.message);
+            w.text(&d.primary_text);
+            w.word(d.related_texts.len() as u64);
+            for r in &d.related_texts {
+                w.text(r);
+            }
+        }
+        w.finish()
+    }
+
+    struct WordReader<'a>(&'a [u64], usize);
+    impl<'a> WordReader<'a> {
+        fn word(&mut self) -> u64 {
+            let v = self.0[self.1];
+            self.1 += 1;
+            v
+        }
+        fn text(&mut self) -> String {
+            let len = self.word() as usize;
+            let nwords = len.div_ceil(8);
+            let mut bytes = Vec::with_capacity(nwords * 8);
+            for _ in 0..nwords {
+                bytes.extend_from_slice(&self.word().to_le_bytes());
+            }
+            bytes.truncate(len);
+            String::from_utf8(bytes).unwrap()
+        }
+        fn opt_text(&mut self) -> Option<String> {
+            if self.word() != 0 {
+                Some(self.text())
+            } else {
+                None
+            }
+        }
+        fn text_vec(&mut self) -> Vec<String> {
+            let n = self.word() as usize;
+            (0..n).map(|_| self.text()).collect()
+        }
+        fn diag(&mut self) -> ObservedDiagnostic {
+            let code = self.opt_text();
+            let message = self.text();
+            let primary_text = self.text();
+            let related_texts = self.text_vec();
+            ObservedDiagnostic {
+                code,
+                message,
+                primary_text,
+                related_texts,
+            }
+        }
+    }
+
+    fn decode_outcome(words: &[u64]) -> ExpectErrorOutcome {
+        let mut r = WordReader(words, 0);
+        assert_eq!(r.word(), 0, "expected STATUS_OK");
+        match r.word() {
+            0 => ExpectErrorOutcome::Matched {
+                code: r.text(),
+                message: r.text(),
+            },
+            1 => ExpectErrorOutcome::NoDiagnostics,
+            2 => {
+                let n = r.word() as usize;
+                let diagnostics = (0..n).map(|_| r.diag()).collect();
+                ExpectErrorOutcome::UnexpectedParseError { diagnostics }
+            }
+            3 => ExpectErrorOutcome::CodeMismatch {
+                expected: r.text(),
+                observed_codes: r.text_vec(),
+            },
+            4 => ExpectErrorOutcome::PrimarySpanMismatch {
+                code: r.text(),
+                expected_primary: r.text(),
+                observed_primary: r.text(),
+            },
+            5 => ExpectErrorOutcome::MessageMismatch {
+                code: r.text(),
+                expected_message: r.text(),
+                observed_messages: r.text_vec(),
+            },
+            6 => ExpectErrorOutcome::RelatedSpanMismatch {
+                code: r.text(),
+                expected_related: r.text(),
+                observed_related: r.text_vec(),
+            },
+            other => panic!("unexpected outcome tag {other}"),
+        }
+    }
+
+    let diag_e0302 = ObservedDiagnostic {
+        code: Some("E0302".into()),
+        message: "unconsumed linear obligation `txn`".into(),
+        primary_text: "early_return?".into(),
+        related_texts: vec!["linear value `txn` created here".into()],
+    };
+    let diag_e0302_second = ObservedDiagnostic {
+        code: Some("E0302".into()),
+        message: "unconsumed linear obligation `other`".into(),
+        primary_text: "second_site".into(),
+        related_texts: vec!["created at line 2".into(), "moved at line 5".into()],
+    };
+    let diag_parse_coded = ObservedDiagnostic {
+        code: Some("E0001".into()),
+        message: "unexpected token".into(),
+        primary_text: "let =".into(),
+        related_texts: vec![],
+    };
+    let diag_parse_uncoded = ObservedDiagnostic {
+        code: None,
+        message: "syntax error".into(),
+        primary_text: "??".into(),
+        related_texts: vec![],
+    };
+
+    let cases: Vec<(ExpectErrorSpec, Vec<ObservedDiagnostic>)> = vec![
+        // 1. NoDiagnostics
+        (
+            ExpectErrorSpec {
+                code: "E0302".into(),
+                message: None,
+                primary: None,
+                related: None,
+            },
+            vec![],
+        ),
+        // 2. UnexpectedParseError (uncoded + coded)
+        (
+            ExpectErrorSpec {
+                code: "E0302".into(),
+                message: None,
+                primary: None,
+                related: None,
+            },
+            vec![diag_e0302.clone(), diag_parse_uncoded.clone()],
+        ),
+        (
+            ExpectErrorSpec {
+                code: "E0302".into(),
+                message: None,
+                primary: None,
+                related: None,
+            },
+            vec![diag_parse_coded.clone()],
+        ),
+        // 3. Expected parse error code matches when spec.code is E00xx or PARSE
+        (
+            ExpectErrorSpec {
+                code: "E0001".into(),
+                message: Some("unexpected".into()),
+                primary: Some("let".into()),
+                related: None,
+            },
+            vec![diag_parse_coded],
+        ),
+        // 4. CodeMismatch
+        (
+            ExpectErrorSpec {
+                code: "E0401".into(),
+                message: Some("effect".into()),
+                primary: None,
+                related: None,
+            },
+            vec![diag_e0302.clone()],
+        ),
+        // 5. MessageMismatch
+        (
+            ExpectErrorSpec {
+                code: "E0302".into(),
+                message: Some("missing substring".into()),
+                primary: None,
+                related: None,
+            },
+            vec![diag_e0302.clone(), diag_e0302_second.clone()],
+        ),
+        // 6. PrimarySpanMismatch
+        (
+            ExpectErrorSpec {
+                code: "E0302".into(),
+                message: Some("linear".into()),
+                primary: Some("nonexistent_span".into()),
+                related: None,
+            },
+            vec![diag_e0302.clone(), diag_e0302_second.clone()],
+        ),
+        // 7. RelatedSpanMismatch
+        (
+            ExpectErrorSpec {
+                code: "E0302".into(),
+                message: None,
+                primary: Some("early_return".into()),
+                related: Some("not_in_related".into()),
+            },
+            vec![diag_e0302.clone()],
+        ),
+        // 8. Matched on second diagnostic after first fails primary
+        (
+            ExpectErrorSpec {
+                code: "E0302".into(),
+                message: Some("unconsumed".into()),
+                primary: Some("second_site".into()),
+                related: Some("moved at line 5".into()),
+            },
+            vec![diag_e0302.clone(), diag_e0302_second],
+        ),
+        // 9. Matched with all constraints
+        (
+            ExpectErrorSpec {
+                code: "E0302".into(),
+                message: Some("txn".into()),
+                primary: Some("early_return?".into()),
+                related: Some("created here".into()),
+            },
+            vec![diag_e0302],
+        ),
+    ];
+
+    let r = optimized();
+    for (idx, (spec, diags)) in cases.iter().enumerate() {
+        let rust_out = verify_expect_error(spec, diags);
+        let input = encode_input(spec, diags);
+        let words = r.verify_expect_error.words(&input);
+        let vesper_out = decode_outcome(&words);
+        assert_eq!(vesper_out, rust_out, "case {idx} diverged");
+    }
 }
