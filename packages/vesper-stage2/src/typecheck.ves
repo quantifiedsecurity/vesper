@@ -3606,6 +3606,38 @@ fn is_join(in a: Ast, eid: u64) -> bool {
     }
 }
 
+// The type two `break` values of one loop share: `Result[Infer, E]` and
+// `Result[(), Infer]` join as `Result[(), E]`, as Rust's inference settles them.
+fn merge_break_types(inout tc: Tc, first: u32, second: u32) -> u32 {
+    if tc.types.kind(first) != TyKind::Named
+        || tc.types.kind(second) != TyKind::Named
+        || tc.types.name(first) != tc.types.name(second)
+    {
+        return first;
+    }
+    let count = tc.types.arity(first);
+    if count == 0 || count != tc.types.arity(second) {
+        return first;
+    }
+    let mut args = ChunkSeq::new[u32]();
+    let mut changed = false;
+    for i in 0..count {
+        let left = tc.types.arg(first, i);
+        let right = tc.types.arg(second, i);
+        if tc.types.kind(left) == TyKind::Infer && tc.types.kind(right) != TyKind::Infer {
+            args.push(right);
+            changed = true;
+        } else {
+            args.push(left);
+        }
+    }
+    if changed {
+        tc.types.named(tc.types.name(first), in args)
+    } else {
+        first
+    }
+}
+
 fn settle_join(inout tc: Tc, in a: Ast, eid: u64, target: u32) -> bool {
     let e = match a.exs.try_get(eid) {
         Option::Some(v) => v,
@@ -5202,6 +5234,20 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             loop_break_values(in a, e.a, inout values);
             for i in 0..values.len() {
                 constrain_literals(inout tc, in a, u64_at(in values, i), value);
+                if tc.rust_literals {
+                    // Rust's inference settles every `break` value to the joined
+                    // type, not only the one that decided it.
+                    let ve = a.ex(u64_at(in values, i));
+                    let found = span_ty(in tc, ve.s0, ve.s1);
+                    if found != NONE32
+                        && found != value
+                        && tc.types.kind(found) == TyKind::Named
+                        && tc.types.kind(value) == TyKind::Named
+                        && tc.types.name(found) == tc.types.name(value)
+                    {
+                        retype_span(inout tc, ve.s0, ve.s1, value);
+                    }
+                }
             }
             value
         } else {
@@ -5318,6 +5364,8 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 if tc.loop_value == NONE32 || (!lit && tc.loop_value_lit) {
                     tc.loop_value = vt;
                     tc.loop_value_lit = lit;
+                } else if tc.rust_literals {
+                    tc.loop_value = merge_break_types(inout tc, tc.loop_value, vt);
                 }
             }
             // The loop's `break` values take its result's literal kinds.

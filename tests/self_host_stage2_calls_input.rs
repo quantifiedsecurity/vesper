@@ -102,12 +102,12 @@ const DECLINES: &[&str] = &[
 /// functions (#5908). An annotated array literal's elements take the
 /// annotated kind in Rust too (#2691). Two probe libraries cover the
 /// `let` of a diverging value and `?` on an option (#6307); three more cover
-/// joined tuple literals, enum values and `for` loops. All 132 match: a
+/// joined tuple literals, enum values and `for` loops. All 133 match: a
 /// literal handler keeps its literal kind when the optimizer writes the type
 /// on its `let`, its operation clauses unify literals with their other
 /// operands, and the optimizer's first check follows Rust's literal rules too
 /// (#6307).
-const MIN_SAME_FUNCTIONS: usize = 132;
+const MIN_SAME_FUNCTIONS: usize = 133;
 
 /// The port functions Stage 2 must lower as Rust does today (main's 18872
 /// plus the trait frontend's instances, then stddriver once Stage 2
@@ -146,7 +146,12 @@ const MIN_SAME_FUNCTIONS: usize = 132;
 /// AST optimizer); one function still differs, stddriver's `start_pipeline`,
 /// whose `loop` break values keep `Infer` type arguments where Rust settles
 /// them.
-const MIN_SAME_PORT_FUNCTIONS: usize = 18192;
+///
+/// Raised to 18212 (#6307): the `break` values of an unannotated `loop` settle
+/// to the joined type (`Result[Infer, E]` and `Result[(), Infer]` join as
+/// `Result[(), E]`), so stddriver's `start_pipeline` matches; no function
+/// differs.
+const MIN_SAME_PORT_FUNCTIONS: usize = 18212;
 
 /// Set to print the Rust and Stage 2 bodies of each function that differs.
 const SHOW_DIFFS: &str = "VESPER_STAGE2_CALLS_DIFFS";
@@ -443,6 +448,13 @@ pub fn width_plain(n: u64) -> (u64, bool) { let (width, unsigned): (u64, bool) =
         "handler_call_literal",
         "pub fn code(d: u64) -> u64 { let failed = handle Fail[RuntimeError] in { let q = 10 / d; 0 } with { return v => v, raise(e, k) => wrapping_add(1000, widen_u64(d)), }; if failed != 0 { wrapping_sub(failed, 1000) } else { 0 } }",
         &["code"],
+    ),
+    // An unannotated `loop` whose `break` values each know one type argument
+    // (stddriver's `start_pipeline`, #6307).
+    (
+        "loop_break_results",
+        "pub fn pick(n: u64) -> Result[(), u64] { let result = loop { if n == 1 { break Result::Err(n); } break Result::Ok(()); }; result }",
+        &["pick"],
     ),
     // `character_scalar`'s three-way tuple of mixed kinds.
     (
