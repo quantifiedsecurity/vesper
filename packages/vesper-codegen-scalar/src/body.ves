@@ -5015,9 +5015,9 @@ impl Gen {
                         // `in` one does (a foreign handle argument, #2751).
                         if pass == PASS_INOUT
                             && !projected_call
-                            && !self.body_foreign_lends(widen_u64(i.dest))
-                            && !self.body_seq_lends(widen_u64(i.dest))
                             && !self.body_call_lends(widen_u64(i.dest), PASS_INOUT)
+                            && !self.body_seq_lends(widen_u64(i.dest))
+                            && !self.body_foreign_lends(widen_u64(i.dest))
                         {
                             return false;
                         }
@@ -6876,26 +6876,31 @@ impl Gen {
     // A value nothing uses is lent to no one: the inliner substitutes the
     // callee's `inout` parameter with the place and leaves its read dead.
     fn body_call_lends(in self, v: u64, pass: u64) -> bool {
-        if self.body_value_dead(v) {
-            return true;
-        }
         let f = self.program.function(self.fi);
+        let mut used = false;
         for bi in 0..f.bc {
-            let row = self.program.block(add(f.b0, bi));
+            let b = add(f.b0, bi);
+            let row = self.program.block(b);
+            if !used && self.array_term_uses(b, v) {
+                used = true;
+            }
             for ii in 0..row.ic {
-                let i = self.program.inst(add(row.i0, ii));
-                if i.op != Op::Call || self.foreign.row(n32(self.program.op(i.a))) != NONE64 {
-                    continue;
-                }
-                for k in 0..self.program.op(inc(i.a)) {
-                    let at = add(add(i.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
-                    if self.program.op(at) == pass && self.program.op(inc(at)) == v {
-                        return true;
+                let at = add(row.i0, ii);
+                let i = self.program.inst(at);
+                if i.op == Op::Call && self.foreign.row(n32(self.program.op(i.a))) == NONE64 {
+                    for k in 0..self.program.op(inc(i.a)) {
+                        let arg_at = add(add(i.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
+                        if self.program.op(arg_at) == pass && self.program.op(inc(arg_at)) == v {
+                            return true;
+                        }
                     }
+                }
+                if !used && self.array_uses(at, v) {
+                    used = true;
                 }
             }
         }
-        false
+        ! used
     }
 
     // `SeqOp::BoundsGuard` (#2653): `lo`, `hi`, the guarded sequence, the
