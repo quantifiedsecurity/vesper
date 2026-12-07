@@ -76,7 +76,9 @@ const ENTRY: Str = "main";
 const FLAGS: Str = "enable_llvm_abi_extensions=true;is_pic=true;opt_level=speed";
 const NAN_FLAG: Str = ";enable_nan_canonicalization=true";
 const MODULE_NAME: Str = "vesper";
-const KEEP_CLIF: u64 = 0;
+const KEEP_CLIF_OFF: u64 = 0;
+// The request keeps the CLIF text (`emit --emit clif`).
+const KEEP_CLIF_ON: u64 = 1;
 const SOURCE_LOCATIONS: u64 = 1;
 // `vesper build` optimizes unless `--no-opt` is given; the request's ISA
 // flags are the optimized build's.
@@ -140,7 +142,7 @@ fn put_bytes(inout r#out: ChunkSeq[u8], in b: Slice[u8]) {
 
 // @vesper/native-lib's executable request (packages/vesper-native-lib
 // `executable_object`) over the calls input `calls`.
-fn request_of(in triple: Slice[u8], in calls: CallsInput) -> ChunkSeq[u8] {
+fn request_of(in triple: Slice[u8], in calls: CallsInput, keep_clif: bool) -> ChunkSeq[u8] {
     let mut q: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put_bytes(inout q, in triple);
     let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -151,7 +153,14 @@ fn request_of(in triple: Slice[u8], in calls: CallsInput) -> ChunkSeq[u8] {
     append_windows_stack_probes(in triple, inout flags);
     put_bytes(inout q, in flags.as_slice());
     put_bytes(inout q, in MODULE_NAME.as_bytes());
-    put_word(inout q, KEEP_CLIF);
+    put_word(
+        inout q,
+        if keep_clif {
+            KEEP_CLIF_ON
+        } else {
+            KEEP_CLIF_OFF
+        }
+    );
     put_word(inout q, SOURCE_LOCATIONS);
     put_word(inout q, ONE_EXPORT);
     put_bytes(inout q, in ENTRY.as_bytes());
@@ -166,7 +175,8 @@ fn request_step(
     in root: Slice[u8],
     in triple: Slice[u8],
     in object: Slice[u8],
-    profile: bool
+    profile: bool,
+    keep_clif: bool
 ) -> u64 eff [Ffi[StdFs]] {
     let os = target_os(in triple);
     let calls = stage2_entry_calls_input(
@@ -177,13 +187,14 @@ fn request_step(
         profile
     );
     profile_heap(profile, in "park_native_request");
-    park_calls(in calls, in triple, in object)
+    park_calls(in calls, in triple, in object, keep_clif)
 }
 
 fn park_calls(
     in calls: CallsInput,
     in triple: Slice[u8],
-    in object: Slice[u8]
+    in object: Slice[u8],
+    keep_clif: bool
 ) -> u64 eff [Ffi[StdFs]] {
     // An empty input (no front end ran) declines too.
     if calls.declined != CALLS_OK || calls_wire_len(in calls) == 0 {
@@ -211,7 +222,7 @@ fn park_calls(
     if parked != OBJECT_BUILT {
         return parked;
     }
-    let req = request_of(in triple, in calls);
+    let req = request_of(in triple, in calls, keep_clif);
     park(in object, in req.as_slice(), OBJECT_BUILT)
 }
 
@@ -239,14 +250,34 @@ pub fn park_request(
     park_request_profiled(in root, in triple, in object, false)
 }
 
+// `park_request` for a request that keeps the CLIF text, which
+// `clif_from_request` reads back.
+pub fn park_request_clif(
+    in root: Slice[u8],
+    in triple: Slice[u8],
+    in object: Slice[u8]
+) -> u64 eff [Ffi[StdFs]] {
+    park_request_kept(in root, in triple, in object, false, true)
+}
+
 pub fn park_request_profiled(
     in root: Slice[u8],
     in triple: Slice[u8],
     in object: Slice[u8],
     profile: bool
 ) -> u64 eff [Ffi[StdFs]] {
+    park_request_kept(in root, in triple, in object, profile, false)
+}
+
+fn park_request_kept(
+    in root: Slice[u8],
+    in triple: Slice[u8],
+    in object: Slice[u8],
+    profile: bool,
+    keep_clif: bool
+) -> u64 eff [Ffi[StdFs]] {
     let scratch = stage2_heap_mark();
-    let reason = request_step(in root, in triple, in object, profile);
+    let reason = request_step(in root, in triple, in object, profile, keep_clif);
     profile_heap(profile, in "request_before_heap_reset");
     if scratch != NO_HEAP_MARK {
         stage2_heap_reset(scratch);
@@ -288,7 +319,7 @@ fn lowered_request_step(
     if calls.libraries.len() != 0 {
         return park(in object, in NEEDS_FOREIGN_SCHEMA.as_bytes(), OBJECT_FOREIGN);
     }
-    park_calls(in calls, in triple, in object)
+    park_calls(in calls, in triple, in object, false)
 }
 
 // The text `park_request` parked at `object` (the front end's error after

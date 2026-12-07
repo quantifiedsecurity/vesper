@@ -674,6 +674,7 @@ pub fn stage2_lower_dir_with(
         in discovered,
         false,
         false,
+        true,
         inout err
     )
 }
@@ -687,6 +688,7 @@ pub fn stage2_lower_dir_with_discovery(
     in discovered: Option[PackageGraph],
     ast_optimize: bool,
     profile: bool,
+    scalar_handlers: bool,
     inout err: ChunkSeq[u8]
 ) -> Option[Lowered] eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
@@ -699,6 +701,7 @@ pub fn stage2_lower_dir_with_discovery(
         in generated,
         ast_optimize,
         profile,
+        scalar_handlers,
         inout err
     )
 }
@@ -722,6 +725,7 @@ pub fn stage2_lower_dir_with_codegen(
         in generated,
         false,
         false,
+        true,
         inout err
     )
 }
@@ -810,6 +814,7 @@ fn lower_dir_with_modules(
     in generated: ChunkSeq[GeneratedModule],
     ast_optimize: bool,
     profile: bool,
+    scalar_handlers: bool,
     inout err: ChunkSeq[u8]
 ) -> Option[Lowered] eff [Ffi[StdFs]] {
     profile_heap(profile, in "read_foreign_declarations");
@@ -860,7 +865,7 @@ fn lower_dir_with_modules(
         let (optimized, optimize_why) = optimize_library_front_with(sink front, sink again);
         return match optimized {
             Option::Some(f) => {
-                let (lowered, why) = stage2_lower_library_front(sink f);
+                let (lowered, why) = stage2_lower_library_front(sink f, true);
                 err.extend(in why.as_slice());
                 lowered
             },
@@ -875,7 +880,8 @@ fn lower_dir_with_modules(
         in generated,
         in generated_indices,
         profile,
-        false
+        false,
+        scalar_handlers
     );
     err.extend(in why.as_slice());
     lowered
@@ -959,11 +965,12 @@ pub fn library_declarations_shared(in front: LibraryFront) -> bool {
 /// cell of an `inout` argument made at the call, so the error text (empty
 /// when it succeeds) is answered by value.
 pub fn stage2_lower_library_front(
-    sink front: LibraryFront
+    sink front: LibraryFront,
+    scalar_handlers: bool
 ) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
     let indices = ChunkSeq::new[u64]();
-    lower_assembled_dir(sink front, in generated, in indices, false, false)
+    lower_assembled_dir(sink front, in generated, in indices, false, false, scalar_handlers)
 }
 
 // The checked world of `front`, with none of the lowering after it: what the
@@ -975,7 +982,7 @@ fn check_library_front(
 ) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
     let indices = ChunkSeq::new[u64]();
-    lower_assembled_dir(sink front, in generated, in indices, false, true)
+    lower_assembled_dir(sink front, in generated, in indices, false, true, true)
 }
 
 /// The front of a library built with the AST optimizer on (`vesper build
@@ -1141,7 +1148,8 @@ fn lower_assembled_dir(
     in generated: ChunkSeq[GeneratedModule],
     in generated_indices: ChunkSeq[u64],
     profile: bool,
-    check_only: bool
+    check_only: bool,
+    scalar_handlers: bool
 ) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     // The error text is answered by value: `move_lowered_front` resets the
     // heap to the front's mark, which frees the cell of an `inout` argument
@@ -1328,7 +1336,9 @@ fn lower_assembled_dir(
     let mut low = l_new(sink c, sink ir_ast);
     // The packaged native emitter uses the ordinary Fail call path.
     low.expand_effect_tries = true;
-    low.native_scalar_handlers = true;
+    // An unoptimized library keeps `Op::Handle`, as Rust's IR does until its
+    // inliner expands the handler.
+    low.native_scalar_handlers = scalar_handlers;
     low.native_effect_row_limit = top_fns;
     check_region_rewinds(inout low, inout err);
     if err.len() != 0 {
