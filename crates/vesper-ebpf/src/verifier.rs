@@ -3482,7 +3482,11 @@ pub(crate) fn round_stack(d: u32) -> u32 {
 
 #[cfg(any(test, not(vesper_port)))]
 pub(crate) fn round_stack_reference(d: u32) -> u32 {
-    d.max(1).div_ceil(STACK_DEPTH_ALIGN) * STACK_DEPTH_ALIGN
+    // Wraps like the kernel's u32 `round_up` (and the port), so the largest depths
+    // do not trip overflow checks.
+    d.max(1)
+        .div_ceil(STACK_DEPTH_ALIGN)
+        .wrapping_mul(STACK_DEPTH_ALIGN)
 }
 
 #[cfg(vesper_port)]
