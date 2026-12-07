@@ -190,7 +190,26 @@ impl Counter {
         }
     }
 
+    #[cfg(vesper_port)]
     pub(crate) fn mint(&mut self) -> Result<u32, ForgeError> {
+        let Some(id) = crate::port::counter_mint(self.next, self.limit) else {
+            return Err(ForgeError::IdentityExhausted {
+                kind: self.kind,
+                limit: self.limit,
+            });
+        };
+        // `next < limit <= u32::MAX`, so this cannot overflow.
+        self.next = id + 1;
+        Ok(id)
+    }
+
+    #[cfg(not(vesper_port))]
+    pub(crate) fn mint(&mut self) -> Result<u32, ForgeError> {
+        self.mint_reference()
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    fn mint_reference(&mut self) -> Result<u32, ForgeError> {
         if self.next >= self.limit {
             return Err(ForgeError::IdentityExhausted {
                 kind: self.kind,
@@ -203,7 +222,18 @@ impl Counter {
         Ok(id)
     }
 
+    #[cfg(vesper_port)]
     pub(crate) fn minted(&self, index: u32) -> bool {
+        crate::port::counter_minted(index, self.next)
+    }
+
+    #[cfg(not(vesper_port))]
+    pub(crate) fn minted(&self, index: u32) -> bool {
+        self.minted_reference(index)
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    fn minted_reference(&self, index: u32) -> bool {
         index < self.next
     }
 
@@ -212,5 +242,76 @@ impl Counter {
     #[cfg_attr(not(vesper_port), allow(dead_code))]
     pub(crate) fn state(&self) -> (u32, u32) {
         (self.next, self.limit)
+    }
+}
+
+#[cfg(all(test, vesper_port))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vesper_counter_matches_reference() {
+        let mut seed = 0x1de0_7177_c001_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for case in 0..200 {
+            let limit = if case == 0 {
+                u32::MAX
+            } else {
+                (next() % 32) as u32
+            };
+            let mut port_c = Counter::new(IdentityKind::Scope, limit);
+            let mut rust_c = Counter::new(IdentityKind::Scope, limit);
+            let steps = if case == 0 { 8 } else { (limit + 4) as usize };
+            for _ in 0..steps {
+                assert_eq!(port_c.mint(), rust_c.mint_reference(), "mint case {case}");
+                let probe = (next() % 40) as u32;
+                assert_eq!(
+                    port_c.minted(probe),
+                    rust_c.minted_reference(probe),
+                    "minted case {case}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_counter() {
+        const ITERS: usize = 50000;
+        const EPOCHS: usize = 15;
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let mut c = Counter::new(IdentityKind::Scope, 16);
+            let r = c.mint().is_ok();
+            let m = c.minted(0);
+            std::hint::black_box((r, m));
+        };
+        let rust = || {
+            let mut c = Counter::new(IdentityKind::Scope, 16);
+            let r = c.mint_reference().is_ok();
+            let m = c.minted_reference(0);
+            std::hint::black_box((r, m));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "forge::counter port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
     }
 }

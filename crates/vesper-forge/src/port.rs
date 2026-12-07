@@ -824,3 +824,18 @@ pub(crate) fn lex_ascii(src: &str) -> Vec<GeneratedToken> {
     }
     out
 }
+
+const COUNTER_EXHAUSTED: u64 = u32::MAX as u64 + 1;
+
+pub(crate) fn counter_mint(next: u32, limit: u32) -> Option<u32> {
+    let res = binding::fg_counter_mint(u64::from(next), u64::from(limit));
+    if res >= COUNTER_EXHAUSTED {
+        None
+    } else {
+        Some(res as u32)
+    }
+}
+
+pub(crate) fn counter_minted(index: u32, next: u32) -> bool {
+    binding::fg_counter_minted(u64::from(index), u64::from(next))
+}

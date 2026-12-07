@@ -5,12 +5,15 @@
 
 use vesper_port_abi::Abi;
 
+const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
 
 unsafe extern "C" {
     fn vesper_forge_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_forge_seq_free(seq: i64) -> i64;
     fn vesper_forge_live_allocations() -> i64;
+    fn vesper_forge_fg_counter_mint(next: i64, limit: i64) -> i64;
+    fn vesper_forge_fg_counter_minted(index: i64, next: i64) -> i64;
     fn vesper_forge_fg_delimiters(kinds: *mut u64, max_depth: i64) -> i64;
     fn vesper_forge_fg_gate(g: *mut u64, x: *mut u64) -> i64;
     fn vesper_forge_fg_lex(src: *mut u64) -> i64;
@@ -29,6 +32,24 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_forge_live_allocations() }
+}
+
+/// Calls `fg_counter_mint` of the Vesper library `forge` (`vesper_forge_fg_counter_mint`).
+pub fn fg_counter_mint(next: u64, limit: u64) -> u64 {
+    // SAFETY: `vesper_forge_fg_counter_mint` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_forge_fg_counter_mint(next as i64, limit as i64) };
+    raw as u64
+}
+
+/// Calls `fg_counter_minted` of the Vesper library `forge` (`vesper_forge_fg_counter_minted`).
+pub fn fg_counter_minted(index: u64, next: u64) -> bool {
+    // SAFETY: `vesper_forge_fg_counter_minted` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_forge_fg_counter_minted(index as i64, next as i64) };
+    raw != 0
 }
 
 /// Calls `fg_delimiters` of the Vesper library `forge` (`vesper_forge_fg_delimiters`).
