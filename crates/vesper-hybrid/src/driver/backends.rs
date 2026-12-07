@@ -107,11 +107,13 @@ impl Session {
             Step::EbpfInput => {
                 // The Vesper driver compiles, verifies and writes the
                 // object itself from the encoded checked world.
-                match crate::vesper_hybrid::ebpf_build_input(
-                    o.input(),
-                    self.package_source().unwrap_or(&self.original),
-                    o.entry(),
-                ) {
+                // A package's source is the session's; a standalone file's is
+                // the argument, which the Vesper driver has checked as UTF-8.
+                let source = match self.package_source() {
+                    Some(source) => source,
+                    None => utf8(arg)?,
+                };
+                match crate::vesper_hybrid::ebpf_build_input(o.input(), source, o.entry()) {
                     Ok(Some(input)) => {
                         self.text = input;
                         crate::vesper_hybrid::DRIVER_EBPF_INPUTS.fetch_add(1, Relaxed);

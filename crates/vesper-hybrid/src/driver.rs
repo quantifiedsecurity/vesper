@@ -331,6 +331,9 @@ struct Checking {
 /// 80-89 the world the Vesper driver holds (driver/world.rs, #2024).
 #[derive(Clone, Copy)]
 enum Step {
+    // 2 (`Load`, which decoded the source the Vesper driver read) moved
+    // to the parse hand-off: `hd_parsed` and `hd_parsed_sugar` take the
+    // source, which the Vesper driver checks as UTF-8 itself.
     // 1 (`IsPackage`), 19 (`IsWindowsTarget`), 21 (`Tee`) and 27
     // (`IoError`) moved to the Vesper driver (#1896), 17 (`CheckMain`)
     // to the world it holds (#2024), and 11 (`EmitInterface`, the package
@@ -350,7 +353,6 @@ enum Step {
     // reads the package graph itself and hands it back with `LoadPackage`
     // (`VESPER_HYBRID_ASSEMBLE=0` and `VESPER_HYBRID_LOAD=0` no longer
     // exist).
-    Load = 2,
     VsysRun = 8,
     LibBuild = 10,
     Optimize = 12,
@@ -385,8 +387,7 @@ enum Step {
     HirInput = 82,
 }
 
-const STEPS: [Step; 24] = [
-    Step::Load,
+const STEPS: [Step; 23] = [
     Step::VsysRun,
     Step::LibBuild,
     Step::Optimize,
@@ -411,6 +412,9 @@ const STEPS: [Step; 24] = [
     Step::LoadPackage,
     Step::WorldDecls,
 ];
+
+/// `fs::read_to_string`'s error for a source that is not UTF-8.
+const NOT_UTF8: &str = "stream did not contain valid UTF-8";
 
 /// A pass failed; its message is the session's text.
 const FAIL: i64 = -1;
@@ -505,12 +509,6 @@ impl Session {
                 let n = self.package_loaded(assembled);
                 timer.stop();
                 Ok(n)
-            }
-            // The standalone source the Vesper driver read.
-            Step::Load => {
-                self.original =
-                    io::read_to_string(arg).map_err(|e| format!("{}: {e}", o.input()))?;
-                Ok(0)
             }
             Step::VsysRun => {
                 // Programs over package-carried imports check and run only
@@ -716,19 +714,42 @@ pub mod host {
         })
     }
 
+    /// The session's source from the bytes the Vesper driver read, which it
+    /// checked as UTF-8 (the error text is what `fs::read_to_string` gives).
+    fn read_original(s: &mut Session, source: &[u8]) -> Result<(), ()> {
+        match String::from_utf8(source.to_vec()) {
+            Ok(original) => {
+                s.original = original;
+                Ok(())
+            }
+            Err(_) => {
+                s.text = format!("{}: {NOT_UTF8}", s.o.input()).into_bytes();
+                Err(())
+            }
+        }
+    }
+
     /// The session's `Parse` from a parse the Vesper driver ran over the
-    /// source `Load` read (`front.ves` `parse_source`): its diagnostic
+    /// `source` it read (`front.ves` `parse_source`): its diagnostic
     /// count. The text compiled is the source as read, with no sugar map.
     ///
     /// # Safety
-    /// `words` is a lent word slice.
+    /// `words` is a lent word slice and `source` a lent byte slice.
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn hd_parsed(words: *const u64, len: usize) -> i64 {
+    pub unsafe extern "C" fn hd_parsed(
+        words: *const u64,
+        len: usize,
+        source: *const u8,
+        source_len: usize,
+    ) -> i64 {
         // SAFETY: lent for the call.
-        let words = unsafe { lent_words(words, len) };
+        let (words, source) = unsafe { (lent_words(words, len), bytes(source, source_len)) };
         PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         with_session(PANIC, |s| {
             match panic::catch_unwind(AssertUnwindSafe(|| {
+                if read_original(s, source).is_err() {
+                    return FAIL;
+                }
                 let parsed =
                     crate::vesper_hybrid::driver_parse(&s.original, words, s.o.include_tests);
                 let n = count(parsed.diagnostics.len());
@@ -752,22 +773,34 @@ pub mod host {
     /// under its source map. An empty `words` stream requests typed Forge
     /// quotation expansion of the same sugar output. `-4` carries a Forge
     /// diagnostic in the session text. `FAIL` means there is no expansion.
+    /// `source` is the source the expansion came from, as for `hd_parsed`.
     ///
     /// # Safety
-    /// `words` and `expansion` are lent word slices.
+    /// `words` and `expansion` are lent word slices and `source` a lent byte
+    /// slice.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn hd_parsed_sugar(
         words: *const u64,
         len: usize,
         expansion: *const u64,
         expansion_len: usize,
+        source: *const u8,
+        source_len: usize,
     ) -> i64 {
         // SAFETY: lent for the call.
-        let (words, expansion) =
-            unsafe { (lent_words(words, len), lent_words(expansion, expansion_len)) };
+        let (words, expansion, source) = unsafe {
+            (
+                lent_words(words, len),
+                lent_words(expansion, expansion_len),
+                bytes(source, source_len),
+            )
+        };
         PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         with_session(PANIC, |s| {
             match panic::catch_unwind(AssertUnwindSafe(|| {
+                if read_original(s, source).is_err() {
+                    return FAIL;
+                }
                 let Ok(Some(expanded)) = crate::vesper_hybrid::driver_expansion(expansion) else {
                     s.text = b"driver: the sugar expansion expands nothing".to_vec();
                     return FAIL;

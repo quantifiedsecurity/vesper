@@ -24,7 +24,9 @@ use @vesper-std/env::{arg_count, arg_bytes, os, os_windows};
 use @vesper-std/fs::{IoError, is_dir_path, is_file_path, read_path, write_path, replace_path};
 use @vesper-std/fmt::{fmt, write_bytes, write_str, write_u64};
 // Rust's I/O error text and path joins (@vesper/cli-commands, #1996).
-use @vesper/cli-commands::{io_error_text as commands_io_error_text, join};
+use @vesper/cli-commands::{io_error_text as commands_io_error_text, join, utf8};
+// `fs::read_to_string`'s error for a source that is not UTF-8.
+use self::includes::NOT_UTF8;
 // Package diagnostic JSON (#2458, #1893).
 use @vesper/driver::{package_diagnostics_json};
 // `--package` validation for `vesper emit --emit interface` (#2339, #1893).
@@ -61,11 +63,9 @@ pub fn panicked() -> i64 {
 
 // The passes (`Step` in crates/vesper-hybrid/src/driver.rs). A pass
 // returns a count or 0, `fail_code()` when its error message is the
-// session's text, or `panic_code()`.
-pub fn step_load() -> u32 {
-    2
-}
-
+// session's text, or `panic_code()`. 2 (`Load`, which decoded the source the
+// driver had read) is gone: the driver checks the UTF-8 itself and hands the
+// source over with the parse.
 // 3 (`EbpfBuild`) moved to @vesper/driver-passes (#1895). 4 (`Parse`),
 // 5 (`EmitCst`), and 6 (`ReportSyntax`) moved to front.ves (#1893).
 
@@ -318,7 +318,16 @@ pub fn load_input(
             Preparation::RejectedContract => return error(in VERIFICATION_FAILED.as_bytes()),
             Preparation::OrdinarySource => {},
         }
-        step_with(inout s, step_load(), in source.as_slice())
+        // `fs::read_to_string` of the file, which the driver has read: its
+        // bytes must be UTF-8.
+        if utf8(in source.as_slice()) {
+            0
+        } else {
+            let mut message = input;
+            message.extend(in ": ".as_bytes());
+            message.extend(in NOT_UTF8.as_bytes());
+            return error(in message.as_slice());
+        }
     };
     if is_failure(r) {
         return pass_failed(in s, r);
@@ -615,12 +624,13 @@ pub fn open_compile() -> Opened eff [Ffi[StdEnv], Ffi[HybridDriver]] {
 }
 
 // Where the front leaves a compile command: its exit code, or the backend
-// it goes on to: `build --target bpf` after the load, `build --lib` after
-// the check (whether the input is a package), or the rest after the check
-// with the source and whether the driver holds its parse.
+// it goes on to: `build --target bpf` after the load (with the source of a
+// standalone file, which no parse hand-off has given the session), `build
+// --lib` after the check (whether the input is a package), or the rest after
+// the check with the source and whether the driver holds its parse.
 pub enum FrontEnd {
     FrontDone(i64),
-    FrontBpf,
+    FrontBpf(ChunkSeq[u8]),
     FrontLib(bool),
     FrontChecked(ChunkSeq[u8], bool),
 }
@@ -639,7 +649,7 @@ pub fn drive_front(
         return FrontEnd::FrontDone(loaded);
     }
     if c == cmd_build() && is(in o, slot_target(), in "bpf") {
-        return FrontEnd::FrontBpf;
+        return FrontEnd::FrontBpf(source);
     }
     let emit_cst_format = c == cmd_emit() && is(in o, slot_format(), in "cst");
     // The driver parses a standalone source in every swap set
@@ -662,14 +672,19 @@ pub fn drive_front(
         let input = value(in o, slot_input());
         match parse_front(in source, in input.as_slice(), o.json, o.include_tests) {
             FrontParse::ParsedClean(words) => {
-                r = dh_parsed(inout s, in words.as_slice());
+                r = dh_parsed(inout s, in words.as_slice(), in source.as_slice());
                 if is_failure(r) {
                     return FrontEnd::FrontDone(pass_failed(in s, r));
                 }
             },
             // The module is the expansion's parse, not `source`'s.
             FrontParse::ParsedSugar(words, expansion) => {
-                r = dh_parsed_sugar(inout s, in words.as_slice(), in expansion.as_slice());
+                r = dh_parsed_sugar(
+                    inout s,
+                    in words.as_slice(),
+                    in expansion.as_slice(),
+                    in source.as_slice()
+                );
                 if is_failure(r) {
                     return FrontEnd::FrontDone(pass_failed(in s, r));
                 }

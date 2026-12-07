@@ -362,6 +362,51 @@ fn front_passes_match_the_default_compiler() {
     );
 }
 
+/// Sources that are not UTF-8 (a stray byte, a truncated sequence, an
+/// overlong form, a surrogate, a code point past U+10FFFF): the Vesper
+/// driver checks the bytes it read, and `check`, `emit --emit cst` and `emit
+/// --emit ir` report `fs::read_to_string`'s error as the default compiler
+/// does, with the same status, stdout and stderr.
+#[test]
+fn non_utf8_sources_match_the_default_compiler() {
+    const BODY: &[u8] = b"fn main() -> i64 { 42 }\n";
+    const BAD_TAILS: &[&[u8]] = &[
+        b"// \xff\n",
+        b"// \xe2\x82\n",
+        b"// \xc0\xaf\n",
+        b"// \xed\xa0\x80\n",
+        b"// \xf4\x90\x80\x80\n",
+    ];
+    let default = default_compiler();
+    let hybrid = hybrid();
+    let scratch = std::env::temp_dir().join(format!("vesper-driver-utf8-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch).unwrap();
+    for (n, tail) in BAD_TAILS.iter().enumerate() {
+        let path = scratch.join(format!("bad{n}.ves"));
+        std::fs::write(&path, [BODY, tail].concat()).unwrap();
+        let path = path.to_str().unwrap().to_owned();
+        for args in [
+            vec!["check".to_owned(), path.clone()],
+            vec!["emit".into(), "--emit".into(), "cst".into(), path.clone()],
+            vec!["emit".into(), "--emit".into(), "ir".into(), path.clone()],
+        ] {
+            let out = scratch.join("out");
+            let (d, _) = run(&default, &scratch, &args, &out);
+            let (h, _) = run(&hybrid, &scratch, &args, &out);
+            assert_eq!(h.status.code(), d.status.code(), "{args:?}");
+            assert_eq!(h.stdout, d.stdout, "{args:?}");
+            let message = String::from_utf8_lossy(&h.stderr);
+            assert!(
+                message.contains("stream did not contain valid UTF-8"),
+                "{args:?}: {message}"
+            );
+            assert_eq!(h.stderr, d.stderr, "{args:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
 /// The passes the session ran (`VESPER_HYBRID_STATS=1`).
 fn passes(args: &[&str]) -> u64 {
     passes_with(args, "all")
@@ -390,41 +435,42 @@ fn oversize(head: &str) -> String {
     format!("{head}{}\n", " ".repeat(OVER_BUDGET))
 }
 
-/// `--emit cst` of a standalone source runs no session pass after the
-/// load (Load; the driver decides whether the input is a package itself,
-/// #1896), nor does the report of a syntax error, in every swap set.
+/// `--emit cst` of a standalone source runs no session pass (the driver
+/// reads the file and checks it as UTF-8 itself, and decides whether the
+/// input is a package, #1896), nor does the report of a syntax error, in
+/// every swap set.
 #[test]
 fn emit_cst_runs_in_the_vesper_driver() {
     assert_eq!(
         passes(&["emit", "--emit", "cst", "examples/counter.ves"]),
-        1
+        0
     );
     // A syntax error too (#1893): the driver reports it and dumps the
-    // tree; and `check` reports it with no session pass after the load.
+    // tree; and `check` reports it with no session pass.
     let scratch =
         std::env::temp_dir().join(format!("vesper-driver-front-cst-{}", std::process::id()));
     std::fs::create_dir_all(&scratch).unwrap();
     let bad = scratch.join("bad.ves");
     std::fs::write(&bad, "fn main( -> i64 {\n").unwrap();
     let bad = bad.to_str().unwrap();
-    assert_eq!(passes(&["emit", "--emit", "cst", bad]), 1);
-    assert_eq!(passes(&["check", bad]), 1);
-    assert_eq!(passes(&["check", "--json", bad]), 1);
+    assert_eq!(passes(&["emit", "--emit", "cst", bad]), 0);
+    assert_eq!(passes(&["check", bad]), 0);
+    assert_eq!(passes(&["check", "--json", bad]), 0);
     // Under `--include-tests` too, with test blocks parsed in the driver.
-    assert_eq!(passes(&["check", "--include-tests", bad]), 1);
+    assert_eq!(passes(&["check", "--include-tests", bad]), 0);
     // A source over the byte budget: the driver prints its E0003 raw, and
     // dumps its tree.
     let big = scratch.join("big.ves");
     std::fs::write(&big, oversize("fn main() -> i64 {\n    0\n}\n")).unwrap();
-    assert_eq!(passes(&["check", big.to_str().unwrap()]), 1);
-    assert_eq!(passes(&["emit", "--emit", "cst", big.to_str().unwrap()]), 1);
+    assert_eq!(passes(&["check", big.to_str().unwrap()]), 0);
+    assert_eq!(passes(&["emit", "--emit", "cst", big.to_str().unwrap()]), 0);
     // A line separator the diagnostics port refuses: the driver prints the
     // raw fallback with the renderer's reason (#1893).
     let vt = scratch.join("vt.ves");
     std::fs::write(&vt, "fn main( -> i64 {\x0b\n}\n").unwrap();
     let vt = vt.to_str().unwrap();
-    assert_eq!(passes(&["check", vt]), 1);
-    assert_eq!(passes(&["emit", "--emit", "cst", vt]), 1);
+    assert_eq!(passes(&["check", vt]), 0);
+    assert_eq!(passes(&["emit", "--emit", "cst", vt]), 0);
     // The sugar expansion's own error is reported by the driver too.
     let sugared = scratch.join("sugared.ves");
     std::fs::write(
@@ -432,7 +478,7 @@ fn emit_cst_runs_in_the_vesper_driver() {
         "sugar take_right: infix(`.+`, additive, left) { rule ($a:expr .+ $b:expr) => { $b } }\nfn main( -> i64 {\n    1 .+ 42\n}\n",
     )
     .unwrap();
-    assert_eq!(passes(&["check", sugared.to_str().unwrap()]), 1);
+    assert_eq!(passes(&["check", sugared.to_str().unwrap()]), 0);
     // A source whose sugar expands parses in the driver too (#1893): its
     // check runs the passes of the same program written without sugar.
     let expands = scratch.join("expands.ves");
@@ -450,9 +496,9 @@ fn emit_cst_runs_in_the_vesper_driver() {
     // The shipped compiler's gated set follows the same pass sequence.
     assert_eq!(
         passes_with(&["emit", "--emit", "cst", "examples/counter.ves"], "gated"),
-        1
+        0
     );
-    assert_eq!(passes_with(&["check", bad], "gated"), 1);
+    assert_eq!(passes_with(&["check", bad], "gated"), 0);
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
