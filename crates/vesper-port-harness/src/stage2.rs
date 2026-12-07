@@ -72,6 +72,13 @@ fn objects_listed_under(open: &str) -> Vec<&'static str> {
     panic!("stage2_objects.bzl: no `{open}` ... `{DEFAULT_OBJECTS_CLOSE}` list")
 }
 
+/// Virtual address space (16 GiB) wasmtime reserves for each linear memory of
+/// the builder, which is more than the 8 GiB Stage 2 heap it is built with.
+/// Reserved space is not resident. A 64-bit memory that outgrows its default
+/// reservation is moved by wasmtime on `memory.grow`, which holds the old and
+/// the new mapping resident together: the hybrid_driver request step peaked at
+/// 12.8 GB that way and 6.1 GB without it.
+const MEMORY_RESERVATION_OPTION: &str = "memory-reservation=17179869184";
 /// The guest directory the builder sees the shared ancestor of its inputs
 /// and outputs at.
 const GUEST_ROOT: &str = "/w";
@@ -203,6 +210,7 @@ fn run_prepared(r: &Request<'_>, precompiled: bool, package: &Path) -> Result<Ou
             command.args(["-C", "cache=n", "--allow-precompiled"]);
         }
         command
+            .args(["-O", MEMORY_RESERVATION_OPTION])
             .arg("--dir")
             .arg(format!("{}::{GUEST_ROOT}", base.display()))
             .args(["--argv0", "port-builder"])
