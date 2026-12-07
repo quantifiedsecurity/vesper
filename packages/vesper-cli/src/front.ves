@@ -7,7 +7,8 @@
 // build.ves (`build_single`); a command it leaves to a backend is not here
 // yet.
 use @vesper/driver::{
-    Options, cmd_build, cmd_emit, cmd_jit, cmd_run, is, slot_entry, slot_format, slot_input
+    Options, cmd_build, cmd_emit, cmd_jit, cmd_run, has, is, slot_entry, slot_format, slot_input,
+    slot_output, slot_target
 };
 use @vesper/driver-front::{
     FrontEnd, IrEmit, Opened, delegate, drive_front, emit_hir, emit_ir_lowered, error, is_failure,
@@ -15,10 +16,13 @@ use @vesper/driver-front::{
 };
 use @vesper/driver-front::world::{function, is_none, main_result, param_count, world_of};
 use @vesper/driver-front::host::{HostSession, dh_close};
-use @vesper/exe-builder::object::{jit_package};
-use @vesper-std/fs::{IoError, is_dir_path};
-use super::build::{build_single, host_triple};
-use super::single::{scratch_directory};
+use @vesper/exe-builder::object::{
+    LINK_SUFFIX, OBJECT_BUILT, STEP_IO, beside, jit_package, object_from_request, park_request,
+    parked_text
+};
+use @vesper-std/fs::{IoError, is_dir_path, remove_file};
+use super::build::{build_single, declined, host_triple};
+use super::single::{package_new, package_remove, scratch_directory};
 
 // The entry `vesper build` requires, and the Rust CLI's messages for a
 // source without one.
@@ -33,18 +37,18 @@ const BUILD_IO_FAILED: u64 = 101;
 
 // A command the front leaves to a backend.
 const BACKEND_NOT_YET: Str = "this command's backend is not yet in the Rust-free vesper (#2922)";
+const FORMAT_OBJECT: Str = "object";
+const OBJECT_OUTPUT_REQUIRED: Str = "object output requires -o <path>";
+const OBJECT_NOT_WRITTEN: Str = ": could not write object";
 
-// `vesper build` of the checked source file `source` (`held`: the driver
-// holds its parse): its `main` as the driver's `build` pass checks it, over
-// the declarations of the checked world, then the exit status of its
-// executable's build (build.ves). An I/O failure of the build ends the
-// process as the Rust CLI's panicking `print!` does.
-fn build_checked(
+// Verify that `source` defines a valid `main` entry point before building or
+// emitting an executable object; returns 0 on success or an error exit code.
+fn check_main(
     inout s: HostSession,
     in o: Options,
     in source: Slice[u8],
     held: bool
-) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridDriver], Ffi[Cranelift]] {
+) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
     if !is(in o, slot_entry(), in BUILD_ENTRY) {
         return error(in ENTRY_REQUIRED.as_bytes());
     }
@@ -59,6 +63,122 @@ fn build_checked(
     }
     if param_count(in world, main) != 0 || !main_result(in world, main) {
         return error(in MAIN_INVALID.as_bytes());
+    }
+    0
+}
+
+fn remove_file_quietly(in path: Slice[u8]) eff [Ffi[StdFs]] {
+    let text = match String::from_utf8(in path) {
+        Option::Some(t) => t,
+        Option::None => return,
+    };
+    handle Fail[IoError] in {
+        remove_file(in text.as_str());
+    } with {
+        return v => v,
+        raise(_e, _k) => (),
+    }
+}
+
+fn object_write_error(in output: Slice[u8]) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    m.extend(in output);
+    m.extend(in OBJECT_NOT_WRITTEN.as_bytes());
+    error(in m.as_slice())
+}
+
+fn emit_object_from_root(
+    in root: Slice[u8],
+    in triple: Slice[u8],
+    in output: Slice[u8]
+) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver], Ffi[Cranelift]] {
+    let reason = park_request(in root, in triple, in output);
+    let plan_path = beside(in output, in LINK_SUFFIX);
+    remove_file_quietly(in plan_path.as_slice());
+    if reason == STEP_IO {
+        return object_write_error(in output);
+    }
+    if reason != OBJECT_BUILT {
+        let text = parked_text(in output);
+        remove_file_quietly(in output);
+        return error(in text.as_slice());
+    }
+    let built = object_from_request(in output);
+    if built.reason != OBJECT_BUILT {
+        remove_file_quietly(in output);
+        if built.reason == STEP_IO {
+            return object_write_error(in output);
+        }
+        return error(in built.error.as_slice());
+    }
+    0
+}
+
+fn emit_object_checked(
+    inout s: HostSession,
+    in o: Options,
+    in source: Slice[u8],
+    held: bool
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver], Ffi[Cranelift]] {
+    if !has(in o, slot_output()) {
+        return error(in OBJECT_OUTPUT_REQUIRED.as_bytes());
+    }
+    let what = declined(in o);
+    if what.len() != 0 {
+        return error(in BACKEND_NOT_YET.as_bytes());
+    }
+    let triple = if has(in o, slot_target()) {
+        value(in o, slot_target())
+    } else {
+        host_triple()
+    };
+    if triple.len() == 0 {
+        return error(in BACKEND_NOT_YET.as_bytes());
+    }
+    let output = value(in o, slot_output());
+    let input_path = value(in o, slot_input());
+    if is_dir_path(in input_path.as_slice()) {
+        if !is(in o, slot_entry(), in BUILD_ENTRY) {
+            return error(in ENTRY_REQUIRED.as_bytes());
+        }
+        return emit_object_from_root(
+            in input_path.as_slice(),
+            in triple.as_slice(),
+            in output.as_slice()
+        );
+    }
+    let main_status = check_main(inout s, in o, in source, held);
+    if main_status != 0 {
+        return main_status;
+    }
+    let scratch = scratch_directory();
+    let root = match package_new(in scratch.as_slice(), in source) {
+        Option::Some(r) => r,
+        Option::None => return error(in BACKEND_NOT_YET.as_bytes()),
+    };
+    let status = emit_object_from_root(
+        in root.as_slice(),
+        in triple.as_slice(),
+        in output.as_slice()
+    );
+    package_remove(in root.as_slice());
+    status
+}
+
+// `vesper build` of the checked source file `source` (`held`: the driver
+// holds its parse): its `main` as the driver's `build` pass checks it, over
+// the declarations of the checked world, then the exit status of its
+// executable's build (build.ves). An I/O failure of the build ends the
+// process as the Rust CLI's panicking `print!` does.
+fn build_checked(
+    inout s: HostSession,
+    in o: Options,
+    in source: Slice[u8],
+    held: bool
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridDriver], Ffi[Cranelift]] {
+    let main_status = check_main(inout s, in o, in source, held);
+    if main_status != 0 {
+        return main_status;
     }
     let scratch = scratch_directory();
     let status = handle Fail[IoError] in {
@@ -122,6 +242,9 @@ fn checked_command(
             IrEmit::IrSession(_) => error(in BACKEND_NOT_YET.as_bytes()),
             IrEmit::IrUnfinished => error(in BACKEND_NOT_YET.as_bytes()),
         };
+    }
+    if o.command == cmd_emit() && is(in o, slot_format(), in FORMAT_OBJECT) {
+        return emit_object_checked(inout s, in o, in source, held);
     }
     error(in BACKEND_NOT_YET.as_bytes())
 }

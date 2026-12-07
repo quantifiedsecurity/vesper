@@ -1327,3 +1327,101 @@ fn rust_free_vesper_build_lib_matches_rust() {
         failures.join("\n")
     );
 }
+
+#[test]
+fn rust_free_vesper_emit_object_matches_rust() {
+    let (Some(cli), Some(compiler)) = (
+        env_path(STAGE2_CLI_ENV),
+        env_path(vesper_port_harness::COMPILER_ENV),
+    ) else {
+        assert!(
+            !bazel(),
+            "{STAGE2_CLI_ENV} and {} must be set under Bazel",
+            vesper_port_harness::COMPILER_ENV
+        );
+        eprintln!(
+            "skipped: set {STAGE2_CLI_ENV} (//:vesper-cli.wasm) and {} (the Rust compiler)",
+            vesper_port_harness::COMPILER_ENV
+        );
+        return;
+    };
+    let wasmtime = stage2::wasmtime();
+    let scratch =
+        std::env::temp_dir().join(format!("vesper-stage2-cli-emit-{}", std::process::id()));
+    std::fs::create_dir_all(scratch.join(GUEST_TEMP)).unwrap();
+    let scratch = std::fs::canonicalize(&scratch).unwrap();
+    let mut failures = Vec::new();
+    let name = SINGLE_FILES[0].0;
+    let (guest, host) = single_input(name, &scratch).unwrap();
+    let guest_obj = format!("{GUEST_ROOT}/{name}/stage2.o");
+    let stage2_obj = scratch.join(name).join("stage2.o");
+    let rust_obj = scratch.join(name).join("rust.o");
+    if let Err(e) = stage2_cli(
+        &wasmtime,
+        &cli,
+        &scratch,
+        &[
+            "emit", "--emit", "object", "--target", TRIPLE, &guest, "-o", &guest_obj,
+        ],
+    )
+    .and_then(|out| {
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "stage2 emit --emit object failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ))
+        }
+    }) {
+        failures.push(e);
+    } else if let Err(e) = checked(
+        Command::new(&compiler)
+            .args(["emit", "--emit", "object", "--target", TRIPLE])
+            .arg(&host)
+            .arg("-o")
+            .arg(&rust_obj),
+    ) {
+        failures.push(e);
+    } else {
+        let ours = std::fs::read(&stage2_obj).unwrap_or_default();
+        let theirs = std::fs::read(&rust_obj).unwrap_or_default();
+        if ours != theirs {
+            failures.push(format!(
+                "emit --emit object differs ({} bytes from Stage 2, {} from Rust)",
+                ours.len(),
+                theirs.len()
+            ));
+        }
+        let link_plan = scratch.join(name).join("stage2.o.link");
+        if link_plan.exists() {
+            failures.push(format!("link plan left behind: {}", link_plan.display()));
+        }
+    }
+    // `emit --emit object` without `-o` reports the same error as Rust.
+    let ours_no_out = stage2_cli(
+        &wasmtime,
+        &cli,
+        &scratch,
+        &["emit", "--emit", "object", "--target", TRIPLE, &guest],
+    )
+    .unwrap();
+    let theirs_no_out = run(Command::new(&compiler)
+        .args(["emit", "--emit", "object", "--target", TRIPLE])
+        .arg(&host))
+    .unwrap();
+    let ours_err = String::from_utf8_lossy(&ours_no_out.stderr);
+    let theirs_err = String::from_utf8_lossy(&theirs_no_out.stderr);
+    if ours_no_out.status.success() || ours_err != theirs_err {
+        failures.push(format!(
+            "emit --emit object without -o: ours {ours_err:?}, Rust's {theirs_err:?}"
+        ));
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+    assert!(
+        failures.is_empty(),
+        "{} differences:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
