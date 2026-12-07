@@ -33,6 +33,8 @@ unsafe extern "C" {
     fn vesper_highlight_facts_exact_span(starts: *mut u64, ends: *mut u64, r_start: i64, r_end: i64) -> i64;
     fn vesper_highlight_facts_inside_range(starts: *mut u64, ends: *mut u64, r_start: i64, r_end: i64, out_bounds: *mut u64) -> i64;
     fn vesper_highlight_html_count_lines(src: *mut u64) -> i64;
+    fn vesper_highlight_html_escape(src: *mut u64, dst: *mut u64) -> i64;
+    fn vesper_highlight_json_string_escape(src: *mut u64, dst: *mut u64) -> i64;
     fn vesper_highlight_palette_max_channel_diff(a: i64, b: i64) -> i64;
     fn vesper_highlight_tier0(source: *mut u64, fail: *mut u64) -> i64;
     fn vesper_highlight_tier0_tokens(source: *mut u64, fail: *mut u64) -> i64;
@@ -124,6 +126,24 @@ pub fn html_count_lines(src: &[u8]) -> u64 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(src, |view_src| unsafe { vesper_highlight_html_count_lines(view_src) });
+    raw as u64
+}
+
+/// Calls `html_escape` of the Vesper library `highlight` (`vesper_highlight_html_escape`).
+pub fn html_escape(src: &[u8], dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_highlight_html_escape` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(src, |view_src| vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_highlight_html_escape(view_src, view_dst) }));
+    raw as u64
+}
+
+/// Calls `json_string_escape` of the Vesper library `highlight` (`vesper_highlight_json_string_escape`).
+pub fn json_string_escape(src: &[u8], dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_highlight_json_string_escape` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(src, |view_src| vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_highlight_json_string_escape(view_src, view_dst) }));
     raw as u64
 }
 

@@ -6,8 +6,27 @@ use std::fmt::Write as _;
 
 pub const SCHEMA: &str = "vesper.chroma.spans/1";
 
+#[cfg(vesper_port)]
+const JSON_ESCAPE_MAX_FACTOR: usize = 6;
+#[cfg(vesper_port)]
+const JSON_ESCAPE_QUOTES: usize = 2;
+
 /// Appends `s` as a JSON string literal.
 pub fn string_into(s: &str, out: &mut String) {
+    #[cfg(vesper_port)]
+    {
+        let src = s.as_bytes();
+        let mut dst = vec![0u8; src.len() * JSON_ESCAPE_MAX_FACTOR + JSON_ESCAPE_QUOTES];
+        let n = crate::port::json_string_escape(src, &mut dst) as usize;
+        dst.truncate(n);
+        out.push_str(std::str::from_utf8(&dst).expect("valid utf-8 after JSON string escaping"));
+    }
+    #[cfg(not(vesper_port))]
+    string_into_reference(s, out);
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn string_into_reference(s: &str, out: &mut String) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -103,4 +122,28 @@ pub fn render(h: &Highlight, theme: &str) -> Result<String, ChromaError> {
     }
     out.push_str("\"}\n");
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_string_escape_matches_reference() {
+        let cases = [
+            "",
+            "plain ascii 123",
+            "\"quotes\" and \\backslashes\\",
+            "line1\nline2\r\n\ttab",
+            "\x00\x01\x08\x0b\x0c\x1f",
+            "unicode: café € 😀 \u{7f}",
+        ];
+        for s in cases {
+            let mut got = String::new();
+            string_into(s, &mut got);
+            let mut want = String::new();
+            string_into_reference(s, &mut want);
+            assert_eq!(got, want, "mismatch for {s:?}");
+        }
+    }
 }

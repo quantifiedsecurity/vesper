@@ -27,8 +27,25 @@ impl Default for HtmlOptions {
     }
 }
 
+#[cfg(vesper_port)]
+const HTML_ESCAPE_MAX_FACTOR: usize = 6;
+
 /// Appends `text` HTML-escaped (`&`, `<`, `>`, `"`, and carriage return).
 pub fn escape_into(text: &str, out: &mut String) {
+    #[cfg(vesper_port)]
+    {
+        let src = text.as_bytes();
+        let mut dst = vec![0u8; src.len() * HTML_ESCAPE_MAX_FACTOR];
+        let n = crate::port::html_escape(src, &mut dst) as usize;
+        dst.truncate(n);
+        out.push_str(std::str::from_utf8(&dst).expect("valid utf-8 after HTML escaping"));
+    }
+    #[cfg(not(vesper_port))]
+    escape_into_reference(text, out);
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn escape_into_reference(text: &str, out: &mut String) {
     let mut last = 0;
     for (i, b) in text.bytes().enumerate() {
         let rep = match b {
@@ -156,4 +173,27 @@ pub fn render(src: &str, h: &Highlight, opts: &HtmlOptions) -> String {
     }
     out.push_str("</code></pre>\n");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn html_escape_matches_reference() {
+        let cases = [
+            "",
+            "plain text",
+            "<span class=\"x\">&amp;\r\n</span>",
+            "&<>\"\r",
+            "café € 😀",
+        ];
+        for s in cases {
+            let mut got = String::new();
+            escape_into(s, &mut got);
+            let mut want = String::new();
+            escape_into_reference(s, &mut want);
+            assert_eq!(got, want, "mismatch for {s:?}");
+        }
+    }
 }
