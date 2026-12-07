@@ -77,7 +77,12 @@ pub fn absolute_preopen(tag: &str) -> (PathBuf, Ctx) {
     (dir, ctx)
 }
 
-/// `dir` as a guest path.
+/// `dir` as an absolute POSIX guest path (leading `/` required by WASI preopens).
 pub fn guest_name(dir: &Path) -> String {
-    dir.to_str().expect("utf-8 temp path").replace('\\', "/")
+    let s = dir.to_str().expect("utf-8 temp path").replace('\\', "/");
+    if s.starts_with('/') {
+        s
+    } else {
+        format!("/{s}")
+    }
 }

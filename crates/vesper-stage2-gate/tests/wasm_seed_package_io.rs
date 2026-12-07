@@ -5852,10 +5852,10 @@ fn front_end_parses_under_wasmtime_and_vwasm() {
         std::fs::remove_file(&output).expect("clear Wasmtime output");
         let vwasm = std::process::Command::new(runner)
             .arg("--input")
-            .arg(&input)
+            .arg(guest_name(&input))
             .arg(&input)
             .arg("--output")
-            .arg(&output)
+            .arg(guest_name(&output))
             .arg(&output)
             .args(["--invoke", &format!("{ENTRY_INTERFACE}#main"), "--print"])
             .arg(module)

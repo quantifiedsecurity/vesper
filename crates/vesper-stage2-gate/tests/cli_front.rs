@@ -221,7 +221,7 @@ fn corpus(repo: &Path) -> Vec<String> {
         .filter_map(|p| {
             p.strip_prefix(repo)
                 .ok()
-                .map(|r| r.to_string_lossy().into_owned())
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
         })
         .collect()
 }
@@ -257,7 +257,7 @@ fn package_dirs(repo: &Path) -> Vec<String> {
         .filter_map(|p| {
             p.strip_prefix(repo)
                 .ok()
-                .map(|r| r.to_string_lossy().into_owned())
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
         })
         .collect()
 }
@@ -293,10 +293,10 @@ fn show(answer: &Answer) -> String {
 }
 
 /// Keep a rewrite that changes the emitted IR in the gate's required cases.
-fn check_rewritten_ir(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
+fn check_rewritten_ir(cli: &Compiler, exe: &Path, _repo: &Path, dir: &Path) {
     let input = dir.join("rewritten-ir.ves");
     std::fs::write(&input, "fn main() -> i64 { wrapping_add(40, 2) }\n").unwrap();
-    assert_emitted_ir(cli, exe, repo, &input, &[]);
+    assert_emitted_ir(cli, exe, dir, Path::new("rewritten-ir.ves"), &[]);
 
     // Name resolution qualifies the sibling before the optimizer folds its
     // body. Both modes must emit the reference IR, and it must change.
@@ -318,8 +318,14 @@ fn check_rewritten_ir(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
         "pub fn answer() -> i64 { wrapping_add(40, 2) }\n",
     )
     .unwrap();
-    let optimized = assert_emitted_ir(cli, exe, repo, &package, &[]);
-    let original = assert_emitted_ir(cli, exe, repo, &package, &["--no-ast-opt"]);
+    let optimized = assert_emitted_ir(cli, exe, dir, Path::new("rewritten-package"), &[]);
+    let original = assert_emitted_ir(
+        cli,
+        exe,
+        dir,
+        Path::new("rewritten-package"),
+        &["--no-ast-opt"],
+    );
     assert_ne!(optimized.stdout, original.stdout, "expected an AST rewrite");
 }
 
@@ -444,36 +450,48 @@ fn cli_front_answers_as_the_shipped_compiler() {
         let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
         check_rewritten_ir(&cli, &exe, &repo, &dir);
 
-        let mut sources: Vec<String> = corpus(&repo);
+        let sources: Vec<String> = corpus(&repo);
         let broken = dir.join("broken");
         std::fs::create_dir_all(&broken).unwrap();
         let mut malformed = Vec::with_capacity(sources.len());
         for (i, rel) in sources.iter().enumerate() {
             let mut text = std::fs::read(repo.join(rel)).unwrap();
             text.extend_from_slice(SYNTAX_ERROR.as_bytes());
-            let path = broken.join(format!("{i}.ves"));
-            std::fs::write(&path, text).unwrap();
-            malformed.push(path.to_string_lossy().into_owned());
+            let rel_broken = format!("broken/{i}.ves");
+            std::fs::write(dir.join(&rel_broken), text).unwrap();
+            malformed.push(rel_broken);
         }
-        sources.extend(malformed);
+        let source_count = sources.len() + malformed.len();
 
         let (mut answered, mut declined, mut mismatches) = (0usize, 0usize, 0usize);
         let mut shown = Vec::new();
         let mut by_command: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-        let mut cases: Vec<Vec<String>> = sources.iter().flat_map(|s| commands(s)).collect();
+        let mut cases: Vec<(&Path, Vec<String>)> = sources
+            .iter()
+            .flat_map(|s| commands(s).into_iter().map(|c| (repo.as_path(), c)))
+            .collect();
+        cases.extend(
+            malformed
+                .iter()
+                .flat_map(|s| commands(s).into_iter().map(|c| (dir.as_path(), c))),
+        );
         let packages = package_dirs(&repo);
-        cases.extend(packages.iter().flat_map(|p| package_commands(p)));
+        cases.extend(
+            packages
+                .iter()
+                .flat_map(|p| package_commands(p).into_iter().map(|c| (repo.as_path(), c))),
+        );
         cases.extend(
             OPTION_CASES
                 .iter()
-                .map(|c| c.iter().map(|a| a.to_string()).collect()),
+                .map(|c| (repo.as_path(), c.iter().map(|a| a.to_string()).collect())),
         );
-        for args in cases {
+        for (cwd, args) in cases {
             let mut argv = vec!["vesper".to_string()];
             argv.extend(args.iter().cloned());
             let ours = cli
                 .prepared
-                .answer(&argv, &repo)
+                .answer(&argv, cwd)
                 .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
             let key = args
                 .iter()
@@ -489,7 +507,7 @@ fn cli_front_answers_as_the_shipped_compiler() {
             }
             answered += 1;
             row.0 += 1;
-            let theirs = reference(&exe, &args, &repo);
+            let theirs = reference(&exe, &args, cwd);
             let tie = args.iter().any(|a| a == "hir")
                 && !args.iter().any(|a| a == "--no-ast-opt")
                 && OPTIMIZE_EQUAL_COST_TIES
@@ -514,8 +532,7 @@ fn cli_front_answers_as_the_shipped_compiler() {
             eprintln!("{command}: {yes} answered, {no} declined");
         }
         eprintln!(
-            "{answered} answered ({mismatches} differ), {declined} declined, over {} sources",
-            sources.len()
+            "{answered} answered ({mismatches} differ), {declined} declined, over {source_count} sources",
         );
         assert!(
             mismatches == 0,
