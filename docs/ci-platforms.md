@@ -310,12 +310,11 @@ reservations themselves are unchanged. The slow targets `lean_ir_ast` and
 `.aspect/logos-ci.axl`); on the first split the interleave put the three slow
 targets in part 1, which hit the hour with 6 of 10 tests done.
 
-The five `generator_state_certificate` Lean checks each outlast the hour, even
-with all five shards running at once (#6256), so they are not in either check.
-`ci test-lean-replay` leaves them out unless `VESPER_REPLAY_SCHEDULED=only`, and
-the "Lean scheduled replay" workflow (`.github/workflows/lean-scheduled.yml`)
-runs just them nightly on main, with no pull request run: a regression in them
-shows up a day late.
+The five `generator_state_certificate` Lean checks once each outlasted the hour,
+even with all five shards running at once (#6256), and ran only in a nightly
+GitHub Actions job. Since their source proofs stopped lexing with `cbv` (#6358)
+they take about 84 s together in one shard, and they are back in the regular
+Lean replay checks.
 
 The Lean/Logos replay tests include `lean4lean_*42`, `logos42_acceptance`,
 `oracle42_acceptance`, `resource_oracle42` (those three in

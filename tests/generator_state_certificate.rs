@@ -16,12 +16,11 @@ use vesper::{
 #[path = "common/corpus_shard.rs"]
 mod corpus_shard;
 
-/// Bazel runs each of the five Lean checks below in a shard of its own
-/// (`test/generator_state_certificate` has five shards): the checks are
-/// numbered in file order and a shard keeps the ones whose number is its index
-/// modulo the shard count. Each process still runs one Lean at a time
-/// (`check_lean`), but the checks no longer queue behind each other, which took
-/// the target past 2600 s. Without the Bazel variables one run does them all.
+/// The five Lean checks below are numbered in file order, and a Bazel shard
+/// keeps the ones whose number is its index modulo the shard count. Each
+/// process runs one Lean at a time (`check_lean`). Since the source proofs
+/// stopped lexing with `cbv` (#6358) the five take about 84 s in one process,
+/// so the target has one shard and one run does them all.
 fn owned(number: usize) -> bool {
     let shard = corpus_shard::Shard::from_environment();
     number % shard.total == shard.index
