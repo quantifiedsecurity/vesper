@@ -205,18 +205,18 @@ pub fn highlight_tier1(src: &str, facts: &SemanticFacts) -> Result<Highlight, Ch
     for h in &facts.hovers {
         check_range(src, &h.span)?;
     }
-    let hover_len = u32::try_from(facts.hovers.len())
-        .ok()
-        .filter(|n| *n < u32::MAX)
-        .ok_or(ChromaError::HoverTableOverflow {
+    if !hover_table_len_ok(facts.hovers.len()) {
+        return Err(ChromaError::HoverTableOverflow {
             len: facts.hovers.len(),
-        })?;
+        });
+    }
+    let hover_len = facts.hovers.len() as u32;
     let valid_hover = |h: Option<u32>| valid_hover(h, hover_len);
 
     // Hovers first, so the more specific facts below override their ids.
     for (id, h) in facts.hovers.iter().enumerate() {
         for i in inside(&spans, &h.span) {
-            if spans[i].class != C::Whitespace && spans[i].class != C::CommentTrivia {
+            if hover_applicable(spans[i].class) {
                 spans[i].hover_sym_id = Some(id as u32);
             }
         }
@@ -295,6 +295,38 @@ fn valid_hover_reference(h: Option<u32>, hover_len: u32) -> Option<u32> {
     h.filter(|h| *h < hover_len)
 }
 
+fn hover_table_len_ok(len: usize) -> bool {
+    #[cfg(vesper_port)]
+    {
+        crate::port::facts_hover_table_len_ok(len as u64)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        hover_table_len_ok_reference(len)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn hover_table_len_ok_reference(len: usize) -> bool {
+    u32::try_from(len).ok().is_some_and(|n| n < u32::MAX)
+}
+
+fn hover_applicable(class: C) -> bool {
+    #[cfg(vesper_port)]
+    {
+        crate::port::facts_hover_applicable(class as u16)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        hover_applicable_reference(class)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn hover_applicable_reference(class: C) -> bool {
+    class != C::Whitespace && class != C::CommentTrivia
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,6 +340,20 @@ mod tests {
                     valid_hover_reference(h, hover_len)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn hover_table_len_ok_matches_reference() {
+        for len in [0, 1, 100, (u32::MAX as usize) - 1, u32::MAX as usize] {
+            assert_eq!(hover_table_len_ok(len), hover_table_len_ok_reference(len));
+        }
+    }
+
+    #[test]
+    fn hover_applicable_matches_reference() {
+        for class in C::ALL {
+            assert_eq!(hover_applicable(class), hover_applicable_reference(class));
         }
     }
 }

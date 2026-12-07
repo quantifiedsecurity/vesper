@@ -36,6 +36,8 @@ unsafe extern "C" {
     fn vesper_highlight_css_vars(hexes: *mut u64, dst: *mut u64) -> i64;
     fn vesper_highlight_facts_check_range(start: i64, end: i64, src_len: i64, start_boundary: i64, end_boundary: i64) -> i64;
     fn vesper_highlight_facts_exact_span(starts: *mut u64, ends: *mut u64, r_start: i64, r_end: i64) -> i64;
+    fn vesper_highlight_facts_hover_applicable(class_id: i64) -> i64;
+    fn vesper_highlight_facts_hover_table_len_ok(len: i64) -> i64;
     fn vesper_highlight_facts_inside_range(starts: *mut u64, ends: *mut u64, r_start: i64, r_end: i64, out_bounds: *mut u64) -> i64;
     fn vesper_highlight_facts_valid_hover(has_hover: i64, hover: i64, hover_len: i64) -> i64;
     fn vesper_highlight_highlight_span_semantic_flags(flags: i64, is_live_linear: i64, linear_underline_bit: i64) -> i64;
@@ -50,6 +52,7 @@ unsafe extern "C" {
     fn vesper_highlight_palette_max_channel_diff(a: i64, b: i64) -> i64;
     fn vesper_highlight_palette_oklch_fallback_ok(clipped: i64, step_error: i64) -> i64;
     fn vesper_highlight_palette_rel_lum_x1000(lum_bits: i64) -> i64;
+    fn vesper_highlight_palette_role_for(class_id: i64) -> i64;
     fn vesper_highlight_palette_verify_contrast_gates(bg: i64, fg_lums: *mut u64) -> i64;
     fn vesper_highlight_tier0(source: *mut u64, fail: *mut u64) -> i64;
     fn vesper_highlight_tier0_tokens(source: *mut u64, fail: *mut u64) -> i64;
@@ -162,6 +165,24 @@ pub fn facts_exact_span(starts: &[u32], ends: &[u32], r_start: u32, r_end: u32) 
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(starts, |view_starts| vesper_port_abi::with_slice(ends, |view_ends| unsafe { vesper_highlight_facts_exact_span(view_starts, view_ends, r_start as i64, r_end as i64) }));
     raw as u64
+}
+
+/// Calls `facts_hover_applicable` of the Vesper library `highlight` (`vesper_highlight_facts_hover_applicable`).
+pub fn facts_hover_applicable(class_id: u16) -> bool {
+    // SAFETY: `vesper_highlight_facts_hover_applicable` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_highlight_facts_hover_applicable(class_id as i64) };
+    raw != 0
+}
+
+/// Calls `facts_hover_table_len_ok` of the Vesper library `highlight` (`vesper_highlight_facts_hover_table_len_ok`).
+pub fn facts_hover_table_len_ok(len: u64) -> bool {
+    // SAFETY: `vesper_highlight_facts_hover_table_len_ok` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_highlight_facts_hover_table_len_ok(len as i64) };
+    raw != 0
 }
 
 /// Calls `facts_inside_range` of the Vesper library `highlight` (`vesper_highlight_facts_inside_range`).
@@ -288,6 +309,15 @@ pub fn palette_rel_lum_x1000(lum_bits: u64) -> u32 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_highlight_palette_rel_lum_x1000(lum_bits as i64) };
     raw as u32
+}
+
+/// Calls `palette_role_for` of the Vesper library `highlight` (`vesper_highlight_palette_role_for`).
+pub fn palette_role_for(class_id: u16) -> u8 {
+    // SAFETY: `vesper_highlight_palette_role_for` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_highlight_palette_role_for(class_id as i64) };
+    raw as u8
 }
 
 /// Calls `palette_verify_contrast_gates` of the Vesper library `highlight` (`vesper_highlight_palette_verify_contrast_gates`).

@@ -206,6 +206,38 @@ impl ChromaPalette {
 
     /// The palette slot a token class is drawn with.
     pub fn role_for(class: VesperTokenClass) -> SwatchRole {
+        #[cfg(vesper_port)]
+        {
+            const ROLE_BG_CANVAS: u8 = 0;
+            const ROLE_BG_CARD: u8 = 1;
+            const ROLE_FG_DEFAULT: u8 = 2;
+            const ROLE_LINEAR_AMBER: u8 = 3;
+            const ROLE_INOUT_CYAN: u8 = 4;
+            const ROLE_EFFECT_IRIS: u8 = 5;
+            const ROLE_WIRE_EMERALD: u8 = 6;
+            const ROLE_KEYWORD_ROSE: u8 = 7;
+            const ROLE_COMMENT_SLATE: u8 = 8;
+            match crate::port::palette_role_for(class as u16) {
+                ROLE_BG_CANVAS => SwatchRole::BgCanvas,
+                ROLE_BG_CARD => SwatchRole::BgCard,
+                ROLE_FG_DEFAULT => SwatchRole::FgDefault,
+                ROLE_LINEAR_AMBER => SwatchRole::LinearAmber,
+                ROLE_INOUT_CYAN => SwatchRole::InoutCyan,
+                ROLE_EFFECT_IRIS => SwatchRole::EffectIris,
+                ROLE_WIRE_EMERALD => SwatchRole::WireEmerald,
+                ROLE_KEYWORD_ROSE => SwatchRole::KeywordRose,
+                ROLE_COMMENT_SLATE => SwatchRole::CommentSlate,
+                _ => SwatchRole::FgDefault,
+            }
+        }
+        #[cfg(not(vesper_port))]
+        {
+            Self::role_for_reference(class)
+        }
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    fn role_for_reference(class: VesperTokenClass) -> SwatchRole {
         use VesperTokenClass as C;
         match class {
             C::KeywordControl => SwatchRole::KeywordRose,
@@ -448,6 +480,16 @@ mod tests {
                     oklch_fallback_ok_reference(clipped, step_error)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn role_for_matches_reference() {
+        for class in VesperTokenClass::ALL {
+            assert_eq!(
+                ChromaPalette::role_for(class),
+                ChromaPalette::role_for_reference(class)
+            );
         }
     }
 }
