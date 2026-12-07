@@ -85,8 +85,8 @@ use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice};
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic};
 use self::linear::{
     FINDING_ABORT, FINDING_BORROWED_MOVE, FINDING_BRANCH, FINDING_FROZEN, FINDING_LOAN,
-    FINDING_MOVED, FINDING_SHARED_WRITE, FINDING_UNCONSUMED, FailUnwind, ex_type, op_index,
-    push_span, span_count, span_end, span_start, wrapping_intrinsic
+    FINDING_LOOP_MOVE, FINDING_MOVED, FINDING_SHADOW, FINDING_SHARED_WRITE, FINDING_UNCONSUMED,
+    FailUnwind, ex_type, op_index, push_span, span_count, span_end, span_start, wrapping_intrinsic
 };
 use self::ownership::{maybe_ownership_error, sorted_by_start};
 use @vesper/ast::lower::{lower_source};
@@ -183,6 +183,15 @@ const BRANCH_CODE: Str = "E0309";
 const BRANCH_MESSAGE_END: Str = "' is consumed on only some control-flow paths";
 const BRANCH_CAUSE: Str = "ownership-taking use on one control-flow path";
 const BRANCH_HELP: Str = "Returning control-flow paths must agree on linear ownership state; borrowed parameters do not transfer ownership.";
+const LOOP_MOVE_CODE: Str = "E0312";
+const LOOP_MOVE_START: Str = "'";
+const LOOP_MOVE_END: Str = "' is moved in a previous iteration of the loop";
+const LOOP_MOVE_BINDING: Str = "binding introduced here, outside the loop";
+const LOOP_MOVE_CAUSE: Str = "moved here on a path that repeats";
+const LOOP_MOVE_HELP: Str = "Move the value only on a path that leaves the loop with 'break' or 'return', or clone a copy value.";
+const SHADOW_MESSAGE_START: Str = "shadowing would discard linear value '";
+const SHADOW_BINDING: Str = "unconsumed linear binding being shadowed";
+const SHADOW_HELP: Str = "A new binding does not consume the linear value with the same name.";
 const LOAN_CODE: Str = "E0301";
 const LOAN_OVERLAP_START: Str = "overlapping arguments '";
 const LOAN_OVERLAP_MIDDLE: Str = "' and '";
@@ -1474,6 +1483,49 @@ fn report_param(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     d.rows.push(row);
 }
 
+// A loop move (E0312) or a shadowed linear binding (E0302).
+fn report_flow(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
+    let mut message = ChunkSeq::new[u8]();
+    let mut code = UNCONSUMED_CODE;
+    if unwind.kind == FINDING_LOOP_MOVE {
+        code = LOOP_MOVE_CODE;
+        message.extend(in LOOP_MOVE_START.as_bytes());
+        ck.ctx.names.write(unwind.name, inout message);
+        message.extend(in LOOP_MOVE_END.as_bytes());
+    } else {
+        message.extend(in SHADOW_MESSAGE_START.as_bytes());
+        ck.ctx.names.write(unwind.name, inout message);
+        message.extend(in NAME_QUOTE.as_bytes());
+    }
+    let mut row = new_diag(
+        inout d,
+        in code.as_bytes(),
+        in message.as_slice(),
+        unwind.start,
+        unwind.end
+    );
+    let label = if unwind.kind == FINDING_LOOP_MOVE {
+        LOOP_MOVE_BINDING
+    } else {
+        SHADOW_BINDING
+    };
+    let (a, b) = add_text(inout d, in label.as_bytes());
+    d.rels.push(Rel { start: unwind.binding_start, end: unwind.binding_end, a: a, b: b });
+    row.rel_n = 1;
+    let mut help = SHADOW_HELP;
+    if unwind.kind == FINDING_LOOP_MOVE {
+        let (cause_a, cause_b) = add_text(inout d, in LOOP_MOVE_CAUSE.as_bytes());
+        d.rels.push(Rel { start: unwind.use_start, end: unwind.use_end, a: cause_a, b: cause_b });
+        row.rel_n = 2;
+        help = LOOP_MOVE_HELP;
+    }
+    let (help_a, help_b) = add_text(inout d, in help.as_bytes());
+    row.has_help = true;
+    row.help_a = help_a;
+    row.help_b = help_b;
+    d.rows.push(row);
+}
+
 // Two `inout` arguments of one binding: Rust's overlap row, then the row
 // for the access conflicting with the first argument's active loan.
 fn report_loan(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
@@ -1529,6 +1581,10 @@ fn report_loan(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
 }
 
 fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
+    if unwind.kind == FINDING_LOOP_MOVE || unwind.kind == FINDING_SHADOW {
+        report_flow(inout d, in ck, unwind);
+        return;
+    }
     if unwind.kind == FINDING_LOAN {
         report_loan(inout d, in ck, unwind);
         return;

@@ -146,6 +146,10 @@ pub const FINDING_UNCONSUMED: u8 = 2;
 pub const FINDING_BORROWED_MOVE: u8 = 7;
 pub const FINDING_SHARED_WRITE: u8 = 8;
 pub const FINDING_BRANCH: u8 = 3;
+// A linear binding moved in an earlier iteration of its loop (E0312), and a
+// new binding shadowing an unconsumed linear one (E0302).
+pub const FINDING_LOOP_MOVE: u8 = 9;
+pub const FINDING_SHADOW: u8 = 10;
 // A mutation of a `let` binding without `mut` (E0313).
 pub const FINDING_FROZEN: u8 = 4;
 // Two `inout` arguments naming one binding (two E0301 rows).
@@ -176,9 +180,17 @@ struct Proof {
     unwinds: ChunkSeq[FailUnwind],
     in_handler: bool,
     ok: bool,
-    // The bindings below this index were bound outside the loop being
-    // walked (NONE64 outside loops).
+    // The bindings below this index were bound outside the innermost loop
+    // being walked (NONE64 outside loops).
     loop_floor: u64,
+    // The bindings at that loop's entry, and the join of the bindings (below
+    // the floor) at each `break` so far.
+    loop_entry: ChunkSeq[Bound],
+    loop_exit: ChunkSeq[Bound],
+    loop_exited: bool,
+    // The bindings below this index were bound outside the innermost `if`
+    // branch or `match` arm being walked.
+    branch_floor: u64,
     // The operations that may fail (abortable checkpoints), as start, end
     // pairs.
     ops: ChunkSeq[u64],
@@ -446,12 +458,28 @@ fn exhaust_from(inout st: Proof, from: u64) {
 // `exhaust` of the bindings from index `from` on, reporting each owed one
 // (E0302) at `start..end` in name order, as Rust does.
 fn exhaust_report(inout ck: Ck, inout st: Proof, from: u64, start: u64, end: u64) {
+    exhaust_rows(inout ck, inout st, from, start, end, true);
+}
+
+// A `return`, `break` or `continue` consumes nothing: it reports each owed
+// binding from `from` on but leaves it owed, so the end of its block reports
+// it again, as Rust does.
+fn exhaust_jump(inout ck: Ck, inout st: Proof, from: u64, start: u64, end: u64) {
+    exhaust_rows(inout ck, inout st, from, start, end, false);
+}
+
+fn exhaust_rows(inout ck: Ck, inout st: Proof, from: u64, start: u64, end: u64, mark: bool) {
     let mut previous = NONE32;
     loop {
         let mut found = NONE64;
         for i in from..st.binds.len() {
             let b = bound_at(in st, i);
             if !owes(b) {
+                continue;
+            }
+            // A binding a later one of the same name shadows is out of
+            // Rust's environment.
+            if find(in st, b.name) != i {
                 continue;
             }
             if b.lin == LIN_UNKNOWN {
@@ -481,8 +509,10 @@ fn exhaust_report(inout ck: Ck, inout st: Proof, from: u64, start: u64, end: u64
             use_end: 0
         });
         previous = b.name;
-        b.consumed = true;
-        set_bound(inout st, found, b);
+        if mark {
+            b.consumed = true;
+            set_bound(inout st, found, b);
+        }
     }
 }
 
@@ -824,7 +854,12 @@ fn use_name(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         // E0303: a moved place used again (the proof goes on, as Rust does).
         // Inside a branch Rust's join then disagrees about the binding, and
         // after a join of several causes the earlier uses are not tracked.
-        if st.branches != 0 || b.moved_start == MOVED_SEVERAL {
+        // A binding spanning the whole function is a generated one (a lowered
+        // generator's frame): Rust's spans for it differ.
+        if (st.branches != 0 && i < st.branch_floor)
+            || b.moved_start == MOVED_SEVERAL
+            || b.start == st.scope
+        {
             st.ok = false;
             return;
         }
@@ -863,7 +898,7 @@ fn use_name(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         set_bound(inout st, i, b);
         return;
     }
-    if !b.owned || st.loop_floor != NONE64 || earlier_in_call(in ck, e, ex.x) {
+    if !b.owned || earlier_in_call(in ck, e, ex.x) {
         st.ok = false;
         return;
     }
@@ -1182,7 +1217,16 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
                 pass = ck.ctx.types.param_pass(fn_ty, i);
             }
         }
-        if pass == NONE8 {
+        let temporary = ck.ex(arg.expr);
+        if pass != NONE8
+            && pass != P_SINK
+            && (temporary.kind == E_STRUCT || temporary.kind == E_CALL || temporary.kind == E_TUPLE)
+            && lin_of(inout ck, st.scope, ex_type(in ck, arg.expr)) == LIN_YES
+        {
+            // A linear temporary cannot be borrowed: core typing reports it
+            // (E0302), so only what the temporary moves is followed.
+            walk(inout ck, inout st, arg.expr, true);
+        } else if pass == NONE8 {
             if lin_of(inout ck, st.scope, ex_type(in ck, arg.expr)) != LIN_NO {
                 st.ok = false;
                 return;
@@ -1265,10 +1309,24 @@ fn bind_pattern(inout ck: Ck, inout st: Proof, pat: u32, ty: u32, may_lin: bool,
         let old = find(in st, x.name);
         // Shadowing would discard an unconsumed linear value (E0302).
         if old != NONE64 && owes(bound_at(in st, old)) {
-            st.ok = false;
-        }
-        if bound_lin != LIN_NO && st.loop_floor != NONE64 {
-            st.ok = false;
+            let shadowed = bound_at(in st, old);
+            // Rust's argument loans are by name: shadowing inside an argument
+            // list adds an E0301 for the loan.
+            if shadowed.lin == LIN_UNKNOWN || st.args != 0 || shadowed.start == st.scope {
+                st.ok = false;
+                return;
+            }
+            st.unwinds.push(FailUnwind {
+                kind: FINDING_SHADOW,
+                effect: NONE32,
+                start: x.start,
+                end: x.end,
+                name: x.name,
+                binding_start: shadowed.start,
+                binding_end: shadowed.end,
+                use_start: 0,
+                use_end: 0
+            });
         }
         st.binds.push(Bound {
             name: x.name,
@@ -1367,6 +1425,8 @@ fn block(inout ck: Ck, inout st: Proof, ex: Ex) {
 fn if_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
     walk(inout ck, inout st, ex.x, true);
     let start = copy_binds(in st.binds);
+    let saved_branch_floor = st.branch_floor;
+    st.branch_floor = start.len();
     st.branches = wrapping_add(st.branches, 1);
     walk(inout ck, inout st, ex.y, true);
     let left = copy_binds(in st.binds);
@@ -1382,6 +1442,7 @@ fn if_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
         else_never = never_of(in ck, ex.z);
     }
     st.branches = wrapping_sub(st.branches, 1);
+    st.branch_floor = saved_branch_floor;
     if then_ty == NONE32 {
         st.ok = false;
     }
@@ -1417,6 +1478,7 @@ fn match_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
     walk(inout ck, inout st, ex.x, !borrowed);
     let original = copy_binds(in st.binds);
     let floor = original.len();
+    let saved_branch_floor = st.branch_floor;
     let mut joined: ChunkSeq[Bound] = ChunkSeq::new[Bound]();
     let mut have = false;
     for i in 0..widen_u64(ex.n) {
@@ -1428,10 +1490,12 @@ fn match_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
             },
         };
         st.binds = copy_binds(in original);
+        st.branch_floor = floor;
         bind_pattern(inout ck, inout st, arm.pat, scrutinee_ty, true, !borrowed);
         st.branches = wrapping_add(st.branches, 1);
         walk(inout ck, inout st, arm.body, true);
         st.branches = wrapping_sub(st.branches, 1);
+        st.branch_floor = saved_branch_floor;
         let arm_body = ck.ex(arm.body);
         exhaust_report(inout ck, inout st, floor, arm_body.start, arm_body.end);
         st.binds.truncate(floor);
@@ -1462,10 +1526,14 @@ fn match_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
 // (E0312), and no linear binding is followed inside it.
 fn loop_body(inout ck: Ck, inout st: Proof, ex: Ex, body: u32, pat: u32) {
     let saved_floor = st.loop_floor;
+    let saved_entry = copy_binds(in st.loop_entry);
+    let saved_exit = copy_binds(in st.loop_exit);
+    let saved_exited = st.loop_exited;
     let saved = st.binds.len();
-    if saved_floor == NONE64 {
-        st.loop_floor = saved;
-    }
+    st.loop_floor = saved;
+    st.loop_entry = copy_binds(in st.binds);
+    st.loop_exit = ChunkSeq::new[Bound]();
+    st.loop_exited = false;
     if pat != NONE32 {
         bind_pattern(inout ck, inout st, pat, NONE32, false, true);
     }
@@ -1474,15 +1542,112 @@ fn loop_body(inout ck: Ck, inout st: Proof, ex: Ex, body: u32, pat: u32) {
     if lin_of(inout ck, st.scope, ex_type(in ck, body)) != LIN_NO {
         st.ok = false;
     }
-    st.binds.truncate(saved);
+    // The body reaches the next iteration: nothing outside the loop may have
+    // been moved on the way (E0312).
+    if !never_of(in ck, body) {
+        back_edge(inout ck, inout st, ex.start, ex.end);
+    }
+    // After the loop: the join of the `break`s' bindings, and for a `for` the
+    // bindings at its entry (the range may be exhausted at any iteration). A
+    // `loop` nothing breaks out of leaves the bindings its body ended with.
+    let after = if ex.kind == E_FOR {
+        let entry = copy_binds(in st.loop_entry);
+        if st.loop_exited {
+            let exit = copy_binds(in st.loop_exit);
+            join(inout ck, inout st, in entry, in exit, false, 0, 0);
+            copy_binds(in st.binds)
+        } else {
+            entry
+        }
+    } else if st.loop_exited {
+        copy_binds(in st.loop_exit)
+    } else {
+        st.binds.truncate(saved);
+        copy_binds(in st.binds)
+    };
+    st.binds = after;
     st.loop_floor = saved_floor;
+    st.loop_entry = saved_entry;
+    st.loop_exit = saved_exit;
+    st.loop_exited = saved_exited;
+}
+
+// A `break`: the bindings outside the loop join those of the other `break`s.
+fn leave_loop(inout ck: Ck, inout st: Proof) {
+    let mut outer: ChunkSeq[Bound] = ChunkSeq::new[Bound]();
+    for i in 0..st.loop_floor {
+        outer.push(bound_at(in st, i));
+    }
+    if !st.loop_exited {
+        st.loop_exit = outer;
+        st.loop_exited = true;
+        return;
+    }
+    let previous = copy_binds(in st.loop_exit);
+    let saved = copy_binds(in st.binds);
+    join(inout ck, inout st, in previous, in outer, false, 0, 0);
+    st.loop_exit = copy_binds(in st.binds);
+    st.binds = saved;
+}
+
+// The next iteration starts with a binding from outside the loop moved:
+// reported once per binding, in name order, at `start..end` (E0312).
+fn back_edge(inout ck: Ck, inout st: Proof, start: u64, end: u64) {
+    let mut previous = NONE32;
+    loop {
+        let mut found = NONE64;
+        for i in 0..st.loop_floor {
+            let b = bound_at(in st, i);
+            if b.lin == LIN_NO || !b.consumed || find(in st, b.name) != i {
+                continue;
+            }
+            let entry = match st.loop_entry.try_get(i) {
+                Option::Some(e) => e,
+                Option::None => {
+                    st.ok = false;
+                    return;
+                },
+            };
+            if entry.consumed {
+                continue;
+            }
+            if previous != NONE32 && !name_before(in ck, previous, b.name) {
+                continue;
+            }
+            if found == NONE64 || name_before(in ck, b.name, bound_at(in st, found).name) {
+                found = i;
+            }
+        }
+        if found == NONE64 {
+            break;
+        }
+        let b = bound_at(in st, found);
+        if b.moved_start == MOVED_SEVERAL || b.start == st.scope {
+            st.ok = false;
+            return;
+        }
+        st.unwinds.push(FailUnwind {
+            kind: FINDING_LOOP_MOVE,
+            effect: NONE32,
+            start: start,
+            end: end,
+            name: b.name,
+            binding_start: b.start,
+            binding_end: b.end,
+            use_start: b.moved_start,
+            use_end: b.moved_end
+        });
+        previous = b.name;
+    }
 }
 
 // A closure or handler: followed only when nothing linear is inside it
 // or reaches into it from the bindings in scope.
 fn opaque(inout ck: Ck, inout st: Proof, ex: Ex) {
     for i in 0..st.binds.len() {
-        if bound_at(in st, i).lin != LIN_NO {
+        let b = bound_at(in st, i);
+        // A linear binding the body does not name is not captured.
+        if b.lin != LIN_NO && names_binding_inside(in ck, b.name, NONE64, ex.start, ex.end) {
             st.ok = false;
             return;
         }
@@ -1752,7 +1917,7 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         if ex.y != 0 {
             walk(inout ck, inout st, ex.x, true);
         }
-        exhaust_from(inout st, 0);
+        exhaust_jump(inout ck, inout st, 0, ex.start, ex.end);
     } else if k == E_BREAK || k == E_CONTINUE {
         if st.args != 0 || st.loop_floor == NONE64 {
             st.ok = false;
@@ -1763,6 +1928,13 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
             if lin_of(inout ck, st.scope, ex_type(in ck, ex.x)) != LIN_NO {
                 st.ok = false;
             }
+        }
+        // The loop-local linear bindings the jump would drop (E0302).
+        exhaust_jump(inout ck, inout st, st.loop_floor, ex.start, ex.end);
+        if k == E_BREAK {
+            leave_loop(inout ck, inout st);
+        } else {
+            back_edge(inout ck, inout st, ex.start, ex.end);
         }
     } else if k == E_ASSIGN || k == E_ARRAY_WRITE {
         walk(inout ck, inout st, ex.z, true);
@@ -1892,6 +2064,10 @@ pub fn linear_proof(
         in_handler: false,
         ok: true,
         loop_floor: NONE64,
+        loop_entry: ChunkSeq::new[Bound](),
+        loop_exit: ChunkSeq::new[Bound](),
+        loop_exited: false,
+        branch_floor: 0,
         ops: ops,
         args: 0,
         branches: 0
