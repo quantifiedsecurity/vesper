@@ -270,6 +270,25 @@ fn missing_cli_corpus_root_fails() {
     corpus(&dir);
 }
 
+#[cfg(windows)]
+fn normalize_host_stderr(stderr: Vec<u8>) -> Vec<u8> {
+    String::from_utf8(stderr)
+        .map(|s| {
+            s.replace('\\', "/")
+                .replace(
+                    "The system cannot find the path specified. (os error 3)",
+                    "No such file or directory (os error 2)",
+                )
+                .into_bytes()
+        })
+        .unwrap_or_else(|e| e.into_bytes())
+}
+
+#[cfg(not(windows))]
+fn normalize_host_stderr(stderr: Vec<u8>) -> Vec<u8> {
+    stderr
+}
+
 fn reference(exe: &Path, args: &[String], cwd: &Path) -> Answer {
     let out = Command::new(exe)
         .args(args)
@@ -279,7 +298,7 @@ fn reference(exe: &Path, args: &[String], cwd: &Path) -> Answer {
     Answer {
         code: out.status.code().map_or(u64::MAX, |c| c as u64),
         stdout: out.stdout,
-        stderr: out.stderr,
+        stderr: normalize_host_stderr(out.stderr),
     }
 }
 
