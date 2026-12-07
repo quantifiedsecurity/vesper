@@ -55,6 +55,8 @@ def load_policy(ctx: TaskContext, root: str, on_error = _error) -> dict:
             on_error(ctx, "invalid paths for " + name)
     if not _path_patterns(policy.get("shared_paths")):
         on_error(ctx, "invalid shared paths")
+    if not _path_patterns(policy.get("host_independent_paths", [])):
+        on_error(ctx, "invalid host-independent paths")
     records = policy.get("deferred_targets")
     if type(records) != "list" or not records:
         on_error(ctx, "policy needs an explicit deferred-target catalog")
@@ -191,6 +193,16 @@ def _docs_only(paths: list[str]) -> bool:
         for path in paths
     ])
 
+def _host_independent(paths: list[str], policy: dict) -> bool:
+    # Nothing the macOS and Windows jobs build or run reads these paths:
+    # documentation, plus the policy's host-independent paths (Lean sources
+    # and CI task code that only the Linux checks use).
+    patterns = policy.get("host_independent_paths", [])
+    return len(paths) > 0 and all([
+        _docs_only([path]) or any([_matches(path, pattern) for pattern in patterns])
+        for path in paths
+    ])
+
 def _git(ctx: TaskContext, root: str, argv: list[str]):
     return command(ctx, "git", argv, root).stdout("piped").stderr("piped").spawn().wait_with_output()
 
@@ -282,9 +294,9 @@ def _verify_workflow_checkout(ctx: TaskContext) -> int:
     _verify_dispatch(ctx, root, head, requested)
     return 0
 
-def _native(ctx: TaskContext, root: str) -> str:
-    # A dispatched pull request that changes only documentation runs no
-    # macOS or Windows job: they report as skipped, and `Platform validation
+def _native(ctx: TaskContext, root: str, policy: dict) -> str:
+    # A dispatched pull request that changes only documentation or other
+    # host-independent paths runs no macOS or Windows job: they report as skipped, and `Platform validation
     # complete` accepts that. The checkout is GitHub's test merge, so its
     # first parent is main and the merge's own diff is the pull request's.
     if not ctx.std.env.var("PULL_REQUEST") or not _commit(ctx, root, "HEAD^2"):
@@ -292,7 +304,7 @@ def _native(ctx: TaskContext, root: str) -> str:
     diff = _git(ctx, root, ["diff", "--name-only", "--no-renames", "-z", "HEAD^1", "HEAD", "--"])
     if not diff.status.success:
         return "all"
-    return "none" if _docs_only([path for path in diff.stdout.split("\x00") if path]) else "all"
+    return "none" if _host_independent([path for path in diff.stdout.split("\x00") if path], policy) else "all"
 
 def _run_workflow(ctx: TaskContext) -> int:
     root = ctx.std.env.var("PLATFORM_WORKSPACE") or ctx.std.env.aspect_root_dir()
@@ -302,7 +314,7 @@ def _run_workflow(ctx: TaskContext) -> int:
     if not directory or not output:
         _error(ctx, "RUNNER_TEMP and GITHUB_OUTPUT are required")
     plan = _make_plan(ctx, root, ctx.std.env.var("REQUESTED_PROFILE") or "pr", ctx.std.env.var("BASE_SHA") or "", head)
-    plan["native"] = _native(ctx, root)
+    plan["native"] = _native(ctx, root, load_policy(ctx, root))
     _publish(ctx, plan, directory + "/platform-plan.json", output)
     return 0
 
@@ -380,6 +392,19 @@ def _test_policy(ctx: TaskContext) -> int:
     ]:
         if _docs_only(paths) != expected:
             fail("Unexpected documentation-only verdict for %r" % paths)
+    for paths, expected in [
+        (["lean/NewProof.lean", "docs/design.md"], True),
+        (["tools/lean4lean42/Main.lean", "buildbuddy.yaml", ".aspect/logos-ci.axl"], True),
+        (["crates/vesper-fiber-abi/BUILD.bazel", "tools/bazel/defs.bzl"], True),
+        (["lean/NewProof.lean", "src/main.rs"], False),
+        (["crates/vesper-pulse/src/lib.rs"], False),
+        (["website/wasm/src/lib.rs"], False),
+        (["Cargo.toml"], False),
+        ([".github/workflows/platforms.yml"], False),
+        ([], False),
+    ]:
+        if _host_independent(paths, policy) != expected:
+            fail("Unexpected host-independent verdict for %r" % paths)
     if _rust_cases("fn helper() {}\n#[ test ]\n#[cfg(unix)]\nfn real_case() {}") != {"real_case": True}:
         fail("Only the attributed Rust function should be selected")
     print("Passed the platform selector policy and %d catalog records" % len(policy["deferred_targets"]))

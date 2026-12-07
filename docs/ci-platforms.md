@@ -160,10 +160,13 @@ finished (#1321). To keep pull requests within the limit:
   from push to the last BuildBuddy status, against 7 for the acceptance
   check, November 2026). A BuildBuddy check that fails later leaves that run
   going, and the next push cancels it. A pull request that changes only
-  documentation (`docs/` and top-level Markdown files) skips the macOS,
-  Windows and codegen swap jobs: the plan sets its `native` output to
-  `none`, the jobs report as skipped, and `Platform validation complete`
-  accepts that. The run tests `refs/pull/<n>/merge`,
+  documentation (`docs/` and top-level Markdown files) or paths in
+  `host_independent_paths` of `scripts/ci/platform_test_profiles.json` (Lean
+  sources, Bazel build files and CI task code that only the Linux checks
+  read) skips the macOS, Windows and codegen swap jobs: the plan sets its
+  `native` output to `none`, the jobs report as skipped, and `Platform
+  validation complete` accepts that, so the CI gate does not wait for them.
+  Add a path to that list only when no macOS or Windows job builds or runs it. The run tests `refs/pull/<n>/merge`,
   as pull request runs did, and reports both required checks on the head
   commit; until then they show as expected and the pull request cannot
   merge. A new push starts over when its own acceptance check goes green. To
