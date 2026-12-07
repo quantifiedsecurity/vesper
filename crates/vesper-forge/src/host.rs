@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{ForgeError, IdentityKind, SpliceFault};
+#[cfg(any(test, not(vesper_port)))]
+use crate::error::SpliceFault;
+use crate::error::{ForgeError, IdentityKind};
 use crate::identity::{
     BinderId, Counter, ExpansionId, IdentityLimits, ScopeId, ScopeSet, SessionId, SpliceHandle,
     Symbol,
@@ -204,7 +206,19 @@ impl HygieneHost {
     }
 
     /// Checks that a scope was minted by this host.
+    #[cfg(vesper_port)]
     pub fn validate_scope(&self, s: ScopeId) -> Result<(), ForgeError> {
+        crate::port::host_validate_scope(s, self.session, self.scopes.next_value())
+    }
+
+    /// Checks that a scope was minted by this host.
+    #[cfg(not(vesper_port))]
+    pub fn validate_scope(&self, s: ScopeId) -> Result<(), ForgeError> {
+        self.validate_scope_rust(s)
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    fn validate_scope_rust(&self, s: ScopeId) -> Result<(), ForgeError> {
         if s.session != self.session {
             return Err(ForgeError::ForeignScope(s));
         }
@@ -215,9 +229,44 @@ impl HygieneHost {
     }
 
     /// Checks every host-owned identity carried by a token.
+    #[cfg(vesper_port)]
     pub fn validate_token(&self, t: &HostToken) -> Result<(), ForgeError> {
         for s in t.scopes.iter() {
             self.validate_scope(s)?;
+        }
+        let (pkg_known, exp_status) = match t.origin {
+            Origin::Source { package } => (self.registry.package(package).is_some(), 0),
+            Origin::Expansion(x) => {
+                let status = match self.expansion_state.get(&x.index) {
+                    None => crate::port::EXP_STATUS_MISSING,
+                    Some(st) => match st.status {
+                        ExpansionStatus::Open => crate::port::EXP_STATUS_OPEN,
+                        ExpansionStatus::Finished => crate::port::EXP_STATUS_FINISHED,
+                        ExpansionStatus::Failed => crate::port::EXP_STATUS_FAILED,
+                    },
+                };
+                (false, status)
+            }
+        };
+        crate::port::host_validate_token_tail(
+            t,
+            self.symbols.len(),
+            pkg_known,
+            self.session,
+            exp_status,
+        )
+    }
+
+    /// Checks every host-owned identity carried by a token.
+    #[cfg(not(vesper_port))]
+    pub fn validate_token(&self, t: &HostToken) -> Result<(), ForgeError> {
+        self.validate_token_rust(t)
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    fn validate_token_rust(&self, t: &HostToken) -> Result<(), ForgeError> {
+        for s in t.scopes.iter() {
+            self.validate_scope_rust(s)?;
         }
         if t.text.0 as usize >= self.symbols.len() {
             return Err(ForgeError::ForgedSymbol(t.text.0));
@@ -545,7 +594,28 @@ impl HygieneHost {
         Ok(out)
     }
 
+    #[cfg(vesper_port)]
     fn lookup_splice(&self, id: ExpansionId, h: SpliceHandle) -> Result<&[HostToken], ForgeError> {
+        let exp_exists = self.expansion_state.contains_key(&h.expansion.index);
+        let nonce_exists = self
+            .expansion_state
+            .get(&id.index)
+            .is_some_and(|st| st.arena.contains_key(&h.nonce));
+        crate::port::host_check_splice(id, h, self.session, exp_exists, nonce_exists)?;
+        Ok(self.expansion_state[&id.index].arena[&h.nonce].as_slice())
+    }
+
+    #[cfg(not(vesper_port))]
+    fn lookup_splice(&self, id: ExpansionId, h: SpliceHandle) -> Result<&[HostToken], ForgeError> {
+        self.lookup_splice_rust(id, h)
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    fn lookup_splice_rust(
+        &self,
+        id: ExpansionId,
+        h: SpliceHandle,
+    ) -> Result<&[HostToken], ForgeError> {
         if h.session != self.session || h.expansion.session != self.session {
             return Err(ForgeError::Splice {
                 fault: SpliceFault::Foreign,
@@ -600,4 +670,221 @@ pub(crate) fn check_delimiters(tokens: &[HostToken], max_depth: usize) -> Result
         });
     }
     Ok(())
+}
+
+#[cfg(all(test, vesper_port))]
+mod port_tests {
+    use super::*;
+    use crate::registry::{DefInfo, PackageInfo, Visibility};
+    use crate::token::TokenKind;
+    use std::collections::BTreeSet;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    fn sample_host() -> (HygieneHost, PackageId, Expansion, ExpansionId, ScopeId) {
+        let mut reg = DefinitionRegistry::new();
+        let pkg = PackageId(1);
+        reg.add_package(PackageInfo {
+            id: pkg,
+            name: "app".into(),
+            dependencies: BTreeSet::new(),
+        })
+        .expect("add package");
+        let macro_def = DefId {
+            package: pkg,
+            item: 0,
+        };
+        reg.add_definition(DefInfo {
+            id: macro_def,
+            path: "m".into(),
+            kind: DefKind::Macro,
+            visibility: Visibility::Public,
+        })
+        .expect("add def");
+        let mut host = HygieneHost::new(SessionId(7), reg);
+        let mod_scope = host.module_scope(pkg).expect("module scope");
+        let arg = host.lex_source(pkg, "x").expect("lex");
+        let exp_open = host
+            .begin_expansion(macro_def, InvocationSite::Source(pkg), vec![arg.clone()])
+            .expect("begin open");
+        let exp_finished = host
+            .begin_expansion(macro_def, InvocationSite::Source(pkg), vec![arg])
+            .expect("begin finished");
+        host.finish_generated(exp_finished.id, Vec::new())
+            .expect("finish");
+        (host, pkg, exp_open, exp_finished.id, mod_scope)
+    }
+
+    #[test]
+    fn validate_scope_matches_rust() {
+        let (host, _, _, _, valid_scope) = sample_host();
+        let cases = [
+            valid_scope,
+            ScopeId {
+                session: SessionId(7),
+                index: 99,
+            },
+            ScopeId {
+                session: SessionId(8),
+                index: valid_scope.index,
+            },
+        ];
+        for s in cases {
+            assert_eq!(host.validate_scope(s), host.validate_scope_rust(s));
+        }
+    }
+
+    #[test]
+    fn validate_token_matches_rust() {
+        let (host, pkg, exp_open, exp_finished, valid_scope) = sample_host();
+        let sym_ok = Symbol(0);
+        let sym_bad = Symbol(999);
+        let scopes_ok = ScopeSet::single(valid_scope);
+        let mut scopes_forged = ScopeSet::single(valid_scope);
+        scopes_forged.insert(ScopeId {
+            session: SessionId(7),
+            index: 99,
+        });
+        let origins = [
+            Origin::Source { package: pkg },
+            Origin::Source {
+                package: PackageId(99),
+            },
+            Origin::Expansion(exp_finished),
+            Origin::Expansion(exp_open.id),
+            Origin::Expansion(ExpansionId {
+                session: SessionId(7),
+                index: 99,
+            }),
+            Origin::Expansion(ExpansionId {
+                session: SessionId(9),
+                index: exp_finished.index,
+            }),
+        ];
+        for scopes in [&scopes_ok, &scopes_forged] {
+            for sym in [sym_ok, sym_bad] {
+                for origin in origins {
+                    let tok = HostToken {
+                        kind: TokenKind::Ident,
+                        text: sym,
+                        scopes: scopes.clone(),
+                        origin,
+                        claimed_def: None,
+                        reported_span: None,
+                    };
+                    assert_eq!(host.validate_token(&tok), host.validate_token_rust(&tok));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lookup_splice_matches_rust() {
+        let (host, _, exp_open, exp_finished, _) = sample_host();
+        let valid_handle = exp_open.splices[0];
+        let handles = [
+            valid_handle,
+            SpliceHandle {
+                session: SessionId(99),
+                ..valid_handle
+            },
+            SpliceHandle {
+                expansion: ExpansionId {
+                    session: SessionId(99),
+                    index: exp_open.id.index,
+                },
+                ..valid_handle
+            },
+            SpliceHandle {
+                expansion: exp_finished,
+                ..valid_handle
+            },
+            SpliceHandle {
+                expansion: ExpansionId {
+                    session: SessionId(7),
+                    index: 999,
+                },
+                ..valid_handle
+            },
+            SpliceHandle {
+                nonce: 999,
+                ..valid_handle
+            },
+        ];
+        for h in handles {
+            assert_eq!(
+                host.lookup_splice(exp_open.id, h),
+                host.lookup_splice_rust(exp_open.id, h)
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA speed benchmark"]
+    fn host_validate_and_splice_speed() {
+        let (host, _pkg, exp_open, exp_finished, valid_scope) = sample_host();
+        let valid_tok = HostToken {
+            kind: TokenKind::Ident,
+            text: Symbol(0),
+            scopes: ScopeSet::single(valid_scope),
+            origin: Origin::Expansion(exp_finished),
+            claimed_def: None,
+            reported_span: None,
+        };
+        let bad_tok = HostToken {
+            kind: TokenKind::Ident,
+            text: Symbol(0),
+            scopes: ScopeSet::single(valid_scope),
+            origin: Origin::Source {
+                package: PackageId(99),
+            },
+            claimed_def: None,
+            reported_span: None,
+        };
+        let h_ok = exp_open.splices[0];
+        let h_stale = SpliceHandle {
+            expansion: exp_finished,
+            ..h_ok
+        };
+        const ITERS: usize = 50_000;
+        let run_rust = || {
+            let mut ok = 0u64;
+            for _ in 0..ITERS {
+                ok += u64::from(host.validate_token_rust(&valid_tok).is_ok());
+                ok += u64::from(host.validate_token_rust(&bad_tok).is_err());
+                ok += u64::from(host.lookup_splice_rust(exp_open.id, h_ok).is_ok());
+                ok += u64::from(host.lookup_splice_rust(exp_open.id, h_stale).is_err());
+            }
+            ok
+        };
+        let run_vesper = || {
+            let mut ok = 0u64;
+            for _ in 0..ITERS {
+                ok += u64::from(host.validate_token(&valid_tok).is_ok());
+                ok += u64::from(host.validate_token(&bad_tok).is_err());
+                ok += u64::from(host.lookup_splice(exp_open.id, h_ok).is_ok());
+                ok += u64::from(host.lookup_splice(exp_open.id, h_stale).is_err());
+            }
+            ok
+        };
+        assert_eq!(run_rust(), run_vesper());
+        let t0 = Instant::now();
+        black_box(run_rust());
+        let r0 = t0.elapsed();
+        let t1 = Instant::now();
+        black_box(run_vesper());
+        let v0 = t1.elapsed();
+        let t2 = Instant::now();
+        black_box(run_vesper());
+        let v1 = t2.elapsed();
+        let t3 = Instant::now();
+        black_box(run_rust());
+        let r1 = t3.elapsed();
+        let rust_s = (r0 + r1).as_secs_f64();
+        let vesper_s = (v0 + v1).as_secs_f64();
+        println!(
+            "ABBA host_validate_and_splice: rust={rust_s:.6}s vesper={vesper_s:.6}s ratio={:.3}x",
+            vesper_s / rust_s
+        );
+    }
 }

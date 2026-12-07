@@ -191,6 +191,11 @@ impl Counter {
     }
 
     #[cfg(vesper_port)]
+    pub(crate) fn next_value(&self) -> u32 {
+        self.next
+    }
+
+    #[cfg(vesper_port)]
     pub(crate) fn mint(&mut self) -> Result<u32, ForgeError> {
         let Some(id) = crate::port::counter_mint(self.next, self.limit) else {
             return Err(ForgeError::IdentityExhausted {
@@ -222,7 +227,7 @@ impl Counter {
         Ok(id)
     }
 
-    #[cfg(vesper_port)]
+    #[cfg(all(test, vesper_port))]
     pub(crate) fn minted(&self, index: u32) -> bool {
         crate::port::counter_minted(index, self.next)
     }

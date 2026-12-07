@@ -10,9 +10,9 @@
 
 use std::collections::BTreeSet;
 
-use crate::error::{ForgeError, IdentityKind};
+use crate::error::{ForgeError, IdentityKind, SpliceFault};
 use crate::host::HygieneHost;
-use crate::identity::{BinderId, ScopeId, ScopeSet, Symbol};
+use crate::identity::{BinderId, ExpansionId, ScopeId, ScopeSet, SessionId, SpliceHandle, Symbol};
 use crate::registry::{DefId, DefKind, PackageId, Visibility};
 use crate::resolve::{BinderInfo, EmittedOperation, OperationKind, Resolution, ResolvedRef};
 use crate::syntax::{Path, Term};
@@ -836,6 +836,7 @@ pub(crate) fn counter_mint(next: u32, limit: u32) -> Option<u32> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn counter_minted(index: u32, next: u32) -> bool {
     binding::fg_counter_minted(u64::from(index), u64::from(next))
 }
@@ -881,4 +882,110 @@ pub(crate) fn registry_claim_error_code(err: &ForgeError) -> u64 {
 
 pub(crate) fn registry_claim_matches_printed(printed_matches: bool) -> bool {
     binding::fg_registry_claim_valid(CODE_OK, printed_matches) == CODE_OK
+}
+
+const HOST_FOREIGN_SCOPE: u64 = 1;
+const HOST_FORGED_SCOPE: u64 = 2;
+
+const TOKEN_FORGED_SYMBOL: u64 = 1;
+const TOKEN_UNKNOWN_PACKAGE: u64 = 2;
+const TOKEN_FOREIGN_EXPANSION: u64 = 3;
+const TOKEN_UNKNOWN_EXPANSION: u64 = 4;
+
+pub(crate) const EXP_STATUS_MISSING: u64 = 0;
+pub(crate) const EXP_STATUS_OPEN: u64 = 1;
+pub(crate) const EXP_STATUS_FINISHED: u64 = 2;
+pub(crate) const EXP_STATUS_FAILED: u64 = 3;
+
+const SPLICE_FOREIGN: u64 = 1;
+const SPLICE_STALE: u64 = 2;
+
+pub(crate) fn host_validate_scope(
+    s: ScopeId,
+    host_session: SessionId,
+    minted_next: u32,
+) -> Result<(), ForgeError> {
+    let code = binding::fg_host_validate_scope(
+        s.session.0,
+        u64::from(s.index),
+        host_session.0,
+        u64::from(minted_next),
+    );
+    match code {
+        CODE_OK => Ok(()),
+        HOST_FOREIGN_SCOPE => Err(ForgeError::ForeignScope(s)),
+        HOST_FORGED_SCOPE => Err(ForgeError::ForgedScope(s)),
+        _ => Err(ForgeError::ForgedScope(s)),
+    }
+}
+
+pub(crate) fn host_validate_token_tail(
+    t: &HostToken,
+    symbols_len: usize,
+    pkg_known: bool,
+    host_session: SessionId,
+    exp_status: u64,
+) -> Result<(), ForgeError> {
+    let (origin_is_exp, exp_id, exp_session, pkg) = match t.origin {
+        Origin::Source { package } => (
+            false,
+            ExpansionId {
+                session: host_session,
+                index: 0,
+            },
+            0,
+            package,
+        ),
+        Origin::Expansion(x) => (true, x, x.session.0, PackageId(0)),
+    };
+    let code = binding::fg_host_validate_token_tail(
+        u64::from(t.text.0),
+        symbols_len as u64,
+        origin_is_exp,
+        pkg_known,
+        exp_session,
+        host_session.0,
+        exp_status,
+    );
+    match code {
+        CODE_OK => Ok(()),
+        TOKEN_FORGED_SYMBOL => Err(ForgeError::ForgedSymbol(t.text.0)),
+        TOKEN_UNKNOWN_PACKAGE => Err(ForgeError::UnknownPackage(pkg)),
+        TOKEN_FOREIGN_EXPANSION => Err(ForgeError::ForeignExpansion(exp_id)),
+        TOKEN_UNKNOWN_EXPANSION => Err(ForgeError::UnknownExpansion(exp_id)),
+        _ => Err(ForgeError::ExpansionNotFinished(exp_id)),
+    }
+}
+
+pub(crate) fn host_check_splice(
+    id: ExpansionId,
+    h: SpliceHandle,
+    host_session: SessionId,
+    exp_exists: bool,
+    nonce_exists: bool,
+) -> Result<(), ForgeError> {
+    let code = binding::fg_host_check_splice(
+        h.session.0,
+        h.expansion.session.0,
+        u64::from(h.expansion.index),
+        host_session.0,
+        u64::from(id.index),
+        exp_exists,
+        nonce_exists,
+    );
+    match code {
+        CODE_OK => Ok(()),
+        SPLICE_FOREIGN => Err(ForgeError::Splice {
+            fault: SpliceFault::Foreign,
+            handle: h,
+        }),
+        SPLICE_STALE => Err(ForgeError::Splice {
+            fault: SpliceFault::Stale,
+            handle: h,
+        }),
+        _ => Err(ForgeError::Splice {
+            fault: SpliceFault::Forged,
+            handle: h,
+        }),
+    }
 }
