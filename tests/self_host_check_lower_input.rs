@@ -379,3 +379,91 @@ fn main() -> u64 {
     assert!(checked.world.element_views.is_empty());
     assert_eq!(check.words(shared.as_bytes()), vec![PRODUCED, 0]);
 }
+
+#[test]
+fn lean_lower_input_matches_rust() {
+    std::thread::Builder::new()
+        .stack_size(CORPUS_STACK_BYTES)
+        .spawn(lean_lower_differential)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn decode_calls_from_lean_words(
+    lean_words: &[u64],
+    tail_offset: usize,
+) -> BTreeMap<(usize, usize), BTreeMap<String, vesper::ast::Type>> {
+    let mut r = check_words::Words::new(&lean_words[1..]);
+    let n = r.count();
+    let names: Vec<String> = (0..n).map(|_| r.text()).collect();
+    let k = r.count();
+    let mut types = Vec::with_capacity(k);
+    for _ in 0..k {
+        let t = check_words::read_type(&mut r, &names, &types);
+        types.push(t);
+    }
+    let mut tail = check_words::Words::new(&lean_words[tail_offset..]);
+    let call_count = tail.count();
+    let mut calls = BTreeMap::new();
+    for _ in 0..call_count {
+        let a = tail.next() as usize;
+        let b = tail.next() as usize;
+        let var_count = tail.count();
+        let mut vars = BTreeMap::new();
+        for _ in 0..var_count {
+            let name_id = tail.next() as usize;
+            let type_id = tail.next() as usize;
+            vars.insert(names[name_id].clone(), types[type_id].clone());
+        }
+        calls.insert((a, b), vars);
+    }
+    assert!(tail.done(), "trailing words after calls section");
+    calls
+}
+
+/// Fewest corpus files the unsampled Lean lowering differential must check.
+const MIN_LEAN_CHECKED_FILES: usize = 100;
+
+fn lean_lower_differential() {
+    let _quiet = quiet_panics();
+    let lower_entry = input_package().entry("lower_input_words", true);
+    let lean_entry = input_package().entry("lean_lower_input_words", true);
+    let mut checked_count = 0usize;
+    for path in corpus_paths() {
+        let Some((name, source, world)) = checked_file(&path) else {
+            continue;
+        };
+        let lower_words = lower_entry.words(source.as_bytes());
+        if lower_words.first() != Some(&PRODUCED) {
+            continue;
+        }
+        let lean_words = lean_entry.words(source.as_bytes());
+        assert_eq!(
+            lean_words.first(),
+            Some(&PRODUCED),
+            "lean_lower_input_words declined where lower_input_words succeeded on {name}"
+        );
+        assert!(
+            lean_words.len() > lower_words.len()
+                && lean_words[..lower_words.len()] == lower_words[..],
+            "lean_lower_input_words prefix differs from lower_input_words on {name}"
+        );
+        let got_calls = decode_calls_from_lean_words(&lean_words, lower_words.len());
+        let rust_calls: BTreeMap<(usize, usize), BTreeMap<String, vesper::ast::Type>> =
+            world.calls.iter().map(|(k, v)| (k, v.clone())).collect();
+        assert_eq!(
+            got_calls, rust_calls,
+            "lean_lower_input_words calls differ from Rust world.calls on {name}"
+        );
+        checked_count += 1;
+    }
+    eprintln!("lean_lower_input_matches_rust: {checked_count} corpus files matched (0 diffs)");
+    // The floor is for the whole corpus; BUILD.bazel samples every fourth file.
+    if !sampled() {
+        assert!(
+            checked_count >= MIN_LEAN_CHECKED_FILES,
+            "expected >= {MIN_LEAN_CHECKED_FILES} corpus files checked, got {checked_count}"
+        );
+    }
+}

@@ -581,7 +581,7 @@ fn read_row(r: &mut Words, names: &[String], types: &[Type]) -> Effects {
 }
 
 /// Reads one type of the result's type table (its parts are earlier).
-fn read_type(r: &mut Words, names: &[String], types: &[Type]) -> Type {
+pub fn read_type(r: &mut Words, names: &[String], types: &[Type]) -> Type {
     let name = |i: u64| names.get(i as usize).cloned().unwrap_or_default();
     let ty = |i: u64| types.get(i as usize).cloned().unwrap_or(Type::Infer);
     match r.next() {
