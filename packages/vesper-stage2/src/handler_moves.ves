@@ -1,0 +1,443 @@
+// The places a handler's expression moves out of the enclosing function
+// (`Checker::moves`, src/check.rs `check_expr`): the owned, non-copy places
+// that exist before the `handle` and are consumed inside its body or clauses.
+// Rust records them from the borrow checker's moved set; Stage 2 finds them
+// by walking each handler for the by-value uses the checker counts as moves:
+// a call argument for a `sink` parameter or a constructor, a struct, tuple or
+// `let` initializer, an assigned, returned, broken or tail value. A place
+// assigned again afterwards is not moved. The moves are stored in the
+// handler's `xs` range as (root symbol, path id) pairs, sorted by root name
+// as the checker's binding map lists them.
+use @vesper/check-data::input::{Ctx};
+use @vesper/check-data::types::{TyMode, TyPass};
+use @vesper/check-data::util::{add, inc, n32, w};
+use @vesper/check-data::world::{Bounds, bounds_new, mode_of};
+use @vesper/place-ir::codes::{Pat};
+use @vesper/place-ir-lower::ast::{Ast, Ex, FnR, PathR};
+use self::facts::{children};
+use self::linear::{callee_params, inherent_function_name, is_constructor};
+
+const NONE32: u32 = 4294967295;
+const NONE64: u64 = 18446744073709551615;
+const X_NAME: u8 = 2;
+const X_TUPLE: u8 = 3;
+const X_STRUCT: u8 = 4;
+const X_FIELD: u8 = 5;
+const X_ASSIGN: u8 = 9;
+const X_BLOCK: u8 = 10;
+const X_CALL: u8 = 11;
+const X_TRY: u8 = 12;
+const X_IF: u8 = 13;
+const X_MATCH: u8 = 14;
+const X_FOR: u8 = 16;
+const X_BREAK: u8 = 18;
+const X_RETURN: u8 = 20;
+const X_CLOSURE: u8 = 21;
+const X_HANDLE: u8 = 22;
+const STATEMENT_WORDS: u64 = 3;
+const STATEMENT_PATTERN: u64 = 1;
+const STATEMENT_VALUE: u64 = 2;
+const PAIR_WORDS: u64 = 2;
+const HALF_WORD_BITS: u32 = 32;
+const HALF_WORD_MASK: u64 = 4294967295;
+const EXPR_DEPTH_LIMIT: u64 = 512;
+
+// One moved place: a root and its field path (`fields[start..start + len]`).
+copy struct Moved {
+    root: u32,
+    start: u64,
+    len: u64,
+    live: bool,
+}
+
+struct Walk {
+    // Names bound inside the handler; its own places never leave it.
+    inner: ChunkSeq[u32],
+    moved: ChunkSeq[Moved],
+    fields: ChunkSeq[u32],
+    bounds: Bounds,
+}
+
+// The root and field path of place expression `id`, or NONE32.
+fn place_of(in a: Ast, id: u64, inout path: ChunkSeq[u32]) -> u32 {
+    let mut reversed = ChunkSeq::new[u32]();
+    let mut at = id;
+    loop {
+        let e = a.ex(at);
+        if e.kind == X_FIELD {
+            reversed.push(n32(e.b));
+            at = e.a;
+        } else if e.kind == X_NAME {
+            let mut i = reversed.len();
+            while i != 0 {
+                i = wrapping_sub(i, 1);
+                path.push(reversed.try_get(i).unwrap_or(0));
+            }
+            return n32(e.a);
+        } else {
+            return NONE32;
+        }
+    }
+}
+
+fn moved_at(in walk: Walk, i: u64) -> Moved {
+    walk.moved.try_get(i).unwrap_or(Moved { root: NONE32, start: 0, len: 0, live: false })
+}
+
+fn is_inner(in walk: Walk, root: u32) -> bool {
+    for i in 0..walk.inner.len() {
+        if walk.inner.try_get(i) == Option::Some(root) {
+            return true;
+        }
+    }
+    false
+}
+
+fn same_path(in walk: Walk, m: Moved, in path: ChunkSeq[u32]) -> bool {
+    if m.len != path.len() {
+        return false;
+    }
+    for i in 0..m.len {
+        if walk.fields.try_get(add(m.start, i)) != path.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether `path` is `m`'s path or lies under it.
+fn path_within(in walk: Walk, m: Moved, in path: ChunkSeq[u32]) -> bool {
+    if m.len > path.len() {
+        return false;
+    }
+    for i in 0..m.len {
+        if walk.fields.try_get(add(m.start, i)) != path.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn note_move(inout c: Ctx, in a: Ast, inout walk: Walk, id: u64) {
+    let mut path = ChunkSeq::new[u32]();
+    let root = place_of(in a, id, inout path);
+    if root == NONE32 || is_inner(in walk, root) || a.fn_index(root) != NONE64 {
+        return;
+    }
+    let e = a.ex(id);
+    let ty = c.world.expr_type(e.s0, e.s1);
+    if ty == NONE32 {
+        return;
+    }
+    if mode_of(inout c.types, in c.names, in c.world, ty, in walk.bounds) == TyMode::Copy {
+        return;
+    }
+    for i in 0..walk.moved.len() {
+        let m = moved_at(in walk, i);
+        if m.live && m.root == root && same_path(in walk, m, in path) {
+            return;
+        }
+    }
+    let start = walk.fields.len();
+    walk.fields.extend(in path.as_slice());
+    walk.moved.push(Moved { root: root, start: start, len: path.len(), live: true });
+}
+
+// Assigning a place gives it a value again.
+fn note_assign(in a: Ast, inout walk: Walk, id: u64) {
+    let mut path = ChunkSeq::new[u32]();
+    let root = place_of(in a, id, inout path);
+    if root == NONE32 {
+        return;
+    }
+    for i in 0..walk.moved.len() {
+        let m = moved_at(in walk, i);
+        if m.live && m.root == root && path_within(in walk, m, in path) {
+            let mut dead = m;
+            dead.live = false;
+            let _ = walk.moved.try_set(i, dead);
+        }
+    }
+}
+
+fn declare(in a: Ast, inout walk: Walk, pid: u64) {
+    if pid == NONE64 {
+        return;
+    }
+    let p = a.pt(pid);
+    if p.kind == Pat::Bind {
+        walk.inner.push(n32(p.a));
+    } else if p.kind == Pat::Tuple {
+        for i in 0..p.n {
+            declare(in a, inout walk, a.px(add(p.b, i)));
+        }
+    } else if p.kind == Pat::Constructor {
+        for i in 0..p.n {
+            declare(in a, inout walk, a.px(add(p.b, inc(wrapping_mul(i, PAIR_WORDS)))));
+        }
+    }
+}
+
+fn walk_value(inout c: Ctx, in a: Ast, inout walk: Walk, id: u64, owned: bool, depth: u64) {
+    if id == NONE64 || depth == EXPR_DEPTH_LIMIT {
+        return;
+    }
+    let e = a.ex(id);
+    let next = inc(depth);
+    if e.kind == X_NAME || e.kind == X_FIELD {
+        if owned {
+            note_move(inout c, in a, inout walk, id);
+        } else if e.kind == X_FIELD {
+            walk_value(inout c, in a, inout walk, e.a, false, next);
+        }
+    } else if e.kind == X_TUPLE {
+        for i in 0..e.n {
+            walk_value(inout c, in a, inout walk, a.x(add(e.a, i)), true, next);
+        }
+    } else if e.kind == X_STRUCT {
+        for i in 0..e.n {
+            let at = add(e.b, inc(wrapping_mul(i, PAIR_WORDS)));
+            walk_value(inout c, in a, inout walk, a.x(at), true, next);
+        }
+    } else if e.kind == X_ASSIGN {
+        walk_value(inout c, in a, inout walk, e.c, true, next);
+        note_assign(in a, inout walk, e.b);
+    } else if e.kind == X_BLOCK {
+        for i in 0..e.n {
+            let at = add(e.a, wrapping_mul(i, STATEMENT_WORDS));
+            let is_let = a.x(at) != 0;
+            let value = a.x(add(at, STATEMENT_VALUE));
+            walk_value(inout c, in a, inout walk, value, is_let, next);
+            if is_let {
+                declare(in a, inout walk, a.x(add(at, STATEMENT_PATTERN)));
+            }
+        }
+        walk_value(inout c, in a, inout walk, e.b, owned, next);
+    } else if e.kind == X_CALL {
+        walk_call(inout c, in a, inout walk, e, next);
+    } else if e.kind == X_TRY {
+        walk_value(inout c, in a, inout walk, e.a, owned, next);
+    } else if e.kind == X_IF {
+        walk_value(inout c, in a, inout walk, e.a, false, next);
+        walk_value(inout c, in a, inout walk, e.b, owned, next);
+        walk_value(inout c, in a, inout walk, e.c, owned, next);
+    } else if e.kind == X_MATCH {
+        walk_value(inout c, in a, inout walk, e.a, false, next);
+        for i in 0..e.n {
+            declare(in a, inout walk, a.match_pattern(e, i));
+            if a.first_match_row(e, i) {
+                walk_value(inout c, in a, inout walk, a.match_body(e, i), owned, next);
+            }
+        }
+    } else if e.kind == X_FOR {
+        declare(in a, inout walk, e.a);
+        walk_value(inout c, in a, inout walk, e.b, false, next);
+        walk_value(inout c, in a, inout walk, e.c, false, next);
+    } else if e.kind == X_BREAK || e.kind == X_RETURN {
+        walk_value(inout c, in a, inout walk, e.a, true, next);
+    } else if e.kind == X_CLOSURE {
+        // A closure's captures are its own moves.
+    } else if e.kind == X_HANDLE {
+        walk_handler(inout c, in a, inout walk, e, owned, next);
+    } else {
+        let mut kids = ChunkSeq::new[u64]();
+        children(in a, e, inout kids);
+        for i in 0..kids.len() {
+            walk_value(inout c, in a, inout walk, kids.try_get(i).unwrap_or(NONE64), false, next);
+        }
+    }
+}
+
+fn walk_call(inout c: Ctx, in a: Ast, inout walk: Walk, e: Ex, depth: u64) {
+    let callee = a.ex(e.a);
+    let mut name = NONE32;
+    let mut receiver = NONE64;
+    if callee.kind == X_NAME {
+        name = n32(callee.a);
+        if is_inner(in walk, name) {
+            name = NONE32;
+        }
+    } else if callee.kind == X_FIELD {
+        name = inherent_function_name(in c, in a, callee);
+        if name != NONE32 {
+            receiver = callee.a;
+        }
+    }
+    let range = if name == NONE32 {
+        NONE64
+    } else {
+        callee_params(in c, in a, name)
+    };
+    let constructs = range == NONE64 && name != NONE32 && is_constructor(in c, name);
+    let param_start = wrapping_shr_u64(range, HALF_WORD_BITS);
+    let param_count = if range == NONE64 {
+        0
+    } else {
+        range & HALF_WORD_MASK
+    };
+    let mut index: u64 = 0;
+    if receiver != NONE64 {
+        let sunk = param_count > 0 && a.param(param_start).pass == TyPass::Sink;
+        walk_value(inout c, in a, inout walk, receiver, sunk, depth);
+        index = 1;
+    } else if name == NONE32 {
+        walk_value(inout c, in a, inout walk, e.a, false, depth);
+    }
+    for j in 0..e.n {
+        let at = add(e.b, wrapping_mul(j, PAIR_WORDS));
+        let value = a.x(inc(at));
+        let owned = if constructs {
+            true
+        } else if index < param_count {
+            a.param(add(param_start, index)).pass == TyPass::Sink
+        } else {
+            wrapping_u8(a.x(at)) == TyPass::Sink
+        };
+        walk_value(inout c, in a, inout walk, value, owned, depth);
+        index = inc(index);
+    }
+}
+
+fn walk_handler(inout c: Ctx, in a: Ast, inout walk: Walk, e: Ex, owned: bool, depth: u64) {
+    let h = match a.hds.try_get(e.a) {
+        Option::Some(v) => v,
+        Option::None => return,
+    };
+    if h.has_state {
+        walk_value(inout c, in a, inout walk, h.state_expr, true, depth);
+        declare(in a, inout walk, h.state_pattern);
+    }
+    walk_value(inout c, in a, inout walk, h.body, owned, depth);
+    for ci in 0..inc(h.op_count) {
+        let cl = match a.cls.try_get(add(h.return_clause, ci)) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        for k in 0..cl.pattern_count {
+            declare(in a, inout walk, a.x(add(cl.pattern_start, k)));
+        }
+        walk_value(inout c, in a, inout walk, cl.body, owned, depth);
+    }
+}
+
+// Whether root `x` sorts before root `y` by name text.
+fn root_before(in c: Ctx, x: u32, y: u32) -> bool {
+    let mut tx = ChunkSeq::new[u8]();
+    let mut ty = ChunkSeq::new[u8]();
+    c.names.write(x, inout tx);
+    c.names.write(y, inout ty);
+    let n = if tx.len() < ty.len() {
+        tx.len()
+    } else {
+        ty.len()
+    };
+    for i in 0..n {
+        let bx = tx.try_get(i).unwrap_or(0);
+        let by = ty.try_get(i).unwrap_or(0);
+        if bx != by {
+            return bx < by;
+        }
+    }
+    tx.len() < ty.len()
+}
+
+fn function_bounds(in a: Ast, f: FnR) -> Bounds {
+    let mut bounds = bounds_new();
+    for i in 0..f.generic_count {
+        let generic = a.generic(add(f.generic_start, i));
+        if !generic.is_row {
+            bounds.set(generic.name, generic.bound);
+        }
+    }
+    bounds
+}
+
+// Fills `Hd.move_start` and `Hd.move_count` of every handler in `a`'s
+// functions.
+pub fn infer_handler_moves(inout a: Ast, inout c: Ctx) {
+    for fi in 0..a.fns.len() {
+        let f = match a.fns.try_get(fi) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        if !f.has_body || f.body == NONE64 {
+            continue;
+        }
+        let mut handlers = ChunkSeq::new[u64]();
+        collect_handlers(in a, f.body, inout handlers, 0);
+        for k in 0..handlers.len() {
+            let id = handlers.try_get(k).unwrap_or(NONE64);
+            let e = a.ex(id);
+            let mut walk = Walk {
+                inner: ChunkSeq::new[u32](),
+                moved: ChunkSeq::new[Moved](),
+                fields: ChunkSeq::new[u32](),
+                bounds: function_bounds(in a, f),
+            };
+            walk_handler(inout c, in a, inout walk, e, true, 0);
+            store_moves(inout a, in c, e.a, in walk);
+        }
+    }
+}
+
+// Every handler expression under `id`, outermost first, in walk order.
+fn collect_handlers(in a: Ast, id: u64, inout r#out: ChunkSeq[u64], depth: u64) {
+    if id == NONE64 || depth == EXPR_DEPTH_LIMIT {
+        return;
+    }
+    let e = a.ex(id);
+    if e.kind == X_HANDLE {
+        r#out.push(id);
+    }
+    let mut kids = ChunkSeq::new[u64]();
+    children(in a, e, inout kids);
+    for i in 0..kids.len() {
+        collect_handlers(in a, kids.try_get(i).unwrap_or(NONE64), inout r#out, inc(depth));
+    }
+}
+
+fn store_moves(inout a: Ast, in c: Ctx, hd: u64, in walk: Walk) {
+    let mut order = ChunkSeq::new[u64]();
+    for i in 0..walk.moved.len() {
+        if moved_at(in walk, i).live {
+            order.push(i);
+        }
+    }
+    // Insertion sort by root name; equal roots keep their order.
+    for i in 1..order.len() {
+        let mut at = i;
+        while at > 0 {
+            let before = moved_at(in walk, order.try_get(wrapping_sub(at, 1)).unwrap_or(0));
+            let here = moved_at(in walk, order.try_get(at).unwrap_or(0));
+            if !root_before(in c, here.root, before.root) {
+                break;
+            }
+            let upper = order.try_get(at).unwrap_or(0);
+            let lower = order.try_get(wrapping_sub(at, 1)).unwrap_or(0);
+            let _ = order.try_set(at, lower);
+            let _ = order.try_set(wrapping_sub(at, 1), upper);
+            at = wrapping_sub(at, 1);
+        }
+    }
+    let start = a.xs.len();
+    for i in 0..order.len() {
+        let m = moved_at(in walk, order.try_get(i).unwrap_or(0));
+        let path_start = a.psyms.len();
+        for j in 0..m.len {
+            a.psyms.push(walk.fields.try_get(add(m.start, j)).unwrap_or(0));
+        }
+        let path_id = a.paths.len();
+        a.paths.push(PathR { a: path_start, n: m.len });
+        a.xs.push(w(m.root));
+        a.xs.push(path_id);
+    }
+    match a.hds.try_get(hd) {
+        Option::Some(h) => {
+            let mut h2 = h;
+            h2.move_start = start;
+            h2.move_count = order.len();
+            let _ = a.hds.try_set(hd, h2);
+        },
+        Option::None => {},
+    }
+}
