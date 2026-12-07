@@ -481,6 +481,22 @@ fn small_sources_match_rust() {
 }
 
 #[test]
+fn break_and_continue_outside_loop_match_rust() {
+    for source in [
+        "fn f() -> i64 { break; 0 }",
+        "fn f() -> i64 { break 1; }",
+        "fn f() -> i64 { continue; 0 }",
+    ] {
+        let ds = rust(source).unwrap();
+        assert!(
+            !ds.is_empty() && ds.iter().all(|d| d.code == "E0213"),
+            "{source}"
+        );
+        assert_eq!(vesper_fields(source), Ok(hybrid_fields(&ds)), "{source}");
+    }
+}
+
+#[test]
 fn shared_slice_loops_borrow_the_iterable() {
     let valid = "fn check(in bytes: Slice[u8], start: u64) -> u64 {
         let mut total: u64 = 0;
