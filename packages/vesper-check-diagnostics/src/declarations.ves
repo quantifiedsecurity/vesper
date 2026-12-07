@@ -5,6 +5,11 @@
 // a world these rules accept.
 
 use @vesper/ast::{AdtNode, Ast, FieldNode, FnNode, ParamNode, VariantNode, list_at, list_len, none};
+use @vesper/check-collect::{name_text};
+use @vesper/check-core-typing::exprs::{Ck};
+use @vesper/check-data::names::{GENERATOR_STATE_FIELD};
+use @vesper/check-data::types::{TyMode};
+use @vesper/check-data::world::{Bounds, bounds_new, mode_of};
 use @vesper-std/arena::{idx_from_raw};
 
 // `FieldNode::modality` of a field with no modality written.
@@ -124,6 +129,236 @@ pub fn maybe_declaration_error(in a: Ast) -> bool {
             param_names.push(param_at(in a, list_at(in a, f.params, p)).name);
         }
         if repeats(in param_names) {
+            return true;
+        }
+    }
+    false
+}
+
+// ----- the rows of those rules ----------------------------------------------
+
+// `NO_ADT` of @vesper/check-data's `World::lookup`, and the missing name.
+const NONE32: u32 = 4294967295;
+// No world function or ADT matched.
+const NO_MATCH: u64 = 18446744073709551615;
+
+// What a declaration row says: `Checker::declarations`'s E0100 for a
+// repeated variant or field, E0105 for a field that relaxes its type's
+// ownership, and `check_function`'s E0100 for a repeated parameter.
+pub const DECL_DUP_VARIANT: u8 = 0;
+pub const DECL_DUP_FIELD: u8 = 1;
+pub const DECL_RELAX: u8 = 2;
+pub const DECL_DUP_PARAM: u8 = 3;
+
+// One diagnostic. `name` is the AST symbol of the field of a `DECL_RELAX`
+// row; `from` is the mode of its type and `to` the modality it claims.
+pub copy struct DeclRow {
+    kind: u8,
+    start: u64,
+    end: u64,
+    name: u32,
+    from: u8,
+    to: u8
+}
+
+fn row(kind: u8, start: u64, end: u64) -> DeclRow {
+    DeclRow { kind: kind, start: start, end: end, name: none(), from: 0, to: 0 }
+}
+
+// Whether a variant of `adt` repeats a name or has a field repeating one or
+// claiming a modality.
+fn adt_may_break(in a: Ast, adt: AdtNode) -> bool {
+    let mut variant_names: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for v in 0..list_len(in a, adt.variants) {
+        let variant = variant_at(in a, list_at(in a, adt.variants, v));
+        variant_names.push(variant.name);
+        let mut field_names: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for f in 0..list_len(in a, variant.fields) {
+            let field = field_at(in a, list_at(in a, variant.fields, f));
+            if field.modality != NO_MODALITY {
+                return true;
+            }
+            field_names.push(field.name);
+        }
+        if repeats(in field_names) {
+            return true;
+        }
+    }
+    repeats(in variant_names)
+}
+
+// Whether `x` sorts before `y` as a `String` does.
+fn text_before(in x: Slice[u8], in y: Slice[u8]) -> bool {
+    for i in 0..x.len() {
+        if i >= y.len() {
+            return false;
+        }
+        let p = x.try_get(i).unwrap_or(0);
+        let q = y.try_get(i).unwrap_or(0);
+        if p != q {
+            return p < q;
+        }
+    }
+    x.len() < y.len()
+}
+
+fn same_bytes(in x: Slice[u8], in y: Slice[u8]) -> bool {
+    if x.len() != y.len() {
+        return false;
+    }
+    for i in 0..x.len() {
+        if x.try_get(i).unwrap_or(0) != y.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn has32(in s: ChunkSeq[u32], v: u32) -> bool {
+    for i in 0..s.len() {
+        if s.try_get(i).unwrap_or(none()) == v {
+            return true;
+        }
+    }
+    false
+}
+
+// The world's ADT named `text`, or `NO_MATCH`.
+fn world_adt_named(in ck: Ck, in text: Slice[u8]) -> u64 {
+    for i in 0..widen_u64(ck.ctx.world.adts.len()) {
+        let adt = ck.ctx.world.adt(wrapping_u32(i));
+        let mut written = ChunkSeq::new[u8]();
+        ck.ctx.names.write(adt.name, inout written);
+        if same_bytes(in written.as_slice(), in text) {
+            return i;
+        }
+    }
+    NO_MATCH
+}
+
+// The rows `Checker::declarations` and the parameter loop of
+// `check_function` write for `a`, in Rust's order (ADTs by name, then
+// effects, then functions by name), or none for a module whose rows this
+// does not follow: an ADT or function of the module the world does not
+// carry the same way, several functions with a repeated parameter, or an
+// affine generator state with a repeated or relaxed field (E0321).
+pub fn declaration_rows(in a: Ast, inout ck: Ck) -> Option[ChunkSeq[DeclRow]] {
+    let mut rows: ChunkSeq[DeclRow] = ChunkSeq::new[DeclRow]();
+    let mut broken: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..a.adts.len() {
+        if adt_may_break(in a, adt_at(in a, i)) {
+            broken.push(i);
+        }
+    }
+    // BTreeMap order: insertion sort of the broken ADTs by name.
+    for b in 1..broken.len() {
+        let mut at = b;
+        for guard in 0..b {
+            if at == 0 {
+                break;
+            }
+            let here = broken.try_get(at).unwrap_or(0);
+            let before = broken.try_get(wrapping_sub(at, 1)).unwrap_or(0);
+            let here_name = name_text(in a, adt_at(in a, here).name);
+            let before_name = name_text(in a, adt_at(in a, before).name);
+            if text_before(in here_name.as_bytes(), in before_name.as_bytes()) {
+                let _ = broken.try_set(at, before);
+                let _ = broken.try_set(wrapping_sub(at, 1), here);
+                at = wrapping_sub(at, 1);
+            } else {
+                break;
+            }
+        }
+    }
+    for o in 0..broken.len() {
+        let adt = adt_at(in a, broken.try_get(o).unwrap_or(0));
+        let adt_name = name_text(in a, adt.name);
+        let found = world_adt_named(in ck, in adt_name.as_bytes());
+        if found == NO_MATCH {
+            return Option::None;
+        }
+        let world_adt = ck.ctx.world.adt(wrapping_u32(found));
+        if widen_u64(world_adt.vn) != list_len(in a, adt.variants) {
+            return Option::None;
+        }
+        let mut bounds = bounds_new();
+        for g in 0..widen_u64(world_adt.gn) {
+            let generic = ck.ctx.world.generic(wrapping_add(widen_u64(world_adt.ga), g));
+            if !generic.row {
+                bounds.set(generic.name, generic.bound);
+            }
+        }
+        let mut variant_names: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for v in 0..list_len(in a, adt.variants) {
+            let variant = variant_at(in a, list_at(in a, adt.variants, v));
+            let world_variant = ck.ctx.world.variant(wrapping_add(widen_u64(world_adt.va), v));
+            if widen_u64(world_variant.fc) != list_len(in a, variant.fields) {
+                return Option::None;
+            }
+            if has32(in variant_names, variant.name) {
+                rows.push(row(DECL_DUP_VARIANT, widen_u64(adt.start), widen_u64(adt.end)));
+            }
+            variant_names.push(variant.name);
+            let mut field_names: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            for f in 0..list_len(in a, variant.fields) {
+                let field = field_at(in a, list_at(in a, variant.fields, f));
+                if has32(in field_names, field.name) {
+                    rows.push(row(DECL_DUP_FIELD, widen_u64(adt.start), widen_u64(adt.end)));
+                }
+                field_names.push(field.name);
+                if field.modality == NO_MODALITY {
+                    continue;
+                }
+                let world_field = ck.ctx.world.field(wrapping_add(widen_u64(world_variant.fa), f));
+                let mode = mode_of(
+                    inout ck.ctx.types,
+                    in ck.ctx.names,
+                    in ck.ctx.world,
+                    world_field.ty,
+                    in bounds
+                );
+                if mode > field.modality {
+                    let mut relaxed = row(DECL_RELAX, widen_u64(adt.start), widen_u64(adt.end));
+                    relaxed.name = field.name;
+                    relaxed.from = mode;
+                    relaxed.to = field.modality;
+                    rows.push(relaxed);
+                }
+            }
+            // `affine_generator`'s E0321 is not written here.
+            if adt.mode == TyMode::Affine && has_generator_state(in a, variant) {
+                return Option::None;
+            }
+        }
+    }
+    let mut broken_fns = 0;
+    for i in 0..a.fns.len() {
+        let f = fn_at(in a, i);
+        let mut param_names: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut found: ChunkSeq[DeclRow] = ChunkSeq::new[DeclRow]();
+        for p in 0..list_len(in a, f.params) {
+            let param = param_at(in a, list_at(in a, f.params, p));
+            if has32(in param_names, param.name) {
+                found.push(row(DECL_DUP_PARAM, widen_u64(param.start), widen_u64(param.end)));
+            }
+            param_names.push(param.name);
+        }
+        if found.len() != 0 {
+            broken_fns = wrapping_add(broken_fns, 1);
+            rows.extend(in found.as_slice());
+        }
+    }
+    if broken_fns > 1 {
+        return Option::None;
+    }
+    Option::Some(rows)
+}
+
+fn has_generator_state(in a: Ast, variant: VariantNode) -> bool {
+    for f in 0..list_len(in a, variant.fields) {
+        let field = field_at(in a, list_at(in a, variant.fields, f));
+        let field_name = name_text(in a, field.name);
+        if same_bytes(in field_name.as_bytes(), in GENERATOR_STATE_FIELD.as_bytes()) {
             return true;
         }
     }

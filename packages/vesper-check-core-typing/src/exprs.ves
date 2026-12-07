@@ -58,6 +58,21 @@ use self::regions::{
 };
 
 const NONE32: u32 = 4294967295;
+// What a `break` or `continue` cannot leave (`ControlFrame` of
+// src/loops/check.rs): a closure or function body, a handled body or a
+// handler clause.
+pub const FLOOR_CLOSURE: u8 = 0;
+pub const FLOOR_BODY: u8 = 1;
+pub const FLOOR_CLAUSE: u8 = 2;
+// What a `return` cannot leave: a function or closure body (it can), a
+// region block or a handler clause.
+pub const BARRIER_FUNCTION: u8 = 0;
+pub const BARRIER_REGION: u8 = 1;
+pub const BARRIER_CLAUSE: u8 = 2;
+// The spellings only the package loader resolves.
+const AT_SIGN: u8 = 64;
+const SELF_PATH: Str = "self::";
+const SUPER_PATH: Str = "super::";
 const NONE64: u64 = 18446744073709551615;
 // Rounds of `check::check`'s inference loop past one per function before
 // it reports E0408.
@@ -548,6 +563,15 @@ pub struct Ck {
     // Loops entered before the innermost handler: a `break` or `continue`
     // that would leave a handler is not ported.
     loop_floor: u64,
+    // What the innermost boundary `loop_floor` stands for (`FLOOR_*`).
+    floor_kind: u8,
+    // Loops entered before the current function or closure: a `break` sees
+    // only the loops past it (`enter_function` starts a new control stack).
+    fn_floor: u64,
+    // The clauses, region bodies and function or closure bodies a `return`
+    // may meet, innermost last (`BARRIER_*`): the first one that is not a
+    // function decides E0213.
+    barriers: ChunkSeq[u8],
     // The function being checked.
     env: ChunkSeq[Bind],
     bounds: Bounds,
@@ -718,6 +742,9 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         view_rewrite: false,
         early_try: false,
         loop_floor: 0,
+        floor_kind: FLOOR_CLOSURE,
+        fn_floor: 0,
+        barriers: ChunkSeq::new[u8](),
         env: ChunkSeq::new[Bind](),
         bounds: bounds_new(),
         ex_types: ChunkSeq::new[u32](),
@@ -1822,11 +1849,16 @@ pub fn expr_expected(inout ck: Ck, e: u32, expected: u32) -> u32 {
     } else if ex.kind == E_CLOSURE {
         closure_expr(inout ck, ex, expected)
     } else if ex.kind == E_CONTINUE {
-        if ck.loops.len() == 0 {
+        if ck.loops.len() <= ck.fn_floor {
             error(inout ck, "E0213 'continue' outside of a loop", ex.start, ex.end);
         } else if ck.loops.len() <= ck.loop_floor {
-            // E0213 leaving a closure or handler: not ported.
-            ck.skip = true;
+            if ck.floor_kind == FLOOR_BODY {
+                error(inout ck, "E0213 'continue' cannot leave a handled body", ex.start, ex.end);
+            } else if ck.floor_kind == FLOOR_CLAUSE {
+                error(inout ck, "E0213 'continue' cannot leave a handler clause", ex.start, ex.end);
+            } else {
+                ck.skip = true;
+            }
         }
         named(inout ck, ck.ctx.world.k.never)
     } else {
@@ -2479,10 +2511,42 @@ fn name_expr(inout ck: Ck, e: u32, ex: Ex, expected: u32) -> u32 {
         error(inout ck, "E0203 constructor requires arguments", ex.start, ex.end);
         return hole;
     }
-    // Qualified paths outside a package and unknown names: the package
-    // loader's diagnostics are lane 6's.
-    ck.skip = true;
+    // Qualified paths outside a package: the package loader's diagnostics
+    // are lane 6's.
+    if package_qualified(in ck, ex.x) {
+        ck.skip = true;
+        return hole;
+    }
+    fail(inout ck, "E0201 unknown name '$e'", w(e), 0, 0, ex.start, ex.end);
     hole
+}
+
+// Whether a name is `self::..`, `super::..` or `@..`: a path only the
+// package loader resolves (`Checker::expr_expected`'s `Name` arm).
+fn package_qualified(in ck: Ck, name: u32) -> bool {
+    let first = ck.ctx.names.byte(name, 0);
+    if first == AT_SIGN {
+        return true;
+    }
+    name_starts(in ck, name, SELF_PATH) || name_starts(in ck, name, SUPER_PATH)
+}
+
+fn name_starts(in ck: Ck, name: u32, prefix: Str) -> bool {
+    let want = prefix.as_bytes();
+    if ck.ctx.names.size(name) < want.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        match want.try_get(i) {
+            Option::Some(expected) => {
+                if ck.ctx.names.byte(name, i) != expected {
+                    return false;
+                }
+            },
+            Option::None => return false,
+        }
+    }
+    true
 }
 
 fn float_name(in ck: Ck, ty: u32) -> bool {
@@ -3950,12 +4014,17 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let outer_result = ck.fn_result;
     let outer_returned = ck.returned;
     let outer_floor = ck.loop_floor;
+    let outer_floor_kind = ck.floor_kind;
+    let outer_fn_floor = ck.fn_floor;
     let outer_handlers = ck.handlers;
     let outer_no_return = ck.no_return;
     ck.no_return = 0;
     ck.fn_result = result;
     ck.returned = NONE32;
     ck.loop_floor = ck.loops.len();
+    ck.floor_kind = FLOOR_CLOSURE;
+    ck.fn_floor = ck.loops.len();
+    ck.barriers.push(BARRIER_FUNCTION);
     ck.handlers = 0;
     let env_mark = ck.env.len();
     for i in 0..w(sig.param_count) {
@@ -3973,6 +4042,9 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     ck.fn_result = outer_result;
     ck.returned = outer_returned;
     ck.loop_floor = outer_floor;
+    ck.floor_kind = outer_floor_kind;
+    ck.fn_floor = outer_fn_floor;
+    ck.barriers.truncate(wrapping_sub(ck.barriers.len(), 1));
     ck.handlers = outer_handlers;
     ck.no_return = outer_no_return;
     ck.handler_caps.truncate(caps_mark);
@@ -4678,6 +4750,22 @@ fn len_of(in text: Str) -> u64 {
 // return. The expression itself is `Never`.
 fn return_expr(inout ck: Ck, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
+    // A clause or region block between the `return` and its function.
+    let barrier = match ck.barriers.try_get(wrapping_sub(ck.barriers.len(), 1)) {
+        Option::Some(kind) => kind,
+        Option::None => BARRIER_FUNCTION,
+    };
+    if barrier == BARRIER_CLAUSE || (barrier == BARRIER_REGION && !ck.verification_region_returns) {
+        if barrier == BARRIER_CLAUSE {
+            error(inout ck, "E0213 'return' cannot leave a handler clause", ex.start, ex.end);
+        } else {
+            error(inout ck, "E0213 'return' cannot leave a region block", ex.start, ex.end);
+        }
+        if ex.y != 0 {
+            let _ = expr(inout ck, ex.x);
+        }
+        return named(inout ck, ck.ctx.world.k.never);
+    }
     if ck.no_return != 0 {
         // Some handled bodies and clauses have no lowered return path.
         ck.skip = true;
@@ -4924,7 +5012,7 @@ fn break_expr(inout ck: Ck, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
     let depth = ck.loops.len();
-    if depth == 0 {
+    if depth <= ck.fn_floor {
         error(inout ck, "E0213 'break' outside of a loop", ex.start, ex.end);
         if ex.y != 0 {
             let _ = expr(inout ck, ex.x);
@@ -4932,9 +5020,25 @@ fn break_expr(inout ck: Ck, ex: Ex) -> u32 {
         return named(inout ck, known.never);
     }
     if depth <= ck.loop_floor {
-        // E0213 leaving a closure or handler: not ported.
-        ck.skip = true;
-        return hole;
+        // A loop of this function encloses the handler: the message names
+        // what the `break` would leave.
+        if ck.floor_kind == FLOOR_BODY {
+            error(
+                inout ck,
+                "E0213 'break' cannot leave a handled body; return a value from the body instead",
+                ex.start,
+                ex.end
+            );
+        } else if ck.floor_kind == FLOOR_CLAUSE {
+            error(inout ck, "E0213 'break' cannot leave a handler clause", ex.start, ex.end);
+        } else {
+            ck.skip = true;
+            return hole;
+        }
+        if ex.y != 0 {
+            let _ = expr(inout ck, ex.x);
+        }
+        return named(inout ck, known.never);
     }
     let index = wrapping_sub(depth, 1);
     let outer = loop_frame(in ck, index);
@@ -6679,6 +6783,9 @@ fn run_body(
     ck.handlers = 0;
     ck.no_return = 0;
     ck.loop_floor = 0;
+    ck.floor_kind = FLOOR_CLOSURE;
+    ck.fn_floor = 0;
+    ck.barriers.truncate(0);
     ck.frames.truncate(0);
     ck.observed.truncate(0);
     ck.handler_obs.truncate(0);

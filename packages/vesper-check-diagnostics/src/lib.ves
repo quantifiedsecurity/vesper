@@ -77,7 +77,10 @@ use self::builtin_prelude::{
     Builtins, DeriveErrors, Injection, ModuleBuiltins, ModuleInjection, builtins_in_module,
     builtins_of, lowered_injection, request_free_items
 };
-use self::declarations::{maybe_declaration_error};
+use self::declarations::{
+    DECL_DUP_FIELD, DECL_DUP_PARAM, DECL_DUP_VARIANT, DECL_RELAX, DeclRow, declaration_rows,
+    maybe_declaration_error
+};
 use self::dyn_lower::{DynStage, ForwardFailure, forward_failures, lower_dyn_module};
 use self::generators::{ShellLowering, lowered_standalone, marked_receivers_supported};
 use self::effects::{isa_profile_nodes, maybe_invalid_rows};
@@ -265,6 +268,11 @@ const REASON_USE: Str = "use-outside-package";
 // A clean world with a declaration rule core typing does not write
 // (declarations.ves).
 const REASON_DECLARATION: Str = "declarations";
+// The declaration rows' codes, and `Mode`'s codes (`TyMode`).
+const CODE_DUPLICATE: Str = "E0100";
+const CODE_RELAX: Str = "E0105";
+const MODE_CODE_COPY: u8 = 0;
+const MODE_CODE_AFFINE: u8 = 1;
 // A clean world naming `Trace` whose rules (E0750-E0754, src/
 // trace_effects) may fire: core typing does not write them (trace.ves
 // decides).
@@ -1580,6 +1588,48 @@ fn report_loan(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     d.rows.push(second);
 }
 
+fn no_decl_row() -> DeclRow {
+    DeclRow { kind: DECL_DUP_PARAM, start: 0, end: 0, name: none(), from: 0, to: 0 }
+}
+
+// `{:?}` of a `Mode` by its code.
+fn mode_word(mode: u8) -> Str {
+    if mode == MODE_CODE_COPY {
+        "Copy"
+    } else if mode == MODE_CODE_AFFINE {
+        "Affine"
+    } else {
+        "Linear"
+    }
+}
+
+// One row of `declaration_rows`: E0100 for a repeat, E0105 for a relaxed field.
+fn report_declaration(inout d: Diags, in a: Ast, row: DeclRow) {
+    let mut message = ChunkSeq::new[u8]();
+    if row.kind == DECL_DUP_VARIANT {
+        message.extend(in "duplicate variant".as_bytes());
+    } else if row.kind == DECL_DUP_FIELD {
+        message.extend(in "duplicate field".as_bytes());
+    } else if row.kind == DECL_DUP_PARAM {
+        message.extend(in "duplicate parameter".as_bytes());
+    } else {
+        let field = name_text(in a, row.name);
+        message.extend(in "field '".as_bytes());
+        message.extend(in field.as_bytes());
+        message.extend(in "' cannot relax ".as_bytes());
+        message.extend(in mode_word(row.from).as_bytes());
+        message.extend(in " ownership to ".as_bytes());
+        message.extend(in mode_word(row.to).as_bytes());
+    }
+    let code = if row.kind == DECL_RELAX {
+        CODE_RELAX
+    } else {
+        CODE_DUPLICATE
+    };
+    let diag = new_diag(inout d, in code.as_bytes(), in message.as_slice(), row.start, row.end);
+    d.rows.push(diag);
+}
+
 fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     if unwind.kind == FINDING_LOOP_MOVE || unwind.kind == FINDING_SHADOW {
         report_flow(inout d, in ck, unwind);
@@ -2539,9 +2589,27 @@ fn checked_typed(
         let ordered = sorted_by_start(in frozen_found);
         unwinds.extend(in ordered.as_slice());
     }
+    if !clean && maybe_declaration_error(in a) {
+        // The declarations' rows come before the typing rows this world has.
+        return reason_text(in REASON_DECLARATION);
+    }
     if clean {
         if maybe_declaration_error(in a) {
-            return reason_text(in REASON_DECLARATION);
+            match declaration_rows(in a, inout ck) {
+                Option::Some(found) => {
+                    if found.len() == 0 || unwinds.len() != 0 {
+                        return reason_text(in REASON_DECLARATION);
+                    }
+                    for i in 0..found.len() {
+                        report_declaration(
+                            inout d,
+                            in a,
+                            found.try_get(i).unwrap_or(no_decl_row())
+                        );
+                    }
+                },
+                Option::None => return reason_text(in REASON_DECLARATION),
+            }
         }
         // The trace rules run only under the built-in Beacon prelude; a
         // module that declares its own `Trace` stays declined.
@@ -2581,7 +2649,7 @@ fn checked_typed(
         if a.m_uses.len() != 0 {
             return reason_text(in REASON_USE);
         }
-        if unwinds.len() == 0 {
+        if unwinds.len() == 0 && d.rows.len() == 0 {
             return reason_text(in REASON_CLEAN);
         }
     } else if unwinds.len() != 0 {
