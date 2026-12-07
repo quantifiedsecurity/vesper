@@ -1951,6 +1951,11 @@ pub mod plan_probe {
             self.0.append(&mut module, instances);
             module.items
         }
+        /// `types::Generated::append` onto `module`, as `check_module` does
+        /// after the rewrite: the constants' spans start past the module's.
+        pub fn append_to(&self, module: &mut Module, instances: Option<&SliceInstances>) {
+            self.0.append(module, instances);
+        }
         pub fn is_handle(&self, name: &str) -> bool {
             self.0.is_handle(name)
         }

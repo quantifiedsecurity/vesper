@@ -22,6 +22,7 @@
 // parser shares between owners gets the rewrite every Rust copy gets.
 
 use self::drops::{append_drops};
+use self::generated::{append_generated};
 use self::buffers::{W, w_new, check_buffers};
 use @vesper/ast::{
     Ast, Lit, ExprNode, PatNode, TypeNode, StmtNode, ArgNode, ClauseNode, ParamNode, EffectsNode,
@@ -33,7 +34,7 @@ use @vesper/ast::dump::{dump_ast};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 use @vesper/ffi-lowering::{
-    S, Err, Sh, Sp, ConstRow, Reader, s_new, read_library, generate, slice_count, put_op_name
+    S, Err, Sh, Sp, ConstRow, Reader, Inst, s_new, read_library, generate, slice_count, put_op_name
 };
 
 const NONE: u32 = 4294967295;
@@ -1103,6 +1104,34 @@ fn inst_less(in r: R, i: u64, j: u64) -> bool {
         < 0
 }
 
+// The instance rows (library row, function row, first, count) in `BTreeSet`
+// order: by library name, function name, then length vector.
+fn sorted_inst_rows(in r: R) -> ChunkSeq[u64] {
+    let inst_count = r.insts.len() >> 2;
+    let mut order = ChunkSeq::with_capacity[u64](inst_count);
+    for i in 0..inst_count {
+        order.push(i);
+    }
+    // Insertion sort: the rows are few.
+    for i in 1..inst_count {
+        let mut j = i;
+        for step in 0..i {
+            if j == 0 {
+                break;
+            }
+            let key = u64_at(in order, j);
+            let prev = u64_at(in order, wrapping_sub(j, 1));
+            if !inst_less(in r, key, prev) {
+                break;
+            }
+            let ok = order.try_set(j, prev);
+            let ok2 = order.try_set(wrapping_sub(j, 1), key);
+            j = wrapping_sub(j, 1);
+        }
+    }
+    order
+}
+
 // Writes pass `pass`'s outcome: its first error, its tables, then the
 // canonical dump of the rewritten module.
 fn report(inout r: R) {
@@ -1145,27 +1174,7 @@ fn report(inout r: R) {
         }
     } else {
         let inst_count = r.insts.len() >> 2;
-        let mut order = ChunkSeq::with_capacity[u64](inst_count);
-        for i in 0..inst_count {
-            order.push(i);
-        }
-        // Insertion sort: the rows are few.
-        for i in 1..inst_count {
-            let mut j = i;
-            for step in 0..i {
-                if j == 0 {
-                    break;
-                }
-                let key = u64_at(in order, j);
-                let prev = u64_at(in order, wrapping_sub(j, 1));
-                if !inst_less(in r, key, prev) {
-                    break;
-                }
-                let ok = order.try_set(j, prev);
-                let ok2 = order.try_set(wrapping_sub(j, 1), key);
-                j = wrapping_sub(j, 1);
-            }
-        }
+        let order = sorted_inst_rows(in r);
         for i in 0..inst_count {
             let row = u64_at(in order, i) << 2;
             r.state.put(in "instance ");
@@ -1217,11 +1226,14 @@ fn report(inout r: R) {
 
 // ---------------------------------------------------------------- entries
 
-// One case: reads the libraries and the pass 2 lengths from `bytes`, then runs
-// pass 1 and (when asked) pass 2 over `source`; returns the state with its
-// text.
-fn run(in bytes: Slice[u8], in source: Str) -> S {
-    let mut state = s_new();
+// The libraries and the pass 2 lengths of a case's input words.
+struct Case {
+    has_pass2: bool,
+    len_rows: ChunkSeq[u64],
+    lens: ChunkSeq[u64]
+}
+
+fn read_case(in bytes: Slice[u8], inout state: S) -> Case {
     let mut reader = Reader { pos: 0, stop: bytes.len() };
     let lib_count = reader.word(in bytes);
     for i in 0..lib_count {
@@ -1245,6 +1257,18 @@ fn run(in bytes: Slice[u8], in source: Str) -> S {
             }
         }
     }
+    Case { has_pass2: has_pass2, len_rows: len_rows, lens: lens }
+}
+
+// One case: reads the libraries and the pass 2 lengths from `bytes`, then runs
+// pass 1 and (when asked) pass 2 over `source`; returns the state with its
+// text.
+fn run(in bytes: Slice[u8], in source: Str) -> S {
+    let mut state = s_new();
+    let case = read_case(in bytes, inout state);
+    let has_pass2 = case.has_pass2;
+    let len_rows = case.len_rows;
+    let lens = case.lens;
     let gen_error = generate(inout state);
     if gen_error.msg != NONE {
         state.put(in "G err ");
@@ -1309,6 +1333,78 @@ pub fn ffi_drops_generated_text(in input: Str, in source: Str) -> ChunkSeq[u64] 
     module(inout r);
     report(inout r);
     pack(in r.state.r#out)
+}
+
+// The instances pass 2 used, as `append` takes them: sorted, with the
+// lengths of each vector in `r.inst_lens`.
+fn used_instances(in r: R) -> ChunkSeq[Inst] {
+    let order = sorted_inst_rows(in r);
+    let mut insts = ChunkSeq::new[Inst]();
+    for i in 0..order.len() {
+        let row = u64_at(in order, i) << 2;
+        insts.push(Inst {
+            lib: r.state.lib(u64_at(in r.insts, row)).name,
+            sym: r.state.fun(u64_at(in r.insts, wrapping_add(row, 1))).sym,
+            a: u64_at(in r.insts, wrapping_add(row, 2)),
+            n: u64_at(in r.insts, wrapping_add(row, 3))
+        });
+    }
+    insts
+}
+
+// One case as `run` reads it, but each pass's text is only the canonical
+// dump of the module after the rewrite and `Generated::append` (the module
+// the checker gets), for the passes the rewriter accepts.
+fn run_generated(in bytes: Slice[u8], in source: Str) -> S {
+    let mut state = s_new();
+    let case = read_case(in bytes, inout state);
+    let gen_error = generate(inout state);
+    if gen_error.msg != NONE {
+        state.put(in "G err ");
+        put_err(inout state, gen_error);
+        state.nl();
+        return state;
+    }
+    let pass1 = lower_source(in source);
+    let mut r = r_new(sink state, sink pass1.ast, false, in case.len_rows, in case.lens);
+    module(inout r);
+    if r.has_err {
+        r.state.put(in "pass1 err");
+        r.state.nl();
+        return r.state;
+    }
+    let no_insts = ChunkSeq::new[Inst]();
+    let no_lens = ChunkSeq::new[u64]();
+    r.state.put(in "pass1");
+    r.state.nl();
+    append_generated(inout r.ast, inout r.state, false, in no_insts, in no_lens);
+    dump_ast(in r.ast, inout r.state.r#out);
+    if !case.has_pass2 {
+        return r.state;
+    }
+    let pass2 = lower_source(in source);
+    let mut r2 = r_new(sink r.state, sink pass2.ast, true, in case.len_rows, in case.lens);
+    module(inout r2);
+    if r2.has_err {
+        r2.state.put(in "pass2 err");
+        r2.state.nl();
+        return r2.state;
+    }
+    let insts = used_instances(in r2);
+    let inst_lens = r2.inst_lens;
+    r2.state.put(in "pass2");
+    r2.state.nl();
+    append_generated(inout r2.ast, inout r2.state, true, in insts, in inst_lens);
+    dump_ast(in r2.ast, inout r2.state.r#out);
+    r2.state
+}
+
+// The harness entry of the generated declarations: the case `input` and
+// `source` (tests/self_host_ffi_lowering_rewrite.rs) to the text of
+// `run_generated`, packed as a byte length and eight bytes per word.
+pub fn ffi_generated_text(in input: Str, in source: Str) -> ChunkSeq[u64] {
+    let state = run_generated(in input.as_bytes(), in source);
+    pack(in state.r#out)
 }
 
 // The same work without the text: its length, for timing.

@@ -1,0 +1,675 @@
+// `Generated::append` of src/ffi_lowering/types.rs over `@vesper/ast`
+// (VsysRun port, slice 1a, #6504): the declarations a module's imported
+// libraries generate (wire structs, enums, handles, `Pinned[T]`, the
+// invalid-value struct, each library's effect `Ffi$Lib` and its constant
+// functions), built as items of the module's own tree instead of the text
+// `@vesper/ffi-lowering::append` dumps. The module the Rust checker holds
+// after `check_module` has these items appended, so a Vesper pass can hand
+// the rewritten module on with `put_ast_words`.
+
+use self::drops::{alloc_list};
+use @vesper/ast::{
+    Ast, TypeNode, ParamNode, EffectsNode, EffectNode, FnNode, FieldNode, VariantNode, AdtNode,
+    GenericNode, EffectDeclNode, ImplNode, ItemNode, ExprNode, TraitNode, ConfNode, Lit, none,
+    list_len, list_at
+};
+use @vesper-std/arena::{idx_from_raw};
+use @vesper/ffi-lowering::{
+    S, Inst, Sh, sym8, sorted_struct_rows, sorted_enum_names, sorted_handle_names, find_gs, find_ge,
+    find_gh, sort_funs, slice_count, put_op_name, TK_NAMED, TK_TUPLE, PASS_IN, H_DIRECT, SC_U64,
+    S_OPTION, S_SLICE, S_OPEN, S_HANDLE, S_PINNED, S_CHUNK_SEQ, S_DATA, S_T, S_INVALID, S_RAW
+};
+
+const NONE: u32 = 4294967295;
+const NONE64: u64 = 18446744073709551615;
+
+// `Item` kinds of `@vesper/ast`.
+const ITEM_ADT: u8 = 1;
+const ITEM_FN: u8 = 2;
+const ITEM_EFFECT: u8 = 3;
+const ITEM_IMPL: u8 = 4;
+const ITEM_TRAIT: u8 = 5;
+const ITEM_CONF: u8 = 6;
+
+// `Mode`s of `@vesper/ast`.
+const MODE_COPY: u8 = 0;
+const MODE_AFFINE: u8 = 1;
+const MODE_LINEAR: u8 = 2;
+// An absent `Option[Mode]` (a field's modality).
+const MODE_NONE: u8 = 3;
+
+// Expression and literal kinds.
+const EX_LITERAL: u8 = 1;
+const LIT_INT: u8 = 1;
+
+// `Pinned::address`'s body, `{ self.address() }`, keeps the spans it has in
+// the source text types.rs parses (`pinned_impl`): the block, the call and
+// the field access start at 48 and 50, and `self` ends at 54.
+const EX_BLOCK: u8 = 5;
+const EX_CALL: u8 = 6;
+const EX_FIELD: u8 = 7;
+const EX_NAME: u8 = 2;
+const PINNED_BLOCK_START: u32 = 48;
+const PINNED_BLOCK_END: u32 = 66;
+const PINNED_CALL_START: u32 = 50;
+const PINNED_CALL_END: u32 = 64;
+const PINNED_FIELD_END: u32 = 62;
+const PINNED_SELF_END: u32 = 54;
+
+// The effects a callback type's call may perform besides each direct
+// library's (`callback_row`).
+const REALTIME_EFFECT: Str = "Realtime";
+
+// The prefix of a library's effect name, and the parts of a constant
+// function's name (`effect_name`, `const_function_name`).
+const FFI_EFFECT_PREFIX: Str = "Ffi$";
+const CONST_FN_PREFIX: Str = "const$FfiConst$";
+const NAME_SEPARATOR: Str = "$";
+
+fn add(a: u64, b: u64) -> u64 {
+    wrapping_add(a, b)
+}
+
+fn max2(a: u32, b: u32) -> u32 {
+    if a > b { a } else { b }
+}
+
+// The text of state symbol `sym` as an `Ast` name.
+fn ast_sym(inout dst: Ast, in state: S, sym: u32) -> u32 {
+    if sym == NONE {
+        return NONE;
+    }
+    let mut text = String::new();
+    push_sym(inout text, in state, sym);
+    dst.names.intern(in text.as_str()).id
+}
+
+fn push_sym(inout text: String, in state: S, sym: u32) {
+    let lo = state.start(sym);
+    let hi = state.end(sym);
+    for i in lo..hi {
+        let byte = state.text.try_get(i).unwrap_or(0);
+        let _ = text.push_char(widen_u32(byte));
+    }
+}
+
+fn named_sym(inout dst: Ast, in text: Str) -> u32 {
+    dst.names.intern(in text).id
+}
+
+// `Ffi$Lib` for library name `sym`.
+fn effect_sym(inout dst: Ast, in state: S, sym: u32) -> u32 {
+    let mut text = String::new();
+    text.push_str(in FFI_EFFECT_PREFIX);
+    push_sym(inout text, in state, sym);
+    dst.names.intern(in text.as_str()).id
+}
+
+fn empty_effects(inout dst: Ast) -> u32 {
+    dst.effects.alloc(EffectsNode { instances: 0, tail: none() }).raw
+}
+
+fn effect_row(inout dst: Ast, name: u32) -> u32 {
+    dst.effect_nodes.alloc(EffectNode { label: none(), name: name, args: 0 }).raw
+}
+
+// A type of the state's table as an `Ast` type.
+fn ast_type(inout dst: Ast, in state: S, ty: u32) -> u32 {
+    let node = state.tn(ty);
+    if node.kind == TK_NAMED {
+        let mut args = ChunkSeq::new[u32]();
+        for i in 0..node.n {
+            args.push(ast_type(inout dst, in state, state.targ(add(node.a, i))));
+        }
+        let name = ast_sym(inout dst, in state, node.name);
+        let list = alloc_list(inout dst, in args);
+        return dst.types.alloc(TypeNode { kind: 1, a: name, b: list, c: 0, d: 0 }).raw;
+    }
+    if node.kind == TK_TUPLE {
+        let mut args = ChunkSeq::new[u32]();
+        for i in 0..node.n {
+            args.push(ast_type(inout dst, in state, state.targ(add(node.a, i))));
+        }
+        let list = alloc_list(inout dst, in args);
+        return dst.types.alloc(TypeNode { kind: 2, a: list, b: 0, c: 0, d: 0 }).raw;
+    }
+    // A callback type: the parameters (pass, type), the result, then each
+    // direct library's effect and `Realtime`.
+    let param_count = wrapping_sub(node.n, 1);
+    let mut pairs = ChunkSeq::new[u32]();
+    for i in 0..param_count {
+        let pass = state.fn_passes.try_get(add(widen_u64(node.name), i)).unwrap_or(PASS_IN);
+        pairs.push(widen_u32(pass));
+        pairs.push(ast_type(inout dst, in state, state.targ(add(node.a, i))));
+    }
+    let params = alloc_list(inout dst, in pairs);
+    let result = ast_type(inout dst, in state, state.targ(add(node.a, param_count)));
+    let mut effects = ChunkSeq::new[u32]();
+    for li in 0.. state.libs.len() {
+        let lib_row = state.lib(li);
+        if lib_row.handler == H_DIRECT {
+            let name = effect_sym(inout dst, in state, lib_row.name);
+            effects.push(effect_row(inout dst, name));
+        }
+    }
+    let realtime = named_sym(inout dst, in REALTIME_EFFECT);
+    effects.push(effect_row(inout dst, realtime));
+    let instances = alloc_list(inout dst, in effects);
+    let row = dst.effects.alloc(EffectsNode { instances: instances, tail: none() }).raw;
+    dst.types.alloc(TypeNode { kind: 3, a: params, b: result, c: row, d: widen_u32(MODE_COPY) }).raw
+}
+
+fn push_item(inout dst: Ast, kind: u8, node: u32) {
+    let item = dst.items.alloc(ItemNode { kind: kind, node: node }).raw;
+    dst.m_items.push(item);
+}
+
+fn mode_of(linear: bool, affine: bool) -> u8 {
+    if linear {
+        MODE_LINEAR
+    } else if affine {
+        MODE_AFFINE
+    } else {
+        MODE_COPY
+    }
+}
+
+fn push_adt(inout dst: Ast, name: u32, mode: u8, generics: u32, variants: u32, is_enum: bool) {
+    let adt = dst.adts
+        .alloc(AdtNode {
+            name: name,
+            mode: mode,
+            generics: generics,
+            variants: variants,
+            is_enum: is_enum,
+            tiled: false,
+            tile_width: 0,
+            start: 0,
+            end: 0
+        })
+        .raw;
+    push_item(inout dst, ITEM_ADT, adt);
+}
+
+fn field_row(inout dst: Ast, name: u32, ty: u32) -> u32 {
+    dst.fields.alloc(FieldNode { name: name, ty: ty, modality: MODE_NONE, temperature: 0 }).raw
+}
+
+// The one variant of a struct: named like the struct, with `fields`.
+fn struct_variant(inout dst: Ast, name: u32, in fields: ChunkSeq[u32]) -> u32 {
+    let field_list = alloc_list(inout dst, in fields);
+    let variant = dst.variants
+        .alloc(VariantNode { name: name, fields: field_list, named: true })
+        .raw;
+    let mut variants = ChunkSeq::new[u32]();
+    variants.push(variant);
+    alloc_list(inout dst, in variants)
+}
+
+fn param_row(inout dst: Ast, name: u32, pass: u8, ty: u32) -> u32 {
+    dst.params
+        .alloc(ParamNode {
+            name: name,
+            pass: pass,
+            projections: 0,
+            projection_passes: 0,
+            ty: ty,
+            start: 0,
+            end: 0
+        })
+        .raw
+}
+
+fn fn_row(
+    inout dst: Ast,
+    name: u32,
+    params: u32,
+    result: u32,
+    body: u32,
+    start: u32,
+    end: u32
+) -> u32 {
+    let effects = empty_effects(inout dst);
+    dst.fns
+        .alloc(FnNode {
+            name: name,
+            fip: false,
+            generics: 0,
+            params: params,
+            result: result,
+            effects: effects,
+            body: body,
+            start: start,
+            end: end
+        })
+        .raw
+}
+
+// One operation of a library's effect: closed (`fixed`) with
+// `lens[len_start..][..len_count]`, or open (pass 1).
+fn op_fn(
+    inout dst: Ast,
+    inout state: S,
+    sym: u32,
+    shape: Sh,
+    fixed: bool,
+    in lens: ChunkSeq[u64],
+    len_start: u64,
+    len_count: u64
+) -> u32 {
+    let mark = state.r#out.len();
+    if fixed {
+        put_op_name(inout state, sym, in lens, len_start, len_count);
+    } else {
+        state.put_name(sym);
+    }
+    let name_sym = state.intern_tail(mark);
+    let name = ast_sym(inout dst, in state, name_sym);
+    let mut params = ChunkSeq::new[u32]();
+    let mut slice_index: u64 = 0;
+    for j in 0..shape.param_count {
+        let shape_param = state.sp(add(shape.param_start, j));
+        let param_name = ast_sym(inout dst, in state, shape_param.name);
+        let mut ty: u32 = 0;
+        if !shape_param.slice {
+            ty = ast_type(inout dst, in state, shape_param.ty);
+        } else if !fixed {
+            let open_ty = state.ty_name(S_OPEN);
+            ty = ast_type(inout dst, in state, open_ty);
+        } else {
+            let len = lens.try_get(add(len_start, slice_index)).unwrap_or(0);
+            slice_index = add(slice_index, 1);
+            let mut param_ty = if len == NONE64 {
+                state.ty_app1(S_SLICE, shape_param.ty)
+            } else {
+                state.ty_repeat(shape_param.ty, len)
+            };
+            if shape_param.nullable {
+                param_ty = state.ty_app1(S_OPTION, param_ty);
+            }
+            ty = ast_type(inout dst, in state, param_ty);
+        }
+        params.push(param_row(inout dst, param_name, shape_param.pass, ty));
+    }
+    let param_list = alloc_list(inout dst, in params);
+    let result = ast_type(inout dst, in state, shape.result);
+    fn_row(inout dst, name, param_list, result, none(), 0, 0)
+}
+
+fn expr_row(inout dst: Ast, kind: u8, start: u32, end: u32, a: u32, b: u32, c: u32) -> u32 {
+    dst.exprs
+        .alloc(ExprNode {
+            kind: kind,
+            start: start,
+            end: end,
+            a: a,
+            b: b,
+            c: c,
+            d: none(),
+            e: none()
+        })
+        .raw
+}
+
+// `{ self.address() }`.
+fn pinned_address_body(inout dst: Ast, self_name: u32, address: u32) -> u32 {
+    let receiver = expr_row(
+        inout dst,
+        EX_NAME,
+        PINNED_CALL_START,
+        PINNED_SELF_END,
+        self_name,
+        none(),
+        none()
+    );
+    let callee = expr_row(
+        inout dst,
+        EX_FIELD,
+        PINNED_CALL_START,
+        PINNED_FIELD_END,
+        receiver,
+        address,
+        none()
+    );
+    let call = expr_row(inout dst, EX_CALL, PINNED_CALL_START, PINNED_CALL_END, callee, 0, 0);
+    expr_row(inout dst, EX_BLOCK, PINNED_BLOCK_START, PINNED_BLOCK_END, 0, call, none())
+}
+
+// One past the largest item `end` of the module (`Generated::append`'s first
+// constant span): a function's, an effect's, an impl's methods', a trait's
+// or a conformance's; 1 when no item has a span.
+fn next_const_span(in dst: Ast) -> u32 {
+    let mut found = false;
+    let mut top: u32 = 0;
+    for i in 0..dst.m_items.len() {
+        let id = dst.m_items.try_get(i).unwrap_or(0);
+        let item = dst.items.get_or(idx_from_raw[ItemNode](id), ItemNode { kind: 0, node: 0 });
+        let mut end: u32 = 0;
+        let mut has = true;
+        if item.kind == ITEM_ADT {
+            end = dst.adts
+                .get_or(
+                    idx_from_raw[AdtNode](item.node),
+                    AdtNode {
+                        name: none(),
+                        mode: 0,
+                        generics: 0,
+                        variants: 0,
+                        is_enum: false,
+                        tiled: false,
+                        tile_width: 0,
+                        start: 0,
+                        end: 0
+                    }
+                )
+                .end;
+        } else if item.kind == ITEM_FN {
+            end = fn_end(in dst, item.node);
+        } else if item.kind == ITEM_EFFECT {
+            end = dst.effect_decls
+                .get_or(
+                    idx_from_raw[EffectDeclNode](item.node),
+                    EffectDeclNode {
+                        name: none(),
+                        linear: false,
+                        generics: 0,
+                        ops: 0,
+                        start: 0,
+                        end: 0
+                    }
+                )
+                .end;
+        } else if item.kind == ITEM_IMPL {
+            let imp = dst.impls.get_or(
+                idx_from_raw[ImplNode](item.node),
+                ImplNode { ty: none(), generics: 0, methods: 0 }
+            );
+            has = false;
+            let count = list_len(in dst, imp.methods);
+            for k in 0..count {
+                let method_end = fn_end(in dst, list_at(in dst, imp.methods, k));
+                if !has || method_end > end {
+                    end = method_end;
+                }
+                has = true;
+            }
+        } else if item.kind == ITEM_TRAIT {
+            end = dst.traits
+                .get_or(
+                    idx_from_raw[TraitNode](item.node),
+                    TraitNode {
+                        name: none(),
+                        public: false,
+                        generics: 0,
+                        assoc: 0,
+                        methods: 0,
+                        start: 0,
+                        end: 0
+                    }
+                )
+                .end;
+        } else if item.kind == ITEM_CONF {
+            end = dst.confs
+                .get_or(
+                    idx_from_raw[ConfNode](item.node),
+                    ConfNode {
+                        model: none(),
+                        public: false,
+                        generics: 0,
+                        trait_ref: none(),
+                        self_ty: none(),
+                        wheres: 0,
+                        assoc: 0,
+                        methods: 0,
+                        start: 0,
+                        end: 0
+                    }
+                )
+                .end;
+        } else {
+            has = false;
+        }
+        if has {
+            if !found || end > top {
+                top = end;
+            }
+            found = true;
+        }
+    }
+    if found { wrapping_add(top, 1) } else { 1 }
+}
+
+fn fn_end(in dst: Ast, id: u32) -> u32 {
+    dst.fns
+        .get_or(
+            idx_from_raw[FnNode](id),
+            FnNode {
+                name: none(),
+                fip: false,
+                generics: 0,
+                params: 0,
+                result: none(),
+                effects: none(),
+                body: none(),
+                start: 0,
+                end: 0
+            }
+        )
+        .end
+}
+
+// `Generated::append` onto `dst`: pass 1 when `pass2` is false (every
+// operation open); pass 2 declares one operation per vector of `insts`
+// (sorted and unique, as a `BTreeSet`), its lengths in `lens`.
+pub fn append_generated(
+    inout dst: Ast,
+    inout state: S,
+    pass2: bool,
+    in insts: ChunkSeq[Inst],
+    in lens: ChunkSeq[u64]
+) {
+    let structs = sorted_struct_rows(in state);
+    for i in 0..structs.len() {
+        let adt = state.gs(find_gs(in state, structs.try_get(i).unwrap_or(0)));
+        let name = ast_sym(inout dst, in state, adt.name);
+        let mut fields = ChunkSeq::new[u32]();
+        for j in 0..adt.field_count {
+            let field = state.gf(add(adt.field_start, j));
+            let field_name = ast_sym(inout dst, in state, field.name);
+            let ty = ast_type(inout dst, in state, field.ty);
+            fields.push(field_row(inout dst, field_name, ty));
+        }
+        let variants = struct_variant(inout dst, name, in fields);
+        push_adt(inout dst, name, MODE_COPY, 0, variants, false);
+    }
+    let enums = sorted_enum_names(in state);
+    for i in 0..enums.len() {
+        let row = state.enum_row(state.ge(find_ge(in state, enums.try_get(i).unwrap_or(0))).row);
+        let name = ast_sym(inout dst, in state, row.name);
+        let mut variants = ChunkSeq::new[u32]();
+        for j in 0..row.variant_count {
+            let variant_sym = state.variant_names.try_get(add(row.variant_start, j)).unwrap_or(0);
+            let variant_name = ast_sym(inout dst, in state, variant_sym);
+            variants.push(
+                dst.variants.alloc(VariantNode { name: variant_name, fields: 0, named: false }).raw
+            );
+        }
+        let variant_list = alloc_list(inout dst, in variants);
+        push_adt(inout dst, name, MODE_COPY, 0, variant_list, true);
+    }
+    let handles = sorted_handle_names(in state);
+    for i in 0..handles.len() {
+        let handle = state.gh(find_gh(in state, handles.try_get(i).unwrap_or(0)));
+        let name = ast_sym(inout dst, in state, handle.name);
+        let mut fields = ChunkSeq::new[u32]();
+        let mut mode = MODE_LINEAR;
+        if handle.mapping != NONE {
+            // A mapping is viewed in place through a sequence over the
+            // foreign memory.
+            let element = state.ty_name(handle.mapping);
+            let seq = state.ty_app1(S_CHUNK_SEQ, element);
+            let data = ast_sym(inout dst, in state, S_DATA);
+            let ty = ast_type(inout dst, in state, seq);
+            fields.push(field_row(inout dst, data, ty));
+        } else {
+            mode = mode_of(handle.linear, !handle.linear && !handle.copy);
+            let u64_ty = state.ty_name(sym8(SC_U64));
+            let field_name = ast_sym(inout dst, in state, S_HANDLE);
+            let ty = ast_type(inout dst, in state, u64_ty);
+            fields.push(field_row(inout dst, field_name, ty));
+        }
+        let variants = struct_variant(inout dst, name, in fields);
+        push_adt(inout dst, name, mode, 0, variants, false);
+    }
+    // `linear struct Pinned[T] { data: ChunkSeq[T] }` and its `address`.
+    if state.pinned {
+        let pinned = ast_sym(inout dst, in state, S_PINNED);
+        let t_sym = ast_sym(inout dst, in state, S_T);
+        let generic = dst.generics
+            .alloc(GenericNode { name: t_sym, bound: MODE_LINEAR, row: false })
+            .raw;
+        let mut generic_list = ChunkSeq::new[u32]();
+        generic_list.push(generic);
+        let generics = alloc_list(inout dst, in generic_list);
+        let generic_ty = state.ty_name(S_T);
+        let seq = state.ty_app1(S_CHUNK_SEQ, generic_ty);
+        let data = ast_sym(inout dst, in state, S_DATA);
+        let seq_ty = ast_type(inout dst, in state, seq);
+        let mut fields = ChunkSeq::new[u32]();
+        fields.push(field_row(inout dst, data, seq_ty));
+        let variants = struct_variant(inout dst, pinned, in fields);
+        push_adt(inout dst, pinned, MODE_LINEAR, generics, variants, false);
+        // The impl has its own generic row.
+        let impl_generic = dst.generics
+            .alloc(GenericNode { name: t_sym, bound: MODE_LINEAR, row: false })
+            .raw;
+        let mut impl_generic_list = ChunkSeq::new[u32]();
+        impl_generic_list.push(impl_generic);
+        let impl_generics = alloc_list(inout dst, in impl_generic_list);
+        let pinned_ty = state.ty_app1(S_PINNED, generic_ty);
+        let self_ty = ast_type(inout dst, in state, pinned_ty);
+        let impl_ty = ast_type(inout dst, in state, pinned_ty);
+        let self_name = named_sym(inout dst, in "self");
+        let mut params = ChunkSeq::new[u32]();
+        params.push(param_row(inout dst, self_name, PASS_IN, self_ty));
+        let param_list = alloc_list(inout dst, in params);
+        let u64_ty = state.ty_name(sym8(SC_U64));
+        let result = ast_type(inout dst, in state, u64_ty);
+        let address = named_sym(inout dst, in "address");
+        let body = pinned_address_body(inout dst, self_name, address);
+        let method = fn_row(inout dst, address, param_list, result, body, 0, 0);
+        let mut methods = ChunkSeq::new[u32]();
+        methods.push(method);
+        let method_list = alloc_list(inout dst, in methods);
+        let imp = dst.impls
+            .alloc(ImplNode { ty: impl_ty, generics: impl_generics, methods: method_list })
+            .raw;
+        push_item(inout dst, ITEM_IMPL, imp);
+    }
+    if state.invalid {
+        let name = ast_sym(inout dst, in state, S_INVALID);
+        let raw = ast_sym(inout dst, in state, S_RAW);
+        let u64_ty = state.ty_name(sym8(SC_U64));
+        let ty = ast_type(inout dst, in state, u64_ty);
+        let mut fields = ChunkSeq::new[u32]();
+        fields.push(field_row(inout dst, raw, ty));
+        let variants = struct_variant(inout dst, name, in fields);
+        push_adt(inout dst, name, MODE_COPY, 0, variants, false);
+    }
+    for li in 0.. state.libs.len() {
+        let lib_row = state.lib(li);
+        let mut syms = ChunkSeq::new[u32]();
+        for i in 0..lib_row.fun_count {
+            syms.push(wrapping_u32(add(lib_row.fun_start, i)));
+        }
+        sort_funs(in state, inout syms);
+        let mut ops = ChunkSeq::new[u32]();
+        for i in 0..syms.len() {
+            let fi = widen_u64(syms.try_get(i).unwrap_or(0));
+            let func = state.fun(fi);
+            let sh = state.sh(fi);
+            if !sh.ok {
+                continue;
+            }
+            if !pass2 {
+                ops.push(op_fn(inout dst, inout state, func.sym, sh, false, in lens, 0, 0));
+                continue;
+            }
+            for k in 0..insts.len() {
+                match insts.try_get(k) {
+                    Option::Some(inst) => {
+                        if inst.lib == lib_row.name && inst.sym == func.sym {
+                            let open = inst.n != slice_count(in state, sh);
+                            ops.push(op_fn(
+                                inout dst,
+                                inout state,
+                                func.sym,
+                                sh,
+                                !open,
+                                in lens,
+                                inst.a,
+                                inst.n
+                            ));
+                        }
+                    },
+                    Option::None => {},
+                }
+            }
+        }
+        // Linear: a foreign call returns exactly once.
+        let effect_name = effect_sym(inout dst, in state, lib_row.name);
+        let op_list = alloc_list(inout dst, in ops);
+        let decl = dst.effect_decls
+            .alloc(EffectDeclNode {
+                name: effect_name,
+                linear: true,
+                generics: 0,
+                ops: op_list,
+                start: 0,
+                end: 0
+            })
+            .raw;
+        push_item(inout dst, ITEM_EFFECT, decl);
+    }
+    // Each synthetic constant body has a unique non-zero span past the
+    // module's own, so the checker never overwrites `(0, 0)` across
+    // constants of different integer widths.
+    let mut next_span = next_const_span(in dst);
+    for li in 0.. state.libs.len() {
+        let lib_row = state.lib(li);
+        for ci in 0..lib_row.const_count {
+            let const_def = state.const_row(add(lib_row.const_start, ci));
+            let mut text = String::new();
+            text.push_str(in CONST_FN_PREFIX);
+            push_sym(inout text, in state, lib_row.name);
+            text.push_str(in NAME_SEPARATOR);
+            push_sym(inout text, in state, const_def.name);
+            let name = dst.names.intern(in text.as_str()).id;
+            let scalar_ty = state.ty_name(sym8(const_def.scalar));
+            let result = ast_type(inout dst, in state, scalar_ty);
+            let value = dst.lits
+                .alloc(Lit {
+                    kind: LIT_INT,
+                    neg: const_def.neg && const_def.value != 0,
+                    bits: const_def.value,
+                    hi: 0
+                })
+                .raw;
+            let body = dst.exprs
+                .alloc(ExprNode {
+                    kind: EX_LITERAL,
+                    start: next_span,
+                    end: next_span,
+                    a: value,
+                    b: none(),
+                    c: none(),
+                    d: none(),
+                    e: none()
+                })
+                .raw;
+            next_span = wrapping_add(next_span, 1);
+            let func = fn_row(inout dst, name, 0, result, body, 0, 0);
+            push_item(inout dst, ITEM_FN, func);
+        }
+    }
+}
