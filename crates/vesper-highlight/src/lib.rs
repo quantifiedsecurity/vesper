@@ -134,10 +134,10 @@ impl VesperTokenClass {
 
     /// Decodes a wire discriminant.
     pub fn from_u16(raw: u16) -> Result<Self, ChromaError> {
-        Self::ALL
-            .get(usize::from(raw))
-            .copied()
-            .ok_or(ChromaError::UnknownTokenClass { raw })
+        if !token_class_valid(raw) {
+            return Err(ChromaError::UnknownTokenClass { raw });
+        }
+        Ok(Self::ALL[usize::from(raw)])
     }
 
     /// Stable lower-case name, used by `--json` and the CSS class names.
@@ -389,9 +389,32 @@ pub fn verify_lossless_spans(src_len: usize, spans: &[HighlightSpan]) -> Result<
     }
 }
 
+fn token_class_valid(raw: u16) -> bool {
+    #[cfg(vesper_port)]
+    {
+        port::token_class_valid(raw)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        token_class_valid_reference(raw)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn token_class_valid_reference(raw: u16) -> bool {
+    usize::from(raw) < VesperTokenClass::ALL.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_class_valid_matches_reference() {
+        for raw in [0, 1, 17, 18, 19, u16::MAX] {
+            assert_eq!(token_class_valid(raw), token_class_valid_reference(raw));
+        }
+    }
 
     #[test]
     fn semantic_flags_matches_reference() {

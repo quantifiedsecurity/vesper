@@ -252,17 +252,16 @@ pub fn highlight_tier1(src: &str, facts: &SemanticFacts) -> Result<Highlight, Ch
     }
     for b in &facts.linear_bindings {
         // Live from minting to the consuming use (or to the last use seen).
-        let live_end = b
-            .discharge
-            .as_ref()
-            .map(|d| d.end)
-            .or_else(|| b.occurrences.iter().map(|o| o.end).max())
-            .unwrap_or(b.mint.end);
+        let live_end = linear_live_end(
+            b.discharge.as_ref().map(|d| d.end),
+            b.occurrences.iter().map(|o| o.end).max(),
+            b.mint.end,
+        );
         for r in std::iter::once(&b.mint).chain(&b.occurrences) {
             if let Some(i) = exact(&spans, r) {
                 let s = &mut spans[i];
                 s.class = C::LinearBinding;
-                s.is_live_linear = r.end <= live_end;
+                s.is_live_linear = is_live_linear(r.end, live_end);
                 if let Some(h) = valid_hover(b.hover) {
                     s.hover_sym_id = Some(h);
                 }
@@ -327,6 +326,52 @@ fn hover_applicable_reference(class: C) -> bool {
     class != C::Whitespace && class != C::CommentTrivia
 }
 
+fn linear_live_end(
+    discharge_end: Option<usize>,
+    max_occ_end: Option<usize>,
+    mint_end: usize,
+) -> usize {
+    #[cfg(vesper_port)]
+    {
+        crate::port::facts_live_end(
+            discharge_end.is_some(),
+            discharge_end.unwrap_or(0) as u64,
+            max_occ_end.is_some(),
+            max_occ_end.unwrap_or(0) as u64,
+            mint_end as u64,
+        ) as usize
+    }
+    #[cfg(not(vesper_port))]
+    {
+        linear_live_end_reference(discharge_end, max_occ_end, mint_end)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn linear_live_end_reference(
+    discharge_end: Option<usize>,
+    max_occ_end: Option<usize>,
+    mint_end: usize,
+) -> usize {
+    discharge_end.or(max_occ_end).unwrap_or(mint_end)
+}
+
+fn is_live_linear(span_end: usize, live_end: usize) -> bool {
+    #[cfg(vesper_port)]
+    {
+        crate::port::facts_is_live_linear(span_end as u64, live_end as u64)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        is_live_linear_reference(span_end, live_end)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn is_live_linear_reference(span_end: usize, live_end: usize) -> bool {
+    span_end <= live_end
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,6 +399,32 @@ mod tests {
     fn hover_applicable_matches_reference() {
         for class in C::ALL {
             assert_eq!(hover_applicable(class), hover_applicable_reference(class));
+        }
+    }
+
+    #[test]
+    fn linear_live_end_matches_reference() {
+        for discharge in [None, Some(20)] {
+            for max_occ in [None, Some(15)] {
+                for mint in [5, 10] {
+                    assert_eq!(
+                        linear_live_end(discharge, max_occ, mint),
+                        linear_live_end_reference(discharge, max_occ, mint)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn is_live_linear_matches_reference() {
+        for span_end in [0, 5, 10, 15] {
+            for live_end in [5, 10] {
+                assert_eq!(
+                    is_live_linear(span_end, live_end),
+                    is_live_linear_reference(span_end, live_end)
+                );
+            }
         }
     }
 }

@@ -39,6 +39,8 @@ unsafe extern "C" {
     fn vesper_highlight_facts_hover_applicable(class_id: i64) -> i64;
     fn vesper_highlight_facts_hover_table_len_ok(len: i64) -> i64;
     fn vesper_highlight_facts_inside_range(starts: *mut u64, ends: *mut u64, r_start: i64, r_end: i64, out_bounds: *mut u64) -> i64;
+    fn vesper_highlight_facts_is_live_linear(span_end: i64, live_end: i64) -> i64;
+    fn vesper_highlight_facts_live_end(has_discharge: i64, discharge_end: i64, has_max_occ: i64, max_occ_end: i64, mint_end: i64) -> i64;
     fn vesper_highlight_facts_valid_hover(has_hover: i64, hover: i64, hover_len: i64) -> i64;
     fn vesper_highlight_highlight_span_semantic_flags(flags: i64, is_live_linear: i64, linear_underline_bit: i64) -> i64;
     fn vesper_highlight_html_count_lines(src: *mut u64) -> i64;
@@ -56,6 +58,7 @@ unsafe extern "C" {
     fn vesper_highlight_palette_verify_contrast_gates(bg: i64, fg_lums: *mut u64) -> i64;
     fn vesper_highlight_tier0(source: *mut u64, fail: *mut u64) -> i64;
     fn vesper_highlight_tier0_tokens(source: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_highlight_token_class_valid(raw: i64) -> i64;
     fn vesper_highlight_verify_lossless_spans(src_len: i64, starts: *mut u64, ends: *mut u64, out_err: *mut u64) -> i64;
     fn vesper_highlight_wire_checked_add_u32(a: i64, b: i64) -> i64;
     fn vesper_highlight_wire_decode(src: *mut u64, out_u32: *mut u64) -> i64;
@@ -192,6 +195,24 @@ pub fn facts_inside_range(starts: &[u32], ends: &[u32], r_start: u32, r_end: u32
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(starts, |view_starts| vesper_port_abi::with_slice(ends, |view_ends| vesper_port_abi::with_slice_mut(out_bounds, |view_out_bounds| unsafe { vesper_highlight_facts_inside_range(view_starts, view_ends, r_start as i64, r_end as i64, view_out_bounds) })));
     raw != 0
+}
+
+/// Calls `facts_is_live_linear` of the Vesper library `highlight` (`vesper_highlight_facts_is_live_linear`).
+pub fn facts_is_live_linear(span_end: u64, live_end: u64) -> bool {
+    // SAFETY: `vesper_highlight_facts_is_live_linear` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_highlight_facts_is_live_linear(span_end as i64, live_end as i64) };
+    raw != 0
+}
+
+/// Calls `facts_live_end` of the Vesper library `highlight` (`vesper_highlight_facts_live_end`).
+pub fn facts_live_end(has_discharge: bool, discharge_end: u64, has_max_occ: bool, max_occ_end: u64, mint_end: u64) -> u64 {
+    // SAFETY: `vesper_highlight_facts_live_end` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_highlight_facts_live_end(has_discharge as i64, discharge_end as i64, has_max_occ as i64, max_occ_end as i64, mint_end as i64) };
+    raw as u64
 }
 
 /// Calls `facts_valid_hover` of the Vesper library `highlight` (`vesper_highlight_facts_valid_hover`).
@@ -355,6 +376,15 @@ pub fn tier0_tokens(source: &str) -> Result<Vec<u64>, crate::port::Refused> {
         1 => Err(<crate::port::Refused as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_highlight_tier0_tokens"),
     }
+}
+
+/// Calls `token_class_valid` of the Vesper library `highlight` (`vesper_highlight_token_class_valid`).
+pub fn token_class_valid(raw: u16) -> bool {
+    // SAFETY: `vesper_highlight_token_class_valid` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw_ = unsafe { vesper_highlight_token_class_valid(raw as i64) };
+    raw_ != 0
 }
 
 /// Calls `verify_lossless_spans` of the Vesper library `highlight` (`vesper_highlight_verify_lossless_spans`).
