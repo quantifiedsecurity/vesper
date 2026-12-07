@@ -227,7 +227,9 @@ by moving prefixes between `_SELF_HOST_PART2`, `_SELF_HOST_PART3` and
 `_SELF_HOST_PART4`. The Stage 2 port builder
 differential (`test/stage2_builder`, tagged `stage2_builder`) alone ran past 50
 minutes, so its six shards run as `Stage 2 builder differentials` and
-`Test all targets` leaves them out (#5809). The Stage 2 gate
+`Test all targets` leaves them out (#5809). That check skips `hybrid_driver`
+(`VESPER_PORT_SKIP`), whose Rust and Stage 2 builds take about an hour
+together; `stage2-builder-scheduled.yml` runs it nightly (#6318). The Stage 2 gate
 (`crates/vesper-stage2-gate`, tag `stage2_gate`) runs as `Stage 2 gate tests`,
 its `seed_runner` (tag `stage2_runner`) as `Stage 2 runner tests`, and the port
 harness's `stage2_executable` (tag `stage2_executable`) as `Stage 2 executable

@@ -101,3 +101,15 @@ STAGE2_OBJECTS = [
     "hybrid_sugar",
     "resonance",
 ]
+
+# Libraries whose Stage 2 object is byte-identical with the Rust compiler's but
+# that Bazel does NOT build with the builder by default: vesper_port.bzl reads
+# only STAGE2_OBJECTS. hybrid_driver's object takes about 94 minutes and 12 GB
+# through the builder (#6318, #6459), so a pull request's checks would each
+# build it that way and time out. The scheduled stage2_builder run
+# (.github/workflows/stage2-builder-scheduled.yml) checks that these stay
+# identical; move one into STAGE2_OBJECTS once the builder is fast enough
+# (#6441) and small enough (#6459).
+STAGE2_SCHEDULED_OBJECTS = [
+    "hybrid_driver",
+]
