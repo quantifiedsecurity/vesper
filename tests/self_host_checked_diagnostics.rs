@@ -4232,3 +4232,29 @@ fn linear_generator_sources_match_rust_or_decline() {
         tally.declined
     );
 }
+
+/// The tensor shape errors in `tests/fixtures/tensor_types/reject` the chain
+/// reports exactly as Rust does; the wire layout rejects (`wire_*`) stay
+/// declined.
+const MIN_TENSOR_REJECTS_MATCHED: usize = 34;
+
+#[test]
+fn tensor_shape_errors_match_rust() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (name, source) in ves_files("tests/fixtures/tensor_types/reject") {
+        tally.compare(&name, &source);
+    }
+    tally.report("tensor reject fixtures");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= MIN_TENSOR_REJECTS_MATCHED,
+        "{} matched: {:?}",
+        tally.matched,
+        tally.declined
+    );
+}
