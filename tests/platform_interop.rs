@@ -125,7 +125,7 @@ fn a_per_target_path_imports_each_targets_file() {
     let p = vesper::packages::load(&dir).unwrap();
     assert!(p.ok(), "{:?} {:?}", p.diagnostics, p.manifest_errors);
     assert_eq!(p.vsys.len(), 1);
-    assert_eq!(p.vsys[0].targets.len(), 3, "two Linux targets and macOS");
+    assert_eq!(p.vsys[0].targets.len(), 4, "three Linux targets and macOS");
     for target in VSYS_TARGETS {
         let got = p.imports(Some(target.triple));
         match target.os {
@@ -159,6 +159,7 @@ fn arch_and_triple_tokens_select_layouts() {
     for (arch, fields) in [
         ("x86_64", "a: u32, b: u32"),
         ("aarch64", "a: u32, pad: u32, b: u64"),
+        ("riscv64", "a: u32, pad: u32, b: u64"),
     ] {
         t.write(
             &format!("app/sys/{arch}/probe.vsys"),
@@ -190,7 +191,7 @@ fn arch_and_triple_tokens_select_layouts() {
             source.contains("pad: u32")
         })
         .collect();
-    assert_eq!(sizes, [false, true, true]);
+    assert_eq!(sizes, [false, true, true, true]);
     // `@TARGET@` has a file only for Windows.
     assert!(p.vsys[1].source_for(Some("x86_64-pc-windows-msvc")).is_ok());
     assert!(p.vsys[1].source_for(Some("aarch64-apple-darwin")).is_err());
@@ -416,7 +417,7 @@ fn the_jit_runs_fences_and_protection_keys() {
 // ---- Assembly objects (G10) -------------------------------------------
 
 /// `twice_plus(x, y) = 2 * x + y` in each target's assembly.
-const TWICE_ASM: [(&str, &str); 4] = [
+const TWICE_ASM: [(&str, &str); 5] = [
     (
         "asm/twice-x86_64-unknown-linux-gnu.s",
         "    .text\n    .globl twice_plus\n    .type twice_plus, @function\ntwice_plus:\n    movl %esi, %eax\n    leaq (%rax,%rdi,2), %rax\n    ret\n    .section .note.GNU-stack,\"\",@progbits\n",
@@ -424,6 +425,10 @@ const TWICE_ASM: [(&str, &str); 4] = [
     (
         "asm/twice-aarch64-unknown-linux-gnu.s",
         "    .text\n    .globl twice_plus\n    .type twice_plus, %function\ntwice_plus:\n    add x0, x0, x0\n    add x0, x0, w1, uxtw\n    ret\n    .section .note.GNU-stack,\"\",%progbits\n",
+    ),
+    (
+        "asm/twice-riscv64gc-unknown-linux-gnu.s",
+        "    .text\n    .globl twice_plus\n    .type twice_plus, @function\ntwice_plus:\n    slli a1, a1, 32\n    srli a1, a1, 32\n    slli a0, a0, 1\n    add a0, a0, a1\n    ret\n    .section .note.GNU-stack,\"\",@progbits\n",
     ),
     (
         "asm/twice-aarch64-apple-darwin.s",

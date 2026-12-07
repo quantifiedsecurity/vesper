@@ -335,12 +335,13 @@ fn backends_respect_loop_and_early_exit_support() {
     vesper::lean::extract(&early_return.world).expect("extract a pure early return");
     vesper::wasm_backend::compile(&c.world, "main", &Default::default())
         .expect("compile the pure loop CFG to Wasm");
-    let verified = vesper::verified_codegen::compile(
+    // The verified backend lowers loops (tests/verified_codegen.rs `loop.ves`).
+    vesper::verified_codegen::compile(
         &c.world,
         "main",
         &vesper::verified_codegen::Options::new(vesper::verified_codegen::Target::X86_64_LINUX),
-    );
-    assert!(verified.is_err());
+    )
+    .expect("compile the pure loop CFG with the verified backend");
     let ebpf = vesper::ebpf_backend::compile_source(
         "copy enum XdpAction { Aborted, Drop, Pass, Tx, Redirect, }
         fn main() -> XdpAction {
