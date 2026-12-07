@@ -100,11 +100,12 @@ const DECLINES: &[&str] = &[
 /// scalar constant whose value folds to a literal lowers as that literal and
 /// emits no callable `const$` function, so `REGS` and `KIND` are no longer
 /// functions (#5908). An annotated array literal's elements take the
-/// annotated kind in Rust too (#2691). 109 of the 115 match: the other six
-/// are `handler_literals` clauses whose header types Rust's second check
-/// (after the AST optimizer that Stage 2's `ast_optimize` mirrors) keeps as
-/// `IntLiteral` (#6307).
-const MIN_SAME_FUNCTIONS: usize = 109;
+/// annotated kind in Rust too (#2691). Two probe libraries cover the
+/// `let` of a diverging value and `?` on an option (#6307). 111 of the 117
+/// match: the other six are `handler_literals` clauses whose header types
+/// Rust's second check (after the AST optimizer that Stage 2's `ast_optimize`
+/// mirrors) keeps as `IntLiteral` (#6307).
+const MIN_SAME_FUNCTIONS: usize = 111;
 
 /// The port functions Stage 2 must lower as Rust does today (main's 18872
 /// plus the trait frontend's instances, then stddriver once Stage 2
@@ -125,7 +126,13 @@ const MIN_SAME_FUNCTIONS: usize = 109;
 /// Stage 2's calls input runs (`ast_optimize`), so the folded literals
 /// (`0 - 128`, `1 + 0`, `wrapping_add(x, 0)`) no longer differ; 50 functions
 /// still differ.
-const MIN_SAME_PORT_FUNCTIONS: usize = 18057;
+///
+/// Raised to 18112 (#6307): Stage 2's checker ends a block only at a `Never`
+/// expression statement (not a `let`) and lowers an option `?` at the `?` token
+/// with the function's exit type; 30 functions still differ. Joined tuple
+/// literals stay typed by their annotation: Rust keeps them `i64`, but the
+/// native backend refuses such literals (`aggregate_join` in stage2-gate).
+const MIN_SAME_PORT_FUNCTIONS: usize = 18112;
 
 /// Set to print the Rust and Stage 2 bodies of each function that differs.
 const SHOW_DIFFS: &str = "VESPER_STAGE2_CALLS_DIFFS";
@@ -363,6 +370,16 @@ const MORE_ROOTS_TASK: u64 = 8;
 
 /// Libraries and their export roots.
 const LIBRARIES: &[(&str, &str, &[&str])] = &[
+    (
+        "never_let_tail",
+        "pub fn lt_at(in s: Slice[u32], i: u64) -> bool { match s.try_get(i) { Option::Some(a) => { a < 3 }, _ => { let rejected: Never = { return false; }; rejected }, } }",
+        &["lt_at"],
+    ),
+    (
+        "option_try_exit",
+        "pub fn pick(s: Slice[u32], i: u64) -> Option[u32] { let v = s.try_get(i)?; Option::Some(v) }",
+        &["pick"],
+    ),
     (
         "arith",
         "pub fn add3(a: i64, b: i64, c: i64) -> i64 { wrapping_add(wrapping_add(a, b), c) }

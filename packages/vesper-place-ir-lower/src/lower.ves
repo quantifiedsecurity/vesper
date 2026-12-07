@@ -1716,20 +1716,24 @@ fn lower_early_try(inout l: L, ex: Ex, value: u32, result: u32) -> u32 {
     set_param(inout l, join, joined);
     let ok_block = new_block(inout l);
     let err_block = new_block(inout l);
+    // Rust's desugaring puts the failure pattern, the payload binder and the
+    // exit at the `?` token, the last byte of the expression.
+    let mut question = ex;
+    question.s0 = wrapping_sub(ex.s1, 1);
+    let source = early_try_name(inout l, ex);
     let ops_start = l.operands.len();
     put(inout l, w(value), Tag::Value);
     put(inout l, 2, Tag::Raw);
-    try_pattern(inout l, ex, ok, field, NONE32);
+    try_pattern_with(inout l, ex, question, ok, field, source);
     put(inout l, ok_block, Tag::Block);
-    try_pattern(inout l, ex, err, if has_error { field } else { NONE32 }, NONE32);
+    try_pattern(inout l, question, err, if has_error { field } else { NONE32 }, NONE32);
     put(inout l, err_block, Tag::Block);
     set_term(inout l, l.cur_block, Term::Match, ops_start);
 
     let mark = l.alias_trail.len();
     l.cur_block = ok_block;
     restore(inout l, mark);
-    let source = early_try_name(inout l, ex);
-    let ok_value = bind_try_payload(inout l, ex, value, ok, field, out_ty, source);
+    let ok_value = bind_try_payload_at(inout l, ex, question, value, ok, field, out_ty, source);
     jump(inout l, l.cur_block, join, ok_value);
 
     l.cur_block = err_block;
@@ -1740,11 +1744,10 @@ fn lower_early_try(inout l: L, ex: Ex, value: u32, result: u32) -> u32 {
     } else {
         let bind_at = l.operands.len();
         put(inout l, w(value), Tag::Value);
-        try_pattern(inout l, ex, err, NONE32, NONE32);
+        try_pattern(inout l, question, err, NONE32, NONE32);
         let _bound = emit_at(inout l, Op::Bind, bind_at, ex.s0, ex.s1, l.ctx.types.unit);
         NONE32
     };
-    let never = l.ctx.types.named0(l.ctx.world.k.never);
     let data_at = l.operands.len();
     put(inout l, w(err), Tag::Name);
     put(inout l, if has_error { 1 } else { 0 }, Tag::Raw);
@@ -1756,7 +1759,7 @@ fn lower_early_try(inout l: L, ex: Ex, value: u32, result: u32) -> u32 {
     let exit_at = l.operands.len();
     put(inout l, w(wrapped), Tag::Value);
     put(inout l, w(l.owner), Tag::Name);
-    let _exit = emit_at(inout l, Op::Exit, exit_at, ex.s0, ex.s1, never);
+    let _exit = emit_at(inout l, Op::Exit, exit_at, ex.s0, ex.s1, out_ty);
     set_term(inout l, l.cur_block, Term::Unreachable, l.operands.len());
     let dead_value = after_jump(inout l, ex);
     jump(inout l, l.cur_block, join, dead_value);
@@ -1832,14 +1835,20 @@ fn lower_try(inout l: L, ex: Ex, value: u32, result: u32, early_return: bool) ->
 }
 
 fn try_pattern(inout l: L, ex: Ex, constructor: u32, field: u32, bind: u32) {
+    try_pattern_with(inout l, ex, ex, constructor, field, bind);
+}
+
+// `try_pattern` with the payload pattern at `payload`'s span, not the
+// constructor's (Rust's `?` desugaring puts the payload binder at the `?`).
+fn try_pattern_with(inout l: L, ex: Ex, payload: Ex, constructor: u32, field: u32, bind: u32) {
     try_constructor(inout l, ex, constructor, field);
     if field == NONE32 {
         return;
     }
     let kind: u8 = if bind == NONE32 { Pat::Wild } else { Pat::Bind };
     put(inout l, widen_u64(kind), Tag::Raw);
-    put(inout l, ex.s0, Tag::Raw);
-    put(inout l, ex.s1, Tag::Raw);
+    put(inout l, payload.s0, Tag::Raw);
+    put(inout l, payload.s1, Tag::Raw);
     if bind != NONE32 {
         put(inout l, w(bind), Tag::Name);
     }
@@ -1875,12 +1884,25 @@ fn bind_try_payload(
     ty: u32,
     source: u32
 ) -> u32 {
+    bind_try_payload_at(inout l, ex, ex, scrutinee, constructor, field, ty, source)
+}
+
+fn bind_try_payload_at(
+    inout l: L,
+    ex: Ex,
+    payload: Ex,
+    scrutinee: u32,
+    constructor: u32,
+    field: u32,
+    ty: u32,
+    source: u32
+) -> u32 {
     let id = fresh(inout l);
     let local = slot_name(inout l, "$slot", id, source, "");
     set_local(inout l, local, ty);
     let bind_at = l.operands.len();
     put(inout l, w(scrutinee), Tag::Value);
-    try_pattern(inout l, ex, constructor, field, local);
+    try_pattern_with(inout l, ex, payload, constructor, field, local);
     let _bound = emit_at(inout l, Op::Bind, bind_at, ex.s0, ex.s1, l.ctx.types.unit);
     // A synthetic error read shares the Try span with the success value.
     let projections = ChunkSeq::new[u64]();
