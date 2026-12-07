@@ -147,7 +147,8 @@ pub fn request_step(
     in object: Slice[u8],
     has_request: bool,
     in request: Slice[u8],
-    sink discovery: Option[PackageGraph]
+    sink discovery: Option[PackageGraph],
+    optimize: bool
 ) -> u64 eff [Ffi[StdFs]] {
     handle Fail[IoError] in {
         if has_request {
@@ -170,7 +171,8 @@ pub fn request_step(
             in parked[start..end],
             in parked[end..parked.len()],
             sink discovery,
-            in object
+            in object,
+            optimize
         );
         if made { OBJECT_BUILT } else { OBJECT_NO_CALLS }
     } with {
@@ -182,7 +184,8 @@ pub fn request_step(
 pub fn request_step_shared(
     sink front: LibraryFront,
     in triple: Slice[u8],
-    in object: Slice[u8]
+    in object: Slice[u8],
+    optimize: bool
 ) -> u64 eff [Ffi[StdFs]] {
     // Native lowering can reclaim the retained assembly arena. Only read
     // the parked interface and install the I/O handler after that reset.
@@ -190,7 +193,12 @@ pub fn request_step_shared(
     // check and the lowering, as Rust's `compile_package_module` does. Each
     // answers its error text by value: its heap reset frees the cell of an
     // `inout` argument made here.
-    let (optimized, optimize_why) = optimize_library_front(sink front);
+    // An unoptimized build (`--no-opt`) lowers the first check as it is.
+    let (optimized, optimize_why) = if optimize {
+        optimize_library_front(sink front)
+    } else {
+        (Option::Some(front), ChunkSeq::new[u8]())
+    };
     let (lowered, lower_why) = match optimized {
         Option::Some(f) => stage2_lower_library_front(sink f),
         Option::None => (Option::None, optimize_why),
@@ -198,7 +206,7 @@ pub fn request_step_shared(
     match lowered {
         Option::Some(program) => {
             let mut program = program;
-            request_step_lowered(inout program, in triple, in object)
+            request_step_lowered(inout program, in triple, in object, optimize)
         },
         Option::None => {
             let why = native_front_end_error(in lower_why.as_slice());
@@ -216,7 +224,8 @@ pub fn request_step_shared(
 fn request_step_lowered(
     inout program: Lowered,
     in triple: Slice[u8],
-    in object: Slice[u8]
+    in object: Slice[u8],
+    optimize: bool
 ) -> u64 eff [Ffi[StdFs]] {
     handle Fail[IoError] in {
         let parked = read_path(in object);
@@ -224,7 +233,13 @@ fn request_step_lowered(
         let start = WORD_BYTES;
         let end = wrapping_add(start, n);
         let made = if end >= start && end <= parked.len() {
-            write_native_request_lowered(inout program, in triple, in parked[start..end], in object)
+            write_native_request_lowered(
+                inout program,
+                in triple,
+                in parked[start..end],
+                in object,
+                optimize
+            )
         } else {
             let empty = ChunkSeq::new[u8]();
             write_path(in object, in empty.as_slice());

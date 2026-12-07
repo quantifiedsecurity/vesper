@@ -23,7 +23,9 @@ use self::calls_input::{
 // NaN canonicalization for a program with a `DetFloat` function, the
 // object's module name, no CLIF text kept, and instructions that carry
 // their source locations.
-const FLAGS: Str = "enable_llvm_abi_extensions=true;is_pic=true;opt_level=speed";
+const FLAGS: Str = "enable_llvm_abi_extensions=true;is_pic=true";
+// An optimized build's ISA setting (`isa_with_flags`' `speed`).
+const SPEED_FLAG: Str = ";opt_level=speed";
 const NAN_FLAG: Str = ";enable_nan_canonicalization=true";
 const NO_UNWIND_FLAG: Str = ";unwind_info=false";
 const MODULE_NAME: Str = "vesper";
@@ -92,11 +94,19 @@ pub fn append_windows_stack_probes(in triple: Slice[u8], inout flags: ChunkSeq[u
 }
 
 // The request's bytes before the calls wire (the header and the exports).
-fn request_prefix(in triple: Slice[u8], in e: NativeExports, in calls: CallsInput) -> ChunkSeq[u8] {
+fn request_prefix(
+    in triple: Slice[u8],
+    in e: NativeExports,
+    in calls: CallsInput,
+    optimize: bool
+) -> ChunkSeq[u8] {
     let mut q: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put_bytes(inout q, in triple);
     let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
     flags.extend(in FLAGS.as_bytes());
+    if optimize {
+        flags.extend(in SPEED_FLAG.as_bytes());
+    }
     if contains(in triple, LINUX) || contains(in triple, DARWIN) {
         flags.extend(in NO_UNWIND_FLAG.as_bytes());
     }
@@ -142,9 +152,10 @@ fn request_of(
     in triple: Slice[u8],
     in e: NativeExports,
     in interface: Slice[u8],
-    in calls: CallsInput
+    in calls: CallsInput,
+    optimize: bool
 ) -> ChunkSeq[u8] {
-    let mut q = request_prefix(in triple, in e, in calls);
+    let mut q = request_prefix(in triple, in e, in calls, optimize);
     put_calls_wire(inout q, in calls);
     let suffix = request_suffix(in triple, in e, in interface);
     q.extend(in suffix.as_slice());
@@ -189,9 +200,10 @@ fn write_request(
     in triple: Slice[u8],
     in e: NativeExports,
     in interface: Slice[u8],
-    in calls: CallsInput
+    in calls: CallsInput,
+    optimize: bool
 ) eff [Ffi[StdFs], Fail[IoError]] {
-    let mut head = request_prefix(in triple, in e, in calls);
+    let mut head = request_prefix(in triple, in e, in calls, optimize);
     put_word(inout head, calls_wire_len(in calls));
     write_path(in path, in head.as_slice());
     append_words(in path, in calls.head);
@@ -211,7 +223,14 @@ pub fn native_request(
     in interface: Slice[u8],
     in wrappers: Slice[u8]
 ) -> (bool, ChunkSeq[u8]) eff [Ffi[StdFs]] {
-    native_request_with_discovery(in root, in triple, in interface, in wrappers, Option::None)
+    native_request_with_discovery(
+        in root,
+        in triple,
+        in interface,
+        in wrappers,
+        Option::None,
+        OPTIMIZE
+    )
 }
 
 // `native_request_with_discovery`'s request written to the file `path` by
@@ -223,7 +242,8 @@ pub fn write_native_request_with_discovery(
     in interface: Slice[u8],
     in wrappers: Slice[u8],
     sink discovery: Option[PackageGraph],
-    in path: Slice[u8]
+    in path: Slice[u8],
+    optimize: bool
 ) -> bool eff [Ffi[StdFs], Fail[IoError]] {
     let e = native_exports(in interface);
     let os = target_os(in triple);
@@ -231,7 +251,7 @@ pub fn write_native_request_with_discovery(
         in root,
         in os.as_slice(),
         in e.roots.as_slice(),
-        OPTIMIZE,
+        optimize,
         in wrappers,
         sink discovery
     );
@@ -240,7 +260,7 @@ pub fn write_native_request_with_discovery(
         write_path(in path, in why.as_slice());
         return false;
     }
-    write_request(in path, in triple, in e, in interface, in calls);
+    write_request(in path, in triple, in e, in interface, in calls, optimize);
     true
 }
 
@@ -249,7 +269,8 @@ pub fn native_request_with_discovery(
     in triple: Slice[u8],
     in interface: Slice[u8],
     in wrappers: Slice[u8],
-    sink discovery: Option[PackageGraph]
+    sink discovery: Option[PackageGraph],
+    optimize: bool
 ) -> (bool, ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let e = native_exports(in interface);
     let os = target_os(in triple);
@@ -257,11 +278,11 @@ pub fn native_request_with_discovery(
         in root,
         in os.as_slice(),
         in e.roots.as_slice(),
-        OPTIMIZE,
+        optimize,
         in wrappers,
         sink discovery
     );
-    request_from_calls(in triple, in e, in interface, in calls)
+    request_from_calls(in triple, in e, in interface, in calls, optimize)
 }
 
 // The request for `program` written to the file `path` by
@@ -272,7 +293,8 @@ pub fn write_native_request_lowered(
     inout program: Lowered,
     in triple: Slice[u8],
     in interface: Slice[u8],
-    in path: Slice[u8]
+    in path: Slice[u8],
+    optimize: bool
 ) -> bool eff [Ffi[StdFs], Fail[IoError]] {
     let e = native_exports(in interface);
     let os = target_os(in triple);
@@ -280,14 +302,14 @@ pub fn write_native_request_lowered(
         inout program,
         in os.as_slice(),
         in e.roots.as_slice(),
-        OPTIMIZE
+        optimize
     );
     let (made, why) = declined_request(in calls);
     if !made {
         write_path(in path, in why.as_slice());
         return false;
     }
-    write_request(in path, in triple, in e, in interface, in calls);
+    write_request(in path, in triple, in e, in interface, in calls, optimize);
     true
 }
 
@@ -319,13 +341,14 @@ fn request_from_calls(
     in triple: Slice[u8],
     in exports: NativeExports,
     in interface: Slice[u8],
-    in calls: CallsInput
+    in calls: CallsInput,
+    optimize: bool
 ) -> (bool, ChunkSeq[u8]) {
     let (made, why) = declined_request(in calls);
     if !made {
         return (false, why);
     }
-    let req = request_of(in triple, in exports, in interface, in calls);
+    let req = request_of(in triple, in exports, in interface, in calls, optimize);
     (true, req)
 }
 

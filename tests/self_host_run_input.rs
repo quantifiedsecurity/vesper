@@ -221,11 +221,12 @@ fn check_selected_entry_sites() {
             "entry {name}"
         );
     }
-    // Indirect targets can reach the unsupported closure in this module.
+    // Indirect targets reach the closure in this module, whose site the
+    // package now writes.
     for name in ["indirect", "closure"] {
         assert_eq!(
             vesper_entry_answer(source, name, DEFAULT_FUEL),
-            Answer::Declined("run input: a handler, closure, `?` or effect operation call".into()),
+            rust_entry_answer(&world, name, false, DEFAULT_FUEL),
             "entry {name}"
         );
     }

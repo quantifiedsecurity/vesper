@@ -21,6 +21,7 @@ use @vesper/check-data::types::{TyKind};
 use @vesper/check-data::util::{add, inc, n32, put_text_words, u32_at, w};
 use @vesper/check-lower-input::{lowered_run_source};
 use @vesper/place-ir-lower::lower::{L};
+use self::float_modes::{float_mode_words};
 use self::sites::{Sites, empty_sites, effect_sites};
 use @vesper/place-ir::{InstRow, Program, put_names, put_program_section, put_types};
 use @vesper/place-ir::codes::{Op};
@@ -54,7 +55,6 @@ const FLOAT_MODE_DENORM: Str = "ConstDenorm";
 
 const REASON_LOWERING: Str = "run input: the Vesper lowering declines";
 const REASON_SITES: Str = "run input: a handler, closure, `?` or effect operation call";
-const REASON_FLOAT_MODES: Str = "run input: a float mode";
 
 fn byte_at(in bytes: Slice[u8], i: u64) -> u8 {
     match bytes.try_get(i) {
@@ -90,13 +90,10 @@ fn mentions(in source: Str, in needle: Str) -> bool {
 // Why an input is declined.
 const WHY_LOWERING: u64 = 0;
 const WHY_SITES: u64 = 1;
-const WHY_FLOAT_MODES: u64 = 2;
 
 fn reason(why: u64) -> Str {
     if why == WHY_SITES {
         REASON_SITES
-    } else if why == WHY_FLOAT_MODES {
-        REASON_FLOAT_MODES
     } else {
         REASON_LOWERING
     }
@@ -327,6 +324,34 @@ pub fn lowered_replay_input(in low: L, entry: u32, fuel: u64) -> Option[ChunkSeq
     Option::Some(le_bytes(in words))
 }
 
+// `Runtime::run`'s refusals of an entry (`run_entry_error` of
+// @vesper/driver-front, which reads them from the collected world).
+const ENTRY_MISSING: Str = "missing entry function";
+const ENTRY_TAKES_ARGUMENTS: Str = "entry function must take no arguments";
+const ENTRY_UNHANDLED_EFFECTS: Str = "entry must handle all effects";
+
+// The error `Runtime::run` gives for the entry `entry` of the lowered module
+// `l`, or empty when it can run: it is a function without parameters and
+// leaves no effect unhandled (no instance, no row tail).
+pub fn lowered_entry_error(in l: L, in entry: Str) -> Str {
+    let symbol = l.ctx.names.lookup(in entry.as_bytes());
+    for i in 0..l.ast.fns.len() {
+        let f = l.ast.function(i);
+        if f.name != symbol {
+            continue;
+        }
+        if f.param_count != 0 {
+            return ENTRY_TAKES_ARGUMENTS;
+        }
+        let row = l.ctx.types.row(f.effects);
+        if row.n != 0 || row.tail != 0 {
+            return ENTRY_UNHANDLED_EFFECTS;
+        }
+        return "";
+    }
+    ENTRY_MISSING
+}
+
 // The input words for `source` run from `entry` with `fuel`, or None with
 // the reason in `why`.
 pub fn run_input_words(
@@ -358,10 +383,6 @@ fn checked_words(
     fuel: u64,
     inout why: u64
 ) -> Option[ChunkSeq[u64]] {
-    if mentions(in source, in FLOAT_MODE_DET) || mentions(in source, in FLOAT_MODE_DENORM) {
-        why = WHY_FLOAT_MODES;
-        return Option::None;
-    }
     let mut sites = empty_sites();
     let entry_name = l.ctx.names.intern(in entry.as_bytes());
     if has_sites(in l.program, in l.ctx.names, entry_name, in sites) {
@@ -378,9 +399,7 @@ fn checked_words(
     o.push(inc(w(runtime_error)));
     o.push(sites.edges_at.len());
     o.extend(in sites.words.as_slice());
-    // NaN mode and flush rows.
-    o.push(0);
-    o.push(0);
+    float_mode_words(in l, inout o);
     Option::Some(o)
 }
 
@@ -469,13 +488,14 @@ fn word_replay_input(in source: Str, in entry: Str, fuel: u64) -> Option[ChunkSe
     let mut code = 0u64;
     let mut atomic = false;
     let mut l = lowered_run_source(in source, inout atomic, inout code)?;
+    // The verifier's replay leaves the float modes out.
+    if mentions(in source, in FLOAT_MODE_DET) || mentions(in source, in FLOAT_MODE_DENORM) {
+        return Option::None;
+    }
     let sym = l.ctx.names.lookup(in entry.as_bytes());
     let sites = empty_sites();
     if has_sites(in l.program, in l.ctx.names, sym, in sites) {
-        if atomic
-            || mentions(in source, in FLOAT_MODE_DET)
-            || mentions(in source, in FLOAT_MODE_DENORM)
-        {
+        if atomic {
             return Option::None;
         }
         return lowered_replay_input(in l, sym, fuel);

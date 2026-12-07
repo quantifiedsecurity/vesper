@@ -1,0 +1,97 @@
+// The evaluator's float modes (`FloatMode` of tests/common/run_words.rs):
+// whether the program canonicalises NaN results (`eff [DetFloat]` anywhere,
+// `needs_nan_canonicalization`), and the instructions (global indices) inside
+// `eff [ConstDenorm]` code, whose float operations flush subnormals
+// (`const_denorm_spans`, `flushes_subnormals`).
+use @vesper/check-data::util::{add, inc, w};
+use @vesper/place-ir-lower::lower::{L};
+
+// `Names::lookup` of a name never interned.
+const MISSING_NAME: u32 = 4294967295;
+const DET_FLOAT: Str = "DetFloat";
+const CONST_DENORM: Str = "ConstDenorm";
+
+// Whether the effect row `effects` names `wanted`.
+fn row_names(in l: L, effects: u32, wanted: u32) -> bool {
+    let row = l.ctx.types.row(effects);
+    for i in 0..widen_u64(row.n) {
+        if l.ctx.types.effect_at(add(widen_u64(row.a), i)).name == wanted {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether some function's row (a closure or a handler body is a function of
+// its own here) names `wanted`.
+fn some_row_names(in l: L, wanted: u32) -> bool {
+    if wanted == MISSING_NAME {
+        return false;
+    }
+    for fi in 0..l.ast.fns.len() {
+        let f = l.ast.function(fi);
+        if row_names(in l, f.effects, wanted) {
+            return true;
+        }
+    }
+    false
+}
+
+// The source spans (start, end pairs) of the bodies of functions whose row
+// names `ConstDenorm`.
+fn denorm_spans(in l: L) -> ChunkSeq[u64] {
+    let mut spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let wanted = l.ctx.names.lookup(in CONST_DENORM.as_bytes());
+    if wanted == MISSING_NAME {
+        return spans;
+    }
+    for fi in 0..l.ast.fns.len() {
+        let f = l.ast.function(fi);
+        if f.has_body && row_names(in l, f.effects, wanted) {
+            let body = l.ast.ex(f.body);
+            spans.push(body.s0);
+            spans.push(body.s1);
+        }
+    }
+    spans
+}
+
+// The program's instructions in serialization order whose span lies inside
+// one of `spans`.
+fn flushed(in l: L, in spans: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut flush: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if spans.len() == 0 {
+        return flush;
+    }
+    let mut global: u64 = 0;
+    for f in l.program.fns {
+        for bi in f.b0..add(f.b0, f.bc) {
+            let b = l.program.block(bi);
+            for ii in b.i0..add(b.i0, b.ic) {
+                let inst = l.program.inst(ii);
+                let mut k: u64 = 0;
+                while k < spans.len() {
+                    let start = spans.try_get(k).unwrap_or(0);
+                    let end = spans.try_get(inc(k)).unwrap_or(0);
+                    if start <= inst.s0 && inst.s1 <= end && inst.s0 < inst.s1 {
+                        flush.push(global);
+                        break;
+                    }
+                    k = add(k, 2);
+                }
+                global = inc(global);
+            }
+        }
+    }
+    flush
+}
+
+// The words that follow the site table: the NaN flag, the flush count and
+// the flushed instructions.
+pub fn float_mode_words(in l: L, inout words: ChunkSeq[u64]) {
+    let det = l.ctx.names.lookup(in DET_FLOAT.as_bytes());
+    words.push(if some_row_names(in l, det) { 1 } else { 0 });
+    let flush = flushed(in l, in denorm_spans(in l));
+    words.push(flush.len());
+    words.extend(in flush.as_slice());
+}

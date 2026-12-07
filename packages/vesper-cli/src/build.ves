@@ -29,11 +29,10 @@
 // verifier flags, `--tee` and `--codegen`.
 use @vesper/driver::{
     Args, Options, cmd_build, eq, exclusive, format_windows_linker_failed, has, item_count,
-    lib_default_name, lib_has_instances, lib_job_checks, lib_mode, list_link_search, parse,
-    parsed_help, parsed_ok, slot_entry, slot_input, slot_interface, slot_lib_name, slot_linker,
-    slot_output, slot_rust_binding, slot_rust_types, slot_target, slot_target_features, value_end,
-    value_start, windows_link_args_nul, windows_lld_link_candidates_nul, windows_linker_flavor,
-    with_extension
+    lib_default_name, lib_job_checks, lib_mode, list_instance, list_link_search, parse, parsed_help,
+    parsed_ok, slot_entry, slot_input, slot_interface, slot_lib_name, slot_linker, slot_output,
+    slot_rust_binding, slot_rust_types, slot_target, slot_target_features, value_end, value_start,
+    windows_link_args_nul, windows_lld_link_candidates_nul, windows_linker_flavor, with_extension
 };
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/codegen-export::iface::{
@@ -51,9 +50,10 @@ use @vesper/exe-builder::object::{
 };
 use @vesper-std/env::{os_name, var_bytes};
 use self::msvc::find_msvc_if;
-use self::single::{package_new, package_remove};
+use self::single::{package_new, package_new_lib, package_remove};
 use @vesper-std/fs::{
-    IoError, arch_name, error_text, is_file_path, read_path, remove_file, write_stderr, write_stdout
+    IoError, arch_name, error_text, is_file_path, read_path, remove_file, write_path, write_stderr,
+    write_stdout
 };
 use @vesper-std/process::{
     ProcCommand, arg_bytes, capture, command_path, env_bytes, release, spawn,
@@ -175,13 +175,18 @@ const BUILT: Str = "built ";
 const WHAT_NOT_YET: Str = "build";
 const OBJECT_NOT_WRITTEN: Str = ": the object could not be written";
 // What `build` does not take yet, after `vesper: build `.
-const NOT_YET_INSTANCE: Str = "--lib with --instance";
+// An `--instance` spec as a directive line of the root module.
+const INSTANCE_DIRECTIVE_LINE: Str = "// @export instance ";
+const NEWLINE_BYTE_INSTANCE: u8 = 10;
 const NOT_YET_LIB_FILE: Str = "--lib of a single source file";
-const NOT_YET_LIB_NO_OPT: Str = "--lib with --no-opt";
+const NOT_YET_LIB_TENSOR: Str = "--lib of a tensor program";
 // Why Stage 2's library steps stopped, after `vesper: build --lib: `.
 const LIB_PREFIX: Str = "build --lib: ";
 const LIB_DECLINED: Str = "Stage 2's export plan declined the library (reason ";
 const LIB_DECLINED_END: Str = ")";
+// The Rust CLI's answer to a library without a `pub fn`
+// (src/native_export.rs, `ExportError::NoExports`).
+const LIB_NO_EXPORTS: Str = "library has no `pub fn` to export";
 const LIB_NO_INTERFACE: Str = "the parked interface did not read back";
 // `vesper build --lib`'s summary: `built <object> (<n> exported
 // function(s), <abi>)`.
@@ -202,7 +207,22 @@ const DIGIT_ZERO: u64 = 48;
 const NO_HEAP_MARK: u64 = 0;
 const NOT_YET_EXCLUSIVE: Str = "--verify, --verify-policy, --tee and --codegen";
 const NOT_YET_NO_OPT: Str = "--no-opt";
-const NOT_YET_FEATURES: Str = "--target-features";
+// `--target-features`: Rust's feature names are split at `,`, and each one
+// that names a Cranelift ISA setting of the target's architecture turns it on
+// (`native::set_target_features`, `cranelift_feature`); any other changes
+// nothing.
+// Why the request's flags could not be rewritten.
+const NOT_YET_FEATURES: Str = "--target-features: the parked request did not read back";
+const FEATURE_SEPARATOR: u8 = 44;
+const TRIPLE_SEPARATOR: u8 = 45;
+const CARRIAGE_RETURN: u8 = 13;
+const REQUEST_WORD_BYTES: u64 = 8;
+const BYTE_BITS: u32 = 8;
+const BYTE_MASK: u64 = 255;
+const SETTING_SEPARATOR: Str = ";";
+const SETTING_ON: Str = "=true";
+const ARCH_PREFIX_X86_64: Str = "x86_64";
+const ARCH_PREFIX_AARCH64: Str = "aarch64";
 const NOT_YET_TARGET: Str = "--target ";
 const NOT_YET_WINDOWS_VSYS: Str = "for Windows targets with MASM package objects or static .vsys libraries";
 const NOT_YET_COMMAND: Str = "of another command";
@@ -891,16 +911,226 @@ fn not_invoked(in linker: Slice[u8], e: IoError) -> u64 eff [Ffi[StdFs], Fail[Io
     error(in m.as_slice())
 }
 
+// The Cranelift ISA setting of the x86-64 feature `name` (Rust's name), or
+// empty.
+fn x86_setting(in name: Slice[u8]) -> Str {
+    if eq(in name, in "sse3") {
+        "has_sse3"
+    } else if eq(in name, in "ssse3") {
+        "has_ssse3"
+    } else if eq(in name, in "sse4.1") {
+        "has_sse41"
+    } else if eq(in name, in "sse4.2") {
+        "has_sse42"
+    } else if eq(in name, in "popcnt") {
+        "has_popcnt"
+    } else if eq(in name, in "avx") {
+        "has_avx"
+    } else if eq(in name, in "avx2") {
+        "has_avx2"
+    } else if eq(in name, in "fma") {
+        "has_fma"
+    } else if eq(in name, in "bmi1") {
+        "has_bmi1"
+    } else if eq(in name, in "bmi2") {
+        "has_bmi2"
+    } else if eq(in name, in "lzcnt") {
+        "has_lzcnt"
+    } else if eq(in name, in "cmpxchg16b") {
+        "has_cmpxchg16b"
+    } else if eq(in name, in "avx512f") {
+        "has_avx512f"
+    } else if eq(in name, in "avx512vl") {
+        "has_avx512vl"
+    } else if eq(in name, in "avx512dq") {
+        "has_avx512dq"
+    } else if eq(in name, in "avx512bitalg") {
+        "has_avx512bitalg"
+    } else if eq(in name, in "avx512vbmi") {
+        "has_avx512vbmi"
+    } else {
+        ""
+    }
+}
+
+// The Cranelift ISA setting of the AArch64 feature `name`, or empty.
+fn aarch64_setting(in name: Slice[u8]) -> Str {
+    if eq(in name, in "lse") {
+        "has_lse"
+    } else if eq(in name, in "paca") {
+        "has_pauth"
+    } else if eq(in name, in "fp16") {
+        "has_fp16"
+    } else {
+        ""
+    }
+}
+
+// Whether `triple` starts with the architecture `arch`.
+fn arch_is(in triple: Slice[u8], in arch: Str) -> bool {
+    let a = arch.as_bytes();
+    if triple.len() <= a.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if triple.try_get(i).unwrap_or(0) != a.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    triple.try_get(a.len()).unwrap_or(0) == TRIPLE_SEPARATOR
+}
+
+// The request's extra ISA flags for `--target-features`: `;setting=true` for
+// each feature of `list` that the target's architecture has a setting for.
+fn feature_flags(in triple: Slice[u8], in list: Slice[u8]) -> ChunkSeq[u8] {
+    let x86 = arch_is(in triple, in ARCH_PREFIX_X86_64);
+    let arm = arch_is(in triple, in ARCH_PREFIX_AARCH64);
+    let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    // One more step than the list has bytes: the last name ends at its end.
+    for i in 0..wrapping_add(list.len(), 1) {
+        let c = list.try_get(i).unwrap_or(FEATURE_SEPARATOR);
+        if c != FEATURE_SEPARATOR && i < list.len() {
+            name.push(c);
+            continue;
+        }
+        let trimmed = trim_spaces(in name.as_slice());
+        let setting = if x86 {
+            x86_setting(in trimmed.as_slice())
+        } else if arm {
+            aarch64_setting(in trimmed.as_slice())
+        } else {
+            ""
+        };
+        if setting.len() != 0 {
+            flags.extend(in SETTING_SEPARATOR.as_bytes());
+            flags.extend(in setting.as_bytes());
+            flags.extend(in SETTING_ON.as_bytes());
+        }
+        name.clear();
+    }
+    flags
+}
+
+// `bytes` without leading and trailing ASCII whitespace (`str::trim` of a
+// feature name).
+fn trim_spaces(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut start = 0;
+    let mut end = bytes.len();
+    while start < end && is_space(bytes.try_get(start).unwrap_or(0)) {
+        start = wrapping_add(start, 1);
+    }
+    while end > start && is_space(bytes.try_get(wrapping_sub(end, 1)).unwrap_or(0)) {
+        end = wrapping_sub(end, 1);
+    }
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in start..end {
+        buf.push(bytes.try_get(i).unwrap_or(0));
+    }
+    buf
+}
+
+fn is_space(c: u8) -> bool {
+    c == SPACE || c == TAB_BYTE || c == NEWLINE || c == CARRIAGE_RETURN
+}
+
+fn put_request_word(inout buf: ChunkSeq[u8], v: u64) {
+    for b in 0..REQUEST_WORD_BYTES {
+        buf.push(wrapping_u8(
+            wrapping_shr_u64(v, wrapping_mul(wrapping_u32(b), BYTE_BITS)) & BYTE_MASK
+        ));
+    }
+}
+
+// The parked request at `object` with `extra` appended to its ISA flags
+// (the request's second field, after the triple), written back. False when
+// the request does not read as a header or cannot be written.
+fn add_request_flags(in object: Slice[u8], in extra: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    if extra.len() == 0 {
+        return true;
+    }
+    let req = parked_text(in object);
+    let at = req.as_slice();
+    let triple_len = match at.try_read_u64_le(0) {
+        Option::Some(n) => n,
+        Option::None => return false,
+    };
+    let flags_at = wrapping_add(REQUEST_WORD_BYTES, triple_len);
+    let flags_len = match at.try_read_u64_le(flags_at) {
+        Option::Some(n) => n,
+        Option::None => return false,
+    };
+    let flags_start = wrapping_add(flags_at, REQUEST_WORD_BYTES);
+    let flags_end = wrapping_add(flags_start, flags_len);
+    if flags_end > at.len() {
+        return false;
+    }
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..flags_at {
+        buf.push(at.try_get(i).unwrap_or(0));
+    }
+    put_request_word(inout buf, wrapping_add(flags_len, extra.len()));
+    for i in flags_start..flags_end {
+        buf.push(at.try_get(i).unwrap_or(0));
+    }
+    buf.extend(in extra);
+    for i in flags_end..at.len() {
+        buf.push(at.try_get(i).unwrap_or(0));
+    }
+    handle Fail[IoError] in {
+        write_path(in object, in buf.as_slice());
+        true
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    }
+}
+
+// Apply `--target-features` to the request parked at `object`: false when
+// it could not be rewritten.
+fn apply_target_features(
+    in o: Options,
+    in triple: Slice[u8],
+    in object: Slice[u8]
+) -> bool eff [Ffi[StdFs]] {
+    if !has(in o, slot_target_features()) {
+        return true;
+    }
+    let list = value(in o, slot_target_features());
+    let extra = feature_flags(in triple, in list.as_slice());
+    add_request_flags(in object, in extra.as_slice())
+}
+
+// The `--instance` specs as `// @export instance <spec>` lines, one each.
+fn instance_directives(in o: Options) -> ChunkSeq[u8] {
+    let mut lines: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..item_count(in o) {
+        if o.item_kind.try_get(i).unwrap_or(list_link_search()) != list_instance() {
+            continue;
+        }
+        let from = o.item_start.try_get(i).unwrap_or(0);
+        let to = o.item_end.try_get(i).unwrap_or(0);
+        lines.extend(in INSTANCE_DIRECTIVE_LINE.as_bytes());
+        for k in from..to {
+            lines.push(o.text.try_get(k).unwrap_or(0));
+        }
+        lines.push(NEWLINE_BYTE_INSTANCE);
+    }
+    lines
+}
+
 // What `build` does not take here yet, or empty.
 pub fn declined(in o: Options) -> ChunkSeq[u8] {
+    declined_options(in o, false)
+}
+
+// `declined`, where a library (`lib`) builds unoptimized under `--no-opt`.
+fn declined_options(in o: Options, lib: bool) -> ChunkSeq[u8] {
     if exclusive(in o) {
         return str_bytes(in NOT_YET_EXCLUSIVE);
     }
-    if !o.optimize || !o.ast_optimize {
+    if !lib && (!o.optimize || !o.ast_optimize) {
         return str_bytes(in NOT_YET_NO_OPT);
-    }
-    if has(in o, slot_target_features()) {
-        return str_bytes(in NOT_YET_FEATURES);
     }
     if has(in o, slot_target()) {
         let target = value(in o, slot_target());
@@ -963,7 +1193,7 @@ pub fn is_single_file_build(in args: Args) -> bool eff [Ffi[StdFs]] {
         return false;
     }
     let o = parsed.options;
-    if o.command != cmd_build() || lib_mode(in o) {
+    if o.command != cmd_build() {
         return false;
     }
     let input = value(in o, slot_input());
@@ -1034,6 +1264,10 @@ fn build_executable(
         let text = parked_text(in object.as_slice());
         remove_quietly(in object.as_slice());
         return error(in text.as_slice());
+    }
+    if !apply_target_features(in o, in triple.as_slice(), in object.as_slice()) {
+        remove_quietly(in object.as_slice());
+        return not_yet_str(in NOT_YET_FEATURES);
     }
     let built = object_from_request(in object.as_slice());
     if built.reason != OBJECT_BUILT {
@@ -1187,6 +1421,22 @@ fn remove_lib_outputs(in o: Options) eff [Ffi[StdFs]] {
     }
 }
 
+// What `build --lib` refuses before it builds: the library flags that do
+// not apply, and what the Rust-free build does not take yet. The exit
+// status, or None when the build may go on.
+fn lib_refused(in o: Options) -> Option[u64] eff [Ffi[StdFs], Fail[IoError]] {
+    let mut checks: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    lib_job_checks(in o, inout checks);
+    if checks.len() != 0 {
+        return Option::Some(error(in checks.as_slice()));
+    }
+    let what = declined_options(in o, true);
+    if what.len() != 0 {
+        return Option::Some(not_yet(in what.as_slice()));
+    }
+    Option::None
+}
+
 // `vesper build --lib` with the parsed options `o`. The exit status.
 fn build_lib(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Fail[IoError]] {
     // The Rust CLI loads the input before it checks the library flags.
@@ -1197,24 +1447,53 @@ fn build_lib(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift],
             return unreadable;
         }
     }
-    let mut checks: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    lib_job_checks(in o, inout checks);
-    if checks.len() != 0 {
-        return error(in checks.as_slice());
-    }
-    if lib_has_instances(in o) {
-        return not_yet_str(in NOT_YET_INSTANCE);
-    }
-    if !o.optimize || !o.ast_optimize {
-        return not_yet_str(in NOT_YET_LIB_NO_OPT);
-    }
-    let what = declined(in o);
-    if what.len() != 0 {
-        return not_yet(in what.as_slice());
+    if let Option::Some(status) = lib_refused(in o) {
+        return status;
     }
     if !is_package(in input.as_slice()) {
         return not_yet_str(in NOT_YET_LIB_FILE);
     }
+    build_lib_at(in o, in input.as_slice(), in input.as_slice())
+}
+
+// `vesper build --lib` of a source that writes tensor types.
+pub fn lib_tensor_declined() -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    not_yet_str(in NOT_YET_LIB_TENSOR)
+}
+
+// `vesper build --lib` of a source that declares no `pub fn`.
+pub fn lib_no_exports() -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    error(in LIB_NO_EXPORTS.as_bytes())
+}
+
+// `vesper build --lib` of the checked source file `source`, as the library
+// of the one-module package it is written to (single.ves). The library's
+// default name is the file's, as for a source file in the Rust CLI.
+pub fn build_lib_single(
+    in o: Options,
+    in source: Slice[u8],
+    in scratch: Slice[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Fail[IoError]] {
+    if let Option::Some(status) = lib_refused(in o) {
+        return status;
+    }
+    let root = match package_new_lib(in scratch, in source) {
+        Option::Some(r) => r,
+        Option::None => return not_yet_str(in NOT_YET_LIB_FILE),
+    };
+    let input = value(in o, slot_input());
+    let status = build_lib_at(in o, in root.as_slice(), in input.as_slice());
+    package_remove(in root.as_slice());
+    status
+}
+
+// The library of the package at `input` (`named`: the path its default name
+// comes from). The exit status.
+fn build_lib_at(
+    in o: Options,
+    in input: Slice[u8],
+    in named: Slice[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Fail[IoError]] {
     let triple = if has(in o, slot_target()) {
         value(in o, slot_target())
     } else {
@@ -1226,7 +1505,7 @@ fn build_lib(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift],
     let name = if has(in o, slot_lib_name()) {
         value(in o, slot_lib_name())
     } else {
-        lib_default_name(in input.as_slice(), false)
+        lib_default_name(in named, false)
     };
     let object = value(in o, slot_output());
     let interface = value(in o, slot_interface());
@@ -1235,11 +1514,14 @@ fn build_lib(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift],
     // Step 1: the interface and the binding, and the interface parked at
     // the object's path.
     let graph_mark = stage2_heap_mark();
-    let discovery = discover_package_graph(in input.as_slice());
+    let discovery = discover_package_graph(in input);
+    // `--no-opt` turns both optimizers off (`opt` and `ast_opt` of the Rust CLI).
+    let optimized = o.optimize && o.ast_optimize;
     let mut reuse = export_reuse(true);
+    reuse.instances = instance_directives(in o);
     reuse.scratch = stage2_heap_mark();
     let exported = export_step(
-        in input.as_slice(),
+        in input,
         in name.as_slice(),
         in triple.as_slice(),
         has(in o, slot_rust_types()),
@@ -1284,17 +1566,23 @@ fn build_lib(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift],
     let requested = if retained {
         match reuse.front {
             Option::Some(front) =>
-                request_step_shared(sink front, in triple.as_slice(), in object.as_slice()),
+                request_step_shared(
+                    sink front,
+                    in triple.as_slice(),
+                    in object.as_slice(),
+                    optimized
+                ),
             Option::None => OBJECT_NO_CALLS,
         }
     } else {
         request_step(
-            in input.as_slice(),
+            in input,
             in triple.as_slice(),
             in object.as_slice(),
             false,
             in object.as_slice(),
-            sink discovery
+            sink discovery,
+            optimized
         )
     };
     reset_heap(graph_mark);
@@ -1309,6 +1597,10 @@ fn build_lib(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift],
             return error(in m.as_slice());
         }
         return lib_error(in text.as_slice());
+    }
+    if !apply_target_features(in o, in triple.as_slice(), in object.as_slice()) {
+        remove_lib_outputs(in o);
+        return not_yet_str(in NOT_YET_FEATURES);
     }
     // Step 3: the object, over the request.
     let built = object_step(in object.as_slice());

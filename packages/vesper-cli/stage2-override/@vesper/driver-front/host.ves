@@ -18,7 +18,7 @@ use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast};
 use @vesper/place-ir-lower::lower::{l_new, lower_all};
 use @vesper/run::{RUN_OK, RUN_DECLINED};
-use @vesper/run-input::{run_checked};
+use @vesper/run-input::{lowered_entry_error, run_checked};
 use super::ir::{IrStatus, optimize_program};
 use super::world::{run_entry_error, world_of};
 use @vesper/optimize::{optimize_checked};
@@ -431,16 +431,21 @@ fn run_program(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
         Option::None => return not_yet(inout s),
     };
     let words = run_lower_input_words_of(in text.as_str(), in parsed);
-    let decls = match decls_bytes_of(in text.as_str(), sink parsed) {
-        Option::Some(d) => d,
-        Option::None => return not_yet(inout s),
-    };
-    let w = world_of(sink decls);
-    let message = run_entry_error(in w, in s.entry.as_slice());
-    if message.len() != 0 {
-        s.text.clear();
-        s.text.extend(in message.as_bytes());
-        return PASS_FAILED;
+    // The collected world gives the entry's error; a module it declines (an
+    // unused trait, say) gives it from the lowering below.
+    let mut entry_checked = false;
+    match decls_bytes_of(in text.as_str(), sink parsed) {
+        Option::Some(d) => {
+            let w = world_of(sink d);
+            let message = run_entry_error(in w, in s.entry.as_slice());
+            if message.len() != 0 {
+                s.text.clear();
+                s.text.extend(in message.as_bytes());
+                return PASS_FAILED;
+            }
+            entry_checked = true;
+        },
+        Option::None => {},
     }
     if words.try_get(0).unwrap_or(0) != INPUT_PRODUCED {
         return not_yet(inout s);
@@ -462,6 +467,14 @@ fn run_program(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
         Option::Some(name) => name,
         Option::None => return not_yet(inout s),
     };
+    if !entry_checked {
+        let message = lowered_entry_error(in l, in entry.as_str());
+        if message.len() != 0 {
+            s.text.clear();
+            s.text.extend(in message.as_bytes());
+            return PASS_FAILED;
+        }
+    }
     let answer = run_checked(in text.as_str(), inout l, in entry.as_str(), s.fuel);
     if answer.status == RUN_OK {
         let mut output = answer.message;

@@ -6,7 +6,9 @@ use @vesper/check-data::types::{
     Types, TyKind, FAIL_NAME, RESULT_NAME, RESULT_ARITY, RESULT_ERROR_ARG, default_type, display
 };
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, w};
+use @vesper/check-layout::{layout_of, layouts_new};
 use @vesper/ir-opt::view::{fn_view};
+use super::replay_sites::{closure_body_row};
 use @vesper/place-ir::{InstRow};
 use @vesper/place-ir::codes::{Op, Pat};
 use @vesper/place-ir-lower::ast::{Ast, Cl, Hd};
@@ -27,6 +29,21 @@ const PAIR_ARITY: u64 = 2;
 const KEY_PREFIX: Str = "$effect:";
 const STATIC_CAP_PREFIX: Str = "$static:$cap";
 const REGION_EFFECT: Str = "Region";
+// `regions::block_capacity`: a region block's return clause binds
+// `$region`, or `$region:` and the capacity in bytes; without one the block
+// holds `DEFAULT_REGION_CAPACITY`.
+const REGION_MARKER: Str = "$region";
+const DEFAULT_REGION_CAPACITY: u64 = 1048576;
+const COLON_BYTE: u8 = 58;
+const PLUS_BYTE: u8 = 43;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const DECIMAL_BASE: u64 = 10;
+// `regions::OPERATIONS`, in declaration order.
+const REGION_OPERATION_COUNT: u64 = 8;
+// `RegionBox[r, T]`: two arguments, the payload type is the second.
+const REGION_BOX_ARITY: u64 = 2;
+const REGION_BOX_ELEMENT_ARG: u64 = 1;
 
 pub struct Sites {
     words: ChunkSeq[u64],
@@ -82,6 +99,109 @@ fn instance_key(inout l: L, name: u32, in args: ChunkSeq[u32]) -> u64 {
     inc(w(l.ctx.names.intern(in key.as_slice())))
 }
 
+// The built-in `Region` effect's operation names (`regions::OPERATIONS`).
+fn region_operation(i: u64) -> Str {
+    if i == 0 {
+        "box"
+    } else if i == 1 {
+        "get"
+    } else if i == 2 {
+        "set"
+    } else if i == 3 {
+        "take"
+    } else if i == 4 {
+        "checkpoint"
+    } else if i == 5 {
+        "rewind"
+    } else if i == 6 {
+        "commit"
+    } else {
+        "used"
+    }
+}
+
+// `regions::active`: the world's `Region` effect is the built-in one, a
+// linear effect without generics declaring exactly the region operations.
+fn region_active(in l: L) -> bool {
+    let name = l.ctx.names.lookup(in REGION_EFFECT.as_bytes());
+    if name == MISSING_NAME {
+        return false;
+    }
+    let index = l.ast.effect_index(name);
+    if index == MISSING_DECL {
+        return false;
+    }
+    let decl = l.ast.effect_decl(index);
+    if !decl.linear || decl.generic_count != 0 || decl.op_count != REGION_OPERATION_COUNT {
+        return false;
+    }
+    for i in 0..REGION_OPERATION_COUNT {
+        let op = l.ast.eop(add(decl.op_start, i));
+        if !l.ctx.names.spells(op.name, in region_operation(i).as_bytes()) {
+            return false;
+        }
+    }
+    true
+}
+
+// The index of the region operation `op` in `regions::OPERATIONS`, plus one
+// (0 for any other name).
+fn region_operation_word(in names: Names, op: u32) -> u64 {
+    for i in 0..REGION_OPERATION_COUNT {
+        if names.spells(op, in region_operation(i).as_bytes()) {
+            return inc(i);
+        }
+    }
+    0
+}
+
+// `regions::block_capacity` of a `Region` handler: the capacity in bytes of
+// its block, or 0 for a handler whose return clause binds no region marker.
+fn region_capacity(in l: L, h: Hd) -> u64 {
+    let ret = l.ast.clause(h.return_clause);
+    if ret.pattern_count != 1 {
+        return 0;
+    }
+    let pat = l.ast.pt(l.ast.x(ret.pattern_start));
+    if pat.kind != Pat::Bind {
+        return 0;
+    }
+    let sym = n32(pat.a);
+    let start = l.ctx.names.start(sym);
+    let end = l.ctx.names.end(sym);
+    let marker = REGION_MARKER.as_bytes();
+    let length = wrapping_sub(end, start);
+    if length < marker.len() || !l.ctx.names.has_prefix(sym, in marker) {
+        return 0;
+    }
+    if length == marker.len() {
+        return DEFAULT_REGION_CAPACITY;
+    }
+    let mut i = marker.len();
+    if l.ctx.names.byte(sym, i) != COLON_BYTE {
+        return 0;
+    }
+    i = inc(i);
+    if i < length && l.ctx.names.byte(sym, i) == PLUS_BYTE {
+        i = inc(i);
+    }
+    if i == length {
+        return 0;
+    }
+    let mut value: u64 = 0;
+    for k in i..length {
+        let c = l.ctx.names.byte(sym, k);
+        if c < DIGIT_ZERO || c > DIGIT_NINE {
+            return 0;
+        }
+        value = wrapping_add(
+            wrapping_mul(value, DECIMAL_BASE),
+            widen_u64(wrapping_sub(c, DIGIT_ZERO))
+        );
+    }
+    value
+}
+
 fn simple_pattern(in a: Ast, pat: u64) -> u64 {
     let p = a.pt(pat);
     if p.kind == Pat::Wild {
@@ -135,8 +255,9 @@ fn handle_site(
     global: u64,
     inout s: Sites
 ) -> bool {
-    // Region operations need the region book and its capacity/payload row.
-    if l.ctx.names.spells(h.eff_name, in REGION_EFFECT.as_bytes()) {
+    // A user-declared `Region` effect has no region book.
+    let region = l.ctx.names.spells(h.eff_name, in REGION_EFFECT.as_bytes());
+    if region && !region_active(in l) {
         return false;
     }
     let mut free = ChunkSeq::new[u64]();
@@ -176,7 +297,7 @@ fn handle_site(
     s.words.push(key);
     s.words.push(flags);
     s.words.push(w(static_cap));
-    s.words.push(0);
+    s.words.push(if region { region_capacity(in l, h) } else { 0 });
     s.words.push(names.len());
     for i in 0..names.len() {
         s.words.push(w(u32_at(in names, i)));
@@ -220,6 +341,39 @@ fn effect_operation(in names: Names, callee: u32) -> Option[(u32, u32)] {
     Option::None
 }
 
+// A region operation's payload word (`regions::box_parts` of the call's
+// result type): the layout size + 1 of the `T` of a `RegionBox[r, T]`
+// result, or 0 when the type does not fix it (the machine then sizes the
+// value).
+fn region_payload_word(inout l: L, ty: u32) -> u64 {
+    if ty == MISSING_NAME {
+        return 0;
+    }
+    let node = l.ctx.types.node(ty);
+    if node.kind != TyKind::Named
+        || node.name != l.ctx.world.k.region_box
+        || w(node.n) != REGION_BOX_ARITY
+    {
+        return 0;
+    }
+    let element = l.ctx.types.arg(ty, REGION_BOX_ELEMENT_ARG);
+    let mut layouts = layouts_new();
+    let id = layout_of(
+        inout layouts,
+        inout l.ctx.types,
+        inout l.ctx.names,
+        in l.ctx.world,
+        element
+    );
+    if id == MISSING_NAME {
+        return 0;
+    }
+    match layouts.nodes.try_get(w(id)) {
+        Option::Some(node) => inc(w(node.size)),
+        Option::None => 0,
+    }
+}
+
 fn call_site(
     inout l: L,
     inst: InstRow,
@@ -231,7 +385,8 @@ fn call_site(
         Option::Some(found) => found,
         Option::None => return false,
     };
-    if l.ctx.names.spells(effect, in REGION_EFFECT.as_bytes()) {
+    let region = l.ctx.names.spells(effect, in REGION_EFFECT.as_bytes());
+    if region && !region_active(in l) {
         return false;
     }
     let decl = l.ast.effect_index(effect);
@@ -263,8 +418,14 @@ fn call_site(
     words.push(w(op));
     words.push(key);
     words.push(l.program.op(add(inc(at), count)));
-    words.push(0);
-    words.push(0);
+    words.push(
+        if region {
+            region_operation_word(in l.ctx.names, op)
+        } else {
+            0
+        }
+    );
+    words.push(region_payload_word(inout l, inst.ty));
     true
 }
 
@@ -304,6 +465,20 @@ pub fn effect_sites(inout l: L) -> Sites {
                     let callee = n32(l.program.op(inst.a));
                     if u32_at(in rows, w(callee)) == 0 {
                         ready = call_site(inout l, inst, callee, global, inout s.words);
+                    }
+                } else if inst.op == Op::Closure {
+                    // The closure's captured names and lifted body, as the
+                    // Rust encoding writes them; the body is an edge so its
+                    // own sites are checked.
+                    let mut row = ChunkSeq::new[u64]();
+                    if let Option::Some(body) = closure_body_row(in l, inst, inout row) {
+                        let slot = u32_at(in rows, w(body));
+                        if slot != 0 {
+                            s.edges.push(w(wrapping_sub(slot, 1)));
+                            s.words.push(global);
+                            s.words.extend(in row.as_slice());
+                            ready = true;
+                        }
                     }
                 } else if inst.op == Op::Try {
                     let ty = view.vtype(l.program.op(inst.a));
