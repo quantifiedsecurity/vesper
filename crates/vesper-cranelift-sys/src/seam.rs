@@ -44,6 +44,10 @@ fn with_function<T>(
     if b.error.is_some() {
         return fail;
     }
+    if let Err(e) = b.unpark() {
+        b.error = Some(e);
+        return fail;
+    }
     let Some(func) = b.func.filter(|_| b.finalized) else {
         b.error = Some("the CLIF seam needs a finalized builder".into());
         return fail;
@@ -130,15 +134,17 @@ pub unsafe extern "C" fn vcl_function_words(
 pub unsafe extern "C" fn vcl_apply_edits(b: *mut Builder, edits: *const u64, len: usize) -> u32 {
     // SAFETY: the `.vsys` CSlice contract.
     let edits = unsafe { slice(edits, len) };
-    with_function(b, STATUS_FAILED, |func, words| {
+    let status = with_function(b, STATUS_FAILED, |func, words| {
         // Optimized builders can stay parked until every definition is lowered.
         *words = Words::default();
         clif_words::apply(func, edits)?;
-        // A parked function keeps only what it uses: a clone's vectors have
-        // no spare capacity, which the builder's and the edits' growth leave.
-        *func = func.clone();
         Ok(STATUS_OK)
-    })
+    });
+    // Optimized builders wait, parked, until every definition is lowered.
+    if status == STATUS_OK {
+        Builder::note_edited(b);
+    }
+    status
 }
 
 /// Rust hosts: a copy of finalized builder `b`'s function (`None` for a
@@ -150,6 +156,9 @@ pub unsafe extern "C" fn vcl_apply_edits(b: *mut Builder, edits: *const u64, len
 pub unsafe fn finalized_function(b: *const Builder) -> Option<Function> {
     // SAFETY: the caller's contract.
     let b = unsafe { b.as_ref() }?;
+    if let Some(bytes) = &b.parked {
+        return postcard::from_bytes(bytes).ok();
+    }
     let func = b.func.filter(|_| b.finalized && b.error.is_none())?;
     // SAFETY: a finalized builder owns its function and nothing borrows it.
     Some(unsafe { func.as_ref() }.clone())

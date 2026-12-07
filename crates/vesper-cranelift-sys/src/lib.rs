@@ -364,6 +364,10 @@ impl Module {
 }
 
 thread_local! {
+    // Finalized builders edited since the last `vcl_builder_new`: they are
+    // parked when the next function starts, which is when a compiler is
+    // done with them until it defines them (`Builder::park`).
+    static EDITED: std::cell::RefCell<Vec<*mut Builder>> = const { std::cell::RefCell::new(Vec::new()) };
     // Cranelift clears the context on successful finalization. Keep one per
     // thread so sequential builders reuse its allocations.
     static BUILDER_CONTEXT: Cell<Option<Box<FunctionBuilderContext>>> = const { Cell::new(None) };
@@ -394,6 +398,9 @@ pub struct Builder {
     cold_func: Option<u32>,
     /// The calls so far, while [`trace::start`] is in effect.
     trace: Option<Vec<u64>>,
+    /// The finished function, serialized, while the builder waits for its
+    /// definition ([`Builder::park`]); `func` is `None` meanwhile.
+    parked: Option<Vec<u8>>,
 }
 
 /// A data object's contents and relocations.
@@ -423,6 +430,8 @@ impl Drop for Builder {
             // Lent: the host owns the builder and counts nothing.
             return;
         }
+        let this: *mut Builder = self;
+        let _ = EDITED.try_with(|e| e.borrow_mut().retain(|p| *p != this));
         // The builder borrows the boxes: end it first.
         self.fb = None;
         if let Some(f) = self.func.take() {
@@ -440,6 +449,7 @@ impl Drop for Builder {
 
 impl Builder {
     fn new(sig: Signature) -> Box<Builder> {
+        Builder::park_edited();
         let func = NonNull::from(Box::leak(Box::new(Function::with_name_signature(
             UserFuncName::default(),
             sig,
@@ -466,7 +476,70 @@ impl Builder {
             cold: Default::default(),
             cold_func: None,
             trace: None,
+            parked: None,
         })
+    }
+    /// Remember finalized builder `b`, edited, to park at the next
+    /// [`Builder::new`].
+    pub(crate) fn note_edited(b: *mut Builder) {
+        let _ = EDITED.try_with(|e| {
+            let mut e = e.borrow_mut();
+            if !e.contains(&b) {
+                e.push(b);
+            }
+        });
+    }
+    /// Stop listing `b`, which is about to be consumed.
+    fn forget_edited(b: *mut Builder) {
+        let _ = EDITED.try_with(|e| e.borrow_mut().retain(|p| *p != b));
+    }
+    /// Park every builder [`Builder::note_edited`] listed.
+    fn park_edited() {
+        let edited = EDITED
+            .try_with(|e| std::mem::take(&mut *e.borrow_mut()))
+            .unwrap_or_default();
+        for b in edited {
+            // SAFETY: a listed builder is live (Drop removes it) and no call
+            // on it is running: this runs from `vcl_builder_new`.
+            unsafe { &mut *b }.park();
+        }
+    }
+    /// A finished function waiting for its definition costs far less
+    /// serialized than as a `Function`, whose vectors and entity maps keep
+    /// room for growth: the deferred definitions of a large library are
+    /// gigabytes. Any use of the builder brings it back ([`Builder::unpark`]).
+    fn park(&mut self) {
+        if self.parked.is_some()
+            || !self.finalized
+            || self.error.is_some()
+            || self.lent.is_some()
+            || self.cold_func.is_some()
+            || !self.cold.is_empty()
+            || self.trace.is_some()
+        {
+            return;
+        }
+        let Some(f) = self.func else { return };
+        // SAFETY: a finalized builder owns its function and nothing borrows it.
+        let Ok(mut bytes) = postcard::to_allocvec(unsafe { f.as_ref() }) else {
+            return;
+        };
+        bytes.shrink_to_fit();
+        self.words = seam::Words::default();
+        self.func = None;
+        // SAFETY: allocated by Box::leak in `new` or `finalized`, and
+        // `func` no longer refers to it.
+        drop(unsafe { Box::from_raw(f.as_ptr()) });
+        self.parked = Some(bytes);
+    }
+    /// Bring a parked function back.
+    fn unpark(&mut self) -> Result<(), String> {
+        if let Some(bytes) = self.parked.take() {
+            let func: Function =
+                postcard::from_bytes(&bytes).map_err(|e| format!("parked function: {e}"))?;
+            self.func = Some(NonNull::from(Box::leak(Box::new(func))));
+        }
+        Ok(())
     }
     /// A finalized builder holding `func` (a cold helper).
     fn finalized(func: Function, cold_func: u32) -> Box<Builder> {
@@ -483,6 +556,7 @@ impl Builder {
             cold: Default::default(),
             cold_func: Some(cold_func),
             trace: None,
+            parked: None,
         })
     }
     /// Finalize the builder and hand back its function.
@@ -490,6 +564,7 @@ impl Builder {
         if let Some(e) = self.error.take() {
             return Err(e);
         }
+        self.unpark()?;
         if !self.finalized {
             self.finalize()?;
         }
@@ -559,6 +634,71 @@ mod builder_context_tests {
         fb.ins().return_(&[]);
         fb.seal_all_blocks();
         reused.finalize().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod parked_builder_tests {
+    use super::*;
+    use cranelift_codegen::isa::CallConv;
+
+    /// A finished builder with a branch, a block parameter and a constant.
+    fn finished() -> Box<Builder> {
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.push(ir::AbiParam::new(ir::types::I64));
+        sig.returns.push(ir::AbiParam::new(ir::types::I64));
+        let mut b = Builder::new(sig);
+        let fb = b.fb();
+        let entry = fb.create_block();
+        let join = fb.create_block();
+        fb.append_block_params_for_function_params(entry);
+        fb.switch_to_block(entry);
+        let x = fb.block_params(entry)[0];
+        let one = fb.ins().iconst(ir::types::I64, 1);
+        let sum = fb.ins().iadd(x, one);
+        fb.ins().jump(join, &[ir::BlockArg::Value(sum)]);
+        fb.switch_to_block(join);
+        fb.append_block_param(join, ir::types::I64);
+        let p = fb.block_params(join)[0];
+        fb.ins().return_(&[p]);
+        fb.seal_all_blocks();
+        b.finalize().unwrap();
+        b
+    }
+
+    #[test]
+    fn a_parked_function_comes_back_unchanged() {
+        let mut b = finished();
+        let before = unsafe { b.func.unwrap().as_ref() }.display().to_string();
+        b.park();
+        assert!(b.func.is_none() && b.parked.is_some());
+        b.unpark().unwrap();
+        assert!(b.parked.is_none());
+        let after = unsafe { b.func.unwrap().as_ref() }.display().to_string();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn builders_edited_before_a_new_one_are_parked_by_it() {
+        let mut b = finished();
+        let at: *mut Builder = &mut *b;
+        Builder::note_edited(at);
+        let _next = Builder::new(Signature::new(CallConv::SystemV));
+        assert!(b.parked.is_some());
+        drop(b);
+        EDITED.with(|e| assert!(e.borrow().is_empty()));
+    }
+
+    #[test]
+    fn a_defined_builder_is_forgotten_at_its_own_address() {
+        let b = finished();
+        let at = Box::into_raw(b);
+        Builder::note_edited(at);
+        // SAFETY: `at` is a live owned handle, consumed once here.
+        let taken = unsafe { take_builder(at) }.unwrap();
+        // `finish` moves the builder out of its box: Drop sees another address.
+        taken.finish().unwrap();
+        EDITED.with(|e| assert!(e.borrow().is_empty()));
     }
 }
 
@@ -1291,6 +1431,11 @@ fn normalize_jit_references(function: &mut ir::Function) {
 unsafe fn take_builder(b: *mut Builder) -> Option<Box<Builder>> {
     // SAFETY: a live handle or null.
     let lent = unsafe { b.as_ref() }.is_none_or(|b| b.lent.is_some());
+    if !lent {
+        // `Builder::finish` moves the builder out of its box, so Drop would
+        // see another address: forget the handle while it is still this one.
+        Builder::forget_edited(b);
+    }
     // SAFETY: an owned handle, consumed exactly once by the sink import.
     (!lent).then(|| unsafe { Box::from_raw(b) })
 }
