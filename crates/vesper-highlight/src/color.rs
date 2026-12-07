@@ -9,7 +9,32 @@
 
 /// Splits `0xRRGGBB` into 8-bit channels.
 pub fn hex_channels(hex: u32) -> [u8; 3] {
-    [(hex >> 16) as u8, (hex >> 8) as u8, hex as u8]
+    #[cfg(vesper_port)]
+    {
+        const CHANNEL_GREEN_SHIFT: u32 = 8;
+        const CHANNEL_BLUE_SHIFT: u32 = 16;
+        let packed = crate::port::color_hex_channels(hex);
+        [
+            packed as u8,
+            (packed >> CHANNEL_GREEN_SHIFT) as u8,
+            (packed >> CHANNEL_BLUE_SHIFT) as u8,
+        ]
+    }
+    #[cfg(not(vesper_port))]
+    {
+        hex_channels_reference(hex)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+pub(crate) fn hex_channels_reference(hex: u32) -> [u8; 3] {
+    const CHANNEL_GREEN_SHIFT: u32 = 8;
+    const CHANNEL_RED_SHIFT: u32 = 16;
+    [
+        (hex >> CHANNEL_RED_SHIFT) as u8,
+        (hex >> CHANNEL_GREEN_SHIFT) as u8,
+        hex as u8,
+    ]
 }
 
 /// Joins 8-bit channels into `0xRRGGBB`.
@@ -84,8 +109,31 @@ pub fn quantize(rgb: [f64; 3]) -> ([u8; 3], bool) {
 
 /// WCAG 2.x relative luminance of `0xRRGGBB`.
 pub fn relative_luminance(hex: u32) -> f64 {
-    let [r, g, b] = hex_channels(hex).map(|c| srgb_to_linear(f64::from(c) / 255.0));
-    0.2126 * r + 0.7152 * g + 0.0722 * b
+    #[cfg(vesper_port)]
+    {
+        const CHANNEL_MAX_F64: f64 = 255.0;
+        let [r, g, b] = hex_channels(hex).map(|c| srgb_to_linear(f64::from(c) / CHANNEL_MAX_F64));
+        f64::from_bits(crate::port::color_relative_luminance_from_lin(
+            r.to_bits(),
+            g.to_bits(),
+            b.to_bits(),
+        ))
+    }
+    #[cfg(not(vesper_port))]
+    {
+        relative_luminance_reference(hex)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+pub(crate) fn relative_luminance_reference(hex: u32) -> f64 {
+    const CHANNEL_MAX_F64: f64 = 255.0;
+    const LUM_WEIGHT_R: f64 = 0.2126;
+    const LUM_WEIGHT_G: f64 = 0.7152;
+    const LUM_WEIGHT_B: f64 = 0.0722;
+    let [r, g, b] =
+        hex_channels_reference(hex).map(|c| srgb_to_linear(f64::from(c) / CHANNEL_MAX_F64));
+    LUM_WEIGHT_R * r + LUM_WEIGHT_G * g + LUM_WEIGHT_B * b
 }
 
 /// WCAG 2.x contrast ratio of two colours (1..=21).
@@ -169,5 +217,26 @@ mod tests {
         assert!((apca_lc(0xFFFFFF, 0x888888) + 68.541).abs() < 0.01);
         assert!((apca_lc(0x000000, 0xFFFFFF) - 106.04).abs() < 0.01);
         assert!((apca_lc(0xFFFFFF, 0x000000) + 107.88).abs() < 0.01);
+    }
+
+    #[test]
+    fn hex_channels_matches_reference() {
+        for hex in [
+            0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0x123456, 0xABCDEF,
+        ] {
+            assert_eq!(hex_channels(hex), hex_channels_reference(hex));
+        }
+    }
+
+    #[test]
+    fn relative_luminance_matches_reference() {
+        for hex in [
+            0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0x777777, 0x111625, 0xFFB454,
+        ] {
+            assert_eq!(
+                relative_luminance(hex).to_bits(),
+                relative_luminance_reference(hex).to_bits()
+            );
+        }
     }
 }
