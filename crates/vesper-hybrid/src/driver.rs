@@ -296,9 +296,6 @@ pub struct Session {
     /// The package graph the Vesper driver read itself (`Graph`), for
     /// `hd_assembled`.
     graph: Option<crate::vesper_hybrid::DriverGraph>,
-    /// The Vesper driver is reading the package graph (`LoadBegin` said
-    /// so); a `LoadPackage` now is its fallback to the Rust loader.
-    reading: bool,
     /// The input as read (`original` in `cli()`).
     original: String,
     /// The compiled text: `original`, or its sugar expansion (`source`).
@@ -354,7 +351,10 @@ enum Step {
     // parts itself (#1900) and never asked for the whole pass. 81
     // (`WorldBegin`) is gone: the Vesper driver always collects a
     // standalone source's declarations itself (`VESPER_HYBRID_WORLD=0`
-    // no longer exists).
+    // no longer exists). So is 71 (`LoadBegin`): the Vesper driver always
+    // reads the package graph itself and hands it back with `LoadPackage`
+    // (`VESPER_HYBRID_ASSEMBLE=0` and `VESPER_HYBRID_LOAD=0` no longer
+    // exist).
     Load = 2,
     PackageVsys = 7,
     VsysRun = 8,
@@ -383,14 +383,13 @@ enum Step {
     LoadPackage = 70,
     // The Vesper driver's own read of the package graph (#1986 slice 2,
     // driver/load.rs); 74 (`VsysNames`) moved to @vesper/vsys (#2760).
-    LoadBegin = 71,
     Graph = 75,
     /// The checked world's declarations, for the Vesper driver to hold.
     WorldDecls = 80,
     HirInput = 82,
 }
 
-const STEPS: [Step; 27] = [
+const STEPS: [Step; 26] = [
     Step::Load,
     Step::PackageVsys,
     Step::VsysRun,
@@ -415,7 +414,6 @@ const STEPS: [Step; 27] = [
     Step::EbpfInput,
     Step::VerifiedInput,
     Step::LoadPackage,
-    Step::LoadBegin,
     Step::Graph,
     Step::WorldDecls,
 ];
@@ -483,11 +481,9 @@ impl Session {
             // session's text; else the Rust loader loads it here and the
             // text is empty.
             Step::LoadPackage => {
-                if self.reading {
-                    // The Vesper driver's read handed the graph back.
-                    self.reading = false;
-                    crate::vesper_hybrid::driver_read_fallback();
-                }
+                // Only the Vesper driver's read, handing the graph back,
+                // asks for this.
+                crate::vesper_hybrid::driver_read_fallback();
                 let timer = crate::vesper_hybrid::driver_load_timer();
                 let path = Path::new(o.input());
                 self.text.clear();
@@ -554,7 +550,7 @@ impl Session {
             Step::WasmBuild | Step::WasmInput | Step::EbpfInput | Step::VerifiedInput => {
                 self.backends_step(step, arg)
             }
-            Step::LoadBegin | Step::Graph => self.load_step(step, arg),
+            Step::Graph => self.load_step(step, arg),
             Step::WorldDecls => self.world_step(step, arg),
         }
     }
@@ -658,6 +654,9 @@ pub mod host {
         let Some(o) = Options::decode(record) else {
             return 0;
         };
+        // With stats on, the Vesper time of a package load runs from here
+        // to `hd_assembled` (or to the hand-back at `LoadPackage`).
+        crate::vesper_hybrid::driver_read_begin();
         // `cli()` sets them once the argument checks reach them; the
         // driver's checks have all passed here.
         if let Some(features) = o.slot(TARGET_FEATURES) {
@@ -669,7 +668,6 @@ pub mod host {
             package_source: Default::default(),
             loading: None,
             graph: None,
-            reading: false,
             original: String::new(),
             source: String::new(),
             source_map: Vec::new(),

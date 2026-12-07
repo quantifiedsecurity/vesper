@@ -18,7 +18,7 @@ use vesper::packages::{
 // The `ast` section reader of the parse swap.
 use super::parse::parse_words;
 
-use super::{Registry, Swap, env_off, on, pass, stats};
+use super::{Registry, Swap, pass, stats};
 
 /// The layout version this reader understands (`assembled_format()` in
 /// packages/vesper-driver-front/src/assemble.ves).
@@ -63,13 +63,12 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Whether the Vesper driver assembles the package it loads: the assemble
-/// swap is on (`VESPER_HYBRID_SWAPS`, and not `VESPER_HYBRID_ASSEMBLE=0`)
-/// and the load leaves out test-only declarations (the assembler parses
-/// every module with the ordinary parser). The Rust loader then reads the
-/// graph without parsing it (`packages::read_for_target`).
+/// Whether the Vesper driver assembles the package it loads: the load
+/// leaves out test-only declarations (the assembler parses every module
+/// with the ordinary parser). The Rust loader then reads the graph without
+/// parsing it (`packages::read_for_target`).
 pub(crate) fn driver_assembles(include_tests: bool) -> bool {
-    on("assemble") && !env_off("VESPER_HYBRID_ASSEMBLE") && !include_tests
+    !include_tests
 }
 
 /// The input of the Vesper driver's assembly for `loading`, when the
@@ -339,19 +338,8 @@ static READ: AtomicU64 = AtomicU64::new(0);
 /// Rust loader (a manifest or I/O error, or a graph it does not cover).
 static READ_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the Vesper driver reads the package graph itself: the assemble
-/// and load swaps are on (and not `VESPER_HYBRID_ASSEMBLE=0` or
-/// `VESPER_HYBRID_LOAD=0`). Its read parses the root package with its test
-/// blocks for `--include-tests` itself.
-pub(crate) fn driver_reads() -> bool {
-    on("assemble")
-        && !env_off("VESPER_HYBRID_ASSEMBLE")
-        && on("load")
-        && !env_off("VESPER_HYBRID_LOAD")
-}
-
-/// The Vesper driver starts its read: with stats on, its Vesper time runs
-/// from here to `hd_assembled`.
+/// The Vesper driver starts its read (the session opens): with stats on,
+/// its Vesper time runs from here to `hd_assembled`.
 pub(crate) fn driver_read_begin() {
     if stats::level() > 0 {
         START.with(|t| t.set(Some(std::time::Instant::now())));
