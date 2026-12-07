@@ -1078,3 +1078,72 @@ pub(crate) fn host_check_quote_bounds(
         }),
     }
 }
+
+const EXP_CHECK_FOREIGN: u64 = 1;
+const EXP_CHECK_UNKNOWN: u64 = 2;
+
+pub(crate) fn host_check_expansion_exists(
+    x: ExpansionId,
+    host_session: SessionId,
+    exp_exists: bool,
+) -> Result<(), ForgeError> {
+    let code = binding::fg_host_check_expansion_exists(x.session.0, host_session.0, exp_exists);
+    match code {
+        CODE_OK => Ok(()),
+        EXP_CHECK_FOREIGN => Err(ForgeError::ForeignExpansion(x)),
+        _ => Err(ForgeError::UnknownExpansion(x)),
+    }
+}
+
+pub(crate) fn host_check_expansion_open(
+    id: ExpansionId,
+    host_session: SessionId,
+    exp_status: u64,
+    typed_alive: bool,
+) -> Result<(), ForgeError> {
+    let code = binding::fg_host_check_expansion_open(
+        id.session.0,
+        host_session.0,
+        exp_status,
+        typed_alive,
+    );
+    match code {
+        CODE_OK => Ok(()),
+        EXP_CHECK_FOREIGN => Err(ForgeError::ForeignExpansion(id)),
+        EXP_CHECK_UNKNOWN => Err(ForgeError::UnknownExpansion(id)),
+        _ => Err(ForgeError::ExpansionClosed(id)),
+    }
+}
+
+const REG_ADD_DUPLICATE: u64 = 1;
+
+pub(crate) fn registry_check_add_package(
+    id: PackageId,
+    pkg_exists: bool,
+) -> Result<(), ForgeError> {
+    let code = binding::fg_registry_check_add_package(pkg_exists);
+    match code {
+        CODE_OK => Ok(()),
+        REG_ADD_DUPLICATE => Err(ForgeError::DuplicateEntry {
+            what: "package",
+            id: id.to_string(),
+        }),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn registry_check_add_definition(
+    id: DefId,
+    pkg_exists: bool,
+    def_exists: bool,
+) -> Result<(), ForgeError> {
+    let code = binding::fg_registry_check_add_definition(pkg_exists, def_exists);
+    match code {
+        CODE_OK => Ok(()),
+        REG_ADD_DUPLICATE => Err(ForgeError::DuplicateEntry {
+            what: "definition",
+            id: id.to_string(),
+        }),
+        _ => Err(ForgeError::UnknownPackage(id.package)),
+    }
+}

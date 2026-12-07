@@ -129,27 +129,49 @@ impl DefinitionRegistry {
     }
 
     pub fn add_package(&mut self, info: PackageInfo) -> Result<(), ForgeError> {
-        if self.packages.contains_key(&info.id) {
-            return Err(ForgeError::DuplicateEntry {
-                what: "package",
-                id: info.id.to_string(),
-            });
-        }
+        #[cfg(vesper_port)]
+        crate::port::registry_check_add_package(info.id, self.packages.contains_key(&info.id))?;
+        #[cfg(not(vesper_port))]
+        self.check_add_package_rust(info.id)?;
         self.packages.insert(info.id, info);
         Ok(())
     }
 
-    pub fn add_definition(&mut self, info: DefInfo) -> Result<(), ForgeError> {
-        if !self.packages.contains_key(&info.id.package) {
-            return Err(ForgeError::UnknownPackage(info.id.package));
-        }
-        if self.definitions.contains_key(&info.id) {
+    #[cfg(any(test, not(vesper_port)))]
+    fn check_add_package_rust(&self, id: PackageId) -> Result<(), ForgeError> {
+        if self.packages.contains_key(&id) {
             return Err(ForgeError::DuplicateEntry {
-                what: "definition",
-                id: info.id.to_string(),
+                what: "package",
+                id: id.to_string(),
             });
         }
+        Ok(())
+    }
+
+    pub fn add_definition(&mut self, info: DefInfo) -> Result<(), ForgeError> {
+        #[cfg(vesper_port)]
+        crate::port::registry_check_add_definition(
+            info.id,
+            self.packages.contains_key(&info.id.package),
+            self.definitions.contains_key(&info.id),
+        )?;
+        #[cfg(not(vesper_port))]
+        self.check_add_definition_rust(info.id)?;
         self.definitions.insert(info.id, info);
+        Ok(())
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    fn check_add_definition_rust(&self, id: DefId) -> Result<(), ForgeError> {
+        if !self.packages.contains_key(&id.package) {
+            return Err(ForgeError::UnknownPackage(id.package));
+        }
+        if self.definitions.contains_key(&id) {
+            return Err(ForgeError::DuplicateEntry {
+                what: "definition",
+                id: id.to_string(),
+            });
+        }
         Ok(())
     }
 
@@ -400,5 +422,53 @@ mod tests {
             ratios[0],
             ratios[EPOCHS - 1]
         );
+    }
+
+    #[test]
+    fn registry_add_checks_match_rust() {
+        let mut reg = DefinitionRegistry::new();
+        let p1 = PackageId(1);
+        let p2 = PackageId(2);
+        reg.add_package(PackageInfo {
+            id: p1,
+            name: "p1".into(),
+            dependencies: BTreeSet::new(),
+        })
+        .unwrap();
+        let d1 = DefId {
+            package: p1,
+            item: 0,
+        };
+        let d2 = DefId {
+            package: p1,
+            item: 1,
+        };
+        let d_unknown = DefId {
+            package: p2,
+            item: 0,
+        };
+        reg.add_definition(DefInfo {
+            id: d1,
+            path: "p1::a".into(),
+            kind: DefKind::Function,
+            visibility: Visibility::Public,
+        })
+        .unwrap();
+        for p in [p1, p2] {
+            assert_eq!(
+                crate::port::registry_check_add_package(p, reg.package(p).is_some()),
+                reg.check_add_package_rust(p)
+            );
+        }
+        for d in [d1, d2, d_unknown] {
+            assert_eq!(
+                crate::port::registry_check_add_definition(
+                    d,
+                    reg.package(d.package).is_some(),
+                    reg.definition(d).is_some(),
+                ),
+                reg.check_add_definition_rust(d)
+            );
+        }
     }
 }

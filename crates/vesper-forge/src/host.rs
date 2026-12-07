@@ -287,7 +287,23 @@ impl HygieneHost {
         Ok(())
     }
 
+    #[cfg(vesper_port)]
     fn state(&self, x: ExpansionId) -> Result<&ExpansionState, ForgeError> {
+        crate::port::host_check_expansion_exists(
+            x,
+            self.session,
+            self.expansion_state.contains_key(&x.index),
+        )?;
+        Ok(&self.expansion_state[&x.index])
+    }
+
+    #[cfg(not(vesper_port))]
+    fn state(&self, x: ExpansionId) -> Result<&ExpansionState, ForgeError> {
+        self.state_rust(x)
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    fn state_rust(&self, x: ExpansionId) -> Result<&ExpansionState, ForgeError> {
         if x.session != self.session {
             return Err(ForgeError::ForeignExpansion(x));
         }
@@ -484,8 +500,34 @@ impl HygieneHost {
             }
         }
     }
+    #[cfg(vesper_port)]
     fn open(&self, id: ExpansionId) -> Result<(), ForgeError> {
-        let state = self.state(id)?;
+        let (status, typed_alive) = match self.expansion_state.get(&id.index) {
+            None => (crate::port::EXP_STATUS_MISSING, true),
+            Some(st) => {
+                let s = match st.status {
+                    ExpansionStatus::Open => crate::port::EXP_STATUS_OPEN,
+                    ExpansionStatus::Finished => crate::port::EXP_STATUS_FINISHED,
+                    ExpansionStatus::Failed => crate::port::EXP_STATUS_FAILED,
+                };
+                let alive = st
+                    .typed_alive
+                    .as_ref()
+                    .is_none_or(|a| a.load(std::sync::atomic::Ordering::Relaxed));
+                (s, alive)
+            }
+        };
+        crate::port::host_check_expansion_open(id, self.session, status, typed_alive)
+    }
+
+    #[cfg(not(vesper_port))]
+    fn open(&self, id: ExpansionId) -> Result<(), ForgeError> {
+        self.open_rust(id)
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    fn open_rust(&self, id: ExpansionId) -> Result<(), ForgeError> {
+        let state = self.state_rust(id)?;
         if state
             .typed_alive
             .as_ref()
@@ -1117,6 +1159,87 @@ mod port_tests {
         let vesper_s = (v0 + v1).as_secs_f64();
         println!(
             "ABBA host_expansion_and_bounds: rust={rust_s:.6}s vesper={vesper_s:.6}s ratio={:.3}x",
+            vesper_s / rust_s
+        );
+    }
+
+    #[test]
+    fn check_expansion_state_and_open_matches_rust() {
+        let (mut host, pkg, exp_open, exp_finished, _) = sample_host();
+        let macro_def = DefId {
+            package: pkg,
+            item: 0,
+        };
+        let exp_dead = host
+            .begin_expansion(macro_def, InvocationSite::Source(pkg), Vec::new())
+            .expect("begin dead");
+        host.typed_bind_expansion(
+            exp_dead.id,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .expect("bind");
+        let ids = [
+            exp_open.id,
+            exp_finished,
+            exp_dead.id,
+            ExpansionId {
+                session: SessionId(7),
+                index: 99,
+            },
+            ExpansionId {
+                session: SessionId(8),
+                index: exp_open.id.index,
+            },
+        ];
+        for id in ids {
+            assert_eq!(host.state(id).is_ok(), host.state_rust(id).is_ok());
+            if let (Err(a), Err(b)) = (host.state(id), host.state_rust(id)) {
+                assert_eq!(a, b);
+            }
+            assert_eq!(host.open(id), host.open_rust(id));
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA speed benchmark"]
+    fn host_open_state_speed() {
+        let (host, _, exp_open, exp_finished, _) = sample_host();
+        const ITERS: usize = 50_000;
+        let run_rust = || {
+            let mut ok = 0u64;
+            for _ in 0..ITERS {
+                ok += u64::from(host.open_rust(exp_open.id).is_ok());
+                ok += u64::from(host.open_rust(exp_finished).is_err());
+                ok += u64::from(host.state_rust(exp_finished).is_ok());
+            }
+            ok
+        };
+        let run_vesper = || {
+            let mut ok = 0u64;
+            for _ in 0..ITERS {
+                ok += u64::from(host.open(exp_open.id).is_ok());
+                ok += u64::from(host.open(exp_finished).is_err());
+                ok += u64::from(host.state(exp_finished).is_ok());
+            }
+            ok
+        };
+        assert_eq!(run_rust(), run_vesper());
+        let t0 = Instant::now();
+        black_box(run_rust());
+        let r0 = t0.elapsed();
+        let t1 = Instant::now();
+        black_box(run_vesper());
+        let v0 = t1.elapsed();
+        let t2 = Instant::now();
+        black_box(run_vesper());
+        let v1 = t2.elapsed();
+        let t3 = Instant::now();
+        black_box(run_rust());
+        let r1 = t3.elapsed();
+        let rust_s = (r0 + r1).as_secs_f64();
+        let vesper_s = (v0 + v1).as_secs_f64();
+        println!(
+            "ABBA host_open_state: rust={rust_s:.6}s vesper={vesper_s:.6}s ratio={:.3}x",
             vesper_s / rust_s
         );
     }
