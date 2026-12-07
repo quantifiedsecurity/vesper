@@ -210,19 +210,30 @@ BuildBuddy's one-hour limit (#1519), the codegen swap point and backend
 differentials (also tagged `self_host_codegen`, by the name prefixes in
 `_SELF_HOST_CODEGEN`) run as the `Self-host codegen differentials` check,
 those tagged `self_host_part2` (by the prefixes in `_SELF_HOST_PART2`) as
-`Self-host differentials 2` (#1882), and the rest as `Self-host
-differentials`, each on its own runner. The tests of `crates/vesper-hybrid` and
+`Self-host differentials 2` (#1882), those tagged `self_host_part3` (the
+proof, verify, Lean extraction and Stage 2 input differentials, by the
+prefixes in `_SELF_HOST_PART3`) as `Self-host differentials 3`, except
+`self_host_proof_lens` (tagged `self_host_part4`, by `_SELF_HOST_PART4`), which
+runs alone as `Self-host differentials 4`, and the rest as
+`Self-host differentials`, each on its own runner. The tests of `crates/vesper-hybrid` and
 `crates/vesper-cli-tests` (tag `hybrid_tests`) run as `Hybrid driver tests`: they
 wait for the `hybrid_driver` compile and were the tail that took `Test all
 targets` past the hour (#5809). `crates/vesper-aura-gtk` runs as `Aura GTK
 tests`: Bazel builds GTK 4 from source for it, which was 25 minutes of tail
 after every other test of `Test all targets` had finished, so that check leaves
 the crate out. The self-host checks print every
-target's time (`--test_summary=short`); rebalance the two non-codegen checks
-by moving prefixes in `_SELF_HOST_PART2`. The Stage 2 port builder
+target's time (`--test_summary=short`); rebalance the four non-codegen checks
+by moving prefixes between `_SELF_HOST_PART2`, `_SELF_HOST_PART3` and
+`_SELF_HOST_PART4`. The Stage 2 port builder
 differential (`test/stage2_builder`, tagged `stage2_builder`) alone ran past 50
 minutes, so its six shards run as `Stage 2 builder differentials` and
-`Test all targets` leaves them out (#5809). The one Rust compile that outgrows
+`Test all targets` leaves them out (#5809). The Stage 2 gate
+(`crates/vesper-stage2-gate`, tag `stage2_gate`) runs as `Stage 2 gate tests`,
+its `seed_runner` (tag `stage2_runner`) as `Stage 2 runner tests`, and the port
+harness's `stage2_executable` (tag `stage2_executable`) as `Stage 2 executable
+test`: their memory reservations ran them one at a time after the rest of `Test
+all targets` and took it past the hour, and each of the two long runs needs most
+of an hour on its own runner. The one Rust compile that outgrows
 a BuildBuddy executor, `hybrid_driver` (about 11 GB resident), is built in each
 check's own VM (`heavy` in `vesper_port_object`), where it used to be killed
 on the executors. `Test all targets` downloads remote outputs as local actions need

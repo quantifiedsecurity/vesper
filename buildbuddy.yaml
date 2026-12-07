@@ -69,7 +69,7 @@ actions:
       # binaries are optimized, with debug assertions and overflow checks on
       # (`--config=ci_opt`), as in the self-host checks below, which then share
       # its compiler builds in the remote cache.
-      - run: ./.git/vesper-aspect/aspect ci bazel-tests -- --config=ci --config=rbe_build --config=ci_tests --config=ci_opt --remote_download_outputs=minimal --build_tag_filters=-lean_replay,-self_host,-stage2_builder,-hybrid_tests --test_tag_filters=-lean_replay,-self_host,-stage2_builder,-hybrid_tests -- //... -//crates/vesper-aura-gtk/...
+      - run: ./.git/vesper-aspect/aspect ci bazel-tests -- --config=ci --config=rbe_build --config=ci_tests --config=ci_opt --remote_download_outputs=minimal --build_tag_filters=-lean_replay,-self_host,-stage2_builder,-stage2_gate,-stage2_runner,-stage2_executable,-hybrid_tests --test_tag_filters=-lean_replay,-self_host,-stage2_builder,-stage2_gate,-stage2_runner,-stage2_executable,-hybrid_tests -- //... -//crates/vesper-aura-gtk/...
 
   # The corpus differentials (test/self_host_*, tagged `self_host` by
   # tools/bazel/defs.bzl) on their own runners: on one runner with the rest of
@@ -78,9 +78,12 @@ actions:
   # (also tagged `self_host_codegen`) run in "Self-host codegen differentials".
   # The rest neared the hour on one runner too (#1882), so the ones tagged
   # `self_host_part2` (_SELF_HOST_PART2 in tools/bazel/defs.bzl) run in
-  # "Self-host differentials 2". `--test_summary=short` prints each target's
-  # time, which is what the split is balanced on. All three, like "Test all
-  # targets", build optimized test binaries (`--config=ci_opt` in .bazelrc),
+  # "Self-host differentials 2", and the proof, verify, Lean extraction and
+  # Stage 2 input ones (`self_host_part3`) in "Self-host differentials 3"
+  # (2026-12-06), except self_host_proof_lens (`self_host_part4`), which runs
+  # alone in "Self-host differentials 4". `--test_summary=short` prints each
+  # target's time, which is what the split is balanced on. All five, like
+  # "Test all targets", build optimized test binaries (`--config=ci_opt` in .bazelrc),
   # with debug assertions and overflow checks still on.
   # 32GB (34.36GB total), like the other two self-host checks: at 25GB
   # (26.84GB total) the VM reached 27.56GB and the kernel killed
@@ -122,7 +125,7 @@ actions:
       - *apt_update
       - *build_tools
       - *fetch_seed
-      - run: ./.git/vesper-aspect/aspect ci bazel-tests -- --config=ci --config=rbe_build --config=ci_tests --config=ci_opt --remote_download_outputs=minimal --build_tests_only --test_summary=short --test_tag_filters=self_host,-self_host_codegen,-self_host_part2,-lean_replay //...
+      - run: ./.git/vesper-aspect/aspect ci bazel-tests -- --config=ci --config=rbe_build --config=ci_tests --config=ci_opt --remote_download_outputs=minimal --build_tests_only --test_summary=short --test_tag_filters=self_host,-self_host_codegen,-self_host_part2,-self_host_part3,-self_host_part4,-lean_replay //...
 
   # The `self_host_part2` differentials (see above). 28GB like the codegen
   # differentials (#2306): at 25GB the kernel killed self_host_check_pact and
@@ -162,6 +165,90 @@ actions:
       - *build_tools
       - *fetch_seed
       - run: ./.git/vesper-aspect/aspect ci bazel-tests -- --config=ci --config=rbe_build --config=ci_tests --config=ci_opt --remote_download_outputs=minimal --build_tests_only --test_summary=short --test_tag_filters=self_host_part2,-lean_replay //...
+
+  # The `self_host_part3` differentials (_SELF_HOST_PART3 in
+  # tools/bazel/defs.bzl): the proof, verify, Lean extraction and Stage 2 input
+  # differentials, except self_host_proof_lens (see below). In "Self-host differentials" on 2026-12-06 the two proof
+  # differentials ran about 30 minutes each, the check asked for more than its
+  # 32GB VM, and it ran past the hour. 32GB like the other self-host checks:
+  # self_host_verified_codegen is the one the kernel killed at 25GB (#2418).
+  - name: "Self-host differentials 3"
+    container_image: "ubuntu-24.04"
+    resource_requests:
+      cpu: 8
+      memory: 32GB
+      disk: 60GB
+    timeout: 60m
+    # Cancel a run when a newer one starts for the same action, on main too
+    # (BuildBuddy exempts only the default branch unless this list is set;
+    # an empty list exempts none). Main takes about 8 merges an hour, and each
+    # push started 7 runs of up to an hour that nobody cancelled, queueing
+    # every other check behind them on the shared executors (#5809).
+    allow_concurrent_runs_on_branches: []
+    triggers:
+      schedule:
+        crons:
+          - "17 */2 * * *"
+      pull_request:
+        branches:
+          - "*"
+        # Draft pull requests don't run; marking one ready does (the default
+        # `types` omit ready_for_review, so list them) (#5847).
+        types: ["opened", "synchronize", "reopened", "edited", "ready_for_review"]
+        skip_drafts: true
+    steps:
+      - *aspect_directory
+      - *aspect_download
+      - *aspect_verify
+      - *aspect_executable
+      - run: ./.git/vesper-aspect/aspect ci reclaim-disk
+      - run: ./.git/vesper-aspect/aspect ci install-lean
+      - *apt_update
+      - *build_tools
+      - *fetch_seed
+      - run: ./.git/vesper-aspect/aspect ci bazel-tests -- --config=ci --config=rbe_build --config=ci_tests --config=ci_opt --remote_download_outputs=minimal --build_tests_only --test_summary=short --test_tag_filters=self_host_part3,-lean_replay //...
+
+  # The `self_host_part4` differentials (_SELF_HOST_PART4 in
+  # tools/bazel/defs.bzl): self_host_proof_lens alone. In "Self-host
+  # differentials 3" it shared the runner with self_host_proof_audit and was
+  # still running at 59 minutes when the check hit the hour (2026-12-06); it
+  # took about 30 minutes in "Self-host differentials" before the split. 32GB
+  # like the other self-host checks.
+  - name: "Self-host differentials 4"
+    container_image: "ubuntu-24.04"
+    resource_requests:
+      cpu: 8
+      memory: 32GB
+      disk: 60GB
+    timeout: 60m
+    # Cancel a run when a newer one starts for the same action, on main too
+    # (BuildBuddy exempts only the default branch unless this list is set;
+    # an empty list exempts none). Main takes about 8 merges an hour, and each
+    # push started 7 runs of up to an hour that nobody cancelled, queueing
+    # every other check behind them on the shared executors (#5809).
+    allow_concurrent_runs_on_branches: []
+    triggers:
+      schedule:
+        crons:
+          - "17 */2 * * *"
+      pull_request:
+        branches:
+          - "*"
+        # Draft pull requests don't run; marking one ready does (the default
+        # `types` omit ready_for_review, so list them) (#5847).
+        types: ["opened", "synchronize", "reopened", "edited", "ready_for_review"]
+        skip_drafts: true
+    steps:
+      - *aspect_directory
+      - *aspect_download
+      - *aspect_verify
+      - *aspect_executable
+      - run: ./.git/vesper-aspect/aspect ci reclaim-disk
+      - run: ./.git/vesper-aspect/aspect ci install-lean
+      - *apt_update
+      - *build_tools
+      - *fetch_seed
+      - run: ./.git/vesper-aspect/aspect ci bazel-tests -- --config=ci --config=rbe_build --config=ci_tests --config=ci_opt --remote_download_outputs=minimal --build_tests_only --test_summary=short --test_tag_filters=self_host_part4,-lean_replay //...
 
   # The codegen swap point and backend differentials (`self_host_codegen`).
   # These carry no resources:memory tag, so the VM gets the same 25GB as the
@@ -250,6 +337,129 @@ actions:
       - *build_tools
       - *fetch_seed
       - run: ./.git/vesper-aspect/aspect ci bazel-tests -- --config=ci --config=rbe_build --config=ci_tests --config=ci_opt --remote_download_outputs=minimal --build_tests_only --test_summary=short --test_tag_filters=stage2_builder,-lean_replay //...
+
+  # The Stage 2 gate (crates/vesper-stage2-gate, tag `stage2_gate`): each test
+  # builds @vesper/stage2 from the seed under Wasmtime and reserves 6 to 12GiB,
+  # so under ci_tests' 18GiB budget they ran one or two at a time after the
+  # rest of "Test all targets" had finished (fixed_point about 25 minutes,
+  # wasm_seed_package_io about 7) and took that check past the hour on
+  # 2026-12-06. seed_runner runs in "Stage 2 runner tests". 28GB like the
+  # other test checks.
+  - name: "Stage 2 gate tests"
+    container_image: "ubuntu-24.04"
+    resource_requests:
+      cpu: 8
+      memory: 28GB
+      disk: 60GB
+    timeout: 60m
+    # Cancel a run when a newer one starts for the same action, on main too
+    # (BuildBuddy exempts only the default branch unless this list is set;
+    # an empty list exempts none). Main takes about 8 merges an hour, and each
+    # push started 7 runs of up to an hour that nobody cancelled, queueing
+    # every other check behind them on the shared executors (#5809).
+    allow_concurrent_runs_on_branches: []
+    triggers:
+      schedule:
+        crons:
+          - "17 */2 * * *"
+      pull_request:
+        branches:
+          - "*"
+        # Draft pull requests don't run; marking one ready does (the default
+        # `types` omit ready_for_review, so list them) (#5847).
+        types: ["opened", "synchronize", "reopened", "edited", "ready_for_review"]
+        skip_drafts: true
+    steps:
+      - *aspect_directory
+      - *aspect_download
+      - *aspect_verify
+      - *aspect_executable
+      - run: ./.git/vesper-aspect/aspect ci reclaim-disk
+      - run: ./.git/vesper-aspect/aspect ci install-lean
+      - *apt_update
+      - *build_tools
+      - *fetch_seed
+      - run: ./.git/vesper-aspect/aspect ci bazel-tests -- --config=ci --config=rbe_build --config=ci_tests --config=ci_opt --remote_download_outputs=minimal --build_tests_only --test_summary=short --test_tag_filters=stage2_gate,-stage2_runner,-lean_replay //...
+
+  # The gate's seed_runner (tag `stage2_runner`, about 23 minutes, two 4GiB
+  # wasm heaps, 12GiB reserved) on a runner of its own: with the rest of the
+  # gate it would take "Stage 2 gate tests" past the hour.
+  - name: "Stage 2 runner tests"
+    container_image: "ubuntu-24.04"
+    resource_requests:
+      cpu: 8
+      memory: 28GB
+      disk: 60GB
+    timeout: 60m
+    # Cancel a run when a newer one starts for the same action, on main too
+    # (BuildBuddy exempts only the default branch unless this list is set;
+    # an empty list exempts none). Main takes about 8 merges an hour, and each
+    # push started 7 runs of up to an hour that nobody cancelled, queueing
+    # every other check behind them on the shared executors (#5809).
+    allow_concurrent_runs_on_branches: []
+    triggers:
+      schedule:
+        crons:
+          - "17 */2 * * *"
+      pull_request:
+        branches:
+          - "*"
+        # Draft pull requests don't run; marking one ready does (the default
+        # `types` omit ready_for_review, so list them) (#5847).
+        types: ["opened", "synchronize", "reopened", "edited", "ready_for_review"]
+        skip_drafts: true
+    steps:
+      - *aspect_directory
+      - *aspect_download
+      - *aspect_verify
+      - *aspect_executable
+      - run: ./.git/vesper-aspect/aspect ci reclaim-disk
+      - run: ./.git/vesper-aspect/aspect ci install-lean
+      - *apt_update
+      - *build_tools
+      - *fetch_seed
+      - run: ./.git/vesper-aspect/aspect ci bazel-tests -- --config=ci --config=rbe_build --config=ci_tests --config=ci_opt --remote_download_outputs=minimal --build_tests_only --test_summary=short --test_tag_filters=stage2_runner,-lean_replay //...
+
+  # The port harness's stage2_executable (tag `stage2_executable`): a native
+  # build and link of @vesper/cli, 14GiB reserved. It was still running when
+  # "Test all targets" hit the hour, and again after 36 minutes when it ran
+  # after seed_runner in "Stage 2 runner tests" (2026-12-06), so it runs
+  # alone. 28GB like the other test checks.
+  - name: "Stage 2 executable test"
+    container_image: "ubuntu-24.04"
+    resource_requests:
+      cpu: 8
+      memory: 28GB
+      disk: 60GB
+    timeout: 60m
+    # Cancel a run when a newer one starts for the same action, on main too
+    # (BuildBuddy exempts only the default branch unless this list is set;
+    # an empty list exempts none). Main takes about 8 merges an hour, and each
+    # push started 7 runs of up to an hour that nobody cancelled, queueing
+    # every other check behind them on the shared executors (#5809).
+    allow_concurrent_runs_on_branches: []
+    triggers:
+      schedule:
+        crons:
+          - "17 */2 * * *"
+      pull_request:
+        branches:
+          - "*"
+        # Draft pull requests don't run; marking one ready does (the default
+        # `types` omit ready_for_review, so list them) (#5847).
+        types: ["opened", "synchronize", "reopened", "edited", "ready_for_review"]
+        skip_drafts: true
+    steps:
+      - *aspect_directory
+      - *aspect_download
+      - *aspect_verify
+      - *aspect_executable
+      - run: ./.git/vesper-aspect/aspect ci reclaim-disk
+      - run: ./.git/vesper-aspect/aspect ci install-lean
+      - *apt_update
+      - *build_tools
+      - *fetch_seed
+      - run: ./.git/vesper-aspect/aspect ci bazel-tests -- --config=ci --config=rbe_build --config=ci_tests --config=ci_opt --remote_download_outputs=minimal --build_tests_only --test_summary=short --test_tag_filters=stage2_executable,-lean_replay //...
 
   # The tests of crates/vesper-hybrid and crates/vesper-cli-tests (tag
   # `hybrid_tests`): they link the hybrid objects or run `//:vesper_shipped`,
