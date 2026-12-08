@@ -1,5 +1,5 @@
 //! The IR and native steps (#1894): optimize, the IR, CLIF and Lean
-//! emitters, the native object, the Windows link, `run` and the JIT.
+//! emitters, the native object, `run` and the JIT.
 //!
 //! One of the per-group halves of `Session::step` (split for #1896 so the
 //! lanes that move these steps to Vesper touch only their own file).
@@ -84,22 +84,6 @@ impl Session {
                 Ok(0)
             }
             Step::NativeObject => self.native_request(arg, false),
-            Step::WindowsLink => {
-                // `<object>\0<executable>\0<linker>`: the driver chose the
-                // executable and the linker (`=<path>`, or empty to find the
-                // MSVC linker).
-                let mut parts = utf8(arg)?.split('\0');
-                let (Some(object), Some(path), Some(linker), None) =
-                    (parts.next(), parts.next(), parts.next(), parts.next())
-                else {
-                    return Err("driver: bad link request".into());
-                };
-                let explicit = linker.strip_prefix('=').map(Path::new);
-                let path =
-                    native::windows::link_executable(Path::new(object), Path::new(path), explicit)?;
-                self.text = path.display().to_string().into_bytes();
-                Ok(0)
-            }
             Step::EmitIr => {
                 // Return codes for `emit_ir` in `packages/vesper-driver-passes/src/lib.ves`:
                 // 2 when `self.text` holds the lowering input of

@@ -7,12 +7,16 @@
 // newest installation with the x64 C++ tools; its newest MSVC toolset
 // holds `link.exe` and the C runtime libraries, and the newest Windows 10
 // SDK that has the static UCRT holds `ucrt` and `um`.
+use @vesper/driver::{
+    msvc_install_path_len, msvc_lib_value, msvc_search_path, msvc_version_newer,
+    windows_lld_link_candidates_nul
+};
 use @vesper-std/env::var_bytes;
 use @vesper-std/fs::{IoError, is_file_path};
 use @vesper-std/fs::walk::{entry_count, entry_end, entry_start, list_dir_path};
 use @vesper-std/process::{
-    ProcCommand, arg_bytes, capture, command_path, null, release, spawn, stderr_stream, stdio,
-    stdout as child_stdout, stdout_stream, success, wait
+    ProcCommand, arg_bytes, capture, command_path, env_bytes, null, release, spawn, stderr_stream,
+    stdio, stdout as child_stdout, stdout_stream, success, wait
 };
 
 // The environment variable of the 32-bit Program Files directory, and
@@ -34,22 +38,15 @@ const VSWHERE_INSTALL_PATH: Str = "installationPath";
 const MSVC_TOOLSETS: Str = "\\VC\\Tools\\MSVC";
 const MSVC_LINKER_DIR: Str = "\\bin\\Hostx64\\x64";
 const MSVC_LINK: Str = "\\link.exe";
-const MSVC_LIB_DIR: Str = "\\lib\\x64";
 // The Windows 10 SDK under Program Files (x86), its library versions and
 // the x64 libraries of each (the static UCRT marks a usable version).
 const KITS_LIB: Str = "\\Windows Kits\\10\\Lib";
 const UCRT_X64: Str = "\\ucrt\\x64";
-const UM_X64: Str = "\\um\\x64";
 const UCRT_STATIC: Str = "\\libucrt.lib";
-const BACKSLASH: u8 = 92;
-const SEMICOLON: u8 = 59;
-const DOT: u8 = 46;
-const DIGIT_ZERO: u8 = 48;
-const DIGIT_NINE: u8 = 57;
-const DECIMAL_BASE: u64 = 10;
-const NEWLINE: u8 = 10;
-const CARRIAGE_RETURN: u8 = 13;
-const SPACE: u8 = 32;
+// The environment variables a Visual Studio child needs.
+const LIB_VARIABLE: Str = "LIB";
+const PATH_VARIABLE: Str = "PATH";
+const NUL: u8 = 0;
 
 // What was found: the `link.exe` path, its directory (for `PATH`) and the
 // `LIB` value. `found` is false when no installation has them.
@@ -73,50 +70,6 @@ fn joined(in a: Slice[u8], in middle: Str, in b: Slice[u8]) -> ChunkSeq[u8] {
     r#out
 }
 
-// The numeric component `k` of a dotted version (`14.44.35207`): 0 past
-// its last component.
-fn component(in v: Slice[u8], k: u64) -> u64 {
-    let mut index: u64 = 0;
-    let mut value: u64 = 0;
-    for i in 0..v.len() {
-        let b = match v.try_get(i) {
-            Option::Some(b) => b,
-            Option::None => break,
-        };
-        if b == DOT {
-            if index == k {
-                return value;
-            }
-            index = wrapping_add(index, 1);
-            value = 0;
-        } else if b >= DIGIT_ZERO && b <= DIGIT_NINE {
-            value = wrapping_add(
-                wrapping_mul(value, DECIMAL_BASE),
-                widen_u64(wrapping_sub(b, DIGIT_ZERO))
-            );
-        }
-    }
-    if index == k {
-        return value;
-    }
-    0
-}
-
-// The most components a version is compared by.
-const VERSION_COMPONENTS: u64 = 5;
-
-// Whether version `a` is newer than `b`, component by component.
-fn newer(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    for k in 0..VERSION_COMPONENTS {
-        let x = component(in a, k);
-        let y = component(in b, k);
-        if x != y {
-            return x > y;
-        }
-    }
-    false
-}
-
 // The newest child directory of `dir` that holds the file `marker` (a
 // path with a leading `\`), or empty.
 fn newest_child(in dir: Slice[u8], in marker: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
@@ -136,46 +89,13 @@ fn newest_child(in dir: Slice[u8], in marker: Slice[u8]) -> ChunkSeq[u8] eff [Ff
         let child = joined(in dir, in "\\", in name);
         let probe = joined(in child.as_slice(), in "", in marker);
         if is_file_path(in probe.as_slice())
-            && (best.len() == 0 || newer(in name, in best.as_slice()))
+            && (best.len() == 0 || msvc_version_newer(in name, in best.as_slice()))
         {
             best = ChunkSeq::new[u8]();
             best.extend(in name);
         }
     }
     best
-}
-
-// The length of `s` without trailing whitespace.
-fn trimmed(in s: Slice[u8]) -> u64 {
-    let mut n = s.len();
-    loop {
-        if n == 0 {
-            return 0;
-        }
-        let b = match s.try_get(wrapping_sub(n, 1)) {
-            Option::Some(b) => b,
-            Option::None => return 0,
-        };
-        if b != NEWLINE && b != CARRIAGE_RETURN && b != SPACE {
-            return n;
-        }
-        n = wrapping_sub(n, 1);
-    }
-}
-
-// The first line of `s`.
-fn first_line(in s: Slice[u8]) -> u64 {
-    for i in 0..s.len() {
-        match s.try_get(i) {
-            Option::Some(b) => {
-                if b == NEWLINE || b == CARRIAGE_RETURN {
-                    return i;
-                }
-            },
-            Option::None => {},
-        }
-    }
-    s.len()
 }
 
 // The newest Visual Studio installation with the x64 C++ tools, from
@@ -211,9 +131,7 @@ fn installation(in program_files: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Ff
     if !ok {
         return none;
     }
-    let first = first_line(in text.as_slice());
-    let kept = trimmed(in text[0..first]);
-    none.extend(in text[0..kept]);
+    none.extend(in text[0..msvc_install_path_len(in text.as_slice())]);
     none
 }
 
@@ -262,14 +180,61 @@ pub fn find_msvc_if(needed: bool) -> MsvcTools eff [Ffi[StdFs], Ffi[StdEnv], Ffi
     tools.bin = joined(in toolset.as_slice(), in MSVC_LINKER_DIR, in "".as_bytes());
     tools.link = joined(in tools.bin.as_slice(), in MSVC_LINK, in "".as_bytes());
     let sdk_dir = joined(in kits.as_slice(), in "\\", in sdk.as_slice());
-    tools.lib.extend(in toolset.as_slice());
-    push_str(inout tools.lib, in MSVC_LIB_DIR);
-    tools.lib.push(SEMICOLON);
-    tools.lib.extend(in sdk_dir.as_slice());
-    push_str(inout tools.lib, in UCRT_X64);
-    tools.lib.push(SEMICOLON);
-    tools.lib.extend(in sdk_dir.as_slice());
-    push_str(inout tools.lib, in UM_X64);
+    tools.lib = msvc_lib_value(in toolset.as_slice(), in sdk_dir.as_slice());
     tools.found = true;
     tools
+}
+
+// The first `lld-link` (then `lld-link.exe`) file on `PATH`, or empty: what
+// `Linker::find` tries before the Visual Studio installation. `windows_host`
+// picks how `PATH` splits (`;` on Windows, `:` elsewhere).
+pub fn find_lld_link(windows_host: bool) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let path_env = match var_bytes(in PATH_VARIABLE) {
+        Option::Some(v) => v,
+        Option::None => ChunkSeq::new[u8](),
+    };
+    let candidates = windows_lld_link_candidates_nul(in path_env.as_slice(), windows_host);
+    let all = candidates.as_slice();
+    let mut start: u64 = 0;
+    for i in 0..wrapping_add(all.len(), 1) {
+        let at_end = i == all.len();
+        let is_nul = !at_end && match all.try_get(i) {
+            Option::Some(b) => b == NUL,
+            Option::None => false,
+        };
+        if at_end || is_nul {
+            let candidate = all[start..i];
+            start = wrapping_add(i, 1);
+            if candidate.len() != 0 && is_file_path(in candidate) {
+                r#out.extend(in candidate);
+                return r#out;
+            }
+        }
+    }
+    r#out
+}
+
+// Whether the caller already has `LIB` set (a developer shell, or a build
+// that chose its own library paths): then no Visual Studio is looked up.
+pub fn has_lib_env() -> bool eff [Ffi[StdEnv]] {
+    match var_bytes(in LIB_VARIABLE) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+// Give `command` the `LIB` and `PATH` of `tools` (found by `find_msvc_if`),
+// the linker's directory ahead of the caller's own `PATH`.
+pub fn apply_library_environment(
+    inout command: ProcCommand,
+    in tools: MsvcTools
+) eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    env_bytes(inout command, in LIB_VARIABLE, in tools.lib.as_slice());
+    let old = var_bytes(in PATH_VARIABLE);
+    let search = match old {
+        Option::Some(path) => msvc_search_path(in tools.bin.as_slice(), true, in path.as_slice()),
+        Option::None => msvc_search_path(in tools.bin.as_slice(), false, in "".as_bytes()),
+    };
+    env_bytes(inout command, in PATH_VARIABLE, in search.as_slice());
 }

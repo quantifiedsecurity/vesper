@@ -100,6 +100,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-lsp/documents",
     "packages/vesper-lsp/framing",
     "packages/vesper-memo",
+    "packages/vesper-msvc",
     "packages/vesper-native-clif-opt",
     "packages/vesper-native-cold-outline",
     "packages/vesper-native-lib",

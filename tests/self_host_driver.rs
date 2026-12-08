@@ -1216,6 +1216,80 @@ fn windows_lld_link_candidates_match_rust() {
     );
 }
 
+/// The pure parts of the Visual Studio discovery (#5466, #6518): toolset and
+/// SDK version ordering (numeric, not text), the `vswhere.exe` installation
+/// path (first line, trimmed), and the child's `LIB` and `PATH`.
+#[test]
+fn msvc_discovery_helpers() {
+    let entry = driver().entry("msvc_check_words", true);
+    let newer = |a: &str, b: &str| -> bool {
+        let mut input = b"n".to_vec();
+        input.extend_from_slice(a.as_bytes());
+        input.push(0);
+        input.extend_from_slice(b.as_bytes());
+        entry.words(&input) == [1]
+    };
+    // Components compare as numbers: 14.9 is older than 14.44.
+    assert!(newer("14.44.35207", "14.43.34808"));
+    assert!(!newer("14.43.34808", "14.44.35207"));
+    assert!(newer("14.44.35207", "14.9.1"));
+    assert!(newer("10.0.26100.0", "10.0.22621.0"));
+    assert!(newer("10.0.26100.1", "10.0.26100.0"));
+    // A longer version with equal prefix is not older, equal is not newer.
+    assert!(!newer("14.44.35207", "14.44.35207"));
+    assert!(!newer("14.44", "14.44.0"));
+    assert!(!newer("14.44.0", "14.44"));
+    assert!(newer("14.44.1", "14.44"));
+    // Only digits count; a non-numeric name does not outrank a real one.
+    assert!(newer("14.1", "x"));
+
+    let packed = |mode: u8, first: &str, second: Option<&str>| -> String {
+        let mut input = vec![mode];
+        input.extend_from_slice(first.as_bytes());
+        if let Some(second) = second {
+            input.push(0);
+            input.extend_from_slice(second.as_bytes());
+        }
+        let words = entry.words(&input);
+        let mut at = 0;
+        let text = String::from_utf8(unpack(&words, &mut at)).unwrap();
+        assert_eq!(at, words.len());
+        text
+    };
+    // `vswhere.exe` prints the path and a line break (and, for a second
+    // match, more lines); only the first line is the installation.
+    assert_eq!(
+        packed(b'i', "C:\\VS\\2022\\BuildTools\r\n", None),
+        "C:\\VS\\2022\\BuildTools"
+    );
+    assert_eq!(
+        packed(b'i', "C:\\VS\\One  \nC:\\VS\\Two\n", None),
+        "C:\\VS\\One"
+    );
+    assert_eq!(packed(b'i', "\r\n", None), "");
+    assert_eq!(packed(b'i', "", None), "");
+    // `LIB`: the toolset's x64 libraries, then the SDK's UCRT and user-mode
+    // ones.
+    assert_eq!(
+        packed(
+            b'l',
+            "C:\\VS\\VC\\Tools\\MSVC\\14.44.35207",
+            Some("C:\\Kits\\Lib\\10.0.26100.0")
+        ),
+        "C:\\VS\\VC\\Tools\\MSVC\\14.44.35207\\lib\\x64;\
+         C:\\Kits\\Lib\\10.0.26100.0\\ucrt\\x64;\
+         C:\\Kits\\Lib\\10.0.26100.0\\um\\x64"
+    );
+    // `PATH`: the linker's directory first, then the caller's own.
+    assert_eq!(
+        packed(b'p', "C:\\VS\\bin", Some("C:\\Windows;C:\\tools")),
+        "C:\\VS\\bin;C:\\Windows;C:\\tools"
+    );
+    assert_eq!(packed(b'p', "C:\\VS\\bin", None), "C:\\VS\\bin");
+    // An empty old `PATH` is still present (`bin;`), unlike an absent one.
+    assert_eq!(packed(b'p', "C:\\VS\\bin", Some("")), "C:\\VS\\bin;");
+}
+
 #[test]
 fn vsys_target_os_matches_rust() {
     use vesper::packages::VSYS_TARGETS;

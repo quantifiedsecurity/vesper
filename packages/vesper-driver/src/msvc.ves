@@ -1,0 +1,196 @@
+// The pure parts of the Visual Studio discovery for the Windows link
+// (`find_msvc_tools::find_tool(MSVC_TARGET, "link.exe")` in
+// src/native_windows.rs, #5466): version ordering, `vswhere.exe` output
+// and the `LIB` and `PATH` values of the child. @vesper/msvc does the
+// file system, environment and process work around them.
+
+const CH_NUL: u8 = 0;
+const CH_LF: u8 = 10;
+const CH_CR: u8 = 13;
+const CH_SPACE: u8 = 32;
+const CH_DOT: u8 = 46;
+const CH_ZERO: u8 = 48;
+const CH_NINE: u8 = 57;
+const CH_SEMICOLON: u8 = 59;
+const CH_LOWER_I: u8 = 105;
+const CH_LOWER_L: u8 = 108;
+const CH_LOWER_N: u8 = 110;
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+const DECIMAL_RADIX: u64 = 10;
+// The most dotted components a version is compared by.
+const VERSION_COMPONENTS: u64 = 5;
+// Under a toolset: its x64 libraries. Under an SDK's `Lib\<version>`: the
+// static UCRT and the user-mode libraries.
+const MSVC_LIB_DIR: Str = "\\lib\\x64";
+const UCRT_X64: Str = "\\ucrt\\x64";
+const UM_X64: Str = "\\um\\x64";
+
+fn at_byte(in s: Slice[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(b) => b,
+        Option::None => 0,
+    }
+}
+
+// The numeric component `k` of a dotted version (`14.44.35207`): 0 past
+// its last component.
+fn component(in v: Slice[u8], k: u64) -> u64 {
+    let mut index: u64 = 0;
+    let mut value: u64 = 0;
+    for i in 0..v.len() {
+        let b = at_byte(in v, i);
+        if b == CH_DOT {
+            if index == k {
+                return value;
+            }
+            index = wrapping_add(index, 1);
+            value = 0;
+        } else if b >= CH_ZERO && b <= CH_NINE {
+            value = wrapping_add(
+                wrapping_mul(value, DECIMAL_RADIX),
+                widen_u64(wrapping_sub(b, CH_ZERO))
+            );
+        }
+    }
+    if index == k {
+        return value;
+    }
+    0
+}
+
+// Whether version `a` is newer than `b`, component by component.
+pub fn msvc_version_newer(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    for k in 0..VERSION_COMPONENTS {
+        let x = component(in a, k);
+        let y = component(in b, k);
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
+// The length of `s` without trailing spaces and line breaks.
+pub fn msvc_trimmed_len(in s: Slice[u8]) -> u64 {
+    let mut n = s.len();
+    loop {
+        if n == 0 {
+            return 0;
+        }
+        let b = at_byte(in s, wrapping_sub(n, 1));
+        if b != CH_LF && b != CH_CR && b != CH_SPACE {
+            return n;
+        }
+        n = wrapping_sub(n, 1);
+    }
+}
+
+// The length of the first line of `s`.
+pub fn msvc_first_line_len(in s: Slice[u8]) -> u64 {
+    for i in 0..s.len() {
+        let b = at_byte(in s, i);
+        if b == CH_LF || b == CH_CR {
+            return i;
+        }
+    }
+    s.len()
+}
+
+// The length of the installation path `vswhere.exe` printed: its first line,
+// trimmed (the path is `output[0..len]`).
+pub fn msvc_install_path_len(in output: Slice[u8]) -> u64 {
+    let first = msvc_first_line_len(in output);
+    msvc_trimmed_len(in output[0..first])
+}
+
+// The `LIB` value of a child that links with `toolset` (an MSVC toolset
+// directory) and `sdk_dir` (a Windows 10 SDK's `Lib\<version>` directory):
+// the toolset's x64 libraries, then the SDK's UCRT and user-mode ones.
+pub fn msvc_lib_value(in toolset: Slice[u8], in sdk_dir: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in toolset);
+    r#out.extend(in MSVC_LIB_DIR.as_bytes());
+    r#out.push(CH_SEMICOLON);
+    r#out.extend(in sdk_dir);
+    r#out.extend(in UCRT_X64.as_bytes());
+    r#out.push(CH_SEMICOLON);
+    r#out.extend(in sdk_dir);
+    r#out.extend(in UM_X64.as_bytes());
+    r#out
+}
+
+// The `PATH` value of a child: the linker's directory `bin` ahead of the
+// caller's own `PATH` (`old`, when it has one).
+pub fn msvc_search_path(in bin: Slice[u8], has_old: bool, in old: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in bin);
+    if has_old {
+        r#out.push(CH_SEMICOLON);
+        r#out.extend(in old);
+    }
+    r#out
+}
+
+fn pack_bytes(inout words: ChunkSeq[u64], in bytes: Slice[u8]) {
+    words.push(bytes.len());
+    let n = wrapping_add(bytes.len(), wrapping_sub(WORD_BYTES, 1)) / WORD_BYTES;
+    for i in 0..n {
+        let mut w: u64 = 0;
+        for k in 0..WORD_BYTES {
+            let idx = wrapping_add(wrapping_mul(i, WORD_BYTES), k);
+            if idx < bytes.len() {
+                let b = widen_u64(at_byte(in bytes, idx));
+                w = w | wrapping_shl_u64(b, wrapping_u32(wrapping_mul(k, BYTE_BITS)));
+            }
+        }
+        words.push(w);
+    }
+}
+
+// Harness entry (`tests/self_host_driver.rs`). The input is
+// `<mode><field>\0<field>`: mode `n` answers whether the first field's
+// version is newer than the second's (one word, 0 or 1); mode `i` answers
+// the installation path of the first field (a `vswhere.exe` output), packed;
+// mode `l` the `LIB` value of toolset and SDK directories, packed; mode `p`
+// the `PATH` value for a linker directory and an old `PATH` (absent when
+// the second field is absent, that is, when the input has no `\0`), packed.
+pub fn msvc_check_words(in input: Str) -> ChunkSeq[u64] {
+    let b = input.as_bytes();
+    let mode = at_byte(in b, 0);
+    let start: u64 = if b.len() > 0 { 1 } else { 0 };
+    let mut split = b.len();
+    for i in start..b.len() {
+        if at_byte(in b, i) == CH_NUL {
+            split = i;
+            break;
+        }
+    }
+    let first = b[start..split];
+    let has_second = split < b.len();
+    let second_start = if has_second {
+        wrapping_add(split, 1)
+    } else {
+        b.len()
+    };
+    let second = b[second_start..b.len()];
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if mode == CH_LOWER_N {
+        words.push(
+            if msvc_version_newer(in first, in second) {
+                1
+            } else {
+                0
+            }
+        );
+    } else if mode == CH_LOWER_I {
+        pack_bytes(inout words, in first[0..msvc_install_path_len(in first)]);
+    } else if mode == CH_LOWER_L {
+        let lib = msvc_lib_value(in first, in second);
+        pack_bytes(inout words, in lib.as_slice());
+    } else {
+        let search = msvc_search_path(in first, has_second, in second);
+        pack_bytes(inout words, in search.as_slice());
+    }
+    words
+}
