@@ -1,0 +1,134 @@
+// `vesper verify SOURCE --extract` (#6621): Rust's `execute_extract` with
+// the front end of the compile commands. The source and the options are
+// read by @vesper/verify (`extract_source`), the program is parsed, checked
+// and lowered by the host session as `emit --emit lean` does, and the
+// extraction report, the Lean run and the audit are @vesper/lean-extract and
+// @vesper/verify again (`extract_run`).
+//
+// A program the front end finds faulty is declined (`delegate()`): Rust
+// reports the first diagnostic as a rejection document, which the Rust-free
+// front does not give yet.
+use @vesper/cli-commands::{PrintFailed, delegate, fail, print, stdout_stream};
+use @vesper/cli-commands::proof_audit::{audit_args};
+use @vesper/driver::{Args, Options, args_count, args_new, args_push, parse, parsed_ok};
+use @vesper/driver-front::{is_failure, load_input, step_emit_lean, step_with, text};
+use @vesper/driver-front::check::{check};
+use @vesper/driver-front::front::{FrontParse, parse_front};
+use @vesper/driver-front::host::{
+    HostSession, dh_close, dh_front_begin, dh_open_args, dh_parsed, host_session_new
+};
+use @vesper/lean-extract::{extract_report_bytes_from_lowering};
+use @vesper/verify::{extract_run, extract_source};
+use @vesper-std/fs::{IoError};
+
+// The compile command that gives the host session its source.
+const FRONT_COMMAND: Str = "emit";
+const FRONT_FORMAT_OPTION: Str = "--emit";
+const FRONT_FORMAT: Str = "lean";
+// `EmitLean`'s request byte for the lowering input and the return code of a
+// session that holds it (`EMIT_LEAN_LOWER_INPUT` and `EMIT_LEAN_LOWER_RESULT`
+// of @vesper/driver-passes).
+const EMIT_LEAN_LOWER_INPUT: u8 = 1;
+const EMIT_LEAN_LOWER_RESULT: i64 = 1;
+
+// What the front end gave: the extraction report, or nothing when the
+// program is one the front declines.
+struct Reported {
+    ok: bool,
+    report: ChunkSeq[u8]
+}
+
+fn declined_report() -> Reported {
+    Reported { ok: false, report: ChunkSeq::new[u8]() }
+}
+
+// The report of the source at `path`: parse, check, lower, extract.
+fn front_report(
+    in path: Slice[u8],
+    in source: ChunkSeq[u8]
+) -> Reported eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let mut front_args = args_new();
+    args_push(inout front_args, in FRONT_COMMAND.as_bytes());
+    args_push(inout front_args, in path);
+    args_push(inout front_args, in FRONT_FORMAT_OPTION.as_bytes());
+    args_push(inout front_args, in FRONT_FORMAT.as_bytes());
+    let p = parse(in front_args);
+    if p.status != parsed_ok() {
+        return declined_report();
+    }
+    let o = p.options;
+    let mut s = host_session_new();
+    if !dh_open_args(inout s, in front_args) {
+        return declined_report();
+    }
+    let got = report_in_session(inout s, in o, in path, in source);
+    dh_close(inout s);
+    got
+}
+
+fn report_in_session(
+    inout s: HostSession,
+    in o: Options,
+    in path: Slice[u8],
+    in source: ChunkSeq[u8]
+) -> Reported eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let mut loaded: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut package = false;
+    if load_input(inout s, in o, inout loaded, inout package) != 0 || package {
+        return declined_report();
+    }
+    dh_front_begin();
+    match parse_front(in source, in path, false, false) {
+        FrontParse::ParsedClean(words) => {
+            if is_failure(dh_parsed(inout s, in words.as_slice(), in source.as_slice())) {
+                return declined_report();
+            }
+        },
+        _ => return declined_report(),
+    }
+    if check(inout s) != 0 {
+        return declined_report();
+    }
+    let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    flags.push(EMIT_LEAN_LOWER_INPUT);
+    let r = step_with(inout s, step_emit_lean(), in flags.as_slice());
+    if is_failure(r) || r != EMIT_LEAN_LOWER_RESULT {
+        return declined_report();
+    }
+    let input = text(in s);
+    Reported { ok: true, report: extract_report_bytes_from_lowering(in input.as_slice()) }
+}
+
+// The command's exit status, or `delegate()` for an input this build does
+// not run.
+pub fn run_extract(
+    in args: Args
+) -> i64 eff [
+    Ffi[StdFs],
+    Ffi[StdEnv],
+    Ffi[StdProcess],
+    Ffi[Blake3],
+    Ffi[HybridDriver],
+    Fail[PrintFailed]
+] {
+    let n = args_count(in args);
+    let strs = audit_args(in args, n);
+    let sourced = extract_source(in strs);
+    if sourced.failed {
+        print(stdout_stream(), in sourced.r#out.as_slice());
+        return fail(in sourced.err.as_slice());
+    }
+    if sourced.declined {
+        return delegate();
+    }
+    let got = front_report(in sourced.path.as_slice(), in sourced.source);
+    if !got.ok {
+        return delegate();
+    }
+    let ran = extract_run(in strs, in sourced.source.as_slice(), in got.report.as_slice());
+    print(stdout_stream(), in ran.r#out.as_slice());
+    if ran.failed {
+        return fail(in ran.err.as_slice());
+    }
+    0
+}

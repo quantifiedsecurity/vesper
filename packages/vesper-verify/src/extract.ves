@@ -1,0 +1,760 @@
+// `vesper verify SOURCE --extract` (src/verify_commands.rs `execute_extract`,
+// #6621): read the bounded source and the optional proofs file, take the
+// extraction report of the checked program (the text of @vesper/lean-extract's
+// `extract_report_bytes_from_lowering`), join the proof module with the proofs
+// and the contract bindings, compile the bundle with Lean, replay the audited
+// theorems through the kernel (@vesper/proof-audit's `audit`, with the
+// expected contract types) and print the proof module, the text line or the
+// `vesper.verify-extract/1` report.
+//
+// The front end (parse, check, lowering input) is the caller's, since only the
+// caller's package holds the Vesper checker: `extract_source` runs before it
+// and `extract_run` after it. `--olean-store` is not here yet.
+use @vesper/proof-audit::{name_valid};
+use @vesper/proof-audit::audit::{Au, Options, join, lean_toolchain, stage_drop, stage_new};
+use @vesper/proof-audit::audit::audit as audit_module;
+use @vesper/proof-audit::json::{put_string, put_u64};
+use @vesper/proof-audit::provenance::{blake3_hex};
+use @vesper/proof-audit::strs::{
+    Strs, byte, count, end, get, order, push, put_str, same, same_str, set_of, start, strs_new
+};
+use @vesper-std/env::{var_bytes};
+use @vesper-std/process::{id};
+use super::codes::{COLON, DECIMAL_RADIX, DIGIT_ZERO, EQUALS, HYPHEN, NEWLINE, SPACE};
+use super::contracts::{bindings};
+use super::discover::{discover};
+use super::run::{
+    CONTRACTS, CONFIG, DEFAULT_TIMEOUT_SECONDS, EXTRACT, Failure, IO, KERNEL, MAX_JSON,
+    MAX_PATH_BYTES, NO_STAGE, PROOFS, RESOURCE, Ran, TOOLCHAIN, arg_at, canon, compile, failed,
+    failure, failure_io, failure_str, ok, read_source, stage_name, text, write_file
+};
+
+const EXTRACT_SCHEMA: Str = "vesper.verify-extract/1";
+const MODEL_FILE: Str = "VesperExtract.lean";
+const MODEL_NAME: Str = "VesperExtract";
+const WITNESS_THEOREM: Str = "VesperVerify.model_verified";
+const WITNESS_SOURCE: Str = "\nnamespace VesperVerify\ntheorem model_verified : True := trivial\nend VesperVerify\n";
+const PROOF_MARKER: Str = "-- proof";
+const OMITTED_MARKER: Str = "-- omitted";
+const TOTALITY_MARKER: Str = "-- totality";
+const CONTRACTS_MARKER: Str = "-- contracts";
+const ERROR_PREFIX: Str = "error: ";
+// `proof_commands::MAX_THEOREMS`.
+const MAX_THEOREMS: u64 = 128;
+// The `: ` between a function and its totality in the report.
+const TOTALITY_SEPARATOR: Str = ": ";
+// A marker line's own bytes beyond its text: the newline.
+const NEWLINE_BYTES: u64 = 1;
+// `VesperVerify.contract_` and `VesperVerify.precondition_` name the wrapper
+// theorems of a binding; the Lean contract constants carry `Vesper.` and a
+// suffix.
+const CONTRACT_THEOREM: Str = "VesperVerify.contract_";
+const PRECONDITION_THEOREM: Str = "VesperVerify.precondition_";
+const CONTRACT_TYPE_PREFIX: Str = "Vesper.";
+const CONTRACT_SUFFIX: Str = "$contract";
+const ADMISSIBLE_SUFFIX: Str = "$admissible";
+
+// The options `execute_extract` reads.
+struct ExOpts {
+    source: ChunkSeq[u8],
+    has_proofs: bool,
+    proofs: ChunkSeq[u8],
+    theorems: Strs,
+    cp_keys: Strs,
+    cp_values: Strs,
+    cw_keys: Strs,
+    cw_values: Strs,
+    axioms: Strs,
+    has_store: bool,
+    lean: ChunkSeq[u8],
+    timeout: u64,
+    json: bool,
+    emit_lean: bool
+}
+
+fn ex_options_new() -> ExOpts {
+    ExOpts {
+        source: ChunkSeq::new[u8](),
+        has_proofs: false,
+        proofs: ChunkSeq::new[u8](),
+        theorems: strs_new(),
+        cp_keys: strs_new(),
+        cp_values: strs_new(),
+        cw_keys: strs_new(),
+        cw_values: strs_new(),
+        axioms: strs_new(),
+        has_store: false,
+        lean: ChunkSeq::new[u8](),
+        timeout: DEFAULT_TIMEOUT_SECONDS,
+        json: false,
+        emit_lean: false
+    }
+}
+
+// Pushes `Function` and `Theorem` of a `Function=Theorem` binding.
+fn push_binding(inout keys: Strs, inout values: Strs, in binding: Slice[u8]) {
+    let mut at: u64 = 0;
+    for i in 0..binding.len() {
+        if byte(in binding, i) == EQUALS {
+            at = i;
+            break;
+        }
+    }
+    push(inout keys, in binding[0..at]);
+    push(inout values, in binding[wrapping_add(at, 1)..binding.len()]);
+}
+
+// `options` for an argument list the command layer accepted with `--extract`
+// (or its alias `--extract-lean`): the layer validated every value, so this
+// reads them as they come.
+fn ex_options(in args: Strs, inout f: Failure) -> ExOpts eff [Ffi[StdEnv]] {
+    let mut o = ex_options_new();
+    let mut has_lean = false;
+    let mut positional = false;
+    let mut i: u64 = 0;
+    let n = count(in args);
+    loop {
+        if i >= n {
+            break;
+        }
+        let a = arg_at(in args, i);
+        i = wrapping_add(i, 1);
+        let s = a.as_slice();
+        if !positional {
+            if same_str(in s, in "--json") {
+                o.json = true;
+                continue;
+            }
+            if same_str(in s, in "--emit-lean") {
+                o.emit_lean = true;
+                continue;
+            }
+            if same_str(in s, in "--extract") || same_str(in s, in "--extract-lean") {
+                continue;
+            }
+            if same_str(in s, in "--proofs") {
+                o.proofs = arg_at(in args, i);
+                o.has_proofs = true;
+                i = wrapping_add(i, 1);
+                continue;
+            }
+            if same_str(in s, in "--theorem") {
+                let v = arg_at(in args, i);
+                i = wrapping_add(i, 1);
+                push(inout o.theorems, in v.as_slice());
+                continue;
+            }
+            if same_str(in s, in "--contract-proof") {
+                let v = arg_at(in args, i);
+                i = wrapping_add(i, 1);
+                push_binding(inout o.cp_keys, inout o.cp_values, in v.as_slice());
+                continue;
+            }
+            if same_str(in s, in "--contract-witness") {
+                let v = arg_at(in args, i);
+                i = wrapping_add(i, 1);
+                push_binding(inout o.cw_keys, inout o.cw_values, in v.as_slice());
+                continue;
+            }
+            if same_str(in s, in "--allow-axiom") {
+                let v = arg_at(in args, i);
+                i = wrapping_add(i, 1);
+                push(inout o.axioms, in v.as_slice());
+                continue;
+            }
+            if same_str(in s, in "--olean-store") {
+                o.has_store = true;
+                i = wrapping_add(i, 1);
+                continue;
+            }
+            if same_str(in s, in "--lean") {
+                o.lean = arg_at(in args, i);
+                has_lean = true;
+                i = wrapping_add(i, 1);
+                continue;
+            }
+            if same_str(in s, in "--timeout") {
+                let v = arg_at(in args, i);
+                i = wrapping_add(i, 1);
+                let mut t: u64 = 0;
+                for k in 0..v.len() {
+                    t = wrapping_add(
+                        wrapping_mul(t, DECIMAL_RADIX),
+                        widen_u64(wrapping_sub(byte(in v.as_slice(), k), DIGIT_ZERO))
+                    );
+                }
+                o.timeout = t;
+                continue;
+            }
+            if same_str(in s, in "--") {
+                positional = true;
+                continue;
+            }
+        }
+        o.source = arg_at(in args, wrapping_sub(i, 1));
+    }
+    if !has_lean {
+        o.lean = match var_bytes(in "VESPER_LEAN") {
+            Option::Some(v) => v,
+            Option::None => {
+                let mut l: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put_str(inout l, in "lean");
+                l
+            },
+        };
+    }
+    if o.lean.len() == 0 || o.lean.len() > MAX_PATH_BYTES {
+        f = failure_str(CONFIG, in "invalid Lean executable path");
+    }
+    o
+}
+
+// What `extract_source` read: the command's refusal when it failed, or the
+// source (and proofs) for the front end. `declined` is an option this build
+// does not run yet (`--olean-store`).
+pub struct Sourced {
+    pub failed: bool,
+    pub declined: bool,
+    pub r#out: ChunkSeq[u8],
+    pub err: ChunkSeq[u8],
+    pub path: ChunkSeq[u8],
+    pub source: ChunkSeq[u8]
+}
+
+fn sourced_new() -> Sourced {
+    Sourced {
+        failed: false,
+        declined: false,
+        r#out: ChunkSeq::new[u8](),
+        err: ChunkSeq::new[u8](),
+        path: ChunkSeq::new[u8](),
+        source: ChunkSeq::new[u8]()
+    }
+}
+
+// `--json`'s rejection document and the error `main` prints.
+fn rejected(in f: Failure, json: bool) -> Ran {
+    let mut r = Ran { r#out: ChunkSeq::new[u8](), failed: true, err: ChunkSeq::new[u8]() };
+    if json {
+        // `json!({...})`: keys sorted.
+        put_str(inout r.r#out, in "{\"message\":");
+        put_string(inout r.r#out, in f.message.as_slice());
+        put_str(inout r.r#out, in ",\"schema\":");
+        put_string(inout r.r#out, in EXTRACT_SCHEMA.as_bytes());
+        put_str(inout r.r#out, in ",\"stage\":");
+        put_string(inout r.r#out, in stage_name(f.stage).as_bytes());
+        put_str(inout r.r#out, in ",\"status\":\"rejected\"}\n");
+    }
+    put_str(inout r.err, in "Lean extraction verification failed: ");
+    r.err.extend(in f.message.as_slice());
+    r
+}
+
+// The arguments' `--json`, which also decides how a failure prints.
+fn json_asked(in args: Strs) -> bool {
+    for i in 0..count(in args) {
+        let a = arg_at(in args, i);
+        if same_str(in a.as_slice(), in "--") {
+            break;
+        }
+        if same_str(in a.as_slice(), in "--json") {
+            return true;
+        }
+    }
+    false
+}
+
+// The first part of `execute_extract`: the options, the source and the
+// proofs file. The source stays in `source`; a failure is the whole answer.
+pub fn extract_source(in args: Strs) -> Sourced eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let mut s = sourced_new();
+    let json = json_asked(in args);
+    let mut f = ok();
+    let o = ex_options(in args, inout f);
+    if !failed(in f) && o.has_store {
+        s.declined = true;
+        return s;
+    }
+    if !failed(in f) {
+        s.path.extend(in o.source.as_slice());
+        s.source = read_source(in o.source.as_slice(), inout f);
+    }
+    if !failed(in f) && o.has_proofs {
+        let _p = read_source(in o.proofs.as_slice(), inout f);
+    }
+    if failed(in f) {
+        let r = rejected(f, json);
+        s.failed = true;
+        s.r#out = r.r#out;
+        s.err = r.err;
+    }
+    s
+}
+
+// The text of `extract_report` after the marker line `marker` (the line is
+// `marker` alone), from `from`: the index of the first byte after it, or
+// `NONE`.
+const NONE: u64 = 18446744073709551615;
+
+// The bytes of a marker line, newline included.
+fn marker_line_len(in marker: Str) -> u64 {
+    let m = marker.as_bytes();
+    wrapping_add(m.len(), NEWLINE_BYTES)
+}
+
+// The bytes of the `name: label` separator.
+fn separator_len() -> u64 {
+    let m = TOTALITY_SEPARATOR.as_bytes();
+    m.len()
+}
+
+fn after_marker(in report: Slice[u8], from: u64, in marker: Str) -> u64 {
+    let m = marker.as_bytes();
+    let mut i = from;
+    loop {
+        if wrapping_add(i, m.len()) >= report.len() {
+            return NONE;
+        }
+        let at_line = i == 0 || byte(in report, wrapping_sub(i, 1)) == NEWLINE;
+        if at_line
+            && same(in report[i..wrapping_add(i, m.len())], in m)
+            && byte(in report, wrapping_add(i, m.len())) == NEWLINE
+        {
+            return wrapping_add(wrapping_add(i, m.len()), NEWLINE_BYTES);
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// The lines of `report[from..to]` as strings.
+fn lines(in report: Slice[u8], from: u64, to: u64) -> Strs {
+    let mut r = strs_new();
+    let mut at = from;
+    for i in from..to {
+        if byte(in report, i) == NEWLINE {
+            push(inout r, in report[at..i]);
+            at = wrapping_add(i, 1);
+        }
+    }
+    r
+}
+
+// The report's sections.
+struct Sections {
+    proof: ChunkSeq[u8],
+    omitted: Strs,
+    totality_names: Strs,
+    totality_labels: Strs,
+    contracts: Strs
+}
+
+// A totality line `name: label` split at the first `: `.
+fn split_totality(in all: Strs, inout names: Strs, inout labels: Strs) {
+    for i in 0..count(in all) {
+        let l = all.bytes[start(in all, i)..end(in all, i)];
+        let mut at = l.len();
+        for k in 0..l.len() {
+            if byte(in l, k) == COLON
+                && wrapping_add(k, 1) < l.len()
+                && byte(in l, wrapping_add(k, 1)) == SPACE
+            {
+                at = k;
+                break;
+            }
+        }
+        push(inout names, in l[0..at]);
+        if at < l.len() {
+            push(inout labels, in l[wrapping_add(at, separator_len())..l.len()]);
+        } else {
+            push(inout labels, in l[at..l.len()]);
+        }
+    }
+}
+
+// Splits the report; false when a marker is missing.
+fn sections(in report: Slice[u8], inout s: Sections) -> bool {
+    let p = after_marker(in report, 0, in PROOF_MARKER);
+    if p == NONE {
+        return false;
+    }
+    let o = after_marker(in report, p, in OMITTED_MARKER);
+    if o == NONE {
+        return false;
+    }
+    let t = after_marker(in report, o, in TOTALITY_MARKER);
+    if t == NONE {
+        return false;
+    }
+    let c = after_marker(in report, t, in CONTRACTS_MARKER);
+    if c == NONE {
+        return false;
+    }
+    // The proof module ends where the `-- omitted` line begins.
+    let omitted_line = wrapping_sub(o, marker_line_len(in OMITTED_MARKER));
+    s.proof.extend(in report[p..omitted_line]);
+    s.omitted = lines(in report, o, wrapping_sub(t, marker_line_len(in TOTALITY_MARKER)));
+    let all = lines(in report, t, wrapping_sub(c, marker_line_len(in CONTRACTS_MARKER)));
+    split_totality(in all, inout s.totality_names, inout s.totality_labels);
+    s.contracts = lines(in report, c, report.len());
+    true
+}
+
+// `{ "key": value, ... }` over parallel lists, keys in byte order.
+fn put_map(inout r#out: ChunkSeq[u8], in keys: Strs, in values: Strs) {
+    r#out.push(OPEN_BRACE_BYTE);
+    let ord = order(in keys);
+    for k in 0..ord.len() {
+        let i = ord.try_get(k).unwrap_or(0);
+        if k > 0 {
+            r#out.push(COMMA_BYTE);
+        }
+        put_string(inout r#out, in keys.bytes[start(in keys, i)..end(in keys, i)]);
+        r#out.push(COLON);
+        put_string(inout r#out, in values.bytes[start(in values, i)..end(in values, i)]);
+    }
+    r#out.push(CLOSE_BRACE_BYTE);
+}
+
+const OPEN_BRACE_BYTE: u8 = 123;
+const CLOSE_BRACE_BYTE: u8 = 125;
+const OPEN_BRACKET_BYTE: u8 = 91;
+const CLOSE_BRACKET_BYTE: u8 = 93;
+const COMMA_BYTE: u8 = 44;
+
+fn put_list(inout r#out: ChunkSeq[u8], in items: Strs) {
+    r#out.push(OPEN_BRACKET_BYTE);
+    for i in 0..count(in items) {
+        if i > 0 {
+            r#out.push(COMMA_BYTE);
+        }
+        put_string(inout r#out, in items.bytes[start(in items, i)..end(in items, i)]);
+    }
+    r#out.push(CLOSE_BRACKET_BYTE);
+}
+
+fn put_index(inout r#out: ChunkSeq[u8], n: u64) {
+    if n >= DECIMAL_RADIX {
+        put_index(inout r#out, n / DECIMAL_RADIX);
+    }
+    r#out.push(wrapping_add(DIGIT_ZERO, wrapping_u8(n % DECIMAL_RADIX)));
+}
+
+// The wrapper theorems of the contract bindings and the contract constant
+// each one must prove (`expected_types`), sorted by theorem name as the
+// map is.
+fn expected_types(in keys: Strs, inout theorems: Strs, inout types: Strs) {
+    let mut names = strs_new();
+    let mut constants = strs_new();
+    let ord = order(in keys);
+    for index in 0..ord.len() {
+        let i = ord.try_get(index).unwrap_or(0);
+        let function = keys.bytes[start(in keys, i)..end(in keys, i)];
+        let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_str(inout t, in CONTRACT_THEOREM);
+        put_index(inout t, index);
+        push(inout names, in t.as_slice());
+        let mut c: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_str(inout c, in CONTRACT_TYPE_PREFIX);
+        c.extend(in function);
+        put_str(inout c, in CONTRACT_SUFFIX);
+        push(inout constants, in c.as_slice());
+        let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_str(inout t, in PRECONDITION_THEOREM);
+        put_index(inout t, index);
+        push(inout names, in t.as_slice());
+        let mut c: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_str(inout c, in CONTRACT_TYPE_PREFIX);
+        c.extend(in function);
+        put_str(inout c, in ADMISSIBLE_SUFFIX);
+        push(inout constants, in c.as_slice());
+    }
+    let sorted = order(in names);
+    for k in 0..sorted.len() {
+        let i = sorted.try_get(k).unwrap_or(0);
+        push(inout theorems, in names.bytes[start(in names, i)..end(in names, i)]);
+        push(inout types, in constants.bytes[start(in constants, i)..end(in constants, i)]);
+    }
+}
+
+// The second part of `execute_extract`, once the front end has produced the
+// report: the audited bundle and what the command prints. A failed front end
+// is the caller's to refuse; `report` is the extraction report's text, or
+// `error: <message>`.
+pub fn extract_run(
+    in args: Strs,
+    in source: Slice[u8],
+    in report: Slice[u8]
+) -> Ran eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3]] {
+    let json = json_asked(in args);
+    let mut f = ok();
+    let o = ex_options(in args, inout f);
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !failed(in f) {
+        r#out = execute(in o, in source, in report, inout f);
+    }
+    if failed(in f) {
+        return rejected(f, json);
+    }
+    Ran { r#out: r#out, failed: false, err: ChunkSeq::new[u8]() }
+}
+
+fn execute(
+    in o: ExOpts,
+    in source: Slice[u8],
+    in report: Slice[u8],
+    inout f: Failure
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3]] {
+    let none: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let prefix = ERROR_PREFIX.as_bytes();
+    if report.len() >= prefix.len() && same(in report[0..prefix.len()], in prefix) {
+        let mut end_at = report.len();
+        if end_at > prefix.len() && byte(in report, wrapping_sub(end_at, 1)) == NEWLINE {
+            end_at = wrapping_sub(end_at, 1);
+        }
+        f = failure(EXTRACT, in report[prefix.len()..end_at]);
+        return none;
+    }
+    let mut sec = Sections {
+        proof: ChunkSeq::new[u8](),
+        omitted: strs_new(),
+        totality_names: strs_new(),
+        totality_labels: strs_new(),
+        contracts: strs_new()
+    };
+    if !sections(in report, inout sec) {
+        f = failure_str(EXTRACT, in "extraction report is incomplete");
+        return none;
+    }
+    let mut extracted: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    extracted.extend(in sec.proof.as_slice());
+    let source_hash = blake3_hex(in source);
+    let model_hash = blake3_hex(in extracted.as_slice());
+    let proofs_text = if o.has_proofs {
+        // `extract_source` read it once: a second read of a file that
+        // changed between is Rust's `read_source` order too.
+        let p = read_source(in o.proofs.as_slice(), inout f);
+        if failed(in f) {
+            return none;
+        }
+        p
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    let bound = bindings(
+        in sec.contracts,
+        in o.cp_keys,
+        in o.cp_values,
+        in o.cw_keys,
+        in o.cw_values
+    );
+    if bound.failed {
+        f = failure(CONTRACTS, in bound.err.as_slice());
+        return none;
+    }
+    let mut bundle: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut audit_names = strs_new();
+    if o.has_proofs {
+        let mut selected = strs_new();
+        if count(in o.theorems) == 0 {
+            let found = discover(in proofs_text.as_slice());
+            if found.failed {
+                f = failure(PROOFS, in found.err.as_slice());
+                return none;
+            }
+            if count(in found.names) == 0 {
+                f = failure_str(PROOFS, in "proofs file declares no theorems");
+                return none;
+            }
+            selected = found.names;
+        } else {
+            selected = set_of(in o.theorems);
+        }
+        bundle.extend(in extracted.as_slice());
+        bundle.push(NEWLINE);
+        bundle.extend(in proofs_text.as_slice());
+        bundle.push(NEWLINE);
+        audit_names = selected;
+    } else if count(in o.theorems) != 0 {
+        bundle.extend(in extracted.as_slice());
+        audit_names = set_of(in o.theorems);
+    } else {
+        bundle.extend(in extracted.as_slice());
+        put_str(inout bundle, in WITNESS_SOURCE);
+        push(inout audit_names, in WITNESS_THEOREM.as_bytes());
+    }
+    bundle.extend(in bound.source.as_slice());
+    for i in 0..count(in bound.names) {
+        push(
+            inout audit_names,
+            in bound.names.bytes[start(in bound.names, i)..end(in bound.names, i)]
+        );
+    }
+    let theorems = set_of(in audit_names);
+    if count(in theorems) > MAX_THEOREMS {
+        f = failure_str(CONTRACTS, in "selected theorems and contract bindings exceed 128");
+        return none;
+    }
+    let mut a = Au { failed: false, err: ChunkSeq::new[u8]() };
+    let tc = lean_toolchain(inout a, in o.lean.as_slice());
+    if a.failed {
+        f = failure(TOOLCHAIN, in a.err.as_slice());
+        return none;
+    }
+    let stage = stage_new(inout a, id());
+    if a.failed {
+        stage_drop(in stage.as_slice());
+        f = failure(IO, in a.err.as_slice());
+        return none;
+    }
+    let r#out = in_stage(
+        in o,
+        in sec,
+        in extracted,
+        in bundle,
+        in theorems,
+        in tc,
+        in stage.as_slice(),
+        in source_hash,
+        in model_hash,
+        in proofs_text,
+        source.len(),
+        inout f
+    );
+    stage_drop(in stage.as_slice());
+    r#out
+}
+
+fn in_stage(
+    in o: ExOpts,
+    in sec: Sections,
+    in extracted: ChunkSeq[u8],
+    in bundle: ChunkSeq[u8],
+    in theorems: Strs,
+    in tc: @vesper/proof-audit::audit::Toolchain,
+    in stage: Slice[u8],
+    in source_hash: ChunkSeq[u8],
+    in model_hash: ChunkSeq[u8],
+    in proofs_text: ChunkSeq[u8],
+    input_bytes: u64,
+    inout f: Failure
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3]] {
+    let none: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    write_file(in stage, in MODEL_FILE, in bundle.as_slice(), inout f);
+    if failed(in f) {
+        return none;
+    }
+    compile(
+        in tc.binary.as_slice(),
+        in tc.prefix.as_slice(),
+        in stage,
+        in MODEL_NAME,
+        o.timeout,
+        inout f
+    );
+    if failed(in f) {
+        return none;
+    }
+    // `audit_generated_with_types` checks its request before the audit.
+    let mut valid = count(in theorems) != 0;
+    for i in 0..count(in theorems) {
+        if !name_valid(in theorems.bytes[start(in theorems, i)..end(in theorems, i)]) {
+            valid = false;
+        }
+    }
+    if !valid {
+        f = failure_str(KERNEL, in "invalid generated proof audit request");
+        return none;
+    }
+    let mut expected_theorems = strs_new();
+    let mut expected_constants = strs_new();
+    expected_types(in o.cp_keys, inout expected_theorems, inout expected_constants);
+    let mut module: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_str(inout module, in MODEL_NAME);
+    let mut root: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    root.extend(in stage);
+    let mut lean: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    lean.extend(in o.lean.as_slice());
+    let options = Options {
+        module: module,
+        root: root,
+        theorems: set_of(in theorems),
+        allowed: set_of(in o.axioms),
+        lean: lean,
+        has_lean: true,
+        timeout: o.timeout,
+        manifest: ChunkSeq::new[u8](),
+        has_manifest: false,
+        expected_theorems: expected_theorems,
+        expected_types: expected_constants
+    };
+    let mut a = Au { failed: false, err: ChunkSeq::new[u8]() };
+    let audited = audit_module(inout a, in options, id());
+    if a.failed {
+        f = failure(KERNEL, in a.err.as_slice());
+        return none;
+    }
+    if !audited.accepted || count(in audited.forbidden) != 0 {
+        f = failure_str(KERNEL, in "generated theorem failed the kernel axiom policy");
+        return none;
+    }
+    if o.emit_lean {
+        let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        r#out.extend(in extracted.as_slice());
+        return r#out;
+    }
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !o.json {
+        put_str(inout r#out, in "Lean extraction proof model: kernel checked (");
+        put_u64(inout r#out, count(in sec.totality_names));
+        put_str(inout r#out, in " function(s), ");
+        put_u64(inout r#out, count(in sec.contracts));
+        put_str(inout r#out, in " contract proposition(s), ");
+        put_u64(inout r#out, count(in o.cp_keys));
+        put_str(inout r#out, in " bound contract proof(s) with input witnesses, ");
+        put_u64(inout r#out, count(in theorems));
+        put_str(inout r#out, in " theorem(s), ");
+        put_u64(inout r#out, count(in sec.omitted));
+        put_str(inout r#out, in " omitted executable definition(s)).\n");
+        return r#out;
+    }
+    put_str(inout r#out, in "{\"schema\":");
+    put_string(inout r#out, in EXTRACT_SCHEMA.as_bytes());
+    put_str(inout r#out, in ",\"status\":\"kernel_checked\",\"scope\":");
+    if count(in sec.omitted) == 0 {
+        put_string(inout r#out, in "source_lean_extraction".as_bytes());
+    } else {
+        put_string(inout r#out, in "source_lean_fuel_projection".as_bytes());
+    }
+    put_str(inout r#out, in ",\"source_blake3\":");
+    put_string(inout r#out, in source_hash.as_slice());
+    put_str(inout r#out, in ",\"lean_model_blake3\":");
+    put_string(inout r#out, in model_hash.as_slice());
+    if o.has_proofs {
+        put_str(inout r#out, in ",\"proofs_blake3\":");
+        let proofs_hash = blake3_hex(in proofs_text.as_slice());
+        put_string(inout r#out, in proofs_hash.as_slice());
+    }
+    put_str(inout r#out, in ",\"input_bytes\":");
+    put_u64(inout r#out, input_bytes);
+    put_str(inout r#out, in ",\"totality\":");
+    put_map(inout r#out, in sec.totality_names, in sec.totality_labels);
+    put_str(inout r#out, in ",\"omitted_executable_definitions\":");
+    put_list(inout r#out, in sec.omitted);
+    put_str(inout r#out, in ",\"contracts\":");
+    put_list(inout r#out, in sec.contracts);
+    put_str(inout r#out, in ",\"checked_contracts\":");
+    put_map(inout r#out, in o.cp_keys, in o.cp_values);
+    put_str(inout r#out, in ",\"checked_preconditions\":");
+    put_map(inout r#out, in o.cw_keys, in o.cw_values);
+    put_str(inout r#out, in ",\"lean_version\":");
+    put_string(inout r#out, in audited.version.as_slice());
+    put_str(inout r#out, in ",\"audit\":");
+    let mut at: u64 = 0;
+    canon(in audited.json.as_slice(), inout at, inout r#out);
+    put_str(inout r#out, in "}\n");
+    if r#out.len() > MAX_JSON {
+        f = failure_str(RESOURCE, in "verification JSON exceeds 2 MiB");
+        return none;
+    }
+    r#out
+}

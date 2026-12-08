@@ -384,6 +384,163 @@ fn stage2_executables_match_rust() {
     );
 }
 
+/// The sources of `vesper verify --extract` (#6621): a program with a
+/// contract, a program with structs and its Lean proofs, and a source the
+/// Vesper front end faults (declined, not compared).
+const EXTRACT_CONTRACT: &str = "fn answer() -> u64 { 7 }\nfn ensures_answer(r: u64) -> bool { r == 7 }\nfn main() -> u64 { answer() }\n";
+const EXTRACT_STRUCTS: &str = include_str!("../../../tests/fixtures/lean_extract/structs.ves");
+const EXTRACT_STRUCTS_PROOFS: &str =
+    include_str!("../../../tests/fixtures/lean_extract/structs.proofs.lean");
+const EXTRACT_CONTRACT_PROOFS: &str = "theorem answer_ok : True := trivial\ntheorem answer_input : Vesper.\u{ab}answer$admissible\u{bb} := trivial\n";
+/// What a build that declines a program answers on stderr.
+const NOT_YET_TEXT: &str = ": not yet in the Rust-free vesper";
+/// The Lean the extraction replays through: `VESPER_LEAN`, else `lean`.
+const LEAN_ENV: &str = "VESPER_LEAN";
+const LEAN_VERSION_TEXT: &str = "version 4.35.0,";
+
+/// The Lean 4.35.0 binary to hand `--lean`, when one is installed.
+fn extract_lean() -> Option<String> {
+    let selected = std::env::var(LEAN_ENV).unwrap_or_else(|_| "lean".to_string());
+    let out = Command::new(&selected).arg("--version").output().ok()?;
+    (out.status.success() && String::from_utf8_lossy(&out.stdout).contains(LEAN_VERSION_TEXT))
+        .then_some(selected)
+}
+
+/// `vesper verify SOURCE --extract` (#6621): the native Rust-free `vesper`
+/// extracts, compiles, replays and audits through Lean as the Rust compiler
+/// does, in text, `--json` and `--emit-lean`, with proofs, selected theorems
+/// and contract bindings; the failures that need no Lean always compare.
+fn check_verify_extract(exe: &Path, compiler: &Path, scratch: &Path) {
+    let dir = scratch.join("verify-extract");
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = |name: &str, text: &str| -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let contract = write("contract.ves", EXTRACT_CONTRACT);
+    let structs = write("structs.ves", EXTRACT_STRUCTS);
+    let faulty = write("faulty.ves", "fn main( -> u64 { 1 }\n");
+    let structs_proofs = write("structs.proofs.lean", EXTRACT_STRUCTS_PROOFS);
+    let contract_proofs = write("contract.proofs.lean", EXTRACT_CONTRACT_PROOFS);
+    let strs = |a: &[&str]| -> Vec<String> { a.iter().map(|s| s.to_string()).collect() };
+    let mut cases: Vec<Vec<String>> = Vec::new();
+    let missing_lean = ["--lean", "missing-lean"];
+    for json in [None, Some("--json")] {
+        let mut tail: Vec<&str> = missing_lean.to_vec();
+        tail.extend(json);
+        for source in [&contract, &structs, &faulty] {
+            let mut case = strs(&["verify", source, "--extract"]);
+            case.extend(strs(&tail));
+            cases.push(case);
+        }
+    }
+    cases.push(strs(&["verify", "absent.ves", "--extract", "--json"]));
+    cases.push(strs(&[
+        "verify",
+        &contract,
+        "--extract",
+        "--proofs",
+        "absent.lean",
+        "--json",
+    ]));
+    cases.push(strs(&[
+        "verify",
+        &contract,
+        "--extract",
+        "--contract-proof",
+        "missing=Proof.ok",
+        "--lean",
+        "missing-lean",
+        "--json",
+    ]));
+    cases.push(strs(&[
+        "verify",
+        &contract,
+        "--extract",
+        "--contract-proof",
+        "answer=Proof.ok",
+        "--lean",
+        "missing-lean",
+        "--json",
+    ]));
+    if let Some(lean) = extract_lean() {
+        let lean = lean.as_str();
+        for json in [&[][..], &["--json"][..], &["--emit-lean"][..]] {
+            let mut witness = strs(&["verify", &contract, "--extract", "--lean", lean]);
+            witness.extend(strs(json));
+            cases.push(witness);
+            let mut proofs = strs(&[
+                "verify",
+                &structs,
+                "--extract",
+                "--proofs",
+                &structs_proofs,
+                "--lean",
+                lean,
+            ]);
+            proofs.extend(strs(json));
+            cases.push(proofs);
+            let mut selected = strs(&[
+                "verify",
+                &structs,
+                "--extract",
+                "--proofs",
+                &structs_proofs,
+                "--theorem",
+                "VesperProofs.Structs.main_value",
+                "--lean",
+                lean,
+            ]);
+            selected.extend(strs(json));
+            cases.push(selected);
+            let mut bound = strs(&[
+                "verify",
+                &contract,
+                "--extract",
+                "--proofs",
+                &contract_proofs,
+                "--contract-proof",
+                "answer=answer_ok",
+                "--contract-witness",
+                "answer=answer_input",
+                "--allow-axiom",
+                "propext",
+                "--allow-axiom",
+                "Classical.choice",
+                "--allow-axiom",
+                "Quot.sound",
+                "--lean",
+                lean,
+            ]);
+            bound.extend(strs(json));
+            cases.push(bound);
+        }
+    }
+    let mut compared = 0;
+    for case in &cases {
+        let ours = run(Command::new(exe).args(case).current_dir(&dir)).unwrap();
+        if String::from_utf8_lossy(&ours.stderr).contains(NOT_YET_TEXT) {
+            continue;
+        }
+        let theirs = run(Command::new(compiler).args(case).current_dir(&dir)).unwrap();
+        assert_eq!(
+            (ours.status.code(), &ours.stdout, &ours.stderr),
+            (theirs.status.code(), &theirs.stdout, &theirs.stderr),
+            "vesper {case:?} answers differently"
+        );
+        compared += 1;
+    }
+    assert!(
+        compared >= VERIFY_EXTRACT_MIN_COMPARED,
+        "only {compared} of {} verify --extract cases ran in the Rust-free vesper",
+        cases.len()
+    );
+}
+/// The least cases of `check_verify_extract` that need no Lean and that the
+/// Rust-free `vesper` must answer (not decline).
+const VERIFY_EXTRACT_MIN_COMPARED: usize = 4;
+
 /// Targets `.vsys` libraries support (Rust `VSYS_TARGETS`), built with the
 /// recording linker instead of the host's, which cannot link the others:
 /// the Linux x86-64 host's own (so the fixtures also compare there) and the
@@ -662,6 +819,7 @@ fn stage2_builds_the_rust_free_vesper() {
             "vesper {command} answers differently for the hello package"
         );
     }
+    check_verify_extract(&exe, &compiler, scratch);
     let input = scratch.join("usage-mode.ves");
     let source = "fn id[T: mod copy](value: T) -> T { value }\n";
     std::fs::write(&input, source).unwrap();
