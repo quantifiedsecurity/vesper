@@ -17,8 +17,9 @@ use @vesper/check-core-typing::methods::{
 };
 use @vesper/check-data::names::{CHECKED_INDEX, CHECKED_INDEX_MUT};
 use @vesper/check-data::types::{TyKind, TyMode};
-use @vesper/check-data::util::{u32_at};
+use @vesper/check-data::util::{u32_at, u8_at};
 use @vesper/check-data::world::{Variant, constructor};
+use self::pact_ast::{VTABLE_STUB_PREFIX};
 use self::projections::{
     Projections, argument_projection, declared_path, field_chain, overlaps, path_count,
     projections_sound
@@ -32,11 +33,15 @@ use self::linear::{
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
 
+// The byte between a vtable stub's trait and method names (`vtable$Trait$method`).
+const VTABLE_SEPARATOR: u8 = 36;
+
 // Expression kinds of the stream (`E_*` of check-core-typing's exprs.ves).
 const E_INT: u8 = 1;
 const E_BINARY: u8 = 12;
 const E_NAME: u8 = 5;
 const E_STRUCT: u8 = 7;
+const E_BLOCK: u8 = 8;
 const E_CALL: u8 = 9;
 const E_FIELD: u8 = 10;
 const E_IF: u8 = 13;
@@ -44,6 +49,8 @@ const E_MATCH: u8 = 14;
 const E_RETURN: u8 = 15;
 const E_FOR: u8 = 17;
 const E_LOOP: u8 = 19;
+const E_BREAK: u8 = 20;
+const E_CONTINUE: u8 = 21;
 const E_ASSIGN: u8 = 16;
 const E_HANDLE: u8 = 22;
 const E_CLOSURE: u8 = 24;
@@ -98,6 +105,33 @@ fn param_pass(in ck: Ck, f: u32, i: u64) -> u8 {
     ck.param(wrapping_add(widen_u64(sig.param_start), i)).pass
 }
 
+// Whether the symbol `name` is the vtable stub of the trait method `method`
+// (`vtable$Trait$method`): a call on a boxed object resolves to it.
+fn names_vtable_method(inout ck: Ck, name: u32, method: u32) -> bool {
+    let mut full = ChunkSeq::new[u8]();
+    ck.ctx.names.write(name, inout full);
+    let mut prefix = ChunkSeq::new[u8]();
+    prefix.extend(in VTABLE_STUB_PREFIX.as_bytes());
+    let mut tail = ChunkSeq::new[u8]();
+    tail.push(VTABLE_SEPARATOR);
+    ck.ctx.names.write(method, inout tail);
+    if wrapping_add(prefix.len(), tail.len()) >= full.len() {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        if u8_at(in full, i) != u8_at(in prefix, i) {
+            return false;
+        }
+    }
+    let from = wrapping_sub(full.len(), tail.len());
+    for i in 0..tail.len() {
+        if u8_at(in full, wrapping_add(from, i)) != u8_at(in tail, i) {
+            return false;
+        }
+    }
+    true
+}
+
 // The pass of parameter `i` of every method named `method`: Sink when one
 // takes it by value or none is known, Inout when one lends it `inout`.
 fn method_pass(inout ck: Ck, method: u32, i: u64) -> u8 {
@@ -105,7 +139,9 @@ fn method_pass(inout ck: Ck, method: u32, i: u64) -> u8 {
     let mut pass = P_IN;
     for f in 0..ck.fns.len() {
         let sig = ck.fsig(wrapping_u32(f));
-        if !names_method(inout ck, sig.name, method) {
+        if !names_method(inout ck, sig.name, method)
+            && !names_vtable_method(inout ck, sig.name, method)
+        {
             continue;
         }
         found = true;
@@ -992,9 +1028,148 @@ fn move_blocked(inout ck: Ck, e: u32, root: u32, terminal: bool) -> bool {
         if !terminal
             && (around.kind == E_LOOP || around.kind == E_FOR || around.kind == E_CLOSURE)
         {
-            if !bound_inside(in ck, root, site, around.start, around.end) {
+            if !bound_inside(in ck, root, site, around.start, around.end)
+                && (around.kind == E_CLOSURE || !leaves_loop(inout ck, e, wrapping_u32(i)))
+            {
                 return true;
             }
+        }
+    }
+    false
+}
+
+// The body block of the loop `lp`.
+fn loop_body_of(lp: Ex) -> u32 {
+    if lp.kind == E_FOR { lp.z } else { lp.x }
+}
+
+// Whether a `break` or `return` expression statement follows the statement
+// `at` of the block `blk` (its tail counts as the last statement), and a
+// `break` there leaves the loop being checked when `breaks` holds.
+fn exit_follows(inout ck: Ck, blk: Ex, at: u64, breaks: bool) -> bool {
+    let count = widen_u64(blk.n);
+    for j in wrapping_add(at, 1)..count {
+        let stmt = match ck.stmts.try_get(wrapping_add(widen_u64(blk.a), j)) {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        let kind = ck.ex(stmt.value).kind;
+        if kind == E_RETURN || (kind == E_BREAK && breaks) {
+            return true;
+        }
+    }
+    if at < count && blk.x != NONE32 {
+        let kind = ck.ex(blk.x).kind;
+        if kind == E_RETURN || (kind == E_BREAK && breaks) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether every path a move `e` takes inside the loop `lp_index` leaves the
+// loop before its next iteration: a `return`, or a `break` of this loop,
+// follows it in its block or an enclosing one, and no `continue` is in the
+// loop to bring a path back (Rust's back edge, E0312).
+fn leaves_loop(inout ck: Ck, e: u32, lp_index: u32) -> bool {
+    let lp = ck.ex(lp_index);
+    let moved = ck.ex(e);
+    for i in 0..ck.exs.len() {
+        let x = ck.ex(wrapping_u32(i));
+        if x.start < lp.start || x.end > lp.end {
+            continue;
+        }
+        if x.kind == E_CONTINUE {
+            return false;
+        }
+        if (x.kind == E_CLOSURE || x.kind == E_HANDLE)
+            && x.start <= moved.start
+            && moved.end <= x.end
+        {
+            return false;
+        }
+    }
+    let body = loop_body_of(lp);
+    let mut start = moved.start;
+    let mut end = moved.end;
+    loop {
+        // The innermost block around `start..end` inside the loop.
+        let mut found = NONE32;
+        let mut width = NONE64;
+        for i in 0..ck.exs.len() {
+            let b = ck.ex(wrapping_u32(i));
+            if b.kind != E_BLOCK
+                || b.start > start
+                || b.end < end
+                || (b.start == start && b.end == end)
+                || b.start < lp.start
+                || b.end > lp.end
+            {
+                continue;
+            }
+            let w = wrapping_sub(b.end, b.start);
+            if w < width {
+                width = w;
+                found = wrapping_u32(i);
+            }
+        }
+        if found == NONE32 {
+            return false;
+        }
+        let blk = ck.ex(found);
+        // The statement of the block holding `start..end`.
+        let count = widen_u64(blk.n);
+        let mut at = NONE64;
+        for j in 0..count {
+            let stmt = match ck.stmts.try_get(wrapping_add(widen_u64(blk.a), j)) {
+                Option::Some(x) => x,
+                Option::None => return false,
+            };
+            let v = ck.ex(stmt.value);
+            if v.start <= start && end <= v.end {
+                at = j;
+            }
+        }
+        if at == NONE64 && blk.x != NONE32 {
+            let t = ck.ex(blk.x);
+            if t.start <= start && end <= t.end {
+                at = count;
+            }
+        }
+        if at == NONE64 {
+            return false;
+        }
+        // A `break` inside an inner loop leaves only that loop.
+        let mut inner = false;
+        let mut inner_body_of = NONE32;
+        for i in 0..ck.exs.len() {
+            let x = ck.ex(wrapping_u32(i));
+            if (x.kind == E_LOOP || x.kind == E_FOR)
+                && wrapping_u32(i) != lp_index
+                && x.start >= lp.start
+                && x.end <= lp.end
+                && x.start <= blk.start
+                && blk.end <= x.end
+            {
+                inner = true;
+                if loop_body_of(x) == found {
+                    inner_body_of = wrapping_u32(i);
+                }
+            }
+        }
+        if exit_follows(inout ck, blk, at, !inner) {
+            return true;
+        }
+        if found == body {
+            return false;
+        }
+        if inner_body_of != NONE32 {
+            let x = ck.ex(inner_body_of);
+            start = x.start;
+            end = x.end;
+        } else {
+            start = blk.start;
+            end = blk.end;
         }
     }
     false

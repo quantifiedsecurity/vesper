@@ -4376,10 +4376,19 @@ const LINEAR_GENERATOR_SOURCES: &[&str] = &[
          let leak = Ticket { value: 5 };
          yield Ticket { value: Check::validate(measured) };
      }",
+    "linear gen fn observed(sink ticket: Ticket) -> Ticket eff [Measure, Check] {
+         yield Ticket { value: 20 };
+         yield ticket;
+     }",
+    "linear gen fn observed(sink ticket: Ticket) -> Ticket eff [Measure, Check] {
+         yield Ticket { value: 20 };
+         yield Ticket { value: 21 };
+     }",
 ];
 
-/// The valid sources (the first two) certify.
-const MIN_LINEAR_GENERATORS_COMPUTED: usize = 2;
+/// The valid sources (the first two and the pass-through of a `sink`
+/// parameter after an earlier `yield`) certify.
+const MIN_LINEAR_GENERATORS_COMPUTED: usize = 3;
 
 #[test]
 fn linear_generator_sources_match_rust_or_decline() {
@@ -4698,5 +4707,82 @@ fn unhandled_failure_effects_match_rust() {
             "{source}"
         );
         assert_eq!(vesper_fields(source), Ok(hybrid_fields(&ds)), "{source}");
+    }
+}
+
+/// A call on a boxed object resolves to the trait's vtable stub: the stub's
+/// receiver pass lends or moves the box, as the method's own does.
+#[test]
+fn boxed_object_receivers_follow_the_methods_pass() {
+    for source in [
+        "{T}fn total(in b: Box[dyn Shape]) -> i64 { wrapping_add(b.area(), b.sides()) } fn main() -> i64 { 0 }",
+        "{T}struct W { b: Box[dyn Shape] } fn total(in w: W) -> i64 { w.b.area() } fn main() -> i64 { 0 }",
+    ] {
+        let source = source.replace("{T}", DYN_TRAITS);
+        assert!(rust(&source).unwrap().is_empty(), "{source}");
+        assert_eq!(
+            vesper_fields(&source),
+            Err("post-checks".into()),
+            "{source}"
+        );
+    }
+    // A method taking `self` by value moves the box out of a borrowed parameter.
+    let moving = "trait Eat { fn eat(sink self) -> i64; } impl Eat for i64 { fn eat(sink self) -> i64 { self } } fn total(in b: Box[dyn Eat]) -> i64 { b.eat() } fn main() -> i64 { 0 }";
+    assert!(!rust(moving).unwrap().is_empty());
+    assert_rejected_exactly_or_declined(moving, "ownership-move");
+}
+
+/// Moves of a non-copy value into a call inside a loop: Rust accepts them
+/// when every path that moves leaves the loop (`break` of that loop or
+/// `return`) before its next iteration.
+const AFFINE_LOOP_PRELUDE: &str = "struct Token { id: i64 }
+         fn take(sink t: Token) {}
+         fn peek(in t: Token) {}
+         ";
+
+const AFFINE_LOOP_ACCEPTED: &[&str] = &[
+    "fn f(sink t: Token) { loop { take(sink t); break; } }",
+    "fn f(sink t: Token, c: bool) { loop { if c { take(sink t); break; } } }",
+    "fn f(sink t: Token, c: bool) -> i64 { loop { if c { take(sink t); return 1; } } }",
+    // The `break` follows the `if`: the move is never followed by the back edge.
+    "fn f(sink t: Token, c: bool) { loop { if c { take(sink t); } break; } }",
+    "fn f(sink t: Token, c: bool) { loop { if c { take(sink t); } else { take(sink t); } break; } }",
+];
+
+/// Each of these brings a path that moved the binding back to the loop's
+/// start (E0312), or uses it after the loop (E0303): Vesper answers Rust's
+/// rows or declines, and never certifies.
+const AFFINE_LOOP_REJECTED: &[&str] = &[
+    "fn f(sink t: Token) { for i in 0..3 { take(sink t); } }",
+    "fn f(sink t: Token) { loop { take(sink t); continue; } }",
+    "fn f(sink t: Token) { loop { take(sink t); } }",
+    // A `continue` brings a moving path back.
+    "fn f(sink t: Token, c: bool) { loop { take(sink t); if c { continue; } break; } }",
+    // The `break` only leaves the inner loop.
+    "fn f(sink t: Token) { loop { for j in 0..2 { take(sink t); break; } } }",
+    "fn f(sink t: Token) { for i in 0..3 { loop { take(sink t); break; } } }",
+    // The exit is conditional.
+    "fn f(sink t: Token, c: bool) { loop { take(sink t); if c { break; } } }",
+    "fn f(sink t: Token, c: bool) { loop { take(sink t); let x = 1; if c { return; } } }",
+    // The binding is used after the loop that moved it.
+    "fn f(sink t: Token) { loop { take(sink t); break; } peek(in t); }",
+    "fn f(sink t: Token) { loop { take(sink t); break; } loop { take(sink t); break; } }",
+];
+
+#[test]
+fn affine_moves_in_loops_certify_only_when_every_path_exits() {
+    for body in AFFINE_LOOP_ACCEPTED {
+        let source = format!("{AFFINE_LOOP_PRELUDE}{body} fn main() -> i64 {{ 0 }}");
+        assert!(rust(&source).unwrap().is_empty(), "{source}");
+        assert_eq!(
+            vesper_fields(&source),
+            Err("post-checks".into()),
+            "{source}"
+        );
+    }
+    for body in AFFINE_LOOP_REJECTED {
+        let source = format!("{AFFINE_LOOP_PRELUDE}{body} fn main() -> i64 {{ 0 }}");
+        assert!(!rust(&source).unwrap().is_empty(), "{source}");
+        assert_rejected_exactly_or_declined(&source, "ownership-move");
     }
 }
