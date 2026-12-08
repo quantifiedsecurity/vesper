@@ -538,13 +538,21 @@ fn operations_on_declared_capability_labels_reach_post_checks() {
         assert!(rust(&source).unwrap().is_empty());
         assert_eq!(vesper_fields(&source), Err("post-checks".into()));
     }
-    for (source, code) in [
-        (format!("{effect}\nfn tick() -> i64 eff [c: Counter] {{ c.next() }}\nfn bad() -> i64 {{ tick() }}"), "E0401"),
-        ("linear effect Counter[T] { fn get() -> T; }\nfn tick() -> u64 eff [c: Counter[u64]] { c.get() }\nfn bad() -> u64 eff [c: Counter[bool]] { tick() }".into(), "E0400"),
-    ] {
-        assert!(rust(&source).unwrap().iter().any(|d| d.code == code));
-        assert_eq!(vesper_fields(&source), Err("effects".into()));
-    }
+    let unhandled = format!(
+        "{effect}\nfn tick() -> i64 eff [c: Counter] {{ c.next() }}\nfn bad() -> i64 {{ tick() }}"
+    );
+    assert!(rust(&unhandled).unwrap().iter().any(|d| d.code == "E0401"));
+    assert_eq!(vesper_fields(&unhandled), Err("effects".into()));
+    // A capability with other arguments is Rust's E0400 at the call, answered.
+    let mismatch = "linear effect Counter[T] { fn get() -> T; }\nfn tick() -> u64 eff [c: Counter[u64]] { c.get() }\nfn bad() -> u64 eff [c: Counter[bool]] { tick() }";
+    let rows = rust(mismatch).unwrap();
+    assert!(
+        rows.iter().all(|d| d.code == "E0400") && !rows.is_empty(),
+        "{rows:?}"
+    );
+    let mut tally = Tally::default();
+    tally.compare("labeled capability mismatch", mismatch);
+    assert_eq!(tally.matched, 1, "{:#?}", tally.differ);
 }
 
 #[test]
@@ -1262,6 +1270,11 @@ const FUNCTION_VALUE_SOURCES: &[(&str, bool)] = &[
         "fn e() eff [Fail[i64]] {} fn accept(sink f: fn() eff [Fail[bool]]) {} fn main() { accept(e); }",
         false,
     ),
+    // One E0401 for each effect the parameter's closed row lacks.
+    (
+        "fn e() eff [Fail[i64], Fail[bool]] {} fn accept(sink f: fn()) {} fn main() { accept(e); }",
+        false,
+    ),
     // A captured capability passed to a callee that does or does not take it.
     (
         "fn accept(sink f: fn() eff [Fail[i64]]) eff [Fail[i64]] { f() } fn good(sink f: fn() eff [Fail[i64]]) eff [Fail[i64]] { accept(sink f); }",
@@ -1408,8 +1421,8 @@ fn generator_sources_match_or_decline() {
 /// effect, whose arguments must be compatible with the request's (a `copy`
 /// function where a `linear` one is declared, not the reverse); a request
 /// with closed arguments prefers the innermost capability with exactly them.
-/// The accepted ones the chain must certify, and the rejected ones (E0400)
-/// it must not.
+/// The accepted ones the chain must certify, and the rejected ones it must
+/// answer with Rust's E0400 row at the call.
 const EFFECT_ARGUMENT_SOURCES: &[(&str, bool)] = &[
     (
         "fn effectful() eff [Fail[fn @copy()]] {} fn main() eff [Fail[fn @linear()]] { effectful(); }",
@@ -1455,19 +1468,62 @@ const EFFECT_ARGUMENT_SOURCES: &[(&str, bool)] = &[
         "fn callee() eff [Fail[fn() -> i64]] {} fn main() eff [Fail[fn() -> u64]] { callee(); }",
         false,
     ),
+    // Each callee effect and each call reports its own row.
+    (
+        "fn callee() eff [Fail[u64], Fail[bool]] {} fn main() eff [Fail[i64]] { callee(); }",
+        false,
+    ),
+    (
+        "fn callee() eff [Fail[u64]] {} fn main() eff [Fail[i64]] { callee(); callee(); }",
+        false,
+    ),
+    // The right operand of `false && _` and `true || _` is dead: Rust reports
+    // nothing there.
+    (
+        "fn callee() eff [Fail[u64]] {} fn main() eff [Fail[i64]] { let a = false && { callee(); true }; }",
+        true,
+    ),
+    (
+        "fn callee() eff [Fail[u64]] {} fn main() eff [Fail[i64]] { let a = true || { callee(); true }; }",
+        true,
+    ),
+    (
+        "fn callee() eff [Fail[u64]] {} fn main() eff [Fail[i64]] { let a = true && { callee(); true }; }",
+        false,
+    ),
 ];
+
+/// The code of a capability whose arguments differ from the request's.
+const EFFECT_ARGUMENT_CODE: &str = "E0400";
+/// How many `EFFECT_ARGUMENT_SOURCES` Rust rejects.
+const EFFECT_ARGUMENT_REJECTED: usize = 9;
 
 #[test]
 fn effect_argument_resolution_certifies_or_declines() {
     let mut tally = Tally::default();
+    let mut answered = 0;
     for (i, (source, accepted)) in EFFECT_ARGUMENT_SOURCES.iter().enumerate() {
         let name = format!("effect argument {i}");
         tally.compare(&name, source);
         let rows = rust(source).expect(source);
         assert_eq!(rows.is_empty(), *accepted, "{name}: {rows:?}");
-        let certified = vesper(source) == Answer::Declined(CERTIFIED.into());
-        assert_eq!(certified, *accepted, "{name}: {source}");
+        let answer = vesper(source);
+        if *accepted {
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+        } else {
+            assert!(matches!(answer, Answer::Rows(_)), "{name}: {answer:?}");
+            assert!(
+                rows.iter().all(|d| d.code == EFFECT_ARGUMENT_CODE),
+                "{name}: {rows:?}"
+            );
+            answered += 1;
+        }
     }
+    assert_eq!(answered, EFFECT_ARGUMENT_REJECTED, "rows answered");
     tally.report("effect argument sources");
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
@@ -4708,6 +4764,55 @@ fn unhandled_failure_effects_match_rust() {
         );
         assert_eq!(vesper_fields(source), Ok(hybrid_fields(&ds)), "{source}");
     }
+}
+
+/// Calls of a callee whose effect the checked function's closed row lacks,
+/// each with whether the chain answers Rust's E0401 row (a function with a
+/// row tail may provide the effect through it: declined).
+const MISSING_EFFECT_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn effectful() eff [Fail[i64]] {} fn main() { effectful(); }",
+        true,
+    ),
+    (
+        "linear effect Ask { fn ask() -> i64; } fn g() -> i64 eff [Ask] { Ask::ask() } fn main() -> i64 { g() }",
+        true,
+    ),
+    (
+        "fn effectful() eff [Fail[i64]] {} fn other() eff [Fail[i64]] {} fn main() { effectful(); other(); }",
+        true,
+    ),
+    (
+        "fn effectful() eff [Fail[i64]] {} fn main() { let a = false && { effectful(); true }; }",
+        true,
+    ),
+    (
+        "effect Log { fn log(n: i64); } fn effectful() eff [Fail[i64], Log] {} fn main() eff [Log] { effectful(); }",
+        true,
+    ),
+    (
+        "fn effectful() eff [Fail[i64]] {} fn main() eff [Fail[i64]] { effectful(); }",
+        false,
+    ),
+];
+
+#[test]
+fn missing_effect_rows_match_rust() {
+    let mut tally = Tally::default();
+    for (i, (source, answered)) in MISSING_EFFECT_SOURCES.iter().enumerate() {
+        let name = format!("missing effect {i}");
+        tally.compare(&name, source);
+        let rows = rust(source).expect(source);
+        let reached = matches!(vesper(source), Answer::Rows(_));
+        if rows.is_empty() {
+            assert_eq!(vesper(source), Answer::Declined(CERTIFIED.into()), "{name}");
+        } else {
+            assert_eq!(reached, *answered, "{name}: {rows:?}");
+        }
+    }
+    tally.report("missing effect sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
 
 /// A call on a boxed object resolves to the trait's vtable stub: the stub's
