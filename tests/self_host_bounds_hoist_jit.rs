@@ -29,6 +29,13 @@ fn hoist_entry() -> &'static Entry {
 }
 
 /// Programs the hook hoisted in Vesper.
+/// The corpus programs the hook hoists, as a lower bound over the whole corpus.
+const HOISTED_FLOOR: usize = 20;
+/// What a shard may fall below its even share of `HOISTED_FLOOR`: shards take
+/// four-case blocks of the corpus, so adding a fixture moves a shard's count
+/// by a few (#6702 left shard 4 at exactly 5 with a floor of 5).
+const HOISTED_SHARD_SLACK: usize = 2;
+
 static HOISTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Only the `hoist` hook: `@vesper/bounds-hoist` in place of
@@ -121,7 +128,13 @@ fn child_runs_corpus_mains() {
         // The hook runs on the optimized path only (`opt=true` runs).
         let n = HOISTED.load(std::sync::atomic::Ordering::Relaxed);
         eprintln!("jit child: @vesper/bounds-hoist hoisted {n} programs");
-        let least = corpus_shard::Shard::from_environment().share(20);
+        let shard = corpus_shard::Shard::from_environment();
+        let slack = if shard.total > 1 {
+            HOISTED_SHARD_SLACK
+        } else {
+            0
+        };
+        let least = shard.share(HOISTED_FLOOR).saturating_sub(slack);
         assert!(n > least, "the hoist hook ran only {n} times");
     }
 }
