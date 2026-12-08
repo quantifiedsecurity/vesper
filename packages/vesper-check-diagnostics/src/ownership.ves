@@ -26,9 +26,9 @@ use self::projections::{
 };
 use self::linear::{
     FINDING_BORROWED_MOVE, FINDING_LOAN, FINDING_MOVED, FINDING_NESTED_LOAN, FINDING_SHARED_WRITE,
-    FailUnwind, builtin_receiver, copy_slice_iter, ex_type, iterated_place, linear_function,
-    linear_proof, loop_place_touched, marked, mode_at, names_inside, names_method, place_root,
-    row_spans, seq_place_iter, span_count, span_end, span_start
+    FailUnwind, builtin_receiver, copy_slice_iter, ex_type, iterated_place, lent_iter,
+    linear_function, linear_proof, loop_place_touched, marked, mode_at, names_inside, names_method,
+    place_root, row_spans, seq_place_iter, span_count, span_end, span_start
 };
 
 const NONE32: u32 = 4294967295;
@@ -62,6 +62,9 @@ const E_INDEX: u8 = 40;
 const B_EQ: u32 = 6;
 const B_GE: u32 = 11;
 
+// Pattern kinds (`P_*` of check-core-typing's patterns.ves).
+const PAT_BIND: u8 = 1;
+
 // Passes.
 const P_IN: u8 = 0;
 const P_INOUT: u8 = 1;
@@ -76,6 +79,7 @@ const OWNERSHIP_MOVE: Str = "ownership-move";
 const OWNERSHIP_SHARED: Str = "ownership-shared";
 const OWNERSHIP_MATCH: Str = "ownership-match";
 const OWNERSHIP_LOOP_PLACE: Str = "ownership-loop-place";
+const OWNERSHIP_LENT: Str = "ownership-lent-view";
 
 // Core typing's `F start end` rows.
 const ROW_FUNCTION: u8 = 70;
@@ -260,6 +264,88 @@ fn lent_param(
         }
     }
     false
+}
+
+// The call whose callee is the expression `e`, or NONE32.
+fn call_of_callee(in ck: Ck, e: u32) -> u32 {
+    for i in 0..ck.exs.len() {
+        let ex = ck.ex(wrapping_u32(i));
+        if ex.kind == E_CALL && ex.x == e {
+            return wrapping_u32(i);
+        }
+    }
+    NONE32
+}
+
+// Whether the expression `e` (a lent element view or a field path of one)
+// is used where it is only borrowed: the receiver of an `in` method, an
+// argument of an `in` parameter, or a copy field read.
+fn borrowed_position(inout ck: Ck, e: u32) -> bool {
+    let mut at = e;
+    for guard in 0..ck.exs.len() {
+        let mut next = NONE32;
+        for j in 0..ck.exs.len() {
+            let parent = wrapping_u32(j);
+            let p = ck.ex(parent);
+            if p.kind == E_FIELD && p.x == at {
+                let c = call_of_callee(in ck, parent);
+                if c != NONE32 {
+                    let ty = ex_type(in ck, at);
+                    return shared_builtin_read(inout ck, ty, p.y, ck.ex(c))
+                        || method_pass(inout ck, p.y, 0) == P_IN;
+                }
+                let field_ty = ex_type(in ck, parent);
+                if field_ty == NONE32 {
+                    return false;
+                }
+                if mode_at(inout ck, field_ty, p.start) == TyMode::Copy {
+                    return true;
+                }
+                next = parent;
+                break;
+            }
+            if p.kind == E_CALL {
+                for k in 0..widen_u64(p.n) {
+                    let arg = arg_at(in ck, wrapping_add(widen_u64(p.a), k));
+                    if arg.expr == at {
+                        return arg_pass(inout ck, p, k, arg) == P_IN;
+                    }
+                }
+            }
+        }
+        if next == NONE32 {
+            return false;
+        }
+        at = next;
+    }
+    false
+}
+
+// Whether every mention of a lent loop variable in the body only borrows
+// it. Rust rejects moving or lending an element view; anything this proof
+// cannot place as a borrow declines.
+fn lent_uses_ok(inout ck: Ck, ex: Ex, body: Ex) -> bool {
+    let name = match ck.pat_extras.try_get(widen_u64(ex.y)) {
+        Option::Some(x) => x.name,
+        Option::None => return true,
+    };
+    if ck.pats.pat(ex.y).kind != PAT_BIND {
+        return true;
+    }
+    for i in 0..ck.exs.len() {
+        let occurrence = ck.ex(wrapping_u32(i));
+        if occurrence.kind != E_NAME
+            || occurrence.x != name
+            || occurrence.start < body.start
+            || occurrence.end > body.end
+        {
+            continue;
+        }
+        if !borrowed_position(inout ck, wrapping_u32(i)) {
+            return false;
+        }
+    }
+    true
 }
 
 fn mark(inout seen: ChunkSeq[u8], e: u32) {
@@ -1629,6 +1715,16 @@ pub fn maybe_ownership_error(
                 mark(inout borrowed, ex.x);
                 mark(inout borrowed, ex.z);
             }
+        } else if ex.kind == E_FOR && lent_iter(inout ck, ex.x, ex.y) {
+            // The loop lends each element as an `in` view of the place.
+            let body = ck.ex(ex.z);
+            if loop_place_touched(in ck, ex.x, body.start, body.end) {
+                return OWNERSHIP_LOOP_PLACE;
+            }
+            if !lent_uses_ok(inout ck, ex, body) {
+                return OWNERSHIP_LENT;
+            }
+            mark(inout borrowed, ex.x);
         } else if ex.kind == E_FOR && copy_slice_iter(inout ck, ex.x) {
             if seq_place_iter(inout ck, ex.x) {
                 let body = ck.ex(ex.z);

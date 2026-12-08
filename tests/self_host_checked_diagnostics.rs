@@ -959,6 +959,115 @@ fn view_method_for_loops_match_rust_or_decline() {
     );
 }
 
+/// `for x in v` over a sequence place of non-copy elements lends each one to
+/// a name or `_` as an `in` element view: the body may read it but not move
+/// or lend it `inout`.
+const LENT_PRELUDE: &str = "struct Item { name: String, size: u64 }
+impl Item { fn big(in self) -> bool { self.size > 9 } fn grow(inout self) { self.size = wrapping_add(self.size, 1); } fn take(sink self) -> u64 { self.size } }
+fn weigh(in item: Item) -> u64 { item.size }
+fn keep(sink item: Item) -> u64 { item.size }
+struct Bag { items: ChunkSeq[Item], count: u64 }
+";
+
+const LENT_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn total(v: ChunkSeq[Item]) -> u64 { let mut t: u64 = 0; for x in v { t = wrapping_add(t, x.size); } t }",
+        true,
+    ),
+    (
+        "fn total(v: ChunkSeq[Item]) -> u64 { let mut t: u64 = 0; for _ in v { t = wrapping_add(t, 1); } t }",
+        true,
+    ),
+    (
+        "fn total(v: ChunkSeq[Item]) -> u64 { let mut t: u64 = 0; for x in v { t = wrapping_add(t, weigh(x)); } t }",
+        true,
+    ),
+    (
+        "fn total(v: ChunkSeq[Item]) -> u64 { let mut t: u64 = 0; for x in v { if x.big() { t = wrapping_add(t, 1); } } t }",
+        true,
+    ),
+    (
+        "fn total(b: Bag) -> u64 { let mut t: u64 = 0; for x in b.items { t = wrapping_add(t, x.size); } t }",
+        true,
+    ),
+    (
+        "fn total(b: Bag) -> u64 { let mut t: u64 = 0; for x in b.items { t = wrapping_add(t, wrapping_add(x.size, b.count)); } t }",
+        true,
+    ),
+    // The body moves the element view (a sink argument, a sink method, a
+    // binding, a non-copy field read).
+    (
+        "fn total(v: ChunkSeq[Item]) -> u64 { let mut t: u64 = 0; for x in v { t = wrapping_add(t, keep(x)); } t }",
+        false,
+    ),
+    (
+        "fn total(v: ChunkSeq[Item]) -> u64 { let mut t: u64 = 0; for x in v { t = wrapping_add(t, x.take()); } t }",
+        false,
+    ),
+    (
+        "fn total(v: ChunkSeq[Item]) -> u64 { let mut t: u64 = 0; for x in v { let y = x; t = wrapping_add(t, 1); } t }",
+        false,
+    ),
+    (
+        "fn total(v: ChunkSeq[Item]) -> u64 { let mut t: u64 = 0; for x in v { let n = x.name; t = wrapping_add(t, 1); } t }",
+        false,
+    ),
+    // The body lends the element view `inout`.
+    (
+        "fn run(v: ChunkSeq[Item]) { for x in v { x.grow(); } }",
+        false,
+    ),
+    // The body writes or moves the iterated sequence (E0301).
+    (
+        "fn run(inout v: ChunkSeq[Item]) { for x in v { v.clear(); } }",
+        false,
+    ),
+    // A tuple pattern or a linear element needs more than a view.
+    (
+        "fn total(v: ChunkSeq[(String, u64)]) -> u64 { let mut t: u64 = 0; for (n, s) in v { t = wrapping_add(t, s); } t }",
+        false,
+    ),
+];
+
+const MIN_LENT_CERTIFIED: usize = 5;
+
+#[test]
+fn lent_element_for_loops_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (body, valid)) in LENT_SOURCES.iter().enumerate() {
+        let source = format!("{LENT_PRELUDE}{body}");
+        let name = format!("lent for {i}");
+        tally.compare(&name, &source);
+        let Some(rows) = rust(&source) else { continue };
+        let answer = vesper(&source);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {source}: {rows:?}");
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+            certified += 1;
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {source}"
+            );
+        }
+    }
+    tally.report("lent element for sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(certified >= MIN_LENT_CERTIFIED, "{certified} certified");
+}
+
 #[test]
 fn sequence_for_loops_match_rust_or_decline() {
     let _quiet = quiet_panics();
